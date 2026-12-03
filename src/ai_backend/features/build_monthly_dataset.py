@@ -1,0 +1,304 @@
+"""Generate a monthly set of selected features and observed targets."""
+
+import argparse
+import json
+import shutil
+from collections import defaultdict
+from collections.abc import Callable
+from enum import IntEnum
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import duckdb
+import pyarrow.parquet as pq
+
+from ai_backend.features.dataset_catalog import (
+    DEFAULT_FEATURES,
+    FEATURE_LABELS,
+    feature_profile,
+    holiday_items,
+)
+from ai_backend.features.monthly_context import load_events, load_transit
+from ai_backend.features.monthly_inputs import (
+    REQUIRED_LABELS,
+    TRANSIT_HISTORY_DAYS,
+    WEATHER_LAG_MINUTES,
+    MonthInputs,
+    find_month_inputs,
+)
+from ai_backend.training.build_targets import write_targets
+
+GROUP_OUTPUT_COLUMNS = {
+    "stations": (
+        "station_no",
+        "prediction_at_kst",
+        "snapshot_month",
+        "nx",
+        "ny",
+        "weekday",
+        "slot_10min",
+    ),
+    "rentals": (
+        "target_rental_0_30",
+        "target_return_0_30",
+        "target_rental_30_60",
+        "target_return_30_60",
+    ),
+    "holidays": ("is_holiday", "holiday_name", "is_substitute_holiday"),
+    "weather": (
+        "temperature_c",
+        "precipitation_1h_mm",
+        "relative_humidity_pct",
+        "wind_speed_ms",
+    ),
+    "precipitation": ("precipitation_type",),
+    "bus": ("bus_avg_boardings", "bus_avg_alightings"),
+    "subway": ("subway_avg_boardings", "subway_avg_alightings"),
+    "events": ("nearby_scheduled_event_count",),
+}
+
+
+class BuildStage(IntEnum):
+    INPUTS = 1
+    FEATURES = 2
+    TARGETS = 3
+    SAVE = 4
+
+
+def load_holidays(db: duckdb.DuckDBPyConnection, path: Path) -> None:
+    holiday_days: dict[int, set[str]] = defaultdict(set)
+    for row in holiday_items(path):
+        if row.get("isHoliday") == "Y":
+            holiday_days[int(row["locdate"])].add(row["dateName"])
+    db.execute("CREATE TEMP TABLE holidays(day DATE, name VARCHAR, substitute BOOLEAN)")
+    if holiday_days:
+        db.executemany(
+            "INSERT INTO holidays VALUES (strptime(?, '%Y%m%d')::DATE, ?, ?)",
+            [
+                (
+                    str(key),
+                    ", ".join(sorted(names)),
+                    any("대체" in name for name in names),
+                )
+                for key, names in holiday_days.items()
+            ],
+        )
+
+
+def write_features(
+    db: duckdb.DuckDBPyConnection,
+    inputs: MonthInputs,
+    selected: tuple[str, ...],
+    output: Path,
+    *,
+    legacy: bool,
+) -> None:
+    start, end = inputs.start, inputs.end
+    files = inputs.files
+    columns = [
+        "s.station_no",
+        "t.prediction_at_kst",
+        "s.snapshot_month",
+        "s.nx",
+        "s.ny",
+        "isodow(t.prediction_at_kst)::UTINYINT AS weekday",
+        "(hour(t.prediction_at_kst)*6 + minute(t.prediction_at_kst)//10)::UTINYINT AS slot_10min",
+    ]
+    joins = []
+    if "holidays" in selected:
+        load_holidays(db, files["holidays"][0])
+        joins.append("LEFT JOIN holidays h ON h.day=t.day")
+        columns.extend(
+            (
+                "h.name IS NOT NULL AS is_holiday",
+                "h.name AS holiday_name",
+                "coalesce(h.substitute, false) AS is_substitute_holiday",
+            )
+        )
+
+    for key, dtype in (("weather", "FLOAT"), ("precipitation", "UTINYINT")):
+        values = GROUP_OUTPUT_COLUMNS[key]
+        if key not in selected:
+            if legacy and key == "precipitation":
+                columns.append("NULL::UTINYINT AS precipitation_type")
+            continue
+        projections = ", ".join(
+            f"try_cast({name} AS {dtype}) AS {name}" for name in values
+        )
+        db.execute(
+            f"""
+            CREATE TEMP TABLE {key} AS
+            SELECT left(observed_at_kst,19)::TIMESTAMP AS observed_at,
+                   nx::INTEGER AS nx, ny::INTEGER AS ny, {projections}
+            FROM read_csv(?, header=true, all_varchar=true)
+            WHERE left(observed_at_kst,19)::TIMESTAMP >= ?::DATE - INTERVAL '1 hour'
+              AND left(observed_at_kst,19)::TIMESTAMP < ?::DATE - INTERVAL '1 hour'
+            """,
+            [[str(path) for path in files[key]], start, end],
+        )
+        joins.append(
+            f"LEFT JOIN {key} ON {key}.observed_at=t.observation_hour "
+            f"AND {key}.nx=s.nx AND {key}.ny=s.ny"
+        )
+        columns.extend(f"{key}.{name}" for name in values)
+
+    transit = {mode: files[mode] for mode in ("bus", "subway") if mode in selected}
+    if transit:
+        load_transit(db, transit, start)
+    for mode in transit:
+        joins.append(
+            f"LEFT JOIN transit_context {mode} ON {mode}.station_no=s.station_no "
+            f"AND {mode}.weekday=isodow(t.day) AND {mode}.service_hour=hour(t.prediction_at_kst) "
+            f"AND {mode}.transit_type='{mode}'"
+        )
+        columns.extend(
+            f"{mode}.{value} AS {mode}_avg_{value}"
+            for value in ("boardings", "alightings")
+        )
+
+    if "events" in selected:
+        load_events(db, files["events"], start, end)
+        joins.append(
+            "LEFT JOIN event_context e ON e.station_no=s.station_no AND e.day=t.day"
+        )
+        columns.append(
+            "CASE WHEN t.day >= (SELECT min(map_day) FROM event_mappings) "
+            "THEN coalesce(e.event_count, 0) END AS nearby_scheduled_event_count"
+        )
+
+    db.sql(
+        f"""
+        WITH stations AS (
+            SELECT snapshot_month, portal_modified_date::DATE AS published_on,
+                   ltrim(trim(station_no), '0') AS station_no, nx::INTEGER AS nx, ny::INTEGER AS ny
+            FROM read_csv(?, header=true, all_varchar=true)
+            WHERE nullif(trim(station_no), '') IS NOT NULL
+        ), snapshots AS (
+            SELECT published_on, max(snapshot_month) AS snapshot_month
+            FROM stations GROUP BY 1
+        ), slots AS (
+            SELECT t AS prediction_at_kst, t::DATE AS day,
+                   date_trunc('hour',t) - INTERVAL '{WEATHER_LAG_MINUTES} minutes' AS observation_hour
+            FROM range(?::TIMESTAMP, ?::TIMESTAMP, INTERVAL '10 minutes') AS time_grid(t)
+        ), as_of_slots AS (
+            SELECT slots.*, snapshots.snapshot_month, snapshots.published_on
+            FROM slots ASOF JOIN snapshots ON slots.day >= snapshots.published_on
+        )
+        SELECT {", ".join(columns)}
+        FROM as_of_slots t JOIN stations s USING (snapshot_month, published_on)
+        {" ".join(joins)}
+        ORDER BY s.station_no, t.prediction_at_kst
+        """,
+        params=[str(files["stations"][0]), start, end],
+    ).write_parquet(str(output), compression="zstd")
+
+
+def build_monthly_dataset(
+    drive: Path,
+    output_dir: Path,
+    month: str,
+    features: tuple[str, ...] | None = None,
+    *,
+    progress: Callable[[BuildStage], None] | None = None,
+) -> tuple[int, int]:
+    """각 피처 조합의 월별 결과를 덮어쓰기 없이 저장합니다."""
+    report = progress if progress is not None else lambda stage: None
+    report(BuildStage.INPUTS)
+    legacy = features is None
+    requested = DEFAULT_FEATURES if legacy else features
+    if unknown := set(requested) - FEATURE_LABELS.keys():
+        raise ValueError(f"지원하지 않는 피처입니다. {', '.join(sorted(unknown))}")
+    inputs = find_month_inputs(drive, month)
+    if inputs.missing_required:
+        missing = ", ".join(REQUIRED_LABELS[key] for key in inputs.missing_required)
+        raise ValueError(f"선택한 월의 필수 입력을 사용할 수 없습니다. {missing}")
+    missing_features = [key for key in requested if key not in inputs.files]
+    if legacy:
+        missing_features = [key for key in missing_features if key != "precipitation"]
+    if missing_features:
+        missing = ", ".join(FEATURE_LABELS[key] for key in missing_features)
+        raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
+    selected = tuple(
+        key for key in FEATURE_LABELS if key in requested and key in inputs.files
+    )
+    parent = output_dir if legacy else output_dir / feature_profile(selected)
+    destination = parent / month
+    if destination.exists():
+        raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
+
+    report(BuildStage.FEATURES)
+    with TemporaryDirectory(prefix="moduta-month-") as temp:
+        scratch = Path(temp)
+        feature_path, targets = (
+            scratch / "features.parquet",
+            scratch / "targets.parquet",
+        )
+        with duckdb.connect(
+            config={"temp_directory": str(scratch), "memory_limit": "1GB"}
+        ) as db:
+            write_features(db, inputs, selected, feature_path, legacy=legacy)
+            feature_count = pq.read_metadata(feature_path).num_rows
+            if not feature_count:
+                raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
+            report(BuildStage.TARGETS)
+            write_targets(
+                db, inputs.files["rentals"], inputs.start, inputs.end, targets
+            )
+        target_count = pq.read_metadata(targets).num_rows
+        report(BuildStage.SAVE)
+        used = tuple(
+            dict.fromkeys(
+                path
+                for key in (*REQUIRED_LABELS, *selected)
+                for path in inputs.files[key]
+            )
+        )
+        metadata = {
+            "month": month,
+            "feature_groups": selected,
+            "feature_rows": feature_count,
+            "target_rows": target_count,
+            "weather_lag_minutes": WEATHER_LAG_MINUTES
+            if {"weather", "precipitation"}.intersection(selected)
+            else None,
+            "transit_history_days": TRANSIT_HISTORY_DAYS
+            if {"bus", "subway"}.intersection(selected)
+            else None,
+            "events_retrospective": "events" in selected,
+            "target_basis": "three consecutive recorded buckets; absent buckets are unknown",
+            "source_files": [str(path.relative_to(drive)) for path in used],
+        }
+        manifest = scratch / "manifest.json"
+        manifest.write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        # 복사가 끝난 결과만 완성된 월 폴더 이름으로 게시합니다.
+        parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=parent, prefix=".publish-") as temp_out:
+            ready = Path(temp_out) / month
+            ready.mkdir()
+            for file in (feature_path, targets, manifest):
+                shutil.copyfile(file, ready / file.name)
+            ready.rename(destination)
+    return feature_count, target_count
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--drive-root", required=True, type=Path)
+    parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
+    parser.add_argument("--month", required=True)
+    parser.add_argument("--features", nargs="*", choices=tuple(FEATURE_LABELS))
+    args = parser.parse_args()
+    selected = tuple(args.features) if args.features is not None else None
+    try:
+        features, targets = build_monthly_dataset(
+            args.drive_root, args.output_dir, args.month, selected
+        )
+    except (OSError, ValueError, duckdb.Error) as exc:
+        parser.exit(1, f"오류: {exc}\n")
+    print(f"{args.month} 저장 · 피처 {features:,}행 · 정답 {targets:,}행")
+
+
+if __name__ == "__main__":
+    main()
