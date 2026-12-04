@@ -285,7 +285,6 @@ def validation_workspace(
 
             timer = ui.timer(0.2, sync_progress)
             root = get_drive()
-            inventory = root / "processed/bike/seoul/inventory" if root else None
             try:
                 report = await run.io_bound(
                     evaluate_saved_model,
@@ -293,7 +292,6 @@ def validation_workspace(
                     Path(path),
                     first,
                     last,
-                    inventory_dir=inventory,
                     progress=messages.put,
                     record_to=models_dir,
                     operator=operator,

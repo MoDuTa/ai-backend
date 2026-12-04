@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
 from ai_backend.training.model_c_data import TARGETS
 from ai_backend.training.model_c_metrics import METRICS
 from ai_backend.training.run_history import Operator
@@ -167,11 +168,15 @@ def read_report(path: Path, profile: str) -> dict | None:
             if not isinstance(samples, int) or samples < 0:
                 raise ValueError(f"검증 행 수가 올바르지 않습니다. {key}")
             metrics[key] = {"mae": value, "samples": samples}
+            if key == "inventory_60":
+                for field in ("rmse", "bias"):
+                    if field in metric:
+                        metrics[key][field] = finite_value(metric[field])
         return metrics
 
     try:
         report = read_json(path)
-        return {
+        result = {
             "profile": profile,
             "overall": metric_row(report["overall"]),
             "monthly": {
@@ -182,6 +187,78 @@ def read_report(path: Path, profile: str) -> dict | None:
             "inventory_notes": report.get("inventory_notes", []),
         }
     except (OSError, AttributeError, KeyError, TypeError, ValueError):
+        return None
+    if comparison := read_inventory_comparison(report.get("inventory_comparison")):
+        result["inventory_comparison"] = comparison
+    return result
+
+
+def finite_value(value: object) -> float | int | None:
+    if value is not None and (
+        not isinstance(value, (float, int)) or not math.isfinite(value)
+    ):
+        raise ValueError("재고 비교 지표는 유한한 수여야 합니다.")
+    return value
+
+
+def sample_count(value: object) -> int:
+    if not isinstance(value, int) or value < 0:
+        raise ValueError("재고 비교 행 수가 올바르지 않습니다.")
+    return value
+
+
+def read_inventory_comparison(report: object) -> dict | None:
+    def score(row: dict, *, stock_coverage: bool) -> dict:
+        fields = {
+            method: {
+                "samples": sample_count(row[method]["samples"]),
+                **{
+                    metric: finite_value(row[method][metric])
+                    for metric in ("mae", "rmse", "bias")
+                },
+            }
+            for method in METHODS
+        }
+        samples = sample_count(row["samples"])
+        if any(metric["samples"] != samples for metric in fields.values()):
+            raise ValueError("기준별 공통 표본 수가 다릅니다.")
+        result = {
+            "samples": samples,
+            **fields,
+            "improvement_pct": {
+                method: finite_value(row["improvement_pct"][method])
+                for method in ("persistence", "historical")
+            },
+        }
+        if stock_coverage:
+            candidates = sample_count(row["candidate_samples"])
+            observed = sample_count(row["observed_samples"])
+            if not samples <= observed <= candidates:
+                raise ValueError("재고 비교 표본 범위를 확인하세요.")
+            result.update(
+                candidate_samples=candidates,
+                observed_samples=observed,
+                observation_coverage_pct=finite_value(row["observation_coverage_pct"]),
+            )
+        return result
+
+    if not isinstance(report, dict):
+        return None
+    try:
+        return {
+            "history_days": sample_count(report["history_days"]),
+            "overall": score(report["overall"], stock_coverage=True),
+            "monthly": {
+                month: score(row, stock_coverage=True)
+                for month, row in report["monthly"].items()
+                if MONTH_PATTERN.fullmatch(month)
+            },
+            "periods": {
+                period: score(report["periods"][period], stock_coverage=False)
+                for period in (*PERIODS, "other")
+            },
+        }
+    except (AttributeError, KeyError, TypeError, ValueError):
         return None
 
 

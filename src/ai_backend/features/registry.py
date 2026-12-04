@@ -59,6 +59,7 @@ WEATHER_FILES = SOURCES["weather"].pattern
 PRECIPITATION_FILES = SOURCES["precipitation"].pattern
 HOLIDAY_FILES = SOURCES["holidays"].pattern
 RENTAL_COUNTS = PurePosixPath(SOURCES["rentals"].pattern).parent.as_posix()
+INVENTORY_COUNTS = PurePosixPath(SOURCES["inventory"].pattern).parent.as_posix()
 NEARBY_TRANSIT = PurePosixPath(SOURCES["nearby_transit"].pattern).parent.as_posix()
 STATION_EVENTS = PurePosixPath(SOURCES["event_schedule"].pattern).parents[1].as_posix()
 SDOT_FEATURE_FILE = SOURCES[FEATURE_SOURCES["population_sdot"][0]].pattern

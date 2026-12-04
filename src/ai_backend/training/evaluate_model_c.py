@@ -208,6 +208,7 @@ def evaluate_saved_model(
     end: str,
     *,
     inventory_dir: Path | None = None,
+    rental_dir: Path | None = None,
     progress: Callable[[str], None] | None = None,
     record_to: Path | None = None,
     operator: Operator | None = None,
@@ -293,7 +294,11 @@ def evaluate_saved_model(
             months,
             scoring,
             inventory_dir,
-            lambda month: progress(f"{month} 검증 MAE 계산 중") if progress else None,
+            lambda month: (
+                progress(f"{month} 검증 지표와 기준 모델 계산 중") if progress else None
+            ),
+            rental_dir=rental_dir,
+            drive_root=share_drive,
         )
         result = {"run_id": run.version, "profile": run.profile, **scores}
         if tracking is not None and record_to is not None:

@@ -310,16 +310,12 @@ def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
         event = Progress("data", "학습 실행 준비 중")
         show_progress(event)
         queue: SimpleQueue[Progress] = SimpleQueue()
-        inventory_dir = (
-            source_root / "processed/bike/seoul/inventory" if source_root else None
-        )
         worker = asyncio.create_task(
             run.io_bound(
                 train_model_c,
                 output_dir,
                 models_dir,
                 selection,
-                inventory_dir=inventory_dir,
                 progress=queue.put,
                 operator=operator,
                 share_drive=source_root,

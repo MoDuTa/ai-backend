@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
@@ -89,13 +90,23 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         datasets, inventory = make_training_fixture(root)
         selection = Selection("features-base", ("2024-01",), "2024-02", "2024-03")
         drive = root / "drive"
-        drive.mkdir()
+        stock = drive / INVENTORY_COUNTS
+        stock.parent.mkdir(parents=True)
+        shutil.copytree(inventory, stock)
+        rentals = drive / RENTAL_COUNTS
+        rentals.mkdir()
+        duckdb.sql(
+            """
+            SELECT '1' AS station_no, t AS bucket_start_kst, 0 AS rental_count, 0 AS return_count
+            FROM range(TIMESTAMP '2024-01-25 07:00', TIMESTAMP '2024-01-25 08:00',
+                       INTERVAL '10 minutes') AS slots(t)
+            """
+        ).write_parquet(str(rentals / "2024-01.parquet"))
         events = []
         result = train_model_c(
             datasets,
             root / "models",
             selection,
-            inventory_dir=inventory,
             rounds=6,
             progress=events.append,
             operator=Operator("ai-01", "팀원 A"),
@@ -136,6 +147,12 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert report["overall"]["inventory_60"]["samples"] == 1, report[
             "inventory_notes"
         ]
+        comparison = report["inventory_comparison"]
+        assert comparison["overall"]["samples"] == 1
+        assert comparison["overall"]["observed_samples"] == 1
+        assert comparison["overall"]["persistence"]["mae"] == 1
+        assert comparison["overall"]["historical"]["mae"] == 1
+        assert comparison["periods"]["morning"]["samples"] == 1
         for key in ("rental_0_30", "return_0_60", "inventory_60"):
             scores = [month[key] for month in monthly.values() if month[key]["samples"]]
             samples = sum(score["samples"] for score in scores)
@@ -150,6 +167,7 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert not skipped and len(runs) == 1 and runs[0].source == "공유 Drive"
         assert runs[0].operator == Operator("ai-01", "팀원 A")
         assert saved_report(runs[0])["overall"] == report["overall"]
+        assert saved_report(runs[0])["inventory_comparison"] == comparison
         assert publish_run(result, drive) == folder
         recorded_client = tracking_client(root / "tracking")
         recorded = recorded_client.get_run(manifest["mlflow_run_id"])
@@ -158,6 +176,10 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert recorded.data.tags["moduta.operator_id"] == "ai-01"
         assert recorded.data.params["rounds"] == "6"
         assert recorded.data.metrics["validation/inventory_60/samples"] == 1
+        assert (
+            recorded.data.metrics["validation/inventory_60_comparison/historical/mae"]
+            == 1
+        )
         assert {item.dataset.name for item in recorded.inputs.dataset_inputs} == {
             f"features-base/{month}" for month in ("2024-01", "2024-02", "2024-03")
         }
@@ -197,13 +219,13 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
             shared,
             "2024-02",
             "2024-03",
-            inventory_dir=inventory,
             operator=Operator("ai-02", "팀원 B"),
             record_to=root / "models",
             tracking_dir=root / "other-tracking",
             share_drive=drive,
         )
         assert rescored["overall"] == report["overall"]
+        assert rescored["inventory_comparison"] == comparison
         assert not rescored["record_warning"]
         eval_id = rescored["evaluation_id"]
         eval_folder = drive / "models" / "evaluations" / result.name / eval_id
@@ -216,6 +238,7 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         label, saved = evaluations[f"evaluated:{result.name}:{eval_id}"]
         assert "팀원 B (ai-02)" in label
         assert saved["overall"] == report["overall"]
+        assert saved["inventory_comparison"] == comparison
         with pytest.raises(ValueError, match="앞서야"):
             evaluate_saved_model(runs[0], shared, "2024-01", "2024-01")
 

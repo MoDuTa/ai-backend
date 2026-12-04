@@ -4,15 +4,28 @@ from collections.abc import Callable
 
 from nicegui import ui
 
+from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
 from ai_backend.training.train_model_c import MODEL_LABELS, Progress
+
+INVENTORY_LABELS = {
+    "model_c": "모델 C",
+    "persistence": "현재 재고 유지",
+    "historical": "평소 이용량 반영",
+}
+PERIOD_LABELS = {
+    "overnight": "새벽",
+    "morning": "출근 시간대",
+    "evening": "퇴근 시간대",
+    "other": "기타 시간대",
+}
 
 
 def progress_panel() -> Callable[[Progress], None]:
     steps = {
         "data": ("데이터 검증", "rule"),
         "fit": ("모델 4개 학습", "model_training"),
-        "score": ("검증 MAE 계산", "analytics"),
+        "score": ("검증 지표와 기준 모델 계산", "analytics"),
         "save": ("모델·검증 결과 저장", "save"),
     }
     badges = {}
@@ -60,6 +73,60 @@ def progress_panel() -> Callable[[Progress], None]:
     return update
 
 
+def formatted(value: float | None, unit: str = "") -> str:
+    return f"{value:.2f}{unit}" if value is not None else "산출 불가"
+
+
+def inventory_details(comparison: dict) -> None:
+    overall = comparison["overall"]
+    coverage = formatted(overall["observation_coverage_pct"], "%")
+    ui.label(
+        f"양쪽 정각 실측 {overall['observed_samples']:,} / "
+        f"{overall['candidate_samples']:,}행 · 확보율 {coverage}"
+    ).classes("text-sm")
+    if not overall["samples"]:
+        ui.label(
+            "양쪽 정각 실측과 평소 이용량이 모두 있는 공통 표본이 없습니다."
+        ).classes("subtle")
+        return
+    ui.label(f"세 방법의 공통 표본 {overall['samples']:,}행").classes("font-semibold")
+    columns = [
+        {"name": key, "label": title, "field": key, "align": "left"}
+        for key, title in (
+            ("method", "예측 방법"),
+            ("mae", "MAE (대)"),
+            ("rmse", "RMSE (대)"),
+            ("bias", "평균 편향 (대)"),
+            ("gain", "이 기준 대비 모델 C 개선율"),
+        )
+    ]
+    ui.table(
+        columns=columns,
+        rows=[
+            {
+                "method": INVENTORY_LABELS[method],
+                **{
+                    key: formatted(overall[method][key])
+                    for key in ("mae", "rmse", "bias")
+                },
+                "gain": formatted(overall["improvement_pct"][method], "%")
+                if method != "model_c"
+                else "—",
+            }
+            for method in METHODS
+        ],
+        row_key="method",
+    ).props("flat bordered dense").classes("w-full")
+    with ui.expansion("시간대별 공통 표본과 MAE", icon="schedule").classes("w-full"):
+        for period, title in PERIOD_LABELS.items():
+            row = comparison["periods"][period]
+            details = " · ".join(
+                f"{INVENTORY_LABELS[method]} {formatted(row[method]['mae'], '대')}"
+                for method in METHODS
+            )
+            ui.label(f"{title} · {row['samples']:,}행 · {details}").classes("text-sm")
+
+
 def comparison_panel(
     reports: dict[str, dict],
     labels: dict[str, str],
@@ -77,10 +144,18 @@ def comparison_panel(
             key: f"{label} · {TARGET_BASIS_LABELS.get(reports[key].get('target_basis'), '정답 기준 미기록')}"
             for key, label in labels.items()
         }
+        initial = latest if latest in reports else next(iter(reports))
+        initial_inventory = (
+            reports[initial]
+            .get("inventory_comparison", {})
+            .get("overall", {})
+            .get("samples", 0)
+            > 0
+        )
         selected_runs = (
             ui.select(
                 labels,
-                value=[latest if latest in reports else next(iter(reports))],
+                value=[initial],
                 label="학습 실행",
                 multiple=True,
             )
@@ -95,11 +170,11 @@ def comparison_panel(
         with ui.row().classes("w-full items-center justify-between gap-2"):
             metric = ui.toggle(
                 {"rental": "대여량", "return": "반납량", "inventory": "실측 재고"},
-                value="rental",
+                value="inventory" if initial_inventory else "rental",
             ).props("dense no-caps")
-            horizon = ui.toggle({30: "30분", 60: "60분"}, value=30).props(
-                "dense no-caps"
-            )
+            horizon = ui.toggle(
+                {30: "30분", 60: "60분"}, value=60 if initial_inventory else 30
+            ).props("dense no-caps")
         summary = ui.label().classes("subtle")
         chart = ui.echart(
             {
@@ -133,19 +208,44 @@ def comparison_panel(
             )
             show_inventory = mode != "inventory" or minutes == 60
             chart.options["xAxis"]["data"] = months
-            chart.options["series"] = [
-                {
-                    "name": labels[run],
-                    "type": "line",
-                    "data": [
-                        reports[run]["monthly"].get(month, {}).get(key, {}).get("mae")
-                        for month in months
-                    ],
-                    "showSymbol": True,
-                }
-                for run in selected
-                if show_inventory
-            ]
+            series = []
+            for run in selected if show_inventory else ():
+                report = reports[run]
+                comparison = (
+                    report.get("inventory_comparison", {})
+                    if mode == "inventory"
+                    else {}
+                )
+                if comparison and comparison["overall"]["samples"]:
+                    for method in METHODS:
+                        series.append(
+                            {
+                                "name": f"{INVENTORY_LABELS[method]} · {labels[run]}",
+                                "type": "line",
+                                "lineStyle": {
+                                    "type": "solid" if method == "model_c" else "dashed"
+                                },
+                                "data": [
+                                    comparison["monthly"]
+                                    .get(month, {})
+                                    .get(method, {})
+                                    .get("mae")
+                                    for month in months
+                                ],
+                            }
+                        )
+                else:
+                    series.append(
+                        {
+                            "name": labels[run],
+                            "type": "line",
+                            "data": [
+                                report["monthly"].get(month, {}).get(key, {}).get("mae")
+                                for month in months
+                            ],
+                        }
+                    )
+            chart.options["series"] = series
             chart.update()
             overall.clear()
             if not selected:
@@ -167,13 +267,20 @@ def comparison_panel(
                         if value is not None
                         else "평가 가능한 관측 없음"
                     )
+                    if mode == "inventory" and value is not None:
+                        text = f"전체 실측 표본 MAE {text}"
                     ui.label(f"{labels[run]} · {text}").classes(
                         "font-semibold break-words"
                     )
-                    if mode == "inventory" and report.get("inventory_notes"):
-                        ui.label("일부 월의 정각 재고 파일을 읽지 못했습니다.").classes(
-                            "subtle"
-                        )
+                    if mode == "inventory":
+                        if comparison := report.get("inventory_comparison"):
+                            inventory_details(comparison)
+                        if notes := report.get("inventory_notes"):
+                            with ui.expansion("평가 입력 확인", icon="info").classes(
+                                "w-full"
+                            ):
+                                for note in notes:
+                                    ui.label(str(note)).classes("subtle break-all")
                     with ui.expansion("구간별 모델 MAE", icon="analytics").classes(
                         "w-full"
                     ):
@@ -187,7 +294,13 @@ def comparison_panel(
                             )
                             ui.label(f"{title} · {value}")
 
+        def change_metric() -> None:
+            if metric.value == "inventory":
+                horizon.set_value(60)
+            horizon.set_enabled(metric.value != "inventory")
+            refresh_chart()
+
         selected_runs.on_value_change(refresh_chart)
-        metric.on_value_change(refresh_chart)
+        metric.on_value_change(change_metric)
         horizon.on_value_change(refresh_chart)
-        refresh_chart()
+        change_metric()

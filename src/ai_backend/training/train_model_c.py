@@ -132,6 +132,7 @@ def train_model_c(
     selection: Selection,
     *,
     inventory_dir: Path | None = None,
+    rental_dir: Path | None = None,
     rounds: int = DEFAULT_ROUNDS,
     progress: Callable[[Progress], None] | None = None,
     operator: Operator | None = None,
@@ -277,8 +278,10 @@ def train_model_c(
                 lightgbm_scoring(fields, joins, len(columns), models, threads),
                 inventory_dir,
                 lambda month: report(
-                    Progress("score", f"{month} 검증 데이터로 MAE 계산 중", 4, 1)
+                    Progress("score", f"{month} 검증 지표와 기준 모델 계산 중", 4, 1)
                 ),
+                rental_dir=rental_dir,
+                drive_root=share_drive,
             )
 
         report(Progress("save", "모델과 검증 결과 저장 중", 4, 1))
@@ -359,6 +362,9 @@ def main() -> None:
     parser.add_argument("--validation-end", required=True)
     parser.add_argument("--inventory-dir", type=Path)
     parser.add_argument(
+        "--rental-dir", type=Path, help="기준 모델용 월별 10분 대여·반납 집계 폴더"
+    )
+    parser.add_argument(
         "--drive-root", type=Path, help="완료 실행을 게시할 공유 Drive bike-ai 폴더"
     )
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
@@ -378,6 +384,7 @@ def main() -> None:
             args.models_dir,
             selection,
             inventory_dir=args.inventory_dir,
+            rental_dir=args.rental_dir,
             rounds=args.rounds,
             progress=lambda event: print(event.message, flush=True),
             share_drive=drive_root,

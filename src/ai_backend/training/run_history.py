@@ -20,6 +20,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.training.inventory_benchmarks import METHODS
 
 EXPERIMENT = "moduta-model-c"
 RUN_TAG = "moduta.run_id"
@@ -143,6 +144,35 @@ class TrackedRun:
                 for key, value in row.items()
                 if value is not None
             )
+        if comparison := report.get("inventory_comparison"):
+            prefix = "validation/inventory_60_comparison"
+            for scope, step, row in (
+                (prefix, 0, comparison["overall"]),
+                *(
+                    (f"{prefix}/monthly", int(month.replace("-", "")), values)
+                    for month, values in comparison["monthly"].items()
+                ),
+                *(
+                    (f"{prefix}/periods/{period}", 0, values)
+                    for period, values in comparison["periods"].items()
+                ),
+            ):
+                points.extend(
+                    Metric(f"{scope}/{key}", value, finished, step)
+                    for key in (
+                        "samples",
+                        "candidate_samples",
+                        "observed_samples",
+                        "observation_coverage_pct",
+                    )
+                    if (value := row.get(key)) is not None
+                )
+                points.extend(
+                    Metric(f"{scope}/{method}/{key}", value, finished, step)
+                    for method in (*METHODS, "improvement_pct")
+                    for key, value in row[method].items()
+                    if value is not None
+                )
         # MLflow accepts at most 1,000 metric points per batch.
         for start in range(0, len(points), 1000):
             self.client.log_batch(self.id, metrics=points[start : start + 1000])
