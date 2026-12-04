@@ -1,0 +1,524 @@
+"""Show the dataset catalog and run the monthly dataset builder from NiceGUI."""
+
+import csv
+import json
+from collections.abc import Callable
+from functools import partial
+from pathlib import Path
+from queue import Empty, SimpleQueue
+from zipfile import BadZipFile
+
+import duckdb
+from nicegui import run, ui
+
+from ai_backend.features.build_monthly_dataset import (
+    GROUP_OUTPUT_COLUMNS,
+    BuildStage,
+    build_monthly_dataset,
+)
+from ai_backend.features.dataset_catalog import (
+    DEFAULT_FEATURES,
+    FEATURE_LABELS,
+    MONTH_PATTERN,
+    RENTAL_COUNTS,
+    CatalogEntry,
+    feature_profile,
+    list_datasets,
+    preview_row,
+)
+from ai_backend.features.monthly_inputs import (
+    REQUIRED_LABELS,
+    MonthInputs,
+    find_month_inputs,
+)
+
+DRIVE_STORAGE_KEY = "moduta-drive-root"
+STAGE_LABELS = {
+    BuildStage.INPUTS: "입력 확인",
+    BuildStage.FEATURES: "피처 생성",
+    BuildStage.TARGETS: "정답 생성",
+    BuildStage.SAVE: "파일 저장",
+}
+COLUMN_MEANINGS = {
+    "station_no": "따릉이 대여소 번호",
+    "prediction_at_kst": "예측 기준 시각 (한국시간)",
+    "snapshot_month": "대여소 기준판의 기준월",
+    "nx": "기상청 격자 X 좌표",
+    "ny": "기상청 격자 Y 좌표",
+    "weekday": "요일 (월요일 1, 일요일 7)",
+    "slot_10min": "하루 중 10분 구간 번호 (00:00은 0, 23:50은 143)",
+    "target_rental_0_30": "기준 시각 후 0~30분 실제 대여 건수",
+    "target_return_0_30": "기준 시각 후 0~30분 실제 반납 건수",
+    "target_rental_30_60": "기준 시각 후 30~60분 실제 대여 건수",
+    "target_return_30_60": "기준 시각 후 30~60분 실제 반납 건수",
+    "is_holiday": "공휴일 여부",
+    "holiday_name": "공휴일 이름",
+    "is_substitute_holiday": "대체공휴일 여부",
+    "temperature_c": "기온 (°C)",
+    "precipitation_1h_mm": "1시간 강수량 (mm)",
+    "relative_humidity_pct": "상대습도 (%)",
+    "wind_speed_ms": "풍속 (m/s)",
+    "precipitation_type": "강수형태 코드 (비·눈 등)",
+    "bus_avg_boardings": "같은 요일·시간대의 주변 버스 평균 승차 인원",
+    "bus_avg_alightings": "같은 요일·시간대의 주변 버스 평균 하차 인원",
+    "subway_avg_boardings": "같은 요일·시간대의 주변 지하철 평균 승차 인원",
+    "subway_avg_alightings": "같은 요일·시간대의 주변 지하철 평균 하차 인원",
+    "nearby_scheduled_event_count": "대여소 주변의 당일 예정 행사 수",
+}
+
+
+def dataset_workspace(
+    drive: Path | None,
+    output_dir: Path,
+    on_generated: Callable[[str], None],
+    on_source_changed: Callable[[Path | None], None],
+) -> None:
+    entries: list[CatalogEntry] = []
+    connected_root: Path | None = None
+    month_inputs: MonthInputs | None = None
+    choice_request = 0
+    reload_request = 0
+    busy = False
+    preferred = set(DEFAULT_FEATURES)
+    completed: set[tuple[str, str]] = set()
+    feature_boxes: list[ui.checkbox] = []
+    with ui.element("main").classes("catalog-layout"):
+        with ui.element("section").classes("dashboard-card"):
+            ui.html("<h2>데이터 목록 및 생성</h2>").classes("catalog-title")
+            with ui.row().classes("w-full items-center gap-2"):
+                drive_field = (
+                    ui.input("공유 Drive의 bike-ai 폴더", value=str(drive or ""))
+                    .props("outlined dense")
+                    .classes("flex-1 min-w-[200px]")
+                )
+                refresh = ui.button("목록 새로고침", icon="refresh").props(
+                    "outline no-caps"
+                )
+            connection_text = ui.label().classes("subtle").props('aria-live="polite"')
+            with ui.row().classes("w-full items-center gap-2"):
+                month_field = (
+                    ui.select([], label="생성할 월")
+                    .props("outlined dense")
+                    .classes("w-36")
+                )
+                generate = (
+                    ui.button("월별 데이터셋 생성", icon="play_arrow")
+                    .props("unelevated no-caps")
+                    .disable()
+                )
+            with ui.column().classes("w-full gap-2") as build_status:
+                build_text = (
+                    ui.label()
+                    .classes("font-semibold")
+                    .props('role="status" aria-live="polite"')
+                )
+                with ui.row().classes("w-full gap-1 no-wrap"):
+                    build_bars = {
+                        step: ui.linear_progress(value=0, show_value=False)
+                        .props(f'rounded size="7px" aria-label="{label}"')
+                        .classes("flex-1")
+                        for step, label in STAGE_LABELS.items()
+                    }
+                build_detail = ui.label().classes("subtle break-all")
+            build_status.set_visibility(False)
+            input_box = ui.column().classes("w-full gap-1")
+            duplicate_status = ui.label().classes("subtle").props('aria-live="polite"')
+            ui.separator()
+            with ui.row().classes("w-full items-center justify-between gap-2"):
+                ui.label("보유 데이터").classes("font-bold")
+                filter_kind = ui.toggle(
+                    ["전체", "학습", "정제", "원본"], value="전체"
+                ).props("dense no-caps")
+            table = ui.column().classes("w-full gap-0 catalog-list")
+        with ui.element("section").classes("dashboard-card"):
+            detail = ui.column().classes("w-full gap-3")
+            with detail:
+                ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
+                ui.label("목록에서 데이터를 선택하세요.").classes("subtle")
+
+    async def show_detail(entry: CatalogEntry) -> None:
+        detail.clear()
+        with detail:
+            ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
+            ui.label(entry.name).classes("text-lg font-bold break-words")
+            ui.label(entry.description).classes("text-sm leading-relaxed")
+            ui.label(f"수록 기간 · {entry.period}").classes("subtle")
+            if not entry.files:
+                ui.label("현재 연결된 폴더에 표시할 파일이 없습니다.").classes("subtle")
+                return
+            names = {
+                str(path): f"{path.parent.name}/{path.name}" for path in entry.files
+            }
+            selected_file = (
+                ui.select(
+                    names, value=str(entry.files[-1]), label="예시 행을 읽을 파일"
+                )
+                .props("outlined dense options-dense")
+                .classes("w-full min-w-0")
+            )
+            row_box = ui.column().classes("w-full gap-0")
+        request_id = 0
+
+        async def load_row() -> None:
+            nonlocal request_id
+            request_id += 1
+            current_request = request_id
+            selected = selected_file.value
+            if selected not in names:
+                return
+            row_box.clear()
+            with row_box:
+                ui.label("실제 한 행 읽는 중…").classes("subtle")
+            try:
+                source, row = await run.io_bound(preview_row, Path(selected))
+            except (OSError, ValueError, KeyError, csv.Error, BadZipFile) as exc:
+                if not row_box.is_deleted and current_request == request_id:
+                    row_box.clear()
+                    with row_box:
+                        ui.label(f"미리보기를 읽을 수 없습니다. {exc}").classes(
+                            "text-sm text-negative break-all"
+                        )
+                return
+            if row_box.is_deleted or current_request != request_id:
+                return
+            row_box.clear()
+            with row_box:
+                ui.label("실제 한 행").classes("font-bold")
+                ui.label(source).classes("subtle break-all py-1")
+                if not row:
+                    ui.label("파일에 표시할 데이터 행이 없습니다.").classes("subtle")
+                for column, value in row.items():
+                    with ui.element("div").classes("preview-row"):
+                        with ui.column().classes("min-w-0 gap-0"):
+                            ui.label(str(column)).classes("font-semibold break-all")
+                            if meaning := COLUMN_MEANINGS.get(column):
+                                ui.label(meaning).classes("subtle")
+                        ui.label("NULL" if value is None else str(value)).classes(
+                            "break-all"
+                        )
+
+        selected_file.on_value_change(load_row)
+        await load_row()
+
+    def show_entries() -> None:
+        table.clear()
+        visible = [
+            entry
+            for entry in entries
+            if entry.files and filter_kind.value in ("전체", entry.kind)
+        ]
+        with table:
+            with ui.element("div").classes("catalog-list-row catalog-list-head"):
+                for label in ("데이터", "구분", "수록 기간", "파일"):
+                    ui.label(label)
+            if not visible:
+                ui.label("표시할 데이터가 없습니다.").classes("subtle p-3")
+            for entry in visible:
+                with ui.element("div").classes("catalog-list-row"):
+                    ui.button(entry.name, on_click=partial(show_detail, entry)).props(
+                        "flat no-caps align=left"
+                    ).classes("justify-start text-left min-w-0")
+                    ui.label(entry.kind).classes("subtle")
+                    ui.label(entry.period).classes("text-sm break-words")
+                    ui.label(str(len(entry.files))).classes("subtle")
+
+    def selected_groups() -> tuple[str, ...]:
+        if month_inputs is None:
+            return ()
+        return tuple(
+            key
+            for key in FEATURE_LABELS
+            if key in month_inputs.files and key in preferred
+        )
+
+    def update_generate() -> None:
+        ready = month_inputs is not None and not month_inputs.missing_required
+        exists = (feature_profile(selected_groups()), month_field.value) in completed
+        generate.set_enabled(ready and not busy and not exists)
+        duplicate_status.set_text(
+            "이 월의 같은 피처 조합이 이미 생성됐습니다." if ready and exists else ""
+        )
+
+    def select_feature(key: str, value: bool) -> None:
+        if value:
+            preferred.add(key)
+        else:
+            preferred.discard(key)
+        update_generate()
+
+    def show_month_inputs(message: str = "") -> None:
+        input_box.clear()
+        feature_boxes.clear()
+        with input_box:
+            ui.label("사용 가능 입력").classes("font-bold")
+            if message:
+                ui.label(message).classes("subtle")
+                return
+            if month_inputs is None:
+                return
+            if month_inputs.missing_required:
+                labels = ", ".join(
+                    REQUIRED_LABELS[key] for key in month_inputs.missing_required
+                )
+                ui.label(f"필수 입력을 사용할 수 없습니다. {labels}").classes(
+                    "text-negative text-sm"
+                )
+            for key, title in (REQUIRED_LABELS | FEATURE_LABELS).items():
+                if key not in month_inputs.files:
+                    continue
+                required = key in REQUIRED_LABELS
+                checkbox = ui.checkbox(title, value=required or key in preferred).props(
+                    "dense"
+                )
+                if required:
+                    checkbox.disable()
+                else:
+                    feature_boxes.append(checkbox)
+                    checkbox.set_enabled(not busy)
+                    checkbox.on_value_change(
+                        lambda event, feature=key: select_feature(feature, event.value)
+                    )
+                with ui.column().classes("w-full gap-1 pl-7 pb-2"):
+                    for path in month_inputs.files[key]:
+                        ui.label(f"파일 · {path.parent.name}/{path.name}").classes(
+                            "subtle break-all"
+                        )
+                    if key == "rentals":
+                        evidence = month_inputs.files.get("target_evidence", ())
+                        ui.label(
+                            "정답 근거 · " + ", ".join(path.name for path in evidence)
+                            if evidence
+                            else "운영·수집 근거 없이 집계에 기록된 구간만 사용합니다."
+                        ).classes("subtle break-all")
+                    with ui.row().classes("w-full items-center gap-1"):
+                        title = {
+                            "stations": "기본 피처·키",
+                            "rentals": "생성하는 정답 컬럼",
+                        }
+                        ui.label(title.get(key, "추가 피처 컬럼")).classes(
+                            "subtle mr-1"
+                        )
+                        for column in GROUP_OUTPUT_COLUMNS[key]:
+                            with ui.row().classes(
+                                "max-w-full items-baseline gap-x-2 gap-y-0 rounded bg-slate-100 px-2 py-0.5"
+                            ):
+                                ui.label(column).classes("font-mono text-xs break-all")
+                                if meaning := COLUMN_MEANINGS.get(column):
+                                    ui.label(meaning).classes("text-xs")
+                if key == "events":
+                    ui.label(
+                        "보관된 일정 기준. 당시 공개 시점은 확인되지 않았습니다."
+                    ).classes("subtle pl-7")
+
+    async def load_month_options() -> None:
+        nonlocal choice_request, month_inputs
+        choice_request += 1
+        request = choice_request
+        root, month = connected_root, month_field.value
+        month_inputs = None
+        update_generate()
+        if root is None or month is None:
+            show_month_inputs(
+                "연결된 폴더에 월별 10분 대여·반납 집계가 없습니다."
+                if root is not None and not month_field.options
+                else "생성할 월을 선택하세요."
+            )
+            return
+        show_month_inputs("선택한 월의 입력을 확인하는 중…")
+        try:
+            discovered = await run.io_bound(find_month_inputs, root, month)
+        except (OSError, ValueError, duckdb.Error) as exc:
+            if request == choice_request:
+                show_month_inputs(str(exc))
+            return
+        if request == choice_request:
+            month_inputs = discovered
+            show_month_inputs()
+            update_generate()
+
+    async def reload_entries() -> None:
+        nonlocal entries, connected_root, completed, month_inputs
+        nonlocal choice_request, reload_request
+        reload_request += 1
+        request = reload_request
+        choice_request += 1
+        month_inputs = None
+        previous_root = connected_root
+        value = (drive_field.value or "").strip().strip('"')
+        refresh.disable()
+        month_field.disable()
+        generate.disable()
+        connection_text.set_text("데이터 목록 확인 중…")
+        try:
+            try:
+                candidate = Path(value).expanduser().resolve() if value else None
+                scanned = await run.io_bound(list_datasets, candidate, output_dir)
+            except (OSError, ValueError, KeyError) as exc:
+                if request != reload_request:
+                    return
+                scanned = await run.io_bound(list_datasets, None, output_dir)
+                if request != reload_request:
+                    return
+                connected_root = None
+                connection_text.set_text(str(exc))
+            else:
+                if request != reload_request:
+                    return
+                connected_root = candidate
+                if candidate:
+                    ui.run_javascript(
+                        f"localStorage.setItem({json.dumps(DRIVE_STORAGE_KEY)}, {json.dumps(str(candidate))})"
+                    )
+                else:
+                    ui.run_javascript(
+                        f"localStorage.removeItem({json.dumps(DRIVE_STORAGE_KEY)})"
+                    )
+                connection_text.set_text(
+                    "Drive 연결됨 · 수록 기간은 파일 구분 또는 날짜 열 기준"
+                    if candidate
+                    else "Drive 폴더를 입력하면 원본·정제 목록을 볼 수 있습니다."
+                )
+            entries = scanned
+        finally:
+            if request == reload_request and not busy:
+                refresh.enable()
+                month_field.enable()
+        on_source_changed(connected_root)
+        completed = {
+            (file.parent.parent.name, file.parent.name)
+            for entry in entries
+            if entry.kind == "학습"
+            for file in entry.files
+            if file.parent.parent != output_dir
+        }
+        available = [
+            path.stem
+            for entry in entries
+            if entry.kind == "정제"
+            for path in entry.files
+            if path.parent.name == Path(RENTAL_COUNTS).name
+            and MONTH_PATTERN.fullmatch(path.stem)
+        ]
+        chosen = month_field.value if month_field.value in available else None
+        if previous_root != connected_root:
+            chosen = None
+        unchanged = month_field.value == chosen
+        month_field.set_options(sorted(available), value=chosen)
+        show_entries()
+        if unchanged:
+            await load_month_options()
+
+    async def generate_month() -> None:
+        nonlocal busy
+        root, month = connected_root, month_field.value
+        if (
+            busy
+            or root is None
+            or month is None
+            or month_inputs is None
+            or month_inputs.missing_required
+        ):
+            return
+        selected = selected_groups()
+        profile = feature_profile(selected)
+        if (profile, month) in completed:
+            return
+        busy = True
+        update_generate()
+        refresh.disable()
+        month_field.disable()
+        drive_field.disable()
+        for checkbox in feature_boxes:
+            checkbox.disable()
+        updates: SimpleQueue[BuildStage] = SimpleQueue()
+        active_stage = BuildStage.INPUTS
+        build_detail.set_text("")
+        build_status.set_visibility(True)
+
+        def paint_bars(*, done: bool = False, failed: bool = False) -> None:
+            for step, bar in build_bars.items():
+                running = step == active_stage and not (done or failed)
+                if running:
+                    bar.props("indeterminate")
+                else:
+                    bar.props(remove="indeterminate")
+                error = failed and step == active_stage
+                bar.props("color=negative" if error else "color=primary")
+                bar.set_value(float(done or error or step < active_stage))
+
+        def show_running_stage() -> None:
+            build_text.set_text(
+                f"{active_stage} / {len(BuildStage)} · {month} {STAGE_LABELS[active_stage]} 중"
+            )
+            paint_bars()
+
+        def poll_stage() -> None:
+            nonlocal active_stage
+            previous = active_stage
+            try:
+                while True:
+                    active_stage = updates.get_nowait()
+            except Empty:
+                pass
+            if active_stage != previous:
+                show_running_stage()
+
+        show_running_stage()
+        timer = ui.timer(0.15, poll_stage)
+        try:
+            result = await run.io_bound(
+                build_monthly_dataset,
+                root,
+                output_dir,
+                month,
+                selected,
+                progress=updates.put,
+            )
+        except (OSError, ValueError, duckdb.Error) as exc:
+            poll_stage()
+            build_text.set_text(
+                f"{active_stage} / {len(BuildStage)} · {month} {STAGE_LABELS[active_stage]} 실패"
+            )
+            build_detail.set_text(str(exc))
+            paint_bars(failed=True)
+        else:
+            if result is not None:
+                features, targets = result
+                poll_stage()
+                paint_bars(done=True)
+                build_text.set_text(
+                    f"{len(BuildStage)} / {len(BuildStage)} · {month} 생성 완료 · "
+                    f"피처 {features:,}행 · 정답 {targets:,}행"
+                )
+                build_detail.set_text(f"저장 위치 · {output_dir / profile / month}")
+                await reload_entries()
+                on_generated(profile)
+        finally:
+            timer.cancel()
+            busy = False
+            refresh.enable()
+            month_field.enable()
+            drive_field.enable()
+            for checkbox in feature_boxes:
+                checkbox.enable()
+            update_generate()
+
+    async def initial_load() -> None:
+        if reload_request:
+            return
+        if drive is None:
+            initial_value = drive_field.value
+            saved = await ui.run_javascript(
+                f"return localStorage.getItem({json.dumps(DRIVE_STORAGE_KEY)})"
+            )
+            if reload_request or drive_field.value != initial_value:
+                return
+            if isinstance(saved, str):
+                drive_field.set_value(saved)
+        await reload_entries()
+
+    refresh.on_click(reload_entries)
+    generate.on_click(generate_month)
+    filter_kind.on_value_change(show_entries)
+    month_field.on_value_change(load_month_options)
+    ui.timer(0, initial_load, once=True)
