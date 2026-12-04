@@ -1,7 +1,7 @@
 """Find source files that contain usable input for a selected prediction month."""
 
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import duckdb
@@ -25,6 +25,31 @@ REQUIRED_LABELS = {
 }
 TRANSIT_HISTORY_DAYS = 56
 WEATHER_LAG_MINUTES = 60
+TARGET_EVIDENCE_FILES = (
+    "processed/bike/seoul/features/station_operation_intervals.parquet",
+    "processed/bike/seoul/features/rental_collection_intervals.parquet",
+)
+# 교통·행사 매핑과 같이 기준월과 게시 다음 날 중 늦은 날부터 적용합니다.
+STATION_SNAPSHOTS_SQL = """
+WITH stations AS (
+    SELECT snapshot_month, try_cast(portal_modified_date AS DATE) AS published_on,
+           ltrim(trim(station_no), '0') AS station_no, nx, ny
+    FROM read_csv(?, header=true, all_varchar=true)
+), snapshot_dates AS (
+    SELECT snapshot_month,
+           greatest(try_strptime(snapshot_month, '%Y-%m')::DATE,
+                    max(published_on) + 1) AS available_on
+    FROM stations GROUP BY snapshot_month
+    HAVING max(published_on) IS NOT NULL AND try_strptime(snapshot_month, '%Y-%m') IS NOT NULL
+)
+"""
+
+RENTAL_AVAILABILITY_SQL = """
+SELECT 1 WHERE EXISTS (
+    SELECT station_no, rental_count, return_count FROM read_parquet(?)
+    WHERE bucket_start_kst >= ? AND bucket_start_kst < ?
+) OR ?
+"""
 
 
 @dataclass(frozen=True)
@@ -69,6 +94,8 @@ def find_month_inputs(root: Path, month: str) -> MonthInputs:
 
     stations = existing(STATION_SNAPSHOTS)
     rentals = existing(f"{RENTAL_COUNTS}/{month}.parquet")
+    evidence = existing(*TARGET_EVIDENCE_FILES)
+    use_evidence = len(evidence) == len(TARGET_EVIDENCE_FILES)
     holidays = existing(HOLIDAY_FILES.format(year=start.year))
     transit = existing(
         *(
@@ -84,34 +111,34 @@ def find_month_inputs(root: Path, month: str) -> MonthInputs:
         if matching_rows(
             db,
             stations,
-            """
-            SELECT snapshot_month, nx, ny FROM read_csv(?, header=true, all_varchar=true)
-            WHERE try_cast(portal_modified_date AS DATE) < ? AND nullif(trim(station_no),'') IS NOT NULL
+            STATION_SNAPSHOTS_SQL
+            + """
+            SELECT station_no FROM stations JOIN snapshot_dates USING (snapshot_month)
+            WHERE available_on < ? AND nullif(station_no, '') IS NOT NULL
             LIMIT 1
         """,
             end,
         ):
             files["stations"] = stations
+        if use_evidence:
+            files["target_evidence"] = evidence
         if matching_rows(
             db,
             rentals,
-            """
-            SELECT station_no, rental_count, return_count FROM read_parquet(?)
-            WHERE bucket_start_kst >= ? AND bucket_start_kst < ? LIMIT 1
-        """,
+            RENTAL_AVAILABILITY_SQL,
             start,
             end,
+            use_evidence,
         ):
-            # 말일의 정답은 다음 달 첫 50분을 읽을 수 있습니다.
+            # 근거가 있으면 희소 집계 파일의 다음 달 첫 50분에 거래 행이 없어도 읽습니다.
             following = existing(f"{RENTAL_COUNTS}/{end.isoformat()[:7]}.parquet")
             if matching_rows(
                 db,
                 following,
-                """SELECT station_no, rental_count, return_count FROM read_parquet(?)
-                   WHERE bucket_start_kst >= ?::DATE
-                     AND bucket_start_kst < ?::DATE + INTERVAL '50 minutes' LIMIT 1""",
+                RENTAL_AVAILABILITY_SQL,
                 end,
-                end,
+                datetime.combine(end, time.min) + timedelta(minutes=50),
+                use_evidence,
             ):
                 rentals = (*rentals, *following)
             files["rentals"] = rentals

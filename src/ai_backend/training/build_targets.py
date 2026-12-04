@@ -1,31 +1,54 @@
 """Build observed 30-minute rental and return targets from 10-minute aggregates."""
 
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import duckdb
 
+from ai_backend.features.rental_windows import (
+    TARGET_WINDOWS_SQL,
+    load_counts,
+    load_evidence,
+)
+
 
 def write_targets(
     db: duckdb.DuckDBPyConnection,
-    input_files: list[Path],
+    input_files: tuple[Path, ...],
     start: date,
     end: date,
     output: Path,
+    *,
+    evidence: tuple[Path, ...] = (),
 ) -> None:
-    """두 구간의 정답을 각각 기록합니다. 10분 행이 세 칸 연속 있는 곳만 합산합니다."""
+    """연속 세 구간의 정답을 합산하고, 근거가 있는 빈 구간만 0건으로 채웁니다."""
+    first_slot = datetime.combine(start, time.min)
+    slot_end = datetime.combine(end, time.min) + timedelta(minutes=50)
+    load_counts(db, list(input_files), first_slot, slot_end)
+    if evidence:
+        operations, coverage = evidence
+        load_evidence(db, operations, coverage)
+        db.sql(
+            TARGET_WINDOWS_SQL
+            + """
+            SELECT station_no, bucket_start_kst AS prediction_at_kst,
+                   target_rental_0_30, target_return_0_30, target_rental_30_60, target_return_30_60
+            FROM targets WHERE bucket_start_kst < ?
+               AND coalesce(target_rental_0_30, target_rental_30_60) IS NOT NULL
+            ORDER BY station_no, bucket_start_kst
+            """,
+            params=[first_slot, slot_end, end],
+        ).write_parquet(str(output), compression="zstd")
+        return
+
     db.sql(
         """
-        WITH counts AS (
-            SELECT station_no, bucket_start_kst, rental_count, return_count
-            FROM read_parquet(?)
-            WHERE bucket_start_kst >= ?::DATE AND bucket_start_kst < ?::DATE + INTERVAL '50 minutes'
-        ), windows AS (
+        WITH windows AS (
             SELECT station_no, bucket_start_kst,
                    count(rental_count) OVER bins AS rental_bins,
                    count(return_count) OVER bins AS return_bins,
                    sum(rental_count) OVER bins AS rentals, sum(return_count) OVER bins AS returns
-            FROM counts WINDOW bins AS (
+            FROM source_counts WINDOW bins AS (
                 PARTITION BY station_no ORDER BY bucket_start_kst
                 RANGE BETWEEN CURRENT ROW AND INTERVAL '20 minutes' FOLLOWING
             )
@@ -45,5 +68,5 @@ def write_targets(
         FROM aligned WHERE prediction_at_kst >= ?::DATE AND prediction_at_kst < ?::DATE
         GROUP BY station_no, prediction_at_kst ORDER BY station_no, prediction_at_kst
         """,
-        params=[[str(path) for path in input_files], start, end, start, end],
+        params=[start, end],
     ).write_parquet(str(output), compression="zstd")

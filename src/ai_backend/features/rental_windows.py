@@ -10,7 +10,8 @@ import duckdb
 
 from ai_backend.preprocessing.rental_10min import parse_month, publish
 
-WINDOWS_SQL = """
+# 월별 학습셋 정답도 같은 운영·수집 확인 규칙을 사용합니다.
+OBSERVATIONS_SQL = """
 WITH distinct_evidence AS (
     SELECT DISTINCT station_no, start_kst, end_kst FROM evidence
 ), ordered_evidence AS (
@@ -56,7 +57,13 @@ WITH distinct_evidence AS (
            CASE WHEN operation_confirmed AND coverage_confirmed
                 THEN coalesce(c.return_count, 0) END AS return_count
     FROM status s LEFT JOIN source_counts c USING (station_no, bucket_start_kst)
-), targets AS (
+)
+"""
+
+TARGET_WINDOWS_SQL = (
+    OBSERVATIONS_SQL
+    + """
+, targets AS (
     SELECT *,
            CASE WHEN count(rental_count) OVER first_half = 3
                 THEN sum(rental_count) OVER first_half END::BIGINT AS target_rental_0_30,
@@ -70,7 +77,14 @@ WITH distinct_evidence AS (
     WINDOW station_time AS (PARTITION BY station_no ORDER BY bucket_start_kst),
            first_half AS (station_time ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING),
            second_half AS (station_time ROWS BETWEEN 3 FOLLOWING AND 5 FOLLOWING)
-), with_history AS (
+)
+"""
+)
+
+WINDOWS_SQL = (
+    TARGET_WINDOWS_SQL
+    + """
+, with_history AS (
     SELECT *, target_rental_0_30 + target_rental_30_60 AS target_rental_0_60,
            target_return_0_30 + target_return_30_60 AS target_return_0_60,
            avg(rental_count) OVER history AS avg_rental_10min,
@@ -89,6 +103,7 @@ WITH distinct_evidence AS (
 SELECT * FROM with_history WHERE bucket_start_kst >= ? AND bucket_start_kst < ?
 ORDER BY bucket_start_kst, station_no
 """
+)
 
 
 def load_evidence(
@@ -115,7 +130,7 @@ def load_evidence(
            OR start_kst IS NULL OR end_kst IS NULL OR start_kst >= end_kst
            OR NOT isfinite(start_kst) OR NOT isfinite(end_kst)
         """
-    ).fetchone()[0]
+    ).fetchall()[0][0]
     if invalid:
         raise ValueError(
             f"운영·수집 구간에 잘못된 대여소 번호 또는 시각이 {invalid:,}행 있습니다."

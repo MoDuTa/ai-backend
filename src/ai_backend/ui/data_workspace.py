@@ -283,6 +283,13 @@ def dataset_workspace(
                         ui.label(f"파일 · {path.parent.name}/{path.name}").classes(
                             "subtle break-all"
                         )
+                    if key == "rentals":
+                        evidence = month_inputs.files.get("target_evidence", ())
+                        ui.label(
+                            "정답 근거 · " + ", ".join(path.name for path in evidence)
+                            if evidence
+                            else "운영·수집 근거 없이 집계에 기록된 구간만 사용합니다."
+                        ).classes("subtle break-all")
                     with ui.row().classes("w-full items-center gap-1"):
                         title = {
                             "stations": "기본 피처·키",

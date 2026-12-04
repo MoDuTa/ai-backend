@@ -21,6 +21,7 @@ from ai_backend.features.dataset_catalog import (
 from ai_backend.features.monthly_context import load_events, load_transit
 from ai_backend.features.monthly_inputs import (
     REQUIRED_LABELS,
+    STATION_SNAPSHOTS_SQL,
     TRANSIT_HISTORY_DAYS,
     WEATHER_LAG_MINUTES,
     MonthInputs,
@@ -99,8 +100,8 @@ def write_features(
         "s.station_no",
         "t.prediction_at_kst",
         "s.snapshot_month",
-        "s.nx",
-        "s.ny",
+        "s.nx::INTEGER AS nx",
+        "s.ny::INTEGER AS ny",
         "isodow(t.prediction_at_kst)::UTINYINT AS weekday",
         "(hour(t.prediction_at_kst)*6 + minute(t.prediction_at_kst)//10)::UTINYINT AS slot_10min",
     ]
@@ -138,7 +139,7 @@ def write_features(
         )
         joins.append(
             f"LEFT JOIN {key} ON {key}.observed_at=t.observation_hour "
-            f"AND {key}.nx=s.nx AND {key}.ny=s.ny"
+            f"AND {key}.nx=s.nx::INTEGER AND {key}.ny=s.ny::INTEGER"
         )
         columns.extend(f"{key}.{name}" for name in values)
 
@@ -167,26 +168,24 @@ def write_features(
         )
 
     db.sql(
-        f"""
-        WITH stations AS (
-            SELECT snapshot_month, portal_modified_date::DATE AS published_on,
-                   ltrim(trim(station_no), '0') AS station_no, nx::INTEGER AS nx, ny::INTEGER AS ny
-            FROM read_csv(?, header=true, all_varchar=true)
-            WHERE nullif(trim(station_no), '') IS NOT NULL
-        ), snapshots AS (
-            SELECT published_on, max(snapshot_month) AS snapshot_month
-            FROM stations GROUP BY 1
+        STATION_SNAPSHOTS_SQL
+        + f"""
+        , snapshots AS (
+            SELECT available_on,
+                   max(max(snapshot_month)) OVER (ORDER BY available_on) AS snapshot_month
+            FROM snapshot_dates GROUP BY available_on
         ), slots AS (
             SELECT t AS prediction_at_kst, t::DATE AS day,
                    date_trunc('hour',t) - INTERVAL '{WEATHER_LAG_MINUTES} minutes' AS observation_hour
             FROM range(?::TIMESTAMP, ?::TIMESTAMP, INTERVAL '10 minutes') AS time_grid(t)
         ), as_of_slots AS (
-            SELECT slots.*, snapshots.snapshot_month, snapshots.published_on
-            FROM slots ASOF JOIN snapshots ON slots.day >= snapshots.published_on
+            SELECT slots.*, snapshots.snapshot_month
+            FROM slots ASOF JOIN snapshots ON slots.day >= snapshots.available_on
         )
         SELECT {", ".join(columns)}
-        FROM as_of_slots t JOIN stations s USING (snapshot_month, published_on)
+        FROM as_of_slots t JOIN stations s USING (snapshot_month)
         {" ".join(joins)}
+        WHERE nullif(s.station_no, '') IS NOT NULL
         ORDER BY s.station_no, t.prediction_at_kst
         """,
         params=[str(files["stations"][0]), start, end],
@@ -234,7 +233,7 @@ def build_monthly_dataset(
             scratch / "targets.parquet",
         )
         with duckdb.connect(
-            config={"temp_directory": str(scratch), "memory_limit": "1GB"}
+            config={"temp_directory": str(scratch), "memory_limit": "1GB", "threads": 2}
         ) as db:
             write_features(db, inputs, selected, feature_path, legacy=legacy)
             feature_count = pq.read_metadata(feature_path).num_rows
@@ -242,15 +241,20 @@ def build_monthly_dataset(
                 raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
             report(BuildStage.TARGETS)
             write_targets(
-                db, inputs.files["rentals"], inputs.start, inputs.end, targets
+                db,
+                inputs.files["rentals"],
+                inputs.start,
+                inputs.end,
+                targets,
+                evidence=inputs.files.get("target_evidence", ()),
             )
         target_count = pq.read_metadata(targets).num_rows
         report(BuildStage.SAVE)
         used = tuple(
             dict.fromkeys(
                 path
-                for key in (*REQUIRED_LABELS, *selected)
-                for path in inputs.files[key]
+                for key in (*REQUIRED_LABELS, "target_evidence", *selected)
+                for path in inputs.files.get(key, ())
             )
         )
         metadata = {
@@ -265,7 +269,9 @@ def build_monthly_dataset(
             if {"bus", "subway"}.intersection(selected)
             else None,
             "events_retrospective": "events" in selected,
-            "target_basis": "three consecutive recorded buckets; absent buckets are unknown",
+            "target_basis": "three consecutive operation- and collection-confirmed buckets"
+            if "target_evidence" in inputs.files
+            else "three consecutive recorded buckets; absent buckets are unknown",
             "source_files": [str(path.relative_to(drive)) for path in used],
         }
         manifest = scratch / "manifest.json"
