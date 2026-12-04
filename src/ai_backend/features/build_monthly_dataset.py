@@ -27,7 +27,11 @@ from ai_backend.features.monthly_inputs import (
     MonthInputs,
     find_month_inputs,
 )
-from ai_backend.training.build_targets import write_targets
+from ai_backend.training.build_targets import (
+    CONFIRMED_TARGET_BASIS,
+    RECORDED_TARGET_BASIS,
+    write_targets,
+)
 
 GROUP_OUTPUT_COLUMNS = {
     "stations": (
@@ -269,9 +273,9 @@ def build_monthly_dataset(
             if {"bus", "subway"}.intersection(selected)
             else None,
             "events_retrospective": "events" in selected,
-            "target_basis": "three consecutive operation- and collection-confirmed buckets"
+            "target_basis": CONFIRMED_TARGET_BASIS
             if "target_evidence" in inputs.files
-            else "three consecutive recorded buckets; absent buckets are unknown",
+            else RECORDED_TARGET_BASIS,
             "source_files": [str(path.relative_to(drive)) for path in used],
         }
         manifest = scratch / "manifest.json"

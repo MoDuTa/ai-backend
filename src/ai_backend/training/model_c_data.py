@@ -1,5 +1,7 @@
 """Validate and join monthly data for the four Model C regressors."""
 
+import json
+from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -8,11 +10,19 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.training.build_targets import (
+    CONFIRMED_TARGET_BASIS,
+    RECORDED_TARGET_BASIS,
+)
 
 KEYS = ("station_no", "prediction_at_kst")
 TARGETS = ("rental_0_30", "return_0_30", "rental_30_60", "return_30_60")
 CATEGORICAL_NUMBERS = ("weekday", "precipitation_type")
 BATCH_ROWS = 65536
+TARGET_BASIS_LABELS = {
+    RECORDED_TARGET_BASIS: "기록된 10분 집계만 사용",
+    CONFIRMED_TARGET_BASIS: "운영·수집이 확인된 구간 사용",
+}
 
 
 def month_end(month: str) -> date:
@@ -43,6 +53,36 @@ def validation_months(
             f"선택한 조합에 학습셋이 없는 월이 있습니다. {', '.join(sorted(missing))}"
         )
     return tuple(months)
+
+
+def validate_target_basis(
+    sources: dict[str, tuple[Path, Path]], months: tuple[str, ...]
+) -> str:
+    """학습·검증에 선택한 월이 같은 정답 기준으로 생성됐는지 확인합니다."""
+    by_basis: dict[str, list[str]] = defaultdict(list)
+    unknown = []
+    for month in months:
+        manifest_path = sources[month][1].with_name("manifest.json")
+        try:
+            metadata = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            metadata = None
+        basis = metadata.get("target_basis") if isinstance(metadata, dict) else None
+        if isinstance(basis, str) and basis in TARGET_BASIS_LABELS:
+            by_basis[basis].append(month)
+        else:
+            unknown.append(month)
+    if unknown:
+        raise ValueError(
+            f"manifest.json에서 정답 기준을 확인할 수 없는 월이 있습니다. {', '.join(unknown)}"
+        )
+    if len(by_basis) != 1:
+        details = " / ".join(
+            f"{TARGET_BASIS_LABELS[basis]} ({', '.join(group)})"
+            for basis, group in by_basis.items()
+        )
+        raise ValueError(f"정답 기준이 다른 월은 함께 실행할 수 없습니다. {details}")
+    return next(iter(by_basis))
 
 
 def feature_columns(paths: list[Path]) -> tuple[str, ...]:

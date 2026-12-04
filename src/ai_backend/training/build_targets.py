@@ -11,6 +11,9 @@ from ai_backend.features.rental_windows import (
     load_evidence,
 )
 
+RECORDED_TARGET_BASIS = "three consecutive recorded buckets; absent buckets are unknown"
+CONFIRMED_TARGET_BASIS = "three consecutive operation- and collection-confirmed buckets"
+
 
 def write_targets(
     db: duckdb.DuckDBPyConnection,

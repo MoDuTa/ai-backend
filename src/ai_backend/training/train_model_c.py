@@ -24,6 +24,7 @@ from ai_backend.training.model_c_data import (
     load_encoding,
     month_end,
     stage_month,
+    validate_target_basis,
     validation_months,
 )
 from ai_backend.training.model_c_metrics import (
@@ -133,9 +134,11 @@ def train_model_c(
     validation = validation_months(
         training, selection.validation_start, selection.validation_end, set(sources)
     )
+    months = (*training, *validation)
+    target_basis = validate_target_basis(sources, months)
     valid_start = date.fromisoformat(f"{validation[0]}-01")
     valid_end = month_end(validation[-1])
-    columns = feature_columns([sources[month][0] for month in (*training, *validation)])
+    columns = feature_columns([sources[month][0] for month in months])
     threads = min(4, os.cpu_count() or 1)
     created_at = datetime.now(timezone(timedelta(hours=9)))
     run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
@@ -159,7 +162,7 @@ def train_model_c(
             }
         ) as db:
             staged, counts = {}, {}
-            for month in (*training, *validation):
+            for month in months:
                 report(Progress("data", f"{month} 피처와 정답 결합·검증 중"))
                 staged[month] = scratch / f"{month}.parquet"
                 cutoff = valid_start if month in training else valid_end
@@ -259,6 +262,7 @@ def train_model_c(
             "profile": selection.profile,
             "training_months": training,
             "validation_months": validation,
+            "target_basis": target_basis,
             "rounds": rounds,
             "feature_columns": columns,
             "categorical": categorical,

@@ -7,6 +7,10 @@ import lightgbm as lgb
 import numpy as np
 import pytest
 
+from ai_backend.training.build_targets import (
+    CONFIRMED_TARGET_BASIS,
+    RECORDED_TARGET_BASIS,
+)
 from ai_backend.training.model_c_data import TARGETS, validation_months
 from ai_backend.training.train_model_c import Selection, load_reports, train_model_c
 
@@ -22,6 +26,9 @@ def make_training_fixture(root: Path) -> tuple[Path, Path]:
     ):
         folder = datasets / "features-base" / month
         folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text(
+            json.dumps({"target_basis": RECORDED_TARGET_BASIS}), encoding="utf-8"
+        )
         with duckdb.connect() as db:
             db.execute(
                 """CREATE TABLE keys AS SELECT station_no, t AS prediction_at_kst
@@ -81,6 +88,7 @@ def test_trains_four_models_and_scores_held_out_rows() -> None:
         }
         assert events[-1].fitted == 4
         manifest = json.loads((result / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["target_basis"] == RECORDED_TARGET_BASIS
         assert manifest["training_rows"]["rental_0_30"] == 300
         assert manifest["training_rows"]["rental_30_60"] == 250
         assert manifest["category_values"]["station_no"] == ["1", "2"]
@@ -112,6 +120,42 @@ def test_trains_four_models_and_scores_held_out_rows() -> None:
             assert overall["mae"] == pytest.approx(
                 sum(score["mae"] * score["samples"] for score in scores) / samples
             )
+
+
+@pytest.mark.parametrize(
+    ("third_manifest", "error"),
+    [
+        (json.dumps({"target_basis": CONFIRMED_TARGET_BASIS}), "정답 기준이 다른 월"),
+        (None, "정답 기준을 확인할 수 없는 월"),
+        ("{}", "정답 기준을 확인할 수 없는 월"),
+    ],
+)
+def test_rejects_incompatible_targets_before_loading_parquet(
+    tmp_path: Path, third_manifest: str | None, error: str
+) -> None:
+    datasets = tmp_path / "sets"
+    for month in ("2024-01", "2024-02", "2024-03"):
+        folder = datasets / "features-base" / month
+        folder.mkdir(parents=True)
+        # Parquet을 열기 전에 기준이 확인되어야 합니다.
+        (folder / "features.parquet").touch()
+        (folder / "targets.parquet").touch()
+        metadata = (
+            third_manifest
+            if month == "2024-03"
+            else json.dumps({"target_basis": RECORDED_TARGET_BASIS})
+        )
+        if metadata is not None:
+            (folder / "manifest.json").write_text(metadata, encoding="utf-8")
+
+    models = tmp_path / "models"
+    with pytest.raises(ValueError, match=rf"{error}.*2024-03"):
+        train_model_c(
+            datasets,
+            models,
+            Selection("features-base", ("2024-01",), "2024-02", "2024-03"),
+        )
+    assert not models.exists()
 
 
 def test_disallows_overlap_and_missing_validation_months() -> None:

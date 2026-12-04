@@ -13,7 +13,7 @@ from lightgbm.basic import LightGBMError
 from nicegui import run, ui
 
 from ai_backend.features.dataset_catalog import output_profiles, profile_label
-from ai_backend.training.model_c_data import validation_months
+from ai_backend.training.model_c_data import validate_target_basis, validation_months
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
     Progress,
@@ -139,14 +139,19 @@ STYLE = """
 
 
 def dataset_panel(
-    month_rows: tuple[tuple[str, bool, bool], ...] = EXAMPLE_MONTHS,
+    sources: dict[str, tuple[Path, Path]] | None = None,
     *,
-    example: bool = True,
     profiles: dict[str, str] | None = None,
     active_profile: str | None = None,
     on_profile_change: Callable[[str], None] | None = None,
     on_selection: Callable[[Selection | None], None] | None = None,
 ) -> None:
+    example = sources is None
+    month_rows = (
+        EXAMPLE_MONTHS
+        if sources is None
+        else tuple((month, True, True) for month in sources)
+    )
     ready_months = [
         month for month, features, targets in month_rows if features and targets
     ]
@@ -215,7 +220,7 @@ def dataset_panel(
                 summary.set_text("학습할 월을 선택하세요.")
             elif start.value is None or end.value is None:
                 summary.set_text("검증 기간을 선택하세요.")
-            elif example:
+            elif sources is None:
                 summary.set_text(
                     "데이터 목록·생성 탭에서 실제 학습셋을 먼저 생성하세요."
                 )
@@ -224,6 +229,7 @@ def dataset_panel(
                     months = validation_months(
                         chosen, start.value, end.value, set(ready_months)
                     )
+                    validate_target_basis(sources, (*chosen, *months))
                 except ValueError as exc:
                     summary.set_text(str(exc))
                 else:
@@ -282,8 +288,7 @@ def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
         if profile not in profiles:
             profile = next(iter(profiles))
         dataset_panel(
-            tuple((month, True, True) for month in profiles[profile]),
-            example=False,
+            profiles[profile],
             profiles={key: profile_label(key) for key in profiles},
             active_profile=profile,
             on_profile_change=training_datasets.refresh,
