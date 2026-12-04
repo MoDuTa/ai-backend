@@ -2,6 +2,8 @@
 
 모두타의 예측·재배치 지원 AI 서비스입니다
 
+팀원과 코딩 에이전트가 수집·정제·학습 작업을 이어갈 때는 [작업 가이드](AGENTS.md)를 참고하세요.
+
 ## 폴더 구조
 
 ```text
@@ -17,12 +19,16 @@ ai-backend/
 │  │  ├─ build_targets.py         # 두 30분 구간의 대여·반납 정답 생성
 │  │  ├─ model_c_data.py         # 월별 피처·정답 결합과 범주 인코딩
 │  │  ├─ model_c_metrics.py      # 대여·반납량 및 실측 재고 검증
+│  │  ├─ model_catalog.py        # 로컬·공유 Drive 모델 실행 탐색
+│  │  ├─ run_history.py          # 로컬 MLflow 실행 기록과 Drive 공유
+│  │  ├─ evaluate_model_c.py     # 저장된 모델로 월별 데이터 재검증
 │  │  └─ train_model_c.py        # 모델 C 학습·검증과 파일 저장
 │  ├─ prediction/       # 최신 입력 조회, 모델 추론 및 결과 저장
 │  ├─ flows/            # Prefect 워크플로와 실행 주기
 │  ├─ ui/               # NiceGUI 학습 관리 화면
 │  │  ├─ dashboard.py   # 데이터·학습 탭, 작업 진행, 모델 비교
 │  │  ├─ model_c_results.py # 실시간 학습 진행과 저장된 검증 결과
+│  │  ├─ model_validation.py # 성능 검증 탭과 모델 상세
 │  │  └─ data_workspace.py # Drive 목록, 예시 행, 월별 데이터셋 생성
 │  └─ api/              # FastAPI 예측 결과 조회
 ├─ scripts/             # 수동 실행 스크립트와 스모크 테스트
@@ -36,7 +42,7 @@ ai-backend/
 1. `preprocessing/`에서 대여·반납 실적, 정각 실측 재고, 교통 승하차 및 문화행사 자료를 정리합니다.
 2. `features/`에서 0건과 결측을 구분하고 예측 기준 시각 이전 기록으로 평균 대여·반납량을 계산합니다. 월별 학습셋 생성에서는 달력·공휴일, 날씨, 주변 교통·행사 정보를 선택해 대여소와 기준 시각에 연결합니다.
 3. `training/`에서 모델 C의 0~30분과 30~60분 대여량·반납량 정답으로 LightGBM 회귀 모델 4개를 학습합니다. 현재 재고에 예상 반납량을 더하고 예상 대여량을 빼서 재고를 계산합니다. 정각에서 시작한 60분 예측은 다음 정각 실측 재고가 있는 경우 평가합니다.
-4. `prediction/`에서 최신 입력으로 예측하고 결과를 저장합니다. `flows/`에서 정제·학습 실행과 10분 예측 주기를 관리하고, `api/`에서 저장된 결과를 제공합니다.
+4. 운영 단계에서는 `prediction/`에 최신 입력의 추론을, `flows/`에 정제·학습 실행과 10분 예측 주기를, `api/`에 예측 결과 조회를 연결할 계획입니다.
 
 ### 학습 관리 화면
 
@@ -62,7 +68,32 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 같은 실행에서 사용하는 모든 학습·검증 월의 `manifest.json`에 같은 `target_basis`가 있어야 합니다. 기준이 다르거나 확인할 수 없으면 해당 월을 표시하고 실행을 중단합니다. 결과 모델의 manifest에도 사용한 정답 기준을 저장합니다.
 
-실행마다 `data/models/model_c/run-*/`에 LightGBM 모델 4개, 피처 순서와 범주 인코딩의 `manifest.json`, 월별·전체 MAE의 `metrics.json`을 저장합니다. `--models-dir`로 저장 위치를 변경할 수 있습니다. **모델 비교**에서는 저장된 실행을 선택해 30분·60분 누적 대여·반납 MAE와 표본 수를 확인합니다. 연결한 데이터 폴더에 정각 재고가 있을 때는 시작·종료 재고가 모두 관측된 60분 예측을 평가합니다. 두 구간을 각각 학습한 모델의 MAE는 실행별 **구간별 모델 MAE**에서 확인할 수 있습니다.
+실행마다 `data/models/model_c/run-*/`에 LightGBM 모델 4개, 피처 순서와 범주 인코딩의 `manifest.json`, 월별·전체 MAE의 `metrics.json`을 저장합니다. `--models-dir`로 저장 위치를 변경할 수 있습니다.
+
+**성능 검증** 탭은 설정한 모델 폴더와 공유 Drive의 `bike-ai/models/<알고리즘>/run-*/`를 조회합니다. 모델을 선택하면 학습·검증 기간, 피처와 모델 파일을 확인할 수 있습니다. 설정한 학습셋 폴더나 Drive의 `bike-ai/training_sets/`에서 같은 피처 조합의 학습 기간 이후 월을 골라 **검증 실행**을 누릅니다. 저장된 결과와 현재 화면에서 재검증한 결과를 **모델 비교**에서 볼 수 있습니다. 검증은 두 30분 구간별 MAE, 30분·60분 누적 대여·반납 MAE와 표본 수를 계산합니다. 정각 실측 재고가 양쪽 시점에 있으면 60분 재고 MAE도 제공합니다.
+
+공유할 모델은 네 정답별 모델 파일과 `manifest.json`을 함께 보관합니다. 기존 `.txt` LightGBM 실행을 읽을 수 있습니다. 외부에서 학습한 CatBoost `.cbm`과 XGBoost `.json`·`.ubj`도 같은 Model C 피처·정답 구조와 manifest를 갖추면 검증할 수 있습니다. CatBoost는 범주형 컬럼과 학습 시 사용한 `category_missing_token`이 필요하며, XGBoost는 범주형 컬럼과 `category_values`가 필요합니다. 저장된 `metrics.json`이 있으면 기존 지표도 표시합니다.
+
+#### 실행자와 MLflow 학습 이력
+
+`.env.example`의 `MODUTA_OPERATOR_ID`와 `MODUTA_OPERATOR_NAME` 항목을 각 PC의 `.env`에 채웁니다. 같은 팀원은 기기가 달라도 같은 ID를 사용합니다. `.env`를 불러오면 학습 버튼 옆에 실행자가 표시되고, 성능 검증 탭의 **실행자** 필터에서 해당 모델을 찾을 수 있습니다. 기존 모델이나 실행자 설정이 비어 있는 경우에는 **미기록**으로 표시합니다.
+
+```powershell
+uv run --locked --env-file .env python -m ai_backend.ui.dashboard
+```
+
+- **로컬 MLflow**는 `data/mlflow/tracking.db`와 같은 폴더 아래의 아티팩트 폴더를 사용합니다. 위치는 `MODUTA_MLFLOW_DIR`로 지정할 수 있습니다. 학습과 재검증마다 실행자, 시작·종료 시각, 모델 설정, 검증 지표를 저장합니다. 월별 입력의 피처·정답 Parquet 내용을 SHA-256으로 식별해 MLflow의 데이터셋 입력과 manifest에 남깁니다.
+- **모델 버전**은 모델 C 파일 4개를 묶는 모두타 `run_id`입니다. 로컬 `data/models/model_c/run-*/`의 기존 레이아웃에 `run.json`을 추가합니다. 공유 Drive가 연결돼 있으면 `bike-ai/models/lightgbm/run-*/`에 MLflow 내보내기 형식의 `run.json`과 `artifacts/`를 게시합니다.
+- **재검증 이력**은 원래 모델 버전에 연결된 새 실행으로 기록합니다. 공유 Drive의 `bike-ai/models/evaluations/<모델 실행 ID>/eval-*/`에서 읽어 다시 접속한 웹에서도 비교할 수 있습니다.
+
+다른 PC의 웹은 공유 Drive 파일에서 실행 이력을 조회합니다. 자신의 로컬 MLflow에도 복원하려면 공유 실행 폴더를 지정합니다. 가져올 때 새 MLflow ID가 발급되며, 모두타 실행 ID와 원래 실행 시각을 유지합니다. 같은 실행을 다시 가져오면 기존 MLflow 실행을 재사용합니다.
+
+```powershell
+uv run --locked --env-file .env python -m ai_backend.training.run_history import "<공유 Drive 실행 폴더>"
+uv run --locked --env-file .env python -m ai_backend.training.run_history publish "<로컬 완료 실행 폴더>" --drive-root "<bike-ai 폴더>"
+```
+
+두 번째 명령은 Drive 게시에 실패했을 때 로컬의 완료 실행을 다시 공유하는 데 사용합니다. 기본 위치의 추적 데이터를 MLflow 웹 UI로 열려면 `uv run --locked mlflow ui --backend-store-uri sqlite:///data/mlflow/tracking.db`를 실행합니다.
 
 모델 비교의 실행 목록에는 저장된 정답 기준을 함께 표시합니다. 여러 실행을 고른 경우 기준이 다르거나 미기록인 실행이 있으면 평가 표본을 확인하라는 안내가 표시됩니다.
 
@@ -71,6 +102,31 @@ CLI에서도 같은 기능을 실행할 수 있습니다. 예를 들어 기본 �
 ```powershell
 uv run --locked python -m ai_backend.training.train_model_c --profile features-base --train-months 2024-01 --validation-start 2024-02 --validation-end 2024-02
 ```
+
+### 학습 관리 업데이트 계획
+
+팀원은 각자 PC에서 NiceGUI를 실행하고 공유 Drive에서 같은 모델과 평가 결과를 조회합니다. 월별 학습셋 생성, LightGBM 학습, 저장 모델 재검증과 실행자 필터를 지원합니다. Prefect 연결은 [환경 점검 스크립트](scripts/smoke_test.py)에서 확인합니다.
+
+| 적용 순서 | 화면과 기능 | 팀원이 확인할 내용 |
+| --- | --- | --- |
+| 1. 실행 기록 공유 · 구현 | 로컬 MLflow에 학습과 재검증을 기록하고 실행별로 Drive에 게시합니다. | 실행자 필터와 모델 버전으로 각 PC에서 만든 기록을 찾아볼 수 있습니다. |
+| 2. 학습셋 버전과 품질 | 데이터 목록·생성 탭에 월별 학습셋 ID, 원본 버전 또는 체크섬, 생성 코드의 Git 커밋을 표시하고 학습 실행에 사용한 버전을 연결합니다. | 대여소·시각 키 중복, 누락 기간, 피처 결측률, 정답별 유효 비율을 봅니다. 실적 0건과 관측 누락을 구분합니다. |
+| 3. 기준 모델 비교 | 성능 검증 탭에서 두 기준 모델과 학습 모델의 점수를 비교합니다. | 동일한 대여소·시각에서 기준 모델과 학습 모델이 각각 몇 대 틀렸는지 확인합니다. |
+| 4. 워크플로우 | Prefect로 정제 → 월별 학습셋 생성 → 품질 검사 → 선택한 월로 학습 → 검증을 연결합니다. 워크플로우 탭에 단계별 상태, 소요 시간, 오류를 표시합니다. | 실패 원인을 해결한 뒤 동일 입력 버전의 완료 산출물을 재사용해 해당 단계부터 다시 실행합니다. |
+
+실행자와 모두타 모델 버전은 MLflow의 `moduta.operator_id`와 `moduta.run_id` 태그에 기록합니다. `run.json`과 `artifacts/` 구성은 [MLflow 실행 내보내기 형식](https://github.com/mlflow/mlflow-export-import/blob/master/README_export_format.md)을 따릅니다.
+
+#### 평가 및 발표 기준
+
+현재 [검증 코드](src/ai_backend/training/model_c_metrics.py)는 0~30분·30~60분·0~60분 대여·반납량 6종과 60분 실측 재고의 MAE 및 표본 수를 월별·전체로 계산합니다. 다음 기준을 성능 검증 탭에 추가할 계획입니다.
+
+| 평가 항목 | 비교 방법 |
+| --- | --- |
+| 대표 지표 | **60분 재고 MAE(대), 과거 평균 대비 MAE 개선율, 재고 평가 표본 수, 실측 확보율**을 함께 표시합니다. 실측 확보율은 평가 대상으로 정한 대여소·정각 조합 중 시작과 60분 뒤의 유효 재고를 모두 확보한 비율입니다. |
+| 두 기준 모델 | ① 현재 재고 유지 ② 현재 재고에 같은 대여소·요일·시간대의 과거 평균 반납량을 더하고 평균 대여량을 뺀 값과 비교합니다. 과거 평균은 예측 시각 전 자료로 계산하고 세 방법을 같은 검증 행에서 평가합니다. |
+| 상세 분석 | 60분 재고 RMSE와 평균 편향(예측 − 실측), 출근·퇴근·새벽 등 시간대별 MAE와 표본 수를 확인합니다. 학습 시간과 전체 대여소 1회 추론 시간을 함께 기록합니다. |
+
+과거 데이터는 시간순으로 나눠 모델 선택용 검증 기간과 최종 테스트 기간을 분리합니다. 실시간 평가에서는 예측을 먼저 저장하고 나중에 실측을 연결합니다. 정각 관측으로 확인할 수 있는 것은 해당 시점의 재고입니다. 30분 재고와 두 정각 사이에 발생한 고갈·포화는 더 촘촘한 실측이 있는 기간에서 평가합니다. 5단계 기준을 정한 뒤에는 Macro-F1과 매우 부족·매우 포화 각각의 정밀도·재현율을 기록합니다. 마일리지 지급 효과는 운영 중 제안·참여·재고 변화와 비교 대상을 확보한 뒤 평가합니다.
 
 ### 데이터 정제 스크립트
 

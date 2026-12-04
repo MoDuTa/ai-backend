@@ -1,0 +1,88 @@
+# 모두타 AI 백엔드 작업 가이드
+
+팀원과 코딩 에이전트가 데이터 수집, 정제, 공유 Drive 보관, 모델 학습을 이어서 작업할 때 사용하는 저장소 가이드입니다. 폴더별 실행 옵션은 [README](README.md)에 있습니다.
+
+## 시작하기
+
+Python 3.13과 `uv`를 사용합니다. `$drive`에는 각 PC에서 접근 가능한 공유 Drive의 `bike-ai` 폴더를 지정합니다.
+
+```powershell
+uv sync --locked --python 3.13
+$drive = Read-Host '공유 Drive의 bike-ai 폴더 경로'
+uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
+```
+
+관리 화면은 기본적으로 [로컬 8080 포트](http://127.0.0.1:8080)에서 열립니다. `MODUTA_DRIVE_ROOT`로도 시작 경로를 지정할 수 있습니다.
+
+## 수집과 Drive 보관
+
+- 수집할 월의 기존 파일부터 확인합니다. 파일명과 폴더의 연월을 참고하고, 실제 날짜 범위와 누락 기간은 데이터의 시각 열이나 수집 기록으로 확인합니다.
+- 원본은 `bike-ai/raw/`의 기존 데이터 유형 경로에 보관합니다. 원본 파일명과 형식을 보존하고, 수집 기록에 제공 기관, 데이터셋 이름 또는 ID, 요청 기간과 실제 수록 기간, 파일명을 남깁니다.
+- 서울시 원본은 [대여·반납 이력](https://data.seoul.go.kr/dataList/OA-15182/A/1/datasetView.do), [정각 재고](https://data.seoul.go.kr/dataList/OA-22382/F/1/datasetView.do), [대여소 기준판](https://data.seoul.go.kr/dataList/OA-13252/F/1/datasetView.do), [문화행사](https://data.seoul.go.kr/dataList/OA-23041/S/1/datasetView.do)에서 확인합니다.
+- 기상은 [기상청 초단기실황](https://data.kma.go.kr/data/rmt/rmtList.do?code=400&pgmNo=570)의 격자 자료를 사용합니다. 공휴일은 [특일 정보 API](https://www.data.go.kr/data/15012690/openapi.do)의 공휴일 응답을 프로젝트가 읽는 연 단위 JSON 형식으로 보관합니다. 버스·지하철 수집 범위와 출처는 Drive의 `raw/transit/seoul/metadata/`에서 확인합니다.
+- 각 머신의 드라이브 문자, 인증 정보, 공유 데이터 파일과 모델 결과는 Git에 포함하지 않습니다. 원본과 정제본은 Drive의 `raw/`, `processed/`에 각각 저장하고, 로컬 작업 파일에는 Git에서 제외되는 `data/`를 사용합니다.
+
+| 데이터 | Drive 원본 경로 | 코드가 읽거나 만드는 정제 경로 |
+| --- | --- | --- |
+| 따릉이 대여·반납 | `raw/bike/seoul/rental_history/` | `processed/bike/seoul/rental_10min/YYYY-MM.parquet` |
+| 정각 재고 | `raw/bike/seoul/inventory_hourly/` | `processed/bike/seoul/inventory/YYYY-MM.parquet` |
+| 대여소 기준판 | `raw/bike/seoul/station/` | `processed/bike/seoul/station/station_weather_grid_snapshots.csv` |
+| 격자 날씨·강수형태 | `raw/weather/observation/`, `raw/weather/precipitation_type/` | `processed/weather/observation_hourly/`, `processed/weather/precipitation_type_hourly/` |
+| 교통 승하차와 위치 | `raw/transit/seoul/` | `processed/bike/seoul/features/`의 `station_transit_map/`, `transit_hourly/`, `station_transit_hourly/` |
+| 문화행사 | `raw/event/seoul/history/` | `processed/bike/seoul/features/station_events/YYYY/` |
+| 공휴일 | `raw/calendar/holiday/YYYY.json` | 월별 학습셋 생성 시 원본 JSON 사용 |
+
+## 정제와 학습셋 생성
+
+1. [전처리 모듈](src/ai_backend/preprocessing/)의 입출력 형식과 [README의 정제 명령](README.md#데이터-정제-스크립트)을 확인합니다. 형식이 달라졌으면 샘플에서 컬럼명, 인코딩, 날짜, 대여소 키를 먼저 검증합니다. Drive에서 큰 ZIP을 직접 읽기 어렵다면 해당 파일을 로컬로 복사해 처리할 수 있습니다.
+2. 파일의 기간, 키 중복, 행 수와 NULL을 확인하고 검증한 정제 결과를 `processed/`에 보관합니다. 기존 파일을 다시 계산할 때는 입력 범위와 교체 대상을 기록합니다. 전년 12월 대여분의 다음 해 1월 반납은 `rental_10min --january`로 반영합니다.
+3. **데이터 목록·생성** 탭에서 월과 피처 조합을 선택합니다. 필수 입력은 대여소 기준판과 월별 10분 집계입니다. 입력 조회는 [`dataset_catalog.py`](src/ai_backend/features/dataset_catalog.py), 월별 입력 판정은 [`monthly_inputs.py`](src/ai_backend/features/monthly_inputs.py), 피처 생성은 [`build_monthly_dataset.py`](src/ai_backend/features/build_monthly_dataset.py), 정답 생성은 [`build_targets.py`](src/ai_backend/training/build_targets.py)를 확인합니다.
+4. 새 데이터 유형을 보유 목록에 추가할 때는 지원 경로와 기간 기준을 등록합니다. 학습에 쓰는 새 피처는 예측 시점에 사용할 수 있는 시각 기준과 결합 키를 정하고, 월별 생성 코드와 화면의 한국어 컬럼 설명도 함께 반영합니다.
+
+- 월별 출력은 `data/training_sets/features-<조합>/YYYY-MM/`의 `features.parquet`, `targets.parquet`, `manifest.json`입니다. 팀 공용 학습셋 경로는 `--output-dir`로 지정할 수 있습니다. 공유할 때는 동일 월·조합의 기존 결과를 확인하고 파일 세 개를 묶어 저장합니다.
+- 피처와 정답은 `station_no`와 `prediction_at_kst`로 결합합니다. 시간은 KST이고 10분 구간은 시작 시각을 포함하고 종료 시각을 제외합니다. 수집이 확인된 0건과 관측이 없는 구간의 `NULL`을 구분합니다.
+- 학습 피처에는 예측 시각까지 이용 가능했던 값을 씁니다. 날씨 실황은 현재 1시간 시차를 두고, 교통은 선택 월 시작 직전 56일의 같은 요일·시간대 평균을 사용합니다. 행사 피처는 보관된 일정을 사용하므로, 당시 공개 시점을 확인할 수 없다는 제약을 검증 결과에 남깁니다.
+
+## 모델 C 학습과 알고리즘 추가
+
+현재 **전체 실행**은 LightGBM에 연결되어 있습니다. CatBoost와 XGBoost는 의존성으로 등록되어 있으며, 학습 코드와 화면에 연결할 때 아래 흐름을 사용합니다.
+
+1. 같은 피처 조합에서 학습 월과 그 이후의 검증 월을 선택합니다. [`model_c_data.py`](src/ai_backend/training/model_c_data.py)의 피처·정답 결합과 월 경계 검사를 사용합니다. 알고리즘을 비교할 때 피처 조합과 학습·검증 기간을 맞춥니다.
+2. 선택한 알고리즘으로 `0~30분 대여`, `0~30분 반납`, `30~60분 대여`, `30~60분 반납` 회귀 모델을 따로 학습합니다. 각 모델은 자기 정답이 관측된 행을 사용합니다.
+3. 알고리즘별 범주형 변환, 학습, 예측과 저장은 [`training/`](src/ai_backend/training/)에서 연결합니다. 월별 Parquet, 학습·검증 월 선정, 결측 정답 처리와 [`model_c_metrics.py`](src/ai_backend/training/model_c_metrics.py)의 MAE 계산은 공통으로 재사용합니다.
+4. [`dashboard.py`](src/ai_backend/ui/dashboard.py)의 학습 요청에 선택한 알고리즘을 넘깁니다. [성능 검증 탭](src/ai_backend/ui/model_validation.py)에서 실행별 알고리즘과 검증 기간을 함께 표시합니다.
+
+| 알고리즘 | 학습 입력에서의 범주형 처리 | 모델 파일 |
+| --- | --- | --- |
+| LightGBM | 학습 데이터에서 만든 정수 코드와 범주형 열 지정 | `.txt` |
+| CatBoost | 범주형 값을 문자열로 넘기고 결측 범주의 표현을 통일 | `.cbm` |
+| XGBoost | 범주형 타입을 지정하고 `enable_categorical=True` 사용 | `.json` 또는 `.ubj` |
+
+- 모델 재사용을 위해 `manifest.json`에 피처 순서, 범주형 변환 규칙, 학습·검증 월과 모델 파일명을 보관합니다. 알고리즘을 추가할 때는 이름과 설정도 기록합니다. `metrics.json`에는 월별·전체 MAE와 검증 행 수를 저장합니다. 실측 재고 MAE는 시작·종료 정각 재고가 있는 60분 예측에서 계산합니다.
+- 현재 LightGBM 결과 기본 경로는 `data/models/model_c/run-*/`이고 `--models-dir`로 실행 폴더들의 상위 경로를 바꿀 수 있습니다. 알고리즘 선택을 추가할 때 팀 공용 경로는 `bike-ai/models/<알고리즘>/run-*/`를 사용합니다. 로컬에서 완성한 실행 폴더에 모델 4개, `manifest.json`, `metrics.json`이 있는지 확인한 뒤 함께 공유합니다.
+- **성능 검증** 탭은 설정 모델 폴더와 Drive의 알고리즘별 실행 폴더를 조회합니다. [저장 모델 검증 모듈](src/ai_backend/training/evaluate_model_c.py)에서 학습 때 저장한 범주 변환을 복원하고, 같은 피처 조합의 이후 월로 검증합니다. CatBoost·XGBoost 모델의 manifest에 필요한 값은 [README](README.md#학습-관리-화면)를 확인합니다.
+
+## 학습 관리 기능을 확장할 때
+
+웹은 로컬과 Drive에서 모델과 지표를 읽습니다. 학습 및 재검증 이력은 [run_history.py](src/ai_backend/training/run_history.py)의 로컬 MLflow 추적과 Drive 게시를 사용합니다. Prefect 연결은 [환경 점검 스크립트](scripts/smoke_test.py)에서 확인합니다. 후속 작업 순서는 [학습 관리 업데이트 계획](README.md#학습-관리-업데이트-계획)을 참고합니다.
+
+### 데이터와 실행 기록
+
+- 월별 학습셋을 생성할 때 입력 파일 버전 또는 체크섬, 생성 코드의 Git 커밋, 피처 조합을 manifest에 기록합니다. 학습·검증 실행은 각각 사용한 학습셋 ID를 참조합니다. 생성 직후 대여소·시각 키 중복, 누락 기간, 피처 결측률, 정답별 유효 행 수와 비율을 확인합니다. 운영·수집 근거가 있는 0건은 유효한 정답에 포함합니다.
+- 모델 C 한 번의 학습에서 나온 모델 4개를 하나의 모두타 `run_id`로 묶습니다. 실행자 ID와 표시 이름은 각 PC의 `.env`에 지정할 `MODUTA_OPERATOR_ID`, `MODUTA_OPERATOR_NAME`에서 받아 **요청 시점**에 전달합니다. 같은 사람은 여러 기기에서 같은 ID를 쓰고, 웹은 해당 ID로 Drive 기록을 필터링합니다.
+- 각 PC의 로컬 MLflow에서 실행을 기록합니다. 알고리즘·설정은 params, 수치 지표는 metrics, 모두타 실행 ID와 실행자 ID는 `moduta.run_id`·`moduta.operator_id` 태그, 학습·검증 데이터 버전은 dataset inputs에 남깁니다. 모델 4개와 기존 manifest·지표 보고서는 artifacts로 보관합니다. 재검증은 원래 모델의 모두타 실행 ID를 참조하는 새 평가 기록으로 남깁니다.
+- Drive에는 알고리즘별 실행 폴더를 사용하고 MLflow의 추적 DB는 각 PC에 둡니다. 공유된 `run.json`과 `artifacts/`는 [`mlflow-export-import`의 형식](https://github.com/mlflow/mlflow-export-import/blob/master/README_export_format.md)을 따릅니다. 기존 실행도 웹에서 열 수 있으며, 실행자 정보가 없는 모델은 ‘미기록’으로 표시합니다. 저장 형식을 바꿀 때는 샘플 실행을 별도 로컬 MLflow에 가져와 모두타 ID, 실행자, 데이터셋, 지표, 모델 4개를 대조합니다. 대상 MLflow가 새로 발급한 실행 ID와 모두타 ID를 구분합니다.
+
+### 평가와 워크플로우
+
+- 재고 기준 모델 두 개를 구현합니다. 첫째는 현재 재고 유지, 둘째는 현재 재고에 같은 대여소·요일·시간대의 평소 반납량을 더하고 평소 대여량을 빼는 방식입니다. 과거 평균에는 예측 시각 전에 확보한 기록만 사용합니다. 기준 모델과 학습 모델을 동일한 대여소·시각 표본과 같은 재고 하한으로 비교합니다.
+- 60분 재고 MAE·RMSE와 기준별 MAE를 기록합니다. 개선율은 `100 × (기준 MAE − 모델 MAE) / 기준 MAE`로 계산하며 기준 MAE가 0이면 산출 불가로 표시합니다. 실측 확보율은 평가 대상 대여소·정각 쌍 중 시작·종료 재고가 모두 관측된 쌍의 비율입니다. 예측 비교에 실제 사용한 표본 수도 별도로 기록합니다. 출근·퇴근·새벽 등 조건별 상세 결과는 표본 수와 함께 artifact로 보관합니다.
+- 모델과 설정 선택에 쓴 과거 검증 기간, 선택 후 성능을 확인하는 이후 과거 테스트 기간, 실시간 평가를 구분합니다. 실시간 평가에서는 예측값과 생성 시각을 먼저 저장한 뒤 실측을 결합합니다. 정각 재고로는 60분 뒤 정각 상태를 평가합니다. 30분 실측 오차와 구간 중 고갈·포화 평가는 해당 시점의 관측이 확보된 기간에 적용합니다.
+- 부족·포화 기준을 확정하면 판정 기준 버전, 5단계 Macro-F1, 매우 부족·매우 포화 각각의 정밀도·재현율·표본 수를 함께 기록합니다. 마일리지 효과는 후보 선정·제안·참여·재고 변화와 비교 대상을 관측한 운영 평가에서 다룹니다.
+- Prefect를 연결할 때 정제 → 월별 학습셋 생성 → 품질 검사 → 학습 → 검증을 구분해 단계별 상태와 오류를 웹에 표시합니다. 재시도 시 입력 버전과 산출물 완결성을 확인해 완료된 단계를 재사용합니다. 월별 생성은 해당 월 단위로, 모델 학습은 선택한 여러 달을 한 실행으로 묶어 처리합니다.
+
+## 검증과 인계
+
+- 코드 변경 시 관련 테스트를 실행합니다. 저장소 CI는 `uv run --no-sync ruff check .`, `uv build`, `uv run --no-sync pytest`를 사용합니다. 생성이나 학습 흐름을 검증할 때는 작은 기간이나 임시 데이터를 먼저 사용해 파일·행 수·지표를 확인합니다.
+- 작업을 넘길 때 처리한 기간, 원본과 산출물 위치, 실행한 명령, 검증 결과, 누락 자료나 오류를 기록합니다. 일부 구간만 처리했다면 실제 완료 기간을 적습니다.
+- GitHub 이슈와 PR은 [모두타 협업 규칙](https://github.com/MoDuTa/.github/blob/main/CONTRIBUTING.md)에 맞춥니다. 작업 PR 대상은 `develop`이고, 제목은 Conventional Commits 형식을 사용합니다.

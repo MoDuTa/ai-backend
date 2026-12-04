@@ -1,13 +1,11 @@
 """Render live training progress and saved Model C comparisons."""
 
 from collections.abc import Callable
-from pathlib import Path
 
 from nicegui import ui
 
-from ai_backend.features.dataset_catalog import profile_label
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
-from ai_backend.training.train_model_c import MODEL_LABELS, Progress, load_reports
+from ai_backend.training.train_model_c import MODEL_LABELS, Progress
 
 
 def progress_panel() -> Callable[[Progress], None]:
@@ -62,20 +60,22 @@ def progress_panel() -> Callable[[Progress], None]:
     return update
 
 
-def comparison_panel(models_dir: Path, latest: str | None = None) -> None:
-    reports = load_reports(models_dir)
-    with ui.element("section").classes("dashboard-card comparison-card"):
+def comparison_panel(
+    reports: dict[str, dict],
+    labels: dict[str, str],
+    latest: str | None = None,
+) -> None:
+    with ui.element("section").classes("w-full dashboard-card comparison-card"):
         with ui.element("div").classes("panel-heading"):
             ui.html("<h2>모델 비교</h2>")
         if not reports:
-            ui.label("학습을 완료하면 실제 검증 MAE가 표시됩니다.").classes("subtle")
+            ui.label(
+                "저장된 지표를 불러오거나 검증을 실행하면 MAE가 표시됩니다."
+            ).classes("subtle")
             return
         labels = {
-            key: (
-                f"{key.removeprefix('run-')} · {profile_label(report['profile'])} · "
-                f"{TARGET_BASIS_LABELS.get(report['target_basis'], '정답 기준 미기록')}"
-            )
-            for key, report in reports.items()
+            key: f"{label} · {TARGET_BASIS_LABELS.get(reports[key].get('target_basis'), '정답 기준 미기록')}"
+            for key, label in labels.items()
         }
         selected_runs = (
             ui.select(
@@ -115,7 +115,7 @@ def comparison_panel(models_dir: Path, latest: str | None = None) -> None:
 
         def refresh_chart() -> None:
             selected = [key for key in selected_runs.value or [] if key in reports]
-            bases = {reports[run]["target_basis"] for run in selected}
+            bases = {reports[run].get("target_basis") for run in selected}
             notice = ""
             if len(bases - {None}) > 1:
                 notice = (
@@ -135,7 +135,7 @@ def comparison_panel(models_dir: Path, latest: str | None = None) -> None:
             chart.options["xAxis"]["data"] = months
             chart.options["series"] = [
                 {
-                    "name": run.removeprefix("run-"),
+                    "name": labels[run],
                     "type": "line",
                     "data": [
                         reports[run]["monthly"].get(month, {}).get(key, {}).get("mae")
@@ -167,7 +167,7 @@ def comparison_panel(models_dir: Path, latest: str | None = None) -> None:
                         if value is not None
                         else "평가 가능한 관측 없음"
                     )
-                    ui.label(f"{run.removeprefix('run-')} · {text}").classes(
+                    ui.label(f"{labels[run]} · {text}").classes(
                         "font-semibold break-words"
                     )
                     if mode == "inventory" and report.get("inventory_notes"):
@@ -179,9 +179,13 @@ def comparison_panel(models_dir: Path, latest: str | None = None) -> None:
                     ):
                         for target, title in MODEL_LABELS.items():
                             model_score = report["overall"][target]
-                            ui.label(
-                                f"{title} · {model_score['mae']:.3f}대 · {model_score['samples']:,}행"
+                            mae = model_score["mae"]
+                            value = (
+                                f"{mae:.3f}대 · {model_score['samples']:,}행"
+                                if mae is not None
+                                else "평가 가능한 관측 없음"
                             )
+                            ui.label(f"{title} · {value}")
 
         selected_runs.on_value_change(refresh_chart)
         metric.on_value_change(refresh_chart)

@@ -29,10 +29,19 @@ from ai_backend.training.model_c_data import (
     validation_months,
 )
 from ai_backend.training.model_c_metrics import (
+    evaluate_months,
     feature_batch,
-    score_flows,
-    score_inventory,
-    summarize,
+    lightgbm_scoring,
+)
+from ai_backend.training.run_history import (
+    HISTORY_ERRORS,
+    Operator,
+    dataset_reference,
+    dataset_version,
+    file_versions,
+    local_tracking_dir,
+    publish_run,
+    tracked_run,
 )
 
 MODEL_LABELS = {
@@ -43,6 +52,14 @@ MODEL_LABELS = {
 }
 DEFAULT_ROUNDS = 120
 DEFAULT_MODELS_DIR = Path("data/models/model_c")
+LIGHTGBM_PARAMS = {
+    "objective": "regression_l1",
+    "metric": "mae",
+    "seed": 42,
+    "force_col_wise": True,
+    "verbosity": -1,
+    "min_data_in_leaf": 20,
+}
 
 
 @dataclass(frozen=True)
@@ -97,15 +114,7 @@ def fit_regressor(
         labels[offset:end] = batch.column(len(columns)).to_numpy(zero_copy_only=False)
         offset = end
     return lgb.train(
-        {
-            "objective": "regression_l1",
-            "metric": "mae",
-            "seed": 42,
-            "num_threads": threads,
-            "force_col_wise": True,
-            "verbosity": -1,
-            "min_data_in_leaf": 20,
-        },
+        {**LIGHTGBM_PARAMS, "num_threads": threads},
         lgb.Dataset(
             matrix,
             label=labels,
@@ -125,6 +134,9 @@ def train_model_c(
     inventory_dir: Path | None = None,
     rounds: int = DEFAULT_ROUNDS,
     progress: Callable[[Progress], None] | None = None,
+    operator: Operator | None = None,
+    tracking_dir: Path | None = None,
+    share_drive: Path | None = None,
 ) -> Path:
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
     if rounds < 1:
@@ -145,8 +157,22 @@ def train_model_c(
     run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     models_dir.mkdir(parents=True, exist_ok=True)
     destination = models_dir / run_id
+    operator = operator if operator is not None else Operator.configured()
+    params = {
+        "algorithm": "lightgbm",
+        "profile": selection.profile,
+        "training_months": ",".join(training),
+        "validation_months": ",".join(validation),
+        "rounds": rounds,
+        **LIGHTGBM_PARAMS,
+        "num_threads": threads,
+    }
+    warning = None
 
     with (
+        tracked_run(
+            tracking_dir or local_tracking_dir(), run_id, created_at, operator, params
+        ) as tracking,
         TemporaryDirectory(prefix="moduta-fit-") as temp,
         TemporaryDirectory(
             prefix=".fit-",
@@ -162,14 +188,29 @@ def train_model_c(
                 "threads": threads,
             }
         ) as db:
-            staged, counts = {}, {}
+            staged, counts, inputs = {}, {}, []
             for month in months:
-                report(Progress("data", f"{month} 피처와 정답 결합·검증 중"))
+                report(
+                    Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")
+                )
                 staged[month] = scratch / f"{month}.parquet"
+                source = sources[month]
+                versions = file_versions(source)
+                purpose = "training" if month in training else "validation"
+                inputs.append(
+                    dataset_version(
+                        selection.profile, month, source, dataset_dir, purpose
+                    )
+                )
                 cutoff = valid_start if month in training else valid_end
                 counts[month] = stage_month(
-                    db, sources[month], staged[month], month, cutoff, columns
+                    db, source, staged[month], month, cutoff, columns
                 )
+                if file_versions(source) != versions:
+                    raise ValueError(
+                        f"학습 준비 중 {month} 입력 파일이 변경됐습니다. 다시 실행하세요."
+                    )
+            tracking.client.log_inputs(tracking.id, datasets=inputs)
             train_counts = {
                 target: sum(counts[month][target] for month in training)
                 for target in TARGETS
@@ -228,37 +269,26 @@ def train_model_c(
                 model.save_model(str(saved / f"{target}.txt"))
                 models[target] = model
 
-            monthly, totals, inventory_notes = {}, {}, []
-            for month in validation:
-                report(Progress("score", f"{month} 검증 데이터로 MAE 계산 중", 4, 1))
-                scores = score_flows(
-                    db, str(staged[month]), fields, joins, len(columns), models, threads
-                )
-                try:
-                    scores["inventory_60"] = score_inventory(
-                        db,
-                        inventory_dir,
-                        sources[month][0],
-                        month,
-                        valid_end,
-                        fields,
-                        joins,
-                        len(columns),
-                        models,
-                        threads,
-                    )
-                except (duckdb.Error, OSError) as exc:
-                    inventory_notes.append(
-                        f"{month} 실측 재고를 읽지 못했습니다. {exc}"
-                    )
-                monthly[month] = summarize(scores)
-                for key, (loss, count) in scores.items():
-                    old_loss, old_count = totals.get(key, (0.0, 0))
-                    totals[key] = old_loss + loss, old_count + count
+            metrics = evaluate_months(
+                db,
+                sources,
+                staged,
+                validation,
+                lightgbm_scoring(fields, joins, len(columns), models, threads),
+                inventory_dir,
+                lambda month: report(
+                    Progress("score", f"{month} 검증 데이터로 MAE 계산 중", 4, 1)
+                ),
+            )
 
         report(Progress("save", "모델과 검증 결과 저장 중", 4, 1))
         manifest = {
+            "schema_version": 1,
             "run_id": run_id,
+            "mlflow_run_id": tracking.id,
+            "operator_id": operator.id or None,
+            "operator_name": operator.name or None,
+            "algorithm": "lightgbm",
             "created_at_kst": created_at.isoformat(timespec="seconds"),
             "profile": selection.profile,
             "training_months": training,
@@ -269,22 +299,36 @@ def train_model_c(
             "categorical": categorical,
             "category_values": encoding,
             "training_rows": train_counts,
+            "datasets": [dataset_reference(item) for item in inputs],
             "models": {target: f"{target}.txt" for target in TARGETS},
         }
         metrics = {
             "run_id": run_id,
             "profile": selection.profile,
-            "monthly": monthly,
-            "overall": summarize(totals),
-            "inventory_notes": inventory_notes,
+            **metrics,
         }
         for name, content in (("manifest", manifest), ("metrics", metrics)):
             (saved / f"{name}.json").write_text(
                 json.dumps(content, ensure_ascii=False, indent=2, allow_nan=False),
                 encoding="utf-8",
             )
+        try:
+            tracking.finish(saved, metrics, train_counts)
+        except HISTORY_ERRORS as exc:
+            tracking.fail()
+            warning = f"MLflow 기록·내보내기 실패 · {exc}"
         saved.rename(destination)
-    report(Progress("done", "학습과 검증 완료", 4, 1))
+    if share_drive is not None and warning is None:
+        try:
+            publish_run(destination, share_drive)
+        except (OSError, ValueError) as exc:
+            warning = f"공유 Drive 게시 실패 · {exc}"
+    message = f"학습과 검증 완료 · {run_id}"
+    if warning:
+        message += f" · 로컬 모델 저장됨 · {warning}"
+    elif share_drive is not None:
+        message += " · 공유 Drive 게시 완료"
+    report(Progress("done", message, 4, 1))
     return destination
 
 
@@ -314,6 +358,9 @@ def main() -> None:
     parser.add_argument("--validation-start", required=True)
     parser.add_argument("--validation-end", required=True)
     parser.add_argument("--inventory-dir", type=Path)
+    parser.add_argument(
+        "--drive-root", type=Path, help="완료 실행을 게시할 공유 Drive bike-ai 폴더"
+    )
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
     args = parser.parse_args()
     selection = Selection(
@@ -322,6 +369,9 @@ def main() -> None:
         args.validation_start,
         args.validation_end,
     )
+    drive_root = args.drive_root
+    if drive_root is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
+        drive_root = Path(configured_drive)
     try:
         output = train_model_c(
             args.dataset_dir,
@@ -330,8 +380,9 @@ def main() -> None:
             inventory_dir=args.inventory_dir,
             rounds=args.rounds,
             progress=lambda event: print(event.message, flush=True),
+            share_drive=drive_root,
         )
-    except (OSError, ValueError, duckdb.Error, lgb.basic.LightGBMError) as exc:
+    except (*HISTORY_ERRORS, ValueError, duckdb.Error, lgb.basic.LightGBMError) as exc:
         parser.exit(1, f"오류: {exc}\n")
     print(output)
 

@@ -1,5 +1,7 @@
 """Score held-out flow labels and, where observed, actual station inventory."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -11,6 +13,14 @@ import pyarrow as pa
 from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, month_end
 
 METRICS = (*TARGETS, "rental_0_60", "return_0_60", "inventory_60")
+
+
+@dataclass(frozen=True)
+class ScoringFeatures:
+    fields: str
+    joins: str
+    count: int
+    predict: Callable[[pa.RecordBatch], dict[str, np.ndarray]]
 
 
 def feature_batch(batch: pa.RecordBatch, feature_count: int) -> np.ndarray:
@@ -36,33 +46,47 @@ def add_errors(
     scores[key] = total + error, rows + count
 
 
-def predict(
-    models: dict[str, lgb.Booster], matrix: np.ndarray, threads: int
+def lightgbm_scoring(
+    fields: str, joins: str, count: int, models: dict[str, lgb.Booster], threads: int
+) -> ScoringFeatures:
+    def predict(batch: pa.RecordBatch) -> dict[str, np.ndarray]:
+        matrix = feature_batch(batch, count)
+        return {
+            key: model.predict(matrix, num_threads=threads)
+            for key, model in models.items()
+        }
+
+    return ScoringFeatures(fields, joins, count, predict)
+
+
+def nonnegative_estimates(
+    features: ScoringFeatures,
+    batch: pa.RecordBatch,
 ) -> dict[str, np.ndarray]:
-    return {
-        key: np.maximum(model.predict(matrix, num_threads=threads), 0)
-        for key, model in models.items()
-    }
+    estimates = {}
+    for key, prediction in features.predict(batch).items():
+        values = np.asarray(prediction, dtype=np.float64).reshape(-1)
+        if len(values) != batch.num_rows or not np.isfinite(values).all():
+            raise ValueError(f"모델이 유효한 예측값을 반환하지 않았습니다. {key}")
+        estimates[key] = np.maximum(values, 0)
+    return estimates
 
 
 def score_flows(
     db: duckdb.DuckDBPyConnection,
     source: str,
-    fields: str,
-    joins: str,
-    feature_count: int,
-    models: dict[str, lgb.Booster],
-    threads: int,
+    features: ScoringFeatures,
 ) -> dict[str, tuple[float, int]]:
     scores = {}
     labels = ", ".join(f"x.target_{target}" for target in TARGETS)
     batches = db.sql(
-        f"SELECT {fields}, {labels} FROM read_parquet(?) x {joins}", params=[source]
+        f"SELECT {features.fields}, {labels} FROM read_parquet(?) x {features.joins}",
+        params=[source],
     )
     for batch in batches.to_arrow_reader(BATCH_ROWS):
-        estimates = predict(models, feature_batch(batch, feature_count), threads)
+        estimates = nonnegative_estimates(features, batch)
         actuals = {
-            key: batch.column(feature_count + index).to_numpy(zero_copy_only=False)
+            key: batch.column(features.count + index).to_numpy(zero_copy_only=False)
             for index, key in enumerate(TARGETS)
         }
         for key in TARGETS:
@@ -84,11 +108,7 @@ def score_inventory(
     feature_source: Path,
     month: str,
     cutoff: date,
-    fields: str,
-    joins: str,
-    feature_count: int,
-    models: dict[str, lgb.Booster],
-    threads: int,
+    features: ScoringFeatures,
 ) -> tuple[float, int]:
     if inventory_dir is None or not (inventory_dir / f"{month}.parquet").is_file():
         return 0.0, 0
@@ -109,13 +129,13 @@ def score_inventory(
               AND stock_count >= 0
             GROUP BY station_no, observed_at_kst HAVING count(DISTINCT stock_count) = 1
         )
-        SELECT {fields}, s0.stock_count, s1.stock_count
+        SELECT {features.fields}, s0.stock_count, s1.stock_count
         FROM read_parquet(?) x
         JOIN stock s0 ON s0.station_no=x.station_no
             AND s0.observed_at_kst=x.prediction_at_kst
         JOIN stock s1 ON s1.station_no=x.station_no
             AND s1.observed_at_kst=x.prediction_at_kst + INTERVAL '1 hour'
-        {joins}
+        {features.joins}
         WHERE x.prediction_at_kst >= ?::DATE AND x.prediction_at_kst < ?::DATE
           AND x.prediction_at_kst <= ?::DATE - INTERVAL '60 minutes'
           AND date_trunc('hour', x.prediction_at_kst)=x.prediction_at_kst
@@ -132,9 +152,9 @@ def score_inventory(
     )
     scores = {}
     for batch in batches.to_arrow_reader(BATCH_ROWS):
-        estimates = predict(models, feature_batch(batch, feature_count), threads)
-        current = batch.column(feature_count).to_numpy(zero_copy_only=False)
-        actual = batch.column(feature_count + 1).to_numpy(zero_copy_only=False)
+        estimates = nonnegative_estimates(features, batch)
+        current = batch.column(features.count).to_numpy(zero_copy_only=False)
+        actual = batch.column(features.count + 1).to_numpy(zero_copy_only=False)
         expected = np.maximum(
             current
             + estimates["return_0_30"]
@@ -145,6 +165,43 @@ def score_inventory(
         )
         add_errors(scores, "inventory_60", actual, expected)
     return scores.get("inventory_60", (0.0, 0))
+
+
+def evaluate_months(
+    db: duckdb.DuckDBPyConnection,
+    sources: dict[str, tuple[Path, Path]],
+    staged: dict[str, Path],
+    months: tuple[str, ...],
+    features: ScoringFeatures,
+    inventory_dir: Path | None,
+    progress: Callable[[str], None] | None = None,
+) -> dict:
+    monthly, totals, inventory_notes = {}, {}, []
+    cutoff = month_end(months[-1])
+    for month in months:
+        if progress:
+            progress(month)
+        scores = score_flows(db, str(staged[month]), features)
+        try:
+            scores["inventory_60"] = score_inventory(
+                db,
+                inventory_dir,
+                sources[month][0],
+                month,
+                cutoff,
+                features,
+            )
+        except (duckdb.Error, OSError) as exc:
+            inventory_notes.append(f"{month} 실측 재고를 읽지 못했습니다. {exc}")
+        monthly[month] = summarize(scores)
+        for key, (loss, count) in scores.items():
+            old_loss, old_count = totals.get(key, (0.0, 0))
+            totals[key] = old_loss + loss, old_count + count
+    return {
+        "monthly": monthly,
+        "overall": summarize(totals),
+        "inventory_notes": inventory_notes,
+    }
 
 
 def summarize(

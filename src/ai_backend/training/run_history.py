@@ -1,0 +1,411 @@
+"""Record Model C runs in local MLflow and exchange them through shared Drive."""
+
+import argparse
+import json
+import os
+import shutil
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import file_digest, sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import mlflow
+from mlflow import MlflowClient
+from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param
+from mlflow.exceptions import MlflowException
+from sqlalchemy.exc import SQLAlchemyError
+
+from ai_backend.preprocessing.output_lock import output_lock
+
+EXPERIMENT = "moduta-model-c"
+RUN_TAG = "moduta.run_id"
+OPERATOR_TAG = "moduta.operator_id"
+OPERATOR_NAME_TAG = "moduta.operator_name"
+CONTEXT_TAG = "mlflow.data.context"
+HISTORY_ERRORS = (OSError, MlflowException, SQLAlchemyError)
+
+
+@dataclass(frozen=True)
+class Operator:
+    id: str = ""
+    name: str = ""
+
+    @classmethod
+    def configured(cls) -> "Operator":
+        operator_id = os.environ.get("MODUTA_OPERATOR_ID", "").strip()
+        return cls(
+            operator_id,
+            os.environ.get("MODUTA_OPERATOR_NAME", "").strip() if operator_id else "",
+        )
+
+    @classmethod
+    def from_manifest(cls, manifest: dict) -> "Operator":
+        operator_id = manifest.get("operator_id")
+        name = manifest.get("operator_name")
+        if not isinstance(operator_id, str) or not operator_id.strip():
+            return cls()
+        return cls(operator_id.strip(), name.strip() if isinstance(name, str) else "")
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} ({self.id})" if self.name else self.id or "미기록"
+
+
+def local_tracking_dir() -> Path:
+    return Path(os.environ.get("MODUTA_MLFLOW_DIR") or "data/mlflow")
+
+
+def tracking_client(directory: Path) -> MlflowClient:
+    # Configure the run client without changing the process-wide MLflow URI.
+    directory = directory.resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    return MlflowClient(
+        tracking_uri=f"sqlite:///{(directory / 'tracking.db').as_posix()}"
+    )
+
+
+def experiment_id(client: MlflowClient, directory: Path) -> str:
+    experiment = client.get_experiment_by_name(EXPERIMENT)
+    if experiment is None:
+        try:
+            return client.create_experiment(
+                EXPERIMENT,
+                artifact_location=(directory.resolve() / "artifacts").as_uri(),
+            )
+        except MlflowException as exc:
+            if exc.error_code != "RESOURCE_ALREADY_EXISTS":
+                raise
+            experiment = client.get_experiment_by_name(EXPERIMENT)
+            if experiment is None:
+                raise
+    return experiment.experiment_id
+
+
+def dataset_version(
+    profile: str,
+    month: str,
+    paths: tuple[Path, Path],
+    root: Path,
+    purpose: str,
+) -> DatasetInput:
+    digest = sha256()
+    for path in paths:
+        with path.open("rb") as stream:
+            digest.update(file_digest(stream, "sha256").digest())
+    identifier = digest.hexdigest()
+    return DatasetInput(
+        Dataset(
+            name=f"{profile}/{month}",
+            digest=identifier[:32],
+            source_type="local",
+            source=json.dumps({"uri": paths[0].parent.relative_to(root).as_posix()}),
+        ),
+        [InputTag(CONTEXT_TAG, purpose), InputTag("moduta.dataset_sha256", identifier)],
+    )
+
+
+def dataset_reference(item: DatasetInput) -> dict[str, str]:
+    tags = {tag.key: tag.value for tag in item.tags}
+    return {
+        "name": item.dataset.name,
+        "context": tags[CONTEXT_TAG],
+        "sha256": tags["moduta.dataset_sha256"],
+    }
+
+
+def file_versions(paths: tuple[Path, Path]) -> tuple:
+    return tuple(
+        (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        for stat in (path.stat() for path in paths)
+    )
+
+
+@dataclass(frozen=True)
+class TrackedRun:
+    client: MlflowClient
+    id: str
+
+    def fail(self) -> None:
+        with suppress(*HISTORY_ERRORS):
+            self.client.set_terminated(self.id, status="FAILED")
+
+    def finish(self, folder: Path, report: dict, training_rows: dict[str, int]) -> None:
+        finished = time.time_ns() // 1_000_000
+        duration = (finished - self.client.get_run(self.id).info.start_time) / 1000
+        points = [Metric("duration_seconds", duration, finished, 0)]
+        points.extend(
+            Metric(f"training/{key}/samples", value, finished, 0)
+            for key, value in training_rows.items()
+        )
+        for prefix, step, scores in (
+            ("validation", 0, report["overall"]),
+            *(
+                ("validation/monthly", int(month.replace("-", "")), values)
+                for month, values in report["monthly"].items()
+            ),
+        ):
+            points.extend(
+                Metric(f"{prefix}/{target}/{key}", value, finished, step)
+                for target, row in scores.items()
+                for key, value in row.items()
+                if value is not None
+            )
+        # MLflow accepts at most 1,000 metric points per batch.
+        for start in range(0, len(points), 1000):
+            self.client.log_batch(self.id, metrics=points[start : start + 1000])
+        self.client.log_artifacts(self.id, str(folder))
+        self.client.set_terminated(self.id, status="FINISHED", end_time=finished)
+        write_run_export(self.client, self.id, folder / "run.json")
+
+
+@contextmanager
+def tracked_run(
+    directory: Path,
+    run_id: str,
+    started: datetime,
+    operator: Operator,
+    params: dict,
+    *,
+    model_run_id: str | None = None,
+) -> Iterator[TrackedRun]:
+    client = tracking_client(directory)
+    tags = {
+        RUN_TAG: run_id,
+        "moduta.run_kind": "evaluation" if model_run_id else "training",
+    }
+    if model_run_id:
+        tags["moduta.model_run_id"] = model_run_id
+    if operator.id:
+        tags.update({OPERATOR_TAG: operator.id, "mlflow.user": operator.id})
+        if operator.name:
+            tags[OPERATOR_NAME_TAG] = operator.name
+    result = client.create_run(
+        experiment_id(client, directory),
+        start_time=int(started.timestamp() * 1000),
+        tags=tags,
+        run_name=run_id,
+    )
+    run = TrackedRun(client, result.info.run_id)
+    try:
+        client.log_batch(
+            run.id, params=[Param(key, str(value)) for key, value in params.items()]
+        )
+        yield run
+    except BaseException:
+        run.fail()
+        raise
+
+
+def write_run_export(client: MlflowClient, run_id: str, path: Path) -> None:
+    """Write the run JSON used by mlflow-export-import, without machine-specific URIs."""
+    run = client.get_run(run_id)
+    metadata = {
+        key: getattr(run.info, key)
+        for key in (
+            "run_id",
+            "experiment_id",
+            "user_id",
+            "status",
+            "start_time",
+            "end_time",
+            "lifecycle_stage",
+            "run_name",
+        )
+    }
+    metadata["artifact_uri"] = "artifacts"
+    data = {
+        "system": {"export_file_version": "2", "mlflow_version": mlflow.__version__},
+        "mlflow": {
+            "info": metadata,
+            "params": run.data.params,
+            "tags": run.data.tags,
+            "metrics": {
+                key: [
+                    {
+                        "value": point.value,
+                        "step": point.step,
+                        "timestamp": point.timestamp,
+                    }
+                    for point in client.get_metric_history(run_id, key)
+                ]
+                for key in run.data.metrics
+            },
+            "inputs": {
+                "dataset_inputs": [
+                    {
+                        "dataset": item.dataset.to_dictionary(),
+                        "tags": [
+                            {"key": tag.key, "value": tag.value} for tag in item.tags
+                        ],
+                    }
+                    for item in run.inputs.dataset_inputs
+                ],
+                "model_inputs": [],
+            },
+            "outputs": {"model_outputs": []},
+        },
+    }
+    path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
+
+
+def read_run_export(folder: Path) -> dict:
+    payload = json.loads((folder / "run.json").read_text(encoding="utf-8-sig"))
+    return payload["mlflow"]
+
+
+def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
+    artifact_dir = folder / "artifacts" if (folder / "artifacts").is_dir() else folder
+    manifest = artifact_dir / "manifest.json"
+    names = ["manifest.json", "metrics.json"]
+    if not is_evaluation:
+        models = json.loads(manifest.read_text(encoding="utf-8"))["models"]
+        if not isinstance(models, dict) or len(set(models.values())) != 4:
+            raise ValueError("공유할 모델 파일 4개의 이름이 필요합니다.")
+        names.extend(models.values())
+    if any(
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or any(char in name for char in "/\\:")
+        for name in names
+    ):
+        raise ValueError("실행 폴더 내부의 산출물 파일명이 필요합니다.")
+    files = tuple(artifact_dir / name for name in names)
+    if any(not path.is_file() for path in files):
+        raise ValueError("실행에 필요한 모델 또는 검증 결과 파일이 누락됐습니다.")
+    return files
+
+
+def publish_run(folder: Path, drive: Path) -> Path:
+    """Copy the completed run to Drive, with its artifacts in one importable folder."""
+    if not drive.is_dir():
+        raise FileNotFoundError(f"공유 Drive 폴더를 찾을 수 없습니다. {drive}")
+    record = read_run_export(folder)
+    if record["tags"][RUN_TAG] != folder.name or record["info"]["status"] != "FINISHED":
+        raise ValueError("게시할 수 있는 완료 실행을 찾지 못했습니다.")
+    algorithm = record["params"]["algorithm"]
+    if algorithm not in {"lightgbm", "catboost", "xgboost"}:
+        raise ValueError("지원하지 않는 모델 알고리즘입니다.")
+    is_evaluation = record["tags"].get("moduta.run_kind") == "evaluation"
+    if is_evaluation:
+        model_version = record["tags"]["moduta.model_run_id"]
+        if not model_version.startswith("run-") or any(
+            c in model_version for c in "/\\:"
+        ):
+            raise ValueError("원래 모델 실행 ID가 올바르지 않습니다.")
+        parent = drive / "models" / "evaluations" / model_version
+    else:
+        parent = drive / "models" / algorithm
+    parent.mkdir(parents=True, exist_ok=True)
+    output = parent / folder.name
+    if folder.resolve() == output.resolve():
+        return output
+    files = artifacts_to_publish(folder, is_evaluation)
+    with TemporaryDirectory(dir=parent, prefix=".pub-") as temp:
+        prepared = Path(temp)
+        artifacts = prepared / "artifacts"
+        artifacts.mkdir()
+        shutil.copyfile(folder / "run.json", prepared / "run.json")
+        for file in files:
+            shutil.copyfile(file, artifacts / file.name)
+        try:
+            prepared.rename(output)
+        except OSError:
+            if not output.is_dir():
+                raise
+            existing = read_run_export(output)
+            if existing != record or not all(
+                (output / "artifacts" / path.name).is_file() for path in files
+            ):
+                raise
+    return output
+
+
+def import_run(folder: Path, directory: Path) -> str:
+    """Restore one Drive export into a local MLflow, retaining its original times."""
+    data = read_run_export(folder)
+    info, tags = data["info"], data["tags"]
+    original_id = tags[RUN_TAG]
+    if not original_id.startswith(("run-", "eval-")) or not all(
+        char.isascii() and (char.isalnum() or char == "-") for char in original_id
+    ):
+        raise ValueError("모두타 실행 ID가 올바르지 않습니다.")
+    client = tracking_client(directory)
+    experiment = experiment_id(client, directory)
+    with output_lock(directory / ".import.lock"):
+        matches = client.search_runs(
+            [experiment], f"tags.`{RUN_TAG}` = '{original_id}'", max_results=1
+        )
+        if matches and matches[0].info.status == "FINISHED":
+            return matches[0].info.run_id
+        run = (
+            matches[0]
+            if matches
+            else client.create_run(
+                experiment,
+                start_time=info["start_time"],
+                tags=tags,
+                run_name=info["run_name"],
+            )
+        )
+        restored = TrackedRun(client, run.info.run_id)
+        try:
+            client.log_batch(
+                restored.id,
+                params=[Param(key, value) for key, value in data["params"].items()],
+            )
+            metrics = [
+                Metric(key, row["value"], row["timestamp"], row["step"])
+                for key, history in data["metrics"].items()
+                for row in history
+            ]
+            for start in range(0, len(metrics), 1000):
+                client.log_batch(restored.id, metrics=metrics[start : start + 1000])
+            client.log_inputs(
+                restored.id,
+                datasets=[
+                    DatasetInput(
+                        Dataset(**item["dataset"]),
+                        [InputTag(**tag) for tag in item["tags"]],
+                    )
+                    for item in data["inputs"]["dataset_inputs"]
+                ],
+            )
+            client.log_artifacts(restored.id, str(folder / "artifacts"))
+            client.set_terminated(
+                restored.id, status=info["status"], end_time=info["end_time"]
+            )
+        except BaseException:
+            restored.fail()
+            raise
+    return restored.id
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    publish = commands.add_parser("publish", help="완료된 로컬 실행을 Drive에 게시")
+    publish.add_argument("run_dir", type=Path)
+    publish.add_argument("--drive-root", required=True, type=Path)
+    restore = commands.add_parser("import", help="Drive 실행을 로컬 MLflow로 가져오기")
+    restore.add_argument("run_dir", type=Path)
+    restore.add_argument("--tracking-dir", type=Path, default=local_tracking_dir())
+    args = parser.parse_args()
+    try:
+        if args.command == "publish":
+            print(publish_run(args.run_dir, args.drive_root))
+        else:
+            print(import_run(args.run_dir, args.tracking_dir))
+    except (*HISTORY_ERRORS, KeyError, TypeError, ValueError) as exc:
+        parser.exit(1, f"오류: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
