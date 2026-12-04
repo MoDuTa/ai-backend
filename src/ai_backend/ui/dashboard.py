@@ -13,6 +13,7 @@ from lightgbm.basic import LightGBMError
 from nicegui import run, ui
 
 from ai_backend.features.dataset_catalog import output_profiles, profile_label
+from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.training.model_c_data import validate_target_basis, validation_months
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator
 from ai_backend.training.train_model_c import (
@@ -24,6 +25,7 @@ from ai_backend.training.train_model_c import (
 from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel
 from ai_backend.ui.model_validation import validation_workspace
+from ai_backend.ui.workflow_workspace import workflow_workspace
 
 TITLE = "모두타 학습 관리"
 PRIMARY = "#087765"
@@ -252,7 +254,12 @@ def dataset_panel(
         summarize_selection()
 
 
-def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
+def dashboard(
+    drive: Path | None,
+    output_dir: Path,
+    models_dir: Path,
+    workflow_dir: Path = DEFAULT_WORKFLOWS_DIR,
+) -> None:
     ui.colors(primary=PRIMARY)
     ui.add_head_html(STYLE)
     source_root = drive
@@ -284,6 +291,7 @@ def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
         catalog_tab = ui.tab("catalog", label="데이터 목록·생성", icon="folder_open")
         training_tab = ui.tab("training", label="학습", icon="model_training")
         validation_tab = ui.tab("validation", label="성능 검증", icon="analytics")
+        workflow_tab = ui.tab("workflow", label="워크플로우", icon="account_tree")
 
     @ui.refreshable
     def training_datasets(profile: str | None = None) -> None:
@@ -370,6 +378,15 @@ def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
             refresh_validation = validation_workspace(
                 models_dir, output_dir, lambda: source_root, operator
             )
+        with ui.tab_panel(workflow_tab):
+            workflow_workspace(
+                workflow_dir,
+                output_dir,
+                models_dir,
+                lambda: source_root,
+                operator,
+                training_datasets.refresh,
+            )
 
     async def tab_changed(event) -> None:
         if event.value == "validation":
@@ -394,12 +411,19 @@ def main() -> None:
         default=DEFAULT_MODELS_DIR,
         help="모델 C 학습 결과 폴더",
     )
+    parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
     args = parser.parse_args()
     drive = args.drive_root
     if drive is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
         drive = Path(configured_drive)
     ui.run(
-        partial(dashboard, drive, args.output_dir.resolve(), args.models_dir.resolve()),
+        partial(
+            dashboard,
+            drive,
+            args.output_dir.resolve(),
+            args.models_dir.resolve(),
+            args.workflow_dir.resolve(),
+        ),
         host="127.0.0.1",
         port=args.port,
         title=TITLE,

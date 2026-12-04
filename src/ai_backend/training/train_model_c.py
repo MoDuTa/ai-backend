@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -138,6 +139,9 @@ def train_model_c(
     operator: Operator | None = None,
     tracking_dir: Path | None = None,
     share_drive: Path | None = None,
+    run_id: str | None = None,
+    expected_datasets: dict[str, str] | None = None,
+    require_tracking: bool = False,
 ) -> Path:
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
     if rounds < 1:
@@ -155,9 +159,14 @@ def train_model_c(
     columns = feature_columns([sources[month][0] for month in months])
     threads = min(4, os.cpu_count() or 1)
     created_at = datetime.now(timezone(timedelta(hours=9)))
-    run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+    if run_id is None:
+        run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+    elif not re.fullmatch(r"run-\d{8}-\d{6}-[a-f0-9]{8}", run_id):
+        raise ValueError("학습 실행 ID 형식을 확인하세요.")
     models_dir.mkdir(parents=True, exist_ok=True)
     destination = models_dir / run_id
+    if destination.exists():
+        raise FileExistsError(f"이미 저장된 학습 실행입니다. {destination}")
     operator = operator if operator is not None else Operator.configured()
     params = {
         "algorithm": "lightgbm",
@@ -198,11 +207,14 @@ def train_model_c(
                 source = sources[month]
                 versions = file_versions(source)
                 purpose = "training" if month in training else "validation"
-                inputs.append(
-                    dataset_version(
-                        selection.profile, month, source, dataset_dir, purpose
-                    )
+                version = dataset_version(
+                    selection.profile, month, source, dataset_dir, purpose
                 )
+                if expected_datasets is not None and (
+                    expected_datasets.get(month) != dataset_reference(version)["sha256"]
+                ):
+                    raise ValueError(f"품질 확인 이후 {month} 학습셋이 변경됐습니다.")
+                inputs.append(version)
                 cutoff = valid_start if month in training else valid_end
                 counts[month] = stage_month(
                     db, source, staged[month], month, cutoff, columns
@@ -319,6 +331,8 @@ def train_model_c(
             tracking.finish(saved, metrics, train_counts)
         except HISTORY_ERRORS as exc:
             tracking.fail()
+            if require_tracking:
+                raise
             warning = f"MLflow 기록·내보내기 실패 · {exc}"
         saved.rename(destination)
     if share_drive is not None and warning is None:

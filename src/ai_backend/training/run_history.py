@@ -18,7 +18,7 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param
 from mlflow.exceptions import MlflowException
 from sqlalchemy.exc import SQLAlchemyError
 
-from ai_backend.features.data_versions import dataset_checksum
+from ai_backend.features.data_versions import checksum, dataset_checksum
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
 
@@ -341,7 +341,9 @@ def publish_run(folder: Path, drive: Path) -> Path:
                 raise
             existing = read_run_export(output)
             if existing != record or not all(
-                (output / "artifacts" / path.name).is_file() for path in files
+                (destination := output / "artifacts" / path.name).is_file()
+                and checksum(path) == checksum(destination)
+                for path in files
             ):
                 raise
     return output

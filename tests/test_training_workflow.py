@@ -1,0 +1,141 @@
+import errno
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID
+
+import duckdb
+import pytest
+from prefect.client.orchestration import get_client
+from prefect.testing.utilities import prefect_test_harness
+
+from ai_backend.features.registry import (
+    INVENTORY_COUNTS,
+    RENTAL_COUNTS,
+    STATION_SNAPSHOTS,
+)
+from ai_backend.flows import training_pipeline
+from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
+from ai_backend.training.model_catalog import read_model_run, saved_report
+from ai_backend.training.run_history import publish_run
+
+
+def write_workflow_inputs(drive: Path) -> None:
+    stations = drive / STATION_SNAPSHOTS
+    stations.parent.mkdir(parents=True)
+    stations.write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny\n2024-04,2024-04-30,1,60,127\n",
+        encoding="utf-8",
+    )
+    raw = drive / "raw/bike/seoul/rental_history/2024"
+    raw.mkdir(parents=True)
+    header = "대여일시,대여대여소번호,반납일시,반납대여소번호\n"
+    for month in (4, 5):
+        base = datetime(2024, month, 6, 7)
+        times = [base + timedelta(minutes=10 * i) for i in range(12)]
+        if month == 5:
+            times.extend(datetime(2024, 5, 30, 7, 10 * i) for i in range(6))
+        (raw / f"trips_24{month:02d}.csv").write_text(
+            header + "".join(f"{slot},1,{slot},1\n" for slot in times),
+            encoding="utf-8",
+        )
+    counts = drive / RENTAL_COUNTS
+    counts.mkdir(parents=True)
+    duckdb.sql(
+        """
+        SELECT '1' AS station_no, bucket_start_kst, 2 AS rental_count, 1 AS return_count
+        FROM range(TIMESTAMP '2024-06-06 07:00', TIMESTAMP '2024-06-06 09:00',
+                   INTERVAL '10 minutes') AS bins(bucket_start_kst)
+        """
+    ).write_parquet(str(counts / "2024-06.parquet"))
+    inventory = drive / INVENTORY_COUNTS
+    inventory.mkdir()
+    duckdb.sql(
+        """
+        SELECT '1' AS station_no, ts::TIMESTAMP AS observed_at_kst, stock_count
+        FROM (VALUES ('2024-06-06 07:00', 10), ('2024-06-06 08:00', 8)) stock(ts, stock_count)
+        """
+    ).write_parquet(str(inventory / "2024-06.parquet"))
+
+
+def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    published = []
+
+    def fail_until_resume(folder: Path, drive: Path) -> Path:
+        published.append(folder)
+        if len(published) == 1:
+            raise OSError(errno.EIO, "temporary offline Drive")
+        if len(published) == 2:
+            raise FileExistsError(errno.EEXIST, "publish blocked")
+        return publish_run(folder, drive)
+
+    monkeypatch.setattr(training_pipeline, "publish_run", fail_until_resume)
+    with TemporaryDirectory(prefix="moduta-flow-") as temp:
+        root = Path(temp)
+        drive = root / "drive"
+        write_workflow_inputs(drive)
+        request = WorkflowRequest(
+            str(drive),
+            str(root / "sets"),
+            str(root / "models"),
+            str(root / "tracking"),
+            ("2024-05",),
+            "2024-06",
+            "2024-06",
+            (),
+            True,
+            4,
+            "tester",
+            "워크플로우 테스트",
+        )
+        job = create_workflow(root / "jobs", request)
+        with prefect_test_harness():
+            with pytest.raises(RuntimeError, match="publish blocked"):
+                training_pipeline.execute_workflow(job)
+            failed = job.read()
+            assert failed["status"] == "failed"
+            assert failed["steps"]["prepare:2024-05"]["status"] == "completed"
+            assert failed["steps"]["train"]["status"] == "completed"
+            assert failed["steps"]["validate"]["task_attempt"] == 2
+            assert (drive / RENTAL_COUNTS / "2024-05.parquet").is_file()
+            original = published[0]
+            model = original / "rental_0_30.txt"
+            original_model = model.stat().st_mtime_ns
+            targets = (
+                Path(request.datasets) / request.profile / "2024-06" / "targets.parquet"
+            )
+            contents = targets.read_bytes()
+            targets.write_bytes(contents + b"changed")
+            try:
+                with pytest.raises(RuntimeError, match="체크섬|Parquet"):
+                    training_pipeline.execute_workflow(job)
+            finally:
+                targets.write_bytes(contents)
+            assert job.read()["steps"]["quality:2024-06"]["status"] == "failed"
+            assert len(published) == 2
+            output = Path(training_pipeline.execute_workflow(job))
+            completed = job.read()
+            assert completed["status"] == "completed"
+            assert completed["attempt"] == 3
+            assert completed["steps"]["dataset:2024-05"]["status"] == "reused"
+            assert completed["steps"]["train"]["status"] == "reused"
+            assert model.stat().st_mtime_ns == original_model
+            assert list(Path(request.models).glob("run-*")) == [original]
+            assert output.name == job.model_id
+            report = saved_report(read_model_run(output, "테스트"))
+            assert report["monthly"].keys() == {"2024-06"}
+            assert report["inventory_comparison"]["overall"]["samples"] == 1
+            assert training_pipeline.execute_workflow(job) == str(output)
+            assert len(published) == 3
+            with get_client(sync_client=True) as client:
+                states = [
+                    client.read_flow_run(UUID(run_id)).state
+                    for run_id in completed["prefect_runs"]
+                ]
+            assert len(states) == 3
+            assert (
+                states[0].is_failed()
+                and states[1].is_failed()
+                and states[2].is_completed()
+            )

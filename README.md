@@ -28,11 +28,14 @@ ai-backend/
 │  │  └─ train_model_c.py        # 모델 C 학습·검증과 파일 저장
 │  ├─ prediction/       # 최신 입력 조회, 모델 추론 및 결과 저장
 │  ├─ flows/            # Prefect 워크플로와 실행 주기
+│  │  ├─ training_pipeline.py # 정제·생성·품질·학습·검증·공유 실행
+│  │  └─ workflow_state.py    # 요청과 단계별 상태·재시도 기록
 │  ├─ ui/               # NiceGUI 학습 관리 화면
 │  │  ├─ dashboard.py   # 데이터·학습 탭, 작업 진행, 모델 비교
 │  │  ├─ model_c_results.py # 실시간 학습 진행과 저장된 검증 결과
 │  │  ├─ model_validation.py # 성능 검증 탭과 모델 상세
-│  │  └─ data_workspace.py # Drive 목록, 예시 행, 월별 데이터셋 생성
+│  │  ├─ data_workspace.py # Drive 목록, 예시 행, 월별 데이터셋 생성
+│  │  └─ workflow_workspace.py # Prefect 실행·기록 조회·이어 실행
 │  └─ api/              # FastAPI 예측 결과 조회
 ├─ scripts/             # 수동 실행 스크립트와 스모크 테스트
 ├─ tests/               # 자동화 테스트
@@ -117,16 +120,35 @@ uv run --locked python -m ai_backend.training.train_model_c --profile features-b
 
 ### 학습 관리 업데이트 계획
 
-팀원은 각자 PC에서 NiceGUI를 실행하고 공유 Drive에서 같은 모델과 평가 결과를 조회합니다. 월별 학습셋 생성, LightGBM 학습, 저장 모델 재검증과 실행자 필터를 지원합니다. Prefect 연결은 [환경 점검 스크립트](scripts/smoke_test.py)에서 확인합니다.
+팀원은 각자 PC에서 NiceGUI를 실행하고 공유 Drive에서 같은 모델과 평가 결과를 조회합니다. 월별 학습셋 생성, LightGBM 학습, 저장 모델 재검증과 실행자 필터를 지원합니다. **워크플로우** 탭에서 이 과정을 한 번에 실행할 수 있습니다.
 
 | 적용 순서 | 화면과 기능 | 팀원이 확인할 내용 |
 | --- | --- | --- |
 | 1. 실행 기록 공유 · 구현 | 로컬 MLflow에 학습과 재검증을 기록하고 실행별로 Drive에 게시합니다. | 실행자 필터와 모델 버전으로 각 PC에서 만든 기록을 찾아볼 수 있습니다. |
 | 2. Drive 카탈로그와 학습셋 품질 · 구현 | 공유 Drive에서 데이터 파일을 찾고, 등록된 피처와 준비된 S-DoT 월을 학습셋 생성에 연결합니다. | 월별 학습셋 ID와 입력 체크섬, Git 커밋, 피처 결측률, 정답별 확보율을 확인합니다. 학습 실행에도 같은 학습셋 ID를 기록합니다. |
 | 3. 기준 모델 비교 · 구현 | 성능 검증 탭에서 현재 재고 유지, 평소 이용량, 모델 C를 비교합니다. | 동일한 대여소·정각에서 MAE, RMSE, 개선율과 표본 수를 확인합니다. |
-| 4. 워크플로우 | Prefect로 정제 → 월별 학습셋 생성 → 품질 검사 → 선택한 월로 학습 → 검증을 연결합니다. 워크플로우 탭에 단계별 상태, 소요 시간, 오류를 표시합니다. | 실패 원인을 해결한 뒤 동일 입력 버전의 완료 산출물을 재사용해 해당 단계부터 다시 실행합니다. |
+| 4. 워크플로우 · 구현 | Prefect로 정제 → 월별 학습셋 생성·품질 확인 → 선택한 월로 학습 → 저장 결과 검증·공유를 실행합니다. | 단계별 상태·소요 시간·오류를 확인하고 실패 원인을 해결한 뒤 **이어 실행**으로 완료된 산출물을 재사용합니다. |
 
 실행자와 모두타 모델 버전은 MLflow의 `moduta.operator_id`와 `moduta.run_id` 태그에 기록합니다. `run.json`과 `artifacts/` 구성은 [MLflow 실행 내보내기 형식](https://github.com/mlflow/mlflow-export-import/blob/master/README_export_format.md)을 따릅니다.
+
+#### Prefect 워크플로우 실행
+
+1. **데이터 목록·생성** 탭에서 Drive를 연결하고 **워크플로우** 탭을 엽니다.
+2. 학습 월은 `2024-01, 2024-02`처럼 입력합니다. 이어서 검증 시작·종료 월과 추가 피처를 선택하고 **워크플로우 실행**을 누릅니다.
+3. **실행 기록**에서 월별 정제·학습셋 생성·품질 확인과 학습·검증의 상태, 소요 시간, 오류 및 Prefect 실행 ID를 봅니다.
+
+**누락된 10분 집계와 선택한 S-DoT 정제**는 해당 월 결과가 비어 있을 때 Drive 원본으로 생성합니다. 대여·반납은 연도 폴더의 월별 CSV 또는 ZIP으로 처리하며, 직전 달 원본이 있으면 다음 달로 넘어간 반납을 포함합니다. S-DoT는 위치 기준판과 주간 관측을 사용합니다. 대여소 기준판, 선택한 날씨·교통·행사 등은 기존 경로에서 읽습니다. 실측 재고는 준비된 파일을 사용하며 관측이 있는 경우 기준 모델 지표를 계산합니다.
+
+워크플로우 요청과 실행 기록은 각 PC의 `data/workflows/`에 저장합니다. 화면을 다시 열고 실패한 기록을 선택해 **이어 실행**을 누를 수 있습니다. 입력 체크섬과 품질 기록이 일치하는 학습셋, 같은 요청에서 완성된 모델은 재사용합니다. 학습 단계는 월별 학습셋을 한 번의 실행으로 학습하고 검증 점수를 계산합니다. 마지막 단계는 저장된 모델 4개, 검증 지표와 MLflow 완료 기록을 확인해 Drive에 게시합니다. 게시에서 실패했다면 완료된 모델로 이어서 게시합니다. 정제·월별 생성·품질 확인·게시에서 일시적인 파일 I/O 오류는 Prefect가 한 번 다시 시도합니다.
+
+Prefect API가 설정돼 있으면 해당 서버에 실행을 기록합니다. API URL이 비어 있거나 설정된 로컬 포트에 서버가 꺼져 있으면 작업용 로컬 Prefect 서버를 자동으로 기동합니다. 고정 주소에서 Prefect 화면을 사용하려면 별도 터미널에서 `uv run --locked prefect server start`로 실행할 수 있습니다. [로컬 Prefect 서버 안내](https://docs.prefect.io/v3/how-to-guides/self-hosted/server-cli)
+
+```powershell
+uv run --locked python -m ai_backend.flows.training_pipeline --drive-root "$drive" --train-months 2024-01 2024-02 --validation-start 2024-03 --validation-end 2024-03
+uv run --locked python -m ai_backend.flows.training_pipeline --resume "<워크플로우 ID>"
+```
+
+CLI에서 누락 정제를 실행하려면 `--prepare-missing`을 추가합니다. 웹과 CLI 모두 `--workflow-dir`로 실행 기록 폴더를 지정할 수 있습니다.
 
 #### 평가 및 발표 기준
 
