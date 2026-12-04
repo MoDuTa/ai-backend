@@ -23,6 +23,7 @@ from ai_backend.training.model_c_data import (
     feature_columns,
     load_encoding,
     month_end,
+    read_target_basis,
     stage_month,
     validate_target_basis,
     validation_months,
@@ -297,6 +298,7 @@ def load_reports(models_dir: Path) -> dict[str, dict]:
                 and content["monthly"]
                 and content["overall"]
             ):
+                content["target_basis"] = read_target_basis(folder / "manifest.json")
                 reports[folder.name] = content
         except (OSError, ValueError, KeyError, TypeError):
             continue

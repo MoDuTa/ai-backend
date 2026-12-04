@@ -99,6 +99,7 @@ def test_trains_four_models_and_scores_held_out_rows() -> None:
                 model.predict(np.array([[0, 4, 42]]), num_threads=1)
             ).all()
         report = load_reports(root / "models")[result.name]
+        assert report["target_basis"] == RECORDED_TARGET_BASIS
         monthly = report["monthly"]
         assert set(monthly) == {"2024-02", "2024-03"}
         assert monthly["2024-02"]["rental_0_30"]["samples"] == 301
@@ -156,6 +157,23 @@ def test_rejects_incompatible_targets_before_loading_parquet(
             Selection("features-base", ("2024-01",), "2024-02", "2024-03"),
         )
     assert not models.exists()
+
+
+@pytest.mark.parametrize("manifest", [None, "{}", "{"])
+def test_saved_report_can_be_compared_without_target_basis(
+    tmp_path: Path, manifest: str | None
+) -> None:
+    run = tmp_path / "run-previous"
+    run.mkdir()
+    metrics = {
+        "run_id": run.name,
+        "monthly": {"2024-05": {"rental_0_30": {"mae": 1.2, "samples": 30}}},
+        "overall": {"rental_0_30": {"mae": 1.2, "samples": 30}},
+    }
+    (run / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+    if manifest is not None:
+        (run / "manifest.json").write_text(manifest, encoding="utf-8")
+    assert load_reports(tmp_path) == {run.name: {**metrics, "target_basis": None}}
 
 
 def test_disallows_overlap_and_missing_validation_months() -> None:

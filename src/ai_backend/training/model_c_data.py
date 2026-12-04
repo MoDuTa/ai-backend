@@ -55,6 +55,15 @@ def validation_months(
     return tuple(months)
 
 
+def read_target_basis(manifest_path: Path) -> str | None:
+    try:
+        metadata = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    basis = metadata.get("target_basis") if isinstance(metadata, dict) else None
+    return basis if isinstance(basis, str) and basis in TARGET_BASIS_LABELS else None
+
+
 def validate_target_basis(
     sources: dict[str, tuple[Path, Path]], months: tuple[str, ...]
 ) -> str:
@@ -62,13 +71,7 @@ def validate_target_basis(
     by_basis: dict[str, list[str]] = defaultdict(list)
     unknown = []
     for month in months:
-        manifest_path = sources[month][1].with_name("manifest.json")
-        try:
-            metadata = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            metadata = None
-        basis = metadata.get("target_basis") if isinstance(metadata, dict) else None
-        if isinstance(basis, str) and basis in TARGET_BASIS_LABELS:
+        if basis := read_target_basis(sources[month][1].with_name("manifest.json")):
             by_basis[basis].append(month)
         else:
             unknown.append(month)

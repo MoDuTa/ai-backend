@@ -6,6 +6,7 @@ from pathlib import Path
 from nicegui import ui
 
 from ai_backend.features.dataset_catalog import profile_label
+from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
 from ai_backend.training.train_model_c import MODEL_LABELS, Progress, load_reports
 
 
@@ -70,7 +71,10 @@ def comparison_panel(models_dir: Path, latest: str | None = None) -> None:
             ui.label("학습을 완료하면 실제 검증 MAE가 표시됩니다.").classes("subtle")
             return
         labels = {
-            key: f"{key.removeprefix('run-')} · {profile_label(report['profile'])}"
+            key: (
+                f"{key.removeprefix('run-')} · {profile_label(report['profile'])} · "
+                f"{TARGET_BASIS_LABELS.get(report['target_basis'], '정답 기준 미기록')}"
+            )
             for key, report in reports.items()
         }
         selected_runs = (
@@ -82,6 +86,11 @@ def comparison_panel(models_dir: Path, latest: str | None = None) -> None:
             )
             .props("outlined dense use-chips options-dense")
             .classes("w-full")
+        )
+        basis_notice = (
+            ui.label()
+            .classes("w-full rounded bg-amber-50 px-3 py-2 text-sm text-amber-950")
+            .props('role="status"')
         )
         with ui.row().classes("w-full items-center justify-between gap-2"):
             metric = ui.toggle(
@@ -106,6 +115,17 @@ def comparison_panel(models_dir: Path, latest: str | None = None) -> None:
 
         def refresh_chart() -> None:
             selected = [key for key in selected_runs.value or [] if key in reports]
+            bases = {reports[run]["target_basis"] for run in selected}
+            notice = ""
+            if len(bases - {None}) > 1:
+                notice = (
+                    "선택한 실행의 정답 기준이 달라 대여·반납 MAE의 평가 표본이 다를 수 있습니다. "
+                    "수치를 직접 비교할 때 주의하세요."
+                )
+            elif len(selected) > 1 and None in bases:
+                notice = "정답 기준이 미기록인 실행이 있어 평가 표본의 기준을 확인할 수 없습니다."
+            basis_notice.set_text(notice)
+            basis_notice.set_visibility(bool(notice))
             mode, minutes = metric.value, horizon.value
             key = "inventory_60" if mode == "inventory" else f"{mode}_0_{minutes}"
             months = sorted(
