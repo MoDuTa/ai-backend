@@ -19,6 +19,8 @@ from zipfile import BadZipFile, ZipFile
 
 import duckdb
 
+from ai_backend.preprocessing.output_lock import output_lock
+
 BUS_HOURS = range(24)
 SUBWAY_HOURS = range(6, 24)
 
@@ -177,11 +179,22 @@ def normalize_subway(connection, path: Path, year: int, output: Path) -> None:
         conflict = connection.execute(
             """
             SELECT service_date, transit_id, direction FROM subway_records
+            WHERE year(service_date) = ?
             GROUP BY ALL HAVING count(*) > 1 LIMIT 1
-            """
+            """,
+            [year],
         ).fetchall()
         if conflict:
             raise ValueError(f"{path}: 역 코드와 승하차 구분별 수치 충돌 {conflict[0]}")
+        valid = connection.execute(
+            """
+            SELECT 1 FROM subway_records
+            WHERE year(service_date) = ? AND list_count(counts) > 0 LIMIT 1
+            """,
+            [year],
+        ).fetchall()
+        if not valid:
+            raise ValueError(f"{path}: {year}년 유효한 지하철 승하차 실적이 없습니다.")
         write_parquet(
             connection,
             """
@@ -250,17 +263,37 @@ def aggregate_nearby(
     output: Path,
 ) -> None:
     """거리 매핑과 승하차 실적을 같은 ID로 연결하고 대여소별로 합산합니다."""
-    # 기준일은 반경 필터 적용 전에 결정해야 새 기준판에서 삭제된 역이 되살아나지 않습니다.
-    map_dates = connection.execute(
-        "SELECT min(year(snapshot_date)), max(year(snapshot_date)) FROM read_parquet(?)",
-        [str(station_map)],
-    ).fetchall()
-    if map_dates != [(year, year)]:
-        raise ValueError(
-            f"{station_map}: {year}년 기준판만 담긴 매핑 파일이 필요합니다."
-        )
     parts = []
     with TemporaryDirectory(dir=output.parent) as temp:
+        # 가능한 12개 월 모두 동일한 판본을 읽도록 원본을 한 번만 복사합니다.
+        pinned_map = Path(temp) / "station-map.parquet"
+        shutil.copyfile(station_map, pinned_map)
+        mapping = connection.read_parquet(str(pinned_map))
+        [(first_year, last_year)] = mapping.aggregate(
+            "min(year(snapshot_date)), max(year(snapshot_date))"
+        ).fetchall()
+        if (first_year, last_year) != (year, year):
+            raise ValueError(
+                f"{station_map}: {year}년 기준판만 담긴 매핑 파일이 필요합니다."
+            )
+        if "candidate_radius_m" in mapping.columns:
+            [(limit, largest)] = mapping.aggregate(
+                "min(candidate_radius_m), max(candidate_radius_m)"
+            ).fetchall()
+            if limit != largest:
+                raise ValueError(f"{station_map}: 후보 매핑 반경이 일치하지 않습니다.")
+        else:
+            # 기존 파일은 실제 링크의 최대 거리까지만 후보 반경을 확인할 수 있습니다.
+            [(limit,)] = mapping.aggregate("max(distance_m)").fetchall()
+        if (
+            limit is None
+            or not math.isfinite(limit)
+            or max(bus_radius_m, subway_radius_m) > limit
+        ):
+            raise ValueError(
+                f"{station_map}: 집계 반경을 확인할 수 있는 후보 범위({limit}m)를 "
+                "초과했습니다. 충분한 --radius-m으로 매핑을 다시 생성하세요."
+            )
         for month in range(1, 13):
             first_day = date(year, month, 1)
             next_month = date(year + month // 12, month % 12 + 1, 1)
@@ -270,7 +303,7 @@ def aggregate_nearby(
             aggregate_nearby_month(
                 connection,
                 ridership,
-                station_map,
+                pinned_map,
                 first_day,
                 next_month,
                 bus_radius_m,
@@ -301,8 +334,10 @@ def aggregate_nearby_month(
             SELECT DISTINCT map_day FROM raw_map
         ), nearby AS (
             SELECT DISTINCT map_day, station_no, transit_type, transit_id
-            FROM raw_map WHERE (transit_type = 'bus' AND distance_m <= ?)
-                            OR (transit_type = 'subway' AND distance_m <= ?)
+            FROM raw_map
+            WHERE station_no IS NOT NULL AND transit_id IS NOT NULL
+              AND ((transit_type = 'bus' AND distance_m <= ?)
+                OR (transit_type = 'subway' AND distance_m <= ?))
         ), mapped AS (
             SELECT map_day, station_no, transit_type, count(*) AS mapped_locations
             FROM nearby GROUP BY ALL
@@ -357,6 +392,10 @@ def publish(source: Path, destination: Path) -> None:
     print(f"저장: {destination}", flush=True)
 
 
+def pending_publication(output_dir: Path, year: int) -> Path:
+    return output_dir / f".transit_ridership_hourly_{year}.pending"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--year", required=True, type=int, choices=range(2022, 2026))
@@ -383,12 +422,16 @@ def main() -> None:
     transit = args.output_dir / "transit_hourly" / filename
     nearby = args.output_dir / "station_transit_hourly" / filename
     lock = args.output_dir / f".transit_ridership_hourly_{args.year}.lock"
+    pending = pending_publication(args.output_dir, args.year)
     try:
         args.output_dir.mkdir(parents=True, exist_ok=True)
-        with lock.open("x"):
-            pass
-        try:
-            build_transit = args.overwrite or not transit.exists()
+        with output_lock(lock):
+            interrupted = pending.exists()
+            if interrupted and args.station_map is None:
+                raise ValueError(
+                    "중단된 승하차 게시를 복구하려면 --station-map을 지정하세요."
+                )
+            build_transit = interrupted or args.overwrite or not transit.exists()
             build_nearby = args.station_map and (
                 args.overwrite or build_transit or not nearby.exists()
             )
@@ -426,12 +469,16 @@ def main() -> None:
                             args.subway_radius_m,
                             staged_nearby,
                         )
+                    # Both files belong to one publication. Keep the marker on
+                    # failure so a retry rebuilds both even when both paths exist.
+                    if build_transit and build_nearby:
+                        pending.touch()
                     if build_transit:
                         publish(staged_transit, transit)
                     if build_nearby:
                         publish(staged_nearby, nearby)
-        finally:
-            lock.unlink()
+                    if build_transit and build_nearby:
+                        pending.unlink()
     except (OSError, ValueError, BadZipFile, duckdb.Error) as exc:
         parser.exit(1, f"오류: {exc}\n")
 

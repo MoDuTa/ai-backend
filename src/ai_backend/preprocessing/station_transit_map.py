@@ -19,6 +19,8 @@ import numpy as np
 import pandas as pd
 from sklearn.neighbors import BallTree
 
+from ai_backend.preprocessing.output_lock import output_lock
+
 EARTH_RADIUS_M = 6_371_008.8
 BUS_PREFIX = "bus/stops/location/"
 SUBWAY_PREFIXES = ("subway/stations/versions/", "subway/stations/metro/")
@@ -250,14 +252,18 @@ def build_map(
             if bike_snapshot is None or transit_snapshot is None:
                 missing[kind].append(str(day))
                 continue
-            parts.append(
-                match_points(bike_snapshot, transit_snapshot, day, kind, radius_m)
-            )
+            matches = match_points(bike_snapshot, transit_snapshot, day, kind, radius_m)
+            if matches.empty:
+                # The new snapshot still replaces the old links for this mode.
+                matches = matches.reindex([0])
+                matches["snapshot_date"] = day
+                matches["transit_type"] = kind
+            parts.append(matches)
     for kind, dates in missing.items():
         if dates:
             print(f"{kind} 기준판 미확보: {', '.join(dates)}", flush=True)
-    if not parts or all(part.empty for part in parts):
-        raise ValueError(f"{year}년에 저장할 주변 교통 매핑이 없습니다.")
+    if not parts:
+        raise ValueError(f"{year}년에 사용할 수 있는 대여소·교통 기준판이 없습니다.")
     result = pd.concat(parts, ignore_index=True)
     result = result.reindex(
         columns=[
@@ -283,6 +289,7 @@ def build_map(
         result[column] = result[column].astype("string")
     if result.duplicated(MAP_KEY).any():
         raise ValueError("동일 기준일·대여소·교통수단·대상 ID가 중복됐습니다.")
+    result["candidate_radius_m"] = radius_m
     return result.sort_values(MAP_KEY, ignore_index=True)
 
 
@@ -318,9 +325,7 @@ def main() -> None:
     try:
         args.output_dir.mkdir(parents=True, exist_ok=True)
         # 같은 출력 폴더에서는 연도 하나를 동시에 게시하지 못하게 합니다.
-        with lock.open("x"):
-            pass
-        try:
+        with output_lock(lock):
             if output.exists() and not args.overwrite:
                 print(f"이미 저장됨: {output} (--overwrite를 주면 교체)", flush=True)
                 return
@@ -341,8 +346,6 @@ def main() -> None:
             finally:
                 pending.unlink(missing_ok=True)
             print(f"저장: {output} ({len(result):,}행)", flush=True)
-        finally:
-            lock.unlink()
     except (OSError, ValueError, KeyError) as exc:
         parser.exit(1, f"오류: {exc}\n")
 

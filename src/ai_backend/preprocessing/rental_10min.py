@@ -22,6 +22,8 @@ from zipfile import BadZipFile, ZipFile
 import duckdb
 import pandas as pd
 
+from ai_backend.preprocessing.output_lock import output_lock
+
 SOURCE_COLUMNS = {
     "대여일시": "rental_time",
     "대여대여소번호": "rental_station_no",
@@ -133,14 +135,18 @@ def read_chunks(stream: BinaryIO, chunk_size: int) -> Iterator[pd.DataFrame]:
         encoding = "cp949"
 
     # 원본의 '대여 대여소번호'와 공백 없는 표기를 동일하게 처리합니다.
+    header_columns = [
+        (column, "".join(column.split())) for column in next(csv.reader([decoded]), [])
+    ]
+    counts = Counter(name for _, name in header_columns)
+    invalid = [name for name in SOURCE_COLUMNS if counts[name] != 1]
+    if invalid:
+        raise ValueError(f"필수 열이 없거나 중복됐습니다: {', '.join(invalid)}")
     rename = {
-        column: SOURCE_COLUMNS["".join(column.split())]
-        for column in next(csv.reader([decoded]), [])
-        if "".join(column.split()) in SOURCE_COLUMNS
+        column: SOURCE_COLUMNS[name]
+        for column, name in header_columns
+        if name in SOURCE_COLUMNS
     }
-    missing = set(SOURCE_COLUMNS.values()) - set(rename.values())
-    if missing or len(rename) != len(SOURCE_COLUMNS):
-        raise ValueError(f"필수 열이 없거나 중복됐습니다: {sorted(missing)}")
 
     stream.seek(0)
     with pd.read_csv(
@@ -305,9 +311,7 @@ def publish(
     """완성본을 대상 폴더에 복사한 뒤 이름을 바꿔 불완전한 파일 노출을 피합니다."""
     output_dir.mkdir(parents=True, exist_ok=True)
     lock = output_dir / lock_name
-    with lock.open("x"):
-        pass
-    try:
+    with output_lock(lock):
         if not overwrite:
             existing = [
                 path.name for path in outputs if (output_dir / path.name).exists()
@@ -329,8 +333,6 @@ def publish(
                 finally:
                     pending.unlink(missing_ok=True)
             print(f"저장: {destination}", flush=True)
-    finally:
-        lock.unlink()
 
 
 def parse_month(value: str) -> str:

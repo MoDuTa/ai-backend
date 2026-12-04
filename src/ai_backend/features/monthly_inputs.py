@@ -17,6 +17,7 @@ from ai_backend.features.dataset_catalog import (
     WEATHER_FILES,
     holiday_items,
 )
+from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 
 REQUIRED_LABELS = {
     "stations": "대여소·기상 격자 기준판",
@@ -73,6 +74,7 @@ def find_month_inputs(root: Path, month: str) -> MonthInputs:
         *(
             f"{NEARBY_TRANSIT}/{year}.parquet"
             for year in sorted({history_start.year, previous_day.year})
+            if not pending_publication((root / NEARBY_TRANSIT).parent, year).exists()
         )
     )
     event_dir = f"{STATION_EVENTS}/{start.year}"

@@ -23,6 +23,7 @@ from ai_backend.features.dataset_catalog import (
     output_profiles,
 )
 from ai_backend.features.monthly_inputs import find_month_inputs
+from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 
 
 def fixture_path(root: Path, name: str) -> Path:
@@ -97,6 +98,14 @@ def work_dir():
     # can exceed the path limit while opening the annual event files.
     with TemporaryDirectory(prefix="moduta-") as temp:
         yield Path(temp)
+
+
+def test_pending_transit_output_is_not_selected(work_dir: Path) -> None:
+    write_fixture(work_dir)
+    assert "subway" in find_month_inputs(work_dir, "2024-05").files
+    marker = pending_publication((work_dir / NEARBY_TRANSIT).parent, 2024)
+    marker.touch()
+    assert "subway" not in find_month_inputs(work_dir, "2024-05").files
 
 
 def test_selected_features_use_only_available_sources(work_dir: Path) -> None:

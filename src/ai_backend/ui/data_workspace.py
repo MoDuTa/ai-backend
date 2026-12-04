@@ -77,6 +77,7 @@ def dataset_workspace(
     connected_root: Path | None = None
     month_inputs: MonthInputs | None = None
     choice_request = 0
+    reload_request = 0
     busy = False
     preferred = set(DEFAULT_FEATURES)
     completed: set[tuple[str, str]] = set()
@@ -329,7 +330,10 @@ def dataset_workspace(
             update_generate()
 
     async def reload_entries() -> None:
-        nonlocal entries, connected_root, completed, choice_request, month_inputs
+        nonlocal entries, connected_root, completed, month_inputs
+        nonlocal choice_request, reload_request
+        reload_request += 1
+        request = reload_request
         choice_request += 1
         month_inputs = None
         previous_root = connected_root
@@ -339,29 +343,37 @@ def dataset_workspace(
         generate.disable()
         connection_text.set_text("데이터 목록 확인 중…")
         try:
-            candidate = Path(value).expanduser().resolve() if value else None
-            entries = await run.io_bound(list_datasets, candidate, output_dir)
-        except (OSError, ValueError, KeyError) as exc:
-            entries = await run.io_bound(list_datasets, None, output_dir)
-            connected_root = None
-            connection_text.set_text(str(exc))
-        else:
-            connected_root = candidate
-            if candidate:
-                ui.run_javascript(
-                    f"localStorage.setItem({json.dumps(DRIVE_STORAGE_KEY)}, {json.dumps(str(candidate))})"
-                )
+            try:
+                candidate = Path(value).expanduser().resolve() if value else None
+                scanned = await run.io_bound(list_datasets, candidate, output_dir)
+            except (OSError, ValueError, KeyError) as exc:
+                if request != reload_request:
+                    return
+                scanned = await run.io_bound(list_datasets, None, output_dir)
+                if request != reload_request:
+                    return
+                connected_root = None
+                connection_text.set_text(str(exc))
             else:
-                ui.run_javascript(
-                    f"localStorage.removeItem({json.dumps(DRIVE_STORAGE_KEY)})"
+                if request != reload_request:
+                    return
+                connected_root = candidate
+                if candidate:
+                    ui.run_javascript(
+                        f"localStorage.setItem({json.dumps(DRIVE_STORAGE_KEY)}, {json.dumps(str(candidate))})"
+                    )
+                else:
+                    ui.run_javascript(
+                        f"localStorage.removeItem({json.dumps(DRIVE_STORAGE_KEY)})"
+                    )
+                connection_text.set_text(
+                    "Drive 연결됨 · 수록 기간은 파일 구분 또는 날짜 열 기준"
+                    if candidate
+                    else "Drive 폴더를 입력하면 원본·정제 목록을 볼 수 있습니다."
                 )
-            connection_text.set_text(
-                "Drive 연결됨 · 수록 기간은 파일 구분 또는 날짜 열 기준"
-                if candidate
-                else "Drive 폴더를 입력하면 원본·정제 목록을 볼 수 있습니다."
-            )
+            entries = scanned
         finally:
-            if not busy:
+            if request == reload_request and not busy:
                 refresh.enable()
                 month_field.enable()
         on_source_changed(connected_root)
@@ -485,10 +497,15 @@ def dataset_workspace(
             update_generate()
 
     async def initial_load() -> None:
+        if reload_request:
+            return
         if drive is None:
+            initial_value = drive_field.value
             saved = await ui.run_javascript(
                 f"return localStorage.getItem({json.dumps(DRIVE_STORAGE_KEY)})"
             )
+            if reload_request or drive_field.value != initial_value:
+                return
             if isinstance(saved, str):
                 drive_field.set_value(saved)
         await reload_entries()

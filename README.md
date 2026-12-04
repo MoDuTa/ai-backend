@@ -78,6 +78,8 @@ uv run --locked python -m ai_backend.training.train_model_c --profile features-b
 | `transit_ridership_hourly` | `raw/transit/seoul/`에서 정류장·역별 시간 승하차를 정리합니다. 거리 매핑을 지정하면 대여소 주변 승하차도 합산합니다. | `processed/bike/seoul/features/transit_hourly/YYYY.parquet`, `station_transit_hourly/YYYY.parquet` |
 | `station_event_map` | `raw/event/seoul/history/`의 문화행사 CSV와 대여소 좌표에서 행사 일정과 거리 매핑을 만듭니다. | `processed/bike/seoul/features/station_events/YYYY/`의 `event_schedule.parquet`, `station_event_venues.parquet` |
 
+교통 승하차 집계 반경은 매핑을 만들 때 지정한 후보 반경 이내여야 합니다. 후보 반경을 기록하지 않은 기존 매핑에서 집계 반경이 확인 가능한 최대 링크 거리를 넘으면 해당 연도 매핑을 다시 생성합니다. 정류장·역 실적과 대여소 주변 집계를 함께 게시하다 중단되면 같은 `--station-map`을 지정해 재실행합니다. 두 파일의 게시가 끝날 때까지 학습셋 생성은 해당 연도의 주변 집계를 사용 가능한 입력으로 표시하지 않습니다.
+
 #### 연말 반납 보정
 
 `--january`는 전년도 12월과 지정한 해 1월의 원본 CSV 두 개로 1월 집계를 다시 만듭니다. 12월 대여분의 1월 반납은 실제 반납 대여소와 10분 구간에 들어갑니다. 원본에서 다시 계산하므로 같은 명령을 재실행해도 반납이 중복 집계되지 않습니다. 기존 1월 파일을 교체하려면 `--overwrite`를 지정합니다.

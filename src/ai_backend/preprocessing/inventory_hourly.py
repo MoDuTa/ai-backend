@@ -32,7 +32,7 @@ def read_inventory(stream: BinaryIO, chunk_size: int):
         decoded = first_line.decode("utf-8-sig")
         encoding = "utf-8-sig"
     except UnicodeDecodeError:
-        decoded = first_line.decode("cp949")
+        decoded = first_line.decode("cp949", errors="replace")
         encoding = "cp949"
 
     fields = ["".join(value.split()) for value in next(csv.reader([decoded]))]

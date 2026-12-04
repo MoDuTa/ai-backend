@@ -15,7 +15,11 @@ def make_training_fixture(root: Path) -> tuple[Path, Path]:
     datasets = root / "sets"
     inventory = root / "inventory"
     inventory.mkdir()
-    for month, last_day in (("2024-01", 31), ("2024-02", 29)):
+    for month, last_day, start_hour in (
+        ("2024-01", 31, 7),
+        ("2024-02", 29, 7),
+        ("2024-03", 31, 10),
+    ):
         folder = datasets / "features-base" / month
         folder.mkdir(parents=True)
         with duckdb.connect() as db:
@@ -24,7 +28,11 @@ def make_training_fixture(root: Path) -> tuple[Path, Path]:
                    FROM (VALUES ('1'), ('2')) AS stations(station_no)
                    CROSS JOIN range(?::TIMESTAMP, ?::TIMESTAMP, INTERVAL '10 minutes') AS slots(t)
                    UNION ALL SELECT '1', ?::TIMESTAMP""",
-                [f"{month}-01 07:00", f"{month}-02 08:00", f"{month}-{last_day} 23:20"],
+                [
+                    f"{month}-01 {start_hour:02d}:00",
+                    f"{month}-02 08:00",
+                    f"{month}-{last_day} 23:20",
+                ],
             )
             db.sql(
                 """SELECT station_no, prediction_at_kst, '2023-12' AS snapshot_month,
@@ -34,7 +42,8 @@ def make_training_fixture(root: Path) -> tuple[Path, Path]:
             ).write_parquet(str(folder / "features.parquet"))
             db.sql(
                 """SELECT station_no, prediction_at_kst,
-                          (hour(prediction_at_kst) + station_no::INTEGER) % 5 AS target_rental_0_30,
+                          (hour(prediction_at_kst) + station_no::INTEGER) % 5
+                              + 10 * (month(prediction_at_kst) = 3)::INTEGER AS target_rental_0_30,
                           2 + hour(prediction_at_kst) % 3 AS target_return_0_30,
                           CASE WHEN minute(prediction_at_kst) <> 10 THEN hour(prediction_at_kst) % 4 END AS target_rental_30_60,
                           3 + station_no::INTEGER AS target_return_30_60
@@ -53,7 +62,7 @@ def test_trains_four_models_and_scores_held_out_rows() -> None:
     with TemporaryDirectory(prefix="moduta-") as temp:
         root = Path(temp)
         datasets, inventory = make_training_fixture(root)
-        selection = Selection("features-base", ("2024-01",), "2024-02", "2024-02")
+        selection = Selection("features-base", ("2024-01",), "2024-02", "2024-03")
         events = []
         result = train_model_c(
             datasets,
@@ -82,14 +91,27 @@ def test_trains_four_models_and_scores_held_out_rows() -> None:
                 model.predict(np.array([[0, 4, 42]]), num_threads=1)
             ).all()
         report = load_reports(root / "models")[result.name]
-        assert report["overall"]["rental_0_30"]["samples"] == 300
-        assert report["overall"]["rental_0_60"]["samples"] == 250
+        monthly = report["monthly"]
+        assert set(monthly) == {"2024-02", "2024-03"}
+        assert monthly["2024-02"]["rental_0_30"]["samples"] == 301
+        assert monthly["2024-03"]["rental_0_30"]["samples"] == 264
+        assert (
+            monthly["2024-02"]["rental_0_30"]["mae"]
+            != monthly["2024-03"]["rental_0_30"]["mae"]
+        )
+        assert report["overall"]["rental_0_30"]["samples"] == 565
+        assert report["overall"]["rental_0_60"]["samples"] == 471
         assert report["overall"]["inventory_60"]["samples"] == 1, report[
             "inventory_notes"
         ]
         for key in ("rental_0_30", "return_0_60", "inventory_60"):
-            assert report["overall"][key]["mae"] >= 0
-            assert report["monthly"]["2024-02"][key] == report["overall"][key]
+            scores = [month[key] for month in monthly.values() if month[key]["samples"]]
+            samples = sum(score["samples"] for score in scores)
+            overall = report["overall"][key]
+            assert overall["samples"] == samples
+            assert overall["mae"] == pytest.approx(
+                sum(score["mae"] * score["samples"] for score in scores) / samples
+            )
 
 
 def test_disallows_overlap_and_missing_validation_months() -> None:

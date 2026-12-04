@@ -77,7 +77,10 @@ def iso_day(value: str | None) -> date | None:
 
 def event_key(row: dict, name: str, place: str, first: date, last: date) -> str:
     url = tidy(row["문화포털상세URL"])
-    code = parse_qs(urlsplit(url).query).get("cultcode", [""])[0]
+    try:
+        code = parse_qs(urlsplit(url).query).get("cultcode", [""])[0]
+    except ValueError:
+        code = ""
     if code:
         return code
     identity = f"{name}|{place}|{first}|{last}".encode()
@@ -297,9 +300,12 @@ def map_stations(
         )
         matches = venues.iloc[venue_rows].reset_index(drop=True)
         matches["station_no"] = snapshot.points["station_no"].to_numpy()[bike_rows]
+        matches["distance_m"] = distances_m
+        if matches.empty:
+            # Keep the effective date even when the snapshot has no links.
+            matches = matches.reindex([0])
         matches["snapshot_date"] = pd.Timestamp(day)
         matches["bike_snapshot_month"] = snapshot.basis_date.strftime("%Y-%m")
-        matches["distance_m"] = distances_m
         frames.append(matches)
     if not frames:
         raise ValueError(f"{year}년에 사용할 수 있는 대여소 좌표 기준판이 없습니다.")
