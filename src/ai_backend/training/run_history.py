@@ -9,7 +9,6 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
-from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,6 +18,7 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param
 from mlflow.exceptions import MlflowException
 from sqlalchemy.exc import SQLAlchemyError
 
+from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.preprocessing.output_lock import output_lock
 
 EXPERIMENT = "moduta-model-c"
@@ -92,11 +92,7 @@ def dataset_version(
     root: Path,
     purpose: str,
 ) -> DatasetInput:
-    digest = sha256()
-    for path in paths:
-        with path.open("rb") as stream:
-            digest.update(file_digest(stream, "sha256").digest())
-    identifier = digest.hexdigest()
+    identifier = dataset_checksum(paths)
     return DatasetInput(
         Dataset(
             name=f"{profile}/{month}",
@@ -115,13 +111,6 @@ def dataset_reference(item: DatasetInput) -> dict[str, str]:
         "context": tags[CONTEXT_TAG],
         "sha256": tags["moduta.dataset_sha256"],
     }
-
-
-def file_versions(paths: tuple[Path, Path]) -> tuple:
-    return tuple(
-        (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-        for stat in (path.stat() for path in paths)
-    )
 
 
 @dataclass(frozen=True)

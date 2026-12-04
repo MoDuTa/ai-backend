@@ -6,23 +6,33 @@ from tempfile import TemporaryDirectory
 
 import duckdb
 import pytest
+from openpyxl import Workbook
 
 from ai_backend.features.build_monthly_dataset import (
-    GROUP_OUTPUT_COLUMNS,
     BuildStage,
     build_monthly_dataset,
 )
+from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.features.dataset_catalog import (
+    list_datasets,
+    output_profiles,
+    preview_row,
+)
+from ai_backend.features.monthly_inputs import find_month_inputs
+from ai_backend.features.monthly_quality import read_quality
+from ai_backend.features.registry import (
+    GROUP_OUTPUT_COLUMNS,
     HOLIDAY_FILES,
     NEARBY_TRANSIT,
     RENTAL_COUNTS,
+    SDOT_FEATURE_FILE,
+    SOURCES,
     STATION_EVENTS,
     STATION_SNAPSHOTS,
     WEATHER_FILES,
-    list_datasets,
-    output_profiles,
 )
 from ai_backend.features.monthly_inputs import TARGET_EVIDENCE_FILES, find_month_inputs
+from ai_backend.preprocessing.sdot import build_foot_traffic
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 
 
@@ -154,6 +164,21 @@ def test_selected_features_use_only_available_sources(work_dir: Path) -> None:
     )
     assert manifest["feature_groups"] == ["weather", "subway", "events"]
     assert manifest["events_retrospective"]
+    assert manifest["dataset_id"] == dataset_checksum(
+        (features, features.with_name("targets.parquet"))
+    )
+    assert {item["path"] for item in manifest["source_versions"]} == set(
+        manifest["source_files"]
+    )
+    assert all(len(item["sha256"]) == 64 for item in manifest["source_versions"])
+    quality = read_quality(features.with_name("quality.json"))
+    assert quality["dataset_id"] == manifest["dataset_id"]
+    assert quality["feature_rows"] == rows
+    assert quality["target_rows"] == target_rows
+    assert quality["missing_feature_days"] == []
+    assert "2024-05-06" not in quality["missing_target_days"]
+    assert quality["target_coverage"]["target_rental_0_30"]["count"] == 4
+    assert quality["feature_missing"]["temperature_c"]["count"] == rows - 6
 
     build_monthly_dataset(drive, out, "2024-05", ())
     assert set(output_profiles(out)) == {profile, "features-base"}
@@ -284,3 +309,99 @@ def test_monthly_features_use_the_latest_available_station_snapshot(
         encoding="utf-8",
     )
     assert "stations" in find_month_inputs(drive, "2024-05").missing_required
+
+
+def test_catalog_discovers_new_folders_and_shared_training_sets(work_dir: Path) -> None:
+    drive = work_dir / "drive"
+    output = work_dir / "output"
+    write_fixture(drive)
+    for relative in ("raw/new/2024/measures.csv", "processed/new/2024/ready.csv"):
+        fixture_path(drive, relative).write_text("value\n5\n", encoding="utf-8")
+    fixture_path(drive, "processed/.pending/partial.csv").touch()
+    shared = drive / "training_sets"
+    build_monthly_dataset(drive, shared, "2024-05", ())
+
+    entries = list_datasets(drive, output)
+    discovered = {entry.name: entry for entry in entries if not entry.registered}
+    assert set(discovered) == {"raw/new", "processed/new"}
+    assert preview_row(discovered["raw/new"].files[0])[1] == {"value": "5"}
+    assert "new" not in find_month_inputs(drive, "2024-05").files
+    assert len([entry for entry in entries if "공유 Drive" in entry.name]) == 2
+    assert (
+        len([entry for entry in list_datasets(drive, shared) if entry.kind == "학습"])
+        == 2
+    )
+
+
+def test_month_quality_rejects_duplicate_feature_keys(work_dir: Path) -> None:
+    write_fixture(work_dir)
+    station = work_dir / STATION_SNAPSHOTS
+    content = station.read_text(encoding="utf-8")
+    station.write_text(content + content.splitlines()[1] + "\n", encoding="utf-8")
+    out = work_dir / "out"
+    with pytest.raises(ValueError, match="중복 대여소·시각 키"):
+        build_monthly_dataset(work_dir, out, "2024-05", ())
+    assert not output_profiles(out)
+
+
+def test_sdot_uses_prior_published_data_and_keeps_observed_zero(work_dir: Path) -> None:
+    drive = work_dir / "drive"
+    write_rentals(drive, "2024-05")
+    fixture_path(drive, STATION_SNAPSHOTS).write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny,latitude,longitude\n"
+        "2024-04,2024-04-29,001,60,127,37.55,126.95\n"
+        "2024-04,2024-04-29,002,60,127,37.58,126.95\n",
+        encoding="utf-8",
+    )
+    locations = fixture_path(
+        drive, "raw/population/seoul/sdot/sensor_locations/locations_240401.xlsx"
+    )
+    workbook = Workbook()
+    workbook.active.append(["방문자 센서코드", "위도", "경도"])
+    workbook.active.append([3001, 37.55, 126.95])
+    workbook.save(locations)
+    workbook.close()
+    raw = "raw/population/seoul/sdot/foot_traffic/2024"
+    header = "시리얼,측정시간,방문자수,등록일\n"
+    fixture_path(drive, f"{raw}/S-DoT_WALK_2024.04.10-04.16.csv").write_text(
+        header
+        + "00003001,2024-04-15_07:01:00,0,2024-04-15 07:45:00\n"
+        + "00003001,2024-04-15 07:05:00,99,2024-05-01 00:00:00\n",
+        encoding="cp949",
+    )
+    fixture_path(drive, f"{raw}/S-DoT_WALK_2024.04.22-04.28.csv").write_text(
+        header + "00003001,2024-04-22 07:01:00,99,2024-04-22 08:00:00\n",
+        encoding="cp949",
+    )
+    processed = (drive / SDOT_FEATURE_FILE.format(month="2024-05")).parent.parent
+    with pytest.raises(ValueError, match="위치 기준판"):
+        build_foot_traffic(drive, "2024-04", processed)
+    assert "population_sdot" not in find_month_inputs(drive, "2024-05").files
+    month = build_foot_traffic(drive, "2024-05", processed)
+    with pytest.raises(FileExistsError):
+        build_foot_traffic(drive, "2024-05", processed)
+    inputs = find_month_inputs(drive, "2024-05")
+    assert inputs.files["population_sdot"] == (
+        month / "features.parquet",
+        month / "manifest.json",
+    )
+    entries = list_datasets(drive, work_dir / "out")
+    source = next(
+        item for item in entries if item.name == SOURCES["sdot_measurements"].name
+    )
+    assert source.period == "2024-04-10 ~ 2024-04-28"
+    assert preview_row(locations)[1]["방문자 센서코드"] == 3001
+    out = work_dir / "out"
+    build_monthly_dataset(drive, out, "2024-05", ("population_sdot",))
+    features, _ = output_profiles(out)["features-population_sdot"]["2024-05"]
+    with duckdb.connect() as db:
+        result = db.execute(
+            """
+            SELECT station_no, sdot_avg_visitors, sdot_observation_count
+            FROM read_parquet(?)
+            WHERE prediction_at_kst = TIMESTAMP '2024-05-06 07:00'
+            ORDER BY station_no
+            """,
+            [str(features)],
+        ).fetchall()
+    assert result == [("1", 0.0, 1), ("2", None, None)]

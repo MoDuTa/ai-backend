@@ -9,11 +9,14 @@
 ```text
 ai-backend/
 ├─ src/ai_backend/
+│  ├─ config/datasets.toml # Drive 데이터 경로, 기간 기준, 선택 피처 정의
 │  ├─ preprocessing/    # 원본 데이터 정제 및 대여소별 10분 실적 집계
+│  │  └─ sdot.py         # S-DoT 유동인구를 대여소·요일·10분대별로 정리
 │  ├─ features/         # 평균 이용량 계산 및 학습 입력 생성
 │  │  ├─ dataset_catalog.py       # 수록 기간과 실제 한 행 조회
 │  │  ├─ monthly_inputs.py        # 월별 필수 입력과 선택 피처 탐색
 │  │  ├─ monthly_context.py       # 교통·행사 피처 집계
+│  │  ├─ monthly_quality.py       # 대여소·시각 키, 결측률, 정답 확보율 검사
 │  │  └─ build_monthly_dataset.py # 월별 피처·정답 파일 생성
 │  ├─ training/         # 정답 생성, 학습 및 평가
 │  │  ├─ build_targets.py         # 두 30분 구간의 대여·반납 정답 생성
@@ -40,7 +43,7 @@ ai-backend/
 정제부터 운영까지 아래 순서로 구현합니다.
 
 1. `preprocessing/`에서 대여·반납 실적, 정각 실측 재고, 교통 승하차 및 문화행사 자료를 정리합니다.
-2. `features/`에서 0건과 결측을 구분하고 예측 기준 시각 이전 기록으로 평균 대여·반납량을 계산합니다. 월별 학습셋 생성에서는 달력·공휴일, 날씨, 주변 교통·행사 정보를 선택해 대여소와 기준 시각에 연결합니다.
+2. `features/`에서 0건과 결측을 구분하고 예측 기준 시각 이전 기록으로 평균 대여·반납량을 계산합니다. 월별 학습셋 생성에서는 달력·공휴일, 날씨, 주변 교통·행사·유동인구 정보를 선택해 대여소와 기준 시각에 연결합니다.
 3. `training/`에서 모델 C의 0~30분과 30~60분 대여량·반납량 정답으로 LightGBM 회귀 모델 4개를 학습합니다. 현재 재고에 예상 반납량을 더하고 예상 대여량을 빼서 재고를 계산합니다. 정각에서 시작한 60분 예측은 다음 정각 실측 재고가 있는 경우 평가합니다.
 4. 운영 단계에서는 `prediction/`에 최신 입력의 추론을, `flows/`에 정제·학습 실행과 10분 예측 주기를, `api/`에 예측 결과 조회를 연결할 계획입니다.
 
@@ -52,11 +55,20 @@ ai-backend/
 uv run --locked python -m ai_backend.ui.dashboard
 ```
 
-**데이터 목록·생성** 탭에서 공유 Drive의 `bike-ai` 폴더를 지정합니다. 시작 경로는 `--drive-root`나 `MODUTA_DRIVE_ROOT`로 지정할 수도 있습니다. 화면에서 연결한 경로는 같은 브라우저에 저장합니다. 시작 시와 **목록 새로고침**을 누를 때 등록된 경로 패턴을 다시 탐색합니다. 원본·정제·학습 파일의 수록 기간, 설명과 실제 한 행은 **보유 데이터**에서 확인할 수 있습니다.
+**데이터 목록·생성** 탭에서 공유 Drive의 `bike-ai` 폴더를 지정합니다. 시작 경로는 `--drive-root`나 `MODUTA_DRIVE_ROOT`로 지정할 수도 있습니다. 화면에서 연결한 경로는 같은 브라우저에 저장합니다. 시작 시와 **목록 새로고침**을 누를 때 `raw/`와 `processed/`의 파일을 탐색합니다. **보유 데이터**에서 원본·정제 파일, 설정한 학습셋 폴더와 공유 Drive의 `training_sets/`를 확인합니다. 등록된 데이터는 설명과 수록 기간 기준을 표시하고, 새 경로는 **미등록**으로 표시합니다. 지원 형식의 파일은 실제 한 행을 미리 볼 수 있습니다.
 
-월을 고르면 그 월에 사용할 수 있는 입력과 입력별 파일명·생성되는 피처 컬럼·한국어 의미를 표시합니다. 대여소 기준판과 월별 10분 대여·반납 집계는 필수이며, 공휴일 원본과 정제된 날씨·강수형태·버스·지하철·행사는 선택할 수 있습니다. 대여이력 ZIP처럼 전처리가 필요한 원본은 보유 목록에서 조회할 수 있습니다. 새 데이터 유형은 파일 경로와 생성 때 적용할 처리 규칙을 등록합니다.
+월을 고르면 그 월에 사용할 수 있는 입력과 입력별 파일명·생성되는 피처 컬럼·한국어 의미를 표시합니다. 대여소 기준판과 월별 10분 대여·반납 집계는 필수이며, 공휴일 원본과 정제된 날씨·강수형태·버스·지하철·행사·S-DoT는 해당 월 자료가 준비되면 선택할 수 있습니다. 새 데이터의 설명과 경로는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)에 추가합니다. 학습에 사용하려면 월별 입력 검사와 피처 결합을 함께 연결합니다.
 
-**월별 데이터셋 생성**을 누르면 입력 확인, 피처 생성, 정답 생성, 파일 저장 단계가 표시됩니다. 완료 시 행 수와 저장 경로를 확인할 수 있습니다. 결과는 `data/training_sets/features-<조합>/YYYY-MM/` 아래의 `features.parquet`, `targets.parquet`, `manifest.json`으로 저장합니다. 같은 월도 조합별로 보관하며, 같은 조합의 기존 결과는 보호합니다. 출력 루트를 바꾸려면 `--output-dir`를 지정합니다. CLI에서는 `uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "<경로>" --month 2024-05 --features weather subway events`로 실행합니다.
+**월별 데이터셋 생성**을 누르면 입력 확인, 피처 생성, 정답 생성, 품질 검사, 파일 저장 단계가 표시됩니다. 중복 또는 유효하지 않은 대여소·10분 시각 키가 있거나 입력과 연결할 수 있는 유효한 정답이 하나도 없으면 생성을 중단합니다. 성공한 결과는 `data/training_sets/features-<조합>/YYYY-MM/` 아래에 네 파일로 저장합니다.
+
+| 파일 | 내용 |
+| --- | --- |
+| `features.parquet` | 대여소·10분 예측 시각별 피처 |
+| `targets.parquet` | 두 30분 구간의 실제 대여·반납 정답 |
+| `manifest.json` | 학습셋 ID, 피처 조합, 생성 코드의 Git 커밋과 변경 여부, 입력 파일 경로와 SHA-256 |
+| `quality.json` | 피처 또는 유효 정답이 없는 날짜, 피처별 결측률, 정답별 유효 행 수와 전체 피처 행 대비 확보율 |
+
+보유 목록에서 생성된 학습셋을 선택하면 품질과 입력 버전을 확인할 수 있습니다. 기존 학습셋도 열 수 있습니다. 같은 월도 조합별로 보관하며, 같은 조합의 기존 결과는 보호합니다. 출력 루트를 바꾸려면 `--output-dir`를 지정합니다. CLI에서는 `uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "<경로>" --month 2024-05 --features weather subway events`로 실행합니다.
 
 `--features` 없이 CLI를 실행하면 기존 기본 피처와 기존 월별 경로를 사용합니다. `--features`만 넣으면 필수 입력과 기본 달력 피처로 생성합니다.
 
@@ -110,7 +122,7 @@ uv run --locked python -m ai_backend.training.train_model_c --profile features-b
 | 적용 순서 | 화면과 기능 | 팀원이 확인할 내용 |
 | --- | --- | --- |
 | 1. 실행 기록 공유 · 구현 | 로컬 MLflow에 학습과 재검증을 기록하고 실행별로 Drive에 게시합니다. | 실행자 필터와 모델 버전으로 각 PC에서 만든 기록을 찾아볼 수 있습니다. |
-| 2. 학습셋 버전과 품질 | 데이터 목록·생성 탭에 월별 학습셋 ID, 원본 버전 또는 체크섬, 생성 코드의 Git 커밋을 표시하고 학습 실행에 사용한 버전을 연결합니다. | 대여소·시각 키 중복, 누락 기간, 피처 결측률, 정답별 유효 비율을 봅니다. 실적 0건과 관측 누락을 구분합니다. |
+| 2. Drive 카탈로그와 학습셋 품질 · 구현 | 공유 Drive에서 데이터 파일을 찾고, 등록된 피처와 준비된 S-DoT 월을 학습셋 생성에 연결합니다. | 월별 학습셋 ID와 입력 체크섬, Git 커밋, 피처 결측률, 정답별 확보율을 확인합니다. 학습 실행에도 같은 학습셋 ID를 기록합니다. |
 | 3. 기준 모델 비교 | 성능 검증 탭에서 두 기준 모델과 학습 모델의 점수를 비교합니다. | 동일한 대여소·시각에서 기준 모델과 학습 모델이 각각 몇 대 틀렸는지 확인합니다. |
 | 4. 워크플로우 | Prefect로 정제 → 월별 학습셋 생성 → 품질 검사 → 선택한 월로 학습 → 검증을 연결합니다. 워크플로우 탭에 단계별 상태, 소요 시간, 오류를 표시합니다. | 실패 원인을 해결한 뒤 동일 입력 버전의 완료 산출물을 재사용해 해당 단계부터 다시 실행합니다. |
 
@@ -139,8 +151,22 @@ uv run --locked python -m ai_backend.training.train_model_c --profile features-b
 | `station_transit_map` | 대여소 좌표와 `raw/transit/seoul/`의 버스 정류장·지하철역 위치 기준판을 반경으로 연결합니다. | `processed/bike/seoul/features/station_transit_map/YYYY.parquet` |
 | `transit_ridership_hourly` | `raw/transit/seoul/`에서 정류장·역별 시간 승하차를 정리합니다. 거리 매핑을 지정하면 대여소 주변 승하차도 합산합니다. | `processed/bike/seoul/features/transit_hourly/YYYY.parquet`, `station_transit_hourly/YYYY.parquet` |
 | `station_event_map` | `raw/event/seoul/history/`의 문화행사 CSV와 대여소 좌표에서 행사 일정과 거리 매핑을 만듭니다. | `processed/bike/seoul/features/station_events/YYYY/`의 `event_schedule.parquet`, `station_event_venues.parquet` |
+| `sdot` | `raw/population/seoul/sdot/`의 주간 관측 CSV, 센서 위치 XLSX와 대여소 위치 기준판을 연결합니다. | `processed/population/seoul/sdot/station_foot_traffic/YYYY-MM/`의 `features.parquet`, `manifest.json` |
 
 교통 승하차 집계 반경은 매핑을 만들 때 지정한 후보 반경 이내여야 합니다. 후보 반경을 기록하지 않은 기존 매핑에서 집계 반경이 확인 가능한 최대 링크 거리를 넘으면 해당 연도 매핑을 다시 생성합니다. 정류장·역 실적과 대여소 주변 집계를 함께 게시하다 중단되면 같은 `--station-map`을 지정해 재실행합니다. 두 파일의 게시가 끝날 때까지 학습셋 생성은 해당 연도의 주변 집계를 사용 가능한 입력으로 표시하지 않습니다.
+
+#### S-DoT 유동인구 피처
+
+대상 월 시작 전에 공개된 센서 위치 기준판을 사용합니다. 그 공개일 다음 날 이후이면서 대상 월 시작 전 최대 56일의 관측 중, 등록 시각이 월 시작 전인 기록을 사용합니다. 주간 CSV의 공개일은 파일 기간 종료 후 8일로 추정합니다. 실제 파일별 공개일 확인 이력이 확보되면 이 기준을 재검토합니다. [서울시 S-DoT 유동인구 자료](https://data.seoul.go.kr/dataList/OA-15964/S/1/datasetView.do)
+
+대여소 좌표 기준으로 기본 500m 안의 가장 가까운 센서를 고릅니다. 같은 요일·10분대의 평균 방문자 수와 집계에 사용한 관측 수를 저장합니다. 실제로 관측된 0은 보존하며 센서 연결 또는 관측 근거가 없으면 학습 피처는 `NULL`입니다.
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.sdot --drive-root "$drive" --month 2025-12
+uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2025-12 --features population_sdot
+```
+
+첫 명령은 공유 Drive의 정제 경로에 월별 결과를 게시합니다. 로컬에 먼저 저장하려면 `--output-dir data/sdot`를 추가합니다. 별도 위치 기준판이 있으면 공개일을 확인한 뒤 `--locations-file`과 `--locations-published`를 지정합니다. 월 시작 전에 공개된 기준판이 확보된 월부터 처리할 수 있습니다.
 
 #### 연말 반납 보정
 

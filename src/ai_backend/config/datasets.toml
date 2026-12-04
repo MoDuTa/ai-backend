@@ -1,0 +1,200 @@
+# Paths are relative to the shared bike-ai directory.
+# {year} and {month} are expanded by the catalog and monthly input checks.
+default_features = ["holidays", "weather", "precipitation"]
+
+[sources.rental_history]
+name = "대여·반납 이력"
+kind = "원본"
+pattern = "raw/bike/seoul/rental_history/*/*"
+description = "대여 한 건과 실제 반납 시각·대여소를 담는 서울시 원본입니다."
+source_url = "https://data.seoul.go.kr/dataList/OA-15182/A/1/datasetView.do"
+
+[sources.inventory_source]
+name = "시간별 재고 원본"
+kind = "원본"
+pattern = "raw/bike/seoul/inventory_hourly/*/*.zip"
+description = "서울시가 분기별로 공개한 대여소별 정각 재고입니다."
+source_url = "https://data.seoul.go.kr/dataList/OA-22382/F/1/datasetView.do"
+
+[sources.station_source]
+name = "대여소 기본정보"
+kind = "원본"
+pattern = "raw/bike/seoul/station/*"
+description = "기준월별 위치, 설치 시기와 거치대 정보입니다."
+
+[sources.holidays]
+name = "공휴일"
+kind = "원본"
+pattern = "raw/calendar/holiday/{year}.json"
+description = "일자별 공휴일 이름과 대체공휴일 정보를 담습니다."
+
+[sources.event_source]
+name = "서울시 문화행사 원본"
+kind = "원본"
+pattern = "raw/event/seoul/history/*.csv"
+description = "행사명, 종류, 개최 기간, 장소, 위치와 시간 안내를 담습니다. 목록의 기간은 행사 시작일 기준입니다."
+coverage = "event-start"
+
+[sources.bus_source]
+name = "버스 시간 승하차 원본"
+kind = "원본"
+pattern = "raw/transit/seoul/bus/ridership/tdata_archive/*/*.zip"
+description = "날짜별·시간대별 버스 정류장 승차·하차 원본입니다."
+
+[sources.subway_source]
+name = "지하철 시간 승하차 원본"
+kind = "원본"
+pattern = "raw/transit/seoul/subway/ridership/hourly/*/*.csv"
+description = "날짜별·시간대별 지하철역 승차·하차 원본입니다."
+coverage = "annual"
+
+[sources.weather_source]
+name = "격자 날씨 실황 원본"
+kind = "원본"
+pattern = "raw/weather/observation/*/*.zip"
+description = "기상청에서 내려받은 격자별 기상 요소의 원본입니다."
+coverage = "weather-folders"
+
+[sources.precipitation_source]
+name = "격자 강수형태 원본"
+kind = "원본"
+pattern = "raw/weather/precipitation_type/*/*.zip"
+description = "행정동 대표 격자의 시간별 강수형태 원본입니다."
+coverage = "weather-folders"
+
+[sources.sdot_measurements]
+name = "S-DoT 유동인구 원본"
+kind = "원본"
+pattern = "raw/population/seoul/sdot/foot_traffic/*/*.csv"
+description = "센서별 10분 유동인구를 담은 주간 파일입니다. 목록의 기간은 파일명에 표시된 범위입니다."
+source_url = "https://data.seoul.go.kr/dataList/OA-15964/S/1/datasetView.do"
+keys = ["시리얼", "측정시간"]
+unit = "센서 × 10분"
+
+[sources.sdot_locations]
+name = "S-DoT 센서 위치"
+kind = "원본"
+pattern = "raw/population/seoul/sdot/sensor_locations/*.xlsx"
+description = "방문자 센서코드와 위치 좌표를 담은 기준판입니다."
+coverage = "snapshot-day"
+source_url = "https://data.seoul.go.kr/dataList/OA-15964/S/1/datasetView.do"
+keys = ["방문자 센서코드"]
+unit = "센서 위치 기준판"
+
+[sources.rentals]
+name = "10분 대여·반납 집계"
+kind = "정제"
+pattern = "processed/bike/seoul/rental_10min/{month}.parquet"
+description = "대여소와 10분 시작 시각별로 기록된 대여·반납 건수를 집계합니다."
+
+[sources.inventory]
+name = "정각 실측 재고"
+kind = "정제"
+pattern = "processed/bike/seoul/inventory/{month}.parquet"
+description = "대여소별 정각 실측 재고입니다. 관측이 없는 시간은 행이 비어 있을 수 있습니다."
+
+[sources.stations]
+name = "대여소·기상 격자 기준판"
+kind = "정제"
+pattern = "processed/bike/seoul/station/station_weather_grid_snapshots.csv"
+description = "공개 기준일별 대여소를 기상청 격자 좌표에 연결합니다."
+coverage = "publication"
+
+[sources.weather]
+name = "격자별 시간 날씨 실황"
+kind = "정제"
+pattern = "processed/weather/observation_hourly/weather_observations_{year}.csv.gz"
+description = "격자·시간별 기온, 1시간 강수량, 상대습도, 풍속입니다."
+
+[sources.precipitation]
+name = "격자별 강수형태"
+kind = "정제"
+pattern = "processed/weather/precipitation_type_hourly/precipitation_type_{year}.csv.gz"
+description = "격자·시간별 비·눈 등의 기상청 강수형태 코드를 담습니다."
+
+[sources.event_schedule]
+name = "문화행사 일정"
+kind = "정제"
+pattern = "processed/bike/seoul/features/station_events/{year}/event_schedule.parquet"
+description = "행사 종류와 개최 기간, 확인 가능한 시작·종료 시각을 담습니다."
+
+[sources.event_mapping]
+name = "대여소·행사장 매핑"
+kind = "정제"
+pattern = "processed/bike/seoul/features/station_events/{year}/station_event_venues.parquet"
+description = "행사장과 주변 따릉이 대여소의 거리, 매핑 기준일을 담습니다."
+
+[sources.transit_hourly]
+name = "시설별 시간 승하차"
+kind = "정제"
+pattern = "processed/bike/seoul/features/transit_hourly/{year}.parquet"
+description = "버스 정류장과 지하철역의 시간별 승차·하차 건수입니다."
+
+[sources.transit_mapping]
+name = "대여소·교통시설 매핑"
+kind = "정제"
+pattern = "processed/bike/seoul/features/station_transit_map/{year}.parquet"
+description = "대여소를 주변 버스 정류장과 지하철역에 거리 기준으로 연결합니다."
+
+[sources.nearby_transit]
+name = "대여소 주변 시간 승하차"
+kind = "정제"
+pattern = "processed/bike/seoul/features/station_transit_hourly/{year}.parquet"
+description = "대여소 주변 버스·지하철 시설의 승차·하차 합계입니다."
+
+[sources.population_sdot]
+name = "대여소 주변 S-DoT 유동인구"
+kind = "정제"
+pattern = "processed/population/seoul/sdot/station_foot_traffic/{month}/features.parquet"
+description = "월 시작 전 관측으로 집계한 대여소·요일·10분대별 주변 센서 평균입니다."
+coverage = "partition-month"
+preprocess = "ai_backend.preprocessing.sdot"
+keys = ["station_no", "snapshot_month", "weekday", "slot_10min"]
+unit = "대여소 기준판 × 요일 × 10분"
+
+[features.stations]
+label = "대여소·기상 격자 기준판"
+columns = ["station_no","prediction_at_kst","snapshot_month","nx","ny","weekday","slot_10min"]
+sources = ["stations"]
+required = true
+
+[features.rentals]
+label = "10분 대여·반납 집계"
+columns = ["target_rental_0_30","target_return_0_30","target_rental_30_60","target_return_30_60"]
+sources = ["rentals"]
+required = true
+
+[features.holidays]
+label = "공휴일"
+columns = ["is_holiday","holiday_name","is_substitute_holiday"]
+sources = ["holidays"]
+
+[features.weather]
+label = "격자 날씨 실황"
+columns = ["temperature_c","precipitation_1h_mm","relative_humidity_pct","wind_speed_ms"]
+sources = ["weather"]
+
+[features.precipitation]
+label = "강수형태"
+columns = ["precipitation_type"]
+sources = ["precipitation"]
+
+[features.bus]
+label = "주변 버스 승하차"
+columns = ["bus_avg_boardings","bus_avg_alightings"]
+sources = ["nearby_transit"]
+
+[features.subway]
+label = "주변 지하철 승하차"
+columns = ["subway_avg_boardings","subway_avg_alightings"]
+sources = ["nearby_transit"]
+
+[features.events]
+label = "주변 문화행사"
+columns = ["nearby_scheduled_event_count"]
+sources = ["event_schedule","event_mapping"]
+
+[features.population_sdot]
+label = "주변 S-DoT 유동인구"
+columns = ["sdot_avg_visitors","sdot_observation_count"]
+sources = ["population_sdot"]

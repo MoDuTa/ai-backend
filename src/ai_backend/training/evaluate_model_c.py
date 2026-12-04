@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 
+from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.training.model_c_data import (
     encoded_sql,
@@ -37,7 +38,6 @@ from ai_backend.training.run_history import (
     TrackedRun,
     dataset_reference,
     dataset_version,
-    file_versions,
     local_tracking_dir,
     publish_run,
     tracked_run,

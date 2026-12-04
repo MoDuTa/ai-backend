@@ -12,24 +12,24 @@ import duckdb
 from nicegui import run, ui
 
 from ai_backend.features.build_monthly_dataset import (
-    GROUP_OUTPUT_COLUMNS,
     BuildStage,
     build_monthly_dataset,
 )
 from ai_backend.features.dataset_catalog import (
-    DEFAULT_FEATURES,
-    FEATURE_LABELS,
     MONTH_PATTERN,
-    RENTAL_COUNTS,
     CatalogEntry,
     feature_profile,
     list_datasets,
     preview_row,
 )
-from ai_backend.features.monthly_inputs import (
+from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
+from ai_backend.features.monthly_quality import read_quality, read_report
+from ai_backend.features.registry import (
+    DEFAULT_FEATURES,
+    FEATURE_LABELS,
+    GROUP_OUTPUT_COLUMNS,
+    RENTAL_COUNTS,
     REQUIRED_LABELS,
-    MonthInputs,
-    find_month_inputs,
 )
 
 DRIVE_STORAGE_KEY = "moduta-drive-root"
@@ -37,6 +37,7 @@ STAGE_LABELS = {
     BuildStage.INPUTS: "입력 확인",
     BuildStage.FEATURES: "피처 생성",
     BuildStage.TARGETS: "정답 생성",
+    BuildStage.QUALITY: "품질 검사",
     BuildStage.SAVE: "파일 저장",
 }
 COLUMN_MEANINGS = {
@@ -64,7 +65,53 @@ COLUMN_MEANINGS = {
     "subway_avg_boardings": "같은 요일·시간대의 주변 지하철 평균 승차 인원",
     "subway_avg_alightings": "같은 요일·시간대의 주변 지하철 평균 하차 인원",
     "nearby_scheduled_event_count": "대여소 주변의 당일 예정 행사 수",
+    "sdot_avg_visitors": "가장 가까운 S-DoT 센서의 과거 같은 요일·10분대 평균 방문자 수",
+    "sdot_observation_count": "S-DoT 평균에 사용한 실제 관측 수",
+    "sensor_id": "센서 위치표의 방문자 센서코드",
+    "available_on": "대여소 위치를 적용할 수 있는 최초 날짜",
 }
+
+
+def quality_view(report: dict, manifest: dict) -> None:
+    ui.label(
+        f"대여소 {report['stations']:,}곳 · 연결된 정답 {report['matched_target_rows']:,}행"
+    ).classes("text-sm")
+    ui.label(
+        f"피처 없는 날 {len(report['missing_feature_days'])}일 · 유효 정답 없는 날 {len(report['missing_target_days'])}일"
+    ).classes("text-sm")
+    ui.label(f"데이터셋 ID · {report['dataset_id']}").classes("subtle break-all")
+    with ui.expansion("학습셋 품질", icon="rule").classes("w-full"):
+        for label, field in (
+            ("피처 없는 날짜", "missing_feature_days"),
+            ("유효 정답 없는 날짜", "missing_target_days"),
+        ):
+            if days := report[field]:
+                ui.label(f"{label} · {', '.join(map(str, days))}").classes(
+                    "text-sm break-words"
+                )
+        for label, field in (
+            ("정답 확보율", "target_coverage"),
+            ("피처 결측률", "feature_missing"),
+        ):
+            ui.label(label).classes("font-semibold text-sm")
+            for column, metric in report[field].items():
+                ui.label(
+                    f"{column} · {metric['pct']:.2f}% ({metric['count']:,}행)"
+                ).classes("text-sm break-all")
+    code = manifest.get("code")
+    sources = manifest.get("source_versions")
+    if isinstance(code, dict) and isinstance(sources, list):
+        with ui.expansion("생성 코드와 입력 버전", icon="history").classes("w-full"):
+            status = " · 작업 트리 변경 포함" if code.get("dirty") else ""
+            ui.label(f"Git 커밋 · {code.get('commit') or '미기록'}{status}").classes(
+                "text-sm break-all"
+            )
+            for source in sources:
+                if isinstance(source, dict) and "path" in source and "sha256" in source:
+                    ui.label(str(source["path"])).classes("text-sm break-all")
+                    ui.label(f"SHA-256 · {source['sha256']}").classes(
+                        "subtle break-all"
+                    )
 
 
 def dataset_workspace(
@@ -142,6 +189,10 @@ def dataset_workspace(
             ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
             ui.label(entry.name).classes("text-lg font-bold break-words")
             ui.label(entry.description).classes("text-sm leading-relaxed")
+            if entry.source_url:
+                ui.link("데이터 제공처", entry.source_url, new_tab=True).classes(
+                    "text-sm"
+                )
             ui.label(f"수록 기간 · {entry.period}").classes("subtle")
             if not entry.files:
                 ui.label("현재 연결된 폴더에 표시할 파일이 없습니다.").classes("subtle")
@@ -157,6 +208,7 @@ def dataset_workspace(
                 .classes("w-full min-w-0")
             )
             row_box = ui.column().classes("w-full gap-0")
+            quality_box = ui.column().classes("w-full gap-1")
         request_id = 0
 
         async def load_row() -> None:
@@ -199,6 +251,17 @@ def dataset_workspace(
 
         selected_file.on_value_change(load_row)
         await load_row()
+        if entry.kind == "학습" and not quality_box.is_deleted:
+            report = await run.io_bound(
+                read_quality, entry.files[0].with_name("quality.json")
+            )
+            if report:
+                manifest = await run.io_bound(
+                    read_report, entry.files[0].with_name("manifest.json")
+                )
+                if not quality_box.is_deleted:
+                    with quality_box:
+                        quality_view(report, manifest)
 
     def show_entries() -> None:
         table.clear()
@@ -218,7 +281,9 @@ def dataset_workspace(
                     ui.button(entry.name, on_click=partial(show_detail, entry)).props(
                         "flat no-caps align=left"
                     ).classes("justify-start text-left min-w-0")
-                    ui.label(entry.kind).classes("subtle")
+                    ui.label(
+                        entry.kind if entry.registered else f"{entry.kind} · 미등록"
+                    ).classes("subtle break-words")
                     ui.label(entry.period).classes("text-sm break-words")
                     ui.label(str(len(entry.files))).classes("subtle")
 
@@ -389,16 +454,17 @@ def dataset_workspace(
             for entry in entries
             if entry.kind == "학습"
             for file in entry.files
-            if file.parent.parent != output_dir
+            if file.parent.parent.parent == output_dir
         }
-        available = [
+        available = {
             path.stem
             for entry in entries
             if entry.kind == "정제"
             for path in entry.files
-            if path.parent.name == Path(RENTAL_COUNTS).name
+            if connected_root is not None
+            and path.parent == connected_root / RENTAL_COUNTS
             and MONTH_PATTERN.fullmatch(path.stem)
-        ]
+        }
         chosen = month_field.value if month_field.value in available else None
         if previous_root != connected_root:
             chosen = None
@@ -490,7 +556,12 @@ def dataset_workspace(
                     f"{len(BuildStage)} / {len(BuildStage)} · {month} 생성 완료 · "
                     f"피처 {features:,}행 · 정답 {targets:,}행"
                 )
-                build_detail.set_text(f"저장 위치 · {output_dir / profile / month}")
+                saved = output_dir / profile / month
+                quality = await run.io_bound(read_quality, saved / "quality.json")
+                details = f"저장 위치 · {saved}"
+                if quality:
+                    details += f" · 중복 키 검사 통과 · 유효 정답 없는 날 {len(quality['missing_target_days'])}일"
+                build_detail.set_text(details)
                 await reload_entries()
                 on_generated(profile)
         finally:

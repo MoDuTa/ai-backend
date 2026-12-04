@@ -1,5 +1,6 @@
 """Find source files that contain usable input for a selected prediction month."""
 
+import json
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -7,22 +8,22 @@ from pathlib import Path
 import duckdb
 
 from ai_backend.features.dataset_catalog import (
-    HOLIDAY_FILES,
     MONTH_PATTERN,
+    holiday_items,
+)
+from ai_backend.features.registry import (
+    HOLIDAY_FILES,
     NEARBY_TRANSIT,
     PRECIPITATION_FILES,
     RENTAL_COUNTS,
+    REQUIRED_LABELS,
+    SDOT_FEATURE_FILE,
     STATION_EVENTS,
     STATION_SNAPSHOTS,
     WEATHER_FILES,
-    holiday_items,
 )
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 
-REQUIRED_LABELS = {
-    "stations": "대여소·기상 격자 기준판",
-    "rentals": "10분 대여·반납 집계",
-}
 TRANSIT_HISTORY_DAYS = 56
 WEATHER_LAG_MINUTES = 60
 TARGET_EVIDENCE_FILES = (
@@ -80,6 +81,18 @@ def matching_rows(
         return False
 
 
+def sdot_manifest_matches(path: Path, start: date) -> bool:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        return (
+            record["month"] == start.isoformat()[:7]
+            and record["history_end_exclusive"] == start.isoformat()
+            and date.fromisoformat(record["location_publication_date"]) < start
+        )
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+
+
 def find_month_inputs(root: Path, month: str) -> MonthInputs:
     if not MONTH_PATTERN.fullmatch(month):
         raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
@@ -107,6 +120,7 @@ def find_month_inputs(root: Path, month: str) -> MonthInputs:
     event_dir = f"{STATION_EVENTS}/{start.year}"
     schedule = existing(f"{event_dir}/event_schedule.parquet")
     venues = existing(f"{event_dir}/station_event_venues.parquet")
+    sdot = existing(SDOT_FEATURE_FILE.format(month=month))
     with duckdb.connect(config={"threads": 2}) as db:
         if matching_rows(
             db,
@@ -217,4 +231,18 @@ def find_month_inputs(root: Path, month: str) -> MonthInputs:
             end,
         ):
             files["events"] = (*schedule, *venues)
+        if sdot:
+            metadata = sdot[0].parent / "manifest.json"
+            if sdot_manifest_matches(metadata, start) and matching_rows(
+                db,
+                sdot,
+                """
+                SELECT station_no, snapshot_month, available_on, weekday, slot_10min,
+                       sdot_avg_visitors, sdot_observation_count
+                FROM read_parquet(?) WHERE available_on < ?
+                  AND sdot_avg_visitors IS NOT NULL AND sdot_observation_count > 0 LIMIT 1
+                """,
+                end,
+            ):
+                files["population_sdot"] = (*sdot, metadata)
     return MonthInputs(start, end, files)

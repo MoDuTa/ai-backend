@@ -31,17 +31,19 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 | 교통 승하차와 위치 | `raw/transit/seoul/` | `processed/bike/seoul/features/`의 `station_transit_map/`, `transit_hourly/`, `station_transit_hourly/` |
 | 문화행사 | `raw/event/seoul/history/` | `processed/bike/seoul/features/station_events/YYYY/` |
 | 공휴일 | `raw/calendar/holiday/YYYY.json` | 월별 학습셋 생성 시 원본 JSON 사용 |
+| S-DoT 유동인구 | `raw/population/seoul/sdot/foot_traffic/`, `sensor_locations/` | `processed/population/seoul/sdot/station_foot_traffic/YYYY-MM/` |
 
 ## 정제와 학습셋 생성
 
 1. [전처리 모듈](src/ai_backend/preprocessing/)의 입출력 형식과 [README의 정제 명령](README.md#데이터-정제-스크립트)을 확인합니다. 형식이 달라졌으면 샘플에서 컬럼명, 인코딩, 날짜, 대여소 키를 먼저 검증합니다. Drive에서 큰 ZIP을 직접 읽기 어렵다면 해당 파일을 로컬로 복사해 처리할 수 있습니다.
 2. 파일의 기간, 키 중복, 행 수와 NULL을 확인하고 검증한 정제 결과를 `processed/`에 보관합니다. 기존 파일을 다시 계산할 때는 입력 범위와 교체 대상을 기록합니다. 전년 12월 대여분의 다음 해 1월 반납은 `rental_10min --january`로 반영합니다.
 3. **데이터 목록·생성** 탭에서 월과 피처 조합을 선택합니다. 필수 입력은 대여소 기준판과 월별 10분 집계입니다. 입력 조회는 [`dataset_catalog.py`](src/ai_backend/features/dataset_catalog.py), 월별 입력 판정은 [`monthly_inputs.py`](src/ai_backend/features/monthly_inputs.py), 피처 생성은 [`build_monthly_dataset.py`](src/ai_backend/features/build_monthly_dataset.py), 정답 생성은 [`build_targets.py`](src/ai_backend/training/build_targets.py)를 확인합니다.
-4. 새 데이터 유형을 보유 목록에 추가할 때는 지원 경로와 기간 기준을 등록합니다. 학습에 쓰는 새 피처는 예측 시점에 사용할 수 있는 시각 기준과 결합 키를 정하고, 월별 생성 코드와 화면의 한국어 컬럼 설명도 함께 반영합니다.
+4. 새 원본·정제 파일은 **보유 데이터**에 미등록으로 표시됩니다. 팀에서 사용할 데이터는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)에 경로, 설명, 기간 기준을 추가합니다. 학습에 쓰는 피처는 사용 가능 시각과 결합 키를 정하고, 월별 입력 판정·피처 생성 코드와 화면의 한국어 컬럼 설명을 함께 반영합니다.
 
-- 월별 출력은 `data/training_sets/features-<조합>/YYYY-MM/`의 `features.parquet`, `targets.parquet`, `manifest.json`입니다. 팀 공용 학습셋 경로는 `--output-dir`로 지정할 수 있습니다. 공유할 때는 동일 월·조합의 기존 결과를 확인하고 파일 세 개를 묶어 저장합니다.
+- 월별 출력은 `data/training_sets/features-<조합>/YYYY-MM/`의 `features.parquet`, `targets.parquet`, `manifest.json`, `quality.json`입니다. 팀 공용 학습셋 경로는 `--output-dir`로 지정할 수 있습니다. 공유할 때는 동일 월·조합의 기존 결과를 확인하고 월 폴더 단위로 보관합니다.
 - 피처와 정답은 `station_no`와 `prediction_at_kst`로 결합합니다. 시간은 KST이고 10분 구간은 시작 시각을 포함하고 종료 시각을 제외합니다. 수집이 확인된 0건과 관측이 없는 구간의 `NULL`을 구분합니다.
 - 학습 피처에는 예측 시각까지 이용 가능했던 값을 씁니다. 날씨 실황은 현재 1시간 시차를 두고, 교통은 선택 월 시작 직전 56일의 같은 요일·시간대 평균을 사용합니다. 행사 피처는 보관된 일정을 사용하므로, 당시 공개 시점을 확인할 수 없다는 제약을 검증 결과에 남깁니다.
+- S-DoT는 대상 월 전에 공개된 센서 위치 기준판과 이전 관측으로 월별 프로필을 만듭니다. 주간 공개 시차 가정, 센서 반경, 사용한 원본을 정제 manifest에 남깁니다. 명령과 입력 규칙은 [README의 S-DoT 항목](README.md#s-dot-유동인구-피처)을 참고합니다.
 
 ## 모델 C 학습과 알고리즘 추가
 
@@ -68,7 +70,7 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 
 ### 데이터와 실행 기록
 
-- 월별 학습셋을 생성할 때 입력 파일 버전 또는 체크섬, 생성 코드의 Git 커밋, 피처 조합을 manifest에 기록합니다. 학습·검증 실행은 각각 사용한 학습셋 ID를 참조합니다. 생성 직후 대여소·시각 키 중복, 누락 기간, 피처 결측률, 정답별 유효 행 수와 비율을 확인합니다. 운영·수집 근거가 있는 0건은 유효한 정답에 포함합니다.
+- 월별 학습셋의 manifest에 입력 파일 SHA-256, 생성 코드의 Git 커밋, 피처 조합을 기록합니다. 학습·검증 실행은 각각 사용한 학습셋 ID를 참조합니다. [품질 검사](src/ai_backend/features/monthly_quality.py)는 대여소·시각 키 중복을 차단하고 누락 기간, 피처 결측률, 정답별 유효 행 수와 비율을 기록합니다. 운영·수집 근거가 있는 0건은 유효한 정답에 포함합니다.
 - 모델 C 한 번의 학습에서 나온 모델 4개를 하나의 모두타 `run_id`로 묶습니다. 실행자 ID와 표시 이름은 각 PC의 `.env`에 지정할 `MODUTA_OPERATOR_ID`, `MODUTA_OPERATOR_NAME`에서 받아 **요청 시점**에 전달합니다. 같은 사람은 여러 기기에서 같은 ID를 쓰고, 웹은 해당 ID로 Drive 기록을 필터링합니다.
 - 각 PC의 로컬 MLflow에서 실행을 기록합니다. 알고리즘·설정은 params, 수치 지표는 metrics, 모두타 실행 ID와 실행자 ID는 `moduta.run_id`·`moduta.operator_id` 태그, 학습·검증 데이터 버전은 dataset inputs에 남깁니다. 모델 4개와 기존 manifest·지표 보고서는 artifacts로 보관합니다. 재검증은 원래 모델의 모두타 실행 ID를 참조하는 새 평가 기록으로 남깁니다.
 - Drive에는 알고리즘별 실행 폴더를 사용하고 MLflow의 추적 DB는 각 PC에 둡니다. 공유된 `run.json`과 `artifacts/`는 [`mlflow-export-import`의 형식](https://github.com/mlflow/mlflow-export-import/blob/master/README_export_format.md)을 따릅니다. 기존 실행도 웹에서 열 수 있으며, 실행자 정보가 없는 모델은 ‘미기록’으로 표시합니다. 저장 형식을 바꿀 때는 샘플 실행을 별도 로컬 MLflow에 가져와 모두타 ID, 실행자, 데이터셋, 지표, 모델 4개를 대조합니다. 대상 MLflow가 새로 발급한 실행 ID와 모두타 ID를 구분합니다.
