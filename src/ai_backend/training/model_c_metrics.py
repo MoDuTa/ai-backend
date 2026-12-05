@@ -129,8 +129,6 @@ def score_inventory(
     *,
     use_history: bool,
 ) -> None:
-    if inventory_dir is None:
-        return
     following = month_end(month)
     first = date.fromisoformat(f"{month}-01")
     times = [first, following, cutoff]
@@ -147,7 +145,7 @@ def score_inventory(
     if largest and largest > 1:
         raise ValueError(f"{month} 재고 평가에 중복 대여소·정각 키가 있습니다.")
     scores.candidates = counts
-    if not (inventory_dir / f"{month}.parquet").is_file():
+    if inventory_dir is None or not (inventory_dir / f"{month}.parquet").is_file():
         return
     files = [
         str(path)

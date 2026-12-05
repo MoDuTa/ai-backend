@@ -190,6 +190,39 @@ def inventory_details(comparison: dict) -> None:
             ui.label(f"{title} · {row['samples']:,}행 · {details}").classes("text-sm")
 
 
+def monthly_mae_series(
+    report: dict, label: str, months: list[str], metric: str, *, common: bool = False
+) -> list[dict]:
+    if common:
+        comparison = report.get("inventory_comparison")
+        if not comparison or not comparison["overall"]["samples"]:
+            return []
+        return [
+            {
+                "name": f"공통 표본 · {INVENTORY_LABELS[method]} · {label}",
+                "type": "line",
+                "lineStyle": {"type": "solid" if method == "model_c" else "dashed"},
+                "data": [
+                    comparison["monthly"].get(month, {}).get(method, {}).get("mae")
+                    for month in months
+                ],
+            }
+            for method in METHODS
+        ]
+    if metric == "inventory_60":
+        label = f"전체 실측 표본 · {label}"
+    return [
+        {
+            "name": label,
+            "type": "line",
+            "data": [
+                report["monthly"].get(month, {}).get(metric, {}).get("mae")
+                for month in months
+            ],
+        }
+    ]
+
+
 def comparison_panel(
     reports: dict[str, dict],
     labels: dict[str, str],
@@ -238,6 +271,10 @@ def comparison_panel(
             horizon = ui.toggle(
                 {30: "30분", 60: "60분"}, value=60 if initial_inventory else 30
             ).props("dense no-caps")
+        inventory_sample = ui.toggle(
+            {"all": "전체 실측 표본", "common": "기준 비교 공통 표본"},
+            value="common" if initial_inventory else "all",
+        ).props("dense no-caps")
         summary = ui.label().classes("subtle")
         chart = ui.echart(
             {
@@ -270,44 +307,16 @@ def comparison_panel(
                 {month for run in selected for month in reports[run]["monthly"]}
             )
             show_inventory = mode != "inventory" or minutes == 60
+            inventory_sample.set_visibility(mode == "inventory" and show_inventory)
+            use_common = mode == "inventory" and inventory_sample.value == "common"
             chart.options["xAxis"]["data"] = months
-            series = []
-            for run in selected if show_inventory else ():
-                report = reports[run]
-                comparison = (
-                    report.get("inventory_comparison", {})
-                    if mode == "inventory"
-                    else {}
+            series = [
+                item
+                for run in (selected if show_inventory else ())
+                for item in monthly_mae_series(
+                    reports[run], labels[run], months, key, common=use_common
                 )
-                if comparison and comparison["overall"]["samples"]:
-                    for method in METHODS:
-                        series.append(
-                            {
-                                "name": f"{INVENTORY_LABELS[method]} · {labels[run]}",
-                                "type": "line",
-                                "lineStyle": {
-                                    "type": "solid" if method == "model_c" else "dashed"
-                                },
-                                "data": [
-                                    comparison["monthly"]
-                                    .get(month, {})
-                                    .get(method, {})
-                                    .get("mae")
-                                    for month in months
-                                ],
-                            }
-                        )
-                else:
-                    series.append(
-                        {
-                            "name": labels[run],
-                            "type": "line",
-                            "data": [
-                                report["monthly"].get(month, {}).get(key, {}).get("mae")
-                                for month in months
-                            ],
-                        }
-                    )
+            ]
             chart.options["series"] = series
             chart.update()
             overall.clear()
@@ -319,7 +328,15 @@ def comparison_panel(
                     "실측 재고 비교는 정각에서 다음 정각까지의 60분 예측에 제공돼요."
                 )
                 return
-            summary.set_text("검증 월별 평균 절대 오차(MAE)")
+            if mode != "inventory":
+                summary.set_text("검증 월별 평균 절대 오차(MAE)")
+            elif use_common and not series:
+                summary.set_text(
+                    "선택한 실행에 기준 모델과 비교할 공통 표본이 없습니다."
+                )
+            else:
+                sample = "기준 비교 공통 표본" if use_common else "전체 실측 표본"
+                summary.set_text(f"검증 월별 MAE · {sample}")
             with overall:
                 for run in selected:
                     report = reports[run]
@@ -366,4 +383,5 @@ def comparison_panel(
         selected_runs.on_value_change(refresh_chart)
         metric.on_value_change(change_metric)
         horizon.on_value_change(refresh_chart)
+        inventory_sample.on_value_change(refresh_chart)
         change_metric()

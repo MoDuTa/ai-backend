@@ -1,3 +1,4 @@
+import json
 from datetime import date
 from pathlib import Path
 
@@ -5,8 +6,14 @@ import duckdb
 import numpy as np
 import pytest
 
-from ai_backend.training.inventory_benchmarks import InventoryScores, load_history
+from ai_backend.training.inventory_benchmarks import (
+    InventoryScores,
+    compare_methods,
+    load_history,
+)
 from ai_backend.training.model_c_metrics import ScoringFeatures, score_inventory
+from ai_backend.training.model_catalog import read_report
+from ai_backend.ui.model_c_results import monthly_mae_series
 
 
 def test_inventory_baselines_share_only_observed_historical_rows(
@@ -77,6 +84,32 @@ def test_inventory_baselines_share_only_observed_historical_rows(
             scores,
             use_history=loaded,
         )
+        without_inventory = InventoryScores()
+        score_inventory(
+            db,
+            None,
+            features,
+            "2024-03",
+            date(2024, 4, 1),
+            scoring,
+            without_inventory,
+            use_history=False,
+        )
+        outside_features = InventoryScores()
+        score_inventory(
+            db,
+            None,
+            features,
+            "2024-04",
+            date(2024, 5, 1),
+            scoring,
+            outside_features,
+            use_history=False,
+        )
+        assert without_inventory.candidates == 4
+        assert without_inventory.comparison()["observation_coverage_pct"] == 0
+        assert outside_features.candidates == 0
+        assert outside_features.comparison()["observation_coverage_pct"] is None
     report = scores.comparison()
     assert scores.model.samples == 3
     assert report["candidate_samples"] == 4
@@ -102,6 +135,66 @@ def test_perfect_baseline_has_no_relative_improvement() -> None:
         "persistence": None,
         "historical": None,
     }
+
+
+def test_chart_keeps_inventory_sample_types_separate() -> None:
+    month = "2024-03"
+    report = {
+        "monthly": {month: {"inventory_60": {"mae": 8.0}}},
+        "inventory_comparison": {
+            "overall": {"samples": 5},
+            "monthly": {
+                month: {
+                    "model_c": {"mae": 1.0},
+                    "persistence": {"mae": 2.0},
+                    "historical": {"mae": 3.0},
+                }
+            },
+        },
+    }
+    months = [month, "2024-04"]
+    [observed] = monthly_mae_series(report, "실행 A", months, "inventory_60")
+    assert observed["name"].startswith("전체 실측 표본")
+    assert observed["data"] == [8.0, None]
+    common = monthly_mae_series(report, "실행 A", months, "inventory_60", common=True)
+    assert all(series["name"].startswith("공통 표본") for series in common)
+    assert [series["data"] for series in common] == [
+        [1.0, None],
+        [2.0, None],
+        [3.0, None],
+    ]
+    del report["inventory_comparison"]
+    assert not monthly_mae_series(report, "실행 A", months, "inventory_60", common=True)
+
+
+def test_report_ignores_unrepresentable_numbers(tmp_path: Path) -> None:
+    scores = InventoryScores()
+    report = {
+        "overall": {"inventory_60": {"mae": 1.5, "samples": 3}},
+        "monthly": {},
+        "inventory_comparison": {
+            "history_days": 56,
+            "overall": scores.comparison(),
+            "monthly": {},
+            "periods": {
+                period: compare_methods(stats)
+                for period, stats in scores.periods.items()
+            },
+        },
+    }
+    path = tmp_path / "metrics.json"
+
+    def reload_report():
+        path.write_text(json.dumps(report), encoding="utf-8")
+        return read_report(path, "features-base")
+
+    assert "inventory_comparison" in reload_report()
+    report["inventory_comparison"]["overall"]["model_c"]["mae"] = 10**400
+    valid = reload_report()
+    assert valid["overall"]["inventory_60"]["mae"] == 1.5
+    assert "inventory_comparison" not in valid
+    report["overall"]["inventory_60"]["mae"] = 10**400
+    assert reload_report() is None
 
 
 def test_history_counts_only_confirmed_empty_buckets(tmp_path: Path) -> None:

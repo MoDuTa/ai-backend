@@ -186,12 +186,9 @@ def read_report(path: Path, profile: str) -> dict | None:
         metrics = {}
         for key in METRICS:
             metric = row.get(key, {})
-            value, samples = metric.get("mae"), metric.get("samples", 0)
-            if value is not None and (
-                not isinstance(value, (int, float))
-                or not math.isfinite(value)
-                or value < 0
-            ):
+            value = finite_value(metric.get("mae"))
+            samples = metric.get("samples", 0)
+            if value is not None and value < 0:
                 raise ValueError(f"검증 지표 값이 올바르지 않습니다. {key}")
             if not isinstance(samples, int) or samples < 0:
                 raise ValueError(f"검증 행 수가 올바르지 않습니다. {key}")
@@ -223,11 +220,14 @@ def read_report(path: Path, profile: str) -> dict | None:
 
 
 def finite_value(value: object) -> float | int | None:
-    if value is not None and (
-        not isinstance(value, (float, int)) or not math.isfinite(value)
-    ):
-        raise ValueError("재고 비교 지표는 유한한 수여야 합니다.")
-    return value
+    if value is None:
+        return None
+    try:
+        if type(value) in (float, int) and math.isfinite(value):
+            return value
+    except OverflowError as exc:
+        raise ValueError("평가 지표는 유한한 수여야 합니다.") from exc
+    raise ValueError("평가 지표는 유한한 수여야 합니다.")
 
 
 def sample_count(value: object) -> int:
