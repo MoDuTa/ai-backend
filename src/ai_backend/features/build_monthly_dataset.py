@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
+from ai_backend.features.custom_features import stage_custom_feature
 from ai_backend.features.data_versions import (
     checksum,
     code_version,
@@ -166,6 +167,12 @@ def write_features(
         )
         query_params.append(str(files["population_sdot"][0]))
 
+    for key in selected:
+        if recipe := inputs.custom.get(key):
+            join, values = stage_custom_feature(db, recipe, files[key][:-1], start, end)
+            joins.append(join)
+            columns.extend(values)
+
     db.sql(
         STATION_SNAPSHOTS_SQL
         + f"""
@@ -204,9 +211,12 @@ def build_monthly_dataset(
     report(BuildStage.INPUTS)
     legacy = features is None
     requested = DEFAULT_FEATURES if legacy else features
-    if unknown := set(requested) - FEATURE_LABELS.keys():
+    inputs = find_month_inputs(drive, month, custom_keys=requested)
+    labels = FEATURE_LABELS | {
+        key: recipe.label for key, recipe in inputs.custom.items()
+    }
+    if unknown := set(requested) - labels.keys():
         raise ValueError(f"지원하지 않는 피처입니다. {', '.join(sorted(unknown))}")
-    inputs = find_month_inputs(drive, month)
     if inputs.missing_required:
         missing = ", ".join(REQUIRED_LABELS[key] for key in inputs.missing_required)
         raise ValueError(f"선택한 월의 필수 입력을 사용할 수 없습니다. {missing}")
@@ -214,11 +224,14 @@ def build_monthly_dataset(
     if legacy:
         missing_features = [key for key in missing_features if key != "precipitation"]
     if missing_features:
-        missing = ", ".join(FEATURE_LABELS[key] for key in missing_features)
+        missing = ", ".join(
+            f"{labels[key]} ({inputs.custom_errors[key]})"
+            if key in inputs.custom_errors
+            else labels[key]
+            for key in missing_features
+        )
         raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
-    selected = tuple(
-        key for key in FEATURE_LABELS if key in requested and key in inputs.files
-    )
+    selected = tuple(key for key in labels if key in requested and key in inputs.files)
     parent = output_dir if legacy else output_dir / feature_profile(selected)
     destination = parent / month
     if destination.exists():
@@ -264,6 +277,15 @@ def build_monthly_dataset(
             quality = inspect_quality(
                 db, feature_path, targets, inputs.start, inputs.end
             )
+            for key in selected:
+                if (recipe := inputs.custom.get(key)) and all(
+                    quality["feature_missing"][column]["count"] == feature_count
+                    for column in recipe.output_columns
+                ):
+                    raise ValueError(
+                        f"{recipe.label} · 학습셋에 연결되는 값이 없습니다. "
+                        "대여소·격자 키와 값의 유지 시간을 확인하세요."
+                    )
         target_count = pq.read_metadata(targets).num_rows
         sources = [
             {"path": path.relative_to(drive).as_posix(), "sha256": checksum(path)}
@@ -296,6 +318,14 @@ def build_monthly_dataset(
             else RECORDED_TARGET_BASIS,
             "source_files": [source["path"] for source in sources],
             "source_versions": sources,
+            "custom_features": {
+                key: {
+                    **json.loads(recipe.content),
+                    "output_columns": recipe.output_columns,
+                }
+                for key in selected
+                if (recipe := inputs.custom.get(key))
+            },
         }
         quality["dataset_id"] = dataset_id
         quality_path = scratch / "quality.json"
@@ -321,7 +351,9 @@ def main() -> None:
     parser.add_argument("--drive-root", required=True, type=Path)
     parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
     parser.add_argument("--month", required=True)
-    parser.add_argument("--features", nargs="*", choices=tuple(FEATURE_LABELS))
+    parser.add_argument(
+        "--features", nargs="*", help="기본 피처 이름 또는 등록된 custom_ ID"
+    )
     args = parser.parse_args()
     selected = tuple(args.features) if args.features is not None else None
     try:

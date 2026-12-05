@@ -20,7 +20,7 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 - 원본은 `bike-ai/raw/`의 기존 데이터 유형 경로에 보관합니다. 원본 파일명과 형식을 보존하고, 수집 기록에 제공 기관, 데이터셋 이름 또는 ID, 요청 기간과 실제 수록 기간, 파일명을 남깁니다.
 - 서울시 원본은 [대여·반납 이력](https://data.seoul.go.kr/dataList/OA-15182/A/1/datasetView.do), [정각 재고](https://data.seoul.go.kr/dataList/OA-22382/F/1/datasetView.do), [대여소 기준판](https://data.seoul.go.kr/dataList/OA-13252/F/1/datasetView.do), [문화행사](https://data.seoul.go.kr/dataList/OA-23041/S/1/datasetView.do)에서 확인합니다.
 - 기상은 [기상청 초단기실황](https://data.kma.go.kr/data/rmt/rmtList.do?code=400&pgmNo=570)의 격자 자료를 사용합니다. 공휴일은 [특일 정보 API](https://www.data.go.kr/data/15012690/openapi.do)의 공휴일 응답을 프로젝트가 읽는 연 단위 JSON 형식으로 보관합니다. 버스·지하철 수집 범위와 출처는 Drive의 `raw/transit/seoul/metadata/`에서 확인합니다.
-- 각 머신의 드라이브 문자, 인증 정보, 공유 데이터 파일과 모델 결과는 Git에 포함하지 않습니다. 원본과 정제본은 Drive의 `raw/`, `processed/`에 각각 저장하고, 로컬 작업 파일에는 Git에서 제외되는 `data/`를 사용합니다.
+- 각 머신의 드라이브 문자, 인증 정보, 공유 데이터 파일과 모델 결과는 Git에 포함하지 않습니다. 서울 파이프라인 원본과 정제본은 Drive의 `raw/`, `processed/`를 사용합니다. 다른 지역의 보유 자료는 `regions/<지역>/`에서 조회하고, 로컬 작업 파일에는 Git에서 제외되는 `data/`를 사용합니다.
 
 | 데이터 | Drive 원본 경로 | 코드가 읽거나 만드는 정제 경로 |
 | --- | --- | --- |
@@ -38,7 +38,7 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 1. [전처리 모듈](src/ai_backend/preprocessing/)의 입출력 형식과 [README의 정제 명령](README.md#데이터-정제-스크립트)을 확인합니다. 형식이 달라졌으면 샘플에서 컬럼명, 인코딩, 날짜, 대여소 키를 먼저 검증합니다. Drive에서 큰 ZIP을 직접 읽기 어렵다면 해당 파일을 로컬로 복사해 처리할 수 있습니다.
 2. 파일의 기간, 키 중복, 행 수와 NULL을 확인하고 검증한 정제 결과를 `processed/`에 보관합니다. 기존 파일을 다시 계산할 때는 입력 범위와 교체 대상을 기록합니다. 전년 12월 대여분의 다음 해 1월 반납은 `rental_10min --january`로 반영합니다.
 3. **데이터 목록·생성** 탭에서 월과 피처 조합을 선택합니다. 필수 입력은 대여소 기준판과 월별 10분 집계입니다. 입력 조회는 [`dataset_catalog.py`](src/ai_backend/features/dataset_catalog.py), 월별 입력 판정은 [`monthly_inputs.py`](src/ai_backend/features/monthly_inputs.py), 피처 생성은 [`build_monthly_dataset.py`](src/ai_backend/features/build_monthly_dataset.py), 정답 생성은 [`build_targets.py`](src/ai_backend/training/build_targets.py)를 확인합니다.
-4. 새 원본·정제 파일은 **보유 데이터**에 미등록으로 표시됩니다. 팀에서 사용할 데이터는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)에 경로, 설명, 기간 기준을 추가합니다. 학습에 쓰는 피처는 사용 가능 시각과 결합 키를 정하고, 월별 입력 판정·피처 생성 코드와 화면의 한국어 컬럼 설명을 함께 반영합니다.
+4. 새 원본·정제 파일은 **보유 데이터**에 미등록으로 표시됩니다. 지역별 CSV·Parquet 표는 [사용자 피처 만들기](README.md#미등록-파일에서-사용자-피처-만들기)에서 파일, 결합 키, 실제 사용 가능 시각, 수치 열을 지정합니다. 정의는 공유 Drive의 `regions/<지역>/config/custom_features/`에 묶음별 JSON으로 저장합니다. 현재 서울 파이프라인은 서울 정의를 사용합니다. 공통 전처리가 필요한 기본 데이터는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)과 해당 처리 모듈을 사용합니다.
 
 - 월별 출력은 `data/training_sets/features-<조합>/YYYY-MM/`의 `features.parquet`, `targets.parquet`, `manifest.json`, `quality.json`입니다. 팀 공용 학습셋 경로는 `--output-dir`로 지정할 수 있습니다. 공유할 때는 동일 월·조합의 기존 결과를 확인하고 월 폴더 단위로 보관합니다.
 - 피처와 정답은 `station_no`와 `prediction_at_kst`로 결합합니다. 시간은 KST이고 10분 구간은 시작 시각을 포함하고 종료 시각을 제외합니다. 수집이 확인된 0건과 관측이 없는 구간의 `NULL`을 구분합니다.

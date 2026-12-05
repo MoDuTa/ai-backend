@@ -5,10 +5,11 @@ import json
 import os
 import re
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from uuid import uuid4
 
 import duckdb
@@ -88,43 +89,41 @@ def fit_regressor(
     categorical: list[str],
     fields: str,
     joins: str,
-    scratch: Path,
     rounds: int,
     threads: int,
     callback: Callable,
 ) -> lgb.Booster:
     # 원시 행 전체를 pandas에 적재하지 않고 디스크 배열로 옮긴 후 LightGBM에 전달합니다.
-    matrix = np.memmap(
-        scratch / "features.f32",
-        mode="w+",
-        dtype=np.float32,
-        shape=(count, len(columns)),
-    )
-    labels = np.memmap(
-        scratch / "labels.f32", mode="w+", dtype=np.float32, shape=(count,)
-    )
-    data = db.sql(
-        f"SELECT {fields}, x.target_{target} FROM read_parquet(?) x {joins} "
-        f"WHERE x.target_{target} IS NOT NULL",
-        params=[files],
-    )
-    offset = 0
-    for batch in data.to_arrow_reader(BATCH_ROWS):
-        end = offset + batch.num_rows
-        matrix[offset:end] = feature_batch(batch, len(columns))
-        labels[offset:end] = batch.column(len(columns)).to_numpy(zero_copy_only=False)
-        offset = end
-    return lgb.train(
-        {**LIGHTGBM_PARAMS, "num_threads": threads},
-        lgb.Dataset(
-            matrix,
-            label=labels,
-            feature_name=list(columns),
-            categorical_feature=categorical,
-        ),
-        num_boost_round=rounds,
-        callbacks=[callback],
-    )
+    # 실패 시 traceback이 배열을 잡고 있어도 Windows에서 작업 폴더를 정리할 수 있어야 합니다.
+    with TemporaryFile() as features_file, TemporaryFile() as labels_file:
+        matrix = np.memmap(
+            features_file, mode="w+", dtype=np.float32, shape=(count, len(columns))
+        )
+        labels = np.memmap(labels_file, mode="w+", dtype=np.float32, shape=(count,))
+        data = db.sql(
+            f"SELECT {fields}, x.target_{target} FROM read_parquet(?) x {joins} "
+            f"WHERE x.target_{target} IS NOT NULL",
+            params=[files],
+        )
+        offset = 0
+        for batch in data.to_arrow_reader(BATCH_ROWS):
+            end = offset + batch.num_rows
+            matrix[offset:end] = feature_batch(batch, len(columns))
+            labels[offset:end] = batch.column(len(columns)).to_numpy(
+                zero_copy_only=False
+            )
+            offset = end
+        return lgb.train(
+            {**LIGHTGBM_PARAMS, "num_threads": threads},
+            lgb.Dataset(
+                matrix,
+                label=labels,
+                feature_name=list(columns),
+                categorical_feature=categorical,
+            ),
+            num_boost_round=rounds,
+            callbacks=[callback],
+        )
 
 
 def train_model_c(
@@ -144,26 +143,14 @@ def train_model_c(
     require_tracking: bool = False,
 ) -> Path:
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
-    if rounds < 1:
-        raise ValueError("학습 반복 횟수는 1 이상이어야 합니다.")
     report = progress if progress is not None else lambda event: None
-    sources = output_profiles(dataset_dir).get(selection.profile, {})
     training = tuple(sorted(set(selection.training)))
-    validation = validation_months(
-        training, selection.validation_start, selection.validation_end, set(sources)
-    )
-    months = (*training, *validation)
-    target_basis = validate_target_basis(sources, months)
-    valid_start = date.fromisoformat(f"{validation[0]}-01")
-    valid_end = month_end(validation[-1])
-    columns = feature_columns([sources[month][0] for month in months])
     threads = min(4, os.cpu_count() or 1)
     created_at = datetime.now(timezone(timedelta(hours=9)))
     if run_id is None:
         run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     elif not re.fullmatch(r"run-\d{8}-\d{6}-[a-f0-9]{8}", run_id):
         raise ValueError("학습 실행 ID 형식을 확인하세요.")
-    models_dir.mkdir(parents=True, exist_ok=True)
     destination = models_dir / run_id
     if destination.exists():
         raise FileExistsError(f"이미 저장된 학습 실행입니다. {destination}")
@@ -172,7 +159,6 @@ def train_model_c(
         "algorithm": "lightgbm",
         "profile": selection.profile,
         "training_months": ",".join(training),
-        "validation_months": ",".join(validation),
         "rounds": rounds,
         **LIGHTGBM_PARAMS,
         "num_threads": threads,
@@ -183,13 +169,31 @@ def train_model_c(
         tracked_run(
             tracking_dir or local_tracking_dir(), run_id, created_at, operator, params
         ) as tracking,
-        TemporaryDirectory(prefix="moduta-fit-") as temp,
-        TemporaryDirectory(
-            prefix=".fit-",
-            dir=models_dir,
-        ) as publishing,
+        ExitStack() as temporary,
     ):
-        scratch, saved = Path(temp), Path(publishing) / run_id
+        tracking.stage = "data"
+        if rounds < 1:
+            raise ValueError("학습 반복 횟수는 1 이상이어야 합니다.")
+        sources = output_profiles(dataset_dir).get(selection.profile, {})
+        validation = validation_months(
+            training, selection.validation_start, selection.validation_end, set(sources)
+        )
+        months = (*training, *validation)
+        target_basis = validate_target_basis(sources, months)
+        valid_start = date.fromisoformat(f"{validation[0]}-01")
+        valid_end = month_end(validation[-1])
+        columns = feature_columns([sources[month][0] for month in months])
+        tracking.client.log_param(
+            tracking.id, "validation_months", ",".join(validation), synchronous=True
+        )
+        models_dir.mkdir(parents=True, exist_ok=True)
+        scratch = Path(
+            temporary.enter_context(TemporaryDirectory(prefix="moduta-fit-"))
+        )
+        publishing = temporary.enter_context(
+            TemporaryDirectory(prefix=".fit-", dir=models_dir)
+        )
+        saved = Path(publishing) / run_id
         saved.mkdir()
         with duckdb.connect(
             config={
@@ -240,6 +244,7 @@ def train_model_c(
                         f"{period}에 사용할 유효 정답이 없습니다. {', '.join(empty)}"
                     )
 
+            tracking.stage = "fit"
             train_files = [str(staged[month]) for month in training]
             encoding = load_encoding(db, train_files, columns)
             fields, joins = encoded_sql(columns, encoding)
@@ -274,7 +279,6 @@ def train_model_c(
                     categorical,
                     fields,
                     joins,
-                    scratch,
                     rounds,
                     threads,
                     fit_progress,
@@ -282,6 +286,7 @@ def train_model_c(
                 model.save_model(str(saved / f"{target}.txt"))
                 models[target] = model
 
+            tracking.stage = "score"
             metrics = evaluate_months(
                 db,
                 sources,
@@ -296,6 +301,7 @@ def train_model_c(
                 drive_root=share_drive,
             )
 
+        tracking.stage = "save"
         report(Progress("save", "모델과 검증 결과 저장 중", 4, 1))
         manifest = {
             "schema_version": 1,
@@ -327,13 +333,15 @@ def train_model_c(
                 json.dumps(content, ensure_ascii=False, indent=2, allow_nan=False),
                 encoding="utf-8",
             )
+        tracking.stage = "tracking"
         try:
             tracking.finish(saved, metrics, train_counts)
         except HISTORY_ERRORS as exc:
-            tracking.fail()
             if require_tracking:
                 raise
+            tracking.fail(exc)
             warning = f"MLflow 기록·내보내기 실패 · {exc}"
+        tracking.stage = "save"
         saved.rename(destination)
     if share_drive is not None and warning is None:
         try:

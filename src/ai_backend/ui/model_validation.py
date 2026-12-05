@@ -9,6 +9,7 @@ import duckdb
 from lightgbm.basic import LightGBMError
 from nicegui import run, ui
 
+from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import output_profiles, profile_label
 from ai_backend.training.evaluate_model_c import evaluate_saved_model
 from ai_backend.training.model_catalog import (
@@ -55,6 +56,7 @@ def validation_workspace(
 ) -> Callable[[], Awaitable[None]]:
     models: list[ModelRun] = []
     dataset_roots = {}
+    labels: dict[str, str] = {}
     stored: dict[str, tuple[str, dict]] = {}
     new_reports: dict[str, tuple[str, dict]] = {}
     selected: ModelRun | None = None
@@ -119,7 +121,7 @@ def validation_workspace(
                         "flat no-caps align=left"
                     ).classes("w-full text-left break-all")
                     ui.label(
-                        f"{item.operator.label} · {item.source} · {profile_label(item.profile)}"
+                        f"{item.operator.label} · {item.source} · {profile_label(item.profile, labels)}"
                     ).classes("subtle px-3 pb-1")
 
     def change_operator() -> None:
@@ -144,7 +146,7 @@ def validation_workspace(
             ui.label(f"모델 버전 · {item.version}").classes("font-bold break-all")
             ui.label(f"실행자 · {item.operator.label}").classes("text-sm break-all")
             ui.label(
-                f"{ALGORITHMS[item.algorithm]} · {item.source} · {profile_label(item.profile)}"
+                f"{ALGORITHMS[item.algorithm]} · {item.source} · {profile_label(item.profile, labels)}"
             )
             ui.label(str(item.folder)).classes("subtle break-all")
             if created := item.manifest.get("created_at_kst"):
@@ -330,7 +332,7 @@ def validation_workspace(
         choose_months()
 
     async def reload() -> None:
-        nonlocal models, dataset_roots, stored, selected, scanning
+        nonlocal models, dataset_roots, stored, selected, scanning, labels
         if scanning or busy:
             return
         scanning = True
@@ -345,6 +347,7 @@ def validation_workspace(
                 output_dir,
                 drive,
             )
+            labels = await run.io_bound(custom_labels, drive)
         except (OSError, ValueError) as exc:
             summary.set_text(f"모델 목록을 읽지 못했습니다. {exc}")
             return

@@ -12,6 +12,11 @@ from ai_backend.features.build_monthly_dataset import (
     BuildStage,
     build_monthly_dataset,
 )
+from ai_backend.features.custom_features import (
+    CustomFeature,
+    load_custom_features,
+    register_custom_feature,
+)
 from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.features.dataset_catalog import (
     list_datasets,
@@ -20,6 +25,7 @@ from ai_backend.features.dataset_catalog import (
 )
 from ai_backend.features.monthly_inputs import find_month_inputs
 from ai_backend.features.monthly_quality import read_quality
+from ai_backend.features.regions import region_options
 from ai_backend.features.registry import (
     GROUP_OUTPUT_COLUMNS,
     HOLIDAY_FILES,
@@ -331,6 +337,184 @@ def test_catalog_discovers_new_folders_and_shared_training_sets(work_dir: Path) 
         len([entry for entry in list_datasets(drive, shared) if entry.kind == "학습"])
         == 2
     )
+
+
+def test_registered_features_use_only_available_observations(work_dir: Path) -> None:
+    drive, output = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    stations = ("raw/visitors/may.csv", "raw/visitors/more.csv")
+    for path, rows in zip(
+        stations,
+        (
+            "001,2024-05-05T22:05:00Z,0,120\n",
+            "01,2024-05-06 07:33,9,180\n",
+        ),
+        strict=True,
+    ):
+        fixture_path(drive, path).write_text(
+            "대여소,공개시각,방문 수,체류 길이\n" + rows, encoding="utf-8"
+        )
+    grid = "processed/extra/grid.parquet"
+    duckdb.sql(
+        "SELECT 60 AS x, 127 AS y, TIMESTAMP '2024-05-06 07:00' AS ts, 25 AS scalar"
+    ).write_parquet(str(fixture_path(drive, grid)))
+    recipes = (
+        CustomFeature(
+            "주변 방문자",
+            stations,
+            "station",
+            ("대여소",),
+            "공개시각",
+            ("방문 수", "체류 길이"),
+            15,
+        ),
+        CustomFeature("격자 수치", (grid,), "grid", ("x", "y"), "ts", ("scalar",), 60),
+    )
+    groups = tuple(register_custom_feature(drive, feature) for feature in recipes)
+    assert register_custom_feature(drive, recipes[0]) == groups[0]
+    assert load_custom_features(drive) == {feature.key: feature for feature in recipes}
+    assert set(groups) <= find_month_inputs(drive, "2024-05").files.keys()
+    assert groups[0] in find_month_inputs(drive, "2024-06").custom_errors
+    build_monthly_dataset(drive, output, "2024-05", (*groups, "weather"))
+    [(profile, months)] = output_profiles(output).items()
+    assert profile.startswith("features-weather-custom_")
+    features, _ = months["2024-05"]
+    fields = ", ".join(
+        f'"{name}"' for feature in recipes for name in feature.output_columns
+    )
+    with duckdb.connect() as db:
+        result = db.execute(
+            f"""
+            SELECT {fields} FROM read_parquet(?)
+            WHERE prediction_at_kst BETWEEN '2024-05-06 07:00' AND '2024-05-06 07:40'
+            ORDER BY prediction_at_kst
+            """,
+            [str(features)],
+        ).fetchall()
+    assert result == [
+        (None, None, 25.0),
+        (0.0, 120.0, 25.0),
+        (0.0, 120.0, 25.0),
+        (None, None, 25.0),
+        (9.0, 180.0, 25.0),
+    ]
+    manifest = json.loads(
+        features.with_name("manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["custom_features"][groups[0]]["values"] == ["방문 수", "체류 길이"]
+    assert (
+        recipes[0].definition(drive).relative_to(drive).as_posix()
+        in manifest["source_files"]
+    )
+    assert set(stations) <= set(manifest["source_files"])
+    assert any(
+        "주변 방문자" in entry.name
+        for entry in list_datasets(drive, output)
+        if entry.kind == "학습"
+    )
+
+
+def test_registered_features_reject_ambiguous_station_times(work_dir: Path) -> None:
+    drive, output = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    relative = "processed/other/example.csv"
+    fixture_path(drive, relative).write_text(
+        "station_no,available_at_kst,value\n001,2024-05-06 07:00,1\n1,2024-05-06 07:00,2\n",
+        encoding="utf-8",
+    )
+    feature = CustomFeature(
+        "중복 관측",
+        (relative,),
+        "station",
+        ("station_no",),
+        "available_at_kst",
+        ("value",),
+        60,
+    )
+    key = register_custom_feature(drive, feature)
+    with pytest.raises(ValueError, match="같은 키·사용 가능 시각"):
+        build_monthly_dataset(drive, output, "2024-05", (key,))
+    (drive / relative).write_text(
+        "station_no,available_at_kst,value\n99999,2024-05-06 07:00,1\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="학습셋에 연결되는 값이 없습니다"):
+        build_monthly_dataset(drive, output, "2024-05", (key,))
+    assert not output_profiles(output)
+
+
+def test_regional_catalog_keeps_sources_and_recipe_names_separate(
+    work_dir: Path,
+) -> None:
+    drive, output = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    make_source = "station_no,available_at_kst,value\n001,2024-05-06 07:00,3\n"
+    seoul = "raw/sample/seoul.csv"
+    daejeon = "regions/daejeon/processed/station.csv"
+    sejong = "regions/sejong/nationwide/values.csv"
+    for name in (
+        seoul,
+        daejeon,
+        sejong,
+        "raw/bike/nationwide/daily_usage/daejeon/2024/05/legacy.csv",
+    ):
+        fixture_path(drive, name).write_text(make_source, encoding="utf-8")
+    raw = fixture_path(
+        drive, "regions/daejeon/nationwide/daily_usage/2024/05/page_0001.json.gz"
+    )
+    with gzip.open(raw, "wt", encoding="utf-8") as stream:
+        json.dump(
+            {
+                "header": {"resultCode": "00"},
+                "body": {"item": [{"station": "A", "trips": 3}]},
+            },
+            stream,
+        )
+    recipes = {}
+    for region, name in (("seoul", seoul), ("daejeon", daejeon)):
+        recipe = CustomFeature(
+            "지역 이용량",
+            (name,),
+            "station",
+            ("station_no",),
+            "available_at_kst",
+            ("value",),
+            60,
+            region,
+        )
+        recipes[region] = register_custom_feature(drive, recipe)
+    with pytest.raises(ValueError, match="선택한 지역"):
+        register_custom_feature(
+            drive,
+            CustomFeature(
+                "다른 지역",
+                (sejong,),
+                "station",
+                ("station_no",),
+                "available_at_kst",
+                ("value",),
+                60,
+                "daejeon",
+            ),
+        )
+    build_monthly_dataset(drive, output, "2024-05", (recipes["seoul"],))
+    assert region_options(drive) == {
+        "seoul": "서울",
+        "daejeon": "대전",
+        "sejong": "세종",
+    }
+    assert set(load_custom_features(drive)) == {recipes["seoul"]}
+    assert set(load_custom_features(drive, region="daejeon")) == {recipes["daejeon"]}
+    assert recipes["daejeon"] not in find_month_inputs(drive, "2024-05").files
+    seoul_paths = {
+        path for entry in list_datasets(drive, output) for path in entry.files
+    }
+    assert drive / seoul in seoul_paths
+    assert not any("daejeon" in path.parts for path in seoul_paths)
+    entries = list_datasets(drive, output, region="daejeon")
+    assert {entry.kind for entry in entries} == {"원본", "정제"}
+    assert {path for entry in entries for path in entry.files} == {drive / daejeon, raw}
+    assert preview_row(raw)[1] == {"station": "A", "trips": 3}
 
 
 def test_month_quality_rejects_duplicate_feature_keys(work_dir: Path) -> None:

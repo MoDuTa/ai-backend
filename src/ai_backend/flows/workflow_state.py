@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from time import sleep
 from uuid import uuid4
 
+from ai_backend.features.custom_features import load_custom_features
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.model_c_data import month_end, validation_months
@@ -134,7 +135,11 @@ class WorkflowRecord:
 def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
     if not Path(request.drive).is_dir():
         raise ValueError("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
-    if request.rounds < 1 or set(request.features) - FEATURE_LABELS.keys():
+    known = (
+        FEATURE_LABELS.keys()
+        | load_custom_features(Path(request.drive), request.features).keys()
+    )
+    if request.rounds < 1 or set(request.features) - known:
         raise ValueError("학습 반복 횟수와 선택 피처를 확인하세요.")
     training, validation = request.months()
     created = now()

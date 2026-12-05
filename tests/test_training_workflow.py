@@ -9,6 +9,7 @@ import pytest
 from prefect.client.orchestration import get_client
 from prefect.testing.utilities import prefect_test_harness
 
+from ai_backend.features.custom_features import CustomFeature, register_custom_feature
 from ai_backend.features.registry import (
     INVENTORY_COUNTS,
     RENTAL_COUNTS,
@@ -75,6 +76,25 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
         root = Path(temp)
         drive = root / "drive"
         write_workflow_inputs(drive)
+        relative = "processed/context/common.csv"
+        source = drive / relative
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            "available_at_kst,value\n2024-05-01 00:00,2\n2024-06-01 00:00,3\n",
+            encoding="utf-8",
+        )
+        custom = register_custom_feature(
+            drive,
+            CustomFeature(
+                "공통 지표",
+                (relative,),
+                "common",
+                (),
+                "available_at_kst",
+                ("value",),
+                44_640,
+            ),
+        )
         request = WorkflowRequest(
             str(drive),
             str(root / "sets"),
@@ -83,7 +103,7 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
             ("2024-05",),
             "2024-06",
             "2024-06",
-            (),
+            (custom,),
             True,
             4,
             "tester",

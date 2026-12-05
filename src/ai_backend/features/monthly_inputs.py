@@ -1,12 +1,17 @@
 """Find source files that contain usable input for a selected prediction month."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import duckdb
 
+from ai_backend.features.custom_features import (
+    CustomFeature,
+    has_values,
+    load_custom_features,
+)
 from ai_backend.features.dataset_catalog import (
     MONTH_PATTERN,
     holiday_items,
@@ -58,6 +63,8 @@ class MonthInputs:
     start: date
     end: date
     files: dict[str, tuple[Path, ...]]
+    custom: dict[str, CustomFeature] = field(default_factory=dict)
+    custom_errors: dict[str, str] = field(default_factory=dict)
 
     @property
     def missing_required(self) -> tuple[str, ...]:
@@ -93,7 +100,9 @@ def sdot_manifest_matches(path: Path, start: date) -> bool:
         return False
 
 
-def find_month_inputs(root: Path, month: str) -> MonthInputs:
+def find_month_inputs(
+    root: Path, month: str, *, custom_keys: tuple[str, ...] | None = None
+) -> MonthInputs:
     if not MONTH_PATTERN.fullmatch(month):
         raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
     start = date.fromisoformat(f"{month}-01")
@@ -101,6 +110,8 @@ def find_month_inputs(root: Path, month: str) -> MonthInputs:
     previous_day = start - timedelta(days=1)
     history_start = start - timedelta(days=TRANSIT_HISTORY_DAYS)
     files = {}
+    custom = load_custom_features(root, custom_keys)
+    custom_errors = {}
 
     def existing(*paths: str) -> tuple[Path, ...]:
         return tuple(root / path for path in paths if (root / path).is_file())
@@ -245,4 +256,13 @@ def find_month_inputs(root: Path, month: str) -> MonthInputs:
                 end,
             ):
                 files["population_sdot"] = (*sdot, metadata)
-    return MonthInputs(start, end, files)
+        for key, recipe in custom.items():
+            try:
+                paths = recipe.source_paths(root)
+                if has_values(db, recipe, paths, (start, end)):
+                    files[key] = (*paths, recipe.definition(root))
+                else:
+                    custom_errors[key] = "이 월에 적용할 시각·키·수치 값이 없습니다."
+            except (OSError, ValueError, duckdb.Error) as exc:
+                custom_errors[key] = str(exc)
+    return MonthInputs(start, end, files, custom, custom_errors)

@@ -1,11 +1,12 @@
 """Launch, inspect and resume the local Prefect training workflow."""
 
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from nicegui import run, ui
 
+from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import profile_label
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.flows.training_pipeline import execute_workflow
@@ -40,9 +41,10 @@ def workflow_workspace(
     get_drive: Callable[[], Path | None],
     operator: Operator,
     on_completed: Callable[[], None],
-) -> None:
+) -> Callable[[], Awaitable[None]]:
     busy = False
     last_record = None
+    labels = {}
     with ui.element("main").classes("catalog-layout"):
         with ui.element("section").classes("dashboard-card"):
             ui.html("<h2>워크플로우 실행</h2>").classes("catalog-title")
@@ -68,6 +70,12 @@ def workflow_workspace(
                 choices = {
                     key: ui.checkbox(label) for key, label in FEATURE_LABELS.items()
                 }
+                custom = (
+                    ui.select({}, value=[], label="등록한 사용자 피처", multiple=True)
+                    .props("outlined dense use-chips")
+                    .classes("w-full")
+                )
+                custom.set_visibility(False)
             prepare = ui.checkbox("누락된 10분 집계와 선택한 S-DoT 정제", value=True)
             with ui.row().classes("w-full items-center gap-2"):
                 start_button = ui.button("워크플로우 실행", icon="play_arrow").props(
@@ -127,7 +135,7 @@ def workflow_workspace(
         request = WorkflowRequest(**record["request"])
         state.set_text(f"{STATES[status]} · 실행 {record['attempt']}회")
         details = (
-            f"{profile_label(request.profile)} · 학습 {', '.join(request.training)} · "
+            f"{profile_label(request.profile, labels)} · 학습 {', '.join(request.training)} · "
             f"검증 {request.start} ~ {request.end}"
         )
         if record["prefect_runs"]:
@@ -186,7 +194,10 @@ def workflow_workspace(
                 else (),
                 start.value.strip(),
                 end.value.strip(),
-                tuple(key for key, box in choices.items() if box.value),
+                (
+                    *[key for key, box in choices.items() if box.value],
+                    *(custom.value or []),
+                ),
                 prepare.value,
                 int(rounds.value or 0),
                 operator.id,
@@ -202,8 +213,22 @@ def workflow_workspace(
         if not busy and jobs.value:
             await execute(WorkflowRecord(workflow_dir, jobs.value))
 
+    async def refresh_features() -> None:
+        nonlocal labels, last_record
+        current = await run.io_bound(custom_labels, get_drive())
+        if current == labels:
+            return
+        labels = current
+        custom.set_options(
+            labels, value=[key for key in custom.value or [] if key in labels]
+        )
+        custom.set_visibility(bool(labels))
+        last_record = None
+        draw()
+
     start_button.on_click(start_workflow)
     resume.on_click(resume_workflow)
     jobs.on_value_change(draw)
     ui.timer(1, draw)
     reload()
+    return refresh_features

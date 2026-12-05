@@ -1,13 +1,22 @@
 """Render live training progress and saved Model C comparisons."""
 
-from collections.abc import Callable
+from asyncio import Lock
+from collections.abc import Awaitable, Callable
+from pathlib import Path
 
-from nicegui import ui
+from nicegui import run, ui
 
 from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
+from ai_backend.training.run_history import HISTORY_ERRORS, list_training_failures
 from ai_backend.training.train_model_c import MODEL_LABELS, Progress
 
+TRAINING_STEPS = {
+    "data": ("데이터 검증", "rule"),
+    "fit": ("모델 4개 학습", "model_training"),
+    "score": ("검증 지표와 기준 모델 계산", "analytics"),
+    "save": ("모델·검증 결과 저장", "save"),
+}
 INVENTORY_LABELS = {
     "model_c": "모델 C",
     "persistence": "현재 재고 유지",
@@ -22,12 +31,6 @@ PERIOD_LABELS = {
 
 
 def progress_panel() -> Callable[[Progress], None]:
-    steps = {
-        "data": ("데이터 검증", "rule"),
-        "fit": ("모델 4개 학습", "model_training"),
-        "score": ("검증 지표와 기준 모델 계산", "analytics"),
-        "save": ("모델·검증 결과 저장", "save"),
-    }
     badges = {}
     active_stage = None
     with ui.element("section").classes("dashboard-card"):
@@ -35,7 +38,7 @@ def progress_panel() -> Callable[[Progress], None]:
             ui.html("<h2>작업 진행</h2>")
             state = ui.badge("대기", color="blue-grey-2", text_color="blue-grey-10")
         with ui.element("div").classes("steps"):
-            for key, (label, icon) in steps.items():
+            for key, (label, icon) in TRAINING_STEPS.items():
                 with ui.element("div").classes("step-row"):
                     with ui.element("div").classes("step-icon"):
                         ui.icon(icon, size="19px")
@@ -54,7 +57,7 @@ def progress_panel() -> Callable[[Progress], None]:
     def update(progress: Progress) -> None:
         nonlocal active_stage
         stage = progress.stage
-        if stage in steps:
+        if stage in TRAINING_STEPS:
             active_stage = stage
         state.set_text({"done": "완료", "error": "실패"}.get(stage, "실행 중"))
         counter.set_text(f"{progress.fitted} / 4")
@@ -65,12 +68,72 @@ def progress_panel() -> Callable[[Progress], None]:
                 badge.set_text("완료")
             elif key == active_stage:
                 badge.set_text("실패" if stage == "error" else "실행 중")
-            elif active_stage and index < list(steps).index(active_stage):
+            elif active_stage and index < list(TRAINING_STEPS).index(active_stage):
                 badge.set_text("완료")
             else:
                 badge.set_text("대기")
 
     return update
+
+
+def training_failure_history(directory: Path) -> Callable[[], Awaitable[None]]:
+    load_lock = Lock()
+    stage_labels = {key: label for key, (label, _) in TRAINING_STEPS.items()}
+    stage_labels["tracking"] = "MLflow 기록"
+    with ui.element("section").classes("dashboard-card col-span-full"):
+        with ui.element("div").classes("panel-heading"):
+            ui.html("<h2>학습 실패 기록</h2>")
+            refresh = ui.button("새로고침", icon="refresh").props("flat no-caps")
+        feedback = ui.label().classes("subtle").props('role="status"')
+        feedback.set_visibility(False)
+        table = (
+            ui.table(
+                columns=[
+                    {"name": key, "field": key, "label": label, "align": "left"}
+                    for key, label in (
+                        ("failed_at", "실패 시각 (KST)"),
+                        ("run_id", "모두타 실행 ID"),
+                        ("stage", "실패 단계"),
+                        ("summary", "오류 요약"),
+                    )
+                ],
+                rows=[],
+                row_key="mlflow_run_id",
+                pagination=10,
+            )
+            .classes("w-full")
+            .props('flat wrap-cells no-data-label="저장된 학습 실패가 없습니다."')
+        )
+        table.set_visibility(False)
+
+    async def reload() -> None:
+        async with load_lock:
+            refresh.disable()
+            try:
+                failures = await run.io_bound(list_training_failures, directory)
+            except HISTORY_ERRORS:
+                feedback.set_text("로컬 MLflow에서 학습 실패 기록을 읽지 못했습니다.")
+                feedback.set_visibility(True)
+                return
+            finally:
+                refresh.enable()
+            table.rows = [
+                {
+                    "mlflow_run_id": failure.mlflow_run_id,
+                    "run_id": failure.run_id,
+                    "failed_at": failure.failed_at.strftime("%Y-%m-%d %H:%M:%S")
+                    if failure.failed_at is not None
+                    else "미기록",
+                    "stage": stage_labels.get(failure.stage, "미기록"),
+                    "summary": failure.summary or "오류 요약 미기록",
+                }
+                for failure in failures
+            ]
+            table.set_visibility(True)
+            feedback.set_visibility(False)
+
+    refresh.on_click(reload)
+    return reload
 
 
 def formatted(value: float | None, unit: str = "") -> str:

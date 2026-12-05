@@ -25,6 +25,7 @@ from ai_backend.training.model_catalog import (
 from ai_backend.training.run_history import (
     Operator,
     import_run,
+    list_training_failures,
     publish_run,
     tracked_run,
     tracking_client,
@@ -385,3 +386,55 @@ def test_mlflow_marks_failed_runs_without_a_model_version(monkeypatch) -> None:
         assert saved.info.status == "FAILED"
         assert saved.data.tags["moduta.run_id"] == "run-failure"
         assert not tracking_client(tracking).list_artifacts(run.id)
+
+
+def test_training_failure_history_includes_validation_and_fit_errors(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+
+    def fail_fit(*args, **kwargs):
+        raise lgb.basic.LightGBMError("테스트 학습 오류")
+
+    with TemporaryDirectory(prefix="moduta-") as temp:
+        root = Path(temp)
+        tracking = root / "mlflow"
+        models = root / "models"
+        assert list_training_failures(tracking) == []
+        assert not tracking.exists()
+        datasets, _ = make_training_fixture(root)
+
+        with pytest.raises(ValueError, match="학습셋이 없는 월"):
+            train_model_c(
+                datasets,
+                models,
+                Selection("features-base", ("2024-01",), "2024-04", "2024-04"),
+                tracking_dir=tracking,
+                run_id="run-20240101-000000-00000001",
+            )
+        monkeypatch.setattr(lgb, "train", fail_fit)
+        with pytest.raises(lgb.basic.LightGBMError, match="테스트 학습 오류"):
+            train_model_c(
+                datasets,
+                models,
+                Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+                tracking_dir=tracking,
+                run_id="run-20240101-000000-00000002",
+            )
+
+        fit, validation = list_training_failures(tracking)
+        assert fit.run_id == "run-20240101-000000-00000002"
+        assert fit.stage == "fit"
+        assert fit.summary == "테스트 학습 오류"
+        assert validation.run_id == "run-20240101-000000-00000001"
+        assert validation.stage == "data"
+        assert "2024-04" in validation.summary
+        assert list(models.glob("run-*")) == []
+
+        client = tracking_client(tracking)
+        for failure in (fit, validation):
+            saved = client.get_run(failure.mlflow_run_id)
+            assert saved.info.status == "FAILED"
+            assert saved.data.tags["moduta.run_id"] == failure.run_id
+            assert failure.failed_at is not None
+            assert round(failure.failed_at.timestamp() * 1000) == saved.info.end_time

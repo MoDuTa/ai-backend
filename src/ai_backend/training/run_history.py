@@ -8,13 +8,13 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import mlflow
 from mlflow import MlflowClient
-from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param
+from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param, RunTag
 from mlflow.exceptions import MlflowException
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -27,6 +27,9 @@ RUN_TAG = "moduta.run_id"
 OPERATOR_TAG = "moduta.operator_id"
 OPERATOR_NAME_TAG = "moduta.operator_name"
 CONTEXT_TAG = "mlflow.data.context"
+RUN_KIND_TAG = "moduta.run_kind"
+FAILURE_STAGE_TAG = "moduta.failure_stage"
+FAILURE_SUMMARY_TAG = "moduta.failure_summary"
 HISTORY_ERRORS = (OSError, MlflowException, SQLAlchemyError)
 
 
@@ -86,6 +89,51 @@ def experiment_id(client: MlflowClient, directory: Path) -> str:
     return experiment.experiment_id
 
 
+@dataclass(frozen=True)
+class TrainingFailure:
+    run_id: str
+    mlflow_run_id: str
+    failed_at: datetime | None
+    stage: str
+    summary: str
+
+
+def list_training_failures(directory: Path) -> list[TrainingFailure]:
+    if not (directory / "tracking.db").is_file():
+        return []
+    client = tracking_client(directory)
+    experiment = client.get_experiment_by_name(EXPERIMENT)
+    if experiment is None:
+        return []
+    failures = []
+    token = None
+    kst = timezone(timedelta(hours=9))
+    while True:
+        page = client.search_runs(
+            [experiment.experiment_id],
+            filter_string=f"attributes.status = 'FAILED' AND tags.{RUN_KIND_TAG} = 'training'",
+            order_by=["attributes.end_time DESC", "attributes.start_time DESC"],
+            page_token=token,
+        )
+        for run in page:
+            ended = run.info.end_time
+            tags = run.data.tags
+            failures.append(
+                TrainingFailure(
+                    tags.get(RUN_TAG) or run.info.run_name or run.info.run_id,
+                    run.info.run_id,
+                    datetime.fromtimestamp(ended / 1000, kst)
+                    if ended is not None
+                    else None,
+                    tags.get(FAILURE_STAGE_TAG, ""),
+                    tags.get(FAILURE_SUMMARY_TAG, ""),
+                )
+            )
+        token = page.token
+        if not token:
+            return failures
+
+
 def dataset_version(
     profile: str,
     month: str,
@@ -114,12 +162,24 @@ def dataset_reference(item: DatasetInput) -> dict[str, str]:
     }
 
 
-@dataclass(frozen=True)
+@dataclass
 class TrackedRun:
     client: MlflowClient
     id: str
+    stage: str = "tracking"
 
-    def fail(self) -> None:
+    def fail(self, error: BaseException | None = None) -> None:
+        if error is not None:
+            summary = " ".join(str(error).split())[:500] or type(error).__name__
+            with suppress(*HISTORY_ERRORS):
+                self.client.log_batch(
+                    self.id,
+                    tags=[
+                        RunTag(FAILURE_STAGE_TAG, self.stage),
+                        RunTag(FAILURE_SUMMARY_TAG, summary),
+                    ],
+                    synchronous=True,
+                )
         with suppress(*HISTORY_ERRORS):
             self.client.set_terminated(self.id, status="FAILED")
 
@@ -194,7 +254,7 @@ def tracked_run(
     client = tracking_client(directory)
     tags = {
         RUN_TAG: run_id,
-        "moduta.run_kind": "evaluation" if model_run_id else "training",
+        RUN_KIND_TAG: "evaluation" if model_run_id else "training",
     }
     if model_run_id:
         tags["moduta.model_run_id"] = model_run_id
@@ -214,8 +274,8 @@ def tracked_run(
             run.id, params=[Param(key, str(value)) for key, value in params.items()]
         )
         yield run
-    except BaseException:
-        run.fail()
+    except BaseException as exc:
+        run.fail(exc)
         raise
 
 

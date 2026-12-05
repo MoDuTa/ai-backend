@@ -60,7 +60,21 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 **데이터 목록·생성** 탭에서 공유 Drive의 `bike-ai` 폴더를 지정합니다. 시작 경로는 `--drive-root`나 `MODUTA_DRIVE_ROOT`로 지정할 수도 있습니다. 화면에서 연결한 경로는 같은 브라우저에 저장합니다. 시작 시와 **목록 새로고침**을 누를 때 `raw/`와 `processed/`의 파일을 탐색합니다. **보유 데이터**에서 원본·정제 파일, 설정한 학습셋 폴더와 공유 Drive의 `training_sets/`를 확인합니다. 등록된 데이터는 설명과 수록 기간 기준을 표시하고, 새 경로는 **미등록**으로 표시합니다. 지원 형식의 파일은 실제 한 행을 미리 볼 수 있습니다.
 
-월을 고르면 그 월에 사용할 수 있는 입력과 입력별 파일명·생성되는 피처 컬럼·한국어 의미를 표시합니다. 대여소 기준판과 월별 10분 대여·반납 집계는 필수이며, 공휴일 원본과 정제된 날씨·강수형태·버스·지하철·행사·S-DoT는 해당 월 자료가 준비되면 선택할 수 있습니다. 새 데이터의 설명과 경로는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)에 추가합니다. 학습에 사용하려면 월별 입력 검사와 피처 결합을 함께 연결합니다.
+상단 **지역** 선택은 Drive의 `regions/` 하위 폴더에서 옵션을 읽습니다. **서울**은 기존 경로의 서울 자료와 공통 입력을 사용합니다. 대전 등 다른 지역은 선택한 `regions/<지역>/`의 자료와 해당 지역에 공유된 학습셋을 표시합니다. 전국 API의 `page_*.json.gz`도 실제 행을 미리 볼 수 있습니다. 월별 학습셋 생성, 학습, 성능 검증과 워크플로우는 서울에서 실행합니다.
+
+월을 고르면 그 월에 사용할 수 있는 입력과 입력별 파일명·생성되는 피처 컬럼·한국어 의미를 표시합니다. 대여소 기준판과 월별 10분 대여·반납 집계는 필수이며, 공휴일 원본과 정제된 날씨·강수형태·버스·지하철·행사·S-DoT는 해당 월 자료가 준비되면 선택할 수 있습니다. 기본 데이터의 설명과 경로는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)에 관리합니다.
+
+#### 미등록 파일에서 사용자 피처 만들기
+
+1. 상단에서 지역을 고른 뒤 **보유 데이터**에서 미등록 자료를 선택하고 **사용자 피처 만들기**를 엽니다. UTF-8 CSV·CSV.GZ 또는 Parquet에서 같은 형식의 파일을 고릅니다.
+2. 대여소 번호, 기상 격자 또는 전체 대여소 공통 중 연결 기준을 고릅니다. 실제 공개·이용 가능 시각 열, 수치 열과 값의 최대 유지 시간을 지정하고 저장합니다.
+3. 월을 고르면 **사용 가능 입력**에서 피처 묶음을 선택할 수 있습니다. **워크플로우 → 추가 피처**에서도 선택할 수 있습니다.
+
+공유 Drive의 `regions/<지역>/config/custom_features/`에 묶음별 JSON을 저장합니다. **등록한 사용자 피처**에서 해당 지역의 묶음을 조회할 수 있습니다. 정의에는 Drive 기준 상대 경로를 기록합니다. 서울 학습셋에는 예측 시각까지 공개된 최신 값이 유지 시간 안에 있으면 붙이고, 값이 없으면 `NULL`입니다. 같은 키·시각의 행이 중복되면 학습셋 생성 중 오류를 표시합니다. 월별 manifest에는 사용한 피처 정의, 출력 열, 정의와 원본의 체크섬을 함께 기록합니다. 다른 PC에서는 같은 Drive를 연결하고 목록을 새로고침하면 됩니다.
+
+전국 API의 `page_*.json.gz`는 지역에 맞는 열과 결합 키를 갖춘 표로 정제한 뒤 등록합니다. CLI에서는 생성·워크플로우 명령의 `--features`에 JSON 파일명 확장자를 뺀 `custom_...` ID를 지정할 수 있습니다.
+
+#### 월별 학습셋 생성
 
 **월별 데이터셋 생성**을 누르면 입력 확인, 피처 생성, 정답 생성, 품질 검사, 파일 저장 단계가 표시됩니다. 중복 또는 유효하지 않은 대여소·10분 시각 키가 있거나 입력과 연결할 수 있는 유효한 정답이 하나도 없으면 생성을 중단합니다. 성공한 결과는 `data/training_sets/features-<조합>/YYYY-MM/` 아래에 네 파일로 저장합니다.
 
@@ -164,6 +178,17 @@ CLI에서 누락 정제를 실행하려면 `--prepare-missing`을 추가합니�
 
 과거 데이터는 시간순으로 나눠 모델 선택용 검증 기간과 최종 테스트 기간을 분리합니다. 실시간 평가에서는 예측을 먼저 저장하고 나중에 실측을 연결합니다. 정각 관측으로 확인할 수 있는 것은 해당 시점의 재고입니다. 30분 재고와 두 정각 사이에 발생한 고갈·포화는 더 촘촘한 실측이 있는 기간에서 평가합니다. 5단계 기준을 정한 뒤에는 Macro-F1과 매우 부족·매우 포화 각각의 정밀도·재현율을 기록합니다. 마일리지 지급 효과는 운영 중 제안·참여·재고 변화와 비교 대상을 확보한 뒤 평가합니다.
 
+### 전국 자전거 원본의 지역별 이동
+
+공유 Drive의 `bike-ai` 경로를 `$drive`에 지정합니다. 첫 명령은 이동할 파일 수와 경로, 수집 목록 변경 행 수를 보여줍니다. 두 번째 명령은 대전 원본을 `regions/daejeon/raw/bike/` 아래로 옮기고 `metadata/collection_manifest.csv`를 갱신합니다.
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.migrate_regions --drive-root "$drive" --region daejeon
+uv run --locked python -m ai_backend.preprocessing.migrate_regions --drive-root "$drive" --region daejeon --apply
+```
+
+전국 API에 저장된 지역을 한꺼번에 처리하려면 `--region daejeon`을 `--all`로 바꿉니다. 이 범위에는 `raw/bike/nationwide/`의 지자체별 일별 이용량과 대여소 스냅샷이 들어갑니다. 이동이 중단되면 같은 `--apply` 명령으로 이어갑니다. 이동 기록과 수집 목록의 백업은 Drive의 `metadata/`에 저장됩니다.
+
 ### 데이터 정제 스크립트
 
 아래 입출력 경로는 공유 Google Drive의 `bike-ai/`를 기준으로 합니다. 각 스크립트는 프로젝트 루트에서 `uv run python -m ai_backend.preprocessing.<모듈명> --help`로 실행 옵션을 확인할 수 있습니다. 로컬 처리에는 Git에서 제외되는 `data/`를 사용할 수 있습니다.
@@ -172,6 +197,7 @@ CLI에서 누락 정제를 실행하려면 `--prepare-missing`을 추가합니�
 | --- | --- | --- |
 | `rental_10min` | `raw/bike/seoul/rental_history/`의 ZIP·CSV에서 대여와 반납을 발생 대여소·시각별로 집계합니다. `--january`로 전년 12월 대여분의 1월 반납을 반영할 수 있습니다. | `processed/bike/seoul/rental_10min/YYYY-MM.parquet` |
 | `inventory_hourly` | `raw/bike/seoul/inventory_hourly/`의 ZIP·CSV에서 정각 실측 재고를 읽습니다. | `processed/bike/seoul/inventory/YYYY-MM.parquet` |
+| `inventory_recent` | `raw/bike/seoul/inventory_recent/`의 날짜·정각별 서울시 API 응답(`.json.gz`)을 합칩니다. | `processed/bike/seoul/inventory_recent/station_inventory_recent.parquet` |
 | `station_transit_map` | 대여소 좌표와 `raw/transit/seoul/`의 버스 정류장·지하철역 위치 기준판을 반경으로 연결합니다. | `processed/bike/seoul/features/station_transit_map/YYYY.parquet` |
 | `transit_ridership_hourly` | `raw/transit/seoul/`에서 정류장·역별 시간 승하차를 정리합니다. 거리 매핑을 지정하면 대여소 주변 승하차도 합산합니다. | `processed/bike/seoul/features/transit_hourly/YYYY.parquet`, `station_transit_hourly/YYYY.parquet` |
 | `station_event_map` | `raw/event/seoul/history/`의 문화행사 CSV와 대여소 좌표에서 행사 일정과 거리 매핑을 만듭니다. | `processed/bike/seoul/features/station_events/YYYY/`의 `event_schedule.parquet`, `station_event_venues.parquet` |
@@ -217,6 +243,16 @@ uv run python -m ai_backend.preprocessing.inventory_hourly "$drive/raw/bike/seou
 ```
 
 출력은 `station_no`, `observed_at_kst`, `stock_count`를 담습니다. 같은 대여소·시각의 값이 같으면 한 행으로 합치고, 값이 충돌하는 키는 로그에 표시하고 제외합니다. 관측된 0대는 그대로 보존합니다. 기존 월 파일을 교체할 때는 `--overwrite`를 사용합니다.
+
+#### 최근 7일 재고 API 응답 정제
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.inventory_recent `
+  "$drive/raw/bike/seoul/inventory_recent" `
+  --output-dir "$drive/processed/bike/seoul/inventory_recent"
+```
+
+정각별 API 응답 페이지를 직접 읽어 `station_no`, `observed_at_kst`, `stock_count`를 하나의 Parquet으로 저장합니다. 대여소 번호는 API 응답의 대여소명 앞에서 가져옵니다. 동일한 관측의 중복은 한 행으로 합치고, 값이 충돌하면 저장을 중단합니다. 입력을 갱신해 기존 결과를 교체하려면 `--overwrite`를 사용합니다. `observed_at_kst`는 재고 관측 시각입니다. 과거 학습 피처로 사용할 때는 예측 시각에 해당 재고를 확인할 수 있었는지 확인합니다.
 
 ### 10분 이용량과 학습 정답
 

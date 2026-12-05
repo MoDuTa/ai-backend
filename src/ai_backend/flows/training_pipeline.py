@@ -164,12 +164,16 @@ def prepare_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> 
         ):
             build_foot_traffic(drive, month, sdot.parent.parent)
             created.append("S-DoT")
-        inputs = find_month_inputs(drive, month)
+        inputs = find_month_inputs(drive, month, custom_keys=request.features)
         missing = {*REQUIRED_LABELS, *request.features} - inputs.files.keys()
         if missing:
-            labels = {**REQUIRED_LABELS, **FEATURE_LABELS}
+            labels = (
+                REQUIRED_LABELS
+                | FEATURE_LABELS
+                | {key: recipe.label for key, recipe in inputs.custom.items()}
+            )
             raise ValueError(
-                f"{month}에 사용할 입력을 확인하세요. {', '.join(labels[key] for key in sorted(missing))}"
+                f"{month}에 사용할 입력을 확인하세요. {', '.join(labels.get(key, key) for key in sorted(missing))}"
             )
         return not created, "정제 완료 · " + ", ".join(
             created
@@ -184,7 +188,7 @@ def month_folder(request: WorkflowRequest, month: str) -> Path:
 
 def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> None:
     drive = Path(request.drive)
-    inputs = find_month_inputs(drive, month)
+    inputs = find_month_inputs(drive, month, custom_keys=request.features)
     keys = (*REQUIRED_LABELS, *request.features)
     if any(key not in inputs.files for key in keys):
         raise ValueError(f"{month} 학습셋의 입력을 현재 Drive에서 확인할 수 없습니다.")
@@ -422,7 +426,10 @@ def main() -> None:
     parser.add_argument("--validation-start")
     parser.add_argument("--validation-end")
     parser.add_argument(
-        "--features", nargs="*", choices=tuple(FEATURE_LABELS), default=[]
+        "--features",
+        nargs="*",
+        default=[],
+        help="기본 피처 이름 또는 등록된 custom_ ID",
     )
     parser.add_argument("--prepare-missing", action="store_true")
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)

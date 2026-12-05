@@ -5,16 +5,26 @@ import csv
 import gzip
 import io
 import json
+import os
 import re
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
 import pyarrow.parquet as pq
 from openpyxl import load_workbook
 
+from ai_backend.features.custom_features import CUSTOM_KEY, custom_labels
+from ai_backend.features.regions import (
+    NATIONWIDE,
+    NON_DATA_DIRS,
+    SEOUL,
+    catalog_roots,
+    is_regional_source,
+    region_root,
+)
 from ai_backend.features.registry import (
     FEATURE_LABELS,
     SOURCES,
@@ -154,41 +164,66 @@ def _source_entry(root: Path, source: Source) -> CatalogEntry:
     )
 
 
-def discovered_entries(root: Path, known: set[Path]) -> list[CatalogEntry]:
-    entries = []
-    for kind, name in (("원본", "raw"), ("정제", "processed")):
-        base = root / name
-        groups = defaultdict(list)
+def discovered_entries(
+    root: Path, known: set[Path], region: str = SEOUL
+) -> list[CatalogEntry]:
+    groups = defaultdict(list)
+    area = region_root(root, region)
+    root_path = root.resolve()
+    for base_kind, base in catalog_roots(root, region):
         if not base.is_dir():
             continue
-        for path in base.rglob("*"):
-            if (
-                path in known
-                or path.suffix.lower() not in SUPPORTED_SUFFIXES
-                or path.name in {"manifest.json", "quality.json"}
-                or any(part.startswith(".") for part in path.relative_to(base).parts)
-                or path.is_symlink()
-                or not path.is_file()
-            ):
+        boundary = area.resolve() if base == area else root_path
+        if not base.resolve().is_relative_to(boundary):
+            continue
+        for directory, subdirectories, names in os.walk(base):
+            folder = Path(directory)
+            if not folder.resolve().is_relative_to(boundary):
+                subdirectories.clear()
                 continue
-            folder = path.parent
-            if re.fullmatch(r"20\d{2}", folder.name) or MONTH_PATTERN.fullmatch(
-                folder.name
-            ):
-                folder = folder.parent
-            groups[folder.relative_to(root).as_posix()].append(path)
-        entries.extend(
-            CatalogEntry(
-                folder,
-                kind,
-                "경로와 파일을 확인했습니다. 데이터 설명과 학습 피처는 카탈로그에 등록합니다.",
-                "수록 기간 미확인",
-                tuple(sorted(paths)),
-                registered=False,
+            subdirectories[:] = [
+                name
+                for name in subdirectories
+                if not name.startswith(".")
+                and not (folder == area and name in NON_DATA_DIRS)
+                and not (base == root / "raw" and folder / name == root / NATIONWIDE)
+            ]
+            parts = folder.relative_to(root).parts
+            kind = (
+                "정제" if parts[:3] == ("regions", region, "processed") else base_kind
             )
-            for folder, paths in sorted(groups.items())
+            group = folder
+            if re.fullmatch(r"0[1-9]|1[0-2]", group.name) and re.fullmatch(
+                r"20\d{2}", group.parent.name
+            ):
+                group = group.parent.parent
+            elif re.fullmatch(r"20\d{2}", group.name) or MONTH_PATTERN.fullmatch(
+                group.name
+            ):
+                group = group.parent
+            for name in names:
+                path = folder / name
+                if (
+                    path in known
+                    or path.suffix.lower() not in SUPPORTED_SUFFIXES
+                    or name.startswith(".")
+                    or name in {"manifest.json", "quality.json"}
+                    or path.is_symlink()
+                    or not is_regional_source(PurePosixPath(*parts, name), region)
+                ):
+                    continue
+                groups[(group.relative_to(root).as_posix(), kind)].append(path)
+    return [
+        CatalogEntry(
+            folder,
+            kind,
+            "표 형태의 원본·정제 파일에서 사용자 피처를 만들 수 있습니다.",
+            "수록 기간 미확인",
+            tuple(sorted(paths)),
+            registered=False,
         )
-    return entries
+        for (folder, kind), paths in sorted(groups.items())
+    ]
 
 
 def output_months(output_dir: Path) -> dict[str, tuple[Path, Path]]:
@@ -206,17 +241,22 @@ def output_months(output_dir: Path) -> dict[str, tuple[Path, Path]]:
 
 
 def feature_profile(features: tuple[str, ...]) -> str:
-    return "features-" + (
-        "-".join(key for key in FEATURE_LABELS if key in features) or "base"
-    )
+    base = [key for key in FEATURE_LABELS if key in features]
+    custom = sorted({key for key in features if CUSTOM_KEY.fullmatch(key)})
+    return "features-" + ("-".join((*base, *custom)) or "base")
 
 
-def profile_label(profile: str) -> str:
+def profile_label(profile: str, labels: dict[str, str] | None = None) -> str:
     if profile == "legacy":
         return "기존 기본 학습셋"
     keys = profile.removeprefix("features-").split("-")
+    names = FEATURE_LABELS | (labels or {})
     return (
-        " + ".join(FEATURE_LABELS[key] for key in keys if key in FEATURE_LABELS)
+        " + ".join(
+            names.get(key, f"사용자 피처 {key[-8:]}")
+            for key in keys
+            if key in names or CUSTOM_KEY.fullmatch(key)
+        )
         or "기본 피처"
     )
 
@@ -231,29 +271,44 @@ def output_profiles(output_dir: Path) -> dict[str, dict[str, tuple[Path, Path]]]
     return profiles
 
 
-def list_datasets(drive_root: Path | None, output_dir: Path) -> list[CatalogEntry]:
+def list_datasets(
+    drive_root: Path | None,
+    output_dir: Path,
+    *,
+    region: str = SEOUL,
+) -> list[CatalogEntry]:
     entries = []
     if drive_root is not None:
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
-        entries.extend(_source_entry(drive_root, source) for source in SOURCES.values())
+        if region == SEOUL:
+            entries.extend(
+                _source_entry(drive_root, source) for source in SOURCES.values()
+            )
         entries.extend(
             discovered_entries(
-                drive_root, {path for entry in entries for path in entry.files}
+                drive_root,
+                {path for entry in entries for path in entry.files},
+                region,
             )
         )
-    entries.extend(training_entries(output_dir))
+    labels = custom_labels(drive_root, region=region)
+    if region == SEOUL:
+        entries.extend(training_entries(output_dir, labels=labels))
     if drive_root is not None:
-        shared = drive_root / "training_sets"
-        if shared.resolve() != output_dir.resolve():
-            entries.extend(training_entries(shared, shared=True))
+        parent = drive_root if region == SEOUL else region_root(drive_root, region)
+        shared = parent / "training_sets"
+        if region != SEOUL or shared.resolve() != output_dir.resolve():
+            entries.extend(training_entries(shared, shared=True, labels=labels))
     return entries
 
 
-def training_entries(output_dir: Path, *, shared: bool = False) -> list[CatalogEntry]:
+def training_entries(
+    output_dir: Path, *, shared: bool = False, labels: dict[str, str] | None = None
+) -> list[CatalogEntry]:
     entries = []
     for profile, months in output_profiles(output_dir).items():
-        title = profile_label(profile)
+        title = profile_label(profile, labels)
         for month, (features, targets) in months.items():
             first, last = file_period(Path(f"{month}.parquet"))
             suffix = f" · {title}" if profile != "legacy" else ""
@@ -332,6 +387,28 @@ def _csv_preview(read_bytes, *, inventory: bool = False) -> dict:
     return dict(zip(headers, values))
 
 
+def json_preview(path: Path) -> dict:
+    opener = gzip.open if path.suffix.lower() == ".gz" else Path.open
+    limit = 8 * 1024 * 1024
+    with opener(path, "rb") as stream:
+        sample = stream.read(limit + 1)
+    if len(sample) > limit:
+        raise ValueError("8 MiB 이하의 JSON만 미리 볼 수 있습니다.")
+    content = json.loads(sample.decode("utf-8-sig"))
+    if isinstance(content, dict):
+        response = content.get("response", content)
+        if isinstance(response, dict):
+            body = response.get("body", response)
+            if isinstance(body, dict):
+                content = body.get(
+                    "items", body.get("records", body.get("item", content))
+                )
+                if isinstance(content, dict) and "item" in content:
+                    content = content["item"]
+    row = next(iter(content), {}) if isinstance(content, list) else content
+    return row if isinstance(row, dict) else {"value": row}
+
+
 def preview_row(path: Path) -> tuple[str, dict]:
     """읽어 온 데이터 파일 안의 한 행과 실제 출처를 반환합니다."""
     source = path.name
@@ -339,6 +416,8 @@ def preview_row(path: Path) -> tuple[str, dict]:
         case ".parquet":
             batch = next(pq.ParquetFile(path).iter_batches(batch_size=1), None)
             row = {} if batch is None else batch.to_pylist()[0]
+        case ".gz" if path.name.lower().endswith(".json.gz"):
+            row = json_preview(path)
         case ".csv" | ".gz":
             opener = gzip.open if path.suffix.lower() == ".gz" else Path.open
             with opener(path, "rb") as stream:
@@ -365,12 +444,7 @@ def preview_row(path: Path) -> tuple[str, dict]:
             if "holiday" in path.parts:
                 row = next(iter(holiday_items(path)), {})
             else:
-                if path.stat().st_size > 8 * 1024 * 1024:
-                    raise ValueError("8 MiB 이하의 JSON만 미리 볼 수 있습니다.")
-                content = json.loads(path.read_text(encoding="utf-8-sig"))
-                row = next(iter(content), {}) if isinstance(content, list) else content
-                if not isinstance(row, dict):
-                    row = {"value": row}
+                row = json_preview(path)
         case ".xlsx":
             workbook = load_workbook(path, read_only=True, data_only=True)
             try:

@@ -12,10 +12,12 @@ import duckdb
 from lightgbm.basic import LightGBMError
 from nicegui import run, ui
 
+from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import output_profiles, profile_label
+from ai_backend.features.regions import REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.training.model_c_data import validate_target_basis, validation_months
-from ai_backend.training.run_history import HISTORY_ERRORS, Operator
+from ai_backend.training.run_history import HISTORY_ERRORS, Operator, local_tracking_dir
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
     Progress,
@@ -23,7 +25,7 @@ from ai_backend.training.train_model_c import (
     train_model_c,
 )
 from ai_backend.ui.data_workspace import dataset_workspace
-from ai_backend.ui.model_c_results import progress_panel
+from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
 from ai_backend.ui.workflow_workspace import workflow_workspace
 
@@ -266,10 +268,18 @@ def dashboard(
     selection: Selection | None = None
     busy = False
     operator = Operator.configured()
+    tracking_dir = local_tracking_dir()
 
-    def set_source(root: Path | None) -> None:
+    def set_source(root: Path | None, region: str) -> None:
         nonlocal source_root
         source_root = root
+        if region != SEOUL and tabs.value != "catalog":
+            tabs.set_value("catalog")
+        for tab in (training_tab, validation_tab, workflow_tab):
+            if region == SEOUL:
+                tab.props(remove="disable")
+            else:
+                tab.props("disable")
 
     def set_selection(value: Selection | None) -> None:
         nonlocal selection
@@ -283,6 +293,15 @@ def dashboard(
             ui.html(f"<h1>{TITLE}</h1>")
         with ui.element("div").classes("dashboard-actions"):
             ui.label("모델 C").classes("subtle")
+            region_field = (
+                ui.select(
+                    {SEOUL: REGION_LABELS[SEOUL]},
+                    value=SEOUL,
+                    label="지역",
+                )
+                .props("outlined dense options-dense")
+                .classes("w-40")
+            )
     with (
         ui.tabs()
         .props("align=left no-caps")
@@ -301,9 +320,10 @@ def dashboard(
             return
         if profile not in profiles:
             profile = next(iter(profiles))
+        labels = custom_labels(source_root)
         dataset_panel(
             profiles[profile],
-            profiles={key: profile_label(key) for key in profiles},
+            profiles={key: profile_label(key, labels) for key in profiles},
             active_profile=profile,
             on_profile_change=training_datasets.refresh,
             on_selection=set_selection,
@@ -326,6 +346,7 @@ def dashboard(
                 selection,
                 progress=queue.put,
                 operator=operator,
+                tracking_dir=tracking_dir,
                 share_drive=source_root,
             )
         )
@@ -354,6 +375,8 @@ def dashboard(
         finally:
             busy = False
             run_button.set_enabled(selection is not None)
+            if tabs.value == "training":
+                await refresh_training_failures()
 
     with (
         ui.tab_panels(tabs, value=catalog_tab)
@@ -361,7 +384,9 @@ def dashboard(
         .classes("w-full dashboard-panels")
     ):
         with ui.tab_panel(catalog_tab):
-            dataset_workspace(drive, output_dir, training_datasets.refresh, set_source)
+            dataset_workspace(
+                drive, output_dir, region_field, training_datasets.refresh, set_source
+            )
         with ui.tab_panel(training_tab):
             with ui.row().classes(
                 "w-full max-w-[1580px] mx-auto px-8 pt-4 justify-end items-center gap-3"
@@ -374,12 +399,13 @@ def dashboard(
             with ui.element("main").classes("dashboard-grid training-layout"):
                 training_datasets()
                 show_progress = progress_panel()
+                refresh_training_failures = training_failure_history(tracking_dir)
         with ui.tab_panel(validation_tab):
             refresh_validation = validation_workspace(
                 models_dir, output_dir, lambda: source_root, operator
             )
         with ui.tab_panel(workflow_tab):
-            workflow_workspace(
+            refresh_workflow_features = workflow_workspace(
                 workflow_dir,
                 output_dir,
                 models_dir,
@@ -389,8 +415,12 @@ def dashboard(
             )
 
     async def tab_changed(event) -> None:
-        if event.value == "validation":
+        if event.value == "training":
+            await refresh_training_failures()
+        elif event.value == "validation":
             await refresh_validation()
+        elif event.value == "workflow":
+            await refresh_workflow_features()
 
     tabs.on_value_change(tab_changed)
 
