@@ -111,7 +111,7 @@ uv run --locked python -m ai_backend.ui.dashboard
 uv run --locked --env-file .env python -m ai_backend.ui.dashboard
 ```
 
-- **로컬 MLflow**는 `data/mlflow/tracking.db`와 같은 폴더 아래의 아티팩트 폴더를 사용합니다. 위치는 `MODUTA_MLFLOW_DIR`로 지정할 수 있습니다. 학습과 재검증마다 실행자, 시작·종료 시각, 모델 설정, 검증 지표를 저장합니다. 월별 입력의 피처·정답 Parquet 내용을 SHA-256으로 식별해 MLflow의 데이터셋 입력과 manifest에 남깁니다.
+- **로컬 MLflow**는 `data/mlflow/tracking.db`와 같은 폴더 아래의 아티팩트 폴더를 사용합니다. 위치는 `MODUTA_MLFLOW_DIR`로 지정할 수 있습니다. 학습과 재검증마다 실행자, 시작·종료 시각, 모델 설정, 검증 지표를 저장합니다. 월별 입력의 피처·정답 Parquet 내용을 SHA-256으로 식별해 MLflow의 데이터셋 입력과 manifest에 남깁니다. 검증 월에는 전체 피처와 정답을 로컬 임시 폴더로 복사해 체크섬과 지표 계산에 같은 파일을 사용합니다. 복사 중 원본 변경이 감지되면 다시 실행해야 합니다. 임시 사본은 실행 종료 시 정리됩니다.
 - **모델 버전**은 모델 C 파일 4개를 묶는 모두타 `run_id`입니다. 로컬 `data/models/model_c/run-*/`의 기존 레이아웃에 `run.json`을 추가합니다. 공유 Drive가 연결돼 있으면 `bike-ai/models/lightgbm/run-*/`에 MLflow 내보내기 형식의 `run.json`과 `artifacts/`를 게시합니다.
 - **재검증 이력**은 원래 모델 버전에 연결된 새 실행으로 기록합니다. 공유 Drive의 `bike-ai/models/evaluations/<모델 실행 ID>/eval-*/`에서 읽어 다시 접속한 웹에서도 비교할 수 있습니다.
 

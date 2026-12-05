@@ -27,6 +27,7 @@ from ai_backend.training.model_c_data import (
     load_encoding,
     month_end,
     read_target_basis,
+    snapshot_validation_sources,
     stage_month,
     validate_target_basis,
     validation_months,
@@ -182,14 +183,18 @@ def train_model_c(
         target_basis = validate_target_basis(sources, months)
         valid_start = date.fromisoformat(f"{validation[0]}-01")
         valid_end = month_end(validation[-1])
-        columns = feature_columns([sources[month][0] for month in months])
         tracking.client.log_param(
             tracking.id, "validation_months", ",".join(validation), synchronous=True
         )
-        models_dir.mkdir(parents=True, exist_ok=True)
         scratch = Path(
             temporary.enter_context(TemporaryDirectory(prefix="moduta-fit-"))
         )
+        validation_sources = snapshot_validation_sources(sources, validation, scratch)
+        columns = feature_columns(
+            [sources[month][0] for month in training]
+            + [validation_sources[month][0] for month in validation]
+        )
+        models_dir.mkdir(parents=True, exist_ok=True)
         publishing = temporary.enter_context(
             TemporaryDirectory(prefix=".fit-", dir=models_dir)
         )
@@ -208,11 +213,17 @@ def train_model_c(
                     Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")
                 )
                 staged[month] = scratch / f"{month}.parquet"
-                source = sources[month]
+                snapshot = validation_sources.get(month)
+                source = snapshot if snapshot is not None else sources[month]
                 versions = file_versions(source)
                 purpose = "training" if month in training else "validation"
                 version = dataset_version(
-                    selection.profile, month, source, dataset_dir, purpose
+                    selection.profile,
+                    month,
+                    sources[month],
+                    dataset_dir,
+                    purpose,
+                    content_paths=snapshot,
                 )
                 if expected_datasets is not None and (
                     expected_datasets.get(month) != dataset_reference(version)["sha256"]
@@ -289,7 +300,7 @@ def train_model_c(
             tracking.stage = "score"
             metrics = evaluate_months(
                 db,
-                sources,
+                {month: validation_sources[month][0] for month in validation},
                 staged,
                 validation,
                 lightgbm_scoring(fields, joins, len(columns), models, threads),

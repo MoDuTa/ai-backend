@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
@@ -245,6 +246,75 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert saved["inventory_comparison"] == comparison
         with pytest.raises(ValueError, match="앞서야"):
             evaluate_saved_model(runs[0], shared, "2024-01", "2024-01")
+
+
+def test_inventory_uses_recorded_snapshot_after_feature_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, inventory = make_training_fixture(tmp_path)
+    month = datasets / "features-base" / "2024-02"
+    features, targets = (
+        month / name for name in ("features.parquet", "targets.parquet")
+    )
+    original = features.read_bytes()
+    altered = tmp_path / "altered.parquet"
+    trimmed_targets = tmp_path / "trimmed_targets.parquet"
+    # 재고 실측이 있는 행의 대여·반납 정답을 빼서 전체 피처로 평가하는지도 검증합니다.
+    condition = (
+        "NOT (station_no = '1' AND prediction_at_kst = TIMESTAMP '2024-02-01 07:00')"
+    )
+    with duckdb.connect() as db:
+        db.sql(
+            f"SELECT * FROM read_parquet(?) WHERE {condition}", params=[str(features)]
+        ).write_parquet(str(altered))
+        db.sql(
+            f"SELECT * FROM read_parquet(?) WHERE {condition}", params=[str(targets)]
+        ).write_parquet(str(trimmed_targets))
+    trimmed_targets.replace(targets)
+    expected = dataset_checksum((features, targets))
+
+    def replace_features() -> None:
+        replacement = month / "replacement.parquet"
+        shutil.copyfile(altered, replacement)
+        replacement.replace(features)
+
+    def assert_snapshot(manifest_path: Path, report: dict) -> None:
+        assert features.read_bytes() == altered.read_bytes()
+        assert dataset_checksum((features, targets)) != expected
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        [validation] = [
+            item for item in manifest["datasets"] if item["context"] == "validation"
+        ]
+        assert validation["sha256"] == expected
+        assert report["overall"]["inventory_60"]["samples"] == 1
+
+    models, tracking = tmp_path / "models", tmp_path / "tracking"
+    result = train_model_c(
+        datasets,
+        models,
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        inventory_dir=inventory,
+        rounds=1,
+        progress=lambda event: replace_features() if event.stage == "score" else None,
+        tracking_dir=tracking,
+    )
+    assert_snapshot(result / "manifest.json", load_reports(models)[result.name])
+
+    features.write_bytes(original)
+    runs, _ = list_model_runs(models, None)
+    rescored = evaluate_saved_model(
+        runs[0],
+        datasets,
+        "2024-02",
+        "2024-02",
+        inventory_dir=inventory,
+        progress=lambda message: replace_features() if "검증 지표" in message else None,
+        record_to=models,
+        tracking_dir=tracking,
+    )
+    evaluation = models / "evaluations" / result.name / rescored["evaluation_id"]
+    assert_snapshot(evaluation / "manifest.json", rescored)
 
 
 @pytest.mark.parametrize("algorithm", ["catboost", "xgboost"])

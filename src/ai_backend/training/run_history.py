@@ -140,8 +140,11 @@ def dataset_version(
     paths: tuple[Path, Path],
     root: Path,
     purpose: str,
+    *,
+    content_paths: tuple[Path, Path] | None = None,
 ) -> DatasetInput:
-    identifier = dataset_checksum(paths)
+    # 로컬 스냅샷으로 평가해도 MLflow의 원본 위치는 팀원이 찾을 수 있는 경로를 기록합니다.
+    identifier = dataset_checksum(content_paths if content_paths is not None else paths)
     return DatasetInput(
         Dataset(
             name=f"{profile}/{month}",

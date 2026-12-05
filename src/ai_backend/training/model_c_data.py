@@ -4,11 +4,13 @@ import json
 from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path
+from shutil import copyfile
 
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
@@ -118,6 +120,27 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
             ) or name.startswith("target_"):
                 raise ValueError(f"학습에 사용할 수 없는 피처입니다. {name}")
     return columns
+
+
+def snapshot_validation_sources(
+    sources: dict[str, tuple[Path, Path]], months: tuple[str, ...], scratch: Path
+) -> dict[str, tuple[Path, Path]]:
+    """검증 지표 계산과 버전 기록에 공통으로 쓸 월별 입력을 로컬에 보관합니다."""
+    snapshots = {}
+    for month in months:
+        source = sources[month]
+        versions = file_versions(source)
+        folder = scratch / month
+        folder.mkdir()
+        features, targets = (folder / path.name for path in source)
+        copyfile(source[0], features)
+        copyfile(source[1], targets)
+        if file_versions(source) != versions:
+            raise ValueError(
+                f"검증 입력 복사 중 {month} 학습셋이 변경됐습니다. 다시 실행하세요."
+            )
+        snapshots[month] = (features, targets)
+    return snapshots
 
 
 def stage_month(

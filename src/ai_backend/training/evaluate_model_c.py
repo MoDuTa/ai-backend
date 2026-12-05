@@ -15,7 +15,6 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 
-from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.training.model_c_data import (
     encoded_sql,
@@ -24,6 +23,7 @@ from ai_backend.training.model_c_data import (
     install_encoding,
     month_end,
     read_target_basis,
+    snapshot_validation_sources,
     stage_month,
     validation_months,
 )
@@ -226,10 +226,6 @@ def evaluate_saved_model(
         for month in months
     }
     target_basis = next(iter(target_bases)) if len(target_bases) == 1 else None
-    if set(feature_columns([sources[month][0] for month in months])) != set(
-        run.columns
-    ):
-        raise ValueError("선택한 학습셋의 피처 컬럼이 저장된 모델과 다릅니다.")
     threads = min(2, os.cpu_count() or 1)
     started = datetime.now(timezone(timedelta(hours=9)))
     evaluation_id = f"eval-{started:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
@@ -264,6 +260,11 @@ def evaluate_saved_model(
             },
         ) as db,
     ):
+        validation_sources = snapshot_validation_sources(sources, months, Path(temp))
+        if set(
+            feature_columns([validation_sources[month][0] for month in months])
+        ) != set(run.columns):
+            raise ValueError("선택한 학습셋의 피처 컬럼이 저장된 모델과 다릅니다.")
         if run.algorithm == "lightgbm":
             scoring = restore_lightgbm(db, run, threads)
         elif run.algorithm == "catboost":
@@ -277,25 +278,25 @@ def evaluate_saved_model(
                 progress(f"{month} 피처·정답 결합 중")
             path = Path(temp) / f"{month}.parquet"
             staged[month] = path
-            source = sources[month]
+            source = validation_sources[month]
             if tracking is not None:
-                versions = file_versions(source)
                 inputs.append(
                     dataset_version(
-                        run.profile, month, source, dataset_dir, "validation"
+                        run.profile,
+                        month,
+                        sources[month],
+                        dataset_dir,
+                        "validation",
+                        content_paths=source,
                     )
                 )
             counts = stage_month(db, source, path, month, cutoff, run.columns)
-            if tracking is not None and file_versions(source) != versions:
-                raise ValueError(
-                    f"재검증 준비 중 {month} 입력 파일이 변경됐습니다. 다시 실행하세요."
-                )
             observed += sum(counts.values())
         if not observed:
             raise ValueError("선택한 기간에 사용할 수 있는 검증 정답이 없습니다.")
         scores = evaluate_months(
             db,
-            sources,
+            {month: validation_sources[month][0] for month in months},
             staged,
             months,
             scoring,

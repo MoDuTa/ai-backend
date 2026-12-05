@@ -208,7 +208,7 @@ def score_inventory(
 
 def evaluate_months(
     db: duckdb.DuckDBPyConnection,
-    sources: dict[str, tuple[Path, Path]],
+    inventory_features: dict[str, Path],
     staged: dict[str, Path],
     months: tuple[str, ...],
     features: ScoringFeatures,
@@ -246,7 +246,7 @@ def evaluate_months(
             score_inventory(
                 db,
                 inventory_dir,
-                sources[month][0],
+                inventory_features[month],
                 month,
                 cutoff,
                 features,
