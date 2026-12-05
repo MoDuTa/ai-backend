@@ -1,0 +1,175 @@
+"""Keep the dashboard's workflow request and stage history in an atomic local record."""
+
+import json
+import os
+import re
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import sleep
+from uuid import uuid4
+
+from ai_backend.features.custom_features import load_custom_features
+from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
+from ai_backend.features.registry import FEATURE_LABELS
+from ai_backend.training.model_c_data import month_end, validation_months
+from ai_backend.training.run_history import Operator
+
+DEFAULT_WORKFLOWS_DIR = Path("data/workflows")
+JOB_ID = re.compile(r"workflow-\d{8}-\d{6}-[a-f0-9]{8}")
+LABELS = {
+    "prepare": "정제",
+    "dataset": "학습셋 생성",
+    "quality": "품질 확인",
+    "train": "모델 학습",
+    "validate": "저장 결과 검증·공유",
+}
+
+
+def now() -> datetime:
+    return datetime.now(timezone(timedelta(hours=9)))
+
+
+@dataclass(frozen=True)
+class WorkflowRequest:
+    drive: str
+    datasets: str
+    models: str
+    tracking: str
+    training: tuple[str, ...]
+    start: str
+    end: str
+    features: tuple[str, ...]
+    prepare_missing: bool
+    rounds: int
+    operator_id: str = ""
+    operator_name: str = ""
+
+    @property
+    def profile(self) -> str:
+        return feature_profile(self.features)
+
+    @property
+    def operator(self) -> Operator:
+        return Operator(self.operator_id, self.operator_name)
+
+    def months(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        if not self.training:
+            raise ValueError("학습할 월을 한 개 이상 입력하세요.")
+        if any(
+            not MONTH_PATTERN.fullmatch(month)
+            for month in (*self.training, self.start, self.end)
+        ):
+            raise ValueError("학습·검증 월을 YYYY-MM 형식으로 입력하세요.")
+        training = tuple(sorted(set(self.training)))
+        available = set(training)
+        current = self.start
+        while current <= self.end:
+            available.add(current)
+            current = month_end(current).isoformat()[:7]
+        return training, validation_months(training, self.start, self.end, available)
+
+
+@dataclass(frozen=True)
+class WorkflowRecord:
+    root: Path
+    id: str
+
+    def __post_init__(self) -> None:
+        if not JOB_ID.fullmatch(self.id):
+            raise ValueError("워크플로우 ID 형식을 확인하세요.")
+
+    @property
+    def path(self) -> Path:
+        return self.root / self.id / "workflow.json"
+
+    @property
+    def model_id(self) -> str:
+        return self.id.replace("workflow-", "run-", 1)
+
+    def read(self) -> dict:
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def write(self, data: dict) -> None:
+        # 브라우저가 조회할 때 항상 앞 버전 또는 새 버전 전체를 읽습니다.
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=self.path.parent,
+            prefix=".workflow-",
+            delete=False,
+        ) as stream:
+            pending = Path(stream.name)
+            try:
+                json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            except Exception:
+                stream.close()
+                pending.unlink(missing_ok=True)
+                raise
+        try:
+            for attempt in range(5):
+                try:
+                    os.replace(pending, self.path)
+                    break
+                except PermissionError as exc:
+                    if attempt == 4 or getattr(exc, "winerror", None) not in (
+                        5,
+                        32,
+                        33,
+                    ):
+                        raise
+                    sleep(0.05)
+        finally:
+            pending.unlink(missing_ok=True)
+
+    def update(self, **values: object) -> None:
+        self.write({**self.read(), **values})
+
+    def update_step(self, key: str, **values: object) -> None:
+        data = self.read()
+        data["steps"][key].update(values)
+        self.write(data)
+
+
+def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
+    if not Path(request.drive).is_dir():
+        raise ValueError("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
+    known = (
+        FEATURE_LABELS.keys()
+        | load_custom_features(Path(request.drive), request.features).keys()
+    )
+    if request.rounds < 1 or set(request.features) - known:
+        raise ValueError("학습 반복 횟수와 선택 피처를 확인하세요.")
+    training, validation = request.months()
+    created = now()
+    job = WorkflowRecord(
+        root.resolve(), f"workflow-{created:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+    )
+    job.path.parent.mkdir(parents=True)
+    steps = {
+        f"{stage}:{month}": {"status": "pending"}
+        for month in (*training, *validation)
+        for stage in ("prepare", "dataset", "quality")
+    }
+    steps.update({stage: {"status": "pending"} for stage in ("train", "validate")})
+    job.write(
+        {
+            "id": job.id,
+            "request": asdict(request),
+            "created_at": created.isoformat(timespec="seconds"),
+            "attempt": 0,
+            "prefect_runs": [],
+            "status": "pending",
+            "steps": steps,
+        }
+    )
+    return job
+
+
+def list_workflows(root: Path) -> dict[str, str]:
+    return {
+        path.name: path.name
+        for path in sorted(root.glob("workflow-*"), reverse=True)
+        if JOB_ID.fullmatch(path.name) and (path / "workflow.json").is_file()
+    }

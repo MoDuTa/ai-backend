@@ -74,7 +74,7 @@ def source_month(filename: str, months: set[str]) -> str | None:
 
 
 def csv_streams(
-    paths: list[Path], *, months: set[str] | None = None
+    paths: list[Path], *, months: set[str] | None = None, require_months: bool = True
 ) -> Iterator[tuple[str, BinaryIO]]:
     """ZIP을 디스크에 풀지 않고 안에 있는 CSV를 하나씩 엽니다."""
     seen_months = set()
@@ -120,7 +120,7 @@ def csv_streams(
                 ):
                     yield source_name, stream
 
-    if months is not None and (missing := months - seen_months):
+    if require_months and months is not None and (missing := months - seen_months):
         raise ValueError(f"원본 CSV를 찾지 못한 월: {', '.join(sorted(missing))}")
 
 
@@ -197,10 +197,10 @@ def stage_counts(
     to_month: str | None,
     *,
     january: date | None = None,
+    source_months: set[str] | None = None,
 ) -> set[str]:
     """발생 월별로 부분 집계를 저장해 모든 원본을 RAM에 올리지 않습니다."""
     months = set()
-    source_months = None
     december = None
     if january is not None:
         december = date(january.year - 1, 12, 1)

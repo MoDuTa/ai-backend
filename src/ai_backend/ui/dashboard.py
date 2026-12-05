@@ -12,8 +12,12 @@ import duckdb
 from lightgbm.basic import LightGBMError
 from nicegui import run, ui
 
+from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import output_profiles, profile_label
+from ai_backend.features.regions import REGION_LABELS, SEOUL
+from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.training.model_c_data import validate_target_basis, validation_months
+from ai_backend.training.run_history import HISTORY_ERRORS, Operator, local_tracking_dir
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
     Progress,
@@ -21,7 +25,9 @@ from ai_backend.training.train_model_c import (
     train_model_c,
 )
 from ai_backend.ui.data_workspace import dataset_workspace
-from ai_backend.ui.model_c_results import comparison_panel, progress_panel
+from ai_backend.ui.model_c_results import progress_panel, training_failure_history
+from ai_backend.ui.model_validation import validation_workspace
+from ai_backend.ui.workflow_workspace import workflow_workspace
 
 TITLE = "모두타 학습 관리"
 PRIMARY = "#087765"
@@ -111,6 +117,8 @@ STYLE = """
         padding: clamp(12px, 2.6vw, 34px); gap: 20px;
         grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); align-items: start;
     }
+    .validation-layout { grid-template-columns: minmax(220px, .8fr) minmax(0, 1.55fr); }
+    .training-layout { max-width: 1200px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
     .catalog-title h2 { margin: 0; font-size: 1.28rem; font-weight: 700; letter-spacing: -.04em; }
     .catalog-list { border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
     .catalog-list-row {
@@ -248,16 +256,30 @@ def dataset_panel(
         summarize_selection()
 
 
-def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
+def dashboard(
+    drive: Path | None,
+    output_dir: Path,
+    models_dir: Path,
+    workflow_dir: Path = DEFAULT_WORKFLOWS_DIR,
+) -> None:
     ui.colors(primary=PRIMARY)
     ui.add_head_html(STYLE)
     source_root = drive
     selection: Selection | None = None
     busy = False
+    operator = Operator.configured()
+    tracking_dir = local_tracking_dir()
 
-    def set_source(root: Path | None) -> None:
+    def set_source(root: Path | None, region: str) -> None:
         nonlocal source_root
         source_root = root
+        if region != SEOUL and tabs.value != "catalog":
+            tabs.set_value("catalog")
+        for tab in (training_tab, validation_tab, workflow_tab):
+            if region == SEOUL:
+                tab.props(remove="disable")
+            else:
+                tab.props("disable")
 
     def set_selection(value: Selection | None) -> None:
         nonlocal selection
@@ -271,6 +293,15 @@ def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
             ui.html(f"<h1>{TITLE}</h1>")
         with ui.element("div").classes("dashboard-actions"):
             ui.label("모델 C").classes("subtle")
+            region_field = (
+                ui.select(
+                    {SEOUL: REGION_LABELS[SEOUL]},
+                    value=SEOUL,
+                    label="지역",
+                )
+                .props("outlined dense options-dense")
+                .classes("w-40")
+            )
     with (
         ui.tabs()
         .props("align=left no-caps")
@@ -278,6 +309,8 @@ def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
     ):
         catalog_tab = ui.tab("catalog", label="데이터 목록·생성", icon="folder_open")
         training_tab = ui.tab("training", label="학습", icon="model_training")
+        validation_tab = ui.tab("validation", label="성능 검증", icon="analytics")
+        workflow_tab = ui.tab("workflow", label="워크플로우", icon="account_tree")
 
     @ui.refreshable
     def training_datasets(profile: str | None = None) -> None:
@@ -287,17 +320,14 @@ def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
             return
         if profile not in profiles:
             profile = next(iter(profiles))
+        labels = custom_labels(source_root)
         dataset_panel(
             profiles[profile],
-            profiles={key: profile_label(key) for key in profiles},
+            profiles={key: profile_label(key, labels) for key in profiles},
             active_profile=profile,
             on_profile_change=training_datasets.refresh,
             on_selection=set_selection,
         )
-
-    @ui.refreshable
-    def show_results(latest: str | None = None) -> None:
-        comparison_panel(models_dir, latest)
 
     async def execute_training() -> None:
         nonlocal busy
@@ -308,17 +338,16 @@ def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
         event = Progress("data", "학습 실행 준비 중")
         show_progress(event)
         queue: SimpleQueue[Progress] = SimpleQueue()
-        inventory_dir = (
-            source_root / "processed/bike/seoul/inventory" if source_root else None
-        )
         worker = asyncio.create_task(
             run.io_bound(
                 train_model_c,
                 output_dir,
                 models_dir,
                 selection,
-                inventory_dir=inventory_dir,
                 progress=queue.put,
+                operator=operator,
+                tracking_dir=tracking_dir,
+                share_drive=source_root,
             )
         )
         try:
@@ -332,17 +361,22 @@ def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
                 if worker.done():
                     break
                 await asyncio.wait([worker], timeout=0.25)
-            output = await worker
-            if output is not None:
-                show_progress(
-                    Progress("done", f"학습과 검증 완료 · {output.name}", 4, 1)
-                )
-                show_results.refresh(output.name)
-        except (OSError, ValueError, duckdb.Error, LightGBMError) as exc:
+            await worker
+            try:
+                while True:
+                    event = queue.get_nowait()
+            except Empty:
+                pass
+            show_progress(event)
+            if tabs.value == "validation":
+                await refresh_validation()
+        except (*HISTORY_ERRORS, ValueError, duckdb.Error, LightGBMError) as exc:
             show_progress(Progress("error", str(exc), event.fitted, event.fraction))
         finally:
             busy = False
             run_button.set_enabled(selection is not None)
+            if tabs.value == "training":
+                await refresh_training_failures()
 
     with (
         ui.tab_panels(tabs, value=catalog_tab)
@@ -350,19 +384,45 @@ def dashboard(drive: Path | None, output_dir: Path, models_dir: Path) -> None:
         .classes("w-full dashboard-panels")
     ):
         with ui.tab_panel(catalog_tab):
-            dataset_workspace(drive, output_dir, training_datasets.refresh, set_source)
+            dataset_workspace(
+                drive, output_dir, region_field, training_datasets.refresh, set_source
+            )
         with ui.tab_panel(training_tab):
             with ui.row().classes(
-                "w-full max-w-[1580px] mx-auto px-8 pt-4 justify-end items-center"
+                "w-full max-w-[1580px] mx-auto px-8 pt-4 justify-end items-center gap-3"
             ):
+                ui.label(f"실행자 · {operator.label}").classes("subtle break-all")
                 run_button = ui.button(
                     "전체 실행", icon="play_arrow", on_click=execute_training
                 )
                 run_button.props("unelevated no-caps").disable()
-            with ui.element("main").classes("dashboard-grid"):
+            with ui.element("main").classes("dashboard-grid training-layout"):
                 training_datasets()
                 show_progress = progress_panel()
-                show_results()
+                refresh_training_failures = training_failure_history(tracking_dir)
+        with ui.tab_panel(validation_tab):
+            refresh_validation = validation_workspace(
+                models_dir, output_dir, lambda: source_root, operator
+            )
+        with ui.tab_panel(workflow_tab):
+            refresh_workflow_features = workflow_workspace(
+                workflow_dir,
+                output_dir,
+                models_dir,
+                lambda: source_root,
+                operator,
+                training_datasets.refresh,
+            )
+
+    async def tab_changed(event) -> None:
+        if event.value == "training":
+            await refresh_training_failures()
+        elif event.value == "validation":
+            await refresh_validation()
+        elif event.value == "workflow":
+            await refresh_workflow_features()
+
+    tabs.on_value_change(tab_changed)
 
 
 def main() -> None:
@@ -381,12 +441,19 @@ def main() -> None:
         default=DEFAULT_MODELS_DIR,
         help="모델 C 학습 결과 폴더",
     )
+    parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
     args = parser.parse_args()
     drive = args.drive_root
     if drive is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
         drive = Path(configured_drive)
     ui.run(
-        partial(dashboard, drive, args.output_dir.resolve(), args.models_dir.resolve()),
+        partial(
+            dashboard,
+            drive,
+            args.output_dir.resolve(),
+            args.models_dir.resolve(),
+            args.workflow_dir.resolve(),
+        ),
         host="127.0.0.1",
         port=args.port,
         title=TITLE,

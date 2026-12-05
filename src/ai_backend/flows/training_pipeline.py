@@ -1,0 +1,475 @@
+"""Run and resume the local Prefect workflow for the shared Model C pipeline."""
+
+import argparse
+import errno
+from collections.abc import Callable
+from contextlib import closing
+from datetime import date, timedelta
+from pathlib import Path
+from socket import create_connection
+from tempfile import TemporaryDirectory
+from time import monotonic
+from urllib.parse import urlsplit
+
+import lightgbm as lgb
+import pyarrow.parquet as pq
+from prefect import flow, task
+from prefect.cache_policies import NO_CACHE
+from prefect.runtime import flow_run, task_run
+from prefect.settings import (
+    PREFECT_API_URL,
+    PREFECT_SERVER_EPHEMERAL_ENABLED,
+    temporary_settings,
+)
+
+from ai_backend.features.build_monthly_dataset import build_monthly_dataset
+from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
+from ai_backend.features.monthly_inputs import find_month_inputs
+from ai_backend.features.monthly_quality import read_quality, read_report
+from ai_backend.features.registry import (
+    FEATURE_LABELS,
+    INVENTORY_COUNTS,
+    RENTAL_COUNTS,
+    REQUIRED_LABELS,
+    SDOT_FEATURE_FILE,
+)
+from ai_backend.flows.workflow_state import (
+    DEFAULT_WORKFLOWS_DIR,
+    WorkflowRecord,
+    WorkflowRequest,
+    create_workflow,
+    now,
+)
+from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.preprocessing.rental_10min import (
+    csv_streams,
+    input_files,
+    publish,
+    stage_counts,
+    write_months,
+)
+from ai_backend.preprocessing.sdot import build_foot_traffic
+from ai_backend.training.model_catalog import read_model_run, saved_report
+from ai_backend.training.run_history import (
+    Operator,
+    local_tracking_dir,
+    publish_run,
+    read_run_export,
+)
+from ai_backend.training.train_model_c import (
+    DEFAULT_MODELS_DIR,
+    DEFAULT_ROUNDS,
+    Selection,
+    train_model_c,
+)
+
+TRANSIENT_ERRORS = {errno.EAGAIN, errno.EIO, errno.ETIMEDOUT, errno.ECONNRESET}
+
+
+def retry_io(_task, _task_run, state) -> bool:
+    error = state.result(raise_on_failure=False)
+    while isinstance(error, BaseException):
+        if isinstance(error, OSError) and (
+            error.errno in TRANSIENT_ERRORS
+            or getattr(error, "winerror", None) in (32, 33)
+        ):
+            return True
+        error = error.__cause__
+    return False
+
+
+IO_TASK = {
+    "cache_policy": NO_CACHE,
+    "persist_result": False,
+    "retries": 1,
+    "retry_delay_seconds": 4,
+    "retry_condition_fn": retry_io,
+}
+
+
+def run_stage(
+    job: WorkflowRecord, key: str, action: Callable[[], tuple[bool, str]]
+) -> str:
+    started = monotonic()
+    job.update_step(
+        key,
+        status="running",
+        started_at=now().isoformat(timespec="seconds"),
+        seconds=None,
+        task_attempt=task_run.run_count,
+        message="",
+    )
+    try:
+        reused, message = action()
+    except Exception as exc:
+        job.update_step(
+            key,
+            status="failed",
+            seconds=round(monotonic() - started, 2),
+            message=str(exc),
+        )
+        raise
+    job.update_step(
+        key,
+        status="reused" if reused else "completed",
+        seconds=round(monotonic() - started, 2),
+        message=message,
+    )
+    return message
+
+
+def aggregate_rental_month(drive: Path, month: str) -> None:
+    first = date.fromisoformat(f"{month}-01")
+    before = first - timedelta(days=1)
+    root = drive / "raw/bike/seoul/rental_history"
+    folders = [root / str(year) for year in sorted({before.year, first.year})]
+    paths = input_files([folder for folder in folders if folder.is_dir()])
+    # 직전 달 원본이 있는 경우 해당 달 대여분의 반납도 포함합니다.
+    previous = before.isoformat()[:7]
+    with closing(
+        csv_streams(paths, months={previous}, require_months=False)
+    ) as streams:
+        with_previous = next(streams, None) is not None
+    sources = {month, previous} if with_previous else {month}
+    january = first if first.month == 1 and with_previous else None
+    with TemporaryDirectory(prefix="workflow-rentals-") as scratch:
+        work = Path(scratch)
+        versions = file_versions(tuple(paths))
+        months = stage_counts(
+            paths, work, 250_000, month, month, january=january, source_months=sources
+        )
+        if month not in months:
+            raise ValueError(f"{month} 원본에서 정제할 대여·반납 실적이 없습니다.")
+        outputs = write_months(work, months)
+        if file_versions(tuple(paths)) != versions:
+            raise ValueError("대여·반납 집계 중 원본이 변경됐습니다.")
+        publish(outputs, drive / RENTAL_COUNTS, False)
+
+
+@task(name="월별 원본 정제", task_run_name="정제 {month}", **IO_TASK)
+def prepare_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> None:
+    drive = Path(request.drive)
+
+    def work() -> tuple[bool, str]:
+        rental = drive / RENTAL_COUNTS / f"{month}.parquet"
+        sdot = drive / SDOT_FEATURE_FILE.format(month=month)
+        created = []
+        if not rental.exists() and request.prepare_missing:
+            aggregate_rental_month(drive, month)
+            created.append("10분 대여·반납")
+        if (
+            "population_sdot" in request.features
+            and not sdot.parent.exists()
+            and request.prepare_missing
+        ):
+            build_foot_traffic(drive, month, sdot.parent.parent)
+            created.append("S-DoT")
+        inputs = find_month_inputs(drive, month, custom_keys=request.features)
+        missing = {*REQUIRED_LABELS, *request.features} - inputs.files.keys()
+        if missing:
+            labels = (
+                REQUIRED_LABELS
+                | FEATURE_LABELS
+                | {key: recipe.label for key, recipe in inputs.custom.items()}
+            )
+            raise ValueError(
+                f"{month}에 사용할 입력을 확인하세요. {', '.join(labels.get(key, key) for key in sorted(missing))}"
+            )
+        return not created, "정제 완료 · " + ", ".join(
+            created
+        ) if created else "현재 정제 자료 확인"
+
+    run_stage(job, f"prepare:{month}", work)
+
+
+def month_folder(request: WorkflowRequest, month: str) -> Path:
+    return Path(request.datasets) / request.profile / month
+
+
+def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> None:
+    drive = Path(request.drive)
+    inputs = find_month_inputs(drive, month, custom_keys=request.features)
+    keys = (*REQUIRED_LABELS, *request.features)
+    if any(key not in inputs.files for key in keys):
+        raise ValueError(f"{month} 학습셋의 입력을 현재 Drive에서 확인할 수 없습니다.")
+    paths = tuple(dict.fromkeys(path for key in keys for path in inputs.files[key]))
+    versions = file_versions(paths)
+    current = {path.relative_to(drive).as_posix(): checksum(path) for path in paths}
+    stored = manifest.get("source_versions", [])
+    if (
+        not isinstance(stored, list)
+        or not all(
+            isinstance(item, dict) and {"path", "sha256"} <= item.keys()
+            for item in stored
+        )
+        or file_versions(paths) != versions
+        or current != {item["path"]: item["sha256"] for item in stored}
+    ):
+        raise ValueError(
+            f"{month} 기존 학습셋의 입력 버전을 확인할 수 없습니다. "
+            "해당 산출물을 확인하거나 새 학습셋 폴더에서 실행하세요."
+        )
+
+
+@task(name="월별 학습셋 생성", task_run_name="학습셋 {month}", **IO_TASK)
+def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> None:
+    def work() -> tuple[bool, str]:
+        folder = month_folder(request, month)
+        if folder.exists():
+            matching_sources(request, month, read_report(folder / "manifest.json"))
+            return True, "기존 학습셋의 입력 체크섬 일치"
+        features, targets = build_monthly_dataset(
+            Path(request.drive), Path(request.datasets), month, request.features
+        )
+        return False, f"피처 {features:,}행 · 정답 {targets:,}행"
+
+    run_stage(job, f"dataset:{month}", work)
+
+
+@task(name="월별 학습셋 품질 확인", task_run_name="품질 확인 {month}", **IO_TASK)
+def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> str:
+    key = f"quality:{month}"
+    prior = job.read()["steps"][key].get("message")
+
+    def work() -> tuple[bool, str]:
+        folder = month_folder(request, month)
+        manifest = read_report(folder / "manifest.json")
+        quality = read_quality(folder / "quality.json")
+        files = (folder / "features.parquet", folder / "targets.parquet")
+        if (
+            not quality
+            or manifest.get("month") != month
+            or set(manifest.get("feature_groups", ())) != set(request.features)
+            or not all(path.is_file() for path in files)
+        ):
+            raise ValueError(
+                f"{month} 학습셋 파일 또는 품질 기록이 불완전합니다. {folder}"
+            )
+        versions = file_versions(files)
+        dataset_id = dataset_checksum(files)
+        rows = tuple(pq.read_metadata(path).num_rows for path in files)
+        if (
+            dataset_id != manifest.get("dataset_id")
+            or dataset_id != quality["dataset_id"]
+            or rows != (manifest.get("feature_rows"), manifest.get("target_rows"))
+            or rows != (quality.get("feature_rows"), quality.get("target_rows"))
+            or not all(rows)
+            or file_versions(files) != versions
+        ):
+            raise ValueError(
+                f"{month} 학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다."
+            )
+        return prior == dataset_id, dataset_id
+
+    return run_stage(job, key, work)
+
+
+def checked_model(
+    job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
+) -> Path:
+    folder = Path(request.models) / job.model_id
+    run = read_model_run(folder, "워크플로우")
+    training, validation = request.months()
+    expected = {
+        (
+            f"{request.profile}/{month}",
+            "training" if month in training else "validation",
+        ): digest
+        for month, digest in datasets.items()
+    }
+    actual = {
+        (item["name"], item["context"]): item["sha256"]
+        for item in run.manifest.get("datasets", [])
+    }
+    if (
+        run.algorithm != "lightgbm"
+        or run.profile != request.profile
+        or run.training_months != training
+        or run.validation_months != validation
+        or run.manifest.get("run_id") != job.model_id
+        or run.manifest.get("rounds") != request.rounds
+        or actual != expected
+    ):
+        raise ValueError("저장 모델의 요청 설정 또는 데이터 버전이 일치하지 않습니다.")
+    return folder
+
+
+@task(name="모델 C 학습", cache_policy=NO_CACHE, persist_result=False)
+def train_workflow_model(
+    job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
+) -> None:
+    def work() -> tuple[bool, str]:
+        if (Path(request.models) / job.model_id).exists():
+            return True, checked_model(job, request, datasets).name
+        training, _ = request.months()
+        drive = Path(request.drive)
+        saved = train_model_c(
+            Path(request.datasets),
+            Path(request.models),
+            Selection(request.profile, training, request.start, request.end),
+            inventory_dir=drive / INVENTORY_COUNTS,
+            rental_dir=drive / RENTAL_COUNTS,
+            rounds=request.rounds,
+            progress=lambda event: job.update_step("train", message=event.message),
+            operator=request.operator,
+            tracking_dir=Path(request.tracking),
+            run_id=job.model_id,
+            expected_datasets=datasets,
+            require_tracking=True,
+        )
+        return False, saved.name
+
+    run_stage(job, "train", work)
+
+
+@task(name="저장 모델 검증·공유", **IO_TASK)
+def validate_and_publish(
+    job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
+) -> str:
+    def work() -> tuple[bool, str]:
+        folder = checked_model(job, request, datasets)
+        run = read_model_run(folder, "워크플로우")
+        report = saved_report(run)
+        export = read_run_export(folder)
+        if (
+            report is None
+            or set(report["monthly"]) != set(run.validation_months)
+            or any(not report["overall"][name]["samples"] for name in run.files)
+            or export["info"]["status"] != "FINISHED"
+            or export["info"]["run_id"] != run.manifest.get("mlflow_run_id")
+        ):
+            raise ValueError(
+                "검증 기간의 지표 또는 완료된 MLflow 기록을 확인할 수 없습니다."
+            )
+        for target, path in run.files.items():
+            model = lgb.Booster(model_file=str(path))
+            if model.feature_name() != list(run.columns):
+                raise ValueError(f"모델 피처가 저장된 정의와 다릅니다. {path.name}")
+            if not any(
+                point["step"] == 0
+                and point["value"] == report["overall"][target]["mae"]
+                for point in export["metrics"].get(f"validation/{target}/mae", ())
+            ):
+                raise ValueError(f"MLflow와 저장된 검증 지표가 다릅니다. {target}")
+        return False, str(publish_run(folder, Path(request.drive)))
+
+    return run_stage(job, "validate", work)
+
+
+@flow(
+    name="모두타 월별 학습",
+    persist_result=False,
+    validate_parameters=False,
+    log_prints=True,
+)
+def training_workflow(root: str, job_id: str) -> str:
+    job = WorkflowRecord(Path(root), job_id)
+    data = job.read()
+    job.update(prefect_runs=[*data["prefect_runs"], str(flow_run.id)])
+    request = WorkflowRequest(**data["request"])
+    training, validation = request.months()
+    months = (*training, *validation)
+    for month in months:
+        prepare_month(job, request, month)
+    datasets = {}
+    for month in months:
+        generate_month(job, request, month)
+        datasets[month] = verify_month(job, request, month)
+    train_workflow_model(job, request, datasets)
+    return validate_and_publish(job, request, datasets)
+
+
+def execute_workflow(job: WorkflowRecord) -> str:
+    with output_lock(job.root / ".workflow.lock"):
+        data = job.read()
+        if data["status"] == "completed":
+            return data["output"]
+        job.update(status="running", attempt=data["attempt"] + 1, error="")
+        try:
+            if use_configured_api():
+                output = training_workflow(str(job.root), job.id)
+            else:
+                with temporary_settings(
+                    {PREFECT_API_URL: None, PREFECT_SERVER_EPHEMERAL_ENABLED: True}
+                ):
+                    output = training_workflow(str(job.root), job.id)
+        except Exception as exc:
+            job.update(status="failed", error=str(exc))
+            raise RuntimeError(str(exc)) from exc
+        job.update(status="completed", output=output)
+        return output
+
+
+def use_configured_api() -> bool:
+    value = PREFECT_API_URL.value()
+    if not value:
+        return False
+    address = urlsplit(str(value))
+    if address.hostname not in ("localhost", "127.0.0.1", "::1"):
+        return True
+    port = address.port or (443 if address.scheme == "https" else 80)
+    try:
+        with create_connection((address.hostname, port), timeout=1.5):
+            return True
+    except OSError:
+        return False
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
+    parser.add_argument("--resume")
+    parser.add_argument("--drive-root", type=Path)
+    parser.add_argument("--dataset-dir", type=Path, default=Path("data/training_sets"))
+    parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
+    parser.add_argument("--train-months", nargs="+")
+    parser.add_argument("--validation-start")
+    parser.add_argument("--validation-end")
+    parser.add_argument(
+        "--features",
+        nargs="*",
+        default=[],
+        help="기본 피처 이름 또는 등록된 custom_ ID",
+    )
+    parser.add_argument("--prepare-missing", action="store_true")
+    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
+    args = parser.parse_args()
+    try:
+        if args.resume:
+            job = WorkflowRecord(args.workflow_dir.resolve(), args.resume)
+        else:
+            if not all(
+                (
+                    args.drive_root,
+                    args.train_months,
+                    args.validation_start,
+                    args.validation_end,
+                )
+            ):
+                parser.error("Drive 경로, 학습 월과 검증 기간을 입력하세요.")
+            operator = Operator.configured()
+            job = create_workflow(
+                args.workflow_dir,
+                WorkflowRequest(
+                    str(args.drive_root.resolve()),
+                    str(args.dataset_dir.resolve()),
+                    str(args.models_dir.resolve()),
+                    str(local_tracking_dir().resolve()),
+                    tuple(args.train_months),
+                    args.validation_start,
+                    args.validation_end,
+                    tuple(args.features),
+                    args.prepare_missing,
+                    args.rounds,
+                    operator.id,
+                    operator.name,
+                ),
+            )
+        print(f"워크플로우 ID · {job.id}", flush=True)
+        print(execute_workflow(job))
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(1, f"워크플로우 오류 · {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

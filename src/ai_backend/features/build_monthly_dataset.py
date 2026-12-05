@@ -12,20 +12,31 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
+from ai_backend.features.custom_features import stage_custom_feature
+from ai_backend.features.data_versions import (
+    checksum,
+    code_version,
+    dataset_checksum,
+    file_versions,
+)
 from ai_backend.features.dataset_catalog import (
-    DEFAULT_FEATURES,
-    FEATURE_LABELS,
     feature_profile,
     holiday_items,
 )
 from ai_backend.features.monthly_context import load_events, load_transit
 from ai_backend.features.monthly_inputs import (
-    REQUIRED_LABELS,
     STATION_SNAPSHOTS_SQL,
     TRANSIT_HISTORY_DAYS,
     WEATHER_LAG_MINUTES,
     MonthInputs,
     find_month_inputs,
+)
+from ai_backend.features.monthly_quality import inspect_quality
+from ai_backend.features.registry import (
+    DEFAULT_FEATURES,
+    FEATURE_LABELS,
+    GROUP_OUTPUT_COLUMNS,
+    REQUIRED_LABELS,
 )
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
@@ -33,41 +44,13 @@ from ai_backend.training.build_targets import (
     write_targets,
 )
 
-GROUP_OUTPUT_COLUMNS = {
-    "stations": (
-        "station_no",
-        "prediction_at_kst",
-        "snapshot_month",
-        "nx",
-        "ny",
-        "weekday",
-        "slot_10min",
-    ),
-    "rentals": (
-        "target_rental_0_30",
-        "target_return_0_30",
-        "target_rental_30_60",
-        "target_return_30_60",
-    ),
-    "holidays": ("is_holiday", "holiday_name", "is_substitute_holiday"),
-    "weather": (
-        "temperature_c",
-        "precipitation_1h_mm",
-        "relative_humidity_pct",
-        "wind_speed_ms",
-    ),
-    "precipitation": ("precipitation_type",),
-    "bus": ("bus_avg_boardings", "bus_avg_alightings"),
-    "subway": ("subway_avg_boardings", "subway_avg_alightings"),
-    "events": ("nearby_scheduled_event_count",),
-}
-
 
 class BuildStage(IntEnum):
     INPUTS = 1
     FEATURES = 2
     TARGETS = 3
-    SAVE = 4
+    QUALITY = 4
+    SAVE = 5
 
 
 def load_holidays(db: duckdb.DuckDBPyConnection, path: Path) -> None:
@@ -171,6 +154,25 @@ def write_features(
             "THEN coalesce(e.event_count, 0) END AS nearby_scheduled_event_count"
         )
 
+    query_params = [str(files["stations"][0]), start, end]
+    if "population_sdot" in selected:
+        joins.append(
+            "LEFT JOIN read_parquet(?) pop "
+            "ON pop.station_no=s.station_no AND pop.snapshot_month=s.snapshot_month "
+            "AND pop.available_on <= t.day AND pop.weekday=isodow(t.day) "
+            "AND pop.slot_10min=hour(t.prediction_at_kst)*6 + minute(t.prediction_at_kst)//10"
+        )
+        columns.extend(
+            f"pop.{name}" for name in GROUP_OUTPUT_COLUMNS["population_sdot"]
+        )
+        query_params.append(str(files["population_sdot"][0]))
+
+    for key in selected:
+        if recipe := inputs.custom.get(key):
+            join, values = stage_custom_feature(db, recipe, files[key][:-1], start, end)
+            joins.append(join)
+            columns.extend(values)
+
     db.sql(
         STATION_SNAPSHOTS_SQL
         + f"""
@@ -192,7 +194,7 @@ def write_features(
         WHERE nullif(s.station_no, '') IS NOT NULL
         ORDER BY s.station_no, t.prediction_at_kst
         """,
-        params=[str(files["stations"][0]), start, end],
+        params=query_params,
     ).write_parquet(str(output), compression="zstd")
 
 
@@ -209,9 +211,12 @@ def build_monthly_dataset(
     report(BuildStage.INPUTS)
     legacy = features is None
     requested = DEFAULT_FEATURES if legacy else features
-    if unknown := set(requested) - FEATURE_LABELS.keys():
+    inputs = find_month_inputs(drive, month, custom_keys=requested)
+    labels = FEATURE_LABELS | {
+        key: recipe.label for key, recipe in inputs.custom.items()
+    }
+    if unknown := set(requested) - labels.keys():
         raise ValueError(f"지원하지 않는 피처입니다. {', '.join(sorted(unknown))}")
-    inputs = find_month_inputs(drive, month)
     if inputs.missing_required:
         missing = ", ".join(REQUIRED_LABELS[key] for key in inputs.missing_required)
         raise ValueError(f"선택한 월의 필수 입력을 사용할 수 없습니다. {missing}")
@@ -219,16 +224,27 @@ def build_monthly_dataset(
     if legacy:
         missing_features = [key for key in missing_features if key != "precipitation"]
     if missing_features:
-        missing = ", ".join(FEATURE_LABELS[key] for key in missing_features)
+        missing = ", ".join(
+            f"{labels[key]} ({inputs.custom_errors[key]})"
+            if key in inputs.custom_errors
+            else labels[key]
+            for key in missing_features
+        )
         raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
-    selected = tuple(
-        key for key in FEATURE_LABELS if key in requested and key in inputs.files
-    )
+    selected = tuple(key for key in labels if key in requested and key in inputs.files)
     parent = output_dir if legacy else output_dir / feature_profile(selected)
     destination = parent / month
     if destination.exists():
         raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
 
+    used = tuple(
+        dict.fromkeys(
+            path
+            for key in (*REQUIRED_LABELS, "target_evidence", *selected)
+            for path in inputs.files.get(key, ())
+        )
+    )
+    initial_versions = file_versions(used)
     report(BuildStage.FEATURES)
     with TemporaryDirectory(prefix="moduta-month-") as temp:
         scratch = Path(temp)
@@ -237,7 +253,12 @@ def build_monthly_dataset(
             scratch / "targets.parquet",
         )
         with duckdb.connect(
-            config={"temp_directory": str(scratch), "memory_limit": "1GB", "threads": 2}
+            config={
+                "temp_directory": str(scratch),
+                "memory_limit": "1GB",
+                "threads": 2,
+                "preserve_insertion_order": False,
+            }
         ) as db:
             write_features(db, inputs, selected, feature_path, legacy=legacy)
             feature_count = pq.read_metadata(feature_path).num_rows
@@ -252,17 +273,36 @@ def build_monthly_dataset(
                 targets,
                 evidence=inputs.files.get("target_evidence", ()),
             )
-        target_count = pq.read_metadata(targets).num_rows
-        report(BuildStage.SAVE)
-        used = tuple(
-            dict.fromkeys(
-                path
-                for key in (*REQUIRED_LABELS, "target_evidence", *selected)
-                for path in inputs.files.get(key, ())
+            report(BuildStage.QUALITY)
+            quality = inspect_quality(
+                db, feature_path, targets, inputs.start, inputs.end
             )
-        )
+            for key in selected:
+                if (recipe := inputs.custom.get(key)) and all(
+                    quality["feature_missing"][column]["count"] == feature_count
+                    for column in recipe.output_columns
+                ):
+                    raise ValueError(
+                        f"{recipe.label} · 학습셋에 연결되는 값이 없습니다. "
+                        "대여소·격자 키와 값의 유지 시간을 확인하세요."
+                    )
+        target_count = pq.read_metadata(targets).num_rows
+        sources = [
+            {"path": path.relative_to(drive).as_posix(), "sha256": checksum(path)}
+            for path in used
+        ]
+        if file_versions(used) != initial_versions:
+            raise ValueError(
+                "학습셋 생성 중 입력 파일이 변경됐습니다. 다시 실행하세요."
+            )
+        dataset_id = dataset_checksum((feature_path, targets))
+        report(BuildStage.SAVE)
         metadata = {
+            "schema_version": 2,
             "month": month,
+            "dataset_id": dataset_id,
+            "code": code_version(),
+            "quality_file": "quality.json",
             "feature_groups": selected,
             "feature_rows": feature_count,
             "target_rows": target_count,
@@ -276,8 +316,22 @@ def build_monthly_dataset(
             "target_basis": CONFIRMED_TARGET_BASIS
             if "target_evidence" in inputs.files
             else RECORDED_TARGET_BASIS,
-            "source_files": [str(path.relative_to(drive)) for path in used],
+            "source_files": [source["path"] for source in sources],
+            "source_versions": sources,
+            "custom_features": {
+                key: {
+                    **json.loads(recipe.content),
+                    "output_columns": recipe.output_columns,
+                }
+                for key in selected
+                if (recipe := inputs.custom.get(key))
+            },
         }
+        quality["dataset_id"] = dataset_id
+        quality_path = scratch / "quality.json"
+        quality_path.write_text(
+            json.dumps(quality, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
         manifest = scratch / "manifest.json"
         manifest.write_text(
             json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -285,9 +339,8 @@ def build_monthly_dataset(
         # 복사가 끝난 결과만 완성된 월 폴더 이름으로 게시합니다.
         parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=parent, prefix=".publish-") as temp_out:
-            ready = Path(temp_out) / month
-            ready.mkdir()
-            for file in (feature_path, targets, manifest):
+            ready = Path(temp_out)
+            for file in (feature_path, targets, manifest, quality_path):
                 shutil.copyfile(file, ready / file.name)
             ready.rename(destination)
     return feature_count, target_count
@@ -298,7 +351,9 @@ def main() -> None:
     parser.add_argument("--drive-root", required=True, type=Path)
     parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
     parser.add_argument("--month", required=True)
-    parser.add_argument("--features", nargs="*", choices=tuple(FEATURE_LABELS))
+    parser.add_argument(
+        "--features", nargs="*", help="기본 피처 이름 또는 등록된 custom_ ID"
+    )
     args = parser.parse_args()
     selected = tuple(args.features) if args.features is not None else None
     try:
