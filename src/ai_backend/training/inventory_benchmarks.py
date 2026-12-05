@@ -7,47 +7,85 @@ from pathlib import Path
 import duckdb
 import numpy as np
 
+from ai_backend.features.rental_windows import MERGED_EVIDENCE_SQL, load_evidence
+
 HISTORY_DAYS = 56
 METHODS = ("model_c", "persistence", "historical")
 PERIODS = {"overnight": (0, 6), "morning": (7, 10), "evening": (17, 20)}
 
 
 def load_history(
-    db: duckdb.DuckDBPyConnection, rental_dir: Path | None, before: date
+    db: duckdb.DuckDBPyConnection,
+    rental_dir: Path | None,
+    before: date,
+    *,
+    evidence: tuple[Path, Path] | None = None,
 ) -> bool:
     if rental_dir is None:
         return False
     since = before - timedelta(days=HISTORY_DAYS)
     files = sorted(
-        str(path)
+        path
         for path in rental_dir.glob("20??-??.parquet")
         if since.isoformat()[:7] <= path.stem < before.isoformat()[:7]
     )
     if not files:
         return False
-    # 기록이 확인된 10분 칸 여섯 개로만 시간별 평균을 계산합니다.
-    # 파일이 없거나 빈 칸을 0건으로 대체하면 과거 평균이 낮아질 수 있습니다.
-    db.execute(
+    prefix = "WITH"
+    confirmed_hours = ""
+    confirmed_rows = ""
+    params = [[str(path) for path in files], since, before]
+    if evidence is not None:
+        load_evidence(db, *evidence)
+        prefix = MERGED_EVIDENCE_SQL + ","
+        confirmed_hours = """
+        , collected AS (
+            SELECT h.hour_start
+            FROM range(?::TIMESTAMP, ?::TIMESTAMP, INTERVAL '1 hour') h(hour_start)
+            JOIN coverage c ON h.hour_start >= c.start_kst
+               AND h.hour_start + INTERVAL '1 hour' <= c.end_kst
+            WHERE strftime(h.hour_start, '%Y-%m') IN (SELECT unnest(?::VARCHAR[]))
+        ), confirmed AS (
+            SELECT o.station_no, c.hour_start
+            FROM collected c JOIN operations o ON c.hour_start >= o.start_kst
+               AND c.hour_start + INTERVAL '1 hour' <= o.end_kst
+        )
         """
+        # 월 원본이 있고 한 시간 전체의 운영과 수집이 확인된 경우만 빈 칸을 0으로 봅니다.
+        confirmed_rows = """
+            UNION ALL
+            SELECT c.station_no, c.hour_start, coalesce(h.net_returns, 0)
+            FROM confirmed c LEFT JOIN hourly h USING (station_no, hour_start)
+            WHERE h.bins IS NULL OR (h.valid AND h.bins < 6)
+        """
+        params.extend((since, before, [path.stem for path in files]))
+    db.execute(
+        f"""
         CREATE OR REPLACE TEMP TABLE inventory_history AS
-        WITH hourly AS (
-            SELECT station_no, date_trunc('hour', bucket_start_kst) AS hour_start,
-                   sum(return_count) - sum(rental_count) AS net_returns
+        {prefix} hourly AS (
+            SELECT ltrim(trim(station_no::VARCHAR), '0') AS station_no,
+                   date_trunc('hour', bucket_start_kst) AS hour_start,
+                   sum(return_count) - sum(rental_count) AS net_returns,
+                   count(*) AS bins,
+                   count(*) = count(DISTINCT bucket_start_kst)
+                       AND count(rental_count) = count(*) AND count(return_count) = count(*)
+                       AND min(rental_count) >= 0 AND min(return_count) >= 0 AS valid
             FROM read_parquet(?)
             WHERE bucket_start_kst >= ?::DATE AND bucket_start_kst < ?::DATE
               AND bucket_start_kst = time_bucket(INTERVAL '10 minutes', bucket_start_kst)
-            GROUP BY station_no, hour_start
-            HAVING count(*) = 6
-               AND bit_or(1 << (minute(bucket_start_kst)::INTEGER // 10)) = 63
-               AND count(rental_count) = 6 AND count(return_count) = 6
-               AND min(rental_count) >= 0 AND min(return_count) >= 0
+            GROUP BY 1, 2
+        )
+        {confirmed_hours}
+        , eligible AS (
+            SELECT station_no, hour_start, net_returns FROM hourly WHERE valid AND bins = 6
+            {confirmed_rows}
         )
         SELECT station_no, isodow(hour_start) AS weekday, hour(hour_start) AS hour,
                avg(net_returns)::DOUBLE AS net_returns
-        FROM hourly
+        FROM eligible
         GROUP BY station_no, weekday, hour
         """,
-        [files, since, before],
+        params,
     )
     return True
 

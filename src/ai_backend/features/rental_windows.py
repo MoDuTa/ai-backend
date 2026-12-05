@@ -11,7 +11,7 @@ import duckdb
 from ai_backend.preprocessing.rental_10min import parse_month, publish
 
 # 월별 학습셋 정답도 같은 운영·수집 확인 규칙을 사용합니다.
-OBSERVATIONS_SQL = """
+MERGED_EVIDENCE_SQL = """
 WITH distinct_evidence AS (
     SELECT DISTINCT station_no, start_kst, end_kst FROM evidence
 ), ordered_evidence AS (
@@ -32,7 +32,13 @@ WITH distinct_evidence AS (
     SELECT start_kst, end_kst FROM merged_evidence WHERE station_no IS NULL
 ), operations AS (
     SELECT station_no, start_kst, end_kst FROM merged_evidence WHERE station_no IS NOT NULL
-), time_slots AS (
+)
+"""
+
+OBSERVATIONS_SQL = (
+    MERGED_EVIDENCE_SQL
+    + """
+, time_slots AS (
     SELECT bucket_start_kst, bucket_start_kst + INTERVAL '10 minutes' AS bucket_end_kst
     FROM range(?::TIMESTAMP, ?::TIMESTAMP, INTERVAL '10 minutes') AS slots(bucket_start_kst)
 ), covered_slots AS (
@@ -59,6 +65,7 @@ WITH distinct_evidence AS (
     FROM status s LEFT JOIN source_counts c USING (station_no, bucket_start_kst)
 )
 """
+)
 
 TARGET_WINDOWS_SQL = (
     OBSERVATIONS_SQL
@@ -112,7 +119,7 @@ def load_evidence(
     """대여소별 운영 구간과 전체 수집 구간을 읽습니다. 수집 구간의 대여소 키는 NULL입니다."""
     db.execute(
         """
-        CREATE TEMP TABLE evidence AS
+        CREATE OR REPLACE TEMP TABLE evidence AS
         SELECT coalesce(ltrim(trim(station_no::VARCHAR), '0'), '') AS station_no,
                try_cast(start_kst AS TIMESTAMP) AS start_kst,
                try_cast(end_kst AS TIMESTAMP) AS end_kst

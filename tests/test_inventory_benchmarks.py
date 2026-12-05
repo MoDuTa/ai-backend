@@ -102,3 +102,45 @@ def test_perfect_baseline_has_no_relative_improvement() -> None:
         "persistence": None,
         "historical": None,
     }
+
+
+def test_history_counts_only_confirmed_empty_buckets(tmp_path: Path) -> None:
+    rentals = tmp_path / "rentals"
+    rentals.mkdir()
+    operations, coverage = (
+        tmp_path / f"{name}.parquet" for name in ("operations", "coverage")
+    )
+    with duckdb.connect() as db:
+        db.sql(
+            """
+            SELECT station_no, TIMESTAMP '2024-02-23 07:00' + i * INTERVAL '10 minutes'
+                       AS bucket_start_kst, 1 AS rental_count, 0 AS return_count
+            FROM unnest(['1', '2', '3', '5']) stations(station_no)
+            CROSS JOIN range(6) AS bins(i) WHERE station_no = '5' OR i < 5
+            UNION ALL SELECT '3', TIMESTAMP '2024-02-23 07:00', 1, 0
+            """
+        ).write_parquet(str(rentals / "2024-02.parquet"))
+        db.sql(
+            """
+            SELECT station_no, first::TIMESTAMP AS start_kst, last::TIMESTAMP AS end_kst
+            FROM (VALUES ('1', '2024-02-23 07:00', '2024-02-23 07:30'),
+                         ('1', '2024-02-23 07:30', '2024-02-23 08:00'),
+                         ('2', '2024-02-23 07:00', '2024-02-23 07:50'),
+                         ('3', '2024-02-23 07:00', '2024-02-23 08:00'),
+                         ('4', '2024-02-23 07:00', '2024-02-23 08:00'),
+                         ('6', '2024-01-26 07:00', '2024-01-26 08:00')) data(station_no, first, last)
+            """
+        ).write_parquet(str(operations))
+        db.sql(
+            """
+            SELECT first::TIMESTAMP AS start_kst, last::TIMESTAMP AS end_kst
+            FROM (VALUES ('2024-02-23 07:00', '2024-02-23 08:00'),
+                         ('2024-01-26 07:00', '2024-01-26 08:00')) data(first, last)
+            """
+        ).write_parquet(str(coverage))
+        assert load_history(
+            db, rentals, date(2024, 3, 1), evidence=(operations, coverage)
+        )
+        assert db.sql(
+            "SELECT station_no, net_returns FROM inventory_history ORDER BY station_no"
+        ).fetchall() == [("1", -5.0), ("4", 0.0), ("5", -6.0)]

@@ -3,8 +3,11 @@
 import json
 import math
 from dataclasses import dataclass
+from functools import cached_property
+from hashlib import sha256
 from pathlib import Path
 
+from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
 from ai_backend.training.model_c_data import TARGETS, read_target_basis
@@ -34,6 +37,32 @@ class ModelRun:
     @property
     def version(self) -> str:
         return self.folder.name
+
+    @cached_property
+    def identity(self) -> str:
+        # 복사 위치에는 의존하지 않고, 예측에 쓰는 설정과 정답별 모델을 구분합니다.
+        metadata = {
+            key: self.manifest.get(key)
+            for key in (
+                "run_id",
+                "mlflow_run_id",
+                "categorical",
+                "category_values",
+                "category_missing_token",
+            )
+        }
+        data = {
+            "algorithm": self.algorithm,
+            "profile": self.profile,
+            "columns": self.columns,
+            "training_months": self.training_months,
+            "encoding": metadata,
+            "models": {target: checksum(self.files[target]) for target in TARGETS},
+        }
+        return (
+            "model-"
+            + sha256(json.dumps(data, sort_keys=True).encode("utf-8")).hexdigest()
+        )
 
     @property
     def operator(self) -> Operator:
@@ -119,7 +148,7 @@ def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun
     roots = [(models_dir, "설정 모델 폴더")]
     if drive is not None:
         roots.insert(0, (drive / "models", "공유 Drive"))
-    runs, seen, versions = [], set(), set()
+    runs, seen, identities = [], set(), set()
     unavailable = 0
     for root, source in roots:
         for parent in (root, *(root / key for key in ALGORITHMS), root / "model_c"):
@@ -132,14 +161,13 @@ def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun
                 seen.add(path)
                 try:
                     run = read_model_run(folder, source)
+                    identity = run.identity
                 except (OSError, KeyError, TypeError, ValueError):
                     unavailable += 1
                     continue
-                if run.manifest.get("run_id") == run.version:
-                    version = (run.algorithm, run.version)
-                    if version in versions:
-                        continue
-                    versions.add(version)
+                if identity in identities:
+                    continue
+                identities.add(identity)
                 runs.append(run)
     return sorted(runs, key=lambda run: run.folder.name, reverse=True), unavailable
 
@@ -264,24 +292,47 @@ def read_inventory_comparison(report: object) -> dict | None:
 
 
 def evaluation_reports(
-    run: ModelRun, models_dir: Path, drive: Path | None
+    run: ModelRun,
+    models_dir: Path,
+    drive: Path | None,
+    *,
+    catalog: list[ModelRun] | None = None,
 ) -> dict[str, tuple[str, dict]]:
     roots = [models_dir]
     if drive is not None:
         roots.insert(0, drive / "models")
     reports = {}
     for root in roots:
-        for folder in (root / "evaluations" / run.version).glob("eval-*"):
-            key = f"evaluated:{run.version}:{folder.name}"
+        identity_folders = (root / "evaluations" / run.identity).glob("eval-*")
+        legacy_folders = tuple((root / "evaluations" / run.version).glob("eval-*"))
+        if legacy_folders and catalog is None:
+            catalog, _ = list_model_runs(models_dir, drive)
+        if legacy_folders and any(
+            item.version == run.version
+            and item.algorithm == run.algorithm
+            and item.profile == run.profile
+            and item.identity != run.identity
+            for item in catalog or ()
+        ):
+            legacy_folders = ()
+        for folder in (*identity_folders, *legacy_folders):
+            key = f"evaluated:{run.identity}:{folder.name}"
             if key in reports:
                 continue
             artifacts = artifacts_directory(folder)
             try:
                 manifest = read_json(artifacts / "manifest.json")
                 months = parse_months(manifest.get("validation_months", []))
+                identity = manifest.get("model_identity")
+                linked = (
+                    identity == run.identity
+                    if folder.parent.name == run.identity
+                    else identity is None
+                    and manifest.get("model_run_id") == run.version
+                )
                 if (
                     manifest.get("run_id") != folder.name
-                    or manifest.get("model_run_id") != run.version
+                    or not linked
                     or manifest.get("profile") != run.profile
                     or manifest.get("algorithm") != run.algorithm
                     or not months

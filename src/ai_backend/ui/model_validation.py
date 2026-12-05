@@ -40,12 +40,12 @@ def scan_validation_sources(
         if (report := saved_report(item)) is not None
     }
     for item in runs:
-        reports.update(evaluation_reports(item, models_dir, drive))
+        reports.update(evaluation_reports(item, models_dir, drive, catalog=runs))
     return runs, unavailable, roots, reports
 
 
 def saved_key(item: ModelRun) -> str:
-    return f"saved:{item.folder}"
+    return f"saved:{item.identity}"
 
 
 def validation_workspace(
@@ -300,7 +300,7 @@ def validation_workspace(
                     share_drive=root,
                 )
                 evaluation_id = report["evaluation_id"]
-                key = f"evaluated:{item.version}:{evaluation_id}"
+                key = f"evaluated:{item.identity}:{evaluation_id}"
                 label = f"{item.label} · 재검증 {first}~{last} · {operator.label} · {evaluation_id}"
                 new_reports[key] = (label, report)
                 message = f"검증 완료 · {first} ~ {last}"

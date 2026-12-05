@@ -8,16 +8,21 @@ import duckdb
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 from mlflow import MlflowClient
 
 from ai_backend.features.data_versions import dataset_checksum
-from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
+from ai_backend.features.registry import (
+    INVENTORY_COUNTS,
+    RENTAL_COUNTS,
+    TARGET_EVIDENCE_FILES,
+)
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
-from ai_backend.training.evaluate_model_c import evaluate_saved_model
+from ai_backend.training.evaluate_model_c import evaluate_saved_model, restore_xgboost
 from ai_backend.training.model_c_data import TARGETS, validation_months
 from ai_backend.training.model_catalog import (
     evaluation_reports,
@@ -102,10 +107,20 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         duckdb.sql(
             """
             SELECT '1' AS station_no, t AS bucket_start_kst, 0 AS rental_count, 0 AS return_count
-            FROM range(TIMESTAMP '2024-01-25 07:00', TIMESTAMP '2024-01-25 08:00',
+            FROM range(TIMESTAMP '2024-01-25 07:00', TIMESTAMP '2024-01-25 07:50',
                        INTERVAL '10 minutes') AS slots(t)
             """
         ).write_parquet(str(rentals / "2024-01.parquet"))
+        operations, coverage = (drive / path for path in TARGET_EVIDENCE_FILES)
+        operations.parent.mkdir(parents=True)
+        evidence = duckdb.sql(
+            """
+            SELECT '1' AS station_no, TIMESTAMP '2024-01-25 07:00' AS start_kst,
+                   TIMESTAMP '2024-01-25 08:00' AS end_kst
+            """
+        )
+        evidence.write_parquet(str(operations))
+        evidence.project("start_kst, end_kst").write_parquet(str(coverage))
         events = []
         result = train_model_c(
             datasets,
@@ -268,14 +283,14 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert rescored["inventory_comparison"] == comparison
         assert not rescored["record_warning"]
         eval_id = rescored["evaluation_id"]
-        eval_folder = drive / "models" / "evaluations" / result.name / eval_id
+        eval_folder = drive / "models" / "evaluations" / runs[0].identity / eval_id
         data = json.loads((eval_folder / "run.json").read_text(encoding="utf-8"))[
             "mlflow"
         ]
         assert data["tags"]["moduta.model_run_id"] == result.name
         assert data["tags"]["moduta.operator_id"] == "ai-02"
         evaluations = evaluation_reports(runs[0], root / "empty", drive)
-        label, saved = evaluations[f"evaluated:{result.name}:{eval_id}"]
+        label, saved = evaluations[f"evaluated:{runs[0].identity}:{eval_id}"]
         assert "팀원 B (ai-02)" in label
         assert saved["overall"] == report["overall"]
         assert saved["target_basis"] == RECORDED_TARGET_BASIS
@@ -351,8 +366,29 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
         record_to=models,
         tracking_dir=tracking,
     )
-    evaluation = models / "evaluations" / result.name / rescored["evaluation_id"]
+    evaluation = models / "evaluations" / runs[0].identity / rescored["evaluation_id"]
     assert_snapshot(evaluation / "manifest.json", rescored)
+    legacy = models / "evaluations" / result.name / "eval-legacy"
+    shutil.copytree(evaluation, legacy)
+    old_manifest = json.loads((legacy / "manifest.json").read_text(encoding="utf-8"))
+    del old_manifest["model_identity"]
+    old_manifest["run_id"] = legacy.name
+    (legacy / "manifest.json").write_text(json.dumps(old_manifest), encoding="utf-8")
+    assert len(evaluation_reports(runs[0], models, None)) == 2
+
+    drive = tmp_path / "drive"
+    other_model = drive / "models" / "lightgbm" / result.name
+    shutil.copytree(result, other_model)
+    (other_model / f"{TARGETS[0]}.txt").write_text(
+        "different weights", encoding="utf-8"
+    )
+    catalog, _ = list_model_runs(models, drive)
+    assert len(catalog) == 2 and len({item.identity for item in catalog}) == 2
+    foreign = next(item for item in catalog if item.folder == other_model)
+    assert not evaluation_reports(foreign, models, drive, catalog=catalog)
+    assert set(evaluation_reports(runs[0], models, drive, catalog=catalog)) == {
+        f"evaluated:{runs[0].identity}:{evaluation.name}"
+    }
 
 
 @pytest.mark.parametrize("failure", ["initialize", "log_param", "log_inputs"])
@@ -405,8 +441,13 @@ def test_tracking_failure_allows_local_training_only_when_optional(
     assert not list((tmp_path / "required").glob("run-*"))
 
 
-@pytest.mark.parametrize("algorithm", ["catboost", "xgboost"])
-def test_reloads_native_categorical_models(algorithm: str) -> None:
+@pytest.mark.parametrize(
+    ("algorithm", "integer_dtype"),
+    [("catboost", None), ("xgboost", "int64"), ("xgboost", "uint8")],
+)
+def test_reloads_native_categorical_models(
+    algorithm: str, integer_dtype: str | None
+) -> None:
     with TemporaryDirectory(prefix="moduta-") as temp:
         root = Path(temp)
         datasets, inventory = make_training_fixture(root)
@@ -437,7 +478,12 @@ def test_reloads_native_categorical_models(algorithm: str) -> None:
             from xgboost import XGBRegressor
 
             for key, values in categories.items():
-                frame[key] = pd.Categorical(frame[key], categories=values)
+                typed = (
+                    pd.Index(values, dtype=integer_dtype)
+                    if key == "weekday"
+                    else values
+                )
+                frame[key] = pd.Categorical(frame[key], categories=typed)
             model = XGBRegressor(
                 n_estimators=2, n_jobs=1, tree_method="hist", enable_categorical=True
             )
@@ -460,6 +506,15 @@ def test_reloads_native_categorical_models(algorithm: str) -> None:
         models, skipped = list_model_runs(root / "empty", root / "drive")
         assert not skipped and models[0].algorithm == algorithm
         assert models[0].operator.label == "미기록"
+        if algorithm == "xgboost":
+            batch = pa.RecordBatch.from_pandas(
+                frame.assign(
+                    station_no=frame["station_no"].astype("string"),
+                    weekday=frame["weekday"].astype("int64"),
+                )
+            )
+            predictions = restore_xgboost(models[0], threads=1).predict(batch)
+            np.testing.assert_allclose(predictions[TARGETS[0]], model.predict(frame))
         scores = evaluate_saved_model(
             models[0], datasets, "2024-02", "2024-02", inventory_dir=inventory
         )

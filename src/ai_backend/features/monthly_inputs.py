@@ -25,6 +25,7 @@ from ai_backend.features.registry import (
     SDOT_FEATURE_FILE,
     STATION_EVENTS,
     STATION_SNAPSHOTS,
+    TARGET_EVIDENCE_FILES,
     WEATHER_FILES,
 )
 from ai_backend.preprocessing.sdot import SDOT_PENDING
@@ -32,10 +33,6 @@ from ai_backend.preprocessing.transit_ridership_hourly import pending_publicatio
 
 TRANSIT_HISTORY_DAYS = 56
 WEATHER_LAG_MINUTES = 60
-TARGET_EVIDENCE_FILES = (
-    "processed/bike/seoul/features/station_operation_intervals.parquet",
-    "processed/bike/seoul/features/rental_collection_intervals.parquet",
-)
 # 교통·행사 매핑과 같이 기준월과 게시 다음 날 중 늦은 날부터 적용합니다.
 STATION_SNAPSHOTS_SQL = """
 WITH stations AS (

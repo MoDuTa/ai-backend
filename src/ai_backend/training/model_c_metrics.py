@@ -10,7 +10,11 @@ import lightgbm as lgb
 import numpy as np
 import pyarrow as pa
 
-from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
+from ai_backend.features.registry import (
+    INVENTORY_COUNTS,
+    RENTAL_COUNTS,
+    TARGET_EVIDENCE_FILES,
+)
 from ai_backend.training.inventory_benchmarks import (
     HISTORY_DAYS,
     InventoryScores,
@@ -223,6 +227,18 @@ def evaluate_months(
     if drive_root is not None:
         inventory_dir = inventory_dir or drive_root / INVENTORY_COUNTS
         rental_dir = rental_dir or drive_root / RENTAL_COUNTS
+    evidence = None
+    if rental_dir is not None:
+        operations, coverage = (
+            rental_dir.parent / "features" / Path(path).name
+            for path in TARGET_EVIDENCE_FILES
+        )
+        if operations.is_file() and coverage.is_file():
+            evidence = (operations, coverage)
+    if evidence is None and drive_root is not None:
+        operations, coverage = (drive_root / path for path in TARGET_EVIDENCE_FILES)
+        if operations.is_file() and coverage.is_file():
+            evidence = (operations, coverage)
     cutoff = month_end(months[-1])
     for month in months:
         if progress:
@@ -236,9 +252,9 @@ def evaluate_months(
                 and (inventory_dir / f"{month}.parquet").is_file()
             ):
                 use_history = load_history(
-                    db, rental_dir, date.fromisoformat(f"{month}-01")
+                    db, rental_dir, date.fromisoformat(f"{month}-01"), evidence=evidence
                 )
-        except (duckdb.Error, OSError) as exc:
+        except (duckdb.Error, OSError, ValueError) as exc:
             inventory_notes.append(
                 f"{month} 과거 대여·반납 집계를 읽지 못했습니다. {exc}"
             )

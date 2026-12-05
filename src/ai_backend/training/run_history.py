@@ -26,6 +26,7 @@ from ai_backend.training.inventory_benchmarks import METHODS
 EXPERIMENT = "moduta-model-c"
 RUN_TAG = "moduta.run_id"
 SOURCE_RUN_TAG = "moduta.source_mlflow_run_id"
+MODEL_IDENTITY_TAG = "moduta.model_identity"
 OPERATOR_TAG = "moduta.operator_id"
 OPERATOR_NAME_TAG = "moduta.operator_name"
 CONTEXT_TAG = "mlflow.data.context"
@@ -255,6 +256,7 @@ def tracked_run(
     params: dict,
     *,
     model_run_id: str | None = None,
+    model_identity: str | None = None,
 ) -> Iterator[TrackedRun]:
     client = tracking_client(directory)
     tags = {
@@ -263,6 +265,8 @@ def tracked_run(
     }
     if model_run_id:
         tags["moduta.model_run_id"] = model_run_id
+    if model_identity:
+        tags[MODEL_IDENTITY_TAG] = model_identity
     if operator.id:
         tags.update({OPERATOR_TAG: operator.id, "mlflow.user": operator.id})
         if operator.name:
@@ -384,6 +388,10 @@ def publish_run(folder: Path, drive: Path) -> Path:
             c in model_version for c in "/\\:"
         ):
             raise ValueError("원래 모델 실행 ID가 올바르지 않습니다.")
+        if identity := record["tags"].get(MODEL_IDENTITY_TAG):
+            if not re.fullmatch(r"model-[a-f0-9]{64}", identity):
+                raise ValueError("재검증 대상 모델 식별자가 올바르지 않습니다.")
+            model_version = identity
         parent = drive / "models" / "evaluations" / model_version
     else:
         parent = drive / "models" / algorithm

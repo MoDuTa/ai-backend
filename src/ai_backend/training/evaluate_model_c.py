@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 
+from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.training.model_c_data import (
     encoded_sql,
@@ -32,7 +33,7 @@ from ai_backend.training.model_c_metrics import (
     evaluate_months,
     lightgbm_scoring,
 )
-from ai_backend.training.model_catalog import ModelRun
+from ai_backend.training.model_catalog import ModelRun, read_model_run
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
     Operator,
@@ -162,11 +163,12 @@ def restore_xgboost(run: ModelRun, threads: int) -> ScoringFeatures:
         )
     ):
         raise ValueError("XGBoost manifest에 학습 시 사용한 범주 값이 필요합니다.")
-    models = {}
+    models_by_dtype = {}
     for target, path in run.files.items():
         model = xgb.Booster(params={"device": "cpu", "nthread": threads})
         try:
             model.load_model(path)
+            saved = model.get_categories(export_to_arrow=True).to_arrow() or []
         except xgb.core.XGBoostError as exc:
             raise ValueError(f"XGBoost 모델을 읽을 수 없습니다. {exc}") from exc
         model.set_param({"device": "cpu", "nthread": threads})
@@ -180,22 +182,49 @@ def restore_xgboost(run: ModelRun, threads: int) -> ScoringFeatures:
             raise ValueError(
                 "XGBoost 모델과 manifest의 피처 순서 또는 범주형 컬럼이 다릅니다."
             )
-        models[target] = model
+        integer_types = {
+            column: values.type.to_pandas_dtype()
+            for column, values in saved
+            if values is not None and pa.types.is_integer(values.type)
+        }
+        dtypes = tuple(integer_types.get(column) for column in categories)
+        models_by_dtype.setdefault(dtypes, {})[target] = model
     string_columns = tuple(
         key
         for key, values in categories.items()
         if values and isinstance(values[0], str)
     )
 
+    typed_models = [
+        (
+            {
+                column: pd.Index(values, dtype=dtype) if dtype is not None else values
+                for (column, values), dtype in zip(
+                    categories.items(), dtypes, strict=True
+                )
+            },
+            models,
+        )
+        for dtypes, models in models_by_dtype.items()
+    ]
+
     def predict(batch: pa.RecordBatch) -> dict[str, np.ndarray]:
         frame = model_frame(batch, run.columns)
-        for column, values in categories.items():
-            frame[column] = pd.Categorical(frame[column], categories=values)
+        raw_categories = {column: frame[column] for column in categories}
+        predictions = {}
         try:
-            data = xgb.DMatrix(frame, enable_categorical=True, nthread=threads)
-            return {key: model.predict(data) for key, model in models.items()}
+            for typed, models in typed_models:
+                for column, values in typed.items():
+                    frame[column] = pd.Categorical(
+                        raw_categories[column], categories=values
+                    )
+                data = xgb.DMatrix(frame, enable_categorical=True, nthread=threads)
+                predictions.update(
+                    {key: model.predict(data) for key, model in models.items()}
+                )
         except xgb.core.XGBoostError as exc:
             raise ValueError(f"XGBoost 예측을 실행할 수 없습니다. {exc}") from exc
+        return predictions
 
     return ScoringFeatures(
         raw_fields(run.columns, string_columns), "", len(run.columns), predict
@@ -226,6 +255,13 @@ def evaluate_saved_model(
         for month in months
     }
     target_basis = next(iter(target_bases)) if len(target_bases) == 1 else None
+    model_files = (run.artifact_dir / "manifest.json", *run.files.values())
+    versions = file_versions(model_files)
+    identity = run.identity
+    if read_model_run(run.folder, run.source).identity != identity:
+        raise ValueError(
+            "목록 조회 후 모델 파일이 변경됐습니다. 모델 목록을 새로고침하세요."
+        )
     threads = min(2, os.cpu_count() or 1)
     started = datetime.now(timezone(timedelta(hours=9)))
     evaluation_id = f"eval-{started:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
@@ -242,6 +278,7 @@ def evaluate_saved_model(
                 "validation_months": ",".join(months),
             },
             model_run_id=run.version,
+            model_identity=identity,
         )
         if record_to is not None
         else nullcontext()
@@ -271,6 +308,8 @@ def evaluate_saved_model(
             scoring = restore_catboost(run, threads)
         else:
             scoring = restore_xgboost(run, threads)
+        if file_versions(model_files) != versions:
+            raise ValueError("재검증을 준비하는 동안 모델 파일이 변경됐습니다.")
         staged, observed, inputs = {}, 0, []
         cutoff = month_end(months[-1])
         for month in months:
@@ -321,6 +360,7 @@ def evaluate_saved_model(
                 "schema_version": 1,
                 "run_id": evaluation_id,
                 "model_run_id": run.version,
+                "model_identity": identity,
                 "mlflow_run_id": tracking.id,
                 "operator_id": operator.id or None,
                 "operator_name": operator.name or None,
@@ -333,7 +373,7 @@ def evaluate_saved_model(
             }
             result["evaluation_id"] = evaluation_id
             result["record_warning"] = store_evaluation(
-                record_to / "evaluations" / run.version,
+                record_to / "evaluations" / identity,
                 manifest,
                 result,
                 tracking,
