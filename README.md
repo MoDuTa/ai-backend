@@ -115,7 +115,7 @@ uv run --locked --env-file .env python -m ai_backend.ui.dashboard
 - **모델 버전**은 모델 C 파일 4개를 묶는 모두타 `run_id`입니다. 로컬 `data/models/model_c/run-*/`의 기존 레이아웃에 `run.json`을 추가합니다. 공유 Drive가 연결돼 있으면 `bike-ai/models/lightgbm/run-*/`에 MLflow 내보내기 형식의 `run.json`과 `artifacts/`를 게시합니다.
 - **재검증 이력**은 원래 모델 버전에 연결된 새 실행으로 기록합니다. 공유 Drive의 `bike-ai/models/evaluations/<모델 실행 ID>/eval-*/`에서 읽어 다시 접속한 웹에서도 비교할 수 있습니다.
 
-다른 PC의 웹은 공유 Drive 파일에서 실행 이력을 조회합니다. 자신의 로컬 MLflow에도 복원하려면 공유 실행 폴더를 지정합니다. 가져올 때 새 MLflow ID가 발급되며, 모두타 실행 ID와 원래 실행 시각을 유지합니다. 같은 실행을 다시 가져오면 기존 MLflow 실행을 재사용합니다.
+다른 PC의 웹은 공유 Drive 파일에서 실행 이력을 조회합니다. 자신의 로컬 MLflow에도 복원하려면 공유 실행 폴더를 지정합니다. 가져올 때 새 MLflow ID가 발급되며, 모두타 실행 ID와 원래 실행 시각을 유지합니다. 같은 원본 MLflow 실행을 다시 가져오면 해당 가져오기 기록을 재사용합니다. Drive와 로컬 MLflow에서 필수 산출물을 확인한 뒤 완료를 기록하며, 누락된 파일이 동기화되면 다시 가져올 수 있습니다.
 
 ```powershell
 uv run --locked --env-file .env python -m ai_backend.training.run_history import "<공유 Drive 실행 폴더>"
@@ -123,6 +123,8 @@ uv run --locked --env-file .env python -m ai_backend.training.run_history publis
 ```
 
 두 번째 명령은 Drive 게시에 실패했을 때 로컬의 완료 실행을 다시 공유하는 데 사용합니다. 기본 위치의 추적 데이터를 MLflow 웹 UI로 열려면 `uv run --locked mlflow ui --backend-store-uri sqlite:///data/mlflow/tracking.db`를 실행합니다.
+
+웹 학습 탭과 학습 CLI는 MLflow 추적에 실패하면 경고를 표시하고 모델과 검증 결과를 로컬에 저장합니다. Drive 자동 게시에는 MLflow 완료 기록이 필요합니다. Prefect 통합 워크플로우는 학습 단계의 추적 오류를 실패로 기록합니다.
 
 모델 비교의 실행 목록에는 저장된 정답 기준을 함께 표시합니다. 여러 실행을 고른 경우 기준이 다르거나 미기록인 실행이 있으면 평가 표본을 확인하라는 안내가 표시됩니다.
 

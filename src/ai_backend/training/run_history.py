@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import time
 from collections.abc import Iterator
@@ -18,12 +19,13 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param, RunT
 from mlflow.exceptions import MlflowException
 from sqlalchemy.exc import SQLAlchemyError
 
-from ai_backend.features.data_versions import checksum, dataset_checksum
+from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
 
 EXPERIMENT = "moduta-model-c"
 RUN_TAG = "moduta.run_id"
+SOURCE_RUN_TAG = "moduta.source_mlflow_run_id"
 OPERATOR_TAG = "moduta.operator_id"
 OPERATOR_NAME_TAG = "moduta.operator_name"
 CONTEXT_TAG = "mlflow.data.context"
@@ -421,21 +423,60 @@ def import_run(folder: Path, directory: Path) -> str:
         char.isascii() and (char.isalnum() or char == "-") for char in original_id
     ):
         raise ValueError("모두타 실행 ID가 올바르지 않습니다.")
+    source_id = info["run_id"]
+    if not isinstance(source_id, str) or not re.fullmatch(r"[0-9a-f]{32}", source_id):
+        raise ValueError("원본 MLflow 실행 ID가 올바르지 않습니다.")
+    if info["status"] != "FINISHED":
+        raise ValueError("완료된 공유 실행만 가져올 수 있습니다.")
+    artifacts = folder / "artifacts"
+    if not artifacts.is_dir():
+        raise ValueError("공유 실행의 artifacts 폴더가 누락됐습니다.")
+    is_evaluation = original_id.startswith("eval-")
+    files = artifacts_to_publish(folder, is_evaluation)
+    versions = file_versions(files)
+    required = {path.name: path.stat().st_size for path in files}
+    if not all(required.values()):
+        raise ValueError("아직 동기화되지 않았거나 비어 있는 산출물이 있습니다.")
+    for name in ("manifest.json", "metrics.json"):
+        document = json.loads((artifacts / name).read_text(encoding="utf-8"))
+        id_key = (
+            "evaluation_id" if is_evaluation and name == "metrics.json" else "run_id"
+        )
+        if not isinstance(document, dict) or document.get(id_key) != original_id:
+            raise ValueError(f"공유 실행과 산출물의 실행 ID가 다릅니다. {name}")
+
     client = tracking_client(directory)
     experiment = experiment_id(client, directory)
+
+    def complete(run_id: str) -> bool:
+        sizes = {
+            item.path: item.file_size
+            for item in client.list_artifacts(run_id)
+            if not item.is_dir
+        }
+        return all(sizes.get(name) == size for name, size in required.items())
+
     with output_lock(directory / ".import.lock"):
         matches = client.search_runs(
-            [experiment], f"tags.`{RUN_TAG}` = '{original_id}'", max_results=1
+            [experiment],
+            f"tags.`{RUN_TAG}` = '{original_id}' AND tags.`{SOURCE_RUN_TAG}` = '{source_id}'",
+            max_results=1,
         )
-        if matches and matches[0].info.status == "FINISHED":
-            return matches[0].info.run_id
+        if matches:
+            existing = matches[0].info
+            if (
+                existing.status == "FINISHED"
+                and complete(existing.run_id)
+                and file_versions(files) == versions
+            ):
+                return existing.run_id
         run = (
             matches[0]
             if matches
             else client.create_run(
                 experiment,
                 start_time=info["start_time"],
-                tags=tags,
+                tags={**tags, SOURCE_RUN_TAG: source_id},
                 run_name=info["run_name"],
             )
         )
@@ -462,7 +503,11 @@ def import_run(folder: Path, directory: Path) -> str:
                     for item in data["inputs"]["dataset_inputs"]
                 ],
             )
-            client.log_artifacts(restored.id, str(folder / "artifacts"))
+            client.log_artifacts(restored.id, str(artifacts))
+            if file_versions(files) != versions or not complete(restored.id):
+                raise ValueError(
+                    "공유 산출물의 동기화 상태가 바뀌었습니다. 다시 실행하세요."
+                )
             client.set_terminated(
                 restored.id, status=info["status"], end_time=info["end_time"]
             )

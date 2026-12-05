@@ -9,6 +9,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import pytest
+from mlflow import MlflowClient
 
 from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
@@ -24,6 +25,7 @@ from ai_backend.training.model_catalog import (
     saved_report,
 )
 from ai_backend.training.run_history import (
+    SOURCE_RUN_TAG,
     Operator,
     import_run,
     list_training_failures,
@@ -187,15 +189,49 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
             f"features-base/{month}" for month in ("2024-01", "2024-02", "2024-03")
         }
         assert all(len(item["sha256"]) == 64 for item in manifest["datasets"])
-        restored_id = import_run(folder, root / "other-tracking")
+        other_tracking = root / "other-tracking"
+        with (
+            pytest.raises(ValueError, match="로컬 학습 실패"),
+            tracked_run(
+                other_tracking,
+                result.name,
+                datetime(2024, 1, 1, tzinfo=UTC),
+                Operator("local-failed", "로컬 실행자"),
+                {"rounds": 99},
+            ) as failed,
+        ):
+            raise ValueError("로컬 학습 실패")
+        [failed_run] = list_training_failures(other_tracking)
+        assert failed_run.mlflow_run_id == failed.id
+
+        model_name = f"{TARGETS[0]}.txt"
+        remote_model = folder / "artifacts" / model_name
+        contents = remote_model.read_bytes()
+        remote_model.unlink()
+        with pytest.raises(ValueError, match="산출물|누락"):
+            import_run(folder, other_tracking)
+        restored_client = tracking_client(other_tracking)
+        assert not restored_client.search_runs(
+            [restored_client.get_run(failed.id).info.experiment_id],
+            "attributes.status = 'FINISHED'",
+        )
+        remote_model.write_bytes(contents)
+
+        restored_id = import_run(folder, other_tracking)
         assert restored_id != recorded.info.run_id
-        assert import_run(folder, root / "other-tracking") == restored_id
-        restored_client = tracking_client(root / "other-tracking")
+        assert restored_id != failed.id
+        assert import_run(folder, other_tracking) == restored_id
+        Path(restored_client.download_artifacts(restored_id, model_name)).unlink()
+        assert import_run(folder, other_tracking) == restored_id
+        assert restored_client.get_run(failed.id).info.status == "FAILED"
         restored = restored_client.get_run(restored_id)
         assert restored.info.start_time == recorded.info.start_time
         assert restored.info.end_time == recorded.info.end_time
         assert restored.data.metrics == recorded.data.metrics
-        assert restored.data.tags == recorded.data.tags
+        assert restored.data.tags == {
+            **recorded.data.tags,
+            SOURCE_RUN_TAG: recorded.info.run_id,
+        }
         assert {
             item.dataset.name: item.to_dictionary()
             for item in restored.inputs.dataset_inputs
@@ -244,6 +280,8 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert saved["overall"] == report["overall"]
         assert saved["target_basis"] == RECORDED_TARGET_BASIS
         assert saved["inventory_comparison"] == comparison
+        imported_evaluation = import_run(eval_folder, root / "other-tracking")
+        assert restored_client.get_run(imported_evaluation).info.status == "FINISHED"
         with pytest.raises(ValueError, match="앞서야"):
             evaluate_saved_model(runs[0], shared, "2024-01", "2024-01")
 
@@ -315,6 +353,56 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
     )
     evaluation = models / "evaluations" / result.name / rescored["evaluation_id"]
     assert_snapshot(evaluation / "manifest.json", rescored)
+
+
+@pytest.mark.parametrize("failure", ["initialize", "log_param", "log_inputs"])
+def test_tracking_failure_allows_local_training_only_when_optional(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, _ = make_training_fixture(tmp_path)
+    tracking, drive = tmp_path / "tracking", tmp_path / "drive"
+    drive.mkdir()
+    if failure == "initialize":
+        tracking.touch()
+    else:
+
+        def unavailable(*args, **kwargs) -> None:
+            raise OSError("MLflow 저장소 연결 실패")
+
+        monkeypatch.setattr(MlflowClient, failure, unavailable)
+
+    selection = Selection("features-base", ("2024-01",), "2024-02", "2024-02")
+    events = []
+    result = train_model_c(
+        datasets,
+        tmp_path / "models",
+        selection,
+        rounds=1,
+        tracking_dir=tracking,
+        share_drive=drive,
+        progress=events.append,
+    )
+    manifest = json.loads((result / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["mlflow_run_id"] is None
+    assert len(manifest["datasets"]) == 2
+    assert all((result / file).is_file() for file in manifest["models"].values())
+    assert (result / "metrics.json").is_file()
+    assert not (result / "run.json").exists()
+    assert not (drive / "models").exists()
+    assert events[-1].stage == "done" and "MLflow 기록" in events[-1].message
+
+    with pytest.raises(OSError):
+        train_model_c(
+            datasets,
+            tmp_path / "required",
+            selection,
+            rounds=1,
+            tracking_dir=tracking,
+            share_drive=drive,
+            require_tracking=True,
+        )
+    assert not list((tmp_path / "required").glob("run-*"))
 
 
 @pytest.mark.parametrize("algorithm", ["catboost", "xgboost"])

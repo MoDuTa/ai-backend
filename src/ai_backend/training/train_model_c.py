@@ -5,7 +5,7 @@ import json
 import os
 import re
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -165,14 +165,34 @@ def train_model_c(
         "num_threads": threads,
     }
     warning = None
+    tracking = None
 
-    with (
-        tracked_run(
-            tracking_dir or local_tracking_dir(), run_id, created_at, operator, params
-        ) as tracking,
-        ExitStack() as temporary,
-    ):
-        tracking.stage = "data"
+    @contextmanager
+    def record_history():
+        nonlocal tracking, warning
+        try:
+            yield
+        except HISTORY_ERRORS as exc:
+            if require_tracking:
+                raise
+            if tracking is not None:
+                tracking.fail(exc)
+            tracking = None
+            warning = f"MLflow 기록·내보내기 실패 · {exc}"
+
+    with ExitStack() as temporary:
+        with record_history():
+            tracking = temporary.enter_context(
+                tracked_run(
+                    tracking_dir or local_tracking_dir(),
+                    run_id,
+                    created_at,
+                    operator,
+                    params,
+                )
+            )
+        if tracking is not None:
+            tracking.stage = "data"
         if rounds < 1:
             raise ValueError("학습 반복 횟수는 1 이상이어야 합니다.")
         sources = output_profiles(dataset_dir).get(selection.profile, {})
@@ -183,9 +203,14 @@ def train_model_c(
         target_basis = validate_target_basis(sources, months)
         valid_start = date.fromisoformat(f"{validation[0]}-01")
         valid_end = month_end(validation[-1])
-        tracking.client.log_param(
-            tracking.id, "validation_months", ",".join(validation), synchronous=True
-        )
+        if tracking is not None:
+            with record_history():
+                tracking.client.log_param(
+                    tracking.id,
+                    "validation_months",
+                    ",".join(validation),
+                    synchronous=True,
+                )
         scratch = Path(
             temporary.enter_context(TemporaryDirectory(prefix="moduta-fit-"))
         )
@@ -238,7 +263,9 @@ def train_model_c(
                     raise ValueError(
                         f"학습 준비 중 {month} 입력 파일이 변경됐습니다. 다시 실행하세요."
                     )
-            tracking.client.log_inputs(tracking.id, datasets=inputs)
+            if tracking is not None:
+                with record_history():
+                    tracking.client.log_inputs(tracking.id, datasets=inputs)
             train_counts = {
                 target: sum(counts[month][target] for month in training)
                 for target in TARGETS
@@ -255,7 +282,8 @@ def train_model_c(
                         f"{period}에 사용할 유효 정답이 없습니다. {', '.join(empty)}"
                     )
 
-            tracking.stage = "fit"
+            if tracking is not None:
+                tracking.stage = "fit"
             train_files = [str(staged[month]) for month in training]
             encoding = load_encoding(db, train_files, columns)
             fields, joins = encoded_sql(columns, encoding)
@@ -297,7 +325,8 @@ def train_model_c(
                 model.save_model(str(saved / f"{target}.txt"))
                 models[target] = model
 
-            tracking.stage = "score"
+            if tracking is not None:
+                tracking.stage = "score"
             metrics = evaluate_months(
                 db,
                 {month: validation_sources[month][0] for month in validation},
@@ -312,12 +341,13 @@ def train_model_c(
                 drive_root=share_drive,
             )
 
-        tracking.stage = "save"
+        if tracking is not None:
+            tracking.stage = "save"
         report(Progress("save", "모델과 검증 결과 저장 중", 4, 1))
         manifest = {
             "schema_version": 1,
             "run_id": run_id,
-            "mlflow_run_id": tracking.id,
+            "mlflow_run_id": tracking.id if tracking is not None else None,
             "operator_id": operator.id or None,
             "operator_name": operator.name or None,
             "algorithm": "lightgbm",
@@ -344,15 +374,14 @@ def train_model_c(
                 json.dumps(content, ensure_ascii=False, indent=2, allow_nan=False),
                 encoding="utf-8",
             )
-        tracking.stage = "tracking"
-        try:
-            tracking.finish(saved, metrics, train_counts)
-        except HISTORY_ERRORS as exc:
-            if require_tracking:
-                raise
-            tracking.fail(exc)
-            warning = f"MLflow 기록·내보내기 실패 · {exc}"
-        tracking.stage = "save"
+        if tracking is not None:
+            tracking.stage = "tracking"
+            with record_history():
+                tracking.finish(saved, metrics, train_counts)
+            if tracking is not None:
+                tracking.stage = "save"
+            else:
+                (saved / "run.json").unlink(missing_ok=True)
         saved.rename(destination)
     if share_drive is not None and warning is None:
         try:
