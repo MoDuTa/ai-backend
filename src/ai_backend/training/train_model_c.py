@@ -150,7 +150,7 @@ def train_model_c(
     created_at = datetime.now(timezone(timedelta(hours=9)))
     if run_id is None:
         run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
-    elif not re.fullmatch(r"run-\d{8}-\d{6}-[a-f0-9]{8}", run_id):
+    elif not re.fullmatch(r"run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}", run_id):
         raise ValueError("학습 실행 ID 형식을 확인하세요.")
     destination = models_dir / run_id
     if destination.exists():

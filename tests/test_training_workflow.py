@@ -1,10 +1,13 @@
 import errno
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import UUID
 
 import duckdb
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import pytest
 from prefect.client.orchestration import get_client
 from prefect.testing.utilities import prefect_test_harness
@@ -15,8 +18,12 @@ from ai_backend.features.registry import (
     RENTAL_COUNTS,
     STATION_SNAPSHOTS,
 )
-from ai_backend.flows import training_pipeline
-from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
+from ai_backend.flows import training_pipeline, workflow_state
+from ai_backend.flows.workflow_state import (
+    WorkflowRecord,
+    WorkflowRequest,
+    create_workflow,
+)
 from ai_backend.preprocessing.migrate_regions import MANIFEST, migrate
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import publish_run
@@ -135,9 +142,22 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
                 Path(request.datasets) / request.profile / "2024-06" / "targets.parquet"
             )
             contents = targets.read_bytes()
-            targets.write_bytes(contents + b"changed")
+            table = pq.read_table(targets)
+            column = "target_rental_0_30"
+            changed = table.set_column(
+                table.schema.get_field_index(column),
+                table.schema.field(column),
+                pc.add(table[column], 1),
+            )
+            assert not changed[column].equals(table[column])
             try:
-                with pytest.raises(RuntimeError, match="체크섬|Parquet"):
+                pq.write_table(changed, targets)
+                assert pq.read_schema(targets) == table.schema
+                assert pq.read_metadata(targets).num_rows == table.num_rows
+                with pytest.raises(
+                    RuntimeError,
+                    match="학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다",
+                ):
                     training_pipeline.execute_workflow(job)
             finally:
                 targets.write_bytes(contents)
@@ -184,3 +204,29 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
                 and states[1].is_failed()
                 and states[2].is_completed()
             )
+
+
+def test_workflow_keeps_previous_record_and_cleans_up_on_close_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = WorkflowRecord(tmp_path, "workflow-20240501-123456-12345678")
+    record.path.parent.mkdir()
+    record.write({"status": "pending"})
+    original = workflow_state.NamedTemporaryFile
+
+    @contextmanager
+    def fail_on_close(*args, **kwargs):
+        with original(*args, **kwargs) as stream:
+            yield stream
+        raise OSError(errno.EIO, "temporary file close failed")
+
+    monkeypatch.setattr(workflow_state, "NamedTemporaryFile", fail_on_close)
+    with pytest.raises(OSError, match="close failed"):
+        record.write({"status": "completed"})
+    assert record.read() == {"status": "pending"}
+    assert not list(record.path.parent.glob(".workflow-*"))
+
+
+def test_workflow_rejects_non_ascii_run_id(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="워크플로우 ID"):
+        WorkflowRecord(tmp_path, "workflow-２０２４０５０１-123456-12345678")

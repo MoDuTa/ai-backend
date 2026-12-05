@@ -441,6 +441,16 @@ def test_tracking_failure_allows_local_training_only_when_optional(
     assert not list((tmp_path / "required").glob("run-*"))
 
 
+def test_training_rejects_non_ascii_run_id(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="학습 실행 ID"):
+        train_model_c(
+            tmp_path / "datasets",
+            tmp_path / "models",
+            Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+            run_id="run-２０２４０１０１-000000-00000001",
+        )
+
+
 @pytest.mark.parametrize(
     ("algorithm", "integer_dtype"),
     [("catboost", None), ("xgboost", "int64"), ("xgboost", "uint8")],

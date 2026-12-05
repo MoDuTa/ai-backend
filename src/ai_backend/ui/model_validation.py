@@ -62,6 +62,7 @@ def validation_workspace(
     selected: ModelRun | None = None
     scanning = False
     busy = False
+    update_submit: Callable[[], None] | None = None
 
     with ui.element("main").classes("catalog-layout validation-layout"):
         with ui.element("section").classes("dashboard-card"):
@@ -136,6 +137,8 @@ def validation_workspace(
             draw_detail()
 
     def draw_detail() -> None:
+        nonlocal update_submit
+        update_submit = None
         detail.clear()
         item = selected
         with detail:
@@ -243,7 +246,7 @@ def validation_workspace(
 
         def update_button() -> None:
             submit.set_enabled(
-                not busy
+                not (busy or scanning)
                 and bool(start.value and end.value and start.value <= end.value)
             )
 
@@ -261,10 +264,12 @@ def validation_workspace(
             path, first, last = location.value, start.value, end.value
             if (
                 busy
+                or scanning
                 or selected is not item
                 or path not in choices
                 or not first
                 or not last
+                or first > last
             ):
                 return
             busy = True
@@ -329,6 +334,7 @@ def validation_workspace(
         start.on_value_change(update_button)
         end.on_value_change(update_button)
         submit.on_click(validate)
+        update_submit = update_button
         choose_months()
 
     async def reload() -> None:
@@ -336,18 +342,22 @@ def validation_workspace(
         if scanning or busy:
             return
         scanning = True
+        if update_submit is not None:
+            update_submit()
         refresh.disable()
         operator_filter.disable()
         drive = get_drive()
         summary.set_text("모델 목록 확인 중…")
         try:
-            models, unavailable, dataset_roots, stored = await run.io_bound(
+            scanned = await run.io_bound(
                 scan_validation_sources,
                 models_dir,
                 output_dir,
                 drive,
             )
-            labels = await run.io_bound(custom_labels, drive)
+            scanned_labels = await run.io_bound(custom_labels, drive)
+            models, unavailable, dataset_roots, stored = scanned
+            labels = scanned_labels
         except (OSError, ValueError) as exc:
             summary.set_text(f"모델 목록을 읽지 못했습니다. {exc}")
             return
@@ -355,6 +365,8 @@ def validation_workspace(
             scanning = False
             refresh.enable()
             operator_filter.enable()
+            if update_submit is not None:
+                update_submit()
         if selected:
             selected = next(
                 (item for item in models if item.folder == selected.folder), None

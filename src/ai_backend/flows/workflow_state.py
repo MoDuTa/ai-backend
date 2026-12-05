@@ -17,7 +17,7 @@ from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.run_history import Operator
 
 DEFAULT_WORKFLOWS_DIR = Path("data/workflows")
-JOB_ID = re.compile(r"workflow-\d{8}-\d{6}-[a-f0-9]{8}")
+JOB_ID = re.compile(r"workflow-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}")
 LABELS = {
     "prepare": "정제",
     "dataset": "학습셋 생성",
@@ -93,21 +93,17 @@ class WorkflowRecord:
 
     def write(self, data: dict) -> None:
         # 브라우저가 조회할 때 항상 앞 버전 또는 새 버전 전체를 읽습니다.
-        with NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=self.path.parent,
-            prefix=".workflow-",
-            delete=False,
-        ) as stream:
-            pending = Path(stream.name)
-            try:
-                json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            except Exception:
-                stream.close()
-                pending.unlink(missing_ok=True)
-                raise
+        pending = None
         try:
+            with NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.path.parent,
+                prefix=".workflow-",
+                delete=False,
+            ) as stream:
+                pending = Path(stream.name)
+                json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
             for attempt in range(5):
                 try:
                     os.replace(pending, self.path)
@@ -121,7 +117,8 @@ class WorkflowRecord:
                         raise
                     sleep(0.05)
         finally:
-            pending.unlink(missing_ok=True)
+            if pending is not None:
+                pending.unlink(missing_ok=True)
 
     def update(self, **values: object) -> None:
         self.write({**self.read(), **values})
