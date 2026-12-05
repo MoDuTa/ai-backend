@@ -27,6 +27,7 @@ from ai_backend.features.registry import (
     STATION_SNAPSHOTS,
     WEATHER_FILES,
 )
+from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 
 TRANSIT_HISTORY_DAYS = 56
@@ -242,7 +243,7 @@ def find_month_inputs(
             end,
         ):
             files["events"] = (*schedule, *venues)
-        if sdot:
+        if sdot and not (sdot[0].parent / SDOT_PENDING).exists():
             metadata = sdot[0].parent / "manifest.json"
             if sdot_manifest_matches(metadata, start) and matching_rows(
                 db,

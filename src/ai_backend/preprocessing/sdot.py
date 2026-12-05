@@ -12,12 +12,14 @@ import pandas as pd
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
+from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.features.registry import (
     SDOT_FEATURE_FILE,
     SDOT_HISTORY_DAYS,
     SOURCES,
     STATION_SNAPSHOTS,
 )
+from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.preprocessing.station_transit_map import (
     bike_snapshots,
     latest_snapshot,
@@ -26,6 +28,7 @@ from ai_backend.preprocessing.station_transit_map import (
 
 RELEASE_LAG_DAYS = 8
 DEFAULT_RADIUS_M = 500
+SDOT_PENDING = ".sdot.pending"
 OBSERVATION_COLUMNS = ["시리얼", "측정시간", "방문자수", "등록일"]
 WEEK = re.compile(
     r"S-DoT_WALK_(20\d{2})\.(\d{2})\.(\d{2})-(\d{2})\.(\d{2})\.csv", re.IGNORECASE
@@ -224,6 +227,95 @@ def station_profiles(
     return pd.concat(parts, ignore_index=True)
 
 
+def observation_sources(
+    drive: Path, first: date, stamp: date, release_lag: int
+) -> tuple[date, tuple[Path, ...]]:
+    earliest = max(first - timedelta(days=SDOT_HISTORY_DAYS), stamp + timedelta(days=1))
+    return earliest, (
+        drive / STATION_SNAPSHOTS,
+        *available_weeks(drive, earliest, first, release_lag),
+    )
+
+
+def source_checksums(drive: Path, paths: tuple[Path, ...]) -> dict[str, str]:
+    return {
+        path.relative_to(drive).as_posix(): checksum(path)
+        for path in paths
+        if path.is_relative_to(drive)
+    }
+
+
+def refresh_foot_traffic(
+    drive: Path, month: str, output_dir: Path, *, prepare_missing: bool
+) -> bool:
+    """재사용 가능한 산출물과 원본을 확인하고, 필요하면 월 결과를 복구합니다."""
+    destination = output_dir / month
+    features = destination / "features.parquet"
+    try:
+        metadata = json.loads(
+            (destination / "manifest.json").read_text(encoding="utf-8")
+        )
+    except (FileNotFoundError, ValueError):
+        metadata = {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    release_lag = metadata.get("weekly_release_lag_days", RELEASE_LAG_DAYS)
+    if type(release_lag) is not int or release_lag < 0:
+        release_lag = RELEASE_LAG_DAYS
+    radius = metadata.get("radius_m", DEFAULT_RADIUS_M)
+    if not isinstance(radius, (int, float)) or not math.isfinite(radius) or radius <= 0:
+        radius = DEFAULT_RADIUS_M
+    first = date.fromisoformat(f"{month}-01")
+    location_file = published = None
+    external = metadata.get("external_location_file")
+    if external:
+        stamp = date.fromisoformat(metadata["location_publication_date"])
+    else:
+        if name := metadata.get("locations_override"):
+            location_file = drive / name
+            if not location_file.resolve().is_relative_to(drive.resolve()):
+                raise ValueError("S-DoT 위치 기준판이 공유 Drive 밖을 가리킵니다.")
+            published = date.fromisoformat(metadata["location_publication_date"])
+        selected, stamp = choose_locations(drive, first, location_file, published)
+    earliest, paths = observation_sources(drive, first, stamp, release_lag)
+    sources = paths if external else (selected, *paths)
+    if (
+        metadata.get("month") == month
+        and metadata.get("history_start") == earliest.isoformat()
+        and metadata.get("history_end_exclusive") == first.isoformat()
+        and metadata.get("location_publication_date") == stamp.isoformat()
+        and stamp < first
+        and features.is_file()
+        and not (destination / SDOT_PENDING).exists()
+        and metadata.get("source_checksums")
+        and metadata.get("features_sha256") == checksum(features)
+    ):
+        versions = file_versions(sources)
+        current = source_checksums(drive, sources)
+        if (
+            file_versions(sources) == versions
+            and current == metadata["source_checksums"]
+        ):
+            return False
+    if external:
+        raise ValueError(
+            f"{month} S-DoT에 사용한 외부 센서 위치 파일을 지정해 --refresh로 다시 정제하세요."
+        )
+    if not prepare_missing:
+        raise ValueError(f"{month} S-DoT 산출물이 불완전하거나 원본이 바뀌었습니다.")
+    build_foot_traffic(
+        drive,
+        month,
+        output_dir,
+        locations=location_file,
+        published=published,
+        radius=radius,
+        release_lag=release_lag,
+        refresh=True,
+    )
+    return True
+
+
 def build_foot_traffic(
     drive: Path,
     month: str,
@@ -233,18 +325,22 @@ def build_foot_traffic(
     published: date | None = None,
     radius: float = DEFAULT_RADIUS_M,
     release_lag: int = RELEASE_LAG_DAYS,
+    refresh: bool = False,
 ) -> Path:
     first = date.fromisoformat(f"{month}-01")
     end = (first + timedelta(days=32)).replace(day=1)
     if not math.isfinite(radius) or radius <= 0 or release_lag < 0:
         raise ValueError("센서 검색 반경은 양수, 공개 시차는 0일 이상이어야 합니다.")
     location_file, stamp = choose_locations(drive, first, locations, published)
-    earliest = max(first - timedelta(days=SDOT_HISTORY_DAYS), stamp + timedelta(days=1))
-    paths = available_weeks(drive, earliest, first, release_lag)
-    station_file = drive / STATION_SNAPSHOTS
+    earliest, (station_file, *paths) = observation_sources(
+        drive, first, stamp, release_lag
+    )
     destination = output_dir / month
-    if destination.exists():
+    if destination.exists() and not refresh:
         raise FileExistsError(f"이미 생성된 S-DoT 월입니다. {destination}")
+    sources = (location_file, station_file, *paths)
+    versions = file_versions(sources)
+    checksums = source_checksums(drive, sources)
     features = station_profiles(
         station_file,
         read_locations(location_file),
@@ -263,24 +359,40 @@ def build_foot_traffic(
         "station_count": int(features["station_no"].nunique()),
         "sensor_count": int(features["sensor_id"].nunique()),
         "rows": len(features),
-        "sources": [
-            path.relative_to(drive).as_posix()
-            for path in (location_file, station_file, *paths)
-            if path.is_relative_to(drive)
-        ],
+        "sources": list(checksums),
+        "source_checksums": checksums,
     }
     if not location_file.is_relative_to(drive):
         metadata["external_location_file"] = location_file.name
+    elif locations is not None:
+        metadata["locations_override"] = location_file.relative_to(drive).as_posix()
     output_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output_dir, prefix=".sdot-") as temp:
         pending = Path(temp)
         features.to_parquet(
             pending / "features.parquet", index=False, compression="zstd"
         )
+        metadata["features_sha256"] = checksum(pending / "features.parquet")
         (pending / "manifest.json").write_text(
             json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        pending.rename(destination)
+        with output_lock(output_dir / f".sdot-{month}.lock"):
+            if file_versions(sources) != versions:
+                raise ValueError("S-DoT 정제 중 원본이 변경됐습니다. 다시 실행하세요.")
+            if destination.is_symlink():
+                raise ValueError(
+                    f"S-DoT 정제 결과가 심볼릭 링크를 가리킵니다. {destination}"
+                )
+            if not destination.exists():
+                pending.rename(destination)
+            elif refresh:
+                marker = destination / SDOT_PENDING
+                marker.touch()
+                for name in ("features.parquet", "manifest.json"):
+                    (pending / name).replace(destination / name)
+                marker.unlink()
+            else:
+                raise FileExistsError(f"이미 생성된 S-DoT 월입니다. {destination}")
     return destination
 
 
@@ -293,6 +405,9 @@ def main() -> None:
     parser.add_argument("--locations-published", type=date.fromisoformat)
     parser.add_argument("--radius-m", type=float, default=DEFAULT_RADIUS_M)
     parser.add_argument("--release-lag-days", type=int, default=RELEASE_LAG_DAYS)
+    parser.add_argument(
+        "--refresh", action="store_true", help="기존 월 정제 결과 복구·갱신"
+    )
     args = parser.parse_args()
     if args.locations_published and not args.locations_file:
         parser.error("--locations-published는 --locations-file과 함께 지정하세요.")
@@ -306,6 +421,7 @@ def main() -> None:
             published=args.locations_published,
             radius=args.radius_m,
             release_lag=args.release_lag_days,
+            refresh=args.refresh,
         )
     except (OSError, ValueError, InvalidFileException) as exc:
         parser.exit(1, f"오류: {exc}\n")

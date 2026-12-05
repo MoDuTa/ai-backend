@@ -21,6 +21,7 @@ REGION_LABELS = {
     "yeosu": "여수",
 }
 NATIONWIDE = Path("raw/bike/nationwide")
+NATIONWIDE_SNAPSHOT = re.compile(r"20\d\d-\d\d-\d\d")
 NON_DATA_DIRS = {"config", "training_sets", "models", "evaluation", "metadata"}
 
 
@@ -74,3 +75,45 @@ def is_regional_source(relative: PurePosixPath, region: str) -> bool:
     if parts[:2] == ("regions", region):
         return len(parts) > 2 and (len(parts) == 3 or parts[2] not in NON_DATA_DIRS)
     return region == SEOUL and is_seoul_legacy(parts)
+
+
+def nationwide_destination(
+    relative: PurePosixPath, region: str
+) -> PurePosixPath | None:
+    parts = relative.parts
+    if parts[:3] != NATIONWIDE.parts:
+        return None
+    base = PurePosixPath("regions", region, "raw", "bike")
+    if parts[3:5] == ("daily_usage", region):
+        return base.joinpath("daily_usage", *parts[5:])
+    if (
+        len(parts) >= 6
+        and parts[3] == "station"
+        and NATIONWIDE_SNAPSHOT.fullmatch(parts[4])
+        and parts[5] == region
+    ):
+        return base.joinpath("station", parts[4], *parts[6:])
+    return None
+
+
+def resolve_regional_input(root: Path, relative: PurePosixPath, region: str) -> Path:
+    """예전 전국 자료 위치가 비어 있으면 같은 지역의 이동 경로를 사용합니다."""
+    boundary = root.resolve()
+    for candidate in (relative, nationwide_destination(relative, region)):
+        if candidate is None:
+            continue
+        path = root / candidate
+        resolved = path.resolve()
+        if (
+            not is_regional_source(candidate, region)
+            or not resolved.is_relative_to(boundary)
+            or not is_regional_source(
+                PurePosixPath(*resolved.relative_to(boundary).parts), region
+            )
+        ):
+            raise ValueError(
+                f"선택한 지역에 속한 원본·정제 경로를 사용하세요. {candidate}"
+            )
+        if path.is_file():
+            return path
+    raise FileNotFoundError(f"입력 파일을 찾을 수 없습니다. {relative}")

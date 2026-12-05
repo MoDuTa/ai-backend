@@ -4,20 +4,22 @@ import argparse
 import csv
 import io
 import json
-import re
 from collections import Counter
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 from ai_backend.features.data_versions import checksum
+from ai_backend.features.regions import (
+    NATIONWIDE,
+    NATIONWIDE_SNAPSHOT,
+    REGION_ID,
+    nationwide_destination,
+)
 from ai_backend.preprocessing.output_lock import output_lock
 
-NATIONWIDE = Path("raw/bike/nationwide")
 MANIFEST = Path("metadata/collection_manifest.csv")
 JOURNAL = Path("metadata/.region-migration.json")
-REGION = re.compile(r"[a-z][a-z0-9_]*")
-SNAPSHOT = re.compile(r"20\d\d-\d\d-\d\d")
 
 
 def inside(root: Path, relative: str | Path) -> Path:
@@ -30,26 +32,27 @@ def inside(root: Path, relative: str | Path) -> Path:
 
 def make_plan(root: Path, region: str | None) -> list[dict]:
     base = inside(root, NATIONWIDE)
-    roots = [
-        (folder, Path("daily_usage")) for folder in (base / "daily_usage").glob("*")
-    ]
+    roots = list((base / "daily_usage").glob("*"))
     roots.extend(
-        (folder, Path("station") / day.name)
+        folder
         for day in (base / "station").glob("*")
-        if SNAPSHOT.fullmatch(day.name)
+        if NATIONWIDE_SNAPSHOT.fullmatch(day.name)
         for folder in day.glob("*")
     )
     moves = []
-    for source_root, kind in sorted(roots):
+    for source_root in sorted(roots):
         name = source_root.name
         if (
             not source_root.is_dir()
-            or not REGION.fullmatch(name)
+            or not REGION_ID.fullmatch(name)
             or (region and name != region)
         ):
             continue
-        inside(root, source_root.relative_to(root))
-        target_root = Path("regions") / name / "raw/bike" / kind
+        source_dir = source_root.relative_to(root)
+        inside(root, source_dir)
+        target_root = nationwide_destination(PurePosixPath(source_dir.as_posix()), name)
+        if target_root is None:
+            continue
         for path in sorted(source_root.rglob("*")):
             relative = path.relative_to(source_root)
             if (
@@ -66,7 +69,7 @@ def make_plan(root: Path, region: str | None) -> list[dict]:
                     "region": name,
                     "source": source.as_posix(),
                     "destination": destination.as_posix(),
-                    "source_dir": source_root.relative_to(root).as_posix(),
+                    "source_dir": source_dir.as_posix(),
                     "destination_dir": target_root.as_posix(),
                 }
             )
@@ -128,7 +131,7 @@ def check_files(root: Path, moves: list[dict], *, resume: bool) -> None:
 
 def migrate(root: Path, region: str | None, *, apply: bool = False) -> tuple[int, int]:
     root = root.resolve(strict=True)
-    if not root.is_dir() or (region and not REGION.fullmatch(region)):
+    if not root.is_dir() or (region and not REGION_ID.fullmatch(region)):
         raise ValueError("Drive 경로와 지역 ID를 확인하세요.")
     manifest, journal = (inside(root, path) for path in (MANIFEST, JOURNAL))
     if not apply:

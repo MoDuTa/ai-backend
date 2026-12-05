@@ -191,6 +191,8 @@ uv run --locked python -m ai_backend.preprocessing.migrate_regions --drive-root 
 
 전국 API에 저장된 지역을 한꺼번에 처리하려면 `--region daejeon`을 `--all`로 바꿉니다. 이 범위에는 `raw/bike/nationwide/`의 지자체별 일별 이용량과 대여소 스냅샷이 들어갑니다. 이동이 중단되면 같은 `--apply` 명령으로 이어갑니다. 이동 기록과 수집 목록의 백업은 Drive의 `metadata/`에 저장됩니다.
 
+이동 전에 등록한 서울 사용자 피처는 기존 ID로 계속 사용합니다. 기존 위치에 파일이 없으면 새 지역 경로를 읽습니다. 이미 만든 학습셋도 이동한 입력의 체크섬이 기존 기록과 일치하면 워크플로우에서 재사용할 수 있습니다.
+
 ### 데이터 정제 스크립트
 
 아래 입출력 경로는 공유 Google Drive의 `bike-ai/`를 기준으로 합니다. 각 스크립트는 프로젝트 루트에서 `uv run python -m ai_backend.preprocessing.<모듈명> --help`로 실행 옵션을 확인할 수 있습니다. 로컬 처리에는 Git에서 제외되는 `data/`를 사용할 수 있습니다.
@@ -219,6 +221,8 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 ```
 
 첫 명령은 공유 Drive의 정제 경로에 월별 결과를 게시합니다. 로컬에 먼저 저장하려면 `--output-dir data/sdot`를 추가합니다. 별도 위치 기준판이 있으면 공개일을 확인한 뒤 `--locations-file`과 `--locations-published`를 지정합니다. 월 시작 전에 공개된 기준판이 확보된 월부터 처리할 수 있습니다.
+
+워크플로우는 S-DoT 산출물과 원본 체크섬을 확인합니다. 정제 옵션을 켜면 파일이 누락됐거나 원본이 달라진 월을 다시 만듭니다. 체크섬 기록이 없는 기존 산출물도 한 번 다시 정제합니다. 직접 갱신하려면 S-DoT 정제 명령에 `--refresh`를 추가합니다. Drive 밖의 센서 위치 기준판이 필요하면 해당 파일을 함께 지정합니다. S-DoT가 바뀐 경우 기존 학습셋의 버전은 보존되며, 새 입력으로 학습하려면 새 학습셋 출력 경로를 사용합니다.
 
 #### 연말 반납 보정
 

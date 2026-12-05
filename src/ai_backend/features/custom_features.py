@@ -14,8 +14,8 @@ from ai_backend.features.monthly_quality import quote_column
 from ai_backend.features.regions import (
     REGION_ID,
     SEOUL,
-    is_regional_source,
     region_root,
+    resolve_regional_input,
 )
 from ai_backend.preprocessing.output_lock import output_lock
 
@@ -111,30 +111,22 @@ class CustomFeature:
         )
 
     def source_paths(self, root: Path) -> tuple[Path, ...]:
-        paths = tuple(root / name for name in self.files)
-        root_path = root.resolve()
-        for name, path in zip(self.files, paths, strict=True):
+        paths = []
+        for name in self.files:
             relative = PurePosixPath(name)
-            parts = relative.parts
-            resolved = path.resolve()
-            if (
-                relative.is_absolute()
-                or not is_regional_source(relative, self.region)
-                or any(
-                    part.startswith(".") or any(c in part for c in "\\:*?[]")
-                    for part in parts
-                )
-                or not resolved.is_relative_to(root_path)
-                or not is_regional_source(
-                    PurePosixPath(*resolved.relative_to(root_path).parts), self.region
-                )
+            if relative.is_absolute() or any(
+                part.startswith(".") or any(c in part for c in "\\:*?[]")
+                for part in relative.parts
             ):
                 raise ValueError(
                     f"선택한 지역에 속한 원본·정제 경로를 사용하세요. {name}"
                 )
-            if not path.is_file():
-                raise FileNotFoundError(f"입력 파일을 찾을 수 없습니다. {name}")
-        return paths
+            paths.append(resolve_regional_input(root, relative, self.region))
+        if len(set(paths)) != len(paths):
+            raise ValueError(
+                "이동 경로를 확인한 뒤 같은 피처 파일은 한 번만 지정하세요."
+            )
+        return tuple(paths)
 
 
 def load_custom_features(

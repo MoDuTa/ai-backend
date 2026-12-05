@@ -15,7 +15,7 @@ from ai_backend.features.build_monthly_dataset import (
     BuildStage,
     build_monthly_dataset,
 )
-from ai_backend.features.custom_features import load_custom_features
+from ai_backend.features.custom_features import CustomFeature, load_custom_features
 from ai_backend.features.dataset_catalog import (
     MONTH_PATTERN,
     CatalogEntry,
@@ -197,6 +197,17 @@ def dataset_workspace(
             ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
             ui.label("목록에서 데이터를 선택하세요.").classes("subtle")
 
+    def recipe_names(recipe: CustomFeature) -> tuple[str, ...]:
+        if connected_root is not None:
+            try:
+                return tuple(
+                    path.relative_to(connected_root).as_posix()
+                    for path in recipe.source_paths(connected_root)
+                )
+            except (OSError, ValueError):
+                pass
+        return recipe.files
+
     def show_recipes() -> None:
         recipe_box.clear()
         if not recipes:
@@ -210,7 +221,7 @@ def dataset_workspace(
                 ui.label("수치 열 · " + ", ".join(recipe.values)).classes(
                     "subtle break-words"
                 )
-                for filename in recipe.files:
+                for filename in recipe_names(recipe):
                     ui.label(filename).classes("subtle break-all")
 
     clear_detail()
@@ -249,7 +260,7 @@ def dataset_workspace(
                     path.relative_to(connected_root).as_posix() for path in entry.files
                 }
                 for recipe in recipes.values():
-                    if original.intersection(recipe.files):
+                    if original.intersection(recipe_names(recipe)):
                         ui.label(f"등록한 피처 · {recipe.label}").classes("text-sm")
                 custom_feature_button(
                     connected_root,
@@ -320,7 +331,7 @@ def dataset_workspace(
             {
                 connected_root / name
                 for recipe in recipes.values()
-                for name in recipe.files
+                for name in recipe_names(recipe)
             }
             if connected_root
             else set()

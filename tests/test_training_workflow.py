@@ -17,6 +17,7 @@ from ai_backend.features.registry import (
 )
 from ai_backend.flows import training_pipeline
 from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
+from ai_backend.preprocessing.migrate_regions import MANIFEST, migrate
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import publish_run
 
@@ -76,13 +77,16 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
         root = Path(temp)
         drive = root / "drive"
         write_workflow_inputs(drive)
-        relative = "processed/context/common.csv"
+        relative = "raw/bike/nationwide/daily_usage/seoul/2024/05/common.csv"
         source = drive / relative
         source.parent.mkdir(parents=True)
         source.write_text(
             "available_at_kst,value\n2024-05-01 00:00,2\n2024-06-01 00:00,3\n",
             encoding="utf-8",
         )
+        manifest = drive / MANIFEST
+        manifest.parent.mkdir()
+        manifest.write_text(f"path\n{relative}\n", encoding="utf-8")
         custom = register_custom_feature(
             drive,
             CustomFeature(
@@ -119,6 +123,11 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
             assert failed["steps"]["train"]["status"] == "completed"
             assert failed["steps"]["validate"]["task_attempt"] == 2
             assert (drive / RENTAL_COUNTS / "2024-05.parquet").is_file()
+            assert migrate(drive, "seoul", apply=True) == (1, 1)
+            assert not source.exists()
+            assert (
+                drive / "regions/seoul/raw/bike/daily_usage/2024/05/common.csv"
+            ).is_file()
             original = published[0]
             model = original / "rental_0_30.txt"
             original_model = model.stat().st_mtime_ns

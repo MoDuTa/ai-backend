@@ -37,7 +37,9 @@ from ai_backend.features.registry import (
     STATION_SNAPSHOTS,
     WEATHER_FILES,
 )
-from ai_backend.preprocessing.sdot import build_foot_traffic
+from ai_backend.flows.training_pipeline import matching_sources, prepare_month
+from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
+from ai_backend.preprocessing.sdot import SDOT_PENDING, build_foot_traffic
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 
 
@@ -549,7 +551,8 @@ def test_sdot_uses_prior_published_data_and_keeps_observed_zero(work_dir: Path) 
     workbook.close()
     raw = "raw/population/seoul/sdot/foot_traffic/2024"
     header = "시리얼,측정시간,방문자수,등록일\n"
-    fixture_path(drive, f"{raw}/S-DoT_WALK_2024.04.10-04.16.csv").write_text(
+    observed = fixture_path(drive, f"{raw}/S-DoT_WALK_2024.04.10-04.16.csv")
+    observed.write_text(
         header
         + "00003001,2024-04-15_07:01:00,0,2024-04-15 07:45:00\n"
         + "00003001,2024-04-15 07:05:00,99,2024-05-01 00:00:00\n",
@@ -591,3 +594,46 @@ def test_sdot_uses_prior_published_data_and_keeps_observed_zero(work_dir: Path) 
             [str(features)],
         ).fetchall()
     assert result == [("1", 0.0, 1), ("2", None, None)]
+
+    request = WorkflowRequest(
+        str(drive),
+        str(out),
+        str(work_dir / "models"),
+        str(work_dir / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        ("population_sdot",),
+        True,
+        1,
+    )
+    job = create_workflow(work_dir / "jobs", request)
+    prior = json.loads((features.parent / "manifest.json").read_text(encoding="utf-8"))
+    marker = month / SDOT_PENDING
+    marker.touch()
+    assert "population_sdot" not in find_month_inputs(drive, "2024-05").files
+    (month / "features.parquet").unlink()
+    prepare_month.fn(job, request, "2024-05")
+    assert job.read()["steps"]["prepare:2024-05"]["status"] == "completed"
+    assert not marker.exists()
+    prepare_month.fn(job, request, "2024-05")
+    assert job.read()["steps"]["prepare:2024-05"]["status"] == "reused"
+    matching_sources(request, "2024-05", prior)
+
+    observed.write_text(
+        header + "00003001,2024-04-15 07:01:00,12,2024-04-15 07:45:00\n",
+        encoding="cp949",
+    )
+    prepare_month.fn(job, request, "2024-05")
+    assert job.read()["steps"]["prepare:2024-05"]["status"] == "completed"
+    with pytest.raises(ValueError, match="기존 학습셋의 입력 버전"):
+        matching_sources(request, "2024-05", prior)
+    build_monthly_dataset(
+        drive, work_dir / "regenerated", "2024-05", ("population_sdot",)
+    )
+    [regenerated, _] = output_profiles(work_dir / "regenerated")[
+        "features-population_sdot"
+    ]["2024-05"]
+    assert duckdb.sql(
+        "SELECT max(sdot_avg_visitors) FROM read_parquet(?)", params=[str(regenerated)]
+    ).fetchall() == [(12.0,)]

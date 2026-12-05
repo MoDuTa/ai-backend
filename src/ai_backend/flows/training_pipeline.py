@@ -5,7 +5,7 @@ import errno
 from collections.abc import Callable
 from contextlib import closing
 from datetime import date, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from socket import create_connection
 from tempfile import TemporaryDirectory
 from time import monotonic
@@ -26,6 +26,7 @@ from ai_backend.features.build_monthly_dataset import build_monthly_dataset
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
 from ai_backend.features.monthly_inputs import find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
+from ai_backend.features.regions import SEOUL, nationwide_destination
 from ai_backend.features.registry import (
     FEATURE_LABELS,
     INVENTORY_COUNTS,
@@ -48,7 +49,7 @@ from ai_backend.preprocessing.rental_10min import (
     stage_counts,
     write_months,
 )
-from ai_backend.preprocessing.sdot import build_foot_traffic
+from ai_backend.preprocessing.sdot import refresh_foot_traffic
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import (
     Operator,
@@ -157,12 +158,9 @@ def prepare_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> 
         if not rental.exists() and request.prepare_missing:
             aggregate_rental_month(drive, month)
             created.append("10분 대여·반납")
-        if (
-            "population_sdot" in request.features
-            and not sdot.parent.exists()
-            and request.prepare_missing
+        if "population_sdot" in request.features and refresh_foot_traffic(
+            drive, month, sdot.parent.parent, prepare_missing=request.prepare_missing
         ):
-            build_foot_traffic(drive, month, sdot.parent.parent)
             created.append("S-DoT")
         inputs = find_month_inputs(drive, month, custom_keys=request.features)
         missing = {*REQUIRED_LABELS, *request.features} - inputs.files.keys()
@@ -196,19 +194,26 @@ def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> No
     versions = file_versions(paths)
     current = {path.relative_to(drive).as_posix(): checksum(path) for path in paths}
     stored = manifest.get("source_versions", [])
-    if (
-        not isinstance(stored, list)
-        or not all(
-            isinstance(item, dict) and {"path", "sha256"} <= item.keys()
-            for item in stored
-        )
-        or file_versions(paths) != versions
-        or current != {item["path"]: item["sha256"] for item in stored}
-    ):
-        raise ValueError(
-            f"{month} 기존 학습셋의 입력 버전을 확인할 수 없습니다. "
-            "해당 산출물을 확인하거나 새 학습셋 폴더에서 실행하세요."
-        )
+    recorded = {}
+    if isinstance(stored, list):
+        for item in stored:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                break
+            name = item["path"]
+            if name not in current and (
+                moved := nationwide_destination(PurePosixPath(name), SEOUL)
+            ):
+                name = moved.as_posix()
+            if name in recorded:
+                break
+            recorded[name] = item.get("sha256")
+        else:
+            if file_versions(paths) == versions and current == recorded:
+                return
+    raise ValueError(
+        f"{month} 기존 학습셋의 입력 버전을 확인할 수 없습니다. "
+        "해당 산출물을 확인하거나 새 학습셋 폴더에서 실행하세요."
+    )
 
 
 @task(name="월별 학습셋 생성", task_run_name="학습셋 {month}", **IO_TASK)
