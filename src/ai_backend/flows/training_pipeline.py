@@ -56,6 +56,7 @@ from ai_backend.training.run_history import (
     local_tracking_dir,
     publish_run,
     read_run_export,
+    redact_user_home,
 )
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
@@ -107,7 +108,7 @@ def run_stage(
             key,
             status="failed",
             seconds=round(monotonic() - started, 2),
-            message=str(exc),
+            message=redact_user_home(str(exc)),
         )
         raise
     job.update_step(
@@ -221,7 +222,9 @@ def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) ->
     def work() -> tuple[bool, str]:
         folder = month_folder(request, month)
         if folder.exists():
-            matching_sources(request, month, read_report(folder / "manifest.json"))
+            matching_sources(
+                request, month, read_report(folder / "manifest.json", preserve_io=True)
+            )
             return True, "기존 학습셋의 입력 체크섬 일치"
         features, targets = build_monthly_dataset(
             Path(request.drive), Path(request.datasets), month, request.features
@@ -238,8 +241,8 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
 
     def work() -> tuple[bool, str]:
         folder = month_folder(request, month)
-        manifest = read_report(folder / "manifest.json")
-        quality = read_quality(folder / "quality.json")
+        manifest = read_report(folder / "manifest.json", preserve_io=True)
+        quality = read_quality(folder / "quality.json", preserve_io=True)
         files = (folder / "features.parquet", folder / "targets.parquet")
         if (
             not quality
@@ -399,7 +402,7 @@ def execute_workflow(job: WorkflowRecord) -> str:
                 ):
                     output = training_workflow(str(job.root), job.id)
         except Exception as exc:
-            job.update(status="failed", error=str(exc))
+            job.update(status="failed", error=redact_user_home(str(exc)))
             raise RuntimeError(str(exc)) from exc
         job.update(status="completed", output=output)
         return output

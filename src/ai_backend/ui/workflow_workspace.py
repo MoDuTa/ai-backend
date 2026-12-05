@@ -17,7 +17,11 @@ from ai_backend.flows.workflow_state import (
     create_workflow,
     list_workflows,
 )
-from ai_backend.training.run_history import Operator, local_tracking_dir
+from ai_backend.training.run_history import (
+    Operator,
+    local_tracking_dir,
+    redact_user_home,
+)
 from ai_backend.training.train_model_c import DEFAULT_ROUNDS
 
 STATES = {
@@ -114,26 +118,36 @@ def workflow_workspace(
         )
         draw()
 
-    def draw() -> None:
+    def clear_record(message: str) -> None:
+        nonlocal last_record
+        state.set_text(message)
+        overview.set_text("")
+        stages.clear()
+        resume.disable()
+        last_record = None
+
+    def draw() -> WorkflowRecord | None:
         nonlocal last_record
         if jobs.value is None:
-            state.set_text("저장된 실행이 없습니다.")
-            overview.set_text("")
-            stages.clear()
-            resume.disable()
-            last_record = None
-            return
+            clear_record("저장된 실행이 없습니다.")
+            return None
         try:
-            record = WorkflowRecord(workflow_dir, jobs.value).read()
-        except (OSError, ValueError):
-            return
-        status = record["status"]
-        resume.set_enabled(not busy and status in {"pending", "failed", "running"})
+            job = WorkflowRecord(workflow_dir, jobs.value)
+            record = job.read()
+            status = record["status"]
+            status_label = STATES[status]
+            request = WorkflowRequest(**record["request"])
+        except (OSError, ValueError, KeyError, TypeError):
+            clear_record("선택한 실행 기록을 읽을 수 없습니다.")
+            return None
+        resumable = (
+            job if not busy and status in {"pending", "failed", "running"} else None
+        )
+        resume.set_enabled(resumable is not None)
         if record == last_record:
-            return
+            return resumable
         last_record = record
-        request = WorkflowRequest(**record["request"])
-        state.set_text(f"{STATES[status]} · 실행 {record['attempt']}회")
+        state.set_text(f"{status_label} · 실행 {record['attempt']}회")
         details = (
             f"{profile_label(request.profile, labels)} · 학습 {', '.join(request.training)} · "
             f"검증 {request.start} ~ {request.end}"
@@ -154,9 +168,14 @@ def workflow_workspace(
                             label += f" · 시도 {step['task_attempt']}"
                         ui.label(label).classes("subtle")
                     if message := step.get("message"):
+                        if step["status"] == "failed":
+                            message = redact_user_home(message)
                         ui.label(message).classes("text-sm break-all")
             if error := record.get("error"):
-                ui.label(error).classes("text-negative text-sm break-all pt-2")
+                ui.label(redact_user_home(error)).classes(
+                    "text-negative text-sm break-all pt-2"
+                )
+        return resumable
 
     async def execute(job: WorkflowRecord) -> None:
         nonlocal busy
@@ -170,7 +189,7 @@ def workflow_workspace(
                 feedback.set_text(f"워크플로우 완료 · {output}")
                 on_completed()
         except (OSError, ValueError, RuntimeError) as exc:
-            feedback.set_text(f"워크플로우 실패 · {exc}")
+            feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
         finally:
             busy = False
             start_button.enable()
@@ -210,8 +229,8 @@ def workflow_workspace(
         await execute(job)
 
     async def resume_workflow() -> None:
-        if not busy and jobs.value:
-            await execute(WorkflowRecord(workflow_dir, jobs.value))
+        if (job := draw()) is not None:
+            await execute(job)
 
     async def refresh_features() -> None:
         nonlocal labels, last_record

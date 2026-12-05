@@ -143,11 +143,27 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
                 targets.write_bytes(contents)
             assert job.read()["steps"]["quality:2024-06"]["status"] == "failed"
             assert len(published) == 2
-            output = Path(training_pipeline.execute_workflow(job))
+            unreadable = {
+                targets.with_name(name) for name in ("manifest.json", "quality.json")
+            }
+            read_text = Path.read_text
+
+            def temporary_io_error(path: Path, *args, **kwargs) -> str:
+                if path in unreadable:
+                    unreadable.remove(path)
+                    raise OSError(errno.EIO, "temporary offline Drive", str(path))
+                return read_text(path, *args, **kwargs)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(Path, "read_text", temporary_io_error)
+                output = Path(training_pipeline.execute_workflow(job))
+            assert not unreadable
             completed = job.read()
             assert completed["status"] == "completed"
             assert completed["attempt"] == 3
             assert completed["steps"]["dataset:2024-05"]["status"] == "reused"
+            assert completed["steps"]["dataset:2024-06"]["task_attempt"] == 2
+            assert completed["steps"]["quality:2024-06"]["task_attempt"] == 2
             assert completed["steps"]["train"]["status"] == "reused"
             assert model.stat().st_mtime_ns == original_model
             assert list(Path(request.models).glob("run-*")) == [original]

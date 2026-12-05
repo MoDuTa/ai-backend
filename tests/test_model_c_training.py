@@ -610,7 +610,15 @@ def test_training_failure_history_includes_validation_and_fit_errors(
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
 
     def fail_fit(*args, **kwargs):
-        raise lgb.basic.LightGBMError("테스트 학습 오류")
+        raise lgb.basic.LightGBMError(
+            str(
+                OSError(
+                    5,
+                    "테스트 학습 오류",
+                    r"C:\Users\Example User\datasets\features.parquet",
+                )
+            )
+        )
 
     with TemporaryDirectory(prefix="moduta-") as temp:
         root = Path(temp)
@@ -641,7 +649,9 @@ def test_training_failure_history_includes_validation_and_fit_errors(
         fit, validation = list_training_failures(tracking)
         assert fit.run_id == "run-20240101-000000-00000002"
         assert fit.stage == "fit"
-        assert fit.summary == "테스트 학습 오류"
+        assert "테스트 학습 오류" in fit.summary
+        assert "<사용자 홈>" in fit.summary and "features.parquet" in fit.summary
+        assert "Example User" not in fit.summary
         assert validation.run_id == "run-20240101-000000-00000001"
         assert validation.stage == "data"
         assert "2024-04" in validation.summary
@@ -652,5 +662,6 @@ def test_training_failure_history_includes_validation_and_fit_errors(
             saved = client.get_run(failure.mlflow_run_id)
             assert saved.info.status == "FAILED"
             assert saved.data.tags["moduta.run_id"] == failure.run_id
+            assert saved.data.tags["moduta.failure_summary"] == failure.summary
             assert failure.failed_at is not None
             assert round(failure.failed_at.timestamp() * 1000) == saved.info.end_time

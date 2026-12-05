@@ -34,6 +34,24 @@ RUN_KIND_TAG = "moduta.run_kind"
 FAILURE_STAGE_TAG = "moduta.failure_stage"
 FAILURE_SUMMARY_TAG = "moduta.failure_summary"
 HISTORY_ERRORS = (OSError, MlflowException, SQLAlchemyError)
+USER_HOME = re.compile(
+    r"(?i)(?:[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+|/(?:home|Users)/)"
+    r'[^\\/\'":\[\]\r\n]+'
+)
+
+
+def redact_user_home(message: str) -> str:
+    """Mask a home directory while retaining the file or subfolder named by the error."""
+    home = Path(os.path.expanduser("~"))
+    if home.is_absolute() and home != home.parent:
+        for prefix in {str(home), home.as_posix(), str(home).replace("\\", "\\\\")}:
+            message = re.sub(
+                re.escape(prefix) + r"(?=$|[\\/\s'\"])",
+                "<사용자 홈>",
+                message,
+                flags=re.IGNORECASE if os.name == "nt" else 0,
+            )
+    return USER_HOME.sub("<사용자 홈>", message)
 
 
 @dataclass(frozen=True)
@@ -129,7 +147,7 @@ def list_training_failures(directory: Path) -> list[TrainingFailure]:
                     if ended is not None
                     else None,
                     tags.get(FAILURE_STAGE_TAG, ""),
-                    tags.get(FAILURE_SUMMARY_TAG, ""),
+                    redact_user_home(tags.get(FAILURE_SUMMARY_TAG, "")),
                 )
             )
         token = page.token
@@ -176,7 +194,8 @@ class TrackedRun:
 
     def fail(self, error: BaseException | None = None) -> None:
         if error is not None:
-            summary = " ".join(str(error).split())[:500] or type(error).__name__
+            summary = " ".join(redact_user_home(str(error)).split())[:500]
+            summary = summary or type(error).__name__
             with suppress(*HISTORY_ERRORS):
                 self.client.log_batch(
                     self.id,

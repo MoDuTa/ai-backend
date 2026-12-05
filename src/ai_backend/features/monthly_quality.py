@@ -100,16 +100,20 @@ def inspect_quality(
     }
 
 
-def read_report(path: Path) -> dict:
+def read_report(path: Path, *, preserve_io: bool = False) -> dict:
     try:
         report = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except OSError:
+        if preserve_io:
+            raise
+        return {}
+    except ValueError:
         return {}
     return report if isinstance(report, dict) else {}
 
 
-def read_quality(path: Path) -> dict | None:
-    report = read_report(path)
+def read_quality(path: Path, *, preserve_io: bool = False) -> dict | None:
+    report = read_report(path, preserve_io=preserve_io)
     if report.get("key_check") != "passed":
         return None
     if not (
