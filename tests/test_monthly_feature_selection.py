@@ -23,7 +23,7 @@ from ai_backend.features.dataset_catalog import (
     output_profiles,
     preview_row,
 )
-from ai_backend.features.monthly_inputs import find_month_inputs
+from ai_backend.features.monthly_inputs import TARGET_EVIDENCE_FILES, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality
 from ai_backend.features.regions import region_options
 from ai_backend.features.registry import (
@@ -37,7 +37,6 @@ from ai_backend.features.registry import (
     STATION_SNAPSHOTS,
     WEATHER_FILES,
 )
-from ai_backend.features.monthly_inputs import TARGET_EVIDENCE_FILES, find_month_inputs
 from ai_backend.preprocessing.sdot import build_foot_traffic
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 
@@ -225,7 +224,9 @@ def test_monthly_targets_include_only_confirmed_zero_buckets(work_dir: Path) -> 
     duckdb.sql(
         """SELECT station_no, t::TIMESTAMP AS bucket_start_kst, 1 AS rental_count, 0 AS return_count
            FROM (VALUES ('0001', '2024-05-06 07:10'), ('0001', '2024-05-06 07:30'),
-                        ('2', '2024-05-06 07:10')) AS rows(station_no, t)"""
+                        ('2', '2024-05-06 07:10'), ('0001', '2024-05-07 10:00'),
+                        ('0001', '2024-05-07 10:10'), ('0001', '2024-05-07 10:20'))
+                AS rows(station_no, t)"""
     ).write_parquet(str(may_counts))
     duckdb.sql(
         "SELECT * FROM read_parquet(?) LIMIT 0", params=[str(may_counts)]
@@ -274,6 +275,7 @@ def test_monthly_targets_include_only_confirmed_zero_buckets(work_dir: Path) -> 
     missing_evidence = work_dir / "fallback"
     build_monthly_dataset(drive, missing_evidence, "2024-05", ())
     assert labels(missing_evidence, "2024-05-06 07:00") == []
+    assert labels(missing_evidence, "2024-05-07 10:00") == [("1", 3, 0, None, None)]
 
 
 def test_monthly_features_use_the_latest_available_station_snapshot(

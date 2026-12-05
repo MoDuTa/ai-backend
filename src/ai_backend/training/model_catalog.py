@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
-from ai_backend.training.model_c_data import TARGETS
+from ai_backend.training.model_c_data import TARGETS, read_target_basis
 from ai_backend.training.model_c_metrics import METRICS
 from ai_backend.training.run_history import Operator
 
@@ -178,6 +178,7 @@ def read_report(path: Path, profile: str) -> dict | None:
         report = read_json(path)
         result = {
             "profile": profile,
+            "target_basis": read_target_basis(path.with_name("manifest.json")),
             "overall": metric_row(report["overall"]),
             "monthly": {
                 month: metric_row(row)

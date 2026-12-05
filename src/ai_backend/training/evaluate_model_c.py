@@ -23,6 +23,7 @@ from ai_backend.training.model_c_data import (
     identifier,
     install_encoding,
     month_end,
+    read_target_basis,
     stage_month,
     validation_months,
 )
@@ -220,6 +221,11 @@ def evaluate_saved_model(
     months = validation_months(
         run.training_months, start, end, set(sources) | set(run.training_months)
     )
+    target_bases = {
+        read_target_basis(sources[month][1].with_name("manifest.json"))
+        for month in months
+    }
+    target_basis = next(iter(target_bases)) if len(target_bases) == 1 else None
     if set(feature_columns([sources[month][0] for month in months])) != set(
         run.columns
     ):
@@ -300,7 +306,12 @@ def evaluate_saved_model(
             rental_dir=rental_dir,
             drive_root=share_drive,
         )
-        result = {"run_id": run.version, "profile": run.profile, **scores}
+        result = {
+            "run_id": run.version,
+            "profile": run.profile,
+            "target_basis": target_basis,
+            **scores,
+        }
         if tracking is not None and record_to is not None:
             if progress:
                 progress("재검증 이력 저장 중")
@@ -316,6 +327,7 @@ def evaluate_saved_model(
                 "profile": run.profile,
                 "created_at_kst": started.isoformat(timespec="seconds"),
                 "validation_months": months,
+                "target_basis": target_basis,
                 "datasets": [dataset_reference(item) for item in inputs],
             }
             result["evaluation_id"] = evaluation_id

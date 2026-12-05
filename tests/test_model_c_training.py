@@ -168,6 +168,7 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert not skipped and len(runs) == 1 and runs[0].source == "공유 Drive"
         assert runs[0].operator == Operator("ai-01", "팀원 A")
         assert saved_report(runs[0])["overall"] == report["overall"]
+        assert saved_report(runs[0])["target_basis"] == RECORDED_TARGET_BASIS
         assert saved_report(runs[0])["inventory_comparison"] == comparison
         assert publish_run(result, drive) == folder
         recorded_client = tracking_client(root / "tracking")
@@ -226,6 +227,7 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
             share_drive=drive,
         )
         assert rescored["overall"] == report["overall"]
+        assert rescored["target_basis"] == RECORDED_TARGET_BASIS
         assert rescored["inventory_comparison"] == comparison
         assert not rescored["record_warning"]
         eval_id = rescored["evaluation_id"]
@@ -239,6 +241,7 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         label, saved = evaluations[f"evaluated:{result.name}:{eval_id}"]
         assert "팀원 B (ai-02)" in label
         assert saved["overall"] == report["overall"]
+        assert saved["target_basis"] == RECORDED_TARGET_BASIS
         assert saved["inventory_comparison"] == comparison
         with pytest.raises(ValueError, match="앞서야"):
             evaluate_saved_model(runs[0], shared, "2024-01", "2024-01")
