@@ -538,11 +538,32 @@ def test_separates_external_executions_and_keeps_reports_from_copies(
     assert not skipped and run.source == "공유 Drive"
     assert reports[saved_key(run)][1]["overall"]["rental_0_30"]["mae"] == 1
 
+    save_manifest(original, operator_id="ai-replacement")
+    save_metrics(original, 99)
+    assert saved_report(run) is None
+    save_manifest(original)
+    save_metrics(original, 1)
+    weights = original / manifest["models"][TARGETS[0]]
+    weights.write_text("replacement weights", encoding="utf-8")
+    assert saved_report(run) is None
+    weights.write_text(TARGETS[0], encoding="utf-8")
+    assert saved_report(run)["overall"]["rental_0_30"]["mae"] == 1
+
     previous = models / "evaluations" / run.previous_identity / "eval-old"
     previous.mkdir(parents=True)
-    save_manifest(previous, run_id=previous.name, model_identity=run.previous_identity)
     save_metrics(previous, 5)
-    assert evaluation_reports(run, models, drive)
+    previous_metadata = {
+        "run_id": previous.name,
+        "model_identity": run.previous_identity,
+    }
+    save_manifest(previous, **previous_metadata)
+    assert not evaluation_reports(run, models, drive)
+    save_manifest(previous, **previous_metadata, model_run_id="run-other-execution")
+    assert not evaluation_reports(run, models, drive)
+    save_manifest(previous, **previous_metadata, model_run_id=run.version)
+    assert set(evaluation_reports(run, models, drive)) == {
+        f"evaluated:{run.identity}:{previous.name}"
+    }
 
     other_operator = drive / "models" / "xgboost" / "run-other-operator"
     shutil.copytree(original, other_operator)

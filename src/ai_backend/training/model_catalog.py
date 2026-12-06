@@ -7,7 +7,7 @@ from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
 
-from ai_backend.features.data_versions import checksum
+from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
 from ai_backend.training.model_c_data import TARGETS, read_target_basis
@@ -33,7 +33,7 @@ class ModelRun:
     validation_months: tuple[str, ...]
     files: dict[str, Path]
     manifest: dict
-    report_fallbacks: list[Path] = field(
+    report_fallbacks: list[tuple[Path, str]] = field(
         default_factory=list, compare=False, repr=False
     )
 
@@ -191,7 +191,7 @@ def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun
                     unavailable += 1
                     continue
                 if identity in runs:
-                    runs[identity].report_fallbacks.append(run.artifact_dir)
+                    runs[identity].report_fallbacks.append((run.folder, identity))
                 else:
                     runs[identity] = run
     return sorted(runs.values(), key=lambda run: run.version, reverse=True), unavailable
@@ -203,9 +203,27 @@ def artifacts_directory(folder: Path) -> Path:
 
 
 def saved_report(run: ModelRun) -> dict | None:
-    for artifacts in (run.artifact_dir, *run.report_fallbacks):
-        if report := read_report(artifacts / "metrics.json", run.profile):
-            return report
+    if report := read_report(run.artifact_dir / "metrics.json", run.profile):
+        return report
+    for folder, expected_identity in run.report_fallbacks:
+        try:
+            copy = read_model_run(folder, run.source)
+            manifest = copy.artifact_dir / "manifest.json"
+            metrics = copy.artifact_dir / "metrics.json"
+            paths = (manifest, metrics, *copy.files.values())
+            versions = file_versions(paths)
+            # 목록을 읽은 뒤 사본의 manifest나 모델이 교체될 수 있습니다.
+            if (
+                copy.identity != expected_identity
+                or read_json(manifest) != copy.manifest
+            ):
+                continue
+            if (report := read_report(metrics, run.profile)) and file_versions(
+                paths
+            ) == versions:
+                return report
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
     return None
 
 
@@ -364,10 +382,10 @@ def evaluation_reports(
                 manifest = read_json(artifacts / "manifest.json")
                 months = parse_months(manifest.get("validation_months", []))
                 identity = manifest.get("model_identity")
-                linked = (
-                    identity is None and manifest.get("model_run_id") == run.version
-                    if folder.parent.name == run.version
-                    else identity == folder.parent.name
+                parent = folder.parent.name
+                linked = identity == (None if parent == run.version else parent) and (
+                    parent == run.identity
+                    or manifest.get("model_run_id") == run.version
                 )
                 if (
                     manifest.get("run_id") != folder.name
