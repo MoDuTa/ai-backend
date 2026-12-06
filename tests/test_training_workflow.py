@@ -1,3 +1,4 @@
+import asyncio
 import errno
 import json
 from contextlib import contextmanager
@@ -10,6 +11,8 @@ import duckdb
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
+from nicegui import ui
+from nicegui.testing.user_simulation import user_simulation
 from prefect.client.orchestration import get_client
 from prefect.testing.utilities import prefect_test_harness
 
@@ -28,7 +31,8 @@ from ai_backend.flows.workflow_state import (
 )
 from ai_backend.preprocessing.migrate_regions import MANIFEST, migrate
 from ai_backend.training.model_catalog import read_model_run, saved_report
-from ai_backend.training.run_history import publish_run
+from ai_backend.training.run_history import Operator, publish_run
+from ai_backend.ui import workflow_workspace as workflow_ui
 
 
 def write_workflow_inputs(drive: Path) -> None:
@@ -257,3 +261,66 @@ def test_workflow_keeps_previous_record_and_cleans_up_on_close_error(
 def test_workflow_rejects_non_ascii_run_id(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="워크플로우 ID"):
         WorkflowRecord(tmp_path, "workflow-２０２４０５０１-123456-12345678")
+
+
+def test_workflow_screen_disables_resume_for_incomplete_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    workflow_dir, datasets, models = (
+        tmp_path / name for name in ("workflows", "datasets", "models")
+    )
+    request = WorkflowRequest(
+        str(drive),
+        str(datasets),
+        str(models),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        False,
+        1,
+    )
+    job = create_workflow(workflow_dir, request)
+    job.update(status="failed", attempt=1)
+    job.update_step("prepare:2024-05", status="failed", message="이전 단계 메시지")
+    original = job.read()
+    executions = []
+    monkeypatch.setattr(workflow_ui, "execute_workflow", executions.append)
+
+    def page() -> None:
+        workflow_ui.workflow_workspace(
+            workflow_dir, datasets, models, lambda: drive, Operator(), lambda: None
+        )
+
+    async def check_screen() -> None:
+        async with user_simulation(page) as user:
+            await user.open("/")
+            resume = user.find(kind=ui.button, content="이어 실행")
+            [button] = resume.elements
+            refresh = user.find(kind=ui.button, content="실행 기록 새로고침")
+            for key in ("attempt", "prefect_runs", "steps"):
+                await user.should_see("이전 단계 메시지")
+                await user.should_see("학습 2024-05")
+                assert button.enabled
+
+                job.write(
+                    {name: value for name, value in original.items() if name != key}
+                )
+                # 화면이 자동 갱신되기 전에 들어온 클릭도 최신 기록을 확인합니다.
+                resume.trigger("click")
+                await user.should_see("선택한 실행 기록을 읽을 수 없습니다.")
+                await user.should_not_see("이전 단계 메시지")
+                await user.should_not_see("학습 2024-05")
+                assert not button.enabled
+                assert not executions
+
+                job.write(original)
+                refresh.click()
+
+            await user.should_see("이전 단계 메시지")
+            assert button.enabled
+
+    asyncio.run(check_screen())

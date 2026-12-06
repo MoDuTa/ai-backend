@@ -126,38 +126,28 @@ def workflow_workspace(
         resume.disable()
         last_record = None
 
-    def draw() -> WorkflowRecord | None:
-        nonlocal last_record
-        if jobs.value is None:
-            clear_record("저장된 실행이 없습니다.")
-            return None
-        try:
-            job = WorkflowRecord(workflow_dir, jobs.value)
-            record = job.read()
-            status = record["status"]
-            status_label = STATES[status]
-            request = WorkflowRequest(**record["request"])
-        except (OSError, ValueError, KeyError, TypeError):
-            clear_record("선택한 실행 기록을 읽을 수 없습니다.")
-            return None
-        resumable = (
-            job if not busy and status in {"pending", "failed", "running"} else None
-        )
-        resume.set_enabled(resumable is not None)
-        if record == last_record:
-            return resumable
-        last_record = record
-        state.set_text(f"{status_label} · 실행 {record['attempt']}회")
+    def show_record(record: dict, status_label: str, request: WorkflowRequest) -> None:
+        attempt = record["attempt"]
+        prefect_runs = record["prefect_runs"]
+        steps = record["steps"]
+        if (
+            type(attempt) is not int
+            or attempt < 0
+            or not isinstance(prefect_runs, list)
+            or not isinstance(steps, dict)
+        ):
+            raise ValueError("실행 기록 형식을 확인하세요.")
+        state.set_text(f"{status_label} · 실행 {attempt}회")
         details = (
             f"{profile_label(request.profile, labels)} · 학습 {', '.join(request.training)} · "
             f"검증 {request.start} ~ {request.end}"
         )
-        if record["prefect_runs"]:
-            details += f" · Prefect {record['prefect_runs'][-1]}"
+        if prefect_runs:
+            details += f" · Prefect {prefect_runs[-1]}"
         overview.set_text(details)
         stages.clear()
         with stages:
-            for key, step in record["steps"].items():
+            for key, step in steps.items():
                 with ui.column().classes("w-full gap-0 border-b border-slate-200 py-2"):
                     with ui.row().classes("w-full items-center justify-between gap-2"):
                         ui.label(stage_title(key)).classes("font-semibold")
@@ -175,6 +165,28 @@ def workflow_workspace(
                 ui.label(redact_user_home(error)).classes(
                     "text-negative text-sm break-all pt-2"
                 )
+
+    def draw() -> WorkflowRecord | None:
+        nonlocal last_record
+        if jobs.value is None:
+            clear_record("저장된 실행이 없습니다.")
+            return None
+        try:
+            job = WorkflowRecord(workflow_dir, jobs.value)
+            record = job.read()
+            status = record["status"]
+            status_label = STATES[status]
+            request = WorkflowRequest(**record["request"])
+            if record != last_record:
+                show_record(record, status_label, request)
+                last_record = record
+        except (OSError, ValueError, KeyError, TypeError):
+            clear_record("선택한 실행 기록을 읽을 수 없습니다.")
+            return None
+        resumable = (
+            job if not busy and status in {"pending", "failed", "running"} else None
+        )
+        resume.set_enabled(resumable is not None)
         return resumable
 
     async def execute(job: WorkflowRecord) -> None:
