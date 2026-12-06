@@ -181,7 +181,20 @@ CLI에서 누락 정제를 실행하려면 `--prepare-missing`을 추가합니�
 
 웹은 Drive의 `processed/bike/seoul/inventory/`에서 실측을, `processed/bike/seoul/rental_10min/`에서 평소 이용량을 읽습니다. 과거 평균이 결측인 행도 양쪽 실측이 있으면 전체 실측 재고 지표에 포함합니다. 세 방법의 비교에는 평소 이용량이 확보된 공통 표본을 사용합니다.
 
-`--rental-dir`로 별도 추출본을 사용하면 같은 추출본의 상위 폴더 아래 `features/`에 운영·수집 근거를 함께 둡니다. 같은 출처의 근거가 없으면 10분 집계 기록 여섯 칸이 있는 시간만 과거 평균에 사용합니다. 워크플로우 재개 시에는 월별 학습셋 생성에 사용한 정답 근거 파일도 체크섬을 비교합니다.
+`--drive-root`를 지정한 상태에서 공용 `processed/bike/seoul/rental_10min/`과 같은 상위 폴더에 있는 별도 추출본을 `--rental-dir`로 선택하면, 공용 `processed/bike/seoul/features/`의 운영·수집 근거는 제외합니다. 이 경우 빈 구간은 0건으로 채우지 않으며, 10분 집계 기록 여섯 칸이 모두 있는 시간만 과거 평균에 사용합니다. 이에 따라 기준 모델의 비교 표본 수와 지표가 달라질 수 있습니다.
+
+추출본에 해당하는 운영·수집 근거를 적용하려면 아래처럼 별도 상위 폴더의 `features/`에 두 파일을 함께 두고 `--rental-dir "data/evaluation-extract/rental_10min"`을 지정합니다.
+
+```text
+data/evaluation-extract/
+├── rental_10min/
+│   └── YYYY-MM.parquet
+└── features/
+    ├── station_operation_intervals.parquet
+    └── rental_collection_intervals.parquet
+```
+
+워크플로우 재개 시에는 월별 학습셋 생성에 사용한 정답 근거 파일의 체크섬도 비교합니다.
 
 실측 재고 차트에서 **전체 실측 표본**과 **기준 비교 공통 표본**을 전환할 수 있습니다. 실측 재고 파일이 없는 경우에도 검증 피처에서 후보를 집계하므로 후보가 있으면 확보율은 0%로 표시됩니다.
 
@@ -229,7 +242,16 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 
 첫 명령은 공유 Drive의 정제 경로에 월별 결과를 게시합니다. 로컬에 먼저 저장하려면 `--output-dir data/sdot`를 추가합니다. 별도 위치 기준판이 있으면 공개일을 확인한 뒤 `--locations-file`과 `--locations-published`를 지정합니다. 월 시작 전에 공개된 기준판이 확보된 월부터 처리할 수 있습니다.
 
-워크플로우는 S-DoT 산출물과 원본 체크섬을 확인합니다. 정제 옵션을 켜면 파일이 누락됐거나 원본이 달라진 월을 다시 만듭니다. 기존 산출물에 체크섬 기록이나 Drive 내 기준판의 공개일이 빠진 경우에도 다시 정제합니다. 외부 기준판이 필요한 월은 `--locations-file`, `--locations-published`, `--refresh`를 지정해 복구합니다. 월별 학습셋 생성은 갱신이 진행 중이거나 피처 파일의 체크섬이 정제 기록과 다르면 중단됩니다. S-DoT가 바뀐 경우 기존 학습셋의 버전은 보존되며, 새 입력으로 학습하려면 새 학습셋 출력 경로를 사용합니다.
+워크플로우는 S-DoT 산출물과 공유 Drive에 있는 원본의 체크섬을 확인합니다. 정제 옵션을 켜면 파일이 누락됐거나 Drive 원본이 달라진 월을 다시 만듭니다. 기존 산출물에 체크섬 기록이나 Drive 내 기준판의 공개일이 빠진 경우에도 다시 정제합니다.
+
+공유 Drive 밖의 `--locations-file`은 파일 체크섬 기록과 자동 변경 감지 대상에서 제외합니다. 외부 파일의 내용이 바뀌어도 기존 S-DoT 결과가 재사용될 수 있습니다. 외부 기준판을 바꿨거나 해당 월의 결과를 복구해야 하면 실제 파일 경로와 공개일로 `--locations-file`, `--locations-published`, `--refresh`를 지정해 직접 다시 정제합니다.
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.sdot --drive-root "$drive" --month 2025-12 `
+  --locations-file "C:\data\sdot\locations.xlsx" --locations-published 2025-10-01 --refresh
+```
+
+월별 학습셋 생성은 갱신이 진행 중이거나 피처 파일의 체크섬이 정제 기록과 다르면 중단됩니다. S-DoT가 바뀐 경우 기존 학습셋의 버전은 보존되며, 새 입력으로 학습하려면 새 학습셋 출력 경로를 사용합니다.
 
 #### 연말 반납 보정
 
