@@ -1,13 +1,15 @@
 import gzip
 import json
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 import duckdb
 import pytest
 from openpyxl import Workbook
 
+from ai_backend.features import build_monthly_dataset as monthly_builder
 from ai_backend.features.build_monthly_dataset import (
     BuildStage,
     build_monthly_dataset,
@@ -39,7 +41,11 @@ from ai_backend.features.registry import (
 )
 from ai_backend.flows.training_pipeline import matching_sources, prepare_month
 from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
-from ai_backend.preprocessing.sdot import SDOT_PENDING, build_foot_traffic
+from ai_backend.preprocessing.sdot import (
+    SDOT_PENDING,
+    build_foot_traffic,
+    refresh_foot_traffic,
+)
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 
 
@@ -532,8 +538,7 @@ def test_month_quality_rejects_duplicate_feature_keys(work_dir: Path) -> None:
     assert not output_profiles(out)
 
 
-def test_sdot_uses_prior_published_data_and_keeps_observed_zero(work_dir: Path) -> None:
-    drive = work_dir / "drive"
+def write_sdot_fixture(drive: Path) -> tuple[Path, Path, Path]:
     write_rentals(drive, "2024-05")
     fixture_path(drive, STATION_SNAPSHOTS).write_text(
         "snapshot_month,portal_modified_date,station_no,nx,ny,latitude,longitude\n"
@@ -563,6 +568,12 @@ def test_sdot_uses_prior_published_data_and_keeps_observed_zero(work_dir: Path) 
         encoding="cp949",
     )
     processed = (drive / SDOT_FEATURE_FILE.format(month="2024-05")).parent.parent
+    return processed, locations, observed
+
+
+def test_sdot_uses_prior_published_data_and_keeps_observed_zero(work_dir: Path) -> None:
+    drive = work_dir / "drive"
+    processed, locations, observed = write_sdot_fixture(drive)
     with pytest.raises(ValueError, match="위치 기준판"):
         build_foot_traffic(drive, "2024-04", processed)
     assert "population_sdot" not in find_month_inputs(drive, "2024-05").files
@@ -621,7 +632,8 @@ def test_sdot_uses_prior_published_data_and_keeps_observed_zero(work_dir: Path) 
     matching_sources(request, "2024-05", prior)
 
     observed.write_text(
-        header + "00003001,2024-04-15 07:01:00,12,2024-04-15 07:45:00\n",
+        "시리얼,측정시간,방문자수,등록일\n"
+        "00003001,2024-04-15 07:01:00,12,2024-04-15 07:45:00\n",
         encoding="cp949",
     )
     prepare_month.fn(job, request, "2024-05")
@@ -637,3 +649,77 @@ def test_sdot_uses_prior_published_data_and_keeps_observed_zero(work_dir: Path) 
     assert duckdb.sql(
         "SELECT max(sdot_avg_visitors) FROM read_parquet(?)", params=[str(regenerated)]
     ).fetchall() == [(12.0,)]
+
+
+def test_sdot_recovers_incomplete_location_metadata(work_dir: Path) -> None:
+    drive = work_dir / "drive"
+    processed, locations, _ = write_sdot_fixture(drive)
+    internal = locations.with_name("explicit_locations.xlsx")
+    copyfile(locations, internal)
+    published = date(2024, 4, 2)
+    month = build_foot_traffic(
+        drive, "2024-05", processed, locations=internal, published=published
+    )
+    manifest = month / "manifest.json"
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    assert metadata["locations_override"] == internal.relative_to(drive).as_posix()
+    assert not refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=True)
+    del metadata["location_publication_date"]
+    manifest.write_text(json.dumps(metadata), encoding="utf-8")
+    assert refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=True)
+    recovered = json.loads(manifest.read_text(encoding="utf-8"))
+    assert recovered["location_publication_date"] == "2024-04-01"
+    assert "locations_override" not in recovered
+
+    external = work_dir / "external_locations.xlsx"
+    copyfile(locations, external)
+    build_foot_traffic(
+        drive,
+        "2024-05",
+        processed,
+        locations=external,
+        published=published,
+        refresh=True,
+    )
+    assert not refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=True)
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    del metadata["location_publication_date"]
+    manifest.write_text(json.dumps(metadata), encoding="utf-8")
+    with pytest.raises(
+        ValueError, match="--locations-file.*--locations-published.*--refresh"
+    ):
+        refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=True)
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_sdot_rechecks_publication_after_discovering_inputs(
+    work_dir: Path, monkeypatch: pytest.MonkeyPatch, pending: bool
+) -> None:
+    drive = work_dir / "drive"
+    processed, _, _ = write_sdot_fixture(drive)
+    month = build_foot_traffic(drive, "2024-05", processed)
+    find_inputs = monthly_builder.find_month_inputs
+
+    def change_after_discovery(*args, **kwargs):
+        inputs = find_inputs(*args, **kwargs)
+        if pending:
+            (month / SDOT_PENDING).touch()
+        else:
+            features, _ = inputs.files["population_sdot"]
+            replacement = month / "replacement.parquet"
+            duckdb.sql(
+                "SELECT * REPLACE (sdot_avg_visitors + 1 AS sdot_avg_visitors) FROM read_parquet(?)",
+                params=[str(features)],
+            ).write_parquet(str(replacement))
+            replacement.replace(features)
+        return inputs
+
+    monkeypatch.setattr(monthly_builder, "find_month_inputs", change_after_discovery)
+    stages = []
+    out = work_dir / "out"
+    with pytest.raises(ValueError, match="S-DoT 갱신" if pending else "S-DoT.*체크섬"):
+        build_monthly_dataset(
+            drive, out, "2024-05", ("population_sdot",), progress=stages.append
+        )
+    assert stages == [BuildStage.INPUTS]
+    assert not output_profiles(out)

@@ -267,15 +267,31 @@ def refresh_foot_traffic(
         radius = DEFAULT_RADIUS_M
     first = date.fromisoformat(f"{month}-01")
     location_file = published = None
+    try:
+        publication_date = date.fromisoformat(metadata.get("location_publication_date"))
+    except (TypeError, ValueError):
+        publication_date = None
     external = metadata.get("external_location_file")
+    external_recovery = (
+        f"{month} S-DoT에 사용한 외부 센서 위치 파일과 공개일을 "
+        "--locations-file, --locations-published로 지정해 --refresh로 다시 정제하세요."
+    )
     if external:
-        stamp = date.fromisoformat(metadata["location_publication_date"])
+        if publication_date is None or publication_date >= first:
+            raise ValueError(external_recovery)
+        stamp = publication_date
     else:
-        if name := metadata.get("locations_override"):
+        name = metadata.get("locations_override")
+        if (
+            isinstance(name, str)
+            and name.strip()
+            and publication_date is not None
+            and publication_date < first
+        ):
             location_file = drive / name
             if not location_file.resolve().is_relative_to(drive.resolve()):
                 raise ValueError("S-DoT 위치 기준판이 공유 Drive 밖을 가리킵니다.")
-            published = date.fromisoformat(metadata["location_publication_date"])
+            published = publication_date
         selected, stamp = choose_locations(drive, first, location_file, published)
     earliest, paths = observation_sources(drive, first, stamp, release_lag)
     sources = paths if external else (selected, *paths)
@@ -284,6 +300,7 @@ def refresh_foot_traffic(
         and metadata.get("history_start") == earliest.isoformat()
         and metadata.get("history_end_exclusive") == first.isoformat()
         and metadata.get("location_publication_date") == stamp.isoformat()
+        and ("locations_override" not in metadata or location_file is not None)
         and stamp < first
         and features.is_file()
         and not (destination / SDOT_PENDING).exists()
@@ -298,9 +315,7 @@ def refresh_foot_traffic(
         ):
             return False
     if external:
-        raise ValueError(
-            f"{month} S-DoT에 사용한 외부 센서 위치 파일을 지정해 --refresh로 다시 정제하세요."
-        )
+        raise ValueError(external_recovery)
     if not prepare_missing:
         raise ValueError(f"{month} S-DoT 산출물이 불완전하거나 원본이 바뀌었습니다.")
     build_foot_traffic(

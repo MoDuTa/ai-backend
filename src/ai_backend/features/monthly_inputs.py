@@ -95,16 +95,18 @@ def matching_rows(
         return False
 
 
-def sdot_manifest_matches(path: Path, start: date) -> bool:
+def read_sdot_manifest(path: Path, start: date) -> dict | None:
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
-        return (
+        if (
             record["month"] == start.isoformat()[:7]
             and record["history_end_exclusive"] == start.isoformat()
             and date.fromisoformat(record["location_publication_date"]) < start
-        )
+        ):
+            return record
     except (OSError, ValueError, TypeError, KeyError):
-        return False
+        pass
+    return None
 
 
 def find_month_inputs(
@@ -251,7 +253,7 @@ def find_month_inputs(
             files["events"] = (*schedule, *venues)
         if sdot and not (sdot[0].parent / SDOT_PENDING).exists():
             metadata = sdot[0].parent / "manifest.json"
-            if sdot_manifest_matches(metadata, start) and matching_rows(
+            if read_sdot_manifest(metadata, start) is not None and matching_rows(
                 db,
                 sdot,
                 """

@@ -30,6 +30,7 @@ from ai_backend.features.monthly_inputs import (
     WEATHER_LAG_MINUTES,
     MonthInputs,
     find_month_inputs,
+    read_sdot_manifest,
 )
 from ai_backend.features.monthly_quality import inspect_quality
 from ai_backend.features.registry import (
@@ -38,6 +39,7 @@ from ai_backend.features.registry import (
     GROUP_OUTPUT_COLUMNS,
     REQUIRED_LABELS,
 )
+from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
@@ -238,7 +240,27 @@ def build_monthly_dataset(
         raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
 
     used = inputs.dataset_source_paths(selected)
+    sdot = inputs.files["population_sdot"] if "population_sdot" in selected else ()
+    sdot_pending = None
+    sdot_versions = ()
+    if sdot:
+        sdot_pending = sdot[0].with_name(SDOT_PENDING)
+        if sdot_pending.exists():
+            raise ValueError("S-DoT 갱신이 끝난 뒤 학습셋을 다시 생성하세요.")
+        sdot_versions = file_versions(sdot)
+        sdot_metadata = read_sdot_manifest(sdot[1], inputs.start)
+        if sdot_metadata is None or sdot_metadata.get("features_sha256") != checksum(
+            sdot[0]
+        ):
+            raise ValueError(
+                "S-DoT 피처와 manifest의 체크섬이 일치하지 않습니다. "
+                "S-DoT를 --refresh로 다시 정제하세요."
+            )
     initial_versions = file_versions(used)
+    if sdot_pending is not None and (
+        sdot_pending.exists() or file_versions(sdot) != sdot_versions
+    ):
+        raise ValueError("S-DoT 입력 확인 중 파일이 변경됐습니다. 다시 실행하세요.")
     report(BuildStage.FEATURES)
     with TemporaryDirectory(prefix="moduta-month-") as temp:
         scratch = Path(temp)
@@ -285,7 +307,9 @@ def build_monthly_dataset(
             {"path": path.relative_to(drive).as_posix(), "sha256": checksum(path)}
             for path in used
         ]
-        if file_versions(used) != initial_versions:
+        if file_versions(used) != initial_versions or (
+            sdot_pending is not None and sdot_pending.exists()
+        ):
             raise ValueError(
                 "학습셋 생성 중 입력 파일이 변경됐습니다. 다시 실행하세요."
             )
