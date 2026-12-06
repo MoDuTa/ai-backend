@@ -227,16 +227,21 @@ def evaluate_months(
         rental_dir = rental_dir or drive_root / RENTAL_COUNTS
     evidence = None
     if rental_dir is not None:
-        operations, coverage = (
-            rental_dir.parent / "features" / Path(path).name
-            for path in TARGET_EVIDENCE_FILES
+        rental_root = rental_dir.resolve()
+        evidence_dir = rental_root.parent / "features"
+        # 공용 폴더 바로 옆에 있는 별도 추출본에도 공용 수집 근거를 적용하지 않습니다.
+        separate_extract_using_shared_evidence = (
+            drive_root is not None
+            and rental_root != (drive_root / RENTAL_COUNTS).resolve()
+            and evidence_dir.resolve()
+            == (drive_root / Path(TARGET_EVIDENCE_FILES[0]).parent).resolve()
         )
-        if operations.is_file() and coverage.is_file():
-            evidence = (operations, coverage)
-    if evidence is None and drive_root is not None:
-        operations, coverage = (drive_root / path for path in TARGET_EVIDENCE_FILES)
-        if operations.is_file() and coverage.is_file():
-            evidence = (operations, coverage)
+        if not separate_extract_using_shared_evidence:
+            operations, coverage = (
+                evidence_dir / Path(path).name for path in TARGET_EVIDENCE_FILES
+            )
+            if operations.is_file() and coverage.is_file():
+                evidence = (operations, coverage)
     cutoff = month_end(months[-1])
     for month in months:
         if progress:

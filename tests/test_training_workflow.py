@@ -1,4 +1,5 @@
 import errno
+import json
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -17,6 +18,7 @@ from ai_backend.features.registry import (
     INVENTORY_COUNTS,
     RENTAL_COUNTS,
     STATION_SNAPSHOTS,
+    TARGET_EVIDENCE_FILES,
 )
 from ai_backend.flows import training_pipeline, workflow_state
 from ai_backend.flows.workflow_state import (
@@ -65,6 +67,18 @@ def write_workflow_inputs(drive: Path) -> None:
         FROM (VALUES ('2024-06-06 07:00', 10), ('2024-06-06 08:00', 8)) stock(ts, stock_count)
         """
     ).write_parquet(str(inventory / "2024-06.parquet"))
+    operations, coverage = (drive / path for path in TARGET_EVIDENCE_FILES)
+    operations.parent.mkdir(parents=True)
+    with duckdb.connect() as db:
+        evidence = db.sql(
+            """
+            SELECT '1' AS station_no, t::TIMESTAMP AS start_kst,
+                   t::TIMESTAMP + INTERVAL '2 hours' AS end_kst
+            FROM unnest(['2024-05-06 07:00', '2024-05-30 07:00', '2024-06-06 07:00']) slots(t)
+            """
+        )
+        evidence.write_parquet(str(operations))
+        evidence.project("start_kst, end_kst").write_parquet(str(coverage))
 
 
 def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None:
@@ -141,6 +155,19 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
             targets = (
                 Path(request.datasets) / request.profile / "2024-06" / "targets.parquet"
             )
+            recorded = json.loads(
+                targets.with_name("manifest.json").read_text(encoding="utf-8")
+            )
+            assert set(TARGET_EVIDENCE_FILES) <= set(recorded["source_files"])
+            training_pipeline.matching_sources(request, "2024-06", recorded)
+            coverage = drive / TARGET_EVIDENCE_FILES[1]
+            original_coverage = coverage.read_bytes()
+            try:
+                pq.write_table(pq.read_table(coverage).slice(0, 1), coverage)
+                with pytest.raises(ValueError, match="기존 학습셋의 입력 버전"):
+                    training_pipeline.matching_sources(request, "2024-06", recorded)
+            finally:
+                coverage.write_bytes(original_coverage)
             contents = targets.read_bytes()
             table = pq.read_table(targets)
             column = "target_rental_0_30"

@@ -282,6 +282,35 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert rescored["target_basis"] == RECORDED_TARGET_BASIS
         assert rescored["inventory_comparison"] == comparison
         assert not rescored["record_warning"]
+
+        external_rentals = root / "extract" / "rental_10min"
+        adjacent_rentals = rentals.with_name("alternative_extract")
+        for extract in (external_rentals, adjacent_rentals):
+            shutil.copytree(rentals, extract)
+            extracted = evaluate_saved_model(
+                runs[0],
+                shared,
+                "2024-02",
+                "2024-03",
+                rental_dir=extract,
+                share_drive=drive,
+            )
+            assert extracted["inventory_comparison"]["overall"]["samples"] == 0
+            assert (
+                extracted["overall"]["inventory_60"]
+                == report["overall"]["inventory_60"]
+            )
+        shutil.copytree(operations.parent, external_rentals.parent / "features")
+        with_evidence = evaluate_saved_model(
+            runs[0],
+            shared,
+            "2024-02",
+            "2024-03",
+            rental_dir=external_rentals,
+            share_drive=drive,
+        )
+        assert with_evidence["inventory_comparison"] == comparison
+
         eval_id = rescored["evaluation_id"]
         eval_folder = drive / "models" / "evaluations" / runs[0].identity / eval_id
         data = json.loads((eval_folder / "run.json").read_text(encoding="utf-8"))[

@@ -237,13 +237,7 @@ def build_monthly_dataset(
     if destination.exists():
         raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
 
-    used = tuple(
-        dict.fromkeys(
-            path
-            for key in (*REQUIRED_LABELS, "target_evidence", *selected)
-            for path in inputs.files.get(key, ())
-        )
-    )
+    used = inputs.dataset_source_paths(selected)
     initial_versions = file_versions(used)
     report(BuildStage.FEATURES)
     with TemporaryDirectory(prefix="moduta-month-") as temp:

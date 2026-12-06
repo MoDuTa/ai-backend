@@ -68,6 +68,15 @@ class MonthInputs:
     def missing_required(self) -> tuple[str, ...]:
         return tuple(key for key in REQUIRED_LABELS if key not in self.files)
 
+    def dataset_source_paths(self, features: tuple[str, ...]) -> tuple[Path, ...]:
+        return tuple(
+            dict.fromkeys(
+                path
+                for key in (*REQUIRED_LABELS, "target_evidence", *features)
+                for path in self.files.get(key, ())
+            )
+        )
+
 
 def matching_rows(
     db: duckdb.DuckDBPyConnection,
