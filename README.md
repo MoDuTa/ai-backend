@@ -117,7 +117,7 @@ uv run --locked --env-file .env python -m ai_backend.ui.dashboard
 - **모델 버전**은 모델 C 파일 4개를 묶는 모두타 `run_id`입니다. 로컬 `data/models/model_c/run-*/`의 기존 레이아웃에 `run.json`을 추가합니다. 공유 Drive가 연결돼 있으면 `bike-ai/models/lightgbm/run-*/`에 MLflow 내보내기 형식의 `run.json`과 `artifacts/`를 게시합니다.
 - **재검증 이력**은 모델 파일과 인코딩 설정에서 계산한 식별자에 연결합니다. 공유 Drive의 `bike-ai/models/evaluations/<모델 식별자>/eval-*/`를 조회합니다. 폴더명으로 저장된 이전 이력도 모델 목록에서 대상이 하나로 확인될 때 표시합니다.
 
-다른 PC의 웹은 공유 Drive 파일에서 실행 이력을 조회합니다. 자신의 로컬 MLflow에도 복원하려면 공유 실행 폴더를 지정합니다. 가져올 때 새 MLflow ID가 발급되며, 모두타 실행 ID와 원래 실행 시각을 유지합니다. 같은 원본 MLflow 실행을 다시 가져오면 해당 가져오기 기록을 재사용합니다. Drive와 로컬 MLflow에서 필수 산출물을 확인한 뒤 완료를 기록하며, 누락된 파일이 동기화되면 다시 가져올 수 있습니다.
+다른 PC의 웹은 공유 Drive 파일에서 실행 이력을 조회합니다. 자신의 로컬 MLflow에도 복원하려면 공유 실행 폴더를 지정합니다. 가져올 때 새 MLflow ID가 발급되며, 모두타 실행 ID와 원래 실행 시각을 유지합니다. 완료 기록을 재사용할 때와 복사 직후에 Drive와 로컬 MLflow의 필수 산출물 SHA-256을 대조합니다. 로컬에 파일이 빠졌거나 내용이 다르면 같은 가져오기 실행 ID로 복구합니다.
 
 ```powershell
 uv run --locked --env-file .env python -m ai_backend.training.run_history import "<공유 Drive 실행 폴더>"

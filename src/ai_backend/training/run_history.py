@@ -461,8 +461,8 @@ def import_run(folder: Path, directory: Path) -> str:
     is_evaluation = original_id.startswith("eval-")
     files = artifacts_to_publish(folder, is_evaluation)
     versions = file_versions(files)
-    required = {path.name: path.stat().st_size for path in files}
-    if not all(required.values()):
+    required_sizes = {path.name: path.stat().st_size for path in files}
+    if not all(required_sizes.values()):
         raise ValueError("아직 동기화되지 않았거나 비어 있는 산출물이 있습니다.")
     for name in ("manifest.json", "metrics.json"):
         document = json.loads((artifacts / name).read_text(encoding="utf-8"))
@@ -471,6 +471,9 @@ def import_run(folder: Path, directory: Path) -> str:
         )
         if not isinstance(document, dict) or document.get(id_key) != original_id:
             raise ValueError(f"공유 실행과 산출물의 실행 ID가 다릅니다. {name}")
+    required_hashes = {path.name: checksum(path) for path in files}
+    if file_versions(files) != versions:
+        raise ValueError("공유 산출물이 검사 중에 변경됐습니다. 다시 실행하세요.")
 
     client = tracking_client(directory)
     experiment = experiment_id(client, directory)
@@ -481,7 +484,30 @@ def import_run(folder: Path, directory: Path) -> str:
             for item in client.list_artifacts(run_id)
             if not item.is_dir
         }
-        return all(sizes.get(name) == size for name, size in required.items())
+        if any(sizes.get(name) != size for name, size in required_sizes.items()):
+            return False
+        try:
+            uri = client.get_run(run_id).info.artifact_uri
+            if uri.startswith("file:"):
+                local = Path.from_uri(uri)
+                return all(
+                    checksum(local / name) == digest
+                    for name, digest in required_hashes.items()
+                )
+            with TemporaryDirectory(prefix="moduta-artifact-check-") as temp:
+                return all(
+                    checksum(
+                        Path(client.download_artifacts(run_id, name, dst_path=temp))
+                    )
+                    == digest
+                    for name, digest in required_hashes.items()
+                )
+        except FileNotFoundError:
+            return False
+        except MlflowException as exc:
+            if exc.error_code == "RESOURCE_DOES_NOT_EXIST":
+                return False
+            raise
 
     with output_lock(directory / ".import.lock"):
         matches = client.search_runs(
@@ -531,9 +557,9 @@ def import_run(folder: Path, directory: Path) -> str:
                 ],
             )
             client.log_artifacts(restored.id, str(artifacts))
-            if file_versions(files) != versions or not complete(restored.id):
+            if not complete(restored.id) or file_versions(files) != versions:
                 raise ValueError(
-                    "공유 산출물의 동기화 상태가 바뀌었습니다. 다시 실행하세요."
+                    "Drive 원본과 로컬 산출물의 내용이 일치하지 않습니다. 다시 실행하세요."
                 )
             client.set_terminated(
                 restored.id, status=info["status"], end_time=info["end_time"]

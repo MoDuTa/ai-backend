@@ -237,8 +237,36 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert restored_id != recorded.info.run_id
         assert restored_id != failed.id
         assert import_run(folder, other_tracking) == restored_id
-        Path(restored_client.download_artifacts(restored_id, model_name)).unlink()
+        local_artifacts = Path.from_uri(
+            restored_client.get_run(restored_id).info.artifact_uri
+        )
+        local_model = local_artifacts / model_name
+        local_model.unlink()
         assert import_run(folder, other_tracking) == restored_id
+        changed = bytes([contents[0] ^ 1]) + contents[1:]
+        local_model.write_bytes(changed)
+        assert local_model.stat().st_size == remote_model.stat().st_size
+        assert import_run(folder, other_tracking) == restored_id
+        assert local_model.read_bytes() == contents
+
+        copy_artifacts = MlflowClient.log_artifacts
+
+        def alter_after_copy(client, run_id, local_dir, artifact_path=None):
+            copy_artifacts(client, run_id, local_dir, artifact_path=artifact_path)
+            assert run_id == restored_id
+            local_model.write_bytes(changed)
+
+        local_model.write_bytes(changed)
+        with monkeypatch.context() as patched:
+            patched.setattr(MlflowClient, "log_artifacts", alter_after_copy)
+            with pytest.raises(
+                ValueError, match="로컬 산출물의 내용이 일치하지 않습니다"
+            ):
+                import_run(folder, other_tracking)
+        assert restored_client.get_run(restored_id).info.status == "FAILED"
+        assert import_run(folder, other_tracking) == restored_id
+        assert local_model.read_bytes() == contents
+
         assert restored_client.get_run(failed.id).info.status == "FAILED"
         restored = restored_client.get_run(restored_id)
         assert restored.info.start_time == recorded.info.start_time
@@ -262,8 +290,7 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         }
         for target in TARGETS:
             name = f"{target}.txt"
-            artifact = Path(restored_client.download_artifacts(restored_id, name))
-            assert artifact.read_bytes() == (result / name).read_bytes()
+            assert (local_artifacts / name).read_bytes() == (result / name).read_bytes()
         shared = drive / "training_sets"
         for month in monthly:
             shutil.copytree(
