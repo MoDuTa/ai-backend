@@ -17,6 +17,7 @@ import pandas as pd
 import pyarrow as pa
 from mlflow.entities import DatasetInput
 
+from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.training.model_c_data import (
     encoded_sql,
@@ -300,7 +301,7 @@ def evaluate_saved_model(
         duckdb.connect(
             config={
                 "temp_directory": temp,
-                "memory_limit": "1GB",
+                "memory_limit": duckdb_memory_limit(),
                 "threads": threads,
                 "preserve_insertion_order": False,
             },

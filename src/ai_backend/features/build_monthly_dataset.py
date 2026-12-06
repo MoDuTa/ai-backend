@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
+from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.custom_features import stage_custom_feature
 from ai_backend.features.data_versions import (
     checksum,
@@ -271,7 +272,7 @@ def build_monthly_dataset(
         with duckdb.connect(
             config={
                 "temp_directory": str(scratch),
-                "memory_limit": "1GB",
+                "memory_limit": duckdb_memory_limit(),
                 "threads": 2,
                 "preserve_insertion_order": False,
             }

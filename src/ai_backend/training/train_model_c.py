@@ -16,6 +16,7 @@ import duckdb
 import lightgbm as lgb
 import numpy as np
 
+from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.training.model_c_data import (
@@ -228,7 +229,7 @@ def train_model_c(
         with duckdb.connect(
             config={
                 "temp_directory": str(scratch),
-                "memory_limit": "1GB",
+                "memory_limit": duckdb_memory_limit(),
                 "threads": threads,
             }
         ) as db:
