@@ -11,6 +11,7 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 from mlflow import MlflowClient
+from mlflow.exceptions import MlflowException
 
 from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.features.registry import (
@@ -311,6 +312,40 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert rescored["target_basis"] == RECORDED_TARGET_BASIS
         assert rescored["inventory_comparison"] == comparison
         assert not rescored["record_warning"]
+
+        def fail_input_logging(client, run_id, *, datasets):
+            assert len(datasets) == 2
+            raise MlflowException("입력 이력 기록 실패")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(MlflowClient, "log_inputs", fail_input_logging)
+            local_only = evaluate_saved_model(
+                runs[0],
+                shared,
+                "2024-02",
+                "2024-03",
+                record_to=root / "models",
+                tracking_dir=root / "other-tracking",
+                share_drive=drive,
+            )
+        assert local_only["overall"] == rescored["overall"]
+        assert "입력 이력 기록 실패" in local_only["record_warning"]
+        relative = Path("evaluations") / runs[0].identity / local_only["evaluation_id"]
+        local_folder = root / "models" / relative
+        local_manifest = json.loads(
+            (local_folder / "manifest.json").read_text(encoding="utf-8")
+        )
+        local_metrics = json.loads(
+            (local_folder / "metrics.json").read_text(encoding="utf-8")
+        )
+        assert len(local_manifest["datasets"]) == 2
+        assert local_metrics["overall"] == local_only["overall"]
+        assert (
+            restored_client.get_run(local_manifest["mlflow_run_id"]).info.status
+            == "FAILED"
+        )
+        assert not (local_folder / "run.json").exists()
+        assert not (drive / "models" / relative).exists()
 
         external_rentals = root / "extract" / "rental_10min"
         adjacent_rentals = rentals.with_name("alternative_extract")

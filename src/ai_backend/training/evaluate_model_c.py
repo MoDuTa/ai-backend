@@ -15,6 +15,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+from mlflow.entities import DatasetInput
 
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.training.model_c_data import (
@@ -42,6 +43,7 @@ from ai_backend.training.run_history import (
     dataset_version,
     local_tracking_dir,
     publish_run,
+    redact_user_home,
     tracked_run,
 )
 
@@ -367,7 +369,6 @@ def evaluate_saved_model(
         if tracking is not None and record_to is not None:
             if progress:
                 progress("재검증 이력 저장 중")
-            tracking.client.log_inputs(tracking.id, datasets=inputs)
             manifest = {
                 "schema_version": 1,
                 "run_id": evaluation_id,
@@ -390,6 +391,7 @@ def evaluate_saved_model(
                 result,
                 tracking,
                 share_drive,
+                inputs=inputs,
             )
     return result
 
@@ -400,6 +402,8 @@ def store_evaluation(
     report: dict,
     tracking: TrackedRun,
     drive: Path | None,
+    *,
+    inputs: list[DatasetInput],
 ) -> str | None:
     parent.mkdir(parents=True, exist_ok=True)
     destination = parent / manifest["run_id"]
@@ -412,10 +416,13 @@ def store_evaluation(
                 encoding="utf-8",
             )
         try:
+            tracking.stage = "data"
+            tracking.client.log_inputs(tracking.id, datasets=inputs)
+            tracking.stage = "tracking"
             tracking.finish(prepared, report, {})
         except HISTORY_ERRORS as exc:
-            tracking.fail()
-            warning = f"MLflow 기록·내보내기 실패 · {exc}"
+            tracking.fail(exc)
+            warning = f"MLflow 기록·내보내기 실패 · {redact_user_home(str(exc))}"
         prepared.rename(destination)
     if drive is not None and warning is None:
         try:
