@@ -101,6 +101,8 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 **성능 검증** 탭은 설정한 모델 폴더와 공유 Drive의 `bike-ai/models/<알고리즘>/run-*/`를 조회합니다. 모델을 선택하면 학습·검증 기간, 피처와 모델 파일을 확인할 수 있습니다. 설정한 학습셋 폴더나 Drive의 `bike-ai/training_sets/`에서 같은 피처 조합의 학습 기간 이후 월을 골라 **검증 실행**을 누릅니다. **모델 비교**에서 대여량·반납량 MAE와 **실측 재고**의 60분 기준 모델 비교를 확인할 수 있습니다. 기존 모델은 재검증을 실행해 기준 모델 지표를 생성할 수 있습니다.
 
+재검증은 선택한 모델의 식별자와 일치하는 로컬 사본을 불러옵니다. 검증 월의 정답 기준은 피처·정답 Parquet과 함께 복사한 `manifest.json`에서 읽습니다.
+
 공유할 모델은 네 정답별 모델 파일과 `manifest.json`을 함께 보관합니다. 기존 `.txt` LightGBM 실행을 읽을 수 있습니다. 외부에서 학습한 CatBoost `.cbm`과 XGBoost `.json`·`.ubj`도 같은 Model C 피처·정답 구조와 manifest를 갖추면 검증할 수 있습니다. CatBoost는 범주형 컬럼과 학습 시 사용한 `category_missing_token`이 필요하며, XGBoost는 범주형 컬럼과 `category_values`가 필요합니다. XGBoost 모델에 정수 범주의 자료형이 저장되어 있으면 재검증할 때 해당 자료형을 복원합니다. 저장된 `metrics.json`이 있으면 기존 지표도 표시합니다.
 
 #### 실행자와 MLflow 학습 이력

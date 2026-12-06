@@ -129,17 +129,19 @@ def snapshot_validation_sources(
     snapshots = {}
     for month in months:
         source = sources[month]
-        versions = file_versions(source)
+        manifest = source[1].with_name("manifest.json")
+        has_manifest = manifest.is_file()
+        inputs = (*source, manifest) if has_manifest else source
+        versions = file_versions(inputs)
         folder = scratch / month
         folder.mkdir()
-        features, targets = (folder / path.name for path in source)
-        copyfile(source[0], features)
-        copyfile(source[1], targets)
-        if file_versions(source) != versions:
+        for path in inputs:
+            copyfile(path, folder / path.name)
+        if manifest.is_file() != has_manifest or file_versions(inputs) != versions:
             raise ValueError(
                 f"검증 입력 복사 중 {month} 학습셋이 변경됐습니다. 다시 실행하세요."
             )
-        snapshots[month] = (features, targets)
+        snapshots[month] = (folder / source[0].name, folder / source[1].name)
     return snapshots
 
 

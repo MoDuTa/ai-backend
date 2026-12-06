@@ -200,7 +200,6 @@ def train_model_c(
             training, selection.validation_start, selection.validation_end, set(sources)
         )
         months = (*training, *validation)
-        target_basis = validate_target_basis(sources, months)
         valid_start = date.fromisoformat(f"{validation[0]}-01")
         valid_end = month_end(validation[-1])
         if tracking is not None:
@@ -215,6 +214,7 @@ def train_model_c(
             temporary.enter_context(TemporaryDirectory(prefix="moduta-fit-"))
         )
         validation_sources = snapshot_validation_sources(sources, validation, scratch)
+        target_basis = validate_target_basis(sources | validation_sources, months)
         columns = feature_columns(
             [sources[month][0] for month in training]
             + [validation_sources[month][0] for month in validation]

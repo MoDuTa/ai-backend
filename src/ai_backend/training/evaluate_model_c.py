@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
@@ -15,7 +16,6 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 
-from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.training.model_c_data import (
     encoded_sql,
@@ -231,6 +231,24 @@ def restore_xgboost(run: ModelRun, threads: int) -> ScoringFeatures:
     )
 
 
+def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
+    """목록에서 선택한 모델과 내용이 같은 로컬 사본을 검증에 사용합니다."""
+    current = read_model_run(run.folder, run.source)
+    folder.mkdir()
+    # 읽어 둔 manifest가 가리키는 모델만 복사해 같은 입력 세트를 구성합니다.
+    (folder / "manifest.json").write_text(
+        json.dumps(current.manifest, ensure_ascii=False), encoding="utf-8"
+    )
+    for path in current.files.values():
+        copyfile(path, folder / path.name)
+    snapshot = read_model_run(folder, run.source)
+    if snapshot.identity != run.identity:
+        raise ValueError(
+            "목록 조회 후 모델 파일이 변경됐습니다. 모델 목록을 새로고침하세요."
+        )
+    return snapshot
+
+
 def evaluate_saved_model(
     run: ModelRun,
     dataset_dir: Path,
@@ -250,18 +268,7 @@ def evaluate_saved_model(
     months = validation_months(
         run.training_months, start, end, set(sources) | set(run.training_months)
     )
-    target_bases = {
-        read_target_basis(sources[month][1].with_name("manifest.json"))
-        for month in months
-    }
-    target_basis = next(iter(target_bases)) if len(target_bases) == 1 else None
-    model_files = (run.artifact_dir / "manifest.json", *run.files.values())
-    versions = file_versions(model_files)
     identity = run.identity
-    if read_model_run(run.folder, run.source).identity != identity:
-        raise ValueError(
-            "목록 조회 후 모델 파일이 변경됐습니다. 모델 목록을 새로고침하세요."
-        )
     threads = min(2, os.cpu_count() or 1)
     started = datetime.now(timezone(timedelta(hours=9)))
     evaluation_id = f"eval-{started:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
@@ -297,25 +304,30 @@ def evaluate_saved_model(
             },
         ) as db,
     ):
-        validation_sources = snapshot_validation_sources(sources, months, Path(temp))
+        scratch = Path(temp)
+        model = snapshot_model(run, scratch / "model")
+        validation_sources = snapshot_validation_sources(sources, months, scratch)
+        target_bases = {
+            read_target_basis(paths[1].with_name("manifest.json"))
+            for paths in validation_sources.values()
+        }
+        target_basis = next(iter(target_bases)) if len(target_bases) == 1 else None
         if set(
             feature_columns([validation_sources[month][0] for month in months])
-        ) != set(run.columns):
+        ) != set(model.columns):
             raise ValueError("선택한 학습셋의 피처 컬럼이 저장된 모델과 다릅니다.")
-        if run.algorithm == "lightgbm":
-            scoring = restore_lightgbm(db, run, threads)
-        elif run.algorithm == "catboost":
-            scoring = restore_catboost(run, threads)
+        if model.algorithm == "lightgbm":
+            scoring = restore_lightgbm(db, model, threads)
+        elif model.algorithm == "catboost":
+            scoring = restore_catboost(model, threads)
         else:
-            scoring = restore_xgboost(run, threads)
-        if file_versions(model_files) != versions:
-            raise ValueError("재검증을 준비하는 동안 모델 파일이 변경됐습니다.")
+            scoring = restore_xgboost(model, threads)
         staged, observed, inputs = {}, 0, []
         cutoff = month_end(months[-1])
         for month in months:
             if progress:
                 progress(f"{month} 피처·정답 결합 중")
-            path = Path(temp) / f"{month}.parquet"
+            path = scratch / f"{month}.parquet"
             staged[month] = path
             source = validation_sources[month]
             if tracking is not None:
@@ -329,7 +341,7 @@ def evaluate_saved_model(
                         content_paths=source,
                     )
                 )
-            counts = stage_month(db, source, path, month, cutoff, run.columns)
+            counts = stage_month(db, source, path, month, cutoff, model.columns)
             observed += sum(counts.values())
         if not observed:
             raise ValueError("선택한 기간에 사용할 수 있는 검증 정답이 없습니다.")

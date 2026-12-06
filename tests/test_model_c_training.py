@@ -18,6 +18,7 @@ from ai_backend.features.registry import (
     RENTAL_COUNTS,
     TARGET_EVIDENCE_FILES,
 )
+from ai_backend.training import evaluate_model_c as evaluation_module
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
@@ -361,7 +362,9 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
         shutil.copyfile(altered, replacement)
         replacement.replace(features)
 
-    def assert_snapshot(manifest_path: Path, report: dict) -> None:
+    def assert_snapshot(
+        manifest_path: Path, report: dict, basis: str = RECORDED_TARGET_BASIS
+    ) -> None:
         assert features.read_bytes() == altered.read_bytes()
         assert dataset_checksum((features, targets)) != expected
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -369,6 +372,7 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
             item for item in manifest["datasets"] if item["context"] == "validation"
         ]
         assert validation["sha256"] == expected
+        assert manifest["target_basis"] == report["target_basis"] == basis
         assert report["overall"]["inventory_60"]["samples"] == 1
 
     models, tracking = tmp_path / "models", tmp_path / "tracking"
@@ -385,18 +389,61 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
 
     features.write_bytes(original)
     runs, _ = list_model_runs(models, None)
+    selected = runs[0]
+    model_manifest = json.loads((result / "manifest.json").read_text(encoding="utf-8"))
+    for target, path in selected.files.items():
+        relocated = path.with_name(f"relocated-{path.name}")
+        shutil.copyfile(path, relocated)
+        model_manifest["models"][target] = relocated.name
+        path.write_text("unrelated original model", encoding="utf-8")
+    (result / "manifest.json").write_text(json.dumps(model_manifest), encoding="utf-8")
+
+    # 평가 시작 직전에 새 정답과 정답 기준이 함께 게시되는 상황을 재현합니다.
+    new_targets = tmp_path / "replacement_targets.parquet"
+    with duckdb.connect() as db:
+        db.sql(
+            "SELECT * REPLACE (target_rental_0_30 + 1 AS target_rental_0_30) FROM read_parquet(?)",
+            params=[str(targets)],
+        ).write_parquet(str(new_targets))
+    expected = dataset_checksum((features, new_targets))
+
+    def replace_evaluation_inputs(message: str) -> None:
+        if message == "저장된 모델 읽는 중":
+            new_targets.replace(targets)
+            (month / "manifest.json").write_text(
+                json.dumps({"target_basis": CONFIRMED_TARGET_BASIS}), encoding="utf-8"
+            )
+        elif "검증 지표" in message:
+            replace_features()
+
+    restore = evaluation_module.restore_lightgbm
+    remote_model = result / model_manifest["models"][TARGETS[0]]
+    held_model = remote_model.with_suffix(".held")
+
+    def restore_while_source_is_replaced(db, snapshot, threads):
+        remote_model.rename(held_model)
+        remote_model.write_text("temporary different model", encoding="utf-8")
+        try:
+            assert snapshot.files[TARGETS[0]].parent != result
+            return restore(db, snapshot, threads)
+        finally:
+            held_model.replace(remote_model)
+
+    monkeypatch.setattr(
+        evaluation_module, "restore_lightgbm", restore_while_source_is_replaced
+    )
     rescored = evaluate_saved_model(
-        runs[0],
+        selected,
         datasets,
         "2024-02",
         "2024-02",
         inventory_dir=inventory,
-        progress=lambda message: replace_features() if "검증 지표" in message else None,
+        progress=replace_evaluation_inputs,
         record_to=models,
         tracking_dir=tracking,
     )
     evaluation = models / "evaluations" / runs[0].identity / rescored["evaluation_id"]
-    assert_snapshot(evaluation / "manifest.json", rescored)
+    assert_snapshot(evaluation / "manifest.json", rescored, CONFIRMED_TARGET_BASIS)
     legacy = models / "evaluations" / result.name / "eval-legacy"
     shutil.copytree(evaluation, legacy)
     old_manifest = json.loads((legacy / "manifest.json").read_text(encoding="utf-8"))
@@ -408,7 +455,7 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
     drive = tmp_path / "drive"
     other_model = drive / "models" / "lightgbm" / result.name
     shutil.copytree(result, other_model)
-    (other_model / f"{TARGETS[0]}.txt").write_text(
+    (other_model / model_manifest["models"][TARGETS[0]]).write_text(
         "different weights", encoding="utf-8"
     )
     catalog, _ = list_model_runs(models, drive)
@@ -482,7 +529,12 @@ def test_training_rejects_non_ascii_run_id(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("algorithm", "integer_dtype"),
-    [("catboost", None), ("xgboost", "int64"), ("xgboost", "uint8")],
+    [
+        ("catboost", None),
+        ("xgboost", "int64"),
+        ("xgboost", "uint8"),
+        ("xgboost", "mixed"),
+    ],
 )
 def test_reloads_native_categorical_models(
     algorithm: str, integer_dtype: str | None
@@ -518,7 +570,10 @@ def test_reloads_native_categorical_models(
 
             for key, values in categories.items():
                 typed = (
-                    pd.Index(values, dtype=integer_dtype)
+                    pd.Index(
+                        values,
+                        dtype="int64" if integer_dtype == "mixed" else integer_dtype,
+                    )
                     if key == "weekday"
                     else values
                 )
@@ -529,8 +584,20 @@ def test_reloads_native_categorical_models(
             suffix = ".ubj"
         model.fit(frame, target)
         files = {key: f"{key}{suffix}" for key in TARGETS}
-        for filename in files.values():
-            model.save_model(str(folder / filename))
+        fitted = {key: (model, frame) for key in TARGETS}
+        if integer_dtype == "mixed":
+            unsigned = frame.copy()
+            unsigned["weekday"] = pd.Categorical(
+                frame["weekday"],
+                categories=pd.Index(categories["weekday"], dtype="uint8"),
+            )
+            alternative = XGBRegressor(
+                n_estimators=2, n_jobs=1, tree_method="hist", enable_categorical=True
+            )
+            alternative.fit(unsigned, target + 5)
+            fitted.update({key: (alternative, unsigned) for key in TARGETS[1::2]})
+        for key, filename in files.items():
+            fitted[key][0].save_model(str(folder / filename))
         manifest = {
             "algorithm": algorithm,
             "profile": "features-base",
@@ -553,7 +620,11 @@ def test_reloads_native_categorical_models(
                 )
             )
             predictions = restore_xgboost(models[0], threads=1).predict(batch)
-            np.testing.assert_allclose(predictions[TARGETS[0]], model.predict(frame))
+            assert set(predictions) == set(TARGETS)
+            for key, (original_model, training_frame) in fitted.items():
+                np.testing.assert_allclose(
+                    predictions[key], original_model.predict(training_frame)
+                )
         scores = evaluate_saved_model(
             models[0], datasets, "2024-02", "2024-02", inventory_dir=inventory
         )
