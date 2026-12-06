@@ -40,6 +40,7 @@ from ai_backend.training.run_history import (
     tracking_client,
 )
 from ai_backend.training.train_model_c import Selection, load_reports, train_model_c
+from ai_backend.ui.model_validation import saved_key, scan_validation_sources
 
 
 def make_training_fixture(root: Path) -> tuple[Path, Path]:
@@ -491,6 +492,82 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
     assert not evaluation_reports(foreign, models, drive, catalog=catalog)
     assert set(evaluation_reports(runs[0], models, drive, catalog=catalog)) == {
         f"evaluated:{runs[0].identity}:{evaluation.name}"
+    }
+
+
+def test_separates_external_executions_and_keeps_reports_from_copies(
+    tmp_path: Path,
+) -> None:
+    models, drive = tmp_path / "models", tmp_path / "drive"
+    original = models / "run-external"
+    original.mkdir(parents=True)
+    manifest = {
+        "algorithm": "xgboost",
+        "profile": "features-base",
+        "feature_columns": ["station_no"],
+        "training_months": ["2024-01"],
+        "validation_months": ["2024-02"],
+        "operator_id": "ai-01",
+        "models": {target: f"{target}.ubj" for target in TARGETS},
+    }
+    for target, filename in manifest["models"].items():
+        (original / filename).write_text(target, encoding="utf-8")
+
+    def save_manifest(folder: Path, **changes: object) -> None:
+        (folder / "manifest.json").write_text(
+            json.dumps(manifest | changes), encoding="utf-8"
+        )
+
+    def save_metrics(folder: Path, mae: int) -> None:
+        (folder / "metrics.json").write_text(
+            json.dumps(
+                {"overall": {"rental_0_30": {"mae": mae, "samples": 4}}, "monthly": {}}
+            ),
+            encoding="utf-8",
+        )
+
+    save_manifest(original)
+    save_metrics(original, 1)
+    shared = drive / "models" / "xgboost" / original.name / "artifacts"
+    shutil.copytree(original, shared)
+    (shared / "metrics.json").unlink()
+
+    [run], skipped, _, reports = scan_validation_sources(
+        models, tmp_path / "sets", drive
+    )
+    assert not skipped and run.source == "공유 Drive"
+    assert reports[saved_key(run)][1]["overall"]["rental_0_30"]["mae"] == 1
+
+    previous = models / "evaluations" / run.previous_identity / "eval-old"
+    previous.mkdir(parents=True)
+    save_manifest(previous, run_id=previous.name, model_identity=run.previous_identity)
+    save_metrics(previous, 5)
+    assert evaluation_reports(run, models, drive)
+
+    other_operator = drive / "models" / "xgboost" / "run-other-operator"
+    shutil.copytree(original, other_operator)
+    save_manifest(other_operator, operator_id="ai-02")
+    save_metrics(other_operator, 2)
+    other_month = models / "run-other-month"
+    shutil.copytree(original, other_month)
+    save_manifest(other_month, validation_months=["2024-03"])
+    save_metrics(other_month, 3)
+
+    # 읽을 수 있는 Drive 지표가 돌아오면 같은 실행의 로컬 사본보다 먼저 표시합니다.
+    save_metrics(shared, 4)
+    runs, skipped, _, reports = scan_validation_sources(
+        models, tmp_path / "sets", drive
+    )
+    assert not skipped and len(runs) == len(reports) == 3
+    assert {
+        (item.operator.id, item.validation_months): reports[saved_key(item)][1][
+            "overall"
+        ]["rental_0_30"]["mae"]
+        for item in runs
+    } == {
+        ("ai-01", ("2024-02",)): 4,
+        ("ai-02", ("2024-02",)): 2,
+        ("ai-01", ("2024-03",)): 3,
     }
 
 
