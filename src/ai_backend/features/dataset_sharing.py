@@ -25,7 +25,10 @@ def publish_monthly_dataset(
         raise ValueError(f"공유할 월별 학습셋 경로를 확인하세요. {folder}")
     if not drive.is_dir():
         raise FileNotFoundError(f"공유 Drive 폴더를 찾을 수 없습니다. {drive}")
-    destination = shared_training_dir(drive) / relative
+    drive_root = drive.resolve()
+    destination = (shared_training_dir(drive_root) / relative).resolve()
+    if destination == drive_root or not destination.is_relative_to(drive_root):
+        raise ValueError(f"학습셋 공유 경로가 Drive 범위를 벗어납니다. {destination}")
     manifest_bytes = (folder / "manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
     if not isinstance(manifest, dict) or manifest.get("month") != folder.name:
@@ -47,7 +50,7 @@ def publish_monthly_dataset(
         expected_id is not None and dataset_id != expected_id
     ):
         raise ValueError(f"학습셋 체크섬이 기록과 다릅니다. {folder}")
-    if destination.resolve() == folder.resolve():
+    if destination == folder.resolve():
         return destination
 
     def check_existing() -> None:
