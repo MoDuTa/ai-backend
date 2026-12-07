@@ -13,7 +13,11 @@ from lightgbm.basic import LightGBMError
 from nicegui import run, ui
 
 from ai_backend.features.custom_features import custom_labels
-from ai_backend.features.dataset_catalog import output_profiles, profile_label
+from ai_backend.features.dataset_catalog import (
+    output_profiles,
+    profile_label,
+    shared_training_dir,
+)
 from ai_backend.features.regions import REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.training.model_c_data import validate_target_basis, validation_months
@@ -152,6 +156,9 @@ def dataset_panel(
     profiles: dict[str, str] | None = None,
     active_profile: str | None = None,
     on_profile_change: Callable[[str], None] | None = None,
+    locations: dict[str, str] | None = None,
+    active_location: str | None = None,
+    on_location_change: Callable[[str], None] | None = None,
     on_selection: Callable[[Selection | None], None] | None = None,
 ) -> None:
     example = sources is None
@@ -167,9 +174,17 @@ def dataset_panel(
     with ui.element("section").classes("dashboard-card"):
         with ui.element("div").classes("panel-heading"):
             ui.html("<h2>월별 데이터</h2>")
-        with ui.element("div").classes("source-line"):
-            ui.icon("folder_open", size="22px")
-            ui.label("예시 데이터" if example else "생성된 월별 데이터")
+        if locations and on_location_change:
+            ui.select(
+                locations,
+                value=active_location,
+                label="학습셋 위치",
+                on_change=lambda event: on_location_change(event.value),
+            ).props("outlined dense options-dense").classes("w-full")
+        elif example:
+            with ui.element("div").classes("source-line"):
+                ui.icon("folder_open", size="22px")
+                ui.label("예시 데이터")
         if profiles and on_profile_change:
             ui.select(
                 profiles,
@@ -265,6 +280,7 @@ def dashboard(
     ui.colors(primary=PRIMARY)
     ui.add_head_html(STYLE)
     source_root = drive
+    selected_dataset_root = output_dir.resolve()
     selection: Selection | None = None
     busy = False
     operator = Operator.configured()
@@ -272,7 +288,10 @@ def dashboard(
 
     def set_source(root: Path | None, region: str) -> None:
         nonlocal source_root
+        changed = root != source_root
         source_root = root
+        if changed:
+            training_datasets.refresh()
         if region != SEOUL and tabs.value != "catalog":
             tabs.set_value("catalog")
         for tab in (training_tab, validation_tab, workflow_tab):
@@ -313,11 +332,27 @@ def dashboard(
         workflow_tab = ui.tab("workflow", label="워크플로우", icon="account_tree")
 
     @ui.refreshable
-    def training_datasets(profile: str | None = None) -> None:
-        profiles = output_profiles(output_dir)
-        if not profiles:
+    def training_datasets(
+        profile: str | None = None, location: str | None = None
+    ) -> None:
+        nonlocal selected_dataset_root
+        local = output_dir.resolve()
+        shared = shared_training_dir(source_root).resolve() if source_root else None
+        locations = {}
+        if local != shared and (local_profiles := output_profiles(local)):
+            locations[str(local)] = ("설정 학습셋 폴더", local_profiles)
+        if shared is not None and (
+            shared_profiles := output_profiles(shared, shared=True)
+        ):
+            locations[str(shared)] = ("공유 Drive 학습셋", shared_profiles)
+        if not locations:
             dataset_panel(on_selection=set_selection)
             return
+        location = location or str(selected_dataset_root)
+        if location not in locations:
+            location = next(iter(locations))
+        selected_dataset_root = Path(location)
+        _, profiles = locations[location]
         if profile not in profiles:
             profile = next(iter(profiles))
         labels = custom_labels(source_root)
@@ -325,7 +360,12 @@ def dashboard(
             profiles[profile],
             profiles={key: profile_label(key, labels) for key in profiles},
             active_profile=profile,
-            on_profile_change=training_datasets.refresh,
+            on_profile_change=lambda chosen: training_datasets.refresh(
+                chosen, location
+            ),
+            locations={path: label for path, (label, _) in locations.items()},
+            active_location=location,
+            on_location_change=lambda path: training_datasets.refresh(profile, path),
             on_selection=set_selection,
         )
 
@@ -341,7 +381,7 @@ def dashboard(
         worker = asyncio.create_task(
             run.io_bound(
                 train_model_c,
-                output_dir,
+                selected_dataset_root,
                 models_dir,
                 selection,
                 progress=queue.put,
@@ -392,6 +432,11 @@ def dashboard(
                 "w-full max-w-[1580px] mx-auto px-8 pt-4 justify-end items-center gap-3"
             ):
                 ui.label(f"실행자 · {operator.label}").classes("subtle break-all")
+                ui.button(
+                    "학습셋 새로고침",
+                    icon="refresh",
+                    on_click=lambda: training_datasets.refresh(),
+                ).props("outline no-caps")
                 run_button = ui.button(
                     "전체 실행", icon="play_arrow", on_click=execute_training
                 )

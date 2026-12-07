@@ -23,6 +23,7 @@ from prefect.settings import (
 
 from ai_backend.features.build_monthly_dataset import build_monthly_dataset
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
+from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.features.monthly_inputs import find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
 from ai_backend.features.regions import SEOUL, nationwide_destination
@@ -272,6 +273,22 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
     return run_stage(job, key, work)
 
 
+@task(name="월별 학습셋 공유", task_run_name="학습셋 공유 {month}", **IO_TASK)
+def share_month(
+    job: WorkflowRecord, request: WorkflowRequest, month: str, dataset_id: str
+) -> None:
+    def work() -> tuple[bool, str]:
+        published = publish_monthly_dataset(
+            month_folder(request, month),
+            Path(request.datasets),
+            Path(request.drive),
+            expected_id=dataset_id,
+        )
+        return False, str(published)
+
+    run_stage(job, f"share:{month}", work)
+
+
 def checked_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> Path:
@@ -383,6 +400,7 @@ def training_workflow(root: str, job_id: str) -> str:
     for month in months:
         generate_month(job, request, month)
         datasets[month] = verify_month(job, request, month)
+        share_month(job, request, month, datasets[month])
     train_workflow_model(job, request, datasets)
     return validate_and_publish(job, request, datasets)
 

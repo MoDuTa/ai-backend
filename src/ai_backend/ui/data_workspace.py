@@ -22,7 +22,9 @@ from ai_backend.features.dataset_catalog import (
     feature_profile,
     list_datasets,
     preview_row,
+    shared_training_dir,
 )
+from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
 from ai_backend.features.regions import SEOUL, region_options
@@ -269,6 +271,44 @@ def dataset_workspace(
                     lambda: selected_file.value,
                     feature_registered,
                 )
+            if entry.kind == "학습" and selected_region == SEOUL and connected_root:
+                folder = entry.files[0].parent.resolve()
+                if folder.is_relative_to(
+                    output_dir.resolve()
+                ) and not folder.is_relative_to(
+                    shared_training_dir(connected_root).resolve()
+                ):
+                    root = connected_root
+
+                    async def share_existing() -> None:
+                        share.disable()
+                        share_status.set_text("공유 Drive에 복사 중…")
+                        try:
+                            published = await run.io_bound(
+                                publish_monthly_dataset, folder, output_dir, root
+                            )
+                        except (OSError, ValueError) as exc:
+                            if not share_status.is_deleted:
+                                share_status.set_text(f"Drive 공유 실패 · {exc}")
+                        else:
+                            if not share_status.is_deleted:
+                                share_status.set_text(f"Drive 공유 완료 · {published}")
+                            if root == connected_root and selected_region == SEOUL:
+                                await reload_entries()
+                                on_generated(folder.parent.name)
+                        finally:
+                            if not share.is_deleted:
+                                share.enable()
+
+                    share = ui.button(
+                        "Drive에 공유", icon="cloud_upload", on_click=share_existing
+                    )
+                    share.props("outline no-caps")
+                    share_status = (
+                        ui.label()
+                        .classes("subtle break-all")
+                        .props('aria-live="polite"')
+                    )
             row_box = ui.column().classes("w-full gap-0")
             quality_box = ui.column().classes("w-full gap-1")
         request_id = 0
@@ -703,6 +743,15 @@ def dataset_workspace(
                 details = f"저장 위치 · {saved}"
                 if quality:
                     details += f" · 중복 키 검사 통과 · 유효 정답 없는 날 {len(quality['missing_target_days'])}일"
+                build_detail.set_text(f"{details} · 공유 Drive에 복사 중…")
+                try:
+                    published = await run.io_bound(
+                        publish_monthly_dataset, saved, output_dir, root
+                    )
+                except (OSError, ValueError) as exc:
+                    details += f" · Drive 공유 실패 · {exc}"
+                else:
+                    details += f" · Drive 공유 완료 · {published}"
                 build_detail.set_text(details)
                 await reload_entries()
                 on_generated(profile)
