@@ -7,8 +7,12 @@ function installReplay(map, data, colors) {
   const buckets = Array.from({length: 144}, () => []);
   for (const trip of data.trips) {
     const [start, end, origin, destination, leg] = trip;
-    if (start >= 0 && leg !== 'detour') departures[origin].push(start);
-    if (end < 86400 && leg !== 'through') returns[destination].push(end);
+    if (start >= 0 && start < 86400 && (!leg || leg === 'through' || leg === 'departure_only')) {
+      departures[origin].push(start);
+    }
+    if (end >= 0 && end < 86400 && (!leg || leg === 'detour' || leg === 'return_only')) {
+      returns[destination].push(end);
+    }
     for (let b = Math.max(0, Math.floor(start / 600)); b <= Math.min(143, Math.floor(end / 600)); b++) {
       buckets[b].push(trip);
     }

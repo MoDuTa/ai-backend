@@ -3,6 +3,7 @@
 import hashlib
 import os
 from collections import Counter, defaultdict
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +22,16 @@ INVENTORY = Path("processed/bike/seoul/inventory")
 DAY = 86400
 EPOCH = date(1970, 1, 1)
 COLUMNS = ("id", "start", "end", "origin", "destination")
+
+
+@dataclass
+class ReplayInputs:
+    first: date
+    last: date
+    snapshot: Snapshot
+    points: pd.DataFrame
+    # Retain the exact versioned local Parquet paths, including absent neighbors.
+    months: dict[str, Path | None] = field(default_factory=dict)
 
 
 def stations(drive: Path, day: date) -> tuple[Snapshot, pd.DataFrame]:
@@ -144,15 +155,30 @@ def _extra_returns(rentals: pd.DataFrame, returns: pd.DataFrame) -> pd.DataFrame
     return returns.loc[keep]
 
 
-def daily_trips(drive: Path, day: date, cache: Path) -> pd.DataFrame:
+def daily_trips(
+    drive: Path, day: date, cache: Path, *, months: dict[str, Path | None] | None = None
+) -> pd.DataFrame:
+    if months is None:
+        months = {}
+
+    def source_for(month: str) -> Path | None:
+        if month not in months:
+            months[month] = trip_month(drive, month, cache)
+        path = months[month]
+        if path is not None and not path.is_file():
+            raise ValueError(
+                f"{month} 비교에 사용한 운행 캐시가 없습니다. 정책 비교를 다시 실행하세요."
+            )
+        return path
+
     month = day.strftime("%Y-%m")
-    current = trip_month(drive, month, cache)
+    current = source_for(month)
     if current is None:
         raise ValueError(f"{month} 서울 대여 이력 원본이 없습니다.")
     first = day.replace(day=1)
     following = (first + timedelta(days=32)).replace(day=1)
     previous = (first - timedelta(days=1)).strftime("%Y-%m")
-    prior = trip_month(drive, previous, cache)
+    prior = source_for(previous)
     start = (day - EPOCH).days * DAY
     day_filters = [
         [("start", ">=", start), ("start", "<", start + DAY)],
@@ -175,7 +201,7 @@ def daily_trips(drive: Path, day: date, cache: Path) -> pd.DataFrame:
 
     # A trip present only in the return file must also be visible on its departure day.
     # Restrict the Parquet scan to trips that cross this boundary and started by day's end.
-    later = trip_month(drive, following.strftime("%Y-%m"), cache)
+    later = source_for(following.strftime("%Y-%m"))
     if later is not None:
         carry_out = pq.read_table(
             later,
@@ -222,12 +248,33 @@ def replay(
     trace: PolicyTrace | None = None,
     snapshot_day: date | None = None,
 ) -> dict:
-    snapshot, points = stations(drive, snapshot_day or day)
-    trips = daily_trips(drive, day, cache)
-    if trace is not None:
-        trips = trips.loc[~trips.id.isin(trace.missed)]
+    if trace is None:
+        snapshot, points = stations(drive, snapshot_day or day)
+        trips = daily_trips(drive, day, cache)
+    else:
+        inputs = trace.inputs
+        if not inputs.first <= day <= inputs.last:
+            raise ValueError("정책 재생은 비교 기간 안의 날짜를 선택하세요.")
+        snapshot, points = inputs.snapshot, inputs.points
+        trips = daily_trips(drive, day, cache, months=inputs.months)
     start = (day - EPOCH).days * DAY
     indices = {key: i for i, key in enumerate(points.index)}
+    if trace is not None:
+        flags = trips.id.map(trace.events_for)
+        trips = trips.loc[flags != 0].copy()
+        # A successful departure or an external arrival can have no other known
+        # endpoint. Show a station event even when no route can be drawn.
+        valid_route = (
+            trips.origin.isin(indices)
+            & trips.destination.isin(indices)
+            & (trips.end >= trips.start)
+        )
+        depart_only = ~valid_route & flags.loc[trips.index].eq(PolicyTrace.DEPARTURE)
+        return_only = ~valid_route & flags.loc[trips.index].eq(PolicyTrace.RETURN)
+        trips.loc[depart_only, "end"] = trips.loc[depart_only, "start"]
+        trips.loc[depart_only, "destination"] = trips.loc[depart_only, "origin"]
+        trips.loc[return_only, "start"] = trips.loc[return_only, "end"]
+        trips.loc[return_only, "origin"] = trips.loc[return_only, "destination"]
     mapped = trips[
         trips.origin.isin(indices)
         & trips.destination.isin(indices)
@@ -240,9 +287,17 @@ def replay(
     display = mapped[["start", "end", "origin", "destination"]].to_numpy().tolist()
     offers = []
     if trace is not None:
-        for leg, trip_id in zip(display, mapped.id):
-            if trip_id in trace.diversions:
+        for leg, trip_id, events in zip(display, mapped.id, flags.loc[mapped.index]):
+            if trip_id in trace.diversions and events == PolicyTrace.RETURN:
+                leg.append(
+                    "transit"
+                )  # External arrival followed by an accepted detour.
+            elif trip_id in trace.diversions:
                 leg.append("through")  # No return at the originally intended station.
+            elif events == PolicyTrace.RETURN:
+                leg.append("return_only")
+            elif events == PolicyTrace.DEPARTURE:
+                leg.append("departure_only")
         for move in trace.diversions.values():
             if move.offered_at < start + DAY and move.arrived_at >= start:
                 display.append(

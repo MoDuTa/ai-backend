@@ -18,6 +18,64 @@ def invalid_policy():
     return lambda observation: -1
 
 
+def test_policy_replay_uses_compared_inputs_and_only_processed_events(tmp_path):
+    drive, cache = tmp_path / "drive", tmp_path / "cache"
+    day = date(2022, 1, 5)
+    station = drive / STATION_SNAPSHOTS
+    station.parent.mkdir(parents=True)
+    station_text = (
+        "snapshot_month,portal_modified_date,station_no,station_name,latitude,longitude\n"
+        "2021-11,2021-12-01,001,A,37.5,127\n"
+        "2021-11,2021-12-01,002,B,37.6,127\n"
+        "2021-11,2021-12-01,003,C,37.7,127\n"
+    )
+    station.write_text(station_text, encoding="utf-8")
+    history = drive / HISTORY / "2022" / "서울_2201.csv"
+    history.parent.mkdir(parents=True)
+    header = "대여일시,대여 대여소번호,반납일시,반납 대여소번호\n"
+    pairs = [(2, 3), (2, 1), (1, 2), (9, 1), (1, 9), (1, 1)]
+    rows = [
+        f"2022-01-05 {hour:02d}:00,{a},2022-01-05 {hour:02d}:10,{b}\n"
+        for hour, (a, b) in enumerate(pairs, 1)
+    ]
+    history.write_text(header + "".join(rows), encoding="utf-8")
+    inventory = drive / INVENTORY / "2022-01.parquet"
+    inventory.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "station_no": ["1"],
+            "stock_count": [2],
+            "observed_at_kst": [pd.Timestamp(day)],
+        }
+    ).to_parquet(inventory)
+    traces = compare(drive, day, day, cache, 500, 1, 300)["traces"]
+    historical = replay(drive, day, cache)
+    assert historical["mapped_trips"] == 4
+    assert historical["trips"][0] == [3600, 4200, 1, 2]
+    expected = [
+        [7200, 7800, 1, 0, "return_only"],  # External inflow, known origin.
+        [10800, 11400, 0, 1, "departure_only"],
+        [15000, 15000, 0, 0, "return_only"],  # Unknown origin: station event only.
+        [18000, 18000, 0, 0, "departure_only"],
+        [21600, 22200, 0, 0],
+    ]
+    # Drive updates can replace row IDs, coordinates and station names together.
+    history.write_text(header + "".join(reversed(rows)) + rows[0], encoding="utf-8")
+    station.write_text(
+        station_text.replace("A,37.5", "이전한 A,37.51"), encoding="utf-8"
+    )
+    for trace in traces.values():
+        result = replay(drive, day, cache, trace)
+        assert result["trips"] == expected
+        assert result["stations"][0] == [1, "A", 37.5, 127]
+    actual = replay(drive, day, cache)
+    assert actual["mapped_trips"] == 5
+    assert actual["stations"][0] == [1, "이전한 A", 37.51, 127]
+    traces["baseline"].inputs.months["2022-01"].unlink()
+    with pytest.raises(ValueError, match="정책 비교를 다시 실행"):
+        replay(drive, day, cache, traces["baseline"])
+
+
 @pytest.mark.parametrize("with_bike_column", [True, False])
 def test_year_boundary_keeps_single_source_trips_and_rental_month_ids(
     tmp_path, with_bike_column

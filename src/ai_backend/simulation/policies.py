@@ -18,7 +18,14 @@ from ai_backend.simulation.return_policy import (
     choose,
     load_policy,
 )
-from ai_backend.simulation.seoul import DAY, EPOCH, daily_trips, observations, stations
+from ai_backend.simulation.seoul import (
+    DAY,
+    EPOCH,
+    ReplayInputs,
+    daily_trips,
+    observations,
+    stations,
+)
 
 LOW = 2
 HIGH = 15
@@ -58,6 +65,7 @@ class Scenario:
         policy,
         offer_limit,
         daily_budget,
+        inputs,
     ):
         self.stock = stock.copy()
         self.neighbors = neighbors
@@ -67,7 +75,7 @@ class Scenario:
         self.offer_limit = offer_limit
         self.daily_budget = daily_budget
         self.offers_today = self.committed_today = self.offers = 0
-        self.trace = PolicyTrace()
+        self.trace = PolicyTrace(inputs)
         self.blocked = set()
         self.pending = []
         self.clock = start
@@ -105,12 +113,14 @@ class Scenario:
         if not is_return:
             if self.stock[station] > 0:
                 self.change(station, -1)
+                self.trace.record(trip_id, PolicyTrace.DEPARTURE)
             else:
                 self.missed += 1
                 self.trace.missed.add(trip_id)
                 if has_return:
                     self.blocked.add(trip_id)
             return
+        self.trace.record(trip_id, PolicyTrace.RETURN)
         if self.offer_return(t, trip_id, station):
             return
         self.change(station, 1)
@@ -188,7 +198,8 @@ def compare(
         or daily_budget < 0
     ):
         raise ValueError("기간과 고정 지급 조건을 확인하세요.")
-    _, points = stations(drive, first)
+    snapshot, points = stations(drive, first)
+    inputs = ReplayInputs(first, last, snapshot, points)
     initial = observations(drive, first)
     initial = initial[initial.observed_at_kst == first.isoformat() + " 00:00:00"]
     stock = {
@@ -217,6 +228,7 @@ def compare(
             policy,
             offer_limit,
             daily_budget,
+            inputs,
         )
         for key, policy in policies.items()
     }
@@ -233,7 +245,7 @@ def compare(
             s.offers_today = s.committed_today = 0
         events = []
         for trip, depart, arrive, origin, destination in daily_trips(
-            drive, day, cache
+            drive, day, cache, months=inputs.months
         ).itertuples(index=False, name=None):
             if begin <= depart < stop:
                 events.append((depart, 1, trip, origin, arrive >= depart))

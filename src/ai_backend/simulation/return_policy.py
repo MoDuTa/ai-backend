@@ -4,6 +4,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from importlib import import_module
 from numbers import Integral
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ai_backend.simulation.seoul import ReplayInputs
 
 
 @dataclass(frozen=True)
@@ -66,6 +70,27 @@ class Diversion:
 
 @dataclass
 class PolicyTrace:
+    inputs: "ReplayInputs"
     missed: set[int] = field(default_factory=set)
     diversions: dict[int, Diversion] = field(default_factory=dict)
     declined: dict[int, Diversion] = field(default_factory=dict)
+    # Trip IDs contain the source month and CSV row number. Store two event flags
+    # in one byte per source row so a multi-day comparison need not keep sets of IDs.
+    _events: dict[int, bytearray] = field(default_factory=dict, repr=False)
+
+    DEPARTURE = 1
+    RETURN = 2
+
+    def record(self, trip: int, event: int) -> None:
+        month, row = divmod(trip, 1 << 32)
+        if month not in self._events:
+            self._events[month] = bytearray()
+        flags = self._events[month]
+        if row >= len(flags):
+            flags.extend(bytes(row + 1 - len(flags)))
+        flags[row] |= event
+
+    def events_for(self, trip: int) -> int:
+        month, row = divmod(trip, 1 << 32)
+        flags = self._events.get(month)
+        return flags[row] if flags is not None and row < len(flags) else 0
