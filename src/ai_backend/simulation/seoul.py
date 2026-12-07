@@ -2,6 +2,7 @@
 
 import hashlib
 import os
+from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -48,17 +49,19 @@ def trip_month(drive: Path, month: str, cache: Path) -> Path | None:
     ]
     key = hashlib.sha256(repr(signature).encode()).hexdigest()[:20]
     cache.mkdir(parents=True, exist_ok=True)
-    output = cache / f"trips-v1-{month}-{key}.parquet"
+    output = cache / f"trips-v2-{month}-{key}.parquet"
     if output.is_file():
         return output
-    schema = pa.schema([(column, pa.int64()) for column in COLUMNS])
+    schema = pa.schema(
+        [(column, pa.int64()) for column in COLUMNS] + [("bike_no", pa.string())]
+    )
     found = False
     with TemporaryDirectory(dir=cache) as tmp:
         staged = Path(tmp) / "trips.parquet"
         with pq.ParquetWriter(staged, schema) as writer:
             for _, stream in csv_streams(paths, months={month}, require_months=False):
                 found = True
-                for chunk in read_chunks(stream, 100_000):
+                for chunk in read_chunks(stream, 100_000, include_bike_no=True):
                     data = {}
                     for col, event in (("start", "rental"), ("end", "return")):
                         times = pd.to_datetime(
@@ -85,6 +88,11 @@ def trip_month(drive: Path, month: str, cache: Path) -> Path | None:
                         int(month.replace("-", "")) << 32
                     ) + chunk.index.to_numpy()
                     rows = pd.DataFrame(data)
+                    rows["bike_no"] = (
+                        chunk.bike_no.str.strip().fillna("")
+                        if "bike_no" in chunk
+                        else ""
+                    )
                     rows.loc[rows.end < rows.start, "end"] = -1
                     writer.write_table(
                         pa.Table.from_pandas(
@@ -105,26 +113,84 @@ def trip_month(drive: Path, month: str, cache: Path) -> Path | None:
     return output
 
 
+def _extra_returns(rentals: pd.DataFrame, returns: pd.DataFrame) -> pd.DataFrame:
+    """Keep unmatched copies in the return-month CSV, preserving multiplicity in each source."""
+    if rentals.empty or returns.empty:
+        return returns
+    fields = ["start", "end", "origin", "destination", "bike_no"]
+    available = defaultdict(Counter)
+    for *endpoints, bike in rentals[fields].itertuples(index=False, name=None):
+        available[tuple(endpoints)][bike] += 1
+
+    unmatched = []
+    for idx, *endpoints, bike in returns[fields].itertuples(name=None):
+        group = available.get(tuple(endpoints))
+        if group and group[bike]:
+            group[bike] -= 1
+        else:
+            unmatched.append((idx, group, bike))
+
+    # Match incomplete bike identifiers only after all exact IDs have had priority.
+    keep = []
+    for idx, group, bike in unmatched:
+        if group:
+            match = (
+                "" if bike else next((key for key, count in group.items() if count), "")
+            )
+            if group[match]:
+                group[match] -= 1
+                continue
+        keep.append(idx)
+    return returns.loc[keep]
+
+
 def daily_trips(drive: Path, day: date, cache: Path) -> pd.DataFrame:
     month = day.strftime("%Y-%m")
     current = trip_month(drive, month, cache)
     if current is None:
         raise ValueError(f"{month} 서울 대여 이력 원본이 없습니다.")
-    previous = (day.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+    first = day.replace(day=1)
+    following = (first + timedelta(days=32)).replace(day=1)
+    previous = (first - timedelta(days=1)).strftime("%Y-%m")
     prior = trip_month(drive, previous, cache)
     start = (day - EPOCH).days * DAY
-    frames = [
-        pq.read_table(
-            path,
+    day_filters = [
+        [("start", ">=", start), ("start", "<", start + DAY)],
+        [("start", "<", start), ("end", ">=", start)],
+    ]
+    month_start = (first - EPOCH).days * DAY
+    next_start = (following - EPOCH).days * DAY
+    source = pq.read_table(current, filters=day_filters).to_pandas()
+    current_rentals = source[source.start >= month_start]
+    carry_in = source[source.start < month_start]
+    frames = [current_rentals]
+    if prior is not None:
+        # Every earlier rental still active today comes from the previous source when available.
+        prev_rentals = pq.read_table(
+            prior, filters=[("start", "<", month_start), ("end", ">=", start)]
+        ).to_pandas()
+        frames.append(prev_rentals)
+        carry_in = _extra_returns(prev_rentals, carry_in)
+    frames.append(carry_in)
+
+    # A trip present only in the return file must also be visible on its departure day.
+    # Restrict the Parquet scan to trips that cross this boundary and started by day's end.
+    later = trip_month(drive, following.strftime("%Y-%m"), cache)
+    if later is not None:
+        carry_out = pq.read_table(
+            later,
             filters=[
-                [("start", ">=", start), ("start", "<", start + DAY)],
-                [("start", "<", start), ("end", ">=", start)],
+                ("start", ">=", month_start),
+                ("start", "<", start + DAY),
+                ("end", ">=", next_start),
             ],
         ).to_pandas()
-        for path in (prior, current)
-        if path is not None
-    ]
-    trips = pd.concat(frames, ignore_index=True)
+        frames.append(
+            _extra_returns(
+                current_rentals[current_rentals.end >= next_start], carry_out
+            )
+        )
+    trips = pd.concat(frames, ignore_index=True).loc[:, list(COLUMNS)]
     if not (trips.start >= start).any():
         raise ValueError(
             f"{day}에 시작한 대여 기록이 없어 당일 수요를 확인할 수 없습니다."

@@ -7,7 +7,7 @@ import pytest
 from ai_backend.features.registry import STATION_SNAPSHOTS
 from ai_backend.simulation.policies import compare
 from ai_backend.simulation.return_policy import load_policy
-from ai_backend.simulation.seoul import HISTORY, INVENTORY, replay
+from ai_backend.simulation.seoul import HISTORY, INVENTORY, daily_trips, replay
 
 
 def closest_candidate_policy():
@@ -16,6 +16,42 @@ def closest_candidate_policy():
 
 def invalid_policy():
     return lambda observation: -1
+
+
+@pytest.mark.parametrize("with_bike_column", [True, False])
+def test_year_boundary_keeps_single_source_trips_and_rental_month_ids(
+    tmp_path, with_bike_column
+):
+    drive, cache = tmp_path / "drive", tmp_path / "cache"
+    # Identical times and stations can describe several real rides. One copy of A
+    # overlaps; the other A and B are December-only, and C and D are January-only.
+    header = "대여일시,대여 대여소번호,반납일시,반납 대여소번호"
+
+    def row(start, end, bike):
+        base = f"{start},001,{end},002"
+        return base + (f",{bike}" if with_bike_column else "")
+
+    start, end = "2022-12-31 23:55:00", "2023-01-01 00:05:00"
+    dec = [row(start, end, bike) for bike in ("A", "A", "B")]
+    jan = [row(start, end, bike) for bike in ("A", "C")]
+    jan.append(row("2022-12-31 23:58:00", end, "D"))
+    jan.append(row("2023-01-01 10:00:00", "2023-01-01 11:00:00", "E"))
+    for year, suffix, rows in [(2022, "2212", dec), (2023, "2301", jan)]:
+        folder = drive / HISTORY / str(year)
+        folder.mkdir(parents=True)
+        (folder / f"서울_{suffix}.csv").write_text(
+            "\n".join([header + (",자전거번호" if with_bike_column else ""), *rows]),
+            encoding="utf-8",
+        )
+    dec_trips = daily_trips(drive, date(2022, 12, 31), cache)
+    jan_trips = daily_trips(drive, date(2023, 1, 1), cache)
+    dec_base, jan_base = 202212 << 32, 202301 << 32
+    expected = {dec_base, dec_base + 1, dec_base + 2, jan_base + 2}
+    if with_bike_column:
+        expected.add(jan_base + 1)
+    assert set(dec_trips.id) == expected
+    assert set(jan_trips.id) == expected | {jan_base + 3}
+    assert dec_trips.id.is_unique and jan_trips.id.is_unique
 
 
 def test_cross_month_replay_and_fixed_reward(tmp_path: Path):
@@ -40,7 +76,9 @@ def test_cross_month_replay_and_fixed_reward(tmp_path: Path):
         encoding="cp949",
     )
     (history / "서울_2202.csv").write_text(
-        header + "2022-02-01 00:15:00,002,2022-02-01 01:00:00,003\n", encoding="utf-8"
+        header + "2022-01-31 23:59:30,003,2022-02-01 00:10:00,003\n"
+        "2022-02-01 00:15:00,002,2022-02-01 01:00:00,003\n",
+        encoding="utf-8",
     )
     inventory = drive / INVENTORY
     inventory.mkdir(parents=True)
@@ -48,13 +86,20 @@ def test_cross_month_replay_and_fixed_reward(tmp_path: Path):
         ("2022-01", "2022-01-31", [15, 0, 3]),
         ("2022-02", "2022-02-01", [16, 0, 1]),
     ):
-        pd.DataFrame(
+        observations = pd.DataFrame(
             {
                 "station_no": ["1", "2", "3"],
                 "stock_count": values,
                 "observed_at_kst": pd.Timestamp(day),
             }
-        ).to_parquet(inventory / f"{month}.parquet")
+        )
+        if month == "2022-02":
+            # After the carryover arrives, baseline stock at station 3 is 2, not 3.
+            later = observations.assign(
+                stock_count=[16, 0, 2], observed_at_kst=pd.Timestamp("2022-02-01 02:00")
+            )
+            observations = pd.concat([observations, later], ignore_index=True)
+        observations.to_parquet(inventory / f"{month}.parquet")
 
     jan, feb = date(2022, 1, 31), date(2022, 2, 1)
     data = replay(drive, feb, cache)
@@ -68,7 +113,7 @@ def test_cross_month_replay_and_fixed_reward(tmp_path: Path):
     assert [row["fixed"]["points"] for row in result["days"]] == [0, 500]
     assert result["baseline"]["missed"] == 1
     assert result["fixed"]["missed"] == 0
-    assert result["mae"] == 0 and result["samples"] == 3
+    assert result["mae"] == 0 and result["samples"] == 6
     control = compare(drive, jan, feb, cache, 500, 0, 300)
     assert control["baseline"] == control["fixed"]
     with pytest.raises(ValueError, match="00:00"):
