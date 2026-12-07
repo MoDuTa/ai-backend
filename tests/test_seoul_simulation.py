@@ -18,6 +18,72 @@ def invalid_policy():
     return lambda observation: -1
 
 
+@pytest.mark.parametrize(
+    ("offer_limit", "daily_budget", "first_day_offers"),
+    [
+        pytest.param(3, 1500, 2, id="both-returns-eligible"),
+        pytest.param(1, 1500, 1, id="offer-limit"),
+        pytest.param(3, 500, 1, id="reserved-budget"),
+    ],
+)
+def test_daily_incentive_limits_reset_at_midnight(
+    tmp_path, offer_limit, daily_budget, first_day_offers
+):
+    first, last = date(2022, 1, 5), date(2022, 1, 6)
+    station = tmp_path / STATION_SNAPSHOTS
+    station.parent.mkdir(parents=True)
+    station.write_text(
+        "snapshot_month,portal_modified_date,station_no,station_name,latitude,longitude\n"
+        "2021-11,2021-12-01,001,A,37.5,127.0\n"
+        "2021-11,2021-12-01,002,B,37.5005,127.0\n",
+        encoding="utf-8",
+    )
+    inventory = tmp_path / INVENTORY / "2022-01.parquet"
+    inventory.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "station_no": ["1", "2"],
+            "stock_count": [22, 0],
+            "observed_at_kst": pd.Timestamp(first),
+        }
+    ).to_parquet(inventory)
+    history = tmp_path / HISTORY / "2022" / "서울_2201.csv"
+    history.parent.mkdir(parents=True)
+    history.write_text(
+        "대여일시,대여 대여소번호,반납일시,반납 대여소번호\n"
+        "2022-01-05 23:50:00,001,2022-01-05 23:59:55,001\n"
+        "2022-01-05 23:51:00,001,2022-01-05 23:59:59,001\n"
+        "2022-01-06 00:00:00,001,2022-01-06 00:00:05,001\n",
+        encoding="utf-8",
+    )
+
+    result = compare(
+        tmp_path,
+        first,
+        last,
+        tmp_path / "cache",
+        reward=500,
+        acceptance=1,
+        radius_m=300,
+        offer_limit=offer_limit,
+        daily_budget=daily_budget,
+    )
+    moves = result["traces"]["fixed"].diversions.values()
+    offered_at = sorted(pd.Timestamp(move.offered_at, unit="s") for move in moves)
+    expected = [pd.Timestamp("2022-01-05 23:59:55")]
+    if first_day_offers == 2:
+        expected.append(pd.Timestamp("2022-01-05 23:59:59"))
+    expected.append(pd.Timestamp("2022-01-06 00:00:05"))
+    assert offered_at == expected
+    assert result["offers"]["fixed"] == len(expected)
+    # All detours arrive after midnight. The offer uses the budget of its
+    # original day even though the points are paid on the following arrival.
+    assert [row["fixed"]["points"] for row in result["days"]] == [
+        0,
+        500 * len(expected),
+    ]
+
+
 def test_policy_replay_uses_compared_inputs_and_only_processed_events(tmp_path):
     drive, cache = tmp_path / "drive", tmp_path / "cache"
     day = date(2022, 1, 5)
