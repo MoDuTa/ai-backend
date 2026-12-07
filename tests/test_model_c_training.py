@@ -1,6 +1,7 @@
 import json
 import shutil
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -149,7 +150,9 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert manifest["training_rows"]["rental_30_60"] == 250
         assert manifest["category_values"]["station_no"] == ["1", "2"]
         for key in TARGETS:
-            model = lgb.Booster(model_file=str(result / f"{key}.txt"))
+            model = lgb.Booster(
+                model_str=(result / f"{key}.txt").read_text(encoding="utf-8")
+            )
             assert model.feature_name() == manifest["feature_columns"]
             assert np.isfinite(
                 model.predict(np.array([[0, 4, 42]]), num_threads=1)
@@ -482,12 +485,19 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
     restore = evaluation_module.restore_lightgbm
     remote_model = result / model_manifest["models"][TARGETS[0]]
     held_model = remote_model.with_suffix(".held")
+    evaluation_scratch = (tmp_path / "모델 재검증").resolve()
+    evaluation_scratch.mkdir()
+    monkeypatch.setattr(
+        evaluation_module,
+        "TemporaryDirectory",
+        partial(TemporaryDirectory, dir=evaluation_scratch),
+    )
 
     def restore_while_source_is_replaced(db, snapshot, threads):
         remote_model.rename(held_model)
         remote_model.write_text("temporary different model", encoding="utf-8")
         try:
-            assert snapshot.files[TARGETS[0]].parent != result
+            assert snapshot.files[TARGETS[0]].is_relative_to(evaluation_scratch)
             return restore(db, snapshot, threads)
         finally:
             held_model.replace(remote_model)

@@ -11,7 +11,6 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.parse import urlsplit
 
-import lightgbm as lgb
 import pyarrow.parquet as pq
 from prefect import flow, task
 from prefect.cache_policies import NO_CACHE
@@ -50,6 +49,7 @@ from ai_backend.preprocessing.rental_10min import (
     write_months,
 )
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
+from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import (
     Operator,
@@ -350,7 +350,7 @@ def validate_and_publish(
                 "검증 기간의 지표 또는 완료된 MLflow 기록을 확인할 수 없습니다."
             )
         for target, path in run.files.items():
-            model = lgb.Booster(model_file=str(path))
+            model = load_lightgbm_model(path)
             if model.feature_name() != list(run.columns):
                 raise ValueError(f"모델 피처가 저장된 정의와 다릅니다. {path.name}")
             if not any(

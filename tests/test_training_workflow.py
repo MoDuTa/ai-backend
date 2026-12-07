@@ -127,7 +127,7 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
         request = WorkflowRequest(
             str(drive),
             str(root / "sets"),
-            str(root / "models"),
+            str((root / "모델 출력").resolve()),
             str(root / "tracking"),
             ("2024-05",),
             "2024-06",
@@ -219,7 +219,9 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
             assert model.stat().st_mtime_ns == original_model
             assert list(Path(request.models).glob("run-*")) == [original]
             assert output.name == job.model_id
-            report = saved_report(read_model_run(output, "테스트"))
+            shared_run = read_model_run(output, "테스트")
+            assert len(shared_run.files) == 4
+            report = saved_report(shared_run)
             assert report["monthly"].keys() == {"2024-06"}
             assert report["inventory_comparison"]["overall"]["samples"] == 1
             assert training_pipeline.execute_workflow(job) == str(output)

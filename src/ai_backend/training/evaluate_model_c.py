@@ -11,7 +11,6 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import duckdb
-import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -19,6 +18,7 @@ from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_data import (
     encoded_sql,
     feature_columns,
@@ -78,9 +78,7 @@ def restore_lightgbm(
         )
     ):
         raise ValueError("LightGBM 학습에 사용한 범주 코드가 필요합니다.")
-    models = {
-        target: lgb.Booster(model_file=str(path)) for target, path in run.files.items()
-    }
+    models = {target: load_lightgbm_model(path) for target, path in run.files.items()}
     if any(tuple(model.feature_name()) != run.columns for model in models.values()):
         raise ValueError("LightGBM 모델과 manifest의 피처 순서가 다릅니다.")
     install_encoding(db, encoding)

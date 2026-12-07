@@ -323,7 +323,9 @@ def train_model_c(
                     threads,
                     fit_progress,
                 )
-                model.save_model(str(saved / f"{target}.txt"))
+                (saved / f"{target}.txt").write_text(
+                    model.model_to_string(), encoding="utf-8", newline="\n"
+                )
                 models[target] = model
 
             if tracking is not None:
