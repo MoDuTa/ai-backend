@@ -11,6 +11,7 @@ from typing import BinaryIO
 import duckdb
 import pandas as pd
 
+from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.preprocessing.rental_10min import (
     PROCESSING_ERRORS,
     csv_streams,
@@ -137,7 +138,7 @@ def stage_inventory(
 def merge_months(work_dir: Path, months: set[str]) -> list[Path]:
     outputs = []
     with duckdb.connect(
-        config={"temp_directory": str(work_dir), "memory_limit": "1GB"}
+        config={"temp_directory": str(work_dir), "memory_limit": duckdb_memory_limit()}
     ) as db:
         for month in sorted(months):
             files = [str(path) for path in sorted((work_dir / month).glob("*.parquet"))]

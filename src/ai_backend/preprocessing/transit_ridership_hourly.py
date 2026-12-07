@@ -19,6 +19,7 @@ from zipfile import BadZipFile, ZipFile
 
 import duckdb
 
+from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.preprocessing.output_lock import output_lock
 
 BUS_HOURS = range(24)
@@ -446,7 +447,7 @@ def main() -> None:
                 work = Path(temp)
                 with duckdb.connect(
                     config={
-                        "memory_limit": "1GB",
+                        "memory_limit": duckdb_memory_limit(),
                         "threads": "4",
                         "temp_directory": temp,
                         "preserve_insertion_order": "false",

@@ -1,34 +1,38 @@
 """Find source files that contain usable input for a selected prediction month."""
 
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import duckdb
 
+from ai_backend.features.custom_features import (
+    CustomFeature,
+    has_values,
+    load_custom_features,
+)
 from ai_backend.features.dataset_catalog import (
-    HOLIDAY_FILES,
     MONTH_PATTERN,
+    holiday_items,
+)
+from ai_backend.features.registry import (
+    HOLIDAY_FILES,
     NEARBY_TRANSIT,
     PRECIPITATION_FILES,
     RENTAL_COUNTS,
+    REQUIRED_LABELS,
+    SDOT_FEATURE_FILE,
     STATION_EVENTS,
     STATION_SNAPSHOTS,
+    TARGET_EVIDENCE_FILES,
     WEATHER_FILES,
-    holiday_items,
 )
+from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 
-REQUIRED_LABELS = {
-    "stations": "대여소·기상 격자 기준판",
-    "rentals": "10분 대여·반납 집계",
-}
 TRANSIT_HISTORY_DAYS = 56
 WEATHER_LAG_MINUTES = 60
-TARGET_EVIDENCE_FILES = (
-    "processed/bike/seoul/features/station_operation_intervals.parquet",
-    "processed/bike/seoul/features/rental_collection_intervals.parquet",
-)
 # 교통·행사 매핑과 같이 기준월과 게시 다음 날 중 늦은 날부터 적용합니다.
 STATION_SNAPSHOTS_SQL = """
 WITH stations AS (
@@ -57,10 +61,21 @@ class MonthInputs:
     start: date
     end: date
     files: dict[str, tuple[Path, ...]]
+    custom: dict[str, CustomFeature] = field(default_factory=dict)
+    custom_errors: dict[str, str] = field(default_factory=dict)
 
     @property
     def missing_required(self) -> tuple[str, ...]:
         return tuple(key for key in REQUIRED_LABELS if key not in self.files)
+
+    def dataset_source_paths(self, features: tuple[str, ...]) -> tuple[Path, ...]:
+        return tuple(
+            dict.fromkeys(
+                path
+                for key in (*REQUIRED_LABELS, "target_evidence", *features)
+                for path in self.files.get(key, ())
+            )
+        )
 
 
 def matching_rows(
@@ -80,7 +95,23 @@ def matching_rows(
         return False
 
 
-def find_month_inputs(root: Path, month: str) -> MonthInputs:
+def read_sdot_manifest(path: Path, start: date) -> dict | None:
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            record["month"] == start.isoformat()[:7]
+            and record["history_end_exclusive"] == start.isoformat()
+            and date.fromisoformat(record["location_publication_date"]) < start
+        ):
+            return record
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return None
+
+
+def find_month_inputs(
+    root: Path, month: str, *, custom_keys: tuple[str, ...] | None = None
+) -> MonthInputs:
     if not MONTH_PATTERN.fullmatch(month):
         raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
     start = date.fromisoformat(f"{month}-01")
@@ -88,6 +119,8 @@ def find_month_inputs(root: Path, month: str) -> MonthInputs:
     previous_day = start - timedelta(days=1)
     history_start = start - timedelta(days=TRANSIT_HISTORY_DAYS)
     files = {}
+    custom = load_custom_features(root, custom_keys)
+    custom_errors = {}
 
     def existing(*paths: str) -> tuple[Path, ...]:
         return tuple(root / path for path in paths if (root / path).is_file())
@@ -107,6 +140,7 @@ def find_month_inputs(root: Path, month: str) -> MonthInputs:
     event_dir = f"{STATION_EVENTS}/{start.year}"
     schedule = existing(f"{event_dir}/event_schedule.parquet")
     venues = existing(f"{event_dir}/station_event_venues.parquet")
+    sdot = existing(SDOT_FEATURE_FILE.format(month=month))
     with duckdb.connect(config={"threads": 2}) as db:
         if matching_rows(
             db,
@@ -217,4 +251,27 @@ def find_month_inputs(root: Path, month: str) -> MonthInputs:
             end,
         ):
             files["events"] = (*schedule, *venues)
-    return MonthInputs(start, end, files)
+        if sdot and not (sdot[0].parent / SDOT_PENDING).exists():
+            metadata = sdot[0].parent / "manifest.json"
+            if read_sdot_manifest(metadata, start) is not None and matching_rows(
+                db,
+                sdot,
+                """
+                SELECT station_no, snapshot_month, available_on, weekday, slot_10min,
+                       sdot_avg_visitors, sdot_observation_count
+                FROM read_parquet(?) WHERE available_on < ?
+                  AND sdot_avg_visitors IS NOT NULL AND sdot_observation_count > 0 LIMIT 1
+                """,
+                end,
+            ):
+                files["population_sdot"] = (*sdot, metadata)
+        for key, recipe in custom.items():
+            try:
+                paths = recipe.source_paths(root)
+                if has_values(db, recipe, paths, (start, end)):
+                    files[key] = (*paths, recipe.definition(root))
+                else:
+                    custom_errors[key] = "이 월에 적용할 시각·키·수치 값이 없습니다."
+            except (OSError, ValueError, duckdb.Error) as exc:
+                custom_errors[key] = str(exc)
+    return MonthInputs(start, end, files, custom, custom_errors)

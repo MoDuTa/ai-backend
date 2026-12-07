@@ -12,31 +12,35 @@ import duckdb
 from nicegui import run, ui
 
 from ai_backend.features.build_monthly_dataset import (
-    GROUP_OUTPUT_COLUMNS,
     BuildStage,
     build_monthly_dataset,
 )
+from ai_backend.features.custom_features import CustomFeature, load_custom_features
 from ai_backend.features.dataset_catalog import (
-    DEFAULT_FEATURES,
-    FEATURE_LABELS,
     MONTH_PATTERN,
-    RENTAL_COUNTS,
     CatalogEntry,
     feature_profile,
     list_datasets,
     preview_row,
 )
-from ai_backend.features.monthly_inputs import (
+from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
+from ai_backend.features.monthly_quality import read_quality, read_report
+from ai_backend.features.regions import SEOUL, region_options
+from ai_backend.features.registry import (
+    DEFAULT_FEATURES,
+    FEATURE_LABELS,
+    GROUP_OUTPUT_COLUMNS,
+    RENTAL_COUNTS,
     REQUIRED_LABELS,
-    MonthInputs,
-    find_month_inputs,
 )
+from ai_backend.ui.custom_feature_form import custom_feature_button
 
 DRIVE_STORAGE_KEY = "moduta-drive-root"
 STAGE_LABELS = {
     BuildStage.INPUTS: "입력 확인",
     BuildStage.FEATURES: "피처 생성",
     BuildStage.TARGETS: "정답 생성",
+    BuildStage.QUALITY: "품질 검사",
     BuildStage.SAVE: "파일 저장",
 }
 COLUMN_MEANINGS = {
@@ -64,18 +68,67 @@ COLUMN_MEANINGS = {
     "subway_avg_boardings": "같은 요일·시간대의 주변 지하철 평균 승차 인원",
     "subway_avg_alightings": "같은 요일·시간대의 주변 지하철 평균 하차 인원",
     "nearby_scheduled_event_count": "대여소 주변의 당일 예정 행사 수",
+    "sdot_avg_visitors": "가장 가까운 S-DoT 센서의 과거 같은 요일·10분대 평균 방문자 수",
+    "sdot_observation_count": "S-DoT 평균에 사용한 실제 관측 수",
+    "sensor_id": "센서 위치표의 방문자 센서코드",
+    "available_on": "대여소 위치를 적용할 수 있는 최초 날짜",
 }
+
+
+def quality_view(report: dict, manifest: dict) -> None:
+    ui.label(
+        f"대여소 {report['stations']:,}곳 · 연결된 정답 {report['matched_target_rows']:,}행"
+    ).classes("text-sm")
+    ui.label(
+        f"피처 없는 날 {len(report['missing_feature_days'])}일 · 유효 정답 없는 날 {len(report['missing_target_days'])}일"
+    ).classes("text-sm")
+    ui.label(f"데이터셋 ID · {report['dataset_id']}").classes("subtle break-all")
+    with ui.expansion("학습셋 품질", icon="rule").classes("w-full"):
+        for label, field in (
+            ("피처 없는 날짜", "missing_feature_days"),
+            ("유효 정답 없는 날짜", "missing_target_days"),
+        ):
+            if days := report[field]:
+                ui.label(f"{label} · {', '.join(map(str, days))}").classes(
+                    "text-sm break-words"
+                )
+        for label, field in (
+            ("정답 확보율", "target_coverage"),
+            ("피처 결측률", "feature_missing"),
+        ):
+            ui.label(label).classes("font-semibold text-sm")
+            for column, metric in report[field].items():
+                ui.label(
+                    f"{column} · {metric['pct']:.2f}% ({metric['count']:,}행)"
+                ).classes("text-sm break-all")
+    code = manifest.get("code")
+    sources = manifest.get("source_versions")
+    if isinstance(code, dict) and isinstance(sources, list):
+        with ui.expansion("생성 코드와 입력 버전", icon="history").classes("w-full"):
+            status = " · 작업 트리 변경 포함" if code.get("dirty") else ""
+            ui.label(f"Git 커밋 · {code.get('commit') or '미기록'}{status}").classes(
+                "text-sm break-all"
+            )
+            for source in sources:
+                if isinstance(source, dict) and "path" in source and "sha256" in source:
+                    ui.label(str(source["path"])).classes("text-sm break-all")
+                    ui.label(f"SHA-256 · {source['sha256']}").classes(
+                        "subtle break-all"
+                    )
 
 
 def dataset_workspace(
     drive: Path | None,
     output_dir: Path,
+    region_field: ui.select,
     on_generated: Callable[[str], None],
-    on_source_changed: Callable[[Path | None], None],
+    on_source_changed: Callable[[Path | None, str], None],
 ) -> None:
     entries: list[CatalogEntry] = []
     connected_root: Path | None = None
+    selected_region = SEOUL
     month_inputs: MonthInputs | None = None
+    recipes = {}
     choice_request = 0
     reload_request = 0
     busy = False
@@ -95,7 +148,7 @@ def dataset_workspace(
                     "outline no-caps"
                 )
             connection_text = ui.label().classes("subtle").props('aria-live="polite"')
-            with ui.row().classes("w-full items-center gap-2"):
+            with ui.row().classes("w-full items-center gap-2") as generation_controls:
                 month_field = (
                     ui.select([], label="생성할 월")
                     .props("outlined dense")
@@ -123,6 +176,11 @@ def dataset_workspace(
             build_status.set_visibility(False)
             input_box = ui.column().classes("w-full gap-1")
             duplicate_status = ui.label().classes("subtle").props('aria-live="polite"')
+            regional_notice = ui.label(
+                "학습셋 생성·학습·성능 검증은 서울에서 사용할 수 있어요."
+            ).classes("subtle")
+            regional_notice.set_visibility(False)
+            recipe_box = ui.column().classes("w-full gap-1")
             ui.separator()
             with ui.row().classes("w-full items-center justify-between gap-2"):
                 ui.label("보유 데이터").classes("font-bold")
@@ -132,22 +190,63 @@ def dataset_workspace(
             table = ui.column().classes("w-full gap-0 catalog-list")
         with ui.element("section").classes("dashboard-card"):
             detail = ui.column().classes("w-full gap-3")
-            with detail:
-                ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
-                ui.label("목록에서 데이터를 선택하세요.").classes("subtle")
+
+    def clear_detail() -> None:
+        detail.clear()
+        with detail:
+            ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
+            ui.label("목록에서 데이터를 선택하세요.").classes("subtle")
+
+    def recipe_names(recipe: CustomFeature) -> tuple[str, ...]:
+        if connected_root is not None:
+            try:
+                return tuple(
+                    path.relative_to(connected_root).as_posix()
+                    for path in recipe.source_paths(connected_root)
+                )
+            except (OSError, ValueError):
+                pass
+        return recipe.files
+
+    def show_recipes() -> None:
+        recipe_box.clear()
+        if not recipes:
+            return
+        with (
+            recipe_box,
+            ui.expansion("등록한 사용자 피처", icon="list").classes("w-full"),
+        ):
+            for recipe in recipes.values():
+                ui.label(recipe.label).classes("font-semibold")
+                ui.label("수치 열 · " + ", ".join(recipe.values)).classes(
+                    "subtle break-words"
+                )
+                for filename in recipe_names(recipe):
+                    ui.label(filename).classes("subtle break-all")
+
+    clear_detail()
 
     async def show_detail(entry: CatalogEntry) -> None:
+        if entry not in entries or region_field.value != selected_region:
+            return
         detail.clear()
         with detail:
             ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
             ui.label(entry.name).classes("text-lg font-bold break-words")
             ui.label(entry.description).classes("text-sm leading-relaxed")
+            if entry.source_url:
+                ui.link("데이터 제공처", entry.source_url, new_tab=True).classes(
+                    "text-sm"
+                )
             ui.label(f"수록 기간 · {entry.period}").classes("subtle")
             if not entry.files:
                 ui.label("현재 연결된 폴더에 표시할 파일이 없습니다.").classes("subtle")
                 return
             names = {
-                str(path): f"{path.parent.name}/{path.name}" for path in entry.files
+                str(path): path.relative_to(connected_root).as_posix()
+                if connected_root and path.is_relative_to(connected_root)
+                else f"{path.parent.name}/{path.name}"
+                for path in entry.files
             }
             selected_file = (
                 ui.select(
@@ -156,7 +255,22 @@ def dataset_workspace(
                 .props("outlined dense options-dense")
                 .classes("w-full min-w-0")
             )
+            if not entry.registered and connected_root is not None:
+                original = {
+                    path.relative_to(connected_root).as_posix() for path in entry.files
+                }
+                for recipe in recipes.values():
+                    if original.intersection(recipe_names(recipe)):
+                        ui.label(f"등록한 피처 · {recipe.label}").classes("text-sm")
+                custom_feature_button(
+                    connected_root,
+                    selected_region,
+                    entry.files,
+                    lambda: selected_file.value,
+                    feature_registered,
+                )
             row_box = ui.column().classes("w-full gap-0")
+            quality_box = ui.column().classes("w-full gap-1")
         request_id = 0
 
         async def load_row() -> None:
@@ -199,9 +313,29 @@ def dataset_workspace(
 
         selected_file.on_value_change(load_row)
         await load_row()
+        if entry.kind == "학습" and not quality_box.is_deleted:
+            report = await run.io_bound(
+                read_quality, entry.files[0].with_name("quality.json")
+            )
+            if report:
+                manifest = await run.io_bound(
+                    read_report, entry.files[0].with_name("manifest.json")
+                )
+                if not quality_box.is_deleted:
+                    with quality_box:
+                        quality_view(report, manifest)
 
     def show_entries() -> None:
         table.clear()
+        linked = (
+            {
+                connected_root / name
+                for recipe in recipes.values()
+                for name in recipe_names(recipe)
+            }
+            if connected_root
+            else set()
+        )
         visible = [
             entry
             for entry in entries
@@ -218,7 +352,14 @@ def dataset_workspace(
                     ui.button(entry.name, on_click=partial(show_detail, entry)).props(
                         "flat no-caps align=left"
                     ).classes("justify-start text-left min-w-0")
-                    ui.label(entry.kind).classes("subtle")
+                    suffix = ""
+                    if not entry.registered:
+                        suffix = (
+                            " · 피처 연결됨"
+                            if linked.intersection(entry.files)
+                            else " · 미등록"
+                        )
+                    ui.label(entry.kind + suffix).classes("subtle break-words")
                     ui.label(entry.period).classes("text-sm break-words")
                     ui.label(str(len(entry.files))).classes("subtle")
 
@@ -227,12 +368,16 @@ def dataset_workspace(
             return ()
         return tuple(
             key
-            for key in FEATURE_LABELS
+            for key in (*FEATURE_LABELS, *month_inputs.custom)
             if key in month_inputs.files and key in preferred
         )
 
     def update_generate() -> None:
-        ready = month_inputs is not None and not month_inputs.missing_required
+        ready = (
+            region_field.value == selected_region == SEOUL
+            and month_inputs is not None
+            and not month_inputs.missing_required
+        )
         exists = (feature_profile(selected_groups()), month_field.value) in completed
         generate.set_enabled(ready and not busy and not exists)
         duplicate_status.set_text(
@@ -263,8 +408,13 @@ def dataset_workspace(
                 ui.label(f"필수 입력을 사용할 수 없습니다. {labels}").classes(
                     "text-negative text-sm"
                 )
-            for key, title in (REQUIRED_LABELS | FEATURE_LABELS).items():
+            extra = {key: recipe.label for key, recipe in month_inputs.custom.items()}
+            for key, title in (REQUIRED_LABELS | FEATURE_LABELS | extra).items():
                 if key not in month_inputs.files:
+                    if reason := month_inputs.custom_errors.get(key):
+                        ui.label(f"{title} · {reason}").classes(
+                            "subtle text-sm break-words"
+                        )
                     continue
                 required = key in REQUIRED_LABELS
                 checkbox = ui.checkbox(title, value=required or key in preferred).props(
@@ -279,7 +429,13 @@ def dataset_workspace(
                         lambda event, feature=key: select_feature(feature, event.value)
                     )
                 with ui.column().classes("w-full gap-1 pl-7 pb-2"):
-                    for path in month_inputs.files[key]:
+                    recipe = month_inputs.custom.get(key)
+                    paths = (
+                        month_inputs.files[key][:-1]
+                        if recipe
+                        else month_inputs.files[key]
+                    )
+                    for path in paths:
                         ui.label(f"파일 · {path.parent.name}/{path.name}").classes(
                             "subtle break-all"
                         )
@@ -298,12 +454,17 @@ def dataset_workspace(
                         ui.label(title.get(key, "추가 피처 컬럼")).classes(
                             "subtle mr-1"
                         )
-                        for column in GROUP_OUTPUT_COLUMNS[key]:
+                        columns = (
+                            dict(zip(recipe.output_columns, recipe.values, strict=True))
+                            if recipe
+                            else dict.fromkeys(GROUP_OUTPUT_COLUMNS[key])
+                        )
+                        for column, raw in columns.items():
                             with ui.row().classes(
                                 "max-w-full items-baseline gap-x-2 gap-y-0 rounded bg-slate-100 px-2 py-0.5"
                             ):
                                 ui.label(column).classes("font-mono text-xs break-all")
-                                if meaning := COLUMN_MEANINGS.get(column):
+                                if meaning := raw or COLUMN_MEANINGS.get(column):
                                     ui.label(meaning).classes("text-xs")
                 if key == "events":
                     ui.label(
@@ -317,6 +478,9 @@ def dataset_workspace(
         root, month = connected_root, month_field.value
         month_inputs = None
         update_generate()
+        if selected_region != SEOUL:
+            input_box.clear()
+            return
         if root is None or month is None:
             show_month_inputs(
                 "연결된 폴더에 월별 10분 대여·반납 집계가 없습니다."
@@ -338,21 +502,38 @@ def dataset_workspace(
 
     async def reload_entries() -> None:
         nonlocal entries, connected_root, completed, month_inputs
-        nonlocal choice_request, reload_request
+        nonlocal choice_request, reload_request, recipes, selected_region
         reload_request += 1
         request = reload_request
         choice_request += 1
         month_inputs = None
         previous_root = connected_root
+        wanted = region_field.value or SEOUL
+        if wanted != selected_region:
+            entries = []
+            table.clear()
+            input_box.clear()
+            recipe_box.clear()
+            clear_detail()
+            build_status.set_visibility(False)
+            on_source_changed(connected_root, wanted)
         value = (drive_field.value or "").strip().strip('"')
         refresh.disable()
+        region_field.disable()
         month_field.disable()
         generate.disable()
         connection_text.set_text("데이터 목록 확인 중…")
         try:
             try:
                 candidate = Path(value).expanduser().resolve() if value else None
-                scanned = await run.io_bound(list_datasets, candidate, output_dir)
+                options = await run.io_bound(region_options, candidate)
+                target = wanted if wanted in options else SEOUL
+                scanned = await run.io_bound(
+                    list_datasets, candidate, output_dir, region=target
+                )
+                loaded = await run.io_bound(
+                    load_custom_features, candidate, region=target
+                )
             except (OSError, ValueError, KeyError) as exc:
                 if request != reload_request:
                     return
@@ -360,11 +541,15 @@ def dataset_workspace(
                 if request != reload_request:
                     return
                 connected_root = None
+                recipes = {}
+                options = region_options(None)
+                target = SEOUL
                 connection_text.set_text(str(exc))
             else:
                 if request != reload_request:
                     return
                 connected_root = candidate
+                recipes = loaded
                 if candidate:
                     ui.run_javascript(
                         f"localStorage.setItem({json.dumps(DRIVE_STORAGE_KEY)}, {json.dumps(str(candidate))})"
@@ -379,40 +564,62 @@ def dataset_workspace(
                     else "Drive 폴더를 입력하면 원본·정제 목록을 볼 수 있습니다."
                 )
             entries = scanned
+            changed = previous_root != connected_root or selected_region != target
+            selected_region = target
+            if region_field.options != options or region_field.value != target:
+                region_field.set_options(options, value=target)
+            if changed:
+                clear_detail()
+                build_status.set_visibility(False)
         finally:
             if request == reload_request and not busy:
                 refresh.enable()
+                region_field.enable()
                 month_field.enable()
-        on_source_changed(connected_root)
+        on_source_changed(connected_root, selected_region)
+        generation_controls.set_visibility(selected_region == SEOUL)
+        regional_notice.set_visibility(selected_region != SEOUL)
         completed = {
             (file.parent.parent.name, file.parent.name)
             for entry in entries
             if entry.kind == "학습"
             for file in entry.files
-            if file.parent.parent != output_dir
+            if file.parent.parent.parent == output_dir
         }
-        available = [
+        available = {
             path.stem
             for entry in entries
-            if entry.kind == "정제"
+            if entry.kind == "정제" and selected_region == SEOUL
             for path in entry.files
-            if path.parent.name == Path(RENTAL_COUNTS).name
+            if connected_root is not None
+            and path.parent == connected_root / RENTAL_COUNTS
             and MONTH_PATTERN.fullmatch(path.stem)
-        ]
+        }
         chosen = month_field.value if month_field.value in available else None
-        if previous_root != connected_root:
+        if changed:
             chosen = None
         unchanged = month_field.value == chosen
         month_field.set_options(sorted(available), value=chosen)
         show_entries()
+        show_recipes()
         if unchanged:
             await load_month_options()
+
+    async def feature_registered(key: str) -> None:
+        preferred.add(key)
+        await reload_entries()
+
+    async def change_region() -> None:
+        if region_field.value != selected_region and not busy:
+            await reload_entries()
 
     async def generate_month() -> None:
         nonlocal busy
         root, month = connected_root, month_field.value
         if (
             busy
+            or region_field.value != SEOUL
+            or selected_region != SEOUL
             or root is None
             or month is None
             or month_inputs is None
@@ -426,6 +633,7 @@ def dataset_workspace(
         busy = True
         update_generate()
         refresh.disable()
+        region_field.disable()
         month_field.disable()
         drive_field.disable()
         for checkbox in feature_boxes:
@@ -490,13 +698,19 @@ def dataset_workspace(
                     f"{len(BuildStage)} / {len(BuildStage)} · {month} 생성 완료 · "
                     f"피처 {features:,}행 · 정답 {targets:,}행"
                 )
-                build_detail.set_text(f"저장 위치 · {output_dir / profile / month}")
+                saved = output_dir / profile / month
+                quality = await run.io_bound(read_quality, saved / "quality.json")
+                details = f"저장 위치 · {saved}"
+                if quality:
+                    details += f" · 중복 키 검사 통과 · 유효 정답 없는 날 {len(quality['missing_target_days'])}일"
+                build_detail.set_text(details)
                 await reload_entries()
                 on_generated(profile)
         finally:
             timer.cancel()
             busy = False
             refresh.enable()
+            region_field.enable()
             month_field.enable()
             drive_field.enable()
             for checkbox in feature_boxes:
@@ -518,6 +732,7 @@ def dataset_workspace(
         await reload_entries()
 
     refresh.on_click(reload_entries)
+    region_field.on_value_change(change_region)
     generate.on_click(generate_month)
     filter_kind.on_value_change(show_entries)
     month_field.on_value_change(load_month_options)

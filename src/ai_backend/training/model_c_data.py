@@ -4,11 +4,13 @@ import json
 from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path
+from shutil import copyfile
 
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
@@ -120,6 +122,29 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
     return columns
 
 
+def snapshot_validation_sources(
+    sources: dict[str, tuple[Path, Path]], months: tuple[str, ...], scratch: Path
+) -> dict[str, tuple[Path, Path]]:
+    """검증 지표 계산과 버전 기록에 공통으로 쓸 월별 입력을 로컬에 보관합니다."""
+    snapshots = {}
+    for month in months:
+        source = sources[month]
+        manifest = source[1].with_name("manifest.json")
+        has_manifest = manifest.is_file()
+        inputs = (*source, manifest) if has_manifest else source
+        versions = file_versions(inputs)
+        folder = scratch / month
+        folder.mkdir()
+        for path in inputs:
+            copyfile(path, folder / path.name)
+        if manifest.is_file() != has_manifest or file_versions(inputs) != versions:
+            raise ValueError(
+                f"검증 입력 복사 중 {month} 학습셋이 변경됐습니다. 다시 실행하세요."
+            )
+        snapshots[month] = (folder / source[0].name, folder / source[1].name)
+    return snapshots
+
+
 def stage_month(
     db: duckdb.DuckDBPyConnection,
     source: tuple[Path, Path],
@@ -181,15 +206,24 @@ def load_encoding(
             f"WHERE {key} IS NOT NULL ORDER BY label",
             [files],
         ).fetchall()
-        labels = [row[0] for row in values]
-        encoding[key] = labels
+        encoding[key] = [row[0] for row in values]
+    install_encoding(db, encoding)
+    return encoding
+
+
+def install_encoding(
+    db: duckdb.DuckDBPyConnection, encoding: dict[str, list[str]]
+) -> None:
+    """Restore the same category codes used for training."""
+    for key, labels in encoding.items():
+        if key not in {"station_no", "holiday_name"}:
+            raise ValueError(f"지원하지 않는 범주 코드 열입니다. {key}")
         db.execute(f"CREATE TEMP TABLE code_{key}(label VARCHAR, code FLOAT)")
         if labels:
             db.executemany(
                 f"INSERT INTO code_{key} VALUES (?, ?)",
                 list(zip(labels, range(len(labels)))),
             )
-    return encoding
 
 
 def encoded_sql(

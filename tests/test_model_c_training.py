@@ -1,18 +1,48 @@
 import json
+import shutil
+from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import duckdb
 import lightgbm as lgb
 import numpy as np
+import pandas as pd
+import pyarrow as pa
 import pytest
+from mlflow import MlflowClient
+from mlflow.exceptions import MlflowException
 
+from ai_backend.features.data_versions import dataset_checksum
+from ai_backend.features.registry import (
+    INVENTORY_COUNTS,
+    RENTAL_COUNTS,
+    TARGET_EVIDENCE_FILES,
+)
+from ai_backend.training import evaluate_model_c as evaluation_module
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
+from ai_backend.training.evaluate_model_c import evaluate_saved_model, restore_xgboost
 from ai_backend.training.model_c_data import TARGETS, validation_months
+from ai_backend.training.model_catalog import (
+    evaluation_reports,
+    list_model_runs,
+    saved_report,
+)
+from ai_backend.training.run_history import (
+    SOURCE_RUN_TAG,
+    Operator,
+    import_run,
+    list_training_failures,
+    publish_run,
+    tracked_run,
+    tracking_client,
+)
 from ai_backend.training.train_model_c import Selection, load_reports, train_model_c
+from ai_backend.ui.model_validation import saved_key, scan_validation_sources
 
 
 def make_training_fixture(root: Path) -> tuple[Path, Path]:
@@ -65,19 +95,46 @@ def make_training_fixture(root: Path) -> tuple[Path, Path]:
     return datasets, inventory
 
 
-def test_trains_four_models_and_scores_held_out_rows() -> None:
+def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
+    # Windows cannot remove a SQLite file while MLflow retains pooled connections.
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     with TemporaryDirectory(prefix="moduta-") as temp:
         root = Path(temp)
         datasets, inventory = make_training_fixture(root)
         selection = Selection("features-base", ("2024-01",), "2024-02", "2024-03")
+        drive = root / "drive"
+        stock = drive / INVENTORY_COUNTS
+        stock.parent.mkdir(parents=True)
+        shutil.copytree(inventory, stock)
+        rentals = drive / RENTAL_COUNTS
+        rentals.mkdir()
+        duckdb.sql(
+            """
+            SELECT '1' AS station_no, t AS bucket_start_kst, 0 AS rental_count, 0 AS return_count
+            FROM range(TIMESTAMP '2024-01-25 07:00', TIMESTAMP '2024-01-25 07:50',
+                       INTERVAL '10 minutes') AS slots(t)
+            """
+        ).write_parquet(str(rentals / "2024-01.parquet"))
+        operations, coverage = (drive / path for path in TARGET_EVIDENCE_FILES)
+        operations.parent.mkdir(parents=True)
+        evidence = duckdb.sql(
+            """
+            SELECT '1' AS station_no, TIMESTAMP '2024-01-25 07:00' AS start_kst,
+                   TIMESTAMP '2024-01-25 08:00' AS end_kst
+            """
+        )
+        evidence.write_parquet(str(operations))
+        evidence.project("start_kst, end_kst").write_parquet(str(coverage))
         events = []
         result = train_model_c(
             datasets,
             root / "models",
             selection,
-            inventory_dir=inventory,
             rounds=6,
             progress=events.append,
+            operator=Operator("ai-01", "팀원 A"),
+            tracking_dir=root / "tracking",
+            share_drive=drive,
         )
         assert {event.stage for event in events} == {
             "data",
@@ -93,7 +150,9 @@ def test_trains_four_models_and_scores_held_out_rows() -> None:
         assert manifest["training_rows"]["rental_30_60"] == 250
         assert manifest["category_values"]["station_no"] == ["1", "2"]
         for key in TARGETS:
-            model = lgb.Booster(model_file=str(result / f"{key}.txt"))
+            model = lgb.Booster(
+                model_str=(result / f"{key}.txt").read_text(encoding="utf-8")
+            )
             assert model.feature_name() == manifest["feature_columns"]
             assert np.isfinite(
                 model.predict(np.array([[0, 4, 42]]), num_threads=1)
@@ -113,6 +172,12 @@ def test_trains_four_models_and_scores_held_out_rows() -> None:
         assert report["overall"]["inventory_60"]["samples"] == 1, report[
             "inventory_notes"
         ]
+        comparison = report["inventory_comparison"]
+        assert comparison["overall"]["samples"] == 1
+        assert comparison["overall"]["observed_samples"] == 1
+        assert comparison["overall"]["persistence"]["mae"] == 1
+        assert comparison["overall"]["historical"]["mae"] == 1
+        assert comparison["periods"]["morning"]["samples"] == 1
         for key in ("rental_0_30", "return_0_60", "inventory_60"):
             scores = [month[key] for month in monthly.values() if month[key]["samples"]]
             samples = sum(score["samples"] for score in scores)
@@ -121,6 +186,620 @@ def test_trains_four_models_and_scores_held_out_rows() -> None:
             assert overall["mae"] == pytest.approx(
                 sum(score["mae"] * score["samples"] for score in scores) / samples
             )
+
+        folder = drive / "models" / "lightgbm" / result.name
+        runs, skipped = list_model_runs(root / "models", drive)
+        assert not skipped and len(runs) == 1 and runs[0].source == "공유 Drive"
+        assert runs[0].operator == Operator("ai-01", "팀원 A")
+        assert saved_report(runs[0])["overall"] == report["overall"]
+        assert saved_report(runs[0])["target_basis"] == RECORDED_TARGET_BASIS
+        assert saved_report(runs[0])["inventory_comparison"] == comparison
+        assert publish_run(result, drive) == folder
+        recorded_client = tracking_client(root / "tracking")
+        recorded = recorded_client.get_run(manifest["mlflow_run_id"])
+        assert recorded.info.status == "FINISHED"
+        assert recorded.data.tags["moduta.run_id"] == result.name
+        assert recorded.data.tags["moduta.operator_id"] == "ai-01"
+        assert recorded.data.params["rounds"] == "6"
+        assert recorded.data.metrics["validation/inventory_60/samples"] == 1
+        assert (
+            recorded.data.metrics["validation/inventory_60_comparison/historical/mae"]
+            == 1
+        )
+        assert {item.dataset.name for item in recorded.inputs.dataset_inputs} == {
+            f"features-base/{month}" for month in ("2024-01", "2024-02", "2024-03")
+        }
+        assert all(len(item["sha256"]) == 64 for item in manifest["datasets"])
+        other_tracking = root / "other-tracking"
+        with (
+            pytest.raises(ValueError, match="로컬 학습 실패"),
+            tracked_run(
+                other_tracking,
+                result.name,
+                datetime(2024, 1, 1, tzinfo=UTC),
+                Operator("local-failed", "로컬 실행자"),
+                {"rounds": 99},
+            ) as failed,
+        ):
+            raise ValueError("로컬 학습 실패")
+        [failed_run] = list_training_failures(other_tracking)
+        assert failed_run.mlflow_run_id == failed.id
+
+        model_name = f"{TARGETS[0]}.txt"
+        remote_model = folder / "artifacts" / model_name
+        contents = remote_model.read_bytes()
+        remote_model.unlink()
+        with pytest.raises(ValueError, match="산출물|누락"):
+            import_run(folder, other_tracking)
+        restored_client = tracking_client(other_tracking)
+        assert not restored_client.search_runs(
+            [restored_client.get_run(failed.id).info.experiment_id],
+            "attributes.status = 'FINISHED'",
+        )
+        remote_model.write_bytes(contents)
+
+        restored_id = import_run(folder, other_tracking)
+        assert restored_id != recorded.info.run_id
+        assert restored_id != failed.id
+        assert import_run(folder, other_tracking) == restored_id
+        local_artifacts = Path.from_uri(
+            restored_client.get_run(restored_id).info.artifact_uri
+        )
+        local_model = local_artifacts / model_name
+        local_model.unlink()
+        assert import_run(folder, other_tracking) == restored_id
+        changed = bytes([contents[0] ^ 1]) + contents[1:]
+        local_model.write_bytes(changed)
+        assert local_model.stat().st_size == remote_model.stat().st_size
+        assert import_run(folder, other_tracking) == restored_id
+        assert local_model.read_bytes() == contents
+
+        copy_artifacts = MlflowClient.log_artifacts
+
+        def alter_after_copy(client, run_id, local_dir, artifact_path=None):
+            copy_artifacts(client, run_id, local_dir, artifact_path=artifact_path)
+            assert run_id == restored_id
+            local_model.write_bytes(changed)
+
+        local_model.write_bytes(changed)
+        with monkeypatch.context() as patched:
+            patched.setattr(MlflowClient, "log_artifacts", alter_after_copy)
+            with pytest.raises(
+                ValueError, match="로컬 산출물의 내용이 일치하지 않습니다"
+            ):
+                import_run(folder, other_tracking)
+        assert restored_client.get_run(restored_id).info.status == "FAILED"
+        assert import_run(folder, other_tracking) == restored_id
+        assert local_model.read_bytes() == contents
+
+        assert restored_client.get_run(failed.id).info.status == "FAILED"
+        restored = restored_client.get_run(restored_id)
+        assert restored.info.start_time == recorded.info.start_time
+        assert restored.info.end_time == recorded.info.end_time
+        assert restored.data.metrics == recorded.data.metrics
+        assert restored.data.tags == {
+            **recorded.data.tags,
+            SOURCE_RUN_TAG: recorded.info.run_id,
+        }
+        assert {
+            item.dataset.name: item.to_dictionary()
+            for item in restored.inputs.dataset_inputs
+        } == {
+            item.dataset.name: item.to_dictionary()
+            for item in recorded.inputs.dataset_inputs
+        }
+        assert {item.path for item in restored_client.list_artifacts(restored_id)} == {
+            "manifest.json",
+            "metrics.json",
+            *(f"{target}.txt" for target in TARGETS),
+        }
+        for target in TARGETS:
+            name = f"{target}.txt"
+            assert (local_artifacts / name).read_bytes() == (result / name).read_bytes()
+        shared = drive / "training_sets"
+        for month in monthly:
+            shutil.copytree(
+                datasets / "features-base" / month, shared / "features-base" / month
+            )
+        rescored = evaluate_saved_model(
+            runs[0],
+            shared,
+            "2024-02",
+            "2024-03",
+            operator=Operator("ai-02", "팀원 B"),
+            record_to=root / "models",
+            tracking_dir=root / "other-tracking",
+            share_drive=drive,
+        )
+        assert rescored["overall"] == report["overall"]
+        assert rescored["target_basis"] == RECORDED_TARGET_BASIS
+        assert rescored["inventory_comparison"] == comparison
+        assert not rescored["record_warning"]
+
+        def fail_input_logging(client, run_id, *, datasets):
+            assert len(datasets) == 2
+            raise MlflowException("입력 이력 기록 실패")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(MlflowClient, "log_inputs", fail_input_logging)
+            local_only = evaluate_saved_model(
+                runs[0],
+                shared,
+                "2024-02",
+                "2024-03",
+                record_to=root / "models",
+                tracking_dir=root / "other-tracking",
+                share_drive=drive,
+            )
+        assert local_only["overall"] == rescored["overall"]
+        assert "입력 이력 기록 실패" in local_only["record_warning"]
+        relative = Path("evaluations") / runs[0].identity / local_only["evaluation_id"]
+        local_folder = root / "models" / relative
+        local_manifest = json.loads(
+            (local_folder / "manifest.json").read_text(encoding="utf-8")
+        )
+        local_metrics = json.loads(
+            (local_folder / "metrics.json").read_text(encoding="utf-8")
+        )
+        assert len(local_manifest["datasets"]) == 2
+        assert local_metrics["overall"] == local_only["overall"]
+        assert (
+            restored_client.get_run(local_manifest["mlflow_run_id"]).info.status
+            == "FAILED"
+        )
+        assert not (local_folder / "run.json").exists()
+        assert not (drive / "models" / relative).exists()
+
+        external_rentals = root / "extract" / "rental_10min"
+        adjacent_rentals = rentals.with_name("alternative_extract")
+        for extract in (external_rentals, adjacent_rentals):
+            shutil.copytree(rentals, extract)
+            extracted = evaluate_saved_model(
+                runs[0],
+                shared,
+                "2024-02",
+                "2024-03",
+                rental_dir=extract,
+                share_drive=drive,
+            )
+            assert extracted["inventory_comparison"]["overall"]["samples"] == 0
+            assert (
+                extracted["overall"]["inventory_60"]
+                == report["overall"]["inventory_60"]
+            )
+        shutil.copytree(operations.parent, external_rentals.parent / "features")
+        with_evidence = evaluate_saved_model(
+            runs[0],
+            shared,
+            "2024-02",
+            "2024-03",
+            rental_dir=external_rentals,
+            share_drive=drive,
+        )
+        assert with_evidence["inventory_comparison"] == comparison
+
+        eval_id = rescored["evaluation_id"]
+        eval_folder = drive / "models" / "evaluations" / runs[0].identity / eval_id
+        data = json.loads((eval_folder / "run.json").read_text(encoding="utf-8"))[
+            "mlflow"
+        ]
+        assert data["tags"]["moduta.model_run_id"] == result.name
+        assert data["tags"]["moduta.operator_id"] == "ai-02"
+        evaluations = evaluation_reports(runs[0], root / "empty", drive)
+        label, saved = evaluations[f"evaluated:{runs[0].identity}:{eval_id}"]
+        assert "팀원 B (ai-02)" in label
+        assert saved["overall"] == report["overall"]
+        assert saved["target_basis"] == RECORDED_TARGET_BASIS
+        assert saved["inventory_comparison"] == comparison
+        imported_evaluation = import_run(eval_folder, root / "other-tracking")
+        assert restored_client.get_run(imported_evaluation).info.status == "FINISHED"
+        with pytest.raises(ValueError, match="앞서야"):
+            evaluate_saved_model(runs[0], shared, "2024-01", "2024-01")
+
+
+def test_inventory_uses_recorded_snapshot_after_feature_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, inventory = make_training_fixture(tmp_path)
+    month = datasets / "features-base" / "2024-02"
+    features, targets = (
+        month / name for name in ("features.parquet", "targets.parquet")
+    )
+    original = features.read_bytes()
+    altered = tmp_path / "altered.parquet"
+    trimmed_targets = tmp_path / "trimmed_targets.parquet"
+    # 재고 실측이 있는 행의 대여·반납 정답을 빼서 전체 피처로 평가하는지도 검증합니다.
+    condition = (
+        "NOT (station_no = '1' AND prediction_at_kst = TIMESTAMP '2024-02-01 07:00')"
+    )
+    with duckdb.connect() as db:
+        db.sql(
+            f"SELECT * FROM read_parquet(?) WHERE {condition}", params=[str(features)]
+        ).write_parquet(str(altered))
+        db.sql(
+            f"SELECT * FROM read_parquet(?) WHERE {condition}", params=[str(targets)]
+        ).write_parquet(str(trimmed_targets))
+    trimmed_targets.replace(targets)
+    expected = dataset_checksum((features, targets))
+
+    def replace_features() -> None:
+        replacement = month / "replacement.parquet"
+        shutil.copyfile(altered, replacement)
+        replacement.replace(features)
+
+    def assert_snapshot(
+        manifest_path: Path, report: dict, basis: str = RECORDED_TARGET_BASIS
+    ) -> None:
+        assert features.read_bytes() == altered.read_bytes()
+        assert dataset_checksum((features, targets)) != expected
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        [validation] = [
+            item for item in manifest["datasets"] if item["context"] == "validation"
+        ]
+        assert validation["sha256"] == expected
+        assert manifest["target_basis"] == report["target_basis"] == basis
+        assert report["overall"]["inventory_60"]["samples"] == 1
+
+    models, tracking = tmp_path / "models", tmp_path / "tracking"
+    result = train_model_c(
+        datasets,
+        models,
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        inventory_dir=inventory,
+        rounds=1,
+        progress=lambda event: replace_features() if event.stage == "score" else None,
+        tracking_dir=tracking,
+    )
+    assert_snapshot(result / "manifest.json", load_reports(models)[result.name])
+
+    features.write_bytes(original)
+    runs, _ = list_model_runs(models, None)
+    selected = runs[0]
+    model_manifest = json.loads((result / "manifest.json").read_text(encoding="utf-8"))
+    for target, path in selected.files.items():
+        relocated = path.with_name(f"relocated-{path.name}")
+        shutil.copyfile(path, relocated)
+        model_manifest["models"][target] = relocated.name
+        path.write_text("unrelated original model", encoding="utf-8")
+    (result / "manifest.json").write_text(json.dumps(model_manifest), encoding="utf-8")
+
+    # 평가 시작 직전에 새 정답과 정답 기준이 함께 게시되는 상황을 재현합니다.
+    new_targets = tmp_path / "replacement_targets.parquet"
+    with duckdb.connect() as db:
+        db.sql(
+            "SELECT * REPLACE (target_rental_0_30 + 1 AS target_rental_0_30) FROM read_parquet(?)",
+            params=[str(targets)],
+        ).write_parquet(str(new_targets))
+    expected = dataset_checksum((features, new_targets))
+
+    def replace_evaluation_inputs(message: str) -> None:
+        if message == "저장된 모델 읽는 중":
+            new_targets.replace(targets)
+            (month / "manifest.json").write_text(
+                json.dumps({"target_basis": CONFIRMED_TARGET_BASIS}), encoding="utf-8"
+            )
+        elif "검증 지표" in message:
+            replace_features()
+
+    restore = evaluation_module.restore_lightgbm
+    remote_model = result / model_manifest["models"][TARGETS[0]]
+    held_model = remote_model.with_suffix(".held")
+    evaluation_scratch = (tmp_path / "모델 재검증").resolve()
+    evaluation_scratch.mkdir()
+    monkeypatch.setattr(
+        evaluation_module,
+        "TemporaryDirectory",
+        partial(TemporaryDirectory, dir=evaluation_scratch),
+    )
+
+    def restore_while_source_is_replaced(db, snapshot, threads):
+        remote_model.rename(held_model)
+        remote_model.write_text("temporary different model", encoding="utf-8")
+        try:
+            assert snapshot.files[TARGETS[0]].is_relative_to(evaluation_scratch)
+            return restore(db, snapshot, threads)
+        finally:
+            held_model.replace(remote_model)
+
+    monkeypatch.setattr(
+        evaluation_module, "restore_lightgbm", restore_while_source_is_replaced
+    )
+    rescored = evaluate_saved_model(
+        selected,
+        datasets,
+        "2024-02",
+        "2024-02",
+        inventory_dir=inventory,
+        progress=replace_evaluation_inputs,
+        record_to=models,
+        tracking_dir=tracking,
+    )
+    evaluation = models / "evaluations" / runs[0].identity / rescored["evaluation_id"]
+    assert_snapshot(evaluation / "manifest.json", rescored, CONFIRMED_TARGET_BASIS)
+    legacy = models / "evaluations" / result.name / "eval-legacy"
+    shutil.copytree(evaluation, legacy)
+    old_manifest = json.loads((legacy / "manifest.json").read_text(encoding="utf-8"))
+    del old_manifest["model_identity"]
+    old_manifest["run_id"] = legacy.name
+    (legacy / "manifest.json").write_text(json.dumps(old_manifest), encoding="utf-8")
+    assert len(evaluation_reports(runs[0], models, None)) == 2
+
+    drive = tmp_path / "drive"
+    other_model = drive / "models" / "lightgbm" / result.name
+    shutil.copytree(result, other_model)
+    (other_model / model_manifest["models"][TARGETS[0]]).write_text(
+        "different weights", encoding="utf-8"
+    )
+    catalog, _ = list_model_runs(models, drive)
+    assert len(catalog) == 2 and len({item.identity for item in catalog}) == 2
+    foreign = next(item for item in catalog if item.folder == other_model)
+    assert not evaluation_reports(foreign, models, drive, catalog=catalog)
+    assert set(evaluation_reports(runs[0], models, drive, catalog=catalog)) == {
+        f"evaluated:{runs[0].identity}:{evaluation.name}"
+    }
+
+
+def test_separates_external_executions_and_keeps_reports_from_copies(
+    tmp_path: Path,
+) -> None:
+    models, drive = tmp_path / "models", tmp_path / "drive"
+    original = models / "run-external"
+    original.mkdir(parents=True)
+    manifest = {
+        "algorithm": "xgboost",
+        "profile": "features-base",
+        "feature_columns": ["station_no"],
+        "training_months": ["2024-01"],
+        "validation_months": ["2024-02"],
+        "operator_id": "ai-01",
+        "models": {target: f"{target}.ubj" for target in TARGETS},
+    }
+    for target, filename in manifest["models"].items():
+        (original / filename).write_text(target, encoding="utf-8")
+
+    def save_manifest(folder: Path, **changes: object) -> None:
+        (folder / "manifest.json").write_text(
+            json.dumps(manifest | changes), encoding="utf-8"
+        )
+
+    def save_metrics(folder: Path, mae: int) -> None:
+        (folder / "metrics.json").write_text(
+            json.dumps(
+                {"overall": {"rental_0_30": {"mae": mae, "samples": 4}}, "monthly": {}}
+            ),
+            encoding="utf-8",
+        )
+
+    save_manifest(original)
+    save_metrics(original, 1)
+    shared = drive / "models" / "xgboost" / original.name / "artifacts"
+    shutil.copytree(original, shared)
+    (shared / "metrics.json").unlink()
+
+    [run], skipped, _, reports = scan_validation_sources(
+        models, tmp_path / "sets", drive
+    )
+    assert not skipped and run.source == "공유 Drive"
+    assert reports[saved_key(run)][1]["overall"]["rental_0_30"]["mae"] == 1
+
+    save_manifest(original, operator_id="ai-replacement")
+    save_metrics(original, 99)
+    assert saved_report(run) is None
+    save_manifest(original)
+    save_metrics(original, 1)
+    weights = original / manifest["models"][TARGETS[0]]
+    weights.write_text("replacement weights", encoding="utf-8")
+    assert saved_report(run) is None
+    weights.write_text(TARGETS[0], encoding="utf-8")
+    assert saved_report(run)["overall"]["rental_0_30"]["mae"] == 1
+
+    previous = models / "evaluations" / run.previous_identity / "eval-old"
+    previous.mkdir(parents=True)
+    save_metrics(previous, 5)
+    previous_metadata = {
+        "run_id": previous.name,
+        "model_identity": run.previous_identity,
+    }
+    save_manifest(previous, **previous_metadata)
+    assert not evaluation_reports(run, models, drive)
+    save_manifest(previous, **previous_metadata, model_run_id="run-other-execution")
+    assert not evaluation_reports(run, models, drive)
+    save_manifest(previous, **previous_metadata, model_run_id=run.version)
+    assert set(evaluation_reports(run, models, drive)) == {
+        f"evaluated:{run.identity}:{previous.name}"
+    }
+
+    other_operator = drive / "models" / "xgboost" / "run-other-operator"
+    shutil.copytree(original, other_operator)
+    save_manifest(other_operator, operator_id="ai-02")
+    save_metrics(other_operator, 2)
+    other_month = models / "run-other-month"
+    shutil.copytree(original, other_month)
+    save_manifest(other_month, validation_months=["2024-03"])
+    save_metrics(other_month, 3)
+
+    # 읽을 수 있는 Drive 지표가 돌아오면 같은 실행의 로컬 사본보다 먼저 표시합니다.
+    save_metrics(shared, 4)
+    runs, skipped, _, reports = scan_validation_sources(
+        models, tmp_path / "sets", drive
+    )
+    assert not skipped and len(runs) == len(reports) == 3
+    assert {
+        (item.operator.id, item.validation_months): reports[saved_key(item)][1][
+            "overall"
+        ]["rental_0_30"]["mae"]
+        for item in runs
+    } == {
+        ("ai-01", ("2024-02",)): 4,
+        ("ai-02", ("2024-02",)): 2,
+        ("ai-01", ("2024-03",)): 3,
+    }
+
+
+@pytest.mark.parametrize("failure", ["initialize", "log_param", "log_inputs"])
+def test_tracking_failure_allows_local_training_only_when_optional(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, _ = make_training_fixture(tmp_path)
+    tracking, drive = tmp_path / "tracking", tmp_path / "drive"
+    drive.mkdir()
+    if failure == "initialize":
+        tracking.touch()
+    else:
+
+        def unavailable(*args, **kwargs) -> None:
+            raise OSError("MLflow 저장소 연결 실패")
+
+        monkeypatch.setattr(MlflowClient, failure, unavailable)
+
+    selection = Selection("features-base", ("2024-01",), "2024-02", "2024-02")
+    events = []
+    result = train_model_c(
+        datasets,
+        tmp_path / "models",
+        selection,
+        rounds=1,
+        tracking_dir=tracking,
+        share_drive=drive,
+        progress=events.append,
+    )
+    manifest = json.loads((result / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["mlflow_run_id"] is None
+    assert len(manifest["datasets"]) == 2
+    assert all((result / file).is_file() for file in manifest["models"].values())
+    assert (result / "metrics.json").is_file()
+    assert not (result / "run.json").exists()
+    assert not (drive / "models").exists()
+    assert events[-1].stage == "done" and "MLflow 기록" in events[-1].message
+
+    with pytest.raises(OSError):
+        train_model_c(
+            datasets,
+            tmp_path / "required",
+            selection,
+            rounds=1,
+            tracking_dir=tracking,
+            share_drive=drive,
+            require_tracking=True,
+        )
+    assert not list((tmp_path / "required").glob("run-*"))
+
+
+def test_training_rejects_non_ascii_run_id(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="학습 실행 ID"):
+        train_model_c(
+            tmp_path / "datasets",
+            tmp_path / "models",
+            Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+            run_id="run-２０２４０１０１-000000-00000001",
+        )
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "integer_dtype"),
+    [
+        ("catboost", None),
+        ("xgboost", "int64"),
+        ("xgboost", "uint8"),
+        ("xgboost", "mixed"),
+    ],
+)
+def test_reloads_native_categorical_models(
+    algorithm: str, integer_dtype: str | None
+) -> None:
+    with TemporaryDirectory(prefix="moduta-") as temp:
+        root = Path(temp)
+        datasets, inventory = make_training_fixture(root)
+        folder = root / "drive" / "models" / algorithm / f"run-{algorithm}"
+        folder.mkdir(parents=True)
+        categories = {"station_no": ["1", "2"], "weekday": list(range(1, 8))}
+        frame = pd.DataFrame(
+            {
+                "station_no": ["1", "2"] * 20,
+                "weekday": [1, 4, 2, 5] * 10,
+                "slot_10min": list(range(40)),
+            }
+        )
+        target = np.asarray([1, 3, 2, 4] * 10)
+        if algorithm == "catboost":
+            from catboost import CatBoostRegressor
+
+            frame["weekday"] = frame["weekday"].astype("string")
+            model = CatBoostRegressor(
+                iterations=2,
+                verbose=False,
+                thread_count=1,
+                allow_writing_files=False,
+                cat_features=list(categories),
+            )
+            suffix = ".cbm"
+        else:
+            from xgboost import XGBRegressor
+
+            for key, values in categories.items():
+                typed = (
+                    pd.Index(
+                        values,
+                        dtype="int64" if integer_dtype == "mixed" else integer_dtype,
+                    )
+                    if key == "weekday"
+                    else values
+                )
+                frame[key] = pd.Categorical(frame[key], categories=typed)
+            model = XGBRegressor(
+                n_estimators=2, n_jobs=1, tree_method="hist", enable_categorical=True
+            )
+            suffix = ".ubj"
+        model.fit(frame, target)
+        files = {key: f"{key}{suffix}" for key in TARGETS}
+        fitted = {key: (model, frame) for key in TARGETS}
+        if integer_dtype == "mixed":
+            unsigned = frame.copy()
+            unsigned["weekday"] = pd.Categorical(
+                frame["weekday"],
+                categories=pd.Index(categories["weekday"], dtype="uint8"),
+            )
+            alternative = XGBRegressor(
+                n_estimators=2, n_jobs=1, tree_method="hist", enable_categorical=True
+            )
+            alternative.fit(unsigned, target + 5)
+            fitted.update({key: (alternative, unsigned) for key in TARGETS[1::2]})
+        for key, filename in files.items():
+            fitted[key][0].save_model(str(folder / filename))
+        manifest = {
+            "algorithm": algorithm,
+            "profile": "features-base",
+            "feature_columns": list(frame),
+            "categorical": list(categories),
+            "category_values": categories,
+            "category_missing_token": "__MISSING__",
+            "training_months": ["2024-01"],
+            "models": files,
+        }
+        (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        models, skipped = list_model_runs(root / "empty", root / "drive")
+        assert not skipped and models[0].algorithm == algorithm
+        assert models[0].operator.label == "미기록"
+        if algorithm == "xgboost":
+            batch = pa.RecordBatch.from_pandas(
+                frame.assign(
+                    station_no=frame["station_no"].astype("string"),
+                    weekday=frame["weekday"].astype("int64"),
+                )
+            )
+            predictions = restore_xgboost(models[0], threads=1).predict(batch)
+            assert set(predictions) == set(TARGETS)
+            for key, (original_model, training_frame) in fitted.items():
+                np.testing.assert_allclose(
+                    predictions[key], original_model.predict(training_frame)
+                )
+        scores = evaluate_saved_model(
+            models[0], datasets, "2024-02", "2024-02", inventory_dir=inventory
+        )
+        assert scores["overall"]["rental_0_30"]["samples"] == 300
+        assert scores["overall"]["inventory_60"]["samples"] == 1
 
 
 @pytest.mark.parametrize(
@@ -182,3 +861,87 @@ def test_disallows_overlap_and_missing_validation_months() -> None:
         validation_months(("2024-02",), "2024-02", "2024-04", available)
     with pytest.raises(ValueError, match="2024-03"):
         validation_months(("2024-01",), "2024-02", "2024-04", available)
+
+
+def test_mlflow_marks_failed_runs_without_a_model_version(monkeypatch) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    with TemporaryDirectory(prefix="moduta-") as temp:
+        tracking = Path(temp)
+        with (
+            pytest.raises(ValueError, match="invalid input"),
+            tracked_run(
+                tracking,
+                "run-failure",
+                datetime.now(UTC),
+                Operator("ai-01"),
+                {"algorithm": "lightgbm"},
+            ) as run,
+        ):
+            raise ValueError("invalid input")
+        saved = tracking_client(tracking).get_run(run.id)
+        assert saved.info.status == "FAILED"
+        assert saved.data.tags["moduta.run_id"] == "run-failure"
+        assert not tracking_client(tracking).list_artifacts(run.id)
+
+
+def test_training_failure_history_includes_validation_and_fit_errors(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+
+    def fail_fit(*args, **kwargs):
+        raise lgb.basic.LightGBMError(
+            str(
+                OSError(
+                    5,
+                    "테스트 학습 오류",
+                    r"C:\Users\Example User\datasets\features.parquet",
+                )
+            )
+        )
+
+    with TemporaryDirectory(prefix="moduta-") as temp:
+        root = Path(temp)
+        tracking = root / "mlflow"
+        models = root / "models"
+        assert list_training_failures(tracking) == []
+        assert not tracking.exists()
+        datasets, _ = make_training_fixture(root)
+
+        with pytest.raises(ValueError, match="학습셋이 없는 월"):
+            train_model_c(
+                datasets,
+                models,
+                Selection("features-base", ("2024-01",), "2024-04", "2024-04"),
+                tracking_dir=tracking,
+                run_id="run-20240101-000000-00000001",
+            )
+        monkeypatch.setattr(lgb, "train", fail_fit)
+        with pytest.raises(lgb.basic.LightGBMError, match="테스트 학습 오류"):
+            train_model_c(
+                datasets,
+                models,
+                Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+                tracking_dir=tracking,
+                run_id="run-20240101-000000-00000002",
+            )
+
+        fit, validation = list_training_failures(tracking)
+        assert fit.run_id == "run-20240101-000000-00000002"
+        assert fit.stage == "fit"
+        assert "테스트 학습 오류" in fit.summary
+        assert "<사용자 홈>" in fit.summary and "features.parquet" in fit.summary
+        assert "Example User" not in fit.summary
+        assert validation.run_id == "run-20240101-000000-00000001"
+        assert validation.stage == "data"
+        assert "2024-04" in validation.summary
+        assert list(models.glob("run-*")) == []
+
+        client = tracking_client(tracking)
+        for failure in (fit, validation):
+            saved = client.get_run(failure.mlflow_run_id)
+            assert saved.info.status == "FAILED"
+            assert saved.data.tags["moduta.run_id"] == failure.run_id
+            assert saved.data.tags["moduta.failure_summary"] == failure.summary
+            assert failure.failed_at is not None
+            assert round(failure.failed_at.timestamp() * 1000) == saved.info.end_time

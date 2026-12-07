@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "catboost>=1.2.10",
     "duckdb>=2.0.1",
     "fastapi==0.150.0",
     "lightgbm>=4.7.0",
@@ -22,6 +23,7 @@ dependencies = [
     "requests>=2.34.2",
     "scikit-learn>=1.9.1",
     "uvicorn>=0.54.0",
+    "xgboost>=3.4.1",
 ]
 
 [project.scripts]

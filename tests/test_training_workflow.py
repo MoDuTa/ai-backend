@@ -1,0 +1,328 @@
+import asyncio
+import errno
+import json
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID
+
+import duckdb
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
+import pytest
+from nicegui import ui
+from nicegui.testing.user_simulation import user_simulation
+from prefect.client.orchestration import get_client
+from prefect.testing.utilities import prefect_test_harness
+
+from ai_backend.features.custom_features import CustomFeature, register_custom_feature
+from ai_backend.features.registry import (
+    INVENTORY_COUNTS,
+    RENTAL_COUNTS,
+    STATION_SNAPSHOTS,
+    TARGET_EVIDENCE_FILES,
+)
+from ai_backend.flows import training_pipeline, workflow_state
+from ai_backend.flows.workflow_state import (
+    WorkflowRecord,
+    WorkflowRequest,
+    create_workflow,
+)
+from ai_backend.preprocessing.migrate_regions import MANIFEST, migrate
+from ai_backend.training.model_catalog import read_model_run, saved_report
+from ai_backend.training.run_history import Operator, publish_run
+from ai_backend.ui import workflow_workspace as workflow_ui
+
+
+def write_workflow_inputs(drive: Path) -> None:
+    stations = drive / STATION_SNAPSHOTS
+    stations.parent.mkdir(parents=True)
+    stations.write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny\n2024-04,2024-04-30,1,60,127\n",
+        encoding="utf-8",
+    )
+    raw = drive / "raw/bike/seoul/rental_history/2024"
+    raw.mkdir(parents=True)
+    header = "대여일시,대여대여소번호,반납일시,반납대여소번호\n"
+    for month in (4, 5):
+        base = datetime(2024, month, 6, 7)
+        times = [base + timedelta(minutes=10 * i) for i in range(12)]
+        if month == 5:
+            times.extend(datetime(2024, 5, 30, 7, 10 * i) for i in range(6))
+        (raw / f"trips_24{month:02d}.csv").write_text(
+            header + "".join(f"{slot},1,{slot},1\n" for slot in times),
+            encoding="utf-8",
+        )
+    counts = drive / RENTAL_COUNTS
+    counts.mkdir(parents=True)
+    duckdb.sql(
+        """
+        SELECT '1' AS station_no, bucket_start_kst, 2 AS rental_count, 1 AS return_count
+        FROM range(TIMESTAMP '2024-06-06 07:00', TIMESTAMP '2024-06-06 09:00',
+                   INTERVAL '10 minutes') AS bins(bucket_start_kst)
+        """
+    ).write_parquet(str(counts / "2024-06.parquet"))
+    inventory = drive / INVENTORY_COUNTS
+    inventory.mkdir()
+    duckdb.sql(
+        """
+        SELECT '1' AS station_no, ts::TIMESTAMP AS observed_at_kst, stock_count
+        FROM (VALUES ('2024-06-06 07:00', 10), ('2024-06-06 08:00', 8)) stock(ts, stock_count)
+        """
+    ).write_parquet(str(inventory / "2024-06.parquet"))
+    operations, coverage = (drive / path for path in TARGET_EVIDENCE_FILES)
+    operations.parent.mkdir(parents=True)
+    with duckdb.connect() as db:
+        evidence = db.sql(
+            """
+            SELECT '1' AS station_no, t::TIMESTAMP AS start_kst,
+                   t::TIMESTAMP + INTERVAL '2 hours' AS end_kst
+            FROM unnest(['2024-05-06 07:00', '2024-05-30 07:00', '2024-06-06 07:00']) slots(t)
+            """
+        )
+        evidence.write_parquet(str(operations))
+        evidence.project("start_kst, end_kst").write_parquet(str(coverage))
+
+
+def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    published = []
+
+    def fail_until_resume(folder: Path, drive: Path) -> Path:
+        published.append(folder)
+        if len(published) == 1:
+            raise OSError(errno.EIO, "temporary offline Drive")
+        if len(published) == 2:
+            raise FileExistsError(errno.EEXIST, "publish blocked")
+        return publish_run(folder, drive)
+
+    monkeypatch.setattr(training_pipeline, "publish_run", fail_until_resume)
+    with TemporaryDirectory(prefix="moduta-flow-") as temp:
+        root = Path(temp)
+        drive = root / "drive"
+        write_workflow_inputs(drive)
+        relative = "raw/bike/nationwide/daily_usage/seoul/2024/05/common.csv"
+        source = drive / relative
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            "available_at_kst,value\n2024-05-01 00:00,2\n2024-06-01 00:00,3\n",
+            encoding="utf-8",
+        )
+        manifest = drive / MANIFEST
+        manifest.parent.mkdir()
+        manifest.write_text(f"path\n{relative}\n", encoding="utf-8")
+        custom = register_custom_feature(
+            drive,
+            CustomFeature(
+                "공통 지표",
+                (relative,),
+                "common",
+                (),
+                "available_at_kst",
+                ("value",),
+                44_640,
+            ),
+        )
+        request = WorkflowRequest(
+            str(drive),
+            str(root / "sets"),
+            str((root / "모델 출력").resolve()),
+            str(root / "tracking"),
+            ("2024-05",),
+            "2024-06",
+            "2024-06",
+            (custom,),
+            True,
+            4,
+            "tester",
+            "워크플로우 테스트",
+        )
+        job = create_workflow(root / "jobs", request)
+        with prefect_test_harness():
+            with pytest.raises(RuntimeError, match="publish blocked"):
+                training_pipeline.execute_workflow(job)
+            failed = job.read()
+            assert failed["status"] == "failed"
+            assert failed["steps"]["prepare:2024-05"]["status"] == "completed"
+            assert failed["steps"]["train"]["status"] == "completed"
+            assert failed["steps"]["validate"]["task_attempt"] == 2
+            assert (drive / RENTAL_COUNTS / "2024-05.parquet").is_file()
+            assert migrate(drive, "seoul", apply=True) == (1, 1)
+            assert not source.exists()
+            assert (
+                drive / "regions/seoul/raw/bike/daily_usage/2024/05/common.csv"
+            ).is_file()
+            original = published[0]
+            model = original / "rental_0_30.txt"
+            original_model = model.stat().st_mtime_ns
+            targets = (
+                Path(request.datasets) / request.profile / "2024-06" / "targets.parquet"
+            )
+            recorded = json.loads(
+                targets.with_name("manifest.json").read_text(encoding="utf-8")
+            )
+            assert set(TARGET_EVIDENCE_FILES) <= set(recorded["source_files"])
+            training_pipeline.matching_sources(request, "2024-06", recorded)
+            coverage = drive / TARGET_EVIDENCE_FILES[1]
+            original_coverage = coverage.read_bytes()
+            try:
+                pq.write_table(pq.read_table(coverage).slice(0, 1), coverage)
+                with pytest.raises(ValueError, match="기존 학습셋의 입력 버전"):
+                    training_pipeline.matching_sources(request, "2024-06", recorded)
+            finally:
+                coverage.write_bytes(original_coverage)
+            contents = targets.read_bytes()
+            table = pq.read_table(targets)
+            column = "target_rental_0_30"
+            changed = table.set_column(
+                table.schema.get_field_index(column),
+                table.schema.field(column),
+                pc.add(table[column], 1),
+            )
+            assert not changed[column].equals(table[column])
+            try:
+                pq.write_table(changed, targets)
+                assert pq.read_schema(targets) == table.schema
+                assert pq.read_metadata(targets).num_rows == table.num_rows
+                with pytest.raises(
+                    RuntimeError,
+                    match="학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다",
+                ):
+                    training_pipeline.execute_workflow(job)
+            finally:
+                targets.write_bytes(contents)
+            assert job.read()["steps"]["quality:2024-06"]["status"] == "failed"
+            assert len(published) == 2
+            unreadable = {
+                targets.with_name(name) for name in ("manifest.json", "quality.json")
+            }
+            read_text = Path.read_text
+
+            def temporary_io_error(path: Path, *args, **kwargs) -> str:
+                if path in unreadable:
+                    unreadable.remove(path)
+                    raise OSError(errno.EIO, "temporary offline Drive", str(path))
+                return read_text(path, *args, **kwargs)
+
+            with monkeypatch.context() as patched:
+                patched.setattr(Path, "read_text", temporary_io_error)
+                output = Path(training_pipeline.execute_workflow(job))
+            assert not unreadable
+            completed = job.read()
+            assert completed["status"] == "completed"
+            assert completed["attempt"] == 3
+            assert completed["steps"]["dataset:2024-05"]["status"] == "reused"
+            assert completed["steps"]["dataset:2024-06"]["task_attempt"] == 2
+            assert completed["steps"]["quality:2024-06"]["task_attempt"] == 2
+            assert completed["steps"]["train"]["status"] == "reused"
+            assert model.stat().st_mtime_ns == original_model
+            assert list(Path(request.models).glob("run-*")) == [original]
+            assert output.name == job.model_id
+            shared_run = read_model_run(output, "테스트")
+            assert len(shared_run.files) == 4
+            report = saved_report(shared_run)
+            assert report["monthly"].keys() == {"2024-06"}
+            assert report["inventory_comparison"]["overall"]["samples"] == 1
+            assert training_pipeline.execute_workflow(job) == str(output)
+            assert len(published) == 3
+            with get_client(sync_client=True) as client:
+                states = [
+                    client.read_flow_run(UUID(run_id)).state
+                    for run_id in completed["prefect_runs"]
+                ]
+            assert len(states) == 3
+            assert (
+                states[0].is_failed()
+                and states[1].is_failed()
+                and states[2].is_completed()
+            )
+
+
+def test_workflow_keeps_previous_record_and_cleans_up_on_close_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = WorkflowRecord(tmp_path, "workflow-20240501-123456-12345678")
+    record.path.parent.mkdir()
+    record.write({"status": "pending"})
+    original = workflow_state.NamedTemporaryFile
+
+    @contextmanager
+    def fail_on_close(*args, **kwargs):
+        with original(*args, **kwargs) as stream:
+            yield stream
+        raise OSError(errno.EIO, "temporary file close failed")
+
+    monkeypatch.setattr(workflow_state, "NamedTemporaryFile", fail_on_close)
+    with pytest.raises(OSError, match="close failed"):
+        record.write({"status": "completed"})
+    assert record.read() == {"status": "pending"}
+    assert not list(record.path.parent.glob(".workflow-*"))
+
+
+def test_workflow_rejects_non_ascii_run_id(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="워크플로우 ID"):
+        WorkflowRecord(tmp_path, "workflow-２０２４０５０１-123456-12345678")
+
+
+def test_workflow_screen_disables_resume_for_incomplete_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    workflow_dir, datasets, models = (
+        tmp_path / name for name in ("workflows", "datasets", "models")
+    )
+    request = WorkflowRequest(
+        str(drive),
+        str(datasets),
+        str(models),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        False,
+        1,
+    )
+    job = create_workflow(workflow_dir, request)
+    job.update(status="failed", attempt=1)
+    job.update_step("prepare:2024-05", status="failed", message="이전 단계 메시지")
+    original = job.read()
+    executions = []
+    monkeypatch.setattr(workflow_ui, "execute_workflow", executions.append)
+
+    def page() -> None:
+        workflow_ui.workflow_workspace(
+            workflow_dir, datasets, models, lambda: drive, Operator(), lambda: None
+        )
+
+    async def check_screen() -> None:
+        async with user_simulation(page) as user:
+            await user.open("/")
+            resume = user.find(kind=ui.button, content="이어 실행")
+            [button] = resume.elements
+            refresh = user.find(kind=ui.button, content="실행 기록 새로고침")
+            for key in ("attempt", "prefect_runs", "steps"):
+                await user.should_see("이전 단계 메시지")
+                await user.should_see("학습 2024-05")
+                assert button.enabled
+
+                job.write(
+                    {name: value for name, value in original.items() if name != key}
+                )
+                # 화면이 자동 갱신되기 전에 들어온 클릭도 최신 기록을 확인합니다.
+                resume.trigger("click")
+                await user.should_see("선택한 실행 기록을 읽을 수 없습니다.")
+                await user.should_not_see("이전 단계 메시지")
+                await user.should_not_see("학습 2024-05")
+                assert not button.enabled
+                assert not executions
+
+                job.write(original)
+                refresh.click()
+
+            await user.should_see("이전 단계 메시지")
+            assert button.enabled
+
+    asyncio.run(check_screen())

@@ -2,28 +2,40 @@
 
 모두타의 예측·재배치 지원 AI 서비스입니다
 
+팀원과 코딩 에이전트가 수집·정제·학습 작업을 이어갈 때는 [작업 가이드](AGENTS.md)를 참고하세요.
+
 ## 폴더 구조
 
 ```text
 ai-backend/
 ├─ src/ai_backend/
+│  ├─ config/datasets.toml # Drive 데이터 경로, 기간 기준, 선택 피처 정의
 │  ├─ preprocessing/    # 원본 데이터 정제 및 대여소별 10분 실적 집계
+│  │  └─ sdot.py         # S-DoT 유동인구를 대여소·요일·10분대별로 정리
 │  ├─ features/         # 평균 이용량 계산 및 학습 입력 생성
 │  │  ├─ dataset_catalog.py       # 수록 기간과 실제 한 행 조회
 │  │  ├─ monthly_inputs.py        # 월별 필수 입력과 선택 피처 탐색
 │  │  ├─ monthly_context.py       # 교통·행사 피처 집계
+│  │  ├─ monthly_quality.py       # 대여소·시각 키, 결측률, 정답 확보율 검사
 │  │  └─ build_monthly_dataset.py # 월별 피처·정답 파일 생성
 │  ├─ training/         # 정답 생성, 학습 및 평가
 │  │  ├─ build_targets.py         # 두 30분 구간의 대여·반납 정답 생성
 │  │  ├─ model_c_data.py         # 월별 피처·정답 결합과 범주 인코딩
 │  │  ├─ model_c_metrics.py      # 대여·반납량 및 실측 재고 검증
+│  │  ├─ model_catalog.py        # 로컬·공유 Drive 모델 실행 탐색
+│  │  ├─ run_history.py          # 로컬 MLflow 실행 기록과 Drive 공유
+│  │  ├─ evaluate_model_c.py     # 저장된 모델로 월별 데이터 재검증
 │  │  └─ train_model_c.py        # 모델 C 학습·검증과 파일 저장
 │  ├─ prediction/       # 최신 입력 조회, 모델 추론 및 결과 저장
 │  ├─ flows/            # Prefect 워크플로와 실행 주기
+│  │  ├─ training_pipeline.py # 정제·생성·품질·학습·검증·공유 실행
+│  │  └─ workflow_state.py    # 요청과 단계별 상태·재시도 기록
 │  ├─ ui/               # NiceGUI 학습 관리 화면
 │  │  ├─ dashboard.py   # 데이터·학습 탭, 작업 진행, 모델 비교
 │  │  ├─ model_c_results.py # 실시간 학습 진행과 저장된 검증 결과
-│  │  └─ data_workspace.py # Drive 목록, 예시 행, 월별 데이터셋 생성
+│  │  ├─ model_validation.py # 성능 검증 탭과 모델 상세
+│  │  ├─ data_workspace.py # Drive 목록, 예시 행, 월별 데이터셋 생성
+│  │  └─ workflow_workspace.py # Prefect 실행·기록 조회·이어 실행
 │  └─ api/              # FastAPI 예측 결과 조회
 ├─ scripts/             # 수동 실행 스크립트와 스모크 테스트
 ├─ tests/               # 자동화 테스트
@@ -34,9 +46,9 @@ ai-backend/
 정제부터 운영까지 아래 순서로 구현합니다.
 
 1. `preprocessing/`에서 대여·반납 실적, 정각 실측 재고, 교통 승하차 및 문화행사 자료를 정리합니다.
-2. `features/`에서 0건과 결측을 구분하고 예측 기준 시각 이전 기록으로 평균 대여·반납량을 계산합니다. 월별 학습셋 생성에서는 달력·공휴일, 날씨, 주변 교통·행사 정보를 선택해 대여소와 기준 시각에 연결합니다.
+2. `features/`에서 0건과 결측을 구분하고 예측 기준 시각 이전 기록으로 평균 대여·반납량을 계산합니다. 월별 학습셋 생성에서는 달력·공휴일, 날씨, 주변 교통·행사·유동인구 정보를 선택해 대여소와 기준 시각에 연결합니다.
 3. `training/`에서 모델 C의 0~30분과 30~60분 대여량·반납량 정답으로 LightGBM 회귀 모델 4개를 학습합니다. 현재 재고에 예상 반납량을 더하고 예상 대여량을 빼서 재고를 계산합니다. 정각에서 시작한 60분 예측은 다음 정각 실측 재고가 있는 경우 평가합니다.
-4. `prediction/`에서 최신 입력으로 예측하고 결과를 저장합니다. `flows/`에서 정제·학습 실행과 10분 예측 주기를 관리하고, `api/`에서 저장된 결과를 제공합니다.
+4. 운영 단계에서는 `prediction/`에 최신 입력의 추론을, `flows/`에 정제·학습 실행과 10분 예측 주기를, `api/`에 예측 결과 조회를 연결할 계획입니다.
 
 ### 학습 관리 화면
 
@@ -46,11 +58,36 @@ ai-backend/
 uv run --locked python -m ai_backend.ui.dashboard
 ```
 
-**데이터 목록·생성** 탭에서 공유 Drive의 `bike-ai` 폴더를 지정합니다. 시작 경로는 `--drive-root`나 `MODUTA_DRIVE_ROOT`로 지정할 수도 있습니다. 화면에서 연결한 경로는 같은 브라우저에 저장합니다. 시작 시와 **목록 새로고침**을 누를 때 등록된 경로 패턴을 다시 탐색합니다. 원본·정제·학습 파일의 수록 기간, 설명과 실제 한 행은 **보유 데이터**에서 확인할 수 있습니다.
+월별 학습셋 생성, 학습, 재검증, 정각 재고 및 교통 승하차 정제의 DuckDB 메모리 한도는 기본 `2GB`입니다. PC의 여유 메모리에 맞게 `.env`의 `MODUTA_DUCKDB_MEMORY_LIMIT`를 조정하고 `uv run --locked --env-file .env python -m ai_backend.ui.dashboard`로 실행합니다. 실행 중인 화면에 적용하려면 대시보드를 다시 시작합니다. 이 값은 DuckDB 버퍼의 한도이며 Python 프로세스 전체 메모리 사용량은 더 클 수 있습니다. [DuckDB 메모리 설정](https://duckdb.org/docs/current/configuration/pragmas#memory-limit)
 
-월을 고르면 그 월에 사용할 수 있는 입력과 입력별 파일명·생성되는 피처 컬럼·한국어 의미를 표시합니다. 대여소 기준판과 월별 10분 대여·반납 집계는 필수이며, 공휴일 원본과 정제된 날씨·강수형태·버스·지하철·행사는 선택할 수 있습니다. 대여이력 ZIP처럼 전처리가 필요한 원본은 보유 목록에서 조회할 수 있습니다. 새 데이터 유형은 파일 경로와 생성 때 적용할 처리 규칙을 등록합니다.
+**데이터 목록·생성** 탭에서 공유 Drive의 `bike-ai` 폴더를 지정합니다. 시작 경로는 `--drive-root`나 `MODUTA_DRIVE_ROOT`로 지정할 수도 있습니다. 화면에서 연결한 경로는 같은 브라우저에 저장합니다. 시작 시와 **목록 새로고침**을 누를 때 `raw/`와 `processed/`의 파일을 탐색합니다. **보유 데이터**에서 원본·정제 파일, 설정한 학습셋 폴더와 공유 Drive의 `training_sets/`를 확인합니다. 등록된 데이터는 설명과 수록 기간 기준을 표시하고, 새 경로는 **미등록**으로 표시합니다. 지원 형식의 파일은 실제 한 행을 미리 볼 수 있습니다.
 
-**월별 데이터셋 생성**을 누르면 입력 확인, 피처 생성, 정답 생성, 파일 저장 단계가 표시됩니다. 완료 시 행 수와 저장 경로를 확인할 수 있습니다. 결과는 `data/training_sets/features-<조합>/YYYY-MM/` 아래의 `features.parquet`, `targets.parquet`, `manifest.json`으로 저장합니다. 같은 월도 조합별로 보관하며, 같은 조합의 기존 결과는 보호합니다. 출력 루트를 바꾸려면 `--output-dir`를 지정합니다. CLI에서는 `uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "<경로>" --month 2024-05 --features weather subway events`로 실행합니다.
+상단 **지역** 선택은 Drive의 `regions/` 하위 폴더에서 옵션을 읽습니다. **서울**은 기존 경로의 서울 자료와 공통 입력을 사용합니다. 대전 등 다른 지역은 선택한 `regions/<지역>/`의 자료와 해당 지역에 공유된 학습셋을 표시합니다. 전국 API의 `page_*.json.gz`도 실제 행을 미리 볼 수 있습니다. 월별 학습셋 생성, 학습, 성능 검증과 워크플로우는 서울에서 실행합니다.
+
+월을 고르면 그 월에 사용할 수 있는 입력과 입력별 파일명·생성되는 피처 컬럼·한국어 의미를 표시합니다. 대여소 기준판과 월별 10분 대여·반납 집계는 필수이며, 공휴일 원본과 정제된 날씨·강수형태·버스·지하철·행사·S-DoT는 해당 월 자료가 준비되면 선택할 수 있습니다. 기본 데이터의 설명과 경로는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)에 관리합니다.
+
+#### 미등록 파일에서 사용자 피처 만들기
+
+1. 상단에서 지역을 고른 뒤 **보유 데이터**에서 미등록 자료를 선택하고 **사용자 피처 만들기**를 엽니다. UTF-8 CSV·CSV.GZ 또는 Parquet에서 같은 형식의 파일을 고릅니다.
+2. 대여소 번호, 기상 격자 또는 전체 대여소 공통 중 연결 기준을 고릅니다. 실제 공개·이용 가능 시각 열, 수치 열과 값의 최대 유지 시간을 지정하고 저장합니다.
+3. 월을 고르면 **사용 가능 입력**에서 피처 묶음을 선택할 수 있습니다. **워크플로우 → 추가 피처**에서도 선택할 수 있습니다.
+
+공유 Drive의 `regions/<지역>/config/custom_features/`에 묶음별 JSON을 저장합니다. **등록한 사용자 피처**에서 해당 지역의 묶음을 조회할 수 있습니다. 정의에는 Drive 기준 상대 경로를 기록합니다. 서울 학습셋에는 예측 시각까지 공개된 최신 값이 유지 시간 안에 있으면 붙이고, 값이 없으면 `NULL`입니다. 같은 키·시각의 행이 중복되면 학습셋 생성 중 오류를 표시합니다. 월별 manifest에는 사용한 피처 정의, 출력 열, 정의와 원본의 체크섬을 함께 기록합니다. 다른 PC에서는 같은 Drive를 연결하고 목록을 새로고침하면 됩니다.
+
+전국 API의 `page_*.json.gz`는 지역에 맞는 열과 결합 키를 갖춘 표로 정제한 뒤 등록합니다. CLI에서는 생성·워크플로우 명령의 `--features`에 JSON 파일명 확장자를 뺀 `custom_...` ID를 지정할 수 있습니다.
+
+#### 월별 학습셋 생성
+
+**월별 데이터셋 생성**을 누르면 입력 확인, 피처 생성, 정답 생성, 품질 검사, 파일 저장 단계가 표시됩니다. 중복 또는 유효하지 않은 대여소·10분 시각 키가 있거나 입력과 연결할 수 있는 유효한 정답이 하나도 없으면 생성을 중단합니다. 성공한 결과는 `data/training_sets/features-<조합>/YYYY-MM/` 아래에 네 파일로 저장합니다.
+
+| 파일 | 내용 |
+| --- | --- |
+| `features.parquet` | 대여소·10분 예측 시각별 피처 |
+| `targets.parquet` | 두 30분 구간의 실제 대여·반납 정답 |
+| `manifest.json` | 학습셋 ID, 피처 조합, 생성 코드의 Git 커밋과 변경 여부, 입력 파일 경로와 SHA-256 |
+| `quality.json` | 피처 또는 유효 정답이 없는 날짜, 피처별 결측률, 정답별 유효 행 수와 전체 피처 행 대비 확보율 |
+
+보유 목록에서 생성된 학습셋을 선택하면 품질과 입력 버전을 확인할 수 있습니다. 기존 학습셋도 열 수 있습니다. 같은 월도 조합별로 보관하며, 같은 조합의 기존 결과는 보호합니다. 출력 루트를 바꾸려면 `--output-dir`를 지정합니다. CLI에서는 `uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "<경로>" --month 2024-05 --features weather subway events`로 실행합니다.
 
 `--features` 없이 CLI를 실행하면 기존 기본 피처와 기존 월별 경로를 사용합니다. `--features`만 넣으면 필수 입력과 기본 달력 피처로 생성합니다.
 
@@ -62,15 +99,121 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 같은 실행에서 사용하는 모든 학습·검증 월의 `manifest.json`에 같은 `target_basis`가 있어야 합니다. 기준이 다르거나 확인할 수 없으면 해당 월을 표시하고 실행을 중단합니다. 결과 모델의 manifest에도 사용한 정답 기준을 저장합니다.
 
-실행마다 `data/models/model_c/run-*/`에 LightGBM 모델 4개, 피처 순서와 범주 인코딩의 `manifest.json`, 월별·전체 MAE의 `metrics.json`을 저장합니다. `--models-dir`로 저장 위치를 변경할 수 있습니다. **모델 비교**에서는 저장된 실행을 선택해 30분·60분 누적 대여·반납 MAE와 표본 수를 확인합니다. 연결한 데이터 폴더에 정각 재고가 있을 때는 시작·종료 재고가 모두 관측된 60분 예측을 평가합니다. 두 구간을 각각 학습한 모델의 MAE는 실행별 **구간별 모델 MAE**에서 확인할 수 있습니다.
+실행마다 `data/models/model_c/run-*/`에 LightGBM 모델 4개, 피처 순서와 범주 인코딩의 `manifest.json`, 월별·전체 MAE의 `metrics.json`을 저장합니다. `--models-dir`로 저장 위치를 변경할 수 있습니다.
+
+**성능 검증** 탭은 설정한 모델 폴더와 공유 Drive의 `bike-ai/models/<알고리즘>/run-*/`를 조회합니다. 모델을 선택하면 학습·검증 기간, 피처와 모델 파일을 확인할 수 있습니다. 설정한 학습셋 폴더나 Drive의 `bike-ai/training_sets/`에서 같은 피처 조합의 학습 기간 이후 월을 골라 **검증 실행**을 누릅니다. **모델 비교**에서 대여량·반납량 MAE와 **실측 재고**의 60분 기준 모델 비교를 확인할 수 있습니다. 기존 모델은 재검증을 실행해 기준 모델 지표를 생성할 수 있습니다.
+
+재검증은 선택한 모델의 식별자와 일치하는 로컬 사본을 불러옵니다. 검증 월의 정답 기준은 피처·정답 Parquet과 함께 복사한 `manifest.json`에서 읽습니다.
+
+공유할 모델은 네 정답별 모델 파일과 `manifest.json`을 함께 보관합니다. 기존 `.txt` LightGBM 실행을 읽을 수 있습니다. 외부에서 학습한 CatBoost `.cbm`과 XGBoost `.json`·`.ubj`도 같은 Model C 피처·정답 구조와 manifest를 갖추면 검증할 수 있습니다. CatBoost는 범주형 컬럼과 학습 시 사용한 `category_missing_token`이 필요하며, XGBoost는 범주형 컬럼과 `category_values`가 필요합니다. XGBoost 모델에 정수 범주의 자료형이 저장되어 있으면 재검증할 때 해당 자료형을 복원합니다. 저장된 `metrics.json`이 있으면 기존 지표도 표시합니다.
+
+#### 실행자와 MLflow 학습 이력
+
+`.env.example`의 `MODUTA_OPERATOR_ID`와 `MODUTA_OPERATOR_NAME` 항목을 각 PC의 `.env`에 채웁니다. 같은 팀원은 기기가 달라도 같은 ID를 사용합니다. `.env`를 불러오면 학습 버튼 옆에 실행자가 표시되고, 성능 검증 탭의 **실행자** 필터에서 해당 모델을 찾을 수 있습니다. 기존 모델이나 실행자 설정이 비어 있는 경우에는 **미기록**으로 표시합니다.
+
+```powershell
+uv run --locked --env-file .env python -m ai_backend.ui.dashboard
+```
+
+- **로컬 MLflow**는 `data/mlflow/tracking.db`와 같은 폴더 아래의 아티팩트 폴더를 사용합니다. 위치는 `MODUTA_MLFLOW_DIR`로 지정할 수 있습니다. 학습과 재검증마다 실행자, 시작·종료 시각, 모델 설정, 검증 지표를 저장합니다. 월별 입력의 피처·정답 Parquet 내용을 SHA-256으로 식별해 MLflow의 데이터셋 입력과 manifest에 남깁니다. 검증 월에는 전체 피처와 정답을 로컬 임시 폴더로 복사해 체크섬과 지표 계산에 같은 파일을 사용합니다. 복사 중 원본 변경이 감지되면 다시 실행해야 합니다. 임시 사본은 실행 종료 시 정리됩니다.
+- **모델 버전**은 모델 C 파일 4개를 묶는 모두타 `run_id`입니다. 로컬 `data/models/model_c/run-*/`의 기존 레이아웃에 `run.json`을 추가합니다. 공유 Drive가 연결돼 있으면 `bike-ai/models/lightgbm/run-*/`에 MLflow 내보내기 형식의 `run.json`과 `artifacts/`를 게시합니다.
+- **모델 목록**은 같은 실행의 Drive·로컬 사본을 한 번만 표시합니다. Drive 사본의 `metrics.json`을 읽을 수 없으면 같은 실행의 로컬 지표를 읽습니다. 실행 ID가 없는 외부 모델은 실행자, 생성 시각, 검증 월로도 실행을 구분합니다.
+- **재검증 이력**은 모델 파일, 인코딩 설정, 실행 정보에서 계산한 식별자에 연결합니다. 공유 Drive의 `bike-ai/models/evaluations/<모델 식별자>/eval-*/`를 조회합니다. 이전 형식의 이력은 모델 목록에서 대상이 하나로 확인될 때 표시합니다.
+
+다른 PC의 웹은 공유 Drive 파일에서 실행 이력을 조회합니다. 자신의 로컬 MLflow에도 복원하려면 공유 실행 폴더를 지정합니다. 가져올 때 새 MLflow ID가 발급되며, 모두타 실행 ID와 원래 실행 시각을 유지합니다. 완료 기록을 재사용할 때와 복사 직후에 Drive와 로컬 MLflow의 필수 산출물 SHA-256을 대조합니다. 로컬에 파일이 빠졌거나 내용이 다르면 같은 가져오기 실행 ID로 복구합니다.
+
+```powershell
+uv run --locked --env-file .env python -m ai_backend.training.run_history import "<공유 Drive 실행 폴더>"
+uv run --locked --env-file .env python -m ai_backend.training.run_history publish "<로컬 완료 실행 폴더>" --drive-root "<bike-ai 폴더>"
+```
+
+두 번째 명령은 Drive 게시에 실패했을 때 로컬의 완료 실행을 다시 공유하는 데 사용합니다. 기본 위치의 추적 데이터를 MLflow 웹 UI로 열려면 `uv run --locked mlflow ui --backend-store-uri sqlite:///data/mlflow/tracking.db`를 실행합니다.
+
+웹 학습 탭과 학습 CLI는 MLflow 추적에 실패하면 경고를 표시하고 모델과 검증 결과를 로컬에 저장합니다. Drive 자동 게시에는 MLflow 완료 기록이 필요합니다. Prefect 통합 워크플로우는 학습 단계의 추적 오류를 실패로 기록합니다.
 
 모델 비교의 실행 목록에는 저장된 정답 기준을 함께 표시합니다. 여러 실행을 고른 경우 기준이 다르거나 미기록인 실행이 있으면 평가 표본을 확인하라는 안내가 표시됩니다.
 
-CLI에서도 같은 기능을 실행할 수 있습니다. 예를 들어 기본 피처 조합의 2024년 1월로 학습하고 2월을 검증하려면 아래 명령을 실행합니다. 정각 재고 평가에는 `--inventory-dir`로 월별 재고 Parquet 폴더를 추가합니다.
+CLI에서도 같은 기능을 실행할 수 있습니다. 예를 들어 기본 피처 조합의 2024년 1월로 학습하고 2월을 검증하려면 아래 명령을 실행합니다. `--drive-root "$drive"`를 사용하면 정각 재고와 10분 대여·반납을 공유 Drive에서 읽고 완료된 결과를 공유합니다. 로컬 입력을 쓰려면 월별 Parquet이 있는 `--inventory-dir`과 `--rental-dir`를 지정합니다.
 
 ```powershell
 uv run --locked python -m ai_backend.training.train_model_c --profile features-base --train-months 2024-01 --validation-start 2024-02 --validation-end 2024-02
 ```
+
+### 학습 관리 업데이트 계획
+
+팀원은 각자 PC에서 NiceGUI를 실행하고 공유 Drive에서 같은 모델과 평가 결과를 조회합니다. 월별 학습셋 생성, LightGBM 학습, 저장 모델 재검증과 실행자 필터를 지원합니다. **워크플로우** 탭에서 이 과정을 한 번에 실행할 수 있습니다.
+
+| 적용 순서 | 화면과 기능 | 팀원이 확인할 내용 |
+| --- | --- | --- |
+| 1. 실행 기록 공유 · 구현 | 로컬 MLflow에 학습과 재검증을 기록하고 실행별로 Drive에 게시합니다. | 실행자 필터와 모델 버전으로 각 PC에서 만든 기록을 찾아볼 수 있습니다. |
+| 2. Drive 카탈로그와 학습셋 품질 · 구현 | 공유 Drive에서 데이터 파일을 찾고, 등록된 피처와 준비된 S-DoT 월을 학습셋 생성에 연결합니다. | 월별 학습셋 ID와 입력 체크섬, Git 커밋, 피처 결측률, 정답별 확보율을 확인합니다. 학습 실행에도 같은 학습셋 ID를 기록합니다. |
+| 3. 기준 모델 비교 · 구현 | 성능 검증 탭에서 현재 재고 유지, 평소 이용량, 모델 C를 비교합니다. | 동일한 대여소·정각에서 MAE, RMSE, 개선율과 표본 수를 확인합니다. |
+| 4. 워크플로우 · 구현 | Prefect로 정제 → 월별 학습셋 생성·품질 확인 → 선택한 월로 학습 → 저장 결과 검증·공유를 실행합니다. | 단계별 상태·소요 시간·오류를 확인하고 실패 원인을 해결한 뒤 **이어 실행**으로 완료된 산출물을 재사용합니다. |
+
+실행자와 모두타 모델 버전은 MLflow의 `moduta.operator_id`와 `moduta.run_id` 태그에 기록합니다. `run.json`과 `artifacts/` 구성은 [MLflow 실행 내보내기 형식](https://github.com/mlflow/mlflow-export-import/blob/master/README_export_format.md)을 따릅니다.
+
+#### Prefect 워크플로우 실행
+
+1. **데이터 목록·생성** 탭에서 Drive를 연결하고 **워크플로우** 탭을 엽니다.
+2. 학습 월은 `2024-01, 2024-02`처럼 입력합니다. 이어서 검증 시작·종료 월과 추가 피처를 선택하고 **워크플로우 실행**을 누릅니다.
+3. **실행 기록**에서 월별 정제·학습셋 생성·품질 확인과 학습·검증의 상태, 소요 시간, 오류 및 Prefect 실행 ID를 봅니다.
+
+**누락된 10분 집계와 선택한 S-DoT 정제**는 해당 월 결과가 비어 있을 때 Drive 원본으로 생성합니다. 대여·반납은 연도 폴더의 월별 CSV 또는 ZIP으로 처리하며, 직전 달 원본이 있으면 다음 달로 넘어간 반납을 포함합니다. S-DoT는 위치 기준판과 주간 관측을 사용합니다. 대여소 기준판, 선택한 날씨·교통·행사 등은 기존 경로에서 읽습니다. 실측 재고는 준비된 파일을 사용하며 관측이 있는 경우 기준 모델 지표를 계산합니다.
+
+워크플로우 요청과 실행 기록은 각 PC의 `data/workflows/`에 저장합니다. 화면을 다시 열고 실패한 기록을 선택해 **이어 실행**을 누를 수 있습니다. 입력 체크섬과 품질 기록이 일치하는 학습셋, 같은 요청에서 완성된 모델은 재사용합니다. 학습 단계는 월별 학습셋을 한 번의 실행으로 학습하고 검증 점수를 계산합니다. 마지막 단계는 저장된 모델 4개, 검증 지표와 MLflow 완료 기록을 확인해 Drive에 게시합니다. 게시에서 실패했다면 완료된 모델로 이어서 게시합니다. 정제·월별 생성·품질 확인·게시에서 일시적인 파일 I/O 오류는 Prefect가 한 번 다시 시도합니다.
+
+Prefect API가 설정돼 있으면 해당 서버에 실행을 기록합니다. API URL이 비어 있거나 설정된 로컬 포트에 서버가 꺼져 있으면 작업용 로컬 Prefect 서버를 자동으로 기동합니다. 고정 주소에서 Prefect 화면을 사용하려면 별도 터미널에서 `uv run --locked prefect server start`로 실행할 수 있습니다. [로컬 Prefect 서버 안내](https://docs.prefect.io/v3/how-to-guides/self-hosted/server-cli)
+
+```powershell
+uv run --locked python -m ai_backend.flows.training_pipeline --drive-root "$drive" --train-months 2024-01 2024-02 --validation-start 2024-03 --validation-end 2024-03
+uv run --locked python -m ai_backend.flows.training_pipeline --resume "<워크플로우 ID>"
+```
+
+CLI에서 누락 정제를 실행하려면 `--prepare-missing`을 추가합니다. 웹과 CLI 모두 `--workflow-dir`로 실행 기록 폴더를 지정할 수 있습니다.
+
+#### 평가 및 발표 기준
+
+현재 0~30분·30~60분·0~60분 대여·반납량과 60분 실측 재고를 월별·전체로 평가합니다. 아래 기준 모델 비교는 `metrics.json`의 `inventory_comparison`과 로컬 MLflow에 기록합니다. [검증 코드](src/ai_backend/training/model_c_metrics.py)
+
+| 평가 항목 | 비교 방법 |
+| --- | --- |
+| 대표 지표 | **60분 재고 MAE(대), 두 기준 대비 MAE 개선율, 공통 표본 수, 실측 확보율**을 표시합니다. 실측 확보율은 평가 월의 피처에 있는 대여소·정각 중 시작과 60분 뒤의 실측을 모두 확보한 비율입니다. 개선율은 `100 × (기준 MAE − 모델 MAE) / 기준 MAE`이며 기준 MAE가 0이면 산출 불가입니다. |
+| 두 기준 모델 | ① 현재 재고 유지 ② 현재 재고에 평소 순반납량을 더합니다. 평소 순반납량은 검증 월 시작 전 56일에서 같은 대여소·요일·정각의 1시간 **반납량 − 대여량** 평균입니다. 10분 기록 여섯 칸이 있는 시간과, 해당 월의 집계 파일과 한 시간 전체의 운영·수집 근거가 있어 빈 칸을 0건으로 채울 수 있는 시간을 사용합니다. 세 방법은 양쪽 실측과 과거 평균을 확보한 동일 표본에서 비교하고 재고 하한은 0대입니다. |
+| 상세 분석 | 60분 재고 RMSE와 평균 편향(예측 − 실측), 새벽(00~06시), 출근 시간대(07~10시), 퇴근 시간대(17~20시), 그 밖의 시간대별 MAE와 표본 수를 확인합니다. 시간대는 시작 시각을 포함하고 종료 시각을 제외합니다. |
+
+웹은 Drive의 `processed/bike/seoul/inventory/`에서 실측을, `processed/bike/seoul/rental_10min/`에서 평소 이용량을 읽습니다. 과거 평균이 결측인 행도 양쪽 실측이 있으면 전체 실측 재고 지표에 포함합니다. 세 방법의 비교에는 평소 이용량이 확보된 공통 표본을 사용합니다.
+
+`--drive-root`를 지정한 상태에서 공용 `processed/bike/seoul/rental_10min/`과 같은 상위 폴더에 있는 별도 추출본을 `--rental-dir`로 선택하면, 공용 `processed/bike/seoul/features/`의 운영·수집 근거는 제외합니다. 이 경우 빈 구간은 0건으로 채우지 않으며, 10분 집계 기록 여섯 칸이 모두 있는 시간만 과거 평균에 사용합니다. 이에 따라 기준 모델의 비교 표본 수와 지표가 달라질 수 있습니다.
+
+추출본에 해당하는 운영·수집 근거를 적용하려면 아래처럼 별도 상위 폴더의 `features/`에 두 파일을 함께 두고 `--rental-dir "data/evaluation-extract/rental_10min"`을 지정합니다.
+
+```text
+data/evaluation-extract/
+├── rental_10min/
+│   └── YYYY-MM.parquet
+└── features/
+    ├── station_operation_intervals.parquet
+    └── rental_collection_intervals.parquet
+```
+
+워크플로우 재개 시에는 월별 학습셋 생성에 사용한 정답 근거 파일의 체크섬도 비교합니다.
+
+실측 재고 차트에서 **전체 실측 표본**과 **기준 비교 공통 표본**을 전환할 수 있습니다. 실측 재고 파일이 없는 경우에도 검증 피처에서 후보를 집계하므로 후보가 있으면 확보율은 0%로 표시됩니다.
+
+과거 데이터는 시간순으로 나눠 모델 선택용 검증 기간과 최종 테스트 기간을 분리합니다. 실시간 평가에서는 예측을 먼저 저장하고 나중에 실측을 연결합니다. 정각 관측으로 확인할 수 있는 것은 해당 시점의 재고입니다. 30분 재고와 두 정각 사이에 발생한 고갈·포화는 더 촘촘한 실측이 있는 기간에서 평가합니다. 5단계 기준을 정한 뒤에는 Macro-F1과 매우 부족·매우 포화 각각의 정밀도·재현율을 기록합니다. 마일리지 지급 효과는 운영 중 제안·참여·재고 변화와 비교 대상을 확보한 뒤 평가합니다.
+
+### 전국 자전거 원본의 지역별 이동
+
+공유 Drive의 `bike-ai` 경로를 `$drive`에 지정합니다. 첫 명령은 이동할 파일 수와 경로, 수집 목록 변경 행 수를 보여줍니다. 두 번째 명령은 대전 원본을 `regions/daejeon/raw/bike/` 아래로 옮기고 `metadata/collection_manifest.csv`를 갱신합니다.
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.migrate_regions --drive-root "$drive" --region daejeon
+uv run --locked python -m ai_backend.preprocessing.migrate_regions --drive-root "$drive" --region daejeon --apply
+```
+
+전국 API에 저장된 지역을 한꺼번에 처리하려면 `--region daejeon`을 `--all`로 바꿉니다. 이 범위에는 `raw/bike/nationwide/`의 지자체별 일별 이용량과 대여소 스냅샷이 들어갑니다. 이동이 중단되면 같은 `--apply` 명령으로 이어갑니다. 이동 기록과 수집 목록의 백업은 Drive의 `metadata/`에 저장됩니다.
+
+이동 전에 등록한 서울 사용자 피처는 기존 ID로 계속 사용합니다. 기존 위치에 파일이 없으면 새 지역 경로를 읽습니다. 이미 만든 학습셋도 이동한 입력의 체크섬이 기존 기록과 일치하면 워크플로우에서 재사용할 수 있습니다.
 
 ### 데이터 정제 스크립트
 
@@ -80,11 +223,37 @@ uv run --locked python -m ai_backend.training.train_model_c --profile features-b
 | --- | --- | --- |
 | `rental_10min` | `raw/bike/seoul/rental_history/`의 ZIP·CSV에서 대여와 반납을 발생 대여소·시각별로 집계합니다. `--january`로 전년 12월 대여분의 1월 반납을 반영할 수 있습니다. | `processed/bike/seoul/rental_10min/YYYY-MM.parquet` |
 | `inventory_hourly` | `raw/bike/seoul/inventory_hourly/`의 ZIP·CSV에서 정각 실측 재고를 읽습니다. | `processed/bike/seoul/inventory/YYYY-MM.parquet` |
+| `inventory_recent` | `raw/bike/seoul/inventory_recent/`의 날짜·정각별 서울시 API 응답(`.json.gz`)을 합칩니다. | `processed/bike/seoul/inventory_recent/station_inventory_recent.parquet` |
 | `station_transit_map` | 대여소 좌표와 `raw/transit/seoul/`의 버스 정류장·지하철역 위치 기준판을 반경으로 연결합니다. | `processed/bike/seoul/features/station_transit_map/YYYY.parquet` |
 | `transit_ridership_hourly` | `raw/transit/seoul/`에서 정류장·역별 시간 승하차를 정리합니다. 거리 매핑을 지정하면 대여소 주변 승하차도 합산합니다. | `processed/bike/seoul/features/transit_hourly/YYYY.parquet`, `station_transit_hourly/YYYY.parquet` |
 | `station_event_map` | `raw/event/seoul/history/`의 문화행사 CSV와 대여소 좌표에서 행사 일정과 거리 매핑을 만듭니다. | `processed/bike/seoul/features/station_events/YYYY/`의 `event_schedule.parquet`, `station_event_venues.parquet` |
+| `sdot` | `raw/population/seoul/sdot/`의 주간 관측 CSV, 센서 위치 XLSX와 대여소 위치 기준판을 연결합니다. | `processed/population/seoul/sdot/station_foot_traffic/YYYY-MM/`의 `features.parquet`, `manifest.json` |
 
 교통 승하차 집계 반경은 매핑을 만들 때 지정한 후보 반경 이내여야 합니다. 후보 반경을 기록하지 않은 기존 매핑에서 집계 반경이 확인 가능한 최대 링크 거리를 넘으면 해당 연도 매핑을 다시 생성합니다. 정류장·역 실적과 대여소 주변 집계를 함께 게시하다 중단되면 같은 `--station-map`을 지정해 재실행합니다. 두 파일의 게시가 끝날 때까지 학습셋 생성은 해당 연도의 주변 집계를 사용 가능한 입력으로 표시하지 않습니다.
+
+#### S-DoT 유동인구 피처
+
+대상 월 시작 전에 공개된 센서 위치 기준판을 사용합니다. 그 공개일 다음 날 이후이면서 대상 월 시작 전 최대 56일의 관측 중, 등록 시각이 월 시작 전인 기록을 사용합니다. 주간 CSV의 공개일은 파일 기간 종료 후 8일로 추정합니다. 실제 파일별 공개일 확인 이력이 확보되면 이 기준을 재검토합니다. [서울시 S-DoT 유동인구 자료](https://data.seoul.go.kr/dataList/OA-15964/S/1/datasetView.do)
+
+대여소 좌표 기준으로 기본 500m 안의 가장 가까운 센서를 고릅니다. 같은 요일·10분대의 평균 방문자 수와 집계에 사용한 관측 수를 저장합니다. 실제로 관측된 0은 보존하며 센서 연결 또는 관측 근거가 없으면 학습 피처는 `NULL`입니다.
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.sdot --drive-root "$drive" --month 2025-12
+uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2025-12 --features population_sdot
+```
+
+첫 명령은 공유 Drive의 정제 경로에 월별 결과를 게시합니다. 로컬에 먼저 저장하려면 `--output-dir data/sdot`를 추가합니다. 별도 위치 기준판이 있으면 공개일을 확인한 뒤 `--locations-file`과 `--locations-published`를 지정합니다. 월 시작 전에 공개된 기준판이 확보된 월부터 처리할 수 있습니다.
+
+워크플로우는 S-DoT 산출물과 공유 Drive에 있는 원본의 체크섬을 확인합니다. 정제 옵션을 켜면 파일이 누락됐거나 Drive 원본이 달라진 월을 다시 만듭니다. 기존 산출물에 체크섬 기록이나 Drive 내 기준판의 공개일이 빠진 경우에도 다시 정제합니다.
+
+공유 Drive 밖의 `--locations-file`은 파일 체크섬 기록과 자동 변경 감지 대상에서 제외합니다. 외부 파일의 내용이 바뀌어도 기존 S-DoT 결과가 재사용될 수 있습니다. 외부 기준판을 바꿨거나 해당 월의 결과를 복구해야 하면 실제 파일 경로와 공개일로 `--locations-file`, `--locations-published`, `--refresh`를 지정해 직접 다시 정제합니다.
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.sdot --drive-root "$drive" --month 2025-12 `
+  --locations-file "C:\data\sdot\locations.xlsx" --locations-published 2025-10-01 --refresh
+```
+
+월별 학습셋 생성은 갱신이 진행 중이거나 피처 파일의 체크섬이 정제 기록과 다르면 중단됩니다. S-DoT가 바뀐 경우 기존 학습셋의 버전은 보존되며, 새 입력으로 학습하려면 새 학습셋 출력 경로를 사용합니다.
 
 #### 연말 반납 보정
 
@@ -111,6 +280,16 @@ uv run python -m ai_backend.preprocessing.inventory_hourly "$drive/raw/bike/seou
 ```
 
 출력은 `station_no`, `observed_at_kst`, `stock_count`를 담습니다. 같은 대여소·시각의 값이 같으면 한 행으로 합치고, 값이 충돌하는 키는 로그에 표시하고 제외합니다. 관측된 0대는 그대로 보존합니다. 기존 월 파일을 교체할 때는 `--overwrite`를 사용합니다.
+
+#### 최근 7일 재고 API 응답 정제
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.inventory_recent `
+  "$drive/raw/bike/seoul/inventory_recent" `
+  --output-dir "$drive/processed/bike/seoul/inventory_recent"
+```
+
+정각별 API 응답 페이지를 직접 읽어 `station_no`, `observed_at_kst`, `stock_count`를 하나의 Parquet으로 저장합니다. 대여소 번호는 API 응답의 대여소명 앞에서 가져옵니다. 동일한 관측의 중복은 한 행으로 합치고, 값이 충돌하면 저장을 중단합니다. 입력을 갱신해 기존 결과를 교체하려면 `--overwrite`를 사용합니다. `observed_at_kst`는 재고 관측 시각입니다. 과거 학습 피처로 사용할 때는 예측 시각에 해당 재고를 확인할 수 있었는지 확인합니다.
 
 ### 10분 이용량과 학습 정답
 

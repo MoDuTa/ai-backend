@@ -1,0 +1,265 @@
+"""Launch, inspect and resume the local Prefect training workflow."""
+
+import re
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+from nicegui import run, ui
+
+from ai_backend.features.custom_features import custom_labels
+from ai_backend.features.dataset_catalog import profile_label
+from ai_backend.features.registry import FEATURE_LABELS
+from ai_backend.flows.training_pipeline import execute_workflow
+from ai_backend.flows.workflow_state import (
+    LABELS,
+    WorkflowRecord,
+    WorkflowRequest,
+    create_workflow,
+    list_workflows,
+)
+from ai_backend.training.run_history import (
+    Operator,
+    local_tracking_dir,
+    redact_user_home,
+)
+from ai_backend.training.train_model_c import DEFAULT_ROUNDS
+
+STATES = {
+    "pending": "대기",
+    "running": "실행 중",
+    "completed": "완료",
+    "reused": "재사용",
+    "failed": "실패",
+}
+
+
+def stage_title(key: str) -> str:
+    stage, _, month = key.partition(":")
+    return f"{LABELS[stage]} · {month}" if month else LABELS[stage]
+
+
+def workflow_workspace(
+    workflow_dir: Path,
+    output_dir: Path,
+    models_dir: Path,
+    get_drive: Callable[[], Path | None],
+    operator: Operator,
+    on_completed: Callable[[], None],
+) -> Callable[[], Awaitable[None]]:
+    busy = False
+    last_record = None
+    labels = {}
+    with ui.element("main").classes("catalog-layout"):
+        with ui.element("section").classes("dashboard-card"):
+            ui.html("<h2>워크플로우 실행</h2>").classes("catalog-title")
+            ui.label(f"실행자 · {operator.label}").classes("subtle")
+            training = ui.input("학습 월", placeholder="2024-01, 2024-02").props(
+                "outlined dense"
+            )
+            with ui.row().classes("w-full gap-2"):
+                start = (
+                    ui.input("검증 시작 월", placeholder="2024-03")
+                    .props("outlined dense")
+                    .classes("flex-1")
+                )
+                end = (
+                    ui.input("검증 종료 월", placeholder="2024-04")
+                    .props("outlined dense")
+                    .classes("flex-1")
+                )
+            rounds = ui.number(
+                "학습 반복 횟수", value=DEFAULT_ROUNDS, min=1, step=1, precision=0
+            ).props("outlined dense")
+            with ui.expansion("추가 피처", icon="tune").classes("w-full"):
+                choices = {
+                    key: ui.checkbox(label) for key, label in FEATURE_LABELS.items()
+                }
+                custom = (
+                    ui.select({}, value=[], label="등록한 사용자 피처", multiple=True)
+                    .props("outlined dense use-chips")
+                    .classes("w-full")
+                )
+                custom.set_visibility(False)
+            prepare = ui.checkbox("누락된 10분 집계와 선택한 S-DoT 정제", value=True)
+            with ui.row().classes("w-full items-center gap-2"):
+                start_button = ui.button("워크플로우 실행", icon="play_arrow").props(
+                    "unelevated no-caps"
+                )
+                ui.button(
+                    "실행 기록 새로고침", icon="refresh", on_click=lambda: reload()
+                ).props("flat no-caps")
+            feedback = (
+                ui.label()
+                .classes("subtle break-all")
+                .props('role="status" aria-live="polite"')
+            )
+        with ui.element("section").classes("dashboard-card"):
+            ui.html("<h2>실행 기록</h2>").classes("catalog-title")
+            jobs = (
+                ui.select({}, label="워크플로우")
+                .props("outlined dense")
+                .classes("w-full")
+            )
+            with ui.row().classes("w-full items-center justify-between gap-2"):
+                state = ui.label().classes("font-semibold break-all")
+                resume = (
+                    ui.button("이어 실행", icon="replay")
+                    .props("outline no-caps")
+                    .disable()
+                )
+            overview = ui.label().classes("subtle break-all")
+            stages = ui.column().classes("w-full gap-0")
+
+    def reload(selected: str | None = None) -> None:
+        options = list_workflows(workflow_dir)
+        value = selected or jobs.value
+        jobs.set_options(
+            options, value=value if value in options else next(iter(options), None)
+        )
+        draw()
+
+    def clear_record(message: str) -> None:
+        nonlocal last_record
+        state.set_text(message)
+        overview.set_text("")
+        stages.clear()
+        resume.disable()
+        last_record = None
+
+    def show_record(record: dict, status_label: str, request: WorkflowRequest) -> None:
+        attempt = record["attempt"]
+        prefect_runs = record["prefect_runs"]
+        steps = record["steps"]
+        if (
+            type(attempt) is not int
+            or attempt < 0
+            or not isinstance(prefect_runs, list)
+            or not isinstance(steps, dict)
+        ):
+            raise ValueError("실행 기록 형식을 확인하세요.")
+        state.set_text(f"{status_label} · 실행 {attempt}회")
+        details = (
+            f"{profile_label(request.profile, labels)} · 학습 {', '.join(request.training)} · "
+            f"검증 {request.start} ~ {request.end}"
+        )
+        if prefect_runs:
+            details += f" · Prefect {prefect_runs[-1]}"
+        overview.set_text(details)
+        stages.clear()
+        with stages:
+            for key, step in steps.items():
+                with ui.column().classes("w-full gap-0 border-b border-slate-200 py-2"):
+                    with ui.row().classes("w-full items-center justify-between gap-2"):
+                        ui.label(stage_title(key)).classes("font-semibold")
+                        label = STATES[step["status"]]
+                        if step.get("seconds") is not None:
+                            label += f" · {step['seconds']:.2f}초"
+                        if step.get("task_attempt", 1) > 1:
+                            label += f" · 시도 {step['task_attempt']}"
+                        ui.label(label).classes("subtle")
+                    if message := step.get("message"):
+                        if step["status"] == "failed":
+                            message = redact_user_home(message)
+                        ui.label(message).classes("text-sm break-all")
+            if error := record.get("error"):
+                ui.label(redact_user_home(error)).classes(
+                    "text-negative text-sm break-all pt-2"
+                )
+
+    def draw() -> WorkflowRecord | None:
+        nonlocal last_record
+        if jobs.value is None:
+            clear_record("저장된 실행이 없습니다.")
+            return None
+        try:
+            job = WorkflowRecord(workflow_dir, jobs.value)
+            record = job.read()
+            status = record["status"]
+            status_label = STATES[status]
+            request = WorkflowRequest(**record["request"])
+            if record != last_record:
+                show_record(record, status_label, request)
+                last_record = record
+        except (OSError, ValueError, KeyError, TypeError):
+            clear_record("선택한 실행 기록을 읽을 수 없습니다.")
+            return None
+        resumable = (
+            job if not busy and status in {"pending", "failed", "running"} else None
+        )
+        resume.set_enabled(resumable is not None)
+        return resumable
+
+    async def execute(job: WorkflowRecord) -> None:
+        nonlocal busy
+        busy = True
+        start_button.disable()
+        reload(job.id)
+        feedback.set_text("Prefect 실행을 준비하는 중")
+        try:
+            output = await run.io_bound(execute_workflow, job)
+            if output is not None:
+                feedback.set_text(f"워크플로우 완료 · {output}")
+                on_completed()
+        except (OSError, ValueError, RuntimeError) as exc:
+            feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
+        finally:
+            busy = False
+            start_button.enable()
+            draw()
+
+    async def start_workflow() -> None:
+        if busy:
+            return
+        drive = get_drive()
+        if drive is None:
+            feedback.set_text("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
+            return
+        try:
+            request = WorkflowRequest(
+                str(drive.resolve()),
+                str(output_dir),
+                str(models_dir),
+                str(local_tracking_dir().resolve()),
+                tuple(re.split(r"[\s,]+", training.value.strip()))
+                if training.value.strip()
+                else (),
+                start.value.strip(),
+                end.value.strip(),
+                (
+                    *[key for key, box in choices.items() if box.value],
+                    *(custom.value or []),
+                ),
+                prepare.value,
+                int(rounds.value or 0),
+                operator.id,
+                operator.name,
+            )
+            job = create_workflow(workflow_dir, request)
+        except (OSError, ValueError) as exc:
+            feedback.set_text(str(exc))
+            return
+        await execute(job)
+
+    async def resume_workflow() -> None:
+        if (job := draw()) is not None:
+            await execute(job)
+
+    async def refresh_features() -> None:
+        nonlocal labels, last_record
+        current = await run.io_bound(custom_labels, get_drive())
+        if current == labels:
+            return
+        labels = current
+        custom.set_options(
+            labels, value=[key for key in custom.value or [] if key in labels]
+        )
+        custom.set_visibility(bool(labels))
+        last_record = None
+        draw()
+
+    start_button.on_click(start_workflow)
+    resume.on_click(resume_workflow)
+    jobs.on_value_change(draw)
+    ui.timer(1, draw)
+    reload()
+    return refresh_features

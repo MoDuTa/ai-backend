@@ -1,5 +1,7 @@
 """Score held-out flow labels and, where observed, actual station inventory."""
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -8,9 +10,33 @@ import lightgbm as lgb
 import numpy as np
 import pyarrow as pa
 
+from ai_backend.features.registry import (
+    INVENTORY_COUNTS,
+    RENTAL_COUNTS,
+    TARGET_EVIDENCE_FILES,
+)
+from ai_backend.training.inventory_benchmarks import (
+    HISTORY_DAYS,
+    InventoryScores,
+    compare_methods,
+    load_history,
+)
 from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, month_end
 
 METRICS = (*TARGETS, "rental_0_60", "return_0_60", "inventory_60")
+INVENTORY_TIMES = """
+    x.prediction_at_kst >= ?::DATE AND x.prediction_at_kst < ?::DATE
+    AND x.prediction_at_kst <= ?::DATE - INTERVAL '60 minutes'
+    AND date_trunc('hour', x.prediction_at_kst)=x.prediction_at_kst
+"""
+
+
+@dataclass(frozen=True)
+class ScoringFeatures:
+    fields: str
+    joins: str
+    count: int
+    predict: Callable[[pa.RecordBatch], dict[str, np.ndarray]]
 
 
 def feature_batch(batch: pa.RecordBatch, feature_count: int) -> np.ndarray:
@@ -36,33 +62,47 @@ def add_errors(
     scores[key] = total + error, rows + count
 
 
-def predict(
-    models: dict[str, lgb.Booster], matrix: np.ndarray, threads: int
+def lightgbm_scoring(
+    fields: str, joins: str, count: int, models: dict[str, lgb.Booster], threads: int
+) -> ScoringFeatures:
+    def predict(batch: pa.RecordBatch) -> dict[str, np.ndarray]:
+        matrix = feature_batch(batch, count)
+        return {
+            key: model.predict(matrix, num_threads=threads)
+            for key, model in models.items()
+        }
+
+    return ScoringFeatures(fields, joins, count, predict)
+
+
+def nonnegative_estimates(
+    features: ScoringFeatures,
+    batch: pa.RecordBatch,
 ) -> dict[str, np.ndarray]:
-    return {
-        key: np.maximum(model.predict(matrix, num_threads=threads), 0)
-        for key, model in models.items()
-    }
+    estimates = {}
+    for key, prediction in features.predict(batch).items():
+        values = np.asarray(prediction, dtype=np.float64).reshape(-1)
+        if len(values) != batch.num_rows or not np.isfinite(values).all():
+            raise ValueError(f"모델이 유효한 예측값을 반환하지 않았습니다. {key}")
+        estimates[key] = np.maximum(values, 0)
+    return estimates
 
 
 def score_flows(
     db: duckdb.DuckDBPyConnection,
     source: str,
-    fields: str,
-    joins: str,
-    feature_count: int,
-    models: dict[str, lgb.Booster],
-    threads: int,
+    features: ScoringFeatures,
 ) -> dict[str, tuple[float, int]]:
     scores = {}
     labels = ", ".join(f"x.target_{target}" for target in TARGETS)
     batches = db.sql(
-        f"SELECT {fields}, {labels} FROM read_parquet(?) x {joins}", params=[source]
+        f"SELECT {features.fields}, {labels} FROM read_parquet(?) x {features.joins}",
+        params=[source],
     )
     for batch in batches.to_arrow_reader(BATCH_ROWS):
-        estimates = predict(models, feature_batch(batch, feature_count), threads)
+        estimates = nonnegative_estimates(features, batch)
         actuals = {
-            key: batch.column(feature_count + index).to_numpy(zero_copy_only=False)
+            key: batch.column(features.count + index).to_numpy(zero_copy_only=False)
             for index, key in enumerate(TARGETS)
         }
         for key in TARGETS:
@@ -84,15 +124,29 @@ def score_inventory(
     feature_source: Path,
     month: str,
     cutoff: date,
-    fields: str,
-    joins: str,
-    feature_count: int,
-    models: dict[str, lgb.Booster],
-    threads: int,
-) -> tuple[float, int]:
-    if inventory_dir is None or not (inventory_dir / f"{month}.parquet").is_file():
-        return 0.0, 0
+    features: ScoringFeatures,
+    scores: InventoryScores,
+    *,
+    use_history: bool,
+) -> None:
     following = month_end(month)
+    first = date.fromisoformat(f"{month}-01")
+    times = [first, following, cutoff]
+    [(counts, largest)] = db.execute(
+        f"""
+        SELECT coalesce(sum(rows), 0), max(rows) FROM (
+            SELECT count(*) AS rows
+            FROM read_parquet(?) x WHERE {INVENTORY_TIMES}
+            GROUP BY x.station_no, x.prediction_at_kst
+        )
+        """,
+        [str(feature_source), *times],
+    ).fetchall()
+    if largest and largest > 1:
+        raise ValueError(f"{month} 재고 평가에 중복 대여소·정각 키가 있습니다.")
+    scores.candidates = counts
+    if inventory_dir is None or not (inventory_dir / f"{month}.parquet").is_file():
+        return
     files = [
         str(path)
         for key in (month, following.isoformat()[:7])
@@ -100,6 +154,15 @@ def score_inventory(
     ]
     # 실제 정각 재고를 두 시점에서 모두 관측한 행을 평가합니다.
     # 대여·반납 정답의 유무는 재고 평가 표본을 결정하지 않습니다.
+    history_join = (
+        """
+        LEFT JOIN inventory_history h ON h.station_no=x.station_no
+            AND h.weekday=isodow(x.prediction_at_kst) AND h.hour=hour(x.prediction_at_kst)
+        """
+        if use_history
+        else ""
+    )
+    history_projection = "h.net_returns" if use_history else "NULL::DOUBLE"
     batches = db.sql(
         f"""
         WITH stock AS (
@@ -109,32 +172,29 @@ def score_inventory(
               AND stock_count >= 0
             GROUP BY station_no, observed_at_kst HAVING count(DISTINCT stock_count) = 1
         )
-        SELECT {fields}, s0.stock_count, s1.stock_count
+        SELECT {features.fields}, s0.stock_count, s1.stock_count,
+               {history_projection}, hour(x.prediction_at_kst)
         FROM read_parquet(?) x
         JOIN stock s0 ON s0.station_no=x.station_no
             AND s0.observed_at_kst=x.prediction_at_kst
         JOIN stock s1 ON s1.station_no=x.station_no
             AND s1.observed_at_kst=x.prediction_at_kst + INTERVAL '1 hour'
-        {joins}
-        WHERE x.prediction_at_kst >= ?::DATE AND x.prediction_at_kst < ?::DATE
-          AND x.prediction_at_kst <= ?::DATE - INTERVAL '60 minutes'
-          AND date_trunc('hour', x.prediction_at_kst)=x.prediction_at_kst
+        {features.joins}
+        {history_join}
+        WHERE {INVENTORY_TIMES}
         """,
         params=[
             files,
-            f"{month}-01",
+            first,
             following,
             str(feature_source),
-            f"{month}-01",
-            following,
-            cutoff,
+            *times,
         ],
     )
-    scores = {}
     for batch in batches.to_arrow_reader(BATCH_ROWS):
-        estimates = predict(models, feature_batch(batch, feature_count), threads)
-        current = batch.column(feature_count).to_numpy(zero_copy_only=False)
-        actual = batch.column(feature_count + 1).to_numpy(zero_copy_only=False)
+        estimates = nonnegative_estimates(features, batch)
+        current = batch.column(features.count).to_numpy(zero_copy_only=False)
+        actual = batch.column(features.count + 1).to_numpy(zero_copy_only=False)
         expected = np.maximum(
             current
             + estimates["return_0_30"]
@@ -143,8 +203,103 @@ def score_inventory(
             - estimates["rental_30_60"],
             0,
         )
-        add_errors(scores, "inventory_60", actual, expected)
-    return scores.get("inventory_60", (0.0, 0))
+        changes = batch.column(features.count + 2).to_numpy(zero_copy_only=False)
+        hours = batch.column(features.count + 3).to_numpy(zero_copy_only=False)
+        scores.add(current, actual, expected, changes, hours)
+
+
+def evaluate_months(
+    db: duckdb.DuckDBPyConnection,
+    inventory_features: dict[str, Path],
+    staged: dict[str, Path],
+    months: tuple[str, ...],
+    features: ScoringFeatures,
+    inventory_dir: Path | None,
+    progress: Callable[[str], None] | None = None,
+    *,
+    rental_dir: Path | None = None,
+    drive_root: Path | None = None,
+) -> dict:
+    monthly, totals, inventory_notes = {}, {}, []
+    monthly_comparison, inventory_total = {}, InventoryScores()
+    if drive_root is not None:
+        inventory_dir = inventory_dir or drive_root / INVENTORY_COUNTS
+        rental_dir = rental_dir or drive_root / RENTAL_COUNTS
+    evidence = None
+    if rental_dir is not None:
+        rental_root = rental_dir.resolve()
+        evidence_dir = rental_root.parent / "features"
+        # 공용 폴더 바로 옆에 있는 별도 추출본에도 공용 수집 근거를 적용하지 않습니다.
+        separate_extract_using_shared_evidence = (
+            drive_root is not None
+            and rental_root != (drive_root / RENTAL_COUNTS).resolve()
+            and evidence_dir.resolve()
+            == (drive_root / Path(TARGET_EVIDENCE_FILES[0]).parent).resolve()
+        )
+        if not separate_extract_using_shared_evidence:
+            operations, coverage = (
+                evidence_dir / Path(path).name for path in TARGET_EVIDENCE_FILES
+            )
+            if operations.is_file() and coverage.is_file():
+                evidence = (operations, coverage)
+    cutoff = month_end(months[-1])
+    for month in months:
+        if progress:
+            progress(month)
+        scores = score_flows(db, str(staged[month]), features)
+        inventory = InventoryScores()
+        use_history = False
+        try:
+            if (
+                inventory_dir is not None
+                and (inventory_dir / f"{month}.parquet").is_file()
+            ):
+                use_history = load_history(
+                    db, rental_dir, date.fromisoformat(f"{month}-01"), evidence=evidence
+                )
+        except (duckdb.Error, OSError, ValueError) as exc:
+            inventory_notes.append(
+                f"{month} 과거 대여·반납 집계를 읽지 못했습니다. {exc}"
+            )
+        try:
+            score_inventory(
+                db,
+                inventory_dir,
+                inventory_features[month],
+                month,
+                cutoff,
+                features,
+                inventory,
+                use_history=use_history,
+            )
+        except (duckdb.Error, OSError) as exc:
+            inventory_notes.append(f"{month} 실측 재고를 읽지 못했습니다. {exc}")
+            # 평가는 월 단위로 완료된 결과만 사용합니다.
+            inventory = InventoryScores(candidates=inventory.candidates)
+        monthly_comparison[month] = inventory.comparison()
+        inventory_total.merge(inventory)
+        monthly[month] = summarize(scores)
+        monthly[month]["inventory_60"] = inventory.model.report()
+        for key, (loss, count) in scores.items():
+            old_loss, old_count = totals.get(key, (0.0, 0))
+            totals[key] = old_loss + loss, old_count + count
+    return {
+        "monthly": monthly,
+        "overall": {
+            **summarize(totals),
+            "inventory_60": inventory_total.model.report(),
+        },
+        "inventory_notes": inventory_notes,
+        "inventory_comparison": {
+            "history_days": HISTORY_DAYS,
+            "monthly": monthly_comparison,
+            "overall": inventory_total.comparison(),
+            "periods": {
+                period: compare_methods(scores)
+                for period, scores in inventory_total.periods.items()
+            },
+        },
+    }
 
 
 def summarize(
