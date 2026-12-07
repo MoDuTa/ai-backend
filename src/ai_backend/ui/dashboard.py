@@ -292,6 +292,7 @@ def dashboard(
         changed = root != source_root
         source_root = root
         if changed:
+            reset_simulation()
             training_datasets.refresh()
         if region != SEOUL and tabs.value != "catalog":
             tabs.set_value("catalog")
@@ -461,7 +462,7 @@ def dashboard(
                 training_datasets.refresh,
             )
         with ui.tab_panel(simulation_tab):
-            enter_simulation, pause_simulation = simulation_workspace(
+            enter_simulation, pause_simulation, reset_simulation = simulation_workspace(
                 lambda: source_root
             )
 

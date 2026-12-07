@@ -51,7 +51,7 @@ POLICIES = {
 
 def simulation_workspace(get_drive):
     map_view = None
-    loaded_drive = None
+    generation = 0
     ready = busy = playing = False
     rl_factory = os.environ.get("MODUTA_RL_POLICY_FACTORY", "").strip()
     comparison = None
@@ -105,8 +105,31 @@ def simulation_workspace(get_drive):
         except Empty:
             pass
 
+    def set_busy(value):
+        nonlocal busy
+        busy = value
+        for field in (
+            day,
+            start,
+            end,
+            reward,
+            chance,
+            radius,
+            limit,
+            budget,
+            mode,
+            replay_policy,
+            load,
+            evaluate,
+        ):
+            field.set_enabled(not value)
+        use_rl.set_enabled(not value and bool(rl_factory))
+
     def reset():
-        nonlocal ready, comparison, loaded_day
+        nonlocal generation, ready, comparison, loaded_day, updates
+        generation += 1
+        updates = SimpleQueue()
+        set_busy(False)
         pause()
         ready = False
         comparison = loaded_day = None
@@ -116,16 +139,17 @@ def simulation_workspace(get_drive):
         status.set_text("")
         day_caption.set_text("")
         if map_view:
-            ui.run_javascript(f"getElement({map_view.id})?.map?.modutaReplay?.remove()")
+            ui.run_javascript(
+                f"({RENDERER})(getElement({map_view.id})?.map,null,null,{generation})"
+            )
+        slider.set_value(0)
+        render_frame()
         report.clear()
         offer_details.clear()
         detour_legend.set_visibility(False)
 
     def enter():
-        nonlocal map_view, loaded_drive
-        if loaded_drive != get_drive():
-            reset()
-            loaded_drive = get_drive()
+        nonlocal map_view
         if map_view is None:
             with map_box:
                 map_view = ui.leaflet(
@@ -185,7 +209,7 @@ def simulation_workspace(get_drive):
             map_view.run_map_method("invalidateSize")
 
     async def execute(period: bool):
-        nonlocal busy, ready, comparison, loaded_day
+        nonlocal generation, ready, comparison, loaded_day, updates
         if busy:
             return
         drive = get_drive()
@@ -193,24 +217,14 @@ def simulation_workspace(get_drive):
             status.set_text("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
             return
         pause()
-        busy = True
-        fields = (
-            day,
-            start,
-            end,
-            reward,
-            chance,
-            radius,
-            limit,
-            budget,
-            mode,
-            replay_policy,
-        )
-        for field in fields:
-            field.disable()
-        use_rl.disable()
-        load.disable()
-        evaluate.disable()
+        generation += 1
+        request = generation
+        updates = SimpleQueue()
+        set_busy(True)
+
+        def current():
+            return generation == request and get_drive() == drive
+
         try:
             if period:
                 report.clear()
@@ -231,7 +245,7 @@ def simulation_workspace(get_drive):
                     daily_budget=int(budget.value),
                     rl_factory=rl_factory if use_rl.value else "",
                 )
-                if get_drive() != drive or result is None:
+                if not current() or result is None:
                     return
                 tick()
                 keys = list(result["traces"])
@@ -360,17 +374,21 @@ def simulation_workspace(get_drive):
                 result = await run.io_bound(
                     replay, drive, selected, CACHE, trace, snapshot_day
                 )
-                if get_drive() != drive or result is None:
+                if not current() or result is None:
                     return
                 await map_view.initialized()
+                if not current():
+                    return
                 offer_rows = result.pop("offers")
                 payload = json.dumps(
                     result, ensure_ascii=True, separators=(",", ":"), allow_nan=False
                 )
-                await ui.run_javascript(
-                    f"({RENDERER})(getElement({map_view.id}).map,{payload},{json.dumps(MAP_COLORS)}); return true",
+                installed = await ui.run_javascript(
+                    f"({RENDERER})(getElement({map_view.id})?.map,{payload},{json.dumps(MAP_COLORS)},{request})",
                     timeout=60,
                 )
+                if not current() or not installed:
+                    return
                 ready = True
                 update_travel_layers()
                 slider.enable()
@@ -411,14 +429,11 @@ def simulation_workspace(get_drive):
                 )
                 status.set_text("재생 준비 완료")
         except (ValueError, OSError, RuntimeError, BadZipFile, TypeError) as exc:
-            status.set_text(f"실행할 수 없습니다. {exc}")
+            if current():
+                status.set_text(f"실행할 수 없습니다. {exc}")
         finally:
-            busy = False
-            load.enable()
-            evaluate.enable()
-            for field in fields:
-                field.enable()
-            use_rl.set_enabled(bool(rl_factory))
+            if current():
+                set_busy(False)
 
     ui.add_css(PIN_CSS)
     ui.add_css("""
@@ -527,7 +542,7 @@ def simulation_workspace(get_drive):
                     {1: "1분씩", 5: "5분씩", 15: "15분씩"}, value=5, label="재생 간격"
                 ).classes("w-24")
             ui.label(
-                "대여소를 누르면 이름과 당일 누적 대여·반납 건수가 표시됩니다."
+                "대여소를 클릭하거나 Tab으로 선택한 뒤 Enter를 누르면 당일 누적 대여·반납 건수를 볼 수 있습니다."
             ).classes("subtle replay-hint")
             offer_details = ui.column().classes("w-full").classes("empty:hidden")
         replay_card.on(
@@ -572,4 +587,4 @@ def simulation_workspace(get_drive):
             ).classes("subtle")
             report = ui.column().classes("w-full")
     ui.timer(0.6, tick)
-    return enter, pause
+    return enter, pause, reset

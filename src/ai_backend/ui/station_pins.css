@@ -21,6 +21,10 @@
     transform: translateX(-50%);
     cursor: pointer;
 }
+.station-pin-anchor:focus-visible .station-pin {
+    outline: 3px solid #174ea6;
+    outline-offset: 2px;
+}
 .replay-card .station-pin::before {
     content: '';
     position: absolute;

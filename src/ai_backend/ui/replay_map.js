@@ -1,6 +1,10 @@
 // Keep the full day in the browser. Leaflet projects geographic markers during pan and zoom.
-function installReplay(map, data, colors) {
+function installReplay(map, data, colors, generation) {
+  // A Drive reset and the next render can arrive before a queued older render.
+  if (!map || generation < (map.modutaReplayGeneration ?? 0)) return false;
+  map.modutaReplayGeneration = generation;
   map.modutaReplay?.remove();
+  if (!data) return false;
   const stations = data.stations;
   const departures = stations.map(() => []);
   const returns = stations.map(() => []);
@@ -42,7 +46,7 @@ function installReplay(map, data, colors) {
   const markers = stations.map(([id, name, lat, lon], i) => {
     const marker = L.marker([lat, lon], {
       pane: 'replayStations', icon: stationIcon, title: name + ' (' + id + ')',
-      keyboard: false, riseOnHover: true,
+      keyboard: true, riseOnHover: true,
     }).addTo(stationLayer);
     marker.bindPopup(() => {
       const info = document.createElement('div');
@@ -118,6 +122,7 @@ function installReplay(map, data, colors) {
       const flow = rented > returned ? 'rental' : returned > rented ? 'return' : 'equal';
       const pin = marker.getElement().firstElementChild;
       if (pin.dataset.flow !== flow) pin.dataset.flow = flow;
+      if (marker.isPopupOpen()) marker.getPopup().update();
     });
   }
   map.on('zoomend', sizePins);
@@ -151,4 +156,5 @@ function installReplay(map, data, colors) {
   };
   map.invalidateSize();
   map.modutaReplay.frame(0);
+  return true;
 }
