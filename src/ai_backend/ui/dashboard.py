@@ -31,6 +31,7 @@ from ai_backend.training.train_model_c import (
 from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
+from ai_backend.ui.simulation_workspace import simulation_workspace
 from ai_backend.ui.workflow_workspace import workflow_workspace
 
 TITLE = "모두타 학습 관리"
@@ -294,7 +295,7 @@ def dashboard(
             training_datasets.refresh()
         if region != SEOUL and tabs.value != "catalog":
             tabs.set_value("catalog")
-        for tab in (training_tab, validation_tab, workflow_tab):
+        for tab in (training_tab, validation_tab, workflow_tab, simulation_tab):
             if region == SEOUL:
                 tab.props(remove="disable")
             else:
@@ -330,6 +331,7 @@ def dashboard(
         training_tab = ui.tab("training", label="학습", icon="model_training")
         validation_tab = ui.tab("validation", label="성능 검증", icon="analytics")
         workflow_tab = ui.tab("workflow", label="워크플로우", icon="account_tree")
+        simulation_tab = ui.tab("simulation", label="시뮬레이션", icon="map")
 
     @ui.refreshable
     def training_datasets(
@@ -458,8 +460,16 @@ def dashboard(
                 operator,
                 training_datasets.refresh,
             )
+        with ui.tab_panel(simulation_tab):
+            enter_simulation, pause_simulation = simulation_workspace(
+                lambda: source_root
+            )
 
     async def tab_changed(event) -> None:
+        if event.value == "simulation":
+            enter_simulation()
+        else:
+            pause_simulation()
         if event.value == "training":
             await refresh_training_failures()
         elif event.value == "validation":
