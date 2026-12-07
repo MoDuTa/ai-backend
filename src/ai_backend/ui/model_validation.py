@@ -10,7 +10,11 @@ from lightgbm.basic import LightGBMError
 from nicegui import run, ui
 
 from ai_backend.features.custom_features import custom_labels
-from ai_backend.features.dataset_catalog import output_profiles, profile_label
+from ai_backend.features.dataset_catalog import (
+    output_profiles,
+    profile_label,
+    shared_training_dir,
+)
 from ai_backend.training.evaluate_model_c import evaluate_saved_model
 from ai_backend.training.model_catalog import (
     ALGORITHMS,
@@ -31,9 +35,14 @@ def scan_validation_sources(
     runs, unavailable = list_model_runs(models_dir, drive)
     roots = {str(output_dir): ("설정 학습셋 폴더", output_profiles(output_dir))}
     if drive is not None:
-        shared = drive / "training_sets"
+        shared = shared_training_dir(drive)
         if shared.is_dir():
-            roots[str(shared)] = ("공유 Drive 학습셋", output_profiles(shared))
+            if output_dir.resolve() == shared.resolve():
+                roots.clear()
+            roots[str(shared)] = (
+                "공유 Drive 학습셋",
+                output_profiles(shared, shared=True),
+            )
     reports = {
         saved_key(item): (f"{item.label} · {item.source}", report)
         for item in runs

@@ -145,6 +145,15 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
             failed = job.read()
             assert failed["status"] == "failed"
             assert failed["steps"]["prepare:2024-05"]["status"] == "completed"
+            for month in ("2024-05", "2024-06"):
+                assert failed["steps"][f"share:{month}"]["status"] == "completed"
+                shared_month = drive / "training_sets" / request.profile / month
+                assert {path.name for path in shared_month.iterdir()} == {
+                    "features.parquet",
+                    "targets.parquet",
+                    "manifest.json",
+                    "quality.json",
+                }
             assert failed["steps"]["train"]["status"] == "completed"
             assert failed["steps"]["validate"]["task_attempt"] == 2
             assert (drive / RENTAL_COUNTS / "2024-05.parquet").is_file()

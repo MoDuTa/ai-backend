@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 from openpyxl import load_workbook
 
 from ai_backend.features.custom_features import CUSTOM_KEY, custom_labels
+from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.regions import (
     NATIONWIDE,
     NON_DATA_DIRS,
@@ -226,7 +227,14 @@ def discovered_entries(
     ]
 
 
-def output_months(output_dir: Path) -> dict[str, tuple[Path, Path]]:
+def shared_training_dir(drive_root: Path, region: str = SEOUL) -> Path:
+    parent = drive_root if region == SEOUL else region_root(drive_root, region)
+    return parent / "training_sets"
+
+
+def output_months(
+    output_dir: Path, *, shared: bool = False
+) -> dict[str, tuple[Path, Path]]:
     months = {}
     for folder in sorted(output_dir.glob("20??-??")):
         features = folder / "features.parquet"
@@ -236,6 +244,13 @@ def output_months(output_dir: Path) -> dict[str, tuple[Path, Path]]:
             and features.is_file()
             and targets.is_file()
         ):
+            if shared:
+                manifest = read_report(folder / "manifest.json")
+                if manifest.get("month") != folder.name or (
+                    manifest.get("quality_file")
+                    and not (folder / "quality.json").is_file()
+                ):
+                    continue
             months[folder.name] = (features, targets)
     return months
 
@@ -261,12 +276,14 @@ def profile_label(profile: str, labels: dict[str, str] | None = None) -> str:
     )
 
 
-def output_profiles(output_dir: Path) -> dict[str, dict[str, tuple[Path, Path]]]:
+def output_profiles(
+    output_dir: Path, *, shared: bool = False
+) -> dict[str, dict[str, tuple[Path, Path]]]:
     profiles = {}
-    if months := output_months(output_dir):
+    if months := output_months(output_dir, shared=shared):
         profiles["legacy"] = months
     for folder in sorted(output_dir.glob("features-*")):
-        if months := output_months(folder):
+        if months := output_months(folder, shared=shared):
             profiles[folder.name] = months
     return profiles
 
@@ -296,8 +313,7 @@ def list_datasets(
     if region == SEOUL:
         entries.extend(training_entries(output_dir, labels=labels))
     if drive_root is not None:
-        parent = drive_root if region == SEOUL else region_root(drive_root, region)
-        shared = parent / "training_sets"
+        shared = shared_training_dir(drive_root, region)
         if region != SEOUL or shared.resolve() != output_dir.resolve():
             entries.extend(training_entries(shared, shared=True, labels=labels))
     return entries
@@ -307,7 +323,7 @@ def training_entries(
     output_dir: Path, *, shared: bool = False, labels: dict[str, str] | None = None
 ) -> list[CatalogEntry]:
     entries = []
-    for profile, months in output_profiles(output_dir).items():
+    for profile, months in output_profiles(output_dir, shared=shared).items():
         title = profile_label(profile, labels)
         for month, (features, targets) in months.items():
             first, last = file_period(Path(f"{month}.parquet"))

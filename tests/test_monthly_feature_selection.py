@@ -1,3 +1,4 @@
+import asyncio
 import gzip
 import json
 from datetime import date, datetime, timedelta
@@ -7,6 +8,8 @@ from tempfile import TemporaryDirectory
 
 import duckdb
 import pytest
+from nicegui import ui
+from nicegui.testing.user_simulation import user_simulation
 from openpyxl import Workbook
 
 from ai_backend.features import build_monthly_dataset as monthly_builder
@@ -25,6 +28,7 @@ from ai_backend.features.dataset_catalog import (
     output_profiles,
     preview_row,
 )
+from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.features.monthly_inputs import TARGET_EVIDENCE_FILES, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality
 from ai_backend.features.regions import region_options
@@ -47,6 +51,8 @@ from ai_backend.preprocessing.sdot import (
     refresh_foot_traffic,
 )
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
+from ai_backend.ui import dashboard as dashboard_ui
+from ai_backend.ui.data_workspace import dataset_workspace
 
 
 def fixture_path(root: Path, name: str) -> Path:
@@ -347,6 +353,121 @@ def test_catalog_discovers_new_folders_and_shared_training_sets(work_dir: Path) 
         len([entry for entry in list_datasets(drive, shared) if entry.kind == "학습"])
         == 2
     )
+
+
+def test_publish_keeps_existing_version_and_waits_for_quality_file(
+    work_dir: Path,
+) -> None:
+    drive, output = work_dir / "drive", work_dir / "output"
+    write_fixture(drive)
+    build_monthly_dataset(drive, output, "2024-05", ())
+    folder = output / "features-base" / "2024-05"
+    shared = publish_monthly_dataset(folder, output, drive)
+    assert shared == drive / "training_sets" / "features-base" / "2024-05"
+    assert publish_monthly_dataset(folder, output, drive) == shared
+    assert publish_monthly_dataset(shared, drive / "training_sets", drive) == shared
+    quality = (shared / "quality.json").read_bytes()
+    (shared / "quality.json").unlink()
+    assert not output_profiles(drive / "training_sets", shared=True)
+    (shared / "quality.json").write_bytes(quality)
+
+    manifest = folder / "manifest.json"
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    manifest.write_text(
+        json.dumps({**metadata, "code": {"commit": "other"}}), encoding="utf-8"
+    )
+    with pytest.raises(FileExistsError, match="같은 월·피처 조합"):
+        publish_monthly_dataset(folder, output, drive)
+    assert (
+        json.loads((shared / "manifest.json").read_text(encoding="utf-8")) == metadata
+    )
+
+
+def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
+    work_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drive, output = work_dir / "drive", work_dir / "creator"
+    write_fixture(drive)
+    write_rentals(drive, "2024-06")
+    with gzip.open(
+        drive / WEATHER_FILES.format(year=2024), "at", encoding="utf-8"
+    ) as stream:
+        stream.write("2024-06-06T06:00:00+09:00,60,127,15.0,0,62,1.2\n")
+    build_monthly_dataset(drive, output, "2024-06", ("holidays", "weather"))
+    legacy = output / "features-holidays-weather" / "2024-06"
+    manifest = legacy / "manifest.json"
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    del metadata["quality_file"]
+    del metadata["dataset_id"]
+    manifest.write_text(json.dumps(metadata), encoding="utf-8")
+    (legacy / "quality.json").unlink()
+
+    def creator() -> None:
+        region = ui.select({"seoul": "서울"}, value="seoul")
+        dataset_workspace(drive, output, region, lambda _: None, lambda *_: None)
+
+    async def check_creator() -> None:
+        async with user_simulation(creator) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=30)
+            [month] = user.find(kind=ui.select, content="생성할 월").elements
+            with user:
+                month.set_value("2024-05")
+            await user.should_see("대여소·기상 격자 기준판", retries=30)
+            [build] = user.find(kind=ui.button, content="월별 데이터셋 생성").elements
+            for _ in range(30):
+                if build.enabled:
+                    break
+                await asyncio.sleep(0.1)
+            assert build.enabled
+            user.find(kind=ui.button, content="월별 데이터셋 생성").click()
+            await user.should_see("Drive 공유 완료", retries=60)
+            user.find(kind=ui.button, content="2024-06 학습 피처").click()
+            await user.should_see("Drive에 공유", retries=30)
+            user.find(kind=ui.button, content="Drive에 공유").click()
+            await user.should_see(
+                "2024-06 학습 피처 · 공휴일 + 격자 날씨 실황 · 공유 Drive", retries=30
+            )
+
+    asyncio.run(check_creator())
+    shared = drive / "training_sets"
+    assert (shared / "features-holidays-weather" / "2024-05" / "quality.json").is_file()
+    assert not (
+        shared / "features-holidays-weather" / "2024-06" / "quality.json"
+    ).exists()
+    trained_from = []
+
+    def train(dataset_dir, models_dir, selection, **kwargs):
+        trained_from.append((dataset_dir, selection.training))
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", train)
+
+    def teammate() -> None:
+        dashboard_ui.dashboard(
+            drive, work_dir / "teammate", work_dir / "models", work_dir / "jobs"
+        )
+
+    async def check_teammate() -> None:
+        async with user_simulation(teammate) as user:
+            await user.open("/")
+            [tabs] = user.find(kind=ui.tabs).elements
+            with user:
+                tabs.set_value("training")
+            [location] = user.find(kind=ui.select, content="학습셋 위치").elements
+            assert location.value == str(shared)
+            user.find(kind=ui.checkbox, content="2024-05").click()
+            with user:
+                for label in ("검증 시작 월", "검증 종료 월"):
+                    [field] = user.find(kind=ui.select, content=label).elements
+                    field.set_value("2024-06")
+            user.find(kind=ui.button, content="전체 실행").click()
+            for _ in range(30):
+                if trained_from:
+                    break
+                await asyncio.sleep(0.1)
+
+    asyncio.run(check_teammate())
+    assert trained_from == [(shared, ("2024-05",))]
 
 
 def test_registered_features_use_only_available_observations(work_dir: Path) -> None:

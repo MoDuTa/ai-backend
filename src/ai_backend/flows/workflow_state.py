@@ -22,6 +22,7 @@ LABELS = {
     "prepare": "정제",
     "dataset": "학습셋 생성",
     "quality": "품질 확인",
+    "share": "학습셋 공유",
     "train": "모델 학습",
     "validate": "저장 결과 검증·공유",
 }
@@ -125,7 +126,8 @@ class WorkflowRecord:
 
     def update_step(self, key: str, **values: object) -> None:
         data = self.read()
-        data["steps"][key].update(values)
+        # 이전에 만든 실행에도 새 학습셋 공유 단계를 기록할 수 있습니다.
+        data["steps"].setdefault(key, {"status": "pending"}).update(values)
         self.write(data)
 
 
@@ -147,7 +149,7 @@ def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
     steps = {
         f"{stage}:{month}": {"status": "pending"}
         for month in (*training, *validation)
-        for stage in ("prepare", "dataset", "quality")
+        for stage in ("prepare", "dataset", "quality", "share")
     }
     steps.update({stage: {"status": "pending"} for stage in ("train", "validate")})
     job.write(

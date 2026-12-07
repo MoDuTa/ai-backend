@@ -11,10 +11,11 @@ def checksum(path: Path) -> str:
 
 
 def dataset_checksum(paths: tuple[Path, Path]) -> str:
-    digest = sha256()
-    for path in paths:
-        digest.update(bytes.fromhex(checksum(path)))
-    return digest.hexdigest()
+    return dataset_id_from_hashes(checksum(paths[0]), checksum(paths[1]))
+
+
+def dataset_id_from_hashes(features: str, targets: str) -> str:
+    return sha256(bytes.fromhex(features) + bytes.fromhex(targets)).hexdigest()
 
 
 def file_versions(paths: tuple[Path, ...]) -> tuple:
