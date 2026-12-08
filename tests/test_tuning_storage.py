@@ -9,8 +9,10 @@ import pytest
 from prefect.testing.utilities import prefect_test_harness
 from test_model_c_training import make_training_fixture
 
+from ai_backend.training import run_history, study_sharing
 from ai_backend.training import tune_model_c as tuning
-from ai_backend.training.train_model_c import Selection
+from ai_backend.training.train_model_c import Selection, train_model_c
+from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.training.tuning_space import build_tuning_space
 from ai_backend.training.tuning_storage import (
     count_budgeted_trials,
@@ -70,6 +72,91 @@ def test_cli_resume_retains_timeout_until_explicitly_overridden(
                 ]
                 == expected
             )
+
+
+@pytest.mark.parametrize("partial_study", [False, True], ids=["complete", "partial"])
+def test_republish_uses_the_study_revision_at_fit_time(
+    search, tmp_path, monkeypatch, partial_study
+):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    study = search(
+        on_trial_end=(lambda current, _: current.stop()) if partial_study else None
+    )
+    report = tuning.study_summary(study)
+    origin = trial_origin(report, report["ranking"][0]["trial"])
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    events = []
+    publish = study_sharing.publish_study
+
+    def first_publish(destination, snapshot):
+        if destination == drive:
+            raise OSError("공유 Drive 연결 끊김")
+        return publish(destination, snapshot)
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(study_sharing, "publish_study", first_publish)
+        folder = train_model_c(
+            search.args[0],
+            tmp_path / "models",
+            search.args[1],
+            settings=origin["training_settings"],
+            selection_metric=origin["selection_metric"],
+            tracking_dir=tmp_path / "tracking",
+            share_drive=drive,
+            progress=events.append,
+            tuning_origin=origin,
+            source_study=report,
+        )
+    assert "로컬 모델 저장됨" in events[-1].message
+    assert "공유 Drive 게시 실패" in events[-1].message
+    assert ("완료한 원본 Study" if partial_study else "공유 Drive 연결 끊김") in events[
+        -1
+    ].message
+    assert len(list(folder.glob("*.txt"))) == 4
+    destination = drive / "models" / "lightgbm" / folder.name
+    assert not destination.exists()
+
+    # The mutable SQLite Study now has a newer completed revision on Drive.
+    extended = tuning.study_summary(search(resume=True, n_trials=3))
+    newer_digest = publish(drive, extended)
+    if partial_study:
+        assert "share_digest" not in origin
+        with pytest.raises(ValueError, match="완료한 원본 Study"):
+            run_history.publish_run(folder, drive, source_study=extended)
+        assert not destination.exists()
+        return
+
+    uuid, digest = origin["study_uuid"], origin["share_digest"]
+    assert newer_digest != digest
+    snapshot_path = folder / study_sharing.MODEL_STUDY_FILE
+    original_bytes = snapshot_path.read_bytes()
+    local_copy = json.loads(original_bytes)
+    assert trial_origin(local_copy, origin["trial_number"]) == origin
+    snapshot_path.write_text(json.dumps(extended), encoding="utf-8")
+    with pytest.raises(ValueError, match="원본 기록"):
+        run_history.publish_run(folder, drive)
+    assert not destination.exists()
+    snapshot_path.write_bytes(original_bytes)
+
+    # The documented CLI has only the model folder and the destination.
+    monkeypatch.setattr(
+        sys, "argv", ["run_history", "publish", str(folder), "--drive-root", str(drive)]
+    )
+    run_history.main()
+    assert study_sharing.read_shared_study(drive, uuid, digest) == {
+        **local_copy,
+        "share_digest": digest,
+    }
+    assert study_sharing.read_shared_study(drive, uuid, newer_digest)["n_trials"] == 3
+    snapshot_path.unlink()  # Older bundles can reuse a verified copy already on this Drive.
+    assert run_history.publish_run(folder, drive) == destination
+    assert (
+        json.loads(
+            (destination / "artifacts" / "manifest.json").read_text(encoding="utf-8")
+        )["tuning_origin"]
+        == origin
+    )
 
 
 def test_persistent_study_resumes_remaining_trials_and_validates_compatibility(search):

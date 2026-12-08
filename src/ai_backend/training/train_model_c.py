@@ -57,6 +57,7 @@ from ai_backend.training.run_history import (
     publish_run,
     tracked_run,
 )
+from ai_backend.training.study_sharing import save_model_study
 from ai_backend.training.training_settings import (
     TRAINING_ALGORITHMS,
     load_training_settings,
@@ -430,6 +431,13 @@ def train_model_c(
         )
         saved = Path(publishing) / run_id
         saved.mkdir()
+        if (
+            source_study is not None
+            and tuning_origin
+            and tuning_origin.get("share_digest")
+        ):
+            # Commit the exact, portable Study revision atomically with its local model.
+            save_model_study(saved, tuning_origin, source_study)
         model_files = {}
         for target, model in models.items():
             if algorithm == "catboost":
@@ -500,7 +508,7 @@ def train_model_c(
         saved.rename(destination)
     if share_drive is not None and warning is None:
         try:
-            publish_run(destination, share_drive, source_study=source_study)
+            publish_run(destination, share_drive)
         except (OSError, ValueError) as exc:
             warning = f"공유 Drive 게시 실패 · {exc}"
     message = f"학습과 검증 완료 · {run_id}"

@@ -20,6 +20,7 @@ from ai_backend.training.tuning_storage import local_study_database
 UUID = re.compile(r"[a-f0-9]{32}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 FORMAT_VERSION = 1
+MODEL_STUDY_FILE = "source_study.json"
 
 
 def _json_bytes(value: object) -> bytes:
@@ -108,7 +109,7 @@ def _validate(report: dict) -> None:
         raise ValueError("추천 순위와 완료한 Trial의 점수가 일치하지 않습니다.")
 
 
-def _files(report: dict) -> tuple[bytes, bytes]:
+def _portable_report(report: dict) -> dict:
     try:
         _validate(report)
         # Prefect and MLflow run IDs identify a local execution. The durable identity
@@ -161,16 +162,21 @@ def _files(report: dict) -> tuple[bytes, bytes]:
             if t.get("error"):
                 item["error"] = redact_user_home(t["error"])
             public_trials.append(item)
-        trial_bytes = _json_bytes(public_trials)
-        return _json_bytes(
-            {
-                "format_version": FORMAT_VERSION,
-                "trials_sha256": sha256(trial_bytes).hexdigest(),
-                "study": metadata,
-            }
-        ), trial_bytes
+        return {**metadata, "trials": public_trials}
     except (KeyError, TypeError, IndexError) as exc:
         raise ValueError("공유에 필요한 Study 정보가 올바르지 않습니다.") from exc
+
+
+def _files(report: dict) -> tuple[bytes, bytes]:
+    metadata = _portable_report(report)
+    trial_bytes = _json_bytes(metadata.pop("trials"))
+    return _json_bytes(
+        {
+            "format_version": FORMAT_VERSION,
+            "trials_sha256": sha256(trial_bytes).hexdigest(),
+            "study": metadata,
+        }
+    ), trial_bytes
 
 
 def study_snapshot_digest(report: dict) -> str:
@@ -264,18 +270,52 @@ def read_shared_study(drive: Path, uuid: str, digest: str) -> dict:
     return report
 
 
-def ensure_origin_study(drive: Path, origin: dict, source_study: dict | None) -> None:
-    """Make the exact Study revision and selected Trial available before sharing its model."""
+def _verify_origin(report: dict, origin: dict) -> None:
     from ai_backend.training.tuning_origin import trial_origin
 
-    report = source_study
-    if report is None:
-        uuid, digest = origin.get("study_uuid"), origin.get("share_digest")
-        if not isinstance(uuid, str) or not isinstance(digest, str):
-            raise ValueError("모델에 기록된 원본 Study 식별자를 확인할 수 없습니다.")
-        report = read_shared_study(drive, uuid, digest)
     if trial_origin(report, origin.get("trial_number")) != origin:
         raise ValueError("공유할 Study 버전 또는 Trial이 모델의 원본 기록과 다릅니다.")
+
+
+def save_model_study(folder: Path, origin: dict, report: dict) -> None:
+    """Store the portable snapshot inside the model's staging directory before publication."""
+    snapshot = _portable_report(report)
+    _verify_origin(snapshot, origin)
+    (folder / MODEL_STUDY_FILE).write_bytes(_json_bytes(snapshot))
+
+
+def ensure_origin_study(
+    drive: Path,
+    origin: dict,
+    source_study: dict | None,
+    *,
+    local_run: Path | None = None,
+) -> None:
+    """Make the exact Study revision and selected Trial available before sharing its model."""
+    uuid, digest = origin.get("study_uuid"), origin.get("share_digest")
+    if (
+        not isinstance(uuid, str)
+        or not isinstance(digest, str)
+        or not DIGEST.fullmatch(digest)
+    ):
+        raise ValueError(
+            "완료한 원본 Study 버전을 확인할 수 없어 추천 모델을 공유할 수 없습니다."
+        )
+    if source_study is None and local_run is not None:
+        snapshot = _child(local_run, MODEL_STUDY_FILE)
+        if snapshot.exists():
+            source_study = json.loads(snapshot.read_bytes())
+            if not isinstance(source_study, dict):
+                raise ValueError(
+                    "로컬 모델의 원본 Study 사본 형식을 확인할 수 없습니다."
+                )
+    # Older bundles can still reference a verified snapshot already on this Drive.
+    report = (
+        source_study
+        if source_study is not None
+        else read_shared_study(drive, uuid, digest)
+    )
+    _verify_origin(report, origin)
     if source_study is not None:
         publish_study(drive, source_study)
 

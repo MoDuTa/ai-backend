@@ -135,17 +135,15 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
             # Retries keep the completed local run and cannot expose an orphan model.
             retry_drive = tmp_path / "retry-drive"
             retry_drive.mkdir()
-            with pytest.raises(FileNotFoundError):
-                publish_run(pc_a_folder, retry_drive)
             different = {**source, "study_id": "another-study"}
             different.pop("share_digest")
             with pytest.raises(ValueError, match="원본 기록"):
                 publish_run(pc_a_folder, retry_drive, source_study=different)
             destination = retry_drive / "models" / "lightgbm" / pc_a_folder.name
             assert not destination.exists()
+            assert publish_run(pc_a_folder, retry_drive) == destination
             assert (
-                publish_run(pc_a_folder, retry_drive, source_study=source)
-                == destination
+                read_shared_study(retry_drive, origin["study_uuid"], digest) == source
             )
             assert publish_run(pc_a_folder, retry_drive) == destination
 

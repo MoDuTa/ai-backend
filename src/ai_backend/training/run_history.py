@@ -442,10 +442,12 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
             return
         manifest = json.loads((artifacts / "manifest.json").read_text(encoding="utf-8"))
         origin = manifest.get("tuning_origin")
-        if isinstance(origin, dict) and origin.get("share_digest"):
+        if origin is not None:
+            if not isinstance(origin, dict):
+                raise ValueError("모델에 기록된 원본 Study 정보를 확인할 수 없습니다.")
             from ai_backend.training.study_sharing import ensure_origin_study
 
-            ensure_origin_study(drive, origin, source_study)
+            ensure_origin_study(drive, origin, source_study, local_run=folder)
 
     if folder.resolve() == output.resolve():
         ensure_study(output / "artifacts")

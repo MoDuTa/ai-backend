@@ -157,6 +157,10 @@ def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
     shared_study = read_shared_study(
         drive, origin["study_uuid"], origin["share_digest"]
     )
+    local_study = json.loads(
+        (Path(request.models) / job.model_id / "source_study.json").read_bytes()
+    )
+    assert {**local_study, "share_digest": origin["share_digest"]} == shared_study
     assert origin == checkpoint["tuning_origin"] == step["tuning_origin"]
     assert origin["study_id"] == shared_study["study_id"] == study.study_name
     assert origin["trial_number"] == shared_study["ranking"][0]["trial"]

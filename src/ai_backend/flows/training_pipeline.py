@@ -356,6 +356,12 @@ def train_workflow_model(
             return True, checked_model(job, request, datasets).name
         training, _ = request.months()
         drive = Path(request.drive)
+        origin = _workflow_origin(job, request)
+        source_study = (
+            read_shared_study(drive, origin["study_uuid"], origin["share_digest"])
+            if origin and origin.get("share_digest")
+            else None
+        )
         saved = train_model_c(
             Path(request.datasets),
             Path(request.models),
@@ -372,7 +378,8 @@ def train_workflow_model(
             run_id=job.model_id,
             expected_datasets=datasets,
             require_tracking=True,
-            tuning_origin=_workflow_origin(job, request),
+            tuning_origin=origin,
+            source_study=source_study,
         )
         return False, saved.name
 
