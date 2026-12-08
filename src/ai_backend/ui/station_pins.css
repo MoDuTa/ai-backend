@@ -1,0 +1,59 @@
+.replay-card { --pin-brand: #086454; }
+.replay-card .station-pin {
+    --pin-fill: var(--pin-brand);
+    --pin-ink: white;
+    --pin-symbol: '=';
+    display: block;
+    box-sizing: border-box;
+    width: 23px;
+    height: 23px;
+    border: 2px solid white;
+    border-radius: 50%;
+    background: var(--pin-brand);
+    box-shadow: 0 1px 3px #123a3880;
+}
+.station-pin[data-flow="rental"] { --pin-fill: #ffd09b; --pin-ink: #633113; --pin-symbol: '−'; }
+.station-pin[data-flow="return"] { --pin-fill: #92ecd4; --pin-ink: #074b40; --pin-symbol: '+'; }
+.station-pin-anchor .station-pin {
+    position: absolute;
+    left: 0;
+    bottom: 4px;
+    transform: translateX(-50%);
+    cursor: pointer;
+}
+.station-pin-anchor:focus-visible .station-pin {
+    outline: 3px solid #174ea6;
+    outline-offset: 2px;
+}
+.replay-card .station-pin::before {
+    content: '';
+    position: absolute;
+    left: 50%;
+    bottom: -6px;
+    transform: translateX(-50%);
+    border: solid transparent;
+    border-width: 6px 4px 0;
+    border-top-color: var(--pin-brand);
+}
+.replay-card .station-pin::after {
+    content: var(--pin-symbol);
+    position: absolute;
+    inset: 2px;
+    display: grid;
+    place-items: center;
+    border-radius: 50%;
+    background: var(--pin-fill);
+    color: var(--pin-ink);
+    font: 800 14px/1 system-ui, sans-serif;
+}
+.replay-card .overview-pins .station-pin {
+    width: 8px;
+    height: 8px;
+    bottom: 0;
+    transform: translate(-50%, 50%);
+    border-width: 1px;
+    background: var(--pin-fill);
+    box-shadow: 0 0 0 .7px var(--pin-brand);
+}
+.overview-pins .station-pin::before, .overview-pins .station-pin::after { display: none; }
+.replay-card .legend-pin { position: relative; margin-bottom: 4px; }

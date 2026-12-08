@@ -124,7 +124,9 @@ def csv_streams(
         raise ValueError(f"원본 CSV를 찾지 못한 월: {', '.join(sorted(missing))}")
 
 
-def read_chunks(stream: BinaryIO, chunk_size: int) -> Iterator[pd.DataFrame]:
+def read_chunks(
+    stream: BinaryIO, chunk_size: int, *, include_bike_no: bool = False
+) -> Iterator[pd.DataFrame]:
     """헤더에서 인코딩과 필요한 네 열을 확인한 뒤 분할해서 읽습니다."""
     header = stream.readline()
     try:
@@ -147,6 +149,14 @@ def read_chunks(stream: BinaryIO, chunk_size: int) -> Iterator[pd.DataFrame]:
         for column, name in header_columns
         if name in SOURCE_COLUMNS
     }
+    if include_bike_no and counts["자전거번호"] == 1:
+        rename.update(
+            {
+                column: "bike_no"
+                for column, name in header_columns
+                if name == "자전거번호"
+            }
+        )
 
     stream.seek(0)
     with pd.read_csv(
