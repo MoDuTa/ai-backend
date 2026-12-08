@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import duckdb
+import numpy as np
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
@@ -32,6 +33,7 @@ from ai_backend.flows.workflow_state import (
     create_workflow,
 )
 from ai_backend.preprocessing.migrate_regions import MANIFEST, migrate
+from ai_backend.training.evaluate_model_c import restore_xgboost
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import Operator, publish_run
 from ai_backend.ui import workflow_workspace as workflow_ui
@@ -254,6 +256,78 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
                 and states[1].is_failed()
                 and states[2].is_completed()
             )
+
+
+def test_xgboost_workflow_reuses_valid_bundle_and_publishes_to_drive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    job = create_workflow(
+        tmp_path / "jobs",
+        WorkflowRequest(
+            drive=str(drive),
+            datasets=str(tmp_path / "sets"),
+            models=str(tmp_path / "모델"),
+            tracking=str(tmp_path / "tracking"),
+            training=("2024-05",),
+            start="2024-06",
+            end="2024-06",
+            features=(),
+            prepare_missing=True,
+            rounds=2,
+            algorithm="xgboost",
+            settings={"nthread": 1},
+        ),
+    )
+    request = WorkflowRequest(**job.read()["request"])
+    datasets = {}
+    for month in ("2024-05", "2024-06"):
+        training_pipeline.prepare_month.fn(job, request, month)
+        training_pipeline.generate_month.fn(job, request, month)
+        datasets[month] = training_pipeline.verify_month.fn(job, request, month)
+    training_pipeline.train_workflow_model.fn(job, request, datasets)
+    with pytest.raises(ValueError, match="알고리즘"):
+        training_pipeline.checked_model(
+            job, replace(request, algorithm="lightgbm"), datasets
+        )
+
+    local = read_model_run(Path(request.models) / job.model_id, "로컬")
+    manifest_file = local.files["rental_0_30"].with_name("manifest.json")
+    original = manifest_file.read_bytes()
+    manifest_file.write_text(
+        json.dumps({**local.manifest, "categorical": []}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="범주"):
+        training_pipeline.validate_and_publish.fn(job, request, datasets)
+    published_dir = drive / "models" / "xgboost" / job.model_id
+    assert not published_dir.exists()
+    manifest_file.write_bytes(original)
+    training_pipeline.train_workflow_model.fn(job, request, datasets)
+    assert job.read()["steps"]["train"]["status"] == "reused"
+    assert (
+        Path(training_pipeline.validate_and_publish.fn(job, request, datasets))
+        == published_dir
+    )
+    shared = read_model_run(published_dir, "공유 Drive")
+    assert shared.algorithm == "xgboost"
+    assert shared.manifest["training_settings"] == request.settings
+    feature_file = (
+        Path(request.datasets) / request.profile / request.start / "features.parquet"
+    )
+    batch = next(
+        pq.ParquetFile(feature_file).iter_batches(
+            batch_size=16, columns=list(shared.columns)
+        )
+    )
+    before = restore_xgboost(local, 1).predict(batch)
+    after = restore_xgboost(shared, 1).predict(batch)
+    assert before.keys() == after.keys() == shared.files.keys()
+    for target in shared.files:
+        np.testing.assert_array_equal(before[target], after[target])
 
 
 def test_workflow_checks_resolved_settings_before_reusing_model(

@@ -47,7 +47,7 @@ ai-backend/
 
 1. `preprocessing/`에서 대여·반납 실적, 정각 실측 재고, 교통 승하차 및 문화행사 자료를 정리합니다.
 2. `features/`에서 0건과 결측을 구분하고 예측 기준 시각 이전 기록으로 평균 대여·반납량을 계산합니다. 월별 학습셋 생성에서는 달력·공휴일, 날씨, 주변 교통·행사·유동인구 정보를 선택해 대여소와 기준 시각에 연결합니다.
-3. `training/`에서 모델 C의 0~30분과 30~60분 대여량·반납량 정답으로 LightGBM 회귀 모델 4개를 학습합니다. 현재 재고에 예상 반납량을 더하고 예상 대여량을 빼서 재고를 계산합니다. 정각에서 시작한 60분 예측은 다음 정각 실측 재고가 있는 경우 평가합니다.
+3. `training/`에서 모델 C의 0~30분과 30~60분 대여량·반납량 정답으로 LightGBM 또는 XGBoost 회귀 모델 4개를 학습합니다. 현재 재고에 예상 반납량을 더하고 예상 대여량을 빼서 재고를 계산합니다. 정각에서 시작한 60분 예측은 다음 정각 실측 재고가 있는 경우 평가합니다.
 4. 운영 단계에서는 `prediction/`에 최신 입력의 추론을, `flows/`에 정제·학습 실행과 10분 예측 주기를, `api/`에 예측 결과 조회를 연결할 계획입니다.
 
 ### 학습 관리 화면
@@ -99,7 +99,7 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 같은 실행에서 사용하는 모든 학습·검증 월의 `manifest.json`에 같은 `target_basis`가 있어야 합니다. 기준이 다르거나 확인할 수 없으면 해당 월을 표시하고 실행을 중단합니다. 결과 모델의 manifest에도 사용한 정답 기준을 저장합니다.
 
-실행마다 `data/models/model_c/run-*/`에 LightGBM 모델 4개, 피처 순서와 범주 인코딩의 `manifest.json`, 월별·전체 MAE의 `metrics.json`을 저장합니다. `--models-dir`로 저장 위치를 변경할 수 있습니다.
+실행마다 `data/models/model_c/run-*/`에 모델 4개(LightGBM은 `.txt`, XGBoost는 `.ubj`), 피처 순서와 범주 인코딩의 `manifest.json`, 월별·전체 MAE의 `metrics.json`을 저장합니다. `--models-dir`로 저장 위치를 변경할 수 있습니다.
 
 **성능 검증** 탭은 설정한 모델 폴더와 공유 Drive의 `bike-ai/models/<알고리즘>/run-*/`를 조회합니다. 모델을 선택하면 학습·검증 기간, 피처와 모델 파일을 확인할 수 있습니다. 설정한 학습셋 폴더나 Drive의 `bike-ai/training_sets/`에서 같은 피처 조합의 학습 기간 이후 월을 골라 **검증 실행**을 누릅니다. **모델 비교**에서 대여량·반납량 MAE와 **실측 재고**의 60분 기준 모델 비교를 확인할 수 있습니다. 기존 모델은 재검증을 실행해 기준 모델 지표를 생성할 수 있습니다.
 
@@ -157,6 +157,18 @@ uv run --locked python -m ai_backend.training.train_model_c --profile features-b
 손실함수는 `regression_l1`(절대오차), `regression`(제곱오차), `poisson`, `huber` 중에서 선택합니다. 기존 `--rounds`도 사용할 수 있습니다. 파일과 명령줄에 반복 횟수를 모두 지정하면 두 값이 같아야 합니다. 지원하는 파라미터와 범위는 [LightGBM 설정 정의](src/ai_backend/training/lightgbm_settings.py)에서 확인할 수 있습니다.
 
 학습 후 `manifest.json`의 `training_settings`와 MLflow의 **Parameters**에서 기본값을 포함한 적용값을 확인합니다. 사용한 LightGBM 버전도 함께 기록합니다. Prefect의 **이어 실행**은 저장한 설정을 사용합니다. 설정을 바꿔 비교하려면 새 워크플로우를 시작합니다.
+
+#### XGBoost로 학습하기
+
+학습 CLI와 Prefect CLI에서 `--algorithm xgboost`를 지정합니다. 같은 월별 Parquet과 타깃별 유효 행을 사용합니다. 아래 명령은 1월로 네 모델을 학습하고 2월 실적으로 검증합니다.
+
+```powershell
+uv run --locked python -m ai_backend.training.train_model_c --algorithm xgboost --profile features-base --train-months 2024-01 --validation-start 2024-02 --validation-end 2024-02
+```
+
+기본값은 CPU 히스토그램 방식과 제곱오차입니다. `--settings xgboost.json`로 절대오차·Pseudo-Huber·Poisson 손실함수, 학습률, 반복 횟수 등을 선택할 수 있습니다. 가능한 값은 [XGBoost 설정 정의](src/ai_backend/training/xgboost_settings.py)에 있습니다.
+
+범주 사전은 학습 월에서만 만듭니다. 검증 월에 새로 나타난 대여소나 공휴일 이름은 결측 범주로 예측합니다. `--drive-root "$drive"`를 추가하면 UBJ 모델 4개, 피처 순서·범주 사전·학습 설정, 검증 결과와 MLflow 기록이 공유 Drive의 `models/xgboost/run-*/`에 게시됩니다. **성능 검증** 탭에서 같은 모델을 다시 열 수 있습니다.
 
 ### 학습 관리 업데이트 계획
 

@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
+from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -19,6 +20,7 @@ from ai_backend.training.model_c_data import (
     TARGETS,
     encoded_sql,
     feature_columns,
+    identifier,
     load_encoding,
     month_end,
     snapshot_validation_sources,
@@ -43,6 +45,24 @@ class PreparedModelCData:
     inputs: list[DatasetInput]
     encoding: dict[str, list[str]]
     categorical: list[str]
+
+    @cached_property
+    def xgboost_categories(self) -> dict[str, list]:
+        """JSON-compatible native labels fitted exclusively on this training split."""
+        categories = dict(self.encoding)
+        for column in self.categorical:
+            if column in categories:
+                continue
+            field = identifier(column)
+            values = self.db.sql(
+                f"SELECT DISTINCT {field} FROM read_parquet(?) "
+                f"WHERE {field} IS NOT NULL ORDER BY {field}",
+                params=[self.train_files],
+            ).fetchall()
+            if any(int(value) != value for (value,) in values):
+                raise ValueError(f"XGBoost 정수 범주형 열의 값을 확인하세요: {column}")
+            categories[column] = [int(value) for (value,) in values]
+        return categories
 
     @property
     def encoded_projection(self) -> tuple[str, str]:

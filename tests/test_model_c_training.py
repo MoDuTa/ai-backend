@@ -11,6 +11,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
@@ -23,6 +24,7 @@ from ai_backend.features.registry import (
     TARGET_EVIDENCE_FILES,
 )
 from ai_backend.training import evaluate_model_c as evaluation_module
+from ai_backend.training import train_model_c as training_module
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
@@ -199,6 +201,91 @@ def test_cli_settings_match_boosters_manifest_and_mlflow(tmp_path, monkeypatch):
         assert booster.dump_model()["objective"] == "huber"
         for key in ("alpha", "learning_rate", "seed", "num_threads"):
             assert f"[{key}: {config[key]}]" in raw
+
+
+def test_xgboost_bundle_preserves_predictions_with_unseen_categories(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    monkeypatch.setattr("ai_backend.training.xgboost_adapter.BATCH_ROWS", 64)
+    datasets, inventory = make_training_fixture(tmp_path)
+    profile = datasets / "features-base"
+    # No holiday occurs in January. February introduces a holiday and a new station.
+    for month in ("2024-01", "2024-02"):
+        for name in ("features", "targets"):
+            path = profile / month / f"{name}.parquet"
+            table = pq.read_table(path)
+            if month == "2024-02":
+                station_ids = [
+                    "신설" if value == "2" else value
+                    for value in table["station_no"].to_pylist()
+                ]
+                table = table.set_column(
+                    table.schema.get_field_index("station_no"),
+                    "station_no",
+                    pa.array(station_ids),
+                )
+            if name == "features":
+                holiday = None if month == "2024-01" else "설날"
+                table = table.append_column(
+                    "holiday_name", pa.array([holiday] * len(table), type=pa.string())
+                )
+            pq.write_table(table, path)
+
+    before = {}
+    batch = pa.record_batch(
+        {
+            "station_no": ["1", "신설", None],
+            "weekday": [1, 7, None],
+            "slot_10min": [45, 45, 45],
+            "holiday_name": [None, "설날", None],
+        }
+    )
+    original_scoring = training_module.xgboost_scoring
+
+    def capture_predictions(*args, **kwargs):
+        scorer = original_scoring(*args, **kwargs)
+        before.update(scorer.predict(batch))
+        return scorer
+
+    monkeypatch.setattr(training_module, "xgboost_scoring", capture_predictions)
+    drive = tmp_path / "공유"
+    drive.mkdir()
+    local = train_model_c(
+        datasets,
+        tmp_path / "모델",
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        algorithm="xgboost",
+        settings={"rounds": 3, "nthread": 1, "max_bin": 32},
+        inventory_dir=inventory,
+        tracking_dir=tmp_path / "mlflow",
+        share_drive=drive,
+        require_tracking=True,
+    )
+    runs, skipped = list_model_runs(tmp_path / "empty", drive)
+    (run,) = runs
+    assert skipped == 0 and run.version == local.name and run.algorithm == "xgboost"
+    assert run.manifest["category_values"]["station_no"] == ["1", "2"]
+    assert run.manifest["category_values"]["holiday_name"] == []
+    assert run.manifest["training_settings"]["max_bin"] == 32
+    assert run.manifest["training_rows"] == dict(
+        zip(TARGETS, [300, 300, 250, 300], strict=True)
+    )
+    assert set(before) == set(TARGETS)
+    after = restore_xgboost(run, threads=1).predict(batch)
+    for key in TARGETS:
+        assert run.files[key].suffix == ".ubj"
+        assert np.isfinite(after[key]).all()
+        assert (
+            after[key][1] == after[key][2]
+        )  # Unseen categories follow the missing branch.
+        np.testing.assert_array_equal(before[key], after[key])
+    scored = evaluate_saved_model(
+        run, datasets, "2024-02", "2024-02", inventory_dir=inventory
+    )
+    saved = json.loads((local / "metrics.json").read_text(encoding="utf-8"))
+    assert scored["overall"] == saved["overall"]
+    assert scored["overall"]["inventory_60"]["samples"] == 1
 
 
 def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:

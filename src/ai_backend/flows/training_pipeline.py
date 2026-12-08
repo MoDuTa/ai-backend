@@ -51,8 +51,8 @@ from ai_backend.preprocessing.rental_10min import (
     write_months,
 )
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
+from ai_backend.training.evaluate_model_c import restore_xgboost
 from ai_backend.training.lightgbm_io import load_lightgbm_model
-from ai_backend.training.lightgbm_settings import load_lightgbm_settings
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import (
     Operator,
@@ -65,6 +65,10 @@ from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
     Selection,
     train_model_c,
+)
+from ai_backend.training.training_settings import (
+    TRAINING_ALGORITHMS,
+    load_training_settings,
 )
 
 TRANSIENT_ERRORS = {errno.EAGAIN, errno.EIO, errno.ETIMEDOUT, errno.ECONNRESET}
@@ -309,16 +313,17 @@ def checked_model(
     }
     # Legacy requests and bundles only recorded rounds. A new request must have
     # a bundle that records its complete settings before it can reuse or publish it.
+    if run.algorithm != request.algorithm:
+        raise ValueError("저장 모델의 알고리즘이 워크플로우 요청과 일치하지 않습니다.")
     if "training_settings" in run.manifest:
         settings_match = (
             run.manifest["training_settings"]
             == request.with_resolved_settings().settings
         )
     else:
-        settings_match = request.settings is None
+        settings_match = request.algorithm == "lightgbm" and request.settings is None
     if (
         not settings_match
-        or run.algorithm != "lightgbm"
         or run.profile != request.profile
         or run.training_months != training
         or run.validation_months != validation
@@ -347,6 +352,7 @@ def train_workflow_model(
             rental_dir=drive / RENTAL_COUNTS,
             rounds=request.rounds,
             settings=request.settings,
+            algorithm=request.algorithm,
             progress=lambda event: job.update_step("train", message=event.message),
             operator=request.operator,
             tracking_dir=Path(request.tracking),
@@ -378,15 +384,21 @@ def validate_and_publish(
             raise ValueError(
                 "검증 기간의 지표 또는 완료된 MLflow 기록을 확인할 수 없습니다."
             )
+        if export["params"].get("algorithm") != run.algorithm:
+            raise ValueError("MLflow와 저장 모델의 알고리즘이 일치하지 않습니다.")
         settings = run.manifest.get("training_settings")
         if settings is not None and any(
             export["params"].get(key) != str(value) for key, value in settings.items()
         ):
             raise ValueError("MLflow와 저장 모델의 학습 설정이 일치하지 않습니다.")
-        for target, path in run.files.items():
-            model = load_lightgbm_model(path)
-            if model.feature_name() != list(run.columns):
-                raise ValueError(f"모델 피처가 저장된 정의와 다릅니다. {path.name}")
+        if run.algorithm == "xgboost":
+            restore_xgboost(run, settings["nthread"])
+        else:
+            for path in run.files.values():
+                model = load_lightgbm_model(path)
+                if model.feature_name() != list(run.columns):
+                    raise ValueError(f"모델 피처가 저장된 정의와 다릅니다. {path.name}")
+        for target in run.files:
             if not any(
                 point["step"] == 0
                 and point["value"] == report["overall"][target]["mae"]
@@ -480,7 +492,12 @@ def main() -> None:
     )
     parser.add_argument("--prepare-missing", action="store_true")
     parser.add_argument("--rounds", type=int)
-    parser.add_argument("--settings", type=Path, help="LightGBM 학습 설정 JSON 경로")
+    parser.add_argument(
+        "--algorithm", choices=TRAINING_ALGORITHMS, help="학습 알고리즘 (기본 lightgbm)"
+    )
+    parser.add_argument(
+        "--settings", type=Path, help="선택한 알고리즘의 학습 설정 JSON 경로"
+    )
     args = parser.parse_args()
     try:
         if args.resume:
@@ -488,6 +505,7 @@ def main() -> None:
                 any(
                     value is not None
                     for value in (
+                        args.algorithm,
                         args.settings,
                         args.rounds,
                         args.drive_root,
@@ -531,7 +549,8 @@ def main() -> None:
                     args.rounds,
                     operator.id,
                     operator.name,
-                    settings=load_lightgbm_settings(args.settings)
+                    algorithm=args.algorithm or "lightgbm",
+                    settings=load_training_settings(args.settings)
                     if args.settings
                     else None,
                 ),

@@ -1,13 +1,16 @@
-"""Validated settings shared by Model C training, stored runs and workflow retries."""
+"""Validated LightGBM settings shared by Model C training, stored runs and retries."""
 
-import json
-import math
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
-from pathlib import Path
 
-DEFAULT_ROUNDS = 120
+from ai_backend.training.settings_schema import (
+    DEFAULT_ROUNDS,
+    NumericSetting,
+    SettingsSchema,
+    load_training_settings,
+)
+
+load_lightgbm_settings = load_training_settings
 LIGHTGBM_OBJECTIVES = {
     "regression_l1": "절대오차 (MAE)",
     "regression": "제곱오차 (MSE)",
@@ -15,42 +18,6 @@ LIGHTGBM_OBJECTIVES = {
     "poisson": "Poisson",
 }
 _FIXED_SETTINGS = {"metric": "mae", "force_col_wise": True, "verbosity": -1}
-_INT32_MAX = 2**31 - 1
-
-
-@dataclass(frozen=True)
-class NumericSetting:
-    """The default determines the JSON type; search ranges are suggestions for tuning."""
-
-    label: str
-    default: int | float
-    minimum: int | float
-    maximum: int | float | None = None
-    open_minimum: bool = False
-    search_range: tuple[int | float, int | float] | None = None
-    objective: str | None = None
-    advanced: bool = False
-
-    def validate(self, name: str, value: object) -> int | float:
-        if isinstance(self.default, int):
-            if type(value) is not int or not (-(2**31) <= value <= _INT32_MAX):
-                raise ValueError(f"{name}은 32비트 정수여야 합니다.")
-        else:
-            if type(value) not in (float, int):
-                raise ValueError(f"{name}은 유한한 숫자여야 합니다.")
-            try:
-                value = float(value)
-            except OverflowError as exc:
-                raise ValueError(f"{name}은 유한한 숫자여야 합니다.") from exc
-            if not math.isfinite(value):
-                raise ValueError(f"{name}은 유한한 숫자여야 합니다.")
-        if value < self.minimum or (self.open_minimum and value == self.minimum):
-            limit = "초과" if self.open_minimum else "이상"
-            raise ValueError(f"{name}은 {self.minimum} {limit}여야 합니다.")
-        if self.maximum is not None and value > self.maximum:
-            raise ValueError(f"{name}은 {self.maximum} 이하여야 합니다.")
-        return value
-
 
 # sklearn 별칭과 네이티브 파라미터가 섞여도 저장 형식은 항상 오른쪽 키를 사용한다.
 _ALIASES = {
@@ -139,20 +106,16 @@ LIGHTGBM_NUMERIC_SETTINGS = {
     ),
 }
 
-
-def load_lightgbm_settings(path: Path) -> dict:
-    """Load an overrides object from a UTF-8 JSON file, including PowerShell BOMs."""
-    try:
-        settings = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        raise ValueError(
-            f"LightGBM 설정 JSON을 읽을 수 없습니다 ({path}): {exc}"
-        ) from exc
-    if not isinstance(settings, dict):
-        raise ValueError(  # noqa: TRY004 -- invalid JSON document content
-            f"LightGBM 설정 JSON에는 설정 이름과 값으로 구성된 객체가 필요합니다 ({path})."
-        )
-    return settings
+_LIGHTGBM_SCHEMA = SettingsSchema(
+    algorithm="LightGBM",
+    objectives=LIGHTGBM_OBJECTIVES,
+    default_objective="regression_l1",
+    objective_aliases={"mae": "regression_l1", "mse": "regression"},
+    aliases=_ALIASES,
+    numeric=LIGHTGBM_NUMERIC_SETTINGS,
+    fixed=_FIXED_SETTINGS,
+    thread_key="num_threads",
+)
 
 
 def resolve_lightgbm_settings(
@@ -161,49 +124,9 @@ def resolve_lightgbm_settings(
     rounds: int | None = None,
     threads: int | None = None,
 ) -> dict:
-    """Resolve overrides, aliases and run options to one JSON-serializable effective config."""
-    if settings is not None and not isinstance(settings, Mapping):
-        raise ValueError("LightGBM 설정은 설정 이름과 값으로 구성된 객체여야 합니다.")
-    items = list(settings.items()) if settings is not None else []
-    if rounds is not None:
-        items.append(("rounds", rounds))
-    if threads is not None:
-        items.append(("num_threads", threads))
-
-    overrides = {}
-    for key, value in items:
-        name = _ALIASES.get(key, key)
-        if name in LIGHTGBM_NUMERIC_SETTINGS:
-            value = LIGHTGBM_NUMERIC_SETTINGS[name].validate(name, value)
-            if name == "max_depth" and value <= 0:
-                value = -1
-        elif name == "objective":
-            if isinstance(value, str):
-                value = value.strip().lower()
-                value = {"mae": "regression_l1", "mse": "regression"}.get(value, value)
-            if not isinstance(value, str) or value not in LIGHTGBM_OBJECTIVES:
-                raise ValueError(
-                    f"지원하는 objective는 {', '.join(LIGHTGBM_OBJECTIVES)}입니다."
-                )
-        elif name in _FIXED_SETTINGS:
-            fixed = _FIXED_SETTINGS[name]
-            if type(value) is not type(fixed) or value != fixed:
-                raise ValueError(f"{name}은 {fixed!r} 고정 설정입니다.")
-        else:
-            raise ValueError(f"지원하지 않는 LightGBM 설정입니다. {key}")
-        if name in overrides and overrides[name] != value:
-            raise ValueError(f"{name} 설정이 서로 다르게 지정됐습니다.")
-        overrides[name] = value
-
-    objective = overrides.get("objective", "regression_l1")
-    effective = {"objective": objective, **_FIXED_SETTINGS}
-    for name, rule in LIGHTGBM_NUMERIC_SETTINGS.items():
-        if rule.objective is None or rule.objective == objective:
-            effective[name] = overrides.get(name, rule.default)
-        elif name in overrides:
-            raise ValueError(
-                f"{name}은 {rule.objective} 손실함수에서만 사용할 수 있습니다."
-            )
+    effective = _LIGHTGBM_SCHEMA.resolve(settings, rounds=rounds, threads=threads)
+    if effective["max_depth"] <= 0:
+        effective["max_depth"] = -1
     if (effective["bagging_fraction"] < 1) != (effective["bagging_freq"] > 0):
         raise ValueError(
             "행 샘플링은 bagging_fraction < 1과 bagging_freq > 0을 함께 지정해야 합니다."
