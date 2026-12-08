@@ -56,6 +56,22 @@ def test_reader_refreshes_running_trial_and_preserves_real_ranking(
     assert tuning_studies.StudyReader(folder, "demo").read() == done
 
 
+@pytest.mark.parametrize("status", ["PARTIAL", "FAILED", "INTERRUPTED", "COMPLETE"])
+def test_terminal_reader_refreshes_trials_before_polling_stops(
+    tmp_path, monkeypatch, status
+):
+    reader = tuning_studies.StudyReader(tmp_path, "race")
+    reader.database.parent.mkdir()
+    reader.database.touch()
+    monkeypatch.setattr(tuning_studies, "load_local_study", Mock())
+    old = {"status": status, "remaining_trials": 1, "ranking": []}
+    final = {**old, "ranking": [{"trial": 1, "score": 0.5}]}
+    summary = Mock(side_effect=[old, final])
+    monkeypatch.setattr(tuning_studies, "study_summary", summary)
+    assert reader.read() == final
+    assert summary.call_count == 2
+
+
 def test_history_lists_only_named_studies_and_handles_unreadable_database(tmp_path):
     (tmp_path / "unpublished").mkdir()
     (tmp_path / "notes.txt").write_text("memo")

@@ -452,17 +452,33 @@ def dashboard(
             bool(selection and effective and not busy and region_field.value == SEOUL)
         )
 
-    async def execute_training() -> None:
+    async def execute_training(*, resume: bool = False) -> None:
         nonlocal busy
-        if busy or selection is None or region_field.value != SEOUL:
+        if busy or region_field.value != SEOUL:
             return
         tuning = settings.mode == "optuna"
+        saved = tuning_view.resumable_study if resume and tuning else None
+        if (resume and saved is None) or (not resume and selection is None):
+            return
         busy = True
         run_button.disable()
-        run_button.props("loading")
+        action = tuning_view.resume_button if resume else run_button
+        action.props("loading")
         controls.props("inert")
         try:
-            if tuning:
+            if saved is not None:
+                drive = source_root
+                path = await locate_study_inputs(saved, selected_dataset_root)
+                current = tuning_view.resumable_study
+                if (
+                    drive != source_root
+                    or region_field.value != SEOUL
+                    or not current
+                    or current["study_uuid"] != saved["study_uuid"]
+                ):
+                    return
+                await tuning_view.resume(current, Path(path), operator, tracking_dir)
+            elif tuning:
                 await tuning_view.start(
                     selected_dataset_root,
                     selection,
@@ -479,7 +495,7 @@ def dashboard(
         finally:
             busy = False
             controls.props(remove="inert")
-            run_button.props(remove="loading")
+            action.props(remove="loading")
             update_summary()
             if not tuning and tabs.value == "training":
                 await refresh_training_failures()
@@ -623,7 +639,7 @@ def dashboard(
                         .mark("effective-settings")
                     )
                 run_button = ui.button(
-                    "학습 시작", icon="play_arrow", on_click=execute_training
+                    "학습 시작", icon="play_arrow", on_click=lambda: execute_training()
                 )
                 run_button.props("unelevated no-caps").disable()
 
@@ -671,7 +687,10 @@ def dashboard(
                     show_progress = progress_panel()
                     refresh_training_failures = training_failure_history(tracking_dir)
                 tuning_view = TuningWorkspace(
-                    tuning_dir, apply_trial, get_drive=lambda: source_root
+                    tuning_dir,
+                    apply_trial,
+                    get_drive=lambda: source_root,
+                    on_resume=lambda: execute_training(resume=True),
                 )
             with picker:
                 training_datasets()

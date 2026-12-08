@@ -21,6 +21,7 @@ from ai_backend.training.model_catalog import read_model_run
 from ai_backend.training.run_history import publish_run
 from ai_backend.training.study_sharing import read_shared_study
 from ai_backend.training.train_model_c import Selection, train_model_c
+from ai_backend.training.tuning_space import build_tuning_space
 from ai_backend.training.tuning_storage import load_local_study
 from ai_backend.ui.dashboard import dashboard
 from ai_backend.ui.model_c_results import tuning_improvement
@@ -57,6 +58,77 @@ def test_study_location_requires_all_feature_and_target_versions_in_one_copy(tmp
     assert study_dataset_location(study, candidates) == "drive"
     candidates["drive"]["2024-01"][0].write_bytes(b"old features")
     assert study_dataset_location(study, candidates) is None
+
+
+def test_dashboard_resumes_only_remaining_trials_with_saved_inputs(
+    tmp_path, monkeypatch
+):
+    datasets, _ = make_training_fixture(tmp_path)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    studies = tmp_path / "studies"
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "mlflow"))
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    interrupted = tuner.tune_model_c(
+        datasets,
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        build_tuning_space(
+            "lightgbm", ranges={"rounds": [1, 2]}, fixed_settings={"num_threads": 1}
+        ),
+        storage_dir=studies,
+        study_name="resume-demo",
+        n_trials=2,
+        selection_metric="mse",
+        sampler="random",
+        seed=13,
+        timeout_seconds=180,
+        on_trial_end=lambda study, trial: study.stop(),
+    )
+    before = tuner.study_summary(interrupted)
+    assert before["status"] == "PARTIAL" and before["remaining_trials"] == 1
+    page = partial(
+        dashboard, drive, datasets, tmp_path / "models", tmp_path / "jobs", studies
+    )
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.tab, content="학습").click()
+            user.find(marker="mode-optuna").click()
+            await user.should_see("resume-demo", retries=100)
+            user.find(marker="open-study").click()
+            await user.should_see("일부 완료", retries=100)
+            targets = datasets / "features-base/2024-02/targets.parquet"
+            offline = targets.rename(targets.with_suffix(".syncing"))
+            user.find(marker="resume-study").click()
+            await user.should_see("학습셋을 찾지 못했습니다", retries=100)
+            assert len(load_local_study(studies, "resume-demo").trials) == 1
+            offline.rename(targets)
+            user.find(marker="resume-study").click()
+            user.find(marker="resume-study").trigger("click")
+            await user.should_see("2 / 2 Trial 처리", retries=600)
+            await user.should_see("탐색 완료", retries=600)
+            [resume] = user.find(marker="resume-study").elements
+            assert not resume.enabled
+
+    with prefect_test_harness():
+        asyncio.run(exercise())
+    assert [db.parent.name for db in studies.glob("*/study.sqlite3")] == ["resume-demo"]
+    after = tuner.study_summary(load_local_study(studies, "resume-demo"))
+    for key in (
+        "study_uuid",
+        "datasets",
+        "sampler",
+        "seed",
+        "timeout_seconds",
+        "search_space",
+        "selection_metric",
+        "n_trials",
+    ):
+        assert after[key] == before[key]
+    assert after["status"] == "COMPLETE" and after["remaining_trials"] == 0
+    assert after["trials"][:1] == before["trials"]
+    assert [trial["number"] for trial in after["trials"]] == [0, 1]
 
 
 def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypatch):
@@ -219,6 +291,8 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
                 shared.set_value(next(iter(shared.options)))
             user.find(marker="open-shared-study").click()
             await user.should_see("탐색 완료", retries=100)
+            [resume] = user.find(marker="resume-study").elements
+            assert not resume.enabled
             [picker] = user.find(marker="recommended-trial").elements
             assert len(picker.options) == 2
             second = list(picker.options)[1]

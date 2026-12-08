@@ -1,6 +1,6 @@
 """Follow local Optuna runs and open or publish completed versions on the team Drive."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,7 +17,7 @@ from ai_backend.training.study_sharing import (
     read_shared_study,
 )
 from ai_backend.training.train_model_c import Selection
-from ai_backend.training.tuning_space import TuningSpace
+from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
 from ai_backend.ui.tuning_results import TuningResults
 from ai_backend.ui.tuning_studies import StudyReader, list_local_studies
 
@@ -28,6 +28,8 @@ class TuningWorkspace:
         storage: Path,
         apply_trial: Callable[[dict, dict], None],
         get_drive: Callable[[], Path | None] = lambda: None,
+        *,
+        on_resume: Callable[[], Awaitable[None]] | None = None,
     ):
         self.get_drive = get_drive
         self.shared_open = False
@@ -59,6 +61,13 @@ class TuningWorkspace:
                         .props("outline no-caps")
                         .mark("open-study")
                     )
+                    self.resume_button = (
+                        ui.button("이어 실행", icon="play_arrow", on_click=on_resume)
+                        .props("outline no-caps")
+                        .mark("resume-study")
+                    )
+                    self.resume_button.set_visibility(on_resume is not None)
+                    self.studies.on_value_change(lambda: self._drive_controls())
                 self.share_button = (
                     ui.button(
                         "완료 Study를 Drive에 공유",
@@ -97,7 +106,22 @@ class TuningWorkspace:
             ui.timer(0.01, self.refresh, once=True)
         self.timer.active = visible and self.reader is not None
 
+    @property
+    def resumable_study(self) -> dict | None:
+        report = self.snapshot
+        if (
+            report
+            and not self.active_name
+            and not self.shared_open
+            and self.studies.value == report["study_id"]
+            and report["status"] != "COMPLETE"
+            and report["remaining_trials"] > 0
+        ):
+            return report
+        return None
+
     def _drive_controls(self) -> None:
+        self.resume_button.set_enabled(self.resumable_study is not None)
         connected = self.get_drive() is not None
         self.shared.set_enabled(connected and not self.active_name)
         self.open_shared_button.set_enabled(
@@ -302,6 +326,26 @@ class TuningWorkspace:
             self._drive_controls()
         self.timer.active = watching and self.visible
 
+    async def resume(
+        self, report: dict, dataset_dir: Path, operator: Operator, tracking_dir: Path
+    ) -> None:
+        validation = report["validation_months"]
+        await self.start(
+            dataset_dir,
+            Selection(
+                report["profile"],
+                tuple(report["training_months"]),
+                validation[0],
+                validation[-1],
+            ),
+            tuning_space_from_config(report["algorithm"], report["search_space"]),
+            report["n_trials"],
+            report["selection_metric"],
+            operator,
+            tracking_dir,
+            saved=report,
+        )
+
     async def start(
         self,
         dataset_dir: Path,
@@ -311,8 +355,10 @@ class TuningWorkspace:
         metric: str,
         operator: Operator,
         tracking_dir: Path,
+        *,
+        saved: dict | None = None,
     ) -> None:
-        name = f"study-{uuid4().hex}"
+        name = saved["study_id"] if saved else f"study-{uuid4().hex}"
         self.request += 1
         self.shared_open = False
         self.active_name = name
@@ -323,7 +369,17 @@ class TuningWorkspace:
         self.studies.disable()
         self.refresh_button.disable()
         self.info.set_text("")
-        self.panel.start(name, space.algorithm, metric, trials)
+        resume_options = {}
+        if saved:
+            resume_options = {
+                "resume": True,
+                "sampler": saved["sampler"],
+                "seed": saved["seed"],
+                "timeout_seconds": saved.get("timeout_seconds"),
+            }
+            self.panel.update(saved, active=True)
+        else:
+            self.panel.start(name, space.algorithm, metric, trials)
         ui.run_javascript(f"getHtmlElement({self.container.id})?.scrollIntoView()")
         self.timer.activate()
         report = None
@@ -339,6 +395,7 @@ class TuningWorkspace:
                 selection_metric=metric,
                 tracking_dir=tracking_dir,
                 operator=operator,
+                **resume_options,
             )
         except NoRankedTrials as exc:
             report = exc.summary
@@ -350,7 +407,17 @@ class TuningWorkspace:
             OptunaError,
             PrefectException,
         ) as exc:
-            self.panel.error(redact_user_home(str(exc)))
+            # Recover the persisted trials if the flow stopped before returning its report.
+            reader, self.reader = self.reader, None
+            error = redact_user_home(str(exc))
+            try:
+                report = await run.io_bound(reader.read)
+            except (OSError, ValueError):
+                report = None
+            if report is None:
+                self.panel.error(error)
+            else:
+                ui.notify(error, type="warning")
         finally:
             self.reader = None
             self.timer.deactivate()

@@ -60,7 +60,12 @@ class StudyReader:
                     self._identity = identity
                 # Optuna refreshes unfinished/new trials and caches terminal trial rows.
                 report = study_summary(self._study)
-                if report.get("status") == "COMPLETE" and report["remaining_trials"]:
+                if report.get("status") in {
+                    "COMPLETE",
+                    "PARTIAL",
+                    "FAILED",
+                    "INTERRUPTED",
+                }:
                     # Finalization can land between Optuna's trials and metadata queries.
                     report = study_summary(self._study)
                 # The initialized DB is visible before its first execution status is written.
