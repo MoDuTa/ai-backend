@@ -1,0 +1,167 @@
+"""Single-writer local Optuna storage. Only completed reports belong on shared Drive."""
+
+import re
+import sqlite3
+from contextlib import closing, contextmanager
+from ntpath import isreserved
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+import optuna
+from optuna.trial import TrialState
+from sqlalchemy.pool import NullPool
+
+
+def _study_dir(root: Path, name: str) -> Path:
+    if (
+        not isinstance(name, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", name)
+        or isreserved(name)
+    ):
+        raise ValueError(
+            "Study ID는 영문·숫자로 시작하는 96자 이하의 영문·숫자·하이픈·밑줄이어야 합니다."
+        )
+    return root / name
+
+
+def _storage(path: Path, *, new: bool = False) -> optuna.storages.RDBStorage:
+    # Fresh connections let Windows close the database even when the Study object survives.
+    url_path = path.resolve().as_posix().replace("{", "{{").replace("}", "}}")
+    return optuna.storages.RDBStorage(
+        f"sqlite:///{url_path}",
+        engine_kwargs={"poolclass": NullPool},
+        skip_table_creation=not new,
+    )
+
+
+def load_local_study(storage_dir: Path, study_name: str) -> optuna.Study:
+    """Open an existing study for inspection without acquiring its writer lease."""
+    path = _study_dir(storage_dir, study_name) / "study.sqlite3"
+    if not path.is_file():
+        raise FileNotFoundError(f"저장된 Study가 없습니다. {study_name}")
+    try:
+        return optuna.load_study(study_name=study_name, storage=_storage(path))
+    except KeyError as exc:
+        raise FileNotFoundError(f"저장된 Study가 없습니다. {study_name}") from exc
+
+
+def count_budgeted_trials(study: optuna.Study) -> int:
+    """Completed evaluations and failed candidates count; interrupted attempts can retry."""
+    interrupted = set(study.user_attrs.get("interrupted_trial_numbers", ()))
+    return sum(
+        trial.state.is_finished()
+        and trial.number not in interrupted
+        and not trial.user_attrs.get("interrupted", False)
+        for trial in study.get_trials(deepcopy=False)
+    )
+
+
+def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
+    saved = study.user_attrs
+    adjustable = {"n_trials", "planned_trial_fits", "timeout_seconds"}
+    if resume:
+        # Only a study interrupted before its first trial can have partially written metadata.
+        has_trials = bool(study.get_trials(deepcopy=False))
+        changed = [
+            key
+            for key, value in metadata.items()
+            if key not in adjustable
+            and (key in saved or has_trials)
+            and (key not in saved or saved[key] != value)
+        ]
+        if changed:
+            raise ValueError(
+                "저장된 Study와 실행 조건이 다릅니다. " + ", ".join(changed)
+            )
+        if metadata["n_trials"] < saved.get("n_trials", 0):
+            raise ValueError("재개 시 전체 Trial 목표를 줄일 수 없습니다.")
+
+    if "study_uuid" not in saved:
+        study.set_user_attr("study_uuid", uuid4().hex)
+    for key, value in metadata.items():
+        if key not in saved or saved[key] != value:
+            study.set_user_attr(key, value)
+
+    # A process kill leaves RUNNING trials. With the writer lease, none is still executing.
+    stale = study.get_trials(deepcopy=False, states=(TrialState.RUNNING,))
+    if stale:
+        interrupted = set(saved.get("interrupted_trial_numbers", ()))
+        interrupted.update(t.number for t in stale)
+        study.set_user_attr("interrupted_trial_numbers", sorted(interrupted))
+        for trial in stale:
+            study.tell(trial.number, state=TrialState.FAIL)
+
+
+@contextmanager
+def open_tuning_study(
+    storage_dir: Path | None, study_name: str | None, resume: bool, metadata: dict
+):
+    if resume and (study_name is None or storage_dir is None):
+        raise ValueError("재개 시 로컬 저장 경로와 Study ID가 필요합니다.")
+    name = study_name if study_name is not None else f"study-{uuid4().hex}"
+    sampler_type = {
+        "random": optuna.samplers.RandomSampler,
+        "tpe": optuna.samplers.TPESampler,
+    }[metadata["sampler"]]
+    options = {
+        "study_name": name,
+        "sampler": sampler_type(seed=metadata["seed"]),
+        "pruner": optuna.pruners.NopPruner(),
+    }
+    if storage_dir is None:
+        study = optuna.create_study(direction="minimize", **options)
+        _configure(study, metadata, resume=False)
+        yield study
+        return
+
+    folder = _study_dir(storage_dir, name)
+    path = folder / "study.sqlite3"
+    if resume and not path.is_file():
+        raise FileNotFoundError(f"저장된 Study가 없습니다. {name}")
+    folder.mkdir(parents=True, exist_ok=True)
+    # Keep Optuna's database available to readers. SQLite releases this separate
+    # file's write lock automatically on interpreter exit, including a process kill.
+    with closing(sqlite3.connect(folder / "writer.lock", timeout=0)) as lease:
+        try:
+            lease.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                raise ValueError(
+                    f"다른 실행에서 이 Study를 사용 중입니다. {name}"
+                ) from exc
+            raise
+        if not resume and path.exists():
+            raise FileExistsError(
+                f"같은 ID의 Study가 있습니다. 재개를 선택하세요. {name}"
+            )
+        if not resume:
+            # Publish the named database only when its schema and input contract are
+            # durable. A crash during initialization must not reserve an unusable ID.
+            with TemporaryDirectory(prefix=".init-", dir=folder) as scratch:
+                staging_path = Path(scratch) / path.name
+                storage = _storage(staging_path, new=True)
+                try:
+                    study = optuna.create_study(
+                        storage=storage, direction="minimize", **options
+                    )
+                    _configure(study, metadata, resume=False)
+                finally:
+                    storage.remove_session()
+                staging_path.replace(path)
+
+        storage = _storage(path)
+        try:
+            try:
+                study = optuna.load_study(storage=storage, **options)
+            except KeyError as exc:
+                raise FileNotFoundError(f"저장된 Study가 없습니다. {name}") from exc
+            if resume:
+                # Sampler RNG is not persisted by Optuna. Use a new, reproducible
+                # stream rather than drawing the original startup candidates again.
+                offset = len(study.get_trials(deepcopy=False))
+                study.sampler = sampler_type(seed=(metadata["seed"] + offset) % 2**32)
+                _configure(study, metadata, resume=True)
+            yield study
+        finally:
+            storage.remove_session()

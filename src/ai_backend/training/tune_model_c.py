@@ -31,7 +31,7 @@ from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
     prepare_model_c_data,
 )
-from ai_backend.training.run_history import dataset_reference
+from ai_backend.training.run_history import dataset_reference, local_tracking_dir
 from ai_backend.training.train_model_c import (
     MODEL_LABELS,
     Selection,
@@ -43,7 +43,8 @@ from ai_backend.training.training_settings import (
     load_training_settings,
     training_schema,
 )
-from ai_backend.training.tuning_space import TuningSpace, build_tuning_space
+from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
+from ai_backend.training.tuning_storage import count_budgeted_trials, open_tuning_study
 
 
 class _TrialFailure(Exception):
@@ -93,6 +94,14 @@ def tune_model_c(
     seed: int = 42,
     timeout_seconds: float | None = None,
     progress: Callable[[str], None] | None = None,
+    storage_dir: Path | None = None,
+    study_name: str | None = None,
+    resume: bool = False,
+    expected_datasets: dict[str, str] | None = None,
+    on_study_ready: Callable[[optuna.Study], None] | None = None,
+    on_trial_end: Callable[[optuna.Study, optuna.trial.FrozenTrial], None]
+    | None = None,
+    on_study_exit: Callable[[optuna.Study, str], None] | None = None,
 ) -> optuna.Study:
     """Fit four regressors per trial. A separate final fit can use the recommended settings."""
     metric = normalize_selection_metric(selection_metric)
@@ -106,11 +115,7 @@ def tune_model_c(
         or timeout_seconds <= 0
     ):
         raise ValueError("탐색 제한 시간은 양의 유한한 초 단위 값이어야 합니다.")
-    samplers = {
-        "tpe": optuna.samplers.TPESampler,
-        "random": optuna.samplers.RandomSampler,
-    }
-    if sampler not in samplers:
+    if sampler not in {"random", "tpe"}:
         raise ValueError("Sampler는 tpe 또는 random을 선택하세요.")
     notify = progress if progress is not None else lambda _: None
     sources = output_profiles(dataset_dir).get(selection.profile, {})
@@ -131,6 +136,7 @@ def tune_model_c(
         validation,
         threads=space.fixed_settings[schema.thread_key],
         progress=lambda month: notify(f"{month} 입력 준비"),
+        expected_datasets=expected_datasets,
     ) as data:
         for label, counts in (
             ("학습", data.training_rows),
@@ -141,12 +147,6 @@ def tune_model_c(
                     f"{label} 표본이 없어 공통 설정을 비교할 수 없습니다. {', '.join(missing)}"
                 )
 
-        study = optuna.create_study(
-            study_name=f"study-{uuid4().hex}",
-            direction="minimize",
-            sampler=samplers[sampler](seed=seed),
-            pruner=optuna.pruners.NopPruner(),
-        )
         metadata = {
             "region": SEOUL,
             "profile": selection.profile,
@@ -170,14 +170,19 @@ def tune_model_c(
             "optuna_version": optuna.__version__,
             "code_version": code_version(),
         }
-        for key, value in metadata.items():
-            study.set_user_attr(key, value)
 
         def objective(trial: optuna.Trial) -> float:
-            notify(
-                f"Trial {trial.number} 시작 · {space.algorithm} 모델 {bundle_size}개"
-            )
-            return _evaluate_trial(trial, data, space, metric)
+            try:
+                notify(
+                    f"Trial {trial.number} 시작 · {space.algorithm} 모델 {bundle_size}개"
+                )
+                return _evaluate_trial(trial, data, space, metric)
+            except _TrialFailure:
+                raise  # An evaluated but invalid candidate consumes one Trial.
+            except BaseException as exc:
+                trial.set_user_attr("interrupted", True)
+                trial.set_user_attr("error", str(exc) or type(exc).__name__)
+                raise
 
         def finished(current: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
             if trial.state == TrialState.COMPLETE:
@@ -189,15 +194,42 @@ def tune_model_c(
                     f"Trial {trial.number} {trial.state.name} · {trial.user_attrs.get('error', '')}"
                 )
 
-        study.optimize(
-            objective,
-            n_trials=n_trials,
-            timeout=timeout_seconds,
-            n_jobs=1,
-            callbacks=[finished],
-            catch=(_TrialFailure,),
-        )
-        return study
+            if on_trial_end is not None:
+                on_trial_end(current, trial)
+
+        with open_tuning_study(storage_dir, study_name, resume, metadata) as study:
+            study.set_user_attr("status", "RUNNING")
+            try:
+                if on_study_ready is not None:
+                    on_study_ready(study)
+                notify(f"Study {study.study_name} · 전체 목표 {n_trials} Trial")
+                remaining = n_trials - count_budgeted_trials(study)
+                if remaining > 0:
+                    study.optimize(
+                        objective,
+                        n_trials=remaining,
+                        timeout=timeout_seconds,
+                        n_jobs=1,
+                        callbacks=[finished],
+                        catch=(_TrialFailure,),
+                    )
+                if count_budgeted_trials(study) < n_trials:
+                    status = "PARTIAL"
+                elif study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)):
+                    status = "COMPLETE"
+                else:
+                    status = "FAILED"
+            except KeyboardInterrupt:
+                status = "INTERRUPTED"
+                raise
+            except BaseException:
+                status = "FAILED"
+                raise
+            finally:
+                study.set_user_attr("status", status)
+                if on_study_exit is not None:
+                    on_study_exit(study, status)
+            return study
 
 
 def study_summary(study: optuna.Study) -> dict:
@@ -209,16 +241,26 @@ def study_summary(study: optuna.Study) -> dict:
         if trial.state == TrialState.COMPLETE
     }
     attrs = study.user_attrs
+    if "selection_metric" not in attrs:
+        raise ValueError("Study의 실행 설정이 아직 저장되지 않았습니다.")
+    interrupted = set(attrs.get("interrupted_trial_numbers", []))
+    interrupted.update(t.number for t in trials if t.user_attrs.get("interrupted"))
+    states = {
+        t.number: "INTERRUPTED" if t.number in interrupted else t.state.name
+        for t in trials
+    }
+    used = sum(t.state.is_finished() and t.number not in interrupted for t in trials)
     ranked = rank_reports(records, attrs["selection_metric"])
     return {
         "study_id": study.study_name,
         **attrs,
-        "trial_counts": dict(Counter(trial.state.name for trial in trials)),
+        "trial_counts": dict(Counter(states.values())),
+        "remaining_trials": max(0, attrs["n_trials"] - used),
         "ranking": [{"trial": number, "score": score} for number, score in ranked],
         "trials": [
             {
                 "number": t.number,
-                "state": t.state.name,
+                "state": states[t.number],
                 "score": t.value,
                 "duration_seconds": t.duration.total_seconds()
                 if t.duration is not None
@@ -232,58 +274,95 @@ def study_summary(study: optuna.Study) -> dict:
 
 
 def main() -> None:
+    from ai_backend.flows.tuning_pipeline import NoRankedTrials, run_tuning_flow
+    from ai_backend.training.tuning_storage import load_local_study
+
     parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--study-name", help="새로 만들 Study 이름")
+    action.add_argument("--resume", metavar="STUDY", help="저장된 Study를 이어 실행")
+    action.add_argument(
+        "--show-study", metavar="STUDY", help="저장된 상태와 Trial 순위 조회"
+    )
+    parser.add_argument("--storage-dir", type=Path, default=Path("data/optuna"))
+    tracking = parser.add_mutually_exclusive_group()
+    tracking.add_argument("--tracking-dir", type=Path, default=local_tracking_dir())
+    tracking.add_argument("--no-mlflow", action="store_true")
     parser.add_argument("--dataset-dir", type=Path, default=Path("data/training_sets"))
-    parser.add_argument("--profile", required=True)
-    parser.add_argument("--train-months", nargs="+", required=True)
-    parser.add_argument("--validation-start", required=True)
-    parser.add_argument("--validation-end", required=True)
-    parser.add_argument("--algorithm", choices=TRAINING_ALGORITHMS, default="lightgbm")
+    parser.add_argument("--profile")
+    parser.add_argument("--train-months", nargs="+")
+    parser.add_argument("--validation-start")
+    parser.add_argument("--validation-end")
+    parser.add_argument("--algorithm", choices=TRAINING_ALGORITHMS)
     parser.add_argument(
         "--space", type=Path, help="손실함수 후보, 탐색 범위 및 고정값을 담은 JSON"
     )
-    parser.add_argument("--trials", type=int, default=20)
-    parser.add_argument("--selection-metric", choices=SELECTION_METRICS, default="mae")
-    parser.add_argument("--sampler", choices=["tpe", "random"], default="tpe")
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--trials", type=int, help="이 Study의 총 Trial 목표")
+    parser.add_argument("--selection-metric", choices=SELECTION_METRICS)
+    parser.add_argument("--sampler", choices=("tpe", "random"))
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--timeout-seconds", type=float)
     args = parser.parse_args()
     try:
-        options = load_training_settings(args.space) if args.space else {}
-        if options.pop("algorithm", args.algorithm) != args.algorithm:
-            raise ValueError("탐색 공간의 알고리즘이 --algorithm과 다릅니다.")
-        if unknown := options.keys() - {
-            "objectives",
-            "ranges",
-            "fixed_settings",
-            "choices",
-        }:
-            raise ValueError(
-                f"알 수 없는 탐색 설정입니다. {', '.join(sorted(unknown))}"
-            )
-        study = tune_model_c(
-            args.dataset_dir,
-            Selection(
-                args.profile,
-                tuple(args.train_months),
-                args.validation_start,
-                args.validation_end,
-            ),
-            build_tuning_space(args.algorithm, **options),
-            n_trials=args.trials,
-            selection_metric=args.selection_metric,
-            sampler=args.sampler,
-            seed=args.seed,
-            timeout_seconds=args.timeout_seconds,
-            progress=lambda msg: print(msg, file=sys.stderr, flush=True),
+        if args.show_study:
+            report = study_summary(load_local_study(args.storage_dir, args.show_study))
+            print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+            return
+        if args.resume:
+            saved = load_local_study(args.storage_dir, args.resume).user_attrs
+            if not saved.get("validation_months"):
+                raise ValueError("Study의 실행 설정이 아직 저장되지 않았습니다.")
+        else:
+            saved = {}
+        algorithm = args.algorithm or saved.get("algorithm", "lightgbm")
+        options = (
+            load_training_settings(args.space)
+            if args.space
+            else saved.get("search_space")
         )
-        result = study_summary(study)
-        print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
-        if not result["ranking"]:
-            parser.exit(
-                1, "순위를 산출한 Trial이 없습니다. 결과의 실패 사유를 확인하세요.\n"
+        validation = saved.get("validation_months", [None])
+        selection = Selection(
+            args.profile or saved.get("profile"),
+            tuple(args.train_months or saved.get("training_months", [])),
+            args.validation_start or validation[0],
+            args.validation_end or validation[-1],
+        )
+        if not all(
+            (
+                selection.profile,
+                selection.training,
+                selection.validation_start,
+                selection.validation_end,
             )
-    except (OSError, ValueError, duckdb.Error) as exc:
+        ):
+            parser.error("새 Study에는 피처 조합, 학습 월과 검증 기간이 필요합니다.")
+        name = args.resume or args.study_name or f"study-{uuid4().hex}"
+        print(f"Optuna Study · {name}", file=sys.stderr, flush=True)
+        try:
+            report = run_tuning_flow(
+                args.dataset_dir,
+                selection,
+                tuning_space_from_config(algorithm, options),
+                storage_dir=args.storage_dir,
+                study_name=name,
+                resume=bool(args.resume),
+                n_trials=saved.get("n_trials", 20)
+                if args.trials is None
+                else args.trials,
+                selection_metric=args.selection_metric
+                or saved.get("selection_metric", "mae"),
+                sampler=args.sampler or saved.get("sampler", "tpe"),
+                seed=saved.get("seed", 42) if args.seed is None else args.seed,
+                timeout_seconds=args.timeout_seconds,
+                tracking_dir=None if args.no_mlflow else args.tracking_dir,
+            )
+        except NoRankedTrials as exc:
+            print(
+                json.dumps(exc.summary, ensure_ascii=False, indent=2, allow_nan=False)
+            )
+            parser.exit(1, f"튜닝 오류 · {exc}\n")
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    except (OSError, ValueError, RuntimeError, duckdb.Error) as exc:
         parser.exit(1, f"튜닝 오류 · {exc}\n")
 
 

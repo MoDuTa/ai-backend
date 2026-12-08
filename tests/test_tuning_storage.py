@@ -1,0 +1,151 @@
+"""Exercise durable study identity, budgets and recovery on real monthly datasets."""
+
+from functools import partial
+
+import pyarrow.parquet as pq
+import pytest
+from test_model_c_training import make_training_fixture
+
+from ai_backend.training import tune_model_c as tuning
+from ai_backend.training.train_model_c import Selection
+from ai_backend.training.tuning_space import build_tuning_space
+from ai_backend.training.tuning_storage import (
+    count_budgeted_trials,
+    load_local_study,
+    open_tuning_study,
+)
+
+
+@pytest.fixture
+def search(tmp_path):
+    datasets, _ = make_training_fixture(tmp_path)
+    selection = Selection("features-base", ("2024-01",), "2024-02", "2024-02")
+    space = build_tuning_space(
+        "lightgbm", ranges={}, fixed_settings={"rounds": 1, "num_threads": 1}
+    )
+    return partial(
+        tuning.tune_model_c,
+        datasets,
+        selection,
+        space,
+        storage_dir=tmp_path / "실험",
+        study_name="test-1",
+        n_trials=2,
+    )
+
+
+def test_persistent_study_resumes_remaining_trials_and_validates_compatibility(search):
+    folder = search.keywords["storage_dir"]
+    events = []
+
+    def first_done(study, trial):
+        events.append(trial.number)
+        study.stop()
+
+    partial_study = search(on_trial_end=first_done)
+    old_trial = partial_study.trials[0]
+    assert events == [0] and partial_study.user_attrs["status"] == "PARTIAL"
+    uid = partial_study.user_attrs["study_uuid"]
+    assert (folder / "test-1" / "study.sqlite3").is_file()
+
+    with pytest.raises(FileExistsError):
+        search()
+    with pytest.raises(ValueError, match="selection_metric"):
+        search(resume=True, selection_metric="mse")
+    with pytest.raises(ValueError, match="목표"):
+        search(resume=True, n_trials=1)
+    resumed = search(
+        resume=True, on_trial_end=lambda _, trial: events.append(trial.number)
+    )
+    assert resumed.user_attrs["study_uuid"] == uid
+    assert resumed.user_attrs["status"] == "COMPLETE"
+    assert count_budgeted_trials(resumed) == 2 and events == [0, 1]
+    assert resumed.trials[0] == old_trial
+    search(resume=True, on_trial_end=lambda *_: pytest.fail("budget already reached"))
+    extended = search(resume=True, n_trials=3)
+    assert len(extended.trials) == 3
+    assert load_local_study(folder, "test-1").best_value == extended.best_value
+
+    targets = search.args[0] / "features-base" / "2024-02" / "targets.parquet"
+    table = pq.read_table(targets)
+    pq.write_table(table, targets, compression="gzip")
+    with pytest.raises(ValueError, match="datasets"):
+        search(resume=True, n_trials=3)
+    assert load_local_study(folder, "test-1").trials == extended.trials
+
+
+def test_killed_trial_is_retained_and_receives_a_replacement(search):
+    study = search(n_trials=1)
+    old_trial = study.trials[0]
+    # ask() leaves the same durable RUNNING record as a worker killed mid-objective.
+    orphan = study.ask()
+    resumed = search(resume=True, n_trials=2)
+    assert [t.state.name for t in resumed.trials] == ["COMPLETE", "FAIL", "COMPLETE"]
+    assert resumed.trials[0] == old_trial
+    summary = tuning.study_summary(resumed)
+    assert summary["trial_counts"] == {"COMPLETE": 2, "INTERRUPTED": 1}
+    assert summary["trials"][orphan.number]["state"] == "INTERRUPTED"
+    assert summary["remaining_trials"] == 0
+    assert resumed.user_attrs["interrupted_trial_numbers"] == [orphan.number]
+    assert count_budgeted_trials(resumed) == 2
+
+
+def test_interrupt_releases_writer_and_retries_unfinished_candidate(
+    search, monkeypatch
+):
+    original = tuning._evaluate_trial
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(tuning, "_evaluate_trial", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        search(n_trials=1)
+    stopped = load_local_study(search.keywords["storage_dir"], "test-1")
+    assert stopped.user_attrs["status"] == "INTERRUPTED"
+    assert stopped.trials[0].user_attrs["interrupted"]
+    monkeypatch.setattr(tuning, "_evaluate_trial", original)
+    resumed = search(resume=True, n_trials=1)
+    assert len(resumed.trials) == 2 and count_budgeted_trials(resumed) == 1
+    summary = tuning.study_summary(resumed)
+    assert summary["trials"][0]["state"] == "INTERRUPTED"
+    assert summary["remaining_trials"] == 0
+    assert resumed.best_trial.number == 1
+
+
+def test_single_writer_and_explicit_resume(tmp_path):
+    metadata = {"sampler": "tpe", "seed": 42, "n_trials": 1}
+    with (
+        pytest.raises(FileNotFoundError),
+        open_tuning_study(tmp_path, "missing", True, metadata),
+    ):
+        pytest.fail("unknown study")
+    with pytest.raises(ValueError, match="Study ID"):
+        load_local_study(tmp_path, "../outside")
+    with open_tuning_study(tmp_path, "a", False, metadata) as current:
+        with (
+            pytest.raises(ValueError, match="사용 중"),
+            open_tuning_study(tmp_path, "a", True, metadata),
+        ):
+            pytest.fail("second writer")
+        assert load_local_study(tmp_path, "a").user_attrs == current.user_attrs
+
+
+def test_interrupted_initialization_allows_a_fresh_attempt(tmp_path, monkeypatch):
+    from ai_backend.training import tuning_storage
+
+    metadata = {"sampler": "random", "seed": 42, "n_trials": 1}
+    with monkeypatch.context() as patch:
+
+        def interrupt(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        patch.setattr(tuning_storage, "_configure", interrupt)
+        with (
+            pytest.raises(KeyboardInterrupt),
+            open_tuning_study(tmp_path, "new", False, metadata),
+        ):
+            pytest.fail("initialization was interrupted")
+    assert not (tmp_path / "new" / "study.sqlite3").exists()
+    with open_tuning_study(tmp_path, "new", False, metadata) as study:
+        assert study.user_attrs["seed"] == 42

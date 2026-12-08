@@ -27,10 +27,13 @@ ai-backend/
 │  │  ├─ evaluate_model_c.py     # 저장된 모델로 월별 데이터 재검증
 │  │  ├─ train_model_c.py        # 모델 C 학습·검증과 파일 저장
 │  │  ├─ tuning_space.py         # 알고리즘별 Optuna 탐색 범위 및 조건 검증
+│  │  ├─ tuning_storage.py       # 로컬 SQLite Study 저장·재개
+│  │  ├─ tuning_tracking.py      # MLflow Study와 Trial 실행 기록
 │  │  └─ tune_model_c.py         # 한 Study에서 네 회귀 모델의 공통 설정 탐색
 │  ├─ prediction/       # 최신 입력 조회, 모델 추론 및 결과 저장
 │  ├─ flows/            # Prefect 워크플로와 실행 주기
 │  │  ├─ training_pipeline.py # 정제·생성·품질·학습·검증·공유 실행
+│  │  ├─ tuning_pipeline.py   # Optuna 실행 및 Prefect 재시도
 │  │  └─ workflow_state.py    # 요청과 단계별 상태·재시도 기록
 │  ├─ ui/               # NiceGUI 학습 관리 화면
 │  │  ├─ dashboard.py   # 데이터·학습·성능 검증·워크플로우 탭
@@ -222,13 +225,28 @@ uv run --locked python -m ai_backend.training.train_model_c --algorithm catboost
 uv run --locked python -m ai_backend.training.tune_model_c `
   --dataset-dir data/training_sets --profile features-base `
   --train-months 2024-01 2024-02 --validation-start 2024-03 --validation-end 2024-03 `
-  --algorithm lightgbm --selection-metric mse --trials 3 --seed 42 |
+  --study-name seoul-mse --algorithm lightgbm --selection-metric mse --trials 3 --seed 42 |
   Set-Content -Encoding utf8 -LiteralPath data/tuning-result.json
 ```
 
-진행 상황은 터미널의 표준 오류에, 완료 결과는 표준 출력의 JSON에 나옵니다. `ranking`은 선택 지표에 따라 타깃별 점수 4개의 평균이 작은 순서입니다. `trials`에는 Trial 번호, 상태, 실제 적용 설정, 월별·전체 지표, 표본 수와 실패 사유가 기록됩니다. 학습·검증에 사용한 월별 데이터의 SHA-256도 함께 저장됩니다. 이 명령은 메모리에서 Study를 실행하며 위 JSON은 완료 결과를 보관합니다.
+진행 상황은 터미널의 표준 오류에, 완료 결과는 표준 출력의 JSON에 나옵니다. `ranking`은 선택 지표에 따라 타깃별 점수 4개의 평균이 작은 순서입니다. `trials`에는 Trial 번호, 상태, 실제 적용 설정, 월별·전체 지표, 표본 수와 실패 사유가 기록됩니다. 학습·검증에 사용한 월별 데이터의 SHA-256도 함께 저장됩니다. Prefect가 탐색을 실행하며, 각 Trial은 완료되는 즉시 이 PC의 `data/optuna/<Study 이름>/study.sqlite3`에 저장됩니다. `--storage-dir`로 로컬 저장 폴더를 바꿀 수 있습니다.
 
 `--algorithm`은 `lightgbm`, `xgboost`, `catboost`를 지원합니다. 기본 Sampler는 TPE이고 `--sampler random`으로 바꿀 수 있습니다. `--timeout-seconds`는 Optuna 탐색 시간에 적용됩니다. 이미 시작한 Trial은 네 타깃을 마저 평가하므로 종료 시각이 제한 시간을 넘을 수 있습니다. 최종 테스트 월은 **성능 검증 → 독립 테스트**에서 사용합니다.
+
+같은 Study를 다른 터미널에서 조회하거나 중단 후 이어서 실행할 수 있습니다.
+
+```powershell
+uv run --locked python -m ai_backend.training.tune_model_c --show-study seoul-mse
+uv run --locked python -m ai_backend.training.tune_model_c --resume seoul-mse --trials 5
+```
+
+위 예시에서 3개가 이미 끝났다면 2개를 추가로 실행합니다. `--trials`를 생략하면 기존 목표를 채웁니다. 별도 학습셋 폴더나 Study 저장 폴더를 사용했다면 재개할 때도 `--dataset-dir`, `--storage-dir`를 지정합니다. 조회 결과의 `status`, `trial_counts`, `remaining_trials`로 진행 상황을 확인합니다. 시간 제한으로 일부만 끝난 상태는 `PARTIAL`입니다. 강제 종료로 실행 중이던 Trial은 다음 재개에서 중단으로 기록하고 남은 목표를 채웁니다. 평가에 실패한 후보는 시도 횟수에 포함합니다.
+
+재개 시 학습·검증 데이터의 체크섬, 기간, 알고리즘, 탐색 범위와 평가 지표를 대조합니다. 조건이 바뀌면 새 Study 이름으로 시작합니다. 한 Study에는 한 번에 한 실행이 기록합니다. SQLite는 각 PC의 로컬 디스크에 두고, 학습셋은 기존 Drive 경로에서도 읽을 수 있습니다.
+
+MLflow의 `moduta-model-c` 실험에서 Study는 부모 실행, 각 Trial은 자식 실행으로 표시됩니다. Trial별 적용 설정, 타깃별 검증 점수와 표본 수를 확인할 수 있습니다. 같은 Study를 재개하면 같은 부모 아래 이력을 이어 기록합니다. 저장 위치는 `MODUTA_MLFLOW_DIR` 또는 `--tracking-dir`로 지정하며, `--no-mlflow`로 로컬 Study만 기록할 수도 있습니다.
+
+월별 통합 명령 `python -m ai_backend.flows.training_pipeline`에는 `--tune-trials 3`을 추가합니다. 월별 학습셋 품질 확인·공유가 끝나면 해당 버전으로 튜닝하고, 1위 Trial의 설정으로 네 모델을 다시 학습하여 검증·게시합니다. 사용자 탐색 범위는 `--tune-space <JSON 파일>`로 전달합니다. 이 경로의 Study는 해당 워크플로우 폴더의 `studies/` 아래에 저장하며, 기존 `--resume <워크플로우 ID>`로 재개합니다. 일반 학습은 기존 옵션으로 실행합니다.
 
 `--space`에 UTF-8 JSON 파일을 주면 손실함수 후보, 고정값, 탐색 범위를 지정할 수 있습니다. 아래는 LightGBM 예시입니다. `ranges`를 지정하면 거기에 적은 수치 항목만 탐색하고, 생략하면 알고리즘 스키마의 기본 탐색 범위를 사용합니다.
 

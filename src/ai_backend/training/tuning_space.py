@@ -135,6 +135,21 @@ class TuningSpace:
             )
 
 
+def tuning_space_from_config(algorithm: str, config: Mapping | None) -> TuningSpace:
+    """Read a saved or user-supplied search space without modifying its source."""
+    options = dict(config or {})
+    if options.pop("algorithm", algorithm) != algorithm:
+        raise ValueError("탐색 공간의 알고리즘이 선택한 알고리즘과 다릅니다.")
+    if unknown := options.keys() - {
+        "objectives",
+        "ranges",
+        "fixed_settings",
+        "choices",
+    }:
+        raise ValueError(f"알 수 없는 탐색 설정입니다. {', '.join(sorted(unknown))}")
+    return build_tuning_space(algorithm, **options)
+
+
 def build_tuning_space(
     algorithm: str,
     *,

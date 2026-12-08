@@ -4,7 +4,7 @@ import argparse
 import errno
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, timedelta
 from pathlib import Path, PurePosixPath
 from socket import create_connection
@@ -71,6 +71,7 @@ from ai_backend.training.training_settings import (
     TRAINING_ALGORITHMS,
     load_training_settings,
 )
+from ai_backend.training.tuning_space import tuning_space_from_config
 
 TRANSIENT_ERRORS = {errno.EAGAIN, errno.EIO, errno.ETIMEDOUT, errno.ECONNRESET}
 
@@ -105,7 +106,7 @@ def run_stage(
         status="running",
         started_at=now().isoformat(timespec="seconds"),
         seconds=None,
-        task_attempt=task_run.run_count,
+        task_attempt=task_run.run_count or 1,
         message="",
     )
     try:
@@ -444,6 +445,67 @@ def validate_and_publish(
     return run_stage(job, "validate", work)
 
 
+def tune_workflow_settings(
+    job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
+) -> WorkflowRequest:
+    from ai_backend.flows.tuning_pipeline import run_tuning_flow
+    from ai_backend.training.tuning_storage import load_local_study
+
+    study_name = job.id.replace("workflow-", "study-", 1)
+    storage = job.path.parent / "studies"
+    training, _ = request.months()
+    saved = job.read()["steps"]["tune"]
+
+    def explore() -> tuple[bool, str]:
+        # A later publishing retry should use the selected settings, even after a code update.
+        if "best_trial" in saved:
+            if saved["datasets"] != datasets:
+                raise ValueError(
+                    "이미 선택한 Trial과 월별 데이터 버전이 다릅니다. 새 워크플로우로 실행하세요."
+                )
+            return True, f"{study_name} · Trial {saved['best_trial']} 설정 재사용"
+        try:
+            load_local_study(storage, study_name)
+        except FileNotFoundError:
+            resume = False
+        else:
+            resume = True
+        report = run_tuning_flow(
+            Path(request.datasets),
+            Selection(request.profile, training, request.start, request.end),
+            tuning_space_from_config(request.algorithm, request.tuning_space),
+            storage_dir=storage,
+            study_name=study_name,
+            resume=resume,
+            n_trials=request.tuning_trials,
+            selection_metric=request.selection_metric,
+            tracking_dir=Path(request.tracking),
+            operator=request.operator,
+            expected_datasets=datasets,
+        )
+        best = report["ranking"][0]
+        trial = next(t for t in report["trials"] if t["number"] == best["trial"])
+        job.update_step(
+            "tune",
+            study_id=study_name,
+            study_uuid=report["study_uuid"],
+            datasets=datasets,
+            best_trial=trial["number"],
+            score=best["score"],
+            training_settings=trial["training_settings"],
+        )
+        return (
+            False,
+            f"{study_name} · Trial {trial['number']} · {request.selection_metric.upper()} {best['score']:.6g}",
+        )
+
+    run_stage(job, "tune", explore)
+    selected = job.read()["steps"]["tune"]["training_settings"]
+    return replace(
+        request, settings=selected, rounds=selected["rounds"]
+    ).with_resolved_settings()
+
+
 @flow(
     name="모두타 월별 학습",
     persist_result=False,
@@ -469,6 +531,8 @@ def training_workflow(root: str, job_id: str) -> str:
         generate_month(job, request, month)
         datasets[month] = verify_month(job, request, month)
         share_month(job, request, month, datasets[month])
+    if request.tuning_trials is not None:
+        request = tune_workflow_settings(job, request, datasets)
     train_workflow_model(job, request, datasets)
     return validate_and_publish(job, request, datasets)
 
@@ -533,6 +597,12 @@ def main() -> None:
     parser.add_argument(
         "--settings", type=Path, help="선택한 알고리즘의 학습 설정 JSON 경로"
     )
+    parser.add_argument(
+        "--tune-trials", type=int, help="최종 학습 전에 탐색할 공통 설정 수"
+    )
+    parser.add_argument(
+        "--tune-space", type=Path, help="튜닝 후보 및 고정값을 담은 JSON"
+    )
     args = parser.parse_args()
     try:
         if args.resume:
@@ -551,6 +621,8 @@ def main() -> None:
                         args.validation_start,
                         args.validation_end,
                         args.features,
+                        args.tune_trials,
+                        args.tune_space,
                     )
                 )
                 or args.prepare_missing
@@ -585,6 +657,10 @@ def main() -> None:
                     args.rounds,
                     operator.id,
                     operator.name,
+                    tuning_trials=args.tune_trials,
+                    tuning_space=load_training_settings(args.tune_space)
+                    if args.tune_space
+                    else None,
                     algorithm=args.algorithm or "lightgbm",
                     selection_metric=args.selection_metric or "mae",
                     settings=load_training_settings(args.settings)

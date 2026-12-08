@@ -36,6 +36,7 @@ from ai_backend.preprocessing.migrate_regions import MANIFEST, migrate
 from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import Operator, publish_run
+from ai_backend.training.tuning_storage import load_local_study
 from ai_backend.ui import workflow_workspace as workflow_ui
 
 
@@ -87,6 +88,59 @@ def write_workflow_inputs(drive: Path) -> None:
         )
         evidence.write_parquet(str(operations))
         evidence.project("start_kst, end_kst").write_parquet(str(coverage))
+
+
+def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    request = WorkflowRequest(
+        str(drive),
+        str(tmp_path / "sets"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        True,
+        selection_metric="rmse",
+        tuning_trials=2,
+        tuning_space={
+            "ranges": {"rounds": [2, 3]},
+            "fixed_settings": {"num_threads": 1},
+        },
+    )
+    job = create_workflow(tmp_path / "workflows", request)
+    with prefect_test_harness():
+        output = training_pipeline.execute_workflow(job)
+    step = job.read()["steps"]["tune"]
+    assert step["status"] == "completed"
+
+    study = load_local_study(job.path.parent / "studies", step["study_id"])
+    assert len(study.trials) == 2
+    assert step["best_trial"] == study.best_trial.number
+    assert step["score"] == study.best_value
+    manifest = read_model_run(Path(output), "workflow").manifest
+    assert (
+        manifest["training_settings"]
+        == step["training_settings"]
+        == study.best_trial.user_attrs["training_settings"]
+    )
+    assert manifest["selection_metric"] == "rmse"
+    assert manifest["datasets"] == study.user_attrs["datasets"]
+    monkeypatch.setattr(
+        "ai_backend.flows.tuning_pipeline.run_tuning_flow",
+        lambda *a, **kw: pytest.fail("게시 재시도 시 완료한 탐색을 다시 실행했습니다."),
+    )
+    restored = training_pipeline.tune_workflow_settings(job, request, step["datasets"])
+    assert restored.settings == manifest["training_settings"]
+    assert job.read()["steps"]["tune"]["status"] == "reused"
+    changed = {**step["datasets"], "2024-06": "changed"}
+    with pytest.raises(ValueError, match="데이터 버전"):
+        training_pipeline.tune_workflow_settings(job, request, changed)
 
 
 def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None:

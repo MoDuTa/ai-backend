@@ -17,6 +17,7 @@ from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.model_c_metrics import normalize_selection_metric
 from ai_backend.training.run_history import Operator
 from ai_backend.training.training_settings import resolve_training_settings
+from ai_backend.training.tuning_space import tuning_space_from_config
 
 DEFAULT_WORKFLOWS_DIR = Path("data/workflows")
 JOB_ID = re.compile(r"workflow-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}")
@@ -25,6 +26,7 @@ LABELS = {
     "dataset": "학습셋 생성",
     "quality": "품질 확인",
     "share": "학습셋 공유",
+    "tune": "Optuna 공통 설정 탐색",
     "train": "모델 학습",
     "validate": "저장 결과 검증·공유",
 }
@@ -51,6 +53,8 @@ class WorkflowRequest:
     settings: dict | None = None
     algorithm: str = "lightgbm"
     selection_metric: str = "mae"
+    tuning_trials: int | None = None
+    tuning_space: dict | None = None
 
     def with_resolved_settings(self) -> "WorkflowRequest":
         """Pin defaults, including machine-dependent thread count, when the job is created."""
@@ -157,6 +161,15 @@ def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
     )
     if set(request.features) - known:
         raise ValueError("선택한 학습 피처를 확인하세요.")
+    if request.tuning_trials is not None:
+        if type(request.tuning_trials) is not int or request.tuning_trials < 1:
+            raise ValueError("튜닝 Trial 횟수는 1 이상의 정수여야 합니다.")
+        if request.settings is not None or request.rounds is not None:
+            raise ValueError("튜닝 시 고정값과 반복 횟수는 탐색 공간에 지정하세요.")
+        space = tuning_space_from_config(request.algorithm, request.tuning_space)
+        request = replace(request, tuning_space=space.to_dict())
+    elif request.tuning_space is not None:
+        raise ValueError("탐색 공간을 사용하려면 튜닝 Trial 횟수를 지정하세요.")
     request = request.with_resolved_settings()
     training, validation = request.months()
     created = now()
@@ -169,6 +182,8 @@ def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
         for month in (*training, *validation)
         for stage in ("prepare", "dataset", "quality", "share")
     }
+    if request.tuning_trials is not None:
+        steps["tune"] = {"status": "pending"}
     steps.update({stage: {"status": "pending"} for stage in ("train", "validate")})
     job.write(
         {
