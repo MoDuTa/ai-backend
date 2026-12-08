@@ -94,6 +94,7 @@ def write_workflow_inputs(drive: Path) -> None:
 def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
     tmp_path, monkeypatch
 ):
+    monkeypatch.setenv("MLFLOW_ENABLE_ASYNC_LOGGING", "true")
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     drive = tmp_path / "drive"
     write_workflow_inputs(drive)

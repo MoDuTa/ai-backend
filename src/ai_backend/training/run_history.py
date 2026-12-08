@@ -280,7 +280,9 @@ class TrackedRun:
                 )
         # MLflow accepts at most 1,000 metric points per batch.
         for start in range(0, len(points), 1000):
-            self.client.log_batch(self.id, metrics=points[start : start + 1000])
+            self.client.log_batch(
+                self.id, metrics=points[start : start + 1000], synchronous=True
+            )
         self.client.log_artifacts(self.id, str(folder))
         self.client.set_terminated(self.id, status="FINISHED", end_time=finished)
         write_run_export(self.client, self.id, folder / "run.json")
@@ -319,7 +321,9 @@ def tracked_run(
     run = TrackedRun(client, result.info.run_id)
     try:
         client.log_batch(
-            run.id, params=[Param(key, str(value)) for key, value in params.items()]
+            run.id,
+            params=[Param(key, str(value)) for key, value in params.items()],
+            synchronous=True,
         )
         yield run
     except BaseException as exc:
@@ -573,6 +577,7 @@ def import_run(folder: Path, directory: Path) -> str:
             client.log_batch(
                 restored.id,
                 params=[Param(key, value) for key, value in data["params"].items()],
+                synchronous=True,
             )
             metrics = [
                 Metric(key, row["value"], row["timestamp"], row["step"])
@@ -580,7 +585,9 @@ def import_run(folder: Path, directory: Path) -> str:
                 for row in history
             ]
             for start in range(0, len(metrics), 1000):
-                client.log_batch(restored.id, metrics=metrics[start : start + 1000])
+                client.log_batch(
+                    restored.id, metrics=metrics[start : start + 1000], synchronous=True
+                )
             client.log_inputs(
                 restored.id,
                 datasets=[

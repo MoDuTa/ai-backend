@@ -95,7 +95,7 @@ class TuningTracking:
         parent = run.info.run_id
         if run.info.status != "RUNNING":
             self.client.update_run(parent, status="RUNNING")
-        self.client.set_tag(parent, STUDY_STATUS, "RUNNING")
+        self.client.set_tag(parent, STUDY_STATUS, "RUNNING", synchronous=True)
         params = [
             "region",
             "profile",
@@ -107,7 +107,9 @@ class TuningTracking:
             "sampler",
             "seed",
         ]
-        self.client.log_batch(parent, params=[Param(k, str(attrs[k])) for k in params])
+        self.client.log_batch(
+            parent, params=[Param(k, str(attrs[k])) for k in params], synchronous=True
+        )
         self.client.log_dict(parent, attrs, "study_config.json")
         self.client.log_inputs(
             parent,
@@ -194,6 +196,7 @@ class TuningTracking:
             params=params,
             tags=tags,
             metrics=[Metric(k, v, end, 0) for k, v in scores.items()],
+            synchronous=True,
         )
         client.log_dict(
             run_id, {"sampled": trial.params, "resolved": settings}, "settings.json"
@@ -252,12 +255,15 @@ class TuningTracking:
                     end = int(max(ends).timestamp() * 1000)
                     self.client.log_batch(
                         self.parent,
+                        synchronous=True,
                         metrics=[
                             Metric(k, v, end, len(trials)) for k, v in metrics.items()
                         ],
                     )
                 self.client.log_dict(self.parent, summary, "study_result.json")
-                self.client.set_tag(self.parent, STUDY_STATUS, study_status)
+                self.client.set_tag(
+                    self.parent, STUDY_STATUS, study_status, synchronous=True
+                )
                 self.client.set_terminated(self.parent, status=status)
                 return self.parent
         return None

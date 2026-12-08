@@ -18,6 +18,7 @@ import pytest
 import xgboost as xgb
 from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
+from mlflow.store.tracking.sqlalchemy_store import SqlAlchemyStore
 
 from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.features.dataset_catalog import output_profiles
@@ -46,6 +47,7 @@ from ai_backend.training.model_catalog import (
     saved_report,
 )
 from ai_backend.training.run_history import (
+    EXPERIMENT,
     SOURCE_RUN_TAG,
     Operator,
     import_run,
@@ -982,7 +984,9 @@ def test_separates_external_executions_and_keeps_reports_from_copies(
     }
 
 
-@pytest.mark.parametrize("failure", ["initialize", "log_param", "log_inputs"])
+@pytest.mark.parametrize(
+    "failure", ["initialize", "log_param", "log_inputs", "settings_batch"]
+)
 def test_tracking_failure_allows_local_training_only_when_optional(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
@@ -992,6 +996,16 @@ def test_tracking_failure_allows_local_training_only_when_optional(
     drive.mkdir()
     if failure == "initialize":
         tracking.touch()
+    elif failure == "settings_batch":
+        monkeypatch.setenv("MLFLOW_ENABLE_ASYNC_LOGGING", "true")
+        original = SqlAlchemyStore.log_batch
+
+        def fail_settings(self, run_id, metrics, params, tags):
+            if any(param.key == "rounds" for param in params):
+                raise OSError("MLflow 학습 설정 저장 실패")
+            return original(self, run_id, metrics, params, tags)
+
+        monkeypatch.setattr(SqlAlchemyStore, "log_batch", fail_settings)
     else:
 
         def unavailable(*args, **kwargs) -> None:
@@ -1030,6 +1044,11 @@ def test_tracking_failure_allows_local_training_only_when_optional(
             require_tracking=True,
         )
     assert not list((tmp_path / "required").glob("run-*"))
+    if failure == "settings_batch":
+        client = tracking_client(tracking)
+        experiment = client.get_experiment_by_name(EXPERIMENT)
+        runs = client.search_runs([experiment.experiment_id])
+        assert len(runs) == 2 and all(run.info.status == "FAILED" for run in runs)
 
 
 def test_training_rejects_non_ascii_run_id(tmp_path: Path) -> None:

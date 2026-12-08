@@ -314,6 +314,7 @@ def train_model_c(
             with record_history():
                 tracking.client.log_batch(
                     tracking.id,
+                    synchronous=True,
                     params=[
                         Param(key, str(value))
                         for key, value in training_settings.items()
@@ -372,6 +373,7 @@ def train_model_c(
                     if tuning_origin is not None:
                         tracking.client.log_batch(
                             tracking.id,
+                            synchronous=True,
                             tags=[
                                 RunTag(key, value)
                                 for key, value in origin_tags(tuning_origin).items()

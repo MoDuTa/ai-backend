@@ -2,6 +2,7 @@ from uuid import uuid4
 
 import optuna
 import pytest
+from mlflow.store.tracking.sqlalchemy_store import SqlAlchemyStore
 
 from ai_backend.training import tuning_tracking
 from ai_backend.training.run_history import (
@@ -116,6 +117,45 @@ def test_sync_repairs_interrupted_writes_and_preserves_run_identity(
     another = tuning_tracking.TuningTracking(directory)
     assert another.sync(study_with_metadata(), status="KILLED") != parent
     assert len(client.search_runs([experiment])) == 5
+
+
+@pytest.mark.parametrize("failed_metric", ["validation/score", "best_score"])
+def test_async_logging_cannot_finish_before_required_scores_are_saved(
+    tmp_path, monkeypatch, failed_metric
+):
+    monkeypatch.setenv("MLFLOW_ENABLE_ASYNC_LOGGING", "true")
+    study = study_with_metadata()
+    trial = study.ask()
+    trial.set_user_attr("training_settings", {"rounds": 2})
+    study.tell(trial, 1.5)
+    tracker = tuning_tracking.TuningTracking(tmp_path)
+    original = SqlAlchemyStore.log_batch
+
+    def fail_scores(self, run_id, metrics, params, tags):
+        if any(metric.key == failed_metric for metric in metrics):
+            raise OSError("MLflow 점수 저장 실패")
+        return original(self, run_id, metrics, params, tags)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(SqlAlchemyStore, "log_batch", fail_scores)
+        with pytest.warns(RuntimeWarning, match="점수 저장 실패"):
+            assert tracker.sync(study) is None
+
+    client = tracker.client
+    assert client.get_run(tracker.parent).info.status == "RUNNING"
+    [child] = client.search_runs(
+        [tracker.experiment], f"tags.`mlflow.parentRunId` = '{tracker.parent}'"
+    )
+    assert child.info.status == (
+        "RUNNING" if failed_metric == "validation/score" else "FINISHED"
+    )
+    assert tracker.sync(study) == tracker.parent
+    assert client.get_run(tracker.parent).info.status == "FINISHED"
+    assert client.get_run(tracker.parent).data.metrics["best_score"] == 1.5
+    child = client.get_run(child.info.run_id)
+    assert child.info.status == "FINISHED" and child.data.params["rounds"] == "2"
+    assert child.data.metrics["validation/score"] == 1.5
+    assert len(client.get_metric_history(child.info.run_id, "validation/score")) == 1
 
 
 def test_unavailable_or_disabled_tracking_does_not_abort_tuning(tmp_path):
