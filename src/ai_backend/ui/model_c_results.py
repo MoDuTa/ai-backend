@@ -1,5 +1,6 @@
 """Render live training progress and saved Model C comparisons."""
 
+import math
 import re
 from asyncio import Lock
 from collections.abc import Awaitable, Callable
@@ -311,6 +312,105 @@ def comparable_flow_scores(
     return ranked, ""
 
 
+def tuning_improvement(
+    first: dict, second: dict, metric: str
+) -> tuple[dict | None, str]:
+    """Compare a default and a tuned model on exactly the same independent observations."""
+    if any(r.get("evaluation_kind") != "independent_test" for r in (first, second)):
+        return None, "두 모델을 같은 독립 테스트 월로 평가하세요."
+    paired = {}
+    for report in (first, second):
+        source = report.get("comparison_model")
+        if not isinstance(source, dict) or source.get("role") not in (
+            "default",
+            "tuned",
+        ):
+            return (
+                None,
+                "기본 설정 또는 원본 Trial과 학습 데이터 버전을 확인할 수 없습니다.",
+            )
+        paired[source["role"]] = report
+    if paired.keys() != {"default", "tuned"}:
+        return None, "기본 설정 모델 한 개와 튜닝 모델 한 개를 선택하세요."
+    conditions = paired["default"]["comparison_model"].get("conditions")
+    if (
+        not isinstance(conditions, dict)
+        or "datasets" not in conditions
+        or conditions != paired["tuned"]["comparison_model"].get("conditions")
+    ):
+        return (
+            None,
+            "알고리즘·라이브러리 버전·피처·학습 표본 또는 학습·검증 데이터 버전이 다릅니다.",
+        )
+    if any(
+        paired["default"].get(key) != paired["tuned"].get(key)
+        for key in ("model_training_months", "model_validation_months")
+    ):
+        return None, "모델 학습 또는 튜닝 검증 기간이 다릅니다."
+    for report in paired.values():
+        context = report.get("comparison_context") or {}
+        if any(
+            context.get(field) != conditions.get(field)
+            for field in ("region", "profile", "target_basis")
+        ):
+            return (
+                None,
+                "독립 테스트의 지역·피처·정답 기준이 모델 학습 기록과 다릅니다.",
+            )
+        test_months = report.get("evaluation_months")
+        training = report.get("model_training_months")
+        validation = report.get("model_validation_months")
+        if (
+            not training
+            or not validation
+            or not test_months
+            or sorted(test_months) != sorted(report["monthly"])
+            or min(test_months) <= max(*training, *validation)
+        ):
+            return (
+                None,
+                "학습과 튜닝 검증 이후의 독립 테스트 기간을 확인할 수 없습니다.",
+            )
+    scores, reason = comparable_flow_scores(paired, metric)
+    if reason:
+        return None, reason
+    values = dict(scores)
+    baseline = values["default"]
+    if baseline == 0:
+        return {
+            **values,
+            "improvement_pct": None,
+        }, "기본 설정 점수가 0이라 개선율을 계산할 수 없습니다."
+    gain = (baseline - values["tuned"]) / baseline * 100
+    if not math.isfinite(gain):
+        return {
+            **values,
+            "improvement_pct": None,
+        }, "계산 범위를 벗어나 개선율을 표시할 수 없습니다."
+    return {**values, "improvement_pct": gain}, ""
+
+
+def tuning_improvement_panel(selected: dict[str, dict], metric: str) -> None:
+    ui.label("기본 설정 대비 튜닝 개선율").classes("font-semibold")
+    if len(selected) != 2:
+        ui.label(
+            "같은 알고리즘의 기본 설정 모델과 튜닝 모델의 독립 테스트 기록을 한 개씩 선택하세요."
+        ).classes("subtle")
+        return
+    result, reason = tuning_improvement(*selected.values(), metric)
+    if result is not None:
+        ui.label(
+            f"네 타깃 평균 {metric.upper()} · 기본 설정 {result['default']:.4g} · 튜닝 {result['tuned']:.4g}"
+        ).mark("tuning-baseline-scores")
+        gain = result["improvement_pct"]
+        if gain is not None:
+            ui.label(f"오차 개선율 {gain:+.2f}%").classes("font-semibold").mark(
+                "tuning-improvement"
+            )
+    if reason:
+        ui.label(reason).classes("subtle")
+
+
 def flow_score_table(
     selected: dict[str, dict], labels: dict[str, str], metric: str
 ) -> None:
@@ -389,6 +489,15 @@ def comparison_panel(
             key: f"{label} · {TARGET_BASIS_LABELS.get(reports[key].get('target_basis'), '정답 기준 미기록')}"
             for key, label in labels.items()
         }
+        for key, report in reports.items():
+            source = report.get("comparison_model", {})
+            if source.get("role") == "default":
+                labels[key] += " · 기본 설정"
+            elif (
+                source.get("role") == "tuned"
+                and type(source.get("trial_number")) is int
+            ):
+                labels[key] += f" · 튜닝 Trial #{source['trial_number']}"
         initial = latest if latest in reports else next(iter(reports))
         initial_inventory = (
             reports[initial]
@@ -448,9 +557,9 @@ def comparison_panel(
             selected = [key for key in selected_runs.value or [] if key in reports]
             score_table.clear()
             with score_table:
-                flow_score_table(
-                    {run: reports[run] for run in selected}, labels, score_metric.value
-                )
+                comparisons = {key: reports[key] for key in selected}
+                flow_score_table(comparisons, labels, score_metric.value)
+                tuning_improvement_panel(comparisons, score_metric.value)
             bases = {reports[run].get("target_basis") for run in selected}
             notice = ""
             if len(bases - {None}) > 1:

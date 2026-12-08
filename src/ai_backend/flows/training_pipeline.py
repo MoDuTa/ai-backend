@@ -62,6 +62,7 @@ from ai_backend.training.run_history import (
     read_run_export,
     redact_user_home,
 )
+from ai_backend.training.study_sharing import publish_study, read_shared_study
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
     Selection,
@@ -71,6 +72,7 @@ from ai_backend.training.training_settings import (
     TRAINING_ALGORITHMS,
     load_training_settings,
 )
+from ai_backend.training.tuning_origin import origin_tags, trial_origin
 from ai_backend.training.tuning_space import tuning_space_from_config
 
 TRANSIENT_ERRORS = {errno.EAGAIN, errno.EIO, errno.ETIMEDOUT, errno.ECONNRESET}
@@ -333,9 +335,16 @@ def checked_model(
         or run.manifest.get("run_id") != job.model_id
         or run.manifest.get("rounds") != request.rounds
         or actual != expected
+        or run.manifest.get("tuning_origin") != _workflow_origin(job, request)
     ):
         raise ValueError("저장 모델의 요청 설정 또는 데이터 버전이 일치하지 않습니다.")
     return folder
+
+
+def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | None:
+    if request.tuning_trials is None:
+        return None
+    return job.read()["steps"]["tune"].get("tuning_origin")
 
 
 @task(name="모델 C 학습", cache_policy=NO_CACHE, persist_result=False)
@@ -363,6 +372,7 @@ def train_workflow_model(
             run_id=job.model_id,
             expected_datasets=datasets,
             require_tracking=True,
+            tuning_origin=_workflow_origin(job, request),
         )
         return False, saved.name
 
@@ -390,6 +400,14 @@ def validate_and_publish(
             )
         if export["params"].get("algorithm") != run.algorithm:
             raise ValueError("MLflow와 저장 모델의 알고리즘이 일치하지 않습니다.")
+        origin = run.manifest.get("tuning_origin")
+        if origin is not None and any(
+            export["tags"].get(key) != value
+            for key, value in origin_tags(origin).items()
+        ):
+            raise ValueError(
+                "MLflow와 저장 모델의 원본 Study·Trial이 일치하지 않습니다."
+            )
         settings = run.manifest.get("training_settings")
         if settings is not None and any(
             export["params"].get(key) != str(value) for key, value in settings.items()
@@ -449,6 +467,7 @@ def tune_workflow_settings(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> WorkflowRequest:
     from ai_backend.flows.tuning_pipeline import run_tuning_flow
+    from ai_backend.training.tune_model_c import study_summary
     from ai_backend.training.tuning_storage import load_local_study
 
     study_name = job.id.replace("workflow-", "study-", 1)
@@ -457,46 +476,76 @@ def tune_workflow_settings(
     saved = job.read()["steps"]["tune"]
 
     def explore() -> tuple[bool, str]:
-        # A later publishing retry should use the selected settings, even after a code update.
-        if "best_trial" in saved:
+        drive = Path(request.drive)
+        reused = "best_trial" in saved
+        if reused:
             if saved["datasets"] != datasets:
                 raise ValueError(
                     "이미 선택한 Trial과 월별 데이터 버전이 다릅니다. 새 워크플로우로 실행하세요."
                 )
-            return True, f"{study_name} · Trial {saved['best_trial']} 설정 재사용"
-        try:
-            load_local_study(storage, study_name)
-        except FileNotFoundError:
-            resume = False
+            number = saved["best_trial"]
+            pinned = saved.get("tuning_origin")
+            if pinned is None and (Path(request.models) / job.model_id).is_dir():
+                # A pre-provenance bundle can finish its original interrupted publish.
+                return True, f"{study_name} · Trial {number} 기존 모델 게시 재개"
+            report = None
+            if pinned and pinned.get("share_digest"):
+                try:
+                    report = read_shared_study(
+                        drive, pinned["study_uuid"], pinned["share_digest"]
+                    )
+                except FileNotFoundError:
+                    pass  # The first publish may have failed after checkpointing the selection.
+            if report is None:
+                report = study_summary(load_local_study(storage, study_name))
+            origin = trial_origin(report, number)
+            if (
+                (pinned is not None and origin != pinned)
+                or origin["study_uuid"] != saved["study_uuid"]
+                or origin["study_id"] != saved["study_id"]
+                or origin["score"] != saved["score"]
+                or origin["training_settings"] != saved["training_settings"]
+            ):
+                raise ValueError("선택해 둔 원본 Study·Trial이 변경되었습니다.")
         else:
-            resume = True
-        report = run_tuning_flow(
-            Path(request.datasets),
-            Selection(request.profile, training, request.start, request.end),
-            tuning_space_from_config(request.algorithm, request.tuning_space),
-            storage_dir=storage,
-            study_name=study_name,
-            resume=resume,
-            n_trials=request.tuning_trials,
-            selection_metric=request.selection_metric,
-            tracking_dir=Path(request.tracking),
-            operator=request.operator,
-            expected_datasets=datasets,
-        )
-        best = report["ranking"][0]
-        trial = next(t for t in report["trials"] if t["number"] == best["trial"])
+            try:
+                load_local_study(storage, study_name)
+            except FileNotFoundError:
+                resume = False
+            else:
+                resume = True
+            report = run_tuning_flow(
+                Path(request.datasets),
+                Selection(request.profile, training, request.start, request.end),
+                tuning_space_from_config(request.algorithm, request.tuning_space),
+                storage_dir=storage,
+                study_name=study_name,
+                resume=resume,
+                n_trials=request.tuning_trials,
+                selection_metric=request.selection_metric,
+                tracking_dir=Path(request.tracking),
+                operator=request.operator,
+                expected_datasets=datasets,
+            )
+            number = report["ranking"][0]["trial"]
+            origin = trial_origin(report, number)
+
+        # Persist selection *before* Drive I/O; retrying a publish never reruns Optuna.
         job.update_step(
             "tune",
-            study_id=study_name,
-            study_uuid=report["study_uuid"],
+            study_id=origin["study_id"],
+            study_uuid=origin["study_uuid"],
             datasets=datasets,
-            best_trial=trial["number"],
-            score=best["score"],
-            training_settings=trial["training_settings"],
+            best_trial=number,
+            score=origin["score"],
+            training_settings=origin["training_settings"],
+            tuning_origin=origin,
         )
+        if "share_digest" in origin and not report.get("share_digest"):
+            publish_study(drive, report)
         return (
-            False,
-            f"{study_name} · Trial {trial['number']} · {request.selection_metric.upper()} {best['score']:.6g}",
+            reused,
+            f"{study_name} · Trial {number} · {request.selection_metric.upper()} {origin['score']:.6g}",
         )
 
     run_stage(job, "tune", explore)

@@ -1,5 +1,6 @@
 """Browse saved models and evaluate them against selected validation months."""
 
+import re
 from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
@@ -29,6 +30,7 @@ from ai_backend.training.model_catalog import (
 )
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator
 from ai_backend.training.train_model_c import MODEL_LABELS
+from ai_backend.training.tuning_comparison import has_trial_reference
 from ai_backend.ui.data_workspace import COLUMN_MEANINGS
 from ai_backend.ui.model_c_results import EVALUATION_METRICS, comparison_panel
 
@@ -66,6 +68,8 @@ def validation_workspace(
     output_dir: Path,
     get_drive: Callable[[], Path | None],
     operator: Operator,
+    *,
+    open_tuning_origin: Callable[[dict], Awaitable[None]] | None = None,
 ) -> Callable[[], Awaitable[None]]:
     models: list[ModelRun] = []
     dataset_roots = {}
@@ -177,6 +181,25 @@ def validation_workspace(
                 ui.label(f"생성 시각 · {created}").classes("subtle")
             if mlflow_run := item.manifest.get("mlflow_run_id"):
                 ui.label(f"MLflow 실행 ID · {mlflow_run}").classes("subtle break-all")
+            origin = item.manifest.get("tuning_origin")
+            if has_trial_reference(origin):
+                ui.label(
+                    f"원본 Study · {origin['study_id']} · Trial #{origin['trial_number']}"
+                ).classes("font-semibold break-all").mark("model-study-origin")
+                ui.label(f"Study UUID · {origin['study_uuid']}").classes(
+                    "subtle break-all"
+                )
+                digest = origin.get("share_digest")
+                if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
+                    ui.label(f"공유 Study SHA-256 · {digest}").classes(
+                        "subtle break-all"
+                    )
+                    if open_tuning_origin is not None and get_drive() is not None:
+                        ui.button(
+                            "Drive 원본 Study 열기",
+                            icon="open_in_new",
+                            on_click=partial(open_tuning_origin, origin),
+                        ).props("outline no-caps").mark("open-origin-study")
             for label, months in (
                 ("학습 월", item.training_months),
                 ("기존 검증 월", item.validation_months),

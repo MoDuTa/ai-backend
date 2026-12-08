@@ -35,7 +35,8 @@ from ai_backend.flows.workflow_state import (
 from ai_backend.preprocessing.migrate_regions import MANIFEST, migrate
 from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
 from ai_backend.training.model_catalog import read_model_run, saved_report
-from ai_backend.training.run_history import Operator, publish_run
+from ai_backend.training.run_history import Operator, publish_run, read_run_export
+from ai_backend.training.study_sharing import read_shared_study
 from ai_backend.training.tuning_storage import load_local_study
 from ai_backend.ui import workflow_workspace as workflow_ui
 
@@ -114,10 +115,30 @@ def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
         },
     )
     job = create_workflow(tmp_path / "workflows", request)
+    # An interrupted Study publication must keep its original Trial and avoid extra fits.
+    publish = training_pipeline.publish_study
+
+    def offline(*args):
+        raise OSError("Study 공유 연결 끊김")
+
     with prefect_test_harness():
+        with monkeypatch.context() as m:
+            m.setattr(training_pipeline, "publish_study", offline)
+            with pytest.raises(RuntimeError, match="공유 연결 끊김"):
+                training_pipeline.execute_workflow(job)
+        checkpoint = job.read()["steps"]["tune"]
+        assert checkpoint["tuning_origin"]["trial_number"] == checkpoint["best_trial"]
+        assert not (tmp_path / "models" / job.model_id).exists()
+        assert training_pipeline.publish_study is publish
+        monkeypatch.setattr(
+            "ai_backend.flows.tuning_pipeline.run_tuning_flow",
+            lambda *a, **kw: pytest.fail(
+                "게시 재시도 시 완료한 탐색을 다시 실행했습니다."
+            ),
+        )
         output = training_pipeline.execute_workflow(job)
     step = job.read()["steps"]["tune"]
-    assert step["status"] == "completed"
+    assert step["status"] == "reused"
 
     study = load_local_study(job.path.parent / "studies", step["study_id"])
     assert len(study.trials) == 2
@@ -131,9 +152,23 @@ def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
     )
     assert manifest["selection_metric"] == "rmse"
     assert manifest["datasets"] == study.user_attrs["datasets"]
+    origin = manifest["tuning_origin"]
+    shared_study = read_shared_study(
+        drive, origin["study_uuid"], origin["share_digest"]
+    )
+    assert origin == checkpoint["tuning_origin"] == step["tuning_origin"]
+    assert origin["study_id"] == shared_study["study_id"] == study.study_name
+    assert origin["trial_number"] == shared_study["ranking"][0]["trial"]
+    assert origin["score"] == step["score"]
+    tags = read_run_export(Path(output))["tags"]
+    assert tags["moduta.study_id"] == study.study_name
+    assert tags["moduta.study_uuid"] == origin["study_uuid"]
+    assert tags["moduta.trial_number"] == str(origin["trial_number"])
+    assert tags["moduta.study_snapshot_sha256"] == origin["share_digest"]
+    # A later retry can recover the source from Drive even without this PC's SQLite DB.
     monkeypatch.setattr(
-        "ai_backend.flows.tuning_pipeline.run_tuning_flow",
-        lambda *a, **kw: pytest.fail("게시 재시도 시 완료한 탐색을 다시 실행했습니다."),
+        "ai_backend.training.tuning_storage.load_local_study",
+        lambda *a, **kw: pytest.fail("공유된 원본 대신 로컬 DB를 다시 열었습니다."),
     )
     restored = training_pipeline.tune_workflow_settings(job, request, step["datasets"])
     assert restored.settings == manifest["training_settings"]

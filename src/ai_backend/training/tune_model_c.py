@@ -275,6 +275,7 @@ def study_summary(study: optuna.Study) -> dict:
 
 def main() -> None:
     from ai_backend.flows.tuning_pipeline import NoRankedTrials, run_tuning_flow
+    from ai_backend.training.study_sharing import publish_study
     from ai_backend.training.tuning_storage import load_local_study
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -285,6 +286,9 @@ def main() -> None:
         "--show-study", metavar="STUDY", help="저장된 상태와 Trial 순위 조회"
     )
     parser.add_argument("--storage-dir", type=Path, default=Path("data/optuna"))
+    parser.add_argument(
+        "--share-drive", type=Path, help="완료한 Study를 공유할 Drive 루트"
+    )
     tracking = parser.add_mutually_exclusive_group()
     tracking.add_argument("--tracking-dir", type=Path, default=local_tracking_dir())
     tracking.add_argument("--no-mlflow", action="store_true")
@@ -303,10 +307,16 @@ def main() -> None:
     parser.add_argument("--seed", type=int)
     parser.add_argument("--timeout-seconds", type=float)
     args = parser.parse_args()
+
+    def output(report: dict) -> None:
+        if args.share_drive is not None:
+            report["share_digest"] = publish_study(args.share_drive, report)
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+
     try:
         if args.show_study:
             report = study_summary(load_local_study(args.storage_dir, args.show_study))
-            print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+            output(report)
             return
         if args.resume:
             saved = load_local_study(args.storage_dir, args.resume).user_attrs
@@ -361,7 +371,7 @@ def main() -> None:
                 json.dumps(exc.summary, ensure_ascii=False, indent=2, allow_nan=False)
             )
             parser.exit(1, f"튜닝 오류 · {exc}\n")
-        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+        output(report)
     except (OSError, ValueError, RuntimeError, duckdb.Error) as exc:
         parser.exit(1, f"튜닝 오류 · {exc}\n")
 

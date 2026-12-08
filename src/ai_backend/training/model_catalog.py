@@ -21,6 +21,7 @@ from ai_backend.training.model_c_metrics import (
     target_average,
 )
 from ai_backend.training.run_history import Operator
+from ai_backend.training.tuning_comparison import comparison_model
 
 ALGORITHMS = {"lightgbm": "LightGBM", "catboost": "CatBoost", "xgboost": "XGBoost"}
 EVALUATION_LABELS = {
@@ -335,6 +336,13 @@ def read_report(path: Path, profile: str) -> dict | None:
                 and set(months) == set(result["monthly"])
             ):
                 result["comparison_context"] = context
+                comparable = manifest.get("comparison_model")
+                if (
+                    result["evaluation_kind"] == "independent_test"
+                    and isinstance(comparable, dict)
+                    and comparable == report.get("comparison_model")
+                ):
+                    result["comparison_model"] = comparable
         except (OSError, AttributeError, KeyError, TypeError, ValueError):
             pass
     return result
@@ -478,6 +486,11 @@ def evaluation_reports(
                 continue
             report = read_report(artifacts / "metrics.json", run.profile)
             if report:
+                # Reloaded evaluations must still belong to the baseline/Trial used to score them.
+                if "comparison_model" in report and report[
+                    "comparison_model"
+                ] != comparison_model(run.manifest):
+                    report.pop("comparison_model")
                 operator = Operator.from_manifest(manifest)
                 kind = manifest.get("evaluation_kind")
                 phase = (

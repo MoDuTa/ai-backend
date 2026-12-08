@@ -50,6 +50,7 @@ from ai_backend.training.run_history import (
     redact_user_home,
     tracked_run,
 )
+from ai_backend.training.tuning_comparison import comparison_model
 from ai_backend.training.xgboost_adapter import xgboost_scoring
 
 
@@ -192,6 +193,8 @@ def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
         or model_selection_months(snapshot) != model_selection_months(run)
         or snapshot.manifest.get("selection_metric")
         != run.manifest.get("selection_metric")
+        or snapshot.manifest.get("tuning_origin") != run.manifest.get("tuning_origin")
+        or comparison_model(snapshot.manifest) != comparison_model(run.manifest)
     ):
         raise ValueError(
             "목록 조회 후 모델 파일이 변경됐습니다. 모델 목록을 새로고침하세요."
@@ -358,6 +361,13 @@ def evaluate_saved_model(
             ),
             **scores,
         }
+        comparable = (
+            comparison_model(model.manifest)
+            if evaluation_kind == "independent_test"
+            else None
+        )
+        if comparable is not None:
+            result["comparison_model"] = comparable
         if tracking is not None and record_to is not None:
             if progress:
                 progress("재검증 이력 저장 중")
@@ -380,6 +390,8 @@ def evaluate_saved_model(
                 "target_basis": target_basis,
                 "datasets": [dataset_reference(item) for item in inputs],
             }
+            if comparable is not None:
+                manifest["comparison_model"] = comparable
             result["evaluation_id"] = evaluation_id
             result["record_warning"] = store_evaluation(
                 record_to / "evaluations" / identity,

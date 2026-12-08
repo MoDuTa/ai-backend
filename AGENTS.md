@@ -80,6 +80,8 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 - Optuna 탐색은 [`tune_model_c`](src/ai_backend/training/tune_model_c.py)에서 월별 입력과 데이터 버전을 Study당 한 번 준비합니다. 한 Trial은 공통 설정으로 네 타깃을 학습하고 검증 월의 대여·반납 지표만 계산합니다. 테스트 월은 탐색에 전달하지 않습니다. 탐색 범위나 조건을 변경하면 [`tuning_space`](src/ai_backend/training/tuning_space.py)가 기존 알고리즘 스키마로 검증하는지, 실제 학습 횟수와 추천 점수가 일치하는지 확인합니다. 실행 방법은 [Optuna CLI](README.md#optuna로-모델-c-공통-설정-탐색)를 참고합니다.
 - Optuna의 실행 중인 Study는 각 PC의 로컬 SQLite에 저장합니다. 재개 시 데이터 버전·평가 지표·탐색 범위를 대조하고, 완료한 Trial과 중단한 시도를 구분합니다. Prefect 재시도와 MLflow 이력 변경을 검증할 때 같은 Study ID의 완료 Trial 수와 부모·자식 실행 수를 함께 확인합니다. 월별 통합 요청의 `--tune-trials`는 1위 Trial의 설정을 후속 모델 학습에 전달합니다.
 - 학습 탭은 `run_tuning_flow`로 탐색을 시작하고 로컬 Study의 Trial 상태로 진행률과 추천 순위를 표시합니다. 추천 설정을 변경할 때는 선택한 Trial의 전체 적용값이 상세 화면, 복사본, 사용자 정의 폼, 최종 모델의 manifest에서 일치하는지 확인합니다.
+- 완료 Study는 Drive의 `tuning_studies/<study_uuid>/<share_digest>/`에서 읽습니다. 재학습 결과에 원본 Study·Trial과 데이터 버전을 연결하고 로컬 MLflow와 공유 모델에서도 같은 출처를 확인합니다. 자세한 팀원 작업 순서는 [두 PC에서 튜닝 결과 공유와 기본 설정 비교](README.md#두-pc에서-튜닝-결과-공유와-기본-설정-비교)를 참고합니다.
+- 기본 설정 대비 튜닝 개선율은 같은 알고리즘과 학습 데이터 조건에서 생성한 두 모델의 같은 독립 테스트 기록으로 계산합니다. 기본 실행 또는 원본 Trial 출처를 확인할 수 없는 경우, 평가 조건이 다른 경우와 기본 점수가 0인 경우를 구분합니다.
 
 
 - 손실함수와 모델 선택 지표를 독립적으로 지정합니다. 모델 C의 네 타깃별 유효 행에서 같은 후처리로 오차를 계산한 뒤 타깃별 점수의 산술평균을 최소화합니다. 선택 지표는 MAE(기본)·MSE·RMSE이며, 타깃 하나라도 표본이 없으면 종합 점수는 `null`입니다.

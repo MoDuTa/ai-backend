@@ -24,11 +24,9 @@ from ai_backend.training.run_history import (
     redact_user_home,
     tracking_client,
 )
+from ai_backend.training.tuning_origin import STUDY_ID, STUDY_UUID, TRIAL_NUMBER
 
-STUDY_UUID = "moduta.study_uuid"
-STUDY_ID = "moduta.study_id"
 STUDY_STATUS = "moduta.study_status"
-TRIAL_NUMBER = "moduta.trial_number"
 PARENT_ID = "mlflow.parentRunId"
 TERMINAL = {
     TrialState.COMPLETE: "FINISHED",

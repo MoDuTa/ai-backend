@@ -5,16 +5,21 @@ import json
 from functools import partial
 from threading import Event
 
+import pytest
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
 from prefect.testing.utilities import prefect_test_harness
 from test_model_c_training import make_training_fixture
 from test_training_settings_ui import select_months
 
+from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.training import tune_model_c as tuner
+from ai_backend.training.evaluate_model_c import evaluate_saved_model
 from ai_backend.training.model_catalog import read_model_run
+from ai_backend.training.train_model_c import Selection, train_model_c
 from ai_backend.training.tuning_storage import load_local_study
 from ai_backend.ui.dashboard import dashboard
+from ai_backend.ui.model_c_results import tuning_improvement
 
 
 def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypatch):
@@ -25,6 +30,22 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
     monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "mlflow"))
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     page = partial(dashboard, drive, datasets, models, tmp_path / "jobs", studies)
+    for month in (datasets / "features-base").iterdir():
+        manifest = month / "manifest.json"
+        content = json.loads(manifest.read_text(encoding="utf-8"))
+        manifest.write_text(
+            json.dumps({**content, "month": month.name}), encoding="utf-8"
+        )
+        publish_monthly_dataset(month, datasets, drive)
+    pc_b = tmp_path / "b"
+    second_page = partial(
+        dashboard,
+        drive,
+        pc_b / "sets",
+        pc_b / "models",
+        pc_b / "jobs",
+        pc_b / "studies",
+    )
 
     # Keep the second trial in flight long enough to see a real intermediate DB snapshot.
     continue_trial = Event()
@@ -92,6 +113,30 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
                 local.set_value(name)
             user.find(marker="open-study").click()
             await user.should_see("탐색 완료")
+            user.find(marker="share-study").click()
+            await user.should_see("Study 공유 완료", retries=200)
+            published = list((drive / "tuning_studies").glob("*/*/study.json"))
+            assert len(published) == 1
+            digest = published[0].parent.name
+
+        # PC B has separate tracking, model and SQLite directories. It can only see
+        # PC A's study and dataset through the Drive exports.
+        monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(pc_b / "mlflow"))
+        async with user_simulation(second_page) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=50)
+            user.find(kind=ui.tab, content="학습").click()
+            user.find(marker="mode-optuna").click()
+            [shared] = user.find(marker="shared-study").elements
+            for _ in range(200):
+                if shared.options:
+                    break
+                await asyncio.sleep(0.1)
+            assert len(shared.options) == 1
+            with user:
+                shared.set_value(next(iter(shared.options)))
+            user.find(marker="open-shared-study").click()
+            await user.should_see("탐색 완료", retries=100)
             [picker] = user.find(marker="recommended-trial").elements
             assert len(picker.options) == 2
             second = list(picker.options)[1]
@@ -101,6 +146,8 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
             expected = json.loads(detail.text)
             user.find(marker="apply-trial").click()
             await user.should_see(f"불러온 설정 · {name} · Trial {second}")
+            user.find(marker="restore-study-data").click()
+            await user.should_see("재학습 시 데이터 버전 확인")
             [config] = user.find(kind=ui.expansion, content="실제 적용 설정").elements
             with user:
                 config.set_value(True)
@@ -108,11 +155,12 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
             assert json.loads(form_json.text) == expected
             user.find(kind=ui.button, content="학습 시작").click()
             await user.should_see("공유 Drive 게시 완료", retries=450)
-            return name, second, expected
+            return name, second, expected, digest
 
     with prefect_test_harness():
-        name, number, expected = asyncio.run(run())
-    [folder] = models.glob("run-*")
+        name, number, expected, digest = asyncio.run(run())
+    assert not (pc_b / "studies").exists()
+    [folder] = (pc_b / "models").glob("run-*")
     model = read_model_run(folder, "대시보드")
     study = load_local_study(studies, name)
     assert (
@@ -124,3 +172,74 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
     assert sorted(model.manifest["datasets"], key=str) == sorted(
         study.user_attrs["datasets"], key=str
     )
+
+    shared_model = read_model_run(drive / "models" / "lightgbm" / folder.name, "Drive")
+    origin = shared_model.manifest["tuning_origin"]
+    assert (origin["study_id"], origin["trial_number"], origin["share_digest"]) == (
+        name,
+        number,
+        digest,
+    )
+    assert origin == model.manifest["tuning_origin"]
+
+    # Fit the same algorithm's unmodified default and evaluate both on March,
+    # which was used by neither January training nor February tuning.
+    baseline = train_model_c(
+        datasets,
+        models,
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        selection_metric="mse",
+        tracking_dir=tmp_path / "mlflow",
+        share_drive=drive,
+    )
+    reports = [
+        evaluate_saved_model(
+            item,
+            drive / "training_sets",
+            "2024-03",
+            "2024-03",
+            evaluation_kind="independent_test",
+            selection_metric="mse",
+            record_to=(pc_b / "models" if item is shared_model else models),
+            tracking_dir=(
+                pc_b / "mlflow" if item is shared_model else tmp_path / "mlflow"
+            ),
+            share_drive=drive,
+        )
+        for item in (read_model_run(baseline, "PC A"), shared_model)
+    ]
+    assert reports[0]["comparison_context"] == reports[1]["comparison_context"]
+    difference, reason = tuning_improvement(*reports, "mse")
+    assert difference, reason
+    base, tuned = [report["target_averages"]["overall"]["mse"] for report in reports]
+    assert difference["default"] == base
+    assert difference["tuned"] == tuned
+    assert difference["improvement_pct"] == pytest.approx(100 * (base - tuned) / base)
+
+    async def inspect_shared_results():
+        async with user_simulation(second_page) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=50)
+            user.find(kind=ui.tab, content="성능 검증").click()
+            await user.should_see(shared_model.label, retries=100)
+            user.find(kind=ui.button, content=shared_model.label).click()
+            [selector] = user.find(kind=ui.select, content="비교할 평가 기록").elements
+            keys = [
+                key
+                for key in selector.options
+                if any(r["evaluation_id"] in key for r in reports)
+            ]
+            assert len(keys) == 2
+            [metric] = user.find(marker="comparison-metric").elements
+            with user:
+                selector.set_value(keys)
+                metric.set_value("mse")
+            await user.should_see(f"오차 개선율 {difference['improvement_pct']:+.2f}%")
+            user.find(marker="open-origin-study").click()
+            await user.should_see(marker="recommended-trial", retries=100)
+            [candidate] = user.find(marker="recommended-trial").elements
+            assert candidate.value == number
+            [settings] = user.find(marker="trial-settings").elements
+            assert json.loads(settings.text) == expected
+
+    asyncio.run(inspect_shared_results())

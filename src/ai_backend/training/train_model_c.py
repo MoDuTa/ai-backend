@@ -17,7 +17,7 @@ import duckdb
 import lightgbm as lgb
 import numpy as np
 import xgboost as xgb
-from mlflow.entities import Param
+from mlflow.entities import Param, RunTag
 
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.regions import SEOUL
@@ -62,6 +62,7 @@ from ai_backend.training.training_settings import (
     load_training_settings,
     resolve_training_settings,
 )
+from ai_backend.training.tuning_origin import origin_tags
 from ai_backend.training.xgboost_adapter import (
     fit_xgboost_regressor,
     xgboost_scoring,
@@ -233,6 +234,7 @@ def train_model_c(
     run_id: str | None = None,
     expected_datasets: dict[str, str] | None = None,
     require_tracking: bool = False,
+    tuning_origin: dict | None = None,
 ) -> Path:
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
     report = progress if progress is not None else lambda event: None
@@ -333,9 +335,40 @@ def train_model_c(
                 Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")
             ),
         ) as data:
+            references = [dataset_reference(item) for item in data.inputs]
+            if tuning_origin is not None:
+                # Compare actual staged inputs, including the roles and hashes of every month.
+                context = {
+                    "region": SEOUL,
+                    "profile": selection.profile,
+                    "algorithm": algorithm,
+                    "training_settings": training_settings,
+                    "selection_metric": selection_metric,
+                    "scoring_version": FLOW_SCORING_VERSION,
+                    "target_basis": data.target_basis,
+                    "training_months": list(training),
+                    "validation_months": list(validation),
+                }
+                source_data = tuning_origin.get("datasets", [])
+                if any(
+                    tuning_origin.get(key) != value for key, value in context.items()
+                ) or sorted(source_data, key=lambda row: row["name"]) != sorted(
+                    references, key=lambda row: row["name"]
+                ):
+                    raise ValueError(
+                        "원본 Study·Trial과 실제 학습 조건 또는 데이터 버전이 다릅니다."
+                    )
             if tracking is not None:
                 with record_history():
                     tracking.client.log_inputs(tracking.id, datasets=data.inputs)
+                    if tuning_origin is not None:
+                        tracking.client.log_batch(
+                            tracking.id,
+                            tags=[
+                                RunTag(key, value)
+                                for key, value in origin_tags(tuning_origin).items()
+                            ],
+                        )
             missing = [
                 MODEL_LABELS[key]
                 for key, rows in data.training_rows.items()
@@ -425,7 +458,9 @@ def train_model_c(
             "categorical": data.categorical,
             **category_metadata,
             "training_rows": data.training_rows,
-            "datasets": [dataset_reference(item) for item in data.inputs],
+            "datasets": references,
+            "default_training_settings": resolve_training_settings(algorithm),
+            **({"tuning_origin": tuning_origin} if tuning_origin is not None else {}),
             "models": model_files,
         }
         metrics = {

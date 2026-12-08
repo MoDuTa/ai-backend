@@ -350,6 +350,28 @@ class TuningResults:
         self.manual_trial = pinned
         self._show_trial()
 
+    def show_origin_trial(self, number: int | None) -> None:
+        """Show the saved model's source candidate, including one outside the current top five."""
+        if type(number) is not int:
+            raise ValueError("모델에 원본 Trial 번호가 없습니다.")
+        if number not in self.recommendations:
+            ranks = {
+                entry["trial"]: i for i, entry in enumerate(self.report["ranking"], 1)
+            }
+            if number not in ranks:
+                raise ValueError(
+                    f"공유 Study에서 완료한 Trial #{number}를 찾을 수 없습니다."
+                )
+            trial = next(t for t in self.report["trials"] if t["number"] == number)
+            self.recommendations[number] = trial
+            options = dict(self.picker.options)
+            options[number] = f"원본 Trial #{number} · {ranks[number]}위"
+            self.picker.set_options(options, value=number)
+        else:
+            self.picker.set_value(number)
+        self.manual_trial = number
+        self._show_trial()
+
     def _choose_trial(self) -> None:
         self.manual_trial = self.picker.value
         self._show_trial()

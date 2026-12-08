@@ -14,6 +14,7 @@ from ai_backend.training import tune_model_c as tuning
 from ai_backend.training.model_c_data import TARGETS
 from ai_backend.training.train_model_c import Selection
 from ai_backend.training.training_settings import resolve_training_settings
+from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.training.tuning_space import build_tuning_space
 
 
@@ -101,6 +102,53 @@ def test_study_reuses_preparation_and_trains_exactly_four_models_per_trial(
         assert trial.value == pytest.approx(expected)
         assert trial.value == validation["selection_score"]
     assert study.best_value == min(trial.value for trial in study.trials)
+
+
+def test_refit_rejects_mismatched_settings_labels_and_dataset_versions(
+    tmp_path, monkeypatch
+):
+    datasets, _ = make_training_fixture(tmp_path)
+    selection = Selection("features-base", ("2024-01",), "2024-02", "2024-02")
+    study = tuning.tune_model_c(
+        datasets,
+        selection,
+        build_tuning_space(
+            "lightgbm", ranges={}, fixed_settings={"rounds": 1, "num_threads": 1}
+        ),
+        n_trials=1,
+        sampler="random",
+    )
+    report = tuning.study_summary(study)
+    origin = trial_origin(report, 0)
+    with pytest.raises(ValueError, match="추천 Trial"):
+        trial_origin(report, 100)
+    with pytest.raises(ValueError, match="체크섬"):
+        trial_origin({**report, "share_digest": "0" * 64}, 0)
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    monkeypatch.setattr(
+        model_training,
+        "fit_model_c",
+        lambda *args, **kw: pytest.fail("입력 변경 후 모델 학습"),
+    )
+    datasets_with_changed_hash = [
+        {**origin["datasets"][0], "sha256": "c" * 64},
+        *origin["datasets"][1:],
+    ]
+    for changed in (
+        {"training_settings": {**origin["training_settings"], "rounds": 3}},
+        {"target_basis": "another-definition"},
+        {"datasets": datasets_with_changed_hash},
+    ):
+        with pytest.raises(ValueError, match="원본 Study·Trial"):
+            model_training.train_model_c(
+                datasets,
+                tmp_path / "models",
+                selection,
+                settings=origin["training_settings"],
+                tracking_dir=tmp_path / "tracking",
+                tuning_origin={**origin, **changed},
+            )
+    assert not list((tmp_path / "models").glob("run-*"))
 
 
 @pytest.mark.parametrize(
