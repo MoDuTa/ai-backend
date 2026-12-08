@@ -30,6 +30,10 @@ from ai_backend.simulation.seoul import (
 LOW = 2
 HIGH = 15
 
+# Within one second, finish earlier rides before lending their bikes again.
+# Zero-duration rides sort by trip ID, with each departure before its own return.
+OBSERVATION, EARLIER_RIDE_RETURN, ZERO_DURATION_RIDE, NEW_DEPARTURE = range(4)
+
 
 def fixed_return(obs: ReturnObservation) -> int | None:
     if obs.stock + 1 >= HIGH:
@@ -248,19 +252,21 @@ def compare(
             drive, day, cache, months=inputs.months
         ).itertuples(index=False, name=None):
             if begin <= depart < stop:
-                events.append((depart, 1, trip, origin, arrive >= depart))
+                order = ZERO_DURATION_RIDE if depart == arrive else NEW_DEPARTURE
+                events.append((depart, order, trip, False, origin, arrive >= depart))
             if begin <= arrive < stop:
-                events.append((arrive, 2, trip, destination, False))
+                order = ZERO_DURATION_RIDE if depart == arrive else EARLIER_RIDE_RETURN
+                events.append((arrive, order, trip, True, destination, False))
         observed = observations(drive, day)
         hourly = {}
         for stamp, rows in observed.groupby("observed_at_kst"):
             t = begin + stamp.hour * 3600
             if t > start:
                 hourly[t] = rows
-                events.append((t, 0, 0, 0, False))
+                events.append((t, OBSERVATION, 0, False, 0, False))
         opportunities += len(stock) * (23 if offset == 0 else 24)
-        for t, kind, trip, station, has_return in sorted(events):
-            if kind == 0:
+        for t, order, trip, is_return, station, has_return in sorted(events):
+            if order == OBSERVATION:
                 for key, value in hourly[t][["station_no", "stock_count"]].itertuples(
                     index=False, name=None
                 ):
@@ -269,7 +275,7 @@ def compare(
                         samples += 1
             else:
                 for scenario in scenarios.values():
-                    scenario.event(t, kind == 2, trip, station, has_return)
+                    scenario.event(t, is_return, trip, station, has_return)
         row = {"day": day.isoformat()}
         for key, scenario in scenarios.items():
             scenario.flush_before(stop)

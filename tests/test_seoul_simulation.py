@@ -19,6 +19,73 @@ def invalid_policy():
 
 
 @pytest.mark.parametrize(
+    ("trips", "initial", "at_nine", "missed"),
+    [
+        pytest.param(
+            [
+                ("07:50:00", 1, "08:10:30", 2),
+                ("08:10:30", 2, "08:30:00", 1),
+            ],
+            [1, 0],
+            [1, 0],
+            0,
+            id="return-and-rerent-same-bike",
+        ),
+        pytest.param(
+            [("08:10:30", 2, "08:10:30", 1)],
+            [1, 0],
+            [1, 0],
+            1,
+            id="instant-trip-from-empty-station",
+        ),
+        pytest.param(
+            [("08:10:30", 1, "08:10:30", 2)],
+            [1, 0],
+            [0, 1],
+            0,
+            id="instant-trip-with-available-bike",
+        ),
+    ],
+)
+def test_same_second_returns_and_departures(tmp_path, trips, initial, at_nine, missed):
+    day = date(2022, 1, 5)
+    station = tmp_path / STATION_SNAPSHOTS
+    station.parent.mkdir(parents=True)
+    station.write_text(
+        "snapshot_month,portal_modified_date,station_no,station_name,latitude,longitude\n"
+        "2021-11,2021-12-01,001,A,37.5,127.0\n"
+        "2021-11,2021-12-01,002,B,37.5005,127.0\n",
+        encoding="utf-8",
+    )
+    history = tmp_path / HISTORY / "2022" / "서울_2201.csv"
+    history.parent.mkdir(parents=True)
+    history.write_text(
+        "대여일시,대여 대여소번호,반납일시,반납 대여소번호,자전거번호\n"
+        + "".join(
+            f"{day} {depart},{origin},{day} {arrive},{destination},BIKE-1\n"
+            for depart, origin, arrive, destination in trips
+        ),
+        encoding="utf-8",
+    )
+    inventory = tmp_path / INVENTORY / "2022-01.parquet"
+    inventory.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "station_no": ["1", "2", "1", "2"],
+            "stock_count": initial + at_nine,
+            "observed_at_kst": pd.to_datetime(
+                [f"{day} 00:00"] * 2 + [f"{day} 09:00"] * 2
+            ),
+        }
+    ).to_parquet(inventory)
+
+    result = compare(tmp_path, day, day, tmp_path / "cache", 500, 1, 300)
+    assert result["baseline"]["missed"] == result["fixed"]["missed"] == missed
+    assert result["samples"] == 2
+    assert result["mae"] == 0
+
+
+@pytest.mark.parametrize(
     ("offer_limit", "daily_budget", "first_day_offers"),
     [
         pytest.param(3, 1500, 2, id="both-returns-eligible"),
