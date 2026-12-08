@@ -265,16 +265,18 @@ def evaluate_months(
     rental_dir: Path | None = None,
     drive_root: Path | None = None,
     selection_metric: str = "mae",
+    include_inventory: bool = True,
 ) -> dict:
+    """Score flows for every run; tuning trials can skip inventory and its historical baselines."""
     selection_metric = normalize_selection_metric(selection_metric)
     monthly, inventory_notes = {}, []
     totals = {key: StockErrors() for key in FLOW_TARGETS}
     monthly_comparison, inventory_total = {}, InventoryScores()
-    if drive_root is not None:
+    if include_inventory and drive_root is not None:
         inventory_dir = inventory_dir or drive_root / INVENTORY_COUNTS
         rental_dir = rental_dir or drive_root / RENTAL_COUNTS
     evidence = None
-    if rental_dir is not None:
+    if include_inventory and rental_dir is not None:
         rental_root = rental_dir.resolve()
         evidence_dir = rental_root.parent / "features"
         # 공용 폴더 바로 옆에 있는 별도 추출본에도 공용 수집 근거를 적용하지 않습니다.
@@ -295,6 +297,11 @@ def evaluate_months(
         if progress:
             progress(month)
         scores = score_flows(db, str(staged[month]), features)
+        monthly[month] = summarize(scores)
+        for key, errors in scores.items():
+            totals[key].merge(errors)
+        if not include_inventory:
+            continue
         inventory = InventoryScores()
         use_history = False
         try:
@@ -326,11 +333,10 @@ def evaluate_months(
             inventory = InventoryScores(candidates=inventory.candidates)
         monthly_comparison[month] = inventory.comparison()
         inventory_total.merge(inventory)
-        monthly[month] = summarize(scores)
         monthly[month]["inventory_60"] = inventory.model.report()
-        for key, errors in scores.items():
-            totals[key].merge(errors)
-    overall = {**summarize(totals), "inventory_60": inventory_total.model.report()}
+    overall = summarize(totals)
+    if include_inventory:
+        overall["inventory_60"] = inventory_total.model.report()
     target_averages = {
         "overall": {
             metric: target_average(overall, metric) for metric in SELECTION_METRICS
@@ -340,14 +346,16 @@ def evaluate_months(
             for month, row in monthly.items()
         },
     }
-    return {
+    report = {
         "monthly": monthly,
         "overall": overall,
         "target_averages": target_averages,
         "selection_metric": selection_metric,
         "selection_score": target_averages["overall"][selection_metric],
-        "inventory_notes": inventory_notes,
-        "inventory_comparison": {
+    }
+    if include_inventory:
+        report["inventory_notes"] = inventory_notes
+        report["inventory_comparison"] = {
             "history_days": HISTORY_DAYS,
             "monthly": monthly_comparison,
             "overall": inventory_total.comparison(),
@@ -355,8 +363,8 @@ def evaluate_months(
                 period: compare_methods(scores)
                 for period, scores in inventory_total.periods.items()
             },
-        },
-    }
+        }
+    return report
 
 
 def summarize(scores: dict[str, StockErrors]) -> dict[str, dict]:

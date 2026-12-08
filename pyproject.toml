@@ -16,6 +16,7 @@ dependencies = [
     "nicegui>=4.1.0",
     "numpy>=2.5.5",
     "openpyxl>=3.1.5",
+    "optuna>=5.1.0",
     "pandas>=3.1.1",
     "prefect==3.8.8",
     "pyarrow>=26.0.1",

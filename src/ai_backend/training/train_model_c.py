@@ -176,6 +176,7 @@ def score_model_c(
     threads: int,
     algorithm: str = "lightgbm",
     selection_metric: str = "mae",
+    include_inventory: bool = True,
     inventory_dir: Path | None = None,
     rental_dir: Path | None = None,
     drive_root: Path | None = None,
@@ -210,6 +211,7 @@ def score_model_c(
         rental_dir=rental_dir,
         drive_root=drive_root,
         selection_metric=selection_metric,
+        include_inventory=include_inventory,
     )
 
 

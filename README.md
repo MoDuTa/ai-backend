@@ -25,7 +25,9 @@ ai-backend/
 │  │  ├─ model_catalog.py        # 로컬·공유 Drive 모델 실행 탐색
 │  │  ├─ run_history.py          # 로컬 MLflow 실행 기록과 Drive 공유
 │  │  ├─ evaluate_model_c.py     # 저장된 모델로 월별 데이터 재검증
-│  │  └─ train_model_c.py        # 모델 C 학습·검증과 파일 저장
+│  │  ├─ train_model_c.py        # 모델 C 학습·검증과 파일 저장
+│  │  ├─ tuning_space.py         # 알고리즘별 Optuna 탐색 범위 및 조건 검증
+│  │  └─ tune_model_c.py         # 한 Study에서 네 회귀 모델의 공통 설정 탐색
 │  ├─ prediction/       # 최신 입력 조회, 모델 추론 및 결과 저장
 │  ├─ flows/            # Prefect 워크플로와 실행 주기
 │  │  ├─ training_pipeline.py # 정제·생성·품질·학습·검증·공유 실행
@@ -209,6 +211,37 @@ uv run --locked python -m ai_backend.training.train_model_c --algorithm catboost
 | 4. 워크플로우 · 구현 | Prefect로 정제 → 월별 학습셋 생성·품질 확인 → 선택한 월로 학습 → 저장 결과 검증·공유를 실행합니다. | 단계별 상태·소요 시간·오류를 확인하고 실패 원인을 해결한 뒤 **이어 실행**으로 완료된 산출물을 재사용합니다. |
 
 실행자와 모두타 모델 버전은 MLflow의 `moduta.operator_id`와 `moduta.run_id` 태그에 기록합니다. `run.json`과 `artifacts/` 구성은 [MLflow 실행 내보내기 형식](https://github.com/mlflow/mlflow-export-import/blob/master/README_export_format.md)을 따릅니다.
+
+#### Optuna로 모델 C 공통 설정 탐색
+
+기존 월별 학습셋에서 알고리즘 하나를 선택하고 네 대여·반납 모델에 함께 적용할 설정을 찾습니다. 학습·검증 월을 한 번 준비해 모든 Trial이 동일한 피처, 정답, 범주 사전을 사용합니다. 3 Trial의 탐색 비용은 최대 12회 학습입니다. 추천 설정으로 최종 번들을 만들 때 4회를 별도로 학습합니다.
+
+아래는 로컬 학습셋에 `features-base`의 2024년 1~3월이 있을 때 1~2월로 학습하고 3월 MSE로 순위를 매기는 PowerShell 예시입니다. `--dataset-dir`에는 공유 Drive의 `training_sets` 경로도 지정할 수 있습니다.
+
+```powershell
+uv run --locked python -m ai_backend.training.tune_model_c `
+  --dataset-dir data/training_sets --profile features-base `
+  --train-months 2024-01 2024-02 --validation-start 2024-03 --validation-end 2024-03 `
+  --algorithm lightgbm --selection-metric mse --trials 3 --seed 42 |
+  Set-Content -Encoding utf8 -LiteralPath data/tuning-result.json
+```
+
+진행 상황은 터미널의 표준 오류에, 완료 결과는 표준 출력의 JSON에 나옵니다. `ranking`은 선택 지표에 따라 타깃별 점수 4개의 평균이 작은 순서입니다. `trials`에는 Trial 번호, 상태, 실제 적용 설정, 월별·전체 지표, 표본 수와 실패 사유가 기록됩니다. 학습·검증에 사용한 월별 데이터의 SHA-256도 함께 저장됩니다. 이 명령은 메모리에서 Study를 실행하며 위 JSON은 완료 결과를 보관합니다.
+
+`--algorithm`은 `lightgbm`, `xgboost`, `catboost`를 지원합니다. 기본 Sampler는 TPE이고 `--sampler random`으로 바꿀 수 있습니다. `--timeout-seconds`는 Optuna 탐색 시간에 적용됩니다. 이미 시작한 Trial은 네 타깃을 마저 평가하므로 종료 시각이 제한 시간을 넘을 수 있습니다. 최종 테스트 월은 **성능 검증 → 독립 테스트**에서 사용합니다.
+
+`--space`에 UTF-8 JSON 파일을 주면 손실함수 후보, 고정값, 탐색 범위를 지정할 수 있습니다. 아래는 LightGBM 예시입니다. `ranges`를 지정하면 거기에 적은 수치 항목만 탐색하고, 생략하면 알고리즘 스키마의 기본 탐색 범위를 사용합니다.
+
+```json
+{
+  "objectives": ["mae", "poisson"],
+  "ranges": {
+    "rounds": [20, 60],
+    "learning_rate": {"low": 0.02, "high": 0.1, "log": true}
+  },
+  "fixed_settings": {"num_threads": 2}
+}
+```
 
 #### Prefect 워크플로우 실행
 
