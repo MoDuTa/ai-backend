@@ -253,7 +253,7 @@ uv run --locked python -m ai_backend.training.tune_model_c --show-study seoul-ms
 uv run --locked python -m ai_backend.training.tune_model_c --resume seoul-mse --trials 5
 ```
 
-위 예시에서 3개가 이미 끝났다면 2개를 추가로 실행합니다. `--trials`를 생략하면 기존 목표를 채웁니다. 별도 학습셋 폴더나 Study 저장 폴더를 사용했다면 재개할 때도 `--dataset-dir`, `--storage-dir`를 지정합니다. 조회 결과의 `status`, `trial_counts`, `remaining_trials`로 진행 상황을 확인합니다. 시간 제한으로 일부만 끝난 상태는 `PARTIAL`입니다. 강제 종료로 실행 중이던 Trial은 다음 재개에서 중단으로 기록하고 남은 목표를 채웁니다. 평가에 실패한 후보는 시도 횟수에 포함합니다.
+위 예시에서 3개가 이미 끝났다면 2개를 추가로 실행합니다. `--trials`를 생략하면 기존 목표를 채웁니다. `--timeout-seconds`를 생략하면 마지막으로 저장한 시간 제한을 이번 탐색에 다시 적용합니다. 예를 들어 60초로 시작하면 재개한 탐색에도 60초가 주어집니다. 재개할 때 120초를 지정하면 이후 재개에도 120초가 적용됩니다. 저장된 제한이 없으면 시간 제한 없이 진행합니다. 별도 학습셋 폴더나 Study 저장 폴더를 사용했다면 재개할 때도 `--dataset-dir`, `--storage-dir`를 지정합니다. 조회 결과의 `status`, `trial_counts`, `remaining_trials`로 진행 상황을 확인합니다. 시간 제한으로 일부만 끝난 상태는 `PARTIAL`입니다. 강제 종료로 실행 중이던 Trial은 다음 재개에서 중단으로 기록하고 남은 목표를 채웁니다. 평가에 실패한 후보는 시도 횟수에 포함합니다.
 
 재개 시 학습·검증 데이터의 체크섬, 기간, 알고리즘, 탐색 범위와 평가 지표를 대조합니다. 조건이 바뀌면 새 Study 이름으로 시작합니다. 한 Study에는 한 번에 한 실행이 기록합니다. SQLite는 각 PC의 로컬 디스크에 두고, 학습셋은 기존 Drive 경로에서도 읽을 수 있습니다.
 

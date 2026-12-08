@@ -305,7 +305,11 @@ def main() -> None:
     parser.add_argument("--selection-metric", choices=SELECTION_METRICS)
     parser.add_argument("--sampler", choices=("tpe", "random"))
     parser.add_argument("--seed", type=int)
-    parser.add_argument("--timeout-seconds", type=float)
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        help="이번 탐색의 시간 제한(초). 재개 시 생략하면 저장된 제한을 사용합니다.",
+    )
     args = parser.parse_args()
 
     def output(report: dict) -> None:
@@ -363,7 +367,9 @@ def main() -> None:
                 or saved.get("selection_metric", "mae"),
                 sampler=args.sampler or saved.get("sampler", "tpe"),
                 seed=saved.get("seed", 42) if args.seed is None else args.seed,
-                timeout_seconds=args.timeout_seconds,
+                timeout_seconds=saved.get("timeout_seconds")
+                if args.timeout_seconds is None
+                else args.timeout_seconds,
                 tracking_dir=None if args.no_mlflow else args.tracking_dir,
             )
         except NoRankedTrials as exc:

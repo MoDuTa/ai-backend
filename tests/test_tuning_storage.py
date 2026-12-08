@@ -1,9 +1,12 @@
 """Exercise durable study identity, budgets and recovery on real monthly datasets."""
 
+import json
+import sys
 from functools import partial
 
 import pyarrow.parquet as pq
 import pytest
+from prefect.testing.utilities import prefect_test_harness
 from test_model_c_training import make_training_fixture
 
 from ai_backend.training import tune_model_c as tuning
@@ -32,6 +35,41 @@ def search(tmp_path):
         study_name="test-1",
         n_trials=2,
     )
+
+
+def test_cli_resume_retains_timeout_until_explicitly_overridden(
+    search, monkeypatch, capsys
+):
+    study = search(timeout_seconds=60, on_trial_end=lambda current, _: current.stop())
+    assert study.user_attrs["status"] == "PARTIAL"
+    storage = search.keywords["storage_dir"]
+    argv = [
+        "tune_model_c",
+        "--resume",
+        study.study_name,
+        "--storage-dir",
+        str(storage),
+        "--dataset-dir",
+        str(search.args[0]),
+        "--no-mlflow",
+    ]
+    with prefect_test_harness():
+        for options, expected in (
+            ([], 60),
+            (["--timeout-seconds", "120"], 120),
+            ([], 120),
+        ):
+            monkeypatch.setattr(sys, "argv", [*argv, *options])
+            tuning.main()
+            report = json.loads(capsys.readouterr().out)
+            assert report["status"] == "COMPLETE"
+            assert report["timeout_seconds"] == expected
+            assert (
+                load_local_study(storage, study.study_name).user_attrs[
+                    "timeout_seconds"
+                ]
+                == expected
+            )
 
 
 def test_persistent_study_resumes_remaining_trials_and_validates_compatibility(search):
