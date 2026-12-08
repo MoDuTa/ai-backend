@@ -1,0 +1,443 @@
+"""Show Model C tuning progress and reuse one of the ranked trials."""
+
+import json
+from collections.abc import Callable
+
+from nicegui import ui
+
+from ai_backend.training.model_c_metrics import SELECTION_METRICS
+from ai_backend.training.run_history import redact_user_home
+from ai_backend.training.train_model_c import MODEL_LABELS
+from ai_backend.ui.training_settings_form import ALGORITHM_LABELS
+
+STUDY_STATUS = {
+    "PREPARING": "입력 준비 중",
+    "RUNNING": "탐색 중",
+    "COMPLETE": "탐색 완료",
+    "PARTIAL": "일부 완료",
+    "INTERRUPTED": "실행 중단",
+    "FAILED": "실행 실패",
+}
+TRIAL_STATUS = {
+    "RUNNING": "학습 중",
+    "COMPLETE": "성공",
+    "FAIL": "실패",
+    "INTERRUPTED": "중단",
+    "PRUNED": "조기 종료",
+    "WAITING": "대기",
+}
+
+
+def score_text(value: float | None) -> str:
+    return "—" if value is None else f"{value:.6g}"
+
+
+def trial_loss(trial: dict) -> str:
+    settings = trial.get("training_settings", {})
+    return settings.get("loss_function") or settings.get("objective", "")
+
+
+def columns(fields: dict[str, str]) -> list[dict]:
+    return [
+        {"name": key, "field": key, "label": label, "align": "left"}
+        for key, label in fields.items()
+    ]
+
+
+class TuningResults:
+    def __init__(self, on_apply: Callable[[dict, dict], None]):
+        self.on_apply = on_apply
+        self.report: dict = {}
+        self.recommendations: dict[int, dict] = {}
+        self.manual_trial: int | None = None
+        self.active = False
+        with ui.element("section").classes("dashboard-card") as self.panel:
+            with ui.row().classes("w-full items-center justify-between"):
+                ui.html("<h2>Optuna 탐색 결과</h2>")
+                self.status = ui.label().classes("font-semibold text-primary")
+            self.identity = ui.label().classes("subtle break-all")
+            self.split = ui.label().classes("subtle break-words")
+            self.progress_text = ui.label().classes("font-medium")
+            self.bar = ui.linear_progress(value=0, show_value=False).classes("w-full")
+            self.running = ui.label().classes("subtle")
+            self.feedback = ui.label().classes("text-negative text-sm")
+            self.best = ui.label().classes("font-semibold")
+            self.chart = (
+                ui.echart(
+                    {
+                        "animation": False,
+                        "tooltip": {"trigger": "axis"},
+                        "legend": {"bottom": 0},
+                        "grid": {"left": 55, "right": 28, "top": 36, "bottom": 64},
+                        "xAxis": {
+                            "type": "category",
+                            "name": "Trial",
+                            "nameLocation": "center",
+                            "nameGap": 24,
+                            "data": [],
+                        },
+                        "yAxis": {"type": "value", "scale": True},
+                        "series": [],
+                    }
+                )
+                .classes("w-full h-[250px]")
+                .mark("tuning-chart")
+            )
+            with ui.expansion("전체 Trial 이력", icon="history").classes(
+                "w-full"
+            ) as self.history:
+                self.table = (
+                    ui.table(
+                        columns=columns(
+                            {
+                                "number": "Trial",
+                                "state": "상태",
+                                "score": "검증 점수",
+                                "duration": "소요 시간",
+                                "error": "오류",
+                            }
+                        ),
+                        rows=[],
+                        row_key="number",
+                        pagination=10,
+                    )
+                    .props("flat dense wrap-cells")
+                    .classes("w-full")
+                )
+            with ui.column().classes("w-full gap-3") as self.ranked:
+                ui.label("추천 TOP 5").classes("text-lg font-semibold")
+                self.top = (
+                    ui.table(
+                        columns=columns(
+                            {
+                                "rank": "순위",
+                                "number": "Trial",
+                                "loss": "손실함수",
+                                "score": "검증 점수",
+                            }
+                        ),
+                        rows=[],
+                        row_key="number",
+                    )
+                    .props("flat bordered dense")
+                    .classes("w-full")
+                )
+                self.picker = (
+                    ui.select(
+                        {},
+                        label="사용할 추천 설정",
+                        on_change=self._choose_trial,
+                    )
+                    .props("outlined dense options-dense")
+                    .classes("w-full")
+                    .mark("recommended-trial")
+                )
+                self.metrics = (
+                    ui.table(
+                        columns=columns(
+                            {
+                                "label": "학습 타깃",
+                                "samples": "검증 표본",
+                                **{m: m.upper() for m in SELECTION_METRICS},
+                            }
+                        ),
+                        rows=[],
+                        row_key="label",
+                    )
+                    .props("flat bordered dense")
+                    .classes("w-full")
+                )
+                self.config = (
+                    ui.label()
+                    .classes("training-config-json w-full")
+                    .mark("trial-settings")
+                )
+                with ui.row().classes("w-full gap-2"):
+                    self.apply = (
+                        ui.button(
+                            "학습 설정으로 불러오기", icon="edit", on_click=self._apply
+                        )
+                        .props("unelevated no-caps")
+                        .mark("apply-trial")
+                    )
+                    self.copy = (
+                        ui.button(
+                            "추천 설정 복사", icon="content_copy", on_click=self._copy
+                        )
+                        .props("outline no-caps")
+                        .mark("copy-trial")
+                    )
+        self.clear()
+
+    def clear(self) -> None:
+        """Remove the previous study and disable stale actions during a new lookup."""
+        self.report = {}
+        self.recommendations = {}
+        self.manual_trial = None
+        self.active = False
+        self.panel.set_visibility(False)
+        for element in (
+            self.bar,
+            self.history,
+            self.ranked,
+            self.chart,
+            self.feedback,
+            self.split,
+            self.running,
+        ):
+            element.set_visibility(False)
+        for element in (
+            self.status,
+            self.identity,
+            self.progress_text,
+            self.best,
+            self.config,
+        ):
+            element.set_text("")
+        self.picker.set_options({}, value=None)
+        self.apply.disable()
+        self.copy.disable()
+
+    def start(
+        self, study_name: str, algorithm: str, selection_metric: str, n_trials: int
+    ) -> None:
+        self.clear()
+        self.update(
+            {
+                "study_id": study_name,
+                "algorithm": algorithm,
+                "selection_metric": selection_metric,
+                "status": "RUNNING",
+                "n_trials": n_trials,
+                "remaining_trials": n_trials,
+                "trial_counts": {},
+                "ranking": [],
+                "trials": [],
+            },
+            active=True,
+        )
+        self.status.set_text("입력 준비 중")
+
+    def update(self, summary: dict, *, active: bool = False) -> None:
+        """Refresh using one Optuna snapshot; the ranking and each detail share that snapshot."""
+        if self.report.get("study_id") != summary["study_id"]:
+            self.manual_trial = None
+        self.report = summary
+        self.active = active or summary["status"] in {"PREPARING", "RUNNING"}
+        self.panel.set_visibility(True)
+        label = STUDY_STATUS.get(summary["status"], summary["status"])
+        self.status.set_text(
+            "실행 중으로 기록됨"
+            if not active and summary["status"] == "RUNNING"
+            else label
+        )
+        self.feedback.set_text("")
+        self.feedback.set_visibility(False)
+        metric = summary["selection_metric"].upper()
+        algorithm = ALGORITHM_LABELS.get(summary["algorithm"], summary["algorithm"])
+        self.identity.set_text(
+            f"{summary['study_id']} · {algorithm} · 모델 C · {metric}"
+        )
+        months, validation = (
+            summary.get("training_months"),
+            summary.get("validation_months"),
+        )
+        if months and validation:
+            self.split.set_text(
+                f"{summary['profile']} · 학습 {', '.join(months)} · 검증 {validation[0]} ~ {validation[-1]}"
+            )
+        self.split.set_visibility(bool(months and validation))
+        total = summary["n_trials"]
+        processed = total - summary["remaining_trials"]
+        counts = summary["trial_counts"]
+        details = " · ".join(
+            f"{label} {counts[state]}개"
+            for state, label in TRIAL_STATUS.items()
+            if counts.get(state)
+        )
+        self.progress_text.set_text(
+            f"{processed} / {total} Trial 처리 · 남은 {summary['remaining_trials']}개"
+            + (f" · {details}" if details else "")
+        )
+        self.bar.set_visibility(True)
+        self.bar.set_value(processed / total)
+
+        trials = sorted(summary["trials"], key=lambda trial: trial["number"])
+        running = next((t for t in reversed(trials) if t["state"] == "RUNNING"), None)
+        if running is not None:
+            objective = trial_loss(running)
+            self.running.set_text(
+                f"Trial #{running['number']} 학습 중"
+                + (f" · {objective}" if objective else "")
+            )
+        self.running.set_visibility(running is not None)
+        ranking = summary["ranking"]
+        scores = {entry["trial"]: entry["score"] for entry in ranking}
+        best_so_far = None
+        best_series = []
+        rows = []
+        for t in trials:
+            number = t["number"]
+            if number in scores:
+                best_so_far = (
+                    scores[number]
+                    if best_so_far is None
+                    else min(best_so_far, scores[number])
+                )
+            best_series.append(best_so_far)
+            duration = t.get("duration_seconds")
+            rows.append(
+                {
+                    "number": number,
+                    "state": TRIAL_STATUS.get(t["state"], t["state"]),
+                    "score": score_text(scores.get(number)),
+                    "duration": "—" if duration is None else f"{duration:.1f}초",
+                    "error": redact_user_home(t.get("error") or ""),
+                }
+            )
+        self.table.rows = rows
+        self.history.set_visibility(bool(rows))
+        self.best.set_text(
+            f"최저 검증 {metric} {score_text(ranking[0]['score'])} · Trial #{ranking[0]['trial']}"
+            if ranking
+            else f"검증 {metric} 점수가 있는 Trial이 없습니다."
+        )
+        self.chart.set_visibility(bool(ranking))
+        self.chart.options["xAxis"]["data"] = [str(t["number"]) for t in trials]
+        self.chart.options["yAxis"]["name"] = metric
+        self.chart.options["series"] = [
+            {
+                "type": "line",
+                "name": f"Trial {metric}",
+                "data": [scores.get(t["number"]) for t in trials],
+                "color": "#597dba",
+            },
+            {
+                "type": "line",
+                "name": f"누적 최저 {metric}",
+                "data": best_series,
+                "step": "end",
+                "color": "#087765",
+            },
+        ]
+        self.chart.update()
+
+        by_number = {t["number"]: t for t in trials}
+        self.recommendations = {e["trial"]: by_number[e["trial"]] for e in ranking[:5]}
+        options = {
+            number: f"{rank}위 · Trial #{number} · {trial_loss(t)} · {metric} {score_text(scores[number])}"
+            for rank, (number, t) in enumerate(self.recommendations.items(), 1)
+        }
+        self.top.columns = columns(
+            {"rank": "순위", "number": "Trial", "loss": "손실함수", "score": metric}
+        )
+        self.top.rows = [
+            {
+                "rank": index,
+                "number": number,
+                "loss": trial_loss(t),
+                "score": score_text(scores[number]),
+            }
+            for index, (number, t) in enumerate(self.recommendations.items(), 1)
+        ]
+        self.ranked.set_visibility(bool(options))
+        # NiceGUI fires on_change for set_options too. Retain only a choice
+        # made before this refresh. Otherwise follow the current best candidate.
+        pinned = self.manual_trial if self.manual_trial in options else None
+        self.picker.set_options(
+            options, value=pinned if pinned is not None else next(iter(options), None)
+        )
+        self.manual_trial = pinned
+        self._show_trial()
+
+    def show_origin_trial(self, number: int | None) -> None:
+        """Show the saved model's source candidate, including one outside the current top five."""
+        if type(number) is not int:
+            raise ValueError("모델에 원본 Trial 번호가 없습니다.")
+        if number not in self.recommendations:
+            ranks = {
+                entry["trial"]: i for i, entry in enumerate(self.report["ranking"], 1)
+            }
+            if number not in ranks:
+                raise ValueError(
+                    f"공유 Study에서 완료한 Trial #{number}를 찾을 수 없습니다."
+                )
+            trial = next(t for t in self.report["trials"] if t["number"] == number)
+            self.recommendations[number] = trial
+            options = dict(self.picker.options)
+            options[number] = f"원본 Trial #{number} · {ranks[number]}위"
+            self.picker.set_options(options, value=number)
+        else:
+            self.picker.set_value(number)
+        self.manual_trial = number
+        self._show_trial()
+
+    def _choose_trial(self) -> None:
+        self.manual_trial = self.picker.value
+        self._show_trial()
+
+    def _show_trial(self) -> None:
+        trial = self.recommendations.get(self.picker.value)
+        self.apply.set_enabled(bool(trial) and not self.active)
+        self.copy.set_enabled(bool(trial and self.report.get("validation_months")))
+        if trial is None:
+            self.config.set_text("")
+            self.metrics.rows = []
+            return
+        self.config.set_text(
+            json.dumps(
+                trial["training_settings"],
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            )
+        )
+        validation = trial["validation"]
+        rows = []
+        for key, label in MODEL_LABELS.items():
+            row = validation["overall"][key]
+            rows.append(
+                {
+                    "label": label,
+                    "samples": f"{row['samples']:,}",
+                    **{m: score_text(row.get(m)) for m in SELECTION_METRICS},
+                }
+            )
+        averages = validation["target_averages"]["overall"]
+        rows.append(
+            {
+                "label": "네 타깃 평균",
+                "samples": "—",
+                **{m: score_text(averages.get(m)) for m in SELECTION_METRICS},
+            }
+        )
+        self.metrics.rows = rows
+
+    def _apply(self) -> None:
+        trial = self.recommendations.get(self.picker.value)
+        if trial is not None and not self.active:
+            self.on_apply(self.report, trial)
+
+    def _copy(self) -> None:
+        trial = self.recommendations.get(self.picker.value)
+        months = self.report.get("validation_months")
+        if trial is not None and months:
+            ui.clipboard.write(
+                json.dumps(
+                    {
+                        "training_settings": trial["training_settings"],
+                        "tuning_validation_months": months,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                    allow_nan=False,
+                )
+            )
+
+    def error(self, message: str) -> None:
+        self.panel.set_visibility(True)
+        self.status.set_text("오류")
+        self.feedback.set_text(redact_user_home(message))
+        self.feedback.set_visibility(True)
+        self.active = True
+        self.apply.disable()

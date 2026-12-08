@@ -11,29 +11,32 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import duckdb
-import numpy as np
-import pandas as pd
-import pyarrow as pa
 from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.training.catboost_adapter import catboost_scoring
+from ai_backend.training.evaluation_context import (
+    FLOW_SCORING_VERSION,
+    comparison_context,
+)
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_data import (
     encoded_sql,
     feature_columns,
-    identifier,
     install_encoding,
     month_end,
     read_target_basis,
     snapshot_validation_sources,
     stage_month,
+    validate_target_basis,
     validation_months,
 )
 from ai_backend.training.model_c_metrics import (
     ScoringFeatures,
     evaluate_months,
     lightgbm_scoring,
+    normalize_selection_metric,
 )
 from ai_backend.training.model_catalog import ModelRun, read_model_run
 from ai_backend.training.run_history import (
@@ -47,6 +50,8 @@ from ai_backend.training.run_history import (
     redact_user_home,
     tracked_run,
 )
+from ai_backend.training.tuning_comparison import comparison_model
+from ai_backend.training.xgboost_adapter import xgboost_scoring
 
 
 def saved_categories(run: ModelRun) -> tuple[str, ...]:
@@ -86,64 +91,23 @@ def restore_lightgbm(
     return lightgbm_scoring(fields, joins, len(run.columns), models, threads)
 
 
-def model_frame(batch: pa.RecordBatch, columns: tuple[str, ...]) -> pd.DataFrame:
-    return batch.select(list(columns)).to_pandas()
-
-
-def raw_fields(columns: tuple[str, ...], string_columns: tuple[str, ...]) -> str:
-    fields = []
-    for name in columns:
-        quoted = identifier(name)
-        fields.append(
-            f"x.{quoted}::VARCHAR AS {quoted}"
-            if name in string_columns
-            else f"x.{quoted}"
-        )
-    return ", ".join(fields)
-
-
 def restore_catboost(run: ModelRun, threads: int) -> ScoringFeatures:
     from catboost import CatBoostError, CatBoostRegressor
 
-    categorical = saved_categories(run)
-    token = run.manifest.get("category_missing_token")
-    if categorical and (not isinstance(token, str) or not token):
-        raise ValueError(
-            "CatBoost manifest에 학습 시 사용한 category_missing_token이 필요합니다."
-        )
-    try:
-        models = {
-            target: CatBoostRegressor().load_model(str(path))
-            for target, path in run.files.items()
-        }
-    except CatBoostError as exc:
-        raise ValueError(f"CatBoost 모델을 읽을 수 없습니다. {exc}") from exc
-    indexes = [
-        index for index, column in enumerate(run.columns) if column in categorical
-    ]
-    if any(
-        tuple(model.feature_names_) != run.columns
-        or model.get_cat_feature_indices() != indexes
-        for model in models.values()
-    ):
-        raise ValueError(
-            "CatBoost 모델과 manifest의 피처 순서 또는 범주형 컬럼이 다릅니다."
-        )
-
-    def predict(batch: pa.RecordBatch) -> dict[str, np.ndarray]:
-        frame = model_frame(batch, run.columns)
-        for column in categorical:
-            frame[column] = frame[column].fillna(token)
+    models = {}
+    for target, path in run.files.items():
         try:
-            return {
-                key: model.predict(frame, thread_count=threads)
-                for key, model in models.items()
-            }
+            with path.open("rb") as stream:
+                models[target] = CatBoostRegressor().load_model(stream=stream)
         except CatBoostError as exc:
-            raise ValueError(f"CatBoost 예측을 실행할 수 없습니다. {exc}") from exc
-
-    return ScoringFeatures(
-        raw_fields(run.columns, categorical), "", len(run.columns), predict
+            raise ValueError(f"CatBoost 모델을 읽을 수 없습니다. {exc}") from exc
+    return catboost_scoring(
+        run.columns,
+        saved_categories(run),
+        models,
+        threads,
+        missing_token=run.manifest.get("category_missing_token"),
+        encoding=run.manifest.get("category_encoding"),
     )
 
 
@@ -164,71 +128,51 @@ def restore_xgboost(run: ModelRun, threads: int) -> ScoringFeatures:
         )
     ):
         raise ValueError("XGBoost manifest에 학습 시 사용한 범주 값이 필요합니다.")
-    models_by_dtype = {}
+    models = {}
     for target, path in run.files.items():
         model = xgb.Booster(params={"device": "cpu", "nthread": threads})
         try:
-            model.load_model(path)
-            saved = model.get_categories(export_to_arrow=True).to_arrow() or []
+            model.load_model(bytearray(path.read_bytes()))
         except xgb.core.XGBoostError as exc:
             raise ValueError(f"XGBoost 모델을 읽을 수 없습니다. {exc}") from exc
-        model.set_param({"device": "cpu", "nthread": threads})
-        types = model.feature_types or []
-        stored_categories = tuple(
-            name for name, kind in zip(model.feature_names or (), types) if kind == "c"
-        )
-        if tuple(model.feature_names or ()) != run.columns or set(
-            stored_categories
-        ) != set(categorical):
-            raise ValueError(
-                "XGBoost 모델과 manifest의 피처 순서 또는 범주형 컬럼이 다릅니다."
-            )
-        integer_types = {
-            column: values.type.to_pandas_dtype()
-            for column, values in saved
-            if values is not None and pa.types.is_integer(values.type)
-        }
-        dtypes = tuple(integer_types.get(column) for column in categories)
-        models_by_dtype.setdefault(dtypes, {})[target] = model
-    string_columns = tuple(
-        key
-        for key, values in categories.items()
-        if values and isinstance(values[0], str)
+        models[target] = model
+    return xgboost_scoring(
+        run.columns,
+        categories,
+        models,
+        threads,
+        verify_categories="xgboost_version" in run.manifest
+        and "training_settings" in run.manifest,
     )
 
-    typed_models = [
-        (
-            {
-                column: pd.Index(values, dtype=dtype) if dtype is not None else values
-                for (column, values), dtype in zip(
-                    categories.items(), dtypes, strict=True
-                )
-            },
-            models,
-        )
-        for dtypes, models in models_by_dtype.items()
-    ]
 
-    def predict(batch: pa.RecordBatch) -> dict[str, np.ndarray]:
-        frame = model_frame(batch, run.columns)
-        raw_categories = {column: frame[column] for column in categories}
-        predictions = {}
-        try:
-            for typed, models in typed_models:
-                for column, values in typed.items():
-                    frame[column] = pd.Categorical(
-                        raw_categories[column], categories=values
-                    )
-                data = xgb.DMatrix(frame, enable_categorical=True, nthread=threads)
-                predictions.update(
-                    {key: model.predict(data) for key, model in models.items()}
-                )
-        except xgb.core.XGBoostError as exc:
-            raise ValueError(f"XGBoost 예측을 실행할 수 없습니다. {exc}") from exc
-        return predictions
+def model_selection_months(run: ModelRun) -> tuple[str, ...]:
+    """Include months used to select settings in an originating tuning study."""
+    return tuple(sorted(set(run.validation_months).union(run.tuning_validation_months)))
 
-    return ScoringFeatures(
-        raw_fields(run.columns, string_columns), "", len(run.columns), predict
+
+def evaluation_months(
+    run: ModelRun,
+    start: str,
+    end: str,
+    available: set[str],
+    evaluation_kind: str = "revalidation",
+) -> tuple[str, ...]:
+    """Check calendar boundaries without requiring access to the old training files."""
+    if evaluation_kind not in ("revalidation", "independent_test"):
+        raise ValueError(f"지원하지 않는 평가 구분입니다. {evaluation_kind}")
+    if evaluation_kind == "independent_test":
+        reserved = model_selection_months(run)
+        if not run.training_months or not reserved:
+            raise ValueError(
+                "학습 월과 모델 선택에 사용한 검증 월 기록이 있어야 독립 테스트를 실행할 수 있습니다."
+            )
+        if start <= reserved[-1]:
+            raise ValueError(
+                f"독립 테스트 시작 월은 모델 선택에 사용한 마지막 검증 월({reserved[-1]}) 이후여야 합니다."
+            )
+    return validation_months(
+        run.training_months, start, end, available | set(run.training_months)
     )
 
 
@@ -243,7 +187,15 @@ def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
     for path in current.files.values():
         copyfile(path, folder / path.name)
     snapshot = read_model_run(folder, run.source)
-    if snapshot.identity != run.identity:
+    if (
+        snapshot.identity != run.identity
+        or snapshot.validation_months != run.validation_months
+        or snapshot.tuning_validation_months != run.tuning_validation_months
+        or snapshot.manifest.get("selection_metric")
+        != run.manifest.get("selection_metric")
+        or snapshot.manifest.get("tuning_origin") != run.manifest.get("tuning_origin")
+        or comparison_model(snapshot.manifest) != comparison_model(run.manifest)
+    ):
         raise ValueError(
             "목록 조회 후 모델 파일이 변경됐습니다. 모델 목록을 새로고침하세요."
         )
@@ -256,6 +208,8 @@ def evaluate_saved_model(
     start: str,
     end: str,
     *,
+    evaluation_kind: str = "revalidation",
+    selection_metric: str | None = None,
     inventory_dir: Path | None = None,
     rental_dir: Path | None = None,
     progress: Callable[[str], None] | None = None,
@@ -265,9 +219,21 @@ def evaluate_saved_model(
     share_drive: Path | None = None,
 ) -> dict:
     sources = output_profiles(dataset_dir).get(run.profile, {})
-    # 팀원은 검증 월의 파일만 보유해도 평가할 수 있도록 원래 학습 파일은 요구하지 않습니다.
-    months = validation_months(
-        run.training_months, start, end, set(sources) | set(run.training_months)
+    months = evaluation_months(run, start, end, set(sources), evaluation_kind)
+    metric = normalize_selection_metric(
+        run.manifest.get("selection_metric", "mae")
+        if selection_metric is None
+        else selection_metric
+    )
+    periods = {
+        "evaluation_kind": evaluation_kind,
+        "evaluation_months": list(months),
+        "model_training_months": list(run.training_months),
+        "model_validation_months": list(model_selection_months(run)),
+    }
+    # Old revalidation records used validation_months for the evaluated range.
+    legacy_period = (
+        {"validation_months": list(months)} if evaluation_kind == "revalidation" else {}
     )
     identity = run.identity
     threads = min(2, os.cpu_count() or 1)
@@ -283,7 +249,11 @@ def evaluate_saved_model(
             {
                 "algorithm": run.algorithm,
                 "profile": run.profile,
-                "validation_months": ",".join(months),
+                "selection_metric": metric,
+                **{
+                    key: ",".join(value) if isinstance(value, list) else value
+                    for key, value in (periods | legacy_period).items()
+                },
             },
             model_run_id=run.version,
             model_identity=identity,
@@ -308,11 +278,19 @@ def evaluate_saved_model(
         scratch = Path(temp)
         model = snapshot_model(run, scratch / "model")
         validation_sources = snapshot_validation_sources(sources, months, scratch)
-        target_bases = {
-            read_target_basis(paths[1].with_name("manifest.json"))
-            for paths in validation_sources.values()
-        }
-        target_basis = next(iter(target_bases)) if len(target_bases) == 1 else None
+        if evaluation_kind == "independent_test":
+            target_basis = validate_target_basis(validation_sources, months)
+            model_basis = model.manifest.get("target_basis")
+            if model_basis is not None and model_basis != target_basis:
+                raise ValueError(
+                    "독립 테스트와 저장 모델의 정답 기준이 일치하지 않습니다."
+                )
+        else:
+            target_bases = {
+                read_target_basis(paths[1].with_name("manifest.json"))
+                for paths in validation_sources.values()
+            }
+            target_basis = next(iter(target_bases)) if len(target_bases) == 1 else None
         if set(
             feature_columns([validation_sources[month][0] for month in months])
         ) != set(model.columns):
@@ -331,17 +309,16 @@ def evaluate_saved_model(
             path = scratch / f"{month}.parquet"
             staged[month] = path
             source = validation_sources[month]
-            if tracking is not None:
-                inputs.append(
-                    dataset_version(
-                        run.profile,
-                        month,
-                        sources[month],
-                        dataset_dir,
-                        "validation",
-                        content_paths=source,
-                    )
+            inputs.append(
+                dataset_version(
+                    run.profile,
+                    month,
+                    sources[month],
+                    dataset_dir,
+                    "test" if evaluation_kind == "independent_test" else "validation",
+                    content_paths=source,
                 )
+            )
             counts = stage_month(db, source, path, month, cutoff, model.columns)
             observed += sum(counts.values())
         if not observed:
@@ -358,13 +335,39 @@ def evaluate_saved_model(
             ),
             rental_dir=rental_dir,
             drive_root=share_drive,
+            selection_metric=metric,
         )
+        if target_basis is None:
+            scores["selection_unavailable_reason"] = (
+                "평가 월의 정답 기준이 다르거나 확인되지 않아 네 타깃 종합 점수를 계산할 수 없습니다."
+            )
+            scores["selection_score"] = None
+            for row in (
+                scores["target_averages"]["overall"],
+                *scores["target_averages"]["monthly"].values(),
+            ):
+                row.update(dict.fromkeys(row))
         result = {
             "run_id": run.version,
             "profile": run.profile,
             "target_basis": target_basis,
+            **periods,
+            "comparison_context": comparison_context(
+                region=model.manifest.get("region"),
+                profile=model.profile,
+                target_basis=target_basis,
+                evaluation_kind=evaluation_kind,
+                inputs=inputs,
+            ),
             **scores,
         }
+        comparable = (
+            comparison_model(model.manifest)
+            if evaluation_kind == "independent_test"
+            else None
+        )
+        if comparable is not None:
+            result["comparison_model"] = comparable
         if tracking is not None and record_to is not None:
             if progress:
                 progress("재검증 이력 저장 중")
@@ -379,10 +382,16 @@ def evaluate_saved_model(
                 "algorithm": run.algorithm,
                 "profile": run.profile,
                 "created_at_kst": started.isoformat(timespec="seconds"),
-                "validation_months": months,
+                **periods,
+                **legacy_period,
+                "selection_metric": metric,
+                "region": model.manifest.get("region"),
+                "scoring_version": FLOW_SCORING_VERSION,
                 "target_basis": target_basis,
                 "datasets": [dataset_reference(item) for item in inputs],
             }
+            if comparable is not None:
+                manifest["comparison_model"] = comparable
             result["evaluation_id"] = evaluation_id
             result["record_warning"] = store_evaluation(
                 record_to / "evaluations" / identity,

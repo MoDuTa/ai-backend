@@ -1,15 +1,27 @@
 """Render live training progress and saved Model C comparisons."""
 
+import math
+import re
 from asyncio import Lock
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from nicegui import run, ui
 
+from ai_backend.features.regions import REGION_ID
+from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
+from ai_backend.training.model_c_metrics import (
+    SELECTION_METRICS,
+    rank_reports,
+    target_average,
+)
+from ai_backend.training.model_catalog import EVALUATION_LABELS
 from ai_backend.training.run_history import HISTORY_ERRORS, list_training_failures
 from ai_backend.training.train_model_c import MODEL_LABELS, Progress
+
+EVALUATION_METRICS = {key: key.upper() for key in SELECTION_METRICS}
 
 TRAINING_STEPS = {
     "data": ("데이터 검증", "rule"),
@@ -191,7 +203,13 @@ def inventory_details(comparison: dict) -> None:
 
 
 def monthly_mae_series(
-    report: dict, label: str, months: list[str], metric: str, *, common: bool = False
+    report: dict,
+    label: str,
+    months: list[str],
+    metric: str,
+    *,
+    common: bool = False,
+    error_metric: str = "mae",
 ) -> list[dict]:
     if common:
         comparison = report.get("inventory_comparison")
@@ -216,30 +234,270 @@ def monthly_mae_series(
             "name": label,
             "type": "line",
             "data": [
-                report["monthly"].get(month, {}).get(metric, {}).get("mae")
+                report["monthly"].get(month, {}).get(metric, {}).get(error_metric)
                 for month in months
             ],
         }
     ]
 
 
+def comparable_flow_scores(
+    selected: dict[str, dict], metric: str
+) -> tuple[list[tuple[str, float]], str]:
+    """Only rank reports from the same split, data versions, target rows and scoring rules."""
+    if not selected:
+        return [], ""
+    if reasons := {
+        item["selection_unavailable_reason"]
+        for item in selected.values()
+        if item.get("selection_unavailable_reason")
+    }:
+        return [], " ".join(sorted(reasons))
+    if len(selected) == 1:
+        return [], "같은 평가 조건의 기록을 두 개 이상 선택하면 순위를 볼 수 있습니다."
+    reference = None
+    for report in selected.values():
+        context = report.get("comparison_context")
+        if not isinstance(context, dict):
+            return [], "평가 조건이 기록되지 않은 실행이 있어 개별 점수만 표시합니다."
+        datasets = context.get("datasets")
+        monthly = report["monthly"]
+        if (
+            not isinstance(context.get("region"), str)
+            or not REGION_ID.fullmatch(context["region"])
+            or context.get("profile") != report.get("profile")
+            or not report.get("profile")
+            or report.get("target_basis") not in TARGET_BASIS_LABELS
+            or context.get("target_basis") != report["target_basis"]
+            or report.get("evaluation_kind") not in EVALUATION_LABELS
+            or context.get("evaluation_kind") != report["evaluation_kind"]
+            or context.get("scoring_version") != FLOW_SCORING_VERSION
+            or not isinstance(datasets, dict)
+            or not monthly
+            or datasets.keys() != monthly.keys()
+            or any(
+                not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+                for digest in datasets.values()
+            )
+        ):
+            return (
+                [],
+                "평가 조건 또는 데이터 버전을 확인할 수 없는 기록이 있어 개별 점수만 표시합니다.",
+            )
+        counts = tuple(
+            tuple(monthly[month][target]["samples"] for target in MODEL_LABELS)
+            for month in sorted(monthly)
+        )
+        if any(
+            sum(row[index] for row in counts) != report["overall"][target]["samples"]
+            for index, target in enumerate(MODEL_LABELS)
+        ):
+            return (
+                [],
+                "월별·전체 표본 수가 일치하지 않는 기록이 있어 개별 점수만 표시합니다.",
+            )
+        conditions = (context, counts)
+        if reference is not None and conditions != reference:
+            return (
+                [],
+                "평가 종류·지역·피처·정답·월별 데이터 버전·표본 또는 계산 방식이 다른 기록은 개별 점수만 표시합니다.",
+            )
+        reference = conditions
+    ranked = rank_reports(selected, metric)
+    if len(ranked) < 2:
+        return (
+            [],
+            f"네 타깃 모두 {metric.upper()}가 기록된 실행이 두 개 이상이어야 순위를 표시합니다.",
+        )
+    return ranked, ""
+
+
+def tuning_improvement(
+    first: dict, second: dict, metric: str
+) -> tuple[dict | None, str]:
+    """Compare a default and a tuned model on exactly the same independent observations."""
+    if any(r.get("evaluation_kind") != "independent_test" for r in (first, second)):
+        return None, "두 모델을 같은 독립 테스트 월로 평가하세요."
+    paired = {}
+    for report in (first, second):
+        source = report.get("comparison_model")
+        if not isinstance(source, dict) or source.get("role") not in (
+            "default",
+            "tuned",
+        ):
+            return (
+                None,
+                "기본 설정 또는 원본 Trial과 학습 데이터 버전을 확인할 수 없습니다.",
+            )
+        paired[source["role"]] = report
+    if paired.keys() != {"default", "tuned"}:
+        return None, "기본 설정 모델 한 개와 튜닝 모델 한 개를 선택하세요."
+    conditions = paired["default"]["comparison_model"].get("conditions")
+    if (
+        not isinstance(conditions, dict)
+        or "datasets" not in conditions
+        or conditions != paired["tuned"]["comparison_model"].get("conditions")
+    ):
+        return (
+            None,
+            "알고리즘·라이브러리 버전·피처·학습 표본 또는 학습·검증 데이터 버전이 다릅니다.",
+        )
+    if any(
+        paired["default"].get(key) != paired["tuned"].get(key)
+        for key in ("model_training_months", "model_validation_months")
+    ):
+        return None, "모델 학습 또는 튜닝 검증 기간이 다릅니다."
+    for report in paired.values():
+        context = report.get("comparison_context") or {}
+        if any(
+            context.get(field) != conditions.get(field)
+            for field in ("region", "profile", "target_basis")
+        ):
+            return (
+                None,
+                "독립 테스트의 지역·피처·정답 기준이 모델 학습 기록과 다릅니다.",
+            )
+        test_months = report.get("evaluation_months")
+        training = report.get("model_training_months")
+        validation = report.get("model_validation_months")
+        if (
+            not training
+            or not validation
+            or not test_months
+            or sorted(test_months) != sorted(report["monthly"])
+            or min(test_months) <= max(*training, *validation)
+        ):
+            return (
+                None,
+                "학습과 튜닝 검증 이후의 독립 테스트 기간을 확인할 수 없습니다.",
+            )
+    scores, reason = comparable_flow_scores(paired, metric)
+    if reason:
+        return None, reason
+    values = dict(scores)
+    baseline = values["default"]
+    if baseline == 0:
+        return {
+            **values,
+            "improvement_pct": None,
+        }, "기본 설정 점수가 0이라 개선율을 계산할 수 없습니다."
+    gain = (baseline - values["tuned"]) / baseline * 100
+    if not math.isfinite(gain):
+        return {
+            **values,
+            "improvement_pct": None,
+        }, "계산 범위를 벗어나 개선율을 표시할 수 없습니다."
+    return {**values, "improvement_pct": gain}, ""
+
+
+def tuning_improvement_panel(selected: dict[str, dict], metric: str) -> None:
+    ui.label("기본 설정 대비 튜닝 개선율").classes("font-semibold")
+    if len(selected) != 2:
+        ui.label(
+            "같은 알고리즘의 기본 설정 모델과 튜닝 모델의 독립 테스트 기록을 한 개씩 선택하세요."
+        ).classes("subtle")
+        return
+    result, reason = tuning_improvement(*selected.values(), metric)
+    if result is not None:
+        ui.label(
+            f"네 타깃 평균 {metric.upper()} · 기본 설정 {result['default']:.4g} · 튜닝 {result['tuned']:.4g}"
+        ).mark("tuning-baseline-scores")
+        gain = result["improvement_pct"]
+        if gain is not None:
+            ui.label(f"오차 개선율 {gain:+.2f}%").classes("font-semibold").mark(
+                "tuning-improvement"
+            )
+    if reason:
+        ui.label(reason).classes("subtle")
+
+
+def flow_score_table(
+    selected: dict[str, dict], labels: dict[str, str], metric: str
+) -> None:
+    if not selected:
+        return
+    ranked, notice = comparable_flow_scores(selected, metric)
+    if notice:
+        ui.label(notice).classes("subtle").props('role="status"')
+    order = dict(ranked)
+    unit = "건²" if metric == "mse" else "건"
+    ui.label(f"네 타깃의 {metric.upper()} 산술평균 · 낮을수록 좋음 ({unit})").classes(
+        "font-semibold"
+    )
+    columns = {"label": "평가 기록", "average": "네 타깃 평균", **MODEL_LABELS}
+    if ranked:
+        columns = {"rank": "순위", **columns}
+    rows = []
+    for run_key in (*order, *(key for key in selected if key not in order)):
+        overall = selected[run_key]["overall"]
+        average = (
+            None
+            if selected[run_key].get("selection_unavailable_reason")
+            else target_average(overall, metric)
+        )
+        row = {
+            "key": run_key,
+            "label": labels[run_key],
+            "average": f"{average:.3f}" if average is not None else "산출 불가",
+        }
+        if ranked:
+            row["rank"] = (
+                str(1 + sum(score < order[run_key] for score in order.values()))
+                if run_key in order
+                else "—"
+            )
+        for target in MODEL_LABELS:
+            counts = overall[target]
+            score = counts.get(metric)
+            text = (
+                f"{score:.3f}"
+                if score is not None
+                else "미기록"
+                if metric not in counts
+                else "산출 불가"
+            )
+            row[target] = f"{text} · {counts['samples']:,}행"
+        rows.append(row)
+    ui.table(
+        columns=[
+            {"name": key, "label": label, "field": key, "align": "left"}
+            for key, label in columns.items()
+        ],
+        rows=rows,
+        row_key="key",
+        pagination=10,
+    ).props("flat bordered dense wrap-cells").classes("w-full").mark("flow-scores")
+
+
 def comparison_panel(
     reports: dict[str, dict],
     labels: dict[str, str],
     latest: str | None = None,
+    *,
+    initial_metric: str = "mae",
+    on_metric_change: Callable[[str], None] | None = None,
 ) -> None:
     with ui.element("section").classes("w-full dashboard-card comparison-card"):
         with ui.element("div").classes("panel-heading"):
             ui.html("<h2>모델 비교</h2>")
         if not reports:
             ui.label(
-                "저장된 지표를 불러오거나 검증을 실행하면 MAE가 표시됩니다."
+                "저장된 평가 기록을 불러오거나 모델 검증을 실행하면 지표가 표시됩니다."
             ).classes("subtle")
             return
         labels = {
             key: f"{label} · {TARGET_BASIS_LABELS.get(reports[key].get('target_basis'), '정답 기준 미기록')}"
             for key, label in labels.items()
         }
+        for key, report in reports.items():
+            source = report.get("comparison_model", {})
+            if source.get("role") == "default":
+                labels[key] += " · 기본 설정"
+            elif (
+                source.get("role") == "tuned"
+                and type(source.get("trial_number")) is int
+            ):
+                labels[key] += f" · 튜닝 Trial #{source['trial_number']}"
         initial = latest if latest in reports else next(iter(reports))
         initial_inventory = (
             reports[initial]
@@ -252,12 +510,19 @@ def comparison_panel(
             ui.select(
                 labels,
                 value=[initial],
-                label="학습 실행",
+                label="비교할 평가 기록",
                 multiple=True,
             )
             .props("outlined dense use-chips options-dense")
             .classes("w-full")
         )
+        score_metric = (
+            ui.select(EVALUATION_METRICS, value=initial_metric, label="비교 지표")
+            .props("outlined dense")
+            .classes("w-full")
+            .mark("comparison-metric")
+        )
+        score_table = ui.column().classes("w-full min-w-0")
         basis_notice = (
             ui.label()
             .classes("w-full rounded bg-amber-50 px-3 py-2 text-sm text-amber-950")
@@ -290,11 +555,16 @@ def comparison_panel(
 
         def refresh_chart() -> None:
             selected = [key for key in selected_runs.value or [] if key in reports]
+            score_table.clear()
+            with score_table:
+                comparisons = {key: reports[key] for key in selected}
+                flow_score_table(comparisons, labels, score_metric.value)
+                tuning_improvement_panel(comparisons, score_metric.value)
             bases = {reports[run].get("target_basis") for run in selected}
             notice = ""
             if len(bases - {None}) > 1:
                 notice = (
-                    "선택한 실행의 정답 기준이 달라 대여·반납 MAE의 평가 표본이 다를 수 있습니다. "
+                    "선택한 실행의 정답 기준이 달라 대여·반납 지표의 평가 표본이 다를 수 있습니다. "
                     "수치를 직접 비교할 때 주의하세요."
                 )
             elif len(selected) > 1 and None in bases:
@@ -310,11 +580,17 @@ def comparison_panel(
             inventory_sample.set_visibility(mode == "inventory" and show_inventory)
             use_common = mode == "inventory" and inventory_sample.value == "common"
             chart.options["xAxis"]["data"] = months
+            displayed_metric = "mae" if mode == "inventory" else score_metric.value
             series = [
                 item
                 for run in (selected if show_inventory else ())
                 for item in monthly_mae_series(
-                    reports[run], labels[run], months, key, common=use_common
+                    reports[run],
+                    labels[run],
+                    months,
+                    key,
+                    common=use_common,
+                    error_metric=displayed_metric,
                 )
             ]
             chart.options["series"] = series
@@ -329,7 +605,9 @@ def comparison_panel(
                 )
                 return
             if mode != "inventory":
-                summary.set_text("검증 월별 평균 절대 오차(MAE)")
+                summary.set_text(
+                    f"월별 {displayed_metric.upper()} · {'건²' if displayed_metric == 'mse' else '건'}"
+                )
             elif use_common and not series:
                 summary.set_text(
                     "선택한 실행에 기준 모델과 비교할 공통 표본이 없습니다."
@@ -341,11 +619,20 @@ def comparison_panel(
                 for run in selected:
                     report = reports[run]
                     score = report["overall"][key]
-                    value = score["mae"]
+                    value = score.get(displayed_metric)
+                    unit = (
+                        "대"
+                        if mode == "inventory"
+                        else ("건²" if displayed_metric == "mse" else "건")
+                    )
                     text = (
-                        f"{value:.3f}대 · {score['samples']:,}행"
+                        f"{value:.3f}{unit} · {score['samples']:,}행"
                         if value is not None
-                        else "평가 가능한 관측 없음"
+                        else (
+                            f"{displayed_metric.upper()} 미기록"
+                            if displayed_metric not in score
+                            else "평가 가능한 관측 없음"
+                        )
                     )
                     if mode == "inventory" and value is not None:
                         text = f"전체 실측 표본 MAE {text}"
@@ -361,18 +648,6 @@ def comparison_panel(
                             ):
                                 for note in notes:
                                     ui.label(str(note)).classes("subtle break-all")
-                    with ui.expansion("구간별 모델 MAE", icon="analytics").classes(
-                        "w-full"
-                    ):
-                        for target, title in MODEL_LABELS.items():
-                            model_score = report["overall"][target]
-                            mae = model_score["mae"]
-                            value = (
-                                f"{mae:.3f}대 · {model_score['samples']:,}행"
-                                if mae is not None
-                                else "평가 가능한 관측 없음"
-                            )
-                            ui.label(f"{title} · {value}")
 
         def change_metric() -> None:
             if metric.value == "inventory":
@@ -380,6 +655,12 @@ def comparison_panel(
             horizon.set_enabled(metric.value != "inventory")
             refresh_chart()
 
+        def choose_score() -> None:
+            if on_metric_change:
+                on_metric_change(score_metric.value)
+            refresh_chart()
+
+        score_metric.on_value_change(choose_score)
         selected_runs.on_value_change(refresh_chart)
         metric.on_value_change(change_metric)
         horizon.on_value_change(refresh_chart)

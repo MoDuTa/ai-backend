@@ -1,0 +1,154 @@
+"""Native categorical CatBoost training and inference for Model C bundles."""
+
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+import pyarrow as pa
+from catboost import CatBoostError, CatBoostRegressor, Pool
+
+from ai_backend.training.model_c_data import TARGETS, identifier
+from ai_backend.training.model_c_metrics import ScoringFeatures
+from ai_backend.training.model_c_preparation import PreparedModelCData
+
+CATBOOST_MISSING_TOKEN = "m"
+CATBOOST_CATEGORY_ENCODING = "utf8_hex_v1"
+_ENCODING_KEY = "moduta.category_encoding"
+_MISSING_KEY = "moduta.category_missing_token"
+
+
+def _feature_fields(
+    columns: tuple[str, ...], categorical: Sequence[str], encoding: str | None
+) -> str:
+    fields = []
+    for column in columns:
+        name = identifier(column)
+        value = f"x.{name}"
+        if column in categorical:
+            value += "::VARCHAR"
+            if encoding == CATBOOST_CATEGORY_ENCODING:
+                # Every real category, including an empty string, starts with 'v'.
+                # Hex also keeps arbitrary text (tabs, newlines, quotes) TSV-safe.
+                value = f"coalesce('v' || hex({value}), '{CATBOOST_MISSING_TOKEN}')"
+        elif encoding == CATBOOST_CATEGORY_ENCODING:
+            value += "::DOUBLE"
+        fields.append(f"{value} AS {name}")
+    return ", ".join(fields)
+
+
+def fit_catboost_regressor(
+    data: PreparedModelCData,
+    target: str,
+    rounds: int,
+    engine_params: dict,
+    on_iteration: Callable[[int], None],
+) -> CatBoostRegressor:
+    if target not in TARGETS:
+        raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
+    fields = _feature_fields(data.columns, data.categorical, CATBOOST_CATEGORY_ENCODING)
+
+    class ProgressCallback:
+        def after_iteration(self, info):
+            on_iteration(info.iteration)
+            return True
+
+    # DuckDB exports only observed labels for this target. CatBoost reads a
+    # native Pool from disk without a second multi-month pandas representation.
+    with TemporaryDirectory(prefix="moduta-catboost-") as scratch:
+        folder = Path(scratch)
+        source = folder / "training.tsv"
+        description = folder / "columns.cd"
+        rows = data.db.sql(
+            f"SELECT x.target_{target}, {fields} FROM read_parquet(?) x "
+            f"WHERE x.target_{target} IS NOT NULL",
+            params=[data.train_files],
+        )
+        rows.write_csv(str(source), sep="\t", header=False, na_rep="nan")
+        types = [
+            "Label",
+            *("Categ" if c in data.categorical else "Num" for c in data.columns),
+        ]
+        description.write_text(
+            "".join(f"{index}\t{kind}\n" for index, kind in enumerate(types)),
+            encoding="utf-8",
+        )
+        pool = Pool(
+            str(source),
+            column_description=str(description),
+            delimiter="\t",
+            thread_count=engine_params["thread_count"],
+        )
+        pool.set_feature_names(list(data.columns))
+        model = CatBoostRegressor(
+            iterations=rounds,
+            metadata={
+                _ENCODING_KEY: CATBOOST_CATEGORY_ENCODING,
+                _MISSING_KEY: CATBOOST_MISSING_TOKEN,
+            },
+            **engine_params,
+        )
+        return model.fit(pool, callbacks=[ProgressCallback()])
+
+
+def save_catboost_model(model: CatBoostRegressor, path: Path) -> None:
+    model.save_model(str(path), format="cbm")
+
+
+def catboost_scoring(
+    columns: tuple[str, ...],
+    categorical: Sequence[str],
+    models: dict[str, CatBoostRegressor],
+    threads: int,
+    *,
+    missing_token: str | None,
+    encoding: str | None = None,
+) -> ScoringFeatures:
+    if encoding is not None and (
+        encoding != CATBOOST_CATEGORY_ENCODING
+        or missing_token != CATBOOST_MISSING_TOKEN
+    ):
+        raise ValueError(
+            "CatBoost manifest의 category_encoding 또는 category_missing_token이 잘못됐습니다."
+        )
+    if categorical and (not isinstance(missing_token, str) or not missing_token):
+        raise ValueError(
+            "CatBoost manifest에 학습 시 사용한 category_missing_token이 필요합니다."
+        )
+    indices = [i for i, column in enumerate(columns) if column in categorical]
+    for model in models.values():
+        if (
+            tuple(model.feature_names_) != columns
+            or model.get_cat_feature_indices() != indices
+        ):
+            raise ValueError(
+                "CatBoost 모델과 manifest의 피처 순서 또는 범주형 컬럼이 다릅니다."
+            )
+        metadata = model.get_metadata()
+        stored_encoding = metadata.get(_ENCODING_KEY)
+        stored_token = metadata.get(_MISSING_KEY)
+        # Legacy external CBM bundles lack these keys and use raw strings.
+        if stored_encoding != encoding or (
+            (stored_encoding is not None or stored_token is not None)
+            and stored_token != missing_token
+        ):
+            raise ValueError(
+                "CatBoost 모델과 manifest의 범주형 인코딩 정보가 다릅니다."
+            )
+
+    def predict(batch: pa.RecordBatch) -> dict[str, np.ndarray]:
+        frame = batch.select(list(columns)).to_pandas()
+        if encoding is None:
+            for column in categorical:
+                frame[column] = frame[column].fillna(missing_token)
+        try:
+            return {
+                key: model.predict(frame, thread_count=threads)
+                for key, model in models.items()
+            }
+        except CatBoostError as exc:
+            raise ValueError(f"CatBoost 예측을 실행할 수 없습니다. {exc}") from exc
+
+    return ScoringFeatures(
+        _feature_fields(columns, categorical, encoding), "", len(columns), predict
+    )

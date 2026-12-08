@@ -460,7 +460,7 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
                 for label in ("검증 시작 월", "검증 종료 월"):
                     [field] = user.find(kind=ui.select, content=label).elements
                     field.set_value("2024-06")
-            user.find(kind=ui.button, content="전체 실행").click()
+            user.find(kind=ui.button, content="학습 시작").click()
             for _ in range(30):
                 if trained_from:
                     break

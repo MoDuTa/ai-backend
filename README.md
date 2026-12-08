@@ -25,13 +25,28 @@ ai-backend/
 │  │  ├─ model_catalog.py        # 로컬·공유 Drive 모델 실행 탐색
 │  │  ├─ run_history.py          # 로컬 MLflow 실행 기록과 Drive 공유
 │  │  ├─ evaluate_model_c.py     # 저장된 모델로 월별 데이터 재검증
-│  │  └─ train_model_c.py        # 모델 C 학습·검증과 파일 저장
+│  │  ├─ train_model_c.py        # 모델 C 학습·검증과 파일 저장
+│  │  ├─ study_sharing.py        # 완료 Study의 Drive 게시·검증·조회
+│  │  ├─ tuning_origin.py         # 재학습에 사용한 원본 Study·Trial 식별
+│  │  ├─ tuning_comparison.py     # 기본·튜닝 모델의 학습 조건 확인
+│  │  ├─ tuning_space.py         # 알고리즘별 Optuna 탐색 범위 및 조건 검증
+│  │  ├─ tuning_storage.py       # 로컬 SQLite Study 저장·재개
+│  │  ├─ tuning_tracking.py      # MLflow Study와 Trial 실행 기록
+│  │  └─ tune_model_c.py         # 한 Study에서 네 회귀 모델의 공통 설정 탐색
 │  ├─ prediction/       # 최신 입력 조회, 모델 추론 및 결과 저장
 │  ├─ flows/            # Prefect 워크플로와 실행 주기
 │  │  ├─ training_pipeline.py # 정제·생성·품질·학습·검증·공유 실행
+│  │  ├─ tuning_pipeline.py   # Optuna 실행 및 Prefect 재시도
 │  │  └─ workflow_state.py    # 요청과 단계별 상태·재시도 기록
 │  ├─ ui/               # NiceGUI 학습 관리 화면
-│  │  ├─ dashboard.py   # 데이터·학습 탭, 작업 진행, 모델 비교
+│  │  ├─ dashboard.py   # 데이터·학습·성능 검증·워크플로우 탭
+│  │  ├─ training_months.py         # 연도별 학습 월과 검증 기간 선택
+│  │  ├─ training_settings_form.py  # 알고리즘별 기본·사용자 정의 설정 화면
+│  │  ├─ training_settings_state.py # 화면별 설정과 알고리즘별 편집값
+│  │  ├─ tuning_form.py          # 손실함수 후보·탐색 범위·Trial 수 설정
+│  │  ├─ tuning_workspace.py     # 로컬 Study 실행과 이력 조회
+│  │  ├─ tuning_results.py       # Trial 진행률·점수 추이와 추천 설정 재사용
+│  │  ├─ tuning_studies.py       # 실행 중인 Study의 저장 상태 조회
 │  │  ├─ model_c_results.py # 실시간 학습 진행과 저장된 검증 결과
 │  │  ├─ model_validation.py # 성능 검증 탭과 모델 상세
 │  │  ├─ data_workspace.py # Drive 목록, 예시 행, 월별 데이터셋 생성
@@ -47,7 +62,7 @@ ai-backend/
 
 1. `preprocessing/`에서 대여·반납 실적, 정각 실측 재고, 교통 승하차 및 문화행사 자료를 정리합니다.
 2. `features/`에서 0건과 결측을 구분하고 예측 기준 시각 이전 기록으로 평균 대여·반납량을 계산합니다. 월별 학습셋 생성에서는 달력·공휴일, 날씨, 주변 교통·행사·유동인구 정보를 선택해 대여소와 기준 시각에 연결합니다.
-3. `training/`에서 모델 C의 0~30분과 30~60분 대여량·반납량 정답으로 LightGBM 회귀 모델 4개를 학습합니다. 현재 재고에 예상 반납량을 더하고 예상 대여량을 빼서 재고를 계산합니다. 정각에서 시작한 60분 예측은 다음 정각 실측 재고가 있는 경우 평가합니다.
+3. `training/`에서 모델 C의 0~30분과 30~60분 대여량·반납량 정답으로 선택한 알고리즘(LightGBM·XGBoost·CatBoost)의 회귀 모델 4개를 학습합니다. 현재 재고에 예상 반납량을 더하고 예상 대여량을 빼서 재고를 계산합니다. 정각에서 시작한 60분 예측은 다음 정각 실측 재고가 있는 경우 평가합니다.
 4. 운영 단계에서는 `prediction/`에 최신 입력의 추론을, `flows/`에 정제·학습 실행과 10분 예측 주기를, `api/`에 예측 결과 조회를 연결할 계획입니다.
 
 ### 학습 관리 화면
@@ -95,13 +110,25 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 월별 정답은 연속된 10분 구간 세 칸을 합산합니다. 공유 Drive의 `processed/bike/seoul/features/`에 `station_operation_intervals.parquet`과 `rental_collection_intervals.parquet`이 모두 있으면 [운영·수집 구간](#10분-이용량과-학습-정답)과 10분 집계 월 파일을 사용합니다. 두 근거로 확인된 빈 구간은 0건으로 채우고 미확인 구간은 결측으로 둡니다. 근거 파일이 빠져 있으면 집계에 실제로 기록된 구간만 사용합니다. 다음 달 집계 파일이 있으면 말일의 정답을 만들 때 다음 달 첫 50분까지 확인합니다. 기존 월별 학습셋을 다시 만들려면 다른 출력 폴더를 지정합니다.
 
-**학습** 탭의 **학습셋 위치**에서 설정 학습셋 폴더나 공유 Drive를 선택합니다. 팀원이 최근에 공유한 학습셋은 같은 Drive를 연결한 뒤 **학습셋 새로고침**을 누르면 조회할 수 있습니다. 한 위치와 피처 조합에서 학습 월과 검증 시작·종료 월을 고르고 **전체 실행**을 누릅니다. 선택한 학습 월은 검증 시작보다 앞서야 하고, 검증 기간에 해당하는 모든 월의 학습셋이 필요합니다. `train_model_c.py`는 피처와 정답을 대여소·시각 키로 결합합니다. 검증 기간의 거래를 학습 정답에 섞지 않도록 경계를 넘는 정답은 제외하고, 각 모델의 결측 정답을 따로 제외합니다.
+**학습** 탭에서 모델 C 한 번의 학습을 실행합니다.
+
+1. **학습셋 위치**와 **피처 조합**을 고릅니다. 팀원이 공유한 학습셋은 같은 Drive를 연결하고 **학습셋 새로고침**을 누르면 나타납니다.
+2. 연도별로 학습 월을 고르고 검증 시작·종료 월을 지정합니다. 연도를 바꿔도 선택한 월은 유지됩니다. 학습 월은 검증 시작보다 앞서야 하고 검증 구간의 모든 월에 학습셋이 있어야 합니다.
+3. **LightGBM**, **XGBoost**, **CatBoost** 중 하나를 고릅니다. **기본 설정**에서 적용값을 확인하거나 **사용자 정의**에서 손실함수·반복 횟수·학습률과 고급 설정을 바꿉니다. 예를 들어 CatBoost의 Huber 손실을 고르면 경계값 `delta`가 나타납니다. 알고리즘을 오가도 같은 화면에서 입력한 값이 유지됩니다. **기본값으로 초기화**는 선택한 알고리즘에만 적용됩니다.
+4. **검증 기준 → 모델 선택 지표**에서 MAE(기본값)·MSE·RMSE 중 하나를 고릅니다. 예를 들어 학습 손실함수를 Poisson으로 설정하고 검증 MSE로 모델을 비교할 수 있습니다.
+5. **실행 요약 → 실제 적용 설정**에서 모델에 저장될 파라미터를 확인하고 **학습 시작**을 누릅니다. 지역, 피처 조합, 학습·검증 월, 실행자와 Drive 공유 여부도 함께 표시됩니다. **작업 진행**에서 네 모델의 학습과 검증·저장 결과를 확인할 수 있습니다.
+
+`train_model_c.py`는 피처와 정답을 대여소·시각 키로 결합합니다. 검증 기간의 거래를 학습 정답에 섞지 않도록 경계를 넘는 정답은 제외하고, 각 모델의 결측 정답을 따로 제외합니다.
 
 같은 실행에서 사용하는 모든 학습·검증 월의 `manifest.json`에 같은 `target_basis`가 있어야 합니다. 기준이 다르거나 확인할 수 없으면 해당 월을 표시하고 실행을 중단합니다. 결과 모델의 manifest에도 사용한 정답 기준을 저장합니다.
 
-실행마다 `data/models/model_c/run-*/`에 LightGBM 모델 4개, 피처 순서와 범주 인코딩의 `manifest.json`, 월별·전체 MAE의 `metrics.json`을 저장합니다. `--models-dir`로 저장 위치를 변경할 수 있습니다.
+실행마다 `data/models/model_c/run-*/`에 모델 4개(LightGBM은 `.txt`, XGBoost는 `.ubj`, CatBoost는 `.cbm`), 피처 순서와 범주 인코딩의 `manifest.json`, 월별·전체 대여·반납 지표의 `metrics.json`을 저장합니다. `--models-dir`로 저장 위치를 변경할 수 있습니다.
 
-**성능 검증** 탭은 설정한 모델 폴더와 공유 Drive의 `bike-ai/models/<알고리즘>/run-*/`를 조회합니다. 모델을 선택하면 학습·검증 기간, 피처와 모델 파일을 확인할 수 있습니다. 설정한 학습셋 폴더나 Drive의 `bike-ai/training_sets/`에서 같은 피처 조합의 학습 기간 이후 월을 골라 **검증 실행**을 누릅니다. **모델 비교**에서 대여량·반납량 MAE와 **실측 재고**의 60분 기준 모델 비교를 확인할 수 있습니다. 기존 모델은 재검증을 실행해 기준 모델 지표를 생성할 수 있습니다.
+**성능 검증** 탭에서 설정 모델 폴더 또는 공유 Drive의 `bike-ai/models/<알고리즘>/run-*/` 번들을 고릅니다. **일반 재검증**은 학습에 사용한 마지막 월 이후의 자료에서 실행할 수 있습니다. **독립 테스트**는 모델과 설정 선택에 사용한 마지막 검증 월까지 지난 자료에서만 실행합니다. 예를 들어 1~6월 학습, 7~8월 검증이면 8월은 재검증할 수 있고 독립 테스트는 9월부터 가능합니다.
+
+대여·반납 네 타깃별로 음수 예측을 0으로 보정하고 유효한 정답이 있는 동일 행에서 MAE·MSE·RMSE를 계산합니다. 여러 달을 평가하면 타깃별로 해당 기간의 모든 표본을 합산합니다. 모델 선택 점수는 네 타깃 점수의 산술평균입니다. RMSE는 각 타깃에서 제곱근을 구한 뒤 평균냅니다. 타깃 하나라도 평가 표본이 없으면 개별 지표와 표본 수만 보고합니다. 60분 실측 재고 오차와 재고 기준 모델 비교는 별도로 제공합니다.
+
+**모델 비교**는 지역, 평가 구분, 피처 조합, 월별 학습셋 버전, 정답·점수 계산 기준과 타깃별 표본이 일치하는 결과를 선택한 지표의 오름차순으로 비교합니다. 과거 실행은 보관된 지표를 조회할 수 있습니다. 새 실행의 `manifest.json`에는 선택한 지표와 사용한 데이터 버전이, `metrics.json`에는 타깃별 점수·평균·표본 수가 저장됩니다. MLflow에도 같은 지표와 점수가 기록됩니다. 일반 검증 지표는 `validation/`, 독립 테스트는 `test/` 아래에서 확인합니다. 학습 CLI와 Prefect CLI에서는 예를 들어 `--selection-metric mse`로 기준을 지정합니다.
 
 재검증은 선택한 모델의 식별자와 일치하는 로컬 사본을 불러옵니다. 검증 월의 정답 기준은 피처·정답 Parquet과 함께 복사한 `manifest.json`에서 읽습니다.
 
@@ -139,6 +166,49 @@ CLI에서도 같은 기능을 실행할 수 있습니다. 예를 들어 기본 �
 uv run --locked python -m ai_backend.training.train_model_c --profile features-base --train-months 2024-01 --validation-start 2024-02 --validation-end 2024-02
 ```
 
+#### LightGBM 학습 설정
+
+학습 CLI와 Prefect의 새 워크플로우에 `--settings lightgbm.json`을 붙이면 파일의 설정을 네 회귀 모델에 공통 적용합니다. 생략한 값은 기본 설정을 사용합니다. 기본 손실함수는 절대오차(`regression_l1`), 반복 횟수는 120회, 시드는 42입니다. 아래 파일은 Huber 손실함수로 200회 학습하는 예입니다.
+
+```json
+{
+  "objective": "huber",
+  "alpha": 0.9,
+  "learning_rate": 0.05,
+  "rounds": 200,
+  "seed": 42,
+  "num_threads": 4
+}
+```
+
+손실함수는 `regression_l1`(절대오차), `regression`(제곱오차), `poisson`, `huber` 중에서 선택합니다. 기존 `--rounds`도 사용할 수 있습니다. 파일과 명령줄에 반복 횟수를 모두 지정하면 두 값이 같아야 합니다. 지원하는 파라미터와 범위는 [LightGBM 설정 정의](src/ai_backend/training/lightgbm_settings.py)에서 확인할 수 있습니다.
+
+학습 후 `manifest.json`의 `training_settings`와 MLflow의 **Parameters**에서 기본값을 포함한 적용값을 확인합니다. 사용한 LightGBM 버전도 함께 기록합니다. Prefect의 **이어 실행**은 저장한 설정을 사용합니다. 설정을 바꿔 비교하려면 새 워크플로우를 시작합니다.
+
+#### XGBoost로 학습하기
+
+학습 CLI와 Prefect CLI에서 `--algorithm xgboost`를 지정합니다. 같은 월별 Parquet과 타깃별 유효 행을 사용합니다. 아래 명령은 1월로 네 모델을 학습하고 2월 실적으로 검증합니다.
+
+```powershell
+uv run --locked python -m ai_backend.training.train_model_c --algorithm xgboost --profile features-base --train-months 2024-01 --validation-start 2024-02 --validation-end 2024-02
+```
+
+기본값은 CPU 히스토그램 방식과 제곱오차입니다. `--settings xgboost.json`로 절대오차·Pseudo-Huber·Poisson 손실함수, 학습률, 반복 횟수 등을 선택할 수 있습니다. 가능한 값은 [XGBoost 설정 정의](src/ai_backend/training/xgboost_settings.py)에 있습니다.
+
+범주 사전은 학습 월에서만 만듭니다. 검증 월에 새로 나타난 대여소나 공휴일 이름은 결측 범주로 예측합니다. `--drive-root "$drive"`를 추가하면 UBJ 모델 4개, 피처 순서·범주 사전·학습 설정, 검증 결과와 MLflow 기록이 공유 Drive의 `models/xgboost/run-*/`에 게시됩니다. **성능 검증** 탭에서 같은 모델을 다시 열 수 있습니다.
+
+#### CatBoost로 학습하기
+
+학습 CLI와 Prefect CLI에서 `--algorithm catboost`를 지정합니다. 같은 피처 조합과 학습·검증 월로 세 알고리즘을 비교할 수 있습니다. 다음은 기본 피처로 네 타깃을 학습·검증하고 공유 Drive에 게시하는 예입니다.
+
+```powershell
+uv run --locked python -m ai_backend.training.train_model_c --algorithm catboost --profile features-base --train-months 2024-01 --validation-start 2024-02 --validation-end 2024-02 --drive-root "$drive"
+```
+
+기본값은 CPU 학습과 RMSE 손실입니다. `--settings catboost.json`로 손실함수(RMSE·MAE·Poisson·Huber), 학습률, 트리 깊이, 반복 횟수와 부트스트랩 방식을 지정할 수 있습니다. Bayesian 방식에서는 `bagging_temperature`로 표본 가중치의 변동을, Bernoulli 방식에서는 `subsample`로 표본 추출 비율을 조정합니다. [설정 정의](src/ai_backend/training/catboost_settings.py)
+
+대여소 번호·요일·공휴일 이름 등 범주형 값은 문자열로 처리합니다. 결측값에 쓰는 문자열과 값 변환 규칙을 `manifest.json`에 기록해 재검증 때 복원합니다. **성능 검증** 탭에서 공유 Drive의 `models/catboost/run-*/`에 저장한 CBM 모델 4개를 다시 평가할 수 있습니다.
+
 ### 학습 관리 업데이트 계획
 
 팀원은 각자 PC에서 NiceGUI를 실행하고 공유 Drive에서 같은 모델과 평가 결과를 조회합니다. 월별 학습셋 생성, LightGBM 학습, 저장 모델 재검증과 실행자 필터를 지원합니다. **워크플로우** 탭에서 이 과정을 한 번에 실행할 수 있습니다.
@@ -151,6 +221,73 @@ uv run --locked python -m ai_backend.training.train_model_c --profile features-b
 | 4. 워크플로우 · 구현 | Prefect로 정제 → 월별 학습셋 생성·품질 확인 → 선택한 월로 학습 → 저장 결과 검증·공유를 실행합니다. | 단계별 상태·소요 시간·오류를 확인하고 실패 원인을 해결한 뒤 **이어 실행**으로 완료된 산출물을 재사용합니다. |
 
 실행자와 모두타 모델 버전은 MLflow의 `moduta.operator_id`와 `moduta.run_id` 태그에 기록합니다. `run.json`과 `artifacts/` 구성은 [MLflow 실행 내보내기 형식](https://github.com/mlflow/mlflow-export-import/blob/master/README_export_format.md)을 따릅니다.
+
+#### Optuna로 모델 C 공통 설정 탐색
+
+**학습 → 모델 설정 → Optuna 자동 튜닝**에서 알고리즘, 손실함수 후보, 파라미터별 탐색 범위와 Trial 수를 정합니다. **검증 기준**에서 MAE·MSE·RMSE 중 하나를 고르면 **실행 요약**에 탐색 설정과 예상 학습 횟수가 표시됩니다. **튜닝 시작**을 누르면 선택한 학습·검증 월로 로컬 Prefect 탐색을 시작합니다.
+
+실행 화면에서 처리한 Trial 수, 남은 수, 현재 최고 점수, Trial별 점수와 누적 최저 점수를 확인할 수 있습니다. **추천 TOP 5**에서 Trial을 선택하면 해당 설정과 타깃별 검증 지표가 표시됩니다. **추천 설정 복사**는 선택한 Trial의 학습 설정과 튜닝 검증 월을 JSON으로 복사합니다. 파일로 저장해 같은 알고리즘의 학습 CLI에 `--settings`로 전달하면 해당 월이 모델에 기록되고, 독립 테스트는 모델 선택에 사용한 마지막 월 이후부터 가능합니다. 기존 하이퍼파라미터 전용 JSON도 사용할 수 있습니다. **학습 설정으로 불러오기**는 같은 값을 사용자 정의 폼에 채우고 해당 검증 지표를 선택합니다. 학습·검증 월은 화면에 선택한 기간을 유지합니다. 내용을 확인하고 **학습 시작**을 누르면 최종 모델 4개를 학습합니다.
+
+페이지를 다시 열었을 때는 **튜닝 이력 → 저장된 Study → 결과 열기**로 진행 상황이나 완료 결과를 조회합니다. 남은 Trial이 있는 로컬 Study는 **이어 실행**을 누르면 저장된 데이터 버전·기간·탐색 설정·시간 제한으로 남은 횟수만 실행합니다. 예를 들어 목표 20개 중 5개를 마쳤다면 같은 Study에 15개를 이어 기록합니다. **튜닝 시작**은 새 Study를 생성합니다. 기본 폴더는 `data/optuna`입니다. CLI에서 다른 저장 폴더를 사용했다면 대시보드 실행 시 `--tuning-dir <폴더>`를 지정합니다.
+
+기존 월별 학습셋에서 알고리즘 하나를 선택하고 네 대여·반납 모델에 함께 적용할 설정을 찾습니다. 학습·검증 월을 한 번 준비해 모든 Trial이 동일한 피처, 정답, 범주 사전을 사용합니다. 3 Trial의 탐색 비용은 최대 12회 학습입니다. 추천 설정으로 최종 번들을 만들 때 4회를 별도로 학습합니다.
+
+아래는 로컬 학습셋에 `features-base`의 2024년 1~3월이 있을 때 1~2월로 학습하고 3월 MSE로 순위를 매기는 PowerShell 예시입니다. `--dataset-dir`에는 공유 Drive의 `training_sets` 경로도 지정할 수 있습니다.
+
+```powershell
+uv run --locked python -m ai_backend.training.tune_model_c `
+  --dataset-dir data/training_sets --profile features-base `
+  --train-months 2024-01 2024-02 --validation-start 2024-03 --validation-end 2024-03 `
+  --study-name seoul-mse --algorithm lightgbm --selection-metric mse --trials 3 --seed 42 |
+  Set-Content -Encoding utf8 -LiteralPath data/tuning-result.json
+```
+
+진행 상황은 터미널의 표준 오류에, 완료 결과는 표준 출력의 JSON에 나옵니다. `ranking`은 선택 지표에 따라 타깃별 점수 4개의 평균이 작은 순서입니다. `trials`에는 Trial 번호, 상태, 실제 적용 설정, 월별·전체 지표, 표본 수와 실패 사유가 기록됩니다. 학습·검증에 사용한 월별 데이터의 SHA-256도 함께 저장됩니다. Prefect가 탐색을 실행하며, 각 Trial은 완료되는 즉시 이 PC의 `data/optuna/<Study 이름>/study.sqlite3`에 저장됩니다. `--storage-dir`로 로컬 저장 폴더를 바꿀 수 있습니다.
+
+`--algorithm`은 `lightgbm`, `xgboost`, `catboost`를 지원합니다. 기본 Sampler는 TPE이고 `--sampler random`으로 바꿀 수 있습니다. `--timeout-seconds`는 Optuna 탐색 시간에 적용됩니다. 이미 시작한 Trial은 네 타깃을 마저 평가하므로 종료 시각이 제한 시간을 넘을 수 있습니다. 최종 테스트 월은 **성능 검증 → 독립 테스트**에서 사용합니다.
+
+같은 Study를 다른 터미널에서 조회하거나 중단 후 이어서 실행할 수 있습니다.
+
+```powershell
+uv run --locked python -m ai_backend.training.tune_model_c --show-study seoul-mse
+uv run --locked python -m ai_backend.training.tune_model_c --resume seoul-mse --trials 5
+```
+
+위 예시에서 3개가 이미 끝났다면 2개를 추가로 실행합니다. `--trials`를 생략하면 기존 목표를 채웁니다. `--timeout-seconds`를 생략하면 마지막으로 저장한 시간 제한을 이번 탐색에 다시 적용합니다. 예를 들어 60초로 시작하면 재개한 탐색에도 60초가 주어집니다. 재개할 때 120초를 지정하면 이후 재개에도 120초가 적용됩니다. 저장된 제한이 없으면 시간 제한 없이 진행합니다. 별도 학습셋 폴더나 Study 저장 폴더를 사용했다면 재개할 때도 `--dataset-dir`, `--storage-dir`를 지정합니다. 조회 결과의 `status`, `trial_counts`, `remaining_trials`로 진행 상황을 확인합니다. 시간 제한으로 일부만 끝난 상태는 `PARTIAL`입니다. 강제 종료로 실행 중이던 Trial은 다음 재개에서 중단으로 기록하고 남은 목표를 채웁니다. 평가에 실패한 후보는 시도 횟수에 포함합니다.
+
+재개 시 학습·검증 데이터의 체크섬, 기간, 알고리즘, 탐색 범위와 평가 지표를 대조합니다. 조건이 바뀌면 새 Study 이름으로 시작합니다. 한 Study에는 한 번에 한 실행이 기록합니다. SQLite는 각 PC의 로컬 디스크에 두고, 학습셋은 기존 Drive 경로에서도 읽을 수 있습니다.
+
+MLflow의 `moduta-model-c` 실험에서 Study는 부모 실행, 각 Trial은 자식 실행으로 표시됩니다. Trial별 적용 설정, 타깃별 검증 점수와 표본 수를 확인할 수 있습니다. 같은 Study를 재개하면 같은 부모 아래 이력을 이어 기록합니다. 저장 위치는 `MODUTA_MLFLOW_DIR` 또는 `--tracking-dir`로 지정하며, `--no-mlflow`로 로컬 Study만 기록할 수도 있습니다.
+
+월별 통합 명령 `python -m ai_backend.flows.training_pipeline`에는 `--tune-trials 3`을 추가합니다. 월별 학습셋 품질 확인·공유가 끝나면 해당 버전으로 튜닝하고, 1위 Trial의 설정으로 네 모델을 다시 학습하여 검증·게시합니다. 사용자 탐색 범위는 `--tune-space <JSON 파일>`로 전달합니다. 이 경로의 Study는 해당 워크플로우 폴더의 `studies/` 아래에 저장하며, 기존 `--resume <워크플로우 ID>`로 재개합니다. 일반 학습은 기존 옵션으로 실행합니다.
+
+`--space`에 UTF-8 JSON 파일을 주면 손실함수 후보, 고정값, 탐색 범위를 지정할 수 있습니다. 아래는 LightGBM 예시입니다. `ranges`를 지정하면 거기에 적은 수치 항목만 탐색하고, 생략하면 알고리즘 스키마의 기본 탐색 범위를 사용합니다.
+
+```json
+{
+  "objectives": ["mae", "poisson"],
+  "ranges": {
+    "rounds": [20, 60],
+    "learning_rate": {"low": 0.02, "high": 0.1, "log": true}
+  },
+  "fixed_settings": {"num_threads": 2}
+}
+```
+
+#### 두 PC에서 튜닝 결과 공유와 기본 설정 비교
+
+1. **PC A에서 Study 공유.** 학습 탭에서 완료한 Optuna Study를 열고 **완료 Study를 Drive에 공유**를 누릅니다. 공유본에는 학습·검증 월, 데이터 버전, 각 Trial의 설정·지표와 순위가 들어갑니다. 로컬 SQLite는 실행과 재개에 사용합니다.
+2. **PC B에서 추천 설정 불러오기.** 같은 팀 Drive에 연결하고 학습 탭의 Optuna 모드에서 **공유 Drive Study → 공유 결과 열기**를 누릅니다. 추천 TOP 5에서 Trial을 고르고 **학습 설정으로 불러오기**를 누릅니다. 현재 선택이 다르면 **Study의 데이터·기간·지표 선택**으로 원래 피처 조합과 월을 적용할 수 있습니다. 두 PC에는 같은 월별 학습셋이 필요합니다.
+3. **최종 모델 학습.** 원래 조건에서 재학습하면 실제 학습셋의 SHA-256을 대조하고 최종 모델에 Study와 Trial 출처를 기록합니다. 완료된 Study에서 선택한 추천 모델은 로컬 실행 폴더에 당시의 설정·Trial 결과를 `source_study.json`으로 함께 저장합니다. 최초 Drive 게시가 실패해도 `run_history publish`로 같은 모델과 Study 버전을 다시 게시할 수 있습니다. 부분 완료(`PARTIAL`) Study에서 선택한 모델은 로컬에서 확인할 수 있으며, Drive에 공유하려면 Study 완료 후 해당 Trial로 다시 학습합니다. 기존 공유본은 내용을 대조하며, 원본을 게시하거나 확인하는 데 실패하면 모델은 로컬에 보관되고 화면에 공유 실패가 표시됩니다. 피처 조합, 기간, 지표 또는 설정을 바꿔 실행하면 사용자 정의 학습으로 기록되며, 설정을 고를 때 쓴 **튜닝 검증 월**은 모델과 MLflow에 별도로 남습니다. 예를 들어 3월로 고른 추천 설정을 1월 학습·2월 검증에 사용하면 3월 자료는 일반 재검증에 쓸 수 있고, 독립 테스트는 4월부터 가능합니다. **성능 검증**의 모델 상세에서 **Drive 원본 Study 열기**를 누르면 해당 버전과 Trial을 다시 확인할 수 있습니다.
+4. **기본 설정 대비 개선율.** 같은 알고리즘의 **기본 설정**으로 원래 학습·검증 월을 학습해 비교할 모델을 준비합니다. **성능 검증 → 독립 테스트**에서 두 모델을 튜닝 검증 종료 이후 같은 월로 평가하고, **모델 비교**에서 두 독립 테스트 기록을 선택합니다. 기본 설정으로 학습한 사실과 원본 Trial을 확인할 수 있고 학습 데이터 버전과 평가 표본 등 비교 조건이 일치할 때 두 점수와 개선율을 표시합니다.
+
+개선율은 `100 × (기본 설정 점수 − 튜닝 점수) / 기본 설정 점수`입니다. 예를 들어 네 타깃 평균 MAE가 2.0건에서 1.8건이 되면 **10% 개선**입니다. 음수는 오차 증가를 의미하고 기본 점수가 0이면 백분율을 산출할 수 없습니다. 이 계산에는 모델 비교에서 선택한 MAE·MSE·RMSE를 사용합니다. 실측 60분 재고와 두 재고 기준 모델의 비교는 기존 **재고** 평가에서 확인합니다.
+
+이전 버전의 독립 테스트 기록은 비교에 필요한 학습 조건을 담고 있지 않을 수 있습니다. 모델에 기본 설정과 출처가 기록돼 있다면 같은 월로 다시 평가합니다. 학습 당시의 기본 설정도 기록되지 않은 모델은 같은 입력으로 새 기본 학습을 실행합니다.
+
+CLI에서 기존 Study를 게시하려면 `uv run --locked python -m ai_backend.training.tune_model_c --show-study <Study이름> --storage-dir data/optuna --share-drive "<Drive 루트>"`를 실행합니다. 통합 Prefect 워크플로우는 완료한 Study도 지정한 Drive에 게시합니다. 게시가 실패하면 기존 워크플로우를 이어서 실행해 이미 선택한 Trial을 재사용합니다.
+
+공유 경로는 `bike-ai/tuning_studies/<study_uuid>/<share_digest>/`입니다. `study.json`에 실행 요약과 순위를, `trials.json`에 Trial별 결과를 저장합니다. 같은 이름의 Study라도 UUID로 구분하고, 완료 후 Trial을 추가해 새 결과를 공유하면 다른 체크섬으로 보관합니다.
 
 #### Prefect 워크플로우 실행
 

@@ -1,5 +1,6 @@
 """Browse saved models and evaluate them against selected validation months."""
 
+import re
 from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
@@ -15,7 +16,11 @@ from ai_backend.features.dataset_catalog import (
     profile_label,
     shared_training_dir,
 )
-from ai_backend.training.evaluate_model_c import evaluate_saved_model
+from ai_backend.training.evaluate_model_c import (
+    evaluate_saved_model,
+    evaluation_months,
+    model_selection_months,
+)
 from ai_backend.training.model_catalog import (
     ALGORITHMS,
     ModelRun,
@@ -25,8 +30,9 @@ from ai_backend.training.model_catalog import (
 )
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator
 from ai_backend.training.train_model_c import MODEL_LABELS
+from ai_backend.training.tuning_comparison import has_trial_reference
 from ai_backend.ui.data_workspace import COLUMN_MEANINGS
-from ai_backend.ui.model_c_results import comparison_panel
+from ai_backend.ui.model_c_results import EVALUATION_METRICS, comparison_panel
 
 
 def scan_validation_sources(
@@ -62,6 +68,8 @@ def validation_workspace(
     output_dir: Path,
     get_drive: Callable[[], Path | None],
     operator: Operator,
+    *,
+    open_tuning_origin: Callable[[dict], Awaitable[None]] | None = None,
 ) -> Callable[[], Awaitable[None]]:
     models: list[ModelRun] = []
     dataset_roots = {}
@@ -94,6 +102,12 @@ def validation_workspace(
                 detail = ui.column().classes("w-full gap-2")
             results = ui.column().classes("w-full")
 
+    comparison_metric = "mae"
+
+    def remember_metric(value: str) -> None:
+        nonlocal comparison_metric
+        comparison_metric = value
+
     def draw_results(preferred: str | None = None) -> None:
         all_reports = new_reports | stored
         results.clear()
@@ -102,6 +116,8 @@ def validation_workspace(
                 {key: report for key, (_, report) in all_reports.items()},
                 {key: label for key, (label, _) in all_reports.items()},
                 preferred,
+                initial_metric=comparison_metric,
+                on_metric_change=remember_metric,
             )
 
     def select_model(item: ModelRun) -> None:
@@ -165,6 +181,25 @@ def validation_workspace(
                 ui.label(f"생성 시각 · {created}").classes("subtle")
             if mlflow_run := item.manifest.get("mlflow_run_id"):
                 ui.label(f"MLflow 실행 ID · {mlflow_run}").classes("subtle break-all")
+            origin = item.manifest.get("tuning_origin")
+            if has_trial_reference(origin):
+                ui.label(
+                    f"원본 Study · {origin['study_id']} · Trial #{origin['trial_number']}"
+                ).classes("font-semibold break-all").mark("model-study-origin")
+                ui.label(f"Study UUID · {origin['study_uuid']}").classes(
+                    "subtle break-all"
+                )
+                digest = origin.get("share_digest")
+                if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
+                    ui.label(f"공유 Study SHA-256 · {digest}").classes(
+                        "subtle break-all"
+                    )
+                    if open_tuning_origin is not None and get_drive() is not None:
+                        ui.button(
+                            "Drive 원본 Study 열기",
+                            icon="open_in_new",
+                            on_click=partial(open_tuning_origin, origin),
+                        ).props("outline no-caps").mark("open-origin-study")
             for label, months in (
                 ("학습 월", item.training_months),
                 ("기존 검증 월", item.validation_months),
@@ -172,6 +207,15 @@ def validation_workspace(
                 ui.label(f"{label} · {', '.join(months) or '기록 없음'}").classes(
                     "text-sm"
                 )
+            try:
+                selection_months = model_selection_months(item)
+                if study_months := item.tuning_validation_months:
+                    ui.label(f"튜닝 검증 월 · {', '.join(study_months)}").classes(
+                        "text-sm"
+                    )
+            except ValueError:
+                selection_months = ()
+                ui.label("튜닝 검증 월 기록을 확인할 수 없습니다.").classes("subtle")
             if rounds := item.manifest.get("rounds"):
                 ui.label(f"학습 반복 · {rounds}회").classes("subtle")
             datasets = item.manifest.get("datasets")
@@ -222,6 +266,32 @@ def validation_workspace(
                 ).classes("subtle")
                 return
             ui.separator()
+            kind = (
+                ui.select(
+                    {"revalidation": "일반 재검증", "independent_test": "독립 테스트"},
+                    value="revalidation",
+                    label="평가 종류",
+                )
+                .props("outlined dense")
+                .classes("w-full")
+                .mark("evaluation-kind")
+            )
+            recorded_metric = item.manifest.get("selection_metric")
+            default_metric = (
+                recorded_metric
+                if recorded_metric in tuple(EVALUATION_METRICS)
+                else "mae"
+            )
+            metric = (
+                ui.select(
+                    EVALUATION_METRICS,
+                    value=default_metric,
+                    label="기록할 평가 지표",
+                )
+                .props("outlined dense")
+                .classes("w-full")
+                .mark("evaluation-metric")
+            )
             location = (
                 ui.select(choices, value=next(iter(choices)), label="검증 학습셋 위치")
                 .props("outlined dense")
@@ -238,6 +308,12 @@ def validation_workspace(
                     .props("outlined dense")
                     .classes("flex-1 min-w-[130px]")
                 )
+            range_note = (
+                ui.label()
+                .classes("subtle")
+                .props('aria-live="polite"')
+                .mark("evaluation-period-note")
+            )
             submit = ui.button("검증 실행", icon="play_arrow").props(
                 "unelevated no-caps"
             )
@@ -253,17 +329,59 @@ def validation_workspace(
             )
             bar.set_visibility(False)
 
+        def can_evaluate() -> bool:
+            available = roots.get(location.value, ("", ()))[1]
+            if kind.value == "independent_test":
+                if not selection_months:
+                    range_note.set_text(
+                        "모델 선택에 사용한 검증 월 기록이 있어야 독립 테스트를 실행할 수 있습니다."
+                    )
+                    return False
+                boundary = max((*item.training_months, *selection_months))
+                guidance = (
+                    f"독립 테스트에는 모델 선택이 끝난 {boundary} 이후 월을 사용합니다."
+                )
+                if not any(month > boundary for month in available):
+                    range_note.set_text(
+                        f"{guidance} 이 위치에 해당 월의 학습셋이 없습니다."
+                    )
+                    return False
+            else:
+                guidance = "일반 재검증에서는 학습 종료 이후의 기존 검증 월을 다시 평가할 수 있습니다."
+            if not (start.value and end.value):
+                range_note.set_text(guidance)
+                return False
+            try:
+                evaluation_months(
+                    item,
+                    start.value,
+                    end.value,
+                    set(available),
+                    evaluation_kind=kind.value,
+                )
+            except ValueError as exc:
+                range_note.set_text(str(exc))
+                return False
+            range_note.set_text(guidance)
+            return True
+
         def update_button() -> None:
-            submit.set_enabled(
-                not (busy or scanning)
-                and bool(start.value and end.value and start.value <= end.value)
-            )
+            submit.set_enabled(can_evaluate() and not (busy or scanning))
 
         def choose_months() -> None:
             options = roots.get(location.value, ("", ()))[1]
-            previous = tuple(
-                month for month in item.validation_months if month in options
-            )
+            if kind.value == "independent_test":
+                prior = selection_months
+                options = tuple(
+                    month
+                    for month in options
+                    if prior and month > max((*prior, *item.training_months))
+                )
+                previous = options[:1]
+            else:
+                previous = tuple(
+                    month for month in item.validation_months if month in options
+                )
             start.set_options(list(options), value=previous[0] if previous else None)
             end.set_options(list(options), value=previous[-1] if previous else None)
             update_button()
@@ -278,12 +396,20 @@ def validation_workspace(
                 or path not in choices
                 or not first
                 or not last
-                or first > last
+                or not can_evaluate()
             ):
                 return
             busy = True
             update_button()
-            for element in (refresh, operator_filter, location, start, end):
+            for element in (
+                refresh,
+                operator_filter,
+                kind,
+                metric,
+                location,
+                start,
+                end,
+            ):
                 element.disable()
             bar.set_visibility(True)
             status.set_text("검증을 준비하는 중")
@@ -308,6 +434,8 @@ def validation_workspace(
                     Path(path),
                     first,
                     last,
+                    evaluation_kind=kind.value,
+                    selection_metric=metric.value,
                     progress=messages.put,
                     record_to=models_dir,
                     operator=operator,
@@ -315,12 +443,14 @@ def validation_workspace(
                 )
                 evaluation_id = report["evaluation_id"]
                 key = f"evaluated:{item.identity}:{evaluation_id}"
-                label = f"{item.label} · 재검증 {first}~{last} · {operator.label} · {evaluation_id}"
+                phase = "독립 테스트" if kind.value == "independent_test" else "재검증"
+                label = f"{item.label} · {phase} {first}~{last} · {operator.label} · {evaluation_id}"
                 new_reports[key] = (label, report)
-                message = f"검증 완료 · {first} ~ {last}"
+                message = f"{phase} 완료 · {first} ~ {last}"
                 if warning := report.get("record_warning"):
                     message += f" · 로컬 결과 저장됨 · {warning}"
                 status.set_text(message)
+                remember_metric(metric.value)
                 draw_results(key)
             except (
                 *HISTORY_ERRORS,
@@ -335,10 +465,19 @@ def validation_workspace(
                 timer.cancel()
                 busy = False
                 bar.set_visibility(False)
-                for element in (refresh, operator_filter, location, start, end):
+                for element in (
+                    refresh,
+                    operator_filter,
+                    kind,
+                    metric,
+                    location,
+                    start,
+                    end,
+                ):
                     element.enable()
                 update_button()
 
+        kind.on_value_change(choose_months)
         location.on_value_change(choose_months)
         start.on_value_change(update_button)
         end.on_value_change(update_button)

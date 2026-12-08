@@ -4,6 +4,7 @@ import argparse
 import errno
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import asdict, replace
 from datetime import date, timedelta
 from pathlib import Path, PurePosixPath
 from socket import create_connection
@@ -50,7 +51,9 @@ from ai_backend.preprocessing.rental_10min import (
     write_months,
 )
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
+from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
 from ai_backend.training.lightgbm_io import load_lightgbm_model
+from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import (
     Operator,
@@ -59,12 +62,18 @@ from ai_backend.training.run_history import (
     read_run_export,
     redact_user_home,
 )
+from ai_backend.training.study_sharing import publish_study, read_shared_study
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
-    DEFAULT_ROUNDS,
     Selection,
     train_model_c,
 )
+from ai_backend.training.training_settings import (
+    TRAINING_ALGORITHMS,
+    load_training_settings,
+)
+from ai_backend.training.tuning_origin import origin_tags, trial_origin
+from ai_backend.training.tuning_space import tuning_space_from_config
 
 TRANSIENT_ERRORS = {errno.EAGAIN, errno.EIO, errno.ETIMEDOUT, errno.ECONNRESET}
 
@@ -99,7 +108,7 @@ def run_stage(
         status="running",
         started_at=now().isoformat(timespec="seconds"),
         seconds=None,
-        task_attempt=task_run.run_count,
+        task_attempt=task_run.run_count or 1,
         message="",
     )
     try:
@@ -306,17 +315,36 @@ def checked_model(
         (item["name"], item["context"]): item["sha256"]
         for item in run.manifest.get("datasets", [])
     }
+    # Legacy requests and bundles only recorded rounds. A new request must have
+    # a bundle that records its complete settings before it can reuse or publish it.
+    if run.algorithm != request.algorithm:
+        raise ValueError("저장 모델의 알고리즘이 워크플로우 요청과 일치하지 않습니다.")
+    if "training_settings" in run.manifest:
+        settings_match = (
+            run.manifest["training_settings"]
+            == request.with_resolved_settings().settings
+        )
+    else:
+        settings_match = request.algorithm == "lightgbm" and request.settings is None
     if (
-        run.algorithm != "lightgbm"
+        not settings_match
+        or request.selection_metric != run.manifest.get("selection_metric", "mae")
         or run.profile != request.profile
         or run.training_months != training
         or run.validation_months != validation
         or run.manifest.get("run_id") != job.model_id
         or run.manifest.get("rounds") != request.rounds
         or actual != expected
+        or run.manifest.get("tuning_origin") != _workflow_origin(job, request)
     ):
         raise ValueError("저장 모델의 요청 설정 또는 데이터 버전이 일치하지 않습니다.")
     return folder
+
+
+def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | None:
+    if request.tuning_trials is None:
+        return None
+    return job.read()["steps"]["tune"].get("tuning_origin")
 
 
 @task(name="모델 C 학습", cache_policy=NO_CACHE, persist_result=False)
@@ -328,6 +356,12 @@ def train_workflow_model(
             return True, checked_model(job, request, datasets).name
         training, _ = request.months()
         drive = Path(request.drive)
+        origin = _workflow_origin(job, request)
+        source_study = (
+            read_shared_study(drive, origin["study_uuid"], origin["share_digest"])
+            if origin and origin.get("share_digest")
+            else None
+        )
         saved = train_model_c(
             Path(request.datasets),
             Path(request.models),
@@ -335,12 +369,17 @@ def train_workflow_model(
             inventory_dir=drive / INVENTORY_COUNTS,
             rental_dir=drive / RENTAL_COUNTS,
             rounds=request.rounds,
+            settings=request.settings,
+            algorithm=request.algorithm,
+            selection_metric=request.selection_metric,
             progress=lambda event: job.update_step("train", message=event.message),
             operator=request.operator,
             tracking_dir=Path(request.tracking),
             run_id=job.model_id,
             expected_datasets=datasets,
             require_tracking=True,
+            tuning_origin=origin,
+            source_study=source_study,
         )
         return False, saved.name
 
@@ -359,26 +398,168 @@ def validate_and_publish(
         if (
             report is None
             or set(report["monthly"]) != set(run.validation_months)
-            or any(not report["overall"][name]["samples"] for name in run.files)
+            or not any(report["overall"][name]["samples"] for name in run.files)
             or export["info"]["status"] != "FINISHED"
             or export["info"]["run_id"] != run.manifest.get("mlflow_run_id")
         ):
             raise ValueError(
                 "검증 기간의 지표 또는 완료된 MLflow 기록을 확인할 수 없습니다."
             )
-        for target, path in run.files.items():
-            model = load_lightgbm_model(path)
-            if model.feature_name() != list(run.columns):
-                raise ValueError(f"모델 피처가 저장된 정의와 다릅니다. {path.name}")
-            if not any(
-                point["step"] == 0
-                and point["value"] == report["overall"][target]["mae"]
-                for point in export["metrics"].get(f"validation/{target}/mae", ())
+        if export["params"].get("algorithm") != run.algorithm:
+            raise ValueError("MLflow와 저장 모델의 알고리즘이 일치하지 않습니다.")
+        origin = run.manifest.get("tuning_origin")
+        if origin is not None and any(
+            export["tags"].get(key) != value
+            for key, value in origin_tags(origin).items()
+        ):
+            raise ValueError(
+                "MLflow와 저장 모델의 원본 Study·Trial이 일치하지 않습니다."
+            )
+        settings = run.manifest.get("training_settings")
+        if settings is not None and any(
+            export["params"].get(key) != str(value) for key, value in settings.items()
+        ):
+            raise ValueError("MLflow와 저장 모델의 학습 설정이 일치하지 않습니다.")
+        if run.algorithm == "xgboost":
+            restore_xgboost(run, settings["nthread"])
+        elif run.algorithm == "catboost":
+            restore_catboost(run, settings["thread_count"])
+        else:
+            for path in run.files.values():
+                model = load_lightgbm_model(path)
+                if model.feature_name() != list(run.columns):
+                    raise ValueError(f"모델 피처가 저장된 정의와 다릅니다. {path.name}")
+        # Legacy bundles only recorded MAE; newly generated bundles also pin the selection metric.
+        has_selection = "selection_metric" in run.manifest
+        if has_selection and (
+            export["params"].get("selection_metric") != request.selection_metric
+            or report.get("selection_metric") != request.selection_metric
+        ):
+            raise ValueError("MLflow와 저장된 모델 선택 지표가 다릅니다.")
+
+        def verify_point(key: str, expected: float | None) -> None:
+            values = [
+                p["value"]
+                for p in export["metrics"].get(f"validation/{key}", ())
+                if p["step"] == 0
+            ]
+            if (expected is None and values) or (
+                expected is not None and expected not in values
             ):
-                raise ValueError(f"MLflow와 저장된 검증 지표가 다릅니다. {target}")
+                raise ValueError(f"MLflow와 저장된 검증 지표가 다릅니다. {key}")
+
+        for target in run.files:
+            row = report["overall"][target]
+            for metric in (
+                (*SELECTION_METRICS, "samples") if has_selection else ("mae",)
+            ):
+                verify_point(f"{target}/{metric}", row[metric])
+        if has_selection:
+            stored = read_report(run.artifact_dir / "metrics.json")
+            if (
+                stored.get("target_averages") != report["target_averages"]
+                or "selection_score" not in stored
+                or stored["selection_score"] != report["selection_score"]
+            ):
+                raise ValueError("저장된 종합 점수가 타깃별 지표와 일치하지 않습니다.")
+            verify_point("score", report["selection_score"])
+            for metric, value in report["target_averages"]["overall"].items():
+                verify_point(f"four_target_mean/{metric}", value)
         return False, str(publish_run(folder, Path(request.drive)))
 
     return run_stage(job, "validate", work)
+
+
+def tune_workflow_settings(
+    job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
+) -> WorkflowRequest:
+    from ai_backend.flows.tuning_pipeline import run_tuning_flow
+    from ai_backend.training.tune_model_c import study_summary
+    from ai_backend.training.tuning_storage import load_local_study
+
+    study_name = job.id.replace("workflow-", "study-", 1)
+    storage = job.path.parent / "studies"
+    training, _ = request.months()
+    saved = job.read()["steps"]["tune"]
+
+    def explore() -> tuple[bool, str]:
+        drive = Path(request.drive)
+        reused = "best_trial" in saved
+        if reused:
+            if saved["datasets"] != datasets:
+                raise ValueError(
+                    "이미 선택한 Trial과 월별 데이터 버전이 다릅니다. 새 워크플로우로 실행하세요."
+                )
+            number = saved["best_trial"]
+            pinned = saved.get("tuning_origin")
+            if pinned is None and (Path(request.models) / job.model_id).is_dir():
+                # A pre-provenance bundle can finish its original interrupted publish.
+                return True, f"{study_name} · Trial {number} 기존 모델 게시 재개"
+            report = None
+            if pinned and pinned.get("share_digest"):
+                try:
+                    report = read_shared_study(
+                        drive, pinned["study_uuid"], pinned["share_digest"]
+                    )
+                except FileNotFoundError:
+                    pass  # The first publish may have failed after checkpointing the selection.
+            if report is None:
+                report = study_summary(load_local_study(storage, study_name))
+            origin = trial_origin(report, number)
+            if (
+                (pinned is not None and origin != pinned)
+                or origin["study_uuid"] != saved["study_uuid"]
+                or origin["study_id"] != saved["study_id"]
+                or origin["score"] != saved["score"]
+                or origin["training_settings"] != saved["training_settings"]
+            ):
+                raise ValueError("선택해 둔 원본 Study·Trial이 변경되었습니다.")
+        else:
+            try:
+                load_local_study(storage, study_name)
+            except FileNotFoundError:
+                resume = False
+            else:
+                resume = True
+            report = run_tuning_flow(
+                Path(request.datasets),
+                Selection(request.profile, training, request.start, request.end),
+                tuning_space_from_config(request.algorithm, request.tuning_space),
+                storage_dir=storage,
+                study_name=study_name,
+                resume=resume,
+                n_trials=request.tuning_trials,
+                selection_metric=request.selection_metric,
+                tracking_dir=Path(request.tracking),
+                operator=request.operator,
+                expected_datasets=datasets,
+            )
+            number = report["ranking"][0]["trial"]
+            origin = trial_origin(report, number)
+
+        # Persist selection *before* Drive I/O; retrying a publish never reruns Optuna.
+        job.update_step(
+            "tune",
+            study_id=origin["study_id"],
+            study_uuid=origin["study_uuid"],
+            datasets=datasets,
+            best_trial=number,
+            score=origin["score"],
+            training_settings=origin["training_settings"],
+            tuning_origin=origin,
+        )
+        if "share_digest" in origin and not report.get("share_digest"):
+            publish_study(drive, report)
+        return (
+            reused,
+            f"{study_name} · Trial {number} · {request.selection_metric.upper()} {origin['score']:.6g}",
+        )
+
+    run_stage(job, "tune", explore)
+    selected = job.read()["steps"]["tune"]["training_settings"]
+    return replace(
+        request, settings=selected, rounds=selected["rounds"]
+    ).with_resolved_settings()
 
 
 @flow(
@@ -392,6 +573,11 @@ def training_workflow(root: str, job_id: str) -> str:
     data = job.read()
     job.update(prefect_runs=[*data["prefect_runs"], str(flow_run.id)])
     request = WorkflowRequest(**data["request"])
+    if request.settings is None and not (Path(request.models) / job.model_id).exists():
+        # A legacy workflow reaching training for the first time needs a pinned
+        # configuration for future retries, just like a newly created workflow.
+        request = request.with_resolved_settings()
+        job.update(request=asdict(request))
     training, validation = request.months()
     months = (*training, *validation)
     for month in months:
@@ -401,6 +587,8 @@ def training_workflow(root: str, job_id: str) -> str:
         generate_month(job, request, month)
         datasets[month] = verify_month(job, request, month)
         share_month(job, request, month, datasets[month])
+    if request.tuning_trials is not None:
+        request = tune_workflow_settings(job, request, datasets)
     train_workflow_model(job, request, datasets)
     return validate_and_publish(job, request, datasets)
 
@@ -446,22 +634,58 @@ def main() -> None:
     parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
     parser.add_argument("--resume")
     parser.add_argument("--drive-root", type=Path)
-    parser.add_argument("--dataset-dir", type=Path, default=Path("data/training_sets"))
-    parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
+    parser.add_argument("--dataset-dir", type=Path)
+    parser.add_argument("--models-dir", type=Path)
     parser.add_argument("--train-months", nargs="+")
     parser.add_argument("--validation-start")
     parser.add_argument("--validation-end")
     parser.add_argument(
         "--features",
         nargs="*",
-        default=[],
         help="기본 피처 이름 또는 등록된 custom_ ID",
     )
     parser.add_argument("--prepare-missing", action="store_true")
-    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
+    parser.add_argument("--rounds", type=int)
+    parser.add_argument("--selection-metric", choices=SELECTION_METRICS)
+    parser.add_argument(
+        "--algorithm", choices=TRAINING_ALGORITHMS, help="학습 알고리즘 (기본 lightgbm)"
+    )
+    parser.add_argument(
+        "--settings", type=Path, help="선택한 알고리즘의 학습 설정 JSON 경로"
+    )
+    parser.add_argument(
+        "--tune-trials", type=int, help="최종 학습 전에 탐색할 공통 설정 수"
+    )
+    parser.add_argument(
+        "--tune-space", type=Path, help="튜닝 후보 및 고정값을 담은 JSON"
+    )
     args = parser.parse_args()
     try:
         if args.resume:
+            if (
+                any(
+                    value is not None
+                    for value in (
+                        args.algorithm,
+                        args.selection_metric,
+                        args.settings,
+                        args.rounds,
+                        args.drive_root,
+                        args.dataset_dir,
+                        args.models_dir,
+                        args.train_months,
+                        args.validation_start,
+                        args.validation_end,
+                        args.features,
+                        args.tune_trials,
+                        args.tune_space,
+                    )
+                )
+                or args.prepare_missing
+            ):
+                parser.error(
+                    "--resume은 저장된 요청을 사용합니다. 변경할 설정은 새 실행에 지정하세요."
+                )
             job = WorkflowRecord(args.workflow_dir.resolve(), args.resume)
         else:
             if not all(
@@ -478,17 +702,26 @@ def main() -> None:
                 args.workflow_dir,
                 WorkflowRequest(
                     str(args.drive_root.resolve()),
-                    str(args.dataset_dir.resolve()),
-                    str(args.models_dir.resolve()),
+                    str((args.dataset_dir or Path("data/training_sets")).resolve()),
+                    str((args.models_dir or DEFAULT_MODELS_DIR).resolve()),
                     str(local_tracking_dir().resolve()),
                     tuple(args.train_months),
                     args.validation_start,
                     args.validation_end,
-                    tuple(args.features),
+                    tuple(args.features or ()),
                     args.prepare_missing,
                     args.rounds,
                     operator.id,
                     operator.name,
+                    tuning_trials=args.tune_trials,
+                    tuning_space=load_training_settings(args.tune_space)
+                    if args.tune_space
+                    else None,
+                    algorithm=args.algorithm or "lightgbm",
+                    selection_metric=args.selection_metric or "mae",
+                    settings=load_training_settings(args.settings)
+                    if args.settings
+                    else None,
                 ),
             )
         print(f"워크플로우 ID · {job.id}", flush=True)

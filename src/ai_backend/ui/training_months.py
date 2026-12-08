@@ -1,0 +1,200 @@
+"""Select real monthly datasets for one Model C training run."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from nicegui import ui
+
+from ai_backend.features.data_versions import dataset_checksum
+from ai_backend.training.model_c_data import validate_target_basis, validation_months
+from ai_backend.training.train_model_c import Selection
+
+
+@dataclass
+class MonthDraft:
+    """Selections belong to a single dataset location and feature combination."""
+
+    checked: set[str] = field(default_factory=set)
+    year: str | None = None
+    start: str | None = None
+    end: str | None = None
+
+
+def study_dataset_location(
+    study: dict, candidates: dict[str, dict[str, tuple[Path, Path]]]
+) -> str | None:
+    """Return the first location containing the exact training and validation files."""
+    refs = {(ref["name"], ref["context"]): ref["sha256"] for ref in study["datasets"]}
+    expected = {
+        month: refs.get((f"{study['profile']}/{month}", context))
+        for context in ("training", "validation")
+        for month in study[f"{context}_months"]
+    }
+    if not expected or not all(expected.values()):
+        return None
+    for location, months in candidates.items():
+        if not expected.keys() <= months.keys():
+            continue
+        try:
+            if all(
+                dataset_checksum(months[m]) == digest for m, digest in expected.items()
+            ):
+                return location
+        except OSError:
+            # A Drive file can disappear between listing the catalog and reading it.
+            continue
+    return None
+
+
+def dataset_panel(
+    sources: dict[str, tuple[Path, Path]],
+    *,
+    draft: MonthDraft,
+    on_selection: Callable[[Selection | None], None],
+    profiles: dict[str, str],
+    active_profile: str | None,
+    on_profile_change: Callable[[str], None],
+    locations: dict[str, str],
+    active_location: str | None,
+    on_location_change: Callable[[str], None],
+) -> None:
+    months = sorted(sources)
+    years = sorted({month[:4] for month in months})
+    draft.checked.intersection_update(months)
+    if draft.start not in months:
+        draft.start = None
+    if draft.end not in months:
+        draft.end = None
+    if draft.year not in years:
+        draft.year = years[0] if years else None
+
+    with ui.element("section").classes("dashboard-card"):
+        with ui.element("div").classes("panel-heading"):
+            ui.html("<h2>월별 데이터</h2>")
+        if not months:
+            ui.label(
+                "선택할 학습셋이 없습니다. 데이터 목록·생성 탭에서 월별 학습셋을 생성하거나 공유 Drive를 연결하세요."
+            ).classes("subtle")
+            on_selection(None)
+            return
+
+        with ui.element("div").classes("period-form"):
+            for label, options, current, change in (
+                ("학습셋 위치", locations, active_location, on_location_change),
+                ("피처 조합", profiles, active_profile, on_profile_change),
+            ):
+                ui.select(
+                    options,
+                    value=current,
+                    label=label,
+                    on_change=lambda e, callback=change: callback(e.value),
+                ).props("outlined dense options-dense").classes("period-field")
+
+        ui.label("학습 월").classes("font-semibold")
+        year_bar = ui.row().classes("items-center gap-2")
+        month_box = ui.element("div").classes("training-month-grid")
+        with ui.row().classes("items-center gap-2"):
+            ui.button("연도 전체 선택", on_click=lambda: select_year(True)).props(
+                "flat dense no-caps"
+            )
+            ui.button("연도 선택 해제", on_click=lambda: select_year(False)).props(
+                "flat dense no-caps"
+            )
+        with ui.element("div").classes("period-form"):
+            start = (
+                ui.select(months, value=draft.start, label="검증 시작 월")
+                .props("outlined dense options-dense")
+                .classes("period-field")
+            )
+            end = (
+                ui.select(months, value=draft.end, label="검증 종료 월")
+                .props("outlined dense options-dense")
+                .classes("period-field")
+            )
+        summary = ui.label().classes("subtle").props('aria-live="polite"')
+
+    def summarize() -> None:
+        draft.start, draft.end = start.value, end.value
+        chosen = tuple(sorted(draft.checked))
+        selection = None
+        if not chosen:
+            message = "학습할 월을 선택하세요."
+        elif not draft.start or not draft.end:
+            message = "검증 기간을 선택하세요."
+        else:
+            try:
+                valid = validation_months(chosen, draft.start, draft.end, set(months))
+                validate_target_basis(sources, (*chosen, *valid))
+            except ValueError as exc:
+                message = str(exc)
+            else:
+                message = f"학습 {len(chosen)}개월 · 검증 {len(valid)}개월"
+                if active_profile:
+                    selection = Selection(
+                        active_profile, chosen, draft.start, draft.end
+                    )
+        summary.set_text(message)
+        on_selection(selection)
+
+    def choose_month(month: str, checked: bool) -> None:
+        if checked:
+            draft.checked.add(month)
+        else:
+            draft.checked.discard(month)
+        render_years()
+        summarize()
+
+    def select_year(checked: bool) -> None:
+        visible = [month for month in months if month[:4] == draft.year]
+        if checked:
+            draft.checked.update(visible)
+        else:
+            draft.checked.difference_update(visible)
+        render_grid()
+        render_years()
+        summarize()
+
+    def switch_year(year: str) -> None:
+        draft.year = year
+        render_grid()
+        render_years()
+
+    def render_years() -> None:
+        year_bar.clear()
+        with year_bar:
+            for year in years:
+                total = sum(m[:4] == year for m in months)
+                count = sum(m[:4] == year for m in draft.checked)
+                active = year == draft.year
+                ui.button(
+                    f"{year}년 · {count}/{total}",
+                    on_click=lambda _, y=year: switch_year(y),
+                ).props(
+                    f'{"unelevated" if active else "outline"} dense no-caps aria-pressed="{str(active).lower()}"'
+                ).mark(f"year-{year}")
+
+    def render_grid() -> None:
+        month_box.clear()
+        with month_box:
+            for month in months:
+                if month[:4] != draft.year:
+                    continue
+                with ui.element("div").classes("training-month"):
+                    ui.checkbox(
+                        month,
+                        value=month in draft.checked,
+                        on_change=lambda e, m=month: choose_month(m, e.value),
+                    ).props("dense")
+                    if draft.start and draft.end and draft.start <= month <= draft.end:
+                        ui.label("검증").classes("training-validation-month")
+
+    def change_period() -> None:
+        summarize()
+        render_grid()
+
+    start.on_value_change(change_period)
+    end.on_value_change(change_period)
+    render_years()
+    render_grid()
+    summarize()

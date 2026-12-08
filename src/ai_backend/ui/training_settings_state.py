@@ -1,0 +1,168 @@
+"""Per-view draft settings for the Model C training form."""
+
+from collections.abc import Mapping
+from decimal import Decimal, InvalidOperation
+
+from ai_backend.training.settings_schema import NumericSetting, SettingsSchema
+from ai_backend.training.training_settings import (
+    resolve_training_settings,
+    training_schema,
+)
+from ai_backend.training.tuning_space import TuningSpace, build_tuning_space
+
+
+def _number_input(value: object, rule: NumericSetting) -> object:
+    """Parse browser input without rounding fractional edits to integer settings."""
+    if type(value) not in (str, float):
+        return value
+    try:
+        number = float(value)
+    except ValueError:
+        return value
+    if isinstance(rule.default, float):
+        return number
+    if number.is_integer():
+        candidate = int(number)
+        try:
+            if not isinstance(value, str) or Decimal(value) == candidate:
+                return candidate
+        except InvalidOperation:
+            return value
+    return value
+
+
+class TrainingSettingsState:
+    def __init__(self) -> None:
+        self.algorithm = "lightgbm"
+        self.mode = "default"
+        self.trial_input: str | int = 20
+        self._search: dict[str, dict] = {}
+        self._drafts: dict[str, dict[str, object]] = {}
+        self._recommendations: dict[str, tuple[dict, dict]] = {}
+
+    @property
+    def recommendation(self) -> tuple[dict, dict] | None:
+        if self.mode == "custom":
+            return self._recommendations.get(self.algorithm)
+        return None
+
+    @property
+    def schema(self) -> SettingsSchema:
+        return training_schema(self.algorithm)
+
+    @property
+    def values(self) -> dict[str, object]:
+        """Raw values for form controls, including inactive fields in a custom draft."""
+        schema = self.schema
+        values = {"objective": schema.default_objective}
+        values.update({key: choices[0] for key, choices in schema.choices.items()})
+        values.update({key: rule.default for key, rule in schema.numeric.items()})
+        if self.mode == "custom":
+            values.update(self._drafts.get(self.algorithm, {}))
+        return values
+
+    def set_algorithm(self, algorithm: str) -> None:
+        training_schema(algorithm)
+        self.algorithm = algorithm
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in ("default", "custom", "optuna"):
+            raise ValueError("지원하는 학습 모드를 선택하세요.")
+        self.mode = mode
+
+    def set_value(self, key: str, value: object) -> None:
+        if self.mode != "custom":
+            raise ValueError("사용자 정의 모드에서 학습 설정을 변경할 수 있습니다.")
+        if key not in self.values:
+            raise ValueError(f"편집할 수 없는 학습 설정입니다. {key}")
+        self._drafts.setdefault(self.algorithm, {})[key] = value
+
+    @property
+    def trial_count(self) -> int:
+        text = str(self.trial_input).strip()
+        if not text.isascii() or not text.isdecimal() or int(text) < 1:
+            raise ValueError("Trial 횟수는 1 이상의 정수여야 합니다.")
+        return int(text)
+
+    @property
+    def tuning_draft(self) -> dict:
+        if self.algorithm not in self._search:
+            self._search[self.algorithm] = build_tuning_space(self.algorithm).to_dict()
+        return self._search[self.algorithm]
+
+    def active_tuning_ranges(self) -> dict:
+        # Keep hidden objective-specific edits so a user can reselect that objective.
+        draft = self.tuning_draft
+        return {
+            key: bounds
+            for key, bounds in draft["ranges"].items()
+            if not self.schema.numeric[key].objective
+            or self.schema.numeric[key].objective in draft["objectives"]
+        }
+
+    def tuning_space(self) -> TuningSpace:
+        draft = self.tuning_draft
+        ranges = {
+            key: {
+                "low": _number_input(spec["low"], self.schema.numeric[key]),
+                "high": _number_input(spec["high"], self.schema.numeric[key]),
+                "log": spec["log"],
+            }
+            for key, spec in self.active_tuning_ranges().items()
+        }
+        return build_tuning_space(
+            self.algorithm,
+            objectives=draft["objectives"],
+            ranges=ranges,
+            choices=draft["choices"],
+            fixed_settings=draft["fixed_settings"],
+        )
+
+    def load_trial(
+        self,
+        algorithm: str,
+        settings: Mapping,
+        *,
+        source: tuple[dict, dict] | None = None,
+    ) -> None:
+        """Open exactly the saved training settings as an editable custom draft."""
+        effective = resolve_training_settings(algorithm, settings)
+        if settings != effective:
+            raise ValueError("추천 Trial에 실제 적용 설정 전체가 필요합니다.")
+        draft = effective.copy()
+        if algorithm == "catboost":
+            loss, _, delta = draft.pop("loss_function").partition(":delta=")
+            draft["objective"] = loss
+            if delta:
+                draft["delta"] = float(delta)
+        self._drafts[algorithm] = draft
+        if source is None:
+            self._recommendations.pop(algorithm, None)
+        else:
+            self._recommendations[algorithm] = source
+        self.set_algorithm(algorithm)
+        self.set_mode("custom")
+
+    def visible_numeric(self) -> dict[str, NumericSetting]:
+        values = self.values
+        return {
+            name: rule
+            for name, rule in self.schema.numeric.items()
+            if rule.inactive_reason(values) is None
+        }
+
+    def reset(self) -> None:
+        """Reset only the selected algorithm's custom draft."""
+        self._drafts.pop(self.algorithm, None)
+        self._recommendations.pop(self.algorithm, None)
+
+    def resolved(self) -> dict:
+        if self.mode == "optuna":
+            raise ValueError("Optuna 모드에서는 탐색 범위를 사용합니다.")
+        if self.mode == "default":
+            return resolve_training_settings(self.algorithm)
+        values = self.values
+        settings = {key: values[key] for key in ("objective", *self.schema.choices)}
+        for key, rule in self.visible_numeric().items():
+            settings[key] = _number_input(values[key], rule)
+        return resolve_training_settings(self.algorithm, settings)

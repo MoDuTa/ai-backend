@@ -17,6 +17,7 @@ from ai_backend.flows.workflow_state import (
     create_workflow,
     list_workflows,
 )
+from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.run_history import (
     Operator,
     local_tracking_dir,
@@ -69,6 +70,11 @@ def workflow_workspace(
                 )
             rounds = ui.number(
                 "학습 반복 횟수", value=DEFAULT_ROUNDS, min=1, step=1, precision=0
+            ).props("outlined dense")
+            metric = ui.select(
+                {key: key.upper() for key in SELECTION_METRICS},
+                value="mae",
+                label="워크플로우 검증 지표",
             ).props("outlined dense")
             with ui.expansion("추가 피처", icon="tune").classes("w-full"):
                 choices = {
@@ -233,6 +239,7 @@ def workflow_workspace(
                 int(rounds.value or 0),
                 operator.id,
                 operator.name,
+                selection_metric=metric.value,
             )
             job = create_workflow(workflow_dir, request)
         except (OSError, ValueError) as exc:

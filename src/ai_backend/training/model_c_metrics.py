@@ -1,9 +1,11 @@
 """Score held-out flow labels and, where observed, actual station inventory."""
 
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
+from statistics import mean
 
 import duckdb
 import lightgbm as lgb
@@ -18,15 +20,18 @@ from ai_backend.features.registry import (
 from ai_backend.training.inventory_benchmarks import (
     HISTORY_DAYS,
     InventoryScores,
+    StockErrors,
     compare_methods,
     load_history,
 )
 from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, month_end
 
-METRICS = (*TARGETS, "rental_0_60", "return_0_60", "inventory_60")
+FLOW_TARGETS = (*TARGETS, "rental_0_60", "return_0_60")
+METRICS = (*FLOW_TARGETS, "inventory_60")
+SELECTION_METRICS = ("mae", "mse", "rmse")
 INVENTORY_TIMES = """
     x.prediction_at_kst >= ?::DATE AND x.prediction_at_kst < ?::DATE
-    AND x.prediction_at_kst <= ?::DATE - INTERVAL '60 minutes'
+    AND x.prediction_at_kst < ?::DATE - INTERVAL '60 minutes'
     AND date_trunc('hour', x.prediction_at_kst)=x.prediction_at_kst
 """
 
@@ -46,20 +51,56 @@ def feature_batch(batch: pa.RecordBatch, feature_count: int) -> np.ndarray:
     return matrix
 
 
-def errors(actual: np.ndarray, predicted: np.ndarray) -> tuple[float, int]:
+def normalize_selection_metric(metric: str = "mae") -> str:
+    if (
+        isinstance(metric, str)
+        and (name := metric.strip().lower()) in SELECTION_METRICS
+    ):
+        return name
+    raise ValueError(
+        f"검증 지표는 {', '.join(SELECTION_METRICS).upper()} 중 하나를 선택하세요."
+    )
+
+
+def target_average(target_scores: Mapping, metric: str = "mae") -> float | None:
+    """Four equally weighted target scores. Missing rows or unrecorded legacy metrics are unranked."""
+    metric = normalize_selection_metric(metric)
+    values = []
+    for key in TARGETS:
+        target = target_scores.get(key)
+        if not isinstance(target, Mapping):
+            return None
+        count, value = target.get("samples"), target.get(metric)
+        if type(count) is not int or count <= 0:
+            return None
+        if type(value) not in (int, float) or not 0 <= value <= sys.float_info.max:
+            return None
+        values.append(value)
+    return float(mean(values))
+
+
+def rank_reports[RunId: (int, str)](
+    reports: Mapping[RunId, Mapping],
+    metric: str = "mae",
+) -> list[tuple[RunId, float]]:
+    """Rank reports from a common evaluation cohort; break equal scores by trial or run ID."""
+    metric = normalize_selection_metric(metric)
+    scored = []
+    for run_id, report in reports.items():
+        if report.get("selection_unavailable_reason"):
+            continue
+        overall = report.get("overall")
+        if (
+            isinstance(overall, Mapping)
+            and (score := target_average(overall, metric)) is not None
+        ):
+            scored.append((run_id, score))
+    return sorted(scored, key=lambda item: (item[1], item[0]))
+
+
+def add_errors(errors: StockErrors, actual: np.ndarray, predicted: np.ndarray) -> None:
     usable = np.isfinite(actual)
-    return float(np.abs(actual[usable] - predicted[usable]).sum()), int(usable.sum())
-
-
-def add_errors(
-    scores: dict[str, tuple[float, int]],
-    key: str,
-    actual: np.ndarray,
-    predicted: np.ndarray,
-) -> None:
-    error, count = errors(actual, predicted)
-    total, rows = scores.get(key, (0.0, 0))
-    scores[key] = total + error, rows + count
+    errors.add(predicted[usable] - actual[usable])
 
 
 def lightgbm_scoring(
@@ -92,8 +133,8 @@ def score_flows(
     db: duckdb.DuckDBPyConnection,
     source: str,
     features: ScoringFeatures,
-) -> dict[str, tuple[float, int]]:
-    scores = {}
+) -> dict[str, StockErrors]:
+    scores = {key: StockErrors() for key in FLOW_TARGETS}
     labels = ", ".join(f"x.target_{target}" for target in TARGETS)
     batches = db.sql(
         f"SELECT {features.fields}, {labels} FROM read_parquet(?) x {features.joins}",
@@ -102,16 +143,18 @@ def score_flows(
     for batch in batches.to_arrow_reader(BATCH_ROWS):
         estimates = nonnegative_estimates(features, batch)
         actuals = {
-            key: batch.column(features.count + index).to_numpy(zero_copy_only=False)
+            key: np.asarray(
+                batch.column(features.count + index).to_numpy(zero_copy_only=False),
+                dtype=np.float64,
+            )
             for index, key in enumerate(TARGETS)
         }
         for key in TARGETS:
-            add_errors(scores, key, actuals[key], estimates[key])
+            add_errors(scores[key], actuals[key], estimates[key])
         for mode in ("rental", "return"):
             first, second = f"{mode}_0_30", f"{mode}_30_60"
             add_errors(
-                scores,
-                f"{mode}_0_60",
+                scores[f"{mode}_0_60"],
                 actuals[first] + actuals[second],
                 estimates[first] + estimates[second],
             )
@@ -147,11 +190,12 @@ def score_inventory(
     scores.candidates = counts
     if inventory_dir is None or not (inventory_dir / f"{month}.parquet").is_file():
         return
-    files = [
-        str(path)
-        for key in (month, following.isoformat()[:7])
-        if (path := inventory_dir / f"{key}.parquet").is_file()
-    ]
+    # 종료 재고는 시점 관측값이다. 다음 달 00:00은 평가 기간 내부의 월 경계에만 사용한다.
+    files = [str(inventory_dir / f"{month}.parquet")]
+    if following < cutoff:
+        next_stock = inventory_dir / f"{following:%Y-%m}.parquet"
+        if next_stock.is_file():
+            files.append(str(next_stock))
     # 실제 정각 재고를 두 시점에서 모두 관측한 행을 평가합니다.
     # 대여·반납 정답의 유무는 재고 평가 표본을 결정하지 않습니다.
     history_join = (
@@ -169,7 +213,7 @@ def score_inventory(
             SELECT station_no, observed_at_kst, max(stock_count) AS stock_count
             FROM read_parquet(?)
             WHERE observed_at_kst >= ?::DATE AND observed_at_kst <= ?::DATE
-              AND stock_count >= 0
+              AND observed_at_kst < ?::DATE AND stock_count >= 0
             GROUP BY station_no, observed_at_kst HAVING count(DISTINCT stock_count) = 1
         )
         SELECT {features.fields}, s0.stock_count, s1.stock_count,
@@ -187,6 +231,7 @@ def score_inventory(
             files,
             first,
             following,
+            cutoff,
             str(feature_source),
             *times,
         ],
@@ -219,14 +264,19 @@ def evaluate_months(
     *,
     rental_dir: Path | None = None,
     drive_root: Path | None = None,
+    selection_metric: str = "mae",
+    include_inventory: bool = True,
 ) -> dict:
-    monthly, totals, inventory_notes = {}, {}, []
+    """Score flows for every run; tuning trials can skip inventory and its historical baselines."""
+    selection_metric = normalize_selection_metric(selection_metric)
+    monthly, inventory_notes = {}, []
+    totals = {key: StockErrors() for key in FLOW_TARGETS}
     monthly_comparison, inventory_total = {}, InventoryScores()
-    if drive_root is not None:
+    if include_inventory and drive_root is not None:
         inventory_dir = inventory_dir or drive_root / INVENTORY_COUNTS
         rental_dir = rental_dir or drive_root / RENTAL_COUNTS
     evidence = None
-    if rental_dir is not None:
+    if include_inventory and rental_dir is not None:
         rental_root = rental_dir.resolve()
         evidence_dir = rental_root.parent / "features"
         # 공용 폴더 바로 옆에 있는 별도 추출본에도 공용 수집 근거를 적용하지 않습니다.
@@ -247,6 +297,11 @@ def evaluate_months(
         if progress:
             progress(month)
         scores = score_flows(db, str(staged[month]), features)
+        monthly[month] = summarize(scores)
+        for key, errors in scores.items():
+            totals[key].merge(errors)
+        if not include_inventory:
+            continue
         inventory = InventoryScores()
         use_history = False
         try:
@@ -278,19 +333,29 @@ def evaluate_months(
             inventory = InventoryScores(candidates=inventory.candidates)
         monthly_comparison[month] = inventory.comparison()
         inventory_total.merge(inventory)
-        monthly[month] = summarize(scores)
         monthly[month]["inventory_60"] = inventory.model.report()
-        for key, (loss, count) in scores.items():
-            old_loss, old_count = totals.get(key, (0.0, 0))
-            totals[key] = old_loss + loss, old_count + count
-    return {
-        "monthly": monthly,
+    overall = summarize(totals)
+    if include_inventory:
+        overall["inventory_60"] = inventory_total.model.report()
+    target_averages = {
         "overall": {
-            **summarize(totals),
-            "inventory_60": inventory_total.model.report(),
+            metric: target_average(overall, metric) for metric in SELECTION_METRICS
         },
-        "inventory_notes": inventory_notes,
-        "inventory_comparison": {
+        "monthly": {
+            month: {metric: target_average(row, metric) for metric in SELECTION_METRICS}
+            for month, row in monthly.items()
+        },
+    }
+    report = {
+        "monthly": monthly,
+        "overall": overall,
+        "target_averages": target_averages,
+        "selection_metric": selection_metric,
+        "selection_score": target_averages["overall"][selection_metric],
+    }
+    if include_inventory:
+        report["inventory_notes"] = inventory_notes
+        report["inventory_comparison"] = {
             "history_days": HISTORY_DAYS,
             "monthly": monthly_comparison,
             "overall": inventory_total.comparison(),
@@ -298,18 +363,18 @@ def evaluate_months(
                 period: compare_methods(scores)
                 for period, scores in inventory_total.periods.items()
             },
-        },
-    }
+        }
+    return report
 
 
-def summarize(
-    scores: dict[str, tuple[float, int]],
-) -> dict[str, dict[str, float | int | None]]:
+def summarize(scores: dict[str, StockErrors]) -> dict[str, dict]:
     result = {}
-    for key in METRICS:
-        absolute_error, count = scores.get(key, (0.0, 0))
+    for key, errors in scores.items():
+        stats = errors.report()
         result[key] = {
-            "mae": absolute_error / count if count else None,
-            "samples": count,
+            "samples": errors.samples,
+            "mae": stats["mae"],
+            "mse": errors.squared / errors.samples if errors.samples else None,
+            "rmse": stats["rmse"],
         }
     return result

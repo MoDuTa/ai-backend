@@ -1,0 +1,259 @@
+"""The recommendation shown, copied and applied must be the same complete Trial."""
+
+import asyncio
+import json
+import sys
+from unittest.mock import Mock
+
+import pytest
+from nicegui import ui
+from nicegui.testing.user_simulation import user_simulation
+from test_model_c_training import make_training_fixture
+
+from ai_backend.training.evaluate_model_c import evaluation_months
+from ai_backend.training.model_catalog import read_model_run
+from ai_backend.training.train_model_c import MODEL_LABELS
+from ai_backend.training.train_model_c import main as train_cli
+from ai_backend.training.training_settings import resolve_training_settings
+from ai_backend.ui.tuning_results import TuningResults
+
+
+def scored_trial(number: int) -> dict:
+    value = 1 / (number + 1)
+    metrics = {"mae": value, "mse": value**2, "rmse": value}
+    report = {
+        "overall": {
+            key: dict(samples=i + 5, **metrics) for i, key in enumerate(MODEL_LABELS)
+        },
+        "target_averages": {"overall": metrics},
+    }
+    return {
+        "number": number,
+        "state": "COMPLETE",
+        "score": value,
+        "params": {"rounds": number + 1},
+        "training_settings": resolve_training_settings(
+            "catboost",
+            {
+                "objective": "Huber",
+                "rounds": number + 1,
+                "delta": 1 + value,
+                "thread_count": 1,
+            },
+        ),
+        "validation": report,
+        "duration_seconds": 1,
+    }
+
+
+def test_selected_recommendation_drives_chart_details_clipboard_and_reuse(monkeypatch):
+    trials = [scored_trial(number) for number in range(6)]
+    report = {
+        "study_id": "study-1",
+        "validation_months": ["2024-03", "2024-04"],
+        "algorithm": "catboost",
+        "selection_metric": "rmse",
+        "n_trials": 8,
+        "remaining_trials": 1,
+        "status": "RUNNING",
+        "trial_counts": {"COMPLETE": 6, "FAIL": 1, "INTERRUPTED": 1, "RUNNING": 1},
+        "trials": [
+            *trials,
+            {"number": 6, "state": "FAIL", "error": "invalid"},
+            {"number": 7, "state": "INTERRUPTED"},
+            {"number": 8, "state": "RUNNING"},
+        ],
+        "ranking": [
+            {"trial": t["number"], "score": t["score"]} for t in reversed(trials)
+        ],
+    }
+    copied, applied = Mock(), Mock()
+    monkeypatch.setattr(ui.clipboard, "write", copied)
+    panels = []
+
+    def page():
+        panel = TuningResults(applied)
+        panels.append(panel)
+        panel.start("study-1", "catboost", "rmse", 8)
+        first = {
+            **report,
+            "trials": trials[:2],
+            "ranking": report["ranking"][-2:],
+            "remaining_trials": 6,
+            "trial_counts": {"COMPLETE": 2},
+        }
+        panel.update(first, active=True)
+        assert panel.picker.value == 1
+        panel.update(report)
+        assert panel.picker.value == 5
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            panel = panels[0]
+            assert "7 / 8 Trial 처리" in panel.progress_text.text
+            assert "Trial #8 학습 중" == panel.running.text
+            assert not panel.apply.enabled
+            assert list(panel.picker.options) == [5, 4, 3, 2, 1]
+            assert [row["number"] for row in panel.top.rows] == list(
+                panel.picker.options
+            )
+            assert (
+                panel.top.rows[0]["loss"]
+                == trials[5]["training_settings"]["loss_function"]
+            )
+            steps, cumulative = panel.chart.options["series"]
+            assert steps["data"] == [t["score"] for t in trials] + [None] * 3
+            assert cumulative["data"][-3:] == [trials[-1]["score"]] * 3
+            assert panel.chart.options["yAxis"]["name"] == "RMSE"
+            with user:
+                panel.picker.set_value(2)
+            assert json.loads(panel.config.text) == trials[2]["training_settings"]
+            assert [row["samples"] for row in panel.metrics.rows[:-1]] == [
+                "5",
+                "6",
+                "7",
+                "8",
+            ]
+            user.find(marker="copy-trial").click()
+            assert json.loads(copied.call_args.args[0]) == {
+                "training_settings": trials[2]["training_settings"],
+                "tuning_validation_months": ["2024-03", "2024-04"],
+            }
+            # A final refresh must keep a deliberate selection when the rank still exists.
+            final = {
+                **report,
+                "status": "PARTIAL",
+                "trial_counts": {"COMPLETE": 6, "FAIL": 1, "INTERRUPTED": 1},
+                "trials": report["trials"][:-1],
+            }
+            with user:
+                panel.update(final)
+            assert panel.apply.enabled and panel.picker.value == 2
+            user.find(marker="apply-trial").click()
+            applied.assert_called_once_with(final, trials[2])
+
+            # Changing study discards that selection, even when trial numbers overlap.
+            with user:
+                panel.update({**final, "study_id": "study-2"})
+            assert panel.picker.value == 5
+            with user:
+                panel.clear()
+                panel.error("Study를 읽을 수 없습니다.")
+            assert (
+                not panel.ranked.visible
+                and not panel.apply.enabled
+                and panel.config.text == ""
+            )
+            assert (
+                panel.feedback.visible
+                and "Study를 읽을 수 없습니다." == panel.feedback.text
+            )
+
+    asyncio.run(interact())
+
+
+def test_cli_refit_from_clipboard_reserves_tuning_validation_month(
+    tmp_path, monkeypatch
+):
+    trial = scored_trial(0)
+    copied = Mock()
+    monkeypatch.setattr(ui.clipboard, "write", copied)
+
+    def page():
+        panel = TuningResults(lambda *_: None)
+        panel.update(
+            {
+                "study_id": "march-selection",
+                "status": "COMPLETE",
+                "algorithm": "catboost",
+                "n_trials": 1,
+                "remaining_trials": 0,
+                "selection_metric": "rmse",
+                "validation_months": ["2024-03"],
+                "trial_counts": {"COMPLETE": 1},
+                "trials": [trial],
+                "ranking": [{"trial": 0, "score": trial["score"]}],
+            }
+        )
+
+    async def copy_settings():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(marker="copy-trial").click()
+
+    asyncio.run(copy_settings())
+    config = tmp_path / "copied.json"
+    config.write_text(copied.call_args.args[0], encoding="utf-8-sig")
+    datasets, _ = make_training_fixture(tmp_path)
+    models = tmp_path / "models"
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    monkeypatch.delenv("MODUTA_DRIVE_ROOT", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_model_c",
+            "--settings",
+            str(config),
+            "--algorithm",
+            "catboost",
+            "--dataset-dir",
+            str(datasets),
+            "--models-dir",
+            str(models),
+            "--profile",
+            "features-base",
+            "--train-months",
+            "2024-01",
+            "--validation-start",
+            "2024-02",
+            "--validation-end",
+            "2024-02",
+        ],
+    )
+    train_cli()
+    [folder] = models.glob("run-*")
+    run = read_model_run(folder, "CLI")
+    assert run.manifest["training_settings"] == trial["training_settings"]
+    assert run.validation_months == ("2024-02",)
+    assert run.tuning_validation_months == ("2024-03",)
+    assert "tuning_origin" not in run.manifest
+    available = {"2024-03", "2024-04"}
+    with pytest.raises(ValueError, match="2024-03"):
+        evaluation_months(run, "2024-03", "2024-03", available, "independent_test")
+    assert evaluation_months(
+        run, "2024-04", "2024-04", available, "independent_test"
+    ) == ("2024-04",)
+
+
+def test_all_failed_study_shows_reason_without_a_recommendation():
+    failed = {"number": 0, "state": "FAIL", "error": "bad candidate"}
+
+    def page():
+        panel = TuningResults(lambda *_: None)
+        panel.update(
+            {
+                "study_id": "failed",
+                "status": "FAILED",
+                "algorithm": "lightgbm",
+                "selection_metric": "mse",
+                "n_trials": 1,
+                "remaining_trials": 0,
+                "trial_counts": {"FAIL": 1},
+                "trials": [failed],
+                "ranking": [],
+            }
+        )
+        assert not panel.ranked.visible
+        assert not panel.apply.enabled
+        assert panel.table.rows[0]["error"] == failed["error"]
+        assert panel.best.text == "검증 MSE 점수가 있는 Trial이 없습니다."
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("실행 실패")
+
+    asyncio.run(interact())

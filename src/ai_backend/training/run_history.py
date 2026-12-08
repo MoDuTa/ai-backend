@@ -216,10 +216,15 @@ class TrackedRun:
             Metric(f"training/{key}/samples", value, finished, 0)
             for key, value in training_rows.items()
         )
+        split = (
+            "test"
+            if report.get("evaluation_kind") == "independent_test"
+            else "validation"
+        )
         for prefix, step, scores in (
-            ("validation", 0, report["overall"]),
+            (split, 0, report["overall"]),
             *(
-                ("validation/monthly", int(month.replace("-", "")), values)
+                (f"{split}/monthly", int(month.replace("-", "")), values)
                 for month, values in report["monthly"].items()
             ),
         ):
@@ -229,8 +234,23 @@ class TrackedRun:
                 for key, value in row.items()
                 if value is not None
             )
+        if (score := report.get("selection_score")) is not None:
+            points.append(Metric(f"{split}/score", score, finished, 0))
+        if averages := report.get("target_averages"):
+            for prefix, step, row in (
+                (split, 0, averages["overall"]),
+                *(
+                    (f"{split}/monthly", int(month.replace("-", "")), values)
+                    for month, values in averages["monthly"].items()
+                ),
+            ):
+                points.extend(
+                    Metric(f"{prefix}/four_target_mean/{key}", value, finished, step)
+                    for key, value in row.items()
+                    if value is not None
+                )
         if comparison := report.get("inventory_comparison"):
-            prefix = "validation/inventory_60_comparison"
+            prefix = f"{split}/inventory_60_comparison"
             for scope, step, row in (
                 (prefix, 0, comparison["overall"]),
                 *(
@@ -260,7 +280,9 @@ class TrackedRun:
                 )
         # MLflow accepts at most 1,000 metric points per batch.
         for start in range(0, len(points), 1000):
-            self.client.log_batch(self.id, metrics=points[start : start + 1000])
+            self.client.log_batch(
+                self.id, metrics=points[start : start + 1000], synchronous=True
+            )
         self.client.log_artifacts(self.id, str(folder))
         self.client.set_terminated(self.id, status="FINISHED", end_time=finished)
         write_run_export(self.client, self.id, folder / "run.json")
@@ -299,7 +321,9 @@ def tracked_run(
     run = TrackedRun(client, result.info.run_id)
     try:
         client.log_batch(
-            run.id, params=[Param(key, str(value)) for key, value in params.items()]
+            run.id,
+            params=[Param(key, str(value)) for key, value in params.items()],
+            synchronous=True,
         )
         yield run
     except BaseException as exc:
@@ -390,7 +414,7 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
     return files
 
 
-def publish_run(folder: Path, drive: Path) -> Path:
+def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) -> Path:
     """Copy the completed run to Drive, with its artifacts in one importable folder."""
     if not drive.is_dir():
         raise FileNotFoundError(f"공유 Drive 폴더를 찾을 수 없습니다. {drive}")
@@ -416,7 +440,21 @@ def publish_run(folder: Path, drive: Path) -> Path:
         parent = drive / "models" / algorithm
     parent.mkdir(parents=True, exist_ok=True)
     output = parent / folder.name
+
+    def ensure_study(artifacts: Path) -> None:
+        if is_evaluation:
+            return
+        manifest = json.loads((artifacts / "manifest.json").read_text(encoding="utf-8"))
+        origin = manifest.get("tuning_origin")
+        if origin is not None:
+            if not isinstance(origin, dict):
+                raise ValueError("모델에 기록된 원본 Study 정보를 확인할 수 없습니다.")
+            from ai_backend.training.study_sharing import ensure_origin_study
+
+            ensure_origin_study(drive, origin, source_study, local_run=folder)
+
     if folder.resolve() == output.resolve():
+        ensure_study(output / "artifacts")
         return output
     files = artifacts_to_publish(folder, is_evaluation)
     with TemporaryDirectory(dir=parent, prefix=".pub-") as temp:
@@ -426,6 +464,7 @@ def publish_run(folder: Path, drive: Path) -> Path:
         shutil.copyfile(folder / "run.json", prepared / "run.json")
         for file in files:
             shutil.copyfile(file, artifacts / file.name)
+        ensure_study(artifacts)
         try:
             prepared.rename(output)
         except OSError:
@@ -538,6 +577,7 @@ def import_run(folder: Path, directory: Path) -> str:
             client.log_batch(
                 restored.id,
                 params=[Param(key, value) for key, value in data["params"].items()],
+                synchronous=True,
             )
             metrics = [
                 Metric(key, row["value"], row["timestamp"], row["step"])
@@ -545,7 +585,9 @@ def import_run(folder: Path, directory: Path) -> str:
                 for row in history
             ]
             for start in range(0, len(metrics), 1000):
-                client.log_batch(restored.id, metrics=metrics[start : start + 1000])
+                client.log_batch(
+                    restored.id, metrics=metrics[start : start + 1000], synchronous=True
+                )
             client.log_inputs(
                 restored.id,
                 datasets=[

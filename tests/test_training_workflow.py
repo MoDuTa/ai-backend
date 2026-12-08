@@ -2,12 +2,15 @@ import asyncio
 import errno
 import json
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from uuid import UUID
 
 import duckdb
+import numpy as np
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
@@ -30,8 +33,11 @@ from ai_backend.flows.workflow_state import (
     create_workflow,
 )
 from ai_backend.preprocessing.migrate_regions import MANIFEST, migrate
+from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
 from ai_backend.training.model_catalog import read_model_run, saved_report
-from ai_backend.training.run_history import Operator, publish_run
+from ai_backend.training.run_history import Operator, publish_run, read_run_export
+from ai_backend.training.study_sharing import read_shared_study
+from ai_backend.training.tuning_storage import load_local_study
 from ai_backend.ui import workflow_workspace as workflow_ui
 
 
@@ -83,6 +89,99 @@ def write_workflow_inputs(drive: Path) -> None:
         )
         evidence.write_parquet(str(operations))
         evidence.project("start_kst, end_kst").write_parquet(str(coverage))
+
+
+def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MLFLOW_ENABLE_ASYNC_LOGGING", "true")
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    request = WorkflowRequest(
+        str(drive),
+        str(tmp_path / "sets"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        True,
+        selection_metric="rmse",
+        tuning_trials=2,
+        tuning_space={
+            "ranges": {"rounds": [2, 3]},
+            "fixed_settings": {"num_threads": 1},
+        },
+    )
+    job = create_workflow(tmp_path / "workflows", request)
+    # An interrupted Study publication must keep its original Trial and avoid extra fits.
+    publish = training_pipeline.publish_study
+
+    def offline(*args):
+        raise OSError("Study 공유 연결 끊김")
+
+    with prefect_test_harness():
+        with monkeypatch.context() as m:
+            m.setattr(training_pipeline, "publish_study", offline)
+            with pytest.raises(RuntimeError, match="공유 연결 끊김"):
+                training_pipeline.execute_workflow(job)
+        checkpoint = job.read()["steps"]["tune"]
+        assert checkpoint["tuning_origin"]["trial_number"] == checkpoint["best_trial"]
+        assert not (tmp_path / "models" / job.model_id).exists()
+        assert training_pipeline.publish_study is publish
+        monkeypatch.setattr(
+            "ai_backend.flows.tuning_pipeline.run_tuning_flow",
+            lambda *a, **kw: pytest.fail(
+                "게시 재시도 시 완료한 탐색을 다시 실행했습니다."
+            ),
+        )
+        output = training_pipeline.execute_workflow(job)
+    step = job.read()["steps"]["tune"]
+    assert step["status"] == "reused"
+
+    study = load_local_study(job.path.parent / "studies", step["study_id"])
+    assert len(study.trials) == 2
+    assert step["best_trial"] == study.best_trial.number
+    assert step["score"] == study.best_value
+    manifest = read_model_run(Path(output), "workflow").manifest
+    assert (
+        manifest["training_settings"]
+        == step["training_settings"]
+        == study.best_trial.user_attrs["training_settings"]
+    )
+    assert manifest["selection_metric"] == "rmse"
+    assert manifest["datasets"] == study.user_attrs["datasets"]
+    origin = manifest["tuning_origin"]
+    assert manifest["tuning_validation_months"] == origin["validation_months"]
+    shared_study = read_shared_study(
+        drive, origin["study_uuid"], origin["share_digest"]
+    )
+    local_study = json.loads(
+        (Path(request.models) / job.model_id / "source_study.json").read_bytes()
+    )
+    assert {**local_study, "share_digest": origin["share_digest"]} == shared_study
+    assert origin == checkpoint["tuning_origin"] == step["tuning_origin"]
+    assert origin["study_id"] == shared_study["study_id"] == study.study_name
+    assert origin["trial_number"] == shared_study["ranking"][0]["trial"]
+    assert origin["score"] == step["score"]
+    tags = read_run_export(Path(output))["tags"]
+    assert tags["moduta.study_id"] == study.study_name
+    assert tags["moduta.study_uuid"] == origin["study_uuid"]
+    assert tags["moduta.trial_number"] == str(origin["trial_number"])
+    assert tags["moduta.study_snapshot_sha256"] == origin["share_digest"]
+    # A later retry can recover the source from Drive even without this PC's SQLite DB.
+    monkeypatch.setattr(
+        "ai_backend.training.tuning_storage.load_local_study",
+        lambda *a, **kw: pytest.fail("공유된 원본 대신 로컬 DB를 다시 열었습니다."),
+    )
+    restored = training_pipeline.tune_workflow_settings(job, request, step["datasets"])
+    assert restored.settings == manifest["training_settings"]
+    assert job.read()["steps"]["tune"]["status"] == "reused"
+    changed = {**step["datasets"], "2024-06": "changed"}
+    with pytest.raises(ValueError, match="데이터 버전"):
+        training_pipeline.tune_workflow_settings(job, request, changed)
 
 
 def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None:
@@ -137,6 +236,8 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
             4,
             "tester",
             "워크플로우 테스트",
+            settings={"learning_rate": 0.03, "seed": 17},
+            selection_metric="rmse",
         )
         job = create_workflow(root / "jobs", request)
         with prefect_test_harness():
@@ -230,6 +331,11 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
             assert output.name == job.model_id
             shared_run = read_model_run(output, "테스트")
             assert len(shared_run.files) == 4
+            settings = completed["request"]["settings"]
+            assert settings == shared_run.manifest["training_settings"]
+            assert settings["learning_rate"] == 0.03
+            assert settings["seed"] == 17
+            assert settings["rounds"] == 4
             report = saved_report(shared_run)
             assert report["monthly"].keys() == {"2024-06"}
             assert report["inventory_comparison"]["overall"]["samples"] == 1
@@ -246,6 +352,161 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
                 and states[1].is_failed()
                 and states[2].is_completed()
             )
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "thread_key", "restore"),
+    [
+        ("xgboost", "nthread", restore_xgboost),
+        ("catboost", "thread_count", restore_catboost),
+    ],
+    ids=["xgboost", "catboost"],
+)
+def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    algorithm: str,
+    thread_key: str,
+    restore,
+) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    job = create_workflow(
+        tmp_path / "jobs",
+        WorkflowRequest(
+            drive=str(drive),
+            datasets=str(tmp_path / "sets"),
+            models=str(tmp_path / "모델"),
+            tracking=str(tmp_path / "tracking"),
+            training=("2024-05",),
+            start="2024-06",
+            end="2024-06",
+            features=(),
+            prepare_missing=True,
+            rounds=2,
+            algorithm=algorithm,
+            settings={thread_key: 1},
+        ),
+    )
+    request = WorkflowRequest(**job.read()["request"])
+    datasets = {}
+    for month in ("2024-05", "2024-06"):
+        training_pipeline.prepare_month.fn(job, request, month)
+        training_pipeline.generate_month.fn(job, request, month)
+        datasets[month] = training_pipeline.verify_month.fn(job, request, month)
+    training_pipeline.train_workflow_model.fn(job, request, datasets)
+    with pytest.raises(ValueError, match="알고리즘"):
+        training_pipeline.checked_model(
+            job, replace(request, algorithm="lightgbm"), datasets
+        )
+
+    local = read_model_run(Path(request.models) / job.model_id, "로컬")
+    manifest_file = local.files["rental_0_30"].with_name("manifest.json")
+    original = manifest_file.read_bytes()
+    published_dir = drive / "models" / algorithm / job.model_id
+    for changed in (
+        {"categorical": []},
+        {"feature_columns": list(reversed(local.columns))},
+    ):
+        manifest_file.write_text(
+            json.dumps({**local.manifest, **changed}), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="범주|피처"):
+            training_pipeline.validate_and_publish.fn(job, request, datasets)
+        assert not published_dir.exists()
+    manifest_file.write_bytes(original)
+    training_pipeline.train_workflow_model.fn(job, request, datasets)
+    assert job.read()["steps"]["train"]["status"] == "reused"
+    assert (
+        Path(training_pipeline.validate_and_publish.fn(job, request, datasets))
+        == published_dir
+    )
+    shared = read_model_run(published_dir, "공유 Drive")
+    assert shared.algorithm == algorithm
+    assert shared.manifest["training_settings"] == request.settings
+    feature_file = (
+        Path(request.datasets) / request.profile / request.start / "features.parquet"
+    )
+    local_scoring, shared_scoring = restore(local, 1), restore(shared, 1)
+    assert local_scoring.fields == shared_scoring.fields
+    with duckdb.connect() as db:
+        batch = (
+            db.sql(
+                f"SELECT {shared_scoring.fields} FROM read_parquet(?) x LIMIT 16",
+                params=[str(feature_file)],
+            )
+            .to_arrow_reader()
+            .read_next_batch()
+        )
+    before = local_scoring.predict(batch)
+    after = shared_scoring.predict(batch)
+    assert before.keys() == after.keys() == shared.files.keys()
+    for target in shared.files:
+        np.testing.assert_array_equal(before[target], after[target])
+
+
+def test_workflow_checks_resolved_settings_before_reusing_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = WorkflowRequest(
+        str(tmp_path),
+        str(tmp_path),
+        str(tmp_path),
+        str(tmp_path),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        False,
+        4,
+    )
+    job = create_workflow(tmp_path / "jobs", request)
+    persisted = WorkflowRequest(**job.read()["request"])
+    model_manifest = {
+        "run_id": job.model_id,
+        "rounds": 4,
+        "training_settings": persisted.settings.copy(),
+        "datasets": [
+            {
+                "name": f"{request.profile}/2024-05",
+                "context": "training",
+                "sha256": "train",
+            },
+            {
+                "name": f"{request.profile}/2024-06",
+                "context": "validation",
+                "sha256": "valid",
+            },
+        ],
+    }
+    run = SimpleNamespace(
+        manifest=model_manifest,
+        algorithm="lightgbm",
+        profile=request.profile,
+        training_months=("2024-05",),
+        validation_months=("2024-06",),
+    )
+    monkeypatch.setattr(training_pipeline, "read_model_run", lambda *_: run)
+    datasets = {"2024-05": "train", "2024-06": "valid"}
+    assert (
+        training_pipeline.checked_model(job, persisted, datasets).name == job.model_id
+    )
+    with pytest.raises(ValueError, match="요청 설정"):
+        training_pipeline.checked_model(
+            job, replace(persisted, selection_metric="mse"), datasets
+        )
+    changed = replace(
+        persisted,
+        settings={**persisted.settings, "seed": persisted.settings["seed"] + 1},
+    )
+    with pytest.raises(ValueError, match="요청 설정"):
+        training_pipeline.checked_model(job, changed, datasets)
+    # Older workflows can resume with their original round-only manifest.
+    del model_manifest["training_settings"]
+    with pytest.raises(ValueError, match="요청 설정"):
+        training_pipeline.checked_model(job, persisted, datasets)
+    assert training_pipeline.checked_model(job, request, datasets).name == job.model_id
 
 
 def test_workflow_keeps_previous_record_and_cleans_up_on_close_error(

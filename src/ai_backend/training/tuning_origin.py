@@ -1,0 +1,87 @@
+"""Portable provenance for a final four-model refit from one ranked Optuna trial."""
+
+import re
+from copy import deepcopy
+from math import isfinite
+
+from ai_backend.training.model_c_data import parse_months
+from ai_backend.training.model_c_metrics import target_average
+
+# These are the same Study and Trial identifiers used for the tuning runs in MLflow.
+STUDY_ID = "moduta.study_id"
+STUDY_UUID = "moduta.study_uuid"
+TRIAL_NUMBER = "moduta.trial_number"
+
+
+def tuning_validation_periods(months: list, origin: dict | None) -> tuple[str, ...]:
+    """Preserve every recorded month that informed the choice of settings."""
+    recorded = parse_months(months)
+    if isinstance(origin, dict):
+        # Older exact refits recorded the Study's months inside tuning_origin.
+        study_months = parse_months(origin.get("validation_months", []))
+        return tuple(sorted(set(recorded).union(study_months)))
+    return recorded
+
+
+def trial_origin(report: dict, number: int) -> dict:
+    """Capture the exact ranked candidate, including the data and settings it evaluated."""
+    try:
+        if type(number) is not int or number < 0:
+            raise ValueError
+        [trial] = [t for t in report["trials"] if t["number"] == number]
+        [rank] = [row for row in report["ranking"] if row["trial"] == number]
+        metric = report["selection_metric"]
+        score = rank["score"]
+        if (
+            trial["state"] != "COMPLETE"
+            or type(score) not in (int, float)
+            or not isfinite(score)
+            or score != trial["score"]
+            or score != target_average(trial["validation"]["overall"], metric)
+            or not re.fullmatch(r"[a-f0-9]{32}", report["study_uuid"])
+        ):
+            raise ValueError
+        origin = {
+            key: deepcopy(report[key])
+            for key in (
+                "study_id",
+                "study_uuid",
+                "region",
+                "profile",
+                "algorithm",
+                "selection_metric",
+                "scoring_version",
+                "target_basis",
+                "training_months",
+                "validation_months",
+                "datasets",
+            )
+        }
+        origin.update(
+            trial_number=number,
+            score=score,
+            training_settings=deepcopy(trial["training_settings"]),
+        )
+    except (KeyError, ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(
+            "원본 Study에서 검증이 완료된 추천 Trial을 확인할 수 없습니다."
+        ) from exc
+    if report.get("status") == "COMPLETE":
+        # Local and shared copies of the same finished snapshot use the same digest.
+        from ai_backend.training.study_sharing import study_snapshot_digest
+
+        origin["share_digest"] = study_snapshot_digest(report)
+        if report.get("share_digest", origin["share_digest"]) != origin["share_digest"]:
+            raise ValueError("원본 Study의 공유 체크섬이 일치하지 않습니다.")
+    return origin
+
+
+def origin_tags(origin: dict) -> dict[str, str]:
+    tags = {
+        STUDY_ID: origin["study_id"],
+        STUDY_UUID: origin["study_uuid"],
+        TRIAL_NUMBER: str(origin["trial_number"]),
+    }
+    if "share_digest" in origin:
+        tags["moduta.study_snapshot_sha256"] = origin["share_digest"]
+    return tags

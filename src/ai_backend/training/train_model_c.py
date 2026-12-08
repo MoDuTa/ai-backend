@@ -4,48 +4,70 @@ import argparse
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from uuid import uuid4
 
+import catboost as cb
 import duckdb
 import lightgbm as lgb
 import numpy as np
+import xgboost as xgb
+from mlflow.entities import Param, RunTag
 
-from ai_backend.duckdb_config import duckdb_memory_limit
-from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.features.regions import SEOUL
+from ai_backend.training.catboost_adapter import (
+    CATBOOST_CATEGORY_ENCODING,
+    CATBOOST_MISSING_TOKEN,
+    catboost_scoring,
+    fit_catboost_regressor,
+    save_catboost_model,
+)
+from ai_backend.training.evaluation_context import (
+    FLOW_SCORING_VERSION,
+    comparison_context,
+)
+from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
 from ai_backend.training.model_c_data import (
-    BATCH_ROWS,
-    CATEGORICAL_NUMBERS,
     TARGETS,
-    encoded_sql,
-    feature_columns,
-    load_encoding,
-    month_end,
+    parse_months,
     read_target_basis,
-    snapshot_validation_sources,
-    stage_month,
-    validate_target_basis,
     validation_months,
 )
 from ai_backend.training.model_c_metrics import (
+    SELECTION_METRICS,
     evaluate_months,
     feature_batch,
     lightgbm_scoring,
+    normalize_selection_metric,
+)
+from ai_backend.training.model_c_preparation import (
+    PreparedModelCData,
+    prepare_model_c_data,
 )
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
     Operator,
     dataset_reference,
-    dataset_version,
     local_tracking_dir,
     publish_run,
     tracked_run,
+)
+from ai_backend.training.study_sharing import save_model_study
+from ai_backend.training.training_settings import (
+    TRAINING_ALGORITHMS,
+    load_training_settings,
+    resolve_training_settings,
+)
+from ai_backend.training.tuning_origin import origin_tags, tuning_validation_periods
+from ai_backend.training.xgboost_adapter import (
+    fit_xgboost_regressor,
+    xgboost_scoring,
 )
 
 MODEL_LABELS = {
@@ -54,16 +76,8 @@ MODEL_LABELS = {
     "rental_30_60": "30~60분 대여",
     "return_30_60": "30~60분 반납",
 }
-DEFAULT_ROUNDS = 120
 DEFAULT_MODELS_DIR = Path("data/models/model_c")
-LIGHTGBM_PARAMS = {
-    "objective": "regression_l1",
-    "metric": "mae",
-    "seed": 42,
-    "force_col_wise": True,
-    "verbosity": -1,
-    "min_data_in_leaf": 20,
-}
+type ModelCRegressor = lgb.Booster | xgb.Booster | cb.CatBoostRegressor
 
 
 @dataclass(frozen=True)
@@ -82,19 +96,15 @@ class Progress:
     fraction: float = 0
 
 
-def fit_regressor(
-    db: duckdb.DuckDBPyConnection,
-    files: list[str],
-    count: int,
+def fit_lightgbm_regressor(
+    data: PreparedModelCData,
     target: str,
-    columns: tuple[str, ...],
-    categorical: list[str],
-    fields: str,
-    joins: str,
     rounds: int,
-    threads: int,
-    callback: Callable,
+    engine_params: dict,
+    on_iteration: Callable[[int], None],
 ) -> lgb.Booster:
+    count = data.training_rows[target]
+    columns = data.columns
     # 원시 행 전체를 pandas에 적재하지 않고 디스크 배열로 옮긴 후 LightGBM에 전달합니다.
     # 실패 시 traceback이 배열을 잡고 있어도 Windows에서 작업 폴더를 정리할 수 있어야 합니다.
     with TemporaryFile() as features_file, TemporaryFile() as labels_file:
@@ -102,13 +112,8 @@ def fit_regressor(
             features_file, mode="w+", dtype=np.float32, shape=(count, len(columns))
         )
         labels = np.memmap(labels_file, mode="w+", dtype=np.float32, shape=(count,))
-        data = db.sql(
-            f"SELECT {fields}, x.target_{target} FROM read_parquet(?) x {joins} "
-            f"WHERE x.target_{target} IS NOT NULL",
-            params=[files],
-        )
         offset = 0
-        for batch in data.to_arrow_reader(BATCH_ROWS):
+        for batch in data.training_batches(target):
             end = offset + batch.num_rows
             matrix[offset:end] = feature_batch(batch, len(columns))
             labels[offset:end] = batch.column(len(columns)).to_numpy(
@@ -116,16 +121,101 @@ def fit_regressor(
             )
             offset = end
         return lgb.train(
-            {**LIGHTGBM_PARAMS, "num_threads": threads},
+            engine_params,
             lgb.Dataset(
                 matrix,
                 label=labels,
                 feature_name=list(columns),
-                categorical_feature=categorical,
+                categorical_feature=data.categorical,
             ),
             num_boost_round=rounds,
-            callbacks=[callback],
+            callbacks=[lambda env: on_iteration(env.iteration + 1)],
         )
+
+
+def fit_model_c(
+    data: PreparedModelCData,
+    *,
+    algorithm: str = "lightgbm",
+    settings: Mapping | None = None,
+    rounds: int | None = None,
+    threads: int | None = None,
+    report: Callable[[Progress], None],
+) -> dict[str, ModelCRegressor]:
+    """Fit one four-target bundle without reading Drive or publishing model files."""
+    engine_params = resolve_training_settings(
+        algorithm, settings, rounds=rounds, threads=threads
+    )
+    rounds = engine_params.pop("rounds")
+    fit_target = {
+        "lightgbm": fit_lightgbm_regressor,
+        "xgboost": fit_xgboost_regressor,
+        "catboost": fit_catboost_regressor,
+    }[algorithm]
+    models = {}
+    for index, target in enumerate(TARGETS):
+        title = MODEL_LABELS[target]
+        report(Progress("fit", f"{title} 학습 데이터 준비 중", index, index / 4))
+
+        def fit_progress(iteration, title=title, index=index):
+            if iteration == 1 or iteration % 10 == 0 or iteration == rounds:
+                report(
+                    Progress(
+                        "fit",
+                        f"{title} · {iteration}/{rounds} 반복",
+                        index,
+                        (index + iteration / rounds) / 4,
+                    )
+                )
+
+        models[target] = fit_target(data, target, rounds, engine_params, fit_progress)
+    return models
+
+
+def score_model_c(
+    data: PreparedModelCData,
+    models: dict[str, ModelCRegressor],
+    *,
+    threads: int,
+    algorithm: str = "lightgbm",
+    selection_metric: str = "mae",
+    include_inventory: bool = True,
+    inventory_dir: Path | None = None,
+    rental_dir: Path | None = None,
+    drive_root: Path | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> dict:
+    if algorithm == "catboost":
+        scoring = catboost_scoring(
+            data.columns,
+            data.categorical,
+            models,
+            threads,
+            missing_token=CATBOOST_MISSING_TOKEN,
+            encoding=CATBOOST_CATEGORY_ENCODING,
+        )
+    elif algorithm == "xgboost":
+        scoring = xgboost_scoring(
+            data.columns, data.xgboost_categories, models, threads
+        )
+    elif algorithm == "lightgbm":
+        fields, joins = data.encoded_projection
+        scoring = lightgbm_scoring(fields, joins, len(data.columns), models, threads)
+    else:
+        raise ValueError(f"지원하지 않는 학습 알고리즘입니다. {algorithm}")
+    return evaluate_months(
+        data.db,
+        data.validation_features,
+        data.staged,
+        tuple(data.validation_features),
+        scoring,
+        inventory_dir,
+        progress,
+        rental_dir=rental_dir,
+        drive_root=drive_root,
+        selection_metric=selection_metric,
+        include_inventory=include_inventory,
+    )
 
 
 def train_model_c(
@@ -135,7 +225,10 @@ def train_model_c(
     *,
     inventory_dir: Path | None = None,
     rental_dir: Path | None = None,
-    rounds: int = DEFAULT_ROUNDS,
+    algorithm: str = "lightgbm",
+    selection_metric: str = "mae",
+    rounds: int | None = None,
+    settings: Mapping | None = None,
     progress: Callable[[Progress], None] | None = None,
     operator: Operator | None = None,
     tracking_dir: Path | None = None,
@@ -143,11 +236,17 @@ def train_model_c(
     run_id: str | None = None,
     expected_datasets: dict[str, str] | None = None,
     require_tracking: bool = False,
+    tuning_origin: dict | None = None,
+    tuning_validation_months: tuple[str, ...] = (),
+    source_study: dict | None = None,
 ) -> Path:
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
     report = progress if progress is not None else lambda event: None
+    selection_metric = normalize_selection_metric(selection_metric)
     training = tuple(sorted(set(selection.training)))
-    threads = min(4, os.cpu_count() or 1)
+    study_months = tuning_validation_periods(
+        list(tuning_validation_months), tuning_origin
+    )
     created_at = datetime.now(timezone(timedelta(hours=9)))
     if run_id is None:
         run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
@@ -157,14 +256,23 @@ def train_model_c(
     if destination.exists():
         raise FileExistsError(f"이미 저장된 학습 실행입니다. {destination}")
     operator = operator if operator is not None else Operator.configured()
+    if algorithm not in TRAINING_ALGORITHMS:
+        raise ValueError(f"지원하지 않는 학습 알고리즘입니다. {algorithm}")
+    library_version = {
+        "lightgbm": lgb.__version__,
+        "xgboost": xgb.__version__,
+        "catboost": cb.__version__,
+    }[algorithm]
     params = {
-        "algorithm": "lightgbm",
+        "algorithm": algorithm,
         "profile": selection.profile,
         "training_months": ",".join(training),
-        "rounds": rounds,
-        **LIGHTGBM_PARAMS,
-        "num_threads": threads,
+        "selection_metric": selection_metric,
+        "evaluation_kind": "training_validation",
+        f"{algorithm}_version": library_version,
     }
+    if study_months:
+        params["tuning_validation_months"] = ",".join(study_months)
     warning = None
     tracking = None
 
@@ -194,15 +302,29 @@ def train_model_c(
             )
         if tracking is not None:
             tracking.stage = "data"
-        if rounds < 1:
-            raise ValueError("학습 반복 횟수는 1 이상이어야 합니다.")
+        training_settings = resolve_training_settings(
+            algorithm, settings, rounds=rounds
+        )
+        thread_key = {
+            "lightgbm": "num_threads",
+            "xgboost": "nthread",
+            "catboost": "thread_count",
+        }[algorithm]
+        threads = training_settings[thread_key]
+        if tracking is not None:
+            with record_history():
+                tracking.client.log_batch(
+                    tracking.id,
+                    synchronous=True,
+                    params=[
+                        Param(key, str(value))
+                        for key, value in training_settings.items()
+                    ],
+                )
         sources = output_profiles(dataset_dir).get(selection.profile, {})
         validation = validation_months(
             training, selection.validation_start, selection.validation_end, set(sources)
         )
-        months = (*training, *validation)
-        valid_start = date.fromisoformat(f"{validation[0]}-01")
-        valid_end = month_end(validation[-1])
         if tracking is not None:
             with record_history():
                 tracking.client.log_param(
@@ -211,166 +333,167 @@ def train_model_c(
                     ",".join(validation),
                     synchronous=True,
                 )
-        scratch = Path(
-            temporary.enter_context(TemporaryDirectory(prefix="moduta-fit-"))
-        )
-        validation_sources = snapshot_validation_sources(sources, validation, scratch)
-        target_basis = validate_target_basis(sources | validation_sources, months)
-        columns = feature_columns(
-            [sources[month][0] for month in training]
-            + [validation_sources[month][0] for month in validation]
-        )
+        with prepare_model_c_data(
+            dataset_dir,
+            selection.profile,
+            sources,
+            training,
+            validation,
+            threads=threads,
+            expected_datasets=expected_datasets,
+            progress=lambda month: report(
+                Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")
+            ),
+        ) as data:
+            references = [dataset_reference(item) for item in data.inputs]
+            if tuning_origin is not None:
+                # Compare actual staged inputs, including the roles and hashes of every month.
+                context = {
+                    "region": SEOUL,
+                    "profile": selection.profile,
+                    "algorithm": algorithm,
+                    "training_settings": training_settings,
+                    "selection_metric": selection_metric,
+                    "scoring_version": FLOW_SCORING_VERSION,
+                    "target_basis": data.target_basis,
+                    "training_months": list(training),
+                    "validation_months": list(validation),
+                }
+                source_data = tuning_origin.get("datasets", [])
+                if any(
+                    tuning_origin.get(key) != value for key, value in context.items()
+                ) or sorted(source_data, key=lambda row: row["name"]) != sorted(
+                    references, key=lambda row: row["name"]
+                ):
+                    raise ValueError(
+                        "원본 Study·Trial과 실제 학습 조건 또는 데이터 버전이 다릅니다."
+                    )
+            if tracking is not None:
+                with record_history():
+                    tracking.client.log_inputs(tracking.id, datasets=data.inputs)
+                    if tuning_origin is not None:
+                        tracking.client.log_batch(
+                            tracking.id,
+                            synchronous=True,
+                            tags=[
+                                RunTag(key, value)
+                                for key, value in origin_tags(tuning_origin).items()
+                            ],
+                        )
+            missing = [
+                MODEL_LABELS[key]
+                for key, rows in data.training_rows.items()
+                if not rows
+            ]
+            if missing:
+                raise ValueError(
+                    f"학습에 사용할 유효 정답이 없습니다. {', '.join(missing)}"
+                )
+            if not any(data.validation_rows.values()):
+                raise ValueError("검증에 사용할 유효 정답이 없습니다.")
+
+            if tracking is not None:
+                tracking.stage = "fit"
+            models = fit_model_c(
+                data, algorithm=algorithm, settings=training_settings, report=report
+            )
+            if tracking is not None:
+                tracking.stage = "score"
+            metrics = score_model_c(
+                data,
+                models,
+                algorithm=algorithm,
+                threads=threads,
+                inventory_dir=inventory_dir,
+                rental_dir=rental_dir,
+                drive_root=share_drive,
+                selection_metric=selection_metric,
+                progress=lambda month: report(
+                    Progress("score", f"{month} 검증 지표와 기준 모델 계산 중", 4, 1)
+                ),
+            )
+
+            if algorithm == "catboost":
+                category_metadata = {
+                    "category_missing_token": CATBOOST_MISSING_TOKEN,
+                    "category_encoding": CATBOOST_CATEGORY_ENCODING,
+                }
+            else:
+                category_metadata = {
+                    "category_values": data.xgboost_categories
+                    if algorithm == "xgboost"
+                    else data.encoding
+                }
+
+        if tracking is not None:
+            tracking.stage = "save"
+        report(Progress("save", "모델과 검증 결과 저장 중", 4, 1))
         models_dir.mkdir(parents=True, exist_ok=True)
         publishing = temporary.enter_context(
             TemporaryDirectory(prefix=".fit-", dir=models_dir)
         )
         saved = Path(publishing) / run_id
         saved.mkdir()
-        with duckdb.connect(
-            config={
-                "temp_directory": str(scratch),
-                "memory_limit": duckdb_memory_limit(),
-                "threads": threads,
-            }
-        ) as db:
-            staged, counts, inputs = {}, {}, []
-            for month in months:
-                report(
-                    Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")
-                )
-                staged[month] = scratch / f"{month}.parquet"
-                snapshot = validation_sources.get(month)
-                source = snapshot if snapshot is not None else sources[month]
-                versions = file_versions(source)
-                purpose = "training" if month in training else "validation"
-                version = dataset_version(
-                    selection.profile,
-                    month,
-                    sources[month],
-                    dataset_dir,
-                    purpose,
-                    content_paths=snapshot,
-                )
-                if expected_datasets is not None and (
-                    expected_datasets.get(month) != dataset_reference(version)["sha256"]
-                ):
-                    raise ValueError(f"품질 확인 이후 {month} 학습셋이 변경됐습니다.")
-                inputs.append(version)
-                cutoff = valid_start if month in training else valid_end
-                counts[month] = stage_month(
-                    db, source, staged[month], month, cutoff, columns
-                )
-                if file_versions(source) != versions:
-                    raise ValueError(
-                        f"학습 준비 중 {month} 입력 파일이 변경됐습니다. 다시 실행하세요."
-                    )
-            if tracking is not None:
-                with record_history():
-                    tracking.client.log_inputs(tracking.id, datasets=inputs)
-            train_counts = {
-                target: sum(counts[month][target] for month in training)
-                for target in TARGETS
-            }
-            valid_counts = {
-                target: sum(counts[month][target] for month in validation)
-                for target in TARGETS
-            }
-            for period, totals in (("학습", train_counts), ("검증", valid_counts)):
-                if empty := [
-                    MODEL_LABELS[key] for key, rows in totals.items() if not rows
-                ]:
-                    raise ValueError(
-                        f"{period}에 사용할 유효 정답이 없습니다. {', '.join(empty)}"
-                    )
-
-            if tracking is not None:
-                tracking.stage = "fit"
-            train_files = [str(staged[month]) for month in training]
-            encoding = load_encoding(db, train_files, columns)
-            fields, joins = encoded_sql(columns, encoding)
-            categorical = [
-                key for key in columns if key in encoding or key in CATEGORICAL_NUMBERS
-            ]
-            models = {}
-            for index, target in enumerate(TARGETS):
-                title = MODEL_LABELS[target]
-                report(
-                    Progress("fit", f"{title} 학습 데이터 준비 중", index, index / 4)
-                )
-
-                def fit_progress(env, title=title, index=index):
-                    iteration = env.iteration + 1
-                    if iteration == 1 or iteration % 10 == 0 or iteration == rounds:
-                        report(
-                            Progress(
-                                "fit",
-                                f"{title} · {iteration}/{rounds} 반복",
-                                index,
-                                (index + iteration / rounds) / 4,
-                            )
-                        )
-
-                model = fit_regressor(
-                    db,
-                    train_files,
-                    train_counts[target],
-                    target,
-                    columns,
-                    categorical,
-                    fields,
-                    joins,
-                    rounds,
-                    threads,
-                    fit_progress,
-                )
-                (saved / f"{target}.txt").write_text(
-                    model.model_to_string(), encoding="utf-8", newline="\n"
-                )
-                models[target] = model
-
-            if tracking is not None:
-                tracking.stage = "score"
-            metrics = evaluate_months(
-                db,
-                {month: validation_sources[month][0] for month in validation},
-                staged,
-                validation,
-                lightgbm_scoring(fields, joins, len(columns), models, threads),
-                inventory_dir,
-                lambda month: report(
-                    Progress("score", f"{month} 검증 지표와 기준 모델 계산 중", 4, 1)
-                ),
-                rental_dir=rental_dir,
-                drive_root=share_drive,
-            )
-
-        if tracking is not None:
-            tracking.stage = "save"
-        report(Progress("save", "모델과 검증 결과 저장 중", 4, 1))
+        if (
+            source_study is not None
+            and tuning_origin
+            and tuning_origin.get("share_digest")
+        ):
+            # Commit the exact, portable Study revision atomically with its local model.
+            save_model_study(saved, tuning_origin, source_study)
+        model_files = {}
+        for target, model in models.items():
+            if algorithm == "catboost":
+                path = saved / f"{target}.cbm"
+                save_catboost_model(model, path)
+            elif algorithm == "xgboost":
+                path = saved / f"{target}.ubj"
+                path.write_bytes(model.save_raw(raw_format="ubj"))
+            else:
+                path = saved / f"{target}.txt"
+                path.write_text(model.model_to_string(), encoding="utf-8", newline="\n")
+            model_files[target] = path.name
         manifest = {
             "schema_version": 1,
             "run_id": run_id,
             "mlflow_run_id": tracking.id if tracking is not None else None,
             "operator_id": operator.id or None,
             "operator_name": operator.name or None,
-            "algorithm": "lightgbm",
+            "algorithm": algorithm,
             "created_at_kst": created_at.isoformat(timespec="seconds"),
             "profile": selection.profile,
             "training_months": training,
             "validation_months": validation,
-            "target_basis": target_basis,
-            "rounds": rounds,
-            "feature_columns": columns,
-            "categorical": categorical,
-            "category_values": encoding,
-            "training_rows": train_counts,
-            "datasets": [dataset_reference(item) for item in inputs],
-            "models": {target: f"{target}.txt" for target in TARGETS},
+            "selection_metric": selection_metric,
+            "region": SEOUL,
+            "evaluation_kind": "training_validation",
+            "scoring_version": FLOW_SCORING_VERSION,
+            "target_basis": data.target_basis,
+            "rounds": training_settings["rounds"],
+            "training_settings": training_settings,
+            f"{algorithm}_version": library_version,
+            "feature_columns": data.columns,
+            "categorical": data.categorical,
+            **category_metadata,
+            "training_rows": data.training_rows,
+            "datasets": references,
+            "default_training_settings": resolve_training_settings(algorithm),
+            **({"tuning_validation_months": study_months} if study_months else {}),
+            **({"tuning_origin": tuning_origin} if tuning_origin is not None else {}),
+            "models": model_files,
         }
         metrics = {
             "run_id": run_id,
             "profile": selection.profile,
             **metrics,
+            "evaluation_kind": "training_validation",
+            "comparison_context": comparison_context(
+                region=SEOUL,
+                profile=selection.profile,
+                target_basis=data.target_basis,
+                evaluation_kind="training_validation",
+                inputs=data.inputs,
+            ),
         }
         for name, content in (("manifest", manifest), ("metrics", metrics)):
             (saved / f"{name}.json").write_text(
@@ -380,7 +503,7 @@ def train_model_c(
         if tracking is not None:
             tracking.stage = "tracking"
             with record_history():
-                tracking.finish(saved, metrics, train_counts)
+                tracking.finish(saved, metrics, data.training_rows)
             if tracking is not None:
                 tracking.stage = "save"
             else:
@@ -417,6 +540,24 @@ def load_reports(models_dir: Path) -> dict[str, dict]:
     return reports
 
 
+def load_refit_settings(path: Path) -> tuple[dict, tuple[str, ...]]:
+    """Read plain algorithm settings or a recommendation copied from the dashboard."""
+    payload = load_training_settings(path)
+    if "training_settings" not in payload and "tuning_validation_months" not in payload:
+        return payload, ()
+    if set(payload) != {
+        "training_settings",
+        "tuning_validation_months",
+    } or not isinstance(payload.get("training_settings"), dict):
+        raise ValueError(
+            "추천 설정 JSON에는 training_settings 객체와 tuning_validation_months 배열이 필요합니다."
+        )
+    months = parse_months(payload["tuning_validation_months"])
+    if not months:
+        raise ValueError("추천 설정의 튜닝 검증 월이 비어 있습니다.")
+    return payload["training_settings"], months
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset-dir", type=Path, default=Path("data/training_sets"))
@@ -432,7 +573,21 @@ def main() -> None:
     parser.add_argument(
         "--drive-root", type=Path, help="완료 실행을 게시할 공유 Drive bike-ai 폴더"
     )
-    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
+    parser.add_argument(
+        "--selection-metric",
+        choices=SELECTION_METRICS,
+        default="mae",
+        help="네 타깃의 평균 검증 지표",
+    )
+    parser.add_argument("--algorithm", choices=TRAINING_ALGORITHMS, default="lightgbm")
+    parser.add_argument(
+        "--settings",
+        type=Path,
+        help="알고리즘 설정 JSON 또는 대시보드에서 복사한 추천 설정 JSON",
+    )
+    parser.add_argument(
+        "--rounds", type=int, help=f"부스팅 반복 횟수 (기본 {DEFAULT_ROUNDS})"
+    )
     args = parser.parse_args()
     selection = Selection(
         args.profile,
@@ -444,6 +599,9 @@ def main() -> None:
     if drive_root is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
         drive_root = Path(configured_drive)
     try:
+        settings, study_months = (
+            load_refit_settings(args.settings) if args.settings else (None, ())
+        )
         output = train_model_c(
             args.dataset_dir,
             args.models_dir,
@@ -451,10 +609,21 @@ def main() -> None:
             inventory_dir=args.inventory_dir,
             rental_dir=args.rental_dir,
             rounds=args.rounds,
+            algorithm=args.algorithm,
+            selection_metric=args.selection_metric,
+            settings=settings,
+            tuning_validation_months=study_months,
             progress=lambda event: print(event.message, flush=True),
             share_drive=drive_root,
         )
-    except (*HISTORY_ERRORS, ValueError, duckdb.Error, lgb.basic.LightGBMError) as exc:
+    except (
+        *HISTORY_ERRORS,
+        ValueError,
+        duckdb.Error,
+        lgb.basic.LightGBMError,
+        cb.CatBoostError,
+        xgb.core.XGBoostError,
+    ) as exc:
         parser.exit(1, f"오류: {exc}\n")
     print(output)
 

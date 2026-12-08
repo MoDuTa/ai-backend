@@ -1,38 +1,53 @@
 import json
 import shutil
+import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zlib import crc32
 
 import duckdb
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+import xgboost as xgb
 from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
+from mlflow.store.tracking.sqlalchemy_store import SqlAlchemyStore
 
 from ai_backend.features.data_versions import dataset_checksum
+from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.registry import (
     INVENTORY_COUNTS,
     RENTAL_COUNTS,
     TARGET_EVIDENCE_FILES,
 )
 from ai_backend.training import evaluate_model_c as evaluation_module
+from ai_backend.training import train_model_c as training_module
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
-from ai_backend.training.evaluate_model_c import evaluate_saved_model, restore_xgboost
+from ai_backend.training.evaluate_model_c import (
+    evaluate_saved_model,
+    restore_catboost,
+    restore_xgboost,
+)
+from ai_backend.training.lightgbm_settings import resolve_lightgbm_settings
 from ai_backend.training.model_c_data import TARGETS, validation_months
+from ai_backend.training.model_c_preparation import prepare_model_c_data
 from ai_backend.training.model_catalog import (
     evaluation_reports,
     list_model_runs,
     saved_report,
 )
 from ai_backend.training.run_history import (
+    EXPERIMENT,
     SOURCE_RUN_TAG,
     Operator,
     import_run,
@@ -41,7 +56,17 @@ from ai_backend.training.run_history import (
     tracked_run,
     tracking_client,
 )
-from ai_backend.training.train_model_c import Selection, load_reports, train_model_c
+from ai_backend.training.train_model_c import (
+    Selection,
+    fit_model_c,
+    load_reports,
+    score_model_c,
+    train_model_c,
+)
+from ai_backend.training.train_model_c import (
+    main as train_cli,
+)
+from ai_backend.training.xgboost_adapter import categorical_frame
 from ai_backend.ui.model_validation import saved_key, scan_validation_sources
 
 
@@ -93,6 +118,328 @@ def make_training_fixture(root: Path) -> tuple[Path, Path]:
                     AS observations(observed_at_kst, stock_count)"""
         ).write_parquet(str(inventory / "2024-02.parquet"))
     return datasets, inventory
+
+
+def test_prepared_months_support_multiple_fits_without_source_files(
+    tmp_path: Path,
+) -> None:
+    dataset_dir, inventory = make_training_fixture(tmp_path)
+    sources = output_profiles(dataset_dir)["features-base"]
+    with (
+        pytest.raises(ValueError, match="학습 월"),
+        prepare_model_c_data(
+            dataset_dir, "features-base", sources, ("2024-02",), ("2024-02",), threads=1
+        ),
+    ):
+        pytest.fail("학습과 검증에 같은 월이 허용됐습니다.")
+    prepared_months = []
+    with prepare_model_c_data(
+        dataset_dir,
+        "features-base",
+        sources,
+        ("2024-01",),
+        ("2024-02",),
+        threads=1,
+        progress=prepared_months.append,
+    ) as data:
+        scratch = data.staged["2024-01"].parent
+        dataset_dir.rename(tmp_path / "offline-sets")
+        assert data.training_rows == dict(
+            zip(TARGETS, [300, 300, 250, 300], strict=True)
+        )
+        assert data.validation_rows == data.training_rows
+        for rounds in (2, 4):
+            models = fit_model_c(
+                data, rounds=rounds, threads=1, report=lambda event: None
+            )
+            scores = score_model_c(data, models, threads=1, inventory_dir=inventory)
+            assert list(models) == list(TARGETS)
+            assert all(model.current_iteration() == rounds for model in models.values())
+            assert scores["overall"]["rental_30_60"]["samples"] == 250
+            assert scores["overall"]["inventory_60"]["samples"] == 1
+    assert prepared_months == ["2024-01", "2024-02"]
+    assert not scratch.exists()
+
+
+def test_cli_settings_match_boosters_manifest_and_mlflow(tmp_path, monkeypatch):
+    datasets, _ = make_training_fixture(tmp_path)
+    models = tmp_path / "models"
+    tracking = tmp_path / "tracking"
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tracking))
+    monkeypatch.delenv("MODUTA_DRIVE_ROOT", raising=False)
+    config = {
+        "objective": "huber",
+        "alpha": 0.8,
+        "learning_rate": 0.06,
+        "seed": 51,
+        "num_threads": 1,
+        "rounds": 3,
+    }
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_model_c",
+            "--profile",
+            "features-base",
+            "--train-months",
+            "2024-01",
+            "--validation-start",
+            "2024-02",
+            "--validation-end",
+            "2024-02",
+            "--dataset-dir",
+            str(datasets),
+            "--models-dir",
+            str(models),
+            "--settings",
+            str(settings_file),
+        ],
+    )
+    train_cli()
+    (folder,) = models.glob("run-*")
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    expected = resolve_lightgbm_settings(config)
+    assert manifest["training_settings"] == expected
+    assert manifest["rounds"] == 3
+    assert manifest["lightgbm_version"] == lgb.__version__
+    params = tracking_client(tracking).get_run(manifest["mlflow_run_id"]).data.params
+    assert {key: params[key] for key in expected} == {
+        key: str(value) for key, value in expected.items()
+    }
+    assert params["lightgbm_version"] == lgb.__version__
+    for target in TARGETS:
+        raw = (folder / manifest["models"][target]).read_text(encoding="utf-8")
+        booster = lgb.Booster(model_str=raw)
+        assert booster.current_iteration() == 3
+        assert booster.dump_model()["objective"] == "huber"
+        for key in ("alpha", "learning_rate", "seed", "num_threads"):
+            assert f"[{key}: {config[key]}]" in raw
+
+
+def test_xgboost_boolean_matrix_keeps_false_and_missing_distinct():
+    batch = pa.record_batch(
+        {
+            "flag": pa.array([True, False, None], type=pa.bool_()),
+            "unknown_flag": pa.nulls(3, type=pa.bool_()),
+        }
+    )
+    frame = categorical_frame(batch, ("flag", "unknown_flag"), {})
+    matrix = xgb.DMatrix(frame, nthread=1).get_data()
+    # XGBoost's sparse view includes the observed zero but omits missing entries.
+    np.testing.assert_array_equal(matrix.indptr, [0, 1, 2, 2])
+    np.testing.assert_array_equal(matrix.indices, [0, 0])
+    np.testing.assert_array_equal(matrix.data, [1, 0])
+
+
+def test_xgboost_bundle_preserves_predictions_with_unseen_categories(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    monkeypatch.setattr("ai_backend.training.xgboost_adapter.BATCH_ROWS", 64)
+    datasets, inventory = make_training_fixture(tmp_path)
+    profile = datasets / "features-base"
+    # No holiday occurs in January. February introduces a holiday and a new station.
+    for month in ("2024-01", "2024-02"):
+        for name in ("features", "targets"):
+            path = profile / month / f"{name}.parquet"
+            table = pq.read_table(path)
+            if month == "2024-02":
+                station_ids = [
+                    "신설" if value == "2" else value
+                    for value in table["station_no"].to_pylist()
+                ]
+                table = table.set_column(
+                    table.schema.get_field_index("station_no"),
+                    "station_no",
+                    pa.array(station_ids),
+                )
+            if name == "features":
+                holiday = None if month == "2024-01" else "설날"
+                table = table.append_column(
+                    "holiday_name", pa.array([holiday] * len(table), type=pa.string())
+                )
+                flags = [
+                    (True, False, None)[slot % 3]
+                    for slot in table["slot_10min"].to_pylist()
+                ]
+                table = table.append_column(
+                    "is_holiday", pa.array(flags, type=pa.bool_())
+                )
+            pq.write_table(table, path)
+
+    before = {}
+    batch = pa.record_batch(
+        {
+            "station_no": ["1", "신설", None, "1"],
+            "weekday": [1, 7, None, 1],
+            "slot_10min": [45, 45, 45, 45],
+            "holiday_name": [None, "설날", None, None],
+            "is_holiday": [True, None, None, False],
+        }
+    )
+    original_scoring = training_module.xgboost_scoring
+
+    def capture_predictions(*args, **kwargs):
+        scorer = original_scoring(*args, **kwargs)
+        before.update(scorer.predict(batch))
+        return scorer
+
+    monkeypatch.setattr(training_module, "xgboost_scoring", capture_predictions)
+    drive = tmp_path / "공유"
+    drive.mkdir()
+    local = train_model_c(
+        datasets,
+        tmp_path / "모델",
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        algorithm="xgboost",
+        settings={"rounds": 3, "nthread": 1, "max_bin": 32},
+        inventory_dir=inventory,
+        tracking_dir=tmp_path / "mlflow",
+        share_drive=drive,
+        require_tracking=True,
+    )
+    runs, skipped = list_model_runs(tmp_path / "empty", drive)
+    (run,) = runs
+    assert skipped == 0 and run.version == local.name and run.algorithm == "xgboost"
+    assert run.manifest["category_values"]["station_no"] == ["1", "2"]
+    assert run.manifest["category_values"]["holiday_name"] == []
+    assert run.manifest["training_settings"]["max_bin"] == 32
+    assert run.manifest["training_rows"] == dict(
+        zip(TARGETS, [300, 300, 250, 300], strict=True)
+    )
+    assert set(before) == set(TARGETS)
+    after = restore_xgboost(run, threads=1).predict(batch)
+    for key in TARGETS:
+        assert run.files[key].suffix == ".ubj"
+        assert np.isfinite(after[key]).all()
+        assert (
+            after[key][1] == after[key][2]
+        )  # Unseen categories follow the missing branch.
+        np.testing.assert_array_equal(before[key], after[key])
+    scored = evaluate_saved_model(
+        run, datasets, "2024-02", "2024-02", inventory_dir=inventory
+    )
+    saved = json.loads((local / "metrics.json").read_text(encoding="utf-8"))
+    assert scored["overall"] == saved["overall"]
+    assert scored["overall"]["inventory_60"]["samples"] == 1
+
+
+def test_catboost_shared_bundle_restores_categories_and_predictions(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, inventory = make_training_fixture(tmp_path)
+    token = training_module.CATBOOST_MISSING_TOKEN
+    for month in ("2024-01", "2024-02"):
+        folder = datasets / "features-base" / month
+        for name in ("features", "targets"):
+            path = folder / f"{name}.parquet"
+            table = pq.read_table(path)
+            # The literal missing token is a valid source label with different demand.
+            keys = zip(
+                table["station_no"].to_pylist(),
+                table["prediction_at_kst"].to_pylist(),
+                strict=True,
+            )
+            flags = [crc32(f"{station}-{when}".encode()) % 2 for station, when in keys]
+            if name == "features":
+                values = [token if flag else None for flag in flags]
+                if month == "2024-02":
+                    values[0] = '신규 행사\t"봄"\n2일차'
+                table = table.append_column(
+                    "holiday_name", pa.array(values, type=pa.string())
+                )
+            else:
+                label = "target_rental_0_30"
+                table = table.set_column(
+                    table.schema.get_field_index(label),
+                    label,
+                    pa.array([20 * flag for flag in flags]),
+                )
+            pq.write_table(table, path)
+
+    probe = pa.table(
+        {
+            "station_no": ["1", "1", "새 대여소"],
+            "weekday": [1, 1, None],
+            "slot_10min": [45, 45, 45],
+            "holiday_name": [token, None, '신규 행사\t"봄"\n2일차'],
+        }
+    )
+
+    def predict_probe(scorer):
+        with duckdb.connect() as db:
+            db.register("probe", probe)
+            rows = db.sql(f"SELECT {scorer.fields} FROM probe x").to_arrow_table()
+        return scorer.predict(rows.to_batches()[0])
+
+    before = {}
+    original_scoring = training_module.catboost_scoring
+
+    def capture(*args, **kwargs):
+        scoring = original_scoring(*args, **kwargs)
+        before.update(predict_probe(scoring))
+        return scoring
+
+    monkeypatch.setattr(training_module, "catboost_scoring", capture)
+
+    drive = tmp_path / "팀 공유"
+    drive.mkdir()
+    local = train_model_c(
+        datasets,
+        tmp_path / "모델",
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        algorithm="catboost",
+        settings={"rounds": 18, "thread_count": 1, "depth": 4, "learning_rate": 0.25},
+        inventory_dir=inventory,
+        tracking_dir=tmp_path / "tracking",
+        share_drive=drive,
+        require_tracking=True,
+    )
+    runs, skipped = list_model_runs(tmp_path / "empty", drive)
+    (shared,) = runs
+    assert skipped == 0 and shared.folder == drive / "models" / "catboost" / local.name
+    assert shared.manifest["category_missing_token"] == token
+    assert (
+        shared.manifest["category_encoding"]
+        == training_module.CATBOOST_CATEGORY_ENCODING
+    )
+    assert shared.manifest["training_rows"] == dict(
+        zip(TARGETS, [300, 300, 250, 300], strict=True)
+    )
+    assert {path.suffix for path in shared.files.values()} == {".cbm"}
+    params = (
+        tracking_client(tmp_path / "tracking")
+        .get_run(shared.manifest["mlflow_run_id"])
+        .data.params
+    )
+    assert (
+        params["algorithm"] == "catboost"
+        and params["catboost_version"] == shared.manifest["catboost_version"]
+    )
+    for key, value in shared.manifest["training_settings"].items():
+        assert params[key] == str(value)
+    after = predict_probe(restore_catboost(shared, threads=1))
+    assert set(before) == set(after) == set(TARGETS)
+    for key in TARGETS:
+        assert np.isfinite(after[key]).all()
+        np.testing.assert_array_equal(after[key], before[key])
+    assert after["rental_0_30"][0] > after["rental_0_30"][1] + 5
+    rescored = evaluate_saved_model(
+        shared, datasets, "2024-02", "2024-02", inventory_dir=inventory
+    )
+    saved = json.loads((local / "metrics.json").read_text(encoding="utf-8"))
+    assert rescored["overall"] == saved["overall"]
+    assert rescored["overall"]["inventory_60"]["samples"] == 1
+    for key in ("category_encoding", "category_missing_token"):
+        incomplete = dict(shared.manifest)
+        del incomplete[key]
+        with pytest.raises(ValueError, match="범주형|category_missing_token"):
+            restore_catboost(replace(shared, manifest=incomplete), threads=1)
 
 
 def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
@@ -637,7 +984,9 @@ def test_separates_external_executions_and_keeps_reports_from_copies(
     }
 
 
-@pytest.mark.parametrize("failure", ["initialize", "log_param", "log_inputs"])
+@pytest.mark.parametrize(
+    "failure", ["initialize", "log_param", "log_inputs", "settings_batch"]
+)
 def test_tracking_failure_allows_local_training_only_when_optional(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
@@ -647,6 +996,16 @@ def test_tracking_failure_allows_local_training_only_when_optional(
     drive.mkdir()
     if failure == "initialize":
         tracking.touch()
+    elif failure == "settings_batch":
+        monkeypatch.setenv("MLFLOW_ENABLE_ASYNC_LOGGING", "true")
+        original = SqlAlchemyStore.log_batch
+
+        def fail_settings(self, run_id, metrics, params, tags):
+            if any(param.key == "rounds" for param in params):
+                raise OSError("MLflow 학습 설정 저장 실패")
+            return original(self, run_id, metrics, params, tags)
+
+        monkeypatch.setattr(SqlAlchemyStore, "log_batch", fail_settings)
     else:
 
         def unavailable(*args, **kwargs) -> None:
@@ -685,6 +1044,11 @@ def test_tracking_failure_allows_local_training_only_when_optional(
             require_tracking=True,
         )
     assert not list((tmp_path / "required").glob("run-*"))
+    if failure == "settings_batch":
+        client = tracking_client(tracking)
+        experiment = client.get_experiment_by_name(EXPERIMENT)
+        runs = client.search_runs([experiment.experiment_id])
+        assert len(runs) == 2 and all(run.info.status == "FAILED" for run in runs)
 
 
 def test_training_rejects_non_ascii_run_id(tmp_path: Path) -> None:
