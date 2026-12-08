@@ -13,7 +13,8 @@ from optuna.trial import TrialState
 from sqlalchemy.pool import NullPool
 
 
-def _study_dir(root: Path, name: str) -> Path:
+def local_study_database(root: Path, name: str) -> Path:
+    """Resolve the on-disk location for a validated local Study name."""
     if (
         not isinstance(name, str)
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", name)
@@ -22,7 +23,7 @@ def _study_dir(root: Path, name: str) -> Path:
         raise ValueError(
             "Study ID는 영문·숫자로 시작하는 96자 이하의 영문·숫자·하이픈·밑줄이어야 합니다."
         )
-    return root / name
+    return root / name / "study.sqlite3"
 
 
 def _storage(path: Path, *, new: bool = False) -> optuna.storages.RDBStorage:
@@ -37,7 +38,7 @@ def _storage(path: Path, *, new: bool = False) -> optuna.storages.RDBStorage:
 
 def load_local_study(storage_dir: Path, study_name: str) -> optuna.Study:
     """Open an existing study for inspection without acquiring its writer lease."""
-    path = _study_dir(storage_dir, study_name) / "study.sqlite3"
+    path = local_study_database(storage_dir, study_name)
     if not path.is_file():
         raise FileNotFoundError(f"저장된 Study가 없습니다. {study_name}")
     try:
@@ -115,8 +116,8 @@ def open_tuning_study(
         yield study
         return
 
-    folder = _study_dir(storage_dir, name)
-    path = folder / "study.sqlite3"
+    path = local_study_database(storage_dir, name)
+    folder = path.parent
     if resume and not path.is_file():
         raise FileNotFoundError(f"저장된 Study가 없습니다. {name}")
     folder.mkdir(parents=True, exist_ok=True)

@@ -40,6 +40,10 @@ ai-backend/
 │  │  ├─ training_months.py         # 연도별 학습 월과 검증 기간 선택
 │  │  ├─ training_settings_form.py  # 알고리즘별 기본·사용자 정의 설정 화면
 │  │  ├─ training_settings_state.py # 화면별 설정과 알고리즘별 편집값
+│  │  ├─ tuning_form.py          # 손실함수 후보·탐색 범위·Trial 수 설정
+│  │  ├─ tuning_workspace.py     # 로컬 Study 실행과 이력 조회
+│  │  ├─ tuning_results.py       # Trial 진행률·점수 추이와 추천 설정 재사용
+│  │  ├─ tuning_studies.py       # 실행 중인 Study의 저장 상태 조회
 │  │  ├─ model_c_results.py # 실시간 학습 진행과 저장된 검증 결과
 │  │  ├─ model_validation.py # 성능 검증 탭과 모델 상세
 │  │  ├─ data_workspace.py # Drive 목록, 예시 행, 월별 데이터셋 생성
@@ -216,6 +220,12 @@ uv run --locked python -m ai_backend.training.train_model_c --algorithm catboost
 실행자와 모두타 모델 버전은 MLflow의 `moduta.operator_id`와 `moduta.run_id` 태그에 기록합니다. `run.json`과 `artifacts/` 구성은 [MLflow 실행 내보내기 형식](https://github.com/mlflow/mlflow-export-import/blob/master/README_export_format.md)을 따릅니다.
 
 #### Optuna로 모델 C 공통 설정 탐색
+
+**학습 → 모델 설정 → Optuna 자동 튜닝**에서 알고리즘, 손실함수 후보, 파라미터별 탐색 범위와 Trial 수를 정합니다. **검증 기준**에서 MAE·MSE·RMSE 중 하나를 고르면 **실행 요약**에 탐색 설정과 예상 학습 횟수가 표시됩니다. **튜닝 시작**을 누르면 선택한 학습·검증 월로 로컬 Prefect 탐색을 시작합니다.
+
+실행 화면에서 처리한 Trial 수, 남은 수, 현재 최고 점수, Trial별 점수와 누적 최저 점수를 확인할 수 있습니다. **추천 TOP 5**에서 Trial을 선택하면 해당 설정과 타깃별 검증 지표가 표시됩니다. **추천 설정 복사**는 그 설정을 JSON으로 복사합니다. **학습 설정으로 불러오기**는 같은 값을 사용자 정의 폼에 채우고 해당 검증 지표를 선택합니다. 학습·검증 월은 화면에 선택한 기간을 유지합니다. 내용을 확인하고 **학습 시작**을 누르면 최종 모델 4개를 학습합니다.
+
+페이지를 다시 열었을 때는 **로컬 튜닝 이력 → 저장된 Study → 결과 열기**로 진행 상황이나 완료 결과를 조회합니다. 기본 폴더는 `data/optuna`입니다. CLI에서 다른 저장 폴더를 사용했다면 대시보드 실행 시 `--tuning-dir <폴더>`를 지정합니다.
 
 기존 월별 학습셋에서 알고리즘 하나를 선택하고 네 대여·반납 모델에 함께 적용할 설정을 찾습니다. 학습·검증 월을 한 번 준비해 모든 Trial이 동일한 피처, 정답, 범주 사전을 사용합니다. 3 Trial의 탐색 비용은 최대 12회 학습입니다. 추천 설정으로 최종 번들을 만들 때 4회를 별도로 학습합니다.
 

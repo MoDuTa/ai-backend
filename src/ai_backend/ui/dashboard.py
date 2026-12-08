@@ -41,6 +41,7 @@ from ai_backend.ui.training_settings_form import (
     training_settings_form,
 )
 from ai_backend.ui.training_settings_state import TrainingSettingsState
+from ai_backend.ui.tuning_workspace import TuningWorkspace
 from ai_backend.ui.workflow_workspace import workflow_workspace
 
 TITLE = "모두타 학습 관리"
@@ -108,7 +109,7 @@ STYLE = """
     @media (min-width: 851px) {
         .dashboard-panels > .q-panel:has(.training-layout) { overflow: visible; }
     }
-    .training-column { display: grid; min-width: 0; gap: 18px; }
+    .training-column { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 18px; }
     .training-aside { position: sticky; top: 16px; align-self: start; max-height: calc(100vh - 32px); overflow-y: auto; }
     .training-results { grid-column: 1; }
     .training-month-grid, .training-target-grid {
@@ -154,6 +155,7 @@ def dashboard(
     output_dir: Path,
     models_dir: Path,
     workflow_dir: Path = DEFAULT_WORKFLOWS_DIR,
+    tuning_dir: Path = Path("data/optuna"),
 ) -> None:
     ui.colors(primary=PRIMARY)
     ui.add_head_html(STYLE)
@@ -164,6 +166,7 @@ def dashboard(
     display_profile = "미선택"
     month_draft = MonthDraft()
     settings = TrainingSettingsState()
+    recommendation: tuple[dict, dict] | None = None
     busy = False
     operator = Operator.configured()
     tracking_dir = local_tracking_dir()
@@ -256,6 +259,32 @@ def dashboard(
             on_selection=set_selection,
         )
 
+    def apply_trial(report: dict, trial: dict) -> None:
+        nonlocal recommendation
+        if busy or region_field.value != SEOUL:
+            return
+        try:
+            settings.load_trial(report["algorithm"], trial["training_settings"])
+        except (KeyError, ValueError) as exc:
+            ui.notify(f"추천 설정을 불러올 수 없습니다. {exc}", type="warning")
+            return
+        recommendation = (report, trial)
+        selection_metric.set_value(report["selection_metric"])
+        redraw_settings()
+        ui.run_javascript(
+            f"getHtmlElement({controls.id})?.querySelector('.model-settings')?.scrollIntoView()"
+        )
+        ui.notify(f"Trial {trial['number']} 설정을 사용자 정의 학습에 불러왔습니다.")
+
+    def uses_recommendation(effective: dict | None) -> bool:
+        if not recommendation or settings.mode != "custom":
+            return False
+        report, trial = recommendation
+        return (
+            settings.algorithm == report["algorithm"]
+            and effective == trial["training_settings"]
+        )
+
     def update_summary() -> None:
         name = ALGORITHM_LABELS[settings.algorithm]
         algorithm_display.set_text(f"{name} · {MODE_LABELS[settings.mode]}")
@@ -284,11 +313,38 @@ def dashboard(
             validation_display.set_text(period)
         else:
             validation_display.set_text("미선택")
-        drive_display.set_text("학습 후 게시" if source_root else "미연결")
+        tuning = settings.mode == "optuna"
+        drive_display.set_text(
+            "로컬 Study"
+            if tuning
+            else ("로컬 모델 · Drive 게시" if source_root else "로컬 모델")
+        )
+        run_button.set_text("튜닝 시작" if tuning else "학습 시작")
+        tuning_view.show(tuning)
+        manual_results.set_visibility(not tuning)
         try:
-            effective = settings.resolved()
+            if tuning:
+                trials = settings.trial_count
+                effective = {
+                    "trials": trials,
+                    "search_space": settings.tuning_space().to_dict(),
+                }
+                planned_fits.set_text(
+                    f"{trials} Trial · 최대 {trials * len(MODEL_LABELS)}회"
+                )
+            else:
+                effective = settings.resolved()
         except ValueError:
             effective = None
+            planned_fits.set_text("입력 확인")
+        planned_row.set_visibility(tuning)
+        reused = uses_recommendation(effective)
+        preset_label.set_visibility(reused)
+        if reused:
+            study, trial = recommendation
+            preset_label.set_text(
+                f"불러온 설정 · {study['study_id']} · Trial {trial['number']}"
+            )
         config_json.set_text(
             json.dumps(effective, ensure_ascii=False, indent=2)
             if effective
@@ -302,15 +358,48 @@ def dashboard(
         nonlocal busy
         if busy or selection is None or region_field.value != SEOUL:
             return
-        try:
-            effective = settings.resolved()
-        except ValueError as exc:
-            ui.notify(str(exc), type="warning")
-            return
+        tuning = settings.mode == "optuna"
         busy = True
         run_button.disable()
         run_button.props("loading")
         controls.props("inert")
+        try:
+            if tuning:
+                await tuning_view.start(
+                    selected_dataset_root,
+                    selection,
+                    settings.tuning_space(),
+                    settings.trial_count,
+                    selection_metric.value,
+                    operator,
+                    tracking_dir,
+                )
+            else:
+                await execute_manual(selection, settings.resolved())
+        except ValueError as exc:
+            ui.notify(str(exc), type="warning")
+        finally:
+            busy = False
+            controls.props(remove="inert")
+            run_button.props(remove="loading")
+            update_summary()
+            if not tuning and tabs.value == "training":
+                await refresh_training_failures()
+
+    async def execute_manual(selection: Selection, effective: dict) -> None:
+        expected_versions = None
+        if uses_recommendation(effective):
+            study, _ = recommendation
+            if (
+                selection.profile == study["profile"]
+                and list(selection.training) == study["training_months"]
+                and selection.validation_start == study["validation_months"][0]
+                and selection.validation_end == study["validation_months"][-1]
+            ):
+                expected_versions = {
+                    item["name"].rsplit("/", 1)[-1]: item["sha256"]
+                    for item in study["datasets"]
+                }
         event = Progress("data", "학습 실행 준비 중")
         show_progress(event)
         queue: SimpleQueue[Progress] = SimpleQueue()
@@ -327,6 +416,7 @@ def dashboard(
                 operator=operator,
                 tracking_dir=tracking_dir,
                 share_drive=source_root,
+                expected_datasets=expected_versions,
             )
         )
         try:
@@ -336,9 +426,9 @@ def dashboard(
                         event = queue.get_nowait()
                 except Empty:
                     pass
-                show_progress(event)
-                if worker.done():
+                if worker.done() or event.stage == "done":
                     break
+                show_progress(event)
                 await asyncio.wait([worker], timeout=0.25)
             await worker
             try:
@@ -358,13 +448,6 @@ def dashboard(
             CatBoostError,
         ) as exc:
             show_progress(Progress("error", str(exc), event.fitted, event.fraction))
-        finally:
-            busy = False
-            controls.props(remove="inert")
-            run_button.props(remove="loading")
-            update_summary()
-            if tabs.value == "training":
-                await refresh_training_failures()
 
     with (
         ui.tab_panels(tabs, value=catalog_tab)
@@ -397,10 +480,17 @@ def dashboard(
                 training_display = summary_row("학습 월")
                 validation_display = summary_row("검증 기간")
                 summary_row("학습 모델", "모델 C · 4개")
+                with ui.element("div").classes("training-summary-line") as planned_row:
+                    ui.label("탐색 학습 횟수").classes("subtle")
+                    planned_fits = ui.label().classes("font-medium")
+                preset_label = (
+                    ui.label().classes("subtle break-all").mark("loaded-trial")
+                )
+                preset_label.set_visibility(False)
                 ui.separator()
                 summary_row("실행자", operator.label)
                 summary_row("MLflow", "로컬 추적")
-                drive_display = summary_row("Google Drive")
+                drive_display = summary_row("저장 위치")
                 with ui.expansion("실제 적용 설정", icon="code").classes("w-full"):
                     config_json = (
                         ui.label()
@@ -422,7 +512,7 @@ def dashboard(
                     ).props("outline no-caps")
                 # Build display elements before the monthly picker reports its initial selection.
                 picker = ui.element("div").classes("w-full")
-                training_settings_form(settings, update_summary)
+                redraw_settings = training_settings_form(settings, update_summary)
                 with ui.element("section").classes("dashboard-card"):
                     with ui.element("div").classes("panel-heading"):
                         ui.html("<h2>검증 기준</h2>")
@@ -449,11 +539,15 @@ def dashboard(
                             with ui.element("div").classes("training-target"):
                                 ui.label(target).classes("font-semibold")
                                 target_algorithms.append(ui.label().classes("subtle"))
-                with picker:
-                    training_datasets()
             with ui.element("div").classes("training-column training-results"):
-                show_progress = progress_panel()
-                refresh_training_failures = training_failure_history(tracking_dir)
+                with ui.column().classes(
+                    "w-full items-stretch gap-4"
+                ) as manual_results:
+                    show_progress = progress_panel()
+                    refresh_training_failures = training_failure_history(tracking_dir)
+                tuning_view = TuningWorkspace(tuning_dir, apply_trial)
+            with picker:
+                training_datasets()
         with ui.tab_panel(validation_tab):
             refresh_validation = validation_workspace(
                 models_dir, output_dir, lambda: source_root, operator
@@ -496,6 +590,12 @@ def main() -> None:
         help="모델 C 학습 결과 폴더",
     )
     parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
+    parser.add_argument(
+        "--tuning-dir",
+        type=Path,
+        default=Path("data/optuna"),
+        help="로컬 Optuna Study 폴더",
+    )
     args = parser.parse_args()
     drive = args.drive_root
     if drive is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
@@ -507,6 +607,7 @@ def main() -> None:
             args.output_dir.resolve(),
             args.models_dir.resolve(),
             args.workflow_dir.resolve(),
+            args.tuning_dir.resolve(),
         ),
         host="127.0.0.1",
         port=args.port,

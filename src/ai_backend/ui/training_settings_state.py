@@ -1,5 +1,6 @@
 """Per-view draft settings for the Model C training form."""
 
+from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
 
 from ai_backend.training.settings_schema import NumericSetting, SettingsSchema
@@ -7,6 +8,7 @@ from ai_backend.training.training_settings import (
     resolve_training_settings,
     training_schema,
 )
+from ai_backend.training.tuning_space import TuningSpace, build_tuning_space
 
 
 def _number_input(value: object, rule: NumericSetting) -> object:
@@ -33,6 +35,8 @@ class TrainingSettingsState:
     def __init__(self) -> None:
         self.algorithm = "lightgbm"
         self.mode = "default"
+        self.trial_input: str | int = 20
+        self._search: dict[str, dict] = {}
         self._drafts: dict[str, dict[str, object]] = {}
 
     @property
@@ -55,8 +59,8 @@ class TrainingSettingsState:
         self.algorithm = algorithm
 
     def set_mode(self, mode: str) -> None:
-        if mode not in ("default", "custom"):
-            raise ValueError("학습 모드는 기본 설정 또는 사용자 정의를 선택하세요.")
+        if mode not in ("default", "custom", "optuna"):
+            raise ValueError("지원하는 학습 모드를 선택하세요.")
         self.mode = mode
 
     def set_value(self, key: str, value: object) -> None:
@@ -65,6 +69,62 @@ class TrainingSettingsState:
         if key not in self.values:
             raise ValueError(f"편집할 수 없는 학습 설정입니다. {key}")
         self._drafts.setdefault(self.algorithm, {})[key] = value
+
+    @property
+    def trial_count(self) -> int:
+        text = str(self.trial_input).strip()
+        if not text.isascii() or not text.isdecimal() or int(text) < 1:
+            raise ValueError("Trial 횟수는 1 이상의 정수여야 합니다.")
+        return int(text)
+
+    @property
+    def tuning_draft(self) -> dict:
+        if self.algorithm not in self._search:
+            self._search[self.algorithm] = build_tuning_space(self.algorithm).to_dict()
+        return self._search[self.algorithm]
+
+    def active_tuning_ranges(self) -> dict:
+        # Keep hidden objective-specific edits so a user can reselect that objective.
+        draft = self.tuning_draft
+        return {
+            key: bounds
+            for key, bounds in draft["ranges"].items()
+            if not self.schema.numeric[key].objective
+            or self.schema.numeric[key].objective in draft["objectives"]
+        }
+
+    def tuning_space(self) -> TuningSpace:
+        draft = self.tuning_draft
+        ranges = {
+            key: {
+                "low": _number_input(spec["low"], self.schema.numeric[key]),
+                "high": _number_input(spec["high"], self.schema.numeric[key]),
+                "log": spec["log"],
+            }
+            for key, spec in self.active_tuning_ranges().items()
+        }
+        return build_tuning_space(
+            self.algorithm,
+            objectives=draft["objectives"],
+            ranges=ranges,
+            choices=draft["choices"],
+            fixed_settings=draft["fixed_settings"],
+        )
+
+    def load_trial(self, algorithm: str, settings: Mapping) -> None:
+        """Open exactly the saved training settings as an editable custom draft."""
+        effective = resolve_training_settings(algorithm, settings)
+        if settings != effective:
+            raise ValueError("추천 Trial에 실제 적용 설정 전체가 필요합니다.")
+        draft = effective.copy()
+        if algorithm == "catboost":
+            loss, _, delta = draft.pop("loss_function").partition(":delta=")
+            draft["objective"] = loss
+            if delta:
+                draft["delta"] = float(delta)
+        self._drafts[algorithm] = draft
+        self.set_algorithm(algorithm)
+        self.set_mode("custom")
 
     def visible_numeric(self) -> dict[str, NumericSetting]:
         values = self.values
@@ -79,6 +139,8 @@ class TrainingSettingsState:
         self._drafts.pop(self.algorithm, None)
 
     def resolved(self) -> dict:
+        if self.mode == "optuna":
+            raise ValueError("Optuna 모드에서는 탐색 범위를 사용합니다.")
         if self.mode == "default":
             return resolve_training_settings(self.algorithm)
         values = self.values

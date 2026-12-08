@@ -7,13 +7,18 @@ from nicegui import ui
 
 from ai_backend.training.training_settings import TRAINING_ALGORITHMS
 from ai_backend.ui.training_settings_state import TrainingSettingsState
+from ai_backend.ui.tuning_form import tuning_form
 
 ALGORITHM_LABELS = {
     "lightgbm": "LightGBM",
     "xgboost": "XGBoost",
     "catboost": "CatBoost",
 }
-MODE_LABELS = {"default": "기본 설정", "custom": "사용자 정의"}
+MODE_LABELS = {
+    "default": "기본 설정",
+    "custom": "사용자 정의",
+    "optuna": "Optuna 자동 튜닝",
+}
 _CHOICE_LABELS = {
     "grow_policy": "트리 성장 방식",
     "bootstrap_type": "부트스트랩 표본 추출 방식",
@@ -58,14 +63,18 @@ _STYLE = """
 
 def training_settings_form(
     state: TrainingSettingsState, on_change: Callable[[], None]
-) -> None:
+) -> Callable[[], None]:
     """Update one client's draft while keeping the active input and its cursor intact."""
     ui.add_css(_STYLE)
     numeric_inputs: dict[str, ui.input] = {}
 
     def update_validation() -> None:
         try:
-            state.resolved()
+            if state.mode == "optuna":
+                state.tuning_space()
+                _ = state.trial_count
+            else:
+                state.resolved()
             message = ""
         except ValueError as exc:
             message = str(exc)
@@ -78,6 +87,9 @@ def training_settings_form(
             visible = state.visible_numeric()
             for name, field in numeric_inputs.items():
                 field.set_visibility(name in visible)
+        fields_changed()
+
+    def fields_changed() -> None:
         update_validation()
         on_change()
 
@@ -144,6 +156,11 @@ def training_settings_form(
     def render_parameters() -> None:
         numeric_inputs.clear()
         parameters.clear()
+        if state.mode == "optuna":
+            with parameters:
+                tuning_form(state, fields_changed)
+            update_validation()
+            return
         with parameters:
             render_fields(advanced=False)
             with (
@@ -169,6 +186,9 @@ def training_settings_form(
             if key == state.mode:
                 return
             state.set_mode(key)
+        redraw()
+
+    def redraw() -> None:
         for name, button in algorithms.items():
             active = name == state.algorithm
             button.props["aria-pressed"] = str(active).lower()
@@ -237,3 +257,4 @@ def training_settings_form(
             .mark("settings-error")
         )
         render_parameters()
+    return redraw

@@ -7,6 +7,7 @@ from ai_backend.training.training_settings import (
     resolve_training_settings,
     training_schema,
 )
+from ai_backend.training.tuning_space import build_tuning_space
 from ai_backend.ui.training_settings_state import TrainingSettingsState
 
 
@@ -140,3 +141,67 @@ def test_backend_bounds_and_cross_field_conditions_still_apply():
         state.resolved()
     with pytest.raises(ValueError, match="편집"):
         state.set_value("some_other_setting", 1)
+
+
+@pytest.mark.parametrize("algorithm", TRAINING_ALGORITHMS)
+def test_tuning_form_starts_with_the_exact_backend_space(algorithm):
+    state = TrainingSettingsState()
+    state.set_algorithm(algorithm)
+    state.set_mode("optuna")
+    assert state.trial_count == 20
+    assert state.tuning_space().to_dict() == build_tuning_space(algorithm).to_dict()
+    state.trial_input = "5"
+    assert state.trial_count == 5
+    state.trial_input = "5.9"
+    with pytest.raises(ValueError, match="Trial"):
+        _ = state.trial_count
+
+
+def test_tuning_edits_persist_per_algorithm_and_follow_selected_objectives():
+    state = TrainingSettingsState()
+    state.set_mode("optuna")
+    draft = state.tuning_draft
+    draft["objectives"] = ["huber"]
+    draft["ranges"]["alpha"].update(low="0.15", high="0.2")
+    draft["ranges"]["rounds"].update(low="2", high="1")
+    with pytest.raises(ValueError, match="rounds"):
+        state.tuning_space()
+    state.set_algorithm("catboost")
+    assert state.tuning_space().to_dict() == build_tuning_space("catboost").to_dict()
+    state.set_algorithm("lightgbm")
+    draft["ranges"]["rounds"]["high"] = "3"
+    assert state.tuning_space().ranges["alpha"].low == 0.15
+    draft["objectives"] = ["regression"]
+    assert "alpha" not in state.tuning_space().ranges
+    draft["objectives"] = []
+    with pytest.raises(ValueError, match="후보"):
+        state.tuning_space()
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "overrides"),
+    [
+        ("lightgbm", {"objective": "huber", "alpha": 1.75}),
+        ("xgboost", {"objective": "count:poisson", "max_delta_step": 0.9}),
+        (
+            "catboost",
+            {
+                "loss_function": "Huber:delta=0.37",
+                "bootstrap_type": "Bernoulli",
+                "subsample": 0.73,
+            },
+        ),
+    ],
+)
+def test_loading_a_recommendation_restores_all_native_settings(algorithm, overrides):
+    state = TrainingSettingsState()
+    state.set_mode("optuna")
+    effective = resolve_training_settings(algorithm, {"rounds": 11, **overrides})
+    state.load_trial(algorithm, effective)
+    assert state.mode == "custom" and state.algorithm == algorithm
+    assert state.resolved() == effective
+    state.set_value("rounds", "12")
+    assert state.resolved() == {**effective, "rounds": 12}
+    with pytest.raises(ValueError, match="전체"):
+        state.load_trial(algorithm, {"rounds": 11})
+    assert state.resolved()["rounds"] == 12
