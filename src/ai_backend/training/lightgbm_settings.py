@@ -106,7 +106,7 @@ LIGHTGBM_NUMERIC_SETTINGS = {
     ),
 }
 
-_LIGHTGBM_SCHEMA = SettingsSchema(
+LIGHTGBM_SCHEMA = SettingsSchema(
     algorithm="LightGBM",
     objectives=LIGHTGBM_OBJECTIVES,
     default_objective="regression_l1",
@@ -124,7 +124,7 @@ def resolve_lightgbm_settings(
     rounds: int | None = None,
     threads: int | None = None,
 ) -> dict:
-    effective = _LIGHTGBM_SCHEMA.resolve(settings, rounds=rounds, threads=threads)
+    effective = LIGHTGBM_SCHEMA.resolve(settings, rounds=rounds, threads=threads)
     if effective["max_depth"] <= 0:
         effective["max_depth"] = -1
     if (effective["bagging_fraction"] < 1) != (effective["bagging_freq"] > 0):

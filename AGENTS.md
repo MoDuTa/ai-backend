@@ -47,12 +47,12 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 
 ## 모델 C 학습과 알고리즘 추가
 
-웹 **전체 실행**의 기본 알고리즘은 LightGBM입니다. 학습 CLI와 Prefect CLI에서는 `--algorithm`으로 LightGBM·XGBoost·CatBoost 중 하나를 선택해 모델 4개를 학습합니다.
+웹의 **학습** 탭에서 LightGBM·XGBoost·CatBoost 중 하나를 골라 **학습 시작**을 누릅니다. 기본 선택은 LightGBM입니다. 학습 CLI와 Prefect CLI에서는 `--algorithm`으로 같은 세 알고리즘을 선택할 수 있습니다.
 
 1. 같은 피처 조합에서 학습 월과 그 이후의 검증 월을 선택합니다. [`model_c_data.py`](src/ai_backend/training/model_c_data.py)의 피처·정답 결합과 월 경계 검사를 사용합니다. 알고리즘을 비교할 때 피처 조합과 학습·검증 기간을 맞춥니다.
 2. 선택한 알고리즘으로 `0~30분 대여`, `0~30분 반납`, `30~60분 대여`, `30~60분 반납` 회귀 모델을 따로 학습합니다. 각 모델은 자기 정답이 관측된 행을 사용합니다.
 3. 알고리즘별 범주형 변환, 학습, 예측과 저장은 [`training/`](src/ai_backend/training/)에서 연결합니다. 월별 Parquet, 학습·검증 월 선정, 결측 정답 처리와 [`model_c_metrics.py`](src/ai_backend/training/model_c_metrics.py)의 MAE 계산은 공통으로 재사용합니다.
-4. [`dashboard.py`](src/ai_backend/ui/dashboard.py)의 학습 요청에 선택한 알고리즘을 넘깁니다. [성능 검증 탭](src/ai_backend/ui/model_validation.py)에서 실행별 알고리즘과 검증 기간을 함께 표시합니다.
+4. 웹은 [학습 폼 상태](src/ai_backend/ui/training_settings_state.py)에서 학습 백엔드의 설정 스키마로 입력값을 검증합니다. 알고리즘 설정을 바꿀 때는 해당 스키마의 기본값·한국어 라벨·조건을 갱신하고, 실행 요약의 설정과 저장된 모델 manifest 및 MLflow params가 일치하는지 확인합니다. [성능 검증 탭](src/ai_backend/ui/model_validation.py)에서 실행별 알고리즘과 검증 기간을 함께 표시합니다.
 
 | 알고리즘 | 학습 입력에서의 범주형 처리 | 모델 파일 |
 | --- | --- | --- |

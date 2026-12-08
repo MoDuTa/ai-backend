@@ -24,6 +24,16 @@ class NumericSetting:
     advanced: bool = False
     applies_when: tuple[str, tuple[str, ...]] | None = None
 
+    def inactive_reason(self, selections: Mapping[str, object]) -> str | None:
+        """Use the same conditions when showing a field and validating a submitted run."""
+        if self.applies_when is not None:
+            selector, allowed = self.applies_when
+            if selections.get(selector) not in allowed:
+                return f"{selector}이(가) {', '.join(allowed)}일 때 사용할 수 있습니다."
+        if self.objective is not None and self.objective != selections.get("objective"):
+            return f"{self.objective} 손실함수에서만 사용할 수 있습니다."
+        return None
+
     def validate(self, name: str, value: object) -> int | float:
         if isinstance(self.default, int):
             if type(value) is not int or not (-(2**31) <= value <= _INT32_MAX):
@@ -120,18 +130,9 @@ class SettingsSchema:
         for name, choices in self.choices.items():
             effective[name] = overrides.get(name, choices[0])
         for name, rule in self.numeric.items():
-            if rule.applies_when is not None:
-                selector, allowed = rule.applies_when
-                if effective[selector] not in allowed:
-                    if name in overrides:
-                        raise ValueError(
-                            f"{name}은 {selector}이(가) {', '.join(allowed)}일 때 사용할 수 있습니다."
-                        )
-                    continue
-            if rule.objective is None or rule.objective == objective:
+            reason = rule.inactive_reason(effective)
+            if reason is None:
                 effective[name] = overrides.get(name, rule.default)
             elif name in overrides:
-                raise ValueError(
-                    f"{name}은 {rule.objective} 손실함수에서만 사용할 수 있습니다."
-                )
+                raise ValueError(f"{name}은 {reason}")
         return effective

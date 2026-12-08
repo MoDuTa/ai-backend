@@ -1,16 +1,18 @@
-"""Manage the monthly dataset catalog and preview the model training dashboard."""
+"""Manage monthly datasets, model training and evaluation in the local dashboard."""
 
 import argparse
 import asyncio
+import json
 import os
-from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
 
 import duckdb
+from catboost import CatBoostError
 from lightgbm.basic import LightGBMError
 from nicegui import run, ui
+from xgboost.core import XGBoostError
 
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import (
@@ -20,10 +22,10 @@ from ai_backend.features.dataset_catalog import (
 )
 from ai_backend.features.regions import REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
-from ai_backend.training.model_c_data import validate_target_basis, validation_months
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator, local_tracking_dir
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
+    MODEL_LABELS,
     Progress,
     Selection,
     train_model_c,
@@ -31,20 +33,17 @@ from ai_backend.training.train_model_c import (
 from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
+from ai_backend.ui.training_months import MonthDraft, dataset_panel
+from ai_backend.ui.training_settings_form import (
+    ALGORITHM_LABELS,
+    MODE_LABELS,
+    training_settings_form,
+)
+from ai_backend.ui.training_settings_state import TrainingSettingsState
 from ai_backend.ui.workflow_workspace import workflow_workspace
 
 TITLE = "모두타 학습 관리"
 PRIMARY = "#087765"
-EXAMPLE_MONTHS = (
-    ("2024-01", True, True),
-    ("2024-02", True, True),
-    ("2024-03", True, True),
-    ("2024-04", True, True),
-    ("2024-05", True, True),
-    ("2024-06", True, True),
-    ("2024-07", True, False),
-)
-
 STYLE = """
 <style>
     :root { --ink: #142837; --muted: #5b6d7b; --line: #e2ebee; --mint: #e8f6f1; }
@@ -55,7 +54,7 @@ STYLE = """
         width: 100%; padding: 16px clamp(14px, 3vw, 38px);
         background: #fff; border-bottom: 1px solid var(--line);
     }
-    .dashboard-brand, .dashboard-actions, .panel-heading, .source-line {
+    .dashboard-brand, .dashboard-actions, .panel-heading {
         display: flex; gap: 10px; align-items: center;
     }
     .dashboard-brand, .dashboard-actions { flex-wrap: wrap; }
@@ -68,12 +67,6 @@ STYLE = """
         align-items: center; justify-content: center; border-radius: 10px;
     }
     .brand-mark { width: 38px; height: 38px; }
-    .dashboard-grid {
-        width: 100%; max-width: 1580px; margin: 0 auto;
-        padding: clamp(12px, 2.6vw, 34px); display: grid; gap: clamp(12px, 1.5vw, 24px);
-        grid-template-columns: minmax(230px, .95fr) minmax(245px, .9fr) minmax(330px, 1.4fr);
-        align-items: stretch;
-    }
     .dashboard-card {
         min-width: 0; background: #fff; border: 1px solid #dfe8eb; border-radius: 16px;
         padding: clamp(14px, 1.6vw, 23px); box-shadow: 0 3px 18px #153a4510;
@@ -85,21 +78,8 @@ STYLE = """
         line-height: 1.35; letter-spacing: -.04em;
     }
     .subtle { color: var(--muted); font-size: .83rem; }
-    .source-line { color: #405465; font-weight: 600; }
-    .dataset-table { border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
-    .dataset-row {
-        display: grid; grid-template-columns: minmax(0, 1.6fr) .65fr .65fr;
-        min-height: 40px; align-items: center; padding: 0 9px;
-    }
-    .dataset-row + .dataset-row { border-top: 1px solid var(--line); }
-    .dataset-header { background: #f4f7f8; font-weight: 650; }
-    .dataset-header > :not(:first-child) { justify-self: center; }
-    .file-status { justify-self: center; }
-    .file-ready { color: #087765; }
-    .file-pending { color: #8293a0; }
     .period-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
     .period-field { width: 100%; min-width: 0; }
-    .period-summary { min-height: 36px; }
     .steps { display: flex; flex-direction: column; }
     .step-row {
         width: 100%; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px;
@@ -122,7 +102,27 @@ STYLE = """
         grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); align-items: start;
     }
     .validation-layout { grid-template-columns: minmax(220px, .8fr) minmax(0, 1.55fr); }
-    .training-layout { max-width: 1200px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .training-layout { max-width: 1360px; grid-template-columns: minmax(0, 2fr) minmax(290px, 1fr); }
+    /* This tab scrolls with the page. Quasar's inner scroll container otherwise traps sticky positioning. */
+    @media (min-width: 851px) {
+        .dashboard-panels > .q-panel:has(.training-layout) { overflow: visible; }
+    }
+    .training-column { display: grid; min-width: 0; gap: 18px; }
+    .training-aside { position: sticky; top: 16px; align-self: start; max-height: calc(100vh - 32px); overflow-y: auto; }
+    .training-results { grid-column: 1; }
+    .training-month-grid, .training-target-grid {
+        display: grid; gap: 8px; grid-template-columns: repeat(auto-fit, minmax(min(132px, 100%), 1fr));
+    }
+    .training-month, .training-target {
+        display: flex; align-items: center; justify-content: space-between; gap: 4px;
+        border: 1px solid var(--line); border-radius: 8px; padding: 8px;
+    }
+    .training-target { flex-direction: column; align-items: start; }
+    .training-validation-month { color: #07594b; font-size: .76rem; }
+    .training-summary-line { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+    .training-summary-line > :last-child { text-align: right; overflow-wrap: anywhere; }
+    .training-config-json { max-height: 200px; overflow: auto; white-space: pre-wrap; font: .8rem monospace; }
+    @media (max-width: 850px) { .training-aside { position: static; max-height: none; } }
     .catalog-title h2 { margin: 0; font-size: 1.28rem; font-weight: 700; letter-spacing: -.04em; }
     .catalog-list { border: 1px solid var(--line); border-radius: 11px; overflow: hidden; }
     .catalog-list-row {
@@ -136,139 +136,16 @@ STYLE = """
         gap: 10px; padding: 8px 0; font-size: .85rem;
     }
     @media (max-width: 1000px) {
-        .dashboard-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .comparison-card { grid-column: 1 / -1; }
     }
     @media (max-width: 850px) {
         .catalog-layout { grid-template-columns: minmax(0, 1fr); }
     }
     @media (max-width: 610px) {
-        .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
         .dashboard-header { flex-wrap: wrap; }
     }
 </style>
 """
-
-
-def dataset_panel(
-    sources: dict[str, tuple[Path, Path]] | None = None,
-    *,
-    profiles: dict[str, str] | None = None,
-    active_profile: str | None = None,
-    on_profile_change: Callable[[str], None] | None = None,
-    locations: dict[str, str] | None = None,
-    active_location: str | None = None,
-    on_location_change: Callable[[str], None] | None = None,
-    on_selection: Callable[[Selection | None], None] | None = None,
-) -> None:
-    example = sources is None
-    month_rows = (
-        EXAMPLE_MONTHS
-        if sources is None
-        else tuple((month, True, True) for month in sources)
-    )
-    ready_months = [
-        month for month, features, targets in month_rows if features and targets
-    ]
-    month_checks: dict[str, ui.checkbox] = {}
-    with ui.element("section").classes("dashboard-card"):
-        with ui.element("div").classes("panel-heading"):
-            ui.html("<h2>월별 데이터</h2>")
-        if locations and on_location_change:
-            ui.select(
-                locations,
-                value=active_location,
-                label="학습셋 위치",
-                on_change=lambda event: on_location_change(event.value),
-            ).props("outlined dense options-dense").classes("w-full")
-        elif example:
-            with ui.element("div").classes("source-line"):
-                ui.icon("folder_open", size="22px")
-                ui.label("예시 데이터")
-        if profiles and on_profile_change:
-            ui.select(
-                profiles,
-                value=active_profile,
-                label="피처 조합",
-                on_change=lambda event: on_profile_change(event.value),
-            ).props("outlined dense options-dense").classes("w-full")
-        with ui.element("div").classes("dataset-table"):
-            with ui.element("div").classes("dataset-row dataset-header"):
-                for heading in ("학습 월", "피처", "정답"):
-                    ui.label(heading)
-            for month, features, targets in month_rows:
-                with ui.element("div").classes("dataset-row"):
-                    check = ui.checkbox(
-                        month, value=example and month in ready_months[:4]
-                    ).props("dense")
-                    month_checks[month] = check
-                    if not (features and targets):
-                        check.disable()
-                    for ready in (features, targets):
-                        icon = "check_circle" if ready else "schedule"
-                        status = "file-ready" if ready else "file-pending"
-                        ui.icon(icon, size="19px").classes(
-                            f"file-status {status}"
-                        ).props(f'aria-label="{"파일 준비" if ready else "파일 대기"}"')
-        ui.separator()
-        with ui.element("div").classes("period-form"):
-            start = (
-                ui.select(
-                    ready_months,
-                    value="2024-05" if example else None,
-                    label="검증 시작 월",
-                )
-                .classes("period-field")
-                .props("outlined dense options-dense")
-            )
-            end = (
-                ui.select(
-                    ready_months,
-                    value="2024-06" if example else None,
-                    label="검증 종료 월",
-                )
-                .classes("period-field")
-                .props("outlined dense options-dense")
-            )
-        summary = (
-            ui.label().classes("subtle period-summary").props('aria-live="polite"')
-        )
-
-        def summarize_selection() -> None:
-            chosen = tuple(
-                month for month, check in month_checks.items() if check.value
-            )
-            selection = None
-            if not chosen:
-                summary.set_text("학습할 월을 선택하세요.")
-            elif start.value is None or end.value is None:
-                summary.set_text("검증 기간을 선택하세요.")
-            elif sources is None:
-                summary.set_text(
-                    "데이터 목록·생성 탭에서 실제 학습셋을 먼저 생성하세요."
-                )
-            else:
-                try:
-                    months = validation_months(
-                        chosen, start.value, end.value, set(ready_months)
-                    )
-                    validate_target_basis(sources, (*chosen, *months))
-                except ValueError as exc:
-                    summary.set_text(str(exc))
-                else:
-                    summary.set_text(f"학습 {len(chosen)}개월 · 검증 {len(months)}개월")
-                    if active_profile is not None:
-                        selection = Selection(
-                            active_profile, chosen, start.value, end.value
-                        )
-            if on_selection:
-                on_selection(selection)
-
-        for check in month_checks.values():
-            check.on_value_change(summarize_selection)
-        start.on_value_change(summarize_selection)
-        end.on_value_change(summarize_selection)
-        summarize_selection()
 
 
 def dashboard(
@@ -282,6 +159,10 @@ def dashboard(
     source_root = drive
     selected_dataset_root = output_dir.resolve()
     selection: Selection | None = None
+    selected_profile: str | None = None
+    display_profile = "미선택"
+    month_draft = MonthDraft()
+    settings = TrainingSettingsState()
     busy = False
     operator = Operator.configured()
     tracking_dir = local_tracking_dir()
@@ -292,6 +173,8 @@ def dashboard(
         source_root = root
         if changed:
             training_datasets.refresh()
+        if not busy:
+            update_summary()
         if region != SEOUL and tabs.value != "catalog":
             tabs.set_value("catalog")
         for tab in (training_tab, validation_tab, workflow_tab):
@@ -303,7 +186,8 @@ def dashboard(
     def set_selection(value: Selection | None) -> None:
         nonlocal selection
         selection = value
-        run_button.set_enabled(selection is not None and not busy)
+        if not busy:
+            update_summary()
 
     with ui.element("header").classes("dashboard-header"):
         with ui.element("div").classes("dashboard-brand"):
@@ -335,30 +219,32 @@ def dashboard(
     def training_datasets(
         profile: str | None = None, location: str | None = None
     ) -> None:
-        nonlocal selected_dataset_root
+        nonlocal selected_dataset_root, selected_profile, display_profile, month_draft
         local = output_dir.resolve()
         shared = shared_training_dir(source_root).resolve() if source_root else None
         locations = {}
         if local != shared and (local_profiles := output_profiles(local)):
             locations[str(local)] = ("설정 학습셋 폴더", local_profiles)
-        if shared is not None and (
-            shared_profiles := output_profiles(shared, shared=True)
-        ):
+        if shared and (shared_profiles := output_profiles(shared, shared=True)):
             locations[str(shared)] = ("공유 Drive 학습셋", shared_profiles)
-        if not locations:
-            dataset_panel(on_selection=set_selection)
-            return
         location = location or str(selected_dataset_root)
         if location not in locations:
-            location = next(iter(locations))
-        selected_dataset_root = Path(location)
-        _, profiles = locations[location]
+            location = next(iter(locations), None)
+        _, profiles = locations[location] if location else ("", {})
+        profile = profile or selected_profile
         if profile not in profiles:
-            profile = next(iter(profiles))
-        labels = custom_labels(source_root)
+            profile = next(iter(profiles), None)
+        root = Path(location) if location else local
+        if (root, profile) != (selected_dataset_root, selected_profile):
+            month_draft = MonthDraft()
+        selected_dataset_root, selected_profile = root, profile
+        labels = custom_labels(source_root) if profiles else {}
+        profile_names = {key: profile_label(key, labels) for key in profiles}
+        display_profile = profile_names.get(profile, "미선택")
         dataset_panel(
-            profiles[profile],
-            profiles={key: profile_label(key, labels) for key in profiles},
+            profiles.get(profile, {}),
+            draft=month_draft,
+            profiles=profile_names,
             active_profile=profile,
             on_profile_change=lambda chosen: training_datasets.refresh(
                 chosen, location
@@ -369,12 +255,60 @@ def dashboard(
             on_selection=set_selection,
         )
 
+    def update_summary() -> None:
+        name = ALGORITHM_LABELS[settings.algorithm]
+        algorithm_display.set_text(f"{name} · {MODE_LABELS[settings.mode]}")
+        for label in target_algorithms:
+            label.set_text(name)
+        region_display.set_text(
+            REGION_LABELS.get(region_field.value, str(region_field.value))
+        )
+        if selected_profile and selected_profile.startswith("features-"):
+            keys = selected_profile.removeprefix("features-").split("-")
+            count = 1 if keys == ["base"] else len(keys) + 1
+            groups = display_profile if count == 1 else f"기본 + {display_profile}"
+            profile_display.set_text(f"{count}개 · {groups}")
+        else:
+            profile_display.set_text(display_profile)
+        training_display.set_text(f"{len(month_draft.checked)}개월")
+        if month_draft.start and month_draft.end:
+            period = f"{month_draft.start} ~ {month_draft.end}"
+            if selection:
+                first, last = (
+                    int(m[:4]) * 12 + int(m[5:])
+                    for m in (month_draft.start, month_draft.end)
+                )
+                period += f" ({last - first + 1}개월)"
+            validation_display.set_text(period)
+        else:
+            validation_display.set_text("미선택")
+        drive_display.set_text("학습 후 게시" if source_root else "미연결")
+        try:
+            effective = settings.resolved()
+        except ValueError:
+            effective = None
+        config_json.set_text(
+            json.dumps(effective, ensure_ascii=False, indent=2)
+            if effective
+            else "입력한 설정을 확인하세요."
+        )
+        run_button.set_enabled(
+            bool(selection and effective and not busy and region_field.value == SEOUL)
+        )
+
     async def execute_training() -> None:
         nonlocal busy
-        if busy or selection is None:
+        if busy or selection is None or region_field.value != SEOUL:
+            return
+        try:
+            effective = settings.resolved()
+        except ValueError as exc:
+            ui.notify(str(exc), type="warning")
             return
         busy = True
         run_button.disable()
+        run_button.props("loading")
+        controls.props("inert")
         event = Progress("data", "학습 실행 준비 중")
         show_progress(event)
         queue: SimpleQueue[Progress] = SimpleQueue()
@@ -384,6 +318,8 @@ def dashboard(
                 selected_dataset_root,
                 models_dir,
                 selection,
+                algorithm=settings.algorithm,
+                settings=effective,
                 progress=queue.put,
                 operator=operator,
                 tracking_dir=tracking_dir,
@@ -410,11 +346,20 @@ def dashboard(
             show_progress(event)
             if tabs.value == "validation":
                 await refresh_validation()
-        except (*HISTORY_ERRORS, ValueError, duckdb.Error, LightGBMError) as exc:
+        except (
+            *HISTORY_ERRORS,
+            ValueError,
+            duckdb.Error,
+            LightGBMError,
+            XGBoostError,
+            CatBoostError,
+        ) as exc:
             show_progress(Progress("error", str(exc), event.fitted, event.fraction))
         finally:
             busy = False
-            run_button.set_enabled(selection is not None)
+            controls.props(remove="inert")
+            run_button.props(remove="loading")
+            update_summary()
             if tabs.value == "training":
                 await refresh_training_failures()
 
@@ -427,22 +372,66 @@ def dashboard(
             dataset_workspace(
                 drive, output_dir, region_field, training_datasets.refresh, set_source
             )
-        with ui.tab_panel(training_tab):
-            with ui.row().classes(
-                "w-full max-w-[1580px] mx-auto px-8 pt-4 justify-end items-center gap-3"
-            ):
-                ui.label(f"실행자 · {operator.label}").classes("subtle break-all")
-                ui.button(
-                    "학습셋 새로고침",
-                    icon="refresh",
-                    on_click=lambda: training_datasets.refresh(),
-                ).props("outline no-caps")
+        with (
+            ui.tab_panel(training_tab),
+            ui.element("main").classes("catalog-layout training-layout"),
+        ):
+            controls = ui.element("div").classes("training-column")
+            with ui.element("aside").classes("dashboard-card training-aside"):
+                with ui.element("div").classes("panel-heading"):
+                    ui.html("<h2>실행 요약</h2>")
+                    ui.icon("fact_check", size="23px").classes("text-primary")
+
+                def summary_row(label: str, value: str = "") -> ui.label:
+                    with ui.element("div").classes("training-summary-line"):
+                        ui.label(label).classes("subtle")
+                        return ui.label(value).classes("font-medium")
+
+                algorithm_display = summary_row("알고리즘 · 모드")
+                region_display = summary_row("지역")
+                profile_display = summary_row("피처 그룹")
+                training_display = summary_row("학습 월")
+                validation_display = summary_row("검증 기간")
+                summary_row("학습 모델", "모델 C · 4개")
+                ui.separator()
+                summary_row("실행자", operator.label)
+                summary_row("MLflow", "로컬 추적")
+                drive_display = summary_row("Google Drive")
+                with ui.expansion("실제 적용 설정", icon="code").classes("w-full"):
+                    config_json = (
+                        ui.label()
+                        .classes("training-config-json")
+                        .mark("effective-settings")
+                    )
                 run_button = ui.button(
-                    "전체 실행", icon="play_arrow", on_click=execute_training
+                    "학습 시작", icon="play_arrow", on_click=execute_training
                 )
                 run_button.props("unelevated no-caps").disable()
-            with ui.element("main").classes("dashboard-grid training-layout"):
-                training_datasets()
+
+            with controls:
+                with ui.row().classes("w-full items-center justify-between"):
+                    ui.label("모델 학습").classes("text-2xl font-bold")
+                    ui.button(
+                        "학습셋 새로고침",
+                        icon="refresh",
+                        on_click=lambda: training_datasets.refresh(),
+                    ).props("outline no-caps")
+                # Build display elements before the monthly picker reports its initial selection.
+                picker = ui.element("div").classes("w-full")
+                training_settings_form(settings, update_summary)
+                target_algorithms = []
+                with ui.element("section").classes("dashboard-card"):
+                    with ui.element("div").classes("panel-heading"):
+                        ui.html("<h2>학습 대상</h2>")
+                        ui.label("한 번의 실행 · 모델 4개").classes("subtle")
+                    with ui.element("div").classes("training-target-grid"):
+                        for target in MODEL_LABELS.values():
+                            with ui.element("div").classes("training-target"):
+                                ui.label(target).classes("font-semibold")
+                                target_algorithms.append(ui.label().classes("subtle"))
+                with picker:
+                    training_datasets()
+            with ui.element("div").classes("training-column training-results"):
                 show_progress = progress_panel()
                 refresh_training_failures = training_failure_history(tracking_dir)
         with ui.tab_panel(validation_tab):

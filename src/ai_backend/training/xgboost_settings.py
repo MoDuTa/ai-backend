@@ -81,7 +81,7 @@ XGBOOST_NUMERIC_SETTINGS = {
         advanced=True,
     ),
 }
-_XGBOOST_SCHEMA = SettingsSchema(
+XGBOOST_SCHEMA = SettingsSchema(
     algorithm="XGBoost",
     objectives=XGBOOST_OBJECTIVES,
     default_objective="reg:squarederror",
@@ -121,4 +121,4 @@ def resolve_xgboost_settings(
     rounds: int | None = None,
     threads: int | None = None,
 ) -> dict:
-    return _XGBOOST_SCHEMA.resolve(settings, rounds=rounds, threads=threads)
+    return XGBOOST_SCHEMA.resolve(settings, rounds=rounds, threads=threads)

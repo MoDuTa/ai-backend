@@ -58,7 +58,7 @@ CATBOOST_NUMERIC_SETTINGS = {
         applies_when=("bootstrap_type", ("Bernoulli", "MVS")),
     ),
 }
-_CATBOOST_SCHEMA = SettingsSchema(
+CATBOOST_SCHEMA = SettingsSchema(
     algorithm="CatBoost",
     objectives=CATBOOST_OBJECTIVES,
     default_objective="RMSE",
@@ -130,7 +130,7 @@ def resolve_catboost_settings(
                 raise ValueError("Huber delta 설정이 서로 다르게 지정됐습니다.")
             options["delta"] = delta
             options[key] = "Huber"
-    effective = _CATBOOST_SCHEMA.resolve(options, rounds=rounds, threads=threads)
+    effective = CATBOOST_SCHEMA.resolve(options, rounds=rounds, threads=threads)
     if (
         effective["boosting_type"] == "Ordered"
         and effective["grow_policy"] != "SymmetricTree"
