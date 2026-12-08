@@ -121,6 +121,13 @@ def test_prepared_months_support_multiple_fits_without_source_files(
 ) -> None:
     dataset_dir, inventory = make_training_fixture(tmp_path)
     sources = output_profiles(dataset_dir)["features-base"]
+    with (
+        pytest.raises(ValueError, match="학습 월"),
+        prepare_model_c_data(
+            dataset_dir, "features-base", sources, ("2024-02",), ("2024-02",), threads=1
+        ),
+    ):
+        pytest.fail("학습과 검증에 같은 월이 허용됐습니다.")
     prepared_months = []
     with prepare_model_c_data(
         dataset_dir,

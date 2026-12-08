@@ -53,6 +53,7 @@ from ai_backend.preprocessing.rental_10min import (
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
 from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
 from ai_backend.training.lightgbm_io import load_lightgbm_model
+from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import (
     Operator,
@@ -324,6 +325,7 @@ def checked_model(
         settings_match = request.algorithm == "lightgbm" and request.settings is None
     if (
         not settings_match
+        or request.selection_metric != run.manifest.get("selection_metric", "mae")
         or run.profile != request.profile
         or run.training_months != training
         or run.validation_months != validation
@@ -353,6 +355,7 @@ def train_workflow_model(
             rounds=request.rounds,
             settings=request.settings,
             algorithm=request.algorithm,
+            selection_metric=request.selection_metric,
             progress=lambda event: job.update_step("train", message=event.message),
             operator=request.operator,
             tracking_dir=Path(request.tracking),
@@ -377,7 +380,7 @@ def validate_and_publish(
         if (
             report is None
             or set(report["monthly"]) != set(run.validation_months)
-            or any(not report["overall"][name]["samples"] for name in run.files)
+            or not any(report["overall"][name]["samples"] for name in run.files)
             or export["info"]["status"] != "FINISHED"
             or export["info"]["run_id"] != run.manifest.get("mlflow_run_id")
         ):
@@ -400,13 +403,42 @@ def validate_and_publish(
                 model = load_lightgbm_model(path)
                 if model.feature_name() != list(run.columns):
                     raise ValueError(f"모델 피처가 저장된 정의와 다릅니다. {path.name}")
-        for target in run.files:
-            if not any(
-                point["step"] == 0
-                and point["value"] == report["overall"][target]["mae"]
-                for point in export["metrics"].get(f"validation/{target}/mae", ())
+        # Legacy bundles only recorded MAE; newly generated bundles also pin the selection metric.
+        has_selection = "selection_metric" in run.manifest
+        if has_selection and (
+            export["params"].get("selection_metric") != request.selection_metric
+            or report.get("selection_metric") != request.selection_metric
+        ):
+            raise ValueError("MLflow와 저장된 모델 선택 지표가 다릅니다.")
+
+        def verify_point(key: str, expected: float | None) -> None:
+            values = [
+                p["value"]
+                for p in export["metrics"].get(f"validation/{key}", ())
+                if p["step"] == 0
+            ]
+            if (expected is None and values) or (
+                expected is not None and expected not in values
             ):
-                raise ValueError(f"MLflow와 저장된 검증 지표가 다릅니다. {target}")
+                raise ValueError(f"MLflow와 저장된 검증 지표가 다릅니다. {key}")
+
+        for target in run.files:
+            row = report["overall"][target]
+            for metric in (
+                (*SELECTION_METRICS, "samples") if has_selection else ("mae",)
+            ):
+                verify_point(f"{target}/{metric}", row[metric])
+        if has_selection:
+            stored = read_report(run.artifact_dir / "metrics.json")
+            if (
+                stored.get("target_averages") != report["target_averages"]
+                or "selection_score" not in stored
+                or stored["selection_score"] != report["selection_score"]
+            ):
+                raise ValueError("저장된 종합 점수가 타깃별 지표와 일치하지 않습니다.")
+            verify_point("score", report["selection_score"])
+            for metric, value in report["target_averages"]["overall"].items():
+                verify_point(f"four_target_mean/{metric}", value)
         return False, str(publish_run(folder, Path(request.drive)))
 
     return run_stage(job, "validate", work)
@@ -494,6 +526,7 @@ def main() -> None:
     )
     parser.add_argument("--prepare-missing", action="store_true")
     parser.add_argument("--rounds", type=int)
+    parser.add_argument("--selection-metric", choices=SELECTION_METRICS)
     parser.add_argument(
         "--algorithm", choices=TRAINING_ALGORITHMS, help="학습 알고리즘 (기본 lightgbm)"
     )
@@ -508,6 +541,7 @@ def main() -> None:
                     value is not None
                     for value in (
                         args.algorithm,
+                        args.selection_metric,
                         args.settings,
                         args.rounds,
                         args.drive_root,
@@ -552,6 +586,7 @@ def main() -> None:
                     operator.id,
                     operator.name,
                     algorithm=args.algorithm or "lightgbm",
+                    selection_metric=args.selection_metric or "mae",
                     settings=load_training_settings(args.settings)
                     if args.settings
                     else None,

@@ -16,6 +16,10 @@ from mlflow.entities import DatasetInput
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.training.catboost_adapter import catboost_scoring
+from ai_backend.training.evaluation_context import (
+    FLOW_SCORING_VERSION,
+    comparison_context,
+)
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_data import (
     encoded_sql,
@@ -25,14 +29,16 @@ from ai_backend.training.model_c_data import (
     read_target_basis,
     snapshot_validation_sources,
     stage_month,
+    validate_target_basis,
     validation_months,
 )
 from ai_backend.training.model_c_metrics import (
     ScoringFeatures,
     evaluate_months,
     lightgbm_scoring,
+    normalize_selection_metric,
 )
-from ai_backend.training.model_catalog import ModelRun, read_model_run
+from ai_backend.training.model_catalog import ModelRun, parse_months, read_model_run
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
     Operator,
@@ -139,6 +145,37 @@ def restore_xgboost(run: ModelRun, threads: int) -> ScoringFeatures:
     )
 
 
+def model_selection_months(run: ModelRun) -> tuple[str, ...]:
+    """Include months used to select settings in an originating tuning study."""
+    tuning = parse_months(run.manifest.get("tuning_validation_months", []))
+    return tuple(sorted(set(run.validation_months).union(tuning)))
+
+
+def evaluation_months(
+    run: ModelRun,
+    start: str,
+    end: str,
+    available: set[str],
+    evaluation_kind: str = "revalidation",
+) -> tuple[str, ...]:
+    """Check calendar boundaries without requiring access to the old training files."""
+    if evaluation_kind not in ("revalidation", "independent_test"):
+        raise ValueError(f"지원하지 않는 평가 구분입니다. {evaluation_kind}")
+    if evaluation_kind == "independent_test":
+        reserved = model_selection_months(run)
+        if not run.training_months or not reserved:
+            raise ValueError(
+                "학습 월과 모델 선택에 사용한 검증 월 기록이 있어야 독립 테스트를 실행할 수 있습니다."
+            )
+        if start <= reserved[-1]:
+            raise ValueError(
+                f"독립 테스트 시작 월은 모델 선택에 사용한 마지막 검증 월({reserved[-1]}) 이후여야 합니다."
+            )
+    return validation_months(
+        run.training_months, start, end, available | set(run.training_months)
+    )
+
+
 def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
     """목록에서 선택한 모델과 내용이 같은 로컬 사본을 검증에 사용합니다."""
     current = read_model_run(run.folder, run.source)
@@ -150,7 +187,12 @@ def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
     for path in current.files.values():
         copyfile(path, folder / path.name)
     snapshot = read_model_run(folder, run.source)
-    if snapshot.identity != run.identity:
+    if (
+        snapshot.identity != run.identity
+        or model_selection_months(snapshot) != model_selection_months(run)
+        or snapshot.manifest.get("selection_metric")
+        != run.manifest.get("selection_metric")
+    ):
         raise ValueError(
             "목록 조회 후 모델 파일이 변경됐습니다. 모델 목록을 새로고침하세요."
         )
@@ -163,6 +205,8 @@ def evaluate_saved_model(
     start: str,
     end: str,
     *,
+    evaluation_kind: str = "revalidation",
+    selection_metric: str | None = None,
     inventory_dir: Path | None = None,
     rental_dir: Path | None = None,
     progress: Callable[[str], None] | None = None,
@@ -172,9 +216,21 @@ def evaluate_saved_model(
     share_drive: Path | None = None,
 ) -> dict:
     sources = output_profiles(dataset_dir).get(run.profile, {})
-    # 팀원은 검증 월의 파일만 보유해도 평가할 수 있도록 원래 학습 파일은 요구하지 않습니다.
-    months = validation_months(
-        run.training_months, start, end, set(sources) | set(run.training_months)
+    months = evaluation_months(run, start, end, set(sources), evaluation_kind)
+    metric = normalize_selection_metric(
+        run.manifest.get("selection_metric", "mae")
+        if selection_metric is None
+        else selection_metric
+    )
+    periods = {
+        "evaluation_kind": evaluation_kind,
+        "evaluation_months": list(months),
+        "model_training_months": list(run.training_months),
+        "model_validation_months": list(model_selection_months(run)),
+    }
+    # Old revalidation records used validation_months for the evaluated range.
+    legacy_period = (
+        {"validation_months": list(months)} if evaluation_kind == "revalidation" else {}
     )
     identity = run.identity
     threads = min(2, os.cpu_count() or 1)
@@ -190,7 +246,11 @@ def evaluate_saved_model(
             {
                 "algorithm": run.algorithm,
                 "profile": run.profile,
-                "validation_months": ",".join(months),
+                "selection_metric": metric,
+                **{
+                    key: ",".join(value) if isinstance(value, list) else value
+                    for key, value in (periods | legacy_period).items()
+                },
             },
             model_run_id=run.version,
             model_identity=identity,
@@ -215,11 +275,19 @@ def evaluate_saved_model(
         scratch = Path(temp)
         model = snapshot_model(run, scratch / "model")
         validation_sources = snapshot_validation_sources(sources, months, scratch)
-        target_bases = {
-            read_target_basis(paths[1].with_name("manifest.json"))
-            for paths in validation_sources.values()
-        }
-        target_basis = next(iter(target_bases)) if len(target_bases) == 1 else None
+        if evaluation_kind == "independent_test":
+            target_basis = validate_target_basis(validation_sources, months)
+            model_basis = model.manifest.get("target_basis")
+            if model_basis is not None and model_basis != target_basis:
+                raise ValueError(
+                    "독립 테스트와 저장 모델의 정답 기준이 일치하지 않습니다."
+                )
+        else:
+            target_bases = {
+                read_target_basis(paths[1].with_name("manifest.json"))
+                for paths in validation_sources.values()
+            }
+            target_basis = next(iter(target_bases)) if len(target_bases) == 1 else None
         if set(
             feature_columns([validation_sources[month][0] for month in months])
         ) != set(model.columns):
@@ -238,17 +306,16 @@ def evaluate_saved_model(
             path = scratch / f"{month}.parquet"
             staged[month] = path
             source = validation_sources[month]
-            if tracking is not None:
-                inputs.append(
-                    dataset_version(
-                        run.profile,
-                        month,
-                        sources[month],
-                        dataset_dir,
-                        "validation",
-                        content_paths=source,
-                    )
+            inputs.append(
+                dataset_version(
+                    run.profile,
+                    month,
+                    sources[month],
+                    dataset_dir,
+                    "test" if evaluation_kind == "independent_test" else "validation",
+                    content_paths=source,
                 )
+            )
             counts = stage_month(db, source, path, month, cutoff, model.columns)
             observed += sum(counts.values())
         if not observed:
@@ -265,11 +332,30 @@ def evaluate_saved_model(
             ),
             rental_dir=rental_dir,
             drive_root=share_drive,
+            selection_metric=metric,
         )
+        if target_basis is None:
+            scores["selection_unavailable_reason"] = (
+                "평가 월의 정답 기준이 다르거나 확인되지 않아 네 타깃 종합 점수를 계산할 수 없습니다."
+            )
+            scores["selection_score"] = None
+            for row in (
+                scores["target_averages"]["overall"],
+                *scores["target_averages"]["monthly"].values(),
+            ):
+                row.update(dict.fromkeys(row))
         result = {
             "run_id": run.version,
             "profile": run.profile,
             "target_basis": target_basis,
+            **periods,
+            "comparison_context": comparison_context(
+                region=model.manifest.get("region"),
+                profile=model.profile,
+                target_basis=target_basis,
+                evaluation_kind=evaluation_kind,
+                inputs=inputs,
+            ),
             **scores,
         }
         if tracking is not None and record_to is not None:
@@ -286,7 +372,11 @@ def evaluate_saved_model(
                 "algorithm": run.algorithm,
                 "profile": run.profile,
                 "created_at_kst": started.isoformat(timespec="seconds"),
-                "validation_months": months,
+                **periods,
+                **legacy_period,
+                "selection_metric": metric,
+                "region": model.manifest.get("region"),
+                "scoring_version": FLOW_SCORING_VERSION,
                 "target_basis": target_basis,
                 "datasets": [dataset_reference(item) for item in inputs],
             }

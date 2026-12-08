@@ -1,0 +1,228 @@
+"""Regression checks for saved evaluation reports and metric selection in NiceGUI."""
+
+import asyncio
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from nicegui import ui
+from nicegui.testing.user_simulation import user_simulation
+
+from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
+from ai_backend.training.model_c_data import RECORDED_TARGET_BASIS, TARGETS
+from ai_backend.training.model_catalog import read_report
+from ai_backend.ui.model_c_results import comparable_flow_scores, comparison_panel
+
+
+def report(mae: float, mse: float) -> dict:
+    row = {
+        target: {"samples": 3, "mae": mae, "mse": mse, "rmse": mse**0.5}
+        for target in TARGETS
+    }
+    return {
+        "profile": "features-base",
+        "target_basis": RECORDED_TARGET_BASIS,
+        "evaluation_kind": "independent_test",
+        "comparison_context": {
+            "region": "seoul",
+            "profile": "features-base",
+            "target_basis": RECORDED_TARGET_BASIS,
+            "scoring_version": FLOW_SCORING_VERSION,
+            "evaluation_kind": "independent_test",
+            "datasets": {"2024-03": "a" * 64},
+        },
+        "monthly": {"2024-03": deepcopy(row)},
+        "overall": row,
+        "selection_metric": "mse",
+    }
+
+
+def test_saved_metrics_verify_manifest_and_keep_legacy_and_unavailable_scores(
+    tmp_path: Path,
+):
+    path = tmp_path / "metrics.json"
+    scores = report(1, 3)
+    manifest = {
+        **{k: scores[k] for k in ("profile", "target_basis", "evaluation_kind")},
+        "region": "seoul",
+        "scoring_version": FLOW_SCORING_VERSION,
+        "evaluation_months": ["2024-03"],
+        "datasets": [
+            {"name": "features-base/2024-03", "context": "test", "sha256": "a" * 64}
+        ],
+    }
+    path.with_name("manifest.json").write_text(json.dumps(manifest), encoding="utf8")
+    path.write_text(json.dumps(scores), encoding="utf8")
+    saved = read_report(path, "features-base")
+    assert saved["comparison_context"] == scores["comparison_context"]
+    assert (
+        saved["selection_score"] == 3
+        and saved["target_averages"]["overall"]["mse"] == 3
+    )
+    assert saved["overall"][TARGETS[0]] == scores["overall"][TARGETS[0]]
+    scores["selection_unavailable_reason"] = (
+        "정답 기준이 달라 종합 점수를 계산할 수 없습니다."
+    )
+    path.write_text(json.dumps(scores), encoding="utf8")
+    blocked = read_report(path, "features-base")
+    assert (
+        blocked["selection_unavailable_reason"]
+        == scores["selection_unavailable_reason"]
+    )
+    assert (
+        blocked["selection_score"] is None
+        and blocked["target_averages"]["monthly"]["2024-03"]["mse"] is None
+    )
+    manifest["datasets"][0]["sha256"] = "b" * 64
+    path.with_name("manifest.json").write_text(json.dumps(manifest), encoding="utf8")
+    assert "comparison_context" not in read_report(path, "features-base")
+    old = {"samples": 2, "mae": 1.5}
+    path.write_text(
+        json.dumps(
+            {"overall": {TARGETS[0]: old}, "monthly": {"2024-03": {TARGETS[0]: old}}}
+        ),
+        encoding="utf8",
+    )
+    legacy = read_report(path, "features-base")
+    assert legacy["overall"][TARGETS[0]] == old and "comparison_context" not in legacy
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    ["region", "kind", "checksum", "count", "postprocessing", "missing", "unavailable"],
+)
+def test_different_reports_cannot_receive_a_joint_ranking(mismatch: str):
+    first, second = report(1, 5), report(2, 4)
+    context = second["comparison_context"]
+    if mismatch == "region":
+        context["region"] = "daejeon"
+    elif mismatch == "kind":
+        context["evaluation_kind"] = second["evaluation_kind"] = "revalidation"
+    elif mismatch == "checksum":
+        context["datasets"]["2024-03"] = "b" * 64
+    elif mismatch == "count":
+        second["monthly"]["2024-03"][TARGETS[1]]["samples"] = second["overall"][
+            TARGETS[1]
+        ]["samples"] = 2
+    elif mismatch == "postprocessing":
+        context["scoring_version"] = "different"
+    elif mismatch == "missing":
+        del second["comparison_context"]
+    else:
+        second["selection_unavailable_reason"] = "기준 미확인"
+    ranks, reason = comparable_flow_scores({"A": first, "B": second}, "mae")
+    assert not ranks and reason
+
+
+def test_changing_comparison_metric_updates_scores_units_and_rank():
+    first, second = report(1, 5), report(2, 4)
+
+    def page():
+        comparison_panel({"A": first, "B": second}, {"A": "모델 A", "B": "모델 B"})
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [records] = user.find(kind=ui.select, content="비교할 평가 기록").elements
+            with user:
+                records.set_value(["A", "B"])
+            [table] = user.find(marker="flow-scores").elements
+            assert [(entry["key"], entry["rank"]) for entry in table.rows] == [
+                ("A", "1"),
+                ("B", "2"),
+            ]
+            [choice] = user.find(marker="comparison-metric").elements
+            with user:
+                choice.set_value("mse")
+            [table] = user.find(marker="flow-scores").elements
+            assert [(e["key"], e["average"]) for e in table.rows] == [
+                ("B", "4.000"),
+                ("A", "5.000"),
+            ]
+            await user.should_see("월별 MSE · 건²")
+            assert table.rows[0][TARGETS[0]] == "4.000 · 3행"
+
+    asyncio.run(interact())
+
+
+def test_independent_evaluation_filters_months_and_runs_selected_metric(
+    tmp_path, monkeypatch
+):
+    from ai_backend.training.model_catalog import read_model_run
+    from ai_backend.training.run_history import Operator
+    from ai_backend.ui import model_validation
+
+    folder = tmp_path / "run-demo"
+    folder.mkdir()
+    files = {target: f"{target}.txt" for target in TARGETS}
+    for filename in files.values():
+        (folder / filename).write_text("test model", encoding="utf8")
+    (folder / "manifest.json").write_text(
+        json.dumps(
+            {
+                "run_id": folder.name,
+                "profile": "features-base",
+                "algorithm": "lightgbm",
+                "feature_columns": ["station_no"],
+                "models": files,
+                "training_months": ["2024-01"],
+                "validation_months": ["2024-02"],
+                "selection_metric": "rmse",
+            }
+        ),
+        encoding="utf8",
+    )
+    model = read_model_run(folder, "로컬")
+    choices = {"features-base": dict.fromkeys(["2024-02", "2024-03", "2024-05"])}
+    roots = {str(tmp_path): ("로컬", choices)}
+    monkeypatch.setattr(
+        model_validation, "scan_validation_sources", lambda *_: ([model], 0, roots, {})
+    )
+    captured = []
+
+    def evaluate(model, path, start, end, **kwargs):
+        captured.append(
+            (start, end, kwargs["evaluation_kind"], kwargs["selection_metric"])
+        )
+        return {**report(1, 3), "evaluation_id": "eval-test"}
+
+    monkeypatch.setattr(model_validation, "evaluate_saved_model", evaluate)
+
+    def page():
+        model_validation.validation_workspace(
+            tmp_path, tmp_path, lambda: None, Operator("tester", "테스터")
+        )
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="모델 새로고침").click()
+            await user.should_see(model.label)
+            user.find(kind=ui.button, content=model.label).click()
+            [kind] = user.find(marker="evaluation-kind").elements
+            [metric] = user.find(marker="evaluation-metric").elements
+            [first] = user.find(kind=ui.select, content="검증 시작 월").elements
+            [last] = user.find(kind=ui.select, content="검증 종료 월").elements
+            [start] = user.find(kind=ui.button, content="검증 실행").elements
+            assert metric.value == "rmse" and first.value == "2024-02" and start.enabled
+            with user:
+                kind.set_value("independent_test")
+                metric.set_value("mse")
+            assert (
+                first.options == ["2024-03", "2024-05"]
+                and first.value == last.value == "2024-03"
+            )
+            with user:
+                last.set_value("2024-05")
+            assert not start.enabled
+            await user.should_see("학습셋이 없는 월")
+            with user:
+                last.set_value("2024-03")
+            user.find(kind=ui.button, content="검증 실행").click()
+            await user.should_see("독립 테스트 완료")
+            assert captured == [("2024-03", "2024-03", "independent_test", "mse")]
+            [selector] = user.find(marker="comparison-metric").elements
+            assert selector.value == "mse"
+
+    asyncio.run(interact())

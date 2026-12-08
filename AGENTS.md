@@ -60,7 +60,7 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 | CatBoost | 범주형 값을 문자열로 넘기고 결측 범주의 표현을 통일 | `.cbm` |
 | XGBoost | 범주형 타입을 지정하고 `enable_categorical=True` 사용 | `.json` 또는 `.ubj` |
 
-- 모델 재사용을 위해 `manifest.json`에 피처 순서, 범주형 변환 규칙, 학습·검증 월과 모델 파일명을 보관합니다. 알고리즘을 추가할 때는 이름과 설정도 기록합니다. `metrics.json`에는 월별·전체 MAE와 검증 행 수를 저장합니다. 실측 재고 MAE는 시작·종료 정각 재고가 있는 60분 예측에서 계산합니다.
+- 모델 재사용을 위해 `manifest.json`에 피처 순서, 범주형 변환 규칙, 학습·검증 월과 모델 파일명을 보관합니다. 알고리즘을 추가할 때는 이름과 설정도 기록합니다. `metrics.json`에는 월별·전체 타깃별 MAE·MSE·RMSE, 표본 수와 네 타깃의 평균을 저장합니다. 실측 재고 MAE는 시작·종료 정각 재고가 있는 60분 예측에서 계산합니다.
 - 세 알고리즘의 로컬 학습 결과 기본 경로는 `data/models/model_c/run-*/`이고 `--models-dir`로 실행 폴더들의 상위 경로를 바꿀 수 있습니다. 팀 공용 경로는 `bike-ai/models/<알고리즘>/run-*/`를 사용합니다. 로컬에서 완성한 실행 폴더에 모델 4개, `manifest.json`, `metrics.json`이 있는지 확인한 뒤 함께 공유합니다.
 - **성능 검증** 탭은 설정 모델 폴더와 Drive의 알고리즘별 실행 폴더를 조회합니다. [저장 모델 검증 모듈](src/ai_backend/training/evaluate_model_c.py)에서 학습 때 저장한 범주 변환을 복원하고, 같은 피처 조합의 이후 월로 검증합니다. CatBoost·XGBoost 모델의 manifest에 필요한 값은 [README](README.md#학습-관리-화면)를 확인합니다.
 
@@ -76,6 +76,9 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 - Drive에는 알고리즘별 실행 폴더를 사용하고 MLflow의 추적 DB는 각 PC에 둡니다. 공유된 `run.json`과 `artifacts/`는 [`mlflow-export-import`의 형식](https://github.com/mlflow/mlflow-export-import/blob/master/README_export_format.md)을 따릅니다. 기존 실행도 웹에서 열 수 있으며, 실행자 정보가 없는 모델은 ‘미기록’으로 표시합니다. 저장 형식을 바꿀 때는 샘플 실행을 별도 로컬 MLflow에 가져와 모두타 ID, 실행자, 데이터셋, 지표, 모델 4개를 대조합니다. 대상 MLflow가 새로 발급한 실행 ID와 모두타 ID를 구분합니다.
 
 ### 평가와 워크플로우
+
+- 손실함수와 모델 선택 지표를 독립적으로 지정합니다. 모델 C의 네 타깃별 유효 행에서 같은 후처리로 오차를 계산한 뒤 타깃별 점수의 산술평균을 최소화합니다. 선택 지표는 MAE(기본)·MSE·RMSE이며, 타깃 하나라도 표본이 없으면 종합 점수는 `null`입니다.
+- 독립 테스트 월은 실제 학습·모델 선택에 쓰인 모든 월보다 뒤에 두고 새 평가로 기록합니다. 독립 테스트 결과의 MLflow 지표·입력은 `test`로 구분합니다. 공정한 비교에는 월별 평가 데이터 체크섬, 정답·후처리 기준 및 타깃별 표본 수가 필요합니다.
 
 - [60분 재고 기준 모델](src/ai_backend/training/inventory_benchmarks.py)은 현재 재고 유지와 평소 순반납량 반영입니다. 검증 월 시작 전 56일에서 같은 대여소·요일·정각의 1시간 대여·반납량을 평균냅니다. 10분 실적 여섯 칸을 모두 확보한 시간만 사용합니다. 세 방법은 양쪽 정각 실측과 과거 평균이 확보된 공통 표본에서 평가하고 재고 하한은 0대입니다.
 - 기준별 60분 재고 MAE·RMSE·편향과 개선율은 `metrics.json`과 MLflow에 기록합니다. 개선율은 `100 × (기준 MAE − 모델 MAE) / 기준 MAE`이며 기준 MAE가 0이면 산출 불가입니다. 평가 대상 정각·대여소 수, 양쪽 실측 확보 수와 확보율, 비교에 사용한 공통 표본 수를 기록합니다. 시간대별 MAE와 표본 수는 전체 비교 결과와 함께 보관합니다.

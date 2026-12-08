@@ -14,6 +14,7 @@ from ai_backend.features.custom_features import load_custom_features
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.model_c_data import month_end, validation_months
+from ai_backend.training.model_c_metrics import normalize_selection_metric
 from ai_backend.training.run_history import Operator
 from ai_backend.training.training_settings import resolve_training_settings
 
@@ -49,13 +50,19 @@ class WorkflowRequest:
     operator_name: str = ""
     settings: dict | None = None
     algorithm: str = "lightgbm"
+    selection_metric: str = "mae"
 
     def with_resolved_settings(self) -> "WorkflowRequest":
         """Pin defaults, including machine-dependent thread count, when the job is created."""
         settings = resolve_training_settings(
             self.algorithm, self.settings, rounds=self.rounds
         )
-        return replace(self, rounds=settings["rounds"], settings=settings)
+        return replace(
+            self,
+            rounds=settings["rounds"],
+            settings=settings,
+            selection_metric=normalize_selection_metric(self.selection_metric),
+        )
 
     @property
     def profile(self) -> str:

@@ -142,6 +142,7 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
             "tester",
             "워크플로우 테스트",
             settings={"learning_rate": 0.03, "seed": 17},
+            selection_metric="rmse",
         )
         job = create_workflow(root / "jobs", request)
         with prefect_test_harness():
@@ -396,6 +397,10 @@ def test_workflow_checks_resolved_settings_before_reusing_model(
     assert (
         training_pipeline.checked_model(job, persisted, datasets).name == job.model_id
     )
+    with pytest.raises(ValueError, match="요청 설정"):
+        training_pipeline.checked_model(
+            job, replace(persisted, selection_metric="mse"), datasets
+        )
     changed = replace(
         persisted,
         settings={**persisted.settings, "seed": persisted.settings["seed"] + 1},

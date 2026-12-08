@@ -216,10 +216,15 @@ class TrackedRun:
             Metric(f"training/{key}/samples", value, finished, 0)
             for key, value in training_rows.items()
         )
+        split = (
+            "test"
+            if report.get("evaluation_kind") == "independent_test"
+            else "validation"
+        )
         for prefix, step, scores in (
-            ("validation", 0, report["overall"]),
+            (split, 0, report["overall"]),
             *(
-                ("validation/monthly", int(month.replace("-", "")), values)
+                (f"{split}/monthly", int(month.replace("-", "")), values)
                 for month, values in report["monthly"].items()
             ),
         ):
@@ -229,8 +234,23 @@ class TrackedRun:
                 for key, value in row.items()
                 if value is not None
             )
+        if (score := report.get("selection_score")) is not None:
+            points.append(Metric(f"{split}/score", score, finished, 0))
+        if averages := report.get("target_averages"):
+            for prefix, step, row in (
+                (split, 0, averages["overall"]),
+                *(
+                    (f"{split}/monthly", int(month.replace("-", "")), values)
+                    for month, values in averages["monthly"].items()
+                ),
+            ):
+                points.extend(
+                    Metric(f"{prefix}/four_target_mean/{key}", value, finished, step)
+                    for key, value in row.items()
+                    if value is not None
+                )
         if comparison := report.get("inventory_comparison"):
-            prefix = "validation/inventory_60_comparison"
+            prefix = f"{split}/inventory_60_comparison"
             for scope, step, row in (
                 (prefix, 0, comparison["overall"]),
                 *(

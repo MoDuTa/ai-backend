@@ -26,6 +26,7 @@ from ai_backend.training.model_c_data import (
     snapshot_validation_sources,
     stage_month,
     validate_target_basis,
+    validation_months,
 )
 from ai_backend.training.run_history import dataset_reference, dataset_version
 
@@ -94,6 +95,10 @@ def prepare_model_c_data(
     expected_datasets: dict[str, str] | None = None,
 ) -> Iterator[PreparedModelCData]:
     """Join the selected split once; keep all validation features for inventory scoring."""
+    if not validation or validation != validation_months(
+        training, validation[0], validation[-1], set(sources)
+    ):
+        raise ValueError("검증 월은 학습 기간 이후의 연속된 월이어야 합니다.")
     months = (*training, *validation)
     valid_start = date.fromisoformat(f"{validation[0]}-01")
     valid_end = month_end(validation[-1])

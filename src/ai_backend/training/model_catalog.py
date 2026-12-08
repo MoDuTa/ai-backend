@@ -9,12 +9,25 @@ from pathlib import Path
 
 from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.training.evaluation_context import (
+    FLOW_SCORING_VERSION,
+    comparison_context_from_references,
+)
 from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
 from ai_backend.training.model_c_data import TARGETS, read_target_basis
-from ai_backend.training.model_c_metrics import METRICS
+from ai_backend.training.model_c_metrics import (
+    METRICS,
+    SELECTION_METRICS,
+    target_average,
+)
 from ai_backend.training.run_history import Operator
 
 ALGORITHMS = {"lightgbm": "LightGBM", "catboost": "CatBoost", "xgboost": "XGBoost"}
+EVALUATION_LABELS = {
+    "training_validation": "학습 시 검증",
+    "revalidation": "재검증",
+    "independent_test": "독립 테스트",
+}
 MODEL_EXTENSIONS = {
     "lightgbm": {".txt"},
     "catboost": {".cbm"},
@@ -234,24 +247,26 @@ def read_report(path: Path, profile: str) -> dict | None:
         metrics = {}
         for key in METRICS:
             metric = row.get(key, {})
-            value = finite_value(metric.get("mae"))
             samples = metric.get("samples", 0)
-            if value is not None and value < 0:
-                raise ValueError(f"검증 지표 값이 올바르지 않습니다. {key}")
-            if not isinstance(samples, int) or samples < 0:
+            if type(samples) is not int or samples < 0:
                 raise ValueError(f"검증 행 수가 올바르지 않습니다. {key}")
-            metrics[key] = {"mae": value, "samples": samples}
-            if key == "inventory_60":
-                for field in ("rmse", "bias"):
-                    if field in metric:
-                        metrics[key][field] = finite_value(metric[field])
+            values = {"samples": samples}
+            for metric_name in ("mae", "mse", "rmse", "bias"):
+                if metric_name != "mae" and metric_name not in metric:
+                    continue
+                value = finite_value(metric.get(metric_name))
+                if metric_name != "bias" and value is not None and value < 0:
+                    raise ValueError(f"검증 지표 값이 올바르지 않습니다. {key}")
+                values[metric_name] = value
+            metrics[key] = values
         return metrics
 
+    manifest_path = path.with_name("manifest.json")
     try:
         report = read_json(path)
         result = {
             "profile": profile,
-            "target_basis": read_target_basis(path.with_name("manifest.json")),
+            "target_basis": read_target_basis(manifest_path),
             "overall": metric_row(report["overall"]),
             "monthly": {
                 month: metric_row(row)
@@ -264,6 +279,64 @@ def read_report(path: Path, profile: str) -> dict | None:
         return None
     if comparison := read_inventory_comparison(report.get("inventory_comparison")):
         result["inventory_comparison"] = comparison
+    reason = report.get("selection_unavailable_reason")
+    if isinstance(reason, str) and reason:
+        result["selection_unavailable_reason"] = reason
+    if (metric := report.get("selection_metric")) in SELECTION_METRICS:
+
+        def averages(row: dict) -> dict:
+            if result.get("selection_unavailable_reason"):
+                return dict.fromkeys(SELECTION_METRICS)
+            return {key: target_average(row, key) for key in SELECTION_METRICS}
+
+        overall = averages(result["overall"])
+        result.update(
+            selection_metric=metric,
+            selection_score=overall[metric],
+            target_averages={
+                "overall": overall,
+                "monthly": {
+                    month: averages(row) for month, row in result["monthly"].items()
+                },
+            },
+        )
+    if (kind := report.get("evaluation_kind")) in tuple(EVALUATION_LABELS):
+        result["evaluation_kind"] = kind
+    for key in (
+        "evaluation_months",
+        "model_training_months",
+        "model_validation_months",
+    ):
+        if key in report:
+            try:
+                result[key] = list(parse_months(report[key]))
+            except ValueError:
+                pass
+    context = report.get("comparison_context")
+    if isinstance(context, dict):
+        # A copied or partially synced metrics file must match its manifest before ranking.
+        try:
+            manifest = read_json(manifest_path)
+            expected = comparison_context_from_references(
+                region=manifest["region"],
+                profile=manifest["profile"],
+                target_basis=result["target_basis"],
+                evaluation_kind=manifest["evaluation_kind"],
+                references=manifest["datasets"],
+            )
+            months = parse_months(
+                manifest.get("evaluation_months", manifest.get("validation_months", []))
+            )
+            if (
+                manifest["scoring_version"] == FLOW_SCORING_VERSION
+                and expected == context
+                and expected["profile"] == profile
+                and expected["evaluation_kind"] == result.get("evaluation_kind")
+                and set(months) == set(result["monthly"])
+            ):
+                result["comparison_context"] = context
+        except (OSError, AttributeError, KeyError, TypeError, ValueError):
+            pass
     return result
 
 
@@ -382,7 +455,11 @@ def evaluation_reports(
             artifacts = artifacts_directory(folder)
             try:
                 manifest = read_json(artifacts / "manifest.json")
-                months = parse_months(manifest.get("validation_months", []))
+                months = parse_months(
+                    manifest.get(
+                        "evaluation_months", manifest.get("validation_months", [])
+                    )
+                )
                 identity = manifest.get("model_identity")
                 parent = folder.parent.name
                 linked = identity == (None if parent == run.version else parent) and (
@@ -402,6 +479,12 @@ def evaluation_reports(
             report = read_report(artifacts / "metrics.json", run.profile)
             if report:
                 operator = Operator.from_manifest(manifest)
-                label = f"{run.label} · 재검증 {months[0]}~{months[-1]} · {operator.label} · {folder.name}"
+                kind = manifest.get("evaluation_kind")
+                phase = (
+                    EVALUATION_LABELS[kind]
+                    if kind in tuple(EVALUATION_LABELS)
+                    else "재검증"
+                )
+                label = f"{run.label} · {phase} {months[0]}~{months[-1]} · {operator.label} · {folder.name}"
                 reports[key] = (label, report)
     return reports

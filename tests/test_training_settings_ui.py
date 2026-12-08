@@ -112,6 +112,11 @@ def test_dashboard_trains_and_shares_the_selected_settings(
         async with user_simulation(dashboard_page) as user:
             await select_months(user)
             user.find(marker=f"algorithm-{algorithm}").click()
+            [selection_metric] = user.find(
+                kind=ui.select, content="모델 선택 지표"
+            ).elements
+            with user:
+                selection_metric.set_value("mse")
             if overrides:
                 user.find(marker="mode-custom").click()
                 for name, value in overrides.items():
@@ -138,6 +143,14 @@ def test_dashboard_trains_and_shares_the_selected_settings(
     shared_folder = tmp_path / "drive" / "models" / algorithm / local_folder.name
     for folder in (local_folder, shared_folder):
         bundle = read_model_run(folder, "대시보드 테스트")
+        assert bundle.manifest["selection_metric"] == "mse"
+        metrics = json.loads(
+            (bundle.artifact_dir / "metrics.json").read_text(encoding="utf-8")
+        )
+        assert (
+            metrics["selection_score"] == metrics["target_averages"]["overall"]["mse"]
+        )
+        assert set(metrics["comparison_context"]["datasets"]) == {"2024-02"}
         assert bundle.algorithm == algorithm
         assert bundle.training_months == ("2024-01",)
         assert bundle.validation_months == ("2024-02",)
@@ -146,7 +159,13 @@ def test_dashboard_trains_and_shares_the_selected_settings(
     export = read_run_export(shared_folder)
     local_run = tracking_client(tmp_path / "tracking").get_run(export["info"]["run_id"])
     assert local_run.info.status == "FINISHED"
+    assert local_run.data.metrics["validation/score"] == metrics["selection_score"]
+    assert (
+        local_run.data.metrics["validation/four_target_mean/mse"]
+        == metrics["selection_score"]
+    )
     for params in (local_run.data.params, export["params"]):
+        assert params["selection_metric"] == "mse"
         assert params["algorithm"] == algorithm
         assert {key: params[key] for key in expected} == {
             key: str(value) for key, value in expected.items()

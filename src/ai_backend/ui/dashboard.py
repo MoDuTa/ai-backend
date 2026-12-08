@@ -22,6 +22,7 @@ from ai_backend.features.dataset_catalog import (
 )
 from ai_backend.features.regions import REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
+from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator, local_tracking_dir
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
@@ -258,6 +259,7 @@ def dashboard(
     def update_summary() -> None:
         name = ALGORITHM_LABELS[settings.algorithm]
         algorithm_display.set_text(f"{name} · {MODE_LABELS[settings.mode]}")
+        metric_display.set_text(selection_metric.value.upper())
         for label in target_algorithms:
             label.set_text(name)
         region_display.set_text(
@@ -320,6 +322,7 @@ def dashboard(
                 selection,
                 algorithm=settings.algorithm,
                 settings=effective,
+                selection_metric=selection_metric.value,
                 progress=queue.put,
                 operator=operator,
                 tracking_dir=tracking_dir,
@@ -388,6 +391,7 @@ def dashboard(
                         return ui.label(value).classes("font-medium")
 
                 algorithm_display = summary_row("알고리즘 · 모드")
+                metric_display = summary_row("검증 지표")
                 region_display = summary_row("지역")
                 profile_display = summary_row("피처 그룹")
                 training_display = summary_row("학습 월")
@@ -419,6 +423,22 @@ def dashboard(
                 # Build display elements before the monthly picker reports its initial selection.
                 picker = ui.element("div").classes("w-full")
                 training_settings_form(settings, update_summary)
+                with ui.element("section").classes("dashboard-card"):
+                    with ui.element("div").classes("panel-heading"):
+                        ui.html("<h2>검증 기준</h2>")
+                    selection_metric = (
+                        ui.select(
+                            {key: key.upper() for key in SELECTION_METRICS},
+                            value="mae",
+                            label="모델 선택 지표",
+                            on_change=update_summary,
+                        )
+                        .props("outlined dense options-dense")
+                        .classes("w-full")
+                    )
+                    ui.label(
+                        "네 대여·반납 타깃의 점수를 각각 계산한 뒤 같은 비중으로 평균냅니다. 낮을수록 좋습니다."
+                    ).classes("subtle")
                 target_algorithms = []
                 with ui.element("section").classes("dashboard-card"):
                     with ui.element("div").classes("panel-heading"):

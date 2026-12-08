@@ -1,0 +1,180 @@
+import math
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from ai_backend.training.inventory_benchmarks import InventoryScores
+from ai_backend.training.model_c_data import TARGETS
+from ai_backend.training.model_c_metrics import (
+    SELECTION_METRICS,
+    ScoringFeatures,
+    evaluate_months,
+    normalize_selection_metric,
+    rank_reports,
+    score_inventory,
+    target_average,
+)
+
+
+def write_month(folder: Path, month: str, target_columns: list[list]) -> Path:
+    rows = len(target_columns[0])
+    start = datetime.fromisoformat(f"{month}-01T08:00")
+    table = {
+        "station_no": ["1"] * rows,
+        "prediction_at_kst": [start + timedelta(minutes=i * 10) for i in range(rows)],
+        "feature": list(range(rows)),
+    }
+    table.update(
+        {
+            f"target_{target}": pa.array(values, type=pa.int32())
+            for target, values in zip(TARGETS, target_columns, strict=True)
+        }
+    )
+    path = folder / f"{month}.parquet"
+    pq.write_table(pa.table(table), path)
+    return path
+
+
+def test_month_and_target_metrics_share_rows_and_pool_errors_before_taking_roots(
+    tmp_path,
+):
+    # A different valid sample count per target makes pooled or monthly-mean shortcuts visible.
+    monthly_files = {
+        "2024-01": write_month(tmp_path, "2024-01", [[0], [2], [None], [4]]),
+        "2024-02": write_month(
+            tmp_path,
+            "2024-02",
+            [[2, 4, 6], [None, 2, None], [3, None, None], [0, 0, 0]],
+        ),
+    }
+    # All flows predict zero after the normal inventory pipeline's nonnegative clipping.
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {key: np.full(batch.num_rows, -2.0) for key in TARGETS},
+    )
+    with duckdb.connect() as db:
+        report = evaluate_months(
+            db,
+            monthly_files,
+            monthly_files,
+            tuple(monthly_files),
+            scoring,
+            inventory_dir=None,
+            selection_metric="RMSE",
+        )
+    overall = report["overall"]
+    assert [overall[key]["samples"] for key in TARGETS] == [4, 2, 1, 4]
+    assert [overall[key]["mae"] for key in TARGETS] == pytest.approx([3, 2, 3, 1])
+    assert [overall[key]["mse"] for key in TARGETS] == pytest.approx([14, 4, 9, 4])
+    assert [overall[key]["rmse"] for key in TARGETS] == pytest.approx(
+        [math.sqrt(14), 2, 3, 2]
+    )
+    assert report["monthly"]["2024-01"][TARGETS[2]] == {
+        "samples": 0,
+        "mae": None,
+        "mse": None,
+        "rmse": None,
+    }
+    assert report["monthly"]["2024-02"][TARGETS[0]]["rmse"] == pytest.approx(
+        math.sqrt(56 / 3)
+    )
+    averages = report["target_averages"]
+    assert averages["overall"] == pytest.approx(
+        {"mae": 2.25, "mse": 7.75, "rmse": (math.sqrt(14) + 7) / 4}
+    )
+    assert averages["monthly"]["2024-01"] == dict.fromkeys(SELECTION_METRICS)
+    assert averages["monthly"]["2024-02"]["mae"] == pytest.approx((4 + 2 + 3 + 0) / 4)
+    assert report["selection_metric"] == "rmse"
+    assert report["selection_score"] == averages["overall"]["rmse"]
+
+
+def test_same_cohort_ranks_on_selected_metric_and_omits_incomplete_targets():
+    typical = {key: {"samples": 10, "mae": 2, "mse": 4, "rmse": 2} for key in TARGETS}
+    outliers = {key: {"samples": 10, "mae": 1, "mse": 9, "rmse": 3} for key in TARGETS}
+    no_rows = {
+        **typical,
+        TARGETS[1]: {"samples": 0, "mae": None, "mse": None, "rmse": None},
+    }
+    reports = {
+        7: {"overall": outliers},
+        3: {"overall": outliers},
+        1: {"overall": typical},
+        5: {"overall": no_rows},
+        8: {"overall": {}},
+        6: {"overall": outliers, "selection_unavailable_reason": "정답 기준 혼합"},
+    }
+    assert rank_reports(reports) == [(3, 1.0), (7, 1.0), (1, 2.0)]
+    assert rank_reports(reports, "MSE") == [(1, 4.0), (3, 9.0), (7, 9.0)]
+    assert rank_reports(reports, "rmse") == [(1, 2.0), (3, 3.0), (7, 3.0)]
+    assert rank_reports({"b": reports[3], "a": reports[7]}) == [("a", 1.0), ("b", 1.0)]
+    legacy = {key: {"samples": 10, "mae": 1.75} for key in TARGETS}
+    assert target_average(legacy) == 1.75
+    assert target_average(legacy, "mse") is None
+    with pytest.raises(ValueError, match="검증 지표"):
+        normalize_selection_metric("R2")
+    with pytest.raises(ValueError, match="검증 지표"):
+        rank_reports({}, "bogus")
+
+
+def test_stock_ending_at_the_next_split_is_not_used_or_read(tmp_path):
+    stock = tmp_path / "stock"
+    stock.mkdir()
+    features = tmp_path / "features.parquet"
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {key: np.zeros(batch.num_rows) for key in TARGETS},
+    )
+    with duckdb.connect() as db:
+        db.sql("""
+            SELECT '1' AS station_no, 0 AS feature, hour AS prediction_at_kst
+            FROM range(TIMESTAMP '2024-01-31 22:00', TIMESTAMP '2024-02-01 00:00',
+                       INTERVAL '1 hour') AS times(hour)
+        """).write_parquet(str(features))
+        db.sql("""
+            SELECT '1' AS station_no, observed_at_kst, stock_count FROM
+            (VALUES (TIMESTAMP '2024-01-31 22:00', 3), (TIMESTAMP '2024-01-31 23:00', 5))
+            AS data(observed_at_kst, stock_count)
+        """).write_parquet(str(stock / "2024-01.parquet"))
+        february = stock / "2024-02.parquet"
+        # A held-out month may be unsynced or unreadable and still must not affect tuning.
+        february.write_bytes(b"unavailable test input")
+        validation = InventoryScores()
+        score_inventory(
+            db,
+            stock,
+            features,
+            "2024-01",
+            date(2024, 2, 1),
+            scoring,
+            validation,
+            use_history=False,
+        )
+        assert validation.model.samples == validation.candidates == 1
+        assert validation.model.report()["mae"] == 2
+
+        db.sql("""
+            SELECT '1' AS station_no, TIMESTAMP '2024-02-01 00:00' AS observed_at_kst,
+                   9 AS stock_count
+        """).write_parquet(str(february))
+        through_february = InventoryScores()
+        score_inventory(
+            db,
+            stock,
+            features,
+            "2024-01",
+            date(2024, 3, 1),
+            scoring,
+            through_february,
+            use_history=False,
+        )
+        assert through_february.model.samples == through_february.candidates == 2
+        assert through_february.model.report()["mae"] == 3

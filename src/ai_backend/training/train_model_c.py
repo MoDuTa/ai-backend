@@ -20,12 +20,17 @@ import xgboost as xgb
 from mlflow.entities import Param
 
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.features.regions import SEOUL
 from ai_backend.training.catboost_adapter import (
     CATBOOST_CATEGORY_ENCODING,
     CATBOOST_MISSING_TOKEN,
     catboost_scoring,
     fit_catboost_regressor,
     save_catboost_model,
+)
+from ai_backend.training.evaluation_context import (
+    FLOW_SCORING_VERSION,
+    comparison_context,
 )
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
 from ai_backend.training.model_c_data import (
@@ -34,9 +39,11 @@ from ai_backend.training.model_c_data import (
     validation_months,
 )
 from ai_backend.training.model_c_metrics import (
+    SELECTION_METRICS,
     evaluate_months,
     feature_batch,
     lightgbm_scoring,
+    normalize_selection_metric,
 )
 from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
@@ -168,6 +175,7 @@ def score_model_c(
     *,
     threads: int,
     algorithm: str = "lightgbm",
+    selection_metric: str = "mae",
     inventory_dir: Path | None = None,
     rental_dir: Path | None = None,
     drive_root: Path | None = None,
@@ -201,6 +209,7 @@ def score_model_c(
         progress,
         rental_dir=rental_dir,
         drive_root=drive_root,
+        selection_metric=selection_metric,
     )
 
 
@@ -212,6 +221,7 @@ def train_model_c(
     inventory_dir: Path | None = None,
     rental_dir: Path | None = None,
     algorithm: str = "lightgbm",
+    selection_metric: str = "mae",
     rounds: int | None = None,
     settings: Mapping | None = None,
     progress: Callable[[Progress], None] | None = None,
@@ -224,6 +234,7 @@ def train_model_c(
 ) -> Path:
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
     report = progress if progress is not None else lambda event: None
+    selection_metric = normalize_selection_metric(selection_metric)
     training = tuple(sorted(set(selection.training)))
     created_at = datetime.now(timezone(timedelta(hours=9)))
     if run_id is None:
@@ -245,6 +256,8 @@ def train_model_c(
         "algorithm": algorithm,
         "profile": selection.profile,
         "training_months": ",".join(training),
+        "selection_metric": selection_metric,
+        "evaluation_kind": "training_validation",
         f"{algorithm}_version": library_version,
     }
     warning = None
@@ -321,16 +334,17 @@ def train_model_c(
             if tracking is not None:
                 with record_history():
                     tracking.client.log_inputs(tracking.id, datasets=data.inputs)
-            for period, totals in (
-                ("학습", data.training_rows),
-                ("검증", data.validation_rows),
-            ):
-                if empty := [
-                    MODEL_LABELS[key] for key, rows in totals.items() if not rows
-                ]:
-                    raise ValueError(
-                        f"{period}에 사용할 유효 정답이 없습니다. {', '.join(empty)}"
-                    )
+            missing = [
+                MODEL_LABELS[key]
+                for key, rows in data.training_rows.items()
+                if not rows
+            ]
+            if missing:
+                raise ValueError(
+                    f"학습에 사용할 유효 정답이 없습니다. {', '.join(missing)}"
+                )
+            if not any(data.validation_rows.values()):
+                raise ValueError("검증에 사용할 유효 정답이 없습니다.")
 
             if tracking is not None:
                 tracking.stage = "fit"
@@ -347,6 +361,7 @@ def train_model_c(
                 inventory_dir=inventory_dir,
                 rental_dir=rental_dir,
                 drive_root=share_drive,
+                selection_metric=selection_metric,
                 progress=lambda month: report(
                     Progress("score", f"{month} 검증 지표와 기준 모델 계산 중", 4, 1)
                 ),
@@ -396,6 +411,10 @@ def train_model_c(
             "profile": selection.profile,
             "training_months": training,
             "validation_months": validation,
+            "selection_metric": selection_metric,
+            "region": SEOUL,
+            "evaluation_kind": "training_validation",
+            "scoring_version": FLOW_SCORING_VERSION,
             "target_basis": data.target_basis,
             "rounds": training_settings["rounds"],
             "training_settings": training_settings,
@@ -411,6 +430,14 @@ def train_model_c(
             "run_id": run_id,
             "profile": selection.profile,
             **metrics,
+            "evaluation_kind": "training_validation",
+            "comparison_context": comparison_context(
+                region=SEOUL,
+                profile=selection.profile,
+                target_basis=data.target_basis,
+                evaluation_kind="training_validation",
+                inputs=data.inputs,
+            ),
         }
         for name, content in (("manifest", manifest), ("metrics", metrics)):
             (saved / f"{name}.json").write_text(
@@ -472,6 +499,12 @@ def main() -> None:
     parser.add_argument(
         "--drive-root", type=Path, help="완료 실행을 게시할 공유 Drive bike-ai 폴더"
     )
+    parser.add_argument(
+        "--selection-metric",
+        choices=SELECTION_METRICS,
+        default="mae",
+        help="네 타깃의 평균 검증 지표",
+    )
     parser.add_argument("--algorithm", choices=TRAINING_ALGORITHMS, default="lightgbm")
     parser.add_argument(
         "--settings", type=Path, help="선택한 알고리즘의 학습 설정 JSON 파일"
@@ -498,6 +531,7 @@ def main() -> None:
             rental_dir=args.rental_dir,
             rounds=args.rounds,
             algorithm=args.algorithm,
+            selection_metric=args.selection_metric,
             settings=load_training_settings(args.settings) if args.settings else None,
             progress=lambda event: print(event.message, flush=True),
             share_drive=drive_root,
