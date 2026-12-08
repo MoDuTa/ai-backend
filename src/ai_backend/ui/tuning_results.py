@@ -379,7 +379,7 @@ class TuningResults:
     def _show_trial(self) -> None:
         trial = self.recommendations.get(self.picker.value)
         self.apply.set_enabled(bool(trial) and not self.active)
-        self.copy.set_enabled(bool(trial))
+        self.copy.set_enabled(bool(trial and self.report.get("validation_months")))
         if trial is None:
             self.config.set_text("")
             self.metrics.rows = []
@@ -419,8 +419,20 @@ class TuningResults:
             self.on_apply(self.report, trial)
 
     def _copy(self) -> None:
-        if self.picker.value in self.recommendations:
-            ui.clipboard.write(self.config.text)
+        trial = self.recommendations.get(self.picker.value)
+        months = self.report.get("validation_months")
+        if trial is not None and months:
+            ui.clipboard.write(
+                json.dumps(
+                    {
+                        "training_settings": trial["training_settings"],
+                        "tuning_validation_months": months,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                    allow_nan=False,
+                )
+            )
 
     def error(self, message: str) -> None:
         self.panel.set_visibility(True)

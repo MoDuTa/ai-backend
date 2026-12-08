@@ -2,12 +2,18 @@
 
 import asyncio
 import json
+import sys
 from unittest.mock import Mock
 
+import pytest
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
+from test_model_c_training import make_training_fixture
 
+from ai_backend.training.evaluate_model_c import evaluation_months
+from ai_backend.training.model_catalog import read_model_run
 from ai_backend.training.train_model_c import MODEL_LABELS
+from ai_backend.training.train_model_c import main as train_cli
 from ai_backend.training.training_settings import resolve_training_settings
 from ai_backend.ui.tuning_results import TuningResults
 
@@ -44,6 +50,7 @@ def test_selected_recommendation_drives_chart_details_clipboard_and_reuse(monkey
     trials = [scored_trial(number) for number in range(6)]
     report = {
         "study_id": "study-1",
+        "validation_months": ["2024-03", "2024-04"],
         "algorithm": "catboost",
         "selection_metric": "rmse",
         "n_trials": 8,
@@ -109,9 +116,10 @@ def test_selected_recommendation_drives_chart_details_clipboard_and_reuse(monkey
                 "8",
             ]
             user.find(marker="copy-trial").click()
-            assert (
-                json.loads(copied.call_args.args[0]) == trials[2]["training_settings"]
-            )
+            assert json.loads(copied.call_args.args[0]) == {
+                "training_settings": trials[2]["training_settings"],
+                "tuning_validation_months": ["2024-03", "2024-04"],
+            }
             # A final refresh must keep a deliberate selection when the rank still exists.
             final = {
                 **report,
@@ -143,6 +151,81 @@ def test_selected_recommendation_drives_chart_details_clipboard_and_reuse(monkey
             )
 
     asyncio.run(interact())
+
+
+def test_cli_refit_from_clipboard_reserves_tuning_validation_month(
+    tmp_path, monkeypatch
+):
+    trial = scored_trial(0)
+    copied = Mock()
+    monkeypatch.setattr(ui.clipboard, "write", copied)
+
+    def page():
+        panel = TuningResults(lambda *_: None)
+        panel.update(
+            {
+                "study_id": "march-selection",
+                "status": "COMPLETE",
+                "algorithm": "catboost",
+                "n_trials": 1,
+                "remaining_trials": 0,
+                "selection_metric": "rmse",
+                "validation_months": ["2024-03"],
+                "trial_counts": {"COMPLETE": 1},
+                "trials": [trial],
+                "ranking": [{"trial": 0, "score": trial["score"]}],
+            }
+        )
+
+    async def copy_settings():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(marker="copy-trial").click()
+
+    asyncio.run(copy_settings())
+    config = tmp_path / "copied.json"
+    config.write_text(copied.call_args.args[0], encoding="utf-8-sig")
+    datasets, _ = make_training_fixture(tmp_path)
+    models = tmp_path / "models"
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    monkeypatch.delenv("MODUTA_DRIVE_ROOT", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_model_c",
+            "--settings",
+            str(config),
+            "--algorithm",
+            "catboost",
+            "--dataset-dir",
+            str(datasets),
+            "--models-dir",
+            str(models),
+            "--profile",
+            "features-base",
+            "--train-months",
+            "2024-01",
+            "--validation-start",
+            "2024-02",
+            "--validation-end",
+            "2024-02",
+        ],
+    )
+    train_cli()
+    [folder] = models.glob("run-*")
+    run = read_model_run(folder, "CLI")
+    assert run.manifest["training_settings"] == trial["training_settings"]
+    assert run.validation_months == ("2024-02",)
+    assert run.tuning_validation_months == ("2024-03",)
+    assert "tuning_origin" not in run.manifest
+    available = {"2024-03", "2024-04"}
+    with pytest.raises(ValueError, match="2024-03"):
+        evaluation_months(run, "2024-03", "2024-03", available, "independent_test")
+    assert evaluation_months(
+        run, "2024-04", "2024-04", available, "independent_test"
+    ) == ("2024-04",)
 
 
 def test_all_failed_study_shows_reason_without_a_recommendation():

@@ -35,6 +35,7 @@ from ai_backend.training.evaluation_context import (
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
 from ai_backend.training.model_c_data import (
     TARGETS,
+    parse_months,
     read_target_basis,
     validation_months,
 )
@@ -539,6 +540,24 @@ def load_reports(models_dir: Path) -> dict[str, dict]:
     return reports
 
 
+def load_refit_settings(path: Path) -> tuple[dict, tuple[str, ...]]:
+    """Read plain algorithm settings or a recommendation copied from the dashboard."""
+    payload = load_training_settings(path)
+    if "training_settings" not in payload and "tuning_validation_months" not in payload:
+        return payload, ()
+    if set(payload) != {
+        "training_settings",
+        "tuning_validation_months",
+    } or not isinstance(payload.get("training_settings"), dict):
+        raise ValueError(
+            "추천 설정 JSON에는 training_settings 객체와 tuning_validation_months 배열이 필요합니다."
+        )
+    months = parse_months(payload["tuning_validation_months"])
+    if not months:
+        raise ValueError("추천 설정의 튜닝 검증 월이 비어 있습니다.")
+    return payload["training_settings"], months
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset-dir", type=Path, default=Path("data/training_sets"))
@@ -562,7 +581,9 @@ def main() -> None:
     )
     parser.add_argument("--algorithm", choices=TRAINING_ALGORITHMS, default="lightgbm")
     parser.add_argument(
-        "--settings", type=Path, help="선택한 알고리즘의 학습 설정 JSON 파일"
+        "--settings",
+        type=Path,
+        help="알고리즘 설정 JSON 또는 대시보드에서 복사한 추천 설정 JSON",
     )
     parser.add_argument(
         "--rounds", type=int, help=f"부스팅 반복 횟수 (기본 {DEFAULT_ROUNDS})"
@@ -578,6 +599,9 @@ def main() -> None:
     if drive_root is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
         drive_root = Path(configured_drive)
     try:
+        settings, study_months = (
+            load_refit_settings(args.settings) if args.settings else (None, ())
+        )
         output = train_model_c(
             args.dataset_dir,
             args.models_dir,
@@ -587,7 +611,8 @@ def main() -> None:
             rounds=args.rounds,
             algorithm=args.algorithm,
             selection_metric=args.selection_metric,
-            settings=load_training_settings(args.settings) if args.settings else None,
+            settings=settings,
+            tuning_validation_months=study_months,
             progress=lambda event: print(event.message, flush=True),
             share_drive=drive_root,
         )
