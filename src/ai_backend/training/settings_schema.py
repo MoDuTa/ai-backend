@@ -22,6 +22,7 @@ class NumericSetting:
     search_range: tuple[int | float, int | float] | None = None
     objective: str | None = None
     advanced: bool = False
+    applies_when: tuple[str, tuple[str, ...]] | None = None
 
     def validate(self, name: str, value: object) -> int | float:
         if isinstance(self.default, int):
@@ -119,6 +120,14 @@ class SettingsSchema:
         for name, choices in self.choices.items():
             effective[name] = overrides.get(name, choices[0])
         for name, rule in self.numeric.items():
+            if rule.applies_when is not None:
+                selector, allowed = rule.applies_when
+                if effective[selector] not in allowed:
+                    if name in overrides:
+                        raise ValueError(
+                            f"{name}은 {selector}이(가) {', '.join(allowed)}일 때 사용할 수 있습니다."
+                        )
+                    continue
             if rule.objective is None or rule.objective == objective:
                 effective[name] = overrides.get(name, rule.default)
             elif name in overrides:

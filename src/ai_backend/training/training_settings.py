@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 
+from ai_backend.training.catboost_settings import resolve_catboost_settings
 from ai_backend.training.lightgbm_settings import resolve_lightgbm_settings
 from ai_backend.training.settings_schema import load_training_settings
 from ai_backend.training.xgboost_settings import resolve_xgboost_settings
@@ -11,6 +12,7 @@ __all__ = ["TRAINING_ALGORITHMS", "load_training_settings", "resolve_training_se
 _RESOLVERS = {
     "lightgbm": resolve_lightgbm_settings,
     "xgboost": resolve_xgboost_settings,
+    "catboost": resolve_catboost_settings,
 }
 TRAINING_ALGORITHMS = tuple(_RESOLVERS)
 

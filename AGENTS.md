@@ -47,7 +47,7 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 
 ## 모델 C 학습과 알고리즘 추가
 
-웹 **전체 실행**의 기본 알고리즘은 LightGBM입니다. 학습 CLI와 Prefect CLI에서는 `--algorithm xgboost`로 XGBoost 모델 4개를 학습할 수 있습니다. CatBoost는 저장된 모델 재검증을 지원합니다.
+웹 **전체 실행**의 기본 알고리즘은 LightGBM입니다. 학습 CLI와 Prefect CLI에서는 `--algorithm`으로 LightGBM·XGBoost·CatBoost 중 하나를 선택해 모델 4개를 학습합니다.
 
 1. 같은 피처 조합에서 학습 월과 그 이후의 검증 월을 선택합니다. [`model_c_data.py`](src/ai_backend/training/model_c_data.py)의 피처·정답 결합과 월 경계 검사를 사용합니다. 알고리즘을 비교할 때 피처 조합과 학습·검증 기간을 맞춥니다.
 2. 선택한 알고리즘으로 `0~30분 대여`, `0~30분 반납`, `30~60분 대여`, `30~60분 반납` 회귀 모델을 따로 학습합니다. 각 모델은 자기 정답이 관측된 행을 사용합니다.
@@ -61,7 +61,7 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 | XGBoost | 범주형 타입을 지정하고 `enable_categorical=True` 사용 | `.json` 또는 `.ubj` |
 
 - 모델 재사용을 위해 `manifest.json`에 피처 순서, 범주형 변환 규칙, 학습·검증 월과 모델 파일명을 보관합니다. 알고리즘을 추가할 때는 이름과 설정도 기록합니다. `metrics.json`에는 월별·전체 MAE와 검증 행 수를 저장합니다. 실측 재고 MAE는 시작·종료 정각 재고가 있는 60분 예측에서 계산합니다.
-- LightGBM·XGBoost의 로컬 학습 결과 기본 경로는 `data/models/model_c/run-*/`이고 `--models-dir`로 실행 폴더들의 상위 경로를 바꿀 수 있습니다. 팀 공용 경로는 `bike-ai/models/<알고리즘>/run-*/`를 사용합니다. 로컬에서 완성한 실행 폴더에 모델 4개, `manifest.json`, `metrics.json`이 있는지 확인한 뒤 함께 공유합니다.
+- 세 알고리즘의 로컬 학습 결과 기본 경로는 `data/models/model_c/run-*/`이고 `--models-dir`로 실행 폴더들의 상위 경로를 바꿀 수 있습니다. 팀 공용 경로는 `bike-ai/models/<알고리즘>/run-*/`를 사용합니다. 로컬에서 완성한 실행 폴더에 모델 4개, `manifest.json`, `metrics.json`이 있는지 확인한 뒤 함께 공유합니다.
 - **성능 검증** 탭은 설정 모델 폴더와 Drive의 알고리즘별 실행 폴더를 조회합니다. [저장 모델 검증 모듈](src/ai_backend/training/evaluate_model_c.py)에서 학습 때 저장한 범주 변환을 복원하고, 같은 피처 조합의 이후 월로 검증합니다. CatBoost·XGBoost 모델의 manifest에 필요한 값은 [README](README.md#학습-관리-화면)를 확인합니다.
 
 ## 학습 관리 기능을 확장할 때

@@ -33,7 +33,7 @@ from ai_backend.flows.workflow_state import (
     create_workflow,
 )
 from ai_backend.preprocessing.migrate_regions import MANIFEST, migrate
-from ai_backend.training.evaluate_model_c import restore_xgboost
+from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import Operator, publish_run
 from ai_backend.ui import workflow_workspace as workflow_ui
@@ -258,9 +258,20 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
             )
 
 
-def test_xgboost_workflow_reuses_valid_bundle_and_publishes_to_drive(
+@pytest.mark.parametrize(
+    ("algorithm", "thread_key", "restore"),
+    [
+        ("xgboost", "nthread", restore_xgboost),
+        ("catboost", "thread_count", restore_catboost),
+    ],
+    ids=["xgboost", "catboost"],
+)
+def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    algorithm: str,
+    thread_key: str,
+    restore,
 ) -> None:
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     drive = tmp_path / "drive"
@@ -278,8 +289,8 @@ def test_xgboost_workflow_reuses_valid_bundle_and_publishes_to_drive(
             features=(),
             prepare_missing=True,
             rounds=2,
-            algorithm="xgboost",
-            settings={"nthread": 1},
+            algorithm=algorithm,
+            settings={thread_key: 1},
         ),
     )
     request = WorkflowRequest(**job.read()["request"])
@@ -297,14 +308,17 @@ def test_xgboost_workflow_reuses_valid_bundle_and_publishes_to_drive(
     local = read_model_run(Path(request.models) / job.model_id, "로컬")
     manifest_file = local.files["rental_0_30"].with_name("manifest.json")
     original = manifest_file.read_bytes()
-    manifest_file.write_text(
-        json.dumps({**local.manifest, "categorical": []}),
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="범주"):
-        training_pipeline.validate_and_publish.fn(job, request, datasets)
-    published_dir = drive / "models" / "xgboost" / job.model_id
-    assert not published_dir.exists()
+    published_dir = drive / "models" / algorithm / job.model_id
+    for changed in (
+        {"categorical": []},
+        {"feature_columns": list(reversed(local.columns))},
+    ):
+        manifest_file.write_text(
+            json.dumps({**local.manifest, **changed}), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="범주|피처"):
+            training_pipeline.validate_and_publish.fn(job, request, datasets)
+        assert not published_dir.exists()
     manifest_file.write_bytes(original)
     training_pipeline.train_workflow_model.fn(job, request, datasets)
     assert job.read()["steps"]["train"]["status"] == "reused"
@@ -313,18 +327,24 @@ def test_xgboost_workflow_reuses_valid_bundle_and_publishes_to_drive(
         == published_dir
     )
     shared = read_model_run(published_dir, "공유 Drive")
-    assert shared.algorithm == "xgboost"
+    assert shared.algorithm == algorithm
     assert shared.manifest["training_settings"] == request.settings
     feature_file = (
         Path(request.datasets) / request.profile / request.start / "features.parquet"
     )
-    batch = next(
-        pq.ParquetFile(feature_file).iter_batches(
-            batch_size=16, columns=list(shared.columns)
+    local_scoring, shared_scoring = restore(local, 1), restore(shared, 1)
+    assert local_scoring.fields == shared_scoring.fields
+    with duckdb.connect() as db:
+        batch = (
+            db.sql(
+                f"SELECT {shared_scoring.fields} FROM read_parquet(?) x LIMIT 16",
+                params=[str(feature_file)],
+            )
+            .to_arrow_reader()
+            .read_next_batch()
         )
-    )
-    before = restore_xgboost(local, 1).predict(batch)
-    after = restore_xgboost(shared, 1).predict(batch)
+    before = local_scoring.predict(batch)
+    after = shared_scoring.predict(batch)
     assert before.keys() == after.keys() == shared.files.keys()
     for target in shared.files:
         np.testing.assert_array_equal(before[target], after[target])

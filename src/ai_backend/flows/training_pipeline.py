@@ -51,7 +51,7 @@ from ai_backend.preprocessing.rental_10min import (
     write_months,
 )
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
-from ai_backend.training.evaluate_model_c import restore_xgboost
+from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import (
@@ -393,6 +393,8 @@ def validate_and_publish(
             raise ValueError("MLflow와 저장 모델의 학습 설정이 일치하지 않습니다.")
         if run.algorithm == "xgboost":
             restore_xgboost(run, settings["nthread"])
+        elif run.algorithm == "catboost":
+            restore_catboost(run, settings["thread_count"])
         else:
             for path in run.files.values():
                 model = load_lightgbm_model(path)

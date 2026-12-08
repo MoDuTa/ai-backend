@@ -16,7 +16,7 @@ from ai_backend.training.xgboost_settings import resolve_xgboost_settings
 
 
 def test_dispatch_uses_only_selected_algorithm_and_preserves_lightgbm():
-    assert TRAINING_ALGORITHMS == ("lightgbm", "xgboost")
+    assert TRAINING_ALGORITHMS == ("lightgbm", "xgboost", "catboost")
     assert resolve_training_settings("lightgbm") == resolve_lightgbm_settings()
     defaults = resolve_training_settings("xgboost")
     assert defaults["tree_method"] == "hist" and defaults["device"] == "cpu"
@@ -24,7 +24,7 @@ def test_dispatch_uses_only_selected_algorithm_and_preserves_lightgbm():
     assert defaults["seed"] == 42 and defaults["nthread"] == min(4, os.cpu_count() or 1)
     assert "num_threads" not in defaults and "huber_slope" not in defaults
     with pytest.raises(ValueError, match="알고리즘"):
-        resolve_training_settings("catboost")
+        resolve_training_settings("unknown")
     with pytest.raises(ValueError, match="num_leaves"):
         resolve_training_settings("xgboost", {"num_leaves": 16})
 

@@ -11,13 +11,11 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import duckdb
-import numpy as np
-import pandas as pd
-import pyarrow as pa
 from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.training.catboost_adapter import catboost_scoring
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_data import (
     encoded_sql,
@@ -46,7 +44,7 @@ from ai_backend.training.run_history import (
     redact_user_home,
     tracked_run,
 )
-from ai_backend.training.xgboost_adapter import raw_fields, xgboost_scoring
+from ai_backend.training.xgboost_adapter import xgboost_scoring
 
 
 def saved_categories(run: ModelRun) -> tuple[str, ...]:
@@ -86,52 +84,23 @@ def restore_lightgbm(
     return lightgbm_scoring(fields, joins, len(run.columns), models, threads)
 
 
-def model_frame(batch: pa.RecordBatch, columns: tuple[str, ...]) -> pd.DataFrame:
-    return batch.select(list(columns)).to_pandas()
-
-
 def restore_catboost(run: ModelRun, threads: int) -> ScoringFeatures:
     from catboost import CatBoostError, CatBoostRegressor
 
-    categorical = saved_categories(run)
-    token = run.manifest.get("category_missing_token")
-    if categorical and (not isinstance(token, str) or not token):
-        raise ValueError(
-            "CatBoost manifest에 학습 시 사용한 category_missing_token이 필요합니다."
-        )
-    try:
-        models = {
-            target: CatBoostRegressor().load_model(str(path))
-            for target, path in run.files.items()
-        }
-    except CatBoostError as exc:
-        raise ValueError(f"CatBoost 모델을 읽을 수 없습니다. {exc}") from exc
-    indexes = [
-        index for index, column in enumerate(run.columns) if column in categorical
-    ]
-    if any(
-        tuple(model.feature_names_) != run.columns
-        or model.get_cat_feature_indices() != indexes
-        for model in models.values()
-    ):
-        raise ValueError(
-            "CatBoost 모델과 manifest의 피처 순서 또는 범주형 컬럼이 다릅니다."
-        )
-
-    def predict(batch: pa.RecordBatch) -> dict[str, np.ndarray]:
-        frame = model_frame(batch, run.columns)
-        for column in categorical:
-            frame[column] = frame[column].fillna(token)
+    models = {}
+    for target, path in run.files.items():
         try:
-            return {
-                key: model.predict(frame, thread_count=threads)
-                for key, model in models.items()
-            }
+            with path.open("rb") as stream:
+                models[target] = CatBoostRegressor().load_model(stream=stream)
         except CatBoostError as exc:
-            raise ValueError(f"CatBoost 예측을 실행할 수 없습니다. {exc}") from exc
-
-    return ScoringFeatures(
-        raw_fields(run.columns, categorical), "", len(run.columns), predict
+            raise ValueError(f"CatBoost 모델을 읽을 수 없습니다. {exc}") from exc
+    return catboost_scoring(
+        run.columns,
+        saved_categories(run),
+        models,
+        threads,
+        missing_token=run.manifest.get("category_missing_token"),
+        encoding=run.manifest.get("category_encoding"),
     )
 
 

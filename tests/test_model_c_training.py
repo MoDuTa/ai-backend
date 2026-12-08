@@ -1,10 +1,12 @@
 import json
 import shutil
 import sys
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zlib import crc32
 
 import duckdb
 import lightgbm as lgb
@@ -29,7 +31,11 @@ from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
-from ai_backend.training.evaluate_model_c import evaluate_saved_model, restore_xgboost
+from ai_backend.training.evaluate_model_c import (
+    evaluate_saved_model,
+    restore_catboost,
+    restore_xgboost,
+)
 from ai_backend.training.lightgbm_settings import resolve_lightgbm_settings
 from ai_backend.training.model_c_data import TARGETS, validation_months
 from ai_backend.training.model_c_preparation import prepare_model_c_data
@@ -286,6 +292,120 @@ def test_xgboost_bundle_preserves_predictions_with_unseen_categories(
     saved = json.loads((local / "metrics.json").read_text(encoding="utf-8"))
     assert scored["overall"] == saved["overall"]
     assert scored["overall"]["inventory_60"]["samples"] == 1
+
+
+def test_catboost_shared_bundle_restores_categories_and_predictions(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, inventory = make_training_fixture(tmp_path)
+    token = training_module.CATBOOST_MISSING_TOKEN
+    for month in ("2024-01", "2024-02"):
+        folder = datasets / "features-base" / month
+        for name in ("features", "targets"):
+            path = folder / f"{name}.parquet"
+            table = pq.read_table(path)
+            # The literal missing token is a valid source label with different demand.
+            keys = zip(
+                table["station_no"].to_pylist(),
+                table["prediction_at_kst"].to_pylist(),
+                strict=True,
+            )
+            flags = [crc32(f"{station}-{when}".encode()) % 2 for station, when in keys]
+            if name == "features":
+                values = [token if flag else None for flag in flags]
+                if month == "2024-02":
+                    values[0] = '신규 행사\t"봄"\n2일차'
+                table = table.append_column(
+                    "holiday_name", pa.array(values, type=pa.string())
+                )
+            else:
+                label = "target_rental_0_30"
+                table = table.set_column(
+                    table.schema.get_field_index(label),
+                    label,
+                    pa.array([20 * flag for flag in flags]),
+                )
+            pq.write_table(table, path)
+
+    probe = pa.table(
+        {
+            "station_no": ["1", "1", "새 대여소"],
+            "weekday": [1, 1, None],
+            "slot_10min": [45, 45, 45],
+            "holiday_name": [token, None, '신규 행사\t"봄"\n2일차'],
+        }
+    )
+
+    def predict_probe(scorer):
+        with duckdb.connect() as db:
+            db.register("probe", probe)
+            rows = db.sql(f"SELECT {scorer.fields} FROM probe x").to_arrow_table()
+        return scorer.predict(rows.to_batches()[0])
+
+    before = {}
+    original_scoring = training_module.catboost_scoring
+
+    def capture(*args, **kwargs):
+        scoring = original_scoring(*args, **kwargs)
+        before.update(predict_probe(scoring))
+        return scoring
+
+    monkeypatch.setattr(training_module, "catboost_scoring", capture)
+
+    drive = tmp_path / "팀 공유"
+    drive.mkdir()
+    local = train_model_c(
+        datasets,
+        tmp_path / "모델",
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        algorithm="catboost",
+        settings={"rounds": 18, "thread_count": 1, "depth": 4, "learning_rate": 0.25},
+        inventory_dir=inventory,
+        tracking_dir=tmp_path / "tracking",
+        share_drive=drive,
+        require_tracking=True,
+    )
+    runs, skipped = list_model_runs(tmp_path / "empty", drive)
+    (shared,) = runs
+    assert skipped == 0 and shared.folder == drive / "models" / "catboost" / local.name
+    assert shared.manifest["category_missing_token"] == token
+    assert (
+        shared.manifest["category_encoding"]
+        == training_module.CATBOOST_CATEGORY_ENCODING
+    )
+    assert shared.manifest["training_rows"] == dict(
+        zip(TARGETS, [300, 300, 250, 300], strict=True)
+    )
+    assert {path.suffix for path in shared.files.values()} == {".cbm"}
+    params = (
+        tracking_client(tmp_path / "tracking")
+        .get_run(shared.manifest["mlflow_run_id"])
+        .data.params
+    )
+    assert (
+        params["algorithm"] == "catboost"
+        and params["catboost_version"] == shared.manifest["catboost_version"]
+    )
+    for key, value in shared.manifest["training_settings"].items():
+        assert params[key] == str(value)
+    after = predict_probe(restore_catboost(shared, threads=1))
+    assert set(before) == set(after) == set(TARGETS)
+    for key in TARGETS:
+        assert np.isfinite(after[key]).all()
+        np.testing.assert_array_equal(after[key], before[key])
+    assert after["rental_0_30"][0] > after["rental_0_30"][1] + 5
+    rescored = evaluate_saved_model(
+        shared, datasets, "2024-02", "2024-02", inventory_dir=inventory
+    )
+    saved = json.loads((local / "metrics.json").read_text(encoding="utf-8"))
+    assert rescored["overall"] == saved["overall"]
+    assert rescored["overall"]["inventory_60"]["samples"] == 1
+    for key in ("category_encoding", "category_missing_token"):
+        incomplete = dict(shared.manifest)
+        del incomplete[key]
+        with pytest.raises(ValueError, match="범주형|category_missing_token"):
+            restore_catboost(replace(shared, manifest=incomplete), threads=1)
 
 
 def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:

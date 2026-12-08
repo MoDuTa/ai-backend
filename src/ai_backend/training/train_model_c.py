@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from uuid import uuid4
 
+import catboost as cb
 import duckdb
 import lightgbm as lgb
 import numpy as np
@@ -19,6 +20,13 @@ import xgboost as xgb
 from mlflow.entities import Param
 
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.training.catboost_adapter import (
+    CATBOOST_CATEGORY_ENCODING,
+    CATBOOST_MISSING_TOKEN,
+    catboost_scoring,
+    fit_catboost_regressor,
+    save_catboost_model,
+)
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
 from ai_backend.training.model_c_data import (
     TARGETS,
@@ -59,6 +67,7 @@ MODEL_LABELS = {
     "return_30_60": "30~60분 반납",
 }
 DEFAULT_MODELS_DIR = Path("data/models/model_c")
+type ModelCRegressor = lgb.Booster | xgb.Booster | cb.CatBoostRegressor
 
 
 @dataclass(frozen=True)
@@ -122,15 +131,17 @@ def fit_model_c(
     rounds: int | None = None,
     threads: int | None = None,
     report: Callable[[Progress], None],
-) -> dict[str, lgb.Booster | xgb.Booster]:
+) -> dict[str, ModelCRegressor]:
     """Fit one four-target bundle without reading Drive or publishing model files."""
     engine_params = resolve_training_settings(
         algorithm, settings, rounds=rounds, threads=threads
     )
     rounds = engine_params.pop("rounds")
-    fit_target = (
-        fit_xgboost_regressor if algorithm == "xgboost" else fit_lightgbm_regressor
-    )
+    fit_target = {
+        "lightgbm": fit_lightgbm_regressor,
+        "xgboost": fit_xgboost_regressor,
+        "catboost": fit_catboost_regressor,
+    }[algorithm]
     models = {}
     for index, target in enumerate(TARGETS):
         title = MODEL_LABELS[target]
@@ -153,7 +164,7 @@ def fit_model_c(
 
 def score_model_c(
     data: PreparedModelCData,
-    models: dict[str, lgb.Booster | xgb.Booster],
+    models: dict[str, ModelCRegressor],
     *,
     threads: int,
     algorithm: str = "lightgbm",
@@ -162,7 +173,16 @@ def score_model_c(
     drive_root: Path | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict:
-    if algorithm == "xgboost":
+    if algorithm == "catboost":
+        scoring = catboost_scoring(
+            data.columns,
+            data.categorical,
+            models,
+            threads,
+            missing_token=CATBOOST_MISSING_TOKEN,
+            encoding=CATBOOST_CATEGORY_ENCODING,
+        )
+    elif algorithm == "xgboost":
         scoring = xgboost_scoring(
             data.columns, data.xgboost_categories, models, threads
         )
@@ -216,7 +236,11 @@ def train_model_c(
     operator = operator if operator is not None else Operator.configured()
     if algorithm not in TRAINING_ALGORITHMS:
         raise ValueError(f"지원하지 않는 학습 알고리즘입니다. {algorithm}")
-    library_version = xgb.__version__ if algorithm == "xgboost" else lgb.__version__
+    library_version = {
+        "lightgbm": lgb.__version__,
+        "xgboost": xgb.__version__,
+        "catboost": cb.__version__,
+    }[algorithm]
     params = {
         "algorithm": algorithm,
         "profile": selection.profile,
@@ -255,9 +279,12 @@ def train_model_c(
         training_settings = resolve_training_settings(
             algorithm, settings, rounds=rounds
         )
-        threads = training_settings[
-            "nthread" if algorithm == "xgboost" else "num_threads"
-        ]
+        thread_key = {
+            "lightgbm": "num_threads",
+            "xgboost": "nthread",
+            "catboost": "thread_count",
+        }[algorithm]
+        threads = training_settings[thread_key]
         if tracking is not None:
             with record_history():
                 tracking.client.log_batch(
@@ -325,9 +352,17 @@ def train_model_c(
                 ),
             )
 
-            category_values = (
-                data.xgboost_categories if algorithm == "xgboost" else data.encoding
-            )
+            if algorithm == "catboost":
+                category_metadata = {
+                    "category_missing_token": CATBOOST_MISSING_TOKEN,
+                    "category_encoding": CATBOOST_CATEGORY_ENCODING,
+                }
+            else:
+                category_metadata = {
+                    "category_values": data.xgboost_categories
+                    if algorithm == "xgboost"
+                    else data.encoding
+                }
 
         if tracking is not None:
             tracking.stage = "save"
@@ -340,7 +375,10 @@ def train_model_c(
         saved.mkdir()
         model_files = {}
         for target, model in models.items():
-            if algorithm == "xgboost":
+            if algorithm == "catboost":
+                path = saved / f"{target}.cbm"
+                save_catboost_model(model, path)
+            elif algorithm == "xgboost":
                 path = saved / f"{target}.ubj"
                 path.write_bytes(model.save_raw(raw_format="ubj"))
             else:
@@ -364,7 +402,7 @@ def train_model_c(
             f"{algorithm}_version": library_version,
             "feature_columns": data.columns,
             "categorical": data.categorical,
-            "category_values": category_values,
+            **category_metadata,
             "training_rows": data.training_rows,
             "datasets": [dataset_reference(item) for item in data.inputs],
             "models": model_files,
@@ -469,6 +507,7 @@ def main() -> None:
         ValueError,
         duckdb.Error,
         lgb.basic.LightGBMError,
+        cb.CatBoostError,
         xgb.core.XGBoostError,
     ) as exc:
         parser.exit(1, f"오류: {exc}\n")

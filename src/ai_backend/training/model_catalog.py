@@ -75,6 +75,8 @@ class ModelRun:
                 "category_missing_token",
             )
         }
+        if "category_encoding" in self.manifest:
+            metadata["category_encoding"] = self.manifest["category_encoding"]
         data = {
             "algorithm": self.algorithm,
             "profile": self.profile,
