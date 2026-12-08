@@ -15,6 +15,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import xgboost as xgb
 from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
 
@@ -63,6 +64,7 @@ from ai_backend.training.train_model_c import (
 from ai_backend.training.train_model_c import (
     main as train_cli,
 )
+from ai_backend.training.xgboost_adapter import categorical_frame
 from ai_backend.ui.model_validation import saved_key, scan_validation_sources
 
 
@@ -216,6 +218,21 @@ def test_cli_settings_match_boosters_manifest_and_mlflow(tmp_path, monkeypatch):
             assert f"[{key}: {config[key]}]" in raw
 
 
+def test_xgboost_boolean_matrix_keeps_false_and_missing_distinct():
+    batch = pa.record_batch(
+        {
+            "flag": pa.array([True, False, None], type=pa.bool_()),
+            "unknown_flag": pa.nulls(3, type=pa.bool_()),
+        }
+    )
+    frame = categorical_frame(batch, ("flag", "unknown_flag"), {})
+    matrix = xgb.DMatrix(frame, nthread=1).get_data()
+    # XGBoost's sparse view includes the observed zero but omits missing entries.
+    np.testing.assert_array_equal(matrix.indptr, [0, 1, 2, 2])
+    np.testing.assert_array_equal(matrix.indices, [0, 0])
+    np.testing.assert_array_equal(matrix.data, [1, 0])
+
+
 def test_xgboost_bundle_preserves_predictions_with_unseen_categories(
     tmp_path, monkeypatch
 ):
@@ -243,15 +260,23 @@ def test_xgboost_bundle_preserves_predictions_with_unseen_categories(
                 table = table.append_column(
                     "holiday_name", pa.array([holiday] * len(table), type=pa.string())
                 )
+                flags = [
+                    (True, False, None)[slot % 3]
+                    for slot in table["slot_10min"].to_pylist()
+                ]
+                table = table.append_column(
+                    "is_holiday", pa.array(flags, type=pa.bool_())
+                )
             pq.write_table(table, path)
 
     before = {}
     batch = pa.record_batch(
         {
-            "station_no": ["1", "신설", None],
-            "weekday": [1, 7, None],
-            "slot_10min": [45, 45, 45],
-            "holiday_name": [None, "설날", None],
+            "station_no": ["1", "신설", None, "1"],
+            "weekday": [1, 7, None, 1],
+            "slot_10min": [45, 45, 45, 45],
+            "holiday_name": [None, "설날", None, None],
+            "is_holiday": [True, None, None, False],
         }
     )
     original_scoring = training_module.xgboost_scoring

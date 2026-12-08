@@ -27,7 +27,10 @@ def raw_fields(columns: tuple[str, ...], string_columns: tuple[str, ...]) -> str
 def categorical_frame(
     batch: pa.RecordBatch, columns: tuple[str, ...], categories: dict[str, pd.Index]
 ) -> pd.DataFrame:
-    frame = batch.select(list(columns)).to_pandas()
+    # Keep Arrow boolean NULLs missing across batches, including all-NULL columns.
+    frame = batch.select(list(columns)).to_pandas(
+        types_mapper={pa.bool_(): pd.BooleanDtype()}.get
+    )
     for column, values in categories.items():
         # Explicit dictionaries give every batch the same codes. Unseen and NULL
         # values both receive pandas' missing code (-1).
