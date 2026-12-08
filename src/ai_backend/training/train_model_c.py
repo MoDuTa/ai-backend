@@ -236,6 +236,7 @@ def train_model_c(
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
     tuning_validation_months: tuple[str, ...] = (),
+    source_study: dict | None = None,
 ) -> Path:
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
     report = progress if progress is not None else lambda event: None
@@ -499,7 +500,7 @@ def train_model_c(
         saved.rename(destination)
     if share_drive is not None and warning is None:
         try:
-            publish_run(destination, share_drive)
+            publish_run(destination, share_drive, source_study=source_study)
         except (OSError, ValueError) as exc:
             warning = f"공유 Drive 게시 실패 · {exc}"
     message = f"학습과 검증 완료 · {run_id}"

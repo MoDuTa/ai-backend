@@ -410,7 +410,7 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
     return files
 
 
-def publish_run(folder: Path, drive: Path) -> Path:
+def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) -> Path:
     """Copy the completed run to Drive, with its artifacts in one importable folder."""
     if not drive.is_dir():
         raise FileNotFoundError(f"공유 Drive 폴더를 찾을 수 없습니다. {drive}")
@@ -436,7 +436,19 @@ def publish_run(folder: Path, drive: Path) -> Path:
         parent = drive / "models" / algorithm
     parent.mkdir(parents=True, exist_ok=True)
     output = parent / folder.name
+
+    def ensure_study(artifacts: Path) -> None:
+        if is_evaluation:
+            return
+        manifest = json.loads((artifacts / "manifest.json").read_text(encoding="utf-8"))
+        origin = manifest.get("tuning_origin")
+        if isinstance(origin, dict) and origin.get("share_digest"):
+            from ai_backend.training.study_sharing import ensure_origin_study
+
+            ensure_origin_study(drive, origin, source_study)
+
     if folder.resolve() == output.resolve():
+        ensure_study(output / "artifacts")
         return output
     files = artifacts_to_publish(folder, is_evaluation)
     with TemporaryDirectory(dir=parent, prefix=".pub-") as temp:
@@ -446,6 +458,7 @@ def publish_run(folder: Path, drive: Path) -> Path:
         shutil.copyfile(folder / "run.json", prepared / "run.json")
         for file in files:
             shutil.copyfile(file, artifacts / file.name)
+        ensure_study(artifacts)
         try:
             prepared.rename(output)
         except OSError:

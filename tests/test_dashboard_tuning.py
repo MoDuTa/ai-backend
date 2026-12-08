@@ -16,6 +16,8 @@ from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.training import tune_model_c as tuner
 from ai_backend.training.evaluate_model_c import evaluate_saved_model
 from ai_backend.training.model_catalog import read_model_run
+from ai_backend.training.run_history import publish_run
+from ai_backend.training.study_sharing import read_shared_study
 from ai_backend.training.train_model_c import Selection, train_model_c
 from ai_backend.training.tuning_storage import load_local_study
 from ai_backend.ui.dashboard import dashboard
@@ -113,11 +115,39 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
                 local.set_value(name)
             user.find(marker="open-study").click()
             await user.should_see("탐색 완료")
-            user.find(marker="share-study").click()
-            await user.should_see("Study 공유 완료", retries=200)
+            assert not (drive / "tuning_studies").exists()
+            user.find(marker="apply-trial").click()
+            await user.should_see("재학습 시 데이터 버전 확인")
+            user.find(kind=ui.button, content="학습 시작").click()
+            await user.should_see("공유 Drive 게시 완료", retries=450)
             published = list((drive / "tuning_studies").glob("*/*/study.json"))
             assert len(published) == 1
             digest = published[0].parent.name
+            [pc_a_folder] = models.glob("run-*")
+            shared = read_model_run(
+                drive / "models" / "lightgbm" / pc_a_folder.name, "Drive"
+            )
+            origin = shared.manifest["tuning_origin"]
+            assert origin["share_digest"] == digest
+            source = read_shared_study(drive, origin["study_uuid"], digest)
+            assert source["ranking"][0]["trial"] == origin["trial_number"]
+
+            # Retries keep the completed local run and cannot expose an orphan model.
+            retry_drive = tmp_path / "retry-drive"
+            retry_drive.mkdir()
+            with pytest.raises(FileNotFoundError):
+                publish_run(pc_a_folder, retry_drive)
+            different = {**source, "study_id": "another-study"}
+            different.pop("share_digest")
+            with pytest.raises(ValueError, match="원본 기록"):
+                publish_run(pc_a_folder, retry_drive, source_study=different)
+            destination = retry_drive / "models" / "lightgbm" / pc_a_folder.name
+            assert not destination.exists()
+            assert (
+                publish_run(pc_a_folder, retry_drive, source_study=source)
+                == destination
+            )
+            assert publish_run(pc_a_folder, retry_drive) == destination
 
         # PC B has separate tracking, model and SQLite directories. It can only see
         # PC A's study and dataset through the Drive exports.

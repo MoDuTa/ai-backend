@@ -264,6 +264,22 @@ def read_shared_study(drive: Path, uuid: str, digest: str) -> dict:
     return report
 
 
+def ensure_origin_study(drive: Path, origin: dict, source_study: dict | None) -> None:
+    """Make the exact Study revision and selected Trial available before sharing its model."""
+    from ai_backend.training.tuning_origin import trial_origin
+
+    report = source_study
+    if report is None:
+        uuid, digest = origin.get("study_uuid"), origin.get("share_digest")
+        if not isinstance(uuid, str) or not isinstance(digest, str):
+            raise ValueError("모델에 기록된 원본 Study 식별자를 확인할 수 없습니다.")
+        report = read_shared_study(drive, uuid, digest)
+    if trial_origin(report, origin.get("trial_number")) != origin:
+        raise ValueError("공유할 Study 버전 또는 Trial이 모델의 원본 기록과 다릅니다.")
+    if source_study is not None:
+        publish_study(drive, source_study)
+
+
 def list_shared_studies(drive: Path) -> dict[str, str]:
     """List versions without fetching trial histories until a user opens a snapshot."""
     root = _root(drive)

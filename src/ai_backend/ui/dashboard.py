@@ -483,7 +483,10 @@ def dashboard(
                 origin = await run.io_bound(trial_origin, study, trial["number"])
         worker = asyncio.create_task(
             run.io_bound(
-                train, tuning_origin=origin, tuning_validation_months=study_months
+                train,
+                tuning_origin=origin,
+                tuning_validation_months=study_months,
+                source_study=recommendation[0] if origin is not None else None,
             )
         )
         try:
