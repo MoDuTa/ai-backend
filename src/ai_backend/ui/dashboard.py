@@ -36,7 +36,11 @@ from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
 from ai_backend.ui.simulation_workspace import simulation_workspace
-from ai_backend.ui.training_months import MonthDraft, dataset_panel
+from ai_backend.ui.training_months import (
+    MonthDraft,
+    dataset_panel,
+    study_dataset_location,
+)
 from ai_backend.ui.training_settings_form import (
     ALGORITHM_LABELS,
     MODE_LABELS,
@@ -166,7 +170,7 @@ def dashboard(
     selection: Selection | None = None
     selected_profile: str | None = None
     display_profile = "미선택"
-    available_months: dict[str, dict[str, set[str]]] = {}
+    dataset_sources: dict[str, dict[str, dict[str, tuple[Path, Path]]]] = {}
     month_draft = MonthDraft()
     settings = TrainingSettingsState()
     busy = False
@@ -238,11 +242,10 @@ def dashboard(
             locations[str(local)] = ("설정 학습셋 폴더", local_profiles)
         if shared and (shared_profiles := output_profiles(shared, shared=True)):
             locations[str(shared)] = ("공유 Drive 학습셋", shared_profiles)
-        available_months.clear()
-        for path, (_, groups) in locations.items():
-            available_months[path] = {
-                key: set(months) for key, months in groups.items()
-            }
+        dataset_sources.clear()
+        dataset_sources.update(
+            (path, groups) for path, (_, groups) in locations.items()
+        )
         location = location or str(selected_dataset_root)
         if location not in locations:
             location = next(iter(locations), None)
@@ -307,7 +310,7 @@ def dashboard(
             f"getHtmlElement({tuning_view.container.id})?.scrollIntoView()"
         )
 
-    def matches_study(study: dict) -> bool:
+    def matches_study_selection(study: dict) -> bool:
         return (
             selection is not None
             and region_field.value == study["region"]
@@ -318,34 +321,59 @@ def dashboard(
             and selection_metric.value == study["selection_metric"]
         )
 
-    def restore_study_inputs() -> None:
+    async def locate_study_inputs(study: dict, preferred: Path) -> str:
+        candidates = {
+            path: dataset_sources[path].get(study["profile"], {})
+            for path in sorted(dataset_sources, key=lambda p: p != str(preferred))
+        }
+        path = await run.io_bound(study_dataset_location, study, candidates)
+        if path is None:
+            raise ValueError(
+                "Study에 기록된 모든 학습·검증 월의 데이터 버전(SHA-256)과 일치하는 "
+                "학습셋을 찾지 못했습니다. Drive 동기화 후 학습셋을 새로고침하세요."
+            )
+        return path
+
+    def select_study_inputs(study: dict, path: str) -> None:
+        training, validation = study["training_months"], study["validation_months"]
+        draft = MonthDraft(
+            set(training), training[0][:4], validation[0], validation[-1]
+        )
+        selection_metric.set_value(study["selection_metric"])
+        training_datasets.refresh(study["profile"], path, draft)
+
+    async def restore_study_inputs() -> None:
+        nonlocal busy
         recommendation = settings.recommendation
         if busy or not recommendation:
             return
         study, _ = recommendation
-        profile = study["profile"]
-        training, validation = study["training_months"], study["validation_months"]
-        required = set(training + validation)
-        locations = list(available_months)
+        drive_at_start = source_root
         preferred = (
             shared_training_dir(source_root).resolve()
             if source_root and study.get("share_digest")
             else selected_dataset_root
         )
-        locations.sort(key=lambda path: path != str(preferred))
-        for path in locations:
-            if required <= available_months[path].get(profile, set()):
-                draft = MonthDraft(
-                    set(training), training[0][:4], validation[0], validation[-1]
-                )
-                selection_metric.set_value(study["selection_metric"])
-                training_datasets.refresh(profile, path, draft)
-                return
-        ui.notify(
-            f"{profile}의 학습·검증 월을 모두 갖춘 학습셋이 없습니다. "
-            "Drive 학습셋을 동기화한 뒤 학습셋 새로고침을 누르세요.",
-            type="warning",
-        )
+        busy = True
+        restore_button.props("loading")
+        run_button.disable()
+        controls.props("inert")
+        try:
+            path = await locate_study_inputs(study, preferred)
+            if (
+                settings.recommendation is recommendation
+                and source_root == drive_at_start
+                and region_field.value == SEOUL
+            ):
+                select_study_inputs(study, path)
+                ui.notify("Study와 같은 버전의 학습셋을 선택했습니다.")
+        except ValueError as exc:
+            ui.notify(str(exc), type="warning")
+        finally:
+            busy = False
+            controls.props(remove="inert")
+            restore_button.props(remove="loading")
+            update_summary()
 
     def update_summary() -> None:
         name = ALGORITHM_LABELS[settings.algorithm]
@@ -402,12 +430,11 @@ def dashboard(
         planned_row.set_visibility(tuning)
         recommendation = settings.recommendation
         preset_label.set_visibility(recommendation is not None)
-        restore_button.set_visibility(False)
+        restore_button.set_visibility(recommendation is not None)
         if recommendation is not None:
             study, trial = recommendation
-            same_inputs = matches_study(study)
+            same_inputs = matches_study_selection(study)
             exact_trial = same_inputs and effective == trial["training_settings"]
-            restore_button.set_visibility(not same_inputs)
             preset_label.set_text(
                 f"불러온 설정 · {study['study_id']} · Trial {trial['number']}"
                 + (
@@ -461,9 +488,36 @@ def dashboard(
         event = Progress("data", "학습 실행 준비 중")
         show_progress(event)
         queue: SimpleQueue[Progress] = SimpleQueue()
+        dataset_root = selected_dataset_root
+        drive_at_start = source_root
+        origin = None
+        study_months = ()
+        if recommendation := settings.recommendation:
+            study, trial = recommendation
+            study_months = tuple(study["validation_months"])
+            if effective == trial["training_settings"] and matches_study_selection(
+                study
+            ):
+                try:
+                    path = await locate_study_inputs(study, selected_dataset_root)
+                except ValueError as exc:
+                    show_progress(Progress("error", str(exc)))
+                    return
+                if source_root != drive_at_start or region_field.value != SEOUL:
+                    show_progress(
+                        Progress(
+                            "error",
+                            "데이터 위치가 변경되었습니다. 학습을 다시 시작하세요.",
+                        )
+                    )
+                    return
+                if path != str(selected_dataset_root):
+                    select_study_inputs(study, path)
+                dataset_root = Path(path)
+                origin = await run.io_bound(trial_origin, study, trial["number"])
         train = partial(
             train_model_c,
-            selected_dataset_root,
+            dataset_root,
             models_dir,
             selection,
             algorithm=settings.algorithm,
@@ -472,15 +526,8 @@ def dashboard(
             progress=queue.put,
             operator=operator,
             tracking_dir=tracking_dir,
-            share_drive=source_root,
+            share_drive=drive_at_start,
         )
-        origin = None
-        study_months = ()
-        if recommendation := settings.recommendation:
-            study, trial = recommendation
-            study_months = tuple(study["validation_months"])
-            if effective == trial["training_settings"] and matches_study(study):
-                origin = await run.io_bound(trial_origin, study, trial["number"])
         worker = asyncio.create_task(
             run.io_bound(
                 train,

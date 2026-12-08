@@ -6,6 +6,7 @@ from pathlib import Path
 
 from nicegui import ui
 
+from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.training.model_c_data import validate_target_basis, validation_months
 from ai_backend.training.train_model_c import Selection
 
@@ -18,6 +19,32 @@ class MonthDraft:
     year: str | None = None
     start: str | None = None
     end: str | None = None
+
+
+def study_dataset_location(
+    study: dict, candidates: dict[str, dict[str, tuple[Path, Path]]]
+) -> str | None:
+    """Return the first location containing the exact training and validation files."""
+    refs = {(ref["name"], ref["context"]): ref["sha256"] for ref in study["datasets"]}
+    expected = {
+        month: refs.get((f"{study['profile']}/{month}", context))
+        for context in ("training", "validation")
+        for month in study[f"{context}_months"]
+    }
+    if not expected or not all(expected.values()):
+        return None
+    for location, months in candidates.items():
+        if not expected.keys() <= months.keys():
+            continue
+        try:
+            if all(
+                dataset_checksum(months[m]) == digest for m, digest in expected.items()
+            ):
+                return location
+        except OSError:
+            # A Drive file can disappear between listing the catalog and reading it.
+            continue
+    return None
 
 
 def dataset_panel(

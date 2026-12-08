@@ -3,6 +3,7 @@
 import asyncio
 import json
 from functools import partial
+from shutil import copyfile
 from threading import Event
 
 import pytest
@@ -12,6 +13,7 @@ from prefect.testing.utilities import prefect_test_harness
 from test_model_c_training import make_training_fixture
 from test_training_settings_ui import select_months, set_field
 
+from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.training import tune_model_c as tuner
 from ai_backend.training.evaluate_model_c import evaluate_saved_model
@@ -22,6 +24,39 @@ from ai_backend.training.train_model_c import Selection, train_model_c
 from ai_backend.training.tuning_storage import load_local_study
 from ai_backend.ui.dashboard import dashboard
 from ai_backend.ui.model_c_results import tuning_improvement
+from ai_backend.ui.training_months import study_dataset_location
+
+
+def test_study_location_requires_all_feature_and_target_versions_in_one_copy(tmp_path):
+    candidates = {}
+    for location in ("local", "drive"):
+        months = {}
+        for month in ("2024-01", "2024-02"):
+            folder = tmp_path / location / month
+            folder.mkdir(parents=True)
+            paths = folder / "features.parquet", folder / "targets.parquet"
+            for path in paths:
+                path.write_bytes(f"{month}/{path.name}".encode())
+            months[month] = paths
+        candidates[location] = months
+    study = {
+        "profile": "features-base",
+        "training_months": ["2024-01"],
+        "validation_months": ["2024-02"],
+        "datasets": [
+            {
+                "name": f"features-base/{m}",
+                "context": role,
+                "sha256": dataset_checksum(candidates["local"][m]),
+            }
+            for m, role in (("2024-01", "training"), ("2024-02", "validation"))
+        ],
+    }
+    assert study_dataset_location(study, candidates) == "local"
+    candidates["local"]["2024-02"][1].write_bytes(b"old targets")
+    assert study_dataset_location(study, candidates) == "drive"
+    candidates["drive"]["2024-01"][0].write_bytes(b"old features")
+    assert study_dataset_location(study, candidates) is None
 
 
 def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypatch):
@@ -101,6 +136,12 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
             assert len(databases) == 1
             name = databases[0].parent.name
 
+        # The local validation targets have changed since tuning; Drive still has the original.
+        validation_targets = datasets / "features-base" / "2024-02" / "targets.parquet"
+        copyfile(
+            validation_targets.parent.parent / "2024-03" / "targets.parquet",
+            validation_targets,
+        )
         # Re-open as a fresh client so recommendations must come from the local database.
         async with user_simulation(page) as user:
             await select_months(user)
@@ -118,8 +159,21 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
             assert not (drive / "tuning_studies").exists()
             user.find(marker="apply-trial").click()
             await user.should_see("재학습 시 데이터 버전 확인")
+            await user.should_see(marker="restore-study-data")
+            # Simulate an incomplete Drive sync while the local copy is stale.
+            shared_target = (
+                drive / "training_sets/features-base/2024-02/targets.parquet"
+            )
+            syncing = shared_target.rename(shared_target.with_suffix(".syncing"))
+            user.find(kind=ui.button, content="학습 시작").click()
+            await user.should_see("학습셋을 찾지 못했습니다", retries=100)
+            assert not list(models.glob("run-*"))
+            syncing.rename(shared_target)
             user.find(kind=ui.button, content="학습 시작").click()
             await user.should_see("공유 Drive 게시 완료", retries=450)
+            [location] = user.find(kind=ui.select, content="학습셋 위치").elements
+            assert location.value == str((drive / "training_sets").resolve())
+            copyfile(shared_target, validation_targets)
             published = list((drive / "tuning_studies").glob("*/*/study.json"))
             assert len(published) == 1
             digest = published[0].parent.name
@@ -176,6 +230,7 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
             await user.should_see(f"불러온 설정 · {name} · Trial {second}")
             user.find(marker="restore-study-data").click()
             await user.should_see("재학습 시 데이터 버전 확인")
+            await user.should_see("Study와 같은 버전의 학습셋을 선택했습니다.")
             [config] = user.find(kind=ui.expansion, content="실제 적용 설정").elements
             with user:
                 config.set_value(True)
