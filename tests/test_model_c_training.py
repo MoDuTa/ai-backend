@@ -15,6 +15,7 @@ from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
 
 from ai_backend.features.data_versions import dataset_checksum
+from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.registry import (
     INVENTORY_COUNTS,
     RENTAL_COUNTS,
@@ -27,6 +28,7 @@ from ai_backend.training.build_targets import (
 )
 from ai_backend.training.evaluate_model_c import evaluate_saved_model, restore_xgboost
 from ai_backend.training.model_c_data import TARGETS, validation_months
+from ai_backend.training.model_c_preparation import prepare_model_c_data
 from ai_backend.training.model_catalog import (
     evaluation_reports,
     list_model_runs,
@@ -41,7 +43,13 @@ from ai_backend.training.run_history import (
     tracked_run,
     tracking_client,
 )
-from ai_backend.training.train_model_c import Selection, load_reports, train_model_c
+from ai_backend.training.train_model_c import (
+    Selection,
+    fit_model_c,
+    load_reports,
+    score_model_c,
+    train_model_c,
+)
 from ai_backend.ui.model_validation import saved_key, scan_validation_sources
 
 
@@ -93,6 +101,40 @@ def make_training_fixture(root: Path) -> tuple[Path, Path]:
                     AS observations(observed_at_kst, stock_count)"""
         ).write_parquet(str(inventory / "2024-02.parquet"))
     return datasets, inventory
+
+
+def test_prepared_months_support_multiple_fits_without_source_files(
+    tmp_path: Path,
+) -> None:
+    dataset_dir, inventory = make_training_fixture(tmp_path)
+    sources = output_profiles(dataset_dir)["features-base"]
+    prepared_months = []
+    with prepare_model_c_data(
+        dataset_dir,
+        "features-base",
+        sources,
+        ("2024-01",),
+        ("2024-02",),
+        threads=1,
+        progress=prepared_months.append,
+    ) as data:
+        scratch = data.staged["2024-01"].parent
+        dataset_dir.rename(tmp_path / "offline-sets")
+        assert data.training_rows == dict(
+            zip(TARGETS, [300, 300, 250, 300], strict=True)
+        )
+        assert data.validation_rows == data.training_rows
+        for rounds in (2, 4):
+            models = fit_model_c(
+                data, rounds=rounds, threads=1, report=lambda event: None
+            )
+            scores = score_model_c(data, models, threads=1, inventory_dir=inventory)
+            assert list(models) == list(TARGETS)
+            assert all(model.current_iteration() == rounds for model in models.values())
+            assert scores["overall"]["rental_30_60"]["samples"] == 250
+            assert scores["overall"]["inventory_60"]["samples"] == 1
+    assert prepared_months == ["2024-01", "2024-02"]
+    assert not scratch.exists()
 
 
 def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:

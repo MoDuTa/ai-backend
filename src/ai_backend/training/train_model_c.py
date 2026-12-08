@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from uuid import uuid4
@@ -16,21 +16,10 @@ import duckdb
 import lightgbm as lgb
 import numpy as np
 
-from ai_backend.duckdb_config import duckdb_memory_limit
-from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.training.model_c_data import (
-    BATCH_ROWS,
-    CATEGORICAL_NUMBERS,
     TARGETS,
-    encoded_sql,
-    feature_columns,
-    load_encoding,
-    month_end,
     read_target_basis,
-    snapshot_validation_sources,
-    stage_month,
-    validate_target_basis,
     validation_months,
 )
 from ai_backend.training.model_c_metrics import (
@@ -38,11 +27,14 @@ from ai_backend.training.model_c_metrics import (
     feature_batch,
     lightgbm_scoring,
 )
+from ai_backend.training.model_c_preparation import (
+    PreparedModelCData,
+    prepare_model_c_data,
+)
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
     Operator,
     dataset_reference,
-    dataset_version,
     local_tracking_dir,
     publish_run,
     tracked_run,
@@ -83,18 +75,14 @@ class Progress:
 
 
 def fit_regressor(
-    db: duckdb.DuckDBPyConnection,
-    files: list[str],
-    count: int,
+    data: PreparedModelCData,
     target: str,
-    columns: tuple[str, ...],
-    categorical: list[str],
-    fields: str,
-    joins: str,
     rounds: int,
     threads: int,
     callback: Callable,
 ) -> lgb.Booster:
+    count = data.training_rows[target]
+    columns = data.columns
     # 원시 행 전체를 pandas에 적재하지 않고 디스크 배열로 옮긴 후 LightGBM에 전달합니다.
     # 실패 시 traceback이 배열을 잡고 있어도 Windows에서 작업 폴더를 정리할 수 있어야 합니다.
     with TemporaryFile() as features_file, TemporaryFile() as labels_file:
@@ -102,13 +90,8 @@ def fit_regressor(
             features_file, mode="w+", dtype=np.float32, shape=(count, len(columns))
         )
         labels = np.memmap(labels_file, mode="w+", dtype=np.float32, shape=(count,))
-        data = db.sql(
-            f"SELECT {fields}, x.target_{target} FROM read_parquet(?) x {joins} "
-            f"WHERE x.target_{target} IS NOT NULL",
-            params=[files],
-        )
         offset = 0
-        for batch in data.to_arrow_reader(BATCH_ROWS):
+        for batch in data.training_batches(target):
             end = offset + batch.num_rows
             matrix[offset:end] = feature_batch(batch, len(columns))
             labels[offset:end] = batch.column(len(columns)).to_numpy(
@@ -121,11 +104,64 @@ def fit_regressor(
                 matrix,
                 label=labels,
                 feature_name=list(columns),
-                categorical_feature=categorical,
+                categorical_feature=data.categorical,
             ),
             num_boost_round=rounds,
             callbacks=[callback],
         )
+
+
+def fit_model_c(
+    data: PreparedModelCData,
+    *,
+    rounds: int,
+    threads: int,
+    report: Callable[[Progress], None],
+) -> dict[str, lgb.Booster]:
+    """Fit one four-target bundle without reading Drive or publishing model files."""
+    models = {}
+    for index, target in enumerate(TARGETS):
+        title = MODEL_LABELS[target]
+        report(Progress("fit", f"{title} 학습 데이터 준비 중", index, index / 4))
+
+        def fit_progress(env, title=title, index=index):
+            iteration = env.iteration + 1
+            if iteration == 1 or iteration % 10 == 0 or iteration == rounds:
+                report(
+                    Progress(
+                        "fit",
+                        f"{title} · {iteration}/{rounds} 반복",
+                        index,
+                        (index + iteration / rounds) / 4,
+                    )
+                )
+
+        models[target] = fit_regressor(data, target, rounds, threads, fit_progress)
+    return models
+
+
+def score_model_c(
+    data: PreparedModelCData,
+    models: dict[str, lgb.Booster],
+    *,
+    threads: int,
+    inventory_dir: Path | None = None,
+    rental_dir: Path | None = None,
+    drive_root: Path | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> dict:
+    fields, joins = data.encoded_projection
+    return evaluate_months(
+        data.db,
+        data.validation_features,
+        data.staged,
+        tuple(data.validation_features),
+        lightgbm_scoring(fields, joins, len(data.columns), models, threads),
+        inventory_dir,
+        progress,
+        rental_dir=rental_dir,
+        drive_root=drive_root,
+    )
 
 
 def train_model_c(
@@ -200,9 +236,6 @@ def train_model_c(
         validation = validation_months(
             training, selection.validation_start, selection.validation_end, set(sources)
         )
-        months = (*training, *validation)
-        valid_start = date.fromisoformat(f"{validation[0]}-01")
-        valid_end = month_end(validation[-1])
         if tracking is not None:
             with record_history():
                 tracking.client.log_param(
@@ -211,71 +244,25 @@ def train_model_c(
                     ",".join(validation),
                     synchronous=True,
                 )
-        scratch = Path(
-            temporary.enter_context(TemporaryDirectory(prefix="moduta-fit-"))
-        )
-        validation_sources = snapshot_validation_sources(sources, validation, scratch)
-        target_basis = validate_target_basis(sources | validation_sources, months)
-        columns = feature_columns(
-            [sources[month][0] for month in training]
-            + [validation_sources[month][0] for month in validation]
-        )
-        models_dir.mkdir(parents=True, exist_ok=True)
-        publishing = temporary.enter_context(
-            TemporaryDirectory(prefix=".fit-", dir=models_dir)
-        )
-        saved = Path(publishing) / run_id
-        saved.mkdir()
-        with duckdb.connect(
-            config={
-                "temp_directory": str(scratch),
-                "memory_limit": duckdb_memory_limit(),
-                "threads": threads,
-            }
-        ) as db:
-            staged, counts, inputs = {}, {}, []
-            for month in months:
-                report(
-                    Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")
-                )
-                staged[month] = scratch / f"{month}.parquet"
-                snapshot = validation_sources.get(month)
-                source = snapshot if snapshot is not None else sources[month]
-                versions = file_versions(source)
-                purpose = "training" if month in training else "validation"
-                version = dataset_version(
-                    selection.profile,
-                    month,
-                    sources[month],
-                    dataset_dir,
-                    purpose,
-                    content_paths=snapshot,
-                )
-                if expected_datasets is not None and (
-                    expected_datasets.get(month) != dataset_reference(version)["sha256"]
-                ):
-                    raise ValueError(f"품질 확인 이후 {month} 학습셋이 변경됐습니다.")
-                inputs.append(version)
-                cutoff = valid_start if month in training else valid_end
-                counts[month] = stage_month(
-                    db, source, staged[month], month, cutoff, columns
-                )
-                if file_versions(source) != versions:
-                    raise ValueError(
-                        f"학습 준비 중 {month} 입력 파일이 변경됐습니다. 다시 실행하세요."
-                    )
+        with prepare_model_c_data(
+            dataset_dir,
+            selection.profile,
+            sources,
+            training,
+            validation,
+            threads=threads,
+            expected_datasets=expected_datasets,
+            progress=lambda month: report(
+                Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")
+            ),
+        ) as data:
             if tracking is not None:
                 with record_history():
-                    tracking.client.log_inputs(tracking.id, datasets=inputs)
-            train_counts = {
-                target: sum(counts[month][target] for month in training)
-                for target in TARGETS
-            }
-            valid_counts = {
-                target: sum(counts[month][target] for month in validation)
-                for target in TARGETS
-            }
-            for period, totals in (("학습", train_counts), ("검증", valid_counts)):
+                    tracking.client.log_inputs(tracking.id, datasets=data.inputs)
+            for period, totals in (
+                ("학습", data.training_rows),
+                ("검증", data.validation_rows),
+            ):
                 if empty := [
                     MODEL_LABELS[key] for key, rows in totals.items() if not rows
                 ]:
@@ -285,68 +272,34 @@ def train_model_c(
 
             if tracking is not None:
                 tracking.stage = "fit"
-            train_files = [str(staged[month]) for month in training]
-            encoding = load_encoding(db, train_files, columns)
-            fields, joins = encoded_sql(columns, encoding)
-            categorical = [
-                key for key in columns if key in encoding or key in CATEGORICAL_NUMBERS
-            ]
-            models = {}
-            for index, target in enumerate(TARGETS):
-                title = MODEL_LABELS[target]
-                report(
-                    Progress("fit", f"{title} 학습 데이터 준비 중", index, index / 4)
-                )
-
-                def fit_progress(env, title=title, index=index):
-                    iteration = env.iteration + 1
-                    if iteration == 1 or iteration % 10 == 0 or iteration == rounds:
-                        report(
-                            Progress(
-                                "fit",
-                                f"{title} · {iteration}/{rounds} 반복",
-                                index,
-                                (index + iteration / rounds) / 4,
-                            )
-                        )
-
-                model = fit_regressor(
-                    db,
-                    train_files,
-                    train_counts[target],
-                    target,
-                    columns,
-                    categorical,
-                    fields,
-                    joins,
-                    rounds,
-                    threads,
-                    fit_progress,
-                )
-                (saved / f"{target}.txt").write_text(
-                    model.model_to_string(), encoding="utf-8", newline="\n"
-                )
-                models[target] = model
-
+            models = fit_model_c(data, rounds=rounds, threads=threads, report=report)
             if tracking is not None:
                 tracking.stage = "score"
-            metrics = evaluate_months(
-                db,
-                {month: validation_sources[month][0] for month in validation},
-                staged,
-                validation,
-                lightgbm_scoring(fields, joins, len(columns), models, threads),
-                inventory_dir,
-                lambda month: report(
-                    Progress("score", f"{month} 검증 지표와 기준 모델 계산 중", 4, 1)
-                ),
+            metrics = score_model_c(
+                data,
+                models,
+                threads=threads,
+                inventory_dir=inventory_dir,
                 rental_dir=rental_dir,
                 drive_root=share_drive,
+                progress=lambda month: report(
+                    Progress("score", f"{month} 검증 지표와 기준 모델 계산 중", 4, 1)
+                ),
             )
 
         if tracking is not None:
             tracking.stage = "save"
         report(Progress("save", "모델과 검증 결과 저장 중", 4, 1))
+        models_dir.mkdir(parents=True, exist_ok=True)
+        publishing = temporary.enter_context(
+            TemporaryDirectory(prefix=".fit-", dir=models_dir)
+        )
+        saved = Path(publishing) / run_id
+        saved.mkdir()
+        for target, model in models.items():
+            (saved / f"{target}.txt").write_text(
+                model.model_to_string(), encoding="utf-8", newline="\n"
+            )
         manifest = {
             "schema_version": 1,
             "run_id": run_id,
@@ -358,13 +311,13 @@ def train_model_c(
             "profile": selection.profile,
             "training_months": training,
             "validation_months": validation,
-            "target_basis": target_basis,
+            "target_basis": data.target_basis,
             "rounds": rounds,
-            "feature_columns": columns,
-            "categorical": categorical,
-            "category_values": encoding,
-            "training_rows": train_counts,
-            "datasets": [dataset_reference(item) for item in inputs],
+            "feature_columns": data.columns,
+            "categorical": data.categorical,
+            "category_values": data.encoding,
+            "training_rows": data.training_rows,
+            "datasets": [dataset_reference(item) for item in data.inputs],
             "models": {target: f"{target}.txt" for target in TARGETS},
         }
         metrics = {
@@ -380,7 +333,7 @@ def train_model_c(
         if tracking is not None:
             tracking.stage = "tracking"
             with record_history():
-                tracking.finish(saved, metrics, train_counts)
+                tracking.finish(saved, metrics, data.training_rows)
             if tracking is not None:
                 tracking.stage = "save"
             else:

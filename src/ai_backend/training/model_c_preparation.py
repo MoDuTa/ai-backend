@@ -1,0 +1,153 @@
+"""Prepare a reusable local view of the monthly data for a Model C run."""
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import duckdb
+import pyarrow as pa
+from mlflow.entities import DatasetInput
+
+from ai_backend.duckdb_config import duckdb_memory_limit
+from ai_backend.features.data_versions import file_versions
+from ai_backend.training.model_c_data import (
+    BATCH_ROWS,
+    CATEGORICAL_NUMBERS,
+    TARGETS,
+    encoded_sql,
+    feature_columns,
+    load_encoding,
+    month_end,
+    snapshot_validation_sources,
+    stage_month,
+    validate_target_basis,
+)
+from ai_backend.training.run_history import dataset_reference, dataset_version
+
+
+@dataclass(frozen=True)
+class PreparedModelCData:
+    """Staged files and category tables are valid only inside the preparation context."""
+
+    db: duckdb.DuckDBPyConnection
+    columns: tuple[str, ...]
+    staged: dict[str, Path]
+    train_files: list[str]
+    validation_features: dict[str, Path]
+    training_rows: dict[str, int]
+    validation_rows: dict[str, int]
+    target_basis: str
+    inputs: list[DatasetInput]
+    encoding: dict[str, list[str]]
+    categorical: list[str]
+
+    @property
+    def encoded_projection(self) -> tuple[str, str]:
+        return encoded_sql(self.columns, self.encoding)
+
+    def training_batches(self, target: str) -> pa.RecordBatchReader:
+        """Stream encoded features and observed labels for one regression target."""
+        if target not in TARGETS:
+            raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
+        fields, joins = self.encoded_projection
+        rows = self.db.sql(
+            f"SELECT {fields}, x.target_{target} FROM read_parquet(?) x {joins} "
+            f"WHERE x.target_{target} IS NOT NULL",
+            params=[self.train_files],
+        )
+        return rows.to_arrow_reader(BATCH_ROWS)
+
+
+@contextmanager
+def prepare_model_c_data(
+    dataset_dir: Path,
+    profile: str,
+    sources: dict[str, tuple[Path, Path]],
+    training: tuple[str, ...],
+    validation: tuple[str, ...],
+    *,
+    threads: int,
+    progress: Callable[[str], None] | None = None,
+    expected_datasets: dict[str, str] | None = None,
+) -> Iterator[PreparedModelCData]:
+    """Join the selected split once; keep all validation features for inventory scoring."""
+    months = (*training, *validation)
+    valid_start = date.fromisoformat(f"{validation[0]}-01")
+    valid_end = month_end(validation[-1])
+    with TemporaryDirectory(prefix="moduta-fit-") as tmp:
+        scratch = Path(tmp)
+        snapshots = snapshot_validation_sources(sources, validation, scratch)
+        local_sources = sources | snapshots
+        target_basis = validate_target_basis(local_sources, months)
+        columns = feature_columns([local_sources[month][0] for month in months])
+        with duckdb.connect(
+            config={
+                "temp_directory": str(scratch),
+                "memory_limit": duckdb_memory_limit(),
+                "threads": threads,
+            }
+        ) as db:
+            staged, counts, inputs = {}, {}, []
+            for month in months:
+                if progress is not None:
+                    progress(month)
+                staged[month] = scratch / f"{month}.parquet"
+                source = local_sources[month]
+                versions = file_versions(source)
+                version = dataset_version(
+                    profile,
+                    month,
+                    sources[month],
+                    dataset_dir,
+                    "training" if month in training else "validation",
+                    content_paths=snapshots.get(month),
+                )
+                if expected_datasets is not None and (
+                    expected_datasets.get(month) != dataset_reference(version)["sha256"]
+                ):
+                    raise ValueError(f"품질 확인 이후 {month} 학습셋이 변경됐습니다.")
+                inputs.append(version)
+                counts[month] = stage_month(
+                    db,
+                    source,
+                    staged[month],
+                    month,
+                    valid_start if month in training else valid_end,
+                    columns,
+                )
+                if file_versions(source) != versions:
+                    raise ValueError(
+                        f"학습 준비 중 {month} 입력 파일이 변경됐습니다. 다시 실행하세요."
+                    )
+
+            train_files = [str(staged[month]) for month in training]
+            encoding = load_encoding(db, train_files, columns)
+
+            def total_rows(selected: tuple[str, ...]) -> dict[str, int]:
+                return {
+                    target: sum(counts[m][target] for m in selected)
+                    for target in TARGETS
+                }
+
+            yield PreparedModelCData(
+                db=db,
+                columns=columns,
+                staged=staged,
+                train_files=train_files,
+                validation_features={
+                    month: snapshots[month][0] for month in validation
+                },
+                training_rows=total_rows(training),
+                validation_rows=total_rows(validation),
+                target_basis=target_basis,
+                inputs=inputs,
+                encoding=encoding,
+                categorical=[
+                    key
+                    for key in columns
+                    if key in encoding or key in CATEGORICAL_NUMBERS
+                ],
+            )
