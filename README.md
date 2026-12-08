@@ -139,6 +139,25 @@ CLI에서도 같은 기능을 실행할 수 있습니다. 예를 들어 기본 �
 uv run --locked python -m ai_backend.training.train_model_c --profile features-base --train-months 2024-01 --validation-start 2024-02 --validation-end 2024-02
 ```
 
+#### LightGBM 학습 설정
+
+학습 CLI와 Prefect의 새 워크플로우에 `--settings lightgbm.json`을 붙이면 파일의 설정을 네 회귀 모델에 공통 적용합니다. 생략한 값은 기본 설정을 사용합니다. 기본 손실함수는 절대오차(`regression_l1`), 반복 횟수는 120회, 시드는 42입니다. 아래 파일은 Huber 손실함수로 200회 학습하는 예입니다.
+
+```json
+{
+  "objective": "huber",
+  "alpha": 0.9,
+  "learning_rate": 0.05,
+  "rounds": 200,
+  "seed": 42,
+  "num_threads": 4
+}
+```
+
+손실함수는 `regression_l1`(절대오차), `regression`(제곱오차), `poisson`, `huber` 중에서 선택합니다. 기존 `--rounds`도 사용할 수 있습니다. 파일과 명령줄에 반복 횟수를 모두 지정하면 두 값이 같아야 합니다. 지원하는 파라미터와 범위는 [LightGBM 설정 정의](src/ai_backend/training/lightgbm_settings.py)에서 확인할 수 있습니다.
+
+학습 후 `manifest.json`의 `training_settings`와 MLflow의 **Parameters**에서 기본값을 포함한 적용값을 확인합니다. 사용한 LightGBM 버전도 함께 기록합니다. Prefect의 **이어 실행**은 저장한 설정을 사용합니다. 설정을 바꿔 비교하려면 새 워크플로우를 시작합니다.
+
 ### 학습 관리 업데이트 계획
 
 팀원은 각자 PC에서 NiceGUI를 실행하고 공유 Drive에서 같은 모델과 평가 결과를 조회합니다. 월별 학습셋 생성, LightGBM 학습, 저장 모델 재검증과 실행자 필터를 지원합니다. **워크플로우** 탭에서 이 과정을 한 번에 실행할 수 있습니다.

@@ -2,9 +2,11 @@ import asyncio
 import errno
 import json
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from uuid import UUID
 
 import duckdb
@@ -137,6 +139,7 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
             4,
             "tester",
             "워크플로우 테스트",
+            settings={"learning_rate": 0.03, "seed": 17},
         )
         job = create_workflow(root / "jobs", request)
         with prefect_test_harness():
@@ -230,6 +233,11 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
             assert output.name == job.model_id
             shared_run = read_model_run(output, "테스트")
             assert len(shared_run.files) == 4
+            settings = completed["request"]["settings"]
+            assert settings == shared_run.manifest["training_settings"]
+            assert settings["learning_rate"] == 0.03
+            assert settings["seed"] == 17
+            assert settings["rounds"] == 4
             report = saved_report(shared_run)
             assert report["monthly"].keys() == {"2024-06"}
             assert report["inventory_comparison"]["overall"]["samples"] == 1
@@ -246,6 +254,65 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
                 and states[1].is_failed()
                 and states[2].is_completed()
             )
+
+
+def test_workflow_checks_resolved_settings_before_reusing_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = WorkflowRequest(
+        str(tmp_path),
+        str(tmp_path),
+        str(tmp_path),
+        str(tmp_path),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        False,
+        4,
+    )
+    job = create_workflow(tmp_path / "jobs", request)
+    persisted = WorkflowRequest(**job.read()["request"])
+    model_manifest = {
+        "run_id": job.model_id,
+        "rounds": 4,
+        "training_settings": persisted.settings.copy(),
+        "datasets": [
+            {
+                "name": f"{request.profile}/2024-05",
+                "context": "training",
+                "sha256": "train",
+            },
+            {
+                "name": f"{request.profile}/2024-06",
+                "context": "validation",
+                "sha256": "valid",
+            },
+        ],
+    }
+    run = SimpleNamespace(
+        manifest=model_manifest,
+        algorithm="lightgbm",
+        profile=request.profile,
+        training_months=("2024-05",),
+        validation_months=("2024-06",),
+    )
+    monkeypatch.setattr(training_pipeline, "read_model_run", lambda *_: run)
+    datasets = {"2024-05": "train", "2024-06": "valid"}
+    assert (
+        training_pipeline.checked_model(job, persisted, datasets).name == job.model_id
+    )
+    changed = replace(
+        persisted,
+        settings={**persisted.settings, "seed": persisted.settings["seed"] + 1},
+    )
+    with pytest.raises(ValueError, match="요청 설정"):
+        training_pipeline.checked_model(job, changed, datasets)
+    # Older workflows can resume with their original round-only manifest.
+    del model_manifest["training_settings"]
+    with pytest.raises(ValueError, match="요청 설정"):
+        training_pipeline.checked_model(job, persisted, datasets)
+    assert training_pipeline.checked_model(job, request, datasets).name == job.model_id
 
 
 def test_workflow_keeps_previous_record_and_cleans_up_on_close_error(

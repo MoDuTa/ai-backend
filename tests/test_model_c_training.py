@@ -1,5 +1,6 @@
 import json
 import shutil
+import sys
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -27,6 +28,7 @@ from ai_backend.training.build_targets import (
     RECORDED_TARGET_BASIS,
 )
 from ai_backend.training.evaluate_model_c import evaluate_saved_model, restore_xgboost
+from ai_backend.training.lightgbm_settings import resolve_lightgbm_settings
 from ai_backend.training.model_c_data import TARGETS, validation_months
 from ai_backend.training.model_c_preparation import prepare_model_c_data
 from ai_backend.training.model_catalog import (
@@ -49,6 +51,9 @@ from ai_backend.training.train_model_c import (
     load_reports,
     score_model_c,
     train_model_c,
+)
+from ai_backend.training.train_model_c import (
+    main as train_cli,
 )
 from ai_backend.ui.model_validation import saved_key, scan_validation_sources
 
@@ -135,6 +140,65 @@ def test_prepared_months_support_multiple_fits_without_source_files(
             assert scores["overall"]["inventory_60"]["samples"] == 1
     assert prepared_months == ["2024-01", "2024-02"]
     assert not scratch.exists()
+
+
+def test_cli_settings_match_boosters_manifest_and_mlflow(tmp_path, monkeypatch):
+    datasets, _ = make_training_fixture(tmp_path)
+    models = tmp_path / "models"
+    tracking = tmp_path / "tracking"
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tracking))
+    monkeypatch.delenv("MODUTA_DRIVE_ROOT", raising=False)
+    config = {
+        "objective": "huber",
+        "alpha": 0.8,
+        "learning_rate": 0.06,
+        "seed": 51,
+        "num_threads": 1,
+        "rounds": 3,
+    }
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_model_c",
+            "--profile",
+            "features-base",
+            "--train-months",
+            "2024-01",
+            "--validation-start",
+            "2024-02",
+            "--validation-end",
+            "2024-02",
+            "--dataset-dir",
+            str(datasets),
+            "--models-dir",
+            str(models),
+            "--settings",
+            str(settings_file),
+        ],
+    )
+    train_cli()
+    (folder,) = models.glob("run-*")
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    expected = resolve_lightgbm_settings(config)
+    assert manifest["training_settings"] == expected
+    assert manifest["rounds"] == 3
+    assert manifest["lightgbm_version"] == lgb.__version__
+    params = tracking_client(tracking).get_run(manifest["mlflow_run_id"]).data.params
+    assert {key: params[key] for key in expected} == {
+        key: str(value) for key, value in expected.items()
+    }
+    assert params["lightgbm_version"] == lgb.__version__
+    for target in TARGETS:
+        raw = (folder / manifest["models"][target]).read_text(encoding="utf-8")
+        booster = lgb.Booster(model_str=raw)
+        assert booster.current_iteration() == 3
+        assert booster.dump_model()["objective"] == "huber"
+        for key in ("alpha", "learning_rate", "seed", "num_threads"):
+            assert f"[{key}: {config[key]}]" in raw
 
 
 def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:

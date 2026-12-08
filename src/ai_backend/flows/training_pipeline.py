@@ -4,6 +4,7 @@ import argparse
 import errno
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import asdict
 from datetime import date, timedelta
 from pathlib import Path, PurePosixPath
 from socket import create_connection
@@ -51,6 +52,7 @@ from ai_backend.preprocessing.rental_10min import (
 )
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
 from ai_backend.training.lightgbm_io import load_lightgbm_model
+from ai_backend.training.lightgbm_settings import load_lightgbm_settings
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import (
     Operator,
@@ -61,7 +63,6 @@ from ai_backend.training.run_history import (
 )
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
-    DEFAULT_ROUNDS,
     Selection,
     train_model_c,
 )
@@ -306,8 +307,18 @@ def checked_model(
         (item["name"], item["context"]): item["sha256"]
         for item in run.manifest.get("datasets", [])
     }
+    # Legacy requests and bundles only recorded rounds. A new request must have
+    # a bundle that records its complete settings before it can reuse or publish it.
+    if "training_settings" in run.manifest:
+        settings_match = (
+            run.manifest["training_settings"]
+            == request.with_resolved_settings().settings
+        )
+    else:
+        settings_match = request.settings is None
     if (
-        run.algorithm != "lightgbm"
+        not settings_match
+        or run.algorithm != "lightgbm"
         or run.profile != request.profile
         or run.training_months != training
         or run.validation_months != validation
@@ -335,6 +346,7 @@ def train_workflow_model(
             inventory_dir=drive / INVENTORY_COUNTS,
             rental_dir=drive / RENTAL_COUNTS,
             rounds=request.rounds,
+            settings=request.settings,
             progress=lambda event: job.update_step("train", message=event.message),
             operator=request.operator,
             tracking_dir=Path(request.tracking),
@@ -366,6 +378,11 @@ def validate_and_publish(
             raise ValueError(
                 "검증 기간의 지표 또는 완료된 MLflow 기록을 확인할 수 없습니다."
             )
+        settings = run.manifest.get("training_settings")
+        if settings is not None and any(
+            export["params"].get(key) != str(value) for key, value in settings.items()
+        ):
+            raise ValueError("MLflow와 저장 모델의 학습 설정이 일치하지 않습니다.")
         for target, path in run.files.items():
             model = load_lightgbm_model(path)
             if model.feature_name() != list(run.columns):
@@ -392,6 +409,11 @@ def training_workflow(root: str, job_id: str) -> str:
     data = job.read()
     job.update(prefect_runs=[*data["prefect_runs"], str(flow_run.id)])
     request = WorkflowRequest(**data["request"])
+    if request.settings is None and not (Path(request.models) / job.model_id).exists():
+        # A legacy workflow reaching training for the first time needs a pinned
+        # configuration for future retries, just like a newly created workflow.
+        request = request.with_resolved_settings()
+        job.update(request=asdict(request))
     training, validation = request.months()
     months = (*training, *validation)
     for month in months:
@@ -446,22 +468,42 @@ def main() -> None:
     parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
     parser.add_argument("--resume")
     parser.add_argument("--drive-root", type=Path)
-    parser.add_argument("--dataset-dir", type=Path, default=Path("data/training_sets"))
-    parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
+    parser.add_argument("--dataset-dir", type=Path)
+    parser.add_argument("--models-dir", type=Path)
     parser.add_argument("--train-months", nargs="+")
     parser.add_argument("--validation-start")
     parser.add_argument("--validation-end")
     parser.add_argument(
         "--features",
         nargs="*",
-        default=[],
         help="기본 피처 이름 또는 등록된 custom_ ID",
     )
     parser.add_argument("--prepare-missing", action="store_true")
-    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
+    parser.add_argument("--rounds", type=int)
+    parser.add_argument("--settings", type=Path, help="LightGBM 학습 설정 JSON 경로")
     args = parser.parse_args()
     try:
         if args.resume:
+            if (
+                any(
+                    value is not None
+                    for value in (
+                        args.settings,
+                        args.rounds,
+                        args.drive_root,
+                        args.dataset_dir,
+                        args.models_dir,
+                        args.train_months,
+                        args.validation_start,
+                        args.validation_end,
+                        args.features,
+                    )
+                )
+                or args.prepare_missing
+            ):
+                parser.error(
+                    "--resume은 저장된 요청을 사용합니다. 변경할 설정은 새 실행에 지정하세요."
+                )
             job = WorkflowRecord(args.workflow_dir.resolve(), args.resume)
         else:
             if not all(
@@ -478,17 +520,20 @@ def main() -> None:
                 args.workflow_dir,
                 WorkflowRequest(
                     str(args.drive_root.resolve()),
-                    str(args.dataset_dir.resolve()),
-                    str(args.models_dir.resolve()),
+                    str((args.dataset_dir or Path("data/training_sets")).resolve()),
+                    str((args.models_dir or DEFAULT_MODELS_DIR).resolve()),
                     str(local_tracking_dir().resolve()),
                     tuple(args.train_months),
                     args.validation_start,
                     args.validation_end,
-                    tuple(args.features),
+                    tuple(args.features or ()),
                     args.prepare_missing,
                     args.rounds,
                     operator.id,
                     operator.name,
+                    settings=load_lightgbm_settings(args.settings)
+                    if args.settings
+                    else None,
                 ),
             )
         print(f"워크플로우 ID · {job.id}", flush=True)

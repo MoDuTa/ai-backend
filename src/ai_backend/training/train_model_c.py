@@ -4,7 +4,7 @@ import argparse
 import json
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -15,8 +15,14 @@ from uuid import uuid4
 import duckdb
 import lightgbm as lgb
 import numpy as np
+from mlflow.entities import Param
 
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.training.lightgbm_settings import (
+    DEFAULT_ROUNDS,
+    load_lightgbm_settings,
+    resolve_lightgbm_settings,
+)
 from ai_backend.training.model_c_data import (
     TARGETS,
     read_target_basis,
@@ -46,16 +52,7 @@ MODEL_LABELS = {
     "rental_30_60": "30~60분 대여",
     "return_30_60": "30~60분 반납",
 }
-DEFAULT_ROUNDS = 120
 DEFAULT_MODELS_DIR = Path("data/models/model_c")
-LIGHTGBM_PARAMS = {
-    "objective": "regression_l1",
-    "metric": "mae",
-    "seed": 42,
-    "force_col_wise": True,
-    "verbosity": -1,
-    "min_data_in_leaf": 20,
-}
 
 
 @dataclass(frozen=True)
@@ -78,7 +75,7 @@ def fit_regressor(
     data: PreparedModelCData,
     target: str,
     rounds: int,
-    threads: int,
+    engine_params: dict,
     callback: Callable,
 ) -> lgb.Booster:
     count = data.training_rows[target]
@@ -99,7 +96,7 @@ def fit_regressor(
             )
             offset = end
         return lgb.train(
-            {**LIGHTGBM_PARAMS, "num_threads": threads},
+            engine_params,
             lgb.Dataset(
                 matrix,
                 label=labels,
@@ -114,11 +111,14 @@ def fit_regressor(
 def fit_model_c(
     data: PreparedModelCData,
     *,
-    rounds: int,
-    threads: int,
+    settings: Mapping | None = None,
+    rounds: int | None = None,
+    threads: int | None = None,
     report: Callable[[Progress], None],
 ) -> dict[str, lgb.Booster]:
     """Fit one four-target bundle without reading Drive or publishing model files."""
+    engine_params = resolve_lightgbm_settings(settings, rounds=rounds, threads=threads)
+    rounds = engine_params.pop("rounds")
     models = {}
     for index, target in enumerate(TARGETS):
         title = MODEL_LABELS[target]
@@ -136,7 +136,9 @@ def fit_model_c(
                     )
                 )
 
-        models[target] = fit_regressor(data, target, rounds, threads, fit_progress)
+        models[target] = fit_regressor(
+            data, target, rounds, engine_params, fit_progress
+        )
     return models
 
 
@@ -171,7 +173,8 @@ def train_model_c(
     *,
     inventory_dir: Path | None = None,
     rental_dir: Path | None = None,
-    rounds: int = DEFAULT_ROUNDS,
+    rounds: int | None = None,
+    settings: Mapping | None = None,
     progress: Callable[[Progress], None] | None = None,
     operator: Operator | None = None,
     tracking_dir: Path | None = None,
@@ -183,7 +186,6 @@ def train_model_c(
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
     report = progress if progress is not None else lambda event: None
     training = tuple(sorted(set(selection.training)))
-    threads = min(4, os.cpu_count() or 1)
     created_at = datetime.now(timezone(timedelta(hours=9)))
     if run_id is None:
         run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
@@ -197,9 +199,7 @@ def train_model_c(
         "algorithm": "lightgbm",
         "profile": selection.profile,
         "training_months": ",".join(training),
-        "rounds": rounds,
-        **LIGHTGBM_PARAMS,
-        "num_threads": threads,
+        "lightgbm_version": lgb.__version__,
     }
     warning = None
     tracking = None
@@ -230,8 +230,17 @@ def train_model_c(
             )
         if tracking is not None:
             tracking.stage = "data"
-        if rounds < 1:
-            raise ValueError("학습 반복 횟수는 1 이상이어야 합니다.")
+        training_settings = resolve_lightgbm_settings(settings, rounds=rounds)
+        threads = training_settings["num_threads"]
+        if tracking is not None:
+            with record_history():
+                tracking.client.log_batch(
+                    tracking.id,
+                    params=[
+                        Param(key, str(value))
+                        for key, value in training_settings.items()
+                    ],
+                )
         sources = output_profiles(dataset_dir).get(selection.profile, {})
         validation = validation_months(
             training, selection.validation_start, selection.validation_end, set(sources)
@@ -272,7 +281,7 @@ def train_model_c(
 
             if tracking is not None:
                 tracking.stage = "fit"
-            models = fit_model_c(data, rounds=rounds, threads=threads, report=report)
+            models = fit_model_c(data, settings=training_settings, report=report)
             if tracking is not None:
                 tracking.stage = "score"
             metrics = score_model_c(
@@ -312,7 +321,9 @@ def train_model_c(
             "training_months": training,
             "validation_months": validation,
             "target_basis": data.target_basis,
-            "rounds": rounds,
+            "rounds": training_settings["rounds"],
+            "training_settings": training_settings,
+            "lightgbm_version": lgb.__version__,
             "feature_columns": data.columns,
             "categorical": data.categorical,
             "category_values": data.encoding,
@@ -385,7 +396,10 @@ def main() -> None:
     parser.add_argument(
         "--drive-root", type=Path, help="완료 실행을 게시할 공유 Drive bike-ai 폴더"
     )
-    parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS)
+    parser.add_argument("--settings", type=Path, help="LightGBM 학습 설정 JSON 파일")
+    parser.add_argument(
+        "--rounds", type=int, help=f"부스팅 반복 횟수 (기본 {DEFAULT_ROUNDS})"
+    )
     args = parser.parse_args()
     selection = Selection(
         args.profile,
@@ -404,6 +418,7 @@ def main() -> None:
             inventory_dir=args.inventory_dir,
             rental_dir=args.rental_dir,
             rounds=args.rounds,
+            settings=load_lightgbm_settings(args.settings) if args.settings else None,
             progress=lambda event: print(event.message, flush=True),
             share_drive=drive_root,
         )

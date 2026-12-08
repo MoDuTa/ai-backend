@@ -3,7 +3,7 @@
 import json
 import os
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,6 +13,7 @@ from uuid import uuid4
 from ai_backend.features.custom_features import load_custom_features
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.registry import FEATURE_LABELS
+from ai_backend.training.lightgbm_settings import resolve_lightgbm_settings
 from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.run_history import Operator
 
@@ -43,9 +44,15 @@ class WorkflowRequest:
     end: str
     features: tuple[str, ...]
     prepare_missing: bool
-    rounds: int
+    rounds: int | None = None
     operator_id: str = ""
     operator_name: str = ""
+    settings: dict | None = None
+
+    def with_resolved_settings(self) -> "WorkflowRequest":
+        """Pin defaults, including machine-dependent thread count, when the job is created."""
+        settings = resolve_lightgbm_settings(self.settings, rounds=self.rounds)
+        return replace(self, rounds=settings["rounds"], settings=settings)
 
     @property
     def profile(self) -> str:
@@ -138,8 +145,9 @@ def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
         FEATURE_LABELS.keys()
         | load_custom_features(Path(request.drive), request.features).keys()
     )
-    if request.rounds < 1 or set(request.features) - known:
-        raise ValueError("학습 반복 횟수와 선택 피처를 확인하세요.")
+    if set(request.features) - known:
+        raise ValueError("선택한 학습 피처를 확인하세요.")
+    request = request.with_resolved_settings()
     training, validation = request.months()
     created = now()
     job = WorkflowRecord(
