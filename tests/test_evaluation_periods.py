@@ -16,6 +16,20 @@ from ai_backend.training.run_history import read_run_export
 from ai_backend.training.train_model_c import Selection, train_model_c
 
 
+def april_from_march(third: Path) -> Path:
+    fourth = third.with_name("2024-04")
+    fourth.mkdir()
+    with duckdb.connect() as db:
+        for filename in ("targets.parquet", "features.parquet"):
+            db.sql(
+                "SELECT * REPLACE (prediction_at_kst + INTERVAL '1 month' AS prediction_at_kst) "
+                "FROM read_parquet(?)",
+                params=[str(third / filename)],
+            ).write_parquet(str(fourth / filename))
+    (fourth / "manifest.json").write_bytes((third / "manifest.json").read_bytes())
+    return fourth
+
+
 def test_only_months_after_model_selection_qualify_as_independent_test() -> None:
     run = ModelRun(
         Path("run-example"),
@@ -48,6 +62,15 @@ def test_only_months_after_model_selection_qualify_as_independent_test() -> None
     with pytest.raises(ValueError, match="평가 구분"):
         evaluation_months(run, "2024-04", "2024-04", available, "invalid")
 
+    # Earlier exact refits may only carry the original Study's nested months.
+    old_refit = replace(
+        run, manifest={"tuning_origin": {"validation_months": ["2024-03"]}}
+    )
+    with pytest.raises(ValueError, match="2024-03"):
+        evaluation_months(
+            old_refit, "2024-03", "2024-03", available, "independent_test"
+        )
+
     legacy = replace(run, validation_months=(), manifest={})
     assert evaluation_months(legacy, "2024-02", "2024-02", available) == ("2024-02",)
     for unknown in (legacy, replace(run, training_months=())):
@@ -55,6 +78,48 @@ def test_only_months_after_model_selection_qualify_as_independent_test() -> None
             evaluation_months(
                 unknown, "2024-04", "2024-04", available, "independent_test"
             )
+
+
+def test_reused_trial_month_is_preserved_when_final_validation_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, _ = make_training_fixture(tmp_path)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    folder = train_model_c(
+        datasets,
+        tmp_path / "models",
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        rounds=2,
+        tuning_validation_months=("2024-03",),
+        tracking_dir=tmp_path / "tracking",
+        share_drive=drive,
+    )
+    remote = drive / "models" / "lightgbm" / folder.name
+    for location in (folder, remote):
+        model = read_model_run(location, "local" if location == folder else "Drive")
+        assert model.validation_months == ("2024-02",)
+        assert model.manifest["tuning_validation_months"] == ["2024-03"]
+        assert "tuning_origin" not in model.manifest
+        params = read_run_export(location)["params"]
+        assert params["tuning_validation_months"] == "2024-03"
+        assert params["validation_months"] == "2024-02"
+
+    shared = read_model_run(remote, "Drive")
+    march = evaluate_saved_model(shared, datasets, "2024-03", "2024-03")
+    assert march["evaluation_kind"] == "revalidation"
+    assert march["model_validation_months"] == ["2024-02", "2024-03"]
+    with pytest.raises(ValueError, match="2024-03"):
+        evaluate_saved_model(
+            shared, datasets, "2024-03", "2024-03", evaluation_kind="independent_test"
+        )
+    april_from_march(datasets / shared.profile / "2024-03")
+    april = evaluate_saved_model(
+        shared, datasets, "2024-04", "2024-04", evaluation_kind="independent_test"
+    )
+    assert april["evaluation_months"] == ["2024-04"]
+    assert april["selection_score"] is not None
 
 
 def test_independent_test_records_only_future_data_as_test_input(
@@ -162,15 +227,7 @@ def test_independent_test_requires_one_known_matching_target_basis(
         "local",
     )
     third = datasets / model.profile / "2024-03"
-    fourth = third.with_name("2024-04")
-    fourth.mkdir()
-    with duckdb.connect() as db:
-        for filename in ("targets.parquet", "features.parquet"):
-            db.sql(
-                "SELECT * REPLACE (prediction_at_kst + INTERVAL '1 month' AS prediction_at_kst) "
-                "FROM read_parquet(?)",
-                params=[str(third / filename)],
-            ).write_parquet(str(fourth / filename))
+    fourth = april_from_march(third)
     marker = fourth / "manifest.json"
     for basis, match in [
         (None, "확인할 수 없는 월"),

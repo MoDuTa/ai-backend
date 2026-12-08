@@ -14,7 +14,7 @@ from ai_backend.training.evaluation_context import (
     comparison_context_from_references,
 )
 from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
-from ai_backend.training.model_c_data import TARGETS, read_target_basis
+from ai_backend.training.model_c_data import TARGETS, parse_months, read_target_basis
 from ai_backend.training.model_c_metrics import (
     METRICS,
     SELECTION_METRICS,
@@ -22,6 +22,7 @@ from ai_backend.training.model_c_metrics import (
 )
 from ai_backend.training.run_history import Operator
 from ai_backend.training.tuning_comparison import comparison_model
+from ai_backend.training.tuning_origin import tuning_validation_periods
 
 ALGORITHMS = {"lightgbm": "LightGBM", "catboost": "CatBoost", "xgboost": "XGBoost"}
 EVALUATION_LABELS = {
@@ -54,6 +55,13 @@ class ModelRun:
     @property
     def version(self) -> str:
         return self.folder.name
+
+    @property
+    def tuning_validation_months(self) -> tuple[str, ...]:
+        return tuning_validation_periods(
+            self.manifest.get("tuning_validation_months", []),
+            self.manifest.get("tuning_origin"),
+        )
 
     @cached_property
     def identity(self) -> str:
@@ -122,15 +130,6 @@ def read_json(path: Path) -> dict:
     if not isinstance(content, dict):
         raise TypeError(f"JSON 객체를 읽을 수 없습니다. {path.name}")
     return content
-
-
-def parse_months(values: object) -> tuple[str, ...]:
-    if not isinstance(values, list) or any(
-        not isinstance(month, str) or not MONTH_PATTERN.fullmatch(month)
-        for month in values
-    ):
-        raise ValueError("모델의 월 정보가 YYYY-MM 배열 형식이어야 합니다.")
-    return tuple(sorted(set(values)))
 
 
 def read_model_run(folder: Path, source: str) -> ModelRun:

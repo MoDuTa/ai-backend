@@ -169,7 +169,6 @@ def dashboard(
     available_months: dict[str, dict[str, set[str]]] = {}
     month_draft = MonthDraft()
     settings = TrainingSettingsState()
-    recommendation: tuple[dict, dict] | None = None
     busy = False
     operator = Operator.configured()
     tracking_dir = local_tracking_dir()
@@ -275,15 +274,15 @@ def dashboard(
         )
 
     def apply_trial(report: dict, trial: dict) -> None:
-        nonlocal recommendation
         if busy or region_field.value != SEOUL:
             return
         try:
-            settings.load_trial(report["algorithm"], trial["training_settings"])
+            settings.load_trial(
+                report["algorithm"], trial["training_settings"], source=(report, trial)
+            )
         except (KeyError, ValueError) as exc:
             ui.notify(f"추천 설정을 불러올 수 없습니다. {exc}", type="warning")
             return
-        recommendation = (report, trial)
         selection_metric.set_value(report["selection_metric"])
         redraw_settings()
         ui.run_javascript(
@@ -308,15 +307,6 @@ def dashboard(
             f"getHtmlElement({tuning_view.container.id})?.scrollIntoView()"
         )
 
-    def uses_recommendation(effective: dict | None) -> bool:
-        if not recommendation or settings.mode != "custom":
-            return False
-        report, trial = recommendation
-        return (
-            settings.algorithm == report["algorithm"]
-            and effective == trial["training_settings"]
-        )
-
     def matches_study(study: dict) -> bool:
         return (
             selection is not None
@@ -329,6 +319,7 @@ def dashboard(
         )
 
     def restore_study_inputs() -> None:
+        recommendation = settings.recommendation
         if busy or not recommendation:
             return
         study, _ = recommendation
@@ -409,18 +400,20 @@ def dashboard(
             effective = None
             planned_fits.set_text("입력 확인")
         planned_row.set_visibility(tuning)
-        reused = uses_recommendation(effective)
-        preset_label.set_visibility(reused)
-        same_inputs = reused and matches_study(recommendation[0])
-        restore_button.set_visibility(reused and not same_inputs)
-        if reused:
+        recommendation = settings.recommendation
+        preset_label.set_visibility(recommendation is not None)
+        restore_button.set_visibility(False)
+        if recommendation is not None:
             study, trial = recommendation
+            same_inputs = matches_study(study)
+            exact_trial = same_inputs and effective == trial["training_settings"]
+            restore_button.set_visibility(not same_inputs)
             preset_label.set_text(
                 f"불러온 설정 · {study['study_id']} · Trial {trial['number']}"
                 + (
                     " · 재학습 시 데이터 버전 확인"
-                    if same_inputs
-                    else " · 현재 선택으로 실행하면 별도의 사용자 정의 모델로 기록됩니다."
+                    if exact_trial
+                    else f" · 사용자 정의 학습 · 튜닝 검증 월 {', '.join(study['validation_months'])}"
                 )
             )
         config_json.set_text(
@@ -482,11 +475,17 @@ def dashboard(
             share_drive=source_root,
         )
         origin = None
-        if uses_recommendation(effective):
+        study_months = ()
+        if recommendation := settings.recommendation:
             study, trial = recommendation
-            if matches_study(study):
+            study_months = tuple(study["validation_months"])
+            if effective == trial["training_settings"] and matches_study(study):
                 origin = await run.io_bound(trial_origin, study, trial["number"])
-        worker = asyncio.create_task(run.io_bound(train, tuning_origin=origin))
+        worker = asyncio.create_task(
+            run.io_bound(
+                train, tuning_origin=origin, tuning_validation_months=study_months
+            )
+        )
         try:
             while True:
                 try:
@@ -527,7 +526,7 @@ def dashboard(
                 drive, output_dir, region_field, training_datasets.refresh, set_source
             )
         with (
-            ui.tab_panel(training_tab),
+            ui.tab_panel(training_tab).mark("training-panel"),
             ui.element("main").classes("catalog-layout training-layout"),
         ):
             controls = ui.element("div").classes("training-column")

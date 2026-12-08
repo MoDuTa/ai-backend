@@ -33,7 +33,9 @@ def comparison_model(manifest: dict) -> dict | None:
     origin = manifest.get("tuning_origin")
     if origin is None:
         # Defaults such as thread count depend on the PC that trained the model.
-        if settings != manifest.get("default_training_settings"):
+        if manifest.get("tuning_validation_months") or settings != manifest.get(
+            "default_training_settings"
+        ):
             return None
         role = "default"
     elif has_trial_reference(origin):

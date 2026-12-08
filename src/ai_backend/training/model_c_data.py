@@ -27,6 +27,15 @@ TARGET_BASIS_LABELS = {
 }
 
 
+def parse_months(values: object) -> tuple[str, ...]:
+    if not isinstance(values, list) or any(
+        not isinstance(month, str) or not MONTH_PATTERN.fullmatch(month)
+        for month in values
+    ):
+        raise ValueError("모델의 월 정보가 YYYY-MM 배열 형식이어야 합니다.")
+    return tuple(sorted(set(values)))
+
+
 def month_end(month: str) -> date:
     return (date.fromisoformat(f"{month}-01") + timedelta(days=32)).replace(day=1)
 

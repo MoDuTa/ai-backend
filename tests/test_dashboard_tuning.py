@@ -10,7 +10,7 @@ from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
 from prefect.testing.utilities import prefect_test_harness
 from test_model_c_training import make_training_fixture
-from test_training_settings_ui import select_months
+from test_training_settings_ui import select_months, set_field
 
 from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.training import tune_model_c as tuner
@@ -242,4 +242,24 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
             [settings] = user.find(marker="trial-settings").elements
             assert json.loads(settings.text) == expected
 
+            # A changed final validation period and edited settings still use the
+            # recommendation chosen on February's data.
+            user.find(marker="apply-trial").click()
+            user.find(marker="restore-study-data").click()
+            await user.should_see("재학습 시 데이터 버전 확인")
+            with user.scope(marker="training-panel"):
+                for label in ("검증 종료 월", "검증 시작 월"):
+                    [field] = user.find(kind=ui.select, content=label).elements
+                    with user:
+                        field.set_value("2024-03")
+            set_field(user, "rounds", expected["rounds"] + 1)
+            await user.should_see("튜닝 검증 월 2024-02")
+            user.find(kind=ui.button, content="학습 시작").click()
+            await user.should_see("공유 Drive 게시 완료", retries=450)
+
     asyncio.run(inspect_shared_results())
+    [custom_folder] = [p for p in (pc_b / "models").glob("run-*") if p != folder]
+    custom = read_model_run(drive / "models" / "lightgbm" / custom_folder.name, "Drive")
+    assert custom.validation_months == ("2024-03",)
+    assert custom.tuning_validation_months == ("2024-02",)
+    assert "tuning_origin" not in custom.manifest

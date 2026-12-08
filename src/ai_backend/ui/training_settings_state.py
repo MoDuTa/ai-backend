@@ -38,6 +38,13 @@ class TrainingSettingsState:
         self.trial_input: str | int = 20
         self._search: dict[str, dict] = {}
         self._drafts: dict[str, dict[str, object]] = {}
+        self._recommendations: dict[str, tuple[dict, dict]] = {}
+
+    @property
+    def recommendation(self) -> tuple[dict, dict] | None:
+        if self.mode == "custom":
+            return self._recommendations.get(self.algorithm)
+        return None
 
     @property
     def schema(self) -> SettingsSchema:
@@ -111,7 +118,13 @@ class TrainingSettingsState:
             fixed_settings=draft["fixed_settings"],
         )
 
-    def load_trial(self, algorithm: str, settings: Mapping) -> None:
+    def load_trial(
+        self,
+        algorithm: str,
+        settings: Mapping,
+        *,
+        source: tuple[dict, dict] | None = None,
+    ) -> None:
         """Open exactly the saved training settings as an editable custom draft."""
         effective = resolve_training_settings(algorithm, settings)
         if settings != effective:
@@ -123,6 +136,10 @@ class TrainingSettingsState:
             if delta:
                 draft["delta"] = float(delta)
         self._drafts[algorithm] = draft
+        if source is None:
+            self._recommendations.pop(algorithm, None)
+        else:
+            self._recommendations[algorithm] = source
         self.set_algorithm(algorithm)
         self.set_mode("custom")
 
@@ -137,6 +154,7 @@ class TrainingSettingsState:
     def reset(self) -> None:
         """Reset only the selected algorithm's custom draft."""
         self._drafts.pop(self.algorithm, None)
+        self._recommendations.pop(self.algorithm, None)
 
     def resolved(self) -> dict:
         if self.mode == "optuna":

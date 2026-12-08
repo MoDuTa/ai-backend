@@ -62,7 +62,7 @@ from ai_backend.training.training_settings import (
     load_training_settings,
     resolve_training_settings,
 )
-from ai_backend.training.tuning_origin import origin_tags
+from ai_backend.training.tuning_origin import origin_tags, tuning_validation_periods
 from ai_backend.training.xgboost_adapter import (
     fit_xgboost_regressor,
     xgboost_scoring,
@@ -235,11 +235,15 @@ def train_model_c(
     expected_datasets: dict[str, str] | None = None,
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
+    tuning_validation_months: tuple[str, ...] = (),
 ) -> Path:
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
     report = progress if progress is not None else lambda event: None
     selection_metric = normalize_selection_metric(selection_metric)
     training = tuple(sorted(set(selection.training)))
+    study_months = tuning_validation_periods(
+        list(tuning_validation_months), tuning_origin
+    )
     created_at = datetime.now(timezone(timedelta(hours=9)))
     if run_id is None:
         run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
@@ -264,6 +268,8 @@ def train_model_c(
         "evaluation_kind": "training_validation",
         f"{algorithm}_version": library_version,
     }
+    if study_months:
+        params["tuning_validation_months"] = ",".join(study_months)
     warning = None
     tracking = None
 
@@ -460,6 +466,7 @@ def train_model_c(
             "training_rows": data.training_rows,
             "datasets": references,
             "default_training_settings": resolve_training_settings(algorithm),
+            **({"tuning_validation_months": study_months} if study_months else {}),
             **({"tuning_origin": tuning_origin} if tuning_origin is not None else {}),
             "models": model_files,
         }

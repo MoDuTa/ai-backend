@@ -168,13 +168,16 @@ def test_independent_evaluation_filters_months_and_runs_selected_metric(
                 "models": files,
                 "training_months": ["2024-01"],
                 "validation_months": ["2024-02"],
+                "tuning_validation_months": ["2024-03"],
                 "selection_metric": "rmse",
             }
         ),
         encoding="utf8",
     )
     model = read_model_run(folder, "로컬")
-    choices = {"features-base": dict.fromkeys(["2024-02", "2024-03", "2024-05"])}
+    choices = {
+        "features-base": dict.fromkeys(["2024-02", "2024-03", "2024-04", "2024-06"])
+    }
     roots = {str(tmp_path): ("로컬", choices)}
     monkeypatch.setattr(
         model_validation, "scan_validation_sources", lambda *_: ([model], 0, roots, {})
@@ -205,23 +208,25 @@ def test_independent_evaluation_filters_months_and_runs_selected_metric(
             [first] = user.find(kind=ui.select, content="검증 시작 월").elements
             [last] = user.find(kind=ui.select, content="검증 종료 월").elements
             [start] = user.find(kind=ui.button, content="검증 실행").elements
+            await user.should_see("튜닝 검증 월 · 2024-03")
             assert metric.value == "rmse" and first.value == "2024-02" and start.enabled
+            assert "2024-03" in first.options
             with user:
                 kind.set_value("independent_test")
                 metric.set_value("mse")
             assert (
-                first.options == ["2024-03", "2024-05"]
-                and first.value == last.value == "2024-03"
+                first.options == ["2024-04", "2024-06"]
+                and first.value == last.value == "2024-04"
             )
             with user:
-                last.set_value("2024-05")
+                last.set_value("2024-06")
             assert not start.enabled
             await user.should_see("학습셋이 없는 월")
             with user:
-                last.set_value("2024-03")
+                last.set_value("2024-04")
             user.find(kind=ui.button, content="검증 실행").click()
             await user.should_see("독립 테스트 완료")
-            assert captured == [("2024-03", "2024-03", "independent_test", "mse")]
+            assert captured == [("2024-04", "2024-04", "independent_test", "mse")]
             [selector] = user.find(marker="comparison-metric").elements
             assert selector.value == "mse"
 

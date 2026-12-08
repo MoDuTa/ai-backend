@@ -153,6 +153,7 @@ def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
     assert manifest["selection_metric"] == "rmse"
     assert manifest["datasets"] == study.user_attrs["datasets"]
     origin = manifest["tuning_origin"]
+    assert manifest["tuning_validation_months"] == origin["validation_months"]
     shared_study = read_shared_study(
         drive, origin["study_uuid"], origin["share_digest"]
     )

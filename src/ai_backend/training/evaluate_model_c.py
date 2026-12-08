@@ -38,7 +38,7 @@ from ai_backend.training.model_c_metrics import (
     lightgbm_scoring,
     normalize_selection_metric,
 )
-from ai_backend.training.model_catalog import ModelRun, parse_months, read_model_run
+from ai_backend.training.model_catalog import ModelRun, read_model_run
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
     Operator,
@@ -148,8 +148,7 @@ def restore_xgboost(run: ModelRun, threads: int) -> ScoringFeatures:
 
 def model_selection_months(run: ModelRun) -> tuple[str, ...]:
     """Include months used to select settings in an originating tuning study."""
-    tuning = parse_months(run.manifest.get("tuning_validation_months", []))
-    return tuple(sorted(set(run.validation_months).union(tuning)))
+    return tuple(sorted(set(run.validation_months).union(run.tuning_validation_months)))
 
 
 def evaluation_months(
@@ -190,7 +189,8 @@ def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
     snapshot = read_model_run(folder, run.source)
     if (
         snapshot.identity != run.identity
-        or model_selection_months(snapshot) != model_selection_months(run)
+        or snapshot.validation_months != run.validation_months
+        or snapshot.tuning_validation_months != run.tuning_validation_months
         or snapshot.manifest.get("selection_metric")
         != run.manifest.get("selection_metric")
         or snapshot.manifest.get("tuning_origin") != run.manifest.get("tuning_origin")

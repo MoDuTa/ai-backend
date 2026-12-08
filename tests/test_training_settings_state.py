@@ -197,7 +197,8 @@ def test_loading_a_recommendation_restores_all_native_settings(algorithm, overri
     state = TrainingSettingsState()
     state.set_mode("optuna")
     effective = resolve_training_settings(algorithm, {"rounds": 11, **overrides})
-    state.load_trial(algorithm, effective)
+    source = ({"validation_months": ["2024-03"]}, {"training_settings": effective})
+    state.load_trial(algorithm, effective, source=source)
     assert state.mode == "custom" and state.algorithm == algorithm
     assert state.resolved() == effective
     state.set_value("rounds", "12")
@@ -205,3 +206,14 @@ def test_loading_a_recommendation_restores_all_native_settings(algorithm, overri
     with pytest.raises(ValueError, match="전체"):
         state.load_trial(algorithm, {"rounds": 11})
     assert state.resolved()["rounds"] == 12
+    assert state.recommendation == source
+    state.set_mode("default")
+    assert state.recommendation is None
+    state.set_mode("custom")
+    other = "xgboost" if algorithm == "lightgbm" else "lightgbm"
+    state.set_algorithm(other)
+    assert state.recommendation is None
+    state.set_algorithm(algorithm)
+    assert state.recommendation == source
+    state.reset()
+    assert state.recommendation is None

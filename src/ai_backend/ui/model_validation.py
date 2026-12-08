@@ -207,6 +207,15 @@ def validation_workspace(
                 ui.label(f"{label} · {', '.join(months) or '기록 없음'}").classes(
                     "text-sm"
                 )
+            try:
+                selection_months = model_selection_months(item)
+                if study_months := item.tuning_validation_months:
+                    ui.label(f"튜닝 검증 월 · {', '.join(study_months)}").classes(
+                        "text-sm"
+                    )
+            except ValueError:
+                selection_months = ()
+                ui.label("튜닝 검증 월 기록을 확인할 수 없습니다.").classes("subtle")
             if rounds := item.manifest.get("rounds"):
                 ui.label(f"학습 반복 · {rounds}회").classes("subtle")
             datasets = item.manifest.get("datasets")
@@ -319,11 +328,6 @@ def validation_workspace(
                 .classes("w-full")
             )
             bar.set_visibility(False)
-
-        try:
-            selection_months = model_selection_months(item)
-        except ValueError:
-            selection_months = ()
 
         def can_evaluate() -> bool:
             available = roots.get(location.value, ("", ()))[1]

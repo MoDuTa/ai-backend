@@ -4,12 +4,23 @@ import re
 from copy import deepcopy
 from math import isfinite
 
+from ai_backend.training.model_c_data import parse_months
 from ai_backend.training.model_c_metrics import target_average
 
 # These are the same Study and Trial identifiers used for the tuning runs in MLflow.
 STUDY_ID = "moduta.study_id"
 STUDY_UUID = "moduta.study_uuid"
 TRIAL_NUMBER = "moduta.trial_number"
+
+
+def tuning_validation_periods(months: list, origin: dict | None) -> tuple[str, ...]:
+    """Preserve every recorded month that informed the choice of settings."""
+    recorded = parse_months(months)
+    if isinstance(origin, dict):
+        # Older exact refits recorded the Study's months inside tuning_origin.
+        study_months = parse_months(origin.get("validation_months", []))
+        return tuple(sorted(set(recorded).union(study_months)))
+    return recorded
 
 
 def trial_origin(report: dict, number: int) -> dict:

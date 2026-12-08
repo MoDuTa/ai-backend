@@ -123,6 +123,9 @@ def test_incompatible_models_or_samples_do_not_show_an_improvement(change):
 def test_only_complete_evidence_of_training_settings_and_data_can_establish_default():
     manifest = training_manifest()
     assert comparison_model(manifest)["role"] == "default"
+    assert (
+        comparison_model({**manifest, "tuning_validation_months": ["2024-03"]}) is None
+    )
     for key in (
         "training_settings",
         "default_training_settings",
