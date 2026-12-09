@@ -22,6 +22,7 @@ from ai_backend.features.dataset_catalog import (
 )
 from ai_backend.features.regions import REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
+from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator, local_tracking_dir
 from ai_backend.training.train_model_c import (
@@ -376,6 +377,7 @@ def dashboard(
             update_summary()
 
     def update_summary() -> None:
+        scratch_display.set_text(scratch_status())
         name = ALGORITHM_LABELS[settings.algorithm]
         algorithm_display.set_text(f"{name} · {MODE_LABELS[settings.mode]}")
         metric_display.set_text(selection_metric.value.upper())
@@ -574,6 +576,7 @@ def dashboard(
                 await refresh_validation()
         except (
             *HISTORY_ERRORS,
+            RuntimeError,
             ValueError,
             duckdb.Error,
             LightGBMError,
@@ -632,6 +635,13 @@ def dashboard(
                 summary_row("실행자", operator.label)
                 summary_row("MLflow", "로컬 추적")
                 drive_display = summary_row("저장 위치")
+                scratch_display = summary_row("임시 디스크", scratch_status())
+                ui.timer(
+                    5,
+                    lambda: (
+                        scratch_display.set_text(scratch_status()) if busy else None
+                    ),
+                )
                 with ui.expansion("실제 적용 설정", icon="code").classes("w-full"):
                     config_json = (
                         ui.label()

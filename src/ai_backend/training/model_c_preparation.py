@@ -14,6 +14,7 @@ from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import file_versions
+from ai_backend.scratch import scratch_root
 from ai_backend.training.model_c_data import (
     BATCH_ROWS,
     CATEGORICAL_NUMBERS,
@@ -102,7 +103,7 @@ def prepare_model_c_data(
     months = (*training, *validation)
     valid_start = date.fromisoformat(f"{validation[0]}-01")
     valid_end = month_end(validation[-1])
-    with TemporaryDirectory(prefix="moduta-fit-") as tmp:
+    with TemporaryDirectory(prefix="moduta-fit-", dir=scratch_root()) as tmp:
         scratch = Path(tmp)
         snapshots = snapshot_validation_sources(sources, validation, scratch)
         local_sources = sources | snapshots

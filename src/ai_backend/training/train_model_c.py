@@ -21,12 +21,18 @@ from mlflow.entities import Param, RunTag
 
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.regions import SEOUL
+from ai_backend.local_job import local_job
+from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.catboost_adapter import (
     CATBOOST_CATEGORY_ENCODING,
     CATBOOST_MISSING_TOKEN,
     catboost_scoring,
     fit_catboost_regressor,
     save_catboost_model,
+)
+from ai_backend.training.catboost_checkpoints import (
+    CatBoostCheckpoints,
+    catboost_checkpoints,
 )
 from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
@@ -107,7 +113,12 @@ def fit_lightgbm_regressor(
     columns = data.columns
     # 원시 행 전체를 pandas에 적재하지 않고 디스크 배열로 옮긴 후 LightGBM에 전달합니다.
     # 실패 시 traceback이 배열을 잡고 있어도 Windows에서 작업 폴더를 정리할 수 있어야 합니다.
-    with TemporaryFile() as features_file, TemporaryFile() as labels_file:
+    folder = scratch_root()
+    check_space(folder, count * (len(columns) + 1) * np.dtype(np.float32).itemsize)
+    with (
+        TemporaryFile(dir=folder) as features_file,
+        TemporaryFile(dir=folder) as labels_file,
+    ):
         matrix = np.memmap(
             features_file, mode="w+", dtype=np.float32, shape=(count, len(columns))
         )
@@ -141,6 +152,7 @@ def fit_model_c(
     rounds: int | None = None,
     threads: int | None = None,
     report: Callable[[Progress], None],
+    checkpoints: CatBoostCheckpoints | None = None,
 ) -> dict[str, ModelCRegressor]:
     """Fit one four-target bundle without reading Drive or publishing model files."""
     engine_params = resolve_training_settings(
@@ -155,6 +167,15 @@ def fit_model_c(
     models = {}
     for index, target in enumerate(TARGETS):
         title = MODEL_LABELS[target]
+        if (
+            checkpoints is not None
+            and (restored := checkpoints.restore(target)) is not None
+        ):
+            models[target] = restored
+            report(
+                Progress("fit", f"{title} 완료 모델 복원", index + 1, (index + 1) / 4)
+            )
+            continue
         report(Progress("fit", f"{title} 학습 데이터 준비 중", index, index / 4))
 
         def fit_progress(iteration, title=title, index=index):
@@ -168,7 +189,23 @@ def fit_model_c(
                     )
                 )
 
-        models[target] = fit_target(data, target, rounds, engine_params, fit_progress)
+        if checkpoints is None:
+            models[target] = fit_target(
+                data, target, rounds, engine_params, fit_progress
+            )
+        else:
+            with checkpoints.observe(
+                target, data.training_rows[target], len(data.columns)
+            ) as record:
+                models[target] = fit_catboost_regressor(
+                    data,
+                    target,
+                    rounds,
+                    engine_params,
+                    fit_progress,
+                    on_memory=record,
+                )
+                checkpoints.save(target, models[target])
     return models
 
 
@@ -218,6 +255,7 @@ def score_model_c(
     )
 
 
+@local_job()
 def train_model_c(
     dataset_dir: Path,
     models_dir: Path,
@@ -394,8 +432,30 @@ def train_model_c(
 
             if tracking is not None:
                 tracking.stage = "fit"
+            checkpoints = None
+            if algorithm == "catboost":
+                checkpoints = temporary.enter_context(
+                    catboost_checkpoints(
+                        models_dir,
+                        run_id,
+                        {
+                            "profile": selection.profile,
+                            "datasets": references,
+                            "target_basis": data.target_basis,
+                            "columns": data.columns,
+                            "categorical": data.categorical,
+                            "settings": training_settings,
+                            "encoding": CATBOOST_CATEGORY_ENCODING,
+                            "version": library_version,
+                        },
+                    )
+                )
             models = fit_model_c(
-                data, algorithm=algorithm, settings=training_settings, report=report
+                data,
+                algorithm=algorithm,
+                settings=training_settings,
+                report=report,
+                checkpoints=checkpoints,
             )
             if tracking is not None:
                 tracking.stage = "score"
@@ -618,6 +678,7 @@ def main() -> None:
         )
     except (
         *HISTORY_ERRORS,
+        RuntimeError,
         ValueError,
         duckdb.Error,
         lgb.basic.LightGBMError,

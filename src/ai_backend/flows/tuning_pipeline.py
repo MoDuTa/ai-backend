@@ -13,6 +13,7 @@ from prefect.settings import (
 )
 
 from ai_backend.flows.training_pipeline import IO_TASK, use_configured_api
+from ai_backend.local_job import local_job
 from ai_backend.training.run_history import Operator
 from ai_backend.training.train_model_c import Selection
 from ai_backend.training.tune_model_c import study_summary, tune_model_c
@@ -92,10 +93,12 @@ def search_trials(
     persist_result=False,
     validate_parameters=False,
 )
+@local_job()
 def tuning_workflow(study_name: str, **options) -> dict:
     return search_trials(study_name=study_name, **options)
 
 
+@local_job()
 def run_tuning_flow(
     dataset_dir: Path,
     selection: Selection,

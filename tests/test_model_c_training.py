@@ -3,7 +3,6 @@ import shutil
 import sys
 from dataclasses import replace
 from datetime import UTC, datetime
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zlib import crc32
@@ -326,6 +325,63 @@ def test_xgboost_bundle_preserves_predictions_with_unseen_categories(
     saved = json.loads((local / "metrics.json").read_text(encoding="utf-8"))
     assert scored["overall"] == saved["overall"]
     assert scored["overall"]["inventory_60"]["samples"] == 1
+
+
+def test_catboost_retry_recovers_only_intact_completed_targets(tmp_path, monkeypatch):
+    scratch = tmp_path / "scratch"
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(scratch))
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, _ = make_training_fixture(tmp_path)
+    models = tmp_path / "models"
+    args = (
+        datasets,
+        models,
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+    )
+    options = {
+        "algorithm": "catboost",
+        "settings": {"rounds": 2, "thread_count": 1},
+        "tracking_dir": tmp_path / "tracking",
+    }
+    targets = list(TARGETS)
+
+    def interrupt(event):
+        if event.stage == "fit" and event.fitted == 2:
+            raise RuntimeError("interrupt after two targets")
+
+    with pytest.raises(RuntimeError, match="interrupt after two targets"):
+        train_model_c(*args, **options, progress=interrupt)
+    assert not list(models.glob("run-*"))
+    checkpoint = next((models / ".catboost").glob("*/fit.lock")).parent
+    assert sorted(p.stem for p in checkpoint.glob("*.cbm")) == sorted(targets[:2])
+    (checkpoint / f"{targets[1]}.cbm").write_bytes(b"truncated")
+
+    progress = []
+    saved = train_model_c(*args, **options, progress=progress.append)
+    assert [
+        event.fitted for event in progress if "완료 모델 복원" in event.message
+    ] == [1]
+    events = [
+        json.loads(line)
+        for line in (models / ".catboost" / f"{saved.name}.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert [e["target"] for e in events if e["stage"] == "restored"] == targets[:1]
+    fits = [e for e in events if e["stage"] == "pool_ready"]
+    assert [e["target"] for e in fits] == targets[1:]
+    assert all(e["worker_rss_bytes"] > 0 and e["parent_rss_bytes"] > 0 for e in fits)
+    exports = [e for e in events if e["stage"] == "export_done"]
+    assert len(exports) == len(fits)
+    assert all(
+        Path(e["scratch_dir"]).parent == scratch
+        and e["tsv_bytes"] > 0
+        and e["disk_free_bytes"] > 0
+        for e in exports
+    )
+    assert list(scratch.iterdir()) == []
+    assert len(list(saved.glob("*.cbm"))) == 4
+    assert not list(checkpoint.glob("*.cbm"))
 
 
 def test_catboost_shared_bundle_restores_categories_and_predictions(
@@ -834,11 +890,7 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
     held_model = remote_model.with_suffix(".held")
     evaluation_scratch = (tmp_path / "모델 재검증").resolve()
     evaluation_scratch.mkdir()
-    monkeypatch.setattr(
-        evaluation_module,
-        "TemporaryDirectory",
-        partial(TemporaryDirectory, dir=evaluation_scratch),
-    )
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(evaluation_scratch))
 
     def restore_while_source_is_replaced(db, snapshot, threads):
         remote_model.rename(held_model)

@@ -42,6 +42,7 @@ from ai_backend.flows.workflow_state import (
     create_workflow,
     now,
 )
+from ai_backend.local_job import local_job
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.preprocessing.rental_10min import (
     csv_streams,
@@ -51,6 +52,7 @@ from ai_backend.preprocessing.rental_10min import (
     write_months,
 )
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
+from ai_backend.scratch import scratch_root
 from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
@@ -144,7 +146,7 @@ def aggregate_rental_month(drive: Path, month: str) -> None:
         with_previous = next(streams, None) is not None
     sources = {month, previous} if with_previous else {month}
     january = first if first.month == 1 and with_previous else None
-    with TemporaryDirectory(prefix="workflow-rentals-") as scratch:
+    with TemporaryDirectory(prefix="workflow-rentals-", dir=scratch_root()) as scratch:
         work = Path(scratch)
         versions = file_versions(tuple(paths))
         months = stage_counts(
@@ -568,6 +570,7 @@ def tune_workflow_settings(
     validate_parameters=False,
     log_prints=True,
 )
+@local_job()
 def training_workflow(root: str, job_id: str) -> str:
     job = WorkflowRecord(Path(root), job_id)
     data = job.read()
@@ -593,6 +596,7 @@ def training_workflow(root: str, job_id: str) -> str:
     return validate_and_publish(job, request, datasets)
 
 
+@local_job()
 def execute_workflow(job: WorkflowRecord) -> str:
     with output_lock(job.root / ".workflow.lock"):
         data = job.read()

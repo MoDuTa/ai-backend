@@ -1,13 +1,18 @@
 """Native categorical CatBoost training and inference for Model C bundles."""
 
+import json
+import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 import pyarrow as pa
-from catboost import CatBoostError, CatBoostRegressor, Pool
+from catboost import CatBoostError, CatBoostRegressor
 
+from ai_backend.scratch import check_space, scratch_root
+from ai_backend.training.catboost_worker import CANDIDATE_ERROR_EXIT
 from ai_backend.training.model_c_data import TARGETS, identifier
 from ai_backend.training.model_c_metrics import ScoringFeatures
 from ai_backend.training.model_c_preparation import PreparedModelCData
@@ -43,22 +48,28 @@ def fit_catboost_regressor(
     rounds: int,
     engine_params: dict,
     on_iteration: Callable[[int], None],
+    *,
+    on_memory: Callable[[dict], None] | None = None,
 ) -> CatBoostRegressor:
     if target not in TARGETS:
         raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
     fields = _feature_fields(data.columns, data.categorical, CATBOOST_CATEGORY_ENCODING)
 
-    class ProgressCallback:
-        def after_iteration(self, info):
-            on_iteration(info.iteration)
-            return True
-
     # DuckDB exports only observed labels for this target. CatBoost reads a
     # native Pool from disk without a second multi-month pandas representation.
-    with TemporaryDirectory(prefix="moduta-catboost-") as scratch:
+    with TemporaryDirectory(prefix="moduta-catboost-", dir=scratch_root()) as scratch:
         folder = Path(scratch)
         source = folder / "training.tsv"
         description = folder / "columns.cd"
+        free = check_space(folder)
+        if on_memory:
+            on_memory(
+                {
+                    "stage": "export_start",
+                    "scratch_dir": str(folder),
+                    "disk_free_bytes": free,
+                }
+            )
         rows = data.db.sql(
             f"SELECT x.target_{target}, {fields} FROM read_parquet(?) x "
             f"WHERE x.target_{target} IS NOT NULL",
@@ -73,22 +84,99 @@ def fit_catboost_regressor(
             "".join(f"{index}\t{kind}\n" for index, kind in enumerate(types)),
             encoding="utf-8",
         )
-        pool = Pool(
-            str(source),
-            column_description=str(description),
-            delimiter="\t",
-            thread_count=engine_params["thread_count"],
-        )
-        pool.set_feature_names(list(data.columns))
-        model = CatBoostRegressor(
-            iterations=rounds,
-            metadata={
+        request = {
+            "columns": data.columns,
+            "rounds": rounds,
+            "params": engine_params,
+            "metadata": {
                 _ENCODING_KEY: CATBOOST_CATEGORY_ENCODING,
                 _MISSING_KEY: CATBOOST_MISSING_TOKEN,
             },
-            **engine_params,
-        )
-        return model.fit(pool, callbacks=[ProgressCallback()])
+        }
+        (folder / "request.json").write_text(json.dumps(request), encoding="utf-8")
+        if on_memory:
+            on_memory(
+                {
+                    "stage": "export_done",
+                    "scratch_dir": str(folder),
+                    "tsv_bytes": source.stat().st_size,
+                    "disk_free_bytes": check_space(folder),
+                }
+            )
+        _run_worker(folder, target, on_iteration, on_memory)
+        if on_memory:
+            on_memory({"stage": "worker_exited"})
+        return CatBoostRegressor().load_model(str(folder / "model.cbm"))
+
+
+def _run_worker(
+    folder: Path,
+    target: str,
+    on_iteration: Callable[[int], None],
+    on_memory: Callable[[dict], None] | None,
+) -> None:
+    # Use a fresh interpreter without starting the dashboard or Prefect again.
+    # stderr goes to disk so native warnings cannot fill an unread pipe.
+    with (
+        (folder / "worker.log").open("w+b") as errors,
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "ai_backend.training.catboost_worker",
+                str(folder),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+        ) as worker,
+    ):
+        original_error = None
+        candidate_error = None
+        try:
+            if on_memory:
+                on_memory({"stage": "worker_started", "pid": worker.pid})
+            for line in worker.stdout:
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    # A broken worker protocol must interrupt the study.
+                    raise RuntimeError(
+                        "CatBoost 워커의 진행 메시지를 읽을 수 없습니다."
+                    ) from exc
+                if event["stage"] == "candidate_error":
+                    candidate_error = event["message"]
+                if event["stage"] == "worker_ready":
+                    worker.stdin.write(b"1")
+                    worker.stdin.flush()
+                if on_memory:
+                    on_memory(event)
+                if event["iteration"]:
+                    on_iteration(event["iteration"])
+            code = worker.wait()
+            if code == CANDIDATE_ERROR_EXIT and isinstance(candidate_error, str):
+                # Restore the native exception handled by Optuna's candidate boundary.
+                raise CatBoostError(candidate_error)
+            if code:
+                errors.seek(max(0, errors.tell() - 4096))
+                detail = errors.read().decode(errors="replace").strip()
+                raise RuntimeError(
+                    f"CatBoost {target} 작업 종료 (코드 {code}). {detail}"
+                )
+        except BaseException as exc:
+            original_error = exc
+            raise
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+            code = worker.wait()
+            if on_memory:
+                try:
+                    on_memory({"stage": "worker_exit", "exit_code": code})
+                except Exception as log_error:
+                    if original_error is None:
+                        raise
+                    original_error.add_note(f"종료 코드 {code} 기록 실패: {log_error}")
 
 
 def save_catboost_model(model: CatBoostRegressor, path: Path) -> None:
