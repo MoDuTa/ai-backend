@@ -11,15 +11,17 @@ import psutil
 
 from ai_backend.local_job import catboost_worker_lock
 
+CANDIDATE_ERROR_EXIT = 2
+
 
 def main(folder: Path) -> None:
-    from catboost import CatBoostRegressor, Pool
+    from catboost import CatBoostError, CatBoostRegressor, Pool
 
     request = json.loads((folder / "request.json").read_text(encoding="utf-8"))
     process = psutil.Process()
     rounds = request["rounds"]
 
-    def event(stage: str, iteration: int = 0) -> None:
+    def event(stage: str, iteration: int = 0, **details) -> None:
         print(
             json.dumps(
                 {
@@ -27,6 +29,7 @@ def main(folder: Path) -> None:
                     "iteration": iteration,
                     "pid": process.pid,
                     "worker_rss_bytes": process.memory_info().rss,
+                    **details,
                 }
             ),
             flush=True,
@@ -51,11 +54,15 @@ def main(folder: Path) -> None:
     )
     pool.set_feature_names(request["columns"])
     event("pool_ready")
-    model = CatBoostRegressor(
-        iterations=rounds, metadata=request["metadata"], **request["params"]
-    )
     event("fit_start")
-    model.fit(pool, callbacks=[ProgressCallback()])
+    try:
+        model = CatBoostRegressor(
+            iterations=rounds, metadata=request["metadata"], **request["params"]
+        )
+        model.fit(pool, callbacks=[ProgressCallback()])
+    except CatBoostError as exc:
+        event("candidate_error", message=str(exc))
+        raise SystemExit(CANDIDATE_ERROR_EXIT) from exc
     model.save_model(str(folder / "model.cbm"), format="cbm")
     event("model_saved")
 

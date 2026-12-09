@@ -12,6 +12,7 @@ import pyarrow as pa
 from catboost import CatBoostError, CatBoostRegressor
 
 from ai_backend.scratch import check_space, scratch_root
+from ai_backend.training.catboost_worker import CANDIDATE_ERROR_EXIT
 from ai_backend.training.model_c_data import TARGETS, identifier
 from ai_backend.training.model_c_metrics import ScoringFeatures
 from ai_backend.training.model_c_preparation import PreparedModelCData
@@ -128,24 +129,34 @@ def _run_worker(
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=errors,
-            text=True,
-            encoding="ascii",
         ) as worker,
     ):
         original_error = None
+        candidate_error = None
         try:
             if on_memory:
                 on_memory({"stage": "worker_started", "pid": worker.pid})
             for line in worker.stdout:
-                event = json.loads(line)
+                try:
+                    event = json.loads(line)
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    # A broken worker protocol must interrupt the study.
+                    raise RuntimeError(
+                        "CatBoost 워커의 진행 메시지를 읽을 수 없습니다."
+                    ) from exc
+                if event["stage"] == "candidate_error":
+                    candidate_error = event["message"]
                 if event["stage"] == "worker_ready":
-                    worker.stdin.write("1")
+                    worker.stdin.write(b"1")
                     worker.stdin.flush()
                 if on_memory:
                     on_memory(event)
                 if event["iteration"]:
                     on_iteration(event["iteration"])
             code = worker.wait()
+            if code == CANDIDATE_ERROR_EXIT and isinstance(candidate_error, str):
+                # Restore the native exception handled by Optuna's candidate boundary.
+                raise CatBoostError(candidate_error)
             if code:
                 errors.seek(max(0, errors.tell() - 4096))
                 detail = errors.read().decode(errors="replace").strip()

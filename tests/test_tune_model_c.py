@@ -11,11 +11,52 @@ from test_model_c_training import make_training_fixture
 from ai_backend.training import model_c_preparation
 from ai_backend.training import train_model_c as model_training
 from ai_backend.training import tune_model_c as tuning
+from ai_backend.training.catboost_adapter import _run_worker
 from ai_backend.training.model_c_data import TARGETS
 from ai_backend.training.train_model_c import Selection
 from ai_backend.training.training_settings import resolve_training_settings
 from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.training.tuning_space import build_tuning_space
+
+
+@pytest.mark.parametrize(
+    "worker_fault", [False, True], ids=["bad-candidate", "broken-worker"]
+)
+def test_catboost_study_classifies_subprocess_errors(
+    tmp_path, monkeypatch, worker_fault
+):
+    datasets, _ = make_training_fixture(tmp_path)
+    fit = model_training.fit_catboost_regressor
+    attempted = []
+
+    def fit_with_first_error(data, target, rounds, params, progress):
+        attempted.append(target)
+        if len(attempted) == 1:
+            if worker_fault:
+                # No request.json: worker initialization really exits abnormally.
+                _run_worker(tmp_path, target, progress, None)
+            params = {**params, "loss_function": "InvalidCandidateLoss"}
+        return fit(data, target, rounds, params, progress)
+
+    monkeypatch.setattr(model_training, "fit_catboost_regressor", fit_with_first_error)
+    args = (
+        datasets,
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        build_tuning_space(
+            "catboost", ranges={}, fixed_settings={"rounds": 1, "num_threads": 1}
+        ),
+    )
+    if worker_fault:
+        with pytest.raises(RuntimeError, match="request.json"):
+            tuning.tune_model_c(*args, n_trials=2)
+        assert attempted == [TARGETS[0]]
+    else:
+        study = tuning.tune_model_c(*args, n_trials=2)
+        failed, completed = study.trials
+        assert failed.state.name == "FAIL" and not failed.user_attrs.get("interrupted")
+        assert "InvalidCandidateLoss" in failed.user_attrs["error"]
+        assert completed.state.name == "COMPLETE"
+        assert attempted == [TARGETS[0], *TARGETS]
 
 
 @pytest.mark.parametrize(
