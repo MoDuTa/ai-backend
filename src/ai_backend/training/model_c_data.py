@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.scratch import check_space
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
@@ -135,6 +136,9 @@ def snapshot_validation_sources(
     sources: dict[str, tuple[Path, Path]], months: tuple[str, ...], scratch: Path
 ) -> dict[str, tuple[Path, Path]]:
     """검증 지표 계산과 버전 기록에 공통으로 쓸 월별 입력을 로컬에 보관합니다."""
+    check_space(
+        scratch, sum(path.stat().st_size for month in months for path in sources[month])
+    )
     snapshots = {}
     for month in months:
         source = sources[month]

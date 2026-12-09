@@ -215,6 +215,8 @@ uv run --locked python -m ai_backend.training.train_model_c --algorithm catboost
 
 최종 CatBoost 학습 중 부모 프로세스가 3초마다 메모리를 관측합니다. 로컬 JSONL의 `phase`는 마지막으로 시작한 단계, `elapsed_s`는 해당 타깃의 경과 초, `worker_peak_sample_bytes`는 관측한 자식 RSS 최댓값입니다. 작업 프로세스가 비정상 종료되면 종료 코드와 마지막 관측값을 남기고, 학습 화면과 MLflow 실패 요약에서 타깃·단계·로그 위치를 확인할 수 있습니다. PC나 부모 프로세스 전체가 종료된 경우에는 JSONL에 이미 기록된 표본까지 확인할 수 있습니다.
 
+**임시 디스크 선택.** 각 PC의 `.env`에 `MODUTA_SCRATCH_DIR=D:/moduta-temp`처럼 로컬 SSD 폴더를 지정하고 `uv run --locked --env-file .env python -m ai_backend.ui.dashboard`로 시작합니다. 기본값은 OS 임시 폴더입니다. 학습 탭에서 경로와 여유 공간을 확인할 수 있습니다. 월별 학습셋 생성·검증 복사본·DuckDB 작업 파일·LightGBM 메모리맵·CatBoost TSV가 해당 경로를 사용합니다. 검증 원본 복사와 메모리맵은 필요한 바이트를 미리 검사하고, 크기가 입력에 따라 달라지는 TSV는 최종 학습 JSONL에 생성 전후의 여유 바이트와 실제 파일 크기를 기록합니다. 정상 종료와 처리 가능한 예외 시 작업별 임시 폴더를 정리합니다. 결과 게시용 임시 파일은 원자적 이동을 위해 목적지 옆에 만듭니다.
+
 ### 학습 관리 업데이트 계획
 
 팀원은 각자 PC에서 NiceGUI를 실행하고 공유 Drive에서 같은 모델과 평가 결과를 조회합니다. 월별 학습셋 생성, LightGBM 학습, 저장 모델 재검증과 실행자 필터를 지원합니다. **워크플로우** 탭에서 이 과정을 한 번에 실행할 수 있습니다.

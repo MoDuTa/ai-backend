@@ -15,6 +15,7 @@ from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.scratch import scratch_root
 from ai_backend.training.catboost_adapter import catboost_scoring
 from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
@@ -265,7 +266,7 @@ def evaluate_saved_model(
         progress("저장된 모델 읽는 중")
     with (
         tracking_context as tracking,
-        TemporaryDirectory(prefix="moduta-evaluate-") as temp,
+        TemporaryDirectory(prefix="moduta-evaluate-", dir=scratch_root()) as temp,
         duckdb.connect(
             config={
                 "temp_directory": temp,

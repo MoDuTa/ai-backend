@@ -11,6 +11,7 @@ import numpy as np
 import pyarrow as pa
 from catboost import CatBoostError, CatBoostRegressor
 
+from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.model_c_data import TARGETS, identifier
 from ai_backend.training.model_c_metrics import ScoringFeatures
 from ai_backend.training.model_c_preparation import PreparedModelCData
@@ -55,12 +56,19 @@ def fit_catboost_regressor(
 
     # DuckDB exports only observed labels for this target. CatBoost reads a
     # native Pool from disk without a second multi-month pandas representation.
-    with TemporaryDirectory(prefix="moduta-catboost-") as scratch:
+    with TemporaryDirectory(prefix="moduta-catboost-", dir=scratch_root()) as scratch:
         folder = Path(scratch)
         source = folder / "training.tsv"
         description = folder / "columns.cd"
+        free = check_space(folder)
         if on_memory:
-            on_memory({"stage": "export_start"})
+            on_memory(
+                {
+                    "stage": "export_start",
+                    "scratch_dir": str(folder),
+                    "disk_free_bytes": free,
+                }
+            )
         rows = data.db.sql(
             f"SELECT x.target_{target}, {fields} FROM read_parquet(?) x "
             f"WHERE x.target_{target} IS NOT NULL",
@@ -86,7 +94,14 @@ def fit_catboost_regressor(
         }
         (folder / "request.json").write_text(json.dumps(request), encoding="utf-8")
         if on_memory:
-            on_memory({"stage": "export_done"})
+            on_memory(
+                {
+                    "stage": "export_done",
+                    "scratch_dir": str(folder),
+                    "tsv_bytes": source.stat().st_size,
+                    "disk_free_bytes": check_space(folder),
+                }
+            )
         # Use a fresh interpreter without starting the dashboard or Prefect again.
         # stderr goes to disk so native warnings cannot fill an unread pipe.
         with (

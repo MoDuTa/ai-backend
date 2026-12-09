@@ -51,6 +51,7 @@ from ai_backend.preprocessing.rental_10min import (
     write_months,
 )
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
+from ai_backend.scratch import scratch_root
 from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
@@ -144,7 +145,7 @@ def aggregate_rental_month(drive: Path, month: str) -> None:
         with_previous = next(streams, None) is not None
     sources = {month, previous} if with_previous else {month}
     january = first if first.month == 1 and with_previous else None
-    with TemporaryDirectory(prefix="workflow-rentals-") as scratch:
+    with TemporaryDirectory(prefix="workflow-rentals-", dir=scratch_root()) as scratch:
         work = Path(scratch)
         versions = file_versions(tuple(paths))
         months = stage_counts(

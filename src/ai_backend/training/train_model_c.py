@@ -21,6 +21,7 @@ from mlflow.entities import Param, RunTag
 
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.regions import SEOUL
+from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.catboost_adapter import (
     CATBOOST_CATEGORY_ENCODING,
     CATBOOST_MISSING_TOKEN,
@@ -111,7 +112,12 @@ def fit_lightgbm_regressor(
     columns = data.columns
     # 원시 행 전체를 pandas에 적재하지 않고 디스크 배열로 옮긴 후 LightGBM에 전달합니다.
     # 실패 시 traceback이 배열을 잡고 있어도 Windows에서 작업 폴더를 정리할 수 있어야 합니다.
-    with TemporaryFile() as features_file, TemporaryFile() as labels_file:
+    folder = scratch_root()
+    check_space(folder, count * (len(columns) + 1) * np.dtype(np.float32).itemsize)
+    with (
+        TemporaryFile(dir=folder) as features_file,
+        TemporaryFile(dir=folder) as labels_file,
+    ):
         matrix = np.memmap(
             features_file, mode="w+", dtype=np.float32, shape=(count, len(columns))
         )

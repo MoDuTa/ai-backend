@@ -41,6 +41,7 @@ from ai_backend.features.registry import (
     REQUIRED_LABELS,
 )
 from ai_backend.preprocessing.sdot import SDOT_PENDING
+from ai_backend.scratch import scratch_root
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
@@ -263,7 +264,7 @@ def build_monthly_dataset(
     ):
         raise ValueError("S-DoT 입력 확인 중 파일이 변경됐습니다. 다시 실행하세요.")
     report(BuildStage.FEATURES)
-    with TemporaryDirectory(prefix="moduta-month-") as temp:
+    with TemporaryDirectory(prefix="moduta-month-", dir=scratch_root()) as temp:
         scratch = Path(temp)
         feature_path, targets = (
             scratch / "features.parquet",
