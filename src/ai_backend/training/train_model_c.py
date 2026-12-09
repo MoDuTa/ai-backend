@@ -28,6 +28,10 @@ from ai_backend.training.catboost_adapter import (
     fit_catboost_regressor,
     save_catboost_model,
 )
+from ai_backend.training.catboost_checkpoints import (
+    CatBoostCheckpoints,
+    catboost_checkpoints,
+)
 from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context,
@@ -141,6 +145,7 @@ def fit_model_c(
     rounds: int | None = None,
     threads: int | None = None,
     report: Callable[[Progress], None],
+    checkpoints: CatBoostCheckpoints | None = None,
 ) -> dict[str, ModelCRegressor]:
     """Fit one four-target bundle without reading Drive or publishing model files."""
     engine_params = resolve_training_settings(
@@ -155,6 +160,15 @@ def fit_model_c(
     models = {}
     for index, target in enumerate(TARGETS):
         title = MODEL_LABELS[target]
+        if (
+            checkpoints is not None
+            and (restored := checkpoints.restore(target)) is not None
+        ):
+            models[target] = restored
+            report(
+                Progress("fit", f"{title} 완료 모델 복원", index + 1, (index + 1) / 4)
+            )
+            continue
         report(Progress("fit", f"{title} 학습 데이터 준비 중", index, index / 4))
 
         def fit_progress(iteration, title=title, index=index):
@@ -169,6 +183,8 @@ def fit_model_c(
                 )
 
         models[target] = fit_target(data, target, rounds, engine_params, fit_progress)
+        if checkpoints is not None:
+            checkpoints.save(target, models[target])
     return models
 
 
@@ -394,8 +410,29 @@ def train_model_c(
 
             if tracking is not None:
                 tracking.stage = "fit"
+            checkpoints = None
+            if algorithm == "catboost":
+                checkpoints = temporary.enter_context(
+                    catboost_checkpoints(
+                        models_dir,
+                        {
+                            "profile": selection.profile,
+                            "datasets": references,
+                            "target_basis": data.target_basis,
+                            "columns": data.columns,
+                            "categorical": data.categorical,
+                            "settings": training_settings,
+                            "encoding": CATBOOST_CATEGORY_ENCODING,
+                            "version": library_version,
+                        },
+                    )
+                )
             models = fit_model_c(
-                data, algorithm=algorithm, settings=training_settings, report=report
+                data,
+                algorithm=algorithm,
+                settings=training_settings,
+                report=report,
+                checkpoints=checkpoints,
             )
             if tracking is not None:
                 tracking.stage = "score"

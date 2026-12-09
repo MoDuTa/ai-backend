@@ -328,6 +328,40 @@ def test_xgboost_bundle_preserves_predictions_with_unseen_categories(
     assert scored["overall"]["inventory_60"]["samples"] == 1
 
 
+def test_catboost_retry_recovers_only_intact_completed_targets(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, _ = make_training_fixture(tmp_path)
+    models = tmp_path / "models"
+    args = (
+        datasets,
+        models,
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+    )
+    options = {
+        "algorithm": "catboost",
+        "settings": {"rounds": 2, "thread_count": 1},
+        "tracking_dir": tmp_path / "tracking",
+    }
+    targets = list(TARGETS)
+
+    def interrupt(event):
+        if event.stage == "fit" and event.fitted == 2:
+            raise RuntimeError("interrupt after two targets")
+
+    with pytest.raises(RuntimeError, match="interrupt after two targets"):
+        train_model_c(*args, **options, progress=interrupt)
+    assert not list(models.glob("run-*"))
+    checkpoint = next((models / ".catboost").glob("*/fit.lock")).parent
+    assert sorted(p.stem for p in checkpoint.glob("*.cbm")) == sorted(targets[:2])
+    (checkpoint / f"{targets[1]}.cbm").write_bytes(b"truncated")
+
+    progress = []
+    saved = train_model_c(*args, **options, progress=progress.append)
+    assert [event.fitted for event in progress if "완료 모델 복원" in event.message] == [1]
+    assert len(list(saved.glob("*.cbm"))) == 4
+    assert not list(checkpoint.glob("*.cbm"))
+
+
 def test_catboost_shared_bundle_restores_categories_and_predictions(
     tmp_path, monkeypatch
 ):
