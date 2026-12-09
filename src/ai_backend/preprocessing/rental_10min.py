@@ -23,6 +23,7 @@ import duckdb
 import pandas as pd
 
 from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.scratch import scratch_root
 
 SOURCE_COLUMNS = {
     "대여일시": "rental_time",
@@ -289,7 +290,9 @@ def stage_counts(
 def write_months(work_dir: Path, months: set[str]) -> list[Path]:
     """같은 대여소·시각이 여러 청크나 원본에 걸친 경우 DuckDB로 합산합니다."""
     outputs = []
-    with duckdb.connect() as connection:
+    with duckdb.connect(
+        config={"temp_directory": str(work_dir / "duckdb-spill")}
+    ) as connection:
         for month in sorted(months):
             with report_failure(f"월별 Parquet 합산 [{month}]"):
                 parts = [
@@ -396,7 +399,7 @@ def main() -> None:
     # 범위는 출력 월에만 적용합니다. 직전 달에 대여해 이번 달에 반납한 건도 읽습니다.
     try:
         paths = input_files(args.inputs)
-        with TemporaryDirectory(prefix="rental-10min-") as temp:
+        with TemporaryDirectory(prefix="rental-10min-", dir=scratch_root()) as temp:
             work_dir = Path(temp)
             months = stage_counts(
                 paths,
