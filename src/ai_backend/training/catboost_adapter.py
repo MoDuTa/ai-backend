@@ -102,48 +102,70 @@ def fit_catboost_regressor(
                     "disk_free_bytes": check_space(folder),
                 }
             )
-        # Use a fresh interpreter without starting the dashboard or Prefect again.
-        # stderr goes to disk so native warnings cannot fill an unread pipe.
-        with (
-            (folder / "worker.log").open("w+b") as errors,
-            subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "ai_backend.training.catboost_worker",
-                    str(folder),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=errors,
-                text=True,
-                encoding="ascii",
-            ) as worker,
-        ):
-            try:
-                if on_memory:
-                    on_memory({"stage": "worker_started", "pid": worker.pid})
-                for line in worker.stdout:
-                    event = json.loads(line)
-                    if on_memory:
-                        on_memory(event)
-                    if event["iteration"]:
-                        on_iteration(event["iteration"])
-                code = worker.wait()
-                if on_memory:
-                    on_memory({"stage": "worker_exit", "exit_code": code})
-                if code:
-                    errors.seek(max(0, errors.tell() - 4096))
-                    detail = errors.read().decode(errors="replace").strip()
-                    raise RuntimeError(
-                        f"CatBoost {target} 작업 종료 (코드 {code}). {detail}"
-                    )
-            finally:
-                if worker.poll() is None:
-                    worker.kill()
-                    worker.wait()
+        _run_worker(folder, target, on_iteration, on_memory)
         if on_memory:
             on_memory({"stage": "worker_exited"})
         return CatBoostRegressor().load_model(str(folder / "model.cbm"))
+
+
+def _run_worker(
+    folder: Path,
+    target: str,
+    on_iteration: Callable[[int], None],
+    on_memory: Callable[[dict], None] | None,
+) -> None:
+    # Use a fresh interpreter without starting the dashboard or Prefect again.
+    # stderr goes to disk so native warnings cannot fill an unread pipe.
+    with (
+        (folder / "worker.log").open("w+b") as errors,
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "ai_backend.training.catboost_worker",
+                str(folder),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+            text=True,
+            encoding="ascii",
+        ) as worker,
+    ):
+        original_error = None
+        try:
+            if on_memory:
+                on_memory({"stage": "worker_started", "pid": worker.pid})
+            for line in worker.stdout:
+                event = json.loads(line)
+                if event["stage"] == "worker_ready":
+                    worker.stdin.write("1")
+                    worker.stdin.flush()
+                if on_memory:
+                    on_memory(event)
+                if event["iteration"]:
+                    on_iteration(event["iteration"])
+            code = worker.wait()
+            if code:
+                errors.seek(max(0, errors.tell() - 4096))
+                detail = errors.read().decode(errors="replace").strip()
+                raise RuntimeError(
+                    f"CatBoost {target} 작업 종료 (코드 {code}). {detail}"
+                )
+        except BaseException as exc:
+            original_error = exc
+            raise
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+            code = worker.wait()
+            if on_memory:
+                try:
+                    on_memory({"stage": "worker_exit", "exit_code": code})
+                except Exception as log_error:
+                    if original_error is None:
+                        raise
+                    original_error.add_note(f"종료 코드 {code} 기록 실패: {log_error}")
 
 
 def save_catboost_model(model: CatBoostRegressor, path: Path) -> None:

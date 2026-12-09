@@ -89,7 +89,10 @@ class CatBoostCheckpoints:
         try:
             yield write
         except Exception as exc:
-            write({"stage": "failed", "error": str(exc)})
+            try:
+                write({"stage": "failed", "error": str(exc)})
+            except (OSError, psutil.Error) as log_error:
+                exc.add_note(f"실패 진단 기록 오류: {log_error}")
             raise RuntimeError(
                 f"{target} · {phase} · 진단 로그 {self.log} · {exc}"
             ) from exc

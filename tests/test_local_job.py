@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from ai_backend.features.build_monthly_dataset import build_monthly_dataset
-from ai_backend.local_job import local_job
+from ai_backend.local_job import catboost_worker_lock, local_job
 
 
 @pytest.fixture
@@ -56,3 +56,14 @@ with local_job():
             process.wait(timeout=5)
     with local_job():
         assert (isolated_user / "MoDuTa" / "training-platform.lock").is_file()
+
+
+def test_surviving_worker_blocks_new_top_level_job(isolated_user):
+    with (
+        catboost_worker_lock(),
+        pytest.raises(FileExistsError, match="이 PC에서"),
+        local_job(),
+    ):
+        pytest.fail("A new job started before the previous worker exited")
+    with local_job():
+        pass

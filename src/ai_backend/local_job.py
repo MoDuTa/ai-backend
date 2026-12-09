@@ -19,6 +19,20 @@ class _Lease:
 _owner: ContextVar[_Lease | None] = ContextVar("moduta_local_job", default=None)
 
 
+def _lock_folder() -> Path:
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
+    else:
+        base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    folder = base / "MoDuTa"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def catboost_worker_lock():
+    return output_lock(_lock_folder() / "catboost-worker.lock")
+
+
 @contextmanager
 def local_job() -> Iterator[None]:
     # Only calls descended from this job can re-enter. Other UI sessions and
@@ -28,15 +42,12 @@ def local_job() -> Iterator[None]:
         yield
         return
 
-    if os.name == "nt":
-        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local")
-    else:
-        base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-    folder = base / "MoDuTa"
-    folder.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
         try:
-            stack.enter_context(output_lock(folder / "training-platform.lock"))
+            stack.enter_context(output_lock(_lock_folder() / "training-platform.lock"))
+            # A killed owner releases the job lock before its native worker exits.
+            with catboost_worker_lock():
+                pass
         except FileExistsError:
             raise FileExistsError(
                 "이 PC에서 학습·튜닝·재검증·데이터 생성 중인 작업이 있습니다. "
