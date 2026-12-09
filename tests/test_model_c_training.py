@@ -358,6 +358,16 @@ def test_catboost_retry_recovers_only_intact_completed_targets(tmp_path, monkeyp
     progress = []
     saved = train_model_c(*args, **options, progress=progress.append)
     assert [event.fitted for event in progress if "완료 모델 복원" in event.message] == [1]
+    events = [
+        json.loads(line)
+        for line in (models / ".catboost" / f"{saved.name}.jsonl")
+        .read_text()
+        .splitlines()
+    ]
+    assert [e["target"] for e in events if e["stage"] == "restored"] == targets[:1]
+    fits = [e for e in events if e["stage"] == "pool_ready"]
+    assert [e["target"] for e in fits] == targets[1:]
+    assert all(e["worker_rss_bytes"] > 0 and e["parent_rss_bytes"] > 0 for e in fits)
     assert len(list(saved.glob("*.cbm"))) == 4
     assert not list(checkpoint.glob("*.cbm"))
 

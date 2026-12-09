@@ -46,6 +46,8 @@ def fit_catboost_regressor(
     rounds: int,
     engine_params: dict,
     on_iteration: Callable[[int], None],
+    *,
+    on_memory: Callable[[dict], None] | None = None,
 ) -> CatBoostRegressor:
     if target not in TARGETS:
         raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
@@ -57,6 +59,8 @@ def fit_catboost_regressor(
         folder = Path(scratch)
         source = folder / "training.tsv"
         description = folder / "columns.cd"
+        if on_memory:
+            on_memory({"stage": "export_start"})
         rows = data.db.sql(
             f"SELECT x.target_{target}, {fields} FROM read_parquet(?) x "
             f"WHERE x.target_{target} IS NOT NULL",
@@ -81,6 +85,8 @@ def fit_catboost_regressor(
             },
         }
         (folder / "request.json").write_text(json.dumps(request), encoding="utf-8")
+        if on_memory:
+            on_memory({"stage": "export_done"})
         # Use a fresh interpreter without starting the dashboard or Prefect again.
         # stderr goes to disk so native warnings cannot fill an unread pipe.
         with (
@@ -100,7 +106,11 @@ def fit_catboost_regressor(
         ):
             try:
                 for line in worker.stdout:
-                    on_iteration(int(line))
+                    event = json.loads(line)
+                    if on_memory:
+                        on_memory(event)
+                    if event["iteration"]:
+                        on_iteration(event["iteration"])
                 if code := worker.wait():
                     errors.seek(max(0, errors.tell() - 4096))
                     detail = errors.read().decode(errors="replace").strip()
@@ -111,6 +121,8 @@ def fit_catboost_regressor(
                 if worker.poll() is None:
                     worker.kill()
                     worker.wait()
+        if on_memory:
+            on_memory({"stage": "worker_exited"})
         return CatBoostRegressor().load_model(str(folder / "model.cbm"))
 
 

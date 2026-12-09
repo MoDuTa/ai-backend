@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from uuid import uuid4
@@ -182,8 +183,19 @@ def fit_model_c(
                     )
                 )
 
-        models[target] = fit_target(data, target, rounds, engine_params, fit_progress)
-        if checkpoints is not None:
+        if checkpoints is None:
+            models[target] = fit_target(
+                data, target, rounds, engine_params, fit_progress
+            )
+        else:
+            models[target] = fit_catboost_regressor(
+                data,
+                target,
+                rounds,
+                engine_params,
+                fit_progress,
+                on_memory=partial(checkpoints.record, target),
+            )
             checkpoints.save(target, models[target])
     return models
 
@@ -415,6 +427,7 @@ def train_model_c(
                 checkpoints = temporary.enter_context(
                     catboost_checkpoints(
                         models_dir,
+                        run_id,
                         {
                             "profile": selection.profile,
                             "datasets": references,
