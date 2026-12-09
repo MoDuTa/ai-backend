@@ -48,6 +48,7 @@ def main(folder: Path) -> None:
     model = CatBoostRegressor(
         iterations=rounds, metadata=request["metadata"], **request["params"]
     )
+    event("fit_start")
     model.fit(pool, callbacks=[ProgressCallback()])
     model.save_model(str(folder / "model.cbm"), format="cbm")
     event("model_saved")

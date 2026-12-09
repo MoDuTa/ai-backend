@@ -8,7 +8,6 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from uuid import uuid4
@@ -188,15 +187,18 @@ def fit_model_c(
                 data, target, rounds, engine_params, fit_progress
             )
         else:
-            models[target] = fit_catboost_regressor(
-                data,
-                target,
-                rounds,
-                engine_params,
-                fit_progress,
-                on_memory=partial(checkpoints.record, target),
-            )
-            checkpoints.save(target, models[target])
+            with checkpoints.observe(
+                target, data.training_rows[target], len(data.columns)
+            ) as record:
+                models[target] = fit_catboost_regressor(
+                    data,
+                    target,
+                    rounds,
+                    engine_params,
+                    fit_progress,
+                    on_memory=record,
+                )
+                checkpoints.save(target, models[target])
     return models
 
 
@@ -668,6 +670,7 @@ def main() -> None:
         )
     except (
         *HISTORY_ERRORS,
+        RuntimeError,
         ValueError,
         duckdb.Error,
         lgb.basic.LightGBMError,

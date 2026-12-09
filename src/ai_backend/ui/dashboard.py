@@ -574,6 +574,7 @@ def dashboard(
                 await refresh_validation()
         except (
             *HISTORY_ERRORS,
+            RuntimeError,
             ValueError,
             duckdb.Error,
             LightGBMError,

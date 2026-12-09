@@ -213,6 +213,8 @@ uv run --locked python -m ai_backend.training.train_model_c --algorithm catboost
 
 기본 모델 폴더의 `.catboost/<조건 해시>/`에 복구용 CBM을 임시 보관하고 최종 실행 저장 후 정리합니다. `.catboost/<run_id>.jsonl`에는 타깃별 입력 내보내기, Pool 생성, 학습 반복, 작업 종료 시점의 메모리 표본을 남깁니다. `parent_rss_bytes`와 `worker_rss_bytes`는 각 프로세스의 실제 메모리 사용량(RSS), `available_bytes`는 당시 시스템 가용 메모리입니다. 표본 사이의 순간 최대치는 더 클 수 있습니다. Optuna도 타깃별 프로세스를 사용하며 탐색 재개 단위는 기존의 Trial입니다.
 
+최종 CatBoost 학습 중 부모 프로세스가 3초마다 메모리를 관측합니다. 로컬 JSONL의 `phase`는 마지막으로 시작한 단계, `elapsed_s`는 해당 타깃의 경과 초, `worker_peak_sample_bytes`는 관측한 자식 RSS 최댓값입니다. 작업 프로세스가 비정상 종료되면 종료 코드와 마지막 관측값을 남기고, 학습 화면과 MLflow 실패 요약에서 타깃·단계·로그 위치를 확인할 수 있습니다. PC나 부모 프로세스 전체가 종료된 경우에는 JSONL에 이미 기록된 표본까지 확인할 수 있습니다.
+
 ### 학습 관리 업데이트 계획
 
 팀원은 각자 PC에서 NiceGUI를 실행하고 공유 Drive에서 같은 모델과 평가 결과를 조회합니다. 월별 학습셋 생성, LightGBM 학습, 저장 모델 재검증과 실행자 필터를 지원합니다. **워크플로우** 탭에서 이 과정을 한 번에 실행할 수 있습니다.

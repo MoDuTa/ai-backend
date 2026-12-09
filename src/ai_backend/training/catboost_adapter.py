@@ -105,13 +105,18 @@ def fit_catboost_regressor(
             ) as worker,
         ):
             try:
+                if on_memory:
+                    on_memory({"stage": "worker_started", "pid": worker.pid})
                 for line in worker.stdout:
                     event = json.loads(line)
                     if on_memory:
                         on_memory(event)
                     if event["iteration"]:
                         on_iteration(event["iteration"])
-                if code := worker.wait():
+                code = worker.wait()
+                if on_memory:
+                    on_memory({"stage": "worker_exit", "exit_code": code})
+                if code:
                     errors.seek(max(0, errors.tell() - 4096))
                     detail = errors.read().decode(errors="replace").strip()
                     raise RuntimeError(
