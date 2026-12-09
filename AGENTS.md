@@ -33,6 +33,85 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 | 공휴일 | `raw/calendar/holiday/YYYY.json` | 월별 학습셋 생성 시 원본 JSON 사용 |
 | S-DoT 유동인구 | `raw/population/seoul/sdot/foot_traffic/`, `sensor_locations/` | `processed/population/seoul/sdot/station_foot_traffic/YYYY-MM/` |
 
+## 새 데이터를 Drive에 보관하고 한글 목록·학습 피처로 연결하기
+
+팀원이 “이 데이터를 추가해 줘”라고 요청하면 기존 [데이터 등록 파일](src/ai_backend/config/datasets.toml)과 Drive에서 같은 자료의 제공 기관·데이터셋 ID·경로를 먼저 찾습니다. 기존 자료에 기간만 추가하는 경우 같은 경로와 등록 ID를 이어 씁니다. 새 자료라면 아래 순서대로 처리합니다. **보유 데이터 한 항목은 같은 의미의 파일을 모은 표이고, 피처 한 묶음은 학습 시 함께 선택할 출력 열입니다.** 예를 들어 기존 ‘대여소 주변 시간 승하차’ 표 하나에서 ‘주변 버스 승하차’와 ‘주변 지하철 승하차’를 각각 선택할 수 있습니다.
+
+### 1. 원본과 정제본의 경로 정하기
+
+- 공유 루트는 각 PC의 `$drive` 또는 `MODUTA_DRIVE_ROOT`가 가리키는 `bike-ai`입니다. 서울 자료는 위 표의 `raw/`·`processed/` 관례를 우선하고, 다른 지역은 `regions/<지역 ID>/raw/`·`regions/<지역 ID>/processed/`를 사용합니다. 지역 ID는 [지역 경로 정의](src/ai_backend/features/regions.py)에서 확인합니다. 같은 자료를 서울 루트와 지역 폴더 양쪽에 복제하지 않습니다.
+- `raw/`에는 제공 기관에서 받은 파일을 원래 이름·형식으로 보관합니다. `processed/`에는 키 정규화, 시간 변환, 공간 매핑, 집계 등 재현 가능한 처리를 마친 표를 보관합니다. 수집 기록에는 기관·원본 링크·요청 기간·실제 수록 기간·파일명을, 정제 기록에는 입력 파일·출력 키·단위·시간 기준·누락 구간을 남깁니다.
+- **한 행의 의미, 키, 단위가 같은 파일을 같은 상대 경로 아래에 둡니다.** 월마다 받은 같은 표는 연도·월별로 분할해도 됩니다. 센서 관측, 센서 위치 기준판, 센서와 대여소의 매핑처럼 행의 의미가 다르면 폴더와 목록 항목도 나눕니다. [미등록 파일 탐색](src/ai_backend/features/dataset_catalog.py)은 마지막 폴더가 `YYYY`, `YYYY/MM`, `YYYY-MM`이면 날짜 부분을 떼고 같은 상위 경로의 파일을 묶습니다. 다른 디렉터리 구조를 쓰는 기존 자료는 그대로 두고 아래 경로 패턴으로 묶습니다.
+
+### 2. 보유 데이터에서 경로 대신 한글 이름으로 표시하기
+
+서울 팀 공용 자료는 [datasets.toml](src/ai_backend/config/datasets.toml)에 **원본과 정제본을 각각** `[sources.<고유 ID>]`로 등록합니다. `name`은 보유 데이터에 표시할 한글 이름, `kind`는 `원본` 또는 `정제`, `pattern`은 Drive 루트 기준 상대 경로, `description`은 한 행의 의미와 시간 기준입니다. 확인한 `source_url`, `keys`, `unit`을 추가하고, 정제 모듈이 있으면 `preprocess`에 모듈명을 적습니다. `coverage`는 [카탈로그 코드](src/ai_backend/features/dataset_catalog.py)가 지원하고 실제 파일 구조와 맞는 방식만 씁니다.
+
+아래는 **경로와 스키마 예시**입니다. 새로 대기질 자료를 도입하고 측정소 관측을 대여소에 매핑했을 때의 등록 형태입니다. 실제 도입 시에는 내려받은 파일명·열 이름·단위를 확인해 작성합니다.
+
+```toml
+[sources.air_quality_hourly_source]
+name = "서울 측정소 시간별 대기질 원본"
+kind = "원본"
+pattern = "raw/environment/seoul/air_quality/hourly/{year}/*.csv"
+description = "측정소별 시간 관측값입니다. 측정 시각과 자료 공개 시각을 구분합니다."
+unit = "측정소 × 관측 시각"
+
+[sources.station_air_quality]
+name = "대여소 주변 시간별 대기질"
+kind = "정제"
+pattern = "processed/environment/seoul/station_air_quality/{month}.parquet"
+description = "각 대여소에 연결한 미세먼지·초미세먼지 농도(µg/m³)와 이용 가능 시각(KST)입니다."
+keys = ["station_no", "available_at_kst"]
+unit = "대여소 × 이용 가능 시각"
+```
+
+카탈로그는 조회할 때 `{year}`와 `{month}`를 와일드카드로 바꾸고 **한 패턴에 일치하는 파일 전체를 한 이름으로** 표시합니다. 월별 파일을 위해 등록 항목을 매달 추가할 필요가 없습니다. 패턴이 다른 표, 수집 기록, 임시 파일까지 잡거나 같은 파일이 두 항목에 잡히지 않는지 확인합니다. TOML은 프로세스 시작 때 읽으므로 변경한 코드를 받은 뒤 대시보드를 재시작합니다. 기존 패턴에 파일만 추가했다면 **목록 새로고침**으로 확인합니다.
+
+현재 TOML에 등록된 한글 자료 카탈로그는 **서울 화면**에서 읽습니다. 다른 지역은 해당 지역 폴더를 탐색해 보유 자료를 표시하며 사용자 피처 이름은 한글로 지정할 수 있습니다. 다른 지역의 보유 자료 자체에도 한글 카탈로그 이름이 필요하면 지역별 소스 조회와 테스트를 함께 확장합니다. 월별 학습셋 생성·학습은 현재 서울에서 지원합니다.
+
+### 3. 의미 단위로 학습 피처 등록하기
+
+한 묶음에는 **같은 대상·사용 가능 시각·유효 기간을 가지고 함께 선택할 수치 열**을 넣습니다. 예를 들어 대여소별 시간 대기질의 `pm10`·`pm25`는 ‘대여소 주변 미세먼지 농도’ 한 묶음입니다. 측정소 좌표는 매핑 입력으로 관리합니다. 예측 시각 이후에 공개되는 일일 확정치는 시간 관측과 분리합니다. 제공 기관의 공개 시차나 적절한 유지 시간을 확인할 수 없으면 그 제약을 기록하고, 가용성이 확인된 입력부터 연결합니다.
+
+| 자료의 형태 | 팀원 AI가 할 작업 |
+| --- | --- |
+| 이미 대여소별·격자별·전체 공통 수치 표이고 최신 유효값을 붙이면 되는 경우 | **사용자 피처**로 등록합니다. 미등록 항목은 화면의 **사용자 피처 만들기**를 사용할 수 있습니다. 한글 소스로 이미 등록된 항목에는 이 버튼이 표시되지 않으므로 아래 Python 등록 함수를 사용합니다. |
+| 반경 내 시설 합계, 과거 같은 요일 평균, 여러 표의 시간·공간 결합 등이 필요한 경우 | [전처리 모듈](src/ai_backend/preprocessing/)에서 학습 가능한 표를 먼저 생성합니다. 팀 공용 기본 피처로 제공할 때는 TOML의 `[features.<ID>]`에 한글 `label`, 출력 `columns`, 입력 소스 ID 목록 `sources`를 선언하고 [월별 입력 판정](src/ai_backend/features/monthly_inputs.py)과 [실제 피처 생성](src/ai_backend/features/build_monthly_dataset.py)에 연결합니다. 화면에 새 기본 열의 한국어 설명이 필요하면 [열 의미 목록](src/ai_backend/ui/data_workspace.py)도 갱신합니다. 한 소스를 두 묶음으로 나누는 예시는 `features.bus`·`features.subway`, 정제부터 월별 입력까지 연결하는 예시는 `features.population_sdot`를 참고합니다. |
+
+사용자 피처는 [CustomFeature와 register_custom_feature](src/ai_backend/features/custom_features.py)를 사용하면 웹에서 입력한 것과 같은 검사를 거쳐 Drive에 공유됩니다. 다음 예시는 위 정제본의 두 달을 한 묶음으로 등록합니다. 실행 환경의 `MODUTA_DRIVE_ROOT`와 실제 검증한 월을 사용합니다. 120분은 예시 데이터의 유지 시간 가정입니다.
+
+```python
+import os
+from pathlib import Path
+
+from ai_backend.features.custom_features import CustomFeature, register_custom_feature
+
+drive = Path(os.environ["MODUTA_DRIVE_ROOT"])
+months = ("2024-01", "2024-02")
+recipe = CustomFeature(
+    region="seoul",
+    label="대여소 주변 미세먼지 농도",
+    files=tuple(f"processed/environment/seoul/station_air_quality/{m}.parquet" for m in months),
+    scope="station",
+    keys=("station_no",),
+    available_column="available_at_kst",
+    values=("pm10", "pm25"),
+    max_age_minutes=120,
+)
+feature_id = register_custom_feature(drive, recipe)
+```
+
+- 파일은 같은 읽기 형식(UTF-8 CSV·CSV.GZ 계열 또는 Parquet)이어야 하고 지정한 열이 모든 파일에 있어야 합니다. `scope`는 대여소면 `station`과 대여소 번호 열 하나, 격자면 `grid`와 x·y 열 순서, 전체 공통이면 `common`과 빈 키 목록을 씁니다. 폴더명만으로 대여소나 격자 매핑이 생기지 않습니다.
+- 시각 열은 예측에 **실제로 이용할 수 있었던 시각**입니다. 예측 시각 이하의 최신 값만 연결되고 최대 유지 시간(분)을 넘으면 `NULL`입니다. 동일 키·사용 가능 시각의 중복은 사전에 집계하거나 기준에 맞게 정정합니다. 관측된 0과 미관측을 구분합니다.
+- 함수가 반환한 `custom_…`가 선택 ID이고, 정의는 `regions/<지역>/config/custom_features/<ID>.json`에 저장됩니다. 파일 목록은 **명시한 상대 경로**로 고정됩니다. 새 달 파일은 보유 목록에는 자동 포함될 수 있지만 기존 사용자 피처 정의에는 자동 추가되지 않습니다. 기간을 늘릴 때는 전체 대상 파일을 일정한 순서로 다시 등록하고 새 ID를 사용합니다. 기존 학습셋이 참조한 정의는 보존합니다.
+
+### 4. 인계 전에 확인할 결과
+
+1. **보유 데이터**에서 해당 지역의 원본·정제가 각 한글 항목으로 묶이는지(서울 등록 소스 기준), 파일 수·실제 예시 행·기간이 맞는지 확인합니다. 다른 해의 같은 자료와 이름이 비슷한 다른 표도 함께 대조합니다.
+2. 실제 자료가 있는 서울 월 하나에서 **사용 가능 입력**의 한글 묶음을 선택해 작은 범위로 검증합니다. 생성된 `features.parquet`에서 출력 열·단위·대표 값을 원본과 대조하고, `station_no × prediction_at_kst` 중복, 공개 직전·직후 값, 만료 후 `NULL`을 확인합니다. `manifest.json`에서 피처 조합·입력 버전, `quality.json`에서 결측률을 확인합니다.
+3. 코드 변경 시 [월별 피처 선택 테스트](tests/test_monthly_feature_selection.py)의 카탈로그 검색·월별 선택·사용자 피처 결합 사례를 참고해 관련 검사를 실행합니다. 인계 기록에는 **지역 / 원본·정제 상대 경로 / 보유 데이터 한글 이름 / 피처 이름과 ID / 실제 수록·검증 월 / 공개 시차·누락**을 남깁니다. 팀원은 같은 코드 버전과 공유 Drive를 사용해 새로고침한 뒤 같은 피처를 선택할 수 있습니다.
+
 ## 정제와 학습셋 생성
 
 1. [전처리 모듈](src/ai_backend/preprocessing/)의 입출력 형식과 [README의 정제 명령](README.md#데이터-정제-스크립트)을 확인합니다. 형식이 달라졌으면 샘플에서 컬럼명, 인코딩, 날짜, 대여소 키를 먼저 검증합니다. Drive에서 큰 ZIP을 직접 읽기 어렵다면 해당 파일을 로컬로 복사해 처리할 수 있습니다.
