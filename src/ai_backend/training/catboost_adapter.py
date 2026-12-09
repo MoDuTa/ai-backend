@@ -1,12 +1,15 @@
 """Native categorical CatBoost training and inference for Model C bundles."""
 
+import json
+import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 import pyarrow as pa
-from catboost import CatBoostError, CatBoostRegressor, Pool
+from catboost import CatBoostError, CatBoostRegressor
 
 from ai_backend.training.model_c_data import TARGETS, identifier
 from ai_backend.training.model_c_metrics import ScoringFeatures
@@ -48,11 +51,6 @@ def fit_catboost_regressor(
         raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
     fields = _feature_fields(data.columns, data.categorical, CATBOOST_CATEGORY_ENCODING)
 
-    class ProgressCallback:
-        def after_iteration(self, info):
-            on_iteration(info.iteration)
-            return True
-
     # DuckDB exports only observed labels for this target. CatBoost reads a
     # native Pool from disk without a second multi-month pandas representation.
     with TemporaryDirectory(prefix="moduta-catboost-") as scratch:
@@ -73,22 +71,47 @@ def fit_catboost_regressor(
             "".join(f"{index}\t{kind}\n" for index, kind in enumerate(types)),
             encoding="utf-8",
         )
-        pool = Pool(
-            str(source),
-            column_description=str(description),
-            delimiter="\t",
-            thread_count=engine_params["thread_count"],
-        )
-        pool.set_feature_names(list(data.columns))
-        model = CatBoostRegressor(
-            iterations=rounds,
-            metadata={
+        request = {
+            "columns": data.columns,
+            "rounds": rounds,
+            "params": engine_params,
+            "metadata": {
                 _ENCODING_KEY: CATBOOST_CATEGORY_ENCODING,
                 _MISSING_KEY: CATBOOST_MISSING_TOKEN,
             },
-            **engine_params,
-        )
-        return model.fit(pool, callbacks=[ProgressCallback()])
+        }
+        (folder / "request.json").write_text(json.dumps(request), encoding="utf-8")
+        # Use a fresh interpreter without starting the dashboard or Prefect again.
+        # stderr goes to disk so native warnings cannot fill an unread pipe.
+        with (
+            (folder / "worker.log").open("w+b") as errors,
+            subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "ai_backend.training.catboost_worker",
+                    str(folder),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=errors,
+                text=True,
+                encoding="ascii",
+            ) as worker,
+        ):
+            try:
+                for line in worker.stdout:
+                    on_iteration(int(line))
+                if code := worker.wait():
+                    errors.seek(max(0, errors.tell() - 4096))
+                    detail = errors.read().decode(errors="replace").strip()
+                    raise RuntimeError(
+                        f"CatBoost {target} 작업 종료 (코드 {code}). {detail}"
+                    )
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+                    worker.wait()
+        return CatBoostRegressor().load_model(str(folder / "model.cbm"))
 
 
 def save_catboost_model(model: CatBoostRegressor, path: Path) -> None:

@@ -209,6 +209,8 @@ uv run --locked python -m ai_backend.training.train_model_c --algorithm catboost
 
 대여소 번호·요일·공휴일 이름 등 범주형 값은 문자열로 처리합니다. 결측값에 쓰는 문자열과 값 변환 규칙을 `manifest.json`에 기록해 재검증 때 복원합니다. **성능 검증** 탭에서 공유 Drive의 `models/catboost/run-*/`에 저장한 CBM 모델 4개를 다시 평가할 수 있습니다.
 
+**메모리 관리.** CatBoost는 타깃마다 별도 CPU 프로세스에서 학습하고 종료한 뒤 다음 타깃을 시작합니다. 한 타깃의 전체 학습 Pool은 여전히 메모리에 들어가야 합니다.
+
 ### 학습 관리 업데이트 계획
 
 팀원은 각자 PC에서 NiceGUI를 실행하고 공유 Drive에서 같은 모델과 평가 결과를 조회합니다. 월별 학습셋 생성, LightGBM 학습, 저장 모델 재검증과 실행자 필터를 지원합니다. **워크플로우** 탭에서 이 과정을 한 번에 실행할 수 있습니다.
