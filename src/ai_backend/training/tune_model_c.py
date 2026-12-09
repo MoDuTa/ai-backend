@@ -20,6 +20,7 @@ from xgboost.core import XGBoostError
 from ai_backend.features.data_versions import code_version
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.regions import SEOUL
+from ai_backend.local_job import local_job
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.model_c_data import TARGETS, validation_months
 from ai_backend.training.model_c_metrics import (
@@ -83,6 +84,7 @@ def _evaluate_trial(
         raise _TrialFailure(str(exc)) from exc
 
 
+@local_job()
 def tune_model_c(
     dataset_dir: Path,
     selection: Selection,

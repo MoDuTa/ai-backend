@@ -40,6 +40,7 @@ from ai_backend.features.registry import (
     GROUP_OUTPUT_COLUMNS,
     REQUIRED_LABELS,
 )
+from ai_backend.local_job import local_job
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.scratch import scratch_root
 from ai_backend.training.build_targets import (
@@ -202,6 +203,7 @@ def write_features(
     ).write_parquet(str(output), compression="zstd")
 
 
+@local_job()
 def build_monthly_dataset(
     drive: Path,
     output_dir: Path,

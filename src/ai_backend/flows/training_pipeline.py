@@ -42,6 +42,7 @@ from ai_backend.flows.workflow_state import (
     create_workflow,
     now,
 )
+from ai_backend.local_job import local_job
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.preprocessing.rental_10min import (
     csv_streams,
@@ -569,6 +570,7 @@ def tune_workflow_settings(
     validate_parameters=False,
     log_prints=True,
 )
+@local_job()
 def training_workflow(root: str, job_id: str) -> str:
     job = WorkflowRecord(Path(root), job_id)
     data = job.read()
@@ -594,6 +596,7 @@ def training_workflow(root: str, job_id: str) -> str:
     return validate_and_publish(job, request, datasets)
 
 
+@local_job()
 def execute_workflow(job: WorkflowRecord) -> str:
     with output_lock(job.root / ".workflow.lock"):
         data = job.read()

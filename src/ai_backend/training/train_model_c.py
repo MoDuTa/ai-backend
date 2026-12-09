@@ -21,6 +21,7 @@ from mlflow.entities import Param, RunTag
 
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.regions import SEOUL
+from ai_backend.local_job import local_job
 from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.catboost_adapter import (
     CATBOOST_CATEGORY_ENCODING,
@@ -254,6 +255,7 @@ def score_model_c(
     )
 
 
+@local_job()
 def train_model_c(
     dataset_dir: Path,
     models_dir: Path,

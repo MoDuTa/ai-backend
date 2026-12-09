@@ -15,6 +15,7 @@ from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.local_job import local_job
 from ai_backend.scratch import scratch_root
 from ai_backend.training.catboost_adapter import catboost_scoring
 from ai_backend.training.evaluation_context import (
@@ -203,6 +204,7 @@ def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
     return snapshot
 
 
+@local_job()
 def evaluate_saved_model(
     run: ModelRun,
     dataset_dir: Path,
