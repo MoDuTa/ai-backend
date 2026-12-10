@@ -4,6 +4,7 @@ import json
 import os
 import time
 from datetime import datetime, timedelta, timezone
+from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
@@ -28,7 +29,7 @@ def fetch(url, open_url=None):
             reason = f"HTTP {error.code}"
             if error.code != 429 and error.code < 500:
                 break
-        except (URLError, TimeoutError, OSError, ValueError) as error:
+        except (IncompleteRead, URLError, TimeoutError, OSError, ValueError) as error:
             reason = type(error).__name__
         if attempt < 2:
             time.sleep(2**attempt)
