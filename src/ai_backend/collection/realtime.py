@@ -1,0 +1,184 @@
+"""회차별 원본과 페이지 수신 시각을 한 파일에 보관한다."""
+
+import argparse
+import csv
+import gzip
+import json
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from functools import partial
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+from ai_backend.collection.sources import (
+    KST,
+    SourceError,
+    daejeon_stations,
+    seoul_pages,
+    tashu_pages,
+    weather_pages,
+)
+
+KINDS = ("inventory", "weather", "forecast", "daily")
+
+
+def latest_base(product, now):
+    # 발표 직후 아직 제공되지 않는 회차는 요청하지 않는다.
+    delay = {"observation": 40, "ultra_short_forecast": 45, "short_forecast": 15}[
+        product
+    ]
+    available = now - timedelta(minutes=delay)
+    # 초단기예보 원본은 정각 baseTime으로 반환된다.
+    base = available.replace(minute=0, second=0, microsecond=0)
+    if product == "short_forecast":
+        base -= timedelta(hours=(base.hour - 2) % 3)
+    return base
+
+
+def tasks(kind, now, grid_file):
+    """키는 Drive 루트 기준 상대 경로다. 과거 시각에 현재 재고를 덮어쓰지 않는다."""
+    day = now.strftime("%Y-%m-%d")
+    if kind == "inventory":
+        # 10분 칸은 중복 방지용. 실측 비교는 내부 페이지별 collected_at으로 한다.
+        slot = now.replace(minute=now.minute // 10 * 10).strftime("%H%M")
+        for region, read in (("seoul", seoul_pages), ("daejeon", tashu_pages)):
+            yield f"{region}/inventory/{day}/{slot}.json.gz", read
+    elif kind == "daily":
+        yield f"seoul/station_info/{day}.json.gz", seoul_pages
+        yield f"daejeon/station_info/{day}.json.gz", daejeon_stations
+        # 이전 실행이 빠졌을 때 최근 7일 내에서 미수집 정각만 복구한다.
+        hour = (now - timedelta(days=6)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        while hour <= now - timedelta(hours=3):
+            yield (
+                hour.strftime("seoul/hourly_inventory/%Y-%m-%d/%H00.json.gz"),
+                partial(seoul_pages, hour.strftime("%Y%m%d%H")),
+            )
+            hour += timedelta(hours=1)
+    else:
+        with grid_file.open(encoding="utf-8-sig", newline="") as stream:
+            cells = sorted(
+                {(int(r["nx"]), int(r["ny"])) for r in csv.DictReader(stream)}
+            )
+        if not cells:
+            raise ValueError("수집할 기상 격자가 없습니다")
+        products = (
+            ("short_forecast",)
+            if kind == "forecast"
+            else ("observation", "ultra_short_forecast")
+        )
+        for product in products:
+            base = latest_base(product, now)
+            for nx, ny in cells:
+                key = f"weather/{product}/{base:%Y-%m-%d/%H%M}/{nx}_{ny}.json.gz"
+                yield key, partial(weather_pages, product, base, nx, ny)
+
+
+def save_snapshot(path, read, started):
+    # 모든 페이지 검증 후에만 최종 경로를 만든다. 실패한 임시 파일은 업로드 대상에서 제외된다.
+    pages = read()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 1,
+        "run_started_at": started.isoformat(),
+        "pages": pages,
+    }
+    with NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as tmp:
+        temp = Path(tmp.name)
+    try:
+        with gzip.open(temp, "wt", encoding="utf-8") as out:
+            json.dump(payload, out, ensure_ascii=False, separators=(",", ":"))
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def collect(kind, now, output, existing, grid_file):
+    planned = list(tasks(kind, now, grid_file))
+    pending = [
+        (key, read)
+        for key, read in planned
+        if key not in existing and not (output / key).is_file()
+    ]
+
+    def process(item):
+        key, read = item
+        try:
+            save_snapshot(output / key, read, now)
+        except (
+            SourceError,
+            OSError,
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+        ) as error:
+            # 타사 라이브러리 예외는 URL이나 인증 값을 포함할 수 있다.
+            reason = (
+                str(error) if isinstance(error, SourceError) else type(error).__name__
+            )
+            return {"key": key, "error": reason}
+        return None
+
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        failed = [error for error in workers.map(process, pending) if error]
+    summary = {
+        "kind": kind,
+        "started_at": now.isoformat(),
+        "planned": len(planned),
+        "written": len(pending) - len(failed),
+        "skipped": len(planned) - len(pending),
+        "failed": failed,
+    }
+    print(json.dumps(summary, ensure_ascii=False), flush=True)
+    if failed:
+        report = (
+            output
+            / "metadata"
+            / "failures"
+            / kind
+            / f"{now:%Y-%m-%d}/{uuid.uuid4().hex}.json"
+        )
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+    return not failed
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kind", choices=KINDS)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--existing", type=Path, help="Drive에 올라간 파일의 상대 경로 목록"
+    )
+    parser.add_argument(
+        "--grids", type=Path, default=Path(__file__).with_name("grids.csv")
+    )
+    parser.add_argument(
+        "--list-keys", action="store_true", help="조회할 상대 경로만 출력"
+    )
+    parser.add_argument(
+        "--started-at", type=datetime.fromisoformat, help="동일 실행의 계획 기준 시각"
+    )
+    args = parser.parse_args()
+    now = args.started_at or datetime.now(KST)
+    if now.tzinfo is None:
+        parser.error("--started-at에 시간대를 지정하세요")
+    now = now.astimezone(KST)
+    if args.list_keys:
+        for key, _ in tasks(args.kind, now, args.grids):
+            print(key)
+        return
+    existing = (
+        set(args.existing.read_text(encoding="utf-8").splitlines())
+        if args.existing
+        else set()
+    )
+    if not collect(args.kind, now, args.output, existing, args.grids):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

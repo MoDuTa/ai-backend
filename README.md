@@ -504,3 +504,29 @@ uv run python -m ai_backend.features.rental_windows `
 [공통 규칙 PR #1](https://github.com/MoDuTa/.github/pull/1)을 먼저 승인·머지한 다음 이 저장소의 전환 PR을 반영합니다
 
 공통 문서가 아직 머지되지 않은 검토 단계에서도 위 개정본을 기준으로 합니다. 기존 공통 문서의 WBS 필수·대괄호 PR 제목·중간 커밋 형식 강제 안내 대신, 이 절의 새 규칙을 적용합니다. 전환 PR이 반영되지 않은 다른 브랜치의 검사는 자동으로 바뀌지 않습니다
+
+## 서울·대전 실시간 원본 수집
+
+GitHub Actions의 **실시간 재고 및 날씨 수집**에서 수동 실행할 항목을 고를 수 있습니다. 예약 실행은 기본 브랜치인 `develop`에 워크플로우가 반영된 뒤 시작합니다. 표준 라이브러리로 API를 조회하고 수집 전용 rclone 설정의 `gdrive` 원격과 지정한 폴더 ID로 업로드합니다.
+
+| 실행 항목 | 한국 시각의 실행 계획 | MoDuTa-Realtime 안의 상대 경로 |
+| --- | --- | --- |
+| inventory | 매시 03·13·23·33·43·53분 | `{seoul,daejeon}/inventory/YYYY-MM-DD/HHmm.json.gz` |
+| weather | 매시 52분 | `weather/{observation,ultra_short_forecast}/YYYY-MM-DD/HHMM/nx_ny.json.gz` |
+| forecast | 02·05·08·11·14·17·20·23시 22분 | `weather/short_forecast/YYYY-MM-DD/HHMM/nx_ny.json.gz` |
+| daily | 매일 00:20 | `{seoul,daejeon}/station_info/YYYY-MM-DD.json.gz`, `seoul/hourly_inventory/YYYY-MM-DD/HH00.json.gz` |
+
+- 서울 재고는 [따릉이 실시간 대여정보](https://data.seoul.go.kr/dataList/OA-15493/A/1/datasetView.do), 대전 재고는 [타슈 자체 Open API](https://bikeweb.tashu.or.kr/noticeDetail.do?seq=50)를 사용합니다. 대전 기준정보는 [전국 공영자전거 API](https://www.data.go.kr/data/15126639/openapi.do), 서울 기준정보는 해당 일자의 따릉이 재고 응답에 포함된 대여소 정보입니다. 타슈의 `parking_count`는 대여 가능 대수이며 수용량은 결측으로 둡니다.
+- [서울 정각 이력](https://data.seoul.go.kr/dataList/OA-20447/A/1/datasetView.do)은 최근 7개 달력일에서 실행 시점보다 3시간 이상 지난 정각 중 누락된 파일을 수집합니다. 실시간 재고 파일명은 실제 실행 시각을 10분 단위로 내린 값입니다. 관측 지연을 확인할 때 원본 각 페이지의 `collected_at`을 사용합니다. 재고 차이를 실제 대여·반납 이벤트로 처리하지 않습니다.
+- [기상청 실황·예보](https://www.data.go.kr/data/15084084/openapi.do)는 서울·대전 대여소 매핑의 `distinct_needed_cells.csv`에서 확인한 좌표를 [격자 목록](src/ai_backend/collection/grids.csv)에 보관합니다. 두 지역에 같은 좌표가 있으면 한 번만 조회합니다. 발표 후 대기 시간은 실황 40분, 초단기예보 45분, 단기예보 15분입니다. 학습 입력은 예측 당시 수신한 회차를 사용하며, 예보 대상 시각과 발표 시각을 분리합니다.
+- 필요한 저장소 Secrets는 `RCLONE_CONFIG`, `SEOUL_API_KEY`, `TASHU_API_KEY`, `DATA_GO_KR_API_KEY`입니다. 기상청 공공데이터포털 서비스와 전국 API는 `DATA_GO_KR_API_KEY`를 사용합니다. 기상청은 53격자 기준 하루 2,968호출(상품·격자당 1페이지, 재시도 제외)을 계획합니다. 서울시 원본은 제공 기관의 HTTP 8088 엔드포인트를 사용합니다.
+- 원본 파일은 gzip JSON이며 최상위 `schema_version`, `run_started_at`, `pages`와 각 페이지의 `collected_at`, `response`를 보존합니다. 원격에 존재하는 단위는 건너뛰고 일부 단위가 실패하면 완성된 파일과 `metadata/failures/` 보고서를 게시한 뒤 워크플로우를 실패로 표시합니다. 수집 지연이나 누락은 Actions 이력과 실제 수신 시각으로 확인합니다.
+
+로컬 실행 시 키를 환경 변수에 설정합니다. `--list-keys`로 API 호출 없이 대상 경로를 확인할 수 있습니다. 월별 변환은 원본 폴더와 출력 루트를 각각 지정합니다.
+
+```powershell
+uv run --locked python -m ai_backend.collection.realtime inventory --output data/realtime
+uv run --locked python -m ai_backend.preprocessing.realtime_month data/realtime daejeon/inventory 2026-12 --output data/realtime_processed
+```
+
+재고 Parquet은 대여소·수신 시각별로 원천 ID, 학습용 대여소 번호, 재고 및 좌표를 저장합니다. 원천 관측 시각이 있는 서울 정각 이력에서만 `observed_at`을 채웁니다. 날씨 Parquet은 격자·발표 시각·대상 시각·요소별로 행을 만들고, 강수량 구간 같은 원문 값을 유지합니다. 문화행사·POI와 건별 실시간 대여·반납은 이번 수집 범위에서 제외합니다.

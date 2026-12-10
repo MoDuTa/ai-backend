@@ -1,0 +1,77 @@
+name: 실시간 재고 및 날씨 수집
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+    - cron: '52 * * * *'
+    # UTC 02/05/...는 KST 11/14/...로 동일한 3시간 발표 회차에 해당한다.
+    - cron: '22 2,5,8,11,14,17,20,23 * * *'
+    - cron: '20 15 * * *'
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: 수집 항목
+        type: choice
+        options: [inventory, weather, forecast, daily]
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: realtime-${{ inputs.kind || (github.event.schedule == '3,13,23,33,43,53 * * * *' && 'inventory') || (github.event.schedule == '52 * * * *' && 'weather') || (github.event.schedule == '20 15 * * *' && 'daily') || 'forecast' }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: 실행 종류 결정
+        env:
+          MANUAL: ${{ inputs.kind }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          case "$SCHEDULE" in
+            '3,13,23,33,43,53 * * * *') kind=inventory ;;
+            '52 * * * *') kind=weather ;;
+            '22 2,5,8,11,14,17,20,23 * * *') kind=forecast ;;
+            '20 15 * * *') kind=daily ;;
+            '') kind="$MANUAL" ;;
+            *) exit 1 ;;
+          esac
+          echo "KIND=$kind" >> "$GITHUB_ENV"
+      - name: rclone 준비
+        run: |
+          if ! command -v rclone >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y rclone
+          fi
+      - name: 원본 수집 및 Drive 게시
+        env:
+          RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG }}
+          TASHU_API_KEY: ${{ secrets.TASHU_API_KEY }}
+          SEOUL_API_KEY: ${{ secrets.SEOUL_API_KEY }}
+          DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
+          DRIVE_FOLDER_ID: 1TUwuhZ4oDWf6Zz3I4EB4yj-B6Hn7LucK
+          PYTHONPATH: src
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          export RCLONE_CONFIG="$work/rclone.conf"
+          printf '%s\n' "$RCLONE_CONFIG_CONTENT" > "$RCLONE_CONFIG"
+          unset RCLONE_CONFIG_CONTENT
+          mkdir "$work/raw"
+          remote=(--drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3)
+          started=$(date -u +%FT%TZ)
+          collect=(python3 -m ai_backend.collection.realtime "$KIND" --output "$work/raw" --started-at "$started")
+          "${collect[@]}" --list-keys > "$work/keys"
+          rclone lsf gdrive: "${remote[@]}" --recursive --files-only --files-from "$work/keys" > "$work/existing"
+          status=0
+          "${collect[@]}" --existing "$work/existing" || status=$?
+          rclone copy "$work/raw" gdrive: "${remote[@]}" --immutable --include '*.json.gz' --include '*.json'
+          exit "$status"
