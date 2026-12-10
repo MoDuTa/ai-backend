@@ -23,6 +23,10 @@ concurrency:
 
 jobs:
   collect:
+    strategy:
+      fail-fast: false
+      matrix:
+        smoke: [inventory, weather, forecast, daily]
     runs-on: ubuntu-latest
     timeout-minutes: 55
     steps:
@@ -31,7 +35,7 @@ jobs:
           persist-credentials: false
       - name: 실행 종류 결정
         env:
-          MANUAL: ${{ inputs.kind }}
+          MANUAL: ${{ inputs.kind || matrix.smoke }}
           SCHEDULE: ${{ github.event.schedule }}
         run: |
           case "$SCHEDULE" in
