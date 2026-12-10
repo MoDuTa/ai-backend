@@ -1,0 +1,219 @@
+"""공공 API의 인증, 페이지 경계 및 원본 응답 검증."""
+
+import json
+import os
+import time
+from datetime import datetime, timedelta, timezone
+from http.client import IncompleteRead
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+
+KST = timezone(timedelta(hours=9))
+SEOUL = "http://openapi.seoul.go.kr:8088"
+NATIONAL = "https://apis.data.go.kr/B551982/pbdo_v3"
+KMA = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
+
+
+class SourceError(Exception):
+    """URL에 포함된 인증 정보는 오류 로그에 쓰지 않는다."""
+
+
+def fetch(url, open_url=None):
+    for attempt in range(3):
+        try:
+            with (open_url or urlopen)(url, timeout=15) as response:
+                body = json.load(response)
+            return {"collected_at": datetime.now(KST).isoformat(), "response": body}
+        except HTTPError as error:
+            reason = f"HTTP {error.code}"
+            if error.code != 429 and error.code < 500:
+                break
+        except (IncompleteRead, URLError, TimeoutError, OSError, ValueError) as error:
+            reason = type(error).__name__
+        if attempt < 2:
+            time.sleep(2**attempt)
+    raise SourceError(reason)
+
+
+def api_key(name):
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise SourceError(f"{name} 설정이 필요합니다")
+    return unquote(value)
+
+
+def seoul_pages(hour=None):
+    """서울 응답의 list_total_count는 해당 페이지 행 수일 수 있다."""
+    service, envelope = (
+        ("bikeListHist", "getStationListHist")
+        if hour
+        else ("bikeList", "rentBikeStatus")
+    )
+    key = quote(api_key("SEOUL_API_KEY"), safe="")
+    start = 1
+    seen = set()
+    pages = []
+    while True:
+        url = f"{SEOUL}/{key}/json/{service}/{start}/{start + 999}/"
+        page = fetch(url + (hour or ""))
+        obj = page["response"]
+        data = obj.get(envelope, obj)
+        code = data.get("RESULT", {}).get("CODE")
+        if code == "INFO-200" and pages:
+            return pages
+        if code != "INFO-000" or not data.get("row"):
+            raise SourceError(f"{service}: {code or '응답 구조 오류'}")
+        for row in data["row"]:
+            station = row["stationId"]
+            if not station or station in seen or (hour and row["stationDt"] != hour):
+                raise SourceError(f"{service}: 대여소 중복 또는 시각 불일치")
+            if int(row["parkingBikeTotCnt"]) < 0:
+                raise SourceError(f"{service}: 음수 재고")
+            seen.add(station)
+        pages.append(page)
+        if len(data["row"]) < 1000:
+            return pages
+        start += 1000
+
+
+TASHU = "https://bikeapp.tashu.or.kr:50041/v1/openapi/station"
+
+
+class NoRedirect(HTTPRedirectHandler):
+    """api-token을 다른 URL로 자동 전달하지 않는다."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def tashu_pages():
+    url = TASHU
+    seen_urls = set()
+    seen_stations = set()
+    pages = []
+    total = None
+    opener = build_opener(NoRedirect())
+    while url:
+        if (
+            urlsplit(url)._replace(query="", fragment="").geturl().rstrip("/") != TASHU
+            or url in seen_urls
+        ):
+            raise SourceError("타슈의 다음 페이지 URL이 유효하지 않습니다")
+        seen_urls.add(url)
+        request = Request(url, headers={"api-token": api_key("TASHU_API_KEY")})
+        page = fetch(request, opener.open)
+        obj = page["response"]
+        if total is None:
+            total = int(obj["count"])
+        if int(obj["count"]) != total or not obj["results"]:
+            raise SourceError("타슈 전체 건수 변경 또는 빈 페이지")
+        for row in obj["results"]:
+            if (
+                not row["id"]
+                or row["id"] in seen_stations
+                or int(row["parking_count"]) < 0
+            ):
+                raise SourceError("타슈 대여소 중복 또는 잘못된 재고")
+            seen_stations.add(row["id"])
+        pages.append(page)
+        url = urljoin(url, obj["next"]) if obj.get("next") else None
+    if len(seen_stations) != total:
+        raise SourceError("타슈 API 전체 건수 불일치")
+    return pages
+
+
+def daejeon_stations():
+    operation = "inf_101_00010001_v3"
+    params = {
+        "serviceKey": api_key("DATA_GO_KR_API_KEY"),
+        "type": "JSON",
+        "lcgvmnInstCd": "3000000000",
+        "numOfRows": 1000,
+    }
+    pages = []
+    seen = set()
+    total = None
+    while True:
+        page_no = len(pages) + 1
+        page = fetch(
+            f"{NATIONAL}/{operation}?" + urlencode(params | {"pageNo": page_no})
+        )
+        obj = page["response"]
+        if obj.get("header", {}).get("resultCode") != "K0":
+            raise SourceError("전국 공영자전거 API 응답 오류")
+        body = obj["body"]
+        if total is None:
+            total = int(body["totalCount"])
+        if (
+            not body["item"]
+            or int(body["totalCount"]) != total
+            or int(body["pageNo"]) != page_no
+        ):
+            raise SourceError("대전 API 페이지 누락 또는 전체 건수 변경")
+        for row in body["item"]:
+            station = row["rntstnId"]
+            if row["lcgvmnInstCd"] != "3000000000" or not station or station in seen:
+                raise SourceError("대전 API 대여소 중복 또는 지역 불일치")
+            seen.add(station)
+        pages.append(page)
+        if len(seen) == total:
+            return pages
+        if len(seen) > total:
+            raise SourceError("대전 API 전체 건수 불일치")
+
+
+WEATHER = {
+    "observation": "getUltraSrtNcst",
+    "ultra_short_forecast": "getUltraSrtFcst",
+    "short_forecast": "getVilageFcst",
+}
+
+
+def weather_pages(product, base, nx, ny):
+    params = {
+        "serviceKey": api_key("DATA_GO_KR_API_KEY"),
+        "dataType": "JSON",
+        "nx": nx,
+        "ny": ny,
+        "base_date": base.strftime("%Y%m%d"),
+        "base_time": base.strftime("%H%M"),
+        "numOfRows": 1000,
+    }
+    pages = []
+    seen = set()
+    total = None
+    while True:
+        page_no = len(pages) + 1
+        url = f"{KMA}/{WEATHER[product]}?" + urlencode(params | {"pageNo": page_no})
+        page = fetch(url)
+        response = page["response"].get("response", {})
+        code = response.get("header", {}).get("resultCode")
+        if code != "00":
+            raise SourceError(f"기상청 응답 오류 {code}")
+        body = response["body"]
+        if total is None:
+            total = int(body["totalCount"])
+        if (
+            not body["items"]["item"]
+            or int(body["totalCount"]) != total
+            or int(body["pageNo"]) != page_no
+        ):
+            raise SourceError("기상청 API 페이지 누락 또는 전체 건수 변경")
+        for row in body["items"]["item"]:
+            if (row["baseDate"], row["baseTime"], int(row["nx"]), int(row["ny"])) != (
+                params["base_date"],
+                params["base_time"],
+                nx,
+                ny,
+            ):
+                raise SourceError("기상청 응답 격자 또는 발표 시각 불일치")
+            target = (row["category"], row.get("fcstDate"), row.get("fcstTime"))
+            if target in seen:
+                raise SourceError("기상청 중복 예보 항목")
+            seen.add(target)
+        pages.append(page)
+        if len(seen) == total:
+            return pages
+        if len(seen) > total:
+            raise SourceError("기상청 전체 건수 불일치")

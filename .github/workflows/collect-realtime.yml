@@ -1,0 +1,140 @@
+name: 실시간 재고 및 날씨 수집
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+    - cron: '52 * * * *'
+    # UTC 02/05/...는 KST 11/14/...로 동일한 3시간 발표 회차에 해당한다.
+    - cron: '22 2,5,8,11,14,17,20,23 * * *'
+    - cron: '20 15 * * *'
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: 수집 항목
+        type: choice
+        options: [inventory, weather, forecast, daily]
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: realtime-${{ inputs.kind || (github.event.schedule == '3,13,23,33,43,53 * * * *' && 'inventory') || (github.event.schedule == '52 * * * *' && 'weather') || (github.event.schedule == '20 15 * * *' && 'daily') || 'forecast' }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      PYTHONPATH: src
+      DRIVE_FOLDER_ID: 1TUwuhZ4oDWf6Zz3I4EB4yj-B6Hn7LucK
+    steps:
+      - name: 실행 기준 시각과 종류 기록
+        env:
+          MANUAL: ${{ inputs.kind }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          echo "JOB_STARTED_AT=$(date -u +%FT%TZ)" >> "$GITHUB_ENV"
+          case "$SCHEDULE" in
+            '3,13,23,33,43,53 * * * *') kind=inventory ;;
+            '52 * * * *') kind=weather ;;
+            '22 2,5,8,11,14,17,20,23 * * *') kind=forecast ;;
+            '20 15 * * *') kind=daily ;;
+            '') kind="$MANUAL" ;;
+            *) exit 1 ;;
+          esac
+          work=$(mktemp -d)
+          mkdir "$work/raw" "$work/reports"
+          echo "WORK=$work" >> "$GITHUB_ENV"
+          echo "RCLONE_CONFIG=$work/rclone.conf" >> "$GITHUB_ENV"
+          echo "KIND=$kind" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: 실행 생성 시각 확인
+        id: timing
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          created=$(gh api "/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)
+          echo "created=$created" >> "$GITHUB_OUTPUT"
+      - name: rclone 준비
+        id: setup
+        env:
+          RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          if ! command -v rclone >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y rclone
+          fi
+          umask 077
+          printf '%s\n' "$RCLONE_CONFIG_CONTENT" > "$RCLONE_CONFIG"
+      - name: 수집 대상과 기존 Drive 파일 확인
+        id: lookup
+        run: |
+          started=$(date -u +%FT%TZ)
+          echo "COLLECTION_STARTED_AT=$started" >> "$GITHUB_ENV"
+          python3 -m ai_backend.collection.realtime "$KIND" --output "$WORK/raw" --started-at "$started" --list-keys > "$WORK/keys"
+          rclone lsf gdrive: --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3 --recursive --files-only --files-from "$WORK/keys" > "$WORK/existing"
+      - name: 원본 수집
+        id: collect
+        env:
+          TASHU_API_KEY: ${{ secrets.TASHU_API_KEY }}
+          SEOUL_API_KEY: ${{ secrets.SEOUL_API_KEY }}
+          DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
+        run: |
+          python3 -m ai_backend.collection.realtime "$KIND" --output "$WORK/raw" --started-at "$COLLECTION_STARTED_AT" --existing "$WORK/existing" --summary "$WORK/collection-summary.json"
+      - name: 완성된 원본 및 수집 실패 보고서 게시
+        id: upload
+        if: ${{ !cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') }}
+        run: |
+          rclone copy "$WORK/raw" gdrive: --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3 --no-traverse --immutable --include '*.json.gz' --include '*.json'
+      - name: 전날 서울·대전 재고 144회 대조
+        id: audit
+        if: ${{ !cancelled() && env.KIND == 'daily' && steps.setup.outcome == 'success' }}
+        run: python3 -m ai_backend.collection.audit coverage --root "$WORK/reports"
+      - name: 실행 결과 기록
+        if: always()
+        env:
+          CREATED_AT: ${{ steps.timing.outputs.created }}
+          SCHEDULE: ${{ github.event.schedule }}
+          SCHEDULED_AT: ${{ github.event.scheduled_at }}
+          LOOKUP_STATUS: ${{ steps.lookup.outcome }}
+          COLLECT_STATUS: ${{ steps.collect.outcome }}
+          UPLOAD_STATUS: ${{ steps.upload.outcome }}
+          AUDIT_STATUS: ${{ steps.audit.outcome }}
+        run: |
+          if python3 -m ai_backend.collection.audit record --root "$WORK/reports"; then
+            exit 0
+          fi
+          # checkout 실패 등으로 프로젝트 모듈을 읽을 수 없어도 Actions에 기본 기록을 남긴다.
+          folder="$WORK/reports/metadata/runs/$KIND/$(TZ=Asia/Seoul date -d "$JOB_STARTED_AT" +%F)"
+          mkdir -p "$folder"
+          jq -n --arg finished "$(date -u +%FT%TZ)" '{
+            kind:env.KIND, run:(env.GITHUB_RUN_ID+"-"+env.GITHUB_RUN_ATTEMPT),
+            started_at:env.JOB_STARTED_AT, finished_at:$finished,
+            scheduled_at:(env.SCHEDULED_AT | select(. != "") // null),
+            scheduled_at_source:"fallback", run_created_at:env.CREATED_AT,
+            cron_utc:env.SCHEDULE, drive_lookup:env.LOOKUP_STATUS,
+            collection:env.COLLECT_STATUS, upload:env.UPLOAD_STATUS,
+            inventory_audit:env.AUDIT_STATUS, report_error:true
+          }' > "$folder/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+          exit 1
+      - name: 실행 및 누락 보고서 Drive 게시
+        id: publish
+        if: ${{ always() && steps.setup.outcome == 'success' }}
+        run: |
+          rclone copy "$WORK/reports" gdrive: --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3 --no-traverse --immutable
+      - name: 실패·취소 실행의 보고서 보관
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: collection-reports-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.WORK }}/reports/metadata/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: 임시 인증 설정 정리
+        if: ${{ always() && env.WORK != '' }}
+        run: rm -f -- "$RCLONE_CONFIG"
