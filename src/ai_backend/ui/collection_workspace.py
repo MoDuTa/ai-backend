@@ -74,14 +74,16 @@ def _row(record):
 
 
 def collection_workspace():
+    local_root = Path("data/realtime-drive")
+    default_root = os.getenv("MODUTA_REALTIME_ROOT") or (
+        str(local_root.resolve()) if local_root.is_dir() else ""
+    )
     selected = "seoul"
     snapshot = None
     request = 0
     ui.label("자동 수집 현황 · 서울·대전 전체").classes("text-xl font-semibold")
     with ui.row().classes("w-full items-end"):
-        folder = ui.input(
-            "MoDuTa-Realtime 폴더", value=os.getenv("MODUTA_REALTIME_ROOT", "")
-        ).classes("grow")
+        folder = ui.input("MoDuTa-Realtime 폴더", value=default_root).classes("grow")
         day = ui.input("조회 날짜 (KST)", value=str(datetime.now(KST).date())).props(
             "type=date"
         )

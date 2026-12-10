@@ -1,6 +1,7 @@
 """Read one KST day's synced collection reports without opening raw inventory files."""
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -54,22 +55,34 @@ def read_collection_day(
     now = (now or datetime.now(KST)).astimezone(KST)
     if day > now.date():
         raise ValueError("오늘 또는 이전 날짜를 선택해 주세요.")
-    if not any(
-        (root / name).is_dir()
-        for name in ("metadata", "seoul/inventory", "daejeon/inventory")
-    ):
+    slots = inventory_slots(day)
+    # Drive can expose different same-name folders with a numeric suffix.
+    directories = list(root.iterdir()) if root.is_dir() else []
+    inventory_dirs = {
+        region: [
+            path / "inventory"
+            for path in directories
+            if re.fullmatch(rf"{region}(?: \([0-9]+\))?", path.name)
+            and (path / "inventory").is_dir()
+        ]
+        for region in slots
+    }
+    if not (root / "metadata").is_dir() and not any(inventory_dirs.values()):
         raise ValueError(
             "수집 폴더를 확인해 주세요. metadata 또는 지역별 inventory 폴더가 필요합니다."
         )
 
-    slots = inventory_slots(day)
     inventory = {}
     unreadable = 0
     if day == now.date():
         source = "오늘 동기화된 파일"
         for region, expected in slots.items():
             # 라벨 07:10의 예약 시각은 07:13이다. 아직 도래하지 않은 회차는 제외한다.
-            names = {p.name for p in _files(root / region / "inventory" / str(day))}
+            names = {
+                path.name
+                for folder in inventory_dirs[region]
+                for path in _files(folder / str(day))
+            }
             due = [s for s in expected.values() if s + timedelta(minutes=3) <= now]
             present = [s for s in due if s.strftime("%H%M.json.gz") in names]
             missing = sorted(set(due) - set(present))

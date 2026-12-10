@@ -118,3 +118,20 @@ def test_dashboard_all_regions_and_card_drilldown(tmp_path, monkeypatch):
             assert bar.value == "collection"
 
     asyncio.run(check())
+
+
+def test_duplicate_drive_folders_combine_distinct_slots(tmp_path):
+    for name, slots in {
+        "seoul": ["0000", "0010"],
+        "seoul (1)": ["0000", "0020"],
+        "seoul (2)": ["0020"],
+        "seoul backup": ["0030"],
+        "daejeon (1)": ["0030"],
+    }.items():
+        folder = tmp_path / name / "inventory" / str(DAY)
+        folder.mkdir(parents=True)
+        for slot in slots:
+            (folder / f"{slot}.json.gz").touch()
+    result = read_collection_day(tmp_path, DAY, datetime(2024, 1, 5, 0, 34, tzinfo=KST))
+    assert result.inventory["seoul"].missing == ("00:30",)
+    assert result.inventory["daejeon"].missing == ("00:00", "00:10", "00:20")
