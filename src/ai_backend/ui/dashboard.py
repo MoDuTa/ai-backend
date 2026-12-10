@@ -33,6 +33,7 @@ from ai_backend.training.train_model_c import (
     train_model_c,
 )
 from ai_backend.training.tuning_origin import trial_origin
+from ai_backend.ui.collection_workspace import collection_workspace
 from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
@@ -188,7 +189,7 @@ def dashboard(
             training_datasets.refresh()
         if not busy:
             update_summary()
-        if region != SEOUL and tabs.value != "catalog":
+        if region != SEOUL and tabs.value not in ("catalog", "collection"):
             tabs.set_value("catalog")
         for tab in (training_tab, validation_tab, workflow_tab, simulation_tab):
             if region == SEOUL:
@@ -227,6 +228,7 @@ def dashboard(
         training_tab = ui.tab("training", label="학습", icon="model_training")
         validation_tab = ui.tab("validation", label="성능 검증", icon="analytics")
         workflow_tab = ui.tab("workflow", label="워크플로우", icon="account_tree")
+        collection_tab = ui.tab("collection", label="자동 수집 현황", icon="sensors")
         simulation_tab = ui.tab("simulation", label="시뮬레이션", icon="map")
 
     @ui.refreshable
@@ -721,6 +723,8 @@ def dashboard(
                 operator,
                 training_datasets.refresh,
             )
+        with ui.tab_panel(collection_tab):
+            refresh_collection = collection_workspace()
         with ui.tab_panel(simulation_tab):
             enter_simulation, pause_simulation, reset_simulation = simulation_workspace(
                 lambda: source_root
@@ -735,6 +739,8 @@ def dashboard(
             await refresh_training_failures()
         elif event.value == "validation":
             await refresh_validation()
+        elif event.value == "collection":
+            await refresh_collection()
         elif event.value == "workflow":
             await refresh_workflow_features()
 
