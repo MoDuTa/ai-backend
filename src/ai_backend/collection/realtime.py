@@ -95,7 +95,7 @@ def save_snapshot(path, read, started):
         temp.unlink(missing_ok=True)
 
 
-def collect(kind, now, output, existing, grid_file):
+def collect(kind, now, output, existing, grid_file, summary_path=None):
     planned = list(tasks(kind, now, grid_file))
     pending = [
         (key, read)
@@ -132,6 +132,10 @@ def collect(kind, now, output, existing, grid_file):
         "skipped": len(planned) - len(pending),
         "failed": failed,
     }
+    if summary_path is not None:
+        summary_path.write_text(
+            json.dumps(summary, ensure_ascii=False), encoding="utf-8"
+        )
     print(json.dumps(summary, ensure_ascii=False), flush=True)
     if failed:
         report = (
@@ -162,6 +166,7 @@ def main():
     parser.add_argument(
         "--started-at", type=datetime.fromisoformat, help="동일 실행의 계획 기준 시각"
     )
+    parser.add_argument("--summary", type=Path, help="수집 결과 JSON 경로")
     args = parser.parse_args()
     now = args.started_at or datetime.now(KST)
     if now.tzinfo is None:
@@ -176,7 +181,7 @@ def main():
         if args.existing
         else set()
     )
-    if not collect(args.kind, now, args.output, existing, args.grids):
+    if not collect(args.kind, now, args.output, existing, args.grids, args.summary):
         raise SystemExit(1)
 
 
