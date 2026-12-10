@@ -1,7 +1,7 @@
 name: 실시간 재고 및 날씨 수집
 on:
   schedule:
-    - cron: '3,13,23,33,43,53 * * * *'
+    - cron: '3-53/10 * * * *'
     - cron: '52 * * * *'
     # UTC 02/05/...는 KST 11/14/...로 동일한 3시간 발표 회차에 해당한다.
     - cron: '22 2,5,8,11,14,17,20,23 * * *'
@@ -19,7 +19,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: realtime-${{ inputs.kind || (github.event.schedule == '3,13,23,33,43,53 * * * *' && 'inventory') || (github.event.schedule == '52 * * * *' && 'weather') || (github.event.schedule == '20 15 * * *' && 'daily') || 'forecast' }}
+  group: realtime-${{ inputs.kind || (github.event.schedule == '3-53/10 * * * *' && 'inventory') || (github.event.schedule == '52 * * * *' && 'weather') || (github.event.schedule == '20 15 * * *' && 'daily') || 'forecast' }}
   cancel-in-progress: false
 
 jobs:
@@ -37,7 +37,7 @@ jobs:
         run: |
           echo "JOB_STARTED_AT=$(date -u +%FT%TZ)" >> "$GITHUB_ENV"
           case "$SCHEDULE" in
-            '3,13,23,33,43,53 * * * *') kind=inventory ;;
+            '3-53/10 * * * *') kind=inventory ;;
             '52 * * * *') kind=weather ;;
             '22 2,5,8,11,14,17,20,23 * * *') kind=forecast ;;
             '20 15 * * *') kind=daily ;;
