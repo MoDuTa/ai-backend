@@ -1,5 +1,8 @@
 name: 실시간 재고 및 날씨 수집
 on:
+  push:
+    branches: [feat/realtime-data-collection]
+    paths: ['.github/workflows/collect-realtime.yml']
   schedule:
     - cron: '3,13,23,33,43,53 * * * *'
     - cron: '52 * * * *'
