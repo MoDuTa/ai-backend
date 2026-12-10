@@ -587,8 +587,9 @@ def dashboard(
         ) as exc:
             show_progress(Progress("error", str(exc), event.fitted, event.fraction))
 
+    open_collection = ui.context.client.request.query_params.get("tab") == "collection"
     with (
-        ui.tab_panels(tabs, value=catalog_tab)
+        ui.tab_panels(tabs, value=collection_tab if open_collection else catalog_tab)
         .props("keep-alive")
         .classes("w-full dashboard-panels")
     ):
@@ -744,6 +745,9 @@ def dashboard(
         elif event.value == "workflow":
             await refresh_workflow_features()
 
+    if open_collection:
+        tabs.set_value("collection")
+        ui.timer(0, refresh_collection, once=True)
     tabs.on_value_change(tab_changed)
 
 
