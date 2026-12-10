@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>공공자전거 데이터 자동 수집기 | MoDuTa Data Collector</title>
+  <meta name="description" content="모두타 팀이 공공자전거 재고와 날씨 등 공개 데이터를 수집하고 Google Drive에 보관하는 방법을 소개합니다.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="index.html">MoDuTa</a>
+      <nav aria-label="주요 메뉴">
+        <a href="index.html" aria-current="page">홈</a>
+        <a href="privacy.html">개인정보처리방침</a>
+        <a href="terms.html">이용약관</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <section class="hero">
+      <div>
+        <p class="eyebrow">MoDuTa Data Collector</p>
+        <h1>공공자전거 데이터<br>자동 수집기</h1>
+        <p class="intro">모두타 팀이 대여소별 자전거 수를 예측하고 실제 재고와 비교하기 위해 만드는 내부 도구입니다.</p>
+        <p class="status">Google Drive 자동 업로드 연동 준비 중</p>
+      </div>
+      <div class="illustration" aria-hidden="true">
+        <div class="bike">
+          <span class="wheel rear"></span><span class="wheel front"></span>
+          <span class="bar stay"></span><span class="bar base"></span>
+          <span class="bar seat"></span><span class="bar cross"></span>
+          <span class="bar fork"></span><span class="bar saddle"></span>
+          <span class="bar handle"></span><span class="pedal"></span>
+        </div>
+      </div>
+    </section>
+    <section class="workflow">
+      <h2>수집과 활용 계획</h2>
+      <div class="steps">
+        <section>
+          <h3>공공데이터 수집</h3>
+          <p>서울 따릉이와 대전 타슈의 대여소별 대여 가능 대수, 기상청 실황과 예보를 공개 API에서 주기적으로 조회합니다.</p>
+        </section>
+        <section>
+          <h3>Google Drive 보관</h3>
+          <p>GitHub Actions에서 수집 시각과 API 응답을 기록하고, rclone으로 압축 파일을 팀이 지정한 Drive 폴더에 올립니다.</p>
+        </section>
+        <section>
+          <h3>예측 성능 검증</h3>
+          <p>팀원이 수집한 자료를 모두타 AI 플랫폼에서 정제해 대여·반납 수요를 학습하고 30분·60분 뒤 재고 예측을 검증합니다.</p>
+        </section>
+      </div>
+    </section>
+    <section class="access">
+      <h2>Google 계정을 연결하는 이유</h2>
+      <p>수집 결과를 보관하려면 저장 공간을 제공하는 팀원의 승인이 필요합니다. 수집기는 <code>drive.file</code> 권한으로 앱이 만든 파일과 사용자가 앱에 명시적으로 허용한 파일에 접근합니다. 계정 연결은 팀원이 rclone에서 진행합니다.</p>
+      <a href="privacy.html">접근 범위와 삭제 방법 보기 <span aria-hidden="true">→</span></a>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <span>모두타 프로젝트 팀</span>
+      <a href="https://github.com/MoDuTa/ai-backend">GitHub 저장소 <span aria-hidden="true">↗</span></a>
+    </div>
+  </footer>
+</body>
+</html>

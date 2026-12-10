@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>개인정보처리방침 | MoDuTa Data Collector</title>
+  <meta name="description" content="모두타 수집기의 Google Drive 접근 권한, 인증 정보 관리, 데이터 보관 및 삭제 방법입니다.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <a class="brand" href="index.html">MoDuTa</a>
+      <nav aria-label="주요 메뉴">
+        <a href="index.html">홈</a>
+        <a href="privacy.html" aria-current="page">개인정보처리방침</a>
+        <a href="terms.html">이용약관</a>
+      </nav>
+    </div>
+  </header>
+  <main class="wrap">
+    <article>
+      <p class="eyebrow">MoDuTa Data Collector</p>
+      <h1>개인정보처리방침</h1>
+      <p class="intro">모두타 프로젝트 팀은 공공자전거 데이터 자동 수집기를 Google Drive에 연결할 때 다음 기준을 적용합니다.</p>
+      <h2>처리하는 정보와 목적</h2>
+      <p>수집 대상은 공개 API가 제공하는 대여소별 자전거 대수, 대여소 정보, 기상 실황과 예보 등입니다. 수집 시각과 처리 결과는 누락 확인과 오류 대응에 사용합니다. 팀은 이 공개 자료를 공공자전거 수요 예측 모델 학습과 성능 검증에 사용합니다.</p>
+      <p>Google 계정에서 받은 OAuth 토큰과 Drive의 파일·폴더 ID, 이름 등은 저장 위치 확인, 업로드 및 전송 결과 확인에만 사용합니다. 계정 인증 정보와 개인 Drive 문서는 학습 데이터에서 제외합니다.</p>
+      <h2>Google Drive 접근 범위</h2>
+      <p>rclone에서 요청하는 Google Drive 권한은 <code>https://www.googleapis.com/auth/drive.file</code>입니다. 이 권한으로 앱이 생성했거나 사용자가 앱에 열도록 허용한 파일을 조회·생성·수정·삭제할 수 있습니다. 수집기는 지정된 수집 폴더와 결과 파일에만 이 권한을 사용합니다.</p>
+      <p>일반적인 Drive 폴더 공유와 앱에 대한 접근 승인은 별개입니다. 이 권한은 계정의 모든 파일에 대한 접근을 허용하지 않습니다.</p>
+      <h2>인증 정보와 저장 위치</h2>
+      <p>계정 소유자가 Google 인증 화면에서 직접 승인합니다. 팀은 Google 비밀번호를 받지 않습니다. rclone 설정에는 액세스 토큰과 갱신 토큰이 포함될 수 있습니다. 인증한 기기에서는 설정 파일을 보호하고 자동 실행에 사용할 수집 전용 설정은 GitHub Actions의 저장소 비밀값(Secrets)에 등록합니다.</p>
+      <p>자동화 작업은 실행 중에만 인증 설정을 불러옵니다. 인증 정보는 공개 저장소, 실행 로그와 수집 결과에 포함하지 않습니다. 워크플로우를 변경할 권한은 업무에 필요한 팀원으로 제한합니다.</p>
+      <h2>이용과 공유</h2>
+      <p>파일 전송에는 GitHub Actions와 Google Drive를 사용합니다. 저장된 파일은 Drive의 공유 설정에 따라 접근 권한을 가진 팀원이 이용합니다. Google 사용자 데이터를 광고, 판매 또는 제3자 마케팅에 사용하지 않습니다.</p>
+      <p>Google API에서 받은 정보의 이용과 다른 앱으로의 전송에는 제한적 사용 요건을 포함한 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API 서비스 사용자 데이터 정책</a>을 따릅니다.</p>
+      <h2>보관 기간과 삭제</h2>
+      <p>공개 수집 자료와 처리 기록은 프로젝트의 학습·검증에 필요한 기간 동안 보관합니다. 목적이 끝나면 관리자가 Drive의 해당 파일과 팀이 관리하는 로컬 사본을 삭제합니다. Drive에서 즉시 영구 삭제하려면 파일 소유자가 휴지통에서도 해당 파일을 삭제해야 합니다.</p>
+      <p>계정 소유자는 언제든지 <a href="https://myaccount.google.com/connections">Google 계정의 연결 관리</a>에서 이 앱의 접근 권한을 철회할 수 있습니다. 철회하면 이후 접근이 차단되며 이미 저장된 파일은 남습니다. 연동 종료 시 담당자는 자동 수집을 중지하고 GitHub Secrets와 인증 기기의 수집용 설정을 삭제합니다.</p>
+      <h2>홈페이지 방문 및 문의</h2>
+      <p>이 안내 사이트에는 로그인 양식이나 별도의 방문 분석 도구가 없습니다. 호스팅 제공자인 GitHub는 보안을 위해 방문자의 IP 주소를 기록합니다. 자세한 내용은 <a href="https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement">GitHub 개인정보처리방침</a>에서 확인할 수 있습니다.</p>
+      <p>열람·삭제 요청과 연동 문의는 Google OAuth 동의 화면에 표시되는 사용자 지원 이메일로 보내 주세요. <a href="https://github.com/MoDuTa/ai-backend/issues">프로젝트 공개 문의 게시판</a>에는 계정 정보나 인증 토큰을 올리지 마세요.</p>
+    </article>
+  </main>
+  <footer>
+    <div class="wrap">
+      <span>모두타 프로젝트 팀</span>
+      <a href="https://github.com/MoDuTa/ai-backend">GitHub 저장소 <span aria-hidden="true">↗</span></a>
+    </div>
+  </footer>
+</body>
+</html>
