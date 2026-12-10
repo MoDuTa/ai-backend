@@ -1,8 +1,5 @@
 name: 실시간 재고 및 날씨 수집
 on:
-  push:
-    branches: [feat/realtime-data-collection]
-    paths: ['.github/workflows/collect-realtime.yml']
   schedule:
     - cron: '3,13,23,33,43,53 * * * *'
     - cron: '52 * * * *'
@@ -26,10 +23,6 @@ concurrency:
 
 jobs:
   collect:
-    strategy:
-      fail-fast: false
-      matrix:
-        smoke: [inventory, weather, forecast, daily]
     runs-on: ubuntu-latest
     timeout-minutes: 55
     steps:
@@ -38,7 +31,7 @@ jobs:
           persist-credentials: false
       - name: 실행 종류 결정
         env:
-          MANUAL: ${{ inputs.kind || matrix.smoke }}
+          MANUAL: ${{ inputs.kind }}
           SCHEDULE: ${{ github.event.schedule }}
         run: |
           case "$SCHEDULE" in
@@ -80,5 +73,5 @@ jobs:
           rclone lsf gdrive: "${remote[@]}" --recursive --files-only --files-from "$work/keys" > "$work/existing"
           status=0
           "${collect[@]}" --existing "$work/existing" || status=$?
-          rclone copy "$work/raw" gdrive: "${remote[@]}" --immutable --include '*.json.gz' --include '*.json'
+          rclone copy "$work/raw" gdrive: "${remote[@]}" --no-traverse --immutable --include '*.json.gz' --include '*.json'
           exit "$status"
