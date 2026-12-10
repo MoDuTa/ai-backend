@@ -4,14 +4,14 @@ import argparse
 import gzip
 import json
 import re
-from datetime import datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ai_backend.collection.sources import KST, WEATHER
+from ai_backend.collection.rows import page_rows
+from ai_backend.collection.sources import WEATHER
 
 SOURCES = {
     "seoul/inventory",
@@ -48,84 +48,6 @@ WEATHER_SCHEMA = pa.schema(
         ("value", pa.string()),
     ]
 )
-
-
-def stamp(date, clock):
-    return datetime.strptime(date + clock, "%Y%m%d%H%M").replace(tzinfo=KST)
-
-
-def number(value, parse):
-    return parse(value) if value not in (None, "") else None
-
-
-def page_rows(source, page):
-    group, product = source.split("/")
-    received = datetime.fromisoformat(page["collected_at"])
-    obj = page["response"]
-    if group == "weather":
-        for row in obj["response"]["body"]["items"]["item"]:
-            forecast = product != "observation"
-            yield {
-                "product": product,
-                "nx": int(row["nx"]),
-                "ny": int(row["ny"]),
-                "base_datetime": stamp(row["baseDate"], row["baseTime"]),
-                "forecast_datetime": stamp(row["fcstDate"], row["fcstTime"])
-                if forecast
-                else None,
-                "collected_at": received,
-                "category": row["category"],
-                "value": str(row["fcstValue" if forecast else "obsrValue"]),
-            }
-    elif group == "seoul":
-        hist = product == "hourly_inventory"
-        for row in obj["getStationListHist" if hist else "rentBikeStatus"]["row"]:
-            match = re.match(r"\s*0*([1-9][0-9]*)\s*\.", row["stationName"])
-            yield {
-                "source": "seoul_open_data",
-                "region": group,
-                "source_station_id": row["stationId"],
-                "station_no": match[1] if match else None,
-                "station_name": row["stationName"],
-                "collected_at": received,
-                "observed_at": stamp(row["stationDt"][:8], row["stationDt"][8:] + "00")
-                if hist
-                else None,
-                "bike_count": int(row["parkingBikeTotCnt"]),
-                "rack_count": number(row.get("rackTotCnt"), int),
-                "latitude": number(row.get("stationLatitude"), float),
-                "longitude": number(row.get("stationLongitude"), float),
-            }
-    elif "results" in obj:
-        for row in obj["results"]:
-            yield {
-                "source": "tashu",
-                "region": group,
-                "source_station_id": row["id"],
-                "station_no": row["id"],
-                "station_name": row["name"],
-                "collected_at": received,
-                "observed_at": None,
-                "bike_count": int(row["parking_count"]),
-                "rack_count": None,
-                "latitude": number(row.get("x_pos"), float),
-                "longitude": number(row.get("y_pos"), float),
-            }
-    else:
-        for row in obj["body"]["item"]:
-            yield {
-                "source": "national_bike",
-                "region": group,
-                "source_station_id": row["rntstnId"],
-                "station_no": row["rntstnId"],
-                "station_name": row["rntstnNm"],
-                "collected_at": received,
-                "observed_at": None,
-                "bike_count": number(row.get("bcyclTpkctNocs"), int),
-                "rack_count": None,
-                "latitude": number(row.get("lat"), float),
-                "longitude": number(row.get("lot"), float),
-            }
 
 
 def convert(root, source, month, output):

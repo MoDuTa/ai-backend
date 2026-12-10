@@ -11,6 +11,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from ai_backend.collection.rows import page_rows
 from ai_backend.collection.sources import (
     KST,
     SourceError,
@@ -76,9 +77,22 @@ def tasks(kind, now, grid_file):
                 yield key, partial(weather_pages, product, base, nx, ny)
 
 
-def save_snapshot(path, read, started):
+def save_snapshot(path, read, started, source):
     # 모든 페이지 검증 후에만 최종 경로를 만든다. 실패한 임시 파일은 업로드 대상에서 제외된다.
     pages = read()
+    for page_no, page in enumerate(pages, start=1):
+        try:
+            # 변환기는 지연 평가하므로 마지막 행까지 확인한 뒤에만 원본을 저장한다.
+            for _ in page_rows(source, page):
+                pass
+        except KeyError as error:
+            raise SourceError(
+                f"{source} {page_no}페이지: 필수 필드 {error.args[0]} 누락"
+            ) from None
+        except (TypeError, ValueError, OverflowError) as error:
+            raise SourceError(
+                f"{source} {page_no}페이지: 필드 자료형 또는 값 오류 ({type(error).__name__})"
+            ) from None
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema_version": 1,
@@ -106,7 +120,8 @@ def collect(kind, now, output, existing, grid_file, summary_path=None):
     def process(item):
         key, read = item
         try:
-            save_snapshot(output / key, read, now)
+            source = "/".join(key.split("/", 2)[:2])
+            save_snapshot(output / key, read, now, source)
         except (
             SourceError,
             OSError,
