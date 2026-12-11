@@ -102,9 +102,18 @@ def test_dashboard_refresh_shows_updated_labels_and_metadata_only(tmp_path):
             await user.should_see("국토지리정보원 DEM에서 추출한")
             await user.should_not_see("예시 행을 읽을 파일")
             data = json.loads(path.read_bytes())
+            data["dem"]["name"] = "변경한 고도 항목"
+            data["dem"]["description"] = "새로 고친 고도 설명"
             data["groups"]["weather"]["label"] = "팀에서 변경한 기상 묶음"
             path.write_text(json.dumps(data))
             user.find(kind=ui.button, content="목록 새로고침").click()
             await user.should_see("팀에서 변경한 기상 묶음", retries=40)
+            await user.should_see("새로 고친 고도 설명")
+            await user.should_not_see("예시 행을 읽을 파일")
+            del data["dem"]
+            path.write_text(json.dumps(data))
+            user.find(kind=ui.button, content="목록 새로고침").click()
+            await user.should_see("목록에서 데이터를 선택하세요.", retries=40)
+            await user.should_not_see("새로 고친 고도 설명")
 
     asyncio.run(check())

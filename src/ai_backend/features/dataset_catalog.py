@@ -47,6 +47,7 @@ class CatalogEntry:
     description: str
     period: str
     files: tuple[Path, ...]
+    selection_key: str
     registered: bool = True
     source_url: str = ""
     metadata_only: bool = False
@@ -99,7 +100,9 @@ def file_period(path: Path) -> tuple[date, date] | None:
     return None
 
 
-def _source_entry(root: Path, source: Source, region=SEOUL) -> CatalogEntry:
+def _source_entry(
+    root: Path, source_id: str, source: Source, region=SEOUL
+) -> CatalogEntry:
     matches = set()
     boundary = root.resolve()
     for pattern in (source.pattern, *source.additional_patterns):
@@ -173,6 +176,7 @@ def _source_entry(root: Path, source: Source, region=SEOUL) -> CatalogEntry:
         source.describe(),
         period_label,
         files,
+        selection_key=f"source:{source_id}",
         source_url=source.source_url,
     )
 
@@ -238,6 +242,7 @@ def discovered_entries(
             "표 형태의 원본·정제 파일에서 사용자 피처를 만들 수 있습니다.",
             "수록 기간 미확인",
             tuple(sorted(paths)),
+            selection_key=f"folder:{kind}:{folder}",
             registered=False,
         )
         for (folder, kind), paths in sorted(groups.items())
@@ -318,8 +323,8 @@ def list_datasets(
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
         entries.extend(
-            _source_entry(drive_root, source, region)
-            for source in catalog.sources.values()
+            _source_entry(drive_root, source_id, source, region)
+            for source_id, source in catalog.sources.items()
         )
         if catalog.dem:
             entries.append(
@@ -329,6 +334,7 @@ def list_datasets(
                     catalog.dem["description"],
                     "",
                     (),
+                    selection_key="metadata:dem",
                     metadata_only=True,
                 )
             )
@@ -365,6 +371,7 @@ def training_entries(
                         f"대여소 × 10분 예측 시각 단위입니다. 피처 조합 · {title}",
                         f"{first} ~ {last}",
                         (features,),
+                        selection_key=f"training:{features}",
                     ),
                     CatalogEntry(
                         f"{month} 학습 정답{suffix}",
@@ -372,6 +379,7 @@ def training_entries(
                         "두 30분 구간의 기록 기반 대여·반납량입니다. 피처 키로 붙입니다.",
                         f"{first} ~ {last}",
                         (targets,),
+                        selection_key=f"training:{targets}",
                     ),
                 )
             )

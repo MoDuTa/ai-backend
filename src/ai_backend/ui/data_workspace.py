@@ -130,6 +130,8 @@ def dataset_workspace(
     entries: list[CatalogEntry] = []
     connected_root: Path | None = None
     selected_region = SEOUL
+    selected_key: str | None = None
+    preview_picker: ui.select | None = None
     month_inputs: MonthInputs | None = None
     recipes = {}
     catalog = read_catalog(None, SEOUL)
@@ -196,6 +198,8 @@ def dataset_workspace(
             detail = ui.column().classes("w-full gap-3")
 
     def clear_detail() -> None:
+        nonlocal selected_key, preview_picker
+        selected_key = preview_picker = None
         detail.clear()
         with detail:
             ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
@@ -245,9 +249,14 @@ def dataset_workspace(
 
     clear_detail()
 
-    async def show_detail(entry: CatalogEntry) -> None:
+    async def show_detail(
+        entry: CatalogEntry, *, preferred_file: str | None = None
+    ) -> None:
+        nonlocal selected_key, preview_picker
         if entry not in entries or region_field.value != selected_region:
             return
+        selected_key = entry.selection_key
+        preview_picker = None
         detail.clear()
         with detail:
             ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
@@ -271,11 +280,16 @@ def dataset_workspace(
             }
             selected_file = (
                 ui.select(
-                    names, value=str(entry.files[-1]), label="예시 행을 읽을 파일"
+                    names,
+                    value=preferred_file
+                    if preferred_file in names
+                    else str(entry.files[-1]),
+                    label="예시 행을 읽을 파일",
                 )
                 .props("outlined dense options-dense")
                 .classes("w-full min-w-0")
             )
+            preview_picker = selected_file
             if entry.kind in ("원본", "정제") and connected_root is not None:
                 original = {
                     path.relative_to(connected_root).as_posix() for path in entry.files
@@ -638,8 +652,8 @@ def dataset_workspace(
             selected_region = target
             if region_field.options != options or region_field.value != target:
                 region_field.set_options(options, value=target)
-            clear_detail()
             if changed:
+                clear_detail()
                 build_status.set_visibility(False)
         finally:
             if request == reload_request and not busy:
@@ -672,6 +686,28 @@ def dataset_workspace(
         month_field.set_options(sorted(available), value=chosen)
         show_entries()
         show_recipes()
+        if selected_key is not None:
+            # 스캔 도중 사용자가 바꾼 선택도 완료 시점의 최신 목록에 연결한다.
+            selected = next(
+                (
+                    entry
+                    for entry in entries
+                    if entry.selection_key == selected_key
+                    and (entry.files or entry.metadata_only)
+                ),
+                None,
+            )
+            if selected is None:
+                clear_detail()
+            else:
+                await show_detail(
+                    selected,
+                    preferred_file=preview_picker.value
+                    if preview_picker is not None
+                    else None,
+                )
+                if request != reload_request:
+                    return
         if unchanged:
             await load_month_options()
 
