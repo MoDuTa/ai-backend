@@ -8,6 +8,7 @@ from nicegui import run, ui
 
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import profile_label
+from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.flows.training_pipeline import execute_workflow
 from ai_backend.flows.workflow_state import (
@@ -253,6 +254,13 @@ def workflow_workspace(
 
     async def refresh_features() -> None:
         nonlocal labels, last_record
+        try:
+            aliases = (await run.io_bound(read_catalog, get_drive(), "seoul")).labels()
+        except (OSError, ValueError) as exc:
+            feedback.set_text(f"피처 목록 확인 실패 · {exc}")
+            return
+        for key, box in choices.items():
+            box.set_text(aliases.get(key, FEATURE_LABELS[key]))
         current = await run.io_bound(custom_labels, get_drive())
         if current == labels:
             return

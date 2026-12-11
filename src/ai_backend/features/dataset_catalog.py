@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 from openpyxl import load_workbook
 
 from ai_backend.features.custom_features import CUSTOM_KEY, custom_labels
+from ai_backend.features.drive_catalog import Catalog, allowed_path, read_catalog
 from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.regions import (
     NATIONWIDE,
@@ -28,9 +29,9 @@ from ai_backend.features.regions import (
 )
 from ai_backend.features.registry import (
     FEATURE_LABELS,
-    SOURCES,
     Source,
 )
+from ai_backend.features.sharing_policy import restricted_file
 from ai_backend.preprocessing.inventory_hourly import (
     SOURCE_COLUMNS as INVENTORY_COLUMNS,
 )
@@ -48,9 +49,10 @@ class CatalogEntry:
     files: tuple[Path, ...]
     registered: bool = True
     source_url: str = ""
+    metadata_only: bool = False
 
 
-SUPPORTED_SUFFIXES = {".zip", ".csv", ".parquet", ".xlsx", ".json", ".gz"}
+SUPPORTED_SUFFIXES = {".zip", ".csv", ".parquet", ".xlsx", ".json", ".gz", ".xml"}
 
 
 def file_period(path: Path) -> tuple[date, date] | None:
@@ -97,14 +99,24 @@ def file_period(path: Path) -> tuple[date, date] | None:
     return None
 
 
-def _source_entry(root: Path, source: Source) -> CatalogEntry:
-    files = tuple(
-        sorted(
-            path
-            for path in root.glob(source.pattern.format(year="*", month="*"))
-            if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
-        )
-    )
+def _source_entry(root: Path, source: Source, region=SEOUL) -> CatalogEntry:
+    matches = set()
+    boundary = root.resolve()
+    for pattern in (source.pattern, *source.additional_patterns):
+        for path in root.glob(pattern.replace("{year}", "*").replace("{month}", "*")):
+            resolved = path.resolve()
+            if not resolved.is_relative_to(boundary):
+                continue
+            relative = PurePosixPath(resolved.relative_to(boundary).as_posix())
+            if (
+                allowed_path(relative, region)
+                and not restricted_file(relative)
+                and not restricted_file(path.relative_to(root))
+                and path.suffix.lower() in SUPPORTED_SUFFIXES
+                and path.is_file()
+            ):
+                matches.add(path)
+    files = tuple(sorted(matches))
     period_label = "기간 확인 불가" if files else "파일 없음"
     try:
         if source.coverage == "publication" and files:
@@ -189,6 +201,9 @@ def discovered_entries(
                 and not (folder == area and name in NON_DATA_DIRS)
                 and not (base == root / "raw" and folder / name == root / NATIONWIDE)
             ]
+            if restricted_file(folder.resolve().relative_to(root_path)):
+                subdirectories.clear()
+                continue
             parts = folder.relative_to(root).parts
             kind = (
                 "정제" if parts[:3] == ("regions", region, "processed") else base_kind
@@ -204,6 +219,8 @@ def discovered_entries(
                 group = group.parent
             for name in names:
                 path = folder / name
+                if restricted_file(path.relative_to(root)):
+                    continue
                 if (
                     path in known
                     or path.suffix.lower() not in SUPPORTED_SUFFIXES
@@ -293,23 +310,33 @@ def list_datasets(
     output_dir: Path,
     *,
     region: str = SEOUL,
+    catalog: Catalog | None = None,
 ) -> list[CatalogEntry]:
+    catalog = catalog or read_catalog(drive_root, region)
     entries = []
     if drive_root is not None:
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
-        if region == SEOUL:
-            entries.extend(
-                _source_entry(drive_root, source) for source in SOURCES.values()
-            )
         entries.extend(
-            discovered_entries(
-                drive_root,
-                {path for entry in entries for path in entry.files},
-                region,
-            )
+            _source_entry(drive_root, source, region)
+            for source in catalog.sources.values()
         )
-    labels = custom_labels(drive_root, region=region)
+        if catalog.dem:
+            entries.append(
+                CatalogEntry(
+                    catalog.dem["name"],
+                    "로컬 전용",
+                    catalog.dem["description"],
+                    "",
+                    (),
+                    metadata_only=True,
+                )
+            )
+        known = {p for entry in entries for p in entry.files}
+        for pattern in catalog.metadata_patterns:
+            known.update(drive_root.glob(pattern))
+        entries.extend(discovered_entries(drive_root, known, region))
+    labels = catalog.labels() | custom_labels(drive_root, region=region)
     if region == SEOUL:
         entries.extend(training_entries(output_dir, labels=labels))
     if drive_root is not None:

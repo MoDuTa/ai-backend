@@ -18,6 +18,8 @@ class Source:
     keys: tuple[str, ...] = ()
     unit: str = ""
 
+    additional_patterns: tuple[str, ...] = ()
+
     def describe(self) -> str:
         details = [self.description]
         if self.unit:

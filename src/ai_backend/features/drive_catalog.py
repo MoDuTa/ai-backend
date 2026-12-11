@@ -1,0 +1,219 @@
+"""지역별 표시 목록. 공유 파일에는 설명과 상대 경로 등 등록 정보만 저장한다."""
+
+import argparse
+import json
+import tomllib
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from pathlib import Path, PurePosixPath
+from tempfile import NamedTemporaryFile
+
+from ai_backend.features.regions import SEOUL, is_regional_source, region_root
+from ai_backend.features.registry import (
+    FEATURE_SOURCES,
+    GROUP_OUTPUT_COLUMNS,
+    SOURCES,
+    Source,
+)
+from ai_backend.features.sharing_policy import NOTICE, restricted, restricted_file
+from ai_backend.preprocessing.output_lock import output_lock
+
+DEM = {
+    "name": "대여소 고도 (로컬 전용)",
+    "description": "국토지리정보원 DEM에서 추출한 대여소 고도입니다. 원본과 파생값은 로컬에서만 처리합니다.",
+}
+
+
+def catalog_path(root, region):
+    area = region_root(root, region)
+    path = area / "config/catalog.json"
+    if not path.resolve().is_relative_to(area.resolve()):
+        raise ValueError("지역 설정 폴더의 연결 경로를 확인하세요.")
+    return path
+
+
+def allowed_path(path, region):
+    # 팀 공용 공휴일 및 이전 전국 자료의 지역별 경로도 지원한다.
+    parts = path.parts
+    if parts[:3] == ("raw", "calendar", "holiday"):
+        return True
+    if parts[:3] == ("raw", "bike", "nationwide"):
+        return parts[3:5] == ("daily_usage", region) or (
+            parts[3:4] == ("station",) and parts[5:6] == (region,)
+        )
+    return is_regional_source(path, region)
+
+
+def safe_pattern(value, region):
+    p = PurePosixPath(value)
+    if (
+        not value
+        or any(c in value for c in "\\:\x00")
+        or p.is_absolute()
+        or any(part.startswith(".") for part in p.parts)
+        or not allowed_path(p, region)
+        or restricted_file(p)
+    ):
+        raise ValueError(
+            "Drive의 선택 지역에 속한 공유용 상대 경로만 사용할 수 있습니다."
+        )
+    if "{" in value.replace("{year}", "").replace(
+        "{month}", ""
+    ) or "}" in value.replace("{year}", "").replace("{month}", ""):
+        raise ValueError("경로에는 {year}, {month}만 사용할 수 있습니다.")
+    return value
+
+
+def strings(value):
+    if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value):
+        raise ValueError("카탈로그 문자열 목록을 확인하세요.")
+    return tuple(value)
+
+
+@dataclass
+class Catalog:
+    sources: dict
+    groups: dict
+    dem: dict
+    digest: str | None
+    metadata_patterns: tuple[str, ...] = ()
+
+    def labels(self):
+        # 로컬 빌더가 제공하는 열과 입력 계약이 같을 때만 선택 화면에 적용한다.
+        return {
+            k: group["label"]
+            for k, group in self.groups.items()
+            if tuple(group["columns"]) == GROUP_OUTPUT_COLUMNS.get(k)
+            and tuple(group["sources"]) == FEATURE_SOURCES.get(k)
+        }
+
+
+def read_catalog(root, region):
+    defaults = dict(SOURCES) if region == SEOUL else {}
+    empty = Catalog(defaults, {}, {}, None)
+    if root is None:
+        return empty
+    path = catalog_path(root, region)
+    if not path.exists():
+        return empty
+    return parse_catalog(path.read_bytes(), region, defaults)
+
+
+def parse_catalog(raw, region, defaults):
+    try:
+        data = json.loads(raw)
+        if data["version"] != 1 or data["region"] != region:
+            raise ValueError("카탈로그의 버전과 지역을 확인하세요.")
+        dem = data.get("dem", {})
+        if dem and (
+            set(dem) != {"name", "description"}
+            or not all(isinstance(v, str) and v.strip() for v in dem.values())
+        ):
+            raise ValueError("DEM 항목에는 이름과 설명만 지정할 수 있습니다.")
+        for key, spec in data["sources"].items():
+            patterns = strings(spec["patterns"])
+            if not patterns or spec["kind"] not in ("원본", "정제"):
+                raise ValueError("자료 유형과 파일 패턴을 확인하세요.")
+            for pattern in patterns:
+                safe_pattern(pattern, region)
+            if restricted(key) or restricted(spec["name"]):
+                raise ValueError(NOTICE)
+            if not all(
+                isinstance(spec[k], str) and spec[k].strip()
+                for k in ("name", "description")
+            ):
+                raise ValueError("자료 이름과 설명을 확인하세요.")
+            old = defaults.get(key)
+            if old is None:
+                old = Source(
+                    spec["name"], spec["kind"], patterns[0], spec["description"]
+                )
+            defaults[key] = replace(
+                old,
+                name=spec["name"],
+                kind=spec["kind"],
+                description=spec["description"],
+                pattern=patterns[0],
+                additional_patterns=patterns[1:],
+                coverage=old.coverage if old.pattern == patterns[0] else "",
+            )
+        groups = data["groups"]
+        for key, group in groups.items():
+            cols, deps = strings(group["columns"]), strings(group["sources"])
+            if (
+                not isinstance(group["label"], str)
+                or not cols
+                or not set(deps).issubset(defaults)
+                or any(restricted(x) for x in (key, group["label"], *cols))
+            ):
+                raise ValueError(
+                    "피처 묶음의 이름·입력 자료·공유 가능한 열을 확인하세요."
+                )
+        metadata = tuple(
+            safe_pattern(p, region) for p in strings(data.get("metadata_patterns", []))
+        )
+        return Catalog(defaults, groups, dem, sha256(raw).hexdigest(), metadata)
+    except (AttributeError, KeyError, TypeError, UnicodeError) as exc:
+        raise ValueError(f"{region} 공유 카탈로그 형식이 올바르지 않습니다.") from exc
+
+
+def seed(root: Path, region: str, config: Path):
+    """공개 가능한 설정 필드만 투영한다. 표나 DEM 파일은 열지 않는다."""
+    with config.open("rb") as stream:
+        registry = tomllib.load(stream)
+    sources = {}
+    for key, spec in registry["sources"].items():
+        paths = [spec["pattern"], *spec.get("additional_patterns", [])]
+        if (
+            restricted(key)
+            or restricted(spec["name"])
+            or any(restricted_file(PurePosixPath(p)) for p in paths)
+        ):
+            continue
+        sources[key] = {k: spec[k] for k in ("name", "kind", "description")}
+        sources[key]["patterns"] = [safe_pattern(p, region) for p in paths]
+    groups = {}
+    for key, spec in registry.get("features", {}).items():
+        if any(
+            restricted(x) for x in (key, spec["label"], *spec["columns"])
+        ) or not set(spec["sources"]).issubset(sources):
+            continue
+        groups[key] = {k: spec[k] for k in ("label", "sources", "columns")}
+    data = {
+        "version": 1,
+        "region": region,
+        "dem": DEM,
+        "sources": sources,
+        "groups": groups,
+    }
+    data["metadata_patterns"] = [
+        safe_pattern(p, region) for p in registry.get("metadata_patterns", [])
+    ]
+    encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf8")
+    parse_catalog(encoded, region, dict(SOURCES) if region == SEOUL else {})
+    dest = catalog_path(root, region)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with output_lock(dest.parent / ".catalog.lock"):
+        if dest.exists():
+            raise FileExistsError(f"기존 지역 카탈로그를 보존합니다: {dest}")
+        with NamedTemporaryFile(dir=dest.parent, delete=False) as fh:
+            pending = Path(fh.name)
+        try:
+            pending.write_bytes(encoded)
+            pending.rename(dest)
+        finally:
+            pending.unlink(missing_ok=True)
+    return dest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--drive-root", required=True, type=Path)
+    parser.add_argument("--region", required=True)
+    parser.add_argument("--source-config", required=True, type=Path)
+    args = parser.parse_args()
+    print(seed(args.drive_root, args.region, args.source_config))
+
+
+if __name__ == "__main__":
+    main()
