@@ -2,12 +2,14 @@
 
 import json
 import shutil
+import tempfile
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ai_backend.features.data_versions import checksum, dataset_id_from_hashes
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, shared_training_dir
+from ai_backend.features.sharing_policy import check_dataset
 
 DATASET_FILES = ("features.parquet", "targets.parquet", "manifest.json")
 QUALITY_FILE = "quality.json"
@@ -33,6 +35,7 @@ def publish_monthly_dataset(
     manifest = json.loads(manifest_bytes)
     if not isinstance(manifest, dict) or manifest.get("month") != folder.name:
         raise ValueError(f"학습셋 manifest의 월이 폴더와 다릅니다. {folder}")
+    check_dataset(folder, manifest)
     names = DATASET_FILES
     if manifest.get("quality_file") or (folder / QUALITY_FILE).is_file():
         names += (QUALITY_FILE,)
@@ -66,13 +69,27 @@ def publish_monthly_dataset(
     if destination.exists():
         check_existing()
         return destination
+    local_temp = Path(tempfile.gettempdir()).resolve()
+    if local_temp.is_relative_to(drive_root):
+        raise ValueError("공유 전 검사에 사용할 로컬 임시 폴더가 필요합니다.")
+    with TemporaryDirectory(dir=local_temp) as snapshot:
+        pinned = Path(snapshot)
+        for name, digest in hashes.items():
+            shutil.copyfile(folder / name, pinned / name)
+            if checksum(pinned / name) != digest:
+                raise ValueError(f"공유 중 학습셋 파일이 변경됐습니다. {folder / name}")
+        check_dataset(pinned, manifest)
+        return _publish_snapshot(pinned, destination, check_existing)
+
+
+def _publish_snapshot(pinned, destination, check_existing):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent, prefix=".dataset-") as temporary:
         staged = Path(temporary)
-        for name, digest in hashes.items():
-            shutil.copyfile(folder / name, staged / name)
-            if checksum(staged / name) != digest:
-                raise ValueError(f"공유 중 학습셋 파일이 변경됐습니다. {folder / name}")
+        for source in pinned.iterdir():
+            shutil.copyfile(source, staged / source.name)
+            if checksum(staged / source.name) != checksum(source):
+                raise ValueError(f"공유 파일 체크섬 불일치 · {source.name}")
         try:
             staged.rename(destination)
         except OSError:
