@@ -82,7 +82,10 @@ def test_dashboard_all_regions_and_card_drilldown(tmp_path, monkeypatch):
     history(realtime)
     drive = tmp_path / "bike-ai"
     (drive / "regions/daejeon").mkdir(parents=True)
-    monkeypatch.setenv("MODUTA_REALTIME_ROOT", str(realtime))
+    monkeypatch.setattr(
+        "ai_backend.ui.collection_workspace.read_public_day",
+        lambda day: (read_collection_day(realtime, day), datetime.now(KST)),
+    )
     monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
     page = partial(
         dashboard, drive, tmp_path / "datasets", tmp_path / "models", tmp_path / "jobs"
@@ -108,8 +111,7 @@ def test_dashboard_all_regions_and_card_drilldown(tmp_path, monkeypatch):
                 day.set_value(str(DAY))
             await user.should_see("서울 재고 · 누락 시간대", retries=60)
             await user.should_see("누락 구간 시작 시각 · 04:20")
-            await user.should_see("01:52:00 · 수집 성공 · 업로드 성공")
-            await user.should_not_see("02:52:00 · 수집 성공 · 업로드 성공")
+            await user.should_see("02:52:00 · 외부·수동 호출 · 수집 성공 · 업로드 성공")
             user.find(marker="inventory-daejeon").click()
             await user.should_see("대전 재고 · 누락 시간대")
             await user.should_see("누락 구간 시작 시각 · 17:40")

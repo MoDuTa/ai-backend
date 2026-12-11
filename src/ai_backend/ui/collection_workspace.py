@@ -1,6 +1,5 @@
 """Read-only collection monitoring for both cities in the training dashboard."""
 
-import os
 import re
 from datetime import date, datetime
 from pathlib import Path
@@ -8,8 +7,8 @@ from pathlib import Path
 from nicegui import run, ui
 
 from ai_backend.collection.audit import REGIONS, timestamp
+from ai_backend.collection.public_status import read_public_day
 from ai_backend.collection.sources import KST
-from ai_backend.collection.status import read_collection_day
 from ai_backend.features.regions import REGION_LABELS
 
 KINDS = {
@@ -38,7 +37,7 @@ def _trigger(record):
     if record.get("event") == "schedule" or record.get("cron_utc"):
         return "자동"
     if record.get("event") == "workflow_dispatch":
-        return "수동"
+        return "외부·수동 호출"
     return "미확인"
 
 
@@ -64,9 +63,7 @@ def _row(record):
         "audit": STATES.get(record.get("inventory_audit"), "—"),
         "collection": STATES.get(record.get("collection"), "미확인"),
         "upload": STATES.get(record.get("upload"), "미확인"),
-        "counts": count
-        + " / "
-        + (str(len(failed)) if isinstance(failed, list) else "—"),
+        "counts": count + " / " + (str(failed) if type(failed) is int else "—"),
         "url": f"{ACTIONS}/runs/{run_id.split('-')[0]}/attempts/{run_id.split('-')[1]}"
         if re.fullmatch(r"[0-9]+-[0-9]+", run_id)
         else "",
@@ -121,7 +118,7 @@ def _history(rows):
             if rows:
                 details = ui.switch("상세 시각").props("dense")
         if not rows:
-            ui.label("조회일에 동기화된 실행 보고서가 없습니다.").classes("cs-note")
+            ui.label("조회일에 게시된 실행 보고서가 없습니다.").classes("cs-note")
             return
         labels = {
             "kind": "수집 항목",
@@ -169,27 +166,9 @@ def collection_workspace():
     ui.add_css(
         Path(__file__).with_name("collection_workspace.css").read_text(encoding="utf-8")
     )
-    local_root = Path("data/realtime-drive")
-    default_root = os.getenv("MODUTA_REALTIME_ROOT") or (
-        str(local_root.resolve()) if local_root.is_dir() else ""
-    )
     selected = "seoul"
     snapshot = None
     request = 0
-
-    async def apply_folder():
-        settings.close()
-        await refresh()
-
-    with ui.dialog() as settings, ui.card().classes("w-full max-w-xl"):
-        ui.label("수집 폴더 설정").classes("text-lg font-bold")
-        folder = (
-            ui.input("MoDuTa-Realtime 폴더", value=default_root)
-            .props("outlined")
-            .classes("w-full")
-        )
-        ui.button("적용", on_click=apply_folder)
-        folder.on("keydown.enter", apply_folder)
 
     def choose(region):
         nonlocal selected
@@ -200,7 +179,7 @@ def collection_workspace():
     def results():
         if snapshot is None:
             return
-        term = "미확인" if snapshot.inventory_source == "오늘 동기화된 파일" else "누락"
+        term = "누락"
         rows = [_row(r) for r in snapshot.runs]
         with ui.element("div").classes("cs-grid"):
             with ui.element("section").classes("cs-panel"):
@@ -259,7 +238,7 @@ def collection_workspace():
                         )
             with ui.element("section").classes("cs-panel"):
                 with ui.element("div").classes("cs-heading"):
-                    ui.html("<h3>최근 자동 실행</h3>")
+                    ui.html("<h3>최근 수집 실행</h3>")
                     ui.link(
                         "GitHub Actions ↗",
                         f"{ACTIONS}/workflows/collect-realtime.yml",
@@ -272,11 +251,7 @@ def collection_workspace():
                         strict=True,
                     ):
                         auto = next(
-                            (
-                                r
-                                for r in rows
-                                if r["kind"] == KINDS[key] and r["trigger"] == "자동"
-                            ),
+                            (r for r in rows if r["kind"] == KINDS[key]),
                             None,
                         )
                         with ui.element("div").classes("cs-auto"):
@@ -284,14 +259,14 @@ def collection_workspace():
                             with ui.element("div"):
                                 ui.label(KINDS[key]).classes("font-semibold")
                                 ui.label(
-                                    f"{auto['start']} · 수집 {auto['collection']} · 업로드 {auto['upload']}"
+                                    f"{auto['start']} · {auto['trigger']} · 수집 {auto['collection']} · 업로드 {auto['upload']}"
                                     if auto
-                                    else "예약 실행 미확인"
+                                    else "게시된 실행 없음"
                                 ).classes("cs-note")
         _history(rows)
         if snapshot.unreadable:
             ui.label(
-                f"읽을 수 없는 보고서 {snapshot.unreadable}개 · Drive 동기화 후 새로고침하세요."
+                f"읽을 수 없는 보고서 {snapshot.unreadable}개 · 실행 이력 집계에서 제외했습니다."
             )
 
     with ui.element("main").classes("collection-shell"):
@@ -308,9 +283,6 @@ def collection_workspace():
                 ui.button("새로고침", icon="refresh", on_click=lambda: refresh()).props(
                     "unelevated no-caps"
                 )
-                ui.button(icon="folder_open", color=None, on_click=settings.open).props(
-                    'outline aria-label="수집 폴더 설정"'
-                ).tooltip("수집 폴더 설정")
         results()
 
     async def refresh():
@@ -319,27 +291,22 @@ def collection_workspace():
         current = request
         snapshot = None
         results.refresh()
-        if not (folder.value or "").strip():
-            message.set_text("폴더 설정에서 이 PC의 MoDuTa-Realtime 경로를 지정하세요.")
-            return
         try:
             selected_date = date.fromisoformat(day.value or "")
         except ValueError:
             message.set_text("조회 날짜를 선택해 주세요.")
             return
-        message.set_text("Drive 수집 기록을 읽는 중…")
+        message.set_text("공개된 수집 현황을 읽는 중…")
         try:
-            data = await run.io_bound(
-                read_collection_day, Path(folder.value.strip()), selected_date
-            )
+            data = await run.io_bound(read_public_day, selected_date)
         except (ValueError, OSError) as exc:
             if current == request:
                 message.set_text(str(exc))
             return
         if current == request and data is not None:
-            snapshot = data
+            snapshot, checked_at = data
             message.set_text(
-                f"{selected_date} · 마지막 조회 {datetime.now(KST):%H:%M:%S} KST"
+                f"{selected_date} · Drive 대조 시각 {checked_at:%Y-%m-%d %H:%M:%S} KST · GitHub Pages"
             )
             results.refresh()
 

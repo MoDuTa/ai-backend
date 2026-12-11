@@ -1,0 +1,95 @@
+name: 수집 현황 Pages 게시
+on:
+  workflow_run:
+    workflows: ["실시간 재고 및 날씨 수집"]
+    branches: [develop]
+    types: [completed]
+  push:
+    branches: [develop]
+    paths:
+      - 'docs/**'
+      - '.github/workflows/collection-pages.yml'
+      - 'src/ai_backend/collection/**'
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 추가로 다시 집계할 KST 날짜 (YYYY-MM-DD)
+        required: false
+        type: string
+
+permissions: {}
+
+# 대기 중인 실행이 합쳐져도 매번 오늘과 어제의 실제 Drive 파일을 다시 대조한다.
+concurrency:
+  group: collection-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/develop' && (github.event_name != 'workflow_run' || (github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+    env:
+      DRIVE_FOLDER_ID: 1TUwuhZ4oDWf6Zz3I4EB4yj-B6Hn7LucK
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: develop
+      - name: 날짜별 게시 이력 준비
+        run: |
+          ARCHIVE="$RUNNER_TEMP/collection-pages-archive"
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          ref=refs/heads/collection-status-data
+          existing=$(git ls-remote --heads origin "$ref")
+          if [[ -n "$existing" ]]; then
+            git fetch --depth=1 origin "$ref"
+            git worktree add --detach "$ARCHIVE" FETCH_HEAD
+          else
+            git worktree add --detach "$ARCHIVE" HEAD
+            git -C "$ARCHIVE" switch --orphan collection-status-data
+          fi
+      - name: Drive 파일과 수집 기록 대조
+        env:
+          RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG }}
+          EXTRA_DAY: ${{ inputs.date }}
+        run: |
+          if ! command -v rclone >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y rclone
+          fi
+          umask 077
+          export RCLONE_CONFIG="$RUNNER_TEMP/status-rclone.conf"
+          trap 'rm -f "$RCLONE_CONFIG"' EXIT
+          printf '%s\n' "$RCLONE_CONFIG_CONTENT" > "$RCLONE_CONFIG"
+          unset RCLONE_CONFIG_CONTENT
+          args=()
+          if [[ -n "$EXTRA_DAY" ]]; then args+=(--date "$EXTRA_DAY"); fi
+          python3 -m ai_backend.collection.publish_status --archive "$ARCHIVE/status" "${args[@]}"
+      - name: 공개 집계 이력 보관 및 기존 홈페이지와 결합
+        run: |
+          git -C "$ARCHIVE" add -- status/
+          if ! git -C "$ARCHIVE" diff --cached --quiet; then
+            git -C "$ARCHIVE" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'chore: 날짜별 수집 현황 갱신'
+            git -C "$ARCHIVE" push origin HEAD:refs/heads/collection-status-data
+          fi
+          mkdir -p docs/status
+          cp "$ARCHIVE"/status/????-??-??.json docs/status/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@v4
