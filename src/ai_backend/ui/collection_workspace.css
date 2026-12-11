@@ -1,0 +1,47 @@
+.collection-shell{--ink:#182f38;--muted:#526771;--line:#d6e1e4;--green:#087765;box-sizing:border-box;width:100%;max-width:1500px;margin:0 auto;padding:24px clamp(16px,2.6vw,40px) 40px;color:var(--ink);font-variant-numeric:tabular-nums}
+.collection-shell .cs-header,.collection-shell .cs-heading,.collection-shell .cs-cardhead,.collection-shell .cs-footer{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.collection-shell .cs-header{align-items:flex-start;margin-bottom:16px}
+.collection-shell h2,.collection-shell h3{margin:0;line-height:1.35;letter-spacing:-.035em;font-weight:750}
+.collection-shell h2{font-size:clamp(22px,2.1vw,30px)}
+.collection-shell h3{font-size:18px}
+.collection-shell .cs-note{font-size:13px;color:var(--muted)}
+.collection-shell .cs-tools{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.collection-shell .cs-tools .q-field{width:158px}
+.collection-shell .cs-tools .q-btn{border-radius:8px;min-height:40px}
+.collection-shell .cs-grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(280px,.9fr);gap:16px;align-items:start}
+.collection-shell .cs-panel{min-width:0;background:white;border:1px solid var(--line);border-radius:14px;padding:clamp(14px,1.65vw,24px)}
+.collection-shell .cs-heading{margin-bottom:14px}
+.collection-shell .cs-cities{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.collection-shell .cs-city.q-btn{display:block;min-width:0;color:var(--ink);width:100%;background:#fff;text-align:left;border:1px solid var(--line);border-radius:10px;padding:12px 16px}
+.collection-shell .cs-city[aria-pressed=true]{border:2px solid var(--green);background:#eff8f5;padding:11px 15px}
+.collection-shell .cs-city .q-btn__content{display:block;text-align:left}
+.collection-shell .cs-city .cs-cityname{font-size:16px;font-weight:700}
+.collection-shell .cs-cardhead i{color:var(--green)}
+.collection-shell .cs-metric{display:flex;align-items:baseline;gap:6px;margin:4px 0;line-height:1.2}
+.collection-shell .cs-value{font-size:34px;font-weight:750;letter-spacing:-.055em}
+.collection-shell .cs-denom{font-size:14px;color:var(--muted)}
+.collection-shell .cs-detail{border-top:1px solid var(--line);margin-top:18px;padding-top:16px}
+.collection-shell .cs-detail-title{font-size:15px;font-weight:700}
+.collection-shell .cs-hours{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:6px 4px;margin:10px 0}
+.collection-shell .cs-clock{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:1px}
+.collection-shell .cs-clock small{grid-column:1/-1;color:var(--muted);font-size:11px}
+.collection-shell .cs-slot{height:13px;border-radius:2px}
+.collection-shell .cs-slot.ok,.collection-shell .cs-key.ok{background:#0c8069}
+.collection-shell .cs-slot.gap,.collection-shell .cs-key.gap{background:#f0bb74}
+.collection-shell .cs-slot.future,.collection-shell .cs-key.future{background:#e3e9ec}
+.collection-shell .cs-key{display:inline-block;width:10px;height:10px;border-radius:3px;margin:0 3px 0 9px}
+.collection-shell .cs-range{font-size:13px;color:var(--muted);line-height:1.6;overflow-wrap:anywhere}
+.collection-shell .cs-auto{display:grid;grid-template-columns:auto 1fr;gap:10px;align-items:center;padding:11px 0;border-top:1px solid var(--line)}
+.collection-shell .cs-auto i{background:#edf4f4;color:#386263;border-radius:8px;padding:8px;font-size:19px}
+
+.collection-shell .cs-link{color:#096b5d;font-weight:650;font-size:13px}
+.collection-shell .cs-history{margin-top:16px}
+.collection-shell .q-table__container{box-shadow:none;border-radius:6px}
+.collection-shell .q-table thead{background:#f1f5f6;color:#4e636e}
+.collection-shell .q-table th{font-weight:650}
+.collection-shell .q-table td,.collection-shell .q-table th{padding:7px 10px}
+.collection-shell .cs-state{display:inline-block;border-radius:5px;background:#edf1f3;color:#475c66;padding:2px 7px;font-weight:650}
+.collection-shell .cs-state[data-state="성공"]{background:#e3f3ed;color:#16684e}
+.collection-shell .cs-state[data-state="실패"]{background:#fbe9e6;color:#9c3727}
+@media(max-width:980px){.collection-shell .cs-grid{grid-template-columns:1fr}.collection-shell .cs-jobs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:18px}}
+@media(max-width:620px){.collection-shell{padding:12px 10px 24px}.collection-shell .cs-hours{grid-template-columns:repeat(6,minmax(0,1fr))}.collection-shell .cs-cities{gap:6px}.collection-shell .cs-city.q-btn{padding:8px}.collection-shell .cs-city[aria-pressed=true]{padding:7px}.collection-shell .cs-value{font-size:26px}.collection-shell .cs-jobs{grid-template-columns:1fr}.collection-shell .cs-tools{gap:4px}.collection-shell .cs-tools .q-field{width:142px}.collection-shell .cs-denom{font-size:12px}}

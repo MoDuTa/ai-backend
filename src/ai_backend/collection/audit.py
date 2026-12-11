@@ -64,6 +64,11 @@ def inventory_slots(day):
     }
 
 
+def due_inventory_times(expected, as_of):
+    """슬롯 시작 3분 뒤인 GitHub 예약 시각부터 확보·누락을 집계한다."""
+    return [slot for slot in expected.values() if slot + timedelta(minutes=3) <= as_of]
+
+
 def coverage(slots, existing):
     result = {}
     for region, expected in slots.items():
