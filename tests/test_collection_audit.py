@@ -15,6 +15,9 @@ from ai_backend.collection import audit
             "2026-12-09T22:03:30Z",
             "2026-12-10T07:03:00+09:00",
         ),
+        ("3-53/10 * * * *", "2026-12-10T00:02:00Z", "2026-12-10T08:53:00+09:00"),
+        ("3-53/10 * * * *", "2026-12-10T00:03:00Z", "2026-12-10T09:03:00+09:00"),
+        ("3-53/10 * * * *", "2026-12-10T00:40:00Z", "2026-12-10T09:33:00+09:00"),
         ("52 * * * *", "2026-12-09T15:12:30Z", "2026-12-09T23:52:00+09:00"),
         (
             "22 2,5,8,11,14,17,20,23 * * *",
@@ -33,7 +36,7 @@ def test_scheduled_slot_uses_creation_and_utc(cron, created, expected):
 def test_run_record_keeps_upload_failure_and_collection_counts(monkeypatch, tmp_path):
     env = {
         "GITHUB_EVENT_NAME": "schedule",
-        "SCHEDULE": "3,13,23,33,43,53 * * * *",
+        "SCHEDULE": "3-53/10 * * * *",
         "CREATED_AT": "2026-12-09T22:03:02Z",
         "LOOKUP_STATUS": "success",
         "COLLECT_STATUS": "success",

@@ -33,13 +33,20 @@ def scheduled_time(cron, event_time, created_at):
         raise ValueError(f"지원하지 않는 수집 주기: {cron}")
     created = timestamp(created_at).astimezone(UTC)
     hours = range(24) if hour == "*" else [int(h) for h in hour.split(",")]
+    # Minute lists are used by older runs; the new inventory schedule uses a stepped range.
+    if "/" in minute:
+        bounds, step = minute.split("/")
+        first, last = map(int, bounds.split("-"))
+        minutes = range(first, last + 1, int(step))
+    else:
+        minutes = [int(value) for value in minute.split(",")]
     candidates = [
         (created - timedelta(days=days_ago)).replace(
-            hour=h, minute=int(m), second=0, microsecond=0
+            hour=h, minute=m, second=0, microsecond=0
         )
         for days_ago in (0, 1)
         for h in hours
-        for m in minute.split(",")
+        for m in minutes
     ]
     return max(t for t in candidates if t <= created).astimezone(
         KST
