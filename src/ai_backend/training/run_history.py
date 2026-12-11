@@ -20,6 +20,7 @@ from mlflow.exceptions import MlflowException
 from sqlalchemy.exc import SQLAlchemyError
 
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
+from ai_backend.features.sharing_policy import NOTICE, restricted, restricted_file
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
 
@@ -395,8 +396,13 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
     artifact_dir = folder / "artifacts" if (folder / "artifacts").is_dir() else folder
     manifest = artifact_dir / "manifest.json"
     names = ["manifest.json", "metrics.json"]
+    info = json.loads(manifest.read_text(encoding="utf-8"))
+    if info.get("local_only") or any(
+        restricted(c) for c in info.get("feature_columns", [])
+    ):
+        raise ValueError(NOTICE)
     if not is_evaluation:
-        models = json.loads(manifest.read_text(encoding="utf-8"))["models"]
+        models = info["models"]
         if not isinstance(models, dict) or len(set(models.values())) != 4:
             raise ValueError("공유할 모델 파일 4개의 이름이 필요합니다.")
         names.extend(models.values())
@@ -408,6 +414,8 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
         for name in names
     ):
         raise ValueError("실행 폴더 내부의 산출물 파일명이 필요합니다.")
+    if any(restricted_file(Path(name)) for name in names):
+        raise ValueError(NOTICE)
     files = tuple(artifact_dir / name for name in names)
     if any(not path.is_file() for path in files):
         raise ValueError("실행에 필요한 모델 또는 검증 결과 파일이 누락됐습니다.")
@@ -419,6 +427,8 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     if not drive.is_dir():
         raise FileNotFoundError(f"공유 Drive 폴더를 찾을 수 없습니다. {drive}")
     record = read_run_export(folder)
+    if restricted(record["params"].get("profile", "")):
+        raise ValueError(NOTICE)
     if record["tags"][RUN_TAG] != folder.name or record["info"]["status"] != "FINISHED":
         raise ValueError("게시할 수 있는 완료 실행을 찾지 못했습니다.")
     algorithm = record["params"]["algorithm"]

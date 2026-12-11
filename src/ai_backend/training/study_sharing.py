@@ -7,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ai_backend.features.sharing_policy import NOTICE, restricted
 from ai_backend.training.model_c_data import validation_months
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
@@ -207,6 +208,8 @@ def _version_dir(root: Path, uuid: str, digest: str) -> Path:
 
 
 def publish_study(drive: Path, report: dict) -> str:
+    if restricted(report.get("profile", "")):
+        raise ValueError(NOTICE)
     """Publish immutable JSON files together. On concurrent publication verify the winner."""
     metadata, trials = _files(report)
     digest = sha256(metadata).hexdigest()

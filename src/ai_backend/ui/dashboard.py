@@ -20,6 +20,7 @@ from ai_backend.features.dataset_catalog import (
     profile_label,
     shared_training_dir,
 )
+from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.regions import REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.scratch import scratch_status
@@ -261,6 +262,11 @@ def dashboard(
             month_draft = MonthDraft()
         selected_dataset_root, selected_profile = root, profile
         labels = custom_labels(source_root) if profiles else {}
+        if profiles and source_root:
+            try:
+                labels = read_catalog(source_root, "seoul").labels() | labels
+            except (OSError, ValueError):
+                pass
         profile_names = {key: profile_label(key, labels) for key in profiles}
         display_profile = profile_names.get(profile, "미선택")
         dataset_panel(

@@ -20,6 +20,8 @@ from ai_backend.features.regions import (
 from ai_backend.preprocessing.output_lock import output_lock
 
 CUSTOM_KEY = re.compile(r"custom_[a-f0-9]{16}")
+from ai_backend.features.sharing_policy import NOTICE, restricted, restricted_file
+
 SCOPES = {"station": ("station_no",), "grid": ("nx", "ny"), "common": ()}
 
 
@@ -69,6 +71,10 @@ class CustomFeature:
             raise ValueError("최대 유지 시간을 분 단위 양의 정수로 입력하세요.")
         if not self.files or not all(isinstance(name, str) for name in self.files):
             raise ValueError("사용할 파일을 선택하세요.")
+        if any(restricted_file(PurePosixPath(name)) for name in self.files) or any(
+            restricted(name) for name in (self.label, *self.columns)
+        ):
+            raise ValueError(NOTICE)
         formats = {source_format(PurePosixPath(name)) for name in self.files}
         if (
             len(formats) != 1
@@ -121,7 +127,10 @@ class CustomFeature:
                 raise ValueError(
                     f"선택한 지역에 속한 원본·정제 경로를 사용하세요. {name}"
                 )
-            paths.append(resolve_regional_input(root, relative, self.region))
+            path = resolve_regional_input(root, relative, self.region)
+            if restricted_file(path.resolve().relative_to(root.resolve())):
+                raise ValueError(NOTICE)
+            paths.append(path)
         if len(set(paths)) != len(paths):
             raise ValueError(
                 "이동 경로를 확인한 뒤 같은 피처 파일은 한 번만 지정하세요."
