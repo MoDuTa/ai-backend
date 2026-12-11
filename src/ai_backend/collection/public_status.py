@@ -3,10 +3,11 @@
 import json
 import re
 from datetime import date, datetime
+from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
-from ai_backend.collection.audit import inventory_slots, timestamp
+from ai_backend.collection.audit import due_inventory_times, inventory_slots, timestamp
 from ai_backend.collection.realtime import KINDS
 from ai_backend.collection.sources import KST
 from ai_backend.collection.status import CollectionDay, InventoryDay
@@ -57,12 +58,15 @@ def decode_day(payload, day):
         raise ValueError("점검 시각이 조회일보다 이릅니다.")
     inventory = {}
     for region, slots in inventory_slots(day).items():
-        due = [slot.strftime("%H:%M") for slot in slots.values() if slot <= as_of]
+        due = {slot.strftime("%H:%M") for slot in due_inventory_times(slots, as_of)}
+        # 기존 v1 파일에는 예약 전 3분 동안 조기 확보한 파일도 기록될 수 있다.
+        started = {slot.strftime("%H:%M") for slot in slots.values() if slot <= as_of}
         found = payload["present"][region]
-        if not isinstance(found, list) or not set(found).issubset(due):
+        if not isinstance(found, list) or not set(found).issubset(started):
             raise ValueError("재고 회차 형식이 올바르지 않습니다.")
-        missing = tuple(sorted(set(due) - set(found)))
-        inventory[region] = InventoryDay(len(due), missing, max(found, default=None))
+        present = due.intersection(found)
+        missing = tuple(sorted(due - present))
+        inventory[region] = InventoryDay(len(due), missing, max(present, default=None))
     runs = [public_run(r, r["kind"], day) for r in payload["runs"]]
     source = "Drive 파일 대조"
     return CollectionDay(inventory, source, runs, payload["unreadable"]), as_of
@@ -82,7 +86,7 @@ def read_public_day(day: date):
         raise ValueError(
             f"Pages 현황을 조회하지 못했습니다 (HTTP {exc.code})."
         ) from exc
-    except (URLError, OSError) as exc:
+    except (IncompleteRead, URLError, OSError) as exc:
         raise ValueError("Pages 연결에 실패했습니다. 잠시 후 새로고침하세요.") from exc
     except (UnicodeError, ValueError) as exc:
         raise ValueError("Pages의 현황 파일을 읽을 수 없습니다.") from exc

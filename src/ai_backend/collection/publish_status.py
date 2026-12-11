@@ -9,7 +9,7 @@ from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ai_backend.collection.audit import inventory_slots
+from ai_backend.collection.audit import due_inventory_times, inventory_slots
 from ai_backend.collection.public_status import RUN_ID, decode_day, public_run
 from ai_backend.collection.realtime import KINDS
 from ai_backend.collection.sources import KST
@@ -101,8 +101,8 @@ def publish_day(drive, archive, day, now):
         names = drive.inventory(region, day)
         present[region] = [
             s.strftime("%H:%M")
-            for s in slots.values()
-            if s <= now and s.strftime("%H%M.json.gz") in names
+            for s in due_inventory_times(slots, now)
+            if s.strftime("%H%M.json.gz") in names
         ]
     unreadable = 0
     for kind in KINDS:

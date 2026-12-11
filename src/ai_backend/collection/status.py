@@ -3,10 +3,10 @@
 import json
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 
-from ai_backend.collection.audit import inventory_slots, timestamp
+from ai_backend.collection.audit import due_inventory_times, inventory_slots, timestamp
 from ai_backend.collection.realtime import KINDS
 from ai_backend.collection.sources import KST
 
@@ -83,7 +83,7 @@ def read_collection_day(
                 for folder in inventory_dirs[region]
                 for path in _files(folder / str(day))
             }
-            due = [s for s in expected.values() if s + timedelta(minutes=3) <= now]
+            due = due_inventory_times(expected, now)
             present = [s for s in due if s.strftime("%H%M.json.gz") in names]
             missing = sorted(set(due) - set(present))
             inventory[region] = InventoryDay(

@@ -1,6 +1,7 @@
 import io
 import json
 from datetime import date, datetime
+from http.client import IncompleteRead
 from urllib.error import HTTPError
 
 import pytest
@@ -9,7 +10,7 @@ from ai_backend.collection import public_status, publish_status
 from ai_backend.collection.sources import KST
 
 DAY = date(2024, 12, 11)
-NOW = datetime(2024, 12, 11, 9, 10, tzinfo=KST)
+NOW = datetime(2024, 12, 11, 9, 13, tzinfo=KST)
 
 
 def test_publisher_and_anonymous_reader(tmp_path, monkeypatch):
@@ -60,6 +61,47 @@ def test_publisher_and_anonymous_reader(tmp_path, monkeypatch):
     assert len(day_info.runs) == 1
     assert day_info.runs[0]["collection_summary"] == {"written": 1, "failed": 1}
     assert public_status.read_public_day(DAY) == (day_info, checked)
+
+
+def test_public_snapshot_at_schedule_boundary(tmp_path):
+    class Source:
+        def inventory(self, region, day):
+            return {"0910.json.gz"} if region == "seoul" else set()
+
+        def reports(self, kind, day, known):
+            return ()
+
+    before = NOW.replace(minute=12, second=59)
+    path = tmp_path / f"{DAY}.json"
+    publish_status.publish_day(Source(), tmp_path, DAY, before)
+    payload = json.loads(path.read_bytes())
+    assert payload["present"]["seoul"] == []
+    # 이전 게시기가 예약 전에 파일을 기록했던 v1 보관본도 다시 집계할 수 있어야 한다.
+    payload["present"]["seoul"] = ["09:10"]
+    path.write_text(json.dumps(payload))
+    early, _ = public_status.decode_day(payload, DAY)
+    assert early.inventory["seoul"].last_slot is None
+    assert early.inventory["daejeon"].expected == 55
+    assert "09:10" not in early.inventory["daejeon"].missing
+
+    publish_status.publish_day(Source(), tmp_path, DAY, NOW)
+    ready, _ = public_status.decode_day(json.loads(path.read_bytes()), DAY)
+    assert ready.inventory["seoul"].last_slot == "09:10"
+    assert ready.inventory["daejeon"].expected == 56
+    assert "09:10" in ready.inventory["daejeon"].missing
+
+
+def test_interrupted_pages_body_is_a_readable_error(monkeypatch):
+    class TruncatedBody(io.BytesIO):
+        def read(self, *args):
+            raise IncompleteRead(b"{", 30)
+
+    monkeypatch.setattr(
+        public_status, "urlopen", lambda url, *, timeout: TruncatedBody()
+    )
+    with pytest.raises(ValueError, match="Pages 연결에 실패") as exc:
+        public_status.read_public_day(DAY)
+    assert isinstance(exc.value.__cause__, IncompleteRead)
 
 
 def test_drive_duplicate_folder_ids_and_slots(monkeypatch):
