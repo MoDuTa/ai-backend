@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import duckdb
+import sklearn
 from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
@@ -40,7 +41,9 @@ from ai_backend.training.model_c_metrics import (
     lightgbm_scoring,
     normalize_selection_metric,
 )
-from ai_backend.training.model_catalog import ModelRun, read_model_run
+from ai_backend.training.model_catalog import ALGORITHMS, ModelRun, read_model_run
+from ai_backend.training.random_forest_adapter import random_forest_scoring
+from ai_backend.training.random_forest_io import load_random_forest
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
     Operator,
@@ -67,11 +70,7 @@ def saved_categories(run: ModelRun) -> tuple[str, ...]:
     return tuple(values)
 
 
-def restore_lightgbm(
-    db: duckdb.DuckDBPyConnection,
-    run: ModelRun,
-    threads: int,
-) -> ScoringFeatures:
+def _saved_encoding(run: ModelRun) -> dict[str, list[str]]:
     encoding = run.manifest.get("category_values")
     required = {"station_no", "holiday_name"}.intersection(run.columns)
     if (
@@ -84,7 +83,42 @@ def restore_lightgbm(
             for labels in encoding.values()
         )
     ):
-        raise ValueError("LightGBM 학습에 사용한 범주 코드가 필요합니다.")
+        raise ValueError(
+            f"{ALGORITHMS[run.algorithm]} 학습에 사용한 범주 코드가 필요합니다."
+        )
+    return encoding
+
+
+def restore_random_forest(
+    db: duckdb.DuckDBPyConnection,
+    run: ModelRun,
+    threads: int,
+) -> ScoringFeatures:
+    version = run.manifest.get("random_forest_version")
+    if version != sklearn.__version__:
+        raise ValueError(
+            f"Random Forest 학습 환경과 scikit-learn 버전이 다릅니다. "
+            f"학습 {version}, 현재 {sklearn.__version__}"
+        )
+    run_id = run.manifest.get("run_id")
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("Random Forest 학습 실행 ID가 필요합니다.")
+    encoding = _saved_encoding(run)
+    models = {
+        target: load_random_forest(path, run_id, target, run.columns, encoding)
+        for target, path in run.files.items()
+    }
+    install_encoding(db, encoding)
+    fields, joins = encoded_sql(run.columns, encoding)
+    return random_forest_scoring(fields, joins, len(run.columns), models, threads)
+
+
+def restore_lightgbm(
+    db: duckdb.DuckDBPyConnection,
+    run: ModelRun,
+    threads: int,
+) -> ScoringFeatures:
+    encoding = _saved_encoding(run)
     models = {target: load_lightgbm_model(path) for target, path in run.files.items()}
     if any(tuple(model.feature_name()) != run.columns for model in models.values()):
         raise ValueError("LightGBM 모델과 manifest의 피처 순서가 다릅니다.")
@@ -300,6 +334,8 @@ def evaluate_saved_model(
             raise ValueError("선택한 학습셋의 피처 컬럼이 저장된 모델과 다릅니다.")
         if model.algorithm == "lightgbm":
             scoring = restore_lightgbm(db, model, threads)
+        elif model.algorithm == "random_forest":
+            scoring = restore_random_forest(db, model, threads)
         elif model.algorithm == "catboost":
             scoring = restore_catboost(model, threads)
         else:

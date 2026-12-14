@@ -21,6 +21,7 @@ from ai_backend.training.xgboost_settings import (
 )
 
 __all__ = [
+    "MODEL_ALGORITHMS",
     "TRAINING_ALGORITHMS",
     "load_training_settings",
     "resolve_training_settings",
@@ -33,14 +34,15 @@ _ALGORITHMS = {
     "catboost": (CATBOOST_SCHEMA, resolve_catboost_settings),
     "random_forest": (RANDOM_FOREST_SCHEMA, resolve_random_forest_settings),
 }
-# UI and CLI must only offer algorithms with a complete save/reload path.
+MODEL_ALGORITHMS = tuple(_ALGORITHMS)
+# Keep the dashboard, Prefect and Optuna on their supported subset.
 TRAINING_ALGORITHMS = ("lightgbm", "xgboost", "catboost")
 
 
 def _algorithm_config(algorithm: str):
     if not isinstance(algorithm, str) or algorithm not in _ALGORITHMS:
         raise ValueError(
-            f"지원하는 학습 알고리즘은 {', '.join(TRAINING_ALGORITHMS)}입니다."
+            f"지원하는 학습 알고리즘은 {', '.join(MODEL_ALGORITHMS)}입니다."
         )
     return _ALGORITHMS[algorithm]
 

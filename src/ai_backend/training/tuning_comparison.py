@@ -4,7 +4,7 @@ import re
 
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS, TARGETS
-from ai_backend.training.training_settings import TRAINING_ALGORITHMS
+from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
 
 def has_trial_reference(origin: object) -> bool:
@@ -25,7 +25,7 @@ def comparison_model(manifest: dict) -> dict | None:
     algorithm = manifest.get("algorithm")
     settings = manifest.get("training_settings")
     if (
-        algorithm not in TRAINING_ALGORITHMS
+        algorithm not in MODEL_ALGORITHMS
         or not isinstance(settings, dict)
         or not settings
     ):

@@ -14,6 +14,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import sklearn
+import skops
 import xgboost as xgb
 from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
@@ -35,6 +37,7 @@ from ai_backend.training.build_targets import (
 from ai_backend.training.evaluate_model_c import (
     evaluate_saved_model,
     restore_catboost,
+    restore_random_forest,
     restore_xgboost,
 )
 from ai_backend.training.lightgbm_settings import resolve_lightgbm_settings
@@ -215,6 +218,119 @@ def test_random_forest_fits_each_observed_target_and_scores_unseen_labels(
                 report=progress.append,
             )
     assert list(scratch.iterdir()) == []
+
+
+def test_random_forest_shared_bundle_revalidates_and_imports_mlflow(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, inventory = make_training_fixture(tmp_path)
+    for month, holiday in (("2024-01", "신정"), ("2024-02", "설날"), ("2024-03", None)):
+        path = datasets / "features-base" / month / "features.parquet"
+        table = pq.read_table(path)
+        holidays = pa.array([holiday] * len(table), type=pa.string())
+        pq.write_table(table.append_column("holiday_name", holidays), path)
+
+    drive = tmp_path / "공유"
+    drive.mkdir()
+    local = train_model_c(
+        datasets,
+        tmp_path / "학습 모델",
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        algorithm="random_forest",
+        settings={"n_estimators": 5, "n_jobs": 1, "min_samples_leaf": 2},
+        inventory_dir=inventory,
+        tracking_dir=tmp_path / "tracking",
+        operator=Operator("team-01", "팀원"),
+        share_drive=drive,
+        require_tracking=True,
+    )
+    runs, skipped = list_model_runs(local.parent, drive)
+    (run,) = runs
+    assert not skipped and run.folder == drive / "models" / "random_forest" / local.name
+    assert run.label.startswith("Random Forest")
+    assert run.manifest["category_values"]["holiday_name"] == ["신정"]
+    assert run.manifest["random_forest_version"] == sklearn.__version__
+    assert run.manifest["skops_version"] == skops.__version__
+    for target in TARGETS:
+        assert run.files[target].name == f"{target}.skops"
+        assert (
+            run.files[target].read_bytes()
+            == (local / run.files[target].name).read_bytes()
+        )
+
+    # 다른 PC에는 공유본과 학습셋만 있다고 가정한다.
+    local.rename(tmp_path / "offline")
+    other = tmp_path / "other-tracking"
+    imported = import_run(run.folder, other)
+    client = tracking_client(other)
+    history = client.get_run(imported)
+    assert history.data.params["algorithm"] == "random_forest"
+    assert history.data.params["rounds"] == "5"
+    assert history.data.params["n_jobs"] == "1"
+    assert history.data.params["skops_version"] == skops.__version__
+    assert history.data.tags["moduta.operator_id"] == "team-01"
+    assert history.data.metrics["validation/inventory_60/samples"] == 1
+    assert {
+        f.path for f in client.list_artifacts(imported) if f.path.endswith(".skops")
+    } == {path.name for path in run.files.values()}
+    result = evaluate_saved_model(
+        run,
+        datasets,
+        "2024-02",
+        "2024-02",
+        inventory_dir=inventory,
+        record_to=tmp_path / "evaluated",
+        tracking_dir=other,
+        share_drive=drive,
+    )
+    assert not result["record_warning"]
+    # 학습과 재검증 시 병렬 트리의 예측 합산 순서가 달라질 수 있다.
+    expected = saved_report(run)["overall"]
+    assert result["overall"].keys() == expected.keys()
+    for key, scores in expected.items():
+        assert result["overall"][key]["samples"] == scores["samples"]
+        assert result["overall"][key] == pytest.approx(scores, abs=1e-12, rel=1e-12)
+    shared_eval = (
+        drive / "models" / "evaluations" / run.identity / result["evaluation_id"]
+    )
+    assert (shared_eval / "artifacts" / "metrics.json").is_file()
+    independent = evaluate_saved_model(
+        run,
+        datasets,
+        "2024-03",
+        "2024-03",
+        evaluation_kind="independent_test",
+        inventory_dir=inventory,
+    )
+    # 3월 샘플은 1일 10시부터 2일 08시 직전까지 두 대여소의 10분 구간이다.
+    assert independent["evaluation_months"] == ["2024-03"]
+    assert independent["overall"]["rental_0_30"]["samples"] == 22 * 6 * 2
+
+    with duckdb.connect() as db:
+        swapped = dict(run.files)
+        a, b = TARGETS[:2]
+        swapped[a], swapped[b] = swapped[b], swapped[a]
+        with pytest.raises(ValueError, match="정답"):
+            restore_random_forest(db, replace(run, files=swapped), 1)
+        with pytest.raises(ValueError, match="피처 순서"):
+            restore_random_forest(db, replace(run, columns=run.columns[::-1]), 1)
+        encoding = run.manifest["category_values"] | {"station_no": ["2", "1"]}
+        with pytest.raises(ValueError, match="범주 코드"):
+            restore_random_forest(
+                db,
+                replace(run, manifest=run.manifest | {"category_values": encoding}),
+                1,
+            )
+        with pytest.raises(ValueError, match="scikit-learn"):
+            restore_random_forest(
+                db,
+                replace(run, manifest=run.manifest | {"random_forest_version": "0"}),
+                1,
+            )
+        run.files[a].write_bytes(b"truncated")
+        with pytest.raises(ValueError, match="Random Forest"):
+            restore_random_forest(db, run, 1)
 
 
 def test_cli_settings_match_boosters_manifest_and_mlflow(tmp_path, monkeypatch):

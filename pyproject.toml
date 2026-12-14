@@ -24,6 +24,7 @@ dependencies = [
     "pydantic>=2.14.4",
     "requests>=2.34.2",
     "scikit-learn>=1.9.1",
+    "skops>=0.16.0",
     "uvicorn>=0.54.0",
     "xgboost>=3.4.1",
 ]

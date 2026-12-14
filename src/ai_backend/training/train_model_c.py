@@ -15,6 +15,8 @@ from uuid import uuid4
 import catboost as cb
 import duckdb
 import lightgbm as lgb
+import sklearn
+import skops
 import xgboost as xgb
 from mlflow.entities import Param, RunTag
 from sklearn.ensemble import RandomForestRegressor
@@ -58,6 +60,7 @@ from ai_backend.training.random_forest_adapter import (
     fit_random_forest_regressor,
     random_forest_scoring,
 )
+from ai_backend.training.random_forest_io import save_random_forest
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
     Operator,
@@ -68,9 +71,10 @@ from ai_backend.training.run_history import (
 )
 from ai_backend.training.study_sharing import save_model_study
 from ai_backend.training.training_settings import (
-    TRAINING_ALGORITHMS,
+    MODEL_ALGORITHMS,
     load_training_settings,
     resolve_training_settings,
+    training_schema,
 )
 from ai_backend.training.tuning_origin import origin_tags, tuning_validation_periods
 from ai_backend.training.xgboost_adapter import (
@@ -287,20 +291,24 @@ def train_model_c(
     if destination.exists():
         raise FileExistsError(f"이미 저장된 학습 실행입니다. {destination}")
     operator = operator if operator is not None else Operator.configured()
-    if algorithm not in TRAINING_ALGORITHMS:
+    if algorithm not in MODEL_ALGORITHMS:
         raise ValueError(f"지원하지 않는 학습 알고리즘입니다. {algorithm}")
     library_version = {
         "lightgbm": lgb.__version__,
         "xgboost": xgb.__version__,
         "catboost": cb.__version__,
+        "random_forest": sklearn.__version__,
     }[algorithm]
+    versions = {f"{algorithm}_version": library_version}
+    if algorithm == "random_forest":
+        versions["skops_version"] = skops.__version__
     params = {
         "algorithm": algorithm,
         "profile": selection.profile,
         "training_months": ",".join(training),
         "selection_metric": selection_metric,
         "evaluation_kind": "training_validation",
-        f"{algorithm}_version": library_version,
+        **versions,
     }
     if study_months:
         params["tuning_validation_months"] = ",".join(study_months)
@@ -336,11 +344,7 @@ def train_model_c(
         training_settings = resolve_training_settings(
             algorithm, settings, rounds=rounds
         )
-        thread_key = {
-            "lightgbm": "num_threads",
-            "xgboost": "nthread",
-            "catboost": "thread_count",
-        }[algorithm]
+        thread_key = training_schema(algorithm).thread_key
         threads = training_settings[thread_key]
         if tracking is not None:
             with record_history():
@@ -502,6 +506,11 @@ def train_model_c(
             elif algorithm == "xgboost":
                 path = saved / f"{target}.ubj"
                 path.write_bytes(model.save_raw(raw_format="ubj"))
+            elif algorithm == "random_forest":
+                path = saved / f"{target}.skops"
+                save_random_forest(
+                    model, path, run_id, target, data.columns, data.encoding
+                )
             else:
                 path = saved / f"{target}.txt"
                 path.write_text(model.model_to_string(), encoding="utf-8", newline="\n")
@@ -524,7 +533,7 @@ def train_model_c(
             "target_basis": data.target_basis,
             "rounds": training_settings["rounds"],
             "training_settings": training_settings,
-            f"{algorithm}_version": library_version,
+            **versions,
             "feature_columns": data.columns,
             "categorical": data.categorical,
             **category_metadata,
@@ -632,14 +641,16 @@ def main() -> None:
         default="mae",
         help="네 타깃의 평균 검증 지표",
     )
-    parser.add_argument("--algorithm", choices=TRAINING_ALGORITHMS, default="lightgbm")
+    parser.add_argument("--algorithm", choices=MODEL_ALGORITHMS, default="lightgbm")
     parser.add_argument(
         "--settings",
         type=Path,
         help="알고리즘 설정 JSON 또는 대시보드에서 복사한 추천 설정 JSON",
     )
     parser.add_argument(
-        "--rounds", type=int, help=f"부스팅 반복 횟수 (기본 {DEFAULT_ROUNDS})"
+        "--rounds",
+        type=int,
+        help=f"부스팅 반복 횟수 (기본 {DEFAULT_ROUNDS}) 또는 Random Forest 트리 수 (기본 100)",
     )
     args = parser.parse_args()
     selection = Selection(
