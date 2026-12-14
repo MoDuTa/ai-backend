@@ -5,13 +5,14 @@ from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
 SEOUL = "seoul"
+DAEJEON = "daejeon"
 REGIONS = Path("regions")
 REGION_ID = re.compile(r"[a-z][a-z0-9_]*")
 REGION_LABELS = {
     SEOUL: "서울",
     "busan_gijang": "부산 기장",
     "changwon": "창원",
-    "daejeon": "대전",
+    DAEJEON: "대전",
     "geochang": "거창",
     "gongju": "공주",
     "gwangju": "광주",
@@ -35,16 +36,16 @@ def region_root(root: Path, region: str) -> Path:
 
 
 def region_options(root: Path | None) -> dict[str, str]:
+    """화면은 서울과 대전만 제공한다. 다른 지역명은 원본 분류에 계속 사용한다."""
     options = {SEOUL: REGION_LABELS[SEOUL]}
     if root is not None:
-        for path in sorted((root / REGIONS).glob("*")):
-            if (
-                REGION_ID.fullmatch(path.name)
-                and path.is_dir()
-                and not path.is_symlink()
-                and path.resolve().is_relative_to(root.resolve())
-            ):
-                options[path.name] = REGION_LABELS.get(path.name, path.name)
+        path = root / REGIONS / DAEJEON
+        if (
+            path.is_dir()
+            and not path.is_symlink()
+            and path.resolve().is_relative_to(root.resolve())
+        ):
+            options[DAEJEON] = REGION_LABELS[DAEJEON]
     return options
 
 
