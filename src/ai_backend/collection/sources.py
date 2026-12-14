@@ -19,12 +19,21 @@ class SourceError(Exception):
     """URL에 포함된 인증 정보는 오류 로그에 쓰지 않는다."""
 
 
-def fetch(url, open_url=None):
+def fetch(url, open_url=None, *, deadline=None):
     for attempt in range(3):
+        timeout = 15
+        if deadline is not None:
+            remaining = (deadline - datetime.now(KST)).total_seconds()
+            if remaining <= 0:
+                raise SourceError("재고 수집 회차 종료")
+            timeout = min(timeout, remaining)
         try:
-            with (open_url or urlopen)(url, timeout=15) as response:
+            with (open_url or urlopen)(url, timeout=timeout) as response:
                 body = json.load(response)
-            return {"collected_at": datetime.now(KST).isoformat(), "response": body}
+            received = datetime.now(KST)
+            if deadline is not None and received >= deadline:
+                raise SourceError("재고 수집 중 다음 회차 진입")
+            return {"collected_at": received.isoformat(), "response": body}
         except HTTPError as error:
             reason = f"HTTP {error.code}"
             if error.code != 429 and error.code < 500:
@@ -43,7 +52,7 @@ def api_key(name):
     return unquote(value)
 
 
-def seoul_pages(hour=None):
+def seoul_pages(hour=None, *, deadline=None):
     """서울 응답의 list_total_count는 해당 페이지 행 수일 수 있다."""
     service, envelope = (
         ("bikeListHist", "getStationListHist")
@@ -56,7 +65,8 @@ def seoul_pages(hour=None):
     pages = []
     while True:
         url = f"{SEOUL}/{key}/json/{service}/{start}/{start + 999}/"
-        page = fetch(url + (hour or ""))
+        url += hour or ""
+        page = fetch(url, deadline=deadline) if deadline else fetch(url)
         obj = page["response"]
         data = obj.get(envelope, obj)
         code = data.get("RESULT", {}).get("CODE")
@@ -87,7 +97,7 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def tashu_pages():
+def tashu_pages(*, deadline=None):
     url = TASHU
     seen_urls = set()
     seen_stations = set()
@@ -102,7 +112,11 @@ def tashu_pages():
             raise SourceError("타슈의 다음 페이지 URL이 유효하지 않습니다")
         seen_urls.add(url)
         request = Request(url, headers={"api-token": api_key("TASHU_API_KEY")})
-        page = fetch(request, opener.open)
+        page = (
+            fetch(request, opener.open, deadline=deadline)
+            if deadline
+            else fetch(request, opener.open)
+        )
         obj = page["response"]
         if total is None:
             total = int(obj["count"])

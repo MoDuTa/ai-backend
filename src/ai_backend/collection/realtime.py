@@ -4,6 +4,7 @@ import argparse
 import csv
 import gzip
 import json
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
@@ -109,8 +110,53 @@ def save_snapshot(path, read, started, source):
         temp.unlink(missing_ok=True)
 
 
-def collect(kind, now, output, existing, grid_file, summary_path=None):
+def inventory_read(read, started, clock):
+    """같은 10분 구간에서만 지역 전체를 다시 읽는다. 부분 페이지를 섞지 않는다."""
+    slot = started.replace(minute=started.minute // 10 * 10, second=0, microsecond=0)
+    deadline = slot + timedelta(minutes=10)
+
+    def attempt():
+        if not slot <= clock() < deadline:
+            raise SourceError("재고 수집 회차 종료")
+        pages = read(deadline=deadline)
+        if not pages or any(
+            not slot <= datetime.fromisoformat(page["collected_at"]) < deadline
+            for page in pages
+        ):
+            raise SourceError("재고 응답 시각이 수집 회차와 다릅니다")
+        return pages
+
+    return attempt, deadline
+
+
+def collect(
+    kind, now, output, existing, grid_file, summary_path=None, *, retry_inventory=False
+):
     planned = list(tasks(kind, now, grid_file))
+    return collect_plan(
+        kind,
+        now,
+        output,
+        existing,
+        planned,
+        summary_path,
+        retry_inventory=retry_inventory,
+    )
+
+
+def collect_plan(
+    kind,
+    now,
+    output,
+    existing,
+    planned,
+    summary_path=None,
+    *,
+    retry_inventory=False,
+    clock=lambda: datetime.now(KST),
+    sleep=time.sleep,
+):
+    retries = {}
     pending = [
         (key, read)
         for key, read in planned
@@ -119,23 +165,38 @@ def collect(kind, now, output, existing, grid_file, summary_path=None):
 
     def process(item):
         key, read = item
-        try:
-            source = "/".join(key.split("/", 2)[:2])
-            save_snapshot(output / key, read, now, source)
-        except (
-            SourceError,
-            OSError,
-            KeyError,
-            IndexError,
-            TypeError,
-            ValueError,
-        ) as error:
-            # 타사 라이브러리 예외는 URL이나 인증 값을 포함할 수 있다.
-            reason = (
-                str(error) if isinstance(error, SourceError) else type(error).__name__
-            )
-            return {"key": key, "error": reason}
-        return None
+        source = "/".join(key.split("/", 2)[:2])
+        delays = ()
+        if kind == "inventory" and retry_inventory:
+            read, deadline = inventory_read(read, now, clock)
+            delays = (15, 45, 90)
+        for attempt in range(len(delays) + 1):
+            try:
+                save_snapshot(output / key, read, now, source)
+                return None
+            except (
+                SourceError,
+                OSError,
+                KeyError,
+                IndexError,
+                TypeError,
+                ValueError,
+                AttributeError,
+                OverflowError,
+            ) as error:
+                # 인증 정보가 포함될 수 있는 예외 문자열은 기록하지 않는다.
+                reason = (
+                    str(error)
+                    if isinstance(error, SourceError)
+                    else type(error).__name__
+                )
+                if (
+                    attempt == len(delays)
+                    or clock() + timedelta(seconds=delays[attempt]) >= deadline
+                ):
+                    return {"key": key, "error": reason}
+                sleep(delays[attempt])
+                retries[key] = attempt + 1
 
     with ThreadPoolExecutor(max_workers=3) as workers:
         failed = [error for error in workers.map(process, pending) if error]
@@ -146,6 +207,7 @@ def collect(kind, now, output, existing, grid_file, summary_path=None):
         "written": len(pending) - len(failed),
         "skipped": len(planned) - len(pending),
         "failed": failed,
+        "retries": retries,
     }
     if summary_path is not None:
         summary_path.write_text(
@@ -196,7 +258,15 @@ def main():
         if args.existing
         else set()
     )
-    if not collect(args.kind, now, args.output, existing, args.grids, args.summary):
+    if not collect(
+        args.kind,
+        now,
+        args.output,
+        existing,
+        args.grids,
+        args.summary,
+        retry_inventory=True,
+    ):
         raise SystemExit(1)
 
 

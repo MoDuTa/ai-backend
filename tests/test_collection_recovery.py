@@ -1,0 +1,367 @@
+import asyncio
+import io
+import json
+import zipfile
+from datetime import datetime, timedelta
+from unittest.mock import Mock
+
+import pytest
+from nicegui.testing import user_simulation
+
+from ai_backend.collection import realtime, recovery, sources
+from ai_backend.collection.sources import KST, SourceError
+from ai_backend.ui import collection_workspace as workspace
+from ai_backend.ui import recovery_client as client
+
+NOW = datetime(2026, 12, 14, 17, 2, tzinfo=KST)
+DAY = NOW.date()
+
+
+def pages(when=NOW):
+    return [
+        {
+            "collected_at": when.isoformat(),
+            "response": {
+                "rentBikeStatus": {
+                    "row": [
+                        {
+                            "stationName": "1. 대여소",
+                            "stationId": "ST-1",
+                            "parkingBikeTotCnt": 0,
+                        }
+                    ]
+                }
+            },
+        }
+    ]
+
+
+def test_retry_failed_city_only(tmp_path):
+    seoul = Mock(side_effect=[SourceError("HTTP 503"), pages()])
+    daejeon = Mock(
+        return_value=[
+            {
+                "collected_at": NOW.isoformat(),
+                "response": {
+                    "results": [{"id": "A", "name": "역", "parking_count": 1}]
+                },
+            }
+        ]
+    )
+    sleep = Mock()
+    summary = tmp_path / "summary.json"
+    assert realtime.collect_plan(
+        "inventory",
+        NOW,
+        tmp_path,
+        set(),
+        [
+            ("seoul/inventory/s.json.gz", seoul),
+            ("daejeon/inventory/d.json.gz", daejeon),
+        ],
+        summary,
+        retry_inventory=True,
+        clock=lambda: NOW,
+        sleep=sleep,
+    )
+    assert seoul.call_count == 2 and daejeon.call_count == 1
+    sleep.assert_called_once_with(15)
+    result = json.loads(summary.read_text(encoding="utf8"))
+    assert result["written"] == 2 and result["retries"] == {
+        "seoul/inventory/s.json.gz": 1
+    }
+
+
+@pytest.mark.parametrize(
+    "start,received,calls",
+    [
+        (NOW.replace(minute=10), NOW, 0),
+        (NOW.replace(minute=9, second=55), NOW.replace(minute=10), 1),
+        (NOW, NOW.replace(minute=10), 4),
+    ],
+)
+def test_no_cross_slot_writes(tmp_path, start, received, calls):
+    read = Mock(return_value=pages(received))
+    path = "seoul/inventory/bad.json.gz"
+    assert not realtime.collect_plan(
+        "inventory",
+        NOW,
+        tmp_path,
+        set(),
+        [(path, read)],
+        retry_inventory=True,
+        clock=lambda: start,
+        sleep=lambda _: None,
+    )
+    assert not (tmp_path / path).exists()
+    assert read.call_count == calls
+
+
+def test_expired_http_deadline_makes_no_request():
+    opener = Mock()
+    with pytest.raises(SourceError, match="회차 종료"):
+        sources.fetch(
+            "https://example.invalid",
+            opener,
+            deadline=datetime.now(KST) - timedelta(seconds=1),
+        )
+    opener.assert_not_called()
+
+
+def test_select_actual_issuance_exclude_future_and_partial_slots(tmp_path, monkeypatch):
+    grid = tmp_path / "grids.csv"
+    grid.write_text("nx,ny\n60,127\n60,127\n", encoding="utf8")
+    weather = Mock()
+    monkeypatch.setattr(realtime, "weather_pages", weather)
+    expected = recovery.plan(DAY - timedelta(days=1), DAY, NOW, grid)
+    assert expected["seoul/inventory/2026-12-14/1650.json.gz"] is None
+    assert "seoul/inventory/2026-12-14/1700.json.gz" not in expected
+    assert expected["daejeon/station_info/2026-12-13.json.gz"] is None
+    assert "seoul/hourly_inventory/2026-12-14/1400.json.gz" in expected
+    assert "seoul/hourly_inventory/2026-12-14/1500.json.gz" not in expected
+    assert "weather/observation/2026-12-14/1600/60_127.json.gz" in expected
+    assert "weather/short_forecast/2026-12-14/1700/60_127.json.gz" not in expected
+    expected["weather/short_forecast/2026-12-13/2300/60_127.json.gz"]()
+    weather.assert_called_once_with(
+        "short_forecast", datetime(2026, 12, 13, 23, tzinfo=KST), 60, 127
+    )
+    with pytest.raises(ValueError):
+        recovery.plan(DAY - timedelta(days=7), DAY, NOW)
+    with pytest.raises(ValueError):
+        recovery.plan(DAY, DAY + timedelta(days=1), NOW)
+
+
+def test_drive_lookup_handles_same_name_directories_and_errors(monkeypatch):
+    key = "weather/observation/2026-12-13/1400/60_127.json.gz"
+
+    def folders(self, *parts):
+        if parts == ("metadata", "runs"):
+            return ["metadata"]
+        assert parts == ("weather", "observation", "2026-12-13")
+        return ["one", "two"]
+
+    monkeypatch.setattr(recovery.Drive, "folders", folders)
+    monkeypatch.setattr(
+        recovery, "rclone", Mock(side_effect=["", "1400/60_127.json.gz\n"])
+    )
+    assert recovery.present("root", {key}) == {key}
+    monkeypatch.setattr(recovery, "rclone", Mock(side_effect=OSError()))
+    with pytest.raises(OSError):
+        recovery.recover("root", {key: Mock()}, NOW)
+
+
+def test_missing_only_and_post_upload_confirmation(monkeypatch):
+    prefix = "seoul/hourly_inventory/2026-12-13/"
+    existing, ok, failed, absent = [prefix + f"0{i}00.json.gz" for i in range(4)]
+    inventory = "seoul/inventory/2026-12-13/0340.json.gz"
+    skip = Mock(side_effect=AssertionError())
+
+    def hist(clock):
+        p = pages()
+        row = p[0]["response"].pop("rentBikeStatus")["row"][0]
+        row["stationDt"] = "20261213" + clock
+        p[0]["response"]["getStationListHist"] = {"row": [row]}
+        return p
+
+    expected = {
+        existing: skip,
+        ok: lambda: hist("01"),
+        failed: Mock(side_effect=SourceError("NO DATA")),
+        absent: lambda: hist("03"),
+        inventory: None,
+    }
+    monkeypatch.setattr(recovery, "present", Mock(side_effect=[{existing}, {ok}]))
+
+    def upload(root, raw):
+        assert {p.relative_to(raw).as_posix() for p in raw.rglob("*.json.gz")} == {
+            ok,
+            absent,
+        }
+
+    monkeypatch.setattr(recovery, "upload", upload)
+    report = recovery.recover("root", expected, NOW)
+    skip.assert_not_called()
+    assert report["remaining"] == {
+        failed: "NO DATA",
+        absent: "Drive 업로드 미확인",
+        inventory: "과거 조회 불가",
+    }
+    assert report["groups"]["서울 시간별 재고"] == {
+        "missing": 3,
+        "verified": 1,
+        "unavailable": 0,
+        "failed": 2,
+        "deferred": 0,
+    }
+
+
+def test_dispatch_and_report_are_bound_to_run(monkeypatch):
+    today = datetime.now(KST).date()
+    monkeypatch.delenv(client.TOKEN, raising=False)
+    with pytest.raises(ValueError, match=client.TOKEN):
+        client.dispatch(today, today)
+    request = Mock(
+        side_effect=[
+            {"workflow_run_id": 123},
+            {"status": "in_progress"},
+            {"status": "completed", "run_attempt": 2, "conclusion": "failure"},
+            {
+                "artifacts": [
+                    {"name": "recovery-123-1", "id": 44, "expired": False},
+                    {"name": "recovery-123-2", "id": 55, "expired": False},
+                ]
+            },
+            "https://example.invalid/artifact",
+        ]
+    )
+    monkeypatch.setattr(client, "_request", request)
+    assert client.dispatch(today, today) == 123
+    assert request.call_args.args[1] == {
+        "ref": "develop",
+        "inputs": {"start": str(today), "end": str(today)},
+    }
+    assert client.status(123)[1] is None
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("recovery.json", json.dumps({"groups": {}, "remaining": {}}))
+    download = Mock()
+    download.return_value.__enter__ = Mock(return_value=download.return_value)
+    download.return_value.__exit__ = Mock(return_value=False)
+    download.return_value.iter_content.return_value = [buf.getvalue()]
+    monkeypatch.setattr(client.requests, "get", download)
+    assert client.status(123)[1]["groups"] == {}
+    request.assert_called_with("/artifacts/55/zip")
+    assert "headers" not in download.call_args.kwargs
+
+
+def test_recovery_button(monkeypatch):
+    dispatch = Mock(return_value=123)
+    monkeypatch.setattr(client, "dispatch", dispatch)
+    monkeypatch.setattr(workspace, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(
+        workspace, "read_public_day", Mock(side_effect=ValueError("게시 대기"))
+    )
+    monkeypatch.setattr(
+        client,
+        "status",
+        lambda _: (
+            "복구 검사 완료",
+            {
+                "groups": {
+                    "서울 시간별 재고": {
+                        "missing": 1,
+                        "verified": 1,
+                        "unavailable": 0,
+                        "failed": 0,
+                        "deferred": 0,
+                    }
+                },
+                "remaining": {},
+            },
+        ),
+    )
+
+    async def check():
+        async with user_simulation(workspace.collection_workspace) as user:
+            await user.open("/")
+            user.find(marker="collection-recover").click()
+            await user.should_see(marker="recovery-summary", retries=60)
+            [table] = user.find(marker="recovery-summary").elements
+            assert table.rows[0]["kind"] == "서울 시간별 재고"
+            assert table.rows[0]["verified"] == 1
+            dispatch.assert_called_once()
+
+    asyncio.run(check())
+
+
+def test_recheck_even_when_upload_partially_fails(monkeypatch):
+    from subprocess import CalledProcessError
+
+    key = "seoul/station_info/2026-12-14.json.gz"
+    monkeypatch.setattr(
+        recovery, "present", Mock(side_effect=[set(), set(), set(), {key}])
+    )
+    monkeypatch.setattr(
+        recovery, "upload", Mock(side_effect=CalledProcessError(1, "rclone"))
+    )
+    assert recovery.recover("root", {key: pages}, NOW)["remaining"] == {
+        key: "Drive 전송 실패"
+    }
+    assert recovery.recover("root", {key: pages}, NOW)["remaining"] == {}
+
+
+def test_existing_keys_and_timeout_do_not_trigger_requests(monkeypatch):
+    key = "seoul/station_info/2026-12-14.json.gz"
+    skip = Mock(side_effect=AssertionError())
+    monkeypatch.setattr(recovery, "present", Mock(side_effect=[{key}, set(), set()]))
+    monkeypatch.setattr(recovery, "upload", skip)
+    assert not recovery.recover("root", {key: skip}, NOW)["remaining"]
+    assert (
+        recovery.recover("root", {key: skip}, NOW, budget_seconds=0)["groups"][
+            "서울 대여소 정보"
+        ]["deferred"]
+        == 1
+    )
+    skip.assert_not_called()
+
+
+def test_retry_wait_that_crosses_deadline_aborts_without_call(tmp_path):
+    clock = Mock(return_value=NOW)
+
+    def cross_boundary(_):
+        clock.return_value = NOW.replace(minute=10)
+
+    read = Mock(side_effect=SourceError("HTTP 500"))
+    assert not realtime.collect_plan(
+        "inventory",
+        NOW,
+        tmp_path,
+        set(),
+        [("seoul/inventory/test.json.gz", read)],
+        retry_inventory=True,
+        clock=clock,
+        sleep=cross_boundary,
+    )
+    read.assert_called_once_with(deadline=NOW.replace(minute=10))
+
+
+def test_recovery_cli_writes_summary_for_selected_range(monkeypatch, tmp_path):
+    import sys
+
+    today = datetime.now(KST).date()
+    report = tmp_path / "recovery.json"
+    notes = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(notes))
+    monkeypatch.setenv("DRIVE_FOLDER_ID", "test-drive")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "recovery",
+            "--start",
+            str(today - timedelta(days=1)),
+            "--end",
+            str(today),
+            "--report",
+            str(report),
+        ],
+    )
+    monkeypatch.setattr(recovery, "present", lambda root, keys: set(keys))
+    monkeypatch.setattr(recovery, "upload", Mock(side_effect=AssertionError()))
+    recovery.main()
+    result = json.loads(report.read_text(encoding="utf8"))
+    assert result["end"] == str(today) and not result["remaining"]
+    assert len(result["groups"]) == 8
+    assert "서울 시간별 재고" in notes.read_text(encoding="utf8")
+
+
+def test_inventory_cli_enables_retries(monkeypatch, tmp_path):
+    import sys
+
+    mock = Mock(return_value=True)
+    monkeypatch.setattr(realtime, "collect", mock)
+    monkeypatch.setattr(
+        sys, "argv", ["realtime", "inventory", "--output", str(tmp_path)]
+    )
+    realtime.main()
+    assert mock.call_args.kwargs["retry_inventory"] is True
