@@ -244,6 +244,7 @@ def test_random_forest_shared_bundle_revalidates_and_imports_mlflow(
         inventory_dir=inventory,
         tracking_dir=tmp_path / "tracking",
         operator=Operator("team-01", "팀원"),
+        run_description="공휴일 포함\r\n기본 모델과 비교",
         share_drive=drive,
         require_tracking=True,
     )
@@ -268,6 +269,11 @@ def test_random_forest_shared_bundle_revalidates_and_imports_mlflow(
     client = tracking_client(other)
     history = client.get_run(imported)
     assert history.data.params["algorithm"] == "random_forest"
+    assert (
+        history.data.tags["mlflow.note.content"]
+        == run.description
+        == "공휴일 포함\n기본 모델과 비교"
+    )
     assert history.data.params["rounds"] == "5"
     assert history.data.params["n_jobs"] == "1"
     assert history.data.params["skops_version"] == skops.__version__
@@ -371,12 +377,15 @@ def test_cli_settings_match_boosters_manifest_and_mlflow(tmp_path, monkeypatch):
             str(models),
             "--settings",
             str(settings_file),
+            "--run-description",
+            "설정 파일 비교",
         ],
     )
     train_cli()
     (folder,) = models.glob("run-*")
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     expected = resolve_lightgbm_settings(config)
+    assert manifest["run_description"] == "설정 파일 비교"
     assert manifest["training_settings"] == expected
     assert manifest["rounds"] == 3
     assert manifest["lightgbm_version"] == lgb.__version__
@@ -1114,6 +1123,18 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
     }
 
 
+@pytest.mark.parametrize("description", ["가" * 501, "잘못된\x00설명"])
+def test_invalid_run_description_is_rejected_before_training(tmp_path, description):
+    with pytest.raises(ValueError, match="실행 설명"):
+        train_model_c(
+            tmp_path / "sets",
+            tmp_path / "models",
+            Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+            run_description=description,
+        )
+    assert not (tmp_path / "models").exists()
+
+
 def test_legacy_titles_and_repeated_titles_keep_distinct_runs(tmp_path):
     runs = []
     for i in range(3):
@@ -1134,6 +1155,7 @@ def test_legacy_titles_and_repeated_titles_keep_distinct_runs(tmp_path):
         path.write_text(json.dumps(manifest))
         run = read_model_run(folder, "로컬")
         assert run.title == "2024-01-02"
+        assert run.description == ""
         assert json.loads(path.read_text()) == manifest
         runs.append(run)
     names = model_labels(runs)

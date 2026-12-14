@@ -182,6 +182,11 @@ def validation_workspace(
                 ui.label("목록에서 검증할 모델을 선택하세요.").classes("subtle")
                 return
             ui.label(f"실행 제목 · {item.title}").classes("font-bold break-all")
+            if item.description:
+                ui.label("실행 설명").classes("subtle")
+                ui.label(item.description).classes(
+                    "w-full whitespace-pre-wrap text-sm"
+                ).style("overflow-wrap: anywhere").mark("model-description")
             ui.label(f"실행자 · {item.operator.label}").classes("text-sm break-all")
             ui.label(
                 f"{ALGORITHMS[item.algorithm]} · {item.source} · {profile_label(item.profile, labels)}"

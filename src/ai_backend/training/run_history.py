@@ -28,6 +28,7 @@ EXPERIMENT = "moduta-model-c"
 RUN_TAG = "moduta.run_id"
 RUN_TITLE_TAG = "moduta.run_title"
 RUN_TITLE_LIMIT = 80
+RUN_DESCRIPTION_LIMIT = 500
 SOURCE_RUN_TAG = "moduta.source_mlflow_run_id"
 MODEL_IDENTITY_TAG = "moduta.model_identity"
 OPERATOR_TAG = "moduta.operator_id"
@@ -307,6 +308,7 @@ def tracked_run(
     model_run_id: str | None = None,
     model_identity: str | None = None,
     run_title: str | None = None,
+    run_description: str | None = None,
 ) -> Iterator[TrackedRun]:
     client = tracking_client(directory)
     tags = {
@@ -317,6 +319,9 @@ def tracked_run(
         tags["moduta.model_run_id"] = model_run_id
     if run_title:
         tags[RUN_TITLE_TAG] = run_title
+    if run_description:
+        # MLflow의 실행 상세 화면에서도 같은 설명을 보여준다.
+        tags["mlflow.note.content"] = run_description
     if model_identity:
         tags[MODEL_IDENTITY_TAG] = model_identity
     if operator.id:

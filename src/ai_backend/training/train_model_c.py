@@ -63,6 +63,7 @@ from ai_backend.training.random_forest_adapter import (
 from ai_backend.training.random_forest_io import save_random_forest
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
+    RUN_DESCRIPTION_LIMIT,
     RUN_TITLE_LIMIT,
     Operator,
     dataset_reference,
@@ -271,6 +272,7 @@ def train_model_c(
     share_drive: Path | None = None,
     run_id: str | None = None,
     run_title: str | None = None,
+    run_description: str | None = None,
     expected_datasets: dict[str, str] | None = None,
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
@@ -289,6 +291,13 @@ def train_model_c(
     title = (run_title or "").strip() or created_at.date().isoformat()
     if len(title) > RUN_TITLE_LIMIT or not title.isprintable():
         raise ValueError(f"실행 제목은 한 줄에 {RUN_TITLE_LIMIT}자 이내로 입력하세요.")
+    description = (
+        (run_description or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    )
+    if len(description) > RUN_DESCRIPTION_LIMIT:
+        raise ValueError(f"실행 설명은 {RUN_DESCRIPTION_LIMIT}자 이내로 입력하세요.")
+    if "\x00" in description:
+        raise ValueError("실행 설명에 널 문자를 사용할 수 없습니다.")
     if run_id is None:
         run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     elif not re.fullmatch(r"run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}", run_id):
@@ -344,6 +353,7 @@ def train_model_c(
                     operator,
                     params,
                     run_title=title,
+                    run_description=description,
                 )
             )
         if tracking is not None:
@@ -526,6 +536,7 @@ def train_model_c(
             "schema_version": 1,
             "run_id": run_id,
             "run_title": title,
+            "run_description": description,
             "mlflow_run_id": tracking.id if tracking is not None else None,
             "operator_id": operator.id or None,
             "operator_name": operator.name or None,
@@ -654,6 +665,9 @@ def main() -> None:
         "--run-title", help="실행 제목 (기본값은 한국 시간 기준 학습 시작일)"
     )
     parser.add_argument(
+        "--run-description", help=f"실행 설명 (선택, 최대 {RUN_DESCRIPTION_LIMIT}자)"
+    )
+    parser.add_argument(
         "--settings",
         type=Path,
         help="알고리즘 설정 JSON 또는 대시보드에서 복사한 추천 설정 JSON",
@@ -686,6 +700,7 @@ def main() -> None:
             rounds=args.rounds,
             algorithm=args.algorithm,
             run_title=args.run_title,
+            run_description=args.run_description,
             selection_metric=args.selection_metric,
             settings=settings,
             tuning_validation_months=study_months,

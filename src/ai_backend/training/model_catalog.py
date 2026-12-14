@@ -148,6 +148,11 @@ class ModelRun:
             return value.strip()
         return self.created.date().isoformat() if self.created else "날짜 미기록"
 
+    @property
+    def description(self) -> str:
+        value = self.manifest.get("run_description")
+        return value.strip() if isinstance(value, str) else ""
+
     @cached_property
     def created(self) -> datetime | None:
         return _record_time(
