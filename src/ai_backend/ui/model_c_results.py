@@ -104,7 +104,7 @@ def training_failure_history(directory: Path) -> Callable[[], Awaitable[None]]:
                     {"name": key, "field": key, "label": label, "align": "left"}
                     for key, label in (
                         ("failed_at", "실패 시각 (KST)"),
-                        ("run_id", "모두타 실행 ID"),
+                        ("run_title", "실행 제목"),
                         ("stage", "실패 단계"),
                         ("summary", "오류 요약"),
                     )
@@ -132,7 +132,7 @@ def training_failure_history(directory: Path) -> Callable[[], Awaitable[None]]:
             table.rows = [
                 {
                     "mlflow_run_id": failure.mlflow_run_id,
-                    "run_id": failure.run_id,
+                    "run_title": failure.title,
                     "failed_at": failure.failed_at.strftime("%Y-%m-%d %H:%M:%S")
                     if failure.failed_at is not None
                     else "미기록",
@@ -544,7 +544,7 @@ def comparison_panel(
         chart = ui.echart(
             {
                 "animation": False,
-                "tooltip": {"trigger": "axis"},
+                "tooltip": {"trigger": "axis", "renderMode": "richText"},
                 "legend": {"bottom": 0, "type": "scroll"},
                 "grid": {"top": 18, "right": 17, "bottom": 54, "left": 44},
                 "xAxis": {"type": "category", "data": []},

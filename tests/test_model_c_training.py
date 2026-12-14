@@ -46,6 +46,8 @@ from ai_backend.training.model_c_preparation import prepare_model_c_data
 from ai_backend.training.model_catalog import (
     evaluation_reports,
     list_model_runs,
+    model_labels,
+    read_model_run,
     saved_report,
 )
 from ai_backend.training.run_history import (
@@ -1112,6 +1114,38 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
     }
 
 
+def test_legacy_titles_and_repeated_titles_keep_distinct_runs(tmp_path):
+    runs = []
+    for i in range(3):
+        folder = tmp_path / f"run-20240102-10000{min(i, 1)}-{i:08d}"
+        folder.mkdir()
+        manifest = {
+            "run_id": folder.name,
+            "algorithm": "lightgbm",
+            "profile": "features-base",
+            "feature_columns": ["station_no"],
+            "models": {target: f"{target}.txt" for target in TARGETS},
+        }
+        if i == 0:
+            manifest["created_at_kst"] = "2024-01-01T16:30:00+00:00"
+        for filename in manifest["models"].values():
+            (folder / filename).write_text("model")
+        path = folder / "manifest.json"
+        path.write_text(json.dumps(manifest))
+        run = read_model_run(folder, "로컬")
+        assert run.title == "2024-01-02"
+        assert json.loads(path.read_text()) == manifest
+        runs.append(run)
+    names = model_labels(runs)
+    assert len(set(names.values())) == 3
+    assert names[runs[0].identity].endswith("01:30:00")
+    titled = [
+        replace(run, manifest={**run.manifest, "run_title": "서울"}) for run in runs
+    ]
+    assert names.keys() == model_labels(titled).keys()
+    assert len(set(model_labels(titled).values())) == 3
+
+
 def test_separates_external_executions_and_keeps_reports_from_copies(
     tmp_path: Path,
 ) -> None:
@@ -1513,10 +1547,12 @@ def test_training_failure_history_includes_validation_and_fit_errors(
                 Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
                 tracking_dir=tracking,
                 run_id="run-20240101-000000-00000002",
+                run_title="실패 기록 테스트",
             )
 
         fit, validation = list_training_failures(tracking)
         assert fit.run_id == "run-20240101-000000-00000002"
+        assert fit.title == "실패 기록 테스트"
         assert fit.stage == "fit"
         assert "테스트 학습 오류" in fit.summary
         assert "<사용자 홈>" in fit.summary and "features.parquet" in fit.summary

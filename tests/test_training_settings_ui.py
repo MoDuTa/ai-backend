@@ -117,9 +117,13 @@ def test_dashboard_trains_and_shares_the_selected_settings(
     algorithm: str,
     overrides: dict,
 ) -> None:
+    title = "서울 1월 / 날씨 비교" if overrides else ""
+
     async def train() -> dict:
         async with user_simulation(dashboard_page) as user:
             await select_months(user)
+            if title:
+                user.find(marker="run-title").type(f"  {title}  ")
             user.find(marker=f"algorithm-{algorithm}").click()
             [selection_metric] = user.find(
                 kind=ui.select, content="모델 선택 지표"
@@ -143,6 +147,8 @@ def test_dashboard_trains_and_shares_the_selected_settings(
             await asyncio.sleep(0)
             assert not button.enabled
             await user.should_see("공유 Drive 게시 완료", retries=300)
+            if title:
+                await user.should_see(f"학습과 검증 완료 · {title}")
             assert button.enabled
             return displayed
 
@@ -152,6 +158,10 @@ def test_dashboard_trains_and_shares_the_selected_settings(
     shared_folder = tmp_path / "drive" / "models" / algorithm / local_folder.name
     for folder in (local_folder, shared_folder):
         bundle = read_model_run(folder, "대시보드 테스트")
+        expected_title = title or bundle.manifest["created_at_kst"][:10]
+        assert bundle.title == bundle.manifest["run_title"] == expected_title
+        assert bundle.version == local_folder.name == bundle.manifest["run_id"]
+        assert bundle.label.endswith(expected_title)
         assert bundle.manifest["selection_metric"] == "mse"
         metrics = json.loads(
             (bundle.artifact_dir / "metrics.json").read_text(encoding="utf-8")
@@ -167,6 +177,8 @@ def test_dashboard_trains_and_shares_the_selected_settings(
         assert bundle.manifest["training_settings"] == displayed == expected
     export = read_run_export(shared_folder)
     local_run = tracking_client(tmp_path / "tracking").get_run(export["info"]["run_id"])
+    assert local_run.info.run_name == export["info"]["run_name"] == expected_title
+    assert local_run.data.tags["moduta.run_id"] == local_folder.name
     assert local_run.info.status == "FINISHED"
     assert local_run.data.metrics["validation/score"] == metrics["selection_score"]
     assert (

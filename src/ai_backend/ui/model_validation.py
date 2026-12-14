@@ -24,8 +24,10 @@ from ai_backend.training.evaluate_model_c import (
 from ai_backend.training.model_catalog import (
     ALGORITHMS,
     ModelRun,
+    evaluation_label,
     evaluation_reports,
     list_model_runs,
+    model_labels,
     saved_report,
 )
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator
@@ -39,6 +41,7 @@ def scan_validation_sources(
     models_dir: Path, output_dir: Path, drive: Path | None
 ) -> tuple:
     runs, unavailable = list_model_runs(models_dir, drive)
+    names = model_labels(runs)
     roots = {str(output_dir): ("설정 학습셋 폴더", output_profiles(output_dir))}
     if drive is not None:
         shared = shared_training_dir(drive)
@@ -50,12 +53,16 @@ def scan_validation_sources(
                 output_profiles(shared, shared=True),
             )
     reports = {
-        saved_key(item): (f"{item.label} · {item.source}", report)
+        saved_key(item): (f"{names[item.identity]} · {item.source}", report)
         for item in runs
         if (report := saved_report(item)) is not None
     }
     for item in runs:
-        reports.update(evaluation_reports(item, models_dir, drive, catalog=runs))
+        reports.update(
+            evaluation_reports(
+                item, models_dir, drive, catalog=runs, model_label=names[item.identity]
+            )
+        )
     return runs, unavailable, roots, reports
 
 
@@ -129,6 +136,7 @@ def validation_workspace(
         draw_results(saved_key(item))
 
     def draw_list() -> None:
+        names = model_labels(models)
         visible = [
             item
             for item in models
@@ -143,9 +151,11 @@ def validation_workspace(
                 with ui.column().classes(
                     "w-full gap-0 border-b border-slate-200 px-2 py-1"
                 ):
-                    ui.button(item.label, on_click=partial(select_model, item)).props(
-                        "flat no-caps align=left"
-                    ).classes("w-full text-left break-all")
+                    ui.button(
+                        names[item.identity], on_click=partial(select_model, item)
+                    ).props("flat no-caps align=left").classes(
+                        "w-full text-left break-all"
+                    ).mark(f"select-{item.identity}")
                     ui.label(
                         f"{item.operator.label} · {item.source} · {profile_label(item.profile, labels)}"
                     ).classes("subtle px-3 pb-1")
@@ -171,16 +181,20 @@ def validation_workspace(
             if item is None:
                 ui.label("목록에서 검증할 모델을 선택하세요.").classes("subtle")
                 return
-            ui.label(f"모델 버전 · {item.version}").classes("font-bold break-all")
+            ui.label(f"실행 제목 · {item.title}").classes("font-bold break-all")
             ui.label(f"실행자 · {item.operator.label}").classes("text-sm break-all")
             ui.label(
                 f"{ALGORITHMS[item.algorithm]} · {item.source} · {profile_label(item.profile, labels)}"
             )
-            ui.label(str(item.folder)).classes("subtle break-all")
             if created := item.manifest.get("created_at_kst"):
                 ui.label(f"생성 시각 · {created}").classes("subtle")
-            if mlflow_run := item.manifest.get("mlflow_run_id"):
-                ui.label(f"MLflow 실행 ID · {mlflow_run}").classes("subtle break-all")
+            with ui.expansion("실행 ID와 저장 위치", icon="folder").classes("w-full"):
+                ui.label(f"모두타 실행 ID · {item.version}").classes("subtle break-all")
+                if mlflow_run := item.manifest.get("mlflow_run_id"):
+                    ui.label(f"MLflow 실행 ID · {mlflow_run}").classes(
+                        "subtle break-all"
+                    )
+                ui.label(str(item.folder)).classes("subtle break-all")
             origin = item.manifest.get("tuning_origin")
             if has_trial_reference(origin):
                 ui.label(
@@ -444,7 +458,14 @@ def validation_workspace(
                 evaluation_id = report["evaluation_id"]
                 key = f"evaluated:{item.identity}:{evaluation_id}"
                 phase = "독립 테스트" if kind.value == "independent_test" else "재검증"
-                label = f"{item.label} · {phase} {first}~{last} · {operator.label} · {evaluation_id}"
+                label = evaluation_label(
+                    model_labels(models)[item.identity],
+                    phase,
+                    first,
+                    last,
+                    operator,
+                    evaluation_id,
+                )
                 new_reports[key] = (label, report)
                 message = f"{phase} 완료 · {first} ~ {last}"
                 if warning := report.get("record_warning"):

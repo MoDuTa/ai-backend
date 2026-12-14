@@ -63,6 +63,7 @@ from ai_backend.training.random_forest_adapter import (
 from ai_backend.training.random_forest_io import save_random_forest
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
+    RUN_TITLE_LIMIT,
     Operator,
     dataset_reference,
     local_tracking_dir,
@@ -269,6 +270,7 @@ def train_model_c(
     tracking_dir: Path | None = None,
     share_drive: Path | None = None,
     run_id: str | None = None,
+    run_title: str | None = None,
     expected_datasets: dict[str, str] | None = None,
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
@@ -283,6 +285,10 @@ def train_model_c(
         list(tuning_validation_months), tuning_origin
     )
     created_at = datetime.now(timezone(timedelta(hours=9)))
+    # 제목은 표시용이며 중복될 수 있다. 경로와 이력 연결은 실행 ID만 사용한다.
+    title = (run_title or "").strip() or created_at.date().isoformat()
+    if len(title) > RUN_TITLE_LIMIT or not title.isprintable():
+        raise ValueError(f"실행 제목은 한 줄에 {RUN_TITLE_LIMIT}자 이내로 입력하세요.")
     if run_id is None:
         run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     elif not re.fullmatch(r"run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}", run_id):
@@ -337,6 +343,7 @@ def train_model_c(
                     created_at,
                     operator,
                     params,
+                    run_title=title,
                 )
             )
         if tracking is not None:
@@ -518,6 +525,7 @@ def train_model_c(
         manifest = {
             "schema_version": 1,
             "run_id": run_id,
+            "run_title": title,
             "mlflow_run_id": tracking.id if tracking is not None else None,
             "operator_id": operator.id or None,
             "operator_name": operator.name or None,
@@ -576,7 +584,7 @@ def train_model_c(
             publish_run(destination, share_drive)
         except (OSError, ValueError) as exc:
             warning = f"공유 Drive 게시 실패 · {exc}"
-    message = f"학습과 검증 완료 · {run_id}"
+    message = f"학습과 검증 완료 · {title}"
     if warning:
         message += f" · 로컬 모델 저장됨 · {warning}"
     elif share_drive is not None:
@@ -643,6 +651,9 @@ def main() -> None:
     )
     parser.add_argument("--algorithm", choices=MODEL_ALGORITHMS, default="lightgbm")
     parser.add_argument(
+        "--run-title", help="실행 제목 (기본값은 한국 시간 기준 학습 시작일)"
+    )
+    parser.add_argument(
         "--settings",
         type=Path,
         help="알고리즘 설정 JSON 또는 대시보드에서 복사한 추천 설정 JSON",
@@ -674,6 +685,7 @@ def main() -> None:
             rental_dir=args.rental_dir,
             rounds=args.rounds,
             algorithm=args.algorithm,
+            run_title=args.run_title,
             selection_metric=args.selection_metric,
             settings=settings,
             tuning_validation_months=study_months,

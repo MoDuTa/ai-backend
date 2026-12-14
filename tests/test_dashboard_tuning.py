@@ -379,7 +379,14 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
             await user.should_see("Drive 연결됨", retries=50)
             user.find(kind=ui.tab, content="성능 검증").click()
             await user.should_see(shared_model.label, retries=100)
-            user.find(kind=ui.button, content=shared_model.label).click()
+            # 같은 날 학습한 기본 모델과 튜닝 모델은 날짜 제목을 공유할 수 있다.
+            baseline_model = read_model_run(baseline, "PC A")
+            tuned_button = user.find(marker=f"select-{shared_model.identity}")
+            [tuned] = tuned_button.elements
+            [default] = user.find(marker=f"select-{baseline_model.identity}").elements
+            assert tuned.text != default.text
+            tuned_button.click()
+            await user.should_see(marker="model-study-origin")
             [selector] = user.find(kind=ui.select, content="비교할 평가 기록").elements
             keys = [
                 key

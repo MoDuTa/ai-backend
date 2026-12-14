@@ -24,7 +24,12 @@ from ai_backend.features.regions import REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
-from ai_backend.training.run_history import HISTORY_ERRORS, Operator, local_tracking_dir
+from ai_backend.training.run_history import (
+    HISTORY_ERRORS,
+    RUN_TITLE_LIMIT,
+    Operator,
+    local_tracking_dir,
+)
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
     MODEL_LABELS,
@@ -414,6 +419,7 @@ def dashboard(
             else ("로컬 모델 · Drive 게시" if source_root else "로컬 모델")
         )
         run_button.set_text("튜닝 시작" if tuning else "학습 시작")
+        run_title.set_visibility(not tuning)
         tuning_view.show(tuning)
         manual_results.set_visibility(not tuning)
         try:
@@ -466,6 +472,7 @@ def dashboard(
             return
         busy = True
         run_button.disable()
+        run_title.disable()
         action = tuning_view.resume_button if resume else run_button
         action.props("loading")
         controls.props("inert")
@@ -498,6 +505,7 @@ def dashboard(
             ui.notify(str(exc), type="warning")
         finally:
             busy = False
+            run_title.enable()
             controls.props(remove="inert")
             action.props(remove="loading")
             update_summary()
@@ -505,6 +513,7 @@ def dashboard(
                 await refresh_training_failures()
 
     async def execute_manual(selection: Selection, effective: dict) -> None:
+        title = run_title.value
         event = Progress("data", "학습 실행 준비 중")
         show_progress(event)
         queue: SimpleQueue[Progress] = SimpleQueue()
@@ -547,6 +556,7 @@ def dashboard(
             operator=operator,
             tracking_dir=tracking_dir,
             share_drive=drive_at_start,
+            run_title=title,
         )
         worker = asyncio.create_task(
             run.io_bound(
@@ -612,6 +622,14 @@ def dashboard(
                         ui.label(label).classes("subtle")
                         return ui.label(value).classes("font-medium")
 
+                run_title = (
+                    ui.input(
+                        "실행 제목 (선택)", placeholder="비워두면 실행 날짜로 저장"
+                    )
+                    .props(f"outlined dense clearable maxlength={RUN_TITLE_LIMIT}")
+                    .classes("w-full")
+                    .mark("run-title")
+                )
                 algorithm_display = summary_row("알고리즘 · 모드")
                 metric_display = summary_row("검증 지표")
                 region_display = summary_row("지역")

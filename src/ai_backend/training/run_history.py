@@ -26,6 +26,8 @@ from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
 EXPERIMENT = "moduta-model-c"
 RUN_TAG = "moduta.run_id"
+RUN_TITLE_TAG = "moduta.run_title"
+RUN_TITLE_LIMIT = 80
 SOURCE_RUN_TAG = "moduta.source_mlflow_run_id"
 MODEL_IDENTITY_TAG = "moduta.model_identity"
 OPERATOR_TAG = "moduta.operator_id"
@@ -118,6 +120,7 @@ class TrainingFailure:
     failed_at: datetime | None
     stage: str
     summary: str
+    title: str
 
 
 def list_training_failures(directory: Path) -> list[TrainingFailure]:
@@ -149,6 +152,10 @@ def list_training_failures(directory: Path) -> list[TrainingFailure]:
                     else None,
                     tags.get(FAILURE_STAGE_TAG, ""),
                     redact_user_home(tags.get(FAILURE_SUMMARY_TAG, "")),
+                    tags.get(RUN_TITLE_TAG)
+                    or datetime.fromtimestamp(run.info.start_time / 1000, kst)
+                    .date()
+                    .isoformat(),
                 )
             )
         token = page.token
@@ -299,6 +306,7 @@ def tracked_run(
     *,
     model_run_id: str | None = None,
     model_identity: str | None = None,
+    run_title: str | None = None,
 ) -> Iterator[TrackedRun]:
     client = tracking_client(directory)
     tags = {
@@ -307,6 +315,8 @@ def tracked_run(
     }
     if model_run_id:
         tags["moduta.model_run_id"] = model_run_id
+    if run_title:
+        tags[RUN_TITLE_TAG] = run_title
     if model_identity:
         tags[MODEL_IDENTITY_TAG] = model_identity
     if operator.id:
@@ -317,7 +327,7 @@ def tracked_run(
         experiment_id(client, directory),
         start_time=int(started.timestamp() * 1000),
         tags=tags,
-        run_name=run_id,
+        run_name=run_title or run_id,
     )
     run = TrackedRun(client, result.info.run_id)
     try:
