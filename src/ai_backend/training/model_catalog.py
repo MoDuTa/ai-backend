@@ -21,15 +21,10 @@ from ai_backend.training.model_c_metrics import (
     target_average,
 )
 from ai_backend.training.run_history import Operator
+from ai_backend.training.training_settings import ALGORITHM_LABELS as ALGORITHMS
 from ai_backend.training.tuning_comparison import comparison_model
 from ai_backend.training.tuning_origin import tuning_validation_periods
 
-ALGORITHMS = {
-    "lightgbm": "LightGBM",
-    "catboost": "CatBoost",
-    "xgboost": "XGBoost",
-    "random_forest": "Random Forest",
-}
 EVALUATION_LABELS = {
     "training_validation": "학습 시 검증",
     "revalidation": "재검증",

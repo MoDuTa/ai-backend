@@ -16,7 +16,7 @@ from ai_backend.training.xgboost_settings import resolve_xgboost_settings
 
 
 def test_dispatch_uses_only_selected_algorithm_and_preserves_lightgbm():
-    assert TRAINING_ALGORITHMS == ("lightgbm", "xgboost", "catboost")
+    assert TRAINING_ALGORITHMS == ("lightgbm", "xgboost", "catboost", "random_forest")
     assert resolve_training_settings("lightgbm") == resolve_lightgbm_settings()
     defaults = resolve_training_settings("xgboost")
     assert defaults["tree_method"] == "hist" and defaults["device"] == "cpu"

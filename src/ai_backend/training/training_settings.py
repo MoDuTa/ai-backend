@@ -21,6 +21,7 @@ from ai_backend.training.xgboost_settings import (
 )
 
 __all__ = [
+    "ALGORITHM_LABELS",
     "MODEL_ALGORITHMS",
     "TRAINING_ALGORITHMS",
     "load_training_settings",
@@ -34,9 +35,8 @@ _ALGORITHMS = {
     "catboost": (CATBOOST_SCHEMA, resolve_catboost_settings),
     "random_forest": (RANDOM_FOREST_SCHEMA, resolve_random_forest_settings),
 }
-MODEL_ALGORITHMS = tuple(_ALGORITHMS)
-# Keep the dashboard, Prefect and Optuna on their supported subset.
-TRAINING_ALGORITHMS = ("lightgbm", "xgboost", "catboost")
+ALGORITHM_LABELS = {key: schema.algorithm for key, (schema, _) in _ALGORITHMS.items()}
+TRAINING_ALGORITHMS = MODEL_ALGORITHMS = tuple(_ALGORITHMS)
 
 
 def _algorithm_config(algorithm: str):

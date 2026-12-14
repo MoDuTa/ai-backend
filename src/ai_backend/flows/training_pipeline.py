@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.parse import urlsplit
 
+import duckdb
 import pyarrow.parquet as pq
 from prefect import flow, task
 from prefect.cache_policies import NO_CACHE
@@ -53,7 +54,11 @@ from ai_backend.preprocessing.rental_10min import (
 )
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
 from ai_backend.scratch import scratch_root
-from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
+from ai_backend.training.evaluate_model_c import (
+    restore_catboost,
+    restore_random_forest,
+    restore_xgboost,
+)
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.model_catalog import read_model_run, saved_report
@@ -426,6 +431,9 @@ def validate_and_publish(
             restore_xgboost(run, settings["nthread"])
         elif run.algorithm == "catboost":
             restore_catboost(run, settings["thread_count"])
+        elif run.algorithm == "random_forest":
+            with duckdb.connect() as db:
+                restore_random_forest(db, run, settings["n_jobs"])
         else:
             for path in run.files.values():
                 model = load_lightgbm_model(path)

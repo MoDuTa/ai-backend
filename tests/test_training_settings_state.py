@@ -157,6 +157,19 @@ def test_tuning_form_starts_with_the_exact_backend_space(algorithm):
         _ = state.trial_count
 
 
+def test_random_forest_recommendation_opens_in_custom_form():
+    state = TrainingSettingsState()
+    settings = resolve_training_settings(
+        "random_forest",
+        {"criterion": "mae", "n_estimators": 51, "max_samples": 0.33, "n_jobs": 1},
+    )
+    state.load_trial("random_forest", settings)
+    assert state.algorithm == "random_forest" and state.mode == "custom"
+    assert state.resolved() == settings
+    state.set_value("max_samples", "0.5")
+    assert state.resolved() == settings | {"max_samples": 0.5}
+
+
 def test_tuning_edits_persist_per_algorithm_and_follow_selected_objectives():
     state = TrainingSettingsState()
     state.set_mode("optuna")

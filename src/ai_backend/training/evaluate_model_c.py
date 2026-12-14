@@ -25,6 +25,7 @@ from ai_backend.training.evaluation_context import (
 )
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_data import (
+    CATEGORICAL_NUMBERS,
     encoded_sql,
     feature_columns,
     install_encoding,
@@ -104,6 +105,11 @@ def restore_random_forest(
     if not isinstance(run_id, str) or not run_id:
         raise ValueError("Random Forest 학습 실행 ID가 필요합니다.")
     encoding = _saved_encoding(run)
+    expected = {
+        name for name in run.columns if name in encoding or name in CATEGORICAL_NUMBERS
+    }
+    if set(saved_categories(run)) != expected:
+        raise ValueError("Random Forest 범주형 컬럼 정보가 피처와 다릅니다.")
     models = {
         target: load_random_forest(path, run_id, target, run.columns, encoding)
         for target, path in run.files.items()

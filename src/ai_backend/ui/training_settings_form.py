@@ -5,15 +5,10 @@ from functools import partial
 
 from nicegui import ui
 
-from ai_backend.training.training_settings import TRAINING_ALGORITHMS
+from ai_backend.training.training_settings import ALGORITHM_LABELS, TRAINING_ALGORITHMS
 from ai_backend.ui.training_settings_state import TrainingSettingsState
 from ai_backend.ui.tuning_form import tuning_form
 
-ALGORITHM_LABELS = {
-    "lightgbm": "LightGBM",
-    "xgboost": "XGBoost",
-    "catboost": "CatBoost",
-}
 MODE_LABELS = {
     "default": "기본 설정",
     "custom": "사용자 정의",
@@ -26,7 +21,10 @@ _CHOICE_LABELS = {
 }
 _STYLE = """
 .model-settings .settings-algorithms {
-    display:grid; grid-template-columns:repeat(auto-fit,minmax(min(112px,100%),1fr)); gap:8px;
+    display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px;
+}
+@media (max-width: 480px) {
+    .model-settings .settings-algorithms {grid-template-columns:1fr;}
 }
 .model-settings .settings-algorithm {
     min-height:46px; padding:7px 10px; background:#fff; color:#405465;

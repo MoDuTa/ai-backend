@@ -23,7 +23,7 @@ from ai_backend.training.run_history import (
     local_tracking_dir,
     redact_user_home,
 )
-from ai_backend.training.train_model_c import DEFAULT_ROUNDS
+from ai_backend.training.training_settings import ALGORITHM_LABELS, training_schema
 
 STATES = {
     "pending": "대기",
@@ -68,9 +68,54 @@ def workflow_workspace(
                     .props("outlined dense")
                     .classes("flex-1")
                 )
-            rounds = ui.number(
-                "학습 반복 횟수", value=DEFAULT_ROUNDS, min=1, step=1, precision=0
-            ).props("outlined dense")
+            algorithm = (
+                ui.select(ALGORITHM_LABELS, value="lightgbm", label="학습 알고리즘")
+                .props("outlined dense")
+                .classes("w-full")
+                .mark("workflow-algorithm")
+            )
+            round_values = {
+                key: training_schema(key).numeric["rounds"].default
+                for key in ALGORITHM_LABELS
+            }
+            rounds = (
+                ui.number(
+                    "학습 반복 횟수",
+                    value=round_values[algorithm.value],
+                    min=1,
+                    step=1,
+                    precision=0,
+                )
+                .props("outlined dense")
+                .mark("workflow-rounds")
+            )
+
+            def change_algorithm(event) -> None:
+                round_values[event.previous_value] = rounds.value
+                rounds.set_label(
+                    "트리 개수" if event.value == "random_forest" else "학습 반복 횟수"
+                )
+                rounds.set_value(round_values[event.value])
+
+            algorithm.on_value_change(change_algorithm)
+            tune = ui.checkbox("Optuna 탐색 후 추천 설정으로 학습").mark(
+                "workflow-tune"
+            )
+            rounds.bind_visibility_from(
+                tune, "value", backward=lambda enabled: not enabled
+            )
+            with (
+                ui.column().classes("w-full gap-1").bind_visibility_from(tune, "value")
+            ):
+                trials = (
+                    ui.number("Trial 횟수", value=5, min=1, step=1, precision=0)
+                    .props("outlined dense")
+                    .mark("workflow-trials")
+                )
+                ui.label(
+                    "알고리즘별 기본 범위에서 탐색합니다. Trial마다 모델 4개를 학습하고, "
+                    "최종 설정으로 4개를 다시 학습합니다."
+                ).classes("subtle")
             metric = ui.select(
                 {key: key.upper() for key in SELECTION_METRICS},
                 value="mae",
@@ -145,9 +190,12 @@ def workflow_workspace(
             raise ValueError("실행 기록 형식을 확인하세요.")
         state.set_text(f"{status_label} · 실행 {attempt}회")
         details = (
+            f"{ALGORITHM_LABELS[request.algorithm]} · "
             f"{profile_label(request.profile, labels)} · 학습 {', '.join(request.training)} · "
             f"검증 {request.start} ~ {request.end}"
         )
+        if request.tuning_trials is not None:
+            details += f" · Optuna {request.tuning_trials} Trial"
         if prefect_runs:
             details += f" · Prefect {prefect_runs[-1]}"
         overview.set_text(details)
@@ -236,9 +284,11 @@ def workflow_workspace(
                     *(custom.value or []),
                 ),
                 prepare.value,
-                int(rounds.value or 0),
-                operator.id,
-                operator.name,
+                rounds=None if tune.value else int(rounds.value or 0),
+                operator_id=operator.id,
+                operator_name=operator.name,
+                algorithm=algorithm.value,
+                tuning_trials=int(trials.value or 0) if tune.value else None,
                 selection_metric=metric.value,
             )
             job = create_workflow(workflow_dir, request)

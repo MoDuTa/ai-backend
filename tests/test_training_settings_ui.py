@@ -99,8 +99,17 @@ def test_switching_algorithms_and_modes_preserves_months_and_validates_settings(
         ("lightgbm", {}),
         ("xgboost", {"objective": "count:poisson", "rounds": 3, "learning_rate": 0.07}),
         ("catboost", {"objective": "Huber", "delta": 1.5, "rounds": 3}),
+        (
+            "random_forest",
+            {"objective": "absolute_error", "max_samples": 0.4, "rounds": 3},
+        ),
     ],
-    ids=["lightgbm-default", "xgboost-custom", "catboost-custom"],
+    ids=[
+        "lightgbm-default",
+        "xgboost-custom",
+        "catboost-custom",
+        "random-forest-custom",
+    ],
 )
 def test_dashboard_trains_and_shares_the_selected_settings(
     dashboard_page,
