@@ -10,6 +10,10 @@ from ai_backend.training.lightgbm_settings import (
     LIGHTGBM_SCHEMA,
     resolve_lightgbm_settings,
 )
+from ai_backend.training.random_forest_settings import (
+    RANDOM_FOREST_SCHEMA,
+    resolve_random_forest_settings,
+)
 from ai_backend.training.settings_schema import SettingsSchema, load_training_settings
 from ai_backend.training.xgboost_settings import (
     XGBOOST_SCHEMA,
@@ -27,8 +31,10 @@ _ALGORITHMS = {
     "lightgbm": (LIGHTGBM_SCHEMA, resolve_lightgbm_settings),
     "xgboost": (XGBOOST_SCHEMA, resolve_xgboost_settings),
     "catboost": (CATBOOST_SCHEMA, resolve_catboost_settings),
+    "random_forest": (RANDOM_FOREST_SCHEMA, resolve_random_forest_settings),
 }
-TRAINING_ALGORITHMS = tuple(_ALGORITHMS)
+# UI and CLI must only offer algorithms with a complete save/reload path.
+TRAINING_ALGORITHMS = ("lightgbm", "xgboost", "catboost")
 
 
 def _algorithm_config(algorithm: str):

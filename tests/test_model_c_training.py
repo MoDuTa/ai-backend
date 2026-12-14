@@ -160,6 +160,63 @@ def test_prepared_months_support_multiple_fits_without_source_files(
     assert not scratch.exists()
 
 
+def test_random_forest_fits_each_observed_target_and_scores_unseen_labels(
+    tmp_path, monkeypatch
+):
+    dataset_dir, inventory = make_training_fixture(tmp_path)
+    sources = output_profiles(dataset_dir)["features-base"]
+    scratch = tmp_path / "임시 배열"
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(scratch))
+    for month, holiday in (("2024-01", "신정"), ("2024-02", "설날")):
+        for path in sources[month]:
+            table = pq.read_table(path)
+            if month == "2024-02":
+                stations = [
+                    "3" if s == "2" else s for s in table["station_no"].to_pylist()
+                ]
+                table = table.set_column(0, "station_no", pa.array(stations))
+            if path.name == "features.parquet":
+                table = table.append_column(
+                    "holiday_name",
+                    pa.array([holiday if i % 3 else None for i in range(len(table))]),
+                )
+            pq.write_table(table, path)
+    progress = []
+    with prepare_model_c_data(
+        dataset_dir, "features-base", sources, ("2024-01",), ("2024-02",), threads=1
+    ) as data:
+        assert data.encoding == {"station_no": ["1", "2"], "holiday_name": ["신정"]}
+        models = fit_model_c(
+            data,
+            algorithm="random_forest",
+            settings={"n_estimators": 13, "min_samples_leaf": 2, "max_samples": 1.0},
+            threads=1,
+            report=progress.append,
+        )
+        assert list(models) == list(TARGETS)
+        for target, model in models.items():
+            assert len(model.estimators_) == 13
+            assert len(model.estimators_samples_[0]) == data.training_rows[target]
+            assert model.n_jobs == 1
+        assert progress[-1].fraction == 1.0
+        assert [p.fraction for p in progress] == sorted(p.fraction for p in progress)
+        scores = score_model_c(
+            data, models, algorithm="random_forest", threads=2, inventory_dir=inventory
+        )
+        assert all(model.n_jobs == 1 for model in models.values())
+        for target in TARGETS:
+            assert scores["overall"][target]["samples"] == data.validation_rows[target]
+            assert np.isfinite(scores["overall"][target]["mae"])
+        assert scores["overall"]["inventory_60"]["samples"] == 1
+        with pytest.raises(ValueError, match="학습에 사용할 정답"):
+            fit_model_c(
+                replace(data, training_rows=data.training_rows | {TARGETS[0]: 0}),
+                algorithm="random_forest",
+                report=progress.append,
+            )
+    assert list(scratch.iterdir()) == []
+
+
 def test_cli_settings_match_boosters_manifest_and_mlflow(tmp_path, monkeypatch):
     datasets, _ = make_training_fixture(tmp_path)
     models = tmp_path / "models"

@@ -9,20 +9,19 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import catboost as cb
 import duckdb
 import lightgbm as lgb
-import numpy as np
 import xgboost as xgb
 from mlflow.entities import Param, RunTag
+from sklearn.ensemble import RandomForestRegressor
 
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.regions import SEOUL
 from ai_backend.local_job import local_job
-from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.catboost_adapter import (
     CATBOOST_CATEGORY_ENCODING,
     CATBOOST_MISSING_TOKEN,
@@ -48,13 +47,16 @@ from ai_backend.training.model_c_data import (
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
     evaluate_months,
-    feature_batch,
     lightgbm_scoring,
     normalize_selection_metric,
 )
 from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
     prepare_model_c_data,
+)
+from ai_backend.training.random_forest_adapter import (
+    fit_random_forest_regressor,
+    random_forest_scoring,
 )
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
@@ -83,7 +85,9 @@ MODEL_LABELS = {
     "return_30_60": "30~60분 반납",
 }
 DEFAULT_MODELS_DIR = Path("data/models/model_c")
-type ModelCRegressor = lgb.Booster | xgb.Booster | cb.CatBoostRegressor
+type ModelCRegressor = (
+    lgb.Booster | xgb.Booster | cb.CatBoostRegressor | RandomForestRegressor
+)
 
 
 @dataclass(frozen=True)
@@ -109,34 +113,13 @@ def fit_lightgbm_regressor(
     engine_params: dict,
     on_iteration: Callable[[int], None],
 ) -> lgb.Booster:
-    count = data.training_rows[target]
-    columns = data.columns
-    # 원시 행 전체를 pandas에 적재하지 않고 디스크 배열로 옮긴 후 LightGBM에 전달합니다.
-    # 실패 시 traceback이 배열을 잡고 있어도 Windows에서 작업 폴더를 정리할 수 있어야 합니다.
-    folder = scratch_root()
-    check_space(folder, count * (len(columns) + 1) * np.dtype(np.float32).itemsize)
-    with (
-        TemporaryFile(dir=folder) as features_file,
-        TemporaryFile(dir=folder) as labels_file,
-    ):
-        matrix = np.memmap(
-            features_file, mode="w+", dtype=np.float32, shape=(count, len(columns))
-        )
-        labels = np.memmap(labels_file, mode="w+", dtype=np.float32, shape=(count,))
-        offset = 0
-        for batch in data.training_batches(target):
-            end = offset + batch.num_rows
-            matrix[offset:end] = feature_batch(batch, len(columns))
-            labels[offset:end] = batch.column(len(columns)).to_numpy(
-                zero_copy_only=False
-            )
-            offset = end
+    with data.training_matrix(target) as (matrix, labels):
         return lgb.train(
             engine_params,
             lgb.Dataset(
                 matrix,
                 label=labels,
-                feature_name=list(columns),
+                feature_name=list(data.columns),
                 categorical_feature=data.categorical,
             ),
             num_boost_round=rounds,
@@ -155,6 +138,10 @@ def fit_model_c(
     checkpoints: CatBoostCheckpoints | None = None,
 ) -> dict[str, ModelCRegressor]:
     """Fit one four-target bundle without reading Drive or publishing model files."""
+    if checkpoints is not None and algorithm != "catboost":
+        raise ValueError(
+            "CatBoost 체크포인트는 CatBoost 학습에서만 사용할 수 있습니다."
+        )
     engine_params = resolve_training_settings(
         algorithm, settings, rounds=rounds, threads=threads
     )
@@ -163,6 +150,7 @@ def fit_model_c(
         "lightgbm": fit_lightgbm_regressor,
         "xgboost": fit_xgboost_regressor,
         "catboost": fit_catboost_regressor,
+        "random_forest": fit_random_forest_regressor,
     }[algorithm]
     models = {}
     for index, target in enumerate(TARGETS):
@@ -234,6 +222,11 @@ def score_model_c(
     elif algorithm == "xgboost":
         scoring = xgboost_scoring(
             data.columns, data.xgboost_categories, models, threads
+        )
+    elif algorithm == "random_forest":
+        fields, joins = data.encoded_projection
+        scoring = random_forest_scoring(
+            fields, joins, len(data.columns), models, threads
         )
     elif algorithm == "lightgbm":
         fields, joins = data.encoded_projection
