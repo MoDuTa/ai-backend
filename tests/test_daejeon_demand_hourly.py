@@ -85,6 +85,7 @@ def test_monthly_manifest_and_stage_three_check(tmp_path):
         "timezone": "Asia/Seoul",
         "range": ["2024-02", "2024-02"],
         "reports": {"comparison.csv": checksum(comparison)},
+        "inputs": {"2024-02": "trip"},
         "outputs": {source.name: entry},
     }
     manifest = tmp_path / "manifest.json"
@@ -93,6 +94,7 @@ def test_monthly_manifest_and_stage_three_check(tmp_path):
     report = run(tmp_path, dest, "2024-02", "2024-02")
     result = report["outputs"][source.name]
     assert result["rows"] == 696
+    assert result["trip_checksums"] == {"2024-02": "trip"}
     assert result["all_estimated_hours"] == {"V3": 1, "V4": 1}
     assert result["sha256"] == checksum(dest / source.name)
     with pytest.raises(FileExistsError):

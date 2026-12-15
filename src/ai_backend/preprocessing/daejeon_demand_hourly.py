@@ -151,6 +151,16 @@ def run(status: Path, output: Path, from_month: str, to_month: str):
             result = build_month(
                 db, status / name, work / name, month, info["outputs"][name], expected
             )
+            # 판정에 쓴 과거 월도 함께 전달합니다. 기존 3단계 보고서는 inputs에서 복원합니다.
+            recorded = info["outputs"][name].get("trip_checksums")
+            original = info.get("inputs", {})
+            if recorded is None:
+                recorded = {m: h for m, h in original.items() if m <= str(month)}
+            if not recorded.get(str(month)) or any(
+                original.get(m) != h or m > str(month) for m, h in recorded.items()
+            ):
+                raise ValueError(f"{month} 판정표의 거래 판본을 확인하세요.")
+            result["trip_checksums"] = recorded
             report["outputs"][name] = result
             print(
                 f"[{i}/{len(months)}] {month} {result['rows']:,}행 · {expected}",

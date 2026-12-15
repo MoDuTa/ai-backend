@@ -164,6 +164,7 @@ def test_experiment_outputs_and_exclusions(tmp_path):
             }
         ).to_parquet(tp, index=False)
         tm["outputs"][str(m)] = {"sha256": checksum(tp), "rows": 4}
+        hm["outputs"][hp.name]["trip_checksums"] = {str(m): checksum(tp)}
     for root, meta in [(hourly, hm), (trips, tm)]:
         (root / "manifest.json").write_text(json.dumps(meta), encoding="utf8")
     run(hourly, trips, out, "2022-09", "2022-10")
@@ -203,6 +204,13 @@ def test_experiment_outputs_and_exclusions(tmp_path):
         run(hourly, trips, out, "2022-09", "2022-10")
     with pytest.raises(ValueError, match="학습 기간"):
         run(hourly, trips, out, "2025-07", "2025-07")
+    hm["outputs"][hp.name]["trip_checksums"]["2022-09"] = "outdated"
+    (hourly / "manifest.json").write_text(json.dumps(hm), encoding="utf8")
+    for review in (False, True):
+        with pytest.raises(ValueError, match="거래 판본"):
+            run(hourly, trips, tmp_path / "stale", "2022-10", "2022-10", review=review)
+    hm["outputs"][hp.name]["trip_checksums"]["2022-09"] = checksum(tp)
+    (hourly / "manifest.json").write_text(json.dumps(hm), encoding="utf8")
     hp.write_bytes(b"broken")
     with pytest.raises(ValueError, match="해시"):
         run(hourly, trips, tmp_path / "bad", "2022-10", "2022-10")

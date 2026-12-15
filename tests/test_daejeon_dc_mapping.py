@@ -61,6 +61,11 @@ def test_split_inputs_month_boundary_and_checksums(tmp_path):
             frame["return_count_" + version] = 0
             if version != "v0":
                 frame["estimated_zero_slots_" + version] = 0
+        if i == 0:
+            # 첫 달 두 번째 대여소는 공백 중 반납 한 건만 있어 모든 시간 합계가 미확인입니다.
+            mask = frame.station_no == ids[1]
+            frame.loc[mask, "recorded_slots"] = 0
+            frame.loc[mask, frame.columns.str.contains("_count_")] = np.nan
         frame.to_parquet(folder / name, index=False)
         hm = {
             "region": "daejeon",
@@ -73,16 +78,17 @@ def test_split_inputs_month_boundary_and_checksums(tmp_path):
                 }
             },
         }
-        (folder / "manifest.json").write_text(json.dumps(hm), encoding="utf8")
         pd.DataFrame(
             {
                 "station_no": ids,
                 "bucket_start_kst": m.start_time,
-                "rental_count": 1,
-                "return_count": 0,
+                "rental_count": [1, 0] if i == 0 else 1,
+                "return_count": [0, 1] if i == 0 else 0,
             }
         ).to_parquet(trips / name, index=False)
         tm["outputs"][str(m)] = {"rows": 2, "sha256": checksum(trips / name)}
+        hm["outputs"][name]["trip_checksums"] = {str(m): checksum(trips / name)}
+        (folder / "manifest.json").write_text(json.dumps(hm), encoding="utf8")
     (trips / "manifest.json").write_text(json.dumps(tm), encoding="utf8")
     out = tmp_path / "out"
     report = run(folders, trips, out, "2022-09", "2022-10")
@@ -100,6 +106,12 @@ def test_split_inputs_month_boundary_and_checksums(tmp_path):
         run(folders * 2, trips, tmp_path / "dup", "2022-09", "2022-10")
     with pytest.raises(ValueError, match="누락"):
         run(folders[:1], trips, tmp_path / "bad", "2022-09", "2022-10")
+    tm["outputs"]["2022-08"]["sha256"] = "corrected"
+    (trips / "manifest.json").write_text(json.dumps(tm), encoding="utf8")
+    with pytest.raises(ValueError, match="거래 판본"):
+        run(folders, trips, tmp_path / "stale", "2022-09", "2022-10")
+    tm["outputs"]["2022-08"]["sha256"] = checksum(trips / "2022-08.parquet")
+    (trips / "manifest.json").write_text(json.dumps(tm), encoding="utf8")
     (folders[1] / "2022-09.parquet").write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="해시"):
         run(folders, trips, tmp_path / "error", "2022-09", "2022-10")

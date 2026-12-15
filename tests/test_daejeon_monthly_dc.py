@@ -88,6 +88,7 @@ def drive(tmp_path: Path):
     ).to_parquet(recent, index=False)
     meta(
         recent.with_name("manifest.json"),
+        input_manifest_sha256="trip-version",
         outputs={
             MONTH: {
                 "month": MONTH,
@@ -130,6 +131,8 @@ def drive(tmp_path: Path):
         history_end="2025-03",
         cutoff_exclusive_kst="2025-04-01T00:00:00",
         trip_sha256="prev",
+        hourly_sha256={"2025-03": "hour"},
+        trip_checksums={"2025-03": "prev"},
         links=2,
         outputs={dc.name: checksum(dc)},
     )
@@ -227,7 +230,11 @@ def all_maps(drive):
                 "total_count": [6, 2],
                 "is_default": [True, True],
             }
-            config = {"history_months": 12, "inputs": {"2025-03": {}}}
+            config = {
+                "history_months": 12,
+                "inputs": {"2025-03": {}},
+                "rental_manifest_sha256": "trip-version",
+            }
         pd.DataFrame(
             {
                 "apply_month": MONTH,
@@ -299,6 +306,27 @@ def test_neighbor_combinations(all_maps, tmp_path, selected):
                 assert pd.isna(sample[column].item())
             else:
                 assert sample[column].item() == value
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"rental_manifest_sha256": "old"},
+        {"trip_checksums": {"2025-03": "old"}},
+        {"outputs": None},
+        {"inputs": None},
+    ],
+)
+def test_wrong_od_version_only_disables_od(all_maps, change):
+    path = source_path(all_maps, "station_neighbors_od", MONTH).with_name(
+        "manifest.json"
+    )
+    path.write_text(
+        json.dumps(json.loads(path.read_text("utf8")) | change), encoding="utf8"
+    )
+    inputs = find_month_inputs(all_maps, MONTH, region="daejeon")
+    assert "od" in inputs.custom_errors
+    assert {"dc", "sd"} <= inputs.files.keys()
 
 
 @pytest.mark.parametrize("key", ["sd", "od", "dc"])

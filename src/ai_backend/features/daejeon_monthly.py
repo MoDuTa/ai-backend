@@ -34,6 +34,13 @@ def manifest(path):
     return info
 
 
+def mapping(record, key):
+    value = record.get(key)
+    if isinstance(value, dict):
+        return value
+    raise ValueError(f"대전 manifest의 {key} 항목을 확인하세요.")
+
+
 def discover(root, start, requested=None):
     month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
@@ -42,12 +49,15 @@ def discover(root, start, requested=None):
     station_meta = stations.parent.parent / "manifest.json"
     targets = source_path(root, "targets", month)
     target_meta = targets.with_name("manifest.json")
-    if (
-        stations.is_file()
-        and station_meta.is_file()
-        and prior in manifest(station_meta).get("trip_checksums", {})
-    ):
+    try:
+        if not stations.is_file() or not station_meta.is_file():
+            raise ValueError("타슈 전월 기준판 또는 manifest가 없습니다.")
+        station_info = manifest(station_meta)
+        if not mapping(station_info, "trip_checksums").get(prior):
+            raise ValueError("타슈 전월 기준판의 거래 판본이 없습니다.")
         files["stations"] = (stations, station_meta)
+    except (OSError, ValueError) as exc:
+        errors["stations"] = errors["srtm_elevation"] = str(exc)
     if targets.is_file() and target_meta.is_file():
         try:
             if manifest(target_meta).get("gap_policy") != "within_split":
@@ -80,8 +90,19 @@ def discover(root, start, requested=None):
     recent = source_path(root, "recent", month)
     common = (recent, recent.with_name("manifest.json"))
     try:
-        usage = validate_recent(common, start)
-    except (OSError, ValueError) as exc:
+        if "stations" not in files or "rentals" not in files:
+            raise ValueError("최근 이용량의 기준판·정답 판본을 확인할 수 없습니다.")
+        target_info = manifest(target_meta)
+        with duckdb.connect() as db:
+            usage = check_usage(
+                db,
+                common,
+                start,
+                (start + timedelta(days=32)).replace(day=1),
+                station_info,
+                target_info,
+            )
+    except (OSError, ValueError, duckdb.Error) as exc:
         errors.update(dict.fromkeys(groups, str(exc)))
         return files, errors
     for key in groups:
@@ -89,8 +110,15 @@ def discover(root, start, requested=None):
         edges = source_path(root, source, month)
         paths = (*common, edges, edges.with_name("manifest.json"))
         try:
-            validate_map(key, paths, start, usage)
-        except (OSError, ValueError) as exc:
+            with duckdb.connect() as db:
+                db.execute(
+                    """CREATE TEMP TABLE stations AS SELECT station_no FROM read_parquet(?)
+                           WHERE snapshot_month=? AND month_end_exclusive_kst=?::TIMESTAMP
+                           AND NOT excluded_from_trips""",
+                    [str(stations), prior, start],
+                )
+                stage_map(db, paths, key, start, usage, station_info)
+        except (OSError, ValueError, duckdb.Error) as exc:
             errors[key] = str(exc)
         else:
             files[key] = paths
@@ -163,21 +191,23 @@ def validate_recent(paths, start):
         raise ValueError("해당 월의 최근 이용량 또는 검증 파일이 없습니다.")
     month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
-    usage = manifest(usage_meta).get("outputs", {}).get(month, {})
+    report = manifest(usage_meta)
+    usage = mapping(mapping(report, "outputs"), month)
+    sources = mapping(usage, "sources")
     if (
         usage.get("month") != month
         or usage.get("region") != DAEJEON
         or usage.get("basis") != "recorded"
         or usage.get("gap_policy") != "recorded_only"
-        or not usage.get("sources", {}).get(prior + ".parquet")
-        or not usage["sources"].get(recent.name)
+        or not sources.get(prior + ".parquet")
+        or not sources.get(recent.name)
         or usage.get("sha256") != checksum(recent)
     ):
         raise ValueError("타슈 최근 실적의 기준 월·입력 버전·체크섬을 확인하세요.")
-    return usage
+    return {**usage, "input_manifest_sha256": report.get("input_manifest_sha256")}
 
 
-def validate_map(key, paths, start, usage):
+def validate_map(key, paths, start, usage, stations):
     _, _, edges, edge_meta = paths
     if not edges.is_file() or not edge_meta.is_file():
         raise ValueError(f"해당 월의 {key.upper()} 매핑 또는 검증 파일이 없습니다.")
@@ -185,7 +215,7 @@ def validate_map(key, paths, start, usage):
     month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
     if key in ("sd", "od"):
-        row = info.get("outputs", {}).get(edges.name, {})
+        row = mapping(mapping(info, "outputs"), edges.name)
         valid = (
             info.get("method") == key
             and info.get("default_limit") == 10
@@ -196,11 +226,24 @@ def validate_map(key, paths, start, usage):
             valid = (
                 valid
                 and info.get("default_radius_m") == 1000
+                and info.get("stations_sha256")
+                == mapping(mapping(stations, "outputs"), "monthly/monthly.parquet").get(
+                    "sha256"
+                )
                 and row.get("snapshot_month") == prior
             )
         else:
             # 초기에 12개월이 없으면 확보한 첫 달부터 직전 월까지만 사용한다.
-            history = sorted(m for m in info.get("inputs", {}) if m < month)[-12:]
+            history = sorted(m for m in mapping(info, "inputs") if m < month)[-12:]
+            # 이전 OD에는 월별 판본이 없어 동일한 원천 manifest로만 호환성을 확인합니다.
+            origin = info.get("rental_manifest_sha256")
+            if "trip_checksums" not in info:
+                if not origin or origin != usage.get("input_manifest_sha256"):
+                    raise ValueError("타슈 OD의 원천 거래 판본을 확인할 수 없습니다.")
+            else:
+                check_history(info, stations, history)
+            if origin and origin != usage.get("input_manifest_sha256"):
+                raise ValueError("타슈 OD와 최근 이용량의 원천 거래 판본이 다릅니다.")
             valid = (
                 valid
                 and info.get("history_months") == 12
@@ -226,17 +269,28 @@ def validate_map(key, paths, start, usage):
         "history_end": prior,
         "cutoff_exclusive_kst": f"{start}T00:00:00",
     }
-    if any(info.get(k) != v for k, v in expected.items()) or info.get(
-        "outputs", {}
+    if any(info.get(k) != v for k, v in expected.items()) or mapping(
+        info, "outputs"
     ).get(edges.name) != checksum(edges):
         raise ValueError("타슈 DC 19번 매핑의 기준·마감·체크섬을 확인하세요.")
     if usage["sources"][prior + ".parquet"] != info.get("trip_sha256"):
         raise ValueError("타슈 DC 매핑과 최근 실적의 거래 판본이 다릅니다.")
+    check_history(info, stations, mapping(info, "hourly_sha256"))
     return info
 
 
-def stage_dc(db, inputs, info):
-    edges = inputs.files["dc"][2]
+def check_history(info, stations, history):
+    sources = mapping(info, "trip_checksums")
+    current = mapping(stations, "trip_checksums")
+    if (
+        not history
+        or not set(history) <= sources.keys()
+        or any(not sources[m] or current.get(m) != sources[m] for m in history)
+    ):
+        raise ValueError("타슈 이웃 매핑과 기준판의 거래 판본이 다릅니다.")
+
+
+def stage_dc(db, edges, info):
     db.execute("CREATE TEMP TABLE map_dc AS FROM read_parquet(?)", [str(edges)])
     # 서울의 720시간 조건과 분리한다. 제외 전 후보나 다른 실험 행은 허용하지 않는다.
     invalid = db.execute(
@@ -265,10 +319,9 @@ def stage_dc(db, inputs, info):
         )
 
 
-def stage_sd_od(db, inputs, key, info):
-    edges = inputs.files[key][2]
+def stage_sd_od(db, edges, start, key, info):
     row = info["outputs"][edges.name]
-    params = [inputs.start.strftime("%Y-%m")]
+    params = [start.strftime("%Y-%m")]
     # 원본에는 20위까지 있다. 후보 전체에서 순위와 기본 선정 여부를 검사한다.
     if key == "sd":
         order = "distance_m"
@@ -311,37 +364,42 @@ def stage_sd_od(db, inputs, key, info):
     if key == "sd":
         db.execute(
             "CREATE TEMP TABLE map_sd AS SELECT *, ?::DATE AS available_from FROM candidates WHERE is_default",
-            [inputs.start],
+            [start],
         )
     else:
         db.execute("CREATE TEMP TABLE map_od AS FROM candidates WHERE is_default")
 
 
-def stage_neighbors(db, inputs, selected, stations, target_info):
-    prior = (inputs.start - timedelta(days=1)).strftime("%Y-%m")
-    common = inputs.files[selected[0]][:2]
+def check_usage(db, common, start, end, stations, target_info):
+    prior = (start - timedelta(days=1)).strftime("%Y-%m")
     recent = common[0]
-    usage = validate_recent(common, inputs.start)
-    if usage["sources"][prior + ".parquet"] != stations["trip_checksums"][
+    usage = validate_recent(common, start)
+    if usage["sources"][prior + ".parquet"] != mapping(stations, "trip_checksums").get(
         prior
-    ] or usage["sources"][recent.name] != target_info.get("sources", {}).get(
+    ) or usage["sources"][recent.name] != mapping(target_info, "sources").get(
         recent.name
     ):
         raise ValueError("기준판·직전 실적·정답의 거래 판본이 다릅니다.")
-    check_keys(db, recent, inputs.start, inputs.end)
-    db.execute("CREATE TEMP TABLE recent_counts AS FROM read_parquet(?)", [str(recent)])
+    check_keys(db, recent, start, end)
+    return usage
+
+
+def stage_map(db, paths, key, start, usage, stations):
+    info = validate_map(key, paths, start, usage, stations)
+    if key == "dc":
+        stage_dc(db, paths[2], info)
+    else:
+        stage_sd_od(db, paths[2], start, key, info)
+
+
+def stage_neighbors(db, inputs, selected, stations, target_info):
+    common = inputs.files[selected[0]][:2]
+    usage = check_usage(db, common, inputs.start, inputs.end, stations, target_info)
+    db.execute(
+        "CREATE TEMP TABLE recent_counts AS FROM read_parquet(?)", [str(common[0])]
+    )
     for key in selected:
-        info = validate_map(key, inputs.files[key], inputs.start, usage)
-        if key == "dc":
-            stage_dc(db, inputs, info)
-        else:
-            if (
-                key == "sd"
-                and info.get("stations_sha256")
-                != stations["outputs"]["monthly/monthly.parquet"]["sha256"]
-            ):
-                raise ValueError("SD 매핑과 타슈 좌표 기준판이 다릅니다.")
-            stage_sd_od(db, inputs, key, info)
+        stage_map(db, inputs.files[key], key, inputs.start, usage, stations)
     db.execute(
         """CREATE TEMP TABLE active_days AS
         SELECT s.station_no, s.snapshot_month, d::DATE AS day FROM stations s

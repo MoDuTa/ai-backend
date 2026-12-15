@@ -174,6 +174,7 @@ def run(folder: Path, trips: Path, output: Path, from_month: str, to_month: str)
         "default_limit": DEFAULT_LIMIT,
         "source_url": info["source_url"],
         "rental_manifest_sha256": digest,
+        "trip_checksums": {m: info["outputs"][m]["sha256"] for m in needed},
         "archive_sha256": {p.name: h for p, h in archives.items()},
         "script_sha256": checksum(Path(__file__)),
         "reader_sha256": checksum(Path(tashu_10min.__file__)),

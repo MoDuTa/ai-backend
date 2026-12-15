@@ -66,6 +66,27 @@ def population(trips, manifest, prior):
     ), len(valid_days)
 
 
+def validate_history(hourly, trips, months):
+    """판정표의 과거 참조 월까지 포함해 시간 집계와 현재 거래 판본을 대조합니다."""
+    versions = {}
+    for month in months:
+        entry = hourly["outputs"].get(f"{month}.parquet", {})
+        sources = entry.get("trip_checksums")
+        if not isinstance(sources, dict) or not sources.get(str(month)):
+            raise ValueError(f"{month} 원천 판본 누락. 시간별 집계를 다시 생성하세요.")
+        for key, digest in sources.items():
+            if (
+                not digest
+                or key > str(month)
+                or trips["outputs"].get(key, {}).get("sha256") != digest
+            ):
+                raise ValueError(
+                    f"{key} 거래 판본 불일치. {month} 판정표·시간별 집계를 다시 생성하세요."
+                )
+            versions[key] = digest
+    return versions
+
+
 def hourly_inputs(root, manifest, months, ids):
     """4단계 출력의 대여소 순서가 월마다 달라서 ID로 행을 맞춘다. 이력 없는 시간은 -1로 보존한다."""
     width = sum(m.days_in_month * 24 for m in months)
@@ -97,9 +118,8 @@ def hourly_inputs(root, manifest, months, ids):
         ):
             raise ValueError(f"{m} 대여소·정각 키 오류")
         if m == months[-1]:
-            active = set(keys[(matrix("recorded_slots") > 0).any(axis=1)]) - set(
-                INTERNAL
-            )
+            # 공백 중 반납만 기록된 대여소도 원본 모집단에 속합니다. 집계 값은 미확인으로 둡니다.
+            active = set(keys) - set(INTERNAL)
             if active != set(ids):
                 raise ValueError("전월 10분 실적과 시간별 집계의 대여소 불일치")
         indices = keys.get_indexer(ids)
@@ -421,6 +441,12 @@ def run(hourly, trips, output, start, end, *, review=False):
         or tm["region"] != "daejeon"
     ):
         raise ValueError("지역 또는 시간대 불일치")
+    required = pd.period_range(
+        history(pd.Period(start, freq="M"))[0], pd.Period(end, freq="M") - 1
+    )
+    versions = validate_history(hm, tm, required)
+    if any(checksum(trips / f"{m}.parquet") != h for m, h in versions.items()):
+        raise ValueError("10분 실적 해시 불일치")
     output.mkdir(parents=True, exist_ok=False)
     previous, reports, tiers = {}, [], []
     cache = {}
@@ -452,6 +478,7 @@ def run(hourly, trips, output, start, end, *, review=False):
             "top_k": TOP_K,
             "trip_month": str(month - 1),
             "trip_sha256": tm["outputs"][str(month - 1)]["sha256"],
+            "trip_checksums": validate_history(hm, tm, months),
             "valid_days": days,
             "excluded_ids": sorted(INTERNAL),
             "hourly_sha256": {

@@ -41,7 +41,11 @@ def sources(hourly, trips, months):
     for m in months:
         if m not in roots or str(m) not in tm["outputs"]:
             raise ValueError(f"{m} 시간별 집계 또는 실적 누락")
-    return roots, {"outputs": entries}, tm
+    hm = {"outputs": entries}
+    versions = dc.validate_history(hm, tm, months)
+    if any(checksum(trips / f"{m}.parquet") != h for m, h in versions.items()):
+        raise ValueError("10분 실적 해시 불일치")
+    return roots, hm, tm
 
 
 def mapping(month, ids, inputs):
@@ -180,6 +184,7 @@ def run(hourly, trips, output, start, end):
                 "links": len(pairs),
                 "trip_month": str(m - 1),
                 "trip_sha256": tm["outputs"][str(m - 1)]["sha256"],
+                "trip_checksums": dc.validate_history(hm, tm, history),
                 "hourly_sha256": {
                     str(h): hm["outputs"][f"{h}.parquet"]["sha256"] for h in history
                 },

@@ -283,6 +283,9 @@ def run(trips: Path, output: Path, from_month: str, to_month: str):
             dest = work / f"{m}.parquet"
             table, result = build_month(db, paths, m, first, gaps, dest)
             records.append(table)
+            result["trip_checksums"] = {
+                Path(p).stem: report["inputs"][Path(p).stem] for p in paths
+            }
             report["outputs"][dest.name] = result
             print(f"[{i}/{len(months)}] {m} {result['rows']:,}칸", flush=True)
         if checksum(source) != digest or any(
