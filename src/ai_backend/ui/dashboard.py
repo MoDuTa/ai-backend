@@ -29,7 +29,6 @@ from ai_backend.training.run_history import (
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
     MODEL_LABELS,
-    Progress,
     Selection,
     train_model_c,
 )
@@ -449,8 +448,9 @@ def dashboard(
         run_title.set_visibility(not tuning)
         run_description.set_visibility(not tuning)
         tuning_view.show(tuning)
-        training = training_job.running
-        manual_results.set_visibility(not tuning or training)
+        training_status = training_job.status
+        training = training_status is not None and training_status.running
+        manual_results.set_visibility(not tuning or training_status is not None)
         try:
             if tuning:
                 trials = settings.trial_count
@@ -571,18 +571,18 @@ def dashboard(
             if effective == trial["training_settings"] and matches_study_selection(
                 study
             ):
-                show_progress(Progress("data", "Study 학습셋 버전 확인 중"))
+                study_preflight.set_visibility(True)
                 try:
                     path = await locate_study_inputs(study, selected_dataset_root)
                 except ValueError as exc:
-                    show_progress(Progress("error", str(exc)))
+                    ui.notify(str(exc), type="warning")
                     return
+                finally:
+                    study_preflight.set_visibility(False)
                 if source_root != drive_at_start or region_field.value != SEOUL:
-                    show_progress(
-                        Progress(
-                            "error",
-                            "데이터 위치가 변경되었습니다. 학습을 다시 시작하세요.",
-                        )
+                    ui.notify(
+                        "데이터 위치가 변경되었습니다. 학습을 다시 시작하세요.",
+                        type="warning",
                     )
                     return
                 if path != str(selected_dataset_root):
@@ -709,6 +709,12 @@ def dashboard(
                     "학습 시작", icon="play_arrow", on_click=lambda: execute_training()
                 )
                 run_button.props("unelevated no-caps").disable()
+                study_preflight = (
+                    ui.label("Study 학습셋 버전 확인 중")
+                    .classes("subtle")
+                    .props('role="status"')
+                )
+                study_preflight.set_visibility(False)
 
             with controls:
                 with ui.row().classes("w-full items-center justify-between"):
@@ -829,7 +835,7 @@ def dashboard(
             return
         previous = observed_training
         observed_training = status
-        if previous is None or previous.running != status.running:
+        if previous is None or not status.running or not previous.running:
             update_summary()
         show_progress(status.progress, status.active_stage, status.label)
         if not status.running:

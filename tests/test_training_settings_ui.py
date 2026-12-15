@@ -4,6 +4,7 @@ import asyncio
 import json
 from functools import partial
 from pathlib import Path
+from threading import Event
 
 import pytest
 from nicegui import ui
@@ -14,8 +15,11 @@ from test_model_c_training import make_training_fixture
 from ai_backend.training.model_c_data import TARGETS
 from ai_backend.training.model_catalog import read_model_run
 from ai_backend.training.run_history import read_run_export, tracking_client
+from ai_backend.training.train_model_c import Progress
 from ai_backend.training.training_settings import resolve_training_settings
+from ai_backend.ui import dashboard as dashboard_ui
 from ai_backend.ui.dashboard import dashboard
+from ai_backend.ui.training_job import TrainingJob
 
 
 @pytest.fixture
@@ -50,6 +54,174 @@ def set_field(user: User, name: str, value: str | float) -> None:
     else:
         with user:
             field.set_value(value)
+
+
+@pytest.fixture
+def training_polls(monkeypatch: pytest.MonkeyPatch):
+    polls = []
+    timer = ui.timer
+
+    def schedule(interval, callback, *args, **kwargs):
+        if interval == 0.25:
+            polls.append(callback)
+            return None
+        return timer(interval, callback, *args, **kwargs)
+
+    monkeypatch.setattr(ui, "timer", schedule)
+    return polls
+
+
+def test_training_results_and_button_follow_jobs_across_polls(
+    dashboard_page, training_polls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = TrainingJob()
+    tasks = []
+    start_job = job.start
+
+    def track_start(label, train):
+        task = start_job(label, train)
+        assert task is not None
+        tasks.append(task)
+        return task
+
+    monkeypatch.setattr(job, "start", track_start)
+    release = Event()
+    outcomes = iter(
+        [Progress("done", "첫 작업 완료"), Progress("error", "둘째 작업 실패")]
+    )
+
+    def train(*args, progress, **kwargs):
+        assert release.wait(timeout=5)
+        progress(next(outcomes))
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", train)
+
+    async def interact() -> None:
+        async with user_simulation(partial(dashboard_page, training_job=job)) as user:
+            await select_months(user)
+            [poll] = training_polls
+            start = user.find(kind=ui.button, content="학습 시작")
+            [button] = start.elements
+            start.click()
+            await asyncio.sleep(0)
+            assert job.running
+            user.find(marker="mode-optuna").click()
+            with user:
+                await poll()
+            release.set()
+            await tasks[0]
+            with user:
+                await poll()
+            await user.should_see("첫 작업 완료")
+
+            user.find(marker="mode-default").click()
+            assert button.enabled
+            start.click()
+            await asyncio.sleep(0)
+            assert not button.enabled
+            await tasks[1]
+            # The poll saw the first job finish and missed the second job's running state.
+            with user:
+                await poll()
+            await user.should_see("둘째 작업 실패")
+            assert button.enabled
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("location_changed", [False, True])
+def test_study_preflight_preserves_another_tabs_training_progress(
+    dashboard_page,
+    training_polls,
+    monkeypatch: pytest.MonkeyPatch,
+    location_changed: bool,
+) -> None:
+    job = TrainingJob()
+    apply_trial = []
+    workspace = dashboard_ui.TuningWorkspace
+
+    def capture_trial_action(storage, apply, **kwargs):
+        apply_trial.append(apply)
+        return workspace(storage, apply, **kwargs)
+
+    monkeypatch.setattr(dashboard_ui, "TuningWorkspace", capture_trial_action)
+    preflight_result = asyncio.Event()
+    io_bound = dashboard_ui.run.io_bound
+
+    async def wait_for_study_result(function, *args, **kwargs):
+        if function is dashboard_ui.study_dataset_location:
+            await preflight_result.wait()
+            return next(iter(args[1])) if location_changed else None
+        return await io_bound(function, *args, **kwargs)
+
+    monkeypatch.setattr(dashboard_ui.run, "io_bound", wait_for_study_result)
+    release_training = Event()
+
+    def train(*args, progress, **kwargs):
+        progress(Progress("fit", "다른 탭에서 모델 학습 중"))
+        assert release_training.wait(timeout=10)
+        progress(Progress("done", "학습 완료"))
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", train)
+
+    async def interact() -> None:
+        async with user_simulation(partial(dashboard_page, training_job=job)) as user:
+            other = User(user.http_client)
+            await select_months(user)
+            await select_months(other)
+            study = {
+                "algorithm": "lightgbm",
+                "study_id": "preflight",
+                "region": "seoul",
+                "profile": "features-base",
+                "training_months": ["2024-01"],
+                "validation_months": ["2024-02"],
+                "selection_metric": "mae",
+            }
+            with user:
+                apply_trial[0](
+                    study,
+                    {
+                        "number": 0,
+                        "training_settings": resolve_training_settings("lightgbm"),
+                    },
+                )
+            user.find(kind=ui.button, content="학습 시작").click()
+            await user.should_see("Study 학습셋 버전 확인 중")
+            other.find(kind=ui.button, content="학습 시작").click()
+            try:
+                [poll, other_poll] = training_polls
+                for _ in range(100):
+                    if job.status and job.status.active_stage == "fit":
+                        break
+                    await asyncio.sleep(0.01)
+                with user:
+                    await poll()
+                with other:
+                    await other_poll()
+                await user.should_see("다른 탭에서 모델 학습 중")
+                await other.should_see("다른 탭에서 모델 학습 중")
+                if location_changed:
+                    [region] = user.find(kind=ui.select, content="지역").elements
+                    with user:
+                        region.set_value("daejeon")
+                preflight_result.set()
+                error = (
+                    "데이터 위치가 변경되었습니다."
+                    if location_changed
+                    else "학습셋을 찾지 못했습니다"
+                )
+                await user.should_see(error)
+                with user:
+                    await poll()
+                assert user.notify.contains(error)
+                await user.should_see("다른 탭에서 모델 학습 중")
+                await other.should_see("다른 탭에서 모델 학습 중")
+            finally:
+                preflight_result.set()
+                release_training.set()
+
+    asyncio.run(interact())
 
 
 def test_switching_algorithms_and_modes_preserves_months_and_validates_settings(
