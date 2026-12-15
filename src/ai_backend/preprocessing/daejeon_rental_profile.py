@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -22,6 +22,19 @@ from ai_backend.scratch import scratch_root
 DAY = 144
 WEEK = 7 * DAY
 WINDOWS = {"0_30": 0, "30_60": 3, "60_90": 6}
+
+
+def known_gaps(gaps, start, end):
+    """월초까지 이미 12시간을 채운 공백만 과거 표본에서 제외한다."""
+    cutoff = datetime.combine(end, datetime.min.time())
+    lower = datetime.combine(start, datetime.min.time())
+    result = []
+    for lo, hi in gaps:
+        begin = datetime.fromisoformat(lo)
+        stop = min(datetime.fromisoformat(hi), cutoff)
+        if stop > lower and stop - begin >= timedelta(hours=12):
+            result.append([str(max(begin, lower)), str(stop)])
+    return result
 
 
 def history(db, paths, start, end, gaps):
@@ -166,7 +179,7 @@ def run(folder: Path, output: Path, overwrite=False):
         "script_sha256": checksum(Path(__file__)),
         "input_manifest_sha256": digest,
         "no_history_month": first.strftime("%Y-%m"),
-        "excluded_gaps_kst": gaps,
+        "gap_policy": "known_at_month_start",
         "outputs": {},
     }
     with (
@@ -200,11 +213,7 @@ def run(folder: Path, output: Path, overwrite=False):
                     paths[m].name: meta["outputs"][m]["sha256"] for m in months
                 },
                 "region": "daejeon",
-                "excluded_gaps_kst": [
-                    [max(lo, str(start) + " 00:00:00"), min(hi, str(end) + " 00:00:00")]
-                    for lo, hi in gaps
-                    if lo < str(end) + " 00:00:00" and hi > str(start) + " 00:00:00"
-                ],
+                "excluded_gaps_kst": known_gaps(gaps, start, end),
             }
             data = history(
                 db, [paths[m] for m in months], start, end, info["excluded_gaps_kst"]

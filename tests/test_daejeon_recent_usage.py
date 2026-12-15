@@ -65,8 +65,8 @@ def test_prior_only_cross_year_missing_and_outage(tmp_path):
     assert rows["ST0007", 0]["rental_last_30m"] is None
     assert rows["ST0007", 10]["rental_last_30m"] == 15
     assert rows["ST0007", 10]["rental_last_60m"] is None
-    assert ("ST0003", 20) not in rows
-    assert rows["ST0003", 40]["return_last_30m"] is None
+    assert rows["ST0003", 20]["return_last_10m"] == 1
+    assert rows["ST0003", 40]["return_last_30m"] == 3
     assert rows["ST0003", 50]["return_last_30m"] == 3
     assert rows["ST0003", 60]["rental_last_10m"] == 11
     with pytest.raises(FileExistsError):

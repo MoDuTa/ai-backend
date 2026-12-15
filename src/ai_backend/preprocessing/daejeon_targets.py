@@ -122,6 +122,9 @@ def training_coverage(db, current, previous, targets, month_start):
 def build_month(db, month, current, following, previous, folder, input_meta):
     start = date.fromisoformat(month + "-01")
     end = (start + timedelta(days=32)).replace(day=1)
+    # 다음 분할의 첫 거래를 봐야 12시간을 채우는 공백은 소급 적용하지 않는다.
+    cutoff = {"train": date(2025, 7, 1), "validation": date(2026, 1, 1),
+              "test": date(2026, 7, 1), "reserve": date.max}[split(month)]
     # 같은 분할일 때만 다음 달 첫 50분을 사용한다. 반개구간 끝이
     # 경계와 정확히 같으면 세 칸 모두 현재 분할에 있어 정답이 유효하다.
     paths = [current] + (
@@ -133,9 +136,10 @@ def build_month(db, month, current, following, previous, folder, input_meta):
         SELECT station_no,bucket_start_kst,rental_count,return_count
         FROM read_parquet(?) WHERE bucket_start_kst>=?::DATE
           AND bucket_start_kst < ?::DATE + INTERVAL '50 minutes'
-          AND NOT EXISTS (SELECT 1 FROM gaps WHERE bucket_start_kst>=lo AND bucket_start_kst<hi)
+          AND NOT EXISTS (SELECT 1 FROM gaps WHERE bucket_start_kst>=lo AND bucket_start_kst<hi
+                          AND lo + INTERVAL '12 hours' <= ?::DATE)
     """,
-        [[str(p) for p in paths], start, end],
+        [[str(p) for p in paths], start, end, cutoff],
     )
     folder.mkdir()
     target = folder / "targets.parquet"
@@ -143,6 +147,7 @@ def build_month(db, month, current, following, previous, folder, input_meta):
     details = {
         "month": month,
         "split": split(month),
+        "gap_policy": "within_split",
         "region": "daejeon",
         "target_basis": RECORDED_TARGET_BASIS,
         "sources": {p.name: input_meta[p.stem]["sha256"] for p in paths},

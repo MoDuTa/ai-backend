@@ -70,6 +70,7 @@ def drive(tmp_path: Path):
         targets.with_name("manifest.json"),
         month=MONTH,
         target_basis=RECORDED_TARGET_BASIS,
+        gap_policy="within_split",
         sha256=checksum(targets),
         sources={"2025-04.parquet": "current"},
     )
@@ -92,6 +93,7 @@ def drive(tmp_path: Path):
                 "month": MONTH,
                 "region": "daejeon",
                 "basis": "recorded",
+                "gap_policy": "recorded_only",
                 "sources": {"2025-03.parquet": "prev", "2025-04.parquet": "current"},
                 "sha256": checksum(recent),
             }

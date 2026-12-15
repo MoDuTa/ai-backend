@@ -5,7 +5,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from ai_backend.preprocessing.daejeon_rental_profile import history, profile
+from ai_backend.preprocessing.daejeon_rental_profile import history, known_gaps, profile
+
+
+def test_gap_at_profile_cutoff():
+    start, end = date(2024, 12, 1), date(2025, 1, 1)
+    for hour in ("01:00", "12:00"):
+        assert not known_gaps([["2024-12-31 18:00", "2025-01-01 " + hour]], start, end)
+    assert known_gaps([["2024-12-31 12:00", "2025-01-01 01:00"]], start, end) == [
+        ["2024-12-31 12:00:00", "2025-01-01 00:00:00"]]
 
 
 def trips(rows):

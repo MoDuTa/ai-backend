@@ -49,7 +49,12 @@ def discover(root, start, requested=None):
     ):
         files["stations"] = (stations, station_meta)
     if targets.is_file() and target_meta.is_file():
-        files["rentals"] = (targets, target_meta)
+        try:
+            if manifest(target_meta).get("gap_policy") != "within_split":
+                raise ValueError("타슈 정답을 분할별 공백 기준으로 다시 생성하세요.")
+            files["rentals"] = (targets, target_meta)
+        except (OSError, ValueError) as exc:
+            errors["rentals"] = str(exc)
     # 고도는 이웃의 최근 이용량 파일이 없는 월에도 독립적으로 사용할 수 있다.
     if "stations" in files and (requested is None or "srtm_elevation" in requested):
         table, tile = (
@@ -163,6 +168,7 @@ def validate_recent(paths, start):
         usage.get("month") != month
         or usage.get("region") != DAEJEON
         or usage.get("basis") != "recorded"
+        or usage.get("gap_policy") != "recorded_only"
         or not usage.get("sources", {}).get(prior + ".parquet")
         or not usage["sources"].get(recent.name)
         or usage.get("sha256") != checksum(recent)
@@ -354,6 +360,7 @@ def write_features(db, inputs, selected, path):
     if (
         target_info.get("month") != start.strftime("%Y-%m")
         or target_info.get("target_basis") != RECORDED_TARGET_BASIS
+        or target_info.get("gap_policy") != "within_split"
         or checksum(targets) != target_info.get("sha256")
         or checksum(station_path)
         != stations.get("outputs", {}).get("monthly/monthly.parquet", {}).get("sha256")

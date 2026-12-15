@@ -57,6 +57,23 @@ def test_month_end_and_independent_halves(tmp_path, month, next_month, carry):
         )
 
 
+@pytest.mark.parametrize("begin,expected", [("18:10", [(0, 3)]), ("12:00", [])])
+def test_gap_must_be_known_before_validation(tmp_path, begin, expected):
+    with duckdb.connect() as db:
+        db.execute("CREATE TABLE gaps AS SELECT ?::TIMESTAMP lo, TIMESTAMP '2025-07-01 06:10' hi",
+                   ["2025-06-30 " + begin])
+        p = tmp_path / "2025-06.parquet"
+        db.sql("""SELECT 'ST0002' station_no, t bucket_start_kst, 0 rental_count, 1 return_count
+            FROM range(TIMESTAMP '2025-06-30 22:00', TIMESTAMP '2025-06-30 22:30',
+                       INTERVAL '10 minutes') s(t)""").write_parquet(str(p))
+        dest = tmp_path / "out"
+        build_month(db, "2025-06", p, tmp_path / "2025-07.parquet", None, dest,
+                    {"2025-06": {"sha256": "sample"}})
+        assert db.execute("""SELECT target_rental_0_30, target_return_0_30
+            FROM read_parquet(?) WHERE prediction_at_kst='2025-06-30 22:00'""",
+            [str(dest / "targets.parquet")]).fetchall() == expected
+
+
 def test_citywide_gap_and_missing_bucket_are_unknown(tmp_path):
     with duckdb.connect() as db:
         db.execute(

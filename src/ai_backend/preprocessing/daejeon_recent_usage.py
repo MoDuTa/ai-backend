@@ -15,16 +15,13 @@ from ai_backend.preprocessing.rental_10min import publish
 from ai_backend.preprocessing.tashu_10min import INTERNAL
 from ai_backend.scratch import scratch_root
 
-# 전월 마지막 한 시간까지 읽는다. 전체 대여 공백 중 남은 반납도
-# 평소 이용량과 같은 기준으로 제외한다. 빈 구간을 0으로 간주하지 않는다.
+# 뒤늦게 확인된 도시 공백으로 과거의 반납 기록을 지우지 않는다.
+# 거래가 없던 칸은 생성하지 않아 최근 구간 합계가 NULL로 남는다.
 SOURCE_SQL = """
 WITH observations AS (
     SELECT station_no, bucket_start_kst, rental_count, return_count
     FROM read_parquet(?)
     WHERE bucket_start_kst >= ? AND bucket_start_kst < ?
-      AND NOT EXISTS (
-          SELECT 1 FROM gaps WHERE bucket_start_kst >= lo AND bucket_start_kst < hi
-      )
 )
 """
 
@@ -112,7 +109,6 @@ def run(trips: Path, output: Path, overwrite=False):
         raise ValueError("10분 원본 월 누락 또는 범위 불일치")
     files = [trips / f"{month}.parquet" for month in months]
     versions = file_versions(tuple(files))
-    gaps = meta["citywide_no_rentals_12h_kst_half_open"]
     report = {
         "region": "daejeon",
         "basis": "recorded",
@@ -120,7 +116,7 @@ def run(trips: Path, output: Path, overwrite=False):
         "keys": ["station_no", "prediction_at_kst"],
         "unit": "건",
         "window": "KST [prediction_at_kst - duration, prediction_at_kst)",
-        "excluded_gaps_kst": gaps,
+        "excluded_gaps_kst": [],
         "excluded_ids": sorted(INTERNAL),
         "input_manifest_sha256": digest,
         "script_sha256": checksum(Path(__file__)),
@@ -138,9 +134,6 @@ def run(trips: Path, output: Path, overwrite=False):
             }
         ) as db,
     ):
-        db.execute("CREATE TEMP TABLE gaps(lo TIMESTAMP, hi TIMESTAMP)")
-        if gaps:
-            db.executemany("INSERT INTO gaps VALUES (?,?)", gaps)
         work = Path(tmp)
         for i, (month, (start, end)) in enumerate(months.items()):
             validate_month(db, files[i], month, meta["outputs"][month])
@@ -150,6 +143,7 @@ def run(trips: Path, output: Path, overwrite=False):
                 "region": "daejeon",
                 "basis": "recorded",
                 "previous_month_available": i > 0,
+                "gap_policy": "recorded_only",
                 "sources": {p.name: meta["outputs"][p.stem]["sha256"] for p in paths},
             }
             stats = build_month(db, paths, start, end, work / files[i].name, info)
