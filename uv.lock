@@ -48,6 +48,14 @@ dev = [
     { name = "pytest" },
     { name = "ruff" },
 ]
+web = [
+    { name = "google-auth" },
+    { name = "nicegui" },
+    { name = "oauthlib" },
+    { name = "pydantic" },
+    { name = "requests" },
+    { name = "requests-oauthlib" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -80,6 +88,14 @@ dev = [
     { name = "jupyterlab", specifier = ">=4.6.6" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.6" },
+]
+web = [
+    { name = "google-auth", specifier = ">=2.63.1" },
+    { name = "nicegui", specifier = ">=4.1.0" },
+    { name = "oauthlib", specifier = ">=4.0.1" },
+    { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "requests", specifier = ">=2.34.2" },
+    { name = "requests-oauthlib", specifier = ">=2.0.0" },
 ]
 
 [[package]]

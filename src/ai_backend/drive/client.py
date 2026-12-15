@@ -111,9 +111,14 @@ class Drive:
         # Drive의 폴더는 이름이 중복될 수 있다. 모든 페이지를 읽은 뒤 판정한다.
         if not isinstance(parent, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", parent):
             raise DriveError("Drive 폴더 ID가 올바르지 않습니다.")
+        yield from self._list_items(
+            f"'{parent}' in parents", "id,name,mimeType,appProperties"
+        )
+
+    def _list_items(self, query, fields):
         params = {
-            "q": f"'{parent}' in parents and trashed = false",
-            "fields": "nextPageToken,incompleteSearch,files(id,name,mimeType,appProperties)",
+            "q": f"({query}) and trashed = false",
+            "fields": f"nextPageToken,incompleteSearch,files({fields})",
             "pageSize": 1000,
             "includeItemsFromAllDrives": "true",
         }

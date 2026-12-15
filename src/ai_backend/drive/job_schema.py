@@ -1,6 +1,7 @@
 """Drive에 보관할 학습 요청과 단일 작업의 상태 전이 규칙."""
 
 from datetime import UTC, datetime
+from itertools import pairwise
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -17,11 +18,19 @@ from ai_backend.training.training_settings import MODEL_ALGORITHMS
 from .auth import DriveError
 from .client import Conflict
 
-Month = Annotated[str, Field(pattern=r"^20[0-9]{2}-(0[1-9]|1[0-2])$")]
+MONTH_PATTERN = r"^20[0-9]{2}-(0[1-9]|1[0-2])$"
+PROFILE_PATTERN = r"^features-[a-z0-9_]+(-[a-z0-9_]+)*$"
+Month = Annotated[str, Field(pattern=MONTH_PATTERN)]
 Worker = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")]
 JobId = Annotated[str, Field(pattern=r"^job-[a-zA-Z0-9_-]{10,128}$")]
 State = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 TERMINAL = {"succeeded", "failed", "cancelled"}
+
+
+def consecutive(months):
+    """로컬 학습기는 검증 시작 월부터 종료 월까지를 모두 사용한다."""
+    numbers = [int(month[:4]) * 12 + int(month[5:]) for month in months]
+    return all(b == a + 1 for a, b in pairwise(numbers))
 
 
 class Record(BaseModel):
@@ -33,7 +42,7 @@ class Training(Record):
 
     region: Literal["seoul"] = "seoul"
     algorithm: str
-    profile: str = Field(pattern=r"^features-[a-z0-9_]+(-[a-z0-9_]+)*$", max_length=255)
+    profile: str = Field(pattern=PROFILE_PATTERN, max_length=255)
     training_months: tuple[Month, ...] = Field(min_length=1)
     validation_months: tuple[Month, ...] = Field(min_length=1)
     title: str = Field(default="", max_length=120)

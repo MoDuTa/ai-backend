@@ -40,6 +40,14 @@ requires = ["uv_build>=0.13.10,<0.14.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
+web = [
+    "google-auth>=2.63.1",
+    "nicegui>=4.1.0",
+    "oauthlib>=4.0.1",
+    "pydantic>=2.14.4",
+    "requests>=2.34.2",
+    "requests-oauthlib>=2.0.0",
+]
 dev = [
     "jupyterlab>=4.6.6",
     "pytest>=9.2.0",

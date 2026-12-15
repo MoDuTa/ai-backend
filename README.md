@@ -41,6 +41,7 @@ ai-backend/
 │  │  └─ workflow_state.py    # 요청과 단계별 상태·재시도 기록
 │  ├─ ui/               # NiceGUI 학습 관리 화면
 │  │  ├─ dashboard.py   # 데이터·학습·성능 검증·워크플로우 탭
+│  │  ├─ remote_dashboard.py # 공유 학습셋 선택, PC별 요청 등록과 상태 조회
 │  │  ├─ training_months.py         # 연도별 학습 월과 검증 기간 선택
 │  │  ├─ training_settings_form.py  # 알고리즘별 기본·사용자 정의 설정 화면
 │  │  ├─ training_settings_state.py # 화면별 설정과 알고리즘별 편집값
@@ -89,7 +90,7 @@ uv run --locked --env-file .env python -m ai_backend.drive check --region daejeo
 
 ### Drive 작업 요청과 진행 상태
 
-공유 Drive에 학습 요청과 상태 기록을 저장합니다. 아직 웹 버튼이나 PC Worker와 연결되지 않아 `submit`만으로 학습이 시작되지는 않습니다. `worker_id`는 실행할 PC, `operator_id`는 요청자를 표시합니다. 두 값은 인증 수단으로 사용할 수 없습니다.
+공유 Drive에 학습 요청과 상태 기록을 저장합니다. 웹과 CLI에서 등록한 요청은 실행 PC의 Worker가 처리할 때까지 대기합니다. 현재 Worker는 구현 전입니다. `worker_id`는 실행할 PC, `operator_id`는 요청자를 표시합니다. 두 값은 인증 수단으로 사용할 수 없습니다.
 
 1. 앞 절의 OAuth 설정과 `bike-ai` 편집 권한이 필요합니다. `login --jobs`에서 읽기와 [앱 파일 관리 권한](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)을 함께 허용합니다. 기존 조회 토큰과 별도로 저장합니다. 서버에서만 `MODUTA_DRIVE_JOBS_REFRESH_TOKEN`을 비밀 환경변수로 지정할 수 있습니다.
 2. `check --jobs`는 루트 권한을 검사합니다. 실제 쓰기를 확인하려면 `probe`를 사용합니다. 연결 확인용 요청 한 건과 진행·완료 기록을 남기며 학습 요청과 구별됩니다.
@@ -114,6 +115,30 @@ uv run --locked --env-file .env python -m ai_backend.drive.jobs update --worker 
 - `--revision`에는 조회한 현재 차수를 입력합니다. 진행 중(`running`)은 0~99%, 성공(`succeeded`)은 100%와 실제 모델의 `--run-id`가 필요합니다. 실패(`failed`)와 취소(`cancelled`)는 마지막 진행률을 기록합니다. 종료 후에는 변경할 수 없습니다.
 - [미리 발급한 Drive ID](https://developers.google.com/workspace/drive/api/guides/create-file)를 같은 차수에서 재사용해 중복 쓰기를 차단합니다. 시작 기록에 성공한 Worker만 학습을 실행해야 합니다. 충돌이나 통신 오류가 발생하면 먼저 `show`로 재조회하세요. 요청이 게시되지 않은 경우에만 같은 PC와 같은 `--job` ID로 등록을 재시도하세요.
 - 저장 폴더와 기록은 동일한 OAuth 앱으로 조회합니다. Drive에서 수동으로 같은 이름의 폴더를 만들거나 기록 파일을 이동하지 마세요. 조회할 때 기록 차수, 파일 ID 연결, 요청과 최신 상태의 체크섬을 대조합니다.
+
+### 학습 요청 서버
+
+기존 로컬 대시보드와 별도로 [요청 화면](http://127.0.0.1:8081)을 실행합니다. 서버는 Drive API로 서울 학습셋과 작업 상태를 조회하고 요청을 저장합니다. 로컬 학습기와 MLflow·Prefect를 로드하지 않습니다. 사용자 인증과 Worker 연결은 아직 준비 중이므로 로컬 주소에서만 실행됩니다.
+
+1. 위의 `login --jobs`를 완료하거나 서버 전용 인증 정보를 설정합니다.
+2. `.env`에 실행 대상 PC의 ID를 `MODUTA_WORKER_IDS=desktop,laptop`처럼 등록합니다. 설정된 목록은 접속 상태를 나타내지 않습니다. 비워 두면 학습셋만 조회할 수 있습니다. 요청자 ID는 `MODUTA_OPERATOR_ID` 또는 화면 입력값을 사용합니다.
+3. 아래 명령을 프로젝트 루트에서 실행합니다. 기본 포트는 8081이며 `--port`나 `PORT`로 바꿀 수 있습니다.
+
+```powershell
+uv run --locked --env-file .env python -m ai_backend.ui.remote_dashboard
+```
+
+학습 라이브러리 없이 실행할 때는 별도 PowerShell 터미널에서 웹 전용 환경을 사용합니다.
+
+```powershell
+$env:UV_PROJECT_ENVIRONMENT = '.venv-web'
+$env:PYTHONPATH = 'src'
+uv run --locked --only-group web --env-file .env python -m ai_backend.ui.remote_dashboard
+```
+
+- 피처 조합과 학습 월, 그 이후의 연속된 검증 월, 알고리즘을 선택합니다. 현재는 알고리즘 기본 설정을 사용합니다. 서버는 `training_sets/features-*/YYYY-MM/`에서 `manifest.json`, `features.parquet`, `targets.parquet`이 각각 하나씩 있고 비어 있지 않은지 확인합니다. 파일 내용과 체크섬 검증은 실제 학습 단계에서 필요합니다.
+- **학습 요청 등록**은 지정한 PC의 대기열에 요청 한 건을 저장합니다. 전송 도중 응답이 끊기면 같은 화면에서 **같은 요청 다시 확인**을 눌러 동일 ID로 재시도합니다. 창을 닫았으면 이력부터 확인합니다. **이력 새로고침**으로 요청별 상태, 진행률, 최종 갱신 시각과 모델 ID를 볼 수 있습니다.
+- 기존 로컬 대시보드의 **학습 시작**은 이 대기열을 거치지 않고 해당 PC에서 바로 실행됩니다.
 
 ### 학습 관리 화면
 
