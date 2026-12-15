@@ -4,6 +4,7 @@ import asyncio
 import json
 from functools import partial
 from pathlib import Path
+from threading import Event
 
 import pytest
 from nicegui import ui
@@ -11,11 +12,20 @@ from nicegui.testing.user import User
 from nicegui.testing.user_simulation import user_simulation
 from test_model_c_training import make_training_fixture
 
+from ai_backend.flows.workflow_state import (
+    WorkflowRequest,
+    create_workflow,
+    list_workflows,
+)
 from ai_backend.training.model_c_data import TARGETS
 from ai_backend.training.model_catalog import read_model_run
 from ai_backend.training.run_history import read_run_export, tracking_client
+from ai_backend.training.train_model_c import Progress
 from ai_backend.training.training_settings import resolve_training_settings
+from ai_backend.ui import dashboard as dashboard_ui
+from ai_backend.ui import workflow_workspace as workflow_ui
 from ai_backend.ui.dashboard import dashboard
+from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
 
 
 @pytest.fixture
@@ -50,6 +60,421 @@ def set_field(user: User, name: str, value: str | float) -> None:
     else:
         with user:
             field.set_value(value)
+
+
+@pytest.fixture
+def training_polls(monkeypatch: pytest.MonkeyPatch):
+    polls = []
+    timer = ui.timer
+
+    def schedule(interval, callback, *args, **kwargs):
+        if interval == 0.25:
+            polls.append(callback)
+            return None
+        return timer(interval, callback, *args, **kwargs)
+
+    monkeypatch.setattr(ui, "timer", schedule)
+    return polls
+
+
+@pytest.mark.parametrize("first", ["manual", "tune", "resume"])
+def test_dashboard_admits_one_training_or_tuning_request_across_sessions(
+    dashboard_page, training_polls, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    job = TrainingJob()
+    started = asyncio.Event()
+    release_tuning = asyncio.Event()
+    release_training = Event()
+    calls = []
+    study = {"study_uuid": "resume-study", "profile": "features-base"}
+
+    def train(*args, progress, **kwargs):
+        calls.append("manual")
+        loop.call_soon_threadsafe(started.set)
+        assert release_training.wait(timeout=10)
+        if calls == ["manual"]:
+            raise ValueError("학습 실패")
+        progress(Progress("done", "학습 완료"))
+
+    async def tune(_self, *args, **kwargs):
+        calls.append("tune")
+        started.set()
+        await release_tuning.wait()
+
+    async def resume(_self, *args, **kwargs):
+        calls.append("resume")
+        started.set()
+        await release_tuning.wait()
+        raise ValueError("튜닝 재개 실패")
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", train)
+    monkeypatch.setattr(dashboard_ui.TuningWorkspace, "start", tune)
+    monkeypatch.setattr(dashboard_ui.TuningWorkspace, "resume", resume)
+    monkeypatch.setattr(
+        dashboard_ui.TuningWorkspace, "resumable_study", property(lambda _: study)
+    )
+    monkeypatch.setattr(
+        dashboard_ui,
+        "study_dataset_location",
+        lambda _study, candidates: next(iter(candidates)),
+    )
+
+    async def interact() -> None:
+        nonlocal loop
+        loop = asyncio.get_running_loop()
+        async with user_simulation(partial(dashboard_page, training_job=job)) as user:
+            other = User(user.http_client)
+            await select_months(user)
+            await select_months(other)
+            if first != "manual":
+                user.find(marker="mode-optuna").click()
+            if first == "resume":
+                user.find(marker="resume-study").click()
+            else:
+                user.find(
+                    kind=ui.button,
+                    content="학습 시작" if first == "manual" else "튜닝 시작",
+                ).click()
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                _, poll = training_polls
+                with other:
+                    await poll()
+                manual = other.find(kind=ui.button, content="학습 시작")
+                [button] = manual.elements
+                assert not button.enabled
+                manual.trigger("click")
+                other.find(marker="mode-optuna").click()
+                other.find(kind=ui.button, content="튜닝 시작").trigger("click")
+                resume_action = other.find(marker="resume-study")
+                [resume_button] = resume_action.elements
+                assert not resume_button.enabled
+                resume_action.trigger("click")
+                await asyncio.sleep(0)
+                assert (
+                    sum(
+                        JOB_BUSY_MESSAGE in message for message in other.notify.messages
+                    )
+                    == 3
+                )
+                assert calls == [first]
+            finally:
+                release_tuning.set()
+                release_training.set()
+
+            for _ in range(100):
+                if not job.occupied:
+                    break
+                await asyncio.sleep(0.01)
+            assert not job.occupied
+            with other:
+                await poll()
+            assert button.enabled
+            assert resume_button.enabled
+            other.find(marker="mode-default").click()
+            started.clear()
+            manual.click()
+            await asyncio.wait_for(started.wait(), timeout=5)
+            for _ in range(100):
+                if not job.occupied:
+                    break
+                await asyncio.sleep(0.01)
+            assert not job.occupied
+            assert calls == [first, "manual"]
+
+    loop: asyncio.AbstractEventLoop
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("first", ["manual", "new_workflow", "resumed_workflow"])
+def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
+    dashboard_page, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    job = TrainingJob()
+    drive, datasets, models, workflows = dashboard_page.args
+    existing = create_workflow(
+        workflows,
+        WorkflowRequest(
+            str(drive),
+            str(datasets),
+            str(models),
+            str(tmp_path / "tracking"),
+            ("2024-01",),
+            "2024-02",
+            "2024-02",
+            (),
+            False,
+            1,
+        ),
+    )
+    existing.update(status="failed", attempt=1)
+    previous_record = existing.read()
+    started = asyncio.Event()
+    release = Event()
+    calls = []
+
+    def wait_in_worker(kind: str) -> None:
+        calls.append(kind)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=10)
+
+    def train(*args, progress, **kwargs):
+        progress(Progress("fit", "모델 두 개 학습 완료", fitted=2))
+        wait_in_worker("manual")
+        progress(Progress("done", "수동 실행 종료"))
+
+    def execute_workflow(record):
+        wait_in_worker(
+            "resumed_workflow" if record.id == existing.id else "new_workflow"
+        )
+        if first == "resumed_workflow":
+            raise RuntimeError("워크플로우 재개 실패")
+        return record.id
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", train)
+    monkeypatch.setattr(workflow_ui, "execute_workflow", execute_workflow)
+
+    def open_workflow(user: User) -> None:
+        user.find(kind=ui.tab, content="워크플로우").click()
+        for label, month in (
+            ("학습 월", "2024-01"),
+            ("검증 시작 월", "2024-02"),
+            ("검증 종료 월", "2024-02"),
+        ):
+            user.find(kind=ui.input, content=label).type(month)
+
+    async def interact() -> None:
+        nonlocal loop
+        loop = asyncio.get_running_loop()
+        async with user_simulation(partial(dashboard_page, training_job=job)) as user:
+            other = User(user.http_client)
+            await select_months(user)
+            await select_months(other)
+            open_workflow(other)
+            if first == "manual":
+                user.find(kind=ui.button, content="학습 시작").click()
+            else:
+                open_workflow(user)
+                user.find(
+                    kind=ui.button,
+                    content="워크플로우 실행"
+                    if first == "new_workflow"
+                    else "이어 실행",
+                ).click()
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                records = list_workflows(workflows)
+                for action in ("워크플로우 실행", "이어 실행"):
+                    other.find(kind=ui.button, content=action).trigger("click")
+                    await asyncio.sleep(0)
+                    await other.should_see(JOB_BUSY_MESSAGE)
+                assert calls == [first]
+                assert list_workflows(workflows) == records
+                assert existing.read() == previous_record
+                if first == "manual":
+                    client = user.client
+                    assert client is not None
+                    client.delete()
+                    await user.open("/")
+                    await user.should_see("모델 두 개 학습 완료", retries=30)
+                    await user.should_see("2 / 4")
+                else:
+                    other.find(kind=ui.tab, content="학습").click()
+                    other.find(kind=ui.button, content="학습 시작").trigger("click")
+                    await other.should_see(JOB_BUSY_MESSAGE)
+                    other.find(marker="mode-optuna").click()
+                    other.find(kind=ui.button, content="튜닝 시작").trigger("click")
+                    await asyncio.sleep(0)
+                    assert (
+                        sum(JOB_BUSY_MESSAGE in msg for msg in other.notify.messages)
+                        == 2
+                    )
+                    assert calls == [first]
+            finally:
+                release.set()
+            if first == "manual":
+                await user.should_see("수동 실행 종료", retries=30)
+                resume = other.find(kind=ui.button, content="이어 실행")
+                [button] = resume.elements
+                for _ in range(100):
+                    if button.enabled:
+                        break
+                    await asyncio.sleep(0.02)
+                assert button.enabled
+                resume.click()
+                await other.should_see("워크플로우 완료", retries=30)
+                assert calls == ["manual", "resumed_workflow"]
+            else:
+                message = (
+                    "워크플로우 재개 실패"
+                    if first == "resumed_workflow"
+                    else "워크플로우 완료"
+                )
+                await user.should_see(message, retries=30)
+                other.find(marker="mode-default").click()
+                other.find(kind=ui.button, content="학습 시작").click()
+                await other.should_see("수동 실행 종료", retries=30)
+                assert calls == [first, "manual"]
+
+    loop: asyncio.AbstractEventLoop
+    asyncio.run(interact())
+
+
+def test_training_results_and_button_follow_jobs_across_polls(
+    dashboard_page, training_polls, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = TrainingJob()
+    tasks = []
+    start_job = job.start
+
+    def track_start(label, train):
+        task = start_job(label, train)
+        assert task is not None
+        tasks.append(task)
+        return task
+
+    monkeypatch.setattr(job, "start", track_start)
+    release = Event()
+    outcomes = iter(
+        [Progress("done", "첫 작업 완료"), Progress("error", "둘째 작업 실패")]
+    )
+
+    def train(*args, progress, **kwargs):
+        assert release.wait(timeout=5)
+        progress(next(outcomes))
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", train)
+
+    async def interact() -> None:
+        async with user_simulation(partial(dashboard_page, training_job=job)) as user:
+            await select_months(user)
+            [poll] = training_polls
+            start = user.find(kind=ui.button, content="학습 시작")
+            [button] = start.elements
+            start.click()
+            await asyncio.sleep(0)
+            assert job.running
+            user.find(marker="mode-optuna").click()
+            with user:
+                await poll()
+            release.set()
+            await tasks[0]
+            with user:
+                await poll()
+            await user.should_see("첫 작업 완료")
+
+            user.find(marker="mode-default").click()
+            assert button.enabled
+            start.click()
+            await asyncio.sleep(0)
+            assert not button.enabled
+            await tasks[1]
+            # The poll saw the first job finish and missed the second job's running state.
+            with user:
+                await poll()
+            await user.should_see("둘째 작업 실패")
+            assert button.enabled
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("preflight", ["mismatch", "location_changed", "valid"])
+def test_study_preflight_preserves_another_tabs_training_progress(
+    dashboard_page,
+    training_polls,
+    monkeypatch: pytest.MonkeyPatch,
+    preflight: str,
+) -> None:
+    job = TrainingJob()
+    apply_trial = []
+    workspace = dashboard_ui.TuningWorkspace
+
+    def capture_trial_action(storage, apply, **kwargs):
+        apply_trial.append(apply)
+        return workspace(storage, apply, **kwargs)
+
+    monkeypatch.setattr(dashboard_ui, "TuningWorkspace", capture_trial_action)
+    preflight_result = asyncio.Event()
+    io_bound = dashboard_ui.run.io_bound
+
+    async def wait_for_study_result(function, *args, **kwargs):
+        if function is dashboard_ui.study_dataset_location:
+            await preflight_result.wait()
+            return None if preflight == "mismatch" else next(iter(args[1]))
+        return await io_bound(function, *args, **kwargs)
+
+    monkeypatch.setattr(dashboard_ui.run, "io_bound", wait_for_study_result)
+    monkeypatch.setattr(dashboard_ui, "trial_origin", lambda *_: None)
+    release_training = Event()
+    calls = []
+
+    def train(*args, progress, **kwargs):
+        calls.append("train")
+        progress(Progress("fit", "다른 탭에서 모델 학습 중"))
+        assert release_training.wait(timeout=10)
+        progress(Progress("done", "학습 완료"))
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", train)
+
+    async def interact() -> None:
+        async with user_simulation(partial(dashboard_page, training_job=job)) as user:
+            other = User(user.http_client)
+            await select_months(user)
+            await select_months(other)
+            study = {
+                "algorithm": "lightgbm",
+                "study_id": "preflight",
+                "region": "seoul",
+                "profile": "features-base",
+                "training_months": ["2024-01"],
+                "validation_months": ["2024-02"],
+                "selection_metric": "mae",
+            }
+            with user:
+                apply_trial[0](
+                    study,
+                    {
+                        "number": 0,
+                        "training_settings": resolve_training_settings("lightgbm"),
+                    },
+                )
+            user.find(kind=ui.button, content="학습 시작").click()
+            await user.should_see("Study 학습셋 버전 확인 중")
+            other.find(kind=ui.button, content="학습 시작").click()
+            try:
+                [poll, other_poll] = training_polls
+                for _ in range(100):
+                    if job.status and job.status.active_stage == "fit":
+                        break
+                    await asyncio.sleep(0.01)
+                with user:
+                    await poll()
+                with other:
+                    await other_poll()
+                await user.should_see("다른 탭에서 모델 학습 중")
+                await other.should_see("다른 탭에서 모델 학습 중")
+                if preflight == "location_changed":
+                    [region] = user.find(kind=ui.select, content="지역").elements
+                    with user:
+                        region.set_value("daejeon")
+                preflight_result.set()
+                error = {
+                    "mismatch": "학습셋을 찾지 못했습니다",
+                    "location_changed": "데이터 위치가 변경되었습니다.",
+                    "valid": JOB_BUSY_MESSAGE,
+                }[preflight]
+                await user.should_see(error)
+                with user:
+                    await poll()
+                assert user.notify.contains(error)
+                assert calls == ["train"]
+                await user.should_see("다른 탭에서 모델 학습 중")
+                await other.should_see("다른 탭에서 모델 학습 중")
+            finally:
+                preflight_result.set()
+                release_training.set()
+
+    asyncio.run(interact())
 
 
 def test_switching_algorithms_and_modes_preserves_months_and_validates_settings(
