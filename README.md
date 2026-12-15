@@ -10,6 +10,7 @@
 ai-backend/
 ├─ src/ai_backend/
 │  ├─ config/datasets.toml # Drive 데이터 경로, 기간 기준, 선택 피처 정의
+│  ├─ drive/            # Google OAuth 인증과 Drive API 읽기 전용 연결 검사
 │  ├─ preprocessing/    # 원본 데이터 정제 및 대여소별 10분 실적 집계
 │  │  └─ sdot.py         # S-DoT 유동인구를 대여소·요일·10분대별로 정리
 │  ├─ features/         # 평균 이용량 계산 및 학습 입력 생성
@@ -64,6 +65,27 @@ ai-backend/
 2. `features/`에서 0건과 결측을 구분하고 예측 기준 시각 이전 기록으로 평균 대여·반납량을 계산합니다. 월별 학습셋 생성에서는 달력·공휴일, 날씨, 주변 교통·행사·유동인구 정보를 선택해 대여소와 기준 시각에 연결합니다.
 3. `training/`에서 모델 C의 0~30분과 30~60분 대여량·반납량 정답으로 선택한 알고리즘(LightGBM·XGBoost·CatBoost·Random Forest)의 회귀 모델 4개를 학습합니다. 현재 재고에 예상 반납량을 더하고 예상 대여량을 빼서 재고를 계산합니다. 정각에서 시작한 60분 예측은 다음 정각 실측 재고가 있는 경우 평가합니다.
 4. 운영 단계에서는 `prediction/`에 최신 입력의 추론을, `flows/`에 정제·학습 실행과 10분 예측 주기를, `api/`에 예측 결과 조회를 연결할 계획입니다.
+
+### Google Drive API 연결 확인
+
+동기화 앱이나 드라이브 문자 없이 공유 `bike-ai`의 폴더 목록과 지역별 카탈로그를 확인합니다. 기존 대시보드와 학습 파이프라인은 계속 로컬 경로인 `MODUTA_DRIVE_ROOT`를 사용합니다. 이 CLI는 웹 사용자 로그인이나 원격 학습을 시작하지 않습니다.
+
+1. Google Cloud에서 Drive API를 활성화하고 [웹 애플리케이션용 OAuth 클라이언트](https://developers.google.com/identity/protocols/oauth2/web-server)를 만듭니다. 승인된 리디렉션 URI에 `http://127.0.0.1:8080/auth/google/callback`을 등록합니다. 외부 테스트 앱은 접속할 계정도 테스트 사용자로 등록합니다.
+2. 프로젝트의 로컬 `.env`에 `MODUTA_GOOGLE_CLIENT_FILE`(저장소 밖에 내려받은 웹용 JSON의 절대 경로)과 `MODUTA_DRIVE_FOLDER_ID`(실제 `bike-ai` 폴더 주소에서 `/folders/` 뒤의 ID)를 입력합니다. 상위 폴더나 바로가기의 ID는 사용할 수 없습니다.
+3. 로그인 동안 8080 포트를 비워 두고 아래 명령을 실행합니다. 브라우저에서 10분 이내에 동의하면 폴더 조회 성공 후 갱신 토큰을 저장합니다. 이후에는 `check`만 실행해도 됩니다.
+
+```powershell
+uv run --locked --env-file .env python -m ai_backend.drive login
+uv run --locked --env-file .env python -m ai_backend.drive check
+uv run --locked --env-file .env python -m ai_backend.drive check --region seoul
+uv run --locked --env-file .env python -m ai_backend.drive check --region daejeon
+```
+
+`--region`은 `regions/<지역>/config/catalog.json`을 다운로드해 기존 카탈로그 규칙으로 검사합니다. 파일이 없거나 경로에 동명이 여러 개이면 오류로 표시합니다. 연결 성공과 지역 카탈로그 유효성은 별도로 확인할 수 있습니다.
+
+- Google의 [drive.readonly 권한](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)은 계정에서 읽을 수 있는 모든 Drive 파일에 적용됩니다. 필요한 자료에만 접근할 수 있는 계정 사용을 권장합니다. 이 명령은 지정한 루트와 그 아래만 조회하며 공유 파일을 수정하지 않습니다.
+- 갱신 토큰은 Windows의 `%LOCALAPPDATA%\MoDuTa` 또는 다른 환경의 `~/.config/MoDuTa` 아래에 사용자별 파일로 보관합니다. OAuth JSON과 토큰 파일은 Git과 공유 Drive에 올리지 않습니다. [외부 테스트 상태](https://developers.google.com/identity/protocols/oauth2#expiration)에서는 Drive 갱신 토큰이 7일 후 만료되므로 다시 `login`합니다.
+- 별도 서버에서 `check`를 실행할 때는 동일 클라이언트 JSON을 비밀 파일로 마운트하고 해당 앱의 `MODUTA_DRIVE_REFRESH_TOKEN`을 서버 비밀 환경변수로 주입합니다. 이 값이 설정되면 로컬 토큰보다 우선하며 새 로그인을 차단합니다.
 
 ### 학습 관리 화면
 
