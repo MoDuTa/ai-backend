@@ -9,11 +9,12 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
 
-from ai_backend.training.training_settings import MODEL_ALGORITHMS
+from ai_backend.training.training_settings import MODEL_ALGORITHMS, validate_run_title
 
 from .auth import DriveError
 from .client import Conflict
@@ -25,6 +26,7 @@ Worker = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")]
 JobId = Annotated[str, Field(pattern=r"^job-[a-zA-Z0-9_-]{10,128}$")]
 State = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 TERMINAL = {"succeeded", "failed", "cancelled"}
+_STORED = object()
 
 
 def consecutive(months):
@@ -36,6 +38,11 @@ def consecutive(months):
 class Record(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
+    @classmethod
+    def read_saved(cls, raw: bytes):
+        """폴더·체크섬 확인을 마친 기존 v1 기록은 저장 당시의 규칙으로 읽는다."""
+        return cls.model_validate_json(raw, context=_STORED)
+
 
 class Training(Record):
     """실행 명령과 PC별 경로는 받지 않고 공용 학습셋 식별자만 전달한다."""
@@ -45,7 +52,16 @@ class Training(Record):
     profile: str = Field(pattern=PROFILE_PATTERN, max_length=255)
     training_months: tuple[Month, ...] = Field(min_length=1)
     validation_months: tuple[Month, ...] = Field(min_length=1)
-    title: str = Field(default="", max_length=120)
+    title: str = ""
+
+    @field_validator("title")
+    @classmethod
+    def check_title(cls, value, info: ValidationInfo):
+        if info.context is _STORED:
+            if len(value) > 120:
+                raise ValueError("기존 제목의 길이 제한을 초과했습니다.")
+            return value
+        return validate_run_title(value)
 
     @field_validator("algorithm")
     @classmethod
@@ -55,13 +71,24 @@ class Training(Record):
         return value
 
     @model_validator(mode="after")
-    def periods(self):
+    def periods(self, info: ValidationInfo):
         for months in (self.training_months, self.validation_months):
             if tuple(sorted(set(months))) != months:
                 raise ValueError("월은 중복 없이 시간순으로 입력하세요.")
         if self.training_months[-1] >= self.validation_months[0]:
             raise ValueError("검증 기간은 모든 학습 월보다 뒤여야 합니다.")
+        if info.context is not _STORED:
+            self._check_validation_months()
         return self
+
+    def _check_validation_months(self):
+        if not consecutive(self.validation_months):
+            raise ValueError("검증 월은 중간에 빠진 달 없이 선택하세요.")
+
+    def check_submission(self):
+        """과거 기록이나 복사된 설정을 다시 제출·실행할 때도 현재 기준을 적용한다."""
+        validate_run_title(self.title)
+        self._check_validation_months()
 
 
 class Request(Record):

@@ -28,7 +28,6 @@ from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
     RUN_DESCRIPTION_LIMIT,
-    RUN_TITLE_LIMIT,
     Operator,
     local_tracking_dir,
 )
@@ -39,6 +38,7 @@ from ai_backend.training.train_model_c import (
     Selection,
     train_model_c,
 )
+from ai_backend.training.training_settings import RUN_TITLE_LIMIT
 from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.ui.collection_workspace import collection_workspace
 from ai_backend.ui.data_workspace import dataset_workspace

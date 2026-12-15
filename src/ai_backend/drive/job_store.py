@@ -192,6 +192,8 @@ class JobStore(Drive):
             raise DriveError("게시한 작업 파일 ID 또는 저장 폴더를 확인할 수 없습니다.")
 
     def submit(self, request: Request):
+        if request.training:
+            request.training.check_submission()
         folder = self._path(request.worker_id, request.job_id, create=True)
         self._append(folder["id"], self._request_id(folder), request)
 
@@ -200,7 +202,7 @@ class JobStore(Drive):
         if file["appProperties"].get("sha256") != digest(folder, file["name"], raw):
             raise DriveError("작업 파일의 내용 또는 경로가 변경되었습니다.")
         try:
-            return schema.model_validate_json(raw)
+            return schema.read_saved(raw)
         except ValidationError:
             raise DriveError("저장된 작업 파일의 형식을 확인하세요.") from None
 

@@ -173,11 +173,18 @@ class Worker:
             if self.status.revision != 1 or self.status.message != claim:
                 return self._finish()
             try:
-                versions = self.store.input_versions(req.training)
-            except ValueError:
-                self._save("failed", error="공유 학습셋 파일과 체크섬을 확인하세요.")
+                req.training.check_submission()
+            except ValueError as exc:
+                self._save("failed", error=str(exc))
             else:
-                self._execute(versions)
+                try:
+                    versions = self.store.input_versions(req.training)
+                except ValueError:
+                    self._save(
+                        "failed", error="공유 학습셋 파일과 체크섬을 확인하세요."
+                    )
+                else:
+                    self._execute(versions)
             self._current()
         elif self.active.phase == "training":
             # 학습기가 완성한 실행 폴더는 원자적으로 나타난다. 부분 결과로는 게시하지 않는다.
@@ -233,7 +240,7 @@ class Worker:
             except FileExistsError:
                 return "busy"
             if self.receipt.exists():
-                self.active = Active.model_validate_json(self.receipt.read_bytes())
+                self.active = Active.read_saved(self.receipt.read_bytes())
                 if (
                     self.active.request.worker_id != self.id
                     or not self.active.request.training
@@ -247,7 +254,7 @@ class Worker:
                     return "waiting"
                 if (
                     source.resolve() != source
-                    or Request.model_validate_json(source.read_bytes()) != req
+                    or Request.read_saved(source.read_bytes()) != req
                 ):
                     raise DriveError(
                         "PC 동기화 폴더와 Drive API의 학습 요청이 다릅니다."

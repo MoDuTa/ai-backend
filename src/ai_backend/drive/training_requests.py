@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from .auth import Client, DriveError
 from .client import FOLDER, Conflict
-from .job_schema import MONTH_PATTERN, PROFILE_PATTERN, Request, Training, consecutive
+from .job_schema import MONTH_PATTERN, PROFILE_PATTERN, Request, Training
 from .job_store import WORKER, JobStore, valid_id
 
 REQUIRED = ("manifest.json", "features.parquet", "targets.parquet")
@@ -166,10 +166,10 @@ class TrainingService:
 
     def prepare(self, worker, operator, training):
         self._check_worker(worker)
-        if not consecutive(training.validation_months):
-            raise DriveError("검증 월은 중간에 빠진 달 없이 선택하세요.")
-        if len(training.title) > 80:
-            raise DriveError("실행 제목은 80자 이내로 입력하세요.")
+        try:
+            training.check_submission()
+        except ValueError as exc:
+            raise DriveError(str(exc)) from None
         with open_store() as store:
             months = store.datasets(training).get(training.profile, ())
             if set(training.training_months + training.validation_months) != set(

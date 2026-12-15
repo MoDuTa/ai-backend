@@ -105,7 +105,7 @@ uv run --locked --env-file .env python -m ai_backend.drive.jobs init --worker dr
 uv run --locked --env-file .env python -m ai_backend.drive.jobs probe --worker drive-check --operator tester
 ```
 
-서울 학습 요청 예시입니다. 실행 PC ID는 영문 소문자·숫자로 시작하며 밑줄과 하이픈을 포함해 최대 63자입니다. 요청자는 `--operator` 또는 `MODUTA_OPERATOR_ID`로 지정합니다. 학습셋 폴더명과 학습·검증 월은 실제 보유 기간에 맞춰 선택하세요. 등록 단계에서는 형식과 시간 순서를 검사하며 파일 존재 여부는 확인하지 않습니다.
+서울 학습 요청 예시입니다. 실행 PC ID는 영문 소문자·숫자로 시작하며 밑줄과 하이픈을 포함해 최대 63자입니다. 요청자는 `--operator` 또는 `MODUTA_OPERATOR_ID`로 지정합니다. 제목은 앞뒤 공백을 제외한 80자 이내이며 탭과 줄바꿈 등 제어 문자는 허용하지 않습니다. 학습 월은 건너뛸 수 있고 검증 월은 마지막 학습 월 이후의 연속된 달을 지정합니다. CLI는 등록 시 파일 존재 여부를 확인하지 않습니다. 과거 요청은 계속 조회할 수 있으며 새 기준에 맞지 않는 대기 요청은 Worker가 해당 건만 실패로 기록합니다.
 
 ```powershell
 uv run --locked --env-file .env python -m ai_backend.drive.jobs submit --worker desktop --operator tester --algorithm catboost --profile features-holidays-weather-precipitation --train 2024-01 2024-02 --validate 2024-03 --title "서울 수요 예측"

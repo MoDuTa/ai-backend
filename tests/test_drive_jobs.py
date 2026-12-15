@@ -1,6 +1,7 @@
 """계정 연결 없이 실제 OAuth 코드와 Drive multipart 요청 형식을 검사한다."""
 
 import json
+from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from email.parser import BytesParser
@@ -223,12 +224,54 @@ def test_terminal_states(store, request_record, state):
         {"command": "anything"},
         {"training_months": ("2025-02",)},
         {"validation_months": ("2025-00",)},
+        {"validation_months": ("2025-01", "2025-03")},
+        {"title": "가" * 81},
+        {"title": "탭\t"},
+        {"title": "\n제목"},
+        {"title": "첫\u2028줄"},
         {"training_months": ("2024-01", "2024-01")},
     ],
 )
 def test_reject_invalid_training(request_record, values):
     with pytest.raises(ValidationError):
         Training.model_validate(request_record.training.model_dump() | values)
+
+
+@pytest.mark.parametrize(
+    ("title", "months"),
+    [
+        ("가" * 81, ["2025-01"]),
+        ("첫\t줄", ["2025-01"]),
+        ("정상", ["2025-01", "2025-03"]),
+    ],
+)
+def test_invalid_cli_request_rejected_before_reserving(title, months):
+    args = Namespace(
+        action="submit",
+        worker="desktop",
+        title=title,
+        algorithm="lightgbm",
+        profile="features-base",
+        train=["2024-01"],
+        validate=months,
+        job=None,
+        operator="member",
+    )
+    with pytest.raises(ValidationError):
+        jobs.execute(None, args)
+
+
+def test_valid_title_and_cross_year_validation(request_record):
+    title = "가" * 77 + "👩‍💻"
+    spec = Training.model_validate(
+        request_record.training.model_dump()
+        | {
+            "title": "  " + title + " ",
+            "training_months": ("2024-01", "2024-03"),
+            "validation_months": ("2024-12", "2025-01"),
+        }
+    )
+    assert spec.title == title
 
 
 def test_permission_and_traversal(memory, store):

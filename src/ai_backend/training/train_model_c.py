@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import re
-import unicodedata
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -66,7 +65,6 @@ from ai_backend.training.random_forest_io import save_random_forest
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
     RUN_DESCRIPTION_LIMIT,
-    RUN_TITLE_LIMIT,
     Operator,
     dataset_reference,
     local_tracking_dir,
@@ -79,6 +77,7 @@ from ai_backend.training.training_settings import (
     load_training_settings,
     resolve_training_settings,
     training_schema,
+    validate_run_title,
 )
 from ai_backend.training.tuning_origin import origin_tags, tuning_validation_periods
 from ai_backend.training.xgboost_adapter import (
@@ -291,13 +290,7 @@ def train_model_c(
     )
     created_at = datetime.now(timezone(timedelta(hours=9)))
     # 제목은 표시용이며 중복될 수 있다. 경로와 이력 연결은 실행 ID만 사용한다.
-    raw_title = run_title or ""
-    title = raw_title.strip() or created_at.date().isoformat()
-    # 이모지를 잇는 ZWJ는 보존하고, 앞뒤 공백을 제거하기 전에도 제어 문자와 줄바꿈을 검사한다.
-    if len(title) > RUN_TITLE_LIMIT or any(
-        unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in raw_title
-    ):
-        raise ValueError(f"실행 제목은 한 줄에 {RUN_TITLE_LIMIT}자 이내로 입력하세요.")
+    title = validate_run_title(run_title or "") or created_at.date().isoformat()
     description = (
         (run_description or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     )

@@ -167,6 +167,41 @@ def test_train_publish_and_confirm_after_restart(pc, monkeypatch, algorithm):
     assert updates == [1, 10, 28, 46, 64, 85, 90, 95, 99, 100]
 
 
+@pytest.mark.parametrize(
+    "changes", [{"title": "가" * 81}, {"validation_months": ("2024-02", "2024-04")}]
+)
+def test_old_invalid_request_only_fails_its_own_job(pc, changes, monkeypatch):
+    # 기존 v1 형식으로 직접 기록해 새 등록 검사를 거치지 않았던 요청을 재현한다.
+    pc.store.initialize(pc.id)
+    req = Request(
+        job_id=pc.store.reserve(),
+        worker_id=pc.id,
+        operator_id="member",
+        training=Training(
+            algorithm="lightgbm",
+            profile="features-base",
+            training_months=("2024-01",),
+            validation_months=("2024-02",),
+        ),
+    )
+    old = req.model_copy(update={"training": req.training.model_copy(update=changes)})
+    with pytest.raises(ValueError):
+        pc.store.submit(old)
+    item = pc.store._path(pc.id, old.job_id, create=True)
+    pc.store._append(item["id"], pc.store._request_id(item), old)
+    local = pc.drive / "jobs" / pc.id / old.job_id / "request.json"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(old.model_dump_json().encode())
+    next_request = submit(pc)
+    monkeypatch.setattr(
+        pc.store, "input_versions", lambda *_: pytest.fail("잘못된 요청의 입력 조회")
+    )
+    assert pc.poll() == "failed"
+    assert pc.store.get(pc.id, old.job_id)[1].state == "failed"
+    assert restart(pc).queued() == [next_request]
+    assert len(pc.store.list_jobs(pc.id)) == 2
+
+
 def test_filter_wait_busy_and_missing_dataset(pc, monkeypatch):
     submit(pc, kind="probe")
     other = submit(pc, device="laptop")

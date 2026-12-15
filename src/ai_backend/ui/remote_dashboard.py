@@ -13,7 +13,7 @@ from ai_backend.drive.auth import DriveError
 from ai_backend.drive.job_schema import Training, consecutive
 from ai_backend.drive.training_requests import TrainingService, worker_ids
 from ai_backend.features.registry import FEATURE_LABELS
-from ai_backend.training.training_settings import ALGORITHM_LABELS
+from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
 from ai_backend.ui.remote_auth import RemoteAuth
 
 KST = timezone(timedelta(hours=9))
@@ -208,7 +208,7 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                     algorithm=algorithm.value,
                     training_months=tuple(sorted(train.value)),
                     validation_months=tuple(sorted(validate.value)),
-                    title=title.value.strip(),
+                    title=title.value,
                 )
                 pending = await authorized_io(
                     service.prepare, worker.value, email, training
@@ -260,7 +260,7 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                     label="실행 PC",
                 ).props("outlined dense")
                 title = ui.input("실행 제목 (선택)").props(
-                    "outlined dense maxlength=80"
+                    f"outlined dense maxlength={RUN_TITLE_LIMIT}"
                 )
             profile = ui.select({}, label="피처 조합").props("outlined dense")
             train = (
