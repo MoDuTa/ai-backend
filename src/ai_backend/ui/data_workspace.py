@@ -11,10 +11,7 @@ from zipfile import BadZipFile
 import duckdb
 from nicegui import run, ui
 
-from ai_backend.features.build_monthly_dataset import (
-    BuildStage,
-    build_monthly_dataset,
-)
+from ai_backend.features.build_monthly_dataset import BuildStage
 from ai_backend.features.custom_features import CustomFeature, load_custom_features
 from ai_backend.features.dataset_catalog import (
     MONTH_PATTERN,
@@ -31,16 +28,13 @@ from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
 from ai_backend.features.regions import DAEJEON, SEOUL, region_options, regional_output
 from ai_backend.features.registry import (
-    DAEJEON_LABELS,
-    DAEJEON_REQUIRED,
     DEFAULT_FEATURES,
-    FEATURE_LABELS,
     GROUP_OUTPUT_COLUMNS,
     NEIGHBOR_GROUPS,
     RECENT_GROUPS,
     RENTAL_COUNTS,
-    REQUIRED_LABELS,
 )
+from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
 from ai_backend.ui.custom_feature_form import custom_feature_button
@@ -528,10 +522,9 @@ def dataset_workspace(
     def selected_groups() -> tuple[str, ...]:
         if month_inputs is None:
             return ()
-        labels = DAEJEON_LABELS if selected_region == DAEJEON else FEATURE_LABELS
         return tuple(
             key
-            for key in (*labels, *month_inputs.custom)
+            for key in month_inputs.feature_labels
             if key in month_inputs.files and key in preferred
         )
 
@@ -588,8 +581,7 @@ def dataset_workspace(
                 return
             if month_inputs is None:
                 return
-            required_labels = DAEJEON_REQUIRED if selected_region == DAEJEON else REQUIRED_LABELS
-            options = DAEJEON_LABELS if selected_region == DAEJEON else FEATURE_LABELS
+            required_labels = month_inputs.required_labels
             if month_inputs.missing_required:
                 labels = ", ".join(
                     required_labels[key] for key in month_inputs.missing_required
@@ -597,9 +589,8 @@ def dataset_workspace(
                 ui.label(f"필수 입력을 사용할 수 없습니다. {labels}").classes(
                     "text-negative text-sm"
                 )
-            extra = {key: recipe.label for key, recipe in month_inputs.custom.items()}
             first_neighbor = next((k for k in NEIGHBOR_GROUPS if k in month_inputs.files), None)
-            for key, title in (required_labels | options | extra).items():
+            for key, title in (required_labels | month_inputs.feature_labels).items():
                 if key not in month_inputs.files:
                     if reason := month_inputs.custom_errors.get(key):
                         ui.label(f"{title} · {reason}").classes(
@@ -883,8 +874,10 @@ def dataset_workspace(
         include_zeros = estimated.value
         if include_zeros and "rental_status" not in month_inputs.files:
             return
-        profile = feature_profile(selected, include_estimated_zeros=include_zeros)
-        if (profile, month) in completed:
+        monthly = MonthlyPipeline(
+            root, output_dir, selected, selected_region, include_estimated_zeros=include_zeros
+        )
+        if (monthly.profile, month) in completed:
             return
         busy = True
         update_generate()
@@ -931,14 +924,10 @@ def dataset_workspace(
         timer = ui.timer(0.15, poll_stage)
         try:
             result = await run.io_bound(
-                build_monthly_dataset,
-                root,
-                output_dir,
+                monthly.generate,
                 month,
-                selected,
+                reuse=False,
                 progress=updates.put,
-                include_estimated_zeros=include_zeros,
-                region=selected_region,
                 expected_catalog=catalog.digest,
             )
         except (OSError, ValueError, duckdb.Error) as exc:
@@ -957,7 +946,7 @@ def dataset_workspace(
                     f"{len(BuildStage)} / {len(BuildStage)} · {month} 생성 완료 · "
                     f"피처 {features:,}행 · 정답 {targets:,}행"
                 )
-                saved = regional_output(output_dir, selected_region) / profile / month
+                saved = monthly.folder(month)
                 quality = await run.io_bound(read_quality, saved / "quality.json")
                 details = f"저장 위치 · {saved}"
                 if quality:
@@ -977,7 +966,7 @@ def dataset_workspace(
                     details += f" · Drive 공유 완료 · {published}"
                 build_detail.set_text(details)
                 await reload_entries()
-                on_generated(profile)
+                on_generated(monthly.profile)
         finally:
             timer.cancel()
             busy = False

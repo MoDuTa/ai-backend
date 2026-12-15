@@ -49,17 +49,13 @@ from ai_backend.features.neighbor_usage import (
 )
 from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
 from ai_backend.features.registry import (
-    DAEJEON_LABELS,
-    DAEJEON_REQUIRED,
     DEFAULT_FEATURES,
-    FEATURE_LABELS,
     GROUP_OUTPUT_COLUMNS,
     NEIGHBOR_GROUPS,
     RECENT_GROUPS,
     RECENT_INPUT_GROUPS,
     RENTAL_COUNTS,
     RENTAL_PROFILE_GROUPS,
-    REQUIRED_LABELS,
     TARGET_EVIDENCE_FILES,
 )
 from ai_backend.features.sharing_policy import srtm_local_only
@@ -338,27 +334,7 @@ def build_monthly_dataset(
         drive, month, custom_keys=requested, region=region,
         check_status=include_estimated_zeros,
     )
-    labels = DAEJEON_LABELS if daejeon else FEATURE_LABELS | {
-        key: recipe.label for key, recipe in inputs.custom.items()
-    }
-    if unknown := set(requested) - labels.keys():
-        raise ValueError(f"지원하지 않는 피처입니다. {', '.join(sorted(unknown))}")
-    if inputs.missing_required:
-        required = DAEJEON_REQUIRED if daejeon else REQUIRED_LABELS
-        missing = ", ".join(required[key] for key in inputs.missing_required)
-        raise ValueError(f"선택한 월의 필수 입력을 사용할 수 없습니다. {missing}")
-    missing_features = [key for key in requested if key not in inputs.files]
-    if legacy:
-        missing_features = [key for key in missing_features if key != "precipitation"]
-    if missing_features:
-        missing = ", ".join(
-            f"{labels[key]} ({inputs.custom_errors[key]})"
-            if key in inputs.custom_errors
-            else labels[key]
-            for key in missing_features
-        )
-        raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
-    selected = tuple(key for key in labels if key in requested and key in inputs.files)
+    selected = inputs.select_features(requested, legacy=legacy)
     parent = regional_output(output_dir, region)
     if not legacy or include_estimated_zeros:
         parent /= feature_profile(selected, include_estimated_zeros=include_estimated_zeros)

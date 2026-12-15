@@ -3,17 +3,13 @@
 import argparse
 import errno
 from collections.abc import Callable
-from contextlib import closing
 from dataclasses import asdict, replace
-from datetime import date, timedelta
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from socket import create_connection
-from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.parse import urlsplit
 
 import duckdb
-import pyarrow.parquet as pq
 from prefect import flow, task
 from prefect.cache_policies import NO_CACHE
 from prefect.runtime import flow_run, task_run
@@ -23,22 +19,8 @@ from prefect.settings import (
     temporary_settings,
 )
 
-from ai_backend.features import local_data
-from ai_backend.features.build_monthly_dataset import build_monthly_dataset
-from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
-from ai_backend.features.dataset_sharing import publish_monthly_dataset
-from ai_backend.features.monthly_inputs import PRESSURE_RELEASE, find_month_inputs
-from ai_backend.features.monthly_quality import read_quality, read_report
-from ai_backend.features.regions import SEOUL, nationwide_destination
-from ai_backend.features.registry import (
-    FEATURE_LABELS,
-    INVENTORY_COUNTS,
-    RECENT_INPUT_GROUPS,
-    RECENT_USAGE,
-    RENTAL_COUNTS,
-    REQUIRED_LABELS,
-    SDOT_FEATURE_FILE,
-)
+from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
@@ -48,17 +30,6 @@ from ai_backend.flows.workflow_state import (
 )
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.output_lock import output_lock
-from ai_backend.preprocessing.recent_usage import build_recent_usage
-from ai_backend.preprocessing.rental_10min import (
-    csv_streams,
-    input_files,
-    publish,
-    stage_counts,
-    write_months,
-)
-from ai_backend.preprocessing.sdot import refresh_foot_traffic
-from ai_backend.scratch import scratch_root
-from ai_backend.training.build_targets import ESTIMATED_TARGET_BASIS
 from ai_backend.training.evaluate_model_c import (
     restore_catboost,
     restore_random_forest,
@@ -142,131 +113,29 @@ def run_stage(
     return message
 
 
-def aggregate_rental_month(drive: Path, month: str) -> None:
-    first = date.fromisoformat(f"{month}-01")
-    before = first - timedelta(days=1)
-    root = drive / "raw/bike/seoul/rental_history"
-    folders = [root / str(year) for year in sorted({before.year, first.year})]
-    paths = input_files([folder for folder in folders if folder.is_dir()])
-    # 직전 달 원본이 있는 경우 해당 달 대여분의 반납도 포함합니다.
-    previous = before.isoformat()[:7]
-    with closing(
-        csv_streams(paths, months={previous}, require_months=False)
-    ) as streams:
-        with_previous = next(streams, None) is not None
-    sources = {month, previous} if with_previous else {month}
-    january = first if first.month == 1 and with_previous else None
-    with TemporaryDirectory(prefix="workflow-rentals-", dir=scratch_root()) as scratch:
-        work = Path(scratch)
-        versions = file_versions(tuple(paths))
-        months = stage_counts(
-            paths, work, 250_000, month, month, january=january, source_months=sources
-        )
-        if month not in months:
-            raise ValueError(f"{month} 원본에서 정제할 대여·반납 실적이 없습니다.")
-        outputs = write_months(work, months)
-        if file_versions(tuple(paths)) != versions:
-            raise ValueError("대여·반납 집계 중 원본이 변경됐습니다.")
-        publish(outputs, drive / RENTAL_COUNTS, False)
-
-
 @task(name="월별 원본 정제", task_run_name="정제 {month}", **IO_TASK)
 def prepare_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> None:
-    drive = Path(request.drive)
-
     def work() -> tuple[bool, str]:
-        rental = drive / RENTAL_COUNTS / f"{month}.parquet"
-        sdot = drive / SDOT_FEATURE_FILE.format(month=month)
-        created = []
-        if not rental.exists() and request.prepare_missing:
-            aggregate_rental_month(drive, month)
-            created.append("10분 대여·반납")
-        if (
-            request.prepare_missing
-            and set(request.features).intersection(RECENT_INPUT_GROUPS)
-            and not (drive / RECENT_USAGE.format(month=month)).exists()
-        ):
-            build_recent_usage(drive, month)
-            created.append("직전 10·30·60분 대여·반납량")
-        if "population_sdot" in request.features and refresh_foot_traffic(
-            drive, month, sdot.parent.parent, prepare_missing=request.prepare_missing
-        ):
-            created.append("S-DoT")
-        inputs = find_month_inputs(drive, month, custom_keys=request.features, check_status=request.include_estimated_zeros)
-        missing = {*REQUIRED_LABELS, *request.features} - inputs.files.keys()
-        if missing:
-            labels = (
-                REQUIRED_LABELS
-                | FEATURE_LABELS
-                | {key: recipe.label for key, recipe in inputs.custom.items()}
-            )
-            raise ValueError(
-                f"{month}에 사용할 입력을 확인하세요. {', '.join(labels.get(key, key) for key in sorted(missing))}"
-            )
-        if request.include_estimated_zeros and "rental_status" not in inputs.files:
-            raise ValueError(inputs.custom_errors["rental_status"])
-        return not created, "정제 완료 · " + ", ".join(
-            created
-        ) if created else "현재 정제 자료 확인"
+        created = request.monthly.prepare(month)
+        if created:
+            return False, "정제 완료 · " + ", ".join(created)
+        return True, "현재 정제 자료 확인"
 
     run_stage(job, f"prepare:{month}", work)
 
 
-def month_folder(request: WorkflowRequest, month: str) -> Path:
-    return Path(request.datasets) / request.profile / month
-
-
 def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> None:
-    if "pressure" in request.features and manifest.get("pressure_release") != PRESSURE_RELEASE:
-        raise ValueError(f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
-    if (manifest.get("target_basis") == ESTIMATED_TARGET_BASIS) != request.include_estimated_zeros:
-        raise ValueError(f"{month} 기존 학습셋의 추정 0건 포함 여부가 요청과 다릅니다.")
-    drive = Path(request.drive)
-    inputs = find_month_inputs(drive, month, custom_keys=request.features, check_status=request.include_estimated_zeros)
-    keys = (*REQUIRED_LABELS, *request.features)
-    if any(key not in inputs.files for key in keys):
-        raise ValueError(f"{month} 학습셋의 입력을 현재 Drive에서 확인할 수 없습니다.")
-    paths = inputs.dataset_source_paths(
-        request.features, include_estimated_zeros=request.include_estimated_zeros
-    )
-    versions = file_versions(paths)
-    current = {local_data.source_name(path, drive): checksum(path) for path in paths}
-    stored = manifest.get("source_versions", [])
-    recorded = {}
-    if isinstance(stored, list):
-        for item in stored:
-            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-                break
-            name = item["path"]
-            if name not in current and (
-                moved := nationwide_destination(PurePosixPath(name), SEOUL)
-            ):
-                name = moved.as_posix()
-            if name in recorded:
-                break
-            recorded[name] = item.get("sha256")
-        else:
-            if file_versions(paths) == versions and current == recorded:
-                return
-    raise ValueError(
-        f"{month} 기존 학습셋의 입력 버전을 확인할 수 없습니다. "
-        "해당 산출물을 확인하거나 새 학습셋 폴더에서 실행하세요."
-    )
+    """기존 호출부도 월별 처리와 같은 기준으로 입력 판본을 확인한다."""
+    request.monthly.matching_sources(month, manifest)
 
 
 @task(name="월별 학습셋 생성", task_run_name="학습셋 {month}", **IO_TASK)
 def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> None:
     def work() -> tuple[bool, str]:
-        folder = month_folder(request, month)
-        if folder.exists():
-            matching_sources(
-                request, month, read_report(folder / "manifest.json", preserve_io=True)
-            )
+        result = request.monthly.generate(month)
+        if result is None:
             return True, "기존 학습셋의 입력 체크섬 일치"
-        features, targets = build_monthly_dataset(
-            Path(request.drive), Path(request.datasets), month, request.features,
-            include_estimated_zeros=request.include_estimated_zeros,
-        )
+        features, targets = result
         return False, f"피처 {features:,}행 · 정답 {targets:,}행"
 
     run_stage(job, f"dataset:{month}", work)
@@ -278,33 +147,7 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
     prior = job.read()["steps"][key].get("message")
 
     def work() -> tuple[bool, str]:
-        folder = month_folder(request, month)
-        manifest = read_report(folder / "manifest.json", preserve_io=True)
-        quality = read_quality(folder / "quality.json", preserve_io=True)
-        files = (folder / "features.parquet", folder / "targets.parquet")
-        if (
-            not quality
-            or manifest.get("month") != month
-            or set(manifest.get("feature_groups", ())) != set(request.features)
-            or not all(path.is_file() for path in files)
-        ):
-            raise ValueError(
-                f"{month} 학습셋 파일 또는 품질 기록이 불완전합니다. {folder}"
-            )
-        versions = file_versions(files)
-        dataset_id = dataset_checksum(files)
-        rows = tuple(pq.read_metadata(path).num_rows for path in files)
-        if (
-            dataset_id != manifest.get("dataset_id")
-            or dataset_id != quality["dataset_id"]
-            or rows != (manifest.get("feature_rows"), manifest.get("target_rows"))
-            or rows != (quality.get("feature_rows"), quality.get("target_rows"))
-            or not all(rows)
-            or file_versions(files) != versions
-        ):
-            raise ValueError(
-                f"{month} 학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다."
-            )
+        dataset_id = request.monthly.verify(month)
         return prior == dataset_id, dataset_id
 
     return run_stage(job, key, work)
@@ -317,13 +160,7 @@ def share_month(
     def work() -> tuple[bool, str]:
         if "elevation" in request.features:
             return False, "대여소 고도 포함 · 로컬 전용"
-        published = publish_monthly_dataset(
-            month_folder(request, month),
-            Path(request.datasets),
-            Path(request.drive),
-            expected_id=dataset_id,
-        )
-        return False, str(published)
+        return False, str(request.monthly.publish(month, dataset_id))
 
     run_stage(job, f"share:{month}", work)
 

@@ -18,6 +18,7 @@ from ai_backend.features.dataset_catalog import list_datasets
 from ai_backend.features.drive_catalog import seed
 from ai_backend.features.monthly_inputs import find_month_inputs
 from ai_backend.features.registry import DAEJEON_LABELS, GROUP_OUTPUT_COLUMNS
+from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.preprocessing import daejeon_srtm, seoul_srtm
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
 from ai_backend.ui.data_workspace import dataset_workspace
@@ -139,6 +140,73 @@ def drive(tmp_path: Path):
     dc.with_name("comparison.csv").touch()
     (dc.parent.parent / "summary.csv").touch()
     return root
+
+
+def test_monthly_pipeline_separates_regions_and_rechecks_sources(drive, tmp_path, monkeypatch):
+    def reject_seoul(*args, **kwargs):
+        pytest.fail("대전 요청에서 서울 원본에 접근했습니다.")
+
+    monkeypatch.setattr("ai_backend.flows.monthly_pipeline.prepare_seoul_inputs", reject_seoul)
+    out = tmp_path / "sets"
+    plan = MonthlyPipeline(drive, out, ("dc",), "daejeon")
+    seoul = MonthlyPipeline(drive, out, ("dc",), "seoul")
+    assert plan.prepare(MONTH) == []
+    assert plan.generate(MONTH) == (3 * 144 * 30, 1)
+    assert plan.generate(MONTH) is None
+    with pytest.raises(ValueError, match="카탈로그"):
+        plan.generate(MONTH, expected_catalog="changed")
+    with pytest.raises(FileExistsError):
+        plan.generate(MONTH, reuse=False)
+    dataset_id = plan.verify(MONTH)
+    published = plan.publish(MONTH, dataset_id)
+    assert published == drive.resolve() / "regions/daejeon/training_sets/features-dc" / MONTH
+    assert plan.publish(MONTH, dataset_id) == published
+    assert not seoul.folder(MONTH).exists()
+    assert not (drive / "training_sets").exists()
+    assert not (drive / "processed").exists()
+
+    # 이전 서울 학습셋은 지역 항목이 없다. 대전 폴더에 있더라도 재사용할 수 없다.
+    path = plan.folder(MONTH) / "manifest.json"
+    original = path.read_bytes()
+    record = json.loads(original)
+    del record["region"]
+    path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="지역"):
+        plan.generate(MONTH)
+    with pytest.raises(ValueError, match="지역"):
+        plan.verify(MONTH)
+    with pytest.raises(ValueError, match="지역"):
+        plan.publish(MONTH, dataset_id)
+    path.write_bytes(original)
+    record = json.loads(original)
+    record["feature_groups"] = ["sd"]
+    path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="피처 조합"):
+        plan.generate(MONTH)
+    path.write_bytes(original)
+    target = source_path(drive, "targets", MONTH).with_name("manifest.json")
+    target.write_bytes(target.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="입력 버전"):
+        plan.generate(MONTH)
+
+
+def test_daejeon_pipeline_rejects_seoul_options_and_missing_gap_policy(drive, tmp_path):
+    out = tmp_path / "sets"
+    with pytest.raises(ValueError, match="자동 정제"):
+        MonthlyPipeline(drive, out, (), "daejeon", prepare_missing=True)
+    with pytest.raises(ValueError, match="기록 기반"):
+        MonthlyPipeline(drive, out, (), "daejeon", include_estimated_zeros=True)
+    with pytest.raises(ValueError, match="지역"):
+        MonthlyPipeline(drive, out, (), "unknown")
+    with pytest.raises(ValueError, match="피처"):
+        MonthlyPipeline(drive, out, ("population_sdot",), "daejeon").prepare(MONTH)
+    target = source_path(drive, "targets", MONTH).with_name("manifest.json")
+    record = json.loads(target.read_bytes())
+    del record["gap_policy"]
+    target.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="분할별 공백"):
+        MonthlyPipeline(drive, out, (), "daejeon").prepare(MONTH)
+    assert not out.exists()
 
 
 def test_dc_selection_and_region_isolation(drive, tmp_path):

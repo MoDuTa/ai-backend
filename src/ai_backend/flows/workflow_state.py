@@ -11,8 +11,10 @@ from time import sleep
 from uuid import uuid4
 
 from ai_backend.features.custom_features import load_custom_features
-from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
+from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.features.regions import SEOUL
 from ai_backend.features.registry import FEATURE_LABELS
+from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.model_c_metrics import normalize_selection_metric
 from ai_backend.training.run_history import Operator
@@ -70,8 +72,20 @@ class WorkflowRequest:
         )
 
     @property
+    def monthly(self) -> MonthlyPipeline:
+        # 학습까지 실행하는 기존 요청은 서울 전용이다. 월별 처리만 지역별로 분리한다.
+        return MonthlyPipeline(
+            drive=Path(self.drive),
+            datasets=Path(self.datasets),
+            features=tuple(self.features),
+            region=SEOUL,
+            prepare_missing=self.prepare_missing,
+            include_estimated_zeros=self.include_estimated_zeros,
+        )
+
+    @property
     def profile(self) -> str:
-        return feature_profile(self.features, include_estimated_zeros=self.include_estimated_zeros)
+        return self.monthly.profile
 
     @property
     def operator(self) -> Operator:

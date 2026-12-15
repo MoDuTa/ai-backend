@@ -1,0 +1,214 @@
+"""월별 데이터 준비·재사용·검증·공유. Prefect 실행 기록이나 모델 학습과 독립적이다."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+import pyarrow.parquet as pq
+
+from ai_backend.features import local_data
+from ai_backend.features.build_monthly_dataset import BuildStage, build_monthly_dataset
+from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
+from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
+from ai_backend.features.dataset_sharing import publish_monthly_dataset
+from ai_backend.features.drive_catalog import read_catalog
+from ai_backend.features.monthly_inputs import (
+    PRESSURE_RELEASE,
+    MonthInputs,
+    find_month_inputs,
+)
+from ai_backend.features.monthly_quality import read_quality, read_report
+from ai_backend.features.regions import (
+    DAEJEON,
+    SEOUL,
+    nationwide_destination,
+    regional_output,
+)
+from ai_backend.flows.seoul_preparation import prepare_seoul_inputs
+from ai_backend.training.build_targets import (
+    ESTIMATED_TARGET_BASIS,
+    RECORDED_TARGET_BASIS,
+)
+
+
+@dataclass(frozen=True)
+class MonthlyPipeline:
+    drive: Path
+    datasets: Path
+    features: tuple[str, ...]
+    region: str
+    prepare_missing: bool = False
+    include_estimated_zeros: bool = False
+
+    def __post_init__(self) -> None:
+        if self.region not in (SEOUL, DAEJEON):
+            raise ValueError("이 지역은 월별 학습셋 생성을 지원하지 않습니다.")
+        if self.region == DAEJEON:
+            if self.include_estimated_zeros:
+                raise ValueError("대전은 기록 기반 정답만 지원합니다.")
+            if self.prepare_missing:
+                raise ValueError(
+                    "대전은 정제된 입력이 필요합니다. 자동 정제를 해제하세요."
+                )
+
+    @property
+    def profile(self) -> str:
+        return feature_profile(
+            self.features, include_estimated_zeros=self.include_estimated_zeros
+        )
+
+    @property
+    def output(self) -> Path:
+        return regional_output(self.datasets, self.region)
+
+    def folder(self, month: str) -> Path:
+        if not MONTH_PATTERN.fullmatch(month):
+            raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
+        return self.output / self.profile / month
+
+    def _inputs(self, month: str) -> MonthInputs:
+        inputs = find_month_inputs(
+            self.drive,
+            month,
+            custom_keys=self.features,
+            region=self.region,
+            check_status=self.include_estimated_zeros,
+        )
+        inputs.select_features(self.features)
+        if self.include_estimated_zeros and "rental_status" not in inputs.files:
+            raise ValueError(inputs.custom_errors["rental_status"])
+        return inputs
+
+    def prepare(self, month: str) -> list[str]:
+        """지역별로 필요한 전처리만 수행한 뒤 생성에 쓸 입력을 확인한다."""
+        created = []
+        if self.region == SEOUL:
+            created = prepare_seoul_inputs(
+                self.drive, month, self.features, prepare_missing=self.prepare_missing
+            )
+        self._inputs(month)
+        return created
+
+    def _check_manifest(self, month: str, manifest: dict) -> None:
+        if manifest.get("region", SEOUL) != self.region:
+            raise ValueError(f"{month} 기존 학습셋의 지역이 다릅니다.")
+        if manifest.get("month") != month or set(
+            manifest.get("feature_groups", ())
+        ) != set(self.features):
+            raise ValueError(f"{month} 기존 학습셋의 월 또는 피처 조합이 다릅니다.")
+        if (
+            self.region == DAEJEON
+            and manifest.get("target_basis") != RECORDED_TARGET_BASIS
+        ):
+            raise ValueError("대전은 기록 기반 정답만 지원합니다.")
+        if (
+            manifest.get("target_basis") == ESTIMATED_TARGET_BASIS
+        ) != self.include_estimated_zeros:
+            raise ValueError(
+                f"{month} 기존 학습셋의 추정 0건 포함 여부가 요청과 다릅니다."
+            )
+        if (
+            "pressure" in self.features
+            and manifest.get("pressure_release") != PRESSURE_RELEASE
+        ):
+            raise ValueError(
+                f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요."
+            )
+
+    def matching_sources(self, month: str, manifest: dict) -> None:
+        self._check_manifest(month, manifest)
+        drive = self.drive
+        inputs = self._inputs(month)
+        paths = inputs.dataset_source_paths(
+            self.features, include_estimated_zeros=self.include_estimated_zeros
+        )
+        versions = file_versions(paths)
+        current = {
+            local_data.source_name(path, drive): checksum(path) for path in paths
+        }
+        stored = manifest.get("source_versions", [])
+        recorded = {}
+        if isinstance(stored, list):
+            for item in stored:
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                    break
+                name = item["path"]
+                if name not in current and (
+                    moved := nationwide_destination(PurePosixPath(name), self.region)
+                ):
+                    name = moved.as_posix()
+                if name in recorded:
+                    break
+                recorded[name] = item.get("sha256")
+            else:
+                if file_versions(paths) == versions and current == recorded:
+                    return
+        raise ValueError(
+            f"{month} 기존 학습셋의 입력 버전을 확인할 수 없습니다. "
+            "해당 산출물을 확인하거나 새 학습셋 폴더에서 실행하세요."
+        )
+
+    def generate(
+        self,
+        month: str,
+        *,
+        reuse: bool = True,
+        progress: Callable[[BuildStage], None] | None = None,
+        expected_catalog: str | None = None,
+    ) -> tuple[int, int] | None:
+        """입력 버전이 같은 기존 월은 재사용하고, 새 월은 피처·정답 행 수를 반환한다."""
+        folder = self.folder(month)
+        if reuse and folder.exists():
+            manifest = read_report(folder / "manifest.json", preserve_io=True)
+            if expected_catalog is not None and (
+                manifest.get("regional_catalog_sha256") != expected_catalog
+                or read_catalog(self.drive, self.region).digest != expected_catalog
+            ):
+                raise ValueError("기존 학습셋과 요청의 지역 카탈로그 버전이 다릅니다.")
+            self.matching_sources(month, manifest)
+            return None
+        return build_monthly_dataset(
+            self.drive,
+            self.datasets,
+            month,
+            self.features,
+            region=self.region,
+            include_estimated_zeros=self.include_estimated_zeros,
+            progress=progress,
+            expected_catalog=expected_catalog,
+        )
+
+    def verify(self, month: str) -> str:
+        folder = self.folder(month)
+        manifest = read_report(folder / "manifest.json", preserve_io=True)
+        self._check_manifest(month, manifest)
+        quality = read_quality(folder / "quality.json", preserve_io=True)
+        files = (folder / "features.parquet", folder / "targets.parquet")
+        if not quality or not all(path.is_file() for path in files):
+            raise ValueError(
+                f"{month} 학습셋 파일 또는 품질 기록이 불완전합니다. {folder}"
+            )
+        versions = file_versions(files)
+        dataset_id = dataset_checksum(files)
+        rows = tuple(pq.read_metadata(path).num_rows for path in files)
+        if (
+            dataset_id != manifest.get("dataset_id")
+            or dataset_id != quality["dataset_id"]
+            or rows != (manifest.get("feature_rows"), manifest.get("target_rows"))
+            or rows != (quality.get("feature_rows"), quality.get("target_rows"))
+            or not all(rows)
+            or file_versions(files) != versions
+        ):
+            raise ValueError(
+                f"{month} 학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다."
+            )
+        return dataset_id
+
+    def publish(self, month: str, dataset_id: str) -> Path:
+        return publish_monthly_dataset(
+            self.folder(month),
+            self.output,
+            self.drive,
+            expected_id=dataset_id,
+            region=self.region,
+        )

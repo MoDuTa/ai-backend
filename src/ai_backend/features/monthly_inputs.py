@@ -20,6 +20,9 @@ from ai_backend.features.dataset_catalog import (
 )
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.features.registry import (
+    DAEJEON_LABELS,
+    DAEJEON_REQUIRED,
+    FEATURE_LABELS,
     HOLIDAY_FILES,
     NEARBY_TRANSIT,
     NEIGHBOR_GROUPS,
@@ -141,15 +144,51 @@ class MonthInputs:
     custom: dict[str, CustomFeature] = field(default_factory=dict)
     custom_errors: dict[str, str] = field(default_factory=dict)
     dependencies: dict[str, tuple[Path, ...]] = field(default_factory=dict)
+    region: str = SEOUL
+
+    @property
+    def required_labels(self) -> dict[str, str]:
+        return DAEJEON_REQUIRED if self.region == DAEJEON else REQUIRED_LABELS
+
+    @property
+    def feature_labels(self) -> dict[str, str]:
+        if self.region == DAEJEON:
+            return DAEJEON_LABELS
+        return FEATURE_LABELS | {key: recipe.label for key, recipe in self.custom.items()}
 
     @property
     def missing_required(self) -> tuple[str, ...]:
-        return tuple(key for key in REQUIRED_LABELS if key not in self.files)
+        return tuple(key for key in self.required_labels if key not in self.files)
+
+    def select_features(
+        self, requested: tuple[str, ...], *, legacy: bool = False
+    ) -> tuple[str, ...]:
+        """화면과 워크플로우가 같은 지역의 필수 입력과 피처 순서를 사용한다."""
+        labels = self.feature_labels
+        if unknown := set(requested) - labels.keys():
+            raise ValueError(f"지원하지 않는 피처입니다. {', '.join(sorted(unknown))}")
+        if self.missing_required:
+            missing = ", ".join(
+                self._missing_label(key, self.required_labels) for key in self.missing_required
+            )
+            raise ValueError(f"선택한 월의 필수 입력을 사용할 수 없습니다. {missing}")
+        missing_features = [
+            key for key in requested if key not in self.files
+            and not (legacy and key == "precipitation")
+        ]
+        if missing_features:
+            missing = ", ".join(self._missing_label(key, labels) for key in missing_features)
+            raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
+        return tuple(key for key in labels if key in requested and key in self.files)
+
+    def _missing_label(self, key: str, labels: dict[str, str]) -> str:
+        reason = self.custom_errors.get(key)
+        return f"{labels[key]} ({reason})" if reason else labels[key]
 
     def dataset_source_paths(
         self, features: tuple[str, ...], *, include_estimated_zeros: bool = False
     ) -> tuple[Path, ...]:
-        keys = (*REQUIRED_LABELS, "target_evidence", *features)
+        keys = (*self.required_labels, "target_evidence", *features)
         if include_estimated_zeros:
             if "rental_status" not in self.files:
                 raise ValueError(self.custom_errors.get("rental_status", "10분 집계와 판정표를 확인하세요."))
@@ -224,7 +263,7 @@ def find_month_inputs(
         from ai_backend.features.daejeon_monthly import discover
 
         files, errors = discover(root, start, custom_keys)
-        return MonthInputs(start, end, files, custom_errors=errors)
+        return MonthInputs(start, end, files, custom_errors=errors, region=region)
     if region != SEOUL:
         raise ValueError("이 지역은 월별 학습셋 생성을 지원하지 않습니다.")
     previous_day = start - timedelta(days=1)
