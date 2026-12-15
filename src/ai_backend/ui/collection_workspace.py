@@ -1,16 +1,20 @@
-"""Read-only collection monitoring for both cities in the training dashboard."""
+"""서울·대전 수집 현황과 누락 복구 요청."""
 
+import asyncio
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from nicegui import run, ui
 
 from ai_backend.collection.audit import REGIONS, timestamp
 from ai_backend.collection.public_status import read_public_day
+from ai_backend.collection.recovery import check_dates
 from ai_backend.collection.sources import KST
 from ai_backend.features.regions import REGION_LABELS
+from ai_backend.ui import recovery_client
 
+POLL_SECONDS = 10
 KINDS = {
     "inventory": "실시간 재고",
     "weather": "기상 실황·초단기예보",
@@ -162,6 +166,150 @@ def _history(rows):
         details.on_value_change(change_columns)
 
 
+def _recovery(day, refresh):
+    """선택 날짜를 종료일로 사용하고, 실행 중에는 요청 범위를 고정한다."""
+    running = False
+
+    def show_report(report):
+        titles = {
+            "kind": "수집 항목",
+            "missing": "최초 누락",
+            "verified": "복구 확인",
+            "unavailable": "과거 조회 불가",
+            "failed": "실패",
+            "deferred": "미시도",
+        }
+        with output:
+            ui.table(
+                columns=[
+                    {
+                        "name": k,
+                        "label": label,
+                        "field": k,
+                        "align": "left" if k == "kind" else "right",
+                    }
+                    for k, label in titles.items()
+                ],
+                rows=[
+                    {"kind": name, **counts}
+                    for name, counts in report["groups"].items()
+                ],
+                row_key="kind",
+            ).classes("w-full").mark("recovery-summary")
+            if report["remaining"]:
+                with ui.expansion("남은 누락 상세 · 시각과 격자").classes("w-full"):
+                    ui.table(
+                        columns=[
+                            {
+                                "name": "key",
+                                "field": "key",
+                                "label": "Drive 상대 경로",
+                                "align": "left",
+                            },
+                            {
+                                "name": "reason",
+                                "field": "reason",
+                                "label": "사유",
+                                "align": "left",
+                            },
+                        ],
+                        rows=[
+                            {"key": key, "reason": reason}
+                            for key, reason in report["remaining"].items()
+                        ],
+                        row_key="key",
+                        pagination=8,
+                    ).classes("w-full")
+
+    async def start_recovery():
+        nonlocal running
+        if running:
+            return
+        try:
+            end = date.fromisoformat(day.value or "")
+            start = end - timedelta(days=int(period.value) - 1)
+            check_dates(start, end, datetime.now(KST).date())
+        except (ValueError, OverflowError):
+            note.set_text(
+                "조회 날짜와 검사 기간을 오늘 포함 최근 7일 안으로 선택하세요."
+            )
+            return
+        running = True
+        for control in (button, day, period):
+            control.disable()
+        output.clear()
+        link.set_visibility(False)
+        progress.set_visibility(True)
+        interval = f"{start} ~ {end}"
+        note.set_text(f"{interval} · 복구 요청 중")
+        try:
+            run_id = await run.io_bound(recovery_client.dispatch, start, end)
+            if not run_id:
+                return
+            link.set_text(f"실행 #{run_id} ↗")
+            link.props(f'href="{ACTIONS}/runs/{run_id}"')
+            link.set_visibility(True)
+            note.set_text(f"{interval} · GitHub 실행 대기 중")
+            while not button.is_deleted:
+                await asyncio.sleep(POLL_SECONDS)
+                if button.is_deleted:
+                    return
+                state, report = await run.io_bound(recovery_client.status, run_id)
+                note.set_text(f"{interval} · {state}")
+                if report is not None:
+                    show_report(report)
+                    await refresh()
+                    break
+        except ValueError as exc:
+            note.set_text(str(exc))
+        except (KeyError, TypeError, OSError):
+            note.set_text(
+                "실행 상태를 읽지 못했습니다. Actions의 복구 실행 기록을 확인하세요."
+            )
+        finally:
+            running = False
+            if not button.is_deleted:
+                progress.set_visibility(False)
+                for control in (button, day, period):
+                    control.enable()
+
+    with ui.element("section").classes("cs-panel cs-recovery"):
+        with ui.element("div").classes("cs-heading"):
+            with ui.element("div"):
+                ui.html("<h3>누락 검사 및 복구</h3>")
+                ui.label(
+                    "서울·대전 Drive 원본 대조 · 지난 회차의 10분 재고는 누락 시각만 확인합니다."
+                ).classes("cs-note")
+            with ui.element("div").classes("cs-tools"):
+                period = ui.select(
+                    {1: "조회일 하루", **{n: f"조회일까지 {n}일" for n in range(2, 8)}},
+                    value=1,
+                    label="검사 기간",
+                ).props("outlined dense")
+                button = (
+                    ui.button(
+                        "누락 검사 및 자동 복구",
+                        icon="manage_search",
+                        on_click=start_recovery,
+                    )
+                    .props("unelevated no-caps")
+                    .mark("collection-recover")
+                )
+        with ui.element("div").classes("cs-tools"):
+            note = (
+                ui.label(
+                    "서울 정각 재고와 날씨는 조회 가능한 누락분만 요청합니다. 같은 기간을 다시 검사하면 남은 누락만 재시도합니다."
+                )
+                .classes("cs-note")
+                .props("role=status")
+            )
+            link = ui.link("실행 기록", ACTIONS, new_tab=True).classes("cs-link")
+            link.set_visibility(False)
+        progress = ui.linear_progress().props("indeterminate")
+        progress.set_visibility(False)
+        output = ui.column().classes("w-full")
+
+
 def collection_workspace():
     ui.add_css(
         Path(__file__).with_name("collection_workspace.css").read_text(encoding="utf-8")
@@ -283,6 +431,7 @@ def collection_workspace():
                 ui.button("새로고침", icon="refresh", on_click=lambda: refresh()).props(
                     "unelevated no-caps"
                 )
+        _recovery(day, lambda: refresh())
         results()
 
     async def refresh():

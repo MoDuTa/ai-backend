@@ -1,0 +1,64 @@
+name: 자동 수집 누락 검사 및 복구
+run-name: 누락 검사 및 복구 ${{ inputs.start }} ~ ${{ inputs.end }} (KST)
+on:
+  workflow_dispatch:
+    inputs:
+      start:
+        description: 시작일 (KST YYYY-MM-DD)
+        required: true
+        type: string
+      end:
+        description: 종료일 (KST YYYY-MM-DD)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: collection-recovery
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  recover:
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    env:
+      PYTHONPATH: src
+      DRIVE_FOLDER_ID: 1TUwuhZ4oDWf6Zz3I4EB4yj-B6Hn7LucK
+    steps:
+      - uses: actions/checkout@v5
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - name: rclone 준비
+        timeout-minutes: 2
+        run: |
+          if ! command -v rclone >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y rclone
+          fi
+      - name: 원격 Drive 대조 및 누락분 수집·재검사
+        env:
+          START_DAY: ${{ inputs.start }}
+          END_DAY: ${{ inputs.end }}
+          RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG }}
+          SEOUL_API_KEY: ${{ secrets.SEOUL_API_KEY }}
+          DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
+        run: |
+          umask 077
+          export RCLONE_CONFIG="$RUNNER_TEMP/recovery.conf"
+          trap 'rm -f "$RCLONE_CONFIG"' EXIT
+          printf '%s\n' "$RCLONE_CONFIG_CONTENT" > "$RCLONE_CONFIG"
+          unset RCLONE_CONFIG_CONTENT
+          python3 -m ai_backend.collection.recovery --start "$START_DAY" --end "$END_DAY" --report "$RUNNER_TEMP/recovery.json"
+      - name: 복구 결과 보관
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/recovery.json
+          if-no-files-found: error
+          retention-days: 14
