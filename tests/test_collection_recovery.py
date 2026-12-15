@@ -162,8 +162,10 @@ def test_drive_lookup_handles_same_name_directories_and_errors(monkeypatch):
         other,
     }
     monkeypatch.setattr(recovery, "rclone", Mock(side_effect=OSError()))
-    with pytest.raises(OSError):
-        recovery.recover("root", {key: Mock()}, NOW)
+    read = Mock()
+    report = recovery.recover("root", {key: read}, NOW)
+    assert report["status"] == "lookup_failed"
+    read.assert_not_called()
 
 
 def test_missing_only_and_post_upload_confirmation(monkeypatch):
@@ -381,3 +383,56 @@ def test_inventory_cli_enables_retries(monkeypatch, tmp_path):
     )
     realtime.main()
     assert mock.call_args.kwargs["retry_inventory"] is True
+
+
+@pytest.mark.parametrize(
+    ("stage", "phase"), [("initial", "최초 조회"), ("final", "업로드 후 재조회")]
+)
+def test_lookup_failure_report_and_dashboard(tmp_path, monkeypatch, stage, phase):
+    import subprocess
+    import sys
+
+    today = str(datetime.now(KST).date())
+    report = tmp_path / "recovery.json"
+    summary = tmp_path / "summary.md"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["recovery", "--start", today, "--end", today, "--report", str(report)],
+    )
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("DRIVE_FOLDER_ID", "root")
+    monkeypatch.setattr(
+        recovery, "plan", lambda *_: {"seoul/station_info/example.json.gz": pages}
+    )
+    responses = [subprocess.CalledProcessError(3, "private-command")]
+    if stage == "final":
+        responses.insert(0, set())
+    monkeypatch.setattr(recovery, "present", Mock(side_effect=responses))
+    transfer = Mock()
+    monkeypatch.setattr(recovery, "upload", transfer)
+    with pytest.raises(SystemExit) as exit_info:
+        recovery.main()
+    assert exit_info.value.code == 1
+    assert transfer.call_count == int(stage == "final")
+    data = json.loads(report.read_text(encoding="utf8"))
+    assert data["stage"] == stage and data["status"] == "lookup_failed"
+    assert data["groups"] == data["remaining"] == {}
+    assert phase in data["message"] and "private-command" not in report.read_text(
+        encoding="utf8"
+    )
+    assert data["message"] in summary.read_text(encoding="utf8")
+    monkeypatch.setattr(
+        client,
+        "_request",
+        Mock(
+            side_effect=[
+                {"status": "completed", "run_attempt": 1, "conclusion": "failure"},
+                {"artifacts": [{"name": "recovery-123-1", "id": 1, "expired": False}]},
+                "https://example.invalid/zip",
+            ]
+        ),
+    )
+    monkeypatch.setattr(client, "_download", lambda _: data)
+    with pytest.raises(ValueError, match=phase):
+        client.status(123)

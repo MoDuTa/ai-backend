@@ -111,6 +111,8 @@ def status(run_id):
             "복구 결과가 없습니다. Actions에서 실행 오류나 취소 여부를 확인하세요."
         )
     report = _download(_request(f"/artifacts/{int(result['id'])}/zip"))
+    if report.get("status") == "lookup_failed":
+        raise ValueError(report["message"])
     if not set(report["groups"]).issubset(LABELS.values()):
         raise ValueError("보고서의 수집 항목이 올바르지 않습니다.")
     message = (

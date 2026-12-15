@@ -103,9 +103,35 @@ def upload(root, directory):
     )
 
 
+def lookup_failure(stage, error):
+    # rclone 예외에는 경로, 인증 설정 등이 들어갈 수 있어 원문은 공개하지 않는다.
+    phase = "최초 조회" if stage == "initial" else "업로드 후 재조회"
+    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
+        reason = "조회 시간 초과"
+    elif isinstance(error, subprocess.CalledProcessError):
+        reason = f"rclone 종료 코드 {error.returncode}"
+    elif isinstance(error, OSError):
+        reason = "rclone 실행 오류"
+    else:
+        reason = "수집 폴더 또는 목록 형식 오류"
+    return {
+        "status": "lookup_failed",
+        "stage": stage,
+        "message": f"Drive {phase} 실패 ({reason}). 파일 상태를 확정할 수 없습니다.",
+        "groups": {},
+        "remaining": {},
+    }
+
+
+LOOKUP_ERRORS = (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError)
+
+
 def recover(root, expected, now, *, budget_seconds=2400):
     until = time.monotonic() + budget_seconds
-    before = present(root, expected)
+    try:
+        before = present(root, expected)
+    except LOOKUP_ERRORS as error:
+        return lookup_failure("initial", error)
     missing = expected.keys() - before
     pending = [(key, read) for key, read in expected.items() if key in missing and read]
     attempted = set()
@@ -132,7 +158,10 @@ def recover(root, expected, now, *, budget_seconds=2400):
                         failed.setdefault(key, "Drive 전송 실패")
 
     # 전송 명령의 성공만으로 복구 완료로 집계하지 않는다.
-    verified = present(root, missing) if missing else set()
+    try:
+        verified = present(root, missing) if missing else set()
+    except LOOKUP_ERRORS as error:
+        return lookup_failure("final", error)
     groups = {}
     for prefix, label in LABELS.items():
         keys = {key for key in missing if key.startswith(prefix + "/")}
@@ -178,6 +207,13 @@ def main():
         checked_at=datetime.now(KST).isoformat(),
     )
     args.report.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+    if result.get("status") == "lookup_failed":
+        message = result["message"]
+        print(message)
+        if os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+                print(message, file=out)
+        raise SystemExit(1)
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
             print(f"### {args.start} ~ {args.end} (KST) Drive 대조 결과", file=out)
