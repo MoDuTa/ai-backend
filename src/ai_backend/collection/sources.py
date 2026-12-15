@@ -3,8 +3,13 @@
 import json
 import os
 import time
+from concurrent.futures import Future
+from contextlib import suppress
+from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from http.client import IncompleteRead
+from socket import SHUT_RDWR
+from threading import Thread
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
@@ -21,6 +26,43 @@ class SourceError(Exception):
     """URL에 포함된 인증 정보는 오류 로그에 쓰지 않는다."""
 
 
+def _read_json(opener, url, timeout):
+    """복구 중에는 연결부터 본문 해석까지 같은 마감 시각을 적용한다."""
+    if remaining_seconds() is None:
+        with opener(url, timeout=timeout) as response:
+            return json.load(response)
+
+    # urlopen의 timeout은 개별 I/O에만 적용된다. 조금씩 계속 오는 응답도
+    # 복구 워커와 보고서 작성을 붙잡지 않도록 HTTP 읽기만 분리한다.
+    result = Future()
+    response = None
+
+    def read():
+        nonlocal response
+        try:
+            remaining_seconds()
+            with opener(url, timeout=timeout) as response:
+                remaining_seconds()
+                body = json.load(response)
+        except BaseException as error:  # noqa: BLE001 - 호출 스레드에서 원래 예외를 다시 발생시킨다.
+            result.set_exception(error)
+        else:
+            result.set_result(body)
+
+    # 풀의 종료 대기에 포함되지 않으며 파일 저장은 호출자만 수행한다.
+    Thread(target=copy_context().run, args=(read,), daemon=True).start()
+    try:
+        body = result.result(timeout=remaining_seconds())
+        remaining_seconds()  # 마감과 응답 완료가 겹친 경우도 저장하지 않는다.
+        return body
+    except TimeoutError:
+        # 다른 스레드에서 close()하면 읽기 잠금을 기다릴 수 있다.
+        # urllib 소켓이 열려 있으면 수신을 깨우고 close는 위의 with에 맡긴다.
+        with suppress(AttributeError, OSError):
+            response.fp.raw._sock.shutdown(SHUT_RDWR)
+        raise
+
+
 def fetch(url, open_url=None, *, deadline=None):
     for attempt in range(3):
         timeout = min(15, remaining_seconds() or 15)
@@ -30,8 +72,7 @@ def fetch(url, open_url=None, *, deadline=None):
                 raise SourceError("재고 수집 회차 종료")
             timeout = min(timeout, remaining)
         try:
-            with (open_url or urlopen)(url, timeout=timeout) as response:
-                body = json.load(response)
+            body = _read_json(open_url or urlopen, url, timeout)
             received = datetime.now(KST)
             if deadline is not None and received >= deadline:
                 raise SourceError("재고 수집 중 다음 회차 진입")

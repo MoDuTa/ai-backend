@@ -497,6 +497,81 @@ def test_http_timeout_and_retry_are_limited_by_budget(monkeypatch):
     opener.assert_called_once_with("https://example.invalid", timeout=0.5)
 
 
+def test_blocked_response_does_not_hold_up_recovery_report(tmp_path, monkeypatch):
+    import sys
+    from functools import partial
+    from threading import Event
+
+    # 보고서가 생성될 때까지 본문을 주지 않는다. 실패 시에도 테스트는 종료한다.
+    reading, release, closed = Event(), Event(), Event()
+
+    class SlowResponse(io.BytesIO):
+        def read(self, *args):
+            reading.set()
+            release.wait(5)
+            return super().read(*args)
+
+        def close(self):
+            super().close()
+            closed.set()
+
+    url = "https://example.invalid"
+    key = "seoul/station_info/example.json.gz"
+    opener = Mock(
+        return_value=SlowResponse(json.dumps(pages()[0]["response"]).encode())
+    )
+    report = tmp_path / "recovery.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["recovery", "--start", str(DAY), "--end", str(DAY), "--report", str(report)],
+    )
+    monkeypatch.setenv("DRIVE_FOLDER_ID", "root")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    monkeypatch.setattr(
+        recovery, "plan", lambda *_: {key: lambda: [sources.fetch(url, opener)]}
+    )
+    monkeypatch.setattr(
+        recovery, "recover", partial(recovery.recover, budget_seconds=0.5)
+    )
+    monkeypatch.setattr(recovery, "present", Mock(return_value=set()))
+    upload = Mock()
+    monkeypatch.setattr(recovery, "upload", upload)
+    try:
+        with pytest.raises(SystemExit) as exit_info:
+            recovery.main()
+        assert exit_info.value.code == 1
+        assert reading.is_set() and not closed.is_set()
+        data = json.loads(report.read_text(encoding="utf8"))
+        assert data["remaining"] == {key: "TimeoutError"}
+        group = data["groups"]["서울 대여소 정보"]
+        assert group["failed"] == 1 and group["verified"] == 0
+    finally:
+        release.set()
+    assert closed.wait(2)
+    opener.assert_called_once()
+    upload.assert_not_called()
+
+
+def test_recovery_rejects_body_completed_at_deadline(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import time_limit
+
+    clock = SimpleNamespace(monotonic=Mock(return_value=1.0))
+    monkeypatch.setattr(time_limit, "time", clock)
+
+    class LateResponse(io.BytesIO):
+        def read(self, *args):
+            clock.monotonic.return_value = 2.0
+            return super().read(*args)
+
+    opener = Mock(return_value=LateResponse(b'{"ok":true}'))
+    with time_limit.time_limit(2.0), pytest.raises(TimeoutError):
+        sources.fetch("https://example.invalid", opener)
+    opener.assert_called_once()
+
+
 def test_rclone_deadline_limits_each_subprocess(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
