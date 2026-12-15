@@ -1,18 +1,13 @@
 """Manage monthly datasets, model training and evaluation in the local dashboard."""
 
 import argparse
-import asyncio
 import json
 import os
+from asyncio import Task
 from functools import partial
 from pathlib import Path
-from queue import Empty, SimpleQueue
 
-import duckdb
-from catboost import CatBoostError
-from lightgbm.basic import LightGBMError
 from nicegui import run, ui
-from xgboost.core import XGBoostError
 
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import (
@@ -26,7 +21,6 @@ from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.run_history import (
-    HISTORY_ERRORS,
     RUN_DESCRIPTION_LIMIT,
     RUN_TITLE_LIMIT,
     Operator,
@@ -45,6 +39,7 @@ from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
 from ai_backend.ui.simulation_workspace import simulation_workspace
+from ai_backend.ui.training_job import TrainingJob, TrainingStatus
 from ai_backend.ui.training_months import (
     MonthDraft,
     dataset_panel,
@@ -171,7 +166,10 @@ def dashboard(
     models_dir: Path,
     workflow_dir: Path = DEFAULT_WORKFLOWS_DIR,
     tuning_dir: Path = Path("data/optuna"),
+    *,
+    training_job: TrainingJob | None = None,
 ) -> None:
+    training_job = training_job if training_job is not None else TrainingJob()
     ui.colors(primary=PRIMARY)
     ui.add_head_html(STYLE)
     source_root = drive
@@ -185,6 +183,7 @@ def dashboard(
     month_draft = MonthDraft()
     settings = TrainingSettingsState()
     busy = False
+    submitted_training: Task[None] | None = None
     operator = Operator.configured()
     tracking_dir = local_tracking_dir()
 
@@ -450,7 +449,8 @@ def dashboard(
         run_title.set_visibility(not tuning)
         run_description.set_visibility(not tuning)
         tuning_view.show(tuning)
-        manual_results.set_visibility(not tuning)
+        training = training_job.running
+        manual_results.set_visibility(not tuning or training)
         try:
             if tuning:
                 trials = settings.trial_count
@@ -488,12 +488,24 @@ def dashboard(
             else "입력한 설정을 확인하세요."
         )
         run_button.set_enabled(
-            bool(selection and effective and not busy and region_field.value == SEOUL)
+            bool(
+                selection
+                and effective
+                and not busy
+                and not training
+                and region_field.value == SEOUL
+            )
         )
 
     async def execute_training(*, resume: bool = False) -> None:
         nonlocal busy
         if busy or region_field.value != SEOUL:
+            return
+        if training_job.running:
+            ui.notify(
+                "현재 학습이 끝난 뒤 새 학습이나 튜닝을 시작할 수 있습니다.",
+                type="warning",
+            )
             return
         tuning = settings.mode == "optuna"
         saved = tuning_view.resumable_study if resume and tuning else None
@@ -514,6 +526,7 @@ def dashboard(
                 if (
                     drive != source_root
                     or region_field.value != SEOUL
+                    or training_job.running
                     or not current
                     or current["study_uuid"] != saved["study_uuid"]
                 ):
@@ -535,22 +548,21 @@ def dashboard(
             ui.notify(str(exc), type="warning")
         finally:
             busy = False
-            run_title.enable()
-            run_description.enable()
+            if submitted_training is None:
+                run_title.enable()
+                run_description.enable()
             controls.props(remove="inert")
             action.props(remove="loading")
             update_summary()
-            if not tuning and tabs.value == "training":
-                await refresh_training_failures()
 
     async def execute_manual(selection: Selection, effective: dict) -> None:
+        nonlocal submitted_training
         title = run_title.value
         description = run_description.value
-        event = Progress("data", "학습 실행 준비 중")
-        show_progress(event)
-        queue: SimpleQueue[Progress] = SimpleQueue()
         dataset_root = selected_dataset_root
         drive_at_start = source_root
+        algorithm = settings.algorithm
+        metric = selection_metric.value
         origin = None
         study_months = ()
         if recommendation := settings.recommendation:
@@ -559,6 +571,7 @@ def dashboard(
             if effective == trial["training_settings"] and matches_study_selection(
                 study
             ):
+                show_progress(Progress("data", "Study 학습셋 버전 확인 중"))
                 try:
                     path = await locate_study_inputs(study, selected_dataset_root)
                 except ValueError as exc:
@@ -581,61 +594,35 @@ def dashboard(
             dataset_root,
             models_dir,
             selection,
-            algorithm=settings.algorithm,
+            algorithm=algorithm,
             settings=effective,
-            selection_metric=selection_metric.value,
-            progress=queue.put,
+            selection_metric=metric,
             operator=operator,
             tracking_dir=tracking_dir,
             share_drive=drive_at_start,
             run_title=title,
             run_description=description,
+            tuning_origin=origin,
+            tuning_validation_months=study_months,
+            tuning_local_only=bool(
+                recommendation and recommendation[0].get("local_only")
+            ),
+            source_study=recommendation[0] if origin is not None else None,
         )
-        worker = asyncio.create_task(
-            run.io_bound(
-                train,
-                tuning_origin=origin,
-                tuning_validation_months=study_months,
-                tuning_local_only=bool(
-                    recommendation and recommendation[0].get("local_only")
-                ),
-                source_study=recommendation[0] if origin is not None else None,
-            )
+        label = (
+            f"{ALGORITHM_LABELS[algorithm]} · 검증 {selection.validation_start}"
+            f" ~ {selection.validation_end}"
         )
-        try:
-            while True:
-                try:
-                    while True:
-                        event = queue.get_nowait()
-                except Empty:
-                    pass
-                if worker.done() or event.stage == "done":
-                    break
-                show_progress(event)
-                await asyncio.wait([worker], timeout=0.25)
-            await worker
-            try:
-                while True:
-                    event = queue.get_nowait()
-            except Empty:
-                pass
-            show_progress(event)
-            if tabs.value == "validation":
-                await refresh_validation()
-        except (
-            *HISTORY_ERRORS,
-            RuntimeError,
-            ValueError,
-            duckdb.Error,
-            LightGBMError,
-            XGBoostError,
-            CatBoostError,
-        ) as exc:
-            show_progress(Progress("error", str(exc), event.fitted, event.fraction))
+        submitted_training = training_job.start(label, lambda progress: train(progress=progress))
+        if submitted_training is None:
+            ui.notify("이 대시보드에서 학습이 진행 중입니다.", type="warning")
 
     open_collection = ui.context.client.request.query_params.get("tab") == "collection"
+    initial_tab = "training" if training_job.running else "catalog"
+    if open_collection:
+        initial_tab = "collection"
     with (
-        ui.tab_panels(tabs, value=collection_tab if open_collection else catalog_tab)
+        ui.tab_panels(tabs, value=initial_tab)
         .props("keep-alive")
         .classes("w-full dashboard-panels")
     ):
@@ -707,7 +694,9 @@ def dashboard(
                 ui.timer(
                     5,
                     lambda: (
-                        scratch_display.set_text(scratch_status()) if busy else None
+                        scratch_display.set_text(scratch_status())
+                        if busy or training_job.running
+                        else None
                     ),
                 )
                 with ui.expansion("실제 적용 설정", icon="code").classes("w-full"):
@@ -824,6 +813,33 @@ def dashboard(
         ui.timer(0, refresh_collection, once=True)
     tabs.on_value_change(tab_changed)
 
+    observed_training: TrainingStatus | None = None
+
+    async def sync_training() -> None:
+        nonlocal observed_training, submitted_training
+        status = training_job.status
+        if submitted_training is not None and (
+            submitted_training.done() or (status is not None and not status.running)
+        ):
+            submitted_training = None
+            if not busy:
+                run_title.enable()
+                run_description.enable()
+        if status is None or status is observed_training:
+            return
+        previous = observed_training
+        observed_training = status
+        if previous is None or previous.running != status.running:
+            update_summary()
+        show_progress(status.progress, status.active_stage, status.label)
+        if not status.running:
+            if tabs.value == "training":
+                await refresh_training_failures()
+            elif tabs.value == "validation" and status.progress.stage == "done":
+                await refresh_validation()
+
+    ui.timer(0.25, sync_training)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -860,6 +876,7 @@ def main() -> None:
             args.models_dir.resolve(),
             args.workflow_dir.resolve(),
             args.tuning_dir.resolve(),
+            training_job=TrainingJob(),
         ),
         host="127.0.0.1",
         port=args.port,

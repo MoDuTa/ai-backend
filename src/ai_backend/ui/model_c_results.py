@@ -42,9 +42,8 @@ PERIOD_LABELS = {
 }
 
 
-def progress_panel() -> Callable[[Progress], None]:
+def progress_panel() -> Callable[..., None]:
     badges = {}
-    active_stage = None
     with ui.element("section").classes("dashboard-card"):
         with ui.element("div").classes("panel-heading"):
             ui.html("<h2>작업 진행</h2>")
@@ -58,7 +57,7 @@ def progress_panel() -> Callable[[Progress], None]:
                     badges[key] = ui.label("대기").classes("subtle")
         with ui.column().classes("w-full gap-2 training-state"):
             with ui.row().classes("w-full justify-between items-center gap-2"):
-                ui.label("모델 C 학습").classes("font-semibold")
+                title = ui.label("모델 C 학습").classes("font-semibold")
                 counter = ui.label("0 / 4").classes("subtle")
             bar = ui.linear_progress(value=0, show_value=False).classes("w-full")
             message = ui.label("학습 월과 검증 기간을 선택하세요.").classes(
@@ -66,21 +65,22 @@ def progress_panel() -> Callable[[Progress], None]:
             )
             message.props('aria-live="polite"')
 
-    def update(progress: Progress) -> None:
-        nonlocal active_stage
+    def update(
+        progress: Progress, active_stage: str = "data", label: str = "모델 C 학습"
+    ) -> None:
         stage = progress.stage
-        if stage in TRAINING_STEPS:
-            active_stage = stage
+        title.set_text(label)
         state.set_text({"done": "완료", "error": "실패"}.get(stage, "실행 중"))
         counter.set_text(f"{progress.fitted} / 4")
         bar.set_value(progress.fraction)
         message.set_text(progress.message)
+        active_index = tuple(TRAINING_STEPS).index(active_stage)
         for index, (key, badge) in enumerate(badges.items()):
             if stage == "done":
                 badge.set_text("완료")
             elif key == active_stage:
                 badge.set_text("실패" if stage == "error" else "실행 중")
-            elif active_stage and index < list(TRAINING_STEPS).index(active_stage):
+            elif index < active_index:
                 badge.set_text("완료")
             else:
                 badge.set_text("대기")
