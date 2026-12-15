@@ -33,15 +33,15 @@ def check_dataset(folder, manifest):
         manifest.get("local_only")
         or restricted(folder.parent.name)
         or any(restricted(key) for key in manifest.get("feature_groups", ()))
-        or any(restricted(path) for path in manifest.get("source_files", ()))
+        or any(restricted_file(PurePath(path)) for path in manifest.get("source_files", ()))
         or any(
-            restricted(entry.get("path", ""))
+            restricted_file(PurePath(entry.get("path", "")))
             for entry in manifest.get("source_versions", ())
         )
         or any(
-            restricted(name)
+            any(restricted(name) for name in recipe.get("values", ()))
+            or any(restricted_file(PurePath(path)) for path in recipe.get("files", ()))
             for recipe in manifest.get("custom_features", {}).values()
-            for name in (*recipe.get("values", ()), *recipe.get("files", ()))
         )
     ):
         raise ValueError(NOTICE)
