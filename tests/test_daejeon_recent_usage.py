@@ -42,6 +42,34 @@ def sample(tmp_path, duplicate=False):
     (tmp_path / "manifest.json").write_text(json.dumps(report), encoding="utf8")
 
 
+def test_empty_first_month_still_supplies_midnight_features(tmp_path):
+    sample(tmp_path)
+    source = tmp_path / "2024-12.parquet"
+    table = pq.read_table(source)
+    last = table.slice(table.num_rows - 1)
+    pq.write_table(last, source)
+    manifest = tmp_path / "manifest.json"
+    meta = json.loads(manifest.read_text("utf8"))
+    meta["outputs"]["2024-12"] = {"rows": 1, "sha256": checksum(source)}
+    manifest.write_text(json.dumps(meta), encoding="utf8")
+
+    output = tmp_path / "recent"
+    report = run(tmp_path, output)
+    empty = report["outputs"]["2024-12"]
+    assert empty["rows"] == empty["stations"] == 0
+    assert empty["first"] is None and empty["last"] is None
+    assert pq.read_metadata(output / "2024-12.parquet").num_rows == 0
+    assert empty["sha256"] == checksum(output / "2024-12.parquet")
+    midnight = pq.read_table(
+        output / "2025-01.parquet",
+        filters=[
+            ("station_no", "=", "ST0007"),
+            ("prediction_at_kst", "=", datetime(2025, 1, 1)),
+        ],
+    ).to_pylist()
+    assert len(midnight) == 1 and midnight[0]["rental_last_10m"] == 5
+
+
 def test_prior_only_cross_year_missing_and_outage(tmp_path):
     sample(tmp_path)
     output = tmp_path / "recent"

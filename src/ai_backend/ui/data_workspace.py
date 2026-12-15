@@ -41,6 +41,7 @@ from ai_backend.features.registry import (
     RENTAL_COUNTS,
     REQUIRED_LABELS,
 )
+from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
 from ai_backend.ui.custom_feature_form import custom_feature_button
 
@@ -131,7 +132,7 @@ COLUMN_MEANINGS = {
     "holiday_name": "공휴일 이름",
     "is_substitute_holiday": "대체공휴일 여부",
     "temperature_c": "기온 (°C)",
-    "sea_level_pressure_hpa": "서울 108번 관측소 해면기압 (hPa) · 직전 정각 값 사용 (1시간 지연 가정)",
+    "sea_level_pressure_hpa": "해면기압 (hPa) · 직전 정각 값 사용 (1시간 지연 가정)",
     "precipitation_1h_mm": "1시간 강수량 (mm)",
     "relative_humidity_pct": "상대습도 (%)",
     "wind_speed_ms": "풍속 (m/s)",
@@ -146,6 +147,14 @@ COLUMN_MEANINGS = {
     "sensor_id": "센서 위치표의 방문자 센서코드",
     "available_on": "대여소 위치를 적용할 수 있는 최초 날짜",
 }
+
+
+def column_meaning(column: str, region: str) -> str | None:
+    meaning = COLUMN_MEANINGS.get(column)
+    if column == "sea_level_pressure_hpa" and region in PRESSURE_STATIONS:
+        number, city = PRESSURE_STATIONS[region]
+        return f"{city} {number}번 관측소 {meaning}"
+    return meaning
 
 
 def quality_view(report: dict, manifest: dict) -> None:
@@ -455,7 +464,7 @@ def dataset_workspace(
                     with ui.element("div").classes("preview-row"):
                         with ui.column().classes("min-w-0 gap-0"):
                             ui.label(str(column)).classes("font-semibold break-all")
-                            if meaning := COLUMN_MEANINGS.get(column):
+                            if meaning := column_meaning(column, selected_region):
                                 ui.label(meaning).classes("subtle")
                         ui.label("NULL" if value is None else str(value)).classes(
                             "break-all"
@@ -659,7 +668,7 @@ def dataset_workspace(
                                 "max-w-full items-baseline gap-x-2 gap-y-0 rounded bg-slate-100 px-2 py-0.5"
                             ):
                                 ui.label(column).classes("font-mono text-xs break-all")
-                                if meaning := raw or COLUMN_MEANINGS.get(column):
+                                if meaning := raw or column_meaning(column, selected_region):
                                     ui.label(meaning).classes("text-xs")
                 if key == "events":
                     ui.label(

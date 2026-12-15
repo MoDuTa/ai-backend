@@ -101,8 +101,8 @@ def test_station_boundary_and_peak_weight():
     assert result["station_no"].to_pylist()[-1] == "ST0007"
 
 
-@pytest.mark.parametrize("station", ["ST0001", "7", "ST0007"])
-def test_internal_invalid_or_duplicate(station):
+@pytest.mark.parametrize("station, copies", [("ST0001", 1), ("7", 1), ("ST0007", 2)])
+def test_internal_invalid_or_duplicate(station, copies):
     row = (station, "2024-01-01 00:00", 1, 0)
     with pytest.raises(ValueError):
-        profile(trips([row, row]), date(2024, 1, 1), date(2024, 2, 1))
+        profile(trips([row] * copies), date(2024, 1, 1), date(2024, 2, 1))

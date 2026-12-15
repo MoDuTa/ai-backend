@@ -107,7 +107,9 @@ def load_trips(db, path, name, month):
         """
         SELECT count(*), count(*) FILTER (WHERE strftime(t1,'%Y-%m') IS DISTINCT FROM ?),
                count(*) FILTER (WHERE internal),
-               count(*) FILTER (WHERE NOT internal AND strftime(t2,'%Y-%m') <> ?),
+               count(*) FILTER (WHERE NOT internal AND t2 >= t1 AND isfinite(t2)
+                               AND regexp_full_match(dest, 'ST[0-9]+')
+                               AND strftime(t2,'%Y-%m') <> ?),
                min(t1),max(t1) FROM trips
     """,
         [month, month],
@@ -126,7 +128,7 @@ def stage_month(db, path, name, month, work):
                is_rental FROM (
             SELECT origin AS station_no, t1 AS event_time, true AS is_rental FROM trips WHERE NOT internal
             UNION ALL
-            SELECT dest, t2, false FROM trips WHERE NOT internal
+            SELECT dest, t2, false FROM trips WHERE NOT internal AND t2 >= t1
         ) WHERE regexp_full_match(station_no, 'ST[0-9]+') AND isfinite(event_time)
     """)
     db.execute("DROP TABLE trips")

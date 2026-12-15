@@ -175,6 +175,12 @@ function render(){
  el('cases').innerHTML=all.map(r=>'<tr class="'+(c===r.case?'focus':'')+'">'+cells(['<button data-id="'+r.case+'">'+r.case+'</button>',r.version,zero(r),r.min_hours,bar(r),pct(r.full10_rate),num(r.median_both_active_hours),pct(r.mean_joint_estimated_ratio_before),sim(r.stability)])+'</tr>').join('')
 }
 el('controls').onchange=render
-el('cases').onclick=e=>{if(e.target.dataset.id){el('choice').value=e.target.dataset.id;render()}}
+el('cases').onclick=e=>{
+ const id=e.target.dataset.id
+ if(!id)return
+ el('choice').value=id
+ render()
+ el('cases').querySelector('button[data-id="'+id+'"]')?.focus({preventScroll:true})
+}
 render()
 </script></html>"""

@@ -618,16 +618,15 @@ def preview_row(path: Path) -> tuple[str, dict]:
             batch = next(pq.ParquetFile(path).iter_batches(batch_size=1), None)
             row = {} if batch is None else batch.to_pylist()[0]
         case ".xml":
-            with path.open("rb") as stream:
-                item = next(
-                    (node for _, node in ET.iterparse(stream) if node.tag == "item"),
-                    None,
-                )
-                row = (
-                    {field.tag: field.text for field in item}
-                    if item is not None
-                    else {}
-                )
+            try:
+                with path.open("rb") as stream:
+                    item = next(
+                        (node for _, node in ET.iterparse(stream) if node.tag == "item"),
+                        None,
+                    )
+            except ET.ParseError as exc:
+                raise ValueError(f"{source}의 XML 형식이 올바르지 않습니다.") from exc
+            row = {field.tag: field.text for field in item} if item is not None else {}
         case ".gz" if path.name.lower().endswith(".json.gz"):
             row = json_preview(path)
         case ".csv" | ".gz":

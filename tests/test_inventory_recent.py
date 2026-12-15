@@ -1,6 +1,7 @@
 import csv
 import gzip
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -19,9 +20,15 @@ def test_recent_inventory_unifies_formats_and_displays_gaps(tmp_path: Path):
         "stationName": "0102. 대여소",
         "parkingBikeTotCnt": "0",
     }
+    page_only = dict(row, stationName="0103. 별도 대여소", parkingBikeTotCnt="7")
     with gzip.open(page, "wt", encoding="utf-8") as stream:
         json.dump(
-            {"getStationListHist": {"RESULT": {"CODE": "INFO-000"}, "row": [row]}},
+            {
+                "getStationListHist": {
+                    "RESULT": {"CODE": "INFO-000"},
+                    "row": [row, page_only],
+                }
+            },
             stream,
         )
     export = raw / "seoul_bike_inventory_hourly_2026120210_2026120210.csv"
@@ -41,8 +48,9 @@ def test_recent_inventory_unifies_formats_and_displays_gaps(tmp_path: Path):
     out.parent.mkdir(parents=True)
     write_inventory(raw, out)
     result = pq.read_table(out).to_pydict()
-    assert result["station_no"] == ["102", "102"]
-    assert result["stock_count"] == [0, 3]
+    assert result["station_no"] == ["102", "103", "102"]
+    assert result["stock_count"] == [0, 7, 3]
+    assert result["observed_at_kst"][1] == datetime(2026, 11, 28, 12)
     entries = list_datasets(tmp_path, tmp_path / "sets")
     for name in ("따릉이 시간별 재고 API 원본", "따릉이 시간별 재고 API 통합본"):
         entry = next(item for item in entries if item.name == name)

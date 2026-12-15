@@ -1090,6 +1090,33 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
     assert trained_from == [(shared, ("2024-05",))]
 
 
+def test_explicit_drive_switch_from_local_elevation(work_dir: Path) -> None:
+    drive, local = work_dir / "drive", work_dir / "local"
+    write_fixture(drive)
+    build_monthly_dataset(drive, local, "2024-05", ())
+    publish_monthly_dataset(local / "features-base/2024-05", local, drive)
+    (local / "features-base").rename(local / "features-elevation")
+    shared = drive / "training_sets"
+
+    def page():
+        dashboard_ui.dashboard(drive, local, work_dir / "models", work_dir / "jobs")
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [tabs] = user.find(kind=ui.tabs).elements
+            with user:
+                tabs.set_value("training")
+            [field] = user.find(kind=ui.select, content="학습셋 위치").elements
+            assert field.value == str(local)
+            with user:
+                field.set_value(str(shared))
+            [updated] = user.find(kind=ui.select, content="학습셋 위치").elements
+            assert updated.value == str(shared)
+
+    asyncio.run(check())
+
+
 def test_registered_features_use_only_available_observations(work_dir: Path) -> None:
     drive, output = work_dir / "drive", work_dir / "out"
     write_fixture(drive)

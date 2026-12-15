@@ -46,12 +46,9 @@ def test_month_rollover_proxy_and_sentinels(tmp_path):
     assert len(first) == 2 and first.temperature_c.eq(-1).all()
     assert first.precipitation_1h_mm.eq(0).all()
     assert first.precipitation_type.eq(0).all()
-    assert (
-        data.loc[data.observed_at_kst.dt.hour == 9, list(report["source_nulls"])]
-        .isna()
-        .all()
-        .all()
-    )
+    nine = data[data.observed_at_kst == datetime(2025, 1, 1, 9)]
+    assert sorted(nine.is_proxy.tolist()) == [False, True]
+    assert nine[list(report["source_nulls"])].isna().all().all()
     with pytest.raises(FileExistsError):
         run(*args)
 

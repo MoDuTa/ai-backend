@@ -2,7 +2,23 @@ import gzip
 import json
 from zipfile import ZipFile
 
+import pytest
+
 from ai_backend.features.dataset_catalog import list_datasets, preview_row
+
+
+def test_incomplete_event_xml_produces_preview_error(tmp_path):
+    source = tmp_path / "events.xml"
+    source.write_text("<body><items><item>", encoding="utf8")
+    with pytest.raises(ValueError, match="XML"):
+        preview_row(source)
+
+
+def test_pressure_description_follows_selected_region():
+    from ai_backend.ui.data_workspace import column_meaning
+
+    assert "서울 108번" in column_meaning("sea_level_pressure_hpa", "seoul")
+    assert "대전 133번" in column_meaning("sea_level_pressure_hpa", "daejeon")
 
 
 def test_daejeon_catalog_groups_targets_and_keeps_unknown_tables(tmp_path):

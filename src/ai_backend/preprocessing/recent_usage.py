@@ -50,13 +50,15 @@ ORDER BY station_no, prediction_at_kst
 """
 
 
-def recent_metadata(path: Path, start: date, confirmed: bool) -> dict | None:
+def recent_metadata(
+    path: Path, start: date, confirmed: bool, *, allow_empty: bool = False
+) -> dict | None:
     """적용 월과 정답의 관측 기준이 같은 정제본만 연결합니다."""
     try:
         meta = pq.read_metadata(path)
         info = json.loads((meta.metadata or {})[b"recent_usage"])
         if (
-            meta.num_rows
+            (meta.num_rows or allow_empty)
             and info["month"] == start.strftime("%Y-%m")
             and info["basis"] == ("confirmed" if confirmed else "recorded")
         ):

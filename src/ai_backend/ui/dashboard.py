@@ -284,7 +284,7 @@ def dashboard(
         dataset_sources.update(
             (path, groups) for path, (_, groups) in locations.items()
         )
-        if local_data.local_profile(profile):
+        if location is None and local_data.local_profile(profile):
             # 직전에 공유본을 보던 중이어도 새 고도 학습셋은 로컬 목록에서 선택한다.
             location = str(local)
         location = location or str(selected_dataset_root)

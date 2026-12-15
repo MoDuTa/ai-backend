@@ -64,7 +64,8 @@ def build_month(db, paths, start, end, dest, info):
             json.dumps(info),
         ],
     )
-    if recent_metadata(dest, start.date(), False) != info:
+    # 첫 월 마지막 칸만 관측되면 그 실적은 다음 달 00:00 피처에만 쓰입니다.
+    if recent_metadata(dest, start.date(), False, allow_empty=True) != info:
         raise ValueError(f"{dest.name} 결과 또는 관측 기준 확인 필요")
     rows, stations, half, full, first, last = db.execute(
         """
@@ -74,7 +75,7 @@ def build_month(db, paths, start, end, dest, info):
     """,
         [str(dest)],
     ).fetchone()
-    if not start <= first <= last < end or not full <= half <= rows:
+    if (rows and not start <= first <= last < end) or not full <= half <= rows:
         raise ValueError(f"{dest.name} 시각 또는 집계 오류")
     return {
         **info,
@@ -82,8 +83,8 @@ def build_month(db, paths, start, end, dest, info):
         "stations": stations,
         "valid_30m": half,
         "valid_60m": full,
-        "first": str(first),
-        "last": str(last),
+        "first": str(first) if rows else None,
+        "last": str(last) if rows else None,
         "sha256": checksum(dest),
     }
 

@@ -64,6 +64,25 @@ def test_tashu_rollover_and_newer_release(tmp_path):
     ]
 
 
+def test_reversed_returns_keep_rentals_without_counting_false_rollovers(tmp_path):
+    archive(
+        tmp_path,
+        "20251231",
+        "25년12월",
+        [
+            "2025-12-01 12:20,ST0011,2025-12-01 12:10,ST0022",
+            "2025-12-01 00:00,ST0011,2025-11-30 23:50,ST0022",
+            "2025-12-02 13:10,ST0011,2025-12-02 13:10,ST0022",
+            "2025-12-31 23:59,ST0011,2026-01-01 00:01,ST0022",
+        ],
+    )
+    result = run(tmp_path, tmp_path / "out")
+    source = result["sources"]["2025-12"]
+    assert source["invalid_events"] == [0, 2]
+    assert source["cross_month_returns"] == 1
+    assert source["by_event_month"] == {"2025-12": [4, 1], "2026-01": [0, 1]}
+
+
 def test_tashu_changed_archive_is_not_published(tmp_path, monkeypatch):
     from ai_backend.preprocessing import tashu_10min
 
