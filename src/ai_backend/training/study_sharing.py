@@ -7,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ai_backend.features.regions import SEOUL, shared_artifact_dir, training_region
 from ai_backend.features.sharing_policy import NOTICE, restricted
 from ai_backend.training.model_c_data import validation_months
 from ai_backend.training.model_c_metrics import (
@@ -186,11 +187,10 @@ def study_snapshot_digest(report: dict) -> str:
     return sha256(_files(report)[0]).hexdigest()
 
 
-def _root(drive: Path) -> Path:
+def _root(drive: Path, region: str) -> Path:
     if not drive.is_dir():
         raise FileNotFoundError("연결된 공유 Drive 폴더가 없습니다.")
-    base = drive.resolve()
-    return _child(base, "tuning_studies")
+    return shared_artifact_dir(drive.resolve(), "tuning_studies", region)
 
 
 def _child(folder: Path, name: str) -> Path:
@@ -214,7 +214,7 @@ def publish_study(drive: Path, report: dict) -> str:
         raise ValueError(NOTICE)
     metadata, trials = _files(report)
     digest = sha256(metadata).hexdigest()
-    dest = _version_dir(_root(drive), report["study_uuid"], digest)
+    dest = _version_dir(_root(drive, report["region"]), report["study_uuid"], digest)
     payload = {"study.json": metadata, "trials.json": trials}
 
     def verify_existing() -> None:
@@ -256,10 +256,14 @@ def _manifest(folder: Path) -> dict:
     return manifest
 
 
-def read_shared_study(drive: Path, uuid: str, digest: str) -> dict:
-    folder = _version_dir(_root(drive), uuid, digest)
+def read_shared_study(
+    drive: Path, uuid: str, digest: str, *, region: str = SEOUL
+) -> dict:
+    folder = _version_dir(_root(drive, region), uuid, digest)
     try:
         manifest = _manifest(folder)
+        if manifest["study"]["region"] != region:
+            raise ValueError("공유 Study와 보관 폴더의 지역이 다릅니다.")
         raw = _child(folder, "trials.json").read_bytes()
         if sha256(raw).hexdigest() != manifest["trials_sha256"]:
             raise ValueError("공유 Study의 Trial 체크섬이 일치하지 않습니다.")
@@ -317,16 +321,16 @@ def ensure_origin_study(
     report = (
         source_study
         if source_study is not None
-        else read_shared_study(drive, uuid, digest)
+        else read_shared_study(drive, uuid, digest, region=training_region(origin.get("region")))
     )
     _verify_origin(report, origin)
     if source_study is not None:
         publish_study(drive, source_study)
 
 
-def list_shared_studies(drive: Path) -> dict[str, str]:
+def list_shared_studies(drive: Path, *, region: str = SEOUL) -> dict[str, str]:
     """List versions without fetching trial histories until a user opens a snapshot."""
-    root = _root(drive)
+    root = _root(drive, region)
     if not root.is_dir():
         return {}
     items = []
@@ -336,6 +340,8 @@ def list_shared_studies(drive: Path) -> dict[str, str]:
             if not _child(folder, "trials.json").is_file():
                 continue
             data = _manifest(folder)["study"]
+            if data["region"] != region:
+                continue
             label = f"{data['study_id']} · {data['algorithm']} · {data['n_trials']} Trial · {folder.name[:10]}"
             items.append(
                 (

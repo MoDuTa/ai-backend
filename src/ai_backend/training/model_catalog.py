@@ -11,6 +11,14 @@ from pathlib import Path
 
 from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.features.regions import (
+    SEOUL,
+    artifact_path,
+    artifact_region,
+    evaluation_dir,
+    regional_output,
+    shared_artifact_dir,
+)
 from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context_from_references,
@@ -74,6 +82,10 @@ class ModelRun:
     )
 
     @property
+    def region(self) -> str:
+        return artifact_region(self.manifest)
+
+    @property
     def version(self) -> str:
         return self.folder.name
 
@@ -120,6 +132,9 @@ class ModelRun:
         }
         if "category_encoding" in self.manifest:
             metadata["category_encoding"] = self.manifest["category_encoding"]
+        # 서울 모델의 기존 식별자는 유지해 과거 재검증 기록과의 연결을 보존한다.
+        if self.region != SEOUL:
+            metadata["region"] = self.region
         data = {
             "algorithm": self.algorithm,
             "profile": self.profile,
@@ -272,10 +287,17 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
     )
 
 
-def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun], int]:
-    roots = [(models_dir, "설정 모델 폴더")]
+def _model_roots(models_dir: Path, drive: Path | None, region: str) -> list[tuple[Path, str]]:
+    roots = [(regional_output(models_dir, region), "설정 모델 폴더")]
     if drive is not None:
-        roots.insert(0, (drive / "models", "공유 Drive"))
+        roots.insert(0, (shared_artifact_dir(drive, "models", region), "공유 Drive"))
+    return roots
+
+
+def list_model_runs(
+    models_dir: Path, drive: Path | None, *, region: str = SEOUL
+) -> tuple[list[ModelRun], int]:
+    roots = _model_roots(models_dir, drive, region)
     runs: dict[str, ModelRun] = {}
     seen: set[Path] = set()
     unavailable = 0
@@ -289,7 +311,10 @@ def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun
                     continue
                 seen.add(path)
                 try:
+                    artifact_path(root, *folder.relative_to(root).parts)
                     run = read_model_run(folder, source)
+                    if run.region != region:
+                        raise ValueError("모델과 보관 폴더의 지역이 다릅니다.")
                     identity = run.identity
                 except (OSError, KeyError, TypeError, ValueError):
                     unavailable += 1
@@ -516,21 +541,17 @@ def evaluation_reports(
     catalog: list[ModelRun] | None = None,
     model_label: str | None = None,
 ) -> dict[str, tuple[str, dict]]:
-    roots = [models_dir]
-    if drive is not None:
-        roots.insert(0, drive / "models")
     reports = {}
-    for root in roots:
-        evaluations = root / "evaluations"
-        identity_folders = list((evaluations / run.identity).glob("eval-*"))
+    for root, _ in _model_roots(models_dir, drive, run.region):
+        identity_folders = list(evaluation_dir(root, run.identity).glob("eval-*"))
         previous_folders = (
-            list((evaluations / run.previous_identity).glob("eval-*"))
+            list(evaluation_dir(root, run.previous_identity).glob("eval-*"))
             if run.previous_identity != run.identity
             else []
         )
-        legacy_folders = tuple((evaluations / run.version).glob("eval-*"))
+        legacy_folders = tuple(evaluation_dir(root, run.version).glob("eval-*"))
         if (previous_folders or legacy_folders) and catalog is None:
-            catalog, _ = list_model_runs(models_dir, drive)
+            catalog, _ = list_model_runs(models_dir, drive, region=run.region)
         if previous_folders and not any(
             item.identity != run.identity
             and item.previous_identity == run.previous_identity
@@ -564,7 +585,8 @@ def evaluation_reports(
                     or manifest.get("model_run_id") == run.version
                 )
                 if (
-                    manifest.get("run_id") != folder.name
+                    artifact_region(manifest) != run.region
+                    or manifest.get("run_id") != folder.name
                     or not linked
                     or manifest.get("profile") != run.profile
                     or manifest.get("algorithm") != run.algorithm

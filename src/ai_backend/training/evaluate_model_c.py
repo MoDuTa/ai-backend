@@ -17,6 +17,7 @@ from mlflow.entities import DatasetInput
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import local_data
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.features.regions import SEOUL, evaluation_dir, regional_output
 from ai_backend.features.sharing_policy import NOTICE, input_local_only, run_local_only
 from ai_backend.local_job import local_job
 from ai_backend.scratch import scratch_root
@@ -271,7 +272,7 @@ def evaluate_saved_model(
             tracking_dir or local_tracking_dir(),
             drive=share_drive,
         )
-    sources = output_profiles(dataset_dir).get(run.profile, {})
+    sources = output_profiles(dataset_dir, region=run.region).get(run.profile, {})
     months = evaluation_months(run, start, end, set(sources), evaluation_kind)
     metric = normalize_selection_metric(
         run.manifest.get("selection_metric", "mae")
@@ -394,6 +395,8 @@ def evaluate_saved_model(
             ),
             rental_dir=rental_dir,
             drive_root=share_drive,
+            # Drive의 기본 재고·대여 집계 경로는 서울 전용이다.
+            include_inventory=run.region == SEOUL,
             selection_metric=metric,
         )
         if target_basis is None:
@@ -454,7 +457,7 @@ def evaluate_saved_model(
                 manifest["comparison_model"] = comparable
             result["evaluation_id"] = evaluation_id
             result["record_warning"] = store_evaluation(
-                record_to / "evaluations" / identity,
+                evaluation_dir(regional_output(record_to, run.region), identity),
                 manifest,
                 result,
                 tracking,

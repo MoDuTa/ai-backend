@@ -206,6 +206,19 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 대전 화면은 월별 생성 후 로컬에 저장합니다. 대전 공유는 공통 코드에서 명시적으로 호출할 때만 실행합니다. 모델 학습·검증을 포함하는 전체 Prefect 실행은 아직 서울 전용입니다.
 
+#### 학습 결과의 지역별 저장 위치
+
+[지역별 경로 코드](src/ai_backend/features/regions.py)는 서울의 기존 위치를 유지합니다. 로컬에서는 용도별로 지정한 폴더 아래에 대전 폴더를 두고, 공유 Drive에서는 `bike-ai/regions/daejeon/` 아래에 용도별 폴더를 둡니다.
+
+| 산출물 | 로컬 기본 루트 | 서울 Drive 경로 | 대전 Drive 경로 |
+| --- | --- | --- | --- |
+| 월별 학습셋 | `data/training_sets/` | `training_sets/` | `regions/daejeon/training_sets/` |
+| 모델 | `data/models/model_c/` | `models/<알고리즘>/` | `regions/daejeon/models/<알고리즘>/` |
+| 검증 결과 | 모델 루트 아래 `evaluations/<모델 식별자>/` | `models/evaluations/` | `regions/daejeon/models/evaluations/` |
+| Optuna | `data/optuna/` | `tuning_studies/` | `regions/daejeon/tuning_studies/` |
+
+예를 들어 대전 로컬 모델 경로는 `data/models/model_c/regions/daejeon/run-*/`입니다. Optuna의 SQLite는 로컬에 두고 완료한 Study만 Drive에 공유합니다. 공유할 지역은 모델·검증의 manifest와 Study의 지역 정보로 결정합니다. 지역 항목이 없는 기존 서울 기록은 그대로 읽습니다. 모델과 검증 결과를 다른 지역으로 복사해도 해당 지역의 목록에 표시되지 않습니다.
+
 #### 대전 고도 및 SD·OD·DC 학습 피처 선택
 
 1. 대전 월별 생성 코드가 있는 버전으로 대시보드를 시작하고 **데이터 목록·생성 → 지역 → 대전 → 생성할 월**을 선택합니다. 전월 타슈 대여소 기준정보와 해당 월의 기록 기반 모델 C 정답이 필요합니다.

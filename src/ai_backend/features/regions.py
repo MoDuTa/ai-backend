@@ -23,12 +23,55 @@ REGION_LABELS = {
 }
 NATIONWIDE = Path("raw/bike/nationwide")
 NATIONWIDE_SNAPSHOT = re.compile(r"20\d\d-\d\d-\d\d")
-NON_DATA_DIRS = {"config", "training_sets", "models", "evaluation", "metadata"}
+ARTIFACT_DIRS = {"training_sets", "models", "tuning_studies"}
+NON_DATA_DIRS = {"config", "evaluation", "evaluations", "metadata", *ARTIFACT_DIRS}
+
+
+def training_region(value: object) -> str:
+    """학습 산출물은 지원하는 두 지역에만 보관한다."""
+    if not isinstance(value, str) or value not in (SEOUL, DAEJEON):
+        raise ValueError("학습 산출물의 지역은 seoul 또는 daejeon이어야 합니다.")
+    return value
+
+
+def artifact_region(manifest: dict) -> str:
+    """지역 필드가 없던 서울 모델과 region이 null인 과거 재검증 기록을 유지한다."""
+    if not isinstance(manifest, dict):
+        raise TypeError("산출물의 지역 정보를 확인할 수 없습니다.")
+    value = manifest.get("region")
+    return SEOUL if value is None else training_region(value)
+
+
+def artifact_path(root: Path, *parts: str) -> Path:
+    """설정한 루트 아래의 경로가 링크를 따라 다른 위치로 바뀌지 않게 한다."""
+    path = root
+    for part in parts:
+        if not part or part in (".", "..") or any(c in part for c in "/\\:"):
+            raise ValueError("산출물 폴더 이름을 확인하세요.")
+        path = path / part
+        if path.is_symlink() or path.is_junction():
+            raise ValueError(f"산출물 경로가 다른 위치를 가리킵니다. {path}")
+    return path
 
 
 def regional_output(output: Path, region: str) -> Path:
-    """서울 학습·검증의 features-* 검색에서 대전 결과를 분리한다."""
-    return output / REGIONS / DAEJEON if region == DAEJEON else output
+    """로컬은 용도별 설정 폴더를 유지하고 그 아래에서 대전 결과를 분리한다."""
+    if training_region(region) == SEOUL:
+        return output
+    return artifact_path(output, REGIONS.name, region)
+
+
+def shared_artifact_dir(drive: Path, kind: str, region: str = SEOUL) -> Path:
+    """Drive는 지역별 루트 아래에 학습셋, 모델, 완료한 튜닝 이력을 보관한다."""
+    if kind not in ARTIFACT_DIRS:
+        raise ValueError("학습 산출물 폴더 종류를 확인하세요.")
+    parent = regional_output(drive, region)
+    return artifact_path(parent, kind)
+
+
+def evaluation_dir(models: Path, identity: str) -> Path:
+    """지역이 결정된 모델 루트에서 해당 모델의 검증 결과 폴더를 찾는다."""
+    return artifact_path(models, "evaluations", identity)
 
 
 def region_root(root: Path, region: str) -> Path:

@@ -23,7 +23,8 @@ from sklearn.ensemble import RandomForestRegressor
 
 from ai_backend.features import local_data
 from ai_backend.features.dataset_catalog import output_profiles
-from ai_backend.features.regions import SEOUL
+from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.regions import SEOUL, artifact_region, regional_output
 from ai_backend.features.sharing_policy import NOTICE
 from ai_backend.local_job import local_job
 from ai_backend.training.catboost_adapter import (
@@ -625,10 +626,14 @@ def train_model_c(
     return destination
 
 
-def load_reports(models_dir: Path) -> dict[str, dict]:
+def load_reports(models_dir: Path, *, region: str = SEOUL) -> dict[str, dict]:
     reports = {}
+    models_dir = regional_output(models_dir, region)
     for folder in sorted(models_dir.glob("run-*"), reverse=True):
         try:
+            manifest = folder / "manifest.json"
+            if artifact_region(read_report(manifest)) != region:
+                continue
             content = json.loads((folder / "metrics.json").read_text(encoding="utf-8"))
             if (
                 content["run_id"] == folder.name

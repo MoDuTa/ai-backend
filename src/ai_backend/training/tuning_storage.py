@@ -12,8 +12,15 @@ import optuna
 from optuna.trial import TrialState
 from sqlalchemy.pool import NullPool
 
+from ai_backend.features.regions import (
+    SEOUL,
+    artifact_path,
+    artifact_region,
+    regional_output,
+)
 
-def local_study_database(root: Path, name: str) -> Path:
+
+def local_study_database(root: Path, name: str, *, region: str = SEOUL) -> Path:
     """Resolve the on-disk location for a validated local Study name."""
     if (
         not isinstance(name, str)
@@ -23,7 +30,7 @@ def local_study_database(root: Path, name: str) -> Path:
         raise ValueError(
             "Study ID는 영문·숫자로 시작하는 96자 이하의 영문·숫자·하이픈·밑줄이어야 합니다."
         )
-    return root / name / "study.sqlite3"
+    return artifact_path(regional_output(root, region), name, "study.sqlite3")
 
 
 def _storage(path: Path, *, new: bool = False) -> optuna.storages.RDBStorage:
@@ -36,13 +43,16 @@ def _storage(path: Path, *, new: bool = False) -> optuna.storages.RDBStorage:
     )
 
 
-def load_local_study(storage_dir: Path, study_name: str) -> optuna.Study:
+def load_local_study(storage_dir: Path, study_name: str, *, region: str = SEOUL) -> optuna.Study:
     """Open an existing study for inspection without acquiring its writer lease."""
-    path = local_study_database(storage_dir, study_name)
+    path = local_study_database(storage_dir, study_name, region=region)
     if not path.is_file():
         raise FileNotFoundError(f"저장된 Study가 없습니다. {study_name}")
     try:
-        return optuna.load_study(study_name=study_name, storage=_storage(path))
+        study = optuna.load_study(study_name=study_name, storage=_storage(path))
+        if artifact_region(study.user_attrs) != region:
+            raise ValueError("로컬 Study와 보관 폴더의 지역이 다릅니다.")
+        return study
     except KeyError as exc:
         raise FileNotFoundError(f"저장된 Study가 없습니다. {study_name}") from exc
 
@@ -119,7 +129,8 @@ def open_tuning_study(
         yield study
         return
 
-    path = local_study_database(storage_dir, name)
+    region = artifact_region(metadata)
+    path = local_study_database(storage_dir, name, region=region)
     folder = path.parent
     if resume and not path.is_file():
         raise FileNotFoundError(f"저장된 Study가 없습니다. {name}")
@@ -161,6 +172,8 @@ def open_tuning_study(
             except KeyError as exc:
                 raise FileNotFoundError(f"저장된 Study가 없습니다. {name}") from exc
             if resume:
+                if artifact_region(study.user_attrs) != region:
+                    raise ValueError("재개할 Study와 요청의 지역이 다릅니다.")
                 # Sampler RNG is not persisted by Optuna. Use a new, reproducible
                 # stream rather than drawing the original startup candidates again.
                 offset = len(study.get_trials(deepcopy=False))

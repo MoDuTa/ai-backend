@@ -36,7 +36,10 @@ def publish_monthly_dataset(
     if not drive.is_dir():
         raise FileNotFoundError(f"공유 Drive 폴더를 찾을 수 없습니다. {drive}")
     drive_root = drive.resolve()
-    shared = shared_training_dir(drive_root, region)
+    try:
+        shared = shared_training_dir(drive_root, region)
+    except ValueError as exc:
+        raise ValueError("학습셋 공유 경로가 Drive 범위를 벗어납니다. 지역 폴더를 확인하세요.") from exc
     destination = (shared / relative).resolve()
     if not destination.is_relative_to(drive_root):
         raise ValueError(f"학습셋 공유 경로가 Drive 범위를 벗어납니다. {destination}")

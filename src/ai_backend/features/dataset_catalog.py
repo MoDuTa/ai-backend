@@ -26,10 +26,12 @@ from ai_backend.features.regions import (
     NATIONWIDE,
     NON_DATA_DIRS,
     SEOUL,
+    artifact_region,
     catalog_roots,
     is_regional_source,
     region_root,
     regional_output,
+    shared_artifact_dir,
 )
 from ai_backend.features.registry import (
     DAEJEON_LABELS,
@@ -388,12 +390,11 @@ def discovered_entries(
 
 
 def shared_training_dir(drive_root: Path, region: str = SEOUL) -> Path:
-    parent = drive_root if region == SEOUL else region_root(drive_root, region)
-    return parent / "training_sets"
+    return shared_artifact_dir(drive_root, "training_sets", region)
 
 
 def output_months(
-    output_dir: Path, *, shared: bool = False
+    output_dir: Path, *, shared: bool = False, region: str = SEOUL
 ) -> dict[str, tuple[Path, Path]]:
     months = {}
     for folder in sorted(output_dir.glob("20??-??")):
@@ -404,13 +405,18 @@ def output_months(
             and features.is_file()
             and targets.is_file()
         ):
-            if shared:
-                manifest = read_report(folder / "manifest.json")
-                if manifest.get("month") != folder.name or (
-                    manifest.get("quality_file")
-                    and not (folder / "quality.json").is_file()
-                ):
+            manifest_path = folder / "manifest.json"
+            manifest = read_report(manifest_path)
+            try:
+                if artifact_region(manifest) != region:
                     continue
+            except ValueError:
+                continue
+            if shared and (
+                manifest.get("month") != folder.name
+                or (manifest.get("quality_file") and not (folder / "quality.json").is_file())
+            ):
+                continue
             months[folder.name] = (features, targets)
     return months
 
@@ -443,13 +449,14 @@ def profile_label(profile: str, labels: dict[str, str] | None = None) -> str:
 
 
 def output_profiles(
-    output_dir: Path, *, shared: bool = False
+    output_dir: Path, *, shared: bool = False, region: str = SEOUL
 ) -> dict[str, dict[str, tuple[Path, Path]]]:
+    """이미 지역별로 선택한 학습셋 폴더에서 같은 지역의 월만 읽는다."""
     profiles = {}
-    if months := output_months(output_dir, shared=shared):
+    if months := output_months(output_dir, shared=shared, region=region):
         profiles["legacy"] = months
     for folder in sorted(output_dir.glob("features-*")):
-        if months := output_months(folder, shared=shared):
+        if months := output_months(folder, shared=shared, region=region):
             profiles[folder.name] = months
     return profiles
 
@@ -489,20 +496,25 @@ def list_datasets(
     labels = catalog.labels() | custom_labels(drive_root, region=region)
     if region == DAEJEON:
         labels = DAEJEON_LABELS | labels
-    if region in (SEOUL, DAEJEON):
-        entries.extend(training_entries(regional_output(output_dir, region), labels=labels))
+    if region not in (SEOUL, DAEJEON):
+        return entries
+    local = regional_output(output_dir, region)
+    entries.extend(training_entries(local, labels=labels, region=region))
     if drive_root is not None:
         shared = shared_training_dir(drive_root, region)
-        if region != SEOUL or shared.resolve() != output_dir.resolve():
-            entries.extend(training_entries(shared, shared=True, labels=labels))
+        if shared.resolve() != local.resolve():
+            entries.extend(
+                training_entries(shared, shared=True, labels=labels, region=region)
+            )
     return entries
 
 
 def training_entries(
-    output_dir: Path, *, shared: bool = False, labels: dict[str, str] | None = None
+    output_dir: Path, *, shared: bool = False, labels: dict[str, str] | None = None,
+    region: str = SEOUL,
 ) -> list[CatalogEntry]:
     entries = []
-    for profile, months in output_profiles(output_dir, shared=shared).items():
+    for profile, months in output_profiles(output_dir, shared=shared, region=region).items():
         title = profile_label(profile, labels)
         for month, (features, targets) in months.items():
             first, last = file_period(Path(f"{month}.parquet"))

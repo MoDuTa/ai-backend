@@ -16,6 +16,7 @@ from ai_backend.features.dataset_catalog import (
     profile_label,
     shared_training_dir,
 )
+from ai_backend.features.regions import SEOUL, regional_output
 from ai_backend.training.evaluate_model_c import (
     evaluate_saved_model,
     evaluation_months,
@@ -38,19 +39,20 @@ from ai_backend.ui.model_c_results import EVALUATION_METRICS, comparison_panel
 
 
 def scan_validation_sources(
-    models_dir: Path, output_dir: Path, drive: Path | None
+    models_dir: Path, output_dir: Path, drive: Path | None, *, region: str = SEOUL
 ) -> tuple:
-    runs, unavailable = list_model_runs(models_dir, drive)
+    runs, unavailable = list_model_runs(models_dir, drive, region=region)
     names = model_labels(runs)
-    roots = {str(output_dir): ("설정 학습셋 폴더", output_profiles(output_dir))}
+    local = regional_output(output_dir, region)
+    roots = {str(local): ("설정 학습셋 폴더", output_profiles(local, region=region))}
     if drive is not None:
-        shared = shared_training_dir(drive)
+        shared = shared_training_dir(drive, region)
         if shared.is_dir():
-            if output_dir.resolve() == shared.resolve():
+            if local.resolve() == shared.resolve():
                 roots.clear()
             roots[str(shared)] = (
                 "공유 Drive 학습셋",
-                output_profiles(shared, shared=True),
+                output_profiles(shared, shared=True, region=region),
             )
     reports = {
         saved_key(item): (f"{names[item.identity]} · {item.source}", report)
