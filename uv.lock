@@ -18,6 +18,7 @@ name = "ai-backend"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cachetools" },
     { name = "catboost" },
     { name = "duckdb" },
     { name = "fastapi" },
@@ -49,6 +50,7 @@ dev = [
     { name = "ruff" },
 ]
 web = [
+    { name = "cachetools" },
     { name = "google-auth" },
     { name = "nicegui" },
     { name = "oauthlib" },
@@ -59,6 +61,7 @@ web = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cachetools", specifier = ">=7.3.4" },
     { name = "catboost", specifier = ">=1.2.10" },
     { name = "duckdb", specifier = ">=2.0.1" },
     { name = "fastapi", specifier = "==0.150.0" },
@@ -90,6 +93,7 @@ dev = [
     { name = "ruff", specifier = ">=0.17.6" },
 ]
 web = [
+    { name = "cachetools", specifier = ">=7.3.4" },
     { name = "google-auth", specifier = ">=2.63.1" },
     { name = "nicegui", specifier = ">=4.1.0" },
     { name = "oauthlib", specifier = ">=4.0.1" },

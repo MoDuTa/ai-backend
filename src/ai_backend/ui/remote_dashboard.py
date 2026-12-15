@@ -2,10 +2,11 @@
 
 import argparse
 import os
+from collections.abc import Callable
 from datetime import timedelta, timezone
 from functools import partial
 
-from nicegui import run, ui
+from nicegui import app, run, ui
 from pydantic import ValidationError
 
 from ai_backend.drive.auth import DriveError
@@ -13,6 +14,7 @@ from ai_backend.drive.job_schema import Training, consecutive
 from ai_backend.drive.training_requests import TrainingService, worker_ids
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.training_settings import ALGORITHM_LABELS
+from ai_backend.ui.remote_auth import RemoteAuth
 
 KST = timezone(timedelta(hours=9))
 STATES = {
@@ -86,7 +88,15 @@ def history_rows(records):
                     ui.label(status.run_id)
 
 
-def dashboard(service: TrainingService):
+def dashboard(service: TrainingService, current_operator: Callable[[], str]):
+    # 세션 만료나 다른 탭의 로그아웃 이후에는 열린 화면에서도 요청할 수 없다.
+    email = current_operator()
+
+    async def authorized_io(function, *args):
+        if current_operator() != email:
+            raise DriveError("계정이 변경되었습니다. 새로 로그인하세요.")
+        return await run.io_bound(function, *args)
+
     ui.colors(primary="#087765")
     ui.add_head_html(STYLE)
     catalog = {}
@@ -97,7 +107,6 @@ def dashboard(service: TrainingService):
         months = catalog.get(profile.value, ())
         can_send = bool(
             worker.value
-            and operator.value.strip()
             and train.value
             and validate.value
             and max(train.value) < min(validate.value)
@@ -138,7 +147,7 @@ def dashboard(service: TrainingService):
         with jobs:
             ui.spinner()
         try:
-            records = await run.io_bound(service.history, selected)
+            records = await authorized_io(service.history, selected)
             if selected == worker.value:
                 jobs.clear()
                 with jobs:
@@ -163,7 +172,7 @@ def dashboard(service: TrainingService):
             if datasets:
                 connection.set_text("공유 학습셋 확인 중")
                 try:
-                    catalog = await run.io_bound(service.datasets)
+                    catalog = await authorized_io(service.datasets)
                     connection.set_text(
                         f"Google Drive · 피처 조합 {len(catalog)}개"
                         if catalog
@@ -201,10 +210,10 @@ def dashboard(service: TrainingService):
                     validation_months=tuple(sorted(validate.value)),
                     title=title.value.strip(),
                 )
-                pending = await run.io_bound(
-                    service.prepare, worker.value, operator.value.strip(), training
+                pending = await authorized_io(
+                    service.prepare, worker.value, email, training
                 )
-            await run.io_bound(service.publish, pending)
+            await authorized_io(service.publish, pending)
             feedback.set_text(f"등록 완료 · {pending.job_id}")
             pending = None
             train.set_value([])
@@ -212,7 +221,7 @@ def dashboard(service: TrainingService):
             title.set_value("")
             await refresh_jobs()
         except ValidationError:
-            feedback.set_text("요청자 ID, 제목, 학습·검증 월을 확인하세요.")
+            feedback.set_text("제목과 학습·검증 월을 확인하세요.")
         except DriveError as exc:
             feedback.set_text(str(exc))
         finally:
@@ -227,7 +236,13 @@ def dashboard(service: TrainingService):
         with ui.row().classes("items-center gap-3"):
             ui.icon("directions_bike", size="30px", color="primary")
             ui.label("모두타 학습 관리").classes("text-xl font-bold")
-        ui.label("원격 요청 · 서울").classes("text-primary font-semibold")
+        with ui.row().classes("items-center gap-3"):
+            ui.label(email).classes("remote-small")
+            ui.html(
+                '<form method="post" action="/logout"><button type="submit" '
+                'style="cursor:pointer;color:#087765;font-weight:600">로그아웃</button></form>',
+                sanitize=False,
+            )
     with ui.element("main").classes("remote-width remote-grid"):
         with ui.element("section").classes("remote-card"):
             with ui.row().classes("items-center justify-between"):
@@ -244,10 +259,9 @@ def dashboard(service: TrainingService):
                     value=next(iter(service.workers), None),
                     label="실행 PC",
                 ).props("outlined dense")
-                operator = ui.input(
-                    "요청자 ID", value=os.getenv("MODUTA_OPERATOR_ID", "")
-                ).props("outlined dense maxlength=100")
-            title = ui.input("실행 제목 (선택)").props("outlined dense maxlength=80")
+                title = ui.input("실행 제목 (선택)").props(
+                    "outlined dense maxlength=80"
+                )
             profile = ui.select({}, label="피처 조합").props("outlined dense")
             train = (
                 ui.select([], label="학습 월", multiple=True)
@@ -279,10 +293,10 @@ def dashboard(service: TrainingService):
             jobs = ui.column().classes("w-full gap-0")
             if not service.workers:
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")
-    controls = [worker, operator, title, profile, train, validate, algorithm]
+    controls = [worker, title, profile, train, validate, algorithm]
     worker.on_value_change(refresh)
     profile.on_value_change(select_profile)
-    for field in (operator, train, validate):
+    for field in (train, validate):
         field.on_value_change(update_form)
     update_form()
     ui.timer(0.01, lambda: refresh(datasets=True), once=True)
@@ -293,13 +307,20 @@ def main():
     parser.add_argument("--port", type=int, default=os.getenv("PORT", "8081"))
     args = parser.parse_args()
     try:
+        auth = RemoteAuth.load(args.port)
         workers = worker_ids(os.getenv("MODUTA_WORKER_IDS", ""))
     except DriveError as exc:
         parser.error(str(exc))
-    # 사용자 인증을 연결하기 전에는 로컬 전용으로 실행한다.
+    auth.install(app)
+    service = TrainingService(workers)
+
+    def page():
+        dashboard(service, partial(auth.operator, ui.context.client.request))
+
     ui.run(
-        partial(dashboard, TrainingService(workers)),
-        host="127.0.0.1",
+        page,
+        host="0.0.0.0" if auth.secure else "127.0.0.1",
+        access_log=False,
         port=args.port,
         title="모두타 학습 요청",
         show=False,

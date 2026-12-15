@@ -170,7 +170,11 @@ def test_server_checks_worker_and_rechecks_months(queue):
 def test_remote_form_posts_one_request_and_shows_history(queue, retry):
     async def interact():
         queue.lose_response = retry
-        page = partial(dashboard, TrainingService(("desktop", "laptop")))
+        page = partial(
+            dashboard,
+            TrainingService(("desktop", "laptop")),
+            lambda: "member@example.com",
+        )
         async with user_simulation(page) as user:
             await user.open("/")
             await user.should_see("이 PC에 등록된 요청이 없습니다.", retries=50)
@@ -194,12 +198,53 @@ def test_remote_form_posts_one_request_and_shows_history(queue, retry):
             assert not submit.enabled
             [saved] = queue.requests.values()
             assert saved.training.training_months == ("2024-01", "2024-02")
-            assert saved.worker_id == "desktop" and saved.operator_id == "operator"
+            assert (
+                saved.worker_id == "desktop"
+                and saved.operator_id == "member@example.com"
+            )
             assert saved.training.algorithm == "lightgbm"
             [worker] = user.find(kind=ui.select, content="실행 PC").elements
             with user:
                 worker.set_value("laptop")
             await user.should_see("이 PC에 등록된 요청이 없습니다.", retries=50)
             await user.should_not_see("대기 · 0%")
+
+    asyncio.run(interact())
+
+
+def test_logout_during_prepare_blocks_publication(queue, monkeypatch):
+    """다른 탭에서 로그아웃하면 이미 열린 화면도 Drive에 요청을 쓸 수 없다."""
+    logged_in = True
+    service = TrainingService(("desktop",))
+    original = service.prepare
+
+    def prepare(*args):
+        nonlocal logged_in
+        request = original(*args)
+        logged_in = False
+        return request
+
+    def current_operator():
+        if not logged_in:
+            raise DriveError("로그인이 만료되었습니다.")
+        return "member@example.com"
+
+    monkeypatch.setattr(service, "prepare", prepare)
+
+    async def interact():
+        async with user_simulation(
+            partial(dashboard, service, current_operator)
+        ) as user:
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.", retries=50)
+            await user.should_not_see("요청자 ID")
+            [train] = user.find(marker="request-train").elements
+            [validate] = user.find(marker="request-validate").elements
+            with user:
+                train.set_value(["2024-01"])
+                validate.set_value(["2024-02"])
+            user.find(kind=ui.button, content="학습 요청 등록").click()
+            await user.should_see("로그인이 만료되었습니다.", retries=50)
+            assert not queue.requests
 
     asyncio.run(interact())

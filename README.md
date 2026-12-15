@@ -122,7 +122,7 @@ uv run --locked --env-file .env python -m ai_backend.drive.jobs show --worker de
 실행 PC에서 Worker를 켜면 웹과 CLI에서 등록한 학습 요청을 확인합니다. 요청과 상태는 Drive API로 처리하고 학습셋과 모델은 데스크톱용 Google Drive의 동기화 폴더를 사용합니다. 학습 중 요청 웹을 닫아도 Worker는 계속 실행됩니다.
 
 1. **실행 PC**의 `.env`에 고유한 `MODUTA_WORKER_ID`를 하나 지정합니다. 예를 들어 데스크톱은 `desktop`, 노트북은 `laptop`으로 정하고 **서버**의 `MODUTA_WORKER_IDS`에 같은 이름을 등록합니다.
-2. `MODUTA_DRIVE_ROOT`에는 그 PC에서 동기화한 `bike-ai` 경로를, `MODUTA_DRIVE_FOLDER_ID`에는 동일 폴더의 ID를 지정합니다. 동일한 Google OAuth 앱의 웹용 JSON을 `MODUTA_GOOGLE_CLIENT_FILE`로 지정하고 각 PC에서 `login --jobs`를 실행합니다. 인증 토큰과 MLflow DB는 PC별로 보관합니다. 아직 요청자 인증이 없으므로 신뢰하는 팀 환경에서만 실행하세요.
+2. `MODUTA_DRIVE_ROOT`에는 그 PC에서 동기화한 `bike-ai` 경로를, `MODUTA_DRIVE_FOLDER_ID`에는 동일 폴더의 ID를 지정합니다. 동일한 Google OAuth 앱의 웹용 JSON을 `MODUTA_GOOGLE_CLIENT_FILE`로 지정하고 각 PC에서 `login --jobs`를 실행합니다. 인증 토큰과 MLflow DB는 PC별로 보관합니다. 웹 로그인은 Drive에 직접 쓰는 요청이나 CLI를 통제하지 않으므로 작업 폴더 쓰기 권한은 신뢰하는 팀원에게만 부여합니다.
 3. 웹 전용 가상환경을 지정하지 않은 새 터미널에서 전체 학습 환경을 설치합니다. 아래 실행 방식 중 하나를 선택합니다.
 
 ```powershell
@@ -142,11 +142,17 @@ uv run --locked --env-file .env python -m ai_backend.drive.worker --poll-seconds
 
 ### 학습 요청 서버
 
-기존 로컬 대시보드와 별도로 [요청 화면](http://127.0.0.1:8081)을 실행합니다. 서버는 Drive API로 서울 학습셋과 작업 상태를 조회하고 요청을 저장합니다. 로컬 학습기와 MLflow·Prefect를 로드하지 않습니다. 사용자 인증을 구현하기 전까지는 로컬 주소에서만 실행됩니다.
+기존 로컬 대시보드와 별도로 [원격 요청 화면](http://127.0.0.1:8081)을 실행합니다. 서버는 Drive API로 서울 학습셋과 작업 상태를 조회하고 요청을 저장합니다. 로컬 학습기와 MLflow·Prefect를 로드하지 않습니다. **원격 웹**에서만 Google 로그인을 적용합니다.
 
-1. 위의 `login --jobs`를 완료하거나 서버 전용 인증 정보를 설정합니다.
-2. `.env`에 실행 대상 PC의 ID를 `MODUTA_WORKER_IDS=desktop,laptop`처럼 등록합니다. 설정된 목록은 접속 상태를 나타내지 않습니다. 비워 두면 학습셋만 조회할 수 있습니다. 요청자 ID는 `MODUTA_OPERATOR_ID` 또는 화면 입력값을 사용합니다.
-3. 아래 명령을 프로젝트 루트에서 실행합니다. 기본 포트는 8081이며 `--port`나 `PORT`로 바꿀 수 있습니다.
+1. 서버의 Drive 접근용으로 위의 `login --jobs`를 완료하거나 서버 전용 인증 정보를 설정합니다. 웹 로그인도 `MODUTA_GOOGLE_CLIENT_FILE`의 웹 클라이언트를 사용하며, 접속자에게는 `openid email`만 요청합니다.
+2. `.env`에 `ALLOWED_EMAILS=member1@gmail.com,member2@example.org`처럼 Google 계정 이메일을 등록합니다. 빈 목록이나 잘못된 형식은 시작을 차단합니다. 변경 후 서버를 재시작합니다. Google OAuth 앱이 테스트 중이면 해당 계정도 Google의 테스트 사용자 목록에 등록합니다.
+3. Google Cloud의 웹 클라이언트에 **접속 주소 + `/auth/google/callback`** 을 승인된 리디렉션 URI로 추가합니다. 기본 주소는 `http://127.0.0.1:8081/auth/google/callback`입니다. 기존 Drive 인증 주소를 쓰려면 `PORT=8080`으로 설정하고 로컬 대시보드와 Drive 로그인 명령이 8080을 사용하지 않을 때 실행합니다. 포트를 바꾸면 Google에 등록한 주소도 일치해야 합니다.
+4. 실행 대상 PC의 ID를 `MODUTA_WORKER_IDS=desktop,laptop`처럼 등록합니다. 설정된 목록은 접속 상태를 나타내지 않습니다. 비워 두면 학습셋만 조회할 수 있습니다. 허용 계정은 등록된 모든 PC의 요청과 이력을 공유합니다. 로그인한 이메일이 `operator_id`로 Drive 요청 및 학습 기록에 남습니다.
+5. 아래 명령을 프로젝트 루트에서 실행하고 Google 계정으로 로그인합니다. 로그인 세션은 한 웹 프로세스의 메모리에 8시간 유지됩니다. 상단 로그아웃 또는 재시작 시 무효화됩니다. 이미 등록된 학습 요청은 계속 처리됩니다.
+
+Render에서는 로컬 `.env`가 자동 반영되지 않습니다. 서비스의 환경변수에 `ALLOWED_EMAILS`, `MODUTA_WORKER_IDS`, Drive 설정 및 `MODUTA_WEB_ORIGIN=https://서비스명.onrender.com`을 지정하고 Google에도 해당 HTTPS 콜백을 등록합니다. 이때만 서버가 외부 인터페이스에서 수신합니다. TLS는 프록시에서 종료하며, 웹 프로세스는 한 개로 운영합니다. `PORT`는 Render에서 할당합니다.
+
+외부 이메일로 만든 Google 계정도 검증된 이메일이 목록에 일치하면 허용됩니다. [Google 안내](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)에 따라 Gmail·Google Workspace 외의 주소는 현재 소유자를 별도로 확인하고, 계정이 변경되면 허용 목록에서 삭제하세요.
 
 ```powershell
 uv run --locked --env-file .env python -m ai_backend.ui.remote_dashboard
