@@ -18,7 +18,7 @@ from ai_backend.features.dataset_catalog import (
     shared_training_dir,
 )
 from ai_backend.features.drive_catalog import read_catalog
-from ai_backend.features.regions import REGION_LABELS, SEOUL
+from ai_backend.features.regions import DAEJEON, REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
@@ -221,9 +221,13 @@ def dashboard(
             apply_training_labels(labels)
         if not busy:
             update_summary()
-        if region != SEOUL and tabs.value not in ("catalog", "collection"):
+        if region != SEOUL and tabs.value not in ("catalog", "collection", "validation"):
             tabs.set_value("catalog")
-        for tab in (training_tab, validation_tab, workflow_tab, simulation_tab):
+        for area, panel in validation_panels.items():
+            panel.set_visibility(area == region)
+        if tabs.value == "validation" and labels is not None:
+            ui.timer(0, validation_refreshers[region], once=True)
+        for tab in (training_tab, workflow_tab, simulation_tab):
             if region == SEOUL:
                 tab.props(remove="disable")
             else:
@@ -790,13 +794,21 @@ def dashboard(
             with picker:
                 training_datasets()
         with ui.tab_panel(validation_tab):
-            refresh_validation = validation_workspace(
-                models_dir,
-                output_dir,
-                lambda: source_root,
-                operator,
-                open_tuning_origin=open_model_study,
-            )
+            # 지역 전환 중 완료된 비동기 검증도 시작한 지역의 패널에만 표시한다.
+            validation_panels = {}
+            validation_refreshers = {}
+            for area in (SEOUL, DAEJEON):
+                with ui.column().classes("w-full") as panel:
+                    validation_panels[area] = panel
+                    panel.set_visibility(area == SEOUL)
+                    validation_refreshers[area] = validation_workspace(
+                        models_dir,
+                        output_dir,
+                        lambda: source_root,
+                        operator,
+                        region=area,
+                        open_tuning_origin=open_model_study if area == SEOUL else None,
+                    )
         with ui.tab_panel(workflow_tab):
             refresh_workflow_features = workflow_workspace(
                 workflow_dir,
@@ -831,7 +843,7 @@ def dashboard(
                         update_summary()
             await refresh_training_failures()
         elif event.value == "validation":
-            await refresh_validation()
+            await validation_refreshers[region_field.value]()
         elif event.value == "collection":
             await refresh_collection()
         elif event.value == "workflow":
@@ -872,7 +884,7 @@ def dashboard(
             if tabs.value == "training":
                 await refresh_training_failures()
             elif tabs.value == "validation" and status.progress.stage == "done":
-                await refresh_validation()
+                await validation_refreshers[region_field.value]()
 
     ui.timer(0.25, sync_training)
 

@@ -16,11 +16,20 @@ from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import local_data
+from ai_backend.features.daejeon_periods import check_training_periods, split
 from ai_backend.features.dataset_catalog import output_profiles
-from ai_backend.features.regions import SEOUL, evaluation_dir, regional_output
+from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.regions import (
+    DAEJEON,
+    SEOUL,
+    artifact_region,
+    evaluation_dir,
+    regional_output,
+)
 from ai_backend.features.sharing_policy import NOTICE, input_local_only, run_local_only
 from ai_backend.local_job import local_job
 from ai_backend.scratch import scratch_root
+from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
 from ai_backend.training.catboost_adapter import catboost_scoring
 from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
@@ -44,6 +53,10 @@ from ai_backend.training.model_c_metrics import (
     evaluate_months,
     lightgbm_scoring,
     normalize_selection_metric,
+)
+from ai_backend.training.model_c_preparation import (
+    check_month_manifest,
+    model_dataset_dir,
 )
 from ai_backend.training.model_catalog import ALGORITHMS, ModelRun, read_model_run
 from ai_backend.training.random_forest_adapter import random_forest_scoring
@@ -196,6 +209,13 @@ def model_selection_months(run: ModelRun) -> tuple[str, ...]:
     return tuple(sorted(set(run.validation_months).union(run.tuning_validation_months)))
 
 
+def allowed_evaluation_month(region: str, month: str, kind: str) -> bool:
+    """타슈의 검증·독립 테스트 기간은 학습 월 선택과 관계없이 고정한다."""
+    if region == SEOUL:
+        return True
+    return split(month) == ("test" if kind == "independent_test" else "validation")
+
+
 def evaluation_months(
     run: ModelRun,
     start: str,
@@ -216,9 +236,18 @@ def evaluation_months(
             raise ValueError(
                 f"독립 테스트 시작 월은 모델 선택에 사용한 마지막 검증 월({reserved[-1]}) 이후여야 합니다."
             )
-    return validation_months(
+    months = validation_months(
         run.training_months, start, end, available | set(run.training_months)
     )
+    if run.region == DAEJEON:
+        check_training_periods(run.training_months, model_selection_months(run))
+        if not all(
+            allowed_evaluation_month(run.region, m, evaluation_kind) for m in months
+        ):
+            raise ValueError(
+                "대전 재검증은 2025-07~12, 독립 테스트는 2026-01~06만 가능합니다."
+            )
+    return months
 
 
 def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
@@ -234,6 +263,7 @@ def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
     snapshot = read_model_run(folder, run.source)
     if (
         snapshot.identity != run.identity
+        or snapshot.manifest.get("target_basis") != run.manifest.get("target_basis")
         or snapshot.validation_months != run.validation_months
         or snapshot.tuning_validation_months != run.tuning_validation_months
         or snapshot.manifest.get("selection_metric")
@@ -264,6 +294,7 @@ def evaluate_saved_model(
     tracking_dir: Path | None = None,
     share_drive: Path | None = None,
 ) -> dict:
+    dataset_dir = model_dataset_dir(dataset_dir, run.region, inventory_dir, rental_dir)
     private = local_data.local_profile(run.profile)
     if private:
         local_data.check_training_paths(
@@ -302,6 +333,7 @@ def evaluate_saved_model(
             operator,
             {
                 "algorithm": run.algorithm,
+                "region": run.region,
                 "profile": run.profile,
                 "selection_metric": metric,
                 **{
@@ -332,11 +364,29 @@ def evaluate_saved_model(
         scratch = Path(temp)
         model = snapshot_model(run, scratch / "model")
         validation_sources = snapshot_validation_sources(sources, months, scratch)
+        if run.region == SEOUL:
+            # 서울 구형 학습셋은 manifest가 없어도 허용하되 복사 중 지역 변경은 차단한다.
+            for month, (_, targets) in validation_sources.items():
+                path = targets.with_name("manifest.json")
+                if (
+                    path.is_file()
+                    and artifact_region(read_report(path, preserve_io=True)) != SEOUL
+                ):
+                    raise ValueError(f"{month} 학습셋의 지역이 저장 모델과 다릅니다.")
         local_only = run_local_only(model.manifest) or any(
             input_local_only(paths[1].parent, original_folder=sources[month][1].parent)
             for month, paths in validation_sources.items()
         )
-        if evaluation_kind == "independent_test":
+        if run.region == DAEJEON:
+            target_basis = validate_target_basis(validation_sources, months)
+            if (
+                target_basis != RECORDED_TARGET_BASIS
+                or model.manifest.get("target_basis") != target_basis
+            ):
+                raise ValueError(
+                    "대전 모델과 평가 월 모두 기록 기반 정답이 필요합니다."
+                )
+        elif evaluation_kind == "independent_test":
             target_basis = validate_target_basis(validation_sources, months)
             model_basis = model.manifest.get("target_basis")
             if model_basis is not None and model_basis != target_basis:
@@ -379,7 +429,17 @@ def evaluate_saved_model(
                     content_paths=source,
                 )
             )
-            counts = stage_month(db, source, path, month, cutoff, model.columns, region=run.region)
+            if run.region == DAEJEON:
+                check_month_manifest(
+                    source[1].with_name("manifest.json"),
+                    month,
+                    run.region,
+                    target_basis,
+                    dataset_reference(inputs[-1])["sha256"],
+                )
+            counts = stage_month(
+                db, source, path, month, cutoff, model.columns, region=run.region
+            )
             observed += sum(counts.values())
         if not observed:
             raise ValueError("선택한 기간에 사용할 수 있는 검증 정답이 없습니다.")
@@ -411,6 +471,7 @@ def evaluate_saved_model(
                 row.update(dict.fromkeys(row))
         result = {
             "run_id": run.version,
+            "region": run.region,
             "profile": run.profile,
             "target_basis": target_basis,
             **periods,

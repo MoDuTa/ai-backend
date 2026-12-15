@@ -17,9 +17,14 @@ from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
+from ai_backend.training.evaluate_model_c import evaluate_saved_model, evaluation_months
 from ai_backend.training.model_c_data import TARGETS
 from ai_backend.training.model_c_preparation import prepare_model_c_data
-from ai_backend.training.model_catalog import list_model_runs
+from ai_backend.training.model_catalog import (
+    evaluation_reports,
+    list_model_runs,
+    saved_report,
+)
 from ai_backend.training.train_model_c import Selection, main, train_model_c
 
 SELECTION = Selection("features-base", ("2025-06",), "2025-07", "2025-07")
@@ -43,16 +48,17 @@ def monthly(tmp_path, monkeypatch):
                    false AS excluded_from_trips, 66 AS nx, 101 AS ny
             FROM (VALUES ('ST0003'), ('ST0004')) AS s(station_no)
             CROSS JOIN (VALUES ('2025-05', TIMESTAMP '2025-06-01'),
-                               ('2025-06', TIMESTAMP '2025-07-01')) AS m(snapshot_month, last_day)
+                               ('2025-06', TIMESTAMP '2025-07-01'),
+                               ('2025-12', TIMESTAMP '2026-01-01')) AS m(snapshot_month, last_day)
         """).write_parquet(str(stations))
         metadata(
             stations.parent.parent / "manifest.json",
-            trip_checksums={"2025-05": "may", "2025-06": "june"},
+            trip_checksums={"2025-05": "may", "2025-06": "june", "2025-12": "dec"},
             outputs={
-                "monthly/monthly.parquet": {"sha256": checksum(stations), "rows": 4}
+                "monthly/monthly.parquet": {"sha256": checksum(stations), "rows": 6}
             },
         )
-        for month, last in (("2025-06", "30"), ("2025-07", "31")):
+        for month, last in (("2025-06", "30"), ("2025-07", "31"), ("2026-01", "31")):
             target = source_path(drive, "targets", month)
             target.parent.mkdir(parents=True)
             # 경계 뒤 정답까지 일부러 채워 분할 바깥 값이 실제로 차단되는지 검사한다.
@@ -147,6 +153,83 @@ def test_daejeon_training_and_publication(monthly, tmp_path, algorithm, settings
     assert metrics["overall"]["rental_0_60"]["samples"] == 289
     export = json.loads((saved / "run.json").read_bytes())["mlflow"]
     assert export["params"]["region"] == DAEJEON
+
+    # Drive 사본의 범주형 변환을 복원해 최초 검증과 같은 정답을 채점한다.
+    rescored = evaluate_saved_model(shared, datasets, "2025-07", "2025-07")
+    assert rescored["region"] == DAEJEON
+    assert rescored["selection_score"] == pytest.approx(metrics["selection_score"])
+    assert "inventory_60" not in saved_report(shared)["overall"]
+    for target in TARGETS:
+        assert rescored["overall"][target] == pytest.approx(metrics["overall"][target])
+
+
+def test_daejeon_independent_evaluation_is_scoped_and_reloaded(monthly, tmp_path):
+    models = tmp_path / "models"
+    monthly.generate("2026-01")
+    train_model_c(
+        monthly.datasets,
+        models,
+        SELECTION,
+        region=DAEJEON,
+        settings={"rounds": 2, "num_threads": 1},
+    )
+    [model], _ = list_model_runs(models, None, region=DAEJEON)
+    report = evaluate_saved_model(
+        model,
+        monthly.datasets,
+        "2026-01",
+        "2026-01",
+        evaluation_kind="independent_test",
+        record_to=models,
+        share_drive=monthly.drive,
+    )
+    assert report["record_warning"] is None
+    assert report["comparison_context"]["region"] == DAEJEON
+    assert report["overall"]["rental_0_30"]["samples"] == 290
+    assert report["overall"]["rental_30_60"]["samples"] == 289
+    local = (
+        regional_output(models, DAEJEON)
+        / "evaluations"
+        / model.identity
+        / report["evaluation_id"]
+    )
+    assert (
+        not (models / "evaluations").exists()
+        and not (monthly.drive / "models").exists()
+    )
+    assert (
+        json.loads((local / "run.json").read_bytes())["mlflow"]["params"]["region"]
+        == DAEJEON
+    )
+    for root, drive in ((models, None), (tmp_path / "empty", monthly.drive)):
+        [(_, saved)] = evaluation_reports(model, root, drive).values()
+        assert saved["region"] == DAEJEON and "inventory_60" not in saved["overall"]
+        assert saved["evaluation_kind"] == "independent_test"
+        assert saved["evaluation_months"] == ["2026-01"]
+        assert saved["comparison_context"] == report["comparison_context"]
+    for month, kind in (
+        ("2026-01", "revalidation"),
+        ("2025-12", "independent_test"),
+        ("2026-07", "independent_test"),
+        ("2026-07", "revalidation"),
+    ):
+        with pytest.raises(ValueError, match="대전"):
+            evaluation_months(model, month, month, {month}, kind)
+    with pytest.raises(ValueError, match="서울 전용"):
+        evaluate_saved_model(
+            model, monthly.datasets, "2025-07", "2025-07", inventory_dir=tmp_path
+        )
+
+    path = monthly.folder("2025-07") / "manifest.json"
+    original = json.loads(path.read_bytes())
+    for change, message in (
+        ({"target_basis": CONFIRMED_TARGET_BASIS}, "기록 기반"),
+        ({"split": "train"}, "기록 기반"),
+        ({"dataset_id": "changed"}, "체크섬"),
+    ):
+        path.write_text(json.dumps(original | change), encoding="utf-8")
+        with pytest.raises(ValueError, match=message):
+            evaluate_saved_model(model, monthly.datasets, "2025-07", "2025-07")
 
 
 def test_daejeon_cli_selects_the_regional_months(monthly, tmp_path, monkeypatch):

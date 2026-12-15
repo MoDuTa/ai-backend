@@ -8,7 +8,7 @@ from pathlib import Path
 
 from nicegui import run, ui
 
-from ai_backend.features.regions import REGION_ID
+from ai_backend.features.regions import DAEJEON, REGION_ID
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
@@ -529,8 +529,11 @@ def comparison_panel(
             .props('role="status"')
         )
         with ui.row().classes("w-full items-center justify-between gap-2"):
+            choices = {"rental": "대여량", "return": "반납량"}
+            if all(report.get("region") != DAEJEON for report in reports.values()):
+                choices["inventory"] = "실측 재고"
             metric = ui.toggle(
-                {"rental": "대여량", "return": "반납량", "inventory": "실측 재고"},
+                choices,
                 value="inventory" if initial_inventory else "rental",
             ).props("dense no-caps")
             horizon = ui.toggle(

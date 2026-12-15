@@ -142,6 +142,12 @@ def test_same_run_and_evaluation_names_are_independent(tmp_path):
     foreign = evaluation_dir(local, only.identity) / "eval-same" / "manifest.json"
     write(foreign, {**json.loads(foreign.read_bytes()), "region": DAEJEON})
     assert not evaluation_reports(only, local, None)
+    # 폴더와 manifest가 일치해도 다른 지역에서 복사해 온 지표는 사용하지 않는다.
+    foreign_metrics = evaluation_dir(
+        regional_output(local, DAEJEON), runs[DAEJEON].identity
+    ) / "eval-same" / "metrics.json"
+    write(foreign_metrics, {**json.loads(foreign_metrics.read_bytes()), "region": SEOUL})
+    assert not evaluation_reports(runs[DAEJEON], local, None)
 
 
 def test_model_rejects_inconsistent_region_metadata(tmp_path):

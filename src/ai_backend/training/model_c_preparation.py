@@ -18,7 +18,13 @@ from ai_backend.features import local_data
 from ai_backend.features.daejeon_periods import SPLIT_END, check_training_periods, split
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.monthly_quality import read_report
-from ai_backend.features.regions import DAEJEON, SEOUL, artifact_region, training_region
+from ai_backend.features.regions import (
+    DAEJEON,
+    SEOUL,
+    artifact_region,
+    regional_output,
+    training_region,
+)
 from ai_backend.features.sharing_policy import input_local_only, restricted
 from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
@@ -130,7 +136,20 @@ class PreparedModelCData:
             yield matrix, labels
 
 
-def _check_month_manifest(
+def model_dataset_dir(
+    root: Path, region: str, inventory_dir: Path | None, rental_dir: Path | None
+) -> Path:
+    """학습과 재검증에서 기본 로컬 루트 또는 직접 선택한 지역 폴더를 받는다."""
+    if region == DAEJEON:
+        if inventory_dir is not None or rental_dir is not None:
+            raise ValueError("대전은 서울 전용 재고·기준 모델 경로를 사용할 수 없습니다.")
+        local = regional_output(root, region)
+        if local.is_dir():
+            return local
+    return root
+
+
+def check_month_manifest(
     path: Path, month: str, region: str, basis: str, dataset_id: str
 ) -> None:
     """목록 조회 이후 교체된 파일도 실제 결합할 시점에 다시 확인한다."""
@@ -216,7 +235,7 @@ def prepare_model_c_data(
                 dataset_id = dataset_reference(version)["sha256"]
                 if expected_datasets is not None and expected_datasets.get(month) != dataset_id:
                     raise ValueError(f"품질 확인 이후 {month} 학습셋이 변경됐습니다.")
-                _check_month_manifest(files[-1], month, region, target_basis, dataset_id)
+                check_month_manifest(files[-1], month, region, target_basis, dataset_id)
                 inputs.append(version)
                 counts[month] = stage_month(
                     db,

@@ -16,8 +16,16 @@ from ai_backend.features.dataset_catalog import (
     profile_label,
     shared_training_dir,
 )
-from ai_backend.features.regions import SEOUL, regional_output
+from ai_backend.features.drive_catalog import read_catalog
+from ai_backend.features.regions import (
+    DAEJEON,
+    REGION_LABELS,
+    SEOUL,
+    regional_output,
+    shared_artifact_dir,
+)
 from ai_backend.training.evaluate_model_c import (
+    allowed_evaluation_month,
     evaluate_saved_model,
     evaluation_months,
     model_selection_months,
@@ -78,6 +86,7 @@ def validation_workspace(
     get_drive: Callable[[], Path | None],
     operator: Operator,
     *,
+    region: str = SEOUL,
     open_tuning_origin: Callable[[dict], Awaitable[None]] | None = None,
 ) -> Callable[[], Awaitable[None]]:
     models: list[ModelRun] = []
@@ -350,8 +359,20 @@ def validation_workspace(
             )
             bar.set_visibility(False)
 
+        def available_months() -> tuple[str, ...]:
+            return tuple(
+                month
+                for month in roots.get(location.value, ("", ()))[1]
+                if allowed_evaluation_month(region, month, kind.value)
+            )
+
         def can_evaluate() -> bool:
-            available = roots.get(location.value, ("", ()))[1]
+            available = available_months()
+            if region == DAEJEON and not available:
+                range_note.set_text(
+                    "대전 재검증은 2025-07~12, 독립 테스트는 2026-01~06 학습셋이 필요합니다."
+                )
+                return False
             if kind.value == "independent_test":
                 if not selection_months:
                     range_note.set_text(
@@ -369,6 +390,8 @@ def validation_workspace(
                     return False
             else:
                 guidance = "일반 재검증에서는 학습 종료 이후의 기존 검증 월을 다시 평가할 수 있습니다."
+            if region == DAEJEON:
+                guidance = "대전 재검증은 2025-07~12, 독립 테스트는 2026-01~06입니다. 대여·반납 오차를 평가합니다."
             if not (start.value and end.value):
                 range_note.set_text(guidance)
                 return False
@@ -390,7 +413,7 @@ def validation_workspace(
             submit.set_enabled(can_evaluate() and not (busy or scanning))
 
         def choose_months() -> None:
-            options = roots.get(location.value, ("", ()))[1]
+            options = available_months()
             if kind.value == "independent_test":
                 prior = selection_months
                 options = tuple(
@@ -403,6 +426,8 @@ def validation_workspace(
                 previous = tuple(
                     month for month in item.validation_months if month in options
                 )
+                if region == DAEJEON and not previous:
+                    previous = options[:1]
             start.set_options(list(options), value=previous[0] if previous else None)
             end.set_options(list(options), value=previous[-1] if previous else None)
             update_button()
@@ -526,12 +551,13 @@ def validation_workspace(
         summary.set_text("모델 목록 확인 중…")
         try:
             scanned = await run.io_bound(
-                scan_validation_sources,
-                models_dir,
-                output_dir,
-                drive,
+                scan_validation_sources, models_dir, output_dir, drive, region=region
             )
-            scanned_labels = await run.io_bound(custom_labels, drive)
+            catalog = await run.io_bound(read_catalog, drive, region)
+            scanned_labels = catalog.labels() | await run.io_bound(
+                custom_labels, drive, region=region
+            )
+            shared = shared_artifact_dir(drive, "models", region) if drive else None
             models, unavailable, dataset_roots, stored = scanned
             labels = scanned_labels
         except (OSError, ValueError) as exc:
@@ -548,12 +574,14 @@ def validation_workspace(
                 (item for item in models if item.folder == selected.folder), None
             )
         detail_text = (
-            f"공유 폴더 · {drive / 'models'}"
+            f"공유 폴더 · {shared}"
             if drive
             else "공유 Drive 경로는 데이터 목록·생성 탭에서 설정하세요."
         )
         skipped = f" · 확인이 필요한 실행 {unavailable}개" if unavailable else ""
-        summary.set_text(f"조회된 모델 {len(models)}개{skipped} · {detail_text}")
+        summary.set_text(
+            f"{REGION_LABELS[region]} · 조회된 모델 {len(models)}개{skipped} · {detail_text}"
+        )
         options = {"all": "전체 실행자"}
         for item in models:
             options.setdefault(operator_key(item), item.operator.label)

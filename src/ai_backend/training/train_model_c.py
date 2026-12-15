@@ -64,6 +64,7 @@ from ai_backend.training.model_c_metrics import (
 )
 from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
+    model_dataset_dir,
     prepare_model_c_data,
 )
 from ai_backend.training.random_forest_adapter import (
@@ -294,13 +295,7 @@ def train_model_c(
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
     training_region(region)
     models_dir = regional_output(models_dir, region)
-    if region == DAEJEON:
-        # 기본 로컬 루트와 화면에서 선택한 지역별 학습셋 폴더를 모두 받는다.
-        local = regional_output(dataset_dir, region)
-        if local.is_dir():
-            dataset_dir = local
-        if inventory_dir is not None or rental_dir is not None:
-            raise ValueError("대전은 서울 전용 재고·기준 모델 경로를 사용할 수 없습니다.")
+    dataset_dir = model_dataset_dir(dataset_dir, region, inventory_dir, rental_dir)
     report = progress if progress is not None else lambda event: None
     private = local_data.local_profile(selection.profile)
     if private:

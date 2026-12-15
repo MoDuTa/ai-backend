@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -327,12 +328,22 @@ def list_model_runs(
 
 
 def artifacts_directory(folder: Path) -> Path:
+    # Drive에 게시한 평가 폴더는 짧은 임시 이름에서 실행 ID로 바뀐 뒤
+    # artifacts/manifest.json이 Windows의 기본 경로 길이를 넘을 수 있다.
+    if os.name == "nt":
+        absolute = os.path.abspath(folder)
+        if len(absolute + "\\artifacts\\manifest.json") >= 260 and not absolute.startswith(
+            ("\\\\?\\", "\\\\.\\")
+        ):
+            if absolute.startswith("\\\\"):
+                absolute = "UNC\\" + absolute[2:]
+            folder = Path("\\\\?\\" + absolute)
     shared = folder / "artifacts"
     return shared if (shared / "manifest.json").is_file() else folder
 
 
 def saved_report(run: ModelRun) -> dict | None:
-    if report := read_report(run.artifact_dir / "metrics.json", run.profile):
+    if report := read_report(run.artifact_dir / "metrics.json", run.profile, region=run.region):
         return report
     for folder, expected_identity in run.report_fallbacks:
         try:
@@ -347,7 +358,7 @@ def saved_report(run: ModelRun) -> dict | None:
                 or read_json(manifest) != copy.manifest
             ):
                 continue
-            if (report := read_report(metrics, run.profile)) and file_versions(
+            if (report := read_report(metrics, run.profile, region=run.region)) and file_versions(
                 paths
             ) == versions:
                 return report
@@ -356,10 +367,12 @@ def saved_report(run: ModelRun) -> dict | None:
     return None
 
 
-def read_report(path: Path, profile: str) -> dict | None:
+def read_report(path: Path, profile: str, *, region: str = SEOUL) -> dict | None:
     def metric_row(row: dict) -> dict:
         metrics = {}
         for key in METRICS:
+            if region != SEOUL and key == "inventory_60":
+                continue
             metric = row.get(key, {})
             samples = metric.get("samples", 0)
             if type(samples) is not int or samples < 0:
@@ -378,7 +391,14 @@ def read_report(path: Path, profile: str) -> dict | None:
     manifest_path = path.with_name("manifest.json")
     try:
         report = read_json(path)
+        # 지역 정보가 없는 기존 지표는 같은 폴더의 manifest를 따른다.
+        manifest = read_json(manifest_path) if manifest_path.is_file() else {}
+        if artifact_region(manifest) != region or (
+            "region" in report and artifact_region(report) != region
+        ):
+            return None
         result = {
+            "region": region,
             "profile": profile,
             "target_basis": read_target_basis(manifest_path),
             "overall": metric_row(report["overall"]),
@@ -387,12 +407,13 @@ def read_report(path: Path, profile: str) -> dict | None:
                 for month, row in report["monthly"].items()
                 if MONTH_PATTERN.fullmatch(month)
             },
-            "inventory_notes": report.get("inventory_notes", []),
         }
     except (OSError, AttributeError, KeyError, TypeError, ValueError):
         return None
-    if comparison := read_inventory_comparison(report.get("inventory_comparison")):
-        result["inventory_comparison"] = comparison
+    if region == SEOUL:
+        result["inventory_notes"] = report.get("inventory_notes", [])
+        if comparison := read_inventory_comparison(report.get("inventory_comparison")):
+            result["inventory_comparison"] = comparison
     reason = report.get("selection_unavailable_reason")
     if isinstance(reason, str) and reason:
         result["selection_unavailable_reason"] = reason
@@ -430,7 +451,6 @@ def read_report(path: Path, profile: str) -> dict | None:
     if isinstance(context, dict):
         # A copied or partially synced metrics file must match its manifest before ranking.
         try:
-            manifest = read_json(manifest_path)
             expected = comparison_context_from_references(
                 region=manifest["region"],
                 profile=manifest["profile"],
@@ -595,7 +615,7 @@ def evaluation_reports(
                     continue
             except (OSError, TypeError, ValueError):
                 continue
-            report = read_report(artifacts / "metrics.json", run.profile)
+            report = read_report(artifacts / "metrics.json", run.profile, region=run.region)
             if report:
                 # Reloaded evaluations must still belong to the baseline/Trial used to score them.
                 if "comparison_model" in report and report[
