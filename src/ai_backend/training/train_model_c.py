@@ -607,6 +607,7 @@ def train_model_c(
     if local_only and share_drive is not None:
         warning = warning or NOTICE
     elif share_drive is not None and warning is None:
+        report(Progress("save", "공유 Drive에 모델과 검증 결과 게시 중", 4, 1))
         try:
             publish_run(destination, share_drive)
         except (OSError, ValueError) as exc:
