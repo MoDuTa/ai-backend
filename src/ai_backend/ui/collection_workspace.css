@@ -45,3 +45,7 @@
 .collection-shell .cs-state[data-state="실패"]{background:#fbe9e6;color:#9c3727}
 @media(max-width:980px){.collection-shell .cs-grid{grid-template-columns:1fr}.collection-shell .cs-jobs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:18px}}
 @media(max-width:620px){.collection-shell{padding:12px 10px 24px}.collection-shell .cs-hours{grid-template-columns:repeat(6,minmax(0,1fr))}.collection-shell .cs-cities{gap:6px}.collection-shell .cs-city.q-btn{padding:8px}.collection-shell .cs-city[aria-pressed=true]{padding:7px}.collection-shell .cs-value{font-size:26px}.collection-shell .cs-jobs{grid-template-columns:1fr}.collection-shell .cs-tools{gap:4px}.collection-shell .cs-tools .q-field{width:142px}.collection-shell .cs-denom{font-size:12px}}
+
+.collection-shell .cs-recovery{margin-bottom:16px;padding:16px 20px}
+.collection-shell .cs-recovery .cs-heading{margin-bottom:6px}
+.collection-shell .cs-recovery .q-linear-progress{margin-top:10px}

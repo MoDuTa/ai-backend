@@ -1,0 +1,123 @@
+"""대시보드 서버에서만 복구 워크플로우를 시작하고 해당 실행의 결과를 읽는다."""
+
+import io
+import json
+import os
+import zipfile
+from datetime import datetime
+
+import requests
+
+from ai_backend.collection.recovery import LABELS, check_dates
+from ai_backend.collection.sources import KST
+
+API = "https://api.github.com/repos/MoDuTa/ai-backend/actions"
+WORKFLOW = "recover-collection.yml"
+TOKEN = "MODUTA_RECOVERY_TOKEN"
+LIMIT = 8 * 1024 * 1024
+
+
+def _request(path, payload=None):
+    token = os.getenv(TOKEN, "").strip()
+    if not token:
+        raise ValueError(
+            f"복구하려면 로컬 .env에 {TOKEN}을 설정하고 대시보드를 다시 시작하세요."
+        )
+    try:
+        response = requests.request(
+            "POST" if payload else "GET",
+            API + path,
+            json=payload,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "X-GitHub-Api-Version": "2026-03-10",
+            },
+            timeout=15,
+            allow_redirects=False,
+        )
+    except requests.RequestException:
+        raise ValueError(
+            "GitHub 연결 오류입니다. 재요청 전에 Actions 실행 이력을 확인하세요."
+        ) from None
+    if response.status_code in (401, 403):
+        raise ValueError(
+            "토큰 만료 여부와 ai-backend의 Actions 읽기·쓰기 권한을 확인하세요."
+        )
+    if response.status_code == 404:
+        raise ValueError(
+            "develop에 복구 워크플로우가 배포됐는지, 저장소 접근 권한이 있는지 확인하세요."
+        )
+    if response.status_code == 302 and path.endswith("/zip"):
+        return response.headers["Location"]
+    if response.status_code != 200:
+        raise ValueError(
+            f"GitHub 응답 오류 (HTTP {response.status_code}). Actions 실행 이력을 확인하세요."
+        )
+    return response.json()
+
+
+def dispatch(start, end):
+    check_dates(start, end, datetime.now(KST).date())
+    data = _request(
+        f"/workflows/{WORKFLOW}/dispatches",
+        {"ref": "develop", "inputs": {"start": str(start), "end": str(end)}},
+    )
+    return int(data["workflow_run_id"])
+
+
+def _download(url):
+    # 서명된 임시 다운로드 주소에는 GitHub 토큰을 전달하지 않는다.
+    if not url.startswith("https://"):
+        raise ValueError("잘못된 보고서 주소입니다.")
+    try:
+        with requests.get(url, timeout=20, stream=True) as response:
+            response.raise_for_status()
+            data = io.BytesIO()
+            for chunk in response.iter_content(65536):
+                data.write(chunk)
+                if data.tell() > LIMIT:
+                    raise ValueError("보고서 크기 제한을 초과했습니다.")
+        with zipfile.ZipFile(data) as archive, archive.open("recovery.json") as report:
+            return json.loads(report.read(LIMIT + 1))
+    except (
+        requests.RequestException,
+        zipfile.BadZipFile,
+        KeyError,
+        OSError,
+        ValueError,
+    ):
+        raise ValueError(
+            "복구 보고서를 읽지 못했습니다. Actions 실행 요약을 확인하세요."
+        ) from None
+
+
+def status(run_id):
+    path = f"/runs/{int(run_id)}"
+    run = _request(path)
+    if run["status"] != "completed":
+        return (
+            "Drive 대조·수집·업로드 확인 중"
+            if run["status"] == "in_progress"
+            else "GitHub 실행 대기 중"
+        ), None
+    name = f"recovery-{run_id}-{int(run['run_attempt'])}"
+    artifacts = _request(path + "/artifacts")["artifacts"]
+    result = next(
+        (a for a in artifacts if a["name"] == name and not a["expired"]), None
+    )
+    if not result:
+        raise ValueError(
+            "복구 결과가 없습니다. Actions에서 실행 오류나 취소 여부를 확인하세요."
+        )
+    report = _download(_request(f"/artifacts/{int(result['id'])}/zip"))
+    if report.get("status") == "lookup_failed":
+        raise ValueError(report["message"])
+    if not set(report["groups"]).issubset(LABELS.values()):
+        raise ValueError("보고서의 수집 항목이 올바르지 않습니다.")
+    message = (
+        "복구 검사 완료"
+        if run["conclusion"] == "success"
+        else "일부 실패 · 상세 내역 확인 필요"
+    )
+    return message, report
