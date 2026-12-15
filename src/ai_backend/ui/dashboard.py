@@ -20,6 +20,7 @@ from ai_backend.features.dataset_catalog import (
     profile_label,
     shared_training_dir,
 )
+from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.regions import REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.scratch import scratch_status
@@ -172,6 +173,8 @@ def dashboard(
     selection: Selection | None = None
     selected_profile: str | None = None
     display_profile = "미선택"
+    profile_picker: ui.select | None = None
+    label_request = 0
     dataset_sources: dict[str, dict[str, dict[str, tuple[Path, Path]]]] = {}
     month_draft = MonthDraft()
     settings = TrainingSettingsState()
@@ -179,14 +182,36 @@ def dashboard(
     operator = Operator.configured()
     tracking_dir = local_tracking_dir()
 
-    def set_source(root: Path | None, region: str) -> None:
-        nonlocal source_root
+    def read_training_labels(root: Path | None) -> dict[str, str]:
+        labels = custom_labels(root)
+        try:
+            return read_catalog(root, SEOUL).labels() | labels
+        except (OSError, ValueError):
+            return labels
+
+    def apply_training_labels(labels: dict[str, str]) -> None:
+        nonlocal display_profile
+        if profile_picker is None or selected_profile is None:
+            return
+        # 이름만 바뀌면 기존 학습 월과 검증 기간을 선택한 상태로 유지한다.
+        names = {key: profile_label(key, labels) for key in profile_picker.options}
+        if names != profile_picker.options:
+            profile_picker.set_options(names, value=selected_profile)
+            display_profile = names[selected_profile]
+
+    def set_source(
+        root: Path | None, region: str, labels: dict[str, str] | None
+    ) -> None:
+        nonlocal source_root, label_request
+        label_request += 1
         changed = root != source_root
         source_root = root
         if changed:
             reset_simulation()
             tuning_view.drive_changed()
-            training_datasets.refresh()
+            training_datasets.refresh(None, None)
+        elif region == SEOUL and labels is not None:
+            apply_training_labels(labels)
         if not busy:
             update_summary()
         if region != SEOUL and tabs.value not in ("catalog", "collection"):
@@ -238,6 +263,8 @@ def dashboard(
         restored_months: MonthDraft | None = None,
     ) -> None:
         nonlocal selected_dataset_root, selected_profile, display_profile, month_draft
+        nonlocal profile_picker, label_request
+        label_request += 1
         local = output_dir.resolve()
         shared = shared_training_dir(source_root).resolve() if source_root else None
         locations = {}
@@ -262,10 +289,10 @@ def dashboard(
         elif (root, profile) != (selected_dataset_root, selected_profile):
             month_draft = MonthDraft()
         selected_dataset_root, selected_profile = root, profile
-        labels = custom_labels(source_root) if profiles else {}
+        labels = read_training_labels(source_root) if profiles else {}
         profile_names = {key: profile_label(key, labels) for key in profiles}
         display_profile = profile_names.get(profile, "미선택")
-        dataset_panel(
+        profile_picker = dataset_panel(
             profiles.get(profile, {}),
             draft=month_draft,
             profiles=profile_names,
@@ -553,6 +580,9 @@ def dashboard(
                 train,
                 tuning_origin=origin,
                 tuning_validation_months=study_months,
+                tuning_local_only=bool(
+                    recommendation and recommendation[0].get("local_only")
+                ),
                 source_study=recommendation[0] if origin is not None else None,
             )
         )
@@ -732,11 +762,20 @@ def dashboard(
             )
 
     async def tab_changed(event) -> None:
+        nonlocal label_request
         if event.value == "simulation":
             enter_simulation()
         else:
             pause_simulation()
         if event.value == "training":
+            if profile_picker is not None and source_root is not None:
+                label_request += 1
+                request = label_request
+                labels = await run.io_bound(read_training_labels, source_root)
+                if request == label_request and tabs.value == "training":
+                    apply_training_labels(labels)
+                    if not busy:
+                        update_summary()
             await refresh_training_failures()
         elif event.value == "validation":
             await refresh_validation()

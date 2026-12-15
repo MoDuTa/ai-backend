@@ -15,6 +15,7 @@ from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.features.sharing_policy import NOTICE, input_local_only, run_local_only
 from ai_backend.local_job import local_job
 from ai_backend.scratch import scratch_root
 from ai_backend.training.catboost_adapter import catboost_scoring
@@ -281,6 +282,10 @@ def evaluate_saved_model(
         scratch = Path(temp)
         model = snapshot_model(run, scratch / "model")
         validation_sources = snapshot_validation_sources(sources, months, scratch)
+        local_only = run_local_only(model.manifest) or any(
+            input_local_only(paths[1].parent, original_folder=sources[month][1].parent)
+            for month, paths in validation_sources.items()
+        )
         if evaluation_kind == "independent_test":
             target_basis = validate_target_basis(validation_sources, months)
             model_basis = model.manifest.get("target_basis")
@@ -375,6 +380,7 @@ def evaluate_saved_model(
             if progress:
                 progress("재검증 이력 저장 중")
             manifest = {
+                "local_only": local_only,
                 "schema_version": 1,
                 "run_id": evaluation_id,
                 "model_run_id": run.version,
@@ -436,6 +442,8 @@ def store_evaluation(
             warning = f"MLflow 기록·내보내기 실패 · {redact_user_home(str(exc))}"
         prepared.rename(destination)
     if drive is not None and warning is None:
+        if manifest.get("local_only"):
+            return NOTICE
         try:
             publish_run(destination, drive)
         except (OSError, ValueError) as exc:

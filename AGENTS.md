@@ -177,3 +177,7 @@ feature_id = register_custom_feature(drive, recipe)
 - 코드 변경 시 관련 테스트를 실행합니다. 저장소 CI는 `uv run --no-sync ruff check .`, `uv build`, `uv run --no-sync pytest`를 사용합니다. 생성이나 학습 흐름을 검증할 때는 작은 기간이나 임시 데이터를 먼저 사용해 파일·행 수·지표를 확인합니다.
 - 작업을 넘길 때 처리한 기간, 원본과 산출물 위치, 실행한 명령, 검증 결과, 누락 자료나 오류를 기록합니다. 일부 구간만 처리했다면 실제 완료 기간을 적습니다.
 - GitHub 이슈와 PR은 [모두타 협업 규칙](https://github.com/MoDuTa/.github/blob/main/CONTRIBUTING.md)에 맞춥니다. 작업 PR 대상은 `develop`이고, 제목은 Conventional Commits 형식을 사용합니다.
+
+## 지역별 공유 카탈로그 및 DEM
+
+공유 Drive의 `regions/<지역>/config/catalog.json`에서 팀 자료의 한글 이름·경로 패턴과 피처 묶음을 확인하고 기존 ID를 유지합니다. 편집 후 대시보드의 목록 새로고침으로 확인하세요. DEM 항목에는 이름·설명만 기록하고 원본·고도 파생값·샘플·입력 경로를 공유 설정이나 사용자 피처로 등록하지 않습니다. [초기 등록과 공유 범위](README.md#지역별-보유-데이터와-피처-목록-공유)를 참고하세요.

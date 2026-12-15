@@ -14,6 +14,7 @@ from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import file_versions
+from ai_backend.features.sharing_policy import input_local_only, restricted
 from ai_backend.scratch import scratch_root
 from ai_backend.training.model_c_data import (
     BATCH_ROWS,
@@ -47,6 +48,7 @@ class PreparedModelCData:
     inputs: list[DatasetInput]
     encoding: dict[str, list[str]]
     categorical: list[str]
+    local_only: bool
 
     @cached_property
     def xgboost_categories(self) -> dict[str, list]:
@@ -117,12 +119,18 @@ def prepare_model_c_data(
             }
         ) as db:
             staged, counts, inputs = {}, {}, []
+            local_only = restricted(profile)
             for month in months:
                 if progress is not None:
                     progress(month)
                 staged[month] = scratch / f"{month}.parquet"
                 source = local_sources[month]
-                versions = file_versions(source)
+                # 검증 월은 사본을 사용한다. 학습 월은 공유 제한을 담은 manifest도 고정한다.
+                files = (*source, source[1].with_name("manifest.json"))
+                versions = file_versions(files)
+                local_only = local_only or input_local_only(
+                    source[1].parent, original_folder=sources[month][1].parent
+                )
                 version = dataset_version(
                     profile,
                     month,
@@ -144,7 +152,7 @@ def prepare_model_c_data(
                     valid_start if month in training else valid_end,
                     columns,
                 )
-                if file_versions(source) != versions:
+                if file_versions(files) != versions:
                     raise ValueError(
                         f"학습 준비 중 {month} 입력 파일이 변경됐습니다. 다시 실행하세요."
                     )
@@ -159,6 +167,7 @@ def prepare_model_c_data(
                 }
 
             yield PreparedModelCData(
+                local_only=local_only,
                 db=db,
                 columns=columns,
                 staged=staged,
