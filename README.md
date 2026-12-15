@@ -362,6 +362,24 @@ uv run --locked python -m ai_backend.preprocessing.migrate_regions --drive-root 
 
 이동 전에 등록한 서울 사용자 피처는 기존 ID로 계속 사용합니다. 기존 위치에 파일이 없으면 새 지역 경로를 읽습니다. 이미 만든 학습셋도 이동한 입력의 체크섬이 기존 기록과 일치하면 워크플로우에서 재사용할 수 있습니다.
 
+### 지역별 보유 데이터와 피처 목록 공유
+
+각 PC에서 같은 버전의 플랫폼을 받은 뒤 **데이터 목록 및 생성 → 목록 새로고침**을 누르면 `bike-ai/regions/<지역>/config/catalog.json`을 다시 읽습니다. 서울은 공유 파일이 없으면 패키지 기본값을 사용합니다. 파일이 있는 자료는 한글 이름으로 묶이고 **지역별 피처 묶음**에서 입력 표와 출력 열을 확인할 수 있습니다.
+
+- `sources`의 각 ID에 한글 `name`, 한 행의 `description`, `kind`(원본·정제), Drive 상대 경로 패턴 목록 `patterns`를 지정합니다. 기존 ID의 이름을 바꿔도 그 ID를 참조하는 묶음은 유지됩니다.
+- `groups`의 각 ID에 한글 `label`, 입력 표 ID 목록 `sources`, 출력 열 목록 `columns`를 지정합니다. 목록은 모든 지역에서 볼 수 있습니다. 내장 피처와 입출력이 일치하면 서울 생성 화면의 표시 이름도 바뀝니다. 새 수치 표를 월별 생성에 결합하려면 **사용자 피처 만들기**에서 키·이용 가능 시각·열을 지정하세요. 해당 실행 정의는 같은 지역의 `config/custom_features/`에 저장됩니다. 대전 월별 모델 학습은 기존 지원 범위를 따릅니다.
+- 기존 팀 설정을 유지하면서 최초 파일을 만들려면 아래 명령을 사용합니다. 다른 지역에는 그 지역의 자료 등록 TOML을 지정합니다. 생성 이후에는 공유 JSON을 편집하며, 월별 학습셋 manifest에 생성 시점의 카탈로그 SHA-256이 기록됩니다.
+
+```powershell
+uv run --locked python -m ai_backend.features.drive_catalog --drive-root "$drive" --region seoul --source-config "src/ai_backend/config/datasets.toml"
+```
+
+**DEM 공유 범위**는 `dem.name`과 `dem.description`입니다. 원본, 좌표·고도값, 샘플 행, 파일 경로는 여기에 넣지 않습니다. DEM은 Git에서 제외된 로컬 데이터 경로에서 처리하고 Drive와 동기화되는 위치에 저장하지 않습니다.
+
+- 학습셋을 게시할 때 입력 경로와 확장자(`.img`, `.dem`, `.dt0`~`.dt2`), 월별 manifest, 피처·정답 Parquet의 열과 메타데이터를 확인합니다.
+- 학습·검증 월 중 하나라도 로컬 전용이면 모델 manifest와 Optuna Study에 `local_only: true`를 기록합니다. Study를 재개하거나 추천 설정을 복사해 다시 학습해도 이 제한이 유지됩니다.
+- 재검증과 독립 테스트도 원본 모델 또는 평가 월이 로컬 전용이면 결과를 로컬에만 저장합니다. 평가 월의 manifest를 확인할 수 없는 경우에도 Drive 게시를 건너뜁니다.
+
 ### 데이터 정제 스크립트
 
 아래 입출력 경로는 공유 Google Drive의 `bike-ai/`를 기준으로 합니다. 각 스크립트는 프로젝트 루트에서 `uv run python -m ai_backend.preprocessing.<모듈명> --help`로 실행 옵션을 확인할 수 있습니다. 로컬 처리에는 Git에서 제외되는 `data/`를 사용할 수 있습니다.
@@ -537,21 +555,6 @@ uv run --locked python -m ai_backend.preprocessing.realtime_month data/realtime 
 - 예약 이벤트에 정확한 회차 시각이 있으면 그대로 사용합니다. cron만 전달되면 GitHub 실행 생성 시각 이전의 가장 가까운 예정 시각을 추정하고 `scheduled_at_source=estimated_from_run_created_at`으로 표시합니다. 이벤트 생성 자체가 한 주기 이상 늦으면 실제 예약 회차와 다를 수 있습니다. 수동 실행의 예정 시각·지연은 null입니다. 실행 시작은 러너의 첫 단계, 종료는 수집·원본 업로드·일일 검사 후 보고서를 작성하는 시점입니다.
 - 일일 작업은 전날(KST) 서울과 대전의 00:00~23:50 재고 파일을 각각 144개와 대조합니다. `metadata/inventory_coverage/YYYY-MM-DD/<실행 ID>-<시도 번호>.json`에서 지역별 보유·누락 개수와 누락 구간 시작 시각을 확인합니다. 예를 들어 07:03 예정 작업이 07:14에 수집을 시작해 07:10 파일만 남겼다면 07:00은 누락입니다. 이는 파일 존재 기준이며, 대여소마다 원천에서 측정한 시각이나 누락 원인은 원본·실행 기록과 함께 확인합니다. Drive 조회 실패는 검사 실패로 기록하고 누락 개수를 확정하지 않습니다.
 
+대시보드의 **자동 수집 현황**은 [GitHub Pages 날짜별 JSON](https://moduta.github.io/ai-backend/status/YYYY-MM-DD.json)에서 서울·대전 현황을 함께 읽습니다. URL의 `YYYY-MM-DD`를 KST 날짜로 바꾸세요. 팀원은 로그인이나 실시간 Drive 경로 설정 없이 날짜와 지역 카드를 선택할 수 있습니다. 확보 회차는 표시된 점검 시각까지 Drive에서 확인된 10분 단위 파일입니다. 같은 이름의 폴더는 ID별로 조회하고 같은 회차를 한 번만 셉니다. 게시 전 날짜와 네트워크 오류는 별도로 표시합니다. GitHub 예약과 외부·수동 호출 모두 최근 실행에 포함합니다.
 
-### 지역별 보유 데이터와 피처 목록 공유
-
-각 PC에서 같은 버전의 플랫폼을 받은 뒤 **데이터 목록 및 생성 → 목록 새로고침**을 누르면 `bike-ai/regions/<지역>/config/catalog.json`을 다시 읽습니다. 서울은 공유 파일이 없으면 패키지 기본값을 사용합니다. 파일이 있는 자료는 한글 이름으로 묶이고 **지역별 피처 묶음**에서 입력 표와 출력 열을 확인할 수 있습니다.
-
-- `sources`의 각 ID에 한글 `name`, 한 행의 `description`, `kind`(원본·정제), Drive 상대 경로 패턴 목록 `patterns`를 지정합니다. 기존 ID의 이름을 바꿔도 그 ID를 참조하는 묶음은 유지됩니다.
-- `groups`의 각 ID에 한글 `label`, 입력 표 ID 목록 `sources`, 출력 열 목록 `columns`를 지정합니다. 목록은 모든 지역에서 볼 수 있습니다. 내장 피처와 입출력이 일치하면 서울 생성 화면의 표시 이름도 바뀝니다. 새 수치 표를 월별 생성에 결합하려면 **사용자 피처 만들기**에서 키·이용 가능 시각·열을 지정하세요. 해당 실행 정의는 같은 지역의 `config/custom_features/`에 저장됩니다. 대전 월별 모델 학습은 기존 지원 범위를 따릅니다.
-- 기존 팀 설정을 유지하면서 최초 파일을 만들려면 아래 명령을 사용합니다. 다른 지역에는 그 지역의 자료 등록 TOML을 지정합니다. 생성 이후에는 공유 JSON을 편집하며, 월별 학습셋 manifest에 생성 시점의 카탈로그 SHA-256이 기록됩니다.
-
-```powershell
-uv run --locked python -m ai_backend.features.drive_catalog --drive-root "$drive" --region seoul --source-config "src/ai_backend/config/datasets.toml"
-```
-
-**DEM 공유 범위**는 `dem.name`과 `dem.description`입니다. 원본, 좌표·고도값, 샘플 행, 파일 경로는 여기에 넣지 않습니다. DEM은 Git에서 제외된 로컬 데이터 경로에서 처리하고 Drive와 동기화되는 위치에 저장하지 않습니다.
-
-- 학습셋을 게시할 때 입력 경로와 확장자(`.img`, `.dem`, `.dt0`~`.dt2`), 월별 manifest, 피처·정답 Parquet의 열과 메타데이터를 확인합니다.
-- 학습·검증 월 중 하나라도 로컬 전용이면 모델 manifest와 Optuna Study에 `local_only: true`를 기록합니다. Study를 재개하거나 추천 설정을 복사해 다시 학습해도 이 제한이 유지됩니다.
-- 재검증과 독립 테스트도 원본 모델 또는 평가 월이 로컬 전용이면 결과를 로컬에만 저장합니다. 평가 월의 manifest를 확인할 수 없는 경우에도 Drive 게시를 건너뜁니다.
+**운영 설정** — 저장소의 Settings → Pages → Build and deployment → Source에서 **GitHub Actions**를 한 번 선택합니다. `develop`에 게시 워크플로우가 반영되면 **수집 현황 Pages 게시**를 수동 실행해 첫 배포를 확인할 수 있습니다. 이후 수집 워크플로우가 종료될 때마다 KST 오늘·어제의 현황을 대조합니다. 특정 과거 날짜를 게시하거나 재집계할 때는 수동 실행의 `date`에 날짜를 입력합니다. 이전 날짜의 요약은 전용 `collection-status-data` 브랜치에 보존하고, 기존 홈페이지·개인정보처리방침·이용약관과 날짜별 JSON을 함께 배포합니다. Drive 조회나 게시가 실패하면 이전 배포와 점검 시각이 유지됩니다. 공개 항목은 지역별 확보 시각, 실행 ID·시각·방식, 수집·업로드 결과와 건수입니다.
