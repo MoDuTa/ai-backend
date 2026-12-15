@@ -14,8 +14,10 @@ from lightgbm.basic import LightGBMError
 from nicegui import run, ui
 from xgboost.core import XGBoostError
 
+from ai_backend.features import local_data
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import (
+    ESTIMATED_SUFFIX,
     output_profiles,
     profile_label,
     shared_training_dir,
@@ -247,6 +249,9 @@ def dashboard(
         dataset_sources.update(
             (path, groups) for path, (_, groups) in locations.items()
         )
+        if local_data.local_profile(profile):
+            # 직전에 공유본을 보던 중이어도 새 고도 학습셋은 로컬 목록에서 선택한다.
+            location = str(local)
         location = location or str(selected_dataset_root)
         if location not in locations:
             location = next(iter(locations), None)
@@ -387,7 +392,7 @@ def dashboard(
             REGION_LABELS.get(region_field.value, str(region_field.value))
         )
         if selected_profile and selected_profile.startswith("features-"):
-            keys = selected_profile.removeprefix("features-").split("-")
+            keys = selected_profile.removesuffix(ESTIMATED_SUFFIX).removeprefix("features-").split("-")
             count = 1 if keys == ["base"] else len(keys) + 1
             groups = display_profile if count == 1 else f"기본 + {display_profile}"
             profile_display.set_text(f"{count}개 · {groups}")
@@ -409,7 +414,11 @@ def dashboard(
         drive_display.set_text(
             "로컬 Study"
             if tuning
-            else ("로컬 모델 · Drive 게시" if source_root else "로컬 모델")
+            else (
+                "로컬 모델 · Drive 게시"
+                if source_root and not local_data.local_profile(selected_profile)
+                else "로컬 모델"
+            )
         )
         run_button.set_text("튜닝 시작" if tuning else "학습 시작")
         tuning_view.show(tuning)

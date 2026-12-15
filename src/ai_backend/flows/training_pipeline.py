@@ -22,15 +22,18 @@ from prefect.settings import (
     temporary_settings,
 )
 
+from ai_backend.features import local_data
 from ai_backend.features.build_monthly_dataset import build_monthly_dataset
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
 from ai_backend.features.dataset_sharing import publish_monthly_dataset
-from ai_backend.features.monthly_inputs import find_month_inputs
+from ai_backend.features.monthly_inputs import PRESSURE_RELEASE, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
 from ai_backend.features.regions import SEOUL, nationwide_destination
 from ai_backend.features.registry import (
     FEATURE_LABELS,
     INVENTORY_COUNTS,
+    RECENT_INPUT_GROUPS,
+    RECENT_USAGE,
     RENTAL_COUNTS,
     REQUIRED_LABELS,
     SDOT_FEATURE_FILE,
@@ -44,6 +47,7 @@ from ai_backend.flows.workflow_state import (
 )
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.preprocessing.recent_usage import build_recent_usage
 from ai_backend.preprocessing.rental_10min import (
     csv_streams,
     input_files,
@@ -53,6 +57,7 @@ from ai_backend.preprocessing.rental_10min import (
 )
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
 from ai_backend.scratch import scratch_root
+from ai_backend.training.build_targets import ESTIMATED_TARGET_BASIS
 from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
@@ -171,6 +176,13 @@ def prepare_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> 
         if not rental.exists() and request.prepare_missing:
             aggregate_rental_month(drive, month)
             created.append("10분 대여·반납")
+        if (
+            request.prepare_missing
+            and set(request.features).intersection(RECENT_INPUT_GROUPS)
+            and not (drive / RECENT_USAGE.format(month=month)).exists()
+        ):
+            build_recent_usage(drive, month)
+            created.append("직전 10·30·60분 대여·반납량")
         if "population_sdot" in request.features and refresh_foot_traffic(
             drive, month, sdot.parent.parent, prepare_missing=request.prepare_missing
         ):
@@ -186,6 +198,8 @@ def prepare_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> 
             raise ValueError(
                 f"{month}에 사용할 입력을 확인하세요. {', '.join(labels.get(key, key) for key in sorted(missing))}"
             )
+        if request.include_estimated_zeros and "rental_status" not in inputs.files:
+            raise ValueError(inputs.custom_errors["rental_status"])
         return not created, "정제 완료 · " + ", ".join(
             created
         ) if created else "현재 정제 자료 확인"
@@ -198,14 +212,20 @@ def month_folder(request: WorkflowRequest, month: str) -> Path:
 
 
 def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> None:
+    if "pressure" in request.features and manifest.get("pressure_release") != PRESSURE_RELEASE:
+        raise ValueError(f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
+    if (manifest.get("target_basis") == ESTIMATED_TARGET_BASIS) != request.include_estimated_zeros:
+        raise ValueError(f"{month} 기존 학습셋의 추정 0건 포함 여부가 요청과 다릅니다.")
     drive = Path(request.drive)
     inputs = find_month_inputs(drive, month, custom_keys=request.features)
     keys = (*REQUIRED_LABELS, *request.features)
     if any(key not in inputs.files for key in keys):
         raise ValueError(f"{month} 학습셋의 입력을 현재 Drive에서 확인할 수 없습니다.")
-    paths = inputs.dataset_source_paths(request.features)
+    paths = inputs.dataset_source_paths(
+        request.features, include_estimated_zeros=request.include_estimated_zeros
+    )
     versions = file_versions(paths)
-    current = {path.relative_to(drive).as_posix(): checksum(path) for path in paths}
+    current = {local_data.source_name(path, drive): checksum(path) for path in paths}
     stored = manifest.get("source_versions", [])
     recorded = {}
     if isinstance(stored, list):
@@ -239,7 +259,8 @@ def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) ->
             )
             return True, "기존 학습셋의 입력 체크섬 일치"
         features, targets = build_monthly_dataset(
-            Path(request.drive), Path(request.datasets), month, request.features
+            Path(request.drive), Path(request.datasets), month, request.features,
+            include_estimated_zeros=request.include_estimated_zeros,
         )
         return False, f"피처 {features:,}행 · 정답 {targets:,}행"
 
@@ -289,6 +310,8 @@ def share_month(
     job: WorkflowRecord, request: WorkflowRequest, month: str, dataset_id: str
 ) -> None:
     def work() -> tuple[bool, str]:
+        if "elevation" in request.features:
+            return False, "대여소 고도 포함 · 로컬 전용"
         published = publish_monthly_dataset(
             month_folder(request, month),
             Path(request.datasets),
@@ -467,6 +490,8 @@ def validate_and_publish(
             verify_point("score", report["selection_score"])
             for metric, value in report["target_averages"]["overall"].items():
                 verify_point(f"four_target_mean/{metric}", value)
+        if "elevation" in request.features:
+            return False, str(folder)
         return False, str(publish_run(folder, Path(request.drive)))
 
     return run_stage(job, "validate", work)
@@ -604,7 +629,7 @@ def execute_workflow(job: WorkflowRecord) -> str:
             return data["output"]
         job.update(status="running", attempt=data["attempt"] + 1, error="")
         try:
-            if use_configured_api():
+            if "elevation" not in data["request"]["features"] and use_configured_api():
                 output = training_workflow(str(job.root), job.id)
             else:
                 with temporary_settings(
@@ -649,6 +674,7 @@ def main() -> None:
         help="기본 피처 이름 또는 등록된 custom_ ID",
     )
     parser.add_argument("--prepare-missing", action="store_true")
+    parser.add_argument("--include-estimated-zeros", action="store_true")
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--selection-metric", choices=SELECTION_METRICS)
     parser.add_argument(
@@ -686,6 +712,7 @@ def main() -> None:
                     )
                 )
                 or args.prepare_missing
+                or args.include_estimated_zeros
             ):
                 parser.error(
                     "--resume은 저장된 요청을 사용합니다. 변경할 설정은 새 실행에 지정하세요."
@@ -717,6 +744,7 @@ def main() -> None:
                     args.rounds,
                     operator.id,
                     operator.name,
+                    include_estimated_zeros=args.include_estimated_zeros,
                     tuning_trials=args.tune_trials,
                     tuning_space=load_training_settings(args.tune_space)
                     if args.tune_space

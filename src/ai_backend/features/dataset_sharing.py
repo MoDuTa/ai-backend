@@ -6,8 +6,11 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import pyarrow.parquet as pq
+
 from ai_backend.features.data_versions import checksum, dataset_id_from_hashes
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, shared_training_dir
+from ai_backend.features.local_data import LOCAL_NOTICE, local_profile
 
 DATASET_FILES = ("features.parquet", "targets.parquet", "manifest.json")
 QUALITY_FILE = "quality.json"
@@ -33,6 +36,13 @@ def publish_monthly_dataset(
     manifest = json.loads(manifest_bytes)
     if not isinstance(manifest, dict) or manifest.get("month") != folder.name:
         raise ValueError(f"학습셋 manifest의 월이 폴더와 다릅니다. {folder}")
+    if (
+        manifest.get("local_only")
+        or "elevation" in manifest.get("feature_groups", [])
+        or local_profile(folder.parent.name)
+        or "elevation_m" in pq.read_schema(folder / "features.parquet").names
+    ):
+        raise ValueError(LOCAL_NOTICE)
     names = DATASET_FILES
     if manifest.get("quality_file") or (folder / QUALITY_FILE).is_file():
         names += (QUALITY_FILE,)

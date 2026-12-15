@@ -5,6 +5,14 @@ from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
 SEOUL = "seoul"
+DAEJEON = "daejeon"
+
+
+def regional_output(output: Path, region: str) -> Path:
+    """서울 학습·검증의 features-* 검색에서 대전 결과를 분리한다."""
+    return output / REGIONS / DAEJEON if region == DAEJEON else output
+
+
 REGIONS = Path("regions")
 REGION_ID = re.compile(r"[a-z][a-z0-9_]*")
 REGION_LABELS = {

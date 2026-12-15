@@ -7,28 +7,34 @@ import io
 import json
 import os
 import re
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from openpyxl import load_workbook
 
 from ai_backend.features.custom_features import CUSTOM_KEY, custom_labels
 from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.regions import (
+    DAEJEON,
     NATIONWIDE,
     NON_DATA_DIRS,
     SEOUL,
     catalog_roots,
     is_regional_source,
     region_root,
+    regional_output,
 )
 from ai_backend.features.registry import (
+    CATALOG_METADATA,
+    CATALOG_SOURCES,
+    DAEJEON_LABELS,
     FEATURE_LABELS,
-    SOURCES,
     Source,
 )
 from ai_backend.preprocessing.inventory_hourly import (
@@ -55,6 +61,13 @@ SUPPORTED_SUFFIXES = {".zip", ".csv", ".parquet", ".xlsx", ".json", ".gz"}
 
 def file_period(path: Path) -> tuple[date, date] | None:
     name = path.name
+    if release := re.fullmatch(
+        r"kma_seoul_vilage_fcst_(\d{10})_(\d{10})\.(?:zip|csv)", name
+    ):
+        return (
+            datetime.strptime(release[1], "%Y%m%d%H").date(),
+            datetime.strptime(release[2], "%Y%m%d%H").date(),
+        )
     quarter = re.search(r"(20\d\d)년도[_\s]+([1-4])분기", name)
     if quarter:
         year, month = int(quarter[1]), int(quarter[2]) * 3
@@ -97,17 +110,142 @@ def file_period(path: Path) -> tuple[date, date] | None:
     return None
 
 
+def _inventory_period(files: tuple[Path, ...], coverage: str) -> str:
+    spans = set()
+    if coverage == "observed-hours":
+        # 같은 표의 CSV와 Parquet 중 시각 열만 읽을 수 있는 Parquet을 우선합니다.
+        parquet_files = tuple(path for path in files if path.suffix == ".parquet")
+        if not parquet_files:
+            for path in files:
+                with path.open(encoding="utf-8-sig", newline="") as stream:
+                    unique = {row["observed_at_kst"] for row in csv.DictReader(stream)}
+                for value in unique:
+                    hour = datetime.fromisoformat(value)
+                    spans.add((hour, hour))
+        files = parquet_files
+    for path in files:
+        if coverage == "observed-hours":
+            column = pq.read_table(path, columns=["observed_at_kst"]).column(0)
+            spans.update((hour, hour) for hour in pc.unique(column).to_pylist())
+        elif path.suffix == ".csv":
+            match = re.fullmatch(
+                r"seoul_bike_inventory_hourly_(\d{10})_(\d{10})", path.stem
+            )
+            if not match:
+                raise ValueError(f"재고 CSV 기간 확인 불가: {path.name}")
+            spans.add(
+                tuple(datetime.strptime(value, "%Y%m%d%H") for value in match.groups())
+            )
+        else:
+            stamp = path.parent.parent.name + path.parent.name
+            hour = datetime.strptime(stamp, "%Y-%m-%d%H%M")
+            spans.add((hour, hour))
+    ranges = []
+    for start, end in sorted(spans):
+        if ranges and start <= ranges[-1][1] + timedelta(hours=1):
+            ranges[-1] = (ranges[-1][0], max(ranges[-1][1], end))
+        else:
+            ranges.append((start, end))
+    return " / ".join(f"{a:%Y-%m-%d %H:%M} ~ {b:%Y-%m-%d %H:%M}" for a, b in ranges)
+
+
+def _date_span(value):
+    text = str(value).strip()
+    if MONTH_PATTERN.fullmatch(text):
+        return file_period(Path(text))
+    try:
+        day = date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+    return day, day
+
+
+def _column_periods(files, coverage):
+    kind, column = coverage.split(":", 1)
+    values = set()
+    for path in files:
+        if kind in {"csv-dates", "csv-dates-cp949"}:
+            encoding = "cp949" if kind == "csv-dates-cp949" else "utf-8-sig"
+            with path.open(encoding=encoding, newline="") as stream:
+                fields = column.split(",")
+                values.update(
+                    row[key] for row in csv.DictReader(stream) for key in fields
+                )
+        else:
+            # 월별 수십만 행을 읽지 않고 Parquet 행 그룹의 최솟값·최댓값만 조회한다.
+            with pq.ParquetFile(path) as pf:
+                index = pf.schema.names.index(column)
+                for i in range(pf.num_row_groups):
+                    stats = pf.metadata.row_group(i).column(index).statistics
+                    if stats is None or not stats.has_min_max:
+                        return []
+                    values.update((stats.min, stats.max))
+    return [span for value in values if (span := _date_span(value))]
+
+
 def _source_entry(root: Path, source: Source) -> CatalogEntry:
     files = tuple(
         sorted(
-            path
-            for path in root.glob(source.pattern.format(year="*", month="*"))
-            if path.is_file() and path.suffix.lower() in SUPPORTED_SUFFIXES
+            {
+                path
+                for pattern in (source.pattern, *source.additional_patterns)
+                for path in root.glob(pattern.format(year="*", month="*"))
+                if path.is_file()
+                and path.suffix.lower() in SUPPORTED_SUFFIXES | {".xml"}
+            }
         )
     )
     period_label = "기간 확인 불가" if files else "파일 없음"
     try:
-        if source.coverage == "publication" and files:
+        if source.coverage.startswith(
+            ("csv-dates:", "csv-dates-cp949:", "parquet-dates:")
+        ):
+            periods = _column_periods(files, source.coverage)
+        elif source.coverage == "static":
+            if files:
+                period_label = "공간 기준표"
+            periods = []
+        elif source.coverage == "trip-members":
+            # 공개일이 적힌 대용량 ZIP 대신 검증된 10분 실적의 입력 기록을 읽는다.
+            manifest = (
+                root / "regions/daejeon/processed/bike/rental_10min/manifest.json"
+            )
+            members = read_report(manifest).get("sources", {})
+            archives = {path.name for path in files}
+            periods = [
+                _date_span(month)
+                for month, member in members.items()
+                if member["archive"] in archives and MONTH_PATTERN.fullmatch(month)
+            ]
+        elif source.coverage == "metro-event-start":
+            periods = []
+            for path in files:
+                with path.open("rb") as stream:
+                    for _, node in ET.iterparse(stream):
+                        if node.tag == "item":
+                            if span := _date_span(node.findtext("SDate")):
+                                periods.append(span)
+                            node.clear()
+        elif source.coverage == "snapshot-folder":
+            periods = [
+                span
+                for path in files
+                for part in path.parts[-3:-1]
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", part)
+                and (span := _date_span(part))
+            ]
+        elif source.coverage == "forecast-issued":
+            periods = [span for path in files if (span := _date_span(path.stem[:8]))]
+        elif source.coverage == "year-month-folders":
+            periods = [
+                span
+                for path in files
+                if (span := _date_span(f"{path.parent.parent.name}-{path.parent.name}"))
+            ]
+        elif source.coverage in {"recent-inventory-files", "observed-hours"} and files:
+            period_label = _inventory_period(files, source.coverage) or period_label
+            periods = []
+        elif source.coverage == "publication" and files:
             with files[0].open(encoding="utf-8-sig", newline="") as stream:
                 days = {
                     date.fromisoformat(row["portal_modified_date"])
@@ -149,7 +287,7 @@ def _source_entry(root: Path, source: Source) -> CatalogEntry:
             periods = [
                 period for path in files if (period := file_period(path)) is not None
             ]
-    except (OSError, ValueError, KeyError, csv.Error):
+    except (OSError, ValueError, KeyError, csv.Error, ET.ParseError):
         periods = []
     if periods:
         period_label = (
@@ -255,18 +393,23 @@ def output_months(
     return months
 
 
-def feature_profile(features: tuple[str, ...]) -> str:
+ESTIMATED_SUFFIX = "-estimated_zero_v1"
+
+
+def feature_profile(features: tuple[str, ...], *, include_estimated_zeros: bool = False) -> str:
     base = [key for key in FEATURE_LABELS if key in features]
     custom = sorted({key for key in features if CUSTOM_KEY.fullmatch(key)})
-    return "features-" + ("-".join((*base, *custom)) or "base")
+    profile = "features-" + ("-".join((*base, *custom)) or "base")
+    return profile + ESTIMATED_SUFFIX if include_estimated_zeros else profile
 
 
 def profile_label(profile: str, labels: dict[str, str] | None = None) -> str:
     if profile == "legacy":
         return "기존 기본 학습셋"
-    keys = profile.removeprefix("features-").split("-")
-    names = FEATURE_LABELS | (labels or {})
-    return (
+    keys = profile.removesuffix(ESTIMATED_SUFFIX).removeprefix("features-").split("-")
+    # 과거 로컬 고도 학습셋은 기본 피처 조합과 구분해 표시한다.
+    names = FEATURE_LABELS | {"elevation": "대여소 고도 (기존 로컬 전용)"} | (labels or {})
+    label = (
         " + ".join(
             names.get(key, f"사용자 피처 {key[-8:]}")
             for key in keys
@@ -274,6 +417,7 @@ def profile_label(profile: str, labels: dict[str, str] | None = None) -> str:
         )
         or "기본 피처"
     )
+    return label + " · 추정 0건 포함" if profile.endswith(ESTIMATED_SUFFIX) else label
 
 
 def output_profiles(
@@ -298,20 +442,25 @@ def list_datasets(
     if drive_root is not None:
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
-        if region == SEOUL:
-            entries.extend(
-                _source_entry(drive_root, source) for source in SOURCES.values()
-            )
+        entries.extend(
+            _source_entry(drive_root, source)
+            for source in CATALOG_SOURCES.get(region, {}).values()
+        )
+        known = {path for entry in entries for path in entry.files}
+        for pattern in CATALOG_METADATA.get(region, ()):
+            known.update(drive_root.glob(pattern))
         entries.extend(
             discovered_entries(
                 drive_root,
-                {path for entry in entries for path in entry.files},
+                known,
                 region,
             )
         )
     labels = custom_labels(drive_root, region=region)
-    if region == SEOUL:
-        entries.extend(training_entries(output_dir, labels=labels))
+    if region == DAEJEON:
+        labels = labels | DAEJEON_LABELS
+    if region in (SEOUL, DAEJEON):
+        entries.extend(training_entries(regional_output(output_dir, region), labels=labels))
     if drive_root is not None:
         shared = shared_training_dir(drive_root, region)
         if region != SEOUL or shared.resolve() != output_dir.resolve():
@@ -342,7 +491,9 @@ def training_entries(
                     CatalogEntry(
                         f"{month} 학습 정답{suffix}",
                         "학습",
-                        "두 30분 구간의 기록 기반 대여·반납량입니다. 피처 키로 붙입니다.",
+                        "두 30분 구간의 대여·반납량에 추정 0건을 포함합니다."
+                        if profile.endswith(ESTIMATED_SUFFIX)
+                        else "두 30분 구간의 기록 기반 대여·반납량입니다. 피처 키로 붙입니다.",
                         f"{first} ~ {last}",
                         (targets,),
                     ),
@@ -411,6 +562,8 @@ def json_preview(path: Path) -> dict:
     if len(sample) > limit:
         raise ValueError("8 MiB 이하의 JSON만 미리 볼 수 있습니다.")
     content = json.loads(sample.decode("utf-8-sig"))
+    if isinstance(content, dict) and "getStationListHist" in content:
+        return next(iter(content["getStationListHist"].get("row", [])), {})
     if isinstance(content, dict):
         response = content.get("response", content)
         if isinstance(response, dict):
@@ -432,6 +585,17 @@ def preview_row(path: Path) -> tuple[str, dict]:
         case ".parquet":
             batch = next(pq.ParquetFile(path).iter_batches(batch_size=1), None)
             row = {} if batch is None else batch.to_pylist()[0]
+        case ".xml":
+            with path.open("rb") as stream:
+                item = next(
+                    (node for _, node in ET.iterparse(stream) if node.tag == "item"),
+                    None,
+                )
+                row = (
+                    {field.tag: field.text for field in item}
+                    if item is not None
+                    else {}
+                )
         case ".gz" if path.name.lower().endswith(".json.gz"):
             row = json_preview(path)
         case ".csv" | ".gz":
@@ -440,6 +604,41 @@ def preview_row(path: Path) -> tuple[str, dict]:
                 row = _csv_preview(stream.read)
         case ".zip":
             with ZipFile(path, metadata_encoding="cp949") as archive:
+                if re.fullmatch(r"(?:N37E12[67]|N36E127)\.SRTMGL1\.hgt\.zip", path.name):
+                    tile = path.name.split(".")[0]
+                    member = f"{tile}.hgt"
+                    # HGT 첫 표본은 타일 북서쪽 모서리의 고도다.
+                    with archive.open(member) as stream:
+                        height = int.from_bytes(stream.read(2), "big", signed=True)
+                    return f"{source} / {member}", {
+                        "source_tile": tile,
+                        "latitude": int(tile[1:3]) + 1,
+                        "longitude": int(tile[-3:]),
+                        "elevation_m": None if height == -32768 else height,
+                    }
+                if path.name.startswith("kma_seoul_vilage_fcst_") or (
+                    "vilage" in path.parts and re.fullmatch(r"\d{12}", path.stem)
+                ):
+                    member = next(
+                        (
+                            entry
+                            for entry in archive.namelist()
+                            if entry.endswith((".json", ".json.gz"))
+                        ),
+                        None,
+                    )
+                    if member is None:
+                        raise ValueError("미리 볼 기상청 단기예보 JSON이 없습니다.")
+                    with archive.open(member) as stream:
+                        if member.endswith(".gz"):
+                            with gzip.GzipFile(fileobj=stream) as payload:
+                                response = json.load(payload)
+                        else:
+                            response = json.load(stream)
+                        rows = response["response"]["body"]["items"]["item"]
+                    if not isinstance(rows, list) or not rows:
+                        raise ValueError("예보 항목이 비어 있습니다.")
+                    return f"{source} / {member}", rows[0]
                 csv_member = next(
                     (
                         entry

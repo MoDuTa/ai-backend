@@ -19,6 +19,7 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param, RunT
 from mlflow.exceptions import MlflowException
 from sqlalchemy.exc import SQLAlchemyError
 
+from ai_backend.features import local_data
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
@@ -419,6 +420,8 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     if not drive.is_dir():
         raise FileNotFoundError(f"공유 Drive 폴더를 찾을 수 없습니다. {drive}")
     record = read_run_export(folder)
+    if local_data.local_profile(record["params"].get("profile", "")):
+        raise ValueError(local_data.LOCAL_NOTICE)
     if record["tags"][RUN_TAG] != folder.name or record["info"]["status"] != "FINISHED":
         raise ValueError("게시할 수 있는 완료 실행을 찾지 못했습니다.")
     algorithm = record["params"]["algorithm"]

@@ -86,6 +86,8 @@ def workflow_workspace(
                     .classes("w-full")
                 )
                 custom.set_visibility(False)
+            estimated = ui.checkbox("학습·검증 정답에 추정 0건 포함", value=False)
+            ui.label("선택하면 미리 생성한 서울 0건 판정표 v1을 사용합니다.").classes("subtle")
             prepare = ui.checkbox("누락된 10분 집계와 선택한 S-DoT 정제", value=True)
             with ui.row().classes("w-full items-center gap-2"):
                 start_button = ui.button("워크플로우 실행", icon="play_arrow").props(
@@ -240,6 +242,7 @@ def workflow_workspace(
                 operator.id,
                 operator.name,
                 selection_metric=metric.value,
+                include_estimated_zeros=estimated.value,
             )
             job = create_workflow(workflow_dir, request)
         except (OSError, ValueError) as exc:

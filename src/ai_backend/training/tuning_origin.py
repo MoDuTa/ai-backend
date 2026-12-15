@@ -4,6 +4,7 @@ import re
 from copy import deepcopy
 from math import isfinite
 
+from ai_backend.features import local_data
 from ai_backend.training.model_c_data import parse_months
 from ai_backend.training.model_c_metrics import target_average
 
@@ -66,7 +67,9 @@ def trial_origin(report: dict, number: int) -> dict:
         raise ValueError(
             "원본 Study에서 검증이 완료된 추천 Trial을 확인할 수 없습니다."
         ) from exc
-    if report.get("status") == "COMPLETE":
+    if report.get("status") == "COMPLETE" and not local_data.local_profile(
+        report.get("profile", "")
+    ):
         # Local and shared copies of the same finished snapshot use the same digest.
         from ai_backend.training.study_sharing import study_snapshot_digest
 

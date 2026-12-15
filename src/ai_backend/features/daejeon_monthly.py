@@ -1,0 +1,405 @@
+"""타슈의 전월 기준판과 기록 기반 정답에 NASA 고도와 SD·OD·DC 피처를 연결한다."""
+
+from datetime import timedelta
+
+import duckdb
+
+from ai_backend.features.data_versions import checksum
+from ai_backend.features.monthly_quality import check_keys, read_report
+from ai_backend.features.neighbor_usage import neighbor_join
+from ai_backend.features.regions import DAEJEON
+from ai_backend.features.registry import (
+    CATALOG_SOURCES,
+    DAEJEON_SOURCES,
+    GROUP_OUTPUT_COLUMNS,
+    NEIGHBOR_GROUPS,
+)
+from ai_backend.preprocessing.daejeon_dc_mapping import BASIS, CASE, MIN_HOURS
+from ai_backend.preprocessing.daejeon_srtm import STATION_META, STATIONS
+from ai_backend.preprocessing.seoul_srtm import PRODUCT, RAW
+from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
+
+
+def source_path(root, key, month):
+    pattern = CATALOG_SOURCES[DAEJEON][key].pattern
+    return root / pattern.replace("????-??", month).format(month=month)
+
+
+def manifest(path):
+    info = read_report(path, preserve_io=True)
+    if info.get("region") != DAEJEON:
+        raise ValueError(
+            f"대전 자료의 지역과 manifest를 확인하세요. {path.parent.name}"
+        )
+    return info
+
+
+def discover(root, start, requested=None):
+    month = start.strftime("%Y-%m")
+    prior = (start - timedelta(days=1)).strftime("%Y-%m")
+    files, errors = {}, {}
+    stations = source_path(root, "monthly_stations", month)
+    station_meta = stations.parent.parent / "manifest.json"
+    targets = source_path(root, "targets", month)
+    target_meta = targets.with_name("manifest.json")
+    if (
+        stations.is_file()
+        and station_meta.is_file()
+        and prior in manifest(station_meta).get("trip_checksums", {})
+    ):
+        files["stations"] = (stations, station_meta)
+    if targets.is_file() and target_meta.is_file():
+        files["rentals"] = (targets, target_meta)
+    # 고도는 이웃의 최근 이용량 파일이 없는 월에도 독립적으로 사용할 수 있다.
+    if "stations" in files and (requested is None or "srtm_elevation" in requested):
+        table, tile = (
+            source_path(root, k, month) for k in DAEJEON_SOURCES["srtm_elevation"]
+        )
+        paths = (
+            table,
+            table.with_name("manifest.json"),
+            tile,
+            tile.with_name("manifest.json"),
+        )
+        try:
+            with duckdb.connect() as db:
+                stage_elevation(db, files["stations"], paths, start)
+        except (OSError, ValueError, duckdb.Error) as exc:
+            errors["srtm_elevation"] = str(exc)
+        else:
+            files["srtm_elevation"] = paths
+    # 세 방법은 직전 실적을 공유한다. 한 매핑이 빠져도 다른 방법은 선택할 수 있다.
+    groups = [k for k in NEIGHBOR_GROUPS if requested is None or k in requested]
+    if not groups:
+        return files, errors
+    recent = source_path(root, "recent", month)
+    common = (recent, recent.with_name("manifest.json"))
+    try:
+        usage = validate_recent(common, start)
+    except (OSError, ValueError) as exc:
+        errors.update(dict.fromkeys(groups, str(exc)))
+        return files, errors
+    for key in groups:
+        _, source = DAEJEON_SOURCES[key]
+        edges = source_path(root, source, month)
+        paths = (*common, edges, edges.with_name("manifest.json"))
+        try:
+            validate_map(key, paths, start, usage)
+        except (OSError, ValueError) as exc:
+            errors[key] = str(exc)
+        else:
+            files[key] = paths
+    return files, errors
+
+
+def stage_elevation(db, station_paths, paths, start):
+    """선택 검사와 실제 생성에 동일한 기준판·출처·적용일 검사를 사용한다."""
+    stations, station_meta = station_paths
+    table, report, tile, receipt = paths
+    if not all(p.is_file() for p in paths):
+        raise ValueError("대전 NASA 고도 원본·정제본 또는 검증 기록이 없습니다.")
+    info, raw = manifest(report), manifest(receipt)
+    sources = raw.get("files")
+    if (
+        info.get("product") != PRODUCT
+        or raw.get("product") != PRODUCT
+        or raw.get("requested_tiles") != ["N36E127"]
+        or not isinstance(sources, list)
+        or len(sources) != 1
+        or not isinstance(sources[0], dict)
+        or sources[0].get("file") != tile.name
+        or info.get("unit") != "m"
+    ):
+        raise ValueError("대전 NASA SRTM 제품·타일·고도 단위를 확인하세요.")
+    # 대전 정제 manifest의 경로는 regions/daejeon/을 기준으로 한다.
+    tile_hash = checksum(tile)
+    inputs = {
+        STATIONS.as_posix(): checksum(stations),
+        STATION_META.as_posix(): checksum(station_meta),
+        (RAW / tile.name).as_posix(): tile_hash,
+    }
+    if (
+        info.get("inputs") != inputs
+        or sources[0].get("sha256") != tile_hash
+        or info.get("sha256") != checksum(table)
+    ):
+        raise ValueError("대전 고도의 원본·기준판·정제본 체크섬이 일치하지 않습니다.")
+    prior = (start - timedelta(days=1)).strftime("%Y-%m")
+    # 직전 월의 동일 좌표만 사용한다. 결측을 0m로 바꾸거나 다른 월에서 보충하지 않는다.
+    db.execute(
+        """
+        CREATE TEMP TABLE station_heights AS
+        SELECT s.station_no, s.snapshot_month,
+               CASE WHEN h.elevation_status='ok' AND h.source_tile='N36E127'
+                         AND h.elevation_m <> -32768
+                    THEN h.elevation_m END AS srtm_elevation_m
+        FROM read_parquet(?) s JOIN read_parquet(?) h
+          ON h.snapshot_month=s.snapshot_month AND h.station_no=s.station_no
+         AND h.latitude=s.latitude AND h.longitude=s.longitude
+         AND h.available_from=?::DATE
+        WHERE s.snapshot_month=? AND s.month_end_exclusive_kst=?::TIMESTAMP
+          AND NOT s.excluded_from_trips AND NOT h.excluded_from_trips
+    """,
+        [str(stations), str(table), start, prior, start],
+    )
+    count, unique, valid = db.execute("""
+        SELECT count(*), count(DISTINCT station_no), count(srtm_elevation_m)
+        FROM station_heights
+    """).fetchone()
+    if count != unique:
+        raise ValueError("전월 대여소별 고도 키가 중복됩니다.")
+    if not valid:
+        raise ValueError("전월 대여소 기준판에 적용할 수 있는 NASA 고도가 없습니다.")
+
+
+def validate_recent(paths, start):
+    recent, usage_meta = paths
+    if not all(p.is_file() for p in paths):
+        raise ValueError("해당 월의 최근 이용량 또는 검증 파일이 없습니다.")
+    month = start.strftime("%Y-%m")
+    prior = (start - timedelta(days=1)).strftime("%Y-%m")
+    usage = manifest(usage_meta).get("outputs", {}).get(month, {})
+    if (
+        usage.get("month") != month
+        or usage.get("region") != DAEJEON
+        or usage.get("basis") != "recorded"
+        or not usage.get("sources", {}).get(prior + ".parquet")
+        or not usage["sources"].get(recent.name)
+        or usage.get("sha256") != checksum(recent)
+    ):
+        raise ValueError("타슈 최근 실적의 기준 월·입력 버전·체크섬을 확인하세요.")
+    return usage
+
+
+def validate_map(key, paths, start, usage):
+    _, _, edges, edge_meta = paths
+    if not edges.is_file() or not edge_meta.is_file():
+        raise ValueError(f"해당 월의 {key.upper()} 매핑 또는 검증 파일이 없습니다.")
+    info = manifest(edge_meta)
+    month = start.strftime("%Y-%m")
+    prior = (start - timedelta(days=1)).strftime("%Y-%m")
+    if key in ("sd", "od"):
+        row = info.get("outputs", {}).get(edges.name, {})
+        valid = (
+            info.get("method") == key
+            and info.get("default_limit") == 10
+            and row.get("cutoff_exclusive_kst") == f"{start}T00:00:00"
+            and row.get("sha256") == checksum(edges)
+        )
+        if key == "sd":
+            valid = (
+                valid
+                and info.get("default_radius_m") == 1000
+                and row.get("snapshot_month") == prior
+            )
+        else:
+            # 초기에 12개월이 없으면 확보한 첫 달부터 직전 월까지만 사용한다.
+            history = sorted(m for m in info.get("inputs", {}) if m < month)[-12:]
+            valid = (
+                valid
+                and info.get("history_months") == 12
+                and history
+                and row.get("history_end") == prior
+                and history[-1] == prior
+                and row.get("history_start") == history[0]
+                and row.get("history_months") == len(history)
+            )
+        if not valid:
+            raise ValueError(
+                f"타슈 {key.upper()} 매핑의 기준·마감·체크섬을 확인하세요."
+            )
+        return info
+    expected = {
+        "apply_month": month,
+        "case": CASE,
+        "version": "V4",
+        "default_basis": BASIS,
+        "default_min_hours": MIN_HOURS,
+        "min_correlation": 0.5,
+        "top_k": 10,
+        "history_end": prior,
+        "cutoff_exclusive_kst": f"{start}T00:00:00",
+    }
+    if any(info.get(k) != v for k, v in expected.items()) or info.get(
+        "outputs", {}
+    ).get(edges.name) != checksum(edges):
+        raise ValueError("타슈 DC 19번 매핑의 기준·마감·체크섬을 확인하세요.")
+    if usage["sources"][prior + ".parquet"] != info.get("trip_sha256"):
+        raise ValueError("타슈 DC 매핑과 최근 실적의 거래 판본이 다릅니다.")
+    return info
+
+
+def stage_dc(db, inputs, info):
+    edges = inputs.files["dc"][2]
+    db.execute("CREATE TEMP TABLE map_dc AS FROM read_parquet(?)", [str(edges)])
+    # 서울의 720시간 조건과 분리한다. 제외 전 후보나 다른 실험 행은 허용하지 않는다.
+    invalid = db.execute(
+        """
+        WITH checked AS (
+            SELECT *, row_number() OVER (PARTITION BY station_no,direction
+                ORDER BY correlation DESC, common_hours DESC, neighbor_station_no) AS expected_rank,
+                count(*) OVER (PARTITION BY station_no,direction,neighbor_station_no) AS copies
+            FROM map_dc
+        )
+        SELECT count(*), count(*) FILTER (WHERE (
+            apply_month=? AND "case"=? AND version='V4' AND basis=? AND exclude_joint AND is_default
+            AND direction IN ('rental','return') AND min_hours=? AND common_hours>=min_hours
+            AND common_hours=hours_before-joint_estimated_hours_before
+            AND correlation BETWEEN 0.5 AND 1.00000000001 AND station_no<>neighbor_station_no
+            AND station_no IN (SELECT station_no FROM stations)
+            AND neighbor_station_no IN (SELECT station_no FROM stations)
+            AND rank=expected_rank AND rank BETWEEN 1 AND 10 AND copies=1
+        ) IS NOT TRUE) FROM checked
+    """,
+        [info["apply_month"], CASE, BASIS, MIN_HOURS],
+    ).fetchall()[0]
+    if invalid != (info.get("links"), 0):
+        raise ValueError(
+            "대전 DC의 적용 월·대여소·순위·방향 또는 연결 수가 잘못됐습니다."
+        )
+
+
+def stage_sd_od(db, inputs, key, info):
+    edges = inputs.files[key][2]
+    row = info["outputs"][edges.name]
+    params = [inputs.start.strftime("%Y-%m")]
+    # 원본에는 20위까지 있다. 후보 전체에서 순위와 기본 선정 여부를 검사한다.
+    if key == "sd":
+        order = "distance_m"
+        rule = """snapshot_month=? AND distance_m BETWEEN 0 AND 2000
+                  AND station_no IN (SELECT station_no FROM stations)
+                  AND neighbor_station_no IN (SELECT station_no FROM stations)
+                  AND is_default=(rank<=10 AND distance_m<=1000)"""
+        params.append(row["snapshot_month"])
+    else:
+        # OD에는 직전 월에 활동하지 않았던 과거 이동 상대도 있을 수 있다.
+        order = "total_count DESC"
+        rule = """history_start=? AND history_end=? AND total_count>0
+                  AND outbound_count>=0 AND inbound_count>=0
+                  AND total_count=outbound_count+inbound_count AND is_default=(rank<=10)"""
+        params.extend([row["history_start"], row["history_end"]])
+    db.execute(
+        "CREATE OR REPLACE TEMP TABLE candidates AS FROM read_parquet(?)", [str(edges)]
+    )
+    counts = db.execute(
+        f"""
+        WITH checked AS (
+            SELECT *, row_number() OVER (PARTITION BY station_no
+                ORDER BY {order}, neighbor_station_no) AS expected_rank,
+                count(*) OVER (PARTITION BY station_no, neighbor_station_no) AS copies
+            FROM candidates
+        )
+        SELECT count(*), count(*) FILTER (WHERE is_default),
+               count(*) FILTER (WHERE (apply_month=? AND station_no<>neighbor_station_no
+                AND rank=expected_rank AND rank BETWEEN 1 AND 20 AND copies=1
+                AND {rule}) IS NOT TRUE)
+        FROM checked
+    """,
+        params,
+    ).fetchone()
+    if counts != (row.get("rows"), row.get("default_rows"), 0):
+        raise ValueError(
+            f"대전 {key.upper()}의 기간·이웃·순위·기본 선정 기준을 확인하세요."
+        )
+    # 서울과 공통인 이웃 집계 SQL에 전월 기준판의 적용 시각을 전달한다.
+    if key == "sd":
+        db.execute(
+            "CREATE TEMP TABLE map_sd AS SELECT *, ?::DATE AS available_from FROM candidates WHERE is_default",
+            [inputs.start],
+        )
+    else:
+        db.execute("CREATE TEMP TABLE map_od AS FROM candidates WHERE is_default")
+
+
+def stage_neighbors(db, inputs, selected, stations, target_info):
+    prior = (inputs.start - timedelta(days=1)).strftime("%Y-%m")
+    common = inputs.files[selected[0]][:2]
+    recent = common[0]
+    usage = validate_recent(common, inputs.start)
+    if usage["sources"][prior + ".parquet"] != stations["trip_checksums"][
+        prior
+    ] or usage["sources"][recent.name] != target_info.get("sources", {}).get(
+        recent.name
+    ):
+        raise ValueError("기준판·직전 실적·정답의 거래 판본이 다릅니다.")
+    check_keys(db, recent, inputs.start, inputs.end)
+    db.execute("CREATE TEMP TABLE recent_counts AS FROM read_parquet(?)", [str(recent)])
+    for key in selected:
+        info = validate_map(key, inputs.files[key], inputs.start, usage)
+        if key == "dc":
+            stage_dc(db, inputs, info)
+        else:
+            if (
+                key == "sd"
+                and info.get("stations_sha256")
+                != stations["outputs"]["monthly/monthly.parquet"]["sha256"]
+            ):
+                raise ValueError("SD 매핑과 타슈 좌표 기준판이 다릅니다.")
+            stage_sd_od(db, inputs, key, info)
+    db.execute(
+        """CREATE TEMP TABLE active_days AS
+        SELECT s.station_no, s.snapshot_month, d::DATE AS day FROM stations s
+        CROSS JOIN range(?::DATE,?::DATE,INTERVAL '1 day') AS days(d)""",
+        [inputs.start, inputs.end],
+    )
+
+
+def write_features(db, inputs, selected, path):
+    start, end = inputs.start, inputs.end
+    prior = (start - timedelta(days=1)).strftime("%Y-%m")
+    station_path, station_meta = inputs.files["stations"]
+    targets, target_meta = inputs.files["rentals"]
+    stations = manifest(station_meta)
+    target_info = manifest(target_meta)
+    if (
+        target_info.get("month") != start.strftime("%Y-%m")
+        or target_info.get("target_basis") != RECORDED_TARGET_BASIS
+        or checksum(targets) != target_info.get("sha256")
+        or checksum(station_path)
+        != stations.get("outputs", {}).get("monthly/monthly.parquet", {}).get("sha256")
+    ):
+        raise ValueError(
+            "타슈 전월 기준판 또는 기록 기반 학습 정답의 월·판본을 확인하세요."
+        )
+    # 당월 거래에서 알게 된 대여소와 좌표는 해당 월 피처에 사용하지 않는다.
+    height_column = height_join = ""
+    if "srtm_elevation" in selected:
+        stage_elevation(
+            db, inputs.files["stations"], inputs.files["srtm_elevation"], start
+        )
+        height_column = ", srtm_elevation_m"
+        height_join = "LEFT JOIN station_heights USING (snapshot_month, station_no)"
+    db.execute(
+        f"""CREATE TEMP TABLE stations AS
+        SELECT station_no,snapshot_month,nx,ny{height_column} FROM read_parquet(?) {height_join}
+        WHERE snapshot_month=? AND month_end_exclusive_kst=?::TIMESTAMP
+          AND NOT excluded_from_trips""",
+        [str(station_path), prior, start],
+    )
+    lo, hi, n, unique = db.execute("""SELECT min(station_no),max(station_no),count(*),
+        count(DISTINCT station_no) FROM stations""").fetchall()[0]
+    if not n or n != unique:
+        raise ValueError("타슈 전월 기준판이 없거나 대여소 키가 중복됩니다.")
+    columns, join = height_column, ""
+    params = [start, end]
+    neighbors = tuple(k for k in selected if k in NEIGHBOR_GROUPS)
+    if neighbors:
+        stage_neighbors(db, inputs, neighbors, stations, target_info)
+        for key in neighbors:
+            columns += ", " + ", ".join(
+                f"{key}.{name}" for name in GROUP_OUTPUT_COLUMNS[key]
+            )
+            join += neighbor_join(key)
+            params.extend([lo, hi])
+    db.sql(
+        f"""
+        SELECT s.station_no,t.prediction_at_kst,s.snapshot_month,s.nx::INTEGER AS nx,
+               s.ny::INTEGER AS ny,isodow(t.prediction_at_kst)::UTINYINT AS weekday,
+               (hour(t.prediction_at_kst)*6+minute(t.prediction_at_kst)//10)::UTINYINT AS slot_10min
+               {columns}
+        FROM stations s CROSS JOIN range(?::TIMESTAMP,?::TIMESTAMP,INTERVAL '10 minutes')
+            AS t(prediction_at_kst) {join}
+        ORDER BY s.station_no,t.prediction_at_kst
+    """,
+        params=params,
+    ).write_parquet(str(path), compression="zstd")

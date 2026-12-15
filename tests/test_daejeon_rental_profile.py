@@ -1,0 +1,100 @@
+from datetime import date, datetime, timedelta
+
+import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from ai_backend.preprocessing.daejeon_rental_profile import history, profile
+
+
+def trips(rows):
+    return pa.Table.from_pylist(
+        [
+            {
+                "station_no": station,
+                "bucket_start_kst": datetime.fromisoformat(stamp),
+                "rental_count": r,
+                "return_count": t,
+            }
+            for station, stamp, r, t in rows
+        ]
+    )
+
+
+def test_complete_samples_week_rollover_and_gaps():
+    rows = []
+    for start in ("2024-01-08 00:00", "2024-01-15 00:00"):
+        for i in range(3):
+            rows.append(
+                (
+                    "ST0007",
+                    str(datetime.fromisoformat(start) + timedelta(minutes=10 * i)),
+                    i,
+                    2,
+                )
+            )
+    rows.append(("ST0007", "2024-01-22 00:00", 3, 0))
+    data = profile(trips(rows), date(2024, 1, 1), date(2024, 2, 1))
+    slots = {(r["weekday"], r["slot_10min"]): r for r in data.to_pylist()}
+    monday = slots[1, 0]
+    assert monday["sample_count"] == 3 and monday["avg_rental_10min"] == 1
+    assert monday["sample_count_0_30"] == 2 and monday["avg_rental_0_30"] == 3
+    assert monday["avg_return_0_30"] == 6 and monday["avg_net_inflow_0_30"] == 3
+    assert monday["avg_return_30_60"] is None
+    assert slots[7, 141]["avg_rental_30_60"] == 3
+    assert slots[7, 138]["avg_return_60_90"] == 6
+    assert slots[7, 138]["avg_rental_10min"] is None
+
+
+def test_cutoff_and_outage(tmp_path):
+    path = tmp_path / "sample.parquet"
+    pq.write_table(
+        trips(
+            [
+                ("ST0003", stamp, 1, 0)
+                for stamp in (
+                    "2024-01-01 00:00",
+                    "2024-01-01 00:10",
+                    "2024-01-01 00:20",
+                    "2024-01-31 23:40",
+                    "2024-01-31 23:50",
+                    "2024-02-01 00:00",
+                )
+            ]
+        ),
+        path,
+    )
+    start, end = date(2024, 1, 1), date(2024, 2, 1)
+    with duckdb.connect() as db:
+        data = history(
+            db, [path], start, end, [["2024-01-01 00:10", "2024-01-01 00:20"]]
+        )
+    assert len(data) == 4
+    result = profile(data, start, end)
+    assert result["avg_rental_0_30"].null_count == 4
+    assert result["sample_count_30_60"].to_pylist() == [0] * 4
+
+
+def test_station_boundary_and_peak_weight():
+    data = trips(
+        [
+            ("ST0003", "2024-01-01 07:00", 1, 3),
+            ("ST0003", "2024-01-01 07:10", 2, 0),
+            ("ST0003", "2024-01-08 07:00", 0, 3),
+            ("ST0003", "2024-01-31 23:50", 1, 0),
+            ("ST0007", "2024-01-01 00:00", 1, 0),
+            ("ST0007", "2024-01-01 00:10", 1, 0),
+        ]
+    )
+    result = profile(data, date(2024, 1, 1), date(2024, 2, 1))
+    assert result["avg_rental_0_30"].null_count == len(result)
+    assert result["commute_net_inflow"].to_pylist()[:2] == [1, 1]
+    assert result["station_no"].to_pylist()[-1] == "ST0007"
+
+
+@pytest.mark.parametrize("station", ["ST0001", "7", "ST0007"])
+def test_internal_invalid_or_duplicate(station):
+    row = (station, "2024-01-01 00:00", 1, 0)
+    with pytest.raises(ValueError):
+        profile(trips([row, row]), date(2024, 1, 1), date(2024, 2, 1))
