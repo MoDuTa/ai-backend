@@ -7,7 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ai_backend.features import local_data
+from ai_backend.features.sharing_policy import NOTICE, restricted
 from ai_backend.training.model_c_data import validation_months
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
@@ -118,6 +118,7 @@ def _portable_report(report: dict) -> dict:
         fields = (
             "study_id",
             "study_uuid",
+            "local_only",
             "region",
             "profile",
             "algorithm",
@@ -209,8 +210,8 @@ def _version_dir(root: Path, uuid: str, digest: str) -> Path:
 
 def publish_study(drive: Path, report: dict) -> str:
     """Publish immutable JSON files together. On concurrent publication verify the winner."""
-    if local_data.local_profile(report.get("profile", "")):
-        raise ValueError(local_data.LOCAL_NOTICE)
+    if report.get("local_only") or restricted(report.get("profile", "")):
+        raise ValueError(NOTICE)
     metadata, trials = _files(report)
     digest = sha256(metadata).hexdigest()
     dest = _version_dir(_root(drive), report["study_uuid"], digest)

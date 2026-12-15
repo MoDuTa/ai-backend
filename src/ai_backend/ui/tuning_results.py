@@ -422,16 +422,14 @@ class TuningResults:
         trial = self.recommendations.get(self.picker.value)
         months = self.report.get("validation_months")
         if trial is not None and months:
+            payload = {
+                "training_settings": trial["training_settings"],
+                "tuning_validation_months": months,
+            }
+            if self.report.get("local_only"):
+                payload["local_only"] = True
             ui.clipboard.write(
-                json.dumps(
-                    {
-                        "training_settings": trial["training_settings"],
-                        "tuning_validation_months": months,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                    allow_nan=False,
-                )
+                json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
             )
 
     def error(self, message: str) -> None:

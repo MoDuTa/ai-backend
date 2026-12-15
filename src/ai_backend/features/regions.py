@@ -6,20 +6,13 @@ from pathlib import Path, PurePosixPath
 
 SEOUL = "seoul"
 DAEJEON = "daejeon"
-
-
-def regional_output(output: Path, region: str) -> Path:
-    """서울 학습·검증의 features-* 검색에서 대전 결과를 분리한다."""
-    return output / REGIONS / DAEJEON if region == DAEJEON else output
-
-
 REGIONS = Path("regions")
 REGION_ID = re.compile(r"[a-z][a-z0-9_]*")
 REGION_LABELS = {
     SEOUL: "서울",
     "busan_gijang": "부산 기장",
     "changwon": "창원",
-    "daejeon": "대전",
+    DAEJEON: "대전",
     "geochang": "거창",
     "gongju": "공주",
     "gwangju": "광주",
@@ -33,6 +26,11 @@ NATIONWIDE_SNAPSHOT = re.compile(r"20\d\d-\d\d-\d\d")
 NON_DATA_DIRS = {"config", "training_sets", "models", "evaluation", "metadata"}
 
 
+def regional_output(output: Path, region: str) -> Path:
+    """서울 학습·검증의 features-* 검색에서 대전 결과를 분리한다."""
+    return output / REGIONS / DAEJEON if region == DAEJEON else output
+
+
 def region_root(root: Path, region: str) -> Path:
     if not REGION_ID.fullmatch(region):
         raise ValueError(f"지역 ID 형식이 올바르지 않습니다. {region}")
@@ -43,16 +41,16 @@ def region_root(root: Path, region: str) -> Path:
 
 
 def region_options(root: Path | None) -> dict[str, str]:
+    """화면은 서울과 대전만 제공한다. 다른 지역명은 원본 분류에 계속 사용한다."""
     options = {SEOUL: REGION_LABELS[SEOUL]}
     if root is not None:
-        for path in sorted((root / REGIONS).glob("*")):
-            if (
-                REGION_ID.fullmatch(path.name)
-                and path.is_dir()
-                and not path.is_symlink()
-                and path.resolve().is_relative_to(root.resolve())
-            ):
-                options[path.name] = REGION_LABELS.get(path.name, path.name)
+        path = root / REGIONS / DAEJEON
+        if (
+            path.is_dir()
+            and not path.is_symlink()
+            and path.resolve().is_relative_to(root.resolve())
+        ):
+            options[DAEJEON] = REGION_LABELS[DAEJEON]
     return options
 
 

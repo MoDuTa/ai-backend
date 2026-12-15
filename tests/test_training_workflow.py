@@ -33,7 +33,11 @@ from ai_backend.flows.workflow_state import (
     create_workflow,
 )
 from ai_backend.preprocessing.migrate_regions import MANIFEST, migrate
-from ai_backend.training.evaluate_model_c import restore_catboost, restore_xgboost
+from ai_backend.training.evaluate_model_c import (
+    restore_catboost,
+    restore_random_forest,
+    restore_xgboost,
+)
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.run_history import Operator, publish_run, read_run_export
 from ai_backend.training.study_sharing import read_shared_study
@@ -91,8 +95,9 @@ def write_workflow_inputs(drive: Path) -> None:
         evidence.project("start_kst, end_kst").write_parquet(str(coverage))
 
 
+@pytest.mark.parametrize("algorithm", ["lightgbm", "random_forest"])
 def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, algorithm
 ):
     monkeypatch.setenv("MLFLOW_ENABLE_ASYNC_LOGGING", "true")
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
@@ -108,6 +113,7 @@ def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
         "2024-06",
         (),
         True,
+        algorithm=algorithm,
         selection_metric="rmse",
         tuning_trials=2,
         tuning_space={
@@ -146,6 +152,13 @@ def test_monthly_workflow_uses_the_winning_trial_for_the_final_bundle(
     assert step["best_trial"] == study.best_trial.number
     assert step["score"] == study.best_value
     manifest = read_model_run(Path(output), "workflow").manifest
+    assert manifest["algorithm"] == algorithm == study.user_attrs["algorithm"]
+    assert Path(output).parent == drive / "models" / algorithm
+    if algorithm == "random_forest":
+        assert (
+            manifest["random_forest_version"] == study.user_attrs["algorithm_version"]
+        )
+        assert all(name.endswith(".skops") for name in manifest["models"].values())
     assert (
         manifest["training_settings"]
         == step["training_settings"]
@@ -359,8 +372,9 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
     [
         ("xgboost", "nthread", restore_xgboost),
         ("catboost", "thread_count", restore_catboost),
+        ("random_forest", "n_jobs", restore_random_forest),
     ],
-    ids=["xgboost", "catboost"],
+    ids=["xgboost", "catboost", "random_forest"],
 )
 def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
     tmp_path: Path,
@@ -428,12 +442,17 @@ def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
     feature_file = (
         Path(request.datasets) / request.profile / request.start / "features.parquet"
     )
-    local_scoring, shared_scoring = restore(local, 1), restore(shared, 1)
-    assert local_scoring.fields == shared_scoring.fields
     with duckdb.connect() as db:
+        if algorithm == "random_forest":
+            with duckdb.connect() as local_db:
+                local_scoring = restore(local_db, local, 1)
+            shared_scoring = restore(db, shared, 1)
+        else:
+            local_scoring, shared_scoring = restore(local, 1), restore(shared, 1)
+        assert local_scoring.fields == shared_scoring.fields
         batch = (
             db.sql(
-                f"SELECT {shared_scoring.fields} FROM read_parquet(?) x LIMIT 16",
+                f"SELECT {shared_scoring.fields} FROM read_parquet(?) x {shared_scoring.joins} LIMIT 16",
                 params=[str(feature_file)],
             )
             .to_arrow_reader()
@@ -533,6 +552,68 @@ def test_workflow_keeps_previous_record_and_cleans_up_on_close_error(
 def test_workflow_rejects_non_ascii_run_id(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="워크플로우 ID"):
         WorkflowRecord(tmp_path, "workflow-２０２４０５０１-123456-12345678")
+
+
+@pytest.mark.parametrize("tune", [False, True])
+def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    executions = []
+    monkeypatch.setattr(workflow_ui, "execute_workflow", executions.append)
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+
+    def page():
+        workflow_ui.workflow_workspace(
+            tmp_path / "jobs",
+            tmp_path / "sets",
+            tmp_path / "models",
+            lambda: drive,
+            Operator(),
+            lambda: None,
+        )
+
+    async def submit():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            for label, month in (
+                ("학습 월", "2024-05"),
+                ("검증 시작 월", "2024-06"),
+                ("검증 종료 월", "2024-06"),
+            ):
+                user.find(kind=ui.input, content=label).type(month)
+            [algorithm] = user.find(marker="workflow-algorithm").elements
+            [rounds] = user.find(marker="workflow-rounds").elements
+            with user:
+                algorithm.set_value("random_forest")
+                assert rounds.value == 100
+                rounds.set_value(7)
+                algorithm.set_value("lightgbm")
+                assert rounds.value == 120
+                algorithm.set_value("random_forest")
+                assert rounds.value == 7
+            if tune:
+                user.find(marker="workflow-tune").click()
+                await user.should_not_see(marker="workflow-rounds")
+                with user:
+                    user.find(marker="workflow-trials").elements.pop().set_value(2)
+            user.find(kind=ui.button, content="워크플로우 실행").click()
+            await user.should_see("Random Forest ·", retries=50)
+            for _ in range(50):
+                if executions:
+                    break
+                await asyncio.sleep(0.05)
+
+    asyncio.run(submit())
+    [job] = executions
+    request = job.read()["request"]
+    assert request["algorithm"] == "random_forest"
+    if tune:
+        assert request["tuning_trials"] == 2
+        assert "max_samples" in request["tuning_space"]["ranges"]
+        assert request["rounds"] == 100
+    else:
+        assert request["rounds"] == 7
+        assert request["tuning_trials"] is None
 
 
 def test_workflow_screen_disables_resume_for_incomplete_records(

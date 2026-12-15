@@ -153,6 +153,7 @@ def tune_model_c(
                 )
 
         metadata = {
+            **({"local_only": True} if data.local_only else {}),
             "region": SEOUL,
             "profile": selection.profile,
             "algorithm": space.algorithm,
@@ -171,7 +172,11 @@ def tune_model_c(
             "final_refit_fits": bundle_size,
             "training_rows": data.training_rows,
             "validation_rows": data.validation_rows,
-            "algorithm_version": version(space.algorithm),
+            "algorithm_version": version(
+                "scikit-learn"
+                if space.algorithm == "random_forest"
+                else space.algorithm
+            ),
             "optuna_version": optuna.__version__,
             "code_version": code_version(),
         }

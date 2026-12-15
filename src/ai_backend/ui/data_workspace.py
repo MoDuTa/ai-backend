@@ -25,12 +25,12 @@ from ai_backend.features.dataset_catalog import (
     shared_training_dir,
 )
 from ai_backend.features.dataset_sharing import publish_monthly_dataset
+from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.local_data import LOCAL_NOTICE, local_profile
 from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
 from ai_backend.features.regions import DAEJEON, SEOUL, region_options, regional_output
 from ai_backend.features.registry import (
-    CATALOG_SOURCES,
     DAEJEON_LABELS,
     DAEJEON_REQUIRED,
     DEFAULT_FEATURES,
@@ -197,13 +197,16 @@ def dataset_workspace(
     output_dir: Path,
     region_field: ui.select,
     on_generated: Callable[[str], None],
-    on_source_changed: Callable[[Path | None, str], None],
+    on_source_changed: Callable[[Path | None, str, dict[str, str] | None], None],
 ) -> None:
     entries: list[CatalogEntry] = []
     connected_root: Path | None = None
     selected_region = SEOUL
+    selected_key: str | None = None
+    preview_picker: ui.select | None = None
     month_inputs: MonthInputs | None = None
     recipes = {}
+    catalog = read_catalog(None, SEOUL)
     choice_request = 0
     reload_request = 0
     busy = False
@@ -270,6 +273,8 @@ def dataset_workspace(
             detail = ui.column().classes("w-full gap-3")
 
     def clear_detail() -> None:
+        nonlocal selected_key, preview_picker
+        selected_key = preview_picker = None
         detail.clear()
         with detail:
             ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
@@ -288,6 +293,21 @@ def dataset_workspace(
 
     def show_recipes() -> None:
         recipe_box.clear()
+        if catalog.groups:
+            with (
+                recipe_box,
+                ui.expansion("지역별 피처 묶음", icon="list").classes("w-full"),
+            ):
+                for group in catalog.groups.values():
+                    ui.label(group["label"]).classes("font-semibold")
+                    ui.label("열 · " + ", ".join(group["columns"])).classes("subtle")
+                    if group["sources"]:
+                        ui.label(
+                            "입력 · "
+                            + ", ".join(
+                                catalog.sources[key].name for key in group["sources"]
+                            )
+                        ).classes("subtle")
         if not recipes:
             return
         with (
@@ -304,14 +324,21 @@ def dataset_workspace(
 
     clear_detail()
 
-    async def show_detail(entry: CatalogEntry) -> None:
+    async def show_detail(
+        entry: CatalogEntry, *, preferred_file: str | None = None
+    ) -> None:
+        nonlocal selected_key, preview_picker
         if entry not in entries or region_field.value != selected_region:
             return
+        selected_key = entry.selection_key
+        preview_picker = None
         detail.clear()
         with detail:
             ui.html("<h2>데이터 상세</h2>").classes("catalog-title")
             ui.label(entry.name).classes("text-lg font-bold break-words")
             ui.label(entry.description).classes("text-sm leading-relaxed")
+            if entry.metadata_only:
+                return
             if entry.source_url:
                 ui.link("데이터 제공처", entry.source_url, new_tab=True).classes(
                     "text-sm"
@@ -328,12 +355,17 @@ def dataset_workspace(
             }
             selected_file = (
                 ui.select(
-                    names, value=str(entry.files[-1]), label="예시 행을 읽을 파일"
+                    names,
+                    value=preferred_file
+                    if preferred_file in names
+                    else str(entry.files[-1]),
+                    label="예시 행을 읽을 파일",
                 )
                 .props("outlined dense options-dense")
                 .classes("w-full min-w-0")
             )
-            if not entry.registered and connected_root is not None:
+            preview_picker = selected_file
+            if entry.kind in ("원본", "정제") and connected_root is not None:
                 original = {
                     path.relative_to(connected_root).as_posix() for path in entry.files
                 }
@@ -457,7 +489,8 @@ def dataset_workspace(
         visible = [
             entry
             for entry in entries
-            if entry.files and filter_kind.value in ("전체", entry.kind)
+            if (entry.files or entry.metadata_only)
+            and filter_kind.value in ("전체", entry.kind)
         ]
         with table:
             with ui.element("div").classes("catalog-list-row catalog-list-head"):
@@ -479,7 +512,9 @@ def dataset_workspace(
                         )
                     ui.label(entry.kind + suffix).classes("subtle break-words")
                     ui.label(entry.period).classes("text-sm break-words")
-                    ui.label(str(len(entry.files))).classes("subtle")
+                    ui.label(
+                        "—" if entry.metadata_only else str(len(entry.files))
+                    ).classes("subtle")
 
     def selected_groups() -> tuple[str, ...]:
         if month_inputs is None:
@@ -574,6 +609,7 @@ def dataset_workspace(
                         "60분은 연속 6칸이 필요해 결측률이 높을 수 있습니다."
                     ).classes("text-sm subtle")
                 required = key in required_labels
+                title = catalog.labels().get(key, title)
                 checkbox = ui.checkbox(title, value=required or key in preferred).props(
                     "dense"
                 )
@@ -661,7 +697,7 @@ def dataset_workspace(
 
     async def reload_entries() -> None:
         nonlocal entries, connected_root, completed, month_inputs
-        nonlocal choice_request, reload_request, recipes, selected_region, preferred
+        nonlocal choice_request, reload_request, recipes, selected_region, preferred, catalog
         reload_request += 1
         request = reload_request
         choice_request += 1
@@ -675,7 +711,7 @@ def dataset_workspace(
             recipe_box.clear()
             clear_detail()
             build_status.set_visibility(False)
-            on_source_changed(connected_root, wanted)
+            on_source_changed(connected_root, wanted, None)
         value = (drive_field.value or "").strip().strip('"')
         refresh.disable()
         region_field.disable()
@@ -687,8 +723,13 @@ def dataset_workspace(
                 candidate = Path(value).expanduser().resolve() if value else None
                 options = await run.io_bound(region_options, candidate)
                 target = wanted if wanted in options else SEOUL
+                new_catalog = await run.io_bound(read_catalog, candidate, target)
                 scanned = await run.io_bound(
-                    list_datasets, candidate, output_dir, region=target
+                    list_datasets,
+                    candidate,
+                    output_dir,
+                    region=target,
+                    catalog=new_catalog,
                 )
                 loaded = await run.io_bound(
                     load_custom_features, candidate, region=target
@@ -701,6 +742,7 @@ def dataset_workspace(
                     return
                 connected_root = None
                 recipes = {}
+                catalog = read_catalog(None, SEOUL)
                 options = region_options(None)
                 target = SEOUL
                 connection_text.set_text(str(exc))
@@ -709,6 +751,7 @@ def dataset_workspace(
                     return
                 connected_root = candidate
                 recipes = loaded
+                catalog = new_catalog
                 if candidate:
                     ui.run_javascript(
                         f"localStorage.setItem({json.dumps(DRIVE_STORAGE_KEY)}, {json.dumps(str(candidate))})"
@@ -738,7 +781,10 @@ def dataset_workspace(
                 refresh.enable()
                 region_field.enable()
                 month_field.enable()
-        on_source_changed(connected_root, selected_region)
+        labels = catalog.labels() | {
+            key: recipe.label for key, recipe in recipes.items()
+        }
+        on_source_changed(connected_root, selected_region, labels)
         generation_controls.set_visibility(selected_region in (SEOUL, DAEJEON))
         estimated.set_visibility(selected_region == SEOUL)
         regional_notice.set_text(
@@ -766,7 +812,7 @@ def dataset_workspace(
             available = {
                 path.parent.name
                 for entry in entries
-                if entry.name == CATALOG_SOURCES[DAEJEON]["targets"].name
+                if entry.selection_key == "source:targets"
                 for path in entry.files
                 if MONTH_PATTERN.fullmatch(path.parent.name) and path.parent.name >= "2022-09"
             }
@@ -777,6 +823,28 @@ def dataset_workspace(
         month_field.set_options(sorted(available), value=chosen)
         show_entries()
         show_recipes()
+        if selected_key is not None:
+            # 스캔 도중 사용자가 바꾼 선택도 완료 시점의 최신 목록에 연결한다.
+            selected = next(
+                (
+                    entry
+                    for entry in entries
+                    if entry.selection_key == selected_key
+                    and (entry.files or entry.metadata_only)
+                ),
+                None,
+            )
+            if selected is None:
+                clear_detail()
+            else:
+                await show_detail(
+                    selected,
+                    preferred_file=preview_picker.value
+                    if preview_picker is not None
+                    else None,
+                )
+                if request != reload_request:
+                    return
         if unchanged:
             await load_month_options()
 
@@ -862,6 +930,7 @@ def dataset_workspace(
                 progress=updates.put,
                 include_estimated_zeros=include_zeros,
                 region=selected_region,
+                expected_catalog=catalog.digest,
             )
         except (OSError, ValueError, duckdb.Error) as exc:
             poll_stage()

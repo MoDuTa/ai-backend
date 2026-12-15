@@ -60,14 +60,14 @@ def test_daejeon_srtm(tmp_path, monkeypatch):
     assert report == tashu.build(root)
     assert report["region"] == "daejeon" and report["nulls"] == 3
     registered = CATALOG_SOURCES["daejeon"]
-    [tile] = _source_entry(tmp_path, registered["daejeon_srtm_raw"]).files
+    [tile] = _source_entry(tmp_path, "daejeon_srtm_raw", registered["daejeon_srtm_raw"], "daejeon").files
     assert preview_row(tile)[1] == {
         "latitude": 37,
         "longitude": 127,
         "source_tile": "N36E127",
         "elevation_m": 99,
     }
-    [out] = _source_entry(tmp_path, registered["daejeon_station_srtm"]).files
+    [out] = _source_entry(tmp_path, "daejeon_station_srtm", registered["daejeon_station_srtm"], "daejeon").files
     df = pd.read_parquet(out)
     assert df.station_no.tolist() == stations.station_no.tolist()
     assert df.excluded_from_trips.tolist() == stations.excluded_from_trips.tolist()

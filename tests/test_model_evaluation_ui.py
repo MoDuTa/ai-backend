@@ -162,6 +162,7 @@ def test_independent_evaluation_filters_months_and_runs_selected_metric(
         json.dumps(
             {
                 "run_id": folder.name,
+                "created_at_kst": "2024-04-01T16:00:00+09:00",
                 "profile": "features-base",
                 "algorithm": "lightgbm",
                 "feature_columns": ["station_no"],
@@ -203,6 +204,7 @@ def test_independent_evaluation_filters_months_and_runs_selected_metric(
             user.find(kind=ui.button, content="모델 새로고침").click()
             await user.should_see(model.label)
             user.find(kind=ui.button, content=model.label).click()
+            await user.should_see("실행 제목 · 2024-04-01")
             [kind] = user.find(marker="evaluation-kind").elements
             [metric] = user.find(marker="evaluation-metric").elements
             [first] = user.find(kind=ui.select, content="검증 시작 월").elements

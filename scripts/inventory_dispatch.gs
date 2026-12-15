@@ -11,7 +11,7 @@ function githubRequest_(token, dispatch) {
       Authorization: 'Bearer ' + token,
       Accept: 'application/vnd.github+json'
     },
-    muteHttpExceptions: true, ㄱ
+    muteHttpExceptions: true,
     followRedirects: false
   };
   if (dispatch) {

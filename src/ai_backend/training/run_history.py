@@ -19,13 +19,22 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param, RunT
 from mlflow.exceptions import MlflowException
 from sqlalchemy.exc import SQLAlchemyError
 
-from ai_backend.features import local_data
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
+from ai_backend.features.sharing_policy import (
+    NOTICE,
+    restricted,
+    restricted_file,
+    run_local_only,
+)
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
+from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
 EXPERIMENT = "moduta-model-c"
 RUN_TAG = "moduta.run_id"
+RUN_TITLE_TAG = "moduta.run_title"
+RUN_TITLE_LIMIT = 80
+RUN_DESCRIPTION_LIMIT = 500
 SOURCE_RUN_TAG = "moduta.source_mlflow_run_id"
 MODEL_IDENTITY_TAG = "moduta.model_identity"
 OPERATOR_TAG = "moduta.operator_id"
@@ -118,6 +127,7 @@ class TrainingFailure:
     failed_at: datetime | None
     stage: str
     summary: str
+    title: str
 
 
 def list_training_failures(directory: Path) -> list[TrainingFailure]:
@@ -149,6 +159,10 @@ def list_training_failures(directory: Path) -> list[TrainingFailure]:
                     else None,
                     tags.get(FAILURE_STAGE_TAG, ""),
                     redact_user_home(tags.get(FAILURE_SUMMARY_TAG, "")),
+                    tags.get(RUN_TITLE_TAG)
+                    or datetime.fromtimestamp(run.info.start_time / 1000, kst)
+                    .date()
+                    .isoformat(),
                 )
             )
         token = page.token
@@ -299,6 +313,8 @@ def tracked_run(
     *,
     model_run_id: str | None = None,
     model_identity: str | None = None,
+    run_title: str | None = None,
+    run_description: str | None = None,
 ) -> Iterator[TrackedRun]:
     client = tracking_client(directory)
     tags = {
@@ -307,6 +323,11 @@ def tracked_run(
     }
     if model_run_id:
         tags["moduta.model_run_id"] = model_run_id
+    if run_title:
+        tags[RUN_TITLE_TAG] = run_title
+    if run_description:
+        # MLflow의 실행 상세 화면에서도 같은 설명을 보여준다.
+        tags["mlflow.note.content"] = run_description
     if model_identity:
         tags[MODEL_IDENTITY_TAG] = model_identity
     if operator.id:
@@ -317,7 +338,7 @@ def tracked_run(
         experiment_id(client, directory),
         start_time=int(started.timestamp() * 1000),
         tags=tags,
-        run_name=run_id,
+        run_name=run_title or run_id,
     )
     run = TrackedRun(client, result.info.run_id)
     try:
@@ -396,8 +417,11 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
     artifact_dir = folder / "artifacts" if (folder / "artifacts").is_dir() else folder
     manifest = artifact_dir / "manifest.json"
     names = ["manifest.json", "metrics.json"]
+    info = json.loads(manifest.read_text(encoding="utf-8"))
+    if run_local_only(info):
+        raise ValueError(NOTICE)
     if not is_evaluation:
-        models = json.loads(manifest.read_text(encoding="utf-8"))["models"]
+        models = info["models"]
         if not isinstance(models, dict) or len(set(models.values())) != 4:
             raise ValueError("공유할 모델 파일 4개의 이름이 필요합니다.")
         names.extend(models.values())
@@ -409,6 +433,8 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
         for name in names
     ):
         raise ValueError("실행 폴더 내부의 산출물 파일명이 필요합니다.")
+    if any(restricted_file(Path(name)) for name in names):
+        raise ValueError(NOTICE)
     files = tuple(artifact_dir / name for name in names)
     if any(not path.is_file() for path in files):
         raise ValueError("실행에 필요한 모델 또는 검증 결과 파일이 누락됐습니다.")
@@ -420,12 +446,12 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     if not drive.is_dir():
         raise FileNotFoundError(f"공유 Drive 폴더를 찾을 수 없습니다. {drive}")
     record = read_run_export(folder)
-    if local_data.local_profile(record["params"].get("profile", "")):
-        raise ValueError(local_data.LOCAL_NOTICE)
+    if restricted(record["params"].get("profile", "")):
+        raise ValueError(NOTICE)
     if record["tags"][RUN_TAG] != folder.name or record["info"]["status"] != "FINISHED":
         raise ValueError("게시할 수 있는 완료 실행을 찾지 못했습니다.")
     algorithm = record["params"]["algorithm"]
-    if algorithm not in {"lightgbm", "catboost", "xgboost"}:
+    if algorithm not in MODEL_ALGORITHMS:
         raise ValueError("지원하지 않는 모델 알고리즘입니다.")
     is_evaluation = record["tags"].get("moduta.run_kind") == "evaluation"
     if is_evaluation:
@@ -441,6 +467,10 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
         parent = drive / "models" / "evaluations" / model_version
     else:
         parent = drive / "models" / algorithm
+    # 원본 Study와 모델은 공유 폴더를 만들기 전에 검사한다. 수동 재게시에도 적용한다.
+    if source_study and source_study.get("local_only"):
+        raise ValueError(NOTICE)
+    files = artifacts_to_publish(folder, is_evaluation)
     parent.mkdir(parents=True, exist_ok=True)
     output = parent / folder.name
 
@@ -459,7 +489,6 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     if folder.resolve() == output.resolve():
         ensure_study(output / "artifacts")
         return output
-    files = artifacts_to_publish(folder, is_evaluation)
     with TemporaryDirectory(dir=parent, prefix=".pub-") as temp:
         prepared = Path(temp)
         artifacts = prepared / "artifacts"

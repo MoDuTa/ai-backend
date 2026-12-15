@@ -34,6 +34,7 @@ dependencies = [
     { name = "pydantic" },
     { name = "requests" },
     { name = "scikit-learn" },
+    { name = "skops" },
     { name = "uvicorn" },
     { name = "xgboost" },
 ]
@@ -63,6 +64,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "requests", specifier = ">=2.34.2" },
     { name = "scikit-learn", specifier = ">=1.9.1" },
+    { name = "skops", specifier = ">=0.16.0" },
     { name = "uvicorn", specifier = ">=0.54.0" },
     { name = "xgboost", specifier = ">=3.4.1" },
 ]

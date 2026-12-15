@@ -136,6 +136,7 @@ class TuningWorkspace:
                 and not self.shared_open
                 and self.snapshot
                 and not local_data.local_profile(self.snapshot.get("profile", ""))
+                and not self.snapshot.get("local_only")
                 and self.snapshot.get("status") == "COMPLETE"
             )
         )

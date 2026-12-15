@@ -15,6 +15,7 @@ from ai_backend.features.build_monthly_dataset import build_monthly_dataset
 from ai_backend.features.daejeon_monthly import source_path
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import list_datasets
+from ai_backend.features.drive_catalog import seed
 from ai_backend.features.monthly_inputs import find_month_inputs
 from ai_backend.features.registry import DAEJEON_LABELS, GROUP_OUTPUT_COLUMNS
 from ai_backend.preprocessing import daejeon_srtm, seoul_srtm
@@ -384,6 +385,13 @@ def test_height_mismatch_keeps_neighbor_options(all_maps, heights, invalid, tmp_
 
 def test_daejeon_neighbor_checkboxes(all_maps, heights, tmp_path):
     out = tmp_path / "out"
+
+    # 공유 목록에서 정답 표의 표시명을 바꿔도 선택 가능한 월은 그대로다.
+    config = Path(__file__).parents[1] / "src/ai_backend/config/daejeon.toml"
+    catalog = seed(all_maps, "daejeon", config)
+    data = json.loads(catalog.read_bytes())
+    data["sources"]["targets"]["name"] = "팀 공용 타슈 정답"
+    catalog.write_text(json.dumps(data), encoding="utf-8")
 
     def page():
         region = ui.select({"seoul": "서울"}, value="seoul", label="지역")

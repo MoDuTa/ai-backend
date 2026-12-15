@@ -189,7 +189,7 @@ feature_id = register_custom_feature(drive, recipe)
 
 ## 모델 C 학습과 알고리즘 추가
 
-웹의 **학습** 탭에서 알고리즘을 골라 **학습 시작**을 누릅니다. 기본 선택은 LightGBM입니다. 현재 브랜치의 지원 목록은 [학습 설정 모듈](src/ai_backend/training/training_settings.py)의 `TRAINING_ALGORITHMS`에서 확인합니다. 학습 CLI와 Prefect CLI에서는 `--algorithm`으로 지정합니다.
+웹의 **학습** 탭에서 LightGBM·XGBoost·CatBoost·Random Forest 중 하나를 골라 **학습 시작**을 누릅니다. 기본 선택은 LightGBM입니다. 학습 CLI와 Prefect CLI에서는 `--algorithm`으로 같은 네 알고리즘을 선택할 수 있습니다.
 
 1. 같은 피처 조합에서 학습 월과 그 이후의 검증 월을 선택합니다. [`model_c_data.py`](src/ai_backend/training/model_c_data.py)의 피처·정답 결합과 월 경계 검사를 사용합니다. 알고리즘을 비교할 때 피처 조합과 학습·검증 기간을 맞춥니다.
 2. 선택한 알고리즘으로 `0~30분 대여`, `0~30분 반납`, `30~60분 대여`, `30~60분 반납` 회귀 모델을 따로 학습합니다. 각 모델은 자기 정답이 관측된 행을 사용합니다.
@@ -201,10 +201,14 @@ feature_id = register_custom_feature(drive, recipe)
 | LightGBM | 학습 데이터에서 만든 정수 코드와 범주형 열 지정 | `.txt` |
 | CatBoost | 범주형 값을 문자열로 넘기고 결측 범주의 표현을 통일 | `.cbm` |
 | XGBoost | 범주형 타입을 지정하고 `enable_categorical=True` 사용 | `.json` 또는 `.ubj` |
+| Random Forest | 학습 월의 문자열을 정수 코드로 변환하고 처음 보는 값과 결측은 NaN으로 처리 | `.skops` |
 
 - 모델 재사용을 위해 `manifest.json`에 피처 순서, 범주형 변환 규칙, 학습·검증 월과 모델 파일명을 보관합니다. 알고리즘을 추가할 때는 이름과 설정도 기록합니다. `metrics.json`에는 월별·전체 타깃별 MAE·MSE·RMSE, 표본 수와 네 타깃의 평균을 저장합니다. 실측 재고 MAE는 시작·종료 정각 재고가 있는 60분 예측에서 계산합니다.
-- 로컬 학습 결과 기본 경로는 `data/models/model_c/run-*/`이고 `--models-dir`로 실행 폴더들의 상위 경로를 바꿀 수 있습니다. 팀 공용 경로는 `bike-ai/models/<알고리즘>/run-*/`를 사용합니다. 공유가 허용된 실행에 한해 모델 4개, `manifest.json`, `metrics.json`이 있는지 확인한 뒤 함께 공유합니다.
-- **성능 검증** 탭은 설정 모델 폴더와 Drive의 알고리즘별 실행 폴더를 조회합니다. [저장 모델 검증 모듈](src/ai_backend/training/evaluate_model_c.py)에서 학습 때 저장한 범주 변환을 복원하고, 같은 피처 조합의 이후 월로 검증합니다. CatBoost·XGBoost 모델의 manifest에 필요한 값은 [README](README.md#학습-관리-화면)를 확인합니다.
+- 네 알고리즘의 로컬 학습 결과 기본 경로는 `data/models/model_c/run-*/`이고 `--models-dir`로 실행 폴더들의 상위 경로를 바꿀 수 있습니다. 팀 공용 경로는 `bike-ai/models/<알고리즘>/run-*/`를 사용합니다. 로컬에서 완성한 실행 폴더에 모델 4개, `manifest.json`, `metrics.json`이 있는지 확인한 뒤 함께 공유합니다.
+- **성능 검증** 탭은 설정 모델 폴더와 Drive의 알고리즘별 실행 폴더를 조회합니다. [저장 모델 검증 모듈](src/ai_backend/training/evaluate_model_c.py)에서 학습 때 저장한 범주 변환을 복원하고, 같은 피처 조합의 이후 월로 검증합니다. CatBoost·XGBoost·Random Forest 모델의 manifest에 필요한 값은 [README](README.md#학습-관리-화면)를 확인합니다.
+
+- Random Forest(`random_forest`)는 타깃별로 관측한 행만 디스크 메모리맵에 씁니다. 피처는 float32, 정답은 float64입니다. `max_samples`는 트리마다 추출할 비율이며 입력 행렬 전체의 크기는 그대로입니다. 대규모 학습 전 [측정 절차](README.md#메모리와-저장-모델-재검증)로 짧은 기간부터 확인하고 학습·검증 월, 트리 수, `n_jobs`, 피처 수와 프로세스 최대 메모리를 함께 기록합니다.
+- 공유 모델은 팀에서 저장한 `.skops` 파일 4개와 manifest를 사용합니다. 학습한 scikit-learn 버전, 실행 ID, 타깃, 피처 순서, 범주 코드가 일치해야 합니다. 설정이나 저장 형식을 바꿀 때 [메모리와 재검증 테스트](tests/test_random_forest_memory.py)에서 임시 파일 정리와 저장 전후 지표를 확인합니다.
 
 ## 학습 관리 기능을 확장할 때
 
@@ -238,3 +242,7 @@ feature_id = register_custom_feature(drive, recipe)
 - 코드 변경 시 관련 테스트를 실행합니다. 저장소 CI는 `uv run --no-sync ruff check .`, `uv build`, `uv run --no-sync pytest`를 사용합니다. 생성이나 학습 흐름을 검증할 때는 작은 기간이나 임시 데이터를 먼저 사용해 파일·행 수·지표를 확인합니다.
 - 작업을 넘길 때 처리한 기간, 원본과 산출물 위치, 실행한 명령, 검증 결과, 누락 자료나 오류를 기록합니다. 일부 구간만 처리했다면 실제 완료 기간을 적습니다.
 - GitHub 이슈와 PR은 [모두타 협업 규칙](https://github.com/MoDuTa/.github/blob/main/CONTRIBUTING.md)에 맞춥니다. 작업 PR 대상은 `develop`이고, 제목은 Conventional Commits 형식을 사용합니다.
+
+## 지역별 공유 카탈로그 및 DEM
+
+공유 Drive의 `regions/<지역>/config/catalog.json`에서 팀 자료의 한글 이름·경로 패턴과 피처 묶음을 확인하고 기존 ID를 유지합니다. 편집 후 대시보드의 목록 새로고침으로 확인하세요. 국내 DEM 항목에는 이름·설명만 기록하고 원본·고도 파생값·샘플·입력 경로를 공유 설정이나 사용자 피처로 등록하지 않습니다. [초기 등록과 공유 범위](README.md#지역별-보유-데이터와-피처-목록-공유)를 참고하세요.

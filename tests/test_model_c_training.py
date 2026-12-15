@@ -14,6 +14,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import sklearn
+import skops
 import xgboost as xgb
 from mlflow import MlflowClient
 from mlflow.exceptions import MlflowException
@@ -35,14 +37,18 @@ from ai_backend.training.build_targets import (
 from ai_backend.training.evaluate_model_c import (
     evaluate_saved_model,
     restore_catboost,
+    restore_random_forest,
     restore_xgboost,
 )
 from ai_backend.training.lightgbm_settings import resolve_lightgbm_settings
 from ai_backend.training.model_c_data import TARGETS, validation_months
 from ai_backend.training.model_c_preparation import prepare_model_c_data
 from ai_backend.training.model_catalog import (
+    evaluation_label,
     evaluation_reports,
     list_model_runs,
+    model_labels,
+    read_model_run,
     saved_report,
 )
 from ai_backend.training.run_history import (
@@ -160,6 +166,182 @@ def test_prepared_months_support_multiple_fits_without_source_files(
     assert not scratch.exists()
 
 
+def test_random_forest_fits_each_observed_target_and_scores_unseen_labels(
+    tmp_path, monkeypatch
+):
+    dataset_dir, inventory = make_training_fixture(tmp_path)
+    sources = output_profiles(dataset_dir)["features-base"]
+    scratch = tmp_path / "임시 배열"
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(scratch))
+    for month, holiday in (("2024-01", "신정"), ("2024-02", "설날")):
+        for path in sources[month]:
+            table = pq.read_table(path)
+            if month == "2024-02":
+                stations = [
+                    "3" if s == "2" else s for s in table["station_no"].to_pylist()
+                ]
+                table = table.set_column(0, "station_no", pa.array(stations))
+            if path.name == "features.parquet":
+                table = table.append_column(
+                    "holiday_name",
+                    pa.array([holiday if i % 3 else None for i in range(len(table))]),
+                )
+            pq.write_table(table, path)
+    progress = []
+    with prepare_model_c_data(
+        dataset_dir, "features-base", sources, ("2024-01",), ("2024-02",), threads=1
+    ) as data:
+        assert data.encoding == {"station_no": ["1", "2"], "holiday_name": ["신정"]}
+        models = fit_model_c(
+            data,
+            algorithm="random_forest",
+            settings={"n_estimators": 13, "min_samples_leaf": 2, "max_samples": 1.0},
+            threads=1,
+            report=progress.append,
+        )
+        assert list(models) == list(TARGETS)
+        for target, model in models.items():
+            assert len(model.estimators_) == 13
+            assert len(model.estimators_samples_[0]) == data.training_rows[target]
+            assert model.n_jobs == 1
+        assert progress[-1].fraction == 1.0
+        assert [p.fraction for p in progress] == sorted(p.fraction for p in progress)
+        scores = score_model_c(
+            data, models, algorithm="random_forest", threads=2, inventory_dir=inventory
+        )
+        assert all(model.n_jobs == 1 for model in models.values())
+        for target in TARGETS:
+            assert scores["overall"][target]["samples"] == data.validation_rows[target]
+            assert np.isfinite(scores["overall"][target]["mae"])
+        assert scores["overall"]["inventory_60"]["samples"] == 1
+        with pytest.raises(ValueError, match="학습에 사용할 정답"):
+            fit_model_c(
+                replace(data, training_rows=data.training_rows | {TARGETS[0]: 0}),
+                algorithm="random_forest",
+                report=progress.append,
+            )
+    assert list(scratch.iterdir()) == []
+
+
+def test_random_forest_shared_bundle_revalidates_and_imports_mlflow(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, inventory = make_training_fixture(tmp_path)
+    for month, holiday in (("2024-01", "신정"), ("2024-02", "설날"), ("2024-03", None)):
+        path = datasets / "features-base" / month / "features.parquet"
+        table = pq.read_table(path)
+        holidays = pa.array([holiday] * len(table), type=pa.string())
+        pq.write_table(table.append_column("holiday_name", holidays), path)
+
+    drive = tmp_path / "공유"
+    drive.mkdir()
+    local = train_model_c(
+        datasets,
+        tmp_path / "학습 모델",
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+        algorithm="random_forest",
+        settings={"n_estimators": 5, "n_jobs": 1, "min_samples_leaf": 2},
+        inventory_dir=inventory,
+        tracking_dir=tmp_path / "tracking",
+        operator=Operator("team-01", "팀원"),
+        run_description="공휴일 포함\r\n기본 모델과 비교",
+        share_drive=drive,
+        require_tracking=True,
+    )
+    runs, skipped = list_model_runs(local.parent, drive)
+    (run,) = runs
+    assert not skipped and run.folder == drive / "models" / "random_forest" / local.name
+    assert run.label.startswith("Random Forest")
+    assert run.manifest["category_values"]["holiday_name"] == ["신정"]
+    assert run.manifest["random_forest_version"] == sklearn.__version__
+    assert run.manifest["skops_version"] == skops.__version__
+    for target in TARGETS:
+        assert run.files[target].name == f"{target}.skops"
+        assert (
+            run.files[target].read_bytes()
+            == (local / run.files[target].name).read_bytes()
+        )
+
+    # 다른 PC에는 공유본과 학습셋만 있다고 가정한다.
+    local.rename(tmp_path / "offline")
+    other = tmp_path / "other-tracking"
+    imported = import_run(run.folder, other)
+    client = tracking_client(other)
+    history = client.get_run(imported)
+    assert history.data.params["algorithm"] == "random_forest"
+    assert (
+        history.data.tags["mlflow.note.content"]
+        == run.description
+        == "공휴일 포함\n기본 모델과 비교"
+    )
+    assert history.data.params["rounds"] == "5"
+    assert history.data.params["n_jobs"] == "1"
+    assert history.data.params["skops_version"] == skops.__version__
+    assert history.data.tags["moduta.operator_id"] == "team-01"
+    assert history.data.metrics["validation/inventory_60/samples"] == 1
+    assert {
+        f.path for f in client.list_artifacts(imported) if f.path.endswith(".skops")
+    } == {path.name for path in run.files.values()}
+    result = evaluate_saved_model(
+        run,
+        datasets,
+        "2024-02",
+        "2024-02",
+        inventory_dir=inventory,
+        record_to=tmp_path / "evaluated",
+        tracking_dir=other,
+        share_drive=drive,
+    )
+    assert not result["record_warning"]
+    # 학습과 재검증 시 병렬 트리의 예측 합산 순서가 달라질 수 있다.
+    expected = saved_report(run)["overall"]
+    assert result["overall"].keys() == expected.keys()
+    for key, scores in expected.items():
+        assert result["overall"][key]["samples"] == scores["samples"]
+        assert result["overall"][key] == pytest.approx(scores, abs=1e-12, rel=1e-12)
+    shared_eval = (
+        drive / "models" / "evaluations" / run.identity / result["evaluation_id"]
+    )
+    assert (shared_eval / "artifacts" / "metrics.json").is_file()
+    independent = evaluate_saved_model(
+        run,
+        datasets,
+        "2024-03",
+        "2024-03",
+        evaluation_kind="independent_test",
+        inventory_dir=inventory,
+    )
+    # 3월 샘플은 1일 10시부터 2일 08시 직전까지 두 대여소의 10분 구간이다.
+    assert independent["evaluation_months"] == ["2024-03"]
+    assert independent["overall"]["rental_0_30"]["samples"] == 22 * 6 * 2
+
+    with duckdb.connect() as db:
+        swapped = dict(run.files)
+        a, b = TARGETS[:2]
+        swapped[a], swapped[b] = swapped[b], swapped[a]
+        with pytest.raises(ValueError, match="정답"):
+            restore_random_forest(db, replace(run, files=swapped), 1)
+        with pytest.raises(ValueError, match="피처 순서"):
+            restore_random_forest(db, replace(run, columns=run.columns[::-1]), 1)
+        encoding = run.manifest["category_values"] | {"station_no": ["2", "1"]}
+        with pytest.raises(ValueError, match="범주 코드"):
+            restore_random_forest(
+                db,
+                replace(run, manifest=run.manifest | {"category_values": encoding}),
+                1,
+            )
+        with pytest.raises(ValueError, match="scikit-learn"):
+            restore_random_forest(
+                db,
+                replace(run, manifest=run.manifest | {"random_forest_version": "0"}),
+                1,
+            )
+        run.files[a].write_bytes(b"truncated")
+        with pytest.raises(ValueError, match="Random Forest"):
+            restore_random_forest(db, run, 1)
+
+
 def test_cli_settings_match_boosters_manifest_and_mlflow(tmp_path, monkeypatch):
     datasets, _ = make_training_fixture(tmp_path)
     models = tmp_path / "models"
@@ -196,12 +378,15 @@ def test_cli_settings_match_boosters_manifest_and_mlflow(tmp_path, monkeypatch):
             str(models),
             "--settings",
             str(settings_file),
+            "--run-description",
+            "설정 파일 비교",
         ],
     )
     train_cli()
     (folder,) = models.glob("run-*")
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     expected = resolve_lightgbm_settings(config)
+    assert manifest["run_description"] == "설정 파일 비교"
     assert manifest["training_settings"] == expected
     assert manifest["rounds"] == 3
     assert manifest["lightgbm_version"] == lgb.__version__
@@ -791,6 +976,7 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         evaluations = evaluation_reports(runs[0], root / "empty", drive)
         label, saved = evaluations[f"evaluated:{runs[0].identity}:{eval_id}"]
         assert "팀원 B (ai-02)" in label
+        assert label.endswith(f" · {eval_id[-8:]}")
         assert saved["overall"] == report["overall"]
         assert saved["target_basis"] == RECORDED_TARGET_BASIS
         assert saved["inventory_comparison"] == comparison
@@ -937,6 +1123,84 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
     assert set(evaluation_reports(runs[0], models, drive, catalog=catalog)) == {
         f"evaluated:{runs[0].identity}:{evaluation.name}"
     }
+
+
+@pytest.mark.parametrize(
+    "title",
+    ["가" * 81, "제목\n", "첫\r줄", "제\x00목", "제\t목", "첫\u2028줄", "첫\u2029줄"],
+)
+def test_invalid_run_title_is_rejected_before_training(tmp_path, title):
+    with pytest.raises(ValueError, match="실행 제목"):
+        train_model_c(
+            tmp_path / "sets",
+            tmp_path / "models",
+            Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+            run_title=title,
+        )
+    assert not (tmp_path / "models").exists()
+
+
+@pytest.mark.parametrize("description", ["가" * 501, "잘못된\x00설명"])
+def test_invalid_run_description_is_rejected_before_training(tmp_path, description):
+    with pytest.raises(ValueError, match="실행 설명"):
+        train_model_c(
+            tmp_path / "sets",
+            tmp_path / "models",
+            Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+            run_description=description,
+        )
+    assert not (tmp_path / "models").exists()
+
+
+def test_legacy_titles_and_repeated_titles_keep_distinct_runs(tmp_path):
+    runs = []
+    for i in range(3):
+        folder = tmp_path / f"run-20240102-10000{min(i, 1)}-{i:08d}"
+        folder.mkdir()
+        manifest = {
+            "run_id": folder.name,
+            "algorithm": "lightgbm",
+            "profile": "features-base",
+            "feature_columns": ["station_no"],
+            "models": {target: f"{target}.txt" for target in TARGETS},
+        }
+        if i == 0:
+            manifest["created_at_kst"] = "2024-01-01T16:30:00+00:00"
+        for filename in manifest["models"].values():
+            (folder / filename).write_text("model")
+        path = folder / "manifest.json"
+        path.write_text(json.dumps(manifest))
+        run = read_model_run(folder, "로컬")
+        assert run.title == "2024-01-02"
+        assert run.description == ""
+        assert json.loads(path.read_text()) == manifest
+        runs.append(run)
+    names = model_labels(runs)
+    assert len(set(names.values())) == 3
+    assert names[runs[0].identity].endswith("01:30:00")
+    titled = [
+        replace(run, manifest={**run.manifest, "run_title": "서울"}) for run in runs
+    ]
+    assert names.keys() == model_labels(titled).keys()
+    assert len(set(model_labels(titled).values())) == 3
+
+    # 세 번째 제목이 같은 초에 만든 두 모델 중 하나의 최종 표시 이름과 겹친다.
+    other, first, second = titled
+    copied = f"서울 · 2024-01-02 10:00:01 · {first.identity[-8:]}"
+    other = replace(other, manifest={**other.manifest, "run_title": copied})
+    labels = model_labels([first, second, other])
+    assert labels[other.identity] == other.label
+    assert len(set(labels.values())) == 3
+    assert labels == model_labels([other, second, first])
+
+
+def test_same_second_evaluation_labels_keep_id_suffix():
+    args = ("LightGBM · 서울", "재검증", "2024-03", "2024-03", Operator("ai-01"))
+    first = evaluation_label(*args, "eval-20240102-100001-1234abcd")
+    second = evaluation_label(*args, "eval-20240102-100001-abcd1234")
+    assert first.endswith("2024-01-02 10:00:01 · 1234abcd")
+    assert second.endswith("2024-01-02 10:00:01 · abcd1234")
+    assert evaluation_label(*args, "eval-legacy").endswith(" · eval-legacy")
 
 
 def test_separates_external_executions_and_keeps_reports_from_copies(
@@ -1340,10 +1604,12 @@ def test_training_failure_history_includes_validation_and_fit_errors(
                 Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
                 tracking_dir=tracking,
                 run_id="run-20240101-000000-00000002",
+                run_title="실패 기록 테스트",
             )
 
         fit, validation = list_training_failures(tracking)
         assert fit.run_id == "run-20240101-000000-00000002"
+        assert fit.title == "실패 기록 테스트"
         assert fit.stage == "fit"
         assert "테스트 학습 오류" in fit.summary
         assert "<사용자 홈>" in fit.summary and "features.parquet" in fit.summary

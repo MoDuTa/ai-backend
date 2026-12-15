@@ -22,11 +22,18 @@ from ai_backend.features.dataset_catalog import (
     profile_label,
     shared_training_dir,
 )
+from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.regions import REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
-from ai_backend.training.run_history import HISTORY_ERRORS, Operator, local_tracking_dir
+from ai_backend.training.run_history import (
+    HISTORY_ERRORS,
+    RUN_DESCRIPTION_LIMIT,
+    RUN_TITLE_LIMIT,
+    Operator,
+    local_tracking_dir,
+)
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
     MODEL_LABELS,
@@ -35,6 +42,7 @@ from ai_backend.training.train_model_c import (
     train_model_c,
 )
 from ai_backend.training.tuning_origin import trial_origin
+from ai_backend.ui.collection_workspace import collection_workspace
 from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
@@ -173,6 +181,8 @@ def dashboard(
     selection: Selection | None = None
     selected_profile: str | None = None
     display_profile = "미선택"
+    profile_picker: ui.select | None = None
+    label_request = 0
     dataset_sources: dict[str, dict[str, dict[str, tuple[Path, Path]]]] = {}
     month_draft = MonthDraft()
     settings = TrainingSettingsState()
@@ -180,17 +190,39 @@ def dashboard(
     operator = Operator.configured()
     tracking_dir = local_tracking_dir()
 
-    def set_source(root: Path | None, region: str) -> None:
-        nonlocal source_root
+    def read_training_labels(root: Path | None) -> dict[str, str]:
+        labels = custom_labels(root)
+        try:
+            return read_catalog(root, SEOUL).labels() | labels
+        except (OSError, ValueError):
+            return labels
+
+    def apply_training_labels(labels: dict[str, str]) -> None:
+        nonlocal display_profile
+        if profile_picker is None or selected_profile is None:
+            return
+        # 이름만 바뀌면 기존 학습 월과 검증 기간을 선택한 상태로 유지한다.
+        names = {key: profile_label(key, labels) for key in profile_picker.options}
+        if names != profile_picker.options:
+            profile_picker.set_options(names, value=selected_profile)
+            display_profile = names[selected_profile]
+
+    def set_source(
+        root: Path | None, region: str, labels: dict[str, str] | None
+    ) -> None:
+        nonlocal source_root, label_request
+        label_request += 1
         changed = root != source_root
         source_root = root
         if changed:
             reset_simulation()
             tuning_view.drive_changed()
-            training_datasets.refresh()
+            training_datasets.refresh(None, None)
+        elif region == SEOUL and labels is not None:
+            apply_training_labels(labels)
         if not busy:
             update_summary()
-        if region != SEOUL and tabs.value != "catalog":
+        if region != SEOUL and tabs.value not in ("catalog", "collection"):
             tabs.set_value("catalog")
         for tab in (training_tab, validation_tab, workflow_tab, simulation_tab):
             if region == SEOUL:
@@ -229,6 +261,7 @@ def dashboard(
         training_tab = ui.tab("training", label="학습", icon="model_training")
         validation_tab = ui.tab("validation", label="성능 검증", icon="analytics")
         workflow_tab = ui.tab("workflow", label="워크플로우", icon="account_tree")
+        collection_tab = ui.tab("collection", label="자동 수집 현황", icon="sensors")
         simulation_tab = ui.tab("simulation", label="시뮬레이션", icon="map")
 
     @ui.refreshable
@@ -238,6 +271,8 @@ def dashboard(
         restored_months: MonthDraft | None = None,
     ) -> None:
         nonlocal selected_dataset_root, selected_profile, display_profile, month_draft
+        nonlocal profile_picker, label_request
+        label_request += 1
         local = output_dir.resolve()
         shared = shared_training_dir(source_root).resolve() if source_root else None
         locations = {}
@@ -265,10 +300,10 @@ def dashboard(
         elif (root, profile) != (selected_dataset_root, selected_profile):
             month_draft = MonthDraft()
         selected_dataset_root, selected_profile = root, profile
-        labels = custom_labels(source_root) if profiles else {}
+        labels = read_training_labels(source_root) if profiles else {}
         profile_names = {key: profile_label(key, labels) for key in profiles}
         display_profile = profile_names.get(profile, "미선택")
-        dataset_panel(
+        profile_picker = dataset_panel(
             profiles.get(profile, {}),
             draft=month_draft,
             profiles=profile_names,
@@ -421,6 +456,8 @@ def dashboard(
             )
         )
         run_button.set_text("튜닝 시작" if tuning else "학습 시작")
+        run_title.set_visibility(not tuning)
+        run_description.set_visibility(not tuning)
         tuning_view.show(tuning)
         manual_results.set_visibility(not tuning)
         try:
@@ -473,6 +510,8 @@ def dashboard(
             return
         busy = True
         run_button.disable()
+        run_title.disable()
+        run_description.disable()
         action = tuning_view.resume_button if resume else run_button
         action.props("loading")
         controls.props("inert")
@@ -505,6 +544,8 @@ def dashboard(
             ui.notify(str(exc), type="warning")
         finally:
             busy = False
+            run_title.enable()
+            run_description.enable()
             controls.props(remove="inert")
             action.props(remove="loading")
             update_summary()
@@ -512,6 +553,8 @@ def dashboard(
                 await refresh_training_failures()
 
     async def execute_manual(selection: Selection, effective: dict) -> None:
+        title = run_title.value
+        description = run_description.value
         event = Progress("data", "학습 실행 준비 중")
         show_progress(event)
         queue: SimpleQueue[Progress] = SimpleQueue()
@@ -554,12 +597,17 @@ def dashboard(
             operator=operator,
             tracking_dir=tracking_dir,
             share_drive=drive_at_start,
+            run_title=title,
+            run_description=description,
         )
         worker = asyncio.create_task(
             run.io_bound(
                 train,
                 tuning_origin=origin,
                 tuning_validation_months=study_months,
+                tuning_local_only=bool(
+                    recommendation and recommendation[0].get("local_only")
+                ),
                 source_study=recommendation[0] if origin is not None else None,
             )
         )
@@ -594,8 +642,9 @@ def dashboard(
         ) as exc:
             show_progress(Progress("error", str(exc), event.fitted, event.fraction))
 
+    open_collection = ui.context.client.request.query_params.get("tab") == "collection"
     with (
-        ui.tab_panels(tabs, value=catalog_tab)
+        ui.tab_panels(tabs, value=collection_tab if open_collection else catalog_tab)
         .props("keep-alive")
         .classes("w-full dashboard-panels")
     ):
@@ -618,6 +667,25 @@ def dashboard(
                         ui.label(label).classes("subtle")
                         return ui.label(value).classes("font-medium")
 
+                run_title = (
+                    ui.input(
+                        "실행 제목 (선택)", placeholder="비워두면 실행 날짜로 저장"
+                    )
+                    .props(f"outlined dense clearable maxlength={RUN_TITLE_LIMIT}")
+                    .classes("w-full")
+                    .mark("run-title")
+                )
+                run_description = (
+                    ui.textarea(
+                        "실행 설명 (선택)",
+                        placeholder="실험 목적이나 지난 학습에서 바꾼 점을 적어보세요.",
+                    )
+                    .props(
+                        f"outlined dense rows=3 counter maxlength={RUN_DESCRIPTION_LIMIT}"
+                    )
+                    .classes("w-full")
+                    .mark("run-description")
+                )
                 algorithm_display = summary_row("알고리즘 · 모드")
                 metric_display = summary_row("검증 지표")
                 region_display = summary_row("지역")
@@ -730,23 +798,39 @@ def dashboard(
                 operator,
                 training_datasets.refresh,
             )
+        with ui.tab_panel(collection_tab):
+            refresh_collection = collection_workspace()
         with ui.tab_panel(simulation_tab):
             enter_simulation, pause_simulation, reset_simulation = simulation_workspace(
                 lambda: source_root
             )
 
     async def tab_changed(event) -> None:
+        nonlocal label_request
         if event.value == "simulation":
             enter_simulation()
         else:
             pause_simulation()
         if event.value == "training":
+            if profile_picker is not None and source_root is not None:
+                label_request += 1
+                request = label_request
+                labels = await run.io_bound(read_training_labels, source_root)
+                if request == label_request and tabs.value == "training":
+                    apply_training_labels(labels)
+                    if not busy:
+                        update_summary()
             await refresh_training_failures()
         elif event.value == "validation":
             await refresh_validation()
+        elif event.value == "collection":
+            await refresh_collection()
         elif event.value == "workflow":
             await refresh_workflow_features()
 
+    if open_collection:
+        tabs.set_value("collection")
+        ui.timer(0, refresh_collection, once=True)
     tabs.on_value_change(tab_changed)
 
 

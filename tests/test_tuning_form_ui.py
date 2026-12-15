@@ -46,6 +46,16 @@ def test_search_bounds_objectives_and_trial_budget_update_live():
             await user.should_not_see(marker="tuning-delta-low")
             assert "Huber" not in state.tuning_space().objectives
             assert "delta" not in state.tuning_space().ranges
+            user.find(marker="algorithm-random_forest").click()
+            await user.should_see("트리 개수 (rounds)")
+            await user.should_not_see(marker="tuning-learning_rate-low")
+            user.find(marker="tuning-objective-absolute_error").click()
+            assert state.tuning_space().objectives == ("squared_error",)
+            with user:
+                user.find(marker="tuning-max_samples-high").elements.pop().set_value(
+                    "0.3"
+                )
+            assert state.tuning_space().ranges["max_samples"].high == 0.3
             user.find(marker="algorithm-lightgbm").click()
             assert state.tuning_space().ranges["rounds"].low == 3
             assert user.find(marker="tuning-rounds-high").elements.pop().value == "4"

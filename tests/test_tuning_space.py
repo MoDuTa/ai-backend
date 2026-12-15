@@ -17,11 +17,12 @@ def test_common_space_samples_each_loss_and_replays_on_locked_engine_settings(
     algorithm,
 ):
     schema = training_schema(algorithm)
+    ratio = "max_samples" if algorithm == "random_forest" else "learning_rate"
     space = build_tuning_space(
         algorithm,
         ranges={
             "n_estimators": [1, 2],
-            "learning_rate": {"low": 0.01, "high": 0.2, "log": True},
+            ratio: {"low": 0.01, "high": 0.2, "log": True},
         },
         fixed_settings={schema.thread_key: 1},
     )
@@ -38,14 +39,24 @@ def test_common_space_samples_each_loss_and_replays_on_locked_engine_settings(
         assert sampled == resolve_training_settings(algorithm, sampled)
         assert sampled["rounds"] in (1, 2) and sampled[schema.thread_key] == 1
         trial.set_user_attr("settings", sampled)
-        return sampled["learning_rate"]
+        return sampled[ratio]
 
     study.optimize(objective, n_trials=len(schema.objectives))
     assert [t.params["objective"] for t in study.trials] == list(schema.objectives)
     for trial in study.trials:
         assert space.sample(FixedTrial(trial.params)) == trial.user_attrs["settings"]
     default = build_tuning_space(algorithm)
-    assert default.ranges["learning_rate"].log
+    if algorithm == "random_forest":
+        assert set(default.ranges) == {
+            "rounds",
+            "max_depth",
+            "min_samples_leaf",
+            "max_features",
+            "max_samples",
+        }
+        assert not default.ranges["max_samples"].log
+    else:
+        assert default.ranges["learning_rate"].log
     assert set(default.objectives) == set(schema.objectives)
 
 

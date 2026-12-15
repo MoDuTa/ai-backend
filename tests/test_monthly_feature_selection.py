@@ -1221,11 +1221,7 @@ def test_regional_catalog_keeps_sources_and_recipe_names_separate(
             ),
         )
     build_monthly_dataset(drive, output, "2024-05", (recipes["seoul"],))
-    assert region_options(drive) == {
-        "seoul": "서울",
-        "daejeon": "대전",
-        "sejong": "세종",
-    }
+    assert region_options(drive) == {"seoul": "서울", "daejeon": "대전"}
     assert set(load_custom_features(drive)) == {recipes["seoul"]}
     assert set(load_custom_features(drive, region="daejeon")) == {recipes["daejeon"]}
     assert recipes["daejeon"] not in find_month_inputs(drive, "2024-05").files
@@ -1243,6 +1239,16 @@ def test_regional_catalog_keeps_sources_and_recipe_names_separate(
     }
     assert next(entry for entry in entries if raw in entry.files).registered
     assert preview_row(raw)[1] == {"station": "A", "trips": 3}
+
+
+def test_region_options_ignore_other_drive_folders(tmp_path: Path) -> None:
+    assert region_options(None) == {"seoul": "서울"}
+    regions = tmp_path / "regions"
+    (regions / "changwon").mkdir(parents=True)
+    (regions / "new_city").mkdir()
+    assert region_options(tmp_path) == {"seoul": "서울"}
+    (regions / "daejeon").mkdir()
+    assert region_options(tmp_path) == {"seoul": "서울", "daejeon": "대전"}
 
 
 def test_month_quality_rejects_duplicate_feature_keys(work_dir: Path) -> None:

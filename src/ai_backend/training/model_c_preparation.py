@@ -6,16 +6,18 @@ from dataclasses import dataclass
 from datetime import date
 from functools import cached_property
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import local_data
 from ai_backend.features.data_versions import file_versions
-from ai_backend.scratch import scratch_root
+from ai_backend.features.sharing_policy import input_local_only, restricted
+from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.model_c_data import (
     BATCH_ROWS,
     CATEGORICAL_NUMBERS,
@@ -30,6 +32,7 @@ from ai_backend.training.model_c_data import (
     validate_target_basis,
     validation_months,
 )
+from ai_backend.training.model_c_metrics import feature_batch
 from ai_backend.training.run_history import dataset_reference, dataset_version
 
 
@@ -48,6 +51,7 @@ class PreparedModelCData:
     inputs: list[DatasetInput]
     encoding: dict[str, list[str]]
     categorical: list[str]
+    local_only: bool
 
     @cached_property
     def xgboost_categories(self) -> dict[str, list]:
@@ -82,6 +86,43 @@ class PreparedModelCData:
             params=[self.train_files],
         )
         return rows.to_arrow_reader(BATCH_ROWS)
+
+    @contextmanager
+    def training_matrix(
+        self, target: str, *, label_dtype: type = np.float32
+    ) -> Iterator[tuple[np.memmap, np.memmap]]:
+        """Stage one target on disk, using the same category codes as validation."""
+        if target not in TARGETS:
+            raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
+        count = self.training_rows[target]
+        if count == 0:
+            raise ValueError(f"{target} 학습에 사용할 정답이 없습니다.")
+        width = len(self.columns)
+        folder = scratch_root()
+        row_bytes = (
+            width * np.dtype(np.float32).itemsize + np.dtype(label_dtype).itemsize
+        )
+        check_space(folder, count * row_bytes)
+        # 임시 파일은 타깃마다 닫는다. 여러 달의 배열을 RAM에 한꺼번에 쌓지 않는다.
+        with TemporaryFile(dir=folder) as x_file, TemporaryFile(dir=folder) as y_file:
+            matrix = np.memmap(
+                x_file, mode="w+", dtype=np.float32, shape=(count, width)
+            )
+            labels = np.memmap(y_file, mode="w+", dtype=label_dtype, shape=(count,))
+            offset = 0
+            with self.training_batches(target) as batches:
+                for batch in batches:
+                    end = offset + batch.num_rows
+                    if end > count:
+                        raise ValueError(f"{target} 학습 행 수가 준비 기록과 다릅니다.")
+                    matrix[offset:end] = feature_batch(batch, width)
+                    labels[offset:end] = batch.column(width).to_numpy(
+                        zero_copy_only=False
+                    )
+                    offset = end
+            if offset != count:
+                raise ValueError(f"{target} 학습 행 수가 준비 기록과 다릅니다.")
+            yield matrix, labels
 
 
 @contextmanager
@@ -120,12 +161,18 @@ def prepare_model_c_data(
             }
         ) as db:
             staged, counts, inputs = {}, {}, []
+            local_only = restricted(profile)
             for month in months:
                 if progress is not None:
                     progress(month)
                 staged[month] = scratch / f"{month}.parquet"
                 source = local_sources[month]
-                versions = file_versions(source)
+                # 검증 월은 사본을 사용한다. 학습 월은 공유 제한을 담은 manifest도 고정한다.
+                files = (*source, source[1].with_name("manifest.json"))
+                versions = file_versions(files)
+                local_only = local_only or input_local_only(
+                    source[1].parent, original_folder=sources[month][1].parent
+                )
                 version = dataset_version(
                     profile,
                     month,
@@ -147,7 +194,7 @@ def prepare_model_c_data(
                     valid_start if month in training else valid_end,
                     columns,
                 )
-                if file_versions(source) != versions:
+                if file_versions(files) != versions:
                     raise ValueError(
                         f"학습 준비 중 {month} 입력 파일이 변경됐습니다. 다시 실행하세요."
                     )
@@ -162,6 +209,7 @@ def prepare_model_c_data(
                 }
 
             yield PreparedModelCData(
+                local_only=local_only,
                 db=db,
                 columns=columns,
                 staged=staged,

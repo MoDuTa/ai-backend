@@ -2,7 +2,9 @@
 
 import json
 import math
+from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from functools import cached_property
 from hashlib import sha256
 from pathlib import Path
@@ -21,10 +23,10 @@ from ai_backend.training.model_c_metrics import (
     target_average,
 )
 from ai_backend.training.run_history import Operator
+from ai_backend.training.training_settings import ALGORITHM_LABELS as ALGORITHMS
 from ai_backend.training.tuning_comparison import comparison_model
 from ai_backend.training.tuning_origin import tuning_validation_periods
 
-ALGORITHMS = {"lightgbm": "LightGBM", "catboost": "CatBoost", "xgboost": "XGBoost"}
 EVALUATION_LABELS = {
     "training_validation": "학습 시 검증",
     "revalidation": "재검증",
@@ -34,7 +36,26 @@ MODEL_EXTENSIONS = {
     "lightgbm": {".txt"},
     "catboost": {".cbm"},
     "xgboost": {".json", ".ubj"},
+    "random_forest": {".skops"},
 }
+
+
+def _record_time(value: object, identifier: str) -> datetime | None:
+    """기존 기록은 KST 생성 시각을 우선하고, 없으면 실행 ID의 날짜를 읽는다."""
+    if isinstance(value, str):
+        try:
+            stamp = datetime.fromisoformat(value)
+            return (
+                stamp.astimezone(timezone(timedelta(hours=9)))
+                if stamp.tzinfo
+                else stamp
+            )
+        except (ValueError, OverflowError):
+            pass
+    try:
+        return datetime.strptime(identifier.split("-", 1)[1][:15], "%Y%m%d-%H%M%S")
+    except (ValueError, IndexError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -121,8 +142,76 @@ class ModelRun:
         return next(iter(self.files.values())).parent
 
     @property
+    def title(self) -> str:
+        value = self.manifest.get("run_title")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        return self.created.date().isoformat() if self.created else "날짜 미기록"
+
+    @property
+    def description(self) -> str:
+        value = self.manifest.get("run_description")
+        return value.strip() if isinstance(value, str) else ""
+
+    @cached_property
+    def created(self) -> datetime | None:
+        return _record_time(
+            self.manifest.get("created_at_kst"),
+            str(self.manifest.get("run_id") or self.version),
+        )
+
+    @property
     def label(self) -> str:
-        return f"{ALGORITHMS[self.algorithm]} · {self.folder.name}"
+        return f"{ALGORITHMS[self.algorithm]} · {self.title}"
+
+
+def model_labels(runs: list[ModelRun]) -> dict[str, str]:
+    """제목이 겹칠 때만 시각을 붙인다. 같은 초에 시작한 실행도 구분한다."""
+    counts = Counter(item.label for item in runs)
+    labels = {}
+    for item in runs:
+        label = item.label
+        if counts[label] > 1 and item.created:
+            stamp = item.created
+            fmt = (
+                "%H:%M:%S"
+                if item.title == stamp.date().isoformat()
+                else "%Y-%m-%d %H:%M:%S"
+            )
+            label += f" · {stamp.strftime(fmt)}"
+        labels[item.identity] = label
+    collisions = Counter(labels.values())
+    # 사용자가 접미사까지 제목으로 입력했을 수 있어 기존 이름을 먼저 예약한다.
+    used = set(labels.values())
+    for key in sorted(labels):
+        if collisions[labels[key]] == 1:
+            continue
+        base = f"{labels[key]} · {key[-8:]}"
+        candidate = base
+        index = 2
+        while candidate in used:
+            candidate = f"{base} ({index})"
+            index += 1
+        labels[key] = candidate
+        used.add(candidate)
+    return labels
+
+
+def evaluation_label(
+    model_label: str,
+    phase: str,
+    first: str,
+    last: str,
+    operator: Operator,
+    evaluation_id: str,
+) -> str:
+    stamp = _record_time(None, evaluation_id)
+    # 같은 초에 실행한 평가를 구분하고, 시각 형식이 다른 기존 ID는 그대로 표시한다.
+    identifier = evaluation_id
+    if stamp and evaluation_id.count("-") == 3:
+        suffix = evaluation_id.rsplit("-", 1)[1]
+        identifier = f"{stamp:%Y-%m-%d %H:%M:%S} · {suffix}"
+    return f"{model_label} · {phase} {first}~{last} · {operator.label} · {identifier}"
 
 
 def read_json(path: Path) -> dict:
@@ -425,6 +514,7 @@ def evaluation_reports(
     drive: Path | None,
     *,
     catalog: list[ModelRun] | None = None,
+    model_label: str | None = None,
 ) -> dict[str, tuple[str, dict]]:
     roots = [models_dir]
     if drive is not None:
@@ -497,6 +587,13 @@ def evaluation_reports(
                     if kind in tuple(EVALUATION_LABELS)
                     else "재검증"
                 )
-                label = f"{run.label} · {phase} {months[0]}~{months[-1]} · {operator.label} · {folder.name}"
+                label = evaluation_label(
+                    model_label or run.label,
+                    phase,
+                    months[0],
+                    months[-1],
+                    operator,
+                    folder.name,
+                )
                 reports[key] = (label, report)
     return reports

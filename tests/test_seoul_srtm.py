@@ -47,10 +47,10 @@ def test_seoul_srtm(tmp_path, monkeypatch):
         "invalid_coordinate",
         "ok",
     ]
-    originals = _source_entry(tmp_path, SOURCES["seoul_srtm_raw"])
+    originals = _source_entry(tmp_path, "seoul_srtm_raw", SOURCES["seoul_srtm_raw"])
     assert len(originals.files) == 2
     assert preview_row(originals.files[0])[1]["elevation_m"] == 12
-    derived = _source_entry(tmp_path, SOURCES["station_srtm"])
+    derived = _source_entry(tmp_path, "station_srtm", SOURCES["station_srtm"])
     assert len(derived.files) == 1
     assert preview_row(derived.files[0])[1]["elevation_m"] == -3
     with path.open("a", encoding="utf-8") as stream:
