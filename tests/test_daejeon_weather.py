@@ -66,6 +66,22 @@ def test_bad_source_not_published(tmp_path, extra, error):
     assert not args[2].exists()
 
 
+@pytest.mark.parametrize("mapping_changed", [True, False])
+def test_weather_inputs_replaced_before_publish(tmp_path, monkeypatch, mapping_changed):
+    args = example(tmp_path)
+    write = pd.DataFrame.to_parquet
+
+    def replace_after_read(frame, *a, **kw):
+        write(frame, *a, **kw)
+        source = args[1] if mapping_changed else args[0] / "2024/sample.zip"
+        source.write_bytes(b"changed")
+
+    monkeypatch.setattr(pd.DataFrame, "to_parquet", replace_after_read)
+    with pytest.raises(ValueError, match="매핑이 변경"):
+        run(*args)
+    assert not args[2].exists()
+
+
 def test_incomplete_hours(tmp_path):
     args = example(tmp_path)
     with pytest.raises(ValueError, match="누락"):

@@ -119,6 +119,7 @@ def run(
         or start >= end
     ):
         raise ValueError("UTC 시작·종료 정각을 확인하세요.")
+    mapping_hash = checksum(mapping)
     cells = pd.read_csv(mapping, usecols=GRID + SOURCE, dtype="int32")
     if cells.empty or cells.duplicated(GRID).any():
         raise ValueError("격자 매핑이 비었거나 중복되었습니다.")
@@ -137,6 +138,7 @@ def run(
     inputs = []
     for i, path in enumerate(archives, 1):
         print(f"[{i}/{len(archives)}] {path.name}", flush=True)
+        digest = checksum(path)
         with ZipFile(path, metadata_encoding="cp949") as z:
             members = [
                 ingest(z.read(info), info.filename, start, arrays)
@@ -146,7 +148,7 @@ def run(
         inputs.append(
             {
                 "path": path.relative_to(folder).as_posix(),
-                "sha256": checksum(path),
+                "sha256": digest,
                 "members": members,
             }
         )
@@ -180,7 +182,7 @@ def run(
         "hours": len(hours),
         "source_grids": len(sources),
         "grids": len(cells),
-        "mapping_sha256": checksum(mapping),
+        "mapping_sha256": mapping_hash,
         "mapping": cells.to_dict("records"),
         "script_sha256": checksum(Path(__file__)),
         "inputs": inputs,
@@ -202,6 +204,10 @@ def run(
         manifest.write_text(
             json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        if checksum(mapping) != mapping_hash or any(
+            checksum(folder / item["path"]) != item["sha256"] for item in inputs
+        ):
+            raise ValueError("처리 중 기상 ZIP 또는 격자 매핑이 변경되었습니다.")
         publish(
             [*sorted(work.glob("*.parquet")), manifest],
             output,

@@ -2,7 +2,9 @@
 
 import argparse
 import json
+import shutil
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import duckdb
 import numpy as np
@@ -10,6 +12,7 @@ import pandas as pd
 
 from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing.daejeon_recent_usage import validate_month
+from ai_backend.scratch import scratch_root
 
 START = pd.Timestamp("2022-08-01")
 END = pd.Timestamp("2025-07-01")
@@ -34,9 +37,13 @@ def read_activity(folder):
             month = date.strftime("%Y-%m")
             meta = info["outputs"][month]
             path = folder / f"{month}.parquet"
-            validate_month(db, path, month, meta)
-            hashes[month] = meta["sha256"]
-            part = pd.read_parquet(path)
+            # 검증과 분석 사이에 Drive 동기화가 일어나도 같은 사본을 읽습니다.
+            with TemporaryDirectory(dir=scratch_root()) as tmp:
+                snapshot = Path(tmp) / path.name
+                shutil.copyfile(path, snapshot)
+                validate_month(db, snapshot, month, meta)
+                hashes[month] = meta["sha256"]
+                part = pd.read_parquet(snapshot)
             part["slot"] = (
                 (part.bucket_start_kst - START) // pd.Timedelta(minutes=10)
             ).astype("int32")
@@ -79,6 +86,7 @@ def band(days, rate):
 
 
 def run(folder, output):
+    manifest_hash = checksum(folder / "manifest.json")
     data, bad, hashes = read_activity(folder)
     print(f"입력 검증 완료 {len(data):,}행, 제외 {bad.sum()}일", flush=True)
     records, hours, groups = [], [], {}
@@ -243,6 +251,10 @@ def run(folder, output):
             distribution.append(
                 [group, a * 10, b * 10, hist[sl].sum(), hist[sl] @ lengths[sl]]
             )
+    if checksum(folder / "manifest.json") != manifest_hash or any(
+        checksum(folder / f"{m}.parquet") != digest for m, digest in hashes.items()
+    ):
+        raise ValueError("분석 중 타슈 월별 실적이 변경되었습니다.")
     output.mkdir(parents=True, exist_ok=False)
     for name, table in {
         "stations": stations,

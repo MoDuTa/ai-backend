@@ -178,7 +178,7 @@ def finish(work, records, skipped, output, overwrite=False, *, archives):
         "bucket": "KST [시작, 시작+10분), 양쪽 모두 없는 구간은 생략. 미관측을 0으로 채우지 않음",
         "excluded_if_either_station": INTERNAL,
         "sources": records,
-        "archive_sha256": {p.name: checksum(p) for p in sorted(archives)},
+        "archive_sha256": {p.name: archives[p] for p in sorted(archives)},
         "count_order": ["rental", "return"],
         "skipped_older_releases": skipped,
         "outputs": {},
@@ -250,11 +250,15 @@ def finish(work, records, skipped, output, overwrite=False, *, archives):
     manifest.write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+    if any(checksum(path) != digest for path, digest in archives.items()):
+        raise ValueError("처리 중 타슈 원본 ZIP이 변경되었습니다.")
     publish([*outputs, manifest], output, overwrite)
     return report
 
 
 def run(folder: Path, output: Path, overwrite: bool = False):
+    # ZIP 멤버를 선택하기 전부터 게시 직전까지 같은 판본인지 확인합니다.
+    versions = {p: checksum(p) for p in folder.glob("*타슈*.zip")}
     sources, skipped = select_sources(folder)
     records = {}
     with TemporaryDirectory(dir=scratch_root(), prefix="tashu-") as tmp:
@@ -275,7 +279,7 @@ def run(folder: Path, output: Path, overwrite: bool = False):
             skipped,
             output,
             overwrite,
-            archives={entry[1] for entry in sources.values()},
+            archives={path: versions[path] for _, path, _ in sources.values()},
         )
 
 

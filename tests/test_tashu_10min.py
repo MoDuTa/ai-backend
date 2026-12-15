@@ -64,6 +64,28 @@ def test_tashu_rollover_and_newer_release(tmp_path):
     ]
 
 
+def test_tashu_changed_archive_is_not_published(tmp_path, monkeypatch):
+    from ai_backend.preprocessing import tashu_10min
+
+    archive(
+        tmp_path,
+        "20251231",
+        "25년12월",
+        ["2025-12-01 0:00,ST0011,2025-12-01 0:02,ST0022"],
+    )
+    stage = tashu_10min.stage_month
+
+    def change_archive(db, path, *args):
+        result = stage(db, path, *args)
+        path.write_bytes(b"replaced")
+        return result
+
+    monkeypatch.setattr(tashu_10min, "stage_month", change_archive)
+    with pytest.raises(ValueError, match="ZIP이 변경"):
+        run(tmp_path, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
 def test_tashu_wrong_month_never_published(tmp_path):
     archive(
         tmp_path,

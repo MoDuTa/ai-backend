@@ -1,6 +1,7 @@
 """서울 따릉이의 건별 원본에서 직전 기간의 대여소 간 이동 관계를 구한다."""
 
 import csv
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -70,19 +71,23 @@ TRIPS_SQL = """
 
 
 def stage_source(path: Path, months: set[str], cache: Path):
-    """원본이 바뀌면 별도 캐시를 쓴다. 중단 후에는 완성된 월부터 이어서 처리한다."""
-    initial = path.stat()
-    digest = checksum(path)
-    folder = cache / "trips-v1" / digest
-    folder.mkdir(parents=True, exist_ok=True)
-    result = {}
-    with duckdb.connect(config={"threads": 1, "memory_limit": "384MB"}) as db:
-        for name, stream in csv_streams([path], months=months, require_months=False):
-            month = source_month(name, months)
-            target = folder / f"{month}.parquet"
-            if not target.exists():
-                with TemporaryDirectory(dir=folder) as temp:
-                    pending = Path(temp) / target.name
+    """고정 사본에서 만든 월별 이동만 원본 재확인 후 공개합니다."""
+    cache.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=cache) as tmp:
+        snapshot = Path(tmp) / path.name
+        shutil.copyfile(path, snapshot)
+        digest = checksum(snapshot)
+        folder = cache / "trips-v2" / digest
+        result = {}
+        staged = {}
+        with duckdb.connect(config={"threads": 1, "memory_limit": "384MB"}) as db:
+            for name, stream in csv_streams(
+                [snapshot], months=months, require_months=False
+            ):
+                month = source_month(name, months)
+                target = folder / f"{month}.parquet"
+                if not target.exists():
+                    pending = Path(tmp) / target.name
                     db.register("raw_trips", trip_reader(stream))
                     try:
                         db.sql(TRIPS_SQL).write_parquet(
@@ -96,24 +101,24 @@ def stage_source(path: Path, months: set[str], cache: Path):
                     ).fetchall()[0][0]
                     if wrong_month:
                         raise ValueError(f"{name}: 대여월 불일치 {wrong_month:,}건")
-                    pending.replace(target)
-            rows = pq.read_metadata(target).num_rows
-            result[month] = (
-                target,
-                {
-                    "source": path.name,
-                    "sha256": digest,
-                    "csv": name.split(" :: ")[-1],
-                    "trips": rows,
-                },
-            )
-            print(f"{month} 대여소 간 이동 {rows:,}건 준비", flush=True)
-    if (initial.st_size, initial.st_mtime_ns) != (
-        path.stat().st_size,
-        path.stat().st_mtime_ns,
-    ):
-        raise ValueError(f"처리 중 원본 변경: {path}")
-    return result
+                    staged[target] = pending
+                rows = pq.read_metadata(staged.get(target, target)).num_rows
+                result[month] = (
+                    target,
+                    {
+                        "source": path.name,
+                        "sha256": digest,
+                        "csv": name.split(" :: ")[-1] if " :: " in name else path.name,
+                        "trips": rows,
+                    },
+                )
+                print(f"{month} 대여소 간 이동 {rows:,}건 준비", flush=True)
+        if checksum(path) != digest:
+            raise ValueError(f"처리 중 원본 변경: {path}")
+        folder.mkdir(parents=True, exist_ok=True)
+        for target, pending in staged.items():
+            pending.replace(target)
+        return result
 
 
 def prepare_trips(paths: list[Path], months: set[str], cache: Path):

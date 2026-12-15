@@ -46,6 +46,40 @@ def inputs():
     return coords, events, grids
 
 
+def test_changed_activity_is_not_published(tmp_path, monkeypatch):
+    from ai_backend.preprocessing import daejeon_stations as stations
+
+    coords, events, grids = inputs()
+    locations, mapping, city, output = (
+        tmp_path / p for p in ("coords", "grid", "city", "out")
+    )
+    coords.assign(station_name="역").to_csv(locations, index=False)
+    grids.to_csv(mapping, index=False)
+    city.touch()
+    month = tmp_path / "2024-12.parquet"
+    month.write_bytes(b"before")
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "range": ["2024-12", "2024-12"],
+                "outputs": {"2024-12": {"sha256": stations.checksum(month)}},
+                "citywide_no_rentals_12h_kst_half_open": [],
+            }
+        ),
+        encoding="utf8",
+    )
+
+    def changed(*args):
+        month.write_bytes(b"after")
+        return events
+
+    monkeypatch.setattr(stations, "activity", changed)
+    monkeypatch.setattr(stations, "official", lambda *_: coords)
+    with pytest.raises(ValueError, match="월별 실적이 변경"):
+        stations.run(locations, mapping, tmp_path, city, tmp_path, output)
+    assert not list(output.rglob("*.parquet"))
+
+
 def test_previous_location_and_missing_evidence():
     frame = monthly(*inputs())
     a, b = frame[frame.station_no == "ST0007"].to_dict("records")

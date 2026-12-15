@@ -55,6 +55,38 @@ def test_rolling_window_skips_current_month():
     assert months["2025-12"][-1] == "2025-11"
 
 
+def test_od_changed_source_cannot_poison_retry(tmp_path, monkeypatch):
+    from ai_backend.preprocessing import station_od
+
+    archive = tmp_path / "trips.zip"
+    cache = tmp_path / "cache"
+    with ZipFile(archive, "w") as z:
+        z.writestr(
+            "서울_2201.csv",
+            (
+                "대여일시,대여 대여소번호,대여소명,반납일시,반납대여소번호\n"
+                "2022-01-01 07:00:00,1,역,2022-01-01 07:10:00,2\n"
+            ).encode("cp949"),
+        )
+    original = archive.read_bytes()
+    streams = station_od.csv_streams
+
+    def replace_before_read(paths, **kwargs):
+        assert paths[0] != archive
+        archive.write_bytes(b"changed")
+        yield from streams(paths, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(station_od, "csv_streams", replace_before_read)
+        with pytest.raises(ValueError, match="원본 변경"):
+            prepare_trips([archive], {"2022-01"}, cache)
+    assert not list(cache.rglob("*.parquet"))
+    archive.write_bytes(original)
+    target, info = prepare_trips([archive], {"2022-01"}, cache)["2022-01"]
+    assert target.parent.parent.name == "trips-v2"
+    assert info["trips"] == 1 and info["sha256"] == station_od.checksum(archive)
+
+
 def test_od_direction_denominator_and_late_return(tmp_path):
     archive = tmp_path / "trips.zip"
     body = """대여일시,대여 대여소번호,대여소명,반납일시,반납대여소번호
