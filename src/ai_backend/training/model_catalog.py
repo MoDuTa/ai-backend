@@ -181,10 +181,20 @@ def model_labels(runs: list[ModelRun]) -> dict[str, str]:
             label += f" · {stamp.strftime(fmt)}"
         labels[item.identity] = label
     collisions = Counter(labels.values())
-    return {
-        key: f"{value} · {key[-8:]}" if collisions[value] > 1 else value
-        for key, value in labels.items()
-    }
+    # 사용자가 접미사까지 제목으로 입력했을 수 있어 기존 이름을 먼저 예약한다.
+    used = set(labels.values())
+    for key in sorted(labels):
+        if collisions[labels[key]] == 1:
+            continue
+        base = f"{labels[key]} · {key[-8:]}"
+        candidate = base
+        index = 2
+        while candidate in used:
+            candidate = f"{base} ({index})"
+            index += 1
+        labels[key] = candidate
+        used.add(candidate)
+    return labels
 
 
 def evaluation_label(
@@ -196,8 +206,12 @@ def evaluation_label(
     evaluation_id: str,
 ) -> str:
     stamp = _record_time(None, evaluation_id)
-    when = f" · {stamp:%Y-%m-%d %H:%M:%S}" if stamp else ""
-    return f"{model_label} · {phase} {first}~{last} · {operator.label}{when}"
+    # 같은 초에 실행한 평가를 구분하고, 시각 형식이 다른 기존 ID는 그대로 표시한다.
+    identifier = evaluation_id
+    if stamp and evaluation_id.count("-") == 3:
+        suffix = evaluation_id.rsplit("-", 1)[1]
+        identifier = f"{stamp:%Y-%m-%d %H:%M:%S} · {suffix}"
+    return f"{model_label} · {phase} {first}~{last} · {operator.label} · {identifier}"
 
 
 def read_json(path: Path) -> dict:

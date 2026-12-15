@@ -44,6 +44,7 @@ from ai_backend.training.lightgbm_settings import resolve_lightgbm_settings
 from ai_backend.training.model_c_data import TARGETS, validation_months
 from ai_backend.training.model_c_preparation import prepare_model_c_data
 from ai_backend.training.model_catalog import (
+    evaluation_label,
     evaluation_reports,
     list_model_runs,
     model_labels,
@@ -975,6 +976,7 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         evaluations = evaluation_reports(runs[0], root / "empty", drive)
         label, saved = evaluations[f"evaluated:{runs[0].identity}:{eval_id}"]
         assert "팀원 B (ai-02)" in label
+        assert label.endswith(f" · {eval_id[-8:]}")
         assert saved["overall"] == report["overall"]
         assert saved["target_basis"] == RECORDED_TARGET_BASIS
         assert saved["inventory_comparison"] == comparison
@@ -1166,6 +1168,24 @@ def test_legacy_titles_and_repeated_titles_keep_distinct_runs(tmp_path):
     ]
     assert names.keys() == model_labels(titled).keys()
     assert len(set(model_labels(titled).values())) == 3
+
+    # 세 번째 제목이 같은 초에 만든 두 모델 중 하나의 최종 표시 이름과 겹친다.
+    other, first, second = titled
+    copied = f"서울 · 2024-01-02 10:00:01 · {first.identity[-8:]}"
+    other = replace(other, manifest={**other.manifest, "run_title": copied})
+    labels = model_labels([first, second, other])
+    assert labels[other.identity] == other.label
+    assert len(set(labels.values())) == 3
+    assert labels == model_labels([other, second, first])
+
+
+def test_same_second_evaluation_labels_keep_id_suffix():
+    args = ("LightGBM · 서울", "재검증", "2024-03", "2024-03", Operator("ai-01"))
+    first = evaluation_label(*args, "eval-20240102-100001-1234abcd")
+    second = evaluation_label(*args, "eval-20240102-100001-abcd1234")
+    assert first.endswith("2024-01-02 10:00:01 · 1234abcd")
+    assert second.endswith("2024-01-02 10:00:01 · abcd1234")
+    assert evaluation_label(*args, "eval-legacy").endswith(" · eval-legacy")
 
 
 def test_separates_external_executions_and_keeps_reports_from_copies(
