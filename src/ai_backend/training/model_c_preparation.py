@@ -15,9 +15,13 @@ from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import local_data
+from ai_backend.features.daejeon_periods import SPLIT_END, check_training_periods, split
 from ai_backend.features.data_versions import file_versions
+from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.regions import DAEJEON, SEOUL, artifact_region, training_region
 from ai_backend.features.sharing_policy import input_local_only, restricted
 from ai_backend.scratch import check_space, scratch_root
+from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
 from ai_backend.training.model_c_data import (
     BATCH_ROWS,
     CATEGORICAL_NUMBERS,
@@ -52,6 +56,7 @@ class PreparedModelCData:
     encoding: dict[str, list[str]]
     categorical: list[str]
     local_only: bool
+    region: str = SEOUL
 
     @cached_property
     def xgboost_categories(self) -> dict[str, list]:
@@ -125,6 +130,27 @@ class PreparedModelCData:
             yield matrix, labels
 
 
+def _check_month_manifest(
+    path: Path, month: str, region: str, basis: str, dataset_id: str
+) -> None:
+    """목록 조회 이후 교체된 파일도 실제 결합할 시점에 다시 확인한다."""
+    info = read_report(path, preserve_io=True)
+    if artifact_region(info) != region or info.get("month", month) != month:
+        raise ValueError(f"{month} 학습셋의 지역 또는 월이 요청과 다릅니다.")
+    if info.get("target_basis") != basis:
+        raise ValueError(f"{month} 학습셋의 정답 기준이 바뀌었습니다.")
+    if region == DAEJEON:
+        if info.get("dataset_id", dataset_id) != dataset_id:
+            raise ValueError(f"{month} 타슈 학습셋의 체크섬이 기록과 다릅니다.")
+        if (
+            basis != RECORDED_TARGET_BASIS
+            or info.get("include_estimated_zeros")
+            or info.get("split", split(month)) != split(month)
+            or info.get("gap_policy", "within_split") != "within_split"
+        ):
+            raise ValueError(f"{month} 대전은 분할별 기록 기반 정답만 지원합니다.")
+
+
 @contextmanager
 def prepare_model_c_data(
     dataset_dir: Path,
@@ -134,6 +160,7 @@ def prepare_model_c_data(
     validation: tuple[str, ...],
     *,
     threads: int,
+    region: str = SEOUL,
     progress: Callable[[str], None] | None = None,
     expected_datasets: dict[str, str] | None = None,
 ) -> Iterator[PreparedModelCData]:
@@ -142,9 +169,14 @@ def prepare_model_c_data(
         training, validation[0], validation[-1], set(sources)
     ):
         raise ValueError("검증 월은 학습 기간 이후의 연속된 월이어야 합니다.")
+    training_region(region)
     months = (*training, *validation)
     valid_start = date.fromisoformat(f"{validation[0]}-01")
     valid_end = month_end(validation[-1])
+    if region == DAEJEON:
+        check_training_periods(training, validation)
+        # 검증을 8월부터 선택해도 6월 정답에 7월 거래를 사용하지 않는다.
+        valid_start = min(valid_start, SPLIT_END["train"])
     with TemporaryDirectory(prefix="moduta-fit-", dir=scratch_root()) as tmp:
         scratch = Path(tmp)
         snapshots = snapshot_validation_sources(sources, validation, scratch)
@@ -181,10 +213,10 @@ def prepare_model_c_data(
                     "training" if month in training else "validation",
                     content_paths=snapshots.get(month),
                 )
-                if expected_datasets is not None and (
-                    expected_datasets.get(month) != dataset_reference(version)["sha256"]
-                ):
+                dataset_id = dataset_reference(version)["sha256"]
+                if expected_datasets is not None and expected_datasets.get(month) != dataset_id:
                     raise ValueError(f"품질 확인 이후 {month} 학습셋이 변경됐습니다.")
+                _check_month_manifest(files[-1], month, region, target_basis, dataset_id)
                 inputs.append(version)
                 counts[month] = stage_month(
                     db,
@@ -193,6 +225,7 @@ def prepare_model_c_data(
                     month,
                     valid_start if month in training else valid_end,
                     columns,
+                    region=region,
                 )
                 if file_versions(files) != versions:
                     raise ValueError(
@@ -209,6 +242,7 @@ def prepare_model_c_data(
                 }
 
             yield PreparedModelCData(
+                region=region,
                 local_only=local_only,
                 db=db,
                 columns=columns,

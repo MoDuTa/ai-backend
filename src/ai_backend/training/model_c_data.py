@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.scratch import check_space
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
@@ -167,24 +168,41 @@ def stage_month(
     month: str,
     cutoff: date,
     columns: tuple[str, ...],
+    *,
+    region: str = SEOUL,
 ) -> dict[str, int]:
     features, targets = source
     target_cols = [f"target_{target}" for target in TARGETS]
-    existing = set(pq.read_schema(targets).names)
+    target_schema = pq.read_schema(targets)
+    existing = set(target_schema.names)
     if not {*KEYS, *target_cols}.issubset(existing):
         raise ValueError(f"모델 C 정답 열을 찾을 수 없습니다. {month}")
     projection = ", ".join(f"f.{identifier(name)}" for name in columns)
-    observations = ", ".join(f"y.{name}" for name in target_cols)
-    has_label = " OR ".join(f"y.{name} IS NOT NULL" for name in target_cols)
-    # 검증 시작 또는 종료 경계 이후의 거래가 정답에 들어오지 않도록 60분을 확보합니다.
+    # 서울은 기존 60분 공통 표본을 유지한다. 타슈는 분할 마지막 23:30에도
+    # 첫 30분 정답이 유효하므로 뒤 구간만 NULL로 가린 뒤 타깃별로 센다.
+    if region == DAEJEON:
+        for schema in (pq.read_schema(features), target_schema):
+            dtype = schema.field("station_no").type
+            if not (pa.types.is_string(dtype) or pa.types.is_large_string(dtype)):
+                raise ValueError(f"타슈 대여소 번호는 ST로 시작하는 문자열이어야 합니다. {month}")
+    horizon = 30 if region == DAEJEON else 60
+    observations = ", ".join(
+        f"CASE WHEN f.prediction_at_kst <= $5::DATE - INTERVAL '60 minutes' "
+        f"THEN y.{name} END AS {name}"
+        if region == DAEJEON and name.endswith("_30_60")
+        else f"y.{name}"
+        for name in target_cols
+    )
+    has_label = " OR ".join(f"{name} IS NOT NULL" for name in target_cols)
     db.sql(
         f"""
-        SELECT {projection}, f.prediction_at_kst, {observations}
-        FROM read_parquet(?) f
-        JOIN read_parquet(?) y USING (station_no, prediction_at_kst)
-        WHERE f.prediction_at_kst >= ?::DATE AND f.prediction_at_kst < ?::DATE
-          AND f.prediction_at_kst <= ?::DATE - INTERVAL '60 minutes'
-          AND ({has_label})
+        SELECT * FROM (
+            SELECT {projection}, f.prediction_at_kst, {observations}
+            FROM read_parquet($1) f
+            JOIN read_parquet($2) y USING (station_no, prediction_at_kst)
+            WHERE f.prediction_at_kst >= $3::DATE AND f.prediction_at_kst < $4::DATE
+              AND f.prediction_at_kst <= $5::DATE - INTERVAL '{horizon} minutes'
+        ) WHERE {has_label}
         """,
         params=[str(features), str(targets), f"{month}-01", month_end(month), cutoff],
     ).write_parquet(str(output), compression="zstd")
@@ -197,10 +215,13 @@ def stage_month(
     counts = db.execute(
         "SELECT "
         + ", ".join(f"count({name})" for name in target_cols)
+        + (", countif(NOT regexp_full_match(station_no, 'ST[0-9]+'))" if region == DAEJEON else "")
         + " FROM read_parquet(?)",
         [str(output)],
-    ).fetchall()
-    return dict(zip(TARGETS, counts[0], strict=True))
+    ).fetchall()[0]
+    if region == DAEJEON and counts[-1]:
+        raise ValueError(f"타슈 대여소 번호 형식을 확인하세요. {month}")
+    return dict(zip(TARGETS, counts[:len(TARGETS)], strict=True))
 
 
 def identifier(name: str) -> str:

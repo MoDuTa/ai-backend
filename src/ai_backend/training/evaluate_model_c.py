@@ -379,7 +379,7 @@ def evaluate_saved_model(
                     content_paths=source,
                 )
             )
-            counts = stage_month(db, source, path, month, cutoff, model.columns)
+            counts = stage_month(db, source, path, month, cutoff, model.columns, region=run.region)
             observed += sum(counts.values())
         if not observed:
             raise ValueError("선택한 기간에 사용할 수 있는 검증 정답이 없습니다.")

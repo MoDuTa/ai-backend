@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import daejeon_monthly, local_data
 from ai_backend.features.custom_features import stage_custom_feature
+from ai_backend.features.daejeon_periods import split
 from ai_backend.features.data_versions import (
     checksum,
     code_version,
@@ -511,6 +512,8 @@ def build_monthly_dataset(
         }
         if daejeon:
             metadata["region"] = region
+            metadata["split"] = split(month)
+            metadata["gap_policy"] = "within_split"
             metadata["dc_case"] = daejeon_monthly.CASE if "dc" in selected else None
             metadata["online_availability_verified"] = False
         quality["dataset_id"] = dataset_id
