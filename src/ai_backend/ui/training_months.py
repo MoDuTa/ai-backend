@@ -58,7 +58,7 @@ def dataset_panel(
     locations: dict[str, str],
     active_location: str | None,
     on_location_change: Callable[[str], None],
-) -> None:
+) -> ui.select | None:
     months = sorted(sources)
     years = sorted({month[:4] for month in months})
     draft.checked.intersection_update(months)
@@ -77,19 +77,25 @@ def dataset_panel(
                 "선택할 학습셋이 없습니다. 데이터 목록·생성 탭에서 월별 학습셋을 생성하거나 공유 Drive를 연결하세요."
             ).classes("subtle")
             on_selection(None)
-            return
+            return None
 
         with ui.element("div").classes("period-form"):
-            for label, options, current, change in (
-                ("학습셋 위치", locations, active_location, on_location_change),
-                ("피처 조합", profiles, active_profile, on_profile_change),
-            ):
+            ui.select(
+                locations,
+                value=active_location,
+                label="학습셋 위치",
+                on_change=lambda e: on_location_change(e.value),
+            ).props("outlined dense options-dense").classes("period-field")
+            profile_picker = (
                 ui.select(
-                    options,
-                    value=current,
-                    label=label,
-                    on_change=lambda e, callback=change: callback(e.value),
-                ).props("outlined dense options-dense").classes("period-field")
+                    profiles,
+                    value=active_profile,
+                    label="피처 조합",
+                    on_change=lambda e: on_profile_change(e.value),
+                )
+                .props("outlined dense options-dense")
+                .classes("period-field")
+            )
 
         ui.label("학습 월").classes("font-semibold")
         year_bar = ui.row().classes("items-center gap-2")
@@ -198,3 +204,4 @@ def dataset_panel(
     render_years()
     render_grid()
     summarize()
+    return profile_picker

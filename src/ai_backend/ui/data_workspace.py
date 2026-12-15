@@ -125,7 +125,7 @@ def dataset_workspace(
     output_dir: Path,
     region_field: ui.select,
     on_generated: Callable[[str], None],
-    on_source_changed: Callable[[Path | None, str], None],
+    on_source_changed: Callable[[Path | None, str, dict[str, str] | None], None],
 ) -> None:
     entries: list[CatalogEntry] = []
     connected_root: Path | None = None
@@ -593,7 +593,7 @@ def dataset_workspace(
             recipe_box.clear()
             clear_detail()
             build_status.set_visibility(False)
-            on_source_changed(connected_root, wanted)
+            on_source_changed(connected_root, wanted, None)
         value = (drive_field.value or "").strip().strip('"')
         refresh.disable()
         region_field.disable()
@@ -660,7 +660,10 @@ def dataset_workspace(
                 refresh.enable()
                 region_field.enable()
                 month_field.enable()
-        on_source_changed(connected_root, selected_region)
+        labels = catalog.labels() | {
+            key: recipe.label for key, recipe in recipes.items()
+        }
+        on_source_changed(connected_root, selected_region, labels)
         generation_controls.set_visibility(selected_region == SEOUL)
         regional_notice.set_visibility(selected_region != SEOUL)
         completed = {

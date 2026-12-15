@@ -51,6 +51,7 @@ def workflow_workspace(
     busy = False
     last_record = None
     labels = {}
+    feature_request = 0
     with ui.element("main").classes("catalog-layout"):
         with ui.element("section").classes("dashboard-card"):
             ui.html("<h2>워크플로우 실행</h2>").classes("catalog-title")
@@ -252,23 +253,37 @@ def workflow_workspace(
         if (job := draw()) is not None:
             await execute(job)
 
+    def read_labels(drive: Path | None) -> tuple[dict[str, str], dict[str, str]]:
+        return read_catalog(drive, "seoul").labels(), custom_labels(drive)
+
     async def refresh_features() -> None:
-        nonlocal labels, last_record
-        try:
-            aliases = (await run.io_bound(read_catalog, get_drive(), "seoul")).labels()
-        except (OSError, ValueError) as exc:
-            feedback.set_text(f"피처 목록 확인 실패 · {exc}")
+        nonlocal labels, last_record, feature_request
+        feature_request += 1
+        request = feature_request
+        # 두 목록을 같은 경로에서 읽고, 조회 중 연결이 바뀌면 새 경로로 다시 읽는다.
+        while request == feature_request:
+            drive = get_drive()
+            try:
+                aliases, current = await run.io_bound(read_labels, drive)
+            except (OSError, ValueError) as exc:
+                if drive != get_drive():
+                    continue
+                if request == feature_request:
+                    feedback.set_text(f"피처 목록 확인 실패 · {exc}")
+                return
+            if drive == get_drive():
+                break
+        if request != feature_request:
             return
         for key, box in choices.items():
             box.set_text(aliases.get(key, FEATURE_LABELS[key]))
-        current = await run.io_bound(custom_labels, get_drive())
-        if current == labels:
+        if (aliases | current) == labels:
             return
-        labels = current
+        labels = aliases | current
         custom.set_options(
-            labels, value=[key for key in custom.value or [] if key in labels]
+            current, value=[key for key in custom.value or [] if key in current]
         )
-        custom.set_visibility(bool(labels))
+        custom.set_visibility(bool(current))
         last_record = None
         draw()
 

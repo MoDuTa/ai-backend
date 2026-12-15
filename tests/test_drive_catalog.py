@@ -150,3 +150,111 @@ def test_dashboard_refresh_shows_updated_labels_and_metadata_only(tmp_path):
             await user.should_not_see("새로 고친 고도 설명")
 
     asyncio.run(check())
+
+
+def test_training_labels_refresh_without_losing_months(tmp_path, monkeypatch):
+    import asyncio
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.ui.dashboard import dashboard
+
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    drive, output = tmp_path / "drive", tmp_path / "output"
+    path = seed(drive, "seoul", CONFIG)
+    data = json.loads(path.read_bytes())
+    for month in ("2024-01", "2024-02"):
+        folder = output / "features-weather" / month
+        folder.mkdir(parents=True)
+        for part in ("features", "targets"):
+            (folder / f"{part}.parquet").touch()
+
+    def rename(label):
+        data["groups"]["weather"]["label"] = label
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def page():
+        dashboard(
+            drive, output, tmp_path / "models", tmp_path / "jobs", tmp_path / "studies"
+        )
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=60)
+            user.find(kind=ui.tab, content="학습").click()
+            [picker] = user.find(kind=ui.select, content="피처 조합").elements
+            user.find(kind=ui.checkbox, content="2024-01").click()
+            with user:
+                for label in ("검증 시작 월", "검증 종료 월"):
+                    [field] = user.find(kind=ui.select, content=label).elements
+                    field.set_value("2024-02")
+            user.find(kind=ui.tab, content="데이터 목록·생성").click()
+            rename("새 기상 정보")
+            user.find(kind=ui.button, content="목록 새로고침").click()
+            await user.should_see("새 기상 정보", retries=60)
+            assert picker.options["features-weather"] == "새 기상 정보"
+
+            rename("다른 PC가 지정한 기상 정보")
+            user.find(kind=ui.tab, content="학습").click()
+            await user.should_see("다른 PC가 지정한 기상 정보", retries=60)
+            assert picker.options == {"features-weather": "다른 PC가 지정한 기상 정보"}
+            assert picker.value == "features-weather"
+            [checked] = user.find(kind=ui.checkbox, content="2024-01").elements
+            assert checked.value
+            for label in ("검증 시작 월", "검증 종료 월"):
+                [field] = user.find(kind=ui.select, content=label).elements
+                assert field.value == "2024-02"
+
+    asyncio.run(check())
+
+
+def test_workflow_switches_drive_during_alias_read(tmp_path, monkeypatch):
+    import asyncio
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.training.run_history import Operator
+    from ai_backend.ui import workflow_workspace as workspace
+
+    first, second = tmp_path / "A", tmp_path / "B"
+    for drive in (first, second):
+        path = seed(drive, "seoul", CONFIG)
+        data = json.loads(path.read_bytes())
+        data["groups"]["weather"]["label"] = f"날씨 {drive.name}"
+        path.write_text(json.dumps(data), encoding="utf-8")
+    current = first
+    refresh = None
+
+    def switch_on_read(root, region):
+        nonlocal current
+        catalog = read_catalog(root, region)
+        current = second
+        return catalog
+
+    monkeypatch.setattr(workspace, "read_catalog", switch_on_read)
+    monkeypatch.setattr(workspace, "custom_labels", lambda root: {"custom": root.name})
+
+    def page():
+        nonlocal refresh
+        refresh = workspace.workflow_workspace(
+            tmp_path / "jobs",
+            tmp_path / "out",
+            tmp_path / "models",
+            lambda: current,
+            Operator(),
+            lambda: None,
+        )
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await refresh()
+            labels = {box.text for box in user.find(kind=ui.checkbox).elements}
+            assert "날씨 B" in labels and "날씨 A" not in labels
+            [custom] = user.find(kind=ui.select, content="등록한 사용자 피처").elements
+            assert custom.options == {"custom": "B"}
+
+    asyncio.run(check())
