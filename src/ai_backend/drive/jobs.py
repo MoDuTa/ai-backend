@@ -14,6 +14,10 @@ from .job_store import JobStore
 
 def execute(store, args):
     worker = args.worker
+    if args.action == "init":
+        store.initialize(worker)
+        print(f"{worker} · 작업 폴더 준비 완료")
+        return
     if args.action in ("submit", "probe"):
         training = None
         if args.action == "submit":
@@ -86,10 +90,10 @@ def execute(store, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
-    for action in ("submit", "show", "list", "update", "probe"):
+    for action in ("init", "submit", "show", "list", "update", "probe"):
         command = actions.add_parser(action)
         command.add_argument("--worker", required=True, help="작업을 실행할 PC ID")
-        if action != "list":
+        if action not in ("list", "init"):
             command.add_argument(
                 "--job", required=action in ("show", "update"), help="Drive 작업 ID"
             )

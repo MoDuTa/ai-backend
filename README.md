@@ -95,11 +95,13 @@ uv run --locked --env-file .env python -m ai_backend.drive check --region daejeo
 공유 Drive에 학습 요청과 상태 기록을 저장합니다. 웹과 CLI에서 등록한 요청은 실행 PC의 Worker가 처리할 때까지 대기합니다. `worker_id`는 실행할 PC, `operator_id`는 요청자를 표시합니다. 두 값은 인증 수단으로 사용할 수 없습니다.
 
 1. 앞 절의 OAuth 설정과 `bike-ai` 편집 권한이 필요합니다. `login --jobs`에서 읽기와 [앱 파일 관리 권한](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)을 함께 허용합니다. 기존 조회 토큰과 별도로 저장합니다. 서버에서만 `MODUTA_DRIVE_JOBS_REFRESH_TOKEN`을 비밀 환경변수로 지정할 수 있습니다.
-2. `check --jobs`는 루트 권한을 검사합니다. 실제 쓰기를 확인하려면 `probe`를 사용합니다. 연결 확인용 요청 한 건과 진행·완료 기록을 남기며 학습 요청과 구별됩니다.
+2. `check --jobs`는 루트 권한을 검사합니다. **웹·CLI에서 요청을 받기 전에 관리자 한 명이** 아래 `jobs init`을 PC ID별로 한 번씩 순서대로 실행합니다. `desktop`은 실제 `MODUTA_WORKER_IDS`에 등록한 ID로 바꿉니다. 기존 폴더는 재사용하며 등록 시에는 공용 폴더를 생성하지 않습니다. `probe`는 연결 확인용 요청과 진행·완료 기록을 남깁니다.
 
 ```powershell
 uv run --locked --env-file .env python -m ai_backend.drive login --jobs
 uv run --locked --env-file .env python -m ai_backend.drive check --jobs
+uv run --locked --env-file .env python -m ai_backend.drive.jobs init --worker desktop
+uv run --locked --env-file .env python -m ai_backend.drive.jobs init --worker drive-check
 uv run --locked --env-file .env python -m ai_backend.drive.jobs probe --worker drive-check --operator tester
 ```
 
@@ -115,7 +117,8 @@ uv run --locked --env-file .env python -m ai_backend.drive.jobs show --worker de
 - `bike-ai/jobs/<worker_id>/<job_id>/request.json`이 있으면 대기(`queued`, 차수 0)로 봅니다. 진행 상태는 `status-000001.json`부터 새 파일로 추가합니다. 시간은 UTC입니다. 진행률은 줄일 수 없으며 자주 쓰는 대신 단계가 바뀔 때 기록하는 것을 권장합니다. 메시지와 제목은 공유되므로 인증 정보나 로컬 경로를 넣지 마세요.
 - `--revision`에는 조회한 현재 차수를 입력합니다. 진행 중(`running`)은 0~99%, 성공(`succeeded`)은 100%와 실제 모델의 `--run-id`가 필요합니다. 실패(`failed`)와 취소(`cancelled`)는 마지막 진행률을 기록합니다. 종료 후에는 변경할 수 없습니다.
 - [미리 발급한 Drive ID](https://developers.google.com/workspace/drive/api/guides/create-file)를 같은 차수에서 재사용해 중복 쓰기를 차단합니다. 시작 기록에 성공한 Worker만 학습을 실행해야 합니다. 충돌이나 통신 오류가 발생하면 먼저 `show`로 재조회하세요. 요청이 게시되지 않은 경우에만 같은 PC와 같은 `--job` ID로 등록을 재시도하세요.
-- 저장 폴더와 기록은 동일한 OAuth 앱으로 조회합니다. Drive에서 수동으로 같은 이름의 폴더를 만들거나 기록 파일을 이동하지 마세요. 조회할 때 기록 차수, 파일 ID 연결, 요청과 최신 상태의 체크섬을 대조합니다.
+- 새 작업은 예약한 ID로 폴더를 만들고 폴더 속성에 첫 요청 파일 ID를 보관합니다. 기존 형식의 요청도 조회·갱신할 수 있습니다. 웹·CLI·Worker를 함께 업데이트하세요.
+- 같은 OAuth 앱이 생성한 동명 폴더가 여러 개면 내용이 있는 한 곳을 우선하며 모두 빈 경우에는 ID순으로 한 곳을 선택합니다. 여러 폴더에 내용이 있으면 기록 보존을 위해 중단합니다. 이 경우 관리자가 기존 기록과 PC 동기화 경로를 확인해야 합니다. 폴더를 임의로 삭제하거나 요청 파일을 옮기지 마세요.
 
 ### PC Worker 실행
 
@@ -147,7 +150,7 @@ uv run --locked --env-file .env python -m ai_backend.drive.worker --poll-seconds
 1. 서버의 Drive 접근용으로 위의 `login --jobs`를 완료하거나 서버 전용 인증 정보를 설정합니다. 웹 로그인도 `MODUTA_GOOGLE_CLIENT_FILE`의 웹 클라이언트를 사용하며, 접속자에게는 `openid email`만 요청합니다.
 2. `.env`에 `ALLOWED_EMAILS=member1@gmail.com,member2@example.org`처럼 Google 계정 이메일을 등록합니다. 빈 목록이나 잘못된 형식은 시작을 차단합니다. 변경 후 서버를 재시작합니다. Google OAuth 앱이 테스트 중이면 해당 계정도 Google의 테스트 사용자 목록에 등록합니다.
 3. Google Cloud의 웹 클라이언트에 **접속 주소 + `/auth/google/callback`** 을 승인된 리디렉션 URI로 추가합니다. 기본 주소는 `http://127.0.0.1:8081/auth/google/callback`입니다. 기존 Drive 인증 주소를 쓰려면 `PORT=8080`으로 설정하고 로컬 대시보드와 Drive 로그인 명령이 8080을 사용하지 않을 때 실행합니다. 포트를 바꾸면 Google에 등록한 주소도 일치해야 합니다.
-4. 실행 대상 PC의 ID를 `MODUTA_WORKER_IDS=desktop,laptop`처럼 등록합니다. 설정된 목록은 접속 상태를 나타내지 않습니다. 비워 두면 학습셋만 조회할 수 있습니다. 허용 계정은 등록된 모든 PC의 요청과 이력을 공유합니다. 로그인한 이메일이 `operator_id`로 Drive 요청 및 학습 기록에 남습니다.
+4. 실행 대상 PC의 ID를 `MODUTA_WORKER_IDS=desktop,laptop`처럼 등록하고 [Drive 작업 요청과 진행 상태](#drive-작업-요청과-진행-상태)의 `init`으로 각 PC 폴더를 준비합니다. 설정된 목록은 접속 상태를 나타내지 않습니다. 비워 두면 학습셋만 조회할 수 있습니다. 허용 계정은 등록된 모든 PC의 요청과 이력을 공유합니다. 로그인한 이메일이 `operator_id`로 Drive 요청 및 학습 기록에 남습니다.
 5. 아래 명령을 프로젝트 루트에서 실행하고 Google 계정으로 로그인합니다. 로그인 세션은 한 웹 프로세스의 메모리에 8시간 유지됩니다. 상단 로그아웃 또는 재시작 시 무효화됩니다. 이미 등록된 학습 요청은 계속 처리됩니다.
 
 Render에서는 로컬 `.env`가 자동 반영되지 않습니다. 서비스의 환경변수에 `ALLOWED_EMAILS`, `MODUTA_WORKER_IDS`, Drive 설정 및 `MODUTA_WEB_ORIGIN=https://서비스명.onrender.com`을 지정하고 Google에도 해당 HTTPS 콜백을 등록합니다. 이때만 서버가 외부 인터페이스에서 수신합니다. TLS는 프록시에서 종료하며, 웹 프로세스는 한 개로 운영합니다. `PORT`는 Render에서 할당합니다.

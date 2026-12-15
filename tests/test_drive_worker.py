@@ -88,6 +88,7 @@ def submit(pc, *, device="desktop", kind="train", sync=True, algorithm="lightgbm
         if kind == "train"
         else None,
     )
+    pc.store.initialize(device)
     pc.store.submit(request)
     if sync:
         folder = pc.drive / "jobs" / request.worker_id / request.job_id

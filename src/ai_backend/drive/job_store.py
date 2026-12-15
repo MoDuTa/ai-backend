@@ -8,7 +8,7 @@ from uuid import uuid4
 from pydantic import TypeAdapter, ValidationError
 
 from .auth import DriveError
-from .client import FILES, FOLDER, Drive
+from .client import FILES, FOLDER, Conflict, Drive
 from .job_schema import TERMINAL, JobId, Request, Status, Worker
 
 UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
@@ -47,52 +47,104 @@ class JobStore(Drive):
         self.check_job_access()
         return "job-" + self._new_id()
 
-    def _folder(self, parent, name, create):
-        matches = [item for item in self._children(parent) if item["name"] == name]
+    def _unique(self, matches, *, job=False):
+        """이전 동시 생성으로 생긴 빈 폴더는 무시하되 분산된 기록을 임의로 합치지 않는다."""
         if not matches:
-            if not create:
-                return None
-            self.check_job_access()
-            result = self._request(
-                "POST",
-                FILES,
-                CREATE,
-                json={
-                    "name": name,
-                    "parents": [parent],
-                    "mimeType": FOLDER,
-                    "appProperties": MARKER,
-                },
-            )
-            # Drive는 같은 이름의 폴더를 허용하므로 동시 생성 여부를 확인한다.
-            found = self._folder(parent, name, False)
-            if not found or found != result.get("id"):
-                raise DriveError(
-                    "작업 폴더 생성을 확인할 수 없습니다. 다시 조회하세요."
-                )
-            return found
-        if (
-            len(matches) != 1
-            or matches[0]["mimeType"] != FOLDER
-            or matches[0].get("appProperties") != MARKER
-        ):
+            return None
+        for item in matches:
+            valid_id(item["id"])
+            props = item.get("appProperties") or {}
+            expected = MARKER
+            if job and "requestId" in props:
+                if item["name"] != "job-" + item["id"]:
+                    raise DriveError("작업 폴더 ID가 요청 ID와 다릅니다.")
+                expected = {**MARKER, "requestId": valid_id(props["requestId"])}
+            if item["mimeType"] != FOLDER or props != expected:
+                raise DriveError("앱에서 생성한 작업 폴더가 아닙니다.")
+        if len(matches) == 1:
+            return matches[0]
+        used = [
+            item
+            for item in matches
+            if next(iter(self._children(item["id"])), None) is not None
+        ]
+        if len(used) > 1:
             raise DriveError(
-                "동명 폴더가 중복되거나 앱에서 생성한 작업 폴더가 아닙니다."
+                "중복된 작업 폴더 여러 곳에 기록이 있습니다. 폴더 ID와 내용을 확인하세요."
             )
-        return valid_id(matches[0]["id"])
+        return used[0] if used else min(matches, key=lambda item: item["id"])
 
-    def _worker(self, worker, create=False):
+    def _folder(self, parent, name, *, initialize=False, job=False):
+        def lookup():
+            return self._unique(
+                [item for item in self._children(parent) if item["name"] == name],
+                job=job,
+            )
+
+        folder = lookup()
+        if folder or not initialize:
+            return folder
+
+        self.check_job_access()
+        meta = {
+            "name": name,
+            "parents": [parent],
+            "mimeType": FOLDER,
+            "appProperties": MARKER,
+        }
+        if job:
+            # 같은 요청의 모든 재시도는 같은 폴더 ID를 쓴다. 폴더를 먼저 만든
+            # 작성자가 고른 request.json ID도 재사용해 게시를 한 번만 허용한다.
+            meta["id"] = valid_id(name.removeprefix("job-"))
+            meta["appProperties"] = {**MARKER, "requestId": self._new_id()}
+        try:
+            result = self._request("POST", FILES, CREATE, json=meta)
+        except Conflict:
+            if not job:
+                raise
+            result = meta
+        found = lookup()
+        if (
+            not found
+            or found["id"] != result.get("id")
+            or (job and found["id"] != meta["id"])
+        ):
+            raise DriveError("작업 폴더 생성을 확인할 수 없습니다. 다시 조회하세요.")
+        return found
+
+    def _worker(self, worker, *, initialize=False):
         WORKER.validate_python(worker)
-        jobs = self._folder(self.root, "jobs", create)
-        return self._folder(jobs, worker, create) if jobs else None
+        jobs = self._folder(self.root, "jobs", initialize=initialize)
+        if not jobs:
+            return None
+        area = self._folder(jobs["id"], worker, initialize=initialize)
+        return area["id"] if area else None
+
+    def initialize(self, worker):
+        """요청을 받기 전에 한 관리자가 PC별로 한 번 실행한다."""
+        self.check_job_access()
+        return self._worker(worker, initialize=True)
 
     def _path(self, worker, job, create=False):
         JOB_ID.validate_python(job)
-        area = self._worker(worker, create)
-        folder = self._folder(area, job, create) if area else None
+        area = self._worker(worker)
+        if not area:
+            raise DriveError(
+                f"PC 작업 폴더가 없습니다. 먼저 jobs init --worker {worker} 명령을 실행하세요."
+            )
+        folder = self._folder(area, job, initialize=create, job=True)
         if not folder:
             raise DriveError("지정한 PC에 해당 작업이 없습니다.")
         return folder
+
+    @staticmethod
+    def _request_id(folder):
+        # 기존 폴더는 job- 뒤에 request.json의 ID를 사용한다.
+        return valid_id(
+            folder["appProperties"].get(
+                "requestId", folder["name"].removeprefix("job-")
+            )
+        )
 
     def _append(self, folder, file_id, record):
         self.check_job_access()
@@ -141,7 +193,7 @@ class JobStore(Drive):
 
     def submit(self, request: Request):
         folder = self._path(request.worker_id, request.job_id, create=True)
-        self._append(folder, request.job_id.removeprefix("job-"), request)
+        self._append(folder["id"], self._request_id(folder), request)
 
     def _read(self, folder, file, schema):
         raw = self._get(file["id"], alt="media")
@@ -152,12 +204,13 @@ class JobStore(Drive):
         except ValidationError:
             raise DriveError("저장된 작업 파일의 형식을 확인하세요.") from None
 
-    def _snapshot(self, worker, job, folder):
+    def _snapshot(self, worker, job, job_folder):
+        folder = job_folder["id"]
         # 목록에 포함된 앱 전용 속성으로 누락·중복을 검사하고 요청과 최신 상태만 내려받는다.
         files = sorted(self._children(folder), key=lambda item: item["name"])
         if not files:
             raise PendingUpload("게시가 끝나지 않은 작업입니다.")
-        expected = job.removeprefix("job-")
+        expected = self._request_id(job_folder)
         for index, item in enumerate(files):
             name = "request.json" if not index else f"status-{index:06d}.json"
             props = item.get("appProperties", {})
@@ -203,18 +256,21 @@ class JobStore(Drive):
         area = self._worker(worker)
         if not area:
             return []
-        folders = list(self._children(area))
-        if len({item["name"] for item in folders}) != len(folders):
-            raise DriveError("중복된 작업 폴더가 있습니다.")
+        folders = {}
+        for item in self._children(area):
+            folders.setdefault(item["name"], []).append(item)
         jobs = []
-        for folder in folders:
-            if folder.get("appProperties") != MARKER or folder["mimeType"] != FOLDER:
+        for name, matches in folders.items():
+            if not any(
+                (f.get("appProperties") or {}).get("modutaJobs") == "1" for f in matches
+            ):
                 continue
-            job = JOB_ID.validate_python(folder["name"])
+            job = JOB_ID.validate_python(name)
             if job in skip:
                 continue
+            folder = self._unique(matches, job=True)
             try:
-                request, status, _ = self._snapshot(worker, job, valid_id(folder["id"]))
+                request, status, _ = self._snapshot(worker, job, folder)
             except PendingUpload:
                 # 등록 도중이거나 전송이 끊긴 빈 폴더는 실행 대상에 포함하지 않는다.
                 continue
@@ -229,5 +285,5 @@ class JobStore(Drive):
         updated = current.advance(revision, state, progress, message, run_id)
         if state == "succeeded" and request.kind == "train" and not run_id:
             raise DriveError("학습 완료 시 결과 모델의 run_id가 필요합니다.")
-        self._append(folder, next_id, updated)
+        self._append(folder["id"], next_id, updated)
         return updated
