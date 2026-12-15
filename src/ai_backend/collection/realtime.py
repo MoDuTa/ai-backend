@@ -39,6 +39,15 @@ def latest_base(product, now):
     return base
 
 
+def expired_observation(key, now):
+    """Drive 원본 키의 실황 발표 시각으로 최근 24시간 조회 기한을 판단한다."""
+    if not key.startswith("weather/observation/"):
+        return False
+    _, _, day, hour, _ = key.split("/")
+    base = datetime.strptime(f"{day}/{hour}", "%Y-%m-%d/%H%M").replace(tzinfo=KST)
+    return now - base >= timedelta(hours=24)
+
+
 def tasks(kind, now, grid_file):
     """키는 Drive 루트 기준 상대 경로다. 과거 시각에 현재 재고를 덮어쓰지 않는다."""
     day = now.strftime("%Y-%m-%d")

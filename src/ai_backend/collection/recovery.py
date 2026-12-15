@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from ai_backend.collection.audit import inventory_slots
 from ai_backend.collection.publish_status import Drive, rclone
-from ai_backend.collection.realtime import collect_plan, tasks
+from ai_backend.collection.realtime import collect_plan, expired_observation, tasks
 from ai_backend.collection.sources import KST
 from ai_backend.collection.time_limit import remaining_seconds, time_limit
 
@@ -202,6 +202,12 @@ def recover(root, expected, now, *, budget_seconds=2400):
         result["attempt_errors"] = failed
         result["deferred"] = sorted(key for key, _ in pending if key not in attempted)
         return result
+    # 코드 10 자체는 파라미터 오류일 수도 있어, 기한이 지난 실황에만 적용한다.
+    expired = {
+        key
+        for key in missing - verified
+        if failed.get(key) == "기상청 응답 오류 10" and expired_observation(key, now)
+    }
     groups = {}
     for prefix, label in LABELS.items():
         keys = {key for key in missing if key.startswith(prefix + "/")}
@@ -211,8 +217,8 @@ def recover(root, expected, now, *, budget_seconds=2400):
         groups[label] = {
             "missing": len(keys),
             "verified": len(keys & verified),
-            "unavailable": sum(expected[k] is None for k in left),
-            "failed": len(left & attempted),
+            "unavailable": sum(expected[k] is None or k in expired for k in left),
+            "failed": len((left & attempted) - expired),
             "deferred": sum(
                 expected[k] is not None and k not in attempted for k in left
             ),
@@ -221,7 +227,9 @@ def recover(root, expected, now, *, budget_seconds=2400):
         "groups": groups,
         "remaining": {
             key: (
-                "과거 조회 불가"
+                "실황 조회 기한 경과 (기상청 응답 오류 10)"
+                if key in expired
+                else "과거 조회 불가"
                 if expected[key] is None
                 else "시간 제한으로 미시도"
                 if key not in attempted

@@ -17,7 +17,7 @@ RUN_ID = re.compile(r"[0-9]+-[0-9]+")
 OUTCOMES = ("success", "failure", "cancelled", "skipped")
 
 
-def public_run(record, kind, day):
+def public_run(record, kind, day, *, published=False):
     """화이트리스트만 복사한다. 실패 사유, URL, 파일 경로는 원본에만 보관한다."""
     started = timestamp(record["started_at"])
     run = record["run"]
@@ -46,6 +46,20 @@ def public_run(record, kind, day):
                 n = len(n)
             if type(n) is int and n >= 0:
                 summary[key] = n
+        if kind in ("weather", "forecast") and counts.get("started_at"):
+            # 작업 시작과 실제 수집 시작 사이에 발표 시각이 바뀔 수 있다.
+            summary["started_at"] = timestamp(counts["started_at"]).isoformat()
+            if type(counts.get("planned")) is int and counts["planned"] > 0:
+                summary["planned"] = counts["planned"]
+            check = record.get("weather_check")
+            if published and isinstance(check, dict):
+                keys = ("expected", "present", "unavailable")
+                if (
+                    all(type(check.get(k)) is int and check[k] >= 0 for k in keys)
+                    and check["expected"] == summary.get("planned")
+                    and check["present"] + check["unavailable"] <= check["expected"]
+                ):
+                    result["weather_check"] = {k: check[k] for k in keys}
         result["collection_summary"] = summary
     return result
 
@@ -67,7 +81,7 @@ def decode_day(payload, day):
         present = due.intersection(found)
         missing = tuple(sorted(due - present))
         inventory[region] = InventoryDay(len(due), missing, max(present, default=None))
-    runs = [public_run(r, r["kind"], day) for r in payload["runs"]]
+    runs = [public_run(r, r["kind"], day, published=True) for r in payload["runs"]]
     source = "Drive 파일 대조"
     return CollectionDay(inventory, source, runs, payload["unreadable"]), as_of
 

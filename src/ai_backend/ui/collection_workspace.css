@@ -41,8 +41,9 @@
 .collection-shell .q-table th{font-weight:650}
 .collection-shell .q-table td,.collection-shell .q-table th{padding:7px 10px}
 .collection-shell .cs-state{display:inline-block;border-radius:5px;background:#edf1f3;color:#475c66;padding:2px 7px;font-weight:650}
-.collection-shell .cs-state[data-state="성공"]{background:#e3f3ed;color:#16684e}
-.collection-shell .cs-state[data-state="실패"]{background:#fbe9e6;color:#9c3727}
+.collection-shell .cs-state[data-state="부분 성공"],.collection-shell .cs-state[data-state="부분 복구"],.collection-shell .cs-state[data-state="복구 대기"]{background:#fff2d9;color:#875009}
+.collection-shell .cs-state[data-state="복구 완료"],.collection-shell .cs-state[data-state="성공"]{background:#e3f3ed;color:#16684e}
+.collection-shell .cs-state[data-state="복구 불가"],.collection-shell .cs-state[data-state="실패"]{background:#fbe9e6;color:#9c3727}
 @media(max-width:980px){.collection-shell .cs-grid{grid-template-columns:1fr}.collection-shell .cs-jobs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:18px}}
 @media(max-width:620px){.collection-shell{padding:12px 10px 24px}.collection-shell .cs-hours{grid-template-columns:repeat(6,minmax(0,1fr))}.collection-shell .cs-cities{gap:6px}.collection-shell .cs-city.q-btn{padding:8px}.collection-shell .cs-city[aria-pressed=true]{padding:7px}.collection-shell .cs-value{font-size:26px}.collection-shell .cs-jobs{grid-template-columns:1fr}.collection-shell .cs-tools{gap:4px}.collection-shell .cs-tools .q-field{width:142px}.collection-shell .cs-denom{font-size:12px}}
 

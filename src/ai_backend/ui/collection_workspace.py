@@ -45,6 +45,43 @@ def _trigger(record):
     return "미확인"
 
 
+def _recovery_state(missing, verified, unavailable):
+    if not missing:
+        return "누락 없음"
+    if verified == missing:
+        return "복구 완료"
+    if unavailable == missing - verified:
+        return "복구 불가"
+    if verified:
+        return "부분 복구"
+    return "복구 대기"
+
+
+def _weather_state(record, summary, failed):
+    if record["kind"] not in ("weather", "forecast"):
+        return "—", ""
+    check = record.get("weather_check")
+    if not check:
+        if not failed and record.get("collection") == record.get("upload") == "success":
+            return "—", ""
+        return "미확인", ""
+    total, present = check["expected"], check["present"]
+    unavailable = check["unavailable"]
+    waiting = total - present - unavailable
+    details = [f"{present}/{total}건 확보"]
+    if waiting:
+        details.append(f"대기 {waiting}건")
+    if unavailable:
+        details.append(f"불가 {unavailable}건")
+    # 업로드 실패 시 최초 저장 건수는 알 수 없다. 신규 작성 수를 확보 수로 쓰지 않는다.
+    initial = summary.get("skipped", 0)
+    if record.get("upload") == "success":
+        initial += summary.get("written", 0)
+    missing = total - min(initial, present)
+    state = _recovery_state(missing, max(0, present - initial), unavailable)
+    return state, " · ".join(details)
+
+
 def _row(record):
     run_id = str(record.get("run", ""))
     summary = record.get("collection_summary")
@@ -53,6 +90,14 @@ def _row(record):
     delay = record.get("start_delay_seconds")
     count = " / ".join(str(summary.get(k, "—")) for k in ("written", "skipped"))
     failed = summary.get("failed")
+    if isinstance(failed, list):
+        failed = len(failed)
+    collection = STATES.get(record.get("collection"), "미확인")
+    if type(failed) is int and failed > 0:
+        collection = (
+            "부분 성공" if summary.get("written") or summary.get("skipped") else "실패"
+        )
+    current, coverage = _weather_state(record, summary, failed)
     scheduled = _time(record.get("scheduled_at"))
     if record.get("scheduled_at_source") == "estimated_from_run_created_at":
         scheduled += " (추정)"
@@ -65,7 +110,9 @@ def _row(record):
         "end": _time(record.get("finished_at")),
         "delay": f"{delay:.0f}초" if isinstance(delay, (float, int)) else "—",
         "audit": STATES.get(record.get("inventory_audit"), "—"),
-        "collection": STATES.get(record.get("collection"), "미확인"),
+        "collection": collection,
+        "current": current,
+        "coverage": coverage,
         "upload": STATES.get(record.get("upload"), "미확인"),
         "counts": count + " / " + (str(failed) if type(failed) is int else "—"),
         "url": f"{ACTIONS}/runs/{run_id.split('-')[0]}/attempts/{run_id.split('-')[1]}"
@@ -120,7 +167,9 @@ def _history(rows):
         with ui.element("div").classes("cs-heading"):
             ui.html("<h3>실행 이력</h3>")
             if rows:
-                details = ui.switch("상세 시각").props("dense")
+                with ui.element("div").classes("cs-tools"):
+                    weather = ui.switch("기상만 보기").props("dense")
+                    details = ui.switch("상세 시각").props("dense")
         if not rows:
             ui.label("조회일에 게시된 실행 보고서가 없습니다.").classes("cs-note")
             return
@@ -132,9 +181,10 @@ def _history(rows):
             "end": "종료",
             "delay": "시작 지연",
             "audit": "일일 점검",
-            "collection": "수집",
+            "collection": "최초 수집",
             "upload": "업로드",
             "counts": "신규 / 기존 / 실패",
+            "current": "기상 복구 현황",
             "run": "실행 기록",
         }
         columns = [
@@ -147,8 +197,14 @@ def _history(rows):
             if c["name"] not in {"scheduled", "end", "delay", "audit"}
         ]
         table = ui.table(
-            columns=compact, rows=rows, row_key="run", pagination=10
+            columns=compact, rows=list(rows), row_key="run", pagination=10
         ).classes("w-full")
+        table.mark("collection-history")
+        table.add_slot(
+            "body-cell-current",
+            '<q-td :props="props"><span class="cs-state" :data-state="props.value">{{props.value}}</span>'
+            '<div v-if="props.row.coverage" class="cs-note">{{props.row.coverage}}</div></q-td>',
+        )
         for key in ("collection", "upload"):
             table.add_slot(
                 f"body-cell-{key}",
@@ -163,7 +219,17 @@ def _history(rows):
             table.columns = columns if e.value else compact
             table.update()
 
+        def filter_weather(e):
+            kinds = (KINDS["weather"], KINDS["forecast"])
+            table.pagination = {"page": 1, "rowsPerPage": 10}
+            table.update_rows([r for r in rows if not e.value or r["kind"] in kinds])
+
+        weather.on_value_change(filter_weather)
         details.on_value_change(change_columns)
+        ui.label(
+            "최초 수집 결과는 그대로 유지됩니다. 기상 복구 현황은 게시 시점에 Drive에서 확인한 파일 기준입니다. "
+            "복구 불가는 실황 API의 24시간 조회 기한이 지난 누락분입니다."
+        ).classes("cs-note")
 
 
 def _recovery(day, refresh):
@@ -173,6 +239,7 @@ def _recovery(day, refresh):
     def show_report(report):
         titles = {
             "kind": "수집 항목",
+            "state": "복구 상태",
             "missing": "최초 누락",
             "verified": "복구 확인",
             "unavailable": "과거 조회 불가",
@@ -191,7 +258,13 @@ def _recovery(day, refresh):
                     for k, label in titles.items()
                 ],
                 rows=[
-                    {"kind": name, **counts}
+                    {
+                        "kind": name,
+                        **counts,
+                        "state": _recovery_state(
+                            counts["missing"], counts["verified"], counts["unavailable"]
+                        ),
+                    }
                     for name, counts in report["groups"].items()
                 ],
                 row_key="kind",
@@ -411,6 +484,12 @@ def collection_workspace():
                                     if auto
                                     else "게시된 실행 없음"
                                 ).classes("cs-note")
+                                if auto and auto["current"] != "—":
+                                    with ui.element("div").classes("cs-tools"):
+                                        ui.label(auto["current"]).classes(
+                                            "cs-state"
+                                        ).props(f'data-state="{auto["current"]}"')
+                                        ui.label(auto["coverage"]).classes("cs-note")
         _history(rows)
         if snapshot.unreadable:
             ui.label(

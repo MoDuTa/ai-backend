@@ -9,11 +9,13 @@ from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ai_backend.collection.audit import due_inventory_times, inventory_slots
+from ai_backend.collection.audit import due_inventory_times, inventory_slots, timestamp
 from ai_backend.collection.public_status import RUN_ID, decode_day, public_run
-from ai_backend.collection.realtime import KINDS
+from ai_backend.collection.realtime import KINDS, expired_observation, tasks
 from ai_backend.collection.sources import KST
 from ai_backend.collection.time_limit import remaining_seconds
+
+GRIDS = Path(__file__).with_name("grids.csv")
 
 
 def rclone(command, folder, *args):
@@ -40,6 +42,7 @@ class Drive:
     def __init__(self, root):
         self.root = root
         self.directories = cache(self._directories)
+        self.weather_files = cache(self._weather_files)
 
     @staticmethod
     def _directories(parent):
@@ -62,6 +65,13 @@ class Drive:
     def inventory(self, region, day):
         names = set()
         for parent in self.folders(region, "inventory", str(day)):
+            names.update(rclone("lsf", parent, "--files-only").splitlines())
+        return names
+
+    def _weather_files(self, product, day, hour):
+        # 같은 이름의 발표 폴더가 여러 개여도 격자별 파일은 한 번만 센다.
+        names = set()
+        for parent in self.folders("weather", product, day, hour):
             names.update(rclone("lsf", parent, "--files-only").splitlines())
         return names
 
@@ -90,6 +100,36 @@ class Drive:
                 yield from dest.glob("*.json")
 
 
+def check_weather(drive, record, now):
+    """실패한 회차만 원래 발표 시각과 격자로 다시 확인한다. 최초 결과는 보존한다."""
+    record.pop("weather_check", None)
+    summary = record.get("collection_summary", {})
+    if record["kind"] not in ("weather", "forecast") or not summary.get("started_at"):
+        return
+    if (
+        record.get("collection") == "success"
+        and record.get("upload") == "success"
+        and not summary.get("failed")
+    ):
+        return
+    started = timestamp(summary["started_at"])
+    keys = [key for key, _ in tasks(record["kind"], started, GRIDS)]
+    if len(keys) != summary.get("planned") or started > now:
+        return  # 다른 격자 구성이나 불완전한 보고서로 완료를 추정하지 않는다.
+    present = unavailable = 0
+    for key in keys:
+        _, product, day, hour, name = key.split("/")
+        if name in drive.weather_files(product, day, hour):
+            present += 1
+        elif expired_observation(key, now):
+            unavailable += 1
+    record["weather_check"] = {
+        "expected": len(keys),
+        "present": present,
+        "unavailable": unavailable,
+    }
+
+
 def publish_day(drive, archive, day, now):
     if day > now.date():
         raise ValueError("미래 날짜는 게시할 수 없습니다.")
@@ -108,7 +148,17 @@ def publish_day(drive, archive, day, now):
         ]
     unreadable = 0
     for kind in KINDS:
-        known = {k for k, r in runs.items() if r["kind"] == kind}
+        # 이전 공개본에는 수집 기준 시각이 없으므로 원본 실행 보고서를 다시 읽는다.
+        known = {
+            k
+            for k, r in runs.items()
+            if r["kind"] == kind
+            and not (
+                kind in ("weather", "forecast")
+                and r.get("collection_summary")
+                and "started_at" not in r["collection_summary"]
+            )
+        }
         for file in drive.reports(kind, day, known):
             try:
                 if not RUN_ID.fullmatch(file.stem):
@@ -121,6 +171,12 @@ def publish_day(drive, archive, day, now):
                 runs[file.stem] = record
             except (ValueError, KeyError, TypeError):
                 unreadable += 1
+    for record in runs.values():
+        try:
+            check_weather(drive, record, now)
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            # 기상 조회 장애를 누락으로 표시하거나 재고 게시까지 중단하지 않는다.
+            print(f"기상 파일 대조 미확인: {record['run']}")
     payload = {
         "version": 1,
         "date_kst": str(day),
