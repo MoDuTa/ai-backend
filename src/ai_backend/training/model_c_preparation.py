@@ -16,7 +16,7 @@ from mlflow.entities import DatasetInput
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.sharing_policy import input_local_only, restricted
-from ai_backend.scratch import scratch_root
+from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.model_c_data import (
     BATCH_ROWS,
     CATEGORICAL_NUMBERS,
