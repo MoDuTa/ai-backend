@@ -42,6 +42,7 @@ from ai_backend.features.registry import (
 from ai_backend.preprocessing.recent_usage import recent_metadata
 from ai_backend.preprocessing.rental_profile import profile_inputs, profile_metadata
 from ai_backend.preprocessing.sdot import SDOT_PENDING
+from ai_backend.preprocessing.seoul_srtm import RAW as SRTM_RAW
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 
 TRANSIT_HISTORY_DAYS = 56
@@ -81,9 +82,11 @@ WITH stations AS (
     FROM stations GROUP BY snapshot_month
     HAVING max(published_on) IS NOT NULL AND try_strptime(snapshot_month, '%Y-%m') IS NOT NULL
 ), snapshots AS (
-    SELECT available_on,
-           max(max(snapshot_month)) OVER (ORDER BY available_on) AS snapshot_month
-    FROM snapshot_dates GROUP BY available_on
+    -- 늦게 공개된 과거 기준판이 현재 기준판의 적용일을 바꾸지 않도록 합니다.
+    SELECT available_on, snapshot_month FROM snapshot_dates
+    QUALIFY snapshot_month = max(snapshot_month) OVER (
+        ORDER BY available_on RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    )
 )
 """
 
@@ -96,13 +99,15 @@ ACTIVE_SNAPSHOTS = """
     ASOF JOIN snapshots ON dates.day >= snapshots.available_on
 )
 """
-ACTIVE_STATIONS = (
-    STATION_SNAPSHOTS_SQL
-    + ACTIVE_SNAPSHOTS
-    + """
-SELECT 1 FROM active t JOIN stations s USING (snapshot_month)
-"""
-)
+def active_stations_query(*, coordinates: bool = False) -> str:
+    return (
+        station_query(coordinates=coordinates)
+        + ACTIVE_SNAPSHOTS
+        + "SELECT 1 FROM active t JOIN stations s USING (snapshot_month) "
+    )
+
+
+ACTIVE_STATIONS = active_stations_query()
 # 선택 가능 여부와 실제 생성에서 동일한 기준판과 게시일을 대조합니다.
 CAPACITY_JOIN = """
 LEFT JOIN read_csv(?, header=true, all_varchar=true) AS capacity
@@ -115,6 +120,8 @@ SRTM_JOIN = """
 LEFT JOIN read_parquet(?) AS srtm
   ON srtm.snapshot_month=s.snapshot_month AND srtm.station_no=s.station_no
  AND srtm.available_from=t.available_on AND srtm.elevation_status='ok'
+ AND abs(srtm.latitude - try_cast(s.latitude AS DOUBLE)) < 1e-8
+ AND abs(srtm.longitude - try_cast(s.longitude AS DOUBLE)) < 1e-8
 """
 
 RENTAL_AVAILABILITY_SQL = """
@@ -194,7 +201,7 @@ def neighbor_maps(
     if key == "sd":
         snapshots = db.execute(
             STATION_SNAPSHOTS_SQL + ACTIVE_SNAPSHOTS
-            + "SELECT snapshot_month FROM active ORDER BY snapshot_month",
+            + "SELECT DISTINCT snapshot_month FROM active ORDER BY snapshot_month",
             [str(stations), start, end],
         ).fetchall()
         paths = tuple(root / pattern.format(month=m) for (m,) in snapshots)
@@ -286,12 +293,15 @@ def find_month_inputs(
                 if srtm and matching_rows(
                     db,
                     stations,
-                    ACTIVE_STATIONS + SRTM_JOIN + " WHERE srtm.elevation_m IS NOT NULL LIMIT 1",
+                    active_stations_query(coordinates=True) + SRTM_JOIN + " WHERE srtm.elevation_m IS NOT NULL LIMIT 1",
                     start,
                     end,
                     str(srtm[0]),
                 ):
                     files["srtm_elevation"] = srtm
+                    dependencies["srtm_elevation"] = tuple(p for p in (
+                        srtm[0].with_name("manifest.json"), root / SRTM_RAW / "manifest.json"
+                    ) if p.is_file())
         if use_evidence:
             files["target_evidence"] = evidence
         if matching_rows(

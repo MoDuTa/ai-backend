@@ -439,7 +439,7 @@ def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
         "snapshot_month,portal_modified_date,station_no,nx,ny\n"
         + "".join(
             f"{m},{d},{i},60,127\n"
-            for m, d in (("2024-04", "2024-04-30"), ("2024-05", "2024-05-06"))
+            for m, d in (("2024-04", "2024-04-30"), ("2024-05", "2024-05-06"), ("2024-03", "2024-05-10"))
             for i in range(1, 6)
         )
     )
@@ -659,7 +659,7 @@ def test_capacity_distinguishes_zero_from_incomplete_counts() -> None:
 def write_srtm(drive: Path) -> Path:
     path = fixture_path(drive, SOURCES["station_srtm"].pattern)
     duckdb.sql("""
-        SELECT * FROM (VALUES
+        SELECT *, 37.5::DOUBLE AS latitude, 127.0::DOUBLE AS longitude FROM (VALUES
             ('2024-04', DATE '2024-05-01', '1', -3, 'ok'),
             ('2024-05', DATE '2024-05-05', '1', 0, 'ok'),
             ('2024-05', DATE '2024-05-05', '2', NULL, 'nodata'),
@@ -676,11 +676,12 @@ def test_srtm_optional_snapshot_switch_and_sharing(work_dir: Path):
     with pytest.raises(ValueError, match="NASA SRTM"):
         build_monthly_dataset(drive, out, "2024-05", ("srtm_elevation",))
     (drive / STATION_SNAPSHOTS).write_text(
-        "snapshot_month,portal_modified_date,station_no,nx,ny\n"
-        "2024-04,2024-04-30,001,60,127\n"
-        "2024-05,2024-05-04,1,61,127\n"
-        "2024-05,2024-05-04,2,61,127\n"
-        "2024-05,2024-05-04,3,61,127\n",
+        "snapshot_month,portal_modified_date,station_no,nx,ny,latitude,longitude\n"
+        "2024-04,2024-04-30,001,60,127,37.5,127.0\n"
+        "2024-03,2024-05-10,001,60,127,37.5,127.0\n"
+        "2024-05,2024-05-04,1,61,127,37.5,127.0\n"
+        "2024-05,2024-05-04,2,61,127,37.5,127.0\n"
+        "2024-05,2024-05-04,3,61,127,37.5,127.0\n",
         encoding="utf-8",
     )
     path = write_srtm(drive)
@@ -702,6 +703,25 @@ def test_srtm_optional_snapshot_switch_and_sharing(work_dir: Path):
     assert quality["feature_missing"]["srtm_elevation_m"]["count"] == 27 * 144 * 2
     shared = publish_monthly_dataset(folder, out, drive)
     assert (shared / "features.parquet").is_file()
+
+
+def test_local_only_srtm_and_corrected_coordinates(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    path = write_srtm(drive)
+    path.with_name("manifest.json").write_text('{"local_only": true}', encoding="utf8")
+    station = drive / STATION_SNAPSHOTS
+    station.write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny,latitude,longitude\n"
+        "2024-04,2024-04-30,001,60,127,37.5,127.0\n", encoding="utf8"
+    )
+    build_monthly_dataset(drive, out, "2024-05", ("srtm_elevation",))
+    folder = out / "features-srtm_elevation/2024-05"
+    assert json.loads((folder / "manifest.json").read_text("utf8"))["local_only"]
+    with pytest.raises(ValueError, match="로컬 전용"):
+        publish_monthly_dataset(folder, out, drive)
+    station.write_text(station.read_text("utf8").replace("37.5", "37.6"), encoding="utf8")
+    assert "srtm_elevation" not in find_month_inputs(drive, "2024-05").files
 
 
 def test_calendar_and_capacity_use_prediction_day_and_published_snapshot(
@@ -951,6 +971,10 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
     write_neighbor_maps(drive)
     write_pressure(drive, 2024, "(108, '2024-05-05 23:00', 1007, 'normal')")
     write_srtm(drive)
+    (drive / STATION_SNAPSHOTS).write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny,latitude,longitude\n"
+        "2024-04,2024-04-30,001,60,127,37.5,127.0\n", encoding="utf8"
+    )
     fixture_path(drive, STATION_CAPACITY).write_text(
         "snapshot_month,portal_modified_date,station_no,rack_count\n"
         "2024-04,2024-04-30,1,15\n",

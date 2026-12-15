@@ -21,6 +21,21 @@ SRTM_TABLES = {
     "processed/bike/seoul/station_elevation/srtm/station_elevation.parquet",
     "regions/daejeon/processed/bike/station_elevation/srtm/station_elevation.parquet",
 }
+SRTM_REPORTS = {PurePath(table).with_name("manifest.json").as_posix() for table in SRTM_TABLES}
+
+
+def srtm_local_only(paths: tuple[Path, ...]) -> bool:
+    """공개 제품의 경로 예외보다 입력에 명시된 공유 제한을 우선합니다."""
+    for path in paths:
+        if path.name == "manifest.json":
+            report = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(report, dict) or report.get("local_only"):
+                return True
+        elif path.suffix == ".parquet":
+            metadata = pq.read_schema(path).metadata or {}
+            if metadata.get(b"local_only", b"").lower() in (b"true", b"1"):
+                return True
+    return False
 
 
 def restricted(value: str) -> bool:
@@ -32,7 +47,7 @@ def restricted(value: str) -> bool:
 
 
 def restricted_file(path: PurePath) -> bool:
-    if path.as_posix() in SRTM_TABLES:
+    if path.as_posix() in SRTM_TABLES | SRTM_REPORTS:
         return False
     return restricted(path.as_posix()) or path.suffix.lower() in {
         ".img",

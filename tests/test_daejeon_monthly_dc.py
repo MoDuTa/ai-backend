@@ -351,6 +351,16 @@ def heights(drive, monkeypatch):
     return source_path(drive, "daejeon_station_srtm", MONTH)
 
 
+def test_height_receipt_restricts_monthly_sharing(drive, heights, tmp_path):
+    receipt = source_path(drive, "daejeon_srtm_raw", MONTH).with_name("manifest.json")
+    report = json.loads(receipt.read_text("utf8"))
+    receipt.write_text(json.dumps(report | {"local_only": True}), encoding="utf8")
+    out = tmp_path / "out"
+    build_monthly_dataset(drive, out, MONTH, ("srtm_elevation",), region="daejeon")
+    folder = out / "regions/daejeon/features-srtm_elevation" / MONTH
+    assert json.loads((folder / "manifest.json").read_text("utf8"))["local_only"]
+
+
 def test_height_without_neighbors(drive, heights, tmp_path):
     source_path(drive, "recent", MONTH).unlink()
     inputs = find_month_inputs(drive, MONTH, region="daejeon")

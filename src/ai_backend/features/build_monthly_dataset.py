@@ -39,6 +39,7 @@ from ai_backend.features.monthly_inputs import (
     MonthInputs,
     find_month_inputs,
     read_sdot_manifest,
+    station_query,
 )
 from ai_backend.features.monthly_quality import inspect_quality
 from ai_backend.features.neighbor_usage import (
@@ -61,6 +62,7 @@ from ai_backend.features.registry import (
     REQUIRED_LABELS,
     TARGET_EVIDENCE_FILES,
 )
+from ai_backend.features.sharing_policy import srtm_local_only
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.recent_usage import recent_metadata
 from ai_backend.preprocessing.rental_profile import profile_metadata
@@ -260,7 +262,7 @@ def write_features(
         columns.extend(f"{key}.{name}" for name in GROUP_OUTPUT_COLUMNS[key])
 
     query = (
-        STATION_SNAPSHOTS_SQL
+        station_query(coordinates="srtm_elevation" in selected)
         + f"""
         , slots AS (
             SELECT t AS prediction_at_kst, t::DATE AS day,
@@ -390,6 +392,9 @@ def build_monthly_dataset(
         {"path": local_data.source_name(path, drive), "sha256": checksum(path)}
         for path in used
     ]
+    local_only = "srtm_elevation" in selected and srtm_local_only(
+        (*inputs.files["srtm_elevation"], *inputs.dependencies.get("srtm_elevation", ()))
+    )
     source_hashes = {s["path"]: s["sha256"] for s in sources}
     for path in status_files:
         info = json.loads(pq.read_metadata(path).metadata[b"rental_status"])
@@ -499,7 +504,7 @@ def build_monthly_dataset(
             "code": code_version(),
             "quality_file": "quality.json",
             "feature_groups": selected,
-            "local_only": False,
+            "local_only": local_only,
             "rental_profile": rental_info,
             "recent_usage": recent_info,
             "regional_catalog_sha256": catalog.digest,
