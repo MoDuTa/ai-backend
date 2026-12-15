@@ -283,7 +283,8 @@ def evaluate_saved_model(
         model = snapshot_model(run, scratch / "model")
         validation_sources = snapshot_validation_sources(sources, months, scratch)
         local_only = run_local_only(model.manifest) or any(
-            input_local_only(paths[1].parent) for paths in validation_sources.values()
+            input_local_only(paths[1].parent, original_folder=sources[month][1].parent)
+            for month, paths in validation_sources.items()
         )
         if evaluation_kind == "independent_test":
             target_basis = validate_target_basis(validation_sources, months)

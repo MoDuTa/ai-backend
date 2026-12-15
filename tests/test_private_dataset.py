@@ -129,7 +129,46 @@ def test_private_training_validation_or_test_month_stays_local(
     assert not list(drive.iterdir())
 
 
-@pytest.mark.parametrize("source", ["normal", "path", "parquet"])
+def test_legacy_evaluation_keeps_original_folder_restriction(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    sets, _ = make_training_fixture(tmp_path)
+    datasets = sets / "features-base"
+    models, tracking, drive = (
+        tmp_path / "models",
+        tmp_path / "tracking",
+        tmp_path / "drive",
+    )
+    drive.mkdir()
+    saved = train_model_c(
+        datasets,
+        models,
+        Selection("legacy", ("2024-01",), "2024-02", "2024-02"),
+        rounds=1,
+        tracking_dir=tracking,
+        require_tracking=True,
+    )
+    run = read_model_run(saved, "local")
+    assert not run.manifest["local_only"]
+    # legacy 학습셋은 프로필에 경로 정보가 없고 원본 폴더명만 제한 근거다.
+    private = datasets.rename(sets / "dem")
+    result = evaluate_saved_model(
+        run,
+        private,
+        "2024-03",
+        "2024-03",
+        evaluation_kind="independent_test",
+        record_to=models,
+        tracking_dir=tracking,
+        share_drive=drive,
+    )
+    evaluation = models / "evaluations" / run.identity / result["evaluation_id"]
+    assert json.loads((evaluation / "manifest.json").read_bytes())["local_only"]
+    with pytest.raises(ValueError, match="로컬 전용"):
+        publish_run(evaluation, drive)
+    assert not list(drive.iterdir())
+
+
+@pytest.mark.parametrize("source", ["normal", "path", "parquet", "validation_folder"])
 def test_training_policy_checks_source_versions_and_target_metadata(tmp_path, source):
     datasets, _ = make_training_fixture(tmp_path)
     profile = "features-base"
@@ -150,6 +189,11 @@ def test_training_policy_checks_source_versions_and_target_metadata(tmp_path, so
         path = paths["2024-02"][1]
         table = pq.read_table(path).replace_schema_metadata({b"local_only": b"true"})
         pq.write_table(table, path)
+    elif source == "validation_folder":
+        dest = datasets / "dem" / "2024-02"
+        dest.parent.mkdir()
+        paths["2024-02"][0].parent.rename(dest)
+        paths["2024-02"] = (dest / "features.parquet", dest / "targets.parquet")
     with prepare_model_c_data(
         datasets, profile, paths, ("2024-01",), ("2024-02",), threads=1
     ) as data:

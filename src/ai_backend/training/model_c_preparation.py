@@ -128,7 +128,9 @@ def prepare_model_c_data(
                 # 검증 월은 사본을 사용한다. 학습 월은 공유 제한을 담은 manifest도 고정한다.
                 files = (*source, source[1].with_name("manifest.json"))
                 versions = file_versions(files)
-                local_only = local_only or input_local_only(source[1].parent)
+                local_only = local_only or input_local_only(
+                    source[1].parent, original_folder=sources[month][1].parent
+                )
                 version = dataset_version(
                     profile,
                     month,

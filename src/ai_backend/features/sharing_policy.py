@@ -61,8 +61,11 @@ def dataset_local_only(folder: Path, manifest: dict) -> bool:
     return False
 
 
-def input_local_only(folder: Path) -> bool:
+def input_local_only(folder: Path, *, original_folder: Path | None = None) -> bool:
     """원본 월 또는 검증용 사본에서 확인한다. 출처가 없는 옛 자료는 로컬 평가만 허용한다."""
+    # 사본에는 원래 상위 폴더명이 없다. 파일 내용은 실제 평가에 쓰는 사본에서만 읽는다.
+    if original_folder is not None and restricted(original_folder.parent.name):
+        return True
     try:
         manifest = json.loads((folder / "manifest.json").read_bytes())
     except (FileNotFoundError, ValueError):
