@@ -23,6 +23,7 @@ from sklearn.ensemble import RandomForestRegressor
 
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.regions import SEOUL
+from ai_backend.features.sharing_policy import NOTICE
 from ai_backend.local_job import local_job
 from ai_backend.training.catboost_adapter import (
     CATBOOST_CATEGORY_ENCODING,
@@ -277,6 +278,7 @@ def train_model_c(
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
     tuning_validation_months: tuple[str, ...] = (),
+    tuning_local_only: bool = False,
     source_study: dict | None = None,
 ) -> Path:
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
@@ -532,7 +534,14 @@ def train_model_c(
                 path = saved / f"{target}.txt"
                 path.write_text(model.model_to_string(), encoding="utf-8", newline="\n")
             model_files[target] = path.name
+        local_only = (
+            data.local_only
+            or tuning_local_only
+            or bool(tuning_origin and tuning_origin.get("local_only"))
+            or bool(source_study and source_study.get("local_only"))
+        )
         manifest = {
+            "local_only": local_only,
             "schema_version": 1,
             "run_id": run_id,
             "run_title": title,
@@ -590,7 +599,9 @@ def train_model_c(
             else:
                 (saved / "run.json").unlink(missing_ok=True)
         saved.rename(destination)
-    if share_drive is not None and warning is None:
+    if local_only and share_drive is not None:
+        warning = warning or NOTICE
+    elif share_drive is not None and warning is None:
         try:
             publish_run(destination, share_drive)
         except (OSError, ValueError) as exc:
@@ -621,11 +632,14 @@ def load_reports(models_dir: Path) -> dict[str, dict]:
     return reports
 
 
-def load_refit_settings(path: Path) -> tuple[dict, tuple[str, ...]]:
+def load_refit_settings(path: Path) -> tuple[dict, tuple[str, ...], bool]:
     """Read plain algorithm settings or a recommendation copied from the dashboard."""
     payload = load_training_settings(path)
     if "training_settings" not in payload and "tuning_validation_months" not in payload:
-        return payload, ()
+        return payload, (), False
+    local_only = payload.pop("local_only", False)
+    if type(local_only) is not bool:
+        raise ValueError("추천 설정의 local_only는 불리언이어야 합니다.")
     if set(payload) != {
         "training_settings",
         "tuning_validation_months",
@@ -636,7 +650,7 @@ def load_refit_settings(path: Path) -> tuple[dict, tuple[str, ...]]:
     months = parse_months(payload["tuning_validation_months"])
     if not months:
         raise ValueError("추천 설정의 튜닝 검증 월이 비어 있습니다.")
-    return payload["training_settings"], months
+    return payload["training_settings"], months, local_only
 
 
 def main() -> None:
@@ -688,8 +702,8 @@ def main() -> None:
     if drive_root is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
         drive_root = Path(configured_drive)
     try:
-        settings, study_months = (
-            load_refit_settings(args.settings) if args.settings else (None, ())
+        settings, study_months, tuning_local_only = (
+            load_refit_settings(args.settings) if args.settings else (None, (), False)
         )
         output = train_model_c(
             args.dataset_dir,
@@ -704,6 +718,7 @@ def main() -> None:
             selection_metric=args.selection_metric,
             settings=settings,
             tuning_validation_months=study_months,
+            tuning_local_only=tuning_local_only,
             progress=lambda event: print(event.message, flush=True),
             share_drive=drive_root,
         )

@@ -24,6 +24,7 @@ from ai_backend.features.dataset_catalog import (
     feature_profile,
     holiday_items,
 )
+from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.monthly_context import load_events, load_transit
 from ai_backend.features.monthly_inputs import (
     STATION_SNAPSHOTS_SQL,
@@ -211,10 +212,16 @@ def build_monthly_dataset(
     features: tuple[str, ...] | None = None,
     *,
     progress: Callable[[BuildStage], None] | None = None,
+    expected_catalog: str | None = None,
 ) -> tuple[int, int]:
     """각 피처 조합의 월별 결과를 덮어쓰기 없이 저장합니다."""
     report = progress if progress is not None else lambda stage: None
     report(BuildStage.INPUTS)
+    catalog = read_catalog(drive, "seoul")
+    if expected_catalog is not None and catalog.digest != expected_catalog:
+        raise ValueError(
+            "지역 카탈로그가 변경됐습니다. 목록을 새로고침한 뒤 생성하세요."
+        )
     legacy = features is None
     requested = DEFAULT_FEATURES if legacy else features
     inputs = find_month_inputs(drive, month, custom_keys=requested)
@@ -326,6 +333,7 @@ def build_monthly_dataset(
             "code": code_version(),
             "quality_file": "quality.json",
             "feature_groups": selected,
+            "regional_catalog_sha256": catalog.digest,
             "feature_rows": feature_count,
             "target_rows": target_count,
             "weather_lag_minutes": WEATHER_LAG_MINUTES

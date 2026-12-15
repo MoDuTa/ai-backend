@@ -66,6 +66,8 @@ def trial_origin(report: dict, number: int) -> dict:
         raise ValueError(
             "원본 Study에서 검증이 완료된 추천 Trial을 확인할 수 없습니다."
         ) from exc
+    if report.get("local_only"):
+        origin["local_only"] = True
     if report.get("status") == "COMPLETE":
         # Local and shared copies of the same finished snapshot use the same digest.
         from ai_backend.training.study_sharing import study_snapshot_digest

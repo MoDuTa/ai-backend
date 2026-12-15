@@ -44,3 +44,10 @@ mlflow.db*
 # OS
 .DS_Store
 Thumbs.db
+# 로컬 전용 DEM 원본 및 파생 자료
+*공개DEM*.zip
+*공개dem*.zip
+*.[iI][mM][gG]
+*.[dD][eE][mM]
+**/[dD][eE][mM]/
+**/station_elevation/

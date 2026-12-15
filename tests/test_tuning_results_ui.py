@@ -153,8 +153,9 @@ def test_selected_recommendation_drives_chart_details_clipboard_and_reuse(monkey
     asyncio.run(interact())
 
 
+@pytest.mark.parametrize("local_only", [False, True])
 def test_cli_refit_from_clipboard_reserves_tuning_validation_month(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, local_only
 ):
     trial = scored_trial(0)
     copied = Mock()
@@ -165,6 +166,7 @@ def test_cli_refit_from_clipboard_reserves_tuning_validation_month(
         panel.update(
             {
                 "study_id": "march-selection",
+                "local_only": local_only,
                 "status": "COMPLETE",
                 "algorithm": "catboost",
                 "n_trials": 1,
@@ -216,6 +218,7 @@ def test_cli_refit_from_clipboard_reserves_tuning_validation_month(
     train_cli()
     [folder] = models.glob("run-*")
     run = read_model_run(folder, "CLI")
+    assert run.manifest["local_only"] is local_only
     assert run.manifest["training_settings"] == trial["training_settings"]
     assert run.validation_months == ("2024-02",)
     assert run.tuning_validation_months == ("2024-03",)
