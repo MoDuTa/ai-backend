@@ -1125,6 +1125,21 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
     }
 
 
+@pytest.mark.parametrize(
+    "title",
+    ["가" * 81, "제목\n", "첫\r줄", "제\x00목", "제\t목", "첫\u2028줄", "첫\u2029줄"],
+)
+def test_invalid_run_title_is_rejected_before_training(tmp_path, title):
+    with pytest.raises(ValueError, match="실행 제목"):
+        train_model_c(
+            tmp_path / "sets",
+            tmp_path / "models",
+            Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+            run_title=title,
+        )
+    assert not (tmp_path / "models").exists()
+
+
 @pytest.mark.parametrize("description", ["가" * 501, "잘못된\x00설명"])
 def test_invalid_run_description_is_rejected_before_training(tmp_path, description):
     with pytest.raises(ValueError, match="실행 설명"):

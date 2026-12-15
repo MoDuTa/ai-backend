@@ -117,7 +117,7 @@ def test_dashboard_trains_and_shares_the_selected_settings(
     algorithm: str,
     overrides: dict,
 ) -> None:
-    title = "서울 1월 / 날씨 비교" if overrides else ""
+    title = "서울 1월 / 날씨 비교 👩\u200d💻" if overrides else ""
     description = (
         "강수형태 추가\n출퇴근 시간대 오차 비교" if algorithm != "catboost" else ""
     )
