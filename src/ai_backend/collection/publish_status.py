@@ -13,6 +13,7 @@ from ai_backend.collection.audit import due_inventory_times, inventory_slots
 from ai_backend.collection.public_status import RUN_ID, decode_day, public_run
 from ai_backend.collection.realtime import KINDS
 from ai_backend.collection.sources import KST
+from ai_backend.collection.time_limit import remaining_seconds
 
 
 def rclone(command, folder, *args):
@@ -28,6 +29,7 @@ def rclone(command, folder, *args):
             "3",
         ],
         check=True,
+        timeout=remaining_seconds(),
         stdout=subprocess.PIPE,
         encoding="utf-8",
     )

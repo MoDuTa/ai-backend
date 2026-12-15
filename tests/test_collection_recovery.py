@@ -436,3 +436,109 @@ def test_lookup_failure_report_and_dashboard(tmp_path, monkeypatch, stage, phase
     monkeypatch.setattr(client, "_download", lambda _: data)
     with pytest.raises(ValueError, match=phase):
         client.status(123)
+
+
+def test_recovery_deadline_inside_batch_keeps_completed_and_defers_queue(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import time_limit
+
+    # 큐 대기 검증은 작업 시작 순서가 스레드 스케줄링에 의존하지 않게 한다.
+    executor = realtime.ThreadPoolExecutor
+    monkeypatch.setattr(
+        realtime, "ThreadPoolExecutor", lambda **_: executor(max_workers=1)
+    )
+    # 첫 작업 중 예산을 소진한다. 이미 큐에 들어간 나머지 99개도 조회하지 않는다.
+    clock = SimpleNamespace(monotonic=Mock(return_value=100.0))
+    for module in (recovery, realtime, time_limit):
+        monkeypatch.setattr(module, "time", clock)
+
+    def first():
+        assert time_limit.remaining_seconds() == 10
+        clock.monotonic.return_value = 110.0
+        return pages()
+
+    prefix = "seoul/station_info/"
+    key = prefix + "first.json.gz"
+    skip = Mock(side_effect=AssertionError())
+    expected = {key: first, **{prefix + str(i) + ".json.gz": skip for i in range(199)}}
+    budgets = []
+
+    def present(root, keys):
+        budgets.append(time_limit.remaining_seconds())
+        return set() if len(budgets) == 1 else {key}
+
+    def upload(root, folder):
+        assert (folder / key).is_file()
+        budgets.append(time_limit.remaining_seconds())
+        clock.monotonic.return_value += 50
+
+    monkeypatch.setattr(recovery, "present", present)
+    monkeypatch.setattr(recovery, "upload", upload)
+    result = recovery.recover("root", expected, NOW, budget_seconds=10)
+    assert budgets == [10, 120, 430]
+    assert time_limit.remaining_seconds() is None
+    group = result["groups"]["서울 대여소 정보"]
+    assert group["verified"] == 1 and group["deferred"] == 199 and group["failed"] == 0
+    assert len(result["remaining"]) == 199
+    skip.assert_not_called()
+
+
+def test_http_timeout_and_retry_are_limited_by_budget(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import time_limit
+
+    clock = SimpleNamespace(monotonic=Mock(return_value=1.5))
+    monkeypatch.setattr(time_limit, "time", clock)
+    opener = Mock(side_effect=TimeoutError())
+    with time_limit.time_limit(2.0), pytest.raises(TimeoutError):
+        sources.fetch("https://example.invalid", opener)
+    opener.assert_called_once_with("https://example.invalid", timeout=0.5)
+
+
+def test_rclone_deadline_limits_each_subprocess(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import time_limit
+
+    clock = SimpleNamespace(monotonic=Mock(return_value=10))
+    monkeypatch.setattr(time_limit, "time", clock)
+    runner = Mock()
+    monkeypatch.setattr(recovery.subprocess, "run", runner)
+    with time_limit.time_limit(15):
+        recovery.rclone("lsjson", "root", "--dirs-only")
+        assert runner.call_args.kwargs["timeout"] == 5
+        clock.monotonic.return_value = 14
+        recovery.upload("root", tmp_path)
+        assert runner.call_args.kwargs["timeout"] == 1
+        clock.monotonic.return_value = 15
+        with pytest.raises(TimeoutError):
+            recovery.rclone("lsf", "root", "--files-only")
+        assert runner.call_count == 2
+
+
+def test_upload_timeout_rechecks_and_reports_unconfirmed_file(monkeypatch):
+    from subprocess import TimeoutExpired
+
+    key = "seoul/station_info/2026-12-14.json.gz"
+    monkeypatch.setattr(recovery, "present", Mock(side_effect=[set(), set()]))
+    monkeypatch.setattr(
+        recovery, "upload", Mock(side_effect=TimeoutExpired("rclone", 10))
+    )
+    report = recovery.recover("root", {key: pages}, NOW)
+    assert report["remaining"] == {key: "Drive 전송 시간 초과"}
+    assert report["groups"]["서울 대여소 정보"]["failed"] == 1
+
+
+def test_final_timeout_records_deferred_without_inventing_counts(monkeypatch):
+    from subprocess import TimeoutExpired
+
+    key = "seoul/station_info/2026-12-14.json.gz"
+    monkeypatch.setattr(
+        recovery, "present", Mock(side_effect=[set(), TimeoutExpired("rclone", 1)])
+    )
+    report = recovery.recover("root", {key: pages}, NOW, budget_seconds=0)
+    assert report["stage"] == "final" and report["deferred"] == [key]
+    assert "시간 초과" in report["message"]
+    assert not report["groups"] and not report["remaining"]

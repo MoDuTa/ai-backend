@@ -21,6 +21,7 @@ from ai_backend.collection.sources import (
     tashu_pages,
     weather_pages,
 )
+from ai_backend.collection.time_limit import time_limit
 
 KINDS = ("inventory", "weather", "forecast", "daily")
 
@@ -155,6 +156,7 @@ def collect_plan(
     retry_inventory=False,
     clock=lambda: datetime.now(KST),
     sleep=time.sleep,
+    until=None,
 ):
     retries = {}
     pending = [
@@ -198,13 +200,23 @@ def collect_plan(
                 sleep(delays[attempt])
                 retries[key] = attempt + 1
 
+    def run_item(item):
+        # 스레드 풀에 이미 들어간 대기 항목도 실제 시작 직전에 검사한다.
+        if until is not None and time.monotonic() >= until:
+            return {"key": item[0], "deferred": True}
+        with time_limit(until):
+            return process(item)
+
     with ThreadPoolExecutor(max_workers=3) as workers:
-        failed = [error for error in workers.map(process, pending) if error]
+        results = [result for result in workers.map(run_item, pending) if result]
+    failed = [result for result in results if "error" in result]
+    deferred = [result["key"] for result in results if result.get("deferred")]
     summary = {
         "kind": kind,
         "started_at": now.isoformat(),
         "planned": len(planned),
-        "written": len(pending) - len(failed),
+        "written": len(pending) - len(failed) - len(deferred),
+        "deferred": deferred,
         "skipped": len(planned) - len(pending),
         "failed": failed,
         "retries": retries,
@@ -224,7 +236,7 @@ def collect_plan(
         )
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
-    return not failed
+    return not failed and not deferred
 
 
 def main():

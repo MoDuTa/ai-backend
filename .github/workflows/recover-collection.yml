@@ -30,9 +30,11 @@ jobs:
       DRIVE_FOLDER_ID: 1TUwuhZ4oDWf6Zz3I4EB4yj-B6Hn7LucK
     steps:
       - uses: actions/checkout@v5
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - name: rclone 준비
+        timeout-minutes: 2
         run: |
           if ! command -v rclone >/dev/null; then
             sudo apt-get update -qq

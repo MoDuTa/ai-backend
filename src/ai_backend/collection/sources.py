@@ -9,6 +9,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
+from ai_backend.collection.time_limit import remaining_seconds
+
 KST = timezone(timedelta(hours=9))
 SEOUL = "http://openapi.seoul.go.kr:8088"
 NATIONAL = "https://apis.data.go.kr/B551982/pbdo_v3"
@@ -21,7 +23,7 @@ class SourceError(Exception):
 
 def fetch(url, open_url=None, *, deadline=None):
     for attempt in range(3):
-        timeout = 15
+        timeout = min(15, remaining_seconds() or 15)
         if deadline is not None:
             remaining = (deadline - datetime.now(KST)).total_seconds()
             if remaining <= 0:
@@ -41,6 +43,9 @@ def fetch(url, open_url=None, *, deadline=None):
         except (IncompleteRead, URLError, TimeoutError, OSError, ValueError) as error:
             reason = type(error).__name__
         if attempt < 2:
+            left = remaining_seconds()
+            if left is not None and left <= 2**attempt:
+                raise TimeoutError("복구 재시도 시간 부족")
             time.sleep(2**attempt)
     raise SourceError(reason)
 

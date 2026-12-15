@@ -13,6 +13,7 @@ from ai_backend.collection.audit import inventory_slots
 from ai_backend.collection.publish_status import Drive, rclone
 from ai_backend.collection.realtime import collect_plan, tasks
 from ai_backend.collection.sources import KST
+from ai_backend.collection.time_limit import remaining_seconds, time_limit
 
 GRIDS = Path(__file__).with_name("grids.csv")
 LABELS = {
@@ -100,6 +101,7 @@ def upload(root, directory):
             "*.json.gz",
         ],
         check=True,
+        timeout=remaining_seconds(),
     )
 
 
@@ -127,9 +129,14 @@ LOOKUP_ERRORS = (subprocess.SubprocessError, OSError, ValueError, KeyError, Type
 
 
 def recover(root, expected, now, *, budget_seconds=2400):
+    # 55분 작업 중 수집 40분, 마지막 전송 2분, 재조회 6분을 배정한다.
+    # 모든 호출이 같은 절대 마감을 사용하므로 호출마다 예산이 초기화되지 않는다.
     until = time.monotonic() + budget_seconds
+    upload_until = until + 120
+    verify_until = upload_until + 360
     try:
-        before = present(root, expected)
+        with time_limit(until):
+            before = present(root, expected)
     except LOOKUP_ERRORS as error:
         return lookup_failure("initial", error)
     missing = expected.keys() - before
@@ -145,23 +152,36 @@ def recover(root, expected, now, *, budget_seconds=2400):
             batch = pending[index : index + 100]
             raw = base / "raw"
             summary = base / "summary.json"
-            collect_plan("recovery", now, raw, set(), batch, summary)
+            collect_plan("recovery", now, raw, set(), batch, summary, until=until)
             result = json.loads(summary.read_text(encoding="utf-8"))
             failed.update({entry["key"]: entry["error"] for entry in result["failed"]})
-            attempted.update(key for key, _ in batch)
+            sent = {key for key, _ in batch} - set(result["deferred"])
+            attempted.update(sent)
             if result["written"]:
                 try:
-                    upload(root, raw)
-                except subprocess.CalledProcessError:
+                    with time_limit(upload_until):
+                        upload(root, raw)
+                except (OSError, subprocess.SubprocessError) as error:
                     # 일부만 전송됐을 수 있으므로 아래에서 실제 Drive 상태로 판정한다.
-                    for key, _ in batch:
-                        failed.setdefault(key, "Drive 전송 실패")
+                    timed_out = isinstance(
+                        error, (TimeoutError, subprocess.TimeoutExpired)
+                    )
+                    for key in sent:
+                        failed.setdefault(
+                            key,
+                            "Drive 전송 시간 초과" if timed_out else "Drive 전송 실패",
+                        )
 
     # 전송 명령의 성공만으로 복구 완료로 집계하지 않는다.
     try:
-        verified = present(root, missing) if missing else set()
+        with time_limit(verify_until):
+            verified = present(root, missing) if missing else set()
     except LOOKUP_ERRORS as error:
-        return lookup_failure("final", error)
+        result = lookup_failure("final", error)
+        # 재조회가 불가능해도 실행에서 시도한 작업과 미시도 내역은 남긴다.
+        result["attempt_errors"] = failed
+        result["deferred"] = sorted(key for key, _ in pending if key not in attempted)
+        return result
     groups = {}
     for prefix, label in LABELS.items():
         keys = {key for key in missing if key.startswith(prefix + "/")}
