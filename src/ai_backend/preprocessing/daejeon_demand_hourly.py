@@ -10,6 +10,7 @@ import pandas as pd
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import checksum
+from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.rental_10min import parse_month, publish
 from ai_backend.scratch import scratch_root
 
@@ -111,7 +112,11 @@ def run(status: Path, output: Path, from_month: str, to_month: str):
         or not first <= from_month <= to_month <= last
     ):
         raise ValueError("대전 10분 판정표의 지역·시간대·요청 월을 확인하세요.")
-    if output.exists() and any(output.iterdir()):
+    if (
+        not (output / PENDING).exists()
+        and output.exists()
+        and any(p.name != ".daejeon_hourly.lock" for p in output.iterdir())
+    ):
         raise FileExistsError(f"새 출력 폴더를 지정하세요: {output}")
     comparison = status / "comparison.csv"
     if checksum(comparison) != info["reports"][comparison.name]:

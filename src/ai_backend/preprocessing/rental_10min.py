@@ -23,6 +23,7 @@ import duckdb
 import pandas as pd
 
 from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.preprocessing.publication import publish_group
 from ai_backend.scratch import scratch_root
 
 SOURCE_COLUMNS = {
@@ -322,6 +323,12 @@ def publish(
     lock_name: str = ".rental_10min.lock",
 ) -> None:
     """완성본을 대상 폴더에 복사한 뒤 이름을 바꿔 불완전한 파일 노출을 피합니다."""
+    if len(outputs) > 1:
+        files = {Path(path.name): path for path in outputs}
+        if len(files) != len(outputs):
+            raise ValueError("같은 이름의 결과 파일이 중복됩니다.")
+        publish_group(files, output_dir, overwrite, lock_name)
+        return
     output_dir.mkdir(parents=True, exist_ok=True)
     lock = output_dir / lock_name
     with output_lock(lock):

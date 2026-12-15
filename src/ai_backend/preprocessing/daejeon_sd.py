@@ -9,6 +9,7 @@ import pandas as pd
 
 from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing.daejeon_stations import KEY, check_ids
+from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.rental_10min import parse_month, publish
 from ai_backend.preprocessing.station_transit_map import (
     EARTH_RADIUS_M,
@@ -97,7 +98,9 @@ def run(stations: Path, output: Path, from_month: str, to_month: str) -> dict:
     first, last = info["range"]
     if not first <= from_month <= to_month <= last:
         raise ValueError(f"적용 월은 {first}~{last} 범위에서 지정하세요.")
-    if (output / "manifest.json").exists() or any(output.glob("*.parquet")):
+    if not (output / PENDING).exists() and (
+        (output / "manifest.json").exists() or any(output.glob("*.parquet"))
+    ):
         raise FileExistsError(
             f"기존 매핑이 있습니다. 새 출력 폴더를 지정하세요: {output}"
         )

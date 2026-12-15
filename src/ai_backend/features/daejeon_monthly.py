@@ -16,6 +16,7 @@ from ai_backend.features.registry import (
 )
 from ai_backend.preprocessing.daejeon_dc_mapping import BASIS, CASE, MIN_HOURS
 from ai_backend.preprocessing.daejeon_srtm import STATION_META, STATIONS
+from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.seoul_srtm import PRODUCT, RAW
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
 
@@ -26,6 +27,8 @@ def source_path(root, key, month):
 
 
 def manifest(path):
+    if (path.parent / PENDING).exists():
+        raise ValueError("대전 정제 결과를 게시 중입니다. 완료 후 다시 확인하세요.")
     info = read_report(path, preserve_io=True)
     if info.get("region") != DAEJEON:
         raise ValueError(

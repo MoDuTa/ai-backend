@@ -39,6 +39,7 @@ from ai_backend.features.registry import (
     TARGET_EVIDENCE_FILES,
     WEATHER_FILES,
 )
+from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.recent_usage import recent_metadata
 from ai_backend.preprocessing.rental_profile import profile_inputs, profile_metadata
 from ai_backend.preprocessing.sdot import SDOT_PENDING
@@ -243,7 +244,10 @@ def find_month_inputs(
 
 
     def existing(*paths: str) -> tuple[Path, ...]:
-        return tuple(root / path for path in paths if (root / path).is_file())
+        return tuple(
+            path for name in paths
+            if (path := root / name).is_file() and not (path.parent / PENDING).exists()
+        )
 
     stations = existing(STATION_SNAPSHOTS)
     capacity = existing(STATION_CAPACITY)

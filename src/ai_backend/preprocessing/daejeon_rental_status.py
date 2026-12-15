@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing.daejeon_recent_usage import validate_month
+from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.rental_10min import parse_month, publish
 from ai_backend.preprocessing.tashu_10min import INTERNAL
 from ai_backend.scratch import scratch_root
@@ -241,7 +242,11 @@ def run(trips: Path, output: Path, from_month: str, to_month: str):
         or set(meta["excluded_if_either_station"]) != set(INTERNAL)
     ):
         raise ValueError("기간 또는 타슈 집계 기준을 확인하세요.")
-    if output.exists() and any(output.iterdir()):
+    if (
+        not (output / PENDING).exists()
+        and output.exists()
+        and any(p.name != ".daejeon_status.lock" for p in output.iterdir())
+    ):
         raise FileExistsError(f"새 출력 폴더를 지정하세요: {output}")
     gaps = meta["citywide_no_rentals_12h_kst_half_open"]
     report = {

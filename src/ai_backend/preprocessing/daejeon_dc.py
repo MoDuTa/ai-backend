@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pandas as pd
@@ -447,7 +448,17 @@ def run(hourly, trips, output, start, end, *, review=False):
     versions = validate_history(hm, tm, required)
     if any(checksum(trips / f"{m}.parquet") != h for m, h in versions.items()):
         raise ValueError("10분 실적 해시 불일치")
-    output.mkdir(parents=True, exist_ok=False)
+    if output.exists():
+        raise FileExistsError(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=output.parent, prefix=".dc-") as tmp:
+        ready = Path(tmp) / "report"
+        ready.mkdir()
+        _write_comparison(hourly, trips, ready, start, end, review, hm, tm)
+        ready.rename(output)
+
+
+def _write_comparison(hourly, trips, output, start, end, review, hm, tm):
     previous, reports, tiers = {}, [], []
     cache = {}
     for month in pd.period_range(start, end, freq="M"):

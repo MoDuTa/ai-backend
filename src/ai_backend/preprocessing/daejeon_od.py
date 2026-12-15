@@ -11,6 +11,7 @@ import pandas as pd
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing import tashu_10min
+from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.rental_10min import parse_month, publish
 from ai_backend.scratch import scratch_root
 
@@ -136,7 +137,9 @@ def run(folder: Path, trips: Path, output: Path, from_month: str, to_month: str)
         raise ValueError("타슈 지역 또는 내부 대여소 제외 기준 불일치")
     if not first <= from_month <= to_month <= last:
         raise ValueError(f"적용 월은 {first}~{last} 범위에서 지정하세요.")
-    if (output / "manifest.json").exists() or any(output.glob("*.parquet")):
+    if not (output / PENDING).exists() and (
+        (output / "manifest.json").exists() or any(output.glob("*.parquet"))
+    ):
         raise FileExistsError(
             f"기존 매핑이 있습니다. 새 출력 폴더를 지정하세요: {output}"
         )

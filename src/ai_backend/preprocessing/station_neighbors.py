@@ -12,6 +12,7 @@ import pandas as pd
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import checksum
+from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.rental_10min import input_files, parse_month, publish
 from ai_backend.preprocessing.station_od import od_neighbors, prepare_trips
 from ai_backend.preprocessing.station_transit_map import (
@@ -147,7 +148,9 @@ def run(args):
     digest = checksum(args.stations)
     snapshots = bike_snapshots(args.stations, last)
     output = args.output_dir / args.method
-    if (output / "manifest.json").exists() and not args.overwrite:
+    if not (output / PENDING).exists() and (
+        (output / "manifest.json").exists() and not args.overwrite
+    ):
         raise FileExistsError(f"기존 매핑이 있습니다: {output}")
     with TemporaryDirectory(dir=scratch_root()) as tmp:
         work = Path(tmp)

@@ -1,0 +1,112 @@
+"""같은 정제 실행에서 나온 파일을 모두 준비한 뒤 함께 게시합니다."""
+
+import json
+import shutil
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from ai_backend.preprocessing.output_lock import output_lock
+
+PENDING = ".publication-pending"
+
+
+def _restore(folder: Path, pending: Path, keys: set[str]) -> None:
+    """실패한 교체를 되돌립니다. 복구도 중단되면 다음 실행에서 다시 시도합니다."""
+    if pending.is_symlink() or pending.is_junction():
+        raise ValueError(f"게시 임시 폴더가 다른 경로를 가리킵니다: {pending}")
+    journal = pending / "changes.json"
+    if any(
+        p.name not in {"ready", "old", "changes.tmp", "changes.json"}
+        for p in pending.iterdir()
+    ):
+        raise ValueError(f"게시 임시 폴더에 알 수 없는 파일이 있습니다: {pending}")
+    if journal.is_file():
+        changes = json.loads(journal.read_text(encoding="utf8"))
+        if (
+            not isinstance(changes, dict)
+            or changes.keys() != keys
+            or not all(isinstance(v, bool) for v in changes.values())
+        ):
+            raise ValueError("중단된 이전 게시와 같은 파일 목록으로 재시도하세요.")
+        for name, existed in changes.items():
+            target = folder / name
+            backup = pending / "old" / name
+            if not target.resolve().is_relative_to(
+                folder.resolve()
+            ) or not backup.resolve().is_relative_to(pending.resolve()):
+                raise ValueError(f"잘못된 복구 경로: {name}")
+            if not existed and not (pending / "ready" / name).exists():
+                target.unlink(missing_ok=True)
+            elif backup.is_file():
+                backup.replace(target)
+        journal.unlink()
+    shutil.rmtree(pending)
+
+
+def publish_group(
+    files: dict[Path, Path], folder: Path, overwrite: bool, lock_name: str
+) -> None:
+    """키는 결과 폴더 기준 상대 경로입니다. 기존 폴더의 다른 월과 파일은 보존합니다."""
+    folder = folder.absolute()
+    if not files or any(
+        key.is_absolute() or ".." in key.parts or not key.name or PENDING in key.parts
+        for key in files
+    ):
+        raise ValueError("게시할 파일 경로를 확인하세요.")
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    # 새 폴더를 만들기 전부터 동일한 잠금 객체를 사용합니다.
+    with output_lock(folder.parent / f".{folder.name}.publish.lock"):
+        if not folder.exists():
+            with TemporaryDirectory(dir=folder.parent, prefix=".publish-") as tmp:
+                ready = Path(tmp) / "ready"
+                _stage(files, ready)
+                ready.rename(folder)
+            return
+
+        # 이전 정제기와도 잠금을 공유합니다. 잠금 파일은 실행 종료 후에도 남습니다.
+        with output_lock(folder / lock_name):
+            pending = folder / PENDING
+            keys = {key.as_posix() for key in files}
+            if pending.exists():
+                _restore(folder, pending, keys)
+            existing = {}
+            for key in files:
+                target = folder / key
+                if (
+                    not target.resolve().is_relative_to(folder.resolve())
+                    or target.is_symlink()
+                ):
+                    raise ValueError(f"잘못된 게시 경로: {key}")
+                if target.exists() and (not overwrite or not target.is_file()):
+                    raise FileExistsError(f"이미 저장된 결과: {target}")
+                existing[key.as_posix()] = target.exists()
+
+            # 다중 파일 교체는 manifest를 마지막에 수행하고 완료 전까지 읽기를 막습니다.
+            pending.mkdir()
+            try:
+                ready = pending / "ready"
+                _stage(files, ready)
+                journal = pending / "changes.json"
+                temp = pending / "changes.tmp"
+                temp.write_text(json.dumps(existing), encoding="utf8")
+                temp.replace(journal)
+                for key in sorted(files, key=lambda k: k.name == "manifest.json"):
+                    target = folder / key
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    if existing[key.as_posix()]:
+                        backup = pending / "old" / key
+                        backup.parent.mkdir(parents=True, exist_ok=True)
+                        target.replace(backup)
+                    (ready / key).replace(target)
+                journal.unlink()
+            except BaseException:
+                _restore(folder, pending, keys)
+                raise
+            shutil.rmtree(pending)
+
+
+def _stage(files: dict[Path, Path], ready: Path) -> None:
+    for key, source in files.items():
+        target = ready / key
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)

@@ -11,8 +11,7 @@ import numpy as np
 import pandas as pd
 
 from ai_backend.features.data_versions import checksum
-from ai_backend.preprocessing.output_lock import output_lock
-from ai_backend.preprocessing.rental_10min import publish
+from ai_backend.preprocessing.publication import publish_group
 from ai_backend.preprocessing.tashu_10min import INTERNAL
 from ai_backend.scratch import scratch_root
 
@@ -268,26 +267,20 @@ def run(
             json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         # 월별 추정치와 공식 기준일 자료가 카탈로그에서 한 표로 섞이지 않게 한다.
-        output.mkdir(parents=True, exist_ok=True)
-        with output_lock(output / ".daejeon_stations.lock"):
-            if any(
-                checksum(trips / f"{month}.parquet") != digest
-                for month, digest in audit["trip_checksums"].items()
-            ) or any(checksum(p) != inputs[p.name] for p in files):
-                raise ValueError(
-                    "게시 전 대여소 기준판 입력 또는 월별 실적이 변경되었습니다."
-                )
-            paths = [*audit["outputs"], "manifest.json"]
-            if not overwrite and any((output / key).exists() for key in paths):
-                raise FileExistsError("기존 대여소 정제본이 있습니다.")
-            for key in paths:
-                dest = output / key
-                publish(
-                    [work / dest.name],
-                    dest.parent,
-                    overwrite,
-                    lock_name=".publish.lock",
-                )
+        if any(
+            checksum(trips / f"{month}.parquet") != digest
+            for month, digest in audit["trip_checksums"].items()
+        ) or any(checksum(p) != inputs[p.name] for p in files):
+            raise ValueError(
+                "게시 전 대여소 기준판 입력 또는 월별 실적이 변경되었습니다."
+            )
+        paths = [*audit["outputs"], "manifest.json"]
+        publish_group(
+            {Path(key): work / Path(key).name for key in paths},
+            output,
+            overwrite,
+            ".daejeon_stations.lock",
+        )
     return audit
 
 

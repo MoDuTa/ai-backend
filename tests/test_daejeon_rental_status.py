@@ -132,6 +132,8 @@ def test_monthly_export_excludes_outages_and_preserves_observations(tmp_path):
     }
     (tmp_path / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
     output = tmp_path / "out"
+    output.mkdir()
+    (output / ".daejeon_status.lock").touch()
     summary = run(tmp_path, output, "2024-03", "2024-03")
     assert summary.filled_pct.between(0, 100).all()
     result = pd.read_parquet(output / "2024-03.parquet")
