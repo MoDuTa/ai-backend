@@ -73,16 +73,12 @@ def present(root, keys):
     if not drive.folders("metadata", "runs"):
         raise ValueError("Drive 수집 루트를 확인할 수 없습니다.")
     found = set()
-    # 날씨는 날짜 폴더 아래에 발표 시각별 하위 폴더가 있다.
-    prefixes = set()
-    for key in keys:
-        depth = 2 if key.startswith("weather/") else 1
-        prefixes.add(tuple(key.split("/")[:-depth]))
+    # Drive는 같은 날짜 아래에도 동명 발표 폴더가 생긴다. 파일의 바로 위
+    # 폴더까지 ID로 찾아야 경로 기반 재귀 조회에서 빠지는 격자가 없다.
+    prefixes = {tuple(key.split("/")[:-1]) for key in keys}
     for parts in sorted(prefixes):
         for parent in drive.folders(*parts):
-            names = rclone(
-                "lsf", parent, "--files-only", "--recursive", "--max-depth", "2"
-            )
+            names = rclone("lsf", parent, "--files-only")
             found.update("/".join((*parts, name)) for name in names.splitlines())
     return found.intersection(keys)
 

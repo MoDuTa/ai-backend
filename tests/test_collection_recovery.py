@@ -132,19 +132,35 @@ def test_select_actual_issuance_exclude_future_and_partial_slots(tmp_path, monke
 
 
 def test_drive_lookup_handles_same_name_directories_and_errors(monkeypatch):
-    key = "weather/observation/2026-12-13/1400/60_127.json.gz"
+    base = "weather/observation/2026-12-13/1400/"
+    key = base + "60_127.json.gz"
+    other = base + "61_127.json.gz"
+    tree = {
+        "root": [("metadata", "meta"), ("weather", "weather")],
+        "meta": [("runs", "reports")],
+        "weather": [("observation", "obs")],
+        "obs": [("2026-12-13", "day1"), ("2026-12-13", "day2")],
+        "day1": [("1400", "first"), ("1400", "second")],
+        "day2": [("1400", "third")],
+    }
 
-    def folders(self, *parts):
-        if parts == ("metadata", "runs"):
-            return ["metadata"]
-        assert parts == ("weather", "observation", "2026-12-13")
-        return ["one", "two"]
+    def directories(parent):
+        return [{"Name": name, "ID": folder} for name, folder in tree[parent]]
 
-    monkeypatch.setattr(recovery.Drive, "folders", folders)
-    monkeypatch.setattr(
-        recovery, "rclone", Mock(side_effect=["", "1400/60_127.json.gz\n"])
-    )
-    assert recovery.present("root", {key}) == {key}
+    def files(command, parent, *args):
+        assert (command, args) == ("lsf", ("--files-only",))
+        return {
+            "first": "60_127.json.gz",
+            "second": "61_127.json.gz",
+            "third": "60_127.json.gz",
+        }[parent]
+
+    monkeypatch.setattr(recovery.Drive, "_directories", staticmethod(directories))
+    monkeypatch.setattr(recovery, "rclone", files)
+    assert recovery.present("root", {key, other, base + "62_127.json.gz"}) == {
+        key,
+        other,
+    }
     monkeypatch.setattr(recovery, "rclone", Mock(side_effect=OSError()))
     with pytest.raises(OSError):
         recovery.recover("root", {key: Mock()}, NOW)
