@@ -3,7 +3,7 @@
 import argparse
 import json
 import os
-from asyncio import Task
+from asyncio import Task, shield
 from functools import partial
 from pathlib import Path
 
@@ -38,7 +38,7 @@ from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
 from ai_backend.ui.simulation_workspace import simulation_workspace
-from ai_backend.ui.training_job import TrainingJob, TrainingStatus
+from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob, TrainingStatus
 from ai_backend.ui.training_months import (
     MonthDraft,
     dataset_panel,
@@ -182,6 +182,7 @@ def dashboard(
     month_draft = MonthDraft()
     settings = TrainingSettingsState()
     busy = False
+    displayed_job_busy = False
     submitted_training: Task[None] | None = None
     operator = Operator.configured()
     tracking_dir = local_tracking_dir()
@@ -410,6 +411,7 @@ def dashboard(
             update_summary()
 
     def update_summary() -> None:
+        nonlocal displayed_job_busy
         scratch_display.set_text(scratch_status())
         name = ALGORITHM_LABELS[settings.algorithm]
         algorithm_display.set_text(f"{name} · {MODE_LABELS[settings.mode]}")
@@ -449,8 +451,9 @@ def dashboard(
         run_description.set_visibility(not tuning)
         tuning_view.show(tuning)
         training_status = training_job.status
-        training = training_status is not None and training_status.running
         manual_results.set_visibility(not tuning or training_status is not None)
+        displayed_job_busy = training_job.occupied
+        tuning_view.update_resume_button()
         try:
             if tuning:
                 trials = settings.trial_count
@@ -492,7 +495,7 @@ def dashboard(
                 selection
                 and effective
                 and not busy
-                and not training
+                and not displayed_job_busy
                 and region_field.value == SEOUL
             )
         )
@@ -501,11 +504,8 @@ def dashboard(
         nonlocal busy
         if busy or region_field.value != SEOUL:
             return
-        if training_job.running:
-            ui.notify(
-                "현재 학습이 끝난 뒤 새 학습이나 튜닝을 시작할 수 있습니다.",
-                type="warning",
-            )
+        if training_job.occupied:
+            ui.notify(JOB_BUSY_MESSAGE, type="warning")
             return
         tuning = settings.mode == "optuna"
         saved = tuning_view.resumable_study if resume and tuning else None
@@ -526,14 +526,16 @@ def dashboard(
                 if (
                     drive != source_root
                     or region_field.value != SEOUL
-                    or training_job.running
                     or not current
                     or current["study_uuid"] != saved["study_uuid"]
                 ):
                     return
-                await tuning_view.resume(current, Path(path), operator, tracking_dir)
+                work = partial(
+                    tuning_view.resume, current, Path(path), operator, tracking_dir
+                )
             elif tuning:
-                await tuning_view.start(
+                work = partial(
+                    tuning_view.start,
                     selected_dataset_root,
                     selection,
                     settings.tuning_space(),
@@ -544,6 +546,14 @@ def dashboard(
                 )
             else:
                 await execute_manual(selection, settings.resolved())
+                return
+            task = training_job.start_task(
+                "model-c-tuning", work, context=ui.context.client
+            )
+            if task is None:
+                ui.notify(JOB_BUSY_MESSAGE, type="warning")
+            else:
+                await shield(task)
         except ValueError as exc:
             ui.notify(str(exc), type="warning")
         finally:
@@ -613,9 +623,11 @@ def dashboard(
             f"{ALGORITHM_LABELS[algorithm]} · 검증 {selection.validation_start}"
             f" ~ {selection.validation_end}"
         )
-        submitted_training = training_job.start(label, lambda progress: train(progress=progress))
+        submitted_training = training_job.start(
+            label, lambda progress: train(progress=progress)
+        )
         if submitted_training is None:
-            ui.notify("이 대시보드에서 학습이 진행 중입니다.", type="warning")
+            ui.notify(JOB_BUSY_MESSAGE, type="warning")
 
     open_collection = ui.context.client.request.query_params.get("tab") == "collection"
     initial_tab = "training" if training_job.running else "catalog"
@@ -695,7 +707,7 @@ def dashboard(
                     5,
                     lambda: (
                         scratch_display.set_text(scratch_status())
-                        if busy or training_job.running
+                        if busy or training_job.occupied
                         else None
                     ),
                 )
@@ -764,6 +776,7 @@ def dashboard(
                     apply_trial,
                     get_drive=lambda: source_root,
                     on_resume=lambda: execute_training(resume=True),
+                    can_resume=lambda: not busy and not training_job.occupied,
                 )
             with picker:
                 training_datasets()
@@ -832,10 +845,17 @@ def dashboard(
                 run_title.enable()
                 run_description.enable()
         if status is None or status is observed_training:
+            if displayed_job_busy != training_job.occupied:
+                update_summary()
             return
         previous = observed_training
         observed_training = status
-        if previous is None or not status.running or not previous.running:
+        if (
+            displayed_job_busy != training_job.occupied
+            or previous is None
+            or not status.running
+            or not previous.running
+        ):
             update_summary()
         show_progress(status.progress, status.active_stage, status.label)
         if not status.running:

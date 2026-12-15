@@ -30,8 +30,10 @@ class TuningWorkspace:
         get_drive: Callable[[], Path | None] = lambda: None,
         *,
         on_resume: Callable[[], Awaitable[None]] | None = None,
+        can_resume: Callable[[], bool] = lambda: True,
     ):
         self.get_drive = get_drive
+        self.can_resume = can_resume
         self.shared_open = False
         self.sharing = False
         self.request = 0
@@ -120,8 +122,13 @@ class TuningWorkspace:
             return report
         return None
 
+    def update_resume_button(self) -> None:
+        self.resume_button.set_enabled(
+            self.can_resume() and self.resumable_study is not None
+        )
+
     def _drive_controls(self) -> None:
-        self.resume_button.set_enabled(self.resumable_study is not None)
+        self.update_resume_button()
         connected = self.get_drive() is not None
         self.shared.set_enabled(connected and not self.active_name)
         self.open_shared_button.set_enabled(
