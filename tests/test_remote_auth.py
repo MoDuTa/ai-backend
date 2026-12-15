@@ -113,19 +113,21 @@ def test_login_logout_and_replay(login, monkeypatch):
     response = finish(browser, query)
     assert response.headers["location"] == "/"
     assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
     cookie = response.headers["set-cookie"]
     assert "Secure" in cookie and "HttpOnly" in cookie and "SameSite=lax" in cookie
     assert EMAIL not in cookie
     key = browser.cookies[web.SESSION_COOKIE]
-    assert browser.get("/").json() == EMAIL
+    dashboard = browser.get("/")
+    assert dashboard.json() == EMAIL
+    assert dashboard.headers["referrer-policy"] == "same-origin"
     assert finish(browser, query).status_code == 400
-    assert (
-        browser.post(
-            "/logout", headers={"origin": "https://other.example.org"}
-        ).status_code
-        == 403
-    )
-    assert browser.post("/logout", headers={"origin": ORIGIN}).status_code == 303
+    for headers in ({}, {"origin": "null"}, {"origin": "https://other.example.org"}):
+        assert browser.post("/logout", headers=headers).status_code == 403
+        assert key in auth.sessions
+    logged_out = browser.post("/logout", headers={"origin": ORIGIN})
+    assert logged_out.status_code == 303
+    assert web.SESSION_COOKIE not in browser.cookies
     assert key not in auth.sessions
     assert (
         browser.get("/", headers={"cookie": f"{web.SESSION_COOKIE}={key}"}).status_code

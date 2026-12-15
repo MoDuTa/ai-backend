@@ -275,7 +275,11 @@ class RequireLogin:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 headers["Cache-Control"] = "no-store"
-                headers["Referrer-Policy"] = "no-referrer"
+                # 일반 POST 폼은 no-referrer에서 Origin이 null이 된다.
+                # 로그인 콜백의 일회용 코드는 다른 경로로도 전달하지 않는다.
+                headers["Referrer-Policy"] = (
+                    "no-referrer" if path in PUBLIC else "same-origin"
+                )
                 headers["X-Frame-Options"] = "DENY"
             await send(message)
 
