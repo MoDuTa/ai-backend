@@ -17,7 +17,7 @@ REQUIRED = ("manifest.json", "features.parquet", "targets.parquet")
 
 
 class TrainingStore(JobStore):
-    """월별 공유본의 파일 이름과 크기만 조회한다. 본문·체크섬 검사는 실행 PC가 맡는다."""
+    """학습셋 본문을 내려받지 않고 선택 가능한 월과 파일 버전을 확인한다."""
 
     def _folders(self, parent, pattern):
         folders = {}
@@ -38,28 +38,29 @@ class TrainingStore(JobStore):
             parents = " or ".join(f"'{folder}' in parents" for folder in by_id)
             files = defaultdict(dict)
             for item in self._list_items(
-                f"({parents}) and ({names})", "parents,name,mimeType,size"
+                f"({parents}) and ({names})",
+                "parents,name,mimeType,size,sha256Checksum",
             ):
                 for parent in item.get("parents", []):
                     if parent not in by_id or item["name"] not in REQUIRED:
                         continue
                     name = item["name"]
-                    files[parent][name] = (
+                    valid = (
                         name not in files[parent]
                         and not item["mimeType"].startswith(
                             "application/vnd.google-apps."
                         )
                         and int(item.get("size") or 0) > 0
                     )
+                    files[parent][name] = item if valid else None
             for folder, month in by_id.items():
                 if all(files[folder].get(key) for key in REQUIRED):
-                    yield month
+                    yield month, files[folder]
 
-    def datasets(self, selection: Training | None = None):
+    def _profiles(self, selection):
         root = self._folders(self.root, "training_sets").get("training_sets")
         if not root:
-            return {}
-        result = {}
+            return
         for profile, folder in sorted(self._folders(root, PROFILE_PATTERN).items()):
             if selection and profile != selection.profile:
                 continue
@@ -67,10 +68,59 @@ class TrainingStore(JobStore):
             if selection:
                 selected = selection.training_months + selection.validation_months
                 months = {month: months[month] for month in selected if month in months}
-            ready = tuple(sorted(self._complete(months)))
+            ready = dict(self._complete(months))
             if ready:
-                result[profile] = ready
-        return result
+                yield profile, ready
+
+    def datasets(self, selection: Training | None = None):
+        return {
+            profile: tuple(sorted(months))
+            for profile, months in self._profiles(selection)
+        }
+
+    def input_versions(self, selection: Training) -> dict[str, dict[str, str]]:
+        """Worker가 실제로 읽은 월별 사본을 Drive의 SHA-256과 대조하기 위한 값."""
+        ready = dict(self._profiles(selection)).get(selection.profile, {})
+        versions = {}
+        for month in selection.training_months + selection.validation_months:
+            if month not in ready:
+                raise ValueError(
+                    f"{month} 공유 학습셋 파일이 누락되었거나 중복됐습니다."
+                )
+            versions[month] = {
+                name: item.get("sha256Checksum", "")
+                for name, item in ready[month].items()
+            }
+            if not all(
+                re.fullmatch("[a-f0-9]{64}", value)
+                for value in versions[month].values()
+            ):
+                raise ValueError(f"{month} 공유 학습셋의 체크섬이 없습니다.")
+        return versions
+
+    def published(self, algorithm, run_id, expected):
+        """동기화 폴더에 저장한 실행이 팀 Drive API에서도 동일한지 확인한다."""
+        folder = self.root
+        for name in ("models", algorithm, run_id):
+            folder = self._folders(folder, re.escape(name)).get(name)
+            if not folder:
+                return False
+        artifacts = self._folders(folder, "artifacts").get("artifacts")
+        if not artifacts:
+            return False
+        found = {}
+        for parent, prefix in ((folder, ""), (artifacts, "artifacts/")):
+            for item in self._list_items(
+                f"'{parent}' in parents", "name,sha256Checksum"
+            ):
+                key = prefix + item["name"]
+                if key in expected:
+                    if key in found:
+                        raise DriveError(
+                            "공유 모델 폴더에 같은 이름의 결과가 중복됩니다."
+                        )
+                    found[key] = item.get("sha256Checksum")
+        return found == expected
 
 
 @contextmanager

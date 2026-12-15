@@ -11,6 +11,7 @@ ai-backend/
 ├─ src/ai_backend/
 │  ├─ config/datasets.toml # Drive 데이터 경로, 기간 기준, 선택 피처 정의
 │  ├─ drive/            # Google OAuth, 카탈로그 조회, 실행 PC별 작업 요청·진행 이력 저장
+│  │  └─ worker.py      # 지정 PC의 대기 요청 감지, 진행 이력과 게시 복구
 │  ├─ preprocessing/    # 원본 데이터 정제 및 대여소별 10분 실적 집계
 │  │  └─ sdot.py         # S-DoT 유동인구를 대여소·요일·10분대별로 정리
 │  ├─ features/         # 평균 이용량 계산 및 학습 입력 생성
@@ -27,6 +28,7 @@ ai-backend/
 │  │  ├─ run_history.py          # 로컬 MLflow 실행 기록과 Drive 공유
 │  │  ├─ evaluate_model_c.py     # 저장된 모델로 월별 데이터 재검증
 │  │  ├─ train_model_c.py        # 모델 C 학습·검증과 파일 저장
+│  │  ├─ worker_model.py         # 공유 입력 버전 확인, 모델 C 실행과 결과 게시
 │  │  ├─ study_sharing.py        # 완료 Study의 Drive 게시·검증·조회
 │  │  ├─ tuning_origin.py         # 재학습에 사용한 원본 Study·Trial 식별
 │  │  ├─ tuning_comparison.py     # 기본·튜닝 모델의 학습 조건 확인
@@ -90,7 +92,7 @@ uv run --locked --env-file .env python -m ai_backend.drive check --region daejeo
 
 ### Drive 작업 요청과 진행 상태
 
-공유 Drive에 학습 요청과 상태 기록을 저장합니다. 웹과 CLI에서 등록한 요청은 실행 PC의 Worker가 처리할 때까지 대기합니다. 현재 Worker는 구현 전입니다. `worker_id`는 실행할 PC, `operator_id`는 요청자를 표시합니다. 두 값은 인증 수단으로 사용할 수 없습니다.
+공유 Drive에 학습 요청과 상태 기록을 저장합니다. 웹과 CLI에서 등록한 요청은 실행 PC의 Worker가 처리할 때까지 대기합니다. `worker_id`는 실행할 PC, `operator_id`는 요청자를 표시합니다. 두 값은 인증 수단으로 사용할 수 없습니다.
 
 1. 앞 절의 OAuth 설정과 `bike-ai` 편집 권한이 필요합니다. `login --jobs`에서 읽기와 [앱 파일 관리 권한](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)을 함께 허용합니다. 기존 조회 토큰과 별도로 저장합니다. 서버에서만 `MODUTA_DRIVE_JOBS_REFRESH_TOKEN`을 비밀 환경변수로 지정할 수 있습니다.
 2. `check --jobs`는 루트 권한을 검사합니다. 실제 쓰기를 확인하려면 `probe`를 사용합니다. 연결 확인용 요청 한 건과 진행·완료 기록을 남기며 학습 요청과 구별됩니다.
@@ -108,7 +110,6 @@ uv run --locked --env-file .env python -m ai_backend.drive.jobs submit --worker 
 uv run --locked --env-file .env python -m ai_backend.drive.jobs list --worker desktop
 $job = Read-Host '등록할 때 출력된 job-으로 시작하는 ID'
 uv run --locked --env-file .env python -m ai_backend.drive.jobs show --worker desktop --job $job
-uv run --locked --env-file .env python -m ai_backend.drive.jobs update --worker desktop --job $job --revision 0 --state running --progress 10 --message "입력 준비"
 ```
 
 - `bike-ai/jobs/<worker_id>/<job_id>/request.json`이 있으면 대기(`queued`, 차수 0)로 봅니다. 진행 상태는 `status-000001.json`부터 새 파일로 추가합니다. 시간은 UTC입니다. 진행률은 줄일 수 없으며 자주 쓰는 대신 단계가 바뀔 때 기록하는 것을 권장합니다. 메시지와 제목은 공유되므로 인증 정보나 로컬 경로를 넣지 마세요.
@@ -116,9 +117,32 @@ uv run --locked --env-file .env python -m ai_backend.drive.jobs update --worker 
 - [미리 발급한 Drive ID](https://developers.google.com/workspace/drive/api/guides/create-file)를 같은 차수에서 재사용해 중복 쓰기를 차단합니다. 시작 기록에 성공한 Worker만 학습을 실행해야 합니다. 충돌이나 통신 오류가 발생하면 먼저 `show`로 재조회하세요. 요청이 게시되지 않은 경우에만 같은 PC와 같은 `--job` ID로 등록을 재시도하세요.
 - 저장 폴더와 기록은 동일한 OAuth 앱으로 조회합니다. Drive에서 수동으로 같은 이름의 폴더를 만들거나 기록 파일을 이동하지 마세요. 조회할 때 기록 차수, 파일 ID 연결, 요청과 최신 상태의 체크섬을 대조합니다.
 
+### PC Worker 실행
+
+실행 PC에서 Worker를 켜면 웹과 CLI에서 등록한 학습 요청을 확인합니다. 요청과 상태는 Drive API로 처리하고 학습셋과 모델은 데스크톱용 Google Drive의 동기화 폴더를 사용합니다. 학습 중 요청 웹을 닫아도 Worker는 계속 실행됩니다.
+
+1. **실행 PC**의 `.env`에 고유한 `MODUTA_WORKER_ID`를 하나 지정합니다. 예를 들어 데스크톱은 `desktop`, 노트북은 `laptop`으로 정하고 **서버**의 `MODUTA_WORKER_IDS`에 같은 이름을 등록합니다.
+2. `MODUTA_DRIVE_ROOT`에는 그 PC에서 동기화한 `bike-ai` 경로를, `MODUTA_DRIVE_FOLDER_ID`에는 동일 폴더의 ID를 지정합니다. 동일한 Google OAuth 앱의 웹용 JSON을 `MODUTA_GOOGLE_CLIENT_FILE`로 지정하고 각 PC에서 `login --jobs`를 실행합니다. 인증 토큰과 MLflow DB는 PC별로 보관합니다. 아직 요청자 인증이 없으므로 신뢰하는 팀 환경에서만 실행하세요.
+3. 웹 전용 가상환경을 지정하지 않은 새 터미널에서 전체 학습 환경을 설치합니다. 아래 실행 방식 중 하나를 선택합니다.
+
+```powershell
+uv sync --locked --python 3.13
+# 연결과 대기 건수만 확인
+uv run --locked --env-file .env python -m ai_backend.drive.worker --check
+# 최대 한 건 처리 후 종료
+uv run --locked --env-file .env python -m ai_backend.drive.worker --once
+# 30초 간격으로 계속 감시
+uv run --locked --env-file .env python -m ai_backend.drive.worker --poll-seconds 30
+```
+
+- **시작** 시 이 PC의 가장 오래된 대기 요청부터 처리합니다. 연결 확인용 요청은 제외합니다. 동기화된 `request.json`과 API 요청이 일치하고, 로컬 학습 잠금과 Drive 시작 기록을 확보한 PC만 실행합니다. Worker가 처리할 요청을 CLI로 미리 실행 중으로 바꾸지 마세요.
+- **학습** 시 실행 시점의 Drive 체크섬을 실제 입력과 대조합니다. 모델 4개와 지표는 `data/models/model_c/<run_id>/`에, 실험은 로컬 MLflow에 기록합니다. 진행률은 주요 단계별로 표시됩니다.
+- **게시** 시 `bike-ai/models/<알고리즘>/<run_id>/`에 결과를 저장합니다. Drive API에서 `run.json`, `artifacts/`의 모델 4개, `manifest.json`, `metrics.json`의 SHA-256이 모두 일치해야 완료 처리합니다. 99%에 머물면 PC의 Drive 동기화를 확인하세요.
+- **복구** 시 같은 PC·ID·모델 경로를 사용합니다. `--once`에서 동기화 확인이 기본 180초를 넘기면 종료 코드 2를 반환합니다. `--sync-timeout`으로 조정할 수 있습니다. 모델 폴더 아래 `.worker-*.json`은 진행 중인 작업의 로컬 기록입니다. 재시작 시 완성된 모델은 재학습 없이 게시를 이어가고 저장 전에 중단된 학습은 실패로 정리합니다. 실패한 학습은 새 요청으로 등록합니다.
+
 ### 학습 요청 서버
 
-기존 로컬 대시보드와 별도로 [요청 화면](http://127.0.0.1:8081)을 실행합니다. 서버는 Drive API로 서울 학습셋과 작업 상태를 조회하고 요청을 저장합니다. 로컬 학습기와 MLflow·Prefect를 로드하지 않습니다. 사용자 인증과 Worker 연결은 아직 준비 중이므로 로컬 주소에서만 실행됩니다.
+기존 로컬 대시보드와 별도로 [요청 화면](http://127.0.0.1:8081)을 실행합니다. 서버는 Drive API로 서울 학습셋과 작업 상태를 조회하고 요청을 저장합니다. 로컬 학습기와 MLflow·Prefect를 로드하지 않습니다. 사용자 인증을 구현하기 전까지는 로컬 주소에서만 실행됩니다.
 
 1. 위의 `login --jobs`를 완료하거나 서버 전용 인증 정보를 설정합니다.
 2. `.env`에 실행 대상 PC의 ID를 `MODUTA_WORKER_IDS=desktop,laptop`처럼 등록합니다. 설정된 목록은 접속 상태를 나타내지 않습니다. 비워 두면 학습셋만 조회할 수 있습니다. 요청자 ID는 `MODUTA_OPERATOR_ID` 또는 화면 입력값을 사용합니다.

@@ -199,7 +199,7 @@ class JobStore(Drive):
         request, status, _ = self._snapshot(worker, job, self._path(worker, job))
         return request, status
 
-    def list_jobs(self, worker):
+    def list_jobs(self, worker, *, skip=frozenset()):
         area = self._worker(worker)
         if not area:
             return []
@@ -211,6 +211,8 @@ class JobStore(Drive):
             if folder.get("appProperties") != MARKER or folder["mimeType"] != FOLDER:
                 continue
             job = JOB_ID.validate_python(folder["name"])
+            if job in skip:
+                continue
             try:
                 request, status, _ = self._snapshot(worker, job, valid_id(folder["id"]))
             except PendingUpload:
