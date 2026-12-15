@@ -550,4 +550,8 @@ uv run --locked python -m ai_backend.preprocessing.realtime_month data/realtime 
 uv run --locked python -m ai_backend.features.drive_catalog --drive-root "$drive" --region seoul --source-config "src/ai_backend/config/datasets.toml"
 ```
 
-**DEM 공유 범위**는 `dem.name`과 `dem.description`입니다. 원본, 좌표·고도값, 샘플 행, 파일 경로는 여기에 넣지 않습니다. DEM은 Git에서 제외된 로컬 데이터 경로에서 처리하고 Drive와 동기화되는 위치에 저장하지 않습니다. 학습셋 게시 함수는 로컬 전용 표시, 입력 이력, 피처·정답의 실제 Parquet 스키마를 확인한 뒤 검증한 파일을 복사합니다. 모델·튜닝 실행도 고도 프로필의 게시를 차단합니다.
+**DEM 공유 범위**는 `dem.name`과 `dem.description`입니다. 원본, 좌표·고도값, 샘플 행, 파일 경로는 여기에 넣지 않습니다. DEM은 Git에서 제외된 로컬 데이터 경로에서 처리하고 Drive와 동기화되는 위치에 저장하지 않습니다.
+
+- 학습셋을 게시할 때 입력 경로와 확장자(`.img`, `.dem`, `.dt0`~`.dt2`), 월별 manifest, 피처·정답 Parquet의 열과 메타데이터를 확인합니다.
+- 학습·검증 월 중 하나라도 로컬 전용이면 모델 manifest와 Optuna Study에 `local_only: true`를 기록합니다. Study를 재개하거나 추천 설정을 복사해 다시 학습해도 이 제한이 유지됩니다.
+- 재검증과 독립 테스트도 원본 모델 또는 평가 월이 로컬 전용이면 결과를 로컬에만 저장합니다. 평가 월의 manifest를 확인할 수 없는 경우에도 Drive 게시를 건너뜁니다.

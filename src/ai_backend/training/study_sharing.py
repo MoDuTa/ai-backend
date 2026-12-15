@@ -118,6 +118,7 @@ def _portable_report(report: dict) -> dict:
         fields = (
             "study_id",
             "study_uuid",
+            "local_only",
             "region",
             "profile",
             "algorithm",
@@ -208,9 +209,9 @@ def _version_dir(root: Path, uuid: str, digest: str) -> Path:
 
 
 def publish_study(drive: Path, report: dict) -> str:
-    if restricted(report.get("profile", "")):
-        raise ValueError(NOTICE)
     """Publish immutable JSON files together. On concurrent publication verify the winner."""
+    if report.get("local_only") or restricted(report.get("profile", "")):
+        raise ValueError(NOTICE)
     metadata, trials = _files(report)
     digest = sha256(metadata).hexdigest()
     dest = _version_dir(_root(drive), report["study_uuid"], digest)

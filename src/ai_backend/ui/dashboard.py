@@ -557,6 +557,9 @@ def dashboard(
                 train,
                 tuning_origin=origin,
                 tuning_validation_months=study_months,
+                tuning_local_only=bool(
+                    recommendation and recommendation[0].get("local_only")
+                ),
                 source_study=recommendation[0] if origin is not None else None,
             )
         )

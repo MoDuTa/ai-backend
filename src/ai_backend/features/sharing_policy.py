@@ -1,7 +1,8 @@
 """공유 경계에서 검사하는 로컬 전용 지형 자료 식별자."""
 
+import json
 import re
-from pathlib import PurePath
+from pathlib import Path, PurePath
 
 import pyarrow.parquet as pq
 
@@ -28,12 +29,15 @@ def restricted_file(path: PurePath) -> bool:
     }
 
 
-def check_dataset(folder, manifest):
+def dataset_local_only(folder: Path, manifest: dict) -> bool:
+    """게시 검사와 학습·검증 결과의 공유 범위에 같은 기준을 적용한다."""
     if (
         manifest.get("local_only")
         or restricted(folder.parent.name)
         or any(restricted(key) for key in manifest.get("feature_groups", ()))
-        or any(restricted_file(PurePath(path)) for path in manifest.get("source_files", ()))
+        or any(
+            restricted_file(PurePath(path)) for path in manifest.get("source_files", ())
+        )
         or any(
             restricted_file(PurePath(entry.get("path", "")))
             for entry in manifest.get("source_versions", ())
@@ -44,13 +48,39 @@ def check_dataset(folder, manifest):
             for recipe in manifest.get("custom_features", {}).values()
         )
     ):
-        raise ValueError(NOTICE)
+        return True
     for name in ("features.parquet", "targets.parquet"):
         schema = pq.read_schema(folder / name)
         metadata = schema.metadata or {}
         if metadata.get(b"local_only", b"").lower() in (b"true", b"1"):
-            raise ValueError(NOTICE)
+            return True
         if any(restricted(column) for column in schema.names) or any(
             restricted(key.decode(errors="replace")) for key in schema.metadata or {}
         ):
-            raise ValueError(NOTICE)
+            return True
+    return False
+
+
+def input_local_only(folder: Path) -> bool:
+    """원본 월 또는 검증용 사본에서 확인한다. 출처가 없는 옛 자료는 로컬 평가만 허용한다."""
+    try:
+        manifest = json.loads((folder / "manifest.json").read_bytes())
+    except (FileNotFoundError, ValueError):
+        return True
+    return not isinstance(manifest, dict) or dataset_local_only(folder, manifest)
+
+
+def check_dataset(folder: Path, manifest: dict) -> None:
+    if dataset_local_only(folder, manifest):
+        raise ValueError(NOTICE)
+
+
+def run_local_only(manifest: dict) -> bool:
+    """기존 모델도 피처와 원본 Study의 공유 제한을 확인한다."""
+    origin = manifest.get("tuning_origin")
+    return bool(
+        manifest.get("local_only")
+        or (isinstance(origin, dict) and origin.get("local_only"))
+        or restricted(manifest.get("profile", ""))
+        or any(restricted(c) for c in manifest.get("feature_columns", ()))
+    )

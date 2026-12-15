@@ -60,7 +60,10 @@ def count_budgeted_trials(study: optuna.Study) -> int:
 
 def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
     saved = study.user_attrs
-    adjustable = {"n_trials", "planned_trial_fits", "timeout_seconds"}
+    # 재개 시 로컬 제한은 추가할 수만 있다. 새 입력에 표시가 없어도 기존 제한은 유지한다.
+    adjustable = {"n_trials", "planned_trial_fits", "timeout_seconds", "local_only"}
+    if saved.get("local_only"):
+        metadata = {**metadata, "local_only": True}
     if resume:
         # Only a study interrupted before its first trial can have partially written metadata.
         has_trials = bool(study.get_trials(deepcopy=False))

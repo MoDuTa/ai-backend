@@ -20,7 +20,12 @@ from mlflow.exceptions import MlflowException
 from sqlalchemy.exc import SQLAlchemyError
 
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
-from ai_backend.features.sharing_policy import NOTICE, restricted, restricted_file
+from ai_backend.features.sharing_policy import (
+    NOTICE,
+    restricted,
+    restricted_file,
+    run_local_only,
+)
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
 
@@ -397,9 +402,7 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
     manifest = artifact_dir / "manifest.json"
     names = ["manifest.json", "metrics.json"]
     info = json.loads(manifest.read_text(encoding="utf-8"))
-    if info.get("local_only") or any(
-        restricted(c) for c in info.get("feature_columns", [])
-    ):
+    if run_local_only(info):
         raise ValueError(NOTICE)
     if not is_evaluation:
         models = info["models"]
@@ -448,6 +451,10 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
         parent = drive / "models" / "evaluations" / model_version
     else:
         parent = drive / "models" / algorithm
+    # 원본 Study와 모델은 공유 폴더를 만들기 전에 검사한다. 수동 재게시에도 적용한다.
+    if source_study and source_study.get("local_only"):
+        raise ValueError(NOTICE)
+    files = artifacts_to_publish(folder, is_evaluation)
     parent.mkdir(parents=True, exist_ok=True)
     output = parent / folder.name
 
@@ -466,7 +473,6 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     if folder.resolve() == output.resolve():
         ensure_study(output / "artifacts")
         return output
-    files = artifacts_to_publish(folder, is_evaluation)
     with TemporaryDirectory(dir=parent, prefix=".pub-") as temp:
         prepared = Path(temp)
         artifacts = prepared / "artifacts"

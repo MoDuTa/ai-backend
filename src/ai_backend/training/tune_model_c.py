@@ -150,6 +150,7 @@ def tune_model_c(
                 )
 
         metadata = {
+            **({"local_only": True} if data.local_only else {}),
             "region": SEOUL,
             "profile": selection.profile,
             "algorithm": space.algorithm,
