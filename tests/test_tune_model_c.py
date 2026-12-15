@@ -61,7 +61,12 @@ def test_catboost_study_classifies_subprocess_errors(
 
 @pytest.mark.parametrize(
     ("algorithm", "trial_count", "metric"),
-    [("lightgbm", 3, "mse"), ("xgboost", 1, "rmse"), ("catboost", 1, "mae")],
+    [
+        ("lightgbm", 3, "mse"),
+        ("xgboost", 1, "rmse"),
+        ("catboost", 1, "mae"),
+        ("random_forest", 2, "rmse"),
+    ],
 )
 def test_study_reuses_preparation_and_trains_exactly_four_models_per_trial(
     tmp_path, monkeypatch, algorithm, trial_count, metric
@@ -88,6 +93,7 @@ def test_study_reuses_preparation_and_trains_exactly_four_models_per_trial(
                 "lightgbm": "regression_l1",
                 "xgboost": "reg:squarederror",
                 "catboost": "RMSE",
+                "random_forest": "absolute_error",
             }[algorithm]
         ],
         ranges={"rounds": [1, 3]},
@@ -114,6 +120,10 @@ def test_study_reuses_preparation_and_trains_exactly_four_models_per_trial(
     assert len({id(call.args[0]) for call in fit.call_args_list}) == 1
 
     info = study.user_attrs
+    if algorithm == "random_forest":
+        from importlib.metadata import version
+
+        assert info["algorithm_version"] == version("scikit-learn")
     assert info["planned_trial_fits"] == trial_count * 4
     assert info["final_refit_fits"] == 4
     assert info["training_months"] == ["2024-01"] and info["validation_months"] == [

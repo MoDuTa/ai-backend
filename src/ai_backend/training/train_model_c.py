@@ -4,26 +4,28 @@ import argparse
 import json
 import os
 import re
+import unicodedata
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import catboost as cb
 import duckdb
 import lightgbm as lgb
-import numpy as np
+import sklearn
+import skops
 import xgboost as xgb
 from mlflow.entities import Param, RunTag
+from sklearn.ensemble import RandomForestRegressor
 
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.regions import SEOUL
 from ai_backend.features.sharing_policy import NOTICE
 from ai_backend.local_job import local_job
-from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.catboost_adapter import (
     CATBOOST_CATEGORY_ENCODING,
     CATBOOST_MISSING_TOKEN,
@@ -49,7 +51,6 @@ from ai_backend.training.model_c_data import (
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
     evaluate_months,
-    feature_batch,
     lightgbm_scoring,
     normalize_selection_metric,
 )
@@ -57,8 +58,15 @@ from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
     prepare_model_c_data,
 )
+from ai_backend.training.random_forest_adapter import (
+    fit_random_forest_regressor,
+    random_forest_scoring,
+)
+from ai_backend.training.random_forest_io import save_random_forest
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
+    RUN_DESCRIPTION_LIMIT,
+    RUN_TITLE_LIMIT,
     Operator,
     dataset_reference,
     local_tracking_dir,
@@ -67,9 +75,10 @@ from ai_backend.training.run_history import (
 )
 from ai_backend.training.study_sharing import save_model_study
 from ai_backend.training.training_settings import (
-    TRAINING_ALGORITHMS,
+    MODEL_ALGORITHMS,
     load_training_settings,
     resolve_training_settings,
+    training_schema,
 )
 from ai_backend.training.tuning_origin import origin_tags, tuning_validation_periods
 from ai_backend.training.xgboost_adapter import (
@@ -84,7 +93,9 @@ MODEL_LABELS = {
     "return_30_60": "30~60분 반납",
 }
 DEFAULT_MODELS_DIR = Path("data/models/model_c")
-type ModelCRegressor = lgb.Booster | xgb.Booster | cb.CatBoostRegressor
+type ModelCRegressor = (
+    lgb.Booster | xgb.Booster | cb.CatBoostRegressor | RandomForestRegressor
+)
 
 
 @dataclass(frozen=True)
@@ -110,34 +121,13 @@ def fit_lightgbm_regressor(
     engine_params: dict,
     on_iteration: Callable[[int], None],
 ) -> lgb.Booster:
-    count = data.training_rows[target]
-    columns = data.columns
-    # 원시 행 전체를 pandas에 적재하지 않고 디스크 배열로 옮긴 후 LightGBM에 전달합니다.
-    # 실패 시 traceback이 배열을 잡고 있어도 Windows에서 작업 폴더를 정리할 수 있어야 합니다.
-    folder = scratch_root()
-    check_space(folder, count * (len(columns) + 1) * np.dtype(np.float32).itemsize)
-    with (
-        TemporaryFile(dir=folder) as features_file,
-        TemporaryFile(dir=folder) as labels_file,
-    ):
-        matrix = np.memmap(
-            features_file, mode="w+", dtype=np.float32, shape=(count, len(columns))
-        )
-        labels = np.memmap(labels_file, mode="w+", dtype=np.float32, shape=(count,))
-        offset = 0
-        for batch in data.training_batches(target):
-            end = offset + batch.num_rows
-            matrix[offset:end] = feature_batch(batch, len(columns))
-            labels[offset:end] = batch.column(len(columns)).to_numpy(
-                zero_copy_only=False
-            )
-            offset = end
+    with data.training_matrix(target) as (matrix, labels):
         return lgb.train(
             engine_params,
             lgb.Dataset(
                 matrix,
                 label=labels,
-                feature_name=list(columns),
+                feature_name=list(data.columns),
                 categorical_feature=data.categorical,
             ),
             num_boost_round=rounds,
@@ -156,6 +146,10 @@ def fit_model_c(
     checkpoints: CatBoostCheckpoints | None = None,
 ) -> dict[str, ModelCRegressor]:
     """Fit one four-target bundle without reading Drive or publishing model files."""
+    if checkpoints is not None and algorithm != "catboost":
+        raise ValueError(
+            "CatBoost 체크포인트는 CatBoost 학습에서만 사용할 수 있습니다."
+        )
     engine_params = resolve_training_settings(
         algorithm, settings, rounds=rounds, threads=threads
     )
@@ -164,6 +158,7 @@ def fit_model_c(
         "lightgbm": fit_lightgbm_regressor,
         "xgboost": fit_xgboost_regressor,
         "catboost": fit_catboost_regressor,
+        "random_forest": fit_random_forest_regressor,
     }[algorithm]
     models = {}
     for index, target in enumerate(TARGETS):
@@ -236,6 +231,11 @@ def score_model_c(
         scoring = xgboost_scoring(
             data.columns, data.xgboost_categories, models, threads
         )
+    elif algorithm == "random_forest":
+        fields, joins = data.encoded_projection
+        scoring = random_forest_scoring(
+            fields, joins, len(data.columns), models, threads
+        )
     elif algorithm == "lightgbm":
         fields, joins = data.encoded_projection
         scoring = lightgbm_scoring(fields, joins, len(data.columns), models, threads)
@@ -273,6 +273,8 @@ def train_model_c(
     tracking_dir: Path | None = None,
     share_drive: Path | None = None,
     run_id: str | None = None,
+    run_title: str | None = None,
+    run_description: str | None = None,
     expected_datasets: dict[str, str] | None = None,
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
@@ -288,6 +290,21 @@ def train_model_c(
         list(tuning_validation_months), tuning_origin
     )
     created_at = datetime.now(timezone(timedelta(hours=9)))
+    # 제목은 표시용이며 중복될 수 있다. 경로와 이력 연결은 실행 ID만 사용한다.
+    raw_title = run_title or ""
+    title = raw_title.strip() or created_at.date().isoformat()
+    # 이모지를 잇는 ZWJ는 보존하고, 앞뒤 공백을 제거하기 전에도 제어 문자와 줄바꿈을 검사한다.
+    if len(title) > RUN_TITLE_LIMIT or any(
+        unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in raw_title
+    ):
+        raise ValueError(f"실행 제목은 한 줄에 {RUN_TITLE_LIMIT}자 이내로 입력하세요.")
+    description = (
+        (run_description or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    )
+    if len(description) > RUN_DESCRIPTION_LIMIT:
+        raise ValueError(f"실행 설명은 {RUN_DESCRIPTION_LIMIT}자 이내로 입력하세요.")
+    if "\x00" in description:
+        raise ValueError("실행 설명에 널 문자를 사용할 수 없습니다.")
     if run_id is None:
         run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     elif not re.fullmatch(r"run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}", run_id):
@@ -296,20 +313,24 @@ def train_model_c(
     if destination.exists():
         raise FileExistsError(f"이미 저장된 학습 실행입니다. {destination}")
     operator = operator if operator is not None else Operator.configured()
-    if algorithm not in TRAINING_ALGORITHMS:
+    if algorithm not in MODEL_ALGORITHMS:
         raise ValueError(f"지원하지 않는 학습 알고리즘입니다. {algorithm}")
     library_version = {
         "lightgbm": lgb.__version__,
         "xgboost": xgb.__version__,
         "catboost": cb.__version__,
+        "random_forest": sklearn.__version__,
     }[algorithm]
+    versions = {f"{algorithm}_version": library_version}
+    if algorithm == "random_forest":
+        versions["skops_version"] = skops.__version__
     params = {
         "algorithm": algorithm,
         "profile": selection.profile,
         "training_months": ",".join(training),
         "selection_metric": selection_metric,
         "evaluation_kind": "training_validation",
-        f"{algorithm}_version": library_version,
+        **versions,
     }
     if study_months:
         params["tuning_validation_months"] = ",".join(study_months)
@@ -338,6 +359,8 @@ def train_model_c(
                     created_at,
                     operator,
                     params,
+                    run_title=title,
+                    run_description=description,
                 )
             )
         if tracking is not None:
@@ -345,11 +368,7 @@ def train_model_c(
         training_settings = resolve_training_settings(
             algorithm, settings, rounds=rounds
         )
-        thread_key = {
-            "lightgbm": "num_threads",
-            "xgboost": "nthread",
-            "catboost": "thread_count",
-        }[algorithm]
+        thread_key = training_schema(algorithm).thread_key
         threads = training_settings[thread_key]
         if tracking is not None:
             with record_history():
@@ -511,6 +530,11 @@ def train_model_c(
             elif algorithm == "xgboost":
                 path = saved / f"{target}.ubj"
                 path.write_bytes(model.save_raw(raw_format="ubj"))
+            elif algorithm == "random_forest":
+                path = saved / f"{target}.skops"
+                save_random_forest(
+                    model, path, run_id, target, data.columns, data.encoding
+                )
             else:
                 path = saved / f"{target}.txt"
                 path.write_text(model.model_to_string(), encoding="utf-8", newline="\n")
@@ -525,6 +549,8 @@ def train_model_c(
             "local_only": local_only,
             "schema_version": 1,
             "run_id": run_id,
+            "run_title": title,
+            "run_description": description,
             "mlflow_run_id": tracking.id if tracking is not None else None,
             "operator_id": operator.id or None,
             "operator_name": operator.name or None,
@@ -540,7 +566,7 @@ def train_model_c(
             "target_basis": data.target_basis,
             "rounds": training_settings["rounds"],
             "training_settings": training_settings,
-            f"{algorithm}_version": library_version,
+            **versions,
             "feature_columns": data.columns,
             "categorical": data.categorical,
             **category_metadata,
@@ -585,7 +611,7 @@ def train_model_c(
             publish_run(destination, share_drive)
         except (OSError, ValueError) as exc:
             warning = f"공유 Drive 게시 실패 · {exc}"
-    message = f"학습과 검증 완료 · {run_id}"
+    message = f"학습과 검증 완료 · {title}"
     if warning:
         message += f" · 로컬 모델 저장됨 · {warning}"
     elif share_drive is not None:
@@ -653,14 +679,22 @@ def main() -> None:
         default="mae",
         help="네 타깃의 평균 검증 지표",
     )
-    parser.add_argument("--algorithm", choices=TRAINING_ALGORITHMS, default="lightgbm")
+    parser.add_argument("--algorithm", choices=MODEL_ALGORITHMS, default="lightgbm")
+    parser.add_argument(
+        "--run-title", help="실행 제목 (기본값은 한국 시간 기준 학습 시작일)"
+    )
+    parser.add_argument(
+        "--run-description", help=f"실행 설명 (선택, 최대 {RUN_DESCRIPTION_LIMIT}자)"
+    )
     parser.add_argument(
         "--settings",
         type=Path,
         help="알고리즘 설정 JSON 또는 대시보드에서 복사한 추천 설정 JSON",
     )
     parser.add_argument(
-        "--rounds", type=int, help=f"부스팅 반복 횟수 (기본 {DEFAULT_ROUNDS})"
+        "--rounds",
+        type=int,
+        help=f"부스팅 반복 횟수 (기본 {DEFAULT_ROUNDS}) 또는 Random Forest 트리 수 (기본 100)",
     )
     args = parser.parse_args()
     selection = Selection(
@@ -684,6 +718,8 @@ def main() -> None:
             rental_dir=args.rental_dir,
             rounds=args.rounds,
             algorithm=args.algorithm,
+            run_title=args.run_title,
+            run_description=args.run_description,
             selection_metric=args.selection_metric,
             settings=settings,
             tuning_validation_months=study_months,

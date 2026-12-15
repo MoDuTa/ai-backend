@@ -28,9 +28,13 @@ from ai_backend.features.sharing_policy import (
 )
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
+from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
 EXPERIMENT = "moduta-model-c"
 RUN_TAG = "moduta.run_id"
+RUN_TITLE_TAG = "moduta.run_title"
+RUN_TITLE_LIMIT = 80
+RUN_DESCRIPTION_LIMIT = 500
 SOURCE_RUN_TAG = "moduta.source_mlflow_run_id"
 MODEL_IDENTITY_TAG = "moduta.model_identity"
 OPERATOR_TAG = "moduta.operator_id"
@@ -123,6 +127,7 @@ class TrainingFailure:
     failed_at: datetime | None
     stage: str
     summary: str
+    title: str
 
 
 def list_training_failures(directory: Path) -> list[TrainingFailure]:
@@ -154,6 +159,10 @@ def list_training_failures(directory: Path) -> list[TrainingFailure]:
                     else None,
                     tags.get(FAILURE_STAGE_TAG, ""),
                     redact_user_home(tags.get(FAILURE_SUMMARY_TAG, "")),
+                    tags.get(RUN_TITLE_TAG)
+                    or datetime.fromtimestamp(run.info.start_time / 1000, kst)
+                    .date()
+                    .isoformat(),
                 )
             )
         token = page.token
@@ -304,6 +313,8 @@ def tracked_run(
     *,
     model_run_id: str | None = None,
     model_identity: str | None = None,
+    run_title: str | None = None,
+    run_description: str | None = None,
 ) -> Iterator[TrackedRun]:
     client = tracking_client(directory)
     tags = {
@@ -312,6 +323,11 @@ def tracked_run(
     }
     if model_run_id:
         tags["moduta.model_run_id"] = model_run_id
+    if run_title:
+        tags[RUN_TITLE_TAG] = run_title
+    if run_description:
+        # MLflow의 실행 상세 화면에서도 같은 설명을 보여준다.
+        tags["mlflow.note.content"] = run_description
     if model_identity:
         tags[MODEL_IDENTITY_TAG] = model_identity
     if operator.id:
@@ -322,7 +338,7 @@ def tracked_run(
         experiment_id(client, directory),
         start_time=int(started.timestamp() * 1000),
         tags=tags,
-        run_name=run_id,
+        run_name=run_title or run_id,
     )
     run = TrackedRun(client, result.info.run_id)
     try:
@@ -435,7 +451,7 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     if record["tags"][RUN_TAG] != folder.name or record["info"]["status"] != "FINISHED":
         raise ValueError("게시할 수 있는 완료 실행을 찾지 못했습니다.")
     algorithm = record["params"]["algorithm"]
-    if algorithm not in {"lightgbm", "catboost", "xgboost"}:
+    if algorithm not in MODEL_ALGORITHMS:
         raise ValueError("지원하지 않는 모델 알고리즘입니다.")
     is_evaluation = record["tags"].get("moduta.run_kind") == "evaluation"
     if is_evaluation:

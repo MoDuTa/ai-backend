@@ -99,8 +99,17 @@ def test_switching_algorithms_and_modes_preserves_months_and_validates_settings(
         ("lightgbm", {}),
         ("xgboost", {"objective": "count:poisson", "rounds": 3, "learning_rate": 0.07}),
         ("catboost", {"objective": "Huber", "delta": 1.5, "rounds": 3}),
+        (
+            "random_forest",
+            {"objective": "absolute_error", "max_samples": 0.4, "rounds": 3},
+        ),
     ],
-    ids=["lightgbm-default", "xgboost-custom", "catboost-custom"],
+    ids=[
+        "lightgbm-default",
+        "xgboost-custom",
+        "catboost-custom",
+        "random-forest-custom",
+    ],
 )
 def test_dashboard_trains_and_shares_the_selected_settings(
     dashboard_page,
@@ -108,9 +117,19 @@ def test_dashboard_trains_and_shares_the_selected_settings(
     algorithm: str,
     overrides: dict,
 ) -> None:
+    title = "서울 1월 / 날씨 비교 👩\u200d💻" if overrides else ""
+    description = (
+        "강수형태 추가\n출퇴근 시간대 오차 비교" if algorithm != "catboost" else ""
+    )
+
     async def train() -> dict:
         async with user_simulation(dashboard_page) as user:
             await select_months(user)
+            if title:
+                user.find(marker="run-title").type(f"  {title}  ")
+            [notes] = user.find(marker="run-description").elements
+            with user:
+                notes.set_value(f"  {description}  ")
             user.find(marker=f"algorithm-{algorithm}").click()
             [selection_metric] = user.find(
                 kind=ui.select, content="모델 선택 지표"
@@ -133,8 +152,24 @@ def test_dashboard_trains_and_shares_the_selected_settings(
             start.trigger("click")
             await asyncio.sleep(0)
             assert not button.enabled
+            assert not notes.enabled
             await user.should_see("공유 Drive 게시 완료", retries=300)
+            if title:
+                await user.should_see(f"학습과 검증 완료 · {title}")
             assert button.enabled
+            assert notes.enabled
+            user.find(kind=ui.tab, content="성능 검증").click()
+            [model_path] = (tmp_path / "models").glob("run-*")
+            model = read_model_run(model_path, "로컬")
+            marker = f"select-{model.identity}"
+            await user.should_see(marker=marker, retries=100)
+            user.find(marker=marker).click()
+            await user.should_see(f"실행 제목 · {model.title}")
+            if description:
+                [display] = user.find(marker="model-description").elements
+                assert display.text == description
+            else:
+                await user.should_not_see(marker="model-description")
             return displayed
 
     displayed = asyncio.run(train())
@@ -143,6 +178,11 @@ def test_dashboard_trains_and_shares_the_selected_settings(
     shared_folder = tmp_path / "drive" / "models" / algorithm / local_folder.name
     for folder in (local_folder, shared_folder):
         bundle = read_model_run(folder, "대시보드 테스트")
+        expected_title = title or bundle.manifest["created_at_kst"][:10]
+        assert bundle.title == bundle.manifest["run_title"] == expected_title
+        assert bundle.description == description
+        assert bundle.version == local_folder.name == bundle.manifest["run_id"]
+        assert bundle.label.endswith(expected_title)
         assert bundle.manifest["selection_metric"] == "mse"
         metrics = json.loads(
             (bundle.artifact_dir / "metrics.json").read_text(encoding="utf-8")
@@ -158,6 +198,10 @@ def test_dashboard_trains_and_shares_the_selected_settings(
         assert bundle.manifest["training_settings"] == displayed == expected
     export = read_run_export(shared_folder)
     local_run = tracking_client(tmp_path / "tracking").get_run(export["info"]["run_id"])
+    assert local_run.info.run_name == export["info"]["run_name"] == expected_title
+    assert local_run.data.tags["moduta.run_id"] == local_folder.name
+    for tags in (local_run.data.tags, export["tags"]):
+        assert tags.get("mlflow.note.content", "") == description
     assert local_run.info.status == "FINISHED"
     assert local_run.data.metrics["validation/score"] == metrics["selection_score"]
     assert (
