@@ -6,11 +6,15 @@ import re
 import requests
 from google.auth.exceptions import GoogleAuthError, RefreshError
 
-from .auth import DriveError
+from .auth import FILE_SCOPE, DriveError
 
 FILES = "https://www.googleapis.com/drive/v3/files"
 FOLDER = "application/vnd.google-apps.folder"
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
+
+
+class Conflict(DriveError):
+    """다른 요청이 먼저 같은 작업 차례를 기록했다."""
 
 
 def root_id():
@@ -24,7 +28,10 @@ class Drive:
     def __init__(self, session):
         self.session = session
         self.root = root_id()
-        folder = self._get(self.root, fields="name,mimeType,trashed,driveId")
+        folder = self._get(
+            self.root,
+            fields="name,mimeType,trashed,driveId,capabilities(canAddChildren)",
+        )
         if (
             folder.get("name") != "bike-ai"
             or folder.get("mimeType") != FOLDER
@@ -34,6 +41,15 @@ class Drive:
                 "지정한 ID가 실제 bike-ai 폴더인지 확인하세요. 바로가기는 사용할 수 없습니다."
             )
         self.drive_id = folder.get("driveId")
+        self._can_add = folder.get("capabilities", {}).get("canAddChildren", False)
+
+    def check_job_access(self):
+        if FILE_SCOPE not in (self.session.credentials.scopes or ()):
+            raise DriveError("작업 쓰기 권한이 필요합니다. login --jobs를 실행하세요.")
+        if not self._can_add:
+            raise DriveError(
+                "bike-ai에 파일을 추가할 수 없습니다. 폴더 편집 권한을 확인하세요."
+            )
 
     def _get(self, file_id=None, **params):
         url = FILES
@@ -43,15 +59,28 @@ class Drive:
             ):
                 raise DriveError("Drive 파일 ID가 올바르지 않습니다.")
             url += "/" + file_id
-        params["supportsAllDrives"] = "true"
+        if file_id != "generateIds":
+            params["supportsAllDrives"] = "true"
+        return self._request("GET", url, params)
+
+    def _request(self, method, url, params, **kwargs):
+        login = (
+            "login --jobs"
+            if FILE_SCOPE in (self.session.credentials.scopes or ())
+            else "login"
+        )
         try:
-            with self.session.get(
-                url, params=params, timeout=30, stream=True
+            with self.session.request(
+                method, url, params=params, timeout=30, stream=True, **kwargs
             ) as response:
+                if response.status_code == 409:
+                    raise Conflict(
+                        "이미 저장된 작업 또는 진행 기록입니다. 최신 상태를 다시 조회하세요."
+                    )
                 if response.status_code != 200:
                     reason = {
-                        401: "인증을 갱신하려면 login을 다시 실행하세요.",
-                        403: "Drive API 활성화, 읽기 권한과 할당량을 확인하세요.",
+                        401: f"인증을 갱신하려면 {login}을 다시 실행하세요.",
+                        403: "Drive API 활성화, 폴더 권한과 할당량을 확인하세요.",
                         404: "폴더 ID와 계정의 공유 권한을 확인하세요.",
                         429: "요청 한도를 초과했습니다. 잠시 후 다시 시도하세요.",
                     }.get(response.status_code, "잠시 후 다시 시도하세요.")
@@ -71,7 +100,7 @@ class Drive:
                 return data
         except RefreshError:
             raise DriveError(
-                "Google 인증 갱신 실패. 권한을 확인하고 다시 login을 실행하세요."
+                f"Google 인증 갱신 실패. 권한을 확인하고 다시 {login}을 실행하세요."
             ) from None
         except (requests.RequestException, GoogleAuthError, ValueError):
             raise DriveError(
@@ -84,7 +113,7 @@ class Drive:
             raise DriveError("Drive 폴더 ID가 올바르지 않습니다.")
         params = {
             "q": f"'{parent}' in parents and trashed = false",
-            "fields": "nextPageToken,incompleteSearch,files(id,name,mimeType)",
+            "fields": "nextPageToken,incompleteSearch,files(id,name,mimeType,appProperties)",
             "pageSize": 1000,
             "includeItemsFromAllDrives": "true",
         }

@@ -1,4 +1,4 @@
-"""관리 PC에서 한 번 동의하고 Drive 읽기용 토큰을 발급한다."""
+"""카탈로그 조회와 작업 기록용 인증을 분리해 보관한다."""
 
 import hashlib
 import json
@@ -18,6 +18,7 @@ from requests import RequestException
 from requests_oauthlib import OAuth2Session
 
 SCOPE = "https://www.googleapis.com/auth/drive.readonly"
+FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 REDIRECT = "http://127.0.0.1:8080/auth/google/callback"
 
@@ -31,9 +32,22 @@ class Client:
     client_id: str
     secret: str = field(repr=False)
     redirects: tuple[str, ...]
+    jobs: bool = False
+
+    @property
+    def scopes(self):
+        return [SCOPE, FILE_SCOPE] if self.jobs else [SCOPE]
+
+    @property
+    def token_env(self):
+        return (
+            "MODUTA_DRIVE_JOBS_REFRESH_TOKEN"
+            if self.jobs
+            else "MODUTA_DRIVE_REFRESH_TOKEN"
+        )
 
     @classmethod
-    def load(cls):
+    def load(cls, *, jobs=False):
         # 로컬에서는 내려받은 JSON, 서버에서는 별도 마운트한 비밀 파일을 사용한다.
         path = os.getenv("MODUTA_GOOGLE_CLIENT_FILE")
         if not path:
@@ -45,7 +59,7 @@ class Client:
             values = web["client_id"], web["client_secret"]
             if not all(isinstance(value, str) and value.strip() for value in values):
                 raise ValueError
-            return cls(*values, tuple(web.get("redirect_uris", ())))
+            return cls(*values, tuple(web.get("redirect_uris", ())), jobs)
         except (OSError, KeyError, TypeError, ValueError):
             raise DriveError(
                 "웹 애플리케이션용 OAuth JSON 파일을 확인하세요."
@@ -55,7 +69,8 @@ class Client:
         # 서로 다른 OAuth 앱의 갱신 토큰을 섞거나 저장소에 보관하지 않는다.
         base = Path(os.getenv("LOCALAPPDATA") or Path.home() / ".config")
         key = hashlib.sha256(self.client_id.encode()).hexdigest()[:20]
-        return base / "MoDuTa" / f"drive-token-{key}.json"
+        suffix = "-jobs" if self.jobs else ""
+        return base / "MoDuTa" / f"drive-token-{key}{suffix}.json"
 
     def save_token(self, token):
         path = self.token_path()
@@ -68,7 +83,7 @@ class Client:
             Path(tmp.name).replace(path)
 
     def session(self, token=None):
-        token = token or os.getenv("MODUTA_DRIVE_REFRESH_TOKEN")
+        token = token or os.getenv(self.token_env)
         if not token:
             try:
                 token = json.loads(self.token_path().read_text(encoding="utf-8"))[
@@ -76,7 +91,9 @@ class Client:
                 ]
             except (OSError, ValueError, KeyError, TypeError):
                 raise DriveError(
-                    "저장된 인증이 없습니다. 먼저 login을 실행하세요."
+                    "작업 쓰기 인증이 없습니다. 먼저 login --jobs를 실행하세요."
+                    if self.jobs
+                    else "저장된 인증이 없습니다. 먼저 login을 실행하세요."
                 ) from None
         if not isinstance(token, str) or not token.strip():
             raise DriveError(
@@ -88,7 +105,7 @@ class Client:
             token_uri=TOKEN_URL,
             client_id=self.client_id,
             client_secret=self.secret,
-            scopes=[SCOPE],
+            scopes=self.scopes,
         )
         return AuthorizedSession(credentials, refresh_timeout=20)
 
@@ -96,7 +113,7 @@ class Client:
         if REDIRECT not in self.redirects:
             raise DriveError(f"Google OAuth 리디렉션 URI에 {REDIRECT}을 등록하세요.")
         with OAuth2Session(
-            self.client_id, scope=[SCOPE], redirect_uri=REDIRECT, pkce="S256"
+            self.client_id, scope=self.scopes, redirect_uri=REDIRECT, pkce="S256"
         ) as oauth:
             url, state = oauth.authorization_url(
                 "https://accounts.google.com/o/oauth2/v2/auth",
@@ -117,6 +134,13 @@ class Client:
                 raise DriveError(
                     "Google 인증 코드 교환에 실패했습니다. 클라이언트 설정을 확인하세요."
                 ) from None
+            granted = response.get("scope", self.scopes)
+            if isinstance(granted, str):
+                granted = granted.split()
+            if not set(self.scopes).issubset(granted):
+                raise DriveError(
+                    "요청한 Drive 권한을 모두 허용한 뒤 다시 로그인하세요."
+                )
             if not response.get("refresh_token"):
                 raise DriveError(
                     "갱신 토큰을 받지 못했습니다. 오프라인 접근에 동의하세요."

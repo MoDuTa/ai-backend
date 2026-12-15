@@ -10,7 +10,7 @@
 ai-backend/
 ├─ src/ai_backend/
 │  ├─ config/datasets.toml # Drive 데이터 경로, 기간 기준, 선택 피처 정의
-│  ├─ drive/            # Google OAuth 인증과 Drive API 읽기 전용 연결 검사
+│  ├─ drive/            # Google OAuth, 카탈로그 조회, 실행 PC별 작업 요청·진행 이력 저장
 │  ├─ preprocessing/    # 원본 데이터 정제 및 대여소별 10분 실적 집계
 │  │  └─ sdot.py         # S-DoT 유동인구를 대여소·요일·10분대별로 정리
 │  ├─ features/         # 평균 이용량 계산 및 학습 입력 생성
@@ -86,6 +86,34 @@ uv run --locked --env-file .env python -m ai_backend.drive check --region daejeo
 - Google의 [drive.readonly 권한](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)은 계정에서 읽을 수 있는 모든 Drive 파일에 적용됩니다. 필요한 자료에만 접근할 수 있는 계정 사용을 권장합니다. 이 명령은 지정한 루트와 그 아래만 조회하며 공유 파일을 수정하지 않습니다.
 - 갱신 토큰은 Windows의 `%LOCALAPPDATA%\MoDuTa` 또는 다른 환경의 `~/.config/MoDuTa` 아래에 사용자별 파일로 보관합니다. OAuth JSON과 토큰 파일은 Git과 공유 Drive에 올리지 않습니다. [외부 테스트 상태](https://developers.google.com/identity/protocols/oauth2#expiration)에서는 Drive 갱신 토큰이 7일 후 만료되므로 다시 `login`합니다.
 - 별도 서버에서 `check`를 실행할 때는 동일 클라이언트 JSON을 비밀 파일로 마운트하고 해당 앱의 `MODUTA_DRIVE_REFRESH_TOKEN`을 서버 비밀 환경변수로 주입합니다. 이 값이 설정되면 로컬 토큰보다 우선하며 새 로그인을 차단합니다.
+
+### Drive 작업 요청과 진행 상태
+
+공유 Drive에 학습 요청과 상태 기록을 저장합니다. 아직 웹 버튼이나 PC Worker와 연결되지 않아 `submit`만으로 학습이 시작되지는 않습니다. `worker_id`는 실행할 PC, `operator_id`는 요청자를 표시합니다. 두 값은 인증 수단으로 사용할 수 없습니다.
+
+1. 앞 절의 OAuth 설정과 `bike-ai` 편집 권한이 필요합니다. `login --jobs`에서 읽기와 [앱 파일 관리 권한](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)을 함께 허용합니다. 기존 조회 토큰과 별도로 저장합니다. 서버에서만 `MODUTA_DRIVE_JOBS_REFRESH_TOKEN`을 비밀 환경변수로 지정할 수 있습니다.
+2. `check --jobs`는 루트 권한을 검사합니다. 실제 쓰기를 확인하려면 `probe`를 사용합니다. 연결 확인용 요청 한 건과 진행·완료 기록을 남기며 학습 요청과 구별됩니다.
+
+```powershell
+uv run --locked --env-file .env python -m ai_backend.drive login --jobs
+uv run --locked --env-file .env python -m ai_backend.drive check --jobs
+uv run --locked --env-file .env python -m ai_backend.drive.jobs probe --worker drive-check --operator tester
+```
+
+서울 학습 요청 예시입니다. 실행 PC ID는 영문 소문자·숫자로 시작하며 밑줄과 하이픈을 포함해 최대 63자입니다. 요청자는 `--operator` 또는 `MODUTA_OPERATOR_ID`로 지정합니다. 학습셋 폴더명과 학습·검증 월은 실제 보유 기간에 맞춰 선택하세요. 등록 단계에서는 형식과 시간 순서를 검사하며 파일 존재 여부는 확인하지 않습니다.
+
+```powershell
+uv run --locked --env-file .env python -m ai_backend.drive.jobs submit --worker desktop --operator tester --algorithm catboost --profile features-holidays-weather-precipitation --train 2024-01 2024-02 --validate 2024-03 --title "서울 수요 예측"
+uv run --locked --env-file .env python -m ai_backend.drive.jobs list --worker desktop
+$job = Read-Host '등록할 때 출력된 job-으로 시작하는 ID'
+uv run --locked --env-file .env python -m ai_backend.drive.jobs show --worker desktop --job $job
+uv run --locked --env-file .env python -m ai_backend.drive.jobs update --worker desktop --job $job --revision 0 --state running --progress 10 --message "입력 준비"
+```
+
+- `bike-ai/jobs/<worker_id>/<job_id>/request.json`이 있으면 대기(`queued`, 차수 0)로 봅니다. 진행 상태는 `status-000001.json`부터 새 파일로 추가합니다. 시간은 UTC입니다. 진행률은 줄일 수 없으며 자주 쓰는 대신 단계가 바뀔 때 기록하는 것을 권장합니다. 메시지와 제목은 공유되므로 인증 정보나 로컬 경로를 넣지 마세요.
+- `--revision`에는 조회한 현재 차수를 입력합니다. 진행 중(`running`)은 0~99%, 성공(`succeeded`)은 100%와 실제 모델의 `--run-id`가 필요합니다. 실패(`failed`)와 취소(`cancelled`)는 마지막 진행률을 기록합니다. 종료 후에는 변경할 수 없습니다.
+- [미리 발급한 Drive ID](https://developers.google.com/workspace/drive/api/guides/create-file)를 같은 차수에서 재사용해 중복 쓰기를 차단합니다. 시작 기록에 성공한 Worker만 학습을 실행해야 합니다. 충돌이나 통신 오류가 발생하면 먼저 `show`로 재조회하세요. 요청이 게시되지 않은 경우에만 같은 PC와 같은 `--job` ID로 등록을 재시도하세요.
+- 저장 폴더와 기록은 동일한 OAuth 앱으로 조회합니다. Drive에서 수동으로 같은 이름의 폴더를 만들거나 기록 파일을 이동하지 마세요. 조회할 때 기록 차수, 파일 ID 연결, 요청과 최신 상태의 체크섬을 대조합니다.
 
 ### 학습 관리 화면
 

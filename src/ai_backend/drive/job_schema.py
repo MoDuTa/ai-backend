@@ -1,0 +1,117 @@
+"""Drive에 보관할 학습 요청과 단일 작업의 상태 전이 규칙."""
+
+from datetime import UTC, datetime
+from typing import Annotated, Literal
+
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
+
+from ai_backend.training.training_settings import MODEL_ALGORITHMS
+
+from .auth import DriveError
+from .client import Conflict
+
+Month = Annotated[str, Field(pattern=r"^20[0-9]{2}-(0[1-9]|1[0-2])$")]
+Worker = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,62}$")]
+JobId = Annotated[str, Field(pattern=r"^job-[a-zA-Z0-9_-]{10,128}$")]
+State = Literal["queued", "running", "succeeded", "failed", "cancelled"]
+TERMINAL = {"succeeded", "failed", "cancelled"}
+
+
+class Record(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+
+class Training(Record):
+    """실행 명령과 PC별 경로는 받지 않고 공용 학습셋 식별자만 전달한다."""
+
+    region: Literal["seoul"] = "seoul"
+    algorithm: str
+    profile: str = Field(pattern=r"^features-[a-z0-9_]+(-[a-z0-9_]+)*$", max_length=255)
+    training_months: tuple[Month, ...] = Field(min_length=1)
+    validation_months: tuple[Month, ...] = Field(min_length=1)
+    title: str = Field(default="", max_length=120)
+
+    @field_validator("algorithm")
+    @classmethod
+    def supported(cls, value):
+        if value not in MODEL_ALGORITHMS:
+            raise ValueError("지원하지 않는 학습 알고리즘입니다.")
+        return value
+
+    @model_validator(mode="after")
+    def periods(self):
+        for months in (self.training_months, self.validation_months):
+            if tuple(sorted(set(months))) != months:
+                raise ValueError("월은 중복 없이 시간순으로 입력하세요.")
+        if self.training_months[-1] >= self.validation_months[0]:
+            raise ValueError("검증 기간은 모든 학습 월보다 뒤여야 합니다.")
+        return self
+
+
+class Request(Record):
+    version: Literal[1] = 1
+    job_id: JobId
+    worker_id: Worker
+    operator_id: str = Field(min_length=1, max_length=100, pattern=r"^\S+$")
+    created_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+    # 연결 확인용 요청은 실행 큐에서 구분한다.
+    kind: Literal["train", "probe"] = "train"
+    training: Training | None
+
+    @model_validator(mode="after")
+    def check_kind(self):
+        if (self.kind == "train") != (self.training is not None):
+            raise ValueError("학습 요청에는 학습 설정이 필요합니다.")
+        return self
+
+
+class Status(Record):
+    job_id: JobId
+    worker_id: Worker
+    revision: int = Field(ge=0, le=999999)
+    state: State
+    progress: int = Field(ge=0, le=100)
+    message: str = Field(default="", max_length=300)
+    run_id: str | None = Field(
+        default=None, pattern=r"^run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}$"
+    )
+    updated_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @model_validator(mode="after")
+    def valid_status(self):
+        if (self.state == "queued") != (self.revision == 0) or (
+            not self.revision and self.progress
+        ):
+            raise ValueError("대기 상태와 기록 차수가 일치하지 않습니다.")
+        if (self.state == "succeeded") != (self.progress == 100):
+            raise ValueError("완료된 작업만 진행률 100을 사용합니다.")
+        if self.run_id and self.state != "succeeded":
+            raise ValueError("성공한 작업만 결과 모델을 연결합니다.")
+        return self
+
+    def advance(self, expected_revision, state, progress, message="", run_id=None):
+        if type(expected_revision) is not int or self.revision != expected_revision:
+            raise Conflict("이전 상태가 변경되었습니다. 최신 작업을 다시 조회하세요.")
+        if self.state in TERMINAL or state == "queued":
+            raise DriveError("종료된 작업을 변경하거나 대기로 되돌릴 수 없습니다.")
+        if self.state == "queued" and state == "succeeded":
+            raise DriveError("작업을 시작한 뒤 완료할 수 있습니다.")
+        updated = Status(
+            job_id=self.job_id,
+            worker_id=self.worker_id,
+            revision=self.revision + 1,
+            state=state,
+            progress=progress,
+            message=message,
+            run_id=run_id,
+        )
+        if updated.progress < self.progress:
+            raise DriveError("진행률은 이전 값보다 작을 수 없습니다.")
+        return updated
