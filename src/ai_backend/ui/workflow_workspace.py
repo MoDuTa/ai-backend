@@ -1,7 +1,9 @@
 """Launch, inspect and resume the local Prefect training workflow."""
 
 import re
+from asyncio import shield
 from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path
 
 from nicegui import run, ui
@@ -25,6 +27,7 @@ from ai_backend.training.run_history import (
     redact_user_home,
 )
 from ai_backend.training.training_settings import ALGORITHM_LABELS, training_schema
+from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
 
 STATES = {
     "pending": "대기",
@@ -47,8 +50,10 @@ def workflow_workspace(
     get_drive: Callable[[], Path | None],
     operator: Operator,
     on_completed: Callable[[], None],
+    *,
+    training_job: TrainingJob | None = None,
 ) -> Callable[[], Awaitable[None]]:
-    busy = False
+    training_job = training_job if training_job is not None else TrainingJob()
     last_record = None
     labels = {}
     feature_request = 0
@@ -224,6 +229,8 @@ def workflow_workspace(
 
     def draw() -> WorkflowRecord | None:
         nonlocal last_record
+        occupied = training_job.occupied
+        start_button.set_enabled(not occupied)
         if jobs.value is None:
             clear_record("저장된 실행이 없습니다.")
             return None
@@ -240,15 +247,26 @@ def workflow_workspace(
             clear_record("선택한 실행 기록을 읽을 수 없습니다.")
             return None
         resumable = (
-            job if not busy and status in {"pending", "failed", "running"} else None
+            job if not occupied and status in {"pending", "failed", "running"} else None
         )
         resume.set_enabled(resumable is not None)
         return resumable
 
-    async def execute(job: WorkflowRecord) -> None:
-        nonlocal busy
-        busy = True
+    async def submit(work: Callable[[], Awaitable[None]]) -> None:
+        task = training_job.start_task(
+            "training-workflow", work, context=ui.context.client
+        )
+        if task is None:
+            feedback.set_text(JOB_BUSY_MESSAGE)
+            return
         start_button.disable()
+        resume.disable()
+        try:
+            await shield(task)
+        finally:
+            draw()
+
+    async def execute(job: WorkflowRecord) -> None:
         reload(job.id)
         feedback.set_text("Prefect 실행을 준비하는 중")
         try:
@@ -258,13 +276,18 @@ def workflow_workspace(
                 on_completed()
         except (OSError, ValueError, RuntimeError) as exc:
             feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
-        finally:
-            busy = False
-            start_button.enable()
-            draw()
+
+    async def create_and_execute(request: WorkflowRequest) -> None:
+        try:
+            job = create_workflow(workflow_dir, request)
+        except (OSError, ValueError) as exc:
+            feedback.set_text(str(exc))
+            return
+        await execute(job)
 
     async def start_workflow() -> None:
-        if busy:
+        if training_job.occupied:
+            feedback.set_text(JOB_BUSY_MESSAGE)
             return
         drive = get_drive()
         if drive is None:
@@ -293,15 +316,17 @@ def workflow_workspace(
                 tuning_trials=int(trials.value or 0) if tune.value else None,
                 selection_metric=metric.value,
             )
-            job = create_workflow(workflow_dir, request)
         except (OSError, ValueError) as exc:
             feedback.set_text(str(exc))
             return
-        await execute(job)
+        await submit(partial(create_and_execute, request))
 
     async def resume_workflow() -> None:
+        if training_job.occupied:
+            feedback.set_text(JOB_BUSY_MESSAGE)
+            return
         if (job := draw()) is not None:
-            await execute(job)
+            await submit(partial(execute, job))
 
     def read_labels(drive: Path | None) -> tuple[dict[str, str], dict[str, str]]:
         return read_catalog(drive, "seoul").labels(), custom_labels(drive)

@@ -796,6 +796,7 @@ def dashboard(
                 lambda: source_root,
                 operator,
                 training_datasets.refresh,
+                training_job=training_job,
             )
         with ui.tab_panel(collection_tab):
             refresh_collection = collection_workspace()

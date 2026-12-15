@@ -12,12 +12,18 @@ from nicegui.testing.user import User
 from nicegui.testing.user_simulation import user_simulation
 from test_model_c_training import make_training_fixture
 
+from ai_backend.flows.workflow_state import (
+    WorkflowRequest,
+    create_workflow,
+    list_workflows,
+)
 from ai_backend.training.model_c_data import TARGETS
 from ai_backend.training.model_catalog import read_model_run
 from ai_backend.training.run_history import read_run_export, tracking_client
 from ai_backend.training.train_model_c import Progress
 from ai_backend.training.training_settings import resolve_training_settings
 from ai_backend.ui import dashboard as dashboard_ui
+from ai_backend.ui import workflow_workspace as workflow_ui
 from ai_backend.ui.dashboard import dashboard
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
 
@@ -175,6 +181,140 @@ def test_dashboard_admits_one_training_or_tuning_request_across_sessions(
                 await asyncio.sleep(0.01)
             assert not job.occupied
             assert calls == [first, "manual"]
+
+    loop: asyncio.AbstractEventLoop
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("first", ["manual", "new_workflow", "resumed_workflow"])
+def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
+    dashboard_page, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    job = TrainingJob()
+    drive, datasets, models, workflows = dashboard_page.args
+    existing = create_workflow(
+        workflows,
+        WorkflowRequest(
+            str(drive),
+            str(datasets),
+            str(models),
+            str(tmp_path / "tracking"),
+            ("2024-01",),
+            "2024-02",
+            "2024-02",
+            (),
+            False,
+            1,
+        ),
+    )
+    existing.update(status="failed", attempt=1)
+    previous_record = existing.read()
+    started = asyncio.Event()
+    release = Event()
+    calls = []
+
+    def wait_in_worker(kind: str) -> None:
+        calls.append(kind)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(timeout=10)
+
+    def train(*args, progress, **kwargs):
+        progress(Progress("fit", "모델 두 개 학습 완료", fitted=2))
+        wait_in_worker("manual")
+        progress(Progress("done", "수동 실행 종료"))
+
+    def execute_workflow(record):
+        wait_in_worker(
+            "resumed_workflow" if record.id == existing.id else "new_workflow"
+        )
+        if first == "resumed_workflow":
+            raise RuntimeError("워크플로우 재개 실패")
+        return record.id
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", train)
+    monkeypatch.setattr(workflow_ui, "execute_workflow", execute_workflow)
+
+    def open_workflow(user: User) -> None:
+        user.find(kind=ui.tab, content="워크플로우").click()
+        for label, month in (
+            ("학습 월", "2024-01"),
+            ("검증 시작 월", "2024-02"),
+            ("검증 종료 월", "2024-02"),
+        ):
+            user.find(kind=ui.input, content=label).type(month)
+
+    async def interact() -> None:
+        nonlocal loop
+        loop = asyncio.get_running_loop()
+        async with user_simulation(partial(dashboard_page, training_job=job)) as user:
+            other = User(user.http_client)
+            await select_months(user)
+            await select_months(other)
+            open_workflow(other)
+            if first == "manual":
+                user.find(kind=ui.button, content="학습 시작").click()
+            else:
+                open_workflow(user)
+                user.find(
+                    kind=ui.button,
+                    content="워크플로우 실행"
+                    if first == "new_workflow"
+                    else "이어 실행",
+                ).click()
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                records = list_workflows(workflows)
+                for action in ("워크플로우 실행", "이어 실행"):
+                    other.find(kind=ui.button, content=action).trigger("click")
+                    await asyncio.sleep(0)
+                    await other.should_see(JOB_BUSY_MESSAGE)
+                assert calls == [first]
+                assert list_workflows(workflows) == records
+                assert existing.read() == previous_record
+                if first == "manual":
+                    client = user.client
+                    assert client is not None
+                    client.delete()
+                    await user.open("/")
+                    await user.should_see("모델 두 개 학습 완료", retries=30)
+                    await user.should_see("2 / 4")
+                else:
+                    other.find(kind=ui.tab, content="학습").click()
+                    other.find(kind=ui.button, content="학습 시작").trigger("click")
+                    await other.should_see(JOB_BUSY_MESSAGE)
+                    other.find(marker="mode-optuna").click()
+                    other.find(kind=ui.button, content="튜닝 시작").trigger("click")
+                    await asyncio.sleep(0)
+                    assert (
+                        sum(JOB_BUSY_MESSAGE in msg for msg in other.notify.messages)
+                        == 2
+                    )
+                    assert calls == [first]
+            finally:
+                release.set()
+            if first == "manual":
+                await user.should_see("수동 실행 종료", retries=30)
+                resume = other.find(kind=ui.button, content="이어 실행")
+                [button] = resume.elements
+                for _ in range(100):
+                    if button.enabled:
+                        break
+                    await asyncio.sleep(0.02)
+                assert button.enabled
+                resume.click()
+                await other.should_see("워크플로우 완료", retries=30)
+                assert calls == ["manual", "resumed_workflow"]
+            else:
+                message = (
+                    "워크플로우 재개 실패"
+                    if first == "resumed_workflow"
+                    else "워크플로우 완료"
+                )
+                await user.should_see(message, retries=30)
+                other.find(marker="mode-default").click()
+                other.find(kind=ui.button, content="학습 시작").click()
+                await other.should_see("수동 실행 종료", retries=30)
+                assert calls == [first, "manual"]
 
     loop: asyncio.AbstractEventLoop
     asyncio.run(interact())
