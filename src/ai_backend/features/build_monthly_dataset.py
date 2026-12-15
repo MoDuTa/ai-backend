@@ -5,6 +5,7 @@ import json
 import shutil
 from collections import defaultdict
 from collections.abc import Callable
+from datetime import timedelta
 from enum import IntEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -58,7 +59,6 @@ from ai_backend.features.registry import (
     RENTAL_COUNTS,
     RENTAL_PROFILE_GROUPS,
     REQUIRED_LABELS,
-    STATION_SNAPSHOTS,
     TARGET_EVIDENCE_FILES,
 )
 from ai_backend.local_job import local_job
@@ -332,7 +332,10 @@ def build_monthly_dataset(
         raise ValueError("대전은 기록 기반 정답만 지원합니다.")
     legacy = features is None and not daejeon
     requested = DEFAULT_FEATURES if legacy else (features or ())
-    inputs = find_month_inputs(drive, month, custom_keys=requested, region=region)
+    inputs = find_month_inputs(
+        drive, month, custom_keys=requested, region=region,
+        check_status=include_estimated_zeros,
+    )
     labels = DAEJEON_LABELS if daejeon else FEATURE_LABELS | {
         key: recipe.label for key, recipe in inputs.custom.items()
     }
@@ -387,21 +390,11 @@ def build_monthly_dataset(
         {"path": local_data.source_name(path, drive), "sha256": checksum(path)}
         for path in used
     ]
-    if status_files:
-        # Drive에서 나중에 갱신된 10분 집계와 이전 판정표를 섞지 않습니다.
-        required = {
-            STATION_SNAPSHOTS,
-            *(f"{RENTAL_COUNTS}/{p.stem}.parquet" for p in inputs.files["rentals"]),
-            *(TARGET_EVIDENCE_FILES if "target_evidence" in inputs.files else ()),
-        }
-        for path in status_files:
-            info = json.loads(pq.read_metadata(path).metadata[b"rental_status"])
-            if any(
-                item["path"] in required
-                and info.get("sources", {}).get(item["path"]) != item["sha256"]
-                for item in sources
-            ):
-                raise ValueError(f"{path.stem} 0건 판정표와 입력 버전이 다릅니다. 다시 정제하세요.")
+    source_hashes = {s["path"]: s["sha256"] for s in sources}
+    for path in status_files:
+        info = json.loads(pq.read_metadata(path).metadata[b"rental_status"])
+        if any(source_hashes.get(k) != v for k, v in info["sources"].items()):
+            raise ValueError(f"{path.stem} 0건 판정표와 입력 버전이 다릅니다. 다시 정제하세요.")
     recent_info = None
     if not daejeon and (recent_key := next((key for key in selected if key in RECENT_INPUT_GROUPS), None)):
         recent_info = recent_metadata(
@@ -419,6 +412,8 @@ def build_monthly_dataset(
         )
         if not rental_info or rental_info["basis"] != expected_basis:
             raise ValueError("평소 이용량의 적용 월과 운영·수집 기준을 확인하세요.")
+        if any(source_hashes.get(k) != v for k, v in rental_info["sources"].items()):
+            raise ValueError("평소 이용량 입력 버전이 다릅니다. 다시 정제하세요.")
     if sdot_pending is not None and (
         sdot_pending.exists() or file_versions(sdot) != sdot_versions
     ):
@@ -477,15 +472,13 @@ def build_monthly_dataset(
         target_count = pq.read_metadata(targets).num_rows
         if recent_info:
             # 정답과 직전 이용량의 당월 실적은 같아야 합니다. 새로 추가된 전월도 검사합니다.
-            following = f"{RENTAL_COUNTS}/{inputs.end:%Y-%m}.parquet"
+            recent_paths = {f"{RENTAL_COUNTS}/{day:%Y-%m}.parquet"
+                            for day in (inputs.start, inputs.start - timedelta(days=1))}
             actual = {
                 item["path"]: item["sha256"]
                 for item in sources
                 if item["path"] in TARGET_EVIDENCE_FILES
-                or (
-                    item["path"].startswith(f"{RENTAL_COUNTS}/")
-                    and item["path"] != following
-                )
+                or item["path"] in recent_paths
             }
             if actual != recent_info.get("sources"):
                 raise ValueError(

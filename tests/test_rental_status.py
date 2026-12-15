@@ -132,7 +132,11 @@ def test_status_opt_in_only_changes_targets_and_preserves_month_boundary(tmp_pat
     assert original_meta["target_basis"] == RECORDED_TARGET_BASIS
     assert meta["target_basis"] == ESTIMATED_TARGET_BASIS
     assert set(meta["source_files"]) - set(original_meta["source_files"]) == {
-        path.relative_to(drive).as_posix() for path in (first, second)
+        path.relative_to(drive).as_posix() for path in (
+            first, second, drive / RENTAL_COUNTS / "2023-12.parquet",
+            drive / INVENTORY_COUNTS / "2024-01.parquet",
+            drive / INVENTORY_COUNTS / "2024-02.parquet",
+        )
     }
     assert meta["feature_groups"] == original_meta["feature_groups"] == []
     rows = {
@@ -198,6 +202,16 @@ def test_estimated_workflow_resumes_with_same_basis_and_missing_next_month(tmp_p
         for r in rows
         if r["prediction_at_kst"] >= END - 5 * STEP
     )
+    stock_file = drive / INVENTORY_COUNTS / "2024-02.parquet"
+    save(stock_file, [stock(END, 6)])
+    with pytest.raises(ValueError, match="입력 버전"):
+        matching_sources(request, "2024-01", manifest)
+    stock_file.unlink()
+    build_rental_status(drive, "2024-01", overwrite=True)
+    save(stock_file, [stock(END, 6)])
+    with pytest.raises(ValueError, match="입력 버전"):
+        build_monthly_dataset(drive, tmp_path / "new", "2024-01", (), include_estimated_zeros=True)
+    build_monthly_dataset(drive, tmp_path / "new", "2024-01", ())
 
 
 def test_dashboard_can_create_alternate_basis_for_existing_month(tmp_path):

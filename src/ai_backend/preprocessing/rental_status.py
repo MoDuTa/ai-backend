@@ -235,14 +235,9 @@ SCHEMA = pa.schema(
 )
 
 
-def build_rental_status(root: Path, month: str, *, overwrite: bool = False) -> Path:
+def status_inputs(root: Path, month: str):
     start = datetime.fromisoformat(f"{parse_month(month)}-01")
     end = (start + timedelta(days=32)).replace(day=1)
-    output = root / SOURCES["rental_status"].pattern.format(month=month)
-    if output.exists() and not overwrite:
-        raise FileExistsError(
-            f"이미 저장된 월입니다. 교체하려면 --overwrite 사용: {output}"
-        )
     snapshot = root / STATION_SNAPSHOTS
     previous = (start - timedelta(days=1)).strftime("%Y-%m")
     following = end.strftime("%Y-%m")
@@ -258,6 +253,18 @@ def build_rental_status(root: Path, month: str, *, overwrite: bool = False) -> P
         evidence = ()
     rentals = [p for p in rental_paths if p.is_file()]
     stocks = [p for p in stock_paths if p.is_file()]
+    return snapshot, rental_paths, stock_paths, rentals, stocks, evidence
+
+
+def build_rental_status(root: Path, month: str, *, overwrite: bool = False) -> Path:
+    start = datetime.fromisoformat(f"{parse_month(month)}-01")
+    end = (start + timedelta(days=32)).replace(day=1)
+    output = root / SOURCES["rental_status"].pattern.format(month=month)
+    if output.exists() and not overwrite:
+        raise FileExistsError(
+            f"이미 저장된 월입니다. 교체하려면 --overwrite 사용: {output}"
+        )
+    snapshot, rental_paths, stock_paths, rentals, stocks, evidence = status_inputs(root, month)
     sources = (snapshot, *rentals, *stocks, *evidence)
     versions = file_versions(sources)
     info = {

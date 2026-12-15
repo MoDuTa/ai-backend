@@ -357,6 +357,10 @@ def test_rental_profile_uses_only_prior_observations_and_selected_columns(
     copyfile(profile, profile.with_name("2024-06.parquet"))
     write_rentals(drive, "2024-06")
     assert "commute" not in find_month_inputs(drive, "2024-06").files
+    write_rentals(drive, "2024-04")
+    assert "commute" not in find_month_inputs(drive, "2024-05").files
+    with pytest.raises(ValueError, match="입력 버전"):
+        build_monthly_dataset(drive, out, "2024-05", ("commute",))
 
 
 def test_rental_profile_confirmed_empty_buckets(work_dir: Path):

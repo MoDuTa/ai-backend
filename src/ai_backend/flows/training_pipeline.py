@@ -192,7 +192,7 @@ def prepare_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> 
             drive, month, sdot.parent.parent, prepare_missing=request.prepare_missing
         ):
             created.append("S-DoT")
-        inputs = find_month_inputs(drive, month, custom_keys=request.features)
+        inputs = find_month_inputs(drive, month, custom_keys=request.features, check_status=request.include_estimated_zeros)
         missing = {*REQUIRED_LABELS, *request.features} - inputs.files.keys()
         if missing:
             labels = (
@@ -222,7 +222,7 @@ def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> No
     if (manifest.get("target_basis") == ESTIMATED_TARGET_BASIS) != request.include_estimated_zeros:
         raise ValueError(f"{month} 기존 학습셋의 추정 0건 포함 여부가 요청과 다릅니다.")
     drive = Path(request.drive)
-    inputs = find_month_inputs(drive, month, custom_keys=request.features)
+    inputs = find_month_inputs(drive, month, custom_keys=request.features, check_status=request.include_estimated_zeros)
     keys = (*REQUIRED_LABELS, *request.features)
     if any(key not in inputs.files for key in keys):
         raise ValueError(f"{month} 학습셋의 입력을 현재 Drive에서 확인할 수 없습니다.")

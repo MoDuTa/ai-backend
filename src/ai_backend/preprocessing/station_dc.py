@@ -51,13 +51,9 @@ def prior_city_hours(db, paths, start, end):
     """,
         [first, [str(p) for p in paths], first, end],
     ).fetchnumpy()
-    city = np.zeros((2, pad + size))
+    # 파일이 있어도 거래가 기록되지 않은 칸은 과거 중앙값의 표본에서 제외합니다.
+    city = np.full((2, pad + size), np.nan)
     city[:, rows["t"]] = [rows["r"], rows["b"]]
-    # 이력 초기에 파일 자체가 없는 달은 비교에서 제외합니다.
-    months = {p.stem for p in paths}
-    for day in range(56):
-        if (first + timedelta(days=day)).strftime("%Y-%m") not in months:
-            city[:, day * SLOTS_PER_DAY : (day + 1) * SLOTS_PER_DAY] = np.nan
     samples = np.stack([city[:, k * WEEK : k * WEEK + size] for k in range(8)])
     median = np.ma.median(np.ma.masked_invalid(samples), axis=0).filled(np.nan)
     today = city[:, pad:]

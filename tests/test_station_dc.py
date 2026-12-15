@@ -1,6 +1,7 @@
 import json
 from datetime import datetime, timedelta
 
+import duckdb
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
@@ -12,7 +13,23 @@ from ai_backend.features.registry import (
     RENTAL_COUNTS,
     STATION_SNAPSHOTS,
 )
-from ai_backend.preprocessing.station_dc import build_dc, compare, correlations
+from ai_backend.preprocessing.station_dc import (
+    build_dc,
+    compare,
+    correlations,
+    prior_city_hours,
+)
+
+
+def test_unobserved_weeks_do_not_lower_city_threshold(tmp_path):
+    start = datetime(2024, 1, 31)
+    path = tmp_path / "2024-01.parquet"
+    pd.DataFrame([
+        (start - timedelta(days=days) + timedelta(minutes=10 * slot), n, n)
+        for days, n in [(0, 1), (7, 20)] for slot in range(6)
+    ], columns=["bucket_start_kst", "rental_count", "return_count"]).to_parquet(path)
+    with duckdb.connect() as db:
+        assert not prior_city_hours(db, [path], start, start + timedelta(days=1))[0]
 
 
 def test_pairwise_hours_exclude_missing_and_constant_stations():
@@ -92,6 +109,8 @@ def test_dc_does_not_read_next_month_or_use_boundary_observations(tmp_path):
     # 1번의 21시와 23시는 양쪽에 거래가 있지만 23시의 종료 재고는 마감 시각입니다.
     # 2번은 서울 전체의 수집 상태를 확인할 수 있도록 거래를 채웁니다.
     rows = [("2", cutoff - i * step, 1, 1) for i in range(1, 19)]
+    # 추정 0건을 허용하려면 비교할 과거 동일 요일·시간대 실적이 필요합니다.
+    rows.extend(("2", cutoff - timedelta(weeks=1) - i * step, 1, 1) for i in range(1, 19))
     rows.extend(("1", cutoff - i * step, 1, 1) for i in (18, 13, 6, 1))
     pd.DataFrame(
         rows, columns=["station_no", "bucket_start_kst", "rental_count", "return_count"]

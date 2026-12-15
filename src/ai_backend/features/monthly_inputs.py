@@ -13,6 +13,7 @@ from ai_backend.features.custom_features import (
     has_values,
     load_custom_features,
 )
+from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import (
     MONTH_PATTERN,
     holiday_items,
@@ -39,7 +40,7 @@ from ai_backend.features.registry import (
     WEATHER_FILES,
 )
 from ai_backend.preprocessing.recent_usage import recent_metadata
-from ai_backend.preprocessing.rental_profile import profile_metadata
+from ai_backend.preprocessing.rental_profile import profile_inputs, profile_metadata
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 
@@ -131,6 +132,7 @@ class MonthInputs:
     files: dict[str, tuple[Path, ...]]
     custom: dict[str, CustomFeature] = field(default_factory=dict)
     custom_errors: dict[str, str] = field(default_factory=dict)
+    dependencies: dict[str, tuple[Path, ...]] = field(default_factory=dict)
 
     @property
     def missing_required(self) -> tuple[str, ...]:
@@ -148,7 +150,7 @@ class MonthInputs:
             dict.fromkeys(
                 path
                 for key in keys
-                for path in self.files.get(key, ())
+                for path in (*self.files.get(key, ()), *self.dependencies.get(key, ()))
             )
         )
 
@@ -203,7 +205,8 @@ def neighbor_maps(
 
 
 def find_month_inputs(
-    root: Path, month: str, *, custom_keys: tuple[str, ...] | None = None, region: str = SEOUL
+    root: Path, month: str, *, custom_keys: tuple[str, ...] | None = None, region: str = SEOUL,
+    check_status: bool = True,
 ) -> MonthInputs:
     if not MONTH_PATTERN.fullmatch(month):
         raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
@@ -221,6 +224,16 @@ def find_month_inputs(
     files = {}
     custom = load_custom_features(root, custom_keys)
     custom_errors = {}
+    dependencies = {}
+    digests = {}
+
+    def check_sources(info, paths):
+        for path in paths:
+            if path not in digests:
+                digests[path] = checksum(path)
+        if info["sources"] != {p.relative_to(root).as_posix(): digests[p] for p in paths}:
+            raise ValueError("입력 버전 불일치")
+
 
     def existing(*paths: str) -> tuple[Path, ...]:
         return tuple(root / path for path in paths if (root / path).is_file())
@@ -301,31 +314,40 @@ def find_month_inputs(
             ):
                 rentals = (*rentals, *following)
             files["rentals"] = rentals
-            # 월말 정답에 필요한 다음 달 첫 50분도 같은 판정 기준을 사용합니다.
-            # 판정표가 없어도 기본 정답은 생성할 수 있습니다.
-            status = tuple(
-                root / SOURCES["rental_status"].pattern.format(month=p.stem)
-                for p in rentals
-            )
-            try:
-                for path in status:
-                    meta = pq.read_metadata(path)
-                    info = json.loads((meta.metadata or {})[b"rental_status"])
-                    if (
-                        not meta.num_rows
-                        or info["month"] != path.stem
-                        or info["basis"] != "seoul_rental_status_v1"
-                        or info["has_evidence"] is not use_evidence
-                        or not isinstance(info["sources"], dict)
-                    ):
-                        raise ValueError
-            except (OSError, KeyError, ValueError, TypeError):
-                custom_errors["rental_status"] = (
-                    f"{path.stem} 추정 0건 판정표가 없거나 기준이 다릅니다. "
-                    "rental_status 정제를 확인하세요."
+            if check_status:
+                # 월말 정답에 필요한 다음 달 첫 50분도 같은 판정 기준을 사용합니다.
+                # 판정표가 없어도 기본 정답은 생성할 수 있습니다.
+                status = tuple(
+                    root / SOURCES["rental_status"].pattern.format(month=p.stem)
+                    for p in rentals
                 )
-            else:
-                files["rental_status"] = status
+                from ai_backend.preprocessing.rental_status import status_inputs
+
+                status_deps = []
+                try:
+                    for path in status:
+                        meta = pq.read_metadata(path)
+                        info = json.loads((meta.metadata or {})[b"rental_status"])
+                        if (
+                            not meta.num_rows
+                            or info["month"] != path.stem
+                            or info["basis"] != "seoul_rental_status_v1"
+                            or info["has_evidence"] is not use_evidence
+                            or not isinstance(info["sources"], dict)
+                        ):
+                            raise ValueError
+                        snap, _, _, trips, stocks, evidence_paths = status_inputs(root, path.stem)
+                        deps = (snap, *trips, *stocks, *evidence_paths)
+                        check_sources(info, deps)
+                        status_deps.extend(deps)
+                except (OSError, KeyError, ValueError, TypeError):
+                    custom_errors["rental_status"] = (
+                        f"{path.stem} 추정 0건 판정표가 없거나 기준 또는 입력 버전이 다릅니다. "
+                        "rental_status 정제를 확인하세요."
+                    )
+                else:
+                    files["rental_status"] = status
+                    dependencies["rental_status"] = tuple(dict.fromkeys(status_deps))
             recent = existing(RECENT_USAGE.format(month=month))
             if recent and recent_metadata(recent[0], start, use_evidence):
                 previous = existing(f"{RENTAL_COUNTS}/{previous_day:%Y-%m}.parquet")
@@ -340,14 +362,27 @@ def find_month_inputs(
                         files[key] = (*recent, *previous, *maps)
                     else:
                         custom_errors[key] = "해당 월에 적용할 매핑 파일이 없습니다."
-            profile = existing(RENTAL_PROFILE.format(month=month))
+            wants_profile = custom_keys is None or set(custom_keys).intersection(RENTAL_PROFILE_GROUPS)
+            profile = existing(RENTAL_PROFILE.format(month=month)) if wants_profile else ()
             # 운영 근거가 추가되면 같은 기준으로 프로필도 다시 정제해야 합니다.
             if (
                 profile
                 and (info := profile_metadata(profile[0], start))
                 and info["basis"] == ("confirmed" if use_evidence else "recorded")
             ):
-                files.update(dict.fromkeys(RENTAL_PROFILE_GROUPS, profile))
+                try:
+                    first, _, trips, evidence_paths = profile_inputs(root, month)
+                    if info["start"] != first.isoformat():
+                        raise ValueError
+                    deps = (*trips, *evidence_paths)
+                    check_sources(info, deps)
+                except (OSError, ValueError, KeyError):
+                    custom_errors.update(dict.fromkeys(
+                        RENTAL_PROFILE_GROUPS, "입력 버전이 다릅니다. 평소 이용량을 --overwrite로 다시 정제하세요."
+                    ))
+                else:
+                    files.update(dict.fromkeys(RENTAL_PROFILE_GROUPS, profile))
+                    dependencies.update(dict.fromkeys(RENTAL_PROFILE_GROUPS, deps))
         if holidays:
             try:
                 if holiday_items(holidays[0]):
@@ -455,4 +490,4 @@ def find_month_inputs(
                     custom_errors[key] = "이 월에 적용할 시각·키·수치 값이 없습니다."
             except (OSError, ValueError, duckdb.Error) as exc:
                 custom_errors[key] = str(exc)
-    return MonthInputs(start, end, files, custom, custom_errors)
+    return MonthInputs(start, end, files, custom, custom_errors, dependencies)

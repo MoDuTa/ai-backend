@@ -73,7 +73,7 @@ def profile_metadata(path: Path, start: date) -> dict | None:
     return None
 
 
-def build_profile(root: Path, month: str, *, overwrite: bool = False) -> Path:
+def profile_inputs(root: Path, month: str):
     # 적용 월의 첫날 00:00 이후 자료는 입력 목록에서도 제외합니다.
     end = date.fromisoformat(f"{month}-01")
     start = end - timedelta(days=HISTORY_DAYS)
@@ -94,6 +94,11 @@ def build_profile(root: Path, month: str, *, overwrite: bool = False) -> Path:
     evidence = tuple(root / key for key in TARGET_EVIDENCE_FILES)
     if not all(p.is_file() for p in evidence):
         evidence = ()
+    return start, end, paths, evidence
+
+
+def build_profile(root: Path, month: str, *, overwrite: bool = False) -> Path:
+    start, end, paths, evidence = profile_inputs(root, month)
     inputs = (*paths, *evidence)
     versions = file_versions(inputs)
     info = {
