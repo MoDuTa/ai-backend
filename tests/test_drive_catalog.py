@@ -32,6 +32,39 @@ def test_two_clients_refresh_same_metadata(tmp_path):
         seed(drive, "seoul", CONFIG)
 
 
+def test_metadata_date_patterns_exclude_only_matched_files(tmp_path):
+    drive = tmp_path / "drive"
+    path = catalog_path(drive, "daejeon")
+    path.parent.mkdir(parents=True)
+    base = "regions/daejeon/raw/collection"
+    folder = drive / base
+    folder.mkdir(parents=True)
+    for name in (
+        "2024.json",
+        "2025.json",
+        "audit-2024-02.csv",
+        "fixed.csv",
+        "rides.csv",
+    ):
+        (folder / name).touch()
+    catalog = {
+        "version": 1,
+        "region": "daejeon",
+        "sources": {},
+        "groups": {},
+        "metadata_patterns": [
+            base + "/{year}.json",
+            base + "/audit-{month}.csv",
+            base + "/fixed.csv",
+        ],
+    }
+    path.write_text(json.dumps(catalog), encoding="utf-8")
+    entries = list_datasets(drive, tmp_path / "out", region="daejeon")
+    assert [p for entry in entries if not entry.registered for p in entry.files] == [
+        folder / "rides.csv"
+    ]
+
+
 def test_region_and_dem_boundaries(tmp_path):
     data = {
         "version": 1,

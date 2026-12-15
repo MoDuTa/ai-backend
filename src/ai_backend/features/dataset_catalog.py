@@ -100,13 +100,18 @@ def file_period(path: Path) -> tuple[date, date] | None:
     return None
 
 
+def _catalog_glob(pattern: str) -> str:
+    """자료와 수집 기록에서 연·월 자리표시자를 같은 방식으로 탐색한다."""
+    return pattern.replace("{year}", "*").replace("{month}", "*")
+
+
 def _source_entry(
     root: Path, source_id: str, source: Source, region=SEOUL
 ) -> CatalogEntry:
     matches = set()
     boundary = root.resolve()
     for pattern in (source.pattern, *source.additional_patterns):
-        for path in root.glob(pattern.replace("{year}", "*").replace("{month}", "*")):
+        for path in root.glob(_catalog_glob(pattern)):
             resolved = path.resolve()
             if not resolved.is_relative_to(boundary):
                 continue
@@ -340,7 +345,7 @@ def list_datasets(
             )
         known = {p for entry in entries for p in entry.files}
         for pattern in catalog.metadata_patterns:
-            known.update(drive_root.glob(pattern))
+            known.update(drive_root.glob(_catalog_glob(pattern)))
         entries.extend(discovered_entries(drive_root, known, region))
     labels = catalog.labels() | custom_labels(drive_root, region=region)
     if region == SEOUL:
