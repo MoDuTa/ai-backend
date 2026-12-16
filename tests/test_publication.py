@@ -299,3 +299,75 @@ def test_single_month_replaces_in_place_or_keeps_original(
         ".rental_10min.lock",
         publication.PUBLISH_LOCK,
     }
+
+
+def test_recover_without_sources_then_publish_one_month(tmp_path, monkeypatch, capsys):
+    folder = tmp_path / "out"
+    pending = folder / publication.PENDING
+    (pending / "old").mkdir(parents=True)
+    first, second = "2024-01.parquet", "2024-02.parquet"
+    (pending / "changes.json").write_text(json.dumps({first: True, second: False}))
+    (pending / "old" / first).write_bytes(b"original")
+    (folder / first).write_bytes(b"partial")
+    (folder / second).write_bytes(b"partial")
+    monkeypatch.setattr("sys.argv", ["publication", "--recover", str(folder)])
+    with output_lock(folder / publication.PUBLISH_LOCK), pytest.raises(FileExistsError):
+        publication.recover_publication(folder)
+    publication.main()
+    assert "복구 완료" in capsys.readouterr().out
+    assert not pending.exists()
+    assert (folder / first).read_bytes() == b"original"
+    assert not (folder / second).exists()
+    assert not publication.recover_publication(folder)
+    source = tmp_path / second
+    source.write_bytes(b"second")
+    publish([source], folder, False)
+    assert (folder / first).read_bytes() == b"original"
+    assert (folder / second).read_bytes() == b"second"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "../outside",
+        "/absolute",
+        ".publish.lock",
+        "part/.publication-pending/f",
+        "a/../b",
+        "C:drive",
+        "a\\b",
+        "missing.parquet",
+    ],
+)
+def test_recovery_validates_all_paths_before_changing_anything(tmp_path, bad):
+    folder = tmp_path / "out"
+    pending = folder / publication.PENDING
+    (pending / "old").mkdir(parents=True)
+    backup = pending / "old" / "first"
+    backup.write_bytes(b"original")
+    target = folder / "first"
+    target.write_bytes(b"partial")
+    (tmp_path / "outside").write_bytes(b"outside")
+    journal = pending / "changes.json"
+    journal.write_text(json.dumps({"first": True, bad: True}))
+    with pytest.raises(ValueError):
+        publication.recover_publication(folder)
+    assert journal.exists() and backup.read_bytes() == b"original"
+    assert target.read_bytes() == b"partial"
+    assert (tmp_path / "outside").read_bytes() == b"outside"
+
+
+@pytest.mark.parametrize(
+    "journal", [None, '{"first":false}', '{"first":true,"first":false}', '{"first":1}']
+)
+def test_invalid_journal_preserves_backup(tmp_path, journal):
+    folder = tmp_path / "out"
+    pending = folder / publication.PENDING
+    (pending / "old").mkdir(parents=True)
+    backup = pending / "old" / "first"
+    backup.write_bytes(b"original")
+    if journal is not None:
+        (pending / "changes.json").write_text(journal)
+    with pytest.raises(ValueError):
+        publication.recover_publication(folder)
+    assert backup.read_bytes() == b"original"

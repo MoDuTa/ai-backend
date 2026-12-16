@@ -1,5 +1,6 @@
 """같은 정제 실행에서 나온 파일을 모두 준비한 뒤 함께 게시합니다."""
 
+import argparse
 import json
 import logging
 import shutil
@@ -14,37 +15,119 @@ PUBLISH_LOCK = ".publish.lock"
 LOG = logging.getLogger(__name__)
 
 
-def _restore(folder: Path, pending: Path, keys: set[str]) -> None:
-    """실패한 교체를 되돌립니다. 복구도 중단되면 다음 실행에서 다시 시도합니다."""
-    if pending.is_symlink() or pending.is_junction():
-        raise ValueError(f"게시 임시 폴더가 다른 경로를 가리킵니다: {pending}")
-    journal = pending / "changes.json"
-    if any(
-        p.name not in {"ready", "old", "changes.tmp", "changes.json"}
-        for p in pending.iterdir()
-    ):
-        raise ValueError(f"게시 임시 폴더에 알 수 없는 파일이 있습니다: {pending}")
-    if journal.is_file():
-        changes = json.loads(journal.read_text(encoding="utf8"))
+def _valid_key(key: Path) -> bool:
+    return (
+        bool(key.name)
+        and not key.anchor
+        and all(
+            not part.startswith(".")
+            and not part.endswith((" ", "."))
+            and "\\" not in part
+            and ":" not in part
+            for part in key.parts
+        )
+    )
+
+
+def _journal_entries(pairs):
+    changes = {}
+    for name, existed in pairs:
+        key = Path(name)
         if (
-            not isinstance(changes, dict)
-            or changes.keys() != keys
-            or not all(isinstance(v, bool) for v in changes.values())
+            not _valid_key(key)
+            or key.as_posix() != name
+            or key in changes
+            or not isinstance(existed, bool)
         ):
-            raise ValueError("중단된 이전 게시와 같은 파일 목록으로 재시도하세요.")
-        for name, existed in changes.items():
-            target = folder / name
-            backup = pending / "old" / name
-            if not target.resolve().is_relative_to(
-                folder.resolve()
-            ) or not backup.resolve().is_relative_to(pending.resolve()):
-                raise ValueError(f"잘못된 복구 경로: {name}")
-            if not existed and not (pending / "ready" / name).exists():
-                target.unlink(missing_ok=True)
-            elif backup.is_file():
-                backup.replace(target)
-        journal.unlink()
+            raise ValueError(f"잘못된 복구 기록: {name}")
+        changes[key] = existed
+    return changes
+
+
+def _validate_file(root: Path, key: Path) -> bool:
+    path = root
+    for part in key.parts:
+        path /= part
+        if path.is_symlink() or path.is_junction():
+            raise ValueError(f"다른 위치를 가리키는 복구 경로: {path}")
+    if not path.exists():
+        return False
+    if not path.is_file():
+        raise ValueError(f"복구할 파일 경로를 확인하세요: {path}")
+    return True
+
+
+def _restore(folder: Path, pending: Path, keys: set[Path] | None) -> None:
+    """전체 기록을 검사한 뒤 되돌린다. 중간에 다시 멈춰도 남은 백업부터 이어간다."""
+    if pending.is_symlink() or pending.is_junction() or not pending.is_dir():
+        raise ValueError(f"게시 임시 폴더를 확인하세요: {pending}")
+    for entry in pending.iterdir():
+        if (
+            entry.name not in {"ready", "old", "changes.tmp", "changes.json"}
+            or entry.is_symlink()
+            or entry.is_junction()
+            or entry.is_dir() != (entry.name in {"ready", "old"})
+        ):
+            raise ValueError(f"잘못된 게시 임시 경로: {entry}")
+
+    journal = pending / "changes.json"
+    if not journal.is_file():
+        # 저널 생성 전에는 아직 파일을 교체하지 않았다. 백업이 있다면 보존한다.
+        if any(
+            not p.is_dir() or p.is_symlink() or p.is_junction()
+            for p in (pending / "old").rglob("*")
+        ):
+            raise ValueError(f"백업의 복구 기록이 없습니다: {journal}")
+        shutil.rmtree(pending)
+        return
+
+    changes = json.loads(
+        journal.read_text(encoding="utf8"), object_pairs_hook=_journal_entries
+    )
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError(f"잘못된 복구 기록: {journal}")
+    if keys is not None and changes.keys() != keys:
+        raise ValueError("중단된 이전 게시와 같은 파일 목록으로 재시도하세요.")
+
+    old = pending / "old"
+    for path in old.rglob("*"):
+        if (
+            path.is_symlink()
+            or path.is_junction()
+            or (not path.is_dir() and not changes.get(path.relative_to(old)))
+        ):
+            raise ValueError(f"복구 기록과 다른 백업: {path}")
+    for key, existed in changes.items():
+        target = _validate_file(folder, key)
+        backup = _validate_file(old, key)
+        staged = _validate_file(pending / "ready", key)
+        if existed and not (target or backup):
+            raise ValueError(f"이전 파일과 백업이 모두 없습니다: {key}")
+        if not existed and staged and target:
+            raise ValueError(f"게시 도중 새 파일이 생겼습니다: {key}")
+
+    for key, existed in changes.items():
+        target = folder / key
+        backup = old / key
+        if not existed and not (pending / "ready" / key).exists():
+            target.unlink(missing_ok=True)
+        elif backup.is_file():
+            backup.replace(target)
+    journal.unlink()
     shutil.rmtree(pending)
+
+
+def recover_publication(folder: Path) -> bool:
+    """원본 정제 없이 해당 출력 폴더의 미완료 게시만 취소한다."""
+    folder = folder.absolute()
+    if not folder.is_dir():
+        raise ValueError(f"기존 출력 폴더를 지정하세요: {folder}")
+    with output_lock(folder / PUBLISH_LOCK):
+        pending = folder / PENDING
+        if not pending.exists() and not pending.is_symlink():
+            return False
+        _restore(folder, pending, None)
+        return True
 
 
 def publish_group(
@@ -52,12 +135,7 @@ def publish_group(
 ) -> None:
     """키는 결과 폴더 기준 상대 경로입니다. 기존 폴더의 다른 월과 파일은 보존합니다."""
     folder = folder.absolute()
-    if not files or any(
-        key.is_absolute()
-        or not key.name
-        or any(part in {"..", PENDING, PUBLISH_LOCK, lock_name} for part in key.parts)
-        for key in files
-    ):
+    if not files or any(not _valid_key(key) or lock_name in key.parts for key in files):
         raise ValueError("게시할 파일 경로를 확인하세요.")
     if not folder.exists():
         # 최초 생성만 상위 폴더에서 잠근다. 잠금 획득 전에 다른 게시가 끝났을 수 있다.
@@ -74,8 +152,8 @@ def publish_group(
     # 이전 정제기와도 잠금을 공유합니다. 잠금 파일은 실행 종료 후에도 남습니다.
     with output_lock(folder / PUBLISH_LOCK), output_lock(folder / lock_name):
         pending = folder / PENDING
-        keys = {key.as_posix() for key in files}
-        if pending.exists():
+        keys = set(files)
+        if pending.exists() or pending.is_symlink():
             _restore(folder, pending, keys)
         existing = {}
         for key in files:
@@ -145,3 +223,24 @@ def _stage(files: dict[Path, Path], ready: Path) -> None:
         target = ready / key
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="중단된 정제 결과 게시를 되돌립니다.")
+    parser.add_argument(
+        "--recover",
+        type=Path,
+        required=True,
+        metavar="OUTPUT_DIR",
+        help=".publication-pending이 있는 기존 출력 폴더",
+    )
+    args = parser.parse_args()
+    try:
+        recovered = recover_publication(args.recover)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    print("이전 결과 복구 완료" if recovered else "복구할 게시 기록이 없습니다.")
+
+
+if __name__ == "__main__":
+    main()

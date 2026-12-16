@@ -640,7 +640,13 @@ uv run --locked python -m ai_backend.features.drive_catalog --drive-root "$drive
 
 아래 입출력 경로는 공유 Google Drive의 `bike-ai/`를 기준으로 합니다. 각 스크립트는 프로젝트 루트에서 `uv run python -m ai_backend.preprocessing.<모듈명> --help`로 실행 옵션을 확인할 수 있습니다. 로컬 처리에는 Git에서 제외되는 `data/`를 사용할 수 있습니다.
 
-여러 달의 10분 실적을 교체하다 중단됐다면 처음과 같은 파일 목록으로 다시 실행해 복구하세요. 미완료 게시 기록이 남아 있으면 `--overwrite`를 사용해도 한 달만 따로 저장할 수 없습니다. 복구에 필요한 `.publication-pending` 폴더는 직접 삭제하지 마세요.
+여러 파일을 게시하다 중단되면 처음과 같은 파일 목록으로 재실행하거나, 다음 명령으로 **정제 원본 없이 이전 결과만 복원**할 수 있습니다. `--recover`에는 `.publication-pending`이 들어 있는 출력 폴더를 지정합니다.
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.publication --recover "$drive\processed\bike\seoul\rental_10min"
+```
+
+복구 명령은 게시 잠금을 획득하고 복구 기록과 백업 경로를 검사합니다. 교체 전 파일은 백업에서 되돌리고 중단된 게시가 새로 만든 파일은 제거합니다. 복구할 기록이 없으면 기존 결과를 유지합니다. 복구가 끝나면 필요한 월만 다시 정제할 수 있습니다. 일반 게시에서는 `--overwrite`를 사용해도 미완료 그룹을 건너뛸 수 없습니다. 검사에 실패하면 `.publication-pending`과 백업을 보존하고 오류에 표시된 경로를 확인하세요.
 
 상위 폴더 쓰기 권한은 출력 폴더를 처음 만들 때 필요합니다. 기존 출력 폴더에서는 정제기들이 내부의 `.publish.lock`을 함께 사용합니다. 잠금 파일은 작업이 끝나도 남습니다. 여러 파일의 게시가 완료되면 복구 기록과 백업을 출력 폴더 안의 `.publish-cleanup-<고유 ID>`로 옮긴 뒤 정리합니다. 정리에 실패하면 경고에 경로가 남습니다. 게시된 결과는 바로 사용할 수 있고 다시 게시할 필요가 없습니다.
 
