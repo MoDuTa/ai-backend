@@ -202,11 +202,14 @@ def recover(root, expected, now, *, budget_seconds=2400):
         result["attempt_errors"] = failed
         result["deferred"] = sorted(key for key, _ in pending if key not in attempted)
         return result
+    # 계획 시각은 고정하되, 전송·재조회 중 지난 24시간 경계도 반영한다.
+    checked_at = datetime.now(KST)
     # 코드 10 자체는 파라미터 오류일 수도 있어, 기한이 지난 실황에만 적용한다.
     expired = {
         key
         for key in missing - verified
-        if failed.get(key) == "기상청 응답 오류 10" and expired_observation(key, now)
+        if failed.get(key) == "기상청 응답 오류 10"
+        and expired_observation(key, checked_at)
     }
     groups = {}
     for prefix, label in LABELS.items():

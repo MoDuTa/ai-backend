@@ -229,6 +229,9 @@ def test_history_filter_and_partial_recovery(monkeypatch):
 def test_manual_report_distinguishes_expired_observation_from_transient_errors(
     monkeypatch,
 ):
+    monkeypatch.setattr(
+        recovery, "datetime", Mock(wraps=datetime, now=Mock(return_value=START))
+    )
     old = "weather/observation/2026-12-14/0000/60_127.json.gz"
     recent = "weather/observation/2026-12-14/0100/60_127.json.gz"
     forecast = "weather/short_forecast/2026-12-13/2300/60_127.json.gz"

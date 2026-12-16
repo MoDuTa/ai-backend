@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from ai_backend.collection import realtime, recovery
-from ai_backend.collection.sources import KST
+from ai_backend.collection.sources import KST, SourceError
 
 NOW = datetime(2026, 12, 15, 0, 10, tzinfo=KST)
 
@@ -144,6 +144,49 @@ def test_hourly_cli_only_requests_missing_and_verifies_in_drive(tmp_path, monkey
     transfer.assert_not_called()
     groups = json.loads(report.read_text(encoding="utf-8"))["groups"]
     assert all(counts["missing"] == 0 for counts in groups.values())
+
+
+@pytest.mark.parametrize("seconds,expired", [(-1, False), (0, True), (60, True)])
+def test_code_10_uses_decision_time_without_shifting_plan(
+    tmp_path, monkeypatch, seconds, expired
+):
+    started = NOW.replace(minute=59)
+    boundary = NOW.replace(hour=1, minute=0)
+    checked = boundary + timedelta(seconds=seconds)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = started
+    monkeypatch.setattr(recovery, "datetime", clock)
+    report = tmp_path / "report.json"
+    monkeypatch.setattr(
+        sys, "argv", ["recovery", "--weather-only", "--report", str(report)]
+    )
+    monkeypatch.setenv("DRIVE_FOLDER_ID", "test")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    missing = "weather/observation/2026-12-14/0100/60_127.json.gz"
+
+    def present(root, keys):
+        # 최초 Drive 조회가 끝나는 사이에 실황의 조회 기한에 도달할 수 있다.
+        clock.now.return_value = checked
+        return set(keys) - {missing}
+
+    monkeypatch.setattr(recovery, "present", present)
+    read = Mock(side_effect=SourceError("기상청 응답 오류 10"))
+    monkeypatch.setattr(realtime, "weather_pages", read)
+    if expired:
+        recovery.main()
+    else:
+        with pytest.raises(SystemExit) as error:
+            recovery.main()
+        assert error.value.code == 1
+
+    read.assert_called_once_with("observation", boundary - timedelta(days=1), 60, 127)
+    result = json.loads(report.read_bytes())
+    assert result["window_end_kst"] == started.isoformat()
+    assert result["checked_at"] == checked.isoformat()
+    obs = result["groups"]["기상 실황"]
+    assert obs["unavailable"] == int(expired)
+    assert obs["failed"] == int(not expired)
+    assert ("조회 기한 경과" in result["remaining"][missing]) == expired
 
 
 @pytest.mark.parametrize(
