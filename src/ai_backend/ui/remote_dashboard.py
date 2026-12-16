@@ -324,18 +324,19 @@ def dashboard(
                 updates = await authorized_io(service.progress, selected, ids)
                 changed = {r.job_id: (r, s) for r, s in updates}
                 result = [changed.get(r.job_id, (r, s)) for r, s in records]
-                if result == records:
-                    return
             else:
                 result = await authorized_io(service.history, selected)
             if current == snapshot and selected == worker.value:
-                records = result
-                render()
+                # 변경 없는 자동 갱신도 성공이므로 직전 이력 오류만 지운다.
+                history_error.set_text("")
+                if not active_only or result != records:
+                    records = result
+                    render()
         except (DriveError, ValidationError) as exc:
             if current == snapshot and selected == worker.value:
                 if not active_only:
                     jobs.clear()
-                feedback.set_text(
+                history_error.set_text(
                     str(exc)
                     if isinstance(exc, DriveError)
                     else "저장된 요청 형식을 확인하세요."
@@ -507,6 +508,7 @@ def dashboard(
             ui.label("진행 중인 최근 5건은 학습 탭에서 30초마다 갱신합니다.").classes(
                 "remote-small"
             )
+            history_error = ui.label().classes("text-negative text-sm")
             jobs = ui.column().classes("w-full gap-0")
             if not service.workers:
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")

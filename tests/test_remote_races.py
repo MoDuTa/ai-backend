@@ -87,3 +87,53 @@ def test_old_simulation_cannot_replace_new_pending(monkeypatch, stage):
     monkeypatch.setattr(simulation, "asyncio", NS(sleep=lambda _: asyncio.sleep(0)))
     assert asyncio.run(remote.submit("a", task, status)) is None
     assert remote.pending is new and not messages
+
+
+@pytest.mark.parametrize("error", [False, True])
+def test_monthly_detail_ignores_late_response_and_clears_error(error):
+    waiting, resume = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def io(call, *args):
+        nonlocal calls
+        if call == "datasets":
+            return {"features-base": ("2024-01", "2024-02")}
+        assert call is panel.catalog.dataset_detail
+        calls += 1
+        if calls == 1:
+            waiting.set()
+            await resume.wait()
+            if error:
+                raise ValueError("지난 상세 오류")
+            return {"version": "obsolete"}
+        if calls == 2:
+            raise ValueError("상세 확인 실패")
+        return {"version": "current"}
+
+    def page():
+        panel.monthly_panel(NS(io=io, service=NS(datasets="datasets")))
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="공유 학습셋 조회").click()
+            await user.should_see("공유 학습셋 2개")
+            [selection] = user.find(kind=ui.select, content="월 · 피처 조합").elements
+            display = user.find(kind=ui.button, content="생성 정보와 품질 검사 보기")
+            display.click()
+            await asyncio.wait_for(waiting.wait(), timeout=5)
+            selection.set_value("features-base/2024-01")
+            selection.set_value("features-base/2024-02")
+            display.click()
+            await user.should_see("상세 확인 실패")
+            display.click()
+            await user.should_see("current")
+            resume.set()
+            await asyncio.sleep(0)
+            await user.should_not_see("지난 상세 오류")
+            await user.should_not_see("상세 확인 실패")
+            await user.should_not_see("obsolete")
+            await user.should_see("current")
+            await user.should_see("공유 학습셋 2개")
+
+    asyncio.run(check())

@@ -222,10 +222,27 @@ def generation(actions, region, labels, files, file_actions, build_actions):
 
 
 def monthly_panel(actions):
+    list_id = 0
+    detail_id = 0
+
+    def clear_detail():
+        nonlocal detail_id
+        detail_id += 1
+        data.clear()
+        detail_error.set_text("")
+        return detail_id
+
     async def refresh():
+        nonlocal list_id
+        list_id += 1
+        ticket = list_id
+        clear_detail()
+        selection.set_options({}, value=None)
+        info.set_text("공유 학습셋 확인 중…")
         try:
-            data.clear()
             options = await actions.io(actions.service.datasets)
+            if ticket != list_id:
+                return
             entries = {
                 f"{key}/{month}": f"{month} · {key}"
                 for key, months in options.items()
@@ -234,30 +251,36 @@ def monthly_panel(actions):
             selection.set_options(entries, value=next(iter(entries), None))
             info.set_text(f"공유 학습셋 {len(entries)}개")
         except DriveError as exc:
-            info.set_text(str(exc))
+            if ticket == list_id:
+                info.set_text(str(exc))
 
     async def display():
         key = selection.value
         if not key:
             return
+        # A → B → A로 돌아오거나 같은 월을 재조회해도 마지막 응답만 표시한다.
+        ticket = clear_detail()
         try:
             result = await actions.io(catalog.dataset_detail, *key.split("/"))
-            if key == selection.value:
-                data.clear()
-                with data:
-                    ui.code(
-                        json.dumps(result, indent=2, ensure_ascii=False),
-                        language="json",
-                    ).classes("w-full")
         except (ValueError, DriveError) as exc:
-            info.set_text(str(exc))
+            if ticket == detail_id and key == selection.value:
+                detail_error.set_text(str(exc))
+            return
+        if ticket != detail_id or key != selection.value:
+            return
+        with data:
+            ui.code(
+                json.dumps(result, indent=2, ensure_ascii=False),
+                language="json",
+            ).classes("w-full")
 
     with ui.element("section").classes("remote-card w-full"):
         ui.label("공유 월별 학습셋 · 서울").classes("text-lg font-bold")
         ui.button("공유 학습셋 조회", icon="refresh", on_click=refresh).props("outline")
         info = ui.label().classes("remote-small")
         selection = ui.select(
-            {}, with_input=True, label="월 · 피처 조합", on_change=lambda: data.clear()
+            {}, with_input=True, label="월 · 피처 조합", on_change=clear_detail
         ).props("outlined dense")
         ui.button("생성 정보와 품질 검사 보기", on_click=display)
+        detail_error = ui.label().classes("text-negative text-sm")
         data = ui.column().classes("w-full")
