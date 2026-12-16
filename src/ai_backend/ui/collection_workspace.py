@@ -383,7 +383,7 @@ def _recovery(day, refresh, io):
         output = ui.column().classes("w-full")
 
 
-def collection_workspace(*, io=run.io_bound):
+def collection_workspace(*, io=run.io_bound, can_recover=True):
     ui.add_css(
         Path(__file__).with_name("collection_workspace.css").read_text(encoding="utf-8")
     )
@@ -510,7 +510,8 @@ def collection_workspace(*, io=run.io_bound):
                 ui.button("새로고침", icon="refresh", on_click=lambda: refresh()).props(
                     "unelevated no-caps"
                 )
-        _recovery(day, lambda: refresh(), io)
+        if can_recover:
+            _recovery(day, lambda: refresh(), io)
         results()
 
     async def refresh():

@@ -43,6 +43,16 @@ def allowed_emails(setting: str) -> frozenset[str]:
     return emails
 
 
+def recovery_emails(setting: str, members: frozenset[str]) -> frozenset[str]:
+    """복구는 명시적으로 지정된 로그인 허용 계정에만 연다."""
+    if not setting.strip():
+        return frozenset()
+    try:
+        return allowed_emails(setting) & members
+    except DriveError as exc:
+        raise DriveError("MODUTA_RECOVERY_ALLOWED_EMAILS 형식을 확인하세요.") from exc
+
+
 @dataclass(frozen=True)
 class LoginAttempt:
     state: str = field(default_factory=secrets.token_urlsafe, repr=False)

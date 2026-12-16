@@ -22,7 +22,7 @@ from ai_backend.drive.training_requests import TrainingService, worker_ids
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
 from ai_backend.ui.platform_tabs import platform_tabs
-from ai_backend.ui.remote_auth import RemoteAuth
+from ai_backend.ui.remote_auth import RemoteAuth, recovery_emails
 from ai_backend.ui.remote_data import data_panel, generation
 from ai_backend.ui.remote_jobs import Actions
 from ai_backend.ui.training_settings_form import training_settings_form
@@ -140,7 +140,23 @@ def history_rows(records, apply_trial, email, cancel):
                     ui.label(status.run_id)
 
 
-def dashboard(service: TrainingService, current_operator: Callable[[], str]):
+async def collection_call(io, email, operators, function, *args):
+    from ai_backend.collection.public_status import read_public_day
+
+    if function is not read_public_day and email not in operators:
+        raise ValueError("수집 복구는 지정된 운영자만 실행할 수 있습니다.")
+    try:
+        return await io(function, *args)
+    except DriveError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def dashboard(
+    service: TrainingService,
+    current_operator: Callable[[], str],
+    *,
+    operators=frozenset(),
+):
     # 세션 만료나 다른 탭의 로그아웃 이후에는 열린 화면에서도 요청할 수 없다.
     email = current_operator()
 
@@ -467,14 +483,11 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
     from .remote_workflow import workflow_panel
     from .simulation_workspace import simulation_workspace
 
-    async def collection_io(function, *args):
-        try:
-            return await authorized_io(function, *args)
-        except DriveError as exc:
-            raise ValueError(str(exc)) from exc
-
     with panels["collection"]:
-        refresh_collection = collection_workspace(io=collection_io)
+        refresh_collection = collection_workspace(
+            io=partial(collection_call, authorized_io, email, operators),
+            can_recover=email in operators,
+        )
     with panels["simulation"]:
         ui.label(
             "서울 · 정책 비교 최대 31일 · 실행 PC에서 계산 후 재생 자료를 Drive에 공유합니다."
@@ -525,6 +538,9 @@ def main():
     args = parser.parse_args()
     try:
         auth = RemoteAuth.load(args.port)
+        operators = recovery_emails(
+            os.getenv("MODUTA_RECOVERY_ALLOWED_EMAILS", ""), auth.emails
+        )
         workers = worker_ids(os.getenv("MODUTA_WORKER_IDS", ""))
     except DriveError as exc:
         parser.error(str(exc))
@@ -532,7 +548,11 @@ def main():
     service = TrainingService(workers)
 
     def page():
-        dashboard(service, partial(auth.operator, ui.context.client.request))
+        dashboard(
+            service,
+            partial(auth.operator, ui.context.client.request),
+            operators=operators,
+        )
 
     ui.run(
         page,
