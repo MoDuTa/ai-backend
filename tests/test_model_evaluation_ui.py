@@ -284,11 +284,11 @@ def test_dashboard_daejeon_evaluation_only_offers_matching_months(
             [area_select] = user.find(kind=ui.select, content="지역").elements
             with user:
                 area_select.set_value("daejeon")
-            await user.should_see("CLI로 학습한 모델", retries=50)
+            await user.should_see("대전은 NASA", retries=50)
             user.find(kind=ui.tab, content="성능 검증").click()
             await user.should_see("대전 · 조회된 모델 1개", retries=50)
             user.find(kind=ui.button, content="LightGBM · 타슈 실험").click()
-            [first] = user.find(kind=ui.select, content="검증 시작 월").elements
+            [first] = user.find(marker="evaluation-start-month").elements
             [kind] = user.find(marker="evaluation-kind").elements
             assert first.options == ["2025-07", "2025-12"]
             with user:

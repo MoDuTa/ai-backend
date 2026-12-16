@@ -6,7 +6,9 @@ from pathlib import Path
 
 from nicegui import ui
 
+from ai_backend.features.daejeon_periods import check_training_periods, split
 from ai_backend.features.data_versions import dataset_checksum
+from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.training.model_c_data import validate_target_basis, validation_months
 from ai_backend.training.train_model_c import Selection
 
@@ -51,6 +53,7 @@ def dataset_panel(
     sources: dict[str, tuple[Path, Path]],
     *,
     draft: MonthDraft,
+    region: str = SEOUL,
     on_selection: Callable[[Selection | None], None],
     profiles: dict[str, str],
     active_profile: str | None,
@@ -60,11 +63,15 @@ def dataset_panel(
     on_location_change: Callable[[str], None],
 ) -> ui.select | None:
     months = sorted(sources)
+    validation = months
+    if region == DAEJEON:
+        validation = [m for m in months if split(m) == "validation"]
+        months = [m for m in months if split(m) == "train"]
     years = sorted({month[:4] for month in months})
     draft.checked.intersection_update(months)
-    if draft.start not in months:
+    if draft.start not in validation:
         draft.start = None
-    if draft.end not in months:
+    if draft.end not in validation:
         draft.end = None
     if draft.year not in years:
         draft.year = years[0] if years else None
@@ -72,7 +79,11 @@ def dataset_panel(
     with ui.element("section").classes("dashboard-card"):
         with ui.element("div").classes("panel-heading"):
             ui.html("<h2>월별 데이터</h2>")
-        if not months:
+        if region == DAEJEON:
+            ui.label("대전 타슈 · 학습은 2025년 6월까지, 검증은 2025년 7~12월입니다.").classes("subtle")
+            if sources and (not months or not validation):
+                ui.label("이 조합에 학습 월과 검증 월이 모두 필요합니다. 다른 조합이나 위치를 선택하세요.")
+        if not sources:
             ui.label(
                 "선택할 학습셋이 없습니다. 데이터 목록·생성 탭에서 월별 학습셋을 생성하거나 공유 Drive를 연결하세요."
             ).classes("subtle")
@@ -109,12 +120,12 @@ def dataset_panel(
             )
         with ui.element("div").classes("period-form"):
             start = (
-                ui.select(months, value=draft.start, label="검증 시작 월")
+                ui.select(validation, value=draft.start, label="검증 시작 월")
                 .props("outlined dense options-dense")
                 .classes("period-field")
             )
             end = (
-                ui.select(months, value=draft.end, label="검증 종료 월")
+                ui.select(validation, value=draft.end, label="검증 종료 월")
                 .props("outlined dense options-dense")
                 .classes("period-field")
             )
@@ -130,7 +141,9 @@ def dataset_panel(
             message = "검증 기간을 선택하세요."
         else:
             try:
-                valid = validation_months(chosen, draft.start, draft.end, set(months))
+                valid = validation_months(chosen, draft.start, draft.end, set(sources))
+                if region == DAEJEON:
+                    check_training_periods(chosen, valid)
                 validate_target_basis(sources, (*chosen, *valid))
             except ValueError as exc:
                 message = str(exc)

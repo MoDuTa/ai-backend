@@ -330,6 +330,7 @@ def validation_workspace(
             with ui.row().classes("w-full gap-2"):
                 start = (
                     ui.select([], label="검증 시작 월")
+                    .mark("evaluation-start-month")
                     .props("outlined dense")
                     .classes("flex-1 min-w-[130px]")
                 )

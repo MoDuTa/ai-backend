@@ -788,7 +788,7 @@ def dataset_workspace(
         generation_controls.set_visibility(selected_region in (SEOUL, DAEJEON))
         estimated.set_visibility(selected_region == SEOUL)
         regional_notice.set_text(
-            "대전은 NASA 고도와 SD·OD·DC를 선택해 월별 학습셋을 로컬에 생성합니다. CLI로 학습한 모델은 성능 검증 탭에서 평가할 수 있습니다."
+            "대전은 NASA 고도와 SD·OD·DC를 선택해 월별 학습셋을 로컬에 생성합니다. 학습 탭에서 모델을 학습하고 성능 검증 탭에서 평가할 수 있습니다."
             if selected_region == DAEJEON else "학습셋 생성·학습·성능 검증은 서울에서 사용할 수 있어요."
         )
         regional_notice.set_visibility(selected_region != SEOUL)
@@ -954,6 +954,8 @@ def dataset_workspace(
                 if selected_region == DAEJEON:
                     build_detail.set_text(details)
                     await reload_entries()
+                    if selected_region == DAEJEON:
+                        on_generated(monthly.profile)
                     return
                 build_detail.set_text(f"{details} · 공유 Drive에 복사 중…")
                 try:

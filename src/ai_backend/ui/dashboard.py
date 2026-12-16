@@ -18,7 +18,8 @@ from ai_backend.features.dataset_catalog import (
     shared_training_dir,
 )
 from ai_backend.features.drive_catalog import read_catalog
-from ai_backend.features.regions import DAEJEON, REGION_LABELS, SEOUL
+from ai_backend.features.regions import DAEJEON, REGION_LABELS, SEOUL, regional_output
+from ai_backend.features.registry import DAEJEON_LABELS
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
@@ -182,6 +183,7 @@ def dashboard(
     label_request = 0
     dataset_sources: dict[str, dict[str, dict[str, tuple[Path, Path]]]] = {}
     month_draft = MonthDraft()
+    active_region = SEOUL
     settings = TrainingSettingsState()
     busy = False
     displayed_job_busy = False
@@ -189,17 +191,20 @@ def dashboard(
     operator = Operator.configured()
     tracking_dir = local_tracking_dir()
 
-    def read_training_labels(root: Path | None) -> dict[str, str]:
-        labels = custom_labels(root)
+    def read_training_labels(root: Path | None, region: str) -> dict[str, str]:
+        labels = custom_labels(root, region=region)
+        defaults = DAEJEON_LABELS if region == DAEJEON else {}
         try:
-            return read_catalog(root, SEOUL).labels() | labels
+            return defaults | read_catalog(root, region).labels() | labels
         except (OSError, ValueError):
-            return labels
+            return defaults | labels
 
     def apply_training_labels(labels: dict[str, str]) -> None:
         nonlocal display_profile
         if profile_picker is None or selected_profile is None:
             return
+        if active_region == DAEJEON:
+            labels = DAEJEON_LABELS | labels
         # 이름만 바뀌면 기존 학습 월과 검증 기간을 선택한 상태로 유지한다.
         names = {key: profile_label(key, labels) for key in profile_picker.options}
         if names != profile_picker.options:
@@ -210,24 +215,38 @@ def dashboard(
         root: Path | None, region: str, labels: dict[str, str] | None
     ) -> None:
         nonlocal source_root, label_request
+        nonlocal active_region, settings, selected_profile, month_draft, selection
         label_request += 1
-        changed = root != source_root
+        switched = region != active_region
+        changed = root != source_root or switched
         source_root = root
+        if switched:
+            active_region = region
+            selection = selected_profile = None
+            month_draft = MonthDraft()
+            settings = TrainingSettingsState()
+            settings_panel.refresh()
+            run_title.set_value("")
+            run_description.set_value("")
+            for key, panel in result_panels.items():
+                panel.set_visibility(key == region)
+            if tabs.value == "training":
+                ui.timer(0, failure_refreshers[region], once=True)
         if changed:
             reset_simulation()
             tuning_view.drive_changed()
             training_datasets.refresh(None, None)
-        elif region == SEOUL and labels is not None:
+        elif labels is not None:
             apply_training_labels(labels)
         if not busy:
             update_summary()
-        if region != SEOUL and tabs.value not in ("catalog", "collection", "validation"):
+        if region != SEOUL and tabs.value not in ("catalog", "collection", "validation", "training"):
             tabs.set_value("catalog")
         for area, panel in validation_panels.items():
             panel.set_visibility(area == region)
         if tabs.value == "validation" and labels is not None:
             ui.timer(0, validation_refreshers[region], once=True)
-        for tab in (training_tab, workflow_tab, simulation_tab):
+        for tab in (workflow_tab, simulation_tab):
             if region == SEOUL:
                 tab.props(remove="disable")
             else:
@@ -246,10 +265,15 @@ def dashboard(
             ui.html(f"<h1>{TITLE}</h1>")
         with ui.element("div").classes("dashboard-actions"):
             ui.label("모델 C").classes("subtle")
+            # 재접속하면 진행 중인 지역으로 열고, Drive 조회 시 실제 지역 목록을 확인한다.
+            initial_status = training_job.status
+            initial_region = (
+                initial_status.region if initial_status and initial_status.running else SEOUL
+            )
             region_field = (
                 ui.select(
-                    {SEOUL: REGION_LABELS[SEOUL]},
-                    value=SEOUL,
+                    {key: REGION_LABELS[key] for key in (SEOUL, initial_region)},
+                    value=initial_region,
                     label="지역",
                 )
                 .props("outlined dense options-dense")
@@ -276,12 +300,13 @@ def dashboard(
         nonlocal selected_dataset_root, selected_profile, display_profile, month_draft
         nonlocal profile_picker, label_request
         label_request += 1
-        local = output_dir.resolve()
-        shared = shared_training_dir(source_root).resolve() if source_root else None
+        region = active_region
+        local = regional_output(output_dir.resolve(), region)
+        shared = shared_training_dir(source_root,region).resolve() if source_root else None
         locations = {}
-        if local != shared and (local_profiles := output_profiles(local)):
+        if local != shared and (local_profiles := output_profiles(local,region=region)):
             locations[str(local)] = ("설정 학습셋 폴더", local_profiles)
-        if shared and (shared_profiles := output_profiles(shared, shared=True)):
+        if shared and (shared_profiles := output_profiles(shared, shared=True, region=region)):
             locations[str(shared)] = ("공유 Drive 학습셋", shared_profiles)
         dataset_sources.clear()
         dataset_sources.update(
@@ -303,12 +328,13 @@ def dashboard(
         elif (root, profile) != (selected_dataset_root, selected_profile):
             month_draft = MonthDraft()
         selected_dataset_root, selected_profile = root, profile
-        labels = read_training_labels(source_root) if profiles else {}
+        labels = read_training_labels(source_root,region) if profiles else {}
         profile_names = {key: profile_label(key, labels) for key in profiles}
         display_profile = profile_names.get(profile, "미선택")
         profile_picker = dataset_panel(
             profiles.get(profile, {}),
             draft=month_draft,
+            region=region,
             profiles=profile_names,
             active_profile=profile,
             on_profile_change=lambda chosen: training_datasets.refresh(
@@ -317,7 +343,7 @@ def dashboard(
             locations={path: label for path, (label, _) in locations.items()},
             active_location=location,
             on_location_change=lambda path: training_datasets.refresh(profile, path),
-            on_selection=set_selection,
+            on_selection=lambda value: set_selection(value) if active_region == region else None,
         )
 
     def apply_trial(report: dict, trial: dict) -> None:
@@ -464,7 +490,9 @@ def dashboard(
         run_description.set_visibility(not tuning)
         tuning_view.show(tuning)
         training_status = training_job.status
-        manual_results.set_visibility(not tuning or training_status is not None)
+        manual_results.set_visibility(
+            not tuning or (training_status is not None and training_status.region == active_region)
+        )
         displayed_job_busy = training_job.occupied
         tuning_view.update_resume_button()
         try:
@@ -509,18 +537,21 @@ def dashboard(
                 and effective
                 and not busy
                 and not displayed_job_busy
-                and region_field.value == SEOUL
+                and region_field.value == active_region
+                and (not tuning or active_region == SEOUL)
             )
         )
 
     async def execute_training(*, resume: bool = False) -> None:
         nonlocal busy
-        if busy or region_field.value != SEOUL:
+        if busy or region_field.value != active_region:
             return
         if training_job.occupied:
             ui.notify(JOB_BUSY_MESSAGE, type="warning")
             return
         tuning = settings.mode == "optuna"
+        if tuning and active_region != SEOUL:
+            return
         saved = tuning_view.resumable_study if resume and tuning else None
         if (resume and saved is None) or (not resume and selection is None):
             return
@@ -580,6 +611,7 @@ def dashboard(
 
     async def execute_manual(selection: Selection, effective: dict) -> None:
         nonlocal submitted_training
+        region = active_region
         title = run_title.value
         description = run_description.value
         dataset_root = selected_dataset_root
@@ -617,6 +649,7 @@ def dashboard(
             dataset_root,
             models_dir,
             selection,
+            region=region,
             algorithm=algorithm,
             settings=effective,
             selection_metric=metric,
@@ -637,7 +670,7 @@ def dashboard(
             f" ~ {selection.validation_end}"
         )
         submitted_training = training_job.start(
-            label, lambda progress: train(progress=progress)
+            label, lambda progress: train(progress=progress), region=region
         )
         if submitted_training is None:
             ui.notify(JOB_BUSY_MESSAGE, type="warning")
@@ -751,7 +784,13 @@ def dashboard(
                     ).props("outline no-caps")
                 # Build display elements before the monthly picker reports its initial selection.
                 picker = ui.element("div").classes("w-full")
-                redraw_settings = training_settings_form(settings, update_summary)
+                redraw_settings = None
+                @ui.refreshable
+                def settings_panel():
+                    nonlocal redraw_settings
+                    redraw_settings = training_settings_form(settings, update_summary, allow_tuning=active_region == SEOUL)
+
+                settings_panel()
                 with ui.element("section").classes("dashboard-card"):
                     with ui.element("div").classes("panel-heading"):
                         ui.html("<h2>검증 기준</h2>")
@@ -782,8 +821,13 @@ def dashboard(
                 with ui.column().classes(
                     "w-full items-stretch gap-4"
                 ) as manual_results:
-                    show_progress = progress_panel()
-                    refresh_training_failures = training_failure_history(tracking_dir)
+                    result_panels, progress_panels, failure_refreshers = {}, {}, {}
+                    for area in (SEOUL, DAEJEON):
+                        with ui.column().classes("w-full items-stretch gap-4") as panel:
+                            result_panels[area] = panel
+                            panel.set_visibility(area == SEOUL)
+                            progress_panels[area] = progress_panel()
+                            failure_refreshers[area] = training_failure_history(tracking_dir, region=area)
                 tuning_view = TuningWorkspace(
                     tuning_dir,
                     apply_trial,
@@ -836,12 +880,12 @@ def dashboard(
             if profile_picker is not None and source_root is not None:
                 label_request += 1
                 request = label_request
-                labels = await run.io_bound(read_training_labels, source_root)
+                labels = await run.io_bound(read_training_labels, source_root, active_region)
                 if request == label_request and tabs.value == "training":
                     apply_training_labels(labels)
                     if not busy:
                         update_summary()
-            await refresh_training_failures()
+            await failure_refreshers[active_region]()
         elif event.value == "validation":
             await validation_refreshers[region_field.value]()
         elif event.value == "collection":
@@ -879,12 +923,12 @@ def dashboard(
             or not previous.running
         ):
             update_summary()
-        show_progress(status.progress, status.active_stage, status.label)
-        if not status.running:
+        progress_panels[status.region](status.progress, status.active_stage, status.label)
+        if not status.running and status.region == active_region:
             if tabs.value == "training":
-                await refresh_training_failures()
+                await failure_refreshers[status.region]()
             elif tabs.value == "validation" and status.progress.stage == "done":
-                await validation_refreshers[region_field.value]()
+                await validation_refreshers[status.region]()
 
     ui.timer(0.25, sync_training)
 

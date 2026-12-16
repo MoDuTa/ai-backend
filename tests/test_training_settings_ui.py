@@ -327,8 +327,9 @@ def test_training_results_and_button_follow_jobs_across_polls(
     tasks = []
     start_job = job.start
 
-    def track_start(label, train):
-        task = start_job(label, train)
+    def track_start(label, train, *, region):
+        assert region == "seoul"
+        task = start_job(label, train, region=region)
         assert task is not None
         tasks.append(task)
         return task

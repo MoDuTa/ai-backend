@@ -135,7 +135,7 @@ class TrainingFailure:
     title: str
 
 
-def list_training_failures(directory: Path) -> list[TrainingFailure]:
+def list_training_failures(directory: Path, *, region: str | None = None) -> list[TrainingFailure]:
     if not (directory / "tracking.db").is_file():
         return []
     client = tracking_client(directory)
@@ -153,6 +153,8 @@ def list_training_failures(directory: Path) -> list[TrainingFailure]:
             page_token=token,
         )
         for run in page:
+            if region is not None and run.data.params.get("region", "seoul") != region:
+                continue
             ended = run.info.end_time
             tags = run.data.tags
             failures.append(

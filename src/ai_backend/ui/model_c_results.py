@@ -88,7 +88,7 @@ def progress_panel() -> Callable[..., None]:
     return update
 
 
-def training_failure_history(directory: Path) -> Callable[[], Awaitable[None]]:
+def training_failure_history(directory: Path, *, region: str | None = None) -> Callable[[], Awaitable[None]]:
     load_lock = Lock()
     stage_labels = {key: label for key, (label, _) in TRAINING_STEPS.items()}
     stage_labels["tracking"] = "MLflow 기록"
@@ -122,7 +122,7 @@ def training_failure_history(directory: Path) -> Callable[[], Awaitable[None]]:
         async with load_lock:
             refresh.disable()
             try:
-                failures = await run.io_bound(list_training_failures, directory)
+                failures = await run.io_bound(list_training_failures, directory, region=region)
             except HISTORY_ERRORS:
                 feedback.set_text("로컬 MLflow에서 학습 실패 기록을 읽지 못했습니다.")
                 feedback.set_visibility(True)
