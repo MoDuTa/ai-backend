@@ -11,10 +11,7 @@ from zipfile import BadZipFile
 import duckdb
 from nicegui import run, ui
 
-from ai_backend.features.build_monthly_dataset import (
-    BuildStage,
-    build_monthly_dataset,
-)
+from ai_backend.features.build_monthly_dataset import BuildStage
 from ai_backend.features.custom_features import CustomFeature, load_custom_features
 from ai_backend.features.dataset_catalog import (
     MONTH_PATTERN,
@@ -31,19 +28,18 @@ from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
 from ai_backend.features.regions import DAEJEON, SEOUL, region_options, regional_output
 from ai_backend.features.registry import (
-    DAEJEON_LABELS,
-    DAEJEON_REQUIRED,
     DEFAULT_FEATURES,
-    FEATURE_LABELS,
     GROUP_OUTPUT_COLUMNS,
     NEIGHBOR_GROUPS,
     RECENT_GROUPS,
     RENTAL_COUNTS,
-    REQUIRED_LABELS,
 )
+from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
+from ai_backend.training import daejeon_policy
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
 from ai_backend.ui.custom_feature_form import custom_feature_button
+from ai_backend.ui.daejeon_policy import policy_picker
 
 DRIVE_STORAGE_KEY = "moduta-drive-root"
 STAGE_LABELS = {
@@ -159,7 +155,14 @@ def column_meaning(column: str, region: str) -> str | None:
 
 
 def quality_view(report: dict, manifest: dict) -> None:
-    if label := TARGET_BASIS_LABELS.get(manifest.get("target_basis")):
+    if manifest.get("region") == DAEJEON:
+        ui.label(f"정답 정책 · {daejeon_policy.label(manifest.get('target_basis'))}").classes("text-sm")
+        if estimates := report.get("estimated_target_windows"):
+            ui.label(
+                f"추정 0건 포함 정답 · 0~30분 {estimates['0_30']:,}개 · "
+                f"30~60분 {estimates['30_60']:,}개"
+            ).classes("subtle")
+    elif label := TARGET_BASIS_LABELS.get(manifest.get("target_basis")):
         ui.label(f"정답 기준 · {label}").classes("text-sm")
     ui.label(
         f"대여소 {report['stations']:,}곳 · 연결된 정답 {report['matched_target_rows']:,}행"
@@ -249,6 +252,9 @@ def dataset_workspace(
                     .disable()
                 )
                 estimated = ui.checkbox("정답에 추정 0건 포함", value=False).props("dense")
+                with ui.column().classes("w-full gap-2") as policy_box:
+                    policy = policy_picker("dataset-target-policy")
+                policy_box.set_visibility(False)
                 target_note = ui.label().classes("subtle w-full break-words")
             with ui.column().classes("w-full gap-2") as build_status:
                 build_text = (
@@ -529,10 +535,9 @@ def dataset_workspace(
     def selected_groups() -> tuple[str, ...]:
         if month_inputs is None:
             return ()
-        labels = DAEJEON_LABELS if selected_region == DAEJEON else FEATURE_LABELS
         return tuple(
             key
-            for key in (*labels, *month_inputs.custom)
+            for key in month_inputs.feature_labels
             if key in month_inputs.files and key in preferred
         )
 
@@ -545,10 +550,14 @@ def dataset_workspace(
             and month_inputs.start.strftime("%Y-%m") == month_field.value
         )
         estimated.set_enabled(not busy and ready and selected_region == SEOUL)
+        policy.set_enabled(not busy and selected_region == DAEJEON)
         note = ""
         if ready:
             if selected_region == DAEJEON:
-                note = "전월 타슈 대여소와 기록 기반 정답을 사용합니다. NASA 고도와 SD·OD·DC를 각각 선택할 수 있습니다."
+                note = f"선택한 정책 · {daejeon_policy.TITLES[policy.value]} · 같은 월도 정책별로 따로 저장해요."
+                if policy.value != "A" and "station_identity" not in month_inputs.files:
+                    ready = False
+                    note = "B·C에는 내부 ID v1과 번호 변경 보정본이 필요합니다. 현재 A만 생성할 수 있어요."
             elif estimated.value:
                 note = month_inputs.custom_errors.get("rental_status", "")
                 if note:
@@ -568,6 +577,7 @@ def dataset_workspace(
         profile = feature_profile(
             selected_groups(), include_estimated_zeros=estimated.value,
             station_identity=month_inputs is not None and "station_identity" in month_inputs.files,
+            target_policy=policy.value if selected_region == DAEJEON else "A",
         )
         exists = (profile, month_field.value) in completed
         generate.set_enabled(ready and not busy and not exists)
@@ -592,8 +602,7 @@ def dataset_workspace(
                 return
             if month_inputs is None:
                 return
-            required_labels = DAEJEON_REQUIRED if selected_region == DAEJEON else REQUIRED_LABELS
-            options = DAEJEON_LABELS if selected_region == DAEJEON else FEATURE_LABELS
+            required_labels = month_inputs.required_labels
             if month_inputs.missing_required:
                 labels = ", ".join(
                     required_labels[key] for key in month_inputs.missing_required
@@ -601,9 +610,8 @@ def dataset_workspace(
                 ui.label(f"필수 입력을 사용할 수 없습니다. {labels}").classes(
                     "text-negative text-sm"
                 )
-            extra = {key: recipe.label for key, recipe in month_inputs.custom.items()}
             first_neighbor = next((k for k in NEIGHBOR_GROUPS if k in month_inputs.files), None)
-            for key, title in (required_labels | options | extra).items():
+            for key, title in (required_labels | month_inputs.feature_labels).items():
                 if key not in month_inputs.files:
                     if reason := month_inputs.custom_errors.get(key):
                         ui.label(f"{title} · {reason}").classes(
@@ -785,6 +793,7 @@ def dataset_workspace(
             if selected_region != target:
                 preferred = regional_preferences.setdefault(target, set())
                 estimated.set_value(False)
+                policy.set_value("A")
             selected_region = target
             if region_field.options != options or region_field.value != target:
                 region_field.set_options(options, value=target)
@@ -802,8 +811,9 @@ def dataset_workspace(
         on_source_changed(connected_root, selected_region, labels)
         generation_controls.set_visibility(selected_region in (SEOUL, DAEJEON))
         estimated.set_visibility(selected_region == SEOUL)
+        policy_box.set_visibility(selected_region == DAEJEON)
         regional_notice.set_text(
-            "대전은 NASA 고도와 SD·OD·DC를 선택해 월별 학습셋을 로컬에 생성합니다. 모델 학습·성능 검증은 서울에서 지원합니다."
+            "대전은 NASA 고도와 SD·OD·DC를 선택해 월별 학습셋을 로컬에 생성합니다. 학습 탭에서 모델을 학습하고 성능 검증 탭에서 평가할 수 있습니다."
             if selected_region == DAEJEON else "학습셋 생성·학습·성능 검증은 서울에서 사용할 수 있어요."
         )
         regional_notice.set_visibility(selected_region != SEOUL)
@@ -889,11 +899,15 @@ def dataset_workspace(
         include_zeros = estimated.value
         if include_zeros and "rental_status" not in month_inputs.files:
             return
-        profile = feature_profile(
-            selected, include_estimated_zeros=include_zeros,
-            station_identity="station_identity" in month_inputs.files,
+        chosen_policy = policy.value if selected_region == DAEJEON else None
+        identity = "station_identity" in month_inputs.files
+        if chosen_policy in ("B", "C") and not identity:
+            return
+        monthly = MonthlyPipeline(
+            root, output_dir, selected, selected_region, include_estimated_zeros=include_zeros,
+            target_policy=chosen_policy, station_identity=identity,
         )
-        if (profile, month) in completed:
+        if (monthly.profile, month) in completed:
             return
         busy = True
         update_generate()
@@ -940,14 +954,10 @@ def dataset_workspace(
         timer = ui.timer(0.15, poll_stage)
         try:
             result = await run.io_bound(
-                build_monthly_dataset,
-                root,
-                output_dir,
+                monthly.generate,
                 month,
-                selected,
+                reuse=False,
                 progress=updates.put,
-                include_estimated_zeros=include_zeros,
-                region=selected_region,
                 expected_catalog=catalog.digest,
             )
         except (OSError, ValueError, duckdb.Error) as exc:
@@ -966,14 +976,16 @@ def dataset_workspace(
                     f"{len(BuildStage)} / {len(BuildStage)} · {month} 생성 완료 · "
                     f"피처 {features:,}행 · 정답 {targets:,}행"
                 )
-                saved = regional_output(output_dir, selected_region) / profile / month
+                saved = monthly.folder(month)
                 quality = await run.io_bound(read_quality, saved / "quality.json")
                 details = f"저장 위치 · {saved}"
                 if quality:
                     details += f" · 중복 키 검사 통과 · 유효 정답 없는 날 {len(quality['missing_target_days'])}일"
                 if selected_region == DAEJEON:
-                    build_detail.set_text(details)
+                    build_detail.set_text(f"정답 정책 {chosen_policy} · {details}")
                     await reload_entries()
+                    if selected_region == DAEJEON:
+                        on_generated(monthly.profile)
                     return
                 build_detail.set_text(f"{details} · 공유 Drive에 복사 중…")
                 try:
@@ -986,7 +998,7 @@ def dataset_workspace(
                     details += f" · Drive 공유 완료 · {published}"
                 build_detail.set_text(details)
                 await reload_entries()
-                on_generated(profile)
+                on_generated(monthly.profile)
         finally:
             timer.cancel()
             busy = False
@@ -1016,6 +1028,7 @@ def dataset_workspace(
     region_field.on_value_change(change_region)
     generate.on_click(generate_month)
     estimated.on_value_change(update_generate)
+    policy.on_value_change(update_generate)
     filter_kind.on_value_change(show_entries)
     month_field.on_value_change(load_month_options)
     ui.timer(0, initial_load, once=True)

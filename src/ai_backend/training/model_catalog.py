@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,14 @@ from pathlib import Path
 
 from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.features.regions import (
+    SEOUL,
+    artifact_path,
+    artifact_region,
+    evaluation_dir,
+    regional_output,
+    shared_artifact_dir,
+)
 from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context_from_references,
@@ -74,6 +83,10 @@ class ModelRun:
     )
 
     @property
+    def region(self) -> str:
+        return artifact_region(self.manifest)
+
+    @property
     def version(self) -> str:
         return self.folder.name
 
@@ -120,6 +133,9 @@ class ModelRun:
         }
         if "category_encoding" in self.manifest:
             metadata["category_encoding"] = self.manifest["category_encoding"]
+        # 서울 모델의 기존 식별자는 유지해 과거 재검증 기록과의 연결을 보존한다.
+        if self.region != SEOUL:
+            metadata["region"] = self.region
         data = {
             "algorithm": self.algorithm,
             "profile": self.profile,
@@ -272,10 +288,17 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
     )
 
 
-def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun], int]:
-    roots = [(models_dir, "설정 모델 폴더")]
+def _model_roots(models_dir: Path, drive: Path | None, region: str) -> list[tuple[Path, str]]:
+    roots = [(regional_output(models_dir, region), "설정 모델 폴더")]
     if drive is not None:
-        roots.insert(0, (drive / "models", "공유 Drive"))
+        roots.insert(0, (shared_artifact_dir(drive, "models", region), "공유 Drive"))
+    return roots
+
+
+def list_model_runs(
+    models_dir: Path, drive: Path | None, *, region: str = SEOUL
+) -> tuple[list[ModelRun], int]:
+    roots = _model_roots(models_dir, drive, region)
     runs: dict[str, ModelRun] = {}
     seen: set[Path] = set()
     unavailable = 0
@@ -289,7 +312,10 @@ def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun
                     continue
                 seen.add(path)
                 try:
+                    artifact_path(root, *folder.relative_to(root).parts)
                     run = read_model_run(folder, source)
+                    if run.region != region:
+                        raise ValueError("모델과 보관 폴더의 지역이 다릅니다.")
                     identity = run.identity
                 except (OSError, KeyError, TypeError, ValueError):
                     unavailable += 1
@@ -302,12 +328,22 @@ def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun
 
 
 def artifacts_directory(folder: Path) -> Path:
+    # Drive에 게시한 평가 폴더는 짧은 임시 이름에서 실행 ID로 바뀐 뒤
+    # artifacts/manifest.json이 Windows의 기본 경로 길이를 넘을 수 있다.
+    if os.name == "nt":
+        absolute = os.path.abspath(folder)
+        if len(absolute + "\\artifacts\\manifest.json") >= 260 and not absolute.startswith(
+            ("\\\\?\\", "\\\\.\\")
+        ):
+            if absolute.startswith("\\\\"):
+                absolute = "UNC\\" + absolute[2:]
+            folder = Path("\\\\?\\" + absolute)
     shared = folder / "artifacts"
     return shared if (shared / "manifest.json").is_file() else folder
 
 
 def saved_report(run: ModelRun) -> dict | None:
-    if report := read_report(run.artifact_dir / "metrics.json", run.profile):
+    if report := read_report(run.artifact_dir / "metrics.json", run.profile, region=run.region):
         return report
     for folder, expected_identity in run.report_fallbacks:
         try:
@@ -322,7 +358,7 @@ def saved_report(run: ModelRun) -> dict | None:
                 or read_json(manifest) != copy.manifest
             ):
                 continue
-            if (report := read_report(metrics, run.profile)) and file_versions(
+            if (report := read_report(metrics, run.profile, region=run.region)) and file_versions(
                 paths
             ) == versions:
                 return report
@@ -331,10 +367,12 @@ def saved_report(run: ModelRun) -> dict | None:
     return None
 
 
-def read_report(path: Path, profile: str) -> dict | None:
+def read_report(path: Path, profile: str, *, region: str = SEOUL) -> dict | None:
     def metric_row(row: dict) -> dict:
         metrics = {}
         for key in METRICS:
+            if region != SEOUL and key == "inventory_60":
+                continue
             metric = row.get(key, {})
             samples = metric.get("samples", 0)
             if type(samples) is not int or samples < 0:
@@ -353,7 +391,14 @@ def read_report(path: Path, profile: str) -> dict | None:
     manifest_path = path.with_name("manifest.json")
     try:
         report = read_json(path)
+        # 지역 정보가 없는 기존 지표는 같은 폴더의 manifest를 따른다.
+        manifest = read_json(manifest_path) if manifest_path.is_file() else {}
+        if artifact_region(manifest) != region or (
+            "region" in report and artifact_region(report) != region
+        ):
+            return None
         result = {
+            "region": region,
             "profile": profile,
             "target_basis": read_target_basis(manifest_path),
             "overall": metric_row(report["overall"]),
@@ -362,12 +407,13 @@ def read_report(path: Path, profile: str) -> dict | None:
                 for month, row in report["monthly"].items()
                 if MONTH_PATTERN.fullmatch(month)
             },
-            "inventory_notes": report.get("inventory_notes", []),
         }
     except (OSError, AttributeError, KeyError, TypeError, ValueError):
         return None
-    if comparison := read_inventory_comparison(report.get("inventory_comparison")):
-        result["inventory_comparison"] = comparison
+    if region == SEOUL:
+        result["inventory_notes"] = report.get("inventory_notes", [])
+        if comparison := read_inventory_comparison(report.get("inventory_comparison")):
+            result["inventory_comparison"] = comparison
     reason = report.get("selection_unavailable_reason")
     if isinstance(reason, str) and reason:
         result["selection_unavailable_reason"] = reason
@@ -405,7 +451,6 @@ def read_report(path: Path, profile: str) -> dict | None:
     if isinstance(context, dict):
         # A copied or partially synced metrics file must match its manifest before ranking.
         try:
-            manifest = read_json(manifest_path)
             expected = comparison_context_from_references(
                 region=manifest["region"],
                 profile=manifest["profile"],
@@ -516,21 +561,17 @@ def evaluation_reports(
     catalog: list[ModelRun] | None = None,
     model_label: str | None = None,
 ) -> dict[str, tuple[str, dict]]:
-    roots = [models_dir]
-    if drive is not None:
-        roots.insert(0, drive / "models")
     reports = {}
-    for root in roots:
-        evaluations = root / "evaluations"
-        identity_folders = list((evaluations / run.identity).glob("eval-*"))
+    for root, _ in _model_roots(models_dir, drive, run.region):
+        identity_folders = list(evaluation_dir(root, run.identity).glob("eval-*"))
         previous_folders = (
-            list((evaluations / run.previous_identity).glob("eval-*"))
+            list(evaluation_dir(root, run.previous_identity).glob("eval-*"))
             if run.previous_identity != run.identity
             else []
         )
-        legacy_folders = tuple((evaluations / run.version).glob("eval-*"))
+        legacy_folders = tuple(evaluation_dir(root, run.version).glob("eval-*"))
         if (previous_folders or legacy_folders) and catalog is None:
-            catalog, _ = list_model_runs(models_dir, drive)
+            catalog, _ = list_model_runs(models_dir, drive, region=run.region)
         if previous_folders and not any(
             item.identity != run.identity
             and item.previous_identity == run.previous_identity
@@ -564,7 +605,8 @@ def evaluation_reports(
                     or manifest.get("model_run_id") == run.version
                 )
                 if (
-                    manifest.get("run_id") != folder.name
+                    artifact_region(manifest) != run.region
+                    or manifest.get("run_id") != folder.name
                     or not linked
                     or manifest.get("profile") != run.profile
                     or manifest.get("algorithm") != run.algorithm
@@ -573,7 +615,7 @@ def evaluation_reports(
                     continue
             except (OSError, TypeError, ValueError):
                 continue
-            report = read_report(artifacts / "metrics.json", run.profile)
+            report = read_report(artifacts / "metrics.json", run.profile, region=run.region)
             if report:
                 # Reloaded evaluations must still belong to the baseline/Trial used to score them.
                 if "comparison_model" in report and report[

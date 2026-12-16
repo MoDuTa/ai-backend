@@ -55,6 +55,8 @@ def sample(root, month, policy):
     (folder / "manifest.json").write_text(
         json.dumps(
             {
+                "region": "daejeon",
+                "include_estimated_zeros": True,
                 "target_basis": BASES[policy],
                 "target_policy": policy,
                 "zero_rule": "daejeon_v4_month_end_v1",
@@ -94,10 +96,16 @@ def test_preserve_observed_and_weight_only_the_estimated_half(tmp_path):
 
 
 def test_weighted_batches_and_policy_guards(tmp_path):
-    sources = {m: sample(tmp_path, m, "C") for m in ("2025-03", "2025-04")}
+    sources = {m: sample(tmp_path, m, "C") for m in ("2025-03", "2025-07")}
     profile = sources["2025-03"][0].parent.parent.name
     with prepare_model_c_data(
-        tmp_path, profile, sources, ("2025-03",), ("2025-04",), threads=1
+        tmp_path,
+        profile,
+        sources,
+        ("2025-03",),
+        ("2025-07",),
+        threads=1,
+        region="daejeon",
     ) as data:
         for direction in ("rental", "return"):
             with data.weighted_matrix(direction + "_0_30") as (_, labels, weights):
@@ -105,9 +113,9 @@ def test_weighted_batches_and_policy_guards(tmp_path):
                 assert len(labels) == 4
             with data.weighted_matrix(direction + "_30_60") as (_, labels, weights):
                 assert weights.tolist() == [1.0]
-    other = sample(tmp_path, "2025-04", "B")
+    other = sample(tmp_path, "2025-07", "B")
     with pytest.raises(ValueError, match="정답 기준이 다른"):
-        validate_target_basis({**sources, "2025-04": other}, tuple(sources))
+        validate_target_basis({**sources, "2025-07": other}, tuple(sources))
     f, t = sources["2025-03"]
     frame = pd.read_parquet(t)
     frame["weight_0_30"] = 1.0
@@ -121,6 +129,40 @@ def test_weighted_batches_and_policy_guards(tmp_path):
             date(2025, 4, 1),
             feature_columns([f]),
         )
+
+
+@pytest.mark.parametrize("policy", ["B", "C"])
+def test_policy_history_round_trip(tmp_path, monkeypatch, policy):
+    from ai_backend.training.evaluate_model_c import evaluate_saved_model
+    from ai_backend.training.model_catalog import read_model_run, saved_report
+    from ai_backend.training.train_model_c import Selection, train_model_c
+
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    for month in ("2025-06", "2025-07"):
+        _, target = sample(tmp_path, month, policy)
+    profile = target.parent.parent.name
+    folder = train_model_c(
+        tmp_path,
+        tmp_path / "models",
+        Selection(profile, ("2025-06",), "2025-07", "2025-07"),
+        region="daejeon",
+        settings={"rounds": 2, "num_threads": 1},
+        require_tracking=True,
+    )
+    run = read_model_run(folder, "로컬")
+    params = json.loads((folder / "run.json").read_bytes())["mlflow"]["params"]
+    assert saved_report(run)["target_basis"] == BASES[policy]
+    assert run.manifest["target_policy"] == params["target_policy"] == policy
+    assert params["target_policy_version"] == "v1"
+    assert params["zero_rule"] == "daejeon_v4_month_end_v1"
+    assert float(params["estimated_weight"]) == (0.5 if policy == "C" else 1.0)
+    report = evaluate_saved_model(
+        run, tmp_path, "2025-07", "2025-07", record_to=tmp_path / "models"
+    )
+    assert report["target_policy"] == policy
+    assert report["overall"]["rental_0_30"]["samples"] == 4
+    assert report["record_warning"] is None
 
 
 def test_policy_manifest_rejects_changed_weight(tmp_path):

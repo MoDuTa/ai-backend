@@ -4,6 +4,7 @@ from datetime import timedelta
 
 import duckdb
 
+from ai_backend.features.daejeon_periods import split
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.monthly_quality import check_keys, read_report
 from ai_backend.features.neighbor_usage import neighbor_join
@@ -462,13 +463,15 @@ def stage_neighbors(db, inputs, selected, stations, target_info):
 
 def write_features(db, inputs, selected, path):
     start, end = inputs.start, inputs.end
+    month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
     station_path, station_meta = inputs.files["stations"]
     targets, target_meta = inputs.files["rentals"]
     stations = manifest(station_meta)
     target_info = manifest(target_meta)
     if (
-        target_info.get("month") != start.strftime("%Y-%m")
+        target_info.get("month") != month
+        or target_info.get("split", split(month)) != split(month)
         or target_info.get("target_basis") != RECORDED_TARGET_BASIS
         or target_info.get("gap_policy") != "within_split"
         or checksum(targets) != target_info.get("sha256")

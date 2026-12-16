@@ -11,8 +11,11 @@ from time import sleep
 from uuid import uuid4
 
 from ai_backend.features.custom_features import load_custom_features
-from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
-from ai_backend.features.registry import FEATURE_LABELS
+from ai_backend.features.daejeon_periods import check_training_periods
+from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.features.regions import DAEJEON, SEOUL, regional_output, training_region
+from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
+from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.model_c_metrics import normalize_selection_metric
 from ai_backend.training.run_history import Operator
@@ -56,6 +59,25 @@ class WorkflowRequest:
     tuning_trials: int | None = None
     tuning_space: dict | None = None
     include_estimated_zeros: bool = False
+    region: str = SEOUL
+    target_policy: str | None = None
+    station_identity: bool | None = None
+
+    def __post_init__(self):
+        training_region(self.region)
+        if self.region == DAEJEON:
+            if set(self.features) - DAEJEON_LABELS.keys():
+                raise ValueError("대전에서 지원하는 학습 피처를 선택하세요.")
+            # 새 요청과 재개 요청 모두 정제 방식과 정답 기준을 확인한다.
+            if self.target_policy is None:
+                object.__setattr__(self, "target_policy", "A")
+            object.__setattr__(self, "station_identity", self.monthly.station_identity)
+        elif self.target_policy is not None or self.station_identity:
+            raise ValueError("대전 정답 정책은 대전 지역에서만 사용할 수 있습니다.")
+
+    @property
+    def model_root(self) -> Path:
+        return regional_output(Path(self.models), self.region)
 
     def with_resolved_settings(self) -> "WorkflowRequest":
         """Pin defaults, including machine-dependent thread count, when the job is created."""
@@ -70,8 +92,21 @@ class WorkflowRequest:
         )
 
     @property
+    def monthly(self) -> MonthlyPipeline:
+        return MonthlyPipeline(
+            drive=Path(self.drive),
+            datasets=Path(self.datasets),
+            features=tuple(self.features),
+            region=self.region,
+            prepare_missing=self.prepare_missing,
+            include_estimated_zeros=self.include_estimated_zeros,
+            target_policy=self.target_policy,
+            station_identity=self.station_identity,
+        )
+
+    @property
     def profile(self) -> str:
-        return feature_profile(self.features, include_estimated_zeros=self.include_estimated_zeros)
+        return self.monthly.profile
 
     @property
     def operator(self) -> Operator:
@@ -91,7 +126,10 @@ class WorkflowRequest:
         while current <= self.end:
             available.add(current)
             current = month_end(current).isoformat()[:7]
-        return training, validation_months(training, self.start, self.end, available)
+        validation = validation_months(training, self.start, self.end, available)
+        if self.region == DAEJEON:
+            check_training_periods(training, validation)
+        return training, validation
 
 
 @dataclass(frozen=True)
@@ -156,12 +194,13 @@ class WorkflowRecord:
 def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
     if not Path(request.drive).is_dir():
         raise ValueError("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
-    known = (
-        FEATURE_LABELS.keys()
-        | load_custom_features(Path(request.drive), request.features).keys()
-    )
-    if set(request.features) - known:
-        raise ValueError("선택한 학습 피처를 확인하세요.")
+    if request.region == SEOUL:
+        known = (
+            FEATURE_LABELS.keys()
+            | load_custom_features(Path(request.drive), request.features).keys()
+        )
+        if set(request.features) - known:
+            raise ValueError("선택한 학습 피처를 확인하세요.")
     if request.tuning_trials is not None:
         if type(request.tuning_trials) is not int or request.tuning_trials < 1:
             raise ValueError("튜닝 Trial 횟수는 1 이상의 정수여야 합니다.")
@@ -175,7 +214,8 @@ def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
     training, validation = request.months()
     created = now()
     job = WorkflowRecord(
-        root.resolve(), f"workflow-{created:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+        regional_output(root.resolve(), request.region),
+        f"workflow-{created:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}",
     )
     job.path.parent.mkdir(parents=True)
     steps = {

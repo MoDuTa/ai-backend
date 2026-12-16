@@ -10,6 +10,7 @@ from threading import Lock
 
 from nicegui import background_tasks, run
 
+from ai_backend.features.regions import SEOUL
 from ai_backend.training.train_model_c import Progress
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,7 @@ class TrainingStatus:
     progress: Progress
     active_stage: str
     running: bool = True
+    region: str = SEOUL
 
 
 class TrainingJob:
@@ -65,7 +67,11 @@ class TrainingJob:
         return status is not None and status.running
 
     def start(
-        self, label: str, train: Callable[[Callable[[Progress], None]], Path]
+        self,
+        label: str,
+        train: Callable[[Callable[[Progress], None]], Path],
+        *,
+        region: str = SEOUL,
     ) -> Task[None] | None:
         task = self.start_task(
             "model-c-training", lambda: run.io_bound(self._execute, train)
@@ -74,7 +80,7 @@ class TrainingJob:
             return None
         with self._lock:
             self._status = TrainingStatus(
-                label, Progress("data", "학습 실행 준비 중"), "data"
+                label, Progress("data", "학습 실행 준비 중"), "data", region=region
             )
         return task
 

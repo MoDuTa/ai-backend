@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.scratch import check_space
 from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import (
@@ -77,18 +78,27 @@ def read_target_basis(manifest_path: Path) -> str | None:
         metadata = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    basis = metadata.get("target_basis") if isinstance(metadata, dict) else None
-    if isinstance(metadata, dict) and "target_policy" in metadata:
-        policy = metadata["target_policy"]
-        if not isinstance(policy, str) or daejeon_policy.BASES.get(policy) != basis:
+    return manifest_target_basis(metadata)
+
+
+def manifest_target_basis(metadata: object) -> str | None:
+    if not isinstance(metadata, dict):
+        return None
+    basis = metadata.get("target_basis")
+    if not isinstance(basis, str) or basis not in TARGET_BASIS_LABELS:
+        return None
+    if "target_policy" in metadata or basis in daejeon_policy.LABELS:
+        if basis not in daejeon_policy.BASES.values():
             return None
-        if policy in ("B", "C") and (
-            metadata.get("zero_rule") != "daejeon_v4_month_end_v1"
-            or metadata.get("estimated_weight")
-            != (daejeon_policy.WEIGHT if policy == "C" else 1.0)
-        ):
+        expected = daejeon_policy.metadata(basis)
+        # 2단계 생성본은 정책 ID와 기준에 v1이 내포되어 있다.
+        if metadata.get("target_policy_version", "v1") != expected.pop("target_policy_version"):
             return None
-    return basis if isinstance(basis, str) and basis in TARGET_BASIS_LABELS else None
+        if any(metadata.get(k) != value for k, value in expected.items()):
+            return None
+        if basis in daejeon_policy.LABELS and isinstance(metadata.get("estimated_weight"), bool):
+            return None
+    return basis
 
 
 def validate_target_basis(
@@ -185,16 +195,26 @@ def stage_month(
     month: str,
     cutoff: date,
     columns: tuple[str, ...],
+    *,
+    region: str = SEOUL,
 ) -> dict[str, int]:
     features, targets = source
     target_cols = [f"target_{target}" for target in TARGETS]
-    existing = set(pq.read_schema(targets).names)
+    target_schema = pq.read_schema(targets)
+    existing = set(target_schema.names)
     if not {*KEYS, *target_cols}.issubset(existing):
         raise ValueError(f"모델 C 정답 열을 찾을 수 없습니다. {month}")
     projection = ", ".join(f"f.{identifier(name)}" for name in columns)
     if "model_station_id" in columns:
         projection = "f.station_no, " + projection
-    observations = ", ".join(f"y.{name}" for name in target_cols)
+    # 서울은 기존 60분 공통 표본을 유지한다. 타슈는 분할 마지막 23:30에도
+    # 첫 30분 정답이 유효하므로 뒤 구간만 NULL로 가린 뒤 타깃별로 센다.
+    if region == DAEJEON:
+        for schema in (pq.read_schema(features), target_schema):
+            dtype = schema.field("station_no").type
+            if not (pa.types.is_string(dtype) or pa.types.is_large_string(dtype)):
+                raise ValueError(f"타슈 대여소 번호는 ST로 시작하는 문자열이어야 합니다. {month}")
+    horizon = 30 if region == DAEJEON else 60
     basis = read_target_basis(targets.with_name("manifest.json"))
     markers = {
         f"{kind}_{half}"
@@ -204,19 +224,26 @@ def stage_month(
     if basis in daejeon_policy.LABELS:
         if not markers <= existing:
             raise ValueError(f"{month} 대전 추정 칸 수·가중치가 없습니다.")
-        observations += ", " + ", ".join(f"y.{name}" for name in sorted(markers))
     elif markers & existing:
         raise ValueError(f"{month} 대전 정답 정책과 가중치 열이 일치하지 않습니다.")
-    has_label = " OR ".join(f"y.{name} IS NOT NULL" for name in target_cols)
-    # 검증 시작 또는 종료 경계 이후의 거래가 정답에 들어오지 않도록 60분을 확보합니다.
+    values = [*target_cols, *sorted(markers & existing)]
+    observations = ", ".join(
+        f"CASE WHEN f.prediction_at_kst <= $5::DATE - INTERVAL '60 minutes' "
+        f"THEN y.{name} END AS {name}"
+        if region == DAEJEON and name.endswith("_30_60")
+        else f"y.{name}"
+        for name in values
+    )
+    has_label = " OR ".join(f"{name} IS NOT NULL" for name in target_cols)
     db.sql(
         f"""
-        SELECT {projection}, f.prediction_at_kst, {observations}
-        FROM read_parquet(?) f
-        JOIN read_parquet(?) y USING (station_no, prediction_at_kst)
-        WHERE f.prediction_at_kst >= ?::DATE AND f.prediction_at_kst < ?::DATE
-          AND f.prediction_at_kst <= ?::DATE - INTERVAL '60 minutes'
-          AND ({has_label})
+        SELECT * FROM (
+            SELECT {projection}, f.prediction_at_kst, {observations}
+            FROM read_parquet($1) f
+            JOIN read_parquet($2) y USING (station_no, prediction_at_kst)
+            WHERE f.prediction_at_kst >= $3::DATE AND f.prediction_at_kst < $4::DATE
+              AND f.prediction_at_kst <= $5::DATE - INTERVAL '{horizon} minutes'
+        ) WHERE {has_label}
         """,
         params=[str(features), str(targets), f"{month}-01", month_end(month), cutoff],
     ).write_parquet(str(output), compression="zstd")
@@ -247,10 +274,13 @@ def stage_month(
     counts = db.execute(
         "SELECT "
         + ", ".join(f"count({name})" for name in target_cols)
+        + (", countif(NOT regexp_full_match(station_no, 'ST[0-9]+'))" if region == DAEJEON else "")
         + " FROM read_parquet(?)",
         [str(output)],
-    ).fetchall()
-    return dict(zip(TARGETS, counts[0], strict=True))
+    ).fetchall()[0]
+    if region == DAEJEON and counts[-1]:
+        raise ValueError(f"타슈 대여소 번호 형식을 확인하세요. {month}")
+    return dict(zip(TARGETS, counts[:len(TARGETS)], strict=True))
 
 
 def identifier(name: str) -> str:

@@ -115,6 +115,36 @@ def test_different_reports_cannot_receive_a_joint_ranking(mismatch: str):
     assert not ranks and reason
 
 
+def test_daejeon_policy_labels_and_comparison_notice():
+    from ai_backend.training.daejeon_policy import BASES
+
+    reports = {}
+    for key, basis in BASES.items():
+        row = report(1, 5)
+        row.update(region="daejeon", target_basis=basis)
+        row["comparison_context"].update(region="daejeon", target_basis=basis)
+        reports[key] = row
+
+    def page():
+        comparison_panel(reports, {k: f"실행 {k}" for k in reports})
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [records] = user.find(kind=ui.select, content="비교할 평가 기록").elements
+            for key in BASES:
+                assert f"정답 정책 {key}" in records.options[key]
+            with user:
+                records.set_value(["A", "C"])
+            await user.should_see("평가 표본이 다를 수 있습니다")
+            with user:
+                records.set_value(["B", "C"])
+            await user.should_see("학습 가중치가 다릅니다")
+            await user.should_not_see("평가 표본이 다를 수 있습니다")
+
+    asyncio.run(interact())
+
+
 def test_changing_comparison_metric_updates_scores_units_and_rank():
     first, second = report(1, 5), report(2, 4)
 
@@ -181,7 +211,9 @@ def test_independent_evaluation_filters_months_and_runs_selected_metric(
     }
     roots = {str(tmp_path): ("로컬", choices)}
     monkeypatch.setattr(
-        model_validation, "scan_validation_sources", lambda *_: ([model], 0, roots, {})
+        model_validation,
+        "scan_validation_sources",
+        lambda *_, region: ([model], 0, roots, {}),
     )
     captured = []
 
@@ -231,5 +263,75 @@ def test_independent_evaluation_filters_months_and_runs_selected_metric(
             assert captured == [("2024-04", "2024-04", "independent_test", "mse")]
             [selector] = user.find(marker="comparison-metric").elements
             assert selector.value == "mse"
+
+    asyncio.run(interact())
+
+
+def test_dashboard_daejeon_evaluation_only_offers_matching_months(
+    tmp_path, monkeypatch
+):
+    from ai_backend.ui.dashboard import dashboard
+
+    drive, datasets, models = tmp_path / "drive", tmp_path / "sets", tmp_path / "models"
+    area = Path("regions/daejeon")
+    (drive / area).mkdir(parents=True)
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    for month in ("2025-07", "2025-12", "2026-01", "2026-06", "2026-07"):
+        folder = datasets / area / "features-base" / month
+        folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text(
+            json.dumps({"month": month, "region": "daejeon"}), encoding="utf8"
+        )
+        for name in ("features.parquet", "targets.parquet"):
+            (folder / name).touch()
+    model = models / area / "run-demo"
+    model.mkdir(parents=True)
+    files = {target: f"{target}.txt" for target in TARGETS}
+    for filename in files.values():
+        (model / filename).write_text("test model", encoding="utf8")
+    manifest = {
+        "region": "daejeon",
+        "run_title": "타슈 실험",
+        "profile": "features-base",
+        "feature_columns": ["station_no"],
+        "models": files,
+        "training_months": ["2025-06"],
+        "validation_months": ["2025-07"],
+        "target_basis": RECORDED_TARGET_BASIS,
+    }
+    (model / "manifest.json").write_text(json.dumps(manifest), encoding="utf8")
+    (model / "metrics.json").write_text(
+        json.dumps({"region": "daejeon", "overall": {}, "monthly": {}}), encoding="utf8"
+    )
+
+    def page():
+        dashboard(drive, datasets, models, tmp_path / "jobs")
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=50)
+            [area_select] = user.find(kind=ui.select, content="지역").elements
+            with user:
+                area_select.set_value("daejeon")
+            await user.should_see("대전은 NASA", retries=50)
+            user.find(kind=ui.tab, content="성능 검증").click()
+            await user.should_see("대전 · 조회된 모델 1개", retries=50)
+            user.find(kind=ui.button, content="LightGBM · 타슈 실험").click()
+            [first] = user.find(marker="evaluation-start-month").elements
+            [kind] = user.find(marker="evaluation-kind").elements
+            assert first.options == ["2025-07", "2025-12"]
+            with user:
+                kind.set_value("independent_test")
+            assert first.options == ["2026-01", "2026-06"]
+            assert first.value == "2026-01"
+            assert all(
+                "inventory" not in toggle.options
+                for toggle in user.find(kind=ui.toggle).elements
+            )
+            with user:
+                area_select.set_value("seoul")
+            await user.should_see("서울 · 조회된 모델 0개", retries=50)
+            await user.should_not_see("타슈 실험")
 
     asyncio.run(interact())

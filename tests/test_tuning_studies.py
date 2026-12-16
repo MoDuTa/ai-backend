@@ -52,7 +52,7 @@ def test_reader_refreshes_running_trial_and_preserves_real_ranking(
     assert done["status"] == "COMPLETE" and done["remaining_trials"] == 0
     assert done["ranking"] == [{"trial": 1, "score": 0.75}, {"trial": 0, "score": 1.5}]
     assert done["trials"][1]["training_settings"] == {"rounds": 11}
-    load.assert_called_once_with(folder, "demo")
+    load.assert_called_once_with(folder, "demo", region="seoul")
     assert tuning_studies.StudyReader(folder, "demo").read() == done
 
 
