@@ -2,11 +2,18 @@
 __pycache__/
 *.py[cod]
 .venv/
+.venv-web/
 
 # Environment variables
 .env
 .env.*
 !.env.example
+
+# Google OAuth client and local authorization
+client_secret*.json
+credentials.json
+token.json
+drive-token*.json
 
 # IDE
 .vscode/

@@ -33,7 +33,6 @@ from ai_backend.training.training_settings import MODEL_ALGORITHMS
 EXPERIMENT = "moduta-model-c"
 RUN_TAG = "moduta.run_id"
 RUN_TITLE_TAG = "moduta.run_title"
-RUN_TITLE_LIMIT = 80
 RUN_DESCRIPTION_LIMIT = 500
 SOURCE_RUN_TAG = "moduta.source_mlflow_run_id"
 MODEL_IDENTITY_TAG = "moduta.model_identity"

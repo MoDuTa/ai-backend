@@ -1,0 +1,443 @@
+"""한 PC의 Drive 대기열을 순서대로 처리한다. 직접 실행할 때만 학습 모듈을 불러온다."""
+
+import argparse
+import hashlib
+import logging
+import os
+import time
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Literal
+from uuid import uuid4
+
+from pydantic import Field, ValidationError
+
+from ai_backend.local_job import local_job
+
+from .auth import Client, DriveError
+from .client import Conflict
+from .job_schema import TERMINAL, JobId, Record, Request, Status
+from .job_store import WORKER
+from .training_requests import TrainingStore
+
+LOG = logging.getLogger("moduta.worker")
+DEFAULT_REQUEST_SYNC_TIMEOUT = 600
+
+
+class SyncWait(Record):
+    """대기열 맨 앞 요청을 이 PC에서 처음 확인한 시각. 재시작 후에도 유지한다."""
+
+    job_id: JobId
+    started_at: float = Field(ge=0, allow_inf_nan=False)
+
+
+class Active(Record):
+    """재시작 시 로컬에서 이미 훈련한 모델을 재학습하지 않기 위한 처리 기록."""
+
+    request: Request
+    run_id: str = Field(pattern=r"^run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}$")
+    phase: Literal["claim", "training", "publish", "sync", "failed"] = "claim"
+    checksums: dict[str, str] | None = None
+    error: str = ""
+
+
+def _write_record(path: Path, record: Record):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as tmp:
+        tmp.write(record.model_dump_json().encode())
+        tmp.close()
+        Path(tmp.name).replace(path)
+
+
+class Worker:
+    def __init__(
+        self,
+        store: TrainingStore,
+        worker_id: str,
+        drive: Path,
+        models: Path,
+        tracking: Path,
+        *,
+        request_sync_timeout: int = DEFAULT_REQUEST_SYNC_TIMEOUT,
+    ):
+        if request_sync_timeout < 1:
+            raise ValueError("요청 동기화 제한 시간은 1초 이상이어야 합니다.")
+        self.request_sync_timeout = request_sync_timeout
+        self.store = store
+        self.id = WORKER.validate_python(worker_id)
+        self.drive = drive.resolve()
+        self.models = models.resolve()
+        self.tracking = tracking.resolve()
+        if not self.drive.is_dir() or not (self.drive / "training_sets").is_dir():
+            raise ValueError(
+                "공유 Drive의 bike-ai와 training_sets 동기화 위치를 확인하세요."
+            )
+        if any(p.is_relative_to(self.drive) for p in (self.models, self.tracking)):
+            raise ValueError(
+                "모델과 MLflow 작업 폴더는 공유 Drive 밖의 로컬 경로여야 합니다."
+            )
+        key = hashlib.sha256(f"{store.root}/{self.id}".encode()).hexdigest()[:24]
+        self.receipt = self.models / f".worker-{key}.json"
+        self.wait_record = self.models / f".request-wait-{key}.json"
+        self.seen = set()
+        self.active: Active
+        self.status: Status
+
+    def queued(self):
+        # 한 번 시작된 작업은 대기로 돌아가지 않으므로 다음 조회부터 다운로드를 생략한다.
+        waiting = []
+        for request, status in self.store.list_jobs(self.id, skip=self.seen):
+            if request.kind == "train" and status.state == "queued":
+                waiting.append(request)
+            else:
+                self.seen.add(request.job_id)
+        return sorted(waiting, key=lambda r: (r.created_at, r.job_id))
+
+    def _save(self, phase, **changes):
+        active = self.active.model_copy(update={"phase": phase, **changes})
+        _write_record(self.receipt, active)
+        self.active = active
+
+    def _finish(self):
+        self.seen.add(self.active.request.job_id)
+        self.receipt.unlink(missing_ok=True)
+        return self.status.state
+
+    def _post(self, state, progress, message):
+        req = self.active.request
+        self.status = self.store.update(
+            self.id,
+            req.job_id,
+            revision=self.status.revision,
+            state=state,
+            progress=progress,
+            message=message,
+            run_id=self.active.run_id if state == "succeeded" else None,
+        )
+        LOG.info("%s · %s · %d%% · %s", req.job_id, state, progress, message)
+
+    def _progress(self, event):
+        # 반복마다 Drive API를 호출하지 않고 네 모델의 시작과 주요 단계만 기록한다.
+        if event.stage == "fit":
+            percent = 10 + min(event.fitted, 3) * 18
+            message = f"모델 {min(event.fitted + 1, 4)}/4 학습 중"
+        elif event.stage == "score":
+            percent, message = 85, "검증 지표 계산 중"
+        elif event.stage == "save":
+            percent, message = 90, "모델과 MLflow 이력 저장 중"
+        else:
+            return
+        if self._progress_paused or percent <= self.status.progress:
+            return
+        try:
+            self._post("running", percent, message)
+        except Conflict:
+            raise
+        except DriveError:
+            # 학습 중 일시적인 통신 실패로 계산을 버리지 않는다. 게시 전에 상태를 다시 확인한다.
+            self._progress_paused = True
+            LOG.warning("진행 상태 전송 실패 · 게시 전 다시 확인합니다.")
+
+    def _current(self):
+        req = self.active.request
+        saved, status = self.store.get(self.id, req.job_id)
+        if saved != req:
+            raise DriveError("등록한 작업 내용이 달라졌습니다.")
+        self.status = status
+
+    def _execute(self, versions):
+        from ai_backend.training import worker_model
+
+        self._save("training")
+        self._progress_paused = False
+        try:
+            worker_model.train(
+                self.active.request,
+                self.active.run_id,
+                self.drive,
+                self.models,
+                self.tracking,
+                versions,
+                self._progress,
+            )
+        except KeyboardInterrupt:
+            self._save("failed", error="실행 PC에서 학습을 중단했습니다.")
+            raise
+        except Exception as exc:
+            LOG.exception("로컬 학습 실패 · %s", self.active.run_id)
+            self._save(
+                "failed",
+                error=f"학습 실패 ({type(exc).__name__}) · 실행 PC 로그를 확인하세요.",
+            )
+        else:
+            self._save("publish")
+
+    def _process(self):
+        req = self.active.request
+        folder = self.models / self.active.run_id
+        self._current()
+        if self.status.state in TERMINAL:
+            return self._finish()
+        if self.active.phase == "claim":
+            # 응답을 받기 전에 연결이 끊겼을 때도 이 프로세스의 시작 기록인지 구분한다.
+            claim = f"학습 준비 · {self.active.run_id}"
+            if self.status.state == "queued":
+                try:
+                    self._post("running", 1, claim)
+                except Conflict:
+                    self._current()
+            if self.status.revision != 1 or self.status.message != claim:
+                return self._finish()
+            try:
+                req.training.check_submission()
+            except ValueError as exc:
+                self._save("failed", error=str(exc))
+            else:
+                try:
+                    versions = self.store.input_versions(req.training)
+                except ValueError:
+                    self._save(
+                        "failed", error="공유 학습셋 파일과 체크섬을 확인하세요."
+                    )
+                else:
+                    self._execute(versions)
+            self._current()
+        elif self.active.phase == "training":
+            # 학습기가 완성한 실행 폴더는 원자적으로 나타난다. 부분 결과로는 게시하지 않는다.
+            if folder.is_dir():
+                self._save("publish")
+            else:
+                self._save(
+                    "failed",
+                    error="학습 중 Worker가 종료되었습니다. 새 요청으로 다시 실행하세요.",
+                )
+
+        if self.status.state in TERMINAL:
+            return self._finish()
+        if self.status.state != "running":
+            raise DriveError("진행 상태가 아직 동기화되지 않았습니다.")
+        if self.active.phase == "publish":
+            from ai_backend.training import worker_model
+
+            if self.status.progress < 95:
+                self._post("running", 95, "모델과 검증 결과 게시 중")
+            try:
+                hashes = worker_model.publish(req, folder, self.drive)
+            except (ValueError, KeyError, TypeError, FileExistsError):
+                LOG.exception("게시 검증 실패 · %s", self.active.run_id)
+                self._save(
+                    "failed", error="게시 검증 실패 · 로컬 실행 기록을 확인하세요."
+                )
+            else:
+                self._save("sync", checksums=hashes)
+        if self.active.phase == "failed":
+            self._post("failed", self.status.progress, self.active.error)
+            return self._finish()
+        if self.status.progress < 99:
+            self._post("running", 99, "Drive 동기화 확인 중")
+        if not self.store.published(
+            req.training.algorithm, self.active.run_id, self.active.checksums
+        ):
+            return "sync"
+        self._post("succeeded", 100, "모델 4개와 검증 결과 게시 확인")
+        return self._finish()
+
+    def _synced(self, req: Request) -> bool:
+        source = self.drive / "jobs" / self.id / req.job_id / "request.json"
+        if source.resolve() != source:
+            raise DriveError("학습 요청 파일이 다른 경로를 가리킵니다.")
+        try:
+            raw = source.read_bytes()
+        except FileNotFoundError:
+            return False
+        if Request.read_saved(raw) != req:
+            raise DriveError("PC 동기화 폴더와 Drive API의 학습 요청이 다릅니다.")
+        return True
+
+    def _wait_for_request(self, requests: list[Request]):
+        req = requests[0]
+        now = time.time()
+        try:
+            wait = SyncWait.read_saved(self.wait_record.read_bytes())
+        except FileNotFoundError:
+            wait = None
+        if wait is None or wait.job_id != req.job_id or now < wait.started_at:
+            _write_record(self.wait_record, SyncWait(job_id=req.job_id, started_at=now))
+            LOG.info("%s · request.json 동기화 대기 시작", req.job_id)
+            return "waiting"
+        if now - wait.started_at < self.request_sync_timeout:
+            return "waiting"
+
+        # 공유 루트가 끊겼거나 PC 폴더 전체가 보이지 않으면 일괄 실패를 피한다.
+        folder = self.drive / "jobs" / self.id / req.job_id
+        if not (self.drive / "training_sets").is_dir() or not (
+            folder.is_dir() or any(self._synced(other) for other in requests[1:])
+        ):
+            LOG.warning("%s · Drive 동기화 위치 확인 필요 · 실패 처리 보류", req.job_id)
+            return "waiting"
+        # 다른 파일 확인 중 도착했으면 다음 조회에서 정상적으로 시작한다.
+        if self._synced(req):
+            return "waiting"
+        message = (
+            f"request.json 동기화 시간 초과 ({self.request_sync_timeout}초) · "
+            "실행 PC의 Drive 동기화를 확인하고 새 요청을 등록하세요."
+        )
+        try:
+            self.store.update(
+                self.id,
+                req.job_id,
+                revision=0,
+                state="failed",
+                progress=0,
+                message=message,
+            )
+        except Conflict:
+            # 취소 또는 다른 Worker의 시작 기록이 먼저 저장된 경우 덮어쓰지 않는다.
+            return "retry"
+        LOG.warning("%s · %s", req.job_id, message)
+        self.seen.add(req.job_id)
+        self.wait_record.unlink(missing_ok=True)
+        return "failed"
+
+    def poll(self):
+        """PC가 사용 중이면 대기 상태를 그대로 둔다. 한 번에 최대 한 건을 처리한다."""
+        self.store.check_job_access()
+        requests = []
+        if not self.receipt.exists():
+            requests = self.queued()
+            if not requests:
+                return "idle"
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(local_job())
+            except FileExistsError:
+                return "busy"
+            if self.receipt.exists():
+                self.active = Active.read_saved(self.receipt.read_bytes())
+                if (
+                    self.active.request.worker_id != self.id
+                    or not self.active.request.training
+                ):
+                    raise DriveError("로컬 Worker 처리 기록을 확인하세요.")
+            elif requests:
+                req = requests[0]
+                if not self._synced(req):
+                    return self._wait_for_request(requests)
+                self.wait_record.unlink(missing_ok=True)
+                now = datetime.now(timezone(timedelta(hours=9)))
+                self.active = Active(
+                    request=req, run_id=f"run-{now:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+                )
+                self._save("claim")
+            else:
+                return "idle"
+            return self._process()
+
+
+def run(worker, args):
+    if args.check:
+        worker.store.check_job_access()
+        waiting = worker.queued()
+        print(
+            f"{worker.id} · 대기 중인 학습 요청 {len(waiting)}건 · 로컬 처리 기록 {'있음' if worker.receipt.exists() else '없음'}"
+        )
+        return 0
+    sync_started = None
+    while True:
+        try:
+            result = worker.poll()
+        except (DriveError, OSError, ValidationError) as exc:
+            if args.once:
+                raise
+            LOG.warning(
+                "Drive 처리 보류 · %s",
+                str(exc) if isinstance(exc, DriveError) else type(exc).__name__,
+            )
+            result = "retry"
+        if result == "sync":
+            sync_started = sync_started or time.monotonic()
+            if args.once and time.monotonic() - sync_started >= args.sync_timeout:
+                LOG.warning(
+                    "Drive 동기화 대기 중 · 같은 설정으로 재실행하면 결과 확인을 이어갑니다."
+                )
+                return 2
+        else:
+            sync_started = None
+            if args.once:
+                print(f"{worker.id} · {result}")
+                return 0 if result in ("idle", "succeeded") else 1
+        if result not in ("succeeded", "failed"):
+            if result in ("waiting", "busy"):
+                LOG.info("실행 PC 또는 Drive 동기화 대기 · %s", result)
+            time.sleep(args.poll_seconds)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--worker", default=os.getenv("MODUTA_WORKER_ID"), help="이 PC에 할당한 고유 ID"
+    )
+    parser.add_argument(
+        "--drive-root", type=Path, default=os.getenv("MODUTA_DRIVE_ROOT") or None
+    )
+    parser.add_argument("--models-dir", type=Path, default=Path("data/models/model_c"))
+    parser.add_argument(
+        "--tracking-dir",
+        type=Path,
+        default=os.getenv("MODUTA_MLFLOW_DIR") or "data/mlflow",
+    )
+    parser.add_argument("--poll-seconds", type=int, default=30)
+    parser.add_argument(
+        "--request-sync-timeout",
+        type=int,
+        default=DEFAULT_REQUEST_SYNC_TIMEOUT,
+        help="대기열 첫 요청의 request.json 동기화 제한 시간(초, 기본 %(default)s)",
+    )
+    parser.add_argument(
+        "--sync-timeout",
+        type=int,
+        default=180,
+        help="--once에서 결과 동기화를 기다릴 초",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--check", action="store_true", help="쓰기나 학습 없이 대기열만 확인"
+    )
+    mode.add_argument("--once", action="store_true", help="최대 한 건 처리 후 종료")
+    args = parser.parse_args()
+    if not args.worker or args.drive_root is None:
+        parser.error(
+            "--worker와 --drive-root 또는 MODUTA_WORKER_ID와 MODUTA_DRIVE_ROOT를 설정하세요."
+        )
+    if args.request_sync_timeout < 1:
+        parser.error("요청 동기화 제한 시간은 1초 이상이어야 합니다.")
+    if args.poll_seconds < 1 or args.sync_timeout < 0:
+        parser.error("조회 간격은 1초 이상, 동기화 제한 시간은 0초 이상이어야 합니다.")
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+    )
+    try:
+        with Client.load(jobs=True).session() as session:
+            worker = Worker(
+                TrainingStore(session),
+                args.worker,
+                args.drive_root,
+                args.models_dir,
+                args.tracking_dir,
+                request_sync_timeout=args.request_sync_timeout,
+            )
+            LOG.info("학습 Worker · %s", worker.id)
+            return run(worker, args)
+    except KeyboardInterrupt:
+        LOG.info("Worker 종료 · 진행하던 요청은 다음 실행에서 상태를 정리합니다.")
+        return 130
+    except ValidationError:
+        parser.exit(1, "Worker ID 또는 처리 기록의 형식을 확인하세요.\n")
+    except (DriveError, OSError, ValueError) as exc:
+        parser.exit(1, f"Worker 오류 · {exc}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

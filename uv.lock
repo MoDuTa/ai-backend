@@ -18,13 +18,16 @@ name = "ai-backend"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cachetools" },
     { name = "catboost" },
     { name = "duckdb" },
     { name = "fastapi" },
+    { name = "google-auth" },
     { name = "lightgbm" },
     { name = "mlflow" },
     { name = "nicegui" },
     { name = "numpy" },
+    { name = "oauthlib" },
     { name = "openpyxl" },
     { name = "optuna" },
     { name = "pandas" },
@@ -33,6 +36,7 @@ dependencies = [
     { name = "pyarrow" },
     { name = "pydantic" },
     { name = "requests" },
+    { name = "requests-oauthlib" },
     { name = "scikit-learn" },
     { name = "skops" },
     { name = "uvicorn" },
@@ -45,16 +49,28 @@ dev = [
     { name = "pytest" },
     { name = "ruff" },
 ]
+web = [
+    { name = "cachetools" },
+    { name = "google-auth" },
+    { name = "nicegui" },
+    { name = "oauthlib" },
+    { name = "pydantic" },
+    { name = "requests" },
+    { name = "requests-oauthlib" },
+]
 
 [package.metadata]
 requires-dist = [
+    { name = "cachetools", specifier = ">=7.3.4" },
     { name = "catboost", specifier = ">=1.2.10" },
     { name = "duckdb", specifier = ">=2.0.1" },
     { name = "fastapi", specifier = "==0.150.0" },
+    { name = "google-auth", specifier = ">=2.63.1" },
     { name = "lightgbm", specifier = ">=4.7.0" },
     { name = "mlflow", specifier = ">=3.18.0" },
     { name = "nicegui", specifier = ">=4.1.0" },
     { name = "numpy", specifier = ">=2.5.5" },
+    { name = "oauthlib", specifier = ">=4.0.1" },
     { name = "openpyxl", specifier = ">=3.1.5" },
     { name = "optuna", specifier = ">=5.1.0" },
     { name = "pandas", specifier = ">=3.1.1" },
@@ -63,6 +79,7 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=26.0.1" },
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "requests", specifier = ">=2.34.2" },
+    { name = "requests-oauthlib", specifier = ">=2.0.0" },
     { name = "scikit-learn", specifier = ">=1.9.1" },
     { name = "skops", specifier = ">=0.16.0" },
     { name = "uvicorn", specifier = ">=0.54.0" },
@@ -74,6 +91,15 @@ dev = [
     { name = "jupyterlab", specifier = ">=4.6.6" },
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.6" },
+]
+web = [
+    { name = "cachetools", specifier = ">=7.3.4" },
+    { name = "google-auth", specifier = ">=2.63.1" },
+    { name = "nicegui", specifier = ">=4.1.0" },
+    { name = "oauthlib", specifier = ">=4.0.1" },
+    { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "requests", specifier = ">=2.34.2" },
+    { name = "requests-oauthlib", specifier = ">=2.0.0" },
 ]
 
 [[package]]
