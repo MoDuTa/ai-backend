@@ -8,6 +8,7 @@ import re
 import shutil
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -78,8 +79,14 @@ def _validate_file(root: Path, key: Path) -> bool:
     return True
 
 
-def _restore(folder: Path, pending: Path, keys: set[Path] | None) -> None:
-    """전체 기록을 검사한 뒤 되돌린다. 중간에 다시 멈춰도 남은 백업부터 이어간다."""
+@dataclass(frozen=True)
+class RecoveryPlan:
+    token: str
+    changes: dict[Path, str | bool]
+
+
+def _read_plan(pending: Path) -> RecoveryPlan:
+    """게시 잠금 안에서 읽은 한 판본으로 대상 목록과 확인값을 함께 만든다."""
     if pending.is_symlink() or pending.is_junction() or not pending.is_dir():
         raise ValueError(f"게시 임시 폴더를 확인하세요: {pending}")
     for entry in pending.iterdir():
@@ -99,17 +106,40 @@ def _restore(folder: Path, pending: Path, keys: set[Path] | None) -> None:
             for p in (pending / "old").rglob("*")
         ):
             raise ValueError(f"백업의 복구 기록이 없습니다: {journal}")
+        raw = b""
+        changes = {}
+    else:
+        raw = journal.read_bytes()
+        changes = json.loads(raw, object_pairs_hook=_journal_entries)
+        if not isinstance(changes, dict) or not changes:
+            raise ValueError(f"잘못된 복구 기록: {journal}")
+
+    # 같은 월과 원본으로 다른 게시를 시작하면 저널 내용까지 같을 수 있다.
+    # 출력 위치, 임시 폴더와 저널의 파일 식별 정보도 묶어 이전 명령의 재사용을 막는다.
+    paths = (pending, journal) if raw else (pending,)
+    identity = [
+        (stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns)
+        for stat in (path.stat() for path in paths)
+    ]
+    digest = hashlib.sha256(json.dumps([str(pending.resolve()), identity]).encode())
+    digest.update(raw)
+    return RecoveryPlan(digest.hexdigest(), changes)
+
+
+def _restore(folder: Path, pending: Path, keys: set[Path]) -> None:
+    plan = _read_plan(pending)
+    if plan.changes and plan.changes.keys() != keys:
+        raise ValueError("중단된 이전 게시와 같은 파일 목록으로 재시도하세요.")
+    _apply_plan(folder, pending, plan)
+
+
+def _apply_plan(folder: Path, pending: Path, plan: RecoveryPlan) -> None:
+    """확인한 저널을 다시 읽지 않고 모든 백업을 검증한 다음 복원한다."""
+    changes = plan.changes
+    if not changes:
         shutil.rmtree(pending)
         return
-
-    changes = json.loads(
-        journal.read_text(encoding="utf8"), object_pairs_hook=_journal_entries
-    )
-    if not isinstance(changes, dict) or not changes:
-        raise ValueError(f"잘못된 복구 기록: {journal}")
-    if keys is not None and changes.keys() != keys:
-        raise ValueError("중단된 이전 게시와 같은 파일 목록으로 재시도하세요.")
-
+    journal = pending / "changes.json"
     old = pending / "old"
     for path in old.rglob("*"):
         if (
@@ -158,16 +188,36 @@ def _restore(folder: Path, pending: Path, keys: set[Path] | None) -> None:
     shutil.rmtree(pending)
 
 
-def recover_publication(folder: Path) -> bool:
-    """원본 정제 없이 해당 출력 폴더의 미완료 게시만 취소한다."""
-    folder = folder.absolute()
+@contextmanager
+def _locked_plan(folder: Path):
+    """확인값을 대조한 뒤 복구가 끝날 때까지 게시와 같은 잠금을 유지한다."""
     if not folder.is_dir():
         raise ValueError(f"기존 출력 폴더를 지정하세요: {folder}")
     with output_lock(folder / PUBLISH_LOCK):
         pending = folder / PENDING
         if not pending.exists() and not pending.is_symlink():
+            yield None
+        else:
+            yield _read_plan(pending)
+
+
+def inspect_publication(folder: Path) -> RecoveryPlan | None:
+    """출력과 백업을 변경하지 않고 현재 복구 대상을 조회한다."""
+    with _locked_plan(folder.absolute()) as plan:
+        return plan
+
+
+def recover_publication(folder: Path, *, expected: str) -> bool:
+    """운영자가 확인한 미완료 게시만 취소한다."""
+    folder = folder.absolute()
+    with _locked_plan(folder) as plan:
+        if plan is None:
             return False
-        _restore(folder, pending, None)
+        if plan.token != expected:
+            raise ValueError(
+                "복구 대상이 일치하지 않습니다. --inspect로 다시 확인하세요."
+            )
+        _apply_plan(folder, folder / PENDING, plan)
         return True
 
 
@@ -295,16 +345,38 @@ def _stage(files: dict[Path, Path], ready: Path) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="중단된 정제 결과 게시를 되돌립니다.")
-    parser.add_argument(
-        "--recover",
-        type=Path,
-        required=True,
-        metavar="OUTPUT_DIR",
-        help=".publication-pending이 있는 기존 출력 폴더",
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument(
+        "--inspect", type=Path, metavar="OUTPUT_DIR", help="복구 대상과 확인값 조회"
     )
+    action.add_argument(
+        "--recover", type=Path, metavar="OUTPUT_DIR", help="확인한 미완료 게시 복구"
+    )
+    parser.add_argument("--expect", metavar="SHA256", help="--inspect에서 확인한 값")
     args = parser.parse_args()
+    if args.inspect and args.expect is not None:
+        parser.error("--expect는 --recover와 함께 사용하세요.")
+    if args.recover and not args.expect:
+        parser.error(
+            "--inspect로 대상을 확인한 뒤 --recover에 --expect 값을 지정하세요."
+        )
     try:
-        recovered = recover_publication(args.recover)
+        if args.inspect:
+            plan = inspect_publication(args.inspect)
+            if plan is None:
+                print("복구할 게시 기록이 없습니다.")
+                return
+            print(f"출력 폴더 · {args.inspect.resolve()}")
+            if not plan.changes:
+                print("게시 기록 없음 · 남은 임시 폴더만 정리합니다.")
+            for key, previous in plan.changes.items():
+                action_name = (
+                    "신규 파일 제거" if previous is False else "이전 판본 복원"
+                )
+                print(f"{action_name} · {key.as_posix()}")
+            print(f"--expect {plan.token}")
+            return
+        recovered = recover_publication(args.recover, expected=args.expect)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     print("이전 결과 복구 완료" if recovered else "복구할 게시 기록이 없습니다.")

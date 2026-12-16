@@ -10,6 +10,19 @@ from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.preprocessing.rental_10min import publish
 
 
+def recovery_token(folder):
+    plan = publication.inspect_publication(folder)
+    return plan.token if plan else "0" * 64
+
+
+def recover_current(folder):
+    return publication.recover_publication(folder, expected=recovery_token(folder))
+
+
+def recover_args(folder):
+    return ["publication", "--recover", str(folder), "--expect", recovery_token(folder)]
+
+
 @pytest.fixture
 def inputs(tmp_path):
     files = [
@@ -353,7 +366,7 @@ def test_damaged_backup_blocks_entire_recovery(tmp_path, monkeypatch, capsys, da
     with pytest.raises(ValueError, match=jan):
         publish(files, folder, True)
     check_preserved()
-    monkeypatch.setattr("sys.argv", ["publication", "--recover", str(folder)])
+    monkeypatch.setattr("sys.argv", recover_args(folder))
     with pytest.raises(SystemExit) as error:
         publication.main()
     assert error.value.code == 2
@@ -363,7 +376,7 @@ def test_damaged_backup_blocks_entire_recovery(tmp_path, monkeypatch, capsys, da
 
     # 올바른 백업을 되찾으면 같은 기록으로 전체를 복구할 수 있다.
     (pending / "old" / jan).write_bytes(b"old-" + jan.encode())
-    assert publication.recover_publication(folder)
+    assert recover_current(folder)
     assert not pending.exists()
     for name in (jan, feb):
         assert (folder / name).read_bytes() == b"old-" + name.encode()
@@ -396,7 +409,7 @@ def test_legacy_recovery_between_months(legacy_between_months, monkeypatch, retr
         for source in sources:
             assert (folder / source.name).read_bytes() == source.read_bytes()
     else:
-        monkeypatch.setattr("sys.argv", ["publication", "--recover", str(folder)])
+        monkeypatch.setattr("sys.argv", recover_args(folder))
         publication.main()
         assert (folder / jan).read_bytes() == b"old-jan"
         assert (folder / feb).read_bytes() == b"old-feb"
@@ -414,7 +427,7 @@ def test_staged_file_alone_cannot_prove_original(legacy_between_months, damage):
         journal.write_text(json.dumps({jan: True, feb: digest}))
     before = journal.read_bytes()
     with pytest.raises(ValueError, match=feb):
-        publication.recover_publication(folder)
+        recover_current(folder)
     assert journal.read_bytes() == before
     assert (folder / jan).read_bytes() == b"new-jan"
     assert (pending / "old" / jan).read_bytes() == b"old-jan"
@@ -431,7 +444,7 @@ def test_legacy_journal_requires_backup_for_existing_file(tmp_path):
     (folder / "jan").write_bytes(b"new-jan")
     (folder / "feb").write_bytes(b"new-feb")
     with pytest.raises(ValueError, match="jan"):
-        publication.recover_publication(folder)
+        recover_current(folder)
     assert journal.is_file()
     assert (pending / "old" / "feb").read_bytes() == b"old-feb"
     assert (folder / "feb").read_bytes() == b"new-feb"
@@ -459,13 +472,76 @@ def test_interrupted_legacy_recovery_can_resume(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(Path, "replace", interrupt_second_month)
         with pytest.raises(PermissionError, match="locked"):
-            publication.recover_publication(folder)
+            recover_current(folder)
 
     assert not (old / "jan").exists()
     assert (folder / "jan").read_bytes() == b"old"
-    assert publication.recover_publication(folder)
+    assert recover_current(folder)
     assert (folder / "feb").read_bytes() == b"old"
     assert not pending.exists()
+
+
+@pytest.mark.parametrize(
+    "replacement", ["different_month", "identical_journal", "edited"]
+)
+def test_delayed_recovery_preserves_new_publication(
+    tmp_path, monkeypatch, capsys, replacement
+):
+    folder = tmp_path / "out"
+    pending = folder / publication.PENDING
+    first = "2024-01.parquet"
+    (pending / "old").mkdir(parents=True)
+    (folder / first).write_bytes(b"new")
+    (pending / "old" / first).write_bytes(b"old")
+    journal = pending / "changes.json"
+    journal.write_text(json.dumps({first: True, "added": False}))
+    monkeypatch.setattr("sys.argv", ["publication", "--inspect", str(folder)])
+    publication.main()
+    output = capsys.readouterr().out
+    assert f"이전 판본 복원 · {first}" in output and "신규 파일 제거 · added" in output
+    token = output.split("--expect ")[1].strip()
+    assert (folder / first).read_bytes() == b"new"
+    assert (pending / "old" / first).read_bytes() == b"old"
+
+    # 같은 폴더에서 확인한 게시가 정리되고 다른 게시가 중단됐다.
+    if replacement != "edited":
+        pending.rename(tmp_path / "previous")
+        (pending / "old").mkdir(parents=True)
+    name = first if replacement == "identical_journal" else "2024-03.parquet"
+    journal.write_text(json.dumps({name: True, "added": False}))
+    (pending / "old" / name).write_bytes(b"original")
+    (folder / name).write_bytes(b"replacement")
+    (folder / "added").write_bytes(b"created")
+    before = journal.read_bytes()
+    monkeypatch.setattr(
+        "sys.argv", ["publication", "--recover", str(folder), "--expect", token]
+    )
+    with pytest.raises(SystemExit) as exc:
+        publication.main()
+    assert exc.value.code == 2 and "복구 대상이 일치하지" in capsys.readouterr().err
+    assert journal.read_bytes() == before
+    assert (pending / "old" / name).read_bytes() == b"original"
+    assert (folder / name).read_bytes() == b"replacement"
+    assert (folder / "added").read_bytes() == b"created"
+
+
+def test_recover_requires_confirmation_even_before_journal(
+    tmp_path, monkeypatch, capsys
+):
+    folder = tmp_path / "out"
+    pending = folder / publication.PENDING
+    (pending / "ready").mkdir(parents=True)
+    staged = pending / "ready" / "month"
+    staged.write_bytes(b"new")
+    monkeypatch.setattr("sys.argv", ["publication", "--recover", str(folder)])
+    with pytest.raises(SystemExit):
+        publication.main()
+    assert "--expect" in capsys.readouterr().err and staged.is_file()
+    expected = recovery_token(folder)
+    assert publication.recover_publication(folder, expected=expected)
+    assert not pending.exists()
+    assert publication.inspect_publication(folder) is None
+    assert not publication.recover_publication(folder, expected=expected)
 
 
 def test_recover_without_sources_then_publish_one_month(tmp_path, monkeypatch, capsys):
@@ -477,15 +553,20 @@ def test_recover_without_sources_then_publish_one_month(tmp_path, monkeypatch, c
     (pending / "old" / first).write_bytes(b"original")
     (folder / first).write_bytes(b"partial")
     (folder / second).write_bytes(b"partial")
-    monkeypatch.setattr("sys.argv", ["publication", "--recover", str(folder)])
+    monkeypatch.setattr("sys.argv", ["publication", "--inspect", str(folder)])
+    publication.main()
+    token = capsys.readouterr().out.split("--expect ")[1].strip()
     with output_lock(folder / publication.PUBLISH_LOCK), pytest.raises(FileExistsError):
-        publication.recover_publication(folder)
+        publication.recover_publication(folder, expected=token)
+    monkeypatch.setattr(
+        "sys.argv", ["publication", "--recover", str(folder), "--expect", token]
+    )
     publication.main()
     assert "복구 완료" in capsys.readouterr().out
     assert not pending.exists()
     assert (folder / first).read_bytes() == b"original"
     assert not (folder / second).exists()
-    assert not publication.recover_publication(folder)
+    assert not recover_current(folder)
     source = tmp_path / second
     source.write_bytes(b"second")
     publish([source], folder, False)
@@ -518,7 +599,7 @@ def test_recovery_validates_all_paths_before_changing_anything(tmp_path, bad):
     journal = pending / "changes.json"
     journal.write_text(json.dumps({"first": True, bad: True}))
     with pytest.raises(ValueError):
-        publication.recover_publication(folder)
+        recover_current(folder)
     assert journal.exists() and backup.read_bytes() == b"original"
     assert target.read_bytes() == b"partial"
     assert (tmp_path / "outside").read_bytes() == b"outside"
@@ -543,7 +624,7 @@ def test_invalid_journal_preserves_backup(tmp_path, journal):
     if journal is not None:
         (pending / "changes.json").write_text(journal)
     with pytest.raises(ValueError):
-        publication.recover_publication(folder)
+        recover_current(folder)
     assert backup.read_bytes() == b"original"
 
 
