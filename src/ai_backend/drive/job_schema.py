@@ -184,8 +184,28 @@ class Tune(Record):
         return self
 
 
-Operation = Annotated[Preview | Build | Register | Tune, Field(discriminator="action")]
+MODEL_PATTERN = r"run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}"
+
+
+class Evaluate(Record):
+    action: Literal["evaluate"] = "evaluate"
+    algorithm: str
+    run_id: str = Field(pattern=f"^{MODEL_PATTERN}$")
+    months: tuple[Month, ...] = Field(min_length=1, max_length=120)
+    kind: Literal["independent_test", "revalidation"]
+
+    @model_validator(mode="after")
+    def selection(self):
+        if self.algorithm not in MODEL_ALGORITHMS or not consecutive(self.months):
+            raise ValueError("알고리즘과 연속된 평가 월을 확인하세요.")
+        return self
+
+
+Operation = Annotated[
+    Preview | Build | Register | Tune | Evaluate, Field(discriminator="action")
+]
 TASK_LABELS = {
+    "evaluate": "저장 모델 평가",
     "tune": "Optuna 자동 튜닝",
     "build": "월별 학습셋 생성",
     "register": "사용자 피처 등록",

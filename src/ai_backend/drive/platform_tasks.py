@@ -112,11 +112,59 @@ def tune(worker, task, notify):
     }
 
 
+def evaluate(worker, task, notify):
+    from ai_backend.features.dataset_catalog import shared_training_dir
+    from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
+    from ai_backend.features.sharing_policy import run_local_only
+    from ai_backend.training.evaluate_model_c import evaluate_saved_model
+    from ai_backend.training.model_catalog import read_model_run
+    from ai_backend.training.run_history import Operator
+
+    notify(10, "공유 모델과 대상 기간 확인")
+    drive = worker.drive
+    folder = inside(drive, drive / "models" / task.algorithm / task.run_id)
+    run = read_model_run(folder, "Drive")
+    if (
+        run.algorithm != task.algorithm
+        or run.version != task.run_id
+        or run_local_only(run.manifest)
+    ):
+        raise ValueError("공유 가능한 모델 버전을 선택하세요.")
+    notify(25, "저장된 모델 4개 평가")
+    scores = evaluate_saved_model(
+        run,
+        inside(drive, shared_training_dir(drive)),
+        task.months[0],
+        task.months[-1],
+        evaluation_kind=task.kind,
+        inventory_dir=inside(drive, drive / INVENTORY_COUNTS),
+        rental_dir=inside(drive, drive / RENTAL_COUNTS),
+        tracking_dir=worker.tracking,
+        record_to=worker.models,
+        operator=Operator(worker.active.request.operator_id),
+        share_drive=drive,
+    )
+    if scores.get("record_warning") or not scores.get("evaluation_id"):
+        raise ValueError("평가 결과가 공유되지 않았습니다.")
+    return {
+        key: scores[key]
+        for key in (
+            "evaluation_id",
+            "run_id",
+            "evaluation_kind",
+            "overall",
+            "selection_score",
+        )
+    }
+
+
 def execute(worker, notify):
-    from .job_schema import Tune
+    from .job_schema import Evaluate, Tune
 
     request = worker.active.request
     task = request.operation
+    if isinstance(task, Evaluate):
+        return evaluate(worker, task, notify)
     if isinstance(task, Tune):
         return tune(worker, task, notify)
     if isinstance(task, Build):

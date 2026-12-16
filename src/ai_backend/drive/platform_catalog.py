@@ -120,3 +120,58 @@ def files(region, source):
                                 "조회 결과가 5,000개를 초과했습니다. 기간별로 분리해 주세요."
                             )
     return sorted(result)
+
+
+def model_list():
+    from ai_backend.training.training_settings import ALGORITHM_LABELS
+
+    from .job_schema import MODEL_PATTERN
+
+    items = {}
+    with open_store() as store:
+        folder = lookup(store, ("models",))
+        if not folder:
+            return {}
+        for algorithm, group in entries(store, folder).items():
+            if algorithm not in ALGORITHM_LABELS or group["mimeType"] != FOLDER:
+                continue
+            for name, item in entries(store, group["id"], MODEL_PATTERN).items():
+                if item["mimeType"] == FOLDER:
+                    items[algorithm + "/" + name] = (
+                        f"{ALGORITHM_LABELS[algorithm]} · {name}"
+                    )
+    return dict(sorted(items.items(), key=lambda x: x[0].split("/")[1], reverse=True))
+
+
+def model_report(keys):
+    from ai_backend.features.sharing_policy import run_local_only
+    from ai_backend.training.training_settings import MODEL_ALGORITHMS
+
+    from .job_schema import MODEL_PATTERN
+
+    if not 1 <= len(keys) <= 5:
+        raise ValueError("조회 범위를 확인하세요.")
+    results = []
+    with open_store() as store:
+        for key in keys:
+            algorithm, run_id = key.split("/")
+            if algorithm not in MODEL_ALGORITHMS or not re.fullmatch(
+                MODEL_PATTERN, run_id
+            ):
+                raise ValueError("잘못된 모델 선택")
+            parent = lookup(store, ("models", algorithm, run_id, "artifacts"))
+            if not parent:
+                raise DriveError("모델 동기화가 완료되지 않았습니다.")
+            files = entries(store, parent)
+            info = document(store, files.get("manifest.json", {}).get("id"))
+            scores = document(store, files.get("metrics.json", {}).get("id"))
+            if (
+                info.get("algorithm") != algorithm
+                or info.get("run_id") != run_id
+                or scores.get("run_id") != run_id
+                or scores.get("profile") != info.get("profile")
+                or run_local_only(info)
+            ):
+                raise DriveError("모델과 평가 기록의 버전 또는 공유 범위를 확인하세요.")
+            results.append((info, scores))
+    return results

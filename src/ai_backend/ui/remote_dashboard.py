@@ -404,6 +404,10 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             if not service.workers:
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")
     actions = Actions(service, authorized_io, worker, email, refresh_jobs)
+    from .remote_validation import validation_panel
+
+    with panels["validation"]:
+        validation_panel(actions)
     with panels["catalog"]:
         region, _labels, files, file_actions, _build_actions = data_panel(authorized_io)
         with file_actions:
