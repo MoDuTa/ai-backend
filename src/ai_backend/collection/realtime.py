@@ -9,6 +9,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -46,6 +47,12 @@ def expired_observation(key, now):
     _, _, day, hour, _ = key.split("/")
     base = datetime.strptime(f"{day}/{hour}", "%Y-%m-%d/%H%M").replace(tzinfo=KST)
     return now - base >= timedelta(hours=24)
+
+
+def grid_fingerprint(keys):
+    """계획된 파일명에서 격자만 추려 발표 시각·상품·행 순서와 무관하게 비교한다."""
+    cells = {key.rsplit("/", 1)[-1].removesuffix(".json.gz") for key in keys}
+    return sha256("\n".join(sorted(cells)).encode("ascii")).hexdigest()
 
 
 def tasks(kind, now, grid_file):
@@ -230,6 +237,9 @@ def collect_plan(
         "failed": failed,
         "retries": retries,
     }
+    if kind in ("weather", "forecast"):
+        # --grids를 다시 읽지 않고 기존 파일로 건너뛴 대상까지 최초 계획에 포함한다.
+        summary["grid_sha256"] = grid_fingerprint(key for key, _ in planned)
     if summary_path is not None:
         summary_path.write_text(
             json.dumps(summary, ensure_ascii=False), encoding="utf-8"

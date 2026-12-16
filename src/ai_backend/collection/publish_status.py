@@ -11,7 +11,12 @@ from tempfile import TemporaryDirectory
 
 from ai_backend.collection.audit import due_inventory_times, inventory_slots, timestamp
 from ai_backend.collection.public_status import RUN_ID, decode_day, public_run
-from ai_backend.collection.realtime import KINDS, expired_observation, tasks
+from ai_backend.collection.realtime import (
+    KINDS,
+    expired_observation,
+    grid_fingerprint,
+    tasks,
+)
 from ai_backend.collection.sources import KST
 from ai_backend.collection.time_limit import remaining_seconds
 
@@ -114,7 +119,11 @@ def check_weather(drive, record, now):
         return
     started = timestamp(summary["started_at"])
     keys = [key for key, _ in tasks(record["kind"], started, GRIDS)]
-    if len(keys) != summary.get("planned") or started > now:
+    if (
+        started > now
+        or len(keys) != summary.get("planned")
+        or grid_fingerprint(keys) != summary.get("grid_sha256")
+    ):
         return  # 다른 격자 구성이나 불완전한 보고서로 완료를 추정하지 않는다.
     present = unavailable = 0
     for key in keys:

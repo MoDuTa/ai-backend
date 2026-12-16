@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sys
 from datetime import datetime, timedelta
 from unittest.mock import Mock
 
@@ -9,7 +10,7 @@ import pytest
 from nicegui import ui
 from nicegui.testing import user_simulation
 
-from ai_backend.collection import public_status, publish_status, recovery
+from ai_backend.collection import public_status, publish_status, realtime, recovery
 from ai_backend.collection.sources import KST, SourceError
 from ai_backend.ui import collection_workspace as workspace
 
@@ -27,6 +28,9 @@ def report(kind="weather"):
         "collection_summary": {
             "started_at": START.isoformat(),
             "planned": 4 if kind == "weather" else 2,
+            "grid_sha256": realtime.grid_fingerprint(
+                ["60_127.json.gz", "61_127.json.gz"]
+            ),
             "written": 1 if kind == "weather" else 0,
             "skipped": 1,
             "failed": [{"key": "private", "error": "private"}]
@@ -40,6 +44,74 @@ def grids(tmp_path, monkeypatch):
     path = tmp_path / "grids.csv"
     path.write_text("nx,ny\n60,127\n61,127\n", encoding="utf-8")
     monkeypatch.setattr(publish_status, "GRIDS", path)
+    return path
+
+
+@pytest.mark.parametrize("kind", ["weather", "forecast"])
+def test_custom_grid_plan_must_match_before_checking_drive(
+    kind, grids, tmp_path, monkeypatch
+):
+    summary = tmp_path / "summary.json"
+    existing = tmp_path / "existing.txt"
+    keys = [key for key, _ in realtime.tasks(kind, START, grids)]
+    existing.write_text("\n".join(keys), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "realtime",
+            kind,
+            "--started-at",
+            START.isoformat(),
+            "--grids",
+            str(grids),
+            "--output",
+            str(tmp_path),
+            "--existing",
+            str(existing),
+            "--summary",
+            str(summary),
+        ],
+    )
+    realtime.main()
+    counts = json.loads(summary.read_bytes())
+    assert counts["skipped"] == len(keys)
+    record = report(kind)
+    record["collection_summary"]["grid_sha256"] = counts["grid_sha256"]
+    run = public_status.public_run(record, kind, DAY)
+    drive = Mock()
+    drive.weather_files.return_value = {
+        "60_127.json.gz",
+        "61_127.json.gz",
+        "62_127.json.gz",
+    }
+    grids.write_text("nx,ny\n61,127\n60,127\n61,127\n", encoding="utf-8")
+    publish_status.check_weather(drive, run, START)
+    assert workspace._row(run)["current"] == "복구 완료"
+
+    drive.weather_files.reset_mock()
+    grids.write_text("nx,ny\n60,127\n62,127\n", encoding="utf-8")
+    publish_status.check_weather(drive, run, START)
+    drive.weather_files.assert_not_called()
+    assert "weather_check" not in run
+    assert workspace._row(run)["current"] == "미확인"
+
+
+@pytest.mark.parametrize("digest", [None, "invalid", "a" * 63, 123])
+def test_unverified_grid_cannot_reuse_cached_completion(grids, digest):
+    record = report()
+    summary = record["collection_summary"]
+    summary.pop("grid_sha256")
+    if digest is not None:
+        summary["grid_sha256"] = digest
+    record["weather_check"] = {"present": 4, "expected": 4, "unavailable": 0}
+    run = public_status.public_run(record, "weather", DAY, published=True)
+    assert "grid_sha256" not in run["collection_summary"]
+    assert "weather_check" not in run
+    drive = Mock()
+    publish_status.check_weather(drive, run, START)
+    drive.weather_files.assert_not_called()
+    assert workspace._row(run)["current"] == "미확인"
 
 
 def test_republish_tracks_actual_base_and_preserves_original_failure(tmp_path, grids):

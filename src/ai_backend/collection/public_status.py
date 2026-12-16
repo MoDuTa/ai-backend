@@ -51,8 +51,11 @@ def public_run(record, kind, day, *, published=False):
             summary["started_at"] = timestamp(counts["started_at"]).isoformat()
             if type(counts.get("planned")) is int and counts["planned"] > 0:
                 summary["planned"] = counts["planned"]
+            digest = counts.get("grid_sha256")
+            if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
+                summary["grid_sha256"] = digest
             check = record.get("weather_check")
-            if published and isinstance(check, dict):
+            if published and "grid_sha256" in summary and isinstance(check, dict):
                 keys = ("expected", "present", "unavailable")
                 if (
                     all(type(check.get(k)) is int and check[k] >= 0 for k in keys)
