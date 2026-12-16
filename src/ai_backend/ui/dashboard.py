@@ -37,6 +37,7 @@ from ai_backend.ui.collection_workspace import collection_workspace
 from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
+from ai_backend.ui.platform_tabs import platform_tabs
 from ai_backend.ui.simulation_workspace import simulation_workspace
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob, TrainingStatus
 from ai_backend.ui.training_months import (
@@ -254,12 +255,14 @@ def dashboard(
         .props("align=left no-caps")
         .classes("w-full dashboard-tabs px-4") as tabs
     ):
-        catalog_tab = ui.tab("catalog", label="데이터 목록·생성", icon="folder_open")
-        training_tab = ui.tab("training", label="학습", icon="model_training")
-        validation_tab = ui.tab("validation", label="성능 검증", icon="analytics")
-        workflow_tab = ui.tab("workflow", label="워크플로우", icon="account_tree")
-        collection_tab = ui.tab("collection", label="자동 수집 현황", icon="sensors")
-        simulation_tab = ui.tab("simulation", label="시뮬레이션", icon="map")
+        (
+            catalog_tab,
+            training_tab,
+            validation_tab,
+            workflow_tab,
+            collection_tab,
+            simulation_tab,
+        ) = platform_tabs()
 
     @ui.refreshable
     def training_datasets(

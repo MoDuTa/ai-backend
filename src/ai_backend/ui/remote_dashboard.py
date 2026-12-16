@@ -14,6 +14,7 @@ from ai_backend.drive.job_schema import Training, consecutive
 from ai_backend.drive.training_requests import TrainingService, worker_ids
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
+from ai_backend.ui.platform_tabs import platform_tabs
 from ai_backend.ui.remote_auth import RemoteAuth
 
 KST = timezone(timedelta(hours=9))
@@ -29,8 +30,8 @@ STYLE = """
 body {background:#eff4f5;color:#142837;font-family:'Malgun Gothic',sans-serif}
 .nicegui-content {padding:0;gap:0}
 .remote-bar {width:100%;background:white;border-bottom:1px solid #dfe8eb}
-.remote-width {width:min(1120px,100%);margin:auto;padding:18px clamp(16px,3vw,32px)}
-.remote-grid {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);align-items:start;gap:22px}
+.remote-width {width:min(1360px,100%);margin:auto;padding:18px clamp(16px,3vw,32px)}
+.remote-grid {width:100%;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);align-items:start;gap:22px}
 .remote-card {background:white;border:1px solid #dfe8eb;border-radius:16px;padding:22px;min-width:0;
               display:flex;flex-direction:column;gap:16px;overflow-wrap:anywhere}
 .remote-card .q-field {width:100%;min-width:0}
@@ -243,7 +244,24 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 'style="cursor:pointer;color:#087765;font-weight:600">로그아웃</button></form>',
                 sanitize=False,
             )
-    with ui.element("main").classes("remote-width remote-grid"):
+    with ui.element("nav").classes("remote-width flex items-center gap-3"):
+        worker = ui.select(
+            list(service.workers),
+            value=next(iter(service.workers), None),
+            label="실행 PC",
+        ).props("outlined dense")
+        with ui.tabs().props("align=left no-caps").classes("flex-1 min-w-0") as tabs:
+            menu = platform_tabs()
+    panels = {}
+    with (
+        ui.tab_panels(tabs, value=menu[1])
+        .classes("w-full bg-transparent")
+        .props("keep-alive")
+    ):
+        for item in menu:
+            with ui.tab_panel(item).classes("p-0"):
+                panels[item.props["name"]] = ui.column().classes("remote-width")
+    with panels["training"], ui.element("main").classes("remote-width remote-grid"):
         with ui.element("section").classes("remote-card"):
             with ui.row().classes("items-center justify-between"):
                 ui.label("새 학습 요청").classes("text-lg font-bold")
@@ -254,11 +272,6 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 ).props("flat dense")
             connection = ui.label("공유 학습셋 확인 중").classes("remote-small")
             with ui.element("div").classes("remote-pair"):
-                worker = ui.select(
-                    list(service.workers),
-                    value=next(iter(service.workers), None),
-                    label="실행 PC",
-                ).props("outlined dense")
                 title = ui.input("실행 제목 (선택)").props(
                     f"outlined dense maxlength={RUN_TITLE_LIMIT}"
                 )
