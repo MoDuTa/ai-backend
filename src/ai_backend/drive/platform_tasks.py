@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 from ai_backend.features.drive_catalog import safe_pattern
 from ai_backend.training.worker_model import inside
 
-from .job_schema import Preview
+from .job_schema import Build, Preview, Register
 
 
 def source_path(root, relative, region):
@@ -18,26 +18,81 @@ def source_path(root, relative, region):
     path = inside(root, root / relative)
     if not path.is_file():
         raise ValueError("동기화된 파일이 없습니다.")
+    from ai_backend.features.sharing_policy import restricted_file
+
+    if restricted_file(path.relative_to(root)) or path != root / relative:
+        raise ValueError("공유할 수 없는 파일입니다.")
+    if path.suffix.lower() == ".parquet":
+        import pyarrow.parquet as pq
+
+        from ai_backend.features.sharing_policy import restricted
+
+        schema = pq.read_schema(path)
+        if (schema.metadata or {}).get(b"local_only", b"").lower() in (
+            b"true",
+            b"1",
+        ) or any(restricted(name) for name in schema.names):
+            raise ValueError("로컬 전용 자료")
     return path
+
+
+def build(worker, task, notify):
+    from ai_backend.features.build_monthly_dataset import build_monthly_dataset
+    from ai_backend.features.dataset_sharing import publish_monthly_dataset
+
+    root = (
+        worker.models.parent / "remote_jobs" / worker.active.request.job_id / "datasets"
+    )
+    result = {}
+    for i, month in enumerate(task.months):
+
+        def report(stage, i=i, month=month):
+            name = ("입력 검사", "피처 생성", "정답 생성", "품질 검사", "저장")[
+                stage.value - 1
+            ]
+            notify(
+                2 + int(96 * (i + (stage.value - 1) / 5) / len(task.months)),
+                f"{month} · {name}",
+            )
+
+        rows, targets = build_monthly_dataset(
+            worker.drive, root, month, task.features, progress=report
+        )
+        (folder,) = root.glob(f"features-*/{month}")
+        shared = publish_monthly_dataset(folder, root, worker.drive)
+        result[month] = {
+            "profile": shared.parent.name,
+            "rows": rows,
+            "targets": targets,
+        }
+    return {"months": result}
 
 
 def execute(worker, notify):
     request = worker.active.request
     task = request.operation
+    if isinstance(task, Build):
+        return build(worker, task, notify)
+    if isinstance(task, Register):
+        from ai_backend.features.custom_features import (
+            CustomFeature,
+            register_custom_feature,
+        )
+
+        recipe = CustomFeature(**task.model_dump(exclude={"action"}))
+        notify(15, "선택 파일 및 공개 범위 확인")
+        for name in recipe.files:
+            source_path(worker.drive, name, task.region)
+        notify(55, "열·키·시각 및 유효 데이터 확인")
+        return {
+            "feature_id": register_custom_feature(worker.drive, recipe),
+            "label": task.label,
+        }
     if isinstance(task, Preview):
         from ai_backend.features.dataset_catalog import preview_row
 
         path = source_path(worker.drive, task.file, task.region)
         notify(30, "표 구조 확인 중")
-        if path.suffix.lower() == ".parquet":
-            import pyarrow.parquet as pq
-
-            schema = pq.read_schema(path)
-            if (schema.metadata or {}).get(b"local_only", b"").lower() in (
-                b"true",
-                b"1",
-            ):
-                raise ValueError("로컬 전용 자료")
         from ai_backend.features.sharing_policy import restricted
 
         _, row = preview_row(path)

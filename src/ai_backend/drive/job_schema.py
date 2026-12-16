@@ -109,8 +109,55 @@ class Preview(Record):
         return value
 
 
-Operation = Preview
-TASK_LABELS = {"preview": "한 행 미리보기"}
+FeatureId = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,95}$")]
+Column = Annotated[str, Field(min_length=1, max_length=120)]
+
+
+class Build(Record):
+    action: Literal["build"] = "build"
+    region: Literal["seoul"] = "seoul"
+    months: tuple[Month, ...] = Field(min_length=1, max_length=120)
+    features: tuple[FeatureId, ...] = Field(max_length=80)
+
+    @model_validator(mode="after")
+    def unique(self):
+        if tuple(sorted(set(self.months))) != self.months or len(
+            set(self.features)
+        ) != len(self.features):
+            raise ValueError("월과 피처의 중복 및 순서를 확인하세요.")
+        return self
+
+
+class Register(Record):
+    action: Literal["register"] = "register"
+    region: Literal["seoul", "daejeon"]
+    label: Column
+    files: tuple[Annotated[str, Field(max_length=512)], ...] = Field(
+        min_length=1, max_length=120
+    )
+    scope: Literal["station", "grid", "common"]
+    keys: tuple[Column, ...] = Field(max_length=2)
+    available_column: Column
+    values: tuple[Column, ...] = Field(min_length=1, max_length=50)
+    max_age_minutes: int = Field(ge=1, le=525600)
+
+    @model_validator(mode="after")
+    def check_files(self):
+        if len(self.keys) != {"station": 1, "grid": 2, "common": 0}[self.scope]:
+            raise ValueError("결합 대상에 맞게 키 열을 지정하세요.")
+        for name in self.files:
+            Preview(region=self.region, file=name)
+            if not name.lower().endswith((".csv", ".csv.gz", ".parquet")):
+                raise ValueError("CSV 또는 Parquet 표를 선택하세요.")
+        return self
+
+
+Operation = Annotated[Preview | Build | Register, Field(discriminator="action")]
+TASK_LABELS = {
+    "build": "월별 학습셋 생성",
+    "register": "사용자 피처 등록",
+    "preview": "한 행 미리보기",
+}
 
 
 class Request(Record):

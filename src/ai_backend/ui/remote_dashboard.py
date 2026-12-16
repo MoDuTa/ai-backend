@@ -16,7 +16,7 @@ from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
 from ai_backend.ui.platform_tabs import platform_tabs
 from ai_backend.ui.remote_auth import RemoteAuth
-from ai_backend.ui.remote_data import data_panel
+from ai_backend.ui.remote_data import data_panel, generation
 from ai_backend.ui.remote_jobs import Actions
 
 KST = timezone(timedelta(hours=9))
@@ -325,6 +325,7 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 "첫 파일 한 행 미리보기",
                 lambda: Preview(region=region.value, file=(files.value or [""])[0]),
             )
+    generation(actions, region, _labels, files, file_actions, _build_actions)
     controls = [worker, title, profile, train, validate, algorithm]
     worker.on_value_change(refresh)
     profile.on_value_change(select_profile)
