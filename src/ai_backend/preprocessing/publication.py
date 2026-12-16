@@ -141,11 +141,13 @@ def _restore(folder: Path, pending: Path, keys: set[Path] | None) -> None:
             elif digest != previous:
                 raise ValueError(f"교체 전 파일과 백업의 SHA-256이 다릅니다: {key}")
             restore.append(key)
+        elif previous is True and target and staged:
+            # 구버전은 원본을 먼저 백업한 뒤 ready 파일을 이동하므로 둘 다 있으면 교체 전이다.
+            legacy[key] = _sha256(folder / key)
         elif previous is True or not target or _sha256(folder / key) != previous:
-            # 교체 전 중단되거나 이미 복원된 파일만 백업 없이 통과할 수 있다.
             raise ValueError(f"백업이 없고 교체 전 파일을 확인할 수 없습니다: {key}")
 
-    # 구버전 백업도 첫 이동 전에 체크섬을 남겨 복구 도중 중단돼도 재시도할 수 있게 한다.
+    # 구버전의 백업과 미교체 원본도 첫 이동 전에 체크섬을 남겨 복구 도중 중단돼도 재시도할 수 있게 한다.
     if legacy:
         _write_journal(pending, changes | legacy)
     for key in restore:

@@ -369,6 +369,58 @@ def test_damaged_backup_blocks_entire_recovery(tmp_path, monkeypatch, capsys, da
         assert (folder / name).read_bytes() == b"old-" + name.encode()
 
 
+@pytest.fixture
+def legacy_between_months(tmp_path):
+    folder = tmp_path / "out"
+    pending = folder / publication.PENDING
+    (pending / "old").mkdir(parents=True)
+    (pending / "ready").mkdir()
+    jan, feb = "2024-01.parquet", "2024-02.parquet"
+    (pending / "changes.json").write_text(json.dumps({jan: True, feb: True}))
+    # 1월 교체 직후, 2월 원본을 백업으로 옮기기 전에 중단됐다.
+    (pending / "old" / jan).write_bytes(b"old-jan")
+    (folder / jan).write_bytes(b"new-jan")
+    (folder / feb).write_bytes(b"old-feb")
+    (pending / "ready" / feb).write_bytes(b"new-feb")
+    return folder, pending, jan, feb
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_legacy_recovery_between_months(legacy_between_months, monkeypatch, retry):
+    folder, pending, jan, feb = legacy_between_months
+    if retry:
+        sources = [folder.parent / key for key in (jan, feb)]
+        for source in sources:
+            source.write_bytes(b"retry-" + source.name.encode())
+        publish(sources, folder, True)
+        for source in sources:
+            assert (folder / source.name).read_bytes() == source.read_bytes()
+    else:
+        monkeypatch.setattr("sys.argv", ["publication", "--recover", str(folder)])
+        publication.main()
+        assert (folder / jan).read_bytes() == b"old-jan"
+        assert (folder / feb).read_bytes() == b"old-feb"
+    assert not pending.exists()
+
+
+@pytest.mark.parametrize("damage", ["missing_target", "mismatched_digest"])
+def test_staged_file_alone_cannot_prove_original(legacy_between_months, damage):
+    folder, pending, jan, feb = legacy_between_months
+    journal = pending / "changes.json"
+    if damage == "missing_target":
+        (folder / feb).unlink()
+    else:
+        digest = hashlib.sha256(b"other-feb").hexdigest()
+        journal.write_text(json.dumps({jan: True, feb: digest}))
+    before = journal.read_bytes()
+    with pytest.raises(ValueError, match=feb):
+        publication.recover_publication(folder)
+    assert journal.read_bytes() == before
+    assert (folder / jan).read_bytes() == b"new-jan"
+    assert (pending / "old" / jan).read_bytes() == b"old-jan"
+    assert (pending / "ready" / feb).read_bytes() == b"new-feb"
+
+
 def test_legacy_journal_requires_backup_for_existing_file(tmp_path):
     folder = tmp_path / "out"
     pending = folder / publication.PENDING
