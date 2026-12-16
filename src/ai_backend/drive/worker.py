@@ -18,11 +18,19 @@ from ai_backend.local_job import local_job
 
 from .auth import Client, DriveError
 from .client import Conflict
-from .job_schema import TERMINAL, Record, Request, Status
+from .job_schema import TERMINAL, JobId, Record, Request, Status
 from .job_store import WORKER
 from .training_requests import TrainingStore
 
 LOG = logging.getLogger("moduta.worker")
+DEFAULT_REQUEST_SYNC_TIMEOUT = 600
+
+
+class SyncWait(Record):
+    """대기열 맨 앞 요청을 이 PC에서 처음 확인한 시각. 재시작 후에도 유지한다."""
+
+    job_id: JobId
+    started_at: float = Field(ge=0, allow_inf_nan=False)
 
 
 class Active(Record):
@@ -35,6 +43,14 @@ class Active(Record):
     error: str = ""
 
 
+def _write_record(path: Path, record: Record):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as tmp:
+        tmp.write(record.model_dump_json().encode())
+        tmp.close()
+        Path(tmp.name).replace(path)
+
+
 class Worker:
     def __init__(
         self,
@@ -43,7 +59,12 @@ class Worker:
         drive: Path,
         models: Path,
         tracking: Path,
+        *,
+        request_sync_timeout: int = DEFAULT_REQUEST_SYNC_TIMEOUT,
     ):
+        if request_sync_timeout < 1:
+            raise ValueError("요청 동기화 제한 시간은 1초 이상이어야 합니다.")
+        self.request_sync_timeout = request_sync_timeout
         self.store = store
         self.id = WORKER.validate_python(worker_id)
         self.drive = drive.resolve()
@@ -59,6 +80,7 @@ class Worker:
             )
         key = hashlib.sha256(f"{store.root}/{self.id}".encode()).hexdigest()[:24]
         self.receipt = self.models / f".worker-{key}.json"
+        self.wait_record = self.models / f".request-wait-{key}.json"
         self.seen = set()
         self.active: Active
         self.status: Status
@@ -75,11 +97,7 @@ class Worker:
 
     def _save(self, phase, **changes):
         active = self.active.model_copy(update={"phase": phase, **changes})
-        self.models.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(dir=self.models, delete_on_close=False) as tmp:
-            tmp.write(active.model_dump_json().encode())
-            tmp.close()
-            Path(tmp.name).replace(self.receipt)
+        _write_record(self.receipt, active)
         self.active = active
 
     def _finish(self):
@@ -226,6 +244,63 @@ class Worker:
         self._post("succeeded", 100, "모델 4개와 검증 결과 게시 확인")
         return self._finish()
 
+    def _synced(self, req: Request) -> bool:
+        source = self.drive / "jobs" / self.id / req.job_id / "request.json"
+        if source.resolve() != source:
+            raise DriveError("학습 요청 파일이 다른 경로를 가리킵니다.")
+        try:
+            raw = source.read_bytes()
+        except FileNotFoundError:
+            return False
+        if Request.read_saved(raw) != req:
+            raise DriveError("PC 동기화 폴더와 Drive API의 학습 요청이 다릅니다.")
+        return True
+
+    def _wait_for_request(self, requests: list[Request]):
+        req = requests[0]
+        now = time.time()
+        try:
+            wait = SyncWait.read_saved(self.wait_record.read_bytes())
+        except FileNotFoundError:
+            wait = None
+        if wait is None or wait.job_id != req.job_id or now < wait.started_at:
+            _write_record(self.wait_record, SyncWait(job_id=req.job_id, started_at=now))
+            LOG.info("%s · request.json 동기화 대기 시작", req.job_id)
+            return "waiting"
+        if now - wait.started_at < self.request_sync_timeout:
+            return "waiting"
+
+        # 공유 루트가 끊겼거나 PC 폴더 전체가 보이지 않으면 일괄 실패를 피한다.
+        folder = self.drive / "jobs" / self.id / req.job_id
+        if not (self.drive / "training_sets").is_dir() or not (
+            folder.is_dir() or any(self._synced(other) for other in requests[1:])
+        ):
+            LOG.warning("%s · Drive 동기화 위치 확인 필요 · 실패 처리 보류", req.job_id)
+            return "waiting"
+        # 다른 파일 확인 중 도착했으면 다음 조회에서 정상적으로 시작한다.
+        if self._synced(req):
+            return "waiting"
+        message = (
+            f"request.json 동기화 시간 초과 ({self.request_sync_timeout}초) · "
+            "실행 PC의 Drive 동기화를 확인하고 새 요청을 등록하세요."
+        )
+        try:
+            self.store.update(
+                self.id,
+                req.job_id,
+                revision=0,
+                state="failed",
+                progress=0,
+                message=message,
+            )
+        except Conflict:
+            # 취소 또는 다른 Worker의 시작 기록이 먼저 저장된 경우 덮어쓰지 않는다.
+            return "retry"
+        LOG.warning("%s · %s", req.job_id, message)
+        self.seen.add(req.job_id)
+        self.wait_record.unlink(missing_ok=True)
+        return "failed"
+
     def poll(self):
         """PC가 사용 중이면 대기 상태를 그대로 둔다. 한 번에 최대 한 건을 처리한다."""
         self.store.check_job_access()
@@ -248,17 +323,9 @@ class Worker:
                     raise DriveError("로컬 Worker 처리 기록을 확인하세요.")
             elif requests:
                 req = requests[0]
-                # 동기화 경로가 API에서 사용한 공유 폴더와 일치할 때만 실행한다.
-                source = self.drive / "jobs" / self.id / req.job_id / "request.json"
-                if not source.is_file():
-                    return "waiting"
-                if (
-                    source.resolve() != source
-                    or Request.read_saved(source.read_bytes()) != req
-                ):
-                    raise DriveError(
-                        "PC 동기화 폴더와 Drive API의 학습 요청이 다릅니다."
-                    )
+                if not self._synced(req):
+                    return self._wait_for_request(requests)
+                self.wait_record.unlink(missing_ok=True)
                 now = datetime.now(timezone(timedelta(hours=9)))
                 self.active = Active(
                     request=req, run_id=f"run-{now:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
@@ -323,6 +390,12 @@ def main():
     )
     parser.add_argument("--poll-seconds", type=int, default=30)
     parser.add_argument(
+        "--request-sync-timeout",
+        type=int,
+        default=DEFAULT_REQUEST_SYNC_TIMEOUT,
+        help="대기열 첫 요청의 request.json 동기화 제한 시간(초, 기본 %(default)s)",
+    )
+    parser.add_argument(
         "--sync-timeout",
         type=int,
         default=180,
@@ -338,6 +411,8 @@ def main():
         parser.error(
             "--worker와 --drive-root 또는 MODUTA_WORKER_ID와 MODUTA_DRIVE_ROOT를 설정하세요."
         )
+    if args.request_sync_timeout < 1:
+        parser.error("요청 동기화 제한 시간은 1초 이상이어야 합니다.")
     if args.poll_seconds < 1 or args.sync_timeout < 0:
         parser.error("조회 간격은 1초 이상, 동기화 제한 시간은 0초 이상이어야 합니다.")
     logging.basicConfig(
@@ -351,6 +426,7 @@ def main():
                 args.drive_root,
                 args.models_dir,
                 args.tracking_dir,
+                request_sync_timeout=args.request_sync_timeout,
             )
             LOG.info("학습 Worker · %s", worker.id)
             return run(worker, args)

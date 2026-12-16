@@ -134,14 +134,16 @@ uv sync --locked --python 3.13
 uv run --locked --env-file .env python -m ai_backend.drive.worker --check
 # 최대 한 건 처리 후 종료
 uv run --locked --env-file .env python -m ai_backend.drive.worker --once
-# 30초 간격으로 계속 감시
-uv run --locked --env-file .env python -m ai_backend.drive.worker --poll-seconds 30
+# 30초 간격으로 계속 감시하고 요청 파일 동기화는 기본 10분까지 대기
+uv run --locked --env-file .env python -m ai_backend.drive.worker --poll-seconds 30 --request-sync-timeout 600
 ```
 
 - **시작** 시 이 PC의 가장 오래된 대기 요청부터 처리합니다. 연결 확인용 요청은 제외합니다. 동기화된 `request.json`과 API 요청이 일치하고, 로컬 학습 잠금과 Drive 시작 기록을 확보한 PC만 실행합니다. Worker가 처리할 요청을 CLI로 미리 실행 중으로 바꾸지 마세요.
+- **요청 동기화**는 Worker가 대기열 첫 요청의 `request.json` 누락을 처음 확인한 시점부터 계산합니다. `--request-sync-timeout`은 초 단위이며 기본값은 600, 최솟값은 1입니다. 모델 폴더의 `.request-wait-*.json`에 요청 ID와 대기 시작 시각을 기록해 재시작 후에도 경과 시간을 유지합니다. 만료 시 파일이 도착했으면 정상 실행합니다. 여전히 없으면 해당 요청만 진행률 0%로 실패 사유를 기록하고 연속 실행에서는 다음 요청을 확인합니다.
+- **Drive 연결 확인**이 필요하면 자동 실패를 보류합니다. `training_sets/`가 보이지 않거나, 해당 작업 폴더가 없고 뒤에도 API와 일치하는 요청 파일이 하나도 없는 경우입니다. 이때는 PC의 Drive 동기화 상태와 경로를 확인하세요. `--once`는 요청 대기 중에 한 번 조회하고 종료하므로 무인 운영에는 연속 실행을 사용합니다.
 - **학습** 시 실행 시점의 Drive 체크섬을 실제 입력과 대조합니다. 모델 4개와 지표는 `data/models/model_c/<run_id>/`에, 실험은 로컬 MLflow에 기록합니다. 진행률은 주요 단계별로 표시됩니다.
 - **게시** 시 `bike-ai/models/<알고리즘>/<run_id>/`에 결과를 저장합니다. Drive API에서 `run.json`, `artifacts/`의 모델 4개, `manifest.json`, `metrics.json`의 SHA-256이 모두 일치해야 완료 처리합니다. 99%에 머물면 PC의 Drive 동기화를 확인하세요.
-- **복구** 시 같은 PC·ID·모델 경로를 사용합니다. `--once`에서 동기화 확인이 기본 180초를 넘기면 종료 코드 2를 반환합니다. `--sync-timeout`으로 조정할 수 있습니다. 모델 폴더 아래 `.worker-*.json`은 진행 중인 작업의 로컬 기록입니다. 재시작 시 완성된 모델은 재학습 없이 게시를 이어가고 저장 전에 중단된 학습은 실패로 정리합니다. 실패한 학습은 새 요청으로 등록합니다.
+- **복구** 시 같은 PC·ID·모델 경로를 사용합니다. `--once`에서 학습 결과의 동기화 확인이 기본 180초를 넘기면 종료 코드 2를 반환합니다. `--sync-timeout`으로 조정할 수 있습니다. 모델 폴더 아래 `.worker-*.json`은 진행 중인 작업의 로컬 기록입니다. 재시작 시 완성된 모델은 재학습 없이 게시를 이어가고 저장 전에 중단된 학습은 실패로 정리합니다. 실패한 학습은 새 요청으로 등록합니다.
 
 ### 학습 요청 서버
 

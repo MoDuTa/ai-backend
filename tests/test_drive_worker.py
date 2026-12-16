@@ -227,6 +227,118 @@ def test_filter_wait_busy_and_missing_dataset(pc, monkeypatch):
     assert pc.poll() == "idle"
 
 
+@pytest.fixture
+def clock(monkeypatch):
+    # 다른 라이브러리의 시계와 실제 대기 시간을 건드리지 않는다.
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: clock.now))
+    return clock
+
+
+def test_sync_timeout_survives_restart_and_next_job_trains(pc, clock):
+    datasets(pc)
+    blocked = submit(pc, sync=False)
+    ready = submit(pc)
+    assert pc.poll() == "waiting"
+    clock.now += 599
+    assert pc.poll() == "waiting"
+    pc = restart(pc)
+    clock.now += 1
+    assert pc.poll() == "failed"
+    status = pc.store.get(pc.id, blocked.job_id)[1]
+    assert (status.state, status.progress, status.revision) == ("failed", 0, 1)
+    assert "request.json" in status.message and "600초" in status.message
+    assert not pc.receipt.exists() and not pc.wait_record.exists()
+    assert pc.store.get(pc.id, ready.job_id)[1].state == "queued"
+    assert pc.poll() == "sync"
+    assert pc.active.request == ready
+    pc.store.sync_folder(pc.drive / "models")
+    assert pc.poll() == "succeeded"
+
+
+def test_sync_timeout_defers_when_local_drive_is_unavailable(pc, clock):
+    first = submit(pc, sync=False)
+    second = submit(pc, sync=False)
+    assert pc.poll() == "waiting"
+    clock.now += 700
+    assert pc.poll() == "waiting"
+    assert pc.queued() == [first, second]
+    folder = pc.drive / "jobs" / pc.id / second.job_id
+    folder.mkdir(parents=True)
+    (folder / "request.json").write_bytes(second.model_dump_json().encode())
+    (pc.drive / "training_sets").rename(pc.drive / "offline")
+    assert pc.poll() == "waiting"
+    assert pc.queued() == [first, second]
+    (pc.drive / "offline").rename(pc.drive / "training_sets")
+    assert pc.poll() == "failed"
+    assert pc.queued() == [second]
+
+
+def test_synced_request_wins_at_deadline(pc, clock, monkeypatch):
+    req = submit(pc, sync=False)
+    assert pc.poll() == "waiting"
+    clock.now += 600
+    folder = pc.drive / "jobs" / pc.id / req.job_id
+    folder.mkdir(parents=True)
+    (folder / "request.json").write_bytes(req.model_dump_json().encode())
+    monkeypatch.setattr(pc, "_process", lambda: "claimed")
+    assert pc.poll() == "claimed"
+    assert pc.active.request == req
+    assert not pc.wait_record.exists()
+
+
+@pytest.mark.parametrize("state", ["cancelled", "running"])
+def test_timeout_does_not_overwrite_another_writer(pc, clock, monkeypatch, state):
+    req = submit(pc, sync=False)
+    (pc.drive / "jobs" / pc.id / req.job_id).mkdir(parents=True)
+    assert pc.poll() == "waiting"
+    clock.now += 600
+    update = pc.store.update
+
+    def race(worker_id, job_id, **options):
+        update(worker_id, job_id, revision=0, state=state, progress=0)
+        return update(worker_id, job_id, **options)
+
+    monkeypatch.setattr(pc.store, "update", race)
+    assert pc.poll() == "retry"
+    assert pc.store.get(pc.id, req.job_id)[1].state == state
+    assert pc.poll() == "idle"
+
+
+def test_timeout_retries_failed_status_write(pc, clock, monkeypatch):
+    req = submit(pc, sync=False)
+    (pc.drive / "jobs" / pc.id / req.job_id).mkdir(parents=True)
+    assert pc.poll() == "waiting"
+    clock.now += 600
+
+    def offline(*args, **options):
+        raise worker.DriveError("offline")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pc.store, "update", offline)
+        with pytest.raises(worker.DriveError, match="offline"):
+            pc.poll()
+    assert pc.queued() == [req]
+    assert restart(pc).poll() == "failed"
+    assert pc.store.get(pc.id, req.job_id)[1].state == "failed"
+
+
+def test_wait_time_is_per_request_and_configurable(pc, clock):
+    first = submit(pc, sync=False)
+    second = submit(pc, sync=False)
+    (pc.drive / "jobs" / pc.id / second.job_id).mkdir(parents=True)
+    pc = Worker(
+        pc.store, pc.id, pc.drive, pc.models, pc.tracking, request_sync_timeout=5
+    )
+    assert pc.poll() == "waiting"
+    clock.now += 60
+    pc.store.update(pc.id, first.job_id, revision=0, state="cancelled", progress=0)
+    assert pc.poll() == "waiting"
+    clock.now += 5
+    assert pc.poll() == "failed"
+    assert "5초" in pc.store.get(pc.id, second.job_id)[1].message
+
+
 def test_only_winner_trains(pc, monkeypatch):
     req = submit(pc)
     update = pc.store.update
