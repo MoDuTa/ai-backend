@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from ai_backend.features.daejeon_monthly import manifest
 from ai_backend.preprocessing import publication
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.preprocessing.rental_10min import publish
@@ -96,6 +97,64 @@ def test_interrupted_new_version_is_restored_before_retry(tmp_path, inputs):
 
 
 @pytest.mark.parametrize("overwrite", [False, True])
+def test_cleanup_failure_keeps_completed_group_readable(
+    tmp_path, inputs, monkeypatch, caplog, overwrite
+):
+    folder = tmp_path / "out"
+    folder.mkdir()
+    inputs[-1].write_text('{"region": "daejeon"}', encoding="utf8")
+    if overwrite:
+        for source in inputs:
+            (folder / source.name).write_bytes(b"old")
+    leftovers = []
+
+    def fail_cleanup(path):
+        leftovers.append(path)
+        raise PermissionError("backup locked")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(publication.shutil, "rmtree", fail_cleanup)
+        publish(inputs, folder, overwrite)
+    assert not (folder / publication.PENDING).exists()
+    assert manifest(folder / "manifest.json")["region"] == "daejeon"
+    assert (folder / inputs[0].name).read_bytes() == b"new"
+    assert len(leftovers) == 1
+    assert leftovers[0].parent == folder.parent
+    assert str(leftovers[0]) in caplog.text
+    if overwrite:
+        assert (leftovers[0] / "old" / inputs[0].name).read_bytes() == b"old"
+    # 남은 백업은 새 게시의 복구 대상으로 쓰지 않는다.
+    other = tmp_path / "2026.parquet"
+    other.write_bytes(b"next")
+    publish([other], folder, False)
+    assert (folder / other.name).read_bytes() == b"next"
+    assert (folder / inputs[0].name).read_bytes() == b"new"
+
+
+def test_commit_rename_failure_restores_previous_group(tmp_path, inputs, monkeypatch):
+    folder = tmp_path / "out"
+    folder.mkdir()
+    for source in inputs:
+        (folder / source.name).write_bytes(b"old")
+    rename = Path.rename
+
+    def fail_commit(path, destination):
+        if path == folder / publication.PENDING:
+            assert (path / "changes.json").is_file()
+            raise PermissionError("cannot commit")
+        return rename(path, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", fail_commit)
+        with pytest.raises(PermissionError, match="cannot commit"):
+            publish(inputs, folder, True)
+    assert not (folder / publication.PENDING).exists()
+    assert all((folder / p.name).read_bytes() == b"old" for p in inputs)
+    publish(inputs, folder, True)
+    assert all((folder / p.name).read_bytes() == b"new" for p in inputs)
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
 def test_single_month_cannot_bypass_interrupted_group(tmp_path, overwrite):
     months = [tmp_path / name for name in ("2024-01.parquet", "2024-02.parquet")]
     for source in months:
@@ -134,7 +193,9 @@ def test_single_month_respects_folder_lock_with_another_writer(tmp_path, inputs)
     assert not folder.exists()
 
 
-def test_single_month_replaces_in_place_or_keeps_original(tmp_path, inputs, monkeypatch):
+def test_single_month_replaces_in_place_or_keeps_original(
+    tmp_path, inputs, monkeypatch
+):
     folder = tmp_path / "out"
     folder.mkdir()
     target = folder / inputs[0].name

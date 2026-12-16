@@ -1,13 +1,16 @@
 """같은 정제 실행에서 나온 파일을 모두 준비한 뒤 함께 게시합니다."""
 
 import json
+import logging
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from ai_backend.preprocessing.output_lock import output_lock
 
 PENDING = ".publication-pending"
+LOG = logging.getLogger(__name__)
 
 
 def _restore(folder: Path, pending: Path, keys: set[str]) -> None:
@@ -78,7 +81,9 @@ def publish_group(
                 ):
                     raise ValueError(f"잘못된 게시 경로: {key}")
                 if target.exists() and (not overwrite or not target.is_file()):
-                    raise FileExistsError(f"이미 저장된 결과: {target}. 교체하려면 --overwrite")
+                    raise FileExistsError(
+                        f"이미 저장된 결과: {target}. 교체하려면 --overwrite"
+                    )
                 existing[key.as_posix()] = target.exists()
 
             # 한 달도 같은 잠금과 복구 검사를 거친 뒤 기존 파일을 한 번에 교체합니다.
@@ -109,11 +114,18 @@ def publish_group(
                         backup.parent.mkdir(parents=True, exist_ok=True)
                         target.replace(backup)
                     (ready / key).replace(target)
-                journal.unlink()
+                # 복구 기록과 백업을 함께 옮기는 순간부터 새 결과를 읽을 수 있다.
+                # 이동에 실패하면 저널이 그대로 남아 이전 판본으로 복구할 수 있다.
+                cleanup = folder.parent / f".publish-cleanup-{uuid4().hex}"
+                pending.rename(cleanup)
             except BaseException:
-                _restore(folder, pending, keys)
+                if pending.exists():
+                    _restore(folder, pending, keys)
                 raise
-            shutil.rmtree(pending)
+            try:
+                shutil.rmtree(cleanup)
+            except OSError as exc:
+                LOG.warning("게시 완료 후 백업 정리 실패: %s (%s)", cleanup, exc)
 
 
 def _stage(files: dict[Path, Path], ready: Path) -> None:

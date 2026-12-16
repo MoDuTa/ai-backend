@@ -530,6 +530,8 @@ uv run --locked python -m ai_backend.features.drive_catalog --drive-root "$drive
 
 여러 달의 10분 실적을 교체하다 중단됐다면 처음과 같은 파일 목록으로 다시 실행해 복구하세요. 미완료 게시 기록이 남아 있으면 `--overwrite`를 사용해도 한 달만 따로 저장할 수 없습니다. 복구에 필요한 `.publication-pending` 폴더는 직접 삭제하지 마세요.
 
+여러 파일의 게시가 완료되면 복구 기록과 백업을 출력 폴더 옆의 `.publish-cleanup-<고유 ID>`로 옮긴 뒤 정리합니다. 정리에 실패하면 경고에 경로가 남습니다. 게시된 결과는 바로 사용할 수 있고 다시 게시할 필요가 없습니다.
+
 | 모듈 | 입력과 처리 | 출력 경로 |
 | --- | --- | --- |
 | `seoul_srtm` | `raw/terrain/srtm/SRTMGL1.003/`의 서울 동서 타일 ZIP과 대여소 기준판별 좌표를 읽습니다. | `processed/bike/seoul/station_elevation/srtm/station_elevation.parquet` 및 원본·정제 폴더의 `manifest.json` |
