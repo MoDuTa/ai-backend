@@ -528,6 +528,8 @@ uv run --locked python -m ai_backend.features.drive_catalog --drive-root "$drive
 
 아래 입출력 경로는 공유 Google Drive의 `bike-ai/`를 기준으로 합니다. 각 스크립트는 프로젝트 루트에서 `uv run python -m ai_backend.preprocessing.<모듈명> --help`로 실행 옵션을 확인할 수 있습니다. 로컬 처리에는 Git에서 제외되는 `data/`를 사용할 수 있습니다.
 
+여러 달의 10분 실적을 교체하다 중단됐다면 처음과 같은 파일 목록으로 다시 실행해 복구하세요. 미완료 게시 기록이 남아 있으면 `--overwrite`를 사용해도 한 달만 따로 저장할 수 없습니다. 복구에 필요한 `.publication-pending` 폴더는 직접 삭제하지 마세요.
+
 | 모듈 | 입력과 처리 | 출력 경로 |
 | --- | --- | --- |
 | `seoul_srtm` | `raw/terrain/srtm/SRTMGL1.003/`의 서울 동서 타일 ZIP과 대여소 기준판별 좌표를 읽습니다. | `processed/bike/seoul/station_elevation/srtm/station_elevation.parquet` 및 원본·정제 폴더의 `manifest.json` |

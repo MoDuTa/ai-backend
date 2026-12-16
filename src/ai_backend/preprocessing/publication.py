@@ -78,8 +78,19 @@ def publish_group(
                 ):
                     raise ValueError(f"잘못된 게시 경로: {key}")
                 if target.exists() and (not overwrite or not target.is_file()):
-                    raise FileExistsError(f"이미 저장된 결과: {target}")
+                    raise FileExistsError(f"이미 저장된 결과: {target}. 교체하려면 --overwrite")
                 existing[key.as_posix()] = target.exists()
+
+            # 한 달도 같은 잠금과 복구 검사를 거친 뒤 기존 파일을 한 번에 교체합니다.
+            if len(files) == 1:
+                key = next(iter(files))
+                target = folder / key
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with TemporaryDirectory(dir=target.parent, prefix=".publish-") as tmp:
+                    ready = Path(tmp) / "ready"
+                    shutil.copyfile(files[key], ready)
+                    ready.replace(target)
+                return
 
             # 다중 파일 교체는 manifest를 마지막에 수행하고 완료 전까지 읽기를 막습니다.
             pending.mkdir()
