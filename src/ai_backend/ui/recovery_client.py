@@ -10,7 +10,7 @@ import requests
 
 from ai_backend.collection.recovery import LABELS, check_dates
 from ai_backend.collection.sources import KST
-from ai_backend.ui.recovery_queue import RecoveryQueue
+from ai_backend.ui.recovery_queue import DispatchRejected, RecoveryQueue
 
 REMOTE_QUEUE = RecoveryQueue()
 API = "https://api.github.com/repos/MoDuTa/ai-backend/actions"
@@ -42,6 +42,10 @@ def _request(path, payload=None):
         raise ValueError(
             "GitHub 연결 오류입니다. 재요청 전에 Actions 실행 이력을 확인하세요."
         ) from None
+    if payload and response.status_code in (400, 401, 403, 404, 422, 429):
+        raise DispatchRejected(
+            f"GitHub가 복구 요청을 거절했습니다 (HTTP {response.status_code}). 토큰과 워크플로우 설정을 확인하세요."
+        )
     if response.status_code in (401, 403):
         raise ValueError(
             "토큰 만료 여부와 ai-backend의 Actions 읽기·쓰기 권한을 확인하세요."

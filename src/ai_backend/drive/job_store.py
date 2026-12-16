@@ -204,6 +204,11 @@ class JobStore(Drive):
         if isinstance(record, Request) or record.state not in TERMINAL:
             attrs["nextId"] = self._new_id()
 
+        self.append_json(folder, file_id, name, raw, attrs)
+
+    def append_json(self, folder, file_id, name, raw, attrs):
+        """선발급된 ID로 Drive에 JSON 한 건을 새로 만든다."""
+        self.check_job_access()
         # 메타데이터와 본문을 한 요청으로 게시한다. 재전송 시 기존 ID는 409를 반환한다.
         meta = {
             "name": name,

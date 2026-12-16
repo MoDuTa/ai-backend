@@ -7,11 +7,13 @@ from datetime import datetime, timedelta
 from threading import Lock
 
 from ai_backend.collection.sources import KST
+from ai_backend.drive.recovery_journal import RecoveryJournal
+from ai_backend.drive.training_requests import open_store
 
 COOLDOWN = timedelta(minutes=5)
 MAX_WAITING = 2
 TITLE = re.compile(
-    r"누락 검사 및 복구 (\d{4}-\d{2}-\d{2}) ~ (\d{4}-\d{2}-\d{2}) \(KST\)(?: · op-([a-f0-9]{20}))?"
+    r"누락 검사 및 복구 (\d{4}-\d{2}-\d{2}) ~ (\d{4}-\d{2}-\d{2}) \(KST\)(?: · op-([a-f0-9]{20})(?:[.]([a-f0-9]{32}))?)?"
 )
 
 
@@ -31,6 +33,7 @@ class Entry:
     owner: str | None
     created: datetime
     state: str
+    key: str | None = None
 
 
 def _operator(token, email):
@@ -54,9 +57,10 @@ def _history(request, workflow):
             if match:
                 yield Entry(
                     int(run["id"]),
-                    *match.groups(),
+                    *match.groups()[:3],
                     datetime.fromisoformat(run["created_at"]).astimezone(KST),
                     run["status"],
+                    match[4],
                 )
             elif run["status"] != "completed":
                 raise ValueError(
@@ -71,39 +75,65 @@ def _history(request, workflow):
         page += 1
 
 
+class DispatchRejected(ValueError):
+    """GitHub가 접수를 명시적으로 거절했다."""
+
+
+def _reconcile(journal, runs, request, now):
+    by_key = {entry.key: entry for entry in runs.values() if entry.key}
+    unknown = []
+    for item, run_id in journal.entries(runs):
+        if run := by_key.get(item.key):
+            if (run.start, run.end, run.owner) != (
+                str(item.start),
+                str(item.end),
+                item.owner,
+            ):
+                raise ValueError("복구 실행과 제출 조건이 일치하지 않습니다.")
+            if run_id is None:
+                journal.finish(item, run.run_id)
+            elif run_id != run.run_id:
+                raise ValueError("복구 실행 ID를 확인하세요.")
+            continue
+        if run_id is None:
+            unknown.append(item)
+            continue
+        state = "queued"
+        if now >= item.created + COOLDOWN:
+            # 목록 반영이 늦으면 응답에서 받은 실행 ID로 직접 확인한다.
+            state = request(f"/runs/{run_id}")["status"]
+        runs[run_id] = Entry(
+            run_id,
+            str(item.start),
+            str(item.end),
+            item.owner,
+            item.created,
+            state,
+            item.key,
+        )
+    return unknown
+
+
 class RecoveryQueue:
     def __init__(self):
         self.lock = Lock()
-        self.recent: dict[int, Entry] = {}
 
     def submit(self, request, workflow, token, start, end, email, operators):
         # 단일 웹 프로세스의 여러 세션이 동시에 목록을 읽고 둘 다 제출하지 않게 한다.
-        with self.lock:
+        with self.lock, open_store() as store:
             owners = {_operator(token, member): member for member in operators}
             owner = _operator(token, email)
             if owner not in owners:
                 raise ValueError("수집 복구는 지정된 운영자만 실행할 수 있습니다.")
             runs = {r.run_id: r for r in _history(request, workflow)}
             now = datetime.now(KST)
-            # 접수 응답 직후 목록에 나타나지 않는 실행도 중복 제출에서 보호한다.
-            for run_id, entry in list(self.recent.items()):
-                if run_id in runs:
-                    del self.recent[run_id]
-                elif now >= entry.created + COOLDOWN:
-                    state = request(f"/runs/{run_id}")["status"]
-                    if state == "completed":
-                        del self.recent[run_id]
-                    else:
-                        runs[run_id] = Entry(
-                            run_id,
-                            entry.start,
-                            entry.end,
-                            entry.owner,
-                            entry.created,
-                            state,
-                        )
-                else:
-                    runs[run_id] = entry
+            journal = RecoveryJournal(store)
+            unknown = _reconcile(journal, runs, request, now)
+            for item in unknown:
+                if (item.start, item.end) == (start, end) or item.owner == owner:
+                    raise ValueError(
+                        f"복구 접수 미확정 ({item.start} ~ {item.end}) · 요청 {item.key} · Actions 이력 확인 전까지 재전송을 보류합니다."
+                    )
 
             active = [r for r in runs.values() if r.state != "completed"]
             for run in active:
@@ -127,25 +157,36 @@ class RecoveryQueue:
                 raise ValueError(
                     f"운영자별 요청 간격은 5분입니다. {retry_at:%m/%d %H:%M:%S} KST부터 다시 요청하세요."
                 )
-            if sum(r.state != "in_progress" for r in active) >= MAX_WAITING:
+            if (
+                len(unknown) + sum(r.state != "in_progress" for r in active)
+                >= MAX_WAITING
+            ):
                 raise ValueError(
                     "수동 복구 2건이 대기 중입니다. 대기 작업이 시작된 후 다시 요청하세요."
                 )
 
-            data = request(
-                f"/workflows/{workflow}/dispatches",
-                {
-                    "ref": "develop",
-                    "inputs": {
-                        "start": str(start),
-                        "end": str(end),
-                        "operator_key": owner,
+            item = journal.reserve(owner, start, end, now)
+            try:
+                data = request(
+                    f"/workflows/{workflow}/dispatches",
+                    {
+                        "ref": "develop",
+                        "inputs": {
+                            "start": str(start),
+                            "end": str(end),
+                            "operator_key": f"{owner}.{item.key}",
+                        },
                     },
-                },
-            )
-            run_id = int(data["workflow_run_id"])
-            created = datetime.now(KST)
-            self.recent[run_id] = Entry(
-                run_id, str(start), str(end), owner, created, "queued"
-            )
-            return Ticket(run_id, email, created + COOLDOWN, False)
+                )
+                run_id = int(data["workflow_run_id"])
+                if run_id <= 0:
+                    raise ValueError
+            except DispatchRejected:
+                journal.finish(item, 0)
+                raise
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                raise ValueError(
+                    f"복구 접수 미확정 · 요청 {item.key} · Actions 이력을 다시 확인하세요."
+                ) from exc
+            journal.finish(item, run_id)
+            return Ticket(run_id, email, now + COOLDOWN, False)

@@ -1,16 +1,20 @@
 """공유 서버의 수동 복구 제한과 정기 기상 복구의 파일 경계를 확인한다."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
 import yaml
+from test_drive_jobs import memory as memory  # noqa: PLC0414
+from test_drive_jobs import store as store  # noqa: PLC0414
 
 from ai_backend.collection import recovery
 from ai_backend.collection.sources import KST
 from ai_backend.ui import recovery_client as client
+from ai_backend.ui import recovery_queue
 from ai_backend.ui.recovery_queue import RecoveryQueue
 
 ADMIN = "alice@example.org"
@@ -20,7 +24,8 @@ TODAY = datetime.now(KST).date()
 
 
 @pytest.fixture
-def api(monkeypatch):
+def api(monkeypatch, store):
+    monkeypatch.setattr(recovery_queue, "open_store", lambda: nullcontext(store))
     runs = []
     posts = []
 
@@ -74,6 +79,74 @@ def test_duplicate_sessions_reuse_one_run_and_survive_restart(api, monkeypatch):
         submit(yesterday)
     runs[0]["created_at"] = (datetime.now(KST) - timedelta(minutes=5)).isoformat()
     assert submit(yesterday).run_id == 2
+
+
+def test_lost_response_remains_pending_until_exact_run_is_visible(api, monkeypatch):
+    runs, posts = api
+    original = client._request
+
+    def lost(url, payload=None):
+        result = original(url, payload)
+        if payload is not None:
+            raise ValueError("응답 유실")
+        return result
+
+    monkeypatch.setattr(client, "_request", lost)
+    with pytest.raises(ValueError, match="미확정"):
+        submit()
+    monkeypatch.setattr(client, "REMOTE_QUEUE", RecoveryQueue())
+    monkeypatch.setattr(client, "_request", original)
+    # 같은 기간과 운영자라도 이전 완료 실행으로 새 요청을 해제할 수 없다.
+    owner = posts[0]["operator_key"]
+    runs.append(entry(10, TODAY, owner.split(".")[0], "completed", minutes=10))
+    for day, user in [
+        (TODAY, ADMIN),
+        (TODAY, OTHER),
+        (TODAY - timedelta(days=1), ADMIN),
+    ]:
+        with pytest.raises(ValueError, match="미확정"):
+            submit(day, user)
+    runs.append(entry(11, TODAY, owner, "in_progress"))
+    ticket = submit()
+    assert ticket.duplicate and ticket.run_id == 11 and len(posts) == 1
+    runs[-1]["status"] = "completed"
+    runs[-1]["created_at"] = (datetime.now(KST) - timedelta(minutes=6)).isoformat()
+    assert not submit().duplicate and len(posts) == 2
+
+
+def test_restart_before_history_visible_reuses_acknowledged_id(api, monkeypatch):
+    _, posts = api
+    assert not submit().duplicate
+    monkeypatch.setattr(client, "REMOTE_QUEUE", RecoveryQueue())
+    repeat = submit()
+    assert repeat.duplicate and repeat.run_id == 1 and len(posts) == 1
+
+
+def test_explicit_rejection_releases_pending(api, monkeypatch):
+    original = client._request
+
+    def rejected(url, payload=None):
+        if payload:
+            raise recovery_queue.DispatchRejected("거절")
+        return original(url)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "_request", rejected)
+        with pytest.raises(ValueError, match="거절"):
+            submit()
+    assert not submit().duplicate
+
+
+def test_drive_reservation_failure_prevents_post(api, monkeypatch, store):
+    from ai_backend.drive.auth import DriveError
+
+    _, posts = api
+    monkeypatch.setattr(
+        store, "append_json", Mock(side_effect=DriveError("접수 저장 실패"))
+    )
+    with pytest.raises(DriveError):
+        submit()
+    assert not posts
 
 
 def test_waiting_limit_excludes_running_and_weather(api):
