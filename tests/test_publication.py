@@ -119,7 +119,7 @@ def test_cleanup_failure_keeps_completed_group_readable(
     assert manifest(folder / "manifest.json")["region"] == "daejeon"
     assert (folder / inputs[0].name).read_bytes() == b"new"
     assert len(leftovers) == 1
-    assert leftovers[0].parent == folder.parent
+    assert leftovers[0].parent == folder
     assert str(leftovers[0]) in caplog.text
     if overwrite:
         assert (leftovers[0] / "old" / inputs[0].name).read_bytes() == b"old"
@@ -193,6 +193,51 @@ def test_single_month_respects_folder_lock_with_another_writer(tmp_path, inputs)
     assert not folder.exists()
 
 
+@pytest.mark.parametrize("count", [1, 3])
+def test_existing_output_does_not_write_to_parent(tmp_path, inputs, monkeypatch, count):
+    folder = tmp_path / "out"
+    folder.mkdir()
+    for source in inputs:
+        (folder / source.name).write_bytes(b"old")
+    original_open, original_rename = Path.open, Path.rename
+
+    # Windows에서도 상위 폴더에 잠금 파일 생성과 백업 이동이 금지된 상황을 재현한다.
+    def restricted_open(path, mode="r", *args, **kwargs):
+        if path.parent == tmp_path and any(flag in mode for flag in "awx+"):
+            raise PermissionError("parent is read-only")
+        return original_open(path, mode, *args, **kwargs)
+
+    def restricted_rename(path, dest):
+        if dest.parent == tmp_path:
+            raise PermissionError("parent is read-only")
+        return original_rename(path, dest)
+
+    monkeypatch.setattr(Path, "open", restricted_open)
+    monkeypatch.setattr(Path, "rename", restricted_rename)
+    publish(inputs[:count], folder, True)
+    assert all((folder / p.name).read_bytes() == b"new" for p in inputs[:count])
+    assert not (folder / publication.PENDING).exists()
+
+
+def test_existing_output_serializes_different_writer_locks(
+    tmp_path, inputs, monkeypatch
+):
+    folder = tmp_path / "out"
+    folder.mkdir()
+    copy = publication.shutil.copyfile
+
+    def concurrent_publish(source, dest):
+        if source == inputs[0]:
+            with pytest.raises(FileExistsError):
+                publish(inputs[1:2], folder, True, lock_name=".other.lock")
+        return copy(source, dest)
+
+    monkeypatch.setattr(publication.shutil, "copyfile", concurrent_publish)
+    publish(inputs[:1], folder, False)
+    assert not (folder / inputs[1].name).exists()
+    publish(inputs[1:2], folder, False, lock_name=".other.lock")
+
+
 def test_single_month_replaces_in_place_or_keeps_original(
     tmp_path, inputs, monkeypatch
 ):
@@ -211,4 +256,8 @@ def test_single_month_replaces_in_place_or_keeps_original(
     with pytest.raises(OSError, match="replace failed"):
         publish(inputs[:1], folder, True)
     assert target.read_bytes() == b"old"
-    assert {p.name for p in folder.iterdir()} == {target.name, ".rental_10min.lock"}
+    assert {p.name for p in folder.iterdir()} == {
+        target.name,
+        ".rental_10min.lock",
+        publication.PUBLISH_LOCK,
+    }

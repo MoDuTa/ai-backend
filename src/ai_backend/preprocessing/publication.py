@@ -10,6 +10,7 @@ from uuid import uuid4
 from ai_backend.preprocessing.output_lock import output_lock
 
 PENDING = ".publication-pending"
+PUBLISH_LOCK = ".publish.lock"
 LOG = logging.getLogger(__name__)
 
 
@@ -52,80 +53,84 @@ def publish_group(
     """키는 결과 폴더 기준 상대 경로입니다. 기존 폴더의 다른 월과 파일은 보존합니다."""
     folder = folder.absolute()
     if not files or any(
-        key.is_absolute() or ".." in key.parts or not key.name or PENDING in key.parts
+        key.is_absolute()
+        or not key.name
+        or any(part in {"..", PENDING, PUBLISH_LOCK, lock_name} for part in key.parts)
         for key in files
     ):
         raise ValueError("게시할 파일 경로를 확인하세요.")
-    folder.parent.mkdir(parents=True, exist_ok=True)
-    # 새 폴더를 만들기 전부터 동일한 잠금 객체를 사용합니다.
-    with output_lock(folder.parent / f".{folder.name}.publish.lock"):
-        if not folder.exists():
-            with TemporaryDirectory(dir=folder.parent, prefix=".publish-") as tmp:
-                ready = Path(tmp) / "ready"
-                _stage(files, ready)
-                ready.rename(folder)
-            return
-
-        # 이전 정제기와도 잠금을 공유합니다. 잠금 파일은 실행 종료 후에도 남습니다.
-        with output_lock(folder / lock_name):
-            pending = folder / PENDING
-            keys = {key.as_posix() for key in files}
-            if pending.exists():
-                _restore(folder, pending, keys)
-            existing = {}
-            for key in files:
-                target = folder / key
-                if (
-                    not target.resolve().is_relative_to(folder.resolve())
-                    or target.is_symlink()
-                ):
-                    raise ValueError(f"잘못된 게시 경로: {key}")
-                if target.exists() and (not overwrite or not target.is_file()):
-                    raise FileExistsError(
-                        f"이미 저장된 결과: {target}. 교체하려면 --overwrite"
-                    )
-                existing[key.as_posix()] = target.exists()
-
-            # 한 달도 같은 잠금과 복구 검사를 거친 뒤 기존 파일을 한 번에 교체합니다.
-            if len(files) == 1:
-                key = next(iter(files))
-                target = folder / key
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with TemporaryDirectory(dir=target.parent, prefix=".publish-") as tmp:
+    if not folder.exists():
+        # 최초 생성만 상위 폴더에서 잠근다. 잠금 획득 전에 다른 게시가 끝났을 수 있다.
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        with output_lock(folder.parent / f".{folder.name}.publish.lock"):
+            if not folder.exists():
+                with TemporaryDirectory(dir=folder.parent, prefix=".publish-") as tmp:
                     ready = Path(tmp) / "ready"
-                    shutil.copyfile(files[key], ready)
-                    ready.replace(target)
+                    _stage(files, ready)
+                    ready.rename(folder)
                 return
 
-            # 다중 파일 교체는 manifest를 마지막에 수행하고 완료 전까지 읽기를 막습니다.
-            pending.mkdir()
-            try:
-                ready = pending / "ready"
-                _stage(files, ready)
-                journal = pending / "changes.json"
-                temp = pending / "changes.tmp"
-                temp.write_text(json.dumps(existing), encoding="utf8")
-                temp.replace(journal)
-                for key in sorted(files, key=lambda k: k.name == "manifest.json"):
-                    target = folder / key
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if existing[key.as_posix()]:
-                        backup = pending / "old" / key
-                        backup.parent.mkdir(parents=True, exist_ok=True)
-                        target.replace(backup)
-                    (ready / key).replace(target)
-                # 복구 기록과 백업을 함께 옮기는 순간부터 새 결과를 읽을 수 있다.
-                # 이동에 실패하면 저널이 그대로 남아 이전 판본으로 복구할 수 있다.
-                cleanup = folder.parent / f".publish-cleanup-{uuid4().hex}"
-                pending.rename(cleanup)
-            except BaseException:
-                if pending.exists():
-                    _restore(folder, pending, keys)
-                raise
-            try:
-                shutil.rmtree(cleanup)
-            except OSError as exc:
-                LOG.warning("게시 완료 후 백업 정리 실패: %s (%s)", cleanup, exc)
+    # 기존 출력은 상위 폴더 권한에 의존하지 않고, 정제기 이름이 달라도 직렬화한다.
+    # 이전 정제기와도 잠금을 공유합니다. 잠금 파일은 실행 종료 후에도 남습니다.
+    with output_lock(folder / PUBLISH_LOCK), output_lock(folder / lock_name):
+        pending = folder / PENDING
+        keys = {key.as_posix() for key in files}
+        if pending.exists():
+            _restore(folder, pending, keys)
+        existing = {}
+        for key in files:
+            target = folder / key
+            if (
+                not target.resolve().is_relative_to(folder.resolve())
+                or target.is_symlink()
+            ):
+                raise ValueError(f"잘못된 게시 경로: {key}")
+            if target.exists() and (not overwrite or not target.is_file()):
+                raise FileExistsError(
+                    f"이미 저장된 결과: {target}. 교체하려면 --overwrite"
+                )
+            existing[key.as_posix()] = target.exists()
+
+        # 한 달도 같은 잠금과 복구 검사를 거친 뒤 기존 파일을 한 번에 교체합니다.
+        if len(files) == 1:
+            key = next(iter(files))
+            target = folder / key
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=target.parent, prefix=".publish-") as tmp:
+                ready = Path(tmp) / "ready"
+                shutil.copyfile(files[key], ready)
+                ready.replace(target)
+            return
+
+        # 다중 파일 교체는 manifest를 마지막에 수행하고 완료 전까지 읽기를 막습니다.
+        pending.mkdir()
+        try:
+            ready = pending / "ready"
+            _stage(files, ready)
+            journal = pending / "changes.json"
+            temp = pending / "changes.tmp"
+            temp.write_text(json.dumps(existing), encoding="utf8")
+            temp.replace(journal)
+            for key in sorted(files, key=lambda k: k.name == "manifest.json"):
+                target = folder / key
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if existing[key.as_posix()]:
+                    backup = pending / "old" / key
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    target.replace(backup)
+                (ready / key).replace(target)
+            # 복구 기록과 백업을 함께 옮기는 순간부터 새 결과를 읽을 수 있다.
+            # 이동에 실패하면 저널이 그대로 남아 이전 판본으로 복구할 수 있다.
+            cleanup = folder / f".publish-cleanup-{uuid4().hex}"
+            pending.rename(cleanup)
+        except BaseException:
+            if pending.exists():
+                _restore(folder, pending, keys)
+            raise
+        try:
+            shutil.rmtree(cleanup)
+        except OSError as exc:
+            LOG.warning("게시 완료 후 백업 정리 실패: %s (%s)", cleanup, exc)
 
 
 def _stage(files: dict[Path, Path], ready: Path) -> None:

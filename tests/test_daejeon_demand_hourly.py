@@ -100,6 +100,9 @@ def test_monthly_manifest_and_stage_three_check(tmp_path):
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps(info), encoding="utf8")
     dest = tmp_path / "hourly"
+    dest.mkdir()
+    (dest / ".publish.lock").touch()
+    (dest / ".daejeon_hourly.lock").touch()
     report = run(tmp_path, dest, "2024-02", "2024-02")
     result = report["outputs"][source.name]
     assert result["rows"] == 696
