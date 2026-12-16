@@ -11,11 +11,12 @@ from tempfile import TemporaryDirectory
 
 from ai_backend.collection.audit import inventory_slots
 from ai_backend.collection.publish_status import Drive, rclone
-from ai_backend.collection.realtime import collect_plan, tasks
+from ai_backend.collection.realtime import collect_plan, expired_observation, tasks
 from ai_backend.collection.sources import KST
 from ai_backend.collection.time_limit import remaining_seconds, time_limit
 
 GRIDS = Path(__file__).with_name("grids.csv")
+WEATHER_WINDOW = timedelta(hours=24)
 LABELS = {
     "seoul/inventory": "서울 10분 재고",
     "daejeon/inventory": "대전 10분 재고",
@@ -33,6 +34,35 @@ def check_dates(start, end, today):
         raise ValueError(
             "오늘을 포함한 최근 7일 안에서 시작일과 종료일을 선택해 주세요."
         )
+
+
+def _weather_tasks(day, now, grids, *, since=None):
+    """정기 수집과 같은 발표분을 계산하되 업로드에 10분의 여유를 둔다."""
+    for hour in range(24):
+        base = datetime(day.year, day.month, day.day, hour, tzinfo=KST)
+        if since is not None and base < since:
+            continue
+        for kind, minute in (("weather", 52), ("forecast", 22)):
+            if kind == "forecast" and hour % 3 != 2:
+                continue
+            scheduled = base.replace(minute=minute)
+            if scheduled + timedelta(minutes=10) <= now:
+                yield from tasks(kind, scheduled, grids)
+
+
+def recent_weather_plan(now, grids=GRIDS):
+    """실제 실행 시각에서 24시간을 거슬러 올라가 조회 기한이 짧은 실황부터 복구한다."""
+    since = now - WEATHER_WINDOW
+    observations = {}
+    forecasts = {}
+    for day in (since.date(), now.date()):
+        for key, read in _weather_tasks(day, now, grids, since=since):
+            # recover가 입력 순서대로 작업을 제출하므로 실황을 오래된 순으로 먼저 넣는다.
+            if key.startswith("weather/observation/"):
+                observations[key] = read
+            else:
+                forecasts[key] = read
+    return observations | forecasts
 
 
 def plan(start, end, now, grids=GRIDS):
@@ -54,17 +84,7 @@ def plan(start, end, now, grids=GRIDS):
             if key.startswith(f"seoul/hourly_inventory/{day}/"):
                 expected[key] = read
 
-        # 정규 수집과 동일한 발표 회차·격자 계산을 재사용한다.
-        # 10분의 업로드 여유를 둬서 진행 중인 수집을 누락으로 보지 않는다.
-        for hour in range(24):
-            for kind, minute in (("weather", 52), ("forecast", 22)):
-                if kind == "forecast" and hour % 3 != 2:
-                    continue
-                scheduled = datetime(
-                    day.year, day.month, day.day, hour, minute, tzinfo=KST
-                )
-                if scheduled + timedelta(minutes=10) <= now:
-                    expected.update(tasks(kind, scheduled, grids))
+        expected.update(_weather_tasks(day, now, grids))
     return expected
 
 
@@ -182,6 +202,15 @@ def recover(root, expected, now, *, budget_seconds=2400):
         result["attempt_errors"] = failed
         result["deferred"] = sorted(key for key, _ in pending if key not in attempted)
         return result
+    # 계획 시각은 고정하되, 전송·재조회 중 지난 24시간 경계도 반영한다.
+    checked_at = datetime.now(KST)
+    # 코드 10 자체는 파라미터 오류일 수도 있어, 기한이 지난 실황에만 적용한다.
+    expired = {
+        key
+        for key in missing - verified
+        if failed.get(key) == "기상청 응답 오류 10"
+        and expired_observation(key, checked_at)
+    }
     groups = {}
     for prefix, label in LABELS.items():
         keys = {key for key in missing if key.startswith(prefix + "/")}
@@ -191,8 +220,8 @@ def recover(root, expected, now, *, budget_seconds=2400):
         groups[label] = {
             "missing": len(keys),
             "verified": len(keys & verified),
-            "unavailable": sum(expected[k] is None for k in left),
-            "failed": len(left & attempted),
+            "unavailable": sum(expected[k] is None or k in expired for k in left),
+            "failed": len((left & attempted) - expired),
             "deferred": sum(
                 expected[k] is not None and k not in attempted for k in left
             ),
@@ -201,7 +230,9 @@ def recover(root, expected, now, *, budget_seconds=2400):
         "groups": groups,
         "remaining": {
             key: (
-                "과거 조회 불가"
+                "실황 조회 기한 경과 (기상청 응답 오류 10)"
+                if key in expired
+                else "과거 조회 불가"
                 if expected[key] is None
                 else "시간 제한으로 미시도"
                 if key not in attempted
@@ -214,16 +245,35 @@ def recover(root, expected, now, *, budget_seconds=2400):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--start", required=True, type=date.fromisoformat)
-    parser.add_argument("--end", required=True, type=date.fromisoformat)
+    parser.add_argument("--start", type=date.fromisoformat)
+    parser.add_argument("--end", type=date.fromisoformat)
+    parser.add_argument(
+        "--weather-only", action="store_true", help="최근 24시간 기상 자료만 복구"
+    )
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     now = datetime.now(KST)
-    expected = plan(args.start, args.end, now)
+    if args.weather_only:
+        if args.start or args.end:
+            parser.error("--weather-only와 날짜 범위는 함께 지정할 수 없습니다.")
+        since = now - WEATHER_WINDOW
+        start, end = since.date(), now.date()
+        expected = recent_weather_plan(now)
+        period = f"최근 24시간 기상 · {since:%Y-%m-%d %H:%M} ~ {now:%Y-%m-%d %H:%M}"
+    else:
+        if not args.start or not args.end:
+            parser.error("기간 복구에는 --start와 --end가 모두 필요합니다.")
+        start, end = args.start, args.end
+        expected = plan(start, end, now)
+        period = f"{start} ~ {end}"
     result = recover(os.environ["DRIVE_FOLDER_ID"], expected, now)
+    if args.weather_only:
+        result.update(
+            window_start_kst=since.isoformat(), window_end_kst=now.isoformat()
+        )
     result.update(
-        start=str(args.start),
-        end=str(args.end),
+        start=str(start),
+        end=str(end),
         checked_at=datetime.now(KST).isoformat(),
     )
     args.report.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
@@ -236,7 +286,7 @@ def main():
         raise SystemExit(1)
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
-            print(f"### {args.start} ~ {args.end} (KST) Drive 대조 결과", file=out)
+            print(f"### {period} (KST) Drive 대조 결과", file=out)
             print(
                 "| 항목 | 누락 | 복구 확인 | 과거 조회 불가 | 실패 | 미시도 |", file=out
             )

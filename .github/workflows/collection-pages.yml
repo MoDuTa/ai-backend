@@ -1,7 +1,7 @@
 name: 수집 현황 Pages 게시
 on:
   workflow_run:
-    workflows: ["실시간 재고 및 날씨 수집"]
+    workflows: ["실시간 재고 및 날씨 수집", "자동 수집 누락 검사 및 복구"]
     branches: [develop]
     types: [completed]
   push:

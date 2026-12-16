@@ -14,12 +14,16 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
-from ai_backend.collection.time_limit import remaining_seconds
+from ai_backend.collection.time_limit import remaining_seconds, time_limit
 
 KST = timezone(timedelta(hours=9))
 SEOUL = "http://openapi.seoul.go.kr:8088"
 NATIONAL = "https://apis.data.go.kr/B551982/pbdo_v3"
 KMA = "https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0"
+
+# 실황·초단기예보 106페이지를 3개 워커로 처리할 때 업로드 시간도 남긴다.
+WEATHER_PAGE_SECONDS = 60
+WEATHER_RETRY_DELAYS = (1, 2, 4, 8)
 
 
 class SourceError(Exception):
@@ -27,13 +31,13 @@ class SourceError(Exception):
 
 
 def _read_json(opener, url, timeout):
-    """복구 중에는 연결부터 본문 해석까지 같은 마감 시각을 적용한다."""
+    """제한이 있으면 연결부터 본문 해석까지 같은 마감 시각을 적용한다."""
     if remaining_seconds() is None:
         with opener(url, timeout=timeout) as response:
             return json.load(response)
 
     # urlopen의 timeout은 개별 I/O에만 적용된다. 조금씩 계속 오는 응답도
-    # 복구 워커와 보고서 작성을 붙잡지 않도록 HTTP 읽기만 분리한다.
+    # 수집 워커와 보고서 작성을 붙잡지 않도록 HTTP 읽기만 분리한다.
     result = Future()
     response = None
 
@@ -63,8 +67,10 @@ def _read_json(opener, url, timeout):
         raise
 
 
-def fetch(url, open_url=None, *, deadline=None):
-    for attempt in range(3):
+def fetch(url, open_url=None, *, deadline=None, weather=False):
+    # HTTP 연결 실패와 기상청의 일시적인 NO_DATA가 번갈아 와도 한도를 공유한다.
+    delays = WEATHER_RETRY_DELAYS if weather else (1, 2)
+    for attempt in range(len(delays) + 1):
         timeout = min(15, remaining_seconds() or 15)
         if deadline is not None:
             remaining = (deadline - datetime.now(KST)).total_seconds()
@@ -76,18 +82,22 @@ def fetch(url, open_url=None, *, deadline=None):
             received = datetime.now(KST)
             if deadline is not None and received >= deadline:
                 raise SourceError("재고 수집 중 다음 회차 진입")
-            return {"collected_at": received.isoformat(), "response": body}
+            if weather and _weather_code(body) == "03":
+                reason = "기상청 응답 오류 03"
+            else:
+                return {"collected_at": received.isoformat(), "response": body}
         except HTTPError as error:
             reason = f"HTTP {error.code}"
             if error.code != 429 and error.code < 500:
                 break
         except (IncompleteRead, URLError, TimeoutError, OSError, ValueError) as error:
             reason = type(error).__name__
-        if attempt < 2:
+        if attempt < len(delays):
+            delay = delays[attempt]
             left = remaining_seconds()
-            if left is not None and left <= 2**attempt:
-                raise TimeoutError("복구 재시도 시간 부족")
-            time.sleep(2**attempt)
+            if left is not None and left <= delay:
+                raise TimeoutError("수집 재시도 시간 부족")
+            time.sleep(delay)
     raise SourceError(reason)
 
 
@@ -230,6 +240,10 @@ WEATHER = {
 }
 
 
+def _weather_code(payload):
+    return payload.get("response", {}).get("header", {}).get("resultCode")
+
+
 def weather_pages(product, base, nx, ny):
     params = {
         "serviceKey": api_key("DATA_GO_KR_API_KEY"),
@@ -246,12 +260,13 @@ def weather_pages(product, base, nx, ny):
     while True:
         page_no = len(pages) + 1
         url = f"{KMA}/{WEATHER[product]}?" + urlencode(params | {"pageNo": page_no})
-        page = fetch(url)
-        response = page["response"].get("response", {})
-        code = response.get("header", {}).get("resultCode")
+        # 이전 페이지는 그대로 두고 현재 격자·발표 시각의 같은 페이지만 재시도한다.
+        with time_limit(time.monotonic() + WEATHER_PAGE_SECONDS):
+            page = fetch(url, weather=True)
+        code = _weather_code(page["response"])
         if code != "00":
             raise SourceError(f"기상청 응답 오류 {code}")
-        body = response["body"]
+        body = page["response"]["response"]["body"]
         if total is None:
             total = int(body["totalCount"])
         if (
