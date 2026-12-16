@@ -18,6 +18,8 @@ from ai_backend.ui.platform_tabs import platform_tabs
 from ai_backend.ui.remote_auth import RemoteAuth
 from ai_backend.ui.remote_data import data_panel, generation
 from ai_backend.ui.remote_jobs import Actions
+from ai_backend.ui.training_settings_form import training_settings_form
+from ai_backend.ui.training_settings_state import TrainingSettingsState
 
 KST = timezone(timedelta(hours=9))
 STATES = {
@@ -29,6 +31,8 @@ STATES = {
 }
 STYLE = """
 <style>
+:root {--line:#dfe8eb;--mint:#e8f7f3}
+.remote-card .model-settings h2 {font-size:18px;font-weight:bold;line-height:1.4}
 body {background:#eff4f5;color:#142837;font-family:'Malgun Gothic',sans-serif}
 .nicegui-content {padding:0;gap:0}
 .remote-bar {width:100%;background:white;border-bottom:1px solid #dfe8eb}
@@ -87,6 +91,11 @@ def history_rows(records):
                 ui.label(request.job_id).classes("text-xs")
                 if training:
                     ui.label(profile_label(training.profile))
+                    ui.label(f"평가 기준 · {training.metric.upper()}")
+                    if training.description:
+                        ui.label(training.description)
+                    if training.settings:
+                        ui.code(str(training.settings))
                     ui.label("학습 · " + ", ".join(training.training_months))
                     ui.label("검증 · " + ", ".join(training.validation_months))
                 if status.result:
@@ -142,6 +151,10 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
         submit.set_enabled(not busy and (pending is not None or can_send))
         for control in controls:
             control.set_enabled(not busy and pending is None)
+        settings_box.props(
+            "inert" if busy or pending else "",
+            remove="" if busy or pending else "inert",
+        )
         reload_data.set_enabled(not busy and pending is None)
         reload_jobs.set_enabled(not busy and bool(worker.value))
 
@@ -217,7 +230,10 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             if pending is None:
                 training = Training(
                     profile=profile.value,
-                    algorithm=algorithm.value,
+                    algorithm=settings.algorithm,
+                    settings=settings.resolved() if settings.mode == "custom" else None,
+                    description=description.value,
+                    metric=metric.value,
                     training_months=tuple(sorted(train.value)),
                     validation_months=tuple(sorted(validate.value)),
                     title=title.value,
@@ -231,10 +247,11 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             train.set_value([])
             validate.set_value([])
             title.set_value("")
+            description.set_value("")
             await refresh_jobs()
         except ValidationError:
-            feedback.set_text("제목과 학습·검증 월을 확인하세요.")
-        except DriveError as exc:
+            feedback.set_text("제목과 설명, 학습·검증 월, 설정을 확인하세요.")
+        except (ValueError, DriveError) as exc:
             feedback.set_text(str(exc))
         finally:
             submit.props(remove="loading")
@@ -297,9 +314,15 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 .mark("request-validate")
                 .props("outlined dense use-chips clearable")
             )
-            algorithm = ui.select(
-                ALGORITHM_LABELS, value="lightgbm", label="알고리즘 · 기본 설정"
+            description = ui.textarea("실행 설명").props("outlined dense maxlength=500")
+            metric = ui.select(
+                {key: key.upper() for key in ("mae", "rmse", "mse")},
+                value="mae",
+                label="평가 기준",
             ).props("outlined dense")
+            settings = TrainingSettingsState()
+            with ui.column().classes("w-full items-stretch") as settings_box:
+                training_settings_form(settings, update_form, allow_tuning=False)
             hint = ui.label().classes("remote-small")
             submit = ui.button("학습 요청 등록", icon="send", on_click=send).classes(
                 "w-full"
@@ -326,7 +349,7 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 lambda: Preview(region=region.value, file=(files.value or [""])[0]),
             )
     generation(actions, region, _labels, files, file_actions, _build_actions)
-    controls = [worker, title, profile, train, validate, algorithm]
+    controls = [worker, title, profile, train, validate, metric, description]
     worker.on_value_change(refresh)
     profile.on_value_change(select_profile)
     for field in (train, validate):

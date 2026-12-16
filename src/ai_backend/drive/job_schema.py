@@ -53,6 +53,18 @@ class Training(Record):
     training_months: tuple[Month, ...] = Field(min_length=1)
     validation_months: tuple[Month, ...] = Field(min_length=1)
     title: str = ""
+    description: str = Field(default="", max_length=500, pattern=r"^[^\x00]*$")
+    metric: Literal["mae", "rmse", "mse"] = "mae"
+    settings: dict[str, int | float | str | bool | None] | None = None
+
+    @field_validator("settings")
+    @classmethod
+    def validate_settings(cls, value, info):
+        from ai_backend.training.training_settings import resolve_training_settings
+
+        if value is not None and "algorithm" in info.data:
+            return resolve_training_settings(info.data["algorithm"], value)
+        return value
 
     @field_validator("title")
     @classmethod

@@ -1,11 +1,15 @@
 """Validated Optuna search spaces shared by all four regression targets of a study."""
 
+from __future__ import annotations
+
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
-from optuna.trial import Trial
+if TYPE_CHECKING:
+    from optuna.trial import Trial
 
 from ai_backend.training.settings_schema import NumericSetting
 from ai_backend.training.training_settings import (
