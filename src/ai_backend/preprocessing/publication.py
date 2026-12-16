@@ -4,6 +4,8 @@ import argparse
 import json
 import logging
 import shutil
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -130,6 +132,31 @@ def recover_publication(folder: Path) -> bool:
         return True
 
 
+@contextmanager
+def _staging_directory(parent: Path):
+    """이름 변경이 끝나면 게시가 확정된다. 정리 오류가 게시 결과를 바꾸지 않게 한다."""
+    staging = TemporaryDirectory(dir=parent, prefix=".publish-")
+    try:
+        yield Path(staging.name) / "ready"
+    finally:
+        try:
+            staging.cleanup()
+        except OSError as exc:
+            LOG.warning("게시 임시 폴더 정리 실패: %s (%s)", staging.name, exc)
+
+
+def _commit_directory(source: Path, destination: Path) -> None:
+    """Windows에서 폴더 핸들이 일시적으로 남아 있는 경우에만 짧게 재시도한다."""
+    for delay in (0.05, 0.1, 0.2, None):
+        try:
+            source.rename(destination)
+            return
+        except PermissionError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(delay)
+
+
 def publish_group(
     files: dict[Path, Path], folder: Path, overwrite: bool, lock_name: str
 ) -> None:
@@ -142,10 +169,9 @@ def publish_group(
         folder.parent.mkdir(parents=True, exist_ok=True)
         with output_lock(folder.parent / f".{folder.name}.publish.lock"):
             if not folder.exists():
-                with TemporaryDirectory(dir=folder.parent, prefix=".publish-") as tmp:
-                    ready = Path(tmp) / "ready"
+                with _staging_directory(folder.parent) as ready:
                     _stage(files, ready)
-                    ready.rename(folder)
+                    _commit_directory(ready, folder)
                 return
 
     # 기존 출력은 상위 폴더 권한에 의존하지 않고, 정제기 이름이 달라도 직렬화한다.
@@ -174,8 +200,7 @@ def publish_group(
             key = next(iter(files))
             target = folder / key
             target.parent.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(dir=target.parent, prefix=".publish-") as tmp:
-                ready = Path(tmp) / "ready"
+            with _staging_directory(target.parent) as ready:
                 shutil.copyfile(files[key], ready)
                 ready.replace(target)
             return
@@ -200,7 +225,7 @@ def publish_group(
             # 복구 기록과 백업을 함께 옮기는 순간부터 새 결과를 읽을 수 있다.
             # 이동에 실패하면 저널이 그대로 남아 이전 판본으로 복구할 수 있다.
             cleanup = folder / f".publish-cleanup-{uuid4().hex}"
-            pending.rename(cleanup)
+            _commit_directory(pending, cleanup)
         except BaseException:
             # 호출자에게는 게시 오류를 전달하고 복구 실패는 별도로 기록한다.
             try:

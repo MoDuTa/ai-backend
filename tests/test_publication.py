@@ -238,6 +238,14 @@ def test_existing_output_does_not_write_to_parent(tmp_path, inputs, monkeypatch,
     for source in inputs:
         (folder / source.name).write_bytes(b"old")
     original_open, original_rename = Path.open, Path.rename
+    original_temp = publication.TemporaryDirectory
+    staging_parents = []
+
+    def restricted_temp(*args, **kwargs):
+        parent = Path(kwargs["dir"])
+        assert parent == folder
+        staging_parents.append(parent)
+        return original_temp(*args, **kwargs)
 
     # Windows에서도 상위 폴더에 잠금 파일 생성과 백업 이동이 금지된 상황을 재현한다.
     def restricted_open(path, mode="r", *args, **kwargs):
@@ -252,7 +260,10 @@ def test_existing_output_does_not_write_to_parent(tmp_path, inputs, monkeypatch,
 
     monkeypatch.setattr(Path, "open", restricted_open)
     monkeypatch.setattr(Path, "rename", restricted_rename)
+    monkeypatch.setattr(publication, "TemporaryDirectory", restricted_temp)
     publish(inputs[:count], folder, True)
+    if count == 1:
+        assert staging_parents == [folder]
     assert all((folder / p.name).read_bytes() == b"new" for p in inputs[:count])
     assert not (folder / publication.PENDING).exists()
 
@@ -371,3 +382,76 @@ def test_invalid_journal_preserves_backup(tmp_path, journal):
     with pytest.raises(ValueError):
         publication.recover_publication(folder)
     assert backup.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("commit_fails", [False, True])
+def test_staging_cleanup_error_does_not_change_publication_result(
+    tmp_path, inputs, monkeypatch, caplog, existing, commit_fails
+):
+    folder = tmp_path / "out"
+    target = folder / inputs[0].name
+    if existing:
+        folder.mkdir()
+        target.write_bytes(b"old")
+    staging_dirs = []
+
+    def fail_cleanup(staging):
+        staging_dirs.append(staging.name)
+        raise PermissionError("cleanup denied")
+
+    def fail_commit(*args):
+        raise OSError("commit failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(publication.TemporaryDirectory, "cleanup", fail_cleanup)
+        if commit_fails:
+            patch.setattr(Path, "replace" if existing else "rename", fail_commit)
+            with pytest.raises(OSError, match="commit failed"):
+                publish(inputs[:1], folder, True)
+            if existing:
+                assert target.read_bytes() == b"old"
+            else:
+                assert not folder.exists()
+        else:
+            publish(inputs[:1], folder, True)
+            assert target.read_bytes() == b"new"
+    assert len(staging_dirs) == 1
+    assert staging_dirs[0] in caplog.text and "cleanup denied" in caplog.text
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_directory_commit_retries_only_transient_windows_errors(
+    tmp_path, inputs, monkeypatch, existing, persistent
+):
+    folder = tmp_path / "out"
+    if existing:
+        folder.mkdir()
+        for source in inputs:
+            (folder / source.name).write_bytes(b"old")
+    rename = Path.rename
+    attempts = []
+
+    def blocked(path, dest):
+        attempts.append(path)
+        if persistent or len(attempts) == 1:
+            error = PermissionError("directory busy")
+            error.winerror = 5 if existing else 32
+            raise error
+        return rename(path, dest)
+
+    monkeypatch.setattr(Path, "rename", blocked)
+    if persistent:
+        with pytest.raises(PermissionError, match="directory busy"):
+            publish(inputs, folder, True)
+        assert len(attempts) == 4
+        if existing:
+            assert all((folder / p.name).read_bytes() == b"old" for p in inputs)
+        else:
+            assert not folder.exists()
+    else:
+        publish(inputs, folder, True)
+        assert 2 <= len(attempts) <= 4
+        assert all((folder / p.name).read_bytes() == b"new" for p in inputs)
+    assert not (folder / publication.PENDING).exists()
