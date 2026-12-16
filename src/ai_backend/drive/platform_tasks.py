@@ -163,6 +163,10 @@ def execute(worker, notify):
 
     request = worker.active.request
     task = request.operation
+    if task.action in ("workflow", "resume"):
+        from .remote_workflow import run
+
+        return run(worker, task, notify)
     if isinstance(task, Evaluate):
         return evaluate(worker, task, notify)
     if isinstance(task, Tune):

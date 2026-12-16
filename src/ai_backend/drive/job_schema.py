@@ -201,10 +201,46 @@ class Evaluate(Record):
         return self
 
 
+class Pipeline(Record):
+    action: Literal["workflow"] = "workflow"
+    training_months: tuple[Month, ...] = Field(min_length=1, max_length=120)
+    validation_months: tuple[Month, ...] = Field(min_length=1, max_length=120)
+    algorithm: str
+    features: tuple[FeatureId, ...] = Field(max_length=80)
+    prepare_missing: bool = False
+    settings: dict | None = None
+    metric: Literal["mae", "rmse", "mse"] = "mae"
+    trials: int | None = None
+    space: dict | None = None
+
+    @model_validator(mode="after")
+    def check_configuration(self):
+        spec = Training(
+            profile="features-base",
+            algorithm=self.algorithm,
+            settings=self.settings,
+            training_months=self.training_months,
+            validation_months=self.validation_months,
+        )
+        if self.trials is not None or self.space is not None:
+            Tune(training=spec, trials=self.trials, space=self.space)
+        if len(self.features) != len(set(self.features)):
+            raise ValueError("피처 중복을 확인하세요.")
+        return self
+
+
+class Resume(Record):
+    action: Literal["resume"] = "resume"
+    job_id: JobId
+
+
 Operation = Annotated[
-    Preview | Build | Register | Tune | Evaluate, Field(discriminator="action")
+    Preview | Build | Register | Tune | Evaluate | Pipeline | Resume,
+    Field(discriminator="action"),
 ]
 TASK_LABELS = {
+    "workflow": "통합 워크플로우",
+    "resume": "워크플로우 재개",
     "evaluate": "저장 모델 평가",
     "tune": "Optuna 자동 튜닝",
     "build": "월별 학습셋 생성",
