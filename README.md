@@ -668,6 +668,8 @@ uv run --locked python -m ai_backend.features.drive_catalog --drive-root "$drive
 
 **국내 DEM 공유 범위**는 `dem.name`과 `dem.description`입니다. 국내 DEM 원본과 파생 자료는 공유하지 않습니다. NASA SRTM은 지역별 등록 경로와 전용 피처 `srtm_elevation`을 사용합니다. 다른 로컬 전용 자료가 섞이면 해당 결과 전체의 공유가 차단됩니다.
 
+원격 미리보기와 사용자 피처 등록은 서울·대전 SRTM 원본과 정제본의 `manifest.json`이 모두 동기화돼야 합니다. 누락으로 차단됐다면 두 파일이 도착한 뒤 다시 요청하세요.
+
 서울 SRTM 정제본에서 위도 등 일부 열만 사용자 피처로 선택해도 원본·정제본의 `manifest.json`과 Parquet 메타데이터에 표시된 `local_only`를 확인합니다. 하나라도 로컬 전용이면 생성된 월별 학습셋의 Drive 게시를 차단합니다. 이전 버전에서 사용자 피처로 SRTM을 사용한 학습셋은 공유 전에 입력 제한을 확인하고 다시 생성하세요.
 
 - 학습셋을 게시할 때 입력 경로와 확장자(`.img`, `.dem`, `.dt0`~`.dt2`), 월별 manifest, 피처·정답 Parquet의 열과 메타데이터를 확인합니다.

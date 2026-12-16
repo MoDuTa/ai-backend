@@ -33,7 +33,12 @@ def source_path(root, relative, region):
         area = root if region == "seoul" else root / "regions" / region
         reports = (path.with_name("manifest.json"), area / RAW / "manifest.json")
         # 등록된 공개 제품 경로라도 원본 또는 정제본에 명시된 제한은 우선한다.
-        if srtm_local_only(tuple(inside(root, p) for p in reports if p.exists())):
+        reports = tuple(inside(root, p) for p in reports)
+        if not all(p.is_file() for p in reports):
+            raise ValueError(
+                "SRTM 원본·정제본의 manifest.json 동기화 후 다시 요청하세요."
+            )
+        if srtm_local_only(reports):
             raise ValueError("로컬 전용 자료")
     if path.suffix.lower() == ".parquet":
         import pyarrow.parquet as pq

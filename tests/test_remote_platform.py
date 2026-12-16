@@ -138,30 +138,43 @@ def test_remote_srtm_respects_local_only_manifest(pc, region, raw):
     relative = next(x for x in SRTM_TABLES if region in x)
     table = pc.drive / relative
     table.parent.mkdir(parents=True)
-    pq.write_table(pa.table({"station_no": ["sample"], "value": [3]}), table)
-    area = pc.drive if region == "seoul" else pc.drive / "regions" / region
-    report = (area / RAW if raw else table.parent) / "manifest.json"
-    report.parent.mkdir(parents=True, exist_ok=True)
-    report.write_text('{"local_only": true}')
-    preview = Preview(region=region, file=relative)
-    for task in (
-        preview,
-        Register(
-            region=region,
-            files=(relative,),
-            label="입력",
-            scope="station",
-            keys=("station_no",),
-            available_column="time",
-            values=("value",),
-            max_age_minutes=60,
+    pq.write_table(
+        pa.table(
+            {"station_no": ["100"], "time": ["2024-01-01 00:00:00"], "value": [3]}
         ),
-    ):
-        req = enqueue(pc, task)
-        assert pc.poll() == "failed"
-        assert pc.store.get(pc.id, req.job_id)[1].result is None
+        table,
+    )
+    area = pc.drive if region == "seoul" else pc.drive / "regions" / region
+    (area / RAW).mkdir(parents=True, exist_ok=True)
+    report = (area / RAW if raw else table.parent) / "manifest.json"
+    other = (table.parent if raw else area / RAW) / "manifest.json"
+    other.write_text('{"local_only": false}')
+    preview = Preview(region=region, file=relative)
+    registration = Register(
+        region=region,
+        files=(relative,),
+        label="입력",
+        scope="station",
+        keys=("station_no",),
+        available_column="time",
+        values=("value",),
+        max_age_minutes=60,
+    )
+    for missing in (True, False):
+        if not missing:
+            report.write_text('{"local_only": true}')
+        for task in (preview, registration):
+            req = enqueue(pc, task)
+            assert pc.poll() == "failed"
+            assert pc.store.get(pc.id, req.job_id)[1].result is None
+        assert not list(
+            (pc.drive / "regions" / region / "config" / "custom_features").glob(
+                "*.json"
+            )
+        )
     report.write_text('{"local_only": false}')
     assert execute(pc, preview)[1]["row"]["value"] == "3"
+    assert execute(pc, registration)[1]["feature_id"].startswith("custom_")
 
 
 def test_features_and_build(pc):
