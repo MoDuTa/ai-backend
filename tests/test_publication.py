@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -110,6 +111,8 @@ def test_restore_error_preserves_original_failure_and_allows_retry(
     assert "backup locked" in caplog.text
     assert str(journal) in caplog.text
     assert journal.is_file()
+    assert not (pending / "old" / inputs[0].name).exists()
+    assert (folder / inputs[0].name).read_bytes() == b"old"
     assert (pending / "old" / inputs[1].name).read_bytes() == b"old"
 
     # 같은 목록으로 재시도하면 남은 백업부터 복구하고 덮어쓰기 정책을 적용한다.
@@ -201,7 +204,7 @@ def test_single_month_cannot_bypass_interrupted_group(tmp_path, overwrite):
     pending = folder / publication.PENDING
     (pending / "old").mkdir(parents=True)
     journal = pending / "changes.json"
-    changes = json.dumps({p.name: True for p in months})
+    changes = json.dumps({p.name: hashlib.sha256(b"old").hexdigest() for p in months})
     journal.write_text(changes, encoding="utf8")
     # 첫 달을 백업한 직후 중단되어 대상 경로에 아직 파일이 없는 상태.
     backup = pending / "old" / months[0].name
@@ -312,6 +315,107 @@ def test_single_month_replaces_in_place_or_keeps_original(
     }
 
 
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_damaged_backup_blocks_entire_recovery(tmp_path, monkeypatch, capsys, damage):
+    # 2월을 먼저 등록해 1월의 오류를 찾기 전에 2월을 되돌리지 않는지 확인한다.
+    folder = tmp_path / "out"
+    folder.mkdir()
+    pending = folder / publication.PENDING
+    jan, feb = "2024-01.parquet", "2024-02.parquet"
+    files = []
+    for name in (feb, jan):
+        (folder / name).write_bytes(b"old-" + name.encode())
+        source = tmp_path / name
+        source.write_bytes(b"new-" + name.encode())
+        files.append(source)
+
+    def interrupt_commit(source, destination):
+        assert source == pending
+        backup = pending / "old" / jan
+        if damage == "missing":
+            backup.rename(tmp_path / "saved-jan")
+        else:
+            backup.write_bytes(b"corrupt")
+        raise OSError("commit interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(publication, "commit_directory", interrupt_commit)
+        with pytest.raises(OSError, match="commit interrupted"):
+            publish(files, folder, True)
+
+    def check_preserved():
+        for source in files:
+            assert (folder / source.name).read_bytes() == source.read_bytes()
+        assert (pending / "changes.json").is_file()
+        assert (pending / "old" / feb).read_bytes() == b"old-" + feb.encode()
+
+    check_preserved()
+    with pytest.raises(ValueError, match=jan):
+        publish(files, folder, True)
+    check_preserved()
+    monkeypatch.setattr("sys.argv", ["publication", "--recover", str(folder)])
+    with pytest.raises(SystemExit) as error:
+        publication.main()
+    assert error.value.code == 2
+    captured = capsys.readouterr()
+    assert jan in captured.err and "복구 완료" not in captured.out
+    check_preserved()
+
+    # 올바른 백업을 되찾으면 같은 기록으로 전체를 복구할 수 있다.
+    (pending / "old" / jan).write_bytes(b"old-" + jan.encode())
+    assert publication.recover_publication(folder)
+    assert not pending.exists()
+    for name in (jan, feb):
+        assert (folder / name).read_bytes() == b"old-" + name.encode()
+
+
+def test_legacy_journal_requires_backup_for_existing_file(tmp_path):
+    folder = tmp_path / "out"
+    pending = folder / publication.PENDING
+    (pending / "old").mkdir(parents=True)
+    journal = pending / "changes.json"
+    journal.write_text(json.dumps({"feb": True, "jan": True}))
+    (pending / "old" / "feb").write_bytes(b"old-feb")
+    (folder / "jan").write_bytes(b"new-jan")
+    (folder / "feb").write_bytes(b"new-feb")
+    with pytest.raises(ValueError, match="jan"):
+        publication.recover_publication(folder)
+    assert journal.is_file()
+    assert (pending / "old" / "feb").read_bytes() == b"old-feb"
+    assert (folder / "feb").read_bytes() == b"new-feb"
+    assert (folder / "jan").read_bytes() == b"new-jan"
+
+
+def test_interrupted_legacy_recovery_can_resume(tmp_path, monkeypatch):
+    folder = tmp_path / "out"
+    pending = folder / publication.PENDING
+    old = pending / "old"
+    old.mkdir(parents=True)
+    journal = pending / "changes.json"
+    journal.write_text(json.dumps({"jan": True, "feb": True}))
+    for month in ("jan", "feb"):
+        (old / month).write_bytes(b"old")
+        (folder / month).write_bytes(b"new")
+
+    replace = Path.replace
+
+    def interrupt_second_month(path, dest):
+        if path == old / "feb":
+            raise PermissionError("locked")
+        return replace(path, dest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt_second_month)
+        with pytest.raises(PermissionError, match="locked"):
+            publication.recover_publication(folder)
+
+    assert not (old / "jan").exists()
+    assert (folder / "jan").read_bytes() == b"old"
+    assert publication.recover_publication(folder)
+    assert (folder / "feb").read_bytes() == b"old"
+    assert not pending.exists()
+
+
 def test_recover_without_sources_then_publish_one_month(tmp_path, monkeypatch, capsys):
     folder = tmp_path / "out"
     pending = folder / publication.PENDING
@@ -369,7 +473,14 @@ def test_recovery_validates_all_paths_before_changing_anything(tmp_path, bad):
 
 
 @pytest.mark.parametrize(
-    "journal", [None, '{"first":false}', '{"first":true,"first":false}', '{"first":1}']
+    "journal",
+    [
+        None,
+        '{"first":false}',
+        '{"first":true,"first":false}',
+        '{"first":1}',
+        '{"first":"invalid"}',
+    ],
 )
 def test_invalid_journal_preserves_backup(tmp_path, journal):
     folder = tmp_path / "out"

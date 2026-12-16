@@ -1,8 +1,10 @@
 """같은 정제 실행에서 나온 파일을 모두 준비한 뒤 함께 게시합니다."""
 
 import argparse
+import hashlib
 import json
 import logging
+import re
 import shutil
 import time
 from contextlib import contextmanager
@@ -31,18 +33,35 @@ def _valid_key(key: Path) -> bool:
     )
 
 
+def _sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _write_journal(pending: Path, changes: dict[Path, str | bool]) -> None:
+    entries = {key.as_posix(): value for key, value in changes.items()}
+    temp = pending / "changes.tmp"
+    temp.write_text(json.dumps(entries), encoding="utf8")
+    temp.replace(pending / "changes.json")
+
+
 def _journal_entries(pairs):
+    # 새 파일은 False, 기존 파일은 교체 전 SHA-256이다. 구버전은 True만 기록했다.
     changes = {}
-    for name, existed in pairs:
+    for name, previous in pairs:
         key = Path(name)
         if (
             not _valid_key(key)
             or key.as_posix() != name
             or key in changes
-            or not isinstance(existed, bool)
+            or not (
+                isinstance(previous, bool)
+                or isinstance(previous, str)
+                and re.fullmatch("[0-9a-f]{64}", previous)
+            )
         ):
             raise ValueError(f"잘못된 복구 기록: {name}")
-        changes[key] = existed
+        changes[key] = previous
     return changes
 
 
@@ -99,22 +118,40 @@ def _restore(folder: Path, pending: Path, keys: set[Path] | None) -> None:
             or (not path.is_dir() and not changes.get(path.relative_to(old)))
         ):
             raise ValueError(f"복구 기록과 다른 백업: {path}")
-    for key, existed in changes.items():
+
+    # 모든 경로와 이전 판본을 먼저 검증한다. 한 파일이라도 불명확하면 아무것도 옮기지 않는다.
+    restore = []
+    remove = []
+    legacy = {}
+    for key, previous in changes.items():
         target = _validate_file(folder, key)
         backup = _validate_file(old, key)
         staged = _validate_file(pending / "ready", key)
-        if existed and not (target or backup):
-            raise ValueError(f"이전 파일과 백업이 모두 없습니다: {key}")
-        if not existed and staged and target:
-            raise ValueError(f"게시 도중 새 파일이 생겼습니다: {key}")
+        if previous is False:
+            if staged and target:
+                raise ValueError(f"게시 도중 새 파일이 생겼습니다: {key}")
+            if target:
+                remove.append(key)
+            continue
 
-    for key, existed in changes.items():
-        target = folder / key
-        backup = old / key
-        if not existed and not (pending / "ready" / key).exists():
-            target.unlink(missing_ok=True)
-        elif backup.is_file():
-            backup.replace(target)
+        if backup:
+            digest = _sha256(old / key)
+            if previous is True:
+                legacy[key] = digest
+            elif digest != previous:
+                raise ValueError(f"교체 전 파일과 백업의 SHA-256이 다릅니다: {key}")
+            restore.append(key)
+        elif previous is True or not target or _sha256(folder / key) != previous:
+            # 교체 전 중단되거나 이미 복원된 파일만 백업 없이 통과할 수 있다.
+            raise ValueError(f"백업이 없고 교체 전 파일을 확인할 수 없습니다: {key}")
+
+    # 구버전 백업도 첫 이동 전에 체크섬을 남겨 복구 도중 중단돼도 재시도할 수 있게 한다.
+    if legacy:
+        _write_journal(pending, changes | legacy)
+    for key in restore:
+        (old / key).replace(folder / key)
+    for key in remove:
+        (folder / key).unlink(missing_ok=True)
     journal.unlink()
     shutil.rmtree(pending)
 
@@ -193,7 +230,7 @@ def publish_group(
                 raise FileExistsError(
                     f"이미 저장된 결과: {target}. 교체하려면 --overwrite"
                 )
-            existing[key.as_posix()] = target.exists()
+            existing[key] = target.exists()
 
         # 한 달도 같은 잠금과 복구 검사를 거친 뒤 기존 파일을 한 번에 교체합니다.
         if len(files) == 1:
@@ -210,14 +247,18 @@ def publish_group(
         try:
             ready = pending / "ready"
             _stage(files, ready)
-            journal = pending / "changes.json"
-            temp = pending / "changes.tmp"
-            temp.write_text(json.dumps(existing), encoding="utf8")
-            temp.replace(journal)
+            # 첫 교체 전에 게시 잠금 안에서 모든 기존 파일의 판본을 기록한다.
+            _write_journal(
+                pending,
+                {
+                    key: _sha256(folder / key) if existing[key] else False
+                    for key in files
+                },
+            )
             for key in sorted(files, key=lambda k: k.name == "manifest.json"):
                 target = folder / key
                 target.parent.mkdir(parents=True, exist_ok=True)
-                if existing[key.as_posix()]:
+                if existing[key]:
                     backup = pending / "old" / key
                     backup.parent.mkdir(parents=True, exist_ok=True)
                     target.replace(backup)
