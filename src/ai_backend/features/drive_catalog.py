@@ -8,11 +8,13 @@ from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 
-from ai_backend.features.regions import SEOUL, is_regional_source, region_root
+from ai_backend.features.regions import DAEJEON, SEOUL, is_regional_source, region_root
 from ai_backend.features.registry import (
+    CATALOG_METADATA,
+    CATALOG_SOURCES,
+    DAEJEON_SOURCES,
     FEATURE_SOURCES,
     GROUP_OUTPUT_COLUMNS,
-    SOURCES,
     Source,
 )
 from ai_backend.features.sharing_policy import NOTICE, restricted, restricted_file
@@ -77,26 +79,38 @@ class Catalog:
     dem: dict
     digest: str | None
     metadata_patterns: tuple[str, ...] = ()
+    region: str = SEOUL
 
     def labels(self):
         # 로컬 빌더가 제공하는 열과 입력 계약이 같을 때만 선택 화면에 적용한다.
+        sources = DAEJEON_SOURCES if self.region == DAEJEON else FEATURE_SOURCES
         return {
             k: group["label"]
             for k, group in self.groups.items()
             if tuple(group["columns"]) == GROUP_OUTPUT_COLUMNS.get(k)
-            and tuple(group["sources"]) == FEATURE_SOURCES.get(k)
+            and tuple(group["sources"]) == sources.get(k)
         }
 
 
 def read_catalog(root, region):
-    defaults = dict(SOURCES) if region == SEOUL else {}
-    empty = Catalog(defaults, {}, {}, None)
+    defaults = dict(CATALOG_SOURCES.get(region, {}))
+    empty = Catalog(defaults, {}, {}, None, tuple(CATALOG_METADATA.get(region, ())), region)
     if root is None:
         return empty
     path = catalog_path(root, region)
     if not path.exists():
         return empty
     return parse_catalog(path.read_bytes(), region, defaults)
+
+
+def restricted_label(key: str, label: str) -> bool:
+    # NASA SRTM 등록 항목의 표시명에 쓰인 '고도'만 허용한다.
+    if key in {
+        "seoul_srtm_raw", "station_srtm", "daejeon_srtm_raw",
+        "daejeon_station_srtm", "srtm_elevation",
+    } and "SRTM" in label:
+        label = label.replace("고도", "")
+    return restricted(label)
 
 
 def parse_catalog(raw, region, defaults):
@@ -116,7 +130,7 @@ def parse_catalog(raw, region, defaults):
                 raise ValueError("자료 유형과 파일 패턴을 확인하세요.")
             for pattern in patterns:
                 safe_pattern(pattern, region)
-            if restricted(key) or restricted(spec["name"]):
+            if restricted(key) or restricted_label(key, spec["name"]):
                 raise ValueError(NOTICE)
             if not all(
                 isinstance(spec[k], str) and spec[k].strip()
@@ -144,7 +158,8 @@ def parse_catalog(raw, region, defaults):
                 not isinstance(group["label"], str)
                 or not cols
                 or not set(deps).issubset(defaults)
-                or any(restricted(x) for x in (key, group["label"], *cols))
+                or restricted_label(key, group["label"])
+                or any(restricted(x) for x in (key, *cols))
             ):
                 raise ValueError(
                     "피처 묶음의 이름·입력 자료·공유 가능한 열을 확인하세요."
@@ -152,7 +167,8 @@ def parse_catalog(raw, region, defaults):
         metadata = tuple(
             safe_pattern(p, region) for p in strings(data.get("metadata_patterns", []))
         )
-        return Catalog(defaults, groups, dem, sha256(raw).hexdigest(), metadata)
+        metadata = tuple(dict.fromkeys((*CATALOG_METADATA.get(region, ()), *metadata)))
+        return Catalog(defaults, groups, dem, sha256(raw).hexdigest(), metadata, region)
     except (AttributeError, KeyError, TypeError, UnicodeError) as exc:
         raise ValueError(f"{region} 공유 카탈로그 형식이 올바르지 않습니다.") from exc
 
@@ -166,7 +182,7 @@ def seed(root: Path, region: str, config: Path):
         paths = [spec["pattern"], *spec.get("additional_patterns", [])]
         if (
             restricted(key)
-            or restricted(spec["name"])
+            or restricted_label(key, spec["name"])
             or any(restricted_file(PurePosixPath(p)) for p in paths)
         ):
             continue
@@ -174,9 +190,11 @@ def seed(root: Path, region: str, config: Path):
         sources[key]["patterns"] = [safe_pattern(p, region) for p in paths]
     groups = {}
     for key, spec in registry.get("features", {}).items():
-        if any(
-            restricted(x) for x in (key, spec["label"], *spec["columns"])
-        ) or not set(spec["sources"]).issubset(sources):
+        if (
+            restricted_label(key, spec["label"])
+            or any(restricted(x) for x in (key, *spec["columns"]))
+            or not set(spec["sources"]).issubset(sources)
+        ):
             continue
         groups[key] = {k: spec[k] for k in ("label", "sources", "columns")}
     data = {
@@ -190,7 +208,7 @@ def seed(root: Path, region: str, config: Path):
         safe_pattern(p, region) for p in registry.get("metadata_patterns", [])
     ]
     encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf8")
-    parse_catalog(encoded, region, dict(SOURCES) if region == SEOUL else {})
+    parse_catalog(encoded, region, dict(CATALOG_SOURCES.get(region, {})))
     dest = catalog_path(root, region)
     dest.parent.mkdir(parents=True, exist_ok=True)
     with output_lock(dest.parent / ".catalog.lock"):

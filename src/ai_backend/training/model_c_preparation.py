@@ -14,6 +14,7 @@ import pyarrow as pa
 from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
+from ai_backend.features import local_data
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.sharing_policy import input_local_only, restricted
 from ai_backend.scratch import check_space, scratch_root
@@ -150,6 +151,8 @@ def prepare_model_c_data(
         local_sources = sources | snapshots
         target_basis = validate_target_basis(local_sources, months)
         columns = feature_columns([local_sources[month][0] for month in months])
+        if ("elevation_m" in columns) != local_data.local_profile(profile):
+            raise ValueError("대여소 고도 열과 로컬 전용 피처 조합이 일치하지 않습니다.")
         with duckdb.connect(
             config={
                 "temp_directory": str(scratch),
