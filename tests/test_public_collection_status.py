@@ -158,3 +158,54 @@ def test_drive_listing_error_preserves_previous_snapshot(tmp_path):
     with pytest.raises(OSError):
         publish_status.publish_day(FailingDrive(), tmp_path, DAY, NOW)
     assert dest.read_text() == before
+
+
+def test_rental_summary_survives_republish_without_raw_trip_fields(tmp_path):
+    report = tmp_path / "321-1.json"
+    report.write_text(
+        json.dumps(
+            {
+                "run": "321-1",
+                "started_at": NOW.isoformat(),
+                "collection": "failure",
+                "upload": "success",
+                "collection_summary": {
+                    "recent_files": 2,
+                    "recent_rows": 123,
+                    "backfill_files": 24,
+                    "backfill_rows": 400,
+                    "failed": [{"key": "private"}],
+                    "deferred": ["private"],
+                    "bike_id": "private",
+                    "recent_keys": ["private"],
+                    "started_at": NOW.isoformat(),
+                },
+            }
+        )
+    )
+
+    class Drive:
+        def inventory(self, region, day):
+            return set()
+
+        def reports(self, kind, day, known):
+            if kind == "rental_history" and "321-1" not in known:
+                yield report
+
+    for _ in range(2):
+        publish_status.publish_day(Drive(), tmp_path, DAY, NOW)
+    data = (tmp_path / f"{DAY}.json").read_text()
+    assert "private" not in data
+    payload = json.loads(data)
+    assert payload["runs"] == []
+    snapshot, _ = public_status.decode_day(payload, DAY)
+    assert len(snapshot.runs) == 1
+    counts = snapshot.runs[0]["collection_summary"]
+    assert (
+        counts["recent_files"],
+        counts["recent_rows"],
+        counts["backfill_files"],
+        counts["backfill_rows"],
+        counts["failed"],
+        counts["deferred"],
+    ) == (2, 123, 24, 400, 1, 1)

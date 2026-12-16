@@ -63,6 +63,21 @@ def public_run(record, kind, day, *, published=False):
                     and check["present"] + check["unavailable"] <= check["expected"]
                 ):
                     result["weather_check"] = {k: check[k] for k in keys}
+        if kind == "rental_history":
+            if counts.get("started_at"):
+                summary["started_at"] = timestamp(counts["started_at"]).isoformat()
+            for key in (
+                "recent_files",
+                "recent_rows",
+                "backfill_files",
+                "backfill_rows",
+                "deferred",
+            ):
+                value = counts.get(key)
+                if key == "deferred" and isinstance(value, list):
+                    value = len(value)
+                if type(value) is int and value >= 0:
+                    summary[key] = value
         result["collection_summary"] = summary
     return result
 
@@ -85,6 +100,12 @@ def decode_day(payload, day):
         missing = tuple(sorted(due - present))
         inventory[region] = InventoryDay(len(due), missing, max(present, default=None))
     runs = [public_run(r, r["kind"], day, published=True) for r in payload["runs"]]
+    # 구버전 화면은 알 수 없는 kind가 섞이면 날짜 전체를 읽지 못한다.
+    runs.extend(
+        public_run(r, "rental_history", day, published=True)
+        for r in payload.get("rental_runs", [])
+    )
+    runs.sort(key=lambda r: r["started_at"], reverse=True)
     source = "Drive 파일 대조"
     return CollectionDay(inventory, source, runs, payload["unreadable"]), as_of
 

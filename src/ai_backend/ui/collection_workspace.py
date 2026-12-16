@@ -20,6 +20,7 @@ KINDS = {
     "weather": "기상 실황·초단기예보",
     "forecast": "단기예보",
     "daily": "일일 수집·점검",
+    "rental_history": "서울 건별 대여·반납",
 }
 STATES = {
     "success": "성공",
@@ -98,6 +99,11 @@ def _row(record):
             "부분 성공" if summary.get("written") or summary.get("skipped") else "실패"
         )
     current, coverage = _weather_state(record, summary, failed)
+    if record["kind"] == "rental_history" and "recent_files" in summary:
+        current = f"최근 {summary['recent_files']}/3개"
+        coverage = f"신규 {summary.get('recent_rows', 0):,}행 · 보정 {summary.get('backfill_rows', 0):,}행"
+        if summary.get("deferred"):
+            coverage += f" · 미시도 {summary['deferred']}개"
     scheduled = _time(record.get("scheduled_at"))
     if record.get("scheduled_at_source") == "estimated_from_run_created_at":
         scheduled += " (추정)"
@@ -162,6 +168,67 @@ def _coverage_clock(stats, term):
         ui.label("아직 예정된 회차가 없습니다.").classes("cs-note")
 
 
+def _rental_panel(records, day, checked_at):
+    """보고서가 없는 회차와 실제 조회 실패를 구분하고 중복 호출은 한 번만 센다."""
+    attempts = [r for r in records if r["kind"] == "rental_history"]
+    with ui.element("section").classes("cs-panel cs-history").mark("rental-coverage"):
+        with ui.element("div").classes("cs-heading"):
+            ui.html("<h3>서울 건별 대여·반납</h3>")
+            ui.label("10분 단위 · 업로드 보고서 기준").classes("cs-note")
+        if not attempts:
+            ui.label("조회일에 게시된 대여이력 실행 보고서가 없습니다.").classes(
+                "cs-note"
+            )
+            return
+        start = datetime.combine(day, datetime.min.time(), tzinfo=KST)
+        due = {
+            i for i in range(144) if start + timedelta(minutes=i * 10 + 2) <= checked_at
+        }
+        complete, partial, attempted = set(), set(), set()
+        recent_rows = backfill_rows = backfill = 0
+        for record in attempts:
+            summary = record.get("collection_summary") or {}
+            moment = timestamp(summary.get("started_at") or record["started_at"])
+            if moment.date() != day:
+                continue
+            slot = moment.hour * 6 + moment.minute // 10
+            attempted.add(slot)
+            if record.get("upload") != "success" or "recent_files" not in summary:
+                continue
+            if summary["recent_files"] == 3:
+                complete.add(slot)
+            elif summary["recent_files"] in (1, 2):
+                partial.add(slot)
+            recent_rows += summary.get("recent_rows", 0)
+            backfill_rows += summary.get("backfill_rows", 0)
+            backfill = max(backfill, summary.get("backfill_files", 0))
+        with ui.element("div").classes("cs-rental-stats"):
+            for label, value in (
+                ("세 시간대 모두 확보", f"{len(complete & due)}/{len(due)}회"),
+                ("최근 3시간 신규 저장", f"{recent_rows:,}행"),
+                (
+                    "전날 보정",
+                    f"{backfill}/24시간 · {backfill_rows:,}행"
+                    if checked_at >= start + timedelta(hours=4)
+                    else "04시부터",
+                ),
+            ):
+                with ui.element("div"):
+                    ui.label(label).classes("cs-note")
+                    ui.label(value).classes("cs-detail-title")
+        for label, slots in (
+            ("일부 시간대 누락", (partial - complete) & due),
+            ("수집 실패·업로드 미확인", (attempted - complete - partial) & due),
+            ("실행 기록 없음", due - attempted),
+        ):
+            if slots:
+                times = ", ".join(f"{i // 6:02}:{i % 6 * 10:02}" for i in sorted(slots))
+                ui.label(f"{label} · {times}").classes("cs-range")
+        ui.label(
+            "회차는 수집 시작 시각 기준입니다. 행 수는 반복 조회를 포함하며 실제 이용 건수와 다릅니다."
+        ).classes("cs-note")
+
+
 def _history(rows):
     with ui.element("section").classes("cs-panel cs-history"):
         with ui.element("div").classes("cs-heading"):
@@ -184,7 +251,7 @@ def _history(rows):
             "collection": "최초 수집",
             "upload": "업로드",
             "counts": "신규 / 기존 / 실패",
-            "current": "기상 복구 현황",
+            "current": "기상 복구 현황 · 대여이력",
             "run": "실행 기록",
         }
         columns = [
@@ -389,6 +456,7 @@ def collection_workspace():
     )
     selected = "seoul"
     snapshot = None
+    checked_at = selected_date = None
     request = 0
 
     def choose(region):
@@ -468,7 +536,13 @@ def collection_workspace():
                 with ui.element("div").classes("cs-jobs"):
                     for key, icon in zip(
                         KINDS,
-                        ("pedal_bike", "cloud", "wb_sunny", "event_available"),
+                        (
+                            "pedal_bike",
+                            "cloud",
+                            "wb_sunny",
+                            "event_available",
+                            "receipt_long",
+                        ),
                         strict=True,
                     ):
                         auto = next(
@@ -490,6 +564,7 @@ def collection_workspace():
                                             "cs-state"
                                         ).props(f'data-state="{auto["current"]}"')
                                         ui.label(auto["coverage"]).classes("cs-note")
+        _rental_panel(snapshot.runs, selected_date, checked_at)
         _history(rows)
         if snapshot.unreadable:
             ui.label(
@@ -514,7 +589,7 @@ def collection_workspace():
         results()
 
     async def refresh():
-        nonlocal snapshot, request
+        nonlocal snapshot, request, selected_date, checked_at
         request += 1
         current = request
         snapshot = None

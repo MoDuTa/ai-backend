@@ -186,12 +186,14 @@ def publish_day(drive, archive, day, now):
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
             # 기상 조회 장애를 누락으로 표시하거나 재고 게시까지 중단하지 않는다.
             print(f"기상 파일 대조 미확인: {record['run']}")
+    ordered = sorted(runs.values(), key=lambda r: r["started_at"], reverse=True)
     payload = {
         "version": 1,
         "date_kst": str(day),
         "checked_at": now.isoformat(),
         "present": present,
-        "runs": sorted(runs.values(), key=lambda r: r["started_at"], reverse=True),
+        "runs": [r for r in ordered if r["kind"] != "rental_history"],
+        "rental_runs": [r for r in ordered if r["kind"] == "rental_history"],
         "unreadable": unreadable,
     }
     decode_day(payload, day)

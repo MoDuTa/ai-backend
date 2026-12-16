@@ -137,3 +137,30 @@ def test_duplicate_drive_folders_combine_distinct_slots(tmp_path):
     result = read_collection_day(tmp_path, DAY, datetime(2024, 1, 5, 0, 34, tzinfo=KST))
     assert result.inventory["seoul"].missing == ("00:30",)
     assert result.inventory["daejeon"].missing == ("00:00", "00:10", "00:20")
+
+
+def test_rental_status_counts_retries_once_and_distinguishes_missing_reports():
+    from ai_backend.ui.collection_workspace import _rental_panel
+
+    def entry(minute, files, upload="success"):
+        return {
+            "kind": "rental_history",
+            "started_at": f"{DAY}T00:{minute:02}:00+09:00",
+            "upload": upload,
+            "collection_summary": {"recent_files": files, "recent_rows": 10},
+        }
+
+    async def check():
+        records = [entry(2, 1), entry(5, 3), entry(12, 2), entry(22, 3, "failure")]
+        page = partial(
+            _rental_panel, records, DAY, datetime(2024, 1, 5, 0, 35, tzinfo=KST)
+        )
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("1/4회")
+            await user.should_see("30행")
+            await user.should_see("일부 시간대 누락 · 00:10")
+            await user.should_see("수집 실패·업로드 미확인 · 00:20")
+            await user.should_see("실행 기록 없음 · 00:30")
+
+    asyncio.run(check())
