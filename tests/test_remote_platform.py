@@ -5,7 +5,7 @@ from contextlib import nullcontext
 
 import pytest
 from prefect.testing.utilities import prefect_test_harness
-from test_drive_worker import datasets
+from test_drive_worker import datasets, restart
 from test_drive_worker import pc as pc  # noqa: PLC0414
 from test_training_workflow import write_workflow_inputs
 
@@ -161,7 +161,19 @@ def test_remote_flow_resume(pc):
         counts.unlink()
         assert pc.poll() == "failed"
         counts.write_bytes(saved)
-        _, result = execute(pc, Resume(job_id=failed.job_id))
+        req = enqueue(pc, Resume(job_id=failed.job_id))
+        assert pc.poll() == "sync"
+        assert pc.store.get(pc.id, req.job_id)[1].progress == 99
+        pc.store.sync_folder(pc.drive / "models")
+        remote = next(
+            f for f in pc.store.memory.items.values() if f["name"] == "metrics.json"
+        )
+        digest = remote["sha256Checksum"]
+        remote["sha256Checksum"] = "0" * 64
+        assert restart(pc).poll() == "sync"
+        remote["sha256Checksum"] = digest
+        assert restart(pc).poll() == "succeeded"
+        result = pc.store.get(pc.id, req.job_id)[1].result
     assert result["attempt"] == 2
     run_id = result["run_id"]
     assert (pc.drive / "models/lightgbm" / run_id / "artifacts/metrics.json").is_file()
@@ -339,3 +351,38 @@ def test_drive_model_report_and_dataset_detail(pc, monkeypatch):
     (folder / "metrics.json").write_text("{}", encoding="utf-8")
     with pytest.raises(DriveError):
         catalog.model_report([key])
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_restore_written_replay(pc, monkeypatch, damaged):
+    from ai_backend.drive import simulation_tasks
+
+    req = enqueue(pc, Replay(day="2024-01-01"))
+    monkeypatch.setattr(
+        simulation_tasks,
+        "replay",
+        lambda *args: {"mapped_trips": 1, "offers": [], "trips": []},
+    )
+    save = pc._save
+
+    def interrupt(phase, **kw):
+        if phase == "result":
+            raise KeyboardInterrupt
+        save(phase, **kw)
+
+    monkeypatch.setattr(pc, "_save", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        pc.poll()
+    monkeypatch.setattr(
+        simulation_tasks, "replay", lambda *args: pytest.fail("중복 계산")
+    )
+    part = pc.drive / "simulation/replays" / req.job_id / "0.gz.part"
+    assert part.is_file()
+    if damaged:
+        part.write_bytes(b"damaged")
+    assert restart(pc).poll() == ("failed" if damaged else "succeeded")
+    status = pc.store.get(pc.id, req.job_id)[1]
+    if damaged:
+        assert status.result is None
+    else:
+        assert status.result == pc.active.result and status.result["parts"]

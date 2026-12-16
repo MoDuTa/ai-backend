@@ -103,11 +103,17 @@ def publish(request: Request, folder: Path, drive: Path) -> dict[str, str]:
     ):
         raise ValueError("저장된 모델의 학습 조건이 요청과 다릅니다.")
     remote = inside(drive, drive / "models" / spec.algorithm / folder.name)
+    expected = publication_checksums(folder)
+    for key in expected:
+        inside(drive, remote / key)
+    publish_run(folder, drive)
+    return expected
+
+
+def publication_checksums(folder: Path) -> dict[str, str]:
+    """Drive API에서 대조할 로컬 실행 기록과 모델의 SHA-256을 계산한다."""
     files = artifacts_to_publish(folder, False)
     expected = {"run.json": checksum(inside(folder, folder / "run.json"))}
     for file in files:
         expected["artifacts/" + file.name] = checksum(inside(folder, file))
-    for key in expected:
-        inside(drive, remote / key)
-    publish_run(folder, drive)
     return expected

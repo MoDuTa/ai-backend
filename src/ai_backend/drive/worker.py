@@ -40,7 +40,7 @@ class Active(Record):
     request: Request
     run_id: str = Field(pattern=r"^run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}$")
     phase: Literal[
-        "claim", "training", "publish", "sync", "failed", "task", "result"
+        "claim", "training", "publish", "sync", "failed", "task", "replay", "result"
     ] = "claim"
     checksums: dict[str, str] | None = None
     error: str = ""
@@ -185,7 +185,14 @@ class Worker:
         else:
             self._save("publish")
 
+    def _published(self, algorithm, run_id):
+        if self.status.progress < 99:
+            self._post("running", 99, "Drive 동기화 확인 중")
+        return self.store.published(algorithm, run_id, self.active.checksums)
+
     def _task(self):
+        workflow = self.active.request.operation.action in ("workflow", "resume")
+
         def notify(percent, message):
             if self.status.progress >= percent or percent >= 100:
                 return
@@ -209,7 +216,16 @@ class Worker:
                 raw = json.dumps(result, ensure_ascii=False, allow_nan=False)
                 if len(raw.encode()) > 256 * 1024:
                     raise ValueError("결과 요약 크기 초과")
-                self._save("result", result=json.loads(raw))
+                hashes = None
+                if workflow:
+                    from ai_backend.training.worker_model import (
+                        inside,
+                        publication_checksums,
+                    )
+
+                    folder = inside(self.models, self.models / result["run_id"])
+                    hashes = publication_checksums(folder)
+                self._save("result", result=json.loads(raw), checksums=hashes)
             except Exception as exc:
                 LOG.exception("원격 작업 실패 · %s", self.active.request.job_id)
                 self._save(
@@ -217,6 +233,18 @@ class Worker:
                     error=f"작업 실패 ({type(exc).__name__}) · 실행 PC의 입력 및 로그를 확인하세요.",
                 )
             self._current()
+        elif self.active.phase == "replay":
+            from .simulation_tasks import verify_replay
+
+            try:
+                verify_replay(self)
+            except (OSError, ValueError):
+                self._save(
+                    "failed",
+                    error="저장된 재생 자료가 없거나 손상됐습니다. 다시 요청하세요.",
+                )
+            else:
+                self._save("result")
         elif self.active.phase == "task":
             self._save(
                 "failed",
@@ -225,6 +253,17 @@ class Worker:
         if self.status.state in TERMINAL:
             return self._finish()
         if self.active.phase == "result":
+            if workflow:
+                result = self.active.result
+                if not self.active.checksums or not result.get("algorithm"):
+                    self._save(
+                        "failed",
+                        error="이전 버전에서 게시 확인 정보가 저장되지 않았습니다. 모델 게시 상태를 확인하세요.",
+                    )
+                    self._post("failed", self.status.progress, self.active.error)
+                    return self._finish()
+                if not self._published(result["algorithm"], result["run_id"]):
+                    return "sync"
             self._post("succeeded", 100, "작업 완료")
         else:
             self._post("failed", self.status.progress, self.active.error)
@@ -301,11 +340,7 @@ class Worker:
         if self.active.phase == "failed":
             self._post("failed", self.status.progress, self.active.error)
             return self._finish()
-        if self.status.progress < 99:
-            self._post("running", 99, "Drive 동기화 확인 중")
-        if not self.store.published(
-            req.training.algorithm, self.active.run_id, self.active.checksums
-        ):
+        if not self._published(req.training.algorithm, self.active.run_id):
             return "sync"
         self._post("succeeded", 100, "모델 4개와 검증 결과 게시 확인")
         return self._finish()

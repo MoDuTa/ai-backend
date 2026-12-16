@@ -5,11 +5,12 @@ import json
 from datetime import date
 from hashlib import sha256
 
+from ai_backend.features.data_versions import checksum
 from ai_backend.simulation.policies import compare
 from ai_backend.simulation.seoul import replay
 from ai_backend.training.worker_model import inside
 
-from .job_schema import Policy
+from .job_schema import Policy, Replay
 
 
 def simulate(worker, task, notify):
@@ -67,10 +68,31 @@ def simulate(worker, task, notify):
         worker.drive, worker.drive / "simulation" / "replays" / request.job_id
     )
     root.mkdir(parents=True, exist_ok=False)
-    parts = []
-    for i, offset in enumerate(range(0, len(packed), block)):
-        part = packed[offset : offset + block]
+    offsets = range(0, len(packed), block)
+    parts = [sha256(packed[pos : pos + block]).hexdigest() for pos in offsets]
+    summary = {"day": task.day, "mapped_trips": data["mapped_trips"], "parts": parts}
+    # 마지막 조각을 쓴 직후 PC가 꺼져도 같은 요청에서 내용을 검증해 복구한다.
+    worker._save("replay", result=summary)
+    for i, offset in enumerate(offsets):
         with (root / f"{i}.gz.part").open("xb") as stream:
-            stream.write(part)
-        parts.append(sha256(part).hexdigest())
-    return {"day": task.day, "mapped_trips": data["mapped_trips"], "parts": parts}
+            stream.write(packed[offset : offset + block])
+    return summary
+
+
+def verify_replay(worker):
+    request = worker.active.request
+    result = worker.active.result or {}
+    parts = result.get("parts")
+    if (
+        not isinstance(request.operation, Replay)
+        or request.operation.day != result.get("day")
+        or not isinstance(parts, list)
+        or not 1 <= len(parts) <= 17
+    ):
+        raise ValueError("잘못된 재생 기록입니다.")
+    root = inside(
+        worker.drive, worker.drive / "simulation" / "replays" / request.job_id
+    )
+    for i, digest in enumerate(parts):
+        if checksum(inside(root, root / f"{i}.gz.part")) != digest:
+            raise ValueError("저장된 재생 자료가 다릅니다.")

@@ -85,6 +85,7 @@ def run(worker, task, notify):
     result = job.read()
     return {
         "workflow_id": job.id,
+        "algorithm": result["request"]["algorithm"],
         "run_id": job.model_id,
         "attempt": result["attempt"],
         "steps": {k: s["status"] for k, s in result["steps"].items()},
