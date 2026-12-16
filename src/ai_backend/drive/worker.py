@@ -94,6 +94,9 @@ class Worker:
         self.receipt = self.models / f".worker-{key}.json"
         self.extended_receipt = self.models / f".worker-v2-{key}.json"
         self.wait_record = self.models / f".request-wait-{key}.json"
+        self._pending_prefix = f".worker-{key}-pending-"
+        self._deferred: dict[Path, str] = {}
+        self._publication_start: tuple[str, float] | None = None
         self.seen = set()
         self.active: Active
         self.status: Status
@@ -110,12 +113,30 @@ class Worker:
 
     def pending_receipt(self) -> Path | None:
         # 롤백 중 시작된 기본 학습과 보류된 확장 작업이 함께 있으면 기본 학습부터 복구한다.
-        return next(
-            (p for p in (self.receipt, self.extended_receipt) if p.exists()), None
-        )
+        for path in (
+            self.receipt,
+            self.extended_receipt,
+            *self.models.glob(f"{self._pending_prefix}*.json"),
+        ):
+            if not path.exists():
+                self._deferred.pop(path, None)
+                continue
+            if path in self._deferred:
+                # 다른 프로세스가 경로를 재사용했다면 새 기록을 무시하지 않는다.
+                if (
+                    Active.read_saved(path.read_bytes()).request.job_id
+                    == self._deferred[path]
+                ):
+                    continue
+                del self._deferred[path]
+            return path
+        return None
 
     def _receipt_for(self, request: Request) -> Path:
-        return self.receipt if folder_version(request) == "1" else self.extended_receipt
+        base = self.receipt if folder_version(request) == "1" else self.extended_receipt
+        # 이전 작업의 기록을 이동하지 못했을 때만 작업별 경로로 우회한다.
+        pending = self.models / f"{self._pending_prefix}{request.job_id}.json"
+        return pending if base in self._deferred or pending.exists() else base
 
     def _restore(self, path: Path):
         raw = path.read_bytes()
@@ -140,8 +161,35 @@ class Worker:
 
     def _finish(self):
         self.seen.add(self.active.request.job_id)
-        self._receipt_for(self.active.request).unlink(missing_ok=True)
+        path = self._receipt_for(self.active.request)
+        # 실패 상태 게시 직후 종료됐어도 재시작 시 결과와 체크섬을 남긴다.
+        if (
+            self.status.state == "failed"
+            and self.status.progress == 99
+            and self.active.checksums
+        ):
+            self._archive_timeout(path)
+        else:
+            path.unlink(missing_ok=True)
         return self.status.state
+
+    def _archive_timeout(self, path: Path):
+        job = self.active.request.job_id
+        archive = self.models / ".publication-timeouts" / f"{job}.json"
+        try:
+            archive.parent.mkdir(exist_ok=True)
+            path.replace(archive)
+        except OSError:
+            try:
+                path.replace(self.models / f".publication-timeout-{job}.json")
+            except OSError:
+                # 원본을 보존하고 다음 시작 때 보관을 재시도한다. 대기열은 계속 처리한다.
+                self._deferred[path] = job
+                LOG.warning(
+                    "%s · 게시 만료 기록 이동 보류 · Worker 재시작 시 재시도", job
+                )
+            else:
+                LOG.warning("%s · 모델 폴더에 게시 만료 기록을 보관했습니다.", job)
 
     def _post(self, state, progress, message):
         req = self.active.request
@@ -220,27 +268,26 @@ class Worker:
             self._save("publish")
 
     def _finish_publication(self, algorithm, run_id, message):
+        job = self.status.job_id
         if self.status.progress < 99:
             self._post("running", 99, "Drive 동기화 확인 중")
-        # 99% 기록은 한 번만 작성하므로 재시작해도 같은 시점부터 계산한다.
+            self._publication_start = (job, self.status.updated_at.timestamp())
+        elif self._publication_start is None or self._publication_start[0] != job:
+            first = self.store.first_publication_at(self.status)
+            self._publication_start = (job, first.timestamp())
+        deadline = self._publication_start[1] + self.publish_timeout
         try:
             confirmed = self.store.published(algorithm, run_id, self.active.checksums)
         except (DriveError, OSError):
-            if time.time() - self.status.updated_at.timestamp() < self.publish_timeout:
+            if time.time() < deadline:
                 raise
             confirmed = False
         if confirmed:
             self._post("succeeded", 100, message)
-        elif time.time() - self.status.updated_at.timestamp() < self.publish_timeout:
+        elif time.time() < deadline:
             return "sync"
         else:
             # 상태 기록에 실패하면 활성 기록도 남겨 다음 조회에서 다시 대조한다.
-            archive = (
-                self.models
-                / ".publication-timeouts"
-                / f"{self.active.request.job_id}.json"
-            )
-            _write_record(archive, self.active)
             self._post(
                 "failed",
                 99,

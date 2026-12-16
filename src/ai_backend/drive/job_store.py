@@ -257,7 +257,7 @@ class JobStore(Drive):
         except ValidationError:
             raise DriveError("저장된 작업 파일의 형식을 확인하세요.") from None
 
-    def _snapshot(self, worker, job, job_folder):
+    def _record_files(self, job_folder):
         folder = job_folder["id"]
         # 목록에 포함된 앱 전용 속성으로 누락·중복을 검사하고 요청과 최신 상태만 내려받는다.
         files = sorted(self._children(folder), key=lambda item: item["name"])
@@ -276,6 +276,33 @@ class JobStore(Drive):
                 raise DriveError("작업 기록이 중복되거나 누락된 상태입니다.")
             expected = props.get("nextId")
 
+        return files, expected
+
+    def first_publication_at(self, status: Status):
+        """재시작 시 연속된 99% 기록을 거슬러 올라가 최초 게시 확인 시각을 찾는다."""
+        folder = self._path(status.worker_id, status.job_id)
+        files, _ = self._record_files(folder)
+        if len(files) != status.revision + 1:
+            raise Conflict("게시 상태가 변경되었습니다. 다시 조회하세요.")
+        first = status.updated_at
+        for revision in range(status.revision - 1, 0, -1):
+            previous = self._read(folder["id"], files[revision], Status)
+            if (previous.worker_id, previous.job_id, previous.revision) != (
+                status.worker_id,
+                status.job_id,
+                revision,
+            ):
+                raise DriveError(
+                    "게시 이력의 PC, 작업 ID 또는 기록 차수가 일치하지 않습니다."
+                )
+            if previous.progress != 99:
+                break
+            first = previous.updated_at
+        return first
+
+    def _snapshot(self, worker, job, job_folder):
+        folder = job_folder["id"]
+        files, expected = self._record_files(job_folder)
         request = self._read(folder, files[0], Request)
         status = (
             self._read(folder, files[-1], Status)

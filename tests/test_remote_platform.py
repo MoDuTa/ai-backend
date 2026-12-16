@@ -336,6 +336,15 @@ def test_publication_deadline_preserves_receipt_and_unblocks_queue(
         assert pc.poll() == "sync"
     status = pc.store.get(pc.id, req.job_id)[1]
     deadline = status.updated_at.timestamp() + pc.publish_timeout
+    for message in ("동기화 확인 중", "아직 확인 중"):
+        status = pc.store.update(
+            pc.id,
+            req.job_id,
+            revision=status.revision,
+            state="running",
+            progress=99,
+            message=message,
+        )
     monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: deadline - 1))
     assert restart(pc).poll() == "sync"
     monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: deadline))
@@ -353,6 +362,58 @@ def test_publication_deadline_preserves_receipt_and_unblocks_queue(
     (pc.drive / "raw").mkdir(exist_ok=True)
     (pc.drive / "raw/x.csv").write_text("value\n1\n")
     execute(pc, Preview(file="raw/x.csv"))
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_timeout_archive_error_preserves_result_and_allows_next_task(
+    pc, monkeypatch, locked
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from ai_backend.drive import platform_tasks, worker
+    from ai_backend.training import worker_model
+
+    req = enqueue(pc, Resume(job_id="job-0123456789"))
+    result = {"algorithm": "lightgbm", "run_id": "run-20261216-123456-00000001"}
+    hashes = {"artifacts/metrics.json": "a" * 64}
+    with monkeypatch.context() as patch:
+        patch.setattr(platform_tasks, "execute", lambda *_: result)
+        patch.setattr(worker_model, "publication_checksums", lambda _: hashes)
+        assert pc.poll() == "sync"
+    archive = pc.models / ".publication-timeouts"
+    archive.touch()
+    fallback = pc.models / f".publication-timeout-{req.job_id}.json"
+    deadline = pc.status.updated_at.timestamp() + pc.publish_timeout
+    monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: deadline))
+    original = Path.replace
+
+    def move(path, target):
+        if locked and target == fallback:
+            raise PermissionError("locked")
+        return original(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", move)
+        assert pc.poll() == "failed"
+        assert pc.store.get(pc.id, req.job_id)[1].progress == 99
+        (pc.drive / "raw").mkdir(exist_ok=True)
+        (pc.drive / "raw/x.csv").write_text("value\n1\n")
+        execute(pc, Preview(file="raw/x.csv"))
+        saved = worker.Active.read_saved(
+            (pc.extended_receipt if locked else fallback).read_bytes()
+        )
+        assert saved.result == result and saved.checksums == hashes
+
+    archive.unlink()
+    if locked:
+        restored = restart(pc)
+        assert restored.poll() == "failed"
+        assert (
+            worker.Active.read_saved((archive / f"{req.job_id}.json").read_bytes())
+            == saved
+        )
+        assert restored.poll() == "idle"
 
 
 def test_progress_read_error_does_not_override_workflow_result(pc, monkeypatch):
