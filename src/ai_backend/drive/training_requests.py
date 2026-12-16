@@ -185,6 +185,17 @@ class TrainingService:
                 training=training,
             )
 
+    def prepare_task(self, worker, operator, task):
+        self._check_worker(worker)
+        with open_store() as store:
+            return Request(
+                job_id=store.reserve(),
+                worker_id=worker,
+                operator_id=operator,
+                kind="task",
+                operation=task,
+            )
+
     def publish(self, request: Request):
         self._check_worker(request.worker_id)
         with open_store() as store:

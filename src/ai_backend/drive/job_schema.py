@@ -91,6 +91,28 @@ class Training(Record):
         self._check_validation_months()
 
 
+class Preview(Record):
+    action: Literal["preview"] = "preview"
+    region: Literal["seoul", "daejeon"] = "seoul"
+    file: str = Field(min_length=1, max_length=512)
+
+    @field_validator("file")
+    @classmethod
+    def valid_file(cls, value, info):
+        from ai_backend.features.drive_catalog import safe_pattern
+
+        safe_pattern(value, info.data["region"])
+        if not value.lower().endswith(
+            (".parquet", ".csv", ".csv.gz", ".zip", ".xlsx", ".json", ".json.gz")
+        ):
+            raise ValueError("지원하는 표를 선택하세요.")
+        return value
+
+
+Operation = Preview
+TASK_LABELS = {"preview": "한 행 미리보기"}
+
+
 class Request(Record):
     version: Literal[1] = 1
     job_id: JobId
@@ -98,11 +120,14 @@ class Request(Record):
     operator_id: str = Field(min_length=1, max_length=100, pattern=r"^\S+$")
     created_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
     # 연결 확인용 요청은 실행 큐에서 구분한다.
-    kind: Literal["train", "probe"] = "train"
-    training: Training | None
+    kind: Literal["train", "probe", "task"] = "train"
+    training: Training | None = None
+    operation: Operation | None = None
 
     @model_validator(mode="after")
     def check_kind(self):
+        if (self.kind == "task") != (self.operation is not None):
+            raise ValueError("요청 유형과 작업 정보가 일치하지 않습니다.")
         if (self.kind == "train") != (self.training is not None):
             raise ValueError("학습 요청에는 학습 설정이 필요합니다.")
         return self
@@ -118,6 +143,7 @@ class Status(Record):
     run_id: str | None = Field(
         default=None, pattern=r"^run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}$"
     )
+    result: dict | None = None
     updated_at: AwareDatetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @model_validator(mode="after")
@@ -128,11 +154,15 @@ class Status(Record):
             raise ValueError("대기 상태와 기록 차수가 일치하지 않습니다.")
         if (self.state == "succeeded") != (self.progress == 100):
             raise ValueError("완료된 작업만 진행률 100을 사용합니다.")
+        if self.result is not None and self.state != "succeeded":
+            raise ValueError("완료된 요청만 결과를 저장합니다.")
         if self.run_id and self.state != "succeeded":
             raise ValueError("성공한 작업만 결과 모델을 연결합니다.")
         return self
 
-    def advance(self, expected_revision, state, progress, message="", run_id=None):
+    def advance(
+        self, expected_revision, state, progress, message="", run_id=None, result=None
+    ):
         if type(expected_revision) is not int or self.revision != expected_revision:
             raise Conflict("이전 상태가 변경되었습니다. 최신 작업을 다시 조회하세요.")
         if self.state in TERMINAL or state == "queued":
@@ -147,6 +177,7 @@ class Status(Record):
             progress=progress,
             message=message,
             run_id=run_id,
+            result=result,
         )
         if updated.progress < self.progress:
             raise DriveError("진행률은 이전 값보다 작을 수 없습니다.")

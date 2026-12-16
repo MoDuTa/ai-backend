@@ -280,11 +280,20 @@ class JobStore(Drive):
         return sorted(jobs, key=lambda row: row[0].created_at, reverse=True)
 
     def update(
-        self, worker, job, *, revision, state, progress, message="", run_id=None
+        self,
+        worker,
+        job,
+        *,
+        revision,
+        state,
+        progress,
+        message="",
+        run_id=None,
+        result=None,
     ):
         folder = self._path(worker, job)
         request, current, next_id = self._snapshot(worker, job, folder)
-        updated = current.advance(revision, state, progress, message, run_id)
+        updated = current.advance(revision, state, progress, message, run_id, result)
         if state == "succeeded" and request.kind == "train" and not run_id:
             raise DriveError("학습 완료 시 결과 모델의 run_id가 필요합니다.")
         self._append(folder["id"], next_id, updated)

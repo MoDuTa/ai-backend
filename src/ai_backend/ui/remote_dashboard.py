@@ -10,13 +10,14 @@ from nicegui import app, run, ui
 from pydantic import ValidationError
 
 from ai_backend.drive.auth import DriveError
-from ai_backend.drive.job_schema import Training, consecutive
+from ai_backend.drive.job_schema import TASK_LABELS, Preview, Training, consecutive
 from ai_backend.drive.training_requests import TrainingService, worker_ids
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
 from ai_backend.ui.platform_tabs import platform_tabs
 from ai_backend.ui.remote_auth import RemoteAuth
 from ai_backend.ui.remote_data import data_panel
+from ai_backend.ui.remote_jobs import Actions
 
 KST = timezone(timedelta(hours=9))
 STATES = {
@@ -63,6 +64,8 @@ def history_rows(records):
                 heading = (
                     (training.title or ALGORITHM_LABELS[training.algorithm])
                     if training
+                    else TASK_LABELS[request.operation.action]
+                    if request.operation
                     else "연결 확인"
                 )
                 ui.label(heading).classes("font-bold")
@@ -86,6 +89,13 @@ def history_rows(records):
                     ui.label(profile_label(training.profile))
                     ui.label("학습 · " + ", ".join(training.training_months))
                     ui.label("검증 · " + ", ".join(training.validation_months))
+                if status.result:
+                    ui.code(
+                        __import__("json").dumps(
+                            status.result, ensure_ascii=False, indent=2
+                        ),
+                        language="json",
+                    ).classes("w-full")
                 if status.run_id:
                     ui.label(status.run_id)
 
@@ -307,8 +317,14 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             jobs = ui.column().classes("w-full gap-0")
             if not service.workers:
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")
+    actions = Actions(service, authorized_io, worker, email, refresh_jobs)
     with panels["catalog"]:
-        data_panel(authorized_io)
+        region, _labels, files, file_actions, _build_actions = data_panel(authorized_io)
+        with file_actions:
+            actions.button(
+                "첫 파일 한 행 미리보기",
+                lambda: Preview(region=region.value, file=(files.value or [""])[0]),
+            )
     controls = [worker, title, profile, train, validate, algorithm]
     worker.on_value_change(refresh)
     profile.on_value_change(select_profile)

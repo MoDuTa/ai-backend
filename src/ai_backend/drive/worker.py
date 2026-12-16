@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import json
 import logging
 import os
 import time
@@ -38,9 +39,12 @@ class Active(Record):
 
     request: Request
     run_id: str = Field(pattern=r"^run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}$")
-    phase: Literal["claim", "training", "publish", "sync", "failed"] = "claim"
+    phase: Literal[
+        "claim", "training", "publish", "sync", "failed", "task", "result"
+    ] = "claim"
     checksums: dict[str, str] | None = None
     error: str = ""
+    result: dict | None = None
 
 
 def _write_record(path: Path, record: Record):
@@ -89,7 +93,7 @@ class Worker:
         # 한 번 시작된 작업은 대기로 돌아가지 않으므로 다음 조회부터 다운로드를 생략한다.
         waiting = []
         for request, status in self.store.list_jobs(self.id, skip=self.seen):
-            if request.kind == "train" and status.state == "queued":
+            if request.kind in {"train", "task"} and status.state == "queued":
                 waiting.append(request)
             else:
                 self.seen.add(request.job_id)
@@ -114,7 +118,14 @@ class Worker:
             state=state,
             progress=progress,
             message=message,
-            run_id=self.active.run_id if state == "succeeded" else None,
+            run_id=self.active.run_id
+            if state == "succeeded" and req.kind == "train"
+            else None,
+            **(
+                {"result": self.active.result}
+                if state == "succeeded" and req.kind == "task"
+                else {}
+            ),
         )
         LOG.info("%s · %s · %d%% · %s", req.job_id, state, progress, message)
 
@@ -174,12 +185,52 @@ class Worker:
         else:
             self._save("publish")
 
+    def _task(self):
+        def notify(percent, message):
+            self._current()
+            if self.status.state != "running":
+                raise Conflict("종료된 요청입니다.")
+            if self.status.progress < percent < 100:
+                self._post("running", percent, message)
+
+        if self.active.phase == "claim":
+            self._save("task")
+            try:
+                from .platform_tasks import execute
+
+                result = execute(self, notify)
+                raw = json.dumps(result, ensure_ascii=False, allow_nan=False)
+                if len(raw.encode()) > 256 * 1024:
+                    raise ValueError("결과 요약 크기 초과")
+                self._save("result", result=json.loads(raw))
+            except Exception as exc:
+                LOG.exception("원격 작업 실패 · %s", self.active.request.job_id)
+                self._save(
+                    "failed",
+                    error=f"작업 실패 ({type(exc).__name__}) · 실행 PC의 입력 및 로그를 확인하세요.",
+                )
+            self._current()
+        elif self.active.phase == "task":
+            self._save(
+                "failed",
+                error="실행 중 Worker가 종료됐습니다. 결과를 확인한 뒤 다시 요청하세요.",
+            )
+        if self.status.state in TERMINAL:
+            return self._finish()
+        if self.active.phase == "result":
+            self._post("succeeded", 100, "작업 완료")
+        else:
+            self._post("failed", self.status.progress, self.active.error)
+        return self._finish()
+
     def _process(self):
         req = self.active.request
         folder = self.models / self.active.run_id
         self._current()
         if self.status.state in TERMINAL:
             return self._finish()
+        if req.kind == "task" and self.active.phase != "claim":
+            return self._task()
         if self.active.phase == "claim":
             # 응답을 받기 전에 연결이 끊겼을 때도 이 프로세스의 시작 기록인지 구분한다.
             claim = f"학습 준비 · {self.active.run_id}"
@@ -190,6 +241,8 @@ class Worker:
                     self._current()
             if self.status.revision != 1 or self.status.message != claim:
                 return self._finish()
+            if req.kind == "task":
+                return self._task()
             try:
                 req.training.check_submission()
             except ValueError as exc:
@@ -318,7 +371,7 @@ class Worker:
                 self.active = Active.read_saved(self.receipt.read_bytes())
                 if (
                     self.active.request.worker_id != self.id
-                    or not self.active.request.training
+                    or self.active.request.kind == "probe"
                 ):
                     raise DriveError("로컬 Worker 처리 기록을 확인하세요.")
             elif requests:
