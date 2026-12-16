@@ -305,6 +305,27 @@ def test_timeout_does_not_overwrite_another_writer(pc, clock, monkeypatch, state
     assert pc.poll() == "idle"
 
 
+def test_basic_receipt_remains_readable_after_rollback(pc):
+    from ai_backend.drive.job_store import record_bytes
+
+    req = submit(pc)
+    pc.active = worker.Active(request=req, run_id="run-20241212-123456-12345678")
+    # 이전 개발 버전의 기본 학습 기록도 재시작 시 v1 형식으로 되돌린다.
+    pc.receipt.parent.mkdir(parents=True, exist_ok=True)
+    pc.receipt.write_text(pc.active.model_dump_json(), encoding="utf-8")
+    restored = restart(pc)
+    restored._restore(restored.receipt)
+    for phase in ("claim", "training", "publish", "sync", "failed"):
+        if phase != "claim":
+            restored._save(phase)
+        saved = json.loads(pc.receipt.read_bytes())
+        assert set(saved) == {"request", "run_id", "phase", "checksums", "error"}
+        assert saved["request"] == json.loads(record_bytes(req))
+        assert saved["phase"] == phase
+        assert not pc.extended_receipt.exists()
+        assert worker.Active.read_saved(pc.receipt.read_bytes()) == restored.active
+
+
 def test_timeout_retries_failed_status_write(pc, clock, monkeypatch):
     req = submit(pc, sync=False)
     (pc.drive / "jobs" / pc.id / req.job_id).mkdir(parents=True)

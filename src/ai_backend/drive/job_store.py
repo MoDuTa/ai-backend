@@ -50,6 +50,19 @@ def folder_version(request: Request) -> str:
     return "1"
 
 
+# Drive 요청과 구버전 Worker의 로컬 처리 기록에 같은 필드만 남긴다.
+V1_REQUEST_EXCLUDE = {
+    "operation": True,
+    "training": {
+        "description",
+        "metric",
+        "settings",
+        "tuning_months",
+        "tuning_reference",
+    },
+}
+
+
 def record_bytes(record: Request | Status) -> bytes:
     if isinstance(record, Status):
         return record.model_dump_json(
@@ -57,12 +70,7 @@ def record_bytes(record: Request | Status) -> bytes:
         ).encode()
     if folder_version(record) == "1":
         # probe의 training=null은 기존 파서의 필수 필드이므로 유지한다.
-        return record.model_dump_json(
-            exclude={
-                "operation": True,
-                "training": {"description", "metric", "settings", "tuning_months"},
-            }
-        ).encode()
+        return record.model_dump_json(exclude=V1_REQUEST_EXCLUDE).encode()
     return record.model_dump_json().encode()
 
 

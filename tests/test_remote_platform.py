@@ -505,7 +505,8 @@ def test_cancel_and_progress(pc, monkeypatch):
     assert pc.poll() == "idle"
 
 
-def test_task_receipt_prevents_second_execution(pc, monkeypatch):
+@pytest.mark.parametrize("legacy_path", [False, True])
+def test_task_receipt_prevents_second_execution(pc, monkeypatch, legacy_path):
     from test_drive_worker import restart
 
     from ai_backend.drive import platform_tasks
@@ -529,7 +530,22 @@ def test_task_receipt_prevents_second_execution(pc, monkeypatch):
         patch.setattr(pc.store, "update", offline)
         with pytest.raises(DriveError, match="offline"):
             pc.poll()
+    assert not pc.receipt.exists() and pc.extended_receipt.exists()
+    if legacy_path:
+        pc.extended_receipt.rename(pc.receipt)
+    else:
+        # 구버전이 별도 기본 학습을 시작한 뒤 신버전으로 재전환한 상황.
+        from test_drive_worker import submit
+
+        from ai_backend.drive.worker import Active
+
+        basic = submit(pc)
+        pc.active = Active(request=basic, run_id="run-20241212-123456-12345678")
+        pc._save("claim")
+        assert restart(pc).poll() == "failed"  # 기본 학습에 필요한 월 자료가 없음
+        assert pc.extended_receipt.exists() and not pc.receipt.exists()
     assert restart(pc).poll() == "succeeded"
+    assert pc.pending_receipt() is None
     assert pc.store.get(pc.id, req.job_id)[1].result == {"test": 1}
     assert calls == [pc.id]
 
