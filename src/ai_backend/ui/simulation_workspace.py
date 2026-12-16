@@ -241,35 +241,58 @@ def simulation_workspace(get_drive, *, remote=None):
             return generation == request and get_drive() == drive
 
         try:
-            saved = None
+            saved = saved_report = None
+            selected_policy = replay_policy.value
             if saved_id is not None:
                 status.set_text("Drive에서 저장된 결과 조회 중…")
                 task, saved = await remote.restore(drive, saved_id)
                 if not current():
                     return
                 period = task.action == "policy"
-                mode.set_value("기간 비교" if period else "하루 재생")
+                spec = None
                 if period:
+                    spec, saved_report = task, saved
+                elif task.comparison:
+                    spec, saved_report = await remote.restore(drive, task.comparison)
+                    if not current():
+                        return
+                    if (
+                        spec.action != "policy"
+                        or not spec.start <= task.day <= spec.end
+                        or saved_report.get("traces", {}).get(task.policy)
+                        != (task.policy, task.comparison)
+                    ):
+                        raise ValueError(
+                            "저장된 정책 재생과 비교 기록이 일치하지 않습니다."
+                        )
+                mode.set_value("기간 비교" if period else "하루 재생")
+                if spec is not None:
                     for field, value in (
-                        (start, task.start),
-                        (end, task.end),
-                        (chance, task.acceptance * 100),
-                        (reward, task.reward),
-                        (radius, task.radius),
-                        (limit, task.limit),
-                        (budget, task.budget),
+                        (start, spec.start),
+                        (end, spec.end),
+                        (chance, spec.acceptance * 100),
+                        (reward, spec.reward),
+                        (radius, spec.radius),
+                        (limit, spec.limit),
+                        (budget, spec.budget),
                     ):
                         field.set_value(value)
                 else:
+                    report.clear()
+                    comparison = None
+                    replay_policy.set_options({"actual": "실제 이력"}, value="actual")
+                if not period:
                     day.set_value(task.day)
-            if period:
+                    selected_policy = task.policy
+
+            if period or saved_report is not None:
                 report.clear()
                 first = date.fromisoformat(start.value or "")
                 last = date.fromisoformat(end.value or "")
                 status.set_text("실측 재고와 대여 이력을 읽는 중…")
                 result = (
-                    saved
-                    if saved is not None
+                    saved_report
+                    if saved_report is not None
                     else await load_result(
                         "compare",
                         drive,
@@ -292,7 +315,7 @@ def simulation_workspace(get_drive, *, remote=None):
                 comparison = (first, last, result["traces"])
                 replay_policy.set_options(
                     {"actual": "실제 이력", **{k: POLICIES[k] for k in keys}},
-                    value="actual",
+                    value="actual" if period else selected_policy,
                 )
                 with report:
                     ui.label(
@@ -342,10 +365,10 @@ def simulation_workspace(get_drive, *, remote=None):
                         "w-full"
                     )
                     spent = result["fixed"]["points"]
-                    saved = result["baseline"]["low"] - result["fixed"]["low"]
+                    reduction = result["baseline"]["low"] - result["fixed"]["low"]
                     if spent:
                         ui.label(
-                            f"1,000P당 부족 시간 감소 {1000 * saved / spent:,.1f} 대여소·분"
+                            f"1,000P당 부족 시간 감소 {1000 * reduction / spent:,.1f} 대여소·분"
                         )
                     mae = f"{result['mae']:.2f}대" if result["samples"] else "산출 불가"
                     ui.label(
@@ -394,11 +417,8 @@ def simulation_workspace(get_drive, *, remote=None):
                 status.set_text(
                     f"비교 완료 · {int(reward.value):,}P · 수락률 {chance.value:g}% · 반경 {radius.value:g}m"
                 )
-            else:
+            if not period:
                 selected = date.fromisoformat(day.value or "")
-                selected_policy = (
-                    task.policy if saved is not None else replay_policy.value
-                )
                 trace = snapshot_day = None
                 if selected_policy != "actual" and saved is None:
                     if (
@@ -425,9 +445,12 @@ def simulation_workspace(get_drive, *, remote=None):
                 await map_view.initialized()
                 if not current():
                     return
-                offer_rows = result.pop("offers")
+                offer_rows = result["offers"]
                 payload = json.dumps(
-                    result, ensure_ascii=True, separators=(",", ":"), allow_nan=False
+                    {k: v for k, v in result.items() if k != "offers"},
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
                 )
                 installed = await ui.run_javascript(
                     f"({RENDERER})(getElement({map_view.id})?.map,{payload},{json.dumps(MAP_COLORS)},{request})",
@@ -443,7 +466,7 @@ def simulation_workspace(get_drive, *, remote=None):
                 loaded_day = selected
                 detour_legend.set_visibility(selected_policy in ("fixed", "rl"))
                 offer_details.clear()
-                if trace is not None:
+                if selected_policy != "actual":
                     with (
                         offer_details,
                         ui.expansion(f"당일 정책 제안 {len(offer_rows):,}건").classes(
