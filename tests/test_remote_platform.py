@@ -498,19 +498,20 @@ def test_progress_read_error_does_not_override_workflow_result(pc, monkeypatch):
         read=Mock(
             side_effect=[
                 OSError("transient"),
+                OSError("final read"),
                 {"request": {"algorithm": "lightgbm"}, "attempt": 1, "steps": {}},
             ]
         ),
     )
     monkeypatch.setattr(flow, "create_workflow", lambda *_: job)
-    monkeypatch.setattr(flow, "execute_workflow", lambda _: None)
+    monkeypatch.setattr(flow, "execute_workflow", lambda _, **kwargs: None)
     monkeypatch.setattr(
         flow,
         "wait",
         Mock(side_effect=[SimpleNamespace(done=False), SimpleNamespace(done=True)]),
     )
     assert flow.run(pc, task, lambda *_: None)["run_id"] == "model"
-    assert job.read.call_count == 2
+    assert job.read.call_count == 3
 
 
 def test_remote_flow_resume(pc, monkeypatch):
@@ -555,8 +556,20 @@ def test_remote_flow_resume(pc, monkeypatch):
         monkeypatch.setattr(
             remote_workflow,
             "execute_workflow",
-            lambda *_: pytest.fail("완료한 실행을 재학습함"),
+            lambda *_, **kwargs: pytest.fail("완료한 실행을 재학습함"),
         )
+        # Worker가 별도 만료 기록을 남기기 전에 종료돼도 완료 스냅샷만으로 복원한다.
+        marker = next(
+            (pc.models.parent / "remote_jobs" / failed.job_id).glob(
+                "workflows/*/workflow.json"
+            )
+        )
+        snapshot = json.loads(marker.read_bytes())
+        assert (
+            snapshot["status"] == "completed"
+            and snapshot["publication_checksums"]["artifacts/metrics.json"] == digest
+        )
+        (pc.models / ".publication-timeouts" / f"{req.job_id}.json").unlink()
         op = Resume(job_id=failed.job_id)
         conflict = enqueue(pc, op)
         assert pc.poll() == "failed"
@@ -594,6 +607,16 @@ def test_remote_flow_resume(pc, monkeypatch):
         result = pc.store.get(pc.id, recovered.job_id)[1].result
         assert result["restored_files"] == 1 and result["run_id"] == run_id
         assert pc.store.get(pc.id, req.job_id)[1].state == "failed"
+        # API가 완전한 경우 동기화 폴더의 충돌은 차단하고 미도착 파일은 허용한다.
+        manifest.write_bytes(b"conflict")
+        mismatch = enqueue(pc, op)
+        assert pc.poll() == "failed"
+        assert "동기화 폴더" in pc.store.get(pc.id, mismatch.job_id)[1].message
+        manifest.write_bytes(manifest_bytes)
+        metrics.unlink()
+        assert execute(pc, op)[1]["restored_files"] == 0
+        assert not metrics.exists()
+        metrics.write_bytes(before)
         assert execute(pc, op)[1]["restored_files"] == 0
     assert result["attempt"] == 2
     run_id = result["run_id"]

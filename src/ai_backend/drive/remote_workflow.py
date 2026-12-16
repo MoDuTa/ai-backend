@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import sleep
 
 from ai_backend.features.data_versions import checksum
 from ai_backend.flows.training_pipeline import execute_workflow
@@ -21,11 +22,23 @@ from .job_schema import Pipeline, Resume
 from .training_requests import PublicationError
 
 
-def _restore_publication(worker, original, job):
+def _read_final(job):
+    """완료 직후 파일 잠금이 잠시 남아도 계산을 다시 실행하지 않는다."""
+    for delay in (0.1, 0.3):
+        try:
+            return job.read()
+        except OSError:
+            sleep(delay)
+    return job.read()
+
+
+def _restore_publication(worker, original, job, snapshot):
     """완료된 Prefect 실행을 재학습하지 않고 최초 게시 때와 같은 파일만 복구한다."""
     algorithm = original.operation.algorithm
     source = inside(worker.models, worker.models / job.model_id)
-    pinned = worker.workflow_checksums(original, job.id, job.model_id)
+    pinned = snapshot.get("publication_checksums") or worker.workflow_checksums(
+        original, job.id, job.model_id
+    )
     try:
         expected = publication_checksums(source)
     except (ValueError, OSError, KeyError, TypeError) as exc:
@@ -41,12 +54,6 @@ def _restore_publication(worker, original, job):
         raise PublicationError(
             "Drive 게시본 체크섬 충돌 · 기존 파일을 보존했습니다. 운영자가 게시본을 확인하세요."
         )
-    if remote == expected:
-        return 0
-    if not pinned:
-        raise PublicationError(
-            "최초 게시 체크섬 기록이 없어 자동 복구할 수 없습니다. 실행 PC의 보관 기록을 확인하세요."
-        )
     target = inside(worker.drive, worker.drive / "models" / algorithm / job.model_id)
     artifacts = source / "artifacts" if (source / "artifacts").is_dir() else source
     missing = []
@@ -61,6 +68,12 @@ def _restore_publication(worker, original, job):
         elif key not in remote:
             src = source / key if key == "run.json" else artifacts / Path(key).name
             missing.append((inside(source, src), dest, expected[key]))
+    if remote == expected:
+        return 0
+    if missing and not pinned:
+        raise PublicationError(
+            "최초 게시 체크섬 기록이 없어 자동 복구할 수 없습니다. 실행 PC의 보관 기록을 확인하세요."
+        )
     restored = 0
     for src, dest, digest in missing:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -106,7 +119,7 @@ def run(worker, task, notify):
         folder = base / task.job_id / "workflows"
         (marker,) = folder.glob("workflow-*/workflow.json")
         job = WorkflowRecord(folder, marker.parent.name)
-        snapshot = job.read()
+        snapshot = _read_final(job)
         saved = snapshot["request"]
         if saved["operator_id"] != request.operator_id or any(
             Path(saved[name]) != value
@@ -120,7 +133,7 @@ def run(worker, task, notify):
             raise ValueError("원래 실행 환경과 다른 PC 설정입니다.")
         if snapshot["status"] == "completed":
             notify(95, "완료된 워크플로우 게시본 대조 중")
-            restored = _restore_publication(worker, original, job)
+            restored = _restore_publication(worker, original, job, snapshot)
             return {**_summary(job, snapshot), "restored_files": restored}
     else:
         work = base / request.job_id
@@ -145,7 +158,9 @@ def run(worker, task, notify):
     notify(3, "Prefect 워크플로우 시작")
     # 부모의 로컬 실행 잠금을 상속하고 Drive 통신은 Worker 스레드에서만 수행한다.
     with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(copy_context().run, execute_workflow, job)
+        future = pool.submit(
+            copy_context().run, execute_workflow, job, capture_publication=True
+        )
         previous = None
         while not wait([future], timeout=10).done:
             try:
@@ -168,11 +183,12 @@ def run(worker, task, notify):
                 f"{LABELS.get(stage, 'Prefect')} · {finished}/{len(steps)}",
             )
         future.result()
-    return _summary(job, job.read())
+    return _summary(job, _read_final(job))
 
 
 def _summary(job, result):
     return {
+        "_publication_checksums": result.get("publication_checksums"),
         "workflow_id": job.id,
         "algorithm": result["request"]["algorithm"],
         "run_id": job.model_id,

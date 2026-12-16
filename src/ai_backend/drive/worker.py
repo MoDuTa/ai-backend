@@ -386,6 +386,9 @@ class Worker:
                 from .platform_tasks import execute
 
                 result = execute(self, notify)
+                pinned = (
+                    result.pop("_publication_checksums", None) if workflow else None
+                )
                 raw = json.dumps(result, ensure_ascii=False, allow_nan=False)
                 if not isinstance(result, dict) or not result:
                     raise ValueError("작업 결과 본문 누락")
@@ -400,6 +403,10 @@ class Worker:
 
                     folder = inside(self.models, self.models / result["run_id"])
                     hashes = publication_checksums(folder)
+                    if pinned is not None and pinned != hashes:
+                        raise PublicationError(
+                            "완료 후 로컬 모델이 변경됐습니다. 최초 게시 기록을 확인하세요."
+                        )
                 self._save("result", result=json.loads(raw), checksums=hashes)
             except PublicationError as exc:
                 self._save("failed", error=str(exc))
