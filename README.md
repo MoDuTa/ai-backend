@@ -939,7 +939,7 @@ uv run --locked python -m ai_backend.preprocessing.daejeon_dc_mapping `
 uv run --locked python -m ai_backend.preprocessing.daejeon_srtm --drive-root "$drive"
 ```
 
-`$drive`는 `bike-ai` 루트입니다. 대전은 `regions/daejeon/` 아래 `raw/terrain/srtm/SRTMGL1.003/N36E127.SRTMGL1.hgt.zip`과 `processed/bike/station_basics/monthly/monthly.parquet` 및 기준판 검증 기록을 사용합니다. 대여소 ID의 앞자리 0과 내부용 제외 표시를 유지합니다. 각 기준월의 위치에 가장 가까운 표본을 골라 `elevation_m`에 저장하고, 같은 거리면 남쪽·동쪽 표본을 선택합니다. 좌표나 고도가 없는 경우 `elevation_status`에 사유를 남깁니다.
+`$drive`는 `bike-ai` 루트입니다. 대전은 `regions/daejeon/` 아래 `raw/terrain/srtm/SRTMGL1.003/N36E127.SRTMGL1.hgt.zip`과 `processed/bike/station_basics/monthly/monthly.parquet` 및 기준판 검증 기록을 사용합니다. 대여소 ID의 앞자리 0과 내부용 제외 표시를 유지합니다. 대전 월별 학습셋은 기준판과 검증 기록을 임시 폴더에 복사하고 학습셋 출처에 기록할 SHA-256과 대조합니다. 격자와 고도는 같은 사본으로 계산하고, 복사 중 판본이 달라지면 생성을 중단합니다. 각 기준월의 위치에 가장 가까운 표본을 골라 `elevation_m`에 저장하고, 같은 거리면 남쪽·동쪽 표본을 선택합니다. 좌표나 고도가 없는 경우 `elevation_status`에 사유를 남깁니다.
 
 거래로 추정한 좌표는 다음 달 1일부터 적용합니다. 당시 원본 공개 시각은 확인되지 않았습니다. 동일한 결과는 재사용하고 입력 또는 결과가 달라지면 기존 파일을 덮어쓰지 않습니다. 대전 보유 데이터에서 원본과 정제본을 조회할 수 있습니다.
 
