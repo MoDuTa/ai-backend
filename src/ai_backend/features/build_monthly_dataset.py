@@ -68,6 +68,7 @@ from ai_backend.preprocessing.recent_usage import recent_metadata
 from ai_backend.preprocessing.rental_profile import profile_metadata
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.scratch import scratch_root
+from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     ESTIMATED_TARGET_BASIS,
@@ -319,6 +320,7 @@ def build_monthly_dataset(
     progress: Callable[[BuildStage], None] | None = None,
     include_estimated_zeros: bool = False,
     region: str = SEOUL,
+    target_policy: str | None = None,
     expected_catalog: str | None = None,
 ) -> tuple[int, int]:
     """각 피처 조합의 월별 결과를 덮어쓰기 없이 저장합니다."""
@@ -330,8 +332,13 @@ def build_monthly_dataset(
             "지역 카탈로그가 변경됐습니다. 목록을 새로고침한 뒤 생성하세요."
         )
     daejeon = region == DAEJEON
+    if target_policy is not None and (
+        not daejeon or target_policy not in daejeon_policy.BASES
+    ):
+        raise ValueError("대전에서만 정답 정책 A·B·C를 선택할 수 있습니다.")
+    policy = target_policy or "A"
     if daejeon and include_estimated_zeros:
-        raise ValueError("대전은 기록 기반 정답만 지원합니다.")
+        raise ValueError("대전의 기본값은 기록 기반 정답입니다. 추정 0건은 --target-policy B 또는 C로 선택하세요.")
     legacy = features is None and not daejeon
     requested = DEFAULT_FEATURES if legacy else (features or ())
     inputs = find_month_inputs(
@@ -364,6 +371,7 @@ def build_monthly_dataset(
         parent /= feature_profile(
             selected, include_estimated_zeros=include_estimated_zeros,
             station_identity="station_identity" in inputs.files,
+            target_policy=policy,
         )
     destination = parent / month
     if destination.exists():
@@ -374,6 +382,11 @@ def build_monthly_dataset(
     basis = CONFIRMED_TARGET_BASIS if "target_evidence" in inputs.files else RECORDED_TARGET_BASIS
     if status_files:
         basis = ESTIMATED_TARGET_BASIS
+    if policy != "A":
+        from ai_backend.training.daejeon_targets import policy_inputs, write_augmented
+        extra = policy_inputs(drive, inputs)
+        used = (*used, *extra)
+        basis = daejeon_policy.BASES[policy]
     sdot = inputs.files["population_sdot"] if "population_sdot" in selected else ()
     sdot_pending = None
     sdot_versions = ()
@@ -451,7 +464,9 @@ def build_monthly_dataset(
             if not feature_count:
                 raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
             report(BuildStage.TARGETS)
-            if daejeon:
+            if policy != "A":
+                estimates = write_augmented(db, inputs, extra, policy, targets)
+            elif daejeon:
                 shutil.copyfile(inputs.files["rentals"][0], targets)
             else:
                 write_targets(
@@ -538,6 +553,12 @@ def build_monthly_dataset(
         }
         if daejeon:
             metadata["region"] = region
+            metadata["target_policy"] = policy
+            if policy != "A":
+                metadata["include_estimated_zeros"] = True
+                metadata["zero_rule"] = "daejeon_v4_month_end_v1"
+                metadata["estimated_weight"] = daejeon_policy.WEIGHT if policy == "C" else 1.0
+                quality["estimated_target_windows"] = estimates
             if "station_identity" in inputs.files:
                 metadata["station_identity"] = {
                     "version": "station_rekey_v1",
@@ -572,6 +593,10 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
     parser.add_argument("--month", required=True)
     parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
+    parser.add_argument(
+        "--target-policy", choices=tuple(daejeon_policy.BASES), type=str.upper,
+        help="대전 A 실기록만(기본), B V4 추정 0건 포함, C 추정 포함 구간의 학습 가중치 0.5",
+    )
     parser.add_argument("--include-estimated-zeros", action="store_true", help="정답에만 추정 0건 포함")
     parser.add_argument(
         "--features", nargs="*", help="기본 피처 이름 또는 등록된 custom_ ID"
@@ -582,6 +607,7 @@ def main() -> None:
         features, targets = build_monthly_dataset(
             args.drive_root, args.output_dir, args.month, selected,
             include_estimated_zeros=args.include_estimated_zeros,
+            target_policy=args.target_policy,
             region=args.region,
         )
     except (OSError, ValueError, duckdb.Error) as exc:

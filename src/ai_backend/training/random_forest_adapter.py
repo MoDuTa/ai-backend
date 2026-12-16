@@ -25,13 +25,13 @@ def fit_random_forest_regressor(
     model = RandomForestRegressor(warm_start=True, **params)
     # sklearn이 내부에서 요구하는 float64 정답을 미리 만들어 전체 복사를 피한다.
     # 문자열은 학습 월의 정수 코드로 변환되며 미등록 값과 결측은 NaN으로 전달된다.
-    with data.training_matrix(target, label_dtype=np.float64) as (matrix, labels):
+    with data.weighted_matrix(target, label_dtype=np.float64) as (matrix, labels, weights):
         # 트리를 추가할 때 기존 트리를 유지한다. 전체 입력 재검사는 최대 10회로 제한한다.
         step = max(10, ceil(rounds / 10))
         for start in range(0, rounds, step):
             trees = min(start + step, rounds)
             model.set_params(n_estimators=trees)
-            model.fit(matrix, labels)
+            model.fit(matrix, labels, sample_weight=weights)
             on_iteration(trees)
     return model.set_params(warm_start=False)
 

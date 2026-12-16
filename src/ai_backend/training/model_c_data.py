@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.scratch import check_space
+from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     ESTIMATED_TARGET_BASIS,
@@ -25,6 +26,7 @@ TARGETS = ("rental_0_30", "return_0_30", "rental_30_60", "return_30_60")
 CATEGORICAL_NUMBERS = ("weekday", "month_of_year", "season", "precipitation_type")
 BATCH_ROWS = 65536
 TARGET_BASIS_LABELS = {
+    **daejeon_policy.LABELS,
     RECORDED_TARGET_BASIS: "기록된 10분 집계만 사용",
     CONFIRMED_TARGET_BASIS: "운영·수집이 확인된 구간 사용",
     ESTIMATED_TARGET_BASIS: "기록된 집계 + 확인·추정 0건 포함 (v1)",
@@ -76,6 +78,16 @@ def read_target_basis(manifest_path: Path) -> str | None:
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
     basis = metadata.get("target_basis") if isinstance(metadata, dict) else None
+    if isinstance(metadata, dict) and "target_policy" in metadata:
+        policy = metadata["target_policy"]
+        if not isinstance(policy, str) or daejeon_policy.BASES.get(policy) != basis:
+            return None
+        if policy in ("B", "C") and (
+            metadata.get("zero_rule") != "daejeon_v4_month_end_v1"
+            or metadata.get("estimated_weight")
+            != (daejeon_policy.WEIGHT if policy == "C" else 1.0)
+        ):
+            return None
     return basis if isinstance(basis, str) and basis in TARGET_BASIS_LABELS else None
 
 
@@ -133,7 +145,9 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
                 pa.types.is_integer(dtype)
                 or pa.types.is_floating(dtype)
                 or pa.types.is_boolean(dtype)
-            ) or name.startswith("target_"):
+            ) or name.startswith(
+                ("target_", "estimated_slots_", "weight_0_30", "weight_30_60")
+            ):
                 raise ValueError(f"학습에 사용할 수 없는 피처입니다. {name}")
     return columns
 
@@ -181,6 +195,18 @@ def stage_month(
     if "model_station_id" in columns:
         projection = "f.station_no, " + projection
     observations = ", ".join(f"y.{name}" for name in target_cols)
+    basis = read_target_basis(targets.with_name("manifest.json"))
+    markers = {
+        f"{kind}_{half}"
+        for half in daejeon_policy.HALVES
+        for kind in ("estimated_slots", "weight")
+    }
+    if basis in daejeon_policy.LABELS:
+        if not markers <= existing:
+            raise ValueError(f"{month} 대전 추정 칸 수·가중치가 없습니다.")
+        observations += ", " + ", ".join(f"y.{name}" for name in sorted(markers))
+    elif markers & existing:
+        raise ValueError(f"{month} 대전 정답 정책과 가중치 열이 일치하지 않습니다.")
     has_label = " OR ".join(f"y.{name} IS NOT NULL" for name in target_cols)
     # 검증 시작 또는 종료 경계 이후의 거래가 정답에 들어오지 않도록 60분을 확보합니다.
     db.sql(
@@ -200,6 +226,24 @@ def stage_month(
         [str(output)],
     ).fetchall():
         raise ValueError(f"피처 또는 정답에 중복된 대여소·시각 키가 있습니다. {month}")
+    if basis in daejeon_policy.LABELS:
+        factor = daejeon_policy.WEIGHT if basis == daejeon_policy.WEIGHTED else 1.0
+        # 결측은 두 방향과 표본 정보가 모두 NULL이어야 한다. 임의의 가중치 혼입을 막는다.
+        checks = [
+            f"""((target_rental_{half} IS NULL AND target_return_{half} IS NULL
+                  AND estimated_slots_{half} IS NULL AND weight_{half} IS NULL)
+              OR (target_rental_{half} >= 0 AND target_return_{half} >= 0
+                  AND estimated_slots_{half} IN (0,1,2,3)
+                  AND weight_{half} = if(estimated_slots_{half}>0,{factor},1.0))) IS NOT TRUE"""
+            for half in daejeon_policy.HALVES
+        ]
+        if db.execute(
+            "SELECT 1 FROM read_parquet(?) WHERE " + " OR ".join(checks) + " LIMIT 1",
+            [str(output)],
+        ).fetchall():
+            raise ValueError(
+                f"{month} 대전 추정 칸 수 또는 구간별 학습 가중치가 잘못됐습니다."
+            )
     counts = db.execute(
         "SELECT "
         + ", ".join(f"count({name})" for name in target_cols)

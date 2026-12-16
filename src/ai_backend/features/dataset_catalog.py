@@ -419,16 +419,22 @@ ESTIMATED_SUFFIX = "-estimated_zero_v1"
 
 
 def feature_profile(features: tuple[str, ...], *, include_estimated_zeros: bool = False,
-                    station_identity: bool = False) -> str:
+                    station_identity: bool = False, target_policy: str = "A") -> str:
     base = [key for key in FEATURE_LABELS if key in features]
     custom = sorted({key for key in features if CUSTOM_KEY.fullmatch(key)})
     profile = "features-" + ("-".join((*base, *custom)) or "base")
     if station_identity:
         profile += "-id_v1"
+    if target_policy in ("B", "C"):
+        profile += f"-daejeon_{target_policy.lower()}_v1"
     return profile + ESTIMATED_SUFFIX if include_estimated_zeros else profile
 
 
 def profile_label(profile: str, labels: dict[str, str] | None = None) -> str:
+    for policy in ("B", "C"):
+        suffix = f"-daejeon_{policy.lower()}_v1"
+        if profile.endswith(suffix):
+            return profile_label(profile.removesuffix(suffix), labels) + f" · 정답 {policy}"
     if profile.endswith("-id_v1"):
         return profile_label(profile.removesuffix("-id_v1"), labels) + " · 대전 내부 ID v1"
     if profile == "legacy":
@@ -528,7 +534,7 @@ def training_entries(
                         f"{month} 학습 정답{suffix}",
                         "학습",
                         "두 30분 구간의 대여·반납량에 추정 0건을 포함합니다."
-                        if profile.endswith(ESTIMATED_SUFFIX)
+                        if profile.endswith((ESTIMATED_SUFFIX, "-daejeon_b_v1", "-daejeon_c_v1"))
                         else "두 30분 구간의 기록 기반 대여·반납량입니다. 피처 키로 붙입니다.",
                         f"{first} ~ {last}",
                         (targets,),

@@ -70,8 +70,9 @@ def fit_catboost_regressor(
                     "disk_free_bytes": free,
                 }
             )
+        weight = data.weight_sql(target)
         rows = data.db.sql(
-            f"SELECT x.target_{target}, {fields} FROM read_parquet(?) x "
+            f"SELECT x.target_{target}, {fields}{weight} FROM read_parquet(?) x "
             f"WHERE x.target_{target} IS NOT NULL",
             params=[data.train_files],
         )
@@ -80,6 +81,8 @@ def fit_catboost_regressor(
             "Label",
             *("Categ" if c in data.categorical else "Num" for c in data.columns),
         ]
+        if weight:
+            types.append("Weight")
         description.write_text(
             "".join(f"{index}\t{kind}\n" for index, kind in enumerate(types)),
             encoding="utf-8",

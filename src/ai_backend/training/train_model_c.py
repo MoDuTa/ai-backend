@@ -121,12 +121,13 @@ def fit_lightgbm_regressor(
     engine_params: dict,
     on_iteration: Callable[[int], None],
 ) -> lgb.Booster:
-    with data.training_matrix(target) as (matrix, labels):
+    with data.weighted_matrix(target) as (matrix, labels, weights):
         return lgb.train(
             engine_params,
             lgb.Dataset(
                 matrix,
                 label=labels,
+                weight=weights,
                 feature_name=list(data.columns),
                 categorical_feature=data.categorical,
             ),
