@@ -93,6 +93,24 @@ def plan(start, end, now, grids=GRIDS, *, reserve_weather=False):
     return expected
 
 
+def requested_weather_plan(start, end, now, grids=GRIDS):
+    """기간 복구에서 분리한 기상분을 같은 기준 시각으로 전부 검사한다."""
+    check_dates(start, end, now.date())
+    since = now - RESERVED_WINDOW
+    weather = {}
+    for offset in range((end - start).days + 1):
+        day = start + timedelta(days=offset)
+        weather.update(_weather_tasks(day, now, grids, since=since))
+
+    # 기한이 임박한 실황을 가장 먼저 요청하고 이미 만료된 실황은 뒤로 보낸다.
+    def priority(key):
+        if not key.startswith("weather/observation/"):
+            return 2
+        return int(expired_observation(key, now))
+
+    return {key: weather[key] for key in sorted(weather, key=priority)}
+
+
 def present(root, keys):
     """동명 Drive 폴더까지 합산한다. 조회 실패를 빈 폴더로 처리하지 않는다."""
     drive = Drive(root)
@@ -260,9 +278,28 @@ def main():
         action="store_true",
         help="정기 복구가 처리하는 최근 기상 구간 제외",
     )
+    parser.add_argument(
+        "--recent-weather",
+        action="store_true",
+        help="기간 복구에서 분리한 최근 기상분 검사",
+    )
+    parser.add_argument("--planned-at", type=datetime.fromisoformat)
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     now = datetime.now(KST)
+    if args.reserve_weather or args.recent_weather:
+        if (
+            args.reserve_weather == args.recent_weather
+            or args.weather_only
+            or not args.planned_at
+            or args.planned_at.tzinfo is None
+        ):
+            parser.error(
+                "분리 복구에는 하나의 작업 범위와 시간대가 있는 공통 기준 시각이 필요합니다."
+            )
+        now = args.planned_at.astimezone(KST)
+    elif args.planned_at:
+        parser.error("분리 복구에서만 --planned-at을 지정하세요.")
     if args.weather_only:
         if args.start or args.end or args.reserve_weather:
             parser.error(
@@ -276,12 +313,18 @@ def main():
         if not args.start or not args.end:
             parser.error("기간 복구에는 --start와 --end가 모두 필요합니다.")
         start, end = args.start, args.end
-        expected = plan(start, end, now, reserve_weather=args.reserve_weather)
+        if args.recent_weather:
+            expected = requested_weather_plan(start, end, now)
+        else:
+            expected = plan(start, end, now, reserve_weather=args.reserve_weather)
         period = f"{start} ~ {end}"
-    result = recover(os.environ["DRIVE_FOLDER_ID"], expected, now)
-    if args.reserve_weather:
-        result["weather_reserved_from_kst"] = (now - RESERVED_WINDOW).isoformat()
-        period += " · 최근 24시간 및 실행 중인 정기 기상 복구 구간 제외"
+    # 수동 기상 조회가 정기 복구를 오래 지연시키지 않게 수집 예산을 제한한다.
+    options = {"budget_seconds": 300} if args.recent_weather else {}
+    result = recover(os.environ["DRIVE_FOLDER_ID"], expected, now, **options)
+    if args.reserve_weather or args.recent_weather:
+        result["planned_at_kst"] = now.isoformat()
+        result["part"] = "recent" if args.recent_weather else "period"
+        period += " · 최근 기상" if args.recent_weather else " · 최근 기상 별도 검사"
     if args.weather_only:
         result.update(
             window_start_kst=since.isoformat(), window_end_kst=now.isoformat()

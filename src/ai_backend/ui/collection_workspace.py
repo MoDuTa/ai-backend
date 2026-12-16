@@ -248,6 +248,10 @@ def _recovery(day, refresh, io):
             "deferred": "미시도",
         }
         with output:
+            if report.get("recent_weather_checked"):
+                ui.label("요청 기간의 최근 기상 자료까지 별도로 대조했습니다.").classes(
+                    "cs-note"
+                )
             if reserved := report.get("weather_reserved_from_kst"):
                 cutoff = datetime.fromisoformat(reserved).astimezone(KST)
                 ui.label(
@@ -391,7 +395,7 @@ def _recovery(day, refresh, io):
         with ui.element("div").classes("cs-tools"):
             note = (
                 ui.label(
-                    "최근 24시간 기상은 매시 10분 정기 복구에서 처리합니다. 기간 복구는 정기 작업과 겹칠 수 있는 기상 자료를 제외합니다."
+                    "선택 기간의 최근 기상 자료도 검사합니다. 정기 기상 복구와 같은 파일을 동시에 쓰지 않도록 순서대로 처리합니다."
                 )
                 .classes("cs-note")
                 .props("role=status")

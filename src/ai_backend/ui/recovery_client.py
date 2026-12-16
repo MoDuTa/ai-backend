@@ -104,6 +104,30 @@ def _download(url):
         ) from None
 
 
+def _merge_weather(report, recent):
+    if recent.get("status") == "lookup_failed":
+        raise ValueError(recent["message"])
+    if recent.get("part") != "recent" or any(
+        not report.get(k) or report[k] != recent.get(k)
+        for k in ("start", "end", "planned_at_kst")
+    ):
+        raise ValueError(
+            "기간과 최근 기상 복구 보고서의 기준 시각 또는 날짜가 다릅니다."
+        )
+    if report["remaining"].keys() & recent["remaining"].keys():
+        raise ValueError("두 보고서의 누락 파일이 중복됩니다.")
+    for name, counts in recent["groups"].items():
+        if name not in {
+            label for key, label in LABELS.items() if key.startswith("weather/")
+        }:
+            raise ValueError("기상 보고서의 수집 항목을 확인하세요.")
+        current = report["groups"].setdefault(name, {})
+        for key, value in counts.items():
+            current[key] = current.get(key, 0) + value
+    report["remaining"].update(recent["remaining"])
+    report["recent_weather_checked"] = True
+
+
 def status(run_id):
     path = f"/runs/{int(run_id)}"
     run = _request(path)
@@ -125,6 +149,22 @@ def status(run_id):
     report = _download(_request(f"/artifacts/{int(result['id'])}/zip"))
     if report.get("status") == "lookup_failed":
         raise ValueError(report["message"])
+    if report.get("part") == "period":
+        recent = next(
+            (
+                a
+                for a in artifacts
+                if a["name"] == name + "-recent" and not a["expired"]
+            ),
+            None,
+        )
+        if not recent:
+            raise ValueError(
+                "최근 기상 복구 보고서가 없습니다. 기상 전용 복구를 확인하세요."
+            )
+        _merge_weather(
+            report, _download(_request(f"/artifacts/{int(recent['id'])}/zip"))
+        )
     if not set(report["groups"]).issubset(LABELS.values()):
         raise ValueError("보고서의 수집 항목이 올바르지 않습니다.")
     message = (

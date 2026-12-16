@@ -114,9 +114,69 @@ def test_reserved_weather_separates_even_overlapping_runs(tmp_path):
     for offset in (-55, 0, 55):
         recent = recovery.recent_weather_plan(now + timedelta(minutes=offset), grid)
         assert manual.keys().isdisjoint(recent)
+    urgent = recovery.requested_weather_plan(
+        now.date() - timedelta(days=2), now.date(), now, grid
+    )
+    full = recovery.plan(now.date() - timedelta(days=2), now.date(), now, grid)
+    assert manual.keys().isdisjoint(urgent)
+    assert manual.keys() | urgent.keys() == full.keys()
+    assert next(iter(urgent)) == "weather/observation/2026-12-13/1800/60_127.json.gz"
     workflow = yaml.safe_load(
         Path(".github/workflows/recover-collection.yml").read_text(encoding="utf-8")
     )
     assert "collection-recovery-weather" in workflow["concurrency"]["group"]
     assert "inputs.operator_key" in workflow["run-name"]
-    assert "--reserve-weather" in str(workflow["jobs"]["recover"]["steps"])
+    job = workflow["jobs"]["recover"]
+    assert "recent-weather-writer" in job["concurrency"]["group"]
+    assert "--recent-weather" in str(job["steps"]) and "--reserve-weather" in str(
+        job["steps"]
+    )
+
+
+def test_manual_weather_recovers_when_schedule_missed(tmp_path, monkeypatch):
+    from ai_backend.collection import realtime
+
+    now = datetime(2026, 12, 14, 17, 10, tzinfo=KST)
+    grid = tmp_path / "grids.csv"
+    grid.write_text("nx,ny\n60,127\n", encoding="utf8")
+    missing = "weather/observation/2026-12-13/1800/60_127.json.gz"
+    read = Mock(return_value=[{"collected_at": now.isoformat()}])
+    monkeypatch.setattr(realtime, "weather_pages", read)
+    planned = recovery.requested_weather_plan(
+        now.date() - timedelta(days=1), now.date(), now, grid
+    )
+    monkeypatch.setattr(
+        recovery, "present", Mock(side_effect=[set(planned) - {missing}, {missing}])
+    )
+    monkeypatch.setattr(recovery, "upload", Mock())
+    result = recovery.recover("root", planned, now)
+    assert result["groups"]["기상 실황"]["verified"] == 1
+    read.assert_called_once()
+
+
+def test_request_needs_both_reports(monkeypatch):
+    base = {
+        "start": "2026-12-14",
+        "end": "2026-12-14",
+        "planned_at_kst": "t",
+        "remaining": {},
+    }
+    reports = [
+        {"groups": {"기상 실황": {"verified": 2}}, "part": "period", **base},
+        {"groups": {"기상 실황": {"verified": 1}}, "part": "recent", **base},
+    ]
+    artifacts = [{"id": 10, "name": "recovery-1-2", "expired": False}]
+
+    def request(path):
+        if path.endswith("/artifacts"):
+            return {"artifacts": artifacts}
+        if path.endswith("/zip"):
+            return int(path.split("/")[2]) - 10
+        return {"run_attempt": 2, "status": "completed", "conclusion": "success"}
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(client, "_download", lambda index: reports[index])
+    with pytest.raises(ValueError, match="최근 기상"):
+        client.status(1)
+    artifacts.append({"id": 11, "name": "recovery-1-2-recent", "expired": False})
+    assert client.status(1)[1]["groups"]["기상 실황"]["verified"] == 3

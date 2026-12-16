@@ -31,8 +31,25 @@ concurrency:
   queue: max
 
 jobs:
-  recover:
+  plan:
     if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    outputs:
+      at: ${{ steps.clock.outputs.at }}
+    steps:
+      - id: clock
+        run: echo "at=$(date -u +%FT%TZ)" >> "$GITHUB_OUTPUT"
+
+  recover:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON((github.event_name == 'schedule' || inputs.weather_only) && '["scheduled"]' || '["recent","period"]') }}
+    concurrency:
+      group: ${{ matrix.part == 'period' && 'period-recovery-writer' || 'recent-weather-writer' }}
+      cancel-in-progress: false
+      queue: max
     runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
@@ -53,6 +70,8 @@ jobs:
       - name: 원격 Drive 대조 및 누락분 수집·재검사
         env:
           WEATHER_ONLY: ${{ github.event_name == 'schedule' || inputs.weather_only }}
+          PART: ${{ matrix.part }}
+          PLANNED_AT: ${{ needs.plan.outputs.at }}
           START_DAY: ${{ inputs.start }}
           END_DAY: ${{ inputs.end }}
           RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG }}
@@ -71,14 +90,19 @@ jobs:
             fi
             args=(--weather-only)
           else
-            args=(--start "$START_DAY" --end "$END_DAY" --reserve-weather)
+            args=(--start "$START_DAY" --end "$END_DAY" --planned-at "$PLANNED_AT")
+            if [[ "$PART" == "recent" ]]; then
+              args+=(--recent-weather)
+            else
+              args+=(--reserve-weather)
+            fi
           fi
           python3 -m ai_backend.collection.recovery "${args[@]}" --report "$RUNNER_TEMP/recovery.json"
       - name: 복구 결과 보관
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          name: recovery-${{ github.run_id }}-${{ github.run_attempt }}${{ matrix.part == 'recent' && '-recent' || '' }}
           path: ${{ runner.temp }}/recovery.json
           if-no-files-found: error
           retention-days: 14
