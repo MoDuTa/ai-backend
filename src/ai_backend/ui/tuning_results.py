@@ -426,6 +426,8 @@ class TuningResults:
                 "training_settings": trial["training_settings"],
                 "tuning_validation_months": months,
             }
+            if "region" in self.report:
+                payload["region"] = self.report["region"]
             if self.report.get("local_only"):
                 payload["local_only"] = True
             ui.clipboard.write(

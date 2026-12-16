@@ -32,6 +32,7 @@ ai-backend/
 │  │  ├─ study_sharing.py        # 완료 Study의 Drive 게시·검증·조회
 │  │  ├─ tuning_origin.py         # 재학습에 사용한 원본 Study·Trial 식별
 │  │  ├─ tuning_comparison.py     # 기본·튜닝 모델의 학습 조건 확인
+│  │  ├─ tuning_context.py       # 학습 탭·워크플로우·CLI의 지역별 입력과 Study 확인
 │  │  ├─ tuning_space.py         # 알고리즘별 Optuna 탐색 범위 및 조건 검증
 │  │  ├─ tuning_storage.py       # 로컬 SQLite Study 저장·재개
 │  │  ├─ tuning_tracking.py      # MLflow Study와 Trial 실행 기록
@@ -211,7 +212,7 @@ uv run --locked python -m ai_backend.ui.dashboard
 상단에서 **대전 → 워크플로우**를 선택하고 학습 월, 검증 시작·종료 월과 알고리즘을 입력합니다. 예를 들어 2025-06으로 학습하고 2025-07을 검증 시작·종료 월로 선택합니다. 기본 피처에 NASA 고도, SD, OD, DC를 선택적으로 추가할 수 있습니다.
 
 - 미리 정제한 타슈 입력을 확인하고 월별 학습셋을 생성하거나 입력 버전이 같은 기존 학습셋을 재사용합니다. 품질 검사와 공유 후 모델 4개를 학습하고, 검증 결과와 MLflow 기록을 확인해 모델을 게시합니다.
-- 대전은 기록 기반 정답만 사용합니다. 서울 자동 정제, 추정 0건, Optuna 자동 탐색, 사용자 피처와 서울 재고 비교는 적용하지 않습니다.
+- 대전은 기록 기반 정답만 사용합니다. 서울 자동 정제, 추정 0건, 사용자 피처와 서울 재고 비교는 적용하지 않습니다. **Optuna 탐색 후 추천 설정으로 학습**을 켜면 지정한 검증 월에서 후보를 비교하고 최적 설정으로 모델 4개를 다시 학습합니다.
 - 대전 실행 기록은 기본 `data/workflows/regions/daejeon/` 아래에 저장합니다. 입력을 보완한 후 같은 지역의 **이어 실행**을 사용하세요. 공유 경로는 Drive의 `regions/daejeon/training_sets/`와 `regions/daejeon/models/`입니다.
 
 ```powershell
@@ -221,7 +222,7 @@ uv run --locked python -m ai_backend.flows.training_pipeline --region daejeon --
 
 #### 대전 학습 탭
 
-지역을 **대전**으로 바꾸고 **학습** 탭에서 로컬 또는 공유 Drive의 피처 조합과 학습·검증 월을 선택합니다. 네 알고리즘의 기본 설정과 사용자 정의 설정을 지원합니다. 대전은 기록 기반 정답으로 대여·반납 모델 4개를 학습합니다. 서울의 정각 재고 검증과 Optuna 탐색은 대전에 적용하지 않습니다.
+지역을 **대전**으로 바꾸고 **학습** 탭에서 로컬 또는 공유 Drive의 피처 조합과 학습·검증 월을 선택합니다. 네 알고리즘의 기본 설정, 사용자 정의 설정과 Optuna 자동 튜닝을 지원합니다. 대전은 기록 기반 정답으로 대여·반납 모델 4개를 학습합니다. 서울의 정각 재고 검증은 대전에 적용하지 않습니다.
 
 지역을 전환하면 피처·월·설정과 제목·설명을 초기화합니다. 실행 중에는 시작한 지역의 모델 경로, 진행 표시와 실패 이력을 유지합니다.
 
@@ -556,9 +557,22 @@ uv run --locked python scripts/benchmark_random_forest.py --profile $profileId -
 
 #### Optuna로 모델 C 공통 설정 탐색
 
+학습 탭, Prefect 워크플로우와 CLI는 [공통 튜닝 모듈](src/ai_backend/training/tuning_context.py)에서 실행 지역에 맞는 학습셋과 Study를 확인합니다. 서울은 기존 경로와 명령을 그대로 씁니다. 대전은 2025년 6월까지 학습하고 2025년 7~12월 중 연속된 기간으로 후보를 비교합니다. 2026년 상반기는 독립 테스트용입니다.
+
+대전 예시에서는 2025년 6·7월 기본 조합을 미리 만들어 둡니다. 새 탐색, 재개와 조회 모두 `--region daejeon`을 지정합니다. 아래 재개 명령은 첫 실행이 중단돼 남은 Trial이 있을 때 사용합니다.
+
+```powershell
+uv run --locked python -m ai_backend.training.tune_model_c --region daejeon --study-name tashu-demo --profile features-base --train-months 2025-06 --validation-start 2025-07 --validation-end 2025-07 --trials 2
+uv run --locked python -m ai_backend.training.tune_model_c --region daejeon --resume tashu-demo
+uv run --locked python -m ai_backend.training.tune_model_c --region daejeon --show-study tashu-demo --share-drive "$drive"
+```
+
+학습 탭에서 실행한 대전 Study는 `data/optuna/regions/daejeon/`에 저장합니다. 워크플로우에서 실행한 탐색은 해당 작업 폴더 아래에 보관하며 실패 시 같은 워크플로우에서 재개합니다. 완료된 대전 Study의 공유본은 `regions/daejeon/tuning_studies/`에 저장합니다. **성능 검증**에서 공유 모델의 원본 Study와 선택한 Trial을 다시 확인할 수 있습니다.
+
+
 **학습 → 모델 설정 → Optuna 자동 튜닝**에서 알고리즘, 손실함수 후보, 파라미터별 탐색 범위와 Trial 수를 정합니다. **검증 기준**에서 MAE·MSE·RMSE 중 하나를 고르면 **실행 요약**에 탐색 설정과 예상 학습 횟수가 표시됩니다. **튜닝 시작**을 누르면 선택한 학습·검증 월로 로컬 Prefect 탐색을 시작합니다.
 
-실행 화면에서 처리한 Trial 수, 남은 수, 현재 최고 점수, Trial별 점수와 누적 최저 점수를 확인할 수 있습니다. **추천 TOP 5**에서 Trial을 선택하면 해당 설정과 타깃별 검증 지표가 표시됩니다. **추천 설정 복사**는 선택한 Trial의 학습 설정과 튜닝 검증 월을 JSON으로 복사합니다. 파일로 저장해 같은 알고리즘의 학습 CLI에 `--settings`로 전달하면 해당 월이 모델에 기록되고, 독립 테스트는 모델 선택에 사용한 마지막 월 이후부터 가능합니다. 기존 하이퍼파라미터 전용 JSON도 사용할 수 있습니다. **학습 설정으로 불러오기**는 같은 값을 사용자 정의 폼에 채우고 해당 검증 지표를 선택합니다. 학습·검증 월은 화면에 선택한 기간을 유지합니다. 내용을 확인하고 **학습 시작**을 누르면 최종 모델 4개를 학습합니다.
+실행 화면에서 처리한 Trial 수, 남은 수, 현재 최고 점수, Trial별 점수와 누적 최저 점수를 확인할 수 있습니다. **추천 TOP 5**에서 Trial을 선택하면 해당 설정과 타깃별 검증 지표가 표시됩니다. **추천 설정 복사**는 선택한 Trial의 지역, 학습 설정과 튜닝 검증 월을 JSON으로 복사합니다. 지역이 없는 기존 추천 설정은 서울로 간주합니다. 파일로 저장해 같은 알고리즘의 학습 CLI에 `--settings`로 전달하면 해당 월이 모델에 기록되고, 독립 테스트는 모델 선택에 사용한 마지막 월 이후부터 가능합니다. 기존 하이퍼파라미터 전용 JSON도 사용할 수 있습니다. **학습 설정으로 불러오기**는 같은 값을 사용자 정의 폼에 채우고 해당 검증 지표를 선택합니다. 학습·검증 월은 화면에 선택한 기간을 유지합니다. 내용을 확인하고 **학습 시작**을 누르면 최종 모델 4개를 학습합니다.
 
 페이지를 다시 열었을 때는 **튜닝 이력 → 저장된 Study → 결과 열기**로 진행 상황이나 완료 결과를 조회합니다. 남은 Trial이 있는 로컬 Study는 **이어 실행**을 누르면 저장된 데이터 버전·기간·탐색 설정·시간 제한으로 남은 횟수만 실행합니다. 예를 들어 목표 20개 중 5개를 마쳤다면 같은 Study에 15개를 이어 기록합니다. **튜닝 시작**은 새 Study를 생성합니다. 기본 폴더는 `data/optuna`입니다. CLI에서 다른 저장 폴더를 사용했다면 대시보드 실행 시 `--tuning-dir <폴더>`를 지정합니다.
 

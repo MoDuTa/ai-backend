@@ -126,7 +126,6 @@ def workflow_workspace(
             tune = ui.checkbox("Optuna 탐색 후 추천 설정으로 학습").mark(
                 "workflow-tune"
             )
-            tune.set_visibility(not daejeon)
             rounds.bind_visibility_from(
                 tune, "value", backward=lambda enabled: not enabled
             )

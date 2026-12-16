@@ -665,11 +665,13 @@ def load_reports(models_dir: Path, *, region: str = SEOUL) -> dict[str, dict]:
     return reports
 
 
-def load_refit_settings(path: Path) -> tuple[dict, tuple[str, ...], bool]:
+def load_refit_settings(path: Path, *, region: str = SEOUL) -> tuple[dict, tuple[str, ...], bool]:
     """Read plain algorithm settings or a recommendation copied from the dashboard."""
     payload = load_training_settings(path)
     if "training_settings" not in payload and "tuning_validation_months" not in payload:
         return payload, (), False
+    if payload.pop("region",SEOUL) != region:
+        raise ValueError("추천 설정과 학습 지역이 다릅니다.")
     local_only = payload.pop("local_only", False)
     if type(local_only) is not bool:
         raise ValueError("추천 설정의 local_only는 불리언이어야 합니다.")
@@ -737,7 +739,7 @@ def main() -> None:
         drive_root = Path(configured_drive)
     try:
         settings, study_months, tuning_local_only = (
-            load_refit_settings(args.settings) if args.settings else (None, (), False)
+            load_refit_settings(args.settings,region=args.region) if args.settings else (None, (), False)
         )
         output = train_model_c(
             args.dataset_dir,

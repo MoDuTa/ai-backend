@@ -46,7 +46,7 @@ from ai_backend.training.run_history import (
     read_run_export,
     redact_user_home,
 )
-from ai_backend.training.study_sharing import publish_study, read_shared_study
+from ai_backend.training.study_sharing import publish_study
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
     Selection,
@@ -56,6 +56,7 @@ from ai_backend.training.training_settings import (
     TRAINING_ALGORITHMS,
     load_training_settings,
 )
+from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_origin import origin_tags, trial_origin
 from ai_backend.training.tuning_space import tuning_space_from_config
 
@@ -228,7 +229,9 @@ def train_workflow_model(
         drive = Path(request.drive)
         origin = _workflow_origin(job, request)
         source_study = (
-            read_shared_study(drive, origin["study_uuid"], origin["share_digest"])
+            TuningContext(request.region).shared(
+                drive, origin["study_uuid"], origin["share_digest"]
+            )
             if origin and origin.get("share_digest")
             else None
         )
@@ -356,7 +359,8 @@ def tune_workflow_settings(
 ) -> WorkflowRequest:
     from ai_backend.flows.tuning_pipeline import run_tuning_flow
     from ai_backend.training.tune_model_c import study_summary
-    from ai_backend.training.tuning_storage import load_local_study
+
+    context = TuningContext(request.region)
 
     study_name = job.id.replace("workflow-", "study-", 1)
     storage = job.path.parent / "studies"
@@ -379,13 +383,13 @@ def tune_workflow_settings(
             report = None
             if pinned and pinned.get("share_digest"):
                 try:
-                    report = read_shared_study(
+                    report = context.shared(
                         drive, pinned["study_uuid"], pinned["share_digest"]
                     )
                 except FileNotFoundError:
                     pass  # The first publish may have failed after checkpointing the selection.
             if report is None:
-                report = study_summary(load_local_study(storage, study_name))
+                report = study_summary(context.local(storage, study_name))
             origin = trial_origin(report, number)
             if (
                 (pinned is not None and origin != pinned)
@@ -397,7 +401,7 @@ def tune_workflow_settings(
                 raise ValueError("선택해 둔 원본 Study·Trial이 변경되었습니다.")
         else:
             try:
-                load_local_study(storage, study_name)
+                context.local(storage, study_name)
             except FileNotFoundError:
                 resume = False
             else:
@@ -406,6 +410,7 @@ def tune_workflow_settings(
                 Path(request.datasets),
                 Selection(request.profile, training, request.start, request.end),
                 tuning_space_from_config(request.algorithm, request.tuning_space),
+                region=request.region,
                 storage_dir=storage,
                 study_name=study_name,
                 resume=resume,
@@ -418,6 +423,7 @@ def tune_workflow_settings(
             number = report["ranking"][0]["trial"]
             origin = trial_origin(report, number)
 
+        context.check(report)
         # Persist selection *before* Drive I/O; retrying a publish never reruns Optuna.
         job.update_step(
             "tune",

@@ -82,12 +82,12 @@ def test_daejeon_workflow_resumes_and_publishes(monthly, tmp_path, monkeypatch):
         {"features": ("weather",)},
         {"prepare_missing": True},
         {"include_estimated_zeros": True},
-        {"tuning_trials": 2},
+        {"tuning_trials": 0},
     ],
 )
 def test_wrong_regional_request_is_rejected_before_creation(tmp_path, changes):
     (tmp_path / "drive").mkdir()
-    with pytest.raises(ValueError, match="대전"):
+    with pytest.raises(ValueError, match="대전|Trial 횟수"):
         create_workflow(tmp_path / "jobs", replace(request_for(tmp_path), **changes))
     assert not (tmp_path / "jobs").exists()
 
@@ -127,3 +127,57 @@ def test_daejeon_cli_resume_uses_the_same_job(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", [*args, "--resume", job.id])
     training_pipeline.main()
     assert called == [job, job]
+
+
+def test_daejeon_workflow_tunes_and_reuses_pinned_trial(monthly, tmp_path, monkeypatch):
+    import ai_backend.flows.training_pipeline as pipeline
+    from ai_backend.training.run_history import read_run_export
+    from ai_backend.training.tuning_context import TuningContext
+
+    request = replace(
+        request_for(tmp_path),
+        rounds=None,
+        settings=None,
+        tuning_trials=2,
+        selection_metric="rmse",
+        tuning_space={
+            "ranges": {"rounds": [2, 3]},
+            "fixed_settings": {"num_threads": 1},
+        },
+    )
+    job = create_workflow(tmp_path / "jobs", request)
+    with prefect_test_harness():
+        with monkeypatch.context() as patch:
+
+            def offline(*args):
+                raise ValueError("탐색 결과 게시 중단")
+
+            patch.setattr(pipeline, "publish_study", offline)
+            with pytest.raises(RuntimeError, match="탐색 결과 게시 중단"):
+                execute_workflow(job)
+
+        def no_retry(*args, **kwargs):
+            pytest.fail("이미 끝난 탐색을 재실행했습니다.")
+
+        monkeypatch.setattr(
+            "ai_backend.flows.tuning_pipeline.run_tuning_flow", no_retry
+        )
+        output = Path(execute_workflow(job))
+    context = TuningContext("daejeon")
+    saved = job.read()["steps"]["tune"]
+    assert saved["status"] == "reused"
+    origin = saved["tuning_origin"]
+    study = context.local(job.path.parent / "studies", origin["study_id"])
+    assert len(study.trials) == 2 and study.best_trial.number == origin["trial_number"]
+    assert study.user_attrs["region"] == origin["region"] == "daejeon"
+    shared = context.shared(monthly.drive, origin["study_uuid"], origin["share_digest"])
+    assert shared["region"] == "daejeon"
+    assert not (monthly.drive / "tuning_studies").exists()
+    run = read_model_run(output, "공유")
+    assert run.region == "daejeon" and run.manifest["tuning_origin"] == origin
+    assert run.manifest["training_settings"] == origin["training_settings"]
+    assert (
+        read_run_export(request.model_root / job.model_id)["params"]["region"]
+        == "daejeon"
+    )
+    assert run.tuning_validation_months == ("2025-07",)

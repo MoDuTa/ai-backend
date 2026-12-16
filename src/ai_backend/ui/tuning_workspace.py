@@ -10,14 +10,15 @@ from optuna.exceptions import OptunaError
 from prefect.exceptions import PrefectException
 
 from ai_backend.features import local_data
+from ai_backend.features.regions import SEOUL
 from ai_backend.flows.tuning_pipeline import NoRankedTrials, run_tuning_flow
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator, redact_user_home
 from ai_backend.training.study_sharing import (
     list_shared_studies,
     publish_study,
-    read_shared_study,
 )
 from ai_backend.training.train_model_c import Selection
+from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
 from ai_backend.ui.tuning_results import TuningResults
 from ai_backend.ui.tuning_studies import StudyReader, list_local_studies
@@ -32,7 +33,9 @@ class TuningWorkspace:
         *,
         on_resume: Callable[[], Awaitable[None]] | None = None,
         can_resume: Callable[[], bool] = lambda: True,
+        region: str = SEOUL,
     ):
+        self.context = TuningContext(region)
         self.get_drive = get_drive
         self.can_resume = can_resume
         self.shared_open = False
@@ -171,7 +174,9 @@ class TuningWorkspace:
             )
         else:
             try:
-                options = await run.io_bound(list_shared_studies, drive)
+                options = await run.io_bound(
+                    list_shared_studies, drive, region=self.context.region
+                )
             except (ValueError, OSError) as exc:
                 if drive == self.get_drive():
                     self.shared.set_options({}, value=None)
@@ -197,7 +202,9 @@ class TuningWorkspace:
 
     async def refresh_local(self) -> None:
         try:
-            names = await run.io_bound(list_local_studies, self.storage)
+            names = await run.io_bound(
+                list_local_studies, self.storage, region=self.context.region
+            )
         except (OSError, ValueError) as exc:
             self.info.set_text(redact_user_home(str(exc)))
             return
@@ -216,7 +223,9 @@ class TuningWorkspace:
             return
         self.request += 1
         self.shared_open = False
-        self.reader = StudyReader(self.storage, self.studies.value)
+        self.reader = StudyReader(
+            self.storage, self.studies.value, region=self.context.region
+        )
         self.snapshot = None
         self.panel.clear()
         self._drive_controls()
@@ -250,7 +259,7 @@ class TuningWorkspace:
         self.info.set_text("공유 Study 파일을 확인하는 중")
         try:
             uuid, digest = key.split("/")
-            report = await run.io_bound(read_shared_study, drive, uuid, digest)
+            report = await run.io_bound(self.context.shared, drive, uuid, digest)
             if ticket != self.request or drive != self.get_drive():
                 return
             self.panel.update(report)
@@ -290,6 +299,7 @@ class TuningWorkspace:
         self.sharing = True
         self._drive_controls()
         try:
+            self.context.check(report)
             digest = await run.io_bound(publish_study, drive, report)
             if self.snapshot is report and drive == self.get_drive():
                 self.reader = None
@@ -339,6 +349,7 @@ class TuningWorkspace:
     async def resume(
         self, report: dict, dataset_dir: Path, operator: Operator, tracking_dir: Path
     ) -> None:
+        self.context.check(report)
         validation = report["validation_months"]
         await self.start(
             dataset_dir,
@@ -373,7 +384,7 @@ class TuningWorkspace:
         self.shared_open = False
         self.active_name = name
         self._drive_controls()
-        self.reader = StudyReader(self.storage, name)
+        self.reader = StudyReader(self.storage, name, region=self.context.region)
         self.snapshot = None
         self.open_button.disable()
         self.studies.disable()
@@ -399,6 +410,7 @@ class TuningWorkspace:
                 dataset_dir,
                 selection,
                 space,
+                region=self.context.region,
                 storage_dir=self.storage,
                 study_name=name,
                 n_trials=trials,

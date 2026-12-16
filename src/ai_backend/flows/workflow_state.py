@@ -64,8 +64,6 @@ class WorkflowRequest:
     def __post_init__(self):
         training_region(self.region)
         if self.region == DAEJEON:
-            if self.tuning_trials is not None or self.tuning_space is not None:
-                raise ValueError("대전 워크플로우는 Optuna 탐색을 지원하지 않습니다.")
             if set(self.features) - DAEJEON_LABELS.keys():
                 raise ValueError("대전에서 지원하는 학습 피처를 선택하세요.")
             # 새 요청과 재개 요청 모두 정제 방식과 정답 기준을 확인한다.

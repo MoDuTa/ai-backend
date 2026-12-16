@@ -60,7 +60,7 @@ _STYLE = """
 
 
 def training_settings_form(
-    state: TrainingSettingsState, on_change: Callable[[], None], *, allow_tuning: bool = True
+    state: TrainingSettingsState, on_change: Callable[[], None]
 ) -> Callable[[], None]:
     """Update one client's draft while keeping the active input and its cursor intact."""
     ui.add_css(_STYLE)
@@ -239,8 +239,6 @@ def training_settings_form(
             .props('role="group" aria-label="학습 모드"')
         ):
             for key, label in MODE_LABELS.items():
-                if key == "optuna" and not allow_tuning:
-                    continue
                 button = (
                     ui.button(label, color=None, on_click=partial(select, False, key))
                     .props("unelevated no-caps")

@@ -55,7 +55,7 @@ def test_daejeon_training_tab(monthly, tmp_path):
             region = await select_daejeon(user)
             user.find(kind=ui.tab, content="학습").click()
             await user.should_see("대전 타슈 · 학습")
-            await user.should_not_see(marker="mode-optuna")
+            await user.should_see(marker="mode-optuna")
             user.find(kind=ui.checkbox, content="2025-06").click()
             for label in ("검증 시작 월", "검증 종료 월"):
                 [field] = user.find(kind=ui.select, content=label).elements
@@ -99,7 +99,7 @@ def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
             region = await select_daejeon(user)
             user.find(kind=ui.tab, content="워크플로우").click()
             await user.should_see("대전 타슈 · 정제된 입력")
-            await user.should_not_see(marker="workflow-tune")
+            await user.should_see(marker="workflow-tune")
             await user.should_not_see("누락된 10분 집계")
             for label, month in (
                 ("학습 월", "2025-06"),
@@ -110,6 +110,8 @@ def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
             [algorithm] = user.find(marker="workflow-algorithm").elements
             with user:
                 algorithm.set_value("random_forest")
+            user.find(marker="workflow-tune").click()
+            await user.should_see(marker="workflow-trials")
             user.find(kind=ui.button, content="워크플로우 실행").click()
             await user.should_see("Random Forest ·", retries=50)
             for _ in range(50):
@@ -121,6 +123,7 @@ def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
             request = job.read()["request"]
             assert request["region"] == "daejeon" and not request["prepare_missing"]
             assert request["algorithm"] == "random_forest"
+            assert request["tuning_trials"] == 5 and request["tuning_space"]
             with user:
                 region.set_value("seoul")
             await user.should_see(marker="workflow-tune")
@@ -128,3 +131,72 @@ def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
             await user.should_see("저장된 실행이 없습니다.")
 
     asyncio.run(submit())
+
+
+def test_daejeon_tuning_refit_and_region_switch(monthly, tmp_path):
+    from prefect.testing.utilities import prefect_test_harness
+
+    from ai_backend.training.study_sharing import list_shared_studies
+    from ai_backend.ui.tuning_studies import list_local_studies
+
+    models, studies = tmp_path / "models", tmp_path / "studies"
+    page = partial(
+        dashboard, monthly.drive, monthly.datasets, models, tmp_path / "jobs", studies
+    )
+
+    async def tune():
+        async with user_simulation(page) as user:
+            region = await select_daejeon(user)
+            user.find(kind=ui.tab, content="학습").click()
+            user.find(kind=ui.checkbox, content="2025-06").click()
+            for label in ("검증 시작 월", "검증 종료 월"):
+                [field] = user.find(kind=ui.select, content=label).elements
+                with user:
+                    field.set_value("2025-07")
+            user.find(marker="mode-optuna").click()
+            for key, value in (
+                ("tuning-trials", "2"),
+                ("tuning-rounds-low", "1"),
+                ("tuning-rounds-high", "3"),
+            ):
+                [field] = user.find(marker=key).elements
+                with user:
+                    field.set_value(value)
+            user.find(kind=ui.button, content="튜닝 시작").click()
+            await user.should_see("탐색 완료", retries=800)
+            [apply] = user.find(marker="apply-trial").elements
+            for _ in range(150):
+                if apply.enabled:
+                    break
+                await asyncio.sleep(0.1)
+            assert apply.enabled
+            user.find(marker="apply-trial").click()
+            await user.should_see(marker="restore-study-data")
+            user.find(kind=ui.button, content="학습 시작").click()
+            await user.should_see("공유 Drive 게시 완료", retries=500)
+            [folder] = (models / "regions/daejeon").glob("run-*")
+            run = read_model_run(folder, "로컬")
+            origin = run.manifest["tuning_origin"]
+            assert origin["region"] == "daejeon" and run.tuning_validation_months == (
+                "2025-07",
+            )
+            assert list_local_studies(studies, region="daejeon") == [origin["study_id"]]
+            assert not list_local_studies(studies)
+            assert list_shared_studies(monthly.drive, region="daejeon")
+            assert not list_shared_studies(monthly.drive)
+            user.find(kind=ui.tab, content="성능 검증").click()
+            await user.should_see(marker=f"select-{run.identity}", retries=150)
+            user.find(marker=f"select-{run.identity}").click()
+            await user.should_see(marker="open-origin-study")
+            user.find(marker="open-origin-study").click()
+            await user.should_see("공유 Study ·", retries=100)
+            with user:
+                region.set_value("seoul")
+            # 양쪽에 같은 모드 버튼이 있으므로 서울의 데이터 목록으로 바뀐 뒤 누른다.
+            await user.should_see("선택할 학습셋이 없습니다.", retries=100)
+            user.find(marker="mode-optuna").click()
+            await user.should_see("저장된 로컬 Study가 없습니다.", retries=100)
+            await user.should_not_see("탐색 완료")
+
+    with prefect_test_harness():
+        asyncio.run(tune())
