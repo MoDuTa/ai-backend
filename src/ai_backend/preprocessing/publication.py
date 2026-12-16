@@ -124,8 +124,15 @@ def publish_group(
             cleanup = folder / f".publish-cleanup-{uuid4().hex}"
             pending.rename(cleanup)
         except BaseException:
-            if pending.exists():
-                _restore(folder, pending, keys)
+            # 호출자에게는 게시 오류를 전달하고 복구 실패는 별도로 기록한다.
+            try:
+                if pending.exists():
+                    _restore(folder, pending, keys)
+            except Exception:
+                LOG.exception(
+                    "게시 중단 후 복구 실패. 재시도 전 복구 기록을 확인하세요: %s",
+                    pending / "changes.json",
+                )
             raise
         try:
             shutil.rmtree(cleanup)

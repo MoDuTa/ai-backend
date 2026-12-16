@@ -83,6 +83,44 @@ def test_live_lock_blocks_publication_but_leftover_file_does_not(tmp_path, input
         publish(inputs, folder, False, lock_name=".writer.lock")
 
 
+def test_restore_error_preserves_original_failure_and_allows_retry(
+    tmp_path, inputs, monkeypatch, caplog
+):
+    folder = tmp_path / "out"
+    folder.mkdir()
+    for source in inputs:
+        (folder / source.name).write_bytes(b"old")
+    pending = folder / publication.PENDING
+    journal = pending / "changes.json"
+    replace = Path.replace
+    original = OSError("publish failed")
+
+    def fail_publish_and_restore(path, dest):
+        if path == pending / "ready" / inputs[1].name:
+            raise original
+        if path == pending / "old" / inputs[1].name:
+            raise PermissionError("backup locked")
+        return replace(path, dest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_publish_and_restore)
+        with pytest.raises(OSError, match="publish failed") as caught:
+            publish(inputs, folder, True)
+    assert caught.value is original
+    assert "backup locked" in caplog.text
+    assert str(journal) in caplog.text
+    assert journal.is_file()
+    assert (pending / "old" / inputs[1].name).read_bytes() == b"old"
+
+    # 같은 목록으로 재시도하면 남은 백업부터 복구하고 덮어쓰기 정책을 적용한다.
+    with pytest.raises(FileExistsError):
+        publish(inputs, folder, False)
+    assert not pending.exists()
+    assert all((folder / p.name).read_bytes() == b"old" for p in inputs)
+    publish(inputs, folder, True)
+    assert all((folder / p.name).read_bytes() == b"new" for p in inputs)
+
+
 def test_interrupted_new_version_is_restored_before_retry(tmp_path, inputs):
     folder = tmp_path / "out"
     pending = folder / publication.PENDING
