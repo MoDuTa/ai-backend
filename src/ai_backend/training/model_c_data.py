@@ -15,18 +15,16 @@ from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.scratch import check_space
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
-    ESTIMATED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
 
 KEYS = ("station_no", "prediction_at_kst")
 TARGETS = ("rental_0_30", "return_0_30", "rental_30_60", "return_30_60")
-CATEGORICAL_NUMBERS = ("weekday", "month_of_year", "season", "precipitation_type")
+CATEGORICAL_NUMBERS = ("weekday", "precipitation_type")
 BATCH_ROWS = 65536
 TARGET_BASIS_LABELS = {
     RECORDED_TARGET_BASIS: "기록된 10분 집계만 사용",
     CONFIRMED_TARGET_BASIS: "운영·수집이 확인된 구간 사용",
-    ESTIMATED_TARGET_BASIS: "기록된 집계 + 확인·추정 0건 포함 (v1)",
 }
 
 

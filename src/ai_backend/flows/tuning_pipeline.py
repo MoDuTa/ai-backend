@@ -12,7 +12,6 @@ from prefect.settings import (
     temporary_settings,
 )
 
-from ai_backend.features import local_data
 from ai_backend.flows.training_pipeline import IO_TASK, use_configured_api
 from ai_backend.local_job import local_job
 from ai_backend.training.run_history import Operator
@@ -118,10 +117,6 @@ def run_tuning_flow(
     expected_datasets: dict[str, str] | None = None,
 ) -> dict:
     """Run from the CLI or a parent flow, retaining the same study name on task retries."""
-    if local_data.local_profile(selection.profile):
-        local_data.check_training_paths(
-            dataset_dir / selection.profile, storage_dir, tracking_dir
-        )
     if resume and study_name is None:
         raise ValueError("재개할 Study 이름이 필요합니다.")
     if study_name is None:
@@ -140,8 +135,7 @@ def run_tuning_flow(
     # A nested flow shares its parent's API, including ephemeral test/dashboard servers.
     context = (
         nullcontext()
-        if flow_run.id
-        or (not local_data.local_profile(selection.profile) and use_configured_api())
+        if flow_run.id or use_configured_api()
         else temporary_settings(
             {PREFECT_API_URL: None, PREFECT_SERVER_EPHEMERAL_ENABLED: True}
         )

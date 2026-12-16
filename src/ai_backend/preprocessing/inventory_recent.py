@@ -9,9 +9,7 @@ from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import duckdb
 import pyarrow as pa
-import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 
 from ai_backend.preprocessing.rental_10min import PROCESSING_ERRORS, publish
@@ -57,7 +55,12 @@ def read_page(path: Path, observed_at: datetime) -> dict[str, int]:
     return stocks
 
 
-def write_pages(pages: list[Path], output: Path) -> None:
+def write_inventory(source: Path, output: Path) -> None:
+    """정각별로 페이지를 합쳐 한 대여소·시각당 한 행을 기록합니다."""
+    pages = sorted(source.glob("*/*/page_*.json.gz"))
+    if not pages:
+        raise ValueError(f"날짜/시간대별 API 응답이 없습니다. {source}")
+
     hours = total_rows = 0
     with pq.ParquetWriter(output, SCHEMA, compression="zstd") as writer:
         for folder, group in groupby(pages, key=lambda path: path.parent):
@@ -99,62 +102,6 @@ def write_pages(pages: list[Path], output: Path) -> None:
     print(f"원본 {len(pages):,}개, {hours:,}시간, 재고 {total_rows:,}행", flush=True)
 
 
-def write_inventory(source: Path, output: Path) -> None:
-    """페이지 원본과 7일 CSV의 실제 관측만 대여소 번호·정각 기준으로 합칩니다."""
-    pages = sorted(source.glob("*/*/page_*.json.gz"))
-    exports = sorted(source.glob("seoul_bike_inventory_hourly_*.csv"))
-    if not exports:
-        if not pages:
-            raise ValueError(f"시간대별 API 응답이나 CSV가 없습니다. {source}")
-        write_pages(pages, output)
-        return
-
-    with TemporaryDirectory(prefix="recent-stock-") as temp, duckdb.connect() as conn:
-        conn.execute("""
-            CREATE TABLE observations (
-                station_no VARCHAR NOT NULL CHECK (station_no <> ''),
-                observed_at_kst TIMESTAMP NOT NULL,
-                stock_count BIGINT NOT NULL CHECK (stock_count >= 0)
-            )
-        """)
-        if pages:
-            page_file = Path(temp) / "pages.parquet"
-            write_pages(pages, page_file)
-            conn.execute(
-                "INSERT INTO observations SELECT * FROM read_parquet(?)",
-                [str(page_file)],
-            )
-        for path in exports:
-            # 서울시 내부 ID(ST-...)와 학습셋의 대여소 번호는 서로 다른 키입니다.
-            conn.execute(
-                r"""
-                INSERT INTO observations
-                SELECT regexp_extract(stationName, '^\s*0*([1-9][0-9]*)\s*\.', 1),
-                       CASE WHEN regexp_full_match(stationDt, '[0-9]{10}')
-                            THEN strptime(stationDt, '%Y%m%d%H') END,
-                       CASE WHEN regexp_full_match(parkingBikeTotCnt, '[0-9]+')
-                            THEN parkingBikeTotCnt::BIGINT END
-                FROM read_csv(?, header=true, all_varchar=true)
-                """,
-                [str(path)],
-            )
-        conflict = conn.execute("""
-            SELECT station_no, observed_at_kst FROM observations GROUP BY ALL
-            HAVING min(stock_count) <> max(stock_count) LIMIT 1
-        """).fetchone()
-        if conflict:
-            raise ValueError(
-                f"대여소 {conflict[0]}의 {conflict[1]} 재고값이 서로 다릅니다."
-            )
-        conn.execute(
-            """
-            COPY (SELECT DISTINCT * FROM observations ORDER BY observed_at_kst, station_no)
-            TO ? (FORMAT PARQUET, COMPRESSION ZSTD)
-        """,
-            [str(output)],
-        )
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="날짜별 원본 폴더를 포함하는 경로")
@@ -165,14 +112,8 @@ def main() -> None:
         with TemporaryDirectory(prefix="inventory-recent-") as temp:
             output = Path(temp) / "station_inventory_recent.parquet"
             write_inventory(args.input, output)
-            csv_output = output.with_suffix(".csv")
-            with csv_output.open("wb") as stream:
-                stream.write(b"\xef\xbb\xbf")
-                with pacsv.CSVWriter(stream, SCHEMA) as writer:
-                    for batch in pq.ParquetFile(output).iter_batches():
-                        writer.write_batch(batch)
             publish(
-                [output, csv_output],
+                [output],
                 args.output_dir,
                 args.overwrite,
                 lock_name=".inventory_recent.lock",

@@ -26,11 +26,6 @@ NATIONWIDE_SNAPSHOT = re.compile(r"20\d\d-\d\d-\d\d")
 NON_DATA_DIRS = {"config", "training_sets", "models", "evaluation", "metadata"}
 
 
-def regional_output(output: Path, region: str) -> Path:
-    """서울 학습·검증의 features-* 검색에서 대전 결과를 분리한다."""
-    return output / REGIONS / DAEJEON if region == DAEJEON else output
-
-
 def region_root(root: Path, region: str) -> Path:
     if not REGION_ID.fullmatch(region):
         raise ValueError(f"지역 ID 형식이 올바르지 않습니다. {region}")

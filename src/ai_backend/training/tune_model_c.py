@@ -17,7 +17,6 @@ from lightgbm.basic import LightGBMError
 from optuna.trial import TrialState
 from xgboost.core import XGBoostError
 
-from ai_backend.features import local_data
 from ai_backend.features.data_versions import code_version
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.regions import SEOUL
@@ -107,8 +106,6 @@ def tune_model_c(
     on_study_exit: Callable[[optuna.Study, str], None] | None = None,
 ) -> optuna.Study:
     """Fit four regressors per trial. A separate final fit can use the recommended settings."""
-    if local_data.local_profile(selection.profile):
-        local_data.check_training_paths(dataset_dir / selection.profile, storage_dir)
     metric = normalize_selection_metric(selection_metric)
     if type(n_trials) is not int or n_trials < 1:
         raise ValueError("Trial 횟수는 1 이상의 정수여야 합니다.")

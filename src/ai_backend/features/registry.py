@@ -17,6 +17,7 @@ class Source:
     preprocess: str = ""
     keys: tuple[str, ...] = ()
     unit: str = ""
+
     additional_patterns: tuple[str, ...] = ()
 
     def describe(self) -> str:
@@ -33,29 +34,10 @@ class Source:
 with files("ai_backend").joinpath("config", "datasets.toml").open("rb") as stream:
     _registry = tomllib.load(stream)
 
-
-def _sources(registry):
-    return {
-        key: Source(
-            **{
-                **values,
-                "keys": tuple(values.get("keys", ())),
-                "additional_patterns": tuple(values.get("additional_patterns", ())),
-            }
-        )
-        for key, values in registry["sources"].items()
-    }
-
-
-SOURCES = _sources(_registry)
-with files("ai_backend").joinpath("config", "daejeon.toml").open("rb") as stream:
-    _daejeon = tomllib.load(stream)
-
-CATALOG_SOURCES = {
-    "seoul": SOURCES,
-    "daejeon": {**_sources(_daejeon), "holidays": SOURCES["holidays"]},
+SOURCES = {
+    key: Source(**{**values, "keys": tuple(values.get("keys", ()))})
+    for key, values in _registry["sources"].items()
 }
-CATALOG_METADATA = {"daejeon": _daejeon["metadata_patterns"]}
 GROUP_OUTPUT_COLUMNS = {
     key: tuple(values["columns"]) for key, values in _registry["features"].items()
 }
@@ -73,28 +55,12 @@ REQUIRED_LABELS = {
     if values.get("required")
 }
 DEFAULT_FEATURES = tuple(_registry["default_features"])
-DAEJEON_LABELS = {key: spec["label"] for key, spec in _daejeon["features"].items()}
-DAEJEON_REQUIRED = {"stations": "타슈 전월 대여소 기준정보", "rentals": "타슈 모델 C 기록 기반 정답"}
-DAEJEON_SOURCES = {key: tuple(spec["sources"]) for key, spec in _daejeon["features"].items()}
-for _key, _spec in _daejeon["features"].items():
-    if tuple(_spec["columns"]) != GROUP_OUTPUT_COLUMNS[_key]:
-        raise ValueError(f"대전 {_key.upper()} 출력 열과 공통 피처 열이 다릅니다.")
 
 STATION_SNAPSHOTS = SOURCES["stations"].pattern
-STATION_CAPACITY = SOURCES["station_capacity"].pattern
 WEATHER_FILES = SOURCES["weather"].pattern
 PRECIPITATION_FILES = SOURCES["precipitation"].pattern
-PRESSURE_FILES = SOURCES["asos_pressure_hourly"].pattern
 HOLIDAY_FILES = SOURCES["holidays"].pattern
 RENTAL_COUNTS = PurePosixPath(SOURCES["rentals"].pattern).parent.as_posix()
-RENTAL_PROFILE = SOURCES["rental_profile"].pattern
-RENTAL_PROFILE_GROUPS = ("usual_rentals", "usual_returns", "commute")
-RECENT_USAGE = SOURCES["recent_usage"].pattern
-RECENT_INPUT_GROUPS = tuple(
-    key for key, sources in FEATURE_SOURCES.items() if "recent_usage" in sources
-)
-NEIGHBOR_GROUPS = ("sd", "od", "dc")
-RECENT_GROUPS = tuple(key for key in RECENT_INPUT_GROUPS if key not in NEIGHBOR_GROUPS)
 INVENTORY_COUNTS = PurePosixPath(SOURCES["inventory"].pattern).parent.as_posix()
 TARGET_EVIDENCE_FILES = (
     "processed/bike/seoul/features/station_operation_intervals.parquet",

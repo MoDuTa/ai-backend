@@ -15,7 +15,6 @@ import sklearn
 from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
-from ai_backend.features import local_data
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.sharing_policy import NOTICE, input_local_only, run_local_only
 from ai_backend.local_job import local_job
@@ -263,14 +262,6 @@ def evaluate_saved_model(
     tracking_dir: Path | None = None,
     share_drive: Path | None = None,
 ) -> dict:
-    private = local_data.local_profile(run.profile)
-    if private:
-        local_data.check_training_paths(
-            dataset_dir / run.profile,
-            record_to,
-            tracking_dir or local_tracking_dir(),
-            drive=share_drive,
-        )
     sources = output_profiles(dataset_dir).get(run.profile, {})
     months = evaluation_months(run, start, end, set(sources), evaluation_kind)
     metric = normalize_selection_metric(
@@ -458,7 +449,7 @@ def evaluate_saved_model(
                 manifest,
                 result,
                 tracking,
-                None if private else share_drive,
+                share_drive,
                 inputs=inputs,
             )
     return result

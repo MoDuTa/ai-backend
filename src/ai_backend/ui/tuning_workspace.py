@@ -9,7 +9,6 @@ from nicegui import run, ui
 from optuna.exceptions import OptunaError
 from prefect.exceptions import PrefectException
 
-from ai_backend.features import local_data
 from ai_backend.flows.tuning_pipeline import NoRankedTrials, run_tuning_flow
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator, redact_user_home
 from ai_backend.training.study_sharing import (
@@ -142,7 +141,6 @@ class TuningWorkspace:
                 and not self.active_name
                 and not self.shared_open
                 and self.snapshot
-                and not local_data.local_profile(self.snapshot.get("profile", ""))
                 and not self.snapshot.get("local_only")
                 and self.snapshot.get("status") == "COMPLETE"
             )

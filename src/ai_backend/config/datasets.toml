@@ -16,17 +16,6 @@ pattern = "raw/bike/seoul/inventory_hourly/*/*.zip"
 description = "서울시가 분기별로 공개한 대여소별 정각 재고입니다."
 source_url = "https://data.seoul.go.kr/dataList/OA-22382/F/1/datasetView.do"
 
-[sources.inventory_recent_source]
-name = "따릉이 시간별 재고 API 원본"
-kind = "원본"
-pattern = "raw/bike/seoul/inventory_recent/*/*/page_*.json.gz"
-additional_patterns = ["raw/bike/seoul/inventory_recent/seoul_bike_inventory_hourly_*.csv"]
-description = "최근 7일 API에서 수집한 대여소별 정각 재고입니다. 원본 기간은 페이지 폴더와 CSV 파일명 기준입니다."
-coverage = "recent-inventory-files"
-source_url = "https://data.seoul.go.kr/dataList/OA-20447/A/1/datasetView.do"
-keys = ["stationDt", "stationId"]
-unit = "대여소 × 정각(KST)"
-
 [sources.station_source]
 name = "대여소 기본정보"
 kind = "원본"
@@ -66,45 +55,6 @@ pattern = "raw/weather/observation/*/*.zip"
 description = "기상청에서 내려받은 격자별 기상 요소의 원본입니다."
 coverage = "weather-folders"
 
-[sources.asos_pressure_raw]
-name = "서울 ASOS 시간별 해면기압 원본"
-kind = "원본"
-pattern = "raw/weather/asos/sea_level_pressure/20??/OBS_ASOS_TIM_*.csv"
-description = "서울 108번 관측소의 시간별 해면기압과 원본 품질검사 코드입니다."
-coverage = "csv-dates-cp949:일시"
-source_url = "https://data.kma.go.kr/data/grnd/selectAsosRltmList.do?pgmNo=36"
-keys = ["지점", "일시"]
-unit = "지점 × 정각(KST), hPa"
-
-[sources.asos_pressure_hourly]
-name = "서울 시간별 해면기압"
-kind = "정제"
-pattern = "processed/weather/sea_level_pressure_hourly/{year}.parquet"
-description = "서울 대여소에 공통으로 적용하는 시간별 해면기압입니다. QC 공란과 정상 코드 0을 구분하며 오류·결측은 NULL입니다."
-coverage = "parquet-dates:observed_at_kst"
-source_url = "https://data.kma.go.kr/data/grnd/selectAsosRltmList.do?pgmNo=36"
-keys = ["station_id", "observed_at_kst"]
-unit = "지점 × 정각(KST), hPa"
-preprocess = "ai_backend.preprocessing.asos_pressure"
-
-[sources.vilage_forecast_source]
-name = "기상청 단기예보 원본"
-kind = "원본"
-pattern = "raw/weather/forecast/vilage/{year}/kma_seoul_vilage_fcst_*.zip"
-description = "발표 시각·격자별 기상청 JSON 응답을 보관한 ZIP입니다. 목록 기간은 발표일 기준입니다."
-source_url = "https://www.data.go.kr/data/15084084/openapi.do"
-keys = ["baseDate", "baseTime", "nx", "ny", "fcstDate", "fcstTime", "category"]
-unit = "발표 시각 × 격자 × 예보 대상 시각 × 기상 요소"
-
-[sources.vilage_forecast_hourly]
-name = "서울 대여소 격자별 시간 단기예보"
-kind = "정제"
-pattern = "processed/weather/forecast_hourly/{year}/kma_seoul_vilage_fcst_*.csv"
-description = "각 발표본에서 예보한 기온·강수확률·강수형태·습도·풍속 등을 시간별로 담습니다. 두 시각은 한국시간이며 목록 기간은 발표일 기준입니다."
-source_url = "https://www.data.go.kr/data/15084084/openapi.do"
-keys = ["issued_at_kst", "nx", "ny", "forecast_at_kst"]
-unit = "발표 시각 × 격자 × 예보 대상 시각"
-
 [sources.precipitation_source]
 name = "격자 강수형태 원본"
 kind = "원본"
@@ -137,50 +87,11 @@ kind = "정제"
 pattern = "processed/bike/seoul/rental_10min/{month}.parquet"
 description = "대여소와 10분 시작 시각별로 기록된 대여·반납 건수를 집계합니다."
 
-[sources.rental_status]
-name = "서울 10분 이용량과 0건 판정 (사후 분석용)"
-kind = "정제"
-pattern = "processed/bike/seoul/rental_status_10min/v1/{month}.parquet"
-description = "당시 기준판의 대여소별로 기록, 확인된 0건, 추정 0건, 미확인을 구분합니다. 이후 거래와 재고를 참조하므로 실시간 피처에 사용할 수 없습니다."
-keys = ["station_no", "bucket_start_kst"]
-unit = "대여소 × 10분 구간(KST), 건"
-preprocess = "ai_backend.preprocessing.rental_status"
-
-[sources.rental_profile]
-name = "대여소별 평소 이용량과 출퇴근 순유입량"
-kind = "정제"
-pattern = "processed/bike/seoul/features/rental_profile/{month}.parquet"
-description = "파일명은 적용 월입니다. 월 시작 전 최대 56일의 같은 요일·10분 구간 평균과 출퇴근 시간대별 10분 평균 순유입량입니다. 표본 수는 관측된 구간 수입니다."
-keys = ["station_no", "weekday", "slot_10min"]
-unit = "대여소 × 요일 × 10분 구간"
-preprocess = "ai_backend.preprocessing.rental_profile"
-
-[sources.recent_usage]
-name = "대여소별 직전 10·30·60분 대여·반납량"
-kind = "정제"
-pattern = "processed/bike/seoul/features/recent_usage/{month}.parquet"
-description = "예측 시각 직전까지 완료된 10분 실적을 합산합니다. 구간에 미확인 칸이 있으면 해당 합계는 결측이며 직전 10분이 미확인이면 행을 생략합니다."
-keys = ["station_no", "prediction_at_kst"]
-unit = "대여소 × 예측 시각(KST), 건"
-preprocess = "ai_backend.preprocessing.recent_usage"
-
 [sources.inventory]
 name = "정각 실측 재고"
 kind = "정제"
 pattern = "processed/bike/seoul/inventory/{month}.parquet"
 description = "대여소별 정각 실측 재고입니다. 관측이 없는 시간은 행이 비어 있을 수 있습니다."
-
-[sources.inventory_recent]
-name = "따릉이 시간별 재고 API 통합본"
-kind = "정제"
-pattern = "processed/bike/seoul/inventory_recent/station_inventory_recent.parquet"
-additional_patterns = ["processed/bike/seoul/inventory_recent/station_inventory_recent.csv"]
-description = "여러 번 수집한 최근 7일 자료를 합친 대여소별 재고(대)입니다. 수록 기간은 실제 정각 관측 기준입니다."
-coverage = "observed-hours"
-source_url = "https://data.seoul.go.kr/dataList/OA-20447/A/1/datasetView.do"
-keys = ["station_no", "observed_at_kst"]
-unit = "대여소 × 정각(KST)"
-preprocess = "ai_backend.preprocessing.inventory_recent"
 
 [sources.stations]
 name = "대여소·기상 격자 기준판"
@@ -188,89 +99,6 @@ kind = "정제"
 pattern = "processed/bike/seoul/station/station_weather_grid_snapshots.csv"
 description = "공개 기준일별 대여소를 기상청 격자 좌표에 연결합니다."
 coverage = "publication"
-
-[sources.station_capacity]
-name = "대여소 기준판별 거치대 수"
-kind = "정제"
-pattern = "processed/bike/seoul/station/station_capacity_snapshots.csv"
-description = "서울시 설치형태별 거치대 수와 운영 방식으로 산출한 대여소별 거치대 수입니다. 기간은 기준판 게시일 기준입니다."
-coverage = "publication"
-source_url = "https://data.seoul.go.kr/dataList/OA-13252/F/1/datasetView.do"
-keys = ["snapshot_month", "station_no"]
-unit = "기준판 × 대여소 (대)"
-preprocess = "ai_backend.preprocessing.station_capacity"
-
-[sources.seoul_srtm_raw]
-name = "서울 NASA SRTM 고도 원본"
-kind = "원본"
-pattern = "raw/terrain/srtm/SRTMGL1.003/N37E126.SRTMGL1.hgt.zip"
-additional_patterns = ["raw/terrain/srtm/SRTMGL1.003/N37E127.SRTMGL1.hgt.zip"]
-description = "2000년 2월 관측 기반의 서울 서부·동부 고도 격자입니다. 각 ZIP에 3,601 × 3,601개 표본이 있습니다."
-coverage = "static"
-source_url = "https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003"
-unit = "1초각 격자 (m)"
-
-[sources.station_srtm]
-name = "서울 대여소별 SRTM 고도"
-kind = "정제"
-pattern = "processed/bike/seoul/station_elevation/srtm/station_elevation.parquet"
-description = "대여소 기준판의 위치에 가장 가까운 NASA SRTM 고도입니다. 표시 기간은 기준판 적용 시작일 기준입니다."
-coverage = "parquet-dates:available_from"
-source_url = "https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003"
-keys = ["snapshot_month", "station_no"]
-unit = "기준판 × 대여소 (m)"
-preprocess = "ai_backend.preprocessing.seoul_srtm"
-
-[sources.station_neighbors_sd]
-name = "서울 대여소 간 거리 매핑(SD)"
-kind = "정제"
-pattern = "processed/bike/seoul/mappings/sd/{month}.parquet"
-description = "대여소 기준판별 반경 2km 내 가까운 20곳까지의 거리와 순위입니다. is_default는 1km 이내 상위 10곳입니다. 기간은 기준판 적용 시작일 기준입니다."
-coverage = "parquet-dates:available_from"
-source_url = "https://data.seoul.go.kr/dataList/OA-13252/F/1/datasetView.do"
-keys = ["snapshot_month", "station_no", "neighbor_station_no"]
-unit = "좌표 기준판 × 대여소 쌍, m"
-preprocess = "ai_backend.preprocessing.station_neighbors sd"
-
-[sources.station_neighbors_od]
-name = "서울 대여소 간 이동 이력 매핑(OD)"
-kind = "정제"
-pattern = "processed/bike/seoul/mappings/od/{month}.parquet"
-description = "적용 월 직전 최대 12개월간 양방향 이동량 상위 20곳입니다. 방향별 건수·이동 비율·이동시간 중앙값을 포함하며 is_default는 상위 10곳입니다."
-source_url = "https://data.seoul.go.kr/dataList/OA-15182/A/1/datasetView.do"
-keys = ["apply_month", "station_no", "neighbor_station_no"]
-unit = "적용 월 × 대여소 쌍, 건·비율·분"
-preprocess = "ai_backend.preprocessing.station_neighbors od"
-
-[sources.station_neighbors_dc]
-name = "서울 대여소 간 수요 상관관계 매핑(DC)"
-kind = "정제"
-pattern = "processed/bike/seoul/mappings/dc/{month}/neighbors.parquet"
-coverage = "partition-month"
-description = "적용 월 직전 최대 12개월의 대여·반납별 이웃입니다. 기본 기준은 추정 0건 포함, 공통 720시간 이상, 피어슨 상관계수 0.5 이상, 방향별 상위 10곳입니다. 이웃이 없으면 해당 연결 행은 없습니다."
-keys = ["apply_month", "basis", "direction", "min_hours", "station_no", "neighbor_station_no"]
-unit = "적용 월 × 조건 × 대여·반납 구분 × 대여소 쌍"
-preprocess = "ai_backend.preprocessing.station_dc"
-
-[sources.station_dc_hourly]
-name = "서울 DC 산출용 시간별 대여·반납량"
-kind = "정제"
-pattern = "processed/bike/seoul/mappings/dc/{month}/hourly.parquet"
-coverage = "partition-month"
-description = "표시 기간과 폴더명은 매핑 적용 월입니다. 적용 월 이전 최대 12개월의 실적을 담아 월별 파일 간 이력이 겹칩니다. 한 적용 월의 파일만 선택하세요. 10분 여섯 칸 중 미확인이 있으면 해당 시간 합계는 결측입니다."
-keys = ["station_no", "hour_start_kst"]
-unit = "적용 월 파일 내 대여소 × 정각(KST), 건"
-preprocess = "ai_backend.preprocessing.station_dc"
-
-[sources.station_dc_summary]
-name = "서울 DC 월별 이웃 확보 현황"
-kind = "정제"
-pattern = "processed/bike/seoul/mappings/dc/{month}/comparison.csv"
-coverage = "partition-month"
-description = "폴더명은 적용 월입니다. 조건별로 전체 대여소 수, 이웃이 한 곳 이상인 대여소 수, 이웃 10곳을 채운 대여소 수, 총 연결 수를 보여줍니다."
-keys = ["basis", "direction", "min_hours"]
-unit = "적용 월 파일 내 조건 × 대여·반납 구분"
-preprocess = "ai_backend.preprocessing.station_dc"
 
 [sources.weather]
 name = "격자별 시간 날씨 실황"
@@ -336,100 +164,6 @@ columns = ["target_rental_0_30","target_return_0_30","target_rental_30_60","targ
 sources = ["rentals"]
 required = true
 
-[features.month]
-label = "월"
-columns = ["month_of_year"]
-sources = []
-
-[features.season]
-label = "계절"
-columns = ["season"]
-sources = []
-
-[features.weekend]
-label = "주말 여부"
-columns = ["is_weekend"]
-sources = []
-
-[features.capacity]
-label = "거치대 수"
-columns = ["rack_count"]
-sources = ["station_capacity"]
-
-[features.srtm_elevation]
-label = "NASA SRTM 대여소 고도 (m)"
-columns = ["srtm_elevation_m"]
-sources = ["station_srtm"]
-
-[features.usual_rentals]
-label = "평소 대여량"
-columns = ["avg_rental_10min"]
-sources = ["rental_profile"]
-
-[features.usual_returns]
-label = "평소 반납량"
-columns = ["avg_return_10min"]
-sources = ["rental_profile"]
-
-[features.commute]
-label = "출퇴근 순유입량"
-columns = ["commute_net_inflow"]
-sources = ["rental_profile"]
-
-[features.rental10]
-label = "직전 10분 대여량"
-columns = ["rental_last_10m"]
-sources = ["recent_usage"]
-
-[features.return10]
-label = "직전 10분 반납량"
-columns = ["return_last_10m"]
-sources = ["recent_usage"]
-
-[features.rental30]
-label = "직전 30분 대여량"
-columns = ["rental_last_30m"]
-sources = ["recent_usage"]
-
-[features.return30]
-label = "직전 30분 반납량"
-columns = ["return_last_30m"]
-sources = ["recent_usage"]
-
-[features.rental60]
-label = "직전 60분 대여량"
-columns = ["rental_last_60m"]
-sources = ["recent_usage"]
-
-[features.return60]
-label = "직전 60분 반납량"
-columns = ["return_last_60m"]
-sources = ["recent_usage"]
-
-[features.sd]
-label = "SD · 거리 기반 이웃 대여·반납량 (10·30·60분)"
-columns = [
-    "sd_rental_sum_10m", "sd_rental_sum_30m", "sd_rental_sum_60m",
-    "sd_return_sum_10m", "sd_return_sum_30m", "sd_return_sum_60m",
-]
-sources = ["recent_usage", "station_neighbors_sd"]
-
-[features.od]
-label = "OD · 이동 이력 기반 이웃 대여·반납량 (10·30·60분)"
-columns = [
-    "od_rental_sum_10m", "od_rental_sum_30m", "od_rental_sum_60m",
-    "od_return_sum_10m", "od_return_sum_30m", "od_return_sum_60m",
-]
-sources = ["recent_usage", "station_neighbors_od"]
-
-[features.dc]
-label = "DC · 수요 상관관계 기반 이웃 대여·반납량 (10·30·60분)"
-columns = [
-    "dc_rental_sum_10m", "dc_rental_sum_30m", "dc_rental_sum_60m",
-    "dc_return_sum_10m", "dc_return_sum_30m", "dc_return_sum_60m",
-]
-sources = ["recent_usage", "station_neighbors_dc"]
-
 [features.holidays]
 label = "공휴일"
 columns = ["is_holiday","holiday_name","is_substitute_holiday"]
@@ -444,11 +178,6 @@ sources = ["weather"]
 label = "강수형태"
 columns = ["precipitation_type"]
 sources = ["precipitation"]
-
-[features.pressure]
-label = "서울 해면기압 (ASOS · 1시간 지연)"
-columns = ["sea_level_pressure_hpa"]
-sources = ["asos_pressure_hourly"]
 
 [features.bus]
 label = "주변 버스 승하차"

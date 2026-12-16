@@ -1,65 +1,6 @@
 # 모두타 AI 백엔드 작업 가이드
 
-모두타는 공공자전거 대여소별로 앞으로 30분·60분 동안의 대여와 반납을 예측해 재고 판단과 재배치를 지원합니다. 팀원은 각자 PC에서 학습 관리 화면을 실행하고, 같은 조건의 학습셋과 실험 결과를 공유해 비교합니다.
-
-## 작업을 시작하기 전에
-
-1. `git status -sb`, `git log -1 --oneline`으로 브랜치와 기존 변경을 확인합니다. 파일이 로컬에만 있는지 확인할 때는 `git ls-files -- <경로>`를 사용합니다. 개인 PC의 미커밋 파일이나 열린 PR의 기능을 팀원 환경에 이미 배포된 것으로 가정하지 않습니다.
-2. [README의 폴더 구조](README.md#폴더-구조)에서 담당 모듈을 찾고, 아래 표에서 해당 기능의 코드와 테스트를 함께 읽습니다. 학습 화면을 바꿀 때는 [Design.md](Design.md)의 화면 전환과 검수 시나리오도 확인합니다. 시안의 수치와 지원 범위는 예시입니다.
-3. 지역별 작업 기록이 있는 경우 서울은 `seoul.md`, 대전은 `daejeon.md`에서 데이터 기간, 누락과 실험 가정을 확인합니다. 기록이 없는 환경에서는 해당 지역의 등록 설정, 실제 파일 스키마와 생성 당시 `manifest.json`을 대조합니다.
-4. 기능을 넘길 때는 **현재 동작, 변경한 동작, 아직 지원하지 않는 범위**를 구분합니다. 실행법이나 설정은 README, 학습 화면의 주요 조작은 Design.md, 팀 공통 규칙과 확장 지점은 이 문서에 반영합니다.
-
-## 플랫폼 구조와 실행 흐름
-
-```text
-원본 수집·등록 → 정제·집계 → 월별 피처와 정답 생성 → 품질 검사
-    → 학습 월 선택 → 기본 설정·사용자 설정 또는 Optuna 탐색
-    → 모델 C 학습·검증 → 실행 기록·공유 → 이후 월로 독립 테스트
-```
-
-- **입력 단위**는 대여소 한 곳과 예측 기준 시각 하나입니다. 예를 들어 07:10 행의 첫 구간은 07:10 이상 07:40 미만, 둘째 구간은 07:40 이상 08:10 미만입니다. 두 구간의 실제 이용량은 정답에만 쓰고 피처에는 07:10까지 알 수 있었던 값만 씁니다.
-- **모델 단위**는 여러 대여소의 행을 함께 학습한 회귀 모델 4개입니다. 첫 구간의 대여·반납으로 30분 이용량을 구하고, 두 구간의 예측을 방향별로 더해 60분 이용량을 구합니다. 60분 이용량 MAE는 행별 합산 후 계산합니다. 두 구간의 MAE를 더하지 않습니다. 재고 평가는 시작 재고에 예상 반납을 더하고 예상 대여를 뺀 값을 실측 재고와 비교합니다.
-- **실행 경로**는 [NiceGUI 대시보드](src/ai_backend/ui/dashboard.py)에서 확인합니다. 학습 탭의 일반 학습은 `train_model_c`를 호출합니다. 월별 통합 실행과 튜닝은 [Prefect 흐름](src/ai_backend/flows/)에서 순서와 재시도를 관리합니다. 공통 계산과 검증은 Python 모듈에 두고 화면과 CLI에서 재사용합니다.
-- **자동 수집 현황**은 실시간 원본 확보 여부를 확인하는 기능입니다. 수집 완료와 월별 학습 입력 준비 여부는 별도로 판정합니다. [서울 시뮬레이션](src/ai_backend/simulation/)은 운행 이력 재생과 정책 비교를 담당하며, 모의 정책 효과와 실측 예측 오차를 구분합니다.
-
-### 변경할 기능별 코드와 검증
-
-아래 모듈 경로는 `src/ai_backend/`, 테스트 경로는 `tests/` 기준입니다. 같은 폴더의 파일은 첫 파일에만 폴더명을 적었습니다. 예를 들어 피처를 추가했다면 `uv run --locked pytest -q tests/test_monthly_feature_selection.py`로 관련 동작부터 확인합니다.
-
-| 작업 | 먼저 확인할 코드 | 확인할 동작과 대표 테스트 |
-| --- | --- | --- |
-| 자동 수집·현황 | `collection/sources.py`, `realtime.py`, `audit.py`, 저장소의 `.github/workflows/` | 지역·회차 경계, 누락과 조회 오류 구분. `test_realtime_collection.py`, `test_collection_audit.py` |
-| 새 원본·정제 표 | `preprocessing/`, `config/datasets.toml`, `features/registry.py`, `features/dataset_catalog.py` | 한글 목록에 같은 표가 한 번만 나오고 키·단위·수록 기간이 맞는지 확인. `test_monthly_feature_selection.py`와 해당 정제 테스트 |
-| 지역 추가 | `features/regions.py`, `registry.py`, `ui/data_workspace.py` | 지역 전환 시 다른 지역의 파일·선택값이 섞이지 않는지 확인. `test_monthly_feature_selection.py`를 참고해 지역별 사례 추가 |
-| 피처·정답 | `features/monthly_inputs.py`, `features/build_monthly_dataset.py`, `training/build_targets.py` | 화면에서 선택한 열이 실제 출력에 있는지, 시각 경계·결측·중복 처리가 맞는지 확인. `test_monthly_feature_selection.py` |
-| 알고리즘·튜닝 | `training/training_settings.py`, `train_model_c.py`, `tuning_space.py`, `model_catalog.py`, `evaluate_model_c.py` | 작은 데이터로 네 모델을 저장하고 다시 읽어 예측과 설정을 대조. `test_model_c_training.py`, `test_tuning_space.py` |
-| 평가지표·모델 비교 | `training/model_c_metrics.py`, `inventory_benchmarks.py`, `ui/model_c_results.py` | 지표의 대상·단위·표본 수, 이전 결과 호환, 독립 테스트 월 분리. `test_model_c_metrics.py`, `test_evaluation_periods.py`, `test_model_evaluation_ui.py` |
-| 실행 이력·공유·재시도 | `flows/training_pipeline.py`, `flows/workflow_state.py`, `training/run_history.py`, `features/dataset_sharing.py` | 실패한 단계부터 재개하고 기존 결과를 보존하는지 확인. `test_training_workflow.py`, `test_dataset_sharing.py`, `test_study_sharing.py` |
-| 화면·탭 추가 | `ui/dashboard.py`에서 탭을 연결하고 해당 화면의 상태와 이벤트는 `ui/`의 개별 모듈에 둡니다. | 빈 목록, 실행 중 중복 클릭, 실패 후 재시도, 새로고침을 확인. `test_training_settings_ui.py`, `test_simulation_workspace.py` 참고 |
-| 지도·정책 시뮬레이션 | `simulation/seoul.py`, `simulation/policies.py`, `ui/simulation_workspace.py` | 같은 날짜·수요로 정책을 비교하고 동시 반납과 재대여 순서를 확인. `test_seoul_simulation.py` |
-
-### 팀 공유 범위와 확장 방향
-
-| 위치 | 관리할 내용 |
-| --- | --- |
-| GitHub | 공통 Python 코드, 기본 등록 설정, 화면, 테스트, 문서. 새로운 계산·결합 방식은 이를 지원하는 코드도 함께 배포합니다. |
-| 공유 Drive의 `bike-ai/` | 공유 가능한 원본·정제 표, 지역별 사용자 피처 정의, 월별 학습셋, 모델과 실험 결과. 팀원 PC마다 다른 절대 경로는 공유 설정에 넣지 않습니다. |
-| 프로젝트의 로컬 `data/` 및 `.env` | 작업 파일, MLflow 추적 DB, 실행 중인 Optuna Study, 로컬 전용 데이터와 산출물은 `data/`에 둡니다. 실행자 설정과 인증 정보는 `.env`에서 읽습니다. |
-
-**목록과 학습 연결을 따로 확인합니다.** 자료가 한글 이름으로 묶여도 월별 입력 판정과 피처 생성 코드가 지원해야 학습에 쓸 수 있습니다. 현재 브랜치에 `features/drive_catalog.py`가 있으면 `regions/<지역>/config/catalog.json`의 목록·그룹과 로컬 등록 정보를 함께 확인합니다. 사용자 피처의 실행 정의는 `regions/<지역>/config/custom_features/`에서 읽습니다.
-
-**공유 설정 확장 목표**는 한 PC에서 정리한 파일 묶음과 피처를 다른 PC에서도 새로고침으로 사용하는 것입니다. 결합 키, 공개 시차, 유효 기간을 설정으로 확장할 때는 지원하는 방식만 허용하고, 생성 당시 적용한 정의와 버전을 학습셋에 남깁니다. 예를 들어 공개 시차가 60분에서 120분으로 바뀌면 같은 이름의 이전 학습셋과 구분해야 합니다. 화면 표시만 바꾼 경우와 계산 결과가 바뀌는 경우를 나눠 검증합니다.
-
-**향후 검토 항목**으로 S3 이전과 강화학습 정책 비교가 있습니다. 저장소를 확장할 때는 상대 경로와 데이터 버전 규칙을 유지하고 파일 조회·게시를 계산 코드와 분리합니다. 정책을 추가할 때는 같은 수요와 초기 재고에서 마일리지 미지급·고정 지급 결과와 비교합니다. 두 항목은 현재 학습 플랫폼의 실행 전제에 포함하지 않습니다.
-
-### 고도 자료의 출처와 공유 범위
-
-팀 공용 대여소 고도에는 [NASA SRTMGL1 V003](https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003)을 사용합니다. **NASA SRTM 원본 ZIP과 정제한 대여소별 고도는 팀 Google Drive에 저장할 수 있습니다.** 다른 입력에도 공유 제한이 없으면 이 피처를 포함한 학습셋·모델·튜닝·평가 결과도 공유할 수 있습니다. 팀원 PC에 국내 DEM 파일을 따로 준비할 필요가 없습니다.
-
-- **출처 확인** — 원본과 정제본의 `manifest.json`에서 제품 ID `SRTMGL1.003`, 원본 타일과 대여소 기준판의 SHA-256을 확인합니다. 파일명이나 `elevation`이라는 단어만으로 공유 여부를 결정하지 않습니다. 출처가 불분명하면 게시 전에 원본을 확인합니다.
-- **서울 학습 입력** — 등록 ID는 원본 `seoul_srtm_raw`, 정제본 `station_srtm`입니다. 선택 피처 `srtm_elevation`은 정제본의 `elevation_m`을 학습 열 `srtm_elevation_m`으로 연결합니다. 기준월·대여소 번호·적용 시작일이 일치하고 `elevation_status`가 `ok`인 값만 사용합니다. 결측은 `NULL`로 유지합니다.
-- **기존 국내 DEM** — 국토지리정보원 DEM 원본과 파생값, 이를 사용한 기존 산출물은 계속 로컬 전용입니다. 팀 목록에는 이름과 설명만 공유합니다. NASA 자료와 섞인 경우에도 국내 DEM의 제한을 유지합니다. 공유용 결과가 필요하면 NASA 원본에서 다시 생성합니다.
-- **게시 검증** — 원본이나 임시 사본에 적용된 `local_only`는 재시도·수동 게시에도 유지합니다. 공유 코드를 변경할 때는 임시 Drive에서 NASA 단독 자료의 게시·재조회와 국내 DEM 포함 자료의 게시 차단을 각각 검사합니다.
+팀원과 코딩 에이전트가 데이터 수집, 정제, 공유 Drive 보관, 모델 학습을 이어서 작업할 때 사용하는 저장소 가이드입니다. 폴더별 실행 옵션은 [README](README.md)에 있습니다.
 
 ## 시작하기
 
@@ -86,8 +27,6 @@ uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"
 | 따릉이 대여·반납 | `raw/bike/seoul/rental_history/` | `processed/bike/seoul/rental_10min/YYYY-MM.parquet` |
 | 정각 재고 | `raw/bike/seoul/inventory_hourly/` | `processed/bike/seoul/inventory/YYYY-MM.parquet` |
 | 대여소 기준판 | `raw/bike/seoul/station/` | `processed/bike/seoul/station/station_weather_grid_snapshots.csv` |
-| 서울 대여소 고도 (NASA SRTM) | `raw/terrain/srtm/SRTMGL1.003/` | `processed/bike/seoul/station_elevation/srtm/station_elevation.parquet` |
-| 대전 대여소 고도 (NASA SRTM) | `regions/daejeon/raw/terrain/srtm/SRTMGL1.003/` | `regions/daejeon/processed/bike/station_elevation/srtm/station_elevation.parquet` |
 | 격자 날씨·강수형태 | `raw/weather/observation/`, `raw/weather/precipitation_type/` | `processed/weather/observation_hourly/`, `processed/weather/precipitation_type_hourly/` |
 | 교통 승하차와 위치 | `raw/transit/seoul/` | `processed/bike/seoul/features/`의 `station_transit_map/`, `transit_hourly/`, `station_transit_hourly/` |
 | 문화행사 | `raw/event/seoul/history/` | `processed/bike/seoul/features/station_events/YYYY/` |
@@ -129,9 +68,7 @@ unit = "대여소 × 이용 가능 시각"
 
 카탈로그는 조회할 때 `{year}`와 `{month}`를 와일드카드로 바꾸고 **한 패턴에 일치하는 파일 전체를 한 이름으로** 표시합니다. 월별 파일을 위해 등록 항목을 매달 추가할 필요가 없습니다. 패턴이 다른 표, 수집 기록, 임시 파일까지 잡거나 같은 파일이 두 항목에 잡히지 않는지 확인합니다. TOML은 프로세스 시작 때 읽으므로 변경한 코드를 받은 뒤 대시보드를 재시작합니다. 기존 패턴에 파일만 추가했다면 **목록 새로고침**으로 확인합니다.
 
-서울 기본 등록은 `datasets.toml`을 사용합니다. 대전은 [등록 모듈](src/ai_backend/features/registry.py)에서 `config/daejeon.toml`과 공통 공휴일을 함께 읽습니다. 대전 자료 추가 시 기존 패턴과 한 행의 의미가 같은지 확인하고, 수집·검증 기록은 데이터 표와 분리합니다. 등록한 경로 밖의 새 표는 미등록으로 표시됩니다.
-
-대전 월별 생성은 [대전 처리 모듈](src/ai_backend/features/daejeon_monthly.py)에서 전월 기준판·기록 기반 정답과 독립적으로 선택하는 NASA SRTM 고도·SD·OD·DC 19번을 지원합니다. 고도는 이웃의 직전 이용량 파일 없이도 사용할 수 있어야 합니다. 공유 카탈로그의 그룹을 추가할 때 실제 계산과 화면 선택도 연결하고 `tests/test_daejeon_catalog.py`와 `tests/test_daejeon_monthly_dc.py`로 검증합니다. 대전 출력은 로컬 `data/training_sets/regions/daejeon/`에 분리합니다. 현재 대시보드의 학습·검증과 자동 게시는 서울에서 지원합니다. 지역을 확장할 때는 목록 조회, 월별 생성, 학습, 시뮬레이션 지원 여부를 각각 명시합니다.
+현재 TOML에 등록된 한글 자료 카탈로그는 **서울 화면**에서 읽습니다. 다른 지역은 해당 지역 폴더를 탐색해 보유 자료를 표시하며 사용자 피처 이름은 한글로 지정할 수 있습니다. 다른 지역의 보유 자료 자체에도 한글 카탈로그 이름이 필요하면 지역별 소스 조회와 테스트를 함께 확장합니다. 월별 학습셋 생성·학습은 현재 서울에서 지원합니다.
 
 ### 3. 의미 단위로 학습 피처 등록하기
 
@@ -180,9 +117,9 @@ feature_id = register_custom_feature(drive, recipe)
 1. [전처리 모듈](src/ai_backend/preprocessing/)의 입출력 형식과 [README의 정제 명령](README.md#데이터-정제-스크립트)을 확인합니다. 형식이 달라졌으면 샘플에서 컬럼명, 인코딩, 날짜, 대여소 키를 먼저 검증합니다. Drive에서 큰 ZIP을 직접 읽기 어렵다면 해당 파일을 로컬로 복사해 처리할 수 있습니다.
 2. 파일의 기간, 키 중복, 행 수와 NULL을 확인하고 검증한 정제 결과를 `processed/`에 보관합니다. 기존 파일을 다시 계산할 때는 입력 범위와 교체 대상을 기록합니다. 전년 12월 대여분의 다음 해 1월 반납은 `rental_10min --january`로 반영합니다.
 3. **데이터 목록·생성** 탭에서 월과 피처 조합을 선택합니다. 필수 입력은 대여소 기준판과 월별 10분 집계입니다. 입력 조회는 [`dataset_catalog.py`](src/ai_backend/features/dataset_catalog.py), 월별 입력 판정은 [`monthly_inputs.py`](src/ai_backend/features/monthly_inputs.py), 피처 생성은 [`build_monthly_dataset.py`](src/ai_backend/features/build_monthly_dataset.py), 정답 생성은 [`build_targets.py`](src/ai_backend/training/build_targets.py)를 확인합니다.
-4. 기존 등록 패턴에 속하지 않는 새 원본·정제 파일은 **보유 데이터**에 미등록으로 표시됩니다. 지역별 CSV·Parquet 표는 [사용자 피처 만들기](README.md#미등록-파일에서-사용자-피처-만들기)에서 파일, 결합 키, 실제 사용 가능 시각, 수치 열을 지정합니다. 정의는 공유 Drive의 `regions/<지역>/config/custom_features/`에 묶음별 JSON으로 저장합니다. 현재 서울 파이프라인은 서울 정의를 사용합니다. 공통 전처리가 필요한 기본 데이터는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)과 해당 처리 모듈을 사용합니다.
+4. 새 원본·정제 파일은 **보유 데이터**에 미등록으로 표시됩니다. 지역별 CSV·Parquet 표는 [사용자 피처 만들기](README.md#미등록-파일에서-사용자-피처-만들기)에서 파일, 결합 키, 실제 사용 가능 시각, 수치 열을 지정합니다. 정의는 공유 Drive의 `regions/<지역>/config/custom_features/`에 묶음별 JSON으로 저장합니다. 현재 서울 파이프라인은 서울 정의를 사용합니다. 공통 전처리가 필요한 기본 데이터는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)과 해당 처리 모듈을 사용합니다.
 
-- 월별 출력은 `data/training_sets/features-<조합>/YYYY-MM/`의 `features.parquet`, `targets.parquet`, `manifest.json`, `quality.json`입니다. 대시보드와 Prefect에서 생성·확인한 월 중 공유 가능한 결과만 `bike-ai/training_sets/features-<조합>/YYYY-MM/`에 게시합니다. 기존 로컬 결과는 데이터 상세에서 **Drive에 공유**를 누릅니다. 같은 월·조합에 다른 공유본이 있으면 기존 결과를 보존합니다. 팀원은 **학습** 탭에서 공유 Drive 학습셋을 선택할 수 있습니다.
+- 월별 출력은 `data/training_sets/features-<조합>/YYYY-MM/`의 `features.parquet`, `targets.parquet`, `manifest.json`, `quality.json`입니다. 대시보드와 Prefect에서 생성·확인한 월은 `bike-ai/training_sets/features-<조합>/YYYY-MM/`에 공유합니다. 기존 로컬 결과는 데이터 상세에서 **Drive에 공유**를 누릅니다. 같은 월·조합에 다른 공유본이 있으면 기존 결과를 보존합니다. 팀원은 **학습** 탭에서 공유 Drive 학습셋을 선택할 수 있습니다.
 - 피처와 정답은 `station_no`와 `prediction_at_kst`로 결합합니다. 시간은 KST이고 10분 구간은 시작 시각을 포함하고 종료 시각을 제외합니다. 수집이 확인된 0건과 관측이 없는 구간의 `NULL`을 구분합니다.
 - 학습 피처에는 예측 시각까지 이용 가능했던 값을 씁니다. 날씨 실황은 현재 1시간 시차를 두고, 교통은 선택 월 시작 직전 56일의 같은 요일·시간대 평균을 사용합니다. 행사 피처는 보관된 일정을 사용하므로, 당시 공개 시점을 확인할 수 없다는 제약을 검증 결과에 남깁니다.
 - S-DoT는 대상 월 전에 공개된 센서 위치 기준판과 이전 관측으로 월별 프로필을 만듭니다. 주간 공개 시차 가정, 센서 반경, 사용한 원본을 정제 manifest에 남깁니다. 명령과 입력 규칙은 [README의 S-DoT 항목](README.md#s-dot-유동인구-피처)을 참고합니다.
@@ -228,6 +165,8 @@ feature_id = register_custom_feature(drive, recipe)
 - 학습 탭은 `run_tuning_flow`로 탐색을 시작하고 로컬 Study의 Trial 상태로 진행률과 추천 순위를 표시합니다. 추천 설정을 변경할 때는 선택한 Trial의 전체 적용값이 상세 화면, 복사본, 사용자 정의 폼, 최종 모델의 manifest에서 일치하는지 확인합니다.
 - 완료 Study는 Drive의 `tuning_studies/<study_uuid>/<share_digest>/`에서 읽습니다. 재학습 결과에 원본 Study·Trial과 데이터 버전을 연결하고 로컬 MLflow와 공유 모델에서도 같은 출처를 확인합니다. 자세한 팀원 작업 순서는 [두 PC에서 튜닝 결과 공유와 기본 설정 비교](README.md#두-pc에서-튜닝-결과-공유와-기본-설정-비교)를 참고합니다.
 - 기본 설정 대비 튜닝 개선율은 같은 알고리즘과 학습 데이터 조건에서 생성한 두 모델의 같은 독립 테스트 기록으로 계산합니다. 기본 실행 또는 원본 Trial 출처를 확인할 수 없는 경우, 평가 조건이 다른 경우와 기본 점수가 0인 경우를 구분합니다.
+
+
 - 손실함수와 모델 선택 지표를 독립적으로 지정합니다. 모델 C의 네 타깃별 유효 행에서 같은 후처리로 오차를 계산한 뒤 타깃별 점수의 산술평균을 최소화합니다. 선택 지표는 MAE(기본)·MSE·RMSE이며, 타깃 하나라도 표본이 없으면 종합 점수는 `null`입니다.
 - 독립 테스트 월은 실제 학습·모델 선택에 쓰인 모든 월보다 뒤에 두고 새 평가로 기록합니다. 추천 Trial에서 가져온 설정은 최종 학습 조건을 바꿔도 원래 튜닝 검증 월(`tuning_validation_months`)을 최종 검증 월(`validation_months`)과 별도로 보관합니다. 독립 테스트 결과의 MLflow 지표·입력은 `test`로 구분합니다. 공정한 비교에는 월별 평가 데이터 체크섬, 정답·후처리 기준 및 타깃별 표본 수가 필요합니다.
 
@@ -245,4 +184,4 @@ feature_id = register_custom_feature(drive, recipe)
 
 ## 지역별 공유 카탈로그 및 DEM
 
-공유 Drive의 `regions/<지역>/config/catalog.json`에서 팀 자료의 한글 이름·경로 패턴과 피처 묶음을 확인하고 기존 ID를 유지합니다. 편집 후 대시보드의 목록 새로고침으로 확인하세요. 국내 DEM 항목에는 이름·설명만 기록하고 원본·고도 파생값·샘플·입력 경로를 공유 설정이나 사용자 피처로 등록하지 않습니다. [초기 등록과 공유 범위](README.md#지역별-보유-데이터와-피처-목록-공유)를 참고하세요.
+공유 Drive의 `regions/<지역>/config/catalog.json`에서 팀 자료의 한글 이름·경로 패턴과 피처 묶음을 확인하고 기존 ID를 유지합니다. 편집 후 대시보드의 목록 새로고침으로 확인하세요. DEM 항목에는 이름·설명만 기록하고 원본·고도 파생값·샘플·입력 경로를 공유 설정이나 사용자 피처로 등록하지 않습니다. [초기 등록과 공유 범위](README.md#지역별-보유-데이터와-피처-목록-공유)를 참고하세요.

@@ -26,23 +26,16 @@ from ai_backend.features.dataset_catalog import (
 )
 from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.features.drive_catalog import read_catalog
-from ai_backend.features.local_data import LOCAL_NOTICE, local_profile
 from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
-from ai_backend.features.regions import DAEJEON, SEOUL, region_options, regional_output
+from ai_backend.features.regions import SEOUL, region_options
 from ai_backend.features.registry import (
-    DAEJEON_LABELS,
-    DAEJEON_REQUIRED,
     DEFAULT_FEATURES,
     FEATURE_LABELS,
     GROUP_OUTPUT_COLUMNS,
-    NEIGHBOR_GROUPS,
-    RECENT_GROUPS,
     RENTAL_COUNTS,
     REQUIRED_LABELS,
 )
-from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
-from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
 from ai_backend.ui.custom_feature_form import custom_feature_button
 
 DRIVE_STORAGE_KEY = "moduta-drive-root"
@@ -54,75 +47,12 @@ STAGE_LABELS = {
     BuildStage.SAVE: "파일 저장",
 }
 COLUMN_MEANINGS = {
-    **{
-        f"{method}_{direction}_sum_{minutes}m": (
-            f"{method.upper()} 이웃 중 직전 {minutes}분이 관측된 곳의 {label} 건수 합계"
-        )
-        for method in NEIGHBOR_GROUPS
-        for direction, label in (("rental", "대여"), ("return", "반납"))
-        for minutes in (10, 30, 60)
-    },
-    "station_no": "대여소 번호",
-    "neighbor_station_no": "이웃 대여소 번호",
-    "apply_month": "매핑을 적용하는 월",
-    "direction": "이용 구분 (rental 대여, return 반납)",
-    "basis": "집계 기준 (대전 V4는 양쪽 모두 전부 추정된 시간을 제외)",
-    "case": "DC 실험 기준 번호",
-    "exclude_joint": "양쪽 모두 6칸 전체가 추정인 시간 제외 여부",
-    "min_hours": "필요한 최소 공통 시간 수",
-    "is_default": "기본 선정 기준 충족 여부",
-    "rank": "기준 대여소에서 본 이웃 순위",
-    "common_hours": "두 대여소의 이용량을 모두 집계할 수 있는 시간 수",
-    "correlation": "공통 시간의 피어슨 상관계수",
-    "station_active_hours": "기준 대여소에서 해당 방향의 거래가 발생한 시간 수",
-    "neighbor_active_hours": "이웃 대여소에서 해당 방향의 거래가 발생한 시간 수",
-    "both_active_hours": "양쪽 모두 이용이 발생한 시간 수",
-    "either_active_hours": "한쪽 이상 이용이 발생한 시간 수",
-    "both_zero_hours": "양쪽 모두 0건인 시간 수",
-    "both_zero_ratio": "공통 시간 중 양쪽 모두 0건인 비율 (0~1)",
-    "hour_start_kst": "1시간 집계 구간 시작 시각 (한국시간)",
-    "rental_count": "대여 건수",
-    "return_count": "반납 건수",
-    "recorded_slots": "거래가 기록된 10분 구간 수",
-    "confirmed_zero_slots": "0건으로 확인된 10분 구간 수",
-    "estimated_zero_slots": "0건으로 추정한 10분 구간 수",
-    "unknown_slots": "이용량을 확인할 수 없는 10분 구간 수",
-    "stations": "적용 월 기준판의 대여소 수",
-    "mapped": "이웃이 한 곳 이상인 대여소 수",
-    "full_top10": "이웃 10곳을 확보한 대여소 수",
-    "links": "선정된 이웃 연결 수",
-    "bucket_start_kst": "10분 구간 시작 시각 (한국시간)",
-    "usage_status": "observed 기록, confirmed_zero 확인된 0건, estimated_zero 추정 0건, unknown 미확인",
-    "experiment_rental_count": "추정 0건을 포함한 실험용 대여 건수 (미확인은 결측)",
-    "experiment_return_count": "추정 0건을 포함한 실험용 반납 건수 (미확인은 결측)",
-    "inventory_pair": "해당 시간의 시작·종료 정각에 모두 재고 관측",
-    "city_hour_ok": "해당 시간의 10분 여섯 칸 모두 서울 거래량 기준 통과",
-    "station_bracketed": "해당 대여소에서 앞뒤 각각 6시간 이내 거래 기록 존재",
-    "net_matches": "양쪽 정각 재고 차이와 해당 시간의 기록된 순반납량 일치",
+    "station_no": "따릉이 대여소 번호",
     "prediction_at_kst": "예측 기준 시각 (한국시간)",
     "snapshot_month": "대여소 기준판의 기준월",
     "nx": "기상청 격자 X 좌표",
     "ny": "기상청 격자 Y 좌표",
     "weekday": "요일 (월요일 1, 일요일 7)",
-    "month_of_year": "예측 시각의 월 (1~12월)",
-    "season": "봄 1 (3~5월), 여름 2 (6~8월), 가을 3 (9~11월), 겨울 4 (12~2월)",
-    "is_weekend": "토·일요일이면 참, 월~금요일이면 거짓",
-    "elevation_m": "대여소 위치의 고도 (m)",
-    "srtm_elevation_m": "예측일에 적용되는 대여소 좌표의 NASA SRTM 고도 (m)",
-    "available_from": "기준판 적용 시작일 (한국시간)",
-    "source_tile": "고도를 추출한 원본 타일 번호",
-    "elevation_status": "고도 추출 상태 (ok는 정상, nodata는 원본 결측)",
-    "rack_count": "예측 당시 공개된 기준판의 거치대 수 (대)",
-    "avg_rental_10min": "월 시작 전 최대 56일간 같은 요일·10분 구간의 평균 대여 건수",
-    "avg_return_10min": "월 시작 전 최대 56일간 같은 요일·10분 구간의 평균 반납 건수",
-    "commute_net_inflow": "같은 요일 출근(07~09시)·퇴근(17~19시) 각각의 10분 평균 반납−대여 (월~금, 그 외 0)",
-    "sample_count": "해당 평균 계산에 쓰인 같은 요일·10분 구간의 관측 수",
-    "rental_last_10m": "예측 시각 직전 10분간 대여 건수 (1칸 모두 관측 시)",
-    "return_last_10m": "예측 시각 직전 10분간 반납 건수 (1칸 모두 관측 시)",
-    "rental_last_30m": "예측 시각 직전 30분간 대여 건수 (3칸 모두 관측 시)",
-    "return_last_30m": "예측 시각 직전 30분간 반납 건수 (3칸 모두 관측 시)",
-    "rental_last_60m": "예측 시각 직전 60분간 대여 건수 (6칸 모두 관측 시)",
-    "return_last_60m": "예측 시각 직전 60분간 반납 건수 (6칸 모두 관측 시)",
     "slot_10min": "하루 중 10분 구간 번호 (00:00은 0, 23:50은 143)",
     "target_rental_0_30": "기준 시각 후 0~30분 실제 대여 건수",
     "target_return_0_30": "기준 시각 후 0~30분 실제 반납 건수",
@@ -132,7 +62,6 @@ COLUMN_MEANINGS = {
     "holiday_name": "공휴일 이름",
     "is_substitute_holiday": "대체공휴일 여부",
     "temperature_c": "기온 (°C)",
-    "sea_level_pressure_hpa": "해면기압 (hPa) · 직전 정각 값 사용 (1시간 지연 가정)",
     "precipitation_1h_mm": "1시간 강수량 (mm)",
     "relative_humidity_pct": "상대습도 (%)",
     "wind_speed_ms": "풍속 (m/s)",
@@ -149,17 +78,7 @@ COLUMN_MEANINGS = {
 }
 
 
-def column_meaning(column: str, region: str) -> str | None:
-    meaning = COLUMN_MEANINGS.get(column)
-    if column == "sea_level_pressure_hpa" and region in PRESSURE_STATIONS:
-        number, city = PRESSURE_STATIONS[region]
-        return f"{city} {number}번 관측소 {meaning}"
-    return meaning
-
-
 def quality_view(report: dict, manifest: dict) -> None:
-    if label := TARGET_BASIS_LABELS.get(manifest.get("target_basis")):
-        ui.label(f"정답 기준 · {label}").classes("text-sm")
     ui.label(
         f"대여소 {report['stations']:,}곳 · 연결된 정답 {report['matched_target_rows']:,}행"
     ).classes("text-sm")
@@ -220,7 +139,6 @@ def dataset_workspace(
     reload_request = 0
     busy = False
     preferred = set(DEFAULT_FEATURES)
-    regional_preferences = {SEOUL: preferred, DAEJEON: set()}
     completed: set[tuple[str, str]] = set()
     feature_boxes: list[ui.checkbox] = []
     with ui.element("main").classes("catalog-layout"):
@@ -247,8 +165,6 @@ def dataset_workspace(
                     .props("unelevated no-caps")
                     .disable()
                 )
-                estimated = ui.checkbox("정답에 추정 0건 포함", value=False).props("dense")
-                target_note = ui.label().classes("subtle w-full break-words")
             with ui.column().classes("w-full gap-2") as build_status:
                 build_text = (
                     ui.label()
@@ -390,9 +306,7 @@ def dataset_workspace(
                 )
             if entry.kind == "학습" and selected_region == SEOUL and connected_root:
                 folder = entry.files[0].parent.resolve()
-                if local_profile(folder.parent.name):
-                    ui.label(LOCAL_NOTICE).classes("subtle")
-                elif folder.is_relative_to(
+                if folder.is_relative_to(
                     output_dir.resolve()
                 ) and not folder.is_relative_to(
                     shared_training_dir(connected_root).resolve()
@@ -464,7 +378,7 @@ def dataset_workspace(
                     with ui.element("div").classes("preview-row"):
                         with ui.column().classes("min-w-0 gap-0"):
                             ui.label(str(column)).classes("font-semibold break-all")
-                            if meaning := column_meaning(column, selected_region):
+                            if meaning := COLUMN_MEANINGS.get(column):
                                 ui.label(meaning).classes("subtle")
                         ui.label("NULL" if value is None else str(value)).classes(
                             "break-all"
@@ -528,47 +442,22 @@ def dataset_workspace(
     def selected_groups() -> tuple[str, ...]:
         if month_inputs is None:
             return ()
-        labels = DAEJEON_LABELS if selected_region == DAEJEON else FEATURE_LABELS
         return tuple(
             key
-            for key in (*labels, *month_inputs.custom)
+            for key in (*FEATURE_LABELS, *month_inputs.custom)
             if key in month_inputs.files and key in preferred
         )
 
     def update_generate() -> None:
         ready = (
-            region_field.value == selected_region
-            and selected_region in (SEOUL, DAEJEON)
+            region_field.value == selected_region == SEOUL
             and month_inputs is not None
             and not month_inputs.missing_required
-            and month_inputs.start.strftime("%Y-%m") == month_field.value
         )
-        estimated.set_enabled(not busy and ready and selected_region == SEOUL)
-        note = ""
-        if ready:
-            if selected_region == DAEJEON:
-                note = "전월 타슈 대여소와 기록 기반 정답을 사용합니다. NASA 고도와 SD·OD·DC를 각각 선택할 수 있습니다."
-            elif estimated.value:
-                note = month_inputs.custom_errors.get("rental_status", "")
-                if note:
-                    ready = False
-                else:
-                    note = (
-                        "판정표 v1의 확인·추정 0건을 정답에만 포함합니다. "
-                        "미확인 구간은 결측으로 두고 별도 학습셋에 저장합니다."
-                    )
-            else:
-                note = (
-                    "운영·수집이 확인된 구간만 정답에 사용합니다."
-                    if "target_evidence" in month_inputs.files
-                    else "집계에 기록된 구간만 정답에 사용합니다."
-                )
-        target_note.set_text(note)
-        profile = feature_profile(selected_groups(), include_estimated_zeros=estimated.value)
-        exists = (profile, month_field.value) in completed
+        exists = (feature_profile(selected_groups()), month_field.value) in completed
         generate.set_enabled(ready and not busy and not exists)
         duplicate_status.set_text(
-            "이 월의 같은 피처 조합과 정답 기준이 이미 생성됐습니다." if ready and exists else ""
+            "이 월의 같은 피처 조합이 이미 생성됐습니다." if ready and exists else ""
         )
 
     def select_feature(key: str, value: bool) -> None:
@@ -588,36 +477,22 @@ def dataset_workspace(
                 return
             if month_inputs is None:
                 return
-            required_labels = DAEJEON_REQUIRED if selected_region == DAEJEON else REQUIRED_LABELS
-            options = DAEJEON_LABELS if selected_region == DAEJEON else FEATURE_LABELS
             if month_inputs.missing_required:
                 labels = ", ".join(
-                    required_labels[key] for key in month_inputs.missing_required
+                    REQUIRED_LABELS[key] for key in month_inputs.missing_required
                 )
                 ui.label(f"필수 입력을 사용할 수 없습니다. {labels}").classes(
                     "text-negative text-sm"
                 )
             extra = {key: recipe.label for key, recipe in month_inputs.custom.items()}
-            first_neighbor = next((k for k in NEIGHBOR_GROUPS if k in month_inputs.files), None)
-            for key, title in (required_labels | options | extra).items():
+            for key, title in (REQUIRED_LABELS | FEATURE_LABELS | extra).items():
                 if key not in month_inputs.files:
                     if reason := month_inputs.custom_errors.get(key):
                         ui.label(f"{title} · {reason}").classes(
                             "subtle text-sm break-words"
                         )
                     continue
-                if key == RECENT_GROUPS[0]:
-                    ui.label(
-                        "직전 이용량은 10분 기록이 한 칸이라도 빠지면 해당 구간 전체가 결측입니다. "
-                        "생성 후 품질 검사에서 결측률을 확인하세요. 운영 시 실시간 대여·반납 연동이 필요합니다."
-                    ).classes("text-sm text-amber-900 bg-amber-50 rounded p-2")
-                if key == first_neighbor:
-                    ui.label(
-                        "이웃 이용량은 방식별 6개 열입니다. 각 구간을 관측한 이웃만 더하고, "
-                        "한 곳도 없으면 결측으로 둡니다. DC는 대여와 반납 이웃을 따로 씁니다. "
-                        "60분은 연속 6칸이 필요해 결측률이 높을 수 있습니다."
-                    ).classes("text-sm subtle")
-                required = key in required_labels
+                required = key in REQUIRED_LABELS
                 title = catalog.labels().get(key, title)
                 checkbox = ui.checkbox(title, value=required or key in preferred).props(
                     "dense"
@@ -641,19 +516,17 @@ def dataset_workspace(
                         ui.label(f"파일 · {path.parent.name}/{path.name}").classes(
                             "subtle break-all"
                         )
-                    if not paths:
-                        ui.label("예측 기준 시각(KST)에서 계산합니다.").classes("subtle")
-                    if key == "rentals" and selected_region == SEOUL:
+                    if key == "rentals":
                         evidence = month_inputs.files.get("target_evidence", ())
                         ui.label(
                             "정답 근거 · " + ", ".join(path.name for path in evidence)
                             if evidence
-                            else "운영·수집 확인 자료 없음"
+                            else "운영·수집 근거 없이 집계에 기록된 구간만 사용합니다."
                         ).classes("subtle break-all")
                     with ui.row().classes("w-full items-center gap-1"):
                         title = {
                             "stations": "기본 피처·키",
-                            "rentals": "정답 컬럼",
+                            "rentals": "생성하는 정답 컬럼",
                         }
                         ui.label(title.get(key, "추가 피처 컬럼")).classes(
                             "subtle mr-1"
@@ -668,7 +541,7 @@ def dataset_workspace(
                                 "max-w-full items-baseline gap-x-2 gap-y-0 rounded bg-slate-100 px-2 py-0.5"
                             ):
                                 ui.label(column).classes("font-mono text-xs break-all")
-                                if meaning := raw or column_meaning(column, selected_region):
+                                if meaning := raw or COLUMN_MEANINGS.get(column):
                                     ui.label(meaning).classes("text-xs")
                 if key == "events":
                     ui.label(
@@ -682,19 +555,19 @@ def dataset_workspace(
         root, month = connected_root, month_field.value
         month_inputs = None
         update_generate()
-        if selected_region not in (SEOUL, DAEJEON):
+        if selected_region != SEOUL:
             input_box.clear()
             return
         if root is None or month is None:
             show_month_inputs(
-                "연결된 폴더에 생성 가능한 월별 입력이 없습니다."
+                "연결된 폴더에 월별 10분 대여·반납 집계가 없습니다."
                 if root is not None and not month_field.options
                 else "생성할 월을 선택하세요."
             )
             return
         show_month_inputs("선택한 월의 입력을 확인하는 중…")
         try:
-            discovered = await run.io_bound(find_month_inputs, root, month, region=selected_region)
+            discovered = await run.io_bound(find_month_inputs, root, month)
         except (OSError, ValueError, duckdb.Error) as exc:
             if request == choice_request:
                 show_month_inputs(str(exc))
@@ -706,7 +579,7 @@ def dataset_workspace(
 
     async def reload_entries() -> None:
         nonlocal entries, connected_root, completed, month_inputs
-        nonlocal choice_request, reload_request, recipes, selected_region, preferred, catalog
+        nonlocal choice_request, reload_request, recipes, selected_region, catalog
         reload_request += 1
         request = reload_request
         choice_request += 1
@@ -776,9 +649,6 @@ def dataset_workspace(
                 )
             entries = scanned
             changed = previous_root != connected_root or selected_region != target
-            if selected_region != target:
-                preferred = regional_preferences.setdefault(target, set())
-                estimated.set_value(False)
             selected_region = target
             if region_field.options != options or region_field.value != target:
                 region_field.set_options(options, value=target)
@@ -794,19 +664,14 @@ def dataset_workspace(
             key: recipe.label for key, recipe in recipes.items()
         }
         on_source_changed(connected_root, selected_region, labels)
-        generation_controls.set_visibility(selected_region in (SEOUL, DAEJEON))
-        estimated.set_visibility(selected_region == SEOUL)
-        regional_notice.set_text(
-            "대전은 NASA 고도와 SD·OD·DC를 선택해 월별 학습셋을 로컬에 생성합니다. 모델 학습·성능 검증은 서울에서 지원합니다."
-            if selected_region == DAEJEON else "학습셋 생성·학습·성능 검증은 서울에서 사용할 수 있어요."
-        )
+        generation_controls.set_visibility(selected_region == SEOUL)
         regional_notice.set_visibility(selected_region != SEOUL)
         completed = {
             (file.parent.parent.name, file.parent.name)
             for entry in entries
             if entry.kind == "학습"
             for file in entry.files
-            if file.parent.parent.parent == regional_output(output_dir, selected_region)
+            if file.parent.parent.parent == output_dir
         }
         available = {
             path.stem
@@ -817,14 +682,6 @@ def dataset_workspace(
             and path.parent == connected_root / RENTAL_COUNTS
             and MONTH_PATTERN.fullmatch(path.stem)
         }
-        if selected_region == DAEJEON:
-            available = {
-                path.parent.name
-                for entry in entries
-                if entry.selection_key == "source:targets"
-                for path in entry.files
-                if MONTH_PATTERN.fullmatch(path.parent.name) and path.parent.name >= "2022-09"
-            }
         chosen = month_field.value if month_field.value in available else None
         if changed:
             chosen = None
@@ -870,20 +727,16 @@ def dataset_workspace(
         root, month = connected_root, month_field.value
         if (
             busy
-            or region_field.value != selected_region
-            or selected_region not in (SEOUL, DAEJEON)
+            or region_field.value != SEOUL
+            or selected_region != SEOUL
             or root is None
             or month is None
             or month_inputs is None
             or month_inputs.missing_required
-            or month_inputs.start.strftime("%Y-%m") != month
         ):
             return
         selected = selected_groups()
-        include_zeros = estimated.value
-        if include_zeros and "rental_status" not in month_inputs.files:
-            return
-        profile = feature_profile(selected, include_estimated_zeros=include_zeros)
+        profile = feature_profile(selected)
         if (profile, month) in completed:
             return
         busy = True
@@ -937,9 +790,7 @@ def dataset_workspace(
                 month,
                 selected,
                 progress=updates.put,
-                include_estimated_zeros=include_zeros,
-                region=selected_region,
-                expected_catalog=catalog.digest,
+                **({"expected_catalog": catalog.digest} if catalog.digest else {}),
             )
         except (OSError, ValueError, duckdb.Error) as exc:
             poll_stage()
@@ -957,15 +808,11 @@ def dataset_workspace(
                     f"{len(BuildStage)} / {len(BuildStage)} · {month} 생성 완료 · "
                     f"피처 {features:,}행 · 정답 {targets:,}행"
                 )
-                saved = regional_output(output_dir, selected_region) / profile / month
+                saved = output_dir / profile / month
                 quality = await run.io_bound(read_quality, saved / "quality.json")
                 details = f"저장 위치 · {saved}"
                 if quality:
                     details += f" · 중복 키 검사 통과 · 유효 정답 없는 날 {len(quality['missing_target_days'])}일"
-                if selected_region == DAEJEON:
-                    build_detail.set_text(details)
-                    await reload_entries()
-                    return
                 build_detail.set_text(f"{details} · 공유 Drive에 복사 중…")
                 try:
                     published = await run.io_bound(
@@ -1006,7 +853,6 @@ def dataset_workspace(
     refresh.on_click(reload_entries)
     region_field.on_value_change(change_region)
     generate.on_click(generate_month)
-    estimated.on_value_change(update_generate)
     filter_kind.on_value_change(show_entries)
     month_field.on_value_change(load_month_options)
     ui.timer(0, initial_load, once=True)

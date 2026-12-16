@@ -21,7 +21,6 @@ import xgboost as xgb
 from mlflow.entities import Param, RunTag
 from sklearn.ensemble import RandomForestRegressor
 
-from ai_backend.features import local_data
 from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.regions import SEOUL
 from ai_backend.features.sharing_policy import NOTICE
@@ -284,14 +283,6 @@ def train_model_c(
 ) -> Path:
     """Save one complete run with four model files, its feature encoding and held-out metrics."""
     report = progress if progress is not None else lambda event: None
-    private = local_data.local_profile(selection.profile)
-    if private:
-        local_data.check_training_paths(
-            dataset_dir / selection.profile,
-            models_dir,
-            tracking_dir or local_tracking_dir(),
-            drive=share_drive,
-        )
     selection_metric = normalize_selection_metric(selection_metric)
     training = tuple(sorted(set(selection.training)))
     study_months = tuning_validation_periods(
@@ -617,8 +608,6 @@ def train_model_c(
     message = f"학습과 검증 완료 · {title}"
     if warning:
         message += f" · 로컬 모델 저장됨 · {warning}"
-    elif private:
-        message += " · 로컬 전용"
     elif share_drive is not None:
         message += " · 공유 Drive 게시 완료"
     report(Progress("done", message, 4, 1))

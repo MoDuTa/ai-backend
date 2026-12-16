@@ -187,32 +187,9 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 **데이터 목록·생성** 탭에서 공유 Drive의 `bike-ai` 폴더를 지정합니다. 시작 경로는 `--drive-root`나 `MODUTA_DRIVE_ROOT`로 지정할 수도 있습니다. 화면에서 연결한 경로는 같은 브라우저에 저장합니다. 시작 시와 **목록 새로고침**을 누를 때 `raw/`와 `processed/`의 파일을 탐색합니다. **보유 데이터**에서 원본·정제 파일, 설정한 학습셋 폴더와 공유 Drive의 `training_sets/`를 확인합니다. 등록된 데이터는 설명과 수록 기간 기준을 표시하고, 새 경로는 **미등록**으로 표시합니다. 지원 형식의 파일은 실제 한 행을 미리 볼 수 있습니다.
 
-상단 **지역**에서는 **서울**과 **대전**만 선택할 수 있습니다. 서울은 기본 선택이며 기존 경로의 서울 자료와 공통 입력을 사용합니다. 대전은 연결된 Drive에 `regions/daejeon/` 폴더가 있으면 표시되며 해당 지역의 자료와 공유 학습셋을 보여줍니다. 전국 API의 `page_*.json.gz`도 실제 행을 미리 볼 수 있습니다. 월별 학습셋 생성은 서울과 대전에서 지원합니다. 모델 학습·성능 검증과 워크플로우는 서울에서 실행합니다.
+상단 **지역**에서는 **서울**과 **대전**만 선택할 수 있습니다. 서울은 기본 선택이며 기존 경로의 서울 자료와 공통 입력을 사용합니다. 대전은 연결된 Drive에 `regions/daejeon/` 폴더가 있으면 표시되며 해당 지역의 자료와 공유 학습셋을 보여줍니다. 전국 API의 `page_*.json.gz`도 실제 행을 미리 볼 수 있습니다. 월별 학습셋 생성, 학습, 성능 검증과 워크플로우는 서울에서 실행합니다.
 
-**지역 → 대전 → 보유 데이터**에서 [등록된 자료](src/ai_backend/config/daejeon.toml)의 이름을 누르면 수록 기간, 파일 목록과 예시 행을 볼 수 있습니다. 10분 실적, 평소·최근 이용량, 모델 C 정답은 각각 월별 파일을 한 항목에 묶습니다. 대전과 공통으로 쓰는 공휴일과 전국 API의 대전 대여소 자료는 본래 경로에서 읽습니다. 대시보드를 재시작하면 등록 변경이 반영되며, 이후 같은 유형의 파일을 추가하면 목록 새로고침으로 확인할 수 있습니다.
-
-서울에서 월을 고르면 그 월에 사용할 수 있는 입력과 입력별 파일명·생성되는 피처 컬럼·한국어 의미를 표시합니다. 대여소 기준판과 월별 10분 대여·반납 집계는 필수이며, 공휴일 원본과 정제된 날씨·강수형태·버스·지하철·행사·S-DoT는 해당 월 자료가 준비되면 선택할 수 있습니다. 기본 데이터의 설명과 경로는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)에 관리합니다.
-
-#### 대전 고도 및 SD·OD·DC 학습 피처 선택
-
-1. 대전 월별 생성 코드가 있는 버전으로 대시보드를 시작하고 **데이터 목록·생성 → 지역 → 대전 → 생성할 월**을 선택합니다. 전월 타슈 대여소 기준정보와 해당 월의 기록 기반 모델 C 정답이 필요합니다.
-2. **사용 가능 입력**에서 **타슈 NASA SRTM 대여소 고도 (m)**, SD, OD, DC 중 원하는 항목을 각각 체크하고 **월별 데이터셋 생성**을 누릅니다. 기본값은 모두 해제입니다. 고도는 `srtm_elevation_m` 한 열, 이웃은 묶음마다 직전 10·30·60분 대여량과 반납량 합계 6개 열씩 총 19개 열까지 추가됩니다.
-3. **보유 데이터 → 학습**에서 결과와 결측률을 확인합니다. 출력은 로컬 `data/training_sets/regions/daejeon/`에 조합별로 분리합니다. 전체 선택은 `features-srtm_elevation-sd-od-dc/YYYY-MM/`, 기본 입력만 사용하면 `features-base/YYYY-MM/`입니다. 서울용 자동 게시·학습에는 전달하지 않습니다. 팀원도 같은 [월별 처리 코드](src/ai_backend/features/daejeon_monthly.py)와 대전 등록 설정이 필요합니다.
-
-고도만 추가하려면 CLI에서 `--features srtm_elevation`을 지정합니다. 예를 들어 2025년 4월은 3월 대여소 번호·좌표와 일치하고 4월 1일부터 적용되는 정제 고도를 사용합니다. 좌표가 없으면 NULL을 유지합니다. 원본 ZIP, 대여소 기준판, 정제본과 검증 기록이 일치하지 않거나 사용 가능한 고도가 한 건도 없으면 고도 선택을 차단합니다.
-
-| 선택 항목 | 이웃 선정 기준 | 10분 대여량 열 |
-| --- | --- | --- |
-| SD | 전월 좌표 기준 1km 이내 가까운 10곳까지 | `sd_rental_sum_10m` |
-| OD | 직전 최대 12개월에 완료된 양방향 이동량 상위 10곳까지 | `od_rental_sum_10m` |
-| DC 19번 | 대여·반납 각각 공통 168시간 이상, 상관계수 0.5 이상인 상위 10곳까지 | `dc_rental_sum_10m` |
-
-각 방식에서 해당 구간을 관측한 이웃만 합산합니다. 관측한 0건은 유지하고 관측한 이웃이 없으면 NULL입니다. 2022-09는 DC 이웃이 없어 DC 6개 열이 모두 NULL입니다. CLI에서도 아래 명령의 `--features` 뒤에 원하는 항목만 지정합니다.
-
-```powershell
-uv run --locked python -m ai_backend.features.build_monthly_dataset `
-    --drive-root "$drive" --region daejeon --month 2025-04 --features srtm_elevation sd od dc
-```
+월을 고르면 그 월에 사용할 수 있는 입력과 입력별 파일명·생성되는 피처 컬럼·한국어 의미를 표시합니다. 대여소 기준판과 월별 10분 대여·반납 집계는 필수이며, 공휴일 원본과 정제된 날씨·강수형태·버스·지하철·행사·S-DoT는 해당 월 자료가 준비되면 선택할 수 있습니다. 기본 데이터의 설명과 경로는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)에 관리합니다.
 
 #### 미등록 파일에서 사용자 피처 만들기
 
@@ -226,90 +203,18 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset `
 
 #### 월별 학습셋 생성
 
-서울 **데이터 목록·생성**에서 월을 고른 뒤 **정답에 추정 0건 포함**을 선택할 수 있습니다. 기본값은 해제입니다. **워크플로우 실행**에서는 **학습·검증 정답에 추정 0건 포함**으로 요청한 모든 월에 같은 기준을 적용합니다.
-
-- 해제하면 기존 기준을 유지합니다. 운영·수집 근거 두 파일이 있으면 확인 구간을 사용하고, 없으면 10분 집계에 기록된 거래만 사용합니다.
-- 선택하면 기록된 거래와 [판정표 v1](#서울-10분-이용량과-0건-판정)의 `confirmed_zero`, `estimated_zero`를 합칩니다. `unknown`은 결측입니다. 0~30분, 30~60분 각각 연속 세 칸이 채워져야 대여·반납 정답을 만듭니다. 이후 관측을 사용한 판정은 피처에 반영하지 않습니다.
-- 월말의 60분 정답에 다음 달 첫 50분의 집계를 사용하면 그달 판정표도 필요합니다. 다음 달 집계 자체가 없으면 자료가 부족한 구간의 정답은 결측으로 둡니다. 판정표가 없거나 정답에 쓰는 입력 버전과 다르면 생성을 중단합니다.
-- 선택한 결과는 `features-<조합>-estimated_zero_v1/YYYY-MM/`에 별도로 저장합니다. 학습 목록의 **추정 0건 포함** 표시와 상세 화면의 정답 기준을 확인하세요. 기존 기준과 추정 포함 기준은 한 번의 학습·검증에 섞을 수 없습니다. 서로 다른 기준의 성능은 같은 실측 표본에서 별도로 비교하세요.
-
-월별 CLI와 Prefect CLI에서는 `--include-estimated-zeros`를 추가합니다.
-
-```powershell
-uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2025-07 --features month season weekend --include-estimated-zeros
-```
-
 **월별 데이터셋 생성**을 누르면 입력 확인, 피처 생성, 정답 생성, 품질 검사, 파일 저장 단계가 표시됩니다. 중복 또는 유효하지 않은 대여소·10분 시각 키가 있거나 입력과 연결할 수 있는 유효한 정답이 하나도 없으면 생성을 중단합니다. 성공한 결과는 `data/training_sets/features-<조합>/YYYY-MM/` 아래에 네 파일로 저장하고, 같은 조합·월 경로로 `bike-ai/training_sets/`에 공유합니다.
 
 | 파일 | 내용 |
 | --- | --- |
 | `features.parquet` | 대여소·10분 예측 시각별 피처 |
-| `targets.parquet` | 선택한 정답 기준을 적용한 두 30분 구간의 대여·반납량 |
-| `manifest.json` | 학습셋 ID, 피처 조합, 정답 기준(`target_basis`), 추정 0건 포함 여부, 생성 코드의 Git 커밋과 변경 여부, 입력 파일 경로와 SHA-256 |
+| `targets.parquet` | 두 30분 구간의 실제 대여·반납 정답 |
+| `manifest.json` | 학습셋 ID, 피처 조합, 생성 코드의 Git 커밋과 변경 여부, 입력 파일 경로와 SHA-256 |
 | `quality.json` | 피처 또는 유효 정답이 없는 날짜, 피처별 결측률, 정답별 유효 행 수와 전체 피처 행 대비 확보율 |
 
 보유 목록에서 생성된 학습셋을 선택하면 품질과 입력 버전을 확인할 수 있습니다. 이미 만든 로컬 학습셋을 공유하거나 자동 공유를 다시 시도하려면 상세 화면에서 **Drive에 공유**를 누릅니다. 같은 조합·월에 다른 공유본이 있으면 기존 공유본과 로컬 결과를 보존하고 오류를 표시합니다. CLI에서는 `uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "<경로>" --month 2024-05 --features weather subway events`로 실행합니다. CLI에서 공유 Drive에 직접 저장하려면 `--output-dir`로 `bike-ai/training_sets` 경로를 지정합니다.
 
 `--features` 없이 CLI를 실행하면 기존 기본 피처와 기존 월별 경로를 사용합니다. `--features`만 넣으면 필수 입력과 기본 달력 피처로 생성합니다.
-
-서울 **데이터 목록·생성 → 사용 가능 입력**에서 월·계절·주말 여부·거치대 수를 각각 선택할 수 있습니다. 월(`month_of_year`, 1~12)과 계절(`season`, 봄 1·여름 2·가을 3·겨울 4)은 예측 시각(KST)에서 계산합니다. 봄은 3~5월, 여름은 6~8월, 가을은 9~11월, 겨울은 12~2월입니다. 주말 여부(`is_weekend`)는 공휴일과 독립적으로 토·일요일에만 참입니다.
-
-거치대 수(`rack_count`)는 기준판을 추가할 때 아래 첫 명령으로 한 번 정제합니다. 기존 정제본을 갱신할 때는 첫 명령에 `--overwrite`를 붙입니다. 단일 운영 방식은 해당 LCD 또는 QR 열을 사용하고, 두 방식이 함께 명시되고 두 수량이 있으면 합산합니다. 월별 생성 시 대여소 번호·기준월·게시일이 일치하는 값만 붙이고, 누락된 수량은 결측으로 둡니다. 두 번째 명령은 네 항목을 모두 선택하는 예시입니다.
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.station_capacity --drive-root "$drive"
-uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2024-05 --features month season weekend capacity
-```
-
-서울·대전에서 국토지리정보원 공개 DEM 정제를 종료했습니다. 기존 국내 DEM 원본과 고도 파생 자료, 학습셋·모델·검증·튜닝 결과는 계속 공유를 차단합니다.
-
-**평소 대여량·평소 반납량·출퇴근 순유입량**은 서울의 월별 정제본을 만든 후 각각 선택합니다. 파일명은 피처를 적용할 월입니다. 해당 월 1일 00시(KST) 직전 최대 56일만 집계하고 월 안에서는 값을 고정합니다. 2022년 1월부터 자료가 있으면 2월은 1월 자료만, 3월부터는 56일을 사용합니다.
-
-| 선택 항목 | 계산 방법 |
-| --- | --- |
-| 평소 대여량 · `avg_rental_10min` | 같은 대여소·요일·10분 구간의 관측 대여량 평균입니다. 월요일 07:10에는 과거 월요일 07:10 이상 07:20 미만을 사용합니다. |
-| 평소 반납량 · `avg_return_10min` | 같은 조건의 관측 반납량 평균입니다. |
-| 출퇴근 순유입량 · `commute_net_inflow` | 월~금 같은 요일의 07~09시와 17~19시를 따로 집계합니다. 해당 시간대의 반납 합계에서 대여 합계를 빼고 관측된 10분 구간 수로 나눕니다. 공휴일도 요일 기준이며 관측이 있는 출퇴근 외 구간은 0입니다. |
-
-대여소·요일·10분 구간에 과거 표본이 없으면 세 값 모두 결측입니다. 정제본의 `sample_count`는 해당 10분 구간의 표본 수입니다. 운영·수집 근거가 둘 다 있으면 확인된 구간만 사용하고 그 안의 빈 칸은 0건으로 처리합니다. 근거가 없으면 기록된 구간만 사용하므로 저이용 대여소의 평균이 높게 추정될 수 있습니다. 근거 추가 또는 과거 집계 수정 후에는 영향을 받는 적용 월을 `--overwrite`로 다시 정제합니다. 입력 경로·체크섬, 기간과 집계 기준은 Parquet 메타데이터와 학습셋 manifest의 `rental_profile`에 기록됩니다.
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.rental_profile --drive-root "$drive" --from-month 2022-02 --to-month 2025-12
-uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2024-05 --features month season weekend capacity usual_rentals usual_returns commute
-```
-
-**직전 이용량 6개**는 서울의 10분 집계만으로 정제할 수 있습니다. 데이터 목록·생성 화면에서 기간과 대여·반납 방향별로 각각 선택합니다. Prefect 워크플로우에서 누락 자료 정제를 켜면 선택 월의 직전 이용량 파일이 없을 때 생성합니다.
-
-| 08:30 예측 시 집계 구간(KST, 종료 시각 제외) | 대여량 | 반납량 |
-| --- | --- | --- |
-| 08:20~08:30 | `rental_last_10m` | `return_last_10m` |
-| 08:00~08:30 | `rental_last_30m` | `return_last_30m` |
-| 07:30~08:30 | `rental_last_60m` | `return_last_60m` |
-
-각 구간에 필요한 1·3·6칸이 모두 관측돼야 합계를 계산합니다. 정답 생성과 동일하게 운영·수집이 둘 다 확인된 빈 칸만 0건입니다. 직전 10분이 미확인이면 정제본은 해당 행을 생략하고, 학습셋에는 시각을 유지하며 최근 이용량을 결측으로 둡니다. 월초는 전월 마지막 한 시간을 이어 읽습니다. 전월 파일이 없다면 당월 관측이 충분해진 시각부터 값을 제공합니다. 원본 집계나 근거가 갱신되면 해당 월과 영향을 받는 다음 달을 `--overwrite`로 다시 정제합니다.
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.recent_usage --drive-root "$drive" --from-month 2022-01 --to-month 2025-12
-uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2024-05 --features rental10 return10 rental30 return30 rental60 return60
-```
-
-과거 학습은 10분 구간이 끝나는 즉시 해당 실적을 사용할 수 있다고 가정합니다. 실제 예측에서 이 피처를 쓰려면 대여·반납 이벤트의 수신 지연과 수집 완료 여부를 확인해야 합니다. 실시간 연동 전에 운영할 모델은 해당 항목을 해제하고 학습합니다.
-
-**서울 이웃 이용량 18개**는 대시보드를 재시작한 뒤 **데이터 목록·생성 → 생성할 월 → 사용 가능 입력** 또는 **워크플로우 실행 → 추가 피처**에서 방식별로 선택합니다. 각 방식은 직전 10·30·60분의 대여량·반납량 합계 6개를 추가합니다. 대여소 자체의 직전 이용량을 따로 선택할 필요는 없습니다.
-
-| 선택 ID | 이웃 선정 방식 | 입력 파일 (`processed/bike/seoul/` 기준) |
-| --- | --- | --- |
-| `sd` | 예측일에 적용 중인 기준판에서 1km 내 가까운 10곳까지. 월중 변경도 반영 | `mappings/sd/{기준판 월}.parquet` |
-| `od` | 월초에 확정한 양방향 이동량 상위 10곳까지 | `mappings/od/{적용 월}.parquet` |
-| `dc` | 월초에 확정한 방향별 상관관계 상위 10곳까지. 대여 이웃은 대여량에, 반납 이웃은 반납량에 사용 | `mappings/dc/{적용 월}/neighbors.parquet`과 월별 `manifest.json` |
-
-```powershell
-uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2025-01 --features sd od dc
-```
-
-[이웃 이용량 계산](src/ai_backend/features/neighbor_usage.py)은 기본 매핑(`is_default`)과 `features/recent_usage/{적용 월}.parquet`의 같은 예측 시각을 결합합니다. 예를 들어 08:30의 `sd_rental_sum_30m`은 거리 이웃 중 08:00 이상 08:30 미만의 세 칸이 모두 관측된 대여소의 대여 건수를 더합니다. 관측된 0건은 유지합니다. 이웃이 없거나 해당 구간을 관측한 곳이 하나도 없으면 `NULL`입니다. 60분은 연속 6칸이 필요해 결측률이 높을 수 있습니다. DC 매핑용 추정 0건과 정답의 추정 0건 설정은 직전 이용량에 사용하지 않습니다.
-
-월별 `features.parquet`에 선택한 열만 저장합니다. `quality.json`의 `feature_missing`은 결측률, `neighbor_coverage`는 피처별 전체 합산 대상 수와 실제 관측 수를 보여줍니다. 두 수의 단위는 월간 이웃 연결 × 예측 시각입니다. 현재 공유 자료 기준 2022년 1월은 OD·DC 선행 이력이 없으며 2월 DC는 빈 매핑이라 6개 값이 모두 결측입니다.
 
 대여소 기준판은 기준월 시작일과 게시 다음 날 중 늦은 날부터 사용합니다. 시간별 실황은 1시간 뒤부터 입력으로 사용합니다. 교통 피처는 선택한 월 시작 직전 56일의 같은 요일·시간대 평균입니다. 행사 피처는 행사일이 확인된 주변 일정의 당일 개수를 집계합니다. 일정 보관본은 당시 공개 시점 이력이 없어, 행사 피처를 사용한 평가에는 그 제약이 있습니다.
 
@@ -618,7 +523,7 @@ uv run --locked python -m ai_backend.preprocessing.migrate_regions --drive-root 
 
 ### 지역별 보유 데이터와 피처 목록 공유
 
-각 PC에서 같은 버전의 플랫폼을 받은 뒤 **데이터 목록 및 생성 → 목록 새로고침**을 누르면 `bike-ai/regions/<지역>/config/catalog.json`을 다시 읽습니다. 서울과 대전은 각 지역의 기본 목록에 공유 설정을 적용합니다. 파일이 있는 자료는 한글 이름으로 묶이고 **지역별 피처 묶음**에서 입력 표와 출력 열을 확인할 수 있습니다.
+각 PC에서 같은 버전의 플랫폼을 받은 뒤 **데이터 목록 및 생성 → 목록 새로고침**을 누르면 `bike-ai/regions/<지역>/config/catalog.json`을 다시 읽습니다. 서울은 공유 파일이 없으면 패키지 기본값을 사용합니다. 파일이 있는 자료는 한글 이름으로 묶이고 **지역별 피처 묶음**에서 입력 표와 출력 열을 확인할 수 있습니다.
 
 - `sources`의 각 ID에 한글 `name`, 한 행의 `description`, `kind`(원본·정제), Drive 상대 경로 패턴 목록 `patterns`를 지정합니다. 기존 ID의 이름을 바꿔도 그 ID를 참조하는 묶음은 유지됩니다.
 - `groups`의 각 ID에 한글 `label`, 입력 표 ID 목록 `sources`, 출력 열 목록 `columns`를 지정합니다. 목록은 모든 지역에서 볼 수 있습니다. 내장 피처와 입출력이 일치하면 서울 생성 화면의 표시 이름도 바뀝니다. 새 수치 표를 월별 생성에 결합하려면 **사용자 피처 만들기**에서 키·이용 가능 시각·열을 지정하세요. 해당 실행 정의는 같은 지역의 `config/custom_features/`에 저장됩니다. 대전 월별 모델 학습은 기존 지원 범위를 따릅니다.
@@ -628,9 +533,7 @@ uv run --locked python -m ai_backend.preprocessing.migrate_regions --drive-root 
 uv run --locked python -m ai_backend.features.drive_catalog --drive-root "$drive" --region seoul --source-config "src/ai_backend/config/datasets.toml"
 ```
 
-**국내 DEM 공유 범위**는 `dem.name`과 `dem.description`입니다. 국내 DEM 원본과 파생 자료는 공유하지 않습니다. NASA SRTM은 지역별 등록 경로와 전용 피처 `srtm_elevation`을 사용합니다. 다른 로컬 전용 자료가 섞이면 해당 결과 전체의 공유가 차단됩니다.
-
-서울 SRTM 정제본에서 위도 등 일부 열만 사용자 피처로 선택해도 원본·정제본의 `manifest.json`과 Parquet 메타데이터에 표시된 `local_only`를 확인합니다. 하나라도 로컬 전용이면 생성된 월별 학습셋의 Drive 게시를 차단합니다. 이전 버전에서 사용자 피처로 SRTM을 사용한 학습셋은 공유 전에 입력 제한을 확인하고 다시 생성하세요.
+**DEM 공유 범위**는 `dem.name`과 `dem.description`입니다. 원본, 좌표·고도값, 샘플 행, 파일 경로는 여기에 넣지 않습니다. DEM은 Git에서 제외된 로컬 데이터 경로에서 처리하고 Drive와 동기화되는 위치에 저장하지 않습니다.
 
 - 학습셋을 게시할 때 입력 경로와 확장자(`.img`, `.dem`, `.dt0`~`.dt2`), 월별 manifest, 피처·정답 Parquet의 열과 메타데이터를 확인합니다.
 - 학습·검증 월 중 하나라도 로컬 전용이면 모델 manifest와 Optuna Study에 `local_only: true`를 기록합니다. Study를 재개하거나 추천 설정을 복사해 다시 학습해도 이 제한이 유지됩니다.
@@ -640,369 +543,17 @@ uv run --locked python -m ai_backend.features.drive_catalog --drive-root "$drive
 
 아래 입출력 경로는 공유 Google Drive의 `bike-ai/`를 기준으로 합니다. 각 스크립트는 프로젝트 루트에서 `uv run python -m ai_backend.preprocessing.<모듈명> --help`로 실행 옵션을 확인할 수 있습니다. 로컬 처리에는 Git에서 제외되는 `data/`를 사용할 수 있습니다.
 
-여러 달의 10분 실적을 교체하다 중단됐다면 처음과 같은 파일 목록으로 다시 실행해 복구하세요. 미완료 게시 기록이 남아 있으면 `--overwrite`를 사용해도 한 달만 따로 저장할 수 없습니다. 복구에 필요한 `.publication-pending` 폴더는 직접 삭제하지 마세요.
-
-상위 폴더 쓰기 권한은 출력 폴더를 처음 만들 때 필요합니다. 기존 출력 폴더에서는 정제기들이 내부의 `.publish.lock`을 함께 사용합니다. 잠금 파일은 작업이 끝나도 남습니다. 여러 파일의 게시가 완료되면 복구 기록과 백업을 출력 폴더 안의 `.publish-cleanup-<고유 ID>`로 옮긴 뒤 정리합니다. 정리에 실패하면 경고에 경로가 남습니다. 게시된 결과는 바로 사용할 수 있고 다시 게시할 필요가 없습니다.
-
 | 모듈 | 입력과 처리 | 출력 경로 |
 | --- | --- | --- |
-| `seoul_srtm` | `raw/terrain/srtm/SRTMGL1.003/`의 서울 동서 타일 ZIP과 대여소 기준판별 좌표를 읽습니다. | `processed/bike/seoul/station_elevation/srtm/station_elevation.parquet` 및 원본·정제 폴더의 `manifest.json` |
-| `daejeon_srtm` | `regions/daejeon/` 아래 NASA N36E127 타일 ZIP과 타슈 월별 대여소 좌표를 읽습니다. | `regions/daejeon/processed/bike/station_elevation/srtm/station_elevation.parquet` 및 원본·정제 폴더의 `manifest.json` |
-| `asos_pressure --region seoul` | `raw/weather/asos/sea_level_pressure/YYYY/`에서 서울 108번 관측소의 해면기압과 품질검사 코드를 읽습니다. | `processed/weather/sea_level_pressure_hourly/YYYY.parquet` 및 `manifest.json` |
-| `station_neighbors sd` | 적용 가능한 서울 대여소 좌표 기준판에서 거리순 이웃을 구합니다. | `processed/bike/seoul/mappings/sd/YYYY-MM.parquet` (기준판 월) |
-| `station_neighbors od` | 서울 건별 이력에서 월초 이전에 완료된 이동을 양방향으로 합산합니다. | `processed/bike/seoul/mappings/od/YYYY-MM.parquet` (적용 월) |
-| `station_dc` | 서울 적용 월 직전 최대 12개월의 대여·반납량으로 수요 상관관계(DC) 이웃을 선정합니다. | 로컬 `data/seoul_dc/v1/YYYY-MM/` (적용 월) |
-| `recent_usage` | `processed/bike/seoul/rental_10min/`의 당월 집계와 전월 마지막 한 시간으로 직전 10·30·60분 대여·반납량을 계산합니다. | `processed/bike/seoul/features/recent_usage/YYYY-MM.parquet` |
-| `rental_status` | 서울 10분 실적과 정각 재고로 기록·확인된 0건·추정 0건·미확인을 구분합니다. 사후 분석에만 사용합니다. | `processed/bike/seoul/rental_status_10min/v1/YYYY-MM.parquet` |
-| `rental_profile` | `processed/bike/seoul/rental_10min/`의 과거 집계로 적용 월의 평소 이용량과 출퇴근 순유입량을 계산합니다. | `processed/bike/seoul/features/rental_profile/YYYY-MM.parquet` |
-| `station_capacity` | `raw/bike/seoul/station/`의 CSV·XLSX와 `processed/bike/seoul/station/station_weather_grid_snapshots.csv`를 연결해 대여소별 거치대 수를 정제합니다. | `processed/bike/seoul/station/station_capacity_snapshots.csv` |
 | `rental_10min` | `raw/bike/seoul/rental_history/`의 ZIP·CSV에서 대여와 반납을 발생 대여소·시각별로 집계합니다. `--january`로 전년 12월 대여분의 1월 반납을 반영할 수 있습니다. | `processed/bike/seoul/rental_10min/YYYY-MM.parquet` |
 | `inventory_hourly` | `raw/bike/seoul/inventory_hourly/`의 ZIP·CSV에서 정각 실측 재고를 읽습니다. | `processed/bike/seoul/inventory/YYYY-MM.parquet` |
-| `inventory_recent` | `raw/bike/seoul/inventory_recent/`의 날짜·정각별 API 페이지와 `seoul_bike_inventory_hourly_*.csv`를 합칩니다. | `processed/bike/seoul/inventory_recent/station_inventory_recent.{parquet,csv}` |
+| `inventory_recent` | `raw/bike/seoul/inventory_recent/`의 날짜·정각별 서울시 API 응답(`.json.gz`)을 합칩니다. | `processed/bike/seoul/inventory_recent/station_inventory_recent.parquet` |
 | `station_transit_map` | 대여소 좌표와 `raw/transit/seoul/`의 버스 정류장·지하철역 위치 기준판을 반경으로 연결합니다. | `processed/bike/seoul/features/station_transit_map/YYYY.parquet` |
 | `transit_ridership_hourly` | `raw/transit/seoul/`에서 정류장·역별 시간 승하차를 정리합니다. 거리 매핑을 지정하면 대여소 주변 승하차도 합산합니다. | `processed/bike/seoul/features/transit_hourly/YYYY.parquet`, `station_transit_hourly/YYYY.parquet` |
 | `station_event_map` | `raw/event/seoul/history/`의 문화행사 CSV와 대여소 좌표에서 행사 일정과 거리 매핑을 만듭니다. | `processed/bike/seoul/features/station_events/YYYY/`의 `event_schedule.parquet`, `station_event_venues.parquet` |
 | `sdot` | `raw/population/seoul/sdot/`의 주간 관측 CSV, 센서 위치 XLSX와 대여소 위치 기준판을 연결합니다. | `processed/population/seoul/sdot/station_foot_traffic/YYYY-MM/`의 `features.parquet`, `manifest.json` |
 
 교통 승하차 집계 반경은 매핑을 만들 때 지정한 후보 반경 이내여야 합니다. 후보 반경을 기록하지 않은 기존 매핑에서 집계 반경이 확인 가능한 최대 링크 거리를 넘으면 해당 연도 매핑을 다시 생성합니다. 정류장·역 실적과 대여소 주변 집계를 함께 게시하다 중단되면 같은 `--station-map`을 지정해 재실행합니다. 두 파일의 게시가 끝날 때까지 학습셋 생성은 해당 연도의 주변 집계를 사용 가능한 입력으로 표시하지 않습니다.
-
-#### 서울 대여소 간 SD·OD 매핑
-
-두 명령은 각각 `--output-dir` 아래 `sd/`, `od/`에 Parquet과 `manifest.json`을 만듭니다. 원본 ZIP을 로컬로 복사했다면 `--trips`에 로컬 원본 폴더나 ZIP 경로 여러 개를 지정할 수 있습니다.
-
-```powershell
-$stations = Join-Path $drive 'processed/bike/seoul/station/station_weather_grid_snapshots.csv'
-$maps = Join-Path $drive 'processed/bike/seoul/mappings'
-uv run --locked python -m ai_backend.preprocessing.station_neighbors sd `
-    --stations "$stations" --output-dir "$maps" --from-month 2022-01 --to-month 2025-12
-uv run --locked python -m ai_backend.preprocessing.station_neighbors od `
-    --stations "$stations" --output-dir "$maps" --from-month 2022-01 --to-month 2025-12 `
-    --trips "$drive/raw/bike/seoul/rental_history" --history-start 2022-01 --history-months 12
-```
-
-- **SD**는 예측일에 적용 가능한 최신 기준판 전체를 하나 선택합니다. `available_from`은 기준월 첫날과 게시 다음 날 중 늦은 날입니다. 좌표 변경이 월중이면 그날부터 새 매핑을 씁니다. 자기 자신을 제외하고 반경 2,000m 내 Haversine 거리순으로 최대 20곳을 보관합니다.
-- **OD**는 적용 월 첫날의 기준판에 있는 대여소끼리만 연결합니다. `history_start`부터 `history_end`까지 대여하고 적용 월 시작 전에 반납한 서로 다른 대여소 간 이동을 사용합니다. 2022년 1월은 선행 이력이 없어 매핑을 생략하며 2월부터 최대 12개월까지 이력을 늘립니다. 적용 월의 첫날에 사용 가능한 자료인지 실제 수신 시차를 별도로 확인합니다.
-- 한 행은 `station_no`에서 본 `neighbor_station_no` 한 곳입니다. OD는 `outbound_count + inbound_count = total_count`로 순위를 매깁니다. `movement_ratio`의 분모인 `station_total`은 순위 제한 전 전체 상대와의 이동 건수입니다. `median_duration_min`은 양방향 이동시간의 중앙값(분)입니다. 두 방식 모두 동률은 상대 대여소 번호 오름차순입니다.
-- 기본 조합은 `is_default = true`로 선택합니다. SD는 1km 내 상위 10곳, OD는 이동량 상위 10곳입니다. 후보에서 `rank <= 5` 또는 `rank <= 20`을 지정하고 SD는 `distance_m` 조건을 함께 적용할 수 있습니다. 이웃이 없는 대여소는 매핑 행이 없으므로 학습 키를 기준으로 왼쪽 결합합니다.
-- OD는 원본 SHA-256별로 `data/seoul_neighbors/cache/`에 대여 월별 이동 정보를 저장합니다. `--cache-dir`로 위치를 바꿀 수 있습니다. 원본이 빠지거나 같은 월이 중복되면 중단합니다. `--history-months`는 3·6·12·24 중 선택합니다. 실험 조건이나 생성 범위를 바꿀 때는 별도 출력 폴더를 사용합니다.
-
-#### 서울 수요 상관관계(DC) 기준 비교
-
-기본 실행은 확인·추정 0건을 포함하고 두 대여소의 유효 시간이 **누적 720시간 이상**인 경우만 사용합니다. 신규 대여소도 같은 기준을 적용합니다. 공통 표본에서 어느 한쪽의 분산이 0이면 제외합니다. 이웃이 없는 대여소는 매핑 행이 없으므로 학습셋을 연결할 때 해당 DC 피처를 결측으로 유지합니다.
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.station_dc --drive-root "$drive" --apply-month 2025-01
-```
-
-공유 결과는 `processed/bike/seoul/mappings/dc/YYYY-MM/`에 있습니다. 새 적용 월을 공유 경로에 생성하려면 위 명령에 `--output-dir "$drive/processed/bike/seoul/mappings/dc"`를 추가합니다. 대시보드의 서울 **보유 데이터**에서 DC 매핑·산출용 시간별 이용량·월별 이웃 확보 현황을 각각 확인할 수 있습니다. 세 항목 모두 폴더의 **적용 월**을 표시합니다. 시간별 이용량은 인접한 적용 월끼리 이력이 겹치므로 분석할 적용 월의 파일만 읽습니다.
-
-적용 월 첫날 00시(KST)보다 앞선 거래와 재고만 사용합니다. 예를 들어 2025년 1월에 적용할 이력은 2024년 1~12월입니다. 서울 거래량 비교에만 이력 시작 전 8주까지 추가로 참조합니다. 실제 수신 시각은 따로 검증해야 합니다. 이미 계산한 폴더는 보존하며 재실험은 `--output-dir`로 다른 상위 폴더를 지정합니다.
-
-- `hourly.parquet`에는 적용 월 기준판의 각 대여소와 정각별 대여·반납 건수 및 10분 칸의 상태별 개수를 저장합니다. 미확인이 하나라도 있으면 해당 시간 합계는 NULL입니다. 앞뒤 4주를 참조하는 사후 판정표 v1은 읽지 않습니다. 서울 거래량을 직전 8주 같은 요일·시각과 비교하고, 대여소의 앞뒤 6시간 거래와 시간 양끝의 재고도 마감 전 자료로 제한합니다.
-- `neighbors.parquet`은 대여와 반납(`direction`)별로 피어슨 상관계수가 0.5 이상인 이웃을 높은 순으로 최대 10곳 선정합니다. 자신은 제외합니다. 공통 유효 시간(`common_hours`)에서 해당 방향 거래가 1건 이상인 시간을 기준 대여소(`station_active_hours`), 상대 대여소(`neighbor_active_hours`), 양쪽 모두(`both_active_hours`), 한쪽 이상(`either_active_hours`)으로 나누어 기록합니다. 동시 0건 시간은 `both_zero_hours`, 공통 시간 중 그 비율은 `both_zero_ratio`(0~1)입니다. 이 지표들은 점검용이며 선정 순위에 영향을 주지 않습니다.
-- `comparison.csv`는 이웃이 한 곳 이상인 대여소 수와 10곳을 채운 대여소 수, 총 연결 수를 보여줍니다. `manifest.json`에 마감 시각·선정 근거·기준판·파일 해시를 남깁니다. 실제 기록만 사용한 결과(`observed`) 및 0건 포함 결과(`with_zeros`)를 24·72·168·720시간별로 비교하려면 위 명령에 `--compare --output-dir data/seoul_dc/comparison`을 추가합니다. 이때 `is_default=true`가 기본 조합입니다. 생성 결과는 자동으로 학습에 적용되지 않습니다.
-
-#### 대전 타슈 대여·반납 10분 집계
-
-[타슈 대여이력](https://www.data.go.kr/data/15137219/fileData.do)의 원본 ZIP 전체를 한 폴더에 두고 실행합니다. Drive 읽기가 불안정하면 원본 파일명을 유지해 로컬 폴더로 복사한 뒤 입력 경로만 바꿉니다.
-
-```powershell
-$daejeon = Join-Path $drive 'regions/daejeon'
-uv run --locked python -m ai_backend.preprocessing.tashu_10min `
-    "$daejeon/raw/bike/rental_history" `
-    --output-dir "$daejeon/processed/bike/rental_10min"
-```
-
-- 월별 CSV가 겹치면 ZIP 파일명 끝의 공개일이 가장 늦은 판을 사용합니다. 대여 시각과 파일의 월이 다르거나 중간 월이 빠지면 게시 전에 중단합니다. 기본값은 기존 결과를 보존하며, 같은 이름을 교체하려면 `--overwrite`를 지정합니다.
-- `YYYY-MM.parquet`의 키는 문자열 `station_no`(예: `ST0011`)와 `bucket_start_kst`입니다. 07:10 행의 `rental_count`와 `return_count`는 07:10 이상 07:20 미만에 각 대여소에서 발생한 건수입니다. 월을 넘긴 반납은 반납 월에 합치며, 마지막 원본 월 이후의 반납은 집계 파일에 넣지 않습니다.
-- 관제·정비·시험용으로 분류한 대여소가 출발 또는 도착인 이력은 양쪽 모두 제외합니다. `ST0000`은 두드림 수선 대여소로 추정해 제외했습니다. 원본 갱신 시 코드의 `INTERNAL` 목록을 재확인합니다.
-- 반납 시각이 대여보다 이르면 유효한 대여는 유지하고 반납만 제외합니다. 이 반납은 `invalid_events`의 반납 오류에 포함되며 월 경계 반납 건수에서 빠집니다. 대여와 반납이 같은 시각이면 두 기록을 모두 집계합니다.
-- 양쪽 모두 기록이 없는 구간은 생략합니다. `manifest.json`에 원본·산출물 해시, 월별 건수, 제외 기준, 월 경계 이동, 도시 전체에서 12시간 이상 대여가 기록되지 않은 구간을 보관합니다. 빈 구간은 운영·수집 확인 전까지 0건으로 해석하지 않습니다.
-
-#### 대전 타슈 모델 C 정답
-
-대전 10분 실적에서 예측 시각별 두 구간의 실제 대여량·반납량을 계산합니다. 입력은 공유 Drive 또는 해시가 같은 로컬 복사본을 사용합니다. 출력에는 아직 존재하지 않는 디렉터리를 지정합니다.
-
-```powershell
-$bike = Join-Path $drive 'regions/daejeon/processed/bike'
-uv run --locked python -m ai_backend.preprocessing.daejeon_targets `
-    --trips "$bike/rental_10min" `
-    --output "data/daejeon_targets/model_c_recorded_v1"
-```
-
-- 공유 결과는 대전 지역의 `processed/bike/targets/model_c_recorded_v1/YYYY-MM/targets.parquet`입니다. 키는 `station_no × prediction_at_kst`입니다. 08:30 행에는 08:30~09:00과 09:00~09:30의 대여·반납 건수가 각각 들어갑니다. 각 구간은 시작 시각을 포함합니다.
-- `recorded` 기준에서는 해당 구간의 10분 실적 세 칸이 모두 있어야 합니다. 기록된 대여 0건이나 반납 0건은 유지합니다. 칸이 비었거나 도시 전체 대여 공백과 겹치면 해당 30분만 NULL입니다. 양쪽 모두 미확인이면 행을 생략합니다. 피처와 결합할 때 타깃별 유효 행을 사용하고 미확인 정답을 0으로 바꾸지 않습니다.
-- 같은 분할의 다음 달 첫 50분까지 읽습니다. 학습(~2025-06), 검증(2025-07~12), 독립 테스트(2026-01~06), 보류(2026-07~10) 사이로 정답이 넘어가지 않습니다. 월별 manifest에 기준·입력 해시·타깃별 유효 수와 0건 수·평균을 남깁니다.
-- `training_coverage.json`은 학습 월에 한해 예측 시각의 시간대와 전월 이용량 수준별 표본을 제공합니다. 분모는 해당 월에 실적 또는 정답이 있는 대여소의 달력상 10분 칸입니다. 실제 운영시간 대비 비율을 구하려면 별도의 운영 이력이 필요합니다.
-
-#### 대전 타슈 최근 대여·반납량
-
-10분 집계와 같은 폴더의 `manifest.json`을 읽어 전체 기간을 월별로 정제합니다. 기존 결과를 교체할 때만 `--overwrite`를 붙입니다.
-
-```powershell
-$bike = Join-Path $drive 'regions/daejeon/processed/bike'
-uv run --locked python -m ai_backend.preprocessing.daejeon_recent_usage `
-    --trips "$bike/rental_10min" `
-    --output "$bike/features/recent_usage"
-```
-
-- `YYYY-MM.parquet`의 키는 `station_no × prediction_at_kst`입니다. 예측 시각 08:30에 `rental_last_10m`과 `return_last_10m`은 08:20 이상 08:30 미만의 건수입니다. 30분은 08:00부터, 60분은 07:30부터 같은 방식으로 합산합니다. 월초에는 전월 마지막 한 시간도 읽습니다.
-- 직전 이용량은 예측 시각 전의 기록만 사용합니다. 이후에 확인한 도시 대여 공백으로 과거 반납을 삭제하지 않습니다. 이전 10분 실적이 없으면 행을 생략하고 직전 3칸 또는 6칸이 모두 관측되지 않았으면 해당 구간 합계는 NULL입니다.
-- 첫 달의 유일한 거래가 마지막 날 23:50 구간에 있으면 그달에는 예측 시각이 없어 빈 Parquet을 저장합니다. 생성 기록에는 `rows: 0`과 시작·종료 시각 `null`을 남기고, 다음 달 00:00의 직전 10분 이용량에 해당 거래를 반영합니다.
-- 기존 타슈 정답과 최근 이용량은 새 기준으로 다시 생성하세요. 정답은 해당 학습·검증·테스트 구간이 끝나기 전까지, 평소 이용량은 적용 월초까지 이미 12시간을 채운 공백만 제외합니다. 월별 생성에서 정답과 최근 이용량의 `gap_policy`를 검사합니다.
-- 이 값은 과거 거래 이력으로 재구성한 실적입니다. 운영 시점에 같은 입력을 받을 수 있는지와 이벤트 도착 지연을 확인하기 전에는 실시간 예측에서 사용 가능한 피처로 간주하지 않습니다.
-
-#### 대전 타슈 평소 대여·반납량
-
-대전 10분 집계와 해당 폴더의 `manifest.json`을 함께 사용합니다. 원본 월과 해시를 검사한 뒤 첫 달을 제외한 적용 월마다 한 파일을 만듭니다. 기존 결과 교체 시에만 `--overwrite`를 사용합니다.
-
-```powershell
-$bike = Join-Path $drive 'regions/daejeon/processed/bike'
-uv run --locked python -m ai_backend.preprocessing.daejeon_rental_profile `
-    --trips "$bike/rental_10min" `
-    --output "$bike/features/rental_profile"
-```
-
-- `YYYY-MM.parquet`은 적용 월 1일 00시(KST) 직전 최대 56일의 실적을 사용합니다. 월별 키는 `station_no`, `weekday`(월=1~일=7), `slot_10min`(00:00=0~23:50=143)입니다. 대전 전체 대여 공백은 입력 manifest의 구간을 제외합니다.
-- `avg_rental_10min`, `avg_return_10min`은 기록된 10분 구간의 평균입니다. `commute_net_inflow`는 서울과 같은 평일 07~09시, 17~19시 각 시간대의 10분당 순반납량입니다. 출퇴근 외 관측 구간은 0입니다.
-- `0_30`, `30_60`, `60_90`별로 시작 시각을 옮겨 연속 세 칸이 모두 기록된 경우만 30분 합계를 구합니다. `avg_rental_*`, `avg_return_*`, `avg_net_inflow_*`는 각각 대여량, 반납량, 반납−대여의 평균입니다. 자정을 넘기면 다음 요일의 실적을 사용하되 적용 월의 실적은 제외합니다.
-- `sample_count`와 `sample_count_*`는 각각 10분과 각 30분의 관측 표본 수입니다. 표본이 없으면 해당 평균은 NULL이고 모든 표본이 없으면 행을 생략합니다. 학습셋 결합 시 LEFT JOIN으로 누락을 보존하세요. 운영·수집 근거가 없어 거래가 기록된 구간에 한정한 평균이므로 저이용 구간의 실제 평균보다 높을 수 있습니다.
-
-#### 대전 타슈 대여소 기준정보
-
-월별 추정 위치와 10분 실적을 대조합니다. 공식 대여소 목록은 기준일별로 별도 저장합니다. 아래 명령은 Drive의 기존 51개월 집계와 2026년 기준일 두 개를 사용합니다.
-
-```powershell
-$daejeon = Join-Path $drive 'regions/daejeon'
-$bike = Join-Path $daejeon 'processed/bike'
-uv run --locked python -m ai_backend.preprocessing.daejeon_stations `
-    --locations "$bike/station/station_weather_grid_snapshots.csv" `
-    --mapping "$bike/station/weather_cell_mapping.csv" `
-    --trips "$bike/rental_10min" `
-    --city "$daejeon/raw/bike/station/2026-06-24/대전광역시_공영자전거(타슈) 위치 현황_20260624.csv" `
-    --nationwide "$drive/raw/bike/nationwide/station/2026-11-28/daejeon" `
-    --output "$bike/station_basics"
-```
-
-- `monthly/monthly.parquet`은 `snapshot_month × station_no`별 추정 위치, 기상 격자, 이전 위치와의 거리(m), 해당 월에 관측된 이용 근거를 담습니다. `has_location`과 `has_events`는 독립적입니다. 기록이 없는 월을 운영 중단이나 이용 0건으로 해석하지 않습니다.
-- 월별 값은 해당 월 전체를 사용합니다. `month_end_exclusive_kst` 이전 예측에 사용하지 않으며, 실제 공개일은 별도 확인이 필요합니다. 월간 합계와 마지막 이용 시각은 검사용입니다.
-- `reference/reference.parquet`은 `source × reference_date × station_no`별 공식 목록입니다. 예정 운영시간은 실제 운영 증거가 아닙니다. 두 자료 모두 거치대 수(`rack_count`)는 미확인이므로 NULL입니다.
-- `manifest.json`에 입력과 결과 해시, 결측 수, 수집 공백 및 제외 기준을 남깁니다. 기존 정제본 교체 시에만 `--overwrite`를 사용합니다.
-
-#### 대전 타슈 월별 거리 이웃 (SD)
-
-[거리 매핑 모듈](src/ai_backend/preprocessing/daejeon_sd.py)은 `station_basics`의 manifest와 월별 좌표 해시를 대조합니다. 기존 결과를 보호하기 위해 새 출력 폴더를 지정합니다.
-
-```powershell
-$bike = Join-Path $drive 'regions/daejeon/processed/bike'
-uv run --locked python -m ai_backend.preprocessing.daejeon_sd `
-    --stations "$bike/station_basics" `
-    --output "data/daejeon/mappings/sd" `
-    --from-month 2022-08 --to-month 2026-10
-```
-
-- 파일명 `YYYY-MM.parquet`은 적용 월입니다. 한 행의 키는 `apply_month × station_no × neighbor_station_no`입니다. 직전 달(`snapshot_month`) 거래에서 추정한 위치를 사용합니다. 2022-08은 선행 이력이 없어 manifest에만 표시합니다. 당시 원본 공개 시각은 확인되지 않았습니다.
-- 자기 자신과 내부용 7개 ID를 제외하고 Haversine 거리(`distance_m`) 2km 이내에서 20곳까지 저장합니다. 같은 거리에서는 이웃 ID순으로 순위(`rank`)를 정합니다. 1km 이내 10위까지 `is_default=true`입니다.
-- `manifest.json`에 월별 후보·기본 연결 수와 해시를 기록합니다. 기준판에서 좌표가 없는 ID, 2km 이내 후보가 없는 ID, 1km 이내 기본 이웃이 없는 ID를 구분합니다. 이 결과는 거리 관계만 담고 있습니다. 최근 이용량 합계는 학습셋 생성 시 결합합니다.
-
-#### 대전 타슈 월별 이동 이웃 (OD)
-
-[OD 정제 모듈](src/ai_backend/preprocessing/daejeon_od.py)은 출발과 도착이 연결된 원본 ZIP을 읽습니다. `--trips`는 원본 판본과 내부 대여소 제외 기준을 대조할 10분 집계 manifest 폴더입니다. Drive 대신 동일한 원본과 manifest의 로컬 복사본도 사용할 수 있습니다. 출력은 새 폴더를 지정합니다.
-
-```powershell
-$daejeon = Join-Path $drive 'regions/daejeon'
-uv run --locked python -m ai_backend.preprocessing.daejeon_od `
-    --folder "$daejeon/raw/bike/rental_history" `
-    --trips "$daejeon/processed/bike/rental_10min" `
-    --output "data/daejeon/mappings/od" `
-    --from-month 2022-08 --to-month 2026-10
-```
-
-- 파일명 `YYYY-MM.parquet`은 적용 월입니다. 직전 최대 12개월에 출발해 적용 월 1일 00시 KST 전에 반납된 이동만 집계합니다. 첫 달은 이력이 없어 manifest에만 표시합니다. 실제 당시 원본의 공개 여부는 별도 확인이 필요합니다.
-- 내부용 ID 7곳이 한쪽이라도 포함된 이동, 동일 장소 ID로 반납한 이동, ID나 시각이 유효하지 않은 이동은 제외합니다. 거리 제한과 좌표 유무는 적용하지 않습니다. 과거 이동만으로 현재 운영을 보장할 수 없습니다.
-- 키는 `apply_month × station_no × neighbor_station_no`입니다. 유출·유입 합계가 큰 순으로 최대 20곳을 저장하며 동률은 이웃 ID순입니다. 10위까지 `is_default=true`입니다. `movement_ratio`의 분모는 후보를 자르기 전 기준 대여소의 전체 유효 양방향 이동량입니다. `median_duration_min`은 두 방향의 건별 이동시간을 합친 중앙값(분)입니다.
-- `manifest.json`은 원본·결과 해시, 월별 제외 집계, 참조 기간과 마감 시각, 유효 이동 건수 및 이웃 수를 기록합니다. 같은 이동이 여러 적용 월에 포함될 수 있습니다.
-
-#### 대전 타슈 활동 분포 분석
-
-[분석 스크립트](scripts/daejeon_activity.py)는 학습 기간(2022-08~2025-06)의 10분 실적과 manifest를 읽습니다. 도시 전체 대여 공백이 일부라도 걸친 날짜는 제외합니다. 출력은 새 폴더를 지정합니다.
-
-```powershell
-uv run --locked python scripts/daejeon_activity.py `
-    "$drive/regions/daejeon/processed/bike/rental_10min" `
-    "data/daejeon/activity"
-```
-
-- `stations.csv`와 `station_hour.csv`는 대여소별 활동일·무기록 구간과 시간대별 거래 기록률입니다. `summary.csv`, `hourly.csv`, `gap_distribution.csv`, `active_days.csv`, `weekly.csv`에 그룹 요약과 분포를 저장합니다. `manifest.json`에 분석 기간·제외일·해시를 기록합니다.
-- [해석 기준](daejeon.md#3단계-사전-분석-결과-2026-12-15)을 참고하세요. 기간 전체를 사용한 탐색용 통계이며 학습 피처나 0건 판정표에 직접 사용하지 않습니다.
-
-#### 대전 타슈 DC용 차등 0건 추정 실험
-
-[대전 추정 모듈](src/ai_backend/preprocessing/daejeon_rental_status.py)은 대여소 간 수요 상관관계(DC)를 연구하기 위한 사후 분석용입니다. 과거 10분 실적은 그대로 보존합니다. 출력은 새 로컬 폴더를 지정합니다.
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.daejeon_rental_status `
-    --trips "$drive/regions/daejeon/processed/bike/rental_10min" `
-    --output "data/daejeon/rental_status_10min/v1" `
-    --from-month 2022-08 --to-month 2025-06
-```
-
-- 파일명은 거래가 발생한 월입니다. 각 월의 마지막 날까지 확인한 거래로 판정값을 고정합니다. 다음 달 이후의 DC 이웃 선정 실험에만 쓰고, 예측 시점의 최근 이용량·학습 정답에 사용하지 않습니다. 원본 공개 시차는 미확인입니다.
-- 월별로 한 번이라도 기록된 대여소에 대해 `station_no × bucket_start_kst`마다 V3와 V4의 상태와 대여·반납량을 따로 저장합니다. `observed`는 원래 기록, `estimated_zero`는 양쪽 0건 추정, `unknown`은 NULL입니다. 알려진 도시 공백 안은 미확인으로 두고 그 구간을 건너 거래를 찾지 않습니다.
-- 판정 당일을 제외하고 이후 최대 28일과 직전 날짜를 합쳐 56일을 비교합니다. 월 경계 및 장애일로 빠진 날은 최대 84일 전까지 거슬러 보충합니다. 도시 대여·반납 각각이 양수이고 같은 요일·10분 시각 8일 중앙값의 10% 이상이어야 합니다. 필요한 날짜가 부족하면 해당 조건은 통과할 수 없습니다.
-- V3은 비교일 56일간 기록된 대여와 반납의 합계를 56으로 나눕니다. 하루 10건 미만은 전후 각각 12시간, 10건 이상 50건 미만은 6시간, 50건 이상은 3시간 안에 거래가 있어야 합니다. V4는 같은 조건에 56일 중 활동일 하한 28·42·49일을 각각 추가합니다. 신규·저이용 대여소는 기록 부족으로 등급이 낮게 잡힐 수 있습니다.
-- `summary.csv`와 `comparison.csv`에서 실제 거래만 쓴 V0, 일괄 전후 3시간(V1)·6시간(V2), 차등 V3·V4를 비교합니다. `empty`는 알려진 공백을 뺀 빈 칸 수입니다. `complete_hours`는 10분 여섯 칸이 확보된 대여소·정각 수입니다. `masked_as_zero_pct`는 실제 거래 칸을 한 번에 하나씩 숨겨 도시 합계에서도 뺐을 때 0건으로 추정한 비율입니다. 실제 빈 칸의 정답은 알 수 없습니다.
-
-#### 대전 타슈 DC용 시간별 이용량
-
-[시간별 집계 모듈](src/ai_backend/preprocessing/daejeon_demand_hourly.py)은 3단계 판정 폴더의 월별 Parquet, `comparison.csv`, `manifest.json`을 읽습니다. 출력은 새 로컬 폴더를 사용합니다.
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.daejeon_demand_hourly `
-    --status "data/daejeon/rental_status_10min/v1" `
-    --output "data/daejeon/features/demand_hourly" `
-    --from-month 2022-08 --to-month 2025-06
-```
-
-- 거래 월별 `YYYY-MM.parquet` 한 파일에서 `station_no × hour_start_kst`로 조회합니다. 08시 행은 08:00 이상 09:00 미만의 대여·반납 합계(건)입니다. 거래 월 다음 달부터 과거 DC 이웃 선정 실험에만 사용합니다.
-- `rental_count_v0`·`return_count_v0`는 실기록 6칸이 있어야 합니다. `v3`·`v4`는 각 방식에서 실제 기록과 추정 0건을 합쳐 6칸을 채워야 합니다. 미확인이 한 칸이라도 있으면 해당 방식의 두 합계가 NULL입니다. 누락·중복 키는 입력 오류로 처리합니다.
-- `recorded_slots`는 공통 실기록 칸 수입니다. `estimated_zero_slots_v3`·`unknown_slots_v3`와 V4의 대응 열은 추정·미확인 칸 수입니다. 추정 칸 수가 6이면 합계는 양쪽 모두 0이며, 후속 실험에서 이 시간만 따로 제외할 수 있습니다.
-- 각 방식의 유효 시간 수를 3단계 비교표와 대조합니다. 월별 마감 시각·해시·행 수·유효 시간 수·6칸 전부를 추정한 시간 수는 출력 `manifest.json`에 남깁니다.
-- 월별 `trip_checksums`가 없는 구형 판정표는 해당 월 1일에서 84일 전이 속한 달부터 해당 월까지의 거래 해시만 복원합니다. 이전 방식으로 만든 시간별 집계에 더 오래된 거래가 포함되어 있다면 해당 집계를 새 폴더에 다시 생성하세요.
-
-#### 대전 타슈 DC 이웃 비교 실험
-
-[5단계 비교 모듈](src/ai_backend/preprocessing/daejeon_dc.py)은 4단계 시간별 집계와 타슈 10분 실적의 월별 Parquet 및 각 폴더의 `manifest.json`을 읽습니다. 두 입력 모두 로컬에 준비하고 출력은 새 경로를 지정합니다.
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.daejeon_dc `
-    --hourly "data/daejeon_hourly_20261215/features/demand_hourly" `
-    --trips "data/tashu_10min_20261209/published" `
-    --output "data/daejeon_dc_experiment" `
-    --from-month 2025-01 --to-month 2025-06
-```
-
-- 두 월 인자는 이웃을 적용할 월입니다. 2022-09~2025-06 안에서 각 월 직전 최대 12개월을 사용합니다. 직전 달 실기록 대여소를 양쪽 후보로 고정하고 내부 ID 7개와 자기 자신을 뺍니다. 일평균 대여·반납 합은 전월 중 도시 공백이 닿은 날짜를 제외하고 계산합니다.
-- 1~4번은 V0, 5~8번은 V3, 9~12번은 V3 동시 추정 제외, 13~16번은 V4, 17~20번은 V4 동시 추정 제외입니다. 각 묶음에서 최소 공통 시간은 24·72·168·720 순입니다. 제외 조건은 양쪽 모두 6칸 전체가 추정인 시간만 뺍니다. 대여·반납 각각 공통 시간에서 Pearson 계수 0.5 이상인 최대 10곳을 선택합니다.
-- `report.html`에서 방향·이용량·조건을 바꿔 볼 수 있습니다. `summary.csv`는 월별 전체, `tiers.csv`는 월별 이용량 그룹, `aggregate.csv`는 전체 기간을 원래 표본으로 합친 결과입니다. 월별 폴더의 `neighbors.parquet`은 선택된 연결, `station_metrics.parquet`은 이웃이 없는 곳을 포함한 대여소별 결과입니다. 전월 유사도는 두 달 모두 대상인 곳 중 최소 한 달에 이웃이 있는 경우의 Jaccard 평균입니다.
-- 비교용 산출물은 로컬에만 저장합니다. 이웃이 없는 경우와 거래가 0건인 경우를 구분합니다. 기준별 결과와 제약은 [대전 작업 기록](daejeon.md)에 있습니다.
-
-#### 대전 타슈 DC 11번과 19번 재검토
-
-같은 모듈에 `--review`를 지정하면 11번(V3)과 19번(V4)만 결과에 남깁니다. 둘 다 두 대여소의 6칸이 전부 추정인 시간을 제외하고 공통 168시간 이상에서 계산합니다. 이전 달과의 유사도를 구하려면 적용 월을 연속해서 실행합니다.
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.daejeon_dc --review `
-    --hourly "data/daejeon_hourly_20261215/features/demand_hourly" `
-    --trips "data/tashu_10min_20261209/published" `
-    --output "data/daejeon_dc_review" `
-    --from-month 2022-09 --to-month 2025-06
-```
-
-- `report.html`의 공통 표본 비교와 `paired.csv`는 같은 대여소·월에서 두 조건 모두 전월 유사도를 구할 수 있는 경우만 비교합니다. 확보율은 각각 전월 실적이 있는 전체 대여소 기준입니다. 연도와 계절은 적용 월 기준입니다.
-- `exclusive.csv`는 한 조건에서만 이웃이 생긴 대여소·월의 연결을 담습니다. 양쪽에 이웃이 있지만 구성만 다른 경우는 제외합니다. 같은 대여소가 여러 달 등장할 수 있습니다.
-- 이 결과는 학습 기간 중의 기준 검토용입니다. 기존 20개 조건 실험 폴더와 구분하고 모델 학습·검증용 정답은 유지합니다.
-
-#### 대전 타슈 19번 기준 월별 DC 매핑
-
-[대전 DC 매핑 모듈](src/ai_backend/preprocessing/daejeon_dc_mapping.py)은 재검토에서 선택한 19번만 저장합니다. 5·6단계 비교 실험의 학습 기간 제한은 유지합니다. 아래 명령은 기존 2022-08~2025-06 시간별 집계가 있을 때 이어서 15개월분을 준비하고 50개 적용 월을 계산합니다. 이미 생성된 입력은 해당 단계를 생략하고 재실행 결과는 새 폴더에 저장합니다.
-
-```powershell
-$trips = "data/tashu_10min_20261209/published"
-$dc = "data/daejeon_dc_20261215"
-uv run --locked python -m ai_backend.preprocessing.daejeon_rental_status `
-    --trips "$trips" --output "$dc/rental_status_10min" `
-    --from-month 2025-07 --to-month 2026-09
-uv run --locked python -m ai_backend.preprocessing.daejeon_demand_hourly `
-    --status "$dc/rental_status_10min" --output "$dc/features/demand_hourly" `
-    --from-month 2025-07 --to-month 2026-09
-uv run --locked python -m ai_backend.preprocessing.daejeon_dc_mapping `
-    --hourly "data/daejeon_hourly_20261215/features/demand_hourly" "$dc/features/demand_hourly" `
-    --trips "$trips" --output "$dc/mappings/dc" `
-    --from-month 2022-09 --to-month 2026-10
-```
-
-- `--hourly`에는 거래 월이 겹치지 않는 시간별 집계 폴더를 하나 이상 지정합니다. 적용 월 직전 최대 12개월을 사용하며 최초 거래 월은 2022-08입니다. 2026-10 매핑에는 2025-10~2026-09 거래를 사용합니다.
-- 직전 달 실기록이 있는 두 대여소의 V4 공통 시간에서 양쪽 모두 여섯 칸 전부를 추정한 시간은 뺍니다. 방향별 공통 168시간 이상, Pearson 0.5 이상, 상위 10곳까지이며 동률이면 공통 시간 내림차순, 이웃 ID 오름차순입니다.
-- `mappings/dc/YYYY-MM/neighbors.parquet`은 `apply_month × station_no × direction × neighbor_station_no`별 연결입니다. 대여는 `rental`, 반납은 `return`입니다. `is_default`는 19번 매핑 안의 선택 여부입니다. 이웃이 없으면 연결 행이 없고 추후 집계 시 결측을 유지합니다.
-- 각 월의 `comparison.csv`와 `manifest.json`에 모집단·연결 수, 마감 및 입력·출력 해시를 남깁니다. 거래 월별 시간 자료는 입력으로 보존합니다. 상위 폴더의 `summary.csv`와 `manifest.json`에서 전체 결과를 확인합니다. 기존 서울 DC 학습 코드는 서울용 720시간 규칙을 사용합니다.
-
-#### 대전 NASA SRTM 고도 정제
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.daejeon_srtm --drive-root "$drive"
-```
-
-`$drive`는 `bike-ai` 루트입니다. 대전은 `regions/daejeon/` 아래 `raw/terrain/srtm/SRTMGL1.003/N36E127.SRTMGL1.hgt.zip`과 `processed/bike/station_basics/monthly/monthly.parquet` 및 기준판 검증 기록을 사용합니다. 대여소 ID의 앞자리 0과 내부용 제외 표시를 유지합니다. 각 기준월의 위치에 가장 가까운 표본을 골라 `elevation_m`에 저장하고, 같은 거리면 남쪽·동쪽 표본을 선택합니다. 좌표나 고도가 없는 경우 `elevation_status`에 사유를 남깁니다.
-
-거래로 추정한 좌표는 다음 달 1일부터 적용합니다. 당시 원본 공개 시각은 확인되지 않았습니다. 동일한 결과는 재사용하고 입력 또는 결과가 달라지면 기존 파일을 덮어쓰지 않습니다. 대전 보유 데이터에서 원본과 정제본을 조회할 수 있습니다.
-
-#### 서울 NASA SRTM 고도 정제
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.seoul_srtm --drive-root "$drive"
-```
-
-[SRTMGL1 V003](https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003)의 `N37E126.SRTMGL1.hgt.zip`과 `N37E127.SRTMGL1.hgt.zip`을 그대로 사용합니다. `processed/bike/seoul/station/station_weather_grid_snapshots.csv`의 기준월·대여소 번호별로 가장 가까운 표본의 고도(m)를 추출합니다. `available_from`은 기준월 첫날과 게시 다음 날 중 늦은 날짜입니다. 원본 결측(-32768), 잘못된 좌표, 범위 밖 좌표는 고도를 NULL로 두고 `elevation_status`로 구분합니다.
-
-기존 결과와 내용이 다르면 덮어쓰지 않습니다. 새 기준판을 추가할 때는 별도 작업 폴더에 같은 입력 경로를 구성해 재생성하고 비교하세요.
-
-서울 월별 학습셋이나 워크플로우에서 **NASA SRTM 대여소 고도 (m)** 를 선택하면 `srtm_elevation_m` 열을 추가합니다. 기본값은 선택 해제이며 CLI 피처 ID는 `srtm_elevation`입니다. 예측일에 유효한 기준월·적용 시작일·대여소 번호가 모두 일치하는 정제값만 사용합니다. 고도가 없는 대여소는 NULL로 두고, 해당 월에 유효한 값이 하나도 없으면 선택할 수 없습니다.
-
-#### 서울 ASOS 해면기압 정제
-
-서울 108번 관측소의 CP949 원본을 관측 연도별로 보관합니다. 각 행의 키는 관측소 번호와 한국 시각 정각입니다. 서울과 대전은 아래의 같은 품질검사 규칙을 사용합니다.
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.asos_pressure --region seoul `
-    "$drive/raw/weather/asos/sea_level_pressure" `
-    --output-dir "$drive/processed/weather/sea_level_pressure_hourly" `
-    --through-date 2026-12-13
-```
-
-2026년 12월 13일 원본은 09시까지입니다. 이날 10~23시는 `manifest.json`의 누락 시각에 기록됩니다. 보유 데이터에서 ‘서울 ASOS 시간별 해면기압 원본’과 ‘서울 시간별 해면기압’으로 확인할 수 있습니다.
-
-서울 **데이터 목록·생성 → 사용 가능 입력** 또는 **워크플로우 실행 → 추가 피처**에서 **서울 해면기압 (ASOS · 1시간 지연)** 을 선택하면 서울 108번 관측소의 `sea_level_pressure_hpa` 한 열을 모든 대여소에 공통으로 붙입니다. 격자 날씨와 독립적으로 선택할 수 있습니다.
-
-```powershell
-uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2025-01 --features pressure
-```
-
-기압 관측값은 관측 1시간 뒤부터 다음 정각 전까지 사용한다고 가정합니다. 07:00~07:50 예측에는 06:00 관측값을, 08:00 예측에는 07:00 관측값을 사용합니다. 1월 1일 첫 한 시간은 전년도 12월 31일 23시를 참조합니다. 해당 시각에 유효한 값이 없으면 NULL로 둡니다. 실제 수신 시각은 원본에 없으므로 운영 전 수신 지연을 확인하세요.
-
-학습셋 `manifest.json`의 `pressure_release`에 `hourly_lag`와 지연 시간 60분을 기록합니다. 기존 일별 기압 학습셋은 새 폴더에서 다시 생성하세요. Prefect는 기압 기준이 다르면 기존 결과를 재사용하지 않습니다.
-
-#### 대전 ASOS 해면기압 정제
-
-대전 133번 지점의 CP949 원본 `YYYY/OBS_ASOS_TIM_*.csv`를 읽어 KST 연도별 Parquet과 `manifest.json`을 생성합니다. `--through-date`는 누락을 점검할 마지막 날입니다. 생략하면 마지막 관측 시각까지 확인합니다. 기존 결과를 교체할 때만 `--overwrite`를 사용합니다.
-
-```powershell
-$daejeon = Join-Path $drive 'regions/daejeon'
-uv run --locked python -m ai_backend.preprocessing.daejeon_pressure `
-    "$daejeon/raw/weather/asos/sea_level_pressure" `
-    --output-dir "$daejeon/processed/weather/sea_level_pressure_hourly" `
-    --through-date 2026-12-13
-```
-
-- 한 행은 `station_id × observed_at_kst`입니다. `station_id`는 기상 관측소 번호입니다. 대전 전체 대여소에서 같은 시각의 해면기압을 공유합니다. 관측 시각과 실제 공개 시각은 학습셋 결합 시 구분합니다.
-- `sea_level_pressure_qc`는 원본 코드이며 공란은 NULL입니다. QC 0은 `normal`, 공란은 `unflagged`로 구별합니다. 두 경우에 한해 프로젝트의 보조 검사 범위인 900~1,100 hPa 안의 값을 `sea_level_pressure_hpa`에 저장합니다.
-- `pressure_status`가 `error`(1), `missing`(9), `unknown_qc`(기타 코드), `invalid_value`(빈 값·비수치·범위 밖)이면 기압은 NULL입니다. 보간 없이 저장하고 행 자체가 없는 정각은 manifest의 `absent_hours_kst`에 기록합니다. 동일한 중복은 한 행으로 합치고 기압이나 QC가 다르면 처리를 중단합니다.
-
-#### 대전 초단기실황 시간별 정제
-
-기상자료개방포털의 대전 ZIP(`raw/weather/YYYY/*.zip`)과 대여소 격자 매핑을 사용합니다. 기본 원본 범위는 UTC 2022-07-01 00시 이상 2026-12-01 00시 미만입니다. 다른 기간은 입력 ZIP 전체에 맞춰 `--start-utc`, `--end-utc`로 지정합니다.
-
-```powershell
-$daejeon = Join-Path $drive 'regions/daejeon'
-uv run --locked python -m ai_backend.preprocessing.daejeon_weather `
-    "$daejeon/raw/weather" `
-    --mapping "$daejeon/processed/bike/station/weather_cell_mapping.csv" `
-    --output-dir "$daejeon/processed/weather/observation_hourly"
-```
-
-- KST 연도별 `YYYY.parquet`의 키는 `nx, ny, observed_at_kst`입니다. 대여소 격자와 관측 격자(`weather_nx, weather_ny`)가 다르면 `is_proxy`가 참입니다. 관측 시각은 실제 발표 시각과 구분합니다.
-- 기온(°C), 1시간 강수량(mm), 습도(%), 풍속(m/s), 강수형태 코드가 한 행에 들어갑니다. 기온 −50과 나머지 요소 −1은 NULL로 처리하고 동일한 중복은 한 번만 반영합니다. 시간 행 누락이나 중복값 충돌 시 게시를 중단합니다.
-- `manifest.json`에 입력·출력 해시, 매핑, 중복 수, 대체 격자 적용 전과 적용 후의 결측 수를 남깁니다. 기존 파일은 기본적으로 보존하며 재생성할 때만 `--overwrite`를 지정합니다.
 
 #### S-DoT 유동인구 피처
 
@@ -1062,35 +613,7 @@ uv run --locked python -m ai_backend.preprocessing.inventory_recent `
   --output-dir "$drive/processed/bike/seoul/inventory_recent"
 ```
 
-압축 JSON 페이지와 7일 CSV에 기록된 관측을 합쳐 `station_no`, `observed_at_kst`, `stock_count` 세 열을 Parquet과 CSV로 저장합니다. **서울 → 보유 데이터 → 따릉이 시간별 재고 API 통합본**에서 두 형식과 실제 관측 구간을 확인할 수 있습니다. 중간에 수집하지 않은 시간은 비워 둡니다. 대여소 번호는 API 응답의 대여소명 앞에서 가져옵니다. 동일한 관측의 중복은 한 행으로 합치고, 값이 충돌하면 저장을 중단합니다. 입력을 갱신해 기존 결과를 교체하려면 `--overwrite`를 사용합니다. `observed_at_kst`는 재고 관측 시각입니다. 과거 학습 피처로 사용할 때는 예측 시각에 해당 재고를 확인할 수 있었는지 확인합니다.
-
-#### 서울 10분 이용량과 0건 판정
-
-공유 Drive의 `bike-ai`를 `$drive`로 지정합니다. 한 달만 만들려면 `--to-month`를 생략합니다.
-
-```powershell
-uv run --locked python -m ai_backend.preprocessing.rental_status `
-  --drive-root "$drive" `
-  --from-month 2022-01 `
-  --to-month 2025-12
-```
-
-월별로 `processed/bike/seoul/rental_status_10min/v1/YYYY-MM.parquet`을 생성합니다. 기존 월이 있으면 중단하므로 이어서 처리할 때는 첫 미완료 월부터 시작합니다. 같은 월을 교체하려는 경우에만 `--overwrite`를 사용합니다. 대시보드를 재시작한 뒤 **서울 → 보유 데이터 → 서울 10분 이용량과 0건 판정 (사후 분석용)** 에서 확인합니다.
-
-당월 대여·반납 집계와 정각 재고, 대여소 기준판이 필요합니다. 게시 다음 날부터 적용되는 기준판의 대여소마다 하루 144칸을 생성합니다. `station_no`와 `bucket_start_kst`가 키이며 한 칸은 시작 시각부터 10분간입니다. 아래 순서로 판정합니다.
-
-| `usage_status` | 조건 | `experiment_rental_count` / `experiment_return_count` |
-| --- | --- | --- |
-| `observed` | 10분 집계에 행이 있음 | 기록된 대여·반납 건수 |
-| `confirmed_zero` | 운영과 수집 근거가 모두 10분 전체를 포함하는 빈 칸 | 0 / 0 |
-| `estimated_zero` | 사후 추정 조건을 모두 충족하는 나머지 빈 칸 | 0 / 0 |
-| `unknown` | 그 밖의 빈 칸 | NULL / NULL |
-
-- `inventory_pair`와 `net_matches`는 해당 시간의 양쪽 정각에 재고가 있고 재고 변화가 기록된 반납량에서 대여량을 뺀 값과 일치하는지 나타냅니다. 재고 0대도 관측입니다.
-- `city_hour_ok`는 한 시간의 여섯 칸에서 서울 전체 대여량과 반납량이 각각 양수이며 앞뒤 4주 같은 요일·시각 중앙값의 10% 이상일 때 참입니다. `station_bracketed`는 같은 대여소의 앞뒤 각각 6시간 안에 거래 기록이 있을 때 참입니다.
-- 전월·다음 월의 집계와 다음 달 첫 정각 재고를 경계에서 참조합니다. 인접 월 파일이 없으면 확보된 주만 비교하며 없는 재고나 거래를 만들어 쓰지 않습니다. `processed/bike/seoul/features/`에서 아래 형식의 `station_operation_intervals.parquet`과 `rental_collection_intervals.parquet`을 찾습니다. 하나라도 없으면 확인된 0건을 생성하지 않습니다. 입력 해시, 누락 파일, 판정 조건과 상태별 건수는 Parquet 메타데이터의 `rental_status`에 남습니다.
-
-이 표는 이후 관측을 사용하므로 예측 시각의 피처로 연결하지 않습니다. 표에서 추정 0건을 제외할 때는 `usage_status IN ('observed', 'confirmed_zero')`로 제한합니다. 기존 10분 집계와 직전·평소 이용량은 그대로 유지합니다. [월별 학습셋 생성](#월별-학습셋-생성)에서 선택한 경우에만 모델 C 정답에 사용합니다.
+정각별 API 응답 페이지를 직접 읽어 `station_no`, `observed_at_kst`, `stock_count`를 하나의 Parquet으로 저장합니다. 대여소 번호는 API 응답의 대여소명 앞에서 가져옵니다. 동일한 관측의 중복은 한 행으로 합치고, 값이 충돌하면 저장을 중단합니다. 입력을 갱신해 기존 결과를 교체하려면 `--overwrite`를 사용합니다. `observed_at_kst`는 재고 관측 시각입니다. 과거 학습 피처로 사용할 때는 예측 시각에 해당 재고를 확인할 수 있었는지 확인합니다.
 
 ### 10분 이용량과 학습 정답
 
