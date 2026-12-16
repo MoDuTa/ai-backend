@@ -1,8 +1,10 @@
+import gzip
 import json
 from datetime import datetime, timedelta
 
 import pytest
 
+from ai_backend.collection import realtime
 from ai_backend.collection import rental_history as trips
 from ai_backend.collection.sources import KST, SourceError
 
@@ -104,3 +106,75 @@ def test_no_data_is_distinct_from_api_failure(monkeypatch):
     page["response"]["RESULT"]["CODE"] = "INFO-100"
     with pytest.raises(SourceError, match="INFO-100"):
         trips.rental_pages(HOUR)
+
+
+def test_midnight_overlap_and_backfill_schedule():
+    midnight = HOUR.replace(hour=0, minute=2)
+
+    def keys(at):
+        return [key for key, _ in realtime.tasks("rental_history", at, None)]
+
+    assert keys(midnight) == [
+        "seoul/rental_history/2026-12-16/0000/20261216_00.json.gz",
+        "seoul/rental_history/2026-12-16/0000/20261215_23.json.gz",
+        "seoul/rental_history/2026-12-16/0000/20261215_22.json.gz",
+    ]
+    later = keys(midnight.replace(hour=4))
+    assert len(set(later)) == 27
+    assert later[3].endswith("backfill/20261215_00.json.gz")
+    assert later[-1].endswith("backfill/20261215_23.json.gz")
+    assert later[3:] == keys(HOUR)[3:]
+    assert later[:3] != keys(midnight.replace(hour=4, minute=12))[:3]
+
+
+def test_skip_stored_hours_and_retry_failed_page(tmp_path, monkeypatch):
+    now = HOUR + timedelta(minutes=12)
+    keys = [k for k, _ in trips.rental_tasks(now)]
+    calls = []
+
+    def read(url):
+        calls.append(url)
+        return response([ride()], 2 if len(calls) == 1 else 1)
+
+    monkeypatch.setattr(trips, "fetch", read)
+    summary = tmp_path / "summary.json"
+    assert realtime.collect_plan(
+        "rental_history",
+        now,
+        tmp_path,
+        set(keys[1:]),
+        list(trips.rental_tasks(now)),
+        summary,
+        sleep=lambda delay: None,
+    )
+    assert len(calls) == 2 and calls[0] == calls[1]
+    report = json.loads(summary.read_text())
+    assert report["retries"] == {keys[0]: 1}
+    assert (
+        report["recent_files"],
+        report["recent_rows"],
+        report["backfill_files"],
+    ) == (3, 1, 24)
+    with gzip.open(tmp_path / keys[0], "rt", encoding="utf8") as f:
+        data = f.read()
+    assert "private" not in data and "test/json" not in data
+    assert json.loads(data)["pages"][0]["response"]["total"] == 1
+
+
+def test_partial_failure_never_creates_empty_success_file(tmp_path, monkeypatch):
+    now = HOUR.replace(hour=1)
+
+    def read(url):
+        if url.endswith("/01"):
+            raise SourceError("network")
+        return response([])
+
+    monkeypatch.setattr(trips, "fetch", read)
+    planned = list(trips.rental_tasks(now))
+    assert not realtime.collect_plan(
+        "rental_history", now, tmp_path, set(), planned, sleep=lambda delay: None
+    )
+    assert not (tmp_path / planned[0][0]).exists()
+    report = json.loads(next((tmp_path / "metadata").rglob("*.json")).read_text())
+    assert report["recent_files"] == 2 and report["recent_rows"] == 0
+    assert report["failed"] == [{"key": planned[0][0], "error": "network"}]

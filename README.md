@@ -1166,12 +1166,15 @@ GitHub Actions의 **실시간 재고 및 날씨 수집**에서 수동 실행할 
 | 실행 항목 | 한국 시각의 실행 계획 | MoDuTa-Realtime 안의 상대 경로 |
 | --- | --- | --- |
 | inventory | 매시 03·13·23·33·43·53분 | `{seoul,daejeon}/inventory/YYYY-MM-DD/HHmm.json.gz` |
+| rental_history | 매시 02·12·22·32·42·52분 | `seoul/rental_history/수집일/HHmm/대여일_HH.json.gz` 및 `수집일/backfill/대여일_HH.json.gz` |
 | weather | 매시 52분 | `weather/{observation,ultra_short_forecast}/YYYY-MM-DD/HHMM/nx_ny.json.gz` |
 | forecast | 02·05·08·11·14·17·20·23시 22분 | `weather/short_forecast/YYYY-MM-DD/HHMM/nx_ny.json.gz` |
 | daily | 매일 00:20 | `{seoul,daejeon}/station_info/YYYY-MM-DD.json.gz`, `seoul/hourly_inventory/YYYY-MM-DD/HH00.json.gz` |
 
 - 서울 재고는 [따릉이 실시간 대여정보](https://data.seoul.go.kr/dataList/OA-15493/A/1/datasetView.do), 대전 재고는 [타슈 자체 Open API](https://bikeweb.tashu.or.kr/noticeDetail.do?seq=50)를 사용합니다. 대전 기준정보는 [전국 공영자전거 API](https://www.data.go.kr/data/15126639/openapi.do), 서울 기준정보는 해당 일자의 따릉이 재고 응답에 포함된 대여소 정보입니다. 타슈의 `parking_count`는 대여 가능 대수이며 수용량은 결측으로 둡니다.
 - [서울 정각 이력](https://data.seoul.go.kr/dataList/OA-20447/A/1/datasetView.do)은 최근 7개 달력일에서 실행 시점보다 3시간 이상 지난 정각 중 누락된 파일을 수집합니다. 실시간 재고 파일명은 실제 실행 시각을 10분 단위로 내린 값입니다. 관측 지연을 확인할 때 원본 각 페이지의 `collected_at`을 사용합니다. 재고 차이를 실제 대여·반납 이벤트로 처리하지 않습니다.
+- [서울 건별 대여이력](https://data.seoul.go.kr/dataList/OA-15182/A/1/datasetView.do)은 기존 `SEOUL_API_KEY`로 `tbCycleRentData`를 대여 시각별로 조회합니다. 대여일 표기는 `YYYYMMDD`, 수집일은 KST `YYYY-MM-DD`입니다. 매 회차 현재와 직전 두 시간을 다시 읽습니다. 04시부터 전날 24시간을 한 번 더 수집하며 이후 실행은 빠진 보정 파일만 채웁니다. 보정본도 수신 당시의 잠정치입니다.
+- GitHub 예약과 별도로 cron-job.org를 쓰려면 병합 후 기존 `collect-realtime.yml` 호출을 복제해 `2-52/10 * * * *`와 `{"ref":"develop","inputs":{"kind":"rental_history"}}`를 지정합니다. 재고와 다른 실행 그룹에서 처리하고 같은 회차의 기존 파일은 건너뜁니다. 페이지가 바뀌거나 누락되면 해당 시간 전체를 최대 두 번 더 조회합니다. 한 회차의 수집 예산은 7분입니다.
 - [기상청 실황·예보](https://www.data.go.kr/data/15084084/openapi.do)는 서울·대전 대여소 매핑의 `distinct_needed_cells.csv`에서 확인한 좌표를 [격자 목록](src/ai_backend/collection/grids.csv)에 보관합니다. 두 지역에 같은 좌표가 있으면 한 번만 조회합니다. 발표 후 대기 시간은 실황 40분, 초단기예보 45분, 단기예보 15분입니다. 학습 입력은 예측 당시 수신한 회차를 사용하며, 예보 대상 시각과 발표 시각을 분리합니다.
 - 필요한 저장소 Secrets는 `RCLONE_CONFIG`, `SEOUL_API_KEY`, `TASHU_API_KEY`, `DATA_GO_KR_API_KEY`입니다. 기상청 공공데이터포털 서비스와 전국 API는 `DATA_GO_KR_API_KEY`를 사용합니다. 기상청은 53격자 기준 하루 2,968호출(상품·격자당 1페이지, 재시도 제외)을 계획합니다. 서울시 원본은 제공 기관의 HTTP 8088 엔드포인트를 사용합니다.
 - 원본 파일은 gzip JSON이며 최상위 `schema_version`, `run_started_at`, `pages`와 각 페이지의 `collected_at`, `response`를 보존합니다. 원격에 존재하는 단위는 건너뛰고 일부 단위가 실패하면 완성된 파일과 `metadata/failures/` 보고서를 게시한 뒤 워크플로우를 실패로 표시합니다. 수집 지연이나 누락은 Actions 이력과 실제 수신 시각으로 확인합니다.

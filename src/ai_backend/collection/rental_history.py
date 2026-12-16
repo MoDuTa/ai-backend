@@ -1,13 +1,34 @@
 """서울 대여일·시간별 대여이력. 수집 전에 학습과 지연 분석에 필요한 열만 남긴다."""
 
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import partial
 from urllib.parse import quote
 
 from ai_backend.collection.rows import number, text_field
 from ai_backend.collection.sources import KST, SEOUL, SourceError, api_key, fetch
 
 PAGE_SIZE = 1000
+
+
+def rental_tasks(now):
+    """매 회차 세 시간대를 다시 읽고, 04시 이후 전날 보정본은 없는 시간만 채운다."""
+    slot = now.replace(minute=now.minute // 10 * 10, second=0, microsecond=0)
+    root = f"seoul/rental_history/{slot:%Y-%m-%d}"
+    for offset in range(3):
+        hour = slot.replace(minute=0) - timedelta(hours=offset)
+        yield (
+            f"{root}/{slot:%H%M}/{hour:%Y%m%d_%H}.json.gz",
+            partial(rental_pages, hour),
+        )
+    if slot.hour >= 4:
+        yesterday = slot.replace(hour=0, minute=0) - timedelta(days=1)
+        for offset in range(24):
+            hour = yesterday + timedelta(hours=offset)
+            yield (
+                f"{root}/backfill/{hour:%Y%m%d_%H}.json.gz",
+                partial(rental_pages, hour),
+            )
 
 
 def station_no(value):
