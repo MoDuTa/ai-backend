@@ -25,6 +25,7 @@ from .training_requests import TrainingStore
 
 LOG = logging.getLogger("moduta.worker")
 DEFAULT_REQUEST_SYNC_TIMEOUT = 600
+DEFAULT_PUBLISH_TIMEOUT = 1800
 
 
 class SyncWait(Record):
@@ -64,10 +65,14 @@ class Worker:
         models: Path,
         tracking: Path,
         *,
+        publish_timeout: int = DEFAULT_PUBLISH_TIMEOUT,
         request_sync_timeout: int = DEFAULT_REQUEST_SYNC_TIMEOUT,
     ):
         if request_sync_timeout < 1:
             raise ValueError("요청 동기화 제한 시간은 1초 이상이어야 합니다.")
+        if publish_timeout < 1:
+            raise ValueError("게시 확인 제한 시간은 1초 이상이어야 합니다.")
+        self.publish_timeout = publish_timeout
         self.request_sync_timeout = request_sync_timeout
         self.store = store
         self.id = WORKER.validate_python(worker_id)
@@ -185,10 +190,35 @@ class Worker:
         else:
             self._save("publish")
 
-    def _published(self, algorithm, run_id):
+    def _finish_publication(self, algorithm, run_id, message):
         if self.status.progress < 99:
             self._post("running", 99, "Drive 동기화 확인 중")
-        return self.store.published(algorithm, run_id, self.active.checksums)
+        # 99% 기록은 한 번만 작성하므로 재시작해도 같은 시점부터 계산한다.
+        try:
+            confirmed = self.store.published(algorithm, run_id, self.active.checksums)
+        except (DriveError, OSError):
+            if time.time() - self.status.updated_at.timestamp() < self.publish_timeout:
+                raise
+            confirmed = False
+        if confirmed:
+            self._post("succeeded", 100, message)
+        elif time.time() - self.status.updated_at.timestamp() < self.publish_timeout:
+            return "sync"
+        else:
+            # 상태 기록에 실패하면 활성 기록도 남겨 다음 조회에서 다시 대조한다.
+            archive = (
+                self.models
+                / ".publication-timeouts"
+                / f"{self.active.request.job_id}.json"
+            )
+            _write_record(archive, self.active)
+            self._post(
+                "failed",
+                99,
+                f"게시 확인 시간 초과 ({self.publish_timeout}초) · {run_id} · "
+                "계산 결과와 체크섬은 실행 PC에 보존했습니다. Drive 동기화를 확인하세요.",
+            )
+        return self._finish()
 
     def _task(self):
         workflow = self.active.request.operation.action in ("workflow", "resume")
@@ -214,6 +244,8 @@ class Worker:
 
                 result = execute(self, notify)
                 raw = json.dumps(result, ensure_ascii=False, allow_nan=False)
+                if not isinstance(result, dict) or not result:
+                    raise ValueError("작업 결과 본문 누락")
                 if len(raw.encode()) > 256 * 1024:
                     raise ValueError("결과 요약 크기 초과")
                 hashes = None
@@ -252,6 +284,8 @@ class Worker:
             )
         if self.status.state in TERMINAL:
             return self._finish()
+        if self.active.phase == "result" and not self.active.result:
+            self._save("failed", error="저장된 작업 결과 본문이 없습니다.")
         if self.active.phase == "result":
             if workflow:
                 result = self.active.result
@@ -262,8 +296,9 @@ class Worker:
                     )
                     self._post("failed", self.status.progress, self.active.error)
                     return self._finish()
-                if not self._published(result["algorithm"], result["run_id"]):
-                    return "sync"
+                return self._finish_publication(
+                    result["algorithm"], result["run_id"], "작업 완료"
+                )
             self._post("succeeded", 100, "작업 완료")
         else:
             self._post("failed", self.status.progress, self.active.error)
@@ -340,10 +375,9 @@ class Worker:
         if self.active.phase == "failed":
             self._post("failed", self.status.progress, self.active.error)
             return self._finish()
-        if not self._published(req.training.algorithm, self.active.run_id):
-            return "sync"
-        self._post("succeeded", 100, "모델 4개와 검증 결과 게시 확인")
-        return self._finish()
+        return self._finish_publication(
+            req.training.algorithm, self.active.run_id, "모델 4개와 검증 결과 게시 확인"
+        )
 
     def _synced(self, req: Request) -> bool:
         source = self.drive / "jobs" / self.id / req.job_id / "request.json"
@@ -497,6 +531,12 @@ def main():
         help="대기열 첫 요청의 request.json 동기화 제한 시간(초, 기본 %(default)s)",
     )
     parser.add_argument(
+        "--publish-timeout",
+        type=int,
+        default=DEFAULT_PUBLISH_TIMEOUT,
+        help="99%% 도달 후 원격 모델 게시 확인 제한 시간(초, 기본 %(default)s)",
+    )
+    parser.add_argument(
         "--sync-timeout",
         type=int,
         default=180,
@@ -512,6 +552,8 @@ def main():
         parser.error(
             "--worker와 --drive-root 또는 MODUTA_WORKER_ID와 MODUTA_DRIVE_ROOT를 설정하세요."
         )
+    if args.publish_timeout < 1:
+        parser.error("게시 확인 제한 시간은 1초 이상이어야 합니다.")
     if args.request_sync_timeout < 1:
         parser.error("요청 동기화 제한 시간은 1초 이상이어야 합니다.")
     if args.poll_seconds < 1 or args.sync_timeout < 0:
@@ -527,6 +569,7 @@ def main():
                 args.drive_root,
                 args.models_dir,
                 args.tracking_dir,
+                publish_timeout=args.publish_timeout,
                 request_sync_timeout=args.request_sync_timeout,
             )
             LOG.info("학습 Worker · %s", worker.id)

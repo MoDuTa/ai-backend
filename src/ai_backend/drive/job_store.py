@@ -339,6 +339,8 @@ class JobStore(Drive):
         request, current, next_id = self._snapshot(worker, job, folder)
         if result is not None and request.kind != "task":
             raise DriveError("확장 작업만 결과 본문을 저장할 수 있습니다.")
+        if state == "succeeded" and request.kind == "task" and not result:
+            raise DriveError("확장 작업 완료 시 결과 본문이 필요합니다.")
         updated = current.advance(revision, state, progress, message, run_id, result)
         if state == "succeeded" and request.kind == "train" and not run_id:
             raise DriveError("학습 완료 시 결과 모델의 run_id가 필요합니다.")

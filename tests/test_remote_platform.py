@@ -211,6 +211,104 @@ def test_tuning_command(pc):
     assert result["ranking"][0]["trial"] == 0
 
 
+@pytest.mark.parametrize("result", [None, {}])
+def test_task_success_needs_result(pc, result):
+    req = enqueue(pc, Replay(day="2024-05-01"))
+    pc.store.update(pc.id, req.job_id, revision=0, state="running", progress=1)
+    with pytest.raises(DriveError, match="결과 본문"):
+        pc.store.update(
+            pc.id,
+            req.job_id,
+            revision=1,
+            state="succeeded",
+            progress=100,
+            result=result,
+        )
+    assert pc.store.get(pc.id, req.job_id)[1].state == "running"
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize("resume", [True, False])
+def test_publication_deadline_preserves_receipt_and_unblocks_queue(
+    pc, monkeypatch, confirmed, resume
+):
+    from types import SimpleNamespace
+
+    from ai_backend.drive import platform_tasks, worker
+    from ai_backend.training import worker_model
+
+    op = (
+        Resume(job_id="job-0123456789")
+        if resume
+        else Pipeline(
+            training_months=("2024-05",),
+            validation_months=("2024-06",),
+            algorithm="lightgbm",
+            features=(),
+        )
+    )
+    req = enqueue(pc, op)
+    result = {"algorithm": "lightgbm", "run_id": "run-20261216-123456-00000001"}
+    hashes = {"artifacts/metrics.json": "a" * 64}
+    with monkeypatch.context() as patch:
+        patch.setattr(platform_tasks, "execute", lambda *_: result)
+        patch.setattr(worker_model, "publication_checksums", lambda _: hashes)
+        assert pc.poll() == "sync"
+    status = pc.store.get(pc.id, req.job_id)[1]
+    deadline = status.updated_at.timestamp() + pc.publish_timeout
+    monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: deadline - 1))
+    assert restart(pc).poll() == "sync"
+    monkeypatch.setattr(worker, "time", SimpleNamespace(time=lambda: deadline))
+    monkeypatch.setattr(pc.store, "published", lambda *_: confirmed)
+    assert restart(pc).poll() == ("succeeded" if confirmed else "failed")
+    status = pc.store.get(pc.id, req.job_id)[1]
+    assert not pc.receipt.exists()
+    if confirmed:
+        assert status.result == result
+    else:
+        assert status.progress == 99 and status.result is None
+        archive = pc.models / ".publication-timeouts" / f"{req.job_id}.json"
+        saved = worker.Active.read_saved(archive.read_bytes())
+        assert saved.result == result and saved.checksums == hashes
+    (pc.drive / "raw").mkdir(exist_ok=True)
+    (pc.drive / "raw/x.csv").write_text("value\n1\n")
+    execute(pc, Preview(file="raw/x.csv"))
+
+
+def test_progress_read_error_does_not_override_workflow_result(pc, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from ai_backend.drive import remote_workflow as flow
+
+    task = Pipeline(
+        training_months=("2024-05",),
+        validation_months=("2024-06",),
+        algorithm="lightgbm",
+        features=(),
+    )
+    pc.active = SimpleNamespace(request=enqueue(pc, task))
+    job = SimpleNamespace(
+        id="job",
+        model_id="model",
+        read=Mock(
+            side_effect=[
+                OSError("transient"),
+                {"request": {"algorithm": "lightgbm"}, "attempt": 1, "steps": {}},
+            ]
+        ),
+    )
+    monkeypatch.setattr(flow, "create_workflow", lambda *_: job)
+    monkeypatch.setattr(flow, "execute_workflow", lambda _: None)
+    monkeypatch.setattr(
+        flow,
+        "wait",
+        Mock(side_effect=[SimpleNamespace(done=False), SimpleNamespace(done=True)]),
+    )
+    assert flow.run(pc, task, lambda *_: None)["run_id"] == "model"
+    assert job.read.call_count == 2
+
+
 def test_remote_flow_resume(pc):
     write_workflow_inputs(pc.drive)
     task = Pipeline(

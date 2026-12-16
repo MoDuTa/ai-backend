@@ -66,7 +66,11 @@ def run(worker, task, notify):
         future = pool.submit(copy_context().run, execute_workflow, job)
         previous = None
         while not wait([future], timeout=10).done:
-            steps = job.read()["steps"]
+            try:
+                steps = job.read()["steps"]
+            except OSError:
+                # 진행률 표본을 놓쳐도 실행 결과와 최종 기록은 별도로 확인한다.
+                continue
             finished = sum(
                 s["status"] in ("completed", "reused") for s in steps.values()
             )
