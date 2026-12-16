@@ -467,7 +467,23 @@ class Worker:
             raise DriveError("PC 동기화 폴더와 Drive API의 학습 요청이 다릅니다.")
         return True
 
-    def _wait_for_request(self, requests: list[Request]):
+    def _missing_input(self, req: Request) -> str | None:
+        if not self._synced(req):
+            return "request.json"
+        if req.training and (ref := req.training.tuning_reference):
+            from ai_backend.training.study_sharing import read_shared_study
+
+            # 요청과 원본 Study는 별도로 동기화된다. 파일 부재만 대기 대상으로 삼는다.
+            try:
+                read_shared_study(self.drive, ref.study_uuid, ref.share_digest)
+            except FileNotFoundError:
+                return "Optuna Study (study.json / trials.json)"
+            except (ValueError, OSError):
+                # 형식·체크섬 오류 등은 학습 직전의 원본/Trial 검증에서 실패 처리한다.
+                pass
+        return None
+
+    def _wait_for_request(self, requests: list[Request], missing: str):
         req = requests[0]
         now = time.time()
         try:
@@ -476,7 +492,7 @@ class Worker:
             wait = None
         if wait is None or wait.job_id != req.job_id or now < wait.started_at:
             _write_record(self.wait_record, SyncWait(job_id=req.job_id, started_at=now))
-            LOG.info("%s · request.json 동기화 대기 시작", req.job_id)
+            LOG.info("%s · %s 동기화 대기 시작", req.job_id, missing)
             return "waiting"
         if now - wait.started_at < self.request_sync_timeout:
             return "waiting"
@@ -489,10 +505,10 @@ class Worker:
             LOG.warning("%s · Drive 동기화 위치 확인 필요 · 실패 처리 보류", req.job_id)
             return "waiting"
         # 다른 파일 확인 중 도착했으면 다음 조회에서 정상적으로 시작한다.
-        if self._synced(req):
+        if not (missing := self._missing_input(req)):
             return "waiting"
         message = (
-            f"request.json 동기화 시간 초과 ({self.request_sync_timeout}초) · "
+            f"{missing} 동기화 시간 초과 ({self.request_sync_timeout}초) · "
             "실행 PC의 Drive 동기화를 확인하고 새 요청을 등록하세요."
         )
         try:
@@ -529,8 +545,8 @@ class Worker:
                 self._restore(receipt)
             elif requests:
                 req = requests[0]
-                if not self._synced(req):
-                    return self._wait_for_request(requests)
+                if missing := self._missing_input(req):
+                    return self._wait_for_request(requests, missing)
                 self.wait_record.unlink(missing_ok=True)
                 now = datetime.now(timezone(timedelta(hours=9)))
                 self.active = Active(
@@ -599,7 +615,7 @@ def main():
         "--request-sync-timeout",
         type=int,
         default=DEFAULT_REQUEST_SYNC_TIMEOUT,
-        help="대기열 첫 요청의 request.json 동기화 제한 시간(초, 기본 %(default)s)",
+        help="대기열 첫 요청의 request.json 및 원본 Optuna Study 동기화 제한 시간(초, 기본 %(default)s)",
     )
     parser.add_argument(
         "--publish-timeout",

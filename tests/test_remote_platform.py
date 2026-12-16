@@ -201,9 +201,12 @@ def test_features_and_build(pc):
     assert (pc.drive / "training_sets/features-base/2024-06/quality.json").is_file()
 
 
-def test_tuning_command(pc):
+def test_tuning_command(pc, monkeypatch):
+    from types import SimpleNamespace
+
     import pyarrow.parquet as pq
 
+    from ai_backend.drive import worker
     from ai_backend.features.data_versions import checksum
     from ai_backend.training import worker_model
     from ai_backend.training.run_history import read_run_export
@@ -259,11 +262,45 @@ def test_tuning_command(pc):
     # 공유본을 찾을 수 없는 재학습은 일반 학습으로 바꿔서 실행하지 않는다.
     missing = load({**result, "share_digest": "0" * 64})
     failed = enqueue(pc, training=missing)
-    assert pc.poll() == "failed"
-    assert pc.store.get(pc.id, failed.job_id)[1].state == "failed"
+    with monkeypatch.context() as patch:
+        clock = SimpleNamespace(now=1000.0)
+        patch.setattr(worker, "time", SimpleNamespace(time=lambda: clock.now))
+        assert pc.poll() == "waiting"
+        clock.now += pc.request_sync_timeout
+        assert restart(pc).poll() == "failed"
+    status = pc.store.get(pc.id, failed.job_id)[1]
+    assert (status.state, status.progress) == ("failed", 0)
+    assert "Optuna Study" in status.message and not pc.wait_record.exists()
 
+    folder = pc.drive / "tuning_studies" / result["study_uuid"] / result["share_digest"]
+    summary = folder / "study.json"
+    trials = folder / "trials.json"
+    # 손상된 공유본과 잘못 지정한 Trial은 동기화 대기 대상으로 취급하지 않는다.
+    original = trials.read_bytes()
+    trials.write_bytes(original + b" ")
+    damaged = enqueue(pc, training=refit)
+    assert pc.poll() == "failed"
+    assert pc.store.get(pc.id, damaged.job_id)[1].state == "failed"
+    trials.write_bytes(original)
+    wrong = refit.tuning_reference.model_copy(update={"trial_number": 99})
+    enqueue(pc, training=refit.model_copy(update={"tuning_reference": wrong}))
+    assert pc.poll() == "failed" and not pc.wait_record.exists()
+
+    # 다른 PC에 요청 → 요약 → Trial 순으로 도착해도 같은 요청으로 한 번만 실행한다.
     req = enqueue(pc, training=refit)
+    summary.rename(folder / "summary.tmp")
+    trials.rename(folder / "trials.tmp")
+    assert pc.poll() == "waiting"
+    waiting = pc.wait_record.read_bytes()
+    (folder / "summary.tmp").rename(summary)
+    pc = restart(pc)
+    assert pc.poll() == "waiting"
+    assert pc.wait_record.read_bytes() == waiting
+    assert pc.store.get(pc.id, req.job_id)[1].state == "queued"
+    assert pc.pending_receipt() is None
+    (folder / "trials.tmp").rename(trials)
     assert pc.poll() == "sync"
+    assert pc.active.request == req and not pc.wait_record.exists()
     run_id = pc.active.run_id
     pc.store.sync_folder(pc.drive / "models")
     assert restart(pc).poll() == "succeeded"
