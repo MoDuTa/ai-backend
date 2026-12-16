@@ -5,8 +5,36 @@ import pytest
 
 from ai_backend.features.dataset_catalog import list_datasets
 from ai_backend.features.drive_catalog import catalog_path, read_catalog, seed
+from ai_backend.features.sharing_policy import restricted, restricted_file
 
 CONFIG = Path(__file__).parents[1] / "src/ai_backend/config/datasets.toml"
+
+
+@pytest.mark.parametrize(
+    "region,config,source",
+    [
+        ("seoul", CONFIG, "station_srtm"),
+        ("daejeon", CONFIG.with_name("daejeon.toml"), "daejeon_station_srtm"),
+    ],
+)
+def test_regional_srtm_catalog_preserves_private_dem_boundary(
+    tmp_path, region, config, source
+):
+    path = seed(tmp_path, region, config)
+    data = json.loads(path.read_bytes())
+    assert data["groups"]["srtm_elevation"]["columns"] == ["srtm_elevation_m"]
+    assert source in data["groups"]["srtm_elevation"]["sources"]
+    data["groups"]["srtm_elevation"]["label"] = "NASA SRTM 팀 고도"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    catalog = read_catalog(tmp_path, region)
+    assert catalog.labels()["srtm_elevation"] == "NASA SRTM 팀 고도"
+    table = Path(catalog.sources[source].pattern)
+    assert not restricted_file(table)
+    assert restricted_file(table.parent.parent / "2025.parquet")
+    assert not restricted("features-month-srtm_elevation-sd")
+    assert restricted("features-month-srtm_elevation-elevation")
+    assert restricted("elevation_m")
+    assert restricted("other_elevation_m")
 
 
 def test_two_clients_refresh_same_metadata(tmp_path):

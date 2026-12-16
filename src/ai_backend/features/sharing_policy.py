@@ -5,7 +5,7 @@ import re
 from pathlib import Path, PurePath
 
 NOTICE = (
-    "DEM 원본과 고도 파생 자료는 로컬 전용입니다. 이름과 설명만 공유할 수 있습니다."
+    "국내 DEM 원본과 고도 파생 자료는 로컬 전용입니다. 이름과 설명만 공유할 수 있습니다."
 )
 PRIVATE = re.compile(
     r"공개dem|(?:^|[^a-z])(?:dem|elevation|altitude)(?:$|[^a-z])|고도|표고",
@@ -13,11 +13,42 @@ PRIVATE = re.compile(
 )
 
 
+# 공개 NASA 자료에 한해 정제본 경로와 전용 출력 열만 허용한다.
+# 국내 DEM과 NASA 피처가 같은 조합에 있으면 국내 DEM 제한을 유지한다.
+SRTM_TABLES = {
+    "processed/bike/seoul/station_elevation/srtm/station_elevation.parquet",
+    "regions/daejeon/processed/bike/station_elevation/srtm/station_elevation.parquet",
+}
+SRTM_REPORTS = {PurePath(table).with_name("manifest.json").as_posix() for table in SRTM_TABLES}
+
+
+def srtm_local_only(paths: tuple[Path, ...]) -> bool:
+    """공개 제품의 경로 예외보다 입력에 명시된 공유 제한을 우선합니다."""
+    for path in paths:
+        if path.name == "manifest.json":
+            report = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(report, dict) or report.get("local_only"):
+                return True
+        elif path.suffix.lower() == ".parquet":
+            import pyarrow.parquet as pq
+
+            metadata = pq.read_schema(path).metadata or {}
+            if metadata.get(b"local_only", b"").lower() in (b"true", b"1"):
+                return True
+    return False
+
+
 def restricted(value: str) -> bool:
+    if value in ("srtm_elevation", "srtm_elevation_m"):
+        return False
+    if value.startswith("features-"):
+        value = "-".join(key for key in value.split("-") if key != "srtm_elevation")
     return bool(PRIVATE.search(value))
 
 
 def restricted_file(path: PurePath) -> bool:
+    if path.as_posix() in SRTM_TABLES | SRTM_REPORTS:
+        return False
     return restricted(path.as_posix()) or path.suffix.lower() in {
         ".img",
         ".dem",

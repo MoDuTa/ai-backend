@@ -227,7 +227,8 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
             with user:
                 local.set_value(name)
             user.find(marker="open-study").click()
-            await user.should_see("탐색 완료")
+            # 새 클라이언트는 SQLite에서 저장된 Study를 비동기로 다시 읽는다.
+            await user.should_see("탐색 완료", retries=100)
             assert not (drive / "tuning_studies").exists()
             user.find(marker="apply-trial").click()
             await user.should_see("재학습 시 데이터 버전 확인")

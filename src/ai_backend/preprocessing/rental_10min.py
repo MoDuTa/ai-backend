@@ -8,7 +8,6 @@ Drive 동기화 폴더를 출력 경로로 지정하면 완성된 월별 파일�
 
 import argparse
 import csv
-import shutil
 import sys
 from collections import Counter
 from collections.abc import Iterator
@@ -22,7 +21,7 @@ from zipfile import BadZipFile, ZipFile
 import duckdb
 import pandas as pd
 
-from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.preprocessing.publication import publish_group
 from ai_backend.scratch import scratch_root
 
 SOURCE_COLUMNS = {
@@ -322,30 +321,14 @@ def publish(
     lock_name: str = ".rental_10min.lock",
 ) -> None:
     """완성본을 대상 폴더에 복사한 뒤 이름을 바꿔 불완전한 파일 노출을 피합니다."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    lock = output_dir / lock_name
-    with output_lock(lock):
-        if not overwrite:
-            existing = [
-                path.name for path in outputs if (output_dir / path.name).exists()
-            ]
-            if existing:
-                raise FileExistsError(
-                    f"이미 저장된 월: {', '.join(existing)}. 교체하려면 --overwrite"
-                )
-        for output in outputs:
-            destination = output_dir / output.name
-            with report_failure(f"결과 파일 저장 [{destination}]"):
-                with NamedTemporaryFile(
-                    dir=output_dir, suffix=".tmp", delete=False
-                ) as temp:
-                    pending = Path(temp.name)
-                try:
-                    shutil.copyfile(output, pending)
-                    pending.replace(destination)
-                finally:
-                    pending.unlink(missing_ok=True)
-            print(f"저장: {destination}", flush=True)
+    if not outputs:
+        return
+    files = {Path(path.name): path for path in outputs}
+    if len(files) != len(outputs):
+        raise ValueError("같은 이름의 결과 파일이 중복됩니다.")
+    publish_group(files, output_dir, overwrite, lock_name)
+    if len(outputs) == 1:
+        print(f"저장: {output_dir / outputs[0].name}", flush=True)
 
 
 def parse_month(value: str) -> str:

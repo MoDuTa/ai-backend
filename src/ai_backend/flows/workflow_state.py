@@ -55,6 +55,7 @@ class WorkflowRequest:
     selection_metric: str = "mae"
     tuning_trials: int | None = None
     tuning_space: dict | None = None
+    include_estimated_zeros: bool = False
 
     def with_resolved_settings(self) -> "WorkflowRequest":
         """Pin defaults, including machine-dependent thread count, when the job is created."""
@@ -70,7 +71,7 @@ class WorkflowRequest:
 
     @property
     def profile(self) -> str:
-        return feature_profile(self.features)
+        return feature_profile(self.features, include_estimated_zeros=self.include_estimated_zeros)
 
     @property
     def operator(self) -> Operator:
