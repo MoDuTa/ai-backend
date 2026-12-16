@@ -4,8 +4,6 @@ import json
 import re
 from pathlib import Path, PurePath
 
-import pyarrow.parquet as pq
-
 NOTICE = (
     "DEM 원본과 고도 파생 자료는 로컬 전용입니다. 이름과 설명만 공유할 수 있습니다."
 )
@@ -49,6 +47,8 @@ def dataset_local_only(folder: Path, manifest: dict) -> bool:
         )
     ):
         return True
+    import pyarrow.parquet as pq
+
     for name in ("features.parquet", "targets.parquet"):
         schema = pq.read_schema(folder / name)
         metadata = schema.metadata or {}

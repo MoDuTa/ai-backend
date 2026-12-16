@@ -16,6 +16,7 @@ from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
 from ai_backend.ui.platform_tabs import platform_tabs
 from ai_backend.ui.remote_auth import RemoteAuth
+from ai_backend.ui.remote_data import data_panel
 
 KST = timezone(timedelta(hours=9))
 STATES = {
@@ -306,6 +307,8 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             jobs = ui.column().classes("w-full gap-0")
             if not service.workers:
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")
+    with panels["catalog"]:
+        data_panel(authorized_io)
     controls = [worker, title, profile, train, validate, algorithm]
     worker.on_value_change(refresh)
     profile.on_value_change(select_profile)

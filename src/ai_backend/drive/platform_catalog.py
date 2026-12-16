@@ -1,0 +1,122 @@
+"""웹용 메타데이터 조회. 파일 본문은 명시된 설정과 결과 JSON만 읽는다."""
+
+import json
+import re
+from fnmatch import fnmatchcase
+from pathlib import PurePosixPath
+
+from ai_backend.features.drive_catalog import Catalog, safe_pattern
+from ai_backend.features.registry import FEATURE_LABELS, SOURCES
+from ai_backend.features.sharing_policy import restricted, restricted_file
+
+from .auth import DriveError
+from .client import FOLDER
+from .training_requests import open_store
+
+
+def entries(store, parent, pattern=None):
+    found = {}
+    for item in store._children(parent):
+        name = item["name"]
+        if (
+            name.startswith(".")
+            or any(c in name for c in "/\\:")
+            or (pattern and not re.fullmatch(pattern, name))
+        ):
+            continue
+        if name in found:
+            raise DriveError(f"Drive에서 이름이 중복됩니다 · {name}")
+        if item["mimeType"] == FOLDER or not item["mimeType"].startswith(
+            "application/vnd.google-apps."
+        ):
+            found[name] = item
+    return found
+
+
+def lookup(store, parts, *, file=False):
+    parent = store.root
+    for i, name in enumerate(parts):
+        item = entries(store, parent, re.escape(name)).get(name)
+        if not item:
+            return None
+        if (item["mimeType"] == FOLDER) == (file and i == len(parts) - 1):
+            raise DriveError("Drive 폴더와 파일 형식을 확인하세요.")
+        parent = item["id"]
+    return parent
+
+
+def document(store, file_id):
+    if not file_id:
+        raise DriveError("공유 파일이 없습니다. 동기화 상태를 확인하세요.")
+    try:
+        data = json.loads(store._get(file_id, alt="media"))
+    except (ValueError, TypeError) as exc:
+        raise DriveError("공유 JSON 형식을 확인하세요.") from exc
+    if not isinstance(data, dict) or data.get("local_only"):
+        raise DriveError("공유 가능한 결과가 아닙니다.")
+    return data
+
+
+def sources(region):
+    if region not in {"seoul", "daejeon"}:
+        raise DriveError("지원하지 않는 지역입니다.")
+    with open_store() as store:
+        parts = ("regions", region, "config")
+        parent = lookup(store, parts)
+        defaults = dict(SOURCES) if region == "seoul" else {}
+        catalog = Catalog(defaults, {}, {}, None)
+        if parent and "catalog.json" in entries(store, parent):
+            catalog = store.catalog(region)
+        labels = {**FEATURE_LABELS, **catalog.labels()} if region == "seoul" else {}
+        custom = lookup(store, (*parts, "custom_features")) if parent else None
+        if custom:
+            for name, item in entries(
+                store, custom, r"custom_[a-f0-9]{16}\.json"
+            ).items():
+                recipe = document(store, item["id"])
+                if (
+                    recipe.get("region", "seoul") == region
+                    and isinstance(recipe.get("label"), str)
+                    and not restricted(recipe["label"])
+                ):
+                    labels[name[:-5]] = recipe["label"]
+        return catalog.sources, labels
+
+
+def files(region, source):
+    """등록된 표의 경로만 순회한다. 회차별 대량 원본의 탐색량을 제한한다."""
+    result = set()
+    with open_store() as store:
+        cache = {}
+        for raw in (source.pattern, *source.additional_patterns):
+            pattern = (
+                safe_pattern(raw, region).replace("{month}", "*").replace("{year}", "*")
+            )
+            stack = [(store.root, PurePosixPath(), PurePosixPath(pattern).parts)]
+            while stack:
+                parent, base, parts = stack.pop()
+                if parent not in cache:
+                    if len(cache) >= 160:
+                        raise DriveError(
+                            "조회할 하위 폴더가 너무 많습니다. 더 좁은 경로를 선택하세요."
+                        )
+                    cache[parent] = entries(store, parent)
+                part = parts[0]
+                if part == "**" and len(parts) > 1:
+                    stack.append((parent, base, parts[1:]))
+                for name, item in cache[parent].items():
+                    if not fnmatchcase(name, part):
+                        continue
+                    path = base / name
+                    if item["mimeType"] == FOLDER:
+                        if len(parts) > 1 or part == "**":
+                            stack.append(
+                                (item["id"], path, parts if part == "**" else parts[1:])
+                            )
+                    elif len(parts) == 1 and not restricted_file(path):
+                        result.add(path.as_posix())
+                        if len(result) > 5000:
+                            raise DriveError(
+                                "조회 결과가 5,000개를 초과했습니다. 기간별로 분리해 주세요."
+                            )
+    return sorted(result)
