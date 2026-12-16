@@ -213,6 +213,8 @@ def test_remote_recovery_requires_explicit_role():
     calls = []
 
     async def io(function, *args):
+        if function is recovery_client.dispatch:
+            assert args == ("start", "end", admin, ops)
         calls.append(function)
 
     async def scenario():
@@ -220,7 +222,7 @@ def test_remote_recovery_requires_explicit_role():
         for fn in (recovery_client.dispatch, recovery_client.status):
             with pytest.raises(ValueError, match="운영자"):
                 await collection_call(io, member, ops, fn)
-        await collection_call(io, admin, ops, recovery_client.dispatch)
+        await collection_call(io, admin, ops, recovery_client.dispatch, "start", "end")
 
     asyncio.run(scenario())
     assert calls == [read_public_day, recovery_client.dispatch]

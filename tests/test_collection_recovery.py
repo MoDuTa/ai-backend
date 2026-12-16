@@ -252,8 +252,13 @@ def test_dispatch_and_report_are_bound_to_run(monkeypatch):
     assert "headers" not in download.call_args.kwargs
 
 
-def test_recovery_button(monkeypatch):
-    dispatch = Mock(return_value=123)
+@pytest.mark.parametrize("remote", [False, True])
+def test_recovery_button(monkeypatch, remote):
+    from ai_backend.ui.recovery_queue import Ticket
+
+    dispatch = Mock(
+        return_value=Ticket(123, "ops@example.org", NOW, True) if remote else 123
+    )
     monkeypatch.setattr(client, "dispatch", dispatch)
     monkeypatch.setattr(workspace, "POLL_SECONDS", 0.01)
     monkeypatch.setattr(
@@ -287,6 +292,10 @@ def test_recovery_button(monkeypatch):
             [table] = user.find(marker="recovery-summary").elements
             assert table.rows[0]["kind"] == "서울 시간별 재고"
             assert table.rows[0]["verified"] == 1
+            if remote:
+                await user.should_see("같은 기간의 기존 요청 조회")
+                await user.should_see("ops@example.org")
+                await user.should_see("17:02:00 KST")
             dispatch.assert_called_once()
 
     asyncio.run(check())
@@ -403,7 +412,9 @@ def test_lookup_failure_report_and_dashboard(tmp_path, monkeypatch, stage, phase
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     monkeypatch.setenv("DRIVE_FOLDER_ID", "root")
     monkeypatch.setattr(
-        recovery, "plan", lambda *_: {"seoul/station_info/example.json.gz": pages}
+        recovery,
+        "plan",
+        lambda *_, reserve_weather=False: {"seoul/station_info/example.json.gz": pages},
     )
     responses = [subprocess.CalledProcessError(3, "private-command")]
     if stage == "final":
@@ -529,7 +540,9 @@ def test_blocked_response_does_not_hold_up_recovery_report(tmp_path, monkeypatch
     monkeypatch.setenv("DRIVE_FOLDER_ID", "root")
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.setattr(
-        recovery, "plan", lambda *_: {key: lambda: [sources.fetch(url, opener)]}
+        recovery,
+        "plan",
+        lambda *_, reserve_weather=False: {key: lambda: [sources.fetch(url, opener)]},
     )
     monkeypatch.setattr(
         recovery, "recover", partial(recovery.recover, budget_seconds=0.5)

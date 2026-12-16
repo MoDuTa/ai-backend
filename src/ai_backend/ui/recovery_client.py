@@ -10,7 +10,9 @@ import requests
 
 from ai_backend.collection.recovery import LABELS, check_dates
 from ai_backend.collection.sources import KST
+from ai_backend.ui.recovery_queue import RecoveryQueue
 
+REMOTE_QUEUE = RecoveryQueue()
 API = "https://api.github.com/repos/MoDuTa/ai-backend/actions"
 WORKFLOW = "recover-collection.yml"
 TOKEN = "MODUTA_RECOVERY_TOKEN"
@@ -57,8 +59,18 @@ def _request(path, payload=None):
     return response.json()
 
 
-def dispatch(start, end):
+def dispatch(start, end, operator=None, operators=frozenset()):
     check_dates(start, end, datetime.now(KST).date())
+    if operator is not None:
+        return REMOTE_QUEUE.submit(
+            _request,
+            WORKFLOW,
+            os.getenv(TOKEN, "").strip(),
+            start,
+            end,
+            operator,
+            operators,
+        )
     data = _request(
         f"/workflows/{WORKFLOW}/dispatches",
         {"ref": "develop", "inputs": {"start": str(start), "end": str(end)}},

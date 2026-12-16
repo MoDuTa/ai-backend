@@ -180,9 +180,13 @@ def history_rows(records, apply_trial, email, cancel):
 
 async def collection_call(io, email, operators, function, *args):
     from ai_backend.collection.public_status import read_public_day
+    from ai_backend.ui import recovery_client
 
     if function is not read_public_day and email not in operators:
         raise ValueError("수집 복구는 지정된 운영자만 실행할 수 있습니다.")
+    if function is recovery_client.dispatch:
+        start, end = args
+        args = (start, end, email, operators)
     try:
         return await io(function, *args)
     except DriveError as exc:

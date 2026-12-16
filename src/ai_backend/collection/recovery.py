@@ -17,6 +17,7 @@ from ai_backend.collection.time_limit import remaining_seconds, time_limit
 
 GRIDS = Path(__file__).with_name("grids.csv")
 WEATHER_WINDOW = timedelta(hours=24)
+RESERVED_WINDOW = WEATHER_WINDOW + timedelta(minutes=55)
 LABELS = {
     "seoul/inventory": "서울 10분 재고",
     "daejeon/inventory": "대전 10분 재고",
@@ -36,11 +37,13 @@ def check_dates(start, end, today):
         )
 
 
-def _weather_tasks(day, now, grids, *, since=None):
+def _weather_tasks(day, now, grids, *, since=None, before=None):
     """정기 수집과 같은 발표분을 계산하되 업로드에 10분의 여유를 둔다."""
     for hour in range(24):
         base = datetime(day.year, day.month, day.day, hour, tzinfo=KST)
         if since is not None and base < since:
+            continue
+        if before is not None and base >= before:
             continue
         for kind, minute in (("weather", 52), ("forecast", 22)):
             if kind == "forecast" and hour % 3 != 2:
@@ -65,9 +68,11 @@ def recent_weather_plan(now, grids=GRIDS):
     return observations | forecasts
 
 
-def plan(start, end, now, grids=GRIDS):
+def plan(start, end, now, grids=GRIDS, *, reserve_weather=False):
     """값이 None인 원본은 확인만 한다. 과거 재고에 현재 응답을 넣지 않는다."""
     check_dates(start, end, now.date())
+    # 이미 실행 중인 기상 작업은 최대 55분 전에 계획한 시각까지 쓸 수 있다.
+    cutoff = now - RESERVED_WINDOW if reserve_weather else None
     daily = dict(tasks("daily", now, grids))
     expected = {}
     for offset in range((end - start).days + 1):
@@ -84,7 +89,7 @@ def plan(start, end, now, grids=GRIDS):
             if key.startswith(f"seoul/hourly_inventory/{day}/"):
                 expected[key] = read
 
-        expected.update(_weather_tasks(day, now, grids))
+        expected.update(_weather_tasks(day, now, grids, before=cutoff))
     return expected
 
 
@@ -250,12 +255,19 @@ def main():
     parser.add_argument(
         "--weather-only", action="store_true", help="최근 24시간 기상 자료만 복구"
     )
+    parser.add_argument(
+        "--reserve-weather",
+        action="store_true",
+        help="정기 복구가 처리하는 최근 기상 구간 제외",
+    )
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args()
     now = datetime.now(KST)
     if args.weather_only:
-        if args.start or args.end:
-            parser.error("--weather-only와 날짜 범위는 함께 지정할 수 없습니다.")
+        if args.start or args.end or args.reserve_weather:
+            parser.error(
+                "--weather-only와 날짜 범위 또는 --reserve-weather는 함께 지정할 수 없습니다."
+            )
         since = now - WEATHER_WINDOW
         start, end = since.date(), now.date()
         expected = recent_weather_plan(now)
@@ -264,9 +276,12 @@ def main():
         if not args.start or not args.end:
             parser.error("기간 복구에는 --start와 --end가 모두 필요합니다.")
         start, end = args.start, args.end
-        expected = plan(start, end, now)
+        expected = plan(start, end, now, reserve_weather=args.reserve_weather)
         period = f"{start} ~ {end}"
     result = recover(os.environ["DRIVE_FOLDER_ID"], expected, now)
+    if args.reserve_weather:
+        result["weather_reserved_from_kst"] = (now - RESERVED_WINDOW).isoformat()
+        period += " · 최근 24시간 및 실행 중인 정기 기상 복구 구간 제외"
     if args.weather_only:
         result.update(
             window_start_kst=since.isoformat(), window_end_kst=now.isoformat()

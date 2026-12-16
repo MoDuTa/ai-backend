@@ -13,6 +13,7 @@ from ai_backend.collection.recovery import check_dates
 from ai_backend.collection.sources import KST
 from ai_backend.features.regions import REGION_LABELS
 from ai_backend.ui import recovery_client
+from ai_backend.ui.recovery_queue import Ticket
 
 POLL_SECONDS = 10
 KINDS = {
@@ -247,6 +248,11 @@ def _recovery(day, refresh, io):
             "deferred": "미시도",
         }
         with output:
+            if reserved := report.get("weather_reserved_from_kst"):
+                cutoff = datetime.fromisoformat(reserved).astimezone(KST)
+                ui.label(
+                    f"{cutoff:%Y-%m-%d %H:%M} KST 이후 기상 자료는 정기 복구와 겹치지 않도록 제외했습니다."
+                ).classes("cs-note")
             ui.table(
                 columns=[
                     {
@@ -314,9 +320,23 @@ def _recovery(day, refresh, io):
         link.set_visibility(False)
         progress.set_visibility(True)
         interval = f"{start} ~ {end}"
+        details.set_text("")
         note.set_text(f"{interval} · 복구 요청 중")
         try:
-            run_id = await io(recovery_client.dispatch, start, end)
+            submission = await io(recovery_client.dispatch, start, end)
+            if isinstance(submission, Ticket):
+                run_id = submission.run_id
+                action = (
+                    "같은 기간의 기존 요청 조회"
+                    if submission.duplicate
+                    else "신규 접수"
+                )
+                details.set_text(
+                    f"{action} · 요청자 {submission.requester} · 해당 운영자는 처리 완료 및 "
+                    f"{submission.retry_at:%m/%d %H:%M:%S} KST 경과 후 재요청 가능"
+                )
+            else:
+                run_id = submission
             if not run_id:
                 return
             link.set_text(f"실행 #{run_id} ↗")
@@ -371,13 +391,14 @@ def _recovery(day, refresh, io):
         with ui.element("div").classes("cs-tools"):
             note = (
                 ui.label(
-                    "서울 정각 재고와 날씨는 조회 가능한 누락분만 요청합니다. 같은 기간을 다시 검사하면 남은 누락만 재시도합니다."
+                    "최근 24시간 기상은 매시 10분 정기 복구에서 처리합니다. 기간 복구는 정기 작업과 겹칠 수 있는 기상 자료를 제외합니다."
                 )
                 .classes("cs-note")
                 .props("role=status")
             )
             link = ui.link("실행 기록", ACTIONS, new_tab=True).classes("cs-link")
             link.set_visibility(False)
+        details = ui.label().classes("cs-note")
         progress = ui.linear_progress().props("indeterminate")
         progress.set_visibility(False)
         output = ui.column().classes("w-full")

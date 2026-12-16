@@ -1,10 +1,14 @@
 name: 자동 수집 누락 검사 및 복구
-run-name: ${{ (github.event_name == 'schedule' || inputs.weather_only) && '최근 24시간 기상 누락 검사 및 복구' || format('누락 검사 및 복구 {0} ~ {1} (KST)', inputs.start, inputs.end) }}
+run-name: ${{ (github.event_name == 'schedule' || inputs.weather_only) && '최근 24시간 기상 누락 검사 및 복구' || format('누락 검사 및 복구 {0} ~ {1} (KST){2}', inputs.start, inputs.end, inputs.operator_key && format(' · op-{0}', inputs.operator_key) || '') }}
 on:
   schedule:
     - cron: '10 * * * *'
   workflow_dispatch:
     inputs:
+      operator_key:
+        description: 원격 대시보드 운영자 식별 코드 (직접 실행 시 공란)
+        required: false
+        type: string
       weather_only:
         description: 최근 24시간 기상만 복구 (날짜 입력 없이 실행)
         type: boolean
@@ -22,7 +26,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: collection-recovery
+  group: ${{ (github.event_name == 'schedule' || inputs.weather_only) && 'collection-recovery-weather' || 'collection-recovery' }}
   cancel-in-progress: false
   queue: max
 
@@ -67,7 +71,7 @@ jobs:
             fi
             args=(--weather-only)
           else
-            args=(--start "$START_DAY" --end "$END_DAY")
+            args=(--start "$START_DAY" --end "$END_DAY" --reserve-weather)
           fi
           python3 -m ai_backend.collection.recovery "${args[@]}" --report "$RUNNER_TEMP/recovery.json"
       - name: 복구 결과 보관
