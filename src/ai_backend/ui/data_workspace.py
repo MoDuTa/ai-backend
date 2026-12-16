@@ -63,6 +63,7 @@ COLUMN_MEANINGS = {
         for minutes in (10, 30, 60)
     },
     "station_no": "대여소 번호",
+    "model_station_id": "학습용 대여소 ID (전월 기준판)",
     "neighbor_station_no": "이웃 대여소 번호",
     "apply_month": "매핑을 적용하는 월",
     "direction": "이용 구분 (rental 대여, return 반납)",
@@ -564,7 +565,10 @@ def dataset_workspace(
                     else "집계에 기록된 구간만 정답에 사용합니다."
                 )
         target_note.set_text(note)
-        profile = feature_profile(selected_groups(), include_estimated_zeros=estimated.value)
+        profile = feature_profile(
+            selected_groups(), include_estimated_zeros=estimated.value,
+            station_identity=month_inputs is not None and "station_identity" in month_inputs.files,
+        )
         exists = (profile, month_field.value) in completed
         generate.set_enabled(ready and not busy and not exists)
         duplicate_status.set_text(
@@ -643,6 +647,8 @@ def dataset_workspace(
                         )
                     if not paths:
                         ui.label("예측 기준 시각(KST)에서 계산합니다.").classes("subtle")
+                    if key == "stations" and "station_identity" in month_inputs.files:
+                        ui.label("전월 기준판의 model_station_id로 학습하고 원본 번호는 결합 키로 유지합니다.").classes("subtle")
                     if key == "rentals" and selected_region == SEOUL:
                         evidence = month_inputs.files.get("target_evidence", ())
                         ui.label(
@@ -883,7 +889,10 @@ def dataset_workspace(
         include_zeros = estimated.value
         if include_zeros and "rental_status" not in month_inputs.files:
             return
-        profile = feature_profile(selected, include_estimated_zeros=include_zeros)
+        profile = feature_profile(
+            selected, include_estimated_zeros=include_zeros,
+            station_identity="station_identity" in month_inputs.files,
+        )
         if (profile, month) in completed:
             return
         busy = True

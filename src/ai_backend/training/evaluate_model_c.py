@@ -28,6 +28,7 @@ from ai_backend.training.evaluation_context import (
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_data import (
     CATEGORICAL_NUMBERS,
+    TEXT_CATEGORIES,
     encoded_sql,
     feature_columns,
     install_encoding,
@@ -75,7 +76,7 @@ def saved_categories(run: ModelRun) -> tuple[str, ...]:
 
 def _saved_encoding(run: ModelRun) -> dict[str, list[str]]:
     encoding = run.manifest.get("category_values")
-    required = {"station_no", "holiday_name"}.intersection(run.columns)
+    required = set(TEXT_CATEGORIES).intersection(run.columns)
     if (
         not isinstance(encoding, dict)
         or encoding.keys() != required

@@ -418,14 +418,19 @@ def output_months(
 ESTIMATED_SUFFIX = "-estimated_zero_v1"
 
 
-def feature_profile(features: tuple[str, ...], *, include_estimated_zeros: bool = False) -> str:
+def feature_profile(features: tuple[str, ...], *, include_estimated_zeros: bool = False,
+                    station_identity: bool = False) -> str:
     base = [key for key in FEATURE_LABELS if key in features]
     custom = sorted({key for key in features if CUSTOM_KEY.fullmatch(key)})
     profile = "features-" + ("-".join((*base, *custom)) or "base")
+    if station_identity:
+        profile += "-id_v1"
     return profile + ESTIMATED_SUFFIX if include_estimated_zeros else profile
 
 
 def profile_label(profile: str, labels: dict[str, str] | None = None) -> str:
+    if profile.endswith("-id_v1"):
+        return profile_label(profile.removesuffix("-id_v1"), labels) + " · 대전 내부 ID v1"
     if profile == "legacy":
         return "기존 기본 학습셋"
     keys = profile.removesuffix(ESTIMATED_SUFFIX).removeprefix("features-").split("-")

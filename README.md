@@ -197,7 +197,20 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 1. 대전 월별 생성 코드가 있는 버전으로 대시보드를 시작하고 **데이터 목록·생성 → 지역 → 대전 → 생성할 월**을 선택합니다. 전월 타슈 대여소 기준정보와 해당 월의 기록 기반 모델 C 정답이 필요합니다.
 2. **사용 가능 입력**에서 **타슈 NASA SRTM 대여소 고도 (m)**, SD, OD, DC 중 원하는 항목을 각각 체크하고 **월별 데이터셋 생성**을 누릅니다. 기본값은 모두 해제입니다. 고도는 `srtm_elevation_m` 한 열, 이웃은 묶음마다 직전 10·30·60분 대여량과 반납량 합계 6개 열씩 총 19개 열까지 추가됩니다.
-3. **보유 데이터 → 학습**에서 결과와 결측률을 확인합니다. 출력은 로컬 `data/training_sets/regions/daejeon/`에 조합별로 분리합니다. 전체 선택은 `features-srtm_elevation-sd-od-dc/YYYY-MM/`, 기본 입력만 사용하면 `features-base/YYYY-MM/`입니다. 서울용 자동 게시·학습에는 전달하지 않습니다. 팀원도 같은 [월별 처리 코드](src/ai_backend/features/daejeon_monthly.py)와 대전 등록 설정이 필요합니다.
+3. **보유 데이터 → 학습**에서 결과와 결측률을 확인합니다. 출력은 로컬 `data/training_sets/regions/daejeon/`에 조합별로 분리합니다. 내부 ID v1 적용 시 전체 선택은 `features-srtm_elevation-sd-od-dc-id_v1/YYYY-MM/`, 기본 입력은 `features-base-id_v1/YYYY-MM/`입니다. 서울용 자동 게시·학습에는 전달하지 않습니다. 팀원도 같은 [월별 처리 코드](src/ai_backend/features/daejeon_monthly.py)와 대전 등록 설정이 필요합니다.
+
+대전 공유 폴더 `regions/daejeon/processed/bike/` 아래의 `station_identity_v1/` 및 `station_rekey_v1/`을 함께 사용합니다. 전월 기준판의 `model_station_id`를 학습 범주로 넣고 원본 `station_no`는 시각과 함께 정답을 연결할 때 사용합니다. 보정본 manifest에 있는 월·자료는 보정본으로 읽고 그 외에는 기존 자료를 읽습니다. 두 폴더가 모두 없는 이전 환경에서는 원본 번호를 사용합니다. 기존 학습셋은 유지되므로 새 ID를 적용하려면 월별 학습셋을 다시 생성합니다.
+
+[내부 ID 재정제 모듈](src/ai_backend/preprocessing/daejeon_rekey.py)은 2022-08~2026-10 기준판에서 2025년 3~4월의 번호 변경을 처리합니다. 월별 학습셋을 만들 때는 재실행할 필요가 없습니다. 재현하려면 `$hourlyTrain`과 `$hourlyLater`에 DC용 시간 집계 폴더 두 곳을 지정하고 작업·출력에는 새 로컬 경로를 사용합니다.
+
+```powershell
+$bike = Join-Path $drive 'regions/daejeon/processed/bike'
+uv run --locked python -m ai_backend.preprocessing.daejeon_rekey `
+  --identity "$bike/station_identity_v1/station_identity.parquet" `
+  --trips "$bike/rental_10min" --raw "$drive/regions/daejeon/raw/bike/rental_history" `
+  --hourly-roots $hourlyTrain $hourlyLater `
+  --work data/rekey_work --out data/rekey_output/station_rekey_v1
+```
 
 고도만 추가하려면 CLI에서 `--features srtm_elevation`을 지정합니다. 예를 들어 2025년 4월은 3월 대여소 번호·좌표와 일치하고 4월 1일부터 적용되는 정제 고도를 사용합니다. 좌표가 없으면 NULL을 유지합니다. 원본 ZIP, 대여소 기준판, 정제본과 검증 기록이 일치하지 않거나 사용 가능한 고도가 한 건도 없으면 고도 선택을 차단합니다.
 

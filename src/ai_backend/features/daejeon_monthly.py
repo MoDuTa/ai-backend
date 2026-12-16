@@ -44,6 +44,44 @@ def mapping(record, key):
     raise ValueError(f"대전 manifest의 {key} 항목을 확인하세요.")
 
 
+def identity_version(root, month, station_meta, station_info):
+    table = source_path(root, "station_identity", month)
+    receipt = table.with_name("manifest.json")
+    release = table.parent.parent / "station_rekey_v1" / "manifest.json"
+    # 두 폴더가 모두 없는 이전 자료만 종전 방식으로 사용할 수 있다.
+    if not table.parent.exists() and not release.parent.exists():
+        return (), {}
+    info = manifest(receipt)
+    report = manifest(release)
+    digest = checksum(table)
+    if (
+        report.get("version") != "station_rekey_v1"
+        or report.get("identity_sha256") != digest
+        or mapping(mapping(info, "outputs"), table.name).get("sha256") != digest
+        or info.get("source_manifest_sha256") != checksum(station_meta)
+        or info.get("source_sha256")
+        != mapping(mapping(station_info, "outputs"), "monthly/monthly.parquet").get("sha256")
+        or mapping(report, "trip_checksums") != mapping(station_info, "trip_checksums")
+        or month not in report["trip_checksums"]
+    ):
+        raise ValueError("대전 내부 ID·기준판·재정제본 판본이 다릅니다.")
+    return (table, receipt, release), mapping(report, "outputs")
+
+
+def corrected(path, version, outputs):
+    if not version:
+        return path
+    folder = version[-1].parent
+    relative = path.relative_to(folder.parent)
+    if relative.as_posix() not in outputs:
+        return path
+    replacement = folder / relative
+    for item in (replacement, replacement.with_name("manifest.json")):
+        if outputs.get(item.relative_to(folder).as_posix()) != checksum(item):
+            raise ValueError(f"대전 내부 ID 보정본의 체크섬 불일치 · {relative}")
+    return replacement
+
+
 def discover(root, start, requested=None):
     month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
@@ -51,16 +89,25 @@ def discover(root, start, requested=None):
     stations = source_path(root, "monthly_stations", month)
     station_meta = stations.parent.parent / "manifest.json"
     targets = source_path(root, "targets", month)
-    target_meta = targets.with_name("manifest.json")
     try:
         if not stations.is_file() or not station_meta.is_file():
             raise ValueError("타슈 전월 기준판 또는 manifest가 없습니다.")
         station_info = manifest(station_meta)
         if not mapping(station_info, "trip_checksums").get(prior):
             raise ValueError("타슈 전월 기준판의 거래 판본이 없습니다.")
+        version, outputs = identity_version(root, month, station_meta, station_info)
+        if version:
+            files["station_identity"] = version
         files["stations"] = (stations, station_meta)
     except (OSError, ValueError) as exc:
         errors["stations"] = errors["srtm_elevation"] = str(exc)
+        return files, errors
+    try:
+        targets = corrected(targets, version, outputs)
+    except (OSError, ValueError) as exc:
+        errors["rentals"] = str(exc)
+        return files, errors
+    target_meta = targets.with_name("manifest.json")
     if targets.is_file() and target_meta.is_file():
         try:
             if manifest(target_meta).get("gap_policy") != "within_split":
@@ -91,8 +138,9 @@ def discover(root, start, requested=None):
     if not groups:
         return files, errors
     recent = source_path(root, "recent", month)
-    common = (recent, recent.with_name("manifest.json"))
     try:
+        recent = corrected(recent, version, outputs)
+        common = (recent, recent.with_name("manifest.json"))
         if "stations" not in files or "rentals" not in files:
             raise ValueError("최근 이용량의 기준판·정답 판본을 확인할 수 없습니다.")
         target_info = manifest(target_meta)
@@ -111,8 +159,9 @@ def discover(root, start, requested=None):
     for key in groups:
         _, source = DAEJEON_SOURCES[key]
         edges = source_path(root, source, month)
-        paths = (*common, edges, edges.with_name("manifest.json"))
         try:
+            edges = corrected(edges, version, outputs)
+            paths = (*common, edges, edges.with_name("manifest.json"))
             with duckdb.connect() as db:
                 db.execute(
                     """CREATE TEMP TABLE stations AS SELECT station_no FROM read_parquet(?)
@@ -408,7 +457,7 @@ def stage_neighbors(db, inputs, selected, stations, target_info):
         SELECT s.station_no, s.snapshot_month, d::DATE AS day FROM stations s
         CROSS JOIN range(?::DATE,?::DATE,INTERVAL '1 day') AS days(d)""",
         [inputs.start, inputs.end],
-    )
+    ).fetchall()
 
 
 def write_features(db, inputs, selected, path):
@@ -449,6 +498,24 @@ def write_features(db, inputs, selected, path):
     if not n or n != unique:
         raise ValueError("타슈 전월 기준판이 없거나 대여소 키가 중복됩니다.")
     columns, join = height_column, ""
+    if "station_identity" in inputs.files:
+        # 기준판은 월 전체를 집계한 사후 자료다. 당월의 새 번호는 다음 달부터 쓴다.
+        table, _, _ = inputs.files["station_identity"]
+        db.execute(
+            """CREATE TEMP TABLE station_ids AS
+            SELECT station_no, model_station_id FROM read_parquet(?)
+            WHERE snapshot_month=? AND available_from_kst=?::TIMESTAMP""",
+            [str(table), prior, start],
+        )
+        count, matched, distinct = db.execute(
+            """SELECT count(*), count(nullif(trim(model_station_id),'')),
+                      count(DISTINCT model_station_id)
+               FROM stations FULL JOIN station_ids USING(station_no)"""
+        ).fetchall()[0]
+        if (count, matched, distinct) != (n, n, n):
+            raise ValueError("대전 전월 기준판과 학습용 대여소 ID가 일대일로 맞지 않습니다.")
+        columns += ", i.model_station_id"
+        join = " JOIN station_ids i ON i.station_no=s.station_no "
     params = [start, end]
     neighbors = tuple(k for k in selected if k in NEIGHBOR_GROUPS)
     if neighbors:

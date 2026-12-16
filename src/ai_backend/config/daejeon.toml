@@ -142,6 +142,50 @@ keys = ["snapshot_month", "station_no"]
 unit = "기준월 × 대여소 (m)"
 preprocess = "ai_backend.preprocessing.daejeon_srtm"
 
+[sources.station_identity]
+name = "타슈 학습용 대여소 ID"
+kind = "정제"
+pattern = "regions/daejeon/processed/bike/station_identity_v1/station_identity.parquet"
+description = "월별 대여소 번호와 추정한 동일 장소의 내부 ID입니다. 다음 달부터 피처에 적용합니다."
+coverage = "parquet-dates:snapshot_month"
+
+[sources.id_targets]
+name = "타슈 내부 ID 보정 · 기록 기반 정답"
+kind = "정제"
+pattern = "regions/daejeon/processed/bike/station_rekey_v1/targets/model_c_recorded_v1/????-??/targets.parquet"
+description = "대여소 번호 전환 월의 위치 충돌과 월 경계를 검사한 정답입니다."
+coverage = "partition-month"
+preprocess = "ai_backend.preprocessing.daejeon_rekey"
+
+[sources.id_recent]
+name = "타슈 내부 ID 보정 · 최근 이용량"
+kind = "정제"
+pattern = "regions/daejeon/processed/bike/station_rekey_v1/features/recent_usage/????-??.parquet"
+description = "전월 위치와 충돌하는 대여소의 활동을 제외한 최근 실적입니다."
+preprocess = "ai_backend.preprocessing.daejeon_rekey"
+
+[sources.id_profile]
+name = "타슈 내부 ID 보정 · 평소 이용량"
+kind = "정제"
+pattern = "regions/daejeon/processed/bike/station_rekey_v1/features/rental_profile/????-??.parquet"
+description = "전월 기준판의 장소별로 직전 56일을 다시 집계한 평균입니다."
+preprocess = "ai_backend.preprocessing.daejeon_rekey"
+
+[sources.id_od]
+name = "타슈 내부 ID 보정 · OD 이동 이력"
+kind = "정제"
+pattern = "regions/daejeon/processed/bike/station_rekey_v1/mappings/od/{month}.parquet"
+description = "대여와 반납 시점별 내부 ID로 직전 12개월 이동을 다시 집계한 이웃입니다."
+preprocess = "ai_backend.preprocessing.daejeon_rekey"
+
+[sources.id_dc]
+name = "타슈 내부 ID 보정 · DC 수요 상관관계"
+kind = "정제"
+pattern = "regions/daejeon/processed/bike/station_rekey_v1/mappings/dc/{month}/neighbors.parquet"
+description = "활동 판정과 공통 시간을 장소별로 다시 계산한 19번 이웃입니다."
+coverage = "partition-month"
+preprocess = "ai_backend.preprocessing.daejeon_rekey"
+
 [sources.monthly_stations]
 name = "타슈 월별 대여소 기준정보"
 kind = "정제"

@@ -145,7 +145,7 @@ def test_dc_selection_and_region_isolation(drive, tmp_path):
     out = tmp_path / "out"
     entries = list_datasets(drive, out, region="daejeon")
     assert not any(not e.registered for e in entries)
-    [dc] = [e for e in entries if "DC" in e.name]
+    [dc] = [e for e in entries if "DC" in e.name and e.files]
     assert dc.period == "2025-04-01 ~ 2025-04-30"
     assert "dc" not in find_month_inputs(drive, MONTH).files
     assert "dc" in find_month_inputs(drive, MONTH, region="daejeon").files
@@ -468,3 +468,100 @@ def test_daejeon_neighbor_checkboxes(all_maps, heights, tmp_path):
             assert not (all_maps / "training_sets").exists()
 
     asyncio.run(view())
+
+
+def test_identity_rekey_and_encoding(drive, tmp_path):
+    from ai_backend.training.model_c_data import (
+        feature_columns,
+        load_encoding,
+        stage_month,
+    )
+
+    path = source_path(drive, "station_identity", MONTH)
+    path.parent.mkdir()
+    stations = source_path(drive, "monthly_stations", MONTH)
+    report = stations.parent.parent / "manifest.json"
+    station_report = json.loads(report.read_text("utf8"))
+    station_report["trip_checksums"][MONTH] = "current"
+    report.write_text(json.dumps(station_report), encoding="utf8")
+    snapshots = pd.read_parquet(stations)
+    snapshots["model_station_id"] = ["DJ_A", "DJ_B", "DJ_C", "DJ_FUTURE"]
+    snapshots["available_from_kst"] = snapshots.month_end_exclusive_kst
+    version = path.parent.parent / "station_rekey_v1"
+    version.mkdir()
+    target = source_path(drive, "targets", MONTH)
+    replacement = version / target.relative_to(version.parent)
+    replacement.parent.mkdir(parents=True)
+    new = pd.read_parquet(target)
+    new["target_rental_0_30"] = 7
+    new.to_parquet(replacement, index=False)
+    updated = json.loads(target.with_name("manifest.json").read_text("utf8"))
+    updated["sha256"] = checksum(replacement)
+    receipt = replacement.with_name("manifest.json")
+    meta(receipt, **updated)
+
+    def publish():
+        snapshots.to_parquet(path, index=False)
+        meta(
+            path.with_name("manifest.json"),
+            source_manifest_sha256=checksum(report),
+            source_sha256=checksum(stations),
+            outputs={path.name: {"sha256": checksum(path)}},
+        )
+        meta(
+            version / "manifest.json",
+            version=version.name,
+            identity_sha256=checksum(path),
+            trip_checksums=json.loads(report.read_text("utf8"))["trip_checksums"],
+            outputs={
+                p.relative_to(version).as_posix(): checksum(p)
+                for p in (replacement, receipt)
+            },
+        )
+
+    publish()
+    out = tmp_path / "sets"
+    build_monthly_dataset(drive, out, MONTH, ("dc",), region="daejeon")
+    folder = out / "regions/daejeon/features-dc-id_v1" / MONTH
+    features = folder / "features.parquet"
+    assert set(pd.read_parquet(features).model_station_id) == {"DJ_A", "DJ_B", "DJ_C"}
+    assert checksum(folder / "targets.parquet") == checksum(replacement)
+    manifest = json.loads((folder / "manifest.json").read_text("utf8"))
+    assert manifest["station_identity"]["snapshot_month"] == "2025-03"
+    assert any(p.endswith("station_identity.parquet") for p in manifest["source_files"])
+    cols = feature_columns([features])
+    assert "model_station_id" in cols and "station_no" not in cols
+    staged = tmp_path / "sample.parquet"
+    with duckdb.connect() as db:
+        stage_month(
+            db,
+            (features, folder / "targets.parquet"),
+            staged,
+            MONTH,
+            date(2025, 5, 1),
+            cols,
+        )
+        assert load_encoding(db, [str(staged)], cols) == {"model_station_id": ["DJ_A"]}
+    assert pd.read_parquet(staged).station_no.tolist() == ["ST0003"]
+    snapshots.loc[0, "model_station_id"] = "DJ_B"
+    publish()
+    with pytest.raises(ValueError, match="일대일"):
+        build_monthly_dataset(drive, out, MONTH, (), region="daejeon")
+    replacement.unlink()
+    assert (
+        "rentals" in find_month_inputs(drive, MONTH, region="daejeon").missing_required
+    )
+
+
+def test_rekey_never_reuses_a_future_number():
+    from ai_backend.preprocessing.daejeon_rekey import aliases_at
+
+    feb, mar, apr = pd.period_range("2025-02", "2025-04", freq="M")
+    ids = {
+        feb: pd.Series({"ST1": "A", "ST2": "B"}),
+        mar: pd.Series({"ST1": "B"}),
+        apr: pd.Series({"ST3": "A"}),
+    }
+    assert aliases_at(ids, feb) == {"A": "ST1", "B": "ST2"}
+    assert aliases_at(ids, mar) == {"B": "ST1"}
+    assert aliases_at(ids, apr) == {"B": "ST1", "A": "ST3"}

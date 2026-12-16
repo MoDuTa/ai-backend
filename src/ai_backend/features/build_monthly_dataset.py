@@ -361,7 +361,10 @@ def build_monthly_dataset(
     selected = tuple(key for key in labels if key in requested and key in inputs.files)
     parent = regional_output(output_dir, region)
     if not legacy or include_estimated_zeros:
-        parent /= feature_profile(selected, include_estimated_zeros=include_estimated_zeros)
+        parent /= feature_profile(
+            selected, include_estimated_zeros=include_estimated_zeros,
+            station_identity="station_identity" in inputs.files,
+        )
     destination = parent / month
     if destination.exists():
         raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
@@ -535,6 +538,13 @@ def build_monthly_dataset(
         }
         if daejeon:
             metadata["region"] = region
+            if "station_identity" in inputs.files:
+                metadata["station_identity"] = {
+                    "version": "station_rekey_v1",
+                    "category": "model_station_id",
+                    "snapshot_month": (inputs.start - timedelta(days=1)).strftime("%Y-%m"),
+                    "join_key": "station_no",
+                }
             metadata["dc_case"] = daejeon_monthly.CASE if "dc" in selected else None
             metadata["online_availability_verified"] = False
         quality["dataset_id"] = dataset_id

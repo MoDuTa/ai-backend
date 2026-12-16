@@ -20,6 +20,7 @@ from ai_backend.training.build_targets import (
 )
 
 KEYS = ("station_no", "prediction_at_kst")
+TEXT_CATEGORIES = ("station_no", "model_station_id", "holiday_name")
 TARGETS = ("rental_0_30", "return_0_30", "rental_30_60", "return_30_60")
 CATEGORICAL_NUMBERS = ("weekday", "month_of_year", "season", "precipitation_type")
 BATCH_ROWS = 65536
@@ -115,6 +116,9 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
             for name, dtype in fields.items()
             if name not in {"prediction_at_kst", "snapshot_month"}
         }
+        # 대전의 원본 번호는 정답·실측 연결에만 쓰고 장소를 나타내는 범주 하나만 학습한다.
+        if "model_station_id" in features:
+            del features["station_no"]
         if reference is None:
             reference = features
             columns = tuple(features)
@@ -123,7 +127,7 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
                 f"선택한 월의 피처 열이나 자료형이 다릅니다. {path.parent.name}"
             )
         for name, dtype in features.items():
-            if name in {"station_no", "holiday_name"}:
+            if name in TEXT_CATEGORIES:
                 continue
             if not (
                 pa.types.is_integer(dtype)
@@ -174,6 +178,8 @@ def stage_month(
     if not {*KEYS, *target_cols}.issubset(existing):
         raise ValueError(f"모델 C 정답 열을 찾을 수 없습니다. {month}")
     projection = ", ".join(f"f.{identifier(name)}" for name in columns)
+    if "model_station_id" in columns:
+        projection = "f.station_no, " + projection
     observations = ", ".join(f"y.{name}" for name in target_cols)
     has_label = " OR ".join(f"y.{name} IS NOT NULL" for name in target_cols)
     # 검증 시작 또는 종료 경계 이후의 거래가 정답에 들어오지 않도록 60분을 확보합니다.
@@ -213,7 +219,7 @@ def load_encoding(
     columns: tuple[str, ...],
 ) -> dict[str, list[str]]:
     encoding = {}
-    for key in ("station_no", "holiday_name"):
+    for key in TEXT_CATEGORIES:
         if key not in columns:
             continue
         values = db.execute(
@@ -231,7 +237,7 @@ def install_encoding(
 ) -> None:
     """Restore the same category codes used for training."""
     for key, labels in encoding.items():
-        if key not in {"station_no", "holiday_name"}:
+        if key not in TEXT_CATEGORIES:
             raise ValueError(f"지원하지 않는 범주 코드 열입니다. {key}")
         db.execute(f"CREATE TEMP TABLE code_{key}(label VARCHAR, code FLOAT)")
         if labels:
