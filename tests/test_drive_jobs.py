@@ -396,3 +396,78 @@ def test_probe_cli(monkeypatch, memory, capsys):
     monkeypatch.setattr("sys.argv", ["jobs", "list", "--worker", "drive-check"])
     jobs.main()
     assert "probe tester succeeded" in capsys.readouterr().out
+
+
+def test_rollback_only_sees_compatible_jobs(store, request_record, memory):
+    from ai_backend.drive.job_schema import Build
+
+    store.submit(request_record)
+    store.update(
+        "desktop", request_record.job_id, revision=0, state="running", progress=1
+    )
+    probe = request_record.model_copy(
+        update={"job_id": store.reserve(), "kind": "probe", "training": None}
+    )
+    store.submit(probe)
+    for extra in (
+        {"metric": "rmse"},
+        {"settings": {"rounds": 2}},
+        {"description": "설명"},
+        {"tuning_months": ("2024-12",)},
+    ):
+        spec = type(request_record.training)(
+            **(request_record.training.model_dump() | extra)
+        )
+        store.submit(
+            request_record.model_copy(
+                update={"job_id": store.reserve(), "training": spec}
+            )
+        )
+    task = request_record.model_copy(
+        update={
+            "job_id": store.reserve(),
+            "kind": "task",
+            "training": None,
+            "operation": Build(months=("2024-01",), features=()),
+        }
+    )
+    store.submit(task)
+    store.update("desktop", task.job_id, revision=0, state="running", progress=1)
+    store.update(
+        "desktop",
+        task.job_id,
+        revision=1,
+        state="succeeded",
+        progress=100,
+        result={"rows": 4},
+    )
+    assert len(store.list_jobs("desktop")) == 7
+    area = store._worker("desktop")
+    visible = [
+        d for d in store._children(area) if d["appProperties"]["modutaJobs"] == "1"
+    ]
+    assert {d["name"] for d in visible} == {request_record.job_id, probe.job_id}
+    for folder in visible:
+        for item in store._children(folder["id"]):
+            data = json.loads(memory.contents[item["id"]])
+            if item["name"] == "request.json":
+                assert set(data) == {
+                    "version",
+                    "job_id",
+                    "worker_id",
+                    "operator_id",
+                    "created_at",
+                    "kind",
+                    "training",
+                }
+                if data["training"] is not None:
+                    assert set(data["training"]) == {
+                        "region",
+                        "algorithm",
+                        "profile",
+                        "training_months",
+                        "validation_months",
+                        "title",
+                    }
+            else:
+                assert "result" not in data

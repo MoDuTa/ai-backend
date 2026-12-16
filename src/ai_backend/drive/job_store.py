@@ -34,6 +34,38 @@ def valid_id(value):
     return value
 
 
+def folder_version(request: Request) -> str:
+    """구버전은 modutaJobs=1 폴더만 열므로 확장 요청은 폴더 생성부터 구분한다."""
+    spec = request.training
+    if request.operation or (
+        spec
+        and (
+            spec.settings is not None
+            or spec.metric != "mae"
+            or spec.tuning_months
+            or spec.description
+        )
+    ):
+        return "2"
+    return "1"
+
+
+def record_bytes(record: Request | Status) -> bytes:
+    if isinstance(record, Status):
+        return record.model_dump_json(
+            exclude={"result"} if record.result is None else set()
+        ).encode()
+    if folder_version(record) == "1":
+        # probe의 training=null은 기존 파서의 필수 필드이므로 유지한다.
+        return record.model_dump_json(
+            exclude={
+                "operation": True,
+                "training": {"description", "metric", "settings", "tuning_months"},
+            }
+        ).encode()
+    return record.model_dump_json().encode()
+
+
 class JobStore(Drive):
     def _new_id(self):
         result = self._get("generateIds", count=1, space="drive")
@@ -58,7 +90,13 @@ class JobStore(Drive):
             if job and "requestId" in props:
                 if item["name"] != "job-" + item["id"]:
                     raise DriveError("작업 폴더 ID가 요청 ID와 다릅니다.")
-                expected = {**MARKER, "requestId": valid_id(props["requestId"])}
+                version = props.get("modutaJobs")
+                if version not in ("1", "2"):
+                    raise DriveError("지원하지 않는 작업 폴더 형식입니다.")
+                expected = {
+                    "modutaJobs": version,
+                    "requestId": valid_id(props["requestId"]),
+                }
             if item["mimeType"] != FOLDER or props != expected:
                 raise DriveError("앱에서 생성한 작업 폴더가 아닙니다.")
         if len(matches) == 1:
@@ -74,7 +112,7 @@ class JobStore(Drive):
             )
         return used[0] if used else min(matches, key=lambda item: item["id"])
 
-    def _folder(self, parent, name, *, initialize=False, job=False):
+    def _folder(self, parent, name, *, initialize=False, job=False, version="1"):
         def lookup():
             return self._unique(
                 [item for item in self._children(parent) if item["name"] == name],
@@ -96,7 +134,7 @@ class JobStore(Drive):
             # 같은 요청의 모든 재시도는 같은 폴더 ID를 쓴다. 폴더를 먼저 만든
             # 작성자가 고른 request.json ID도 재사용해 게시를 한 번만 허용한다.
             meta["id"] = valid_id(name.removeprefix("job-"))
-            meta["appProperties"] = {**MARKER, "requestId": self._new_id()}
+            meta["appProperties"] = {"modutaJobs": version, "requestId": self._new_id()}
         try:
             result = self._request("POST", FILES, CREATE, json=meta)
         except Conflict:
@@ -125,14 +163,14 @@ class JobStore(Drive):
         self.check_job_access()
         return self._worker(worker, initialize=True)
 
-    def _path(self, worker, job, create=False):
+    def _path(self, worker, job, create=False, *, version="1"):
         JOB_ID.validate_python(job)
         area = self._worker(worker)
         if not area:
             raise DriveError(
                 f"PC 작업 폴더가 없습니다. 먼저 jobs init --worker {worker} 명령을 실행하세요."
             )
-        folder = self._folder(area, job, initialize=create, job=True)
+        folder = self._folder(area, job, initialize=create, job=True, version=version)
         if not folder:
             raise DriveError("지정한 PC에 해당 작업이 없습니다.")
         return folder
@@ -153,7 +191,7 @@ class JobStore(Drive):
             if isinstance(record, Request)
             else f"status-{record.revision:06d}.json"
         )
-        raw = record.model_dump_json().encode()
+        raw = record_bytes(record)
         attrs = {**MARKER, "sha256": digest(folder, name, raw)}
         if isinstance(record, Request) or record.state not in TERMINAL:
             attrs["nextId"] = self._new_id()
@@ -194,7 +232,12 @@ class JobStore(Drive):
     def submit(self, request: Request):
         if request.training:
             request.training.check_submission()
-        folder = self._path(request.worker_id, request.job_id, create=True)
+        version = folder_version(request)
+        folder = self._path(
+            request.worker_id, request.job_id, create=True, version=version
+        )
+        if folder["appProperties"]["modutaJobs"] != version:
+            raise Conflict("같은 ID가 다른 작업 형식으로 예약되었습니다.")
         self._append(folder["id"], self._request_id(folder), request)
 
     def _read(self, folder, file, schema):
@@ -264,7 +307,8 @@ class JobStore(Drive):
         jobs = []
         for name, matches in folders.items():
             if not any(
-                (f.get("appProperties") or {}).get("modutaJobs") == "1" for f in matches
+                (f.get("appProperties") or {}).get("modutaJobs") in ("1", "2")
+                for f in matches
             ):
                 continue
             job = JOB_ID.validate_python(name)
@@ -293,6 +337,8 @@ class JobStore(Drive):
     ):
         folder = self._path(worker, job)
         request, current, next_id = self._snapshot(worker, job, folder)
+        if result is not None and request.kind != "task":
+            raise DriveError("확장 작업만 결과 본문을 저장할 수 있습니다.")
         updated = current.advance(revision, state, progress, message, run_id, result)
         if state == "succeeded" and request.kind == "train" and not run_id:
             raise DriveError("학습 완료 시 결과 모델의 run_id가 필요합니다.")
