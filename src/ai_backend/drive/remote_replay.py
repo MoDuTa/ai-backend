@@ -1,0 +1,41 @@
+"""경량 웹 서버용 읽기. 등록된 작업의 체크섬과 압축 해제 한도를 확인한다."""
+
+import gzip
+import json
+from hashlib import sha256
+from io import BytesIO
+
+from .auth import DriveError
+from .platform_catalog import entries, lookup
+from .training_requests import open_store
+
+
+def read_replay(request, result):
+    hashes = result.get("parts")
+    if (
+        not isinstance(hashes, list)
+        or not 1 <= len(hashes) <= 17
+        or request.operation.action != "replay"
+    ):
+        raise ValueError("재생 파일 목록 오류")
+    with open_store() as store:
+        folder = lookup(store, ("simulation", "replays", request.job_id))
+        if not folder:
+            return None
+        items = entries(store, folder)
+        compressed = BytesIO()
+        for i, digest in enumerate(hashes):
+            item = items.get(f"{i}.gz.part")
+            if not item:
+                return None
+            data = store._get(item["id"], alt="media")
+            if sha256(data).hexdigest() != digest:
+                raise DriveError("재생 파일 무결성 검사 실패")
+            compressed.write(data)
+        compressed.seek(0)
+        limit = 24 * 1024 * 1024
+        with gzip.GzipFile(fileobj=compressed) as stream:
+            raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("하루 재생 용량 제한 초과")
+        return json.loads(raw)

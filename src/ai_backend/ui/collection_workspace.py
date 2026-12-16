@@ -232,7 +232,7 @@ def _history(rows):
         ).classes("cs-note")
 
 
-def _recovery(day, refresh):
+def _recovery(day, refresh, io):
     """선택 날짜를 종료일로 사용하고, 실행 중에는 요청 범위를 고정한다."""
     running = False
 
@@ -316,7 +316,7 @@ def _recovery(day, refresh):
         interval = f"{start} ~ {end}"
         note.set_text(f"{interval} · 복구 요청 중")
         try:
-            run_id = await run.io_bound(recovery_client.dispatch, start, end)
+            run_id = await io(recovery_client.dispatch, start, end)
             if not run_id:
                 return
             link.set_text(f"실행 #{run_id} ↗")
@@ -327,7 +327,7 @@ def _recovery(day, refresh):
                 await asyncio.sleep(POLL_SECONDS)
                 if button.is_deleted:
                     return
-                state, report = await run.io_bound(recovery_client.status, run_id)
+                state, report = await io(recovery_client.status, run_id)
                 note.set_text(f"{interval} · {state}")
                 if report is not None:
                     show_report(report)
@@ -383,7 +383,7 @@ def _recovery(day, refresh):
         output = ui.column().classes("w-full")
 
 
-def collection_workspace():
+def collection_workspace(*, io=run.io_bound):
     ui.add_css(
         Path(__file__).with_name("collection_workspace.css").read_text(encoding="utf-8")
     )
@@ -510,7 +510,7 @@ def collection_workspace():
                 ui.button("새로고침", icon="refresh", on_click=lambda: refresh()).props(
                     "unelevated no-caps"
                 )
-        _recovery(day, lambda: refresh())
+        _recovery(day, lambda: refresh(), io)
         results()
 
     async def refresh():
@@ -526,7 +526,7 @@ def collection_workspace():
             return
         message.set_text("공개된 수집 현황을 읽는 중…")
         try:
-            data = await run.io_bound(read_public_day, selected_date)
+            data = await io(read_public_day, selected_date)
         except (ValueError, OSError) as exc:
             if current == request:
                 message.set_text(str(exc))

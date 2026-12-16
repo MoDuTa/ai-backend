@@ -163,6 +163,10 @@ def execute(worker, notify):
 
     request = worker.active.request
     task = request.operation
+    if task.action in ("replay", "policy"):
+        from .simulation_tasks import simulate
+
+        return simulate(worker, task, notify)
     if task.action in ("workflow", "resume"):
         from .remote_workflow import run
 

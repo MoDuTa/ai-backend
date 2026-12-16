@@ -9,9 +9,6 @@ from zipfile import BadZipFile
 
 from nicegui import run, ui
 
-from ai_backend.simulation.policies import compare
-from ai_backend.simulation.seoul import replay
-
 CACHE = Path("data/simulation_cache")
 MAP_COLORS = {
     "bike": "#1755e0",
@@ -49,11 +46,23 @@ POLICIES = {
 }
 
 
-def simulation_workspace(get_drive):
+def simulation_workspace(get_drive, *, remote=None):
+    async def load_result(operation, *args, **kwargs):
+        if remote is not None:
+            return await getattr(remote, operation)(status, *args, **kwargs)
+        from ai_backend.simulation.policies import compare
+        from ai_backend.simulation.seoul import replay
+
+        return await run.io_bound(
+            compare if operation == "compare" else replay, *args, **kwargs
+        )
+
     map_view = None
     generation = 0
     ready = busy = playing = False
-    rl_factory = os.environ.get("MODUTA_RL_POLICY_FACTORY", "").strip()
+    rl_factory = (
+        "" if remote else os.environ.get("MODUTA_RL_POLICY_FACTORY", "").strip()
+    )
     comparison = None
     loaded_day = None
     updates = SimpleQueue()
@@ -214,7 +223,11 @@ def simulation_workspace(get_drive):
             return
         drive = get_drive()
         if not drive:
-            status.set_text("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
+            status.set_text(
+                "실행 PC를 선택하세요."
+                if remote
+                else "데이터 목록·생성 탭에서 공유 Drive를 연결하세요."
+            )
             return
         pause()
         generation += 1
@@ -231,8 +244,8 @@ def simulation_workspace(get_drive):
                 first = date.fromisoformat(start.value or "")
                 last = date.fromisoformat(end.value or "")
                 status.set_text("실측 재고와 대여 이력을 읽는 중…")
-                result = await run.io_bound(
-                    compare,
+                result = await load_result(
+                    "compare",
                     drive,
                     first,
                     last,
@@ -371,8 +384,8 @@ def simulation_workspace(get_drive):
                 status.set_text(
                     "대여 이력을 읽는 중… 처음 읽는 월은 로컬에 캐시합니다."
                 )
-                result = await run.io_bound(
-                    replay, drive, selected, CACHE, trace, snapshot_day
+                result = await load_result(
+                    "replay", drive, selected, CACHE, trace, snapshot_day
                 )
                 if not current() or result is None:
                     return

@@ -404,9 +404,38 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             if not service.workers:
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")
     actions = Actions(service, authorized_io, worker, email, refresh_jobs)
+    from .collection_workspace import collection_workspace
+    from .remote_simulation import RemoteSimulation
     from .remote_validation import validation_panel
     from .remote_workflow import workflow_panel
+    from .simulation_workspace import simulation_workspace
 
+    async def collection_io(function, *args):
+        try:
+            return await authorized_io(function, *args)
+        except DriveError as exc:
+            raise ValueError(str(exc)) from exc
+
+    with panels["collection"]:
+        refresh_collection = collection_workspace(io=collection_io)
+    with panels["simulation"]:
+        ui.label(
+            "서울 · 정책 비교 최대 31일 · 실행 PC에서 계산 후 재생 자료를 Drive에 공유합니다."
+        ).classes("remote-small")
+        enter, pause, reset = simulation_workspace(
+            lambda: worker.value, remote=RemoteSimulation(actions)
+        )
+
+    async def tab_changed(e):
+        if e.value == "simulation":
+            enter()
+        else:
+            pause()
+        if e.value == "collection":
+            await refresh_collection()
+
+    tabs.on_value_change(tab_changed)
+    worker.on_value_change(reset)
     with panels["workflow"]:
         workflow_panel(actions)
     with panels["validation"]:

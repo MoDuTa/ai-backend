@@ -234,11 +234,55 @@ class Resume(Record):
     job_id: JobId
 
 
+Day = Annotated[str, Field(pattern=r"^20[0-9]{2}-[0-9]{2}-[0-9]{2}$")]
+
+
+class Policy(Record):
+    action: Literal["policy"] = "policy"
+    start: Day
+    end: Day
+    reward: int = Field(gt=0, le=1000000)
+    acceptance: float = Field(ge=0, le=1)
+    radius: int = Field(gt=0, le=10000)
+    limit: int = Field(ge=0, le=1000000)
+    budget: int = Field(ge=0, le=1000000000)
+
+    @model_validator(mode="after")
+    def check_days(self):
+        from datetime import date
+
+        if (
+            not 0
+            <= (date.fromisoformat(self.end) - date.fromisoformat(self.start)).days
+            < 31
+        ):
+            raise ValueError("비교 기간을 1~31일로 선택하세요.")
+        return self
+
+
+class Replay(Record):
+    action: Literal["replay"] = "replay"
+    day: Day
+    policy: Literal["actual", "baseline", "fixed"] = "actual"
+    comparison: JobId | None = None
+
+    @model_validator(mode="after")
+    def validate_policy(self):
+        from datetime import date
+
+        date.fromisoformat(self.day)
+        if (self.policy == "actual") != (self.comparison is None):
+            raise ValueError("정책 재생에는 비교 기록이 필요합니다.")
+        return self
+
+
 Operation = Annotated[
-    Preview | Build | Register | Tune | Evaluate | Pipeline | Resume,
+    Preview | Build | Register | Tune | Evaluate | Pipeline | Resume | Policy | Replay,
     Field(discriminator="action"),
 ]
 TASK_LABELS = {
+    "policy": "마일리지 정책 비교",
+    "replay": "서울 하루 재생",
     "workflow": "통합 워크플로우",
     "resume": "워크플로우 재개",
     "evaluate": "저장 모델 평가",

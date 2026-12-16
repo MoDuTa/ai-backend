@@ -1,0 +1,105 @@
+"""기존 재생 화면이 요청한 결과만 대기한다. 화면을 닫아도 PC의 작업은 유지된다."""
+
+import asyncio
+
+from ai_backend.drive.auth import DriveError
+from ai_backend.drive.job_schema import TERMINAL, Policy, Replay
+from ai_backend.drive.remote_replay import read_replay
+from ai_backend.drive.training_requests import open_store
+
+
+def lookup_job(worker, job):
+    with open_store() as store:
+        return store.get(worker, job)
+
+
+class RemoteSimulation:
+    def __init__(self, actions):
+        self.actions = actions
+        self.pending = None
+
+    async def submit(self, worker, task, status):
+        io = self.actions.io
+        service = self.actions.service
+        try:
+            if self.pending is None or (worker, task) != (
+                self.pending.worker_id,
+                self.pending.operation,
+            ):
+                self.pending = await io(
+                    service.prepare_task, worker, self.actions.email, task
+                )
+            request = self.pending
+            await io(service.publish, request)
+            status.set_text(
+                f"{request.job_id} · PC 대기 중 · 화면을 닫아도 작업은 계속됩니다."
+            )
+            for _ in range(180):
+                if status.is_deleted or worker != self.actions.worker.value:
+                    return None
+                await asyncio.sleep(10)
+                saved, state = await io(lookup_job, worker, request.job_id)
+                if saved != request:
+                    raise ValueError("요청 정보가 변경됐습니다.")
+                status.set_text(
+                    f"{request.job_id} · {state.progress}% · {state.message}"
+                )
+                if state.state not in TERMINAL:
+                    continue
+                if state.state != "succeeded":
+                    self.pending = None
+                    raise ValueError(state.message or "작업 취소")
+                if isinstance(task, Policy):
+                    self.pending = None
+                    return {
+                        **state.result,
+                        "traces": {
+                            k: (k, request.job_id) for k in ("baseline", "fixed")
+                        },
+                    }
+                result = await io(read_replay, request, state.result)
+                if result is not None:
+                    self.pending = None
+                    return result
+                status.set_text("재생 파일 동기화 대기 중…")
+            raise ValueError("같은 조건으로 다시 누르면 기존 요청을 확인합니다.")
+        except DriveError as exc:
+            raise ValueError(str(exc)) from exc
+
+    async def compare(
+        self,
+        status,
+        worker,
+        first,
+        last,
+        cache,
+        reward,
+        acceptance,
+        radius,
+        progress,
+        *,
+        offer_limit,
+        daily_budget,
+        rl_factory,
+    ):
+        return await self.submit(
+            worker,
+            Policy(
+                start=first.isoformat(),
+                end=last.isoformat(),
+                reward=reward,
+                acceptance=acceptance,
+                radius=radius,
+                limit=offer_limit,
+                budget=daily_budget,
+            ),
+            status,
+        )
+
+    async def replay(self, status, worker, day, cache, trace, snapshot_day):
+        policy, comparison = trace or ("actual", None)
+        return await self.submit(
+            worker,
+            Replay(day=day.isoformat(), policy=policy, comparison=comparison),
+            status,
+        )
