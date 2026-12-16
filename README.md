@@ -1186,7 +1186,20 @@ uv run --locked python -m ai_backend.collection.realtime inventory --output data
 uv run --locked python -m ai_backend.preprocessing.realtime_month data/realtime daejeon/inventory 2026-12 --output data/realtime_processed
 ```
 
-재고 Parquet은 대여소·수신 시각별로 원천 ID, 학습용 대여소 번호, 재고 및 좌표를 저장합니다. 원천 관측 시각이 있는 서울 정각 이력에서만 `observed_at`을 채웁니다. 날씨 Parquet은 격자·발표 시각·대상 시각·요소별로 행을 만들고, 강수량 구간 같은 원문 값을 유지합니다. 문화행사·POI와 건별 실시간 대여·반납은 이번 수집 범위에서 제외합니다.
+재고 Parquet은 대여소·수신 시각별로 원천 ID, 학습용 대여소 번호, 재고 및 좌표를 저장합니다. 원천 관측 시각이 있는 서울 정각 이력에서만 `observed_at`을 채웁니다. 날씨 Parquet은 격자·발표 시각·대상 시각·요소별로 행을 만들고, 강수량 구간 같은 원문 값을 유지합니다. 문화행사·POI는 실시간 수집 범위에서 제외합니다.
+
+### 서울 건별 대여이력 중복 제거와 수신 지연 분석
+
+원본 루트에는 `seoul/rental_history`가 있어야 합니다. 대여 월 기준으로 모으므로 월말 대여분은 다음 달 1일 보정 파일까지 동기화한 후 실행합니다. 아래 경로는 원본을 로컬에 복사한 경우의 예시입니다.
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.rental_history_month data/realtime 2026-12 --output data/realtime_processed
+```
+
+- 출력은 `data/realtime_processed/seoul/rental_history/2026-12.parquet`과 `2026-12.delays.json`입니다. 새 스냅샷을 합쳐 다시 만들 때는 전체 원본을 유지하고 `--overwrite`를 붙입니다. 일부 날짜만 있어도 실행되므로 `snapshots`와 `rental_hours`로 입력 범위를 확인합니다.
+- 자전거 ID·대여 시각·대여소 번호가 같은 거래는 한 행으로 합칩니다. 반납 정보가 있으면 우선하며, 같은 거래에 서로 다른 반납 시각·장소가 있으면 중단합니다. `collected_at`은 선택된 행의 페이지 수신 시각입니다. 성별·생년·사용자 구분은 저장하지 않습니다.
+- `rent_first_seen_at`과 `return_first_seen_at`은 해당 정보를 처음 확인한 페이지의 수신 시각(KST)입니다. 예측 시점까지 확인된 이벤트만 각각 사용합니다. 반납 장소·이용 시간·거리는 반납 확인 전에는 사용하지 않습니다. 월초 반납을 집계할 때는 전월 대여분도 읽습니다.
+- 지연은 최초 수신 시각에서 실제 대여 또는 반납 시각을 뺀 초 단위 값입니다. 보고서는 대여와 반납별 표본 수, 중앙값, 95백분위수, 600초 이내 수신 건수·비율을 표시합니다. 반납 미확인 건은 `pending_returns`로 따로 세고 반납 지연 계산에서 제외합니다. 수신 지연에는 수집 주기와 누락 영향도 포함됩니다. 10분 이내 수신율만으로 모든 거래의 확보 여부를 판단할 수 없습니다.
 
 ### 수집 실행 이력과 일일 재고 누락 확인
 

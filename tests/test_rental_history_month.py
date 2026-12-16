@@ -1,0 +1,147 @@
+import gzip
+import json
+from datetime import datetime, timedelta
+
+import pyarrow.parquet as pq
+import pytest
+
+from ai_backend.collection import realtime
+from ai_backend.collection.sources import KST
+from ai_backend.preprocessing.rental_history_month import convert
+
+HOUR = datetime(2026, 12, 31, 23, tzinfo=KST)
+RENT = HOUR + timedelta(minutes=48)
+RETURN = RENT + timedelta(minutes=17)
+
+
+def write(
+    root, slot, received, *, returned=False, bike="one", destination="456", empty=False
+):
+    row = {
+        "bike_id": bike,
+        "rent_station_no": "123",
+        "rent_at": RENT.isoformat(),
+        "return_station_no": destination if returned else None,
+        "return_at": RETURN.isoformat() if returned else None,
+        "use_distance": 300.0 if returned else None,
+        "use_minutes": 17 if returned else None,
+    }
+    rows = [] if empty else [row]
+    page = {
+        "collected_at": received.isoformat(),
+        "response": {"rental_hour": HOUR.isoformat(), "total": len(rows), "rows": rows},
+    }
+    path = root / "seoul/rental_history" / slot / "20261231_23.json.gz"
+    realtime.save_snapshot(path, lambda: [page], received, "seoul/rental_history")
+    return path
+
+
+def test_cross_year_first_seen_and_completed_return(tmp_path):
+    first = RENT + timedelta(minutes=4)
+    second = RETURN + timedelta(minutes=7)
+    write(tmp_path, "2026-12-31/2350", first)
+    write(tmp_path, "2027-01-01/0010", second, returned=True)
+    write(tmp_path, "2027-01-01/0020", second + timedelta(minutes=10), returned=True)
+    write(tmp_path, "2027-01-01/backfill", second + timedelta(hours=5), returned=True)
+    out = tmp_path / "processed"
+    summary = convert(tmp_path, "2026-12", out)
+    folder = out / "seoul/rental_history"
+    assert json.loads((folder / "2026-12.delays.json").read_text()) == summary
+    assert summary["snapshots"] == 4 and summary["rental_hours"] == 1
+    assert summary["rent"]["samples"] == summary["return"]["samples"] == 1
+    assert summary["pending_returns"] == 0
+    assert summary["rent"]["within_10min_pct"] == 100
+    assert summary["return"]["p95_seconds"] == 420
+    (row,) = pq.read_table(folder / "2026-12.parquet").to_pylist()
+    assert row["rent_first_seen_at"] == first and row["return_first_seen_at"] == second
+    assert row["return_at"] == RETURN and row["use_minutes"] == 17
+    assert row["rent_delay_seconds"] == 240
+    with pytest.raises(FileExistsError):
+        convert(tmp_path, "2026-12", out)
+    with pytest.raises(ValueError, match="원본"):
+        convert(tmp_path, "2027-01", out)
+
+
+def test_pending_and_empty_with_no_fabricated_return(tmp_path):
+    out = tmp_path / "processed"
+    write(tmp_path, "2026-12-31/2350", RENT, empty=True)
+    empty = convert(tmp_path, "2026-12", out)
+    assert empty["rent"]["samples"] == 0 and empty["rent"]["p95_seconds"] is None
+    write(tmp_path, "2027-01-01/0000", RENT + timedelta(minutes=14))
+    pending = convert(tmp_path, "2026-12", out, overwrite=True)
+    assert (
+        pending["pending_returns"] == 1
+        and pending["return"]["within_10min_pct"] is None
+    )
+    assert pending["rent"]["within_10min_pct"] == 0
+    (row,) = pq.read_table(out / "seoul/rental_history/2026-12.parquet").to_pylist()
+    assert (
+        row["return_at"]
+        is row["return_first_seen_at"]
+        is row["return_delay_seconds"]
+        is None
+    )
+
+
+def test_inconsistent_or_truncated_snapshot_preserves_result(tmp_path):
+    out = tmp_path / "processed"
+    write(tmp_path, "2027-01-01/0010", RETURN, returned=True)
+    convert(tmp_path, "2026-12", out)
+    file = out / "seoul/rental_history/2026-12.parquet"
+    original = file.read_bytes()
+    bad = write(
+        tmp_path, "2027-01-01/backfill", RETURN, returned=True, destination="789"
+    )
+    with pytest.raises(ValueError, match="반납 정보"):
+        convert(tmp_path, "2026-12", out, overwrite=True)
+    with gzip.open(bad, "rt", encoding="utf8") as f:
+        data = json.load(f)
+    # 반납 충돌은 해소하고 이번에는 누락만 발생시킨다.
+    data["pages"][0]["response"]["rows"][0]["return_station_no"] = "456"
+    data["pages"][0]["response"]["total"] = 3
+    with gzip.open(bad, "wt", encoding="utf8") as f:
+        json.dump(data, f)
+    with pytest.raises(ValueError, match="페이지 누락"):
+        convert(tmp_path, "2026-12", out, overwrite=True)
+    assert file.read_bytes() == original
+
+
+def test_api_snapshots_to_monthly_report(tmp_path, monkeypatch):
+    from ai_backend.collection import rental_history
+
+    monkeypatch.setenv("SEOUL_API_KEY", "test")
+    row = {
+        "BIKE_ID": "one",
+        "RENT_ID": "00123",
+        "RENT_DT": "2026-12-31 23:48:00",
+        "RTN_ID": "",
+        "RTN_DT": "",
+        "SEX_CD": "excluded",
+    }
+
+    def fetch(url):
+        is_target = url.endswith("/2026-12-31/23")
+        body = {"RESULT": {"CODE": "INFO-200"}}
+        if is_target:
+            body = {
+                "rentData": {
+                    "RESULT": {"CODE": "INFO-000"},
+                    "list_total_count": 1,
+                    "row": [row],
+                }
+            }
+        return {"collected_at": received.isoformat(), "response": body}
+
+    monkeypatch.setattr(rental_history, "fetch", fetch)
+    for received in (RENT + timedelta(minutes=4), RETURN + timedelta(minutes=7)):
+        if received >= RETURN:
+            row.update(RTN_ID="00456", RTN_DT="2027-01-01 00:05:00")
+        assert realtime.collect("rental_history", received, tmp_path, set(), None)
+    out = tmp_path / "processed"
+    summary = convert(tmp_path, "2026-12", out)
+    assert summary["rent"]["samples"] == summary["return"]["samples"] == 1
+    assert summary["rent"]["median_seconds"] == 240
+    assert summary["return"]["median_seconds"] == 420
+    (trip,) = pq.read_table(out / "seoul/rental_history/2026-12.parquet").to_pylist()
+    assert trip["rent_station_no"] == "123" and trip["return_station_no"] == "456"
+    assert "SEX_CD" not in trip
