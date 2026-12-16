@@ -1,0 +1,186 @@
+import json
+from datetime import date
+
+import pandas as pd
+import pytest
+from test_daejeon_monthly_dc import MONTH, meta
+from test_daejeon_monthly_dc import drive as drive  # noqa: PLC0414 - pytest fixture
+
+from ai_backend.features.daejeon_context import PROFILE, annual_inputs
+from ai_backend.features.daejeon_monthly import source_path
+from ai_backend.features.data_versions import checksum
+from ai_backend.features.dataset_catalog import (
+    feature_profile,
+    profile_keys,
+    profile_label,
+)
+from ai_backend.features.monthly_inputs import find_month_inputs
+from ai_backend.features.registry import (
+    DAEJEON_LABELS,
+    GROUP_OUTPUT_COLUMNS,
+    HOLIDAY_FILES,
+)
+from ai_backend.flows.monthly_pipeline import MonthlyPipeline
+
+
+def test_full_profile_round_trip():
+    groups = tuple(DAEJEON_LABELS)
+
+    def name(keys):
+        return feature_profile(
+            keys, region="daejeon", station_identity=True, target_policy="C"
+        )
+
+    profile = name(groups)
+    assert len(profile) < 80 and profile == name(groups[::-1])
+    assert set(profile_keys(profile)) == set(groups)
+    label = profile_label(profile, region="daejeon")
+    assert all(value in label for value in DAEJEON_LABELS.values())
+    assert label.endswith("정답 C")
+    assert name(("dc",)) == "features-dc-id_v1-daejeon_c_v1"
+    assert len({name(tuple(k for k in groups if k != omit)) for omit in groups}) == len(
+        groups
+    )
+
+
+def annual(root, key, df, year="2025"):
+    path = source_path(root, key, MONTH).with_name(year + ".parquet")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(path, index=False)
+    meta(
+        path.with_name("manifest.json"),
+        station_id=133,
+        outputs={
+            p.name: {"sha256": checksum(p)} for p in path.parent.glob("*.parquet")
+        },
+    )
+    return path
+
+
+def test_annual_boundary_and_bad_pressure(drive):
+    key = "asos_pressure_hourly"
+    df = pd.DataFrame({"station_id": [133]})
+    prev = annual(drive, key, df, "2024")
+    now = annual(drive, key, df)
+    assert annual_inputs(drive, date(2025, 1, 1), key)[:2] == (prev, now)
+    meta(
+        now.with_name("manifest.json"),
+        station_id=108,
+        outputs={now.name: {"sha256": checksum(now)}},
+    )
+    inputs = find_month_inputs(drive, MONTH, region="daejeon")
+    assert "pressure" not in inputs.files
+    assert "recent_usage" in inputs.files
+
+
+def test_month_context(drive, tmp_path):
+    path = source_path(drive, "profile", MONTH)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    values = {
+        c: i + 1 for key in PROFILE for i, c in enumerate(GROUP_OUTPUT_COLUMNS[key])
+    }
+    pd.DataFrame(
+        [dict(station_no="ST0004", weekday=2, slot_10min=43, **values)]
+    ).to_parquet(path, index=False)
+    info = {
+        "region": "daejeon",
+        "start": "2025-03-01",
+        "end_exclusive": "2025-04-01",
+        "basis": "recorded",
+        "sources": {"2025-03.parquet": "prev"},
+        "sha256": checksum(path),
+    }
+
+    def save():
+        meta(
+            path.with_name("manifest.json"),
+            history_days=56,
+            gap_policy="known_at_month_start",
+            outputs={MONTH: info},
+        )
+
+    save()
+    at = pd.to_datetime(["2025-04-01 06:00", "2025-04-01 07:00", "2025-04-01 08:00"])
+    annual(
+        drive,
+        "weather_filled",
+        pd.DataFrame(
+            {
+                "nx": [66, 66, 67],
+                "ny": 101,
+                "weather_nx": 67,
+                "observed_at_kst": at,
+                "temperature_c": [9, 18, 30],
+                "relative_humidity_pct": 37,
+                "precipitation_type": [2, 0, 0],
+                "precipitation_1h_mm": [1.5, 0, 0],
+                "wind_speed_ms": 2,
+            }
+        ),
+    )
+    annual(
+        drive,
+        "asos_pressure_hourly",
+        pd.DataFrame(
+            {
+                "station_id": [133, 133, 133, 108],
+                "observed_at_kst": [*at, at[0]],
+                "pressure_status": ["normal", "unflagged", "error", "normal"],
+                "sea_level_pressure_hpa": [1001, 1002, 1003, 1009],
+            }
+        ),
+    )
+    holiday = drive / HOLIDAY_FILES.format(year=2025)
+    holiday.parent.mkdir(parents=True, exist_ok=True)
+    item = {"locdate": 20250401, "dateName": "대체공휴일(예시)", "isHoliday": "Y"}
+    holiday.write_text(
+        json.dumps({"response": {"body": {"items": {"item": item}}}}), encoding="utf8"
+    )
+    groups = (
+        "month",
+        "season",
+        "weekend",
+        "holidays",
+        "weather",
+        "precipitation",
+        "pressure",
+        *PROFILE,
+        "recent_usage",
+    )
+    plan = MonthlyPipeline(drive, tmp_path / "out", groups, "daejeon")
+    assert plan.prepare(MONTH) == []
+    plan.generate(MONTH)
+    plan.verify(MONTH)
+    manifest = json.loads((plan.folder(MONTH) / "manifest.json").read_text(encoding="utf8"))
+    assert manifest["pressure_release"]["station_id"] == 133
+    assert manifest["weather_lag_minutes"] == 60
+    with pytest.raises(ValueError, match="공개 시차"):
+        plan.matching_sources(MONTH, {**manifest, "weather_lag_minutes": 0})
+    df = pd.read_parquet(plan.folder(MONTH) / "features.parquet")
+    assert len(df) == 3 * 30 * 144 and "dc_rental_sum_10m" not in df
+    rows = df[df.station_no == "ST0004"].set_index("prediction_at_kst")
+    row = rows.loc["2025-04-01 07:10"]
+    assert (row.month_of_year, row.season, row.is_weekend) == (4, 1, False)
+    assert (
+        row.is_holiday
+        and row.is_substitute_holiday
+        and row.holiday_name == item["dateName"]
+    )
+    assert all(row[k] == v for k, v in values.items())
+    assert row.rental_last_10m == 0 and pd.isna(row.rental_last_60m)
+    assert (
+        row.temperature_c == 9
+        and row.precipitation_type == 2
+        and row.sea_level_pressure_hpa == 1001
+    )
+    assert rows.loc["2025-04-01 07:50"].temperature_c == 9
+    assert rows.loc["2025-04-01 08:00"].temperature_c == 18
+    assert rows.loc["2025-04-01 08:00"].sea_level_pressure_hpa == 1002
+    assert pd.isna(rows.loc["2025-04-01 09:00"].sea_level_pressure_hpa)
+    assert pd.isna(rows.loc["2025-04-01 09:00"].temperature_c)
+    assert pd.isna(rows.loc["2025-04-01 08:00"].avg_rental_10min)
+    info["end_exclusive"] = "2025-04-02"
+    save()
+    assert set(PROFILE).isdisjoint(
+        find_month_inputs(drive, MONTH, region="daejeon").files
+    )

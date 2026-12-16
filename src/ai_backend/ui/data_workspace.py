@@ -112,6 +112,11 @@ COLUMN_MEANINGS = {
     "rack_count": "예측 당시 공개된 기준판의 거치대 수 (대)",
     "avg_rental_10min": "월 시작 전 최대 56일간 같은 요일·10분 구간의 평균 대여 건수",
     "avg_return_10min": "월 시작 전 최대 56일간 같은 요일·10분 구간의 평균 반납 건수",
+    **{
+        f"avg_{kind}_{start}_{start + 30}": f"같은 요일·시각에서 {start}~{start + 30}분 뒤의 과거 평균 {label} (건)"
+        for start in (0, 30, 60)
+        for kind, label in (("rental", "대여"), ("return", "반납"), ("net_inflow", "순유입"))
+    },
     "commute_net_inflow": "같은 요일 출근(07~09시)·퇴근(17~19시) 각각의 10분 평균 반납−대여 (월~금, 그 외 0)",
     "sample_count": "해당 평균 계산에 쓰인 같은 요일·10분 구간의 관측 수",
     "rental_last_10m": "예측 시각 직전 10분간 대여 건수 (1칸 모두 관측 시)",
@@ -576,6 +581,7 @@ def dataset_workspace(
         target_note.set_text(note)
         profile = feature_profile(
             selected_groups(), include_estimated_zeros=estimated.value,
+            region=selected_region,
             station_identity=month_inputs is not None and "station_identity" in month_inputs.files,
             target_policy=policy.value if selected_region == DAEJEON else "A",
         )
@@ -618,7 +624,9 @@ def dataset_workspace(
                             "subtle text-sm break-words"
                         )
                     continue
-                if key == RECENT_GROUPS[0]:
+                if key == "profile_avg" and selected_region == DAEJEON:
+                    ui.label("평소 이용량은 월 시작 전 최대 56일의 기록만 사용해요. 30분 평균은 실적 세 칸이 모두 있는 날만 계산해 표본이 적을 수 있어요.").classes("text-sm subtle")
+                if key == RECENT_GROUPS[0] or key == "recent_usage":
                     ui.label(
                         "직전 이용량은 10분 기록이 한 칸이라도 빠지면 해당 구간 전체가 결측입니다. "
                         "생성 후 품질 검사에서 결측률을 확인하세요. 운영 시 실시간 대여·반납 연동이 필요합니다."
@@ -813,7 +821,8 @@ def dataset_workspace(
         estimated.set_visibility(selected_region == SEOUL)
         policy_box.set_visibility(selected_region == DAEJEON)
         regional_notice.set_text(
-            "대전은 NASA 고도와 SD·OD·DC를 선택해 월별 학습셋을 로컬에 생성합니다. 학습 탭에서 모델을 학습하고 성능 검증 탭에서 평가할 수 있습니다."
+            "대전은 NASA 고도, 달력, 기상, 평소·최근 이용량, SD·OD·DC를 선택해 월별 학습셋을 만듭니다. "
+            "최근 이용량과 이웃 피처는 운영 시 대여·반납 실적을 제때 받아야 합니다."
             if selected_region == DAEJEON else "학습셋 생성·학습·성능 검증은 서울에서 사용할 수 있어요."
         )
         regional_notice.set_visibility(selected_region != SEOUL)

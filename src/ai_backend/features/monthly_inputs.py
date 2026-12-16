@@ -59,16 +59,24 @@ PRESSURE_RELEASE = {
     "policy": "hourly_lag",
     "lag_minutes": WEATHER_LAG_MINUTES,
 }
-PRESSURE_SQL = f"""
+DAEJEON_PRESSURE_RELEASE = {**PRESSURE_RELEASE, "station_id": 133}
+DAEJEON_WEATHER_VERSION = "observation_hourly_filled_v1"
+
+
+def pressure_sql(station_id: int) -> str:
+    return f"""
 SELECT observed_at_kst, sea_level_pressure_hpa
 FROM read_parquet(?)
-WHERE station_id = {PRESSURE_RELEASE["station_id"]}
+WHERE station_id = {station_id}
   AND observed_at_kst >= ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
   AND observed_at_kst < ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
   AND date_trunc('hour', observed_at_kst) = observed_at_kst
   AND pressure_status IN ('normal', 'unflagged')
   AND sea_level_pressure_hpa BETWEEN 900 AND 1100
 """
+
+
+PRESSURE_SQL = pressure_sql(PRESSURE_RELEASE["station_id"])
 
 
 # 교통·행사 매핑과 같이 기준월과 게시 다음 날 중 늦은 날부터 적용합니다.

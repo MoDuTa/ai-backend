@@ -240,6 +240,14 @@ pattern = "regions/daejeon/processed/weather/observation_hourly/20??.parquet"
 description = "대여소 격자별 시간 관측값이며 실제 관측 격자와 대체 여부도 보관합니다."
 coverage = "parquet-dates:observed_at_kst"
 
+[sources.weather_filled]
+name = "대전 격자별 시간 날씨 보완본 v1"
+kind = "정제"
+pattern = "regions/daejeon/processed/weather/observation_hourly_filled_v1/20??.parquet"
+description = "같은 격자·관측원의 직전 2시간 이내 기온·습도만 보완했습니다. 대체 관측 격자도 대여소의 원래 격자에 연결합니다."
+keys = ["nx", "ny", "observed_at_kst"]
+coverage = "parquet-dates:observed_at_kst"
+
 [sources.forecast]
 name = "대전 격자별 단기예보 정제본"
 kind = "정제"
@@ -282,6 +290,65 @@ keys = ["apply_month", "station_no", "direction", "neighbor_station_no"]
 unit = "적용 월 × 대여소 × 방향 × 이웃"
 coverage = "partition-month"
 preprocess = "ai_backend.preprocessing.daejeon_dc_mapping"
+
+[features.month]
+label = "월"
+columns = ["month_of_year"]
+sources = []
+
+[features.season]
+label = "계절"
+columns = ["season"]
+sources = []
+
+[features.weekend]
+label = "주말 여부"
+columns = ["is_weekend"]
+sources = []
+
+[features.holidays]
+label = "공휴일·대체공휴일"
+columns = ["is_holiday", "holiday_name", "is_substitute_holiday"]
+sources = ["holidays"]
+
+[features.weather]
+label = "대전 격자 날씨 실황 (보완본 · 1시간 지연)"
+columns = ["temperature_c", "precipitation_1h_mm", "relative_humidity_pct", "wind_speed_ms"]
+sources = ["weather_filled"]
+
+[features.precipitation]
+label = "대전 강수형태 (1시간 지연)"
+columns = ["precipitation_type"]
+sources = ["weather_filled"]
+
+[features.pressure]
+label = "대전 해면기압 (ASOS 133 · 1시간 지연)"
+columns = ["sea_level_pressure_hpa"]
+sources = ["asos_pressure_hourly"]
+
+[features.profile_avg]
+label = "타슈 평소 10분 대여·반납량"
+columns = ["avg_rental_10min", "avg_return_10min"]
+sources = ["profile"]
+
+[features.commute]
+label = "타슈 출퇴근 순유입량"
+columns = ["commute_net_inflow"]
+sources = ["profile"]
+
+[features.profile_windows]
+label = "타슈 평소 30분 구간별 대여·반납·순유입량 (0~90분)"
+columns = [
+    "avg_rental_0_30", "avg_return_0_30", "avg_net_inflow_0_30",
+    "avg_rental_30_60", "avg_return_30_60", "avg_net_inflow_30_60",
+    "avg_rental_60_90", "avg_return_60_90", "avg_net_inflow_60_90",
+]
+sources = ["profile"]
+
+[features.recent_usage]
+label = "타슈 최근 10·30·60분 대여·반납량"
+columns = ["rental_last_10m", "return_last_10m", "rental_last_30m", "return_last_30m", "rental_last_60m", "return_last_60m"]
+sources = ["recent"]
 
 [features.srtm_elevation]
 label = "타슈 NASA SRTM 대여소 고도 (m)"

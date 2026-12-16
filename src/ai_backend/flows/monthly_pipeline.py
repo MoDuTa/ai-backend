@@ -14,7 +14,10 @@ from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.monthly_inputs import (
+    DAEJEON_PRESSURE_RELEASE,
+    DAEJEON_WEATHER_VERSION,
     PRESSURE_RELEASE,
+    WEATHER_LAG_MINUTES,
     MonthInputs,
     find_month_inputs,
 )
@@ -71,6 +74,7 @@ class MonthlyPipeline:
     def profile(self) -> str:
         return feature_profile(
             self.features,
+            region=self.region,
             include_estimated_zeros=self.include_estimated_zeros,
             station_identity=bool(self.station_identity),
             target_policy=self.target_policy or "A",
@@ -139,10 +143,17 @@ class MonthlyPipeline:
             raise ValueError(
                 f"{month} 기존 학습셋의 추정 0건 포함 여부가 요청과 다릅니다."
             )
+        release = DAEJEON_PRESSURE_RELEASE if self.region == DAEJEON else PRESSURE_RELEASE
         if (
-            "pressure" in self.features
-            and manifest.get("pressure_release") != PRESSURE_RELEASE
+            self.region == DAEJEON
+            and {"weather", "precipitation"}.intersection(self.features)
+            and (
+                manifest.get("weather_version") != DAEJEON_WEATHER_VERSION
+                or manifest.get("weather_lag_minutes") != WEATHER_LAG_MINUTES
+            )
         ):
+            raise ValueError(f"{month} 기존 대전 학습셋의 실황 보완본 또는 공개 시차가 다릅니다.")
+        if "pressure" in self.features and manifest.get("pressure_release") != release:
             raise ValueError(
                 f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요."
             )

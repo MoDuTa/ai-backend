@@ -12,8 +12,8 @@ from nicegui import run, ui
 from ai_backend.features import local_data
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import (
-    ESTIMATED_SUFFIX,
     output_profiles,
+    profile_keys,
     profile_label,
     shared_training_dir,
 )
@@ -469,7 +469,7 @@ def dashboard(
             REGION_LABELS.get(region_field.value, str(region_field.value))
         )
         if selected_profile and selected_profile.startswith("features-"):
-            keys = selected_profile.removesuffix(ESTIMATED_SUFFIX).removeprefix("features-").split("-")
+            keys = profile_keys(selected_profile)
             count = 1 if keys == ["base"] else len(keys) + 1
             groups = display_profile if count == 1 else f"기본 + {display_profile}"
             profile_display.set_text(f"{count}개 · {groups}")

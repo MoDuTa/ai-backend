@@ -79,7 +79,7 @@ def test_daejeon_workflow_resumes_and_publishes(monthly, tmp_path, monkeypatch):
     [
         {"training": ("2025-07",), "start": "2025-08", "end": "2025-08"},
         {"end": "2026-01"},
-        {"features": ("weather",)},
+        {"features": ("bus",)},
         {"prepare_missing": True},
         {"include_estimated_zeros": True},
         {"tuning_trials": 0},

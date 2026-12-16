@@ -229,7 +229,7 @@ def workflow_workspace(
         details = (
             f"{ALGORITHM_LABELS[request.algorithm]} · "
             + (f"정답 정책 {daejeon_policy.TITLES[request.target_policy]} · " if daejeon else "")
-            + f"{profile_label(request.profile, labels)} · 학습 {', '.join(request.training)} · "
+            + f"{profile_label(request.profile, labels, region=request.region)} · 학습 {', '.join(request.training)} · "
             f"검증 {request.start} ~ {request.end}"
         )
         if request.tuning_trials is not None:

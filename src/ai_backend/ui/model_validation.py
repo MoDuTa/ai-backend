@@ -203,7 +203,8 @@ def validation_workspace(
                 ).style("overflow-wrap: anywhere").mark("model-description")
             ui.label(f"실행자 · {item.operator.label}").classes("text-sm break-all")
             ui.label(
-                f"{ALGORITHMS[item.algorithm]} · {item.source} · {profile_label(item.profile, labels)}"
+                f"{ALGORITHMS[item.algorithm]} · {item.source} · "
+                f"{profile_label(item.profile, labels, region=item.region)}"
             )
             if created := item.manifest.get("created_at_kst"):
                 ui.label(f"생성 시각 · {created}").classes("subtle")

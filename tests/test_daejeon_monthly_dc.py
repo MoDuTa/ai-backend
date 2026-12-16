@@ -402,7 +402,9 @@ def test_one_bad_map_does_not_disable_other_groups(all_maps, key):
     path = source_path(all_maps, "station_neighbors_" + key, MONTH)
     path.write_bytes(b"damaged")
     inputs = find_month_inputs(all_maps, MONTH, region="daejeon")
-    assert set(inputs.files) & set(DAEJEON_LABELS) == {"sd", "od", "dc"} - {key}
+    assert set(inputs.files) & set(DAEJEON_LABELS) == {
+        "month", "season", "weekend", "recent_usage", "sd", "od", "dc"
+    } - {key}
     assert key in inputs.custom_errors
 
 
@@ -484,7 +486,9 @@ def test_height_mismatch_keeps_neighbor_options(all_maps, heights, invalid, tmp_
     report.write_text(json.dumps(info), encoding="utf8")
     inputs = find_month_inputs(all_maps, MONTH, region="daejeon")
     assert "srtm_elevation" in inputs.custom_errors
-    assert set(inputs.files) & set(DAEJEON_LABELS) == {"sd", "od", "dc"}
+    assert set(inputs.files) & set(DAEJEON_LABELS) == {
+        "month", "season", "weekend", "recent_usage", "sd", "od", "dc"
+    }
     with pytest.raises(ValueError, match="NASA SRTM"):
         build_monthly_dataset(
             all_maps, tmp_path / "out", MONTH, ("srtm_elevation",), region="daejeon"
@@ -530,6 +534,12 @@ def test_daejeon_neighbor_checkboxes(all_maps, heights, tmp_path):
             with user:
                 policy.set_value("A")
             assert generate.enabled
+            for key in ("recent_usage", "month", "season", "weekend"):
+                [box] = [
+                    item for item in user.find(kind=ui.checkbox).elements
+                    if item.text == DAEJEON_LABELS[key]
+                ]
+                assert box.enabled and not box.value
             for key in ("srtm_elevation", "sd", "od", "dc"):
                 [box] = user.find(
                     kind=ui.checkbox, content=DAEJEON_LABELS[key]

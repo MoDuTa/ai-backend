@@ -424,11 +424,35 @@ def output_months(
 ESTIMATED_SUFFIX = "-estimated_zero_v1"
 
 
+# Windows에서 Drive 경로와 임시 저장 폴더까지 포함할 수 있도록 긴 조합만 축약한다.
+# 저장된 dj1 조합을 다시 읽을 때도 사용하므로 기존 코드의 의미는 유지한다.
+_DJ_CODES = {
+    "month": "mo", "season": "se", "weekend": "we", "srtm_elevation": "el",
+    "commute": "cm", "sd": "sd", "od": "od", "dc": "dc", "holidays": "ho",
+    "weather": "wx", "precipitation": "pt", "pressure": "pr", "profile_avg": "pa",
+    "profile_windows": "pw", "recent_usage": "ru",
+}
+
+
+def profile_keys(profile: str) -> list[str]:
+    for suffix in (ESTIMATED_SUFFIX, "-daejeon_b_v1", "-daejeon_c_v1", "-id_v1"):
+        profile = profile.removesuffix(suffix)
+    keys = profile.removeprefix("features-").split("-")
+    if keys[0] == "dj1":
+        names = {code: key for key, code in _DJ_CODES.items()}
+        return [names.get(key, key) for key in keys[1:]]
+    return keys
+
+
 def feature_profile(features: tuple[str, ...], *, include_estimated_zeros: bool = False,
-                    station_identity: bool = False, target_policy: str = "A") -> str:
-    base = [key for key in FEATURE_LABELS if key in features]
+                    station_identity: bool = False, target_policy: str = "A",
+                    region: str = SEOUL) -> str:
+    base = [key for key in FEATURE_LABELS | DAEJEON_LABELS if key in features]
     custom = sorted({key for key in features if CUSTOM_KEY.fullmatch(key)})
     profile = "features-" + ("-".join((*base, *custom)) or "base")
+    if region == DAEJEON and len(profile) > 75:
+        codes = [_DJ_CODES[key] for key in base]
+        profile = "features-dj1-" + "-".join((*codes, *custom))
     if station_identity:
         profile += "-id_v1"
     if target_policy in ("B", "C"):
@@ -437,6 +461,8 @@ def feature_profile(features: tuple[str, ...], *, include_estimated_zeros: bool 
 
 
 def profile_label(profile: str, labels: dict[str, str] | None = None, *, region: str = SEOUL) -> str:
+    if region == DAEJEON:
+        labels = DAEJEON_LABELS | (labels or {})
     for policy in ("B", "C"):
         suffix = f"-daejeon_{policy.lower()}_v1"
         if profile.endswith(suffix):
@@ -447,9 +473,9 @@ def profile_label(profile: str, labels: dict[str, str] | None = None, *, region:
         return profile_label(profile.removesuffix("-id_v1"), labels) + " · 대전 내부 ID v1"
     if profile == "legacy":
         return "기존 기본 학습셋"
-    keys = profile.removesuffix(ESTIMATED_SUFFIX).removeprefix("features-").split("-")
+    keys = profile_keys(profile)
     # 과거 로컬 고도 학습셋은 기본 피처 조합과 구분해 표시한다.
-    names = FEATURE_LABELS | {"elevation": "대여소 고도 (기존 로컬 전용)"} | (labels or {})
+    names = DAEJEON_LABELS | FEATURE_LABELS | {"elevation": "대여소 고도 (기존 로컬 전용)"} | (labels or {})
     label = (
         " + ".join(
             names.get(key, f"사용자 피처 {key[-8:]}")

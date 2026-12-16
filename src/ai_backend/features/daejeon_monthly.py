@@ -4,8 +4,11 @@ from datetime import timedelta
 
 import duckdb
 
+from ai_backend.features.daejeon_context import discover_context, stage_context
 from ai_backend.features.daejeon_periods import split
 from ai_backend.features.data_versions import checksum
+from ai_backend.features.monthly_context import write_station_batches
+from ai_backend.features.monthly_inputs import WEATHER_LAG_MINUTES
 from ai_backend.features.monthly_quality import check_keys, read_report
 from ai_backend.features.neighbor_usage import neighbor_join
 from ai_backend.features.regions import DAEJEON
@@ -116,6 +119,10 @@ def discover(root, start, requested=None):
             files["rentals"] = (targets, target_meta)
         except (OSError, ValueError) as exc:
             errors["rentals"] = str(exc)
+    discover_context(
+        root, start, requested, files, errors, station_info,
+        lambda: corrected(source_path(root, "profile", month), version, outputs),
+    )
     # 고도는 이웃의 최근 이용량 파일이 없는 월에도 독립적으로 사용할 수 있다.
     if "stations" in files and (requested is None or "srtm_elevation" in requested):
         table, tile = (
@@ -136,7 +143,8 @@ def discover(root, start, requested=None):
             files["srtm_elevation"] = paths
     # 세 방법은 직전 실적을 공유한다. 한 매핑이 빠져도 다른 방법은 선택할 수 있다.
     groups = [k for k in NEIGHBOR_GROUPS if requested is None or k in requested]
-    if not groups:
+    want_recent = requested is None or "recent_usage" in requested
+    if not groups and not want_recent:
         return files, errors
     recent = source_path(root, "recent", month)
     try:
@@ -156,7 +164,11 @@ def discover(root, start, requested=None):
             )
     except (OSError, ValueError, duckdb.Error) as exc:
         errors.update(dict.fromkeys(groups, str(exc)))
+        if want_recent:
+            errors["recent_usage"] = str(exc)
         return files, errors
+    if want_recent:
+        files["recent_usage"] = common
     for key in groups:
         _, source = DAEJEON_SOURCES[key]
         edges = source_path(root, source, month)
@@ -445,12 +457,14 @@ def stage_map(db, paths, key, start, usage, stations):
         stage_sd_od(db, paths[2], start, key, info)
 
 
-def stage_neighbors(db, inputs, selected, stations, target_info):
-    common = inputs.files[selected[0]][:2]
+def stage_recent(db, inputs, selected, stations, target_info):
+    common = inputs.files[selected[0] if selected else "recent_usage"][:2]
     usage = check_usage(db, common, inputs.start, inputs.end, stations, target_info)
     db.execute(
         "CREATE TEMP TABLE recent_counts AS FROM read_parquet(?)", [str(common[0])]
     )
+    if not selected:
+        return usage
     for key in selected:
         stage_map(db, inputs.files[key], key, inputs.start, usage, stations)
     db.execute(
@@ -459,6 +473,7 @@ def stage_neighbors(db, inputs, selected, stations, target_info):
         CROSS JOIN range(?::DATE,?::DATE,INTERVAL '1 day') AS days(d)""",
         [inputs.start, inputs.end],
     ).fetchall()
+    return usage
 
 
 def write_features(db, inputs, selected, path):
@@ -496,7 +511,7 @@ def write_features(db, inputs, selected, path):
           AND NOT excluded_from_trips""",
         [str(station_path), prior, start],
     )
-    lo, hi, n, unique = db.execute("""SELECT min(station_no),max(station_no),count(*),
+    n, unique = db.execute("""SELECT count(*),
         count(DISTINCT station_no) FROM stations""").fetchall()[0]
     if not n or n != unique:
         raise ValueError("타슈 전월 기준판이 없거나 대여소 키가 중복됩니다.")
@@ -519,25 +534,30 @@ def write_features(db, inputs, selected, path):
             raise ValueError("대전 전월 기준판과 학습용 대여소 ID가 일대일로 맞지 않습니다.")
         columns += ", i.model_station_id"
         join = " JOIN station_ids i ON i.station_no=s.station_no "
-    params = [start, end]
     neighbors = tuple(k for k in selected if k in NEIGHBOR_GROUPS)
-    if neighbors:
-        stage_neighbors(db, inputs, neighbors, stations, target_info)
-        for key in neighbors:
-            columns += ", " + ", ".join(
-                f"{key}.{name}" for name in GROUP_OUTPUT_COLUMNS[key]
-            )
-            join += neighbor_join(key)
-            params.extend([lo, hi])
-    db.sql(
-        f"""
+    usage = None
+    if neighbors or "recent_usage" in selected:
+        usage = stage_recent(db, inputs, neighbors, stations, target_info)
+    extra, context, profile = stage_context(db, inputs, selected, stations)
+    columns += extra
+    join += " " + context
+    for key in neighbors:
+        columns += ", " + ", ".join(f"{key}.{name}" for name in GROUP_OUTPUT_COLUMNS[key])
+        join += neighbor_join(key)
+    query = f"""
+        WITH slots AS (
+            SELECT ts AS prediction_at_kst, ts::DATE AS day,
+                   isodow(ts)::UTINYINT AS weekday,
+                   (hour(ts)*6 + minute(ts)//10)::UTINYINT AS slot_10min,
+                   date_trunc('hour', ts) - INTERVAL '{WEATHER_LAG_MINUTES} minutes' AS observation_hour
+            FROM range(?::TIMESTAMP,?::TIMESTAMP,INTERVAL '10 minutes') AS times(ts)
+        )
         SELECT s.station_no,t.prediction_at_kst,s.snapshot_month,s.nx::INTEGER AS nx,
-               s.ny::INTEGER AS ny,isodow(t.prediction_at_kst)::UTINYINT AS weekday,
-               (hour(t.prediction_at_kst)*6+minute(t.prediction_at_kst)//10)::UTINYINT AS slot_10min
+               s.ny::INTEGER AS ny,t.weekday,t.slot_10min
                {columns}
-        FROM stations s CROSS JOIN range(?::TIMESTAMP,?::TIMESTAMP,INTERVAL '10 minutes')
-            AS t(prediction_at_kst) {join}
-        ORDER BY s.station_no,t.prediction_at_kst
-    """,
-        params=params,
-    ).write_parquet(str(path), compression="zstd")
+        FROM stations s CROSS JOIN slots t {join} WHERE true
+    """
+    numbers = db.execute("SELECT station_no FROM stations ORDER BY 1").fetchall()
+    write_station_batches(db, path, numbers, query, [start, end], neighbors,
+                          " ORDER BY s.station_no,t.prediction_at_kst")
+    return profile, usage

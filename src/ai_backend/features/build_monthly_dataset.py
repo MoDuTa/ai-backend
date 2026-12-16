@@ -3,7 +3,6 @@
 import argparse
 import json
 import shutil
-from collections import defaultdict
 from collections.abc import Callable
 from datetime import timedelta
 from enum import IntEnum
@@ -25,12 +24,19 @@ from ai_backend.features.data_versions import (
 )
 from ai_backend.features.dataset_catalog import (
     feature_profile,
-    holiday_items,
 )
 from ai_backend.features.drive_catalog import read_catalog
-from ai_backend.features.monthly_context import load_events, load_transit
+from ai_backend.features.monthly_context import (
+    calendar_columns,
+    load_events,
+    load_holidays,
+    load_transit,
+    write_station_batches,
+)
 from ai_backend.features.monthly_inputs import (
     CAPACITY_JOIN,
+    DAEJEON_PRESSURE_RELEASE,
+    DAEJEON_WEATHER_VERSION,
     PRESSURE_RELEASE,
     PRESSURE_SQL,
     SRTM_JOIN,
@@ -83,26 +89,6 @@ class BuildStage(IntEnum):
     SAVE = 5
 
 
-def load_holidays(db: duckdb.DuckDBPyConnection, path: Path) -> None:
-    holiday_days: dict[int, set[str]] = defaultdict(set)
-    for row in holiday_items(path):
-        if row.get("isHoliday") == "Y":
-            holiday_days[int(row["locdate"])].add(row["dateName"])
-    db.execute("CREATE TEMP TABLE holidays(day DATE, name VARCHAR, substitute BOOLEAN)")
-    if holiday_days:
-        db.executemany(
-            "INSERT INTO holidays VALUES (strptime(?, '%Y%m%d')::DATE, ?, ?)",
-            [
-                (
-                    str(key),
-                    ", ".join(sorted(names)),
-                    any("대체" in name for name in names),
-                )
-                for key, names in holiday_days.items()
-            ],
-        )
-
-
 def write_features(
     db: duckdb.DuckDBPyConnection,
     inputs: MonthInputs,
@@ -124,16 +110,7 @@ def write_features(
     ]
     joins = []
     query_params = [str(files["stations"][0]), start, end]
-    if "month" in selected:
-        columns.append("month(t.day)::UTINYINT AS month_of_year")
-    if "season" in selected:
-        columns.append("""CASE
-            WHEN month(t.day) BETWEEN 3 AND 5 THEN 1
-            WHEN month(t.day) BETWEEN 6 AND 8 THEN 2
-            WHEN month(t.day) BETWEEN 9 AND 11 THEN 3
-            ELSE 4 END::UTINYINT AS season""")
-    if "weekend" in selected:
-        columns.append("isodow(t.day) >= 6 AS is_weekend")
+    columns.extend(calendar_columns(selected))
     if "capacity" in selected:
         joins.append(CAPACITY_JOIN)
         query_params.append(str(files["capacity"][0]))
@@ -289,23 +266,7 @@ def write_features(
         + "SELECT DISTINCT station_no FROM stations WHERE nullif(station_no, '') IS NOT NULL ORDER BY 1",
         [query_params[0]],
     ).fetchall()
-    batch_size = 100 if neighbors else 400
-    writer = None
-    try:
-        for index in range(0, len(numbers), batch_size):
-            group = numbers[index:index + batch_size]
-            bounds = [group[0][0], group[-1][0]]
-            rows = db.sql(
-                query + " AND s.station_no BETWEEN ? AND ?" + order,
-                params=query_params + bounds * (len(neighbors) + 1),
-            ).to_arrow_reader(100_000)
-            if writer is None:
-                writer = pq.ParquetWriter(output, rows.schema, compression="zstd")
-            for batch in rows:
-                writer.write_batch(batch)
-    finally:
-        if writer is not None:
-            writer.close()
+    write_station_batches(db, output, numbers, query, query_params, neighbors, order)
 
 
 @local_job()
@@ -348,6 +309,7 @@ def build_monthly_dataset(
     if not legacy or include_estimated_zeros:
         parent /= feature_profile(
             selected, include_estimated_zeros=include_estimated_zeros,
+            region=region,
             station_identity="station_identity" in inputs.files,
             target_policy=policy,
         )
@@ -404,9 +366,9 @@ def build_monthly_dataset(
         if not recent_info:
             raise ValueError("직전 이용량의 적용 월과 운영·수집 기준을 확인하세요.")
     rental_info = None
-    if profile_key := next(
+    if not daejeon and (profile_key := next(
         (key for key in selected if key in RENTAL_PROFILE_GROUPS), None
-    ):
+    )):
         rental_info = profile_metadata(inputs.files[profile_key][0], inputs.start)
         expected_basis = (
             "confirmed" if "target_evidence" in inputs.files else "recorded"
@@ -435,7 +397,7 @@ def build_monthly_dataset(
             }
         ) as db:
             if daejeon:
-                daejeon_monthly.write_features(db, inputs, selected, feature_path)
+                rental_info, recent_info = daejeon_monthly.write_features(db, inputs, selected, feature_path)
             else:
                 write_features(db, inputs, selected, feature_path, legacy=legacy)
             feature_count = pq.read_metadata(feature_path).num_rows
@@ -473,7 +435,7 @@ def build_monthly_dataset(
                         "대여소·격자 키와 값의 유지 시간을 확인하세요."
                     )
         target_count = pq.read_metadata(targets).num_rows
-        if recent_info:
+        if recent_info and not daejeon:
             # 정답과 직전 이용량의 당월 실적은 같아야 합니다. 새로 추가된 전월도 검사합니다.
             recent_paths = {f"{RENTAL_COUNTS}/{day:%Y-%m}.parquet"
                             for day in (inputs.start, inputs.start - timedelta(days=1))}
@@ -531,6 +493,10 @@ def build_monthly_dataset(
         }
         if daejeon:
             metadata["region"] = region
+            if "pressure" in selected:
+                metadata["pressure_release"] = DAEJEON_PRESSURE_RELEASE
+            if {"weather", "precipitation"}.intersection(selected):
+                metadata["weather_version"] = DAEJEON_WEATHER_VERSION
             metadata.update(daejeon_policy.metadata(basis))
             if policy != "A":
                 metadata["include_estimated_zeros"] = True
