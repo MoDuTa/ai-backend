@@ -55,7 +55,7 @@ def workflow_panel(actions):
             actions.button("워크플로우 실행", make)
             ui.separator()
             ui.label(
-                "본인이 요청한 첫 실행의 작업 ID를 입력하세요. 이전 PC에 저장된 진행 기록을 사용합니다."
+                "본인이 요청한 첫 실행의 작업 ID를 입력하세요. 같은 PC에서 재개합니다. 계산이 끝났다면 게시본을 확인하고 누락 파일만 복구합니다."
             )
             job = ui.input("실패한 원본 작업 ID", placeholder="job-…")
             actions.button(

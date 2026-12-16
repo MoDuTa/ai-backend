@@ -1,9 +1,13 @@
 """원격 요청과 로컬 Prefect 실행 기록 사이의 매핑."""
 
+import os
+import shutil
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
+from ai_backend.features.data_versions import checksum
 from ai_backend.flows.training_pipeline import execute_workflow
 from ai_backend.flows.workflow_state import (
     LABELS,
@@ -11,8 +15,81 @@ from ai_backend.flows.workflow_state import (
     WorkflowRequest,
     create_workflow,
 )
+from ai_backend.training.worker_model import inside, publication_checksums
 
 from .job_schema import Pipeline, Resume
+from .training_requests import PublicationError
+
+
+def _restore_publication(worker, original, job):
+    """완료된 Prefect 실행을 재학습하지 않고 최초 게시 때와 같은 파일만 복구한다."""
+    algorithm = original.operation.algorithm
+    source = inside(worker.models, worker.models / job.model_id)
+    pinned = worker.workflow_checksums(original, job.id, job.model_id)
+    try:
+        expected = publication_checksums(source)
+    except (ValueError, OSError, KeyError, TypeError) as exc:
+        raise PublicationError(
+            "로컬 모델이 누락되었거나 공유할 수 없습니다. 원본을 확인하고 필요하면 재학습하세요."
+        ) from exc
+    if pinned is not None and pinned != expected:
+        raise PublicationError(
+            "로컬 모델이 최초 게시 기록과 다릅니다. 원본 복구 또는 재학습이 필요합니다."
+        )
+    remote = worker.store.publication_files(algorithm, job.model_id, expected)
+    if any(digest != expected[key] for key, digest in remote.items()):
+        raise PublicationError(
+            "Drive 게시본 체크섬 충돌 · 기존 파일을 보존했습니다. 운영자가 게시본을 확인하세요."
+        )
+    if remote == expected:
+        return 0
+    if not pinned:
+        raise PublicationError(
+            "최초 게시 체크섬 기록이 없어 자동 복구할 수 없습니다. 실행 PC의 보관 기록을 확인하세요."
+        )
+    target = inside(worker.drive, worker.drive / "models" / algorithm / job.model_id)
+    artifacts = source / "artifacts" if (source / "artifacts").is_dir() else source
+    missing = []
+    # 일부라도 충돌하면 다른 파일도 쓰지 않는다. 실행 기록은 마지막에 복구한다.
+    for key in sorted(expected):
+        dest = inside(worker.drive, target / key)
+        if dest.exists():
+            if not dest.is_file() or checksum(dest) != expected[key]:
+                raise PublicationError(
+                    "PC 동기화 폴더의 게시본이 다릅니다. 기존 파일을 덮어쓰지 않았습니다."
+                )
+        elif key not in remote:
+            src = source / key if key == "run.json" else artifacts / Path(key).name
+            missing.append((inside(source, src), dest, expected[key]))
+    restored = 0
+    for src, dest, digest in missing:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        inside(worker.drive, dest)
+        # 대용량 복사 중 종료돼도 최종 이름에 불완전한 파일이 남지 않도록 한다.
+        with NamedTemporaryFile(
+            dir=dest.parent, prefix=".restore-", delete_on_close=False
+        ) as tmp:
+            with src.open("rb") as reader:
+                shutil.copyfileobj(reader, tmp)
+            tmp.close()
+            staged = Path(tmp.name)
+            if checksum(staged) != digest:
+                raise PublicationError(
+                    "게시 복구 중 로컬 파일이 변경됐습니다. 모델 원본을 확인하세요."
+                )
+            try:
+                # Windows rename과 POSIX link는 대상이 이미 존재하면 실패한다.
+                if os.name == "nt":
+                    staged.rename(dest)
+                else:
+                    os.link(staged, dest)
+                restored += 1
+            except FileExistsError:
+                if checksum(inside(worker.drive, dest)) != digest:
+                    raise PublicationError(
+                        "게시 복구 중 Drive 파일이 변경됐습니다. 동기화 상태를 확인하세요."
+                    ) from None
+    return restored
 
 
 def run(worker, task, notify):
@@ -29,7 +106,8 @@ def run(worker, task, notify):
         folder = base / task.job_id / "workflows"
         (marker,) = folder.glob("workflow-*/workflow.json")
         job = WorkflowRecord(folder, marker.parent.name)
-        saved = job.read()["request"]
+        snapshot = job.read()
+        saved = snapshot["request"]
         if saved["operator_id"] != request.operator_id or any(
             Path(saved[name]) != value
             for name, value in {
@@ -40,6 +118,10 @@ def run(worker, task, notify):
             }.items()
         ):
             raise ValueError("원래 실행 환경과 다른 PC 설정입니다.")
+        if snapshot["status"] == "completed":
+            notify(95, "완료된 워크플로우 게시본 대조 중")
+            restored = _restore_publication(worker, original, job)
+            return {**_summary(job, snapshot), "restored_files": restored}
     else:
         work = base / request.job_id
         config = WorkflowRequest(
@@ -86,7 +168,10 @@ def run(worker, task, notify):
                 f"{LABELS.get(stage, 'Prefect')} · {finished}/{len(steps)}",
             )
         future.result()
-    result = job.read()
+    return _summary(job, job.read())
+
+
+def _summary(job, result):
     return {
         "workflow_id": job.id,
         "algorithm": result["request"]["algorithm"],

@@ -487,7 +487,11 @@ def test_progress_read_error_does_not_override_workflow_result(pc, monkeypatch):
     assert job.read.call_count == 2
 
 
-def test_remote_flow_resume(pc):
+def test_remote_flow_resume(pc, monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_backend.drive import remote_workflow, worker
+
     write_workflow_inputs(pc.drive)
     task = Pipeline(
         training_months=("2024-05",),
@@ -514,9 +518,57 @@ def test_remote_flow_resume(pc):
         digest = remote["sha256Checksum"]
         remote["sha256Checksum"] = "0" * 64
         assert restart(pc).poll() == "sync"
+        deadline = (
+            pc.store.get(pc.id, req.job_id)[1].updated_at.timestamp()
+            + pc.publish_timeout
+        )
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "time", SimpleNamespace(time=lambda: deadline))
+            assert restart(pc).poll() == "failed"
+
+        monkeypatch.setattr(
+            remote_workflow,
+            "execute_workflow",
+            lambda *_: pytest.fail("완료한 실행을 재학습함"),
+        )
+        op = Resume(job_id=failed.job_id)
+        conflict = enqueue(pc, op)
+        assert pc.poll() == "failed"
+        assert "체크섬 충돌" in pc.store.get(pc.id, conflict.job_id)[1].message
+
+        # API와 동기화 폴더에서 같은 파일이 사라진 상태로 복구한다.
+        run_id = next((pc.drive / "models/lightgbm").glob("run-*")).name
+        model = pc.models / run_id
+        artifacts = pc.drive / "models/lightgbm" / run_id / "artifacts"
+        metrics = artifacts / "metrics.json"
+        before = metrics.read_bytes()
+        metrics.unlink()
+        del pc.store.memory.items[remote["id"]]
+        manifest = artifacts / "manifest.json"
+        manifest_bytes = manifest.read_bytes()
+        manifest.write_bytes(b"conflict")
+        enqueue(pc, op)
+        assert pc.poll() == "failed"
+        assert not metrics.exists() and manifest.read_bytes() == b"conflict"
+        manifest.write_bytes(manifest_bytes)
+
+        local_metrics = model / "metrics.json"
+        local_metrics.write_bytes(before + b" ")
+        damaged = enqueue(pc, op)
+        assert pc.poll() == "failed"
+        assert "로컬 모델" in pc.store.get(pc.id, damaged.job_id)[1].message
+        assert not metrics.exists()
+        local_metrics.write_bytes(before)
+        recovered = enqueue(pc, op)
+        assert restart(pc).poll() == "sync"
+        assert metrics.read_bytes() == before
         remote["sha256Checksum"] = digest
+        pc.store.memory.items[remote["id"]] = remote
         assert restart(pc).poll() == "succeeded"
-        result = pc.store.get(pc.id, req.job_id)[1].result
+        result = pc.store.get(pc.id, recovered.job_id)[1].result
+        assert result["restored_files"] == 1 and result["run_id"] == run_id
+        assert pc.store.get(pc.id, req.job_id)[1].state == "failed"
+        assert execute(pc, op)[1]["restored_files"] == 0
     assert result["attempt"] == 2
     run_id = result["run_id"]
     assert (pc.drive / "models/lightgbm" / run_id / "artifacts/metrics.json").is_file()

@@ -21,7 +21,7 @@ from .auth import Client, DriveError
 from .client import Conflict
 from .job_schema import TERMINAL, JobId, Record, Request, Status
 from .job_store import V1_REQUEST_EXCLUDE, WORKER, folder_version
-from .training_requests import TrainingStore
+from .training_requests import PublicationError, TrainingStore
 
 LOG = logging.getLogger("moduta.worker")
 DEFAULT_REQUEST_SYNC_TIMEOUT = 600
@@ -191,6 +191,41 @@ class Worker:
             else:
                 LOG.warning("%s · 모델 폴더에 게시 만료 기록을 보관했습니다.", job)
 
+    def workflow_checksums(self, original, workflow_id, run_id):
+        """최초 요청 또는 그 재개 요청이 만료될 때 보존한 체크섬만 신뢰한다."""
+        paths = (
+            (self.models / ".publication-timeouts").glob("job-*.json"),
+            self.models.glob(".publication-timeout-job-*.json"),
+            self._deferred.keys(),
+        )
+        for group in paths:
+            for path in group:
+                try:
+                    saved = Active.read_saved(path.read_bytes())
+                except (OSError, ValidationError):
+                    continue
+                req = saved.request
+                result = saved.result or {}
+                if (
+                    saved.phase == "result"
+                    and req.worker_id == self.id
+                    and req.operator_id == original.operator_id
+                    and (
+                        req == original
+                        or (
+                            req.operation
+                            and req.operation.action == "resume"
+                            and req.operation.job_id == original.job_id
+                        )
+                    )
+                    and result.get("workflow_id") == workflow_id
+                    and result.get("run_id") == run_id
+                    and result.get("algorithm") == original.operation.algorithm
+                    and saved.checksums
+                ):
+                    return saved.checksums
+        return None
+
     def _post(self, state, progress, message):
         req = self.active.request
         self.status = self.store.update(
@@ -334,6 +369,8 @@ class Worker:
                     folder = inside(self.models, self.models / result["run_id"])
                     hashes = publication_checksums(folder)
                 self._save("result", result=json.loads(raw), checksums=hashes)
+            except PublicationError as exc:
+                self._save("failed", error=str(exc))
             except Exception as exc:
                 LOG.exception("원격 작업 실패 · %s", self.active.request.job_id)
                 self._save(

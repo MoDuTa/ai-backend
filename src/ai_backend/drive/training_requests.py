@@ -16,6 +16,10 @@ from .job_store import WORKER, JobStore, valid_id
 REQUIRED = ("manifest.json", "features.parquet", "targets.parquet")
 
 
+class PublicationError(ValueError):
+    """경로 등 비공개 정보를 포함하지 않는 게시 복구 안내."""
+
+
 class TrainingStore(JobStore):
     """학습셋 본문을 내려받지 않고 선택 가능한 월과 파일 버전을 확인한다."""
 
@@ -100,16 +104,20 @@ class TrainingStore(JobStore):
 
     def published(self, algorithm, run_id, expected):
         """동기화 폴더에 저장한 실행이 팀 Drive API에서도 동일한지 확인한다."""
+        return self.publication_files(algorithm, run_id, expected) == expected
+
+    def publication_files(self, algorithm, run_id, expected):
+        """파일 부재와 기존 파일의 불일치를 구별한다. 중복 이름은 복구하지 않는다."""
         folder = self.root
         for name in ("models", algorithm, run_id):
             folder = self._folders(folder, re.escape(name)).get(name)
             if not folder:
-                return False
+                return {}
         artifacts = self._folders(folder, "artifacts").get("artifacts")
-        if not artifacts:
-            return False
         found = {}
         for parent, prefix in ((folder, ""), (artifacts, "artifacts/")):
+            if not parent:
+                continue
             for item in self._list_items(
                 f"'{parent}' in parents", "name,sha256Checksum"
             ):
@@ -120,7 +128,7 @@ class TrainingStore(JobStore):
                             "공유 모델 폴더에 같은 이름의 결과가 중복됩니다."
                         )
                     found[key] = item.get("sha256Checksum")
-        return found == expected
+        return found
 
 
 @contextmanager
