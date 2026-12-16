@@ -95,7 +95,7 @@ class Worker:
         self.extended_receipt = self.models / f".worker-v2-{key}.json"
         self.wait_record = self.models / f".request-wait-{key}.json"
         self._pending_prefix = f".worker-{key}-pending-"
-        self._deferred: dict[Path, str] = {}
+        self._deferred: dict[Path, tuple[str, Literal["archive", "delete"]]] = {}
         self._publication_start: tuple[str, float] | None = None
         self.seen = set()
         self.active: Active
@@ -123,10 +123,12 @@ class Worker:
                 continue
             if path in self._deferred:
                 # 다른 프로세스가 경로를 재사용했다면 새 기록을 무시하지 않는다.
-                if (
-                    Active.read_saved(path.read_bytes()).request.job_id
-                    == self._deferred[path]
-                ):
+                try:
+                    saved = Active.read_saved(path.read_bytes())
+                except OSError:
+                    # 정리가 보류된 경로는 접근할 수 있을 때까지 재사용하지 않는다.
+                    continue
+                if saved.request.job_id == self._deferred[path][0]:
                     continue
                 del self._deferred[path]
             return path
@@ -170,7 +172,14 @@ class Worker:
         ):
             self._archive_timeout(path)
         else:
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                if self.status.state not in TERMINAL:
+                    raise
+                job = self.active.request.job_id
+                self._deferred[path] = (job, "delete")
+                LOG.warning("%s · 종료 기록 삭제 보류 · 재시작 시 재시도", job)
         return self.status.state
 
     def _archive_timeout(self, path: Path):
@@ -184,7 +193,7 @@ class Worker:
                 path.replace(self.models / f".publication-timeout-{job}.json")
             except OSError:
                 # 원본을 보존하고 다음 시작 때 보관을 재시도한다. 대기열은 계속 처리한다.
-                self._deferred[path] = job
+                self._deferred[path] = (job, "archive")
                 LOG.warning(
                     "%s · 게시 만료 기록 이동 보류 · Worker 재시작 시 재시도", job
                 )
@@ -196,7 +205,11 @@ class Worker:
         paths = (
             (self.models / ".publication-timeouts").glob("job-*.json"),
             self.models.glob(".publication-timeout-job-*.json"),
-            self._deferred.keys(),
+            (
+                path
+                for path, (_, action) in self._deferred.items()
+                if action == "archive"
+            ),
         )
         for group in paths:
             for path in group:
@@ -308,7 +321,16 @@ class Worker:
             self._post("running", 99, "Drive 동기화 확인 중")
             self._publication_start = (job, self.status.updated_at.timestamp())
         elif self._publication_start is None or self._publication_start[0] != job:
-            first = self.store.first_publication_at(self.status)
+            try:
+                first = self.store.first_publication_at(self.status)
+            except Conflict:
+                raise
+            except (DriveError, OSError):
+                # 과거 본문 손상은 현재 상태와 게시본 검증을 무효화하지 않는다.
+                first = self.status.updated_at
+                LOG.warning(
+                    "%s · 최초 게시 시각 조회 실패 · 확인한 99%% 시각으로 대조", job
+                )
             self._publication_start = (job, first.timestamp())
         deadline = self._publication_start[1] + self.publish_timeout
         try:
@@ -322,6 +344,16 @@ class Worker:
         elif time.time() < deadline:
             return "sync"
         else:
+            # 구버전은 종료 상태의 기본 영수증을 삭제하므로 상태 변경 전에 분리한다.
+            if self._receipt_for(self.active.request) == self.receipt:
+                pending = self.models / f"{self._pending_prefix}{job}.json"
+                try:
+                    self.receipt.rename(pending)
+                except OSError:
+                    # 원본을 잠근 프로세스가 있어도 롤백 시 체크섬 사본은 남긴다.
+                    _write_record(
+                        self.models / f".publication-timeout-{job}.json", self.active
+                    )
             # 상태 기록에 실패하면 활성 기록도 남겨 다음 조회에서 다시 대조한다.
             self._post(
                 "failed",

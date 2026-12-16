@@ -326,6 +326,46 @@ def test_basic_receipt_remains_readable_after_rollback(pc):
         assert worker.Active.read_saved(pc.receipt.read_bytes()) == restored.active
 
 
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_damaged_past_publication_status_and_rollback(
+    pc, monkeypatch, clock, confirmed
+):
+    req = submit(pc)
+    pc.active = worker.Active(request=req, run_id="run-20241212-123456-12345678")
+    hashes = {"run.json": "a" * 64}
+    pc._save("sync", checksums=hashes)
+    for revision in range(2):
+        status = pc.store.update(
+            pc.id, req.job_id, revision=revision, state="running", progress=99
+        )
+    old = next(
+        item
+        for item in pc.store.memory.items.values()
+        if item["name"] == "status-000001.json"
+    )
+    pc.store.memory.contents[old["id"]] = b"damaged"
+    clock.now = status.updated_at.timestamp() + pc.publish_timeout
+    monkeypatch.setattr(pc.store, "published", lambda *args: confirmed)
+    fresh = restart(pc)
+    if confirmed:
+        assert fresh.poll() == "succeeded"
+    else:
+
+        def stop_before_cleanup():
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(fresh, "_finish", stop_before_cleanup)
+        with pytest.raises(KeyboardInterrupt):
+            fresh.poll()
+        assert pc.store.get(pc.id, req.job_id)[1].state == "failed"
+        # 구버전이 처리하는 기본 경로에는 만료 기록이 남지 않는다.
+        assert not pc.receipt.exists()
+        assert restart(pc).poll() == "failed"
+        saved = pc.models / ".publication-timeouts" / f"{req.job_id}.json"
+        assert worker.Active.read_saved(saved.read_bytes()).checksums == hashes
+    assert restart(pc).poll() == "idle"
+
+
 def test_timeout_retries_failed_status_write(pc, clock, monkeypatch):
     req = submit(pc, sync=False)
     (pc.drive / "jobs" / pc.id / req.job_id).mkdir(parents=True)

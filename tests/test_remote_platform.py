@@ -453,6 +453,32 @@ def test_timeout_archive_error_preserves_result_and_allows_next_task(
         assert restored.poll() == "idle"
 
 
+def test_finished_receipt_delete_failure_does_not_block_next_request(pc, monkeypatch):
+    from pathlib import Path
+
+    (pc.drive / "raw").mkdir(exist_ok=True)
+    (pc.drive / "raw/x.csv").write_text("value\n1\n")
+    remove = Path.unlink
+
+    def deny(path, *args, **kwargs):
+        if path == pc.extended_receipt:
+            raise PermissionError("locked")
+        return remove(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", deny)
+        first, _ = execute(pc, Preview(file="raw/x.csv"))
+        saved = pc.extended_receipt.read_bytes()
+        assert restart(pc).poll() == "succeeded"
+        second, _ = execute(pc, Preview(file="raw/x.csv"))
+        assert first != second and pc.extended_receipt.read_bytes() == saved
+        assert pc.poll() == "idle"
+        assert pc._deferred[pc.extended_receipt] == (first.job_id, "delete")
+    restored = restart(pc)
+    assert restored.poll() == "succeeded"
+    assert not pc.extended_receipt.exists() and restored.poll() == "idle"
+
+
 def test_progress_read_error_does_not_override_workflow_result(pc, monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
