@@ -16,6 +16,11 @@ def lookup_job(worker, job):
 class RemoteSimulation:
     def __init__(self, actions):
         self.actions = actions
+        self.generation = 0
+        self.pending = None
+
+    def invalidate(self):
+        self.generation += 1
         self.pending = None
 
     async def restore(self, worker, job):
@@ -45,6 +50,18 @@ class RemoteSimulation:
             raise ValueError(str(exc)) from exc
 
     async def submit(self, worker, task, status):
+        self.generation += 1
+        generation = self.generation
+
+        def current():
+            return (
+                generation == self.generation
+                and not status.is_deleted
+                and worker == self.actions.worker.value
+            )
+
+        if not current():
+            return None
         io = self.actions.io
         service = self.actions.service
         try:
@@ -52,25 +69,28 @@ class RemoteSimulation:
                 self.pending.worker_id,
                 self.pending.operation,
             ):
-                self.pending = await io(
+                prepared = await io(
                     service.prepare_task, worker, self.actions.email, task
                 )
+                if not current():
+                    return None
+                self.pending = prepared
             request = self.pending
             await io(service.publish, request)
+            if not current():
+                return None
             status.set_text(
                 f"{request.job_id} · PC 대기 중 · 화면을 닫아도 작업은 계속됩니다."
             )
             for _ in range(180):
-                if status.is_deleted or worker != self.actions.worker.value:
+                if not current():
                     return None
                 await asyncio.sleep(10)
-                if (
-                    status.is_deleted
-                    or worker != self.actions.worker.value
-                    or self.pending != request
-                ):
+                if not current() or self.pending != request:
                     return None
                 saved, state = await io(lookup_job, worker, request.job_id)
+                if not current():
+                    return None
                 if saved != request:
                     raise ValueError("요청 정보가 변경됐습니다.")
                 status.set_text(
@@ -90,12 +110,16 @@ class RemoteSimulation:
                         },
                     }
                 result = await io(read_replay, request, state.result)
+                if not current():
+                    return None
                 if result is not None:
                     self.pending = None
                     return result
                 status.set_text("재생 파일 동기화 대기 중…")
             raise ValueError("같은 조건으로 다시 누르면 기존 요청을 확인합니다.")
-        except DriveError as exc:
+        except (DriveError, ValueError) as exc:
+            if not current():
+                return None
             raise ValueError(str(exc)) from exc
 
     async def compare(

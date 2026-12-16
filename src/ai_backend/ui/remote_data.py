@@ -10,12 +10,20 @@ from ai_backend.drive.auth import DriveError
 
 def data_panel(io):
     state = {}
+    selection = 0
+    refresh_id = 0
+
+    def invalidate():
+        nonlocal selection
+        selection += 1
+        return selection
 
     async def explore(relative=""):
+        ticket = invalidate()
         area = region.value
         try:
             folders, paths = await io(catalog.browse, area, relative)
-            if area != region.value:
+            if ticket != selection or area != region.value:
                 return
             source.set_value(None)
             state["folder"] = relative
@@ -24,32 +32,39 @@ def data_panel(io):
             files.set_options(paths, value=[])
             found.set_text(f"하위 폴더 {len(folders)}개 · 파일 {len(paths)}개")
         except (DriveError, ValueError) as exc:
-            found.set_text(str(exc))
+            if ticket == selection and area == region.value:
+                found.set_text(str(exc))
 
     async def refresh():
+        nonlocal refresh_id
+        refresh_id += 1
+        request = refresh_id
         area = region.value
         directory.set_options([], value=None)
         current.set_text("")
         source.set_options({}, value=None)
         labels.set_options({}, value=[])
         files.set_options([], value=[])
+        describe()
+        ticket = invalidate()
         status.set_text("Drive 등록 정보 확인 중…")
         try:
             tables, groups = await io(catalog.sources, area)
-            if region.value != area:
+            if request != refresh_id or region.value != area:
                 return
             state.update(tables=tables)
             source.set_options(
                 {k: f"{v.kind} · {v.name}" for k, v in tables.items()},
-                value=next(iter(tables), None),
+                value=next(iter(tables), None) if ticket == selection else None,
             )
             labels.set_options(groups, value=[])
             status.set_text(f"등록 표 {len(tables)}개 · 피처 묶음 {len(groups)}개")
-            describe()
         except (DriveError, ValueError) as exc:
-            status.set_text(str(exc))
+            if request == refresh_id and region.value == area:
+                status.set_text(str(exc))
 
     def describe():
+        invalidate()
         table = state.get("tables", {}).get(source.value)
         files.set_options([], value=[])
         detail.set_text(table.describe() if table else "")
@@ -61,15 +76,17 @@ def data_panel(io):
         if not key:
             return
         area = region.value
+        ticket = invalidate()
         found.set_text("Drive 파일 조회 중…")
         try:
             names = await io(catalog.files, area, state["tables"][key])
-            if (area, key) != (region.value, source.value):
+            if ticket != selection or (area, key) != (region.value, source.value):
                 return
             files.set_options(names, value=[])
             found.set_text(f"{len(names):,}개 파일")
         except (DriveError, ValueError) as exc:
-            found.set_text(str(exc))
+            if ticket == selection and area == region.value:
+                found.set_text(str(exc))
 
     with ui.element("div").classes("remote-grid"):
         with ui.element("section").classes("remote-card"):
@@ -98,9 +115,9 @@ def data_panel(io):
                 "w-full"
             ):
                 current = ui.label().classes("remote-small")
-                directory = ui.select([], label="하위 폴더", with_input=True).props(
-                    "outlined dense"
-                )
+                directory = ui.select(
+                    [], label="하위 폴더", with_input=True, on_change=invalidate
+                ).props("outlined dense")
                 with ui.row():
                     ui.button("처음", on_click=lambda: explore()).props("flat")
                     ui.button(
@@ -108,7 +125,11 @@ def data_panel(io):
                     ).props("outline")
             found = ui.label().classes("remote-small")
             files = ui.select(
-                [], multiple=True, with_input=True, label="대상 파일"
+                [],
+                multiple=True,
+                with_input=True,
+                label="대상 파일",
+                on_change=invalidate,
             ).props("use-chips outlined clearable")
             file_actions = ui.column().classes("w-full")
         with ui.element("section").classes("remote-card"):

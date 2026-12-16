@@ -137,6 +137,8 @@ def simulation_workspace(get_drive, *, remote=None):
     def reset():
         nonlocal generation, ready, comparison, loaded_day, updates
         generation += 1
+        if remote is not None:
+            remote.invalidate()
         updates = SimpleQueue()
         set_busy(False)
         pause()
