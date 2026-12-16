@@ -235,6 +235,11 @@ def find_month_inputs(
     dependencies = {}
     digests = {}
 
+    def srtm_manifests(table: Path) -> tuple[Path, ...]:
+        # 사용자 피처로 일부 열만 읽어도 같은 원본·정제본의 공유 제한을 적용한다.
+        reports = (table.with_name("manifest.json"), root / SRTM_RAW / "manifest.json")
+        return tuple(path for path in reports if path.is_file())
+
     def check_sources(info, paths):
         for path in paths:
             if path not in digests:
@@ -303,9 +308,7 @@ def find_month_inputs(
                     str(srtm[0]),
                 ):
                     files["srtm_elevation"] = srtm
-                    dependencies["srtm_elevation"] = tuple(p for p in (
-                        srtm[0].with_name("manifest.json"), root / SRTM_RAW / "manifest.json"
-                    ) if p.is_file())
+                    dependencies["srtm_elevation"] = srtm_manifests(srtm[0])
         if use_evidence:
             files["target_evidence"] = evidence
         if matching_rows(
@@ -495,11 +498,17 @@ def find_month_inputs(
                 end,
             ):
                 files["population_sdot"] = (*sdot, metadata)
+        srtm_table = root / SOURCES["station_srtm"].pattern
+        resolved_srtm = srtm_table.resolve() if custom and srtm_table.is_file() else None
         for key, recipe in custom.items():
             try:
                 paths = recipe.source_paths(root)
                 if has_values(db, recipe, paths, (start, end)):
                     files[key] = (*paths, recipe.definition(root))
+                    if srtm_table in paths or (
+                        resolved_srtm and any(p.resolve() == resolved_srtm for p in paths)
+                    ):
+                        dependencies[key] = srtm_manifests(srtm_table)
                 else:
                     custom_errors[key] = "이 월에 적용할 시각·키·수치 값이 없습니다."
             except (OSError, ValueError, duckdb.Error) as exc:

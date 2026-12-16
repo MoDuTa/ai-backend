@@ -7,6 +7,7 @@ from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 import duckdb
+import pyarrow.parquet as pq
 import pytest
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
@@ -722,6 +723,48 @@ def test_local_only_srtm_and_corrected_coordinates(work_dir: Path):
         publish_monthly_dataset(folder, out, drive)
     station.write_text(station.read_text("utf8").replace("37.5", "37.6"), encoding="utf8")
     assert "srtm_elevation" not in find_month_inputs(drive, "2024-05").files
+
+
+@pytest.mark.parametrize("restriction", ["raw", "processed", "parquet", None])
+def test_custom_srtm_sharing_follows_input_restrictions(work_dir: Path, restriction):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    table = write_srtm(drive)
+    reports = {
+        "processed": table.with_name("manifest.json"),
+        "raw": fixture_path(drive, "raw/terrain/srtm/SRTMGL1.003/manifest.json"),
+    }
+    for label, path in reports.items():
+        path.write_text(json.dumps({"local_only": restriction == label}), encoding="utf8")
+    if restriction == "parquet":
+        data = pq.read_table(table).replace_schema_metadata({b"local_only": b"true"})
+        pq.write_table(data, table)
+    recipe = CustomFeature(
+        "대여소 위도",
+        (table.relative_to(drive).as_posix(),),
+        "station",
+        ("station_no",),
+        "available_from",
+        ("latitude",),
+        1440,
+    )
+    key = register_custom_feature(drive, recipe)
+    build_monthly_dataset(drive, out, "2024-05", (key,))
+    folder = out / f"features-{key}/2024-05"
+    info = json.loads((folder / "manifest.json").read_bytes())
+    assert info["local_only"] is (restriction is not None)
+    for path in reports.values():
+        assert {
+            "path": path.relative_to(drive).as_posix(),
+            "sha256": checksum(path),
+        } in info["source_versions"]
+    if restriction is None:
+        shared = publish_monthly_dataset(folder, out, drive)
+        assert (shared / "features.parquet").is_file()
+    else:
+        with pytest.raises(ValueError, match="로컬 전용"):
+            publish_monthly_dataset(folder, out, drive)
+        assert not (drive / "training_sets").exists()
 
 
 def test_calendar_and_capacity_use_prediction_day_and_published_snapshot(
@@ -1505,8 +1548,6 @@ def test_sdot_rechecks_publication_after_discovering_inputs(
 
 
 def test_dem_excluded_from_new_datasets_and_legacy_outputs_stay_local(work_dir: Path):
-    import pyarrow.parquet as pq
-
     from ai_backend.training.study_sharing import publish_study
 
     drive, output = work_dir / "drive", work_dir / "local" / "training_sets"

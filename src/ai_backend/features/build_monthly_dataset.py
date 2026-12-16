@@ -392,8 +392,10 @@ def build_monthly_dataset(
         {"path": local_data.source_name(path, drive), "sha256": checksum(path)}
         for path in used
     ]
-    local_only = "srtm_elevation" in selected and srtm_local_only(
-        (*inputs.files["srtm_elevation"], *inputs.dependencies.get("srtm_elevation", ()))
+    local_only = any(
+        srtm_local_only((*inputs.files[key], *inputs.dependencies.get(key, ())))
+        for key in selected
+        if key == "srtm_elevation" or key in inputs.custom
     )
     source_hashes = {s["path"]: s["sha256"] for s in sources}
     for path in status_files:

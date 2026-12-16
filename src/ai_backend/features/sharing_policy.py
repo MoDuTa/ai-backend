@@ -31,7 +31,7 @@ def srtm_local_only(paths: tuple[Path, ...]) -> bool:
             report = json.loads(path.read_text(encoding="utf-8-sig"))
             if not isinstance(report, dict) or report.get("local_only"):
                 return True
-        elif path.suffix == ".parquet":
+        elif path.suffix.lower() == ".parquet":
             metadata = pq.read_schema(path).metadata or {}
             if metadata.get(b"local_only", b"").lower() in (b"true", b"1"):
                 return True
