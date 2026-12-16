@@ -1,6 +1,7 @@
 """Drive 기반 학습 요청 화면. 로컬 학습 대시보드와 독립적으로 실행한다."""
 
 import argparse
+import json
 import os
 from collections.abc import Callable
 from datetime import timedelta, timezone
@@ -63,7 +64,7 @@ def profile_label(name):
     )
 
 
-def history_rows(records, apply_trial):
+def history_rows(records, apply_trial, email, cancel):
     if not records:
         ui.label("이 PC에 등록된 요청이 없습니다.").classes("remote-small")
     for request, status in records:
@@ -80,6 +81,12 @@ def history_rows(records, apply_trial):
                 )
                 ui.label(heading).classes("font-bold")
                 ui.badge(f"{state} · {status.progress}%").style(f"background:{color}")
+            if status.state == "queued" and request.operator_id == email:
+                ui.button(
+                    "대기 요청 취소",
+                    icon="cancel",
+                    on_click=partial(cancel, request.worker_id, request.job_id),
+                ).props("flat dense color=negative")
             if training:
                 ui.label(
                     f"{ALGORITHM_LABELS[training.algorithm]} · 학습 {len(training.training_months)}개월 · 검증 {len(training.validation_months)}개월"
@@ -104,6 +111,10 @@ def history_rows(records, apply_trial):
                         ui.code(str(training.settings))
                     ui.label("학습 · " + ", ".join(training.training_months))
                     ui.label("검증 · " + ", ".join(training.validation_months))
+                if request.operation:
+                    ui.code(
+                        request.operation.model_dump_json(indent=2), language="json"
+                    ).classes("w-full")
                 if status.result and isinstance(request.operation, Tune):
                     spec = request.operation.training
                     ranking = status.result.get("ranking", [])
@@ -122,9 +133,7 @@ def history_rows(records, apply_trial):
                         )
                 if status.result:
                     ui.code(
-                        __import__("json").dumps(
-                            status.result, ensure_ascii=False, indent=2
-                        ),
+                        json.dumps(status.result, ensure_ascii=False, indent=2),
                         language="json",
                     ).classes("w-full")
                 if status.run_id:
@@ -214,28 +223,72 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
         except ValueError as exc:
             feedback.set_text(str(exc))
 
-    async def refresh_jobs():
+    records = []
+    snapshot = 0
+    checking = False
+
+    async def cancel(selected, job):
+        try:
+            await authorized_io(service.cancel, selected, email, job)
+        except DriveError as exc:
+            feedback.set_text(str(exc))
+        await refresh_jobs()
+
+    def render():
+        jobs.clear()
+        filtered = [
+            pair for pair in records if (not mine.value or pair[0].operator_id == email)
+        ]
+        with jobs:
+            history_rows(filtered, apply_trial, email, cancel)
+
+    async def refresh_jobs(*, active_only=False):
+        nonlocal records, snapshot, checking
         selected = worker.value
         if not selected:
             return
-        jobs.clear()
-        with jobs:
-            ui.spinner()
+        if active_only:
+            if checking or busy or tabs.value != "training":
+                return
+            ids = [
+                r.job_id
+                for r, s in records
+                if r.worker_id == selected and s.state in ("queued", "running")
+            ][:5]
+            if not ids:
+                return
+        else:
+            records = []
+            jobs.clear()
+            with jobs:
+                ui.spinner()
+        snapshot += 1
+        current = snapshot
+        checking = True
         try:
-            records = await authorized_io(service.history, selected)
-            if selected == worker.value:
-                jobs.clear()
-                with jobs:
-                    history_rows(records, apply_trial)
+            if active_only:
+                updates = await authorized_io(service.progress, selected, ids)
+                changed = {r.job_id: (r, s) for r, s in updates}
+                result = [changed.get(r.job_id, (r, s)) for r, s in records]
+                if result == records:
+                    return
+            else:
+                result = await authorized_io(service.history, selected)
+            if current == snapshot and selected == worker.value:
+                records = result
+                render()
         except (DriveError, ValidationError) as exc:
-            if selected == worker.value:
-                jobs.clear()
-                with jobs:
-                    ui.label(
-                        str(exc)
-                        if isinstance(exc, DriveError)
-                        else "저장된 요청 형식을 확인하세요."
-                    ).classes("text-negative")
+            if current == snapshot and selected == worker.value:
+                if not active_only:
+                    jobs.clear()
+                feedback.set_text(
+                    str(exc)
+                    if isinstance(exc, DriveError)
+                    else "저장된 요청 형식을 확인하세요."
+                )
+        finally:
+            if current == snapshot:
+                checking = False
 
     async def refresh(*, datasets=False):
         nonlocal busy, catalog
@@ -400,6 +453,10 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 reload_jobs = ui.button(
                     "이력 새로고침", icon="refresh", on_click=refresh
                 ).props("flat dense")
+            mine = ui.checkbox("내 작업만 보기", on_change=lambda: render())
+            ui.label("진행 중인 최근 5건은 학습 탭에서 30초마다 갱신합니다.").classes(
+                "remote-small"
+            )
             jobs = ui.column().classes("w-full gap-0")
             if not service.workers:
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")
@@ -448,6 +505,10 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 lambda: Preview(region=region.value, file=(files.value or [""])[0]),
             )
     generation(actions, region, _labels, files, file_actions, _build_actions)
+    with panels["catalog"]:
+        from .remote_data import monthly_panel
+
+        monthly_panel(actions)
     controls = [worker, title, profile, train, validate, metric, description]
     worker.on_value_change(refresh)
     profile.on_value_change(select_profile)
@@ -455,6 +516,7 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
         field.on_value_change(update_form)
     update_form()
     ui.timer(0.01, lambda: refresh(datasets=True), once=True)
+    ui.timer(30, lambda: refresh_jobs(active_only=True))
 
 
 def main():
@@ -477,7 +539,7 @@ def main():
         host="0.0.0.0" if auth.secure else "127.0.0.1",
         access_log=False,
         port=args.port,
-        title="모두타 학습 요청",
+        title="모두타 학습 관리",
         show=False,
         reload=False,
     )

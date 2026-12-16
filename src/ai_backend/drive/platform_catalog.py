@@ -175,3 +175,82 @@ def model_report(keys):
                 raise DriveError("모델과 평가 기록의 버전 또는 공유 범위를 확인하세요.")
             results.append((info, scores))
     return results
+
+
+def browse(region, relative):
+    """전체 Drive를 순회하지 않고 선택한 하위 폴더 한 곳만 조회한다."""
+    roots = ["raw", "processed"] if region == "seoul" else []
+    if region not in ("seoul", "daejeon"):
+        raise ValueError("지원하지 않는 지역")
+    roots.extend(f"regions/{region}/{kind}" for kind in ("raw", "processed"))
+    if not relative:
+        return roots, []
+    if not any(relative == x or relative.startswith(x + "/") for x in roots):
+        raise ValueError("원본·정제 폴더를 선택하세요.")
+    safe_pattern(relative + "/table.csv", region)
+    with open_store() as store:
+        folder = lookup(store, PurePosixPath(relative).parts)
+        if not folder:
+            raise DriveError("공유 폴더가 없습니다.")
+        folders = []
+        names = []
+        for name, item in entries(store, folder).items():
+            path = relative + "/" + name
+            try:
+                if item["mimeType"] == FOLDER:
+                    safe_pattern(path + "/table.csv", region)
+                    folders.append(path)
+                elif path.lower().endswith(
+                    (
+                        ".csv",
+                        ".parquet",
+                        ".csv.gz",
+                        ".json",
+                        ".json.gz",
+                        ".zip",
+                        ".xlsx",
+                    )
+                ):
+                    safe_pattern(path, region)
+                    names.append(path)
+            except ValueError:
+                continue
+    return sorted(folders), sorted(names)
+
+
+def dataset_detail(profile, month):
+    from .job_schema import MONTH_PATTERN, PROFILE_PATTERN
+
+    if not re.fullmatch(PROFILE_PATTERN, profile) or not re.fullmatch(
+        MONTH_PATTERN, month
+    ):
+        raise ValueError("피처 조합과 월을 선택하세요.")
+    with open_store() as store:
+        folder = lookup(store, ("training_sets", profile, month))
+        if not folder:
+            raise DriveError("월별 학습셋이 없습니다.")
+        items = entries(store, folder)
+        info = document(store, items.get("manifest.json", {}).get("id"))
+        if info.get("month") != month or restricted(profile):
+            raise DriveError("공유 식별자 또는 학습셋 기준 월을 확인하세요.")
+        result = {
+            k: info[k]
+            for k in (
+                "month",
+                "dataset_id",
+                "feature_groups",
+                "feature_columns",
+                "target_basis",
+                "feature_rows",
+                "target_rows",
+            )
+            if k in info
+        }
+        if "quality.json" in items:
+            quality = document(store, items["quality.json"]["id"])
+            if info.get("dataset_id") and info["dataset_id"] != quality.get(
+                "dataset_id"
+            ):
+                raise DriveError("학습셋과 품질 보고서의 버전이 다릅니다.")
+            result["quality"] = quality
+        return result

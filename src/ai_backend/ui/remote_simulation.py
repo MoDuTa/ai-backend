@@ -18,6 +18,32 @@ class RemoteSimulation:
         self.actions = actions
         self.pending = None
 
+    async def restore(self, worker, job):
+        from ai_backend.drive.job_store import JOB_ID
+
+        if worker not in self.actions.service.workers:
+            raise ValueError("등록된 실행 PC를 선택하세요.")
+        try:
+            request, state = await self.actions.io(
+                lookup_job, worker, JOB_ID.validate_python(job)
+            )
+            if state.state != "succeeded" or not state.result:
+                raise ValueError("완료된 시뮬레이션 작업을 선택하세요.")
+            task = request.operation
+            if isinstance(task, Policy):
+                return task, {
+                    **state.result,
+                    "traces": {key: (key, job) for key in ("baseline", "fixed")},
+                }
+            if isinstance(task, Replay):
+                data = await self.actions.io(read_replay, request, state.result)
+                if data is None:
+                    raise ValueError("아직 재생 파일이 동기화되지 않았습니다.")
+                return task, data
+            raise ValueError("기간 비교 또는 하루 재생 요청만 열 수 있습니다.")
+        except DriveError as exc:
+            raise ValueError(str(exc)) from exc
+
     async def submit(self, worker, task, status):
         io = self.actions.io
         service = self.actions.service
@@ -38,6 +64,12 @@ class RemoteSimulation:
                 if status.is_deleted or worker != self.actions.worker.value:
                     return None
                 await asyncio.sleep(10)
+                if (
+                    status.is_deleted
+                    or worker != self.actions.worker.value
+                    or self.pending != request
+                ):
+                    return None
                 saved, state = await io(lookup_job, worker, request.job_id)
                 if saved != request:
                     raise ValueError("요청 정보가 변경됐습니다.")

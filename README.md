@@ -43,7 +43,7 @@ ai-backend/
 │  │  └─ workflow_state.py    # 요청과 단계별 상태·재시도 기록
 │  ├─ ui/               # NiceGUI 학습 관리 화면
 │  │  ├─ dashboard.py   # 데이터·학습·성능 검증·워크플로우 탭
-│  │  ├─ remote_dashboard.py # 공유 학습셋 선택, PC별 요청 등록과 상태 조회
+│  │  ├─ remote_dashboard.py # 원격 6개 탭, Google 로그인과 PC별 작업 이력
 │  │  ├─ training_months.py         # 연도별 학습 월과 검증 기간 선택
 │  │  ├─ training_settings_form.py  # 알고리즘별 기본·사용자 정의 설정 화면
 │  │  ├─ training_settings_state.py # 화면별 설정과 알고리즘별 편집값
@@ -145,14 +145,14 @@ uv run --locked --env-file .env python -m ai_backend.drive.worker --poll-seconds
 - **게시** 시 `bike-ai/models/<알고리즘>/<run_id>/`에 결과를 저장합니다. Drive API에서 `run.json`, `artifacts/`의 모델 4개, `manifest.json`, `metrics.json`의 SHA-256이 모두 일치해야 완료 처리합니다. 99%에 머물면 PC의 Drive 동기화를 확인하세요.
 - **복구** 시 같은 PC·ID·모델 경로를 사용합니다. `--once`에서 학습 결과의 동기화 확인이 기본 180초를 넘기면 종료 코드 2를 반환합니다. `--sync-timeout`으로 조정할 수 있습니다. 모델 폴더 아래 `.worker-*.json`은 진행 중인 작업의 로컬 기록입니다. 재시작 시 완성된 모델은 재학습 없이 게시를 이어가고 저장 전에 중단된 학습은 실패로 정리합니다. 실패한 학습은 새 요청으로 등록합니다.
 
-### 학습 요청 서버
+### 원격 학습 관리 서버
 
-기존 로컬 대시보드와 별도로 [원격 요청 화면](http://127.0.0.1:8081)을 실행합니다. 서버는 Drive API로 서울 학습셋과 작업 상태를 조회하고 요청을 저장합니다. 로컬 학습기와 MLflow·Prefect를 로드하지 않습니다. **원격 웹**에서만 Google 로그인을 적용합니다.
+[원격 관리 화면](http://127.0.0.1:8081)은 로컬과 같은 여섯 탭을 제공합니다. 웹 서버는 Drive API로 목록·결과를 조회하고 요청을 저장합니다. PC Worker는 동기화된 파일과 로컬 MLflow·Prefect로 계산합니다. 팀원은 웹만 쓸 때 Python이나 Drive 동기화 앱을 설치할 필요가 없습니다. 실행 PC가 꺼져 있어도 저장된 자료와 이력을 볼 수 있고 새 요청은 대기합니다. **원격 웹**에서만 Google 로그인을 적용합니다.
 
 1. 서버의 Drive 접근용으로 위의 `login --jobs`를 완료하거나 서버 전용 인증 정보를 설정합니다. 웹 로그인도 `MODUTA_GOOGLE_CLIENT_FILE`의 웹 클라이언트를 사용하며, 접속자에게는 `openid email`만 요청합니다.
 2. `.env`에 `ALLOWED_EMAILS=member1@gmail.com,member2@example.org`처럼 Google 계정 이메일을 등록합니다. 빈 목록이나 잘못된 형식은 시작을 차단합니다. 변경 후 서버를 재시작합니다. Google OAuth 앱이 테스트 중이면 해당 계정도 Google의 테스트 사용자 목록에 등록합니다.
 3. Google Cloud의 웹 클라이언트에 **접속 주소 + `/auth/google/callback`** 을 승인된 리디렉션 URI로 추가합니다. 기본 주소는 `http://127.0.0.1:8081/auth/google/callback`입니다. 기존 Drive 인증 주소를 쓰려면 `PORT=8080`으로 설정하고 로컬 대시보드와 Drive 로그인 명령이 8080을 사용하지 않을 때 실행합니다. 포트를 바꾸면 Google에 등록한 주소도 일치해야 합니다.
-4. 실행 대상 PC의 ID를 `MODUTA_WORKER_IDS=desktop,laptop`처럼 등록하고 [Drive 작업 요청과 진행 상태](#drive-작업-요청과-진행-상태)의 `init`으로 각 PC 폴더를 준비합니다. 설정된 목록은 접속 상태를 나타내지 않습니다. 비워 두면 학습셋만 조회할 수 있습니다. 허용 계정은 등록된 모든 PC의 요청과 이력을 공유합니다. 로그인한 이메일이 `operator_id`로 Drive 요청 및 학습 기록에 남습니다.
+4. 실행 대상 PC의 ID를 `MODUTA_WORKER_IDS=desktop,laptop`처럼 등록하고 [Drive 작업 요청과 진행 상태](#drive-작업-요청과-진행-상태)의 `init`으로 각 PC 폴더를 준비합니다. 설정된 목록은 접속 상태를 나타내지 않습니다. 비워 두면 실행 PC가 필요한 요청을 제출할 수 없습니다. 허용 계정은 등록된 모든 PC의 요청과 이력을 공유합니다. 로그인한 이메일이 `operator_id`로 Drive 요청 및 학습 기록에 남습니다.
 5. 아래 명령을 프로젝트 루트에서 실행하고 Google 계정으로 로그인합니다. 로그인 세션은 한 웹 프로세스의 메모리에 8시간 유지됩니다. 상단 로그아웃 또는 재시작 시 무효화됩니다. 이미 등록된 학습 요청은 계속 처리됩니다.
 
 Render에서는 로컬 `.env`가 자동 반영되지 않습니다. 서비스의 환경변수에 `ALLOWED_EMAILS`, `MODUTA_WORKER_IDS`, Drive 설정 및 `MODUTA_WEB_ORIGIN=https://서비스명.onrender.com`을 지정하고 Google에도 해당 HTTPS 콜백을 등록합니다. 이때만 서버가 외부 인터페이스에서 수신합니다. TLS는 프록시에서 종료하며, 웹 프로세스는 한 개로 운영합니다. `PORT`는 Render에서 할당합니다.
@@ -171,9 +171,44 @@ $env:PYTHONPATH = 'src'
 uv run --locked --only-group web --env-file .env python -m ai_backend.ui.remote_dashboard
 ```
 
-- 피처 조합과 학습 월, 그 이후의 연속된 검증 월, 알고리즘을 선택합니다. 현재는 알고리즘 기본 설정을 사용합니다. 서버는 `training_sets/features-*/YYYY-MM/`에서 `manifest.json`, `features.parquet`, `targets.parquet`이 각각 하나씩 있고 비어 있지 않은지 확인합니다. 파일 내용과 체크섬 검증은 실제 학습 단계에서 필요합니다.
+- 피처 조합과 학습 월, 그 이후의 연속된 검증 월, 알고리즘을 선택합니다. LightGBM·XGBoost·CatBoost·Random Forest에서 기본값, 사용자 설정, Optuna 탐색을 지원합니다. 실행 제목·설명과 MAE·MSE·RMSE를 선택할 수 있습니다. 서버는 `training_sets/features-*/YYYY-MM/`에서 `manifest.json`, `features.parquet`, `targets.parquet`이 각각 하나씩 있고 비어 있지 않은지 확인합니다. 파일 내용과 체크섬 검증은 실제 학습 단계에서 필요합니다.
 - **학습 요청 등록**은 지정한 PC의 대기열에 요청 한 건을 저장합니다. 전송 도중 응답이 끊기면 같은 화면에서 **같은 요청 다시 확인**을 눌러 동일 ID로 재시도합니다. 창을 닫았으면 이력부터 확인합니다. **이력 새로고침**으로 요청별 상태, 진행률, 최종 갱신 시각과 모델 ID를 볼 수 있습니다.
 - 기존 로컬 대시보드의 **학습 시작**은 이 대기열을 거치지 않고 해당 PC에서 바로 실행됩니다.
+
+#### 원격 탭별 사용법
+
+| 탭 | 웹에서 할 일 | PC Worker가 필요한 작업 |
+| --- | --- | --- |
+| 데이터 목록·생성 | 지역을 선택해 Drive 목록을 새로고침합니다. 등록 표·하위 폴더를 탐색하고 공유 월별 학습셋의 생성 정보와 품질을 확인합니다. | 첫 파일 한 행 미리보기, 사용자 피처 등록, 서울 월별 학습셋 생성과 공유 |
+| 학습 | 서울 공유 학습셋과 PC를 선택합니다. 작업 이력에서 요청 상세와 튜닝 상위 20개 결과를 보고 추천 설정을 다시 불러옵니다. | 일반 학습, Optuna 탐색과 Study 공유 |
+| 성능 검증 | Drive 모델을 최대 5개 선택해 저장 지표와 상세를 확인합니다. 검증 조건이 일치할 때만 MAE 차트를 그립니다. | 한 모델의 재검증 또는 독립 테스트와 MLflow 기록·게시 |
+| 워크플로우 | 학습 월·연속 검증 월·피처·알고리즘을 선택합니다. | 서울 Prefect 정제·생성·품질 검사·공유·선택적 튜닝·학습·검증 |
+| 자동 수집 현황 | 서울·대전 일별 공개 현황을 조회합니다. 복구를 사용할 때만 서버에 기존 Actions용 `MODUTA_RECOVERY_TOKEN`을 설정합니다. | 없음. 복구는 GitHub Actions에서 실행됩니다. |
+| 시뮬레이션 | 서울 하루 지도 재생, 마일리지 없음과 고정 지급 비교, 이전 요청 ID로 완료 결과 열기를 지원합니다. | 새 재생 자료 생성 및 최대 31일 정책 비교. 원격 강화학습은 지원하지 않습니다. |
+
+**작업 이력**은 상단 실행 PC와 학습 탭에서 확인합니다. 최근 대기·진행 요청 5건은 학습 탭을 보는 동안 30초마다 갱신합니다. 다른 사람이 등록한 새 요청은 이력 새로고침으로 가져옵니다. 본인이 등록한 대기 요청만 취소할 수 있습니다. 이미 시작된 작업은 취소되지 않습니다.
+
+- 대전은 Drive 자료 탐색과 사용자 피처 등록 및 수집 현황을 지원합니다. 학습셋 생성과 모델 학습은 이 브랜치의 서울 파이프라인을 사용합니다.
+- 사용자 피처를 등록할 때는 지역과 원본·정제 상대 경로, 키, 실제 사용 가능 시각과 수치 열을 지정합니다. Worker가 검사·저장한 뒤 동기화가 끝나면 목록을 갱신합니다. 로컬 전용 자료는 원격에 등록하지 않습니다.
+- 워크플로우가 실패하면 **같은 계정과 실행 PC**에서 최초 요청의 `job-…`을 입력하고 **실패 단계부터 재개**를 누릅니다. 원본 작업 기록이 만들어지기 전에 실패한 경우에는 입력을 고쳐 새 요청을 등록합니다. PC의 모델 상위 폴더 아래 `remote_jobs/<작업 ID>/`에 월별 작업과 진행 상태가 남습니다. 임의로 삭제하면 해당 실행을 재개할 수 없습니다.
+- 새 정책 재생은 같은 비교 조건으로 다시 계산하고 이전 집계와 다르면 중단합니다. 하루 재생용 대여소 좌표·구간과 제안 내역은 Drive의 `simulation/replays/<작업 ID>/` 아래에 압축 조각으로 보관합니다. 하루 JSON 한도는 압축 전 24 MiB입니다. 웹에서 체크섬을 확인한 뒤 엽니다. PC가 파일을 쓴 직후에는 동기화에 시간이 걸릴 수 있습니다. 자동 삭제하지 않으므로 보관이 필요한 요청의 조각은 유지하세요.
+- 기존 실행 이력은 그대로 읽습니다. **기존 Worker를 먼저 종료하고 서버와 모든 Worker를 같은 커밋으로 맞춘 뒤 새 요청을 등록하세요.** 이전 버전은 추가된 요청 필드와 작업 종류를 읽지 못합니다. Windows에서는 로컬 작업 경로가 길면 SQLite와 MLflow 기록에 실패할 수 있으므로 프로젝트와 임시 폴더의 경로를 짧게 유지합니다.
+
+#### Render 배포 확인
+
+기존 서비스를 유지하며 배포 브랜치에 변경을 반영한 뒤 다음 설정을 확인합니다. 새 인스턴스나 별도 DB는 필요하지 않습니다.
+
+| 항목 | 값 |
+| --- | --- |
+| Build Command | `uv sync --locked --only-group web` |
+| Start Command | `uv run --no-sync python -m ai_backend.ui.remote_dashboard` |
+| Python 모듈 경로 | `PYTHONPATH=src` |
+| 상태 검사 | `/login` |
+| 비밀 파일 | 웹 OAuth JSON을 비밀 파일로 마운트하고 실제 절대 경로를 `MODUTA_GOOGLE_CLIENT_FILE`에 지정 |
+| Drive | `MODUTA_DRIVE_FOLDER_ID`, `MODUTA_DRIVE_JOBS_REFRESH_TOKEN` |
+| 웹 | `MODUTA_WEB_ORIGIN`, `ALLOWED_EMAILS`, `MODUTA_WORKER_IDS` |
+
+배포 전에는 웹 전용 환경에서 `python tests/smoke_remote_web.py`로 외부 접속 없이 화면 구성을 확인합니다. 배포 후 허용 계정으로 로그인하고, 공유 학습셋 조회 → 실행 PC의 작은 요청 1건 → 작업 이력 갱신 → 다른 브라우저에서 같은 결과 조회 순으로 실제 연결을 점검합니다. 큰 원본과 모델 파일은 웹 프로세스에 복사하지 않습니다.
 
 ### 학습 관리 화면
 

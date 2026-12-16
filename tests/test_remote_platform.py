@@ -1,0 +1,341 @@
+"""격리된 Drive에서 원격 명령 경계, 실제 집계와 게시, 정책 결과를 검증한다."""
+
+import json
+from contextlib import nullcontext
+
+import pytest
+from prefect.testing.utilities import prefect_test_harness
+from test_drive_worker import datasets
+from test_drive_worker import pc as pc  # noqa: PLC0414
+from test_training_workflow import write_workflow_inputs
+
+from ai_backend.drive import remote_replay
+from ai_backend.drive.auth import DriveError
+from ai_backend.drive.job_schema import (
+    Build,
+    Evaluate,
+    Pipeline,
+    Policy,
+    Preview,
+    Register,
+    Replay,
+    Request,
+    Resume,
+    Training,
+    Tune,
+)
+from ai_backend.features.registry import RENTAL_COUNTS, STATION_SNAPSHOTS
+from ai_backend.simulation.seoul import HISTORY, INVENTORY
+
+
+def enqueue(pc, operation):
+    req = Request(
+        job_id=pc.store.reserve(),
+        worker_id=pc.id,
+        operator_id="team@example.com",
+        kind="task",
+        operation=operation,
+    )
+    pc.store.initialize(pc.id)
+    pc.store.submit(req)
+    folder = pc.drive / "jobs" / pc.id / req.job_id
+    folder.mkdir(parents=True)
+    (folder / "request.json").write_text(req.model_dump_json(), encoding="utf-8")
+    return req
+
+
+def execute(pc, op):
+    req = enqueue(pc, op)
+    assert pc.poll() == "succeeded"
+    saved, state = pc.store.get(pc.id, req.job_id)
+    assert req == saved and state.progress == 100 and state.result
+    return req, state.result
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        "../a.csv",
+        "jobs/x/request.json",
+        "data/dem.csv",
+        "raw/../x.csv",
+        "regions/daejeon/raw/a.csv",
+        "raw/.env",
+        "raw/a.py",
+    ],
+)
+def test_invalid_file(file):
+    with pytest.raises(ValueError):
+        Preview(file=file)
+
+
+def test_web_task_validation():
+    with pytest.raises(ValueError):
+        Pipeline(
+            training_months=("2024-05",),
+            validation_months=("2024-05",),
+            algorithm="lightgbm",
+            features=(),
+        )
+    with pytest.raises(ValueError):
+        Evaluate(
+            run_id="run-20220101-000000-11111111",
+            algorithm="lightgbm",
+            months=("2024-01", "2024-03"),
+            kind="independent_test",
+        )
+    with pytest.raises(ValueError):
+        Replay(day="2025-02-29")
+    with pytest.raises(ValueError):
+        Training(
+            algorithm="lightgbm",
+            profile="features-base",
+            training_months=("2024-01",),
+            validation_months=("2024-02",),
+            settings={"bad": 1},
+        )
+
+
+def test_features_and_build(pc):
+    write_workflow_inputs(pc.drive)
+    relative = f"{RENTAL_COUNTS}/2024-06.parquet"
+    _, preview = execute(pc, Preview(file=relative))
+    assert preview["row"]["station_no"] == "1"
+    _, registered = execute(
+        pc,
+        Register(
+            region="seoul",
+            label="수치",
+            files=(relative,),
+            scope="station",
+            keys=("station_no",),
+            available_column="bucket_start_kst",
+            values=("return_count",),
+            max_age_minutes=10,
+        ),
+    )
+    assert registered["feature_id"].startswith("custom_")
+    _, built = execute(pc, Build(months=("2024-06",), features=()))
+    assert built["months"]["2024-06"]["rows"] > 0
+    assert (pc.drive / "training_sets/features-base/2024-06/quality.json").is_file()
+
+
+def test_tuning_command(pc):
+    datasets(pc)
+    spec = Training(
+        algorithm="lightgbm",
+        profile="features-base",
+        training_months=("2024-01",),
+        validation_months=("2024-02",),
+    )
+    with prefect_test_harness():
+        _, result = execute(
+            pc,
+            Tune(
+                training=spec,
+                trials=1,
+                space={
+                    "ranges": {"rounds": [2, 3]},
+                    "fixed_settings": {"num_threads": 1},
+                },
+            ),
+        )
+    assert result["settings"]["rounds"] in (2, 3)
+    assert result["ranking"][0]["trial"] == 0
+
+
+def test_remote_flow_resume(pc):
+    write_workflow_inputs(pc.drive)
+    task = Pipeline(
+        training_months=("2024-05",),
+        validation_months=("2024-06",),
+        algorithm="lightgbm",
+        features=(),
+        prepare_missing=True,
+        settings={"rounds": 2, "num_threads": 1},
+    )
+    failed = enqueue(pc, task)
+    counts = pc.drive / RENTAL_COUNTS / "2024-06.parquet"
+    with prefect_test_harness():
+        saved = counts.read_bytes()
+        counts.unlink()
+        assert pc.poll() == "failed"
+        counts.write_bytes(saved)
+        _, result = execute(pc, Resume(job_id=failed.job_id))
+    assert result["attempt"] == 2
+    run_id = result["run_id"]
+    assert (pc.drive / "models/lightgbm" / run_id / "artifacts/metrics.json").is_file()
+    _, scores = execute(
+        pc,
+        Evaluate(
+            algorithm="lightgbm",
+            run_id=run_id,
+            months=("2024-06",),
+            kind="revalidation",
+        ),
+    )
+    assert scores["run_id"] == run_id
+
+
+def test_remote_policy_and_replay(pc, monkeypatch):
+    import pandas as pd
+
+    station = pc.drive / STATION_SNAPSHOTS
+    station.parent.mkdir(parents=True)
+    station.write_text(
+        "snapshot_month,portal_modified_date,station_no,station_name,latitude,longitude\n2021-11,2021-12-01,001,A,37.5,127.0\n2021-11,2021-12-01,002,B,37.5005,127.0\n",
+        encoding="utf-8",
+    )
+    history = pc.drive / HISTORY / "2022/서울_2201.csv"
+    history.parent.mkdir(parents=True)
+    day = "2022-01-05"
+    history.write_text(
+        "대여일시,대여 대여소번호,반납일시,반납 대여소번호,자전거번호\n2022-01-05 07:00:00,1,2022-01-05 07:10:00,2,BIKE-1\n",
+        encoding="utf-8",
+    )
+    inventory = pc.drive / INVENTORY / "2022-01.parquet"
+    inventory.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "station_no": ["1", "2", "1", "2"],
+            "observed_at_kst": pd.to_datetime(
+                [day + " 00:00"] * 2 + [day + " 08:00"] * 2
+            ),
+            "stock_count": [1, 0, 0, 1],
+        }
+    ).to_parquet(inventory)
+    orig, report = execute(
+        pc,
+        Policy(
+            start=day,
+            end=day,
+            reward=500,
+            acceptance=0.3,
+            radius=300,
+            limit=100,
+            budget=30000,
+        ),
+    )
+    assert report["baseline"]["missed"] == 0
+    req, result = execute(pc, Replay(day=day, policy="fixed", comparison=orig.job_id))
+    assert result["mapped_trips"] == 1
+    pc.store.sync_folder(pc.drive / "simulation")
+
+    def read(file_id, **params):
+        return (
+            pc.drive
+            / "simulation/replays"
+            / req.job_id
+            / pc.store.memory.items[file_id]["name"]
+        ).read_bytes()
+
+    monkeypatch.setattr(remote_replay, "open_store", lambda: nullcontext(pc.store))
+    monkeypatch.setattr(pc.store, "_get", read)
+
+    def children(parent):
+        return [
+            item
+            for item in pc.store.memory.items.values()
+            if item["parents"] == [parent]
+        ]
+
+    monkeypatch.setattr(pc.store, "_children", children)
+    data = remote_replay.read_replay(req, result)
+    assert data["mapped_trips"] == 1 and "BIKE-1" not in json.dumps(data)
+    with pytest.raises(DriveError):
+        remote_replay.read_replay(req, dict(result, parts=["bad"]))
+
+
+def test_cancel_and_progress(pc, monkeypatch):
+    from ai_backend.drive import training_requests
+
+    monkeypatch.setattr(training_requests, "open_store", lambda: nullcontext(pc.store))
+    api = training_requests.TrainingService((pc.id,))
+    req = enqueue(pc, Build(months=("2024-06",), features=()))
+    with pytest.raises(DriveError):
+        api.cancel(pc.id, "other", req.job_id)
+    assert api.progress(pc.id, [req.job_id])[0][1].state == "queued"
+    api.cancel(pc.id, req.operator_id, req.job_id)
+    with pytest.raises(DriveError):
+        api.cancel(pc.id, req.operator_id, req.job_id)
+    assert pc.poll() == "idle"
+
+
+def test_task_receipt_prevents_second_execution(pc, monkeypatch):
+    from test_drive_worker import restart
+
+    from ai_backend.drive import platform_tasks
+
+    req = enqueue(pc, Build(months=("2024-06",), features=()))
+    calls = []
+
+    def execute_once(worker, notify):
+        calls.append(worker.id)
+        return {"test": 1}
+
+    monkeypatch.setattr(platform_tasks, "execute", execute_once)
+    original = pc.store.update
+
+    def offline(*args, **kwargs):
+        if kwargs["state"] == "succeeded":
+            raise DriveError("offline")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pc.store, "update", offline)
+        with pytest.raises(DriveError, match="offline"):
+            pc.poll()
+    assert restart(pc).poll() == "succeeded"
+    assert pc.store.get(pc.id, req.job_id)[1].result == {"test": 1}
+    assert calls == [pc.id]
+
+
+def test_drive_model_report_and_dataset_detail(pc, monkeypatch):
+    from ai_backend.drive import platform_catalog as catalog
+
+    key = "lightgbm/run-20240101-120000-1234abcd"
+    folder = pc.drive / "models" / key / "artifacts"
+    folder.mkdir(parents=True)
+    data = {
+        "algorithm": "lightgbm",
+        "run_id": folder.parent.name,
+        "profile": "features-base",
+    }
+    for name in ("manifest", "metrics"):
+        (folder / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
+    month = pc.drive / "training_sets/features-base/2024-01"
+    month.mkdir(parents=True)
+    (month / "manifest.json").write_text(
+        '{"month":"2024-01","dataset_id":"one"}', encoding="utf-8"
+    )
+    (month / "quality.json").write_text('{"dataset_id":"one"}', encoding="utf-8")
+    for section in ("training_sets", "models"):
+        pc.store.sync_folder(pc.drive / section)
+
+    def read(file_id, **params):
+        names = []
+        while file_id != pc.store.root:
+            item = pc.store.memory.items[file_id]
+            names.append(item["name"])
+            file_id = item["parents"][0]
+        return pc.drive.joinpath(*reversed(names)).read_bytes()
+
+    def children(parent):
+        return [
+            item
+            for item in pc.store.memory.items.values()
+            if item["parents"] == [parent]
+        ]
+
+    monkeypatch.setattr(catalog, "open_store", lambda: nullcontext(pc.store))
+    monkeypatch.setattr(pc.store, "_children", children)
+    monkeypatch.setattr(pc.store, "_get", read)
+    assert key in catalog.model_list()
+    assert catalog.model_report([key])[0][0]["run_id"] == folder.parent.name
+    assert (
+        catalog.dataset_detail("features-base", "2024-01")["quality"]["dataset_id"]
+        == "one"
+    )
+    (folder / "metrics.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(DriveError):
+        catalog.model_report([key])

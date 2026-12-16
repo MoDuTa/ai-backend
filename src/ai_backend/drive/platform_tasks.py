@@ -72,8 +72,9 @@ def tune(worker, task, notify):
     from ai_backend.flows.tuning_pipeline import run_tuning_flow
     from ai_backend.training.run_history import Operator
     from ai_backend.training.study_sharing import publish_study
+    from ai_backend.training.train_model_c import Selection
     from ai_backend.training.tuning_space import tuning_space_from_config
-    from ai_backend.training.worker_model import Selection, checked_inputs
+    from ai_backend.training.worker_model import checked_inputs
 
     spec = task.training
     spec.check_submission()
@@ -145,7 +146,9 @@ def evaluate(worker, task, notify):
         share_drive=drive,
     )
     if scores.get("record_warning") or not scores.get("evaluation_id"):
-        raise ValueError("평가 결과가 공유되지 않았습니다.")
+        raise ValueError(
+            "평가 결과가 공유되지 않았습니다.", scores.get("record_warning")
+        )
     return {
         key: scores[key]
         for key in (

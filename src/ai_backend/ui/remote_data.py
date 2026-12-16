@@ -1,5 +1,7 @@
 """공유 데이터의 등록 정보와 실제 파일을 구분한다."""
 
+import json
+
 from nicegui import ui
 
 from ai_backend.drive import platform_catalog as catalog
@@ -9,8 +11,25 @@ from ai_backend.drive.auth import DriveError
 def data_panel(io):
     state = {}
 
+    async def explore(relative=""):
+        area = region.value
+        try:
+            folders, paths = await io(catalog.browse, area, relative)
+            if area != region.value:
+                return
+            source.set_value(None)
+            state["folder"] = relative
+            directory.set_options(folders, value=next(iter(folders), None))
+            current.set_text(relative or "지역 폴더 선택")
+            files.set_options(paths, value=[])
+            found.set_text(f"하위 폴더 {len(folders)}개 · 파일 {len(paths)}개")
+        except (DriveError, ValueError) as exc:
+            found.set_text(str(exc))
+
     async def refresh():
         area = region.value
+        directory.set_options([], value=None)
+        current.set_text("")
         source.set_options({}, value=None)
         labels.set_options({}, value=[])
         files.set_options([], value=[])
@@ -75,6 +94,18 @@ def data_panel(io):
             ui.button("수록 파일 조회", icon="folder_open", on_click=load_files).props(
                 "flat"
             )
+            with ui.expansion("미등록 파일 포함 · 폴더 탐색", icon="folder").classes(
+                "w-full"
+            ):
+                current = ui.label().classes("remote-small")
+                directory = ui.select([], label="하위 폴더", with_input=True).props(
+                    "outlined dense"
+                )
+                with ui.row():
+                    ui.button("처음", on_click=lambda: explore()).props("flat")
+                    ui.button(
+                        "열기", on_click=lambda: explore(directory.value or "")
+                    ).props("outline")
             found = ui.label().classes("remote-small")
             files = ui.select(
                 [], multiple=True, with_input=True, label="대상 파일"
@@ -167,3 +198,45 @@ def generation(actions, region, labels, files, file_actions, build_actions):
             )
 
         actions.button("사용자 피처 등록", recipe)
+
+
+def monthly_panel(actions):
+    async def refresh():
+        try:
+            data.clear()
+            options = await actions.io(actions.service.datasets)
+            entries = {
+                f"{key}/{month}": f"{month} · {key}"
+                for key, months in options.items()
+                for month in reversed(months)
+            }
+            selection.set_options(entries, value=next(iter(entries), None))
+            info.set_text(f"공유 학습셋 {len(entries)}개")
+        except DriveError as exc:
+            info.set_text(str(exc))
+
+    async def display():
+        key = selection.value
+        if not key:
+            return
+        try:
+            result = await actions.io(catalog.dataset_detail, *key.split("/"))
+            if key == selection.value:
+                data.clear()
+                with data:
+                    ui.code(
+                        json.dumps(result, indent=2, ensure_ascii=False),
+                        language="json",
+                    ).classes("w-full")
+        except (ValueError, DriveError) as exc:
+            info.set_text(str(exc))
+
+    with ui.element("section").classes("remote-card w-full"):
+        ui.label("공유 월별 학습셋 · 서울").classes("text-lg font-bold")
+        ui.button("공유 학습셋 조회", icon="refresh", on_click=refresh).props("outline")
+        info = ui.label().classes("remote-small")
+        selection = ui.select(
+            {}, with_input=True, label="월 · 피처 조합", on_change=lambda: data.clear()
+        ).props("outlined dense")
+        ui.button("생성 정보와 품질 검사 보기", on_click=display)
+        data = ui.column().classes("w-full")

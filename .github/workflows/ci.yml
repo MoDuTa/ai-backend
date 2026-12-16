@@ -22,6 +22,11 @@ jobs:
         with:
           enable-cache: true
       - run: uv python install 3.13
+      - name: Smoke test Render web environment
+        env:
+          UV_PROJECT_ENVIRONMENT: .venv-web
+          PYTHONPATH: src
+        run: uv run --locked --only-group web --python 3.13 python tests/smoke_remote_web.py
       - run: uv sync --locked --python 3.13
       - run: uv run --no-sync ruff check .
       - run: uv build

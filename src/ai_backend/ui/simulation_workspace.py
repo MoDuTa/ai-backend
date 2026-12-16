@@ -217,7 +217,7 @@ def simulation_workspace(get_drive, *, remote=None):
         else:
             map_view.run_map_method("invalidateSize")
 
-    async def execute(period: bool):
+    async def execute(period: bool, *, saved_id=None):
         nonlocal generation, ready, comparison, loaded_day, updates
         if busy:
             return
@@ -239,24 +239,49 @@ def simulation_workspace(get_drive, *, remote=None):
             return generation == request and get_drive() == drive
 
         try:
+            saved = None
+            if saved_id is not None:
+                status.set_text("Drive에서 저장된 결과 조회 중…")
+                task, saved = await remote.restore(drive, saved_id)
+                if not current():
+                    return
+                period = task.action == "policy"
+                mode.set_value("기간 비교" if period else "하루 재생")
+                if period:
+                    for field, value in (
+                        (start, task.start),
+                        (end, task.end),
+                        (chance, task.acceptance * 100),
+                        (reward, task.reward),
+                        (radius, task.radius),
+                        (limit, task.limit),
+                        (budget, task.budget),
+                    ):
+                        field.set_value(value)
+                else:
+                    day.set_value(task.day)
             if period:
                 report.clear()
                 first = date.fromisoformat(start.value or "")
                 last = date.fromisoformat(end.value or "")
                 status.set_text("실측 재고와 대여 이력을 읽는 중…")
-                result = await load_result(
-                    "compare",
-                    drive,
-                    first,
-                    last,
-                    CACHE,
-                    int(reward.value),
-                    float(chance.value) / 100,
-                    int(radius.value),
-                    updates.put,
-                    offer_limit=int(limit.value),
-                    daily_budget=int(budget.value),
-                    rl_factory=rl_factory if use_rl.value else "",
+                result = (
+                    saved
+                    if saved is not None
+                    else await load_result(
+                        "compare",
+                        drive,
+                        first,
+                        last,
+                        CACHE,
+                        int(reward.value),
+                        float(chance.value) / 100,
+                        int(radius.value),
+                        updates.put,
+                        offer_limit=int(limit.value),
+                        daily_budget=int(budget.value),
+                        rl_factory=rl_factory if use_rl.value else "",
+                    )
                 )
                 if not current() or result is None:
                     return
@@ -369,9 +394,11 @@ def simulation_workspace(get_drive, *, remote=None):
                 )
             else:
                 selected = date.fromisoformat(day.value or "")
-                selected_policy = replay_policy.value
+                selected_policy = (
+                    task.policy if saved is not None else replay_policy.value
+                )
                 trace = snapshot_day = None
-                if selected_policy != "actual":
+                if selected_policy != "actual" and saved is None:
                     if (
                         comparison is None
                         or not comparison[0] <= selected <= comparison[1]
@@ -384,8 +411,12 @@ def simulation_workspace(get_drive, *, remote=None):
                 status.set_text(
                     "대여 이력을 읽는 중… 처음 읽는 월은 로컬에 캐시합니다."
                 )
-                result = await load_result(
-                    "replay", drive, selected, CACHE, trace, snapshot_day
+                result = (
+                    saved
+                    if saved is not None
+                    else await load_result(
+                        "replay", drive, selected, CACHE, trace, snapshot_day
+                    )
                 )
                 if not current() or result is None:
                     return
@@ -473,6 +504,18 @@ def simulation_workspace(get_drive, *, remote=None):
             mode = ui.toggle(
                 ["하루 재생", "기간 비교"], value="하루 재생", on_change=pause
             )
+        if remote:
+            with ui.row().classes("w-full items-center"):
+                saved_job = (
+                    ui.input("완료한 시뮬레이션 작업 ID", placeholder="job-…")
+                    .props("outlined dense")
+                    .classes("flex-1")
+                )
+                ui.button(
+                    "저장 결과 열기",
+                    icon="history",
+                    on_click=lambda: execute(False, saved_id=saved_job.value.strip()),
+                ).props("outline")
         status = ui.label().classes("subtle").props('role="status"')
         with (
             ui.column()

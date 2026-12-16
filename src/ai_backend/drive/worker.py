@@ -187,11 +187,18 @@ class Worker:
 
     def _task(self):
         def notify(percent, message):
-            self._current()
-            if self.status.state != "running":
-                raise Conflict("종료된 요청입니다.")
-            if self.status.progress < percent < 100:
-                self._post("running", percent, message)
+            if self.status.progress >= percent or percent >= 100:
+                return
+            try:
+                self._current()
+                if self.status.state != "running":
+                    raise Conflict("종료된 요청입니다.")
+                if self.status.progress < percent:
+                    self._post("running", percent, message)
+            except Conflict:
+                raise
+            except DriveError:
+                LOG.warning("진행 상태 전송 실패 · 다음 단계에서 재확인합니다.")
 
         if self.active.phase == "claim":
             self._save("task")
@@ -234,6 +241,12 @@ class Worker:
         if self.active.phase == "claim":
             # 응답을 받기 전에 연결이 끊겼을 때도 이 프로세스의 시작 기록인지 구분한다.
             claim = f"학습 준비 · {self.active.run_id}"
+            if req.operation:
+                from .job_schema import TASK_LABELS
+
+                claim = (
+                    f"{TASK_LABELS[req.operation.action]} 준비 · {self.active.run_id}"
+                )
             if self.status.state == "queued":
                 try:
                     self._post("running", 1, claim)

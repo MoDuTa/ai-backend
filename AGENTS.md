@@ -185,3 +185,10 @@ feature_id = register_custom_feature(drive, recipe)
 ## 지역별 공유 카탈로그 및 DEM
 
 공유 Drive의 `regions/<지역>/config/catalog.json`에서 팀 자료의 한글 이름·경로 패턴과 피처 묶음을 확인하고 기존 ID를 유지합니다. 편집 후 대시보드의 목록 새로고침으로 확인하세요. DEM 항목에는 이름·설명만 기록하고 원본·고도 파생값·샘플·입력 경로를 공유 설정이나 사용자 피처로 등록하지 않습니다. [초기 등록과 공유 범위](README.md#지역별-보유-데이터와-피처-목록-공유)를 참고하세요.
+
+## 원격 관리 화면과 PC Worker
+
+- 로컬과 원격은 `ui/platform_tabs.py`의 메뉴를 사용합니다. 원격은 `ui/remote_dashboard.py`에서 로그인 세션을 확인하고, 매 요청마다 같은 계정인지 확인하는 I/O 함수를 사용합니다. 웹 전용 환경에 ML·데이터 처리 라이브러리를 추가하지 않습니다.
+- 새 작업은 `drive/job_schema.py`에 명시적인 요청 형태를 정의하고 `drive/platform_tasks.py`의 Worker에서 기존 계산기를 호출합니다. 실행할 명령, 모듈명, PC 절대 경로는 입력받지 않습니다. 사용자와 실행 PC는 세션 및 허용 목록에서 결정합니다.
+- `jobs/`에는 요청과 상태를 새 파일로만 추가합니다. 진행률은 단조 증가해야 합니다. 기존 실행 결과와 로컬 전용 판정을 보존하고, 재시도 시 결과 수신 실패와 계산 실패를 구별합니다.
+- 원격 변경은 웹 전용 환경의 `tests/smoke_remote_web.py`와 기본 환경의 `tests/test_remote_platform.py`, `tests/test_remote_dashboard.py`, `tests/test_drive_worker.py`를 확인합니다. 공유 Drive 쓰기와 실제 팀 학습은 테스트에 사용하지 않습니다.

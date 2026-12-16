@@ -114,7 +114,14 @@ class Preview(Record):
     def valid_file(cls, value, info):
         from ai_backend.features.drive_catalog import safe_pattern
 
-        safe_pattern(value, info.data["region"])
+        region = info.data.get("region")
+        if not region or any(c in value for c in "*?{}[]"):
+            raise ValueError("지역과 파일 경로를 확인하세요.")
+        safe_pattern(value, region)
+        if value.startswith("regions/") and not value.startswith(
+            (f"regions/{region}/raw/", f"regions/{region}/processed/")
+        ):
+            raise ValueError("지역별 원본 또는 정제 자료를 선택하세요.")
         if not value.lower().endswith(
             (".parquet", ".csv", ".csv.gz", ".zip", ".xlsx", ".json", ".json.gz")
         ):

@@ -146,7 +146,7 @@ def worker_ids(setting: str) -> tuple[str, ...]:
 
 
 class TrainingService:
-    """서버가 사용할 수 있는 기능을 학습셋·이력 조회와 요청 등록으로 한정한다."""
+    """서버에서 실행 PC 허용 목록과 요청자 권한을 확인한다."""
 
     def __init__(self, workers: tuple[str, ...]):
         self.workers = workers
@@ -163,6 +163,26 @@ class TrainingService:
         self._check_worker(worker)
         with open_store() as store:
             return store.list_jobs(worker)
+
+    def cancel(self, worker, operator, job):
+        self._check_worker(worker)
+        with open_store() as store:
+            request, status = store.get(worker, job)
+            if request.operator_id != operator or status.state != "queued":
+                raise DriveError("본인이 등록한 대기 중 요청만 취소할 수 있습니다.")
+            return store.update(
+                worker,
+                job,
+                revision=0,
+                state="cancelled",
+                progress=0,
+                message="요청자 취소",
+            )
+
+    def progress(self, worker, jobs):
+        self._check_worker(worker)
+        with open_store() as store:
+            return [store.get(worker, job) for job in jobs]
 
     def prepare(self, worker, operator, training):
         self._check_worker(worker)
