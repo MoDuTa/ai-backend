@@ -55,6 +55,8 @@ def execute(pc, op):
 @pytest.mark.parametrize(
     "file",
     [
+        "./regions/seoul/raw/x.csv",
+        "raw//x.csv",
         "../a.csv",
         "jobs/x/request.json",
         "data/dem.csv",
@@ -94,6 +96,71 @@ def test_web_task_validation():
             validation_months=("2024-02",),
             settings={"bad": 1},
         )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"label": "가" * 81},
+        {"label": " "},
+        {"files": ("raw/a.csv", "raw/b.parquet")},
+        {"files": ("raw/a.csv", "raw/a.csv")},
+        {"values": ("ID",)},
+        {"files": ("./regions/seoul/raw/x.csv",)},
+    ],
+)
+def test_registration_checks_before_submission(change):
+    fields = {
+        "region": "seoul",
+        "label": "측정값",
+        "files": ("raw/a.csv", "raw/b.csv.gz"),
+        "scope": "station",
+        "keys": ("id",),
+        "available_column": "time",
+        "values": ("value",),
+        "max_age_minutes": 60,
+    }
+    Register(**fields)
+    with pytest.raises(ValueError):
+        Register(**(fields | change))
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("raw", [True, False])
+def test_remote_srtm_respects_local_only_manifest(pc, region, raw):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ai_backend.features.sharing_policy import SRTM_TABLES
+    from ai_backend.preprocessing.seoul_srtm import RAW
+
+    relative = next(x for x in SRTM_TABLES if region in x)
+    table = pc.drive / relative
+    table.parent.mkdir(parents=True)
+    pq.write_table(pa.table({"station_no": ["sample"], "value": [3]}), table)
+    area = pc.drive if region == "seoul" else pc.drive / "regions" / region
+    report = (area / RAW if raw else table.parent) / "manifest.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text('{"local_only": true}')
+    preview = Preview(region=region, file=relative)
+    for task in (
+        preview,
+        Register(
+            region=region,
+            files=(relative,),
+            label="입력",
+            scope="station",
+            keys=("station_no",),
+            available_column="time",
+            values=("value",),
+            max_age_minutes=60,
+        ),
+    ):
+        req = enqueue(pc, task)
+        assert pc.poll() == "failed"
+        assert pc.store.get(pc.id, req.job_id)[1].result is None
+    report.write_text('{"local_only": false}')
+    assert execute(pc, preview)[1]["row"]["value"] == "3"
 
 
 def test_features_and_build(pc):

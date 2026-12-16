@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from itertools import pairwise
+from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -117,6 +118,8 @@ class Preview(Record):
         region = info.data.get("region")
         if not region or any(c in value for c in "*?{}[]"):
             raise ValueError("지역과 파일 경로를 확인하세요.")
+        if info.context is not _STORED and PurePosixPath(value).as_posix() != value:
+            raise ValueError("Drive의 정규 상대 경로를 사용하세요.")
         safe_pattern(value, region)
         if value.startswith("regions/") and not value.startswith(
             (f"regions/{region}/raw/", f"regions/{region}/processed/")
@@ -162,13 +165,19 @@ class Register(Record):
     max_age_minutes: int = Field(ge=1, le=525600)
 
     @model_validator(mode="after")
-    def check_files(self):
+    def check_files(self, info: ValidationInfo):
         if len(self.keys) != {"station": 1, "grid": 2, "common": 0}[self.scope]:
             raise ValueError("결합 대상에 맞게 키 열을 지정하세요.")
         for name in self.files:
-            Preview(region=self.region, file=name)
+            Preview.model_validate(
+                {"region": self.region, "file": name}, context=info.context
+            )
             if not name.lower().endswith((".csv", ".csv.gz", ".parquet")):
                 raise ValueError("CSV 또는 Parquet 표를 선택하세요.")
+        if info.context is not _STORED:
+            from ai_backend.features.feature_definition import FeatureDefinition
+
+            FeatureDefinition(**self.model_dump(exclude={"action"}))
         return self
 
 

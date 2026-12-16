@@ -18,10 +18,23 @@ def source_path(root, relative, region):
     path = inside(root, root / relative)
     if not path.is_file():
         raise ValueError("동기화된 파일이 없습니다.")
-    from ai_backend.features.sharing_policy import restricted_file
+    from ai_backend.features.sharing_policy import (
+        SRTM_REPORTS,
+        SRTM_TABLES,
+        restricted_file,
+        srtm_local_only,
+    )
 
     if restricted_file(path.relative_to(root)) or path != root / relative:
         raise ValueError("공유할 수 없는 파일입니다.")
+    if relative in SRTM_TABLES | SRTM_REPORTS:
+        from ai_backend.preprocessing.seoul_srtm import RAW
+
+        area = root if region == "seoul" else root / "regions" / region
+        reports = (path.with_name("manifest.json"), area / RAW / "manifest.json")
+        # 등록된 공개 제품 경로라도 원본 또는 정제본에 명시된 제한은 우선한다.
+        if srtm_local_only(tuple(inside(root, p) for p in reports if p.exists())):
+            raise ValueError("로컬 전용 자료")
     if path.suffix.lower() == ".parquet":
         import pyarrow.parquet as pq
 
