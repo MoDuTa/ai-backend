@@ -73,7 +73,7 @@ def test_old_simulation_cannot_replace_new_pending(monkeypatch, stage):
         )
         if name == stage:
             remote.invalidate()
-            remote.pending = new
+            remote.pending[("a", task)] = new
             messages.clear()
         if call == simulation.lookup_job:
             return old, NS(
@@ -86,7 +86,7 @@ def test_old_simulation_cannot_replace_new_pending(monkeypatch, stage):
     actions.io = io
     monkeypatch.setattr(simulation, "asyncio", NS(sleep=lambda _: asyncio.sleep(0)))
     assert asyncio.run(remote.submit("a", task, status)) is None
-    assert remote.pending is new and not messages
+    assert remote.pending[("a", task)] is new and not messages
 
 
 @pytest.mark.parametrize("error", [False, True])
@@ -137,3 +137,51 @@ def test_monthly_detail_ignores_late_response_and_clears_error(error):
             await user.should_see("공유 학습셋 2개")
 
     asyncio.run(check())
+
+
+def test_replay_retry_keeps_id_across_pc_and_day_changes(monkeypatch):
+    prepared, published = [], []
+    actions = NS(
+        worker=NS(value="a"),
+        email="user",
+        service=NS(prepare_task="prepare", publish="publish"),
+    )
+    remote = simulation.RemoteSimulation(actions)
+    status = NS(is_deleted=False, set_text=lambda _: None)
+
+    async def io(call, *args):
+        if call == "prepare":
+            worker, _, task = args
+            request = NS(worker_id=worker, operation=task, job_id=str(len(prepared)))
+            prepared.append(request)
+            return request
+        if call == "publish":
+            published.append(args[0].job_id)
+            if len(published) <= 3:
+                raise simulation.DriveError("게시 응답 누락")
+            return
+        if call == simulation.lookup_job:
+            return prepared[0], NS(
+                state="succeeded", progress=100, message="", result={}
+            )
+        assert call == simulation.read_replay
+        return {"mapped_trips": 1}
+
+    actions.io = io
+    monkeypatch.setattr(simulation, "asyncio", NS(sleep=lambda _: asyncio.sleep(0)))
+
+    async def run():
+        day = Replay(day="2024-01-01")
+        for pc, task in (("a", day), ("b", day), ("a", Replay(day="2024-01-02"))):
+            actions.worker.value = pc
+            remote.invalidate()
+            with pytest.raises(ValueError, match="게시 응답 누락"):
+                await remote.submit(pc, task, status)
+        assert await remote.submit("a", Replay(day=day.day), status) == {
+            "mapped_trips": 1
+        }
+        assert published == ["0", "1", "2", "0"]
+        assert ("a", day) not in remote.pending
+        assert len(remote.pending) == 2
+
+    asyncio.run(run())

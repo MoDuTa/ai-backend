@@ -6,6 +6,7 @@ from hashlib import sha256
 from io import BytesIO
 
 from .auth import DriveError
+from .client import FOLDER
 from .platform_catalog import entries, lookup
 from .training_requests import open_store
 
@@ -23,12 +24,15 @@ def read_replay(request, result):
         if not folder:
             return None
         items = entries(store, folder)
+        # 동기화가 덜 끝난 동안에는 앞 조각의 본문도 다시 내려받지 않는다.
+        names = [f"{i}.gz.part" for i in range(len(hashes))]
+        if any(name not in items for name in names):
+            return None
+        if any(items[name]["mimeType"] == FOLDER for name in names):
+            raise DriveError("재생 파일 조각이 폴더로 등록되어 있습니다.")
         compressed = BytesIO()
-        for i, digest in enumerate(hashes):
-            item = items.get(f"{i}.gz.part")
-            if not item:
-                return None
-            data = store._get(item["id"], alt="media")
+        for name, digest in zip(names, hashes, strict=True):
+            data = store._get(items[name]["id"], alt="media")
             if sha256(data).hexdigest() != digest:
                 raise DriveError("재생 파일 무결성 검사 실패")
             compressed.write(data)

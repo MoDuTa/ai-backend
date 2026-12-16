@@ -3,7 +3,7 @@
 import asyncio
 
 from ai_backend.drive.auth import DriveError
-from ai_backend.drive.job_schema import TERMINAL, Policy, Replay
+from ai_backend.drive.job_schema import TERMINAL, Policy, Replay, Request
 from ai_backend.drive.remote_replay import read_replay
 from ai_backend.drive.training_requests import open_store
 
@@ -17,11 +17,11 @@ class RemoteSimulation:
     def __init__(self, actions):
         self.actions = actions
         self.generation = 0
-        self.pending = None
+        # 화면 전환은 응답만 무효화한다. 게시 여부가 불명확한 요청은 같은 ID로 재확인한다.
+        self.pending: dict[tuple[str, Replay | Policy], Request] = {}
 
     def invalidate(self):
         self.generation += 1
-        self.pending = None
 
     async def restore(self, worker, job):
         from ai_backend.drive.job_store import JOB_ID
@@ -65,17 +65,15 @@ class RemoteSimulation:
         io = self.actions.io
         service = self.actions.service
         try:
-            if self.pending is None or (worker, task) != (
-                self.pending.worker_id,
-                self.pending.operation,
-            ):
-                prepared = await io(
+            key = (worker, task)
+            request = self.pending.get(key)
+            if request is None:
+                request = await io(
                     service.prepare_task, worker, self.actions.email, task
                 )
                 if not current():
                     return None
-                self.pending = prepared
-            request = self.pending
+                self.pending[key] = request
             await io(service.publish, request)
             if not current():
                 return None
@@ -86,7 +84,7 @@ class RemoteSimulation:
                 if not current():
                     return None
                 await asyncio.sleep(10)
-                if not current() or self.pending != request:
+                if not current() or self.pending.get(key) != request:
                     return None
                 saved, state = await io(lookup_job, worker, request.job_id)
                 if not current():
@@ -99,10 +97,10 @@ class RemoteSimulation:
                 if state.state not in TERMINAL:
                     continue
                 if state.state != "succeeded":
-                    self.pending = None
+                    self.pending.pop(key, None)
                     raise ValueError(state.message or "작업 취소")
                 if isinstance(task, Policy):
-                    self.pending = None
+                    self.pending.pop(key, None)
                     return {
                         **state.result,
                         "traces": {
@@ -113,7 +111,7 @@ class RemoteSimulation:
                 if not current():
                     return None
                 if result is not None:
-                    self.pending = None
+                    self.pending.pop(key, None)
                     return result
                 status.set_text("재생 파일 동기화 대기 중…")
             raise ValueError("같은 조건으로 다시 누르면 기존 요청을 확인합니다.")

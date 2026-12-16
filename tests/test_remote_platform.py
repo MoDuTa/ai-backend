@@ -601,6 +601,39 @@ def test_drive_model_report_and_dataset_detail(pc, monkeypatch):
         catalog.model_report([key])
 
 
+def test_replay_download_waits_for_all_parts(monkeypatch):
+    import gzip
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from ai_backend.drive.client import FOLDER
+
+    downloads = []
+    raw = gzip.compress(b'{"mapped_trips": 1}')
+    parts = [raw[:10], raw[10:]]
+    hashes = {"parts": [sha256(part).hexdigest() for part in parts]}
+    request = SimpleNamespace(job_id="job-example", operation=Replay(day="2024-01-01"))
+
+    def get(part, **kwargs):
+        downloads.append(part)
+        return parts[part]
+
+    store = SimpleNamespace(_get=get)
+    items = {"0.gz.part": {"id": 0, "mimeType": "application/octet-stream"}}
+    monkeypatch.setattr(remote_replay, "open_store", lambda: nullcontext(store))
+    monkeypatch.setattr(remote_replay, "lookup", lambda *_: "folder")
+    monkeypatch.setattr(remote_replay, "entries", lambda *_: items)
+    for _ in range(3):
+        assert remote_replay.read_replay(request, hashes) is None
+    items["1.gz.part"] = {"id": 1, "mimeType": FOLDER}
+    with pytest.raises(DriveError, match="폴더"):
+        remote_replay.read_replay(request, hashes)
+    assert downloads == []
+    items["1.gz.part"]["mimeType"] = "application/octet-stream"
+    assert remote_replay.read_replay(request, hashes) == {"mapped_trips": 1}
+    assert downloads == [0, 1]
+
+
 @pytest.mark.parametrize("damaged", [False, True])
 def test_restore_written_replay(pc, monkeypatch, damaged):
     from ai_backend.drive import simulation_tasks
