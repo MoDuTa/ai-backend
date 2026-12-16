@@ -204,7 +204,20 @@ uv run --locked python -m ai_backend.ui.dashboard
 | `verify` | 지역·월·피처 조합, 파일 체크섬, 행 수와 품질 보고서 확인 | 지역 표시가 없는 기존 학습셋은 서울로 취급합니다. |
 | `publish` | 검증한 학습셋 ID로 공유. 다른 버전은 덮어쓰지 않습니다. | 서울은 `training_sets/`, 대전은 `regions/daejeon/training_sets/`에 게시합니다. |
 
-대전 화면은 월별 생성 후 로컬에 저장합니다. 대전 학습셋 공유는 공통 코드에서 명시적으로 호출할 때만 실행합니다. 모델 학습·검증을 포함하는 전체 Prefect 실행은 아직 서울 전용입니다.
+대전의 **데이터 목록·생성** 탭에서 만든 월별 학습셋은 로컬에 저장합니다. **워크플로우**에서 실행하면 품질 검사 후 공유 가능한 학습셋과 모델을 지역별 Drive 경로에 게시합니다.
+
+#### 대전 워크플로우
+
+상단에서 **대전 → 워크플로우**를 선택하고 학습 월, 검증 시작·종료 월과 알고리즘을 입력합니다. 예를 들어 2025-06으로 학습하고 2025-07을 검증 시작·종료 월로 선택합니다. 기본 피처에 NASA 고도, SD, OD, DC를 선택적으로 추가할 수 있습니다.
+
+- 미리 정제한 타슈 입력을 확인하고 월별 학습셋을 생성하거나 입력 버전이 같은 기존 학습셋을 재사용합니다. 품질 검사와 공유 후 모델 4개를 학습하고, 검증 결과와 MLflow 기록을 확인해 모델을 게시합니다.
+- 대전은 기록 기반 정답만 사용합니다. 서울 자동 정제, 추정 0건, Optuna 자동 탐색, 사용자 피처와 서울 재고 비교는 적용하지 않습니다.
+- 대전 실행 기록은 기본 `data/workflows/regions/daejeon/` 아래에 저장합니다. 입력을 보완한 후 같은 지역의 **이어 실행**을 사용하세요. 공유 경로는 Drive의 `regions/daejeon/training_sets/`와 `regions/daejeon/models/`입니다.
+
+```powershell
+uv run --locked python -m ai_backend.flows.training_pipeline --region daejeon --drive-root "$drive" --train-months 2025-06 --validation-start 2025-07 --validation-end 2025-07
+uv run --locked python -m ai_backend.flows.training_pipeline --region daejeon --resume "<워크플로우 ID>"
+```
 
 #### 대전 학습 탭
 

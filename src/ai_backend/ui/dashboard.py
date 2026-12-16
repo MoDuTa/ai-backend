@@ -240,17 +240,20 @@ def dashboard(
             apply_training_labels(labels)
         if not busy:
             update_summary()
-        if region != SEOUL and tabs.value not in ("catalog", "collection", "validation", "training"):
+        if region != SEOUL and tabs.value == "simulation":
             tabs.set_value("catalog")
+        for area, panel in workflow_panels.items():
+            panel.set_visibility(area == region)
+        if tabs.value == "workflow" and labels is not None:
+            ui.timer(0, workflow_refreshers[region], once=True)
         for area, panel in validation_panels.items():
             panel.set_visibility(area == region)
         if tabs.value == "validation" and labels is not None:
             ui.timer(0, validation_refreshers[region], once=True)
-        for tab in (workflow_tab, simulation_tab):
-            if region == SEOUL:
-                tab.props(remove="disable")
-            else:
-                tab.props("disable")
+        if region == SEOUL:
+            simulation_tab.props(remove="disable")
+        else:
+            simulation_tab.props("disable")
 
     def set_selection(value: Selection | None) -> None:
         nonlocal selection
@@ -854,15 +857,22 @@ def dashboard(
                         open_tuning_origin=open_model_study if area == SEOUL else None,
                     )
         with ui.tab_panel(workflow_tab):
-            refresh_workflow_features = workflow_workspace(
-                workflow_dir,
-                output_dir,
-                models_dir,
-                lambda: source_root,
-                operator,
-                training_datasets.refresh,
-                training_job=training_job,
-            )
+            workflow_panels, workflow_refreshers = {}, {}
+            for area in (SEOUL, DAEJEON):
+                with ui.column().classes("w-full items-stretch") as panel:
+                    workflow_panels[area] = panel
+                    panel.set_visibility(area == SEOUL)
+                    workflow_refreshers[area] = workflow_workspace(
+                        workflow_dir,
+                        output_dir,
+                        models_dir,
+                        lambda: source_root,
+                        operator,
+                        training_datasets.refresh,
+                        region=area,
+                        training_job=training_job,
+                        is_current=lambda key=area: region_field.value == active_region == key,
+                    )
         with ui.tab_panel(collection_tab):
             refresh_collection = collection_workspace()
         with ui.tab_panel(simulation_tab):
@@ -891,7 +901,7 @@ def dashboard(
         elif event.value == "collection":
             await refresh_collection()
         elif event.value == "workflow":
-            await refresh_workflow_features()
+            await workflow_refreshers[active_region]()
 
     if open_collection:
         tabs.set_value("collection")

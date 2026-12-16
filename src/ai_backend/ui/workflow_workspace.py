@@ -11,7 +11,8 @@ from nicegui import run, ui
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import profile_label
 from ai_backend.features.drive_catalog import read_catalog
-from ai_backend.features.registry import FEATURE_LABELS
+from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
+from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
 from ai_backend.flows.training_pipeline import execute_workflow
 from ai_backend.flows.workflow_state import (
     LABELS,
@@ -52,8 +53,13 @@ def workflow_workspace(
     on_completed: Callable[[], None],
     *,
     training_job: TrainingJob | None = None,
+    region: str = SEOUL,
+    is_current: Callable[[], bool] = lambda: True,
 ) -> Callable[[], Awaitable[None]]:
     training_job = training_job if training_job is not None else TrainingJob()
+    history_root = regional_output(workflow_dir, region)
+    daejeon = region == DAEJEON
+    feature_labels = DAEJEON_LABELS if daejeon else FEATURE_LABELS
     last_record = None
     labels = {}
     feature_request = 0
@@ -61,17 +67,29 @@ def workflow_workspace(
         with ui.element("section").classes("dashboard-card"):
             ui.html("<h2>워크플로우 실행</h2>").classes("catalog-title")
             ui.label(f"실행자 · {operator.label}").classes("subtle")
-            training = ui.input("학습 월", placeholder="2024-01, 2024-02").props(
-                "outlined dense"
-            )
+            if daejeon:
+                ui.label(
+                    "대전 타슈 · 정제된 입력으로 월별 학습셋을 생성하고 검증 후 공유합니다."
+                ).classes("subtle")
+                ui.label("학습은 2025년 6월까지, 검증은 2025년 7~12월입니다.").classes(
+                    "subtle"
+                )
+            training = ui.input(
+                "학습 월",
+                placeholder="2025-05, 2025-06" if daejeon else "2024-01, 2024-02",
+            ).props("outlined dense")
             with ui.row().classes("w-full gap-2"):
                 start = (
-                    ui.input("검증 시작 월", placeholder="2024-03")
+                    ui.input(
+                        "검증 시작 월", placeholder="2025-07" if daejeon else "2024-03"
+                    )
                     .props("outlined dense")
                     .classes("flex-1")
                 )
                 end = (
-                    ui.input("검증 종료 월", placeholder="2024-04")
+                    ui.input(
+                        "검증 종료 월", placeholder="2025-12" if daejeon else "2024-04"
+                    )
                     .props("outlined dense")
                     .classes("flex-1")
                 )
@@ -108,6 +126,7 @@ def workflow_workspace(
             tune = ui.checkbox("Optuna 탐색 후 추천 설정으로 학습").mark(
                 "workflow-tune"
             )
+            tune.set_visibility(not daejeon)
             rounds.bind_visibility_from(
                 tune, "value", backward=lambda enabled: not enabled
             )
@@ -130,7 +149,7 @@ def workflow_workspace(
             ).props("outlined dense")
             with ui.expansion("추가 피처", icon="tune").classes("w-full"):
                 choices = {
-                    key: ui.checkbox(label) for key, label in FEATURE_LABELS.items()
+                    key: ui.checkbox(label) for key, label in feature_labels.items()
                 }
                 custom = (
                     ui.select({}, value=[], label="등록한 사용자 피처", multiple=True)
@@ -139,8 +158,15 @@ def workflow_workspace(
                 )
                 custom.set_visibility(False)
             estimated = ui.checkbox("학습·검증 정답에 추정 0건 포함", value=False)
-            ui.label("선택하면 미리 생성한 서울 0건 판정표 v1을 사용합니다.").classes("subtle")
-            prepare = ui.checkbox("누락된 10분 집계와 선택한 S-DoT 정제", value=True)
+            estimated.set_visibility(not daejeon)
+            if not daejeon:
+                ui.label(
+                    "선택하면 미리 생성한 서울 0건 판정표 v1을 사용합니다."
+                ).classes("subtle")
+            prepare = ui.checkbox(
+                "누락된 10분 집계와 선택한 S-DoT 정제", value=not daejeon
+            )
+            prepare.set_visibility(not daejeon)
             with ui.row().classes("w-full items-center gap-2"):
                 start_button = ui.button("워크플로우 실행", icon="play_arrow").props(
                     "unelevated no-caps"
@@ -171,7 +197,7 @@ def workflow_workspace(
             stages = ui.column().classes("w-full gap-0")
 
     def reload(selected: str | None = None) -> None:
-        options = list_workflows(workflow_dir)
+        options = list_workflows(history_root)
         value = selected or jobs.value
         jobs.set_options(
             options, value=value if value in options else next(iter(options), None)
@@ -237,11 +263,13 @@ def workflow_workspace(
             clear_record("저장된 실행이 없습니다.")
             return None
         try:
-            job = WorkflowRecord(workflow_dir, jobs.value)
+            job = WorkflowRecord(history_root, jobs.value)
             record = job.read()
             status = record["status"]
             status_label = STATES[status]
             request = WorkflowRequest(**record["request"])
+            if request.region != region:
+                raise ValueError("선택한 지역과 실행 기록이 다릅니다.")
             if record != last_record:
                 show_record(record, status_label, request)
                 last_record = record
@@ -275,7 +303,8 @@ def workflow_workspace(
             output = await run.io_bound(execute_workflow, job)
             if output is not None:
                 feedback.set_text(f"워크플로우 완료 · {output}")
-                on_completed()
+                if is_current():
+                    on_completed()
         except (OSError, ValueError, RuntimeError) as exc:
             feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
 
@@ -288,6 +317,8 @@ def workflow_workspace(
         await execute(job)
 
     async def start_workflow() -> None:
+        if not is_current():
+            return
         if training_job.occupied:
             feedback.set_text(JOB_BUSY_MESSAGE)
             return
@@ -311,6 +342,7 @@ def workflow_workspace(
                     *(custom.value or []),
                 ),
                 prepare.value,
+                region=region,
                 rounds=None if tune.value else int(rounds.value or 0),
                 operator_id=operator.id,
                 operator_name=operator.name,
@@ -328,11 +360,13 @@ def workflow_workspace(
         if training_job.occupied:
             feedback.set_text(JOB_BUSY_MESSAGE)
             return
-        if (job := draw()) is not None:
+        if is_current() and (job := draw()) is not None:
             await submit(partial(execute, job))
 
     def read_labels(drive: Path | None) -> tuple[dict[str, str], dict[str, str]]:
-        return read_catalog(drive, "seoul").labels(), custom_labels(drive)
+        return read_catalog(drive, region).labels(), {} if daejeon else custom_labels(
+            drive
+        )
 
     async def refresh_features() -> None:
         nonlocal labels, last_record, feature_request
@@ -354,7 +388,7 @@ def workflow_workspace(
         if request != feature_request:
             return
         for key, box in choices.items():
-            box.set_text(aliases.get(key, FEATURE_LABELS[key]))
+            box.set_text(aliases.get(key, feature_labels[key]))
         if (aliases | current) == labels:
             return
         labels = aliases | current

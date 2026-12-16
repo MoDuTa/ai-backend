@@ -131,7 +131,7 @@ unit = "대여소 × 이용 가능 시각"
 
 서울 기본 등록은 `datasets.toml`을 사용합니다. 대전은 [등록 모듈](src/ai_backend/features/registry.py)에서 `config/daejeon.toml`과 공통 공휴일을 함께 읽습니다. 대전 자료 추가 시 기존 패턴과 한 행의 의미가 같은지 확인하고, 수집·검증 기록은 데이터 표와 분리합니다. 등록한 경로 밖의 새 표는 미등록으로 표시됩니다.
 
-대전 월별 생성은 [대전 처리 모듈](src/ai_backend/features/daejeon_monthly.py)에서 전월 기준판·기록 기반 정답과 독립적으로 선택하는 NASA SRTM 고도·SD·OD·DC 19번을 지원합니다. 고도는 이웃의 직전 이용량 파일 없이도 사용할 수 있어야 합니다. 공유 카탈로그의 그룹을 추가할 때 실제 계산과 화면 선택도 연결하고 `tests/test_daejeon_catalog.py`와 `tests/test_daejeon_monthly_dc.py`로 검증합니다. 대전 출력은 로컬 `data/training_sets/regions/daejeon/`에 분리합니다. 학습 탭과 성능 검증 탭은 서울과 대전을 지원합니다. 대전의 월 선택은 features/daejeon_periods.py를 따르며 지역별 경로와 MLflow 실패 이력은 분리합니다. 지역을 확장할 때는 목록 조회, 월별 생성, 학습, 시뮬레이션 지원 여부를 각각 명시합니다.
+대전 월별 생성은 [대전 처리 모듈](src/ai_backend/features/daejeon_monthly.py)에서 전월 기준판·기록 기반 정답과 독립적으로 선택하는 NASA SRTM 고도·SD·OD·DC 19번을 지원합니다. 고도는 이웃의 직전 이용량 파일 없이도 사용할 수 있어야 합니다. 공유 카탈로그의 그룹을 추가할 때 실제 계산과 화면 선택도 연결하고 `tests/test_daejeon_catalog.py`와 `tests/test_daejeon_monthly_dc.py`로 검증합니다. 대전 출력은 로컬 `data/training_sets/regions/daejeon/`에 분리합니다. 학습·성능 검증·워크플로우 탭은 서울과 대전을 지원합니다. 대전 워크플로우는 정제된 타슈 자료에서 시작하며, 요청과 실행 기록에 지역을 유지합니다. 변경 시 tests/test_regional_dashboard.py와 tests/test_regional_workflow.py로 전환·재개·공유 경로를 확인합니다. 대전의 월 선택은 features/daejeon_periods.py를 따르며 지역별 경로와 MLflow 실패 이력은 분리합니다. 지역을 확장할 때는 목록 조회, 월별 생성, 학습, 시뮬레이션 지원 여부를 각각 명시합니다.
 
 ### 3. 의미 단위로 학습 피처 등록하기
 

@@ -82,3 +82,49 @@ def test_daejeon_training_tab(monthly, tmp_path):
             assert not button.enabled
 
     asyncio.run(train())
+
+
+def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
+    from ai_backend.ui import workflow_workspace
+
+    calls = []
+    monkeypatch.setattr(workflow_workspace, "execute_workflow", calls.append)
+    jobs = tmp_path / "jobs"
+    page = partial(
+        dashboard, monthly.drive, monthly.datasets, tmp_path / "models", jobs
+    )
+
+    async def submit():
+        async with user_simulation(page) as user:
+            region = await select_daejeon(user)
+            user.find(kind=ui.tab, content="워크플로우").click()
+            await user.should_see("대전 타슈 · 정제된 입력")
+            await user.should_not_see(marker="workflow-tune")
+            await user.should_not_see("누락된 10분 집계")
+            for label, month in (
+                ("학습 월", "2025-06"),
+                ("검증 시작 월", "2025-07"),
+                ("검증 종료 월", "2025-07"),
+            ):
+                user.find(kind=ui.input, content=label).type(month)
+            [algorithm] = user.find(marker="workflow-algorithm").elements
+            with user:
+                algorithm.set_value("random_forest")
+            user.find(kind=ui.button, content="워크플로우 실행").click()
+            await user.should_see("Random Forest ·", retries=50)
+            for _ in range(50):
+                if calls:
+                    break
+                await asyncio.sleep(0.05)
+            [job] = calls
+            assert job.root == jobs / "regions/daejeon"
+            request = job.read()["request"]
+            assert request["region"] == "daejeon" and not request["prepare_missing"]
+            assert request["algorithm"] == "random_forest"
+            with user:
+                region.set_value("seoul")
+            await user.should_see(marker="workflow-tune")
+            await user.should_not_see("Random Forest ·")
+            await user.should_see("저장된 실행이 없습니다.")
+
+    asyncio.run(submit())

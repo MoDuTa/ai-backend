@@ -20,6 +20,7 @@ from prefect.settings import (
 )
 
 from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
@@ -168,7 +169,7 @@ def share_month(
 def checked_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> Path:
-    folder = Path(request.models) / job.model_id
+    folder = request.model_root / job.model_id
     run = read_model_run(folder, "워크플로우")
     training, validation = request.months()
     expected = {
@@ -184,6 +185,8 @@ def checked_model(
     }
     # Legacy requests and bundles only recorded rounds. A new request must have
     # a bundle that records its complete settings before it can reuse or publish it.
+    if run.region != request.region:
+        raise ValueError("저장 모델과 워크플로우의 지역이 다릅니다.")
     if run.algorithm != request.algorithm:
         raise ValueError("저장 모델의 알고리즘이 워크플로우 요청과 일치하지 않습니다.")
     if "training_settings" in run.manifest:
@@ -219,7 +222,7 @@ def train_workflow_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> None:
     def work() -> tuple[bool, str]:
-        if (Path(request.models) / job.model_id).exists():
+        if (request.model_root / job.model_id).exists():
             return True, checked_model(job, request, datasets).name
         training, _ = request.months()
         drive = Path(request.drive)
@@ -233,8 +236,9 @@ def train_workflow_model(
             Path(request.datasets),
             Path(request.models),
             Selection(request.profile, training, request.start, request.end),
-            inventory_dir=drive / INVENTORY_COUNTS,
-            rental_dir=drive / RENTAL_COUNTS,
+            region=request.region,
+            inventory_dir=drive / INVENTORY_COUNTS if request.region == SEOUL else None,
+            rental_dir=drive / RENTAL_COUNTS if request.region == SEOUL else None,
             rounds=request.rounds,
             settings=request.settings,
             algorithm=request.algorithm,
@@ -272,6 +276,11 @@ def validate_and_publish(
             raise ValueError(
                 "검증 기간의 지표 또는 완료된 MLflow 기록을 확인할 수 없습니다."
             )
+        if (
+            export["params"].get("region", SEOUL) != request.region
+            or report.get("region", SEOUL) != request.region
+        ):
+            raise ValueError("워크플로우와 검증 기록의 지역이 다릅니다.")
         if export["params"].get("algorithm") != run.algorithm:
             raise ValueError("MLflow와 저장 모델의 알고리즘이 일치하지 않습니다.")
         origin = run.manifest.get("tuning_origin")
@@ -364,7 +373,7 @@ def tune_workflow_settings(
                 )
             number = saved["best_trial"]
             pinned = saved.get("tuning_origin")
-            if pinned is None and (Path(request.models) / job.model_id).is_dir():
+            if pinned is None and (request.model_root / job.model_id).is_dir():
                 # A pre-provenance bundle can finish its original interrupted publish.
                 return True, f"{study_name} · Trial {number} 기존 모델 게시 재개"
             report = None
@@ -446,7 +455,7 @@ def training_workflow(root: str, job_id: str) -> str:
     data = job.read()
     job.update(prefect_runs=[*data["prefect_runs"], str(flow_run.id)])
     request = WorkflowRequest(**data["request"])
-    if request.settings is None and not (Path(request.models) / job.model_id).exists():
+    if request.settings is None and not (request.model_root / job.model_id).exists():
         # A legacy workflow reaching training for the first time needs a pinned
         # configuration for future retries, just like a newly created workflow.
         request = request.with_resolved_settings()
@@ -507,6 +516,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
     parser.add_argument("--resume")
+    parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
     parser.add_argument("--drive-root", type=Path)
     parser.add_argument("--dataset-dir", type=Path)
     parser.add_argument("--models-dir", type=Path)
@@ -562,7 +572,11 @@ def main() -> None:
                 parser.error(
                     "--resume은 저장된 요청을 사용합니다. 변경할 설정은 새 실행에 지정하세요."
                 )
-            job = WorkflowRecord(args.workflow_dir.resolve(), args.resume)
+            job = WorkflowRecord(
+                regional_output(args.workflow_dir.resolve(), args.region), args.resume
+            )
+            if job.read()["request"].get("region", SEOUL) != args.region:
+                raise ValueError("선택 지역과 저장된 워크플로우의 지역이 다릅니다.")
         else:
             if not all(
                 (
@@ -589,6 +603,7 @@ def main() -> None:
                     args.rounds,
                     operator.id,
                     operator.name,
+                    region=args.region,
                     include_estimated_zeros=args.include_estimated_zeros,
                     tuning_trials=args.tune_trials,
                     tuning_space=load_training_settings(args.tune_space)
