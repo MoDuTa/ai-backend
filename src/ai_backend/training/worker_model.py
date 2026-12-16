@@ -15,7 +15,9 @@ from ai_backend.training.run_history import (
     artifacts_to_publish,
     publish_run,
 )
+from ai_backend.training.study_sharing import read_shared_study
 from ai_backend.training.train_model_c import Selection, train_model_c
+from ai_backend.training.tuning_origin import trial_origin
 
 
 def inside(root: Path, path: Path) -> Path:
@@ -62,6 +64,13 @@ def train(request: Request, run_id, drive, models, tracking, versions, report):
     if request.kind != "train" or not spec or not consecutive(spec.validation_months):
         raise ValueError("연속된 검증 월을 가진 학습 요청이 필요합니다.")
     datasets, expected = checked_inputs(spec, drive, versions)
+    origin = study = None
+    if ref := spec.tuning_reference:
+        study = read_shared_study(drive, ref.study_uuid, ref.share_digest)
+        origin = trial_origin(study, ref.trial_number)
+        if not ref.matches(origin) or origin.get("local_only"):
+            raise ValueError("공유 Study의 원본 Trial을 확인할 수 없습니다.")
+        # 실제 학습에 사용하는 사본의 월별 해시와 설정은 train_model_c에서 대조한다.
     train_model_c(
         datasets,
         models,
@@ -79,6 +88,8 @@ def train(request: Request, run_id, drive, models, tracking, versions, report):
         run_description=spec.description,
         selection_metric=spec.metric,
         settings=spec.settings,
+        tuning_origin=origin,
+        source_study=study,
         tuning_validation_months=spec.tuning_months,
         operator=Operator(request.operator_id),
         tracking_dir=tracking,
@@ -98,6 +109,10 @@ def publish(request: Request, folder: Path, drive: Path) -> dict[str, str]:
         or model.profile != spec.profile
         or model.training_months != spec.training_months
         or model.validation_months != spec.validation_months
+        or (
+            spec.tuning_reference is not None
+            and not spec.tuning_reference.matches(model.manifest.get("tuning_origin"))
+        )
         or model.manifest.get("operator_id") != request.operator_id
         or model.manifest.get("run_id") != folder.name
     ):

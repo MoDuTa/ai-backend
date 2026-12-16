@@ -119,6 +119,7 @@ def tune(worker, task, notify):
     best = next(t for t in report["trials"] if t["number"] == ranking[0]["trial"])
     return {
         "study_id": report["study_id"],
+        "study_uuid": report["study_uuid"],
         "share_digest": digest,
         "ranking": ranking[:20],
         "counts": report["trial_counts"],

@@ -15,6 +15,7 @@ from ai_backend.drive.job_schema import (
     TASK_LABELS,
     Preview,
     Training,
+    TrialReference,
     Tune,
     consecutive,
 )
@@ -64,6 +65,39 @@ def profile_label(name):
     )
 
 
+def training_request(settings: TrainingSettingsState, **fields) -> Training:
+    """달이나 설정을 바꿔도 튜닝 검증 월은 독립 테스트에서 계속 제외한다."""
+    values = settings.resolved() if settings.mode == "custom" else None
+    months = ()
+    reference = None
+    if settings.recommendation:
+        source, result = settings.recommendation
+        months = source["validation_months"]
+        # 이전 이력에는 UUID가 없어 공유본을 특정할 수 없다.
+        if (
+            "study_uuid" in result
+            and settings.algorithm == source["algorithm"]
+            and values == result["settings"]
+            and all(
+                fields[key] == source[key]
+                for key in ("metric", "profile", "training_months", "validation_months")
+            )
+        ):
+            reference = TrialReference(
+                study_id=result.get("study_id"),
+                study_uuid=result["study_uuid"],
+                share_digest=result.get("share_digest"),
+                trial_number=result["ranking"][0].get("trial"),
+            )
+    return Training(
+        algorithm=settings.algorithm,
+        settings=values,
+        tuning_months=months,
+        tuning_reference=reference,
+        **fields,
+    )
+
+
 def history_rows(records, apply_trial, email, cancel):
     if not records:
         ui.label("이 PC에 등록된 요청이 없습니다.").classes("remote-small")
@@ -105,6 +139,12 @@ def history_rows(records, apply_trial, email, cancel):
                 if training:
                     ui.label(profile_label(training.profile))
                     ui.label(f"평가 기준 · {training.metric.upper()}")
+                    if ref := training.tuning_reference:
+                        ui.label(
+                            f"원본 Study {ref.study_id} · Trial #{ref.trial_number}"
+                        )
+                    elif training.tuning_months:
+                        ui.label("추천 설정 활용 · 원본 Trial 연결 없음")
                     if training.description:
                         ui.label(training.description)
                     if training.settings:
@@ -127,9 +167,7 @@ def history_rows(records, apply_trial, email, cancel):
                         )
                         ui.button(
                             "추천 설정 불러오기",
-                            on_click=partial(
-                                apply_trial, spec, status.result["settings"]
-                            ),
+                            on_click=partial(apply_trial, spec, status.result),
                         )
                 if status.result:
                     ui.code(
@@ -217,12 +255,12 @@ def dashboard(
         validate.set_options(options, value=[])
         update_form()
 
-    def apply_trial(spec, values):
+    def apply_trial(spec, result):
         if busy or pending:
             return
         try:
             settings.load_trial(
-                spec.algorithm, values, source=({"months": spec.validation_months}, {})
+                spec.algorithm, result["settings"], source=(spec.model_dump(), result)
             )
             metric.set_value(spec.metric)
             if spec.profile in catalog:
@@ -347,14 +385,10 @@ def dashboard(
         submit.props("loading")
         try:
             if pending is None:
-                training = Training(
+                training = training_request(
+                    settings,
                     profile=profile.value,
-                    algorithm=settings.algorithm,
-                    settings=settings.resolved() if settings.mode == "custom" else None,
                     description=description.value,
-                    tuning_months=settings.recommendation[0]["months"]
-                    if settings.recommendation
-                    else (),
                     metric=metric.value,
                     training_months=tuple(sorted(train.value)),
                     validation_months=tuple(sorted(validate.value)),

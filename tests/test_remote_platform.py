@@ -28,12 +28,13 @@ from ai_backend.features.registry import RENTAL_COUNTS, STATION_SNAPSHOTS
 from ai_backend.simulation.seoul import HISTORY, INVENTORY
 
 
-def enqueue(pc, operation):
+def enqueue(pc, operation=None, *, training=None):
     req = Request(
         job_id=pc.store.reserve(),
         worker_id=pc.id,
         operator_id="team@example.com",
-        kind="task",
+        kind="train" if training else "task",
+        training=training,
         operation=operation,
     )
     pc.store.initialize(pc.id)
@@ -188,6 +189,15 @@ def test_features_and_build(pc):
 
 
 def test_tuning_command(pc):
+    import pyarrow.parquet as pq
+
+    from ai_backend.features.data_versions import checksum
+    from ai_backend.training import worker_model
+    from ai_backend.training.run_history import read_run_export
+    from ai_backend.training.tuning_origin import origin_tags
+    from ai_backend.ui.remote_dashboard import training_request
+    from ai_backend.ui.training_settings_state import TrainingSettingsState
+
     datasets(pc)
     spec = Training(
         algorithm="lightgbm",
@@ -209,6 +219,63 @@ def test_tuning_command(pc):
         )
     assert result["settings"]["rounds"] in (2, 3)
     assert result["ranking"][0]["trial"] == 0
+
+    settings = TrainingSettingsState()
+    fields = spec.model_dump(
+        include={"metric", "profile", "training_months", "validation_months"}
+    )
+
+    def load(saved):
+        settings.load_trial(
+            spec.algorithm, saved["settings"], source=(spec.model_dump(), saved)
+        )
+        return training_request(settings, **fields)
+
+    old = load({k: v for k, v in result.items() if k != "study_uuid"})
+    assert old.tuning_reference is None and old.tuning_months == ("2024-02",)
+    refit = load(result)
+    changed = training_request(
+        settings, **{**fields, "validation_months": ("2024-03",)}
+    )
+    assert changed.tuning_reference is None and changed.tuning_months == ("2024-02",)
+    settings.set_value("rounds", 4)
+    edited = training_request(settings, **fields)
+    assert edited.tuning_reference is None and edited.tuning_months == ("2024-02",)
+    assert refit.tuning_reference.trial_number == 0
+
+    # 공유본을 찾을 수 없는 재학습은 일반 학습으로 바꿔서 실행하지 않는다.
+    missing = load({**result, "share_digest": "0" * 64})
+    failed = enqueue(pc, training=missing)
+    assert pc.poll() == "failed"
+    assert pc.store.get(pc.id, failed.job_id)[1].state == "failed"
+
+    req = enqueue(pc, training=refit)
+    assert pc.poll() == "sync"
+    run_id = pc.active.run_id
+    pc.store.sync_folder(pc.drive / "models")
+    assert restart(pc).poll() == "succeeded"
+    assert pc.store.get(pc.id, req.job_id)[0].training == refit
+    shared = pc.drive / "models" / spec.algorithm / run_id
+    manifest = json.loads((shared / "artifacts/manifest.json").read_bytes())
+    origin = manifest["tuning_origin"]
+    assert refit.tuning_reference.matches(origin)
+    assert origin["study_uuid"] == result["study_uuid"]
+    assert origin["share_digest"] == result["share_digest"]
+    assert origin["training_settings"] == result["settings"]
+    assert manifest["tuning_validation_months"] == ["2024-02"]
+    assert origin["datasets"] == manifest["datasets"] and len(origin["datasets"]) == 2
+    tags = read_run_export(shared)["tags"]
+    assert origin_tags(origin).items() <= tags.items()
+
+    # Drive와 PC가 같은 새 판본을 보고 있어도 원본 Study와 달라지면 재학습을 막는다.
+    versions = pc.store.input_versions(refit)
+    features = pc.drive / "training_sets/features-base/2024-01/features.parquet"
+    pq.write_table(pq.read_table(features), features, compression="gzip")
+    versions["2024-01"]["features.parquet"] = checksum(features)
+    with pytest.raises(ValueError, match="원본 Study·Trial.*데이터 버전"):
+        worker_model.train(
+            req, None, pc.drive, pc.models, pc.tracking, versions, lambda _: None
+        )
 
 
 @pytest.mark.parametrize("result", [None, {}])

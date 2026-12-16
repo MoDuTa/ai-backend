@@ -45,6 +45,20 @@ class Record(BaseModel):
         return cls.model_validate_json(raw, context=_STORED)
 
 
+class TrialReference(Record):
+    """웹은 식별자만 전달하고 실제 설정과 학습셋 버전은 Worker가 공유본에서 검증한다."""
+
+    study_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}$")
+    study_uuid: str = Field(pattern=r"^[a-f0-9]{32}$")
+    share_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    trial_number: int = Field(ge=0)
+
+    def matches(self, origin: dict | None) -> bool:
+        return isinstance(origin, dict) and all(
+            origin.get(key) == value for key, value in self.model_dump().items()
+        )
+
+
 class Training(Record):
     """실행 명령과 PC별 경로는 받지 않고 공용 학습셋 식별자만 전달한다."""
 
@@ -58,6 +72,11 @@ class Training(Record):
     description: str = Field(default="", max_length=500, pattern=r"^[^\x00]*$")
     metric: Literal["mae", "rmse", "mse"] = "mae"
     settings: dict[str, int | float | str | bool | None] | None = None
+
+    # 일반 학습과 기존 요청은 직렬화 형식을 유지한다.
+    tuning_reference: TrialReference | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("settings")
     @classmethod
@@ -91,6 +110,10 @@ class Training(Record):
                 raise ValueError("월은 중복 없이 시간순으로 입력하세요.")
         if self.training_months[-1] >= self.validation_months[0]:
             raise ValueError("검증 기간은 모든 학습 월보다 뒤여야 합니다.")
+        if self.tuning_reference and (
+            self.settings is None or self.tuning_months != self.validation_months
+        ):
+            raise ValueError("추천 Trial 재학습에는 원본 설정과 검증 월이 필요합니다.")
         if info.context is not _STORED:
             self._check_validation_months()
         return self
