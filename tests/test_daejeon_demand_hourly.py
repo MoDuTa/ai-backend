@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from ai_backend.features.data_versions import checksum
+from ai_backend.preprocessing.daejeon_dc import validate_history
 from ai_backend.preprocessing.daejeon_demand_hourly import HOURLY_SQL, run
 
 
@@ -83,9 +84,17 @@ def test_monthly_manifest_and_stage_three_check(tmp_path):
     info = {
         "region": "daejeon",
         "timezone": "Asia/Seoul",
-        "range": ["2024-02", "2024-02"],
+        "range": ["2023-10", "2024-03"],
         "reports": {"comparison.csv": checksum(comparison)},
-        "inputs": {"2024-02": "trip"},
+        # 구형 보고서의 inputs에는 다른 출력 월이 사용한 거래도 들어 있다.
+        "inputs": {
+            "2023-10": "old",
+            "2023-11": "boundary",
+            "2023-12": "dec",
+            "2024-01": "jan",
+            "2024-02": "trip",
+            "2024-03": "future",
+        },
         "outputs": {source.name: entry},
     }
     manifest = tmp_path / "manifest.json"
@@ -94,7 +103,20 @@ def test_monthly_manifest_and_stage_three_check(tmp_path):
     report = run(tmp_path, dest, "2024-02", "2024-02")
     result = report["outputs"][source.name]
     assert result["rows"] == 696
-    assert result["trip_checksums"] == {"2024-02": "trip"}
+    # 2월 1일에서 84일 전은 11월 9일이다. 11월 원본 전체의 해시를 검증한다.
+    expected = {
+        "2023-11": "boundary",
+        "2023-12": "dec",
+        "2024-01": "jan",
+        "2024-02": "trip",
+    }
+    assert result["trip_checksums"] == expected
+    trips = {"outputs": {m: {"sha256": h} for m, h in info["inputs"].items()}}
+    trips["outputs"]["2023-10"]["sha256"] = "changed"
+    assert validate_history(report, trips, ["2024-02"]) == expected
+    trips["outputs"]["2023-11"]["sha256"] = "changed"
+    with pytest.raises(ValueError, match="2023-11 거래 판본 불일치"):
+        validate_history(report, trips, ["2024-02"])
     assert result["all_estimated_hours"] == {"V3": 1, "V4": 1}
     assert result["sha256"] == checksum(dest / source.name)
     with pytest.raises(FileExistsError):

@@ -142,10 +142,15 @@ def batch_table(ids, times, counts, seen, rules, tier, active):
     return pa.table(columns)
 
 
+def history_start(month: pd.Period) -> pd.Timestamp:
+    """해당 판정 월에 참조할 수 있는 가장 이른 거래 시각입니다."""
+    return month.start_time - pd.Timedelta(days=LOOKBACK)
+
+
 def build_month(db, paths, month, first, gaps, path):
     """월말에 동결한다. 해당 월과 이전 월에 기록된 자료만 사용한다."""
     end = (month + 1).start_time
-    begin = month.start_time - pd.Timedelta(days=LOOKBACK)
+    begin = history_start(month)
     times = pd.date_range(begin, end, freq="10min", inclusive="left")
     valid = times >= first.start_time
     for lo, hi in gaps:
@@ -277,7 +282,7 @@ def run(trips: Path, output: Path, from_month: str, to_month: str):
         work = Path(tmp)
         for i, m in enumerate(months, 1):
             paths = []
-            lo = max(first, (m.start_time - pd.Timedelta(days=LOOKBACK)).to_period("M"))
+            lo = max(first, history_start(m).to_period("M"))
             for p in pd.period_range(lo, m, freq="M"):
                 path = trips / f"{p}.parquet"
                 if str(p) not in report["inputs"]:

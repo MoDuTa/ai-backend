@@ -10,6 +10,7 @@ import pandas as pd
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import checksum
+from ai_backend.preprocessing.daejeon_rental_status import history_start
 from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.rental_10min import parse_month, publish
 from ai_backend.scratch import scratch_root
@@ -160,7 +161,10 @@ def run(status: Path, output: Path, from_month: str, to_month: str):
             recorded = info["outputs"][name].get("trip_checksums")
             original = info.get("inputs", {})
             if recorded is None:
-                recorded = {m: h for m, h in original.items() if m <= str(month)}
+                first_input = str(history_start(month).to_period("M"))
+                recorded = {
+                    m: h for m, h in original.items() if first_input <= m <= str(month)
+                }
             if not recorded.get(str(month)) or any(
                 original.get(m) != h or m > str(month) for m, h in recorded.items()
             ):
