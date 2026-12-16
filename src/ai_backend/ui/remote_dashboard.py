@@ -10,7 +10,13 @@ from nicegui import app, run, ui
 from pydantic import ValidationError
 
 from ai_backend.drive.auth import DriveError
-from ai_backend.drive.job_schema import TASK_LABELS, Preview, Training, consecutive
+from ai_backend.drive.job_schema import (
+    TASK_LABELS,
+    Preview,
+    Training,
+    Tune,
+    consecutive,
+)
 from ai_backend.drive.training_requests import TrainingService, worker_ids
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
@@ -57,7 +63,7 @@ def profile_label(name):
     )
 
 
-def history_rows(records):
+def history_rows(records, apply_trial):
     if not records:
         ui.label("이 PC에 등록된 요청이 없습니다.").classes("remote-small")
     for request, status in records:
@@ -98,6 +104,22 @@ def history_rows(records):
                         ui.code(str(training.settings))
                     ui.label("학습 · " + ", ".join(training.training_months))
                     ui.label("검증 · " + ", ".join(training.validation_months))
+                if status.result and isinstance(request.operation, Tune):
+                    spec = request.operation.training
+                    ranking = status.result.get("ranking", [])
+                    if ranking:
+                        ui.label(
+                            f"{spec.algorithm} · {spec.metric.upper()} · 상위 {len(ranking)}개"
+                        )
+                        ui.table(rows=ranking, row_key="trial", pagination=5).classes(
+                            "w-full"
+                        )
+                        ui.button(
+                            "추천 설정 불러오기",
+                            on_click=partial(
+                                apply_trial, spec, status.result["settings"]
+                            ),
+                        )
                 if status.result:
                     ui.code(
                         __import__("json").dumps(
@@ -147,7 +169,13 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             )
         else:
             hint.set_text("공유 Drive에 있는 학습셋을 선택하세요.")
-        submit.set_text("같은 요청 다시 확인" if pending else "학습 요청 등록")
+        submit.set_text(
+            "같은 요청 다시 확인"
+            if pending
+            else "튜닝 요청 등록"
+            if settings.mode == "optuna"
+            else "학습 요청 등록"
+        )
         submit.set_enabled(not busy and (pending is not None or can_send))
         for control in controls:
             control.set_enabled(not busy and pending is None)
@@ -164,6 +192,28 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
         validate.set_options(options, value=[])
         update_form()
 
+    def apply_trial(spec, values):
+        if busy or pending:
+            return
+        try:
+            settings.load_trial(
+                spec.algorithm, values, source=({"months": spec.validation_months}, {})
+            )
+            metric.set_value(spec.metric)
+            if spec.profile in catalog:
+                profile.set_value(spec.profile)
+                select_profile()
+                choices = catalog[spec.profile]
+                train.set_value([m for m in spec.training_months if m in choices])
+                validate.set_value([m for m in spec.validation_months if m in choices])
+            redraw()
+            feedback.set_text(
+                "추천 설정 적용 · 독립 테스트 제외 월 "
+                + ", ".join(spec.validation_months)
+            )
+        except ValueError as exc:
+            feedback.set_text(str(exc))
+
     async def refresh_jobs():
         selected = worker.value
         if not selected:
@@ -176,7 +226,7 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             if selected == worker.value:
                 jobs.clear()
                 with jobs:
-                    history_rows(records)
+                    history_rows(records, apply_trial)
         except (DriveError, ValidationError) as exc:
             if selected == worker.value:
                 jobs.clear()
@@ -233,14 +283,27 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                     algorithm=settings.algorithm,
                     settings=settings.resolved() if settings.mode == "custom" else None,
                     description=description.value,
+                    tuning_months=settings.recommendation[0]["months"]
+                    if settings.recommendation
+                    else (),
                     metric=metric.value,
                     training_months=tuple(sorted(train.value)),
                     validation_months=tuple(sorted(validate.value)),
                     title=title.value,
                 )
-                pending = await authorized_io(
-                    service.prepare, worker.value, email, training
-                )
+                if settings.mode == "optuna":
+                    task = Tune(
+                        training=training,
+                        trials=settings.trial_count,
+                        space=settings.tuning_space().to_dict(),
+                    )
+                    pending = await authorized_io(
+                        service.prepare_task, worker.value, email, task
+                    )
+                else:
+                    pending = await authorized_io(
+                        service.prepare, worker.value, email, training
+                    )
             await authorized_io(service.publish, pending)
             feedback.set_text(f"등록 완료 · {pending.job_id}")
             pending = None
@@ -322,7 +385,7 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             ).props("outlined dense")
             settings = TrainingSettingsState()
             with ui.column().classes("w-full items-stretch") as settings_box:
-                training_settings_form(settings, update_form, allow_tuning=False)
+                redraw = training_settings_form(settings, update_form)
             hint = ui.label().classes("remote-small")
             submit = ui.button("학습 요청 등록", icon="send", on_click=send).classes(
                 "w-full"

@@ -53,6 +53,7 @@ class Training(Record):
     training_months: tuple[Month, ...] = Field(min_length=1)
     validation_months: tuple[Month, ...] = Field(min_length=1)
     title: str = ""
+    tuning_months: tuple[Month, ...] = Field(default=(), max_length=120)
     description: str = Field(default="", max_length=500, pattern=r"^[^\x00]*$")
     metric: Literal["mae", "rmse", "mse"] = "mae"
     settings: dict[str, int | float | str | bool | None] | None = None
@@ -164,8 +165,28 @@ class Register(Record):
         return self
 
 
-Operation = Annotated[Preview | Build | Register, Field(discriminator="action")]
+class Tune(Record):
+    action: Literal["tune"] = "tune"
+    training: Training
+    trials: int = Field(ge=1, le=500)
+    space: dict
+
+    @model_validator(mode="after")
+    def valid_space(self):
+        from ai_backend.training.tuning_space import tuning_space_from_config
+
+        if self.training.settings is not None or self.training.tuning_months:
+            raise ValueError("탐색은 학습 설정과 분리합니다.")
+        try:
+            tuning_space_from_config(self.training.algorithm, self.space)
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("탐색 범위 형식을 확인하세요.") from exc
+        return self
+
+
+Operation = Annotated[Preview | Build | Register | Tune, Field(discriminator="action")]
 TASK_LABELS = {
+    "tune": "Optuna 자동 튜닝",
     "build": "월별 학습셋 생성",
     "register": "사용자 피처 등록",
     "preview": "한 행 미리보기",

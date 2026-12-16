@@ -68,9 +68,57 @@ def build(worker, task, notify):
     return {"months": result}
 
 
+def tune(worker, task, notify):
+    from ai_backend.flows.tuning_pipeline import run_tuning_flow
+    from ai_backend.training.run_history import Operator
+    from ai_backend.training.study_sharing import publish_study
+    from ai_backend.training.tuning_space import tuning_space_from_config
+    from ai_backend.training.worker_model import Selection, checked_inputs
+
+    spec = task.training
+    spec.check_submission()
+    notify(5, "튜닝 입력 버전 확인")
+    datasets, expected = checked_inputs(
+        spec, worker.drive, worker.store.input_versions(spec)
+    )
+    space = tuning_space_from_config(spec.algorithm, task.space)
+    notify(12, f"Optuna · {task.trials}회 탐색 진행 중")
+    report = run_tuning_flow(
+        datasets,
+        Selection(
+            spec.profile,
+            spec.training_months,
+            spec.validation_months[0],
+            spec.validation_months[-1],
+        ),
+        space,
+        storage_dir=worker.models.parent / "optuna",
+        n_trials=task.trials,
+        selection_metric=spec.metric,
+        tracking_dir=worker.tracking,
+        operator=Operator(worker.active.request.operator_id),
+        expected_datasets=expected,
+    )
+    notify(95, "공유 Study 저장")
+    digest = publish_study(worker.drive, report)
+    ranking = report["ranking"]
+    best = next(t for t in report["trials"] if t["number"] == ranking[0]["trial"])
+    return {
+        "study_id": report["study_id"],
+        "share_digest": digest,
+        "ranking": ranking[:20],
+        "counts": report["trial_counts"],
+        "settings": best["training_settings"],
+    }
+
+
 def execute(worker, notify):
+    from .job_schema import Tune
+
     request = worker.active.request
     task = request.operation
+    if isinstance(task, Tune):
+        return tune(worker, task, notify)
     if isinstance(task, Build):
         return build(worker, task, notify)
     if isinstance(task, Register):

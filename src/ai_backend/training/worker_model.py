@@ -26,10 +26,7 @@ def inside(root: Path, path: Path) -> Path:
     return path
 
 
-def train(request: Request, run_id, drive, models, tracking, versions, report):
-    spec = request.training
-    if request.kind != "train" or not spec or not consecutive(spec.validation_months):
-        raise ValueError("연속된 검증 월을 가진 학습 요청이 필요합니다.")
+def checked_inputs(spec, drive, versions):
     datasets = shared_training_dir(drive)
     expected = {}
     for month in spec.training_months + spec.validation_months:
@@ -57,6 +54,14 @@ def train(request: Request, run_id, drive, models, tracking, versions, report):
         if info.get("dataset_id") not in (None, expected[month]):
             raise ValueError(f"{month} 학습셋 버전이 다릅니다.")
 
+    return datasets, expected
+
+
+def train(request: Request, run_id, drive, models, tracking, versions, report):
+    spec = request.training
+    if request.kind != "train" or not spec or not consecutive(spec.validation_months):
+        raise ValueError("연속된 검증 월을 가진 학습 요청이 필요합니다.")
+    datasets, expected = checked_inputs(spec, drive, versions)
     train_model_c(
         datasets,
         models,
@@ -74,6 +79,7 @@ def train(request: Request, run_id, drive, models, tracking, versions, report):
         run_description=spec.description,
         selection_metric=spec.metric,
         settings=spec.settings,
+        tuning_validation_months=spec.tuning_months,
         operator=Operator(request.operator_id),
         tracking_dir=tracking,
         require_tracking=True,
