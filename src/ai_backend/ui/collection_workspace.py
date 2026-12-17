@@ -564,7 +564,12 @@ def collection_workspace():
                                             "cs-state"
                                         ).props(f'data-state="{auto["current"]}"')
                                         ui.label(auto["coverage"]).classes("cs-note")
-        _rental_panel(snapshot.runs, selected_date, checked_at)
+        if snapshot.rental_available:
+            _rental_panel(snapshot.runs, selected_date, checked_at)
+        else:
+            ui.label(
+                "서울 건별 대여·반납 보고서 조회 미확인 · 실행 이력에는 이전에 확인한 기록만 표시합니다."
+            ).classes("cs-note")
         _history(rows)
         if snapshot.unreadable:
             ui.label(

@@ -24,6 +24,7 @@ class CollectionDay:
     inventory_source: str
     runs: list[dict]
     unreadable: int
+    rental_available: bool = True
 
 
 def _files(folder: Path):

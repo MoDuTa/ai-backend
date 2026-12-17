@@ -209,3 +209,46 @@ def test_rental_summary_survives_republish_without_raw_trip_fields(tmp_path):
         counts["failed"],
         counts["deferred"],
     ) == (2, 123, 24, 400, 1, 1)
+
+
+def test_rental_report_outage_isolated_and_recovered_after_rollback(tmp_path):
+    path = tmp_path / f"{DAY}.json"
+
+    class Source:
+        fail = False
+
+        def inventory(self, region, day):
+            return {"0910.json.gz"} if self.fail else set()
+
+        def reports(self, kind, day, known):
+            if kind != "rental_history":
+                return
+            assert 0 < publish_status.remaining_seconds() <= 120
+            for run in ("123-1", "124-1") if self.fail else ("123-1",):
+                if run not in known:
+                    report = tmp_path / f"{run}.json"
+                    report.write_text(
+                        json.dumps({"run": run, "started_at": NOW.isoformat()})
+                    )
+                    yield report
+            if self.fail:
+                raise publish_status.subprocess.TimeoutExpired("rclone", 120)
+
+    drive = Source()
+    publish_status.publish_day(drive, tmp_path, DAY, NOW)
+    drive.fail = True
+    publish_status.publish_day(drive, tmp_path, DAY, NOW)
+    payload = json.loads(path.read_bytes())
+    snapshot, _ = public_status.decode_day(payload, DAY)
+    assert not snapshot.rental_available
+    assert [r["run"] for r in snapshot.runs] == ["123-1"]
+    assert snapshot.inventory["daejeon"].last_slot == "09:10"
+    assert snapshot.inventory["seoul"].last_slot == "09:10"
+    # 구버전 게시기가 해당 날짜의 신규 필드를 지운 경우 Drive에서 다시 수집한다.
+    del payload["rental_runs"], payload["rental_available"]
+    path.write_text(json.dumps(payload))
+    drive.fail = False
+    publish_status.publish_day(drive, tmp_path, DAY, NOW)
+    snapshot, _ = public_status.decode_day(json.loads(path.read_bytes()), DAY)
+    assert snapshot.rental_available
+    assert [r["run"] for r in snapshot.runs] == ["123-1"]

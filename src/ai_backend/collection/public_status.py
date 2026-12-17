@@ -107,7 +107,13 @@ def decode_day(payload, day):
     )
     runs.sort(key=lambda r: r["started_at"], reverse=True)
     source = "Drive 파일 대조"
-    return CollectionDay(inventory, source, runs, payload["unreadable"]), as_of
+    return CollectionDay(
+        inventory,
+        source,
+        runs,
+        payload["unreadable"],
+        rental_available=payload.get("rental_available", True) is True,
+    ), as_of
 
 
 def read_public_day(day: date):

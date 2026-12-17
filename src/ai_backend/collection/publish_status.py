@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import subprocess
+import time
 from datetime import date, datetime, timedelta
 from functools import cache
 from pathlib import Path
@@ -18,7 +19,7 @@ from ai_backend.collection.realtime import (
     tasks,
 )
 from ai_backend.collection.sources import KST
-from ai_backend.collection.time_limit import remaining_seconds
+from ai_backend.collection.time_limit import remaining_seconds, time_limit
 
 GRIDS = Path(__file__).with_name("grids.csv")
 
@@ -139,6 +140,22 @@ def check_weather(drive, record, now):
     }
 
 
+def _read_reports(drive, kind, day, known):
+    added = {}
+    unreadable = 0
+    for file in drive.reports(kind, day, known):
+        try:
+            if not RUN_ID.fullmatch(file.stem):
+                raise ValueError("잘못된 파일명")
+            record = public_run(json.loads(file.read_text(encoding="utf-8")), kind, day)
+            if record["run"] != file.stem:
+                raise ValueError("실행 ID 불일치")
+            added[file.stem] = record
+        except (ValueError, KeyError, TypeError, AttributeError):
+            unreadable += 1
+    return added, unreadable
+
+
 def publish_day(drive, archive, day, now):
     if day > now.date():
         raise ValueError("미래 날짜는 게시할 수 없습니다.")
@@ -156,6 +173,7 @@ def publish_day(drive, archive, day, now):
             if s.strftime("%H%M.json.gz") in names
         ]
     unreadable = 0
+    rental_available = True
     for kind in KINDS:
         # 이전 공개본에는 수집 기준 시각이 없으므로 원본 실행 보고서를 다시 읽는다.
         known = {
@@ -168,18 +186,26 @@ def publish_day(drive, archive, day, now):
                 and "started_at" not in r["collection_summary"]
             )
         }
-        for file in drive.reports(kind, day, known):
-            try:
-                if not RUN_ID.fullmatch(file.stem):
-                    raise ValueError("잘못된 파일명")
-                record = public_run(
-                    json.loads(file.read_text(encoding="utf-8")), kind, day
-                )
-                if record["run"] != file.stem:
-                    raise ValueError("실행 ID 불일치")
-                runs[file.stem] = record
-            except (ValueError, KeyError, TypeError):
-                unreadable += 1
+        try:
+            # 일부 폴더만 복사된 경우도 이전에 확인한 대여이력 전체를 보존한다.
+            until = time.monotonic() + 120 if kind == "rental_history" else None
+            with time_limit(until):
+                added, skipped = _read_reports(drive, kind, day, known)
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+        ):
+            if kind != "rental_history":
+                raise
+            rental_available = False
+            print(f"서울 대여이력 보고서 조회 미확인: {day}")
+            continue
+        runs.update(added)
+        unreadable += skipped
     for record in runs.values():
         try:
             check_weather(drive, record, now)
@@ -193,6 +219,7 @@ def publish_day(drive, archive, day, now):
         "checked_at": now.isoformat(),
         "present": present,
         "runs": [r for r in ordered if r["kind"] != "rental_history"],
+        "rental_available": rental_available,
         "rental_runs": [r for r in ordered if r["kind"] == "rental_history"],
         "unreadable": unreadable,
     }
