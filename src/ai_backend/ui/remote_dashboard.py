@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable
 from datetime import timedelta, timezone
 from functools import partial
+from hashlib import sha256
 
 from nicegui import app, run, ui
 from pydantic import ValidationError
@@ -16,6 +17,7 @@ from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
 from ai_backend.ui.connection import RECONNECT_SECONDS, logger, watch_connection
 from ai_backend.ui.remote_auth import RemoteAuth
+from ai_backend.ui.tab_state import TabState
 
 KST = timezone(timedelta(hours=9))
 STATES = {
@@ -89,7 +91,12 @@ def history_rows(records):
                     ui.label(status.run_id)
 
 
-def dashboard(service: TrainingService, current_operator: Callable[[], str]):
+def dashboard(
+    service: TrainingService,
+    current_operator: Callable[[], str],
+    *,
+    state: TabState | None = None,
+):
     # 세션 만료나 다른 탭의 로그아웃 이후에는 열린 화면에서도 요청할 수 없다.
     email = current_operator()
 
@@ -164,7 +171,7 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                         else "저장된 요청 형식을 확인하세요."
                     ).classes("text-negative")
 
-    async def refresh(*, datasets=False):
+    async def refresh(*, datasets=False, initial=False):
         nonlocal busy, catalog
         if busy:
             return
@@ -190,8 +197,15 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                     if profile.value in options
                     else next(iter(options), None)
                 )
+                if initial and state and state.string("profile") in catalog:
+                    selected = state.string("profile")
                 profile.set_options(options, value=selected)
                 select_profile()
+                if initial and state and selected == state.string("profile"):
+                    for field, key in ((train, "train"), (validate, "validate")):
+                        field.set_value(
+                            sorted(set(state.months(key)).intersection(field.options))
+                        )
             await refresh_jobs()
         finally:
             busy = False
@@ -297,12 +311,32 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             if not service.workers:
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")
     controls = [worker, title, profile, train, validate, algorithm]
+    if state:
+        if state.string("worker") in service.workers:
+            worker.set_value(state.string("worker"))
+        if state.string("algorithm") in ALGORITHM_LABELS:
+            algorithm.set_value(state.string("algorithm"))
+        title.set_value(state.string("title")[:RUN_TITLE_LIMIT])
+
+        def snapshot():
+            if busy or not catalog:
+                return None
+            return {
+                "worker": worker.value,
+                "algorithm": algorithm.value,
+                "title": title.value,
+                "profile": profile.value,
+                "train": train.value,
+                "validate": validate.value,
+            }
+
+        state.track(snapshot)
     worker.on_value_change(refresh)
     profile.on_value_change(select_profile)
     for field in (train, validate):
         field.on_value_change(update_form)
     update_form()
-    ui.timer(0.01, lambda: refresh(datasets=True), once=True)
+    ui.timer(0.01, lambda: refresh(datasets=True, initial=True), once=True)
 
 
 def main():
@@ -318,8 +352,12 @@ def main():
     service = TrainingService(workers)
 
     @ui.page("/", reconnect_timeout=RECONNECT_SECONDS)
-    def page():
-        dashboard(service, partial(auth.operator, ui.context.client.request))
+    async def page():
+        operator = partial(auth.operator, ui.context.client.request)
+        email = operator()
+        state = await TabState.read("remote." + sha256(email.encode()).hexdigest())
+        if operator() == email:
+            dashboard(service, operator, state=state)
 
     ui.run(
         host="0.0.0.0" if auth.secure else "127.0.0.1",

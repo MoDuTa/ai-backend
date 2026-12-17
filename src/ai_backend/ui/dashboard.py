@@ -36,11 +36,12 @@ from ai_backend.training.train_model_c import (
 from ai_backend.training.training_settings import RUN_TITLE_LIMIT
 from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.ui.collection_workspace import collection_workspace
-from ai_backend.ui.connection import RECONNECT_SECONDS, watch_connection
+from ai_backend.ui.connection import RECONNECT_SECONDS, logger, watch_connection
 from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
 from ai_backend.ui.simulation_workspace import simulation_workspace
+from ai_backend.ui.tab_state import TabState
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob, TrainingStatus
 from ai_backend.ui.training_months import (
     MonthDraft,
@@ -170,11 +171,17 @@ def dashboard(
     tuning_dir: Path = Path("data/optuna"),
     *,
     training_job: TrainingJob | None = None,
+    state: TabState | None = None,
 ) -> None:
     training_job = training_job if training_job is not None else TrainingJob()
     watch_connection()
     ui.colors(primary=PRIMARY)
     ui.add_head_html(STYLE)
+    configured = str(drive or "")
+    if state and state.string("configured") != configured:
+        state.values.clear()
+    if state and isinstance(state.values.get("drive"), str):
+        drive = Path(state.string("drive")) if state.string("drive") else None
     source_root = drive
     selected_dataset_root = output_dir.resolve()
     selection: Selection | None = None
@@ -185,6 +192,24 @@ def dashboard(
     dataset_sources: dict[str, dict[str, dict[str, tuple[Path, Path]]]] = {}
     month_draft = MonthDraft()
     settings = TrainingSettingsState()
+    if state:
+        try:
+            settings.set_algorithm(state.string("algorithm", "lightgbm"))
+            mode = state.string("mode", "default")
+            if mode == "custom":
+                custom = state.values.get("custom")
+                if not isinstance(custom, dict) or any(
+                    type(v) not in (str, float, int, bool) for v in custom.values()
+                ):
+                    raise ValueError
+                settings.load_trial(settings.algorithm, custom)
+            else:
+                settings.set_mode(mode)
+            settings.trial_input = state.string("trials", "20")
+            _ = settings.trial_count
+        except (TypeError, ValueError, OverflowError):
+            logger.warning("학습 설정 복원 실패")
+            settings = TrainingSettingsState()
     busy = False
     displayed_job_busy = False
     submitted_training: Task[None] | None = None
@@ -285,6 +310,21 @@ def dashboard(
         dataset_sources.update(
             (path, groups) for path, (_, groups) in locations.items()
         )
+        if (
+            state
+            and profile_picker is None
+            and selected_profile is None
+            and profile is None
+        ):
+            path, key = state.string("location"), state.string("profile")
+            if key in dataset_sources.get(path, {}):
+                location, profile = path, key
+                restored_months = MonthDraft(
+                    set(state.months("checked")),
+                    state.string("year"),
+                    state.string("start"),
+                    state.string("end"),
+                )
         if location is None and local_data.local_profile(profile):
             # 직전에 공유본을 보던 중이어도 새 고도 학습셋은 로컬 목록에서 선택한다.
             location = str(local)
@@ -429,7 +469,11 @@ def dashboard(
             REGION_LABELS.get(region_field.value, str(region_field.value))
         )
         if selected_profile and selected_profile.startswith("features-"):
-            keys = selected_profile.removesuffix(ESTIMATED_SUFFIX).removeprefix("features-").split("-")
+            keys = (
+                selected_profile.removesuffix(ESTIMATED_SUFFIX)
+                .removeprefix("features-")
+                .split("-")
+            )
             count = 1 if keys == ["base"] else len(keys) + 1
             groups = display_profile if count == 1 else f"기본 + {display_profile}"
             profile_display.set_text(f"{count}개 · {groups}")
@@ -650,8 +694,13 @@ def dashboard(
         .classes("w-full dashboard-panels")
     ):
         with ui.tab_panel(catalog_tab):
-            dataset_workspace(
-                drive, output_dir, region_field, training_datasets.refresh, set_source
+            catalog_snapshot = dataset_workspace(
+                drive,
+                output_dir,
+                region_field,
+                training_datasets.refresh,
+                set_source,
+                state=state,
             )
         with (
             ui.tab_panel(training_tab).mark("training-panel"),
@@ -756,7 +805,9 @@ def dashboard(
                     selection_metric = (
                         ui.select(
                             {key: key.upper() for key in SELECTION_METRICS},
-                            value="mae",
+                            value=state.string("metric")
+                            if state and state.string("metric") in SELECTION_METRICS
+                            else "mae",
                             label="모델 선택 지표",
                             on_change=update_summary,
                         )
@@ -844,6 +895,51 @@ def dashboard(
         ui.timer(0, refresh_collection, once=True)
     tabs.on_value_change(tab_changed)
 
+    if state:
+        run_title.set_value(state.string("title")[:RUN_TITLE_LIMIT])
+        run_description.set_value(state.string("description")[:RUN_DESCRIPTION_LIMIT])
+        tab = state.string("tab")
+        if not open_collection and tab in (
+            "catalog",
+            "training",
+            "validation",
+            "collection",
+            "workflow",
+            "simulation",
+        ):
+            tabs.set_value(tab)
+
+        def snapshot():
+            catalog = catalog_snapshot()
+            if catalog is None:
+                return None
+            custom = None
+            if settings.mode == "custom":
+                try:
+                    custom = settings.resolved()
+                except ValueError:
+                    return None
+            return dict(
+                **catalog,
+                configured=configured,
+                tab=tabs.value,
+                location=str(selected_dataset_root),
+                profile=selected_profile,
+                checked=sorted(month_draft.checked),
+                start=month_draft.start,
+                end=month_draft.end,
+                year=month_draft.year,
+                algorithm=settings.algorithm,
+                mode=settings.mode,
+                custom=custom,
+                trials=str(settings.trial_input),
+                metric=selection_metric.value,
+                title=run_title.value,
+                description=run_description.value,
+            )
+
+        state.track(snapshot)
+
     observed_training: TrainingStatus | None = None
 
     async def sync_training() -> None:
@@ -909,7 +1005,8 @@ def main() -> None:
     training_job = TrainingJob()
 
     @ui.page("/", reconnect_timeout=RECONNECT_SECONDS)
-    def page():
+    async def page():
+        state = await TabState.read("local")
         dashboard(
             drive,
             args.output_dir.resolve(),
@@ -917,6 +1014,7 @@ def main() -> None:
             args.workflow_dir.resolve(),
             args.tuning_dir.resolve(),
             training_job=training_job,
+            state=state,
         )
 
     ui.run(

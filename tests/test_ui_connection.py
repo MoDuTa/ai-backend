@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import logging
 
 from nicegui import core, ui
@@ -27,7 +27,11 @@ def test_reconnect_preserves_client_and_heartbeat(caplog):
             await asyncio.sleep(0)
             await _on_handshake(
                 "test-second",
-                dict(client_id=client.id, tab_id=user.tab_id, document_id=document),
+                {
+                    "client_id": client.id,
+                    "tab_id": user.tab_id,
+                    "document_id": document,
+                },
             )
             assert not client.is_deleted
             assert "재연결 성공" in caplog.text
@@ -73,3 +77,68 @@ def test_drive_timeout_keeps_saved_path(tmp_path, monkeypatch, caplog):
 
     asyncio.run(scenario())
 
+
+def test_tab_draft_restores_only_available_months(tmp_path, monkeypatch):
+    import json
+    import re
+
+    from ai_backend.ui.dashboard import dashboard
+    from ai_backend.ui.tab_state import TabState
+
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    from test_model_c_training import make_training_fixture
+
+    output, _ = make_training_fixture(tmp_path)
+    original = ui.run_javascript
+
+    def capture(code, **kwargs):
+        if code.startswith("sessionStorage.setItem"):
+            writes.append(code)
+        return original(code, **kwargs)
+
+    monkeypatch.setattr(ui, "run_javascript", capture)
+    draft = {
+        "configured": str(drive),
+        "drive": str(drive),
+        "tab": "training",
+        "location": str(output),
+        "profile": "features-base",
+        "checked": ["2024-01", "2023-12"],
+        "start": "2024-02",
+        "end": "2024-02",
+        "algorithm": "catboost",
+        "title": "복원",
+    }
+    writes = []
+
+    async def page():
+        state = await TabState.read("local")
+        dashboard(
+            drive,
+            output,
+            tmp_path / "models",
+            tmp_path / "jobs",
+            tmp_path / "studies",
+            state=state,
+        )
+
+    async def scenario():
+        async with user_simulation(page) as user:
+            user.javascript_rules[re.compile("return sessionStorage")] = lambda _: (
+                json.dumps(draft)
+            )
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=60)
+            await user.should_see("CatBoost")
+            await asyncio.sleep(0.55)
+            [title] = user.find(marker="run-title").elements
+            assert title.value == "복원"
+            [button] = user.find(kind=ui.button, content="학습 시작").elements
+            assert button.enabled
+            assert len(writes) == 1
+            assert "2023-12" not in writes[0]
+            assert "2024-01" in writes[0]
+
+    asyncio.run(scenario())
