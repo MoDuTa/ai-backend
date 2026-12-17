@@ -20,9 +20,9 @@ ai-backend/
 │  │  ├─ monthly_context.py       # 교통·행사 피처 집계
 │  │  ├─ monthly_quality.py       # 대여소·시각 키, 결측률, 정답 확보율 검사
 │  │  ├─ build_monthly_dataset.py # 월별 피처·정답 파일 생성
-│  │  └─ upgrade_targets.py       # 기존 월별 피처를 재사용해 90·120분 정답 생성
+│  │  └─ upgrade_targets.py       # 기존 월별 피처를 재사용해 120분 정답 생성
 │  ├─ training/         # 정답 생성, 학습 및 평가
-│  │  ├─ build_targets.py         # 최대 120분까지 30분 구간별 대여·반납 정답 생성
+│  │  ├─ build_targets.py         # 최대 120분까지 구간별 대여·반납 정답 생성
 │  │  ├─ model_c_data.py         # 월별 피처·정답 결합과 범주 인코딩
 │  │  ├─ model_c_metrics.py      # 대여·반납량 및 실측 재고 검증
 │  │  ├─ model_catalog.py        # 로컬·공유 Drive 모델 실행 탐색
@@ -71,10 +71,10 @@ ai-backend/
 
 1. `preprocessing/`에서 대여·반납 실적, 정각 실측 재고, 교통 승하차 및 문화행사 자료를 정리합니다.
 2. `features/`에서 0건과 결측을 구분하고 예측 기준 시각 이전 기록으로 평균 대여·반납량을 계산합니다. 월별 학습셋 생성에서는 달력·공휴일, 날씨, 주변 교통·행사·유동인구 정보를 선택해 대여소와 기준 시각에 연결합니다.
-3. `training/`에서 LightGBM·XGBoost·CatBoost·Random Forest 중 하나로 30분 구간마다 대여와 반납 모델을 각각 학습합니다. 최대 60분이면 4개, 120분이면 8개입니다. 현재 재고에 누적 예상 반납량을 더하고 누적 예상 대여량을 뺍니다. 정각 기준 60분·120분 예측은 시작·종료 실측 재고가 있을 때 평가합니다.
+3. `training/`에서 LightGBM·XGBoost·CatBoost·Random Forest 중 하나로 예측 구간마다 대여와 반납 모델을 각각 학습합니다. 최대 60분이면 4개, 120분이면 6개입니다. 현재 재고에 누적 예상 반납량을 더하고 누적 예상 대여량을 뺍니다. 정각 기준 60분·120분 예측은 시작·종료 실측 재고가 있을 때 평가합니다.
 4. 운영 단계에서는 `prediction/`에 최신 입력의 추론을, `flows/`에 정제·학습 실행과 10분 예측 주기를, `api/`에 예측 결과 조회를 연결할 계획입니다.
 
-모델 C의 구간과 대여·반납 정답 열 순서는 [prediction_horizons.py](src/ai_backend/training/prediction_horizons.py)에서 정의합니다. 내부 학습 함수는 최대 30·60·90·120분에 맞춰 모델을 2·4·6·8개 학습하며, 해당 구간의 정답 열이 모두 필요합니다. 월별 생성 CLI는 최대 120분까지 정답을 생성합니다. 화면, 학습 CLI, 성능 평가 및 자동 공유는 기존 최대 60분 구성을 사용합니다.
+모델 C의 구간과 대여·반납 정답 열 순서는 [prediction_horizons.py](src/ai_backend/training/prediction_horizons.py)에서 정의합니다. 월별 생성과 학습, 평가, 공유에서 같은 예측 구성을 사용합니다. 기본 60분은 30분씩 두 구간입니다. 최대 120분을 선택하면 두 번째 한 시간 전체의 대여량과 반납량을 예측하는 모델을 하나씩 추가합니다.
 
 ### Google Drive API 연결 확인
 
@@ -236,7 +236,7 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset `
 서울 **데이터 목록·생성**에서 월을 고른 뒤 **정답에 추정 0건 포함**을 선택할 수 있습니다. 기본값은 해제입니다. **워크플로우 실행**에서는 **학습·검증 정답에 추정 0건 포함**으로 요청한 모든 월에 같은 기준을 적용합니다.
 
 - 해제하면 기존 기준을 유지합니다. 운영·수집 근거 두 파일이 있으면 확인 구간을 사용하고, 없으면 10분 집계에 기록된 거래만 사용합니다.
-- 선택하면 기록된 거래와 [판정표 v1](#서울-10분-이용량과-0건-판정)의 `confirmed_zero`, `estimated_zero`를 합칩니다. `unknown`은 결측입니다. 0~30분, 30~60분 각각 연속 세 칸이 채워져야 대여·반납 정답을 만듭니다. 이후 관측을 사용한 판정은 피처에 반영하지 않습니다.
+- 선택하면 기록된 거래와 [판정표 v1](#서울-10분-이용량과-0건-판정)의 `confirmed_zero`, `estimated_zero`를 합칩니다. `unknown`은 결측입니다. 0~30분과 30~60분은 각각 연속 3칸, 60~120분은 연속 6칸이 채워져야 대여·반납 정답을 만듭니다. 이후 관측을 사용한 판정은 피처에 반영하지 않습니다.
 - 월말의 60분 정답에 다음 달 첫 50분의 집계를 사용하면 그달 판정표도 필요합니다. 다음 달 집계 자체가 없으면 자료가 부족한 구간의 정답은 결측으로 둡니다. 판정표가 없거나 정답에 쓰는 입력 버전과 다르면 생성을 중단합니다.
 - 선택한 결과는 `features-<조합>-estimated_zero_v1/YYYY-MM/`에 별도로 저장합니다. 학습 목록의 **추정 0건 포함** 표시와 상세 화면의 정답 기준을 확인하세요. 기존 기준과 추정 포함 기준은 한 번의 학습·검증에 섞을 수 없습니다. 서로 다른 기준의 성능은 같은 실측 표본에서 별도로 비교하세요.
 
@@ -251,7 +251,7 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 | 파일 | 내용 |
 | --- | --- |
 | `features.parquet` | 대여소·10분 예측 시각별 피처 |
-| `targets.parquet` | 선택한 정답 기준을 적용한 30분 구간별 대여·반납량 |
+| `targets.parquet` | 선택한 정답 기준을 적용한 구간별 대여·반납량 |
 | `manifest.json` | 학습셋 ID, 피처 조합, 최대 예측 시간(`max_minutes`), 정답 열(`target_columns`), 정답 기준(`target_basis`), 추정 0건 포함 여부, 생성 코드의 Git 커밋과 변경 여부, 입력 파일 경로와 SHA-256 |
 | `quality.json` | 피처 또는 유효 정답이 없는 날짜, 피처별 결측률, 정답별 유효 행 수와 전체 피처 행 대비 확보율 |
 
@@ -261,7 +261,7 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 
 **월별 정답 생성 CLI의 예측 시간**
 
-`--max-minutes`는 30·60·90·120 중 하나입니다. 기본 60분은 기존 경로와 열 이름을 유지합니다. 120분이면 0~30분, 30~60분, 60~90분, 90~120분 대여량과 반납량을 각각 저장합니다. 네 구간 중 한 구간에 10분 실적이 부족하면 해당 구간만 결측으로 둡니다. 예를 들어 23:50 기준 마지막 구간에는 다음 날 01:20·01:30·01:40 실적이 필요합니다.
+`--max-minutes`는 30·60·120 중 하나입니다. 기본 60분은 기존 경로와 열 이름을 유지합니다. 120분이면 0~30분, 30~60분, 60~120분 대여량과 반납량을 각각 저장합니다. 세 구간 중 한 구간에 10분 실적이 부족하면 해당 구간만 결측으로 둡니다. 예를 들어 23:50 기준 마지막 구간에는 다음 날 00:50부터 01:40까지 시작하는 10분 실적 6칸이 필요합니다.
 
 서울에서 기본 피처로 120분 정답을 포함한 월을 새로 생성하는 예시입니다.
 
@@ -269,15 +269,15 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2024-05 --max-minutes 120 --features
 ```
 
-대전은 먼저 같은 예측 시간으로 정답을 생성합니다. 60분은 `model_c_recorded_v1`, 그 외에는 폴더명에 `_30m`·`_90m`·`_120m`를 붙입니다. 첫 명령은 지정한 실적의 전체 기간을 새 폴더에 만듭니다. 이미 생성된 정답이 있으면 두 번째 명령만 실행합니다.
+대전은 먼저 같은 예측 시간으로 정답을 생성합니다. 60분은 `model_c_recorded_v1`, 그 외에는 폴더명에 `_30m`·`_120m-v2`를 붙입니다. 첫 명령은 지정한 실적의 전체 기간을 새 폴더에 만듭니다. 이미 생성된 정답이 있으면 두 번째 명령만 실행합니다.
 
 ```powershell
 $bike = Join-Path $drive 'regions/daejeon/processed/bike'
-uv run --locked python -m ai_backend.preprocessing.daejeon_targets --trips "$bike/rental_10min" --max-minutes 120 --output "$bike/targets/model_c_recorded_v1_120m"
+uv run --locked python -m ai_backend.preprocessing.daejeon_targets --trips "$bike/rental_10min" --max-minutes 120 --output "$bike/targets/model_c_recorded_v1_120m-v2"
 uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --region daejeon --month 2024-05 --max-minutes 120 --features
 ```
 
-60분 외의 결과는 출력 루트 아래 `horizon-<분>m/`에 분리합니다. 위 예시의 월별 출력은 서울 `data/training_sets/horizon-120m/features-base/2024-05/`, 대전 `data/training_sets/horizon-120m/regions/daejeon/features-base/2024-05/`입니다. 기존 월별 파일을 교체하지 않습니다.
+60분 외의 결과는 출력 루트 아래 `horizon-30m/` 또는 `horizon-120m-v2/`에 분리합니다. 위 예시의 월별 출력은 서울 `data/training_sets/horizon-120m-v2/features-base/2024-05/`, 대전 `data/training_sets/horizon-120m-v2/regions/daejeon/features-base/2024-05/`입니다. 기존 월별 파일을 교체하지 않습니다.
 
 **기존 60분 학습셋의 정답만 확장하기**
 
@@ -291,7 +291,7 @@ uv run --locked python -m ai_backend.features.upgrade_targets `
 ```
 
 - 서울은 원본의 실적 기록·운영 및 수집 확인·추정 0건 기준을 유지합니다. 대전은 원본 폴더를 `data/training_sets/regions/daejeon/features-base/2024-05`와 같이 지정합니다. 위에서 설명한 대전 확장 정답을 먼저 준비하세요.
-- `--max-minutes`는 90 또는 120(기본값)입니다. 새 월 폴더는 위의 월별 생성과 동일한 경로에 만듭니다. 피처 파일을 독립적으로 복사하므로 원본 피처 크기만큼 저장 공간이 추가로 필요합니다.
+- `--max-minutes`는 120으로 고정됩니다. 새 월 폴더는 위의 월별 생성과 동일한 경로에 만듭니다. 피처 파일을 독립적으로 복사하므로 원본 피처 크기만큼 저장 공간이 추가로 필요합니다.
 - 원본 학습셋 ID와 정답 기준이 필요합니다. 예측 시간 기록이 없는 이전 학습셋도 60분 정답 열과 체크섬이 일치하면 사용할 수 있습니다. 이전 60분 정답을 대여소·시각별로 대조하며, 추가 구간에만 유효한 정답이 있는 행도 보존합니다.
 - 새 `manifest.json`의 `target_upgrade`에 부모 학습셋 ID와 피처·정답 해시를 기록하고 `quality.json`을 다시 계산합니다. 기존 결과가 있거나 입력 판본이 달라지면 해당 월에서 중단합니다. 앞서 완료한 월은 유지되므로 재실행할 때는 남은 월만 지정합니다.
 
@@ -356,7 +356,7 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 
 대여소 기준판은 기준월 시작일과 게시 다음 날 중 늦은 날부터 사용합니다. 시간별 실황은 1시간 뒤부터 입력으로 사용합니다. 교통 피처는 선택한 월 시작 직전 56일의 같은 요일·시간대 평균입니다. 행사 피처는 행사일이 확인된 주변 일정의 당일 개수를 집계합니다. 일정 보관본은 당시 공개 시점 이력이 없어, 행사 피처를 사용한 평가에는 그 제약이 있습니다.
 
-월별 정답은 연속된 10분 구간 세 칸을 합산합니다. 공유 Drive의 `processed/bike/seoul/features/`에 `station_operation_intervals.parquet`과 `rental_collection_intervals.parquet`이 모두 있으면 [운영·수집 구간](#10분-이용량과-학습-정답)과 10분 집계 월 파일을 사용합니다. 두 근거로 확인된 빈 구간은 0건으로 채우고 미확인 구간은 결측으로 둡니다. 근거 파일이 빠져 있으면 집계에 실제로 기록된 구간만 사용합니다. 다음 달 집계 파일이 있으면 말일의 정답을 만들 때 다음 달 첫 50분(최대 120분 설정은 110분)까지 확인합니다. 기존 월별 학습셋을 다시 만들려면 다른 출력 폴더를 지정합니다.
+월별 정답은 0~30분, 30~60분마다 10분 실적 3칸을 합산하고 60~120분은 연속 6칸을 합산합니다. 공유 Drive의 `processed/bike/seoul/features/`에 `station_operation_intervals.parquet`과 `rental_collection_intervals.parquet`이 모두 있으면 [운영·수집 구간](#10분-이용량과-학습-정답)과 10분 집계 월 파일을 사용합니다. 두 근거로 확인된 빈 구간은 0건으로 채우고 미확인 구간은 결측으로 둡니다. 근거 파일이 빠져 있으면 집계에 실제로 기록된 구간만 사용합니다. 다음 달 집계 파일이 있으면 말일의 정답을 만들 때 다음 달 첫 50분(최대 120분 설정은 110분)까지 확인합니다. 기존 월별 학습셋을 다시 만들려면 다른 출력 폴더를 지정합니다.
 
 **학습** 탭에서 모델 C 한 번의 학습을 실행합니다. 먼저 상단 **최대 예측 시간**을 월별 생성 때와 동일하게 선택합니다. 워크플로우 탭과 원격 학습 요청은 각 화면에서 예측 시간을 지정합니다.
 
@@ -364,19 +364,23 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 | --- | ---: | --- | --- |
 | 30분 | 2 | 30분 | 없음 |
 | 60분 (기본값) | 4 | 30·60분 | 60분 |
-| 90분 | 6 | 30·60·90분 | 60분 |
-| 120분 | 8 | 30·60·90·120분 | 60·120분 |
+| 120분 | 6 | 30·60·120분 | 60·120분 |
 
 이전 월별 학습셋과 모델은 예측 시간 기록이 없으면 60분으로 읽습니다. 다른 시간을 선택하면 해당 시간의 월별 출력만 표시됩니다. 서울의 월별 생성·학습·검증과 대전의 월별 생성에 적용합니다. 이 브랜치의 대전 학습·검증 화면과 원격 대전 실행은 지원하지 않습니다.
 
-120분을 선택하면 행마다 네 구간의 대여 예측을 합쳐 120분 대여량을 구합니다. 반납도 같은 방식입니다. 관측된 네 구간 전부가 있어야 누적 오차에 반영합니다. 예를 들어 월 경계에서 마지막 구간의 정답만 빠진 행은 90분까지 평가할 수 있습니다. 누적 오차는 행별 합계와 실적의 차이로 계산합니다. 구간별 오차는 성능 검증의 개별 타깃 열에서 확인합니다.
+120분을 선택하면 행마다 세 구간의 대여 예측을 합쳐 120분 대여량을 구합니다. 반납도 같은 방식입니다. 관측된 세 구간 전부가 있어야 누적 오차에 반영합니다. 예를 들어 월 경계에서 마지막 구간의 정답만 빠진 행은 60분까지 평가할 수 있습니다. 누적 오차는 행별 합계와 실적의 차이로 계산합니다. 구간별 오차는 성능 검증의 개별 타깃 열에서 확인합니다.
+
+**기존 실험 파일 처리**
+이전 8개 모델 실험의 `horizon-120m/`은 그대로 보관합니다. 해당 폴더를 새 이름으로 바꾸면 정답 열이 맞지 않습니다. 기존 60분 월별 학습셋에서 `upgrade_targets`로 확장하거나 원본에서 새로 생성하세요. 60~120분 정답 열은 `target_rental_60_120`과 `target_return_60_120`입니다. 기존 90분 및 8개 모델용 120분 실행·Study는 새 구성으로 재개하지 않습니다.
+
+Optuna의 120분 Trial 한 번은 6개 모델을 평가합니다. MLflow에는 예측 시간별로 `two_target_mean`, `four_target_mean`, `six_target_mean` 아래에 구간별 모델 점수의 산술평균을 남깁니다. 120분 누적 이용량 MAE는 `rental_0_120`·`return_0_120`을 확인하세요.
 
 #### 120분 학습과 재개 예시
 
 서울에서 같은 피처 조합의 2024년 5월·6월을 120분으로 생성한 경우입니다. 학습·튜닝 CLI의 `--dataset-dir`에는 `features-*`의 바로 위 폴더를 지정합니다. 월별 생성·Prefect CLI에서는 학습셋 루트를 지정하면 시간별 하위 경로가 자동으로 붙습니다.
 
 ```powershell
-uv run --locked python -m ai_backend.training.train_model_c --dataset-dir data/training_sets/horizon-120m --profile features-base --train-months 2024-05 --validation-start 2024-06 --validation-end 2024-06 --max-minutes 120 --resume
+uv run --locked python -m ai_backend.training.train_model_c --dataset-dir data/training_sets/horizon-120m-v2 --profile features-base --train-months 2024-05 --validation-start 2024-06 --validation-end 2024-06 --max-minutes 120 --resume
 ```
 
 #### 학습 화면 사용 순서
@@ -395,13 +399,13 @@ uv run --locked python -m ai_backend.training.train_model_c --dataset-dir data/t
 
 **기간 마지막 날의 구간별 정답 처리**
 
-| 예측 시각(KST) | 0~30분 | 30~60분 | 60~90분 | 90~120분 |
-| --- | --- | --- | --- | --- |
-| 22:00 | 사용 | 사용 | 사용 | 사용 |
-| 22:30 | 사용 | 사용 | 사용 | 제외 |
-| 23:00 | 사용 | 사용 | 제외 | 제외 |
-| 23:20 | 사용 | 제외 | 제외 | 제외 |
-| 23:40 | 제외 | 제외 | 제외 | 제외 |
+| 예측 시각(KST) | 0~30분 | 30~60분 | 60~120분 |
+| --- | --- | --- | --- |
+| 22:00 | 사용 | 사용 | 사용 |
+| 22:10 | 사용 | 사용 | 제외 |
+| 23:00 | 사용 | 사용 | 제외 |
+| 23:20 | 사용 | 제외 | 제외 |
+| 23:40 | 제외 | 제외 | 제외 |
 
 각 구간은 끝 시각을 포함하지 않으므로 자정에 정확히 끝나면 사용할 수 있습니다. 기간을 넘는 정답은 임시 학습 파일에서만 `NULL`로 처리합니다. 관측된 0건은 유지하며, 모든 정답이 결측인 행만 제외합니다. 60분 누적 오차는 같은 방향의 두 구간 정답이 모두 있는 행으로 계산합니다. 표는 이용량 정답 기준이며 정각 재고 평가는 기간 안에서 시작·종료 재고를 모두 관측한 경우에만 가능합니다.
 
@@ -409,7 +413,7 @@ uv run --locked python -m ai_backend.training.train_model_c --dataset-dir data/t
 
 같은 실행에서 사용하는 모든 학습·검증 월의 `manifest.json`에 같은 `target_basis`가 있어야 합니다. 기준이 다르거나 확인할 수 없으면 해당 월을 표시하고 실행을 중단합니다. 결과 모델의 manifest에도 사용한 정답 기준을 저장합니다.
 
-실행마다 `data/models/model_c/run-*/`에 모델 2~8개(LightGBM은 `.txt`, XGBoost는 `.ubj`, CatBoost는 `.cbm`, Random Forest는 `.skops`), 피처 순서와 범주 인코딩의 `manifest.json`, 월별·전체 대여·반납 지표의 `metrics.json`을 저장합니다. `--models-dir`로 저장 위치를 변경할 수 있습니다.
+실행마다 `data/models/model_c/run-*/`에 모델 2·4·6개(LightGBM은 `.txt`, XGBoost는 `.ubj`, CatBoost는 `.cbm`, Random Forest는 `.skops`), 피처 순서와 범주 인코딩의 `manifest.json`, 월별·전체 대여·반납 지표의 `metrics.json`을 저장합니다. `--models-dir`로 저장 위치를 변경할 수 있습니다.
 
 **성능 검증** 탭에서 설정 모델 폴더 또는 공유 Drive의 `bike-ai/models/<알고리즘>/run-*/` 번들을 고릅니다. **일반 재검증**은 학습에 사용한 마지막 월 이후의 자료에서 실행할 수 있습니다. **독립 테스트**는 모델과 설정 선택에 사용한 마지막 검증 월까지 지난 자료에서만 실행합니다. 예를 들어 1~6월 학습, 7~8월 검증이면 8월은 재검증할 수 있고 독립 테스트는 9월부터 가능합니다.
 
@@ -588,7 +592,7 @@ uv run --locked python scripts/benchmark_random_forest.py --profile $profileId -
 
 페이지를 다시 열었을 때는 **튜닝 이력 → 저장된 Study → 결과 열기**로 진행 상황이나 완료 결과를 조회합니다. 남은 Trial이 있는 로컬 Study는 **이어 실행**을 누르면 저장된 데이터 버전·기간·탐색 설정·시간 제한으로 남은 횟수만 실행합니다. 예를 들어 목표 20개 중 5개를 마쳤다면 같은 Study에 15개를 이어 기록합니다. **튜닝 시작**은 새 Study를 생성합니다. 기본 폴더는 `data/optuna`입니다. CLI에서 다른 저장 폴더를 사용했다면 대시보드 실행 시 `--tuning-dir <폴더>`를 지정합니다.
 
-기존 월별 학습셋에서 알고리즘 하나를 선택하고 모든 대여·반납 모델에 함께 적용할 설정을 찾습니다. 학습·검증 월을 한 번 준비해 모든 Trial이 동일한 피처, 정답, 범주 사전을 사용합니다. 3 Trial의 탐색 비용은 60분 기준 최대 12회, 120분 기준 최대 24회입니다. 추천 설정으로 최종 번들을 만들 때 각각 4회, 8회를 별도로 학습합니다.
+기존 월별 학습셋에서 알고리즘 하나를 선택하고 모든 대여·반납 모델에 함께 적용할 설정을 찾습니다. 학습·검증 월을 한 번 준비해 모든 Trial이 동일한 피처, 정답, 범주 사전을 사용합니다. 3 Trial의 탐색 비용은 60분 기준 최대 12회, 120분 기준 최대 18회입니다. 추천 설정으로 최종 번들을 만들 때 각각 4회, 6회를 별도로 학습합니다.
 
 아래는 로컬 학습셋에 `features-base`의 2024년 1~3월이 있을 때 1~2월로 학습하고 3월 MSE로 순위를 매기는 PowerShell 예시입니다. `--dataset-dir`에는 공유 Drive의 `training_sets` 경로도 지정할 수 있습니다.
 
@@ -857,7 +861,7 @@ uv run --locked python -m ai_backend.preprocessing.daejeon_targets `
 ```
 
 - 공유 결과는 대전 지역의 `processed/bike/targets/model_c_recorded_v1/YYYY-MM/targets.parquet`입니다. 키는 `station_no × prediction_at_kst`입니다. 08:30 행에는 08:30~09:00과 09:00~09:30의 대여·반납 건수가 각각 들어갑니다. 각 구간은 시작 시각을 포함합니다.
-- `recorded` 기준에서는 해당 구간의 10분 실적 세 칸이 모두 있어야 합니다. 기록된 대여 0건이나 반납 0건은 유지합니다. 칸이 비었거나 도시 전체 대여 공백과 겹치면 해당 30분만 NULL입니다. 모든 구간이 미확인이면 행을 생략합니다. 피처와 결합할 때 타깃별 유효 행을 사용하고 미확인 정답을 0으로 바꾸지 않습니다.
+- `recorded` 기준에서는 해당 구간의 10분 실적(30분 구간은 3칸, 60분 구간은 6칸)이 모두 있어야 합니다. 기록된 대여 0건이나 반납 0건은 유지합니다. 칸이 비었거나 도시 전체 대여 공백과 겹치면 해당 구간만 NULL입니다. 모든 구간이 미확인이면 행을 생략합니다. 피처와 결합할 때 타깃별 유효 행을 사용하고 미확인 정답을 0으로 바꾸지 않습니다.
 - 같은 분할에서만 다음 달 첫 50분(최대 120분 설정은 110분)까지 읽습니다. 학습(~2025-06), 검증(2025-07~12), 독립 테스트(2026-01~06), 보류(2026-07~10) 사이로 정답이 넘어가지 않습니다. 월별 manifest에 기준·입력 해시·타깃별 유효 수와 0건 수·평균을 남깁니다.
 - `training_coverage.json`은 학습 월에 한해 예측 시각의 시간대와 전월 이용량 수준별 표본을 제공합니다. 분모는 해당 월에 실적 또는 정답이 있는 대여소의 달력상 10분 칸입니다. 실제 운영시간 대비 비율을 구하려면 별도의 운영 이력이 필요합니다.
 

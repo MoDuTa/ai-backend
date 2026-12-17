@@ -70,7 +70,20 @@ def test_extended_training_and_publishing(tmp_path, monkeypatch):
     folder = Path(flow.validate_and_publish.fn(job, req, datasets))
     model = read_model_run(folder, "공유 Drive")
     assert model.horizon.max_minutes == 120 and len(model.files) == 6
-    assert read_run_export(folder)["params"]["model_count"] == "6"
+    export = read_run_export(folder)
+    assert export["params"]["model_count"] == "6"
+    assert "validation/six_target_mean/mae" in export["metrics"]
+    assert "validation/four_target_mean/mae" not in export["metrics"]
+    assert "validation/rental_0_120/mae" in export["metrics"]
+    assert "validation/rental_0_90/mae" not in export["metrics"]
+    assert set(model.files) == {
+        "rental_0_30",
+        "return_0_30",
+        "rental_30_60",
+        "return_30_60",
+        "rental_60_120",
+        "return_60_120",
+    }
 
 
 def test_interrupted_six_model_bundle_resumes_then_scores_independent_month(

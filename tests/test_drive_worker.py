@@ -467,6 +467,20 @@ def test_drive_request_uses_120_minute_inputs_and_checks_all_six_artifacts(pc):
     final["sha256Checksum"] = digest
     assert restart(pc).poll() == "succeeded"
     assert pc.store.get(pc.id, request.job_id)[1].progress == 100
+    fit_updates = [
+        json.loads(b)
+        for b in pc.store.memory.contents.values()
+        if "학습 중" in json.loads(b).get("message", "")
+    ]
+    assert sorted({item["progress"] for item in fit_updates}) == [
+        10,
+        22,
+        34,
+        46,
+        58,
+        70,
+    ]
+    assert any("6/6" in item["message"] for item in fit_updates)
 
 
 def test_reject_retired_horizon_on_new_request():
