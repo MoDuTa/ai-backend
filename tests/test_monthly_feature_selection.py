@@ -2034,3 +2034,40 @@ def test_weather_workflow_publishes_beside_legacy_month(work_dir):
         assert (root / "features-weather" / month / "manifest.json").read_text() == '{"policy":"old"}'
         current = root / request.profile / month / "manifest.json"
         assert json.loads(current.read_text(encoding="utf8"))["dataset_id"] == dataset_id
+
+
+@pytest.mark.parametrize("has_precipitation", [False, True])
+def test_default_cli_keeps_legacy_month_out_of_new_weather_profile(
+    work_dir, monkeypatch, has_precipitation
+):
+    import sys
+
+    from ai_backend.features.registry import DEFAULT_FEATURES
+
+    drive, out = work_dir / "drive", work_dir / "output"
+    write_fixture(drive)
+    old = out / "2024-04"
+    old.mkdir(parents=True)
+    for name in ("features.parquet", "targets.parquet"):
+        (old / name).write_bytes(b"old")
+    if has_precipitation:
+        with gzip.open(
+            fixture_path(drive, PRECIPITATION_FILES.format(year=2024)), "wt", encoding="utf-8"
+        ) as stream:
+            stream.write("observed_at_kst,nx,ny,precipitation_type\n2024-05-06T06:00:00+09:00,60,127,0\n")
+    monkeypatch.setattr(sys, "argv", [
+        "build_monthly_dataset", "--drive-root", str(drive),
+        "--output-dir", str(out), "--month", "2024-05",
+    ])
+    monthly_builder.main()
+    profile = feature_profile(DEFAULT_FEATURES)
+    assert profile.endswith("-wx2")
+    profiles = output_profiles(out)
+    assert set(profiles["legacy"]) == {"2024-04"}
+    assert (old / "features.parquet").read_bytes() == b"old"
+    features, _ = profiles[profile]["2024-05"]
+    meta = json.loads(features.with_name("manifest.json").read_text(encoding="utf-8"))
+    assert meta["feature_groups"] == list(DEFAULT_FEATURES)
+    assert meta["missing_optional_groups"] == ([] if has_precipitation else ["precipitation"])
+    assert meta["weather_fallback"]["policy"] == "seoul_hourly_repair_v2"
+    assert profile != feature_profile(("holidays", "weather"))

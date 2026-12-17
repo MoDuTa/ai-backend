@@ -279,7 +279,7 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 
 보유 목록에서 생성된 학습셋을 선택하면 품질과 입력 버전을 확인할 수 있습니다. 이미 만든 로컬 학습셋을 공유하거나 자동 공유를 다시 시도하려면 상세 화면에서 **Drive에 공유**를 누릅니다. 같은 조합·월에 다른 공유본이 있으면 기존 공유본과 로컬 결과를 보존하고 오류를 표시합니다. CLI에서는 `uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "<경로>" --month 2024-05 --features weather subway events`로 실행합니다. CLI에서 공유 Drive에 직접 저장하려면 `--output-dir`로 `bike-ai/training_sets` 경로를 지정합니다.
 
-`--features` 없이 CLI를 실행하면 기존 기본 피처와 기존 월별 경로를 사용합니다. `--features`만 넣으면 필수 입력과 기본 달력 피처로 생성합니다.
+`--features`를 생략하면 서울 기본 조합은 `features-holidays-weather-precipitation-wx2/YYYY-MM/`에 생성합니다. 강수형태 원본이 없는 달에는 해당 열을 NULL로 유지하고 명세의 `missing_optional_groups`에 기록합니다. 예전 버전의 월별 폴더는 그대로 조회할 수 있습니다. `--features`만 넣으면 필수 입력과 기본 달력 피처로 생성합니다.
 
 **월별 정답 생성 CLI의 예측 시간**
 

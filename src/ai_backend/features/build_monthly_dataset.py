@@ -414,10 +414,10 @@ def build_monthly_dataset(
     # 기존 60분 학습·공유 목록과 다른 정답 구성이 섞이지 않게 분리한다.
     output_dir = horizon.dataset_root(output_dir)
     parent = regional_output(output_dir, region)
-    if not legacy or include_estimated_zeros:
-        parent /= feature_profile(
-            selected, include_estimated_zeros=include_estimated_zeros
-        )
+    # 기본 호출도 같은 기상 정책 경로에 쓴다. 강수형태 자료가 없는 달에도
+    # 기본 스키마는 NULL 열을 포함하므로 명시적으로 강수형태를 뺀 조합과 구분한다.
+    groups = DEFAULT_FEATURES if legacy else selected
+    parent /= feature_profile(groups, include_estimated_zeros=include_estimated_zeros)
     destination = parent / month
     if destination.exists():
         raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
@@ -582,7 +582,8 @@ def build_monthly_dataset(
             "dataset_id": dataset_id,
             "code": code_version(),
             "quality_file": "quality.json",
-            "feature_groups": selected,
+            "feature_groups": groups,
+            "missing_optional_groups": [key for key in groups if key not in selected],
             "local_only": local_only,
             "rental_profile": rental_info,
             "usual_pf": pf_metadata(inputs.files["usual_pf"], inputs.start)
