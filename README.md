@@ -29,6 +29,9 @@ ai-backend/
 │  │  ├─ run_history.py          # 로컬 MLflow 실행 기록과 Drive 공유
 │  │  ├─ evaluate_model_c.py     # 저장된 모델로 월별 데이터 재검증
 │  │  ├─ train_model_c.py        # 모델 C 학습·검증
+│  │  ├─ worker_process.py       # 타깃별 워커 실행·진행률 전달·종료 확인
+│  │  ├─ target_worker.py        # LightGBM·XGBoost·Random Forest 단일 모델 학습
+│  │  ├─ catboost_worker.py      # CatBoost 전용 Pool 학습
 │  │  ├─ model_artifacts.py      # 타깃별 중간 저장·무결성 확인과 실행 폴더 확정
 │  │  ├─ worker_model.py         # 공유 입력 버전 확인, 모델 C 실행과 결과 게시
 │  │  ├─ study_sharing.py        # 완료 Study의 Drive 게시·검증·조회
@@ -429,6 +432,12 @@ CLI에서도 같은 기능을 실행할 수 있습니다. 예를 들어 기본 �
 uv run --locked python -m ai_backend.training.train_model_c --profile features-base --train-months 2024-01 --validation-start 2024-02 --validation-end 2024-02
 ```
 
+#### 모델별 순차 학습과 메모리
+
+웹·CLI·Prefect의 최종 학습은 대여·반납 모델마다 새 프로세스를 하나씩 실행합니다. LightGBM·XGBoost·Random Forest 워커는 부모가 준비한 로컬 Parquet 경로와 범주 사전, 설정을 받아 해당 타깃에 유효한 행만 읽습니다. CatBoost는 기존 TSV와 전용 워커를 사용합니다. 모든 워커는 같은 PC의 실행 잠금을 공유합니다. 타깃마다 현재 설치된 코드를 새로 읽으므로 학습 도중에는 코드를 교체하지 마세요. 업데이트 후에는 실행 중이던 대시보드와 PC Worker를 재시작하세요.
+
+워커가 종료되고 모델 저장과 완료 기록이 끝난 뒤 다음 타깃을 시작합니다. 이전 모델의 학습 행렬과 학습기 메모리가 다음 모델을 학습하는 동안 남지 않습니다. 프로세스 시작 비용이 있어 작은 데이터에서는 시간이 늘어날 수 있습니다. 한 모델을 학습할 수 있는 메모리는 여전히 필요합니다. 현재 검증 단계에서는 완료된 모델들을 함께 불러옵니다. Optuna 탐색 후보는 기존 방식으로 학습하며 추천 설정의 최종 학습에 위 절차를 적용합니다.
+
 #### 모델별 중간 저장
 
 네 알고리즘 모두 대여·반납 모델 하나가 완성될 때마다 모델 폴더 아래 `.partial/<실행 ID>-<시도별 임의값>/bundle/`에 저장합니다. 시도 폴더의 `progress.json`에서 학습 조건과 타깃 순서, `completed`에 기록된 파일명·바이트 수·SHA-256을 확인할 수 있습니다. 예를 들어 3번째 모델 학습 중 종료되면 1·2번째 모델 파일과 완료 기록이 남습니다.
@@ -524,7 +533,9 @@ $months = 1..12 | ForEach-Object { '2022-{0:D2}' -f $_ }
 uv run --locked python scripts/benchmark_random_forest.py --profile $profileId --train-months $months --validation-month 2023-01 --rounds 4
 ```
 
-서울 로컬 학습셋의 피처 14개로 측정한 예입니다. Windows RAM 16GB, Python 3.13, scikit-learn 1.9.1, DuckDB 제한 1GB에서 실행했습니다. 학습 시간에는 데이터 준비, 검증과 모델 저장이 포함됩니다.
+측정 JSON에서 `sampled_peak_rss_bytes`는 부모, `sampled_worker_peak_rss_bytes`는 하위 프로세스 전체, `sampled_combined_peak_rss_bytes`는 같은 시점의 부모와 하위 프로세스 RSS 합계 중 단계별 최댓값입니다. 여러 프로세스가 공유하는 메모리는 중복 집계될 수 있습니다. Windows의 `windows_peak_working_set_bytes`는 부모만 포함합니다.
+
+아래는 타깃별 프로세스 분리 전에 서울 로컬 학습셋의 피처 14개로 측정한 예입니다. Windows RAM 16GB, Python 3.13, scikit-learn 1.9.1, DuckDB 제한 1GB에서 실행했습니다. 학습 시간에는 데이터 준비, 검증과 모델 저장이 포함됩니다.
 
 | 학습 → 검증 | 모델당 트리 | 모델당 학습 행(앞 30분 / 뒤 30분) | 프로세스 최대 작업 집합 | 학습 / 재검증 | 모델 4개 합계 |
 | --- | ---: | ---: | ---: | ---: | ---: |

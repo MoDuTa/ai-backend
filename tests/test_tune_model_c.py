@@ -178,7 +178,7 @@ def test_refit_rejects_mismatched_settings_labels_and_dataset_versions(
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     monkeypatch.setattr(
         model_training,
-        "fit_model_c",
+        "_fit_targets",
         lambda *args, **kw: pytest.fail("입력 변경 후 모델 학습"),
     )
     datasets_with_changed_hash = [

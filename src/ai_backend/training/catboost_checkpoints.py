@@ -54,7 +54,7 @@ class CatBoostCheckpoints:
                 stage = event["stage"]
                 if stage not in {"sample", "worker_exit", "failed"}:
                     phase = stage
-                if stage == "worker_started":
+                if stage in {"worker_started", "worker_ready"} and "pid" in event:
                     try:
                         worker = psutil.Process(event["pid"])
                     except psutil.NoSuchProcess:

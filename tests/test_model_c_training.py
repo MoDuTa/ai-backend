@@ -1596,7 +1596,7 @@ def test_training_failure_history_includes_validation_and_fit_errors(
                 tracking_dir=tracking,
                 run_id="run-20240101-000000-00000001",
             )
-        monkeypatch.setattr(lgb, "train", fail_fit)
+        monkeypatch.setattr("ai_backend.training.train_model_c.run_worker", fail_fit)
         with pytest.raises(lgb.basic.LightGBMError, match="테스트 학습 오류"):
             train_model_c(
                 datasets,
