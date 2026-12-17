@@ -248,3 +248,34 @@ def test_logout_during_prepare_blocks_publication(queue, monkeypatch):
             assert not queue.requests
 
     asyncio.run(interact())
+
+
+def test_remote_draft_filters_unavailable_months_without_submitting(queue):
+    from ai_backend.ui.tab_state import TabState
+
+    async def scenario():
+        page = partial(
+            dashboard,
+            TrainingService(("desktop", "laptop")),
+            lambda: "member@example.com",
+            state=TabState(
+                "remote.test",
+                {
+                    "worker": "laptop",
+                    "profile": PROFILE,
+                    "train": ["2024-01", "2022-03"],
+                    "validate": ["2024-03"],
+                },
+            ),
+        )
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.", retries=50)
+            [worker] = user.find(kind=ui.select, content="실행 PC").elements
+            [train] = user.find(marker="request-train").elements
+            [validate] = user.find(marker="request-validate").elements
+            assert worker.value == "laptop"
+            assert train.value == ["2024-01"] and validate.value == ["2024-03"]
+            assert not queue.requests
+
+    asyncio.run(scenario())

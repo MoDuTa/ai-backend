@@ -182,3 +182,72 @@ def test_validation_survives_deleted_page_and_blocks_duplicates():
             assert not job.running and len(calls) == 1
 
     asyncio.run(scenario())
+
+
+def test_reconnect_does_not_repeat_catalog_scan(tmp_path, monkeypatch, caplog):
+    from ai_backend.ui.tab_state import TabState
+
+    drive = tmp_path / "drive"
+    (drive / "regions" / "daejeon").mkdir(parents=True)
+    scans = []
+    original = data_workspace.list_datasets
+    finished = asyncio.Event()
+    writes = []
+
+    def scan(root, *args, **kwargs):
+        scans.append((root, kwargs.get("region")))
+        return original(root, *args, **kwargs)
+
+    monkeypatch.setattr(data_workspace, "list_datasets", scan)
+    monkeypatch.setattr(ui, "run_javascript", writes.append)
+
+    def page():
+        watch_connection()
+        data_workspace.dataset_workspace(
+            drive,
+            tmp_path / "sets",
+            ui.select(["seoul"], value="seoul", label="지역"),
+            lambda _: None,
+            lambda _, __, labels: finished.set() if labels is not None else None,
+            state=TabState("local", {"region": "daejeon"}),
+        )
+
+    async def wait_scan():
+        await asyncio.wait_for(finished.wait(), 5)
+        finished.clear()
+
+    async def scenario():
+        async with user_simulation(page) as user:
+            client = await user.open("/")
+            await wait_scan()
+            socket, document = next(iter(client._socket_to_document_id.items()))
+            client.handle_disconnect(socket)
+            await _on_handshake(
+                "test-return",
+                {
+                    "client_id": client.id,
+                    "tab_id": user.tab_id,
+                    "document_id": document,
+                },
+            )
+            await asyncio.sleep(0.25)
+            assert scans == [(drive, "daejeon")]
+            user.find(kind=ui.button, content="목록 새로고침").click()
+            await wait_scan()
+            [region] = user.find(kind=ui.select, content="지역").elements
+            with client:
+                region.set_value("seoul")
+            await wait_scan()
+            assert scans == [(drive, "daejeon"), (drive, "daejeon"), (drive, "seoul")]
+            saved = writes.copy()
+            [path] = user.find(
+                kind=ui.input, content="공유 Drive의 bike-ai 폴더"
+            ).elements
+            with client:
+                path.set_value(str(tmp_path / "missing"))
+            user.find(kind=ui.button, content="목록 새로고침").click()
+            await wait_scan()
+            assert scans[-1][0] is None and writes == saved
+            assert "Drive 목록 조회 실패" in caplog.text
+
+    asyncio.run(scenario())
