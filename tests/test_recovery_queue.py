@@ -1,5 +1,6 @@
 """공유 서버의 수동 복구 제한과 정기 기상 복구의 파일 경계를 확인한다."""
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime, timedelta
@@ -307,6 +308,74 @@ def test_confirmed_run_deleted_after_restart_keeps_cooldown(api, monkeypatch):
     later = datetime.now(KST) + timedelta(minutes=10)
     monkeypatch.setattr(recovery_queue, "datetime", Mock(now=Mock(return_value=later)))
     assert submit().run_id == 2
+
+
+def test_remote_status_saves_completion_before_actions_history_is_deleted(
+    api, monkeypatch, memory
+):
+    from ai_backend.ui.remote_dashboard import collection_call
+
+    runs, posts = api
+    ticket = submit()
+    runs.append(entry(ticket.run_id, TODAY, posts[0]["operator_key"], "in_progress"))
+    original = client._request
+
+    def request(url, payload=None):
+        if url == "/runs/1":
+            if not runs:
+                raise ValueError("HTTP 404")
+            return dict(runs[0], run_attempt=1, conclusion="success")
+        return original(url, payload)
+
+    async def io(function, *args):
+        return function(*args)
+
+    def poll():
+        return asyncio.run(
+            collection_call(io, ADMIN, TEAM, client.status, ticket.run_id)
+        )
+
+    def markers():
+        return [v for v in memory.items.values() if v["name"].startswith("completed-")]
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(client, "_artifacts", lambda path: {"recovery-1-1": {"id": 1}})
+    monkeypatch.setattr(client, "_report", lambda file: {"groups": {}})
+    assert poll()[1] is None
+    runs[0]["status"] = "completed"
+    assert client.status(ticket.run_id)[1] == {"groups": {}}
+    assert not markers()  # 진행 중 조회와 로컬 화면은 Drive에 완료를 기록하지 않는다.
+    for _ in range(2):
+        assert poll()[1] == {"groups": {}}
+    assert len(markers()) == 1
+
+    # 이후 접수 없이 이력이 삭제되고 웹 서버까지 재시작한 경우
+    runs.clear()
+    monkeypatch.setattr(client, "REMOTE_QUEUE", RecoveryQueue())
+    with pytest.raises(ValueError, match="5분"):
+        submit()
+    later = datetime.now(KST) + timedelta(minutes=6)
+    monkeypatch.setattr(recovery_queue, "datetime", Mock(now=Mock(return_value=later)))
+    assert submit().run_id == 2
+    assert len(posts) == 2
+
+
+def test_expired_report_retires_only_the_queried_run(api, monkeypatch):
+    _, posts = api
+    submit()
+    yesterday = TODAY - timedelta(days=1)
+    submit(yesterday, OTHER)
+    run = entry(1, TODAY, posts[0]["operator_key"], "completed", minutes=6)
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "_request", Mock(return_value=dict(run, run_attempt=1)))
+        patch.setattr(
+            client, "_artifacts", lambda path: {"recovery-1-1": {"expired": True}}
+        )
+        with pytest.raises(ValueError, match="만료"):
+            client.status(1, client.REMOTE_QUEUE)
+
+    assert submit(yesterday, OTHER).duplicate
+    assert submit().run_id == 3
 
 
 def test_confirmed_old_run_deleted_is_not_requeried(api, monkeypatch):

@@ -187,6 +187,8 @@ async def collection_call(io, email, operators, function, *args):
     if function is recovery_client.dispatch:
         start, end = args
         args = (start, end, email, operators)
+    elif function is recovery_client.status:
+        args = (*args, recovery_client.REMOTE_QUEUE)
     try:
         return await io(function, *args)
     except DriveError as exc:

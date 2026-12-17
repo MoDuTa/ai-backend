@@ -136,6 +136,15 @@ class RecoveryQueue:
     def __init__(self):
         self.lock = Lock()
 
+    def record_completion(self, run_id, created):
+        # 신규 접수와 여러 화면의 완료 조회가 같은 기록을 중복 저장하지 않게 한다.
+        with self.lock, open_store() as store:
+            journal = RecoveryJournal(store)
+            for item, _, _ in journal.entries(
+                {}, datetime.now(KST) - COOLDOWN, only_run_id=run_id
+            ):
+                journal.complete(item, run_id, created)
+
     def submit(self, request, workflow, token, start, end, email, operators):
         # 단일 웹 프로세스의 여러 세션이 동시에 목록을 읽고 둘 다 제출하지 않게 한다.
         with self.lock, open_store() as store:

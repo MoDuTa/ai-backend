@@ -72,7 +72,7 @@ class RecoveryJournal:
             created=stamp,
         )
 
-    def entries(self, listed, cooldown_before):
+    def entries(self, listed, cooldown_before, *, only_run_id=None):
         pending, replies, completed = {}, {}, {}
         for file in self.store._children(self.folder):
             props = file.get("appProperties") or {}
@@ -104,6 +104,11 @@ class RecoveryJournal:
             group[key] = file
         for key, file in pending.items():
             reply = replies.get(key)
+            # 단건 상태 조회에서는 이 실행 ID로 접수가 확인된 요청만 읽는다.
+            if only_run_id is not None and (
+                not reply or reply["appProperties"]["run"] != str(only_run_id)
+            ):
+                continue
             run_id = None
             if reply:
                 props = reply["appProperties"]
@@ -120,7 +125,11 @@ class RecoveryJournal:
                     if run_id != finished_id:
                         raise DriveError("복구 완료 실행 ID가 일치하지 않습니다.")
                     # 목록에 남아 있는 재실행은 Actions 상태가 우선이다.
-                    if run_id in listed or created <= cooldown_before:
+                    if (
+                        only_run_id is not None
+                        or run_id in listed
+                        or created <= cooldown_before
+                    ):
                         continue
                 elif run_id in listed and listed[run_id].state != "completed":
                     continue

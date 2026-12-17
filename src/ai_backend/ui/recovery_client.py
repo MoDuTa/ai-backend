@@ -183,8 +183,9 @@ def _previous_part(files, run_id, attempt, part, current):
     raise ValueError(f"같은 계획의 성공한 {label} 복구 보고서가 없습니다.")
 
 
-def status(run_id):
-    path = f"/runs/{int(run_id)}"
+def status(run_id, queue: RecoveryQueue | None = None):
+    run_id = int(run_id)
+    path = f"/runs/{run_id}"
     run = _request(path)
     if run["status"] != "completed":
         return (
@@ -192,8 +193,15 @@ def status(run_id):
             if run["status"] == "in_progress"
             else "GitHub 실행 대기 중"
         ), None
+    if queue is not None:
+        # 보고서 만료나 다운로드 오류와 관계없이 실행 자체는 종료됐다.
+        if int(run["id"]) != run_id:
+            raise ValueError("복구 실행 ID를 확인하세요.")
+        queue.record_completion(
+            run_id, datetime.fromisoformat(run["created_at"]).astimezone(KST)
+        )
     attempt = int(run["run_attempt"])
-    name = f"recovery-{int(run_id)}-{attempt}"
+    name = f"recovery-{run_id}-{attempt}"
     files = _artifacts(path)
     period_file = files.get(name)
     recent_file = files.get(name + "-recent")
