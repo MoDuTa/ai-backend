@@ -214,7 +214,7 @@ def upgrade_targets(
     initial = file_versions(source_files)
     original = _read_source(source, horizon)
     region = original.get("region", SEOUL)
-    parent = regional_output(output_dir / f"horizon-{horizon.max_minutes}m", region)
+    parent = regional_output(horizon.dataset_root(output_dir), region)
     if source.parent.name.startswith("features-"):
         parent /= source.parent.name
     destination = parent / source.name

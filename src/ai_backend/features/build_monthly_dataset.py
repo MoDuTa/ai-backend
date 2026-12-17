@@ -287,7 +287,9 @@ def write_features(
     )
     order = " ORDER BY s.station_no, t.prediction_at_kst"
     if not recent_keys and not neighbors:
-        db.sql(query + order, params=query_params).write_parquet(str(output), compression="zstd")
+        db.sql(query + order, params=query_params).write_parquet(
+            str(output), compression="zstd"
+        )
         return
 
     # 최근 실적은 월 수백만 행입니다. 번호순으로 나눠 조인하고 한 파일에
@@ -301,7 +303,7 @@ def write_features(
     writer = None
     try:
         for index in range(0, len(numbers), batch_size):
-            group = numbers[index:index + batch_size]
+            group = numbers[index : index + batch_size]
             bounds = [group[0][0], group[-1][0]]
             rows = db.sql(
                 query + " AND s.station_no BETWEEN ? AND ?" + order,
@@ -343,13 +345,19 @@ def build_monthly_dataset(
     legacy = features is None and not daejeon
     requested = DEFAULT_FEATURES if legacy else (features or ())
     inputs = find_month_inputs(
-        drive, month, custom_keys=requested, region=region,
+        drive,
+        month,
+        custom_keys=requested,
+        region=region,
         check_status=include_estimated_zeros,
         horizon=horizon,
     )
-    labels = DAEJEON_LABELS if daejeon else FEATURE_LABELS | {
-        key: recipe.label for key, recipe in inputs.custom.items()
-    }
+    labels = (
+        DAEJEON_LABELS
+        if daejeon
+        else FEATURE_LABELS
+        | {key: recipe.label for key, recipe in inputs.custom.items()}
+    )
     if unknown := set(requested) - labels.keys():
         raise ValueError(f"지원하지 않는 피처입니다. {', '.join(sorted(unknown))}")
     if inputs.missing_required:
@@ -369,18 +377,25 @@ def build_monthly_dataset(
         raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
     selected = tuple(key for key in labels if key in requested and key in inputs.files)
     # 기존 60분 학습·공유 목록과 다른 정답 구성이 섞이지 않게 분리한다.
-    if horizon != DEFAULT_HORIZON:
-        output_dir = output_dir / f"horizon-{horizon.max_minutes}m"
+    output_dir = horizon.dataset_root(output_dir)
     parent = regional_output(output_dir, region)
     if not legacy or include_estimated_zeros:
-        parent /= feature_profile(selected, include_estimated_zeros=include_estimated_zeros)
+        parent /= feature_profile(
+            selected, include_estimated_zeros=include_estimated_zeros
+        )
     destination = parent / month
     if destination.exists():
         raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
 
-    used = inputs.dataset_source_paths(selected, include_estimated_zeros=include_estimated_zeros)
+    used = inputs.dataset_source_paths(
+        selected, include_estimated_zeros=include_estimated_zeros
+    )
     status_files = inputs.files["rental_status"] if include_estimated_zeros else ()
-    basis = CONFIRMED_TARGET_BASIS if "target_evidence" in inputs.files else RECORDED_TARGET_BASIS
+    basis = (
+        CONFIRMED_TARGET_BASIS
+        if "target_evidence" in inputs.files
+        else RECORDED_TARGET_BASIS
+    )
     if status_files:
         basis = ESTIMATED_TARGET_BASIS
     sdot = inputs.files["population_sdot"] if "population_sdot" in selected else ()
@@ -412,7 +427,11 @@ def build_monthly_dataset(
     source_hashes = {s["path"]: s["sha256"] for s in sources}
     validate_status_sources(status_files, source_hashes)
     recent_info = None
-    if not daejeon and (recent_key := next((key for key in selected if key in RECENT_INPUT_GROUPS), None)):
+    if not daejeon and (
+        recent_key := next(
+            (key for key in selected if key in RECENT_INPUT_GROUPS), None
+        )
+    ):
         recent_info = recent_metadata(
             inputs.files[recent_key][0], inputs.start, "target_evidence" in inputs.files
         )
@@ -495,13 +514,14 @@ def build_monthly_dataset(
         target_count = pq.read_metadata(targets).num_rows
         if recent_info:
             # 정답과 직전 이용량의 당월 실적은 같아야 합니다. 새로 추가된 전월도 검사합니다.
-            recent_paths = {f"{RENTAL_COUNTS}/{day:%Y-%m}.parquet"
-                            for day in (inputs.start, inputs.start - timedelta(days=1))}
+            recent_paths = {
+                f"{RENTAL_COUNTS}/{day:%Y-%m}.parquet"
+                for day in (inputs.start, inputs.start - timedelta(days=1))
+            }
             actual = {
                 item["path"]: item["sha256"]
                 for item in sources
-                if item["path"] in TARGET_EVIDENCE_FILES
-                or item["path"] in recent_paths
+                if item["path"] in TARGET_EVIDENCE_FILES or item["path"] in recent_paths
             }
             if actual != recent_info.get("sources"):
                 raise ValueError(

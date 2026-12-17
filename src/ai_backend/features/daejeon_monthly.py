@@ -52,7 +52,7 @@ def target_files(root, month, horizon: PredictionHorizon):
         # 기존 model_c_recorded_v1은 그대로 사용하고 확장 정답은 별도 폴더에서 읽는다.
         version = targets.parent.parent
         targets = (
-            version.with_name(f"{version.name}_{horizon.max_minutes}m")
+            version.with_name(f"{version.name}_{horizon.storage_key}")
             / month
             / targets.name
         )

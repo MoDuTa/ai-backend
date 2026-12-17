@@ -486,7 +486,7 @@ def list_datasets(
                 source = replace(
                     source,
                     pattern=str(
-                        version.with_name(f"{version.name}_{horizon.max_minutes}m")
+                        version.with_name(f"{version.name}_{horizon.storage_key}")
                         / PurePosixPath(source.pattern).relative_to(version)
                     ),
                 )

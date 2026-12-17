@@ -70,7 +70,7 @@ OBSERVATIONS_SQL = (
 
 
 def target_windows_sql(horizon: PredictionHorizon) -> str:
-    """운영·수집 근거로 만든 연속 10분 표에서 세 칸이 모두 확인된 구간만 합산한다."""
+    """운영·수집 근거로 만든 연속 10분 표에서 해당 구간의 모든 칸이 확인된 구간만 합산한다."""
     windows = []
     columns = []
     for start, end in horizon.intervals:
@@ -81,7 +81,7 @@ def target_windows_sql(horizon: PredictionHorizon) -> str:
         )
         for direction in ("rental", "return"):
             columns.append(
-                f"CASE WHEN count({direction}_count) OVER {name} = 3 "
+                f"CASE WHEN count({direction}_count) OVER {name} = {(end - start) // 10} "
                 f"THEN sum({direction}_count) OVER {name} END::BIGINT "
                 f"AS target_{direction}_{start}_{end}"
             )

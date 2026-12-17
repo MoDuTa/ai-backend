@@ -63,11 +63,11 @@ def test_catalog_selects_daejeon_targets_by_horizon(tmp_path):
     from ai_backend.training.prediction_horizons import PredictionHorizon
 
     root = tmp_path / "regions/daejeon/processed/bike/targets"
-    for suffix in ("", "_120m"):
+    for suffix in ("", "_120m-v2"):
         file = root / f"model_c_recorded_v1{suffix}/2025-12/targets.parquet"
         file.parent.mkdir(parents=True)
         file.touch()
-    for minutes, suffix in ((60, ""), (120, "_120m")):
+    for minutes, suffix in ((60, ""), (120, "_120m-v2")):
         entries = list_datasets(
             tmp_path,
             tmp_path / "out",

@@ -569,7 +569,7 @@ def test_dataset_publish_retries_busy_directory(drive, tmp_path, monkeypatch):
     assert (result / "manifest.json").is_file()
 
 
-@pytest.mark.parametrize(("minutes", "complete"), [(30, 10), (90, 4), (120, 1)])
+@pytest.mark.parametrize(("minutes", "complete"), [(30, 10), (120, 1)])
 def test_extended_daejeon_target_generation_and_monthly_selection(
     drive, tmp_path, minutes, complete
 ):
@@ -592,7 +592,8 @@ def test_extended_daejeon_target_generation_and_monthly_selection(
         citywide_no_rentals_12h_kst_half_open=[],
     )
     original = source_path(drive, "targets", MONTH)
-    extended = original.parents[2] / f"model_c_recorded_v1_{minutes}m"
+    tag = "120m-v2" if minutes == 120 else "30m"
+    extended = original.parents[2] / f"model_c_recorded_v1_{tag}"
     out = tmp_path / "out"
     horizon = PredictionHorizon(minutes)
     with pytest.raises(ValueError, match="필수 입력"):
@@ -600,7 +601,7 @@ def test_extended_daejeon_target_generation_and_monthly_selection(
     report = daejeon_targets.run(trips, extended, max_minutes=minutes)
     assert report["outputs"][MONTH]["all_intervals"] == complete
     build_monthly_dataset(drive, out, MONTH, (), region="daejeon", horizon=horizon)
-    folder = out / f"horizon-{minutes}m/regions/daejeon/features-base" / MONTH
+    folder = out / f"horizon-{tag}/regions/daejeon/features-base" / MONTH
     assert checksum(folder / "targets.parquet") == checksum(
         extended / MONTH / "targets.parquet"
     )

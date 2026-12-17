@@ -114,9 +114,7 @@ def training_coverage(
         [str(targets)],
     ).fetchall()
     observed = {(band, hour): values for band, hour, *values in by_hour}
-    names = ("valid_first", "valid_second", "valid_third", "valid_fourth")[
-        : len(horizon.intervals)
-    ]
+    names = ("valid_first", "valid_second", "valid_third")[: len(horizon.intervals)]
     empty = [0] * len(names)
     days = monthrange(month_start.year, month_start.month)[1]
     return [

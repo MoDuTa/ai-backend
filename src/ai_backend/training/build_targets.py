@@ -1,4 +1,4 @@
-"""Build observed 30-minute rental and return targets from 10-minute aggregates."""
+"""Build observed interval rental and return targets from 10-minute aggregates."""
 
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -71,7 +71,7 @@ def write_targets(
     status_files: tuple[Path, ...] = (),
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> None:
-    """연속 세 구간의 정답을 합산하고, 근거가 있는 빈 구간만 0건으로 채웁니다."""
+    """구간별 10분 실적을 합산하고, 근거가 있는 빈 구간만 0건으로 채웁니다."""
     first_slot = datetime.combine(start, time.min)
     slot_end = datetime.combine(end, time.min) + timedelta(
         minutes=horizon.next_month_minutes
@@ -106,11 +106,29 @@ def write_recorded_targets(
     *,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> None:
-    """실적이 드문 표에서도 연속 세 칸을 한 번만 계산하고, 구간별 기준 시각에 맞춘다."""
+    """관측한 10분 칸이 하나도 빠지지 않은 구간만 기준 시각에 맞춰 합산한다."""
+    # 실적이 없는 시각에는 행이 없으므로 ROWS 대신 실제 시간 범위로 누락을 검사한다.
+    # 0~30과 30~60은 같은 30분 창을 사용하고 60~120은 60분 창을 사용한다.
+    widths = sorted({hi - lo for lo, hi in horizon.intervals})
+    windows = ", ".join(
+        f"bins_{width} AS (PARTITION BY station_no ORDER BY bucket_start_kst "
+        f"RANGE BETWEEN CURRENT ROW AND INTERVAL '{width - 10} minutes' FOLLOWING)"
+        for width in widths
+    )
+    sums = ", ".join(
+        f"CASE WHEN count(rental_count) OVER bins_{width} = {width // 10} "
+        f"AND count(return_count) OVER bins_{width} = {width // 10} "
+        f"THEN sum({direction}_count) OVER bins_{width} END AS {direction}_{width}"
+        for width in widths
+        for direction in ("rental", "return")
+    )
     offsets = ", ".join(f"({lo})" for lo, _ in horizon.intervals)
-    # 예를 들어 09:00~09:30 실적은 07:30 기준으로는 네 번째 구간의 정답이다.
+    valid = " OR ".join(
+        f"(shift_min={lo} AND rental_{hi - lo} IS NOT NULL)"
+        for lo, hi in horizon.intervals
+    )
     columns = ", ".join(
-        f"max({direction}_count) FILTER (WHERE shift_min={lo})::BIGINT "
+        f"max({direction}_{hi - lo}) FILTER (WHERE shift_min={lo})::BIGINT "
         f"AS target_{direction}_{lo}_{hi}"
         for lo, hi in horizon.intervals
         for direction in ("rental", "return")
@@ -118,20 +136,12 @@ def write_recorded_targets(
     db.sql(
         f"""
         WITH windows AS (
-            SELECT station_no, bucket_start_kst,
-                   count(rental_count) OVER bins AS rental_bins,
-                   count(return_count) OVER bins AS return_bins,
-                   sum(rental_count) OVER bins AS rental_count,
-                   sum(return_count) OVER bins AS return_count
-            FROM source_counts WINDOW bins AS (
-                PARTITION BY station_no ORDER BY bucket_start_kst
-                RANGE BETWEEN CURRENT ROW AND INTERVAL '20 minutes' FOLLOWING
-            )
+            SELECT station_no, bucket_start_kst, {sums}
+            FROM source_counts WINDOW {windows}
         ), aligned AS (
-            SELECT station_no, bucket_start_kst - shift_min * INTERVAL '1 minute' AS prediction_at_kst,
-                   shift_min, rental_count, return_count
+            SELECT *, bucket_start_kst - shift_min * INTERVAL '1 minute' AS prediction_at_kst
             FROM windows CROSS JOIN (VALUES {offsets}) AS shifts(shift_min)
-            WHERE rental_bins=3 AND return_bins=3
+            WHERE {valid}
         )
         SELECT station_no, prediction_at_kst, {columns}
         FROM aligned WHERE prediction_at_kst >= ?::DATE AND prediction_at_kst < ?::DATE
