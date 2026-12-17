@@ -15,6 +15,7 @@ from ai_backend.features import local_data
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import (
     ESTIMATED_SUFFIX,
+    LEGACY_ESTIMATED_SUFFIX,
     output_profiles,
     profile_label,
     shared_training_dir,
@@ -540,6 +541,7 @@ def dashboard(
         if selected_profile and selected_profile.startswith("features-"):
             keys = (
                 selected_profile.removesuffix(ESTIMATED_SUFFIX)
+                .removesuffix(LEGACY_ESTIMATED_SUFFIX)
                 .removeprefix("features-")
                 .split("-")
             )

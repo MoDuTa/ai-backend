@@ -419,7 +419,8 @@ def output_months(
     return months
 
 
-ESTIMATED_SUFFIX = "-estimated_zero_v1"
+LEGACY_ESTIMATED_SUFFIX = "-estimated_zero_v1"
+ESTIMATED_SUFFIX = "-estimated_zero_v2"
 
 
 def feature_profile(
@@ -434,6 +435,10 @@ def feature_profile(
 def profile_label(profile: str, labels: dict[str, str] | None = None) -> str:
     if profile == "legacy":
         return "기존 기본 학습셋"
+    if profile.endswith(LEGACY_ESTIMATED_SUFFIX):
+        return profile_label(profile.removesuffix(LEGACY_ESTIMATED_SUFFIX), labels) + (
+            " · 추정 0건 포함 (v1, 재생성 필요)"
+        )
     keys = profile.removesuffix(ESTIMATED_SUFFIX).removeprefix("features-").split("-")
     # 과거 로컬 고도 학습셋은 기본 피처 조합과 구분해 표시한다.
     names = (
@@ -546,7 +551,7 @@ def training_entries(
                         f"{month} 학습 정답{suffix}",
                         "학습",
                         "두 30분 구간의 대여·반납량에 추정 0건을 포함합니다."
-                        if profile.endswith(ESTIMATED_SUFFIX)
+                        if profile.endswith((ESTIMATED_SUFFIX, LEGACY_ESTIMATED_SUFFIX))
                         else "두 30분 구간의 기록 기반 대여·반납량입니다. 피처 키로 붙입니다.",
                         f"{first} ~ {last}",
                         (targets,),

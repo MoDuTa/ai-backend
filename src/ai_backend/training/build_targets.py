@@ -14,7 +14,10 @@ from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionH
 
 RECORDED_TARGET_BASIS = "three consecutive recorded buckets; absent buckets are unknown"
 CONFIRMED_TARGET_BASIS = "three consecutive operation- and collection-confirmed buckets"
-ESTIMATED_TARGET_BASIS = "three consecutive recorded or confirmed/estimated zero buckets (seoul_rental_status_v1)"
+LEGACY_ESTIMATED_TARGET_BASIS = (
+    "three consecutive recorded or confirmed/estimated zero buckets (seoul_rental_status_v1)"
+)
+ESTIMATED_TARGET_BASIS = LEGACY_ESTIMATED_TARGET_BASIS + " with split guard v2 (28 days)"
 
 
 def append_zero_buckets(
@@ -47,8 +50,11 @@ def append_zero_buckets(
         """
     ).fetchone():
         raise ValueError("0건 판정표의 키·건수 또는 추정 근거가 올바르지 않습니다.")
+    db.execute("ALTER TABLE source_counts ADD COLUMN estimated BOOLEAN DEFAULT false")
     db.execute(
-        "INSERT INTO source_counts SELECT station_no, bucket_start_kst, 0, 0 FROM zero_buckets"
+        """INSERT INTO source_counts
+           SELECT station_no, bucket_start_kst, 0, 0, usage_status='estimated_zero'
+           FROM zero_buckets"""
     )
     if db.execute(
         """
@@ -95,7 +101,9 @@ def write_targets(
         ).write_parquet(str(output), compression="zstd")
         return
 
-    write_recorded_targets(db, start, end, output, horizon=horizon)
+    write_recorded_targets(
+        db, start, end, output, horizon=horizon, include_estimated=bool(status_files)
+    )
 
 
 def write_recorded_targets(
@@ -104,6 +112,7 @@ def write_recorded_targets(
     end: date,
     output: Path,
     *,
+    include_estimated: bool = False,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> None:
     """관측한 10분 칸이 하나도 빠지지 않은 구간만 기준 시각에 맞춰 합산한다."""
@@ -122,6 +131,13 @@ def write_recorded_targets(
         for width in widths
         for direction in ("rental", "return")
     )
+    if include_estimated:
+        # 판정 근거는 추정 칸에만 남긴다. 실측과 확인된 0건은 28일 제한을 받지 않는다.
+        sums += "".join(
+            f", max(bucket_start_kst) FILTER (WHERE estimated) "
+            f"OVER bins_{width} AS estimated_at_{width}"
+            for width in widths
+        )
     offsets = ", ".join(f"({lo})" for lo, _ in horizon.intervals)
     valid = " OR ".join(
         f"(shift_min={lo} AND rental_{hi - lo} IS NOT NULL)"
@@ -133,6 +149,13 @@ def write_recorded_targets(
         for lo, hi in horizon.intervals
         for direction in ("rental", "return")
     )
+    if include_estimated:
+        # 유효한 창만 aligned에 있으므로 결측 구간의 표식도 NULL이다.
+        columns += "".join(
+            f", max(estimated_at_{hi - lo}) FILTER (WHERE shift_min={lo}) "
+            f"AS last_estimate_{lo}_{hi}"
+            for lo, hi in horizon.intervals
+        )
     db.sql(
         f"""
         WITH windows AS (
