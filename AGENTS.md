@@ -183,6 +183,7 @@ feature_id = register_custom_feature(drive, recipe)
 4. 기존 등록 패턴에 속하지 않는 새 원본·정제 파일은 **보유 데이터**에 미등록으로 표시됩니다. 지역별 CSV·Parquet 표는 [사용자 피처 만들기](README.md#미등록-파일에서-사용자-피처-만들기)에서 파일, 결합 키, 실제 사용 가능 시각, 수치 열을 지정합니다. 정의는 공유 Drive의 `regions/<지역>/config/custom_features/`에 묶음별 JSON으로 저장합니다. 현재 서울 파이프라인은 서울 정의를 사용합니다. 공통 전처리가 필요한 기본 데이터는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)과 해당 처리 모듈을 사용합니다.
 
 - 월별 출력은 `data/training_sets/features-<조합>/YYYY-MM/`의 `features.parquet`, `targets.parquet`, `manifest.json`, `quality.json`입니다. 대시보드와 Prefect에서 생성·확인한 월 중 공유 가능한 결과만 `bike-ai/training_sets/features-<조합>/YYYY-MM/`에 게시합니다. 기존 로컬 결과는 데이터 상세에서 **Drive에 공유**를 누릅니다. 같은 월·조합에 다른 공유본이 있으면 기존 결과를 보존합니다. 팀원은 **학습** 탭에서 공유 Drive 학습셋을 선택할 수 있습니다.
+- 서울·대전 월별 정답은 [PredictionHorizon](src/ai_backend/training/prediction_horizons.py)으로 구간을 정합니다. 생성 CLI에서 `--max-minutes 120`을 지정하면 30분씩 네 구간의 대여·반납 8개 열을 만들며, 각 구간은 독립적으로 관측 여부를 확인합니다. 60분 외의 결과는 `horizon-<분>m/` 아래에 보관합니다. 대전은 같은 분할의 실적만 사용합니다. 기존 60분 학습·평가 및 자동 공유 경로와 섞지 않습니다. [구간별 생성 테스트](tests/test_target_horizons.py)를 함께 확인합니다.
 - 피처와 정답은 `station_no`와 `prediction_at_kst`로 결합합니다. 시간은 KST이고 10분 구간은 시작 시각을 포함하고 종료 시각을 제외합니다. 수집이 확인된 0건과 관측이 없는 구간의 `NULL`을 구분합니다.
 - 학습 피처에는 예측 시각까지 이용 가능했던 값을 씁니다. 날씨 실황은 현재 1시간 시차를 두고, 교통은 선택 월 시작 직전 56일의 같은 요일·시간대 평균을 사용합니다. 행사 피처는 보관된 일정을 사용하므로, 당시 공개 시점을 확인할 수 없다는 제약을 검증 결과에 남깁니다.
 - S-DoT는 대상 월 전에 공개된 센서 위치 기준판과 이전 관측으로 월별 프로필을 만듭니다. 주간 공개 시차 가정, 센서 반경, 사용한 원본을 정제 manifest에 남깁니다. 명령과 입력 규칙은 [README의 S-DoT 항목](README.md#s-dot-유동인구-피처)을 참고합니다.

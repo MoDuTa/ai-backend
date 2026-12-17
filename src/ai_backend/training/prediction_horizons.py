@@ -46,6 +46,11 @@ class PredictionHorizon:
         return tuple(f"target_{target}" for target in self.targets)
 
     @property
+    def next_month_minutes(self) -> int:
+        """월말 23:50부터 마지막 구간 끝까지 필요한 다음 달의 분 수."""
+        return self.max_minutes - 10
+
+    @property
     def model_count(self) -> int:
         return len(self.targets)
 

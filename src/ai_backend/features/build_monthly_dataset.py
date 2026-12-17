@@ -75,6 +75,11 @@ from ai_backend.training.build_targets import (
     RECORDED_TARGET_BASIS,
     write_targets,
 )
+from ai_backend.training.prediction_horizons import (
+    DEFAULT_HORIZON,
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
+)
 
 
 class BuildStage(IntEnum):
@@ -321,6 +326,7 @@ def build_monthly_dataset(
     include_estimated_zeros: bool = False,
     region: str = SEOUL,
     expected_catalog: str | None = None,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> tuple[int, int]:
     """각 피처 조합의 월별 결과를 덮어쓰기 없이 저장합니다."""
     report = progress if progress is not None else lambda stage: None
@@ -338,6 +344,7 @@ def build_monthly_dataset(
     inputs = find_month_inputs(
         drive, month, custom_keys=requested, region=region,
         check_status=include_estimated_zeros,
+        horizon=horizon,
     )
     labels = DAEJEON_LABELS if daejeon else FEATURE_LABELS | {
         key: recipe.label for key, recipe in inputs.custom.items()
@@ -360,6 +367,9 @@ def build_monthly_dataset(
         )
         raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
     selected = tuple(key for key in labels if key in requested and key in inputs.files)
+    # 기존 60분 학습·공유 목록과 다른 정답 구성이 섞이지 않게 분리한다.
+    if horizon != DEFAULT_HORIZON:
+        output_dir = output_dir / f"horizon-{horizon.max_minutes}m"
     parent = regional_output(output_dir, region)
     if not legacy or include_estimated_zeros:
         parent /= feature_profile(selected, include_estimated_zeros=include_estimated_zeros)
@@ -466,10 +476,11 @@ def build_monthly_dataset(
                     targets,
                     evidence=inputs.files.get("target_evidence", ()),
                     status_files=status_files,
+                    horizon=horizon,
                 )
             report(BuildStage.QUALITY)
             quality = inspect_quality(
-                db, feature_path, targets, inputs.start, inputs.end
+                db, feature_path, targets, inputs.start, inputs.end, horizon=horizon
             )
             neighbors = tuple(key for key in selected if key in NEIGHBOR_GROUPS)
             if neighbors:
@@ -519,6 +530,8 @@ def build_monthly_dataset(
             "regional_catalog_sha256": catalog.digest,
             "feature_rows": feature_count,
             "target_rows": target_count,
+            "max_minutes": horizon.max_minutes,
+            "target_columns": horizon.target_columns,
             "pressure_release": PRESSURE_RELEASE if "pressure" in selected else None,
             "weather_lag_minutes": WEATHER_LAG_MINUTES
             if {"weather", "precipitation", "pressure"}.intersection(selected)
@@ -568,8 +581,17 @@ def main() -> None:
     parser.add_argument("--drive-root", required=True, type=Path)
     parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
     parser.add_argument("--month", required=True)
+    parser.add_argument(
+        "--max-minutes",
+        type=int,
+        choices=SUPPORTED_HORIZONS,
+        default=DEFAULT_HORIZON.max_minutes,
+        help="정답의 최대 예측 시간(분)",
+    )
     parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
-    parser.add_argument("--include-estimated-zeros", action="store_true", help="정답에만 추정 0건 포함")
+    parser.add_argument(
+        "--include-estimated-zeros", action="store_true", help="정답에만 추정 0건 포함"
+    )
     parser.add_argument(
         "--features", nargs="*", help="기본 피처 이름 또는 등록된 custom_ ID"
     )
@@ -577,9 +599,13 @@ def main() -> None:
     selected = tuple(args.features) if args.features is not None else None
     try:
         features, targets = build_monthly_dataset(
-            args.drive_root, args.output_dir, args.month, selected,
+            args.drive_root,
+            args.output_dir,
+            args.month,
+            selected,
             include_estimated_zeros=args.include_estimated_zeros,
             region=args.region,
+            horizon=PredictionHorizon(args.max_minutes),
         )
     except (OSError, ValueError, duckdb.Error) as exc:
         parser.exit(1, f"오류: {exc}\n")

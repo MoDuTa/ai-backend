@@ -45,6 +45,7 @@ from ai_backend.preprocessing.rental_profile import profile_inputs, profile_meta
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.preprocessing.seoul_srtm import RAW as SRTM_RAW
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 TRANSIT_HISTORY_DAYS = 56
 WEATHER_LAG_MINUTES = 60
@@ -215,6 +216,7 @@ def neighbor_maps(
 def find_month_inputs(
     root: Path, month: str, *, custom_keys: tuple[str, ...] | None = None, region: str = SEOUL,
     check_status: bool = True,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> MonthInputs:
     if not MONTH_PATTERN.fullmatch(month):
         raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
@@ -223,7 +225,7 @@ def find_month_inputs(
     if region == DAEJEON:
         from ai_backend.features.daejeon_monthly import discover
 
-        files, errors = discover(root, start, custom_keys)
+        files, errors = discover(root, start, custom_keys, horizon=horizon)
         return MonthInputs(start, end, files, custom_errors=errors)
     if region != SEOUL:
         raise ValueError("이 지역은 월별 학습셋 생성을 지원하지 않습니다.")
@@ -319,20 +321,21 @@ def find_month_inputs(
             end,
             use_evidence,
         ):
-            # 근거가 있으면 희소 집계 파일의 다음 달 첫 50분에 거래 행이 없어도 읽습니다.
+            # 근거가 있으면 다음 달에 필요한 시간대에 거래 행이 없어도 읽습니다.
             following = existing(f"{RENTAL_COUNTS}/{end.isoformat()[:7]}.parquet")
             if matching_rows(
                 db,
                 following,
                 RENTAL_AVAILABILITY_SQL,
                 end,
-                datetime.combine(end, time.min) + timedelta(minutes=50),
+                datetime.combine(end, time.min)
+                + timedelta(minutes=horizon.next_month_minutes),
                 use_evidence,
             ):
                 rentals = (*rentals, *following)
             files["rentals"] = rentals
             if check_status:
-                # 월말 정답에 필요한 다음 달 첫 50분도 같은 판정 기준을 사용합니다.
+                # 월말 정답에 필요한 다음 달 구간도 같은 판정 기준을 사용합니다.
                 # 판정표가 없어도 기본 정답은 생성할 수 있습니다.
                 status = tuple(
                     root / SOURCES["rental_status"].pattern.format(month=p.stem)

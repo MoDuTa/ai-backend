@@ -19,8 +19,9 @@ from ai_backend.features.dataset_catalog import list_datasets
 from ai_backend.features.drive_catalog import seed
 from ai_backend.features.monthly_inputs import find_month_inputs
 from ai_backend.features.registry import DAEJEON_LABELS, GROUP_OUTPUT_COLUMNS
-from ai_backend.preprocessing import daejeon_srtm, seoul_srtm
+from ai_backend.preprocessing import daejeon_srtm, daejeon_targets, seoul_srtm
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.ui.data_workspace import dataset_workspace
 
 MONTH = "2025-04"
@@ -566,3 +567,44 @@ def test_dataset_publish_retries_busy_directory(drive, tmp_path, monkeypatch):
     [result] = out.glob("regions/daejeon/features-*/2025-04")
     assert (result / "features.parquet").is_file()
     assert (result / "manifest.json").is_file()
+
+
+@pytest.mark.parametrize(("minutes", "complete"), [(30, 10), (90, 4), (120, 1)])
+def test_extended_daejeon_target_generation_and_monthly_selection(
+    drive, tmp_path, minutes, complete
+):
+    trips = tmp_path / "trips"
+    trips.mkdir()
+    path = trips / f"{MONTH}.parquet"
+    pd.DataFrame(
+        {
+            "station_no": "ST0003",
+            "bucket_start_kst": pd.date_range("2025-04-01", periods=12, freq="10min"),
+            "rental_count": 1,
+            "return_count": 0,
+        }
+    ).to_parquet(path, index=False)
+    meta(
+        trips / "manifest.json",
+        range=[MONTH, MONTH],
+        excluded_if_either_station=sorted(daejeon_targets.INTERNAL),
+        outputs={MONTH: {"sha256": checksum(path), "rows": 12}},
+        citywide_no_rentals_12h_kst_half_open=[],
+    )
+    original = source_path(drive, "targets", MONTH)
+    extended = original.parents[2] / f"model_c_recorded_v1_{minutes}m"
+    out = tmp_path / "out"
+    horizon = PredictionHorizon(minutes)
+    with pytest.raises(ValueError, match="필수 입력"):
+        build_monthly_dataset(drive, out, MONTH, (), region="daejeon", horizon=horizon)
+    report = daejeon_targets.run(trips, extended, max_minutes=minutes)
+    assert report["outputs"][MONTH]["all_intervals"] == complete
+    build_monthly_dataset(drive, out, MONTH, (), region="daejeon", horizon=horizon)
+    folder = out / f"horizon-{minutes}m/regions/daejeon/features-base" / MONTH
+    assert checksum(folder / "targets.parquet") == checksum(
+        extended / MONTH / "targets.parquet"
+    )
+    assert (
+        find_month_inputs(drive, MONTH, region="daejeon").files["rentals"][0]
+        == original
+    )
