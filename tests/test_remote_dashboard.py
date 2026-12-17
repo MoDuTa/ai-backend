@@ -335,3 +335,120 @@ def test_retry_restores_once_and_requires_replacement_worker(queue, monkeypatch)
             assert not queue.requests
 
     asyncio.run(scenario())
+
+
+def test_lost_publish_response_reopens_by_id_without_resubmission(queue, monkeypatch):
+    import json
+
+    from ai_backend.ui.tab_state import TabState
+
+    queue.lose_response = True
+    service = TrainingService(("desktop",))
+    saved = {
+        "worker": "desktop",
+        "profile": PROFILE,
+        "train": ["2024-01"],
+        "validate": ["2024-02"],
+    }
+    attempts = []
+    original = ui.run_javascript
+
+    async def confirm(code, timeout):
+        assert timeout == 5
+        assert not queue.requests
+        if not attempts:
+            attempts.append(code)
+            raise TimeoutError
+        assert code == attempts[0]
+        data, _ = json.JSONDecoder().raw_decode(code.split(", ", 1)[1])
+        saved.clear()
+        saved.update(json.loads(data))
+        return True
+
+    def javascript(code, **kwargs):
+        if "return sessionStorage.getItem" in code:
+            return confirm(code, **kwargs)
+        return original(code, **kwargs)
+
+    monkeypatch.setattr(ui, "run_javascript", javascript)
+
+    def page():
+        dashboard(
+            service, lambda: "member@example.com", state=TabState("test", saved.copy())
+        )
+
+    async def scenario():
+        async with user_simulation(page) as user:
+            client = await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            user.find(kind=ui.button, content="학습 요청 등록").click()
+            await user.should_see("게시하지 않았습니다")
+            assert not queue.requests
+            user.find(kind=ui.button, content="같은 요청 다시 확인").click()
+            await user.should_see("응답이 끊겼습니다.")
+            [job_id] = queue.requests
+            assert saved == {"worker": "desktop", "unconfirmed": job_id}
+            client.delete()
+            await user.open("/")
+            await user.should_see(f"기존 요청 등록 확인 · {job_id}")
+            [submit] = user.find(kind=ui.button, content="학습 요청 등록").elements
+            assert not submit.enabled and list(queue.requests) == [job_id]
+
+    asyncio.run(scenario())
+
+
+def test_unknown_request_keeps_form_locked_until_explicit_discard(queue):
+    from ai_backend.ui.tab_state import TabState
+
+    state = TabState(
+        "test",
+        {
+            "unconfirmed": "job-missing1234",
+            "worker": "desktop",
+            "profile": PROFILE,
+            "train": ["2024-01"],
+            "validate": ["2024-02"],
+        },
+    )
+
+    async def scenario():
+        page = partial(
+            dashboard,
+            TrainingService(("desktop",)),
+            lambda: "member@example.com",
+            state=state,
+        )
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            await user.should_see("job-missing1234")
+            [train] = user.find(marker="request-train").elements
+            assert not train.enabled and not train.value
+            user.find(kind=ui.button, content="이력 확인 종료 후 빈 양식 열기").click()
+            await user.should_see("기존 요청은 취소되지 않습니다")
+            assert train.enabled and not train.value and not queue.requests
+
+    asyncio.run(scenario())
+
+
+def test_unreadable_tab_allows_history_only(queue):
+    async def scenario():
+        page = partial(
+            dashboard,
+            TrainingService(("desktop",)),
+            lambda: "member@example.com",
+            allow_submission=False,
+        )
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            await user.should_see("이전 요청을 확인하지 못했습니다")
+            [train] = user.find(marker="request-train").elements
+            [validate] = user.find(marker="request-validate").elements
+            with user:
+                train.set_value(["2024-01"])
+                validate.set_value(["2024-02"])
+            [submit] = user.find(kind=ui.button, content="학습 요청 등록").elements
+            assert not submit.enabled and not queue.requests
+
+    asyncio.run(scenario())

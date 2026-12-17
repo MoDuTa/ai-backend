@@ -12,6 +12,7 @@ class TabState:
     def __init__(self, key: str, values: dict):
         self.key = json.dumps("moduta.v1." + key)
         self.values = values
+        self._previous: str | None = None
 
     @classmethod
     async def read(cls, key: str):
@@ -48,19 +49,34 @@ class TabState:
             else []
         )
 
+    async def save_confirmed(self, values: dict) -> bool:
+        """Publish only after the browser has replaced the submittable draft."""
+        self._previous = None
+        encoded = json.dumps(json.dumps(values))
+        try:
+            return (
+                await ui.run_javascript(
+                    f"sessionStorage.setItem({self.key}, {encoded}); "
+                    f"return sessionStorage.getItem({self.key}) === {encoded}",
+                    timeout=5.0,
+                )
+                is True
+            )
+        except TimeoutError:
+            logger.warning("JavaScript 타임아웃 · 원격 요청 ID 저장 확인 실패")
+            return False
+
     def track(self, snapshot: Callable[[], dict | None]) -> None:
-        previous = None
         client = ui.context.client
 
         def save():
-            nonlocal previous
             if not client.has_socket_connection or (values := snapshot()) is None:
                 return
             encoded = json.dumps(values, sort_keys=True)
-            if encoded != previous:
+            if encoded != self._previous:
                 ui.run_javascript(
                     f"sessionStorage.setItem({self.key}, {json.dumps(encoded)})"
                 )
-                previous = encoded
+                self._previous = encoded
 
         ui.timer(0.25, save)
