@@ -511,9 +511,12 @@ def read_inventory_comparison(report: object) -> dict | None:
             },
         }
         if stock_coverage:
-            candidates = sample_count(row["candidate_samples"])
+            raw_count = row["candidate_samples"]
+            candidates = None if raw_count is None else sample_count(raw_count)
             observed = sample_count(row["observed_samples"])
-            if not samples <= observed <= candidates:
+            if candidates is None and row["observation_coverage_pct"] is not None:
+                raise ValueError("재고 후보 수가 불명확한 경우 확보율을 계산할 수 없습니다.")
+            if samples > observed or (candidates is not None and observed > candidates):
                 raise ValueError("재고 비교 표본 범위를 확인하세요.")
             result.update(
                 candidate_samples=candidates,

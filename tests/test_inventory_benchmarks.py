@@ -254,3 +254,44 @@ def test_history_counts_only_confirmed_empty_buckets(tmp_path: Path) -> None:
         assert db.sql(
             "SELECT station_no, net_returns FROM inventory_history ORDER BY station_no"
         ).fetchall() == [("1", -5.0), ("4", 0.0), ("5", -6.0)]
+
+
+def test_partial_inventory_batches_do_not_publish_coverage(monkeypatch):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.inventory_benchmarks import compare_methods
+    from ai_backend.training.model_catalog import read_inventory_comparison
+
+    class Batches:
+        rows = iter([[("1",), ("2",)], [(100, 100)]])
+
+        def execute(self, *args):
+            return self
+
+        def fetchall(self):
+            result = next(self.rows, None)
+            if result is None:
+                raise OSError("second batch")
+            return result
+
+    monkeypatch.setattr(metrics, "INVENTORY_BATCH_STATIONS", 1)
+    failed = InventoryScores()
+    with pytest.raises(OSError, match="second batch"):
+        metrics.score_inventory(
+            Batches(), None, Path("features.parquet"), "2024-01", date(2024, 2, 1),
+            None, failed, use_history=False,
+        )
+    assert failed.candidates is None
+    overall = InventoryScores(candidates=1)
+    overall.model.add(np.array([1.0]))
+    overall.merge(failed)
+    overall.merge(InventoryScores(candidates=3))
+    report = read_inventory_comparison({
+        "history_days": 56,
+        "overall": overall.comparison(),
+        "monthly": {"2024-01": failed.comparison()},
+        "periods": {k: compare_methods(v) for k, v in overall.periods.items()},
+    })
+    assert report["overall"]["observed_samples"] == 1
+    for row in (report["overall"], report["monthly"]["2024-01"]):
+        assert row["candidate_samples"] is None
+        assert row["observation_coverage_pct"] is None

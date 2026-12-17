@@ -192,6 +192,8 @@ def score_inventory(
     first = date.fromisoformat(f"{month}-01")
     times = [first, following, cutoff]
     # 대여소별로 나눠 정각 키 중복 검사와 재고 결합 시의 최대 메모리를 제한한다.
+    # 모든 배치의 후보 집계가 끝나야 분모가 확정된다. 이후 실측 조회 실패와 구분한다.
+    scores.candidates = None
     stations = db.execute(
         f"""
         SELECT DISTINCT station_no FROM read_parquet(?) x
@@ -205,7 +207,7 @@ def score_inventory(
         (stations[i][0], stations[min(i + INVENTORY_BATCH_STATIONS, len(stations)) - 1][0])
         for i in range(0, len(stations), INVENTORY_BATCH_STATIONS)
     ]
-    scores.candidates = 0
+    candidates = 0
     for lo, hi in ranges:
         counts, unique = db.execute(
             f"""
@@ -217,7 +219,8 @@ def score_inventory(
         ).fetchall()[0]
         if counts != unique:
             raise ValueError(f"{month} 재고 평가에 중복 대여소·정각 키가 있습니다.")
-        scores.candidates += counts
+        candidates += counts
+    scores.candidates = candidates
     if inventory_dir is None or not (inventory_dir / f"{month}.parquet").is_file():
         return
     # 종료 재고는 시점 관측값이다. 다음 달 00:00은 평가 기간 내부의 월 경계에만 사용한다.

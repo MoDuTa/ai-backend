@@ -145,7 +145,7 @@ def by_method() -> dict[str, StockErrors]:
 
 @dataclass
 class InventoryScores:
-    candidates: int = 0
+    candidates: int | None = 0
     model: StockErrors = field(default_factory=StockErrors)
     common: dict[str, StockErrors] = field(default_factory=by_method)
     periods: dict[str, dict[str, StockErrors]] = field(
@@ -183,7 +183,10 @@ class InventoryScores:
                 self.periods[name][method].add(errors[mask])
 
     def merge(self, other: "InventoryScores") -> None:
-        self.candidates += other.candidates
+        if self.candidates is None or other.candidates is None:
+            self.candidates = None
+        else:
+            self.candidates += other.candidates
         self.model.merge(other.model)
         for method in METHODS:
             self.common[method].merge(other.common[method])

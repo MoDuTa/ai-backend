@@ -171,10 +171,13 @@ def formatted(value: float | None, unit: str = "") -> str:
 def inventory_details(comparison: dict) -> None:
     overall = comparison["overall"]
     coverage = formatted(overall["observation_coverage_pct"], "%")
-    ui.label(
-        f"양쪽 정각 실측 {overall['observed_samples']:,} / "
-        f"{overall['candidate_samples']:,}행 · 확보율 {coverage}"
-    ).classes("text-sm")
+    candidates = overall["candidate_samples"]
+    detail = (
+        "후보 집계 미완료 · 확보율 산정 불가"
+        if candidates is None
+        else f"전체 후보 {candidates:,}행 · 확보율 {coverage}"
+    )
+    ui.label(f"양쪽 정각 실측 {overall['observed_samples']:,}행 · {detail}").classes("text-sm")
     if not overall["samples"]:
         ui.label(
             "양쪽 정각 실측과 평소 이용량이 모두 있는 공통 표본이 없습니다."
