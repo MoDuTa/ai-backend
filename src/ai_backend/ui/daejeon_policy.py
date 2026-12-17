@@ -26,7 +26,7 @@ def policy_picker(marker: str) -> ui.radio:
     )
     ui.label(
         "근거가 부족한 구간만 결측으로 남겨요. 120분 누적 평가에는 세 구간이 모두 필요해요. "
-        "현재 학습·평가는 60분까지의 모델 4개를 사용해요."
+        "최대 예측 시간 30·60·120분에 따라 모델 2·4·6개를 학습해요. 검증에는 가중치를 쓰지 않아요."
     ).classes("subtle")
     with ui.expansion("빈 칸은 언제 0건이 되나요?", icon="help_outline").classes(
         "w-full"

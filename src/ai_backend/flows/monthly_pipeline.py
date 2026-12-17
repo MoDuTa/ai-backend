@@ -33,6 +33,7 @@ from ai_backend.flows.seoul_preparation import prepare_seoul_inputs
 from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import ESTIMATED_TARGET_BASIS
 from ai_backend.training.model_c_data import manifest_target_basis
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class MonthlyPipeline:
     include_estimated_zeros: bool = False
     target_policy: str | None = None
     station_identity: bool | None = None
+    horizon: PredictionHorizon = DEFAULT_HORIZON
 
     def __post_init__(self) -> None:
         if self.region not in (SEOUL, DAEJEON):
@@ -83,7 +85,7 @@ class MonthlyPipeline:
 
     @property
     def output(self) -> Path:
-        return regional_output(self.datasets, self.region)
+        return regional_output(self.horizon.dataset_root(self.datasets), self.region)
 
     def folder(self, month: str) -> Path:
         if not MONTH_PATTERN.fullmatch(month):
@@ -94,6 +96,7 @@ class MonthlyPipeline:
         inputs = find_month_inputs(
             self.drive,
             month,
+            horizon=self.horizon,
             custom_keys=self.features,
             region=self.region,
             check_status=self.include_estimated_zeros,
@@ -123,6 +126,10 @@ class MonthlyPipeline:
         return created
 
     def _check_manifest(self, month: str, manifest: dict) -> None:
+        if manifest.get("max_minutes", 60) != self.horizon.max_minutes or (
+            self.horizon.max_minutes == 120 and manifest.get("target_columns") != list(self.horizon.target_columns)
+        ):
+            raise ValueError("월별 정답과 요청한 예측 시간이 다릅니다.")
         if manifest.get("region", SEOUL) != self.region:
             raise ValueError(f"{month} 기존 학습셋의 지역이 다릅니다.")
         if manifest.get("month") != month or set(
@@ -170,10 +177,10 @@ class MonthlyPipeline:
         paths = inputs.dataset_source_paths(
             self.features, include_estimated_zeros=self.include_estimated_zeros
         )
-        if self.region == DAEJEON and (inputs.extended_targets or self.target_policy in ("B", "C")):
+        if self.region == DAEJEON and ((inputs.extended_targets and self.horizon.max_minutes == 120) or self.target_policy in ("B", "C")):
             from ai_backend.training.daejeon_targets import policy_inputs
 
-            if manifest.get("target_horizon_minutes") != 120:
+            if manifest.get("target_horizon_minutes") != self.horizon.max_minutes:
                 raise ValueError(f"{month} 기존 학습셋에는 120분 정답이 없습니다. 새 경로에 생성하세요.")
             paths = (*paths, *policy_inputs(drive, inputs, self.target_policy or "A"))
         versions = file_versions(paths)
@@ -226,6 +233,7 @@ class MonthlyPipeline:
             self.datasets,
             month,
             self.features,
+            horizon=self.horizon,
             region=self.region,
             include_estimated_zeros=self.include_estimated_zeros,
             target_policy=self.target_policy,
@@ -262,7 +270,7 @@ class MonthlyPipeline:
     def publish(self, month: str, dataset_id: str) -> Path:
         return publish_monthly_dataset(
             self.folder(month),
-            self.output,
+            self.datasets,
             self.drive,
             expected_id=dataset_id,
             region=self.region,

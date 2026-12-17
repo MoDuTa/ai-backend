@@ -23,7 +23,6 @@ from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.local_job import local_job
 from ai_backend.training.daejeon_policy import metadata as policy_metadata
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
-from ai_backend.training.model_c_data import TARGETS
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
     normalize_selection_metric,
@@ -33,9 +32,12 @@ from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
     prepare_model_c_data,
 )
+from ai_backend.training.prediction_horizons import (
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
+)
 from ai_backend.training.run_history import dataset_reference, local_tracking_dir
 from ai_backend.training.train_model_c import (
-    MODEL_LABELS,
     Selection,
     fit_model_c,
     score_model_c,
@@ -79,7 +81,7 @@ def _evaluate_trial(
         json.dumps(scores, allow_nan=False)
         trial.set_user_attr("validation", scores)
         if scores["selection_score"] is None:
-            raise ValueError("네 타깃 모두에 유효한 검증 점수가 필요합니다.")
+            raise ValueError("모든 타깃에 유효한 검증 점수가 필요합니다.")
         return scores["selection_score"]
     except (ValueError, CatBoostError, LightGBMError, XGBoostError) as exc:
         trial.set_user_attr("error", str(exc))
@@ -108,7 +110,7 @@ def tune_model_c(
     | None = None,
     on_study_exit: Callable[[optuna.Study, str], None] | None = None,
 ) -> optuna.Study:
-    """Fit four regressors per trial. A separate final fit can use the recommended settings."""
+    """Fit the selected regressors per trial. A separate final fit can use the recommended settings."""
     if local_data.local_profile(selection.profile):
         local_data.check_training_paths(dataset_dir / selection.profile, storage_dir)
     metric = normalize_selection_metric(selection_metric)
@@ -128,7 +130,8 @@ def tune_model_c(
     dataset_dir, sources, training, validation = TuningContext(region).inputs(
         dataset_dir, selection
     )
-    bundle_size = len(TARGETS)
+    horizon = PredictionHorizon(selection.max_minutes)
+    bundle_size = horizon.model_count
     notify(
         f"탐색 계획 · {n_trials} Trial × 모델 {bundle_size}개 = 최대 {n_trials * bundle_size}회 학습 · 최종 설정 재학습 시 별도 {bundle_size}회"
     )
@@ -143,12 +146,15 @@ def tune_model_c(
         threads=space.fixed_settings[schema.thread_key],
         progress=lambda month: notify(f"{month} 입력 준비"),
         expected_datasets=expected_datasets,
+        horizon=horizon,
     ) as data:
         for label, counts in (
             ("학습", data.training_rows),
             ("검증", data.validation_rows),
         ):
-            if missing := [MODEL_LABELS[key] for key in TARGETS if not counts[key]]:
+            if missing := [
+                horizon.model_labels[key] for key in horizon.targets if not counts[key]
+            ]:
                 raise ValueError(
                     f"{label} 표본이 없어 공통 설정을 비교할 수 없습니다. {', '.join(missing)}"
                 )
@@ -170,6 +176,7 @@ def tune_model_c(
             "sampler": sampler,
             "seed": seed,
             "timeout_seconds": timeout_seconds,
+            "max_minutes": horizon.max_minutes,
             "planned_trial_fits": n_trials * bundle_size,
             "final_refit_fits": bundle_size,
             "training_rows": data.training_rows,
@@ -314,6 +321,7 @@ def main() -> None:
         "--space", type=Path, help="손실함수 후보, 탐색 범위 및 고정값을 담은 JSON"
     )
     parser.add_argument("--trials", type=int, help="이 Study의 총 Trial 목표")
+    parser.add_argument("--max-minutes", choices=SUPPORTED_HORIZONS, type=int)
     parser.add_argument("--selection-metric", choices=SELECTION_METRICS)
     parser.add_argument("--sampler", choices=("tpe", "random"))
     parser.add_argument("--seed", type=int)
@@ -353,6 +361,7 @@ def main() -> None:
             tuple(args.train_months or saved.get("training_months", [])),
             args.validation_start or validation[0],
             args.validation_end or validation[-1],
+            args.max_minutes or saved.get("max_minutes", 60),
         )
         if not all(
             (

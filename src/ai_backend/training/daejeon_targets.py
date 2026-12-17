@@ -12,8 +12,10 @@ from ai_backend.preprocessing import daejeon_rental_status as status
 from ai_backend.preprocessing.daejeon_recent_usage import validate_month
 from ai_backend.preprocessing.daejeon_targets import append_long_targets
 from ai_backend.preprocessing.tashu_10min import INTERNAL
-from ai_backend.training.daejeon_policy import BASES, HALVES, TARGET_WINDOWS, WEIGHT
+from ai_backend.training.daejeon_policy import BASES, WEIGHT
+from ai_backend.training.prediction_horizons import PredictionHorizon
 
+LONG_HORIZON = PredictionHorizon(120)
 
 def policy_inputs(root, inputs, policy="B"):
     """구 버전 DC 중간 산출물은 사용하지 않고 같은 판본의 10분 실적에서 V4를 만든다."""
@@ -44,7 +46,7 @@ def policy_inputs(root, inputs, policy="B"):
     return (receipt, *(trips / f"{m}.parquet" for m in months))
 
 
-def write_augmented(db, inputs, paths, policy, output):
+def write_augmented(db, inputs, paths, policy, output, *, horizon=LONG_HORIZON):
     """피처 시점에 알려지지 않은 상태 판정은 정답 생성에만 사용한다."""
     receipt, *counts = paths
     info = manifest(receipt)
@@ -100,7 +102,7 @@ def write_augmented(db, inputs, paths, policy, output):
             SPLIT_END[split(str(period))]
         ):
             db.execute("DELETE FROM eligible_slots WHERE t >= ? AND t < ?", [lo, hi])
-    return merge_windows(db, original, output, inputs.start, inputs.end, policy)
+    return merge_windows(db, original, output, inputs.start, inputs.end, policy, horizon=horizon)
 
 
 def stage_v4(db, ids, period, counts, receipt, output, info, blocked):
@@ -127,7 +129,7 @@ def stage_v4(db, ids, period, counts, receipt, output, info, blocked):
     )
 
 
-def merge_windows(db, original: Path, output: Path, start, end, policy: str):
+def merge_windows(db, original: Path, output: Path, start, end, policy: str, *, horizon=LONG_HORIZON):
     """A의 각 반쪽을 보존한다. 거래가 드문 달에도 미확인 칸은 0으로 채우지 않는다."""
     if policy not in BASES:
         raise ValueError("정답 정책은 A·B·C 중 하나여야 합니다.")
@@ -145,8 +147,10 @@ def merge_windows(db, original: Path, output: Path, start, end, policy: str):
                      RANGE BETWEEN CURRENT ROW AND INTERVAL '20 minutes' FOLLOWING)
         QUALIFY count(*) OVER w=3 AND n>0
         """)
+    windows = tuple(f"{lo}_{hi}" for lo,hi in horizon.intervals)
+    halves = windows[:2]
     parts = []
-    for i, half in enumerate(HALVES):
+    for i, half in enumerate(halves):
         parts.append(f"""
             SELECT station_no,prediction_at_kst AS at_kst,{i} AS half,
                    target_rental_{half} AS r,target_return_{half} AS b,0 AS n
@@ -155,7 +159,7 @@ def merge_windows(db, original: Path, output: Path, start, end, policy: str):
             SELECT station_no,t - INTERVAL '{30 * i} minutes',{i},r,b,n FROM estimated_windows
         """)
     fields = []
-    for i, half in enumerate(HALVES):
+    for i, half in enumerate(halves):
         fields.extend(
             [
                 f"max(r) FILTER (half={i})::BIGINT AS target_rental_{half}",
@@ -180,13 +184,16 @@ def merge_windows(db, original: Path, output: Path, start, end, policy: str):
                       THEN error('recorded and estimated targets overlap') ELSE true END
         ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)
     """,
-            [str(original), str(original), start, end, str(short)],
+            [ *([str(original)] * len(halves)), start, end, str(short)],
         )
         db.execute("DROP TABLE estimated_windows")
-        append_long_targets(db, short, output, start, end, policy=policy)
+        if horizon.max_minutes == 120:
+            append_long_targets(db, short, output, start, end, policy=policy)
+        else:
+            short.replace(output)
     db.execute("DROP TABLE eligible_slots")
-    fields = ", ".join(f"countif(estimated_slots_{w}>0)" for w in TARGET_WINDOWS)
+    fields = ", ".join(f"countif(estimated_slots_{w}>0)" for w in windows)
     counts = db.execute(
         f"SELECT {fields} FROM read_parquet(?)", [str(output)]
     ).fetchall()[0]
-    return dict(zip(TARGET_WINDOWS, counts, strict=True))
+    return dict(zip(windows, counts, strict=True))

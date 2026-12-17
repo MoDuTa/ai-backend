@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
@@ -10,7 +10,7 @@ from urllib.request import urlopen
 from ai_backend.collection.audit import due_inventory_times, inventory_slots, timestamp
 from ai_backend.collection.realtime import KINDS
 from ai_backend.collection.sources import KST
-from ai_backend.collection.status import CollectionDay, InventoryDay
+from ai_backend.collection.status import CollectionDay, InventoryDay, rental_attempts
 
 PAGES = "https://moduta.github.io/ai-backend/status"
 RUN_ID = re.compile(r"[0-9]+-[0-9]+")
@@ -63,6 +63,21 @@ def public_run(record, kind, day, *, published=False):
                     and check["present"] + check["unavailable"] <= check["expected"]
                 ):
                     result["weather_check"] = {k: check[k] for k in keys}
+        if kind == "rental_history":
+            if counts.get("started_at"):
+                summary["started_at"] = timestamp(counts["started_at"]).isoformat()
+            for key in (
+                "recent_files",
+                "recent_rows",
+                "backfill_files",
+                "backfill_rows",
+                "deferred",
+            ):
+                value = counts.get(key)
+                if key == "deferred" and isinstance(value, list):
+                    value = len(value)
+                if type(value) is int and value >= 0:
+                    summary[key] = value
         result["collection_summary"] = summary
     return result
 
@@ -85,8 +100,29 @@ def decode_day(payload, day):
         missing = tuple(sorted(due - present))
         inventory[region] = InventoryDay(len(due), missing, max(present, default=None))
     runs = [public_run(r, r["kind"], day, published=True) for r in payload["runs"]]
+    # 구버전 화면은 알 수 없는 kind가 섞이면 날짜 전체를 읽지 못한다.
+    runs.extend(
+        public_run(r, "rental_history", day, published=True)
+        for r in payload.get("rental_runs", [])
+    )
+    runs.sort(key=lambda r: r["started_at"], reverse=True)
+    carry = [
+        public_run(r, "rental_history", day - timedelta(days=1), published=True)
+        for r in payload.get("rental_carryover", [])
+    ]
+    if len(rental_attempts(carry, day)) != len(carry) or len(
+        {r["run"] for r in runs + carry}
+    ) != len(runs) + len(carry):
+        raise ValueError("자정을 넘긴 대여이력의 수집일 또는 실행 ID를 확인하세요.")
     source = "Drive 파일 대조"
-    return CollectionDay(inventory, source, runs, payload["unreadable"]), as_of
+    return CollectionDay(
+        inventory,
+        source,
+        runs,
+        payload["unreadable"],
+        rental_carryover=carry,
+        rental_available=payload.get("rental_available", True) is True,
+    ), as_of
 
 
 def read_public_day(day: date):

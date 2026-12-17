@@ -11,7 +11,8 @@ import pytest
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
 
-from ai_backend.features.build_monthly_dataset import build_monthly_dataset
+from ai_backend.features import daejeon_monthly
+from ai_backend.features.build_monthly_dataset import BuildStage, build_monthly_dataset
 from ai_backend.features.daejeon_monthly import source_path
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import list_datasets
@@ -19,8 +20,9 @@ from ai_backend.features.drive_catalog import seed
 from ai_backend.features.monthly_inputs import find_month_inputs
 from ai_backend.features.registry import DAEJEON_LABELS, GROUP_OUTPUT_COLUMNS
 from ai_backend.flows.monthly_pipeline import MonthlyPipeline
-from ai_backend.preprocessing import daejeon_srtm, seoul_srtm
+from ai_backend.preprocessing import daejeon_srtm, daejeon_targets, seoul_srtm
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.ui.data_workspace import dataset_workspace
 
 MONTH = "2025-04"
@@ -525,7 +527,7 @@ def test_daejeon_neighbor_checkboxes(all_maps, heights, tmp_path):
             )
             [policy] = user.find(marker="dataset-target-policy").elements
             await user.should_see("60~120분은 6칸")
-            await user.should_see("구형 A 자료")
+            await user.should_see("기록 기반 A 자료")
             await user.should_not_see("target_rental_60_120")
             assert policy.value == "A" and set(policy.options) == {"A", "B", "C"}
             [generate] = user.find(kind=ui.button, content="월별 데이터셋 생성").elements
@@ -662,3 +664,145 @@ def test_rekey_never_reuses_a_future_number():
     assert aliases_at(ids, feb) == {"A": "ST1", "B": "ST2"}
     assert aliases_at(ids, mar) == {"B": "ST1"}
     assert aliases_at(ids, apr) == {"B": "ST1", "A": "ST3"}
+
+@pytest.mark.parametrize("with_height", [False, True])
+def test_station_rollback_during_feature_read_uses_verified_snapshot(
+    drive, heights, tmp_path, monkeypatch, with_height
+):
+    station = source_path(drive, "monthly_stations", MONTH)
+    original_hash = checksum(station)
+    backup = tmp_path / "old.parquet"
+    changed = tmp_path / "new.parquet"
+    table = pd.read_parquet(station)
+    table["nx"] = 77
+    table["latitude"] = 36.01
+    table.to_parquet(changed, index=False)
+    replaced = False
+
+    def switch_after_verification(path):
+        nonlocal replaced
+        digest = checksum(path)
+        if path.name == station.name and not replaced:
+            replaced = True
+            station.replace(backup)
+            changed.replace(station)
+        return digest
+
+    def rollback(stage):
+        if stage == BuildStage.FEATURES:
+            # 목록 조회에 쓰는 검사는 건드리지 않고 실제 피처 생성 중 교체한다.
+            monkeypatch.setattr(daejeon_monthly, "checksum", switch_after_verification)
+        if stage == BuildStage.TARGETS:
+            assert replaced
+            backup.replace(station)
+
+    out = tmp_path / "out"
+    selected = ("srtm_elevation",) if with_height else ()
+    build_monthly_dataset(
+        drive, out, MONTH, selected, region="daejeon", progress=rollback
+    )
+    [result] = out.glob("regions/daejeon/features-*/2025-04")
+    features = pd.read_parquet(result / "features.parquet")
+    assert features.nx.eq(66).all()
+    if with_height:
+        assert (
+            features.loc[features.station_no == "ST0003", "srtm_elevation_m"]
+            .eq(63)
+            .all()
+        )
+    metadata = json.loads((result / "manifest.json").read_text("utf8"))
+    assert {
+        "path": station.relative_to(drive).as_posix(),
+        "sha256": original_hash,
+    } in metadata["source_versions"]
+    assert checksum(station) == original_hash
+
+
+@pytest.mark.parametrize("part", ["station", "manifest"])
+def test_station_snapshot_rejects_changes_since_source_hash(drive, tmp_path, part):
+    station = source_path(drive, "monthly_stations", MONTH)
+    report = station.parent.parent / "manifest.json"
+
+    def change_input(stage):
+        if stage != BuildStage.FEATURES:
+            return
+        data = json.loads(report.read_text("utf8"))
+        if part == "station":
+            pd.read_parquet(station).assign(nx=77).to_parquet(station, index=False)
+            data["outputs"]["monthly/monthly.parquet"]["sha256"] = checksum(station)
+        report.write_text(json.dumps(data, indent=2), encoding="utf8")
+
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="기준판.*변경"):
+        build_monthly_dataset(
+            drive, out, MONTH, (), region="daejeon", progress=change_input
+        )
+    assert not list(out.rglob("features.parquet"))
+
+
+def test_dataset_publish_retries_busy_directory(drive, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    rename = Path.rename
+    blocked = False
+
+    def deny_once(path, target):
+        nonlocal blocked
+        if not blocked and target.name == MONTH and path.name.startswith(".publish-"):
+            blocked = True
+            error = PermissionError("temporary sharing violation")
+            error.winerror = 5
+            raise error
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", deny_once)
+    build_monthly_dataset(drive, out, MONTH, (), region="daejeon")
+    assert blocked
+    [result] = out.glob("regions/daejeon/features-*/2025-04")
+    assert (result / "features.parquet").is_file()
+    assert (result / "manifest.json").is_file()
+
+
+@pytest.mark.parametrize(("minutes", "complete"), [(30, 10), (120, 1)])
+def test_extended_daejeon_target_generation_and_monthly_selection(
+    drive, tmp_path, minutes, complete
+):
+    trips = tmp_path / "trips"
+    trips.mkdir()
+    path = trips / f"{MONTH}.parquet"
+    pd.DataFrame(
+        {
+            "station_no": "ST0003",
+            "bucket_start_kst": pd.date_range("2025-04-01", periods=12, freq="10min"),
+            "rental_count": 1,
+            "return_count": 0,
+        }
+    ).to_parquet(path, index=False)
+    meta(
+        trips / "manifest.json",
+        range=[MONTH, MONTH],
+        excluded_if_either_station=sorted(daejeon_targets.INTERNAL),
+        outputs={MONTH: {"sha256": checksum(path), "rows": 12}},
+        citywide_no_rentals_12h_kst_half_open=[],
+    )
+    original = source_path(drive, "targets", MONTH)
+    tag = "120m-v2" if minutes == 120 else "30m"
+    extended = original.parents[2] / f"model_c_recorded_v1_{tag}"
+    out = tmp_path / "out"
+    horizon = PredictionHorizon(minutes)
+    with pytest.raises(ValueError, match="필수 입력"):
+        build_monthly_dataset(drive, out, MONTH, (), region="daejeon", horizon=horizon)
+    report = daejeon_targets.run(trips, extended, max_minutes=minutes)
+    assert report["outputs"][MONTH]["all_intervals"] == complete
+    build_monthly_dataset(drive, out, MONTH, (), region="daejeon", horizon=horizon)
+    folder = out / f"horizon-{tag}/regions/daejeon/features-base" / MONTH
+    plan = MonthlyPipeline(drive, out, (), "daejeon", horizon=horizon)
+    assert plan.folder(MONTH) == folder
+    published = plan.publish(MONTH, plan.verify(MONTH))
+    assert published == drive / f"regions/daejeon/training_sets/horizon-{tag}/features-base" / MONTH
+    assert checksum(folder / "targets.parquet") == checksum(
+        extended / MONTH / "targets.parquet"
+    )
+    assert (
+        find_month_inputs(drive, MONTH, region="daejeon").files["rentals"][0]
+        == original
+    )

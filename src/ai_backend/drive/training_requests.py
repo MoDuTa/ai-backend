@@ -8,6 +8,8 @@ from itertools import batched
 
 from pydantic import ValidationError
 
+from ai_backend.training.prediction_horizons import PredictionHorizon
+
 from .auth import Client, DriveError
 from .client import FOLDER, Conflict
 from .job_schema import MONTH_PATTERN, PROFILE_PATTERN, Request, Training
@@ -57,10 +59,15 @@ class TrainingStore(JobStore):
                 if all(files[folder].get(key) for key in REQUIRED):
                     yield month, files[folder]
 
-    def _profiles(self, selection):
+    def _profiles(self, selection, max_minutes=60):
         root = self._folders(self.root, "training_sets").get("training_sets")
         if not root:
             return
+        minutes = selection.max_minutes if selection else max_minutes
+        if name := PredictionHorizon(minutes).dataset_folder:
+            root = self._folders(root, name).get(name)
+            if not root:
+                return
         for profile, folder in sorted(self._folders(root, PROFILE_PATTERN).items()):
             if selection and profile != selection.profile:
                 continue
@@ -72,10 +79,10 @@ class TrainingStore(JobStore):
             if ready:
                 yield profile, ready
 
-    def datasets(self, selection: Training | None = None):
+    def datasets(self, selection: Training | None = None, *, max_minutes=60):
         return {
             profile: tuple(sorted(months))
-            for profile, months in self._profiles(selection)
+            for profile, months in self._profiles(selection, max_minutes)
         }
 
     def input_versions(self, selection: Training) -> dict[str, dict[str, str]]:
@@ -98,10 +105,10 @@ class TrainingStore(JobStore):
                 raise ValueError(f"{month} 공유 학습셋의 체크섬이 없습니다.")
         return versions
 
-    def published(self, algorithm, run_id, expected):
+    def published(self, algorithm, run_id, expected, max_minutes=60):
         """동기화 폴더에 저장한 실행이 팀 Drive API에서도 동일한지 확인한다."""
         folder = self.root
-        for name in ("models", algorithm, run_id):
+        for name in (*PredictionHorizon(max_minutes).model_parts, algorithm, run_id):
             folder = self._folders(folder, re.escape(name)).get(name)
             if not folder:
                 return False
@@ -155,9 +162,13 @@ class TrainingService:
         if worker not in self.workers:
             raise DriveError("서버에 등록된 실행 PC를 선택하세요.")
 
-    def datasets(self):
+    def datasets(self, max_minutes=60):
         with open_store() as store:
-            return store.datasets()
+            return (
+                store.datasets(max_minutes=max_minutes)
+                if max_minutes != 60
+                else store.datasets()
+            )
 
     def history(self, worker):
         self._check_worker(worker)

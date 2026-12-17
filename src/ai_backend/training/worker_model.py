@@ -10,6 +10,7 @@ from ai_backend.features.dataset_catalog import shared_training_dir
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
 from ai_backend.features.sharing_policy import check_dataset
 from ai_backend.training.model_catalog import read_model_run
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import (
     Operator,
     artifacts_to_publish,
@@ -30,7 +31,9 @@ def train(request: Request, run_id, drive, models, tracking, versions, report):
     spec = request.training
     if request.kind != "train" or not spec or not consecutive(spec.validation_months):
         raise ValueError("연속된 검증 월을 가진 학습 요청이 필요합니다.")
-    datasets = shared_training_dir(drive)
+    datasets = PredictionHorizon(spec.max_minutes).dataset_root(
+        shared_training_dir(drive)
+    )
     expected = {}
     for month in spec.training_months + spec.validation_months:
         folder = datasets / spec.profile / month
@@ -65,6 +68,7 @@ def train(request: Request, run_id, drive, models, tracking, versions, report):
             spec.training_months,
             spec.validation_months[0],
             spec.validation_months[-1],
+            spec.max_minutes,
         ),
         inventory_dir=inside(drive, drive / INVENTORY_COUNTS),
         rental_dir=inside(drive, drive / RENTAL_COUNTS),
@@ -86,6 +90,7 @@ def publish(request: Request, folder: Path, drive: Path) -> dict[str, str]:
     if (
         not spec
         or model.algorithm != spec.algorithm
+        or model.horizon.max_minutes != spec.max_minutes
         or model.profile != spec.profile
         or model.training_months != spec.training_months
         or model.validation_months != spec.validation_months
@@ -93,7 +98,9 @@ def publish(request: Request, folder: Path, drive: Path) -> dict[str, str]:
         or model.manifest.get("run_id") != folder.name
     ):
         raise ValueError("저장된 모델의 학습 조건이 요청과 다릅니다.")
-    remote = inside(drive, drive / "models" / spec.algorithm / folder.name)
+    remote = inside(
+        drive, model.horizon.model_root(drive) / spec.algorithm / folder.name
+    )
     files = artifacts_to_publish(folder, False)
     expected = {"run.json": checksum(inside(folder, folder / "run.json"))}
     for file in files:

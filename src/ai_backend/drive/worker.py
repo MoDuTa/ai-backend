@@ -15,11 +15,12 @@ from uuid import uuid4
 from pydantic import Field, ValidationError
 
 from ai_backend.local_job import local_job
+from ai_backend.training.prediction_horizons import PredictionHorizon
 
 from .auth import Client, DriveError
 from .client import Conflict
 from .job_schema import TERMINAL, JobId, Record, Request, Status
-from .job_store import WORKER
+from .job_store import WORKER, folder_version
 from .training_requests import TrainingStore
 
 LOG = logging.getLogger("moduta.worker")
@@ -80,6 +81,7 @@ class Worker:
             )
         key = hashlib.sha256(f"{store.root}/{self.id}".encode()).hexdigest()[:24]
         self.receipt = self.models / f".worker-{key}.json"
+        self.horizon_receipt = self.models / f".worker-horizon-{key}.json"
         self.wait_record = self.models / f".request-wait-{key}.json"
         self.seen = set()
         self.active: Active
@@ -95,14 +97,23 @@ class Worker:
                 self.seen.add(request.job_id)
         return sorted(waiting, key=lambda r: (r.created_at, r.job_id))
 
+    def pending_receipt(self):
+        # 롤백 중 생성된 기본 기록과 확장 기록이 모두 있으면 기본 작업부터 인수한다.
+        return next(
+            (p for p in (self.receipt, self.horizon_receipt) if p.exists()), None
+        )
+
+    def _receipt_for(self, request):
+        return self.receipt if folder_version(request) == "1" else self.horizon_receipt
+
     def _save(self, phase, **changes):
         active = self.active.model_copy(update={"phase": phase, **changes})
-        _write_record(self.receipt, active)
+        _write_record(self._receipt_for(active.request), active)
         self.active = active
 
     def _finish(self):
         self.seen.add(self.active.request.job_id)
-        self.receipt.unlink(missing_ok=True)
+        self._receipt_for(self.active.request).unlink(missing_ok=True)
         return self.status.state
 
     def _post(self, state, progress, message):
@@ -119,10 +130,13 @@ class Worker:
         LOG.info("%s · %s · %d%% · %s", req.job_id, state, progress, message)
 
     def _progress(self, event):
-        # 반복마다 Drive API를 호출하지 않고 네 모델의 시작과 주요 단계만 기록한다.
+        # 반복마다 Drive API를 호출하지 않고 타깃별 시작과 주요 단계만 기록한다.
         if event.stage == "fit":
-            percent = 10 + min(event.fitted, 3) * 18
-            message = f"모델 {min(event.fitted + 1, 4)}/4 학습 중"
+            count = PredictionHorizon(
+                self.active.request.training.max_minutes
+            ).model_count
+            percent = 10 + min(event.fitted, count - 1) * 72 // count
+            message = f"모델 {min(event.fitted + 1, count)}/{count} 학습 중"
         elif event.stage == "score":
             percent, message = 85, "검증 지표 계산 중"
         elif event.stage == "save":
@@ -238,10 +252,17 @@ class Worker:
         if self.status.progress < 99:
             self._post("running", 99, "Drive 동기화 확인 중")
         if not self.store.published(
-            req.training.algorithm, self.active.run_id, self.active.checksums
+            req.training.algorithm,
+            self.active.run_id,
+            self.active.checksums,
+            req.training.max_minutes,
         ):
             return "sync"
-        self._post("succeeded", 100, "모델 4개와 검증 결과 게시 확인")
+        self._post(
+            "succeeded",
+            100,
+            f"모델 {PredictionHorizon(req.training.max_minutes).model_count}개와 검증 결과 게시 확인",
+        )
         return self._finish()
 
     def _synced(self, req: Request) -> bool:
@@ -305,7 +326,7 @@ class Worker:
         """PC가 사용 중이면 대기 상태를 그대로 둔다. 한 번에 최대 한 건을 처리한다."""
         self.store.check_job_access()
         requests = []
-        if not self.receipt.exists():
+        if self.pending_receipt() is None:
             requests = self.queued()
             if not requests:
                 return "idle"
@@ -314,13 +335,19 @@ class Worker:
                 stack.enter_context(local_job())
             except FileExistsError:
                 return "busy"
-            if self.receipt.exists():
-                self.active = Active.read_saved(self.receipt.read_bytes())
+            if receipt := self.pending_receipt():
+                self.active = Active.read_saved(receipt.read_bytes())
                 if (
                     self.active.request.worker_id != self.id
                     or not self.active.request.training
                 ):
                     raise DriveError("로컬 Worker 처리 기록을 확인하세요.")
+                # 초기 개발 버전에서 기본 경로에 저장한 확장 요청도 실행 ID와 체크섬을 유지한다.
+                target = self._receipt_for(self.active.request)
+                if receipt != target:
+                    if target.exists():
+                        raise DriveError("중복된 Worker 복구 기록을 확인하세요.")
+                    receipt.rename(target)
             elif requests:
                 req = requests[0]
                 if not self._synced(req):
@@ -341,7 +368,7 @@ def run(worker, args):
         worker.store.check_job_access()
         waiting = worker.queued()
         print(
-            f"{worker.id} · 대기 중인 학습 요청 {len(waiting)}건 · 로컬 처리 기록 {'있음' if worker.receipt.exists() else '없음'}"
+            f"{worker.id} · 대기 중인 학습 요청 {len(waiting)}건 · 로컬 처리 기록 {'있음' if worker.pending_receipt() else '없음'}"
         )
         return 0
     sync_started = None

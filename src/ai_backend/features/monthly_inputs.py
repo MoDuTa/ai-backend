@@ -3,6 +3,7 @@
 import json
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
+from functools import partial
 from pathlib import Path
 
 import duckdb
@@ -48,6 +49,7 @@ from ai_backend.preprocessing.rental_profile import profile_inputs, profile_meta
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.preprocessing.seoul_srtm import RAW as SRTM_RAW
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 TRANSIT_HISTORY_DAYS = 56
 WEATHER_LAG_MINUTES = 60
@@ -260,9 +262,121 @@ def neighbor_maps(
     return paths if all(p.is_file() for p in paths) else ()
 
 
+def _check_sources(root, digests, info, paths):
+    for path in paths:
+        if path not in digests:
+            digests[path] = checksum(path)
+    if info["sources"] != {p.relative_to(root).as_posix(): digests[p] for p in paths}:
+        raise ValueError("입력 버전 불일치")
+
+
+def _existing(root: Path, *paths: str) -> tuple[Path, ...]:
+    return tuple(
+        path
+        for name in paths
+        if (path := root / name).is_file() and not (path.parent / PENDING).exists()
+    )
+
+
+def validate_status_sources(
+    status_files: tuple[Path, ...], source_hashes: dict[str, str]
+) -> None:
+    for path in status_files:
+        info = json.loads(pq.read_metadata(path).metadata[b"rental_status"])
+        if any(source_hashes.get(k) != v for k, v in info["sources"].items()):
+            raise ValueError(
+                f"{path.stem} 0건 판정표와 입력 버전이 다릅니다. 다시 정제하세요."
+            )
+
+
+def find_seoul_targets(
+    db: duckdb.DuckDBPyConnection,
+    root: Path,
+    start: date,
+    end: date,
+    *,
+    horizon: PredictionHorizon,
+    check_status: bool,
+    allow_evidence: bool = True,
+    digests: dict | None = None,
+) -> MonthInputs:
+    """정답을 다시 만들 때는 대여소 기준판·날씨 등 피처 입력을 조회하지 않는다."""
+    month = start.strftime("%Y-%m")
+    existing = partial(_existing, root)
+    files, dependencies, custom_errors = {}, {}, {}
+    if digests is None:
+        digests = {}
+    rentals = existing(f"{RENTAL_COUNTS}/{month}.parquet")
+    evidence = existing(*TARGET_EVIDENCE_FILES) if allow_evidence else ()
+    use_evidence = len(evidence) == len(TARGET_EVIDENCE_FILES)
+    if use_evidence:
+        files["target_evidence"] = evidence
+    if matching_rows(
+        db,
+        rentals,
+        RENTAL_AVAILABILITY_SQL,
+        start,
+        end,
+        use_evidence,
+    ):
+        # 근거가 있으면 다음 달에 필요한 시간대에 거래 행이 없어도 읽습니다.
+        following = existing(f"{RENTAL_COUNTS}/{end.isoformat()[:7]}.parquet")
+        if matching_rows(
+            db,
+            following,
+            RENTAL_AVAILABILITY_SQL,
+            end,
+            datetime.combine(end, time.min)
+            + timedelta(minutes=horizon.next_month_minutes),
+            use_evidence,
+        ):
+            rentals = (*rentals, *following)
+        files["rentals"] = rentals
+        if check_status:
+            # 월말 정답에 필요한 다음 달 구간도 같은 판정 기준을 사용합니다.
+            # 판정표가 없어도 기본 정답은 생성할 수 있습니다.
+            status = tuple(
+                root / SOURCES["rental_status"].pattern.format(month=p.stem)
+                for p in rentals
+            )
+            from ai_backend.preprocessing.rental_status import status_inputs
+
+            status_deps = []
+            try:
+                for path in status:
+                    meta = pq.read_metadata(path)
+                    info = json.loads((meta.metadata or {})[b"rental_status"])
+                    if (
+                        not meta.num_rows
+                        or info["month"] != path.stem
+                        or info["basis"] != "seoul_rental_status_v1"
+                        or info["has_evidence"] is not use_evidence
+                        or not isinstance(info["sources"], dict)
+                    ):
+                        raise ValueError
+                    snap, _, _, trips, stocks, evidence_paths = status_inputs(
+                        root, path.stem
+                    )
+                    deps = (snap, *trips, *stocks, *evidence_paths)
+                    _check_sources(root, digests, info, deps)
+                    status_deps.extend(deps)
+            except (OSError, KeyError, ValueError, TypeError):
+                custom_errors["rental_status"] = (
+                    f"{path.stem} 추정 0건 판정표가 없거나 기준 또는 입력 버전이 다릅니다. "
+                    "rental_status 정제를 확인하세요."
+                )
+            else:
+                files["rental_status"] = status
+                dependencies["rental_status"] = tuple(dict.fromkeys(status_deps))
+    return MonthInputs(
+        start, end, files, custom_errors=custom_errors, dependencies=dependencies
+    )
+
+
 def find_month_inputs(
     root: Path, month: str, *, custom_keys: tuple[str, ...] | None = None, region: str = SEOUL,
     check_status: bool = True,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> MonthInputs:
     if not MONTH_PATTERN.fullmatch(month):
         raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
@@ -271,7 +385,7 @@ def find_month_inputs(
     if region == DAEJEON:
         from ai_backend.features.daejeon_monthly import discover, source_path
 
-        files, errors = discover(root, start, custom_keys)
+        files, errors = discover(root, start, custom_keys, horizon=horizon)
         extended = (
             "station_identity" in files
             and source_path(root, "rentals", month).parent.is_dir()
@@ -294,25 +408,9 @@ def find_month_inputs(
         reports = (table.with_name("manifest.json"), root / SRTM_RAW / "manifest.json")
         return tuple(path for path in reports if path.is_file())
 
-    def check_sources(info, paths):
-        for path in paths:
-            if path not in digests:
-                digests[path] = checksum(path)
-        if info["sources"] != {p.relative_to(root).as_posix(): digests[p] for p in paths}:
-            raise ValueError("입력 버전 불일치")
-
-
-    def existing(*paths: str) -> tuple[Path, ...]:
-        return tuple(
-            path for name in paths
-            if (path := root / name).is_file() and not (path.parent / PENDING).exists()
-        )
-
+    existing = partial(_existing, root)
     stations = existing(STATION_SNAPSHOTS)
     capacity = existing(STATION_CAPACITY)
-    rentals = existing(f"{RENTAL_COUNTS}/{month}.parquet")
-    evidence = existing(*TARGET_EVIDENCE_FILES)
-    use_evidence = len(evidence) == len(TARGET_EVIDENCE_FILES)
     holidays = existing(HOLIDAY_FILES.format(year=start.year))
     transit = existing(
         *(
@@ -363,62 +461,20 @@ def find_month_inputs(
                 ):
                     files["srtm_elevation"] = srtm
                     dependencies["srtm_elevation"] = srtm_manifests(srtm[0])
-        if use_evidence:
-            files["target_evidence"] = evidence
-        if matching_rows(
+        target_inputs = find_seoul_targets(
             db,
-            rentals,
-            RENTAL_AVAILABILITY_SQL,
+            root,
             start,
             end,
-            use_evidence,
-        ):
-            # 근거가 있으면 희소 집계 파일의 다음 달 첫 50분에 거래 행이 없어도 읽습니다.
-            following = existing(f"{RENTAL_COUNTS}/{end.isoformat()[:7]}.parquet")
-            if matching_rows(
-                db,
-                following,
-                RENTAL_AVAILABILITY_SQL,
-                end,
-                datetime.combine(end, time.min) + timedelta(minutes=50),
-                use_evidence,
-            ):
-                rentals = (*rentals, *following)
-            files["rentals"] = rentals
-            if check_status:
-                # 월말 정답에 필요한 다음 달 첫 50분도 같은 판정 기준을 사용합니다.
-                # 판정표가 없어도 기본 정답은 생성할 수 있습니다.
-                status = tuple(
-                    root / SOURCES["rental_status"].pattern.format(month=p.stem)
-                    for p in rentals
-                )
-                from ai_backend.preprocessing.rental_status import status_inputs
-
-                status_deps = []
-                try:
-                    for path in status:
-                        meta = pq.read_metadata(path)
-                        info = json.loads((meta.metadata or {})[b"rental_status"])
-                        if (
-                            not meta.num_rows
-                            or info["month"] != path.stem
-                            or info["basis"] != "seoul_rental_status_v1"
-                            or info["has_evidence"] is not use_evidence
-                            or not isinstance(info["sources"], dict)
-                        ):
-                            raise ValueError
-                        snap, _, _, trips, stocks, evidence_paths = status_inputs(root, path.stem)
-                        deps = (snap, *trips, *stocks, *evidence_paths)
-                        check_sources(info, deps)
-                        status_deps.extend(deps)
-                except (OSError, KeyError, ValueError, TypeError):
-                    custom_errors["rental_status"] = (
-                        f"{path.stem} 추정 0건 판정표가 없거나 기준 또는 입력 버전이 다릅니다. "
-                        "rental_status 정제를 확인하세요."
-                    )
-                else:
-                    files["rental_status"] = status
-                    dependencies["rental_status"] = tuple(dict.fromkeys(status_deps))
+            horizon=horizon,
+            check_status=check_status,
+            digests=digests,
+        )
+        files.update(target_inputs.files)
+        dependencies.update(target_inputs.dependencies)
+        custom_errors.update(target_inputs.custom_errors)
+        use_evidence = "target_evidence" in files
+        if "rentals" in files:
             recent = existing(RECENT_USAGE.format(month=month))
             if recent and recent_metadata(recent[0], start, use_evidence):
                 previous = existing(f"{RENTAL_COUNTS}/{previous_day:%Y-%m}.parquet")
@@ -446,7 +502,7 @@ def find_month_inputs(
                     if info["start"] != first.isoformat():
                         raise ValueError
                     deps = (*trips, *evidence_paths)
-                    check_sources(info, deps)
+                    _check_sources(root, digests, info, deps)
                 except (OSError, ValueError, KeyError):
                     custom_errors.update(dict.fromkeys(
                         RENTAL_PROFILE_GROUPS, "입력 버전이 다릅니다. 평소 이용량을 --overwrite로 다시 정제하세요."

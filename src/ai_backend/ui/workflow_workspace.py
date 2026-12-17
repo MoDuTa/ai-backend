@@ -23,6 +23,10 @@ from ai_backend.flows.workflow_state import (
 )
 from ai_backend.training import daejeon_policy
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
+from ai_backend.training.prediction_horizons import (
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
+)
 from ai_backend.training.run_history import (
     Operator,
     local_tracking_dir,
@@ -95,6 +99,18 @@ def workflow_workspace(
                     .props("outlined dense")
                     .classes("flex-1")
                 )
+            minutes = (
+                ui.select(
+                    {
+                        n: f"{n}분 · 모델 {PredictionHorizon(n).model_count}개"
+                        for n in SUPPORTED_HORIZONS
+                    },
+                    value=60,
+                    label="워크플로우 최대 예측 시간",
+                )
+                .props("outlined dense")
+                .mark("workflow-horizon")
+            )
             algorithm = (
                 ui.select(ALGORITHM_LABELS, value="lightgbm", label="학습 알고리즘")
                 .props("outlined dense")
@@ -139,10 +155,13 @@ def workflow_workspace(
                     .props("outlined dense")
                     .mark("workflow-trials")
                 )
-                ui.label(
-                    "알고리즘별 기본 범위에서 탐색합니다. Trial마다 모델 4개를 학습하고, "
-                    "최종 설정으로 4개를 다시 학습합니다."
-                ).classes("subtle")
+                ui.label().classes("subtle").bind_text_from(
+                    minutes,
+                    "value",
+                    lambda n: (
+                        f"Trial마다 모델 {PredictionHorizon(n).model_count}개를 학습하고 최종 설정으로 같은 수의 모델을 다시 학습합니다."
+                    ),
+                )
             metric = ui.select(
                 {key: key.upper() for key in SELECTION_METRICS},
                 value="mae",
@@ -191,6 +210,7 @@ def workflow_workspace(
             ui.html("<h2>실행 기록</h2>").classes("catalog-title")
             jobs = (
                 ui.select({}, label="워크플로우")
+                .mark("workflow-record")
                 .props("outlined dense")
                 .classes("w-full")
             )
@@ -233,7 +253,7 @@ def workflow_workspace(
             raise ValueError("실행 기록 형식을 확인하세요.")
         state.set_text(f"{status_label} · 실행 {attempt}회")
         details = (
-            f"{ALGORITHM_LABELS[request.algorithm]} · "
+            f"{ALGORITHM_LABELS[request.algorithm]} · 최대 {request.max_minutes}분 · "
             + (f"정답 정책 {daejeon_policy.TITLES[request.target_policy]} · " if daejeon else "")
             + f"{profile_label(request.profile, labels, region=request.region)} · 학습 {', '.join(request.training)} · "
             f"검증 {request.start} ~ {request.end}"
@@ -303,19 +323,22 @@ def workflow_workspace(
         try:
             await shield(task)
         finally:
-            draw()
+            if not feedback.is_deleted:
+                draw()
 
     async def execute(job: WorkflowRecord) -> None:
+        training_job.workflow_id = job.id
         reload(job.id)
         feedback.set_text("Prefect 실행을 준비하는 중")
         try:
             output = await run.io_bound(execute_workflow, job)
-            if output is not None:
+            if output is not None and not feedback.is_deleted:
                 feedback.set_text(f"워크플로우 완료 · {output}")
                 if is_current():
                     on_completed()
         except (OSError, ValueError, RuntimeError) as exc:
-            feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
+            if not feedback.is_deleted:
+                feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
 
     async def create_and_execute(request: WorkflowRequest) -> None:
         try:
@@ -356,6 +379,7 @@ def workflow_workspace(
                 operator_id=operator.id,
                 operator_name=operator.name,
                 algorithm=algorithm.value,
+                max_minutes=minutes.value,
                 tuning_trials=int(trials.value or 0) if tune.value else None,
                 selection_metric=metric.value,
                 include_estimated_zeros=estimated.value,
@@ -413,5 +437,5 @@ def workflow_workspace(
     resume.on_click(resume_workflow)
     jobs.on_value_change(draw)
     ui.timer(1, draw)
-    reload()
+    reload(training_job.workflow_id)
     return refresh_features

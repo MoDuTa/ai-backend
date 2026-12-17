@@ -9,7 +9,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
@@ -44,6 +44,10 @@ from ai_backend.preprocessing.inventory_hourly import (
     SOURCE_COLUMNS as INVENTORY_COLUMNS,
 )
 from ai_backend.preprocessing.station_event_map import input_events, iso_day
+from ai_backend.training.prediction_horizons import (
+    DEFAULT_HORIZON,
+    PredictionHorizon,
+)
 
 MONTH_PATTERN = re.compile(r"20\d\d-(0[1-9]|1[0-2])")
 
@@ -517,16 +521,33 @@ def list_datasets(
     *,
     region: str = SEOUL,
     catalog: Catalog | None = None,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> list[CatalogEntry]:
+    output_dir = horizon.dataset_root(output_dir)
     catalog = catalog or read_catalog(drive_root, region)
     entries = []
     if drive_root is not None:
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
-        entries.extend(
-            _source_entry(drive_root, source_id, source, region)
-            for source_id, source in catalog.sources.items()
-        )
+        for source_id, source in catalog.sources.items():
+            if (
+                region == DAEJEON
+                and source_id == "targets"
+                and horizon != DEFAULT_HORIZON
+                and not (
+                    (drive_root / catalog.sources["station_identity"].pattern).is_file()
+                    and (horizon.max_minutes == 30 or (drive_root / catalog.sources["rentals"].pattern).parent.is_dir())
+                )
+            ):
+                version = PurePosixPath(source.pattern).parent.parent
+                source = replace(
+                    source,
+                    pattern=str(
+                        version.with_name(f"{version.name}_{horizon.storage_key}")
+                        / PurePosixPath(source.pattern).relative_to(version)
+                    ),
+                )
+            entries.append(_source_entry(drive_root, source_id, source, region))
         if catalog.dem:
             entries.append(
                 CatalogEntry(
@@ -551,7 +572,7 @@ def list_datasets(
     local = regional_output(output_dir, region)
     entries.extend(training_entries(local, labels=labels, region=region))
     if drive_root is not None:
-        shared = shared_training_dir(drive_root, region)
+        shared = horizon.dataset_root(shared_training_dir(drive_root, region))
         if shared.resolve() != local.resolve():
             entries.extend(
                 training_entries(shared, shared=True, labels=labels, region=region)
@@ -571,7 +592,9 @@ def training_entries(
             periods = "두 30분 구간"
             if region == DAEJEON:
                 info = read_report(targets.with_name("manifest.json"))
-                if info.get("target_horizon_minutes") == 120:
+                if info.get("max_minutes") == 30:
+                    periods = "0~30분 한 구간"
+                elif info.get("max_minutes", info.get("target_horizon_minutes")) == 120:
                     periods = "0~30분·30~60분·60~120분 세 구간"
             suffix = f" · {title}" if profile != "legacy" else ""
             if shared:
@@ -688,7 +711,11 @@ def preview_row(path: Path) -> tuple[str, dict]:
             try:
                 with path.open("rb") as stream:
                     item = next(
-                        (node for _, node in ET.iterparse(stream) if node.tag == "item"),
+                        (
+                            node
+                            for _, node in ET.iterparse(stream)
+                            if node.tag == "item"
+                        ),
                         None,
                     )
             except ET.ParseError as exc:
@@ -702,7 +729,9 @@ def preview_row(path: Path) -> tuple[str, dict]:
                 row = _csv_preview(stream.read)
         case ".zip":
             with ZipFile(path, metadata_encoding="cp949") as archive:
-                if re.fullmatch(r"(?:N37E12[67]|N36E127)\.SRTMGL1\.hgt\.zip", path.name):
+                if re.fullmatch(
+                    r"(?:N37E12[67]|N36E127)\.SRTMGL1\.hgt\.zip", path.name
+                ):
                     tile = path.name.split(".")[0]
                     member = f"{tile}.hgt"
                     # HGT 첫 표본은 타일 북서쪽 모서리의 고도다.

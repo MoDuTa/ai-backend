@@ -35,6 +35,7 @@ from ai_backend.features.sharing_policy import (
 )
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
 EXPERIMENT = "moduta-model-c"
@@ -260,6 +261,7 @@ class TrackedRun:
         if (score := report.get("selection_score")) is not None:
             points.append(Metric(f"{split}/score", score, finished, 0))
         if averages := report.get("target_averages"):
+            mean_metric = PredictionHorizon(report.get("max_minutes", 60)).mean_metric
             for prefix, step, row in (
                 (split, 0, averages["overall"]),
                 *(
@@ -268,12 +270,17 @@ class TrackedRun:
                 ),
             ):
                 points.extend(
-                    Metric(f"{prefix}/four_target_mean/{key}", value, finished, step)
+                    Metric(f"{prefix}/{mean_metric}/{key}", value, finished, step)
                     for key, value in row.items()
                     if value is not None
                 )
-        if comparison := report.get("inventory_comparison"):
-            prefix = f"{split}/inventory_60_comparison"
+        for minutes, key in (
+            (60, "inventory_comparison"),
+            (120, "inventory_comparison_120"),
+        ):
+            if not (comparison := report.get(key)):
+                continue
+            prefix = f"{split}/inventory_{minutes}_comparison"
             for scope, step, row in (
                 (prefix, 0, comparison["overall"]),
                 *(
@@ -432,8 +439,15 @@ def _publication_bundle(
         raise ValueError(NOTICE)
     if not is_evaluation:
         models = info["models"]
-        if not isinstance(models, dict) or len(set(models.values())) != 4:
-            raise ValueError("공유할 모델 파일 4개의 이름이 필요합니다.")
+        horizon = PredictionHorizon(info.get("max_minutes", 60))
+        count = horizon.model_count
+        if (
+            not isinstance(models, dict)
+            or len(models) != count
+            or ("max_minutes" in info and set(models) != set(horizon.targets))
+            or len(set(models.values())) != count
+        ):
+            raise ValueError(f"공유할 모델 파일 {count}개의 이름이 필요합니다.")
         names.extend(models.values())
     if any(
         not isinstance(name, str)
@@ -474,6 +488,12 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     if record["params"].get("region", region) != region:
         raise ValueError("실행 기록과 산출물의 지역이 다릅니다.")
     models = shared_artifact_dir(drive, "models", region)
+    horizon = PredictionHorizon(metadata.get("max_minutes", 60))
+    if str(record["params"].get("max_minutes", horizon.max_minutes)) != str(
+        horizon.max_minutes
+    ):
+        raise ValueError("실행 기록과 공유 산출물의 예측 시간이 다릅니다.")
+    models = horizon.dataset_root(models)
     if is_evaluation:
         model_version = record["tags"]["moduta.model_run_id"]
         if not model_version.startswith("run-") or any(
@@ -495,8 +515,8 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
 
     def ensure_study(artifacts: Path) -> None:
         manifest = json.loads((artifacts / "manifest.json").read_text(encoding="utf-8"))
-        if artifact_region(manifest) != region:
-            raise ValueError("공유 중 산출물의 지역이 바뀌었습니다.")
+        if manifest != metadata:
+            raise ValueError("게시 중 실행 정보가 변경되었습니다.")
         if is_evaluation:
             return
         origin = manifest.get("tuning_origin")

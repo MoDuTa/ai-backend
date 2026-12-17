@@ -254,3 +254,98 @@ def test_status_inputs_stop_at_split(tmp_path, month, expected):
         policy_inputs(tmp_path, inputs)
     inputs.files["station_identity"] = ()
     assert policy_inputs(tmp_path, inputs)[-1].stem == expected
+
+
+def test_six_weighted_models_round_trip(tmp_path, monkeypatch):
+    """대전 120분 학습·공유·재검증과 기간 끝의 구간별 가중치 마스킹."""
+    from ai_backend.training.evaluate_model_c import evaluate_saved_model
+    from ai_backend.training.model_catalog import list_model_runs, saved_report
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+    from ai_backend.training.train_model_c import Selection, train_model_c
+    from ai_backend.ui.model_validation import scan_validation_sources
+
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    horizon = PredictionHorizon(120)
+    base = tmp_path / "sets"
+    root = horizon.dataset_root(base)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    sources = {}
+    for month, last in (("2025-06", 30), ("2025-07", 31)):
+        f, t = sample(root / "regions/daejeon", month, "C")
+        sources[month] = (f, t)
+        profile = t.parent.parent.name
+        frame = pd.read_parquet(f)
+        at = pd.Timestamp(f"{month}-{last} 22:00")
+        frame["prediction_at_kst"] = [
+            at + pd.Timedelta(minutes=m) for m in (-20, -10, 0, 10, 60, 90)
+        ]
+        frame["hr"] = frame.prediction_at_kst.dt.hour
+        frame.to_parquet(f, index=False)
+        labels = frame[["station_no", "prediction_at_kst"]].copy()
+        for lo, hi in horizon.intervals:
+            labels[f"target_rental_{lo}_{hi}"] = [1, 2, 0, 1, 2, 1]
+            labels[f"target_return_{lo}_{hi}"] = [2, 1, 0, 1, 2, 1]
+            labels[f"estimated_slots_{lo}_{hi}"] = [0, 1, (hi - lo) // 10, 1, 1, 1]
+            labels[f"weight_{lo}_{hi}"] = [1.0, 0.5, 0.5, 0.5, 0.5, 0.5]
+        labels.to_parquet(t, index=False)
+        path = t.with_name("manifest.json")
+        meta = json.loads(path.read_bytes())
+        meta.update(max_minutes=120, target_columns=horizon.target_columns)
+        path.write_text(json.dumps(meta), encoding="utf8")
+    with prepare_model_c_data(
+        root,
+        profile,
+        sources,
+        ("2025-06",),
+        ("2025-07",),
+        region="daejeon",
+        threads=1,
+        horizon=horizon,
+    ) as data:
+        for direction in ("rental", "return"):
+            with data.weighted_matrix(direction + "_60_120") as (_, labels, weights):
+                assert sorted(weights.tolist()) == [0.5, 0.5, 1.0]
+                assert len(labels) == 3
+    events = []
+    saved = train_model_c(
+        root,
+        tmp_path / "models",
+        Selection(profile, ("2025-06",), "2025-07", "2025-07", 120),
+        region="daejeon",
+        settings={"rounds": 2, "num_threads": 1},
+        progress=events.append,
+        require_tracking=True,
+        share_drive=drive,
+    )
+    assert events[-1].fitted == 6 and events[-1].max_minutes == 120
+    [run], skipped = list_model_runs(tmp_path / "empty", drive, region="daejeon")
+    assert not skipped and tuple(run.files) == horizon.targets
+    assert (
+        run.folder
+        == drive / "regions/daejeon/models/horizon-120m-v2/lightgbm" / saved.name
+    )
+    assert run.manifest["target_policy"] == "C"
+    assert [run.manifest["training_rows"][k] for k in horizon.targets] == [
+        6,
+        6,
+        5,
+        5,
+        3,
+        3,
+    ]
+    assert (
+        str(root / "regions/daejeon")
+        in scan_validation_sources(tmp_path / "empty", base, drive, region="daejeon")[2]
+    )
+    report = evaluate_saved_model(run, root, "2025-07", "2025-07")
+    assert report["selection_score"] == pytest.approx(
+        saved_report(run)["selection_score"]
+    )
+    assert report["overall"]["return_0_120"]["samples"] == 3
+    assert "inventory_120" not in report["overall"]
+    assert (
+        json.loads((saved / "run.json").read_bytes())["mlflow"]["params"]["model_count"]
+        == "6"
+    )

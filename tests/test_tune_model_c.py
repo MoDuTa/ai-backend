@@ -148,7 +148,7 @@ def test_study_reuses_preparation_and_trains_exactly_four_models_per_trial(
         validation = trial.user_attrs["validation"]
         assert set(validation["monthly"]) == {"2024-02"}
         values = validation["overall"]
-        assert [values[target]["samples"] for target in TARGETS] == [300, 300, 250, 300]
+        assert [values[target]["samples"] for target in TARGETS] == [301, 301, 250, 300]
         expected = sum(values[target][metric] for target in TARGETS) / len(TARGETS)
         assert trial.value == pytest.approx(expected)
         assert trial.value == validation["selection_score"]
@@ -178,7 +178,7 @@ def test_refit_rejects_mismatched_settings_labels_and_dataset_versions(
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     monkeypatch.setattr(
         model_training,
-        "fit_model_c",
+        "_fit_targets",
         lambda *args, **kw: pytest.fail("입력 변경 후 모델 학습"),
     )
     datasets_with_changed_hash = [

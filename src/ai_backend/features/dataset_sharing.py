@@ -12,6 +12,7 @@ from ai_backend.features.dataset_catalog import MONTH_PATTERN, shared_training_d
 from ai_backend.features.publish_directory import publish_directory
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.features.sharing_policy import check_dataset
+from ai_backend.training.prediction_horizons import PredictionHorizon
 
 DATASET_FILES = ("features.parquet", "targets.parquet", "manifest.json")
 QUALITY_FILE = "quality.json"
@@ -29,9 +30,15 @@ def publish_monthly_dataset(
     if region not in (SEOUL, DAEJEON):
         raise ValueError("지원하지 않는 학습셋 지역입니다.")
     relative = folder.resolve().relative_to(output_dir.resolve())
+    parts = relative.parts
+    version = parts[0] if parts and parts[0].startswith("horizon-") else None
+    if version:
+        parts = parts[1:]
+    if region == DAEJEON and parts[:2] == ("regions", DAEJEON):
+        parts = parts[2:]
+        relative = Path(version, *parts) if version else Path(*parts)
     if not MONTH_PATTERN.fullmatch(folder.name) or not (
-        len(relative.parts) == 1
-        or (len(relative.parts) == 2 and relative.parts[0].startswith("features-"))
+        len(parts) == 1 or (len(parts) == 2 and parts[0].startswith("features-"))
     ):
         raise ValueError(f"공유할 월별 학습셋 경로를 확인하세요. {folder}")
     if not drive.is_dir():
@@ -53,6 +60,15 @@ def publish_monthly_dataset(
     # 지역 항목을 쓰기 전에 만든 서울 학습셋도 그대로 공유할 수 있다.
     if manifest.get("region", SEOUL) != region:
         raise ValueError("학습셋 지역과 공유 대상 지역이 다릅니다.")
+
+    minutes = manifest.get("max_minutes", 60)
+    horizon = PredictionHorizon(minutes)
+    if version != horizon.dataset_folder:
+        raise ValueError("공유 경로와 학습셋의 예측 시간이 다릅니다.")
+    if minutes == 120 and manifest.get("target_columns") != list(
+        horizon.target_columns
+    ):
+        raise ValueError("120분 학습셋의 60~120분 정답 열을 확인하세요.")
     check_dataset(folder, manifest)
     names = DATASET_FILES
     if manifest.get("quality_file") or (folder / QUALITY_FILE).is_file():

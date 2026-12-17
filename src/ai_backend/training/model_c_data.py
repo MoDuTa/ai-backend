@@ -1,8 +1,8 @@
-"""Validate and join monthly data for the four Model C regressors."""
+"""Validate and join monthly data for Model C regressors."""
 
 import json
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from shutil import copyfile
 
@@ -20,10 +20,11 @@ from ai_backend.training.build_targets import (
     ESTIMATED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 KEYS = ("station_no", "prediction_at_kst")
 TEXT_CATEGORIES = ("station_no", "model_station_id", "holiday_name")
-TARGETS = ("rental_0_30", "return_0_30", "rental_30_60", "return_30_60")
+TARGETS = DEFAULT_HORIZON.targets
 CATEGORICAL_NUMBERS = ("weekday", "month_of_year", "season", "precipitation_type")
 BATCH_ROWS = 65536
 TARGET_BASIS_LABELS = {
@@ -45,6 +46,15 @@ def parse_months(values: object) -> tuple[str, ...]:
 
 def month_end(month: str) -> date:
     return (date.fromisoformat(f"{month}-01") + timedelta(days=32)).replace(day=1)
+
+
+def period_cutoffs(months: tuple[str, ...]) -> dict[str, date]:
+    """같은 용도로 연속 선택한 월들의 마지막 날 다음 자정을 반환한다."""
+    ends = {}
+    for month in sorted(months, reverse=True):
+        following = month_end(month)
+        ends[month] = ends.get(following.strftime("%Y-%m"), following)
+    return ends
 
 
 def validation_months(
@@ -156,7 +166,7 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
                 or pa.types.is_floating(dtype)
                 or pa.types.is_boolean(dtype)
             ) or name.startswith(
-                ("target_", "estimated_slots_", "weight_0_30", "weight_30_60")
+                ("target_", "estimated_slots_", "weight_0_30", "weight_30_60", "weight_60_120")
             ):
                 raise ValueError(f"학습에 사용할 수 없는 피처입니다. {name}")
     return columns
@@ -196,10 +206,11 @@ def stage_month(
     cutoff: date,
     columns: tuple[str, ...],
     *,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
     region: str = SEOUL,
 ) -> dict[str, int]:
     features, targets = source
-    target_cols = [f"target_{target}" for target in TARGETS]
+    target_cols = horizon.target_columns
     target_schema = pq.read_schema(targets)
     existing = set(target_schema.names)
     if not {*KEYS, *target_cols}.issubset(existing):
@@ -207,18 +218,17 @@ def stage_month(
     projection = ", ".join(f"f.{identifier(name)}" for name in columns)
     if "model_station_id" in columns:
         projection = "f.station_no, " + projection
-    # 서울은 기존 60분 공통 표본을 유지한다. 타슈는 분할 마지막 23:30에도
-    # 첫 30분 정답이 유효하므로 뒤 구간만 NULL로 가린 뒤 타깃별로 센다.
+    # 구간 종료가 선택 기간을 넘어갈 때 해당 구간의 정답과 가중치만 함께 가린다.
     if region == DAEJEON:
         for schema in (pq.read_schema(features), target_schema):
             dtype = schema.field("station_no").type
             if not (pa.types.is_string(dtype) or pa.types.is_large_string(dtype)):
                 raise ValueError(f"타슈 대여소 번호는 ST로 시작하는 문자열이어야 합니다. {month}")
-    horizon = 30 if region == DAEJEON else 60
+    windows = {f"{lo}_{hi}": (hi-lo)//10 for lo, hi in horizon.intervals}
     basis = read_target_basis(targets.with_name("manifest.json"))
     markers = {
         f"{kind}_{half}"
-        for half in daejeon_policy.HALVES
+        for half in windows
         for kind in ("estimated_slots", "weight")
     }
     if basis in daejeon_policy.LABELS:
@@ -227,25 +237,29 @@ def stage_month(
     elif markers & existing:
         raise ValueError(f"{month} 대전 정답 정책과 가중치 열이 일치하지 않습니다.")
     values = [*target_cols, *sorted(markers & existing)]
+    boundary = datetime.combine(cutoff, time.min)
     observations = ", ".join(
-        f"CASE WHEN f.prediction_at_kst <= $5::DATE - INTERVAL '60 minutes' "
-        f"THEN y.{name} END AS {name}"
-        if region == DAEJEON and name.endswith("_30_60")
-        else f"y.{name}"
+        f"CASE WHEN f.prediction_at_kst <= ?::TIMESTAMP THEN y.{name} END AS {name}"
         for name in values
     )
     has_label = " OR ".join(f"{name} IS NOT NULL" for name in target_cols)
     db.sql(
         f"""
-        SELECT * FROM (
+        WITH masked AS (
             SELECT {projection}, f.prediction_at_kst, {observations}
-            FROM read_parquet($1) f
-            JOIN read_parquet($2) y USING (station_no, prediction_at_kst)
-            WHERE f.prediction_at_kst >= $3::DATE AND f.prediction_at_kst < $4::DATE
-              AND f.prediction_at_kst <= $5::DATE - INTERVAL '{horizon} minutes'
-        ) WHERE {has_label}
+            FROM read_parquet(?) f
+            JOIN read_parquet(?) y USING (station_no, prediction_at_kst)
+            WHERE f.prediction_at_kst >= ?::DATE AND f.prediction_at_kst < ?::DATE
+        )
+        SELECT * FROM masked WHERE {has_label}
         """,
-        params=[str(features), str(targets), f"{month}-01", month_end(month), cutoff],
+        params=[
+            *(boundary - timedelta(minutes=int(name.rsplit("_", 1)[1])) for name in values),
+            str(features),
+            str(targets),
+            f"{month}-01",
+            month_end(month),
+        ],
     ).write_parquet(str(output), compression="zstd")
     if db.execute(
         """SELECT 1 FROM read_parquet(?) GROUP BY station_no, prediction_at_kst
@@ -260,9 +274,9 @@ def stage_month(
             f"""((target_rental_{half} IS NULL AND target_return_{half} IS NULL
                   AND estimated_slots_{half} IS NULL AND weight_{half} IS NULL)
               OR (target_rental_{half} >= 0 AND target_return_{half} >= 0
-                  AND estimated_slots_{half} IN (0,1,2,3)
+                  AND estimated_slots_{half} BETWEEN 0 AND {windows[half]} AND estimated_slots_{half}=floor(estimated_slots_{half})
                   AND weight_{half} = if(estimated_slots_{half}>0,{factor},1.0))) IS NOT TRUE"""
-            for half in daejeon_policy.HALVES
+            for half in windows
         ]
         if db.execute(
             "SELECT 1 FROM read_parquet(?) WHERE " + " OR ".join(checks) + " LIMIT 1",
@@ -280,7 +294,7 @@ def stage_month(
     ).fetchall()[0]
     if region == DAEJEON and counts[-1]:
         raise ValueError(f"타슈 대여소 번호 형식을 확인하세요. {month}")
-    return dict(zip(TARGETS, counts[:len(TARGETS)], strict=True))
+    return dict(zip(horizon.targets, counts[:horizon.model_count], strict=True))
 
 
 def identifier(name: str) -> str:
@@ -313,7 +327,9 @@ def install_encoding(
     for key, labels in encoding.items():
         if key not in TEXT_CATEGORIES:
             raise ValueError(f"지원하지 않는 범주 코드 열입니다. {key}")
-        db.execute(f"CREATE TEMP TABLE code_{key}(label VARCHAR, code FLOAT)")
+        db.execute(
+            f"CREATE OR REPLACE TEMP TABLE code_{key}(label VARCHAR, code FLOAT)"
+        )
         if labels:
             db.executemany(
                 f"INSERT INTO code_{key} VALUES (?, ?)",

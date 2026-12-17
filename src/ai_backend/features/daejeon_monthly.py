@@ -1,5 +1,6 @@
 """타슈의 전월 기준판과 기록 기반 정답에 NASA 고도와 SD·OD·DC 피처를 연결한다."""
 
+import shutil
 from datetime import timedelta
 
 import duckdb
@@ -24,6 +25,7 @@ from ai_backend.preprocessing.daejeon_srtm import STATION_META, STATIONS
 from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.seoul_srtm import PRODUCT, RAW
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 
 def source_path(root, key, month):
@@ -87,7 +89,32 @@ def corrected(path, version, outputs):
     return replacement
 
 
-def discover(root, start, requested=None):
+def target_files(root, month, horizon: PredictionHorizon):
+    targets = source_path(root, "targets", month)
+    if horizon != DEFAULT_HORIZON:
+        # 기존 model_c_recorded_v1은 그대로 사용하고 확장 정답은 별도 폴더에서 읽는다.
+        version = targets.parent.parent
+        targets = (
+            version.with_name(f"{version.name}_{horizon.storage_key}")
+            / month
+            / targets.name
+        )
+    target_meta = targets.with_name("manifest.json")
+    if not targets.is_file() or not target_meta.is_file():
+        raise FileNotFoundError(
+            f"대전 {month} {horizon.max_minutes}분 정답 또는 manifest가 없습니다."
+        )
+    info = manifest(target_meta)
+    if info.get("max_minutes", DEFAULT_HORIZON.max_minutes) != horizon.max_minutes:
+        raise ValueError("타슈 정답의 최대 예측 시간이 일치하지 않습니다.")
+    if info.get("gap_policy") != "within_split":
+        raise ValueError("타슈 정답을 분할별 공백 기준으로 다시 생성하세요.")
+    return targets, target_meta
+
+
+def discover(
+    root, start, requested=None, *, horizon: PredictionHorizon = DEFAULT_HORIZON
+):
     month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
     files, errors = {}, {}
@@ -108,7 +135,13 @@ def discover(root, start, requested=None):
         errors["stations"] = errors["srtm_elevation"] = str(exc)
         return files, errors
     try:
-        targets = corrected(targets, version, outputs)
+        if version and (horizon.max_minutes != 120 or source_path(root, "rentals", month).parent.is_dir()):
+            # 내부 ID 보정본은 첫 60분을 고정하고, 마지막 구간은 같은 판본의 실적으로 생성한다.
+            targets = corrected(targets, version, outputs)
+        else:
+            targets, _ = target_files(root, month, horizon)
+            if version and manifest(targets.parent.parent / "manifest.json").get("identity_sha256") != checksum(version[0]):
+                raise ValueError("타슈 확장 정답과 내부 ID의 판본이 다릅니다.")
     except (OSError, ValueError) as exc:
         errors["rentals"] = str(exc)
         return files, errors
@@ -151,7 +184,7 @@ def discover(root, start, requested=None):
         common = (recent, recent.with_name("manifest.json"))
         if "stations" not in files or "rentals" not in files:
             raise ValueError("최근 이용량의 기준판·정답 판본을 확인할 수 없습니다.")
-        target_info = manifest(target_meta)
+        target_info = manifest(files["rentals"][1])
         with duckdb.connect() as db:
             usage = check_usage(
                 db,
@@ -475,11 +508,30 @@ def stage_recent(db, inputs, selected, stations, target_info):
     return usage
 
 
-def write_features(db, inputs, selected, path):
+def _station_snapshot(paths, hashes, scratch):
+    """게시 중 교체됐다가 복원되는 원본 대신 출처와 해시가 같은 사본만 읽는다."""
+    table, metadata = paths
+    pending = metadata.parent / PENDING
+    if pending.exists():
+        raise ValueError("대전 대여소 기준판을 게시 중입니다. 완료 후 다시 실행하세요.")
+    scratch.mkdir()
+    copies = (scratch / table.name, scratch / metadata.name)
+    for source, copy in zip(paths, copies, strict=True):
+        shutil.copyfile(source, copy)
+    if pending.exists() or tuple(checksum(path) for path in copies) != hashes:
+        raise ValueError(
+            "대전 대여소 기준판 또는 검증 기록이 변경됐습니다. 다시 실행하세요."
+        )
+    return copies
+
+
+def write_features(db, inputs, selected, path, *, station_hashes):
     start, end = inputs.start, inputs.end
     month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
-    station_path, station_meta = inputs.files["stations"]
+    station_path, station_meta = _station_snapshot(
+        inputs.files["stations"], station_hashes, path.parent / "station-snapshot"
+    )
     targets, target_meta = inputs.files["rentals"]
     stations = manifest(station_meta)
     target_info = manifest(target_meta)
@@ -489,7 +541,7 @@ def write_features(db, inputs, selected, path):
         or target_info.get("target_basis") != RECORDED_TARGET_BASIS
         or target_info.get("gap_policy") != "within_split"
         or checksum(targets) != target_info.get("sha256")
-        or checksum(station_path)
+        or station_hashes[0]
         != stations.get("outputs", {}).get("monthly/monthly.parquet", {}).get("sha256")
     ):
         raise ValueError(
@@ -499,7 +551,7 @@ def write_features(db, inputs, selected, path):
     height_column = height_join = ""
     if "srtm_elevation" in selected:
         stage_elevation(
-            db, inputs.files["stations"], inputs.files["srtm_elevation"], start
+            db, (station_path, station_meta), inputs.files["srtm_elevation"], start
         )
         height_column = ", srtm_elevation_m"
         height_join = "LEFT JOIN station_heights USING (snapshot_month, station_no)"

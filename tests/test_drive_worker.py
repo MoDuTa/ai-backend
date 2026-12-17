@@ -72,7 +72,15 @@ def restart(pc):
     return Worker(pc.store, pc.id, pc.drive, pc.models, pc.tracking)
 
 
-def submit(pc, *, device="desktop", kind="train", sync=True, algorithm="lightgbm"):
+def submit(
+    pc,
+    *,
+    device="desktop",
+    kind="train",
+    sync=True,
+    algorithm="lightgbm",
+    max_minutes=60,
+):
     request = Request(
         job_id=pc.store.reserve(),
         worker_id=device,
@@ -84,6 +92,7 @@ def submit(pc, *, device="desktop", kind="train", sync=True, algorithm="lightgbm
             training_months=("2024-01",),
             validation_months=("2024-02",),
             title="소형 학습",
+            max_minutes=max_minutes,
         )
         if kind == "train"
         else None,
@@ -413,3 +422,110 @@ def test_once_and_check(pc):
     flags.check = False
     assert worker.run(pc, flags) == 1
     assert worker.run(pc, flags) == 0
+
+
+def test_drive_request_uses_120_minute_inputs_and_checks_all_six_artifacts(pc):
+    from datetime import datetime
+
+    from test_prediction_horizons import make_month
+
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    horizon = PredictionHorizon(120)
+    datasets = pc.drive / "training_sets"
+    for month, day in [(1, 31), (2, 29)]:
+        features, _ = make_month(
+            horizon.dataset_root(datasets),
+            datetime(2024, month, day, 21),
+            horizon.targets,
+        )
+        manifest = features.with_name("manifest.json")
+        info = json.loads(manifest.read_bytes())
+        manifest.write_text(
+            json.dumps({**info, "month": features.parent.name, "max_minutes": 120}),
+            encoding="utf-8",
+        )
+    pc.store.sync_folder(datasets)
+    assert pc.store.datasets() == {}
+    assert pc.store.datasets(max_minutes=120) == {
+        "features-base": ("2024-01", "2024-02")
+    }
+    request = submit(pc, max_minutes=120)
+    assert pc.poll() == "sync"
+    folder = pc.drive / "models/horizon-120m-v2/lightgbm" / pc.active.run_id
+    assert not (pc.drive / "models/lightgbm" / pc.active.run_id).exists()
+    model = read_model_run(folder, "Drive")
+    assert tuple(model.files) == horizon.targets
+    pc.store.sync_folder(pc.drive / "models")
+    final = next(
+        item
+        for item in pc.store.memory.items.values()
+        if item["name"] == model.files["return_60_120"].name
+    )
+    digest = final["sha256Checksum"]
+    final["sha256Checksum"] = "0" * 64
+    assert restart(pc).poll() == "sync"
+    final["sha256Checksum"] = digest
+    assert restart(pc).poll() == "succeeded"
+    assert pc.store.get(pc.id, request.job_id)[1].progress == 100
+    fit_updates = [
+        json.loads(b)
+        for b in pc.store.memory.contents.values()
+        if "학습 중" in json.loads(b).get("message", "")
+    ]
+    assert sorted({item["progress"] for item in fit_updates}) == [
+        10,
+        22,
+        34,
+        46,
+        58,
+        70,
+    ]
+    assert any("6/6" in item["message"] for item in fit_updates)
+
+
+def test_reject_retired_horizon_on_new_request():
+    with pytest.raises(ValueError):
+        Training(
+            algorithm="lightgbm",
+            profile="features-base",
+            training_months=("2024-01",),
+            validation_months=("2024-02",),
+            max_minutes=90,
+        )
+
+
+@pytest.mark.parametrize("minutes", [30, 60, 120])
+def test_request_and_receipt_keep_v1_compatible(pc, minutes):
+    req = submit(pc, max_minutes=minutes)
+    folder = pc.store._path(pc.id, req.job_id)
+    raw = pc.store.memory.contents[pc.store._request_id(folder)]
+    assert folder["appProperties"]["modutaJobs"] == ("1" if minutes == 60 else "3")
+    assert ("max_minutes" in json.loads(raw)["training"]) == (minutes != 60)
+    assert pc.store.list_jobs(pc.id)[0][0] == req
+    pc.active = worker.Active(request=req, run_id="run-20241212-123456-12345678")
+    pc._save("sync", checksums={"file": "a" * 64})
+    receipt = restart(pc).pending_receipt()
+    assert (receipt == pc.receipt) == (minutes == 60)
+    assert json.loads(receipt.read_bytes())["request"] == json.loads(raw)
+    assert worker.Active.read_saved(receipt.read_bytes()) == pc.active
+
+
+def test_extended_job_cannot_reuse_empty_v1_folder(pc):
+    pc.store.initialize(pc.id)
+    req = Request(
+        job_id=pc.store.reserve(),
+        worker_id=pc.id,
+        operator_id="a",
+        training=Training(
+            algorithm="lightgbm",
+            profile="features-base",
+            training_months=("2024-01",),
+            validation_months=("2024-02",),
+            max_minutes=120,
+        ),
+    )
+    pc.store._path(pc.id, req.job_id, create=True)
+    with pytest.raises(worker.DriveError, match="형식"):
+        pc.store.submit(req)
+    assert pc.store.list_jobs(pc.id) == []

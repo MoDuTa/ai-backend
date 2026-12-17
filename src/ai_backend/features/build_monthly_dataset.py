@@ -47,6 +47,7 @@ from ai_backend.features.monthly_inputs import (
     find_month_inputs,
     read_sdot_manifest,
     station_query,
+    validate_status_sources,
 )
 from ai_backend.features.monthly_quality import inspect_quality
 from ai_backend.features.neighbor_usage import (
@@ -54,7 +55,6 @@ from ai_backend.features.neighbor_usage import (
     neighbor_join,
     stage_neighbors,
 )
-from ai_backend.features.publish_directory import publish_directory
 from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
 from ai_backend.features.registry import (
     DEFAULT_FEATURES,
@@ -68,6 +68,7 @@ from ai_backend.features.registry import (
 )
 from ai_backend.features.sharing_policy import srtm_local_only
 from ai_backend.local_job import local_job
+from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.preprocessing.recent_usage import recent_metadata
 from ai_backend.preprocessing.rental_profile import profile_metadata
 from ai_backend.preprocessing.sdot import SDOT_PENDING
@@ -78,6 +79,11 @@ from ai_backend.training.build_targets import (
     ESTIMATED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
     write_targets,
+)
+from ai_backend.training.prediction_horizons import (
+    DEFAULT_HORIZON,
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
 )
 
 
@@ -256,7 +262,9 @@ def write_features(
     )
     order = " ORDER BY s.station_no, t.prediction_at_kst"
     if not recent_keys and not neighbors:
-        db.sql(query + order, params=query_params).write_parquet(str(output), compression="zstd")
+        db.sql(query + order, params=query_params).write_parquet(
+            str(output), compression="zstd"
+        )
         return
 
     # 최근 실적은 월 수백만 행입니다. 번호순으로 나눠 조인하고 한 파일에
@@ -281,6 +289,7 @@ def build_monthly_dataset(
     region: str = SEOUL,
     target_policy: str | None = None,
     expected_catalog: str | None = None,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> tuple[int, int]:
     """각 피처 조합의 월별 결과를 덮어쓰기 없이 저장합니다."""
     report = progress if progress is not None else lambda stage: None
@@ -301,9 +310,14 @@ def build_monthly_dataset(
     legacy = features is None and not daejeon
     requested = DEFAULT_FEATURES if legacy else (features or ())
     inputs = find_month_inputs(
-        drive, month, custom_keys=requested, region=region,
+        drive,
+        month,
+        custom_keys=requested,
+        region=region,
         check_status=include_estimated_zeros,
+        horizon=horizon,
     )
+    output_dir = horizon.dataset_root(output_dir)
     selected = inputs.select_features(requested, legacy=legacy)
     parent = regional_output(output_dir, region)
     if not legacy or include_estimated_zeros:
@@ -317,13 +331,19 @@ def build_monthly_dataset(
     if destination.exists():
         raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
 
-    used = inputs.dataset_source_paths(selected, include_estimated_zeros=include_estimated_zeros)
+    used = inputs.dataset_source_paths(
+        selected, include_estimated_zeros=include_estimated_zeros
+    )
     status_files = inputs.files["rental_status"] if include_estimated_zeros else ()
-    basis = CONFIRMED_TARGET_BASIS if "target_evidence" in inputs.files else RECORDED_TARGET_BASIS
+    basis = (
+        CONFIRMED_TARGET_BASIS
+        if "target_evidence" in inputs.files
+        else RECORDED_TARGET_BASIS
+    )
     if status_files:
         basis = ESTIMATED_TARGET_BASIS
     # 내부 ID와 실적이 없는 구형 A 보관본은 기존 네 열 그대로 읽는다.
-    extended = daejeon and (policy != "A" or inputs.extended_targets)
+    extended = daejeon and (policy != "A" or (inputs.extended_targets and horizon.max_minutes == 120))
     if extended:
         from ai_backend.training.daejeon_targets import policy_inputs, write_augmented
         extra = policy_inputs(drive, inputs, policy)
@@ -356,12 +376,13 @@ def build_monthly_dataset(
         if key == "srtm_elevation" or key in inputs.custom
     )
     source_hashes = {s["path"]: s["sha256"] for s in sources}
-    for path in status_files:
-        info = json.loads(pq.read_metadata(path).metadata[b"rental_status"])
-        if any(source_hashes.get(k) != v for k, v in info["sources"].items()):
-            raise ValueError(f"{path.stem} 0건 판정표와 입력 버전이 다릅니다. 다시 정제하세요.")
+    validate_status_sources(status_files, source_hashes)
     recent_info = None
-    if not daejeon and (recent_key := next((key for key in selected if key in RECENT_INPUT_GROUPS), None)):
+    if not daejeon and (
+        recent_key := next(
+            (key for key in selected if key in RECENT_INPUT_GROUPS), None
+        )
+    ):
         recent_info = recent_metadata(
             inputs.files[recent_key][0], inputs.start, "target_evidence" in inputs.files
         )
@@ -399,7 +420,13 @@ def build_monthly_dataset(
             }
         ) as db:
             if daejeon:
-                rental_info, recent_info = daejeon_monthly.write_features(db, inputs, selected, feature_path)
+                station_hashes = tuple(
+                    source_hashes[local_data.source_name(file, drive)]
+                    for file in inputs.files["stations"]
+                )
+                rental_info, recent_info = daejeon_monthly.write_features(
+                    db, inputs, selected, feature_path, station_hashes=station_hashes
+                )
             else:
                 write_features(db, inputs, selected, feature_path, legacy=legacy)
             feature_count = pq.read_metadata(feature_path).num_rows
@@ -407,7 +434,11 @@ def build_monthly_dataset(
                 raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
             report(BuildStage.TARGETS)
             if extended:
-                estimates = write_augmented(db, inputs, extra, policy, targets)
+                estimates = write_augmented(db, inputs, extra, policy, targets, horizon=horizon)
+            elif daejeon and horizon.max_minutes == 30 and "station_identity" in inputs.files:
+                db.sql("""SELECT station_no,prediction_at_kst,target_rental_0_30,target_return_0_30
+                          FROM read_parquet(?) WHERE target_rental_0_30 IS NOT NULL""",
+                       params=[str(inputs.files["rentals"][0])]).write_parquet(str(targets), compression="zstd")
             elif daejeon:
                 shutil.copyfile(inputs.files["rentals"][0], targets)
             else:
@@ -419,10 +450,11 @@ def build_monthly_dataset(
                     targets,
                     evidence=inputs.files.get("target_evidence", ()),
                     status_files=status_files,
+                    horizon=horizon,
                 )
             report(BuildStage.QUALITY)
             quality = inspect_quality(
-                db, feature_path, targets, inputs.start, inputs.end
+                db, feature_path, targets, inputs.start, inputs.end, horizon=horizon
             )
             neighbors = tuple(key for key in selected if key in NEIGHBOR_GROUPS)
             if neighbors:
@@ -439,13 +471,14 @@ def build_monthly_dataset(
         target_count = pq.read_metadata(targets).num_rows
         if recent_info and not daejeon:
             # 정답과 직전 이용량의 당월 실적은 같아야 합니다. 새로 추가된 전월도 검사합니다.
-            recent_paths = {f"{RENTAL_COUNTS}/{day:%Y-%m}.parquet"
-                            for day in (inputs.start, inputs.start - timedelta(days=1))}
+            recent_paths = {
+                f"{RENTAL_COUNTS}/{day:%Y-%m}.parquet"
+                for day in (inputs.start, inputs.start - timedelta(days=1))
+            }
             actual = {
                 item["path"]: item["sha256"]
                 for item in sources
-                if item["path"] in TARGET_EVIDENCE_FILES
-                or item["path"] in recent_paths
+                if item["path"] in TARGET_EVIDENCE_FILES or item["path"] in recent_paths
             }
             if actual != recent_info.get("sources"):
                 raise ValueError(
@@ -472,6 +505,8 @@ def build_monthly_dataset(
             "regional_catalog_sha256": catalog.digest,
             "feature_rows": feature_count,
             "target_rows": target_count,
+            "max_minutes": horizon.max_minutes,
+            "target_columns": horizon.target_columns,
             "pressure_release": PRESSURE_RELEASE if "pressure" in selected else None,
             "weather_lag_minutes": WEATHER_LAG_MINUTES
             if {"weather", "precipitation", "pressure"}.intersection(selected)
@@ -500,10 +535,8 @@ def build_monthly_dataset(
             if {"weather", "precipitation"}.intersection(selected):
                 metadata["weather_version"] = DAEJEON_WEATHER_VERSION
             metadata.update(daejeon_policy.metadata(basis))
-            metadata["target_horizon_minutes"] = 120 if extended else 60
-            metadata["target_windows"] = (
-                daejeon_policy.TARGET_WINDOWS if extended else daejeon_policy.HALVES
-            )
+            metadata["target_horizon_minutes"] = horizon.max_minutes
+            metadata["target_windows"] = [f"{lo}_{hi}" for lo, hi in horizon.intervals]
             if policy != "A":
                 metadata["include_estimated_zeros"] = True
                 quality["estimated_target_windows"] = estimates
@@ -533,7 +566,7 @@ def build_monthly_dataset(
             ready = Path(temp_out)
             for file in (feature_path, targets, manifest, quality_path):
                 shutil.copyfile(file, ready / file.name)
-            publish_directory(ready, destination)
+            commit_directory(ready, destination)
     return feature_count, target_count
 
 
@@ -542,6 +575,13 @@ def main() -> None:
     parser.add_argument("--drive-root", required=True, type=Path)
     parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
     parser.add_argument("--month", required=True)
+    parser.add_argument(
+        "--max-minutes",
+        type=int,
+        choices=SUPPORTED_HORIZONS,
+        default=DEFAULT_HORIZON.max_minutes,
+        help="정답의 최대 예측 시간(분)",
+    )
     parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
     parser.add_argument(
         "--target-policy", choices=tuple(daejeon_policy.BASES), type=str.upper,
@@ -555,10 +595,14 @@ def main() -> None:
     selected = tuple(args.features) if args.features is not None else None
     try:
         features, targets = build_monthly_dataset(
-            args.drive_root, args.output_dir, args.month, selected,
+            args.drive_root,
+            args.output_dir,
+            args.month,
+            selected,
             include_estimated_zeros=args.include_estimated_zeros,
             target_policy=args.target_policy,
             region=args.region,
+            horizon=PredictionHorizon(args.max_minutes),
         )
     except (OSError, ValueError, duckdb.Error) as exc:
         parser.exit(1, f"오류: {exc}\n")

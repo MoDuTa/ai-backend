@@ -4,6 +4,7 @@ import json
 import os
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from shutil import copyfile
@@ -340,6 +341,8 @@ def evaluate_saved_model(
             {
                 "algorithm": run.algorithm,
                 "region": run.region,
+                "max_minutes": run.horizon.max_minutes,
+                "model_count": run.horizon.model_count,
                 "profile": run.profile,
                 **policy,
                 "selection_metric": metric,
@@ -409,14 +412,17 @@ def evaluate_saved_model(
             feature_columns([validation_sources[month][0] for month in months])
         ) != set(model.columns):
             raise ValueError("선택한 학습셋의 피처 컬럼이 저장된 모델과 다릅니다.")
-        if model.algorithm == "lightgbm":
-            scoring = restore_lightgbm(db, model, threads)
-        elif model.algorithm == "random_forest":
-            scoring = restore_random_forest(db, model, threads)
-        elif model.algorithm == "catboost":
-            scoring = restore_catboost(model, threads)
-        else:
-            scoring = restore_xgboost(model, threads)
+
+        def scoring(target):
+            single = replace(model, files={target: model.files[target]})
+            if model.algorithm == "lightgbm":
+                return restore_lightgbm(db, single, threads)
+            if model.algorithm == "random_forest":
+                return restore_random_forest(db, single, threads)
+            if model.algorithm == "catboost":
+                return restore_catboost(single, threads)
+            return restore_xgboost(single, threads)
+
         staged, observed, inputs = {}, 0, []
         cutoff = month_end(months[-1])
         for month in months:
@@ -442,9 +448,10 @@ def evaluate_saved_model(
                     run.region,
                     target_basis,
                     dataset_reference(inputs[-1])["sha256"],
+                    model.horizon,
                 )
             counts = stage_month(
-                db, source, path, month, cutoff, model.columns, region=run.region
+                db, source, path, month, cutoff, model.columns, region=run.region, horizon=model.horizon
             )
             observed += sum(counts.values())
         if not observed:
@@ -464,10 +471,11 @@ def evaluate_saved_model(
             # Drive의 기본 재고·대여 집계 경로는 서울 전용이다.
             include_inventory=run.region == SEOUL,
             selection_metric=metric,
+            horizon=model.horizon,
         )
         if target_basis is None:
             scores["selection_unavailable_reason"] = (
-                "평가 월의 정답 기준이 다르거나 확인되지 않아 네 타깃 종합 점수를 계산할 수 없습니다."
+                "평가 월의 정답 기준이 다르거나 확인되지 않아 전체 타깃 종합 점수를 계산할 수 없습니다."
             )
             scores["selection_score"] = None
             for row in (
@@ -506,6 +514,7 @@ def evaluate_saved_model(
                 "schema_version": 1,
                 "run_id": evaluation_id,
                 "model_run_id": run.version,
+                "max_minutes": model.horizon.max_minutes,
                 "model_identity": identity,
                 "mlflow_run_id": tracking.id,
                 "operator_id": operator.id or None,

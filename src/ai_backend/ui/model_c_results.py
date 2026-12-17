@@ -19,14 +19,18 @@ from ai_backend.training.model_c_metrics import (
     target_average,
 )
 from ai_backend.training.model_catalog import EVALUATION_LABELS
+from ai_backend.training.prediction_horizons import (
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
+)
 from ai_backend.training.run_history import HISTORY_ERRORS, list_training_failures
-from ai_backend.training.train_model_c import MODEL_LABELS, Progress
+from ai_backend.training.train_model_c import Progress
 
 EVALUATION_METRICS = {key: key.upper() for key in SELECTION_METRICS}
 
 TRAINING_STEPS = {
     "data": ("데이터 검증", "rule"),
-    "fit": ("모델 4개 학습", "model_training"),
+    "fit": ("구간별 모델 학습", "model_training"),
     "score": ("검증 지표와 기준 모델 계산", "analytics"),
     "save": ("모델·검증 결과 저장", "save"),
 }
@@ -64,6 +68,7 @@ def progress_panel() -> Callable[..., None]:
             message = ui.label("학습 월과 검증 기간을 선택하세요.").classes(
                 "subtle break-words"
             )
+            targets = ui.column().classes("w-full gap-1")
             message.props('aria-live="polite"')
 
     def update(
@@ -72,7 +77,18 @@ def progress_panel() -> Callable[..., None]:
         stage = progress.stage
         title.set_text(label)
         state.set_text({"done": "완료", "error": "실패"}.get(stage, "실행 중"))
-        counter.set_text(f"{progress.fitted} / 4")
+        horizon = PredictionHorizon(progress.max_minutes)
+        counter.set_text(f"{progress.fitted} / {horizon.model_count}")
+        targets.clear()
+        with targets:
+            for i, name in enumerate(horizon.model_labels.values()):
+                status = "대기"
+                if i < progress.fitted:
+                    status = "완료"
+                elif i == progress.fitted and active_stage == "fit":
+                    status = "중단" if stage == "error" else "진행 중"
+                ui.label(f"{name} · {status}").classes("text-xs")
+
         bar.set_value(progress.fraction)
         message.set_text(progress.message)
         active_index = tuple(TRAINING_STEPS).index(active_stage)
@@ -213,7 +229,11 @@ def monthly_mae_series(
     error_metric: str = "mae",
 ) -> list[dict]:
     if common:
-        comparison = report.get("inventory_comparison")
+        comparison = report.get(
+            "inventory_comparison_120"
+            if metric == "inventory_120"
+            else "inventory_comparison"
+        )
         if not comparison or not comparison["overall"]["samples"]:
             return []
         return [
@@ -228,7 +248,7 @@ def monthly_mae_series(
             }
             for method in METHODS
         ]
-    if metric == "inventory_60":
+    if metric in ("inventory_60", "inventory_120"):
         label = f"전체 실측 표본 · {label}"
     return [
         {
@@ -256,8 +276,11 @@ def comparable_flow_scores(
         return [], " ".join(sorted(reasons))
     if len(selected) == 1:
         return [], "같은 평가 조건의 기록을 두 개 이상 선택하면 순위를 볼 수 있습니다."
+    if len({row.get("max_minutes", 60) for row in selected.values()}) > 1:
+        return [], "최대 예측 시간이 달라 개별 점수만 표시합니다."
     reference = None
     for report in selected.values():
+        targets = PredictionHorizon(report.get("max_minutes", 60)).targets
         context = report.get("comparison_context")
         if not isinstance(context, dict):
             return [], "평가 조건이 기록되지 않은 실행이 있어 개별 점수만 표시합니다."
@@ -286,12 +309,12 @@ def comparable_flow_scores(
                 "평가 조건 또는 데이터 버전을 확인할 수 없는 기록이 있어 개별 점수만 표시합니다.",
             )
         counts = tuple(
-            tuple(monthly[month][target]["samples"] for target in MODEL_LABELS)
+            tuple(monthly[month][target]["samples"] for target in targets)
             for month in sorted(monthly)
         )
         if any(
             sum(row[index] for row in counts) != report["overall"][target]["samples"]
-            for index, target in enumerate(MODEL_LABELS)
+            for index, target in enumerate(targets)
         ):
             return (
                 [],
@@ -308,7 +331,7 @@ def comparable_flow_scores(
     if len(ranked) < 2:
         return (
             [],
-            f"네 타깃 모두 {metric.upper()}가 기록된 실행이 두 개 이상이어야 순위를 표시합니다.",
+            f"전체 타깃 모두 {metric.upper()}가 기록된 실행이 두 개 이상이어야 순위를 표시합니다.",
         )
     return ranked, ""
 
@@ -401,7 +424,7 @@ def tuning_improvement_panel(selected: dict[str, dict], metric: str) -> None:
     result, reason = tuning_improvement(*selected.values(), metric)
     if result is not None:
         ui.label(
-            f"네 타깃 평균 {metric.upper()} · 기본 설정 {result['default']:.4g} · 튜닝 {result['tuned']:.4g}"
+            f"전체 타깃 평균 {metric.upper()} · 기본 설정 {result['default']:.4g} · 튜닝 {result['tuned']:.4g}"
         ).mark("tuning-baseline-scores")
         gain = result["improvement_pct"]
         if gain is not None:
@@ -422,10 +445,13 @@ def flow_score_table(
         ui.label(notice).classes("subtle").props('role="status"')
     order = dict(ranked)
     unit = "건²" if metric == "mse" else "건"
-    ui.label(f"네 타깃의 {metric.upper()} 산술평균 · 낮을수록 좋음 ({unit})").classes(
+    ui.label(f"전체 타깃의 {metric.upper()} 산술평균 · 낮을수록 좋음 ({unit})").classes(
         "font-semibold"
     )
-    columns = {"label": "평가 기록", "average": "네 타깃 평균", **MODEL_LABELS}
+    model_labels = PredictionHorizon(
+        max((r.get("max_minutes", 60) for r in selected.values()), default=60)
+    ).model_labels
+    columns = {"label": "평가 기록", "average": "전체 타깃 평균", **model_labels}
     if ranked:
         columns = {"rank": "순위", **columns}
     rows = []
@@ -434,7 +460,11 @@ def flow_score_table(
         average = (
             None
             if selected[run_key].get("selection_unavailable_reason")
-            else target_average(overall, metric)
+            else target_average(
+                overall,
+                metric,
+                PredictionHorizon(selected[run_key].get("max_minutes", 60)),
+            )
         )
         row = {
             "key": run_key,
@@ -447,7 +477,10 @@ def flow_score_table(
                 if run_key in order
                 else "—"
             )
-        for target in MODEL_LABELS:
+        for target in model_labels:
+            if target not in overall:
+                row[target] = "—"
+                continue
             counts = overall[target]
             score = counts.get(metric)
             text = (
@@ -504,6 +537,7 @@ def comparison_panel(
             ):
                 labels[key] += f" · 튜닝 Trial #{source['trial_number']}"
         initial = latest if latest in reports else next(iter(reports))
+        maximum = max(row.get("max_minutes", 60) for row in reports.values())
         initial_inventory = (
             reports[initial]
             .get("inventory_comparison", {})
@@ -542,7 +576,8 @@ def comparison_panel(
                 value="inventory" if initial_inventory else "rental",
             ).props("dense no-caps")
             horizon = ui.toggle(
-                {30: "30분", 60: "60분"}, value=60 if initial_inventory else 30
+                {n: f"{n}분" for n in SUPPORTED_HORIZONS if n <= maximum},
+                value=60 if initial_inventory else 30,
             ).props("dense no-caps")
         inventory_sample = ui.toggle(
             {"all": "전체 실측 표본", "common": "기준 비교 공통 표본"},
@@ -582,11 +617,13 @@ def comparison_panel(
             basis_notice.set_text(notice)
             basis_notice.set_visibility(bool(notice))
             mode, minutes = metric.value, horizon.value
-            key = "inventory_60" if mode == "inventory" else f"{mode}_0_{minutes}"
+            key = (
+                f"inventory_{minutes}" if mode == "inventory" else f"{mode}_0_{minutes}"
+            )
             months = sorted(
                 {month for run in selected for month in reports[run]["monthly"]}
             )
-            show_inventory = mode != "inventory" or minutes == 60
+            show_inventory = mode != "inventory" or minutes in (60, 120)
             inventory_sample.set_visibility(mode == "inventory" and show_inventory)
             use_common = mode == "inventory" and inventory_sample.value == "common"
             chart.options["xAxis"]["data"] = months
@@ -611,7 +648,7 @@ def comparison_panel(
                 return
             if not show_inventory:
                 summary.set_text(
-                    "실측 재고 비교는 정각에서 다음 정각까지의 60분 예측에 제공돼요."
+                    "실측 재고 비교는 정각 기준 60분·120분 예측에서 지원합니다."
                 )
                 return
             if mode != "inventory":
@@ -628,6 +665,11 @@ def comparison_panel(
             with overall:
                 for run in selected:
                     report = reports[run]
+                    if key not in report["overall"]:
+                        ui.label(f"{labels[run]} · {minutes}분 평가 기록 없음").classes(
+                            "subtle"
+                        )
+                        continue
                     score = report["overall"][key]
                     value = score.get(displayed_metric)
                     unit = (
@@ -650,7 +692,11 @@ def comparison_panel(
                         "font-semibold break-words"
                     )
                     if mode == "inventory":
-                        if comparison := report.get("inventory_comparison"):
+                        if comparison := report.get(
+                            "inventory_comparison_120"
+                            if minutes == 120
+                            else "inventory_comparison"
+                        ):
                             inventory_details(comparison)
                         if notes := report.get("inventory_notes"):
                             with ui.expansion("평가 입력 확인", icon="info").classes(
@@ -660,9 +706,13 @@ def comparison_panel(
                                     ui.label(str(note)).classes("subtle break-all")
 
         def change_metric() -> None:
-            if metric.value == "inventory":
+            if (
+                metric.value == "inventory"
+                and maximum >= 60
+                and horizon.value not in (60, 120)
+            ):
                 horizon.set_value(60)
-            horizon.set_enabled(metric.value != "inventory")
+            horizon.set_enabled(metric.value != "inventory" or maximum >= 120)
             refresh_chart()
 
         def choose_score() -> None:

@@ -83,6 +83,7 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
     if saved.get("local_only"):
         metadata = {**metadata, "local_only": True}
     if resume:
+        saved = {"max_minutes": 60, **saved}
         # Only a study interrupted before its first trial can have partially written metadata.
         has_trials = bool(study.get_trials(deepcopy=False))
         changed = [

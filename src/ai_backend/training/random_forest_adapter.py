@@ -9,11 +9,11 @@ import pyarrow as pa
 from sklearn.ensemble import RandomForestRegressor
 
 from ai_backend.training.model_c_metrics import ScoringFeatures, feature_batch
-from ai_backend.training.model_c_preparation import PreparedModelCData
+from ai_backend.training.target_data import TargetData
 
 
 def fit_random_forest_regressor(
-    data: PreparedModelCData,
+    data: TargetData,
     target: str,
     rounds: int,
     engine_params: dict,

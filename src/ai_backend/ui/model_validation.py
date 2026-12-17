@@ -1,10 +1,10 @@
 """Browse saved models and evaluate them against selected validation months."""
 
 import re
+from asyncio import shield
 from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
-from queue import Empty, SimpleQueue
 
 import duckdb
 from lightgbm.basic import LightGBMError
@@ -41,10 +41,10 @@ from ai_backend.training.model_catalog import (
     saved_report,
 )
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator
-from ai_backend.training.train_model_c import MODEL_LABELS
 from ai_backend.training.tuning_comparison import has_trial_reference
 from ai_backend.ui.data_workspace import COLUMN_MEANINGS
 from ai_backend.ui.model_c_results import EVALUATION_METRICS, comparison_panel
+from ai_backend.ui.training_job import EvaluationJob
 
 
 def scan_validation_sources(
@@ -62,6 +62,15 @@ def scan_validation_sources(
             roots[str(shared)] = (
                 "공유 Drive 학습셋",
                 output_profiles(shared, shared=True, region=region),
+            )
+    for horizon in {item.horizon for item in runs if item.horizon.max_minutes != 60}:
+        for base, label, is_shared in [(output_dir, "설정 학습셋 폴더", False)] + (
+            [(shared_training_dir(drive, region), "공유 Drive 학습셋", True)] if drive else []
+        ):
+            folder = horizon.dataset_root(base) if is_shared else regional_output(horizon.dataset_root(base), region)
+            roots[str(folder)] = (
+                f"{label} · {horizon.max_minutes}분",
+                output_profiles(folder, shared=is_shared, region=region),
             )
     reports = {
         saved_key(item): (f"{names[item.identity]} · {item.source}", report)
@@ -88,8 +97,11 @@ def validation_workspace(
     operator: Operator,
     *,
     region: str = SEOUL,
+
+    evaluation: EvaluationJob | None = None,
     open_tuning_origin: Callable[[dict], Awaitable[None]] | None = None,
 ) -> Callable[[], Awaitable[None]]:
+    evaluation = evaluation or EvaluationJob()
     models: list[ModelRun] = []
     dataset_roots = {}
     labels: dict[str, str] = {}
@@ -107,6 +119,7 @@ def validation_workspace(
                 refresh = ui.button("모델 새로고침", icon="refresh").props(
                     "outline no-caps"
                 )
+            shared_status = ui.label().classes("subtle break-words")
             summary = (
                 ui.label().classes("subtle break-words").props('aria-live="polite"')
             )
@@ -276,9 +289,9 @@ def validation_workspace(
                     )
                 ui.separator()
                 for target, file in item.files.items():
-                    ui.label(f"{MODEL_LABELS[target]} · {file.name}").classes(
-                        "text-sm break-all"
-                    )
+                    ui.label(
+                        f"{item.horizon.model_labels[target]} · {file.name}"
+                    ).classes("text-sm break-all")
 
             roots = {
                 path: (
@@ -292,6 +305,11 @@ def validation_workspace(
                     ),
                 )
                 for path, (label, profiles) in dataset_roots.items()
+                if Path(path)
+                in {
+                    regional_output(item.horizon.dataset_root(output_dir), region),
+                    *([item.horizon.dataset_root(shared_training_dir(get_drive(),region))] if get_drive() else []),
+                }
             }
             choices = {path: label for path, (label, months) in roots.items() if months}
             if not choices:
@@ -415,7 +433,9 @@ def validation_workspace(
             return True
 
         def update_button() -> None:
-            submit.set_enabled(can_evaluate() and not (busy or scanning))
+            submit.set_enabled(
+                can_evaluate() and not (busy or scanning or evaluation.running)
+            )
 
         def choose_months() -> None:
             options = available_months()
@@ -450,6 +470,25 @@ def validation_workspace(
                 or not can_evaluate()
             ):
                 return
+            client = ui.context.client
+            task = evaluation.start(
+                f"{item.label} · {first} ~ {last}",
+                partial(
+                    evaluate_saved_model,
+                    item,
+                    Path(path),
+                    first,
+                    last,
+                    evaluation_kind=kind.value,
+                    selection_metric=metric.value,
+                    record_to=models_dir,
+                    operator=operator,
+                    share_drive=get_drive(),
+                ),
+            )
+            if task is None:
+                update_button()
+                return
             busy = True
             update_button()
             for element in (
@@ -463,35 +502,11 @@ def validation_workspace(
             ):
                 element.disable()
             bar.set_visibility(True)
-            status.set_text("검증을 준비하는 중")
-            messages: SimpleQueue[str] = SimpleQueue()
-
-            def sync_progress() -> None:
-                message = None
-                try:
-                    while True:
-                        message = messages.get_nowait()
-                except Empty:
-                    pass
-                if message is not None:
-                    status.set_text(message)
-
-            timer = ui.timer(0.2, sync_progress)
-            root = get_drive()
+            status.set_text("")
             try:
-                report = await run.io_bound(
-                    evaluate_saved_model,
-                    item,
-                    Path(path),
-                    first,
-                    last,
-                    evaluation_kind=kind.value,
-                    selection_metric=metric.value,
-                    progress=messages.put,
-                    record_to=models_dir,
-                    operator=operator,
-                    share_drive=root,
-                )
+                report = await shield(task)
+                if client.is_deleted:
+                    return
                 evaluation_id = report["evaluation_id"]
                 key = f"evaluated:{item.identity}:{evaluation_id}"
                 phase = "독립 테스트" if kind.value == "independent_test" else "재검증"
@@ -518,22 +533,23 @@ def validation_workspace(
                 duckdb.Error,
                 LightGBMError,
             ) as exc:
-                status.set_text(f"검증 실패 · {exc}")
+                if not client.is_deleted:
+                    status.set_text(f"검증 실패 · {exc}")
             finally:
-                timer.cancel()
                 busy = False
-                bar.set_visibility(False)
-                for element in (
-                    refresh,
-                    operator_filter,
-                    kind,
-                    metric,
-                    location,
-                    start,
-                    end,
-                ):
-                    element.enable()
-                update_button()
+                if not client.is_deleted:
+                    bar.set_visibility(False)
+                    for element in (
+                        refresh,
+                        operator_filter,
+                        kind,
+                        metric,
+                        location,
+                        start,
+                        end,
+                    ):
+                        element.enable()
+                    update_button()
 
         kind.on_value_change(choose_months)
         location.on_value_change(choose_months)
@@ -598,6 +614,18 @@ def validation_workspace(
         draw_detail()
         draw_results(saved_key(selected) if selected else None)
 
+    last_running = None
+
+    def sync_evaluation():
+        nonlocal last_running
+        if evaluation.label:
+            shared_status.set_text(f"{evaluation.label} · {evaluation.message}")
+        if evaluation.running != last_running:
+            last_running = evaluation.running
+            if update_submit:
+                update_submit()
+
+    ui.timer(0.2, sync_evaluation)
     refresh.on_click(reload)
     operator_filter.on_value_change(change_operator)
     summary.set_text("공유 Drive와 설정 모델 폴더에서 학습 실행을 조회합니다.")

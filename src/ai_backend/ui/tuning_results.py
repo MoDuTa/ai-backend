@@ -8,8 +8,10 @@ from nicegui import ui
 from ai_backend.features.regions import DAEJEON
 from ai_backend.training import daejeon_policy
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
+from ai_backend.training.prediction_horizons import (
+    PredictionHorizon,
+)
 from ai_backend.training.run_history import redact_user_home
-from ai_backend.training.train_model_c import MODEL_LABELS
 from ai_backend.ui.training_settings_form import ALGORITHM_LABELS
 
 STUDY_STATUS = {
@@ -401,7 +403,23 @@ class TuningResults:
         )
         validation = trial["validation"]
         rows = []
-        for key, label in MODEL_LABELS.items():
+        try:
+            horizon = PredictionHorizon(self.report.get("max_minutes", 60))
+            compatible = set(horizon.targets).issubset(validation["overall"])
+        except ValueError:
+            compatible = False
+        if not compatible:
+            # 다른 Study의 지표나 적용 버튼이 남아 있지 않게 한다.
+            self.metrics.rows = []
+            self.config.set_text("")
+            self.copy.disable()
+            self.apply.disable()
+            self.feedback.set_text(
+                "이전 예측 구간으로 생성된 Study입니다. 같은 조건으로 새로 탐색하세요."
+            )
+            self.feedback.set_visibility(True)
+            return
+        for key, label in horizon.model_labels.items():
             row = validation["overall"][key]
             rows.append(
                 {
@@ -413,7 +431,7 @@ class TuningResults:
         averages = validation["target_averages"]["overall"]
         rows.append(
             {
-                "label": "네 타깃 평균",
+                "label": "전체 타깃 평균",
                 "samples": "—",
                 **{m: score_text(averages.get(m)) for m in SELECTION_METRICS},
             }
@@ -422,13 +440,13 @@ class TuningResults:
 
     def _apply(self) -> None:
         trial = self.recommendations.get(self.picker.value)
-        if trial is not None and not self.active:
+        if trial is not None and not self.active and self.apply.enabled:
             self.on_apply(self.report, trial)
 
     def _copy(self) -> None:
         trial = self.recommendations.get(self.picker.value)
         months = self.report.get("validation_months")
-        if trial is not None and months:
+        if trial is not None and months and self.copy.enabled:
             payload = {
                 "training_settings": trial["training_settings"],
                 "tuning_validation_months": months,

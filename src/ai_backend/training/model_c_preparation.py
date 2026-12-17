@@ -3,19 +3,16 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date
 from functools import cached_property
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryDirectory
 
 import duckdb
-import numpy as np
-import pyarrow as pa
 from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import local_data
-from ai_backend.features.daejeon_periods import SPLIT_END, check_training_periods, split
+from ai_backend.features.daejeon_periods import check_training_periods, split
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.regions import (
@@ -26,42 +23,33 @@ from ai_backend.features.regions import (
     training_region,
 )
 from ai_backend.features.sharing_policy import input_local_only, restricted
-from ai_backend.scratch import check_space, scratch_root
-from ai_backend.training.daejeon_policy import BASES, LABELS, WEIGHTED
+from ai_backend.scratch import scratch_root
+from ai_backend.training.daejeon_policy import BASES, LABELS
 from ai_backend.training.model_c_data import (
-    BATCH_ROWS,
     CATEGORICAL_NUMBERS,
-    TARGETS,
-    encoded_sql,
     feature_columns,
     identifier,
     load_encoding,
     manifest_target_basis,
-    month_end,
+    period_cutoffs,
     snapshot_validation_sources,
     stage_month,
     validate_target_basis,
     validation_months,
 )
-from ai_backend.training.model_c_metrics import feature_batch
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 from ai_backend.training.run_history import dataset_reference, dataset_version
+from ai_backend.training.target_data import TargetData
 
 
 @dataclass(frozen=True)
-class PreparedModelCData:
+class PreparedModelCData(TargetData):
     """Staged files and category tables are valid only inside the preparation context."""
 
-    db: duckdb.DuckDBPyConnection
-    columns: tuple[str, ...]
     staged: dict[str, Path]
-    train_files: list[str]
     validation_features: dict[str, Path]
-    training_rows: dict[str, int]
     validation_rows: dict[str, int]
-    target_basis: str
     inputs: list[DatasetInput]
-    encoding: dict[str, list[str]]
-    categorical: list[str]
     local_only: bool
     region: str = SEOUL
 
@@ -83,93 +71,6 @@ class PreparedModelCData:
             categories[column] = [int(value) for (value,) in values]
         return categories
 
-    @property
-    def encoded_projection(self) -> tuple[str, str]:
-        return encoded_sql(self.columns, self.encoding)
-
-    def weight_sql(self, target: str) -> str:
-        """두 방향은 한 구간의 추정 칸을 공유한다. 검증 SQL에는 사용하지 않는다."""
-        if target not in TARGETS:
-            raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
-        if self.target_basis != WEIGHTED:
-            return ""
-        return ", x.weight_" + target.split("_", 1)[1]
-
-    def training_batches(self, target: str) -> pa.RecordBatchReader:
-        """Stream encoded features and observed labels for one regression target."""
-        if target not in TARGETS:
-            raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
-        fields, joins = self.encoded_projection
-        rows = self.db.sql(
-            f"SELECT {fields}, x.target_{target}{self.weight_sql(target)} FROM read_parquet(?) x {joins} "
-            f"WHERE x.target_{target} IS NOT NULL",
-            params=[self.train_files],
-        )
-        return rows.to_arrow_reader(BATCH_ROWS)
-
-    @contextmanager
-    def training_matrix(
-        self, target: str, *, label_dtype: type = np.float32
-    ) -> Iterator[tuple[np.memmap, np.memmap]]:
-        with self.weighted_matrix(target, label_dtype=label_dtype) as (x, y, weights):
-            if weights is not None:
-                raise ValueError(
-                    "대전 C 방식은 가중치가 포함된 학습 행렬을 사용하세요."
-                )
-            yield x, y
-
-    @contextmanager
-    def weighted_matrix(
-        self, target: str, *, label_dtype: type = np.float32
-    ) -> Iterator[tuple[np.memmap, np.memmap, np.memmap | None]]:
-        """Stage one target on disk, using the same category codes as validation."""
-        if target not in TARGETS:
-            raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
-        count = self.training_rows[target]
-        if count == 0:
-            raise ValueError(f"{target} 학습에 사용할 정답이 없습니다.")
-        width = len(self.columns)
-        folder = scratch_root()
-        row_bytes = (
-            width * np.dtype(np.float32).itemsize + np.dtype(label_dtype).itemsize
-        )
-        weighted = self.target_basis == WEIGHTED
-        check_space(folder, count * (row_bytes + (4 if weighted else 0)))
-        # 임시 파일은 타깃마다 닫는다. 여러 달의 배열을 RAM에 한꺼번에 쌓지 않는다.
-        with (
-            TemporaryFile(dir=folder) as x_file,
-            TemporaryFile(dir=folder) as y_file,
-            TemporaryFile(dir=folder) as w_file,
-        ):
-            matrix = np.memmap(
-                x_file, mode="w+", dtype=np.float32, shape=(count, width)
-            )
-            labels = np.memmap(y_file, mode="w+", dtype=label_dtype, shape=(count,))
-            weights = (
-                np.memmap(w_file, mode="w+", dtype=np.float32, shape=(count,))
-                if weighted
-                else None
-            )
-            offset = 0
-            with self.training_batches(target) as batches:
-                for batch in batches:
-                    end = offset + batch.num_rows
-                    if end > count:
-                        raise ValueError(f"{target} 학습 행 수가 준비 기록과 다릅니다.")
-                    matrix[offset:end] = feature_batch(batch, width)
-                    labels[offset:end] = batch.column(width).to_numpy(
-                        zero_copy_only=False
-                    )
-                    if weights is not None:
-                        weights[offset:end] = batch.column(width + 1).to_numpy(
-                            zero_copy_only=False
-                        )
-                    offset = end
-            if offset != count:
-                raise ValueError(f"{target} 학습 행 수가 준비 기록과 다릅니다.")
-            yield matrix, labels, weights
-
-
 def model_dataset_dir(
     root: Path, region: str, inventory_dir: Path | None, rental_dir: Path | None
 ) -> Path:
@@ -184,7 +85,12 @@ def model_dataset_dir(
 
 
 def check_month_manifest(
-    path: Path, month: str, region: str, basis: str, dataset_id: str
+    path: Path,
+    month: str,
+    region: str,
+    basis: str,
+    dataset_id: str,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> None:
     """목록 조회 이후 교체된 파일도 실제 결합할 시점에 다시 확인한다."""
     info = read_report(path, preserve_io=True)
@@ -195,6 +101,15 @@ def check_month_manifest(
     if region == SEOUL and (basis in LABELS or "target_policy" in info):
         raise ValueError(f"{month} 서울 학습셋에 대전 정답 정책이 포함되어 있습니다.")
     if region == DAEJEON:
+        columns = list(horizon.target_columns)
+        windows = [f"{lo}_{hi}" for lo, hi in horizon.intervals]
+        if (
+            info.get("max_minutes", 60) != horizon.max_minutes
+            or info.get("target_horizon_minutes", horizon.max_minutes) != horizon.max_minutes
+            or info.get("target_columns", columns) != columns
+            or info.get("target_windows", windows) != windows
+        ):
+            raise ValueError(f"{month} 대전 학습셋과 요청한 예측 시간·정답 구간이 다릅니다.")
         if info.get("dataset_id", dataset_id) != dataset_id:
             raise ValueError(f"{month} 타슈 학습셋의 체크섬이 기록과 다릅니다.")
         if (
@@ -216,6 +131,8 @@ def prepare_model_c_data(
     *,
     threads: int,
     region: str = SEOUL,
+
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
     progress: Callable[[str], None] | None = None,
     expected_datasets: dict[str, str] | None = None,
 ) -> Iterator[PreparedModelCData]:
@@ -226,12 +143,10 @@ def prepare_model_c_data(
         raise ValueError("검증 월은 학습 기간 이후의 연속된 월이어야 합니다.")
     training_region(region)
     months = (*training, *validation)
-    valid_start = date.fromisoformat(f"{validation[0]}-01")
-    valid_end = month_end(validation[-1])
     if region == DAEJEON:
         check_training_periods(training, validation)
-        # 검증을 8월부터 선택해도 6월 정답에 7월 거래를 사용하지 않는다.
-        valid_start = min(valid_start, SPLIT_END["train"])
+    # 학습 마지막 월과 검증 첫 월이 연속이어도 두 기간은 이어 붙이지 않는다.
+    cutoffs = period_cutoffs(training) | period_cutoffs(validation)
     with TemporaryDirectory(prefix="moduta-fit-", dir=scratch_root()) as tmp:
         scratch = Path(tmp)
         snapshots = snapshot_validation_sources(sources, validation, scratch)
@@ -273,16 +188,18 @@ def prepare_model_c_data(
                 dataset_id = dataset_reference(version)["sha256"]
                 if expected_datasets is not None and expected_datasets.get(month) != dataset_id:
                     raise ValueError(f"품질 확인 이후 {month} 학습셋이 변경됐습니다.")
-                check_month_manifest(files[-1], month, region, target_basis, dataset_id)
+                check_month_manifest(files[-1], month, region, target_basis, dataset_id, horizon)
                 inputs.append(version)
                 counts[month] = stage_month(
                     db,
                     source,
                     staged[month],
                     month,
-                    valid_start if month in training else valid_end,
+                    cutoffs[month],
                     columns,
                     region=region,
+
+                    horizon=horizon,
                 )
                 if file_versions(files) != versions:
                     raise ValueError(
@@ -295,11 +212,13 @@ def prepare_model_c_data(
             def total_rows(selected: tuple[str, ...]) -> dict[str, int]:
                 return {
                     target: sum(counts[m][target] for m in selected)
-                    for target in TARGETS
+                    for target in horizon.targets
                 }
 
             yield PreparedModelCData(
                 region=region,
+
+                horizon=horizon,
                 local_only=local_only,
                 db=db,
                 columns=columns,

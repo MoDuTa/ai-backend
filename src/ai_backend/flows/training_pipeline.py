@@ -3,7 +3,7 @@
 import argparse
 import errno
 from collections.abc import Callable
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from socket import create_connection
 from time import monotonic
@@ -37,10 +37,12 @@ from ai_backend.training.evaluate_model_c import (
     restore_random_forest,
     restore_xgboost,
 )
+from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_data import manifest_target_basis
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.model_catalog import read_model_run, saved_report
+from ai_backend.training.prediction_horizons import SUPPORTED_HORIZONS
 from ai_backend.training.run_history import (
     Operator,
     local_tracking_dir,
@@ -169,6 +171,21 @@ def share_month(
     run_stage(job, f"share:{month}", work)
 
 
+def _legacy_publication(job: WorkflowRecord, request: WorkflowRequest) -> bool:
+    """구버전에서 같은 실행의 60분 모델을 완성한 경우에만 게시를 이어간다."""
+    if request.max_minutes != 60:
+        return False
+    record = job.read()
+    trained = record["steps"]["train"]
+    return (
+        record["id"] == job.id
+        and "scoring_version" not in record
+        and "max_minutes" not in record["request"]
+        and trained["status"] in {"completed", "reused"}
+        and trained.get("message") == job.model_id
+    )
+
+
 def checked_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> Path:
@@ -196,6 +213,23 @@ def checked_model(
         raise ValueError("저장 모델과 워크플로우의 대전 정답 정책이 다릅니다.")
     if run.algorithm != request.algorithm:
         raise ValueError("저장 모델의 알고리즘이 워크플로우 요청과 일치하지 않습니다.")
+    version = run.manifest.get("scoring_version")
+    legacy_publish = (
+        version == "model-c-flow-v1"
+        and "max_minutes" not in run.manifest
+        and "prediction_intervals" not in run.manifest
+        and "training_settings" in run.manifest
+        and "selection_metric" in run.manifest
+        and _legacy_publication(job, request)
+    )
+    if (
+        ("training_settings" in run.manifest or "scoring_version" in run.manifest)
+        and version != FLOW_SCORING_VERSION
+        and not legacy_publish
+    ):
+        raise ValueError(
+            "저장 모델의 평가 기준이 다릅니다. 새 워크플로우로 실행하세요."
+        )
     if "training_settings" in run.manifest:
         settings_match = (
             run.manifest["training_settings"]
@@ -206,6 +240,7 @@ def checked_model(
     if (
         not settings_match
         or request.selection_metric != run.manifest.get("selection_metric", "mae")
+        or run.manifest.get("max_minutes", 60) != request.max_minutes
         or run.profile != request.profile
         or run.training_months != training
         or run.validation_months != validation
@@ -228,6 +263,14 @@ def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | No
 def train_workflow_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> None:
+    # run_stage가 완료 기록을 실행 중으로 덮기 전에 구버전 게시 재시도를 구분한다.
+    # 검증 실패 시에도 기존 모델과 완료 증거를 보존해 같은 ID로 다시 확인할 수 있다.
+    if (Path(request.models) / job.model_id).is_dir() and _legacy_publication(
+        job, request
+    ):
+        checked_model(job, request, datasets)
+        return
+
     def work() -> tuple[bool, str]:
         if (request.model_root / job.model_id).exists():
             return True, checked_model(job, request, datasets).name
@@ -242,9 +285,9 @@ def train_workflow_model(
             else None
         )
         saved = train_model_c(
-            Path(request.datasets),
+            request.dataset_root,
             Path(request.models),
-            Selection(request.profile, training, request.start, request.end),
+            Selection(request.profile, training, request.start, request.end, request.max_minutes),
             region=request.region,
             inventory_dir=drive / INVENTORY_COUNTS if request.region == SEOUL else None,
             rental_dir=drive / RENTAL_COUNTS if request.region == SEOUL else None,
@@ -256,6 +299,7 @@ def train_workflow_model(
             operator=request.operator,
             tracking_dir=Path(request.tracking),
             run_id=job.model_id,
+            resume=True,
             expected_datasets=datasets,
             require_tracking=True,
             tuning_origin=origin,
@@ -305,17 +349,23 @@ def validate_and_publish(
             export["params"].get(key) != str(value) for key, value in settings.items()
         ):
             raise ValueError("MLflow와 저장 모델의 학습 설정이 일치하지 않습니다.")
-        if run.algorithm == "xgboost":
-            restore_xgboost(run, settings["nthread"])
-        elif run.algorithm == "catboost":
-            restore_catboost(run, settings["thread_count"])
-        elif run.algorithm == "random_forest":
-            with duckdb.connect() as db:
-                restore_random_forest(db, run, settings["n_jobs"])
-        else:
-            for path in run.files.values():
-                model = load_lightgbm_model(path)
-                if model.feature_name() != list(run.columns):
+        if "max_minutes" in run.manifest and (
+            export["params"].get("max_minutes") != str(request.max_minutes)
+            or export["params"].get("model_count") != str(request.horizon.model_count)
+            or report.get("max_minutes") != request.max_minutes
+        ):
+            raise ValueError("MLflow와 저장 모델의 예측 범위가 일치하지 않습니다.")
+        for target, path in run.files.items():
+            single = replace(run, files={target: path})
+            if run.algorithm == "xgboost":
+                restore_xgboost(single, settings["nthread"])
+            elif run.algorithm == "catboost":
+                restore_catboost(single, settings["thread_count"])
+            elif run.algorithm == "random_forest":
+                with duckdb.connect() as db:
+                    restore_random_forest(db, single, settings["n_jobs"])
+            else:
+                if load_lightgbm_model(path).feature_name() != list(run.columns):
                     raise ValueError(f"모델 피처가 저장된 정의와 다릅니다. {path.name}")
         # Legacy bundles only recorded MAE; newly generated bundles also pin the selection metric.
         has_selection = "selection_metric" in run.manifest
@@ -344,6 +394,15 @@ def validate_and_publish(
                 verify_point(f"{target}/{metric}", row[metric])
         if has_selection:
             stored = read_report(run.artifact_dir / "metrics.json")
+            if run.manifest.get("scoring_version") == "model-c-flow-v1" and (
+                "max_minutes" in export["params"]
+                or "model_count" in export["params"]
+                or "max_minutes" in stored
+                or not isinstance(stored.get("comparison_context"), dict)
+                or stored["comparison_context"].get("scoring_version")
+                != "model-c-flow-v1"
+            ):
+                raise ValueError("구버전 모델과 게시 기록의 평가 기준이 다릅니다.")
             if (
                 stored.get("target_averages") != report["target_averages"]
                 or "selection_score" not in stored
@@ -352,7 +411,7 @@ def validate_and_publish(
                 raise ValueError("저장된 종합 점수가 타깃별 지표와 일치하지 않습니다.")
             verify_point("score", report["selection_score"])
             for metric, value in report["target_averages"]["overall"].items():
-                verify_point(f"four_target_mean/{metric}", value)
+                verify_point(f"{request.horizon.mean_metric}/{metric}", value)
         if "elevation" in request.features:
             return False, str(folder)
         return False, str(publish_run(folder, Path(request.drive)))
@@ -413,8 +472,14 @@ def tune_workflow_settings(
             else:
                 resume = True
             report = run_tuning_flow(
-                Path(request.datasets),
-                Selection(request.profile, training, request.start, request.end),
+                request.dataset_root,
+                Selection(
+                    request.profile,
+                    training,
+                    request.start,
+                    request.end,
+                    request.max_minutes,
+                ),
                 tuning_space_from_config(request.algorithm, request.tuning_space),
                 region=request.region,
                 storage_dir=storage,
@@ -471,7 +536,7 @@ def training_workflow(root: str, job_id: str) -> str:
         # A legacy workflow reaching training for the first time needs a pinned
         # configuration for future retries, just like a newly created workflow.
         request = request.with_resolved_settings()
-        job.update(request=asdict(request))
+        job.update(request=request.to_record())
     training, validation = request.months()
     months = (*training, *validation)
     for month in months:
@@ -557,6 +622,7 @@ def main() -> None:
     parser.add_argument(
         "--tune-space", type=Path, help="튜닝 후보 및 고정값을 담은 JSON"
     )
+    parser.add_argument("--max-minutes", type=int, choices=SUPPORTED_HORIZONS)
     args = parser.parse_args()
     try:
         if args.resume:
@@ -580,6 +646,7 @@ def main() -> None:
                     )
                 )
                 or args.prepare_missing
+                or args.max_minutes is not None
                 or args.include_estimated_zeros
                 or args.target_policy
             ):
@@ -620,6 +687,8 @@ def main() -> None:
                     region=args.region,
                     include_estimated_zeros=args.include_estimated_zeros,
                     target_policy=args.target_policy,
+
+                    max_minutes=args.max_minutes or 60,
                     tuning_trials=args.tune_trials,
                     tuning_space=load_training_settings(args.tune_space)
                     if args.tune_space

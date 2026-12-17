@@ -7,8 +7,7 @@ from pathlib import Path
 import duckdb
 import pyarrow.parquet as pq
 
-from ai_backend.features.registry import GROUP_OUTPUT_COLUMNS
-from ai_backend.training.daejeon_policy import LONG_TARGETS
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 KEYS = ("station_no", "prediction_at_kst")
 
@@ -47,7 +46,13 @@ def check_keys(
 
 
 def inspect_quality(
-    db: duckdb.DuckDBPyConnection, features: Path, targets: Path, start: date, end: date
+    db: duckdb.DuckDBPyConnection,
+    features: Path,
+    targets: Path,
+    start: date,
+    end: date,
+    *,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> dict:
     check_keys(db, features, start, end)
     check_keys(db, targets, start, end)
@@ -62,13 +67,11 @@ def inspect_quality(
         """,
         [str(features)],
     ).fetchall()
-    target_columns = tuple(GROUP_OUTPUT_COLUMNS["rentals"])
-    schema = set(pq.read_schema(targets).names)
-    extended = bool(schema.intersection(LONG_TARGETS))
-    if extended:
-        if not schema.issuperset(LONG_TARGETS):
-            raise ValueError("60~120분 대여·반납 정답이 모두 필요합니다.")
-        target_columns += LONG_TARGETS
+    extended = horizon.max_minutes == 120
+    target_columns = horizon.target_columns
+    actual = {key for key in pq.read_schema(targets).names if key.startswith("target_")}
+    if actual != set(target_columns):
+        raise ValueError("최대 예측 시간과 정답 열 구성이 일치하지 않습니다.")
     totals = ", ".join(f"count({quote_column(key)})" for key in target_columns)
     if extended:
         complete = " AND ".join(f"{quote_column(key)} IS NOT NULL" for key in target_columns)

@@ -68,7 +68,7 @@ def training_polls(monkeypatch: pytest.MonkeyPatch):
     timer = ui.timer
 
     def schedule(interval, callback, *args, **kwargs):
-        if interval == 0.25:
+        if getattr(callback, "__name__", "") == "sync_training":
             polls.append(callback)
             return None
         return timer(interval, callback, *args, **kwargs)
@@ -186,9 +186,21 @@ def test_dashboard_admits_one_training_or_tuning_request_across_sessions(
     asyncio.run(interact())
 
 
-@pytest.mark.parametrize("first", ["manual", "new_workflow", "resumed_workflow"])
+@pytest.mark.parametrize(
+    ("first", "reopen"),
+    [
+        ("manual", False),
+        ("new_workflow", False),
+        ("resumed_workflow", False),
+        ("new_workflow", True),
+    ],
+)
 def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
-    dashboard_page, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+    dashboard_page,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+    reopen: bool,
 ) -> None:
     job = TrainingJob()
     drive, datasets, models, workflows = dashboard_page.args
@@ -290,6 +302,17 @@ def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
                         == 2
                     )
                     assert calls == [first]
+                    if reopen:
+                        assert user.client is not None
+                        user.client.delete()
+                        await user.open("/")
+                        user.find(kind=ui.tab, content="워크플로우").click()
+                        [picker] = user.find(marker="workflow-record").elements
+                        assert picker.value == job.workflow_id and job.occupied
+                        [submit] = user.find(
+                            kind=ui.button, content="워크플로우 실행"
+                        ).elements
+                        assert not submit.enabled
             finally:
                 release.set()
             if first == "manual":
@@ -310,7 +333,14 @@ def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
                     if first == "resumed_workflow"
                     else "워크플로우 완료"
                 )
-                await user.should_see(message, retries=30)
+                if reopen:
+                    for _ in range(100):
+                        if not job.occupied:
+                            break
+                        await asyncio.sleep(0.02)
+                    assert not job.occupied and job.workflow_id is None
+                else:
+                    await user.should_see(message, retries=30)
                 other.find(marker="mode-default").click()
                 other.find(kind=ui.button, content="학습 시작").click()
                 await other.should_see("수동 실행 종료", retries=30)
@@ -327,9 +357,9 @@ def test_training_results_and_button_follow_jobs_across_polls(
     tasks = []
     start_job = job.start
 
-    def track_start(label, train, *, region):
+    def track_start(label, train, *, region, max_minutes):
         assert region == "seoul"
-        task = start_job(label, train, region=region)
+        task = start_job(label, train, region=region, max_minutes=max_minutes)
         assert task is not None
         tasks.append(task)
         return task
@@ -640,3 +670,42 @@ def test_dashboard_trains_and_shares_the_selected_settings(
         assert {key: params[key] for key in expected} == {
             key: str(value) for key, value in expected.items()
         }
+
+
+def test_horizon_picker_limits_months_and_resumes_selected_models(
+    dashboard_page, tmp_path, monkeypatch
+):
+    import shutil
+
+    profile = tmp_path / "sets/features-base"
+    for month in ["2024-01", "2024-02"]:
+        shutil.copytree(
+            profile / month, tmp_path / "sets/horizon-120m-v2/features-base" / month
+        )
+    calls = []
+
+    def train(root, models, selection, *, progress, resume, **kwargs):
+        calls.append((root, selection.max_minutes, resume))
+        progress(Progress("done", "6개 완료", 6, 1, 120))
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", train)
+
+    async def interact():
+        async with user_simulation(dashboard_page) as user:
+            await select_months(user)
+            [choice] = user.find(marker="training-horizon").elements
+            assert set(choice.options) == {30, 60, 120}
+            with user:
+                choice.set_value(120)
+            await user.should_see("한 번의 실행 · 모델 6개")
+            await user.should_not_see(content="2024-03", kind=ui.checkbox)
+            user.find(kind=ui.checkbox, content="2024-01").click()
+            for label in ("검증 시작 월", "검증 종료 월"):
+                [field] = user.find(kind=ui.select, content=label).elements
+                with user:
+                    field.set_value("2024-02")
+            user.find(marker="resume-models").click()
+            await user.should_see("6 / 6", retries=60)
+            assert calls == [(tmp_path / "sets/horizon-120m-v2", 120, True)]
+
+    asyncio.run(interact())

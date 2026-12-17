@@ -30,6 +30,7 @@ def _lock_folder() -> Path:
 
 
 def catboost_worker_lock():
+    # 모든 타깃 워커가 이전 버전의 CatBoost와 같은 잠금을 사용한다.
     return output_lock(_lock_folder() / "catboost-worker.lock")
 
 

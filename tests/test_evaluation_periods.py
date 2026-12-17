@@ -162,6 +162,10 @@ def test_independent_test_records_only_future_data_as_test_input(
     assert report["model_validation_months"] == ["2024-02"]
     assert report["selection_metric"] == "rmse"
     assert set(report["monthly"]) == {"2024-03"}
+    # 마지막 날 23:20 표본은 30분 평가에만 쓰고, 60분 누적에는 섞지 않는다.
+    assert report["overall"]["rental_0_30"]["samples"] == 265
+    assert report["overall"]["rental_30_60"]["samples"] == 220
+    assert report["overall"]["rental_0_60"]["samples"] == 220
     assert not report["record_warning"]
     local_record = models / "evaluations" / model.identity / report["evaluation_id"]
     manifest = json.loads((local_record / "manifest.json").read_text(encoding="utf-8"))

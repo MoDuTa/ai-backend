@@ -14,7 +14,7 @@ from test_model_c_training import make_training_fixture
 
 from ai_backend import scratch
 from ai_backend.features.dataset_catalog import output_profiles
-from ai_backend.training import model_c_preparation
+from ai_backend.training import target_data
 from ai_backend.training.model_c_data import TARGETS
 from ai_backend.training.model_c_preparation import prepare_model_c_data
 
@@ -23,7 +23,7 @@ def test_matrix_uses_only_observed_labels_and_checks_disk_space(tmp_path, monkey
     datasets, _ = make_training_fixture(tmp_path)
     folder = tmp_path / "임시"
     monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(folder))
-    monkeypatch.setattr(model_c_preparation, "BATCH_ROWS", 17)
+    monkeypatch.setattr(target_data, "BATCH_ROWS", 17)
     with prepare_model_c_data(
         datasets,
         "features-base",
@@ -97,10 +97,43 @@ def test_benchmark_round_trip_is_isolated(tmp_path, monkeypatch, capsys):
     assert (
         report["training_rows"]
         == report["validation_rows"]
-        == dict(zip(TARGETS, [300, 300, 250, 300], strict=True))
+        == dict(zip(TARGETS, [301, 301, 250, 300], strict=True))
     )
     assert report["initial_rss_bytes"] > 0 and report["model_bytes"] > 0
-    assert max(report["sampled_peak_rss_bytes"].values()) > 0
+    parent = report["sampled_peak_rss_bytes"]["fit"]
+    worker = report["sampled_worker_peak_rss_bytes"]["fit"]
+    combined = report["sampled_combined_peak_rss_bytes"]["fit"]
+    assert parent > 0 and worker > 0
+    assert max(parent, worker) <= combined <= parent + worker
+    for stage, total in report["sampled_combined_peak_rss_bytes"].items():
+        own = report["sampled_peak_rss_bytes"][stage]
+        children = report["sampled_worker_peak_rss_bytes"].get(stage, 0)
+        assert max(own, children) <= total <= own + children
     assert not list(folder.iterdir())
     assert not list(drive.iterdir())
     assert not (tmp_path / "user-mlflow").exists()
+
+
+def test_benchmark_joins_sampler_after_training_failure(tmp_path, monkeypatch):
+    from threading import Thread
+    from unittest.mock import Mock
+
+    script = (
+        Path(__file__).resolve().parents[1] / "scripts" / "benchmark_random_forest.py"
+    )
+    benchmark = runpy.run_path(str(script))["benchmark"].__wrapped__
+    threads = []
+
+    def sampler(**kwargs):
+        thread = Thread(**kwargs)
+        threads.append(thread)
+        return thread
+
+    monkeypatch.setitem(benchmark.__globals__, "Thread", sampler)
+    monkeypatch.setitem(benchmark.__globals__, "scratch_root", lambda: tmp_path)
+    monkeypatch.setitem(
+        benchmark.__globals__, "train_model_c", Mock(side_effect=RuntimeError("stop"))
+    )
+    with pytest.raises(RuntimeError, match="stop"):
+        benchmark(tmp_path, None, {})
+    assert len(threads) == 1 and not threads[0].is_alive()
