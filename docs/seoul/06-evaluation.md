@@ -66,8 +66,8 @@
 
 | 경로 또는 이름 | 읽는 법 |
 |---|---|
-| `overall.inventory_60`, `overall.inventory_120` | 전체 실측 중 평가한 각 시간의 `samples`, `mae`, `mse`, `rmse` 확인. 60분 MAE가 현재 주 지표다 |
-| `overall.rental_0_120`, `overall.return_0_120` | 방향별 두 시간 누적 건수 평가. 구간별 결과도 함께 확인한다 |
+| `overall.inventory_60`, `overall.inventory_120` | 60분·120분 뒤 재고의 `samples`, `mae`, `rmse`를 확인한다. 현재 주 지표는 60분 MAE다. 재고에는 `mse`를 따로 저장하지 않는다 |
+| `overall.rental_0_120`, `overall.return_0_120` | 두 시간 누적 대여·반납량의 `samples`, `mae`, `mse`, `rmse`를 확인한다. 구간별 결과도 함께 확인한다 |
 | `monthly`, `inventory_notes` | 월별 편차, 원본 누락과 조회 오류. 0건이면 점수를 해석하지 않는다 |
 | `inventory_comparison.overall`, `inventory_comparison_120.overall` | `candidate_samples`는 후보, `observed_samples`는 양쪽 실측, `samples`는 공통 표본. 각 시간별로 분리한다 |
 | 위 공통 표본의 `model_c`, `persistence`, `historical` | 모델, B01, B02 순으로 N, MAE, RMSE, 편향, ±1·2대 비율을 비교한다. 이전 기록에 없는 항목은 미산출이다 |
