@@ -671,6 +671,10 @@ uv run --locked python -m ai_backend.flows.training_pipeline --drive-root "$driv
 uv run --locked python -m ai_backend.flows.training_pipeline --resume "<워크플로우 ID>"
 ```
 
+기본 60분 요청은 구버전에서도 읽을 수 있도록 `workflow.json`의 요청에서 `max_minutes`를 생략합니다. 30분·120분 요청은 예측 시간을 명시합니다.
+
+평가 기준 v1에서 60분 모델 학습을 마치고 게시 전에 중단했다면 원래 워크플로우 ID로 재개하세요. 학습 완료 기록과 모델 ID, 설정, 데이터 버전, 검증 지표와 MLflow 기록을 대조한 뒤 원래 v1 결과를 게시합니다. v2와 비교할 지표가 필요하면 새 워크플로우로 실행하세요.
+
 CLI에서 누락 정제를 실행하려면 `--prepare-missing`을 추가합니다. 웹과 CLI 모두 `--workflow-dir`로 실행 기록 폴더를 지정할 수 있습니다.
 
 #### 평가 및 발표 기준

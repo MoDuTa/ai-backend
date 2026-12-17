@@ -359,6 +359,21 @@ def share_month(
     run_stage(job, f"share:{month}", work)
 
 
+def _legacy_publication(job: WorkflowRecord, request: WorkflowRequest) -> bool:
+    """구버전에서 같은 실행의 60분 모델을 완성한 경우에만 게시를 이어간다."""
+    if request.max_minutes != 60:
+        return False
+    record = job.read()
+    trained = record["steps"]["train"]
+    return (
+        record["id"] == job.id
+        and "scoring_version" not in record
+        and "max_minutes" not in record["request"]
+        and trained["status"] in {"completed", "reused"}
+        and trained.get("message") == job.model_id
+    )
+
+
 def checked_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> Path:
@@ -380,9 +395,20 @@ def checked_model(
     # a bundle that records its complete settings before it can reuse or publish it.
     if run.algorithm != request.algorithm:
         raise ValueError("저장 모델의 알고리즘이 워크플로우 요청과 일치하지 않습니다.")
+    version = run.manifest.get("scoring_version")
+    legacy_publish = (
+        version == "model-c-flow-v1"
+        and "max_minutes" not in run.manifest
+        and "prediction_intervals" not in run.manifest
+        and "training_settings" in run.manifest
+        and "selection_metric" in run.manifest
+        and _legacy_publication(job, request)
+    )
     if (
-        "training_settings" in run.manifest or "scoring_version" in run.manifest
-    ) and run.manifest.get("scoring_version") != FLOW_SCORING_VERSION:
+        ("training_settings" in run.manifest or "scoring_version" in run.manifest)
+        and version != FLOW_SCORING_VERSION
+        and not legacy_publish
+    ):
         raise ValueError(
             "저장 모델의 평가 기준이 다릅니다. 새 워크플로우로 실행하세요."
         )
@@ -419,6 +445,14 @@ def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | No
 def train_workflow_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> None:
+    # run_stage가 완료 기록을 실행 중으로 덮기 전에 구버전 게시 재시도를 구분한다.
+    # 검증 실패 시에도 기존 모델과 완료 증거를 보존해 같은 ID로 다시 확인할 수 있다.
+    if (Path(request.models) / job.model_id).is_dir() and _legacy_publication(
+        job, request
+    ):
+        checked_model(job, request, datasets)
+        return
+
     def work() -> tuple[bool, str]:
         if (Path(request.models) / job.model_id).exists():
             return True, checked_model(job, request, datasets).name
@@ -540,6 +574,15 @@ def validate_and_publish(
                 verify_point(f"{target}/{metric}", row[metric])
         if has_selection:
             stored = read_report(run.artifact_dir / "metrics.json")
+            if run.manifest.get("scoring_version") == "model-c-flow-v1" and (
+                "max_minutes" in export["params"]
+                or "model_count" in export["params"]
+                or "max_minutes" in stored
+                or not isinstance(stored.get("comparison_context"), dict)
+                or stored["comparison_context"].get("scoring_version")
+                != "model-c-flow-v1"
+            ):
+                raise ValueError("구버전 모델과 게시 기록의 평가 기준이 다릅니다.")
             if (
                 stored.get("target_averages") != report["target_averages"]
                 or "selection_score" not in stored
