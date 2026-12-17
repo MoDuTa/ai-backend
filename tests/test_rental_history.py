@@ -42,12 +42,13 @@ def response(rows, total=None, at=HOUR + timedelta(minutes=12)):
 @pytest.fixture(autouse=True)
 def key(monkeypatch):
     monkeypatch.setenv("SEOUL_API_KEY", "test")
+    monkeypatch.setenv("SEOUL_RENTAL_HTTPS_PORT", "443")
 
 
 def test_pages_and_safe_fields(monkeypatch):
     calls = []
 
-    def read(url):
+    def read(url, open_url):
         calls.append(url)
         if len(calls) == 1:
             return response([ride(str(i)) for i in range(1000)], 1001)
@@ -57,6 +58,9 @@ def test_pages_and_safe_fields(monkeypatch):
 
     monkeypatch.setattr(trips, "fetch", read)
     pages = trips.rental_pages(HOUR)
+    assert all(
+        url.startswith("https://openapi.seoul.go.kr:443/test/json/") for url in calls
+    )
     assert calls[0].endswith("/tbCycleRentData/1/1000/2026-12-16/22")
     assert calls[1].endswith("/1001/2000/2026-12-16/22")
     assert pages[0]["collected_at"] != pages[1]["collected_at"]
@@ -82,7 +86,7 @@ def test_pages_and_safe_fields(monkeypatch):
     ],
 )
 def test_rejects_invalid_trip(monkeypatch, bad):
-    monkeypatch.setattr(trips, "fetch", lambda url: response([ride() | bad]))
+    monkeypatch.setattr(trips, "fetch", lambda url, open_url: response([ride() | bad]))
     with pytest.raises(SourceError):
         trips.rental_pages(HOUR)
 
@@ -93,7 +97,7 @@ def test_rejects_invalid_trip(monkeypatch, bad):
 def test_rejects_incomplete_or_moving_pages(monkeypatch, last):
     monkeypatch.setattr(trips, "PAGE_SIZE", 1)
     pages = iter([response([ride()], 2), last])
-    monkeypatch.setattr(trips, "fetch", lambda url: next(pages))
+    monkeypatch.setattr(trips, "fetch", lambda url, open_url: next(pages))
     with pytest.raises(SourceError):
         trips.rental_pages(HOUR)
 
@@ -101,7 +105,7 @@ def test_rejects_incomplete_or_moving_pages(monkeypatch, last):
 def test_no_data_is_distinct_from_api_failure(monkeypatch):
     page = response([])
     page["response"] = {"RESULT": {"CODE": "INFO-200"}}
-    monkeypatch.setattr(trips, "fetch", lambda url: page)
+    monkeypatch.setattr(trips, "fetch", lambda url, open_url: page)
     assert trips.rental_pages(HOUR)[0]["response"]["rows"] == []
     page["response"]["RESULT"]["CODE"] = "INFO-100"
     with pytest.raises(SourceError, match="INFO-100"):
@@ -132,7 +136,7 @@ def test_skip_stored_hours_and_retry_failed_page(tmp_path, monkeypatch):
     keys = [k for k, _ in trips.rental_tasks(now)]
     calls = []
 
-    def read(url):
+    def read(url, open_url):
         calls.append(url)
         return response([ride()], 2 if len(calls) == 1 else 1)
 
@@ -164,7 +168,7 @@ def test_skip_stored_hours_and_retry_failed_page(tmp_path, monkeypatch):
 def test_partial_failure_never_creates_empty_success_file(tmp_path, monkeypatch):
     now = HOUR.replace(hour=1)
 
-    def read(url):
+    def read(url, open_url):
         if url.endswith("/01"):
             raise SourceError("network")
         return response([])
@@ -178,3 +182,28 @@ def test_partial_failure_never_creates_empty_success_file(tmp_path, monkeypatch)
     report = json.loads(next((tmp_path / "metadata").rglob("*.json")).read_text())
     assert report["recent_files"] == 2 and report["recent_rows"] == 0
     assert report["failed"] == [{"key": planned[0][0], "error": "network"}]
+
+
+@pytest.mark.parametrize("port", ["", "0", "65536", "443@other", "４４３"])
+def test_rental_history_requires_configured_tls_before_key_lookup(monkeypatch, port):
+    monkeypatch.setenv("SEOUL_RENTAL_HTTPS_PORT", port)
+    monkeypatch.setattr(trips, "api_key", lambda name: pytest.fail("key read"))
+    with pytest.raises(SourceError, match="SEOUL_RENTAL_HTTPS_PORT"):
+        trips.rental_pages(HOUR)
+
+
+def test_rental_history_does_not_follow_redirects(monkeypatch):
+    def redirect(url, open_url):
+        assert url.startswith("https://")
+        (handler,) = [
+            h for h in open_url.__self__.handlers if isinstance(h, trips.NoRedirect)
+        ]
+        assert (
+            handler.redirect_request(None, None, 302, "", {}, "http://example.org")
+            is None
+        )
+        raise SourceError("HTTP 302")
+
+    monkeypatch.setattr(trips, "fetch", redirect)
+    with pytest.raises(SourceError, match="HTTP 302"):
+        trips.rental_pages(HOUR)

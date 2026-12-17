@@ -1,12 +1,14 @@
 """서울 대여일·시간별 대여이력. 수집 전에 학습과 지연 분석에 필요한 열만 남긴다."""
 
 import math
+import os
 from datetime import datetime, timedelta
 from functools import partial
 from urllib.parse import quote
+from urllib.request import build_opener
 
 from ai_backend.collection.rows import number, text_field
-from ai_backend.collection.sources import KST, SEOUL, SourceError, api_key, fetch
+from ai_backend.collection.sources import KST, NoRedirect, SourceError, api_key, fetch
 
 PAGE_SIZE = 1000
 
@@ -72,14 +74,25 @@ def _trip(row, hour, received):
 
 def rental_pages(hour):
     """한 대여 시간대의 일관된 전체 페이지를 반환한다. 페이지 번호는 거래 키가 아니다."""
+    # 재고 API의 HTTP 주소를 재사용하지 않는다. 호스트와 프로토콜은 고정한다.
+    port = os.getenv("SEOUL_RENTAL_HTTPS_PORT", "").strip()
+    if not (
+        1 <= len(port) <= 5
+        and port.isascii()
+        and port.isdecimal()
+        and 1 <= int(port) <= 65535
+    ):
+        raise SourceError("서울시에서 확인한 SEOUL_RENTAL_HTTPS_PORT 설정이 필요합니다")
+    base = f"https://openapi.seoul.go.kr:{int(port)}"
+    opener = build_opener(NoRedirect())
     token = quote(api_key("SEOUL_API_KEY"), safe="")
     pages = []
     seen = set()
     total = None
     while True:
         start = len(seen) + 1
-        url = f"{SEOUL}/{token}/json/tbCycleRentData/{start}/{start + PAGE_SIZE - 1}/{hour:%Y-%m-%d/%H}"
-        page = fetch(url)
+        url = f"{base}/{token}/json/tbCycleRentData/{start}/{start + PAGE_SIZE - 1}/{hour:%Y-%m-%d/%H}"
+        page = fetch(url, opener.open)
         received = datetime.fromisoformat(page["collected_at"])
         data = page["response"].get("rentData", page["response"])
         code = data.get("RESULT", {}).get("CODE")

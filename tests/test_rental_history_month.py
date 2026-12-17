@@ -110,6 +110,7 @@ def test_api_snapshots_to_monthly_report(tmp_path, monkeypatch):
     from ai_backend.collection import rental_history
 
     monkeypatch.setenv("SEOUL_API_KEY", "test")
+    monkeypatch.setenv("SEOUL_RENTAL_HTTPS_PORT", "443")
     row = {
         "BIKE_ID": "one",
         "RENT_ID": "00123",
@@ -119,7 +120,7 @@ def test_api_snapshots_to_monthly_report(tmp_path, monkeypatch):
         "SEX_CD": "excluded",
     }
 
-    def fetch(url):
+    def fetch(url, open_url):
         is_target = url.endswith("/2026-12-31/23")
         body = {"RESULT": {"CODE": "INFO-200"}}
         if is_target:
