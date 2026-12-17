@@ -28,6 +28,7 @@ from ai_backend.features.sharing_policy import (
 )
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
 EXPERIMENT = "moduta-model-c"
@@ -251,6 +252,7 @@ class TrackedRun:
         if (score := report.get("selection_score")) is not None:
             points.append(Metric(f"{split}/score", score, finished, 0))
         if averages := report.get("target_averages"):
+            mean_metric = PredictionHorizon(report.get("max_minutes", 60)).mean_metric
             for prefix, step, row in (
                 (split, 0, averages["overall"]),
                 *(
@@ -259,12 +261,17 @@ class TrackedRun:
                 ),
             ):
                 points.extend(
-                    Metric(f"{prefix}/four_target_mean/{key}", value, finished, step)
+                    Metric(f"{prefix}/{mean_metric}/{key}", value, finished, step)
                     for key, value in row.items()
                     if value is not None
                 )
-        if comparison := report.get("inventory_comparison"):
-            prefix = f"{split}/inventory_60_comparison"
+        for minutes, key in (
+            (60, "inventory_comparison"),
+            (120, "inventory_comparison_120"),
+        ):
+            if not (comparison := report.get(key)):
+                continue
+            prefix = f"{split}/inventory_{minutes}_comparison"
             for scope, step, row in (
                 (prefix, 0, comparison["overall"]),
                 *(
@@ -421,8 +428,15 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
         raise ValueError(NOTICE)
     if not is_evaluation:
         models = info["models"]
-        if not isinstance(models, dict) or len(set(models.values())) != 4:
-            raise ValueError("공유할 모델 파일 4개의 이름이 필요합니다.")
+        horizon = PredictionHorizon(info.get("max_minutes", 60))
+        count = horizon.model_count
+        if (
+            not isinstance(models, dict)
+            or len(models) != count
+            or ("max_minutes" in info and set(models) != set(horizon.targets))
+            or len(set(models.values())) != count
+        ):
+            raise ValueError(f"공유할 모델 파일 {count}개의 이름이 필요합니다.")
         names.extend(models.values())
     if any(
         not isinstance(name, str)
@@ -453,6 +467,14 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     if algorithm not in MODEL_ALGORITHMS:
         raise ValueError("지원하지 않는 모델 알고리즘입니다.")
     is_evaluation = record["tags"].get("moduta.run_kind") == "evaluation"
+    files = artifacts_to_publish(folder, is_evaluation)
+    info = json.loads(files[0].read_text(encoding="utf-8"))
+    horizon = PredictionHorizon(info.get("max_minutes", 60))
+    if str(record["params"].get("max_minutes", horizon.max_minutes)) != str(
+        horizon.max_minutes
+    ):
+        raise ValueError("실행 기록과 공유 산출물의 예측 시간이 다릅니다.")
+    root = horizon.model_root(drive)
     if is_evaluation:
         model_version = record["tags"]["moduta.model_run_id"]
         if not model_version.startswith("run-") or any(
@@ -463,20 +485,21 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
             if not re.fullmatch(r"model-[a-f0-9]{64}", identity):
                 raise ValueError("재검증 대상 모델 식별자가 올바르지 않습니다.")
             model_version = identity
-        parent = drive / "models" / "evaluations" / model_version
+        parent = root / "evaluations" / model_version
     else:
-        parent = drive / "models" / algorithm
+        parent = root / algorithm
     # 원본 Study와 모델은 공유 폴더를 만들기 전에 검사한다. 수동 재게시에도 적용한다.
     if source_study and source_study.get("local_only"):
         raise ValueError(NOTICE)
-    files = artifacts_to_publish(folder, is_evaluation)
     parent.mkdir(parents=True, exist_ok=True)
     output = parent / folder.name
 
     def ensure_study(artifacts: Path) -> None:
+        manifest = json.loads((artifacts / "manifest.json").read_text(encoding="utf-8"))
+        if manifest != info:
+            raise ValueError("게시 중 실행 정보가 변경되었습니다.")
         if is_evaluation:
             return
-        manifest = json.loads((artifacts / "manifest.json").read_text(encoding="utf-8"))
         origin = manifest.get("tuning_origin")
         if origin is not None:
             if not isinstance(origin, dict):

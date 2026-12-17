@@ -9,7 +9,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
@@ -41,6 +41,10 @@ from ai_backend.preprocessing.inventory_hourly import (
     SOURCE_COLUMNS as INVENTORY_COLUMNS,
 )
 from ai_backend.preprocessing.station_event_map import input_events, iso_day
+from ai_backend.training.prediction_horizons import (
+    DEFAULT_HORIZON,
+    PredictionHorizon,
+)
 
 MONTH_PATTERN = re.compile(r"20\d\d-(0[1-9]|1[0-2])")
 
@@ -418,7 +422,9 @@ def output_months(
 ESTIMATED_SUFFIX = "-estimated_zero_v1"
 
 
-def feature_profile(features: tuple[str, ...], *, include_estimated_zeros: bool = False) -> str:
+def feature_profile(
+    features: tuple[str, ...], *, include_estimated_zeros: bool = False
+) -> str:
     base = [key for key in FEATURE_LABELS if key in features]
     custom = sorted({key for key in features if CUSTOM_KEY.fullmatch(key)})
     profile = "features-" + ("-".join((*base, *custom)) or "base")
@@ -430,7 +436,9 @@ def profile_label(profile: str, labels: dict[str, str] | None = None) -> str:
         return "기존 기본 학습셋"
     keys = profile.removesuffix(ESTIMATED_SUFFIX).removeprefix("features-").split("-")
     # 과거 로컬 고도 학습셋은 기본 피처 조합과 구분해 표시한다.
-    names = FEATURE_LABELS | {"elevation": "대여소 고도 (기존 로컬 전용)"} | (labels or {})
+    names = (
+        FEATURE_LABELS | {"elevation": "대여소 고도 (기존 로컬 전용)"} | (labels or {})
+    )
     label = (
         " + ".join(
             names.get(key, f"사용자 피처 {key[-8:]}")
@@ -460,16 +468,29 @@ def list_datasets(
     *,
     region: str = SEOUL,
     catalog: Catalog | None = None,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> list[CatalogEntry]:
+    output_dir = horizon.dataset_root(output_dir)
     catalog = catalog or read_catalog(drive_root, region)
     entries = []
     if drive_root is not None:
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
-        entries.extend(
-            _source_entry(drive_root, source_id, source, region)
-            for source_id, source in catalog.sources.items()
-        )
+        for source_id, source in catalog.sources.items():
+            if (
+                region == DAEJEON
+                and source_id == "targets"
+                and horizon != DEFAULT_HORIZON
+            ):
+                version = PurePosixPath(source.pattern).parent.parent
+                source = replace(
+                    source,
+                    pattern=str(
+                        version.with_name(f"{version.name}_{horizon.storage_key}")
+                        / PurePosixPath(source.pattern).relative_to(version)
+                    ),
+                )
+            entries.append(_source_entry(drive_root, source_id, source, region))
         if catalog.dem:
             entries.append(
                 CatalogEntry(
@@ -490,9 +511,11 @@ def list_datasets(
     if region == DAEJEON:
         labels = DAEJEON_LABELS | labels
     if region in (SEOUL, DAEJEON):
-        entries.extend(training_entries(regional_output(output_dir, region), labels=labels))
+        entries.extend(
+            training_entries(regional_output(output_dir, region), labels=labels)
+        )
     if drive_root is not None:
-        shared = shared_training_dir(drive_root, region)
+        shared = horizon.dataset_root(shared_training_dir(drive_root, region))
         if region != SEOUL or shared.resolve() != output_dir.resolve():
             entries.extend(training_entries(shared, shared=True, labels=labels))
     return entries
@@ -621,7 +644,11 @@ def preview_row(path: Path) -> tuple[str, dict]:
             try:
                 with path.open("rb") as stream:
                     item = next(
-                        (node for _, node in ET.iterparse(stream) if node.tag == "item"),
+                        (
+                            node
+                            for _, node in ET.iterparse(stream)
+                            if node.tag == "item"
+                        ),
                         None,
                     )
             except ET.ParseError as exc:
@@ -635,7 +662,9 @@ def preview_row(path: Path) -> tuple[str, dict]:
                 row = _csv_preview(stream.read)
         case ".zip":
             with ZipFile(path, metadata_encoding="cp949") as archive:
-                if re.fullmatch(r"(?:N37E12[67]|N36E127)\.SRTMGL1\.hgt\.zip", path.name):
+                if re.fullmatch(
+                    r"(?:N37E12[67]|N36E127)\.SRTMGL1\.hgt\.zip", path.name
+                ):
                     tile = path.name.split(".")[0]
                     member = f"{tile}.hgt"
                     # HGT 첫 표본은 타일 북서쪽 모서리의 고도다.

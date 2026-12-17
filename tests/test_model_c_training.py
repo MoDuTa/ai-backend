@@ -150,7 +150,7 @@ def test_prepared_months_support_multiple_fits_without_source_files(
         scratch = data.staged["2024-01"].parent
         dataset_dir.rename(tmp_path / "offline-sets")
         assert data.training_rows == dict(
-            zip(TARGETS, [300, 300, 250, 300], strict=True)
+            zip(TARGETS, [301, 301, 250, 300], strict=True)
         )
         assert data.validation_rows == data.training_rows
         for rounds in (2, 4):
@@ -312,9 +312,9 @@ def test_random_forest_shared_bundle_revalidates_and_imports_mlflow(
         evaluation_kind="independent_test",
         inventory_dir=inventory,
     )
-    # 3월 샘플은 1일 10시부터 2일 08시 직전까지 두 대여소의 10분 구간이다.
+    # 두 대여소의 22시간 실적에 말일 23:20의 30분 정답 한 건도 포함된다.
     assert independent["evaluation_months"] == ["2024-03"]
-    assert independent["overall"]["rental_0_30"]["samples"] == 22 * 6 * 2
+    assert independent["overall"]["rental_0_30"]["samples"] == 22 * 6 * 2 + 1
 
     with duckdb.connect() as db:
         swapped = dict(run.files)
@@ -493,7 +493,7 @@ def test_xgboost_bundle_preserves_predictions_with_unseen_categories(
     assert run.manifest["category_values"]["holiday_name"] == []
     assert run.manifest["training_settings"]["max_bin"] == 32
     assert run.manifest["training_rows"] == dict(
-        zip(TARGETS, [300, 300, 250, 300], strict=True)
+        zip(TARGETS, [301, 301, 250, 300], strict=True)
     )
     assert set(before) == set(TARGETS)
     after = restore_xgboost(run, threads=1).predict(batch)
@@ -543,6 +543,10 @@ def test_catboost_retry_recovers_only_intact_completed_targets(tmp_path, monkeyp
 
     progress = []
     saved = train_model_c(*args, **options, progress=progress.append)
+    assert (
+        json.loads((saved / "manifest.json").read_bytes())["resumed_targets"]
+        == targets[:1]
+    )
     assert [
         event.fitted for event in progress if "완료 모델 복원" in event.message
     ] == [1]
@@ -650,7 +654,7 @@ def test_catboost_shared_bundle_restores_categories_and_predictions(
         == training_module.CATBOOST_CATEGORY_ENCODING
     )
     assert shared.manifest["training_rows"] == dict(
-        zip(TARGETS, [300, 300, 250, 300], strict=True)
+        zip(TARGETS, [301, 301, 250, 300], strict=True)
     )
     assert {path.suffix for path in shared.files.values()} == {".cbm"}
     params = (
@@ -734,7 +738,7 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert events[-1].fitted == 4
         manifest = json.loads((result / "manifest.json").read_text(encoding="utf-8"))
         assert manifest["target_basis"] == RECORDED_TARGET_BASIS
-        assert manifest["training_rows"]["rental_0_30"] == 300
+        assert manifest["training_rows"]["rental_0_30"] == 301
         assert manifest["training_rows"]["rental_30_60"] == 250
         assert manifest["category_values"]["station_no"] == ["1", "2"]
         for key in TARGETS:
@@ -750,12 +754,12 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         monthly = report["monthly"]
         assert set(monthly) == {"2024-02", "2024-03"}
         assert monthly["2024-02"]["rental_0_30"]["samples"] == 301
-        assert monthly["2024-03"]["rental_0_30"]["samples"] == 264
+        assert monthly["2024-03"]["rental_0_30"]["samples"] == 265
         assert (
             monthly["2024-02"]["rental_0_30"]["mae"]
             != monthly["2024-03"]["rental_0_30"]["mae"]
         )
-        assert report["overall"]["rental_0_30"]["samples"] == 565
+        assert report["overall"]["rental_0_30"]["samples"] == 566
         assert report["overall"]["rental_0_60"]["samples"] == 471
         assert report["overall"]["inventory_60"]["samples"] == 1, report[
             "inventory_notes"
@@ -1082,7 +1086,10 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
         remote_model.rename(held_model)
         remote_model.write_text("temporary different model", encoding="utf-8")
         try:
-            assert snapshot.files[TARGETS[0]].is_relative_to(evaluation_scratch)
+            assert all(
+                file.is_relative_to(evaluation_scratch)
+                for file in snapshot.files.values()
+            )
             return restore(db, snapshot, threads)
         finally:
             held_model.replace(remote_model)
@@ -1478,7 +1485,7 @@ def test_reloads_native_categorical_models(
         scores = evaluate_saved_model(
             models[0], datasets, "2024-02", "2024-02", inventory_dir=inventory
         )
-        assert scores["overall"]["rental_0_30"]["samples"] == 300
+        assert scores["overall"]["rental_0_30"]["samples"] == 301
         assert scores["overall"]["inventory_60"]["samples"] == 1
 
 
@@ -1596,7 +1603,7 @@ def test_training_failure_history_includes_validation_and_fit_errors(
                 tracking_dir=tracking,
                 run_id="run-20240101-000000-00000001",
             )
-        monkeypatch.setattr(lgb, "train", fail_fit)
+        monkeypatch.setattr("ai_backend.training.train_model_c.run_worker", fail_fit)
         with pytest.raises(lgb.basic.LightGBMError, match="테스트 학습 오류"):
             train_model_c(
                 datasets,

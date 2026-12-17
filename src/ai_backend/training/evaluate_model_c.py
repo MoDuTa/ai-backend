@@ -4,6 +4,7 @@ import json
 import os
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from shutil import copyfile
@@ -352,14 +353,17 @@ def evaluate_saved_model(
             feature_columns([validation_sources[month][0] for month in months])
         ) != set(model.columns):
             raise ValueError("선택한 학습셋의 피처 컬럼이 저장된 모델과 다릅니다.")
-        if model.algorithm == "lightgbm":
-            scoring = restore_lightgbm(db, model, threads)
-        elif model.algorithm == "random_forest":
-            scoring = restore_random_forest(db, model, threads)
-        elif model.algorithm == "catboost":
-            scoring = restore_catboost(model, threads)
-        else:
-            scoring = restore_xgboost(model, threads)
+
+        def scoring(target):
+            single = replace(model, files={target: model.files[target]})
+            if model.algorithm == "lightgbm":
+                return restore_lightgbm(db, single, threads)
+            if model.algorithm == "random_forest":
+                return restore_random_forest(db, single, threads)
+            if model.algorithm == "catboost":
+                return restore_catboost(single, threads)
+            return restore_xgboost(single, threads)
+
         staged, observed, inputs = {}, 0, []
         cutoff = month_end(months[-1])
         for month in months:
@@ -378,7 +382,9 @@ def evaluate_saved_model(
                     content_paths=source,
                 )
             )
-            counts = stage_month(db, source, path, month, cutoff, model.columns)
+            counts = stage_month(
+                db, source, path, month, cutoff, model.columns, horizon=model.horizon
+            )
             observed += sum(counts.values())
         if not observed:
             raise ValueError("선택한 기간에 사용할 수 있는 검증 정답이 없습니다.")
@@ -395,10 +401,11 @@ def evaluate_saved_model(
             rental_dir=rental_dir,
             drive_root=share_drive,
             selection_metric=metric,
+            horizon=model.horizon,
         )
         if target_basis is None:
             scores["selection_unavailable_reason"] = (
-                "평가 월의 정답 기준이 다르거나 확인되지 않아 네 타깃 종합 점수를 계산할 수 없습니다."
+                "평가 월의 정답 기준이 다르거나 확인되지 않아 전체 타깃 종합 점수를 계산할 수 없습니다."
             )
             scores["selection_score"] = None
             for row in (
@@ -435,6 +442,7 @@ def evaluate_saved_model(
                 "schema_version": 1,
                 "run_id": evaluation_id,
                 "model_run_id": run.version,
+                "max_minutes": model.horizon.max_minutes,
                 "model_identity": identity,
                 "mlflow_run_id": tracking.id,
                 "operator_id": operator.id or None,

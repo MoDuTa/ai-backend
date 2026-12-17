@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,12 +26,12 @@ from ai_backend.features.dataset_catalog import output_profiles
 from ai_backend.features.regions import SEOUL
 from ai_backend.features.sharing_policy import NOTICE
 from ai_backend.local_job import local_job
+from ai_backend.scratch import scratch_root
 from ai_backend.training.catboost_adapter import (
     CATBOOST_CATEGORY_ENCODING,
     CATBOOST_MISSING_TOKEN,
     catboost_scoring,
     fit_catboost_regressor,
-    save_catboost_model,
 )
 from ai_backend.training.catboost_checkpoints import (
     CatBoostCheckpoints,
@@ -41,9 +41,10 @@ from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context,
 )
+from ai_backend.training.lightgbm_adapter import fit_lightgbm_regressor
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
+from ai_backend.training.model_artifacts import ModelArtifacts, read_model
 from ai_backend.training.model_c_data import (
-    TARGETS,
     parse_months,
     read_target_basis,
     validation_months,
@@ -58,11 +59,15 @@ from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
     prepare_model_c_data,
 )
+from ai_backend.training.prediction_horizons import (
+    DEFAULT_HORIZON,
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
+)
 from ai_backend.training.random_forest_adapter import (
     fit_random_forest_regressor,
     random_forest_scoring,
 )
-from ai_backend.training.random_forest_io import save_random_forest
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
     RUN_DESCRIPTION_LIMIT,
@@ -81,17 +86,13 @@ from ai_backend.training.training_settings import (
     validate_run_title,
 )
 from ai_backend.training.tuning_origin import origin_tags, tuning_validation_periods
+from ai_backend.training.worker_process import run_worker
 from ai_backend.training.xgboost_adapter import (
     fit_xgboost_regressor,
     xgboost_scoring,
 )
 
-MODEL_LABELS = {
-    "rental_0_30": "0~30분 대여",
-    "return_0_30": "0~30분 반납",
-    "rental_30_60": "30~60분 대여",
-    "return_30_60": "30~60분 반납",
-}
+MODEL_LABELS = DEFAULT_HORIZON.model_labels
 DEFAULT_MODELS_DIR = Path("data/models/model_c")
 type ModelCRegressor = (
     lgb.Booster | xgb.Booster | cb.CatBoostRegressor | RandomForestRegressor
@@ -104,6 +105,7 @@ class Selection:
     training: tuple[str, ...]
     validation_start: str
     validation_end: str
+    max_minutes: int = 60
 
 
 @dataclass(frozen=True)
@@ -112,27 +114,7 @@ class Progress:
     message: str
     fitted: int = 0
     fraction: float = 0
-
-
-def fit_lightgbm_regressor(
-    data: PreparedModelCData,
-    target: str,
-    rounds: int,
-    engine_params: dict,
-    on_iteration: Callable[[int], None],
-) -> lgb.Booster:
-    with data.training_matrix(target) as (matrix, labels):
-        return lgb.train(
-            engine_params,
-            lgb.Dataset(
-                matrix,
-                label=labels,
-                feature_name=list(data.columns),
-                categorical_feature=data.categorical,
-            ),
-            num_boost_round=rounds,
-            callbacks=[lambda env: on_iteration(env.iteration + 1)],
-        )
+    max_minutes: int = 60
 
 
 def fit_model_c(
@@ -144,12 +126,94 @@ def fit_model_c(
     threads: int | None = None,
     report: Callable[[Progress], None],
     checkpoints: CatBoostCheckpoints | None = None,
+    on_model: Callable[[str, ModelCRegressor], None] | None = None,
 ) -> dict[str, ModelCRegressor]:
-    """Fit one four-target bundle without reading Drive or publishing model files."""
+    """각 모델을 학습 또는 복원한 직후 전달한다. 탐색용 학습은 저장을 생략한다."""
+    models = {}
+
+    def collect(target, model):
+        models[target] = model
+        if on_model is not None:
+            on_model(target, model)
+
+    _fit_targets(
+        data,
+        algorithm=algorithm,
+        settings=settings,
+        rounds=rounds,
+        threads=threads,
+        report=report,
+        checkpoints=checkpoints,
+        sink=collect,
+    )
+    return models
+
+
+def _fit_in_worker(
+    data: PreparedModelCData,
+    target: str,
+    algorithm: str,
+    rounds: int,
+    engine_params: dict,
+    fit_progress: Callable[[int], None],
+    artifacts: ModelArtifacts,
+) -> None:
+    # 경로와 작은 범주 사전만 전달한다. 배열이나 모델 객체는 프로세스 간 복사하지 않는다.
+    # 부모에서 DuckDB 임시 폴더를 관리해 워커가 강제 종료돼도 정리한다.
+    with (
+        artifacts.stage(target) as pending,
+        TemporaryDirectory(dir=scratch_root()) as scratch,
+    ):
+        request = {
+            "scratch": scratch,
+            "algorithm": algorithm,
+            "run_id": artifacts.manifest["run_id"],
+            "target": target,
+            "filename": pending.name,
+            "max_minutes": data.horizon.max_minutes,
+            "train_files": data.train_files,
+            "rows": data.training_rows[target],
+            "feature_columns": data.columns,
+            "categorical": data.categorical,
+            "category_values": data.encoding,
+            "threads": engine_params[training_schema(algorithm).thread_key],
+            "rounds": rounds,
+            "params": engine_params,
+        }
+        if algorithm == "xgboost":
+            request["categories"] = data.xgboost_categories
+        (pending.parent / "request.json").write_text(
+            json.dumps(request, allow_nan=False), encoding="utf-8"
+        )
+        run_worker(pending.parent, target, fit_progress, None, algorithm=algorithm)
+
+
+def _fit_targets(
+    data: PreparedModelCData,
+    *,
+    algorithm: str,
+    settings: Mapping | None,
+    report: Callable[[Progress], None],
+    sink: ModelArtifacts | Callable[[str, ModelCRegressor], None],
+    checkpoints: CatBoostCheckpoints | None = None,
+    rounds: int | None = None,
+    threads: int | None = None,
+) -> list[str]:
+    """완료 모델과 CatBoost 체크포인트에서 실제 복원한 타깃을 학습 순서대로 반환한다."""
+    restored_targets = []
+    artifacts = sink if isinstance(sink, ModelArtifacts) else None
+    on_model = sink.save if isinstance(sink, ModelArtifacts) else sink
+    if artifacts is not None and (
+        artifacts.targets != data.horizon.targets
+        or artifacts.manifest["algorithm"] != algorithm
+    ):
+        raise ValueError("학습과 모델 저장의 알고리즘 또는 예측 구간이 다릅니다.")
     if checkpoints is not None and algorithm != "catboost":
         raise ValueError(
             "CatBoost 체크포인트는 CatBoost 학습에서만 사용할 수 있습니다."
         )
+    if checkpoints is not None and checkpoints.horizon != data.horizon:
+        raise ValueError("체크포인트와 학습 데이터의 예측 구간이 다릅니다.")
     engine_params = resolve_training_settings(
         algorithm, settings, rounds=rounds, threads=threads
     )
@@ -160,40 +224,75 @@ def fit_model_c(
         "catboost": fit_catboost_regressor,
         "random_forest": fit_random_forest_regressor,
     }[algorithm]
-    models = {}
-    for index, target in enumerate(TARGETS):
-        title = MODEL_LABELS[target]
+
+    def emit(event: Progress):
+        report(replace(event, max_minutes=data.horizon.max_minutes))
+
+    labels = data.horizon.model_labels
+    model_count = len(labels)
+    for index, (target, title) in enumerate(labels.items()):
+        if artifacts is not None and target in artifacts.completed:
+            restored_targets.append(target)
+            emit(
+                Progress(
+                    "fit",
+                    f"{title} 완료 모델 복원",
+                    index + 1,
+                    (index + 1) / model_count,
+                )
+            )
+            continue
         if (
             checkpoints is not None
             and (restored := checkpoints.restore(target)) is not None
         ):
-            models[target] = restored
-            report(
-                Progress("fit", f"{title} 완료 모델 복원", index + 1, (index + 1) / 4)
+            on_model(target, restored)
+            restored_targets.append(target)
+            del restored
+            emit(
+                Progress(
+                    "fit",
+                    f"{title} 완료 모델 복원",
+                    index + 1,
+                    (index + 1) / model_count,
+                )
             )
             continue
-        report(Progress("fit", f"{title} 학습 데이터 준비 중", index, index / 4))
+        emit(
+            Progress("fit", f"{title} 학습 데이터 준비 중", index, index / model_count)
+        )
 
         def fit_progress(iteration, title=title, index=index):
             if iteration == 1 or iteration % 10 == 0 or iteration == rounds:
-                report(
+                emit(
                     Progress(
                         "fit",
                         f"{title} · {iteration}/{rounds} 반복",
                         index,
-                        (index + iteration / rounds) / 4,
+                        (index + iteration / rounds) / model_count,
                     )
                 )
 
+        if artifacts is not None and algorithm != "catboost":
+            _fit_in_worker(
+                data, target, algorithm, rounds, engine_params, fit_progress, artifacts
+            )
+            continue
+
         if checkpoints is None:
-            models[target] = fit_target(
-                data, target, rounds, engine_params, fit_progress
+            kwargs = (
+                {"categories": data.xgboost_categories}
+                if algorithm == "xgboost"
+                else {}
+            )
+            model = fit_target(
+                data, target, rounds, engine_params, fit_progress, **kwargs
             )
         else:
             with checkpoints.observe(
                 target, data.training_rows[target], len(data.columns)
             ) as record:
-                models[target] = fit_catboost_regressor(
+                model = fit_catboost_regressor(
                     data,
                     target,
                     rounds,
@@ -201,13 +300,15 @@ def fit_model_c(
                     fit_progress,
                     on_memory=record,
                 )
-                checkpoints.save(target, models[target])
-    return models
+                checkpoints.save(target, model)
+        on_model(target, model)
+        del model
+    return restored_targets
 
 
 def score_model_c(
     data: PreparedModelCData,
-    models: dict[str, ModelCRegressor],
+    models: dict[str, ModelCRegressor] | ModelArtifacts,
     *,
     threads: int,
     algorithm: str = "lightgbm",
@@ -218,29 +319,49 @@ def score_model_c(
     drive_root: Path | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict:
-    if algorithm == "catboost":
-        scoring = catboost_scoring(
-            data.columns,
-            data.categorical,
-            models,
-            threads,
-            missing_token=CATBOOST_MISSING_TOKEN,
-            encoding=CATBOOST_CATEGORY_ENCODING,
-        )
-    elif algorithm == "xgboost":
-        scoring = xgboost_scoring(
-            data.columns, data.xgboost_categories, models, threads
-        )
-    elif algorithm == "random_forest":
-        fields, joins = data.encoded_projection
-        scoring = random_forest_scoring(
-            fields, joins, len(data.columns), models, threads
-        )
-    elif algorithm == "lightgbm":
-        fields, joins = data.encoded_projection
-        scoring = lightgbm_scoring(fields, joins, len(data.columns), models, threads)
+
+    available = models.targets if isinstance(models, ModelArtifacts) else models.keys()
+    if set(available) != set(data.horizon.targets):
+        raise ValueError("학습 데이터와 평가할 모델의 예측 구간이 다릅니다.")
+
+    def scorer(models):
+        if algorithm == "catboost":
+            scoring = catboost_scoring(
+                data.columns,
+                data.categorical,
+                models,
+                threads,
+                missing_token=CATBOOST_MISSING_TOKEN,
+                encoding=CATBOOST_CATEGORY_ENCODING,
+            )
+        elif algorithm == "xgboost":
+            scoring = xgboost_scoring(
+                data.columns, data.xgboost_categories, models, threads
+            )
+        elif algorithm == "random_forest":
+            fields, joins = data.encoded_projection
+            scoring = random_forest_scoring(
+                fields, joins, len(data.columns), models, threads
+            )
+        elif algorithm == "lightgbm":
+            fields, joins = data.encoded_projection
+            scoring = lightgbm_scoring(
+                fields, joins, len(data.columns), models, threads
+            )
+        else:
+            raise ValueError(f"지원하지 않는 학습 알고리즘입니다. {algorithm}")
+        return scoring
+
+    if isinstance(models, ModelArtifacts):
+        manifest = models.verified_manifest()
+
+        def scoring(target):
+            model = read_model(
+                models.bundle / manifest["models"][target], target, manifest, threads
+            )
+            return scorer({target: model})
     else:
-        raise ValueError(f"지원하지 않는 학습 알고리즘입니다. {algorithm}")
+        scoring = scorer(models)
     return evaluate_months(
         data.db,
         data.validation_features,
@@ -253,6 +374,7 @@ def score_model_c(
         drive_root=drive_root,
         selection_metric=selection_metric,
         include_inventory=include_inventory,
+        horizon=data.horizon,
     )
 
 
@@ -274,6 +396,8 @@ def train_model_c(
     share_drive: Path | None = None,
     run_id: str | None = None,
     run_title: str | None = None,
+    resume: bool = False,
+    horizon: PredictionHorizon | None = None,
     run_description: str | None = None,
     expected_datasets: dict[str, str] | None = None,
     require_tracking: bool = False,
@@ -282,8 +406,13 @@ def train_model_c(
     tuning_local_only: bool = False,
     source_study: dict | None = None,
 ) -> Path:
-    """Save one complete run with four model files, its feature encoding and held-out metrics."""
-    report = progress if progress is not None else lambda event: None
+    """Save one complete run with model files, its feature encoding and held-out metrics."""
+    horizon = horizon or PredictionHorizon(selection.max_minutes)
+
+    def report(event: Progress):
+        if progress is not None:
+            progress(replace(event, max_minutes=horizon.max_minutes))
+
     private = local_data.local_profile(selection.profile)
     if private:
         local_data.check_training_paths(
@@ -327,6 +456,8 @@ def train_model_c(
     if algorithm == "random_forest":
         versions["skops_version"] = skops.__version__
     params = {
+        "max_minutes": str(horizon.max_minutes),
+        "model_count": str(horizon.model_count),
         "algorithm": algorithm,
         "profile": selection.profile,
         "training_months": ",".join(training),
@@ -402,6 +533,7 @@ def train_model_c(
             validation,
             threads=threads,
             expected_datasets=expected_datasets,
+            horizon=horizon,
             progress=lambda month: report(
                 Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")
             ),
@@ -421,10 +553,14 @@ def train_model_c(
                     "validation_months": list(validation),
                 }
                 source_data = tuning_origin.get("datasets", [])
-                if any(
-                    tuning_origin.get(key) != value for key, value in context.items()
-                ) or sorted(source_data, key=lambda row: row["name"]) != sorted(
-                    references, key=lambda row: row["name"]
+                if (
+                    tuning_origin.get("max_minutes", 60) != horizon.max_minutes
+                    or any(
+                        tuning_origin.get(key) != value
+                        for key, value in context.items()
+                    )
+                    or sorted(source_data, key=lambda row: row["name"])
+                    != sorted(references, key=lambda row: row["name"])
                 ):
                     raise ValueError(
                         "원본 Study·Trial과 실제 학습 조건 또는 데이터 버전이 다릅니다."
@@ -441,10 +577,9 @@ def train_model_c(
                                 for key, value in origin_tags(tuning_origin).items()
                             ],
                         )
+            labels = data.horizon.model_labels
             missing = [
-                MODEL_LABELS[key]
-                for key, rows in data.training_rows.items()
-                if not rows
+                labels[key] for key, rows in data.training_rows.items() if not rows
             ]
             if missing:
                 raise ValueError(
@@ -463,6 +598,10 @@ def train_model_c(
                         run_id,
                         {
                             "profile": selection.profile,
+                            "local_only": data.local_only
+                            or tuning_local_only
+                            or bool(tuning_origin and tuning_origin.get("local_only"))
+                            or bool(source_study and source_study.get("local_only")),
                             "datasets": references,
                             "target_basis": data.target_basis,
                             "columns": data.columns,
@@ -471,31 +610,9 @@ def train_model_c(
                             "encoding": CATBOOST_CATEGORY_ENCODING,
                             "version": library_version,
                         },
+                        horizon=data.horizon,
                     )
                 )
-            models = fit_model_c(
-                data,
-                algorithm=algorithm,
-                settings=training_settings,
-                report=report,
-                checkpoints=checkpoints,
-            )
-            if tracking is not None:
-                tracking.stage = "score"
-            metrics = score_model_c(
-                data,
-                models,
-                algorithm=algorithm,
-                threads=threads,
-                inventory_dir=inventory_dir,
-                rental_dir=rental_dir,
-                drive_root=share_drive,
-                selection_metric=selection_metric,
-                progress=lambda month: report(
-                    Progress("score", f"{month} 검증 지표와 기준 모델 계산 중", 4, 1)
-                ),
-            )
-
             if algorithm == "catboost":
                 category_metadata = {
                     "category_missing_token": CATBOOST_MISSING_TOKEN,
@@ -508,15 +625,86 @@ def train_model_c(
                     else data.encoding
                 }
 
+            local_only = (
+                data.local_only
+                or tuning_local_only
+                or bool(tuning_origin and tuning_origin.get("local_only"))
+                or bool(source_study and source_study.get("local_only"))
+            )
+            manifest = {
+                "local_only": local_only,
+                "schema_version": 1,
+                "run_id": run_id,
+                "run_title": title,
+                "run_description": description,
+                "mlflow_run_id": tracking.id if tracking is not None else None,
+                "operator_id": operator.id or None,
+                "operator_name": operator.name or None,
+                "algorithm": algorithm,
+                "created_at_kst": created_at.isoformat(timespec="seconds"),
+                "profile": selection.profile,
+                "training_months": training,
+                "validation_months": validation,
+                "selection_metric": selection_metric,
+                "region": SEOUL,
+                "evaluation_kind": "training_validation",
+                "scoring_version": FLOW_SCORING_VERSION,
+                "target_basis": data.target_basis,
+                "rounds": training_settings["rounds"],
+                "training_settings": training_settings,
+                **versions,
+                "feature_columns": data.columns,
+                "categorical": data.categorical,
+                **category_metadata,
+                "training_rows": data.training_rows,
+                "datasets": references,
+                "default_training_settings": resolve_training_settings(algorithm),
+                **({"tuning_validation_months": study_months} if study_months else {}),
+                **(
+                    {"tuning_origin": tuning_origin}
+                    if tuning_origin is not None
+                    else {}
+                ),
+            }
+            artifacts = ModelArtifacts(models_dir, manifest, data.horizon)
+            if resume:
+                artifacts.resume(threads)
+            restored_targets = _fit_targets(
+                data,
+                algorithm=algorithm,
+                settings=training_settings,
+                report=report,
+                checkpoints=checkpoints,
+                sink=artifacts,
+            )
+            if tracking is not None:
+                tracking.stage = "score"
+            count = data.horizon.model_count
+            metrics = score_model_c(
+                data,
+                artifacts,
+                algorithm=algorithm,
+                threads=threads,
+                inventory_dir=inventory_dir,
+                rental_dir=rental_dir,
+                drive_root=share_drive,
+                selection_metric=selection_metric,
+                progress=lambda month: report(
+                    Progress(
+                        "score",
+                        f"{month} 검증 지표와 기준 모델 계산 중",
+                        count,
+                        1,
+                    )
+                ),
+            )
+
         if tracking is not None:
             tracking.stage = "save"
-        report(Progress("save", "모델과 검증 결과 저장 중", 4, 1))
-        models_dir.mkdir(parents=True, exist_ok=True)
-        publishing = temporary.enter_context(
-            TemporaryDirectory(prefix=".fit-", dir=models_dir)
-        )
-        saved = Path(publishing) / run_id
-        saved.mkdir()
+        report(Progress("save", "저장 모델 확인 및 검증 결과 저장 중", count, 1))
+        manifest = artifacts.verified_manifest()
+        manifest["resumed_targets"] = restored_targets
+        saved = artifacts.bundle
         if (
             source_study is not None
             and tuning_origin
@@ -524,61 +712,6 @@ def train_model_c(
         ):
             # Commit the exact, portable Study revision atomically with its local model.
             save_model_study(saved, tuning_origin, source_study)
-        model_files = {}
-        for target, model in models.items():
-            if algorithm == "catboost":
-                path = saved / f"{target}.cbm"
-                save_catboost_model(model, path)
-            elif algorithm == "xgboost":
-                path = saved / f"{target}.ubj"
-                path.write_bytes(model.save_raw(raw_format="ubj"))
-            elif algorithm == "random_forest":
-                path = saved / f"{target}.skops"
-                save_random_forest(
-                    model, path, run_id, target, data.columns, data.encoding
-                )
-            else:
-                path = saved / f"{target}.txt"
-                path.write_text(model.model_to_string(), encoding="utf-8", newline="\n")
-            model_files[target] = path.name
-        local_only = (
-            data.local_only
-            or tuning_local_only
-            or bool(tuning_origin and tuning_origin.get("local_only"))
-            or bool(source_study and source_study.get("local_only"))
-        )
-        manifest = {
-            "local_only": local_only,
-            "schema_version": 1,
-            "run_id": run_id,
-            "run_title": title,
-            "run_description": description,
-            "mlflow_run_id": tracking.id if tracking is not None else None,
-            "operator_id": operator.id or None,
-            "operator_name": operator.name or None,
-            "algorithm": algorithm,
-            "created_at_kst": created_at.isoformat(timespec="seconds"),
-            "profile": selection.profile,
-            "training_months": training,
-            "validation_months": validation,
-            "selection_metric": selection_metric,
-            "region": SEOUL,
-            "evaluation_kind": "training_validation",
-            "scoring_version": FLOW_SCORING_VERSION,
-            "target_basis": data.target_basis,
-            "rounds": training_settings["rounds"],
-            "training_settings": training_settings,
-            **versions,
-            "feature_columns": data.columns,
-            "categorical": data.categorical,
-            **category_metadata,
-            "training_rows": data.training_rows,
-            "datasets": references,
-            "default_training_settings": resolve_training_settings(algorithm),
-            **({"tuning_validation_months": study_months} if study_months else {}),
-            **({"tuning_origin": tuning_origin} if tuning_origin is not None else {}),
-            "models": model_files,
-        }
         metrics = {
             "run_id": run_id,
             "profile": selection.profile,
@@ -605,11 +738,11 @@ def train_model_c(
                 tracking.stage = "save"
             else:
                 (saved / "run.json").unlink(missing_ok=True)
-        saved.rename(destination)
+        artifacts.publish(destination)
     if local_only and share_drive is not None:
         warning = warning or NOTICE
     elif share_drive is not None and warning is None:
-        report(Progress("save", "공유 Drive에 모델과 검증 결과 게시 중", 4, 1))
+        report(Progress("save", "공유 Drive에 모델과 검증 결과 게시 중", count, 1))
         try:
             publish_run(destination, share_drive)
         except (OSError, ValueError) as exc:
@@ -621,7 +754,7 @@ def train_model_c(
         message += " · 로컬 전용"
     elif share_drive is not None:
         message += " · 공유 Drive 게시 완료"
-    report(Progress("done", message, 4, 1))
+    report(Progress("done", message, count, 1))
     return destination
 
 
@@ -682,7 +815,7 @@ def main() -> None:
         "--selection-metric",
         choices=SELECTION_METRICS,
         default="mae",
-        help="네 타깃의 평균 검증 지표",
+        help="전체 타깃의 평균 검증 지표",
     )
     parser.add_argument("--algorithm", choices=MODEL_ALGORITHMS, default="lightgbm")
     parser.add_argument(
@@ -700,6 +833,12 @@ def main() -> None:
         "--rounds",
         type=int,
         help=f"부스팅 반복 횟수 (기본 {DEFAULT_ROUNDS}) 또는 Random Forest 트리 수 (기본 100)",
+    )
+    parser.add_argument(
+        "--resume", action="store_true", help="조건과 체크섬이 맞는 완료 모델을 재사용"
+    )
+    parser.add_argument(
+        "--max-minutes", type=int, choices=SUPPORTED_HORIZONS, default=60
     )
     args = parser.parse_args()
     selection = Selection(
@@ -724,6 +863,8 @@ def main() -> None:
             rounds=args.rounds,
             algorithm=args.algorithm,
             run_title=args.run_title,
+            resume=args.resume,
+            horizon=PredictionHorizon(args.max_minutes),
             run_description=args.run_description,
             selection_metric=args.selection_metric,
             settings=settings,

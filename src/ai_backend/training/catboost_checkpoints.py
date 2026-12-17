@@ -1,4 +1,4 @@
-"""Local recovery and memory telemetry for an interrupted four-target fit."""
+"""Local recovery and memory telemetry for an interrupted Model C fit."""
 
 import json
 from contextlib import contextmanager
@@ -14,7 +14,7 @@ from catboost import CatBoostRegressor
 
 from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing.output_lock import output_lock
-from ai_backend.training.model_c_data import TARGETS
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 SAMPLE_SECONDS = 3
 
@@ -23,6 +23,7 @@ SAMPLE_SECONDS = 3
 class CatBoostCheckpoints:
     folder: Path
     log: Path
+    horizon: PredictionHorizon = DEFAULT_HORIZON
 
     def record(self, target: str, event: dict) -> None:
         row = {
@@ -53,7 +54,7 @@ class CatBoostCheckpoints:
                 stage = event["stage"]
                 if stage not in {"sample", "worker_exit", "failed"}:
                     phase = stage
-                if stage == "worker_started":
+                if stage in {"worker_started", "worker_ready"} and "pid" in event:
                     try:
                         worker = psutil.Process(event["pid"])
                     except psutil.NoSuchProcess:
@@ -87,7 +88,12 @@ class CatBoostCheckpoints:
         monitor = Thread(target=sample, daemon=True)
         monitor.start()
         try:
-            yield write
+            try:
+                yield write
+            finally:
+                # 실패 기록 뒤에 늦은 메모리 샘플이 추가되지 않게 먼저 종료한다.
+                stop.set()
+                monitor.join()
         except Exception as exc:
             try:
                 write({"stage": "failed", "error": str(exc)})
@@ -96,9 +102,6 @@ class CatBoostCheckpoints:
             raise RuntimeError(
                 f"{target} · {phase} · 진단 로그 {self.log} · {exc}"
             ) from exc
-        finally:
-            stop.set()
-            monitor.join()
 
     def restore(self, target: str) -> CatBoostRegressor | None:
         model = self.folder / f"{target}.cbm"
@@ -125,16 +128,24 @@ class CatBoostCheckpoints:
 
 
 @contextmanager
-def catboost_checkpoints(models_dir: Path, run_id: str, identity: dict):
+def catboost_checkpoints(
+    models_dir: Path,
+    run_id: str,
+    identity: dict,
+    *,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
+):
     # Bump the schema when preparation or training semantics change.
-    key = sha256(json.dumps([1, identity], sort_keys=True).encode()).hexdigest()
+    # v3부터 마지막 예측 구간이 경계를 넘어도 짧은 구간의 표본은 학습에 남긴다.
+    key_parts = [3, identity, horizon.targets]
+    key = sha256(json.dumps(key_parts, sort_keys=True).encode()).hexdigest()
     root = models_dir / ".catboost"
     folder = root / key
     folder.mkdir(parents=True, exist_ok=True)
     with output_lock(folder / "fit.lock"):
-        checkpoints = CatBoostCheckpoints(folder, root / f"{run_id}.jsonl")
+        checkpoints = CatBoostCheckpoints(folder, root / f"{run_id}.jsonl", horizon)
         yield checkpoints
         # Keep interrupted targets until the complete local run has been published.
-        for target in TARGETS:
+        for target in horizon.targets:
             for suffix in (".cbm", ".sha256", ".tmp"):
                 (folder / f"{target}{suffix}").unlink(missing_ok=True)

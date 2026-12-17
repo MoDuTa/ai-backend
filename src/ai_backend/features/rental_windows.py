@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 
 from ai_backend.preprocessing.rental_10min import parse_month, publish
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 # 월별 학습셋 정답도 같은 운영·수집 확인 규칙을 사용합니다.
 MERGED_EVIDENCE_SQL = """
@@ -67,26 +68,38 @@ OBSERVATIONS_SQL = (
 """
 )
 
-TARGET_WINDOWS_SQL = (
-    OBSERVATIONS_SQL
-    + """
-, targets AS (
-    SELECT *,
-           CASE WHEN count(rental_count) OVER first_half = 3
-                THEN sum(rental_count) OVER first_half END::BIGINT AS target_rental_0_30,
-           CASE WHEN count(return_count) OVER first_half = 3
-                THEN sum(return_count) OVER first_half END::BIGINT AS target_return_0_30,
-           CASE WHEN count(rental_count) OVER second_half = 3
-                THEN sum(rental_count) OVER second_half END::BIGINT AS target_rental_30_60,
-           CASE WHEN count(return_count) OVER second_half = 3
-                THEN sum(return_count) OVER second_half END::BIGINT AS target_return_30_60
-    FROM observations
-    WINDOW station_time AS (PARTITION BY station_no ORDER BY bucket_start_kst),
-           first_half AS (station_time ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING),
-           second_half AS (station_time ROWS BETWEEN 3 FOLLOWING AND 5 FOLLOWING)
-)
-"""
-)
+
+def target_windows_sql(horizon: PredictionHorizon) -> str:
+    """운영·수집 근거로 만든 연속 10분 표에서 해당 구간의 모든 칸이 확인된 구간만 합산한다."""
+    windows = []
+    columns = []
+    for start, end in horizon.intervals:
+        name = f"bins_{start}_{end}"
+        windows.append(
+            f"{name} AS (station_time ROWS BETWEEN {start // 10} FOLLOWING "
+            f"AND {end // 10 - 1} FOLLOWING)"
+        )
+        for direction in ("rental", "return"):
+            columns.append(
+                f"CASE WHEN count({direction}_count) OVER {name} = {(end - start) // 10} "
+                f"THEN sum({direction}_count) OVER {name} END::BIGINT "
+                f"AS target_{direction}_{start}_{end}"
+            )
+    return (
+        OBSERVATIONS_SQL
+        + f"""
+    , targets AS (
+        SELECT *, {", ".join(columns)}
+        FROM observations
+        WINDOW station_time AS (PARTITION BY station_no ORDER BY bucket_start_kst),
+               {", ".join(windows)}
+    )
+    """
+    )
+
+
+TARGET_WINDOWS_SQL = target_windows_sql(DEFAULT_HORIZON)
+
 
 WINDOWS_SQL = (
     TARGET_WINDOWS_SQL

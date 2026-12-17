@@ -7,9 +7,9 @@ import pandas as pd
 import pyarrow as pa
 import xgboost as xgb
 
-from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, identifier
+from ai_backend.training.model_c_data import BATCH_ROWS, identifier
 from ai_backend.training.model_c_metrics import ScoringFeatures
-from ai_backend.training.model_c_preparation import PreparedModelCData
+from ai_backend.training.target_data import TargetData
 
 
 def raw_fields(columns: tuple[str, ...], string_columns: tuple[str, ...]) -> str:
@@ -52,7 +52,7 @@ def categorical_frame(
 
 class _TrainingBatches(xgb.DataIter):
     def __init__(
-        self, data: PreparedModelCData, target: str, categories: dict[str, pd.Index]
+        self, data: TargetData, target: str, categories: dict[str, pd.Index]
     ) -> None:
         super().__init__()
         self.data = data
@@ -80,17 +80,19 @@ class _TrainingBatches(xgb.DataIter):
 
 
 def fit_xgboost_regressor(
-    data: PreparedModelCData,
+    data: TargetData,
     target: str,
     rounds: int,
     engine_params: dict,
     on_iteration: Callable[[int], None],
+    *,
+    categories: dict[str, list],
 ) -> xgb.Booster:
-    if target not in TARGETS:
+    if target not in data.horizon.targets:
         raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
     typed = {
         column: pd.Index(values, dtype="str" if column in data.encoding else "int64")
-        for column, values in data.xgboost_categories.items()
+        for column, values in categories.items()
     }
     batches = _TrainingBatches(data, target, typed)
     try:

@@ -347,6 +347,7 @@ class TuningWorkspace:
                 tuple(report["training_months"]),
                 validation[0],
                 validation[-1],
+                report.get("max_minutes", 60),
             ),
             tuning_space_from_config(report["algorithm"], report["search_space"]),
             report["n_trials"],

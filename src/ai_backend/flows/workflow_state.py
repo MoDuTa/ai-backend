@@ -13,8 +13,10 @@ from uuid import uuid4
 from ai_backend.features.custom_features import load_custom_features
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.registry import FEATURE_LABELS
+from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.model_c_metrics import normalize_selection_metric
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import Operator
 from ai_backend.training.training_settings import resolve_training_settings
 from ai_backend.training.tuning_space import tuning_space_from_config
@@ -56,6 +58,26 @@ class WorkflowRequest:
     tuning_trials: int | None = None
     tuning_space: dict | None = None
     include_estimated_zeros: bool = False
+    max_minutes: int = 60
+
+    def __post_init__(self):
+        # 지원 종료된 예측 시간은 워크플로우를 만들거나 불러올 때 차단한다.
+        PredictionHorizon(self.max_minutes)
+
+    @property
+    def horizon(self):
+        return PredictionHorizon(self.max_minutes)
+
+    @property
+    def dataset_root(self):
+        return self.horizon.dataset_root(Path(self.datasets))
+
+    def to_record(self) -> dict:
+        """기본 60분 요청은 예측 시간 필드가 없는 이전 버전에서도 읽을 수 있게 저장한다."""
+        record = asdict(self)
+        if self.max_minutes == 60:
+            del record["max_minutes"]
+        return record
 
     def with_resolved_settings(self) -> "WorkflowRequest":
         """Pin defaults, including machine-dependent thread count, when the job is created."""
@@ -71,7 +93,9 @@ class WorkflowRequest:
 
     @property
     def profile(self) -> str:
-        return feature_profile(self.features, include_estimated_zeros=self.include_estimated_zeros)
+        return feature_profile(
+            self.features, include_estimated_zeros=self.include_estimated_zeros
+        )
 
     @property
     def operator(self) -> Operator:
@@ -189,7 +213,8 @@ def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
     job.write(
         {
             "id": job.id,
-            "request": asdict(request),
+            "request": request.to_record(),
+            "scoring_version": FLOW_SCORING_VERSION,
             "created_at": created.isoformat(timespec="seconds"),
             "attempt": 0,
             "prefect_runs": [],

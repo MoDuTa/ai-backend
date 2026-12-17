@@ -5,6 +5,7 @@ from collections.abc import Callable
 
 from nicegui import ui
 
+from ai_backend.training.prediction_horizons import SUPPORTED_HORIZONS
 from ai_backend.ui.connection import logger
 
 
@@ -40,6 +41,11 @@ class TabState:
     def string(self, key: str, default: str = "") -> str:
         value = self.values.get(key)
         return value if isinstance(value, str) else default
+
+    def horizon_minutes(self) -> int:
+        """예측 시간을 저장하지 않던 탭은 기존 60분 구성을 사용한다."""
+        minutes = self.values.get("max_minutes", 60)
+        return minutes if type(minutes) is int and minutes in SUPPORTED_HORIZONS else 60
 
     def months(self, key: str) -> list[str]:
         values = self.values.get(key)

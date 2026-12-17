@@ -465,6 +465,122 @@ def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
         np.testing.assert_array_equal(before[target], after[target])
 
 
+def test_finished_v1_workflow_can_retry_publication_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    job = create_workflow(
+        tmp_path / "jobs",
+        WorkflowRequest(
+            str(drive),
+            str(tmp_path / "sets"),
+            str(tmp_path / "models"),
+            str(tmp_path / "tracking"),
+            ("2024-05",),
+            "2024-06",
+            "2024-06",
+            (),
+            True,
+            rounds=2,
+            settings={"num_threads": 1},
+        ),
+    )
+    request = WorkflowRequest(**job.read()["request"])
+    datasets = {}
+    for month in ("2024-05", "2024-06"):
+        training_pipeline.prepare_month.fn(job, request, month)
+        training_pipeline.generate_month.fn(job, request, month)
+        datasets[month] = training_pipeline.verify_month.fn(job, request, month)
+    training_pipeline.train_workflow_model.fn(job, request, datasets)
+
+    # 실제 모델 네 개와 지표를 유지하면서 이전 버전의 저장 형식을 재현한다.
+    folder = Path(request.models) / job.model_id
+    for name in ("manifest.json", "metrics.json", "run.json"):
+        path = folder / name
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if name == "run.json":
+            params = raw["mlflow"]["params"]
+            params.pop("max_minutes")
+            params.pop("model_count")
+        else:
+            raw.pop("max_minutes")
+            if name == "manifest.json":
+                raw["scoring_version"] = "model-c-flow-v1"
+            else:
+                raw["comparison_context"]["scoring_version"] = "model-c-flow-v1"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+
+    # 새 실행의 판본만 v1으로 바꿔서는 게시할 수 없다.
+    with pytest.raises(ValueError, match="평가 기준"):
+        training_pipeline.validate_and_publish.fn(job, request, datasets)
+    record = job.read()
+    del record["scoring_version"]
+    job.write(record)
+    monkeypatch.setattr(
+        training_pipeline, "train_model_c", lambda *a, **k: pytest.fail("재학습")
+    )
+    for invalid in ({"status": "pending"}, {"message": "another-run"}):
+        job.update_step("train", **invalid)
+        with pytest.raises(ValueError, match="평가 기준"):
+            training_pipeline.validate_and_publish.fn(job, request, datasets)
+        job.write(record)
+    with pytest.raises(ValueError, match="데이터 버전"):
+        training_pipeline.train_workflow_model.fn(
+            job, request, {**datasets, "2024-05": "changed"}
+        )
+    assert job.read()["steps"]["train"] == record["steps"]["train"]
+
+    # 동일 실행이라도 v2로 다시 계산한 지표를 v1 모델과 함께 게시하지 않는다.
+    metrics = folder / "metrics.json"
+    original = metrics.read_bytes()
+    changed = json.loads(original)
+    changed["comparison_context"]["scoring_version"] = (
+        training_pipeline.FLOW_SCORING_VERSION
+    )
+    metrics.write_text(json.dumps(changed), encoding="utf-8")
+    with pytest.raises(ValueError, match="평가 기준"):
+        training_pipeline.validate_and_publish.fn(job, request, datasets)
+    assert not (drive / "models" / "lightgbm" / job.model_id).exists()
+    metrics.write_bytes(original)
+
+    training_pipeline.train_workflow_model.fn(job, request, datasets)
+    result = Path(training_pipeline.validate_and_publish.fn(job, request, datasets))
+    assert result == drive / "models" / "lightgbm" / job.model_id
+    shared = read_model_run(result, "공유 Drive")
+    assert shared.manifest["scoring_version"] == "model-c-flow-v1"
+    assert "comparison_context" not in saved_report(shared)
+    assert (result / "artifacts/metrics.json").read_bytes() == (
+        folder / "metrics.json"
+    ).read_bytes()
+
+
+@pytest.mark.parametrize("minutes", [30, 60, 120])
+def test_workflow_request_round_trip_preserves_legacy_default(tmp_path, minutes):
+    request = WorkflowRequest(
+        str(tmp_path),
+        str(tmp_path / "sets"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        False,
+        max_minutes=minutes,
+    )
+    job = create_workflow(tmp_path / "jobs", request)
+    stored = job.read()["request"]
+    if minutes == 60:
+        assert "max_minutes" not in stored
+    else:
+        assert stored["max_minutes"] == minutes
+    restored = WorkflowRequest(**stored)
+    assert restored.max_minutes == minutes
+    assert restored.to_record() == stored
+    # 개발 중 명시적으로 60분을 저장한 기록도 다음 저장 시 호환 형식으로 쓴다.
+    assert WorkflowRequest(**{**stored, "max_minutes": minutes}).to_record() == stored
+
+
 def test_workflow_checks_resolved_settings_before_reusing_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -486,6 +602,7 @@ def test_workflow_checks_resolved_settings_before_reusing_model(
         "run_id": job.model_id,
         "rounds": 4,
         "training_settings": persisted.settings.copy(),
+        "scoring_version": training_pipeline.FLOW_SCORING_VERSION,
         "datasets": [
             {
                 "name": f"{request.profile}/2024-05",
@@ -521,6 +638,10 @@ def test_workflow_checks_resolved_settings_before_reusing_model(
     )
     with pytest.raises(ValueError, match="요청 설정"):
         training_pipeline.checked_model(job, changed, datasets)
+    model_manifest["scoring_version"] = "model-c-flow-v1"
+    with pytest.raises(ValueError, match="평가 기준"):
+        training_pipeline.checked_model(job, persisted, datasets)
+    del model_manifest["scoring_version"]
     # Older workflows can resume with their original round-only manifest.
     del model_manifest["training_settings"]
     with pytest.raises(ValueError, match="요청 설정"):

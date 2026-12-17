@@ -1,4 +1,4 @@
-"""Build observed 30-minute rental and return targets from 10-minute aggregates."""
+"""Build observed interval rental and return targets from 10-minute aggregates."""
 
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -6,10 +6,11 @@ from pathlib import Path
 import duckdb
 
 from ai_backend.features.rental_windows import (
-    TARGET_WINDOWS_SQL,
     load_counts,
     load_evidence,
+    target_windows_sql,
 )
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 RECORDED_TARGET_BASIS = "three consecutive recorded buckets; absent buckets are unknown"
 CONFIRMED_TARGET_BASIS = "three consecutive operation- and collection-confirmed buckets"
@@ -46,7 +47,9 @@ def append_zero_buckets(
         """
     ).fetchone():
         raise ValueError("0건 판정표의 키·건수 또는 추정 근거가 올바르지 않습니다.")
-    db.execute("INSERT INTO source_counts SELECT station_no, bucket_start_kst, 0, 0 FROM zero_buckets")
+    db.execute(
+        "INSERT INTO source_counts SELECT station_no, bucket_start_kst, 0, 0 FROM zero_buckets"
+    )
     if db.execute(
         """
         SELECT 1 FROM source_counts
@@ -66,62 +69,81 @@ def write_targets(
     *,
     evidence: tuple[Path, ...] = (),
     status_files: tuple[Path, ...] = (),
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> None:
-    """연속 세 구간의 정답을 합산하고, 근거가 있는 빈 구간만 0건으로 채웁니다."""
+    """구간별 10분 실적을 합산하고, 근거가 있는 빈 구간만 0건으로 채웁니다."""
     first_slot = datetime.combine(start, time.min)
-    slot_end = datetime.combine(end, time.min) + timedelta(minutes=50)
+    slot_end = datetime.combine(end, time.min) + timedelta(
+        minutes=horizon.next_month_minutes
+    )
     load_counts(db, list(input_files), first_slot, slot_end)
     if status_files:
         append_zero_buckets(db, status_files, first_slot, slot_end)
-        write_recorded_targets(db, start, end, output)
-        return
-    if evidence:
+    elif evidence:
         operations, coverage = evidence
         load_evidence(db, operations, coverage)
+        columns = ", ".join(horizon.target_columns)
         db.sql(
-            TARGET_WINDOWS_SQL
-            + """
-            SELECT station_no, bucket_start_kst AS prediction_at_kst,
-                   target_rental_0_30, target_return_0_30, target_rental_30_60, target_return_30_60
+            target_windows_sql(horizon)
+            + f"""
+            SELECT station_no, bucket_start_kst AS prediction_at_kst, {columns}
             FROM targets WHERE bucket_start_kst < ?
-               AND coalesce(target_rental_0_30, target_rental_30_60) IS NOT NULL
+               AND coalesce({columns}) IS NOT NULL
             ORDER BY station_no, bucket_start_kst
             """,
             params=[first_slot, slot_end, end],
         ).write_parquet(str(output), compression="zstd")
         return
 
-    write_recorded_targets(db, start, end, output)
+    write_recorded_targets(db, start, end, output, horizon=horizon)
 
 
 def write_recorded_targets(
-    db: duckdb.DuckDBPyConnection, start: date, end: date, output: Path
+    db: duckdb.DuckDBPyConnection,
+    start: date,
+    end: date,
+    output: Path,
+    *,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> None:
-    """검증된 source_counts에서 연속 세 칸을 두 예측 구간에 각각 연결한다."""
+    """관측한 10분 칸이 하나도 빠지지 않은 구간만 기준 시각에 맞춰 합산한다."""
+    # 실적이 없는 시각에는 행이 없으므로 ROWS 대신 실제 시간 범위로 누락을 검사한다.
+    # 0~30과 30~60은 같은 30분 창을 사용하고 60~120은 60분 창을 사용한다.
+    widths = sorted({hi - lo for lo, hi in horizon.intervals})
+    windows = ", ".join(
+        f"bins_{width} AS (PARTITION BY station_no ORDER BY bucket_start_kst "
+        f"RANGE BETWEEN CURRENT ROW AND INTERVAL '{width - 10} minutes' FOLLOWING)"
+        for width in widths
+    )
+    sums = ", ".join(
+        f"CASE WHEN count(rental_count) OVER bins_{width} = {width // 10} "
+        f"AND count(return_count) OVER bins_{width} = {width // 10} "
+        f"THEN sum({direction}_count) OVER bins_{width} END AS {direction}_{width}"
+        for width in widths
+        for direction in ("rental", "return")
+    )
+    offsets = ", ".join(f"({lo})" for lo, _ in horizon.intervals)
+    valid = " OR ".join(
+        f"(shift_min={lo} AND rental_{hi - lo} IS NOT NULL)"
+        for lo, hi in horizon.intervals
+    )
+    columns = ", ".join(
+        f"max({direction}_{hi - lo}) FILTER (WHERE shift_min={lo})::BIGINT "
+        f"AS target_{direction}_{lo}_{hi}"
+        for lo, hi in horizon.intervals
+        for direction in ("rental", "return")
+    )
     db.sql(
-        """
+        f"""
         WITH windows AS (
-            SELECT station_no, bucket_start_kst,
-                   count(rental_count) OVER bins AS rental_bins,
-                   count(return_count) OVER bins AS return_bins,
-                   sum(rental_count) OVER bins AS rentals, sum(return_count) OVER bins AS returns
-            FROM source_counts WINDOW bins AS (
-                PARTITION BY station_no ORDER BY bucket_start_kst
-                RANGE BETWEEN CURRENT ROW AND INTERVAL '20 minutes' FOLLOWING
-            )
-        ), complete AS (
-            SELECT station_no, bucket_start_kst AS t, rentals, returns
-            FROM windows WHERE rental_bins=3 AND return_bins=3
+            SELECT station_no, bucket_start_kst, {sums}
+            FROM source_counts WINDOW {windows}
         ), aligned AS (
-            SELECT station_no, t AS prediction_at_kst, 0 AS half, rentals, returns FROM complete
-            UNION ALL
-            SELECT station_no, t - INTERVAL '30 minutes', 1, rentals, returns FROM complete
+            SELECT *, bucket_start_kst - shift_min * INTERVAL '1 minute' AS prediction_at_kst
+            FROM windows CROSS JOIN (VALUES {offsets}) AS shifts(shift_min)
+            WHERE {valid}
         )
-        SELECT station_no, prediction_at_kst,
-               max(rentals) FILTER (WHERE half=0)::BIGINT AS target_rental_0_30,
-               max(returns) FILTER (WHERE half=0)::BIGINT AS target_return_0_30,
-               max(rentals) FILTER (WHERE half=1)::BIGINT AS target_rental_30_60,
-               max(returns) FILTER (WHERE half=1)::BIGINT AS target_return_30_60
+        SELECT station_no, prediction_at_kst, {columns}
         FROM aligned WHERE prediction_at_kst >= ?::DATE AND prediction_at_kst < ?::DATE
         GROUP BY station_no, prediction_at_kst ORDER BY station_no, prediction_at_kst
         """,

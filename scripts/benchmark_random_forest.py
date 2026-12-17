@@ -27,18 +27,33 @@ from ai_backend.training.training_settings import (
 
 @local_job()
 def benchmark(dataset_dir: Path, selection: Selection, settings: dict) -> dict:
-    """Measure the current process, including native allocations and mapped pages."""
+    """Sample parent and worker RSS at the same instant, including mapped pages."""
     process = psutil.Process()
     start = monotonic()
     stage = "prepare"
     initial = process.memory_info().rss
     peaks = {stage: initial}
+    worker_peaks = {}
+    combined_peaks = {stage: initial}
     done = Event()
 
     def sample():
         while not done.is_set():
             key = stage
-            peaks[key] = max(peaks.get(key, 0), process.memory_info().rss)
+            parent_rss = process.memory_info().rss
+            worker_rss = 0
+            # 자식은 학습 직후 종료되므로 프로세스 조회와 RSS 읽기 사이에 사라질 수 있다.
+            # Windows 가상환경의 python.exe가 실제 인터프리터를 한 번 더 실행할 수 있다.
+            for child in process.children(recursive=True):
+                try:
+                    worker_rss += child.memory_info().rss
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            peaks[key] = max(peaks.get(key, 0), parent_rss)
+            worker_peaks[key] = max(worker_peaks.get(key, 0), worker_rss)
+            combined_peaks[key] = max(
+                combined_peaks.get(key, 0), parent_rss + worker_rss
+            )
             done.wait(0.1)
 
     def progress(event):
@@ -83,7 +98,7 @@ def benchmark(dataset_dir: Path, selection: Selection, settings: dict) -> dict:
                         before[metric], after[metric], rel_tol=1e-10, abs_tol=1e-10
                     ):
                         raise ValueError(f"{target} 재검증 결과가 다릅니다. {metric}")
-            return {
+            result = {
                 "profile": selection.profile,
                 "training_months": run.training_months,
                 "duckdb_memory_limit": duckdb_memory_limit(),
@@ -101,7 +116,6 @@ def benchmark(dataset_dir: Path, selection: Selection, settings: dict) -> dict:
                     monotonic() - start - train_seconds, 2
                 ),
                 "initial_rss_bytes": initial,
-                "sampled_peak_rss_bytes": peaks.copy(),
                 "windows_peak_working_set_bytes": getattr(
                     process.memory_info(), "peak_wset", None
                 ),
@@ -109,6 +123,14 @@ def benchmark(dataset_dir: Path, selection: Selection, settings: dict) -> dict:
     finally:
         done.set()
         worker.join()
+
+    # 마지막 표본의 세 최댓값이 모두 반영된 다음에만 보고서에 담는다.
+    return {
+        **result,
+        "sampled_peak_rss_bytes": peaks.copy(),
+        "sampled_worker_peak_rss_bytes": worker_peaks.copy(),
+        "sampled_combined_peak_rss_bytes": combined_peaks.copy(),
+    }
 
 
 def main() -> None:

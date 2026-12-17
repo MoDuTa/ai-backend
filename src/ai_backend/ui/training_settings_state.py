@@ -35,6 +35,7 @@ class TrainingSettingsState:
     def __init__(self) -> None:
         self.algorithm = "lightgbm"
         self.mode = "default"
+        self.model_count = 4
         self.trial_input: str | int = 20
         self._search: dict[str, dict] = {}
         self._drafts: dict[str, dict[str, object]] = {}

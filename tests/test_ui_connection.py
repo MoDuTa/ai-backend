@@ -278,8 +278,9 @@ def test_reconnect_does_not_repeat_catalog_scan(tmp_path, monkeypatch, caplog):
 @pytest.mark.parametrize(
     "recovery", ["same", "different", "local_edit", "missing_month", "reload"]
 )
+@pytest.mark.parametrize("minutes", [60, 120])
 def test_local_outage_keeps_shared_months_and_saves_other_edits(
-    tmp_path, monkeypatch, recovery
+    tmp_path, monkeypatch, recovery, minutes
 ):
     import json
     import shutil
@@ -293,7 +294,12 @@ def test_local_outage_keeps_shared_months_and_saves_other_edits(
     output, _ = make_training_fixture(tmp_path)
     drive = tmp_path / "drive"
     shared = drive / "training_sets"
-    shutil.copytree(output, shared)
+    local = output
+    if minutes == 120:
+        local = output / "horizon-120m-v2"
+        shared = shared / "horizon-120m-v2"
+        shutil.copytree(output / "features-base", local / "features-base")
+    shutil.copytree(local, shared)
     for file in shared.glob("*/*/manifest.json"):
         manifest = json.loads(file.read_text())
         manifest["month"] = file.parent.name
@@ -305,6 +311,7 @@ def test_local_outage_keeps_shared_months_and_saves_other_edits(
             "configured": str(drive),
             "drive": str(drive),
             "location": str(shared),
+            "max_minutes": minutes,
             "profile": "features-base",
             "checked": ["2024-01"],
             "start": "2024-02",
@@ -342,6 +349,7 @@ def test_local_outage_keeps_shared_months_and_saves_other_edits(
             await user.should_see("Drive 연결됨", retries=60)
             [snapshot] = snapshots
             assert snapshot()["location"] == str(shared)
+            assert snapshot()["max_minutes"] == minutes
             refresh = user.find(kind=ui.button, content="목록 새로고침")
             outage = True
             refresh.click()
@@ -390,7 +398,7 @@ def test_local_outage_keeps_shared_months_and_saves_other_edits(
             [button] = user.find(kind=ui.button, content="학습 시작").elements
             assert button.enabled == (recovery in ("same", "reload"))
             if recovery in ("different", "local_edit"):
-                assert restored["location"] == str(output)
+                assert restored["location"] == str(local)
                 assert restored["checked"] == (
                     ["2024-03"] if recovery == "local_edit" else []
                 )

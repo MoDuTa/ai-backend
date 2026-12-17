@@ -40,6 +40,7 @@ from ai_backend.features.monthly_inputs import (
     find_month_inputs,
     read_sdot_manifest,
     station_query,
+    validate_status_sources,
 )
 from ai_backend.features.monthly_quality import inspect_quality
 from ai_backend.features.neighbor_usage import (
@@ -74,6 +75,11 @@ from ai_backend.training.build_targets import (
     ESTIMATED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
     write_targets,
+)
+from ai_backend.training.prediction_horizons import (
+    DEFAULT_HORIZON,
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
 )
 
 
@@ -281,7 +287,9 @@ def write_features(
     )
     order = " ORDER BY s.station_no, t.prediction_at_kst"
     if not recent_keys and not neighbors:
-        db.sql(query + order, params=query_params).write_parquet(str(output), compression="zstd")
+        db.sql(query + order, params=query_params).write_parquet(
+            str(output), compression="zstd"
+        )
         return
 
     # 최근 실적은 월 수백만 행입니다. 번호순으로 나눠 조인하고 한 파일에
@@ -295,7 +303,7 @@ def write_features(
     writer = None
     try:
         for index in range(0, len(numbers), batch_size):
-            group = numbers[index:index + batch_size]
+            group = numbers[index : index + batch_size]
             bounds = [group[0][0], group[-1][0]]
             rows = db.sql(
                 query + " AND s.station_no BETWEEN ? AND ?" + order,
@@ -321,6 +329,7 @@ def build_monthly_dataset(
     include_estimated_zeros: bool = False,
     region: str = SEOUL,
     expected_catalog: str | None = None,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> tuple[int, int]:
     """각 피처 조합의 월별 결과를 덮어쓰기 없이 저장합니다."""
     report = progress if progress is not None else lambda stage: None
@@ -336,12 +345,19 @@ def build_monthly_dataset(
     legacy = features is None and not daejeon
     requested = DEFAULT_FEATURES if legacy else (features or ())
     inputs = find_month_inputs(
-        drive, month, custom_keys=requested, region=region,
+        drive,
+        month,
+        custom_keys=requested,
+        region=region,
         check_status=include_estimated_zeros,
+        horizon=horizon,
     )
-    labels = DAEJEON_LABELS if daejeon else FEATURE_LABELS | {
-        key: recipe.label for key, recipe in inputs.custom.items()
-    }
+    labels = (
+        DAEJEON_LABELS
+        if daejeon
+        else FEATURE_LABELS
+        | {key: recipe.label for key, recipe in inputs.custom.items()}
+    )
     if unknown := set(requested) - labels.keys():
         raise ValueError(f"지원하지 않는 피처입니다. {', '.join(sorted(unknown))}")
     if inputs.missing_required:
@@ -360,16 +376,26 @@ def build_monthly_dataset(
         )
         raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
     selected = tuple(key for key in labels if key in requested and key in inputs.files)
+    # 기존 60분 학습·공유 목록과 다른 정답 구성이 섞이지 않게 분리한다.
+    output_dir = horizon.dataset_root(output_dir)
     parent = regional_output(output_dir, region)
     if not legacy or include_estimated_zeros:
-        parent /= feature_profile(selected, include_estimated_zeros=include_estimated_zeros)
+        parent /= feature_profile(
+            selected, include_estimated_zeros=include_estimated_zeros
+        )
     destination = parent / month
     if destination.exists():
         raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
 
-    used = inputs.dataset_source_paths(selected, include_estimated_zeros=include_estimated_zeros)
+    used = inputs.dataset_source_paths(
+        selected, include_estimated_zeros=include_estimated_zeros
+    )
     status_files = inputs.files["rental_status"] if include_estimated_zeros else ()
-    basis = CONFIRMED_TARGET_BASIS if "target_evidence" in inputs.files else RECORDED_TARGET_BASIS
+    basis = (
+        CONFIRMED_TARGET_BASIS
+        if "target_evidence" in inputs.files
+        else RECORDED_TARGET_BASIS
+    )
     if status_files:
         basis = ESTIMATED_TARGET_BASIS
     sdot = inputs.files["population_sdot"] if "population_sdot" in selected else ()
@@ -399,12 +425,13 @@ def build_monthly_dataset(
         if key == "srtm_elevation" or key in inputs.custom
     )
     source_hashes = {s["path"]: s["sha256"] for s in sources}
-    for path in status_files:
-        info = json.loads(pq.read_metadata(path).metadata[b"rental_status"])
-        if any(source_hashes.get(k) != v for k, v in info["sources"].items()):
-            raise ValueError(f"{path.stem} 0건 판정표와 입력 버전이 다릅니다. 다시 정제하세요.")
+    validate_status_sources(status_files, source_hashes)
     recent_info = None
-    if not daejeon and (recent_key := next((key for key in selected if key in RECENT_INPUT_GROUPS), None)):
+    if not daejeon and (
+        recent_key := next(
+            (key for key in selected if key in RECENT_INPUT_GROUPS), None
+        )
+    ):
         recent_info = recent_metadata(
             inputs.files[recent_key][0], inputs.start, "target_evidence" in inputs.files
         )
@@ -466,10 +493,11 @@ def build_monthly_dataset(
                     targets,
                     evidence=inputs.files.get("target_evidence", ()),
                     status_files=status_files,
+                    horizon=horizon,
                 )
             report(BuildStage.QUALITY)
             quality = inspect_quality(
-                db, feature_path, targets, inputs.start, inputs.end
+                db, feature_path, targets, inputs.start, inputs.end, horizon=horizon
             )
             neighbors = tuple(key for key in selected if key in NEIGHBOR_GROUPS)
             if neighbors:
@@ -486,13 +514,14 @@ def build_monthly_dataset(
         target_count = pq.read_metadata(targets).num_rows
         if recent_info:
             # 정답과 직전 이용량의 당월 실적은 같아야 합니다. 새로 추가된 전월도 검사합니다.
-            recent_paths = {f"{RENTAL_COUNTS}/{day:%Y-%m}.parquet"
-                            for day in (inputs.start, inputs.start - timedelta(days=1))}
+            recent_paths = {
+                f"{RENTAL_COUNTS}/{day:%Y-%m}.parquet"
+                for day in (inputs.start, inputs.start - timedelta(days=1))
+            }
             actual = {
                 item["path"]: item["sha256"]
                 for item in sources
-                if item["path"] in TARGET_EVIDENCE_FILES
-                or item["path"] in recent_paths
+                if item["path"] in TARGET_EVIDENCE_FILES or item["path"] in recent_paths
             }
             if actual != recent_info.get("sources"):
                 raise ValueError(
@@ -519,6 +548,8 @@ def build_monthly_dataset(
             "regional_catalog_sha256": catalog.digest,
             "feature_rows": feature_count,
             "target_rows": target_count,
+            "max_minutes": horizon.max_minutes,
+            "target_columns": horizon.target_columns,
             "pressure_release": PRESSURE_RELEASE if "pressure" in selected else None,
             "weather_lag_minutes": WEATHER_LAG_MINUTES
             if {"weather", "precipitation", "pressure"}.intersection(selected)
@@ -568,8 +599,17 @@ def main() -> None:
     parser.add_argument("--drive-root", required=True, type=Path)
     parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
     parser.add_argument("--month", required=True)
+    parser.add_argument(
+        "--max-minutes",
+        type=int,
+        choices=SUPPORTED_HORIZONS,
+        default=DEFAULT_HORIZON.max_minutes,
+        help="정답의 최대 예측 시간(분)",
+    )
     parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
-    parser.add_argument("--include-estimated-zeros", action="store_true", help="정답에만 추정 0건 포함")
+    parser.add_argument(
+        "--include-estimated-zeros", action="store_true", help="정답에만 추정 0건 포함"
+    )
     parser.add_argument(
         "--features", nargs="*", help="기본 피처 이름 또는 등록된 custom_ ID"
     )
@@ -577,9 +617,13 @@ def main() -> None:
     selected = tuple(args.features) if args.features is not None else None
     try:
         features, targets = build_monthly_dataset(
-            args.drive_root, args.output_dir, args.month, selected,
+            args.drive_root,
+            args.output_dir,
+            args.month,
+            selected,
             include_estimated_zeros=args.include_estimated_zeros,
             region=args.region,
+            horizon=PredictionHorizon(args.max_minutes),
         )
     except (OSError, ValueError, duckdb.Error) as exc:
         parser.exit(1, f"오류: {exc}\n")

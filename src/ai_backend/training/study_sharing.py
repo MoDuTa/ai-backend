@@ -14,6 +14,7 @@ from ai_backend.training.model_c_metrics import (
     rank_reports,
     target_average,
 )
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import redact_user_home
 from ai_backend.training.training_settings import resolve_training_settings
 from ai_backend.training.tuning_storage import local_study_database
@@ -73,6 +74,12 @@ def _validate(report: dict) -> None:
     ):
         raise ValueError("Study의 학습·검증 월과 데이터 버전이 일치하지 않습니다.")
 
+    horizon = PredictionHorizon(report.get("max_minutes", 60))
+    if horizon.max_minutes == 120 and (
+        report.get("final_refit_fits") != horizon.model_count
+        or report.get("planned_trial_fits") != report["n_trials"] * horizon.model_count
+    ):
+        raise ValueError("120분 Study의 학습 모델 수가 일치하지 않습니다.")
     trials = report["trials"]
     numbers = [t["number"] for t in trials]
     counts = Counter(t["state"] for t in trials)
@@ -94,7 +101,13 @@ def _validate(report: dict) -> None:
             raise ValueError("추천 Trial에 실제 적용한 설정 전체가 필요합니다.")
         scores = trial["validation"]
         for metric in SELECTION_METRICS:
-            value = target_average(scores["overall"], metric)
+            if scores.get("max_minutes", 60) != report.get("max_minutes", 60):
+                raise ValueError("Trial과 Study의 예측 시간이 다릅니다.")
+            value = target_average(
+                scores["overall"],
+                metric,
+                PredictionHorizon(report.get("max_minutes", 60)),
+            )
             if value is None or scores["target_averages"]["overall"][metric] != value:
                 raise ValueError(
                     "Trial의 타깃별 점수와 전체 검증 점수가 일치하지 않습니다."
@@ -138,6 +151,7 @@ def _portable_report(report: dict) -> dict:
             "seed",
             "timeout_seconds",
             "n_trials",
+            "max_minutes",
             "planned_trial_fits",
             "final_refit_fits",
             "status",

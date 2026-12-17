@@ -260,3 +260,41 @@ def test_all_failed_study_shows_reason_without_a_recommendation():
             await user.should_see("실행 실패")
 
     asyncio.run(interact())
+
+
+@pytest.mark.parametrize("minutes", [90, 120])
+def test_incompatible_study_clears_previous_scores_and_disables_reuse(minutes):
+    trial = scored_trial(0)
+    report = {
+        "study_id": "current",
+        "validation_months": ["2024-03"],
+        "algorithm": "catboost",
+        "selection_metric": "rmse",
+        "n_trials": 1,
+        "remaining_trials": 0,
+        "status": "COMPLETE",
+        "trial_counts": {"COMPLETE": 1},
+        "trials": [trial],
+        "ranking": [{"trial": 0, "score": trial["score"]}],
+    }
+    applied = Mock()
+    panels = []
+
+    def page():
+        panel = TuningResults(applied)
+        panels.append(panel)
+        panel.update(report)
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            panel = panels[0]
+            assert panel.metrics.rows
+            with user:
+                panel.update({**report, "study_id": "old", "max_minutes": minutes})
+                panel._apply()
+            assert not panel.apply.enabled and not panel.copy.enabled
+            assert not panel.metrics.rows
+            applied.assert_not_called()
+
+    asyncio.run(interact())

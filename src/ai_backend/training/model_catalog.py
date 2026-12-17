@@ -16,11 +16,14 @@ from ai_backend.training.evaluation_context import (
     comparison_context_from_references,
 )
 from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
-from ai_backend.training.model_c_data import TARGETS, parse_months, read_target_basis
+from ai_backend.training.model_c_data import parse_months, read_target_basis
 from ai_backend.training.model_c_metrics import (
-    METRICS,
     SELECTION_METRICS,
     target_average,
+)
+from ai_backend.training.prediction_horizons import (
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
 )
 from ai_backend.training.run_history import Operator
 from ai_backend.training.training_settings import ALGORITHM_LABELS as ALGORITHMS
@@ -72,6 +75,10 @@ class ModelRun:
     report_fallbacks: list[tuple[Path, str]] = field(
         default_factory=list, compare=False, repr=False
     )
+
+    @property
+    def horizon(self):
+        return PredictionHorizon(self.manifest.get("max_minutes", 60))
 
     @property
     def version(self) -> str:
@@ -126,7 +133,9 @@ class ModelRun:
             "columns": self.columns,
             "training_months": self.training_months,
             "encoding": metadata,
-            "models": {target: checksum(self.files[target]) for target in TARGETS},
+            "models": {
+                target: checksum(self.files[target]) for target in self.horizon.targets
+            },
         }
         return (
             "model-"
@@ -237,7 +246,15 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
         raise ValueError("모델 피처 조합이나 컬럼 목록을 확인할 수 없습니다.")
 
     files = {}
-    for target in TARGETS:
+    horizon = PredictionHorizon(manifest.get("max_minutes", 60))
+    targets = horizon.targets
+    if "prediction_intervals" in manifest and manifest["prediction_intervals"] != [
+        list(pair) for pair in horizon.intervals
+    ]:
+        raise ValueError("모델에 기록된 예측 구간이 현재 설정과 다릅니다.")
+    if set(manifest["models"]) != set(targets):
+        raise ValueError("예측 구간과 모델 목록이 다릅니다.")
+    for target in targets:
         filename = manifest["models"][target]
         if (
             not isinstance(filename, str)
@@ -249,7 +266,7 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
         if not path.is_file():
             raise FileNotFoundError(path)
         files[target] = path
-    if len(set(files.values())) != len(TARGETS):
+    if len(set(files.values())) != len(targets):
         raise ValueError("모델 C 정답별로 별도 모델 파일이 필요합니다.")
     suffixes = {path.suffix.lower() for path in files.values()}
     expected = next(
@@ -273,13 +290,16 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
 
 
 def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun], int]:
-    roots = [(models_dir, "설정 모델 폴더")]
+    roots = [(models_dir, "설정 모델 폴더", None)]
     if drive is not None:
-        roots.insert(0, (drive / "models", "공유 Drive"))
+        for minutes in SUPPORTED_HORIZONS:
+            roots.insert(
+                0, (PredictionHorizon(minutes).model_root(drive), "공유 Drive", minutes)
+            )
     runs: dict[str, ModelRun] = {}
     seen: set[Path] = set()
     unavailable = 0
-    for root, source in roots:
+    for root, source, minutes in roots:
         for parent in (root, *(root / key for key in ALGORITHMS), root / "model_c"):
             for folder in parent.glob("run-*"):
                 if not folder.is_dir():
@@ -290,6 +310,8 @@ def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun
                 seen.add(path)
                 try:
                     run = read_model_run(folder, source)
+                    if minutes is not None and run.horizon.max_minutes != minutes:
+                        raise ValueError("공유 모델 경로와 예측 시간이 다릅니다.")
                     identity = run.identity
                 except (OSError, KeyError, TypeError, ValueError):
                     unavailable += 1
@@ -307,7 +329,9 @@ def artifacts_directory(folder: Path) -> Path:
 
 
 def saved_report(run: ModelRun) -> dict | None:
-    if report := read_report(run.artifact_dir / "metrics.json", run.profile):
+    if (
+        report := read_report(run.artifact_dir / "metrics.json", run.profile)
+    ) and report.get("max_minutes", 60) == run.horizon.max_minutes:
         return report
     for folder, expected_identity in run.report_fallbacks:
         try:
@@ -322,9 +346,11 @@ def saved_report(run: ModelRun) -> dict | None:
                 or read_json(manifest) != copy.manifest
             ):
                 continue
-            if (report := read_report(metrics, run.profile)) and file_versions(
-                paths
-            ) == versions:
+            if (
+                (report := read_report(metrics, run.profile))
+                and report.get("max_minutes", 60) == run.horizon.max_minutes
+                and file_versions(paths) == versions
+            ):
                 return report
         except (OSError, KeyError, TypeError, ValueError):
             continue
@@ -333,8 +359,11 @@ def saved_report(run: ModelRun) -> dict | None:
 
 def read_report(path: Path, profile: str) -> dict | None:
     def metric_row(row: dict) -> dict:
+        # 이전 120분 기록은 마지막 한 시간의 두 점수를 단일 모델 점수로 환산할 수 없다.
+        if horizon.max_minutes == 120 and not set(horizon.targets).issubset(row):
+            raise ValueError("120분 평가에 필요한 구간별 지표가 없습니다.")
         metrics = {}
-        for key in METRICS:
+        for key in horizon.metric_keys:
             metric = row.get(key, {})
             samples = metric.get("samples", 0)
             if type(samples) is not int or samples < 0:
@@ -353,7 +382,9 @@ def read_report(path: Path, profile: str) -> dict | None:
     manifest_path = path.with_name("manifest.json")
     try:
         report = read_json(path)
+        horizon = PredictionHorizon(report.get("max_minutes", 60))
         result = {
+            "max_minutes": horizon.max_minutes,
             "profile": profile,
             "target_basis": read_target_basis(manifest_path),
             "overall": metric_row(report["overall"]),
@@ -368,6 +399,8 @@ def read_report(path: Path, profile: str) -> dict | None:
         return None
     if comparison := read_inventory_comparison(report.get("inventory_comparison")):
         result["inventory_comparison"] = comparison
+    if comparison := read_inventory_comparison(report.get("inventory_comparison_120")):
+        result["inventory_comparison_120"] = comparison
     reason = report.get("selection_unavailable_reason")
     if isinstance(reason, str) and reason:
         result["selection_unavailable_reason"] = reason
@@ -376,7 +409,7 @@ def read_report(path: Path, profile: str) -> dict | None:
         def averages(row: dict) -> dict:
             if result.get("selection_unavailable_reason"):
                 return dict.fromkeys(SELECTION_METRICS)
-            return {key: target_average(row, key) for key in SELECTION_METRICS}
+            return {key: target_average(row, key, horizon) for key in SELECTION_METRICS}
 
         overall = averages(result["overall"])
         result.update(
@@ -518,7 +551,7 @@ def evaluation_reports(
 ) -> dict[str, tuple[str, dict]]:
     roots = [models_dir]
     if drive is not None:
-        roots.insert(0, drive / "models")
+        roots.insert(0, run.horizon.model_root(drive))
     reports = {}
     for root in roots:
         evaluations = root / "evaluations"
@@ -565,6 +598,7 @@ def evaluation_reports(
                 )
                 if (
                     manifest.get("run_id") != folder.name
+                    or manifest.get("max_minutes", 60) != run.horizon.max_minutes
                     or not linked
                     or manifest.get("profile") != run.profile
                     or manifest.get("algorithm") != run.algorithm
@@ -574,7 +608,7 @@ def evaluation_reports(
             except (OSError, TypeError, ValueError):
                 continue
             report = read_report(artifacts / "metrics.json", run.profile)
-            if report:
+            if report and report.get("max_minutes", 60) == run.horizon.max_minutes:
                 # Reloaded evaluations must still belong to the baseline/Trial used to score them.
                 if "comparison_model" in report and report[
                     "comparison_model"

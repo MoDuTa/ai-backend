@@ -514,15 +514,18 @@ def test_unreadable_tab_allows_history_only(queue):
     asyncio.run(scenario())
 
 
-def test_outage_edits_survive_reload_with_last_valid_months(queue, monkeypatch):
+@pytest.mark.parametrize("minutes", [60, 120])
+def test_outage_edits_survive_reload_with_last_valid_months(queue, monkeypatch, minutes):
     from ai_backend.ui.tab_state import TabState
 
     service = TrainingService(("desktop", "laptop"))
     outage = False
-    saved = {}
+    saved = {"max_minutes": minutes}
     snapshots = []
+    calls = []
 
-    def datasets():
+    def datasets(max_minutes=60):
+        calls.append(max_minutes)
         if outage:
             raise DriveError("학습셋 조회 실패")
         return {"features-base": MONTHS, PROFILE: MONTHS}
@@ -571,12 +574,24 @@ def test_outage_edits_survive_reload_with_last_valid_months(queue, monkeypatch):
             await user.should_see("이 PC에 등록된 요청이 없습니다.")
             assert snapshots[-1]() == {
                 "worker": "laptop",
+                "max_minutes": minutes,
                 "algorithm": "catboost",
                 "title": "장애 중 수정",
                 "profile": PROFILE,
                 "train": ["2024-02"],
                 "validate": ["2024-03"],
             }
+            assert calls == [minutes, minutes, minutes]
+            [choice] = user.find(marker="remote-horizon").elements
+            with user:
+                choice.set_value(30)
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if calls[-1] == 30 and snapshots[-1]() is not None:
+                    break
+            assert calls[-1] == 30
+            assert snapshots[-1]()["max_minutes"] == 30
+            assert snapshots[-1]()["train"] == snapshots[-1]()["validate"] == []
             assert not queue.requests
 
     asyncio.run(scenario())

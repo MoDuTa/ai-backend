@@ -20,6 +20,7 @@ from ai_backend.preprocessing.daejeon_srtm import STATION_META, STATIONS
 from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.seoul_srtm import PRODUCT, RAW
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 
 def source_path(root, key, month):
@@ -45,14 +46,37 @@ def mapping(record, key):
     raise ValueError(f"대전 manifest의 {key} 항목을 확인하세요.")
 
 
-def discover(root, start, requested=None):
+def target_files(root, month, horizon: PredictionHorizon):
+    targets = source_path(root, "targets", month)
+    if horizon != DEFAULT_HORIZON:
+        # 기존 model_c_recorded_v1은 그대로 사용하고 확장 정답은 별도 폴더에서 읽는다.
+        version = targets.parent.parent
+        targets = (
+            version.with_name(f"{version.name}_{horizon.storage_key}")
+            / month
+            / targets.name
+        )
+    target_meta = targets.with_name("manifest.json")
+    if not targets.is_file() or not target_meta.is_file():
+        raise FileNotFoundError(
+            f"대전 {month} {horizon.max_minutes}분 정답 또는 manifest가 없습니다."
+        )
+    info = manifest(target_meta)
+    if info.get("max_minutes", DEFAULT_HORIZON.max_minutes) != horizon.max_minutes:
+        raise ValueError("타슈 정답의 최대 예측 시간이 일치하지 않습니다.")
+    if info.get("gap_policy") != "within_split":
+        raise ValueError("타슈 정답을 분할별 공백 기준으로 다시 생성하세요.")
+    return targets, target_meta
+
+
+def discover(
+    root, start, requested=None, *, horizon: PredictionHorizon = DEFAULT_HORIZON
+):
     month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
     files, errors = {}, {}
     stations = source_path(root, "monthly_stations", month)
     station_meta = stations.parent.parent / "manifest.json"
-    targets = source_path(root, "targets", month)
-    target_meta = targets.with_name("manifest.json")
     try:
         if not stations.is_file() or not station_meta.is_file():
             raise ValueError("타슈 전월 기준판 또는 manifest가 없습니다.")
@@ -62,13 +86,10 @@ def discover(root, start, requested=None):
         files["stations"] = (stations, station_meta)
     except (OSError, ValueError) as exc:
         errors["stations"] = errors["srtm_elevation"] = str(exc)
-    if targets.is_file() and target_meta.is_file():
-        try:
-            if manifest(target_meta).get("gap_policy") != "within_split":
-                raise ValueError("타슈 정답을 분할별 공백 기준으로 다시 생성하세요.")
-            files["rentals"] = (targets, target_meta)
-        except (OSError, ValueError) as exc:
-            errors["rentals"] = str(exc)
+    try:
+        files["rentals"] = target_files(root, month, horizon)
+    except (OSError, ValueError) as exc:
+        errors["rentals"] = str(exc)
     # 고도는 이웃의 최근 이용량 파일이 없는 월에도 독립적으로 사용할 수 있다.
     if "stations" in files and (requested is None or "srtm_elevation" in requested):
         table, tile = (
@@ -96,7 +117,7 @@ def discover(root, start, requested=None):
     try:
         if "stations" not in files or "rentals" not in files:
             raise ValueError("최근 이용량의 기준판·정답 판본을 확인할 수 없습니다.")
-        target_info = manifest(target_meta)
+        target_info = manifest(files["rentals"][1])
         with duckdb.connect() as db:
             usage = check_usage(
                 db,

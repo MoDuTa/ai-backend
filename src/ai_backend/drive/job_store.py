@@ -19,6 +19,19 @@ WORKER = TypeAdapter(Worker)
 JOB_ID = TypeAdapter(JobId)
 
 
+# modutaJobs=2는 원격 플랫폼의 별도 작업 형식이다.
+HORIZON_VERSION = "3"
+JOB_VERSIONS = {"1", HORIZON_VERSION}
+
+
+def folder_version(request: Request) -> str:
+    return (
+        HORIZON_VERSION
+        if request.training and request.training.max_minutes != 60
+        else "1"
+    )
+
+
 class PendingUpload(DriveError):
     """폴더만 생성되고 아직 요청 파일이 게시되지 않았다."""
 
@@ -58,7 +71,13 @@ class JobStore(Drive):
             if job and "requestId" in props:
                 if item["name"] != "job-" + item["id"]:
                     raise DriveError("작업 폴더 ID가 요청 ID와 다릅니다.")
-                expected = {**MARKER, "requestId": valid_id(props["requestId"])}
+                version = props.get("modutaJobs")
+                if version not in JOB_VERSIONS:
+                    raise DriveError("지원하지 않는 작업 폴더 형식입니다.")
+                expected = {
+                    "modutaJobs": version,
+                    "requestId": valid_id(props["requestId"]),
+                }
             if item["mimeType"] != FOLDER or props != expected:
                 raise DriveError("앱에서 생성한 작업 폴더가 아닙니다.")
         if len(matches) == 1:
@@ -74,7 +93,7 @@ class JobStore(Drive):
             )
         return used[0] if used else min(matches, key=lambda item: item["id"])
 
-    def _folder(self, parent, name, *, initialize=False, job=False):
+    def _folder(self, parent, name, *, initialize=False, job=False, version="1"):
         def lookup():
             return self._unique(
                 [item for item in self._children(parent) if item["name"] == name],
@@ -96,7 +115,7 @@ class JobStore(Drive):
             # 같은 요청의 모든 재시도는 같은 폴더 ID를 쓴다. 폴더를 먼저 만든
             # 작성자가 고른 request.json ID도 재사용해 게시를 한 번만 허용한다.
             meta["id"] = valid_id(name.removeprefix("job-"))
-            meta["appProperties"] = {**MARKER, "requestId": self._new_id()}
+            meta["appProperties"] = {"modutaJobs": version, "requestId": self._new_id()}
         try:
             result = self._request("POST", FILES, CREATE, json=meta)
         except Conflict:
@@ -125,14 +144,14 @@ class JobStore(Drive):
         self.check_job_access()
         return self._worker(worker, initialize=True)
 
-    def _path(self, worker, job, create=False):
+    def _path(self, worker, job, create=False, *, version="1"):
         JOB_ID.validate_python(job)
         area = self._worker(worker)
         if not area:
             raise DriveError(
                 f"PC 작업 폴더가 없습니다. 먼저 jobs init --worker {worker} 명령을 실행하세요."
             )
-        folder = self._folder(area, job, initialize=create, job=True)
+        folder = self._folder(area, job, initialize=create, job=True, version=version)
         if not folder:
             raise DriveError("지정한 PC에 해당 작업이 없습니다.")
         return folder
@@ -194,7 +213,12 @@ class JobStore(Drive):
     def submit(self, request: Request):
         if request.training:
             request.training.check_submission()
-        folder = self._path(request.worker_id, request.job_id, create=True)
+        version = folder_version(request)
+        folder = self._path(
+            request.worker_id, request.job_id, create=True, version=version
+        )
+        if folder["appProperties"]["modutaJobs"] != version:
+            raise DriveError("기존 작업 폴더의 예측 시간 형식과 다릅니다.")
         self._append(folder["id"], self._request_id(folder), request)
 
     def _read(self, folder, file, schema):
@@ -264,7 +288,8 @@ class JobStore(Drive):
         jobs = []
         for name, matches in folders.items():
             if not any(
-                (f.get("appProperties") or {}).get("modutaJobs") == "1" for f in matches
+                (f.get("appProperties") or {}).get("modutaJobs") in JOB_VERSIONS
+                for f in matches
             ):
                 continue
             job = JOB_ID.validate_python(name)

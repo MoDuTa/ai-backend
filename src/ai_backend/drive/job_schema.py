@@ -53,6 +53,10 @@ class Training(Record):
     training_months: tuple[Month, ...] = Field(min_length=1)
     validation_months: tuple[Month, ...] = Field(min_length=1)
     title: str = ""
+    # 기본 요청과 이를 담은 Worker 복구 기록은 기존 v1 직렬화 형식을 유지한다.
+    max_minutes: Literal[30, 60, 120] = Field(
+        default=60, exclude_if=lambda value: value == 60
+    )
 
     @field_validator("title")
     @classmethod
