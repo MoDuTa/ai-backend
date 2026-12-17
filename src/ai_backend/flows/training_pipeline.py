@@ -752,10 +752,15 @@ def _pending_publication(
 
     if previous.tuning_trials is not None:
         tune = steps["tune"]
+        # 출처 도입 전에는 선택한 Trial과 설정만 저장했다. 양쪽이 모두
+        # 구형일 때만 출처 없이 기존 모델의 게시 검증을 이어간다.
+        origin = tune.get("tuning_origin")
         if (
             tune["status"] not in finished
             or tune.get("datasets") != datasets
-            or not tune.get("tuning_origin")
+            or origin != run.manifest.get("tuning_origin")
+            or (origin is None and "best_trial" not in tune)
+            or (origin is not None and not origin)
         ):
             raise ValueError("이전 튜닝 결과를 확인할 수 없습니다.")
         selected = tune["training_settings"]

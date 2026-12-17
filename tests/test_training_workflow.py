@@ -802,7 +802,8 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
     asyncio.run(check_screen())
 
 
-def test_weather_profile_change_retries_publication_only(tmp_path, monkeypatch):
+@pytest.fixture
+def weather_publication(tmp_path, monkeypatch):
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     drive = tmp_path / "drive"
     write_workflow_inputs(drive)
@@ -835,7 +836,6 @@ def test_weather_profile_change_retries_publication_only(tmp_path, monkeypatch):
         training_pipeline.train_workflow_model.fn(job, request, datasets)
 
     assert request.profile != original_profile
-    saved = job.read()
     monkeypatch.setattr(training_pipeline, "flow_run", SimpleNamespace(id="retry"))
     monkeypatch.setattr(
         training_pipeline, "validate_and_publish", training_pipeline.validate_and_publish.fn
@@ -846,6 +846,13 @@ def test_weather_profile_change_retries_publication_only(tmp_path, monkeypatch):
     def retry():
         return training_pipeline.training_workflow.fn(str(job.root), job.id)
 
+    return job, request, datasets, retry
+
+
+def test_weather_profile_change_retries_publication_only(weather_publication):
+    job, request, _, retry = weather_publication
+    saved = job.read()
+    drive = Path(request.drive)
     published = drive / "models" / "lightgbm" / job.model_id
     job.update_step("train", message="another-run")
     with pytest.raises(ValueError, match="학습을 완료한 기록"):
@@ -861,3 +868,40 @@ def test_weather_profile_change_retries_publication_only(tmp_path, monkeypatch):
     assert job.read()["steps"]["train"] == saved["steps"]["train"]
     assert not (request.dataset_root / request.profile).exists()
     assert not (drive / "training_sets" / request.profile).exists()
+
+
+def test_weather_publication_allows_only_matching_tuning_history(weather_publication):
+    job, request, datasets, retry = weather_publication
+    published = Path(request.drive) / "models" / "lightgbm" / job.model_id
+    path = Path(request.models) / job.model_id / "manifest.json"
+    original = path.read_bytes()
+    manifest = json.loads(original)
+    job.update(request=replace(request, tuning_trials=2).to_record())
+    job.update_step(
+        "tune", status="completed", best_trial=0, datasets=datasets,
+        training_settings=manifest["training_settings"],
+    )
+    legacy = job.read()
+    # 출처가 한쪽에만 남거나 양쪽이 서로 다른 경우는 게시하지 않는다.
+    first = {"trial_number": 0}
+    for step_origin, model_origin in ((first, None), (None, first), (first, {"trial_number": 1})):
+        job.write(legacy)
+        if step_origin is not None:
+            job.update_step("tune", tuning_origin=step_origin)
+        if model_origin is not None:
+            path.write_text(json.dumps({**manifest, "tuning_origin": model_origin}), encoding="utf-8")
+        with pytest.raises(ValueError, match="이전 튜닝 결과"):
+            retry()
+        path.write_bytes(original)
+    assert not published.exists()
+
+    # 구형 기록도 선택된 설정이 저장된 모델과 일치해야 한다.
+    job.write(legacy)
+    job.update_step("tune", training_settings={**manifest["training_settings"], "rounds": 3})
+    with pytest.raises(ValueError, match="요청 설정"):
+        retry()
+    assert not published.exists()
+    job.write(legacy)
+    retry()
+    assert published.is_dir()
+    assert job.read()["steps"]["tune"] == legacy["steps"]["tune"]
