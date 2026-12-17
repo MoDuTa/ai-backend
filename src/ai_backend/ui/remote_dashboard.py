@@ -379,15 +379,21 @@ def dashboard(
         title.set_value(state.string("title")[:RUN_TITLE_LIMIT])
 
         def snapshot():
-            if busy or pending or unconfirmed or not catalog:
+            if busy or pending or unconfirmed:
                 return None
+            # 조회 실패로 비워진 선택 대신 재조회용 초안과 현재 편집값을 함께 저장한다.
+            selected, training, validation = restore_draft or (
+                profile.value,
+                train.value,
+                validate.value,
+            )
             return {
                 "worker": worker.value,
                 "algorithm": algorithm.value,
                 "title": title.value,
-                "profile": profile.value,
-                "train": train.value,
-                "validate": validate.value,
+                "profile": selected,
+                "train": training,
+                "validate": validation,
             }
 
         state.track(snapshot)

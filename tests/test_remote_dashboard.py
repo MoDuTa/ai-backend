@@ -512,3 +512,71 @@ def test_unreadable_tab_allows_history_only(queue):
             assert not submit.enabled and not queue.requests
 
     asyncio.run(scenario())
+
+
+def test_outage_edits_survive_reload_with_last_valid_months(queue, monkeypatch):
+    from ai_backend.ui.tab_state import TabState
+
+    service = TrainingService(("desktop", "laptop"))
+    outage = False
+    saved = {}
+    snapshots = []
+
+    def datasets():
+        if outage:
+            raise DriveError("학습셋 조회 실패")
+        return {"features-base": MONTHS, PROFILE: MONTHS}
+
+    def page():
+        dashboard(
+            service, lambda: "member@example.com", state=TabState("remote.test", saved)
+        )
+
+    monkeypatch.setattr(service, "datasets", datasets)
+    monkeypatch.setattr(
+        TabState, "track", lambda self, snapshot: snapshots.append(snapshot)
+    )
+
+    async def scenario():
+        nonlocal outage
+        async with user_simulation(page) as user:
+            client = await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            with user:
+                [profile] = user.find(kind=ui.select, content="피처 조합").elements
+                profile.set_value(PROFILE)
+                [train] = user.find(marker="request-train").elements
+                [validate] = user.find(marker="request-validate").elements
+                train.set_value(["2024-02"])
+                validate.set_value(["2024-03"])
+            outage = True
+            user.find(kind=ui.button, content="학습셋 새로고침").click()
+            await user.should_see("학습셋 조회 실패")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            with user:
+                [worker] = user.find(kind=ui.select, content="실행 PC").elements
+                [algorithm] = user.find(kind=ui.select, content="알고리즘").elements
+                [title] = user.find(kind=ui.input, content="실행 제목").elements
+                worker.set_value("laptop")
+                algorithm.set_value("catboost")
+                title.set_value("장애 중 수정")
+            await asyncio.sleep(0)
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            draft = snapshots[-1]()
+            assert draft is not None
+            saved.update(draft)
+            client.delete()
+            outage = False
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            assert snapshots[-1]() == {
+                "worker": "laptop",
+                "algorithm": "catboost",
+                "title": "장애 중 수정",
+                "profile": PROFILE,
+                "train": ["2024-02"],
+                "validate": ["2024-03"],
+            }
+            assert not queue.requests
+
+    asyncio.run(scenario())
