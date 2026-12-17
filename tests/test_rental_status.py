@@ -22,6 +22,7 @@ from ai_backend.features.registry import (
     STATION_SNAPSHOTS,
     TARGET_EVIDENCE_FILES,
 )
+from ai_backend.features.upgrade_targets import upgrade_targets
 from ai_backend.flows.training_pipeline import (
     generate_month,
     matching_sources,
@@ -352,3 +353,25 @@ def test_unknown_when_any_check_fails(tmp_path, reason):
         "missing": "inventory_pair",
     }[reason]
     assert not row[flag]
+
+
+def test_upgrade_retains_estimated_zero_basis(tmp_path):
+    drive = tmp_path / "drive"
+    fixture(drive)
+    for month in ("2024-01", "2024-02"):
+        build_rental_status(drive, month)
+    out = tmp_path / "sets"
+    build_monthly_dataset(drive, out, "2024-01", (), include_estimated_zeros=True)
+    profile = feature_profile((), include_estimated_zeros=True)
+    source = out / profile / "2024-01"
+    upgraded = upgrade_targets(drive, source, out)
+    assert upgraded.parent.name == profile
+    assert (
+        json.loads((upgraded / "manifest.json").read_bytes())["target_basis"]
+        == ESTIMATED_TARGET_BASIS
+    )
+    rows = pq.read_table(
+        upgraded / "targets.parquet",
+        filters=[("station_no", "=", "101"), ("prediction_at_kst", "=", START)],
+    ).to_pylist()
+    assert rows[0]["target_rental_0_30"] == 0

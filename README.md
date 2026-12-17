@@ -19,7 +19,8 @@ ai-backend/
 │  │  ├─ monthly_inputs.py        # 월별 필수 입력과 선택 피처 탐색
 │  │  ├─ monthly_context.py       # 교통·행사 피처 집계
 │  │  ├─ monthly_quality.py       # 대여소·시각 키, 결측률, 정답 확보율 검사
-│  │  └─ build_monthly_dataset.py # 월별 피처·정답 파일 생성
+│  │  ├─ build_monthly_dataset.py # 월별 피처·정답 파일 생성
+│  │  └─ upgrade_targets.py       # 기존 월별 피처를 재사용해 90·120분 정답 생성
 │  ├─ training/         # 정답 생성, 학습 및 평가
 │  │  ├─ build_targets.py         # 최대 120분까지 30분 구간별 대여·반납 정답 생성
 │  │  ├─ model_c_data.py         # 월별 피처·정답 결합과 범주 인코딩
@@ -273,6 +274,22 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 ```
 
 60분 외의 결과는 출력 루트 아래 `horizon-<분>m/`에 분리합니다. 위 예시의 월별 출력은 서울 `data/training_sets/horizon-120m/features-base/2024-05/`, 대전 `data/training_sets/horizon-120m/regions/daejeon/features-base/2024-05/`입니다. 기존 월별 파일을 교체하지 않습니다.
+
+**기존 60분 학습셋의 정답만 확장하기**
+
+이미 생성한 월별 학습셋이 있다면 [upgrade_targets.py](src/ai_backend/features/upgrade_targets.py)로 피처 계산을 생략할 수 있습니다. 아래 명령은 서울의 기존 두 달을 120분으로 확장합니다. `--source-dir`에는 `features.parquet`, `targets.parquet`, `manifest.json`이 들어 있는 월 폴더를 한 개 이상 지정합니다.
+
+```powershell
+$base = "data/training_sets/features-base"
+uv run --locked python -m ai_backend.features.upgrade_targets `
+    --drive-root "$drive" --source-dir "$base/2024-05" "$base/2024-06" `
+    --output-dir "data/training_sets" --max-minutes 120
+```
+
+- 서울은 원본의 실적 기록·운영 및 수집 확인·추정 0건 기준을 유지합니다. 대전은 원본 폴더를 `data/training_sets/regions/daejeon/features-base/2024-05`와 같이 지정합니다. 위에서 설명한 대전 확장 정답을 먼저 준비하세요.
+- `--max-minutes`는 90 또는 120(기본값)입니다. 새 월 폴더는 위의 월별 생성과 동일한 경로에 만듭니다. 피처 파일을 독립적으로 복사하므로 원본 피처 크기만큼 저장 공간이 추가로 필요합니다.
+- 원본 학습셋 ID와 정답 기준이 필요합니다. 예측 시간 기록이 없는 이전 학습셋도 60분 정답 열과 체크섬이 일치하면 사용할 수 있습니다. 이전 60분 정답을 대여소·시각별로 대조하며, 추가 구간에만 유효한 정답이 있는 행도 보존합니다.
+- 새 `manifest.json`의 `target_upgrade`에 부모 학습셋 ID와 피처·정답 해시를 기록하고 `quality.json`을 다시 계산합니다. 기존 결과가 있거나 입력 판본이 달라지면 해당 월에서 중단합니다. 앞서 완료한 월은 유지되므로 재실행할 때는 남은 월만 지정합니다.
 
 서울 **데이터 목록·생성 → 사용 가능 입력**에서 월·계절·주말 여부·거치대 수를 각각 선택할 수 있습니다. 월(`month_of_year`, 1~12)과 계절(`season`, 봄 1·여름 2·가을 3·겨울 4)은 예측 시각(KST)에서 계산합니다. 봄은 3~5월, 여름은 6~8월, 가을은 9~11월, 겨울은 12~2월입니다. 주말 여부(`is_weekend`)는 공휴일과 독립적으로 토·일요일에만 참입니다.
 

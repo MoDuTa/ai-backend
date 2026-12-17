@@ -40,6 +40,7 @@ from ai_backend.features.monthly_inputs import (
     find_month_inputs,
     read_sdot_manifest,
     station_query,
+    validate_status_sources,
 )
 from ai_backend.features.monthly_quality import inspect_quality
 from ai_backend.features.neighbor_usage import (
@@ -409,10 +410,7 @@ def build_monthly_dataset(
         if key == "srtm_elevation" or key in inputs.custom
     )
     source_hashes = {s["path"]: s["sha256"] for s in sources}
-    for path in status_files:
-        info = json.loads(pq.read_metadata(path).metadata[b"rental_status"])
-        if any(source_hashes.get(k) != v for k, v in info["sources"].items()):
-            raise ValueError(f"{path.stem} 0건 판정표와 입력 버전이 다릅니다. 다시 정제하세요.")
+    validate_status_sources(status_files, source_hashes)
     recent_info = None
     if not daejeon and (recent_key := next((key for key in selected if key in RECENT_INPUT_GROUPS), None)):
         recent_info = recent_metadata(
