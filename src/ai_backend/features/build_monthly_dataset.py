@@ -63,6 +63,7 @@ from ai_backend.features.registry import (
     REQUIRED_LABELS,
     TARGET_EVIDENCE_FILES,
 )
+from ai_backend.features.seoul_weather import GRID_GROUPS, stage_weather_fills
 from ai_backend.features.sharing_policy import srtm_local_only
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.publication import commit_directory
@@ -118,7 +119,7 @@ def write_features(
     output: Path,
     *,
     legacy: bool,
-) -> None:
+) -> dict | None:
     start, end = inputs.start, inputs.end
     files = inputs.files
     columns = [
@@ -195,12 +196,10 @@ def write_features(
         joins.append("LEFT JOIN pressure p ON p.observed_at_kst=t.observation_hour")
         columns.append("p.sea_level_pressure_hpa")
 
-    for key, dtype in (("weather", "FLOAT"), ("precipitation", "UTINYINT")):
+    grid_groups = tuple(key for key in GRID_GROUPS if key in selected)
+    for key in grid_groups:
+        dtype = "FLOAT" if key == "weather" else "UTINYINT"
         values = GROUP_OUTPUT_COLUMNS[key]
-        if key not in selected:
-            if legacy and key == "precipitation":
-                columns.append("NULL::UTINYINT AS precipitation_type")
-            continue
         projections = ", ".join(
             f"try_cast({name} AS {dtype}) AS {name}" for name in values
         )
@@ -219,7 +218,20 @@ def write_features(
             f"LEFT JOIN {key} ON {key}.observed_at=t.observation_hour "
             f"AND {key}.nx=s.nx::INTEGER AND {key}.ny=s.ny::INTEGER"
         )
-        columns.extend(f"{key}.{name}" for name in values)
+    weather_info = stage_weather_fills(db, inputs, grid_groups) if grid_groups else None
+    use_fills = bool(weather_info and weather_info["stations"])
+    if use_fills:
+        joins.append(
+            "LEFT JOIN weather_fills wf ON wf.snapshot_month=s.snapshot_month "
+            "AND wf.station_no=s.station_no AND wf.observed_at=t.observation_hour"
+        )
+    for key in grid_groups:
+        for name in GROUP_OUTPUT_COLUMNS[key]:
+            columns.append(
+                f"coalesce({key}.{name}, wf.{name}) AS {name}" if use_fills else f"{key}.{name}"
+            )
+    if legacy and "precipitation" not in selected:
+        columns.append("NULL::UTINYINT AS precipitation_type")
 
     transit = {mode: files[mode] for mode in ("bus", "subway") if mode in selected}
     if transit:
@@ -287,10 +299,8 @@ def write_features(
     )
     order = " ORDER BY s.station_no, t.prediction_at_kst"
     if not recent_keys and not neighbors:
-        db.sql(query + order, params=query_params).write_parquet(
-            str(output), compression="zstd"
-        )
-        return
+        db.sql(query + order, params=query_params).write_parquet(str(output), compression="zstd")
+        return weather_info
 
     # 최근 실적은 월 수백만 행입니다. 번호순으로 나눠 조인하고 한 파일에
     # 차례로 써서 전체 대여소를 동시에 정렬할 때의 메모리 사용을 줄입니다.
@@ -316,6 +326,7 @@ def write_features(
     finally:
         if writer is not None:
             writer.close()
+    return weather_info
 
 
 @local_job()
@@ -468,6 +479,7 @@ def build_monthly_dataset(
                 "preserve_insertion_order": False,
             }
         ) as db:
+            weather_info = None
             if daejeon:
                 station_hashes = tuple(
                     source_hashes[local_data.source_name(file, drive)]
@@ -477,7 +489,7 @@ def build_monthly_dataset(
                     db, inputs, selected, feature_path, station_hashes=station_hashes
                 )
             else:
-                write_features(db, inputs, selected, feature_path, legacy=legacy)
+                weather_info = write_features(db, inputs, selected, feature_path, legacy=legacy)
             feature_count = pq.read_metadata(feature_path).num_rows
             if not feature_count:
                 raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
@@ -571,6 +583,8 @@ def build_monthly_dataset(
                 if (recipe := inputs.custom.get(key))
             },
         }
+        if weather_info:
+            metadata["weather_fallback"] = weather_info
         if daejeon:
             metadata["region"] = region
             metadata["dc_case"] = daejeon_monthly.CASE if "dc" in selected else None

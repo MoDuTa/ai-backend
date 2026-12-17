@@ -25,6 +25,7 @@ from ai_backend.features.custom_features import (
 )
 from ai_backend.features.data_versions import checksum, dataset_checksum
 from ai_backend.features.dataset_catalog import (
+    feature_profile,
     list_datasets,
     output_profiles,
     preview_row,
@@ -39,6 +40,7 @@ from ai_backend.features.registry import (
     GROUP_OUTPUT_COLUMNS,
     HOLIDAY_FILES,
     NEARBY_TRANSIT,
+    PRECIPITATION_FILES,
     PRESSURE_FILES,
     RECENT_GROUPS,
     RECENT_USAGE,
@@ -310,6 +312,83 @@ def test_selected_features_use_only_available_sources(work_dir: Path) -> None:
     with pytest.raises(ValueError, match="주변 버스"):
         build_monthly_dataset(drive, out, "2024-05", ("bus",), progress=stages.append)
     assert stages == [BuildStage.INPUTS]
+
+
+@pytest.mark.parametrize(
+    "groups", [("weather",), ("precipitation",), ("weather", "precipitation")]
+)
+def test_seoul_weather_fills_only_missing_fields_at_the_same_hour(work_dir: Path, groups):
+    drive, out = work_dir / "drive", work_dir / "output"
+    write_fixture(drive)
+    # 1번은 6일 게시된 기준판이 적용되는 7일에 동쪽 후보에서 남쪽 후보로 바뀐다.
+    (drive / STATION_SNAPSHOTS).write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny,latitude,longitude\n"
+        "2024-04,2024-04-30,001,60,129,37.66366577,127.01242828\n"
+        "2024-04,2024-04-30,002,59,129,37.65676880,126.94200897\n"
+        "2024-04,2024-04-30,003,59,127,37.55,126.94\n"
+        "2024-04,2024-04-30,004,60,129,,\n"
+        "2024-05,2024-05-06,001,60,129,37.64967346,127.01345062\n",
+        encoding="utf-8",
+    )
+    with gzip.open(drive / WEATHER_FILES.format(year=2024), "wt", encoding="utf-8") as f:
+        f.write(
+            "observed_at_kst,nx,ny,temperature_c,precipitation_1h_mm,relative_humidity_pct,wind_speed_ms\n"
+            "2024-05-06T22:00:00+09:00,60,129,0,0,,1\n"
+            "2024-05-06T22:00:00+09:00,61,129,8,3,82,2\n"
+            "2024-05-06T22:00:00+09:00,59,128,9,2,70,3\n"
+            "2024-05-06T23:00:00+09:00,60,128,10,1,80,4\n"
+            "2024-05-06T23:00:00+09:00,61,129,20,1,60,5\n"
+        )
+    with gzip.open(
+        fixture_path(drive, PRECIPITATION_FILES.format(year=2024)), "wt", encoding="utf-8"
+    ) as f:
+        f.write(
+            "observed_at_kst,nx,ny,precipitation_type\n"
+            "2024-05-06T22:00:00+09:00,60,129,0\n"
+            "2024-05-06T22:00:00+09:00,61,129,3\n"
+            "2024-05-06T22:00:00+09:00,59,128,2\n"
+            "2024-05-06T23:00:00+09:00,60,128,1\n"
+        )
+    build_monthly_dataset(drive, out, "2024-05", groups)
+    folder = out / feature_profile(groups) / "2024-05"
+    path = folder / "features.parquet"
+    fields = [name for group in groups for name in GROUP_OUTPUT_COLUMNS[group]]
+    assert set(pq.read_schema(path).names) == set(GROUP_OUTPUT_COLUMNS["stations"]) | set(fields)
+    rows = duckdb.sql(
+        f"""SELECT station_no, nx, ny, {", ".join(fields)} FROM read_parquet(?)
+            WHERE prediction_at_kst IN ('2024-05-06 23:50','2024-05-07 00:00','2024-05-07 01:00')
+            ORDER BY prediction_at_kst, station_no""",
+        params=[str(path)],
+    ).fetchall()
+    expected = [
+        ("1", 60, 129, 0, 0, 82, 1, 0),
+        ("2", 59, 129, 9, 2, 70, 3, 2),
+        ("3", 59, 127, None, None, None, None, None),
+        ("4", 60, 129, 0, 0, None, 1, 0),
+        ("1", 60, 129, 10, 1, 80, 4, 1),
+        ("1", 60, 129, None, None, None, None, None),
+    ]
+    assert rows == [
+        row[:3] + (row[3:7] if "weather" in groups else ())
+        + (row[7:] if "precipitation" in groups else ()) for row in expected
+    ]
+    meta = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    mappings = meta["weather_fallback"]["stations"]
+    assert [(m["weather_source_nx"], m["weather_source_ny"]) for m in mappings] == [
+        (61, 129), (59, 128), (60, 128)
+    ]
+    assert mappings[0]["imputed_hours"] == {
+        name: int(name == "relative_humidity_pct") for name in fields
+    }
+    assert mappings[2]["imputed_hours"] == dict.fromkeys(fields, 1)
+    request = WorkflowRequest(
+        str(drive), str(out), str(work_dir / "models"), str(work_dir / "tracking"),
+        ("2024-05",), "2024-06", "2024-06", groups, True, 1,
+    )
+    matching_sources(request, "2024-05", meta)
+    del meta["weather_fallback"]
+    with pytest.raises(ValueError, match="인접 격자 기준"):
+        matching_sources(request, "2024-05", meta)
 
 
 def test_rental_profile_uses_only_prior_observations_and_selected_columns(

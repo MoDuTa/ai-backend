@@ -39,6 +39,7 @@ from ai_backend.features.registry import (
     REQUIRED_LABELS,
     SDOT_FEATURE_FILE,
 )
+from ai_backend.features.seoul_weather import GRID_GROUPS, WEATHER_POLICY
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
@@ -225,16 +226,13 @@ def month_folder(request: WorkflowRequest, month: str) -> Path:
 
 
 def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> None:
-    if (
-        "pressure" in request.features
-        and manifest.get("pressure_release") != PRESSURE_RELEASE
-    ):
-        raise ValueError(
-            f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요."
-        )
-    if (
-        manifest.get("target_basis") == ESTIMATED_TARGET_BASIS
-    ) != request.include_estimated_zeros:
+    if set(GRID_GROUPS).intersection(request.features):
+        fallback = manifest.get("weather_fallback")
+        if not isinstance(fallback, dict) or fallback.get("policy") != WEATHER_POLICY:
+            raise ValueError(f"{month} 기존 학습셋의 인접 격자 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
+    if "pressure" in request.features and manifest.get("pressure_release") != PRESSURE_RELEASE:
+        raise ValueError(f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
+    if (manifest.get("target_basis") == ESTIMATED_TARGET_BASIS) != request.include_estimated_zeros:
         raise ValueError(f"{month} 기존 학습셋의 추정 0건 포함 여부가 요청과 다릅니다.")
     drive = Path(request.drive)
     inputs = find_month_inputs(
