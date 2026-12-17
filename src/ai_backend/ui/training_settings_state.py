@@ -40,6 +40,56 @@ class TrainingSettingsState:
         self._drafts: dict[str, dict[str, object]] = {}
         self._recommendations: dict[str, tuple[dict, dict]] = {}
 
+    def tab_snapshot(self) -> dict:
+        """Keep editable inputs only. A recommended trial needs its original Study."""
+        result = {"algorithm": self.algorithm, "mode": self.mode}
+        if self.recommendation:
+            result["mode"] = "default"
+            result["reload_trial"] = True
+        elif self.mode == "custom":
+            result["custom"] = self.resolved()
+        elif self.mode == "optuna":
+            result["trials"] = str(self.trial_input)
+            result["objectives"] = self.tuning_draft["objectives"]
+            result["bounds"] = {
+                key: [spec["low"], spec["high"]]
+                for key, spec in self.active_tuning_ranges().items()
+            }
+        return result
+
+    @classmethod
+    def from_tab(cls, values: dict) -> "TrainingSettingsState":
+        state = cls()
+        state.set_algorithm(values.get("algorithm", state.algorithm))
+        state.set_mode(values.get("mode", state.mode))
+        if state.mode == "custom":
+            custom = values.get("custom")
+            if not isinstance(custom, dict) or any(
+                type(v) not in (str, float, int, bool) for v in custom.values()
+            ):
+                raise ValueError("저장된 학습 설정 형식 오류")
+            state.load_trial(state.algorithm, custom)
+        elif state.mode == "optuna":
+            state.trial_input = values.get("trials", "20")
+            _ = state.trial_count
+            draft = state.tuning_draft
+            losses = values.get("objectives", draft["objectives"])
+            bounds = values.get("bounds", {})
+            if not isinstance(losses, list) or not isinstance(bounds, dict):
+                raise ValueError("저장된 탐색 설정 형식 오류")
+            draft["objectives"] = losses
+            for key, pair in bounds.items():
+                if (
+                    key not in draft["ranges"]
+                    or not isinstance(pair, list)
+                    or len(pair) != 2
+                    or any(type(v) not in (str, int, float) for v in pair)
+                ):
+                    raise ValueError("저장된 탐색 범위 형식 오류")
+                draft["ranges"][key].update(low=pair[0], high=pair[1])
+            state.tuning_space()
+        return state
+
     @property
     def recommendation(self) -> tuple[dict, dict] | None:
         if self.mode == "custom":

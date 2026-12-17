@@ -1,7 +1,7 @@
 """Admit one dashboard job at a time and retain the latest manual training status."""
 
 import logging
-from asyncio import Task
+from asyncio import Task, create_task
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
@@ -24,8 +24,53 @@ class TrainingStatus:
     running: bool = True
 
 
+class EvaluationJob:
+    """One independent evaluation slot per local dashboard process."""
+
+    def __init__(self):
+        self.task: Task | None = None
+        self.message = ""
+        self.label = ""
+
+    @property
+    def running(self) -> bool:
+        return self.task is not None and not self.task.done()
+
+    def start(self, label: str, evaluate: Callable) -> Task | None:
+        if self.running:
+            return None
+        self.label = label
+        self.message = "검증을 준비하는 중"
+
+        def progress(message: str):
+            self.message = message
+
+        async def execute():
+            try:
+                result = await run.io_bound(evaluate, progress=progress)
+            except Exception:
+                self.message = "검증 실패 · 실행 기록 확인 필요"
+                raise
+            self.message = f"검증 완료 · {result['evaluation_id']}"
+            if warning := result.get("record_warning"):
+                self.message += f" · 로컬 결과 저장됨 · {warning}"
+            else:
+                self.message += " · 모델 새로고침으로 결과 확인"
+            return result
+
+        self.task = create_task(execute(), name="model-c-evaluation")
+        self.task.add_done_callback(self._clear_task)
+        return self.task
+
+    def _clear_task(self, task: Task) -> None:
+        if self.task is task:
+            self.task = None
+
+
 class TrainingJob:
     def __init__(self) -> None:
+        self.evaluation = EvaluationJob()
+        self.workflow_id: str | None = None
         self._status: TrainingStatus | None = None
         self._lock = Lock()
         self._task: Task[None] | None = None
@@ -52,6 +97,7 @@ class TrainingJob:
 
     def _clear_task(self, task: Task[None]) -> None:
         if self._task is task:
+            self.workflow_id = None
             self._task = None
 
     @property

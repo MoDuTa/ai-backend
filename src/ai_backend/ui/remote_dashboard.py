@@ -5,6 +5,7 @@ import os
 from collections.abc import Callable
 from datetime import timedelta, timezone
 from functools import partial
+from hashlib import sha256
 
 from nicegui import app, run, ui
 from pydantic import ValidationError
@@ -14,7 +15,9 @@ from ai_backend.drive.job_schema import Training, consecutive
 from ai_backend.drive.training_requests import TrainingService, worker_ids
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
+from ai_backend.ui.connection import RECONNECT_SECONDS, logger, watch_connection
 from ai_backend.ui.remote_auth import RemoteAuth
+from ai_backend.ui.tab_state import TabState
 
 KST = timezone(timedelta(hours=9))
 STATES = {
@@ -88,7 +91,13 @@ def history_rows(records):
                     ui.label(status.run_id)
 
 
-def dashboard(service: TrainingService, current_operator: Callable[[], str]):
+def dashboard(
+    service: TrainingService,
+    current_operator: Callable[[], str],
+    *,
+    state: TabState | None = None,
+    allow_submission: bool = True,
+):
     # 세션 만료나 다른 탭의 로그아웃 이후에는 열린 화면에서도 요청할 수 없다.
     email = current_operator()
 
@@ -97,11 +106,18 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             raise DriveError("계정이 변경되었습니다. 새로 로그인하세요.")
         return await run.io_bound(function, *args)
 
+    watch_connection()
     ui.colors(primary="#087765")
     ui.add_head_html(STYLE)
     catalog = {}
     busy = False
     pending = None
+    unconfirmed = state.string("unconfirmed") if state else ""
+    restore_draft = (
+        (state.string("profile"), state.months("train"), state.months("validate"))
+        if state and not unconfirmed
+        else None
+    )
 
     def update_form():
         months = catalog.get(profile.value, ())
@@ -114,8 +130,14 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
         )
         if not service.workers:
             hint.set_text("실행 PC를 선택하려면 서버의 MODUTA_WORKER_IDS를 설정하세요.")
+        elif unconfirmed:
+            hint.set_text(f"등록 여부 확인 중 · {unconfirmed} · 이력을 새로고침하세요.")
         elif pending:
             hint.set_text(f"등록 여부를 확인할 요청 · {pending.job_id}")
+        elif not worker.value:
+            hint.set_text(
+                "저장한 실행 PC를 사용할 수 없습니다. 실행 PC를 다시 선택하세요."
+            )
         elif train.value and validate.value and max(train.value) >= min(validate.value):
             hint.set_text("검증 월은 마지막 학습 월보다 뒤여야 합니다.")
         elif validate.value and not consecutive(sorted(validate.value)):
@@ -127,9 +149,16 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
         else:
             hint.set_text("공유 Drive에 있는 학습셋을 선택하세요.")
         submit.set_text("같은 요청 다시 확인" if pending else "학습 요청 등록")
-        submit.set_enabled(not busy and (pending is not None or can_send))
+        submit.set_enabled(
+            allow_submission
+            and not busy
+            and not unconfirmed
+            and (pending is not None or can_send)
+        )
+        discard.set_visibility(bool(unconfirmed))
+        discard.set_enabled(not busy)
         for control in controls:
-            control.set_enabled(not busy and pending is None)
+            control.set_enabled(not busy and not unconfirmed and pending is None)
         reload_data.set_enabled(not busy and pending is None)
         reload_jobs.set_enabled(not busy and bool(worker.value))
 
@@ -139,7 +168,16 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
         validate.set_options(options, value=[])
         update_form()
 
+    def discard_check():
+        nonlocal unconfirmed
+        if busy or not unconfirmed:
+            return
+        feedback.set_text(f"확인 종료 · {unconfirmed} · 기존 요청은 취소되지 않습니다.")
+        unconfirmed = ""
+        update_form()
+
     async def refresh_jobs():
+        nonlocal unconfirmed
         selected = worker.value
         if not selected:
             return
@@ -152,6 +190,15 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 jobs.clear()
                 with jobs:
                     history_rows(records)
+                if unconfirmed and any(
+                    req.job_id == unconfirmed
+                    and req.worker_id == selected
+                    and req.operator_id == email
+                    and req.kind == "train"
+                    for req, _ in records
+                ):
+                    feedback.set_text(f"기존 요청 등록 확인 · {unconfirmed}")
+                    unconfirmed = ""
         except (DriveError, ValidationError) as exc:
             if selected == worker.value:
                 jobs.clear()
@@ -163,13 +210,20 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                     ).classes("text-negative")
 
     async def refresh(*, datasets=False):
-        nonlocal busy, catalog
+        nonlocal busy, catalog, restore_draft
         if busy:
             return
         busy = True
         update_form()
         try:
             if datasets:
+                # 연속 실패 시 비워진 폼으로 마지막 유효한 선택을 덮어쓰지 않는다.
+                if restore_draft is None:
+                    restore_draft = (
+                        profile.value,
+                        list(train.value or []),
+                        list(validate.value or []),
+                    )
                 connection.set_text("공유 학습셋 확인 중")
                 try:
                     catalog = await authorized_io(service.datasets)
@@ -179,16 +233,24 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                         else "선택할 공유 학습셋이 없습니다."
                     )
                 except DriveError as exc:
+                    logger.warning("원격 Drive 학습셋 조회 실패")
                     catalog = {}
+                    profile.set_options({}, value=None)
+                    select_profile()
                     connection.set_text(str(exc))
+                    await refresh_jobs()
+                    return
                 options = {key: profile_label(key) for key in catalog}
+                previous, training, validation = restore_draft
+                restore_draft = None
                 selected = (
-                    profile.value
-                    if profile.value in options
-                    else next(iter(options), None)
+                    previous if previous in options else next(iter(options), None)
                 )
                 profile.set_options(options, value=selected)
                 select_profile()
+                if selected and selected == previous:
+                    for field, months in ((train, training), (validate, validation)):
+                        field.set_value(sorted(set(months).intersection(field.options)))
             await refresh_jobs()
         finally:
             busy = False
@@ -213,6 +275,13 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 pending = await authorized_io(
                     service.prepare, worker.value, email, training
                 )
+            if state and not await state.save_confirmed(
+                {"worker": pending.worker_id, "unconfirmed": pending.job_id}
+            ):
+                feedback.set_text(
+                    "요청 ID 저장을 확인하지 못해 게시하지 않았습니다. 다시 확인하세요."
+                )
+                return
             await authorized_io(service.publish, pending)
             feedback.set_text(f"등록 완료 · {pending.job_id}")
             pending = None
@@ -280,6 +349,9 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             submit = ui.button("학습 요청 등록", icon="send", on_click=send).classes(
                 "w-full"
             )
+            discard = ui.button(
+                "이력 확인 종료 후 빈 양식 열기", on_click=discard_check
+            ).props("flat")
             feedback = ui.label().classes("text-sm font-medium")
             ui.label(
                 "요청은 Drive에 저장됩니다. 선택한 PC에서 Worker가 실행되어야 학습이 시작됩니다."
@@ -294,6 +366,37 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             if not service.workers:
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")
     controls = [worker, title, profile, train, validate, algorithm]
+    if not allow_submission:
+        feedback.set_text(
+            "탭의 이전 요청을 확인하지 못했습니다. 이력을 확인하고 페이지를 새로고침하세요."
+        )
+    if state:
+        if "worker" in state.values:
+            saved_worker = state.string("worker")
+            worker.set_value(saved_worker if saved_worker in service.workers else None)
+        if state.string("algorithm") in ALGORITHM_LABELS:
+            algorithm.set_value(state.string("algorithm"))
+        title.set_value(state.string("title")[:RUN_TITLE_LIMIT])
+
+        def snapshot():
+            if busy or pending or unconfirmed:
+                return None
+            # 조회 실패로 비워진 선택 대신 재조회용 초안과 현재 편집값을 함께 저장한다.
+            selected, training, validation = restore_draft or (
+                profile.value,
+                train.value,
+                validate.value,
+            )
+            return {
+                "worker": worker.value,
+                "algorithm": algorithm.value,
+                "title": title.value,
+                "profile": selected,
+                "train": training,
+                "validate": validation,
+            }
+
+        state.track(snapshot)
     worker.on_value_change(refresh)
     profile.on_value_change(select_profile)
     for field in (train, validate):
@@ -314,11 +417,17 @@ def main():
     auth.install(app)
     service = TrainingService(workers)
 
-    def page():
-        dashboard(service, partial(auth.operator, ui.context.client.request))
+    @ui.page("/", reconnect_timeout=RECONNECT_SECONDS)
+    async def page():
+        operator = partial(auth.operator, ui.context.client.request)
+        email = operator()
+        state = await TabState.read("remote." + sha256(email.encode()).hexdigest())
+        if operator() == email:
+            dashboard(
+                service, operator, state=state, allow_submission=state is not None
+            )
 
     ui.run(
-        page,
         host="0.0.0.0" if auth.secure else "127.0.0.1",
         access_log=False,
         port=args.port,

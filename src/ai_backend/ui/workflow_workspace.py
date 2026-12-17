@@ -157,6 +157,7 @@ def workflow_workspace(
             ui.html("<h2>실행 기록</h2>").classes("catalog-title")
             jobs = (
                 ui.select({}, label="워크플로우")
+                .mark("workflow-record")
                 .props("outlined dense")
                 .classes("w-full")
             )
@@ -266,18 +267,21 @@ def workflow_workspace(
         try:
             await shield(task)
         finally:
-            draw()
+            if not feedback.is_deleted:
+                draw()
 
     async def execute(job: WorkflowRecord) -> None:
+        training_job.workflow_id = job.id
         reload(job.id)
         feedback.set_text("Prefect 실행을 준비하는 중")
         try:
             output = await run.io_bound(execute_workflow, job)
-            if output is not None:
+            if output is not None and not feedback.is_deleted:
                 feedback.set_text(f"워크플로우 완료 · {output}")
                 on_completed()
         except (OSError, ValueError, RuntimeError) as exc:
-            feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
+            if not feedback.is_deleted:
+                feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
 
     async def create_and_execute(request: WorkflowRequest) -> None:
         try:
@@ -369,5 +373,5 @@ def workflow_workspace(
     resume.on_click(resume_workflow)
     jobs.on_value_change(draw)
     ui.timer(1, draw)
-    reload()
+    reload(training_job.workflow_id)
     return refresh_features

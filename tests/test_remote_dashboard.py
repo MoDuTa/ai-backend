@@ -248,3 +248,335 @@ def test_logout_during_prepare_blocks_publication(queue, monkeypatch):
             assert not queue.requests
 
     asyncio.run(interact())
+
+
+def test_remote_draft_filters_unavailable_months_without_submitting(queue):
+    from ai_backend.ui.tab_state import TabState
+
+    async def scenario():
+        page = partial(
+            dashboard,
+            TrainingService(("desktop", "laptop")),
+            lambda: "member@example.com",
+            state=TabState(
+                "remote.test",
+                {
+                    "worker": "laptop",
+                    "profile": PROFILE,
+                    "train": ["2024-01", "2022-03"],
+                    "validate": ["2024-03"],
+                },
+            ),
+        )
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.", retries=50)
+            [worker] = user.find(kind=ui.select, content="실행 PC").elements
+            [train] = user.find(marker="request-train").elements
+            [validate] = user.find(marker="request-validate").elements
+            assert worker.value == "laptop"
+            assert train.value == ["2024-01"] and validate.value == ["2024-03"]
+            assert not queue.requests
+
+    asyncio.run(scenario())
+
+
+def test_retry_restores_once_and_requires_replacement_worker(queue, monkeypatch):
+    from ai_backend.ui.tab_state import TabState
+
+    service = TrainingService(("desktop",))
+    attempts = 0
+
+    def datasets():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise DriveError("조회 지연")
+        return {"other": MONTHS, PROFILE: MONTHS}
+
+    monkeypatch.setattr(service, "datasets", datasets)
+    state = TabState(
+        "remote.test",
+        {
+            "worker": "removed",
+            "profile": PROFILE,
+            "train": ["2024-01"],
+            "validate": ["2024-03"],
+        },
+    )
+
+    async def scenario():
+        async with user_simulation(
+            partial(dashboard, service, lambda: "a@example.com", state=state)
+        ) as user:
+            await user.open("/")
+            await user.should_see("조회 지연")
+            refresh = user.find(kind=ui.button, content="학습셋 새로고침")
+            refresh.click()
+            await user.should_see("피처 조합 2개")
+            [worker] = user.find(kind=ui.select, content="실행 PC").elements
+            [submit] = user.find(kind=ui.button, content="학습 요청 등록").elements
+            [train] = user.find(marker="request-train").elements
+            [profile] = user.find(kind=ui.select, content="피처 조합").elements
+            assert worker.value is None and not submit.enabled
+            assert train.value == ["2024-01"] and profile.value == PROFILE
+            with user:
+                worker.set_value("desktop")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            assert submit.enabled
+            with user:
+                train.set_value(["2024-02"])
+            refresh.click()
+            for _ in range(50):
+                await asyncio.sleep(0.02)
+                if attempts == 3 and submit.enabled:
+                    break
+            assert attempts == 3 and train.value == ["2024-02"] and submit.enabled
+            assert not queue.requests
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("recovered", "expected_train", "expected_validate"),
+    [
+        ({PROFILE: MONTHS}, ["2024-02"], ["2024-03"]),
+        ({PROFILE: MONTHS[:2]}, ["2024-02"], []),
+        ({"features-base": MONTHS}, [], []),
+    ],
+)
+def test_repeated_refresh_failures_keep_latest_selection(
+    queue, monkeypatch, recovered, expected_train, expected_validate
+):
+    from ai_backend.ui.tab_state import TabState
+
+    service = TrainingService(("desktop",))
+    responses = iter(
+        [{"features-base": MONTHS, PROFILE: MONTHS}, None, None, recovered]
+    )
+
+    failures = iter(["첫 조회 실패", "두 번째 조회 실패"])
+
+    def datasets():
+        result = next(responses)
+        if result is None:
+            raise DriveError(next(failures))
+        return result
+
+    monkeypatch.setattr(service, "datasets", datasets)
+    draft = TabState("remote.test", {"profile": "features-base", "train": ["2024-01"]})
+
+    async def scenario():
+        page = partial(dashboard, service, lambda: "member@example.com", state=draft)
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            [profile] = user.find(kind=ui.select, content="피처 조합").elements
+            [train] = user.find(marker="request-train").elements
+            [validate] = user.find(marker="request-validate").elements
+            [submit] = user.find(kind=ui.button, content="학습 요청 등록").elements
+            refresh = user.find(kind=ui.button, content="학습셋 새로고침")
+            with user:
+                profile.set_value(PROFILE)
+                train.set_value(["2024-02"])
+                validate.set_value(["2024-03"])
+            assert submit.enabled
+            for message in ("첫 조회 실패", "두 번째 조회 실패"):
+                refresh.click()
+                await user.should_see(message)
+                await user.should_see("이 PC에 등록된 요청이 없습니다.")
+                assert not submit.enabled
+            refresh.click()
+            await user.should_see("피처 조합 1개")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            assert profile.value == next(iter(recovered))
+            assert train.value == expected_train and validate.value == expected_validate
+            assert submit.enabled == bool(expected_train and expected_validate)
+            assert not queue.requests
+
+    asyncio.run(scenario())
+
+
+def test_lost_publish_response_reopens_by_id_without_resubmission(queue, monkeypatch):
+    import json
+
+    from ai_backend.ui.tab_state import TabState
+
+    queue.lose_response = True
+    service = TrainingService(("desktop",))
+    saved = {
+        "worker": "desktop",
+        "profile": PROFILE,
+        "train": ["2024-01"],
+        "validate": ["2024-02"],
+    }
+    attempts = []
+    original = ui.run_javascript
+
+    async def confirm(code, timeout):
+        assert timeout == 5
+        assert not queue.requests
+        if not attempts:
+            attempts.append(code)
+            raise TimeoutError
+        assert code == attempts[0]
+        data, _ = json.JSONDecoder().raw_decode(code.split(", ", 1)[1])
+        saved.clear()
+        saved.update(json.loads(data))
+        return True
+
+    def javascript(code, **kwargs):
+        if "return sessionStorage.getItem" in code:
+            return confirm(code, **kwargs)
+        return original(code, **kwargs)
+
+    monkeypatch.setattr(ui, "run_javascript", javascript)
+
+    def page():
+        dashboard(
+            service, lambda: "member@example.com", state=TabState("test", saved.copy())
+        )
+
+    async def scenario():
+        async with user_simulation(page) as user:
+            client = await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            user.find(kind=ui.button, content="학습 요청 등록").click()
+            await user.should_see("게시하지 않았습니다")
+            assert not queue.requests
+            user.find(kind=ui.button, content="같은 요청 다시 확인").click()
+            await user.should_see("응답이 끊겼습니다.")
+            [job_id] = queue.requests
+            assert saved == {"worker": "desktop", "unconfirmed": job_id}
+            client.delete()
+            await user.open("/")
+            await user.should_see(f"기존 요청 등록 확인 · {job_id}")
+            [submit] = user.find(kind=ui.button, content="학습 요청 등록").elements
+            assert not submit.enabled and list(queue.requests) == [job_id]
+
+    asyncio.run(scenario())
+
+
+def test_unknown_request_keeps_form_locked_until_explicit_discard(queue):
+    from ai_backend.ui.tab_state import TabState
+
+    state = TabState(
+        "test",
+        {
+            "unconfirmed": "job-missing1234",
+            "worker": "desktop",
+            "profile": PROFILE,
+            "train": ["2024-01"],
+            "validate": ["2024-02"],
+        },
+    )
+
+    async def scenario():
+        page = partial(
+            dashboard,
+            TrainingService(("desktop",)),
+            lambda: "member@example.com",
+            state=state,
+        )
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            await user.should_see("job-missing1234")
+            [train] = user.find(marker="request-train").elements
+            assert not train.enabled and not train.value
+            user.find(kind=ui.button, content="이력 확인 종료 후 빈 양식 열기").click()
+            await user.should_see("기존 요청은 취소되지 않습니다")
+            assert train.enabled and not train.value and not queue.requests
+
+    asyncio.run(scenario())
+
+
+def test_unreadable_tab_allows_history_only(queue):
+    async def scenario():
+        page = partial(
+            dashboard,
+            TrainingService(("desktop",)),
+            lambda: "member@example.com",
+            allow_submission=False,
+        )
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            await user.should_see("이전 요청을 확인하지 못했습니다")
+            [train] = user.find(marker="request-train").elements
+            [validate] = user.find(marker="request-validate").elements
+            with user:
+                train.set_value(["2024-01"])
+                validate.set_value(["2024-02"])
+            [submit] = user.find(kind=ui.button, content="학습 요청 등록").elements
+            assert not submit.enabled and not queue.requests
+
+    asyncio.run(scenario())
+
+
+def test_outage_edits_survive_reload_with_last_valid_months(queue, monkeypatch):
+    from ai_backend.ui.tab_state import TabState
+
+    service = TrainingService(("desktop", "laptop"))
+    outage = False
+    saved = {}
+    snapshots = []
+
+    def datasets():
+        if outage:
+            raise DriveError("학습셋 조회 실패")
+        return {"features-base": MONTHS, PROFILE: MONTHS}
+
+    def page():
+        dashboard(
+            service, lambda: "member@example.com", state=TabState("remote.test", saved)
+        )
+
+    monkeypatch.setattr(service, "datasets", datasets)
+    monkeypatch.setattr(
+        TabState, "track", lambda self, snapshot: snapshots.append(snapshot)
+    )
+
+    async def scenario():
+        nonlocal outage
+        async with user_simulation(page) as user:
+            client = await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            with user:
+                [profile] = user.find(kind=ui.select, content="피처 조합").elements
+                profile.set_value(PROFILE)
+                [train] = user.find(marker="request-train").elements
+                [validate] = user.find(marker="request-validate").elements
+                train.set_value(["2024-02"])
+                validate.set_value(["2024-03"])
+            outage = True
+            user.find(kind=ui.button, content="학습셋 새로고침").click()
+            await user.should_see("학습셋 조회 실패")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            with user:
+                [worker] = user.find(kind=ui.select, content="실행 PC").elements
+                [algorithm] = user.find(kind=ui.select, content="알고리즘").elements
+                [title] = user.find(kind=ui.input, content="실행 제목").elements
+                worker.set_value("laptop")
+                algorithm.set_value("catboost")
+                title.set_value("장애 중 수정")
+            await asyncio.sleep(0)
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            draft = snapshots[-1]()
+            assert draft is not None
+            saved.update(draft)
+            client.delete()
+            outage = False
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            assert snapshots[-1]() == {
+                "worker": "laptop",
+                "algorithm": "catboost",
+                "title": "장애 중 수정",
+                "profile": PROFILE,
+                "train": ["2024-02"],
+                "validate": ["2024-03"],
+            }
+            assert not queue.requests
+
+    asyncio.run(scenario())

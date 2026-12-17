@@ -230,3 +230,34 @@ def test_loading_a_recommendation_restores_all_native_settings(algorithm, overri
     assert state.recommendation == source
     state.reset()
     assert state.recommendation is None
+
+
+@pytest.mark.parametrize("algorithm", TRAINING_ALGORITHMS)
+@pytest.mark.parametrize("mode", ["custom", "optuna"])
+def test_tab_settings_round_trip(algorithm, mode):
+    state = TrainingSettingsState()
+    state.set_algorithm(algorithm)
+    state.set_mode(mode)
+    if mode == "optuna":
+        state.trial_input = "37"
+        spec = next(iter(state.active_tuning_ranges().values()))
+        spec["high"] = str(spec["low"])
+    restored = TrainingSettingsState.from_tab(
+        json.loads(json.dumps(state.tab_snapshot()))
+    )
+    assert restored.algorithm == algorithm and restored.mode == mode
+    if mode == "optuna":
+        assert restored.trial_count == 37
+        assert restored.tuning_space() == state.tuning_space()
+    else:
+        assert restored.resolved() == state.resolved()
+
+
+def test_tab_cannot_restore_unverified_study_or_invalid_bounds():
+    state = TrainingSettingsState()
+    state.load_trial("lightgbm", state.resolved(), source=({}, {}))
+    assert TrainingSettingsState.from_tab(state.tab_snapshot()).mode == "default"
+    with pytest.raises(ValueError):
+        TrainingSettingsState.from_tab(
+            {"mode": "optuna", "bounds": {"missing": [0, 1]}}
+        )
