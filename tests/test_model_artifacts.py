@@ -1,0 +1,122 @@
+"""타깃 저장 중단·손상 및 최종 실행 게시 경계를 검증한다."""
+
+import json
+from hashlib import sha256
+from pathlib import Path
+
+import pytest
+from test_model_c_training import make_training_fixture
+
+from ai_backend.training.model_artifacts import ModelArtifacts
+from ai_backend.training.model_catalog import list_model_runs
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON
+from ai_backend.training.train_model_c import Selection, train_model_c
+
+RUN_ID = "run-20261217-112233-abcdef01"
+
+
+def test_interrupted_run_remains_private_and_retry_is_isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, _ = make_training_fixture(tmp_path)
+    models = tmp_path / "한글 모델"
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    args = (
+        datasets,
+        models,
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+    )
+    options = {"tracking_dir": tmp_path / "tracking", "run_id": RUN_ID, "rounds": 1}
+
+    def interrupt(event):
+        if event.stage == "fit" and event.fitted == 2:
+            raise RuntimeError("두 모델 후 중단")
+
+    with pytest.raises(RuntimeError, match="두 모델 후 중단"):
+        train_model_c(*args, **options, share_drive=drive, progress=interrupt)
+
+    assert list_model_runs(models, drive) == ([], 0)
+    assert not list(drive.iterdir())
+    (marker,) = (models / ".partial").glob("*/progress.json")
+    before = marker.read_bytes()
+    progress = json.loads(before)
+    assert progress["manifest"]["run_id"] == RUN_ID
+    assert tuple(progress["completed"]) == DEFAULT_HORIZON.targets[:2]
+    for entry in progress["completed"].values():
+        content = (marker.parent / "bundle" / entry["filename"]).read_bytes()
+        assert len(content) == entry["size_bytes"] > 0
+        assert sha256(content).hexdigest() == entry["sha256"]
+
+    # 동일 ID 재시도에도 이전 파일을 덮어쓰거나 손상된 파일을 섞지 않는다.
+    first = next((marker.parent / "bundle").glob("*.txt"))
+    first.write_bytes(b"old")
+    saved = train_model_c(*args, **options)
+    assert first.read_bytes() == b"old"
+    assert marker.read_bytes() == before
+    assert list((models / ".partial").iterdir()) == [marker.parent]
+    assert saved == models / RUN_ID
+    assert not (saved / "progress.json").exists()
+    manifest = json.loads((saved / "manifest.json").read_text(encoding="utf-8"))
+    assert tuple(manifest["models"]) == DEFAULT_HORIZON.targets
+    for target, filename in manifest["models"].items():
+        assert (
+            sha256((saved / filename).read_bytes()).hexdigest()
+            == manifest["model_sha256"][target]
+        )
+
+
+def test_corruption_before_publication_blocks_sharing(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, _ = make_training_fixture(tmp_path)
+    models = tmp_path / "models"
+    drive = tmp_path / "drive"
+    drive.mkdir()
+
+    def corrupt(event):
+        if event.stage == "save":
+            path = next((models / ".partial").glob("*/bundle/*.txt"))
+            original = path.read_bytes()
+            path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+
+    with pytest.raises(ValueError, match="모델 파일이 변경"):
+        train_model_c(
+            datasets,
+            models,
+            Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+            tracking_dir=tmp_path / "tracking",
+            share_drive=drive,
+            rounds=1,
+            progress=corrupt,
+        )
+    assert list_model_runs(models, drive) == ([], 0)
+    assert not list(drive.iterdir())
+
+
+def test_failed_write_never_marks_target_complete(tmp_path, monkeypatch):
+    artifacts = ModelArtifacts(
+        tmp_path, {"run_id": RUN_ID, "algorithm": "lightgbm"}, DEFAULT_HORIZON
+    )
+
+    class Model:
+        def model_to_string(self):
+            return "test model"
+
+    first, second = DEFAULT_HORIZON.targets[:2]
+    artifacts.save(first, Model())
+    marker = artifacts.folder / "progress.json"
+    before = marker.read_bytes()
+    replace = Path.replace
+
+    def fail_marker(path, destination):
+        if destination == marker:
+            raise OSError("기록 실패")
+        return replace(path, destination)
+
+    monkeypatch.setattr(Path, "replace", fail_marker)
+    with pytest.raises(OSError, match="기록 실패"):
+        artifacts.save(second, Model())
+    assert marker.read_bytes() == before
+    assert tuple(artifacts.completed) == (first,)
+    assert not (artifacts.folder / "progress.tmp").exists()
+    with pytest.raises(ValueError, match="저장하지 않은"):
+        artifacts.verified_manifest()

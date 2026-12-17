@@ -28,7 +28,8 @@ ai-backend/
 │  │  ├─ model_catalog.py        # 로컬·공유 Drive 모델 실행 탐색
 │  │  ├─ run_history.py          # 로컬 MLflow 실행 기록과 Drive 공유
 │  │  ├─ evaluate_model_c.py     # 저장된 모델로 월별 데이터 재검증
-│  │  ├─ train_model_c.py        # 모델 C 학습·검증과 파일 저장
+│  │  ├─ train_model_c.py        # 모델 C 학습·검증
+│  │  ├─ model_artifacts.py      # 타깃별 중간 저장·무결성 확인과 실행 폴더 확정
 │  │  ├─ worker_model.py         # 공유 입력 버전 확인, 모델 C 실행과 결과 게시
 │  │  ├─ study_sharing.py        # 완료 Study의 Drive 게시·검증·조회
 │  │  ├─ tuning_origin.py         # 재학습에 사용한 원본 Study·Trial 식별
@@ -427,6 +428,14 @@ CLI에서도 같은 기능을 실행할 수 있습니다. 예를 들어 기본 �
 ```powershell
 uv run --locked python -m ai_backend.training.train_model_c --profile features-base --train-months 2024-01 --validation-start 2024-02 --validation-end 2024-02
 ```
+
+#### 모델별 중간 저장
+
+네 알고리즘 모두 대여·반납 모델 하나가 완성될 때마다 모델 폴더 아래 `.partial/<실행 ID>-<시도별 임의값>/bundle/`에 저장합니다. 시도 폴더의 `progress.json`에서 학습 조건과 타깃 순서, `completed`에 기록된 파일명·바이트 수·SHA-256을 확인할 수 있습니다. 예를 들어 3번째 모델 학습 중 종료되면 1·2번째 모델 파일과 완료 기록이 남습니다.
+
+검증 후 모든 타깃의 파일 크기와 SHA-256을 다시 확인합니다. 확인을 통과하면 모델과 검증 결과를 기존 `run-*/` 폴더로 확정하고 해당 시도의 중간 기록을 정리합니다. 최종 `manifest.json`의 `models`는 기존 파일명 매핑을 유지하며 `model_sha256`에 타깃별 체크섬을 기록합니다.
+
+실패한 시도는 모델 목록과 Drive 게시에서 제외합니다. 같은 실행 ID로 다시 시도해도 이전 파일은 남아 있으므로 디스크 여유 공간을 확인하세요. 현재 자동 복원은 CatBoost의 기존 체크포인트에서만 지원합니다. Optuna 탐색 중인 후보는 중간 저장하지 않습니다.
 
 #### LightGBM 학습 설정
 

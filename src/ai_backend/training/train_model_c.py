@@ -9,7 +9,6 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import catboost as cb
@@ -31,7 +30,6 @@ from ai_backend.training.catboost_adapter import (
     CATBOOST_MISSING_TOKEN,
     catboost_scoring,
     fit_catboost_regressor,
-    save_catboost_model,
 )
 from ai_backend.training.catboost_checkpoints import (
     CatBoostCheckpoints,
@@ -42,6 +40,7 @@ from ai_backend.training.evaluation_context import (
     comparison_context,
 )
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
+from ai_backend.training.model_artifacts import ModelArtifacts
 from ai_backend.training.model_c_data import (
     parse_months,
     read_target_basis,
@@ -62,7 +61,6 @@ from ai_backend.training.random_forest_adapter import (
     fit_random_forest_regressor,
     random_forest_scoring,
 )
-from ai_backend.training.random_forest_io import save_random_forest
 from ai_backend.training.run_history import (
     HISTORY_ERRORS,
     RUN_DESCRIPTION_LIMIT,
@@ -139,8 +137,9 @@ def fit_model_c(
     threads: int | None = None,
     report: Callable[[Progress], None],
     checkpoints: CatBoostCheckpoints | None = None,
+    on_model: Callable[[str, ModelCRegressor], None] | None = None,
 ) -> dict[str, ModelCRegressor]:
-    """Fit the selected intervals without reading Drive or publishing model files."""
+    """각 모델을 학습 또는 복원한 직후 전달한다. 탐색용 학습은 저장을 생략한다."""
     if checkpoints is not None and algorithm != "catboost":
         raise ValueError(
             "CatBoost 체크포인트는 CatBoost 학습에서만 사용할 수 있습니다."
@@ -166,6 +165,8 @@ def fit_model_c(
             and (restored := checkpoints.restore(target)) is not None
         ):
             models[target] = restored
+            if on_model is not None:
+                on_model(target, restored)
             report(
                 Progress(
                     "fit",
@@ -207,6 +208,8 @@ def fit_model_c(
                     on_memory=record,
                 )
                 checkpoints.save(target, models[target])
+        if on_model is not None:
+            on_model(target, models[target])
     return models
 
 
@@ -480,12 +483,67 @@ def train_model_c(
                         horizon=data.horizon,
                     )
                 )
+            if algorithm == "catboost":
+                category_metadata = {
+                    "category_missing_token": CATBOOST_MISSING_TOKEN,
+                    "category_encoding": CATBOOST_CATEGORY_ENCODING,
+                }
+            else:
+                category_metadata = {
+                    "category_values": data.xgboost_categories
+                    if algorithm == "xgboost"
+                    else data.encoding
+                }
+
+            local_only = (
+                data.local_only
+                or tuning_local_only
+                or bool(tuning_origin and tuning_origin.get("local_only"))
+                or bool(source_study and source_study.get("local_only"))
+            )
+            manifest = {
+                "local_only": local_only,
+                "schema_version": 1,
+                "run_id": run_id,
+                "run_title": title,
+                "run_description": description,
+                "mlflow_run_id": tracking.id if tracking is not None else None,
+                "operator_id": operator.id or None,
+                "operator_name": operator.name or None,
+                "algorithm": algorithm,
+                "created_at_kst": created_at.isoformat(timespec="seconds"),
+                "profile": selection.profile,
+                "training_months": training,
+                "validation_months": validation,
+                "selection_metric": selection_metric,
+                "region": SEOUL,
+                "evaluation_kind": "training_validation",
+                "scoring_version": FLOW_SCORING_VERSION,
+                "target_basis": data.target_basis,
+                "rounds": training_settings["rounds"],
+                "training_settings": training_settings,
+                **versions,
+                "feature_columns": data.columns,
+                "categorical": data.categorical,
+                **category_metadata,
+                "training_rows": data.training_rows,
+                "datasets": references,
+                "default_training_settings": resolve_training_settings(algorithm),
+                **({"tuning_validation_months": study_months} if study_months else {}),
+                **(
+                    {"tuning_origin": tuning_origin}
+                    if tuning_origin is not None
+                    else {}
+                ),
+            }
+            artifacts = ModelArtifacts(models_dir, manifest, data.horizon)
             models = fit_model_c(
                 data,
                 algorithm=algorithm,
                 settings=training_settings,
                 report=report,
                 checkpoints=checkpoints,
+                on_model=artifacts.save,
             )
             if tracking is not None:
                 tracking.stage = "score"
@@ -508,27 +566,11 @@ def train_model_c(
                 ),
             )
 
-            if algorithm == "catboost":
-                category_metadata = {
-                    "category_missing_token": CATBOOST_MISSING_TOKEN,
-                    "category_encoding": CATBOOST_CATEGORY_ENCODING,
-                }
-            else:
-                category_metadata = {
-                    "category_values": data.xgboost_categories
-                    if algorithm == "xgboost"
-                    else data.encoding
-                }
-
         if tracking is not None:
             tracking.stage = "save"
-        report(Progress("save", "모델과 검증 결과 저장 중", len(models), 1))
-        models_dir.mkdir(parents=True, exist_ok=True)
-        publishing = temporary.enter_context(
-            TemporaryDirectory(prefix=".fit-", dir=models_dir)
-        )
-        saved = Path(publishing) / run_id
-        saved.mkdir()
+        report(Progress("save", "저장 모델 확인 및 검증 결과 저장 중", len(models), 1))
+        manifest = artifacts.verified_manifest()
+        saved = artifacts.bundle
         if (
             source_study is not None
             and tuning_origin
@@ -536,61 +578,6 @@ def train_model_c(
         ):
             # Commit the exact, portable Study revision atomically with its local model.
             save_model_study(saved, tuning_origin, source_study)
-        model_files = {}
-        for target, model in models.items():
-            if algorithm == "catboost":
-                path = saved / f"{target}.cbm"
-                save_catboost_model(model, path)
-            elif algorithm == "xgboost":
-                path = saved / f"{target}.ubj"
-                path.write_bytes(model.save_raw(raw_format="ubj"))
-            elif algorithm == "random_forest":
-                path = saved / f"{target}.skops"
-                save_random_forest(
-                    model, path, run_id, target, data.columns, data.encoding
-                )
-            else:
-                path = saved / f"{target}.txt"
-                path.write_text(model.model_to_string(), encoding="utf-8", newline="\n")
-            model_files[target] = path.name
-        local_only = (
-            data.local_only
-            or tuning_local_only
-            or bool(tuning_origin and tuning_origin.get("local_only"))
-            or bool(source_study and source_study.get("local_only"))
-        )
-        manifest = {
-            "local_only": local_only,
-            "schema_version": 1,
-            "run_id": run_id,
-            "run_title": title,
-            "run_description": description,
-            "mlflow_run_id": tracking.id if tracking is not None else None,
-            "operator_id": operator.id or None,
-            "operator_name": operator.name or None,
-            "algorithm": algorithm,
-            "created_at_kst": created_at.isoformat(timespec="seconds"),
-            "profile": selection.profile,
-            "training_months": training,
-            "validation_months": validation,
-            "selection_metric": selection_metric,
-            "region": SEOUL,
-            "evaluation_kind": "training_validation",
-            "scoring_version": FLOW_SCORING_VERSION,
-            "target_basis": data.target_basis,
-            "rounds": training_settings["rounds"],
-            "training_settings": training_settings,
-            **versions,
-            "feature_columns": data.columns,
-            "categorical": data.categorical,
-            **category_metadata,
-            "training_rows": data.training_rows,
-            "datasets": references,
-            "default_training_settings": resolve_training_settings(algorithm),
-            **({"tuning_validation_months": study_months} if study_months else {}),
-            **({"tuning_origin": tuning_origin} if tuning_origin is not None else {}),
-            "models": model_files,
-        }
         metrics = {
             "run_id": run_id,
             "profile": selection.profile,
@@ -617,7 +604,7 @@ def train_model_c(
                 tracking.stage = "save"
             else:
                 (saved / "run.json").unlink(missing_ok=True)
-        saved.rename(destination)
+        artifacts.publish(destination)
     if local_only and share_drive is not None:
         warning = warning or NOTICE
     elif share_drive is not None and warning is None:

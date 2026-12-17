@@ -12,6 +12,7 @@ from ai_backend.features.registry import GROUP_OUTPUT_COLUMNS
 from ai_backend.preprocessing import daejeon_targets
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
 from ai_backend.training.catboost_checkpoints import catboost_checkpoints
+from ai_backend.training.model_artifacts import ModelArtifacts
 from ai_backend.training.model_c_data import TARGETS
 from ai_backend.training.model_c_preparation import prepare_model_c_data
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
@@ -102,7 +103,15 @@ def test_prepare_and_fit_only_selected_intervals(tmp_path, minutes, count):
             == dict(zip(expected, counts, strict=True))
         )
         events = []
-        models = fit_model_c(data, rounds=1, threads=1, report=events.append)
+        artifacts = ModelArtifacts(
+            tmp_path, {"run_id": "test", "algorithm": "lightgbm"}, data.horizon
+        )
+        models = fit_model_c(
+            data, rounds=1, threads=1, report=events.append, on_model=artifacts.save
+        )
+        manifest = artifacts.verified_manifest()
+        assert manifest["max_minutes"] == minutes
+        assert tuple(manifest["models"]) == expected
         assert tuple(models) == expected
         assert [event.fraction for event in events] == pytest.approx(
             [value for i in range(count) for value in (i / count, (i + 1) / count)]

@@ -88,7 +88,12 @@ class CatBoostCheckpoints:
         monitor = Thread(target=sample, daemon=True)
         monitor.start()
         try:
-            yield write
+            try:
+                yield write
+            finally:
+                # 실패 기록 뒤에 늦은 메모리 샘플이 추가되지 않게 먼저 종료한다.
+                stop.set()
+                monitor.join()
         except Exception as exc:
             try:
                 write({"stage": "failed", "error": str(exc)})
@@ -97,9 +102,6 @@ class CatBoostCheckpoints:
             raise RuntimeError(
                 f"{target} · {phase} · 진단 로그 {self.log} · {exc}"
             ) from exc
-        finally:
-            stop.set()
-            monitor.join()
 
     def restore(self, target: str) -> CatBoostRegressor | None:
         model = self.folder / f"{target}.cbm"
