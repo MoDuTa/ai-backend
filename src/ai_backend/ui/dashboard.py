@@ -413,13 +413,14 @@ def dashboard(
             study, candidates, lambda: (minutes.value, label_request)
         )
 
-    def select_study_inputs(study: dict, path: str) -> None:
+    async def select_study_inputs(study: dict, path: str) -> None:
         training, validation = study["training_months"], study["validation_months"]
         draft = MonthDraft(
             set(training), training[0][:4], validation[0], validation[-1]
         )
         selection_metric.set_value(study["selection_metric"])
-        training_datasets.refresh(study["profile"], path, draft)
+        # 자동 전환이 목록 번호를 갱신한 뒤부터 사용자 변경을 감지한다.
+        await training_datasets.refresh(study["profile"], path, draft)
 
     async def restore_study_inputs() -> None:
         nonlocal busy
@@ -444,7 +445,7 @@ def dashboard(
                 and source_root == drive_at_start
                 and region_field.value == SEOUL
             ):
-                select_study_inputs(study, path)
+                await select_study_inputs(study, path)
                 ui.notify("Study와 같은 버전의 학습셋을 선택했습니다.")
         except ValueError as exc:
             ui.notify(str(exc), type="warning")
@@ -661,7 +662,7 @@ def dashboard(
                     )
                     return
                 if path != str(selected_dataset_root):
-                    select_study_inputs(study, path)
+                    await select_study_inputs(study, path)
                 dataset_root = Path(path)
                 revision = label_request
                 origin = await run.io_bound(trial_origin, study, trial["number"])
