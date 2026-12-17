@@ -157,7 +157,7 @@ def test_validation_survives_deleted_page_and_blocks_duplicates():
         calls.append(True)
         progress("검증 진행 중")
         assert release.wait(10)
-        return {"evaluation_id": "test"}
+        return {"evaluation_id": "test", "record_warning": "공유 Drive 게시 실패"}
 
     def page():
         ui.label(job.message)
@@ -180,6 +180,19 @@ def test_validation_survives_deleted_page_and_blocks_duplicates():
                 release.set()
             assert (await task)["evaluation_id"] == "test"
             assert not job.running and len(calls) == 1
+            await user.open("/")
+            await user.should_see(
+                "검증 완료 · test · 로컬 결과 저장됨 · 공유 Drive 게시 실패"
+            )
+            for warning in ("MLflow 기록·내보내기 실패", None):
+
+                def next_run(*, progress, warning=warning):
+                    return {"evaluation_id": "next", "record_warning": warning}
+
+                await job.start("다음 검증", next_run)
+                assert "검증 완료 · next" in job.message
+                assert "Drive 게시 실패" not in job.message
+                assert (warning or "모델 새로고침") in job.message
 
     asyncio.run(scenario())
 

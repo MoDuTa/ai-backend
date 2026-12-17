@@ -51,7 +51,11 @@ class EvaluationJob:
             except Exception:
                 self.message = "검증 실패 · 실행 기록 확인 필요"
                 raise
-            self.message = "검증 완료 · 모델 새로고침으로 결과 확인"
+            self.message = f"검증 완료 · {result['evaluation_id']}"
+            if warning := result.get("record_warning"):
+                self.message += f" · 로컬 결과 저장됨 · {warning}"
+            else:
+                self.message += " · 모델 새로고침으로 결과 확인"
             return result
 
         self.task = create_task(execute(), name="model-c-evaluation")
