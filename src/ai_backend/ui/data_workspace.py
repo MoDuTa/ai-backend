@@ -1037,8 +1037,10 @@ def dataset_workspace(
     ui.timer(0, initial_load, once=True)
 
     def snapshot():
-        if not ready or path_unknown or not refresh.enabled or (not connected_root and drive_field.value):
+        if not ready or not refresh.enabled:
             return None
+        if path_unknown or (not connected_root and drive_field.value):
+            return {}  # 조회 실패 후에도 Drive 외의 입력은 저장한다.
         return {"region": selected_region, "month": month_field.value, "drive": str(connected_root or "")}
 
     return snapshot

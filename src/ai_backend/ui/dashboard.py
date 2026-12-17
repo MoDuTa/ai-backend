@@ -191,6 +191,21 @@ def dashboard(
     label_request = 0
     dataset_sources: dict[str, dict[str, dict[str, tuple[Path, Path]]]] = {}
     month_draft = MonthDraft()
+    pending_shared: tuple[Path, str, MonthDraft] | None = None
+
+    def saved_months(tab: TabState) -> MonthDraft:
+        return MonthDraft(
+            set(tab.months("checked")),
+            tab.string("year"),
+            tab.string("start"),
+            tab.string("end"),
+        )
+
+    def shared_selection():
+        if month_draft.checked or month_draft.start or month_draft.end:
+            return None  # 장애 중 선택한 로컬 월을 우선한다.
+        return pending_shared
+
     try:
         settings = TrainingSettingsState.from_tab(state.values if state else {})
     except (TypeError, ValueError, OverflowError):
@@ -227,7 +242,26 @@ def dashboard(
     def set_source(
         root: Path | None, region: str, labels: dict[str, str] | None
     ) -> None:
-        nonlocal source_root, label_request
+        nonlocal source_root, label_request, pending_shared
+        if root is None and labels is not None:
+            current = catalog_snapshot()
+            if current:
+                pending_shared = None  # 사용자가 직접 연결 해제
+            elif (
+                source_root
+                and selected_profile
+                and selected_dataset_root != output_dir.resolve()
+            ):
+                pending_shared = (selected_dataset_root, selected_profile, month_draft)
+            elif source_root and state and current is None:
+                # 장애 중 페이지까지 다시 열면 공유 목록이 처음부터 비어 있을 수 있다.
+                path = shared_training_dir(source_root).resolve()
+                if state.string("location") == str(path) and state.string("profile"):
+                    pending_shared = (
+                        path,
+                        state.string("profile"),
+                        saved_months(state),
+                    )
         label_request += 1
         changed = root != source_root
         source_root = root
@@ -288,7 +322,7 @@ def dashboard(
         restored_months: MonthDraft | None = None,
     ) -> None:
         nonlocal selected_dataset_root, selected_profile, display_profile, month_draft
-        nonlocal profile_picker, label_request
+        nonlocal profile_picker, label_request, pending_shared
         label_request += 1
         local = output_dir.resolve()
         shared = shared_training_dir(source_root).resolve() if source_root else None
@@ -310,12 +344,13 @@ def dashboard(
             path, key = state.string("location"), state.string("profile")
             if key in dataset_sources.get(path, {}):
                 location, profile = path, key
-                restored_months = MonthDraft(
-                    set(state.months("checked")),
-                    state.string("year"),
-                    state.string("start"),
-                    state.string("end"),
-                )
+                restored_months = saved_months(state)
+        if shared is not None and pending_shared:
+            if saved := shared_selection():
+                path, key, draft = saved
+                if path == shared and key in dataset_sources.get(str(shared), {}):
+                    location, profile, restored_months = str(shared), key, draft
+            pending_shared = None
         if location is None and local_data.local_profile(profile):
             # 직전에 공유본을 보던 중이어도 새 고도 학습셋은 로컬 목록에서 선택한다.
             location = str(local)
@@ -901,10 +936,22 @@ def dashboard(
         ):
             tabs.set_value(tab)
 
+        catalog = {
+            key: state.values[key]
+            for key in ("drive", "region", "month")
+            if key in state.values
+        }
+
         def snapshot():
-            catalog = catalog_snapshot()
-            if catalog is None:
+            current = catalog_snapshot()
+            if current is None:
                 return None
+            catalog.update(current)
+            path, profile, months = shared_selection() or (
+                selected_dataset_root,
+                selected_profile,
+                month_draft,
+            )
             try:
                 inputs = settings.tab_snapshot()
             except ValueError:
@@ -913,12 +960,12 @@ def dashboard(
                 **catalog,
                 configured=configured,
                 tab=tabs.value,
-                location=str(selected_dataset_root),
-                profile=selected_profile,
-                checked=sorted(month_draft.checked),
-                start=month_draft.start,
-                end=month_draft.end,
-                year=month_draft.year,
+                location=str(path),
+                profile=profile,
+                checked=sorted(months.checked),
+                start=months.start,
+                end=months.end,
+                year=months.year,
                 **inputs,
                 metric=selection_metric.value,
                 title=run_title.value,

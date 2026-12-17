@@ -1,6 +1,7 @@
 import asyncio
 import logging
 
+import pytest
 from nicegui import core, ui
 from nicegui.nicegui import _on_handshake
 from nicegui.testing.user_simulation import user_simulation
@@ -270,5 +271,133 @@ def test_reconnect_does_not_repeat_catalog_scan(tmp_path, monkeypatch, caplog):
             assert sources[-1] == (None, "seoul")
             assert scans[-1][0] is None and writes == saved
             assert "Drive 목록 조회 실패" in caplog.text
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "recovery", ["same", "different", "local_edit", "missing_month", "reload"]
+)
+def test_local_outage_keeps_shared_months_and_saves_other_edits(
+    tmp_path, monkeypatch, recovery
+):
+    import json
+    import shutil
+
+    from test_model_c_training import make_training_fixture
+
+    from ai_backend.ui.dashboard import dashboard
+    from ai_backend.ui.tab_state import TabState
+
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    output, _ = make_training_fixture(tmp_path)
+    drive = tmp_path / "drive"
+    shared = drive / "training_sets"
+    shutil.copytree(output, shared)
+    for file in shared.glob("*/*/manifest.json"):
+        manifest = json.loads(file.read_text())
+        manifest["month"] = file.parent.name
+        file.write_text(json.dumps(manifest))
+
+    state = TabState(
+        "local",
+        {
+            "configured": str(drive),
+            "drive": str(drive),
+            "location": str(shared),
+            "profile": "features-base",
+            "checked": ["2024-01"],
+            "start": "2024-02",
+            "end": "2024-02",
+        },
+    )
+    original = data_workspace.list_datasets
+    outage = False
+    snapshots = []
+
+    def scan(root, *args, **kwargs):
+        if root and outage:
+            raise OSError("일시적인 조회 실패")
+        return original(root, *args, **kwargs)
+
+    def page():
+        dashboard(
+            drive,
+            output,
+            tmp_path / "models",
+            tmp_path / "jobs",
+            tmp_path / "studies",
+            state=state,
+        )
+
+    monkeypatch.setattr(data_workspace, "list_datasets", scan)
+    monkeypatch.setattr(
+        TabState, "track", lambda self, snapshot: snapshots.append(snapshot)
+    )
+
+    async def scenario():
+        nonlocal outage
+        async with user_simulation(page) as user:
+            client = await user.open("/")
+            await user.should_see("Drive 연결됨", retries=60)
+            [snapshot] = snapshots
+            assert snapshot()["location"] == str(shared)
+            refresh = user.find(kind=ui.button, content="목록 새로고침")
+            outage = True
+            refresh.click()
+            await user.should_see("일시적인 조회 실패")
+            user.find(kind=ui.tab, content="학습").click()
+            [title] = user.find(marker="run-title").elements
+            with client:
+                title.set_value("장애 중 편집")
+            saved = snapshot()
+            assert (
+                saved
+                and saved["title"] == "장애 중 편집"
+                and saved["tab"] == "training"
+            )
+            assert saved["drive"] == str(drive) and saved["location"] == str(shared)
+            assert saved["checked"] == ["2024-01"]
+            if recovery == "local_edit":
+                user.find(kind=ui.checkbox, content="2024-03").click()
+                assert snapshot()["checked"] == ["2024-03"]
+            user.find(kind=ui.tab, content="데이터 목록·생성").click()
+            if recovery == "reload":
+                client.delete()
+                state.values = saved
+                offline = drive / "offline"
+                shared.rename(offline)
+                await user.open("/")
+                await user.should_see("일시적인 조회 실패")
+                snapshot = snapshots[-1]
+                assert snapshot()["checked"] == ["2024-01"]
+                offline.rename(shared)
+                refresh = user.find(kind=ui.button, content="목록 새로고침")
+            elif recovery == "different":
+                other = tmp_path / "other"
+                shutil.copytree(drive, other)
+                [path] = user.find(
+                    kind=ui.input, content="공유 Drive의 bike-ai 폴더"
+                ).elements
+                with client:
+                    path.set_value(str(other))
+            elif recovery == "missing_month":
+                (shared / "features-base" / "2024-02" / "manifest.json").unlink()
+            outage = False
+            refresh.click()
+            await user.should_see("Drive 연결됨", retries=60)
+            restored = snapshot()
+            [button] = user.find(kind=ui.button, content="학습 시작").elements
+            assert button.enabled == (recovery in ("same", "reload"))
+            if recovery in ("different", "local_edit"):
+                assert restored["location"] == str(output)
+                assert restored["checked"] == (
+                    ["2024-03"] if recovery == "local_edit" else []
+                )
+            else:
+                assert restored["location"] == str(shared)
+                assert restored["checked"] == ["2024-01"]
+                expected = "2024-02" if recovery in ("same", "reload") else None
+                assert restored["start"] == restored["end"] == expected
 
     asyncio.run(scenario())
