@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ from uuid import uuid4
 from ai_backend.features.custom_features import load_custom_features
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.registry import FEATURE_LABELS
+from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.model_c_metrics import normalize_selection_metric
@@ -32,6 +34,10 @@ LABELS = {
     "train": "모델 학습",
     "validate": "저장 결과 검증·공유",
 }
+
+
+class WorkflowStopped(Exception):
+    """A cooperative stop at a completed unit."""
 
 
 def now() -> datetime:
@@ -168,13 +174,60 @@ class WorkflowRecord:
                 pending.unlink(missing_ok=True)
 
     def update(self, **values: object) -> None:
-        self.write({**self.read(), **values})
+        with self.state_lock():
+            self.write({**self.read(), **values})
+
+    @contextmanager
+    def state_lock(self):
+        with ExitStack() as stack:
+            for attempt in range(101):
+                try:
+                    stack.enter_context(output_lock(self.path.with_suffix(".lock")))
+                    break
+                except FileExistsError:
+                    if attempt == 100:
+                        raise
+                    sleep(0.02)
+            yield
+
+    def execution_lock(self):
+        return output_lock(self.path.parent / ".active")
+
+    def active(self) -> bool:
+        try:
+            with self.execution_lock():
+                return False
+        except FileExistsError:
+            return True
+
+    def request_stop(self) -> bool:
+        with self.state_lock():
+            data = self.read()
+            if data["status"] != "running" or not self.active():
+                return False
+            self.write({**data, "status": "stopping"})
+            return True
+
+    def stopping(self) -> bool:
+        return self.read()["status"] == "stopping"
+
+    def boundary(self) -> None:
+        if self.stopping():
+            raise WorkflowStopped("안전 정지 요청")
+
+    def finish_stop(self) -> None:
+        with self.state_lock():
+            data = self.read()
+            for step in data["steps"].values():
+                if step["status"] == "running":
+                    step["status"] = "stopped"
+            self.write({**data, "status": "stopped", "error": ""})
 
     def update_step(self, key: str, **values: object) -> None:
-        data = self.read()
-        # 이전에 만든 실행에도 새 학습셋 공유 단계를 기록할 수 있습니다.
-        data["steps"].setdefault(key, {"status": "pending"}).update(values)
-        self.write(data)
+        with self.state_lock():
+            data = self.read()
+            data["steps"].setdefault(key, {"status": "pending"}).update(values)
+            self.write(data)
 
 
 def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:

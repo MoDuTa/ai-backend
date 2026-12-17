@@ -194,6 +194,7 @@ def _fit_targets(
     algorithm: str,
     settings: Mapping | None,
     report: Callable[[Progress], None],
+    boundary: Callable[[], None] | None = None,
     sink: ModelArtifacts | Callable[[str, ModelCRegressor], None],
     checkpoints: CatBoostCheckpoints | None = None,
     rounds: int | None = None,
@@ -231,6 +232,8 @@ def _fit_targets(
     labels = data.horizon.model_labels
     model_count = len(labels)
     for index, (target, title) in enumerate(labels.items()):
+        if boundary:
+            boundary()
         if artifacts is not None and target in artifacts.completed:
             restored_targets.append(target)
             emit(
@@ -397,6 +400,7 @@ def train_model_c(
     run_id: str | None = None,
     run_title: str | None = None,
     resume: bool = False,
+    boundary: Callable[[], None] | None = None,
     horizon: PredictionHorizon | None = None,
     run_description: str | None = None,
     expected_datasets: dict[str, str] | None = None,
@@ -676,7 +680,10 @@ def train_model_c(
                 report=report,
                 checkpoints=checkpoints,
                 sink=artifacts,
+                boundary=boundary,
             )
+            if boundary:
+                boundary()
             if tracking is not None:
                 tracking.stage = "score"
             count = data.horizon.model_count

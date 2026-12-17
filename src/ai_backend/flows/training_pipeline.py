@@ -43,6 +43,7 @@ from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
     WorkflowRequest,
+    WorkflowStopped,
     create_workflow,
     now,
 )
@@ -116,6 +117,7 @@ IO_TASK = {
 def run_stage(
     job: WorkflowRecord, key: str, action: Callable[[], tuple[bool, str]]
 ) -> str:
+    job.boundary()
     started = monotonic()
     job.update_step(
         key,
@@ -127,6 +129,8 @@ def run_stage(
     )
     try:
         reused, message = action()
+    except WorkflowStopped:
+        raise
     except Exception as exc:
         job.update_step(
             key,
@@ -485,6 +489,7 @@ def train_workflow_model(
             tracking_dir=Path(request.tracking),
             run_id=job.model_id,
             resume=True,
+            boundary=job.boundary,
             expected_datasets=datasets,
             require_tracking=True,
             tuning_origin=origin,
@@ -594,6 +599,7 @@ def validate_and_publish(
                 verify_point(f"{request.horizon.mean_metric}/{metric}", value)
         if "elevation" in request.features:
             return False, str(folder)
+        job.boundary()
         return False, str(publish_run(folder, Path(request.drive)))
 
     return run_stage(job, "validate", work)
@@ -663,12 +669,14 @@ def tune_workflow_settings(
                 storage_dir=storage,
                 study_name=study_name,
                 resume=resume,
+                workflow_job=job,
                 n_trials=request.tuning_trials,
                 selection_metric=request.selection_metric,
                 tracking_dir=Path(request.tracking),
                 operator=request.operator,
                 expected_datasets=datasets,
             )
+            job.boundary()
             number = report["ranking"][0]["trial"]
             origin = trial_origin(report, number)
 
@@ -683,6 +691,7 @@ def tune_workflow_settings(
             training_settings=origin["training_settings"],
             tuning_origin=origin,
         )
+        job.boundary()
         if "share_digest" in origin and not report.get("share_digest"):
             publish_study(drive, report)
         return (
@@ -730,8 +739,8 @@ def training_workflow(root: str, job_id: str) -> str:
 
 
 @local_job()
-def execute_workflow(job: WorkflowRecord) -> str:
-    with output_lock(job.root / ".workflow.lock"):
+def execute_workflow(job: WorkflowRecord) -> str | None:
+    with output_lock(job.root / ".workflow.lock"), job.execution_lock():
         data = job.read()
         if data["status"] == "completed":
             return data["output"]
@@ -744,6 +753,9 @@ def execute_workflow(job: WorkflowRecord) -> str:
                     {PREFECT_API_URL: None, PREFECT_SERVER_EPHEMERAL_ENABLED: True}
                 ):
                     output = training_workflow(str(job.root), job.id)
+        except WorkflowStopped:
+            job.finish_stop()
+            return None
         except Exception as exc:
             job.update(status="failed", error=redact_user_home(str(exc)))
             raise RuntimeError(str(exc)) from exc
@@ -868,7 +880,7 @@ def main() -> None:
                 ),
             )
         print(f"워크플로우 ID · {job.id}", flush=True)
-        print(execute_workflow(job))
+        print(execute_workflow(job) or "안전 정지 완료")
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"워크플로우 오류 · {exc}\n")
 
