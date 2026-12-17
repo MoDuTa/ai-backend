@@ -72,6 +72,13 @@ def profile(table: pa.Table, start: date, end: date) -> pa.Table:
     duration = (end - start).days * DAY
     rentals = table["rental_count"].to_numpy()
     returns = table["return_count"].to_numpy()
+    # B 방식은 V4로 판정된 빈 칸만 0건으로 가져온다. 미확인 칸은 입력에서 제외한다.
+    estimated = None
+    if "estimated" in table.column_names:
+        if table["estimated"].null_count or not pa.types.is_boolean(table["estimated"].type):
+            raise ValueError("추정 0건 여부를 확인하세요.")
+        estimated = table["estimated"].to_numpy().astype(np.uint8)
+    empty = (rentals + returns) == 0
     if (
         not 0 < duration <= HISTORY_DAYS * DAY
         or (bucket < 0).any()
@@ -79,7 +86,7 @@ def profile(table: pa.Table, start: date, end: date) -> pa.Table:
         or (delta != bucket * np.timedelta64(10, "m")).any()
         or (rentals < 0).any()
         or (returns < 0).any()
-        or ((rentals + returns) == 0).any()
+        or (empty.any() if estimated is None else not np.array_equal(empty, estimated))
     ):
         raise ValueError("10분 시각 또는 건수 오류")
     # 대여소 경계에 빈 한 칸을 둬 서로 다른 대여소의 연속 시각을 합치지 않는다.
@@ -113,6 +120,16 @@ def profile(table: pa.Table, start: date, end: date) -> pa.Table:
         "avg_return_10min": avg_t,
     }
     present = count > 0
+
+    def ratio(idx, zeros, slots):
+        # 분모는 유효 표본에 들어간 10분 칸 수다. 표본이 없으면 비율도 미확인이다.
+        return np.divide(
+            np.bincount(idx, weights=zeros, minlength=size), slots,
+            out=np.full(size, np.nan, dtype=np.float32), where=slots > 0,
+        )
+
+    if estimated is not None:
+        columns["estimated_zero_ratio_10min"] = ratio(indices(station, bucket), estimated, count)
     # 서울과 동일하게 평일 출근·퇴근 시간대의 표본 가중 순반납량을 사용한다.
     commute = np.zeros(size, dtype=np.float32)
     shape = (-1, 7, DAY)
@@ -127,7 +144,7 @@ def profile(table: pa.Table, start: date, end: date) -> pa.Table:
     commute[count == 0] = np.nan
     columns["commute_net_inflow"] = commute
 
-    # 세 칸이 실제로 연속인 30분 합계만 표본이다. 관측 없는 칸은 0건이 아니다.
+    # 세 칸이 연속인 30분 합계만 표본이다. 미확인 칸은 0건이 아니다.
     pos = np.flatnonzero(sequence[2:] - sequence[:-2] == 2)
     r30 = rentals[pos] + rentals[pos + 1] + rentals[pos + 2]
     t30 = returns[pos] + returns[pos + 1] + returns[pos + 2]
@@ -135,9 +152,11 @@ def profile(table: pa.Table, start: date, end: date) -> pa.Table:
         # 예: 00:10의 과거 30분 합계는 전날 23:40 기준 30~60분 표본이다.
         valid = bucket[pos] >= shift
         first = pos[valid]
-        n, r, t = aggregate(
-            indices(station[first], bucket[first] - shift), r30[valid], t30[valid]
-        )
+        idx = indices(station[first], bucket[first] - shift)
+        n, r, t = aggregate(idx, r30[valid], t30[valid])
+        if estimated is not None:
+            zeros = estimated[first] + estimated[first + 1] + estimated[first + 2]
+            columns[f"estimated_zero_ratio_{name}"] = ratio(idx, zeros, n * 3)
         columns[f"sample_count_{name}"] = n
         columns[f"avg_rental_{name}"] = r
         columns[f"avg_return_{name}"] = t

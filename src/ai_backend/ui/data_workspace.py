@@ -118,7 +118,16 @@ COLUMN_MEANINGS = {
         for kind, label in (("rental", "대여"), ("return", "반납"), ("net_inflow", "순유입"))
     },
     "commute_net_inflow": "같은 요일 출근(07~09시)·퇴근(17~19시) 각각의 10분 평균 반납−대여 (월~금, 그 외 0)",
-    "sample_count": "해당 평균 계산에 쓰인 같은 요일·10분 구간의 관측 수",
+    "sample_count": "같은 요일·시각의 유효한 10분 표본 수",
+    "estimated_zero_ratio_10min": "10분 평균 표본 중 추정 0건 비율 (0~1)",
+    **{
+        f"sample_count_{i}_{i+30}": f"{i}~{i+30}분 구간의 유효한 30분 표본 수"
+        for i in (0, 30, 60)
+    },
+    **{
+        f"estimated_zero_ratio_{i}_{i+30}": f"{i}~{i+30}분 평균에 쓴 10분 칸 중 추정 0건 비율 (0~1)"
+        for i in (0, 30, 60)
+    },
     "rental_last_10m": "예측 시각 직전 10분간 대여 건수 (1칸 모두 관측 시)",
     "return_last_10m": "예측 시각 직전 10분간 반납 건수 (1칸 모두 관측 시)",
     "rental_last_30m": "예측 시각 직전 30분간 대여 건수 (3칸 모두 관측 시)",
@@ -625,7 +634,10 @@ def dataset_workspace(
                         )
                     continue
                 if key == "profile_avg" and selected_region == DAEJEON:
-                    ui.label("평소 이용량은 월 시작 전 최대 56일의 기록만 사용해요. 30분 평균은 실적 세 칸이 모두 있는 날만 계산해 표본이 적을 수 있어요.").classes("text-sm subtle")
+                    ui.label(
+                        "평소 이용량 B는 정답 정책과 별개로 월 시작 전 최대 56일의 기록과 V4 추정 0건을 사용해요. "
+                        "표본 수·추정 비율을 선택하면 8개 열이 추가돼요. 표본이 없으면 수는 0, 평균과 비율은 결측이에요."
+                    ).classes("text-sm subtle")
                 if key == RECENT_GROUPS[0] or key == "recent_usage":
                     ui.label(
                         "직전 이용량은 10분 기록이 한 칸이라도 빠지면 해당 구간 전체가 결측입니다. "

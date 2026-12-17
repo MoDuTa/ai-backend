@@ -35,6 +35,7 @@ from ai_backend.features.regions import (
 )
 from ai_backend.features.registry import (
     DAEJEON_LABELS,
+    DAEJEON_PROFILE,
     FEATURE_LABELS,
     Source,
 )
@@ -430,7 +431,7 @@ _DJ_CODES = {
     "month": "mo", "season": "se", "weekend": "we", "srtm_elevation": "el",
     "commute": "cm", "sd": "sd", "od": "od", "dc": "dc", "holidays": "ho",
     "weather": "wx", "precipitation": "pt", "pressure": "pr", "profile_avg": "pa",
-    "profile_windows": "pw", "recent_usage": "ru",
+    "profile_windows": "pw", "recent_usage": "ru", "profile_quality": "pq",
 }
 
 
@@ -438,7 +439,7 @@ def profile_keys(profile: str) -> list[str]:
     for suffix in (ESTIMATED_SUFFIX, "-daejeon_b_v1", "-daejeon_c_v1", "-id_v1"):
         profile = profile.removesuffix(suffix)
     keys = profile.removeprefix("features-").split("-")
-    if keys[0] == "dj1":
+    if keys[0] in ("dj1", "dj2"):
         names = {code: key for key, code in _DJ_CODES.items()}
         return [names.get(key, key) for key in keys[1:]]
     return keys
@@ -450,9 +451,11 @@ def feature_profile(features: tuple[str, ...], *, include_estimated_zeros: bool 
     base = [key for key in FEATURE_LABELS | DAEJEON_LABELS if key in features]
     custom = sorted({key for key in features if CUSTOM_KEY.fullmatch(key)})
     profile = "features-" + ("-".join((*base, *custom)) or "base")
-    if region == DAEJEON and len(profile) > 75:
+    # 평균 산정 정책은 정답 정책과 별개다. 같은 열의 옛 기록 기반 학습셋도 보존한다.
+    use_b = region == DAEJEON and not set(DAEJEON_PROFILE).isdisjoint(base)
+    if region == DAEJEON and (use_b or len(profile) > 75):
         codes = [_DJ_CODES[key] for key in base]
-        profile = "features-dj1-" + "-".join((*codes, *custom))
+        profile = ("features-dj2-" if use_b else "features-dj1-") + "-".join((*codes, *custom))
     if station_identity:
         profile += "-id_v1"
     if target_policy in ("B", "C"):
@@ -461,14 +464,17 @@ def feature_profile(features: tuple[str, ...], *, include_estimated_zeros: bool 
 
 
 def profile_label(profile: str, labels: dict[str, str] | None = None, *, region: str = SEOUL) -> str:
+    basis = ""
     if region == DAEJEON:
         labels = DAEJEON_LABELS | (labels or {})
+        if not set(DAEJEON_PROFILE).isdisjoint(profile_keys(profile)):
+            basis = " · 평소 이용량 B (V4)" if profile.startswith("features-dj2-") else " · 평소 이용량 A (기록만)"
     for policy in ("B", "C"):
         suffix = f"-daejeon_{policy.lower()}_v1"
         if profile.endswith(suffix):
-            return profile_label(profile.removesuffix(suffix), labels) + f" · 정답 {policy}"
+            return profile_label(profile.removesuffix(suffix), labels) + basis + f" · 정답 {policy}"
     if region == DAEJEON:
-        return profile_label(profile, labels) + " · 정답 A"
+        return profile_label(profile, labels) + basis + " · 정답 A"
     if profile.endswith("-id_v1"):
         return profile_label(profile.removesuffix("-id_v1"), labels) + " · 대전 내부 ID v1"
     if profile == "legacy":

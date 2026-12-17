@@ -30,6 +30,28 @@ def trips(rows):
     )
 
 
+def test_profile_b_ratio_counts_only_complete_windows():
+    # 두 주의 첫 세 칸 중 두 칸만 추정 0건이다. 셋째 주는 한 칸뿐이다.
+    data = trips([
+        ("ST0007", f"2024-01-{day:02} 01:{minute*10:02}", r, 0)
+        for day, counts in [(1,[1,0,2]),(8,[0,3,4]),(15,[0])]
+        for minute,r in enumerate(counts)
+    ])
+    marked = data.append_column("estimated",pa.array([False,True,False,True,False,False,True]))
+    start,end = date(2024,1,1),date(2024,1,22)
+    rows = {row["slot_10min"]:row for row in profile(marked,start,end).to_pylist()}
+    assert rows[6]["sample_count"] == 3
+    assert rows[6]["estimated_zero_ratio_10min"] == pytest.approx(2/3)
+    for slot, name in [(6,"0_30"),(3,"30_60"),(0,"60_90")]:
+        assert rows[slot][f"sample_count_{name}"] == 2
+        assert rows[slot][f"avg_rental_{name}"] == 5
+        assert rows[slot][f"estimated_zero_ratio_{name}"] == pytest.approx(2/6)
+    assert rows[7]["sample_count_0_30"] == 0
+    assert rows[7]["estimated_zero_ratio_0_30"] is None
+    with pytest.raises(ValueError):
+        profile(data,start,end)
+
+
 def test_complete_samples_week_rollover_and_gaps():
     rows = []
     for start in ("2024-01-08 00:00", "2024-01-15 00:00"):

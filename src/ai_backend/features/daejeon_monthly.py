@@ -119,10 +119,8 @@ def discover(root, start, requested=None):
             files["rentals"] = (targets, target_meta)
         except (OSError, ValueError) as exc:
             errors["rentals"] = str(exc)
-    discover_context(
-        root, start, requested, files, errors, station_info,
-        lambda: corrected(source_path(root, "profile", month), version, outputs),
-    )
+    discover_context(root, start, requested, files, errors, station_info,
+                     source_path(root, "profile_b", month))
     # 고도는 이웃의 최근 이용량 파일이 없는 월에도 독립적으로 사용할 수 있다.
     if "stations" in files and (requested is None or "srtm_elevation" in requested):
         table, tile = (

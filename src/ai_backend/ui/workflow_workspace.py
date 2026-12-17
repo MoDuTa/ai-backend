@@ -149,6 +149,11 @@ def workflow_workspace(
                 label="워크플로우 검증 지표",
             ).props("outlined dense")
             with ui.expansion("추가 피처", icon="tune").classes("w-full"):
+                if daejeon:
+                    ui.label(
+                        "평소 이용량은 정답 정책과 별개로 B 방식(V4 추정 0건 포함)을 사용합니다. "
+                        "표본 수·추정 0건 비율은 별도로 선택할 수 있습니다."
+                    ).classes("subtle")
                 choices = {
                     key: ui.checkbox(label) for key, label in feature_labels.items()
                 }

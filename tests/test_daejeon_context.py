@@ -17,6 +17,7 @@ from ai_backend.features.dataset_catalog import (
 from ai_backend.features.monthly_inputs import find_month_inputs
 from ai_backend.features.registry import (
     DAEJEON_LABELS,
+    DAEJEON_PROFILE_BASIS,
     GROUP_OUTPUT_COLUMNS,
     HOLIDAY_FILES,
 )
@@ -37,6 +38,11 @@ def test_full_profile_round_trip():
     label = profile_label(profile, region="daejeon")
     assert all(value in label for value in DAEJEON_LABELS.values())
     assert label.endswith("정답 C")
+    assert "평소 이용량 B" in label
+    assert "평소 이용량 A" in profile_label(
+        "features-profile_avg-id_v1", region="daejeon"
+    )
+    assert name(("profile_avg",)).startswith("features-dj2-")
     assert name(("dc",)) == "features-dc-id_v1-daejeon_c_v1"
     assert len({name(tuple(k for k in groups if k != omit)) for omit in groups}) == len(
         groups
@@ -74,10 +80,38 @@ def test_annual_boundary_and_bad_pressure(drive):
 
 
 def test_month_context(drive, tmp_path):
-    path = source_path(drive, "profile", MONTH)
+    stations = source_path(drive, "monthly_stations", MONTH)
+    receipt = stations.parent.parent / "manifest.json"
+    versions = json.loads(receipt.read_bytes())
+    versions["trip_checksums"][MONTH] = "current"
+    meta(receipt, **versions)
+    identity = source_path(drive, "station_identity", MONTH)
+    identity.parent.mkdir()
+    ids = pd.read_parquet(stations)
+    ids["model_station_id"] = "DJ_" + ids.station_no
+    ids["available_from_kst"] = ids.month_end_exclusive_kst
+    ids.to_parquet(identity, index=False)
+    meta(
+        identity.with_name("manifest.json"),
+        source_manifest_sha256=checksum(receipt),
+        source_sha256=checksum(stations),
+        outputs={identity.name: {"sha256": checksum(identity)}},
+    )
+    version = identity.parent.parent / "station_rekey_v1"
+    version.mkdir()
+    meta(
+        version / "manifest.json",
+        version="station_rekey_v1",
+        identity_sha256=checksum(identity),
+        trip_checksums=versions["trip_checksums"],
+        outputs={},
+    )
+    path = source_path(drive, "profile_b", MONTH)
     path.parent.mkdir(parents=True, exist_ok=True)
     values = {
-        c: i + 1 for key in PROFILE for i, c in enumerate(GROUP_OUTPUT_COLUMNS[key])
+        c: 0.5 if "ratio" in c else 2 if "sample_count" in c else i + 1
+        for key in PROFILE
+        for i, c in enumerate(GROUP_OUTPUT_COLUMNS[key])
     }
     pd.DataFrame(
         [dict(station_no="ST0004", weekday=2, slot_10min=43, **values)]
@@ -86,7 +120,8 @@ def test_month_context(drive, tmp_path):
         "region": "daejeon",
         "start": "2025-03-01",
         "end_exclusive": "2025-04-01",
-        "basis": "recorded",
+        "basis": DAEJEON_PROFILE_BASIS,
+        "v4_sources": {"2025-03": "prev"},
         "sources": {"2025-03.parquet": "prev"},
         "sha256": checksum(path),
     }
@@ -95,6 +130,10 @@ def test_month_context(drive, tmp_path):
         meta(
             path.with_name("manifest.json"),
             history_days=56,
+            basis=DAEJEON_PROFILE_BASIS,
+            identity_sha256=checksum(identity),
+            zero_rule="daejeon_v4_month_end_v1",
+            ratio_basis="estimated_slots_over_valid_slots",
             gap_policy="known_at_month_start",
             outputs={MONTH: info},
         )
@@ -151,8 +190,15 @@ def test_month_context(drive, tmp_path):
     assert plan.prepare(MONTH) == []
     plan.generate(MONTH)
     plan.verify(MONTH)
-    manifest = json.loads((plan.folder(MONTH) / "manifest.json").read_text(encoding="utf8"))
+    manifest = json.loads(
+        (plan.folder(MONTH) / "manifest.json").read_text(encoding="utf8")
+    )
     assert manifest["pressure_release"]["station_id"] == 133
+    assert manifest["rental_profile"]["basis"] == DAEJEON_PROFILE_BASIS
+    with pytest.raises(ValueError, match="평소 이용량 B"):
+        plan.matching_sources(
+            MONTH, {**manifest, "rental_profile": {"basis": "recorded"}}
+        )
     assert manifest["weather_lag_minutes"] == 60
     with pytest.raises(ValueError, match="공개 시차"):
         plan.matching_sources(MONTH, {**manifest, "weather_lag_minutes": 0})
@@ -179,6 +225,14 @@ def test_month_context(drive, tmp_path):
     assert pd.isna(rows.loc["2025-04-01 09:00"].sea_level_pressure_hpa)
     assert pd.isna(rows.loc["2025-04-01 09:00"].temperature_c)
     assert pd.isna(rows.loc["2025-04-01 08:00"].avg_rental_10min)
+    assert rows.loc["2025-04-01 08:00"].sample_count_0_30 == 0
+    assert pd.isna(rows.loc["2025-04-01 08:00"].estimated_zero_ratio_0_30)
+    quality = MonthlyPipeline(drive, tmp_path / "out", ("profile_quality",), "daejeon")
+    quality.generate(MONTH)
+    quality.verify(MONTH)
+    saved = pd.read_parquet(quality.folder(MONTH) / "features.parquet")
+    assert set(GROUP_OUTPUT_COLUMNS["profile_quality"]) <= set(saved)
+    assert "avg_rental_0_30" not in saved
     info["end_exclusive"] = "2025-04-02"
     save()
     assert set(PROFILE).isdisjoint(

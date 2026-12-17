@@ -28,6 +28,7 @@ from ai_backend.features.regions import (
     nationwide_destination,
     regional_output,
 )
+from ai_backend.features.registry import DAEJEON_PROFILE, DAEJEON_PROFILE_BASIS
 from ai_backend.flows.seoul_preparation import prepare_seoul_inputs
 from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import ESTIMATED_TARGET_BASIS
@@ -130,6 +131,10 @@ class MonthlyPipeline:
             raise ValueError(f"{month} 기존 학습셋의 월 또는 피처 조합이 다릅니다.")
         if self.region == DAEJEON:
             basis = daejeon_policy.BASES[self.target_policy or "A"]
+            if not set(DAEJEON_PROFILE).isdisjoint(self.features):
+                profile = manifest.get("rental_profile")
+                if not isinstance(profile, dict) or profile.get("basis") != DAEJEON_PROFILE_BASIS:
+                    raise ValueError(f"{month} 기존 대전 학습셋의 평소 이용량 B 기준이 다릅니다.")
             if (
                 manifest_target_basis(manifest) != basis
                 or bool(manifest.get("station_identity")) != self.station_identity

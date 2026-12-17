@@ -206,6 +206,14 @@ kind = "정제"
 pattern = "regions/daejeon/processed/bike/features/rental_profile/????-??.parquet"
 description = "적용 월별로 이전 기록에서 구한 대여소·요일·10분대별 이용량과 표본 수입니다."
 
+[sources.profile_b]
+name = "타슈 평소 이용량 B · 표본 수와 추정 0건 비율"
+kind = "정제"
+pattern = "regions/daejeon/processed/bike/features/rental_profile_b_v1/????-??.parquet"
+description = "적용 월 전 최대 56일의 대여소·요일·10분대별 이용량입니다. V4 추정 0건을 포함하고 미확인 칸은 제외합니다. 추정 비율의 분모는 유효 표본에 포함된 10분 칸 수입니다."
+keys = ["station_no", "weekday", "slot_10min"]
+preprocess = "ai_backend.preprocessing.daejeon_profile_b"
+
 [sources.recent]
 name = "타슈 대여소별 최근 대여·반납량"
 kind = "정제"
@@ -329,12 +337,12 @@ sources = ["asos_pressure_hourly"]
 [features.profile_avg]
 label = "타슈 평소 10분 대여·반납량"
 columns = ["avg_rental_10min", "avg_return_10min"]
-sources = ["profile"]
+sources = ["profile_b"]
 
 [features.commute]
 label = "타슈 출퇴근 순유입량"
 columns = ["commute_net_inflow"]
-sources = ["profile"]
+sources = ["profile_b"]
 
 [features.profile_windows]
 label = "타슈 평소 30분 구간별 대여·반납·순유입량 (0~90분)"
@@ -343,7 +351,17 @@ columns = [
     "avg_rental_30_60", "avg_return_30_60", "avg_net_inflow_30_60",
     "avg_rental_60_90", "avg_return_60_90", "avg_net_inflow_60_90",
 ]
-sources = ["profile"]
+sources = ["profile_b"]
+
+[features.profile_quality]
+label = "타슈 평소 이용량 표본 수·추정 0건 비율"
+columns = [
+    "sample_count", "estimated_zero_ratio_10min",
+    "sample_count_0_30", "estimated_zero_ratio_0_30",
+    "sample_count_30_60", "estimated_zero_ratio_30_60",
+    "sample_count_60_90", "estimated_zero_ratio_60_90",
+]
+sources = ["profile_b"]
 
 [features.recent_usage]
 label = "타슈 최근 10·30·60분 대여·반납량"

@@ -13,16 +13,18 @@ from ai_backend.features.monthly_inputs import (
 from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.registry import (
     CATALOG_SOURCES,
+    DAEJEON_PROFILE,
+    DAEJEON_PROFILE_BASIS,
     GROUP_OUTPUT_COLUMNS,
     HOLIDAY_FILES,
 )
 from ai_backend.preprocessing.publication import PENDING
 
-PROFILE = ("profile_avg", "commute", "profile_windows")
+PROFILE = DAEJEON_PROFILE
 WEATHER = ("weather", "precipitation")
 
 
-def profile_info(paths, start, stations):
+def profile_info(paths, start, stations, identity):
     """평균은 당월 이전의 자료만 허용하고 기준판과 거래 해시를 대조한다."""
     path, receipt = paths
     if (receipt.parent / PENDING).exists():
@@ -36,12 +38,28 @@ def profile_info(paths, start, stations):
         for i in range((start - lower).days)
     }
     expected = {f"{m}.parquet": trips[m] for m in sorted(months)}
+    # 평균은 최대 56일, V4의 활동일 판정은 각 이력 월 시작 전 84일까지 사용한다.
+    first = max(
+        date.fromisoformat(min(trips) + "-01"),
+        lower.replace(day=1) - timedelta(days=84),
+    )
+    v4_sources = {
+        m: digest
+        for m, digest in trips.items()
+        if first.strftime("%Y-%m") <= m < start.strftime("%Y-%m")
+    }
     if (
         meta.get("region") != "daejeon"
         or meta.get("history_days") != 56
         or meta.get("gap_policy") != "known_at_month_start"
         or info.get("region") != "daejeon"
-        or info.get("basis") != "recorded"
+        or meta.get("basis") != DAEJEON_PROFILE_BASIS
+        or info.get("basis") != DAEJEON_PROFILE_BASIS
+        or meta.get("zero_rule") != "daejeon_v4_month_end_v1"
+        or meta.get("ratio_basis") != "estimated_slots_over_valid_slots"
+        or not identity
+        or meta.get("identity_sha256") != checksum(identity[0])
+        or info.get("v4_sources") != v4_sources
         or info.get("start") != lower.isoformat()
         or info.get("end_exclusive") != start.isoformat()
         or not expected
@@ -50,7 +68,10 @@ def profile_info(paths, start, stations):
     ):
         raise ValueError("타슈 평소 이용량의 선행 56일 범위와 거래 판본을 확인하세요.")
     return {
-        k: info[k] for k in ("start", "end_exclusive", "basis", "sources", "sha256")
+        **info,
+        "zero_rule": meta["zero_rule"],
+        "ratio_basis": meta["ratio_basis"],
+        "identity_sha256": meta["identity_sha256"],
     }
 
 
@@ -102,9 +123,9 @@ def discover_context(root, start, requested, files, errors, stations, profile_pa
         return (path,)
 
     def profile():
-        table = profile_path()
+        table = profile_path
         paths = (table, table.with_name("manifest.json"))
-        profile_info(paths, start, stations)
+        profile_info(paths, start, stations, files.get("station_identity"))
         return paths
 
     register(("month", "season", "weekend"), tuple)
@@ -169,14 +190,20 @@ def stage_context(db, inputs, selected, stations):
     info = None
     if profile:
         paths = files[profile[0]]
-        info = profile_info(paths, start, stations)
+        info = profile_info(paths, start, stations, files.get("station_identity"))
         db.execute("CREATE TEMP TABLE profile AS FROM read_parquet(?)", [str(paths[0])])
-        check_context_keys(db, "profile", "station_no, weekday, slot_10min", "평소 이용량")
+        check_context_keys(
+            db, "profile", "station_no, weekday, slot_10min", "평소 이용량"
+        )
         joins.append(
             "LEFT JOIN profile rp ON rp.station_no=s.station_no AND rp.weekday=t.weekday AND rp.slot_10min=t.slot_10min"
         )
         columns.extend(
-            f"rp.{col}" for key in profile for col in GROUP_OUTPUT_COLUMNS[key]
+            f"coalesce(rp.{col},0)::UTINYINT AS {col}"
+            if col.startswith("sample_count")
+            else f"rp.{col}"
+            for key in profile
+            for col in GROUP_OUTPUT_COLUMNS[key]
         )
     if "recent_usage" in selected:
         joins.append(
