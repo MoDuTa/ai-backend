@@ -43,6 +43,17 @@ def _operator(token, email):
     ).hex()[:20]
 
 
+class RunNotFound(ValueError):
+    """단건 조회만 404인 실행. 완료나 접수 거절로 단정할 수 없다."""
+
+
+def run_created_at(run):
+    created = datetime.fromisoformat(run["created_at"])
+    if created.tzinfo is None:
+        raise ValueError("복구 실행 생성 시각의 시간대를 확인하세요.")
+    return created.astimezone(KST)
+
+
 def _history(request, workflow):
     page = 1
     while True:
@@ -58,7 +69,7 @@ def _history(request, workflow):
                 yield Entry(
                     int(run["id"]),
                     *match.groups()[:3],
-                    datetime.fromisoformat(run["created_at"]).astimezone(KST),
+                    run_created_at(run),
                     run["status"],
                     match[4],
                 )
@@ -82,6 +93,7 @@ class DispatchRejected(ValueError):
 def _reconcile(journal, runs, request, now):
     by_key = {entry.key: entry for entry in runs.values() if entry.key}
     unknown = []
+    unlisted = []
     for item, run_id, completed_run_created in journal.entries(runs, now - COOLDOWN):
         if completed_run_created is not None:
             # GitHub에서 이미 삭제됐어도 운영자별 접수 간격은 지킨다.
@@ -115,21 +127,30 @@ def _reconcile(journal, runs, request, now):
         if run_id in runs:
             raise ValueError("복구 실행의 요청 식별자를 확인하세요.")
         state = "queued"
+        created = item.created
         if now >= item.created + COOLDOWN:
-            # 목록 반영이 늦으면 응답에서 받은 실행 ID로 직접 확인한다.
-            state = request(f"/runs/{run_id}")["status"]
+            # 전체 목록에서 빠진 실행만 단건 조회한다. 조회 장애와 404는 구별한다.
+            try:
+                detail = request(f"/runs/{run_id}")
+            except RunNotFound:
+                unlisted.append((item, run_id))
+                continue
+            if int(detail["id"]) != run_id:
+                raise ValueError("복구 실행 ID를 확인하세요.")
+            state = detail["status"]
+            created = run_created_at(detail)
             if state == "completed":
-                journal.complete(item, run_id, item.created)
+                journal.complete(item, run_id, created)
         runs[run_id] = Entry(
             run_id,
             str(item.start),
             str(item.end),
             item.owner,
-            item.created,
+            created,
             state,
             item.key,
         )
-    return unknown
+    return unknown, unlisted
 
 
 class RecoveryQueue:
@@ -155,7 +176,15 @@ class RecoveryQueue:
             runs = {r.run_id: r for r in _history(request, workflow)}
             now = datetime.now(KST)
             journal = RecoveryJournal(store)
-            unknown = _reconcile(journal, runs, request, now)
+            unknown, unlisted = _reconcile(journal, runs, request, now)
+            # 목록과 단건 조회에서 모두 사라진 실행은 대기 건수에 누적하지 않는다.
+            # 접수 기록은 남겨 다음 대조 때 다시 확인하고 관련 요청의 재전송은 막는다.
+            for item, run_id in unlisted:
+                if (item.start, item.end) == (start, end) or item.owner == owner:
+                    raise ValueError(
+                        f"복구 실행 #{run_id} 확인 불가 (404) · 요청 {item.key} · "
+                        "관리자가 이력과 권한을 확인할 때까지 같은 운영자 또는 기간의 재접수를 보류합니다."
+                    )
             for item in unknown:
                 if (item.start, item.end) == (start, end) or item.owner == owner:
                     raise ValueError(

@@ -12,7 +12,12 @@ import requests
 from ai_backend.collection.recovery import LABELS, check_dates
 from ai_backend.collection.sources import KST
 from ai_backend.drive.auth import DriveError
-from ai_backend.ui.recovery_queue import DispatchRejected, RecoveryQueue
+from ai_backend.ui.recovery_queue import (
+    DispatchRejected,
+    RecoveryQueue,
+    RunNotFound,
+    run_created_at,
+)
 
 REMOTE_QUEUE = RecoveryQueue()
 API = "https://api.github.com/repos/MoDuTa/ai-backend/actions"
@@ -59,6 +64,10 @@ def _request(path, payload=None):
     if path.endswith("/zip") and response.status_code in (404, 410):
         raise _MissingArtifact("복구 보고서가 삭제되었거나 만료됐습니다.")
     if response.status_code == 404:
+        if payload is None and re.fullmatch(r"/runs/[0-9]+", path):
+            raise RunNotFound(
+                "복구 실행을 찾을 수 없습니다. Actions 이력과 접근 권한을 확인하세요."
+            )
         raise ValueError(
             "develop에 복구 워크플로우가 배포됐는지, 저장소 접근 권한이 있는지 확인하세요."
         )
@@ -212,7 +221,7 @@ def status(run_id, queue: RecoveryQueue | None = None):
         # 보고서 만료나 다운로드 오류와 관계없이 실행 자체는 종료됐다.
         if int(run["id"]) != run_id:
             raise ValueError("복구 실행 ID를 확인하세요.")
-        created = datetime.fromisoformat(run["created_at"]).astimezone(KST)
+        created = run_created_at(run)
         try:
             queue.record_completion(run_id, created)
         except (DriveError, OSError, ValueError):

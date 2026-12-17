@@ -396,12 +396,16 @@ def test_missing_active_run_checked_until_completion_then_retired(api, monkeypat
     def request(url, payload=None):
         if url == "/runs/1":
             queries.append(url)
-            return {"status": "in_progress" if len(queries) == 1 else "completed"}
+            return entry(
+                1, TODAY, state="in_progress" if len(queries) == 1 else "completed"
+            )
         return original(url, payload)
 
     monkeypatch.setattr(client, "_request", request)
     later = datetime.now(KST) + timedelta(minutes=6)
-    monkeypatch.setattr(recovery_queue, "datetime", Mock(now=Mock(return_value=later)))
+    monkeypatch.setattr(
+        recovery_queue, "datetime", Mock(wraps=datetime, now=Mock(return_value=later))
+    )
     assert submit().duplicate
     assert submit().run_id == 2
     monkeypatch.setattr(client, "REMOTE_QUEUE", RecoveryQueue())
@@ -536,3 +540,87 @@ def test_signed_artifact_url_can_also_expire(monkeypatch, code):
     )
     with pytest.raises(client._MissingArtifact):
         client._download("https://example.invalid/zip")
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_cooldown_starts_at_github_creation_even_after_deletion(
+    api, monkeypatch, listed
+):
+    runs, posts = api
+    reserved = datetime.now(KST).replace(microsecond=0)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = reserved
+    monkeypatch.setattr(recovery_queue, "datetime", clock)
+    submit()
+    created = reserved + timedelta(seconds=10)
+    run = entry(1, TODAY, posts[0]["operator_key"], "completed")
+    run["created_at"] = created.isoformat()
+    if listed:
+        runs.append(run)
+    original = client._request
+
+    def request(url, payload=None):
+        if url == "/runs/1":
+            assert not listed
+            return run
+        return original(url, payload)
+
+    monkeypatch.setattr(client, "_request", request)
+    clock.now.return_value = reserved + timedelta(minutes=5, seconds=1)
+    with pytest.raises(ValueError, match="5분"):
+        submit()
+    runs.clear()
+    monkeypatch.setattr(client, "_request", original)
+    monkeypatch.setattr(client, "REMOTE_QUEUE", RecoveryQueue())
+    with pytest.raises(ValueError, match="5분"):
+        submit()
+    clock.now.return_value = created + timedelta(minutes=5)
+    assert submit().run_id == 2
+
+
+def test_missing_run_is_isolated_without_declaring_completion(api, monkeypatch, memory):
+    runs, posts = api
+    submit()
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = datetime.now(KST) + timedelta(minutes=6)
+    monkeypatch.setattr(recovery_queue, "datetime", clock)
+    original = client._request
+
+    def request(url, payload=None):
+        if url == "/runs/1":
+            raise recovery_queue.RunNotFound("404")
+        return original(url, payload)
+
+    monkeypatch.setattr(client, "_request", request)
+    yesterday = TODAY - timedelta(days=1)
+    with pytest.raises(ValueError, match="404"):
+        submit(yesterday)
+    with pytest.raises(ValueError, match="404"):
+        submit(owner=OTHER)
+    assert submit(yesterday, OTHER).run_id == 2
+    assert not any(v["name"].startswith("completed-") for v in memory.items.values())
+    # 404가 일시적이었다면 다음 접수에서 다시 원래 실행을 찾아야 한다.
+    runs.append(entry(1, TODAY, posts[0]["operator_key"], "in_progress"))
+    assert submit().duplicate and len(posts) == 2
+
+
+@pytest.mark.parametrize(
+    ("url", "code"),
+    [
+        ("/runs/1", 404),
+        ("/runs/1", 403),
+        ("/runs/1", 500),
+        ("/runs/1/artifacts", 404),
+        ("/workflows/x/runs", 404),
+    ],
+)
+def test_only_missing_single_run_can_be_isolated(monkeypatch, url, code):
+    monkeypatch.setenv(client.TOKEN, "test-secret")
+    monkeypatch.setattr(
+        client.requests, "request", Mock(return_value=Mock(status_code=code))
+    )
+    with pytest.raises(ValueError) as error:
+        client._request(url)
+    assert isinstance(error.value, recovery_queue.RunNotFound) == (
+        url == "/runs/1" and code == 404
+    )
