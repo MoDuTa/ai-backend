@@ -71,3 +71,57 @@ def test_extended_training_and_publishing(tmp_path, monkeypatch):
     model = read_model_run(folder, "공유 Drive")
     assert model.horizon.max_minutes == 120 and len(model.files) == 8
     assert read_run_export(folder)["params"]["model_count"] == "8"
+
+
+def test_interrupted_eight_model_bundle_resumes_then_scores_independent_month(
+    tmp_path, monkeypatch
+):
+    """실제 워커를 중단한 뒤 새 실행에서 완료 모델만 복구하고 다음 달을 평가한다."""
+    from datetime import datetime
+
+    import pytest
+    from test_prediction_horizons import make_month
+
+    from ai_backend.training.evaluate_model_c import evaluate_saved_model
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+    from ai_backend.training.train_model_c import train_model_c
+
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    horizon = PredictionHorizon(120)
+    datasets = horizon.dataset_root(tmp_path / "sets")
+    for month, day in ((1, 31), (2, 29), (3, 31)):
+        make_month(datasets, datetime(2024, month, day, 21), horizon.targets)
+    models = tmp_path / "중단 테스트"
+    selection = Selection("features-base", ("2024-01",), "2024-02", "2024-02", 120)
+    options = {
+        "settings": {"rounds": 2, "num_threads": 1, "min_data_in_leaf": 2},
+        "tracking_dir": tmp_path / "tracking",
+    }
+
+    def stop_after_five(progress):
+        if progress.stage == "fit" and progress.fitted == 5:
+            raise RuntimeError("여섯 번째 모델 직전 중단")
+
+    with pytest.raises(RuntimeError, match="여섯 번째"):
+        train_model_c(datasets, models, selection, **options, progress=stop_after_five)
+    assert not list(models.glob("run-*"))
+    updates = []
+    folder = train_model_c(
+        datasets, models, selection, **options, resume=True, progress=updates.append
+    )
+    assert updates[-1].fitted == 8 and updates[-1].max_minutes == 120
+    assert sum("완료 모델 복원" in event.message for event in updates) == 5
+    model = read_model_run(folder, "로컬")
+    assert model.manifest["resumed_targets"] == list(horizon.targets[:5])
+    assert len(model.files) == 8
+    result = evaluate_saved_model(
+        model,
+        datasets,
+        "2024-03",
+        "2024-03",
+        evaluation_kind="independent_test",
+        tracking_dir=tmp_path / "tracking",
+    )
+    assert result["max_minutes"] == 120
+    assert result["overall"]["rental_0_120"]["samples"] == 7
+    assert result["overall"]["return_0_30"]["samples"] == 16

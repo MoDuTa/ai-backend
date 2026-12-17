@@ -72,7 +72,15 @@ def restart(pc):
     return Worker(pc.store, pc.id, pc.drive, pc.models, pc.tracking)
 
 
-def submit(pc, *, device="desktop", kind="train", sync=True, algorithm="lightgbm"):
+def submit(
+    pc,
+    *,
+    device="desktop",
+    kind="train",
+    sync=True,
+    algorithm="lightgbm",
+    max_minutes=60,
+):
     request = Request(
         job_id=pc.store.reserve(),
         worker_id=device,
@@ -84,6 +92,7 @@ def submit(pc, *, device="desktop", kind="train", sync=True, algorithm="lightgbm
             training_months=("2024-01",),
             validation_months=("2024-02",),
             title="소형 학습",
+            max_minutes=max_minutes,
         )
         if kind == "train"
         else None,
@@ -413,3 +422,48 @@ def test_once_and_check(pc):
     flags.check = False
     assert worker.run(pc, flags) == 1
     assert worker.run(pc, flags) == 0
+
+
+def test_drive_request_uses_120_minute_inputs_and_checks_all_eight_artifacts(pc):
+    from datetime import datetime
+
+    from test_prediction_horizons import make_month
+
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    horizon = PredictionHorizon(120)
+    datasets = pc.drive / "training_sets"
+    for month, day in [(1, 31), (2, 29)]:
+        features, _ = make_month(
+            horizon.dataset_root(datasets),
+            datetime(2024, month, day, 21),
+            horizon.targets,
+        )
+        manifest = features.with_name("manifest.json")
+        info = json.loads(manifest.read_bytes())
+        manifest.write_text(
+            json.dumps({**info, "month": features.parent.name, "max_minutes": 120}),
+            encoding="utf-8",
+        )
+    pc.store.sync_folder(datasets)
+    assert pc.store.datasets() == {}
+    assert pc.store.datasets(max_minutes=120) == {
+        "features-base": ("2024-01", "2024-02")
+    }
+    request = submit(pc, max_minutes=120)
+    assert pc.poll() == "sync"
+    folder = pc.drive / "models/lightgbm" / pc.active.run_id
+    model = read_model_run(folder, "Drive")
+    assert tuple(model.files) == horizon.targets
+    pc.store.sync_folder(pc.drive / "models")
+    final = next(
+        item
+        for item in pc.store.memory.items.values()
+        if item["name"] == model.files["return_90_120"].name
+    )
+    digest = final["sha256Checksum"]
+    final["sha256Checksum"] = "0" * 64
+    assert restart(pc).poll() == "sync"
+    final["sha256Checksum"] = digest
+    assert restart(pc).poll() == "succeeded"
+    assert pc.store.get(pc.id, request.job_id)[1].progress == 100
