@@ -141,7 +141,7 @@ $month = '2025-01'
 if ($LASTEXITCODE -ne 0) { throw "$month C 생성 실패" }
 ```
 
-`--features`에는 선택 ID만 전달한다. 대여소·요일·시간대는 자동으로 붙는다. `@C`는 위 배열을 명령 인자로 펼치는 PowerShell 문법이다. 피처 옵션을 생략하면 이 문서의 C와 다른 기본 조합이 생성된다.
+`--features`에는 선택 ID만 전달한다. 대여소·요일·시간대는 자동으로 붙는다. `@C`는 위 배열을 명령 인자로 펼치는 PowerShell 문법이다. 피처 옵션을 생략하면 이 문서의 C와 다른 기본 조합이 생성된다. 새 C·F는 기상·기압 정책을 구분하는 `-wx2-pa1`이 조합명에 붙는다. 이전 폴더를 옮기거나 이름을 바꾸지 말고 아래 명령으로 계산한 경로에 대상 월을 생성한다.
 
 ```powershell
 $caseProfile = & $py -c "import sys; from ai_backend.features.dataset_catalog import feature_profile; print(feature_profile(tuple(sys.argv[1:])))" @C
@@ -160,7 +160,7 @@ if ($LASTEXITCODE -ne 0 -or $q.key_check -ne 'passed' -or $q.dataset_id -ne $met
 ```
 
 1. `$folder`에 `features.parquet`·`targets.parquet`·`manifest.json`·`quality.json` 네 파일이 있어야 한다. 실제 모델 열 수는 `prediction_at_kst`와 `snapshot_month`를 제외한다. `station_no`는 모델 입력에 포함한다. 2025.01 기존 기준판의 피처 행 수는 12,340,512행이다. 다르면 누락 일자와 기준판 버전을 확인한다.
-2. `target_basis`가 기록 기준인지, `usual_pf.basis`가 `recorded_nonempty_pf_v1`인지, `weather_fallback.policy`가 `seoul_adjacent_grid_v1`인지 확인한다. 예상하지 못한 누락 일자, 타깃 유효 건수 0, 열 전체 결측은 사유를 확인한 뒤 진행한다. `target_rows`와 타깃별 유효 건수는 다를 수 있다.
+2. `target_basis`가 선택한 T01 기준(기록 또는 확인)인지, `usual_pf.basis`가 `recorded_nonempty_pf_v1`인지 확인한다. 기상은 `weather_fallback.policy=seoul_hourly_repair_v2`, 기압은 `pressure_release.fallback=previous_hour_v1`을 사용한다. 예상하지 못한 누락 일자, 타깃 유효 건수 0, 열 전체 결측은 사유를 확인한 뒤 진행한다. `target_rows`와 타깃별 유효 건수는 다를 수 있다.
 3. `$month`를 `2025-07`로 바꾸고 생성·검사를 반복한다. 두 달에 `--features @F`도 따로 생성해 Q03을 진행한다. 이때 조합명 계산에도 `@F`를 사용하고 기대 열 수를 65로 바꾼다. F에는 T4와 세 N-D가 모두 들어 있다.
 4. Q02는 `2025-06`·`2025-12`의 C부터 확인한다. 각 월에 기본 명령과 `--include-estimated-zeros`를 추가한 명령을 한 번씩 실행한다. 추정 포함은 아래 Q02의 서울 통합 조건이 충족된 경우에만 실행한다. 후자의 폴더명은 `$caseProfile` 뒤에 `-estimated_zero_v2`가 붙는다. 이미 생성한 월은 입력 버전과 품질 확인 후 재사용한다. 재생성할 때는 새 출력 폴더를 지정하고 기존 결과를 보존한다.
 
@@ -368,12 +368,13 @@ Q 통과 후 검증 6개월에 동일한 재고 환산 규칙을 적용한다. B
 
 초기 설정 L과 피처 C를 고정한다. T01과 T02는 각자 같은 기준으로 학습·검증 월을 구성하고 두 실행의 입력 열과 값이 같은지 확인한다. 월별 기본 보고서는 정답 표본이 다르므로 이용량 비교에는 Q04의 고정 실측 키로 별도 채점한 수치만 사용한다. T02에서 추정 근거가 부족한 칸은 결측으로 유지한다.
 
-- [ ] **T01 · 기록 기반** — 추정 옵션을 끄고 manifest의 target_basis가 기록 기준인지 확인한다. 운영·수집 근거 파일로 확인 기준이 적용된 경우 별도 실행으로 구분한다. 여섯 타깃별 유효 학습 건수를 기록한다.
+- [ ] **T01 · 추정 제외** — 운영·수집 근거가 없으면 기록 기준(`recorded`), 두 근거가 모두 있으면 확인 기준(`confirmed`)으로 구분한다. 같은 실험의 12개월은 모두 같은 기준이어야 한다. 여섯 타깃별 유효 학습 건수를 기록한다.
 - [ ] **T02 · 추정 0건 포함** — 세 구간의 Q02를 통과한 통합본에서만 옵션을 켜고 기존 실측 정답의 변경이 0건인지 확인한다. 추정값을 입력 피처로 사용하지 않는다. 저이용·고이용 대여소별 재고 오차도 비교한다.
 
 | ID | Run ID 또는 링크 | 재고 MAE / RMSE | 공통 N / 예측률 | 판정·비고 |
 | --- | --- | --- | --- | --- |
-| T01 |  |  |  |  |
+| T01-recorded |  |  |  |  |
+| T01-confirmed |  |  |  |  |
 | T02 |  |  |  |  |
 
 **결정 기록**　채택한 target_basis ______　선정 근거 ______　저이용 대여소 영향 ______
@@ -384,12 +385,17 @@ T01의 구간 종료 경계와 Q03·Q04를 확인한 뒤, 0-3의 `$C`로 2025년
 
 ```powershell
 $caseId = 'T01'
-if ($caseId -notin @('T01','T02')) { throw 'T01 또는 T02를 지정하세요.' }
+$t01Basis = 'recorded'  # T01에서만 사용. 운영·수집 확인 기준이면 'confirmed'
+if ($caseId -cnotin @('T01','T02')) { throw 'T01 또는 T02를 지정하세요.' }
+if ($caseId -eq 'T01' -and $t01Basis -cnotin @('recorded','confirmed')) { throw 'T01 기준을 확인하세요.' }
+$basisId = if ($caseId -eq 'T02') { 'estimated' } else { $t01Basis }
+$experiment = if ($caseId -eq 'T02') { 'T02' } else { "T01-$t01Basis" }
 $caseProfile = & $py -c "import sys; from ai_backend.features.dataset_catalog import feature_profile; print(feature_profile(tuple(sys.argv[2:]), include_estimated_zeros=sys.argv[1]=='T02'))" $caseId @C
 if ($LASTEXITCODE -ne 0) { throw '조합명 확인 실패' }
 if ($caseId -eq 'T02' -and -not $caseProfile.EndsWith('-estimated_zero_v2')) { throw '서울 v2 추정 경계 검사 필요' }
-$expected = & $py -c "import sys; from ai_backend.training.build_targets import RECORDED_TARGET_BASIS, ESTIMATED_TARGET_BASIS; print(ESTIMATED_TARGET_BASIS if sys.argv[1]=='T02' else RECORDED_TARGET_BASIS)" $caseId
-if ($LASTEXITCODE -ne 0) { throw '정답 기준 확인 실패' }
+$policies = & $py -c "import json,sys; from ai_backend.training import build_targets as t; from ai_backend.features.profile_versions import WEATHER_POLICY, PRESSURE_FALLBACK; print(json.dumps(dict(target=getattr(t, sys.argv[1].upper()+'_TARGET_BASIS'), weather=WEATHER_POLICY, pressure=PRESSURE_FALLBACK)))" $basisId
+if ($LASTEXITCODE -ne 0) { throw '정답 및 기상 기준 확인 실패' }
+$expected = $policies | ConvertFrom-Json -ErrorAction Stop
 $trainMonths = 1..6 | ForEach-Object { '2025-{0:D2}' -f $_ }
 foreach ($i in 1..12) {
     $ym = '2025-{0:D2}' -f $i
@@ -397,20 +403,20 @@ foreach ($i in 1..12) {
     $m = Get-Content -LiteralPath (Join-Path $dir 'manifest.json') -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json
     $q = Get-Content -LiteralPath (Join-Path $dir 'quality.json') -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json
     if ($m.max_minutes -ne 120 -or @($m.target_columns).Count -ne 6 -or $m.target_columns -notcontains 'target_rental_60_120' -or $m.target_columns -notcontains 'target_return_60_120') { throw "$ym 120분 정답 6종 확인 필요" }
-    if ($m.month -ne $ym -or $m.target_basis -ne $expected -or $m.dataset_id -ne $q.dataset_id -or $q.key_check -ne 'passed' -or $m.weather_fallback.policy -ne 'seoul_adjacent_grid_v1' -or $m.usual_pf.basis -ne 'recorded_nonempty_pf_v1') {
+    if ($m.month -ne $ym -or $m.target_basis -cne $expected.target -or $m.dataset_id -ne $q.dataset_id -or $q.key_check -ne 'passed' -or $m.weather_fallback.policy -cne $expected.weather -or $m.pressure_release.fallback -cne $expected.pressure -or $m.usual_pf.basis -ne 'recorded_nonempty_pf_v1') {
         throw "$ym 입력 또는 정답 기준 확인 필요"
     }
 }
 $settings = Join-Path $work 'lightgbm-L.json'
 '{"objective":"regression","learning_rate":0.05,"num_leaves":63,"max_depth":8,"min_data_in_leaf":100,"feature_fraction":0.8,"bagging_fraction":0.8,"bagging_freq":1,"seed":42}' | Set-Content -LiteralPath $settings -Encoding utf8
 if ($env:MODUTA_DRIVE_ROOT) { throw '로컬 검증용 세션에서 MODUTA_DRIVE_ROOT 설정을 확인하세요.' }
-& $py -m ai_backend.training.train_model_c --dataset-dir $sets120 --max-minutes 120 --models-dir $models --profile $caseProfile --train-months @trainMonths --validation-start 2025-07 --validation-end 2025-12 --algorithm lightgbm --rounds 120 --settings $settings --selection-metric mae --inventory-dir (Join-Path $bike 'inventory') --rental-dir (Join-Path $bike 'rental_10min') --run-title "서울-v1.4-120m-$caseId-C-2025"
+& $py -m ai_backend.training.train_model_c --dataset-dir $sets120 --max-minutes 120 --models-dir $models --profile $caseProfile --train-months @trainMonths --validation-start 2025-07 --validation-end 2025-12 --algorithm lightgbm --rounds 120 --settings $settings --selection-metric mae --inventory-dir (Join-Path $bike 'inventory') --rental-dir (Join-Path $bike 'rental_10min') --run-title "서울-v1.4-120m-$experiment-C-2025"
 if ($LASTEXITCODE -ne 0) { throw "$caseId 학습 실패" }
 ```
 
 **중단 후 재개 확인** — 일반 학습은 같은 명령 끝에 `--resume`을 붙이거나 화면의 **이어서 학습**을 이용한다. 같은 PC·모델 저장 위치에서 데이터 버전, 피처, 기간, 최대 예측 시간, 알고리즘·설정과 공유 제한이 일치하는지 확인한다. 크기와 SHA-256이 맞는 완료 모델만 복원한다. 중단된 타깃은 첫 반복부터 학습한다. 최종 `manifest.json`의 `resumed_targets`와 모델 6개를 대조한다. 후보 탐색 도중의 모델은 이 방법으로 복원하지 않는다.
 
-T02는 추정 0건 3구간 검증 후 위 코드 첫 줄의 `$caseId`를 `'T02'`로 변경해 실행한다. T01에서 운영·수집 근거 파일이 모두 발견되어 `CONFIRMED_TARGET_BASIS`가 적용됐다면 기록 기준과 구분해 별도 실험으로 남긴다.
+T02는 추정 0건 3구간 검증 후 위 코드 첫 줄의 `$caseId`를 `'T02'`로 변경해 실행한다. T02에서는 `$t01Basis`를 무시한다. T01에서 `$t01Basis`는 생성된 정답을 검사하는 용도다. 생성기가 근거 파일에 따라 결정한 기준을 바꾸지는 않는다. 확인 기준과 기록 기준을 모두 시험할 때는 별도 작업 폴더를 사용한다.
 
 ### 결과 확인과 재시도
 
@@ -419,7 +425,7 @@ T02는 추정 0건 3구간 검증 후 위 코드 첫 줄의 `$caseId`를 `'T02'`
 | `<작업 폴더>/models/run-*/manifest.json` | `run_id`, 실행자, `datasets`, `training_months`, `validation_months`, `feature_columns` 순서, `target_basis`, `max_minutes=120`, `prediction_intervals=[[0,30],[30,60],[60,120]]`, `training_rows`, `training_settings`와 `models`에 적힌 파일 6개 |
 | 같은 폴더 `metrics.json` | 주 지표 `overall.inventory_60.mae`와 `samples`, 월별 `monthly`, 재고 누락·조회 오류 `inventory_notes` |
 | `metrics.json` 확장 평가 | `overall.rental_0_120`·`return_0_120`·`inventory_120`의 MAE·RMSE·표본 수를 각각 확인한다 |
-| `inventory_comparison.overall` | `candidate_samples`·`observed_samples`는 전체 범위, `samples`는 B02까지 가능한 공통 범위다. 공통 범위의 `model_c`·`persistence`·`historical`을 비교한다 |
+| `inventory_comparison.overall` | `candidate_samples`·`observed_samples`는 전체 범위, `samples`는 B02까지 가능한 공통 범위다. 공통 범위의 `model_c`·`persistence`·`historical`을 비교한다. 후보 집계가 중단된 월과 전체의 후보 수·확보율은 `null`이다. |
 | `inventory_comparison_120.overall` | 동일한 항목을 120분 공통 표본에서 확인한다. 60분 결과와 표본 수를 합치지 않는다 |
 | `selection_score` | `--selection-metric mae`일 때 여섯 이용량 타깃 MAE의 평균이다. 한 타깃이라도 표본이 없으면 종합 점수는 산출하지 않는다. 60분 재고 MAE와 구분한다 |
 | 팀 공유 | 로컬 결과를 먼저 확인하고 공유 가능한 완성본만 게시한다. 공유 실행은 `bike-ai/models/horizon-120m-v2/<알고리즘>/run-*/`에서 찾는다. 팀원에게 Run ID·학습셋 ID와 결과 경로를 전달한다. 로컬 MLflow 링크만으로는 다른 PC에서 확인하기 어렵다 |
