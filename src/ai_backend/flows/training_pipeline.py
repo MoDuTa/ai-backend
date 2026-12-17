@@ -29,6 +29,7 @@ from ai_backend.features.data_versions import checksum, dataset_checksum, file_v
 from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.features.monthly_inputs import PRESSURE_RELEASE, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
+from ai_backend.features.profile_versions import GRID_GROUPS, WEATHER_POLICY
 from ai_backend.features.regions import SEOUL, nationwide_destination
 from ai_backend.features.registry import (
     FEATURE_LABELS,
@@ -39,7 +40,6 @@ from ai_backend.features.registry import (
     REQUIRED_LABELS,
     SDOT_FEATURE_FILE,
 )
-from ai_backend.features.seoul_weather import GRID_GROUPS, WEATHER_POLICY
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,

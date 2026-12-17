@@ -8,6 +8,8 @@
 
 피처 조합의 폴더명이 추정 0건 접미사를 포함해 255바이트를 초과하면 정렬한 조합명에서 SHA-256 앞 32자리를 구해 `features-set_<ID>`로 줄입니다. 추정 0건 접미사는 유지합니다. 로컬 목록은 월별 `manifest.json`의 `feature_groups`로 조합을 확인하며 원격 화면에는 ID가 표시됩니다.
 
+서울에서 피처를 선택해 생성하면 기상·강수형태에는 `-wx2`, 해면기압에는 `-pa1`을 조합명에 추가합니다. 두 정책을 함께 쓰면 `-wx2-pa1`이고 추정 0건 표시는 마지막에 붙습니다. 로컬과 Drive에서 같은 이름을 사용합니다. 이전 경로도 조회할 수 있으며 새 정책으로 실험하려면 새 조합으로 대상 월을 모두 생성하세요. 같은 버전의 다른 산출물은 자동 교체하지 않습니다.
+
 ## 폴더 구조
 
 ```text
@@ -120,7 +122,7 @@ uv run --locked --env-file .env python -m ai_backend.drive.jobs probe --worker d
 서울 학습 요청 예시입니다. 실행 PC ID는 영문 소문자·숫자로 시작하며 밑줄과 하이픈을 포함해 최대 63자입니다. 요청자는 `--operator` 또는 `MODUTA_OPERATOR_ID`로 지정합니다. 제목은 앞뒤 공백을 제외한 80자 이내이며 탭과 줄바꿈 등 제어 문자는 허용하지 않습니다. 학습 월은 건너뛸 수 있고 검증 월은 마지막 학습 월 이후의 연속된 달을 지정합니다. CLI는 등록 시 파일 존재 여부를 확인하지 않습니다. 과거 요청은 계속 조회할 수 있으며 새 기준에 맞지 않는 대기 요청은 Worker가 해당 건만 실패로 기록합니다.
 
 ```powershell
-uv run --locked --env-file .env python -m ai_backend.drive.jobs submit --worker desktop --operator tester --algorithm catboost --profile features-holidays-weather-precipitation --train 2024-01 2024-02 --validate 2024-03 --title "서울 수요 예측"
+uv run --locked --env-file .env python -m ai_backend.drive.jobs submit --worker desktop --operator tester --algorithm catboost --profile features-holidays-weather-precipitation-wx2 --train 2024-01 2024-02 --validate 2024-03 --title "서울 수요 예측"
 uv run --locked --env-file .env python -m ai_backend.drive.jobs list --worker desktop
 $job = Read-Host '등록할 때 출력된 job-으로 시작하는 ID'
 uv run --locked --env-file .env python -m ai_backend.drive.jobs show --worker desktop --job $job
@@ -619,7 +621,7 @@ uv run --locked python -m ai_backend.training.train_model_c --algorithm catboost
 다음 명령은 Drive 학습셋에서 대여·반납 모델 4개를 순서대로 학습하고 결과를 공유합니다. 로컬 학습셋을 사용할 때는 `--dataset-dir`을 생략합니다.
 
 ```powershell
-uv run --locked python -m ai_backend.training.train_model_c --algorithm random_forest --dataset-dir "$drive\training_sets" --profile features-holidays-weather-precipitation-events --train-months 2022-01 --validation-start 2022-02 --validation-end 2022-02 --drive-root "$drive"
+uv run --locked python -m ai_backend.training.train_model_c --algorithm random_forest --dataset-dir "$drive\training_sets" --profile features-holidays-weather-precipitation-events-wx2 --train-months 2022-01 --validation-start 2022-02 --validation-end 2022-02 --drive-root "$drive"
 ```
 
 대여소 번호 등 문자열은 학습 월에서 만든 정수 코드로 변환합니다. 처음 보는 문자열과 결측은 `NaN`으로 처리합니다. 트리는 코드를 수치로 비교하므로 코드 순서가 분할에 영향을 줄 수 있습니다. **성능 검증** 탭에서 `models/random_forest/run-*/`의 공유 모델을 선택하면 학습 시점의 피처 순서와 범주 코드를 복원합니다. 팀에서 생성한 `.skops` 파일과 manifest를 함께 사용하고, `uv sync --locked`로 학습 PC와 scikit-learn 버전을 맞춥니다.
@@ -640,7 +642,7 @@ uv run --locked python -m ai_backend.training.train_model_c --algorithm random_f
 
 ```powershell
 $env:MODUTA_DUCKDB_MEMORY_LIMIT = '1GB'
-$profileId = 'features-holidays-weather-precipitation-events'
+$profileId = 'features-holidays-weather-precipitation-events-wx2'
 uv run --locked python scripts/benchmark_random_forest.py --profile $profileId --train-months 2022-01 --validation-month 2022-02
 $months = 1..12 | ForEach-Object { '2022-{0:D2}' -f $_ }
 uv run --locked python scripts/benchmark_random_forest.py --profile $profileId --train-months $months --validation-month 2023-01 --rounds 4

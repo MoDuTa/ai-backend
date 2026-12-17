@@ -22,6 +22,7 @@ from openpyxl import load_workbook
 from ai_backend.features.custom_features import CUSTOM_KEY, custom_labels
 from ai_backend.features.drive_catalog import Catalog, allowed_path, read_catalog
 from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.profile_versions import POLICY_LABELS, policy_suffix
 from ai_backend.features.regions import (
     DAEJEON,
     NATIONWIDE,
@@ -430,7 +431,7 @@ def feature_profile(
     base = [key for key in FEATURE_LABELS if key in features]
     custom = sorted({key for key in features if CUSTOM_KEY.fullmatch(key)})
     profile = "features-" + ("-".join((*base, *custom)) or "base")
-    suffix = ESTIMATED_SUFFIX if include_estimated_zeros else ""
+    suffix = policy_suffix(features) + (ESTIMATED_SUFFIX if include_estimated_zeros else "")
     # 단일 경로 구성요소와 원격 요청의 255자 제한을 함께 지킨다.
     if len((profile + suffix).encode()) > 255:
         profile = "features-set_" + sha256(profile.encode()).hexdigest()[:32]
@@ -452,7 +453,7 @@ def profile_groups(profile: str, months: dict | None = None) -> tuple[str, ...]:
         return ()
     if key in ("legacy", "features-base"):
         return ()
-    return tuple(key.removeprefix("features-").split("-"))
+    return tuple(k for k in key.removeprefix("features-").split("-") if k not in POLICY_LABELS)
 
 
 def profile_label(
@@ -477,6 +478,9 @@ def profile_label(
         )
         or (f"피처 조합 {profile[13:25]}" if profile.startswith("features-set_") else "기본 피처")
     )
+    for part in profile.split("-"):
+        if part in POLICY_LABELS:
+            label += f" · {POLICY_LABELS[part]}"
     return label + " · 추정 0건 포함" if profile.endswith(ESTIMATED_SUFFIX) else label
 
 

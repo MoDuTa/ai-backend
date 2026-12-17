@@ -184,7 +184,7 @@ def test_pressure_hourly_lag_and_year_boundary(work_dir: Path):
            (108, '2025-01-31 22:00', 1005.6, 'normal')""",
     )
     build_monthly_dataset(drive, out, "2025-01", ("pressure",))
-    folder = out / "features-pressure/2025-01"
+    folder = out / "features-pressure-pa1/2025-01"
     features = folder / "features.parquet"
     rows = duckdb.sql(
         """
@@ -256,7 +256,7 @@ def test_grid_weather_year_boundary_and_no_chained_repairs(work_dir: Path):
         with gzip.open(fixture_path(drive, WEATHER_FILES.format(year=year)), "wt") as f:
             f.write(header + data)
     build_monthly_dataset(drive, out, "2025-01", ("weather",))
-    folder = out / "features-weather" / "2025-01"
+    folder = out / "features-weather-wx2" / "2025-01"
     rows = duckdb.sql("""
         SELECT temperature_c, precipitation_1h_mm, relative_humidity_pct, wind_speed_ms
         FROM read_parquet(?) WHERE prediction_at_kst < '2025-01-01 05:00'
@@ -314,7 +314,7 @@ def test_selected_features_use_only_available_sources(work_dir: Path) -> None:
     )
     assert stages == list(BuildStage)
     assert rows == 31 * 144 and target_rows > 0
-    profile = "features-weather-subway-events"
+    profile = "features-weather-subway-events-wx2"
     features, _ = output_profiles(out)[profile]["2024-05"]
     with duckdb.connect() as db:
         result = db.execute(
@@ -1408,7 +1408,7 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
     ) as stream:
         stream.write("2024-06-06T06:00:00+09:00,60,127,15.0,0,62,1.2\n")
     build_monthly_dataset(drive, output, "2024-06", ("holidays", "weather"))
-    legacy = output / "features-holidays-weather" / "2024-06"
+    legacy = output / "features-holidays-weather-wx2" / "2024-06"
     manifest = legacy / "manifest.json"
     metadata = json.loads(manifest.read_text(encoding="utf-8"))
     del metadata["quality_file"]
@@ -1471,14 +1471,14 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
             await user.should_see("Drive에 공유", retries=30)
             user.find(kind=ui.button, content="Drive에 공유").click()
             await user.should_see(
-                "2024-06 학습 피처 · 공휴일 + 격자 날씨 실황 · 공유 Drive", retries=30
+                "2024-06 학습 피처 · 공휴일 + 격자 날씨 실황 · 기상 보완 v2 · 공유 Drive", retries=30
             )
 
     asyncio.run(check_creator())
     shared = drive / "training_sets"
-    assert (shared / "features-holidays-weather" / "2024-05" / "quality.json").is_file()
+    assert (shared / "features-holidays-weather-wx2" / "2024-05" / "quality.json").is_file()
     assert not (
-        shared / "features-holidays-weather" / "2024-06" / "quality.json"
+        shared / "features-holidays-weather-wx2" / "2024-06" / "quality.json"
     ).exists()
     trained_from = []
 
@@ -2000,3 +2000,37 @@ def test_long_feature_profile_round_trip(tmp_path, estimated):
     manifest.write_text('{"feature_groups":["month"]}')
     assert not profile_groups(profile, months)
     assert "피처 조합" in profile_label(profile, months=months)
+
+
+def test_weather_workflow_publishes_beside_legacy_month(work_dir):
+    from ai_backend.flows.training_pipeline import (
+        generate_month,
+        share_month,
+        verify_month,
+    )
+
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    month = "2024-05"
+    request = WorkflowRequest(
+        str(drive), str(out), str(work_dir / "models"), str(work_dir / "tracking"),
+        (month,), "2024-06", "2024-06", ("weather",), False,
+    )
+    job = create_workflow(work_dir / "jobs", request)
+    shared = drive / "training_sets"
+    for root in (out, shared):
+        old = root / "features-weather" / month
+        old.mkdir(parents=True)
+        (old / "manifest.json").write_text('{"policy":"old"}')
+
+    assert request.profile == "features-weather-wx2"
+    assert feature_profile(("precipitation", "pressure")) == "features-precipitation-pressure-wx2-pa1"
+    assert profile_label(request.profile) != profile_label("features-weather")
+    for _ in range(2):
+        generate_month.fn(job, request, month)
+        dataset_id = verify_month.fn(job, request, month)
+        share_month.fn(job, request, month, dataset_id)
+    for root in (out, shared):
+        assert (root / "features-weather" / month / "manifest.json").read_text() == '{"policy":"old"}'
+        current = root / request.profile / month / "manifest.json"
+        assert json.loads(current.read_text(encoding="utf8"))["dataset_id"] == dataset_id

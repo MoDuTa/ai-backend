@@ -19,6 +19,7 @@ from ai_backend.features.dataset_catalog import (
     MONTH_PATTERN,
     holiday_items,
 )
+from ai_backend.features.profile_versions import PRESSURE_FALLBACK
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.features.registry import (
     HOLIDAY_FILES,
@@ -63,7 +64,7 @@ WEATHER_LOOKBACK_MINUTES = WEATHER_LAG_MINUTES + 60
 PRESSURE_RELEASE = {
     "station_id": 108,
     "policy": "hourly_lag",
-    "fallback": "previous_hour_v1",
+    "fallback": PRESSURE_FALLBACK,
     "lag_minutes": WEATHER_LAG_MINUTES,
 }
 PRESSURE_SQL = f"""

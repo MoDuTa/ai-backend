@@ -13,11 +13,9 @@ from ai_backend.features.monthly_inputs import (
     MonthInputs,
     station_query,
 )
+from ai_backend.features.profile_versions import WEATHER_POLICY
 from ai_backend.features.registry import GROUP_OUTPUT_COLUMNS
 from ai_backend.preprocessing.seoul_weather import HOUR, repair_grid_hours
-
-WEATHER_POLICY = "seoul_hourly_repair_v2"
-GRID_GROUPS = ("weather", "precipitation")
 
 # 2022~2025년 보유 격자 중 변을 공유하는 이웃만 사용한다.
 # 특정 시각의 결측 여부에 따라 이웃을 바꾸거나 더 먼 격자까지 찾지 않는다.

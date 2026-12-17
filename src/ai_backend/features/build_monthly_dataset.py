@@ -47,6 +47,7 @@ from ai_backend.features.neighbor_usage import (
     neighbor_join,
     stage_neighbors,
 )
+from ai_backend.features.profile_versions import GRID_GROUPS
 from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
 from ai_backend.features.registry import (
     DAEJEON_LABELS,
@@ -64,7 +65,6 @@ from ai_backend.features.registry import (
     TARGET_EVIDENCE_FILES,
 )
 from ai_backend.features.seoul_weather import (
-    GRID_GROUPS,
     stage_pressure,
     stage_weather_fills,
 )

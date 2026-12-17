@@ -180,6 +180,10 @@ feature_id = register_custom_feature(drive, recipe)
 
 `collection/rental_history.py`는 대여 시간별로 반복 조회합니다. `preprocessing/rental_history_month.py`로 중복을 제거하고 대여·반납 최초 수신 시각을 각각 확인합니다. 건별 원본과 지연 보고서는 기존 과거 대여이력과 분리합니다. 수집 성공을 0건의 근거로 쓰지 않습니다. 반납 후에만 보이는 대여가 있을 수 있으므로 실시간 피처는 각 이벤트의 최초 수신 시각으로 제한하고 보정본의 정보를 과거로 소급하지 않습니다. 회차·월 경계와 중복 처리는 `tests/test_rental_history.py`, `tests/test_rental_history_month.py`에서 확인합니다.
 
+## 학습셋 조합과 버전
+
+월별 생성과 Prefect에서는 `feature_profile`로 조합명을 계산합니다. 서울 기상·기압 보완 정책의 버전은 `features/profile_versions.py`에서 관리합니다. 계산이 바뀌면 해당 버전을 올리고 기존 경로는 보존합니다. 조합명이 축약될 수 있으므로 이름을 직접 분해하지 말고 `profile_groups`와 월별 명세를 사용합니다.
+
 ## 정제와 학습셋 생성
 
 1. [전처리 모듈](src/ai_backend/preprocessing/)의 입출력 형식과 [README의 정제 명령](README.md#데이터-정제-스크립트)을 확인합니다. 형식이 달라졌으면 샘플에서 컬럼명, 인코딩, 날짜, 대여소 키를 먼저 검증합니다. Drive에서 큰 ZIP을 직접 읽기 어렵다면 해당 파일을 로컬로 복사해 처리할 수 있습니다.
