@@ -11,7 +11,8 @@ import pytest
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
 
-from ai_backend.features.build_monthly_dataset import build_monthly_dataset
+from ai_backend.features import daejeon_monthly
+from ai_backend.features.build_monthly_dataset import BuildStage, build_monthly_dataset
 from ai_backend.features.daejeon_monthly import source_path
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import list_datasets
@@ -468,3 +469,100 @@ def test_daejeon_neighbor_checkboxes(all_maps, heights, tmp_path):
             assert not (all_maps / "training_sets").exists()
 
     asyncio.run(view())
+
+
+@pytest.mark.parametrize("with_height", [False, True])
+def test_station_rollback_during_feature_read_uses_verified_snapshot(
+    drive, heights, tmp_path, monkeypatch, with_height
+):
+    station = source_path(drive, "monthly_stations", MONTH)
+    original_hash = checksum(station)
+    backup = tmp_path / "old.parquet"
+    changed = tmp_path / "new.parquet"
+    table = pd.read_parquet(station)
+    table["nx"] = 77
+    table["latitude"] = 36.01
+    table.to_parquet(changed, index=False)
+    replaced = False
+
+    def switch_after_verification(path):
+        nonlocal replaced
+        digest = checksum(path)
+        if path.name == station.name and not replaced:
+            replaced = True
+            station.replace(backup)
+            changed.replace(station)
+        return digest
+
+    def rollback(stage):
+        if stage == BuildStage.FEATURES:
+            # 목록 조회에 쓰는 검사는 건드리지 않고 실제 피처 생성 중 교체한다.
+            monkeypatch.setattr(daejeon_monthly, "checksum", switch_after_verification)
+        if stage == BuildStage.TARGETS:
+            assert replaced
+            backup.replace(station)
+
+    out = tmp_path / "out"
+    selected = ("srtm_elevation",) if with_height else ()
+    build_monthly_dataset(
+        drive, out, MONTH, selected, region="daejeon", progress=rollback
+    )
+    [result] = out.glob("regions/daejeon/features-*/2025-04")
+    features = pd.read_parquet(result / "features.parquet")
+    assert features.nx.eq(66).all()
+    if with_height:
+        assert (
+            features.loc[features.station_no == "ST0003", "srtm_elevation_m"]
+            .eq(63)
+            .all()
+        )
+    metadata = json.loads((result / "manifest.json").read_text("utf8"))
+    assert {
+        "path": station.relative_to(drive).as_posix(),
+        "sha256": original_hash,
+    } in metadata["source_versions"]
+    assert checksum(station) == original_hash
+
+
+@pytest.mark.parametrize("part", ["station", "manifest"])
+def test_station_snapshot_rejects_changes_since_source_hash(drive, tmp_path, part):
+    station = source_path(drive, "monthly_stations", MONTH)
+    report = station.parent.parent / "manifest.json"
+
+    def change_input(stage):
+        if stage != BuildStage.FEATURES:
+            return
+        data = json.loads(report.read_text("utf8"))
+        if part == "station":
+            pd.read_parquet(station).assign(nx=77).to_parquet(station, index=False)
+            data["outputs"]["monthly/monthly.parquet"]["sha256"] = checksum(station)
+        report.write_text(json.dumps(data, indent=2), encoding="utf8")
+
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="기준판.*변경"):
+        build_monthly_dataset(
+            drive, out, MONTH, (), region="daejeon", progress=change_input
+        )
+    assert not list(out.rglob("features.parquet"))
+
+
+def test_dataset_publish_retries_busy_directory(drive, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    rename = Path.rename
+    blocked = False
+
+    def deny_once(path, target):
+        nonlocal blocked
+        if not blocked and target.name == MONTH and path.name.startswith(".publish-"):
+            blocked = True
+            error = PermissionError("temporary sharing violation")
+            error.winerror = 5
+            raise error
+        return rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", deny_once)
+    build_monthly_dataset(drive, out, MONTH, (), region="daejeon")
+    assert blocked
+    [result] = out.glob("regions/daejeon/features-*/2025-04")
+    assert (result / "features.parquet").is_file()
+    assert (result / "manifest.json").is_file()

@@ -60,6 +60,9 @@ def page_rows(source, page):
                 "category": text_field(row, "category"),
                 "value": weather_value(row, "fcstValue" if forecast else "obsrValue"),
             }
+    elif source == "seoul/rental_history":
+        for row in obj["rows"]:
+            yield {**row, "collected_at": received}
     elif group == "seoul":
         hist = product == "hourly_inventory"
         for row in obj["getStationListHist" if hist else "rentBikeStatus"]["row"]:

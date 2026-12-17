@@ -175,6 +175,10 @@ feature_id = register_custom_feature(drive, recipe)
 2. 실제 자료가 있는 서울 월 하나에서 **사용 가능 입력**의 한글 묶음을 선택해 작은 범위로 검증합니다. 생성된 `features.parquet`에서 출력 열·단위·대표 값을 원본과 대조하고, `station_no × prediction_at_kst` 중복, 공개 직전·직후 값, 만료 후 `NULL`을 확인합니다. `manifest.json`에서 피처 조합·입력 버전, `quality.json`에서 결측률을 확인합니다.
 3. 코드 변경 시 [월별 피처 선택 테스트](tests/test_monthly_feature_selection.py)의 카탈로그 검색·월별 선택·사용자 피처 결합 사례를 참고해 관련 검사를 실행합니다. 인계 기록에는 **지역 / 원본·정제 상대 경로 / 보유 데이터 한글 이름 / 피처 이름과 ID / 실제 수록·검증 월 / 공개 시차·누락**을 남깁니다. 팀원은 같은 코드 버전과 공유 Drive를 사용해 새로고침한 뒤 같은 피처를 선택할 수 있습니다.
 
+### 실시간 서울 대여이력
+
+`collection/rental_history.py`는 대여 시간별로 반복 조회합니다. `preprocessing/rental_history_month.py`로 중복을 제거하고 대여·반납 최초 수신 시각을 각각 확인합니다. 건별 원본과 지연 보고서는 기존 과거 대여이력과 분리합니다. 수집 성공을 0건의 근거로 쓰지 않습니다. 반납 후에만 보이는 대여가 있을 수 있으므로 실시간 피처는 각 이벤트의 최초 수신 시각으로 제한하고 보정본의 정보를 과거로 소급하지 않습니다. 회차·월 경계와 중복 처리는 `tests/test_rental_history.py`, `tests/test_rental_history_month.py`에서 확인합니다.
+
 ## 정제와 학습셋 생성
 
 1. [전처리 모듈](src/ai_backend/preprocessing/)의 입출력 형식과 [README의 정제 명령](README.md#데이터-정제-스크립트)을 확인합니다. 형식이 달라졌으면 샘플에서 컬럼명, 인코딩, 날짜, 대여소 키를 먼저 검증합니다. Drive에서 큰 ZIP을 직접 읽기 어렵다면 해당 파일을 로컬로 복사해 처리할 수 있습니다.

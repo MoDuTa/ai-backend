@@ -697,9 +697,41 @@ uv run --locked python -m ai_backend.features.drive_catalog --drive-root "$drive
 
 아래 입출력 경로는 공유 Google Drive의 `bike-ai/`를 기준으로 합니다. 각 스크립트는 프로젝트 루트에서 `uv run python -m ai_backend.preprocessing.<모듈명> --help`로 실행 옵션을 확인할 수 있습니다. 로컬 처리에는 Git에서 제외되는 `data/`를 사용할 수 있습니다.
 
-여러 달의 10분 실적을 교체하다 중단됐다면 처음과 같은 파일 목록으로 다시 실행해 복구하세요. 미완료 게시 기록이 남아 있으면 `--overwrite`를 사용해도 한 달만 따로 저장할 수 없습니다. 복구에 필요한 `.publication-pending` 폴더는 직접 삭제하지 마세요.
+#### 중단된 정제 게시 복구
 
-상위 폴더 쓰기 권한은 출력 폴더를 처음 만들 때 필요합니다. 기존 출력 폴더에서는 정제기들이 내부의 `.publish.lock`을 함께 사용합니다. 잠금 파일은 작업이 끝나도 남습니다. 여러 파일의 게시가 완료되면 복구 기록과 백업을 출력 폴더 안의 `.publish-cleanup-<고유 ID>`로 옮긴 뒤 정리합니다. 정리에 실패하면 경고에 경로가 남습니다. 게시된 결과는 바로 사용할 수 있고 다시 게시할 필요가 없습니다.
+여러 파일을 함께 게시하다 멈추면 **처음과 같은 파일 목록으로 정제를 재실행**할 수 있습니다. 정제 원본 없이 교체 전 결과만 복원하려면 아래 절차를 사용합니다. 복구하면 중단된 게시에서 새로 만든 파일과 남은 교체 대기본이 제거됩니다. 이미 완료한 게시에는 적용되지 않습니다.
+
+1. 다른 PC에서도 해당 출력 폴더에 쓰는 정제 작업을 멈추고 Drive 동기화가 끝났는지 확인합니다. `$output`은 `.publication-pending`이 들어 있는 출력 폴더입니다. 아래 명령으로 복구 범위를 먼저 확인합니다.
+
+   ```powershell
+   $output = Join-Path $drive 'processed\bike\seoul\rental_10min'
+   uv run --locked python -m ai_backend.preprocessing.publication --inspect "$output"
+   ```
+
+2. 출력 경로와 복원·제거할 월별 파일이 의도한 작업에 해당하는지 확인합니다. 복구할 기록이 없으면 여기서 마칩니다. 게시 기록 없이 임시 폴더만 남았다면 정리해도 되는지 확인합니다. 목록 확인만으로 백업 검사가 완료되지는 않습니다.
+3. **같은 PC와 경로에서** 마지막 줄의 `--expect` 뒤에 표시된 64자리 확인값만 입력합니다. 이전의 `--recover` 단독 명령은 더 이상 실행되지 않습니다.
+
+   ```powershell
+   $expected = Read-Host '확인한 게시의 64자리 확인값'
+   uv run --locked python -m ai_backend.preprocessing.publication --recover "$output" --expect "$expected"
+   ```
+
+4. 복구 명령은 게시 잠금을 잡고 경로·임시 폴더와 기록 파일의 식별 정보·기록 내용을 다시 대조합니다. 불일치하면 아무 파일도 되돌리지 않습니다. `--inspect`부터 다시 시작해 변경된 목록을 검토하세요. 새 확인값을 자동으로 받아 재시도하지 마세요.
+5. 복구 성공 후 `--inspect`에서 남은 게시가 없고 원래 월별 파일이 복원됐는지 확인합니다. 필요한 월만 다시 정제하고, 동기화 후 학습셋 생성을 재개합니다. `--overwrite`로 미완료 게시 검사를 건너뛸 수 없습니다.
+
+#### 정제기 버전을 바꾸기 전후의 복구
+
+버전 전환 전에 게시 작업을 멈추고 각 출력 폴더의 `.publication-pending` 유무를 확인합니다. 미완료 기록이 있으면 먼저 복구합니다. 실패 시 출력 폴더 전체를 숨김 폴더와 함께 별도 작업 위치에 보존하세요. `changes.json`을 수동 편집하거나 `old/`와 `ready/`를 삭제하면 복구 근거가 사라집니다.
+
+| 상황 | 처리 방법 |
+| --- | --- |
+| 구버전에서 게시 중단 후 업데이트 | 구버전은 기존 파일을 `true`, 새 파일을 `false`로 기록합니다. 기존 파일의 백업이 있거나, 교체 전 파일과 `ready/`의 대기본이 둘 다 남아 있으면 신버전으로 복구할 수 있습니다. 신버전은 첫 복원 전에 이전 판본의 SHA-256을 기록합니다. |
+| 구버전이 일부 백업을 원위치에 옮긴 뒤 중단 | `true`인 파일에 백업과 대기본이 모두 없으면 정상 복원과 백업 유실을 구별할 수 없습니다. 원위치 파일이 있더라도 자동 복구를 중단합니다. **구버전으로 강제 재실행하지 마세요.** Drive 버전 기록이나 별도 백업에서 게시 직전 판본을 확인한 뒤, 검증한 원본을 해당 출력 폴더의 `.publication-pending/old/<상대 경로>`에 복사하고 다시 조회·복구합니다. 원본을 확인할 수 없다면 기존 폴더를 보존하고 별도 출력 폴더에 같은 입력과 설정으로 전체 대상 파일을 재생성해 검증합니다. |
+| 신버전에서 게시나 복구 중단 후 구버전으로 복귀 | 기존 파일의 SHA-256 문자열이 든 기록은 구버전이 읽지 못합니다. 이미 버전을 되돌렸다면 해당 기록을 지원하는 신버전에서 먼저 조회·복구하고 미완료 기록이 사라진 뒤 구버전을 다시 사용합니다. 해시를 불리언으로 바꾸지 마세요. |
+
+신버전은 기존 파일의 백업 또는 원위치 파일이 기록된 SHA-256과 일치하는지 전체 검사한 뒤 복원합니다. 한 파일이라도 판본을 확인할 수 없으면 남은 백업을 유지합니다. 특히 대전 기준판 게시가 미완료인 동안에는 해당 기준판을 사용하는 월별 학습셋 생성을 보류합니다.
+
+상위 폴더 쓰기 권한은 출력 폴더를 처음 만들 때 필요합니다. 기존 출력 폴더에서는 정제기들이 내부의 `.publish.lock`을 함께 사용합니다. 잠금 파일은 작업이 끝나도 남습니다. 여러 파일의 게시가 완료되면 복구 기록과 백업을 출력 폴더 안의 `.publish-cleanup-<고유 ID>`로 옮긴 뒤 정리합니다. 최초 폴더 생성과 단일 파일 교체도 이름 변경이 끝나면 게시가 확정됩니다. 임시 폴더나 백업 정리만 실패하면 경고에 해당 경로가 남으며, 게시된 결과를 다시 만들 필요가 없습니다. 복사나 교체 자체가 실패하면 원래 오류를 반환합니다.
 
 | 모듈 | 입력과 처리 | 출력 경로 |
 | --- | --- | --- |
@@ -990,7 +1022,7 @@ uv run --locked python -m ai_backend.preprocessing.daejeon_dc_mapping `
 uv run --locked python -m ai_backend.preprocessing.daejeon_srtm --drive-root "$drive"
 ```
 
-`$drive`는 `bike-ai` 루트입니다. 대전은 `regions/daejeon/` 아래 `raw/terrain/srtm/SRTMGL1.003/N36E127.SRTMGL1.hgt.zip`과 `processed/bike/station_basics/monthly/monthly.parquet` 및 기준판 검증 기록을 사용합니다. 대여소 ID의 앞자리 0과 내부용 제외 표시를 유지합니다. 각 기준월의 위치에 가장 가까운 표본을 골라 `elevation_m`에 저장하고, 같은 거리면 남쪽·동쪽 표본을 선택합니다. 좌표나 고도가 없는 경우 `elevation_status`에 사유를 남깁니다.
+`$drive`는 `bike-ai` 루트입니다. 대전은 `regions/daejeon/` 아래 `raw/terrain/srtm/SRTMGL1.003/N36E127.SRTMGL1.hgt.zip`과 `processed/bike/station_basics/monthly/monthly.parquet` 및 기준판 검증 기록을 사용합니다. 대여소 ID의 앞자리 0과 내부용 제외 표시를 유지합니다. 대전 월별 학습셋은 기준판과 검증 기록을 임시 폴더에 복사하고 학습셋 출처에 기록할 SHA-256과 대조합니다. 격자와 고도는 같은 사본으로 계산하고, 복사 중 판본이 달라지면 생성을 중단합니다. 각 기준월의 위치에 가장 가까운 표본을 골라 `elevation_m`에 저장하고, 같은 거리면 남쪽·동쪽 표본을 선택합니다. 좌표나 고도가 없는 경우 `elevation_status`에 사유를 남깁니다.
 
 거래로 추정한 좌표는 다음 달 1일부터 적용합니다. 당시 원본 공개 시각은 확인되지 않았습니다. 동일한 결과는 재사용하고 입력 또는 결과가 달라지면 기존 파일을 덮어쓰지 않습니다. 대전 보유 데이터에서 원본과 정제본을 조회할 수 있습니다.
 
@@ -1223,12 +1255,16 @@ GitHub Actions의 **실시간 재고 및 날씨 수집**에서 수동 실행할 
 | 실행 항목 | 한국 시각의 실행 계획 | MoDuTa-Realtime 안의 상대 경로 |
 | --- | --- | --- |
 | inventory | 매시 03·13·23·33·43·53분 | `{seoul,daejeon}/inventory/YYYY-MM-DD/HHmm.json.gz` |
+| rental_history | 매시 02·12·22·32·42·52분 | `seoul/rental_history/수집일/HHmm/대여일_HH.json.gz` 및 `수집일/backfill/대여일_HH.json.gz` |
 | weather | 매시 52분 | `weather/{observation,ultra_short_forecast}/YYYY-MM-DD/HHMM/nx_ny.json.gz` |
 | forecast | 02·05·08·11·14·17·20·23시 22분 | `weather/short_forecast/YYYY-MM-DD/HHMM/nx_ny.json.gz` |
 | daily | 매일 00:20 | `{seoul,daejeon}/station_info/YYYY-MM-DD.json.gz`, `seoul/hourly_inventory/YYYY-MM-DD/HH00.json.gz` |
 
 - 서울 재고는 [따릉이 실시간 대여정보](https://data.seoul.go.kr/dataList/OA-15493/A/1/datasetView.do), 대전 재고는 [타슈 자체 Open API](https://bikeweb.tashu.or.kr/noticeDetail.do?seq=50)를 사용합니다. 대전 기준정보는 [전국 공영자전거 API](https://www.data.go.kr/data/15126639/openapi.do), 서울 기준정보는 해당 일자의 따릉이 재고 응답에 포함된 대여소 정보입니다. 타슈의 `parking_count`는 대여 가능 대수이며 수용량은 결측으로 둡니다.
 - [서울 정각 이력](https://data.seoul.go.kr/dataList/OA-20447/A/1/datasetView.do)은 최근 7개 달력일에서 실행 시점보다 3시간 이상 지난 정각 중 누락된 파일을 수집합니다. 실시간 재고 파일명은 실제 실행 시각을 10분 단위로 내린 값입니다. 관측 지연을 확인할 때 원본 각 페이지의 `collected_at`을 사용합니다. 재고 차이를 실제 대여·반납 이벤트로 처리하지 않습니다.
+- **건별 이력 수집은 기본 보류** — 서울시가 제공하는 `openapi.seoul.go.kr`의 `tbCycleRentData` HTTPS 지원을 확인한 뒤에만 GitHub Actions 저장소 변수 `SEOUL_RENTAL_HTTPS_PORT`에 해당 포트 번호를 입력합니다. 현재 유효한 HTTPS 포트는 확인되지 않았습니다. 미설정 시 예약·수동 작업을 건너뜁니다. 로컬 CLI도 같은 환경변수가 필요합니다. 인증서 검증 실패나 리다이렉트 시 HTTP로 재전송하지 않습니다. 기존 재고·날씨 수집은 이 설정과 독립적입니다.
+- [서울 건별 대여이력](https://data.seoul.go.kr/dataList/OA-15182/A/1/datasetView.do)은 기존 `SEOUL_API_KEY`로 `tbCycleRentData`를 대여 시각별로 조회합니다. 대여일 표기는 `YYYYMMDD`, 수집일은 KST `YYYY-MM-DD`입니다. 매 회차 현재와 직전 두 시간을 다시 읽습니다. 04시부터 전날 24시간을 한 번 더 수집하며 이후 실행은 빠진 보정 파일만 채웁니다. 보정본도 수신 당시의 잠정치입니다.
+- GitHub 예약과 별도로 cron-job.org를 쓰려면 병합 후 기존 `collect-realtime.yml` 호출을 복제해 `2-52/10 * * * *`와 `{"ref":"develop","inputs":{"kind":"rental_history"}}`를 지정합니다. 재고와 다른 실행 그룹에서 처리하고 같은 회차의 기존 파일은 건너뜁니다. 페이지가 바뀌거나 누락되면 해당 시간 전체를 최대 두 번 더 조회합니다. 한 회차의 수집 예산은 7분입니다.
 - [기상청 실황·예보](https://www.data.go.kr/data/15084084/openapi.do)는 서울·대전 대여소 매핑의 `distinct_needed_cells.csv`에서 확인한 좌표를 [격자 목록](src/ai_backend/collection/grids.csv)에 보관합니다. 두 지역에 같은 좌표가 있으면 한 번만 조회합니다. 발표 후 대기 시간은 실황 40분, 초단기예보 45분, 단기예보 15분입니다. 학습 입력은 예측 당시 수신한 회차를 사용하며, 예보 대상 시각과 발표 시각을 분리합니다.
 - 필요한 저장소 Secrets는 `RCLONE_CONFIG`, `SEOUL_API_KEY`, `TASHU_API_KEY`, `DATA_GO_KR_API_KEY`입니다. 기상청 공공데이터포털 서비스와 전국 API는 `DATA_GO_KR_API_KEY`를 사용합니다. 기상청은 53격자 기준 하루 2,968호출(상품·격자당 1페이지, 재시도 제외)을 계획합니다. 서울시 원본은 제공 기관의 HTTP 8088 엔드포인트를 사용합니다.
 - 원본 파일은 gzip JSON이며 최상위 `schema_version`, `run_started_at`, `pages`와 각 페이지의 `collected_at`, `response`를 보존합니다. 원격에 존재하는 단위는 건너뛰고 일부 단위가 실패하면 완성된 파일과 `metadata/failures/` 보고서를 게시한 뒤 워크플로우를 실패로 표시합니다. 수집 지연이나 누락은 Actions 이력과 실제 수신 시각으로 확인합니다.
@@ -1240,7 +1276,21 @@ uv run --locked python -m ai_backend.collection.realtime inventory --output data
 uv run --locked python -m ai_backend.preprocessing.realtime_month data/realtime daejeon/inventory 2026-12 --output data/realtime_processed
 ```
 
-재고 Parquet은 대여소·수신 시각별로 원천 ID, 학습용 대여소 번호, 재고 및 좌표를 저장합니다. 원천 관측 시각이 있는 서울 정각 이력에서만 `observed_at`을 채웁니다. 날씨 Parquet은 격자·발표 시각·대상 시각·요소별로 행을 만들고, 강수량 구간 같은 원문 값을 유지합니다. 문화행사·POI와 건별 실시간 대여·반납은 이번 수집 범위에서 제외합니다.
+재고 Parquet은 대여소·수신 시각별로 원천 ID, 학습용 대여소 번호, 재고 및 좌표를 저장합니다. 원천 관측 시각이 있는 서울 정각 이력에서만 `observed_at`을 채웁니다. 날씨 Parquet은 격자·발표 시각·대상 시각·요소별로 행을 만들고, 강수량 구간 같은 원문 값을 유지합니다. 문화행사·POI는 실시간 수집 범위에서 제외합니다.
+
+### 서울 건별 대여이력 중복 제거와 수신 지연 분석
+
+원본 루트에는 `seoul/rental_history`가 있어야 합니다. 대여 월 기준으로 모으므로 월말 대여분은 다음 달 1일 보정 파일까지 동기화한 후 실행합니다. 아래 경로는 원본을 로컬에 복사한 경우의 예시입니다.
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.rental_history_month data/realtime 2026-12 --output data/realtime_processed
+```
+
+- 파일 교체가 중단되면 [중단된 정제 게시 복구](#중단된-정제-게시-복구) 절차에 따라 `uv run --locked python -m ai_backend.preprocessing.publication --inspect data/realtime_processed/seoul/rental_history`로 복구할 파일 두 개를 확인합니다. 확인한 64자리 값을 `$expected`에 담아 `uv run --locked python -m ai_backend.preprocessing.rental_history_month --recover 2026-12 --output data/realtime_processed --expect "$expected"`로 해당 월의 두 결과를 이전 상태로 되돌립니다. 원본을 읽지 않으며 새 결과를 게시하지 않습니다. 미완료 기록이 없으면 `recovered`가 `false`입니다. 다른 달의 게시 기록이 있으면 그 달을 지정하세요. 복구 후 원본 오류를 바로잡고 다시 정제합니다.
+- 출력은 `data/realtime_processed/seoul/rental_history/2026-12.parquet`과 `2026-12.delays.json`입니다. 새 스냅샷을 합쳐 다시 만들 때는 전체 원본을 유지하고 `--overwrite`를 붙입니다. 일부 날짜만 있어도 실행되므로 `snapshots`와 `rental_hours`로 입력 범위를 확인합니다.
+- 자전거 ID·대여 시각·대여소 번호가 같은 거래는 한 행으로 합칩니다. 반납 정보가 있으면 우선하며, 같은 거래에 서로 다른 반납 시각·장소가 있으면 중단합니다. `collected_at`은 선택된 행의 페이지 수신 시각입니다. 성별·생년·사용자 구분은 저장하지 않습니다.
+- `rent_first_seen_at`과 `return_first_seen_at`은 해당 정보를 처음 확인한 페이지의 수신 시각(KST)입니다. 예측 시점까지 확인된 이벤트만 각각 사용합니다. 반납 장소·이용 시간·거리는 반납 확인 전에는 사용하지 않습니다. 월초 반납을 집계할 때는 전월 대여분도 읽습니다.
+- 지연은 최초 수신 시각에서 실제 대여 또는 반납 시각을 뺀 초 단위 값입니다. 보고서는 대여와 반납별 표본 수, 중앙값, 95백분위수, 600초 이내 수신 건수·비율을 표시합니다. 반납 미확인 건은 `pending_returns`로 따로 세고 반납 지연 계산에서 제외합니다. 수신 지연에는 수집 주기와 누락 영향도 포함됩니다. 10분 이내 수신율만으로 모든 거래의 확보 여부를 판단할 수 없습니다.
 
 ### 수집 실행 이력과 일일 재고 누락 확인
 
@@ -1251,6 +1301,12 @@ uv run --locked python -m ai_backend.preprocessing.realtime_month data/realtime 
 대시보드의 **자동 수집 현황**은 [GitHub Pages 날짜별 JSON](https://moduta.github.io/ai-backend/status/YYYY-MM-DD.json)에서 서울·대전 현황을 함께 읽습니다. URL의 `YYYY-MM-DD`를 KST 날짜로 바꾸세요. 팀원은 로그인이나 실시간 Drive 경로 설정 없이 날짜와 지역 카드를 선택할 수 있습니다. 확보 회차는 표시된 점검 시각까지 Drive에서 확인된 10분 단위 파일입니다. 같은 이름의 폴더는 ID별로 조회하고 같은 회차를 한 번만 셉니다. 게시 전 날짜와 네트워크 오류는 별도로 표시합니다. GitHub 예약과 외부·수동 호출 모두 최근 실행에 포함합니다.
 
 **운영 설정** — 저장소의 Settings → Pages → Build and deployment → Source에서 **GitHub Actions**를 한 번 선택합니다. `develop`에 게시 워크플로우가 반영되면 **수집 현황 Pages 게시**를 수동 실행해 첫 배포를 확인할 수 있습니다. 이후 수집 또는 복구 워크플로우가 종료될 때마다 KST 오늘·어제의 현황을 대조합니다. 특정 과거 날짜를 게시하거나 재집계할 때는 수동 실행의 `date`에 날짜를 입력합니다. 이전 날짜의 요약은 전용 `collection-status-data` 브랜치에 보존하고, 기존 홈페이지·개인정보처리방침·이용약관과 날짜별 JSON을 함께 배포합니다. 게시 작업이 실패하면 이전 배포와 점검 시각이 유지됩니다. 개별 기상 파일 조회만 실패하면 해당 실행은 미확인으로 게시합니다. 공개 항목은 지역별 확보 시각, 실행 ID·시각·방식, 수집·업로드 결과와 건수, 기상 대조 건수입니다.
+
+**서울 건별 대여·반납**은 수집 시작 시각을 10분 단위로 내린 회차별로 최근 세 시간대의 파일 확보 여부를 보여줍니다. 실행 이력은 작업 시작일에 남고, 자정을 넘겨 수집을 시작한 경우 회차와 신규 행은 실제 수집일에만 집계합니다. 실행 시간 제한으로 미시도 파일이 남으면 신규 저장 또는 기존 파일이 있는 경우 부분 성공, 모두 미확보이면 실패로 표시합니다. 신규 행 수에는 반복 조회가 포함됩니다. 업로드 보고서를 기준으로 하며, 거래 행이나 자전거 ID는 Pages에 공개하지 않습니다. 전날 보정은 늦게 공개된 거래를 보완하지만 빠진 과거 회차의 최초 수신 시각은 복원할 수 없습니다.
+
+**대여이력 보고서 장애와 롤백** — 대여이력 목록 조회·복사에 실패하거나 날짜당 120초를 넘기면 이전 공개 기록을 유지하고 해당 항목에 조회 미확인을 표시합니다. 재고·날씨 현황은 계속 갱신합니다. 다음 게시에서 다시 대조합니다.
+
+이전 게시기로 롤백하면 다시 쓴 날짜에서 `rental_runs`가 사라질 수 있습니다. 롤백 전 `collection-status-data`의 커밋을 기록하고 Drive의 `metadata/runs/rental_history/` 보고서를 보존하세요. 새 게시기로 돌아온 뒤 **수집 현황 Pages 게시**를 실행합니다. 오늘·어제 외에 롤백 기간에 다시 게시한 날짜도 `date`로 각각 지정하고 해당 날짜 JSON의 `rental_available`과 `rental_runs`를 확인합니다. Drive 보고서가 없으면 기존 커밋의 날짜별 JSON에서 해당 기록을 대조해 복원합니다.
 
 ### 기상 누락 자동 복구
 

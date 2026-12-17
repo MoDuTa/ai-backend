@@ -13,6 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from ai_backend.collection.rental_history import rental_tasks
 from ai_backend.collection.rows import page_rows
 from ai_backend.collection.sources import (
     KST,
@@ -24,7 +25,7 @@ from ai_backend.collection.sources import (
 )
 from ai_backend.collection.time_limit import time_limit
 
-KINDS = ("inventory", "weather", "forecast", "daily")
+KINDS = ("inventory", "weather", "forecast", "daily", "rental_history")
 
 
 def latest_base(product, now):
@@ -63,6 +64,8 @@ def tasks(kind, now, grid_file):
         slot = now.replace(minute=now.minute // 10 * 10).strftime("%H%M")
         for region, read in (("seoul", seoul_pages), ("daejeon", tashu_pages)):
             yield f"{region}/inventory/{day}/{slot}.json.gz", read
+    elif kind == "rental_history":
+        yield from rental_tasks(now)
     elif kind == "daily":
         yield f"seoul/station_info/{day}.json.gz", seoul_pages
         yield f"daejeon/station_info/{day}.json.gz", daejeon_stations
@@ -123,6 +126,7 @@ def save_snapshot(path, read, started, source):
         with gzip.open(temp, "wt", encoding="utf-8") as out:
             json.dump(payload, out, ensure_ascii=False, separators=(",", ":"))
         temp.replace(path)
+        return pages
     finally:
         temp.unlink(missing_ok=True)
 
@@ -158,6 +162,8 @@ def collect(
         planned,
         summary_path,
         retry_inventory=retry_inventory,
+        # 다음 회차 전에 전송 시간을 남긴다. 미시도 보정본은 다음 실행에서 이어진다.
+        until=time.monotonic() + 420 if kind == "rental_history" else None,
     )
 
 
@@ -175,6 +181,7 @@ def collect_plan(
     until=None,
 ):
     retries = {}
+    rental_counts = {}
     pending = [
         (key, read)
         for key, read in planned
@@ -185,12 +192,18 @@ def collect_plan(
         key, read = item
         source = "/".join(key.split("/", 2)[:2])
         delays = ()
+        deadline = None
+        if kind == "rental_history":
+            # 페이지 사이에 건수가 바뀌면 해당 대여 시간의 첫 페이지부터 재시도한다.
+            delays = (3, 10)
         if kind == "inventory" and retry_inventory:
             read, deadline = inventory_read(read, now, clock)
             delays = (15, 45, 90)
         for attempt in range(len(delays) + 1):
             try:
-                save_snapshot(output / key, read, now, source)
+                pages = save_snapshot(output / key, read, now, source)
+                if kind == "rental_history":
+                    rental_counts[key] = sum(len(p["response"]["rows"]) for p in pages)
                 return None
             except (
                 SourceError,
@@ -210,7 +223,14 @@ def collect_plan(
                 )
                 if (
                     attempt == len(delays)
-                    or clock() + timedelta(seconds=delays[attempt]) >= deadline
+                    or (
+                        deadline is not None
+                        and clock() + timedelta(seconds=delays[attempt]) >= deadline
+                    )
+                    or (
+                        until is not None
+                        and time.monotonic() + delays[attempt] >= until
+                    )
                 ):
                     return {"key": key, "error": reason}
                 sleep(delays[attempt])
@@ -237,6 +257,18 @@ def collect_plan(
         "failed": failed,
         "retries": retries,
     }
+    if kind == "rental_history":
+        # 파일 수와 거래 행 수를 분리한다. 같은 거래가 다음 조회에도 나타날 수 있다.
+        missing = {entry["key"] for entry in failed} | set(deferred)
+        recent = [key for key, _ in planned if "/backfill/" not in key]
+        summary["recent_files"] = sum(k not in missing for k in recent)
+        summary["recent_rows"] = sum(rental_counts.get(k, 0) for k in recent)
+        summary["backfill_files"] = (
+            len(planned) - len(missing) - summary["recent_files"]
+        )
+        summary["backfill_rows"] = sum(
+            v for k, v in rental_counts.items() if "/backfill/" in k
+        )
     if kind in ("weather", "forecast"):
         # --grids를 다시 읽지 않고 기존 파일로 건너뛴 대상까지 최초 계획에 포함한다.
         summary["grid_sha256"] = grid_fingerprint(key for key, _ in planned)
@@ -245,7 +277,7 @@ def collect_plan(
             json.dumps(summary, ensure_ascii=False), encoding="utf-8"
         )
     print(json.dumps(summary, ensure_ascii=False), flush=True)
-    if failed:
+    if failed or deferred:
         report = (
             output
             / "metadata"
