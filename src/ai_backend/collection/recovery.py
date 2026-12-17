@@ -88,6 +88,10 @@ def plan(start, end, now, grids=GRIDS, *, reserve_weather=False, planned_at=None
     # 이미 실행 중인 기상 작업은 최대 55분 전에 계획한 시각까지 쓸 수 있다.
     cutoff = planned_at - RESERVED_WINDOW if reserve_weather else None
     daily = dict(tasks("daily", now, grids))
+    # 대조 범위는 계획 시각에 고정하고, 실행 중 조회 기한이 지난 원본은 확인만 한다.
+    planned_daily = (
+        daily if planned_at == now else dict(tasks("daily", planned_at, grids))
+    )
     expected = {}
     for offset in range((end - start).days + 1):
         day = end - timedelta(days=offset)
@@ -100,9 +104,9 @@ def plan(start, end, now, grids=GRIDS, *, reserve_weather=False, planned_at=None
             if day < now.date() or (now.hour, now.minute) >= (0, 30):
                 read = daily.get(key)
                 expected[key] = partial(_station_snapshot, read, day) if read else None
-        for key, read in daily.items():
+        for key in planned_daily:
             if key.startswith(f"seoul/hourly_inventory/{day}/"):
-                expected[key] = read
+                expected[key] = daily.get(key)
 
         expected.update(_weather_tasks(day, planned_at, grids, before=cutoff))
     return expected

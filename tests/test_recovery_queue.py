@@ -455,3 +455,22 @@ def test_partial_rerun_uses_only_matching_successful_part(monkeypatch, current):
     files.pop(0)
     with pytest.raises(ValueError, match="복구 결과"):
         client.status(1)
+
+
+def test_midnight_keeps_planned_hourly_inventory_even_after_source_expires(tmp_path):
+    planned = datetime(2026, 12, 14, 23, 59, tzinfo=KST)
+    started = planned + timedelta(minutes=6)
+    grid = tmp_path / "grids.csv"
+    grid.write_text("nx,ny\n60,127\n")
+    start = planned.date() - timedelta(days=6)
+    end = planned.date()
+    before = recovery.plan(start, end, planned, grid)
+    after = recovery.plan(start, end, started, grid, planned_at=planned)
+    prefix = "seoul/hourly_inventory/"
+    assert {k for k in before if k.startswith(prefix)} == {
+        k for k in after if k.startswith(prefix)
+    }
+    for hour in range(24):
+        assert after[f"{prefix}{start}/{hour:02d}00.json.gz"] is None
+    assert callable(after[f"{prefix}2026-12-09/0000.json.gz"])
+    assert after[f"seoul/station_info/{end}.json.gz"] is None
