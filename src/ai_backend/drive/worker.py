@@ -56,7 +56,11 @@ def _write_record(path: Path, record: Record):
             exclude = {"request": V1_REQUEST_EXCLUDE, "result": True}
         tmp.write(record.model_dump_json(exclude=exclude).encode())
         tmp.close()
-        Path(tmp.name).replace(path)
+        staged = Path(tmp.name)
+        try:
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 class Worker:
@@ -182,15 +186,36 @@ class Worker:
                 LOG.warning("%s · 종료 기록 삭제 보류 · 재시작 시 재시도", job)
         return self.status.state
 
+    def _timeout_paths(self):
+        job = self.active.request.job_id
+        return (
+            self.models / ".publication-timeouts" / f"{job}.json",
+            self.models / f".publication-timeout-{job}.json",
+        )
+
+    def _backup_timeout(self):
+        # 구버전은 진행 중인 기본 경로만 인수하고, 종료된 경로는 삭제한다.
+        # 실패 게시가 확정될 때까지 원본을 유지하고 체크섬 사본만 먼저 만든다.
+        for path in self._timeout_paths():
+            try:
+                _write_record(path, self.active)
+                return
+            except OSError:
+                continue
+        LOG.warning(
+            "%s · 만료 사본 저장 실패 · 원본 보존 후 보관 재시도",
+            self.active.request.job_id,
+        )
+
     def _archive_timeout(self, path: Path):
         job = self.active.request.job_id
-        archive = self.models / ".publication-timeouts" / f"{job}.json"
+        archive, fallback = self._timeout_paths()
         try:
             archive.parent.mkdir(exist_ok=True)
             path.replace(archive)
         except OSError:
             try:
-                path.replace(self.models / f".publication-timeout-{job}.json")
+                path.replace(fallback)
             except OSError:
                 # 원본을 보존하고 다음 시작 때 보관을 재시도한다. 대기열은 계속 처리한다.
                 self._deferred[path] = (job, "archive")
@@ -344,16 +369,8 @@ class Worker:
         elif time.time() < deadline:
             return "sync"
         else:
-            # 구버전은 종료 상태의 기본 영수증을 삭제하므로 상태 변경 전에 분리한다.
             if self._receipt_for(self.active.request) == self.receipt:
-                pending = self.models / f"{self._pending_prefix}{job}.json"
-                try:
-                    self.receipt.rename(pending)
-                except OSError:
-                    # 원본을 잠근 프로세스가 있어도 롤백 시 체크섬 사본은 남긴다.
-                    _write_record(
-                        self.models / f".publication-timeout-{job}.json", self.active
-                    )
+                self._backup_timeout()
             # 상태 기록에 실패하면 활성 기록도 남겨 다음 조회에서 다시 대조한다.
             self._post(
                 "failed",

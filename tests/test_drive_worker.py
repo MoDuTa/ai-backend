@@ -358,8 +358,10 @@ def test_damaged_past_publication_status_and_rollback(
         with pytest.raises(KeyboardInterrupt):
             fresh.poll()
         assert pc.store.get(pc.id, req.job_id)[1].state == "failed"
-        # 구버전이 처리하는 기본 경로에는 만료 기록이 남지 않는다.
-        assert not pc.receipt.exists()
+        # 구버전이 종료된 원본을 정리하더라도 독립 사본이 남아야 한다.
+        backup = pc.models / ".publication-timeouts" / f"{req.job_id}.json"
+        assert worker.Active.read_saved(backup.read_bytes()).checksums == hashes
+        assert pc.receipt.exists()
         assert restart(pc).poll() == "failed"
         saved = pc.models / ".publication-timeouts" / f"{req.job_id}.json"
         assert worker.Active.read_saved(saved.read_bytes()).checksums == hashes
@@ -474,3 +476,60 @@ def test_once_and_check(pc):
     flags.check = False
     assert worker.run(pc, flags) == 1
     assert worker.run(pc, flags) == 0
+
+
+def _expiring_basic(pc, clock, monkeypatch):
+    req = submit(pc)
+    pc.active = worker.Active(request=req, run_id="run-20241212-123456-12345678")
+    pc._save("sync", checksums={"run.json": "b" * 64})
+    status = pc.store.update(
+        pc.id, req.job_id, revision=0, state="running", progress=99
+    )
+    clock.now = status.updated_at.timestamp() + pc.publish_timeout
+    monkeypatch.setattr(pc.store, "published", lambda *args: False)
+    return req
+
+
+def test_timeout_locked_backups_and_original_allow_next_job(pc, clock, monkeypatch):
+    from pathlib import Path
+
+    req = _expiring_basic(pc, clock, monkeypatch)
+    before = pc.receipt.read_bytes()
+    archive, fallback = pc._timeout_paths()
+    original = Path.replace
+
+    def locked(path, target):
+        if path == pc.receipt or target in {archive, fallback}:
+            raise PermissionError("locked")
+        return original(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", locked)
+        patch.setattr(
+            Path, "rename", lambda *_: pytest.fail("기본 기록은 먼저 이동하지 않습니다")
+        )
+        assert pc.poll() == "failed"
+        assert pc.store.get(pc.id, req.job_id)[1].state == "failed"
+        second = submit(pc)
+        assert pc.poll() == "failed"
+        assert pc.store.get(pc.id, second.job_id)[1].state == "failed"
+        assert pc.receipt.read_bytes() == before
+    assert restart(pc).poll() == "failed"
+    assert archive.read_bytes() == before
+
+
+def test_timeout_before_terminal_write_keeps_v1_receipt(pc, clock, monkeypatch):
+    req = _expiring_basic(pc, clock, monkeypatch)
+    before = pc.receipt.read_bytes()
+    with monkeypatch.context() as patch:
+
+        def offline(*args, **kwargs):
+            raise worker.DriveError("offline")
+
+        patch.setattr(pc.store, "update", offline)
+        with pytest.raises(worker.DriveError, match="offline"):
+            pc.poll()
+    assert pc.store.get(pc.id, req.job_id)[1].state == "running"
+    assert pc.receipt.read_bytes() == before
+    assert "result" not in json.loads(before)
+    assert restart(pc).poll() == "failed"
