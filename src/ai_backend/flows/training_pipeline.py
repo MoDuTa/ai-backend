@@ -26,6 +26,7 @@ from prefect.settings import (
 from ai_backend.features import local_data
 from ai_backend.features.build_monthly_dataset import build_monthly_dataset
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
+from ai_backend.features.dataset_catalog import unversioned_feature_profile
 from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.features.monthly_inputs import PRESSURE_RELEASE, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
@@ -303,45 +304,50 @@ def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) ->
     run_stage(job, f"dataset:{month}", work)
 
 
+def _checked_dataset_id(request: WorkflowRequest, month: str) -> str:
+    folder = month_folder(request, month)
+    manifest = read_report(folder / "manifest.json", preserve_io=True)
+    quality = read_quality(folder / "quality.json", preserve_io=True)
+    files = (folder / "features.parquet", folder / "targets.parquet")
+    if (
+        not quality
+        or manifest.get("max_minutes", 60) != request.max_minutes
+        or (
+            request.max_minutes == 120
+            and manifest.get("target_columns")
+            != list(request.horizon.target_columns)
+        )
+        or manifest.get("month") != month
+        or set(manifest.get("feature_groups", ())) != set(request.features)
+        or not all(path.is_file() for path in files)
+    ):
+        raise ValueError(
+            f"{month} 학습셋 파일 또는 품질 기록이 불완전합니다. {folder}"
+        )
+    versions = file_versions(files)
+    dataset_id = dataset_checksum(files)
+    rows = tuple(pq.read_metadata(path).num_rows for path in files)
+    if (
+        dataset_id != manifest.get("dataset_id")
+        or dataset_id != quality["dataset_id"]
+        or rows != (manifest.get("feature_rows"), manifest.get("target_rows"))
+        or rows != (quality.get("feature_rows"), quality.get("target_rows"))
+        or not all(rows)
+        or file_versions(files) != versions
+    ):
+        raise ValueError(
+            f"{month} 학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다."
+        )
+    return dataset_id
+
+
 @task(name="월별 학습셋 품질 확인", task_run_name="품질 확인 {month}", **IO_TASK)
 def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> str:
     key = f"quality:{month}"
     prior = job.read()["steps"][key].get("message")
 
     def work() -> tuple[bool, str]:
-        folder = month_folder(request, month)
-        manifest = read_report(folder / "manifest.json", preserve_io=True)
-        quality = read_quality(folder / "quality.json", preserve_io=True)
-        files = (folder / "features.parquet", folder / "targets.parquet")
-        if (
-            not quality
-            or manifest.get("max_minutes", 60) != request.max_minutes
-            or (
-                request.max_minutes == 120
-                and manifest.get("target_columns")
-                != list(request.horizon.target_columns)
-            )
-            or manifest.get("month") != month
-            or set(manifest.get("feature_groups", ())) != set(request.features)
-            or not all(path.is_file() for path in files)
-        ):
-            raise ValueError(
-                f"{month} 학습셋 파일 또는 품질 기록이 불완전합니다. {folder}"
-            )
-        versions = file_versions(files)
-        dataset_id = dataset_checksum(files)
-        rows = tuple(pq.read_metadata(path).num_rows for path in files)
-        if (
-            dataset_id != manifest.get("dataset_id")
-            or dataset_id != quality["dataset_id"]
-            or rows != (manifest.get("feature_rows"), manifest.get("target_rows"))
-            or rows != (quality.get("feature_rows"), quality.get("target_rows"))
-            or not all(rows)
-            or file_versions(files) != versions
-        ):
-            raise ValueError(
-                f"{month} 학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다."
-            )
+        dataset_id = _checked_dataset_id(request, month)
         return prior == dataset_id, dataset_id
 
     return run_stage(job, key, work)
@@ -703,6 +709,62 @@ def tune_workflow_settings(
     ).with_resolved_settings()
 
 
+class _UnversionedPublication(WorkflowRequest):
+    """새 학습에는 사용할 수 없는 구버전 경로를 게시 검사에만 적용한다."""
+
+    @property
+    def profile(self) -> str:
+        return unversioned_feature_profile(
+            self.features, include_estimated_zeros=self.include_estimated_zeros
+        )
+
+
+def _pending_publication(
+    job: WorkflowRecord, request: WorkflowRequest, record: dict
+) -> tuple[WorkflowRequest, dict[str, str]] | None:
+    previous = _UnversionedPublication(**record["request"])
+    folder = Path(request.models) / job.model_id
+    if previous.profile == request.profile or not folder.is_dir():
+        return None
+    run = read_model_run(folder, "워크플로우")
+    if run.profile == request.profile:
+        return None
+    steps = record["steps"]
+    trained = steps["train"]
+    finished = {"completed", "reused"}
+    if (
+        record["id"] != job.id
+        or run.profile != previous.profile
+        or trained["status"] not in finished
+        or trained.get("message") != job.model_id
+    ):
+        raise ValueError("이전 피처 조합으로 학습을 완료한 기록이 일치하지 않습니다.")
+
+    # 검증 실패 시 원래 품질·학습 완료 기록을 덮어쓰지 않는다.
+    datasets = {}
+    training, validation = previous.months()
+    for month in (*training, *validation):
+        step = steps[f"quality:{month}"]
+        digest = _checked_dataset_id(previous, month)
+        if step["status"] not in finished or step.get("message") != digest:
+            raise ValueError(f"{month} 학습셋이 기존 품질 확인 기록과 다릅니다.")
+        datasets[month] = digest
+
+    if previous.tuning_trials is not None:
+        tune = steps["tune"]
+        if (
+            tune["status"] not in finished
+            or tune.get("datasets") != datasets
+            or not tune.get("tuning_origin")
+        ):
+            raise ValueError("이전 튜닝 결과를 확인할 수 없습니다.")
+        selected = tune["training_settings"]
+        previous = replace(
+            previous, settings=selected, rounds=selected["rounds"]
+        ).with_resolved_settings()
+    return previous, datasets
+
+
 @flow(
     name="모두타 월별 학습",
     persist_result=False,
@@ -715,6 +777,9 @@ def training_workflow(root: str, job_id: str) -> str:
     data = job.read()
     job.update(prefect_runs=[*data["prefect_runs"], str(flow_run.id)])
     request = WorkflowRequest(**data["request"])
+    pending = _pending_publication(job, request, data)
+    if pending is not None:
+        return validate_and_publish(job, *pending)
     if request.settings is None and not (Path(request.models) / job.model_id).exists():
         # A legacy workflow reaching training for the first time needs a pinned
         # configuration for future retries, just like a newly created workflow.

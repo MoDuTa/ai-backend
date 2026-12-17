@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import gzip
 import json
 from contextlib import contextmanager
 from dataclasses import replace
@@ -25,6 +26,7 @@ from ai_backend.features.registry import (
     RENTAL_COUNTS,
     STATION_SNAPSHOTS,
     TARGET_EVIDENCE_FILES,
+    WEATHER_FILES,
 )
 from ai_backend.flows import training_pipeline, workflow_state
 from ai_backend.flows.workflow_state import (
@@ -798,3 +800,64 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
             assert button.enabled
 
     asyncio.run(check_screen())
+
+
+def test_weather_profile_change_retries_publication_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    weather = drive / WEATHER_FILES.format(year=2024)
+    weather.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(weather, "wt", encoding="utf-8") as stream:
+        stream.write(
+            "observed_at_kst,nx,ny,temperature_c,precipitation_1h_mm,relative_humidity_pct,wind_speed_ms\n"
+            "2024-05-06T06:00:00+09:00,60,127,8.5,0,62,1.2\n"
+            "2024-06-06T06:00:00+09:00,60,127,9.5,0,62,1.2\n"
+        )
+    with monkeypatch.context() as old:
+        old.setattr("ai_backend.features.dataset_catalog.policy_suffix", lambda _: "")
+        job = create_workflow(
+            tmp_path / "jobs",
+            WorkflowRequest(
+                str(drive), str(tmp_path / "sets"), str(tmp_path / "models"),
+                str(tmp_path / "tracking"), ("2024-05",), "2024-06", "2024-06",
+                ("weather",), True, rounds=2, settings={"num_threads": 1},
+            ),
+        )
+        request = WorkflowRequest(**job.read()["request"])
+        original_profile = request.profile
+        datasets = {}
+        for month in ("2024-05", "2024-06"):
+            training_pipeline.prepare_month.fn(job, request, month)
+            training_pipeline.generate_month.fn(job, request, month)
+            datasets[month] = training_pipeline.verify_month.fn(job, request, month)
+            training_pipeline.share_month.fn(job, request, month, datasets[month])
+        training_pipeline.train_workflow_model.fn(job, request, datasets)
+
+    assert request.profile != original_profile
+    saved = job.read()
+    monkeypatch.setattr(training_pipeline, "flow_run", SimpleNamespace(id="retry"))
+    monkeypatch.setattr(
+        training_pipeline, "validate_and_publish", training_pipeline.validate_and_publish.fn
+    )
+    for name in ("prepare_month", "generate_month", "share_month", "train_workflow_model"):
+        monkeypatch.setattr(training_pipeline, name, lambda *a: pytest.fail("게시 외 단계 실행"))
+
+    def retry():
+        return training_pipeline.training_workflow.fn(str(job.root), job.id)
+
+    published = drive / "models" / "lightgbm" / job.model_id
+    job.update_step("train", message="another-run")
+    with pytest.raises(ValueError, match="학습을 완료한 기록"):
+        retry()
+    job.write(saved)
+    job.update_step("quality:2024-05", message="different")
+    with pytest.raises(ValueError, match="품질 확인 기록"):
+        retry()
+    assert not published.exists()
+    job.write(saved)
+    retry()
+    assert published.is_dir()
+    assert job.read()["steps"]["train"] == saved["steps"]["train"]
+    assert not (request.dataset_root / request.profile).exists()
+    assert not (drive / "training_sets" / request.profile).exists()

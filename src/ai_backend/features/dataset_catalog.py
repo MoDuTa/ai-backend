@@ -431,10 +431,21 @@ ESTIMATED_SUFFIX = "-estimated_zero_v2"
 def feature_profile(
     features: tuple[str, ...], *, include_estimated_zeros: bool = False
 ) -> str:
+    suffix = policy_suffix(features) + (ESTIMATED_SUFFIX if include_estimated_zeros else "")
+    return _profile_with_suffix(features, suffix)
+
+
+def unversioned_feature_profile(
+    features: tuple[str, ...], *, include_estimated_zeros: bool = False
+) -> str:
+    """기상 정책 버전 도입 전에 완료된 모델의 게시 재시도 전용."""
+    return _profile_with_suffix(features, ESTIMATED_SUFFIX if include_estimated_zeros else "")
+
+
+def _profile_with_suffix(features: tuple[str, ...], suffix: str) -> str:
     base = [key for key in FEATURE_LABELS if key in features]
     custom = sorted({key for key in features if CUSTOM_KEY.fullmatch(key)})
     profile = "features-" + ("-".join((*base, *custom)) or "base")
-    suffix = policy_suffix(features) + (ESTIMATED_SUFFIX if include_estimated_zeros else "")
     # 단일 경로 구성요소와 원격 요청의 255자 제한을 함께 지킨다.
     if len((profile + suffix).encode()) > 255:
         profile = "features-set_" + sha256(profile.encode()).hexdigest()[:32]
