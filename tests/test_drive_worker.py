@@ -533,3 +533,45 @@ def test_timeout_before_terminal_write_keeps_v1_receipt(pc, clock, monkeypatch):
     assert pc.receipt.read_bytes() == before
     assert "result" not in json.loads(before)
     assert restart(pc).poll() == "failed"
+
+
+def test_current_worker_recovers_pending_basic_job_before_rollback(
+    pc, clock, monkeypatch
+):
+    from pathlib import Path
+
+    _expiring_basic(pc, clock, monkeypatch)
+    before = pc.receipt.read_bytes()
+    archive, _ = pc._timeout_paths()
+    original = Path.replace
+
+    def locked(path, target):
+        if path == pc.receipt:
+            raise PermissionError("locked")
+        return original(path, target)
+
+    def stop_training(*args):
+        raise SystemExit(42)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", locked)
+        assert pc.poll() == "failed"
+        assert archive.read_bytes() == pc.receipt.read_bytes() == before
+        second = submit(pc)
+        patch.setattr(pc.store, "input_versions", lambda _: {})
+        patch.setattr(worker_model, "train", stop_training)
+        with pytest.raises(SystemExit):
+            pc.poll()
+        pending = pc.pending_receipt()
+        assert pending != pc.receipt
+        assert pending.name.endswith(f"-pending-{second.job_id}.json")
+        assert pc.store.get(pc.id, second.job_id)[1].state == "running"
+
+    # 잠금 해제 후에는 이전 종료 기록과 후속 처리 기록을 각각 인수해야 한다.
+    restored = restart(pc)
+    assert restored.poll() == "failed"
+    assert restored.pending_receipt() == pending
+    assert restored.poll() == "failed"
+    assert restored.store.get(pc.id, second.job_id)[1].state == "failed"
+    assert restored.pending_receipt() is None
+    assert archive.read_bytes() == before
