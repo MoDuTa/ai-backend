@@ -11,6 +11,8 @@ LABELS = {
 }
 WEIGHT = 0.5
 HALVES = ("0_30", "30_60")
+TARGET_WINDOWS = (*HALVES, "60_120")
+LONG_TARGETS = ("target_rental_60_120", "target_return_60_120")
 ZERO_RULE = "daejeon_v4_month_end_v1"
 TITLES = {
     "A": "A · 기록만 사용",

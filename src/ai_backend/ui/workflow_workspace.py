@@ -151,8 +151,9 @@ def workflow_workspace(
             with ui.expansion("추가 피처", icon="tune").classes("w-full"):
                 if daejeon:
                     ui.label(
-                        "평소 이용량은 정답 정책과 별개로 B 방식(V4 추정 0건 포함)을 사용합니다. "
-                        "표본 수·추정 0건 비율은 별도로 선택할 수 있습니다."
+                        "평소 이용량 B v2는 정답 정책과 별개입니다. 구간별 평균 12열과 "
+                        "표본 수·추정 0건 비율 10열을 따로 선택할 수 있습니다. "
+                        "60~120분 평균에는 과거 동일 요일·시각의 연속 6칸을 사용합니다."
                     ).classes("subtle")
                 choices = {
                     key: ui.checkbox(label) for key, label in feature_labels.items()

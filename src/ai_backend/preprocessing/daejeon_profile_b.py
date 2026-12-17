@@ -11,13 +11,14 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from ai_backend.features.data_versions import checksum
-from ai_backend.features.registry import DAEJEON_PROFILE_BASIS
+from ai_backend.features.registry import DAEJEON_PROFILE_BASIS, DAEJEON_PROFILE_WINDOWS
 from ai_backend.preprocessing import daejeon_rekey as rk
 from ai_backend.preprocessing import daejeon_rental_profile as rp
 from ai_backend.preprocessing import daejeon_rental_status as st
 from ai_backend.preprocessing.tashu_10min import INTERNAL
 
-BASIS = DAEJEON_PROFILE_BASIS
+BASIS = "daejeon_profile_b_v1"
+BASIS_120M = DAEJEON_PROFILE_BASIS
 
 
 def status_month(db, trips, ids, tm, month, cache):
@@ -33,7 +34,7 @@ def status_month(db, trips, ids, tm, month, cache):
     return entry
 
 
-def build_profile(db, ids, tm, month, cache, output):
+def build_profile(db, ids, tm, month, cache, output, *, include_120m=False):
     """V4는 이력 월 말에 동결하고, 서로 다른 달의 번호는 적용 직전 장소에 맞춘다."""
     end = month.start_time.date()
     start = max(min(ids).start_time.date(), end - pd.Timedelta(days=rp.HISTORY_DAYS))
@@ -81,14 +82,15 @@ def build_profile(db, ids, tm, month, cache, output):
     chunks = []
     offset = 0
     for stop in [*ends[99:-1:100], ends[-1]]:
-        chunks.append(rp.profile(history.slice(offset, int(stop) - offset), start, end))
+        batch = history.slice(offset, int(stop) - offset)
+        chunks.append(rp.profile(batch, start, end, include_120m=include_120m))
         offset = int(stop)
     result = pa.concat_tables(chunks)
     path = output / f"{month}.parquet"
     pq.write_table(result, path, compression="zstd")
     return {
         "region": "daejeon",
-        "basis": BASIS,
+        "basis": BASIS_120M if include_120m else BASIS,
         "start": str(start),
         "end_exclusive": str(end),
         "excluded_gaps_kst": gaps,
@@ -100,7 +102,23 @@ def build_profile(db, ids, tm, month, cache, output):
     }
 
 
-def run(bike: Path, output: Path, cache: Path):
+def make_manifest(identity: Path, *, include_120m=False):
+    receipt = {
+        "region": "daejeon",
+        "basis": BASIS_120M if include_120m else BASIS,
+        "history_days": rp.HISTORY_DAYS,
+        "gap_policy": "known_at_month_start",
+        "zero_rule": "daejeon_v4_month_end_v1",
+        "ratio_basis": "estimated_slots_over_valid_slots",
+        "identity_sha256": checksum(identity),
+        "outputs": {},
+    }
+    if include_120m:
+        receipt["complete_windows_minutes_half_open"] = list(map(list, DAEJEON_PROFILE_WINDOWS))
+    return receipt
+
+
+def run(bike: Path, output: Path, cache: Path, *, include_120m=False):
     trips = bike / "rental_10min"
     identity = bike / "station_identity_v1/station_identity.parquet"
     ids = rk.identities(identity)
@@ -113,16 +131,7 @@ def run(bike: Path, output: Path, cache: Path):
     ):
         raise ValueError("대전 내부 ID와 거래 기간·제외 정책을 확인하세요.")
     output.mkdir(parents=True, exist_ok=False)
-    receipt = {
-        "region": "daejeon",
-        "basis": BASIS,
-        "history_days": rp.HISTORY_DAYS,
-        "gap_policy": "known_at_month_start",
-        "zero_rule": "daejeon_v4_month_end_v1",
-        "ratio_basis": "estimated_slots_over_valid_slots",
-        "identity_sha256": checksum(identity),
-        "outputs": {},
-    }
+    receipt = make_manifest(identity, include_120m=include_120m)
     with duckdb.connect(config={"threads": 2, "memory_limit": "768MB"}) as db:
         db.execute("SET temp_directory=?", [str(cache / "spill")])
         for k in pd.period_range(first, last - 1):
@@ -131,7 +140,7 @@ def run(bike: Path, output: Path, cache: Path):
             meta = status_month(db, trips, ids, tm, k, cache)
             rk.save(cache / f"{k}.json", meta)
             receipt["outputs"][str(k + 1)] = build_profile(
-                db, ids, tm, k + 1, cache, output
+                db, ids, tm, k + 1, cache, output, include_120m=include_120m
             )
             print(f"{k + 1} 완료", flush=True)
     rk.save(output / "manifest.json", receipt)
@@ -143,9 +152,12 @@ def main():
         "--bike", type=Path, required=True, help="대전 processed/bike 폴더"
     )
     parser.add_argument("--output", type=Path, required=True, help="새 로컬 출력 폴더")
+    parser.add_argument(
+        "--include-120m", action="store_true", help="60~120분의 연속 6칸 통계를 추가한 B v2 생성"
+    )
     args = parser.parse_args()
     with TemporaryDirectory(prefix="tashu-profile-b-") as cache:
-        run(args.bike, args.output, Path(cache))
+        run(args.bike, args.output, Path(cache), include_120m=args.include_120m)
 
 
 if __name__ == "__main__":

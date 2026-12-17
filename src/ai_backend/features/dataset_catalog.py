@@ -439,7 +439,7 @@ def profile_keys(profile: str) -> list[str]:
     for suffix in (ESTIMATED_SUFFIX, "-daejeon_b_v1", "-daejeon_c_v1", "-id_v1"):
         profile = profile.removesuffix(suffix)
     keys = profile.removeprefix("features-").split("-")
-    if keys[0] in ("dj1", "dj2"):
+    if keys[0] in ("dj1", "dj2", "dj3"):
         names = {code: key for key, code in _DJ_CODES.items()}
         return [names.get(key, key) for key in keys[1:]]
     return keys
@@ -455,7 +455,7 @@ def feature_profile(features: tuple[str, ...], *, include_estimated_zeros: bool 
     use_b = region == DAEJEON and not set(DAEJEON_PROFILE).isdisjoint(base)
     if region == DAEJEON and (use_b or len(profile) > 75):
         codes = [_DJ_CODES[key] for key in base]
-        profile = ("features-dj2-" if use_b else "features-dj1-") + "-".join((*codes, *custom))
+        profile = ("features-dj3-" if use_b else "features-dj1-") + "-".join((*codes, *custom))
     if station_identity:
         profile += "-id_v1"
     if target_policy in ("B", "C"):
@@ -468,7 +468,12 @@ def profile_label(profile: str, labels: dict[str, str] | None = None, *, region:
     if region == DAEJEON:
         labels = DAEJEON_LABELS | (labels or {})
         if not set(DAEJEON_PROFILE).isdisjoint(profile_keys(profile)):
-            basis = " · 평소 이용량 B (V4)" if profile.startswith("features-dj2-") else " · 평소 이용량 A (기록만)"
+            if profile.startswith("features-dj3-"):
+                basis = " · 평소 이용량 B v2"
+            else:
+                # 이전 결과에 현재의 60~120분 열이 포함된 것처럼 표시하지 않는다.
+                labels["profile_windows"] = "타슈 평소 30분 구간별 대여·반납·순유입량 (0~90분)"
+                basis = " · 평소 이용량 B v1" if profile.startswith("features-dj2-") else " · 평소 이용량 A (기록만)"
     for policy in ("B", "C"):
         suffix = f"-daejeon_{policy.lower()}_v1"
         if profile.endswith(suffix):
@@ -563,6 +568,11 @@ def training_entries(
         title = profile_label(profile, labels, region=region)
         for month, (features, targets) in months.items():
             first, last = file_period(Path(f"{month}.parquet"))
+            periods = "두 30분 구간"
+            if region == DAEJEON:
+                info = read_report(targets.with_name("manifest.json"))
+                if info.get("target_horizon_minutes") == 120:
+                    periods = "0~30분·30~60분·60~120분 세 구간"
             suffix = f" · {title}" if profile != "legacy" else ""
             if shared:
                 suffix += " · 공유 Drive"
@@ -579,9 +589,9 @@ def training_entries(
                     CatalogEntry(
                         f"{month} 학습 정답{suffix}",
                         "학습",
-                        "두 30분 구간의 대여·반납량에 추정 0건을 포함합니다."
+                        f"{periods}의 대여·반납량에 추정 0건을 포함합니다."
                         if profile.endswith((ESTIMATED_SUFFIX, "-daejeon_b_v1", "-daejeon_c_v1"))
-                        else "두 30분 구간의 기록 기반 대여·반납량입니다. 피처 키로 붙입니다.",
+                        else f"{periods}의 기록 기반 대여·반납량입니다. 피처 키로 붙입니다.",
                         f"{first} ~ {last}",
                         (targets,),
                         selection_key=f"training:{targets}",

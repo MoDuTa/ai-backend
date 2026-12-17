@@ -7,12 +7,14 @@ from ai_backend.training.daejeon_policy import TITLES, WEIGHT
 
 def policy_picker(marker: str) -> ui.radio:
     descriptions = {
-        "A": "10분 실적 세 칸이 모두 기록된 30분만 합산해요. 이용이 잦은 시간에 표본이 몰릴 수 있어요.",
+        "A": "구간 안의 10분 실적이 모두 기록됐을 때만 합산해요. 이용이 잦은 시간에 표본이 몰릴 수 있어요.",
         "B": "활동과 수집 근거가 충분한 빈 칸을 0건으로 추정해요. 기록만 있는 구간과 같은 비중으로 학습해요.",
-        "C": f"B와 같은 정답을 사용해요. 추정이 한 칸이라도 있는 30분은 학습 가중치 {WEIGHT}, 기록만 있으면 1을 줘요.",
+        "C": f"B와 같은 정답을 사용해요. 추정이 한 칸이라도 있는 구간은 가중치 {WEIGHT}, 기록만 있으면 1을 줘요.",
     }
     ui.label("대전 정답 정책").classes("font-bold")
-    ui.label("어떤 30분 구간을 학습과 평가에 쓸지 선택하세요. 세 방식 모두 대여·반납 모델 4개를 학습해요.").classes("subtle")
+    ui.label(
+        "0~30분과 30~60분은 각각 3칸, 60~120분은 6칸을 합산해 대여·반납 정답을 만들어요."
+    ).classes("subtle")
     field = (
         ui.radio(
             {key: f"{title} — {descriptions[key]}" for key, title in TITLES.items()},
@@ -23,12 +25,16 @@ def policy_picker(marker: str) -> ui.radio:
         .mark(marker)
     )
     ui.label(
-        "앞 30분과 뒤 30분은 따로 판정해요. 근거가 부족한 구간은 모두 결측으로 두고, "
-        "검증·테스트에서는 가중치를 적용하지 않아요."
+        "근거가 부족한 구간만 결측으로 남겨요. 120분 누적 평가에는 세 구간이 모두 필요해요. "
+        "현재 학습·평가는 60분까지의 모델 4개를 사용해요."
     ).classes("subtle")
     with ui.expansion("빈 칸은 언제 0건이 되나요?", icon="help_outline").classes(
         "w-full"
     ):
+        ui.label(
+            "07:10에 예측하면 60~120분 정답은 08:10부터 09:10 직전까지의 합계예요. "
+            "여섯 칸 중 한 칸이라도 미확인이면 이 구간의 정답과 가중치가 비어요."
+        ).classes("text-sm")
         ui.label(
             "B·C는 V4 규칙으로 대여소의 평소 이용량과 활동일 수, 전후 거래 간격, "
             "도시 전체 수집 상태를 확인해요. 추정 0건은 실제 관측과 다를 수 있어요."

@@ -76,8 +76,10 @@ DEFAULT_FEATURES = tuple(_registry["default_features"])
 DAEJEON_LABELS = {key: spec["label"] for key, spec in _daejeon["features"].items()}
 DAEJEON_REQUIRED = {"stations": "타슈 전월 대여소 기준정보", "rentals": "타슈 모델 C 기록 기반 정답"}
 DAEJEON_SOURCES = {key: tuple(spec["sources"]) for key, spec in _daejeon["features"].items()}
-DAEJEON_PROFILE = tuple(k for k, sources in DAEJEON_SOURCES.items() if "profile_b" in sources)
-DAEJEON_PROFILE_BASIS = "daejeon_profile_b_v1"
+DAEJEON_PROFILE_SOURCE = "profile_b_v2"
+DAEJEON_PROFILE = tuple(k for k, sources in DAEJEON_SOURCES.items() if DAEJEON_PROFILE_SOURCE in sources)
+DAEJEON_PROFILE_BASIS = "daejeon_profile_b_v2"
+DAEJEON_PROFILE_WINDOWS = ((0, 30), (30, 60), (60, 90), (60, 120))
 for _key, _spec in _daejeon["features"].items():
     # 대전 전용 묶음은 출력 명세만 등록한다. 서울의 선택 목록은 그대로 유지한다.
     _columns = tuple(_spec["columns"])

@@ -524,6 +524,9 @@ def test_daejeon_neighbor_checkboxes(all_maps, heights, tmp_path):
                 kind=ui.checkbox, content=DAEJEON_LABELS["dc"], retries=40
             )
             [policy] = user.find(marker="dataset-target-policy").elements
+            await user.should_see("60~120분은 6칸")
+            await user.should_see("구형 A 자료")
+            await user.should_not_see("target_rental_60_120")
             assert policy.value == "A" and set(policy.options) == {"A", "B", "C"}
             [generate] = user.find(kind=ui.button, content="월별 데이터셋 생성").elements
             for choice in ("B", "C"):

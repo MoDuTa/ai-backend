@@ -42,7 +42,12 @@ def test_full_profile_round_trip():
     assert "평소 이용량 A" in profile_label(
         "features-profile_avg-id_v1", region="daejeon"
     )
-    assert name(("profile_avg",)).startswith("features-dj2-")
+    assert name(("profile_avg",)).startswith("features-dj3-")
+    assert "평소 이용량 B v2" in label
+    old = profile.replace("features-dj3-", "features-dj2-")
+    assert profile_keys(old) == profile_keys(profile)
+    assert "평소 이용량 B v1" in profile_label(old, region="daejeon")
+    assert "60~120분" not in profile_label(old, region="daejeon")
     assert name(("dc",)) == "features-dc-id_v1-daejeon_c_v1"
     assert len({name(tuple(k for k in groups if k != omit)) for omit in groups}) == len(
         groups
@@ -106,7 +111,7 @@ def test_month_context(drive, tmp_path):
         trip_checksums=versions["trip_checksums"],
         outputs={},
     )
-    path = source_path(drive, "profile_b", MONTH)
+    path = source_path(drive, "profile_b_v2", MONTH)
     path.parent.mkdir(parents=True, exist_ok=True)
     values = {
         c: 0.5 if "ratio" in c else 2 if "sample_count" in c else i + 1
@@ -130,6 +135,7 @@ def test_month_context(drive, tmp_path):
         meta(
             path.with_name("manifest.json"),
             history_days=56,
+            complete_windows_minutes_half_open=[[0, 30], [30, 60], [60, 90], [60, 120]],
             basis=DAEJEON_PROFILE_BASIS,
             identity_sha256=checksum(identity),
             zero_rule="daejeon_v4_month_end_v1",
@@ -213,6 +219,13 @@ def test_month_context(drive, tmp_path):
         and row.holiday_name == item["dateName"]
     )
     assert all(row[k] == v for k, v in values.items())
+    assert row.avg_rental_60_120 == 10 and row.avg_net_inflow_60_120 == 12
+    assert row.sample_count_60_120 == 2 and row.estimated_zero_ratio_60_120 == 0.5
+    assert manifest["rental_profile"]["complete_windows_minutes_half_open"][-1] == [
+        60,
+        120,
+    ]
+    assert plan.generate(MONTH) is None
     assert row.rental_last_10m == 0 and pd.isna(row.rental_last_60m)
     assert (
         row.temperature_c == 9
@@ -227,14 +240,36 @@ def test_month_context(drive, tmp_path):
     assert pd.isna(rows.loc["2025-04-01 08:00"].avg_rental_10min)
     assert rows.loc["2025-04-01 08:00"].sample_count_0_30 == 0
     assert pd.isna(rows.loc["2025-04-01 08:00"].estimated_zero_ratio_0_30)
+    assert rows.loc["2025-04-01 08:00"].sample_count_60_120 == 0
+    assert pd.isna(rows.loc["2025-04-01 08:00"].estimated_zero_ratio_60_120)
+    assert pd.isna(rows.loc["2025-04-01 08:00"].avg_rental_60_120)
     quality = MonthlyPipeline(drive, tmp_path / "out", ("profile_quality",), "daejeon")
     quality.generate(MONTH)
     quality.verify(MONTH)
     saved = pd.read_parquet(quality.folder(MONTH) / "features.parquet")
     assert set(GROUP_OUTPUT_COLUMNS["profile_quality"]) <= set(saved)
     assert "avg_rental_0_30" not in saved
+    assert "avg_rental_60_120" not in saved
+    assert len(GROUP_OUTPUT_COLUMNS["profile_quality"]) == 10
+    assert len(GROUP_OUTPUT_COLUMNS["profile_windows"]) == 12
+    # 해시가 맞아도 v1이 섞이거나 v2의 필수 열이 없으면 해당 묶음만 비활성화한다.
+    info["basis"] = "daejeon_profile_b_v1"
+    save()
+    assert set(PROFILE).isdisjoint(
+        find_month_inputs(drive, MONTH, region="daejeon").files
+    )
+    info["basis"] = DAEJEON_PROFILE_BASIS
     info["end_exclusive"] = "2025-04-02"
     save()
     assert set(PROFILE).isdisjoint(
         find_month_inputs(drive, MONTH, region="daejeon").files
     )
+    info["end_exclusive"] = "2025-04-01"
+    pd.read_parquet(path).drop(columns="avg_return_60_120").to_parquet(
+        path, index=False
+    )
+    info["sha256"] = checksum(path)
+    save()
+    invalid = find_month_inputs(drive, MONTH, region="daejeon")
+    assert "avg_return_60_120" in invalid.custom_errors["profile_windows"]
+    assert "recent_usage" in invalid.files

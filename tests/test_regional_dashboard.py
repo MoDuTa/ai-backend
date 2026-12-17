@@ -101,6 +101,7 @@ def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
             region = await select_daejeon(user)
             user.find(kind=ui.tab, content="워크플로우").click()
             await user.should_see("대전 타슈 · 정제된 입력")
+            await user.should_see("60~120분은 6칸")
             await user.should_see(marker="workflow-tune")
             [policy] = user.find(marker="workflow-target-policy").elements
             with user:

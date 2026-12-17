@@ -1,4 +1,4 @@
-"""대전 타슈 모델 C의 관측 근거가 있는 30분 정답 네 개를 생성한다."""
+"""대전 타슈의 기록 기반 정답과 선택적인 60~120분 구간을 생성한다."""
 
 import argparse
 import itertools
@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import duckdb
+import pandas as pd
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.daejeon_periods import SPLIT_END, split
@@ -19,6 +20,7 @@ from ai_backend.training.build_targets import (
     RECORDED_TARGET_BASIS,
     write_recorded_targets,
 )
+from ai_backend.training.daejeon_policy import LONG_TARGETS, WEIGHT
 
 TARGETS = (
     "target_rental_0_30",
@@ -35,9 +37,44 @@ def save_json(path, data):
     )
 
 
-def counts(db, path):
-    # 네 타깃은 개별적으로 표본 수, 0건 수와 평균을 남긴다.
-    fields = ", ".join(f"count({col}),countif({col}=0),avg({col})" for col in TARGETS)
+def append_long_targets(db, short, output, start, end, *, policy="A"):
+    """검증된 10분 칸 6개가 연속할 때만 합산한다. 앞 두 구간과 키가 달라도 보존한다."""
+    markers = ""
+    if policy != "A":
+        factor = WEIGHT if policy == "C" else 1.0
+        markers = f""", n::UTINYINT AS estimated_slots_60_120,
+            CASE WHEN n=0 THEN 1.0 WHEN n>0 THEN {factor} END::FLOAT AS weight_60_120"""
+    # t는 세 번째 구간의 시작이다. 원본과 V4 모두 대여소·10분 시각 키가 유일하다.
+    db.execute(
+        f"""
+        COPY (
+          WITH complete AS (
+            SELECT station_no, t - INTERVAL '60 minutes' AS prediction_at_kst,
+                   sum(rentals) OVER w AS r, sum(returns) OVER w AS b,
+                   countif(estimated) OVER w AS n
+            FROM eligible_slots
+            WHERE t >= ?::DATE + INTERVAL '60 minutes'
+              AND t < ?::DATE + INTERVAL '110 minutes'
+              AND (NOT estimated OR ?)
+            WINDOW w AS (PARTITION BY station_no ORDER BY t
+                         RANGE BETWEEN CURRENT ROW AND INTERVAL '50 minutes' FOLLOWING)
+            QUALIFY count(rentals) OVER w=6 AND count(returns) OVER w=6
+          )
+          SELECT station_no, prediction_at_kst, s.* EXCLUDE(station_no,prediction_at_kst),
+                 r::BIGINT AS target_rental_60_120, b::BIGINT AS target_return_60_120
+                 {markers}
+          FROM read_parquet(?) s FULL OUTER JOIN complete USING(station_no,prediction_at_kst)
+        ) TO ? (FORMAT PARQUET, COMPRESSION ZSTD)
+        """,
+        [start, end, policy != "A", str(short), str(output)],
+    )
+
+
+def counts(db, path, *, include_120m=False):
+    columns = TARGETS + LONG_TARGETS if include_120m else TARGETS
+    fields = ", ".join(f"count({col}),countif({col}=0),avg({col})" for col in columns)
+    if include_120m:
+        fields += ", countif(target_rental_0_30 IS NOT NULL AND target_rental_30_60 IS NOT NULL AND target_rental_60_120 IS NOT NULL)"
     row = db.execute(
         f"""
         SELECT count(*),count(distinct (station_no,prediction_at_kst)),
@@ -51,16 +88,19 @@ def counts(db, path):
     return {
         "rows": row[0],
         "both_halves": row[2],
+        **({"all_three_windows": row[-1]} if include_120m else {}),
         "targets": {
             col: dict(
                 zip(("valid", "zero", "mean"), row[3 + i * 3 : 6 + i * 3], strict=True)
             )
-            for i, col in enumerate(TARGETS)
+            for i, col in enumerate(columns)
         },
     }
 
 
-def training_coverage(db, current, previous, targets, month_start):
+def training_coverage(
+    db, current, previous, targets, month_start, *, include_120m=False
+):
     """분모는 해당 월 실적 또는 정답이 있는 ID의 달력상 10분 시각 수다."""
     db.execute("CREATE OR REPLACE TEMP TABLE prior(station_no VARCHAR, daily DOUBLE)")
     if previous:
@@ -87,14 +127,16 @@ def training_coverage(db, current, previous, targets, month_start):
     stations = dict(
         db.execute("SELECT band,count(*) FROM bands GROUP BY band").fetchall()
     )
+    third = ",count(target_rental_60_120)" if include_120m else ""
     by_hour = db.execute(
-        """
+        f"""
         SELECT band,hour(prediction_at_kst),count(target_rental_0_30),count(target_rental_30_60)
+               {third}
         FROM read_parquet(?) JOIN bands USING(station_no) GROUP BY 1,2
     """,
         [str(targets)],
     ).fetchall()
-    observed = {(band, hour): (a, b) for band, hour, a, b in by_hour}
+    observed = {(band, hour): values for band, hour, *values in by_hour}
     days = monthrange(month_start.year, month_start.month)[1]
     return [
         {
@@ -104,36 +146,83 @@ def training_coverage(db, current, previous, targets, month_start):
             "calendar_slots": n * days * 6,
             "valid_first": observed.get((band, hour), (0, 0))[0],
             "valid_second": observed.get((band, hour), (0, 0))[1],
+            **(
+                {"valid_third": observed.get((band, hour), (0, 0, 0))[2]}
+                if include_120m
+                else {}
+            ),
         }
         for band, n in sorted(stations.items())
         for hour in range(24)
     ]
 
 
-def build_month(db, month, current, following, previous, folder, input_meta):
+def build_month(
+    db,
+    month,
+    current,
+    following,
+    previous,
+    folder,
+    input_meta,
+    *,
+    include_120m=False,
+    identities=None,
+):
     start = date.fromisoformat(month + "-01")
     end = (start + timedelta(days=32)).replace(day=1)
     # 다음 분할의 첫 거래를 봐야 12시간을 채우는 공백은 소급 적용하지 않는다.
     cutoff = SPLIT_END[split(month)]
-    # 같은 분할일 때만 다음 달 첫 50분을 사용한다. 반개구간 끝이
-    # 경계와 정확히 같으면 세 칸 모두 현재 분할에 있어 정답이 유효하다.
+    # 23:50 기준 마지막 칸은 다음 달 01:40이다. 분할 경계와 같은 끝 시각은 허용한다.
+    carry = 110 if include_120m else 50
     paths = [current] + (
         [following] if following and split(following.stem) == split(month) else []
     )
     db.execute(
-        """
+        f"""
         CREATE OR REPLACE TEMP TABLE source_counts AS
         SELECT station_no,bucket_start_kst,rental_count,return_count
         FROM read_parquet(?) WHERE bucket_start_kst>=?::DATE
-          AND bucket_start_kst < ?::DATE + INTERVAL '50 minutes'
+          AND bucket_start_kst < ?::DATE + INTERVAL '{carry} minutes'
           AND NOT EXISTS (SELECT 1 FROM gaps WHERE bucket_start_kst>=lo AND bucket_start_kst<hi
                           AND lo + INTERVAL '12 hours' <= ?::DATE)
     """,
         [[str(p) for p in paths], start, end, cutoff],
     )
+    if identities is not None:
+        # 원본 번호가 다른 장소에 재사용되면 기준판의 대여소와 연결하지 않는다.
+        period = pd.Period(month)
+        this_month = identities[period]
+        prior = identities.get(period - 1, {})
+        changed = [s for s, key in this_month.items() if prior.get(s, key) != key]
+        db.execute(
+            "DELETE FROM source_counts WHERE station_no IN (SELECT unnest(?::VARCHAR[]))",
+            [changed],
+        )
+        if len(paths) > 1:
+            same = [
+                s
+                for s, key in this_month.items()
+                if identities[period + 1].get(s) == key
+            ]
+            db.execute(
+                """DELETE FROM source_counts WHERE bucket_start_kst>=?::DATE
+                       AND station_no NOT IN (SELECT unnest(?::VARCHAR[]))""",
+                [end, same],
+            )
     folder.mkdir()
     target = folder / "targets.parquet"
-    write_recorded_targets(db, start, end, target)
+    if include_120m:
+        with TemporaryDirectory(dir=folder) as temp:
+            short = Path(temp) / "short.parquet"
+            write_recorded_targets(db, start, end, short)
+            db.execute("""CREATE OR REPLACE TEMP VIEW eligible_slots AS
+                SELECT station_no,bucket_start_kst AS t,rental_count AS rentals,
+                    return_count AS returns,false AS estimated FROM source_counts""")
+            append_long_targets(db, short, target, start, end)
+            db.execute("DROP VIEW eligible_slots")
+    else:
+        write_recorded_targets(db, start, end, target)
     details = {
         "month": month,
         "split": split(month),
@@ -142,18 +231,22 @@ def build_month(db, month, current, following, previous, folder, input_meta):
         "target_basis": RECORDED_TARGET_BASIS,
         "sources": {p.name: input_meta[p.stem]["sha256"] for p in paths},
         "sha256": checksum(target),
-        **counts(db, target),
+        **counts(db, target, include_120m=include_120m),
+        **({"excluded_changed_ids": sorted(changed)} if identities is not None else {}),
+        **({"target_horizon_minutes": 120} if include_120m else {}),
     }
     save_json(folder / "manifest.json", details)
     quality = (
-        training_coverage(db, current, previous, target, start)
+        training_coverage(
+            db, current, previous, target, start, include_120m=include_120m
+        )
         if split(month) == "train"
         else []
     )
     return details, quality
 
 
-def run(trips: Path, output: Path):
+def run(trips: Path, output: Path, *, include_120m=False):
     if output.exists():
         raise FileExistsError(f"새 버전 경로를 지정하세요: {output}")
     manifest = trips / "manifest.json"
@@ -180,6 +273,7 @@ def run(trips: Path, output: Path):
         "range": source["range"],
         "target_basis": RECORDED_TARGET_BASIS,
         "unit": "건",
+        **({"target_horizon_minutes": 120} if include_120m else {}),
         "keys": ["station_no", "prediction_at_kst"],
         "input_manifest_sha256": digest,
         "script_sha256": checksum(Path(__file__)),
@@ -190,6 +284,20 @@ def run(trips: Path, output: Path):
         "excluded_ids": sorted(INTERNAL),
         "outputs": {},
     }
+    identities = None
+    if include_120m:
+        from ai_backend.preprocessing import daejeon_rekey
+
+        identity = trips.parent / "station_identity_v1/station_identity.parquet"
+        release = trips.parent / "station_rekey_v1/manifest.json"
+        versions = daejeon_rekey.read(release)
+        if versions["identity_sha256"] != checksum(identity) or any(
+            versions["trip_checksums"].get(m) != source["outputs"][m]["sha256"]
+            for m in months
+        ):
+            raise ValueError("대전 실적과 내부 ID의 판본이 다릅니다.")
+        identities = daejeon_rekey.identities(identity)
+        report["identity_sha256"] = versions["identity_sha256"]
     quality = {}
     output.parent.mkdir(parents=True, exist_ok=True)
     # 완성된 버전 전체를 같은 볼륨에서 한 번에 게시한다.
@@ -222,6 +330,8 @@ def run(trips: Path, output: Path):
                 paths[i - 1] if i else None,
                 work / month,
                 source["outputs"],
+                include_120m=include_120m,
+                identities=identities,
             )
             report["outputs"][month] = details
             if coverage:
@@ -242,4 +352,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trips", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--include-120m", action="store_true", help="60~120분 실적 정답 추가"
+    )
     run(**vars(parser.parse_args()))

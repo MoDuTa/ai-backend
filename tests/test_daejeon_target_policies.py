@@ -175,6 +175,58 @@ def test_policy_manifest_rejects_changed_weight(tmp_path):
         validate_target_basis({"2025-03": (f, t)}, ("2025-03",))
 
 
+@pytest.mark.parametrize("policy", ["A", "B", "C"])
+def test_third_window_is_independent_and_requires_six_bins(tmp_path, policy):
+    baseline = tmp_path / "old.parquet"
+    output = tmp_path / "targets.parquet"
+    with duckdb.connect() as db:
+        # 07:10 기준 08:10~09:10만 합산한다. 09:10의 큰 값은 제외한다.
+        db.execute("""CREATE TEMP TABLE eligible_slots AS
+            SELECT station_no, TIMESTAMP '2025-06-01 08:10' + i*INTERVAL '10 minutes' AS t,
+                   if(estimated,0,if(i=6,100,1)) AS rentals,
+                   if(estimated,0,if(i=6,200,2)) AS returns, estimated
+            FROM (
+              SELECT station_no, i, (station_no='ST0004' AND i=2) OR station_no='ST0006' AS estimated
+              FROM (VALUES ('ST0003'),('ST0004'),('ST0005'),('ST0006')) v(station_no)
+              CROSS JOIN range(7) s(i)
+              WHERE NOT (station_no='ST0005' AND i=3)
+            )""")
+        db.execute(
+            """COPY (SELECT 'ST0005' AS station_no,
+               TIMESTAMP '2025-06-01 07:10' AS prediction_at_kst,
+               1 AS target_rental_0_30,2 AS target_return_0_30,
+               NULL::INT AS target_rental_30_60,NULL::INT AS target_return_30_60)
+               TO ? (FORMAT PARQUET)""",
+            [str(baseline)],
+        )
+        estimates = merge_windows(
+            db, baseline, output, date(2025, 6, 1), date(2025, 7, 1), policy
+        )
+    rows = pd.read_parquet(output)
+    rows = rows.loc[rows.prediction_at_kst == "2025-06-01 07:10"].set_index(
+        "station_no"
+    )
+    assert not rows.index.has_duplicates
+    assert pd.isna(rows.loc["ST0003", "target_rental_0_30"])
+    assert rows.loc["ST0003", "target_rental_60_120"] == 6
+    assert rows.loc["ST0003", "target_return_60_120"] == 12
+    assert rows.loc["ST0005", "target_rental_0_30"] == 1
+    assert pd.isna(rows.loc["ST0005", "target_return_60_120"])
+    if policy == "A":
+        assert set(rows.index) == {"ST0003", "ST0005"}
+        assert "weight_60_120" not in rows
+        return
+    assert rows.loc["ST0004", "target_rental_60_120"] == 5
+    assert rows.loc["ST0004", "target_return_60_120"] == 10
+    assert rows.loc["ST0004", "estimated_slots_60_120"] == 1
+    assert rows.loc["ST0006", "estimated_slots_60_120"] == 6
+    assert rows.loc["ST0006", "target_rental_60_120"] == 0
+    assert rows.loc["ST0003", "weight_60_120"] == 1
+    assert rows.loc["ST0004", "weight_60_120"] == (0.5 if policy == "C" else 1)
+    assert pd.isna(rows.loc["ST0005", "weight_60_120"])
+    assert estimates["60_120"] == 4
+
+
 @pytest.mark.parametrize(
     "month,expected",
     [

@@ -28,6 +28,8 @@ from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
 from ai_backend.features.regions import DAEJEON, SEOUL, region_options, regional_output
 from ai_backend.features.registry import (
+    DAEJEON_PROFILE_BASIS,
+    DAEJEON_PROFILE_WINDOWS,
     DEFAULT_FEATURES,
     GROUP_OUTPUT_COLUMNS,
     NEIGHBOR_GROUPS,
@@ -113,20 +115,20 @@ COLUMN_MEANINGS = {
     "avg_rental_10min": "월 시작 전 최대 56일간 같은 요일·10분 구간의 평균 대여 건수",
     "avg_return_10min": "월 시작 전 최대 56일간 같은 요일·10분 구간의 평균 반납 건수",
     **{
-        f"avg_{kind}_{start}_{start + 30}": f"같은 요일·시각에서 {start}~{start + 30}분 뒤의 과거 평균 {label} (건)"
-        for start in (0, 30, 60)
+        f"avg_{kind}_{start}_{end}": f"같은 요일·시각에서 {start}~{end}분 뒤의 과거 평균 {label} (건)"
+        for start, end in DAEJEON_PROFILE_WINDOWS
         for kind, label in (("rental", "대여"), ("return", "반납"), ("net_inflow", "순유입"))
     },
     "commute_net_inflow": "같은 요일 출근(07~09시)·퇴근(17~19시) 각각의 10분 평균 반납−대여 (월~금, 그 외 0)",
     "sample_count": "같은 요일·시각의 유효한 10분 표본 수",
     "estimated_zero_ratio_10min": "10분 평균 표본 중 추정 0건 비율 (0~1)",
     **{
-        f"sample_count_{i}_{i+30}": f"{i}~{i+30}분 구간의 유효한 30분 표본 수"
-        for i in (0, 30, 60)
+        f"sample_count_{i}_{j}": f"{i}~{j}분 구간의 유효한 {j-i}분 표본 수"
+        for i, j in DAEJEON_PROFILE_WINDOWS
     },
     **{
-        f"estimated_zero_ratio_{i}_{i+30}": f"{i}~{i+30}분 평균에 쓴 10분 칸 중 추정 0건 비율 (0~1)"
-        for i in (0, 30, 60)
+        f"estimated_zero_ratio_{i}_{j}": f"{i}~{j}분 평균에 쓴 10분 칸 중 추정 0건 비율 (0~1)"
+        for i, j in DAEJEON_PROFILE_WINDOWS
     },
     "rental_last_10m": "예측 시각 직전 10분간 대여 건수 (1칸 모두 관측 시)",
     "return_last_10m": "예측 시각 직전 10분간 반납 건수 (1칸 모두 관측 시)",
@@ -139,6 +141,10 @@ COLUMN_MEANINGS = {
     "target_return_0_30": "기준 시각 후 0~30분 실제 반납 건수",
     "target_rental_30_60": "기준 시각 후 30~60분 실제 대여 건수",
     "target_return_30_60": "기준 시각 후 30~60분 실제 반납 건수",
+    "target_rental_60_120": "기준 시각 후 60~120분 대여 건수 (6칸)",
+    "target_return_60_120": "기준 시각 후 60~120분 반납 건수 (6칸)",
+    "estimated_slots_60_120": "60~120분 정답에 사용한 추정 0건 칸 수 (0~6)",
+    "weight_60_120": "60~120분 대여·반납 정답의 학습 가중치",
     "is_holiday": "공휴일 여부",
     "holiday_name": "공휴일 이름",
     "is_substitute_holiday": "대체공휴일 여부",
@@ -162,19 +168,45 @@ COLUMN_MEANINGS = {
 
 def column_meaning(column: str, region: str) -> str | None:
     meaning = COLUMN_MEANINGS.get(column)
+    if region == DAEJEON and column.startswith("target_") and meaning:
+        return meaning.replace("실제 ", "")
     if column == "sea_level_pressure_hpa" and region in PRESSURE_STATIONS:
         number, city = PRESSURE_STATIONS[region]
         return f"{city} {number}번 관측소 {meaning}"
     return meaning
 
 
+def long_target_summary(report: dict) -> str:
+    """새 구간의 표본과 세 구간 모두 유효한 행을 구분한다. 예전 결과는 비워 둔다."""
+    common = report.get("complete_120m_rows")
+    if not isinstance(common, int):
+        return ""
+    return f"120분 누적 평가 가능 · 세 구간 공통 {common:,}행"
+
+
 def quality_view(report: dict, manifest: dict) -> None:
     if manifest.get("region") == DAEJEON:
         ui.label(f"정답 정책 · {daejeon_policy.label(manifest.get('target_basis'))}").classes("text-sm")
+        profile = manifest.get("rental_profile")
+        if isinstance(profile, dict) and profile.get("basis") == DAEJEON_PROFILE_BASIS:
+            ui.label("평소 이용량 B v2 · 월 시작 전 최대 56일").classes("subtle")
+        if summary := long_target_summary(report):
+            with ui.row().classes("w-full gap-2"):
+                for key, label in zip(daejeon_policy.LONG_TARGETS, ("대여", "반납"), strict=True):
+                    metric = report["target_coverage"].get(key)
+                    if metric:
+                        with ui.column().classes("grow gap-1 rounded-lg bg-slate-50 p-3"):
+                            ui.label(f"60~120분 {label} 정답 확보율").classes("text-sm")
+                            ui.label(f"{metric['pct']:.2f}%").classes("text-lg font-semibold")
+                            ui.label(f"{metric['count']:,}행").classes("subtle")
+            ui.label(summary).classes("text-sm font-medium")
+            ui.label("선택한 평가 기간의 끝을 적용하기 전 표본 수입니다.").classes("subtle")
         if estimates := report.get("estimated_target_windows"):
             ui.label(
-                f"추정 0건 포함 정답 · 0~30분 {estimates['0_30']:,}개 · "
-                f"30~60분 {estimates['30_60']:,}개"
+                "추정 0건 포함 정답 · " + " · ".join(
+                    f"{window.replace('_', '~')}분 {estimates[window]:,}개"
+                    for window in daejeon_policy.TARGET_WINDOWS if window in estimates
+                )
             ).classes("subtle")
     elif label := TARGET_BASIS_LABELS.get(manifest.get("target_basis")):
         ui.label(f"정답 기준 · {label}").classes("text-sm")
@@ -569,9 +601,12 @@ def dataset_workspace(
         if ready:
             if selected_region == DAEJEON:
                 note = f"선택한 정책 · {daejeon_policy.TITLES[policy.value]} · 같은 월도 정책별로 따로 저장해요."
-                if policy.value != "A" and "station_identity" not in month_inputs.files:
-                    ready = False
-                    note = "B·C에는 내부 ID v1과 번호 변경 보정본이 필요합니다. 현재 A만 생성할 수 있어요."
+                if not month_inputs.extended_targets:
+                    if policy.value != "A":
+                        ready = False
+                        note = "B·C에는 내부 ID v1과 10분 실적이 필요합니다. 현재 A만 생성할 수 있어요."
+                    else:
+                        note = "구형 A 자료 · 60분까지 정답 4개만 생성합니다. 120분에는 내부 ID v1과 10분 실적이 필요합니다."
             elif estimated.value:
                 note = month_inputs.custom_errors.get("rental_status", "")
                 if note:
@@ -635,8 +670,9 @@ def dataset_workspace(
                     continue
                 if key == "profile_avg" and selected_region == DAEJEON:
                     ui.label(
-                        "평소 이용량 B는 정답 정책과 별개로 월 시작 전 최대 56일의 기록과 V4 추정 0건을 사용해요. "
-                        "표본 수·추정 비율을 선택하면 8개 열이 추가돼요. 표본이 없으면 수는 0, 평균과 비율은 결측이에요."
+                        "평소 이용량 B v2는 정답 정책과 별개로 월 시작 전 최대 56일의 기록과 V4 추정 0건을 사용해요. "
+                        "구간별 평균은 12열, 표본 수·추정 비율은 10열이에요. "
+                        "60~120분은 연속 6칸을 한 표본으로 세며, 표본이 없으면 수는 0이고 평균과 비율은 결측이에요."
                     ).classes("text-sm subtle")
                 if key == RECENT_GROUPS[0] or key == "recent_usage":
                     ui.label(
@@ -677,6 +713,8 @@ def dataset_workspace(
                         ui.label("예측 기준 시각(KST)에서 계산합니다.").classes("subtle")
                     if key == "stations" and "station_identity" in month_inputs.files:
                         ui.label("전월 기준판의 model_station_id로 학습하고 원본 번호는 결합 키로 유지합니다.").classes("subtle")
+                    if key == "rentals" and month_inputs.extended_targets:
+                        ui.label("대여·반납 정답 6개 · 기존 정답과 대여소별 10분 실적을 사용합니다.").classes("subtle")
                     if key == "rentals" and selected_region == SEOUL:
                         evidence = month_inputs.files.get("target_evidence", ())
                         ui.label(
@@ -697,6 +735,8 @@ def dataset_workspace(
                             if recipe
                             else dict.fromkeys(GROUP_OUTPUT_COLUMNS[key])
                         )
+                        if key == "rentals" and month_inputs.extended_targets:
+                            columns.update(dict.fromkeys(daejeon_policy.LONG_TARGETS))
                         for column, raw in columns.items():
                             with ui.row().classes(
                                 "max-w-full items-baseline gap-x-2 gap-y-0 rounded bg-slate-100 px-2 py-0.5"
@@ -833,7 +873,7 @@ def dataset_workspace(
         estimated.set_visibility(selected_region == SEOUL)
         policy_box.set_visibility(selected_region == DAEJEON)
         regional_notice.set_text(
-            "대전은 NASA 고도, 달력, 기상, 평소·최근 이용량, SD·OD·DC를 선택해 월별 학습셋을 만듭니다. "
+            "대전은 NASA 고도, 달력, 기상, 평소 이용량 B v2, 최근 이용량, SD·OD·DC를 선택해 월별 학습셋을 만듭니다. "
             "최근 이용량과 이웃 피처는 운영 시 대여·반납 실적을 제때 받아야 합니다."
             if selected_region == DAEJEON else "학습셋 생성·학습·성능 검증은 서울에서 사용할 수 있어요."
         )
@@ -922,7 +962,7 @@ def dataset_workspace(
             return
         chosen_policy = policy.value if selected_region == DAEJEON else None
         identity = "station_identity" in month_inputs.files
-        if chosen_policy in ("B", "C") and not identity:
+        if chosen_policy in ("B", "C") and not month_inputs.extended_targets:
             return
         monthly = MonthlyPipeline(
             root, output_dir, selected, selected_region, include_estimated_zeros=include_zeros,
@@ -1003,6 +1043,8 @@ def dataset_workspace(
                 if quality:
                     details += f" · 중복 키 검사 통과 · 유효 정답 없는 날 {len(quality['missing_target_days'])}일"
                 if selected_region == DAEJEON:
+                    if quality and (summary := long_target_summary(quality)):
+                        details += f" · {summary}"
                     build_detail.set_text(f"정답 정책 {chosen_policy} · {details}")
                     await reload_entries()
                     if selected_region == DAEJEON:

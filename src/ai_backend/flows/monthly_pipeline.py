@@ -170,10 +170,12 @@ class MonthlyPipeline:
         paths = inputs.dataset_source_paths(
             self.features, include_estimated_zeros=self.include_estimated_zeros
         )
-        if self.target_policy in ("B", "C"):
+        if self.region == DAEJEON and (inputs.extended_targets or self.target_policy in ("B", "C")):
             from ai_backend.training.daejeon_targets import policy_inputs
 
-            paths = (*paths, *policy_inputs(drive, inputs))
+            if manifest.get("target_horizon_minutes") != 120:
+                raise ValueError(f"{month} 기존 학습셋에는 120분 정답이 없습니다. 새 경로에 생성하세요.")
+            paths = (*paths, *policy_inputs(drive, inputs, self.target_policy or "A"))
         versions = file_versions(paths)
         current = {
             local_data.source_name(path, drive): checksum(path) for path in paths

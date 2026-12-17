@@ -14,6 +14,7 @@ from ai_backend.features.neighbor_usage import neighbor_join
 from ai_backend.features.regions import DAEJEON
 from ai_backend.features.registry import (
     CATALOG_SOURCES,
+    DAEJEON_PROFILE_SOURCE,
     DAEJEON_SOURCES,
     GROUP_OUTPUT_COLUMNS,
     NEIGHBOR_GROUPS,
@@ -120,7 +121,7 @@ def discover(root, start, requested=None):
         except (OSError, ValueError) as exc:
             errors["rentals"] = str(exc)
     discover_context(root, start, requested, files, errors, station_info,
-                     source_path(root, "profile_b", month))
+                     source_path(root, DAEJEON_PROFILE_SOURCE, month))
     # 고도는 이웃의 최근 이용량 파일이 없는 월에도 독립적으로 사용할 수 있다.
     if "stations" in files and (requested is None or "srtm_elevation" in requested):
         table, tile = (

@@ -2,6 +2,8 @@
 
 from datetime import date, timedelta
 
+import pyarrow.parquet as pq
+
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import holiday_items
 from ai_backend.features.monthly_context import calendar_columns, load_holidays
@@ -15,6 +17,7 @@ from ai_backend.features.registry import (
     CATALOG_SOURCES,
     DAEJEON_PROFILE,
     DAEJEON_PROFILE_BASIS,
+    DAEJEON_PROFILE_WINDOWS,
     GROUP_OUTPUT_COLUMNS,
     HOLIDAY_FILES,
 )
@@ -30,6 +33,9 @@ def profile_info(paths, start, stations, identity):
     if (receipt.parent / PENDING).exists():
         raise ValueError("타슈 평소 이용량 게시를 마친 뒤 다시 확인하세요.")
     meta = read_report(receipt, preserve_io=True)
+    windows = meta.get("complete_windows_minutes_half_open")
+    if windows != list(map(list, DAEJEON_PROFILE_WINDOWS)):
+        raise ValueError("60~120분 구간을 포함하는 타슈 평소 이용량 B v2가 필요합니다.")
     info = meta["outputs"][start.strftime("%Y-%m")]
     trips = stations["trip_checksums"]
     lower = max(start - timedelta(days=56), date.fromisoformat(min(trips) + "-01"))
@@ -66,9 +72,16 @@ def profile_info(paths, start, stations, identity):
         or info.get("sources") != expected
         or info.get("sha256") != checksum(path)
     ):
-        raise ValueError("타슈 평소 이용량의 선행 56일 범위와 거래 판본을 확인하세요.")
+        raise ValueError("타슈 평소 이용량 B v2의 선행 56일 범위와 거래 판본을 확인하세요.")
+    required = {"station_no", "weekday", "slot_10min"}
+    for group in PROFILE:
+        required.update(GROUP_OUTPUT_COLUMNS[group])
+    missing = required.difference(pq.read_schema(path).names)
+    if missing:
+        raise ValueError("타슈 평소 이용량 B v2 누락 열 · " + ", ".join(sorted(missing)))
     return {
         **info,
+        "complete_windows_minutes_half_open": windows,
         "zero_rule": meta["zero_rule"],
         "ratio_basis": meta["ratio_basis"],
         "identity_sha256": meta["identity_sha256"],
@@ -125,6 +138,8 @@ def discover_context(root, start, requested, files, errors, stations, profile_pa
     def profile():
         table = profile_path
         paths = (table, table.with_name("manifest.json"))
+        if not all(p.is_file() for p in paths):
+            raise ValueError(f"{start:%Y-%m} 타슈 평소 이용량 B v2 파일과 manifest가 필요합니다.")
         profile_info(paths, start, stations, files.get("station_identity"))
         return paths
 
@@ -191,7 +206,13 @@ def stage_context(db, inputs, selected, stations):
     if profile:
         paths = files[profile[0]]
         info = profile_info(paths, start, stations, files.get("station_identity"))
-        db.execute("CREATE TEMP TABLE profile AS FROM read_parquet(?)", [str(paths[0])])
+        selected_columns = [col for key in profile for col in GROUP_OUTPUT_COLUMNS[key]]
+        db.execute(
+            f"""CREATE TEMP TABLE profile AS
+                SELECT station_no,weekday,slot_10min,{",".join(selected_columns)}
+                FROM read_parquet(?)""",
+            [str(paths[0])],
+        )
         check_context_keys(
             db, "profile", "station_no, weekday, slot_10min", "평소 이용량"
         )

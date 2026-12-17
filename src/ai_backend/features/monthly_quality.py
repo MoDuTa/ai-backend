@@ -8,6 +8,7 @@ import duckdb
 import pyarrow.parquet as pq
 
 from ai_backend.features.registry import GROUP_OUTPUT_COLUMNS
+from ai_backend.training.daejeon_policy import LONG_TARGETS
 
 KEYS = ("station_no", "prediction_at_kst")
 
@@ -61,8 +62,17 @@ def inspect_quality(
         """,
         [str(features)],
     ).fetchall()
-    target_columns = GROUP_OUTPUT_COLUMNS["rentals"]
+    target_columns = tuple(GROUP_OUTPUT_COLUMNS["rentals"])
+    schema = set(pq.read_schema(targets).names)
+    extended = bool(schema.intersection(LONG_TARGETS))
+    if extended:
+        if not schema.issuperset(LONG_TARGETS):
+            raise ValueError("60~120분 대여·반납 정답이 모두 필요합니다.")
+        target_columns += LONG_TARGETS
     totals = ", ".join(f"count({quote_column(key)})" for key in target_columns)
+    if extended:
+        complete = " AND ".join(f"{quote_column(key)} IS NOT NULL" for key in target_columns)
+        totals += f", countif({complete})"
     any_valid = " OR ".join(
         f"{quote_column(key)} IS NOT NULL" for key in target_columns
     )
@@ -74,6 +84,7 @@ def inspect_quality(
         """,
         [str(features), str(targets)],
     ).fetchall()
+    common = valid_targets.pop() if extended else None
     if not rows or not any(valid_targets):
         raise ValueError("대여소·시각에 연결할 수 있는 유효한 학습 정답이 없습니다.")
     days = {start + timedelta(days=offset) for offset in range((end - start).days)}
@@ -83,6 +94,7 @@ def inspect_quality(
         "stations": stations,
         "target_rows": pq.read_metadata(targets).num_rows,
         "matched_target_rows": matched,
+        **({"complete_120m_rows": common} if extended else {}),
         "missing_feature_days": sorted(
             day.isoformat() for day in days - set(feature_days)
         ),

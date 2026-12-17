@@ -153,6 +153,7 @@ class MonthInputs:
     custom_errors: dict[str, str] = field(default_factory=dict)
     dependencies: dict[str, tuple[Path, ...]] = field(default_factory=dict)
     region: str = SEOUL
+    extended_targets: bool = False
 
     @property
     def required_labels(self) -> dict[str, str]:
@@ -268,10 +269,16 @@ def find_month_inputs(
     start = date.fromisoformat(f"{month}-01")
     end = (start + timedelta(days=32)).replace(day=1)
     if region == DAEJEON:
-        from ai_backend.features.daejeon_monthly import discover
+        from ai_backend.features.daejeon_monthly import discover, source_path
 
         files, errors = discover(root, start, custom_keys)
-        return MonthInputs(start, end, files, custom_errors=errors, region=region)
+        extended = (
+            "station_identity" in files
+            and source_path(root, "rentals", month).parent.is_dir()
+        )
+        return MonthInputs(
+            start, end, files, custom_errors=errors, region=region, extended_targets=extended
+        )
     if region != SEOUL:
         raise ValueError("이 지역은 월별 학습셋 생성을 지원하지 않습니다.")
     previous_day = start - timedelta(days=1)

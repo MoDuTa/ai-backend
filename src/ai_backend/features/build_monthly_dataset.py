@@ -322,9 +322,11 @@ def build_monthly_dataset(
     basis = CONFIRMED_TARGET_BASIS if "target_evidence" in inputs.files else RECORDED_TARGET_BASIS
     if status_files:
         basis = ESTIMATED_TARGET_BASIS
-    if policy != "A":
+    # 내부 ID와 실적이 없는 구형 A 보관본은 기존 네 열 그대로 읽는다.
+    extended = daejeon and (policy != "A" or inputs.extended_targets)
+    if extended:
         from ai_backend.training.daejeon_targets import policy_inputs, write_augmented
-        extra = policy_inputs(drive, inputs)
+        extra = policy_inputs(drive, inputs, policy)
         used = (*used, *extra)
         basis = daejeon_policy.BASES[policy]
     sdot = inputs.files["population_sdot"] if "population_sdot" in selected else ()
@@ -404,7 +406,7 @@ def build_monthly_dataset(
             if not feature_count:
                 raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
             report(BuildStage.TARGETS)
-            if policy != "A":
+            if extended:
                 estimates = write_augmented(db, inputs, extra, policy, targets)
             elif daejeon:
                 shutil.copyfile(inputs.files["rentals"][0], targets)
@@ -498,6 +500,10 @@ def build_monthly_dataset(
             if {"weather", "precipitation"}.intersection(selected):
                 metadata["weather_version"] = DAEJEON_WEATHER_VERSION
             metadata.update(daejeon_policy.metadata(basis))
+            metadata["target_horizon_minutes"] = 120 if extended else 60
+            metadata["target_windows"] = (
+                daejeon_policy.TARGET_WINDOWS if extended else daejeon_policy.HALVES
+            )
             if policy != "A":
                 metadata["include_estimated_zeros"] = True
                 quality["estimated_target_windows"] = estimates
