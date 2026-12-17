@@ -73,7 +73,7 @@ def test_extended_training_and_publishing(tmp_path, monkeypatch):
     assert read_run_export(folder)["params"]["model_count"] == "8"
 
 
-def test_interrupted_eight_model_bundle_resumes_then_scores_independent_month(
+def test_interrupted_six_model_bundle_resumes_then_scores_independent_month(
     tmp_path, monkeypatch
 ):
     """실제 워커를 중단한 뒤 새 실행에서 완료 모델만 복구하고 다음 달을 평가한다."""
@@ -109,11 +109,12 @@ def test_interrupted_eight_model_bundle_resumes_then_scores_independent_month(
     folder = train_model_c(
         datasets, models, selection, **options, resume=True, progress=updates.append
     )
-    assert updates[-1].fitted == 8 and updates[-1].max_minutes == 120
+    assert updates[-1].fitted == 6 and updates[-1].max_minutes == 120
     assert sum("완료 모델 복원" in event.message for event in updates) == 5
     model = read_model_run(folder, "로컬")
     assert model.manifest["resumed_targets"] == list(horizon.targets[:5])
-    assert len(model.files) == 8
+    assert len(model.files) == 6
+    assert model.manifest["prediction_intervals"] == [[0, 30], [30, 60], [60, 120]]
     result = evaluate_saved_model(
         model,
         datasets,

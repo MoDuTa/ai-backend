@@ -312,6 +312,10 @@ def score_model_c(
     progress: Callable[[str], None] | None = None,
 ) -> dict:
 
+    available = models.targets if isinstance(models, ModelArtifacts) else models.keys()
+    if set(available) != set(data.horizon.targets):
+        raise ValueError("학습 데이터와 평가할 모델의 예측 구간이 다릅니다.")
+
     def scorer(models):
         if algorithm == "catboost":
             scoring = catboost_scoring(

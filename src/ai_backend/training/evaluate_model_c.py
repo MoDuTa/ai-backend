@@ -405,7 +405,7 @@ def evaluate_saved_model(
         )
         if target_basis is None:
             scores["selection_unavailable_reason"] = (
-                "평가 월의 정답 기준이 다르거나 확인되지 않아 네 타깃 종합 점수를 계산할 수 없습니다."
+                "평가 월의 정답 기준이 다르거나 확인되지 않아 전체 타깃 종합 점수를 계산할 수 없습니다."
             )
             scores["selection_score"] = None
             for row in (

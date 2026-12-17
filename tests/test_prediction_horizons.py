@@ -300,3 +300,36 @@ def test_six_models_have_a_distinct_dataset_directory(tmp_path):
     assert PredictionHorizon(120).dataset_root(tmp_path) == tmp_path / "horizon-120m-v2"
     assert DEFAULT_HORIZON.dataset_root(tmp_path) == tmp_path
     assert PredictionHorizon(30).dataset_root(tmp_path) == tmp_path / "horizon-30m"
+
+
+def test_old_eight_model_layout_cannot_be_used_for_the_new_hour(tmp_path):
+    from ai_backend.training.model_catalog import read_report
+
+    old = (
+        *EXPECTED[:4],
+        "rental_60_90",
+        "return_60_90",
+        "rental_90_120",
+        "return_90_120",
+    )
+    with (
+        pytest.raises(ValueError, match="정답 열"),
+        prepare(tmp_path / "old", 120, old),
+    ):
+        pytest.fail("구버전 120분 정답으로 학습을 시작했습니다.")
+    with (
+        prepare(tmp_path / "new", 120) as data,
+        pytest.raises(ValueError, match="예측 구간"),
+    ):
+        score_model_c(data, dict.fromkeys(old), threads=1)
+    path = tmp_path / "metrics.json"
+    path.write_text(
+        json.dumps(
+            {
+                "max_minutes": 120,
+                "overall": {key: {"samples": 5, "mae": 1} for key in old},
+                "monthly": {},
+            }
+        )
+    )
+    assert read_report(path, "features-base") is None

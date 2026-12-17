@@ -243,7 +243,12 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
         raise ValueError("모델 피처 조합이나 컬럼 목록을 확인할 수 없습니다.")
 
     files = {}
-    targets = PredictionHorizon(manifest.get("max_minutes", 60)).targets
+    horizon = PredictionHorizon(manifest.get("max_minutes", 60))
+    targets = horizon.targets
+    if "prediction_intervals" in manifest and manifest["prediction_intervals"] != [
+        list(pair) for pair in horizon.intervals
+    ]:
+        raise ValueError("모델에 기록된 예측 구간이 현재 설정과 다릅니다.")
     if set(manifest["models"]) != set(targets):
         raise ValueError("예측 구간과 모델 목록이 다릅니다.")
     for target in targets:
@@ -342,6 +347,9 @@ def saved_report(run: ModelRun) -> dict | None:
 
 def read_report(path: Path, profile: str) -> dict | None:
     def metric_row(row: dict) -> dict:
+        # 이전 120분 기록은 마지막 한 시간의 두 점수를 단일 모델 점수로 환산할 수 없다.
+        if horizon.max_minutes == 120 and not set(horizon.targets).issubset(row):
+            raise ValueError("120분 평가에 필요한 구간별 지표가 없습니다.")
         metrics = {}
         for key in horizon.metric_keys:
             metric = row.get(key, {})

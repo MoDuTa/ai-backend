@@ -160,3 +160,30 @@ def test_resume_only_intact_matching_targets(tmp_path, monkeypatch):
     retry.resume(1)
     assert list(retry.completed) == [first]
     assert (retry.bundle / f"{first}.txt").read_bytes() == b"good"
+
+
+def test_six_model_resume_skips_legacy_eight_target_marker(tmp_path, monkeypatch):
+    from ai_backend.training import model_artifacts as mod
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    info = {"run_id": RUN_ID, "algorithm": "lightgbm"}
+    horizon = PredictionHorizon(120)
+    old = ModelArtifacts(tmp_path, info, horizon)
+    with old.stage("rental_0_30") as path:
+        path.write_bytes(b"model")
+    marker = old.folder / "progress.json"
+    data = json.loads(marker.read_bytes())
+    data["targets"] = [
+        *horizon.targets[:4],
+        "rental_60_90",
+        "return_60_90",
+        "rental_90_120",
+        "return_90_120",
+    ]
+    marker.write_text(json.dumps(data), encoding="utf8")
+    monkeypatch.setattr(
+        mod, "read_model", lambda *a: pytest.fail("이전 구간 모델 복원")
+    )
+    new = ModelArtifacts(tmp_path, info, horizon)
+    new.resume(1)
+    assert not new.completed

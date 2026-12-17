@@ -100,6 +100,11 @@ class ModelArtifacts:
         self.bundle.mkdir()
         self.targets = horizon.targets
         self.manifest = {**manifest, "max_minutes": horizon.max_minutes}
+        if horizon.max_minutes == 120:
+            # 같은 최대 시간의 이전 8개 모델 구성과 학습 조건을 구분한다.
+            self.manifest["prediction_intervals"] = [
+                list(pair) for pair in horizon.intervals
+            ]
         self.completed: dict[str, dict] = {}
 
     def resume(self, threads: int) -> None:

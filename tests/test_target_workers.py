@@ -14,7 +14,7 @@ from ai_backend.training.model_artifacts import ModelArtifacts
 from ai_backend.training.worker_process import run_worker
 
 
-def test_eight_targets_use_separate_workers_and_match_direct_fit(tmp_path, monkeypatch):
+def test_six_targets_use_separate_workers_and_match_direct_fit(tmp_path, monkeypatch):
     workers = []
     observed = []
     parent = psutil.Process()
@@ -59,7 +59,7 @@ def test_eight_targets_use_separate_workers_and_match_direct_fit(tmp_path, monke
                 report=lambda _: None,
                 sink=artifacts,
             )
-        assert len(workers) == 8
+        assert len(workers) == 6
         assert observed
         print(
             "Sampled fit RSS (parent, worker) MiB",
