@@ -609,7 +609,8 @@ def test_dashboard_trains_and_shares_the_selected_settings(
             await asyncio.sleep(0)
             assert not button.enabled
             assert not notes.enabled
-            await user.should_see("공유 Drive 게시 완료", retries=300)
+            # Windows에서 구간별 워커 4개를 차례로 시작하면 30초를 넘길 수 있다.
+            await user.should_see("공유 Drive 게시 완료", retries=900)
             if title:
                 await user.should_see(f"학습과 검증 완료 · {title}")
             assert button.enabled
@@ -626,6 +627,15 @@ def test_dashboard_trains_and_shares_the_selected_settings(
                 assert display.text == description
             else:
                 await user.should_not_see(marker="model-description")
+            # 사용자가 실제 실행 설정을 복사해도 새 모델이 즉시 학습되지는 않는다.
+            [saved] = user.find(kind=ui.expansion, content="저장된 학습 설정").elements
+            with user:
+                saved.set_value(True)
+            user.find(marker="reuse-model-settings").click()
+            await user.should_see(f"설정 원본 · {model.version}")
+            [applied] = user.find(marker="effective-settings").elements
+            assert json.loads(applied.text) == displayed
+            assert button.enabled
             return displayed
 
     displayed = asyncio.run(train())

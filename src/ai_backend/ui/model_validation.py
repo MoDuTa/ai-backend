@@ -34,6 +34,7 @@ from ai_backend.training.run_history import HISTORY_ERRORS, Operator
 from ai_backend.training.tuning_comparison import has_trial_reference
 from ai_backend.ui.data_workspace import COLUMN_MEANINGS
 from ai_backend.ui.model_c_results import EVALUATION_METRICS, comparison_panel
+from ai_backend.ui.model_diagnostics import settings_panel, training_panel
 from ai_backend.ui.training_job import EvaluationJob
 
 
@@ -86,6 +87,7 @@ def validation_workspace(
     operator: Operator,
     *,
     evaluation: EvaluationJob | None = None,
+    load_settings: Callable[[ModelRun], None] | None = None,
     open_tuning_origin: Callable[[dict], Awaitable[None]] | None = None,
 ) -> Callable[[], Awaitable[None]]:
     evaluation = evaluation or EvaluationJob()
@@ -130,6 +132,7 @@ def validation_workspace(
     def draw_results(preferred: str | None = None) -> None:
         all_reports = new_reports | stored
         results.clear()
+        by_identity = {model.identity: model for model in models}
         with results:
             comparison_panel(
                 {key: report for key, (_, report) in all_reports.items()},
@@ -137,6 +140,9 @@ def validation_workspace(
                 preferred,
                 initial_metric=comparison_metric,
                 on_metric_change=remember_metric,
+                models={
+                    k: by_identity.get(k.split(":")[1]) for k in all_reports if ":" in k
+                },
             )
 
     def select_model(item: ModelRun) -> None:
@@ -249,6 +255,8 @@ def validation_workspace(
                 ui.label("튜닝 검증 월 기록을 확인할 수 없습니다.").classes("subtle")
             if rounds := item.manifest.get("rounds"):
                 ui.label(f"학습 반복 · {rounds}회").classes("subtle")
+            settings_panel(item, load_settings)
+            training_panel(item, stored.get(saved_key(item), ("", {}))[1])
             datasets = item.manifest.get("datasets")
             if isinstance(datasets, list) and datasets:
                 with ui.expansion("학습·검증 데이터 버전", icon="storage").classes(

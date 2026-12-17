@@ -369,7 +369,14 @@ def read_report(path: Path, profile: str) -> dict | None:
             if type(samples) is not int or samples < 0:
                 raise ValueError(f"검증 행 수가 올바르지 않습니다. {key}")
             values = {"samples": samples}
-            for metric_name in ("mae", "mse", "rmse", "bias", "within_1_pct", "within_2_pct"):
+            for metric_name in (
+                "mae",
+                "mse",
+                "rmse",
+                "bias",
+                "within_1_pct",
+                "within_2_pct",
+            ):
                 if metric_name != "mae" and metric_name not in metric:
                     continue
                 value = finite_value(metric.get(metric_name))
@@ -397,6 +404,9 @@ def read_report(path: Path, profile: str) -> dict | None:
         }
     except (OSError, AttributeError, KeyError, TypeError, ValueError):
         return None
+    for name in ("training_diagnostics", "inventory_breakdown"):
+        if isinstance(report.get(name), dict):
+            result[name] = report[name]
     if comparison := read_inventory_comparison(report.get("inventory_comparison")):
         result["inventory_comparison"] = comparison
     if comparison := read_inventory_comparison(report.get("inventory_comparison_120")):
@@ -493,7 +503,13 @@ def read_inventory_comparison(report: object) -> dict | None:
                 "samples": sample_count(row[method]["samples"]),
                 **{
                     metric: finite_value(row[method][metric])
-                    for metric in ("mae", "rmse", "bias", "within_1_pct", "within_2_pct")
+                    for metric in (
+                        "mae",
+                        "rmse",
+                        "bias",
+                        "within_1_pct",
+                        "within_2_pct",
+                    )
                     if not metric.endswith("_pct") or metric in row[method]
                 },
             }
@@ -515,7 +531,9 @@ def read_inventory_comparison(report: object) -> dict | None:
             candidates = None if raw_count is None else sample_count(raw_count)
             observed = sample_count(row["observed_samples"])
             if candidates is None and row["observation_coverage_pct"] is not None:
-                raise ValueError("재고 후보 수가 불명확한 경우 확보율을 계산할 수 없습니다.")
+                raise ValueError(
+                    "재고 후보 수가 불명확한 경우 확보율을 계산할 수 없습니다."
+                )
             if samples > observed or (candidates is not None and observed > candidates):
                 raise ValueError("재고 비교 표본 범위를 확인하세요.")
             result.update(

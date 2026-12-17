@@ -133,8 +133,12 @@ class StockErrors:
             "samples": self.samples,
             "mae": self.absolute / self.samples if self.samples else None,
             "rmse": (self.squared / self.samples) ** 0.5 if self.samples else None,
-            "within_1_pct": 100 * self.within_one / self.samples if self.samples else None,
-            "within_2_pct": 100 * self.within_two / self.samples if self.samples else None,
+            "within_1_pct": 100 * self.within_one / self.samples
+            if self.samples
+            else None,
+            "within_2_pct": 100 * self.within_two / self.samples
+            if self.samples
+            else None,
             "bias": self.signed / self.samples if self.samples else None,
         }
 
@@ -152,6 +156,9 @@ class InventoryScores:
         default_factory=lambda: {period: by_method() for period in (*PERIODS, "other")}
     )
 
+    by_hour: dict[int, StockErrors] = field(default_factory=dict)
+    by_capacity: dict[str, StockErrors] = field(default_factory=dict)
+
     def add(
         self,
         current: np.ndarray,
@@ -159,8 +166,26 @@ class InventoryScores:
         predicted: np.ndarray,
         historical_net: np.ndarray,
         hours: np.ndarray,
+        capacity: np.ndarray | None = None,
     ) -> None:
-        self.model.add(predicted - actual)
+        # 전체 실측 표본에서만 집계한다. 과거 순유입 기준선의 가용성과 무관하다.
+        residual = predicted - actual
+        self.model.add(residual)
+        for hour in np.unique(hours):
+            self.by_hour.setdefault(int(hour), StockErrors()).add(
+                residual[hours == hour]
+            )
+        if capacity is not None:
+            valid_capacity = np.isfinite(capacity) & (capacity > 0)
+            groups = {
+                "1-10": valid_capacity & (capacity <= 10),
+                "11-20": valid_capacity & (capacity > 10) & (capacity <= 20),
+                "21-30": valid_capacity & (capacity > 20) & (capacity <= 30),
+                "31+": valid_capacity & (capacity > 30),
+                "unknown": ~valid_capacity,
+            }
+            for name, mask in groups.items():
+                self.by_capacity.setdefault(name, StockErrors()).add(residual[mask])
         # 평소 이용량을 확보한 공통 표본만 세 예측에 동일하게 사용합니다.
         valid = np.isfinite(historical_net)
         if not valid.any():
@@ -188,6 +213,10 @@ class InventoryScores:
         else:
             self.candidates += other.candidates
         self.model.merge(other.model)
+        for hour, errors in other.by_hour.items():
+            self.by_hour.setdefault(hour, StockErrors()).merge(errors)
+        for name, errors in other.by_capacity.items():
+            self.by_capacity.setdefault(name, StockErrors()).merge(errors)
         for method in METHODS:
             self.common[method].merge(other.common[method])
             for period in self.periods:

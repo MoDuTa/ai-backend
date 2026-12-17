@@ -113,12 +113,20 @@ def add_errors(errors: StockErrors, actual: np.ndarray, predicted: np.ndarray) -
 
 
 def lightgbm_scoring(
-    fields: str, joins: str, count: int, models: dict[str, lgb.Booster], threads: int
+    fields: str,
+    joins: str,
+    count: int,
+    models: dict[str, lgb.Booster],
+    threads: int,
+    *,
+    tree_limit: int = 0,
 ) -> ScoringFeatures:
     def predict(batch: pa.RecordBatch) -> dict[str, np.ndarray]:
         matrix = feature_batch(batch, count)
         return {
-            key: model.predict(matrix, num_threads=threads)
+            key: model.predict(
+                matrix, num_threads=threads, num_iteration=tree_limit or None
+            )
             for key, model in models.items()
         }
 
@@ -173,6 +181,13 @@ def score_flows(
     return scores
 
 
+def _rack_count(path: Path) -> str:
+    # 조합에 거치대 수가 없으면 최신 기준판을 소급하지 않는다.
+    if "rack_count" in pq.read_schema(path).names:
+        return "try_cast(x.rack_count AS DOUBLE)"
+    return "NULL::DOUBLE"
+
+
 def score_inventory(
     db: duckdb.DuckDBPyConnection,
     inventory_dir: Path | None,
@@ -204,7 +219,10 @@ def score_inventory(
     if stations and stations[-1][0] is None:
         raise ValueError(f"{month} 재고 평가에 대여소 번호가 없는 행이 있습니다.")
     ranges = [
-        (stations[i][0], stations[min(i + INVENTORY_BATCH_STATIONS, len(stations)) - 1][0])
+        (
+            stations[i][0],
+            stations[min(i + INVENTORY_BATCH_STATIONS, len(stations)) - 1][0],
+        )
         for i in range(0, len(stations), INVENTORY_BATCH_STATIONS)
     ]
     candidates = 0
@@ -239,6 +257,7 @@ def score_inventory(
         if use_history
         else ""
     )
+    capacity = _rack_count(feature_source)
     history_projection = "h.net_returns" if use_history else "NULL::DOUBLE"
     # 재고를 두 번 조인하면 같은 대여소의 시각 조합이 중간 결과로 불어날 수 있다.
     # 시간 범위 창으로 종료 시각이 정확히 일치하는 관측만 짝으로 쓴다.
@@ -263,7 +282,7 @@ def score_inventory(
                 )
             )
             SELECT {features.fields}, s0.stock_count, s0.end_stock,
-                   {history_projection}, hour(x.prediction_at_kst)
+                   {history_projection}, hour(x.prediction_at_kst), {capacity}
             FROM read_parquet(?) x
             JOIN paired s0 ON s0.station_no=x.station_no
                 AND s0.observed_at_kst=x.prediction_at_kst
@@ -296,7 +315,10 @@ def score_inventory(
             expected = np.maximum(estimate, 0)
             changes = batch.column(features.count + 2).to_numpy(zero_copy_only=False)
             hours = batch.column(features.count + 3).to_numpy(zero_copy_only=False)
-            scores.add(current, actual, expected, changes, hours)
+            capacity_values = batch.column(features.count + 4).to_numpy(
+                zero_copy_only=False
+            )
+            scores.add(current, actual, expected, changes, hours, capacity_values)
 
 
 def cache_predictions(db, folder: Path, original: Path, staged: Path, load, targets):
@@ -304,7 +326,7 @@ def cache_predictions(db, folder: Path, original: Path, staged: Path, load, targ
     source = folder / "input.parquet"
     result = folder / "predictions.parquet"
     labels = [f"target_{key}" for key in targets]
-    keys = ["_station", "_time", *labels]
+    keys = ["_station", "_time", *labels, "_capacity"]
     for index, target in enumerate(targets):
         scoring = load(target)
         if not index:
@@ -312,7 +334,7 @@ def cache_predictions(db, folder: Path, original: Path, staged: Path, load, targ
             db.sql(
                 f"""
                 SELECT x.station_no AS _station, x.prediction_at_kst AS _time,
-                       {projection}, {scoring.fields}
+                       {projection}, {_rack_count(original)} AS _capacity, {scoring.fields}
                 FROM read_parquet(?) x
                 LEFT JOIN read_parquet(?) y
                   ON x.station_no=y.station_no AND x.prediction_at_kst=y.prediction_at_kst
@@ -329,7 +351,7 @@ def cache_predictions(db, folder: Path, original: Path, staged: Path, load, targ
     with ExitStack() as stack:
         streams = [stack.enter_context((folder / key).open("rb")) for key in targets]
         parquet = stack.enter_context(pq.ParquetFile(source))
-        names = ["station_no", "prediction_at_kst", *labels, *targets]
+        names = ["station_no", "prediction_at_kst", *labels, "rack_count", *targets]
         schema = pa.schema(
             [
                 (name, parquet.schema_arrow.field(key).type)
@@ -484,6 +506,13 @@ def evaluate_months(
     }
     if include_inventory:
         report["inventory_notes"] = inventory_notes
+        report["inventory_breakdown"] = {
+            str(minutes): {
+                "hour": {str(h): e.report() for h, e in total.by_hour.items()},
+                "capacity": {name: e.report() for name, e in total.by_capacity.items()},
+            }
+            for minutes, total in stock_totals.items()
+        }
     for minutes, inventory_total in stock_totals.items():
         report[
             "inventory_comparison" if minutes == 60 else "inventory_comparison_120"

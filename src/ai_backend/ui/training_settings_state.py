@@ -2,13 +2,21 @@
 
 from collections.abc import Mapping
 from decimal import Decimal, InvalidOperation
+from typing import NamedTuple
 
+from ai_backend.features.local_data import local_profile
 from ai_backend.training.settings_schema import NumericSetting, SettingsSchema
 from ai_backend.training.training_settings import (
     resolve_training_settings,
     training_schema,
 )
 from ai_backend.training.tuning_space import TuningSpace, build_tuning_space
+
+
+class CopiedSettings(NamedTuple):
+    version: str
+    validation_months: tuple[str, ...]
+    local_only: bool
 
 
 def _number_input(value: object, rule: NumericSetting) -> object:
@@ -39,12 +47,16 @@ class TrainingSettingsState:
         self.trial_input: str | int = 20
         self._search: dict[str, dict] = {}
         self._drafts: dict[str, dict[str, object]] = {}
+        self._copied: dict[str, CopiedSettings] = {}
         self._recommendations: dict[str, tuple[dict, dict]] = {}
 
     def tab_snapshot(self) -> dict:
         """Keep editable inputs only. A recommended trial needs its original Study."""
         result = {"algorithm": self.algorithm, "mode": self.mode}
-        if self.recommendation:
+        if self.copied_model:
+            result["mode"] = "default"
+            result["reload_model"] = True
+        elif self.recommendation:
             result["mode"] = "default"
             result["reload_trial"] = True
         elif self.mode == "custom":
@@ -169,6 +181,25 @@ class TrainingSettingsState:
             fixed_settings=draft["fixed_settings"],
         )
 
+    @property
+    def copied_model(self) -> CopiedSettings | None:
+        return self._copied.get(self.algorithm) if self.mode == "custom" else None
+
+    def load_model(self, item) -> None:
+        """실제 적용값만 편집하고 원본의 평가 기간과 공유 제한은 보존한다."""
+        values = item.manifest.get("training_settings")
+        if not isinstance(values, dict) or not values:
+            raise ValueError("저장된 학습 설정이 없습니다.")
+        months = tuple(
+            sorted(set(item.validation_months) | set(item.tuning_validation_months))
+        )
+        self.load_trial(item.algorithm, values)
+        self._copied[item.algorithm] = CopiedSettings(
+            item.version,
+            months,
+            bool(item.manifest.get("local_only")) or local_profile(item.profile),
+        )
+
     def load_trial(
         self,
         algorithm: str,
@@ -186,6 +217,7 @@ class TrainingSettingsState:
             draft["objective"] = loss
             if delta:
                 draft["delta"] = float(delta)
+        self._copied.pop(algorithm, None)
         self._drafts[algorithm] = draft
         if source is None:
             self._recommendations.pop(algorithm, None)
@@ -206,6 +238,7 @@ class TrainingSettingsState:
         """Reset only the selected algorithm's custom draft."""
         self._drafts.pop(self.algorithm, None)
         self._recommendations.pop(self.algorithm, None)
+        self._copied.pop(self.algorithm, None)
 
     def resolved(self) -> dict:
         if self.mode == "optuna":

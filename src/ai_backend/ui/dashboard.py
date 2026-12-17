@@ -240,6 +240,8 @@ def dashboard(
             "저장한 학습 설정이 유효하지 않아 기본값으로 열었습니다.", type="warning"
         )
     settings.model_count = initial_horizon.model_count
+    if state and state.values.get("reload_model"):
+        ui.notify("저장 모델 설정은 성능 검증에서 다시 불러와 주세요.", type="warning")
     if state and state.values.get("reload_trial"):
         ui.notify("추천 설정은 원본 Study에서 Trial을 다시 선택하세요.", type="warning")
     busy = False
@@ -365,7 +367,12 @@ def dashboard(
         location: str | None = None,
         restored_months: MonthDraft | None = None,
     ) -> None:
-        nonlocal selected_dataset_root, selected_profile, display_profile, month_draft, group_count
+        nonlocal \
+            selected_dataset_root, \
+            selected_profile, \
+            display_profile, \
+            month_draft, \
+            group_count
         nonlocal profile_picker, label_request, pending_shared
         label_request += 1
         horizon = PredictionHorizon(minutes.value)
@@ -421,7 +428,9 @@ def dashboard(
             key: profile_label(key, labels, months=months)
             for key, months in profiles.items()
         }
-        group_count = 1 + len(profile_groups(profile or "legacy", profiles.get(profile)))
+        group_count = 1 + len(
+            profile_groups(profile or "legacy", profiles.get(profile))
+        )
         display_profile = profile_names.get(profile, "미선택")
         profile_picker = dataset_panel(
             profiles.get(profile, {}),
@@ -436,6 +445,21 @@ def dashboard(
             on_location_change=lambda path: training_datasets.refresh(profile, path),
             on_selection=set_selection,
         )
+
+    def apply_model_settings(item) -> None:
+        if busy or training_job.occupied or region_field.value != SEOUL:
+            ui.notify("진행 중인 작업이 없는 서울 탭에서 불러오세요.", type="warning")
+            return
+        try:
+            settings.load_model(item)
+        except (KeyError, TypeError, ValueError):
+            ui.notify(
+                "저장 설정이 현재 지원하는 항목과 일치하지 않습니다.", type="warning"
+            )
+            return
+        tabs.set_value("training")
+        redraw_settings()
+        ui.notify("사용자 정의에 설정을 복사했습니다. 데이터와 예측 시간을 확인하세요.")
 
     def apply_trial(report: dict, trial: dict) -> None:
         if busy or region_field.value != SEOUL:
@@ -565,12 +589,15 @@ def dashboard(
         else:
             validation_display.set_text("미선택")
         tuning = settings.mode == "optuna"
+        copied = settings.copied_model
         drive_display.set_text(
             "로컬 Study"
             if tuning
             else (
                 "로컬 모델 · Drive 게시"
-                if source_root and not local_data.local_profile(selected_profile)
+                if source_root
+                and not local_data.local_profile(selected_profile)
+                and not (copied and copied.local_only)
                 else "로컬 모델"
             )
         )
@@ -599,7 +626,11 @@ def dashboard(
             planned_fits.set_text("입력 확인")
         planned_row.set_visibility(tuning)
         recommendation = settings.recommendation
-        preset_label.set_visibility(recommendation is not None)
+        preset_label.set_visibility(recommendation is not None or copied is not None)
+        if copied:
+            preset_label.set_text(
+                f"설정 원본 · {copied.version} · 기존 검증 월 {', '.join(copied.validation_months)} 이후에 독립 테스트"
+            )
         restore_button.set_visibility(recommendation is not None)
         if recommendation is not None:
             study, trial = recommendation
@@ -715,7 +746,8 @@ def dashboard(
         algorithm = settings.algorithm
         metric = selection_metric.value
         origin = None
-        study_months = ()
+        copied = settings.copied_model
+        study_months = copied.validation_months if copied else ()
         if recommendation := settings.recommendation:
             study, trial = recommendation
             study_months = tuple(study["validation_months"])
@@ -764,7 +796,8 @@ def dashboard(
             tuning_origin=origin,
             tuning_validation_months=study_months,
             tuning_local_only=bool(
-                recommendation and recommendation[0].get("local_only")
+                (copied and copied.local_only)
+                or (recommendation and recommendation[0].get("local_only"))
             ),
             source_study=recommendation[0] if origin is not None else None,
         )
@@ -990,6 +1023,7 @@ def dashboard(
                 operator,
                 evaluation=training_job.evaluation,
                 open_tuning_origin=open_model_study,
+                load_settings=apply_model_settings,
             )
         with ui.tab_panel(workflow_tab):
             refresh_workflow_features = workflow_workspace(
