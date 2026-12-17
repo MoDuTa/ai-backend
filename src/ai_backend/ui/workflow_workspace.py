@@ -157,6 +157,7 @@ def workflow_workspace(
             ui.html("<h2>실행 기록</h2>").classes("catalog-title")
             jobs = (
                 ui.select({}, label="워크플로우")
+                .mark("workflow-record")
                 .props("outlined dense")
                 .classes("w-full")
             )
@@ -266,7 +267,8 @@ def workflow_workspace(
         try:
             await shield(task)
         finally:
-            draw()
+            if not feedback.is_deleted:
+                draw()
 
     async def execute(job: WorkflowRecord) -> None:
         training_job.workflow_id = job.id

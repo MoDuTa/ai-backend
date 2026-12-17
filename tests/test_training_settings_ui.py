@@ -186,9 +186,21 @@ def test_dashboard_admits_one_training_or_tuning_request_across_sessions(
     asyncio.run(interact())
 
 
-@pytest.mark.parametrize("first", ["manual", "new_workflow", "resumed_workflow"])
+@pytest.mark.parametrize(
+    ("first", "reopen"),
+    [
+        ("manual", False),
+        ("new_workflow", False),
+        ("resumed_workflow", False),
+        ("new_workflow", True),
+    ],
+)
 def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
-    dashboard_page, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+    dashboard_page,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+    reopen: bool,
 ) -> None:
     job = TrainingJob()
     drive, datasets, models, workflows = dashboard_page.args
@@ -290,6 +302,17 @@ def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
                         == 2
                     )
                     assert calls == [first]
+                    if reopen:
+                        assert user.client is not None
+                        user.client.delete()
+                        await user.open("/")
+                        user.find(kind=ui.tab, content="워크플로우").click()
+                        [picker] = user.find(marker="workflow-record").elements
+                        assert picker.value == job.workflow_id and job.occupied
+                        [submit] = user.find(
+                            kind=ui.button, content="워크플로우 실행"
+                        ).elements
+                        assert not submit.enabled
             finally:
                 release.set()
             if first == "manual":
@@ -310,7 +333,14 @@ def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
                     if first == "resumed_workflow"
                     else "워크플로우 완료"
                 )
-                await user.should_see(message, retries=30)
+                if reopen:
+                    for _ in range(100):
+                        if not job.occupied:
+                            break
+                        await asyncio.sleep(0.02)
+                    assert not job.occupied and job.workflow_id is None
+                else:
+                    await user.should_see(message, retries=30)
                 other.find(marker="mode-default").click()
                 other.find(kind=ui.button, content="학습 시작").click()
                 await other.should_see("수동 실행 종료", retries=30)
