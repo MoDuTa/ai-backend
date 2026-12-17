@@ -98,7 +98,7 @@ def benchmark(dataset_dir: Path, selection: Selection, settings: dict) -> dict:
                         before[metric], after[metric], rel_tol=1e-10, abs_tol=1e-10
                     ):
                         raise ValueError(f"{target} 재검증 결과가 다릅니다. {metric}")
-            return {
+            result = {
                 "profile": selection.profile,
                 "training_months": run.training_months,
                 "duckdb_memory_limit": duckdb_memory_limit(),
@@ -116,9 +116,6 @@ def benchmark(dataset_dir: Path, selection: Selection, settings: dict) -> dict:
                     monotonic() - start - train_seconds, 2
                 ),
                 "initial_rss_bytes": initial,
-                "sampled_peak_rss_bytes": peaks.copy(),
-                "sampled_worker_peak_rss_bytes": worker_peaks.copy(),
-                "sampled_combined_peak_rss_bytes": combined_peaks.copy(),
                 "windows_peak_working_set_bytes": getattr(
                     process.memory_info(), "peak_wset", None
                 ),
@@ -126,6 +123,14 @@ def benchmark(dataset_dir: Path, selection: Selection, settings: dict) -> dict:
     finally:
         done.set()
         worker.join()
+
+    # 마지막 표본의 세 최댓값이 모두 반영된 다음에만 보고서에 담는다.
+    return {
+        **result,
+        "sampled_peak_rss_bytes": peaks.copy(),
+        "sampled_worker_peak_rss_bytes": worker_peaks.copy(),
+        "sampled_combined_peak_rss_bytes": combined_peaks.copy(),
+    }
 
 
 def main() -> None:
