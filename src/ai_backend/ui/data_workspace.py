@@ -43,6 +43,9 @@ from ai_backend.features.registry import (
 )
 from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
+from ai_backend.training.prediction_horizons import (
+    PredictionHorizon,
+)
 from ai_backend.ui.custom_feature_form import custom_feature_button
 
 DRIVE_STORAGE_KEY = "moduta-drive-root"
@@ -126,6 +129,11 @@ COLUMN_MEANINGS = {
     "slot_10min": "하루 중 10분 구간 번호 (00:00은 0, 23:50은 143)",
     "target_rental_0_30": "기준 시각 후 0~30분 실제 대여 건수",
     "target_return_0_30": "기준 시각 후 0~30분 실제 반납 건수",
+    **{
+        f"target_{key}": f"기준 시각 후 {label} 건수"
+        for key, label in PredictionHorizon(120).model_labels.items()
+        if key not in PredictionHorizon().targets
+    },
     "target_rental_30_60": "기준 시각 후 30~60분 실제 대여 건수",
     "target_return_30_60": "기준 시각 후 30~60분 실제 반납 건수",
     "is_holiday": "공휴일 여부",
@@ -207,7 +215,14 @@ def dataset_workspace(
     region_field: ui.select,
     on_generated: Callable[[str], None],
     on_source_changed: Callable[[Path | None, str, dict[str, str] | None], None],
+    horizon_field: ui.select | None = None,
 ) -> None:
+    def horizon():
+        return PredictionHorizon(horizon_field.value if horizon_field else 60)
+
+    def horizon_args():
+        return {"horizon": horizon()} if horizon().max_minutes != 60 else {}
+
     entries: list[CatalogEntry] = []
     connected_root: Path | None = None
     selected_region = SEOUL
@@ -247,7 +262,9 @@ def dataset_workspace(
                     .props("unelevated no-caps")
                     .disable()
                 )
-                estimated = ui.checkbox("정답에 추정 0건 포함", value=False).props("dense")
+                estimated = ui.checkbox("정답에 추정 0건 포함", value=False).props(
+                    "dense"
+                )
                 target_note = ui.label().classes("subtle w-full break-words")
             with ui.column().classes("w-full gap-2") as build_status:
                 build_text = (
@@ -564,11 +581,15 @@ def dataset_workspace(
                     else "집계에 기록된 구간만 정답에 사용합니다."
                 )
         target_note.set_text(note)
-        profile = feature_profile(selected_groups(), include_estimated_zeros=estimated.value)
+        profile = feature_profile(
+            selected_groups(), include_estimated_zeros=estimated.value
+        )
         exists = (profile, month_field.value) in completed
         generate.set_enabled(ready and not busy and not exists)
         duplicate_status.set_text(
-            "이 월의 같은 피처 조합과 정답 기준이 이미 생성됐습니다." if ready and exists else ""
+            "이 월의 같은 피처 조합과 정답 기준이 이미 생성됐습니다."
+            if ready and exists
+            else ""
         )
 
     def select_feature(key: str, value: bool) -> None:
@@ -588,7 +609,9 @@ def dataset_workspace(
                 return
             if month_inputs is None:
                 return
-            required_labels = DAEJEON_REQUIRED if selected_region == DAEJEON else REQUIRED_LABELS
+            required_labels = (
+                DAEJEON_REQUIRED if selected_region == DAEJEON else REQUIRED_LABELS
+            )
             options = DAEJEON_LABELS if selected_region == DAEJEON else FEATURE_LABELS
             if month_inputs.missing_required:
                 labels = ", ".join(
@@ -598,7 +621,9 @@ def dataset_workspace(
                     "text-negative text-sm"
                 )
             extra = {key: recipe.label for key, recipe in month_inputs.custom.items()}
-            first_neighbor = next((k for k in NEIGHBOR_GROUPS if k in month_inputs.files), None)
+            first_neighbor = next(
+                (k for k in NEIGHBOR_GROUPS if k in month_inputs.files), None
+            )
             for key, title in (required_labels | options | extra).items():
                 if key not in month_inputs.files:
                     if reason := month_inputs.custom_errors.get(key):
@@ -642,7 +667,9 @@ def dataset_workspace(
                             "subtle break-all"
                         )
                     if not paths:
-                        ui.label("예측 기준 시각(KST)에서 계산합니다.").classes("subtle")
+                        ui.label("예측 기준 시각(KST)에서 계산합니다.").classes(
+                            "subtle"
+                        )
                     if key == "rentals" and selected_region == SEOUL:
                         evidence = month_inputs.files.get("target_evidence", ())
                         ui.label(
@@ -668,7 +695,9 @@ def dataset_workspace(
                                 "max-w-full items-baseline gap-x-2 gap-y-0 rounded bg-slate-100 px-2 py-0.5"
                             ):
                                 ui.label(column).classes("font-mono text-xs break-all")
-                                if meaning := raw or column_meaning(column, selected_region):
+                                if meaning := raw or column_meaning(
+                                    column, selected_region
+                                ):
                                     ui.label(meaning).classes("text-xs")
                 if key == "events":
                     ui.label(
@@ -694,7 +723,9 @@ def dataset_workspace(
             return
         show_month_inputs("선택한 월의 입력을 확인하는 중…")
         try:
-            discovered = await run.io_bound(find_month_inputs, root, month, region=selected_region)
+            discovered = await run.io_bound(
+                find_month_inputs, root, month, region=selected_region, **horizon_args()
+            )
         except (OSError, ValueError, duckdb.Error) as exc:
             if request == choice_request:
                 show_month_inputs(str(exc))
@@ -706,7 +737,13 @@ def dataset_workspace(
 
     async def reload_entries() -> None:
         nonlocal entries, connected_root, completed, month_inputs
-        nonlocal choice_request, reload_request, recipes, selected_region, preferred, catalog
+        nonlocal \
+            choice_request, \
+            reload_request, \
+            recipes, \
+            selected_region, \
+            preferred, \
+            catalog
         reload_request += 1
         request = reload_request
         choice_request += 1
@@ -724,6 +761,8 @@ def dataset_workspace(
         value = (drive_field.value or "").strip().strip('"')
         refresh.disable()
         region_field.disable()
+        if horizon_field is not None:
+            horizon_field.disable()
         month_field.disable()
         generate.disable()
         connection_text.set_text("데이터 목록 확인 중…")
@@ -739,6 +778,7 @@ def dataset_workspace(
                     output_dir,
                     region=target,
                     catalog=new_catalog,
+                    **horizon_args(),
                 )
                 loaded = await run.io_bound(
                     load_custom_features, candidate, region=target
@@ -746,7 +786,9 @@ def dataset_workspace(
             except (OSError, ValueError, KeyError) as exc:
                 if request != reload_request:
                     return
-                scanned = await run.io_bound(list_datasets, None, output_dir)
+                scanned = await run.io_bound(
+                    list_datasets, None, output_dir, **horizon_args()
+                )
                 if request != reload_request:
                     return
                 connected_root = None
@@ -789,6 +831,8 @@ def dataset_workspace(
             if request == reload_request and not busy:
                 refresh.enable()
                 region_field.enable()
+                if horizon_field is not None:
+                    horizon_field.enable()
                 month_field.enable()
         labels = catalog.labels() | {
             key: recipe.label for key, recipe in recipes.items()
@@ -798,7 +842,8 @@ def dataset_workspace(
         estimated.set_visibility(selected_region == SEOUL)
         regional_notice.set_text(
             "대전은 NASA 고도와 SD·OD·DC를 선택해 월별 학습셋을 로컬에 생성합니다. 모델 학습·성능 검증은 서울에서 지원합니다."
-            if selected_region == DAEJEON else "학습셋 생성·학습·성능 검증은 서울에서 사용할 수 있어요."
+            if selected_region == DAEJEON
+            else "학습셋 생성·학습·성능 검증은 서울에서 사용할 수 있어요."
         )
         regional_notice.set_visibility(selected_region != SEOUL)
         completed = {
@@ -806,7 +851,8 @@ def dataset_workspace(
             for entry in entries
             if entry.kind == "학습"
             for file in entry.files
-            if file.parent.parent.parent == regional_output(output_dir, selected_region)
+            if file.parent.parent.parent
+            == regional_output(horizon().dataset_root(output_dir), selected_region)
         }
         available = {
             path.stem
@@ -823,7 +869,8 @@ def dataset_workspace(
                 for entry in entries
                 if entry.selection_key == "source:targets"
                 for path in entry.files
-                if MONTH_PATTERN.fullmatch(path.parent.name) and path.parent.name >= "2022-09"
+                if MONTH_PATTERN.fullmatch(path.parent.name)
+                and path.parent.name >= "2022-09"
             }
         chosen = month_field.value if month_field.value in available else None
         if changed:
@@ -890,6 +937,8 @@ def dataset_workspace(
         update_generate()
         refresh.disable()
         region_field.disable()
+        if horizon_field is not None:
+            horizon_field.disable()
         month_field.disable()
         drive_field.disable()
         for checkbox in feature_boxes:
@@ -940,6 +989,7 @@ def dataset_workspace(
                 include_estimated_zeros=include_zeros,
                 region=selected_region,
                 expected_catalog=catalog.digest,
+                **horizon_args(),
             )
         except (OSError, ValueError, duckdb.Error) as exc:
             poll_stage()
@@ -957,7 +1007,11 @@ def dataset_workspace(
                     f"{len(BuildStage)} / {len(BuildStage)} · {month} 생성 완료 · "
                     f"피처 {features:,}행 · 정답 {targets:,}행"
                 )
-                saved = regional_output(output_dir, selected_region) / profile / month
+                saved = (
+                    regional_output(horizon().dataset_root(output_dir), selected_region)
+                    / profile
+                    / month
+                )
                 quality = await run.io_bound(read_quality, saved / "quality.json")
                 details = f"저장 위치 · {saved}"
                 if quality:
@@ -983,6 +1037,8 @@ def dataset_workspace(
             busy = False
             refresh.enable()
             region_field.enable()
+            if horizon_field is not None:
+                horizon_field.enable()
             month_field.enable()
             drive_field.enable()
             for checkbox in feature_boxes:
@@ -1005,6 +1061,8 @@ def dataset_workspace(
 
     refresh.on_click(reload_entries)
     region_field.on_value_change(change_region)
+    if horizon_field is not None:
+        horizon_field.on_value_change(reload_entries)
     generate.on_click(generate_month)
     estimated.on_value_change(update_generate)
     filter_kind.on_value_change(show_entries)

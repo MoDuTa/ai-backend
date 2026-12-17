@@ -233,3 +233,40 @@ def test_independent_evaluation_filters_months_and_runs_selected_metric(
             assert selector.value == "mse"
 
     asyncio.run(interact())
+
+
+def test_horizon_comparison_keeps_legacy_runs_out_of_extended_rankings():
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    extended = report(2, 4)
+    extended["max_minutes"] = 120
+    for row in [extended["overall"], extended["monthly"]["2024-03"]]:
+        for name in PredictionHorizon(120).metric_keys:
+            row[name] = {"samples": 3, "mae": 2, "mse": 4, "rmse": 2}
+    assert not comparable_flow_scores(
+        {"old": report(1, 1), "extended": extended}, "mae"
+    )[0]
+
+    def page():
+        comparison_panel(
+            {"A": extended, "B": report(1, 1)}, {"A": "긴 모델", "B": "기존 모델"}
+        )
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [records] = user.find(kind=ui.select, content="비교할 평가 기록").elements
+            with user:
+                records.set_value(["A", "B"])
+                choice = next(
+                    item
+                    for item in user.find(kind=ui.toggle).elements
+                    if 120 in item.options
+                )
+                choice.set_value(120)
+            await user.should_see("120분 평가 기록 없음")
+            [table] = user.find(marker="flow-scores").elements
+            assert table.rows[0]["return_90_120"].startswith("2.000")
+            assert table.rows[1]["return_90_120"] == "—"
+
+    asyncio.run(interact())

@@ -4,9 +4,11 @@ import argparse
 import json
 import os
 from asyncio import Task, shield
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
+import psutil
 from nicegui import run, ui
 
 from ai_backend.features import local_data
@@ -22,6 +24,10 @@ from ai_backend.features.regions import REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
+from ai_backend.training.prediction_horizons import (
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
+)
 from ai_backend.training.run_history import (
     RUN_DESCRIPTION_LIMIT,
     Operator,
@@ -29,7 +35,6 @@ from ai_backend.training.run_history import (
 )
 from ai_backend.training.train_model_c import (
     DEFAULT_MODELS_DIR,
-    MODEL_LABELS,
     Selection,
     train_model_c,
 )
@@ -231,7 +236,7 @@ def dashboard(
 
     def set_selection(value: Selection | None) -> None:
         nonlocal selection
-        selection = value
+        selection = replace(value, max_minutes=minutes.value) if value else None
         if not busy:
             update_summary()
 
@@ -242,6 +247,19 @@ def dashboard(
             ui.html(f"<h1>{TITLE}</h1>")
         with ui.element("div").classes("dashboard-actions"):
             ui.label("모델 C").classes("subtle")
+            minutes = (
+                ui.select(
+                    {
+                        n: f"{n}분 · 모델 {PredictionHorizon(n).model_count}개"
+                        for n in SUPPORTED_HORIZONS
+                    },
+                    value=60,
+                    label="최대 예측 시간",
+                )
+                .props("outlined dense")
+                .classes("w-44")
+                .mark("training-horizon")
+            )
             region_field = (
                 ui.select(
                     {SEOUL: REGION_LABELS[SEOUL]},
@@ -272,8 +290,13 @@ def dashboard(
         nonlocal selected_dataset_root, selected_profile, display_profile, month_draft
         nonlocal profile_picker, label_request
         label_request += 1
-        local = output_dir.resolve()
-        shared = shared_training_dir(source_root).resolve() if source_root else None
+        horizon = PredictionHorizon(minutes.value)
+        local = horizon.dataset_root(output_dir.resolve())
+        shared = (
+            horizon.dataset_root(shared_training_dir(source_root).resolve())
+            if source_root
+            else None
+        )
         locations = {}
         if local != shared and (local_profiles := output_profiles(local)):
             locations[str(local)] = ("설정 학습셋 폴더", local_profiles)
@@ -326,6 +349,7 @@ def dashboard(
         except (KeyError, ValueError) as exc:
             ui.notify(f"추천 설정을 불러올 수 없습니다. {exc}", type="warning")
             return
+        minutes.set_value(report.get("max_minutes", 60))
         selection_metric.set_value(report["selection_metric"])
         redraw_settings()
         ui.run_javascript(
@@ -353,6 +377,7 @@ def dashboard(
     def matches_study_selection(study: dict) -> bool:
         return (
             selection is not None
+            and selection.max_minutes == study.get("max_minutes", 60)
             and region_field.value == study["region"]
             and selection.profile == study["profile"]
             and list(selection.training) == study["training_months"]
@@ -362,6 +387,8 @@ def dashboard(
         )
 
     async def locate_study_inputs(study: dict, preferred: Path) -> str:
+        if study.get("max_minutes", 60) != minutes.value:
+            raise ValueError("상단에서 Study와 같은 최대 예측 시간을 선택하세요.")
         candidates = {
             path: dataset_sources[path].get(study["profile"], {})
             for path in sorted(dataset_sources, key=lambda p: p != str(preferred))
@@ -427,7 +454,11 @@ def dashboard(
             REGION_LABELS.get(region_field.value, str(region_field.value))
         )
         if selected_profile and selected_profile.startswith("features-"):
-            keys = selected_profile.removesuffix(ESTIMATED_SUFFIX).removeprefix("features-").split("-")
+            keys = (
+                selected_profile.removesuffix(ESTIMATED_SUFFIX)
+                .removeprefix("features-")
+                .split("-")
+            )
             count = 1 if keys == ["base"] else len(keys) + 1
             groups = display_profile if count == 1 else f"기본 + {display_profile}"
             profile_display.set_text(f"{count}개 · {groups}")
@@ -471,7 +502,7 @@ def dashboard(
                     "search_space": settings.tuning_space().to_dict(),
                 }
                 planned_fits.set_text(
-                    f"{trials} Trial · 최대 {trials * len(MODEL_LABELS)}회"
+                    f"{trials} Trial · 최대 {trials * settings.model_count}회"
                 )
             else:
                 effective = settings.resolved()
@@ -509,7 +540,12 @@ def dashboard(
             )
         )
 
-    async def execute_training(*, resume: bool = False) -> None:
+        resume_models.set_visibility(not tuning)
+        resume_models.set_enabled(run_button.enabled)
+
+    async def execute_training(
+        *, resume: bool = False, restore_models: bool = False
+    ) -> None:
         nonlocal busy
         if busy or region_field.value != SEOUL:
             return
@@ -524,7 +560,13 @@ def dashboard(
         run_button.disable()
         run_title.disable()
         run_description.disable()
-        action = tuning_view.resume_button if resume else run_button
+        action = (
+            tuning_view.resume_button
+            if resume
+            else resume_models
+            if restore_models
+            else run_button
+        )
         action.props("loading")
         controls.props("inert")
         try:
@@ -554,7 +596,7 @@ def dashboard(
                     tracking_dir,
                 )
             else:
-                await execute_manual(selection, settings.resolved())
+                await execute_manual(selection, settings.resolved(), restore_models)
                 return
             task = training_job.start_task(
                 "model-c-tuning", work, context=ui.context.client
@@ -574,7 +616,9 @@ def dashboard(
             action.props(remove="loading")
             update_summary()
 
-    async def execute_manual(selection: Selection, effective: dict) -> None:
+    async def execute_manual(
+        selection: Selection, effective: dict, restore_models: bool
+    ) -> None:
         nonlocal submitted_training
         title = run_title.value
         description = run_description.value
@@ -621,6 +665,7 @@ def dashboard(
             share_drive=drive_at_start,
             run_title=title,
             run_description=description,
+            resume=restore_models,
             tuning_origin=origin,
             tuning_validation_months=study_months,
             tuning_local_only=bool(
@@ -629,11 +674,13 @@ def dashboard(
             source_study=recommendation[0] if origin is not None else None,
         )
         label = (
-            f"{ALGORITHM_LABELS[algorithm]} · 검증 {selection.validation_start}"
+            f"{ALGORITHM_LABELS[algorithm]} · 최대 {selection.max_minutes}분 · 검증 {selection.validation_start}"
             f" ~ {selection.validation_end}"
         )
         submitted_training = training_job.start(
-            label, lambda progress: train(progress=progress)
+            label,
+            lambda progress: train(progress=progress),
+            max_minutes=selection.max_minutes,
         )
         if submitted_training is None:
             ui.notify(JOB_BUSY_MESSAGE, type="warning")
@@ -649,7 +696,12 @@ def dashboard(
     ):
         with ui.tab_panel(catalog_tab):
             dataset_workspace(
-                drive, output_dir, region_field, training_datasets.refresh, set_source
+                drive,
+                output_dir,
+                region_field,
+                training_datasets.refresh,
+                set_source,
+                horizon_field=minutes,
             )
         with (
             ui.tab_panel(training_tab).mark("training-panel"),
@@ -691,7 +743,11 @@ def dashboard(
                 profile_display = summary_row("피처 그룹")
                 training_display = summary_row("학습 월")
                 validation_display = summary_row("검증 기간")
-                summary_row("학습 모델", "모델 C · 4개")
+                summary_row("학습 모델").bind_text_from(
+                    minutes,
+                    "value",
+                    lambda n: f"모델 C · {PredictionHorizon(n).model_count}개",
+                )
                 with ui.element("div").classes("training-summary-line") as planned_row:
                     ui.label("탐색 학습 횟수").classes("subtle")
                     planned_fits = ui.label().classes("font-medium")
@@ -711,6 +767,7 @@ def dashboard(
                 summary_row("실행자", operator.label)
                 summary_row("MLflow", "로컬 추적")
                 drive_display = summary_row("저장 위치")
+                memory_display = summary_row("프로세스 메모리", "대기 중")
                 scratch_display = summary_row("임시 디스크", scratch_status())
                 ui.timer(
                     5,
@@ -730,6 +787,18 @@ def dashboard(
                     "학습 시작", icon="play_arrow", on_click=lambda: execute_training()
                 )
                 run_button.props("unelevated no-caps").disable()
+                resume_models = (
+                    ui.button(
+                        "이어서 학습",
+                        icon="restore",
+                        on_click=lambda: execute_training(restore_models=True),
+                    )
+                    .props("outline no-caps")
+                    .mark("resume-models")
+                )
+                resume_models.tooltip(
+                    "같은 데이터와 설정에서 저장한 완료 모델을 검사하고 재사용합니다. 일치하는 모델이 없으면 처음부터 학습합니다."
+                )
                 study_preflight = (
                     ui.label("Study 학습셋 버전 확인 중")
                     .classes("subtle")
@@ -768,10 +837,26 @@ def dashboard(
                 with ui.element("section").classes("dashboard-card"):
                     with ui.element("div").classes("panel-heading"):
                         ui.html("<h2>학습 대상</h2>")
-                        ui.label("한 번의 실행 · 모델 4개").classes("subtle")
+                        ui.label().classes("subtle").bind_text_from(
+                            minutes,
+                            "value",
+                            lambda n: (
+                                f"한 번의 실행 · 모델 {PredictionHorizon(n).model_count}개"
+                            ),
+                        )
                     with ui.element("div").classes("training-target-grid"):
-                        for target in MODEL_LABELS.values():
-                            with ui.element("div").classes("training-target"):
+                        for i, target in enumerate(
+                            PredictionHorizon(120).model_labels.values()
+                        ):
+                            with (
+                                ui.element("div")
+                                .classes("training-target")
+                                .bind_visibility_from(
+                                    minutes,
+                                    "value",
+                                    lambda n, i=i: i < PredictionHorizon(n).model_count,
+                                )
+                            ):
                                 ui.label(target).classes("font-semibold")
                                 target_algorithms.append(ui.label().classes("subtle"))
             with ui.element("div").classes("training-column training-results"):
@@ -788,6 +873,14 @@ def dashboard(
                     can_resume=lambda: not busy and not training_job.occupied,
                 )
             with picker:
+
+                def horizon_changed():
+                    settings.model_count = PredictionHorizon(minutes.value).model_count
+                    training_datasets.refresh(None, None)
+                    redraw_settings()
+                    update_summary()
+
+                minutes.on_value_change(horizon_changed)
                 training_datasets()
         with ui.tab_panel(validation_tab):
             refresh_validation = validation_workspace(
@@ -874,6 +967,25 @@ def dashboard(
             elif tabs.value == "validation" and status.progress.stage == "done":
                 await refresh_validation()
 
+    def memory_usage():
+        # 부모 프로세스와 현재 실행 중인 학습 워커의 RSS 합계. 공유 메모리가 중복될 수 있다.
+        total = 0
+        parent = psutil.Process()
+        for proc in [parent, *parent.children(recursive=True)]:
+            try:
+                total += proc.memory_info().rss
+            except psutil.Error:
+                continue
+        return f"RSS 합계 약 {total / 2**20:,.0f} MiB"
+
+    async def monitor_resources():
+        if training_job.occupied:
+            memory_display.set_text(await run.io_bound(memory_usage))
+            scratch_display.set_text(scratch_status())
+        else:
+            memory_display.set_text("대기 중")
+
+    ui.timer(2, monitor_resources)
     ui.timer(0.25, sync_training)
 
 

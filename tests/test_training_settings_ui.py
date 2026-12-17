@@ -327,8 +327,9 @@ def test_training_results_and_button_follow_jobs_across_polls(
     tasks = []
     start_job = job.start
 
-    def track_start(label, train):
-        task = start_job(label, train)
+    def track_start(label, train, *, max_minutes):
+        assert max_minutes == 60
+        task = start_job(label, train, max_minutes=max_minutes)
         assert task is not None
         tasks.append(task)
         return task
@@ -639,3 +640,41 @@ def test_dashboard_trains_and_shares_the_selected_settings(
         assert {key: params[key] for key in expected} == {
             key: str(value) for key, value in expected.items()
         }
+
+
+def test_horizon_picker_limits_months_and_resumes_selected_models(
+    dashboard_page, tmp_path, monkeypatch
+):
+    import shutil
+
+    profile = tmp_path / "sets/features-base"
+    for month in ["2024-01", "2024-02"]:
+        shutil.copytree(
+            profile / month, tmp_path / "sets/horizon-120m/features-base" / month
+        )
+    calls = []
+
+    def train(root, models, selection, *, progress, resume, **kwargs):
+        calls.append((root, selection.max_minutes, resume))
+        progress(Progress("done", "8개 완료", 8, 1, 120))
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", train)
+
+    async def interact():
+        async with user_simulation(dashboard_page) as user:
+            await select_months(user)
+            [choice] = user.find(marker="training-horizon").elements
+            with user:
+                choice.set_value(120)
+            await user.should_see("한 번의 실행 · 모델 8개")
+            await user.should_not_see(content="2024-03", kind=ui.checkbox)
+            user.find(kind=ui.checkbox, content="2024-01").click()
+            for label in ("검증 시작 월", "검증 종료 월"):
+                [field] = user.find(kind=ui.select, content=label).elements
+                with user:
+                    field.set_value("2024-02")
+            user.find(marker="resume-models").click()
+            await user.should_see("8 / 8", retries=60)
+            assert calls == [(tmp_path / "sets/horizon-120m", 120, True)]
+
+    asyncio.run(interact())

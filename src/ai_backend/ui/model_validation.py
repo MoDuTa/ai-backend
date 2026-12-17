@@ -31,7 +31,6 @@ from ai_backend.training.model_catalog import (
     saved_report,
 )
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator
-from ai_backend.training.train_model_c import MODEL_LABELS
 from ai_backend.training.tuning_comparison import has_trial_reference
 from ai_backend.ui.data_workspace import COLUMN_MEANINGS
 from ai_backend.ui.model_c_results import EVALUATION_METRICS, comparison_panel
@@ -51,6 +50,15 @@ def scan_validation_sources(
             roots[str(shared)] = (
                 "공유 Drive 학습셋",
                 output_profiles(shared, shared=True),
+            )
+    for horizon in {item.horizon for item in runs if item.horizon.max_minutes != 60}:
+        for base, label, is_shared in [(output_dir, "설정 학습셋 폴더", False)] + (
+            [(shared_training_dir(drive), "공유 Drive 학습셋", True)] if drive else []
+        ):
+            folder = horizon.dataset_root(base)
+            roots[str(folder)] = (
+                f"{label} · {horizon.max_minutes}분",
+                output_profiles(folder, shared=is_shared),
             )
     reports = {
         saved_key(item): (f"{names[item.identity]} · {item.source}", report)
@@ -261,9 +269,9 @@ def validation_workspace(
                     )
                 ui.separator()
                 for target, file in item.files.items():
-                    ui.label(f"{MODEL_LABELS[target]} · {file.name}").classes(
-                        "text-sm break-all"
-                    )
+                    ui.label(
+                        f"{item.horizon.model_labels[target]} · {file.name}"
+                    ).classes("text-sm break-all")
 
             roots = {
                 path: (
@@ -277,6 +285,15 @@ def validation_workspace(
                     ),
                 )
                 for path, (label, profiles) in dataset_roots.items()
+                if Path(path)
+                in {
+                    item.horizon.dataset_root(base)
+                    for base in (
+                        [output_dir, shared_training_dir(get_drive())]
+                        if get_drive()
+                        else [output_dir]
+                    )
+                }
             }
             choices = {path: label for path, (label, months) in roots.items() if months}
             if not choices:

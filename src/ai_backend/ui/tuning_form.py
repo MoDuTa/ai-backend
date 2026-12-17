@@ -61,7 +61,7 @@ def tuning_form(state: TrainingSettingsState, on_change: Callable[[], None]) -> 
             cost.set_text("Trial 횟수를 입력하면 예상 학습 횟수가 표시됩니다.")
             return
         cost.set_text(
-            f"{count} Trial × 모델 4개 · 최대 {count * 4}회 학습 · 최종 번들 재학습 4회 별도"
+            f"{count} Trial × 모델 {state.model_count}개 · 최대 {count * state.model_count}회 학습 · 최종 번들 재학습 {state.model_count}회 별도"
         )
         slider.props["max"] = max(100, count)
         slider.set_value(count)

@@ -6,8 +6,10 @@ from collections.abc import Callable
 from nicegui import ui
 
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
+from ai_backend.training.prediction_horizons import (
+    PredictionHorizon,
+)
 from ai_backend.training.run_history import redact_user_home
-from ai_backend.training.train_model_c import MODEL_LABELS
 from ai_backend.ui.training_settings_form import ALGORITHM_LABELS
 
 STUDY_STATUS = {
@@ -394,7 +396,9 @@ class TuningResults:
         )
         validation = trial["validation"]
         rows = []
-        for key, label in MODEL_LABELS.items():
+        for key, label in PredictionHorizon(
+            self.report.get("max_minutes", 60)
+        ).model_labels.items():
             row = validation["overall"][key]
             rows.append(
                 {
@@ -406,7 +410,7 @@ class TuningResults:
         averages = validation["target_averages"]["overall"]
         rows.append(
             {
-                "label": "네 타깃 평균",
+                "label": "전체 타깃 평균",
                 "samples": "—",
                 **{m: score_text(averages.get(m)) for m in SELECTION_METRICS},
             }

@@ -65,7 +65,11 @@ class TrainingJob:
         return status is not None and status.running
 
     def start(
-        self, label: str, train: Callable[[Callable[[Progress], None]], Path]
+        self,
+        label: str,
+        train: Callable[[Callable[[Progress], None]], Path],
+        *,
+        max_minutes: int = 60,
     ) -> Task[None] | None:
         task = self.start_task(
             "model-c-training", lambda: run.io_bound(self._execute, train)
@@ -74,7 +78,9 @@ class TrainingJob:
             return None
         with self._lock:
             self._status = TrainingStatus(
-                label, Progress("data", "학습 실행 준비 중"), "data"
+                label,
+                Progress("data", "학습 실행 준비 중", max_minutes=max_minutes),
+                "data",
             )
         return task
 
@@ -105,6 +111,10 @@ class TrainingJob:
             status = self._status
             assert status is not None
             outcome = completion or Progress(
-                "error", error, status.progress.fitted, status.progress.fraction
+                "error",
+                error,
+                status.progress.fitted,
+                status.progress.fraction,
+                status.progress.max_minutes,
             )
             self._status = replace(status, progress=outcome, running=False)

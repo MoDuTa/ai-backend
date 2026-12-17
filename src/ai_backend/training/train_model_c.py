@@ -6,7 +6,7 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -110,6 +110,7 @@ class Progress:
     message: str
     fitted: int = 0
     fraction: float = 0
+    max_minutes: int = 60
 
 
 def fit_model_c(
@@ -391,7 +392,11 @@ def train_model_c(
 ) -> Path:
     """Save one complete run with model files, its feature encoding and held-out metrics."""
     horizon = horizon or PredictionHorizon(selection.max_minutes)
-    report = progress if progress is not None else lambda event: None
+
+    def report(event: Progress):
+        if progress is not None:
+            progress(replace(event, max_minutes=horizon.max_minutes))
+
     private = local_data.local_profile(selection.profile)
     if private:
         local_data.check_training_paths(

@@ -13,6 +13,9 @@ from ai_backend.drive.auth import DriveError
 from ai_backend.drive.job_schema import Training, consecutive
 from ai_backend.drive.training_requests import TrainingService, worker_ids
 from ai_backend.features.registry import FEATURE_LABELS
+from ai_backend.training.prediction_horizons import (
+    SUPPORTED_HORIZONS,
+)
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
 from ai_backend.ui.remote_auth import RemoteAuth
 
@@ -81,7 +84,9 @@ def history_rows(records):
             with ui.expansion("요청 상세").classes("w-full"):
                 ui.label(request.job_id).classes("text-xs")
                 if training:
-                    ui.label(profile_label(training.profile))
+                    ui.label(
+                        f"{profile_label(training.profile)} · {training.max_minutes}분"
+                    )
                     ui.label("학습 · " + ", ".join(training.training_months))
                     ui.label("검증 · " + ", ".join(training.validation_months))
                 if status.run_id:
@@ -172,7 +177,10 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             if datasets:
                 connection.set_text("공유 학습셋 확인 중")
                 try:
-                    catalog = await authorized_io(service.datasets)
+                    catalog = await authorized_io(
+                        service.datasets,
+                        *([minutes.value] if minutes.value != 60 else []),
+                    )
                     connection.set_text(
                         f"Google Drive · 피처 조합 {len(catalog)}개"
                         if catalog
@@ -205,6 +213,7 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             if pending is None:
                 training = Training(
                     profile=profile.value,
+                    max_minutes=minutes.value,
                     algorithm=algorithm.value,
                     training_months=tuple(sorted(train.value)),
                     validation_months=tuple(sorted(validate.value)),
@@ -262,6 +271,15 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 title = ui.input("실행 제목 (선택)").props(
                     f"outlined dense maxlength={RUN_TITLE_LIMIT}"
                 )
+            minutes = (
+                ui.select(
+                    {n: f"{n}분" for n in SUPPORTED_HORIZONS},
+                    value=60,
+                    label="최대 예측 시간",
+                )
+                .props("outlined dense")
+                .mark("remote-horizon")
+            )
             profile = ui.select({}, label="피처 조합").props("outlined dense")
             train = (
                 ui.select([], label="학습 월", multiple=True)
@@ -293,8 +311,9 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             jobs = ui.column().classes("w-full gap-0")
             if not service.workers:
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")
-    controls = [worker, title, profile, train, validate, algorithm]
+    controls = [worker, title, minutes, profile, train, validate, algorithm]
     worker.on_value_change(refresh)
+    minutes.on_value_change(lambda: refresh(datasets=True))
     profile.on_value_change(select_profile)
     for field in (train, validate):
         field.on_value_change(update_form)
