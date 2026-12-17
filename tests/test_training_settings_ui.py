@@ -68,7 +68,7 @@ def training_polls(monkeypatch: pytest.MonkeyPatch):
     timer = ui.timer
 
     def schedule(interval, callback, *args, **kwargs):
-        if interval == 0.25:
+        if getattr(callback, "__name__", "") == "sync_training":
             polls.append(callback)
             return None
         return timer(interval, callback, *args, **kwargs)

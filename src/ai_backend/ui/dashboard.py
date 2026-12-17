@@ -848,6 +848,7 @@ def dashboard(
                 output_dir,
                 lambda: source_root,
                 operator,
+                evaluation=training_job.evaluation,
                 open_tuning_origin=open_model_study,
             )
         with ui.tab_panel(workflow_tab):

@@ -142,3 +142,43 @@ def test_tab_draft_restores_only_available_months(tmp_path, monkeypatch):
             assert "2024-01" in writes[0]
 
     asyncio.run(scenario())
+
+
+def test_validation_survives_deleted_page_and_blocks_duplicates():
+    from threading import Event
+
+    from ai_backend.ui.training_job import EvaluationJob
+
+    job = EvaluationJob()
+    release = Event()
+    calls = []
+
+    def evaluate(*, progress):
+        calls.append(True)
+        progress("검증 진행 중")
+        assert release.wait(10)
+        return {"evaluation_id": "test"}
+
+    def page():
+        ui.label(job.message)
+
+    async def scenario():
+        async with user_simulation(page) as user:
+            client = await user.open("/")
+            with client:
+                task = job.start("첫 검증", evaluate)
+            try:
+                for _ in range(100):
+                    if job.message == "검증 진행 중":
+                        break
+                    await asyncio.sleep(0.01)
+                client.delete()
+                await user.open("/")
+                await user.should_see("검증 진행 중")
+                assert job.start("중복", evaluate) is None
+            finally:
+                release.set()
+            assert (await task)["evaluation_id"] == "test"
+            assert not job.running and len(calls) == 1
+
+    asyncio.run(scenario())
