@@ -11,6 +11,7 @@ from ai_backend.collection.audit import REGIONS, timestamp
 from ai_backend.collection.public_status import read_public_day
 from ai_backend.collection.recovery import check_dates
 from ai_backend.collection.sources import KST
+from ai_backend.collection.status import rental_attempts
 from ai_backend.features.regions import REGION_LABELS
 from ai_backend.ui import recovery_client
 
@@ -94,7 +95,10 @@ def _row(record):
     if isinstance(failed, list):
         failed = len(failed)
     collection = STATES.get(record.get("collection"), "미확인")
-    if type(failed) is int and failed > 0:
+    deferred = summary.get("deferred", 0) if record["kind"] == "rental_history" else 0
+    if isinstance(deferred, list):
+        deferred = len(deferred)
+    if (type(failed) is int and failed > 0) or (type(deferred) is int and deferred > 0):
         collection = (
             "부분 성공" if summary.get("written") or summary.get("skipped") else "실패"
         )
@@ -102,8 +106,8 @@ def _row(record):
     if record["kind"] == "rental_history" and "recent_files" in summary:
         current = f"최근 {summary['recent_files']}/3개"
         coverage = f"신규 {summary.get('recent_rows', 0):,}행 · 보정 {summary.get('backfill_rows', 0):,}행"
-        if summary.get("deferred"):
-            coverage += f" · 미시도 {summary['deferred']}개"
+        if type(deferred) is int and deferred > 0:
+            coverage += f" · 미시도 {deferred}개"
     scheduled = _time(record.get("scheduled_at"))
     if record.get("scheduled_at_source") == "estimated_from_run_created_at":
         scheduled += " (추정)"
@@ -170,7 +174,7 @@ def _coverage_clock(stats, term):
 
 def _rental_panel(records, day, checked_at):
     """보고서가 없는 회차와 실제 조회 실패를 구분하고 중복 호출은 한 번만 센다."""
-    attempts = [r for r in records if r["kind"] == "rental_history"]
+    attempts = rental_attempts(records, day)
     with ui.element("section").classes("cs-panel cs-history").mark("rental-coverage"):
         with ui.element("div").classes("cs-heading"):
             ui.html("<h3>서울 건별 대여·반납</h3>")
@@ -189,8 +193,6 @@ def _rental_panel(records, day, checked_at):
         for record in attempts:
             summary = record.get("collection_summary") or {}
             moment = timestamp(summary.get("started_at") or record["started_at"])
-            if moment.date() != day:
-                continue
             slot = moment.hour * 6 + moment.minute // 10
             attempted.add(slot)
             if record.get("upload") != "success" or "recent_files" not in summary:
@@ -565,7 +567,9 @@ def collection_workspace():
                                         ).props(f'data-state="{auto["current"]}"')
                                         ui.label(auto["coverage"]).classes("cs-note")
         if snapshot.rental_available:
-            _rental_panel(snapshot.runs, selected_date, checked_at)
+            _rental_panel(
+                snapshot.runs + snapshot.rental_carryover, selected_date, checked_at
+            )
         else:
             ui.label(
                 "서울 건별 대여·반납 보고서 조회 미확인 · 실행 이력에는 이전에 확인한 기록만 표시합니다."

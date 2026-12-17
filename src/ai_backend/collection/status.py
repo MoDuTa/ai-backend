@@ -2,8 +2,8 @@
 
 import json
 import re
-from dataclasses import dataclass
-from datetime import date, datetime
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from ai_backend.collection.audit import due_inventory_times, inventory_slots, timestamp
@@ -25,6 +25,25 @@ class CollectionDay:
     runs: list[dict]
     unreadable: int
     rental_available: bool = True
+    # 전날 시작한 실행은 당일 회차 집계에만 포함하고 실행 이력에는 복제하지 않는다.
+    rental_carryover: list[dict] = field(default_factory=list)
+
+
+def rental_attempts(records, day):
+    attempts = []
+    for record in records:
+        if record["kind"] != "rental_history":
+            continue
+        summary = record.get("collection_summary") or {}
+        if not isinstance(summary, dict):
+            continue
+        try:
+            moment = timestamp(summary.get("started_at") or record["started_at"])
+        except (ValueError, KeyError, TypeError):
+            continue
+        if moment.date() == day:
+            attempts.append(record)
+    return attempts
 
 
 def _files(folder: Path):
@@ -139,4 +158,22 @@ def read_collection_day(
         unreadable += skipped
         runs.extend((moment, {**record, "kind": kind}) for moment, record in records)
     runs.sort(key=lambda row: row[0], reverse=True)
-    return CollectionDay(inventory, source, [record for _, record in runs], unreadable)
+    previous = day - timedelta(days=1)
+    prior, _ = _reports(
+        root / "metadata/runs/rental_history" / str(previous), "started_at"
+    )
+    carry = rental_attempts(
+        (
+            {**r, "kind": "rental_history"}
+            for moment, r in prior
+            if moment.date() == previous
+        ),
+        day,
+    )
+    return CollectionDay(
+        inventory,
+        source,
+        [record for _, record in runs],
+        unreadable,
+        rental_carryover=carry,
+    )

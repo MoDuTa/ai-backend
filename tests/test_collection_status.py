@@ -164,3 +164,43 @@ def test_rental_status_counts_retries_once_and_distinguishes_missing_reports():
             await user.should_see("실행 기록 없음 · 00:30")
 
     asyncio.run(check())
+
+
+def test_deferred_only_counts_as_partial_when_any_file_is_available():
+    from ai_backend.ui.collection_workspace import _row
+
+    summary = {"recent_files": 0, "failed": 0, "deferred": 2}
+    record = {
+        "kind": "rental_history",
+        "collection": "failure",
+        "collection_summary": summary,
+    }
+    assert _row(record)["collection"] == "실패"
+    summary["skipped"] = 1
+    assert _row(record)["collection"] == "부분 성공"
+
+
+def test_rental_midnight_coverage_on_actual_collection_day():
+    from ai_backend.ui.collection_workspace import _rental_panel
+
+    record = {
+        "kind": "rental_history",
+        "started_at": "2024-01-04T23:59:00+09:00",
+        "upload": "success",
+        "collection_summary": {
+            "started_at": "2024-01-05T00:02:00+09:00",
+            "recent_files": 3,
+            "recent_rows": 7,
+        },
+    }
+
+    async def check():
+        page = partial(
+            _rental_panel, [record], DAY, datetime(2024, 1, 5, 0, 3, tzinfo=KST)
+        )
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("1/1회")
+            await user.should_see("7행")
+
+    asyncio.run(check())

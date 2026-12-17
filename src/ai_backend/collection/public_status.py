@@ -2,7 +2,7 @@
 
 import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
@@ -10,7 +10,7 @@ from urllib.request import urlopen
 from ai_backend.collection.audit import due_inventory_times, inventory_slots, timestamp
 from ai_backend.collection.realtime import KINDS
 from ai_backend.collection.sources import KST
-from ai_backend.collection.status import CollectionDay, InventoryDay
+from ai_backend.collection.status import CollectionDay, InventoryDay, rental_attempts
 
 PAGES = "https://moduta.github.io/ai-backend/status"
 RUN_ID = re.compile(r"[0-9]+-[0-9]+")
@@ -106,12 +106,21 @@ def decode_day(payload, day):
         for r in payload.get("rental_runs", [])
     )
     runs.sort(key=lambda r: r["started_at"], reverse=True)
+    carry = [
+        public_run(r, "rental_history", day - timedelta(days=1), published=True)
+        for r in payload.get("rental_carryover", [])
+    ]
+    if len(rental_attempts(carry, day)) != len(carry) or len(
+        {r["run"] for r in runs + carry}
+    ) != len(runs) + len(carry):
+        raise ValueError("자정을 넘긴 대여이력의 수집일 또는 실행 ID를 확인하세요.")
     source = "Drive 파일 대조"
     return CollectionDay(
         inventory,
         source,
         runs,
         payload["unreadable"],
+        rental_carryover=carry,
         rental_available=payload.get("rental_available", True) is True,
     ), as_of
 

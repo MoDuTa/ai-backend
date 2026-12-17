@@ -19,6 +19,7 @@ from ai_backend.collection.realtime import (
     tasks,
 )
 from ai_backend.collection.sources import KST
+from ai_backend.collection.status import rental_attempts
 from ai_backend.collection.time_limit import remaining_seconds, time_limit
 
 GRIDS = Path(__file__).with_name("grids.csv")
@@ -156,14 +157,33 @@ def _read_reports(drive, kind, day, known):
     return added, unreadable
 
 
+def _rental_carryover(drive, archive, day, now):
+    """전날 시작해 자정을 넘긴 수집만 가져온다. 실행 이력은 원래 날짜에 둔다."""
+    prior = day - timedelta(days=1)
+    path = archive / f"{prior}.json"
+    records = {}
+    if path.exists():
+        previous, checked = decode_day(json.loads(path.read_bytes()), prior)
+        records = {r["run"]: r for r in previous.runs if r["kind"] == "rental_history"}
+        # main은 날짜순으로 게시한다. 방금 확인한 전날은 다시 내려받지 않는다.
+        if checked == now and previous.rental_available:
+            return rental_attempts(records.values(), day)
+    # 단독 과거 날짜 재게시나 구버전 아카이브에도 자정 회차를 복원한다.
+    extra, _ = _read_reports(drive, "rental_history", prior, set(records))
+    records.update(extra)
+    return rental_attempts(records.values(), day)
+
+
 def publish_day(drive, archive, day, now):
     if day > now.date():
         raise ValueError("미래 날짜는 게시할 수 없습니다.")
     path = archive / f"{day}.json"
     runs = {}
+    carry = []
     if path.exists():
         previous, _ = decode_day(json.loads(path.read_text(encoding="utf-8")), day)
         runs = {r["run"]: r for r in previous.runs}
+        carry = previous.rental_carryover
     present = {}
     for region, slots in inventory_slots(day).items():
         names = drive.inventory(region, day)
@@ -191,6 +211,8 @@ def publish_day(drive, archive, day, now):
             until = time.monotonic() + 120 if kind == "rental_history" else None
             with time_limit(until):
                 added, skipped = _read_reports(drive, kind, day, known)
+                if kind == "rental_history":
+                    carry = _rental_carryover(drive, archive, day, now)
         except (
             OSError,
             subprocess.SubprocessError,
@@ -220,6 +242,7 @@ def publish_day(drive, archive, day, now):
         "present": present,
         "runs": [r for r in ordered if r["kind"] != "rental_history"],
         "rental_available": rental_available,
+        "rental_carryover": carry,
         "rental_runs": [r for r in ordered if r["kind"] == "rental_history"],
         "unreadable": unreadable,
     }

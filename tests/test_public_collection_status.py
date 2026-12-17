@@ -252,3 +252,58 @@ def test_rental_report_outage_isolated_and_recovered_after_rollback(tmp_path):
     snapshot, _ = public_status.decode_day(json.loads(path.read_bytes()), DAY)
     assert snapshot.rental_available
     assert [r["run"] for r in snapshot.runs] == ["123-1"]
+
+
+def test_midnight_run_is_listed_once_but_counts_for_next_day(tmp_path):
+    from ai_backend.collection.status import read_collection_day, rental_attempts
+    from ai_backend.ui.collection_workspace import _row
+
+    prior = date(2024, 12, 10)
+    report = tmp_path / "metadata/runs/rental_history" / str(prior) / "321-1.json"
+    report.parent.mkdir(parents=True)
+    report.write_text(
+        json.dumps(
+            {
+                "run": "321-1",
+                "started_at": "2024-12-10T14:59:00+00:00",
+                "upload": "success",
+                "collection": "failure",
+                "collection_summary": {
+                    "started_at": "2024-12-10T15:02:00+00:00",
+                    "recent_files": 3,
+                    "recent_rows": 7,
+                    "failed": [],
+                    "written": 3,
+                    "deferred": ["private"],
+                },
+            }
+        )
+    )
+
+    class Drive:
+        def inventory(self, region, day):
+            return set()
+
+        def reports(self, kind, day, known):
+            if kind == "rental_history" and day == prior and "321-1" not in known:
+                yield report
+
+    def publish(day):
+        publish_status.publish_day(Drive(), tmp_path, day, NOW)
+        data = (tmp_path / f"{day}.json").read_bytes()
+        assert b"private" not in data
+        return public_status.decode_day(json.loads(data), day)[0]
+
+    # 단독으로 과거 날짜를 재게시한 뒤 날짜순 게시와 비교한다.
+    standalone = publish(DAY)
+    before = publish(prior)
+    assert [r["run"] for r in before.runs] == ["321-1"]
+    assert not rental_attempts(before.runs, prior)
+    after = publish(DAY)
+    assert after == standalone
+    for snapshot in (after, read_collection_day(tmp_path, DAY, NOW)):
+        assert not snapshot.runs
+        (record,) = snapshot.rental_carryover
+        assert record["run"] == "321-1"
+        assert _row(record)["collection"] == "부분 성공"
+        assert "미시도 1개" in _row(record)["coverage"]
