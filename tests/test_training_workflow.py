@@ -467,6 +467,24 @@ def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
         np.testing.assert_array_equal(before[target], after[target])
 
 
+def _convert_to_v1_bundle(folder):
+    # 실제 모델 네 개와 지표를 유지하면서 이전 버전의 저장 형식을 재현한다.
+    for name in ("manifest.json", "metrics.json", "run.json"):
+        path = folder / name
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if name == "run.json":
+            params = raw["mlflow"]["params"]
+            params.pop("max_minutes")
+            params.pop("model_count")
+        else:
+            raw.pop("max_minutes")
+            if name == "manifest.json":
+                raw["scoring_version"] = "model-c-flow-v1"
+            else:
+                raw["comparison_context"]["scoring_version"] = "model-c-flow-v1"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+
+
 def test_finished_v1_workflow_can_retry_publication_only(tmp_path, monkeypatch):
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     drive = tmp_path / "drive"
@@ -495,22 +513,8 @@ def test_finished_v1_workflow_can_retry_publication_only(tmp_path, monkeypatch):
         datasets[month] = training_pipeline.verify_month.fn(job, request, month)
     training_pipeline.train_workflow_model.fn(job, request, datasets)
 
-    # 실제 모델 네 개와 지표를 유지하면서 이전 버전의 저장 형식을 재현한다.
     folder = Path(request.models) / job.model_id
-    for name in ("manifest.json", "metrics.json", "run.json"):
-        path = folder / name
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if name == "run.json":
-            params = raw["mlflow"]["params"]
-            params.pop("max_minutes")
-            params.pop("model_count")
-        else:
-            raw.pop("max_minutes")
-            if name == "manifest.json":
-                raw["scoring_version"] = "model-c-flow-v1"
-            else:
-                raw["comparison_context"]["scoring_version"] = "model-c-flow-v1"
-        path.write_text(json.dumps(raw), encoding="utf-8")
+    _convert_to_v1_bundle(folder)
 
     # 새 실행의 판본만 v1으로 바꿔서는 게시할 수 없다.
     with pytest.raises(ValueError, match="평가 기준"):
@@ -521,8 +525,10 @@ def test_finished_v1_workflow_can_retry_publication_only(tmp_path, monkeypatch):
     monkeypatch.setattr(
         training_pipeline, "train_model_c", lambda *a, **k: pytest.fail("재학습")
     )
-    for invalid in ({"status": "pending"}, {"message": "another-run"}):
+    for invalid in ({"status": "pending"}, {"status": "failed"}, {"message": "another-run"}):
         job.update_step("train", **invalid)
+        with pytest.raises(ValueError, match="평가 기준"):
+            training_pipeline.train_workflow_model.fn(job, request, datasets)
         with pytest.raises(ValueError, match="평가 기준"):
             training_pipeline.validate_and_publish.fn(job, request, datasets)
         job.write(record)
@@ -907,9 +913,15 @@ def test_weather_publication_allows_only_matching_tuning_history(weather_publica
     assert job.read()["steps"]["tune"] == legacy["steps"]["tune"]
 
 
-def test_weather_publication_after_interrupted_train_checkpoint(weather_publication):
+@pytest.mark.parametrize("legacy", [False, True], ids=["v2", "v1"])
+def test_weather_publication_after_interrupted_train_checkpoint(weather_publication, legacy):
     job, request, _, retry = weather_publication
     folder = Path(request.models) / job.model_id
+    if legacy:
+        _convert_to_v1_bundle(folder)
+        record = job.read()
+        del record["scoring_version"]
+        job.write(record)
     published = Path(request.drive) / "models" / "lightgbm" / job.model_id
     for status in ("pending", "failed"):
         job.update_step("train", status=status, message="")
@@ -919,16 +931,20 @@ def test_weather_publication_after_interrupted_train_checkpoint(weather_publicat
     # 마지막 진행률을 기록한 뒤 run_stage가 완료를 기록하기 직전에 중단됐다.
     job.update_step("train", status="running", message="4/4 모델 저장", seconds=None)
     interrupted = job.read()["steps"]["train"]
-    for filename in ("manifest.json", "run.json"):
+    for filename, field, expected in (
+        ("manifest.json", "run_id", "요청 설정"),
+        ("manifest.json", "datasets", "데이터 버전"),
+        ("run.json", "status", "MLflow"),
+    ):
         path = folder / filename
         original = path.read_bytes()
         record = json.loads(original)
-        if filename == "manifest.json":
+        if field == "run_id":
             record["run_id"] = "another-run"
-            expected = "요청 설정"
+        elif field == "datasets":
+            record["datasets"][0]["sha256"] = "changed"
         else:
             record["mlflow"]["info"]["status"] = "RUNNING"
-            expected = "MLflow"
         path.write_text(json.dumps(record), encoding="utf-8")
         with pytest.raises(ValueError, match=expected):
             retry()

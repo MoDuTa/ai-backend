@@ -371,19 +371,30 @@ def share_month(
     run_stage(job, f"share:{month}", work)
 
 
-def _legacy_publication(job: WorkflowRecord, request: WorkflowRequest) -> bool:
-    """구버전에서 같은 실행의 60분 모델을 완성한 경우에만 게시를 이어간다."""
-    if request.max_minutes != 60:
-        return False
-    record = job.read()
-    trained = record["steps"]["train"]
+def _legacy_request(record: dict, request: WorkflowRequest) -> bool:
     return (
-        record["id"] == job.id
+        request.max_minutes == 60
         and "scoring_version" not in record
         and "max_minutes" not in record["request"]
-        and trained["status"] in {"completed", "reused"}
-        and trained.get("message") == job.model_id
     )
+
+
+def _can_resume_publication(job: WorkflowRecord, record: dict) -> bool:
+    # 모델 저장 직후 중단되면 running의 메시지에는 마지막 진행률이 남는다.
+    # 실행 ID와 데이터는 checked_model에서, 산출물과 MLflow는 게시 전에 검증한다.
+    trained = record["steps"]["train"]
+    return record["id"] == job.id and (
+        trained["status"] == "running"
+        or (
+            trained["status"] in {"completed", "reused"}
+            and trained.get("message") == job.model_id
+        )
+    )
+
+
+def _legacy_publication(job: WorkflowRecord, request: WorkflowRequest) -> bool:
+    record = job.read()
+    return _legacy_request(record, request) and _can_resume_publication(job, record)
 
 
 def checked_model(
@@ -457,10 +468,9 @@ def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | No
 def train_workflow_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> None:
-    # run_stage가 완료 기록을 실행 중으로 덮기 전에 구버전 게시 재시도를 구분한다.
-    # 검증 실패 시에도 기존 모델과 완료 증거를 보존해 같은 ID로 다시 확인할 수 있다.
-    if (Path(request.models) / job.model_id).is_dir() and _legacy_publication(
-        job, request
+    # run_stage가 pending·failed까지 running으로 바꾸기 전에 원래 기록을 검사한다.
+    if (Path(request.models) / job.model_id).is_dir() and _legacy_request(
+        job.read(), request
     ):
         checked_model(job, request, datasets)
         return
@@ -608,7 +618,10 @@ def validate_and_publish(
             return False, str(folder)
         return False, str(publish_run(folder, Path(request.drive)))
 
-    return run_stage(job, "validate", work)
+    output = run_stage(job, "validate", work)
+    if job.read()["steps"]["train"]["status"] == "running":
+        job.update_step("train", status="reused", message=job.model_id)
+    return output
 
 
 def tune_workflow_settings(
@@ -730,16 +743,8 @@ def _pending_publication(
     if run.profile == request.profile:
         return None
     steps = record["steps"]
-    trained = steps["train"]
     finished = {"completed", "reused"}
-    # 모델 폴더 확정 직후 중단되면 running의 메시지에는 마지막 진행률이
-    # 남는다. 이때는 게시 검증에서 모델의 실제 실행 ID와 산출물을 확인한다.
-    completed = trained["status"] in finished and trained.get("message") == job.model_id
-    if (
-        record["id"] != job.id
-        or run.profile != previous.profile
-        or (not completed and trained["status"] != "running")
-    ):
+    if run.profile != previous.profile or not _can_resume_publication(job, record):
         raise ValueError("이전 피처 조합으로 학습을 완료한 기록이 일치하지 않습니다.")
 
     # 검증 실패 시 원래 품질·학습 완료 기록을 덮어쓰지 않는다.
@@ -786,10 +791,7 @@ def training_workflow(root: str, job_id: str) -> str:
     request = WorkflowRequest(**data["request"])
     pending = _pending_publication(job, request, data)
     if pending is not None:
-        output = validate_and_publish(job, *pending)
-        if data["steps"]["train"]["status"] == "running":
-            job.update_step("train", status="reused", message=job.model_id)
-        return output
+        return validate_and_publish(job, *pending)
     if request.settings is None and not (Path(request.models) / job.model_id).exists():
         # A legacy workflow reaching training for the first time needs a pinned
         # configuration for future retries, just like a newly created workflow.
