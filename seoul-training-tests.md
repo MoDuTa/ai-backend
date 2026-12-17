@@ -1,13 +1,20 @@
 # 서울 따릉이 모델 C 학습·검증 인수인계서
 
-2026-12-17 · v1.4 · F-PRED-02 · 서울 지도학습 · [PR #46](https://github.com/MoDuTa/ai-backend/pull/46) 병합본 `36f25ab` + 서울 로컬 변경분
+> **팀에서 어떤 실험을 끝냈고 무엇이 남았는지 확인하는 기록표입니다.**
+>
+> - Q01~Q03에서 재고 채점과 데이터 시점을 점검했습니다. 다음 과제는 Q04로, 비교할 대여소와 시각을 정하는 일입니다.
+> - 실험을 마치면 해당 번호에 실행 ID와 결과를 적으세요. 정상적으로 끝났어도 성능이 낮으면 채택하지 않은 이유를 따로 남기세요.
+
+처음 맡은 팀원은 [서울 모델 학습 시작 안내](docs/seoul/README.md)에서 환경과 용어를 확인한 뒤 [실험 진행표](docs/seoul/08-experiments.md)를 따라간다. 케이스별 판정과 실행 ID는 이 문서에 기록한다.
+
+2026-12-18 · v1.4 웹 실행 안내 · F-PRED-02 · 서울 지도학습 · [PR #46](https://github.com/MoDuTa/ai-backend/pull/46)과 서울 피처 포함 버전
 
 **서울 6개 모델 실험은 월별 생성과 학습에서 모두 최대 예측 시간 120분을 선택한다.** 기본값 60분으로 실행하면 모델 4개가 나온다. [PR의 구간 정의](https://github.com/MoDuTa/ai-backend/blob/36f25aba618fdad9e6dd8bd0dd00b498442622dd/src/ai_backend/training/prediction_horizons.py)를 기준으로 한다.
 
 | 사용 중인 코드 | 먼저 할 일 |
 | --- | --- |
-| `develop`의 PR #46 병합본만 사용 | 0-1의 기본 피처 학습으로 6개 모델 경로를 확인한다. 서울 추가 피처와 28일 경계 검사는 별도 변경분이다. |
-| 서울 로컬 변경분까지 사용 | 0-3에서 2025년 1월 조합 C의 입력 22열·정답 6종을 확인하고 7월에 반복한다. 6월과 12월에는 Q02에서 추정 0건의 실제 제외 건수를 확인한다. |
+| `develop`의 PR #46 병합본만 사용 | 상단의 최대 예측 시간을 120분으로 맞춰 모델 6개를 확인한다. 서울 추가 피처와 28일 경계 검사는 별도 변경분이다. |
+| 서울 피처가 포함된 코드 사용 | 웹에서 2025년 1월 조합 C의 입력 22열·정답 6종을 확인하고 7월에 반복한다. 6월과 12월에는 Q02에서 추정 0건의 실제 제외 건수를 확인한다. |
 
 **검증 범위** — 합성 자료로 30·60·120분 구간 경계와 추정 0건 처리를 검사한다. 서울 2025년 1월·7월의 T01 조합 C·F를 로컬에서 생성해 결측률과 정답 확보율을 확인했다. 연간 학습과 채점은 남아 있다. 팀원은 서울 피처와 추정 0건 v2 코드도 받아야 한다.
 
@@ -23,11 +30,11 @@
 
 구버전 8개 모델용 `horizon-120m/`은 보존한다. 이름을 바꾸거나 90분·8개 모델 실험을 이어서 실행하지 않는다. `120m-v2`는 예측 구간 구성의 버전이고, `estimated_zero_v2`는 서울의 추정 0건 처리 버전이다.
 
-- **인계 범위** — 작성 시점에 새 피처 코드와 이 문서는 로컬 변경 상태였다. 팀원이 같은 변경을 받은 뒤 아래 파일·등록 ID 검사를 먼저 한다. 공유 Drive에 데이터가 있어도 로컬 코드가 자동으로 갱신되지는 않는다.
+- **인계 범위** — 서울 피처가 포함된 팀 브랜치를 업데이트하고 공유 Drive를 연결한다. 팀 브랜치에 아직 올라오지 않은 변경이나 다른 PC의 로컬 학습셋은 자동으로 보이지 않는다.
 
 담당자 ______　검토자 ______　인계받은 커밋 ______　마지막 통과 케이스 ______　다음 작업 ______
 
-**바로가기**　[첫 실행](#0-첫-실행) · [진행표](#작업-목록과-진행-순서) · [피처 조합](#피처-조합과-입력-열-수) · [실데이터 점검](#실데이터-점검표) · [학습 명령](#lightgbm-학습-명령) · [인계 목록](#담당자-교체-시-인계할-내용)
+**바로가기**　[첫 실행](#0-첫-실행) · [진행표](#작업-목록과-진행-순서) · [피처 조합](#피처-조합과-입력-열-수) · [실데이터 점검](#실데이터-점검표) · [웹 학습](#lightgbm-웹-학습) · [인계 목록](#담당자-교체-시-인계할-내용)
 
 ## 0. 첫 실행
 
@@ -36,186 +43,30 @@
 | 항목 | 확인한 사실 | 다음 담당자의 확인 사항 |
 | --- | --- | --- |
 | 정제 입력 | 2022.01~2025.12의 10분 거래·정각 재고·0건 판정표 각 48개월, 평소 이용량 표 47개월 | 사용 월과 전후 월의 실제 파일·버전 확인 |
-| 단독 피처 | T4와 인접 날씨는 2025.01, P-F와 N-D는 2025.01·07 로컬 검증 | T01 통합본의 결측·정답 대조 완료. 새 기준으로 월별 재생성 및 입력 시점 검토 필요 |
+| 단독 피처 | T4와 인접 날씨는 2025.01, P-F와 N-D는 2025.01·07 로컬 검증 | 1·7월 기상 보완 후 T01·T02의 공통 입력과 정답을 대조했다. Q03 과거 입력 시점 통과. 운영 최초 수신 시각 별도 확인 |
 | 공유 학습셋 | 기존 공휴일·날씨 중심 조합 3종 중 추정 포함본은 `-estimated_zero_v1` | 새 조합용으로 다시 생성한다. v1 폴더 이름만 v2로 바꾸면 안 된다 |
 | 재고 평가 | 기존 모델로 2025.02 평가 경로 검증 완료 | 2025.07~12 고정 표본과 새 후보 비교는 미실행 |
-| 6개 모델 경로 | PR #46의 120분 코드·테스트 기준 | 실제 1·7월 T01 C·F 생성 완료. 나머지 월 생성·학습·채점 필요 |
+| 6개 모델 경로 | PR #46의 120분 코드·테스트 기준 | 2025.01·06·07·12 C·F × T01·T02 로컬 생성 완료. 나머지 월 생성·학습·채점 필요 |
 | 운영 입력 | 과거 거래로 T4·N-D 계산 가능 | 예측 시점까지 실제로 들어오는 대여·반납 건수와 지연은 미확인. 직전 거래 없이 실행되는 C도 유지한다 |
 
-검증 근거는 [서울 데이터 기록](seoul.md), 피처 이름과 열은 [서울 등록 파일](src/ai_backend/config/datasets.toml), 웹 조작은 [화면 검수 안내](Design.md), 환경 설정은 [README](README.md)를 참조한다. 아래 명령은 저장소 루트에서 같은 PowerShell 7 세션으로 실행한다. 웹으로 작업할 때는 `uv run --locked python -m ai_backend.ui.dashboard --drive-root "$drive"`로 시작해 서울의 데이터 목록·생성 → 학습 → 성능 검증 순으로 이동한다. 아래 예시의 `$sets`는 CLI에서 지정한 별도 폴더이므로 웹 기본 저장 위치와 구분한다. 웹 학습 탭 상단의 **최대 예측 시간**을 120분으로 맞춘다. 워크플로우와 원격 요청의 최대 예측 시간도 별도로 확인한다.
+### 웹에서 첫 실행
 
-### 0-1. 환경과 경로
+1. [웹 실행 준비](docs/seoul/README.md)에서 팀 브랜치 업데이트, `.env` 설정과 서버 실행을 진행한다. 상단에서 **서울 · 120분 · 모델 6개**를 고른다.
+2. **학습 → 학습셋 새로고침**에서 같은 위치의 조합 C에 2025.01과 07이 모두 있는지 확인한다. 이미 검증된 두 달이 있으면 재사용한다. 부족한 월만 [데이터 목록·생성](docs/seoul/04-dataset.md)에서 만든다.
+3. [첫 학습](docs/seoul/05-training.md)에서 학습 월 1월, 검증 시작·종료를 모두 7월로 두고 LightGBM 사용자 정의 5회로 확인한다. 실습 결과와 정식 비교 결과를 구분한다.
+4. **성능 검증 → 모델 목록**에서 실행 ID와 재고 표본 수를 확인한다. 재고 평가에는 [정각 재고와 거래 이력](docs/seoul/01-data-catalog.md)이 필요하다.
 
-공유 [Google Drive](https://drive.google.com/drive/folders/1tqFR4yVqzIp7RrRGCpyzcSGCxguBHKby)에서 **`raw`와 `processed`가 바로 아래 있는 `bike-ai`**를 지정한다. 각자 읽을 수 있는 마운트 경로를 쓴다. 결과와 임시 연산에는 여유 있는 로컬 SSD의 짧은 경로를 사용한다. 2025년 한 달은 약 1,230만 행이다. 첫 달에 실제 출력 크기와 임시 공간 사용량을 확인하고 기간을 늘린다.
+**자료 점검** · 조합 C의 입력은 22열, F는 65열이다. 정답은 6종이다. 기준판 ID와 예측 시각은 모델 입력 수에서 제외한다. 기존 2025.01의 피처 수는 12,340,512행이다. 달라졌다면 [월별 학습셋 점검](docs/seoul/04-dataset.md)의 입력 버전, 누락 일자, 정답 기준과 기상 보완 정책을 대조한다.
 
-```powershell
-git status -sb
-git log -1 --oneline
-uv sync --locked --python 3.13 --group dev
-if ($LASTEXITCODE -ne 0) { throw '환경 구성 실패' }
-$py = (Resolve-Path '.\.venv\Scripts\python.exe').Path
-$drive = Read-Host '공유 Drive의 bike-ai 절대 경로'
-$work = Read-Host '이번 실험 전용 로컬 작업 폴더 절대 경로'
-$sets = Join-Path $work 'sets'
-$sets120 = Join-Path $sets 'horizon-120m-v2'
-$models = Join-Path $work 'models'
-$env:MODUTA_SCRATCH_DIR = Join-Path $work 'temp'
-$env:MODUTA_OPERATOR_ID = Read-Host '팀 실행자 ID'
-$bike = Join-Path $drive 'processed\bike\seoul'
-if (-not (Test-Path -LiteralPath (Join-Path $bike 'station\station_weather_grid_snapshots.csv'))) {
-    throw 'bike-ai 경로와 Drive 연결을 확인하세요.'
-}
-New-Item -ItemType Directory -Force -Path $sets,$models,$env:MODUTA_SCRATCH_DIR | Out-Null
-Get-PSDrive -PSProvider FileSystem | Select-Object Name,Free
-```
-
-- 로컬 결과만 만들 때 아래 생성 CLI를 사용한다. 웹이나 Prefect는 공유 가능한 결과를 Drive에 게시할 수 있다. 학습 CLI는 `--drive-root` 또는 환경변수 `MODUTA_DRIVE_ROOT`가 있으면 모델 공유를 시도한다. 공유 전 실행자·데이터 버전·`local_only`를 확인한다.
-#### PR #46만으로 가능한 확인
-
-기존 환경에서 위 `$py`를 사용한다. 다음 검사에는 공유 Drive가 필요 없다.
-
-```powershell
-& $py -c "from ai_backend.training.prediction_horizons import PredictionHorizon; h=PredictionHorizon(120); assert h.model_count==6 and h.dataset_folder=='horizon-120m-v2'; print(h.target_columns)"
-if ($LASTEXITCODE -ne 0) { throw 'PR #46의 120분 코드 확인 필요' }
-& $py -m pytest -q tests/test_prediction_horizons.py tests/test_target_horizons.py
-if ($LASTEXITCODE -ne 0) { throw '구간·정답 검사 실패' }
-```
-
-공유 Drive에서 원본을 읽을 수 있으면 별도 작업 폴더에 기본 피처로 1월 학습·2월 검증을 진행한다. 전체 대여소 월별 작업이므로 여유 공간을 확인한다. `--features` 뒤에 값을 비워 기본 열만 생성한다. 이 결과는 피처 조합 C의 성능으로 보고하지 않는다.
-
-```powershell
-if ($env:MODUTA_DRIVE_ROOT) { throw '로컬 학습용 세션에서 자동 공유 설정을 확인하세요.' }
-foreach ($ym in @('2025-01','2025-02')) {
-    & $py -m ai_backend.features.build_monthly_dataset --drive-root $drive --output-dir $sets --region seoul --month $ym --max-minutes 120 --features
-    if ($LASTEXITCODE -ne 0) { throw "$ym 기본 학습셋 생성 실패" }
-}
-& $py -m ai_backend.training.train_model_c --dataset-dir $sets120 --models-dir $models --max-minutes 120 --profile features-base --train-months 2025-01 --validation-start 2025-02 --validation-end 2025-02 --algorithm lightgbm --rounds 5 --inventory-dir (Join-Path $bike 'inventory') --rental-dir (Join-Path $bike 'rental_10min') --run-title '서울-v1.4-120m-기본-경로확인'
-if ($LASTEXITCODE -ne 0) { throw '기본 피처 6개 모델 실행 실패' }
-```
-
-**기존 60분 자료 재사용** — 같은 피처·입력 버전의 월 폴더가 있으면 아래 명령으로 정답만 확장할 수 있다. 위 생성 절차와 둘 중 하나를 선택한다. `$sourceMonth`에는 60분 월 폴더를 지정한다. 피처를 독립 복사하므로 추가 공간이 필요하다. P-F·T4·N-D나 인접 날씨 처리 기준이 바뀌었다면 월별 생성부터 다시 한다.
-
-```powershell
-$sourceMonth = Read-Host '기존 60분 학습셋의 월 폴더 경로'
-& $py -m ai_backend.features.upgrade_targets --drive-root $drive --source-dir $sourceMonth --output-dir $sets --max-minutes 120
-if ($LASTEXITCODE -ne 0) { throw '정답 확장 실패. 원본 버전과 대상 경로 확인 필요' }
-```
-
-생성·확장과 Prefect CLI에는 `$sets`를 지정한다. 학습·튜닝 CLI에는 피처 조합의 바로 위 경로인 `$sets120`을 지정한다. 새 튜닝 실행에도 `--max-minutes 120`을 명시한다.
-
-#### 서울 통합본 추가 확인
-
-- [서울 인접 실황](src/ai_backend/features/seoul_weather.py), [P-F](src/ai_backend/preprocessing/rental_profile_pf.py), [T4](src/ai_backend/preprocessing/recent_usage_t4.py), [N-D](src/ai_backend/preprocessing/neighbor_usage_nd.py)가 없거나 다음 검사에서 ID가 누락되면 먼저 인계받은 코드 버전을 맞춘다.
-
-```powershell
-& $py -c "from ai_backend.features.registry import FEATURE_LABELS as f; from ai_backend.features.seoul_weather import WEATHER_POLICY; print(WEATHER_POLICY); print([f[k] for k in ('usual_pf','recent_t4','nd_sd','nd_od','nd_dc','pressure','srtm_elevation')])"
-if ($LASTEXITCODE -ne 0) { throw '서울 피처 코드 또는 등록 설정 누락' }
-& $py -m pytest -q tests/test_monthly_feature_selection.py tests/test_rental_status.py tests/test_inventory_benchmarks.py -k 'seoul_weather or pf_ or t4_ or nd_uses or split_guard or estimated_zero_guard or upgrade_retains or status_opt_in or inventory_baselines or pressure_hourly or srtm_optional'
-if ($LASTEXITCODE -ne 0) { throw '관련 테스트 실패. 실패한 테스트와 로그를 기록하세요.' }
-```
-
-### 0-2. 입력이 없을 때 찾을 위치
-
-경로는 `bike-ai/` 기준이다. `{월}`은 YYYY-MM, `{년}`은 YYYY다. 먼저 [월별 입력 판정](src/ai_backend/features/monthly_inputs.py)에서 해당 월의 파일과 의존 자료가 인정되는지 확인한다.
-
-| 용도 | 상대 경로 | 확인할 경계 |
-| --- | --- | --- |
-| 대여소·거치대 | `processed/bike/seoul/station/`의 `station_weather_grid_snapshots.csv`·`station_capacity_snapshots.csv` | 기준월 첫날과 게시 다음 날 중 늦은 날부터 적용 |
-| 거래·재고 | `processed/bike/seoul/rental_10min/{월}.parquet`·`processed/bike/seoul/inventory/{월}.parquet` | 거래 전월 마지막 1시간·다음 달 첫 110분, 검증 구간 안에서 다음 달 00시·01시 재고 확인 |
-| P-F·출퇴근 | 위 거래 이력 최대 112일 + `processed/bike/seoul/features/rental_profile/{월}.parquet` | P-F는 생성 중 계산한다. `commute`는 별도 프로필의 원본 버전과 근거 기준이 일치해야 한다 |
-| 공휴일·기상 | `raw/calendar/holiday/{년}.json`, `processed/weather/` 아래 `observation_hourly/`·`precipitation_type_hourly/`·`sea_level_pressure_hourly/` | 1월 1일 00시에는 전년 12월 31일 23시 관측도 필요 |
-| 고도 | `processed/bike/seoul/station_elevation/srtm/station_elevation.parquet` | NASA SRTM만 사용. 기준판·좌표 일치 및 유효 상태 확인 |
-| 추정 포함 정답 | `processed/bike/seoul/rental_status_10min/v1/{월}.parquet` | 서울 통합본에서 판정표 v1으로 정답 v2 생성 여부를 확인한다. 다음 달 거래가 있으면 해당 판정표도 확인 |
-| N-D | `processed/bike/seoul/mappings/` 아래 `sd/{월}.parquet`·`od/{월}.parquet`·`dc/{월}/neighbors.parquet` | 거래는 자기 대여소와 동일한 10분 집계 사용. SD는 기준판, OD·DC는 해당 월 이전 이력 사용 |
-
-#### T01 생성 전 입력 루트 분리
-
-기록 기준과 확인 기준은 같은 피처 조합명을 사용한다. 출력 폴더만 나누면 같은 정답이 만들어질 수 있다. 0-3 실행 **전에** 아래처럼 기준별로 빈 로컬 작업 폴더를 준비하고 0-1의 `$work`에 지정한다. 각 폴더의 `inputs/`에 위 표의 조합 C 입력과 재고 검증 자료를 `bike-ai/` 기준 상대 경로 그대로 복사한다. 이전 112일의 거래 이력, 월 경계 자료와 고도 출처 명세까지 같은 판본을 쓴다. 공유 Drive의 파일은 지우거나 이름을 바꾸지 않는다.
-
-| 실험 | 로컬 입력 예시 | `processed/bike/seoul/features/`에 둘 근거 |
-| --- | --- | --- |
-| T01-recorded | `T01-recorded/inputs/` | 아래 두 파일 모두 제외 |
-| T01-confirmed | `T01-confirmed/inputs/` | `station_operation_intervals.parquet`와 `rental_collection_intervals.parquet` 모두 포함 |
-
-두 근거를 모두 확보하지 못하면 confirmed 실험은 보류한다. 한 파일만 있어도 생성기는 기록 기준으로 처리하므로 아래 검사는 중단하도록 했다. `commute`용 `features/rental_profile/`은 복사하지 않고 각 입력에서 다시 만든다. 다음 명령은 0-1을 마친 뒤 실행한다.
-
-```powershell
-$t01Basis = 'recorded'  # 두 번째 실행은 별도 작업 폴더에서 'confirmed'
-if ($t01Basis -cnotin @('recorded','confirmed')) { throw 'T01 기준 확인 필요' }
-$drive = (Resolve-Path -LiteralPath (Join-Path $work 'inputs') -ErrorAction Stop).Path
-$bike = Join-Path $drive 'processed\bike\seoul'
-foreach ($file in @('station_operation_intervals.parquet','rental_collection_intervals.parquet')) {
-    $found = Test-Path -LiteralPath (Join-Path $bike "features\$file") -PathType Leaf -ErrorAction Stop
-    if ($found -ne ($t01Basis -eq 'confirmed')) { throw "$file 근거 구성 확인 필요" }
-}
-& $py -m ai_backend.preprocessing.rental_profile --drive-root $drive --from-month 2025-01 --to-month 2025-12
-if ($LASTEXITCODE -ne 0) { throw '출퇴근 프로필 생성 실패' }
-```
-
-이후 0-3에서 위 `$drive`를 유지하고 `--include-estimated-zeros` 없이 생성한다. 첫 달의 `manifest.json`에서 `target_basis`를 확인한 뒤 같은 입력 루트로 나머지 월을 생성한다. 학습 단계의 `$t01Basis`는 이 기준을 검사하는 값이다.
-
-#### Q02·T02 판정표 준비
-
-T02에 쓸 원본의 운영·수집 근거 두 파일을 먼저 확인한다. **둘 다 있으면 T01-confirmed, 하나라도 없으면 T01-recorded**와 비교한다. 원본에 하나만 있으면 기록 기준 로컬 사본에서 둘 다 제외한다. 짝이 되는 T01의 로컬 `inputs/`를 Q02와 T02에도 그대로 쓴다. 서로 다른 기준을 섞으면 확인된 빈 구간의 처리 때문에 `commute_net_inflow`까지 달라질 수 있다.
-
-Q02의 추정 포함 검사 전에는 이 로컬 입력에 맞춰 판정표 v1을 만든다. 공유본의 판정표를 그대로 복사하지 않는다. 대여소 기준판과 판정 월의 거래·정각 재고, 확보한 전월 거래와 다음 달 거래·재고까지 먼저 준비한다. 다음 달 거래가 월말 정답에 쓰이면 다음 달 판정표도 필요하다. 예를 들어 6월은 7월까지, 12월은 2026년 1월 거래가 있으면 그 달까지 준비한다.
-
-```powershell
-# 0-2에서 선택한 로컬 입력만 사용한다. 기존 판정표가 있으면 자동 교체하지 않는다.
-if ($drive -ne (Resolve-Path -LiteralPath (Join-Path $work 'inputs') -ErrorAction Stop).Path) { throw '로컬 입력 루트 확인 필요' }
-foreach ($ym in @('2025-06','2025-12')) {
-    $next = ([datetime]::ParseExact("$ym-01", 'yyyy-MM-dd', $null)).AddMonths(1).ToString('yyyy-MM')
-    $last = if (Test-Path -LiteralPath (Join-Path $drive "processed/bike/seoul/rental_10min/$next.parquet") -PathType Leaf -ErrorAction Stop) { $next } else { $ym }
-    & $py -m ai_backend.preprocessing.rental_status --drive-root $drive --from-month $ym --to-month $last
-    if ($LASTEXITCODE -ne 0) { throw "$ym 판정표 생성 실패" }
-}
-```
-
-T02를 12개월로 확장할 때는 나머지 월도 같은 기준으로 준비한다. 월별 생성기가 판정표의 `has_evidence`와 입력 체크섬을 거부하면 누락 자료와 근거 구성을 확인한 뒤 새 로컬 사본에서 다시 생성한다. T01에는 추정 옵션을 끄고 T02에만 `--include-estimated-zeros`를 추가한다.
-
-### 0-3. 서울 통합본으로 2025년 1월 조합 C 생성
-
-```powershell
-$A = @('holidays','weather','precipitation')
-$B = $A + @('month','season','weekend','capacity','usual_pf','commute')
-$C = $B + @('pressure','srtm_elevation')
-$D = $C + @('recent_t4')
-$F = $D + @('nd_sd','nd_od','nd_dc')
-$month = '2025-01'
-& $py -m ai_backend.features.build_monthly_dataset --drive-root $drive --output-dir $sets --region seoul --month $month --max-minutes 120 --features @C
-if ($LASTEXITCODE -ne 0) { throw "$month C 생성 실패" }
-```
-
-`--features`에는 선택 ID만 전달한다. 대여소·요일·시간대는 자동으로 붙는다. `@C`는 위 배열을 명령 인자로 펼치는 PowerShell 문법이다. 피처 옵션을 생략하면 이 문서의 C와 다른 기본 조합이 생성된다. 새 C·F는 기상·기압 정책을 구분하는 `-wx2-pa1`이 조합명에 붙는다. 이전 폴더를 옮기거나 이름을 바꾸지 말고 아래 명령으로 계산한 경로에 대상 월을 생성한다.
-
-```powershell
-$caseProfile = & $py -c "import sys; from ai_backend.features.dataset_catalog import feature_profile; print(feature_profile(tuple(sys.argv[1:])))" @C
-if ($LASTEXITCODE -ne 0) { throw '피처 조합명 확인 실패' }
-$folder = Join-Path (Join-Path $sets120 $caseProfile) $month
-$meta = Get-Content -LiteralPath (Join-Path $folder 'manifest.json') -Raw -Encoding utf8 | ConvertFrom-Json
-$q = Get-Content -LiteralPath (Join-Path $folder 'quality.json') -Raw -Encoding utf8 | ConvertFrom-Json
-$meta | Select-Object month,dataset_id,max_minutes,target_columns,feature_groups,target_basis,feature_rows,target_rows,weather_lag_minutes
-$q | Select-Object key_check,missing_feature_days,missing_target_days,matched_target_rows
-$q.feature_missing
-$q.target_coverage
-& $py -c "import sys,json; from pathlib import Path; import pyarrow.parquet as pq; from ai_backend.training.prediction_horizons import PredictionHorizon; folder=Path(sys.argv[1]); h=PredictionHorizon(120); m=json.loads((folder/'manifest.json').read_text(encoding='utf-8')); assert m['max_minutes']==120 and tuple(m['target_columns'])==h.target_columns; assert set(h.target_columns).issubset(pq.read_schema(folder/'targets.parquet').names)" $folder
-if ($LASTEXITCODE -ne 0 -or @($meta.target_columns).Count -ne 6) { throw '서울 6종 정답을 확인 필요.' }
-& $py -c "import sys; from pathlib import Path; from ai_backend.training.model_c_data import feature_columns; cols=feature_columns([Path(sys.argv[1])]); print(len(cols),cols); assert len(cols)==22" (Join-Path $folder 'features.parquet')
-if ($LASTEXITCODE -ne 0 -or $q.key_check -ne 'passed' -or $q.dataset_id -ne $meta.dataset_id) { throw '열 수, 키 또는 버전 불일치' }
-```
-
-1. `$folder`에 `features.parquet`·`targets.parquet`·`manifest.json`·`quality.json` 네 파일이 있어야 한다. 실제 모델 열 수는 `prediction_at_kst`와 `snapshot_month`를 제외한다. `station_no`는 모델 입력에 포함한다. 2025.01 기존 기준판의 피처 행 수는 12,340,512행이다. 다르면 누락 일자와 기준판 버전을 확인한다.
-2. `target_basis`가 선택한 T01 기준(기록 또는 확인)인지, `usual_pf.basis`가 `recorded_nonempty_pf_v1`인지 확인한다. 기상은 `weather_fallback.policy=seoul_hourly_repair_v2`, 기압은 `pressure_release.fallback=previous_hour_v1`을 사용한다. 예상하지 못한 누락 일자, 타깃 유효 건수 0, 열 전체 결측은 사유를 확인한 뒤 진행한다. `target_rows`와 타깃별 유효 건수는 다를 수 있다.
-3. `$month`를 `2025-07`로 바꾸고 생성·검사를 반복한다. 두 달에 `--features @F`도 따로 생성해 Q03을 진행한다. 이때 조합명 계산에도 `@F`를 사용하고 기대 열 수를 65로 바꾼다. F에는 T4와 세 N-D가 모두 들어 있다.
-4. Q02는 `2025-06`·`2025-12`의 C부터 확인한다. 각 월에 기본 명령과 `--include-estimated-zeros`를 추가한 명령을 한 번씩 실행한다. 추정 포함은 아래 Q02의 서울 통합 조건이 충족된 경우에만 실행한다. 후자의 폴더명은 `$caseProfile` 뒤에 `-estimated_zero_v2`가 붙는다. 이미 생성한 월은 입력 버전과 품질 확인 후 재사용한다. 재생성할 때는 새 출력 폴더를 지정하고 기존 결과를 보존한다.
+공용 폴더에서 운영·수집 근거를 임의로 빼거나 교체하지 않는다. 근거가 있는 월과 없는 월을 섞지 않는다. 기준별 로컬 사본을 분리하는 재현 절차는 저장소의 `docs/seoul/cli-reference.md`에 보관한다. 평소 웹 실습에서는 생략한다.
 
 ## 작업 목록과 진행 순서
 
 | 순서 | 작업 | 완료 기준 | 현재 상태 |
 | --- | --- | --- | --- |
 | 1 | Q01 재고 평가 | 2025.02 독립 집계와 일치, 중복·메모리 오류 0건 | 기존 60분 통과, 120분 별도 확인 |
-| 2 | Q02 추정 0건 경계 | 28일 경계 검사, 구버전 혼용 방지, 실제 제외 건수 확인 | 세 구간 코드 통합, 실데이터 제외 건수 확인 대기 |
-| 3 | Q03 입력 점검 | 2025.01·07 C·F의 월초·기준판 변경일·월말 대조 | 부분 확인. 7월 날씨와 원본 시각 검토 필요 |
+| 2 | Q02 추정 0건 경계 | 28일 경계 검사, 구버전 혼용 방지, 실제 제외 건수 확인 | 1·7월 단독 및 6·12월 반기 종료 기준 정답 검사 통과. 재고 평가 경계 별도 확인 |
+| 3 | Q03 입력 점검 | 2025.01·07 C·F의 월초·기준판 변경일·월말 대조 | 과거 입력 65열 대조 통과. 운영 수신 지연 별도 확인 |
 | 4 | Q04 표본 고정 | 2025.07~12 재고·거래 평가 키와 월별 건수·해시 저장 | 대기 |
 | 5 | B01·B02 기준선 | 재고 유지와 과거 순유입 기준을 전체 및 공통 키에서 구분 | 대기 |
 | 6 | T01·T02 정답 비교 | C 22열, LightGBM, 6개월 학습으로 추정 0건 채택 결정 | 대기 |
@@ -325,14 +176,14 @@ LightGBM의 기본 손실은 regression_l1이므로 제안한 regression을 명�
 
 - [x] **Q01 · 재고 평가 복구** — 2025.02를 대여소 200곳씩 나눠 처리한다. 정각 후보 수와 중복을 확인하고 시작·종료 재고가 모두 있는 키 수를 독립 SQL 집계와 대조한다.
 - [ ] **Q02 · 시간 경계 검사** — 각 구간의 종료 시각이 분할 경계 이하인 정답만 사용한다. 재고 종료 관측은 경계 미만이어야 한다. 학습과 검증을 나누고 각 연속 월 묶음의 끝을 따로 확인한다. 추정 0건의 추가 검사는 아래 실데이터 점검표에 따른다.
-- [ ] **Q03 · 입력 시점 검사** — 대여소 기준판은 게시 다음 날부터, 직전 실적은 예측 시각 미만, 실황·기압은 시각을 정각으로 내리고 1시간 전까지 사용한다. 예를 들어 07:40이면 06:00이다. OD·DC는 적용 월 직전 최대 12개월만 사용한다. 이웃 이용량은 현재 시각 직전의 실적만 사용한다.
+- [x] **Q03 · 입력 시점 검사** — 대여소 기준판은 게시 다음 날부터, 직전 실적은 예측 시각 미만, 실황·기압은 시각을 정각으로 내리고 1시간 전까지 사용한다. 예를 들어 07:40이면 06:00이다. OD·DC는 적용 월 직전 최대 12개월만 사용한다. 이웃 이용량은 현재 시각 직전의 실적만 사용한다.
 - [ ] **Q04 · 검증 표본 고정** — 2025.07~12 월별로 ① 60분·120분별 시작·종료 실측 재고 키 ② 그중 B02가 계산되는 세 방법 공통 키 ③ 여섯 타깃별 기록 기반 실측 키를 분리해 저장한다. 60분 이용량은 방향별 두 구간이 모두 실측인 키에서 평가한다. 120분은 세 구간이 모두 실측이어야 한다. 재고는 거래 정답으로 필터링하지 않는다. 월별 건수, 중복 0건, 파일 해시와 버전을 확인한다. 저이용·고이용 기준은 예비 학습 기간에서 정하고 고정한다.
 
 | ID | 실제 결과·건수 | 증빙 링크 | 판정·조치 |
 | --- | --- | --- | --- |
 | Q01 | 1,849,773건 일치, 중복·메모리 오류 0건 | 독립 집계와 대조 | 2025.02 통과 |
-| Q02 | 구간별 종료 경계와 추정 0건 28일 검사 | PR의 `tests/test_prediction_horizons.py` 및 로컬 [추정 검사](tests/test_rental_status.py) | 세 구간 회귀 검사와 실제 제외 건수 구분 |
-| Q03 | T01 C·F 공통 피처와 정답 전 행 일치 | [실데이터 기록](seoul.md) | 부분 확인. 7월 8일 보완 확인. 전체 월 재생성 필요 |
+| Q02 | 구간별 종료 경계와 추정 0건 28일 검사 | PR의 `tests/test_prediction_horizons.py` 및 로컬 [추정 검사](tests/test_rental_status.py) | 세 구간의 6·12월 실제 제외 건수와 경계 전후 판정 확인 |
+| Q03 | T01·T02 각각 C·F 공통 피처와 정답 전 행 일치 | [실데이터 기록](seoul.md) | 1·7월 전 행 일치. 7월 8일 16,266행 보완 확인 |
 | Q04 |  |  |  |
 
 ### Q01 실데이터 점검 기록 · 2026.12.16
@@ -377,6 +228,21 @@ LightGBM의 기본 손실은 regression_l1이므로 제안한 regression을 명�
 
 위 수치는 같은 원본 버전에서 대조할 참고값이다. 7월 전체 피처 후보는 12,353,472행이었다. 입력이 바뀌었다면 `source_versions`와 해당 월을 먼저 기록한다. 단독 검증 결과를 통합 검증 통과로 간주하지 않는다.
 
+### 2026-12-17 Q03 입력 시점 대조 결과
+
+2025년 1월·7월의 C·F × T01·T02 총 8개 파일 묶음과 생성 당시 입력 46개의 체크섬을 확인했다. T01·T02의 피처와 C·F의 공통 열이 전 행 일치했다. C의 공통 22열과 F의 추가 43열을 계산 규칙에 맞춰 독립적으로 대조했다. 아래 분모는 중복을 제외한 대여소·시각 수다.
+
+| 월 | 대조 행 | 기준판 교체일 | 직전 10·30·60분 기록 확보율 | 평소 이용량 각 열 결측률 | 불일치 |
+| --- | ---: | --- | --- | ---: | ---: |
+| 2025.01 | 12,340,512 | 1월 17일 | 18.41%·37.33%·52.00% | 2.90% | 0건 |
+| 2025.07 | 12,353,472 | 7월 29일 | 30.37%·53.17%·67.38% | 2.62% | 0건 |
+
+- 게시 다음 날 대여소·좌표·거치대·고도·SD 이웃이 전환됐다. 1452번은 1월 16일 23:50까지 거치대 65대, 17일 00:00부터 25대다.
+- T4와 N-D는 전월 말 거래부터 예측 시각 직전까지 합산했다. P-F와 출퇴근 순유입은 해당 월 이전 이력에서 계산했다. OD·DC는 저장된 매핑의 이력 범위와 적용 시점을 검사했고 원본 이동 순위나 상관계수는 재산출하지 않았다.
+- 실황·기압은 1시간 지연을 적용했다. 7월 8일 01시대 보완 16,266행은 00시·전날 23시 관측만으로 재현됐다. 달력과 공휴일은 KST와 저장된 특일 정보를 대조했다.
+
+이 PC의 `data/q03/report.md`, `columns.csv`, `samples.csv`에 근거를 남겼다. 이번 통과 판정은 과거 자료의 발생 시각과 가정한 공개 시차 기준이다. 실제 운영 시 거래의 최초 수신 시각과 지연은 별도 검증한다.
+
 **2026-12-17 통합 생성 결과** — T01은 추정 0건을 제외한다. 아래 비율은 학습 기간 경계를 적용하기 전, 각 월의 피처 전체 행을 기준으로 한다. C 22열과 F 65열의 공통 입력 및 정답이 모두 일치했다. F의 N-D 34열도 별도 검증본과 전 행 일치했다. 대여와 반납의 유효 행 수는 같은 구간에서 같다.
 
 | 월 | 조합당 행 수 | 0~30분 | 30~60분 | 60~120분 | 정답 6개 모두 |
@@ -384,7 +250,35 @@ LightGBM의 기본 손실은 regression_l1이므로 제안한 regression을 명�
 | 2025.01 | 12,340,512 | 3.96% | 3.96% | 1.32% | 47,271행 (0.38%) |
 | 2025.07 | 12,353,472 | 10.74% | 10.74% | 5.00% | 255,888행 (2.07%) |
 
-기존 학습셋의 7월 8일 01:00~01:50 KST 16,266행에서 기온이 −50°C이고 나머지 실황 4개 열은 NULL이다. 해당 시각에 쓰는 00시 실황에서 32개 중 30개 격자의 강수량·습도·풍속이 비었고 강수형태도 2개 격자에만 있었다. 새 정책으로 7월 8일 하루의 기상 피처를 재생성해 해당 16,266행의 보완과 다른 382,038행의 값 일치를 확인했다. 학습 전 월별 C·F를 같은 정책으로 다시 생성한다. 7월 공휴일명 전체 결측은 등록된 공휴일이 없어 정상이다. 이 검사는 T02의 28일 경계 검증이나 모델 성능 평가를 포함하지 않는다.
+기존 학습셋의 7월 8일 01:00~01:50 KST 16,266행에서 기온이 −50°C이고 나머지 실황 4개 열은 NULL이다. 해당 시각에 쓰는 00시 실황에서 32개 중 30개 격자의 강수량·습도·풍속이 비었고 강수형태도 2개 격자에만 있었다. 새 정책으로 7월 8일 하루의 기상 피처를 재생성해 해당 16,266행의 보완과 다른 382,038행의 값 일치를 확인했다. 7월 공휴일명 전체 결측은 등록된 공휴일이 없어 정상이다.
+
+### 2026-12-17 기상 보완 후 재생성 및 Q02 경계 대조
+
+커밋 `8c834ab` 기준으로 2025.01·07 C·F에 `seoul_hourly_repair_v2`를 적용해 T01과 T02를 각각 생성했다. 두 달 모두 실황 5종과 기압 결측은 0건이다. 기존 T01 대비 7월 8일의 16,266행에서만 기상값이 바뀌었다. C는 메모리 한도 때문에 대여소별로 나눠 생성했다. 이전 학습셋과 공유본은 유지했다.
+
+같은 월·조합의 T01과 T02에서 피처와 결측 위치가 모두 일치했고 기존 유효 정답의 변경은 0건이다. 기준별로 C와 F의 정답도 같다. 위 T01 표와 분모가 같다. 마지막 열에만 단독 월 종료와 28일 제한을 적용했다.
+
+| 월 | T02 0~30분 | T02 30~60분 | T02 60~120분 | T02 정답 6개 모두 | 단독 월 T02 정답 6개 모두 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2025.01 | 66.57% | 66.56% | 63.44% | 7,198,946행 (58.34%) | 781,029행 (6.33%) |
+| 2025.07 | 79.27% | 79.27% | 75.90% | 8,669,502행 (70.18%) | 1,124,678행 (9.10%) |
+
+**단독 월 검사**에서 마지막 추정 칸이 각 월 3일 23:50인 구간은 유지하고 4일 00:00인 구간부터 제외했다. 구간 종료 검사 통과 후 28일 규칙으로 추가 제외한 건수는 대여·반납 각 방향에서 구간 순서대로 1월 6,908,068·6,907,973·6,857,424건, 7월 7,610,223·7,610,167·7,851,641건이다. 원본에서 계산한 유효 건수와 `stage_month` 결과가 일치했다.
+
+**반기 종료일 적용** 시 각 반기의 첫 달인 1월·7월은 제외가 없었다. 이번 검사는 모델 학습과 성능 비교를 포함하지 않는다. 이 PC에서 `data/cf28/report.md`와 `data/cf28/boundary_check.csv`로 확인할 수 있다.
+
+### 2026-12-17 Q02 반기 마지막 달의 정답 검사
+
+2025년 6월과 12월에 C·F × T01·T02를 각각 생성하고 7월 1일과 다음 해 1월 1일 00:00 KST를 종료 시각으로 적용했다. 두 조합의 공통 피처·정답과 기존 T01 유효 정답을 대조했다. 원본 10분 실적과 판정표에서 다시 계산한 정답과 학습 전처리 결과의 불일치는 0건이다. 표의 제외 건수는 **6개 정답이 모두 유효한 행**에서 순차적으로 줄어든 수다. 개별 모델 학습에는 해당 구간이 유효한 행을 모두 사용한다.
+
+| 월 | 피처 행 | 최종 T01 | 생성 T02 | 종료 초과 제외 | 28일 추가 제외 | 최종 T02 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2025-06 | 11,949,120 | 342,123행 (2.86%) | 8,664,366행 (72.51%) | 22,375 | 7,736,433 | 905,558행 (7.58%) |
+| 2025-12 | 12,409,920 | 64,520행 (0.52%) | 8,107,623행 (65.33%) | 0 | 7,248,485 | 859,138행 (6.92%) |
+
+마지막 추정 칸이 6월 2일·12월 3일 23:50인 구간은 유지되고 다음 날 00:00부터 해당 추정 칸이 들어간 구간만 제외됐다. 기간 종료 검사 후 28일 규칙의 추가 제외 수는 각 방향에서 0~30·30~60·60~120분 순으로 6월 7,605,895·7,605,895·7,972,040건, 12월 7,742,701·7,742,701·7,728,165건이다. T01의 28일 추가 제외는 0건이다. 2026년 1월 10분 실적이 없어 연말을 넘기는 12월 정답은 생성 단계에서 이미 결측이다.
+
+이 PC의 `data/cf28_end/report.md`와 `data/cf28_end/boundary_check.csv`에 구간별 결과를 기록했다. 산출물 경로는 `data/cf28_end/datasets.csv`에서 확인한다. 이번 검사는 대여·반납 정답을 대상으로 했다. 정각 재고의 평가 경계, 나머지 월의 통합 학습과 성능 검증은 별도다.
 
 **Q04.** [재고 채점 코드](src/ai_backend/training/model_c_metrics.py)는 실행별 집계 결과를 만든다. 아래 공통 키 파일 저장과 다른 정답 기준의 고정 실측 재채점은 별도 분석 작업이다. 키가 다르면 화면에 표시된 두 MAE로 순위를 정하지 않는다.
 
@@ -411,7 +305,7 @@ Q 통과 후 검증 6개월에 동일한 재고 환산 규칙을 적용한다. B
 
 ## 3. 학습 정답 선택
 
-초기 설정 L과 피처 C를 고정한다. T02 원본에 운영·수집 근거가 모두 있으면 T01-confirmed와, 그 외에는 T01-recorded와 비교한다. 0-2에서 정한 동일 입력과 학습·검증 월을 사용하고 두 실행의 피처 열과 값이 일치하는지 확인한다. 월별 기본 보고서는 정답 표본이 다르므로 이용량 비교에는 Q04의 고정 실측 키로 별도 채점한 수치만 사용한다. T02에서 추정 근거가 부족한 칸은 결측으로 유지한다.
+초기 설정 L과 피처 C를 고정한다. T02 원본에 운영·수집 근거가 모두 있으면 T01-confirmed와, 그 외에는 T01-recorded와 비교한다. 같은 Drive 입력 판본과 학습·검증 월을 사용하고 두 실행의 피처 열과 값이 일치하는지 확인한다. 월별 기본 보고서는 정답 표본이 다르므로 이용량 비교에는 Q04의 고정 실측 키로 별도 채점한 수치만 사용한다. T02에서 추정 근거가 부족한 칸은 결측으로 유지한다.
 
 - [ ] **T01 · 추정 제외** — 운영·수집 근거가 없으면 기록 기준(`recorded`), 두 근거가 모두 있으면 확인 기준(`confirmed`)으로 구분한다. 같은 실험의 12개월은 모두 같은 기준이어야 한다. 여섯 타깃별 유효 학습 건수를 기록한다.
 - [ ] **T02 · 추정 0건 포함** — 세 구간의 Q02를 통과한 통합본에서만 옵션을 켜고 기존 실측 정답의 변경이 0건인지 확인한다. 추정값을 입력 피처로 사용하지 않는다. 저이용·고이용 대여소별 재고 오차도 비교한다.
@@ -424,58 +318,25 @@ Q 통과 후 검증 6개월에 동일한 재고 환산 규칙을 적용한다. B
 
 **결정 기록**　채택한 target_basis ______　선정 근거 ______　저이용 대여소 영향 ______
 
-### LightGBM 학습 명령
+### LightGBM 웹 학습
 
-T01의 구간 종료 경계와 Q03·Q04를 확인한 뒤, 0-3의 `$C`로 2025년 12개월을 모두 생성한 상태에서 실행한다. 아래는 T01용이며 T02는 세 구간의 28일 검사를 통과한 통합본에서만 `$caseId`를 변경한다. 0-3의 `$C` 배열을 그대로 유지한다. 모델 공유를 원하지 않으면 `MODUTA_DRIVE_ROOT`가 설정되지 않은 세션에서 실행한다.
+[학습 화면의 비교 설정](docs/seoul/05-training.md)을 따른다. T01과 T02는 각각 별도 실행으로 남긴다. **사용자 정의**에서 손실은 제곱오차(MSE), 반복은 120회, 나머지는 초기 설정 L로 맞춘다. **모델 선택 지표**는 MAE다. **실제 적용 설정**과 실행 요약의 6개 모델·학습 6개월·검증 6개월을 확인하고 **학습 시작**을 누른다. 결과는 실행 ID별로 기록한다.
 
-```powershell
-$caseId = 'T01'
-$t01Basis = 'recorded'  # T01에서만 사용. 운영·수집 확인 기준이면 'confirmed'
-if ($caseId -cnotin @('T01','T02')) { throw 'T01 또는 T02를 지정하세요.' }
-if ($caseId -eq 'T01' -and $t01Basis -cnotin @('recorded','confirmed')) { throw 'T01 기준을 확인하세요.' }
-$basisId = if ($caseId -eq 'T02') { 'estimated' } else { $t01Basis }
-$experiment = if ($caseId -eq 'T02') { 'T02' } else { "T01-$t01Basis" }
-$caseProfile = & $py -c "import sys; from ai_backend.features.dataset_catalog import feature_profile; print(feature_profile(tuple(sys.argv[2:]), include_estimated_zeros=sys.argv[1]=='T02'))" $caseId @C
-if ($LASTEXITCODE -ne 0) { throw '조합명 확인 실패' }
-if ($caseId -eq 'T02' -and -not $caseProfile.EndsWith('-estimated_zero_v2')) { throw '서울 v2 추정 경계 검사 필요' }
-$policies = & $py -c "import json,sys; from ai_backend.training import build_targets as t; from ai_backend.features.profile_versions import WEATHER_POLICY, PRESSURE_FALLBACK; print(json.dumps(dict(target=getattr(t, sys.argv[1].upper()+'_TARGET_BASIS'), weather=WEATHER_POLICY, pressure=PRESSURE_FALLBACK)))" $basisId
-if ($LASTEXITCODE -ne 0) { throw '정답 및 기상 기준 확인 실패' }
-$expected = $policies | ConvertFrom-Json -ErrorAction Stop
-$trainMonths = 1..6 | ForEach-Object { '2025-{0:D2}' -f $_ }
-foreach ($i in 1..12) {
-    $ym = '2025-{0:D2}' -f $i
-    $dir = Join-Path (Join-Path $sets120 $caseProfile) $ym
-    $m = Get-Content -LiteralPath (Join-Path $dir 'manifest.json') -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json
-    $q = Get-Content -LiteralPath (Join-Path $dir 'quality.json') -Raw -Encoding utf8 -ErrorAction Stop | ConvertFrom-Json
-    if ($m.max_minutes -ne 120 -or @($m.target_columns).Count -ne 6 -or $m.target_columns -notcontains 'target_rental_60_120' -or $m.target_columns -notcontains 'target_return_60_120') { throw "$ym 120분 정답 6종 확인 필요" }
-    if ($m.month -ne $ym -or $m.target_basis -cne $expected.target -or $m.dataset_id -ne $q.dataset_id -or $q.key_check -ne 'passed' -or $m.weather_fallback.policy -cne $expected.weather -or $m.pressure_release.fallback -cne $expected.pressure -or $m.usual_pf.basis -ne 'recorded_nonempty_pf_v1') {
-        throw "$ym 입력 또는 정답 기준 확인 필요"
-    }
-}
-$settings = Join-Path $work 'lightgbm-L.json'
-'{"objective":"regression","learning_rate":0.05,"num_leaves":63,"max_depth":8,"min_data_in_leaf":100,"feature_fraction":0.8,"bagging_fraction":0.8,"bagging_freq":1,"seed":42}' | Set-Content -LiteralPath $settings -Encoding utf8
-if ($env:MODUTA_DRIVE_ROOT) { throw '로컬 검증용 세션에서 MODUTA_DRIVE_ROOT 설정을 확인하세요.' }
-& $py -m ai_backend.training.train_model_c --dataset-dir $sets120 --max-minutes 120 --models-dir $models --profile $caseProfile --train-months @trainMonths --validation-start 2025-07 --validation-end 2025-12 --algorithm lightgbm --rounds 120 --settings $settings --selection-metric mae --inventory-dir (Join-Path $bike 'inventory') --rental-dir (Join-Path $bike 'rental_10min') --run-title "서울-v1.4-120m-$experiment-C-2025"
-if ($LASTEXITCODE -ne 0) { throw "$caseId 학습 실패" }
-```
-
-**중단 후 재개 확인** — 일반 학습은 같은 명령 끝에 `--resume`을 붙이거나 화면의 **이어서 학습**을 이용한다. 같은 PC·모델 저장 위치에서 데이터 버전, 피처, 기간, 최대 예측 시간, 알고리즘·설정과 공유 제한이 일치하는지 확인한다. 크기와 SHA-256이 맞는 완료 모델만 복원한다. 중단된 타깃은 첫 반복부터 학습한다. 최종 `manifest.json`의 `resumed_targets`와 모델 6개를 대조한다. 후보 탐색 도중의 모델은 이 방법으로 복원하지 않는다.
-
-T02는 추정 0건 3구간 검증 후 위 코드 첫 줄의 `$caseId`를 `'T02'`로 변경해 실행한다. T02에서는 `$t01Basis`를 무시한다. T01에서 `$t01Basis`는 생성된 정답을 검사하는 용도다. 생성기가 근거 파일에 따라 결정한 기준을 바꾸지는 않는다. 두 기준을 비교할 때는 0-2의 T01 입력 분리 절차에 따라 입력 루트와 출력 폴더를 각각 분리한다.
+중단 후에는 같은 PC에서 같은 데이터·기간·설정으로 **이어서 학습**을 누른다. 완료된 모델 중 체크섬이 맞는 항목만 복원된다. `resumed_targets`와 결과 파일 6개를 확인한다.
 
 ### 결과 확인과 재시도
 
 | 위치 | 확인할 내용 |
 | --- | --- |
-| `<작업 폴더>/models/run-*/manifest.json` | `run_id`, 실행자, `datasets`, `training_months`, `validation_months`, `feature_columns` 순서, `target_basis`, `max_minutes=120`, `prediction_intervals=[[0,30],[30,60],[60,120]]`, `training_rows`, `training_settings`와 `models`에 적힌 파일 6개 |
+| `data/models/model_c/run-*/manifest.json` | `run_id`, 실행자, `datasets`, `training_months`, `validation_months`, `feature_columns` 순서, `target_basis`, `max_minutes=120`, `prediction_intervals=[[0,30],[30,60],[60,120]]`, `training_rows`, `training_settings`와 `models`에 적힌 파일 6개 |
 | 같은 폴더 `metrics.json` | 주 지표 `overall.inventory_60.mae`와 `samples`, 월별 `monthly`, 재고 누락·조회 오류 `inventory_notes` |
 | `metrics.json` 확장 평가 | `overall.rental_0_120`·`return_0_120`·`inventory_120`의 MAE·RMSE·표본 수를 각각 확인한다 |
 | `inventory_comparison.overall` | `candidate_samples`·`observed_samples`는 전체 범위, `samples`는 B02까지 가능한 공통 범위다. 공통 범위의 `model_c`·`persistence`·`historical`을 비교한다. 후보 집계가 중단된 월과 전체의 후보 수·확보율은 `null`이다. |
 | `inventory_comparison_120.overall` | 동일한 항목을 120분 공통 표본에서 확인한다. 60분 결과와 표본 수를 합치지 않는다 |
-| `selection_score` | `--selection-metric mae`일 때 여섯 이용량 타깃 MAE의 평균이다. 한 타깃이라도 표본이 없으면 종합 점수는 산출하지 않는다. 60분 재고 MAE와 구분한다 |
-| 팀 공유 | 로컬 결과를 먼저 확인하고 공유 가능한 완성본만 게시한다. 공유 실행은 `bike-ai/models/horizon-120m-v2/<알고리즘>/run-*/`에서 찾는다. 팀원에게 Run ID·학습셋 ID와 결과 경로를 전달한다. 로컬 MLflow 링크만으로는 다른 PC에서 확인하기 어렵다 |
+| `selection_score` | 모델 선택 지표가 MAE일 때 여섯 이용량 타깃 MAE의 평균이다. 한 타깃이라도 표본이 없으면 종합 점수는 산출하지 않는다. 60분 재고 MAE와 구분한다 |
+| 팀 공유 | 웹에서 공유 가능한 완성본은 자동 게시될 수 있다. 게시 상태를 확인한다. 공유 실행은 `bike-ai/models/horizon-120m-v2/<알고리즘>/run-*/`에서 찾는다. 팀원에게 Run ID·학습셋 ID와 결과 경로를 전달한다. 로컬 MLflow 링크만으로는 다른 PC에서 확인하기 어렵다 |
 
-- 재고 표본이 0이면 `inventory_notes`와 `--inventory-dir`, 정각 키·대여소 번호, 해당 월 파일을 확인한다. 전체 실측은 있는데 공통 표본이 0이면 `--rental-dir`와 이전 56일의 완전한 시간 수를 확인한다.
+- 재고 표본이 0이면 `inventory_notes`와 Drive의 정각 재고 폴더, 정각 키·대여소 번호, 해당 월 파일을 확인한다. 전체 실측은 있는데 공통 표본이 0이면 Drive의 10분 거래 폴더와 이전 56일의 완전한 시간 수를 확인한다.
 - 입력 누락이나 해시 불일치가 발생하면 [입력 판정](src/ai_backend/features/monthly_inputs.py)과 기존 정제 기록을 먼저 대조한다. 기존 결과의 manifest를 수동 수정하지 않는다. 메모리·디스크 부족은 [저장 공간과 메모리 점검](README.md#메모리와-저장-모델-재검증)을 참고한다.
 
 ## 4. 알고리즘 4종 비교
@@ -612,7 +473,7 @@ H04 완료 후에만 성능을 확인한다. 2025년 하반기는 검증용으�
 
 ## 담당자 교체 시 인계할 내용
 
-- [ ] 동일한 코드 커밋·`uv.lock`과 실험 문서 버전, 실행자 ID, 케이스별 상태, 다음 실행 명령을 남긴다. 인증 키와 개인 PC의 절대 경로는 공유하지 않는다.
+- [ ] 동일한 코드 커밋·`uv.lock`과 실험 문서 버전, 실행자 ID, 케이스별 상태, 다음 화면과 실행 조건을 남긴다. 인증 키와 개인 PC의 절대 경로는 공유하지 않는다.
 - [ ] 월별 `dataset_id`·`source_versions`·`target_basis` 및 Q04 평가셋 ID와 키 해시를 남긴다. 모델 6개와 두 JSON, 실행 로그, 채택 근거와 제외한 후보를 연결한다.
 - [ ] 다음 담당자는 저장 모델을 다시 읽어 같은 입력의 여섯 예측값과 재고 환산을 대조한다. 2026년 평가를 이미 열람했다면 기간·시점·모델 버전을 명시한다.
 - [ ] 아래 양식을 케이스별로 복제한다. 다음 담당자에게 마지막 성공 단계와 재시도 범위, 미해결 문제를 전달한다.
