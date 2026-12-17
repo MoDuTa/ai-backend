@@ -105,10 +105,10 @@ class TrainingStore(JobStore):
                 raise ValueError(f"{month} 공유 학습셋의 체크섬이 없습니다.")
         return versions
 
-    def published(self, algorithm, run_id, expected):
+    def published(self, algorithm, run_id, expected, max_minutes=60):
         """동기화 폴더에 저장한 실행이 팀 Drive API에서도 동일한지 확인한다."""
         folder = self.root
-        for name in ("models", algorithm, run_id):
+        for name in (*PredictionHorizon(max_minutes).model_parts, algorithm, run_id):
             folder = self._folders(folder, re.escape(name)).get(name)
             if not folder:
                 return False

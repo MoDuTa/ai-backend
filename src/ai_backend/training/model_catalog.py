@@ -21,7 +21,10 @@ from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
     target_average,
 )
-from ai_backend.training.prediction_horizons import PredictionHorizon
+from ai_backend.training.prediction_horizons import (
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
+)
 from ai_backend.training.run_history import Operator
 from ai_backend.training.training_settings import ALGORITHM_LABELS as ALGORITHMS
 from ai_backend.training.tuning_comparison import comparison_model
@@ -287,13 +290,16 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
 
 
 def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun], int]:
-    roots = [(models_dir, "설정 모델 폴더")]
+    roots = [(models_dir, "설정 모델 폴더", None)]
     if drive is not None:
-        roots.insert(0, (drive / "models", "공유 Drive"))
+        for minutes in SUPPORTED_HORIZONS:
+            roots.insert(
+                0, (PredictionHorizon(minutes).model_root(drive), "공유 Drive", minutes)
+            )
     runs: dict[str, ModelRun] = {}
     seen: set[Path] = set()
     unavailable = 0
-    for root, source in roots:
+    for root, source, minutes in roots:
         for parent in (root, *(root / key for key in ALGORITHMS), root / "model_c"):
             for folder in parent.glob("run-*"):
                 if not folder.is_dir():
@@ -304,6 +310,8 @@ def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun
                 seen.add(path)
                 try:
                     run = read_model_run(folder, source)
+                    if minutes is not None and run.horizon.max_minutes != minutes:
+                        raise ValueError("공유 모델 경로와 예측 시간이 다릅니다.")
                     identity = run.identity
                 except (OSError, KeyError, TypeError, ValueError):
                     unavailable += 1
@@ -321,7 +329,9 @@ def artifacts_directory(folder: Path) -> Path:
 
 
 def saved_report(run: ModelRun) -> dict | None:
-    if report := read_report(run.artifact_dir / "metrics.json", run.profile):
+    if (
+        report := read_report(run.artifact_dir / "metrics.json", run.profile)
+    ) and report.get("max_minutes", 60) == run.horizon.max_minutes:
         return report
     for folder, expected_identity in run.report_fallbacks:
         try:
@@ -336,9 +346,11 @@ def saved_report(run: ModelRun) -> dict | None:
                 or read_json(manifest) != copy.manifest
             ):
                 continue
-            if (report := read_report(metrics, run.profile)) and file_versions(
-                paths
-            ) == versions:
+            if (
+                (report := read_report(metrics, run.profile))
+                and report.get("max_minutes", 60) == run.horizon.max_minutes
+                and file_versions(paths) == versions
+            ):
                 return report
         except (OSError, KeyError, TypeError, ValueError):
             continue
@@ -539,7 +551,7 @@ def evaluation_reports(
 ) -> dict[str, tuple[str, dict]]:
     roots = [models_dir]
     if drive is not None:
-        roots.insert(0, drive / "models")
+        roots.insert(0, run.horizon.model_root(drive))
     reports = {}
     for root in roots:
         evaluations = root / "evaluations"
@@ -586,6 +598,7 @@ def evaluation_reports(
                 )
                 if (
                     manifest.get("run_id") != folder.name
+                    or manifest.get("max_minutes", 60) != run.horizon.max_minutes
                     or not linked
                     or manifest.get("profile") != run.profile
                     or manifest.get("algorithm") != run.algorithm
@@ -595,7 +608,7 @@ def evaluation_reports(
             except (OSError, TypeError, ValueError):
                 continue
             report = read_report(artifacts / "metrics.json", run.profile)
-            if report:
+            if report and report.get("max_minutes", 60) == run.horizon.max_minutes:
                 # Reloaded evaluations must still belong to the baseline/Trial used to score them.
                 if "comparison_model" in report and report[
                     "comparison_model"

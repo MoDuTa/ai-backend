@@ -252,7 +252,10 @@ class Worker:
         if self.status.progress < 99:
             self._post("running", 99, "Drive 동기화 확인 중")
         if not self.store.published(
-            req.training.algorithm, self.active.run_id, self.active.checksums
+            req.training.algorithm,
+            self.active.run_id,
+            self.active.checksums,
+            req.training.max_minutes,
         ):
             return "sync"
         self._post(

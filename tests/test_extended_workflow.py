@@ -68,6 +68,11 @@ def test_extended_training_and_publishing(tmp_path, monkeypatch):
     )
     flow.train_workflow_model.fn(job, req, datasets)
     folder = Path(flow.validate_and_publish.fn(job, req, datasets))
+    from ai_backend.training.model_catalog import list_model_runs
+
+    assert folder.parent == drive / "models/horizon-120m-v2/lightgbm"
+    shared, unavailable = list_model_runs(tmp_path / "empty", drive)
+    assert not unavailable and [run.folder for run in shared] == [folder]
     model = read_model_run(folder, "공유 Drive")
     assert model.horizon.max_minutes == 120 and len(model.files) == 6
     export = read_run_export(folder)
@@ -128,6 +133,8 @@ def test_interrupted_six_model_bundle_resumes_then_scores_independent_month(
     assert model.manifest["resumed_targets"] == list(horizon.targets[:5])
     assert len(model.files) == 6
     assert model.manifest["prediction_intervals"] == [[0, 30], [30, 60], [60, 120]]
+    drive = tmp_path / "drive"
+    drive.mkdir()
     result = evaluate_saved_model(
         model,
         datasets,
@@ -135,7 +142,32 @@ def test_interrupted_six_model_bundle_resumes_then_scores_independent_month(
         "2024-03",
         evaluation_kind="independent_test",
         tracking_dir=tmp_path / "tracking",
+        record_to=models,
+        share_drive=drive,
     )
+    from ai_backend.training.model_catalog import evaluation_reports
+
+    assert not result["record_warning"]
+    shared = (
+        drive
+        / "models/horizon-120m-v2/evaluations"
+        / model.identity
+        / result["evaluation_id"]
+    )
+    assert (shared / "artifacts/metrics.json").is_file()
+    assert not (drive / "models/evaluations").exists()
+    assert evaluation_reports(model, tmp_path / "empty", drive)
     assert result["max_minutes"] == 120
     assert result["overall"]["rental_0_120"]["samples"] == 7
     assert result["overall"]["return_0_30"]["samples"] == 16
+
+
+def test_shared_model_roots_are_disjoint(tmp_path):
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    assert PredictionHorizon(30).model_root(tmp_path) == tmp_path / "models/horizon-30m"
+    assert PredictionHorizon(60).model_root(tmp_path) == tmp_path / "models"
+    assert (
+        PredictionHorizon(120).model_root(tmp_path)
+        == tmp_path / "models/horizon-120m-v2"
+    )

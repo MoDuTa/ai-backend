@@ -452,7 +452,8 @@ def test_drive_request_uses_120_minute_inputs_and_checks_all_six_artifacts(pc):
     }
     request = submit(pc, max_minutes=120)
     assert pc.poll() == "sync"
-    folder = pc.drive / "models/lightgbm" / pc.active.run_id
+    folder = pc.drive / "models/horizon-120m-v2/lightgbm" / pc.active.run_id
+    assert not (pc.drive / "models/lightgbm" / pc.active.run_id).exists()
     model = read_model_run(folder, "Drive")
     assert tuple(model.files) == horizon.targets
     pc.store.sync_folder(pc.drive / "models")

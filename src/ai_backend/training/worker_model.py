@@ -98,7 +98,9 @@ def publish(request: Request, folder: Path, drive: Path) -> dict[str, str]:
         or model.manifest.get("run_id") != folder.name
     ):
         raise ValueError("저장된 모델의 학습 조건이 요청과 다릅니다.")
-    remote = inside(drive, drive / "models" / spec.algorithm / folder.name)
+    remote = inside(
+        drive, model.horizon.model_root(drive) / spec.algorithm / folder.name
+    )
     files = artifacts_to_publish(folder, False)
     expected = {"run.json": checksum(inside(folder, folder / "run.json"))}
     for file in files:

@@ -32,6 +32,14 @@ class PredictionHorizon:
     def dataset_folder(self) -> str | None:
         return None if self.max_minutes == 60 else f"horizon-{self.storage_key}"
 
+    @property
+    def model_parts(self) -> tuple[str, ...]:
+        """구버전 카탈로그가 확장 모델을 기본 4개 모델로 오인하지 않도록 분리한다."""
+        return ("models", self.dataset_folder) if self.dataset_folder else ("models",)
+
+    def model_root(self, drive):
+        return drive.joinpath(*self.model_parts)
+
     def dataset_root(self, root):
         """기본 학습셋은 기존 폴더를 유지하고 확장 학습셋만 별도로 둔다."""
         return root / self.dataset_folder if self.dataset_folder else root
