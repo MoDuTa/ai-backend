@@ -108,10 +108,15 @@ class StockErrors:
     absolute: float = 0.0
     squared: float = 0.0
     signed: float = 0.0
+    within_one: int = 0
+    within_two: int = 0
 
     def add(self, residuals: np.ndarray) -> None:
         self.samples += len(residuals)
-        self.absolute += float(np.abs(residuals).sum())
+        absolute = np.abs(residuals)
+        self.absolute += float(absolute.sum())
+        self.within_one += int(np.count_nonzero(absolute <= 1))
+        self.within_two += int(np.count_nonzero(absolute <= 2))
         self.squared += float(np.square(residuals).sum())
         self.signed += float(residuals.sum())
 
@@ -120,12 +125,16 @@ class StockErrors:
         self.absolute += other.absolute
         self.squared += other.squared
         self.signed += other.signed
+        self.within_one += other.within_one
+        self.within_two += other.within_two
 
     def report(self) -> dict:
         return {
             "samples": self.samples,
             "mae": self.absolute / self.samples if self.samples else None,
             "rmse": (self.squared / self.samples) ** 0.5 if self.samples else None,
+            "within_1_pct": 100 * self.within_one / self.samples if self.samples else None,
+            "within_2_pct": 100 * self.within_two / self.samples if self.samples else None,
             "bias": self.signed / self.samples if self.samples else None,
         }
 

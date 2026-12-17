@@ -8,6 +8,7 @@ import pytest
 
 from ai_backend.training.inventory_benchmarks import (
     InventoryScores,
+    StockErrors,
     compare_methods,
     load_history,
 )
@@ -17,8 +18,9 @@ from ai_backend.ui.model_c_results import monthly_mae_series
 
 
 def test_inventory_baselines_share_only_observed_historical_rows(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
+    monkeypatch.setattr("ai_backend.training.model_c_metrics.INVENTORY_BATCH_STATIONS", 1)
     rentals, inventory = (tmp_path / name for name in ("flows", "stock"))
     rentals.mkdir()
     inventory.mkdir()
@@ -47,8 +49,11 @@ def test_inventory_baselines_share_only_observed_historical_rows(
             """
             SELECT station_no, ts::TIMESTAMP AS observed_at_kst, stock_count
             FROM (VALUES ('1','2024-03-01 07:00', 10), ('1','2024-03-01 08:00', 6),
+                         ('1','2024-03-01 07:30', 99), ('1','2024-03-01 08:00', 6),
                          ('2','2024-03-01 07:00', 5), ('2','2024-03-01 08:00', 0),
                          ('3','2024-03-01 07:00', 20), ('3','2024-03-01 08:00', 18),
+                         ('4','2024-03-01 08:00', 2), ('4','2024-03-01 08:00', 3),
+                         ('4','2024-03-01 09:00', 2),
                          ('4','2024-03-01 07:00', 2)) observations(station_no, ts, stock_count)
             """
         ).write_parquet(str(inventory / "2024-03.parquet"))
@@ -119,12 +124,24 @@ def test_inventory_baselines_share_only_observed_historical_rows(
     assert report["model_c"]["mae"] == 1.5
     assert report["model_c"]["rmse"] == pytest.approx(2.5**0.5)
     assert report["model_c"]["bias"] == 1.5
+    assert report["model_c"]["within_1_pct"] == 50
+    assert report["model_c"]["within_2_pct"] == 100
     assert report["persistence"]["mae"] == 4.5
     assert report["historical"]["mae"] == 0.5
     assert report["improvement_pct"]["persistence"] == pytest.approx(200 / 3)
     assert report["improvement_pct"]["historical"] == -200
     assert scores.periods["morning"]["model_c"].samples == 2
     assert scores.periods["overnight"]["model_c"].samples == 0
+
+
+def test_hit_rates_pool_unrounded_errors_across_months() -> None:
+    first, second = StockErrors(), StockErrors()
+    assert first.report()["within_1_pct"] is None
+    first.add(np.array([-1.0, 1.01, 2.0]))
+    second.add(np.array([-2.01]))
+    first.merge(second)
+    assert first.report()["within_1_pct"] == 25
+    assert first.report()["within_2_pct"] == 75
 
 
 def test_perfect_baseline_has_no_relative_improvement() -> None:

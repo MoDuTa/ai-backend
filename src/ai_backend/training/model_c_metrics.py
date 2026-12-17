@@ -34,6 +34,7 @@ from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionH
 FLOW_TARGETS = (*TARGETS, "rental_0_60", "return_0_60")
 METRICS = (*FLOW_TARGETS, "inventory_60")
 SELECTION_METRICS = ("mae", "mse", "rmse")
+INVENTORY_BATCH_STATIONS = 200
 INVENTORY_TIMES = """
     x.prediction_at_kst >= ?::DATE AND x.prediction_at_kst < ?::DATE
     AND x.prediction_at_kst < ?::DATE - INTERVAL '60 minutes'
@@ -190,19 +191,33 @@ def score_inventory(
     following = month_end(month)
     first = date.fromisoformat(f"{month}-01")
     times = [first, following, cutoff]
-    [(counts, largest)] = db.execute(
+    # 대여소별로 나눠 정각 키 중복 검사와 재고 결합 시의 최대 메모리를 제한한다.
+    stations = db.execute(
         f"""
-        SELECT coalesce(sum(rows), 0), max(rows) FROM (
-            SELECT count(*) AS rows
-            FROM read_parquet(?) x WHERE {times_filter}
-            GROUP BY x.station_no, x.prediction_at_kst
-        )
+        SELECT DISTINCT station_no FROM read_parquet(?) x
+        WHERE {times_filter} ORDER BY station_no
         """,
         [str(feature_source), *times],
     ).fetchall()
-    if largest and largest > 1:
-        raise ValueError(f"{month} 재고 평가에 중복 대여소·정각 키가 있습니다.")
-    scores.candidates = counts
+    if stations and stations[-1][0] is None:
+        raise ValueError(f"{month} 재고 평가에 대여소 번호가 없는 행이 있습니다.")
+    ranges = [
+        (stations[i][0], stations[min(i + INVENTORY_BATCH_STATIONS, len(stations)) - 1][0])
+        for i in range(0, len(stations), INVENTORY_BATCH_STATIONS)
+    ]
+    scores.candidates = 0
+    for lo, hi in ranges:
+        counts, unique = db.execute(
+            f"""
+            SELECT count(*), count(DISTINCT (station_no, prediction_at_kst))
+            FROM read_parquet(?) x
+            WHERE {times_filter} AND station_no BETWEEN ? AND ?
+            """,
+            [str(feature_source), *times, lo, hi],
+        ).fetchall()[0]
+        if counts != unique:
+            raise ValueError(f"{month} 재고 평가에 중복 대여소·정각 키가 있습니다.")
+        scores.candidates += counts
     if inventory_dir is None or not (inventory_dir / f"{month}.parquet").is_file():
         return
     # 종료 재고는 시점 관측값이다. 다음 달 00:00은 평가 기간 내부의 월 경계에만 사용한다.
@@ -222,47 +237,63 @@ def score_inventory(
         else ""
     )
     history_projection = "h.net_returns" if use_history else "NULL::DOUBLE"
-    batches = db.sql(
-        f"""
-        WITH stock AS (
-            SELECT station_no, observed_at_kst, max(stock_count) AS stock_count
-            FROM read_parquet(?)
-            WHERE observed_at_kst >= ?::DATE AND observed_at_kst <= ?::DATE + INTERVAL '{minutes - 60} minutes'
-              AND observed_at_kst < ?::DATE AND stock_count >= 0
-            GROUP BY station_no, observed_at_kst HAVING count(DISTINCT stock_count) = 1
+    # 재고를 두 번 조인하면 같은 대여소의 시각 조합이 중간 결과로 불어날 수 있다.
+    # 시간 범위 창으로 종료 시각이 정확히 일치하는 관측만 짝으로 쓴다.
+    for lo, hi in ranges:
+        batches = db.sql(
+            f"""
+            WITH stock AS (
+                SELECT station_no, observed_at_kst, max(stock_count) AS stock_count
+                FROM read_parquet(?)
+                WHERE observed_at_kst >= ?::DATE AND observed_at_kst <= ?::DATE + INTERVAL '{minutes - 60} minutes'
+                  AND observed_at_kst < ?::DATE AND stock_count >= 0
+                  AND observed_at_kst = date_trunc('hour', observed_at_kst)
+                  AND station_no BETWEEN ? AND ?
+                GROUP BY station_no, observed_at_kst HAVING min(stock_count) = max(stock_count)
+            ), paired AS (
+                SELECT station_no, observed_at_kst, stock_count,
+                       max(stock_count) OVER seq AS end_stock
+                FROM stock WINDOW seq AS (
+                    PARTITION BY station_no ORDER BY observed_at_kst
+                    RANGE BETWEEN INTERVAL '{minutes} minutes' FOLLOWING
+                              AND INTERVAL '{minutes} minutes' FOLLOWING
+                )
+            )
+            SELECT {features.fields}, s0.stock_count, s0.end_stock,
+                   {history_projection}, hour(x.prediction_at_kst)
+            FROM read_parquet(?) x
+            JOIN paired s0 ON s0.station_no=x.station_no
+                AND s0.observed_at_kst=x.prediction_at_kst
+                AND s0.end_stock IS NOT NULL
+            {features.joins}
+            {history_join}
+            WHERE {times_filter} AND x.station_no BETWEEN ? AND ?
+            """,
+            params=[
+                files,
+                first,
+                following,
+                cutoff,
+                lo,
+                hi,
+                str(feature_source),
+                *times,
+                lo,
+                hi,
+            ],
         )
-        SELECT {features.fields}, s0.stock_count, s1.stock_count,
-               {history_projection}, hour(x.prediction_at_kst)
-        FROM read_parquet(?) x
-        JOIN stock s0 ON s0.station_no=x.station_no
-            AND s0.observed_at_kst=x.prediction_at_kst
-        JOIN stock s1 ON s1.station_no=x.station_no
-            AND s1.observed_at_kst=x.prediction_at_kst + INTERVAL '{minutes} minutes'
-        {features.joins}
-        {history_join}
-        WHERE {times_filter}
-        """,
-        params=[
-            files,
-            first,
-            following,
-            cutoff,
-            str(feature_source),
-            *times,
-        ],
-    )
-    for batch in batches.to_arrow_reader(BATCH_ROWS):
-        estimates = nonnegative_estimates(features, batch)
-        current = batch.column(features.count).to_numpy(zero_copy_only=False)
-        actual = batch.column(features.count + 1).to_numpy(zero_copy_only=False)
-        estimate = current.astype(np.float64)
-        for direction, sign in (("return", 1), ("rental", -1)):
-            for start, end in PredictionHorizon(minutes).intervals:
-                estimate += sign * estimates[f"{direction}_{start}_{end}"]
-        expected = np.maximum(estimate, 0)
-        changes = batch.column(features.count + 2).to_numpy(zero_copy_only=False)
-        hours = batch.column(features.count + 3).to_numpy(zero_copy_only=False)
-        scores.add(current, actual, expected, changes, hours)
+        for batch in batches.to_arrow_reader(BATCH_ROWS):
+            estimates = nonnegative_estimates(features, batch)
+            current = batch.column(features.count).to_numpy(zero_copy_only=False)
+            actual = batch.column(features.count + 1).to_numpy(zero_copy_only=False)
+            estimate = current.astype(np.float64)
+            for direction, sign in (("return", 1), ("rental", -1)):
+                for start, end in PredictionHorizon(minutes).intervals:
+                    estimate += sign * estimates[f"{direction}_{start}_{end}"]
+            expected = np.maximum(estimate, 0)
+            changes = batch.column(features.count + 2).to_numpy(zero_copy_only=False)
+            hours = batch.column(features.count + 3).to_numpy(zero_copy_only=False)
+            scores.add(current, actual, expected, changes, hours)
 
 
 def cache_predictions(db, folder: Path, original: Path, staged: Path, load, targets):

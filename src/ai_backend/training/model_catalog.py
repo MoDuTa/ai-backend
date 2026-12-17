@@ -369,7 +369,7 @@ def read_report(path: Path, profile: str) -> dict | None:
             if type(samples) is not int or samples < 0:
                 raise ValueError(f"검증 행 수가 올바르지 않습니다. {key}")
             values = {"samples": samples}
-            for metric_name in ("mae", "mse", "rmse", "bias"):
+            for metric_name in ("mae", "mse", "rmse", "bias", "within_1_pct", "within_2_pct"):
                 if metric_name != "mae" and metric_name not in metric:
                     continue
                 value = finite_value(metric.get(metric_name))
@@ -493,7 +493,8 @@ def read_inventory_comparison(report: object) -> dict | None:
                 "samples": sample_count(row[method]["samples"]),
                 **{
                     metric: finite_value(row[method][metric])
-                    for metric in ("mae", "rmse", "bias")
+                    for metric in ("mae", "rmse", "bias", "within_1_pct", "within_2_pct")
+                    if not metric.endswith("_pct") or metric in row[method]
                 },
             }
             for method in METHODS
