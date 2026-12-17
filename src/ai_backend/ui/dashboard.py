@@ -41,10 +41,12 @@ from ai_backend.training.train_model_c import (
 from ai_backend.training.training_settings import RUN_TITLE_LIMIT
 from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.ui.collection_workspace import collection_workspace
+from ai_backend.ui.connection import RECONNECT_SECONDS, logger, watch_connection
 from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
 from ai_backend.ui.simulation_workspace import simulation_workspace
+from ai_backend.ui.tab_state import TabState
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob, TrainingStatus
 from ai_backend.ui.training_months import (
     MonthDraft,
@@ -192,12 +194,20 @@ def dashboard(
     tuning_dir: Path = Path("data/optuna"),
     *,
     training_job: TrainingJob | None = None,
+    state: TabState | None = None,
 ) -> None:
     training_job = training_job if training_job is not None else TrainingJob()
+    watch_connection()
     ui.colors(primary=PRIMARY)
     ui.add_head_html(STYLE)
+    configured = str(drive or "")
+    if state and state.string("configured") != configured:
+        state.values.clear()
+    if state and isinstance(state.values.get("drive"), str):
+        drive = Path(state.string("drive")) if state.string("drive") else None
     source_root = drive
-    selected_dataset_root = output_dir.resolve()
+    initial_horizon = PredictionHorizon(state.horizon_minutes() if state else 60)
+    selected_dataset_root = initial_horizon.dataset_root(output_dir.resolve())
     selection: Selection | None = None
     selected_profile: str | None = None
     display_profile = "미선택"
@@ -205,7 +215,32 @@ def dashboard(
     label_request = 0
     dataset_sources: dict[str, dict[str, dict[str, tuple[Path, Path]]]] = {}
     month_draft = MonthDraft()
-    settings = TrainingSettingsState()
+    pending_shared: tuple[Path, str, MonthDraft] | None = None
+
+    def saved_months(tab: TabState) -> MonthDraft:
+        return MonthDraft(
+            set(tab.months("checked")),
+            tab.string("year"),
+            tab.string("start"),
+            tab.string("end"),
+        )
+
+    def shared_selection():
+        if month_draft.checked or month_draft.start or month_draft.end:
+            return None  # 장애 중 선택한 로컬 월을 우선한다.
+        return pending_shared
+
+    try:
+        settings = TrainingSettingsState.from_tab(state.values if state else {})
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("학습 설정 복원 실패")
+        settings = TrainingSettingsState()
+        ui.notify(
+            "저장한 학습 설정이 유효하지 않아 기본값으로 열었습니다.", type="warning"
+        )
+    settings.model_count = initial_horizon.model_count
+    if state and state.values.get("reload_trial"):
+        ui.notify("추천 설정은 원본 Study에서 Trial을 다시 선택하세요.", type="warning")
     busy = False
     displayed_job_busy = False
     submitted_training: Task[None] | None = None
@@ -232,7 +267,27 @@ def dashboard(
     def set_source(
         root: Path | None, region: str, labels: dict[str, str] | None
     ) -> None:
-        nonlocal source_root, label_request
+        nonlocal source_root, label_request, pending_shared
+        if root is None and labels is not None:
+            current = catalog_snapshot()
+            horizon = PredictionHorizon(minutes.value)
+            if current:
+                pending_shared = None  # 사용자가 직접 연결 해제
+            elif (
+                source_root
+                and selected_profile
+                and selected_dataset_root != horizon.dataset_root(output_dir.resolve())
+            ):
+                pending_shared = (selected_dataset_root, selected_profile, month_draft)
+            elif source_root and state and current is None:
+                # 장애 중 페이지까지 다시 열면 공유 목록이 처음부터 비어 있을 수 있다.
+                path = horizon.dataset_root(shared_training_dir(source_root).resolve())
+                if state.string("location") == str(path) and state.string("profile"):
+                    pending_shared = (
+                        path,
+                        state.string("profile"),
+                        saved_months(state),
+                    )
         label_request += 1
         changed = root != source_root
         source_root = root
@@ -271,7 +326,7 @@ def dashboard(
                         n: f"{n}분 · 모델 {PredictionHorizon(n).model_count}개"
                         for n in SUPPORTED_HORIZONS
                     },
-                    value=60,
+                    value=initial_horizon.max_minutes,
                     label="최대 예측 시간",
                 )
                 .props("outlined dense")
@@ -306,7 +361,7 @@ def dashboard(
         restored_months: MonthDraft | None = None,
     ) -> None:
         nonlocal selected_dataset_root, selected_profile, display_profile, month_draft
-        nonlocal profile_picker, label_request
+        nonlocal profile_picker, label_request, pending_shared
         label_request += 1
         horizon = PredictionHorizon(minutes.value)
         local = horizon.dataset_root(output_dir.resolve())
@@ -324,6 +379,22 @@ def dashboard(
         dataset_sources.update(
             (path, groups) for path, (_, groups) in locations.items()
         )
+        if (
+            state
+            and profile_picker is None
+            and selected_profile is None
+            and profile is None
+        ):
+            path, key = state.string("location"), state.string("profile")
+            if key in dataset_sources.get(path, {}):
+                location, profile = path, key
+                restored_months = saved_months(state)
+        if shared is not None and pending_shared:
+            if saved := shared_selection():
+                path, key, draft = saved
+                if path == shared and key in dataset_sources.get(str(shared), {}):
+                    location, profile, restored_months = str(shared), key, draft
+            pending_shared = None
         if location is None and local_data.local_profile(profile):
             # 직전에 공유본을 보던 중이어도 새 고도 학습셋은 로컬 목록에서 선택한다.
             location = str(local)
@@ -715,13 +786,14 @@ def dashboard(
         .classes("w-full dashboard-panels")
     ):
         with ui.tab_panel(catalog_tab):
-            dataset_workspace(
+            catalog_snapshot = dataset_workspace(
                 drive,
                 output_dir,
                 region_field,
                 training_datasets.refresh,
                 set_source,
                 horizon_field=minutes,
+                state=state,
             )
         with (
             ui.tab_panel(training_tab).mark("training-panel"),
@@ -843,7 +915,9 @@ def dashboard(
                     selection_metric = (
                         ui.select(
                             {key: key.upper() for key in SELECTION_METRICS},
-                            value="mae",
+                            value=state.string("metric")
+                            if state and state.string("metric") in SELECTION_METRICS
+                            else "mae",
                             label="모델 선택 지표",
                             on_change=update_summary,
                         )
@@ -851,7 +925,7 @@ def dashboard(
                         .classes("w-full")
                     )
                     ui.label(
-                        "네 대여·반납 타깃의 점수를 각각 계산한 뒤 같은 비중으로 평균냅니다. 낮을수록 좋습니다."
+                        "선택한 예측 구간별 대여·반납 점수를 각각 계산한 뒤 같은 비중으로 평균냅니다. 낮을수록 좋습니다."
                     ).classes("subtle")
                 target_algorithms = []
                 with ui.element("section").classes("dashboard-card"):
@@ -895,6 +969,8 @@ def dashboard(
             with picker:
 
                 def horizon_changed():
+                    nonlocal pending_shared
+                    pending_shared = None
                     settings.model_count = PredictionHorizon(minutes.value).model_count
                     training_datasets.refresh(None, None)
                     redraw_settings()
@@ -908,6 +984,7 @@ def dashboard(
                 output_dir,
                 lambda: source_root,
                 operator,
+                evaluation=training_job.evaluation,
                 open_tuning_origin=open_model_study,
             )
         with ui.tab_panel(workflow_tab):
@@ -954,6 +1031,59 @@ def dashboard(
         tabs.set_value("collection")
         ui.timer(0, refresh_collection, once=True)
     tabs.on_value_change(tab_changed)
+
+    if state:
+        run_title.set_value(state.string("title")[:RUN_TITLE_LIMIT])
+        run_description.set_value(state.string("description")[:RUN_DESCRIPTION_LIMIT])
+        tab = state.string("tab")
+        if not open_collection and tab in (
+            "catalog",
+            "training",
+            "validation",
+            "collection",
+            "workflow",
+            "simulation",
+        ):
+            tabs.set_value(tab)
+
+        catalog = {
+            key: state.values[key]
+            for key in ("drive", "region", "month")
+            if key in state.values
+        }
+
+        def snapshot():
+            current = catalog_snapshot()
+            if current is None:
+                return None
+            catalog.update(current)
+            path, profile, months = shared_selection() or (
+                selected_dataset_root,
+                selected_profile,
+                month_draft,
+            )
+            try:
+                inputs = settings.tab_snapshot()
+            except ValueError:
+                inputs = {"algorithm": settings.algorithm, "mode": "default"}
+            return dict(
+                **catalog,
+                configured=configured,
+                max_minutes=minutes.value,
+                tab=tabs.value,
+                location=str(path),
+                profile=profile,
+                checked=sorted(months.checked),
+                start=months.start,
+                end=months.end,
+                year=months.year,
+                **inputs,
+                metric=selection_metric.value,
+                title=run_title.value,
+                description=run_description.value,
+            )
+
+        state.track(snapshot)
 
     observed_training: TrainingStatus | None = None
 
@@ -1036,16 +1166,22 @@ def main() -> None:
     drive = args.drive_root
     if drive is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
         drive = Path(configured_drive)
-    ui.run(
-        partial(
-            dashboard,
+    training_job = TrainingJob()
+
+    @ui.page("/", reconnect_timeout=RECONNECT_SECONDS)
+    async def page():
+        state = await TabState.read("local")
+        dashboard(
             drive,
             args.output_dir.resolve(),
             args.models_dir.resolve(),
             args.workflow_dir.resolve(),
             args.tuning_dir.resolve(),
-            training_job=TrainingJob(),
-        ),
+            training_job=training_job,
+            state=state,
+        )
+
+    ui.run(
         host="127.0.0.1",
         port=args.port,
         title=TITLE,

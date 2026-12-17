@@ -46,7 +46,9 @@ from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
 from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
+from ai_backend.ui.connection import logger
 from ai_backend.ui.custom_feature_form import custom_feature_button
+from ai_backend.ui.tab_state import TabState
 
 DRIVE_STORAGE_KEY = "moduta-drive-root"
 STAGE_LABELS = {
@@ -216,7 +218,12 @@ def dataset_workspace(
     on_generated: Callable[[str], None],
     on_source_changed: Callable[[Path | None, str, dict[str, str] | None], None],
     horizon_field: ui.select | None = None,
-) -> None:
+    *,
+    state: TabState | None = None,
+) -> Callable[[], dict | None]:
+    ready = False
+    path_unknown = False
+
     def horizon():
         return PredictionHorizon(horizon_field.value if horizon_field else 60)
 
@@ -735,21 +742,17 @@ def dataset_workspace(
             show_month_inputs()
             update_generate()
 
-    async def reload_entries() -> None:
-        nonlocal entries, connected_root, completed, month_inputs
-        nonlocal \
-            choice_request, \
-            reload_request, \
-            recipes, \
-            selected_region, \
-            preferred, \
-            catalog
+    async def reload_entries(*, remember: bool = True) -> None:
+        nonlocal entries, connected_root, completed, month_inputs, ready, path_unknown
+        nonlocal choice_request, reload_request, recipes, selected_region, preferred, catalog
         reload_request += 1
         request = reload_request
         choice_request += 1
         month_inputs = None
         previous_root = connected_root
         wanted = region_field.value or SEOUL
+        if request == 1 and state:
+            wanted = state.string("region", SEOUL)
         if wanted != selected_region:
             entries = []
             table.clear()
@@ -757,7 +760,9 @@ def dataset_workspace(
             recipe_box.clear()
             clear_detail()
             build_status.set_visibility(False)
-            on_source_changed(connected_root, wanted, None)
+            # 첫 조회 전의 None은 기존 Drive가 해제됐다는 뜻이 아니다.
+            if ready:
+                on_source_changed(connected_root, wanted, None)
         value = (drive_field.value or "").strip().strip('"')
         refresh.disable()
         region_field.disable()
@@ -786,6 +791,7 @@ def dataset_workspace(
             except (OSError, ValueError, KeyError) as exc:
                 if request != reload_request:
                     return
+                logger.warning("Drive 목록 조회 실패 (%s)", type(exc).__name__)
                 scanned = await run.io_bound(
                     list_datasets, None, output_dir, **horizon_args()
                 )
@@ -803,11 +809,13 @@ def dataset_workspace(
                 connected_root = candidate
                 recipes = loaded
                 catalog = new_catalog
-                if candidate:
+                if remember:
+                    path_unknown = False
+                if candidate and remember:
                     ui.run_javascript(
                         f"localStorage.setItem({json.dumps(DRIVE_STORAGE_KEY)}, {json.dumps(str(candidate))})"
                     )
-                else:
+                elif remember:
                     ui.run_javascript(
                         f"localStorage.removeItem({json.dumps(DRIVE_STORAGE_KEY)})"
                     )
@@ -875,6 +883,10 @@ def dataset_workspace(
         chosen = month_field.value if month_field.value in available else None
         if changed:
             chosen = None
+        if request == 1 and state and state.string("region") == target:
+            month = state.string("month")
+            if month in available:
+                chosen = month
         unchanged = month_field.value == chosen
         month_field.set_options(sorted(available), value=chosen)
         show_entries()
@@ -901,6 +913,7 @@ def dataset_workspace(
                 )
                 if request != reload_request:
                     return
+        ready = True
         if unchanged:
             await load_month_options()
 
@@ -1046,18 +1059,25 @@ def dataset_workspace(
             update_generate()
 
     async def initial_load() -> None:
+        nonlocal path_unknown
         if reload_request:
             return
-        if drive is None:
+        if drive is None and not (state and "drive" in state.values):
             initial_value = drive_field.value
-            saved = await ui.run_javascript(
-                f"return localStorage.getItem({json.dumps(DRIVE_STORAGE_KEY)})"
-            )
+            try:
+                saved = await ui.run_javascript(
+                    f"return localStorage.getItem({json.dumps(DRIVE_STORAGE_KEY)})",
+                    timeout=5.0,
+                )
+            except TimeoutError:
+                logger.warning("JavaScript 타임아웃 · Drive 경로 복원 실패")
+                path_unknown = True
+                saved = None
             if reload_request or drive_field.value != initial_value:
                 return
             if isinstance(saved, str):
                 drive_field.set_value(saved)
-        await reload_entries()
+        await reload_entries(remember=False)
 
     refresh.on_click(reload_entries)
     region_field.on_value_change(change_region)
@@ -1068,3 +1088,12 @@ def dataset_workspace(
     filter_kind.on_value_change(show_entries)
     month_field.on_value_change(load_month_options)
     ui.timer(0, initial_load, once=True)
+
+    def snapshot():
+        if not ready or not refresh.enabled:
+            return None
+        if path_unknown or (not connected_root and drive_field.value):
+            return {}  # 조회 실패 후에도 Drive 외의 입력은 저장한다.
+        return {"region": selected_region, "month": month_field.value, "drive": str(connected_root or "")}
+
+    return snapshot
