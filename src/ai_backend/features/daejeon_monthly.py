@@ -1,5 +1,6 @@
 """타슈의 전월 기준판과 기록 기반 정답에 NASA 고도와 SD·OD·DC 피처를 연결한다."""
 
+import shutil
 from datetime import timedelta
 
 import duckdb
@@ -411,10 +412,29 @@ def stage_neighbors(db, inputs, selected, stations, target_info):
     )
 
 
-def write_features(db, inputs, selected, path):
+def _station_snapshot(paths, hashes, scratch):
+    """게시 중 교체됐다가 복원되는 원본 대신 출처와 해시가 같은 사본만 읽는다."""
+    table, metadata = paths
+    pending = metadata.parent / PENDING
+    if pending.exists():
+        raise ValueError("대전 대여소 기준판을 게시 중입니다. 완료 후 다시 실행하세요.")
+    scratch.mkdir()
+    copies = (scratch / table.name, scratch / metadata.name)
+    for source, copy in zip(paths, copies, strict=True):
+        shutil.copyfile(source, copy)
+    if pending.exists() or tuple(checksum(path) for path in copies) != hashes:
+        raise ValueError(
+            "대전 대여소 기준판 또는 검증 기록이 변경됐습니다. 다시 실행하세요."
+        )
+    return copies
+
+
+def write_features(db, inputs, selected, path, *, station_hashes):
     start, end = inputs.start, inputs.end
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
-    station_path, station_meta = inputs.files["stations"]
+    station_path, station_meta = _station_snapshot(
+        inputs.files["stations"], station_hashes, path.parent / "station-snapshot"
+    )
     targets, target_meta = inputs.files["rentals"]
     stations = manifest(station_meta)
     target_info = manifest(target_meta)
@@ -423,7 +443,7 @@ def write_features(db, inputs, selected, path):
         or target_info.get("target_basis") != RECORDED_TARGET_BASIS
         or target_info.get("gap_policy") != "within_split"
         or checksum(targets) != target_info.get("sha256")
-        or checksum(station_path)
+        or station_hashes[0]
         != stations.get("outputs", {}).get("monthly/monthly.parquet", {}).get("sha256")
     ):
         raise ValueError(
@@ -433,7 +453,7 @@ def write_features(db, inputs, selected, path):
     height_column = height_join = ""
     if "srtm_elevation" in selected:
         stage_elevation(
-            db, inputs.files["stations"], inputs.files["srtm_elevation"], start
+            db, (station_path, station_meta), inputs.files["srtm_elevation"], start
         )
         height_column = ", srtm_elevation_m"
         height_join = "LEFT JOIN station_heights USING (snapshot_month, station_no)"

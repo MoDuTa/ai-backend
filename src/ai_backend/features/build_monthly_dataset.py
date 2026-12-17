@@ -64,6 +64,7 @@ from ai_backend.features.registry import (
 )
 from ai_backend.features.sharing_policy import srtm_local_only
 from ai_backend.local_job import local_job
+from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.preprocessing.recent_usage import recent_metadata
 from ai_backend.preprocessing.rental_profile import profile_metadata
 from ai_backend.preprocessing.sdot import SDOT_PENDING
@@ -441,7 +442,13 @@ def build_monthly_dataset(
             }
         ) as db:
             if daejeon:
-                daejeon_monthly.write_features(db, inputs, selected, feature_path)
+                station_hashes = tuple(
+                    source_hashes[local_data.source_name(file, drive)]
+                    for file in inputs.files["stations"]
+                )
+                daejeon_monthly.write_features(
+                    db, inputs, selected, feature_path, station_hashes=station_hashes
+                )
             else:
                 write_features(db, inputs, selected, feature_path, legacy=legacy)
             feature_count = pq.read_metadata(feature_path).num_rows
@@ -552,7 +559,7 @@ def build_monthly_dataset(
             ready = Path(temp_out)
             for file in (feature_path, targets, manifest, quality_path):
                 shutil.copyfile(file, ready / file.name)
-            ready.rename(destination)
+            commit_directory(ready, destination)
     return feature_count, target_count
 
 

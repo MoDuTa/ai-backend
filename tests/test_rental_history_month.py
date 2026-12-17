@@ -172,14 +172,24 @@ def test_recover_interrupted_pair_without_parsing_conflicting_input(
     write(tmp_path, "2027-01-01/backfill", RETURN, returned=True, destination="789")
     with pytest.raises(ValueError, match="반납 정보"):
         convert(tmp_path, "2026-12", out, overwrite=True)
+    from ai_backend.preprocessing import publication
+
+    monkeypatch.setattr("sys.argv", ["publication", "--inspect", str(folder)])
+    publication.main()
+    expected = capsys.readouterr().out.split("--expect ")[-1].strip()
     with pytest.raises(ValueError, match="같은 파일 목록"):
-        monthly.recover(out, "2026-11")
+        monthly.recover(out, "2026-11", expected=expected)
+    with pytest.raises(ValueError, match="일치하지 않습니다"):
+        monthly.recover(out, "2026-12", expected="invalid")
+    command = ["monthly", "--recover", "2026-12", "--output", str(out)]
+    monkeypatch.setattr("sys.argv", command)
+    with pytest.raises(SystemExit) as exc:
+        monthly.main()
+    assert exc.value.code == 2 and "--expect" in capsys.readouterr().err
     assert parquet.read_bytes() == b"replacement"
-    monkeypatch.setattr(
-        "sys.argv", ["monthly", "--recover", "2026-12", "--output", str(out)]
-    )
+    monkeypatch.setattr("sys.argv", command + ["--expect", expected])
     monthly.main()
     assert json.loads(capsys.readouterr().out)["recovered"]
     assert before == (parquet.read_bytes(), report.read_bytes())
     assert not pending.exists()
-    assert not monthly.recover(out, "2026-12")
+    assert not monthly.recover(out, "2026-12", expected=expected)

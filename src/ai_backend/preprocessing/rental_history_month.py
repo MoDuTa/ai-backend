@@ -16,7 +16,11 @@ import pyarrow.parquet as pq
 from ai_backend.collection.audit import timestamp
 from ai_backend.collection.rows import page_rows
 from ai_backend.collection.sources import KST
-from ai_backend.preprocessing.publication import publish_group, recover_group
+from ai_backend.preprocessing.publication import (
+    inspect_publication,
+    publish_group,
+    recover_publication,
+)
 
 LOCK = ".rental_history.lock"
 
@@ -45,13 +49,24 @@ def _validate_month(month):
     return datetime.strptime(month, "%Y-%m").date()
 
 
-def recover(output: Path, month: str) -> bool:
+def recover(output: Path, month: str, *, expected: str) -> bool:
     _validate_month(month)
-    return recover_group(
-        output / "seoul/rental_history",
-        {f"{month}.parquet", f"{month}.delays.json"},
-        LOCK,
-    )
+    folder = output / "seoul/rental_history"
+    plan = inspect_publication(folder)
+    if plan is None:
+        return False
+    if not plan.changes:
+        raise ValueError(
+            "월을 확인할 게시 기록이 없습니다. publication --inspect로 임시 폴더를 확인하세요."
+        )
+    if plan.changes.keys() != {Path(f"{month}.parquet"), Path(f"{month}.delays.json")}:
+        raise ValueError("중단된 이전 게시와 같은 파일 목록의 월을 지정하세요.")
+    # 월 검사 후 다른 게시로 바뀌어도 같은 월의 새 작업을 취소하지 않는다.
+    if plan.token != expected:
+        raise ValueError(
+            "복구 대상이 일치하지 않습니다. publication --inspect로 다시 확인하세요."
+        )
+    return recover_publication(folder, expected=expected)
 
 
 def _files(root, month):
@@ -204,19 +219,28 @@ def main():
     parser.add_argument(
         "--recover", metavar="YYYY-MM", help="해당 월의 중단된 게시만 복구"
     )
+    parser.add_argument(
+        "--expect", metavar="SHA256", help="publication --inspect에서 확인한 값"
+    )
     parser.add_argument("month", nargs="?", help="대여 월 YYYY-MM (KST)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
     if args.recover is not None:
         if args.root is not None or args.month is not None or args.overwrite:
-            parser.error("--recover는 --output과 함께 단독으로 사용하세요.")
-        print(
-            json.dumps(
-                {"month": args.recover, "recovered": recover(args.output, args.recover)}
+            parser.error("--recover는 --output, --expect와 함께 사용하세요.")
+        if not args.expect:
+            parser.error(
+                "publication --inspect로 대상을 확인한 뒤 --expect를 지정하세요."
             )
-        )
+        try:
+            recovered = recover(args.output, args.recover, expected=args.expect)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(json.dumps({"month": args.recover, "recovered": recovered}))
         return
+    if args.expect is not None:
+        parser.error("--expect는 --recover와 함께 사용하세요.")
     if args.root is None or args.month is None:
         parser.error("원본 경로와 대여 월을 지정하세요.")
     print(
