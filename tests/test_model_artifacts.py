@@ -187,3 +187,27 @@ def test_six_model_resume_skips_legacy_eight_target_marker(tmp_path, monkeypatch
     new = ModelArtifacts(tmp_path, info, horizon)
     new.resume(1)
     assert not new.completed
+
+
+def test_resume_continues_after_enumerated_marker_disappears(tmp_path, monkeypatch):
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    from ai_backend.training import model_artifacts as mod
+
+    spec = {"run_id": RUN_ID, "algorithm": "lightgbm"}
+    old = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    target = old.targets[0]
+    with old.stage(target) as path:
+        path.write_bytes(b"valid")
+    current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    missing = old.folder.parent / "removed" / "progress.json"
+    existing = old.folder / "progress.json"
+    model = Mock()
+    model.model_to_string.return_value = "valid"
+    monkeypatch.setattr(mod, "read_model", lambda *args: model)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "glob", lambda *_: iter([missing, existing]))
+        current.resume(1)
+    assert list(current.completed) == [target]
+    assert (current.bundle / f"{target}.txt").read_bytes() == b"valid"

@@ -113,12 +113,14 @@ class ModelArtifacts:
         root = self.folder.parent
         if root.resolve() != root.parent.resolve() / root.name:
             raise ValueError("중간 저장 경로가 모델 폴더 밖을 가리킵니다.")
-        markers = sorted(
-            root.glob("*/progress.json"),
-            key=lambda path: path.stat().st_mtime_ns,
-            reverse=True,
-        )
-        for marker in markers:
+        # 다른 작업이 목록 조회 직후 중간 폴더를 정리해도 나머지 후보는 유효하다.
+        markers = []
+        for marker in root.glob("*/progress.json"):
+            try:
+                markers.append((marker.stat().st_mtime_ns, marker))
+            except FileNotFoundError:
+                continue
+        for _, marker in sorted(markers, reverse=True):
             if (
                 marker.parent == self.folder
                 or marker.resolve() != root.resolve() / marker.parent.name / marker.name

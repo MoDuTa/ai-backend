@@ -198,8 +198,9 @@ def _fit_targets(
     checkpoints: CatBoostCheckpoints | None = None,
     rounds: int | None = None,
     threads: int | None = None,
-) -> None:
-    """최종 학습은 각 타깃을 격리한다. 탐색은 기존 호출자의 수집 방식을 유지한다."""
+) -> list[str]:
+    """완료 모델과 CatBoost 체크포인트에서 실제 복원한 타깃을 학습 순서대로 반환한다."""
+    restored_targets = []
     artifacts = sink if isinstance(sink, ModelArtifacts) else None
     on_model = sink.save if isinstance(sink, ModelArtifacts) else sink
     if artifacts is not None and (
@@ -227,6 +228,7 @@ def _fit_targets(
     model_count = len(labels)
     for index, (target, title) in enumerate(labels.items()):
         if artifacts is not None and target in artifacts.completed:
+            restored_targets.append(target)
             report(
                 Progress(
                     "fit",
@@ -241,6 +243,7 @@ def _fit_targets(
             and (restored := checkpoints.restore(target)) is not None
         ):
             on_model(target, restored)
+            restored_targets.append(target)
             del restored
             report(
                 Progress(
@@ -296,6 +299,7 @@ def _fit_targets(
                 checkpoints.save(target, model)
         on_model(target, model)
         del model
+    return restored_targets
 
 
 def score_model_c(
@@ -661,8 +665,7 @@ def train_model_c(
             artifacts = ModelArtifacts(models_dir, manifest, data.horizon)
             if resume:
                 artifacts.resume(threads)
-            restored_targets = list(artifacts.completed)
-            _fit_targets(
+            restored_targets = _fit_targets(
                 data,
                 algorithm=algorithm,
                 settings=training_settings,

@@ -543,6 +543,10 @@ def test_catboost_retry_recovers_only_intact_completed_targets(tmp_path, monkeyp
 
     progress = []
     saved = train_model_c(*args, **options, progress=progress.append)
+    assert (
+        json.loads((saved / "manifest.json").read_bytes())["resumed_targets"]
+        == targets[:1]
+    )
     assert [
         event.fitted for event in progress if "완료 모델 복원" in event.message
     ] == [1]
