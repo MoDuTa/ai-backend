@@ -421,9 +421,11 @@ def find_month_inputs(
         custom_errors.update(target_inputs.custom_errors)
         use_evidence = "target_evidence" in files
         if "rentals" in files:
+            previous = existing(f"{RENTAL_COUNTS}/{previous_day:%Y-%m}.parquet")
+            # T4는 전월·당월의 실제 거래만 쓴다. 다음 달 거래는 정답 전용이다.
+            files["recent_t4"] = (*previous, files["rentals"][0])
             recent = existing(RECENT_USAGE.format(month=month))
             if recent and recent_metadata(recent[0], start, use_evidence):
-                previous = existing(f"{RENTAL_COUNTS}/{previous_day:%Y-%m}.parquet")
                 files.update(dict.fromkeys(RECENT_GROUPS, (*recent, *previous)))
                 for key in NEIGHBOR_GROUPS:
                     if "stations" not in files or (

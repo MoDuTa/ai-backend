@@ -248,6 +248,7 @@ def test_selected_features_use_only_available_sources(work_dir: Path) -> None:
     assert set(inputs.files) == {
         "stations",
         "rentals",
+        "recent_t4",
         "month",
         "season",
         "weekend",
@@ -639,6 +640,75 @@ def test_empty_dc_keeps_nulls_and_invalid_map_blocks_build(work_dir: Path):
             build_monthly_dataset(drive, out, "2024-05", ("od",))
 
 
+def test_t4_partial_windows_preserve_recorded_zeros_and_exclude_future(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    previous = fixture_path(drive, f"{RENTAL_COUNTS}/2024-04.parquet")
+    current = drive / RENTAL_COUNTS / "2024-05.parquet"
+    write_rentals(drive, "2024-06")
+    duckdb.sql("""
+        SELECT '001' AS station_no, TIMESTAMP '2024-04-30 23:30' AS bucket_start_kst,
+               3 AS rental_count, 0 AS return_count
+    """).write_parquet(str(previous))
+    duckdb.sql("""
+        SELECT station_no, t::TIMESTAMP AS bucket_start_kst, r AS rental_count, b AS return_count
+        FROM (VALUES ('1','2024-05-01 00:00',0,2), ('2','2024-05-01 00:10',7,7),
+                     ('1','2024-05-01 00:20',0,0), ('1','2024-05-01 00:30',1,4),
+                     ('1','2024-05-01 00:40',2,1), ('1','2024-05-01 00:50',100,10))
+        AS v(station_no,t,r,b)
+    """).write_parquet(str(current))
+    inputs = find_month_inputs(drive, "2024-05")
+    assert inputs.files["recent_t4"] == (previous, current)
+    assert "rental10" not in inputs.files
+    request = WorkflowRequest(
+        str(drive), str(out), str(work_dir / "models"), str(work_dir / "tracking"),
+        ("2024-05",), "2024-06", "2024-06", ("recent_t4",), True, 1,
+    )
+    prepare_month.fn(create_workflow(work_dir / "jobs", request), request, "2024-05")
+    assert not (drive / RECENT_USAGE.format(month="2024-05")).exists()
+    build_monthly_dataset(drive, out, "2024-05", ("recent_t4",))
+    folder = out / "features-recent_t4/2024-05"
+    cols = GROUP_OUTPUT_COLUMNS["recent_t4"]
+    rows = duckdb.sql(
+        f"SELECT {', '.join(cols)} FROM read_parquet(?) ORDER BY prediction_at_kst LIMIT 14",
+        params=[str(folder / "features.parquet")],
+    ).fetchall()
+    empty = (None, None, 0)
+    assert rows[0] == (*empty, 3, 0, 1, 3, 0, 1)
+    assert rows[1] == (0, 2, 1, 0, 2, 1, 3, 2, 2)
+    assert rows[3] == (*empty, 0, 2, 1, 3, 2, 2)
+    assert rows[4] == (1, 4, 1, 1, 4, 1, 1, 6, 2)
+    assert rows[5] == (2, 1, 1, 3, 5, 2, 3, 7, 3)
+    assert rows[12] == empty * 3
+    meta = json.loads((folder / "manifest.json").read_text(encoding="utf8"))
+    assert meta["recent_t4"]["previous_month_available"]
+    matching_sources(request, "2024-05", meta)
+    assert previous.relative_to(drive).as_posix() in meta["source_files"]
+    assert set(cols) <= read_quality(folder / "quality.json")["feature_missing"].keys()
+    build_monthly_dataset(drive, out, "2024-05", ())
+    base = out / "features-base/2024-05"
+    assert pq.read_table(base / "targets.parquet").equals(pq.read_table(folder / "targets.parquet"))
+    assert not set(cols).intersection(pq.read_schema(base / "features.parquet").names)
+
+
+def test_t4_first_month_combines_with_strict_and_neighbor_features(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    build_recent_usage(drive, "2024-05")
+    write_neighbor_maps(drive)
+    keys = ("rental30", "recent_t4", "od")
+    build_monthly_dataset(drive, out, "2024-05", keys)
+    folder = out / feature_profile(keys) / "2024-05"
+    meta = json.loads((folder / "manifest.json").read_text("utf8"))
+    assert not meta["recent_t4"]["previous_month_available"]
+    assert duckdb.sql("""
+        SELECT rental_last_30m, recorded_rental_last_30m, recorded_slots_30m
+        FROM read_parquet(?) WHERE station_no='1'
+        AND prediction_at_kst IN ('2024-05-01 00:00', '2024-05-06 07:10')
+        ORDER BY prediction_at_kst
+    """, params=[str(folder / "features.parquet")]).fetchall() == [(None, None, 0), (None, 2, 1)]
+
+
 def test_recent_usage_crosses_month_without_future_or_missing_buckets(work_dir: Path):
     drive, out = work_dir / "drive", work_dir / "out"
     write_fixture(drive)
@@ -917,6 +987,7 @@ def test_new_month_files_appear_on_rescan(work_dir: Path) -> None:
     assert set(find_month_inputs(drive, "2024-06").files) == {
         "stations",
         "rentals",
+        "recent_t4",
         "month",
         "season",
         "weekend",
@@ -1148,6 +1219,7 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
                 "직전 30분 반납량",
                 "직전 60분 대여량",
                 "직전 60분 반납량",
+                FEATURE_LABELS["recent_t4"],
                 FEATURE_LABELS["pressure"],
                 *(FEATURE_LABELS[key] for key in ("sd", "od", "dc")),
             ):

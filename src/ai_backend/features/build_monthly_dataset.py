@@ -68,6 +68,7 @@ from ai_backend.features.sharing_policy import srtm_local_only
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.preprocessing.recent_usage import recent_metadata
+from ai_backend.preprocessing.recent_usage_t4 import T4_JOIN, stage_t4, t4_column
 from ai_backend.preprocessing.rental_profile import profile_metadata
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.scratch import scratch_root
@@ -275,7 +276,13 @@ def write_features(
             joins.append(join)
             columns.extend(values)
 
-    # 이웃 집계의 대여소 번호 범위는 아래 배치 루프에서 마지막에 바인딩한다.
+    # T4와 이웃 집계의 대여소 번호 범위는 아래 배치 루프에서 마지막에 바인딩한다.
+    use_t4 = "recent_t4" in selected
+    if use_t4:
+        stage_t4(db, files["recent_t4"], start, end)
+        joins.append(T4_JOIN)
+    if use_t4:
+        columns.extend(t4_column(name) for name in GROUP_OUTPUT_COLUMNS["recent_t4"])
     for key in neighbors:
         joins.append(neighbor_join(key))
         columns.extend(f"{key}.{name}" for name in GROUP_OUTPUT_COLUMNS[key])
@@ -298,7 +305,7 @@ def write_features(
         """
     )
     order = " ORDER BY s.station_no, t.prediction_at_kst"
-    if not recent_keys and not neighbors:
+    if not recent_keys and not neighbors and not use_t4:
         db.sql(query + order, params=query_params).write_parquet(str(output), compression="zstd")
         return weather_info
 
@@ -309,7 +316,8 @@ def write_features(
         + "SELECT DISTINCT station_no FROM stations WHERE nullif(station_no, '') IS NOT NULL ORDER BY 1",
         [query_params[0]],
     ).fetchall()
-    batch_size = 100 if neighbors else 400
+    batch_size = 100 if neighbors or use_t4 else 400
+    bound_pairs = 1 + len(neighbors) + int(use_t4)
     writer = None
     try:
         for index in range(0, len(numbers), batch_size):
@@ -317,7 +325,7 @@ def write_features(
             bounds = [group[0][0], group[-1][0]]
             rows = db.sql(
                 query + " AND s.station_no BETWEEN ? AND ?" + order,
-                params=query_params + bounds * (len(neighbors) + 1),
+                params=query_params + bounds * bound_pairs,
             ).to_arrow_reader(100_000)
             if writer is None:
                 writer = pq.ParquetWriter(output, rows.schema, compression="zstd")
@@ -326,6 +334,8 @@ def write_features(
     finally:
         if writer is not None:
             writer.close()
+        if use_t4:
+            db.execute("DROP TABLE t4_counts")
     return weather_info
 
 
@@ -557,6 +567,10 @@ def build_monthly_dataset(
             "local_only": local_only,
             "rental_profile": rental_info,
             "recent_usage": recent_info,
+            "recent_t4": {
+                "basis": "recorded_nonempty_buckets_v1",
+                "previous_month_available": len(inputs.files["recent_t4"]) == 2,
+            } if "recent_t4" in selected else None,
             "regional_catalog_sha256": catalog.digest,
             "feature_rows": feature_count,
             "target_rows": target_count,

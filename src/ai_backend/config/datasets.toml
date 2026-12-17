@@ -406,6 +406,15 @@ label = "직전 60분 반납량"
 columns = ["return_last_60m"]
 sources = ["recent_usage"]
 
+[features.recent_t4]
+label = "T4 · 직전 10·30·60분 기록된 대여·반납 합계와 거래 발생 구간 수"
+columns = [
+    "recorded_rental_last_10m", "recorded_return_last_10m", "recorded_slots_10m",
+    "recorded_rental_last_30m", "recorded_return_last_30m", "recorded_slots_30m",
+    "recorded_rental_last_60m", "recorded_return_last_60m", "recorded_slots_60m",
+]
+sources = ["rentals"]
+
 [features.sd]
 label = "SD · 거리 기반 이웃 대여·반납량 (10·30·60분)"
 columns = [

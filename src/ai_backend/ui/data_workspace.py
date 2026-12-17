@@ -128,6 +128,19 @@ COLUMN_MEANINGS = {
     "return_last_30m": "예측 시각 직전 30분간 반납 건수 (3칸 모두 관측 시)",
     "rental_last_60m": "예측 시각 직전 60분간 대여 건수 (6칸 모두 관측 시)",
     "return_last_60m": "예측 시각 직전 60분간 반납 건수 (6칸 모두 관측 시)",
+    **{
+        f"recorded_{direction}_last_{minutes}m": (
+            f"직전 {minutes}분 거래 기록이 있는 칸의 {label} 합계 (기록이 없으면 결측)"
+        )
+        for minutes in (10, 30, 60)
+        for direction, label in (("rental", "대여"), ("return", "반납"))
+    },
+    **{
+        f"recorded_slots_{minutes}m": (
+            f"직전 {minutes}분 중 대여 또는 반납이 발생한 10분 구간 수 (0~{minutes // 10}칸)"
+        )
+        for minutes in (10, 30, 60)
+    },
     "slot_10min": "하루 중 10분 구간 번호 (00:00은 0, 23:50은 143)",
     "target_rental_0_30": "기준 시각 후 0~30분 실제 대여 건수",
     "target_return_0_30": "기준 시각 후 0~30분 실제 반납 건수",
@@ -640,9 +653,18 @@ def dataset_workspace(
                     continue
                 if key == RECENT_GROUPS[0]:
                     ui.label(
-                        "직전 이용량은 10분 기록이 한 칸이라도 빠지면 해당 구간 전체가 결측입니다. "
+                        "아래 개별 직전 이용량 6개는 10분 기록이 한 칸이라도 빠지면 해당 구간 전체가 결측입니다. "
                         "생성 후 품질 검사에서 결측률을 확인하세요. 운영 시 실시간 대여·반납 연동이 필요합니다."
                     ).classes("text-sm text-amber-900 bg-amber-50 rounded p-2")
+                if key == "recent_t4":
+                    ui.label(
+                        "T4는 거래가 기록된 칸만 합산합니다. 한 칸도 없으면 합계는 결측, "
+                        "구간 수는 0입니다. 구간 수는 거래가 발생한 칸을 세며 수집 성공 여부는 알 수 없습니다."
+                    ).classes("text-sm subtle")
+                    if len(month_inputs.files[key]) == 1:
+                        ui.label("전월 실적이 없어 월초 첫 1시간은 당월 기록만 사용합니다.").classes(
+                            "text-sm text-amber-900"
+                        )
                 if key == first_neighbor:
                     ui.label(
                         "이웃 이용량은 방식별 6개 열입니다. 각 구간을 관측한 이웃만 더하고, "
