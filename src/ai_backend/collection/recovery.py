@@ -6,13 +6,14 @@ import os
 import subprocess
 import time
 from datetime import date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ai_backend.collection.audit import inventory_slots
 from ai_backend.collection.publish_status import Drive, rclone
 from ai_backend.collection.realtime import collect_plan, expired_observation, tasks
-from ai_backend.collection.sources import KST
+from ai_backend.collection.sources import KST, SourceError
 from ai_backend.collection.time_limit import remaining_seconds, time_limit
 
 GRIDS = Path(__file__).with_name("grids.csv")
@@ -68,11 +69,24 @@ def recent_weather_plan(now, grids=GRIDS):
     return observations | forecasts
 
 
-def plan(start, end, now, grids=GRIDS, *, reserve_weather=False):
+def _station_snapshot(read, day):
+    # Drive 대조·페이지 수신 중에도 자정이 지날 수 있다.
+    if datetime.now(KST).date() != day:
+        raise SourceError("대여소 정보 수집일 경과")
+    pages = read()
+    for page in pages:
+        received = datetime.fromisoformat(page["collected_at"])
+        if received.tzinfo is None or received.astimezone(KST).date() != day:
+            raise SourceError("대여소 정보 수신일 불일치")
+    return pages
+
+
+def plan(start, end, now, grids=GRIDS, *, reserve_weather=False, planned_at=None):
     """값이 None인 원본은 확인만 한다. 과거 재고에 현재 응답을 넣지 않는다."""
-    check_dates(start, end, now.date())
+    planned_at = planned_at or now
+    check_dates(start, end, planned_at.date())
     # 이미 실행 중인 기상 작업은 최대 55분 전에 계획한 시각까지 쓸 수 있다.
-    cutoff = now - RESERVED_WINDOW if reserve_weather else None
+    cutoff = planned_at - RESERVED_WINDOW if reserve_weather else None
     daily = dict(tasks("daily", now, grids))
     expected = {}
     for offset in range((end - start).days + 1):
@@ -84,12 +98,13 @@ def plan(start, end, now, grids=GRIDS, *, reserve_weather=False):
         for city in ("seoul", "daejeon"):
             key = f"{city}/station_info/{day}.json.gz"
             if day < now.date() or (now.hour, now.minute) >= (0, 30):
-                expected[key] = daily.get(key)
+                read = daily.get(key)
+                expected[key] = partial(_station_snapshot, read, day) if read else None
         for key, read in daily.items():
             if key.startswith(f"seoul/hourly_inventory/{day}/"):
                 expected[key] = read
 
-        expected.update(_weather_tasks(day, now, grids, before=cutoff))
+        expected.update(_weather_tasks(day, planned_at, grids, before=cutoff))
     return expected
 
 
@@ -297,7 +312,7 @@ def main():
             parser.error(
                 "분리 복구에는 하나의 작업 범위와 시간대가 있는 공통 기준 시각이 필요합니다."
             )
-        now = args.planned_at.astimezone(KST)
+        planned_at = args.planned_at.astimezone(KST)
     elif args.planned_at:
         parser.error("분리 복구에서만 --planned-at을 지정하세요.")
     if args.weather_only:
@@ -314,15 +329,19 @@ def main():
             parser.error("기간 복구에는 --start와 --end가 모두 필요합니다.")
         start, end = args.start, args.end
         if args.recent_weather:
-            expected = requested_weather_plan(start, end, now)
+            expected = requested_weather_plan(start, end, planned_at)
+        elif args.reserve_weather:
+            expected = plan(
+                start, end, now, reserve_weather=True, planned_at=planned_at
+            )
         else:
-            expected = plan(start, end, now, reserve_weather=args.reserve_weather)
+            expected = plan(start, end, now)
         period = f"{start} ~ {end}"
     # 수동 기상 조회가 정기 복구를 오래 지연시키지 않게 수집 예산을 제한한다.
     options = {"budget_seconds": 300} if args.recent_weather else {}
     result = recover(os.environ["DRIVE_FOLDER_ID"], expected, now, **options)
     if args.reserve_weather or args.recent_weather:
-        result["planned_at_kst"] = now.isoformat()
+        result["planned_at_kst"] = planned_at.isoformat()
         result["part"] = "recent" if args.recent_weather else "period"
         period += " · 최근 기상" if args.recent_weather else " · 최근 기상 별도 검사"
     if args.weather_only:

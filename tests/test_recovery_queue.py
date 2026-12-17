@@ -253,3 +253,42 @@ def test_request_needs_both_reports(monkeypatch):
         client.status(1)
     artifacts.append({"id": 11, "name": "recovery-1-2-recent", "expired": False})
     assert client.status(1)[1]["groups"]["기상 실황"]["verified"] == 3
+
+
+def test_delayed_period_uses_real_station_date_and_planned_weather(tmp_path):
+    planned = datetime(2026, 12, 14, 23, 59, tzinfo=KST)
+    started = planned + timedelta(minutes=3)
+    day = planned.date()
+    grid = tmp_path / "grids.csv"
+    grid.write_text("nx,ny\n60,127\n")
+    delayed = recovery.plan(
+        day, day, started, grid, reserve_weather=True, planned_at=planned
+    )
+    original = recovery.plan(day, day, planned, grid, reserve_weather=True)
+    for region in ("seoul", "daejeon"):
+        key = f"{region}/station_info/{day}.json.gz"
+        assert delayed[key] is None and callable(original[key])
+    assert {k for k in delayed if k.startswith("weather/")} == {
+        k for k in original if k.startswith("weather/")
+    }
+
+
+def test_station_snapshot_cannot_cross_midnight(monkeypatch):
+    now = datetime(2026, 12, 14, 23, 59, tzinfo=KST)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return now
+
+    monkeypatch.setattr(recovery, "datetime", Clock)
+    day = now.date()
+    read = Mock(return_value=[{"collected_at": "2026-12-14T14:59:59Z"}])
+    assert recovery._station_snapshot(read, day) == read.return_value
+    read.return_value.append({"collected_at": "2026-12-14T15:00:00Z"})
+    with pytest.raises(recovery.SourceError, match="수신일"):
+        recovery._station_snapshot(read, day)
+    now += timedelta(minutes=1)
+    with pytest.raises(recovery.SourceError, match="수집일"):
+        recovery._station_snapshot(read, day)
+    assert read.call_count == 2
