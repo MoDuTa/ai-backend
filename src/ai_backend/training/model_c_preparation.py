@@ -21,7 +21,6 @@ from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.model_c_data import (
     BATCH_ROWS,
     CATEGORICAL_NUMBERS,
-    TARGETS,
     encoded_sql,
     feature_columns,
     identifier,
@@ -33,6 +32,7 @@ from ai_backend.training.model_c_data import (
     validation_months,
 )
 from ai_backend.training.model_c_metrics import feature_batch
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 from ai_backend.training.run_history import dataset_reference, dataset_version
 
 
@@ -52,6 +52,7 @@ class PreparedModelCData:
     encoding: dict[str, list[str]]
     categorical: list[str]
     local_only: bool
+    horizon: PredictionHorizon = DEFAULT_HORIZON
 
     @cached_property
     def xgboost_categories(self) -> dict[str, list]:
@@ -77,7 +78,7 @@ class PreparedModelCData:
 
     def training_batches(self, target: str) -> pa.RecordBatchReader:
         """Stream encoded features and observed labels for one regression target."""
-        if target not in TARGETS:
+        if target not in self.horizon.targets:
             raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
         fields, joins = self.encoded_projection
         rows = self.db.sql(
@@ -92,7 +93,7 @@ class PreparedModelCData:
         self, target: str, *, label_dtype: type = np.float32
     ) -> Iterator[tuple[np.memmap, np.memmap]]:
         """Stage one target on disk, using the same category codes as validation."""
-        if target not in TARGETS:
+        if target not in self.horizon.targets:
             raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
         count = self.training_rows[target]
         if count == 0:
@@ -134,6 +135,7 @@ def prepare_model_c_data(
     validation: tuple[str, ...],
     *,
     threads: int,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
     progress: Callable[[str], None] | None = None,
     expected_datasets: dict[str, str] | None = None,
 ) -> Iterator[PreparedModelCData]:
@@ -152,7 +154,9 @@ def prepare_model_c_data(
         target_basis = validate_target_basis(local_sources, months)
         columns = feature_columns([local_sources[month][0] for month in months])
         if ("elevation_m" in columns) != local_data.local_profile(profile):
-            raise ValueError("대여소 고도 열과 로컬 전용 피처 조합이 일치하지 않습니다.")
+            raise ValueError(
+                "대여소 고도 열과 로컬 전용 피처 조합이 일치하지 않습니다."
+            )
         with duckdb.connect(
             config={
                 "temp_directory": str(scratch),
@@ -193,6 +197,7 @@ def prepare_model_c_data(
                     month,
                     valid_start if month in training else valid_end,
                     columns,
+                    horizon=horizon,
                 )
                 if file_versions(files) != versions:
                     raise ValueError(
@@ -205,10 +210,11 @@ def prepare_model_c_data(
             def total_rows(selected: tuple[str, ...]) -> dict[str, int]:
                 return {
                     target: sum(counts[m][target] for m in selected)
-                    for target in TARGETS
+                    for target in horizon.targets
                 }
 
             yield PreparedModelCData(
+                horizon=horizon,
                 local_only=local_only,
                 db=db,
                 columns=columns,

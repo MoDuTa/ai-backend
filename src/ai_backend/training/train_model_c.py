@@ -43,7 +43,6 @@ from ai_backend.training.evaluation_context import (
 )
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
 from ai_backend.training.model_c_data import (
-    TARGETS,
     parse_months,
     read_target_basis,
     validation_months,
@@ -58,6 +57,7 @@ from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
     prepare_model_c_data,
 )
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON
 from ai_backend.training.random_forest_adapter import (
     fit_random_forest_regressor,
     random_forest_scoring,
@@ -86,12 +86,7 @@ from ai_backend.training.xgboost_adapter import (
     xgboost_scoring,
 )
 
-MODEL_LABELS = {
-    "rental_0_30": "0~30분 대여",
-    "return_0_30": "0~30분 반납",
-    "rental_30_60": "30~60분 대여",
-    "return_30_60": "30~60분 반납",
-}
+MODEL_LABELS = DEFAULT_HORIZON.model_labels
 DEFAULT_MODELS_DIR = Path("data/models/model_c")
 type ModelCRegressor = (
     lgb.Booster | xgb.Booster | cb.CatBoostRegressor | RandomForestRegressor
@@ -145,11 +140,13 @@ def fit_model_c(
     report: Callable[[Progress], None],
     checkpoints: CatBoostCheckpoints | None = None,
 ) -> dict[str, ModelCRegressor]:
-    """Fit one four-target bundle without reading Drive or publishing model files."""
+    """Fit the selected intervals without reading Drive or publishing model files."""
     if checkpoints is not None and algorithm != "catboost":
         raise ValueError(
             "CatBoost 체크포인트는 CatBoost 학습에서만 사용할 수 있습니다."
         )
+    if checkpoints is not None and checkpoints.horizon != data.horizon:
+        raise ValueError("체크포인트와 학습 데이터의 예측 구간이 다릅니다.")
     engine_params = resolve_training_settings(
         algorithm, settings, rounds=rounds, threads=threads
     )
@@ -161,18 +158,26 @@ def fit_model_c(
         "random_forest": fit_random_forest_regressor,
     }[algorithm]
     models = {}
-    for index, target in enumerate(TARGETS):
-        title = MODEL_LABELS[target]
+    labels = data.horizon.model_labels
+    model_count = len(labels)
+    for index, (target, title) in enumerate(labels.items()):
         if (
             checkpoints is not None
             and (restored := checkpoints.restore(target)) is not None
         ):
             models[target] = restored
             report(
-                Progress("fit", f"{title} 완료 모델 복원", index + 1, (index + 1) / 4)
+                Progress(
+                    "fit",
+                    f"{title} 완료 모델 복원",
+                    index + 1,
+                    (index + 1) / model_count,
+                )
             )
             continue
-        report(Progress("fit", f"{title} 학습 데이터 준비 중", index, index / 4))
+        report(
+            Progress("fit", f"{title} 학습 데이터 준비 중", index, index / model_count)
+        )
 
         def fit_progress(iteration, title=title, index=index):
             if iteration == 1 or iteration % 10 == 0 or iteration == rounds:
@@ -181,7 +186,7 @@ def fit_model_c(
                         "fit",
                         f"{title} · {iteration}/{rounds} 반복",
                         index,
-                        (index + iteration / rounds) / 4,
+                        (index + iteration / rounds) / model_count,
                     )
                 )
 
@@ -218,6 +223,8 @@ def score_model_c(
     drive_root: Path | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict:
+    if data.horizon != DEFAULT_HORIZON:
+        raise ValueError("현재 성능 평가는 최대 60분 구성만 지원합니다.")
     if algorithm == "catboost":
         scoring = catboost_scoring(
             data.columns,
@@ -282,7 +289,7 @@ def train_model_c(
     tuning_local_only: bool = False,
     source_study: dict | None = None,
 ) -> Path:
-    """Save one complete run with four model files, its feature encoding and held-out metrics."""
+    """Save one complete run with model files, its feature encoding and held-out metrics."""
     report = progress if progress is not None else lambda event: None
     private = local_data.local_profile(selection.profile)
     if private:
@@ -441,10 +448,9 @@ def train_model_c(
                                 for key, value in origin_tags(tuning_origin).items()
                             ],
                         )
+            labels = data.horizon.model_labels
             missing = [
-                MODEL_LABELS[key]
-                for key, rows in data.training_rows.items()
-                if not rows
+                labels[key] for key, rows in data.training_rows.items() if not rows
             ]
             if missing:
                 raise ValueError(
@@ -471,6 +477,7 @@ def train_model_c(
                             "encoding": CATBOOST_CATEGORY_ENCODING,
                             "version": library_version,
                         },
+                        horizon=data.horizon,
                     )
                 )
             models = fit_model_c(
@@ -492,7 +499,12 @@ def train_model_c(
                 drive_root=share_drive,
                 selection_metric=selection_metric,
                 progress=lambda month: report(
-                    Progress("score", f"{month} 검증 지표와 기준 모델 계산 중", 4, 1)
+                    Progress(
+                        "score",
+                        f"{month} 검증 지표와 기준 모델 계산 중",
+                        len(models),
+                        1,
+                    )
                 ),
             )
 
@@ -510,7 +522,7 @@ def train_model_c(
 
         if tracking is not None:
             tracking.stage = "save"
-        report(Progress("save", "모델과 검증 결과 저장 중", 4, 1))
+        report(Progress("save", "모델과 검증 결과 저장 중", len(models), 1))
         models_dir.mkdir(parents=True, exist_ok=True)
         publishing = temporary.enter_context(
             TemporaryDirectory(prefix=".fit-", dir=models_dir)
@@ -609,7 +621,9 @@ def train_model_c(
     if local_only and share_drive is not None:
         warning = warning or NOTICE
     elif share_drive is not None and warning is None:
-        report(Progress("save", "공유 Drive에 모델과 검증 결과 게시 중", 4, 1))
+        report(
+            Progress("save", "공유 Drive에 모델과 검증 결과 게시 중", len(models), 1)
+        )
         try:
             publish_run(destination, share_drive)
         except (OSError, ValueError) as exc:
@@ -621,7 +635,7 @@ def train_model_c(
         message += " · 로컬 전용"
     elif share_drive is not None:
         message += " · 공유 Drive 게시 완료"
-    report(Progress("done", message, 4, 1))
+    report(Progress("done", message, len(models), 1))
     return destination
 
 

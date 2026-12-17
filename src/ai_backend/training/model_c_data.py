@@ -1,4 +1,4 @@
-"""Validate and join monthly data for the four Model C regressors."""
+"""Validate and join monthly data for Model C regressors."""
 
 import json
 from collections import defaultdict
@@ -18,9 +18,10 @@ from ai_backend.training.build_targets import (
     ESTIMATED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 KEYS = ("station_no", "prediction_at_kst")
-TARGETS = ("rental_0_30", "return_0_30", "rental_30_60", "return_30_60")
+TARGETS = DEFAULT_HORIZON.targets
 CATEGORICAL_NUMBERS = ("weekday", "month_of_year", "season", "precipitation_type")
 BATCH_ROWS = 65536
 TARGET_BASIS_LABELS = {
@@ -167,26 +168,35 @@ def stage_month(
     month: str,
     cutoff: date,
     columns: tuple[str, ...],
+    *,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> dict[str, int]:
     features, targets = source
-    target_cols = [f"target_{target}" for target in TARGETS]
+    target_cols = horizon.target_columns
     existing = set(pq.read_schema(targets).names)
     if not {*KEYS, *target_cols}.issubset(existing):
         raise ValueError(f"모델 C 정답 열을 찾을 수 없습니다. {month}")
     projection = ", ".join(f"f.{identifier(name)}" for name in columns)
     observations = ", ".join(f"y.{name}" for name in target_cols)
     has_label = " OR ".join(f"y.{name} IS NOT NULL" for name in target_cols)
-    # 검증 시작 또는 종료 경계 이후의 거래가 정답에 들어오지 않도록 60분을 확보합니다.
+    # 마지막 구간까지 검증 시작 또는 종료 경계를 넘지 않는 행만 사용한다.
     db.sql(
         f"""
         SELECT {projection}, f.prediction_at_kst, {observations}
         FROM read_parquet(?) f
         JOIN read_parquet(?) y USING (station_no, prediction_at_kst)
         WHERE f.prediction_at_kst >= ?::DATE AND f.prediction_at_kst < ?::DATE
-          AND f.prediction_at_kst <= ?::DATE - INTERVAL '60 minutes'
+          AND f.prediction_at_kst <= ?::DATE - ? * INTERVAL '1 minute'
           AND ({has_label})
         """,
-        params=[str(features), str(targets), f"{month}-01", month_end(month), cutoff],
+        params=[
+            str(features),
+            str(targets),
+            f"{month}-01",
+            month_end(month),
+            cutoff,
+            horizon.max_minutes,
+        ],
     ).write_parquet(str(output), compression="zstd")
     if db.execute(
         """SELECT 1 FROM read_parquet(?) GROUP BY station_no, prediction_at_kst
@@ -200,7 +210,7 @@ def stage_month(
         + " FROM read_parquet(?)",
         [str(output)],
     ).fetchall()
-    return dict(zip(TARGETS, counts[0], strict=True))
+    return dict(zip(horizon.targets, counts[0], strict=True))
 
 
 def identifier(name: str) -> str:

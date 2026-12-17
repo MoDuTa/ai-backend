@@ -13,7 +13,7 @@ from catboost import CatBoostError, CatBoostRegressor
 
 from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.catboost_worker import CANDIDATE_ERROR_EXIT
-from ai_backend.training.model_c_data import TARGETS, identifier
+from ai_backend.training.model_c_data import identifier
 from ai_backend.training.model_c_metrics import ScoringFeatures
 from ai_backend.training.model_c_preparation import PreparedModelCData
 
@@ -51,7 +51,7 @@ def fit_catboost_regressor(
     *,
     on_memory: Callable[[dict], None] | None = None,
 ) -> CatBoostRegressor:
-    if target not in TARGETS:
+    if target not in data.horizon.targets:
         raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
     fields = _feature_fields(data.columns, data.categorical, CATBOOST_CATEGORY_ENCODING)
 

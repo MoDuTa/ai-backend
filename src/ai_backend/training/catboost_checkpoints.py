@@ -1,4 +1,4 @@
-"""Local recovery and memory telemetry for an interrupted four-target fit."""
+"""Local recovery and memory telemetry for an interrupted Model C fit."""
 
 import json
 from contextlib import contextmanager
@@ -14,7 +14,7 @@ from catboost import CatBoostRegressor
 
 from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing.output_lock import output_lock
-from ai_backend.training.model_c_data import TARGETS
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 SAMPLE_SECONDS = 3
 
@@ -23,6 +23,7 @@ SAMPLE_SECONDS = 3
 class CatBoostCheckpoints:
     folder: Path
     log: Path
+    horizon: PredictionHorizon = DEFAULT_HORIZON
 
     def record(self, target: str, event: dict) -> None:
         row = {
@@ -125,16 +126,26 @@ class CatBoostCheckpoints:
 
 
 @contextmanager
-def catboost_checkpoints(models_dir: Path, run_id: str, identity: dict):
+def catboost_checkpoints(
+    models_dir: Path,
+    run_id: str,
+    identity: dict,
+    *,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
+):
     # Bump the schema when preparation or training semantics change.
-    key = sha256(json.dumps([1, identity], sort_keys=True).encode()).hexdigest()
+    # 기존 60분 작업의 복구 키는 그대로 두고, 다른 구간에서 저장된 모델과 분리한다.
+    key_parts = (
+        [1, identity] if horizon == DEFAULT_HORIZON else [2, identity, horizon.targets]
+    )
+    key = sha256(json.dumps(key_parts, sort_keys=True).encode()).hexdigest()
     root = models_dir / ".catboost"
     folder = root / key
     folder.mkdir(parents=True, exist_ok=True)
     with output_lock(folder / "fit.lock"):
-        checkpoints = CatBoostCheckpoints(folder, root / f"{run_id}.jsonl")
+        checkpoints = CatBoostCheckpoints(folder, root / f"{run_id}.jsonl", horizon)
         yield checkpoints
         # Keep interrupted targets until the complete local run has been published.
-        for target in TARGETS:
+        for target in horizon.targets:
             for suffix in (".cbm", ".sha256", ".tmp"):
                 (folder / f"{target}{suffix}").unlink(missing_ok=True)

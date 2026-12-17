@@ -7,7 +7,7 @@ import pandas as pd
 import pyarrow as pa
 import xgboost as xgb
 
-from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, identifier
+from ai_backend.training.model_c_data import BATCH_ROWS, identifier
 from ai_backend.training.model_c_metrics import ScoringFeatures
 from ai_backend.training.model_c_preparation import PreparedModelCData
 
@@ -86,7 +86,7 @@ def fit_xgboost_regressor(
     engine_params: dict,
     on_iteration: Callable[[int], None],
 ) -> xgb.Booster:
-    if target not in TARGETS:
+    if target not in data.horizon.targets:
         raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
     typed = {
         column: pd.Index(values, dtype="str" if column in data.encoding else "int64")

@@ -18,13 +18,9 @@ from ai_backend.training.build_targets import (
     RECORDED_TARGET_BASIS,
     write_recorded_targets,
 )
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON
 
-TARGETS = (
-    "target_rental_0_30",
-    "target_return_0_30",
-    "target_rental_30_60",
-    "target_return_30_60",
-)
+TARGETS = DEFAULT_HORIZON.target_columns
 
 
 def split(month):
@@ -123,8 +119,12 @@ def build_month(db, month, current, following, previous, folder, input_meta):
     start = date.fromisoformat(month + "-01")
     end = (start + timedelta(days=32)).replace(day=1)
     # 다음 분할의 첫 거래를 봐야 12시간을 채우는 공백은 소급 적용하지 않는다.
-    cutoff = {"train": date(2025, 7, 1), "validation": date(2026, 1, 1),
-              "test": date(2026, 7, 1), "reserve": date.max}[split(month)]
+    cutoff = {
+        "train": date(2025, 7, 1),
+        "validation": date(2026, 1, 1),
+        "test": date(2026, 7, 1),
+        "reserve": date.max,
+    }[split(month)]
     # 같은 분할일 때만 다음 달 첫 50분을 사용한다. 반개구간 끝이
     # 경계와 정확히 같으면 세 칸 모두 현재 분할에 있어 정답이 유효하다.
     paths = [current] + (

@@ -1,0 +1,54 @@
+"""모델 C에서 예측할 마지막 시각과 구간별 대여·반납 모델의 순서를 정의한다."""
+
+from dataclasses import dataclass
+
+# 기준 시각부터의 분 단위 오프셋. 각 구간은 시작을 포함하고 끝은 제외한다.
+PREDICTION_INTERVALS = ((0, 30), (30, 60), (60, 90), (90, 120))
+SUPPORTED_HORIZONS = tuple(end for _, end in PREDICTION_INTERVALS)
+_DIRECTIONS = (("rental", "대여"), ("return", "반납"))
+
+
+@dataclass(frozen=True)
+class PredictionHorizon:
+    """최대 예측 시간까지 30분 구간마다 대여와 반납을 각각 학습한다."""
+
+    max_minutes: int = 60
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.max_minutes) is not int
+            or self.max_minutes not in SUPPORTED_HORIZONS
+        ):
+            raise ValueError(
+                f"최대 예측 시간은 {SUPPORTED_HORIZONS} 중 하나여야 합니다(분)."
+            )
+
+    @property
+    def intervals(self) -> tuple[tuple[int, int], ...]:
+        return tuple(
+            pair for pair in PREDICTION_INTERVALS if pair[1] <= self.max_minutes
+        )
+
+    @property
+    def model_labels(self) -> dict[str, str]:
+        return {
+            f"{direction}_{start}_{end}": f"{start}~{end}분 {label}"
+            for start, end in self.intervals
+            for direction, label in _DIRECTIONS
+        }
+
+    @property
+    def targets(self) -> tuple[str, ...]:
+        return tuple(self.model_labels)
+
+    @property
+    def target_columns(self) -> tuple[str, ...]:
+        return tuple(f"target_{target}" for target in self.targets)
+
+    @property
+    def model_count(self) -> int:
+        return len(self.targets)
+
+
+# 기존 월별 학습셋과 모델은 최대 60분을 기준으로 저장되어 있다.
+DEFAULT_HORIZON = PredictionHorizon()

@@ -28,6 +28,7 @@ from ai_backend.features.sharing_policy import (
 )
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON
 from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
 EXPERIMENT = "moduta-model-c"
@@ -421,8 +422,13 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
         raise ValueError(NOTICE)
     if not is_evaluation:
         models = info["models"]
-        if not isinstance(models, dict) or len(set(models.values())) != 4:
-            raise ValueError("공유할 모델 파일 4개의 이름이 필요합니다.")
+        count = DEFAULT_HORIZON.model_count
+        if (
+            not isinstance(models, dict)
+            or len(models) != count
+            or len(set(models.values())) != count
+        ):
+            raise ValueError(f"공유할 모델 파일 {count}개의 이름이 필요합니다.")
         names.extend(models.values())
     if any(
         not isinstance(name, str)
