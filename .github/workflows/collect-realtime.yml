@@ -1,9 +1,4 @@
 name: 실시간 재고 및 날씨 수집
-# 보류된 회차만 구분한다. collection-pages.yml은 완료 이벤트의 display_title을 읽는다.
-run-name: >-
-  ${{ (github.event.schedule == '2-52/10 * * * *' || inputs.kind == 'rental_history')
-      && vars.SEOUL_RENTAL_HTTPS_PORT == ''
-      && '서울 대여이력 수집 보류 (HTTPS 미설정)' || github.workflow }}
 on:
   schedule:
     - cron: '3-53/10 * * * *'
@@ -30,8 +25,6 @@ concurrency:
 
 jobs:
   collect:
-    # 공식 HTTPS 포트를 확인하기 전에는 건별 이력의 예약·수동 수집을 모두 보류한다.
-    if: ${{ (github.event.schedule != '2-52/10 * * * *' && inputs.kind != 'rental_history') || vars.SEOUL_RENTAL_HTTPS_PORT != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
@@ -91,7 +84,6 @@ jobs:
         id: collect
         env:
           TASHU_API_KEY: ${{ secrets.TASHU_API_KEY }}
-          SEOUL_RENTAL_HTTPS_PORT: ${{ vars.SEOUL_RENTAL_HTTPS_PORT }}
           SEOUL_API_KEY: ${{ secrets.SEOUL_API_KEY }}
           DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
         run: |
