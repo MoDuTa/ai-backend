@@ -31,7 +31,6 @@ from ai_backend.features.monthly_context import load_events, load_transit
 from ai_backend.features.monthly_inputs import (
     CAPACITY_JOIN,
     PRESSURE_RELEASE,
-    PRESSURE_SQL,
     SRTM_JOIN,
     STATION_SNAPSHOTS_SQL,
     TRANSIT_HISTORY_DAYS,
@@ -64,7 +63,11 @@ from ai_backend.features.registry import (
     REQUIRED_LABELS,
     TARGET_EVIDENCE_FILES,
 )
-from ai_backend.features.seoul_weather import GRID_GROUPS, stage_weather_fills
+from ai_backend.features.seoul_weather import (
+    GRID_GROUPS,
+    stage_pressure,
+    stage_weather_fills,
+)
 from ai_backend.features.sharing_policy import srtm_local_only
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.neighbor_usage_nd import (
@@ -205,39 +208,19 @@ def write_features(
             )
         )
 
+    grid_groups = tuple(key for key in GRID_GROUPS if key in selected)
+    weather_info = stage_weather_fills(db, inputs, grid_groups) if grid_groups else {}
     if "pressure" in selected:
-        db.execute(
-            "CREATE TEMP TABLE pressure AS " + PRESSURE_SQL,
-            [[str(path) for path in files["pressure"]], start, end],
-        )
-        # 같은 시각에는 모든 서울 대여소가 직전 정각 값을 공유한다. 누락 시 NULL이다.
+        weather_info["pressure_previous_hours"] = stage_pressure(db, inputs)
         joins.append("LEFT JOIN pressure p ON p.observed_at_kst=t.observation_hour")
         columns.append("p.sea_level_pressure_hpa")
 
-    grid_groups = tuple(key for key in GRID_GROUPS if key in selected)
     for key in grid_groups:
-        dtype = "FLOAT" if key == "weather" else "UTINYINT"
-        values = GROUP_OUTPUT_COLUMNS[key]
-        projections = ", ".join(
-            f"try_cast({name} AS {dtype}) AS {name}" for name in values
-        )
-        db.execute(
-            f"""
-            CREATE TEMP TABLE {key} AS
-            SELECT left(observed_at_kst,19)::TIMESTAMP AS observed_at,
-                   nx::INTEGER AS nx, ny::INTEGER AS ny, {projections}
-            FROM read_csv(?, header=true, all_varchar=true)
-            WHERE left(observed_at_kst,19)::TIMESTAMP >= ?::DATE - INTERVAL '1 hour'
-              AND left(observed_at_kst,19)::TIMESTAMP < ?::DATE - INTERVAL '1 hour'
-            """,
-            [[str(path) for path in files[key]], start, end],
-        )
         joins.append(
             f"LEFT JOIN {key} ON {key}.observed_at=t.observation_hour "
             f"AND {key}.nx=s.nx::INTEGER AND {key}.ny=s.ny::INTEGER"
         )
-    weather_info = stage_weather_fills(db, inputs, grid_groups) if grid_groups else None
-    use_fills = bool(weather_info and weather_info["stations"])
+    use_fills = bool(weather_info.get("stations"))
     if use_fills:
         joins.append(
             "LEFT JOIN weather_fills wf ON wf.snapshot_month=s.snapshot_month "

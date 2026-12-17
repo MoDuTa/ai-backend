@@ -198,14 +198,18 @@ def test_pressure_hourly_lag_and_year_boundary(work_dir: Path):
         """,
         params=[str(features)],
     ).fetchall()
-    expected = [1005.2, 1005.2, 1005.3, None, None, 1005.4, 1005.4, 1005.5, 1005.6]
+    expected = [1005.2, 1005.2, 1005.3, 1005.3, None, 1005.4, 1005.4, 1005.5, 1005.6]
     assert [row[1:] for row in rows] == [(2, v, v) for v in expected]
     meta = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     assert meta["pressure_release"] == {
         "station_id": 108,
         "policy": "hourly_lag",
+        "fallback": "previous_hour_v1",
         "lag_minutes": 60,
     }
+    assert meta["weather_fallback"]["pressure_previous_hours"] == [
+        "2025-01-01T01:00:00", "2025-01-01T08:00:00"
+    ]
     assert meta["weather_lag_minutes"] == 60
     request = WorkflowRequest(
         str(drive),
@@ -229,7 +233,51 @@ def test_pressure_hourly_lag_and_year_boundary(work_dir: Path):
     quality = read_quality(folder / "quality.json")
     assert quality["feature_rows"] == 2 * 31 * 144
     missing = quality["feature_missing"]["sea_level_pressure_hpa"]
-    assert missing["count"] == 2 * (31 * 144 - 5 * 6)
+    assert missing["count"] == 2 * (31 * 144 - 7 * 6)
+
+
+def test_grid_weather_year_boundary_and_no_chained_repairs(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    write_rentals(drive, "2025-01")
+    # 전년도 파일에는 직전 22시만 있다. 23시 행이 없어도 전년도 파일이 필요하다.
+    header = "observed_at_kst,nx,ny,temperature_c,precipitation_1h_mm,relative_humidity_pct,wind_speed_ms\n"
+    for year, data in {
+        2024: "2024-12-31T22:00:00+09:00,60,127,10,0,55,1\n",
+        2025: (
+            "2025-01-01T00:00:00+09:00,60,127,-50,0,,\n"
+            "2025-01-01T01:00:00+09:00,60,127,-1,2,42,0\n"
+            "2025-01-01T02:00:00+09:00,60,127,-50,-1,101,-1\n"
+            "2025-01-01T02:00:00+09:00,59,127,9,0,22,2\n"
+            "2025-01-01T02:00:00+09:00,61,127,13,8,62,4\n"
+            "2025-01-01T02:00:00+09:00,61,128,37,80,99,8\n"
+        ),
+    }.items():
+        with gzip.open(fixture_path(drive, WEATHER_FILES.format(year=year)), "wt") as f:
+            f.write(header + data)
+    build_monthly_dataset(drive, out, "2025-01", ("weather",))
+    folder = out / "features-weather" / "2025-01"
+    rows = duckdb.sql("""
+        SELECT temperature_c, precipitation_1h_mm, relative_humidity_pct, wind_speed_ms
+        FROM read_parquet(?) WHERE prediction_at_kst < '2025-01-01 05:00'
+        ORDER BY prediction_at_kst
+    """, params=[str(folder / "features.parquet")]).fetchall()
+    assert rows == (
+        [(10, 0, 55, 1)] * 6
+        + [(None, 0, None, None)] * 6
+        + [(-1, 2, 42, 0)] * 6
+        + [(11, 4, 42, 0)] * 6
+        + [(None, None, None, None)] * 6
+    )
+    meta = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    assert WEATHER_FILES.format(year=2024) in meta["source_files"]
+    report = meta["weather_fallback"]["hourly"]["weather"]
+    assert report["invalid_counts"]["temperature_c"] == 2
+    assert any(
+        item["column"] == "temperature_c" and item["method"] == "adjacent"
+        and item["source_grids"] == [[59, 127], [61, 127]]
+        for item in report["fills"]
+    )
 
 
 def test_pending_transit_output_is_not_selected(work_dir: Path) -> None:
@@ -304,7 +352,7 @@ def test_selected_features_use_only_available_sources(work_dir: Path) -> None:
     assert quality["missing_feature_days"] == []
     assert "2024-05-06" not in quality["missing_target_days"]
     assert quality["target_coverage"]["target_rental_0_30"]["count"] == 4
-    assert quality["feature_missing"]["temperature_c"]["count"] == rows - 6
+    assert quality["feature_missing"]["temperature_c"]["count"] == rows - 12
 
     build_monthly_dataset(drive, out, "2024-05", ())
     assert set(output_profiles(out)) == {profile, "features-base"}
@@ -319,7 +367,7 @@ def test_selected_features_use_only_available_sources(work_dir: Path) -> None:
 @pytest.mark.parametrize(
     "groups", [("weather",), ("precipitation",), ("weather", "precipitation")]
 )
-def test_seoul_weather_fills_only_missing_fields_at_the_same_hour(work_dir: Path, groups):
+def test_seoul_weather_fixed_grids_use_only_direct_observations(work_dir: Path, groups):
     drive, out = work_dir / "drive", work_dir / "output"
     write_fixture(drive)
     # 1번은 6일 게시된 기준판이 적용되는 7일에 동쪽 후보에서 남쪽 후보로 바뀐다.
@@ -365,10 +413,10 @@ def test_seoul_weather_fills_only_missing_fields_at_the_same_hour(work_dir: Path
     expected = [
         ("1", 60, 129, 0, 0, 82, 1, 0),
         ("2", 59, 129, 9, 2, 70, 3, 2),
-        ("3", 59, 127, None, None, None, None, None),
+        ("3", 59, 127, 9, 2, 70, 3, 2),
         ("4", 60, 129, 0, 0, None, 1, 0),
         ("1", 60, 129, 10, 1, 80, 4, 1),
-        ("1", 60, 129, None, None, None, None, None),
+        ("1", 60, 129, 10, 1, 80, 4, 1),
     ]
     assert rows == [
         row[:3] + (row[3:7] if "weather" in groups else ())
@@ -382,7 +430,8 @@ def test_seoul_weather_fills_only_missing_fields_at_the_same_hour(work_dir: Path
     assert mappings[0]["imputed_hours"] == {
         name: int(name == "relative_humidity_pct") for name in fields
     }
-    assert mappings[2]["imputed_hours"] == dict.fromkeys(fields, 1)
+    assert mappings[2]["imputed_hours"] == dict.fromkeys(fields, 2)
+    assert mappings[2]["previous_hours"] == dict.fromkeys(fields, 1)
     request = WorkflowRequest(
         str(drive), str(out), str(work_dir / "models"), str(work_dir / "tracking"),
         ("2024-05",), "2024-06", "2024-06", groups, True, 1,

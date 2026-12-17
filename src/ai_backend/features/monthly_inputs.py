@@ -55,19 +55,22 @@ from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionH
 
 TRANSIT_HISTORY_DAYS = 56
 WEATHER_LAG_MINUTES = 60
+# 첫 예측의 관측값이 빠졌다면 전월 22시까지 필요하다. 공개 시차 자체는 그대로다.
+WEATHER_LOOKBACK_MINUTES = WEATHER_LAG_MINUTES + 60
 
 # 실시간 수신 기록이 없는 과거 ASOS에도 격자 실황과 같은 지연을 가정한다.
 # 월초 00:00~00:50에는 전월 23시가 필요하고, 말일 23시는 다음 달부터 쓴다.
 PRESSURE_RELEASE = {
     "station_id": 108,
     "policy": "hourly_lag",
+    "fallback": "previous_hour_v1",
     "lag_minutes": WEATHER_LAG_MINUTES,
 }
 PRESSURE_SQL = f"""
 SELECT observed_at_kst, sea_level_pressure_hpa
 FROM read_parquet(?)
 WHERE station_id = {PRESSURE_RELEASE["station_id"]}
-  AND observed_at_kst >= ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
+  AND observed_at_kst >= ?::DATE - INTERVAL '{WEATHER_LOOKBACK_MINUTES} minutes'
   AND observed_at_kst < ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
   AND date_trunc('hour', observed_at_kst) = observed_at_kst
   AND pressure_status IN ('normal', 'unflagged')
@@ -514,8 +517,8 @@ def find_month_inputs(
                     (path,),
                     f"""
                 SELECT nx, ny, {columns} FROM read_csv(?, header=true, all_varchar=true)
-                WHERE try_cast(left(observed_at_kst,19) AS TIMESTAMP) >= ?::DATE - INTERVAL '1 hour'
-                  AND try_cast(left(observed_at_kst,19) AS TIMESTAMP) < ?::DATE - INTERVAL '1 hour'
+                WHERE try_cast(left(observed_at_kst,19) AS TIMESTAMP) >= ?::DATE - INTERVAL '{WEATHER_LOOKBACK_MINUTES} minutes'
+                  AND try_cast(left(observed_at_kst,19) AS TIMESTAMP) < ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
                 LIMIT 1
             """,
                     start,
