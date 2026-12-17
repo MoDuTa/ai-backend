@@ -11,6 +11,7 @@ import requests
 
 from ai_backend.collection.recovery import LABELS, check_dates
 from ai_backend.collection.sources import KST
+from ai_backend.drive.auth import DriveError
 from ai_backend.ui.recovery_queue import DispatchRejected, RecoveryQueue
 
 REMOTE_QUEUE = RecoveryQueue()
@@ -18,6 +19,10 @@ API = "https://api.github.com/repos/MoDuTa/ai-backend/actions"
 WORKFLOW = "recover-collection.yml"
 TOKEN = "MODUTA_RECOVERY_TOKEN"
 LIMIT = 8 * 1024 * 1024
+
+
+class _MissingArtifact(ValueError):
+    """목록 조회 이후 삭제되거나 만료된 보고서."""
 
 
 def _request(path, payload=None):
@@ -51,6 +56,8 @@ def _request(path, payload=None):
         raise ValueError(
             "토큰 만료 여부와 ai-backend의 Actions 읽기·쓰기 권한을 확인하세요."
         )
+    if path.endswith("/zip") and response.status_code in (404, 410):
+        raise _MissingArtifact("복구 보고서가 삭제되었거나 만료됐습니다.")
     if response.status_code == 404:
         raise ValueError(
             "develop에 복구 워크플로우가 배포됐는지, 저장소 접근 권한이 있는지 확인하세요."
@@ -89,6 +96,8 @@ def _download(url):
         raise ValueError("잘못된 보고서 주소입니다.")
     try:
         with requests.get(url, timeout=20, stream=True) as response:
+            if response.status_code in (404, 410):
+                raise _MissingArtifact("복구 보고서가 삭제되었거나 만료됐습니다.")
             response.raise_for_status()
             data = io.BytesIO()
             for chunk in response.iter_content(65536):
@@ -97,6 +106,8 @@ def _download(url):
                     raise ValueError("보고서 크기 제한을 초과했습니다.")
         with zipfile.ZipFile(data) as archive, archive.open("recovery.json") as report:
             return json.loads(report.read(LIMIT + 1))
+    except _MissingArtifact:
+        raise
     except (
         requests.RequestException,
         zipfile.BadZipFile,
@@ -168,7 +179,10 @@ def _previous_part(files, run_id, attempt, part, current):
     }
     for number in sorted(candidates, reverse=True):
         file = candidates[number]
-        report = _download(_request(f"/artifacts/{int(file['id'])}/zip"))
+        try:
+            report = _download(_request(f"/artifacts/{int(file['id'])}/zip"))
+        except _MissingArtifact:
+            continue
         if report.get("part") != part or report.get("status") == "lookup_failed":
             continue
         if any(
@@ -193,14 +207,34 @@ def status(run_id, queue: RecoveryQueue | None = None):
             if run["status"] == "in_progress"
             else "GitHub 실행 대기 중"
         ), None
+    warning = ""
     if queue is not None:
         # 보고서 만료나 다운로드 오류와 관계없이 실행 자체는 종료됐다.
         if int(run["id"]) != run_id:
             raise ValueError("복구 실행 ID를 확인하세요.")
-        queue.record_completion(
-            run_id, datetime.fromisoformat(run["created_at"]).astimezone(KST)
-        )
-    attempt = int(run["run_attempt"])
+        created = datetime.fromisoformat(run["created_at"]).astimezone(KST)
+        try:
+            queue.record_completion(run_id, created)
+        except (DriveError, OSError, ValueError):
+            # GitHub 보고서가 있어도 Drive 접수 보호는 그대로 유지한다.
+            warning = (
+                " · 경고 · Drive 완료 기록 저장 미확인. Actions 실행 이력을 유지하세요."
+            )
+    try:
+        report = _completed_report(path, run_id, int(run["run_attempt"]))
+    except ValueError as exc:
+        if warning:
+            raise ValueError(f"{exc}{warning}") from exc
+        raise
+    message = (
+        "복구 검사 완료"
+        if run["conclusion"] == "success"
+        else "일부 실패 · 상세 내역 확인 필요"
+    )
+    return message + warning, report
+
+
+def _completed_report(path, run_id, attempt):
     name = f"recovery-{run_id}-{attempt}"
     files = _artifacts(path)
     period_file = files.get(name)
@@ -224,9 +258,4 @@ def status(run_id, queue: RecoveryQueue | None = None):
         )
     if not set(report["groups"]).issubset(LABELS.values()):
         raise ValueError("보고서의 수집 항목이 올바르지 않습니다.")
-    message = (
-        "복구 검사 완료"
-        if run["conclusion"] == "success"
-        else "일부 실패 · 상세 내역 확인 필요"
-    )
-    return message, report
+    return report

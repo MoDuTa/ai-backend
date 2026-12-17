@@ -474,3 +474,65 @@ def test_midnight_keeps_planned_hourly_inventory_even_after_source_expires(tmp_p
         assert after[f"{prefix}{start}/{hour:02d}00.json.gz"] is None
     assert callable(after[f"{prefix}2026-12-09/0000.json.gz"])
     assert after[f"seoul/station_info/{end}.json.gz"] is None
+
+
+def test_journal_outage_keeps_report_and_submission_protection(
+    api, monkeypatch, store, memory
+):
+    from ai_backend.drive.auth import DriveError
+
+    _, posts = api
+    submit()
+    run = entry(1, TODAY, posts[0]["operator_key"], "completed")
+    write = Mock(side_effect=DriveError("저장 실패"))
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "append_json", write)
+        patch.setattr(
+            client,
+            "_request",
+            Mock(return_value=dict(run, run_attempt=1, conclusion="success")),
+        )
+        patch.setattr(client, "_artifacts", lambda path: {"recovery-1-1": {"id": 2}})
+        patch.setattr(client, "_report", lambda file: {"groups": {}})
+        message, report = client.status(1, client.REMOTE_QUEUE)
+        assert report == {"groups": {}} and "Drive 완료 기록 저장 미확인" in message
+        write.assert_called_once()
+        patch.setattr(client, "_artifacts", lambda path: {})
+        with pytest.raises(ValueError, match="복구 결과.*Drive 완료 기록"):
+            client.status(1, client.REMOTE_QUEUE)
+    assert not any(v["name"].startswith("completed-") for v in memory.items.values())
+    assert submit().duplicate and len(posts) == 1
+
+
+@pytest.mark.parametrize("code", [404, 410, 401, 403, 500])
+def test_previous_artifact_only_skips_missing_zip(monkeypatch, code):
+    monkeypatch.setenv(client.TOKEN, "test-secret")
+    current = {"start": str(TODAY), "end": str(TODAY), "planned_at_kst": "t"}
+    files = {f"recovery-1-{i}": {"id": i, "expired": False} for i in (1, 2)}
+    http = Mock(
+        side_effect=[
+            Mock(status_code=code),
+            Mock(status_code=302, headers={"Location": "older"}),
+        ]
+    )
+    monkeypatch.setattr(client.requests, "request", http)
+    older = dict(current, part="period", groups={})
+    monkeypatch.setattr(client, "_download", Mock(return_value=older))
+    if code in (404, 410):
+        assert client._previous_part(files, 1, 3, "period", current) == older
+        assert http.call_count == 2
+    else:
+        with pytest.raises(ValueError, match="토큰|GitHub 응답"):
+            client._previous_part(files, 1, 3, "period", current)
+        assert http.call_count == 1
+
+
+@pytest.mark.parametrize("code", [404, 410])
+def test_signed_artifact_url_can_also_expire(monkeypatch, code):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(
+        client.requests, "get", Mock(return_value=nullcontext(Mock(status_code=code)))
+    )
+    with pytest.raises(client._MissingArtifact):
+        client._download("https://example.invalid/zip")
