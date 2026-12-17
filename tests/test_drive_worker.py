@@ -305,6 +305,69 @@ def test_timeout_does_not_overwrite_another_writer(pc, clock, monkeypatch, state
     assert pc.poll() == "idle"
 
 
+def test_basic_receipt_remains_readable_after_rollback(pc):
+    from ai_backend.drive.job_store import record_bytes
+
+    req = submit(pc)
+    pc.active = worker.Active(request=req, run_id="run-20241212-123456-12345678")
+    # 이전 개발 버전의 기본 학습 기록도 재시작 시 v1 형식으로 되돌린다.
+    pc.receipt.parent.mkdir(parents=True, exist_ok=True)
+    pc.receipt.write_text(pc.active.model_dump_json(), encoding="utf-8")
+    restored = restart(pc)
+    restored._restore(restored.receipt)
+    for phase in ("claim", "training", "publish", "sync", "failed"):
+        if phase != "claim":
+            restored._save(phase)
+        saved = json.loads(pc.receipt.read_bytes())
+        assert set(saved) == {"request", "run_id", "phase", "checksums", "error"}
+        assert saved["request"] == json.loads(record_bytes(req))
+        assert saved["phase"] == phase
+        assert not pc.extended_receipt.exists()
+        assert worker.Active.read_saved(pc.receipt.read_bytes()) == restored.active
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_damaged_past_publication_status_and_rollback(
+    pc, monkeypatch, clock, confirmed
+):
+    req = submit(pc)
+    pc.active = worker.Active(request=req, run_id="run-20241212-123456-12345678")
+    hashes = {"run.json": "a" * 64}
+    pc._save("sync", checksums=hashes)
+    for revision in range(2):
+        status = pc.store.update(
+            pc.id, req.job_id, revision=revision, state="running", progress=99
+        )
+    old = next(
+        item
+        for item in pc.store.memory.items.values()
+        if item["name"] == "status-000001.json"
+    )
+    pc.store.memory.contents[old["id"]] = b"damaged"
+    clock.now = status.updated_at.timestamp() + pc.publish_timeout
+    monkeypatch.setattr(pc.store, "published", lambda *args: confirmed)
+    fresh = restart(pc)
+    if confirmed:
+        assert fresh.poll() == "succeeded"
+    else:
+
+        def stop_before_cleanup():
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(fresh, "_finish", stop_before_cleanup)
+        with pytest.raises(KeyboardInterrupt):
+            fresh.poll()
+        assert pc.store.get(pc.id, req.job_id)[1].state == "failed"
+        # 구버전이 종료된 원본을 정리하더라도 독립 사본이 남아야 한다.
+        backup = pc.models / ".publication-timeouts" / f"{req.job_id}.json"
+        assert worker.Active.read_saved(backup.read_bytes()).checksums == hashes
+        assert pc.receipt.exists()
+        assert restart(pc).poll() == "failed"
+        saved = pc.models / ".publication-timeouts" / f"{req.job_id}.json"
+        assert worker.Active.read_saved(saved.read_bytes()).checksums == hashes
+    assert restart(pc).poll() == "idle"
+
+
 def test_timeout_retries_failed_status_write(pc, clock, monkeypatch):
     req = submit(pc, sync=False)
     (pc.drive / "jobs" / pc.id / req.job_id).mkdir(parents=True)
@@ -413,3 +476,102 @@ def test_once_and_check(pc):
     flags.check = False
     assert worker.run(pc, flags) == 1
     assert worker.run(pc, flags) == 0
+
+
+def _expiring_basic(pc, clock, monkeypatch):
+    req = submit(pc)
+    pc.active = worker.Active(request=req, run_id="run-20241212-123456-12345678")
+    pc._save("sync", checksums={"run.json": "b" * 64})
+    status = pc.store.update(
+        pc.id, req.job_id, revision=0, state="running", progress=99
+    )
+    clock.now = status.updated_at.timestamp() + pc.publish_timeout
+    monkeypatch.setattr(pc.store, "published", lambda *args: False)
+    return req
+
+
+def test_timeout_locked_backups_and_original_allow_next_job(pc, clock, monkeypatch):
+    from pathlib import Path
+
+    req = _expiring_basic(pc, clock, monkeypatch)
+    before = pc.receipt.read_bytes()
+    archive, fallback = pc._timeout_paths()
+    original = Path.replace
+
+    def locked(path, target):
+        if path == pc.receipt or target in {archive, fallback}:
+            raise PermissionError("locked")
+        return original(path, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", locked)
+        patch.setattr(
+            Path, "rename", lambda *_: pytest.fail("기본 기록은 먼저 이동하지 않습니다")
+        )
+        assert pc.poll() == "failed"
+        assert pc.store.get(pc.id, req.job_id)[1].state == "failed"
+        second = submit(pc)
+        assert pc.poll() == "failed"
+        assert pc.store.get(pc.id, second.job_id)[1].state == "failed"
+        assert pc.receipt.read_bytes() == before
+    assert restart(pc).poll() == "failed"
+    assert archive.read_bytes() == before
+
+
+def test_timeout_before_terminal_write_keeps_v1_receipt(pc, clock, monkeypatch):
+    req = _expiring_basic(pc, clock, monkeypatch)
+    before = pc.receipt.read_bytes()
+    with monkeypatch.context() as patch:
+
+        def offline(*args, **kwargs):
+            raise worker.DriveError("offline")
+
+        patch.setattr(pc.store, "update", offline)
+        with pytest.raises(worker.DriveError, match="offline"):
+            pc.poll()
+    assert pc.store.get(pc.id, req.job_id)[1].state == "running"
+    assert pc.receipt.read_bytes() == before
+    assert "result" not in json.loads(before)
+    assert restart(pc).poll() == "failed"
+
+
+def test_current_worker_recovers_pending_basic_job_before_rollback(
+    pc, clock, monkeypatch
+):
+    from pathlib import Path
+
+    _expiring_basic(pc, clock, monkeypatch)
+    before = pc.receipt.read_bytes()
+    archive, _ = pc._timeout_paths()
+    original = Path.replace
+
+    def locked(path, target):
+        if path == pc.receipt:
+            raise PermissionError("locked")
+        return original(path, target)
+
+    def stop_training(*args):
+        raise SystemExit(42)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", locked)
+        assert pc.poll() == "failed"
+        assert archive.read_bytes() == pc.receipt.read_bytes() == before
+        second = submit(pc)
+        patch.setattr(pc.store, "input_versions", lambda _: {})
+        patch.setattr(worker_model, "train", stop_training)
+        with pytest.raises(SystemExit):
+            pc.poll()
+        pending = pc.pending_receipt()
+        assert pending != pc.receipt
+        assert pending.name.endswith(f"-pending-{second.job_id}.json")
+        assert pc.store.get(pc.id, second.job_id)[1].state == "running"
+
+    # 잠금 해제 후에는 이전 종료 기록과 후속 처리 기록을 각각 인수해야 한다.
+    restored = restart(pc)
+    assert restored.poll() == "failed"
+    assert restored.pending_receipt() == pending
+    assert restored.poll() == "failed"
+    assert restored.store.get(pc.id, second.job_id)[1].state == "failed"
+    assert restored.pending_receipt() is None
+    assert archive.read_bytes() == before

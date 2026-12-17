@@ -194,3 +194,35 @@ def test_socket_session_and_origin(login, monkeypatch):
     page.request.cookies[web.SESSION_COOKIE] = key
     auth.sessions.clear()
     rejected(ORIGIN)
+
+
+def test_remote_recovery_requires_explicit_role():
+    import asyncio
+
+    from ai_backend.collection.public_status import read_public_day
+    from ai_backend.ui import recovery_client
+    from ai_backend.ui.remote_auth import recovery_emails
+    from ai_backend.ui.remote_dashboard import collection_call
+
+    admin = "admin@example.org"
+    member = "member@example.org"
+    accounts = frozenset([admin, member])
+    assert not recovery_emails("", accounts)
+    ops = recovery_emails("ADMIN@example.org,other@example.org", accounts)
+    assert ops == {admin}
+    calls = []
+
+    async def io(function, *args):
+        if function is recovery_client.dispatch:
+            assert args == ("start", "end", admin, ops)
+        calls.append(function)
+
+    async def scenario():
+        await collection_call(io, member, ops, read_public_day)
+        for fn in (recovery_client.dispatch, recovery_client.status):
+            with pytest.raises(ValueError, match="운영자"):
+                await collection_call(io, member, ops, fn)
+        await collection_call(io, admin, ops, recovery_client.dispatch, "start", "end")
+
+    asyncio.run(scenario())
+    assert calls == [read_public_day, recovery_client.dispatch]

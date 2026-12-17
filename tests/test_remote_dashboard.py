@@ -248,3 +248,36 @@ def test_logout_during_prepare_blocks_publication(queue, monkeypatch):
             assert not queue.requests
 
     asyncio.run(interact())
+
+
+def test_history_recovery_keeps_submission_feedback(queue, monkeypatch):
+    service = TrainingService(("desktop",))
+    original = service.history
+
+    def history(worker):
+        if queue.requests:
+            raise DriveError("작업 이력 조회 실패")
+        return original(worker)
+
+    monkeypatch.setattr(service, "history", history)
+
+    async def interact():
+        page = partial(dashboard, service, lambda: "member@example.com")
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.", retries=50)
+            with user:
+                [train] = user.find(marker="request-train").elements
+                [validate] = user.find(marker="request-validate").elements
+                train.set_value(["2024-01"])
+                validate.set_value(["2024-02"])
+            user.find(kind=ui.button, content="학습 요청 등록").click()
+            await user.should_see("작업 이력 조회 실패", retries=50)
+            [job_id] = queue.requests
+            monkeypatch.setattr(service, "history", original)
+            user.find(kind=ui.button, content="이력 새로고침").click()
+            await user.should_see("대기 · 0%", retries=50)
+            await user.should_not_see("작업 이력 조회 실패")
+            await user.should_see(f"등록 완료 · {job_id}")
+
+    asyncio.run(interact())

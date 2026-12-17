@@ -1,6 +1,7 @@
 """Drive 기반 학습 요청 화면. 로컬 학습 대시보드와 독립적으로 실행한다."""
 
 import argparse
+import json
 import os
 from collections.abc import Callable
 from datetime import timedelta, timezone
@@ -10,11 +11,23 @@ from nicegui import app, run, ui
 from pydantic import ValidationError
 
 from ai_backend.drive.auth import DriveError
-from ai_backend.drive.job_schema import Training, consecutive
+from ai_backend.drive.job_schema import (
+    TASK_LABELS,
+    Preview,
+    Training,
+    TrialReference,
+    Tune,
+    consecutive,
+)
 from ai_backend.drive.training_requests import TrainingService, worker_ids
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
-from ai_backend.ui.remote_auth import RemoteAuth
+from ai_backend.ui.platform_tabs import platform_tabs
+from ai_backend.ui.remote_auth import RemoteAuth, recovery_emails
+from ai_backend.ui.remote_data import data_panel, generation
+from ai_backend.ui.remote_jobs import Actions
+from ai_backend.ui.training_settings_form import training_settings_form
+from ai_backend.ui.training_settings_state import TrainingSettingsState
 
 KST = timezone(timedelta(hours=9))
 STATES = {
@@ -26,11 +39,13 @@ STATES = {
 }
 STYLE = """
 <style>
+:root {--line:#dfe8eb;--mint:#e8f7f3}
+.remote-card .model-settings h2 {font-size:18px;font-weight:bold;line-height:1.4}
 body {background:#eff4f5;color:#142837;font-family:'Malgun Gothic',sans-serif}
 .nicegui-content {padding:0;gap:0}
 .remote-bar {width:100%;background:white;border-bottom:1px solid #dfe8eb}
-.remote-width {width:min(1120px,100%);margin:auto;padding:18px clamp(16px,3vw,32px)}
-.remote-grid {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);align-items:start;gap:22px}
+.remote-width {width:min(1360px,100%);margin:auto;padding:18px clamp(16px,3vw,32px)}
+.remote-grid {width:100%;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.1fr);align-items:start;gap:22px}
 .remote-card {background:white;border:1px solid #dfe8eb;border-radius:16px;padding:22px;min-width:0;
               display:flex;flex-direction:column;gap:16px;overflow-wrap:anywhere}
 .remote-card .q-field {width:100%;min-width:0}
@@ -50,7 +65,40 @@ def profile_label(name):
     )
 
 
-def history_rows(records):
+def training_request(settings: TrainingSettingsState, **fields) -> Training:
+    """달이나 설정을 바꿔도 튜닝 검증 월은 독립 테스트에서 계속 제외한다."""
+    values = settings.resolved() if settings.mode == "custom" else None
+    months = ()
+    reference = None
+    if settings.recommendation:
+        source, result = settings.recommendation
+        months = source["validation_months"]
+        # 이전 이력에는 UUID가 없어 공유본을 특정할 수 없다.
+        if (
+            "study_uuid" in result
+            and settings.algorithm == source["algorithm"]
+            and values == result["settings"]
+            and all(
+                fields[key] == source[key]
+                for key in ("metric", "profile", "training_months", "validation_months")
+            )
+        ):
+            reference = TrialReference(
+                study_id=result.get("study_id"),
+                study_uuid=result["study_uuid"],
+                share_digest=result.get("share_digest"),
+                trial_number=result["ranking"][0].get("trial"),
+            )
+    return Training(
+        algorithm=settings.algorithm,
+        settings=values,
+        tuning_months=months,
+        tuning_reference=reference,
+        **fields,
+    )
+
+
+def history_rows(records, apply_trial, email, cancel):
     if not records:
         ui.label("이 PC에 등록된 요청이 없습니다.").classes("remote-small")
     for request, status in records:
@@ -61,10 +109,18 @@ def history_rows(records):
                 heading = (
                     (training.title or ALGORITHM_LABELS[training.algorithm])
                     if training
+                    else TASK_LABELS[request.operation.action]
+                    if request.operation
                     else "연결 확인"
                 )
                 ui.label(heading).classes("font-bold")
                 ui.badge(f"{state} · {status.progress}%").style(f"background:{color}")
+            if status.state == "queued" and request.operator_id == email:
+                ui.button(
+                    "대기 요청 취소",
+                    icon="cancel",
+                    on_click=partial(cancel, request.worker_id, request.job_id),
+                ).props("flat dense color=negative")
             if training:
                 ui.label(
                     f"{ALGORITHM_LABELS[training.algorithm]} · 학습 {len(training.training_months)}개월 · 검증 {len(training.validation_months)}개월"
@@ -82,13 +138,69 @@ def history_rows(records):
                 ui.label(request.job_id).classes("text-xs")
                 if training:
                     ui.label(profile_label(training.profile))
+                    ui.label(f"평가 기준 · {training.metric.upper()}")
+                    if ref := training.tuning_reference:
+                        ui.label(
+                            f"원본 Study {ref.study_id} · Trial #{ref.trial_number}"
+                        )
+                    elif training.tuning_months:
+                        ui.label("추천 설정 활용 · 원본 Trial 연결 없음")
+                    if training.description:
+                        ui.label(training.description)
+                    if training.settings:
+                        ui.code(str(training.settings))
                     ui.label("학습 · " + ", ".join(training.training_months))
                     ui.label("검증 · " + ", ".join(training.validation_months))
+                if request.operation:
+                    ui.code(
+                        request.operation.model_dump_json(indent=2), language="json"
+                    ).classes("w-full")
+                if status.result and isinstance(request.operation, Tune):
+                    spec = request.operation.training
+                    ranking = status.result.get("ranking", [])
+                    if ranking:
+                        ui.label(
+                            f"{spec.algorithm} · {spec.metric.upper()} · 상위 {len(ranking)}개"
+                        )
+                        ui.table(rows=ranking, row_key="trial", pagination=5).classes(
+                            "w-full"
+                        )
+                        ui.button(
+                            "추천 설정 불러오기",
+                            on_click=partial(apply_trial, spec, status.result),
+                        )
+                if status.result:
+                    ui.code(
+                        json.dumps(status.result, ensure_ascii=False, indent=2),
+                        language="json",
+                    ).classes("w-full")
                 if status.run_id:
                     ui.label(status.run_id)
 
 
-def dashboard(service: TrainingService, current_operator: Callable[[], str]):
+async def collection_call(io, email, operators, function, *args):
+    from ai_backend.collection.public_status import read_public_day
+    from ai_backend.ui import recovery_client
+
+    if function is not read_public_day and email not in operators:
+        raise ValueError("수집 복구는 지정된 운영자만 실행할 수 있습니다.")
+    if function is recovery_client.dispatch:
+        start, end = args
+        args = (start, end, email, operators)
+    elif function is recovery_client.status:
+        args = (*args, recovery_client.REMOTE_QUEUE)
+    try:
+        return await io(function, *args)
+    except DriveError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def dashboard(
+    service: TrainingService,
+    current_operator: Callable[[], str],
+    *,
+    operators=frozenset(),
+):
     # 세션 만료나 다른 탭의 로그아웃 이후에는 열린 화면에서도 요청할 수 없다.
     email = current_operator()
 
@@ -126,10 +238,20 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             )
         else:
             hint.set_text("공유 Drive에 있는 학습셋을 선택하세요.")
-        submit.set_text("같은 요청 다시 확인" if pending else "학습 요청 등록")
+        submit.set_text(
+            "같은 요청 다시 확인"
+            if pending
+            else "튜닝 요청 등록"
+            if settings.mode == "optuna"
+            else "학습 요청 등록"
+        )
         submit.set_enabled(not busy and (pending is not None or can_send))
         for control in controls:
             control.set_enabled(not busy and pending is None)
+        settings_box.props(
+            "inert" if busy or pending else "",
+            remove="" if busy or pending else "inert",
+        )
         reload_data.set_enabled(not busy and pending is None)
         reload_jobs.set_enabled(not busy and bool(worker.value))
 
@@ -139,28 +261,95 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
         validate.set_options(options, value=[])
         update_form()
 
-    async def refresh_jobs():
+    def apply_trial(spec, result):
+        if busy or pending:
+            return
+        try:
+            settings.load_trial(
+                spec.algorithm, result["settings"], source=(spec.model_dump(), result)
+            )
+            metric.set_value(spec.metric)
+            if spec.profile in catalog:
+                profile.set_value(spec.profile)
+                select_profile()
+                choices = catalog[spec.profile]
+                train.set_value([m for m in spec.training_months if m in choices])
+                validate.set_value([m for m in spec.validation_months if m in choices])
+            redraw()
+            feedback.set_text(
+                "추천 설정 적용 · 독립 테스트 제외 월 "
+                + ", ".join(spec.validation_months)
+            )
+        except ValueError as exc:
+            feedback.set_text(str(exc))
+
+    records = []
+    snapshot = 0
+    checking = False
+
+    async def cancel(selected, job):
+        try:
+            await authorized_io(service.cancel, selected, email, job)
+        except DriveError as exc:
+            feedback.set_text(str(exc))
+        await refresh_jobs()
+
+    def render():
+        jobs.clear()
+        filtered = [
+            pair for pair in records if (not mine.value or pair[0].operator_id == email)
+        ]
+        with jobs:
+            history_rows(filtered, apply_trial, email, cancel)
+
+    async def refresh_jobs(*, active_only=False):
+        nonlocal records, snapshot, checking
         selected = worker.value
         if not selected:
             return
-        jobs.clear()
-        with jobs:
-            ui.spinner()
+        if active_only:
+            if checking or busy or tabs.value != "training":
+                return
+            ids = [
+                r.job_id
+                for r, s in records
+                if r.worker_id == selected and s.state in ("queued", "running")
+            ][:5]
+            if not ids:
+                return
+        else:
+            records = []
+            jobs.clear()
+            with jobs:
+                ui.spinner()
+        snapshot += 1
+        current = snapshot
+        checking = True
         try:
-            records = await authorized_io(service.history, selected)
-            if selected == worker.value:
-                jobs.clear()
-                with jobs:
-                    history_rows(records)
+            if active_only:
+                updates = await authorized_io(service.progress, selected, ids)
+                changed = {r.job_id: (r, s) for r, s in updates}
+                result = [changed.get(r.job_id, (r, s)) for r, s in records]
+            else:
+                result = await authorized_io(service.history, selected)
+            if current == snapshot and selected == worker.value:
+                # 변경 없는 자동 갱신도 성공이므로 직전 이력 오류만 지운다.
+                history_error.set_text("")
+                if not active_only or result != records:
+                    records = result
+                    render()
         except (DriveError, ValidationError) as exc:
-            if selected == worker.value:
-                jobs.clear()
-                with jobs:
-                    ui.label(
-                        str(exc)
-                        if isinstance(exc, DriveError)
-                        else "저장된 요청 형식을 확인하세요."
-                    ).classes("text-negative")
+            if current == snapshot and selected == worker.value:
+                if not active_only:
+                    jobs.clear()
+                history_error.set_text(
+                    str(exc)
+                    if isinstance(exc, DriveError)
+                    else "저장된 요청 형식을 확인하세요."
+                )
+        finally:
+            if current == snapshot:
+                checking = False
 
     async def refresh(*, datasets=False):
         nonlocal busy, catalog
@@ -203,26 +392,39 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
         submit.props("loading")
         try:
             if pending is None:
-                training = Training(
+                training = training_request(
+                    settings,
                     profile=profile.value,
-                    algorithm=algorithm.value,
+                    description=description.value,
+                    metric=metric.value,
                     training_months=tuple(sorted(train.value)),
                     validation_months=tuple(sorted(validate.value)),
                     title=title.value,
                 )
-                pending = await authorized_io(
-                    service.prepare, worker.value, email, training
-                )
+                if settings.mode == "optuna":
+                    task = Tune(
+                        training=training,
+                        trials=settings.trial_count,
+                        space=settings.tuning_space().to_dict(),
+                    )
+                    pending = await authorized_io(
+                        service.prepare_task, worker.value, email, task
+                    )
+                else:
+                    pending = await authorized_io(
+                        service.prepare, worker.value, email, training
+                    )
             await authorized_io(service.publish, pending)
             feedback.set_text(f"등록 완료 · {pending.job_id}")
             pending = None
             train.set_value([])
             validate.set_value([])
             title.set_value("")
+            description.set_value("")
             await refresh_jobs()
         except ValidationError:
-            feedback.set_text("제목과 학습·검증 월을 확인하세요.")
-        except DriveError as exc:
+            feedback.set_text("제목과 설명, 학습·검증 월, 설정을 확인하세요.")
+        except (ValueError, DriveError) as exc:
             feedback.set_text(str(exc))
         finally:
             submit.props(remove="loading")
@@ -243,7 +445,24 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 'style="cursor:pointer;color:#087765;font-weight:600">로그아웃</button></form>',
                 sanitize=False,
             )
-    with ui.element("main").classes("remote-width remote-grid"):
+    with ui.element("nav").classes("remote-width flex items-center gap-3"):
+        worker = ui.select(
+            list(service.workers),
+            value=next(iter(service.workers), None),
+            label="실행 PC",
+        ).props("outlined dense")
+        with ui.tabs().props("align=left no-caps").classes("flex-1 min-w-0") as tabs:
+            menu = platform_tabs()
+    panels = {}
+    with (
+        ui.tab_panels(tabs, value=menu[1])
+        .classes("w-full bg-transparent")
+        .props("keep-alive")
+    ):
+        for item in menu:
+            with ui.tab_panel(item).classes("p-0"):
+                panels[item.props["name"]] = ui.column().classes("remote-width")
+    with panels["training"], ui.element("main").classes("remote-width remote-grid"):
         with ui.element("section").classes("remote-card"):
             with ui.row().classes("items-center justify-between"):
                 ui.label("새 학습 요청").classes("text-lg font-bold")
@@ -254,11 +473,6 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 ).props("flat dense")
             connection = ui.label("공유 학습셋 확인 중").classes("remote-small")
             with ui.element("div").classes("remote-pair"):
-                worker = ui.select(
-                    list(service.workers),
-                    value=next(iter(service.workers), None),
-                    label="실행 PC",
-                ).props("outlined dense")
                 title = ui.input("실행 제목 (선택)").props(
                     f"outlined dense maxlength={RUN_TITLE_LIMIT}"
                 )
@@ -273,9 +487,15 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 .mark("request-validate")
                 .props("outlined dense use-chips clearable")
             )
-            algorithm = ui.select(
-                ALGORITHM_LABELS, value="lightgbm", label="알고리즘 · 기본 설정"
+            description = ui.textarea("실행 설명").props("outlined dense maxlength=500")
+            metric = ui.select(
+                {key: key.upper() for key in ("mae", "rmse", "mse")},
+                value="mae",
+                label="평가 기준",
             ).props("outlined dense")
+            settings = TrainingSettingsState()
+            with ui.column().classes("w-full items-stretch") as settings_box:
+                redraw = training_settings_form(settings, update_form)
             hint = ui.label().classes("remote-small")
             submit = ui.button("학습 요청 등록", icon="send", on_click=send).classes(
                 "w-full"
@@ -290,16 +510,68 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                 reload_jobs = ui.button(
                     "이력 새로고침", icon="refresh", on_click=refresh
                 ).props("flat dense")
+            mine = ui.checkbox("내 작업만 보기", on_change=lambda: render())
+            ui.label("진행 중인 최근 5건은 학습 탭에서 30초마다 갱신합니다.").classes(
+                "remote-small"
+            )
+            history_error = ui.label().classes("text-negative text-sm")
             jobs = ui.column().classes("w-full gap-0")
             if not service.workers:
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")
-    controls = [worker, title, profile, train, validate, algorithm]
+    actions = Actions(service, authorized_io, worker, email, refresh_jobs)
+    from .collection_workspace import collection_workspace
+    from .remote_simulation import RemoteSimulation
+    from .remote_validation import validation_panel
+    from .remote_workflow import workflow_panel
+    from .simulation_workspace import simulation_workspace
+
+    with panels["collection"]:
+        refresh_collection = collection_workspace(
+            io=partial(collection_call, authorized_io, email, operators),
+            can_recover=email in operators,
+        )
+    with panels["simulation"]:
+        ui.label(
+            "서울 · 정책 비교 최대 31일 · 실행 PC에서 계산 후 재생 자료를 Drive에 공유합니다."
+        ).classes("remote-small")
+        enter, pause, reset = simulation_workspace(
+            lambda: worker.value, remote=RemoteSimulation(actions)
+        )
+
+    async def tab_changed(e):
+        if e.value == "simulation":
+            enter()
+        else:
+            pause()
+        if e.value == "collection":
+            await refresh_collection()
+
+    tabs.on_value_change(tab_changed)
+    worker.on_value_change(reset)
+    with panels["workflow"]:
+        workflow_panel(actions)
+    with panels["validation"]:
+        validation_panel(actions)
+    with panels["catalog"]:
+        region, _labels, files, file_actions, _build_actions = data_panel(authorized_io)
+        with file_actions:
+            actions.button(
+                "첫 파일 한 행 미리보기",
+                lambda: Preview(region=region.value, file=(files.value or [""])[0]),
+            )
+    generation(actions, region, _labels, files, file_actions, _build_actions)
+    with panels["catalog"]:
+        from .remote_data import monthly_panel
+
+        monthly_panel(actions)
+    controls = [worker, title, profile, train, validate, metric, description]
     worker.on_value_change(refresh)
     profile.on_value_change(select_profile)
     for field in (train, validate):
         field.on_value_change(update_form)
     update_form()
     ui.timer(0.01, lambda: refresh(datasets=True), once=True)
+    ui.timer(30, lambda: refresh_jobs(active_only=True))
 
 
 def main():
@@ -308,6 +580,9 @@ def main():
     args = parser.parse_args()
     try:
         auth = RemoteAuth.load(args.port)
+        operators = recovery_emails(
+            os.getenv("MODUTA_RECOVERY_ALLOWED_EMAILS", ""), auth.emails
+        )
         workers = worker_ids(os.getenv("MODUTA_WORKER_IDS", ""))
     except DriveError as exc:
         parser.error(str(exc))
@@ -315,14 +590,18 @@ def main():
     service = TrainingService(workers)
 
     def page():
-        dashboard(service, partial(auth.operator, ui.context.client.request))
+        dashboard(
+            service,
+            partial(auth.operator, ui.context.client.request),
+            operators=operators,
+        )
 
     ui.run(
         page,
         host="0.0.0.0" if auth.secure else "127.0.0.1",
         access_log=False,
         port=args.port,
-        title="모두타 학습 요청",
+        title="모두타 학습 관리",
         show=False,
         reload=False,
     )

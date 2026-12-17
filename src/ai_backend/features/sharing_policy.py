@@ -4,8 +4,6 @@ import json
 import re
 from pathlib import Path, PurePath
 
-import pyarrow.parquet as pq
-
 NOTICE = (
     "국내 DEM 원본과 고도 파생 자료는 로컬 전용입니다. 이름과 설명만 공유할 수 있습니다."
 )
@@ -32,6 +30,8 @@ def srtm_local_only(paths: tuple[Path, ...]) -> bool:
             if not isinstance(report, dict) or report.get("local_only"):
                 return True
         elif path.suffix.lower() == ".parquet":
+            import pyarrow.parquet as pq
+
             metadata = pq.read_schema(path).metadata or {}
             if metadata.get(b"local_only", b"").lower() in (b"true", b"1"):
                 return True
@@ -78,6 +78,8 @@ def dataset_local_only(folder: Path, manifest: dict) -> bool:
         )
     ):
         return True
+    import pyarrow.parquet as pq
+
     for name in ("features.parquet", "targets.parquet"):
         schema = pq.read_schema(folder / name)
         metadata = schema.metadata or {}

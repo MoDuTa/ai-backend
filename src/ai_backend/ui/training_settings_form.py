@@ -60,7 +60,8 @@ _STYLE = """
 
 
 def training_settings_form(
-    state: TrainingSettingsState, on_change: Callable[[], None]
+    state: TrainingSettingsState,
+    on_change: Callable[[], None],
 ) -> Callable[[], None]:
     """Update one client's draft while keeping the active input and its cursor intact."""
     ui.add_css(_STYLE)

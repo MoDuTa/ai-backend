@@ -14,6 +14,7 @@ from ai_backend.collection.sources import KST
 from ai_backend.collection.status import rental_attempts
 from ai_backend.features.regions import REGION_LABELS
 from ai_backend.ui import recovery_client
+from ai_backend.ui.recovery_queue import Ticket
 
 POLL_SECONDS = 10
 KINDS = {
@@ -301,7 +302,7 @@ def _history(rows):
         ).classes("cs-note")
 
 
-def _recovery(day, refresh):
+def _recovery(day, refresh, io):
     """선택 날짜를 종료일로 사용하고, 실행 중에는 요청 범위를 고정한다."""
     running = False
 
@@ -316,6 +317,15 @@ def _recovery(day, refresh):
             "deferred": "미시도",
         }
         with output:
+            if report.get("recent_weather_checked"):
+                ui.label("요청 기간의 최근 기상 자료까지 별도로 대조했습니다.").classes(
+                    "cs-note"
+                )
+            if reserved := report.get("weather_reserved_from_kst"):
+                cutoff = datetime.fromisoformat(reserved).astimezone(KST)
+                ui.label(
+                    f"{cutoff:%Y-%m-%d %H:%M} KST 이후 기상 자료는 정기 복구와 겹치지 않도록 제외했습니다."
+                ).classes("cs-note")
             ui.table(
                 columns=[
                     {
@@ -383,9 +393,23 @@ def _recovery(day, refresh):
         link.set_visibility(False)
         progress.set_visibility(True)
         interval = f"{start} ~ {end}"
+        details.set_text("")
         note.set_text(f"{interval} · 복구 요청 중")
         try:
-            run_id = await run.io_bound(recovery_client.dispatch, start, end)
+            submission = await io(recovery_client.dispatch, start, end)
+            if isinstance(submission, Ticket):
+                run_id = submission.run_id
+                action = (
+                    "같은 기간의 기존 요청 조회"
+                    if submission.duplicate
+                    else "신규 접수"
+                )
+                details.set_text(
+                    f"{action} · 요청자 {submission.requester} · 해당 운영자는 처리 완료 및 "
+                    f"{submission.retry_at:%m/%d %H:%M:%S} KST 경과 후 재요청 가능"
+                )
+            else:
+                run_id = submission
             if not run_id:
                 return
             link.set_text(f"실행 #{run_id} ↗")
@@ -396,7 +420,7 @@ def _recovery(day, refresh):
                 await asyncio.sleep(POLL_SECONDS)
                 if button.is_deleted:
                     return
-                state, report = await run.io_bound(recovery_client.status, run_id)
+                state, report = await io(recovery_client.status, run_id)
                 note.set_text(f"{interval} · {state}")
                 if report is not None:
                     show_report(report)
@@ -440,19 +464,20 @@ def _recovery(day, refresh):
         with ui.element("div").classes("cs-tools"):
             note = (
                 ui.label(
-                    "서울 정각 재고와 날씨는 조회 가능한 누락분만 요청합니다. 같은 기간을 다시 검사하면 남은 누락만 재시도합니다."
+                    "선택 기간의 최근 기상 자료도 검사합니다. 정기 기상 복구와 같은 파일을 동시에 쓰지 않도록 순서대로 처리합니다."
                 )
                 .classes("cs-note")
                 .props("role=status")
             )
             link = ui.link("실행 기록", ACTIONS, new_tab=True).classes("cs-link")
             link.set_visibility(False)
+        details = ui.label().classes("cs-note")
         progress = ui.linear_progress().props("indeterminate")
         progress.set_visibility(False)
         output = ui.column().classes("w-full")
 
 
-def collection_workspace():
+def collection_workspace(*, io=run.io_bound, can_recover=True):
     ui.add_css(
         Path(__file__).with_name("collection_workspace.css").read_text(encoding="utf-8")
     )
@@ -594,7 +619,8 @@ def collection_workspace():
                 ui.button("새로고침", icon="refresh", on_click=lambda: refresh()).props(
                     "unelevated no-caps"
                 )
-        _recovery(day, lambda: refresh())
+        if can_recover:
+            _recovery(day, lambda: refresh(), io)
         results()
 
     async def refresh():
@@ -610,7 +636,7 @@ def collection_workspace():
             return
         message.set_text("공개된 수집 현황을 읽는 중…")
         try:
-            data = await run.io_bound(read_public_day, selected_date)
+            data = await io(read_public_day, selected_date)
         except (ValueError, OSError) as exc:
             if current == request:
                 message.set_text(str(exc))

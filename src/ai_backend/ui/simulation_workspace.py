@@ -9,9 +9,6 @@ from zipfile import BadZipFile
 
 from nicegui import run, ui
 
-from ai_backend.simulation.policies import compare
-from ai_backend.simulation.seoul import replay
-
 CACHE = Path("data/simulation_cache")
 MAP_COLORS = {
     "bike": "#1755e0",
@@ -49,11 +46,23 @@ POLICIES = {
 }
 
 
-def simulation_workspace(get_drive):
+def simulation_workspace(get_drive, *, remote=None):
+    async def load_result(operation, *args, **kwargs):
+        if remote is not None:
+            return await getattr(remote, operation)(status, *args, **kwargs)
+        from ai_backend.simulation.policies import compare
+        from ai_backend.simulation.seoul import replay
+
+        return await run.io_bound(
+            compare if operation == "compare" else replay, *args, **kwargs
+        )
+
     map_view = None
     generation = 0
     ready = busy = playing = False
-    rl_factory = os.environ.get("MODUTA_RL_POLICY_FACTORY", "").strip()
+    rl_factory = (
+        "" if remote else os.environ.get("MODUTA_RL_POLICY_FACTORY", "").strip()
+    )
     comparison = None
     loaded_day = None
     updates = SimpleQueue()
@@ -128,6 +137,8 @@ def simulation_workspace(get_drive):
     def reset():
         nonlocal generation, ready, comparison, loaded_day, updates
         generation += 1
+        if remote is not None:
+            remote.invalidate()
         updates = SimpleQueue()
         set_busy(False)
         pause()
@@ -208,13 +219,17 @@ def simulation_workspace(get_drive):
         else:
             map_view.run_map_method("invalidateSize")
 
-    async def execute(period: bool):
+    async def execute(period: bool, *, saved_id=None):
         nonlocal generation, ready, comparison, loaded_day, updates
         if busy:
             return
         drive = get_drive()
         if not drive:
-            status.set_text("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
+            status.set_text(
+                "실행 PC를 선택하세요."
+                if remote
+                else "데이터 목록·생성 탭에서 공유 Drive를 연결하세요."
+            )
             return
         pause()
         generation += 1
@@ -226,24 +241,72 @@ def simulation_workspace(get_drive):
             return generation == request and get_drive() == drive
 
         try:
-            if period:
+            saved = saved_report = None
+            selected_policy = replay_policy.value
+            if saved_id is not None:
+                status.set_text("Drive에서 저장된 결과 조회 중…")
+                task, saved = await remote.restore(drive, saved_id)
+                if not current():
+                    return
+                period = task.action == "policy"
+                spec = None
+                if period:
+                    spec, saved_report = task, saved
+                elif task.comparison:
+                    spec, saved_report = await remote.restore(drive, task.comparison)
+                    if not current():
+                        return
+                    if (
+                        spec.action != "policy"
+                        or not spec.start <= task.day <= spec.end
+                        or saved_report.get("traces", {}).get(task.policy)
+                        != (task.policy, task.comparison)
+                    ):
+                        raise ValueError(
+                            "저장된 정책 재생과 비교 기록이 일치하지 않습니다."
+                        )
+                mode.set_value("기간 비교" if period else "하루 재생")
+                if spec is not None:
+                    for field, value in (
+                        (start, spec.start),
+                        (end, spec.end),
+                        (chance, spec.acceptance * 100),
+                        (reward, spec.reward),
+                        (radius, spec.radius),
+                        (limit, spec.limit),
+                        (budget, spec.budget),
+                    ):
+                        field.set_value(value)
+                else:
+                    report.clear()
+                    comparison = None
+                    replay_policy.set_options({"actual": "실제 이력"}, value="actual")
+                if not period:
+                    day.set_value(task.day)
+                    selected_policy = task.policy
+
+            if period or saved_report is not None:
                 report.clear()
                 first = date.fromisoformat(start.value or "")
                 last = date.fromisoformat(end.value or "")
                 status.set_text("실측 재고와 대여 이력을 읽는 중…")
-                result = await run.io_bound(
-                    compare,
-                    drive,
-                    first,
-                    last,
-                    CACHE,
-                    int(reward.value),
-                    float(chance.value) / 100,
-                    int(radius.value),
-                    updates.put,
-                    offer_limit=int(limit.value),
-                    daily_budget=int(budget.value),
-                    rl_factory=rl_factory if use_rl.value else "",
+                result = (
+                    saved_report
+                    if saved_report is not None
+                    else await load_result(
+                        "compare",
+                        drive,
+                        first,
+                        last,
+                        CACHE,
+                        int(reward.value),
+                        float(chance.value) / 100,
+                        int(radius.value),
+                        updates.put,
+                        offer_limit=int(limit.value),
+                        daily_budget=int(budget.value),
+                        rl_factory=rl_factory if use_rl.value else "",
+                    )
                 )
                 if not current() or result is None:
                     return
@@ -252,7 +315,7 @@ def simulation_workspace(get_drive):
                 comparison = (first, last, result["traces"])
                 replay_policy.set_options(
                     {"actual": "실제 이력", **{k: POLICIES[k] for k in keys}},
-                    value="actual",
+                    value="actual" if period else selected_policy,
                 )
                 with report:
                     ui.label(
@@ -302,10 +365,10 @@ def simulation_workspace(get_drive):
                         "w-full"
                     )
                     spent = result["fixed"]["points"]
-                    saved = result["baseline"]["low"] - result["fixed"]["low"]
+                    reduction = result["baseline"]["low"] - result["fixed"]["low"]
                     if spent:
                         ui.label(
-                            f"1,000P당 부족 시간 감소 {1000 * saved / spent:,.1f} 대여소·분"
+                            f"1,000P당 부족 시간 감소 {1000 * reduction / spent:,.1f} 대여소·분"
                         )
                     mae = f"{result['mae']:.2f}대" if result["samples"] else "산출 불가"
                     ui.label(
@@ -354,11 +417,10 @@ def simulation_workspace(get_drive):
                 status.set_text(
                     f"비교 완료 · {int(reward.value):,}P · 수락률 {chance.value:g}% · 반경 {radius.value:g}m"
                 )
-            else:
+            if not period:
                 selected = date.fromisoformat(day.value or "")
-                selected_policy = replay_policy.value
                 trace = snapshot_day = None
-                if selected_policy != "actual":
+                if selected_policy != "actual" and saved is None:
                     if (
                         comparison is None
                         or not comparison[0] <= selected <= comparison[1]
@@ -371,17 +433,24 @@ def simulation_workspace(get_drive):
                 status.set_text(
                     "대여 이력을 읽는 중… 처음 읽는 월은 로컬에 캐시합니다."
                 )
-                result = await run.io_bound(
-                    replay, drive, selected, CACHE, trace, snapshot_day
+                result = (
+                    saved
+                    if saved is not None
+                    else await load_result(
+                        "replay", drive, selected, CACHE, trace, snapshot_day
+                    )
                 )
                 if not current() or result is None:
                     return
                 await map_view.initialized()
                 if not current():
                     return
-                offer_rows = result.pop("offers")
+                offer_rows = result["offers"]
                 payload = json.dumps(
-                    result, ensure_ascii=True, separators=(",", ":"), allow_nan=False
+                    {k: v for k, v in result.items() if k != "offers"},
+                    ensure_ascii=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
                 )
                 installed = await ui.run_javascript(
                     f"({RENDERER})(getElement({map_view.id})?.map,{payload},{json.dumps(MAP_COLORS)},{request})",
@@ -397,7 +466,7 @@ def simulation_workspace(get_drive):
                 loaded_day = selected
                 detour_legend.set_visibility(selected_policy in ("fixed", "rl"))
                 offer_details.clear()
-                if trace is not None:
+                if selected_policy != "actual":
                     with (
                         offer_details,
                         ui.expansion(f"당일 정책 제안 {len(offer_rows):,}건").classes(
@@ -460,6 +529,18 @@ def simulation_workspace(get_drive):
             mode = ui.toggle(
                 ["하루 재생", "기간 비교"], value="하루 재생", on_change=pause
             )
+        if remote:
+            with ui.row().classes("w-full items-center"):
+                saved_job = (
+                    ui.input("완료한 시뮬레이션 작업 ID", placeholder="job-…")
+                    .props("outlined dense")
+                    .classes("flex-1")
+                )
+                ui.button(
+                    "저장 결과 열기",
+                    icon="history",
+                    on_click=lambda: execute(False, saved_id=saved_job.value.strip()),
+                ).props("outline")
         status = ui.label().classes("subtle").props('role="status"')
         with (
             ui.column()

@@ -14,6 +14,34 @@ from ai_backend.collection.sources import KST, SourceError
 NOW = datetime(2026, 12, 15, 0, 10, tzinfo=KST)
 
 
+def observation_reader(hour):
+    return Mock(
+        return_value=[
+            {
+                "collected_at": NOW.isoformat(),
+                "response": {
+                    "response": {
+                        "body": {
+                            "items": {
+                                "item": [
+                                    {
+                                        "baseDate": "20261214",
+                                        "baseTime": hour,
+                                        "nx": 60,
+                                        "ny": 127,
+                                        "category": "T1H",
+                                        "obsrValue": "1.2",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                },
+            }
+        ]
+    )
+
+
 @pytest.fixture
 def grids(tmp_path):
     path = tmp_path / "grids.csv"
@@ -93,31 +121,7 @@ def test_hourly_cli_only_requests_missing_and_verifies_in_drive(tmp_path, monkey
             assert data["pages"] == read.return_value
             uploaded.add(path.relative_to(raw).as_posix())
 
-    read = Mock(
-        return_value=[
-            {
-                "collected_at": NOW.isoformat(),
-                "response": {
-                    "response": {
-                        "body": {
-                            "items": {
-                                "item": [
-                                    {
-                                        "baseDate": "20261214",
-                                        "baseTime": "1300",
-                                        "nx": 60,
-                                        "ny": 127,
-                                        "category": "T1H",
-                                        "obsrValue": "1.2",
-                                    }
-                                ]
-                            }
-                        }
-                    }
-                },
-            }
-        ]
-    )
+    read = observation_reader("1300")
     monkeypatch.setattr(realtime, "weather_pages", read)
     monkeypatch.setattr(recovery, "present", present)
     monkeypatch.setattr(recovery, "upload", upload)
@@ -199,3 +203,99 @@ def test_cli_does_not_mix_manual_dates_and_recent_weather(monkeypatch, tmp_path,
     with pytest.raises(SystemExit) as exc:
         recovery.main()
     assert exc.value.code == 2
+
+
+def test_manual_recent_lookup_and_collection_have_separate_shared_limits(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import time_limit
+
+    clock = SimpleNamespace(monotonic=Mock(return_value=0.0))
+    for module in (recovery, time_limit):
+        monkeypatch.setattr(module, "time", clock)
+    urgent = "weather/observation/2026-12-14/0100/60_127.json.gz"
+    later = "weather/observation/2026-12-14/0200/60_127.json.gz"
+    expected = {later: Mock(), urgent: Mock()}
+    calls = []
+
+    def present(root, keys):
+        calls.append(("check", set(keys), time_limit.remaining_seconds()))
+        if len(calls) == 1:
+            clock.monotonic.return_value += 305
+            return set()
+        if len(calls) == 3:
+            clock.monotonic.return_value += 45
+            return set()
+        return set(keys)
+
+    def collect(kind, now, raw, existing, batch, summary, until):
+        calls.append(("collect", {k for k, _ in batch}, until - clock.monotonic()))
+        clock.monotonic.return_value += 100
+        summary.write_text(json.dumps({"failed": [], "deferred": [], "written": 1}))
+
+    monkeypatch.setattr(recovery, "present", present)
+    monkeypatch.setattr(recovery, "collect_plan", collect)
+    monkeypatch.setattr(recovery, "upload", Mock())
+    report = recovery.recover(
+        "root", expected, NOW, budget_seconds=300, lookup_seconds=360
+    )
+    assert calls == [
+        ("check", {urgent}, 360),
+        ("collect", {urgent}, 300),
+        ("check", {later}, 55),
+        ("collect", {later}, 200),
+        ("check", {urgent, later}, 580),
+    ]
+    assert report["groups"]["기상 실황"]["verified"] == 2
+
+
+def test_recent_lookup_timeout_does_not_assume_missing_files(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import time_limit
+
+    clock = SimpleNamespace(monotonic=Mock(return_value=0.0))
+    for module in (recovery, time_limit):
+        monkeypatch.setattr(module, "time", clock)
+
+    def slow(*args):
+        clock.monotonic.return_value = 361
+        return set()
+
+    monkeypatch.setattr(recovery, "present", slow)
+    read = Mock()
+    key = "weather/observation/2026-12-14/0100/60_127.json.gz"
+    result = recovery.recover(
+        "root", {key: read}, NOW, budget_seconds=300, lookup_seconds=360
+    )
+    assert result["status"] == "lookup_failed" and result["stage"] == "initial"
+    read.assert_not_called()
+
+
+@pytest.mark.parametrize("verification", ["verified", "absent", "timeout"])
+def test_second_lookup_failure_preserves_first_upload(monkeypatch, verification):
+    urgent = "weather/observation/2026-12-14/0100/60_127.json.gz"
+    later = "weather/observation/2026-12-14/0200/60_127.json.gz"
+    checked = {"verified": {urgent}, "absent": set(), "timeout": TimeoutError()}
+    lookup = Mock(side_effect=[set(), TimeoutError(), checked[verification]])
+    transfer = Mock()
+    monkeypatch.setattr(recovery, "present", lookup)
+    monkeypatch.setattr(recovery, "upload", transfer)
+    read = observation_reader("0100")
+    result = recovery.recover(
+        "root", {urgent: read, later: read}, NOW, lookup_seconds=360
+    )
+    transfer.assert_called_once()
+    read.assert_called_once()
+    assert lookup.call_args.args[1] == {urgent}
+    assert result["status"] == "lookup_failed" and result["stage"] == "next"
+    assert result["unchecked"] == [later]
+    assert result["attempted"] == result["upload_attempts"] == [urgent]
+    assert result["verified_uploads"] == (
+        [urgent] if verification == "verified" else []
+    )
+    assert result["unconfirmed_uploads"] == (
+        [] if verification == "verified" else [urgent]
+    )
+    assert "후속 묶음 조회" in result["message"]
+    assert ("업로드 후 재조회" in result["message"]) == (verification == "timeout")

@@ -75,3 +75,102 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
     monkeypatch.setattr(ui.leaflet, "initialized", initialize)
     monkeypatch.setattr(workspace.ui, "run_javascript", javascript)
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("policy", ["fixed", "baseline"])
+def test_reopen_policy_replay_and_repeat(monkeypatch, policy):
+    from types import SimpleNamespace
+
+    from ai_backend.drive.job_schema import Policy, Replay
+
+    day = "2024-02-02"
+    original = "job-comparison1"
+    compared = Policy(
+        start="2024-02-01",
+        end=day,
+        reward=700,
+        acceptance=0.5,
+        radius=200,
+        limit=100,
+        budget=7000,
+    )
+    stats = {k: 0 for k in workspace.METRICS}
+    calls = []
+
+    def payload(rows):
+        return {
+            "offers": rows,
+            "mapped_trips": 1,
+            "excluded": 0,
+            "snapshot_month": "2024-01",
+            "snapshot_published_on": "2024-01-01",
+        }
+
+    async def restore(worker, job):
+        if job == original:
+            return compared, {
+                "traces": {key: (key, original) for key in ("fixed", "baseline")},
+                "stations": 1,
+                "offers": {"fixed": 1, "baseline": 0},
+                "fixed": stats,
+                "baseline": stats,
+                "samples": 0,
+                "coverage": 0,
+                "days": [{"day": day, "baseline": stats, "fixed": stats}],
+            }
+        if job == "actual":
+            return Replay(day="2024-02-03"), payload([])
+        return Replay(day=day, policy=policy, comparison=original), payload(
+            [{"trip": "1"}] if policy == "fixed" else []
+        )
+
+    async def replay(status, worker, selected, cache, trace, snapshot):
+        calls.append(
+            (selected.isoformat(), trace, snapshot.isoformat() if snapshot else None)
+        )
+        return payload([])
+
+    async def initialize(_map):
+        return None
+
+    def javascript(code, **kwargs):
+        if "timeout" in kwargs:
+            return asyncio.sleep(0, result=True)
+
+    def page():
+        enter, _, _ = workspace.simulation_workspace(
+            lambda: "pc", remote=SimpleNamespace(restore=restore, replay=replay)
+        )
+        enter()
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [job] = user.find(
+                kind=ui.input, content="완료한 시뮬레이션 작업 ID"
+            ).elements
+            [selector] = user.find(kind=ui.select, content="재생할 정책").elements
+            open_saved = user.find(kind=ui.button, content="저장 결과 열기")
+            load = user.find(kind=ui.button, content="하루 불러오기")
+            job.set_value("stored")
+            open_saved.click()
+            await user.should_see("재생 준비 완료")
+            assert selector.value == policy
+            await user.should_see(
+                "당일 정책 제안 1건" if policy == "fixed" else "당일 정책 제안 0건"
+            )
+            load.click()
+            await asyncio.sleep(0.1)
+            assert calls == [(day, (policy, original), compared.start)]
+            job.set_value("actual")
+            open_saved.click()
+            await user.should_see("2024-02-03 · 실제 이력")
+            assert selector.value == "actual" and list(selector.options) == ["actual"]
+            await user.should_not_see("당일 정책 제안")
+            load.click()
+            await asyncio.sleep(0.1)
+            assert calls[-1] == ("2024-02-03", None, None)
+
+    monkeypatch.setattr(ui.leaflet, "initialized", initialize)
+    monkeypatch.setattr(ui, "run_javascript", javascript)
+    asyncio.run(check())

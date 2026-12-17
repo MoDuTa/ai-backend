@@ -630,7 +630,7 @@ def training_workflow(root: str, job_id: str) -> str:
 
 
 @local_job()
-def execute_workflow(job: WorkflowRecord) -> str:
+def execute_workflow(job: WorkflowRecord, *, capture_publication: bool = False) -> str:
     with output_lock(job.root / ".workflow.lock"):
         data = job.read()
         if data["status"] == "completed":
@@ -644,10 +644,22 @@ def execute_workflow(job: WorkflowRecord) -> str:
                     {PREFECT_API_URL: None, PREFECT_SERVER_EPHEMERAL_ENABLED: True}
                 ):
                     output = training_workflow(str(job.root), job.id)
+            # 원격 완료 상태와 최초 게시 기준을 같은 workflow.json 교체로 확정한다.
+            extra = {}
+            if capture_publication:
+                from ai_backend.training.worker_model import (
+                    inside,
+                    publication_checksums,
+                )
+
+                models = Path(data["request"]["models"])
+                extra["publication_checksums"] = publication_checksums(
+                    inside(models, models / job.model_id)
+                )
         except Exception as exc:
             job.update(status="failed", error=redact_user_home(str(exc)))
             raise RuntimeError(str(exc)) from exc
-        job.update(status="completed", output=output)
+        job.update(status="completed", output=output, **extra)
         return output
 
 
