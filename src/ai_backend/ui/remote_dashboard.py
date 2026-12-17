@@ -52,7 +52,9 @@ body {background:#eff4f5;color:#142837;font-family:'Malgun Gothic',sans-serif}
 def profile_label(name):
     keys = name.removeprefix("features-").split("-")
     return " · ".join(
-        FEATURE_LABELS.get(key, "기본 피처" if key == "base" else key) for key in keys
+        f"피처 조합 {key[4:16]}" if key.startswith("set_")
+        else FEATURE_LABELS.get(key, "기본 피처" if key == "base" else key)
+        for key in keys
     )
 
 

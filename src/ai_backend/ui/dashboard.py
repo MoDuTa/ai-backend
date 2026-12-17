@@ -14,9 +14,8 @@ from nicegui import run, ui
 from ai_backend.features import local_data
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import (
-    ESTIMATED_SUFFIX,
-    LEGACY_ESTIMATED_SUFFIX,
     output_profiles,
+    profile_groups,
     profile_label,
     shared_training_dir,
 )
@@ -216,6 +215,7 @@ def dashboard(
     label_request = 0
     dataset_sources: dict[str, dict[str, dict[str, tuple[Path, Path]]]] = {}
     month_draft = MonthDraft()
+    group_count = 1
     pending_shared: tuple[Path, str, MonthDraft] | None = None
 
     def saved_months(tab: TabState) -> MonthDraft:
@@ -260,7 +260,11 @@ def dashboard(
         if profile_picker is None or selected_profile is None:
             return
         # 이름만 바뀌면 기존 학습 월과 검증 기간을 선택한 상태로 유지한다.
-        names = {key: profile_label(key, labels) for key in profile_picker.options}
+        profiles = dataset_sources.get(str(selected_dataset_root), {})
+        names = {
+            key: profile_label(key, labels, months=profiles.get(key))
+            for key in profile_picker.options
+        }
         if names != profile_picker.options:
             profile_picker.set_options(names, value=selected_profile)
             display_profile = names[selected_profile]
@@ -361,7 +365,7 @@ def dashboard(
         location: str | None = None,
         restored_months: MonthDraft | None = None,
     ) -> None:
-        nonlocal selected_dataset_root, selected_profile, display_profile, month_draft
+        nonlocal selected_dataset_root, selected_profile, display_profile, month_draft, group_count
         nonlocal profile_picker, label_request, pending_shared
         label_request += 1
         horizon = PredictionHorizon(minutes.value)
@@ -413,7 +417,11 @@ def dashboard(
             month_draft = MonthDraft()
         selected_dataset_root, selected_profile = root, profile
         labels = read_training_labels(source_root) if profiles else {}
-        profile_names = {key: profile_label(key, labels) for key in profiles}
+        profile_names = {
+            key: profile_label(key, labels, months=months)
+            for key, months in profiles.items()
+        }
+        group_count = 1 + len(profile_groups(profile or "legacy", profiles.get(profile)))
         display_profile = profile_names.get(profile, "미선택")
         profile_picker = dataset_panel(
             profiles.get(profile, {}),
@@ -539,13 +547,7 @@ def dashboard(
             REGION_LABELS.get(region_field.value, str(region_field.value))
         )
         if selected_profile and selected_profile.startswith("features-"):
-            keys = (
-                selected_profile.removesuffix(ESTIMATED_SUFFIX)
-                .removesuffix(LEGACY_ESTIMATED_SUFFIX)
-                .removeprefix("features-")
-                .split("-")
-            )
-            count = 1 if keys == ["base"] else len(keys) + 1
+            count = group_count
             groups = display_profile if count == 1 else f"기본 + {display_profile}"
             profile_display.set_text(f"{count}개 · {groups}")
         else:

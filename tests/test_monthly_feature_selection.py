@@ -1966,3 +1966,37 @@ def test_dem_excluded_from_new_datasets_and_legacy_outputs_stay_local(work_dir: 
     with pytest.raises(ValueError, match="로컬 전용"):
         publish_study(drive, {"profile": folder.parent.name})
     assert not (drive / "training_sets").exists()
+
+
+@pytest.mark.parametrize("estimated", [False, True])
+def test_long_feature_profile_round_trip(tmp_path, estimated):
+    from ai_backend.drive.job_schema import Training
+    from ai_backend.features.dataset_catalog import profile_groups
+
+    groups = tuple(FEATURE_LABELS)
+    profile = feature_profile(groups, include_estimated_zeros=estimated)
+    assert profile.startswith("features-set_") and len(profile.encode()) <= 255
+    assert profile.endswith("-estimated_zero_v2") == estimated
+    assert feature_profile(("month",)) == "features-month"
+    request = WorkflowRequest(
+        "drive", "datasets", "models", "tracking", ("2025-01",), "2025-02",
+        "2025-02", tuple(reversed(groups)), False, include_estimated_zeros=estimated,
+    )
+    assert request.profile == profile
+    assert feature_profile(groups + ("custom_0123456789abcdef",), include_estimated_zeros=estimated) != profile
+    Training(
+        algorithm="lightgbm", profile=profile,
+        training_months=("2025-01",), validation_months=("2025-02",),
+    )
+    folder = tmp_path / profile / "2025-01"
+    folder.mkdir(parents=True)
+    for filename in ("features.parquet", "targets.parquet"):
+        (folder / filename).touch()
+    manifest = folder / "manifest.json"
+    manifest.write_text(json.dumps({"month": folder.name, "feature_groups": groups}))
+    months = output_profiles(tmp_path, shared=True)[profile]
+    assert profile_groups(profile, months) == groups
+    assert FEATURE_LABELS["month"] in profile_label(profile, months=months)
+    manifest.write_text('{"feature_groups":["month"]}')
+    assert not profile_groups(profile, months)
+    assert "피처 조합" in profile_label(profile, months=months)
