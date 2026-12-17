@@ -1,5 +1,6 @@
 """웹에서 공유 학습셋을 선택하고 작업을 등록한다. 로컬 파일이나 학습기를 열지 않는다."""
 
+import json
 import re
 from collections import defaultdict
 from collections.abc import Iterator
@@ -8,6 +9,11 @@ from itertools import batched
 
 from pydantic import ValidationError
 
+from ai_backend.features.profile_versions import (
+    LEGACY_ESTIMATED_SUFFIX,
+    LEGACY_ESTIMATED_TARGET_BASIS,
+    LEGACY_NOTICE,
+)
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
 from .auth import Client, DriveError
@@ -41,7 +47,7 @@ class TrainingStore(JobStore):
             files = defaultdict(dict)
             for item in self._list_items(
                 f"({parents}) and ({names})",
-                "parents,name,mimeType,size,sha256Checksum",
+                "id,parents,name,mimeType,size,sha256Checksum",
             ):
                 for parent in item.get("parents", []):
                     if parent not in by_id or item["name"] not in REQUIRED:
@@ -69,6 +75,8 @@ class TrainingStore(JobStore):
             if not root:
                 return
         for profile, folder in sorted(self._folders(root, PROFILE_PATTERN).items()):
+            if profile.endswith(LEGACY_ESTIMATED_SUFFIX):
+                continue
             if selection and profile != selection.profile:
                 continue
             months = self._folders(folder, MONTH_PATTERN)
@@ -80,10 +88,22 @@ class TrainingStore(JobStore):
                 yield profile, ready
 
     def datasets(self, selection: Training | None = None, *, max_minutes=60):
-        return {
-            profile: tuple(sorted(months))
-            for profile, months in self._profiles(selection, max_minutes)
-        }
+        result = {}
+        for profile, months in self._profiles(selection, max_minutes):
+            # 목록은 폴더명으로 거르고, 접수할 때만 선택한 월의 명세를 대조한다.
+            if selection:
+                for month, files in months.items():
+                    file_id = valid_id(files["manifest.json"].get("id"))
+                    try:
+                        manifest = json.loads(self._get(file_id, alt="media"))
+                    except (ValueError, RecursionError):
+                        raise DriveError(f"{month} 학습셋 명세를 읽을 수 없습니다.") from None
+                    if not isinstance(manifest, dict):
+                        raise DriveError(f"{month} 학습셋 명세 형식이 잘못됐습니다.")
+                    if manifest.get("target_basis") == LEGACY_ESTIMATED_TARGET_BASIS:
+                        raise DriveError(f"{month} {LEGACY_NOTICE}")
+            result[profile] = tuple(sorted(months))
+        return result
 
     def input_versions(self, selection: Training) -> dict[str, dict[str, str]]:
         """Worker가 실제로 읽은 월별 사본을 Drive의 SHA-256과 대조하기 위한 값."""

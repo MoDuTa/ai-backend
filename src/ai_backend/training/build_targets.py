@@ -5,6 +5,7 @@ from pathlib import Path
 
 import duckdb
 
+from ai_backend.features.profile_versions import LEGACY_ESTIMATED_TARGET_BASIS
 from ai_backend.features.rental_windows import (
     load_counts,
     load_evidence,
@@ -14,9 +15,6 @@ from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionH
 
 RECORDED_TARGET_BASIS = "three consecutive recorded buckets; absent buckets are unknown"
 CONFIRMED_TARGET_BASIS = "three consecutive operation- and collection-confirmed buckets"
-LEGACY_ESTIMATED_TARGET_BASIS = (
-    "three consecutive recorded or confirmed/estimated zero buckets (seoul_rental_status_v1)"
-)
 ESTIMATED_TARGET_BASIS = LEGACY_ESTIMATED_TARGET_BASIS + " with split guard v2 (28 days)"
 
 

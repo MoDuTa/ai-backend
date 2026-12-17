@@ -18,6 +18,10 @@ from mlflow.entities import DatasetInput
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import local_data
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.features.profile_versions import (
+    LEGACY_ESTIMATED_SUFFIX,
+    LEGACY_ESTIMATED_TARGET_BASIS,
+)
 from ai_backend.features.sharing_policy import NOTICE, input_local_only, run_local_only
 from ai_backend.local_job import local_job
 from ai_backend.scratch import scratch_root
@@ -207,6 +211,14 @@ def evaluation_months(
     if evaluation_kind not in ("revalidation", "independent_test"):
         raise ValueError(f"지원하지 않는 평가 구분입니다. {evaluation_kind}")
     if evaluation_kind == "independent_test":
+        if (
+            run.manifest.get("target_basis") == LEGACY_ESTIMATED_TARGET_BASIS
+            or run.profile.endswith(LEGACY_ESTIMATED_SUFFIX)
+        ):
+            raise ValueError(
+                "추정 0건 v1 모델의 독립 테스트는 지원하지 않습니다. "
+                "기간 경계를 적용한 v2 학습셋으로 다시 학습하세요."
+            )
         reserved = model_selection_months(run)
         if not run.training_months or not reserved:
             raise ValueError(

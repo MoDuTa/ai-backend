@@ -17,3 +17,11 @@ def policy_suffix(features: tuple[str, ...]) -> str:
     weather = f"-{WEATHER_TAG}" if set(GRID_GROUPS).intersection(features) else ""
     pressure = f"-{PRESSURE_TAG}" if "pressure" in features else ""
     return weather + pressure
+
+
+# 원격 웹에서는 학습기와 DuckDB를 불러오지 않고도 기존 정답 기준을 판별해야 한다.
+LEGACY_ESTIMATED_SUFFIX = "-estimated_zero_v1"
+LEGACY_ESTIMATED_TARGET_BASIS = (
+    "three consecutive recorded or confirmed/estimated zero buckets (seoul_rental_status_v1)"
+)
+LEGACY_NOTICE = "추정 0건 v1 학습셋은 사용할 수 없습니다. v2로 재생성한 뒤 새로 요청하세요."

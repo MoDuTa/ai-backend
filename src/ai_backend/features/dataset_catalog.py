@@ -22,7 +22,11 @@ from openpyxl import load_workbook
 from ai_backend.features.custom_features import CUSTOM_KEY, custom_labels
 from ai_backend.features.drive_catalog import Catalog, allowed_path, read_catalog
 from ai_backend.features.monthly_quality import read_report
-from ai_backend.features.profile_versions import POLICY_LABELS, policy_suffix
+from ai_backend.features.profile_versions import (
+    LEGACY_ESTIMATED_SUFFIX,
+    POLICY_LABELS,
+    policy_suffix,
+)
 from ai_backend.features.regions import (
     DAEJEON,
     NATIONWIDE,
@@ -421,7 +425,6 @@ def output_months(
     return months
 
 
-LEGACY_ESTIMATED_SUFFIX = "-estimated_zero_v1"
 ESTIMATED_SUFFIX = "-estimated_zero_v2"
 
 
