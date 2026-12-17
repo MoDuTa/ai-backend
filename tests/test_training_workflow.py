@@ -905,3 +905,40 @@ def test_weather_publication_allows_only_matching_tuning_history(weather_publica
     retry()
     assert published.is_dir()
     assert job.read()["steps"]["tune"] == legacy["steps"]["tune"]
+
+
+def test_weather_publication_after_interrupted_train_checkpoint(weather_publication):
+    job, request, _, retry = weather_publication
+    folder = Path(request.models) / job.model_id
+    published = Path(request.drive) / "models" / "lightgbm" / job.model_id
+    for status in ("pending", "failed"):
+        job.update_step("train", status=status, message="")
+        with pytest.raises(ValueError, match="학습을 완료한 기록"):
+            retry()
+
+    # 마지막 진행률을 기록한 뒤 run_stage가 완료를 기록하기 직전에 중단됐다.
+    job.update_step("train", status="running", message="4/4 모델 저장", seconds=None)
+    interrupted = job.read()["steps"]["train"]
+    for filename in ("manifest.json", "run.json"):
+        path = folder / filename
+        original = path.read_bytes()
+        record = json.loads(original)
+        if filename == "manifest.json":
+            record["run_id"] = "another-run"
+            expected = "요청 설정"
+        else:
+            record["mlflow"]["info"]["status"] = "RUNNING"
+            expected = "MLflow"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        with pytest.raises(ValueError, match=expected):
+            retry()
+        assert job.read()["steps"]["train"] == interrupted
+        assert not published.exists()
+        path.write_bytes(original)
+
+    retry()
+    assert published.is_dir()
+    assert job.read()["steps"]["train"] == {
+        **interrupted, "status": "reused", "message": job.model_id,
+    }
+    assert not (request.dataset_root / request.profile).exists()

@@ -732,11 +732,13 @@ def _pending_publication(
     steps = record["steps"]
     trained = steps["train"]
     finished = {"completed", "reused"}
+    # 모델 폴더 확정 직후 중단되면 running의 메시지에는 마지막 진행률이
+    # 남는다. 이때는 게시 검증에서 모델의 실제 실행 ID와 산출물을 확인한다.
+    completed = trained["status"] in finished and trained.get("message") == job.model_id
     if (
         record["id"] != job.id
         or run.profile != previous.profile
-        or trained["status"] not in finished
-        or trained.get("message") != job.model_id
+        or (not completed and trained["status"] != "running")
     ):
         raise ValueError("이전 피처 조합으로 학습을 완료한 기록이 일치하지 않습니다.")
 
@@ -784,7 +786,10 @@ def training_workflow(root: str, job_id: str) -> str:
     request = WorkflowRequest(**data["request"])
     pending = _pending_publication(job, request, data)
     if pending is not None:
-        return validate_and_publish(job, *pending)
+        output = validate_and_publish(job, *pending)
+        if data["steps"]["train"]["status"] == "running":
+            job.update_step("train", status="reused", message=job.model_id)
+        return output
     if request.settings is None and not (Path(request.models) / job.model_id).exists():
         # A legacy workflow reaching training for the first time needs a pinned
         # configuration for future retries, just like a newly created workflow.
