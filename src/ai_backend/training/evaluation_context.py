@@ -8,7 +8,8 @@ from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.training.run_history import dataset_reference
 
 # Update this when target row filtering, clipping, or aggregation semantics change.
-FLOW_SCORING_VERSION = "model-c-flow-v1"
+# v2는 선택한 기간에 끝나는 정답만 구간별로 평가한다.
+FLOW_SCORING_VERSION = "model-c-flow-v2"
 
 
 def comparison_context(

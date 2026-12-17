@@ -134,10 +134,8 @@ def catboost_checkpoints(
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ):
     # Bump the schema when preparation or training semantics change.
-    # 기존 60분 작업의 복구 키는 그대로 두고, 다른 구간에서 저장된 모델과 분리한다.
-    key_parts = (
-        [1, identity] if horizon == DEFAULT_HORIZON else [2, identity, horizon.targets]
-    )
+    # v3부터 마지막 예측 구간이 경계를 넘어도 짧은 구간의 표본은 학습에 남긴다.
+    key_parts = [3, identity, horizon.targets]
     key = sha256(json.dumps(key_parts, sort_keys=True).encode()).hexdigest()
     root = models_dir / ".catboost"
     folder = root / key

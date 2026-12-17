@@ -42,8 +42,17 @@ class PredictionHorizon:
         return tuple(self.model_labels)
 
     @property
+    def target_end_minutes(self) -> dict[str, int]:
+        """정답 열별로 예측 시각에서 해당 구간 끝까지의 시간을 분으로 나타낸다."""
+        return {
+            f"target_{direction}_{start}_{end}": end
+            for start, end in self.intervals
+            for direction, _ in _DIRECTIONS
+        }
+
+    @property
     def target_columns(self) -> tuple[str, ...]:
-        return tuple(f"target_{target}" for target in self.targets)
+        return tuple(self.target_end_minutes)
 
     @property
     def next_month_minutes(self) -> int:

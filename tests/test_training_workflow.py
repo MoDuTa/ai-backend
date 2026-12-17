@@ -486,6 +486,7 @@ def test_workflow_checks_resolved_settings_before_reusing_model(
         "run_id": job.model_id,
         "rounds": 4,
         "training_settings": persisted.settings.copy(),
+        "scoring_version": training_pipeline.FLOW_SCORING_VERSION,
         "datasets": [
             {
                 "name": f"{request.profile}/2024-05",
@@ -521,6 +522,10 @@ def test_workflow_checks_resolved_settings_before_reusing_model(
     )
     with pytest.raises(ValueError, match="요청 설정"):
         training_pipeline.checked_model(job, changed, datasets)
+    model_manifest["scoring_version"] = "model-c-flow-v1"
+    with pytest.raises(ValueError, match="평가 기준"):
+        training_pipeline.checked_model(job, persisted, datasets)
+    del model_manifest["scoring_version"]
     # Older workflows can resume with their original round-only manifest.
     del model_manifest["training_settings"]
     with pytest.raises(ValueError, match="요청 설정"):

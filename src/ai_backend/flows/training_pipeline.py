@@ -64,6 +64,7 @@ from ai_backend.training.evaluate_model_c import (
     restore_random_forest,
     restore_xgboost,
 )
+from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.model_catalog import read_model_run, saved_report
@@ -349,6 +350,12 @@ def checked_model(
     # a bundle that records its complete settings before it can reuse or publish it.
     if run.algorithm != request.algorithm:
         raise ValueError("저장 모델의 알고리즘이 워크플로우 요청과 일치하지 않습니다.")
+    if (
+        "training_settings" in run.manifest or "scoring_version" in run.manifest
+    ) and run.manifest.get("scoring_version") != FLOW_SCORING_VERSION:
+        raise ValueError(
+            "저장 모델의 평가 기준이 다릅니다. 새 워크플로우로 실행하세요."
+        )
     if "training_settings" in run.manifest:
         settings_match = (
             run.manifest["training_settings"]

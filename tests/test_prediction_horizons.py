@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timedelta
+from hashlib import sha256
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -87,16 +88,18 @@ def prepare(root, minutes, targets=EXPECTED):
     )
 
 
-@pytest.mark.parametrize(
-    ("minutes", "count", "rows"), [(30, 2, 16), (60, 4, 13), (90, 6, 10), (120, 8, 7)]
-)
-def test_prepare_and_fit_only_selected_intervals(tmp_path, minutes, count, rows):
+@pytest.mark.parametrize(("minutes", "count"), [(30, 2), (60, 4), (90, 6), (120, 8)])
+def test_prepare_and_fit_only_selected_intervals(tmp_path, minutes, count):
     with prepare(tmp_path, minutes) as data:
         expected = EXPECTED[:count]
         assert data.horizon.targets == expected
         assert data.horizon.model_count == count
+        # 각 구간은 23:30, 23:00, 22:30, 22:00까지 독립적으로 유효하다.
+        counts = (16, 16, 13, 13, 10, 10, 7, 7)[:count]
         assert (
-            data.training_rows == data.validation_rows == dict.fromkeys(expected, rows)
+            data.training_rows
+            == data.validation_rows
+            == dict(zip(expected, counts, strict=True))
         )
         events = []
         models = fit_model_c(data, rounds=1, threads=1, report=events.append)
@@ -143,3 +146,99 @@ def test_checkpoint_scope_and_progress_follow_horizon(tmp_path, monkeypatch):
         assert [event.fitted for event in events] == list(range(1, 9))
         assert [event.fraction for event in events] == [i / 8 for i in range(1, 9)]
     assert not marker.exists()
+
+
+def test_boundary_follows_consecutive_selected_months_within_each_split(tmp_path):
+    # 연말은 학습 기간 안쪽, 2월은 미선택, 4월은 검증 시작이다.
+    months = {
+        "2023-12": datetime(2023, 12, 31, 21),
+        "2024-01": datetime(2024, 1, 31, 21),
+        "2024-03": datetime(2024, 3, 31, 21),
+        "2024-04": datetime(2024, 4, 30, 21),
+        "2024-05": datetime(2024, 5, 31, 21),
+    }
+    sources = {m: make_month(tmp_path, at, EXPECTED) for m, at in months.items()}
+    horizon = PredictionHorizon(120)
+    with prepare_model_c_data(
+        tmp_path,
+        "features-base",
+        sources,
+        ("2023-12", "2024-01", "2024-03"),
+        ("2024-04", "2024-05"),
+        threads=1,
+        horizon=horizon,
+    ) as data:
+        for month in ("2023-12", "2024-04"):
+            # 같은 분할의 다음 달 자료는 23:50에도 사용한다.
+            rows = pq.read_table(data.staged[month]).to_pylist()
+            assert len(rows) == 18
+            assert all(row["target_return_90_120"] is not None for row in rows)
+        for month in ("2024-01", "2024-03", "2024-05"):
+            rows = {
+                r["prediction_at_kst"].strftime("%H:%M"): r
+                for r in pq.read_table(data.staged[month]).to_pylist()
+            }
+            # 자정과 끝 시각이 같으면 포함하고 10분 늦으면 해당 구간부터 제외한다.
+            for time, valid, value in (
+                ("22:00", 8, 6),
+                ("22:10", 6, 7),
+                ("22:30", 6, 9),
+                ("22:40", 4, 10),
+                ("23:00", 4, 12),
+                ("23:10", 2, 13),
+                ("23:30", 2, 15),
+            ):
+                assert [rows[time][col] for col in horizon.target_columns] == [
+                    value
+                ] * valid + [None] * (8 - valid)
+            assert "23:40" not in rows and "23:50" not in rows
+
+
+def test_mask_retains_observed_zero_and_drops_rows_without_any_remaining_label(
+    tmp_path,
+):
+    sources = {
+        "2024-01": make_month(tmp_path, datetime(2024, 1, 31, 21), EXPECTED),
+        "2024-02": make_month(tmp_path, datetime(2024, 2, 29, 21), EXPECTED),
+    }
+    path = sources["2024-02"][1]
+    original = pq.read_table(path).to_pydict()
+    # 23:10에는 유효한 반납 0건, 23:20에는 경계 밖 정답만 있다.
+    original["target_rental_0_30"][13:15] = [None, None]
+    original["target_return_0_30"][13:15] = [0, None]
+    pq.write_table(pa.table(original), path)
+    with prepare_model_c_data(
+        tmp_path,
+        "features-base",
+        sources,
+        ("2024-01",),
+        ("2024-02",),
+        threads=1,
+        horizon=PredictionHorizon(120),
+    ) as data:
+        rows = {
+            row["prediction_at_kst"]: row
+            for row in pq.read_table(data.staged["2024-02"]).to_pylist()
+        }
+        row = rows[datetime(2024, 2, 29, 23, 10)]
+        assert row["target_rental_0_30"] is None
+        assert row["target_return_0_30"] == 0
+        assert datetime(2024, 2, 29, 23, 20) not in rows
+        assert data.validation_rows["rental_0_30"] == 14
+        assert data.validation_rows["return_0_30"] == 15
+    assert pq.read_table(path).to_pydict() == original
+
+
+@pytest.mark.parametrize("minutes", [60, 120])
+def test_checkpoints_from_whole_row_filter_are_not_restored(tmp_path, minutes):
+    horizon = PredictionHorizon(minutes)
+    identity = {"profile": "features-base"}
+    prior = [1, identity] if minutes == 60 else [2, identity, horizon.targets]
+    old_key = sha256(json.dumps(prior, sort_keys=True).encode()).hexdigest()
+    with catboost_checkpoints(
+        tmp_path, "changed", identity, horizon=horizon
+    ) as current:
+        assert current.folder.name != old_key
+        saved = current.folder
+    with catboost_checkpoints(tmp_path, "retry", identity, horizon=horizon) as retry:
+        assert retry.folder == saved

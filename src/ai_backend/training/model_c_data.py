@@ -2,7 +2,7 @@
 
 import json
 from collections import defaultdict
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from shutil import copyfile
 
@@ -42,6 +42,15 @@ def parse_months(values: object) -> tuple[str, ...]:
 
 def month_end(month: str) -> date:
     return (date.fromisoformat(f"{month}-01") + timedelta(days=32)).replace(day=1)
+
+
+def period_cutoffs(months: tuple[str, ...]) -> dict[str, date]:
+    """같은 용도로 연속 선택한 월들의 마지막 날 다음 자정을 반환한다."""
+    ends = {}
+    for month in sorted(months, reverse=True):
+        following = month_end(month)
+        ends[month] = ends.get(following.strftime("%Y-%m"), following)
+    return ends
 
 
 def validation_months(
@@ -172,30 +181,36 @@ def stage_month(
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> dict[str, int]:
     features, targets = source
-    target_cols = horizon.target_columns
+    deadlines = horizon.target_end_minutes
+    target_cols = tuple(deadlines)
     existing = set(pq.read_schema(targets).names)
     if not {*KEYS, *target_cols}.issubset(existing):
         raise ValueError(f"모델 C 정답 열을 찾을 수 없습니다. {month}")
     projection = ", ".join(f"f.{identifier(name)}" for name in columns)
-    observations = ", ".join(f"y.{name}" for name in target_cols)
-    has_label = " OR ".join(f"y.{name} IS NOT NULL" for name in target_cols)
-    # 마지막 구간까지 검증 시작 또는 종료 경계를 넘지 않는 행만 사용한다.
+    # 정답 구간은 [시작, 끝)이므로 끝이 다음 기간의 첫 시각과 같아도 유효하다.
+    # 기간 마지막 날 23:20에는 0~30분만 남기고 30~60분부터는 NULL로 둔다.
+    boundary = datetime.combine(cutoff, time.min)
+    observations = ", ".join(
+        f"CASE WHEN f.prediction_at_kst <= ?::TIMESTAMP THEN y.{name} END AS {name}"
+        for name in target_cols
+    )
+    has_label = " OR ".join(f"{name} IS NOT NULL" for name in target_cols)
     db.sql(
         f"""
-        SELECT {projection}, f.prediction_at_kst, {observations}
-        FROM read_parquet(?) f
-        JOIN read_parquet(?) y USING (station_no, prediction_at_kst)
-        WHERE f.prediction_at_kst >= ?::DATE AND f.prediction_at_kst < ?::DATE
-          AND f.prediction_at_kst <= ?::DATE - ? * INTERVAL '1 minute'
-          AND ({has_label})
+        WITH masked AS (
+            SELECT {projection}, f.prediction_at_kst, {observations}
+            FROM read_parquet(?) f
+            JOIN read_parquet(?) y USING (station_no, prediction_at_kst)
+            WHERE f.prediction_at_kst >= ?::DATE AND f.prediction_at_kst < ?::DATE
+        )
+        SELECT * FROM masked WHERE {has_label}
         """,
         params=[
+            *(boundary - timedelta(minutes=deadlines[name]) for name in target_cols),
             str(features),
             str(targets),
             f"{month}-01",
             month_end(month),
-            cutoff,
-            horizon.max_minutes,
         ],
     ).write_parquet(str(output), compression="zstd")
     if db.execute(

@@ -97,7 +97,7 @@ def test_benchmark_round_trip_is_isolated(tmp_path, monkeypatch, capsys):
     assert (
         report["training_rows"]
         == report["validation_rows"]
-        == dict(zip(TARGETS, [300, 300, 250, 300], strict=True))
+        == dict(zip(TARGETS, [301, 301, 250, 300], strict=True))
     )
     assert report["initial_rss_bytes"] > 0 and report["model_bytes"] > 0
     assert max(report["sampled_peak_rss_bytes"].values()) > 0

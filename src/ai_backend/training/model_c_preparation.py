@@ -3,7 +3,6 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date
 from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -25,7 +24,7 @@ from ai_backend.training.model_c_data import (
     feature_columns,
     identifier,
     load_encoding,
-    month_end,
+    period_cutoffs,
     snapshot_validation_sources,
     stage_month,
     validate_target_basis,
@@ -145,8 +144,8 @@ def prepare_model_c_data(
     ):
         raise ValueError("검증 월은 학습 기간 이후의 연속된 월이어야 합니다.")
     months = (*training, *validation)
-    valid_start = date.fromisoformat(f"{validation[0]}-01")
-    valid_end = month_end(validation[-1])
+    # 학습 마지막 월과 검증 첫 월이 연속이어도 두 기간은 이어 붙이지 않는다.
+    cutoffs = period_cutoffs(training) | period_cutoffs(validation)
     with TemporaryDirectory(prefix="moduta-fit-", dir=scratch_root()) as tmp:
         scratch = Path(tmp)
         snapshots = snapshot_validation_sources(sources, validation, scratch)
@@ -195,7 +194,7 @@ def prepare_model_c_data(
                     source,
                     staged[month],
                     month,
-                    valid_start if month in training else valid_end,
+                    cutoffs[month],
                     columns,
                     horizon=horizon,
                 )
