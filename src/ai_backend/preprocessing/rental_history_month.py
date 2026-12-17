@@ -16,7 +16,9 @@ import pyarrow.parquet as pq
 from ai_backend.collection.audit import timestamp
 from ai_backend.collection.rows import page_rows
 from ai_backend.collection.sources import KST
-from ai_backend.preprocessing.publication import publish_group
+from ai_backend.preprocessing.publication import publish_group, recover_group
+
+LOCK = ".rental_history.lock"
 
 STAMP = pa.timestamp("us", tz="Asia/Seoul")
 SCHEMA = pa.schema(
@@ -37,10 +39,23 @@ SCHEMA = pa.schema(
 )
 
 
-def _files(root, month):
+def _validate_month(month):
     if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
         raise ValueError("YYYY-MM을 지정하세요.")
-    first = datetime.strptime(month, "%Y-%m").date()
+    return datetime.strptime(month, "%Y-%m").date()
+
+
+def recover(output: Path, month: str) -> bool:
+    _validate_month(month)
+    return recover_group(
+        output / "seoul/rental_history",
+        {f"{month}.parquet", f"{month}.delays.json"},
+        LOCK,
+    )
+
+
+def _files(root, month):
+    first = _validate_month(month)
     following = (first + timedelta(days=32)).replace(day=1)
     groups = defaultdict(list)
     # 대여일로 묶는다. 다음 달 1일의 중복 조회와 전날 보정까지 같은 달에 합친다.
@@ -178,18 +193,32 @@ def convert(root: Path, month: str, output: Path, *, overwrite=False):
             {Path(p.name): p for p in (path, report)},
             destination,
             overwrite,
-            ".rental_history.lock",
+            LOCK,
         )
     return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path, help="MoDuTa-Realtime 원본 루트")
-    parser.add_argument("month", help="대여 월 YYYY-MM (KST)")
+    parser.add_argument("root", type=Path, nargs="?", help="MoDuTa-Realtime 원본 루트")
+    parser.add_argument(
+        "--recover", metavar="YYYY-MM", help="해당 월의 중단된 게시만 복구"
+    )
+    parser.add_argument("month", nargs="?", help="대여 월 YYYY-MM (KST)")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
+    if args.recover is not None:
+        if args.root is not None or args.month is not None or args.overwrite:
+            parser.error("--recover는 --output과 함께 단독으로 사용하세요.")
+        print(
+            json.dumps(
+                {"month": args.recover, "recovered": recover(args.output, args.recover)}
+            )
+        )
+        return
+    if args.root is None or args.month is None:
+        parser.error("원본 경로와 대여 월을 지정하세요.")
     print(
         json.dumps(
             convert(args.root, args.month, args.output, overwrite=args.overwrite),

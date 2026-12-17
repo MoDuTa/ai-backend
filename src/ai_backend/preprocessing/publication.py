@@ -33,6 +33,13 @@ def _restore(folder: Path, pending: Path, keys: set[str]) -> None:
         ):
             raise ValueError("중단된 이전 게시와 같은 파일 목록으로 재시도하세요.")
         for name, existed in changes.items():
+            if (
+                existed
+                and not (pending / "old" / name).is_file()
+                and not (folder / name).is_file()
+            ):
+                raise ValueError(f"복구할 원본 또는 백업이 없습니다: {name}")
+        for name, existed in changes.items():
             target = folder / name
             backup = pending / "old" / name
             if not target.resolve().is_relative_to(
@@ -45,6 +52,24 @@ def _restore(folder: Path, pending: Path, keys: set[str]) -> None:
                 backup.replace(target)
         journal.unlink()
     shutil.rmtree(pending)
+
+
+def recover_group(folder: Path, keys: set[str], lock_name: str) -> bool:
+    """입력 파일을 다시 생성하지 않고 지정한 결과 묶음의 중단된 교체만 취소한다."""
+    folder = folder.absolute()
+    if not folder.is_dir():
+        raise FileNotFoundError(f"복구할 결과 폴더가 없습니다: {folder}")
+    if not keys or any(
+        Path(k).name != k or k in {"", "..", PENDING, PUBLISH_LOCK, lock_name}
+        for k in keys
+    ):
+        raise ValueError("복구할 파일 이름을 확인하세요.")
+    with output_lock(folder / PUBLISH_LOCK), output_lock(folder / lock_name):
+        pending = folder / PENDING
+        if not pending.exists():
+            return False
+        _restore(folder, pending, keys)
+        return True
 
 
 def publish_group(

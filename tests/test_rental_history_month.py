@@ -146,3 +146,40 @@ def test_api_snapshots_to_monthly_report(tmp_path, monkeypatch):
     (trip,) = pq.read_table(out / "seoul/rental_history/2026-12.parquet").to_pylist()
     assert trip["rent_station_no"] == "123" and trip["return_station_no"] == "456"
     assert "SEX_CD" not in trip
+
+
+def test_recover_interrupted_pair_without_parsing_conflicting_input(
+    tmp_path, monkeypatch, capsys
+):
+    from ai_backend.preprocessing import rental_history_month as monthly
+
+    out = tmp_path / "processed"
+    write(tmp_path, "2027-01-01/0010", RETURN, returned=True)
+    convert(tmp_path, "2026-12", out)
+    folder = out / "seoul/rental_history"
+    parquet = folder / "2026-12.parquet"
+    report = folder / "2026-12.delays.json"
+    before = (parquet.read_bytes(), report.read_bytes())
+    pending = folder / ".publication-pending"
+    (pending / "old").mkdir(parents=True)
+    (pending / "ready").mkdir()
+    (pending / "changes.json").write_text(
+        json.dumps({parquet.name: True, report.name: True})
+    )
+    parquet.replace(pending / "old" / parquet.name)
+    parquet.write_bytes(b"replacement")
+    (pending / "ready" / report.name).write_bytes(b"waiting")
+    write(tmp_path, "2027-01-01/backfill", RETURN, returned=True, destination="789")
+    with pytest.raises(ValueError, match="반납 정보"):
+        convert(tmp_path, "2026-12", out, overwrite=True)
+    with pytest.raises(ValueError, match="같은 파일 목록"):
+        monthly.recover(out, "2026-11")
+    assert parquet.read_bytes() == b"replacement"
+    monkeypatch.setattr(
+        "sys.argv", ["monthly", "--recover", "2026-12", "--output", str(out)]
+    )
+    monthly.main()
+    assert json.loads(capsys.readouterr().out)["recovered"]
+    assert before == (parquet.read_bytes(), report.read_bytes())
+    assert not pending.exists()
+    assert not monthly.recover(out, "2026-12")

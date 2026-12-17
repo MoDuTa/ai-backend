@@ -1197,6 +1197,7 @@ uv run --locked python -m ai_backend.preprocessing.realtime_month data/realtime 
 uv run --locked python -m ai_backend.preprocessing.rental_history_month data/realtime 2026-12 --output data/realtime_processed
 ```
 
+- 파일 교체 도중 중단됐으면 `uv run --locked python -m ai_backend.preprocessing.rental_history_month --recover 2026-12 --output data/realtime_processed`로 해당 월의 두 결과를 이전 상태로 되돌립니다. 원본을 읽지 않으며 새 결과를 게시하지 않습니다. 미완료 기록이 없으면 `recovered`가 `false`입니다. 다른 달의 게시 기록이 있으면 그 달을 지정하세요. 복구 후 원본 오류를 바로잡고 다시 정제합니다.
 - 출력은 `data/realtime_processed/seoul/rental_history/2026-12.parquet`과 `2026-12.delays.json`입니다. 새 스냅샷을 합쳐 다시 만들 때는 전체 원본을 유지하고 `--overwrite`를 붙입니다. 일부 날짜만 있어도 실행되므로 `snapshots`와 `rental_hours`로 입력 범위를 확인합니다.
 - 자전거 ID·대여 시각·대여소 번호가 같은 거래는 한 행으로 합칩니다. 반납 정보가 있으면 우선하며, 같은 거래에 서로 다른 반납 시각·장소가 있으면 중단합니다. `collected_at`은 선택된 행의 페이지 수신 시각입니다. 성별·생년·사용자 구분은 저장하지 않습니다.
 - `rent_first_seen_at`과 `return_first_seen_at`은 해당 정보를 처음 확인한 페이지의 수신 시각(KST)입니다. 예측 시점까지 확인된 이벤트만 각각 사용합니다. 반납 장소·이용 시간·거리는 반납 확인 전에는 사용하지 않습니다. 월초 반납을 집계할 때는 전월 대여분도 읽습니다.
