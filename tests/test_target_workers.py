@@ -107,3 +107,31 @@ def test_interrupted_worker_does_not_commit_partial_model(tmp_path, monkeypatch)
         assert not list(artifacts.bundle.iterdir())
         assert list(artifacts.folder.iterdir()) == [artifacts.bundle]
     assert not list(scratch.iterdir())
+
+
+def test_monthly_validation_releases_previous_predictor(tmp_path, monkeypatch):
+    import weakref
+
+    from ai_backend.training.model_c_metrics import ScoringFeatures, evaluate_months
+
+    scratch = tmp_path / "scratch"
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(scratch))
+    refs = []
+
+    def load(target):
+        assert all(ref() is None for ref in refs)
+
+        def predict(batch):
+            return {target: np.zeros(batch.num_rows)}
+
+        refs.append(weakref.ref(predict))
+        return ScoringFeatures("x.slot_10min", "", 1, predict)
+
+    with prepare(tmp_path, 60) as data:
+        report = evaluate_months(
+            data.db, data.validation_features, data.staged, ("2024-02",), load, None
+        )
+        assert report["overall"]["return_0_30"]["samples"] == 16
+        assert report["overall"]["return_0_60"]["samples"] == 13
+    assert len(refs) == 4 and all(ref() is None for ref in refs)
+    assert not list(scratch.iterdir())

@@ -43,7 +43,7 @@ from ai_backend.training.evaluation_context import (
 )
 from ai_backend.training.lightgbm_adapter import fit_lightgbm_regressor
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
-from ai_backend.training.model_artifacts import ModelArtifacts
+from ai_backend.training.model_artifacts import ModelArtifacts, read_model
 from ai_backend.training.model_c_data import (
     parse_months,
     read_target_basis,
@@ -294,7 +294,7 @@ def _fit_targets(
 
 def score_model_c(
     data: PreparedModelCData,
-    models: dict[str, ModelCRegressor],
+    models: dict[str, ModelCRegressor] | ModelArtifacts,
     *,
     threads: int,
     algorithm: str = "lightgbm",
@@ -307,29 +307,45 @@ def score_model_c(
 ) -> dict:
     if data.horizon != DEFAULT_HORIZON:
         raise ValueError("현재 성능 평가는 최대 60분 구성만 지원합니다.")
-    if algorithm == "catboost":
-        scoring = catboost_scoring(
-            data.columns,
-            data.categorical,
-            models,
-            threads,
-            missing_token=CATBOOST_MISSING_TOKEN,
-            encoding=CATBOOST_CATEGORY_ENCODING,
-        )
-    elif algorithm == "xgboost":
-        scoring = xgboost_scoring(
-            data.columns, data.xgboost_categories, models, threads
-        )
-    elif algorithm == "random_forest":
-        fields, joins = data.encoded_projection
-        scoring = random_forest_scoring(
-            fields, joins, len(data.columns), models, threads
-        )
-    elif algorithm == "lightgbm":
-        fields, joins = data.encoded_projection
-        scoring = lightgbm_scoring(fields, joins, len(data.columns), models, threads)
+
+    def scorer(models):
+        if algorithm == "catboost":
+            scoring = catboost_scoring(
+                data.columns,
+                data.categorical,
+                models,
+                threads,
+                missing_token=CATBOOST_MISSING_TOKEN,
+                encoding=CATBOOST_CATEGORY_ENCODING,
+            )
+        elif algorithm == "xgboost":
+            scoring = xgboost_scoring(
+                data.columns, data.xgboost_categories, models, threads
+            )
+        elif algorithm == "random_forest":
+            fields, joins = data.encoded_projection
+            scoring = random_forest_scoring(
+                fields, joins, len(data.columns), models, threads
+            )
+        elif algorithm == "lightgbm":
+            fields, joins = data.encoded_projection
+            scoring = lightgbm_scoring(
+                fields, joins, len(data.columns), models, threads
+            )
+        else:
+            raise ValueError(f"지원하지 않는 학습 알고리즘입니다. {algorithm}")
+        return scoring
+
+    if isinstance(models, ModelArtifacts):
+        manifest = models.verified_manifest()
+
+        def scoring(target):
+            model = read_model(
+                models.bundle / manifest["models"][target], target, manifest, threads
+            )
+            return scorer({target: model})
     else:
-        raise ValueError(f"지원하지 않는 학습 알고리즘입니다. {algorithm}")
+        scoring = scorer(models)
     return evaluate_months(
         data.db,
         data.validation_features,
@@ -637,7 +653,7 @@ def train_model_c(
             count = data.horizon.model_count
             metrics = score_model_c(
                 data,
-                artifacts.load_models(threads),
+                artifacts,
                 algorithm=algorithm,
                 threads=threads,
                 inventory_dir=inventory_dir,

@@ -4,6 +4,7 @@ import json
 import os
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from shutil import copyfile
@@ -352,14 +353,17 @@ def evaluate_saved_model(
             feature_columns([validation_sources[month][0] for month in months])
         ) != set(model.columns):
             raise ValueError("선택한 학습셋의 피처 컬럼이 저장된 모델과 다릅니다.")
-        if model.algorithm == "lightgbm":
-            scoring = restore_lightgbm(db, model, threads)
-        elif model.algorithm == "random_forest":
-            scoring = restore_random_forest(db, model, threads)
-        elif model.algorithm == "catboost":
-            scoring = restore_catboost(model, threads)
-        else:
-            scoring = restore_xgboost(model, threads)
+
+        def scoring(target):
+            single = replace(model, files={target: model.files[target]})
+            if model.algorithm == "lightgbm":
+                return restore_lightgbm(db, single, threads)
+            if model.algorithm == "random_forest":
+                return restore_random_forest(db, single, threads)
+            if model.algorithm == "catboost":
+                return restore_catboost(single, threads)
+            return restore_xgboost(single, threads)
+
         staged, observed, inputs = {}, 0, []
         cutoff = month_end(months[-1])
         for month in months:

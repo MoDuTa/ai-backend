@@ -258,7 +258,9 @@ def install_encoding(
     for key, labels in encoding.items():
         if key not in {"station_no", "holiday_name"}:
             raise ValueError(f"지원하지 않는 범주 코드 열입니다. {key}")
-        db.execute(f"CREATE TEMP TABLE code_{key}(label VARCHAR, code FLOAT)")
+        db.execute(
+            f"CREATE OR REPLACE TEMP TABLE code_{key}(label VARCHAR, code FLOAT)"
+        )
         if labels:
             db.executemany(
                 f"INSERT INTO code_{key} VALUES (?, ?)",

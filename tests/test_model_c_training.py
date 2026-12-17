@@ -1082,7 +1082,10 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
         remote_model.rename(held_model)
         remote_model.write_text("temporary different model", encoding="utf-8")
         try:
-            assert snapshot.files[TARGETS[0]].is_relative_to(evaluation_scratch)
+            assert all(
+                file.is_relative_to(evaluation_scratch)
+                for file in snapshot.files.values()
+            )
             return restore(db, snapshot, threads)
         finally:
             held_model.replace(remote_model)
