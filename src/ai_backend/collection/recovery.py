@@ -169,7 +169,11 @@ def upload(root, directory):
 
 def lookup_failure(stage, error):
     # rclone 예외에는 경로, 인증 설정 등이 들어갈 수 있어 원문은 공개하지 않는다.
-    phase = "최초 조회" if stage == "initial" else "업로드 후 재조회"
+    phase = {
+        "initial": "최초 조회",
+        "next": "후속 묶음 조회",
+        "final": "업로드 후 재조회",
+    }[stage]
     if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
         reason = "조회 시간 초과"
     elif isinstance(error, subprocess.CalledProcessError):
@@ -205,7 +209,7 @@ def _lookup_groups(expected, now):
     return [first, rest] if rest else [first]
 
 
-def _collect_batches(root, pending, now, until, attempted, failed):
+def _collect_batches(root, pending, now, until, attempted, uploads, failed):
     upload_until = until + 120
     # 일부 API가 느리더라도 완료한 묶음은 먼저 Drive에 보존한다.
     for index in range(0, len(pending), 100):
@@ -222,6 +226,7 @@ def _collect_batches(root, pending, now, until, attempted, failed):
             sent = {key for key, _ in batch} - set(result["deferred"])
             attempted.update(sent)
             if result["written"]:
+                uploads.update(sent - failed.keys())
                 try:
                     with time_limit(upload_until):
                         upload(root, raw)
@@ -248,7 +253,9 @@ def recover(root, expected, now, *, budget_seconds=2400, lookup_seconds=None):
     pending = []
     attempted = set()
     failed = {}
-    for group in groups_to_check:
+    uploads = set()
+    failure = None
+    for index, group in enumerate(groups_to_check):
         started = time.monotonic()
         lookup_until = until if lookup_seconds is None else started + lookup_seconds
         try:
@@ -257,26 +264,48 @@ def recover(root, expected, now, *, budget_seconds=2400, lookup_seconds=None):
                 if lookup_seconds is not None:
                     remaining_seconds()
         except LOOKUP_ERRORS as error:
-            return lookup_failure("initial", error)
-        if lookup_seconds is not None:
-            elapsed = min(lookup_seconds, time.monotonic() - started)
-            lookup_seconds -= elapsed
-            until += elapsed
+            if index == 0:
+                return lookup_failure("initial", error)
+            # 이전 묶음의 전송은 검증하되, 대조하지 못한 키는 누락으로 간주하지 않는다.
+            failure = lookup_failure("next", error)
+            failure["unchecked"] = sorted(group)
+            break
+        finally:
+            if lookup_seconds is not None:
+                elapsed = min(lookup_seconds, time.monotonic() - started)
+                lookup_seconds -= elapsed
+                until += elapsed
         missing.update(group.keys() - before)
         batch = [(key, read) for key, read in group.items() if key in missing and read]
         pending.extend(batch)
-        _collect_batches(root, batch, now, until, attempted, failed)
+        _collect_batches(root, batch, now, until, attempted, uploads, failed)
     verify_until = until + 120 + 360
     # 전송 명령의 성공만으로 복구 완료로 집계하지 않는다.
     try:
         with time_limit(verify_until):
+            remaining_seconds()
             verified = present(root, missing) if missing else set()
     except LOOKUP_ERRORS as error:
-        result = lookup_failure("final", error)
-        # 재조회가 불가능해도 실행에서 시도한 작업과 미시도 내역은 남긴다.
-        result["attempt_errors"] = failed
-        result["deferred"] = sorted(key for key, _ in pending if key not in attempted)
-        return result
+        verification = lookup_failure("final", error)
+        if failure is None:
+            failure = verification
+        else:
+            failure["message"] += " " + verification["message"]
+        verified = set()
+    if failure is not None:
+        failure.update(
+            attempted=sorted(attempted),
+            attempt_errors=failed,
+            deferred=sorted(key for key, _ in pending if key not in attempted),
+            upload_attempts=sorted(uploads),
+            verified_uploads=sorted(uploads & verified),
+            unconfirmed_uploads=sorted(uploads - verified),
+        )
+        failure["message"] += (
+            f" 수집 시도 {len(attempted)}건 · 전송 시도 {len(uploads)}건 · "
+            f"복구 확인 {len(uploads & verified)}건 · 전송 미확인 {len(uploads - verified)}건"
+        )
+        return failure
     # 계획 시각은 고정하되, 전송·재조회 중 지난 24시간 경계도 반영한다.
     checked_at = datetime.now(KST)
     # 코드 10 자체는 파라미터 오류일 수도 있어, 기한이 지난 실황에만 적용한다.
