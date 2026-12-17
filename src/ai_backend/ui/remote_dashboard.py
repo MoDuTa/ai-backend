@@ -14,6 +14,7 @@ from ai_backend.drive.job_schema import Training, consecutive
 from ai_backend.drive.training_requests import TrainingService, worker_ids
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
+from ai_backend.ui.connection import RECONNECT_SECONDS, logger, watch_connection
 from ai_backend.ui.remote_auth import RemoteAuth
 
 KST = timezone(timedelta(hours=9))
@@ -97,6 +98,7 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
             raise DriveError("계정이 변경되었습니다. 새로 로그인하세요.")
         return await run.io_bound(function, *args)
 
+    watch_connection()
     ui.colors(primary="#087765")
     ui.add_head_html(STYLE)
     catalog = {}
@@ -179,6 +181,7 @@ def dashboard(service: TrainingService, current_operator: Callable[[], str]):
                         else "선택할 공유 학습셋이 없습니다."
                     )
                 except DriveError as exc:
+                    logger.warning("원격 Drive 학습셋 조회 실패")
                     catalog = {}
                     connection.set_text(str(exc))
                 options = {key: profile_label(key) for key in catalog}
@@ -314,11 +317,11 @@ def main():
     auth.install(app)
     service = TrainingService(workers)
 
+    @ui.page("/", reconnect_timeout=RECONNECT_SECONDS)
     def page():
         dashboard(service, partial(auth.operator, ui.context.client.request))
 
     ui.run(
-        page,
         host="0.0.0.0" if auth.secure else "127.0.0.1",
         access_log=False,
         port=args.port,

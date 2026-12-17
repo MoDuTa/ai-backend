@@ -36,6 +36,7 @@ from ai_backend.training.train_model_c import (
 from ai_backend.training.training_settings import RUN_TITLE_LIMIT
 from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.ui.collection_workspace import collection_workspace
+from ai_backend.ui.connection import RECONNECT_SECONDS, watch_connection
 from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
@@ -171,6 +172,7 @@ def dashboard(
     training_job: TrainingJob | None = None,
 ) -> None:
     training_job = training_job if training_job is not None else TrainingJob()
+    watch_connection()
     ui.colors(primary=PRIMARY)
     ui.add_head_html(STYLE)
     source_root = drive
@@ -904,16 +906,20 @@ def main() -> None:
     drive = args.drive_root
     if drive is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
         drive = Path(configured_drive)
-    ui.run(
-        partial(
-            dashboard,
+    training_job = TrainingJob()
+
+    @ui.page("/", reconnect_timeout=RECONNECT_SECONDS)
+    def page():
+        dashboard(
             drive,
             args.output_dir.resolve(),
             args.models_dir.resolve(),
             args.workflow_dir.resolve(),
             args.tuning_dir.resolve(),
-            training_job=TrainingJob(),
-        ),
+            training_job=training_job,
+        )
+
+    ui.run(
         host="127.0.0.1",
         port=args.port,
         title=TITLE,

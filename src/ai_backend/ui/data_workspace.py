@@ -43,6 +43,7 @@ from ai_backend.features.registry import (
 )
 from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
+from ai_backend.ui.connection import logger
 from ai_backend.ui.custom_feature_form import custom_feature_button
 
 DRIVE_STORAGE_KEY = "moduta-drive-root"
@@ -704,7 +705,7 @@ def dataset_workspace(
             show_month_inputs()
             update_generate()
 
-    async def reload_entries() -> None:
+    async def reload_entries(*, remember: bool = True) -> None:
         nonlocal entries, connected_root, completed, month_inputs
         nonlocal choice_request, reload_request, recipes, selected_region, preferred, catalog
         reload_request += 1
@@ -746,6 +747,7 @@ def dataset_workspace(
             except (OSError, ValueError, KeyError) as exc:
                 if request != reload_request:
                     return
+                logger.warning("Drive 목록 조회 실패 (%s)", type(exc).__name__)
                 scanned = await run.io_bound(list_datasets, None, output_dir)
                 if request != reload_request:
                     return
@@ -765,7 +767,7 @@ def dataset_workspace(
                     ui.run_javascript(
                         f"localStorage.setItem({json.dumps(DRIVE_STORAGE_KEY)}, {json.dumps(str(candidate))})"
                     )
-                else:
+                elif remember:
                     ui.run_javascript(
                         f"localStorage.removeItem({json.dumps(DRIVE_STORAGE_KEY)})"
                     )
@@ -994,14 +996,19 @@ def dataset_workspace(
             return
         if drive is None:
             initial_value = drive_field.value
-            saved = await ui.run_javascript(
-                f"return localStorage.getItem({json.dumps(DRIVE_STORAGE_KEY)})"
-            )
+            try:
+                saved = await ui.run_javascript(
+                    f"return localStorage.getItem({json.dumps(DRIVE_STORAGE_KEY)})",
+                    timeout=5.0,
+                )
+            except TimeoutError:
+                logger.warning("JavaScript 타임아웃 · Drive 경로 복원 실패")
+                saved = None
             if reload_request or drive_field.value != initial_value:
                 return
             if isinstance(saved, str):
                 drive_field.set_value(saved)
-        await reload_entries()
+        await reload_entries(remember=False)
 
     refresh.on_click(reload_entries)
     region_field.on_value_change(change_region)
