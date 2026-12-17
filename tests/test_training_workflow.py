@@ -465,6 +465,33 @@ def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
         np.testing.assert_array_equal(before[target], after[target])
 
 
+@pytest.mark.parametrize("minutes", [30, 60, 120])
+def test_workflow_request_round_trip_preserves_legacy_default(tmp_path, minutes):
+    request = WorkflowRequest(
+        str(tmp_path),
+        str(tmp_path / "sets"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        False,
+        max_minutes=minutes,
+    )
+    job = create_workflow(tmp_path / "jobs", request)
+    stored = job.read()["request"]
+    if minutes == 60:
+        assert "max_minutes" not in stored
+    else:
+        assert stored["max_minutes"] == minutes
+    restored = WorkflowRequest(**stored)
+    assert restored.max_minutes == minutes
+    assert restored.to_record() == stored
+    # 개발 중 명시적으로 60분을 저장한 기록도 다음 저장 시 호환 형식으로 쓴다.
+    assert WorkflowRequest(**{**stored, "max_minutes": minutes}).to_record() == stored
+
+
 def test_workflow_checks_resolved_settings_before_reusing_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

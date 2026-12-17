@@ -4,7 +4,7 @@ import argparse
 import errno
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path, PurePosixPath
 from socket import create_connection
@@ -670,7 +670,7 @@ def training_workflow(root: str, job_id: str) -> str:
         # A legacy workflow reaching training for the first time needs a pinned
         # configuration for future retries, just like a newly created workflow.
         request = request.with_resolved_settings()
-        job.update(request=asdict(request))
+        job.update(request=request.to_record())
     training, validation = request.months()
     months = (*training, *validation)
     for month in months:

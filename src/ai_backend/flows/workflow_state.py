@@ -71,6 +71,13 @@ class WorkflowRequest:
     def dataset_root(self):
         return self.horizon.dataset_root(Path(self.datasets))
 
+    def to_record(self) -> dict:
+        """기본 60분 요청은 예측 시간 필드가 없는 이전 버전에서도 읽을 수 있게 저장한다."""
+        record = asdict(self)
+        if self.max_minutes == 60:
+            del record["max_minutes"]
+        return record
+
     def with_resolved_settings(self) -> "WorkflowRequest":
         """Pin defaults, including machine-dependent thread count, when the job is created."""
         settings = resolve_training_settings(
@@ -205,7 +212,7 @@ def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
     job.write(
         {
             "id": job.id,
-            "request": asdict(request),
+            "request": request.to_record(),
             "created_at": created.isoformat(timespec="seconds"),
             "attempt": 0,
             "prefect_runs": [],
