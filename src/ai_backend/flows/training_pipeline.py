@@ -48,6 +48,7 @@ from ai_backend.flows.workflow_state import (
     now,
 )
 from ai_backend.local_job import local_job
+from ai_backend.preprocessing.neighbor_usage_nd import nd_metadata
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.preprocessing.recent_usage import build_recent_usage
 from ai_backend.preprocessing.rental_10min import (
@@ -246,6 +247,8 @@ def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> No
     keys = (*REQUIRED_LABELS, *request.features)
     if any(key not in inputs.files for key in keys):
         raise ValueError(f"{month} 학습셋의 입력을 현재 Drive에서 확인할 수 없습니다.")
+    if (nd := nd_metadata(request.features, inputs.files)) and manifest.get("neighbor_nd") != nd:
+        raise ValueError(f"{month} 기존 학습셋의 N-D 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
     if "usual_pf" in request.features and manifest.get("usual_pf") != pf_metadata(
         inputs.files["usual_pf"], inputs.start
     ):

@@ -444,6 +444,37 @@ columns = [
 ]
 sources = ["recent_usage", "station_neighbors_dc"]
 
+[features.nd_sd]
+label = "N-D · SD 거리 이웃 이용량과 참여·매핑 수"
+columns = [
+    "nd_sd_rental_sum_10m", "nd_sd_rental_sum_30m", "nd_sd_rental_sum_60m",
+    "nd_sd_return_sum_10m", "nd_sd_return_sum_30m", "nd_sd_return_sum_60m",
+    "nd_sd_active_neighbors_10m", "nd_sd_active_neighbors_30m", "nd_sd_active_neighbors_60m",
+    "nd_sd_mapped_neighbors",
+]
+sources = ["rentals", "station_neighbors_sd"]
+
+[features.nd_od]
+label = "N-D · OD 이동 이력 이웃 이용량과 참여·매핑 수"
+columns = [
+    "nd_od_rental_sum_10m", "nd_od_rental_sum_30m", "nd_od_rental_sum_60m",
+    "nd_od_return_sum_10m", "nd_od_return_sum_30m", "nd_od_return_sum_60m",
+    "nd_od_active_neighbors_10m", "nd_od_active_neighbors_30m", "nd_od_active_neighbors_60m",
+    "nd_od_mapped_neighbors",
+]
+sources = ["rentals", "station_neighbors_od"]
+
+[features.nd_dc]
+label = "N-D · DC 수요 상관 이웃 이용량과 방향별 참여·매핑 수"
+columns = [
+    "nd_dc_rental_sum_10m", "nd_dc_rental_sum_30m", "nd_dc_rental_sum_60m",
+    "nd_dc_return_sum_10m", "nd_dc_return_sum_30m", "nd_dc_return_sum_60m",
+    "nd_dc_rental_active_neighbors_10m", "nd_dc_rental_active_neighbors_30m", "nd_dc_rental_active_neighbors_60m",
+    "nd_dc_return_active_neighbors_10m", "nd_dc_return_active_neighbors_30m", "nd_dc_return_active_neighbors_60m",
+    "nd_dc_rental_mapped_neighbors", "nd_dc_return_mapped_neighbors",
+]
+sources = ["rentals", "station_neighbors_dc"]
+
 [features.holidays]
 label = "공휴일"
 columns = ["is_holiday","holiday_name","is_substitute_holiday"]

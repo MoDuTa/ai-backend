@@ -55,6 +55,7 @@ from ai_backend.features.registry import (
     DEFAULT_FEATURES,
     FEATURE_LABELS,
     GROUP_OUTPUT_COLUMNS,
+    ND_GROUPS,
     NEIGHBOR_GROUPS,
     RECENT_GROUPS,
     RECENT_INPUT_GROUPS,
@@ -66,6 +67,12 @@ from ai_backend.features.registry import (
 from ai_backend.features.seoul_weather import GRID_GROUPS, stage_weather_fills
 from ai_backend.features.sharing_policy import srtm_local_only
 from ai_backend.local_job import local_job
+from ai_backend.preprocessing.neighbor_usage_nd import (
+    nd_coverage,
+    nd_join,
+    nd_metadata,
+    stage_nd,
+)
 from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.preprocessing.recent_usage import recent_metadata
 from ai_backend.preprocessing.recent_usage_t4 import T4_JOIN, stage_t4, t4_column
@@ -174,8 +181,9 @@ def write_features(
         columns.extend(f"pf.{name}" for name in GROUP_OUTPUT_COLUMNS["usual_pf"])
     recent_keys = [key for key in selected if key in RECENT_GROUPS]
     neighbors = tuple(key for key in selected if key in NEIGHBOR_GROUPS)
-    if neighbors:
-        stage_neighbors(db, inputs, neighbors)
+    nd_groups = tuple(key for key in selected if key in ND_GROUPS)
+    if neighbors or nd_groups:
+        stage_neighbors(db, inputs, neighbors, nd_groups)
     if recent_keys:
         # 관측되지 않은 시각도 학습셋에 남기고 최근 이용량만 NULL로 둡니다.
         recent_table = "recent_counts" if neighbors else "read_parquet(?)"
@@ -287,14 +295,26 @@ def write_features(
 
     # T4와 이웃 집계의 대여소 번호 범위는 아래 배치 루프에서 마지막에 바인딩한다.
     use_t4 = "recent_t4" in selected
-    if use_t4:
+    if use_t4 or nd_groups:
         stage_t4(db, files["recent_t4"], start, end)
+    if nd_groups:
+        stage_nd(db, nd_groups)
+    if use_t4 and nd_groups:
+        joins.append(
+            "LEFT JOIN nd_recent t4 ON t4.station_no=s.station_no "
+            "AND t4.prediction_at_kst=t.prediction_at_kst"
+        )
+    elif use_t4:
         joins.append(T4_JOIN)
     if use_t4:
         columns.extend(t4_column(name) for name in GROUP_OUTPUT_COLUMNS["recent_t4"])
     for key in neighbors:
         joins.append(neighbor_join(key))
         columns.extend(f"{key}.{name}" for name in GROUP_OUTPUT_COLUMNS[key])
+    for key in nd_groups:
+        join, values = nd_join(key)
+        joins.append(join)
+        columns.extend(values)
 
     query = (
         station_query(coordinates="srtm_elevation" in selected)
@@ -314,7 +334,7 @@ def write_features(
         """
     )
     order = " ORDER BY s.station_no, t.prediction_at_kst"
-    if not recent_keys and not neighbors and not use_t4:
+    if not recent_keys and not neighbors and not use_t4 and not nd_groups:
         db.sql(query + order, params=query_params).write_parquet(str(output), compression="zstd")
         return weather_info
 
@@ -325,8 +345,8 @@ def write_features(
         + "SELECT DISTINCT station_no FROM stations WHERE nullif(station_no, '') IS NOT NULL ORDER BY 1",
         [query_params[0]],
     ).fetchall()
-    batch_size = 100 if neighbors or use_t4 else 400
-    bound_pairs = 1 + len(neighbors) + int(use_t4)
+    batch_size = 100 if neighbors or use_t4 or nd_groups else 400
+    bound_pairs = 1 + len(neighbors) + len(nd_groups) + int(use_t4 and not nd_groups)
     writer = None
     try:
         for index in range(0, len(numbers), batch_size):
@@ -343,8 +363,10 @@ def write_features(
     finally:
         if writer is not None:
             writer.close()
-        if use_t4:
+        if use_t4 or nd_groups:
             db.execute("DROP TABLE t4_counts")
+        if nd_groups:
+            db.execute("DROP TABLE nd_recent")
     return weather_info
 
 
@@ -533,6 +555,11 @@ def build_monthly_dataset(
             neighbors = tuple(key for key in selected if key in NEIGHBOR_GROUPS)
             if neighbors:
                 quality["neighbor_coverage"] = neighbor_coverage(db, neighbors)
+            nd_groups = tuple(key for key in selected if key in ND_GROUPS)
+            if nd_groups:
+                quality.setdefault("neighbor_coverage", {}).update(
+                    nd_coverage(db, feature_path, nd_groups)
+                )
             for key in selected:
                 if (recipe := inputs.custom.get(key)) and all(
                     quality["feature_missing"][column]["count"] == feature_count
@@ -578,6 +605,7 @@ def build_monthly_dataset(
             "usual_pf": pf_metadata(inputs.files["usual_pf"], inputs.start)
             if "usual_pf" in selected else None,
             "recent_usage": recent_info,
+            "neighbor_nd": nd_metadata(selected, inputs.files),
             "recent_t4": {
                 "basis": "recorded_nonempty_buckets_v1",
                 "previous_month_available": len(inputs.files["recent_t4"]) == 2,

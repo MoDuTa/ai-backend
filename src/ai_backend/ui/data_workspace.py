@@ -36,6 +36,7 @@ from ai_backend.features.registry import (
     DEFAULT_FEATURES,
     FEATURE_LABELS,
     GROUP_OUTPUT_COLUMNS,
+    ND_GROUPS,
     NEIGHBOR_GROUPS,
     RECENT_GROUPS,
     RENTAL_COUNTS,
@@ -59,6 +60,27 @@ STAGE_LABELS = {
     BuildStage.SAVE: "파일 저장",
 }
 COLUMN_MEANINGS = {
+    **{
+        f"{group}_{direction}_sum_{minutes}m": (
+            f"N-D {method.upper()} 이웃의 직전 {minutes}분 기록된 {label} 합계 (거래 기록 없으면 결측)"
+        )
+        for group, method in ND_GROUPS.items()
+        for direction, label in (("rental", "대여"), ("return", "반납"))
+        for minutes in (10, 30, 60)
+    },
+    **{
+        f"{prefix}_active_neighbors_{minutes}m": (
+            f"직전 {minutes}분 대여 또는 반납이 기록된 {label} 이웃 수 (0~10곳)"
+        )
+        for prefix, label in (
+            ("nd_sd", "SD"), ("nd_od", "OD"), ("nd_dc_rental", "DC 대여"), ("nd_dc_return", "DC 반납")
+        )
+        for minutes in (10, 30, 60)
+    },
+    "nd_sd_mapped_neighbors": "예측일에 매핑된 SD 거리 이웃 수",
+    "nd_od_mapped_neighbors": "적용 월에 매핑된 OD 이동 이력 이웃 수",
+    "nd_dc_rental_mapped_neighbors": "적용 월에 매핑된 DC 대여 이웃 수",
+    "nd_dc_return_mapped_neighbors": "적용 월에 매핑된 DC 반납 이웃 수",
     **{
         f"{method}_{direction}_sum_{minutes}m": (
             f"{method.upper()} 이웃 중 직전 {minutes}분이 관측된 곳의 {label} 건수 합계"
@@ -643,9 +665,8 @@ def dataset_workspace(
                     "text-negative text-sm"
                 )
             extra = {key: recipe.label for key, recipe in month_inputs.custom.items()}
-            first_neighbor = next(
-                (k for k in NEIGHBOR_GROUPS if k in month_inputs.files), None
-            )
+            first_neighbor = next((k for k in NEIGHBOR_GROUPS if k in month_inputs.files), None)
+            first_nd = next((k for k in ND_GROUPS if k in month_inputs.files), None)
             for key, title in (required_labels | options | extra).items():
                 if key not in month_inputs.files:
                     if reason := month_inputs.custom_errors.get(key):
@@ -671,6 +692,16 @@ def dataset_workspace(
                     ).classes("text-sm subtle")
                     if len(month_inputs.files[key]) == 1:
                         ui.label("전월 실적이 없어 월초 첫 1시간은 당월 기록만 사용합니다.").classes(
+                            "text-sm text-amber-900"
+                        )
+                if key == first_nd:
+                    ui.label(
+                        "N-D는 직전 10·30·60분에 거래가 기록된 칸을 합산합니다. 참여 이웃 수와 "
+                        "전체 매핑 수를 함께 제공하며 이웃 거래가 없으면 합계는 결측입니다. "
+                        "SD·OD는 각 10개 열, DC는 대여·반납 이웃을 구분한 14개 열입니다."
+                    ).classes("text-sm subtle")
+                    if len(month_inputs.files["recent_t4"]) == 1:
+                        ui.label("N-D 월초 첫 1시간은 전월 실적이 없어 당월 기록만 사용합니다.").classes(
                             "text-sm text-amber-900"
                         )
                 if key == first_neighbor:

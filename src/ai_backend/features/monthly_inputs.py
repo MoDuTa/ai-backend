@@ -450,16 +450,21 @@ def find_month_inputs(
             recent = existing(RECENT_USAGE.format(month=month))
             if recent and recent_metadata(recent[0], start, use_evidence):
                 files.update(dict.fromkeys(RECENT_GROUPS, (*recent, *previous)))
-                for key in NEIGHBOR_GROUPS:
-                    if "stations" not in files or (
-                        custom_keys is not None and key not in custom_keys
-                    ):
-                        continue
-                    maps = neighbor_maps(db, root, stations[0], start, end, key)
+            # 매핑 파일은 공유하지만 N-D는 T4와 같은 10분 실적에서 직접 계산한다.
+            for key in NEIGHBOR_GROUPS:
+                requested = {
+                    name: files[source]
+                    for name, source in ((key, RECENT_GROUPS[0]), (f"nd_{key}", "recent_t4"))
+                    if source in files and (custom_keys is None or name in custom_keys)
+                }
+                if not requested or "stations" not in files:
+                    continue
+                maps = neighbor_maps(db, root, stations[0], start, end, key)
+                for name, sources in requested.items():
                     if maps:
-                        files[key] = (*recent, *previous, *maps)
+                        files[name] = (*sources, *maps)
                     else:
-                        custom_errors[key] = "해당 월에 적용할 매핑 파일이 없습니다."
+                        custom_errors[name] = "해당 월에 적용할 매핑 파일이 없습니다."
             wants_profile = custom_keys is None or set(custom_keys).intersection(RENTAL_PROFILE_GROUPS)
             profile = existing(RENTAL_PROFILE.format(month=month)) if wants_profile else ()
             # 운영 근거가 추가되면 같은 기준으로 프로필도 다시 정제해야 합니다.
