@@ -111,6 +111,7 @@ def dashboard(
     catalog = {}
     busy = False
     pending = None
+    restore_draft = state
 
     def update_form():
         months = catalog.get(profile.value, ())
@@ -125,6 +126,10 @@ def dashboard(
             hint.set_text("실행 PC를 선택하려면 서버의 MODUTA_WORKER_IDS를 설정하세요.")
         elif pending:
             hint.set_text(f"등록 여부를 확인할 요청 · {pending.job_id}")
+        elif not worker.value:
+            hint.set_text(
+                "저장한 실행 PC를 사용할 수 없습니다. 실행 PC를 다시 선택하세요."
+            )
         elif train.value and validate.value and max(train.value) >= min(validate.value):
             hint.set_text("검증 월은 마지막 학습 월보다 뒤여야 합니다.")
         elif validate.value and not consecutive(sorted(validate.value)):
@@ -171,8 +176,8 @@ def dashboard(
                         else "저장된 요청 형식을 확인하세요."
                     ).classes("text-negative")
 
-    async def refresh(*, datasets=False, initial=False):
-        nonlocal busy, catalog
+    async def refresh(*, datasets=False):
+        nonlocal busy, catalog, restore_draft
         if busy:
             return
         busy = True
@@ -190,22 +195,31 @@ def dashboard(
                 except DriveError as exc:
                     logger.warning("원격 Drive 학습셋 조회 실패")
                     catalog = {}
+                    profile.set_options({}, value=None)
+                    select_profile()
                     connection.set_text(str(exc))
+                    await refresh_jobs()
+                    return
                 options = {key: profile_label(key) for key in catalog}
                 selected = (
                     profile.value
                     if profile.value in options
                     else next(iter(options), None)
                 )
-                if initial and state and state.string("profile") in catalog:
-                    selected = state.string("profile")
+                draft = restore_draft
+                restore_draft = None
+                if draft and draft.string("profile") in catalog:
+                    selected = draft.string("profile")
+                previous = draft.string("profile") if draft else profile.value
+                selections = [
+                    (field, draft.months(key) if draft else field.value or [])
+                    for field, key in ((train, "train"), (validate, "validate"))
+                ]
                 profile.set_options(options, value=selected)
                 select_profile()
-                if initial and state and selected == state.string("profile"):
-                    for field, key in ((train, "train"), (validate, "validate")):
-                        field.set_value(
-                            sorted(set(state.months(key)).intersection(field.options))
-                        )
+                if selected and selected == previous:
+                    for field, months in selections:
+                        field.set_value(sorted(set(months).intersection(field.options)))
             await refresh_jobs()
         finally:
             busy = False
@@ -312,8 +326,9 @@ def dashboard(
                 ui.label("등록된 실행 PC가 없습니다.").classes("remote-small")
     controls = [worker, title, profile, train, validate, algorithm]
     if state:
-        if state.string("worker") in service.workers:
-            worker.set_value(state.string("worker"))
+        if "worker" in state.values:
+            saved_worker = state.string("worker")
+            worker.set_value(saved_worker if saved_worker in service.workers else None)
         if state.string("algorithm") in ALGORITHM_LABELS:
             algorithm.set_value(state.string("algorithm"))
         title.set_value(state.string("title")[:RUN_TITLE_LIMIT])
@@ -336,7 +351,7 @@ def dashboard(
     for field in (train, validate):
         field.on_value_change(update_form)
     update_form()
-    ui.timer(0.01, lambda: refresh(datasets=True, initial=True), once=True)
+    ui.timer(0.01, lambda: refresh(datasets=True), once=True)
 
 
 def main():

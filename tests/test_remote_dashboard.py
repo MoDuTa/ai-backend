@@ -279,3 +279,59 @@ def test_remote_draft_filters_unavailable_months_without_submitting(queue):
             assert not queue.requests
 
     asyncio.run(scenario())
+
+
+def test_retry_restores_once_and_requires_replacement_worker(queue, monkeypatch):
+    from ai_backend.ui.tab_state import TabState
+
+    service = TrainingService(("desktop",))
+    attempts = 0
+
+    def datasets():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise DriveError("조회 지연")
+        return {"other": MONTHS, PROFILE: MONTHS}
+
+    monkeypatch.setattr(service, "datasets", datasets)
+    state = TabState(
+        "remote.test",
+        {
+            "worker": "removed",
+            "profile": PROFILE,
+            "train": ["2024-01"],
+            "validate": ["2024-03"],
+        },
+    )
+
+    async def scenario():
+        async with user_simulation(
+            partial(dashboard, service, lambda: "a@example.com", state=state)
+        ) as user:
+            await user.open("/")
+            await user.should_see("조회 지연")
+            refresh = user.find(kind=ui.button, content="학습셋 새로고침")
+            refresh.click()
+            await user.should_see("피처 조합 2개")
+            [worker] = user.find(kind=ui.select, content="실행 PC").elements
+            [submit] = user.find(kind=ui.button, content="학습 요청 등록").elements
+            [train] = user.find(marker="request-train").elements
+            [profile] = user.find(kind=ui.select, content="피처 조합").elements
+            assert worker.value is None and not submit.enabled
+            assert train.value == ["2024-01"] and profile.value == PROFILE
+            with user:
+                worker.set_value("desktop")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            assert submit.enabled
+            with user:
+                train.set_value(["2024-02"])
+            refresh.click()
+            for _ in range(50):
+                await asyncio.sleep(0.02)
+                if attempts == 3 and submit.enabled:
+                    break
+            assert attempts == 3 and train.value == ["2024-02"] and submit.enabled
+            assert not queue.requests
+
+    asyncio.run(scenario())
