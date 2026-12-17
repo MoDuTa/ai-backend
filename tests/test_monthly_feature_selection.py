@@ -444,6 +444,85 @@ def test_rental_profile_uses_only_prior_observations_and_selected_columns(
         build_monthly_dataset(drive, out, "2024-05", ("commute",))
 
 
+def test_pf_uses_only_prior_recorded_slots_and_preserves_targets(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "output"
+    write_fixture(drive)
+    assert "usual_pf" not in find_month_inputs(drive, "2024-05").files
+    # 5월 1일 기준 16주 시작은 1월 10일, 8주 시작은 3월 6일이다.
+    for month, values in {
+        "01": "('01-09 08:00', 99, 99), ('01-10 08:00', 7, 1)",
+        "02": "('02-01 07:00', 99, 99)",
+        "03": "('03-05 08:10', 4, 2), ('03-06 07:00', 2, 0)",
+        "04": """('04-03 07:00', 4, 2), ('04-04 06:50', 0, 2), ('04-04 07:00', 2, 2),
+                 ('04-04 07:10', 4, 2), ('04-05 07:00', 6, 2), ('04-06 07:00', 99, 99),
+                 ('04-03 08:00', 1, 3), ('04-04 08:00', 0, 0), ('04-03 23:50', 2, 0),
+                 ('05-01 08:00', 99, 99)""",
+    }.items():
+        path = fixture_path(drive, f"{RENTAL_COUNTS}/2024-{month}.parquet")
+        duckdb.sql(f"""
+            SELECT '001' station_no, ('2024-' || t)::TIMESTAMP bucket_start_kst,
+                   r rental_count, b return_count FROM (VALUES {values}) AS v(t,r,b)
+        """).write_parquet(str(path))
+    write_rentals(drive, "2024-06")
+    inputs = find_month_inputs(drive, "2024-05")
+    assert [p.stem for p in inputs.files["usual_pf"]] == [
+        "2024-01", "2024-02", "2024-03", "2024-04"
+    ]
+    keys = ("usual_pf",)
+    build_monthly_dataset(drive, out, "2024-05", keys)
+    folder = out / feature_profile(keys) / "2024-05"
+    cols = GROUP_OUTPUT_COLUMNS["usual_pf"]
+    [r, b] = cols
+    rows = duckdb.sql(
+        f"""SELECT {r}, {b} FROM read_parquet(?)
+            WHERE prediction_at_kst IN ('2024-05-01 00:00', '2024-05-01 07:00',
+                '2024-05-01 08:00', '2024-05-01 23:50', '2024-05-02 23:40',
+                '2024-05-04 07:00', '2024-05-04 08:00') ORDER BY prediction_at_kst""",
+        params=[str(folder / "features.parquet")],
+    ).fetchall()
+    assert rows[0] == (None, None)  # 23:50은 자정을 넘기지 않는다.
+    assert rows[1] == pytest.approx((3, 1.6))  # 추가 4칸의 가중치는 3으로 제한
+    assert rows[2:] == [(4, 2), (2, 0), (2, 0), (99, 99), (None, None)]
+    meta = json.loads((folder / "manifest.json").read_text(encoding="utf8"))
+    assert meta["usual_pf"]["start"] == "2024-01-10"
+    assert meta["usual_pf"]["exact_start"] == "2024-03-06"
+    assert meta["usual_pf"]["end_exclusive"] == "2024-05-01"
+    assert meta["rental_profile"] is None
+    assert set(cols) <= read_quality(folder / "quality.json")["feature_missing"].keys()
+    request = WorkflowRequest(
+        str(drive), str(out), str(work_dir / "models"), str(work_dir / "tracking"),
+        ("2024-05",), "2024-06", "2024-06", keys, True, 1,
+    )
+    matching_sources(request, "2024-05", meta)
+    with pytest.raises(ValueError, match="P-F"):
+        matching_sources(request, "2024-05", {**meta, "usual_pf": {}})
+    build_profile(drive, "2024-05")
+    together = ("usual_rentals", "usual_pf", "recent_t4")
+    build_monthly_dataset(drive, out, "2024-05", together)
+    combined = out / feature_profile(together) / "2024-05"
+    assert pq.read_table(combined / "features.parquet", columns=list(cols)).equals(
+        pq.read_table(folder / "features.parquet", columns=list(cols))
+    )
+    assert pq.read_table(combined / "targets.parquet").equals(pq.read_table(folder / "targets.parquet"))
+    assert {"avg_rental_10min", "recorded_slots_10m"} <= set(
+        pq.read_schema(combined / "features.parquet").names
+    )
+
+
+def test_pf_short_history_and_missing_month(work_dir: Path):
+    write_fixture(work_dir)
+    write_rentals(work_dir, "2024-02")
+    write_rentals(work_dir, "2024-04")
+    inputs = find_month_inputs(work_dir, "2024-05")
+    assert "usual_pf" not in inputs.files
+    assert "2024-03" in inputs.custom_errors["usual_pf"]
+    write_rentals(work_dir, "2024-03")
+    out = work_dir / "out"
+    build_monthly_dataset(work_dir, out, "2024-05", ("usual_pf",))
+    meta = json.loads(next(out.rglob("manifest.json")).read_text(encoding="utf8"))
+    assert meta["usual_pf"]["start"] == "2024-02-01"
+
+
 def test_rental_profile_confirmed_empty_buckets(work_dir: Path):
     from ai_backend.features.registry import TARGET_EVIDENCE_FILES
 
@@ -987,6 +1066,7 @@ def test_new_month_files_appear_on_rescan(work_dir: Path) -> None:
     assert set(find_month_inputs(drive, "2024-06").files) == {
         "stations",
         "rentals",
+        "usual_pf",
         "recent_t4",
         "month",
         "season",
@@ -1212,6 +1292,7 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
                 FEATURE_LABELS["srtm_elevation"],
                 "평소 대여량",
                 "평소 반납량",
+                FEATURE_LABELS["usual_pf"],
                 "출퇴근 순유입량",
                 "직전 10분 대여량",
                 "직전 10분 반납량",

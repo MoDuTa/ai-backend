@@ -70,6 +70,7 @@ from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.preprocessing.recent_usage import recent_metadata
 from ai_backend.preprocessing.recent_usage_t4 import T4_JOIN, stage_t4, t4_column
 from ai_backend.preprocessing.rental_profile import profile_metadata
+from ai_backend.preprocessing.rental_profile_pf import pf_metadata, stage_pf
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.scratch import scratch_root
 from ai_backend.training.build_targets import (
@@ -163,6 +164,14 @@ def write_features(
         )
         query_params.append(str(files[profile_keys[0]][0]))
         columns.extend(f"rp.{GROUP_OUTPUT_COLUMNS[key][0]}" for key in profile_keys)
+    if "usual_pf" in selected:
+        stage_pf(db, files["usual_pf"], start)
+        joins.append(
+            "LEFT JOIN pf_profile pf ON pf.station_no=s.station_no "
+            "AND pf.weekday=isodow(t.day) "
+            "AND pf.slot_10min=hour(t.prediction_at_kst)*6 + minute(t.prediction_at_kst)//10"
+        )
+        columns.extend(f"pf.{name}" for name in GROUP_OUTPUT_COLUMNS["usual_pf"])
     recent_keys = [key for key in selected if key in RECENT_GROUPS]
     neighbors = tuple(key for key in selected if key in NEIGHBOR_GROUPS)
     if neighbors:
@@ -566,6 +575,8 @@ def build_monthly_dataset(
             "feature_groups": selected,
             "local_only": local_only,
             "rental_profile": rental_info,
+            "usual_pf": pf_metadata(inputs.files["usual_pf"], inputs.start)
+            if "usual_pf" in selected else None,
             "recent_usage": recent_info,
             "recent_t4": {
                 "basis": "recorded_nonempty_buckets_v1",

@@ -57,6 +57,7 @@ from ai_backend.preprocessing.rental_10min import (
     stage_counts,
     write_months,
 )
+from ai_backend.preprocessing.rental_profile_pf import pf_metadata
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
 from ai_backend.scratch import scratch_root
 from ai_backend.training.build_targets import ESTIMATED_TARGET_BASIS
@@ -245,6 +246,10 @@ def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> No
     keys = (*REQUIRED_LABELS, *request.features)
     if any(key not in inputs.files for key in keys):
         raise ValueError(f"{month} 학습셋의 입력을 현재 Drive에서 확인할 수 없습니다.")
+    if "usual_pf" in request.features and manifest.get("usual_pf") != pf_metadata(
+        inputs.files["usual_pf"], inputs.start
+    ):
+        raise ValueError(f"{month} 기존 학습셋의 P-F 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
     paths = inputs.dataset_source_paths(
         request.features, include_estimated_zeros=request.include_estimated_zeros
     )

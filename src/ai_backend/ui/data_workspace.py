@@ -119,6 +119,8 @@ COLUMN_MEANINGS = {
     "elevation_status": "고도 추출 상태 (ok는 정상, nodata는 원본 결측)",
     "rack_count": "예측 당시 공개된 기준판의 거치대 수 (대)",
     "avg_rental_10min": "월 시작 전 최대 56일간 같은 요일·10분 구간의 평균 대여 건수",
+    "pf_avg_rental_10min": "P-F로 보완한 대여소별 평소 10분 대여 건수",
+    "pf_avg_return_10min": "P-F로 보완한 대여소별 평소 10분 반납 건수",
     "avg_return_10min": "월 시작 전 최대 56일간 같은 요일·10분 구간의 평균 반납 건수",
     "commute_net_inflow": "같은 요일 출근(07~09시)·퇴근(17~19시) 각각의 10분 평균 반납−대여 (월~금, 그 외 0)",
     "sample_count": "해당 평균 계산에 쓰인 같은 요일·10분 구간의 관측 수",
@@ -656,6 +658,12 @@ def dataset_workspace(
                         "아래 개별 직전 이용량 6개는 10분 기록이 한 칸이라도 빠지면 해당 구간 전체가 결측입니다. "
                         "생성 후 품질 검사에서 결측률을 확인하세요. 운영 시 실시간 대여·반납 연동이 필요합니다."
                     ).classes("text-sm text-amber-900 bg-amber-50 rounded p-2")
+                if key == "usual_pf":
+                    ui.label(
+                        "P-F는 월 시작 전 8주의 같은 요일·시각에 평일/주말별 ±10분 기록을 "
+                        "최대 3칸만큼 반영합니다. 기록이 부족하면 최대 16주까지 찾아보고 "
+                        "거래 기록이 전혀 없으면 결측으로 둡니다."
+                    ).classes("text-sm subtle")
                 if key == "recent_t4":
                     ui.label(
                         "T4는 거래가 기록된 칸만 합산합니다. 한 칸도 없으면 합계는 결측, "

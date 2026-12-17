@@ -42,7 +42,12 @@ from ai_backend.features.registry import (
 )
 from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.recent_usage import recent_metadata
-from ai_backend.preprocessing.rental_profile import profile_inputs, profile_metadata
+from ai_backend.preprocessing.rental_profile import (
+    history_files,
+    profile_inputs,
+    profile_metadata,
+)
+from ai_backend.preprocessing.rental_profile_pf import HISTORY_DAYS as PF_HISTORY_DAYS
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.preprocessing.seoul_srtm import RAW as SRTM_RAW
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
@@ -424,6 +429,24 @@ def find_month_inputs(
             previous = existing(f"{RENTAL_COUNTS}/{previous_day:%Y-%m}.parquet")
             # T4는 전월·당월의 실제 거래만 쓴다. 다음 달 거래는 정답 전용이다.
             files["recent_t4"] = (*previous, files["rentals"][0])
+            if custom_keys is None or "usual_pf" in custom_keys:
+                try:
+                    history = history_files(root, start, PF_HISTORY_DAYS)
+                except FileNotFoundError as exc:
+                    custom_errors["usual_pf"] = str(exc)
+                else:
+                    if matching_rows(
+                        db,
+                        tuple(history),
+                        """SELECT station_no FROM read_parquet(?)
+                           WHERE bucket_start_kst >= ? AND bucket_start_kst < ?
+                             AND (rental_count > 0 OR return_count > 0) LIMIT 1""",
+                        start - timedelta(days=PF_HISTORY_DAYS),
+                        start,
+                    ):
+                        files["usual_pf"] = tuple(history)
+                    else:
+                        custom_errors["usual_pf"] = "이전 16주에 읽을 수 있는 거래 기록이 없습니다."
             recent = existing(RECENT_USAGE.format(month=month))
             if recent and recent_metadata(recent[0], start, use_evidence):
                 files.update(dict.fromkeys(RECENT_GROUPS, (*recent, *previous)))

@@ -371,6 +371,11 @@ label = "평소 반납량"
 columns = ["avg_return_10min"]
 sources = ["rental_profile"]
 
+[features.usual_pf]
+label = "P-F · 평소 10분 대여·반납량 (8·16주 가중평균)"
+columns = ["pf_avg_rental_10min", "pf_avg_return_10min"]
+sources = ["rentals"]
+
 [features.commute]
 label = "출퇴근 순유입량"
 columns = ["commute_net_inflow"]
