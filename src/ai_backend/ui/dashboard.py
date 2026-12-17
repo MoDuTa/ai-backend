@@ -191,25 +191,16 @@ def dashboard(
     label_request = 0
     dataset_sources: dict[str, dict[str, dict[str, tuple[Path, Path]]]] = {}
     month_draft = MonthDraft()
-    settings = TrainingSettingsState()
-    if state:
-        try:
-            settings.set_algorithm(state.string("algorithm", "lightgbm"))
-            mode = state.string("mode", "default")
-            if mode == "custom":
-                custom = state.values.get("custom")
-                if not isinstance(custom, dict) or any(
-                    type(v) not in (str, float, int, bool) for v in custom.values()
-                ):
-                    raise ValueError
-                settings.load_trial(settings.algorithm, custom)
-            else:
-                settings.set_mode(mode)
-            settings.trial_input = state.string("trials", "20")
-            _ = settings.trial_count
-        except (TypeError, ValueError, OverflowError):
-            logger.warning("학습 설정 복원 실패")
-            settings = TrainingSettingsState()
+    try:
+        settings = TrainingSettingsState.from_tab(state.values if state else {})
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("학습 설정 복원 실패")
+        settings = TrainingSettingsState()
+        ui.notify(
+            "저장한 학습 설정이 유효하지 않아 기본값으로 열었습니다.", type="warning"
+        )
+    if state and state.values.get("reload_trial"):
+        ui.notify("추천 설정은 원본 Study에서 Trial을 다시 선택하세요.", type="warning")
     busy = False
     displayed_job_busy = False
     submitted_training: Task[None] | None = None
@@ -914,12 +905,10 @@ def dashboard(
             catalog = catalog_snapshot()
             if catalog is None:
                 return None
-            custom = None
-            if settings.mode == "custom":
-                try:
-                    custom = settings.resolved()
-                except ValueError:
-                    return None
+            try:
+                inputs = settings.tab_snapshot()
+            except ValueError:
+                inputs = {"algorithm": settings.algorithm, "mode": "default"}
             return dict(
                 **catalog,
                 configured=configured,
@@ -930,10 +919,7 @@ def dashboard(
                 start=month_draft.start,
                 end=month_draft.end,
                 year=month_draft.year,
-                algorithm=settings.algorithm,
-                mode=settings.mode,
-                custom=custom,
-                trials=str(settings.trial_input),
+                **inputs,
                 metric=selection_metric.value,
                 title=run_title.value,
                 description=run_description.value,
