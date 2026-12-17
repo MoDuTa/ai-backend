@@ -189,6 +189,7 @@ def test_reconnect_does_not_repeat_catalog_scan(tmp_path, monkeypatch, caplog):
 
     drive = tmp_path / "drive"
     (drive / "regions" / "daejeon").mkdir(parents=True)
+    sources = []
     scans = []
     original = data_workspace.list_datasets
     finished = asyncio.Event()
@@ -201,6 +202,11 @@ def test_reconnect_does_not_repeat_catalog_scan(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(data_workspace, "list_datasets", scan)
     monkeypatch.setattr(ui, "run_javascript", writes.append)
 
+    def source_changed(root, region, labels):
+        sources.append((root, region))
+        if labels is not None:
+            finished.set()
+
     def page():
         watch_connection()
         data_workspace.dataset_workspace(
@@ -208,7 +214,7 @@ def test_reconnect_does_not_repeat_catalog_scan(tmp_path, monkeypatch, caplog):
             tmp_path / "sets",
             ui.select(["seoul"], value="seoul", label="지역"),
             lambda _: None,
-            lambda _, __, labels: finished.set() if labels is not None else None,
+            source_changed,
             state=TabState("local", {"region": "daejeon"}),
         )
 
@@ -231,6 +237,7 @@ def test_reconnect_does_not_repeat_catalog_scan(tmp_path, monkeypatch, caplog):
                 },
             )
             await asyncio.sleep(0.25)
+            assert sources == [(drive, "daejeon")]
             assert scans == [(drive, "daejeon")]
             user.find(kind=ui.button, content="목록 새로고침").click()
             await wait_scan()
@@ -247,6 +254,7 @@ def test_reconnect_does_not_repeat_catalog_scan(tmp_path, monkeypatch, caplog):
                 path.set_value(str(tmp_path / "missing"))
             user.find(kind=ui.button, content="목록 새로고침").click()
             await wait_scan()
+            assert sources[-1] == (None, "seoul")
             assert scans[-1][0] is None and writes == saved
             assert "Drive 목록 조회 실패" in caplog.text
 

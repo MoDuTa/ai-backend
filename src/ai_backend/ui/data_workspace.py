@@ -728,7 +728,9 @@ def dataset_workspace(
             recipe_box.clear()
             clear_detail()
             build_status.set_visibility(False)
-            on_source_changed(connected_root, wanted, None)
+            # 첫 조회 전의 None은 기존 Drive가 해제됐다는 뜻이 아니다.
+            if ready:
+                on_source_changed(connected_root, wanted, None)
         value = (drive_field.value or "").strip().strip('"')
         refresh.disable()
         region_field.disable()
