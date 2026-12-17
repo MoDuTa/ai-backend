@@ -220,6 +220,16 @@ def _fit_targets(
     labels = data.horizon.model_labels
     model_count = len(labels)
     for index, (target, title) in enumerate(labels.items()):
+        if artifacts is not None and target in artifacts.completed:
+            report(
+                Progress(
+                    "fit",
+                    f"{title} 완료 모델 복원",
+                    index + 1,
+                    (index + 1) / model_count,
+                )
+            )
+            continue
         if (
             checkpoints is not None
             and (restored := checkpoints.restore(target)) is not None
@@ -353,6 +363,7 @@ def train_model_c(
     share_drive: Path | None = None,
     run_id: str | None = None,
     run_title: str | None = None,
+    resume: bool = False,
     run_description: str | None = None,
     expected_datasets: dict[str, str] | None = None,
     require_tracking: bool = False,
@@ -541,6 +552,10 @@ def train_model_c(
                         run_id,
                         {
                             "profile": selection.profile,
+                            "local_only": data.local_only
+                            or tuning_local_only
+                            or bool(tuning_origin and tuning_origin.get("local_only"))
+                            or bool(source_study and source_study.get("local_only")),
                             "datasets": references,
                             "target_basis": data.target_basis,
                             "columns": data.columns,
@@ -606,6 +621,9 @@ def train_model_c(
                 ),
             }
             artifacts = ModelArtifacts(models_dir, manifest, data.horizon)
+            if resume:
+                artifacts.resume(threads)
+            restored_targets = list(artifacts.completed)
             _fit_targets(
                 data,
                 algorithm=algorithm,
@@ -640,6 +658,7 @@ def train_model_c(
             tracking.stage = "save"
         report(Progress("save", "저장 모델 확인 및 검증 결과 저장 중", count, 1))
         manifest = artifacts.verified_manifest()
+        manifest["resumed_targets"] = restored_targets
         saved = artifacts.bundle
         if (
             source_study is not None
@@ -770,6 +789,9 @@ def main() -> None:
         type=int,
         help=f"부스팅 반복 횟수 (기본 {DEFAULT_ROUNDS}) 또는 Random Forest 트리 수 (기본 100)",
     )
+    parser.add_argument(
+        "--resume", action="store_true", help="조건과 체크섬이 맞는 완료 모델을 재사용"
+    )
     args = parser.parse_args()
     selection = Selection(
         args.profile,
@@ -793,6 +815,7 @@ def main() -> None:
             rounds=args.rounds,
             algorithm=args.algorithm,
             run_title=args.run_title,
+            resume=args.resume,
             run_description=args.run_description,
             selection_metric=args.selection_metric,
             settings=settings,

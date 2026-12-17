@@ -120,3 +120,43 @@ def test_failed_write_never_marks_target_complete(tmp_path, monkeypatch):
     assert not (artifacts.folder / "progress.tmp").exists()
     with pytest.raises(ValueError, match="저장하지 않은"):
         artifacts.verified_manifest()
+
+
+def test_resume_only_intact_matching_targets(tmp_path, monkeypatch):
+    from ai_backend.training import model_artifacts as mod
+
+    info = {
+        "run_id": RUN_ID,
+        "algorithm": "lightgbm",
+        "datasets": [{"sha256": "abc"}],
+        "local_only": True,
+    }
+
+    def attempt(**changes):
+        return ModelArtifacts(tmp_path, {**info, **changes}, DEFAULT_HORIZON)
+
+    old = attempt()
+    first, second = old.targets[:2]
+    for target in (first, second):
+        with old.stage(target) as path:
+            path.write_bytes(b"good")
+    (old.bundle / f"{second}.txt").write_bytes(b"oops")
+
+    class Model:
+        def model_to_string(self):
+            return "good"
+
+    monkeypatch.setattr(mod, "read_model", lambda *args: Model())
+    for changed in (
+        {"local_only": False},
+        {"datasets": []},
+        {"training_settings": {"rounds": 1}},
+        {"region": "daejeon"},
+    ):
+        new = attempt(**changed)
+        new.resume(1)
+        assert not new.completed
+    retry = attempt(run_id="next")
+    retry.resume(1)
+    assert list(retry.completed) == [first]
+    assert (retry.bundle / f"{first}.txt").read_bytes() == b"good"

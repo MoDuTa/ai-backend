@@ -2,6 +2,7 @@
 
 import json
 from contextlib import contextmanager, suppress
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
@@ -69,18 +70,90 @@ def read_model(path: Path, target: str, manifest: dict, threads: int):
     raise ValueError(f"지원하지 않는 알고리즘입니다. {algorithm}")
 
 
+def fit_identity(manifest: dict) -> str:
+    """실행자·표시 정보와 무관하게 학습 입력, 데이터 버전, 권한이 같아야 한다."""
+    labels = {
+        "run_id",
+        "run_title",
+        "run_description",
+        "created_at_kst",
+        "operator_id",
+        "operator_name",
+        "mlflow_run_id",
+    }
+    fields = {k: v for k, v in manifest.items() if k not in labels}
+    return sha256(
+        json.dumps(["fit-v1", fields], sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+
+
 class ModelArtifacts:
     """같은 실행 ID의 재시도도 별도 폴더에 기록해 이전 파일과 섞이지 않게 한다."""
 
     def __init__(self, models_dir: Path, manifest: dict, horizon: PredictionHorizon):
         root = models_dir / ".partial"
         root.mkdir(parents=True, exist_ok=True)
+        if root.resolve() != models_dir.resolve() / root.name:
+            raise ValueError("잘못된 중간 저장 폴더입니다.")
         self.folder = Path(mkdtemp(prefix=manifest["run_id"] + "-", dir=root))
         self.bundle = self.folder / "bundle"
         self.bundle.mkdir()
         self.targets = horizon.targets
         self.manifest = {**manifest, "max_minutes": horizon.max_minutes}
         self.completed: dict[str, dict] = {}
+
+    def resume(self, threads: int) -> None:
+        """이전 시도에서 검증한 파일만 한 개씩 현재 실행에 다시 저장한다."""
+        identity = fit_identity(self.manifest)
+        root = self.folder.parent
+        if root.resolve() != root.parent.resolve() / root.name:
+            raise ValueError("중간 저장 경로가 모델 폴더 밖을 가리킵니다.")
+        markers = sorted(
+            root.glob("*/progress.json"),
+            key=lambda path: path.stat().st_mtime_ns,
+            reverse=True,
+        )
+        for marker in markers:
+            if (
+                marker.parent == self.folder
+                or marker.resolve() != root.resolve() / marker.parent.name / marker.name
+            ):
+                continue
+            try:
+                state = json.loads(marker.read_text(encoding="utf-8"))
+                old = state["manifest"]
+                if (
+                    state["schema_version"] != 1
+                    or state["targets"] != list(self.targets)
+                    or state["fit_identity"] != identity
+                    or fit_identity(old) != identity
+                    or not isinstance(state["completed"], dict)
+                ):
+                    continue
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+            for target in self.targets:
+                if target in self.completed:
+                    continue
+                name = target + _SUFFIX[self.manifest["algorithm"]]
+                path = marker.parent / "bundle" / name
+                try:
+                    entry = state["completed"][target]
+                    if (
+                        entry["filename"] != name
+                        or path.resolve() != marker.resolve().parent / "bundle" / name
+                        or path.stat().st_size != entry["size_bytes"]
+                        or checksum(path) != entry["sha256"]
+                    ):
+                        continue
+                    # Random Forest 파일에는 실행 ID가 내장된다. 새 실행의 계약으로 재저장한다.
+                    model = read_model(path, target, old, threads)
+                except (KeyError, TypeError, ValueError, OSError):
+                    continue
+                self.save(target, model)
+                del model
+            if len(self.completed) == len(self.targets):
+                break
 
     def save(self, target: str, model) -> None:
         with self.stage(target) as pending:
@@ -106,6 +179,7 @@ class ModelArtifacts:
         progress = {
             "schema_version": 1,
             "manifest": self.manifest,
+            "fit_identity": fit_identity(self.manifest),
             "targets": self.targets,
             "completed": completed,
         }
