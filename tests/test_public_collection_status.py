@@ -158,3 +158,152 @@ def test_drive_listing_error_preserves_previous_snapshot(tmp_path):
     with pytest.raises(OSError):
         publish_status.publish_day(FailingDrive(), tmp_path, DAY, NOW)
     assert dest.read_text() == before
+
+
+def test_rental_summary_survives_republish_without_raw_trip_fields(tmp_path):
+    report = tmp_path / "321-1.json"
+    report.write_text(
+        json.dumps(
+            {
+                "run": "321-1",
+                "started_at": NOW.isoformat(),
+                "collection": "failure",
+                "upload": "success",
+                "collection_summary": {
+                    "recent_files": 2,
+                    "recent_rows": 123,
+                    "backfill_files": 24,
+                    "backfill_rows": 400,
+                    "failed": [{"key": "private"}],
+                    "deferred": ["private"],
+                    "bike_id": "private",
+                    "recent_keys": ["private"],
+                    "started_at": NOW.isoformat(),
+                },
+            }
+        )
+    )
+
+    class Drive:
+        def inventory(self, region, day):
+            return set()
+
+        def reports(self, kind, day, known):
+            if kind == "rental_history" and "321-1" not in known:
+                yield report
+
+    for _ in range(2):
+        publish_status.publish_day(Drive(), tmp_path, DAY, NOW)
+    data = (tmp_path / f"{DAY}.json").read_text()
+    assert "private" not in data
+    payload = json.loads(data)
+    assert payload["runs"] == []
+    snapshot, _ = public_status.decode_day(payload, DAY)
+    assert len(snapshot.runs) == 1
+    counts = snapshot.runs[0]["collection_summary"]
+    assert (
+        counts["recent_files"],
+        counts["recent_rows"],
+        counts["backfill_files"],
+        counts["backfill_rows"],
+        counts["failed"],
+        counts["deferred"],
+    ) == (2, 123, 24, 400, 1, 1)
+
+
+def test_rental_report_outage_isolated_and_recovered_after_rollback(tmp_path):
+    path = tmp_path / f"{DAY}.json"
+
+    class Source:
+        fail = False
+
+        def inventory(self, region, day):
+            return {"0910.json.gz"} if self.fail else set()
+
+        def reports(self, kind, day, known):
+            if kind != "rental_history":
+                return
+            assert 0 < publish_status.remaining_seconds() <= 120
+            for run in ("123-1", "124-1") if self.fail else ("123-1",):
+                if run not in known:
+                    report = tmp_path / f"{run}.json"
+                    report.write_text(
+                        json.dumps({"run": run, "started_at": NOW.isoformat()})
+                    )
+                    yield report
+            if self.fail:
+                raise publish_status.subprocess.TimeoutExpired("rclone", 120)
+
+    drive = Source()
+    publish_status.publish_day(drive, tmp_path, DAY, NOW)
+    drive.fail = True
+    publish_status.publish_day(drive, tmp_path, DAY, NOW)
+    payload = json.loads(path.read_bytes())
+    snapshot, _ = public_status.decode_day(payload, DAY)
+    assert not snapshot.rental_available
+    assert [r["run"] for r in snapshot.runs] == ["123-1"]
+    assert snapshot.inventory["daejeon"].last_slot == "09:10"
+    assert snapshot.inventory["seoul"].last_slot == "09:10"
+    # 구버전 게시기가 해당 날짜의 신규 필드를 지운 경우 Drive에서 다시 수집한다.
+    del payload["rental_runs"], payload["rental_available"]
+    path.write_text(json.dumps(payload))
+    drive.fail = False
+    publish_status.publish_day(drive, tmp_path, DAY, NOW)
+    snapshot, _ = public_status.decode_day(json.loads(path.read_bytes()), DAY)
+    assert snapshot.rental_available
+    assert [r["run"] for r in snapshot.runs] == ["123-1"]
+
+
+def test_midnight_run_is_listed_once_but_counts_for_next_day(tmp_path):
+    from ai_backend.collection.status import read_collection_day, rental_attempts
+    from ai_backend.ui.collection_workspace import _row
+
+    prior = date(2024, 12, 10)
+    report = tmp_path / "metadata/runs/rental_history" / str(prior) / "321-1.json"
+    report.parent.mkdir(parents=True)
+    report.write_text(
+        json.dumps(
+            {
+                "run": "321-1",
+                "started_at": "2024-12-10T14:59:00+00:00",
+                "upload": "success",
+                "collection": "failure",
+                "collection_summary": {
+                    "started_at": "2024-12-10T15:02:00+00:00",
+                    "recent_files": 3,
+                    "recent_rows": 7,
+                    "failed": [],
+                    "written": 3,
+                    "deferred": ["private"],
+                },
+            }
+        )
+    )
+
+    class Drive:
+        def inventory(self, region, day):
+            return set()
+
+        def reports(self, kind, day, known):
+            if kind == "rental_history" and day == prior and "321-1" not in known:
+                yield report
+
+    def publish(day):
+        publish_status.publish_day(Drive(), tmp_path, day, NOW)
+        data = (tmp_path / f"{day}.json").read_bytes()
+        assert b"private" not in data
+        return public_status.decode_day(json.loads(data), day)[0]
+
+    # 단독으로 과거 날짜를 재게시한 뒤 날짜순 게시와 비교한다.
+    standalone = publish(DAY)
+    before = publish(prior)
+    assert [r["run"] for r in before.runs] == ["321-1"]
+    assert not rental_attempts(before.runs, prior)
+    after = publish(DAY)
+    assert after == standalone
+    for snapshot in (after, read_collection_day(tmp_path, DAY, NOW)):
+        assert not snapshot.runs
+        (record,) = snapshot.rental_carryover
+        assert record["run"] == "321-1"
+        assert _row(record)["collection"] == "부분 성공"
+        assert "미시도 1개" in _row(record)["coverage"]

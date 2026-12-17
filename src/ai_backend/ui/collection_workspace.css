@@ -50,3 +50,5 @@
 .collection-shell .cs-recovery{margin-bottom:16px;padding:16px 20px}
 .collection-shell .cs-recovery .cs-heading{margin-bottom:6px}
 .collection-shell .cs-recovery .q-linear-progress{margin-top:10px}
+.collection-shell .cs-rental-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(188px,1fr));gap:12px;background:#f1f7f5;border-radius:10px;padding:14px 18px;margin-bottom:10px}
+.collection-shell .cs-rental-stats .cs-detail-title{font-size:18px;color:#15594e;font-variant-numeric:tabular-nums}
