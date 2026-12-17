@@ -166,6 +166,24 @@ STYLE = """
 """
 
 
+async def _checked_study_location(study, candidates, selection_state) -> str:
+    # 헤더의 예측 시간은 체크섬 조회 중에도 바뀔 수 있다. 다른 목록에 이전 결과를 적용하지 않는다.
+    before = selection_state()
+    if study.get("max_minutes", 60) != before[0]:
+        raise ValueError("상단에서 Study와 같은 최대 예측 시간을 선택하세요.")
+    path = await run.io_bound(study_dataset_location, study, candidates)
+    if before != selection_state():
+        raise ValueError(
+            "조회 중 예측 시간이나 학습셋 목록이 변경되었습니다. 다시 선택하세요."
+        )
+    if path is None:
+        raise ValueError(
+            "Study에 기록된 모든 학습·검증 월의 데이터 버전(SHA-256)과 일치하는 "
+            "학습셋을 찾지 못했습니다. Drive 동기화 후 학습셋을 새로고침하세요."
+        )
+    return path
+
+
 def dashboard(
     drive: Path | None,
     output_dir: Path,
@@ -387,19 +405,13 @@ def dashboard(
         )
 
     async def locate_study_inputs(study: dict, preferred: Path) -> str:
-        if study.get("max_minutes", 60) != minutes.value:
-            raise ValueError("상단에서 Study와 같은 최대 예측 시간을 선택하세요.")
         candidates = {
             path: dataset_sources[path].get(study["profile"], {})
             for path in sorted(dataset_sources, key=lambda p: p != str(preferred))
         }
-        path = await run.io_bound(study_dataset_location, study, candidates)
-        if path is None:
-            raise ValueError(
-                "Study에 기록된 모든 학습·검증 월의 데이터 버전(SHA-256)과 일치하는 "
-                "학습셋을 찾지 못했습니다. Drive 동기화 후 학습셋을 새로고침하세요."
-            )
-        return path
+        return await _checked_study_location(
+            study, candidates, lambda: (minutes.value, label_request)
+        )
 
     def select_study_inputs(study: dict, path: str) -> None:
         training, validation = study["training_months"], study["validation_months"]
@@ -651,7 +663,14 @@ def dashboard(
                 if path != str(selected_dataset_root):
                     select_study_inputs(study, path)
                 dataset_root = Path(path)
+                revision = label_request
                 origin = await run.io_bound(trial_origin, study, trial["number"])
+                if revision != label_request or selection.max_minutes != minutes.value:
+                    ui.notify(
+                        "추천 설정을 조회하는 동안 학습 조건이 변경되었습니다. 다시 시도하세요.",
+                        type="warning",
+                    )
+                    return
         train = partial(
             train_model_c,
             dataset_root,

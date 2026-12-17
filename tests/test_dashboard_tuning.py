@@ -428,3 +428,25 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
     assert custom.validation_months == ("2024-03",)
     assert custom.tuning_validation_months == ("2024-02",)
     assert "tuning_origin" not in custom.manifest
+
+
+@pytest.mark.parametrize("after", [(120, 1), (60, 2), (60, 1)])
+def test_study_location_rechecks_horizon_and_dataset_list(monkeypatch, after):
+    from nicegui import run
+
+    from ai_backend.ui.dashboard import _checked_study_location
+
+    state = (60, 1)
+
+    async def lookup(*args):
+        nonlocal state
+        state = after
+        return "old-path"
+
+    monkeypatch.setattr(run, "io_bound", lookup)
+    check = _checked_study_location({"max_minutes": 60}, {}, lambda: state)
+    if after == (60, 1):
+        assert asyncio.run(check) == "old-path"
+    else:
+        with pytest.raises(ValueError, match="조회 중"):
+            asyncio.run(check)

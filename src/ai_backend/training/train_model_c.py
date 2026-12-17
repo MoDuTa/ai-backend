@@ -224,12 +224,16 @@ def _fit_targets(
         "catboost": fit_catboost_regressor,
         "random_forest": fit_random_forest_regressor,
     }[algorithm]
+
+    def emit(event: Progress):
+        report(replace(event, max_minutes=data.horizon.max_minutes))
+
     labels = data.horizon.model_labels
     model_count = len(labels)
     for index, (target, title) in enumerate(labels.items()):
         if artifacts is not None and target in artifacts.completed:
             restored_targets.append(target)
-            report(
+            emit(
                 Progress(
                     "fit",
                     f"{title} 완료 모델 복원",
@@ -245,7 +249,7 @@ def _fit_targets(
             on_model(target, restored)
             restored_targets.append(target)
             del restored
-            report(
+            emit(
                 Progress(
                     "fit",
                     f"{title} 완료 모델 복원",
@@ -254,13 +258,13 @@ def _fit_targets(
                 )
             )
             continue
-        report(
+        emit(
             Progress("fit", f"{title} 학습 데이터 준비 중", index, index / model_count)
         )
 
         def fit_progress(iteration, title=title, index=index):
             if iteration == 1 or iteration % 10 == 0 or iteration == rounds:
-                report(
+                emit(
                     Progress(
                         "fit",
                         f"{title} · {iteration}/{rounds} 반복",

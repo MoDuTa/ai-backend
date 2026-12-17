@@ -108,6 +108,7 @@ def test_prepare_and_fit_only_selected_intervals(tmp_path, minutes, count):
             data, rounds=1, threads=1, report=events.append, on_model=artifacts.save
         )
         manifest = artifacts.verified_manifest()
+        assert {event.max_minutes for event in events} == {minutes}
         assert manifest["max_minutes"] == minutes
         assert tuple(manifest["models"]) == expected
         assert tuple(models) == expected
@@ -150,6 +151,7 @@ def test_checkpoint_scope_and_progress_follow_horizon(tmp_path, monkeypatch):
             data, algorithm="catboost", report=events.append, checkpoints=extended
         )
         assert tuple(restored) == EXPECTED
+        assert {event.max_minutes for event in events} == {120}
         assert [event.fitted for event in events] == list(range(1, 7))
         assert [event.fraction for event in events] == [i / 6 for i in range(1, 7)]
     assert not marker.exists()
