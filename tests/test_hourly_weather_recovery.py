@@ -199,3 +199,70 @@ def test_cli_does_not_mix_manual_dates_and_recent_weather(monkeypatch, tmp_path,
     with pytest.raises(SystemExit) as exc:
         recovery.main()
     assert exc.value.code == 2
+
+
+def test_manual_recent_lookup_and_collection_have_separate_shared_limits(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import time_limit
+
+    clock = SimpleNamespace(monotonic=Mock(return_value=0.0))
+    for module in (recovery, time_limit):
+        monkeypatch.setattr(module, "time", clock)
+    urgent = "weather/observation/2026-12-14/0100/60_127.json.gz"
+    later = "weather/observation/2026-12-14/0200/60_127.json.gz"
+    expected = {later: Mock(), urgent: Mock()}
+    calls = []
+
+    def present(root, keys):
+        calls.append(("check", set(keys), time_limit.remaining_seconds()))
+        if len(calls) == 1:
+            clock.monotonic.return_value += 305
+            return set()
+        if len(calls) == 3:
+            clock.monotonic.return_value += 45
+            return set()
+        return set(keys)
+
+    def collect(kind, now, raw, existing, batch, summary, until):
+        calls.append(("collect", {k for k, _ in batch}, until - clock.monotonic()))
+        clock.monotonic.return_value += 100
+        summary.write_text(json.dumps({"failed": [], "deferred": [], "written": 1}))
+
+    monkeypatch.setattr(recovery, "present", present)
+    monkeypatch.setattr(recovery, "collect_plan", collect)
+    monkeypatch.setattr(recovery, "upload", Mock())
+    report = recovery.recover(
+        "root", expected, NOW, budget_seconds=300, lookup_seconds=360
+    )
+    assert calls == [
+        ("check", {urgent}, 360),
+        ("collect", {urgent}, 300),
+        ("check", {later}, 55),
+        ("collect", {later}, 200),
+        ("check", {urgent, later}, 580),
+    ]
+    assert report["groups"]["기상 실황"]["verified"] == 2
+
+
+def test_recent_lookup_timeout_does_not_assume_missing_files(monkeypatch):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import time_limit
+
+    clock = SimpleNamespace(monotonic=Mock(return_value=0.0))
+    for module in (recovery, time_limit):
+        monkeypatch.setattr(module, "time", clock)
+
+    def slow(*args):
+        clock.monotonic.return_value = 361
+        return set()
+
+    monkeypatch.setattr(recovery, "present", slow)
+    read = Mock()
+    key = "weather/observation/2026-12-14/0100/60_127.json.gz"
+    result = recovery.recover(
+        "root", {key: read}, NOW, budget_seconds=300, lookup_seconds=360
+    )
+    assert result["status"] == "lookup_failed" and result["stage"] == "initial"
+    read.assert_not_called()

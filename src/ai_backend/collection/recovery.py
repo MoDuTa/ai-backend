@@ -186,21 +186,23 @@ def lookup_failure(stage, error):
 LOOKUP_ERRORS = (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError)
 
 
-def recover(root, expected, now, *, budget_seconds=2400):
-    # 55분 작업 중 수집 40분, 마지막 전송 2분, 재조회 6분을 배정한다.
-    # 모든 호출이 같은 절대 마감을 사용하므로 호출마다 예산이 초기화되지 않는다.
-    until = time.monotonic() + budget_seconds
+def _lookup_groups(expected, now):
+    """최근 기상은 조회 가능한 가장 오래된 실황 한 회차부터 대조하고 즉시 수집한다."""
+    hours = (
+        key.rsplit("/", 1)[0] + "/"
+        for key in expected
+        if key.startswith("weather/observation/") and not expired_observation(key, now)
+    )
+    urgent = min(hours, default=None)
+    if not urgent:
+        return [expected]
+    first = {key: read for key, read in expected.items() if key.startswith(urgent)}
+    rest = {key: read for key, read in expected.items() if key not in first}
+    return [first, rest] if rest else [first]
+
+
+def _collect_batches(root, pending, now, until, attempted, failed):
     upload_until = until + 120
-    verify_until = upload_until + 360
-    try:
-        with time_limit(until):
-            before = present(root, expected)
-    except LOOKUP_ERRORS as error:
-        return lookup_failure("initial", error)
-    missing = expected.keys() - before
-    pending = [(key, read) for key, read in expected.items() if key in missing and read]
-    attempted = set()
-    failed = {}
     # 일부 API가 느리더라도 완료한 묶음은 먼저 Drive에 보존한다.
     for index in range(0, len(pending), 100):
         if time.monotonic() >= until:
@@ -230,6 +232,37 @@ def recover(root, expected, now, *, budget_seconds=2400):
                             "Drive 전송 시간 초과" if timed_out else "Drive 전송 실패",
                         )
 
+
+def recover(root, expected, now, *, budget_seconds=2400, lookup_seconds=None):
+    # 정기·기간 작업은 기존 40분 통합 예산을 유지한다. 수동 최근 기상만 대조 시간을
+    # 별도 누적하고, 회차를 나눠도 수집·전송·재검사 마감을 초기화하지 않는다.
+    until = time.monotonic() + budget_seconds
+    groups_to_check = (
+        [expected] if lookup_seconds is None else _lookup_groups(expected, now)
+    )
+    missing = set()
+    pending = []
+    attempted = set()
+    failed = {}
+    for group in groups_to_check:
+        started = time.monotonic()
+        lookup_until = until if lookup_seconds is None else started + lookup_seconds
+        try:
+            with time_limit(lookup_until):
+                before = present(root, group)
+                if lookup_seconds is not None:
+                    remaining_seconds()
+        except LOOKUP_ERRORS as error:
+            return lookup_failure("initial", error)
+        if lookup_seconds is not None:
+            elapsed = min(lookup_seconds, time.monotonic() - started)
+            lookup_seconds -= elapsed
+            until += elapsed
+        missing.update(group.keys() - before)
+        batch = [(key, read) for key, read in group.items() if key in missing and read]
+        pending.extend(batch)
+        _collect_batches(root, batch, now, until, attempted, failed)
+    verify_until = until + 120 + 360
     # 전송 명령의 성공만으로 복구 완료로 집계하지 않는다.
     try:
         with time_limit(verify_until):
@@ -338,7 +371,9 @@ def main():
             expected = plan(start, end, now)
         period = f"{start} ~ {end}"
     # 수동 기상 조회가 정기 복구를 오래 지연시키지 않게 수집 예산을 제한한다.
-    options = {"budget_seconds": 300} if args.recent_weather else {}
+    options = (
+        {"budget_seconds": 300, "lookup_seconds": 360} if args.recent_weather else {}
+    )
     result = recover(os.environ["DRIVE_FOLDER_ID"], expected, now, **options)
     if args.reserve_weather or args.recent_weather:
         result["planned_at_kst"] = planned_at.isoformat()
