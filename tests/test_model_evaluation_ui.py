@@ -266,7 +266,7 @@ def test_horizon_comparison_keeps_legacy_runs_out_of_extended_rankings():
                 choice.set_value(120)
             await user.should_see("120분 평가 기록 없음")
             [table] = user.find(marker="flow-scores").elements
-            assert table.rows[0]["return_90_120"].startswith("2.000")
-            assert table.rows[1]["return_90_120"] == "—"
+            assert table.rows[0]["return_60_120"].startswith("2.000")
+            assert table.rows[1]["return_60_120"] == "—"
 
     asyncio.run(interact())

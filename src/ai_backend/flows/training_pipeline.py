@@ -310,6 +310,11 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
         if (
             not quality
             or manifest.get("max_minutes", 60) != request.max_minutes
+            or (
+                request.max_minutes == 120
+                and manifest.get("target_columns")
+                != list(request.horizon.target_columns)
+            )
             or manifest.get("month") != month
             or set(manifest.get("feature_groups", ())) != set(request.features)
             or not all(path.is_file() for path in files)
@@ -543,7 +548,7 @@ def validate_and_publish(
                 raise ValueError("저장된 종합 점수가 타깃별 지표와 일치하지 않습니다.")
             verify_point("score", report["selection_score"])
             for metric, value in report["target_averages"]["overall"].items():
-                verify_point(f"four_target_mean/{metric}", value)
+                verify_point(f"{request.horizon.mean_metric}/{metric}", value)
         if "elevation" in request.features:
             return False, str(folder)
         return False, str(publish_run(folder, Path(request.drive)))

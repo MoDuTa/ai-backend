@@ -252,6 +252,7 @@ class TrackedRun:
         if (score := report.get("selection_score")) is not None:
             points.append(Metric(f"{split}/score", score, finished, 0))
         if averages := report.get("target_averages"):
+            mean_metric = PredictionHorizon(report.get("max_minutes", 60)).mean_metric
             for prefix, step, row in (
                 (split, 0, averages["overall"]),
                 *(
@@ -260,7 +261,7 @@ class TrackedRun:
                 ),
             ):
                 points.extend(
-                    Metric(f"{prefix}/four_target_mean/{key}", value, finished, step)
+                    Metric(f"{prefix}/{mean_metric}/{key}", value, finished, step)
                     for key, value in row.items()
                     if value is not None
                 )

@@ -43,7 +43,7 @@ def test_extended_training_and_publishing(tmp_path, monkeypatch):
         assert (
             drive
             / "training_sets"
-            / "horizon-120m"
+            / "horizon-120m-v2"
             / req.profile
             / month
             / "targets.parquet"
@@ -58,7 +58,7 @@ def test_extended_training_and_publishing(tmp_path, monkeypatch):
         sampler="random",
     )
     report = study_summary(study)
-    assert report["planned_trial_fits"] == 8
+    assert report["planned_trial_fits"] == 6
     digest = publish_study(drive, report)
     assert (
         trial_origin(read_shared_study(drive, report["study_uuid"], digest), 0)[
@@ -69,8 +69,8 @@ def test_extended_training_and_publishing(tmp_path, monkeypatch):
     flow.train_workflow_model.fn(job, req, datasets)
     folder = Path(flow.validate_and_publish.fn(job, req, datasets))
     model = read_model_run(folder, "공유 Drive")
-    assert model.horizon.max_minutes == 120 and len(model.files) == 8
-    assert read_run_export(folder)["params"]["model_count"] == "8"
+    assert model.horizon.max_minutes == 120 and len(model.files) == 6
+    assert read_run_export(folder)["params"]["model_count"] == "6"
 
 
 def test_interrupted_six_model_bundle_resumes_then_scores_independent_month(

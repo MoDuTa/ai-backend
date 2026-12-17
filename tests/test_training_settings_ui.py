@@ -650,13 +650,13 @@ def test_horizon_picker_limits_months_and_resumes_selected_models(
     profile = tmp_path / "sets/features-base"
     for month in ["2024-01", "2024-02"]:
         shutil.copytree(
-            profile / month, tmp_path / "sets/horizon-120m/features-base" / month
+            profile / month, tmp_path / "sets/horizon-120m-v2/features-base" / month
         )
     calls = []
 
     def train(root, models, selection, *, progress, resume, **kwargs):
         calls.append((root, selection.max_minutes, resume))
-        progress(Progress("done", "8개 완료", 8, 1, 120))
+        progress(Progress("done", "6개 완료", 6, 1, 120))
 
     monkeypatch.setattr(dashboard_ui, "train_model_c", train)
 
@@ -664,9 +664,10 @@ def test_horizon_picker_limits_months_and_resumes_selected_models(
         async with user_simulation(dashboard_page) as user:
             await select_months(user)
             [choice] = user.find(marker="training-horizon").elements
+            assert set(choice.options) == {30, 60, 120}
             with user:
                 choice.set_value(120)
-            await user.should_see("한 번의 실행 · 모델 8개")
+            await user.should_see("한 번의 실행 · 모델 6개")
             await user.should_not_see(content="2024-03", kind=ui.checkbox)
             user.find(kind=ui.checkbox, content="2024-01").click()
             for label in ("검증 시작 월", "검증 종료 월"):
@@ -674,7 +675,7 @@ def test_horizon_picker_limits_months_and_resumes_selected_models(
                 with user:
                     field.set_value("2024-02")
             user.find(marker="resume-models").click()
-            await user.should_see("8 / 8", retries=60)
-            assert calls == [(tmp_path / "sets/horizon-120m", 120, True)]
+            await user.should_see("6 / 6", retries=60)
+            assert calls == [(tmp_path / "sets/horizon-120m-v2", 120, True)]
 
     asyncio.run(interact())

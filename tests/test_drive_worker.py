@@ -424,7 +424,7 @@ def test_once_and_check(pc):
     assert worker.run(pc, flags) == 0
 
 
-def test_drive_request_uses_120_minute_inputs_and_checks_all_eight_artifacts(pc):
+def test_drive_request_uses_120_minute_inputs_and_checks_all_six_artifacts(pc):
     from datetime import datetime
 
     from test_prediction_horizons import make_month
@@ -459,7 +459,7 @@ def test_drive_request_uses_120_minute_inputs_and_checks_all_eight_artifacts(pc)
     final = next(
         item
         for item in pc.store.memory.items.values()
-        if item["name"] == model.files["return_90_120"].name
+        if item["name"] == model.files["return_60_120"].name
     )
     digest = final["sha256Checksum"]
     final["sha256Checksum"] = "0" * 64
@@ -467,3 +467,14 @@ def test_drive_request_uses_120_minute_inputs_and_checks_all_eight_artifacts(pc)
     final["sha256Checksum"] = digest
     assert restart(pc).poll() == "succeeded"
     assert pc.store.get(pc.id, request.job_id)[1].progress == 100
+
+
+def test_reject_retired_horizon_on_new_request():
+    with pytest.raises(ValueError):
+        Training(
+            algorithm="lightgbm",
+            profile="features-base",
+            training_months=("2024-01",),
+            validation_months=("2024-02",),
+            max_minutes=90,
+        )

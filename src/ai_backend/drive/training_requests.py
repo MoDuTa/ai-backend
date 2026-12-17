@@ -8,6 +8,8 @@ from itertools import batched
 
 from pydantic import ValidationError
 
+from ai_backend.training.prediction_horizons import PredictionHorizon
+
 from .auth import Client, DriveError
 from .client import FOLDER, Conflict
 from .job_schema import MONTH_PATTERN, PROFILE_PATTERN, Request, Training
@@ -62,10 +64,7 @@ class TrainingStore(JobStore):
         if not root:
             return
         minutes = selection.max_minutes if selection else max_minutes
-        if minutes != 60:
-            if minutes not in (30, 90, 120):
-                raise ValueError("지원하지 않는 예측 시간입니다.")
-            name = f"horizon-{minutes}m"
+        if name := PredictionHorizon(minutes).dataset_folder:
             root = self._folders(root, name).get(name)
             if not root:
                 return

@@ -11,6 +11,7 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param, RunT
 from optuna import Study
 from optuna.trial import FrozenTrial, TrialState
 
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import (
     CONTEXT_TAG,
     FAILURE_SUMMARY_TAG,
@@ -182,6 +183,7 @@ class TuningTracking:
         if error := trial.user_attrs.get("error"):
             tags.append(RunTag(FAILURE_SUMMARY_TAG, redact_user_home(str(error))[:500]))
         report = trial.user_attrs.get("validation", {})
+        mean_metric = PredictionHorizon(report.get("max_minutes", 60)).mean_metric
         scores = {
             f"validation/{target}/{metric}": value
             for target, row in report.get("overall", {}).items()
@@ -192,7 +194,7 @@ class TuningTracking:
             report.get("target_averages", {}).get("overall", {}).items()
         ):
             if value is not None:
-                scores[f"validation/four_target_mean/{metric}"] = value
+                scores[f"validation/{mean_metric}/{metric}"] = value
         if trial.state == TrialState.COMPLETE:
             scores["validation/score"] = trial.value
         scores["duration_seconds"] = trial.duration.total_seconds()

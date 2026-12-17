@@ -95,6 +95,13 @@ class PredictionHorizon:
         )
 
     @property
+    def mean_metric(self) -> str:
+        """기존 60분 MLflow 지표명은 유지하고 다른 구성은 실제 모델 수를 표시한다."""
+        return {2: "two_target_mean", 4: "four_target_mean", 6: "six_target_mean"}[
+            self.model_count
+        ]
+
+    @property
     def model_count(self) -> int:
         return len(self.targets)
 

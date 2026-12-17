@@ -59,6 +59,10 @@ class WorkflowRequest:
     include_estimated_zeros: bool = False
     max_minutes: int = 60
 
+    def __post_init__(self):
+        # 지원 종료된 예측 시간은 워크플로우를 만들거나 불러올 때 차단한다.
+        PredictionHorizon(self.max_minutes)
+
     @property
     def horizon(self):
         return PredictionHorizon(self.max_minutes)

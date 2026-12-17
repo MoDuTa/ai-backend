@@ -15,6 +15,7 @@ from uuid import uuid4
 from pydantic import Field, ValidationError
 
 from ai_backend.local_job import local_job
+from ai_backend.training.prediction_horizons import PredictionHorizon
 
 from .auth import Client, DriveError
 from .client import Conflict
@@ -121,7 +122,9 @@ class Worker:
     def _progress(self, event):
         # 반복마다 Drive API를 호출하지 않고 타깃별 시작과 주요 단계만 기록한다.
         if event.stage == "fit":
-            count = self.active.request.training.max_minutes // 15
+            count = PredictionHorizon(
+                self.active.request.training.max_minutes
+            ).model_count
             percent = 10 + min(event.fitted, count - 1) * 72 // count
             message = f"모델 {min(event.fitted + 1, count)}/{count} 학습 중"
         elif event.stage == "score":
@@ -245,7 +248,7 @@ class Worker:
         self._post(
             "succeeded",
             100,
-            f"모델 {req.training.max_minutes // 15}개와 검증 결과 게시 확인",
+            f"모델 {PredictionHorizon(req.training.max_minutes).model_count}개와 검증 결과 게시 확인",
         )
         return self._finish()
 
