@@ -113,7 +113,11 @@ def dashboard(
     busy = False
     pending = None
     unconfirmed = state.string("unconfirmed") if state else ""
-    restore_draft = None if unconfirmed else state
+    restore_draft = (
+        (state.string("profile"), state.months("train"), state.months("validate"))
+        if state and not unconfirmed
+        else None
+    )
 
     def update_form():
         months = catalog.get(profile.value, ())
@@ -213,6 +217,13 @@ def dashboard(
         update_form()
         try:
             if datasets:
+                # 연속 실패 시 비워진 폼으로 마지막 유효한 선택을 덮어쓰지 않는다.
+                if restore_draft is None:
+                    restore_draft = (
+                        profile.value,
+                        list(train.value or []),
+                        list(validate.value or []),
+                    )
                 connection.set_text("공유 학습셋 확인 중")
                 try:
                     catalog = await authorized_io(service.datasets)
@@ -230,24 +241,15 @@ def dashboard(
                     await refresh_jobs()
                     return
                 options = {key: profile_label(key) for key in catalog}
-                selected = (
-                    profile.value
-                    if profile.value in options
-                    else next(iter(options), None)
-                )
-                draft = restore_draft
+                previous, training, validation = restore_draft
                 restore_draft = None
-                if draft and draft.string("profile") in catalog:
-                    selected = draft.string("profile")
-                previous = draft.string("profile") if draft else profile.value
-                selections = [
-                    (field, draft.months(key) if draft else field.value or [])
-                    for field, key in ((train, "train"), (validate, "validate"))
-                ]
+                selected = (
+                    previous if previous in options else next(iter(options), None)
+                )
                 profile.set_options(options, value=selected)
                 select_profile()
                 if selected and selected == previous:
-                    for field, months in selections:
+                    for field, months in ((train, training), (validate, validation)):
                         field.set_value(sorted(set(months).intersection(field.options)))
             await refresh_jobs()
         finally:

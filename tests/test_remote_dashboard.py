@@ -337,6 +337,66 @@ def test_retry_restores_once_and_requires_replacement_worker(queue, monkeypatch)
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(
+    ("recovered", "expected_train", "expected_validate"),
+    [
+        ({PROFILE: MONTHS}, ["2024-02"], ["2024-03"]),
+        ({PROFILE: MONTHS[:2]}, ["2024-02"], []),
+        ({"features-base": MONTHS}, [], []),
+    ],
+)
+def test_repeated_refresh_failures_keep_latest_selection(
+    queue, monkeypatch, recovered, expected_train, expected_validate
+):
+    from ai_backend.ui.tab_state import TabState
+
+    service = TrainingService(("desktop",))
+    responses = iter(
+        [{"features-base": MONTHS, PROFILE: MONTHS}, None, None, recovered]
+    )
+
+    failures = iter(["첫 조회 실패", "두 번째 조회 실패"])
+
+    def datasets():
+        result = next(responses)
+        if result is None:
+            raise DriveError(next(failures))
+        return result
+
+    monkeypatch.setattr(service, "datasets", datasets)
+    draft = TabState("remote.test", {"profile": "features-base", "train": ["2024-01"]})
+
+    async def scenario():
+        page = partial(dashboard, service, lambda: "member@example.com", state=draft)
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            [profile] = user.find(kind=ui.select, content="피처 조합").elements
+            [train] = user.find(marker="request-train").elements
+            [validate] = user.find(marker="request-validate").elements
+            [submit] = user.find(kind=ui.button, content="학습 요청 등록").elements
+            refresh = user.find(kind=ui.button, content="학습셋 새로고침")
+            with user:
+                profile.set_value(PROFILE)
+                train.set_value(["2024-02"])
+                validate.set_value(["2024-03"])
+            assert submit.enabled
+            for message in ("첫 조회 실패", "두 번째 조회 실패"):
+                refresh.click()
+                await user.should_see(message)
+                await user.should_see("이 PC에 등록된 요청이 없습니다.")
+                assert not submit.enabled
+            refresh.click()
+            await user.should_see("피처 조합 1개")
+            await user.should_see("이 PC에 등록된 요청이 없습니다.")
+            assert profile.value == next(iter(recovered))
+            assert train.value == expected_train and validate.value == expected_validate
+            assert submit.enabled == bool(expected_train and expected_validate)
+            assert not queue.requests
+
+    asyncio.run(scenario())
+
+
 def test_lost_publish_response_reopens_by_id_without_resubmission(queue, monkeypatch):
     import json
 
