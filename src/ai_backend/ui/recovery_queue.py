@@ -82,7 +82,19 @@ class DispatchRejected(ValueError):
 def _reconcile(journal, runs, request, now):
     by_key = {entry.key: entry for entry in runs.values() if entry.key}
     unknown = []
-    for item, run_id in journal.entries(runs):
+    for item, run_id, completed_run_created in journal.entries(runs, now - COOLDOWN):
+        if completed_run_created is not None:
+            # GitHub에서 이미 삭제됐어도 운영자별 접수 간격은 지킨다.
+            runs[run_id] = Entry(
+                run_id,
+                str(item.start),
+                str(item.end),
+                item.owner,
+                completed_run_created,
+                "completed",
+                item.key,
+            )
+            continue
         if run := by_key.get(item.key):
             if (run.start, run.end, run.owner) != (
                 str(item.start),
@@ -94,14 +106,20 @@ def _reconcile(journal, runs, request, now):
                 journal.finish(item, run.run_id)
             elif run_id != run.run_id:
                 raise ValueError("복구 실행 ID를 확인하세요.")
+            if run.state == "completed":
+                journal.complete(item, run.run_id, run.created)
             continue
         if run_id is None:
             unknown.append(item)
             continue
+        if run_id in runs:
+            raise ValueError("복구 실행의 요청 식별자를 확인하세요.")
         state = "queued"
         if now >= item.created + COOLDOWN:
             # 목록 반영이 늦으면 응답에서 받은 실행 ID로 직접 확인한다.
             state = request(f"/runs/{run_id}")["status"]
+            if state == "completed":
+                journal.complete(item, run_id, item.created)
         runs[run_id] = Entry(
             run_id,
             str(item.start),

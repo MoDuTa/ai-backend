@@ -1,6 +1,6 @@
 """원격 복구 POST와 GitHub 실행 목록 사이의 공백을 공유 Drive에 기록한다."""
 
-from datetime import date
+from datetime import date, datetime
 from uuid import uuid4
 
 from pydantic import AwareDatetime, Field
@@ -59,10 +59,40 @@ class RecoveryJournal:
             run=str(run_id),
         )
 
-    def entries(self, listed):
-        pending, replies = {}, {}
+    def complete(self, item, run_id, created):
+        # 구버전이 pending/reply로 오인하지 않도록 별도의 표시를 사용한다.
+        stamp = created.isoformat()
+        self._write(
+            self.store._new_id(),
+            f"completed-{item.key}.json",
+            f'[{run_id},"{stamp}"]'.encode(),
+            recovery="completed",
+            key=item.key,
+            run=str(run_id),
+            created=stamp,
+        )
+
+    def entries(self, listed, cooldown_before):
+        pending, replies, completed = {}, {}, {}
         for file in self.store._children(self.folder):
             props = file.get("appProperties") or {}
+            if props.get("recovery") == "completed":
+                key = props.get("key")
+                run, stamp = props.get("run", ""), props.get("created", "")
+                raw = f'[{run},"{stamp}"]'.encode()
+                if (
+                    not key
+                    or file["name"] != f"completed-{key}.json"
+                    or not run.isascii()
+                    or not run.isdigit()
+                    or props.get("sha256") != digest(self.folder, file["name"], raw)
+                ):
+                    raise DriveError("복구 완료 기록을 확인하세요.")
+                created = datetime.fromisoformat(stamp)
+                value = int(run), created
+                if created.tzinfo is None or completed.setdefault(key, value) != value:
+                    raise DriveError("복구 완료 기록이 일치하지 않습니다.")
+                continue
             if props.get("recovery") != "1":
                 continue
             key = props.get("key")
@@ -83,9 +113,22 @@ class RecoveryJournal:
                 ):
                     raise DriveError("복구 응답 기록을 확인하세요.")
                 run_id = int(raw)
-                if not run_id or run_id in listed:
+                if not run_id:
+                    continue
+                if key in completed:
+                    finished_id, created = completed[key]
+                    if run_id != finished_id:
+                        raise DriveError("복구 완료 실행 ID가 일치하지 않습니다.")
+                    # 목록에 남아 있는 재실행은 Actions 상태가 우선이다.
+                    if run_id in listed or created <= cooldown_before:
+                        continue
+                elif run_id in listed and listed[run_id].state != "completed":
                     continue
             item = self.store._read(self.folder, file, Intent)
             if item.key != key or (reply and reply["id"] != item.reply_id):
                 raise DriveError("복구 접수와 응답 기록이 일치하지 않습니다.")
-            yield item, run_id
+            yield (
+                item,
+                run_id,
+                completed[key][1] if reply and key in completed else None,
+            )

@@ -292,3 +292,48 @@ def test_station_snapshot_cannot_cross_midnight(monkeypatch):
     with pytest.raises(recovery.SourceError, match="수집일"):
         recovery._station_snapshot(read, day)
     assert read.call_count == 2
+
+
+def test_confirmed_run_deleted_after_restart_keeps_cooldown(api, monkeypatch):
+    runs, posts = api
+    submit()
+    runs.append(entry(1, TODAY, posts[0]["operator_key"], "completed"))
+    with pytest.raises(ValueError, match="5분"):
+        submit()
+    runs.clear()
+    monkeypatch.setattr(client, "REMOTE_QUEUE", RecoveryQueue())
+    with pytest.raises(ValueError, match="5분"):
+        submit()
+    later = datetime.now(KST) + timedelta(minutes=10)
+    monkeypatch.setattr(recovery_queue, "datetime", Mock(now=Mock(return_value=later)))
+    assert submit().run_id == 2
+
+
+def test_confirmed_old_run_deleted_is_not_requeried(api, monkeypatch):
+    runs, posts = api
+    submit()
+    runs.append(entry(1, TODAY, posts[0]["operator_key"], "completed", minutes=7))
+    assert submit(TODAY - timedelta(days=1)).run_id == 2
+    runs.clear()
+    monkeypatch.setattr(client, "REMOTE_QUEUE", RecoveryQueue())
+    assert submit(owner=OTHER).run_id == 3
+
+
+def test_missing_active_run_checked_until_completion_then_retired(api, monkeypatch):
+    submit()
+    original = client._request
+    queries = []
+
+    def request(url, payload=None):
+        if url == "/runs/1":
+            queries.append(url)
+            return {"status": "in_progress" if len(queries) == 1 else "completed"}
+        return original(url, payload)
+
+    monkeypatch.setattr(client, "_request", request)
+    later = datetime.now(KST) + timedelta(minutes=6)
+    monkeypatch.setattr(recovery_queue, "datetime", Mock(now=Mock(return_value=later)))
+    assert submit().duplicate
+    assert submit().run_id == 2
+    monkeypatch.setattr(client, "REMOTE_QUEUE", RecoveryQueue())
+    assert submit().duplicate and len(queries) == 2
