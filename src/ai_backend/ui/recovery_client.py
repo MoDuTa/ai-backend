@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import re
 import zipfile
 from datetime import datetime
 
@@ -132,6 +133,56 @@ def _merge_weather(report, recent):
     report["recent_weather_checked"] = True
 
 
+def _artifacts(path):
+    result = _request(path + "/artifacts")
+    files = list(result["artifacts"])
+    page = 1
+    while len(files) < result.get("total_count", len(files)):
+        page += 1
+        extra = _request(f"{path}/artifacts?page={page}")["artifacts"]
+        if not extra:
+            raise ValueError("복구 보고서 목록이 불완전합니다.")
+        files.extend(extra)
+    return {file["name"]: file for file in files}
+
+
+def _report(file):
+    if file["expired"]:
+        raise ValueError("복구 보고서 보관 기간이 만료됐습니다.")
+    report = _download(_request(f"/artifacts/{int(file['id'])}/zip"))
+    if report.get("status") == "lookup_failed":
+        raise ValueError(report["message"])
+    return report
+
+
+def _previous_part(files, run_id, attempt, part, current):
+    # 이번 차수에 없는 부분만 이전 차수에서 찾는다. 다른 실행·계획의 결과는 합치지 않는다.
+    suffix = "-recent" if part == "recent" else ""
+    pattern = re.compile(rf"recovery-{int(run_id)}-([1-9][0-9]*){suffix}")
+    candidates = {
+        int(match[1]): file
+        for name, file in files.items()
+        if (match := pattern.fullmatch(name))
+        and int(match[1]) < attempt
+        and not file["expired"]
+    }
+    for number in sorted(candidates, reverse=True):
+        file = candidates[number]
+        report = _download(_request(f"/artifacts/{int(file['id'])}/zip"))
+        if report.get("part") != part or report.get("status") == "lookup_failed":
+            continue
+        if any(
+            not current.get(k) or current[k] != report.get(k)
+            for k in ("start", "end", "planned_at_kst")
+        ):
+            continue
+        if any(g.get("failed") or g.get("deferred") for g in report["groups"].values()):
+            continue
+        return report
+    label = "최근 기상" if part == "recent" else "기간"
+    raise ValueError(f"같은 계획의 성공한 {label} 복구 보고서가 없습니다.")
+
+
 def status(run_id):
     path = f"/runs/{int(run_id)}"
     run = _request(path)
@@ -141,33 +192,27 @@ def status(run_id):
             if run["status"] == "in_progress"
             else "GitHub 실행 대기 중"
         ), None
-    name = f"recovery-{run_id}-{int(run['run_attempt'])}"
-    artifacts = _request(path + "/artifacts")["artifacts"]
-    result = next(
-        (a for a in artifacts if a["name"] == name and not a["expired"]), None
-    )
-    if not result:
+    attempt = int(run["run_attempt"])
+    name = f"recovery-{int(run_id)}-{attempt}"
+    files = _artifacts(path)
+    period_file = files.get(name)
+    recent_file = files.get(name + "-recent")
+    if period_file:
+        report = _report(period_file)
+        if report.get("part") == "period":
+            recent = (
+                _report(recent_file)
+                if recent_file
+                else _previous_part(files, run_id, attempt, "recent", report)
+            )
+            _merge_weather(report, recent)
+    elif recent_file:
+        recent = _report(recent_file)
+        report = _previous_part(files, run_id, attempt, "period", recent)
+        _merge_weather(report, recent)
+    else:
         raise ValueError(
             "복구 결과가 없습니다. Actions에서 실행 오류나 취소 여부를 확인하세요."
-        )
-    report = _download(_request(f"/artifacts/{int(result['id'])}/zip"))
-    if report.get("status") == "lookup_failed":
-        raise ValueError(report["message"])
-    if report.get("part") == "period":
-        recent = next(
-            (
-                a
-                for a in artifacts
-                if a["name"] == name + "-recent" and not a["expired"]
-            ),
-            None,
-        )
-        if not recent:
-            raise ValueError(
-                "최근 기상 복구 보고서가 없습니다. 기상 전용 복구를 확인하세요."
-            )
-        _merge_weather(
-            report, _download(_request(f"/artifacts/{int(recent['id'])}/zip"))
         )
     if not set(report["groups"]).issubset(LABELS.values()):
         raise ValueError("보고서의 수집 항목이 올바르지 않습니다.")

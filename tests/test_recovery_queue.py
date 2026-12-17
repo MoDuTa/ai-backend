@@ -337,3 +337,52 @@ def test_missing_active_run_checked_until_completion_then_retired(api, monkeypat
     assert submit().run_id == 2
     monkeypatch.setattr(client, "REMOTE_QUEUE", RecoveryQueue())
     assert submit().duplicate and len(queries) == 2
+
+
+@pytest.mark.parametrize("current", ["recent", "period"])
+def test_partial_rerun_uses_only_matching_successful_part(monkeypatch, current):
+    other = "period" if current == "recent" else "recent"
+    files = []
+    reports = {}
+
+    def file(attempt, part, *, plan="t", failed=0, deferred=0, expired=False):
+        name = f"recovery-1-{attempt}" + ("-recent" if part == "recent" else "")
+        files.append({"name": name, "expired": expired, "id": attempt})
+        reports[attempt] = {
+            "groups": {
+                "기상 실황": {
+                    "verified": attempt,
+                    "failed": failed,
+                    "deferred": deferred,
+                }
+            },
+            "part": part,
+            "start": "2026-12-14",
+            "end": "2026-12-14",
+            "planned_at_kst": plan,
+            "remaining": {},
+        }
+
+    def request(path):
+        if path.endswith("/artifacts"):
+            return {"artifacts": files}
+        if path.endswith("/zip"):
+            return int(path.split("/")[2])
+        return {"run_attempt": 6, "status": "completed", "conclusion": "success"}
+
+    monkeypatch.setattr(client, "_request", request)
+    monkeypatch.setattr(client, "_download", lambda key: reports[key])
+    file(6, current)
+    file(5, other, plan="different")
+    file(4, other, failed=1)
+    file(3, other, deferred=1)
+    file(2, other, expired=True)
+    with pytest.raises(ValueError, match="같은 계획"):
+        client.status(1)
+    file(1, other)
+    result = client.status(1)[1]
+    assert result["recent_weather_checked"]
+    assert result["groups"]["기상 실황"]["verified"] == 7
+    files.pop(0)
+    with pytest.raises(ValueError, match="복구 결과"):
+        client.status(1)
