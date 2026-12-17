@@ -137,7 +137,7 @@ if ($LASTEXITCODE -ne 0) { throw '관련 테스트 실패. 실패한 테스트�
 | T01-recorded | `T01-recorded/inputs/` | 아래 두 파일 모두 제외 |
 | T01-confirmed | `T01-confirmed/inputs/` | `station_operation_intervals.parquet`와 `rental_collection_intervals.parquet` 모두 포함 |
 
-두 근거를 모두 확보하지 못하면 confirmed 실험은 보류한다. 한 파일만 있어도 생성기는 기록 기준으로 처리하므로 아래 검사는 중단하도록 했다. `commute`용 `features/rental_profile/`은 복사하지 않고 각 입력에서 다시 만든다. 다음 명령은 0-1을 마친 뒤 실행하며 T02는 별도 세션에서 원래 입력으로 시작한다.
+두 근거를 모두 확보하지 못하면 confirmed 실험은 보류한다. 한 파일만 있어도 생성기는 기록 기준으로 처리하므로 아래 검사는 중단하도록 했다. `commute`용 `features/rental_profile/`은 복사하지 않고 각 입력에서 다시 만든다. 다음 명령은 0-1을 마친 뒤 실행한다.
 
 ```powershell
 $t01Basis = 'recorded'  # 두 번째 실행은 별도 작업 폴더에서 'confirmed'
@@ -153,6 +153,25 @@ if ($LASTEXITCODE -ne 0) { throw '출퇴근 프로필 생성 실패' }
 ```
 
 이후 0-3에서 위 `$drive`를 유지하고 `--include-estimated-zeros` 없이 생성한다. 첫 달의 `manifest.json`에서 `target_basis`를 확인한 뒤 같은 입력 루트로 나머지 월을 생성한다. 학습 단계의 `$t01Basis`는 이 기준을 검사하는 값이다.
+
+#### Q02·T02 판정표 준비
+
+T02에 쓸 원본의 운영·수집 근거 두 파일을 먼저 확인한다. **둘 다 있으면 T01-confirmed, 하나라도 없으면 T01-recorded**와 비교한다. 원본에 하나만 있으면 기록 기준 로컬 사본에서 둘 다 제외한다. 짝이 되는 T01의 로컬 `inputs/`를 Q02와 T02에도 그대로 쓴다. 서로 다른 기준을 섞으면 확인된 빈 구간의 처리 때문에 `commute_net_inflow`까지 달라질 수 있다.
+
+Q02의 추정 포함 검사 전에는 이 로컬 입력에 맞춰 판정표 v1을 만든다. 공유본의 판정표를 그대로 복사하지 않는다. 대여소 기준판과 판정 월의 거래·정각 재고, 확보한 전월 거래와 다음 달 거래·재고까지 먼저 준비한다. 다음 달 거래가 월말 정답에 쓰이면 다음 달 판정표도 필요하다. 예를 들어 6월은 7월까지, 12월은 2026년 1월 거래가 있으면 그 달까지 준비한다.
+
+```powershell
+# 0-2에서 선택한 로컬 입력만 사용한다. 기존 판정표가 있으면 자동 교체하지 않는다.
+if ($drive -ne (Resolve-Path -LiteralPath (Join-Path $work 'inputs') -ErrorAction Stop).Path) { throw '로컬 입력 루트 확인 필요' }
+foreach ($ym in @('2025-06','2025-12')) {
+    $next = ([datetime]::ParseExact("$ym-01", 'yyyy-MM-dd', $null)).AddMonths(1).ToString('yyyy-MM')
+    $last = if (Test-Path -LiteralPath (Join-Path $drive "processed/bike/seoul/rental_10min/$next.parquet") -PathType Leaf -ErrorAction Stop) { $next } else { $ym }
+    & $py -m ai_backend.preprocessing.rental_status --drive-root $drive --from-month $ym --to-month $last
+    if ($LASTEXITCODE -ne 0) { throw "$ym 판정표 생성 실패" }
+}
+```
+
+T02를 12개월로 확장할 때는 나머지 월도 같은 기준으로 준비한다. 월별 생성기가 판정표의 `has_evidence`와 입력 체크섬을 거부하면 누락 자료와 근거 구성을 확인한 뒤 새 로컬 사본에서 다시 생성한다. T01에는 추정 옵션을 끄고 T02에만 `--include-estimated-zeros`를 추가한다.
 
 ### 0-3. 서울 통합본으로 2025년 1월 조합 C 생성
 
@@ -392,7 +411,7 @@ Q 통과 후 검증 6개월에 동일한 재고 환산 규칙을 적용한다. B
 
 ## 3. 학습 정답 선택
 
-초기 설정 L과 피처 C를 고정한다. T01과 T02는 각자 같은 기준으로 학습·검증 월을 구성하고 두 실행의 입력 열과 값이 같은지 확인한다. 월별 기본 보고서는 정답 표본이 다르므로 이용량 비교에는 Q04의 고정 실측 키로 별도 채점한 수치만 사용한다. T02에서 추정 근거가 부족한 칸은 결측으로 유지한다.
+초기 설정 L과 피처 C를 고정한다. T02 원본에 운영·수집 근거가 모두 있으면 T01-confirmed와, 그 외에는 T01-recorded와 비교한다. 0-2에서 정한 동일 입력과 학습·검증 월을 사용하고 두 실행의 피처 열과 값이 일치하는지 확인한다. 월별 기본 보고서는 정답 표본이 다르므로 이용량 비교에는 Q04의 고정 실측 키로 별도 채점한 수치만 사용한다. T02에서 추정 근거가 부족한 칸은 결측으로 유지한다.
 
 - [ ] **T01 · 추정 제외** — 운영·수집 근거가 없으면 기록 기준(`recorded`), 두 근거가 모두 있으면 확인 기준(`confirmed`)으로 구분한다. 같은 실험의 12개월은 모두 같은 기준이어야 한다. 여섯 타깃별 유효 학습 건수를 기록한다.
 - [ ] **T02 · 추정 0건 포함** — 세 구간의 Q02를 통과한 통합본에서만 옵션을 켜고 기존 실측 정답의 변경이 0건인지 확인한다. 추정값을 입력 피처로 사용하지 않는다. 저이용·고이용 대여소별 재고 오차도 비교한다.
