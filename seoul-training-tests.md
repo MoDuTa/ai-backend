@@ -128,6 +128,32 @@ if ($LASTEXITCODE -ne 0) { throw '관련 테스트 실패. 실패한 테스트�
 | 추정 포함 정답 | `processed/bike/seoul/rental_status_10min/v1/{월}.parquet` | 서울 통합본에서 판정표 v1으로 정답 v2 생성 여부를 확인한다. 다음 달 거래가 있으면 해당 판정표도 확인 |
 | N-D | `processed/bike/seoul/mappings/` 아래 `sd/{월}.parquet`·`od/{월}.parquet`·`dc/{월}/neighbors.parquet` | 거래는 자기 대여소와 동일한 10분 집계 사용. SD는 기준판, OD·DC는 해당 월 이전 이력 사용 |
 
+#### T01 생성 전 입력 루트 분리
+
+기록 기준과 확인 기준은 같은 피처 조합명을 사용한다. 출력 폴더만 나누면 같은 정답이 만들어질 수 있다. 0-3 실행 **전에** 아래처럼 기준별로 빈 로컬 작업 폴더를 준비하고 0-1의 `$work`에 지정한다. 각 폴더의 `inputs/`에 위 표의 조합 C 입력과 재고 검증 자료를 `bike-ai/` 기준 상대 경로 그대로 복사한다. 이전 112일의 거래 이력, 월 경계 자료와 고도 출처 명세까지 같은 판본을 쓴다. 공유 Drive의 파일은 지우거나 이름을 바꾸지 않는다.
+
+| 실험 | 로컬 입력 예시 | `processed/bike/seoul/features/`에 둘 근거 |
+| --- | --- | --- |
+| T01-recorded | `T01-recorded/inputs/` | 아래 두 파일 모두 제외 |
+| T01-confirmed | `T01-confirmed/inputs/` | `station_operation_intervals.parquet`와 `rental_collection_intervals.parquet` 모두 포함 |
+
+두 근거를 모두 확보하지 못하면 confirmed 실험은 보류한다. 한 파일만 있어도 생성기는 기록 기준으로 처리하므로 아래 검사는 중단하도록 했다. `commute`용 `features/rental_profile/`은 복사하지 않고 각 입력에서 다시 만든다. 다음 명령은 0-1을 마친 뒤 실행하며 T02는 별도 세션에서 원래 입력으로 시작한다.
+
+```powershell
+$t01Basis = 'recorded'  # 두 번째 실행은 별도 작업 폴더에서 'confirmed'
+if ($t01Basis -cnotin @('recorded','confirmed')) { throw 'T01 기준 확인 필요' }
+$drive = (Resolve-Path -LiteralPath (Join-Path $work 'inputs') -ErrorAction Stop).Path
+$bike = Join-Path $drive 'processed\bike\seoul'
+foreach ($file in @('station_operation_intervals.parquet','rental_collection_intervals.parquet')) {
+    $found = Test-Path -LiteralPath (Join-Path $bike "features\$file") -PathType Leaf -ErrorAction Stop
+    if ($found -ne ($t01Basis -eq 'confirmed')) { throw "$file 근거 구성 확인 필요" }
+}
+& $py -m ai_backend.preprocessing.rental_profile --drive-root $drive --from-month 2025-01 --to-month 2025-12
+if ($LASTEXITCODE -ne 0) { throw '출퇴근 프로필 생성 실패' }
+```
+
+이후 0-3에서 위 `$drive`를 유지하고 `--include-estimated-zeros` 없이 생성한다. 첫 달의 `manifest.json`에서 `target_basis`를 확인한 뒤 같은 입력 루트로 나머지 월을 생성한다. 학습 단계의 `$t01Basis`는 이 기준을 검사하는 값이다.
+
 ### 0-3. 서울 통합본으로 2025년 1월 조합 C 생성
 
 ```powershell
@@ -416,7 +442,7 @@ if ($LASTEXITCODE -ne 0) { throw "$caseId 학습 실패" }
 
 **중단 후 재개 확인** — 일반 학습은 같은 명령 끝에 `--resume`을 붙이거나 화면의 **이어서 학습**을 이용한다. 같은 PC·모델 저장 위치에서 데이터 버전, 피처, 기간, 최대 예측 시간, 알고리즘·설정과 공유 제한이 일치하는지 확인한다. 크기와 SHA-256이 맞는 완료 모델만 복원한다. 중단된 타깃은 첫 반복부터 학습한다. 최종 `manifest.json`의 `resumed_targets`와 모델 6개를 대조한다. 후보 탐색 도중의 모델은 이 방법으로 복원하지 않는다.
 
-T02는 추정 0건 3구간 검증 후 위 코드 첫 줄의 `$caseId`를 `'T02'`로 변경해 실행한다. T02에서는 `$t01Basis`를 무시한다. T01에서 `$t01Basis`는 생성된 정답을 검사하는 용도다. 생성기가 근거 파일에 따라 결정한 기준을 바꾸지는 않는다. 확인 기준과 기록 기준을 모두 시험할 때는 별도 작업 폴더를 사용한다.
+T02는 추정 0건 3구간 검증 후 위 코드 첫 줄의 `$caseId`를 `'T02'`로 변경해 실행한다. T02에서는 `$t01Basis`를 무시한다. T01에서 `$t01Basis`는 생성된 정답을 검사하는 용도다. 생성기가 근거 파일에 따라 결정한 기준을 바꾸지는 않는다. 두 기준을 비교할 때는 0-2의 T01 입력 분리 절차에 따라 입력 루트와 출력 폴더를 각각 분리한다.
 
 ### 결과 확인과 재시도
 
