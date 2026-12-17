@@ -59,7 +59,11 @@ from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
     prepare_model_c_data,
 )
-from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
+from ai_backend.training.prediction_horizons import (
+    DEFAULT_HORIZON,
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
+)
 from ai_backend.training.random_forest_adapter import (
     fit_random_forest_regressor,
     random_forest_scoring,
@@ -800,7 +804,7 @@ def main() -> None:
         "--selection-metric",
         choices=SELECTION_METRICS,
         default="mae",
-        help="네 타깃의 평균 검증 지표",
+        help="전체 타깃의 평균 검증 지표",
     )
     parser.add_argument("--algorithm", choices=MODEL_ALGORITHMS, default="lightgbm")
     parser.add_argument(
@@ -823,7 +827,7 @@ def main() -> None:
         "--resume", action="store_true", help="조건과 체크섬이 맞는 완료 모델을 재사용"
     )
     parser.add_argument(
-        "--max-minutes", type=int, choices=(30, 60, 90, 120), default=60
+        "--max-minutes", type=int, choices=SUPPORTED_HORIZONS, default=60
     )
     args = parser.parse_args()
     selection = Selection(

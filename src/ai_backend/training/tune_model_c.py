@@ -33,7 +33,10 @@ from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
     prepare_model_c_data,
 )
-from ai_backend.training.prediction_horizons import PredictionHorizon
+from ai_backend.training.prediction_horizons import (
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
+)
 from ai_backend.training.run_history import dataset_reference, local_tracking_dir
 from ai_backend.training.train_model_c import (
     Selection,
@@ -317,7 +320,7 @@ def main() -> None:
         "--space", type=Path, help="손실함수 후보, 탐색 범위 및 고정값을 담은 JSON"
     )
     parser.add_argument("--trials", type=int, help="이 Study의 총 Trial 목표")
-    parser.add_argument("--max-minutes", choices=[30, 60, 90, 120], type=int)
+    parser.add_argument("--max-minutes", choices=SUPPORTED_HORIZONS, type=int)
     parser.add_argument("--selection-metric", choices=SELECTION_METRICS)
     parser.add_argument("--sampler", choices=("tpe", "random"))
     parser.add_argument("--seed", type=int)

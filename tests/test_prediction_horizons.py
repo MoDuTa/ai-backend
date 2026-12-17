@@ -23,10 +23,8 @@ EXPECTED = (
     "return_0_30",
     "rental_30_60",
     "return_30_60",
-    "rental_60_90",
-    "return_60_90",
-    "rental_90_120",
-    "return_90_120",
+    "rental_60_120",
+    "return_60_120",
 )
 
 
@@ -47,7 +45,7 @@ def test_default_matches_legacy_datasets_and_labels():
     )
 
 
-@pytest.mark.parametrize("minutes", [-30, 0, 45, 150, True, 60.0, "60", None])
+@pytest.mark.parametrize("minutes", [-30, 0, 45, 90, 150, True, 60.0, "60", None])
 def test_reject_invalid_horizon(minutes):
     with pytest.raises(ValueError, match="최대 예측 시간"):
         PredictionHorizon(minutes)
@@ -89,14 +87,14 @@ def prepare(root, minutes, targets=EXPECTED):
     )
 
 
-@pytest.mark.parametrize(("minutes", "count"), [(30, 2), (60, 4), (90, 6), (120, 8)])
+@pytest.mark.parametrize(("minutes", "count"), [(30, 2), (60, 4), (120, 6)])
 def test_prepare_and_fit_only_selected_intervals(tmp_path, minutes, count):
     with prepare(tmp_path, minutes) as data:
         expected = EXPECTED[:count]
         assert data.horizon.targets == expected
         assert data.horizon.model_count == count
-        # 각 구간은 23:30, 23:00, 22:30, 22:00까지 독립적으로 유효하다.
-        counts = (16, 16, 13, 13, 10, 10, 7, 7)[:count]
+        # 각 구간은 23:30, 23:00, 22:00까지 독립적으로 유효하다.
+        counts = (16, 16, 13, 13, 7, 7)[:count]
         assert (
             data.training_rows
             == data.validation_rows
@@ -116,7 +114,7 @@ def test_prepare_and_fit_only_selected_intervals(tmp_path, minutes, count):
         assert [event.fraction for event in events] == pytest.approx(
             [value for i in range(count) for value in (i / count, (i + 1) / count)]
         )
-        assert f"{minutes - 30}~{minutes}분 반납" in events[-1].message
+        assert data.horizon.model_labels[expected[-1]] in events[-1].message
         scores = score_model_c(data, models, threads=1)
         assert set(scores["overall"]) == set(data.horizon.metric_keys)
         assert scores["overall"][f"return_0_{minutes}"]["samples"] == counts[-1]
@@ -144,7 +142,7 @@ def test_checkpoint_scope_and_progress_follow_horizon(tmp_path, monkeypatch):
                 data, algorithm="catboost", report=lambda _: None, checkpoints=legacy
             )
 
-        marker = extended.folder / "return_90_120.tmp"
+        marker = extended.folder / "return_60_120.tmp"
         marker.touch()
         monkeypatch.setattr(extended, "restore", lambda target: object())
         events = []
@@ -152,8 +150,8 @@ def test_checkpoint_scope_and_progress_follow_horizon(tmp_path, monkeypatch):
             data, algorithm="catboost", report=events.append, checkpoints=extended
         )
         assert tuple(restored) == EXPECTED
-        assert [event.fitted for event in events] == list(range(1, 9))
-        assert [event.fraction for event in events] == [i / 8 for i in range(1, 9)]
+        assert [event.fitted for event in events] == list(range(1, 7))
+        assert [event.fraction for event in events] == [i / 6 for i in range(1, 7)]
     assert not marker.exists()
 
 
@@ -181,7 +179,7 @@ def test_boundary_follows_consecutive_selected_months_within_each_split(tmp_path
             # 같은 분할의 다음 달 자료는 23:50에도 사용한다.
             rows = pq.read_table(data.staged[month]).to_pylist()
             assert len(rows) == 18
-            assert all(row["target_return_90_120"] is not None for row in rows)
+            assert all(row["target_return_60_120"] is not None for row in rows)
         for month in ("2024-01", "2024-03", "2024-05"):
             rows = {
                 r["prediction_at_kst"].strftime("%H:%M"): r
@@ -189,9 +187,9 @@ def test_boundary_follows_consecutive_selected_months_within_each_split(tmp_path
             }
             # 자정과 끝 시각이 같으면 포함하고 10분 늦으면 해당 구간부터 제외한다.
             for time, valid, value in (
-                ("22:00", 8, 6),
-                ("22:10", 6, 7),
-                ("22:30", 6, 9),
+                ("22:00", 6, 6),
+                ("22:10", 4, 7),
+                ("22:30", 4, 9),
                 ("22:40", 4, 10),
                 ("23:00", 4, 12),
                 ("23:10", 2, 13),
@@ -199,7 +197,7 @@ def test_boundary_follows_consecutive_selected_months_within_each_split(tmp_path
             ):
                 assert [rows[time][col] for col in horizon.target_columns] == [
                     value
-                ] * valid + [None] * (8 - valid)
+                ] * valid + [None] * (6 - valid)
             assert "23:40" not in rows and "23:50" not in rows
 
 
@@ -264,7 +262,7 @@ def test_two_hour_inventory_and_flow_errors_are_row_sums(tmp_path):
                 {
                     "station_no": ["1"] * 3,
                     "observed_at_kst": [datetime(2024, 2, 29, h) for h in (21, 22, 23)],
-                    "stock_count": [7, 8, 11],
+                    "stock_count": [7, 8, 10],
                 }
             ),
             folder / "2024-02.parquet",
@@ -289,9 +287,16 @@ def test_two_hour_inventory_and_flow_errors_are_row_sums(tmp_path):
             horizon=data.horizon,
         )
         overall = scores["overall"]
-        assert overall["rental_0_120"]["mae"] == 0
-        assert overall["rental_0_90"]["mae"] == 2.25
+        assert overall["rental_0_120"]["mae"] == 1.5
+        assert "rental_0_90" not in overall
         assert overall["inventory_60"]["samples"] == 2
         assert overall["inventory_120"]["samples"] == 1
         assert overall["inventory_120"]["mae"] == 0
         assert scores["inventory_comparison_120"]["overall"]["candidate_samples"] == 1
+
+
+def test_six_models_have_a_distinct_dataset_directory(tmp_path):
+    assert PredictionHorizon(120).intervals == ((0, 30), (30, 60), (60, 120))
+    assert PredictionHorizon(120).dataset_root(tmp_path) == tmp_path / "horizon-120m-v2"
+    assert DEFAULT_HORIZON.dataset_root(tmp_path) == tmp_path
+    assert PredictionHorizon(30).dataset_root(tmp_path) == tmp_path / "horizon-30m"

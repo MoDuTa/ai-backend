@@ -3,14 +3,14 @@
 from dataclasses import dataclass
 
 # 기준 시각부터의 분 단위 오프셋. 각 구간은 시작을 포함하고 끝은 제외한다.
-PREDICTION_INTERVALS = ((0, 30), (30, 60), (60, 90), (90, 120))
+PREDICTION_INTERVALS = ((0, 30), (30, 60), (60, 120))
 SUPPORTED_HORIZONS = tuple(end for _, end in PREDICTION_INTERVALS)
 _DIRECTIONS = (("rental", "대여"), ("return", "반납"))
 
 
 @dataclass(frozen=True)
 class PredictionHorizon:
-    """최대 예측 시간까지 30분 구간마다 대여와 반납을 각각 학습한다."""
+    """예측 구간별로 대여와 반납을 각각 학습한다."""
 
     max_minutes: int = 60
 
@@ -23,9 +23,18 @@ class PredictionHorizon:
                 f"최대 예측 시간은 {SUPPORTED_HORIZONS} 중 하나여야 합니다(분)."
             )
 
+    @property
+    def storage_key(self) -> str:
+        # 기존 8개 모델용 120분 데이터가 6개 모델용으로 선택되지 않도록 분리한다.
+        return "120m-v2" if self.max_minutes == 120 else f"{self.max_minutes}m"
+
+    @property
+    def dataset_folder(self) -> str | None:
+        return None if self.max_minutes == 60 else f"horizon-{self.storage_key}"
+
     def dataset_root(self, root):
         """기본 학습셋은 기존 폴더를 유지하고 확장 학습셋만 별도로 둔다."""
-        return root if self.max_minutes == 60 else root / f"horizon-{self.max_minutes}m"
+        return root / self.dataset_folder if self.dataset_folder else root
 
     @property
     def intervals(self) -> tuple[tuple[int, int], ...]:

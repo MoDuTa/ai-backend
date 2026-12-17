@@ -68,6 +68,7 @@ from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.model_catalog import read_model_run, saved_report
+from ai_backend.training.prediction_horizons import SUPPORTED_HORIZONS
 from ai_backend.training.run_history import (
     Operator,
     local_tracking_dir,
@@ -748,7 +749,7 @@ def main() -> None:
     parser.add_argument(
         "--tune-space", type=Path, help="튜닝 후보 및 고정값을 담은 JSON"
     )
-    parser.add_argument("--max-minutes", type=int, choices=[30, 60, 90, 120])
+    parser.add_argument("--max-minutes", type=int, choices=SUPPORTED_HORIZONS)
     args = parser.parse_args()
     try:
         if args.resume:
