@@ -119,10 +119,11 @@ class Worker:
         LOG.info("%s · %s · %d%% · %s", req.job_id, state, progress, message)
 
     def _progress(self, event):
-        # 반복마다 Drive API를 호출하지 않고 네 모델의 시작과 주요 단계만 기록한다.
+        # 반복마다 Drive API를 호출하지 않고 타깃별 시작과 주요 단계만 기록한다.
         if event.stage == "fit":
-            percent = 10 + min(event.fitted, 3) * 18
-            message = f"모델 {min(event.fitted + 1, 4)}/4 학습 중"
+            count = self.active.request.training.max_minutes // 15
+            percent = 10 + min(event.fitted, count - 1) * 72 // count
+            message = f"모델 {min(event.fitted + 1, count)}/{count} 학습 중"
         elif event.stage == "score":
             percent, message = 85, "검증 지표 계산 중"
         elif event.stage == "save":
@@ -241,7 +242,11 @@ class Worker:
             req.training.algorithm, self.active.run_id, self.active.checksums
         ):
             return "sync"
-        self._post("succeeded", 100, "모델 4개와 검증 결과 게시 확인")
+        self._post(
+            "succeeded",
+            100,
+            f"모델 {req.training.max_minutes // 15}개와 검증 결과 게시 확인",
+        )
         return self._finish()
 
     def _synced(self, req: Request) -> bool:

@@ -108,7 +108,13 @@ class TuningTracking:
             "seed",
         ]
         self.client.log_batch(
-            parent, params=[Param(k, str(attrs[k])) for k in params], synchronous=True
+            parent,
+            params=[
+                Param(k, str(attrs[k]))
+                for k in (*params, "max_minutes", "final_refit_fits")
+                if k in attrs
+            ],
+            synchronous=True,
         )
         self.client.log_dict(parent, attrs, "study_config.json")
         self.client.log_inputs(

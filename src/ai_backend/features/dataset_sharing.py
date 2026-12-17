@@ -20,9 +20,16 @@ def publish_monthly_dataset(
 ) -> Path:
     """Keep the relative layout and protect any existing shared copy."""
     relative = folder.resolve().relative_to(output_dir.resolve())
+    parts = relative.parts
+    version = (
+        parts[0]
+        if parts and parts[0] in {"horizon-30m", "horizon-90m", "horizon-120m"}
+        else None
+    )
+    if version:
+        parts = parts[1:]
     if not MONTH_PATTERN.fullmatch(folder.name) or not (
-        len(relative.parts) == 1
-        or (len(relative.parts) == 2 and relative.parts[0].startswith("features-"))
+        len(parts) == 1 or (len(parts) == 2 and parts[0].startswith("features-"))
     ):
         raise ValueError(f"공유할 월별 학습셋 경로를 확인하세요. {folder}")
     if not drive.is_dir():
@@ -35,6 +42,9 @@ def publish_monthly_dataset(
     manifest = json.loads(manifest_bytes)
     if not isinstance(manifest, dict) or manifest.get("month") != folder.name:
         raise ValueError(f"학습셋 manifest의 월이 폴더와 다릅니다. {folder}")
+    minutes = manifest.get("max_minutes", 60)
+    if version != (None if minutes == 60 else f"horizon-{minutes}m"):
+        raise ValueError("공유 경로와 학습셋의 예측 시간이 다릅니다.")
     check_dataset(folder, manifest)
     names = DATASET_FILES
     if manifest.get("quality_file") or (folder / QUALITY_FILE).is_file():

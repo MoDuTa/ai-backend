@@ -193,7 +193,13 @@ def prepare_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> 
             drive, month, sdot.parent.parent, prepare_missing=request.prepare_missing
         ):
             created.append("S-DoT")
-        inputs = find_month_inputs(drive, month, custom_keys=request.features, check_status=request.include_estimated_zeros)
+        inputs = find_month_inputs(
+            drive,
+            month,
+            custom_keys=request.features,
+            check_status=request.include_estimated_zeros,
+            horizon=request.horizon,
+        )
         missing = {*REQUIRED_LABELS, *request.features} - inputs.files.keys()
         if missing:
             labels = (
@@ -214,16 +220,29 @@ def prepare_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> 
 
 
 def month_folder(request: WorkflowRequest, month: str) -> Path:
-    return Path(request.datasets) / request.profile / month
+    return request.dataset_root / request.profile / month
 
 
 def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> None:
-    if "pressure" in request.features and manifest.get("pressure_release") != PRESSURE_RELEASE:
-        raise ValueError(f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
-    if (manifest.get("target_basis") == ESTIMATED_TARGET_BASIS) != request.include_estimated_zeros:
+    if (
+        "pressure" in request.features
+        and manifest.get("pressure_release") != PRESSURE_RELEASE
+    ):
+        raise ValueError(
+            f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요."
+        )
+    if (
+        manifest.get("target_basis") == ESTIMATED_TARGET_BASIS
+    ) != request.include_estimated_zeros:
         raise ValueError(f"{month} 기존 학습셋의 추정 0건 포함 여부가 요청과 다릅니다.")
     drive = Path(request.drive)
-    inputs = find_month_inputs(drive, month, custom_keys=request.features, check_status=request.include_estimated_zeros)
+    inputs = find_month_inputs(
+        drive,
+        month,
+        custom_keys=request.features,
+        check_status=request.include_estimated_zeros,
+        horizon=request.horizon,
+    )
     keys = (*REQUIRED_LABELS, *request.features)
     if any(key not in inputs.files for key in keys):
         raise ValueError(f"{month} 학습셋의 입력을 현재 Drive에서 확인할 수 없습니다.")
@@ -265,8 +284,12 @@ def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) ->
             )
             return True, "기존 학습셋의 입력 체크섬 일치"
         features, targets = build_monthly_dataset(
-            Path(request.drive), Path(request.datasets), month, request.features,
+            Path(request.drive),
+            Path(request.datasets),
+            month,
+            request.features,
             include_estimated_zeros=request.include_estimated_zeros,
+            horizon=request.horizon,
         )
         return False, f"피처 {features:,}행 · 정답 {targets:,}행"
 
@@ -285,6 +308,7 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
         files = (folder / "features.parquet", folder / "targets.parquet")
         if (
             not quality
+            or manifest.get("max_minutes", 60) != request.max_minutes
             or manifest.get("month") != month
             or set(manifest.get("feature_groups", ())) != set(request.features)
             or not all(path.is_file() for path in files)
@@ -366,6 +390,7 @@ def checked_model(
     if (
         not settings_match
         or request.selection_metric != run.manifest.get("selection_metric", "mae")
+        or run.manifest.get("max_minutes", 60) != request.max_minutes
         or run.profile != request.profile
         or run.training_months != training
         or run.validation_months != validation
@@ -400,9 +425,15 @@ def train_workflow_model(
             else None
         )
         saved = train_model_c(
-            Path(request.datasets),
+            request.dataset_root,
             Path(request.models),
-            Selection(request.profile, training, request.start, request.end),
+            Selection(
+                request.profile,
+                training,
+                request.start,
+                request.end,
+                request.max_minutes,
+            ),
             inventory_dir=drive / INVENTORY_COUNTS,
             rental_dir=drive / RENTAL_COUNTS,
             rounds=request.rounds,
@@ -413,6 +444,7 @@ def train_workflow_model(
             operator=request.operator,
             tracking_dir=Path(request.tracking),
             run_id=job.model_id,
+            resume=True,
             expected_datasets=datasets,
             require_tracking=True,
             tuning_origin=origin,
@@ -457,17 +489,23 @@ def validate_and_publish(
             export["params"].get(key) != str(value) for key, value in settings.items()
         ):
             raise ValueError("MLflow와 저장 모델의 학습 설정이 일치하지 않습니다.")
-        if run.algorithm == "xgboost":
-            restore_xgboost(run, settings["nthread"])
-        elif run.algorithm == "catboost":
-            restore_catboost(run, settings["thread_count"])
-        elif run.algorithm == "random_forest":
-            with duckdb.connect() as db:
-                restore_random_forest(db, run, settings["n_jobs"])
-        else:
-            for path in run.files.values():
-                model = load_lightgbm_model(path)
-                if model.feature_name() != list(run.columns):
+        if "max_minutes" in run.manifest and (
+            export["params"].get("max_minutes") != str(request.max_minutes)
+            or export["params"].get("model_count") != str(request.horizon.model_count)
+            or report.get("max_minutes") != request.max_minutes
+        ):
+            raise ValueError("MLflow와 저장 모델의 예측 범위가 일치하지 않습니다.")
+        for target, path in run.files.items():
+            single = replace(run, files={target: path})
+            if run.algorithm == "xgboost":
+                restore_xgboost(single, settings["nthread"])
+            elif run.algorithm == "catboost":
+                restore_catboost(single, settings["thread_count"])
+            elif run.algorithm == "random_forest":
+                with duckdb.connect() as db:
+                    restore_random_forest(db, single, settings["n_jobs"])
+            else:
+                if load_lightgbm_model(path).feature_name() != list(run.columns):
                     raise ValueError(f"모델 피처가 저장된 정의와 다릅니다. {path.name}")
         # Legacy bundles only recorded MAE; newly generated bundles also pin the selection metric.
         has_selection = "selection_metric" in run.manifest
@@ -564,8 +602,14 @@ def tune_workflow_settings(
             else:
                 resume = True
             report = run_tuning_flow(
-                Path(request.datasets),
-                Selection(request.profile, training, request.start, request.end),
+                request.dataset_root,
+                Selection(
+                    request.profile,
+                    training,
+                    request.start,
+                    request.end,
+                    request.max_minutes,
+                ),
                 tuning_space_from_config(request.algorithm, request.tuning_space),
                 storage_dir=storage,
                 study_name=study_name,
@@ -704,6 +748,7 @@ def main() -> None:
     parser.add_argument(
         "--tune-space", type=Path, help="튜닝 후보 및 고정값을 담은 JSON"
     )
+    parser.add_argument("--max-minutes", type=int, choices=[30, 60, 90, 120])
     args = parser.parse_args()
     try:
         if args.resume:
@@ -727,6 +772,7 @@ def main() -> None:
                     )
                 )
                 or args.prepare_missing
+                or args.max_minutes is not None
                 or args.include_estimated_zeros
             ):
                 parser.error(
@@ -760,6 +806,7 @@ def main() -> None:
                     operator.id,
                     operator.name,
                     include_estimated_zeros=args.include_estimated_zeros,
+                    max_minutes=args.max_minutes or 60,
                     tuning_trials=args.tune_trials,
                     tuning_space=load_training_settings(args.tune_space)
                     if args.tune_space

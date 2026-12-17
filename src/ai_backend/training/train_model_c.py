@@ -101,6 +101,7 @@ class Selection:
     training: tuple[str, ...]
     validation_start: str
     validation_end: str
+    max_minutes: int = 60
 
 
 @dataclass(frozen=True)
@@ -379,7 +380,7 @@ def train_model_c(
     run_id: str | None = None,
     run_title: str | None = None,
     resume: bool = False,
-    horizon: PredictionHorizon = DEFAULT_HORIZON,
+    horizon: PredictionHorizon | None = None,
     run_description: str | None = None,
     expected_datasets: dict[str, str] | None = None,
     require_tracking: bool = False,
@@ -389,6 +390,7 @@ def train_model_c(
     source_study: dict | None = None,
 ) -> Path:
     """Save one complete run with model files, its feature encoding and held-out metrics."""
+    horizon = horizon or PredictionHorizon(selection.max_minutes)
     report = progress if progress is not None else lambda event: None
     private = local_data.local_profile(selection.profile)
     if private:
@@ -433,6 +435,8 @@ def train_model_c(
     if algorithm == "random_forest":
         versions["skops_version"] = skops.__version__
     params = {
+        "max_minutes": str(horizon.max_minutes),
+        "model_count": str(horizon.model_count),
         "algorithm": algorithm,
         "profile": selection.profile,
         "training_months": ",".join(training),
@@ -528,10 +532,14 @@ def train_model_c(
                     "validation_months": list(validation),
                 }
                 source_data = tuning_origin.get("datasets", [])
-                if any(
-                    tuning_origin.get(key) != value for key, value in context.items()
-                ) or sorted(source_data, key=lambda row: row["name"]) != sorted(
-                    references, key=lambda row: row["name"]
+                if (
+                    tuning_origin.get("max_minutes", 60) != horizon.max_minutes
+                    or any(
+                        tuning_origin.get(key) != value
+                        for key, value in context.items()
+                    )
+                    or sorted(source_data, key=lambda row: row["name"])
+                    != sorted(references, key=lambda row: row["name"])
                 ):
                     raise ValueError(
                         "원본 Study·Trial과 실제 학습 조건 또는 데이터 버전이 다릅니다."

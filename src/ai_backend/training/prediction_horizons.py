@@ -23,6 +23,10 @@ class PredictionHorizon:
                 f"최대 예측 시간은 {SUPPORTED_HORIZONS} 중 하나여야 합니다(분)."
             )
 
+    def dataset_root(self, root):
+        """기본 학습셋은 기존 폴더를 유지하고 확장 학습셋만 별도로 둔다."""
+        return root if self.max_minutes == 60 else root / f"horizon-{self.max_minutes}m"
+
     @property
     def intervals(self) -> tuple[tuple[int, int], ...]:
         return tuple(

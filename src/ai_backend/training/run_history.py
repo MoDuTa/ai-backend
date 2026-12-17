@@ -28,7 +28,7 @@ from ai_backend.features.sharing_policy import (
 )
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
-from ai_backend.training.prediction_horizons import DEFAULT_HORIZON
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
 EXPERIMENT = "moduta-model-c"
@@ -264,8 +264,13 @@ class TrackedRun:
                     for key, value in row.items()
                     if value is not None
                 )
-        if comparison := report.get("inventory_comparison"):
-            prefix = f"{split}/inventory_60_comparison"
+        for minutes, key in (
+            (60, "inventory_comparison"),
+            (120, "inventory_comparison_120"),
+        ):
+            if not (comparison := report.get(key)):
+                continue
+            prefix = f"{split}/inventory_{minutes}_comparison"
             for scope, step, row in (
                 (prefix, 0, comparison["overall"]),
                 *(
@@ -422,10 +427,12 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
         raise ValueError(NOTICE)
     if not is_evaluation:
         models = info["models"]
-        count = DEFAULT_HORIZON.model_count
+        horizon = PredictionHorizon(info.get("max_minutes", 60))
+        count = horizon.model_count
         if (
             not isinstance(models, dict)
             or len(models) != count
+            or ("max_minutes" in info and set(models) != set(horizon.targets))
             or len(set(models.values())) != count
         ):
             raise ValueError(f"공유할 모델 파일 {count}개의 이름이 필요합니다.")

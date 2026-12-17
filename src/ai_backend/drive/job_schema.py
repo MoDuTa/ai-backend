@@ -53,6 +53,7 @@ class Training(Record):
     training_months: tuple[Month, ...] = Field(min_length=1)
     validation_months: tuple[Month, ...] = Field(min_length=1)
     title: str = ""
+    max_minutes: Literal[30, 60, 90, 120] = 60
 
     @field_validator("title")
     @classmethod

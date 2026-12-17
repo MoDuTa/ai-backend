@@ -57,10 +57,18 @@ class TrainingStore(JobStore):
                 if all(files[folder].get(key) for key in REQUIRED):
                     yield month, files[folder]
 
-    def _profiles(self, selection):
+    def _profiles(self, selection, max_minutes=60):
         root = self._folders(self.root, "training_sets").get("training_sets")
         if not root:
             return
+        minutes = selection.max_minutes if selection else max_minutes
+        if minutes != 60:
+            if minutes not in (30, 90, 120):
+                raise ValueError("지원하지 않는 예측 시간입니다.")
+            name = f"horizon-{minutes}m"
+            root = self._folders(root, name).get(name)
+            if not root:
+                return
         for profile, folder in sorted(self._folders(root, PROFILE_PATTERN).items()):
             if selection and profile != selection.profile:
                 continue
@@ -72,10 +80,10 @@ class TrainingStore(JobStore):
             if ready:
                 yield profile, ready
 
-    def datasets(self, selection: Training | None = None):
+    def datasets(self, selection: Training | None = None, *, max_minutes=60):
         return {
             profile: tuple(sorted(months))
-            for profile, months in self._profiles(selection)
+            for profile, months in self._profiles(selection, max_minutes)
         }
 
     def input_versions(self, selection: Training) -> dict[str, dict[str, str]]:
@@ -155,9 +163,13 @@ class TrainingService:
         if worker not in self.workers:
             raise DriveError("서버에 등록된 실행 PC를 선택하세요.")
 
-    def datasets(self):
+    def datasets(self, max_minutes=60):
         with open_store() as store:
-            return store.datasets()
+            return (
+                store.datasets(max_minutes=max_minutes)
+                if max_minutes != 60
+                else store.datasets()
+            )
 
     def history(self, worker):
         self._check_worker(worker)

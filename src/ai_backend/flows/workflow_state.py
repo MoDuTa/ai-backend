@@ -15,6 +15,7 @@ from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.registry import FEATURE_LABELS
 from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.model_c_metrics import normalize_selection_metric
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import Operator
 from ai_backend.training.training_settings import resolve_training_settings
 from ai_backend.training.tuning_space import tuning_space_from_config
@@ -56,6 +57,15 @@ class WorkflowRequest:
     tuning_trials: int | None = None
     tuning_space: dict | None = None
     include_estimated_zeros: bool = False
+    max_minutes: int = 60
+
+    @property
+    def horizon(self):
+        return PredictionHorizon(self.max_minutes)
+
+    @property
+    def dataset_root(self):
+        return self.horizon.dataset_root(Path(self.datasets))
 
     def with_resolved_settings(self) -> "WorkflowRequest":
         """Pin defaults, including machine-dependent thread count, when the job is created."""
@@ -71,7 +81,9 @@ class WorkflowRequest:
 
     @property
     def profile(self) -> str:
-        return feature_profile(self.features, include_estimated_zeros=self.include_estimated_zeros)
+        return feature_profile(
+            self.features, include_estimated_zeros=self.include_estimated_zeros
+        )
 
     @property
     def operator(self) -> Operator:

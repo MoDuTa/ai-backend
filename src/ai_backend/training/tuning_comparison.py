@@ -3,7 +3,8 @@
 import re
 
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
-from ai_backend.training.model_c_data import TARGET_BASIS_LABELS, TARGETS
+from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
 
@@ -79,6 +80,7 @@ def comparison_model(manifest: dict) -> dict | None:
         expected.remove((kind, name))
         datasets[kind][name] = digest
     version = manifest.get(f"{algorithm}_version")
+    horizon = PredictionHorizon(manifest.get("max_minutes", 60))
     rows = manifest.get("training_rows")
     columns = manifest.get("feature_columns")
     if (
@@ -88,7 +90,7 @@ def comparison_model(manifest: dict) -> dict | None:
         or not isinstance(columns, list)
         or not columns
         or not isinstance(rows, dict)
-        or any(type(rows.get(t)) is not int or rows[t] < 1 for t in TARGETS)
+        or any(type(rows.get(t)) is not int or rows[t] < 1 for t in horizon.targets)
     ):
         return None
     result = {

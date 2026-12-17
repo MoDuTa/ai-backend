@@ -7,6 +7,7 @@ from math import isfinite
 from ai_backend.features import local_data
 from ai_backend.training.model_c_data import parse_months
 from ai_backend.training.model_c_metrics import target_average
+from ai_backend.training.prediction_horizons import PredictionHorizon
 
 # These are the same Study and Trial identifiers used for the tuning runs in MLflow.
 STUDY_ID = "moduta.study_id"
@@ -38,7 +39,12 @@ def trial_origin(report: dict, number: int) -> dict:
             or type(score) not in (int, float)
             or not isfinite(score)
             or score != trial["score"]
-            or score != target_average(trial["validation"]["overall"], metric)
+            or score
+            != target_average(
+                trial["validation"]["overall"],
+                metric,
+                PredictionHorizon(report.get("max_minutes", 60)),
+            )
             or not re.fullmatch(r"[a-f0-9]{32}", report["study_uuid"])
         ):
             raise ValueError
@@ -58,6 +64,8 @@ def trial_origin(report: dict, number: int) -> dict:
                 "datasets",
             )
         }
+        if "max_minutes" in report:
+            origin["max_minutes"] = report["max_minutes"]
         origin.update(
             trial_number=number,
             score=score,
