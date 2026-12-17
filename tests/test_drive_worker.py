@@ -492,3 +492,39 @@ def test_reject_retired_horizon_on_new_request():
             validation_months=("2024-02",),
             max_minutes=90,
         )
+
+
+@pytest.mark.parametrize("minutes", [30, 60, 120])
+def test_request_and_receipt_keep_v1_compatible(pc, minutes):
+    req = submit(pc, max_minutes=minutes)
+    folder = pc.store._path(pc.id, req.job_id)
+    raw = pc.store.memory.contents[pc.store._request_id(folder)]
+    assert folder["appProperties"]["modutaJobs"] == ("1" if minutes == 60 else "3")
+    assert ("max_minutes" in json.loads(raw)["training"]) == (minutes != 60)
+    assert pc.store.list_jobs(pc.id)[0][0] == req
+    pc.active = worker.Active(request=req, run_id="run-20241212-123456-12345678")
+    pc._save("sync", checksums={"file": "a" * 64})
+    receipt = restart(pc).pending_receipt()
+    assert (receipt == pc.receipt) == (minutes == 60)
+    assert json.loads(receipt.read_bytes())["request"] == json.loads(raw)
+    assert worker.Active.read_saved(receipt.read_bytes()) == pc.active
+
+
+def test_extended_job_cannot_reuse_empty_v1_folder(pc):
+    pc.store.initialize(pc.id)
+    req = Request(
+        job_id=pc.store.reserve(),
+        worker_id=pc.id,
+        operator_id="a",
+        training=Training(
+            algorithm="lightgbm",
+            profile="features-base",
+            training_months=("2024-01",),
+            validation_months=("2024-02",),
+            max_minutes=120,
+        ),
+    )
+    pc.store._path(pc.id, req.job_id, create=True)
+    with pytest.raises(worker.DriveError, match="형식"):
+        pc.store.submit(req)
+    assert pc.store.list_jobs(pc.id) == []
