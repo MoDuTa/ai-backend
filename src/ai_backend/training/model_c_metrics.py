@@ -29,6 +29,7 @@ from ai_backend.training.inventory_benchmarks import (
     load_history,
 )
 from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, month_end
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 FLOW_TARGETS = (*TARGETS, "rental_0_60", "return_0_60")
 METRICS = (*FLOW_TARGETS, "inventory_60")
@@ -66,11 +67,13 @@ def normalize_selection_metric(metric: str = "mae") -> str:
     )
 
 
-def target_average(target_scores: Mapping, metric: str = "mae") -> float | None:
-    """Four equally weighted target scores. Missing rows or unrecorded legacy metrics are unranked."""
+def target_average(
+    target_scores: Mapping, metric: str = "mae", horizon=DEFAULT_HORIZON
+) -> float | None:
+    """Equally weighted target scores. Missing rows or unrecorded legacy metrics are unranked."""
     metric = normalize_selection_metric(metric)
     values = []
-    for key in TARGETS:
+    for key in horizon.targets:
         target = target_scores.get(key)
         if not isinstance(target, Mapping):
             return None
@@ -93,10 +96,11 @@ def rank_reports[RunId: (int, str)](
     for run_id, report in reports.items():
         if report.get("selection_unavailable_reason"):
             continue
+        horizon = PredictionHorizon(report.get("max_minutes", 60))
         overall = report.get("overall")
         if (
             isinstance(overall, Mapping)
-            and (score := target_average(overall, metric)) is not None
+            and (score := target_average(overall, metric, horizon)) is not None
         ):
             scored.append((run_id, score))
     return sorted(scored, key=lambda item: (item[1], item[0]))
@@ -137,9 +141,10 @@ def score_flows(
     db: duckdb.DuckDBPyConnection,
     source: str,
     features: ScoringFeatures,
+    horizon=DEFAULT_HORIZON,
 ) -> dict[str, StockErrors]:
-    scores = {key: StockErrors() for key in FLOW_TARGETS}
-    labels = ", ".join(f"x.target_{target}" for target in TARGETS)
+    scores = {key: StockErrors() for key in horizon.flow_metrics}
+    labels = ", ".join(f"x.target_{target}" for target in horizon.targets)
     batches = db.sql(
         f"SELECT {features.fields}, {labels} FROM read_parquet(?) x {features.joins}",
         params=[source],
@@ -151,17 +156,19 @@ def score_flows(
                 batch.column(features.count + index).to_numpy(zero_copy_only=False),
                 dtype=np.float64,
             )
-            for index, key in enumerate(TARGETS)
+            for index, key in enumerate(horizon.targets)
         }
-        for key in TARGETS:
+        for key in horizon.targets:
             add_errors(scores[key], actuals[key], estimates[key])
         for mode in ("rental", "return"):
-            first, second = f"{mode}_0_30", f"{mode}_30_60"
-            add_errors(
-                scores[f"{mode}_0_60"],
-                actuals[first] + actuals[second],
-                estimates[first] + estimates[second],
-            )
+            # 행별로 합산한 관측값과 예측값 간 오차를 계산한다. 결측은 뒤 누적 구간에도 유지된다.
+            actual = actuals[f"{mode}_0_30"]
+            prediction = estimates[f"{mode}_0_30"]
+            for start, end in horizon.intervals[1:]:
+                key = f"{mode}_{start}_{end}"
+                actual = actual + actuals[key]
+                prediction = prediction + estimates[key]
+                add_errors(scores[f"{mode}_0_{end}"], actual, prediction)
     return scores
 
 
@@ -175,7 +182,11 @@ def score_inventory(
     scores: InventoryScores,
     *,
     use_history: bool,
+    minutes: int = 60,
 ) -> None:
+    if minutes not in (60, 120):
+        raise ValueError("재고 평가는 60분 또는 120분만 지원합니다.")
+    times_filter = INVENTORY_TIMES.replace("60 minutes", f"{minutes} minutes")
     following = month_end(month)
     first = date.fromisoformat(f"{month}-01")
     times = [first, following, cutoff]
@@ -183,7 +194,7 @@ def score_inventory(
         f"""
         SELECT coalesce(sum(rows), 0), max(rows) FROM (
             SELECT count(*) AS rows
-            FROM read_parquet(?) x WHERE {INVENTORY_TIMES}
+            FROM read_parquet(?) x WHERE {times_filter}
             GROUP BY x.station_no, x.prediction_at_kst
         )
         """,
@@ -216,7 +227,7 @@ def score_inventory(
         WITH stock AS (
             SELECT station_no, observed_at_kst, max(stock_count) AS stock_count
             FROM read_parquet(?)
-            WHERE observed_at_kst >= ?::DATE AND observed_at_kst <= ?::DATE
+            WHERE observed_at_kst >= ?::DATE AND observed_at_kst <= ?::DATE + INTERVAL '{minutes - 60} minutes'
               AND observed_at_kst < ?::DATE AND stock_count >= 0
             GROUP BY station_no, observed_at_kst HAVING count(DISTINCT stock_count) = 1
         )
@@ -226,10 +237,10 @@ def score_inventory(
         JOIN stock s0 ON s0.station_no=x.station_no
             AND s0.observed_at_kst=x.prediction_at_kst
         JOIN stock s1 ON s1.station_no=x.station_no
-            AND s1.observed_at_kst=x.prediction_at_kst + INTERVAL '1 hour'
+            AND s1.observed_at_kst=x.prediction_at_kst + INTERVAL '{minutes} minutes'
         {features.joins}
         {history_join}
-        WHERE {INVENTORY_TIMES}
+        WHERE {times_filter}
         """,
         params=[
             files,
@@ -244,14 +255,11 @@ def score_inventory(
         estimates = nonnegative_estimates(features, batch)
         current = batch.column(features.count).to_numpy(zero_copy_only=False)
         actual = batch.column(features.count + 1).to_numpy(zero_copy_only=False)
-        expected = np.maximum(
-            current
-            + estimates["return_0_30"]
-            + estimates["return_30_60"]
-            - estimates["rental_0_30"]
-            - estimates["rental_30_60"],
-            0,
-        )
+        estimate = current.astype(np.float64)
+        for direction, sign in (("return", 1), ("rental", -1)):
+            for start, end in PredictionHorizon(minutes).intervals:
+                estimate += sign * estimates[f"{direction}_{start}_{end}"]
+        expected = np.maximum(estimate, 0)
         changes = batch.column(features.count + 2).to_numpy(zero_copy_only=False)
         hours = batch.column(features.count + 3).to_numpy(zero_copy_only=False)
         scores.add(current, actual, expected, changes, hours)
@@ -330,12 +338,15 @@ def evaluate_months(
     drive_root: Path | None = None,
     selection_metric: str = "mae",
     include_inventory: bool = True,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> dict:
     """Score flows for every run; tuning trials can skip inventory and its historical baselines."""
     selection_metric = normalize_selection_metric(selection_metric)
     monthly, inventory_notes = {}, []
-    totals = {key: StockErrors() for key in FLOW_TARGETS}
-    monthly_comparison, inventory_total = {}, InventoryScores()
+    totals = {key: StockErrors() for key in horizon.flow_metrics}
+    durations = horizon.inventory_minutes if include_inventory else ()
+    comparisons = {m: {} for m in durations}
+    stock_totals = {m: InventoryScores() for m in durations}
     if include_inventory and drive_root is not None:
         inventory_dir = inventory_dir or drive_root / INVENTORY_COUNTS
         rental_dir = rental_dir or drive_root / RENTAL_COUNTS
@@ -366,74 +377,85 @@ def evaluate_months(
             if callable(features):
                 folder = cache.enter_context(TemporaryDirectory(dir=scratch_root()))
                 flow_file, month_features = cache_predictions(
-                    db, Path(folder), stock_file, flow_file, features, TARGETS
+                    db, Path(folder), stock_file, flow_file, features, horizon.targets
                 )
                 stock_file = flow_file
-            scores = score_flows(db, str(flow_file), month_features)
+            scores = score_flows(db, str(flow_file), month_features, horizon)
             monthly[month] = summarize(scores)
             for key, errors in scores.items():
                 totals[key].merge(errors)
-            if not include_inventory:
-                continue
-            inventory = InventoryScores()
-            use_history = False
-            try:
-                if (
-                    inventory_dir is not None
-                    and (inventory_dir / f"{month}.parquet").is_file()
-                ):
-                    use_history = load_history(
-                        db,
-                        rental_dir,
-                        date.fromisoformat(f"{month}-01"),
-                        evidence=evidence,
+            for minutes in durations:
+                inventory = InventoryScores()
+                use_history = False
+                try:
+                    if (
+                        inventory_dir is not None
+                        and (inventory_dir / f"{month}.parquet").is_file()
+                    ):
+                        use_history = load_history(
+                            db,
+                            rental_dir,
+                            date.fromisoformat(f"{month}-01"),
+                            evidence=evidence,
+                            minutes=minutes,
+                        )
+                except (duckdb.Error, OSError, ValueError) as exc:
+                    inventory_notes.append(
+                        f"{month} 과거 대여·반납 집계를 읽지 못했습니다. {exc}"
                     )
-            except (duckdb.Error, OSError, ValueError) as exc:
-                inventory_notes.append(
-                    f"{month} 과거 대여·반납 집계를 읽지 못했습니다. {exc}"
-                )
-            try:
-                score_inventory(
-                    db,
-                    inventory_dir,
-                    stock_file,
-                    month,
-                    cutoff,
-                    month_features,
-                    inventory,
-                    use_history=use_history,
-                )
-            except (duckdb.Error, OSError) as exc:
-                inventory_notes.append(f"{month} 실측 재고를 읽지 못했습니다. {exc}")
-                # 평가는 월 단위로 완료된 결과만 사용합니다.
-                inventory = InventoryScores(candidates=inventory.candidates)
-            monthly_comparison[month] = inventory.comparison()
-            inventory_total.merge(inventory)
-            monthly[month]["inventory_60"] = inventory.model.report()
+                try:
+                    score_inventory(
+                        db,
+                        inventory_dir,
+                        stock_file,
+                        month,
+                        cutoff,
+                        month_features,
+                        inventory,
+                        use_history=use_history,
+                        minutes=minutes,
+                    )
+                except (duckdb.Error, OSError) as exc:
+                    inventory_notes.append(
+                        f"{month} 실측 재고를 읽지 못했습니다. {exc}"
+                    )
+                    # 평가는 월 단위로 완료된 결과만 사용합니다.
+                    inventory = InventoryScores(candidates=inventory.candidates)
+                comparisons[minutes][month] = inventory.comparison()
+                stock_totals[minutes].merge(inventory)
+                monthly[month][f"inventory_{minutes}"] = inventory.model.report()
     overall = summarize(totals)
-    if include_inventory:
-        overall["inventory_60"] = inventory_total.model.report()
+    for minutes, total in stock_totals.items():
+        overall[f"inventory_{minutes}"] = total.model.report()
     target_averages = {
         "overall": {
-            metric: target_average(overall, metric) for metric in SELECTION_METRICS
+            metric: target_average(overall, metric, horizon)
+            for metric in SELECTION_METRICS
         },
         "monthly": {
-            month: {metric: target_average(row, metric) for metric in SELECTION_METRICS}
+            month: {
+                metric: target_average(row, metric, horizon)
+                for metric in SELECTION_METRICS
+            }
             for month, row in monthly.items()
         },
     }
     report = {
         "monthly": monthly,
         "overall": overall,
+        "max_minutes": horizon.max_minutes,
         "target_averages": target_averages,
         "selection_metric": selection_metric,
         "selection_score": target_averages["overall"][selection_metric],
     }
     if include_inventory:
         report["inventory_notes"] = inventory_notes
-        report["inventory_comparison"] = {
+    for minutes, inventory_total in stock_totals.items():
+        report[
+            "inventory_comparison" if minutes == 60 else "inventory_comparison_120"
+        ] = {
             "history_days": HISTORY_DAYS,
-            "monthly": monthly_comparison,
+            "monthly": comparisons[minutes],
             "overall": inventory_total.comparison(),
             "periods": {
                 period: compare_methods(scores)

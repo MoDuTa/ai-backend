@@ -382,7 +382,9 @@ def evaluate_saved_model(
                     content_paths=source,
                 )
             )
-            counts = stage_month(db, source, path, month, cutoff, model.columns)
+            counts = stage_month(
+                db, source, path, month, cutoff, model.columns, horizon=model.horizon
+            )
             observed += sum(counts.values())
         if not observed:
             raise ValueError("선택한 기간에 사용할 수 있는 검증 정답이 없습니다.")
@@ -399,6 +401,7 @@ def evaluate_saved_model(
             rental_dir=rental_dir,
             drive_root=share_drive,
             selection_metric=metric,
+            horizon=model.horizon,
         )
         if target_basis is None:
             scores["selection_unavailable_reason"] = (
@@ -439,6 +442,7 @@ def evaluate_saved_model(
                 "schema_version": 1,
                 "run_id": evaluation_id,
                 "model_run_id": run.version,
+                "max_minutes": model.horizon.max_minutes,
                 "model_identity": identity,
                 "mlflow_run_id": tracking.id,
                 "operator_id": operator.id or None,

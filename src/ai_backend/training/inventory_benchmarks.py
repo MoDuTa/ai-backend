@@ -20,7 +20,19 @@ def load_history(
     before: date,
     *,
     evidence: tuple[Path, Path] | None = None,
+    minutes: int = 60,
 ) -> bool:
+    if minutes not in (60, 120):
+        raise ValueError("지원하지 않는 재고 비교 기간입니다.")
+    windows = (
+        "SELECT * FROM eligible"
+        if minutes == 60
+        else """
+        SELECT a.station_no, a.hour_start, a.net_returns + b.net_returns AS net_returns
+        FROM eligible a JOIN eligible b ON a.station_no=b.station_no
+            AND b.hour_start=a.hour_start + INTERVAL '1 hour'
+    """
+    )
     if rental_dir is None:
         return False
     since = before - timedelta(days=HISTORY_DAYS)
@@ -82,7 +94,7 @@ def load_history(
         )
         SELECT station_no, isodow(hour_start) AS weekday, hour(hour_start) AS hour,
                avg(net_returns)::DOUBLE AS net_returns
-        FROM eligible
+        FROM ({windows})
         GROUP BY station_no, weekday, hour
         """,
         params,

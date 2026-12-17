@@ -16,12 +16,12 @@ from ai_backend.training.evaluation_context import (
     comparison_context_from_references,
 )
 from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
-from ai_backend.training.model_c_data import TARGETS, parse_months, read_target_basis
+from ai_backend.training.model_c_data import parse_months, read_target_basis
 from ai_backend.training.model_c_metrics import (
-    METRICS,
     SELECTION_METRICS,
     target_average,
 )
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import Operator
 from ai_backend.training.training_settings import ALGORITHM_LABELS as ALGORITHMS
 from ai_backend.training.tuning_comparison import comparison_model
@@ -72,6 +72,10 @@ class ModelRun:
     report_fallbacks: list[tuple[Path, str]] = field(
         default_factory=list, compare=False, repr=False
     )
+
+    @property
+    def horizon(self):
+        return PredictionHorizon(self.manifest.get("max_minutes", 60))
 
     @property
     def version(self) -> str:
@@ -126,7 +130,9 @@ class ModelRun:
             "columns": self.columns,
             "training_months": self.training_months,
             "encoding": metadata,
-            "models": {target: checksum(self.files[target]) for target in TARGETS},
+            "models": {
+                target: checksum(self.files[target]) for target in self.horizon.targets
+            },
         }
         return (
             "model-"
@@ -237,7 +243,10 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
         raise ValueError("모델 피처 조합이나 컬럼 목록을 확인할 수 없습니다.")
 
     files = {}
-    for target in TARGETS:
+    targets = PredictionHorizon(manifest.get("max_minutes", 60)).targets
+    if set(manifest["models"]) != set(targets):
+        raise ValueError("예측 구간과 모델 목록이 다릅니다.")
+    for target in targets:
         filename = manifest["models"][target]
         if (
             not isinstance(filename, str)
@@ -249,7 +258,7 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
         if not path.is_file():
             raise FileNotFoundError(path)
         files[target] = path
-    if len(set(files.values())) != len(TARGETS):
+    if len(set(files.values())) != len(targets):
         raise ValueError("모델 C 정답별로 별도 모델 파일이 필요합니다.")
     suffixes = {path.suffix.lower() for path in files.values()}
     expected = next(
@@ -334,7 +343,7 @@ def saved_report(run: ModelRun) -> dict | None:
 def read_report(path: Path, profile: str) -> dict | None:
     def metric_row(row: dict) -> dict:
         metrics = {}
-        for key in METRICS:
+        for key in horizon.metric_keys:
             metric = row.get(key, {})
             samples = metric.get("samples", 0)
             if type(samples) is not int or samples < 0:
@@ -353,7 +362,9 @@ def read_report(path: Path, profile: str) -> dict | None:
     manifest_path = path.with_name("manifest.json")
     try:
         report = read_json(path)
+        horizon = PredictionHorizon(report.get("max_minutes", 60))
         result = {
+            "max_minutes": horizon.max_minutes,
             "profile": profile,
             "target_basis": read_target_basis(manifest_path),
             "overall": metric_row(report["overall"]),
@@ -368,6 +379,8 @@ def read_report(path: Path, profile: str) -> dict | None:
         return None
     if comparison := read_inventory_comparison(report.get("inventory_comparison")):
         result["inventory_comparison"] = comparison
+    if comparison := read_inventory_comparison(report.get("inventory_comparison_120")):
+        result["inventory_comparison_120"] = comparison
     reason = report.get("selection_unavailable_reason")
     if isinstance(reason, str) and reason:
         result["selection_unavailable_reason"] = reason
@@ -376,7 +389,7 @@ def read_report(path: Path, profile: str) -> dict | None:
         def averages(row: dict) -> dict:
             if result.get("selection_unavailable_reason"):
                 return dict.fromkeys(SELECTION_METRICS)
-            return {key: target_average(row, key) for key in SELECTION_METRICS}
+            return {key: target_average(row, key, horizon) for key in SELECTION_METRICS}
 
         overall = averages(result["overall"])
         result.update(

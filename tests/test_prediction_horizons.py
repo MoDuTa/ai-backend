@@ -117,9 +117,9 @@ def test_prepare_and_fit_only_selected_intervals(tmp_path, minutes, count):
             [value for i in range(count) for value in (i / count, (i + 1) / count)]
         )
         assert f"{minutes - 30}~{minutes}분 반납" in events[-1].message
-        if minutes != 60:
-            with pytest.raises(ValueError, match="성능 평가"):
-                score_model_c(data, models, threads=1)
+        scores = score_model_c(data, models, threads=1)
+        assert set(scores["overall"]) == set(data.horizon.metric_keys)
+        assert scores["overall"][f"return_0_{minutes}"]["samples"] == counts[-1]
 
 
 def test_extended_fit_rejects_incomplete_legacy_targets(tmp_path):
@@ -251,3 +251,47 @@ def test_checkpoints_from_whole_row_filter_are_not_restored(tmp_path, minutes):
         saved = current.folder
     with catboost_checkpoints(tmp_path, "retry", identity, horizon=horizon) as retry:
         assert retry.folder == saved
+
+
+def test_two_hour_inventory_and_flow_errors_are_row_sums(tmp_path):
+    from ai_backend.training.model_c_metrics import ScoringFeatures, evaluate_months
+
+    with prepare(tmp_path, 120) as data:
+        folder = tmp_path / "stock"
+        folder.mkdir()
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1"] * 3,
+                    "observed_at_kst": [datetime(2024, 2, 29, h) for h in (21, 22, 23)],
+                    "stock_count": [7, 8, 11],
+                }
+            ),
+            folder / "2024-02.parquet",
+        )
+
+        def predict(batch):
+            actual = batch.column(0).to_numpy() - 126
+            return {
+                k: actual
+                + actual * (1 if i // 2 % 2 == 0 else -1) / 2
+                + (1 if k.startswith("return") else 0)
+                for i, k in enumerate(EXPECTED)
+            }
+
+        scores = evaluate_months(
+            data.db,
+            data.validation_features,
+            data.staged,
+            ("2024-02",),
+            ScoringFeatures("x.slot_10min", "", 1, predict),
+            folder,
+            horizon=data.horizon,
+        )
+        overall = scores["overall"]
+        assert overall["rental_0_120"]["mae"] == 0
+        assert overall["rental_0_90"]["mae"] == 2.25
+        assert overall["inventory_60"]["samples"] == 2
+        assert overall["inventory_120"]["samples"] == 1
+        assert overall["inventory_120"]["mae"] == 0
+        assert scores["inventory_comparison_120"]["overall"]["candidate_samples"] == 1

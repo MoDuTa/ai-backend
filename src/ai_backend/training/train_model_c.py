@@ -59,7 +59,7 @@ from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
     prepare_model_c_data,
 )
-from ai_backend.training.prediction_horizons import DEFAULT_HORIZON
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 from ai_backend.training.random_forest_adapter import (
     fit_random_forest_regressor,
     random_forest_scoring,
@@ -305,8 +305,6 @@ def score_model_c(
     drive_root: Path | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict:
-    if data.horizon != DEFAULT_HORIZON:
-        raise ValueError("현재 성능 평가는 최대 60분 구성만 지원합니다.")
 
     def scorer(models):
         if algorithm == "catboost":
@@ -358,6 +356,7 @@ def score_model_c(
         drive_root=drive_root,
         selection_metric=selection_metric,
         include_inventory=include_inventory,
+        horizon=data.horizon,
     )
 
 
@@ -380,6 +379,7 @@ def train_model_c(
     run_id: str | None = None,
     run_title: str | None = None,
     resume: bool = False,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
     run_description: str | None = None,
     expected_datasets: dict[str, str] | None = None,
     require_tracking: bool = False,
@@ -508,6 +508,7 @@ def train_model_c(
             validation,
             threads=threads,
             expected_datasets=expected_datasets,
+            horizon=horizon,
             progress=lambda month: report(
                 Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")
             ),
@@ -808,6 +809,9 @@ def main() -> None:
     parser.add_argument(
         "--resume", action="store_true", help="조건과 체크섬이 맞는 완료 모델을 재사용"
     )
+    parser.add_argument(
+        "--max-minutes", type=int, choices=(30, 60, 90, 120), default=60
+    )
     args = parser.parse_args()
     selection = Selection(
         args.profile,
@@ -832,6 +836,7 @@ def main() -> None:
             algorithm=args.algorithm,
             run_title=args.run_title,
             resume=args.resume,
+            horizon=PredictionHorizon(args.max_minutes),
             run_description=args.run_description,
             selection_metric=args.selection_metric,
             settings=settings,

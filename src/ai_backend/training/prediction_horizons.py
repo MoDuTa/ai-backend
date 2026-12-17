@@ -60,6 +60,28 @@ class PredictionHorizon:
         return self.max_minutes - 10
 
     @property
+    def flow_metrics(self):
+        return (
+            *self.targets,
+            *(
+                f"{direction}_0_{end}"
+                for _, end in self.intervals[1:]
+                for direction in ("rental", "return")
+            ),
+        )
+
+    @property
+    def inventory_minutes(self):
+        return tuple(end for _, end in self.intervals if end % 60 == 0)
+
+    @property
+    def metric_keys(self):
+        return (
+            *self.flow_metrics,
+            *(f"inventory_{minutes}" for minutes in self.inventory_minutes),
+        )
+
+    @property
     def model_count(self) -> int:
         return len(self.targets)
 
