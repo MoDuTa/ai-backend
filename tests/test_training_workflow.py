@@ -621,6 +621,7 @@ def test_workflow_request_round_trip_preserves_legacy_default(tmp_path, minutes)
     )
     job = create_workflow(tmp_path / "jobs", request)
     stored = job.read()["request"]
+    assert {"region", "target_policy", "station_identity"}.isdisjoint(stored)
     if minutes == 60:
         assert "max_minutes" not in stored
     else:

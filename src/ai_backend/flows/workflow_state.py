@@ -92,8 +92,11 @@ class WorkflowRequest:
         return self.horizon.dataset_root(Path(self.datasets))
 
     def to_record(self) -> dict:
-        """기본 60분 요청은 예측 시간 필드가 없는 이전 버전에서도 읽을 수 있게 저장한다."""
+        """서울 요청은 지역 구분 이전의 실행기도 읽을 수 있는 형식으로 저장한다."""
         record = asdict(self)
+        if self.region == SEOUL:
+            for key in ("region", "target_policy", "station_identity"):
+                del record[key]
         if self.max_minutes == 60:
             del record["max_minutes"]
         return record

@@ -181,3 +181,11 @@ def test_daejeon_workflow_tunes_and_reuses_pinned_trial(monthly, tmp_path, monke
         == "daejeon"
     )
     assert run.tuning_validation_months == ("2025-07",)
+
+
+def test_daejeon_request_keeps_explicit_regional_keys(tmp_path):
+    request = replace(request_for(tmp_path), target_policy="C", station_identity=True)
+    record = request.to_record()
+    assert record["region"] == "daejeon"
+    assert record["target_policy"] == "C" and record["station_identity"] is True
+    assert WorkflowRequest(**record) == request
