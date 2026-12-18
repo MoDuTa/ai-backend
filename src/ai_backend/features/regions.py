@@ -4,10 +4,10 @@ import re
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
-SEOUL = "seoul"
-DAEJEON = "daejeon"
-REGIONS = Path("regions")
-REGION_ID = re.compile(r"[a-z][a-z0-9_]*")
+from ai_backend.core import paths
+from ai_backend.core.paths import DAEJEON, REGIONS, SEOUL, region_root
+
+REGION_ID = paths.REGION_ID
 REGION_LABELS = {
     SEOUL: "서울",
     "busan_gijang": "부산 기장",
@@ -29,15 +29,6 @@ NON_DATA_DIRS = {"config", "training_sets", "models", "evaluation", "metadata"}
 def regional_output(output: Path, region: str) -> Path:
     """서울 학습·검증의 features-* 검색에서 대전 결과를 분리한다."""
     return output / REGIONS / DAEJEON if region == DAEJEON else output
-
-
-def region_root(root: Path, region: str) -> Path:
-    if not REGION_ID.fullmatch(region):
-        raise ValueError(f"지역 ID 형식이 올바르지 않습니다. {region}")
-    scope = root / REGIONS / region
-    if not scope.resolve().is_relative_to(root.resolve()):
-        raise ValueError(f"지역 폴더가 공유 Drive 밖을 가리킵니다. {region}")
-    return scope
 
 
 def region_options(root: Path | None) -> dict[str, str]:

@@ -8,7 +8,8 @@ from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 
-from ai_backend.features.regions import DAEJEON, SEOUL, is_regional_source, region_root
+from ai_backend.core.paths import RegionPaths
+from ai_backend.features.regions import DAEJEON, SEOUL, is_regional_source
 from ai_backend.features.registry import (
     CATALOG_METADATA,
     CATALOG_SOURCES,
@@ -27,8 +28,9 @@ DEM = {
 
 
 def catalog_path(root, region):
-    area = region_root(root, region)
-    path = area / "config/catalog.json"
+    paths = RegionPaths(root, region)
+    area = paths.area
+    path = paths.config / "catalog.json"
     if not path.resolve().is_relative_to(area.resolve()):
         raise ValueError("지역 설정 폴더의 연결 경로를 확인하세요.")
     return path

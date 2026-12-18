@@ -7,19 +7,27 @@ from ai_backend.features.regions import regional_output, resolve_regional_input
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
 
-@pytest.mark.parametrize("minutes,part", [(30, "horizon-30m"), (60, ""), (120, "horizon-120m-v2")])
+@pytest.mark.parametrize(
+    "minutes,part", [(30, "horizon-30m"), (60, ""), (120, "horizon-120m-v2")]
+)
 def test_existing_roots_with_partial_regional_data(tmp_path, minutes, part):
     drive = tmp_path / "drive"
     area = drive / "regions/seoul"
     (area / "config").mkdir(parents=True)
     (area / "raw/bike/daily_usage").mkdir(parents=True)
     horizon = PredictionHorizon(minutes)
-    assert horizon.dataset_root(shared_training_dir(drive)) == drive / "training_sets" / part
+    assert (
+        horizon.dataset_root(shared_training_dir(drive))
+        == drive / "training_sets" / part
+    )
     assert horizon.model_root(drive) == drive / "models" / part
     daejeon = drive / "regions/daejeon"
     assert shared_training_dir(drive, "daejeon") == daejeon / "training_sets"
     local = tmp_path / "local"
-    assert regional_output(horizon.dataset_root(local), "daejeon") == local / part / "regions/daejeon"
+    assert (
+        regional_output(horizon.dataset_root(local), "daejeon")
+        == local / part / "regions/daejeon"
+    )
 
 
 def test_relocated_nationwide_user_input(tmp_path):
@@ -46,3 +54,38 @@ def test_local_settings_respect_command_line_and_environment(tmp_path, monkeypat
     assert settings.drive_root() == tmp_path / "공유"
     assert settings.drive_root(tmp_path) == tmp_path
     assert settings.tracking_dir() == tmp_path / "tracking"
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_regional_storage_roots(tmp_path, region):
+    from ai_backend.core.paths import RegionPaths
+
+    area = tmp_path / "regions" / region
+    (area / "processed").mkdir(parents=True)
+    paths = RegionPaths(tmp_path, region)
+    for name in (
+        "raw",
+        "processed",
+        "models",
+        "training_sets",
+        "config",
+        "evaluation",
+        "tuning_studies",
+    ):
+        assert getattr(paths, name) == area / name
+    assert shared_training_dir(tmp_path, region) == area / "training_sets"
+    assert (
+        PredictionHorizon(120).model_root(tmp_path, region)
+        == area / "models/horizon-120m-v2"
+    )
+    assert not paths.training_sets.exists()
+
+
+def test_existing_results_are_kept_during_input_migration(tmp_path):
+    from ai_backend.core.paths import RegionPaths
+
+    (tmp_path / "regions/seoul/processed").mkdir(parents=True)
+    (tmp_path / "training_sets").mkdir()
+    assert RegionPaths(tmp_path).training_sets == tmp_path / "training_sets"
+    with pytest.raises(ValueError):
+        RegionPaths(tmp_path, "../seoul")

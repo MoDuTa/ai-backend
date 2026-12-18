@@ -19,6 +19,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from openpyxl import load_workbook
 
+from ai_backend.core.paths import RegionPaths
 from ai_backend.features.custom_features import CUSTOM_KEY, custom_labels
 from ai_backend.features.drive_catalog import Catalog, allowed_path, read_catalog
 from ai_backend.features.monthly_quality import read_report
@@ -398,8 +399,7 @@ def discovered_entries(
 
 
 def shared_training_dir(drive_root: Path, region: str = SEOUL) -> Path:
-    parent = drive_root if region == SEOUL else region_root(drive_root, region)
-    return parent / "training_sets"
+    return RegionPaths(drive_root, region).training_sets
 
 
 def output_months(
