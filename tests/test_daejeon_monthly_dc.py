@@ -668,9 +668,31 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     horizon = PredictionHorizon(120)
     inputs = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
     assert not inputs.extended_targets and inputs.files["rentals"][0] == prebuilt
+
+    def listed():
+        return [e for e in list_datasets(drive, out, region="daejeon", horizon=horizon)
+                if e.selection_key.startswith("source:targets")]
+
+    assert listed()[0].files == (prebuilt,)
+    trips = source_path(drive, "rentals", MONTH)
+    trips.touch()
+    meta(trips.with_name("manifest.json"), range=["2025-03", MONTH])
+    assert listed()[0].files == (replacement,)
+    other = prebuilt.parents[1] / "2025-03" / prebuilt.name
+    other.parent.mkdir()
+    other.touch()
+    assert [e.files for e in listed()] == [(replacement,), (other,)]
+    other.unlink()
+    replacement.unlink()
+    inputs = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
+    assert not inputs.extended_targets and inputs.files["rentals"][0] == prebuilt
+    assert listed()[0].files == (prebuilt,)
     plan = MonthlyPipeline(drive, out, (), "daejeon", horizon=horizon)
     plan.generate(MONTH)
     assert checksum(plan.folder(MONTH) / "targets.parquet") == checksum(prebuilt)
+    with pytest.raises(ValueError, match="60분 기준 정답"):
+        build_monthly_dataset(drive, out, MONTH, (), region="daejeon", horizon=horizon, target_policy="B")
+    new.to_parquet(replacement, index=False)
     snapshots.loc[0, "model_station_id"] = "DJ_B"
     publish()
     with pytest.raises(ValueError, match="일대일"):

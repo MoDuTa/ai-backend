@@ -1004,7 +1004,7 @@ def dataset_workspace(
             available = {
                 path.parent.name
                 for entry in entries
-                if entry.selection_key == "source:targets"
+                if entry.selection_key in ("source:targets", "source:targets_120m")
                 for path in entry.files
                 if MONTH_PATTERN.fullmatch(path.parent.name)
                 and path.parent.name >= "2022-09"

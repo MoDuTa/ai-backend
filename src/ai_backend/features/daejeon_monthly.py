@@ -138,9 +138,12 @@ def recorded_months(period, last):
     return (period,)
 
 
-def augmentation_available(root, month):
+def augmentation_available(root, month, base):
+    """60분 정답과 월 경계까지 필요한 실적이 모두 있어야 증강할 수 있다."""
     import pandas as pd
 
+    if not base.is_file() or not base.with_name("manifest.json").is_file():
+        return False
     path = source_path(root, "rentals", month)
     receipt = path.with_name("manifest.json")
     if not path.is_file() or not receipt.is_file():
@@ -176,7 +179,11 @@ def discover(
         errors["stations"] = errors["srtm_elevation"] = str(exc)
         return files, errors, extended
     try:
-        extended = bool(version) and augmentation_available(root, month)
+        # 보정 대상으로 지정된 달은 보정본이 없을 때 원래 번호의 정답을 대신 쓰지 않는다.
+        base = targets
+        if version and targets.relative_to(version[-1].parent.parent).as_posix() in outputs:
+            base = source_path(root, "id_targets", month)
+        extended = bool(version) and augmentation_available(root, month, base)
         if version and (horizon.max_minutes != 120 or extended):
             # 내부 ID 보정본은 첫 60분을 고정하고, 마지막 구간은 같은 판본의 실적으로 생성한다.
             targets = corrected(targets, version, outputs)

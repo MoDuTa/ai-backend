@@ -572,6 +572,66 @@ def output_profiles(
     return profiles
 
 
+def _daejeon_long_targets(root, catalog, horizon, known):
+    """월마다 실제 사용하는 증강 기준과 사전 생성 정답을 구분한다."""
+    from ai_backend.features.daejeon_monthly import (
+        augmentation_available,
+        manifest,
+        mapping,
+    )
+
+    source = catalog.sources["targets"]
+    version = PurePosixPath(source.pattern).parent.parent
+    long = replace(
+        source, pattern=str(version.with_name(f"{version.name}_{horizon.storage_key}")
+                            / PurePosixPath(source.pattern).relative_to(version)),
+        name=f"{source.name} · 120분 사전 생성",
+        description="기록 기반 A의 0~30분, 30~60분, 60~120분 정답입니다.",
+    )
+    base = _source_entry(root, "targets", source, DAEJEON)
+    corrected = _source_entry(root, "id_targets", catalog.sources["id_targets"], DAEJEON)
+    prebuilt = _source_entry(root, "targets", long, DAEJEON)
+    for entry in (base, corrected, prebuilt):
+        known.update(entry.files)
+    identity = root / catalog.sources["station_identity"].pattern
+    if not identity.is_file():
+        return [prebuilt]
+    release = identity.parent.parent / "station_rekey_v1"
+    try:
+        outputs = mapping(manifest(release / "manifest.json"), "outputs")
+    except (OSError, ValueError, KeyError):
+        outputs = {}
+    candidates = {p.parent.name: p for p in base.files
+                  if p.relative_to(release.parent).as_posix() not in outputs}
+    candidates.update({p.parent.name: p for p in corrected.files
+                       if p.relative_to(release).as_posix() in outputs})
+    active = {}
+    for month, path in candidates.items():
+        if not MONTH_PATTERN.fullmatch(month):
+            continue
+        try:
+            if augmentation_available(root, month, path):
+                active[month] = path
+        except (OSError, ValueError, TypeError, KeyError):
+            # 목록 조회는 다른 월까지 중단하지 않는다. 생성기는 손상된 명세를 거부한다.
+            continue
+    if not active:
+        return [prebuilt]
+
+    def subset(entry, files):
+        paths = tuple(sorted(files, key=lambda p: p.parent.name))
+        start = _date_span(paths[0].parent.name)[0]
+        end = _date_span(paths[-1].parent.name)[1]
+        return replace(entry, files=paths, period=f"{start} ~ {end}")
+
+    entries = [subset(replace(base, name=f"{source.name} · 120분 증강용 60분 기준"), active.values())]
+    remaining = [p for p in prebuilt.files
+                 if MONTH_PATTERN.fullmatch(p.parent.name) and p.parent.name not in active]
+    if remaining:
+        entries.append(subset(replace(prebuilt, selection_key="source:targets_120m"), remaining))
+    return entries
+
+
 def list_datasets(
     drive_root: Path | None,
     output_dir: Path,
@@ -586,15 +646,17 @@ def list_datasets(
     if drive_root is not None:
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
+        known = set()
         for source_id, source in catalog.sources.items():
+            if region == DAEJEON and horizon.max_minutes == 120 and source_id in ("targets", "id_targets"):
+                if source_id == "targets":
+                    entries.extend(_daejeon_long_targets(drive_root, catalog, horizon, known))
+                continue
             if (
                 region == DAEJEON
                 and source_id == "targets"
                 and horizon != DEFAULT_HORIZON
-                and not (
-                    (drive_root / catalog.sources["station_identity"].pattern).is_file()
-                    and (horizon.max_minutes == 30 or (drive_root / catalog.sources["rentals"].pattern).parent.is_dir())
-                )
+                and not (drive_root / catalog.sources["station_identity"].pattern).is_file()
             ):
                 version = PurePosixPath(source.pattern).parent.parent
                 source = replace(
@@ -617,7 +679,7 @@ def list_datasets(
                     metadata_only=True,
                 )
             )
-        known = {p for entry in entries for p in entry.files}
+        known.update(p for entry in entries for p in entry.files)
         for pattern in catalog.metadata_patterns:
             known.update(drive_root.glob(_catalog_glob(pattern)))
         entries.extend(discovered_entries(drive_root, known, region))
