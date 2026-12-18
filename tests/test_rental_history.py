@@ -462,6 +462,54 @@ def test_failed_backfill_rechecks_are_bounded(tmp_path, monkeypatch):
     assert (tmp_path / plan[0][0]).is_file()
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize(
+    ("stored", "requested", "covered"),
+    [
+        ((), 0, 0),  # 상태 파일만으로는 확보되지 않는다.
+        ((0,), 1, 1),
+        ((0, 1), 2, 1),  # 같은 대여 시간대의 원본과 보완본
+        ((1,), 0, 1),  # 원본이 없어도 보완본은 남아 있다.
+    ],
+)
+def test_backfill_coverage_independent_of_retry_outcome(
+    tmp_path, monkeypatch, stored, requested, covered, deferred
+):
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    keys = list(variants(plan[0][0]))
+    existing = {keys[i] for i in stored}
+    existing.update(marker(key, "partial") for key in keys)
+    # 다른 시간대에 있는 파일은 이번 계획에 포함되지 않는다.
+    existing.add(keys[0].replace("_22.json.gz", "_21.json.gz"))
+
+    def fail(*args):
+        if deferred:
+            pytest.fail("미시도 요청이 실행됨")
+        raise SourceError("timeout")
+
+    monkeypatch.setattr(trips, "fetch", fail)
+    summary = tmp_path / "summary.json"
+    assert not realtime.collect_plan(
+        "rental_history",
+        now,
+        tmp_path,
+        existing,
+        plan,
+        summary,
+        sleep=lambda _: None,
+        until=0 if deferred else None,
+    )
+    result = json.loads(summary.read_bytes())
+    assert result["backfill_files"] == covered
+    assert result["backfill_rows"] == result["written"] == 0
+    assert result["deferred"] == ([keys[requested]] if deferred else [])
+    assert result["failed"] == (
+        [] if deferred else [{"key": keys[requested], "error": "timeout"}]
+    )
+
+
 def test_restore_existing_warning_after_report_failure(tmp_path, monkeypatch):
     from ai_backend.collection.public_status import public_run
     from ai_backend.collection.rental_backfill import marker, unreported

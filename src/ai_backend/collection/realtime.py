@@ -197,16 +197,17 @@ def collect_plan(
     retries = {}
     rental_counts = {}
     rental_quality = {}
+    request_plan = planned
     if kind == "rental_history":
         receipts = receipts or output
         existing, rental_quality, unavailable = rental_backfill.restore(
             planned, existing, output, receipts, prior
         )
         restored = sorted(rental_quality)
-        planned = list(rental_backfill.retry_plan(planned, existing))
+        request_plan = rental_backfill.retry_plan(planned, existing)
     pending = [
         (key, read)
-        for key, read in planned
+        for key, read in request_plan
         if key not in existing and not (output / key).is_file()
     ]
 
@@ -298,8 +299,14 @@ def collect_plan(
         recent = [key for key, _ in planned if "/backfill" not in key]
         summary["recent_files"] = sum(k not in missing for k in recent)
         summary["recent_rows"] = sum(rental_counts.get(k, 0) for k in recent)
-        summary["backfill_files"] = (
-            len(planned) - len(missing) - summary["recent_files"]
+        # 보완 시도가 실패하거나 미뤄져도 기존 파일은 남는다. 원래 계획의 대여 시간대별로 한 번만 센다.
+        summary["backfill_files"] = sum(
+            any(
+                path in existing or path in rental_counts
+                for path in rental_backfill.variants(key)
+            )
+            for key, _ in planned
+            if "/backfill/" in key
         )
         summary["backfill_rows"] = sum(
             v for k, v in rental_counts.items() if "/backfill" in k
