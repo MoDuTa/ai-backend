@@ -391,15 +391,14 @@ def rebuild_boundaries(db, identity, trips, work, out, changes):
     save(dest / "manifest.json", meta)
     # 전월 말의 30·60분 정답이 변경된 다음 달 위치를 참조하는 경우까지 다시 계산한다.
     for m in sorted(set(changes) | {m - 1 for m in changes}):
-        paths = [(work if h in changes else trips) / f"{h}.parquet" for h in (m, m + 1)]
+        # 다음 달의 번호 재사용 여부는 매핑 전 원본과 내부 ID로 판단한다.
+        paths = [trips / f"{h}.parquet" for h in (m, m + 1)]
         folder = target_dir / str(m)
         row, _ = targets.build_month(
-            db, str(m), *paths, trips / f"{m - 1}.parquet", folder, tm["outputs"]
+            db, str(m), *paths, trips / f"{m - 1}.parquet", folder, tm["outputs"],
+            identities=ids,
         )
         row["identity_sha256"] = checksum(identity)
-        row["excluded_changed_ids"] = (
-            meta["outputs"].get(str(m), {}).get("excluded_changed_ids", [])
-        )
         save(folder / "manifest.json", row)
         print("targets", m, row["rows"])
 

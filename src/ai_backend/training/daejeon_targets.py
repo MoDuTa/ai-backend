@@ -10,7 +10,7 @@ from ai_backend.features.daejeon_periods import SPLIT_END, split
 from ai_backend.preprocessing import daejeon_rekey as rekey
 from ai_backend.preprocessing import daejeon_rental_status as status
 from ai_backend.preprocessing.daejeon_recent_usage import validate_month
-from ai_backend.preprocessing.daejeon_targets import append_long_targets
+from ai_backend.preprocessing.daejeon_targets import append_long_targets, stage_next_station_numbers
 from ai_backend.preprocessing.tashu_10min import INTERNAL
 from ai_backend.training.daejeon_policy import BASES, WEIGHT
 from ai_backend.training.prediction_horizons import PredictionHorizon
@@ -90,17 +90,14 @@ def write_augmented(db, inputs, paths, policy, output, *, horizon=LONG_HORIZON):
     if counts[-1].stem > str(period):
         if split(counts[-1].stem) != split(str(period)):
             raise ValueError("대전 정답에 다음 분할의 기록을 사용할 수 없습니다.")
-        following = ids[period + 1]
-        same = [
-            s for s, k in current.items() if following.get(s) == k and s not in blocked
-        ]
+        stage_next_station_numbers(db, ids, period, blocked)
         # 다음 달 V4는 판정 시점이 더 늦으므로 실제 기록만 연결한다.
         db.execute(
             """INSERT INTO eligible_slots
-            SELECT station_no,bucket_start_kst,rental_count,return_count,false
-            FROM read_parquet(?) WHERE bucket_start_kst < ?::DATE + INTERVAL '110 minutes'
-            AND station_no IN (SELECT unnest(?::VARCHAR[]))""",
-            [str(counts[-1]), inputs.end, same],
+            SELECT current_no,bucket_start_kst,rental_count,return_count,false
+            FROM read_parquet(?) JOIN next_station_numbers ON station_no = next_no
+            WHERE bucket_start_kst < ?::DATE + INTERVAL '110 minutes'""",
+            [str(counts[-1]), inputs.end],
         )
     # 분할이 끝나기 전에 12시간을 채운 도시 전체 공백은 다음 달 실적에도 적용한다.
     for lo, hi in gaps:

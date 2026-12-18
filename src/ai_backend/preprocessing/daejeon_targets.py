@@ -157,6 +157,22 @@ def training_coverage(
     ]
 
 
+def stage_next_station_numbers(db, identities, period, blocked):
+    """다음 달의 실기록을 이번 달 번호로 역매핑한다. 월별 ID는 일대일 검증을 거친다."""
+    if split(str(period)) != split(str(period + 1)):
+        raise ValueError("대전 정답에 다음 분할의 기록을 사용할 수 없습니다.")
+    current = {key: number for number, key in identities[period].items() if number not in blocked}
+    aliases = {
+        number: current[key] for number, key in identities[period + 1].items()
+        if key in current
+    }
+    db.execute(
+        """CREATE OR REPLACE TEMP TABLE next_station_numbers AS
+           SELECT unnest(?::VARCHAR[]) AS next_no, unnest(?::VARCHAR[]) AS current_no""",
+        [list(aliases), list(aliases.values())],
+    )
+
+
 def build_month(
     db,
     month,
@@ -203,21 +219,23 @@ def build_month(
         this_month = identities[period]
         prior = identities.get(period - 1, {})
         changed = [s for s, key in this_month.items() if prior.get(s, key) != key]
+        if len(paths) > 1:
+            stage_next_station_numbers(db, identities, period, changed)
+            # 한 번에 변환해야 서로 번호를 맞바꾼 두 장소도 섞이지 않는다.
+            db.execute(
+                """CREATE OR REPLACE TEMP TABLE source_counts AS
+                   SELECT station_no, bucket_start_kst, rental_count, return_count
+                   FROM source_counts WHERE bucket_start_kst < ?::DATE
+                   UNION ALL
+                   SELECT current_no, bucket_start_kst, rental_count, return_count
+                   FROM source_counts JOIN next_station_numbers ON station_no = next_no
+                   WHERE bucket_start_kst >= ?::DATE""",
+                [end, end],
+            )
         db.execute(
             "DELETE FROM source_counts WHERE station_no IN (SELECT unnest(?::VARCHAR[]))",
             [changed],
         )
-        if len(paths) > 1:
-            same = [
-                s
-                for s, key in this_month.items()
-                if identities[period + 1].get(s) == key
-            ]
-            db.execute(
-                """DELETE FROM source_counts WHERE bucket_start_kst>=?::DATE
-                       AND station_no NOT IN (SELECT unnest(?::VARCHAR[]))""",
-                [end, same],
-            )
     folder.mkdir()
     target = folder / "targets.parquet"
     write_recorded_targets(db, start, end, target, horizon=horizon)

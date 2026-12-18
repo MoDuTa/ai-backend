@@ -419,3 +419,37 @@ def test_v4_gap_must_be_known_before_split(tmp_path, monkeypatch, policy, begin,
         assert key not in result.index
     else:
         assert result.loc[key, "target_return_60_120"] == 6
+
+
+@pytest.mark.parametrize("policy", ["A", "B", "C"])
+def test_next_month_uses_same_place_after_renumbering(tmp_path, monkeypatch, policy):
+    from ai_backend.preprocessing.daejeon_targets import build_month
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    ids = {m: pd.Series({"ST0007": "A"}).rename_axis("station_no")
+           for m in pd.period_range("2025-02", "2025-03", freq="M")}
+    ids[pd.Period("2025-04")] = pd.Series({"ST0007": "B", "ST0008": "A"}).rename_axis("station_no")
+
+    def bins(number, start, size, rentals):
+        return pd.DataFrame(dict(
+            station_no=number, rental_count=rentals, return_count=2,
+            bucket_start_kst=pd.date_range(start, periods=size, freq="10min"),
+        ))
+
+    frames = {
+        "2025-03": bins("ST0007", "2025-03-31 23:50", 1, 1),
+        "2025-04": pd.concat([bins("ST0007", "2025-04-01", 11, 100),
+                              bins("ST0008", "2025-04-01", 11, 1)]),
+    }
+    with duckdb.connect() as db:
+        result = augmented_example(db, tmp_path, monkeypatch, policy, ids, frames, [])
+        build_month(db, "2025-03", tmp_path / "2025-03.parquet", tmp_path / "2025-04.parquet",
+                    None, tmp_path / "long", {m: {"sha256": "test"} for m in frames},
+                    identities=ids, horizon=PredictionHorizon(120))
+    prebuilt = pd.read_parquet(tmp_path / "long/targets.parquet").set_index(
+        ["station_no", "prediction_at_kst"]
+    )
+    for frame in (result, prebuilt):
+        row = frame.loc[("ST0007", pd.Timestamp("2025-03-31 23:50"))]
+        assert [row[f"target_rental_{w}"] for w in ("0_30", "30_60", "60_120")] == [3, 3, 6]
+        assert [row[f"target_return_{w}"] for w in ("0_30", "30_60", "60_120")] == [6, 6, 12]
