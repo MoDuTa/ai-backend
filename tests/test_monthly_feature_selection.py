@@ -2071,3 +2071,135 @@ def test_default_cli_keeps_legacy_month_out_of_new_weather_profile(
     assert meta["missing_optional_groups"] == ([] if has_precipitation else ["precipitation"])
     assert meta["weather_fallback"]["policy"] == "seoul_hourly_repair_v2"
     assert profile != feature_profile(("holidays", "weather"))
+
+
+
+def test_seoul_monthly_batches_keep_order_values_and_progress(work_dir, monkeypatch):
+    drive = work_dir / "drive"
+    write_fixture(drive)
+    # 번호는 숫자가 아닌 정규화된 문자열 순서다. 기준판이 바뀌어도 같은
+    # 번호의 월 전체가 한 번만 처리되고 미적용 기준판은 분모에서 빠진다.
+    with (drive / STATION_SNAPSHOTS).open("a", encoding="utf-8") as stream:
+        stream.write(
+            "2024-04,2024-04-30,010,60,127\n"
+            "2024-04,2024-04-30,002,60,127\n"
+            "2024-05,2024-05-15,001,61,127\n"
+            "2024-05,2024-05-15,010,60,127\n"
+            "2024-05,2024-05-15,002,60,127\n"
+            "2024-06,2024-06-01,009,61,127\n"
+        )
+    groups = ("month", "season", "weekend", "holidays", "weather")
+    profile = feature_profile(groups)
+    events = []
+    outputs = []
+    for size in (100, 2):
+        monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", str(size))
+        monkeypatch.setenv("MODUTA_DUCKDB_MEMORY_LIMIT", "256MB")
+        monkeypatch.setenv("MODUTA_DUCKDB_THREADS", "1")
+        output = work_dir / str(size)
+        events.clear()
+        rows, _ = build_monthly_dataset(
+            drive,
+            output,
+            "2024-05",
+            groups,
+            progress=events.append,
+            batch_progress=events.append,
+        )
+        assert rows == 3 * 31 * 144
+        outputs.append(output / profile / "2024-05")
+
+    progress = events[
+        events.index(BuildStage.FEATURES) + 1 : events.index(BuildStage.TARGETS)
+    ]
+    assert [(e.completed, e.total) for e in progress] == [(0, 3), (2, 3), (3, 3)]
+    assert progress[1].fraction == pytest.approx(2 / 3)
+    assert "2/2 배치 완료" in progress[-1].label
+    assert events[events.index(BuildStage.QUALITY) - 1].fraction == 1
+    for name in ("features.parquet", "targets.parquet"):
+        expected, actual = [pq.read_table(folder / name) for folder in outputs]
+        assert expected.equals(actual)
+    features = pq.read_table(outputs[1] / "features.parquet")
+    assert features["station_no"].to_pylist()[:: 31 * 144] == ["1", "10", "2"]
+    assert features["nx"][15 * 144 - 1].as_py() == 60
+    assert features["nx"][15 * 144].as_py() == 61
+    reports = [read_quality(folder / "quality.json") for folder in outputs]
+    for report in reports:
+        report.pop("dataset_id")
+    assert reports[0] == reports[1]
+
+
+def test_seoul_batch_failure_never_publishes_partial_month(work_dir, monkeypatch):
+    write_fixture(work_dir)
+    monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", "1")
+    output = work_dir / "output"
+
+    def stop(event):
+        if event.completed:
+            raise OSError("배치 쓰기 중단")
+
+    with pytest.raises(OSError, match="배치 쓰기 중단"):
+        build_monthly_dataset(work_dir, output, "2024-05", (), batch_progress=stop)
+    assert not (output / feature_profile(()) / "2024-05").exists()
+    assert build_monthly_dataset(work_dir, output, "2024-05", ())[0] == 31 * 144
+
+
+def test_monthly_duckdb_config_and_invalid_settings(monkeypatch):
+    from ai_backend.duckdb_config import monthly_config, station_batch_size
+
+    monkeypatch.setenv("MODUTA_DUCKDB_MEMORY_LIMIT", "256MB")
+    monkeypatch.setenv("MODUTA_DUCKDB_THREADS", "1")
+    monkeypatch.delenv("MODUTA_STATION_BATCH_SIZE", raising=False)
+    assert station_batch_size() == 100
+    with duckdb.connect(config=monthly_config()) as db:
+        assert db.execute(
+            "SELECT current_setting('threads'), current_setting('preserve_insertion_order')"
+        ).fetchone() == (1, False)
+    for bad in ("0", "-1", "3.5", "abc"):
+        monkeypatch.setenv("MODUTA_DUCKDB_THREADS", bad)
+        monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", bad)
+        with pytest.raises(ValueError, match="MODUTA_DUCKDB_THREADS"):
+            monthly_config()
+        with pytest.raises(ValueError, match="MODUTA_STATION_BATCH_SIZE"):
+            station_batch_size()
+
+
+def test_monthly_dashboard_reports_last_batch_on_failure(work_dir, monkeypatch):
+    from ai_backend.features.station_batches import BatchProgress
+
+    drive = work_dir / "drive"
+    write_fixture(drive)
+
+    def fail(*args, progress, batch_progress, **kwargs):
+        progress(BuildStage.FEATURES)
+        batch_progress(BatchProgress(100, 205, 100))
+        raise duckdb.OutOfMemoryException("투입 메모리 부족")
+
+    monkeypatch.setattr("ai_backend.ui.data_workspace.build_monthly_dataset", fail)
+
+    def creator():
+        region = ui.select({"seoul": "서울"}, value="seoul")
+        dataset_workspace(
+            drive, work_dir / "out", region, lambda _: None, lambda *_: None
+        )
+
+    async def check_failure():
+        async with user_simulation(creator) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=30)
+            [month] = user.find(kind=ui.select, content="생성할 월").elements
+            with user:
+                month.set_value("2024-05")
+            await user.should_see(kind=ui.checkbox, content="월", retries=30)
+            [button] = user.find(kind=ui.button, content="월별 데이터셋 생성").elements
+            for _ in range(30):
+                if button.enabled:
+                    break
+                await asyncio.sleep(0.1)
+            user.find(kind=ui.button, content="월별 데이터셋 생성").click()
+            await user.should_see("피처 생성 실패", retries=30)
+            await user.should_see("대여소 100/205곳")
+            await user.should_see("투입 메모리 부족")
+            assert button.enabled
+
+    asyncio.run(check_failure())
