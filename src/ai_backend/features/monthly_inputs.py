@@ -390,6 +390,7 @@ def find_month_inputs(
     root: Path, month: str, *, custom_keys: tuple[str, ...] | None = None, region: str = SEOUL,
     check_status: bool = True,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
+    target_mode: str | None = None,
 ) -> MonthInputs:
     if not MONTH_PATTERN.fullmatch(month):
         raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
@@ -398,7 +399,9 @@ def find_month_inputs(
     if region == DAEJEON:
         from ai_backend.features.daejeon_monthly import discover
 
-        files, errors, extended = discover(root, start, custom_keys, horizon=horizon)
+        files, errors, extended = discover(
+            root, start, custom_keys, horizon=horizon, target_mode=target_mode
+        )
         return MonthInputs(
             start, end, files, custom_errors=errors, region=region, extended_targets=extended
         )

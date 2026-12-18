@@ -695,6 +695,28 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     plan = MonthlyPipeline(drive, out, (), "daejeon", horizon=horizon)
     plan.generate(MONTH)
     assert checksum(plan.folder(MONTH) / "targets.parquet") == checksum(prebuilt)
+    saved = plan.folder(MONTH) / "manifest.json"
+    record = json.loads(saved.read_text("utf8"))
+    assert record["target_mode"] == "prebuilt"
+
+    # 게시 전 60분 기준 정답이 복원되어도 이미 만든 월은 사전 생성본으로 검증한다.
+    new.to_parquet(replacement, index=False)
+    assert find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon).extended_targets
+    assert plan.prepare(MONTH) == []
+    assert plan.generate(MONTH) is None
+    del record["target_mode"]
+    saved.write_text(json.dumps(record), encoding="utf8")
+    assert plan.generate(MONTH) is None
+    original = prebuilt.read_bytes()
+    prebuilt.write_bytes(original + b"modified")
+    with pytest.raises(ValueError, match="입력 버전"):
+        plan.generate(MONTH)
+    prebuilt.write_bytes(original)
+    replacement.unlink()
+    with pytest.raises(ValueError, match="60분 기준 정답"):
+        plan.matching_sources(MONTH, {**record, "target_mode": "augmented"})
+    with pytest.raises(ValueError, match="생성 방식"):
+        plan.matching_sources(MONTH, {**record, "target_mode": "invalid"})
     with pytest.raises(ValueError, match="60분 기준 정답"):
         build_monthly_dataset(drive, out, MONTH, (), region="daejeon", horizon=horizon, target_policy="B")
     new.to_parquet(replacement, index=False)

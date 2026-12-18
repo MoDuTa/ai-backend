@@ -108,7 +108,7 @@ def corrected(path, version, outputs):
     return replacement
 
 
-def target_files(root, month, horizon: PredictionHorizon):
+def target_path(root, month, horizon: PredictionHorizon):
     targets = source_path(root, "targets", month)
     if horizon != DEFAULT_HORIZON:
         # 기존 model_c_recorded_v1은 그대로 사용하고 확장 정답은 별도 폴더에서 읽는다.
@@ -118,6 +118,11 @@ def target_files(root, month, horizon: PredictionHorizon):
             / month
             / targets.name
         )
+    return targets
+
+
+def target_files(root, month, horizon: PredictionHorizon):
+    targets = target_path(root, month, horizon)
     target_meta = targets.with_name("manifest.json")
     if not targets.is_file() or not target_meta.is_file():
         raise FileNotFoundError(
@@ -166,7 +171,8 @@ def augmentation_available(root, month, base):
 
 
 def discover(
-    root, start, requested=None, *, horizon: PredictionHorizon = DEFAULT_HORIZON
+    root, start, requested=None, *, horizon: PredictionHorizon = DEFAULT_HORIZON,
+    target_mode: str | None = None,
 ):
     month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
@@ -191,9 +197,12 @@ def discover(
     try:
         # 보정 대상으로 지정된 달은 보정본이 없을 때 원래 번호의 정답을 대신 쓰지 않는다.
         base = targets
-        if version and targets.relative_to(version[-1].parent.parent).as_posix() in outputs:
-            base = source_path(root, "id_targets", month)
-        extended = bool(version) and augmentation_available(root, month, base)
+        if target_mode != "prebuilt" and version:
+            if targets.relative_to(version[-1].parent.parent).as_posix() in outputs:
+                base = source_path(root, "id_targets", month)
+            extended = augmentation_available(root, month, base)
+        if target_mode == "augmented" and not extended:
+            raise ValueError(f"{month} 기존 증강 정답의 60분 기준 정답 또는 10분 실적이 없습니다.")
         if version and (horizon.max_minutes != 120 or extended):
             # 내부 ID 보정본은 첫 60분을 고정하고, 마지막 구간은 같은 판본의 실적으로 생성한다.
             targets = corrected(targets, version, outputs)

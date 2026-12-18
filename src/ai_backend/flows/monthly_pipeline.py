@@ -8,7 +8,7 @@ import pyarrow.parquet as pq
 
 from ai_backend.features import local_data
 from ai_backend.features.build_monthly_dataset import BuildStage, build_monthly_dataset
-from ai_backend.features.daejeon_monthly import source_path
+from ai_backend.features.daejeon_monthly import source_path, target_path
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.dataset_sharing import (
@@ -125,7 +125,35 @@ class MonthlyPipeline:
             raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
         return self.output / self.profile / month
 
-    def _inputs(self, month: str) -> MonthInputs:
+    def _target_mode(self, month: str, manifest: dict | None) -> str | None:
+        """신규 월은 자동 선택하고 재개 시에는 기존 월의 정답 출처를 유지한다."""
+        if self.region != DAEJEON or self.horizon.max_minutes != 120 or self.target_policy not in (None, "A"):
+            return None
+        if manifest is None:
+            path = self.folder(month) / "manifest.json"
+            if not path.is_file():
+                return None
+            manifest = read_report(path, preserve_io=True)
+        if "target_mode" in manifest:
+            mode = manifest["target_mode"]
+            if mode not in ("prebuilt", "augmented"):
+                raise ValueError(f"{month} 대전 120분 정답 생성 방식이 올바르지 않습니다.")
+            return mode
+
+        # 이전 명세도 실제 사용한 정답 경로로 판별한다. 해시는 matching_sources에서 재검사한다.
+        sources = {
+            item.get("path") for item in manifest.get("source_versions", [])
+            if isinstance(item, dict) and isinstance(item.get("path"), str)
+        }
+        prebuilt = target_path(self.drive, month, self.horizon)
+        if prebuilt.relative_to(self.drive).as_posix() in sources:
+            return "prebuilt"
+        if any(source_path(self.drive, key, month).relative_to(self.drive).as_posix() in sources
+               for key in ("targets", "id_targets")):
+            return "augmented"
+        raise ValueError(f"{month} 기존 학습셋의 정답 출처를 확인할 수 없습니다.")
+
+    def _inputs(self, month: str, manifest: dict | None = None) -> MonthInputs:
         inputs = find_month_inputs(
             self.drive,
             month,
@@ -133,6 +161,7 @@ class MonthlyPipeline:
             custom_keys=self.features,
             region=self.region,
             check_status=self.include_estimated_zeros,
+            target_mode=self._target_mode(month, manifest),
         )
         inputs.select_features(self.features)
         if self.region == DAEJEON:
@@ -219,7 +248,7 @@ class MonthlyPipeline:
     def matching_sources(self, month: str, manifest: dict) -> None:
         self._check_manifest(month, manifest)
         drive = self.drive
-        inputs = self._inputs(month)
+        inputs = self._inputs(month, manifest)
         if self.region == SEOUL:
             nd = nd_metadata(self.features, inputs.files)
             if nd and manifest.get("neighbor_nd") != nd:

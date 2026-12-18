@@ -619,6 +619,8 @@ def build_monthly_dataset(
                 metadata["weather_version"] = DAEJEON_WEATHER_VERSION
             metadata.update(daejeon_policy.metadata(basis))
             metadata["target_horizon_minutes"] = horizon.max_minutes
+            if policy == "A" and horizon.max_minutes == 120:
+                metadata["target_mode"] = "augmented" if extended else "prebuilt"
             metadata["target_windows"] = [f"{lo}_{hi}" for lo, hi in horizon.intervals]
             if policy != "A":
                 metadata["include_estimated_zeros"] = True
