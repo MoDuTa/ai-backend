@@ -28,6 +28,25 @@ class Usage:
             if value is not None:
                 _count(value)
 
+    @classmethod
+    def total(cls, values: tuple["Usage", ...]) -> "Usage":
+        """각 방향은 모든 값이 있어야 합산한다. 빈 목록도 미확인이다."""
+        if not values:
+            return cls()
+        rentals = returns = 0
+        for value in values:
+            rentals = (
+                None
+                if rentals is None or value.rentals is None
+                else rentals + value.rentals
+            )
+            returns = (
+                None
+                if returns is None or value.returns is None
+                else returns + value.returns
+            )
+        return cls(rentals, returns)
+
 
 @dataclass(frozen=True, slots=True)
 class StationState:
@@ -41,6 +60,9 @@ class StationState:
     recent_60m: Usage = Usage()
     pending_delivery: int | None = None
     pending_pickup: int | None = None
+    # 과거부터 최신 순서의 10분 실적. 합계만 있는 초기 상태를 임의로 역산하지 않는다.
+    usage_history: tuple[Usage, ...] = ()
+    neighbor_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _identifier(self.station_no)
@@ -49,6 +71,26 @@ class StationState:
         if type(self.operating) is not bool:
             raise ValueError("운영 여부는 bool이어야 합니다.")
         _count(self.capacity)
+        if self.usage_history:
+            history = tuple(self.usage_history)
+            if len(history) > 6 or not all(isinstance(v, Usage) for v in history):
+                raise ValueError("최근 실적은 최대 6개의 10분 구간이어야 합니다.")
+            object.__setattr__(self, "usage_history", history)
+            object.__setattr__(self, "recent_10m", history[-1])
+            object.__setattr__(
+                self,
+                "recent_30m",
+                Usage.total(history[-3:]) if len(history) >= 3 else Usage(),
+            )
+            object.__setattr__(
+                self,
+                "recent_60m",
+                Usage.total(history) if len(history) == 6 else Usage(),
+            )
+        neighbors = tuple(self.neighbor_ids)
+        if self.station_no in neighbors or len(set(neighbors)) != len(neighbors):
+            raise ValueError("이웃에 자기 자신이나 중복 대여소가 있습니다.")
+        object.__setattr__(self, "neighbor_ids", neighbors)
         # 거치대보다 자전거가 많은 지점도 실제 수량을 그대로 보존한다.
         for value in (self.inventory, self.pending_delivery, self.pending_pickup):
             if value is not None:
@@ -89,6 +131,7 @@ class NetworkSnapshot:
     by_station: Mapping[str, StationState] = field(
         init=False, repr=False, compare=False
     )
+    neighbor_10m: Mapping[str, Usage] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if (
@@ -107,10 +150,24 @@ class NetworkSnapshot:
             raise ValueError("대여소 번호가 중복되었습니다.")
         if len(center_ids) != len(centers):
             raise ValueError("센터 ID가 중복되었습니다.")
+        nearby = {}
         for station in stations:
             if station.center_id is not None and station.center_id not in center_ids:
                 raise ValueError(f"등록되지 않은 센터입니다: {station.center_id}")
+            if station.neighbor_ids:
+                if any(key not in index for key in station.neighbor_ids):
+                    raise ValueError(
+                        f"미등록 이웃 대여소가 있습니다: {station.station_no}"
+                    )
+                nearby[station.station_no] = Usage.total(
+                    tuple(
+                        index[key].recent_10m
+                        for key in station.neighbor_ids
+                        if index[key].operating
+                    )
+                )
 
         object.__setattr__(self, "stations", stations)
         object.__setattr__(self, "centers", centers)
         object.__setattr__(self, "by_station", MappingProxyType(index))
+        object.__setattr__(self, "neighbor_10m", MappingProxyType(nearby))

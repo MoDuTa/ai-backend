@@ -95,13 +95,12 @@ class Interval:
                 if observed
                 else Usage()
             )
-            # 시각이 바뀌면 이전 30·60분 합계를 재사용할 수 없다.
+            # 성공한 시민 사건만 포함한다. 차량 상하차는 재고에만 반영한다.
+            history = station.usage_history or (station.recent_10m,)
             return replace(
                 station,
                 inventory=self._stock[number],
-                recent_10m=usage,
-                recent_30m=Usage(),
-                recent_60m=Usage(),
+                usage_history=(*history[-5:], usage),
             )
 
         return NetworkSnapshot(

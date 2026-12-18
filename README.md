@@ -47,7 +47,8 @@ ai-backend/
 │  │  ├─ adapters/seoul_average.py # 서울 월별 평소 이용량의 기간 검증과 조회
 │  │  ├─ predictors.py  # 고정 수요 가상 예측기와 과거 평균 예측기
 │  │  ├─ contracts/     # 상태·예측·정책·배차·저장 규약
-│  │  └─ engine/        # 10분 단위 결정, 사건 실행과 자전거 수량 보존 검사
+│  │  └─ engine/        # 10분 단위 실적 갱신, 사건 실행과 자전거 수량 보존 검사
+│  │     └─ inventory.py # 시점별 예상 재고와 2시간 단위 최소·적정·최대 재고
 │  ├─ flows/            # Prefect 워크플로와 실행 주기
 │  │  ├─ training_pipeline.py # 정제·생성·품질·학습·검증·공유 실행
 │  │  ├─ tuning_pipeline.py   # Optuna 실행 및 Prefect 재시도
@@ -1273,7 +1274,7 @@ uv run python -m ai_backend.features.rental_windows `
 
 ## 서울 시뮬레이션 사용법
 
-서울 전역 재배치 실험은 [하루 입력과 자전거 수량 검증](docs/rebalancing/README.md#서울-하루-입력과-수량-검증), [가상 수요와 과거 평균 예측](docs/rebalancing/README.md#예측기-선택) 예제로 실행할 수 있습니다. 아래 화면은 기존 시뮬레이터를 사용합니다.
+서울 전역 재배치 실험은 [하루 입력과 자전거 수량 검증](docs/rebalancing/README.md#서울-하루-입력과-수량-검증), [예측기 선택](docs/rebalancing/README.md#예측기-선택), [예상 재고와 적정 재고 확인](docs/rebalancing/README.md#예상-재고와-적정-재고) 예제로 실행할 수 있습니다. 아래 화면은 기존 시뮬레이터를 사용합니다.
 
 대시보드에서 서울과 공유 Drive를 선택하고 **시뮬레이션**을 엽니다. **하루 재생**에서 날짜를 불러오면 실제 대여·반납 시각과 두 대여소 좌표를 지도에 표시합니다. 재생·일시정지, 시간 슬라이더와 재생 간격을 사용할 수 있습니다. 이동 표시는 출발지와 도착지를 잇는 직선 보간입니다.
 

@@ -17,6 +17,7 @@ from ..contracts import (
 )
 from .balance import BikeBalance, ConservationError, Fleet, ReturnOption
 from .events import EventQueue, EventResult, Trip, TruckCompletion
+from .inventory import InventoryPlanner, RangeProvider
 from .network import Interval
 
 STEP = timedelta(minutes=10)
@@ -45,6 +46,9 @@ class SimulationEngine:
         trips: Iterable[Trip],
         *,
         predictor: DemandPredictor | None = None,
+        safety_stock: int = 2,
+        spare_capacity: int = 2,
+        operating_ranges: RangeProvider | None = None,
         policy: MileagePolicy | None = None,
         dispatcher: DispatchPolicy | None = None,
         carry_in: Iterable[Trip] = (),
@@ -58,6 +62,7 @@ class SimulationEngine:
         self._balance = self._fleet.measure(initial)
         self._snapshot = initial
         self._predictor = predictor
+        self._planner = InventoryPlanner(safety_stock, spare_capacity, operating_ranges)
         self._policy = policy
         self._dispatcher = dispatcher
         self._observation: PolicyInput | None = None
@@ -89,7 +94,9 @@ class SimulationEngine:
                 if self._predictor is not None
                 else {}
             )
-            self._observation = PolicyInput(self.snapshot, forecasts)
+            self._observation = self._planner.observe(
+                self.snapshot, forecasts, full_plan=full_plan
+            )
         return self._observation
 
     def plan(self, actions: Mapping[str, StationAction] | None = None) -> StepPlan:

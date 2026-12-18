@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -38,13 +38,31 @@ class SeoulDay:
     affected_trips: int
     missing_history_months: tuple[str, ...]
 
-    def engine(self, *, radius_m: float = 300, **components) -> SimulationEngine:
+    def engine(
+        self, *, radius_m: float = 300, neighbor_radius_m: float = 300, **components
+    ) -> SimulationEngine:
+        # 이웃 관측 범위는 반납 재탐색 정책과 독립적이다. 같은 반경이면 계산을 공유한다.
+        options = return_options(self.locations, radius_m)
+        nearby = (
+            options
+            if neighbor_radius_m == radius_m
+            else return_options(self.locations, neighbor_radius_m)
+        )
+        stations = tuple(
+            replace(
+                station,
+                neighbor_ids=tuple(
+                    o.station_no for o in nearby.get(station.station_no, ())
+                ),
+            )
+            for station in self.initial.stations
+        )
         return SimulationEngine(
-            self.initial,
+            replace(self.initial, stations=stations),
             self.trips,
             carry_in=self.carry_in,
             external_stations=self.external,
-            return_options=return_options(self.locations, radius_m),
+            return_options=options,
             **components,
         )
 
@@ -162,7 +180,7 @@ def _midnight(drive: Path, start: datetime) -> dict[str, int]:
     }
 
 
-def _recent(drive: Path, start: datetime) -> dict[str, dict[int, tuple[int, int]]]:
+def _recent(drive: Path, start: datetime) -> dict[str, dict[int, Usage]]:
     previous = start - timedelta(hours=1)
     path = drive / "processed/bike/seoul/rental_10min" / f"{previous:%Y-%m}.parquet"
     buckets = defaultdict(dict)
@@ -180,17 +198,11 @@ def _recent(drive: Path, start: datetime) -> dict[str, dict[int, tuple[int, int]
             seconds = (start - at).total_seconds()
             if seconds % 600 or seconds in slots:
                 raise ValueError(f"직전 실적의 10분 경계 또는 중복 오류: {number} {at}")
-            if pd.notna(rentals) and pd.notna(returns):
-                slots[seconds] = (int(rentals), int(returns))
+            slots[seconds] = Usage(
+                int(rentals) if pd.notna(rentals) else None,
+                int(returns) if pd.notna(returns) else None,
+            )
     return buckets
-
-
-def _usage(slots: dict, minutes: int) -> Usage:
-    # 실적 파일에 없는 칸은 0건으로 단정하지 않는다.
-    values = [slots.get(sec) for sec in range(600, minutes * 60 + 1, 600)]
-    if None in values:
-        return Usage()
-    return Usage(sum(v[0] for v in values), sum(v[1] for v in values))
 
 
 def _rides(
@@ -285,7 +297,9 @@ def load_seoul_day(
         else:
             issues["missing_coordinates"].append(number)
         slots = recent.get(number, {})
-        if len(slots) < 6:
+        if len(slots) < 6 or any(
+            v.rentals is None or v.returns is None for v in slots.values()
+        ):
             issues["incomplete_history"].append(number)
         stations.append(
             StationState(
@@ -294,9 +308,10 @@ def load_seoul_day(
                 capacity,
                 inventory,
                 bool(valid and number not in closed),
-                _usage(slots, 10),
-                _usage(slots, 30),
-                _usage(slots, 60),
+                usage_history=tuple(
+                    slots[sec] if sec in slots else Usage()
+                    for sec in range(3600, 0, -600)
+                ),
             )
         )
     initial = NetworkSnapshot(

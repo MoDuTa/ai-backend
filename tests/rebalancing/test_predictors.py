@@ -167,6 +167,12 @@ def test_rejects_wrong_profile_period_and_evidence(tmp_path, overrides):
         load_seoul_average(tmp_path, DAY)
 
 
+def test_negative_recorded_average_is_invalid(tmp_path):
+    write_profile(tmp_path, [("1", 7, 48, 1, -1, 0)])
+    with pytest.raises(ValueError, match="음수"):
+        load_seoul_average(tmp_path, DAY)
+
+
 def test_missing_file_and_duplicate_normalized_slots(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_seoul_average(tmp_path, DAY)

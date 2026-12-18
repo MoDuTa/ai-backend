@@ -101,6 +101,11 @@ def test_seoul_full_join_as_of_midnight_and_previous_month(drive):
     result = engine.step()
     assert result.balance.total == 4 and result.balance.incoming == 0
     assert any(e.retry for e in result.events)
+    assert result.snapshot.by_station["1"].recent_30m == Usage(2, 4)
+    assert result.snapshot.by_station["1"].recent_60m == Usage(5, 10)
+    assert result.snapshot.neighbor_10m["1"] == Usage(1, 2)
+    assert inputs.engine(radius_m=0).snapshot.neighbor_10m["1"] == Usage(0, 1)
+    assert not inputs.engine(neighbor_radius_m=0).snapshot.neighbor_10m
 
 
 def test_explicit_external_and_optional_center_state(drive):

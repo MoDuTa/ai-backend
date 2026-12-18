@@ -53,6 +53,8 @@ def _rows(path: Path, day: date) -> Iterator[tuple[str, int, int, Demand]]:
                 raise ValueError(
                     f"서울 평소 이용량의 표본 수 또는 시간 키 오류: {number}"
                 )
+            if rentals < 0 or returns < 0:
+                raise ValueError(f"과거 평균 이용량이 음수입니다: {number}")
             yield _station_key(number), weekday, slot, Demand(rentals, returns)
 
 

@@ -78,6 +78,37 @@ print(short_count, long_count)
 - 예를 들어 07:10에는 07:10·07:20·07:30 세 칸을 더해 첫 구간을 만들고, 07:40·07:50·08:00 세 칸을 더해 둘째 구간을 만듭니다. 2시간마다 수행하는 전체 계획은 그다음 여섯 칸의 합도 반환합니다. 대여와 반납은 각각 소수점을 유지합니다.
 - 앞 여섯 칸 중 평균이 하나라도 없으면 해당 대여소의 키를 생략합니다. 뒤 여섯 칸만 불완전하면 앞의 두 구간을 유지하고 `last_60m=None`으로 둡니다. 표본이 있는 0건은 유효합니다. 표본이 없는 칸을 다른 지점의 평균이나 0건으로 대체하지 않습니다.
 
+## 예상 재고와 적정 재고
+
+정책은 `engine.observe()`에서 각 대여소의 현재 재고, 30·60분 예상 재고, 유효한 재고 기준과 산출 상태를 읽습니다. [재고 계산 모듈](../../src/ai_backend/rebalancing/engine/inventory.py)은 짝수 시각 정각에 120분 전망까지 사용해 2시간 동안 유지할 기준을 계산합니다. 아래 예제에서는 30분 뒤 1대가 부족할 것으로 예상하지만 현재 재고는 대여·반납이나 차량 작업이 완료될 때까지 2대입니다.
+
+```python
+from datetime import datetime, timedelta, timezone
+
+from ai_backend.rebalancing.contracts import (
+    Demand, InventoryProjection, InventoryRange, NetworkSnapshot, StationForecast, StationState,
+)
+from ai_backend.rebalancing.engine import SimulationEngine
+from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+at = datetime(2025, 2, 12, 8, tzinfo=timezone(timedelta(hours=9)))
+state = NetworkSnapshot(at, (StationState("102", None, 20, 2, True),))
+forecast = StationForecast(Demand(3, 0), Demand(0, 2), Demand(0, 4))
+engine = SimulationEngine(state, [], predictor=FixedDemandPredictor(forecast))
+obs = engine.observe()
+assert obs.projections["102"] == InventoryProjection(-1, 1, 5)
+assert obs.ranges["102"] == InventoryRange(5, 10, 15)
+assert obs.snapshot.by_station["102"].inventory == 2
+engine.step()
+assert engine.observe().ranges == obs.ranges
+assert engine.observe().projections["102"].after_120m is None
+```
+
+- **전망** — 현재 재고에 각 시점까지의 누적 반납량을 더하고 누적 대여량을 뺍니다. 예측한 이용 건수의 음수는 0으로 제한합니다. 소수와 예상 재고의 부호는 그대로 유지합니다. 차량 배정량은 예상 재고에 미리 넣지 않습니다.
+- **기준** — `safety_stock`과 `spare_capacity`의 기본값은 각각 2대입니다. [재고 산식](../../RF.md#적정-재고와-배차)으로 산출한 값은 다음 전체 계획 때 교체합니다. `operating_ranges(snapshot)`을 주입하면 매 단계 유효한 운영 기준을 `{대여소 번호: InventoryRange}`로 제공할 수 있습니다. 거치대 수를 넘는 기준은 사용하지 않습니다.
+- **산출 상태** — `obs.range_status`는 운영 기준 적용(`operating`), 모의 기준 적용(`computed`), 초기화 불가(`unavailable`), 전체 계획 대기(`waiting_for_plan`), 전체 계획 시 예측 부재(`missing_forecast`), 120분 전망 누락(`missing_120m`), 최소가 최대보다 큰 경우(`infeasible`)를 구분합니다. 기준이 없으면 `ranges`에서 해당 키를 생략합니다. 현재 전망은 `projections`에서 별도로 확인합니다.
+- **시민 실적** — 직전 10·30·60분은 결정 시각 직전까지 성공한 대여·반납만 집계합니다. 전날의 10분 실적부터 시작해 최대 여섯 칸을 유지하며 누락된 방향은 미확인으로 남깁니다. `snapshot.neighbor_10m`은 주변 운영 지점의 직전 10분 합계입니다. 서울의 `neighbor_radius_m` 기본값은 300m이며 반납 재탐색 반경과 독립적으로 바꿀 수 있습니다. 자기 자신을 제외하고, 이웃이 없으면 키를 생략합니다.
+
 ## 두 구간 실행 예제
 
 프로젝트 루트에서 `uv run --locked python`으로 Python을 열어 실행할 수 있습니다. 08:10에 002번 대여소로 반납된 자전거가 같은 시각에 다시 대여되는 예입니다.
@@ -114,7 +145,7 @@ assert [(e.before, e.after) for e in second.events] == [(0, 1), (1, 0)]
 
 대여 요청은 최초 한 번 정렬합니다. 이후 성공한 대여의 반납과 차량 작업을 우선순위 큐에 넣습니다. 같은 시각에는 반납 → 차량 상하차 → 대여 순서로, 같은 종류는 문자열 ID 순으로 처리합니다. 0초 운행은 대여가 성공한 직후에만 반납할 수 있습니다. 동일한 운행 ID나 차량 완료 ID의 재전송은 한 번만 반영하며, 같은 ID로 내용이 바뀌면 거부합니다.
 
-**현재 모의 규칙과 한계** — 거치대 수 이상이면 추가 반납이나 순증 배치를 막고 기존 초과 재고는 보존합니다. 차량 작업은 대여소와 센터 총량을 검사하며 차량별 경로·적재 제약은 후속 단계입니다. 새 상태에는 직전 10분의 성공한 시민 이용량을 기록하고, 30·60분 집계는 이전 값을 재사용하지 않고 미확인으로 둡니다.
+**현재 모의 규칙과 한계** — 거치대 수 이상이면 추가 반납이나 순증 배치를 막고 기존 초과 재고는 보존합니다. 차량 작업은 대여소와 센터 총량을 검사하며 차량별 경로·적재 제약은 후속 단계입니다.
 
 ## 한 번의 결정에서 주고받는 값
 

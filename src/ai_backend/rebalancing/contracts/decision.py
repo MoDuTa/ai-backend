@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 from math import isfinite
 from types import MappingProxyType
 
@@ -18,8 +18,11 @@ class Demand:
 
     def __post_init__(self) -> None:
         for value in (self.rentals, self.returns):
-            if type(value) not in (int, float) or not isfinite(value) or value < 0:
-                raise ValueError("예상 이용량은 유한한 0 이상의 수여야 합니다.")
+            if type(value) not in (int, float) or not isfinite(value):
+                raise ValueError("예상 이용량은 유한한 수여야 합니다.")
+        # 회귀 출력의 음수 건수만 보정한다. 예상 재고는 고갈 위험을 나타내므로 자르지 않는다.
+        object.__setattr__(self, "rentals", max(0, self.rentals))
+        object.__setattr__(self, "returns", max(0, self.returns))
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,19 +54,42 @@ class InventoryRange:
 
 
 @dataclass(frozen=True, slots=True)
+class InventoryProjection:
+    """현재 재고에 시민의 누적 순유입만 반영한 예상 재고(대)."""
+
+    after_30m: float
+    after_60m: float
+    after_120m: float | None = None
+
+
+class RangeStatus(StrEnum):
+    OPERATING = "operating"
+    COMPUTED = "computed"
+    UNAVAILABLE = "unavailable"
+    WAITING_FOR_PLAN = "waiting_for_plan"
+    MISSING_FORECAST = "missing_forecast"
+    MISSING_120M = "missing_120m"
+    INFEASIBLE = "infeasible"
+
+
+@dataclass(frozen=True, slots=True)
 class PolicyInput:
     """예측 또는 재고 기준이 없는 지점은 해당 매핑에서만 생략한다."""
 
     snapshot: NetworkSnapshot
     forecasts: Mapping[str, StationForecast]
     ranges: Mapping[str, InventoryRange] = field(default_factory=dict)
+    projections: Mapping[str, InventoryProjection] = field(default_factory=dict)
+    range_status: Mapping[str, RangeStatus] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        forecasts, ranges = dict(self.forecasts), dict(self.ranges)
-        for values, expected in (
-            (forecasts, StationForecast),
-            (ranges, InventoryRange),
+        for name, expected in (
+            ("forecasts", StationForecast),
+            ("ranges", InventoryRange),
+            ("projections", InventoryProjection),
+            ("range_status", RangeStatus),
         ):
+            values = dict(getattr(self, name))
             for station_no, value in values.items():
                 if station_no not in self.snapshot.by_station:
                     raise ValueError(
@@ -73,8 +99,7 @@ class PolicyInput:
                     raise TypeError(
                         f"{station_no}의 {expected.__name__} 입력을 확인하세요."
                     )
-        object.__setattr__(self, "forecasts", MappingProxyType(forecasts))
-        object.__setattr__(self, "ranges", MappingProxyType(ranges))
+            object.__setattr__(self, name, MappingProxyType(values))
 
 
 class Mileage(Enum):
