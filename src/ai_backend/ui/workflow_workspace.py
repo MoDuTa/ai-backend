@@ -36,7 +36,7 @@ from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
 STATES = {
     "pending": "대기",
     "running": "실행 중",
-    "stopping": "정지 요청 중",
+    "stopping": "중지 예약 중",
     "stopped": "정지 완료",
     "interrupted": "실행 중단 · 이어 실행 가능",
     "completed": "완료",
@@ -58,14 +58,14 @@ def stop_feedback(
     if status == "stopped":
         return "정지 완료"
     if status == "stopping" and active:
-        return "정지 요청 접수" if accepted else "이미 정지 요청 처리 중"
+        return "작업 중지 예약 완료" if accepted else "이미 중지가 예약되었습니다."
     if status == "completed":
         return "이미 실행이 완료되었습니다."
     if status == "running" and active and publishing and accepted is False:
         return "최종 게시가 시작되어 정지할 수 없습니다."
     if not active or status != "running":
         return "현재 정지할 수 없는 실행입니다."
-    return "정지 요청 실패"
+    return "중지 예약 실패"
 
 
 def stage_title(key: str) -> str:
@@ -212,7 +212,7 @@ def workflow_workspace(
             with ui.row().classes("w-full items-center justify-between gap-2"):
                 state = ui.label().classes("font-semibold break-all")
                 stop = (
-                    ui.button("안전 정지", icon="stop_circle")
+                    ui.button("작업 중지 예약", icon="stop_circle")
                     .props("outline no-caps")
                     .disable()
                 )
@@ -222,7 +222,7 @@ def workflow_workspace(
                     .disable()
                 )
             ui.label(
-                "현재 단계·모델·Trial·검증 월을 마친 뒤 정지합니다. 강제 종료하면 저장 전 작업은 다시 실행될 수 있습니다."
+                "중지를 예약하면 현재 단계·모델·Trial·검증 월을 마친 뒤 멈춥니다. 강제 종료하면 저장 전 작업은 다시 실행될 수 있습니다."
             ).classes("subtle")
             stop_note = (
                 ui.label().props('role="status" aria-live="polite"').classes("subtle")
@@ -519,7 +519,7 @@ def workflow_workspace(
             stop_result = (job.id, attempt, accepted, None)
             draw()
             if last_record is None:
-                stop_note.set_text("정지 요청 실패 · 서버 상태를 확인할 수 없습니다.")
+                stop_note.set_text("중지 예약 실패 · 서버 상태를 확인할 수 없습니다.")
 
     stop.on(
         "click",

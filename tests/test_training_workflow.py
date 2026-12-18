@@ -898,12 +898,12 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                 refresh.click()
                 await user.should_see("실행 중 · 실행 1회")
                 assert not button.enabled
-                user.find(kind=ui.button, content="안전 정지").click()
-                await user.should_see("정지 요청 중")
+                user.find(kind=ui.button, content="작업 중지 예약").click()
+                await user.should_see("중지 예약 중")
                 assert job.stopping() and not button.enabled
-                await user.should_see("정지 요청 접수")
+                await user.should_see("작업 중지 예약 완료")
                 await user.open("/")
-                await user.should_see("정지 요청 중")
+                await user.should_see("중지 예약 중")
                 assert not executions
                 [button] = user.find(kind=ui.button, content="이어 실행").elements
                 refresh = user.find(kind=ui.button, content="실행 기록 새로고침")
@@ -912,7 +912,7 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                 job.update(status="running", attempt=1)
                 refresh.click()
                 await user.should_see("실행 중 · 실행 1회")
-                stop_btn = user.find(kind=ui.button, content="안전 정지")
+                stop_btn = user.find(kind=ui.button, content="작업 중지 예약")
                 job.update(status="running", attempt=2)
                 stop_btn.click()
                 await user.should_see("실행 중 · 실행 2회")
@@ -927,10 +927,10 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                 )
 
                 # 최신 실행(2회)이 서버에 이미 반영된 뒤에도 브라우저의 이전 시도(1회) 클릭은 거부된다.
-                [stop_el] = user.find(kind=ui.button, content="안전 정지").elements
+                [stop_el] = user.find(kind=ui.button, content="작업 중지 예약").elements
                 assert stop_el.props.get("data-workflow-id") == job.id
                 assert stop_el.props.get("data-attempt") == "2"
-                user.find(kind=ui.button, content="안전 정지").trigger(
+                user.find(kind=ui.button, content="작업 중지 예약").trigger(
                     "click", args={"job_id": job.id, "attempt": "1"}
                 )
                 await asyncio.sleep(0.05)
@@ -946,7 +946,7 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                 assert stop_el.enabled
 
                 # 다른 워크플로우 ID로 들어온 지연 클릭도 현재 실행을 정지하지 않는다.
-                user.find(kind=ui.button, content="안전 정지").trigger(
+                user.find(kind=ui.button, content="작업 중지 예약").trigger(
                     "click",
                     args={
                         "job_id": "workflow-20240101-000000-00000000",
@@ -957,9 +957,9 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                 assert job.read()["status"] == "running"
 
                 # 최신 실행(2회)에 대한 정지 요청은 정상 수락된다.
-                user.find(kind=ui.button, content="안전 정지").click()
-                await user.should_see("정지 요청 중 · 실행 2회")
-                await user.should_see("정지 요청 접수")
+                user.find(kind=ui.button, content="작업 중지 예약").click()
+                await user.should_see("중지 예약 중 · 실행 2회")
+                await user.should_see("작업 중지 예약 완료")
                 assert job.stopping()
                 assert "data-attempt" not in stop_el.props
 
@@ -967,14 +967,14 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                 job.update(status="running", attempt=3, publishing=False)
                 refresh.click()
                 await user.should_see("실행 중 · 실행 3회")
-                await user.should_not_see("정지 요청 접수")
+                await user.should_not_see("작업 중지 예약 완료")
                 await user.should_not_see(
                     "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다."
                 )
 
                 # 최종 게시가 시작된 뒤 도착한 정지 클릭은 거부되고 버튼이 비활성화된다.
                 job.update(status="running", attempt=3, publishing=True)
-                user.find(kind=ui.button, content="안전 정지").click()
+                user.find(kind=ui.button, content="작업 중지 예약").click()
                 await user.should_see("최종 게시가 시작되어 정지할 수 없습니다.")
                 assert not stop_el.enabled
                 assert "data-attempt" not in stop_el.props
@@ -989,12 +989,12 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
 @pytest.mark.parametrize(
     ("accepted", "status", "active", "stale_attempt", "publishing", "message"),
     [
-        (True, "stopping", True, False, False, "정지 요청 접수"),
-        (False, "stopping", True, False, False, "이미 정지 요청 처리 중"),
+        (True, "stopping", True, False, False, "작업 중지 예약 완료"),
+        (False, "stopping", True, False, False, "이미 중지가 예약되었습니다."),
         (True, "stopped", False, False, False, "정지 완료"),
         (False, "completed", False, False, False, "이미 실행이 완료되었습니다."),
         (False, "running", False, False, False, "현재 정지할 수 없는 실행입니다."),
-        (None, "running", True, False, False, "정지 요청 실패"),
+        (None, "running", True, False, False, "중지 예약 실패"),
         (
             False,
             "running",
@@ -1003,7 +1003,7 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
             True,
             "최종 게시가 시작되어 정지할 수 없습니다.",
         ),
-        (None, "running", True, False, True, "정지 요청 실패"),
+        (None, "running", True, False, True, "중지 예약 실패"),
         (
             False,
             "running",

@@ -241,6 +241,8 @@ def test_run_stage_converts_only_transient_io_errors_while_stopping(tmp_path):
 
 
 def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch):
+    import json
+
     from prefect.testing.utilities import prefect_test_harness
     from test_training_workflow import write_workflow_inputs
 
@@ -335,7 +337,10 @@ def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch
         from pathlib import Path
 
         locked = validation / "2024-06.partial.json"
-        locked.write_bytes((validation / "2024-06.json").read_bytes())
+        record = json.loads((validation / "2024-06.json").read_bytes())
+        identity = record["payload"]["identity"]
+        checkpoint = MonthlyCheckpoint(validation, identity["model"], lambda: None)
+        checkpoint.save("2024-06", identity, {}, {}, partial=True)
         unlink = Path.unlink
 
         def busy(path, *args, **kwargs):

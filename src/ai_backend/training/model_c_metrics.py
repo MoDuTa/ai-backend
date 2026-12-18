@@ -33,8 +33,8 @@ from ai_backend.training.monthly_checkpoint import (
     InventorySnapshot,
     MonthlyCheckpoint,
     directory_files,
-    history_months,
     inventory_inputs,
+    stage_inventory_inputs,
 )
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
@@ -489,13 +489,12 @@ def evaluate_months(
             if not inputs.get("stock"):
                 stock_dir = None
             require_next_stock = inputs.get("next") is not None
-            if rental_dir is not None:
-                selected_files = tuple(
-                    rental_dir / f"{key}.parquet"
-                    for key in history_months(month)
-                    if inputs.get(key)
-                )
         with ExitStack() as cache:
+            if identity is not None and stock_dir is not None:
+                folder = cache.enter_context(TemporaryDirectory(dir=scratch_root()))
+                stock_dir, selected_files, evidence = stage_inventory_inputs(
+                    Path(folder), month, stock_dir, rental_dir, evidence, inputs
+                )
             month_features = features
             stock_file, flow_file = inventory_features[month], staged[month]
             if callable(features):

@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import shutil
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import date, timedelta
@@ -110,6 +111,31 @@ def inventory_inputs(
     return inputs
 
 
+def stage_inventory_inputs(folder, month, stock, history, evidence, inputs):
+    """Read only verified private copies throughout this month's scoring."""
+
+    def copy(source, group, key):
+        target = folder / group / source.name
+        target.parent.mkdir(exist_ok=True)
+        shutil.copyfile(source, target)
+        if checksum(target) != inputs[key]:
+            raise ValueError(f"검증 자료 복사 중 내용이 변경되었습니다. {source.name}")
+        return target
+
+    local = copy(stock / f"{month}.parquet", "stock", "stock").parent
+    if inputs.get("next"):
+        copy(stock / f"{month_end(month):%Y-%m}.parquet", "stock", "next")
+    files = tuple(
+        copy(history / f"{key}.parquet", "history", key)
+        for key in history_months(month)
+        if inputs.get(key)
+    )
+    selected = None
+    if files and evidence:
+        selected = tuple(copy(path, "evidence", path.name) for path in evidence)
+    return local, files, selected
+
+
 def errors(values):
     return {key: StockErrors(**row) for key, row in values.items()}
 
@@ -141,8 +167,8 @@ class MonthlyCheckpoint:
 
     def identity(self, month, months, horizon, metric, inputs):
         return {
-            # v2 재고 통계는 계산 중 누락된 입력을 정상으로 저장했을 수 있다.
-            "version": 3 if "stock" in inputs else 2,
+            # v4부터 검증된 사본으로 재고 통계를 계산한다.
+            "version": 4 if "stock" in inputs else 2,
             "model": self.model,
             "month": month,
             "months": list(months),
@@ -198,24 +224,45 @@ class MonthlyCheckpoint:
                         f"{month} 검증에 사용한 수집 근거 파일에 접근할 수 없습니다. {name}"
                     )
 
-    def _read_payload(self, path: Path) -> dict | None:
+    def _read_payload(self, path: Path, *, strict=False) -> dict | None:
         if not direct_path(self.root.parent, path):
+            if strict:
+                raise OSError(f"검증 기록 경로에 링크가 있습니다. {path.name}")
             return None
         try:
             record = json.loads(path.read_bytes())
             payload = record["payload"]
             if record["sha256"] != digest(payload):
-                return None
-            return payload
-        except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
+                raise ValueError("checksum")
+            status = payload.get("status")
+            if strict and (
+                not isinstance(payload["identity"]["inputs"], dict)
+                or payload["identity"]["month"] != path.name.split(".")[0]
+            ):
+                raise ValueError("identity")
+        except FileNotFoundError:
             return None
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            if strict:
+                raise ValueError(
+                    f"검증 기록 손상 · {path.name} · 정상 기록을 복원하거나 입력 확인 후 새 실행을 시작하세요."
+                ) from exc
+            return None
+
+        expected = "partial" if path.name.endswith(".partial.json") else "completed"
+        if status != expected:
+            raise ValueError(
+                f"검증 기록 손상 · {path.name} · 파일명과 저장 상태가 일치하지 않습니다."
+            )
+        return payload
 
     def load(self, month, identity):
         target = self.root / f"{month}.json"
         partial = self.root / f"{month}.partial.json"
         # 재고 없이 완료한 뒤 새 재고로 재검증하다 실패하면 두 기록이 공존한다.
         # 이전 완료 결과가 일치해도 재검증에서 확인한 파일의 유실을 먼저 검사한다.
-        partial_payload = self._read_payload(partial)
+        strict = "stock" in identity.get("inputs", {})
+        partial_payload = self._read_payload(partial, strict=strict)
         if partial_payload is not None:
             try:
                 if partial_payload.get("status") == "partial":
@@ -224,7 +271,7 @@ class MonthlyCheckpoint:
                     )
             except (ValueError, KeyError, TypeError, AttributeError):
                 pass
-        payload = self._read_payload(target)
+        payload = self._read_payload(target, strict=strict)
         if payload is not None:
             try:
                 if payload["status"] == "completed":
