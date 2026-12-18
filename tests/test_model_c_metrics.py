@@ -748,11 +748,41 @@ def test_confirmed_stock_disappearing_during_scoring_blocks_completion(
         assert (cp.root / f"{month}.partial.json").is_file()
 
 
-@pytest.mark.parametrize("minutes", [60, 120])
-def test_resume_requires_next_month_stock_used_at_month_end(
-    tmp_path, minutes, monkeypatch
-):
-    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+@pytest.mark.parametrize("change", ["history", "evidence", "deselected", "added"])
+def test_shared_history_snapshot(tmp_path, change):
+    from ai_backend.training.monthly_checkpoint import (
+        InventorySnapshot,
+        inventory_inputs,
+    )
+
+    stock = tmp_path / "stock"
+    history = tmp_path / "history"
+    stock.mkdir()
+    history.mkdir()
+    for month in ("2024-03", "2024-04"):
+        (stock / f"{month}.parquet").write_bytes(b"stock")
+    feb = history / "2024-02.parquet"
+    feb.write_bytes(b"history")
+    evidence = (tmp_path / "operations", tmp_path / "coverage")
+    for path in evidence:
+        path.write_bytes(b"original")
+    snapshot = InventorySnapshot()
+
+    def capture(month, selected):
+        return inventory_inputs(
+            month, date(2024, 5, 1), stock, history, selected, snapshot=snapshot
+        )
+
+    capture("2024-03", None if change == "added" else evidence)
+    if change == "history":
+        feb.write_bytes(b"changed")
+    if change == "evidence":
+        evidence[0].write_bytes(b"changed")
+    with pytest.raises(ValueError, match="변경"):
+        capture("2024-04", None if change == "deselected" else evidence)
+
+
+def month_boundary_inputs(tmp_path, minutes):
     from ai_backend.training.prediction_horizons import PredictionHorizon
 
     horizon = PredictionHorizon(minutes)
@@ -792,6 +822,109 @@ def test_resume_requires_next_month_stock_used_at_month_end(
         1,
         lambda batch: {key: np.zeros(batch.num_rows) for key in horizon.targets},
     )
+    return files, scoring, stock, horizon
+
+
+@pytest.mark.parametrize("change", ["replace", "remove", "after_score"])
+def test_validation_input_consistency(tmp_path, monkeypatch, change):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "r1"}, lambda: None)
+    april = stock / "2024-04.parquet"
+    hidden = tmp_path / "hidden.parquet"
+
+    def progress(month):
+        if month == "2024-04":
+            april.rename(hidden)
+            if change == "replace":
+                table = pq.read_table(hidden)
+                pq.write_table(
+                    table.set_column(2, "stock_count", pa.array([9, 5])), april
+                )
+
+    original = metrics.score_inventory
+
+    def remove_after_score(*args, **kwargs):
+        original(*args, **kwargs)
+        april.rename(hidden)
+
+    with duckdb.connect() as db:
+
+        def run(checkpoint, callback=None):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                checkpoint=checkpoint,
+                horizon=horizon,
+                progress=callback,
+            )
+
+        with monkeypatch.context() as scoped:
+            if change == "after_score":
+                scoped.setattr(metrics, "score_inventory", remove_after_score)
+            with pytest.raises(ValueError, match="변경"):
+                run(cp, progress)
+        assert not (cp.root / "2024-04.json").exists()
+        if change == "after_score":
+            assert (cp.root / "2024-03.partial.json").is_file()
+            assert not (cp.root / "2024-03.json").exists()
+        if change != "replace":
+            with pytest.raises(OSError, match="2024-04"):
+                run(cp)
+            hidden.rename(april)
+        assert run(cp) == run(None)
+
+
+@pytest.mark.parametrize("changed_month", ["2024-03", "2024-04"])
+def test_cached_month_inputs_checked_until_final_result(tmp_path, changed_month):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "cached"}, lambda: None)
+    path = stock / files[changed_month].name
+    hidden = tmp_path / "hidden.parquet"
+
+    def progress(month):
+        if month == "2024-04":
+            path.rename(hidden)
+
+    with duckdb.connect() as db:
+
+        def run(callback=None):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                checkpoint=cp,
+                horizon=horizon,
+                progress=callback,
+            )
+
+        expected = run()
+        before = {p: p.read_bytes() for p in cp.root.iterdir()}
+        with pytest.raises(ValueError, match="변경"):
+            run(progress)
+        assert {p: p.read_bytes() for p in cp.root.iterdir()} == before
+        hidden.rename(path)
+        assert run() == expected
+
+
+@pytest.mark.parametrize("minutes", [60, 120])
+def test_resume_requires_next_month_stock_used_at_month_end(
+    tmp_path, minutes, monkeypatch
+):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, minutes)
     root = tmp_path / "validation"
     march = root / "2024-03.json"
 

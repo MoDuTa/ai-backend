@@ -46,18 +46,48 @@ def history_months(month: str):
         cursor = month_end(key)
 
 
-def inventory_inputs(month, cutoff, inventory_dir, rental_dir, evidence=None):
+def _file_version(path: Path):
+    names = directory_files(path.parent)
+    return checksum(path) if names is not None and path.name in names else None
+
+
+class InventorySnapshot:
+    """One evaluation, including months restored from completed checkpoints."""
+
+    def __init__(self):
+        self.versions: dict[Path, str | None] = {}
+        self.evidence_selections = set()
+
+    def observe(self, path, version):
+        # The same stock file can be both 'next' and 'stock'.
+        if self.versions.setdefault(path, version) != version:
+            raise ValueError(f"검증 중 입력 자료가 변경되었습니다. {path.name}")
+
+    def check_evidence(self, evidence):
+        self.evidence_selections.add(evidence)
+        if len(self.evidence_selections) > 1:
+            raise ValueError("검증 중 수집 근거 선택이 변경되었습니다.")
+
+    def verify(self, evidence):
+        if self.evidence_selections:
+            self.check_evidence(evidence)
+        for path, version in self.versions.items():
+            if _file_version(path) != version:
+                raise ValueError(f"검증 중 입력 자료가 변경되었습니다. {path.name}")
+
+
+def inventory_inputs(
+    month, cutoff, inventory_dir, rental_dir, evidence=None, *, snapshot=None
+):
     """Hash exactly the stock, history and evidence selected for this month."""
     inputs = {}
     if inventory_dir is None:
         return inputs
 
     def fingerprint(key, path):
-        names = directory_files(path.parent)
-        if names is not None and path.name in names:
-            inputs[key] = checksum(path)
-        else:
-            inputs[key] = None
+        inputs[key] = _file_version(path)
+        if snapshot is not None:
+            snapshot.observe(path, inputs[key])
 
     fingerprint("stock", inventory_dir / f"{month}.parquet")
     if inputs["stock"] is None:
@@ -70,9 +100,13 @@ def inventory_inputs(month, cutoff, inventory_dir, rental_dir, evidence=None):
         for key in history_months(month):
             fingerprint(key, rental_dir / f"{key}.parquet")
             has_history |= inputs[key] is not None
+        if has_history and snapshot is not None:
+            snapshot.check_evidence(evidence)
         if evidence and has_history:
             for path in evidence:
                 inputs[path.name] = checksum(path)
+                if snapshot is not None:
+                    snapshot.observe(path, inputs[path.name])
     return inputs
 
 

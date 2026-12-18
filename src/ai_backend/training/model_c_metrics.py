@@ -30,6 +30,7 @@ from ai_backend.training.inventory_benchmarks import (
 )
 from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, month_end
 from ai_backend.training.monthly_checkpoint import (
+    InventorySnapshot,
     MonthlyCheckpoint,
     directory_files,
     history_months,
@@ -453,6 +454,7 @@ def evaluate_months(
             )
             candidates = (operations, coverage)
     cutoff = month_end(months[-1])
+    snapshot = InventorySnapshot() if checkpoint and durations else None
     seen = set()
 
     def selection():
@@ -570,7 +572,14 @@ def evaluate_months(
         directories, evidence = selection()
         if checkpoint:
             inputs = (
-                inventory_inputs(month, cutoff, inventory_dir, rental_dir, evidence)
+                inventory_inputs(
+                    month,
+                    cutoff,
+                    inventory_dir,
+                    rental_dir,
+                    evidence,
+                    snapshot=snapshot,
+                )
                 if durations
                 else {}
             )
@@ -580,6 +589,9 @@ def evaluate_months(
             identity["directories"] = directories
             cached = checkpoint.load(month, identity)
         if cached is None:
+            if snapshot is not None:
+                # Preserve the selected inputs even if prediction or final verification fails.
+                checkpoint.save(month, identity, {}, {}, partial=True)
             scores, stocks = compute(month, identity, evidence)
             if checkpoint:
                 if durations and (
@@ -602,6 +614,9 @@ def evaluate_months(
             comparisons[minutes][month] = inventory.comparison()
             stock_totals[minutes].merge(inventory)
             monthly[month][f"inventory_{minutes}"] = inventory.model.report()
+    if snapshot is not None:
+        _, final_evidence = selection()
+        snapshot.verify(final_evidence)
     overall = summarize(totals)
     for minutes, total in stock_totals.items():
         overall[f"inventory_{minutes}"] = total.model.report()
