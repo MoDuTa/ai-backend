@@ -280,6 +280,7 @@ class MonthlyPipeline:
             target_policy=self.target_policy,
             progress=progress,
             expected_catalog=expected_catalog,
+            expected_station_identity=self.station_identity,
         )
 
     def verify(self, month: str) -> str:

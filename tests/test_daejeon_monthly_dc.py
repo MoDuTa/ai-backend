@@ -569,7 +569,7 @@ def test_daejeon_neighbor_checkboxes(all_maps, heights, tmp_path):
     asyncio.run(view())
 
 
-def test_identity_rekey_and_encoding(drive, tmp_path):
+def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     from ai_backend.training.model_c_data import (
         feature_columns,
         load_encoding,
@@ -618,8 +618,23 @@ def test_identity_rekey_and_encoding(drive, tmp_path):
             },
         )
 
-    publish()
     out = tmp_path / "sets"
+    plan = MonthlyPipeline(drive, out, ("dc",), "daejeon", station_identity=False)
+    publish()
+    with pytest.raises(ValueError, match="내부 ID 적용 여부"):
+        plan.generate(MONTH)
+
+    def swap_after_discovery(*args, **kwargs):
+        result = find_month_inputs(*args, **kwargs)
+        snapshots.assign(model_station_id=["X", "Y", "Z", "W"]).to_parquet(path, index=False)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr("ai_backend.features.build_monthly_dataset.find_month_inputs", swap_after_discovery)
+        with pytest.raises(ValueError, match="내부 ID"):
+            build_monthly_dataset(drive, out, MONTH, ("dc",), region="daejeon")
+    assert not list(out.rglob("features.parquet"))
+    publish()
     build_monthly_dataset(drive, out, MONTH, ("dc",), region="daejeon")
     folder = out / "regions/daejeon/features-dc-id_v1" / MONTH
     features = folder / "features.parquet"
@@ -806,3 +821,9 @@ def test_extended_daejeon_target_generation_and_monthly_selection(
         find_month_inputs(drive, MONTH, region="daejeon").files["rentals"][0]
         == original
     )
+
+
+def test_pipeline_rejects_missing_identity_before_generation(drive, tmp_path):
+    plan = MonthlyPipeline(drive, tmp_path / "sets", ("dc",), "daejeon", station_identity=True)
+    with pytest.raises(ValueError, match="내부 ID 적용 여부"):
+        plan.generate(MONTH)

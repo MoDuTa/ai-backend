@@ -58,6 +58,25 @@ def identity_version(root, month, station_meta, station_info):
     # 두 폴더가 모두 없는 이전 자료만 종전 방식으로 사용할 수 있다.
     if not table.parent.exists() and not release.parent.exists():
         return (), {}
+    return (table, receipt, release), validate_identity(
+        table, receipt, release, month, station_meta, station_info
+    )
+
+
+def identity_snapshot(paths, hashes, scratch, month, station_meta):
+    copies = []
+    for source, expected in zip(paths, hashes, strict=True):
+        copy = scratch / source.parent.name / source.name
+        copy.parent.mkdir(exist_ok=True)
+        shutil.copyfile(source, copy)
+        if checksum(copy) != expected:
+            raise ValueError("대전 내부 ID 입력이 생성 중 변경됐습니다.")
+        copies.append(copy)
+    validate_identity(*copies, month, station_meta, manifest(station_meta))
+    return tuple(copies)
+
+
+def validate_identity(table, receipt, release, month, station_meta, station_info):
     info = manifest(receipt)
     report = manifest(release)
     digest = checksum(table)
@@ -72,7 +91,7 @@ def identity_version(root, month, station_meta, station_info):
         or month not in report["trip_checksums"]
     ):
         raise ValueError("대전 내부 ID·기준판·재정제본 판본이 다릅니다.")
-    return (table, receipt, release), mapping(report, "outputs")
+    return mapping(report, "outputs")
 
 
 def corrected(path, version, outputs):

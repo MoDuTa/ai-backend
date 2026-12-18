@@ -4,6 +4,7 @@ import argparse
 import json
 import shutil
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import timedelta
 from enum import IntEnum
 from pathlib import Path
@@ -330,6 +331,7 @@ def build_monthly_dataset(
     region: str = SEOUL,
     target_policy: str | None = None,
     expected_catalog: str | None = None,
+    expected_station_identity: bool | None = None,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> tuple[int, int]:
     """각 피처 조합의 월별 결과를 덮어쓰기 없이 저장합니다."""
@@ -358,6 +360,10 @@ def build_monthly_dataset(
         check_status=include_estimated_zeros,
         horizon=horizon,
     )
+    if daejeon and expected_station_identity is not None and (
+        expected_station_identity != ("station_identity" in inputs.files)
+    ):
+        raise ValueError("대전 내부 ID 적용 여부가 실행 계획과 다릅니다.")
     output_dir = horizon.dataset_root(output_dir)
     selected = inputs.select_features(requested, legacy=legacy)
     parent = regional_output(output_dir, region)
@@ -467,6 +473,14 @@ def build_monthly_dataset(
                     source_hashes[local_data.source_name(file, drive)]
                     for file in inputs.files["stations"]
                 )
+                if "station_identity" in inputs.files:
+                    paths = inputs.files["station_identity"]
+                    frozen = daejeon_monthly.identity_snapshot(
+                        paths, tuple(source_hashes[local_data.source_name(p, drive)] for p in paths),
+                        scratch, month, inputs.files["stations"][1],
+                    )
+                    # 피처와 정답이 같은 사본을 읽고 출처에는 원본 경로를 남긴다.
+                    inputs = replace(inputs, files={**inputs.files, "station_identity": frozen})
                 rental_info, recent_info = daejeon_monthly.write_features(
                     db, inputs, selected, feature_path, station_hashes=station_hashes
                 )
