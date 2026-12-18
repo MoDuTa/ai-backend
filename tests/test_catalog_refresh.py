@@ -160,3 +160,92 @@ def test_shared_month_is_never_cached_with_raw_files(tmp_path):
     assert len([entry for entry in entries if entry.kind == "학습"]) == 2
     (folder / "targets.parquet").unlink()
     assert all(e.kind != "학습" for e in list_datasets(tmp_path, out, lookup=CatalogLookup()))
+
+
+def test_concurrent_pages_scan_once(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from ai_backend.features import dataset_catalog as ds
+
+    start = Barrier(4)
+    catalog = ds.read_catalog(tmp_path, "seoul")
+    scans = []
+    original = ds._source_entries
+
+    def counted(*args):
+        scans.append(args[0])
+        return original(*args)
+
+    def read(_):
+        lookup = ds.CatalogLookup()
+        start.wait(timeout=10)
+        lookup.sources(tmp_path, catalog, ds.DEFAULT_HORIZON)
+        return lookup.reused
+
+    monkeypatch.setattr(ds, "_source_entries", counted)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        assert sum(executor.map(read, range(4))) == 3
+    assert scans == [tmp_path]
+
+
+def test_dashboard_reopen_and_manual_refresh(tmp_path):
+    import asyncio
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.ui.data_workspace import dataset_workspace
+
+    drive = tmp_path / "drive"
+    sample = drive / "raw/added/2024.csv"
+    sample.parent.mkdir(parents=True)
+
+    def page():
+        region = ui.select({"seoul": "서울"}, value="seoul")
+        dataset_workspace(drive, tmp_path / "sets", region, lambda _: None, lambda *_: None)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("목록 갱신", retries=50)
+            sample.touch()
+            await user.open("/")
+            await user.should_see("최근 1분 이내 목록 재사용", retries=50)
+            await user.should_not_see("raw/added")
+            user.find(kind=ui.button, content="목록 새로고침").click()
+            await user.should_see("raw/added", retries=50)
+            sample.unlink()
+            user.find(kind=ui.button, content="목록 새로고침").click()
+            await user.should_not_see("raw/added", retries=50)
+
+    asyncio.run(check())
+
+
+def test_daejeon_long_targets_reuse_single_scan(tmp_path, monkeypatch):
+    from ai_backend.features.catalog_index import FileIndex
+    from ai_backend.features.dataset_catalog import CatalogLookup
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    targets = tmp_path / "regions/daejeon/processed/bike/targets"
+    current = targets / "model_c_recorded_v1_120m-v2/2025-12/targets.parquet"
+    legacy = targets / "model_c_recorded_v1/2025-12/targets.parquet"
+    for path in (current, legacy):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    scans = []
+    scan = FileIndex.scan
+
+    def count(root, region):
+        scans.append(region)
+        return scan(root, region)
+
+    monkeypatch.setattr(FileIndex, "scan", staticmethod(count))
+    for minutes, expected in ((60, legacy), (120, current), (120, current)):
+        entries = list_datasets(
+            tmp_path, tmp_path / "out", region="daejeon",
+            horizon=PredictionHorizon(minutes), lookup=CatalogLookup(),
+        )
+        selected = next(e for e in entries if e.selection_key == "source:targets")
+        assert selected.files == (expected,)
+    assert scans == ["daejeon", "daejeon"]
