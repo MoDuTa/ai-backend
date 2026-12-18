@@ -23,6 +23,18 @@ from .observations import (
 DAY_STEPS = timedelta(days=1) // STEP
 
 
+def policy_spec(layout: SlotLayout, space: ActionSpace) -> dict:
+    """저장 시점과 추론 시점에 같은 입출력 계약을 사용한다."""
+    return {
+        "version": 1,
+        "policy": space.value,
+        "actions_per_station": space.width,
+        "station_ids": list(layout.station_ids),
+        "center_ids": list(layout.center_ids),
+        "columns": [*STATION_COLUMNS, *CENTER_COLUMNS],
+    }
+
+
 class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
     """날짜와 난수 시드로 새 엔진을 만들고, 모든 날짜에 같은 슬롯을 사용한다."""
 
@@ -62,13 +74,16 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def policy_spec(self) -> dict:
         """고정 크기 정책을 로드하기 전 비교할 JSON 호환 입출력 명세."""
+        return policy_spec(self.layout, self.space)
+
+    def training_inputs(self) -> dict:
+        """날짜별 초기 상태를 같은 시드로 비교한다. 실제 학습용 난수는 소비하지 않는다."""
         return {
-            "version": 1,
-            "policy": self.space.value,
-            "actions_per_station": self.space.width,
-            "station_ids": list(self.layout.station_ids),
-            "center_ids": list(self.layout.center_ids),
-            "columns": [*STATION_COLUMNS, *CENTER_COLUMNS],
+            "max_steps": self._max_steps,
+            "days": {
+                day.isoformat(): self._make_engine(day, 0).input_signature()
+                for day in self.days
+            },
         }
 
     def check_policy(self, spec: dict) -> None:
@@ -112,6 +127,8 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
         self.close()
+        # 학습 중에는 날짜를 뽑기 직전 상태부터 복원해 같은 시민·운행 시드를 재현한다.
+        self.episode_rng = self.np_random.bit_generator.state
         options = options or {}
         if options.keys() - {"day"}:
             raise ValueError("reset 옵션은 day만 지원합니다.")

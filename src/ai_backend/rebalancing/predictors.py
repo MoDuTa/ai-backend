@@ -79,6 +79,16 @@ class HistoricalAveragePredictor:
                 )
             profile[slot] = demand
 
+    @property
+    def profiles_sha256(self) -> str:
+        """첫 관측에 보이지 않는 시간대의 과거 평균도 재개 전에 대조한다."""
+        from hashlib import sha256
+
+        h = sha256()
+        for key in sorted(self._profiles):
+            h.update(repr((key, self._profiles[key])).encode())
+        return h.hexdigest()
+
     def predict(
         self, snapshot: NetworkSnapshot, *, full_plan: bool
     ) -> dict[str, StationForecast]:

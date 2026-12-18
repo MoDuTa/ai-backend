@@ -1,7 +1,7 @@
 """센터별 최적화 결과를 10분 구간의 이동과 작업 완료 사건으로 변환한다."""
 
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from time import perf_counter
 
@@ -96,6 +96,22 @@ class VehicleFleet:
         self.events: list[VehicleEvent] = []
         self._unloads = []
         self._last_at = None
+
+    def input_signature(self) -> dict:
+        from hashlib import sha256
+
+        return {
+            "routing": asdict(self.settings),
+            "network_sha256": sha256(
+                repr(
+                    (
+                        sorted(self.depots.items()),
+                        sorted(self.locations.items()),
+                        sorted(self.trucks.items()),
+                    )
+                ).encode()
+            ).hexdigest(),
+        }
 
     def skip(self, truck_id: str, station_no: str, at: datetime) -> None:
         """다음 결정 전에 호출한다. 건너뛴 차량에만 재할당 유예를 적용한다."""

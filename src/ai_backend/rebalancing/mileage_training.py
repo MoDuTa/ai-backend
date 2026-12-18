@@ -12,6 +12,7 @@ from .engine import RewardTerms
 from .fieldops.workload import TruckWork
 from .gym_env import RebalancingEnv
 from .mileage_model import WIDTH, ActiveRows, JointModel, MileageModel, StationPolicy
+from .policy_checkpoints import CheckpointRun
 
 
 @dataclass(frozen=True)
@@ -95,7 +96,12 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
 
 
 @torch.no_grad()
-def _collect(env: RebalancingEnv, model: StationPolicy, rng: torch.Generator) -> _Step:
+def _collect(
+    env: RebalancingEnv,
+    model: StationPolicy,
+    rng: torch.Generator,
+    prefix: list[np.ndarray] | None = None,
+) -> _Step:
     city = env.current
     rows = ActiveRows.from_city(city, model.space)
     vector = np.zeros(len(city.active), dtype=np.int64)
@@ -111,6 +117,11 @@ def _collect(env: RebalancingEnv, model: StationPolicy, rng: torch.Generator) ->
     obs, reward, done, truncated, info = env.step(vector)
     if info["blocked_actions"]:
         raise RuntimeError("모델이 허용되지 않은 행동을 선택했습니다.")
+    if prefix is not None:
+        if done or truncated:
+            prefix.clear()
+        else:
+            prefix.append(vector.astype(np.uint8))
     boundary = 0.0 if done else None
     if truncated:
         # 조기 중단 직후 환경은 초기화를 요구한다. 반환된 관측에서 운영 행만 읽는다.
@@ -234,11 +245,15 @@ def train_mileage(
     seed: int = 42,
     settings: PPOSettings = PPOSettings(),
     on_update: Callable[[Update], None] | None = None,
+    checkpoint: CheckpointRun | None = None,
+    resume: bool = False,
 ) -> tuple[MileageModel, list[Update]]:
     """학습 날짜만 담은 E 환경을 받는다. 결과 모델은 엔진의 policy로 바로 쓸 수 있다."""
     if env.space is not MileageModel.space:
         raise ValueError("모델 E는 마일리지 전용 환경에서만 학습합니다.")
-    return _train(env, MileageModel, steps, seed, settings, on_update)
+    return _train(
+        env, MileageModel, steps, seed, settings, on_update, checkpoint, resume
+    )
 
 
 def train_joint(
@@ -248,11 +263,13 @@ def train_joint(
     seed: int = 42,
     settings: PPOSettings = PPOSettings(),
     on_update: Callable[[Update], None] | None = None,
+    checkpoint: CheckpointRun | None = None,
+    resume: bool = False,
 ) -> tuple[JointModel, list[Update]]:
     """모델 F의 전역 결정을 수집한다. 차량 노선과 실제 작업은 FieldOps가 처리한다."""
     if env.space is not JointModel.space:
         raise ValueError("모델 F는 공동 행동 환경에서만 학습합니다.")
-    return _train(env, JointModel, steps, seed, settings, on_update)
+    return _train(env, JointModel, steps, seed, settings, on_update, checkpoint, resume)
 
 
 def _train[T: StationPolicy](
@@ -262,6 +279,8 @@ def _train[T: StationPolicy](
     seed: int,
     settings: PPOSettings,
     on_update: Callable[[Update], None] | None,
+    checkpoint: CheckpointRun | None,
+    resume: bool,
 ) -> tuple[T, list[Update]]:
     if type(steps) is not int or steps < 1 or type(seed) is not int or seed < 0:
         raise ValueError("학습 단계는 양의 정수, 시드는 음이 아닌 정수여야 합니다.")
@@ -269,18 +288,37 @@ def _train[T: StationPolicy](
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)
         model = model_type(env.layout, env.holidays)
-    _calibrate(env, model, seed)
     optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate)
-    reports = []
-    remaining = steps
-    env.reset(seed=seed)
+    reports: list[Update] = []
+    prefix = [] if checkpoint else None
+    spec = checkpoint.prepare(env, settings, seed, resume) if checkpoint else None
+    if resume:
+        if checkpoint is None:
+            raise ValueError("재개하려면 체크포인트 실행을 지정하세요.")
+        prefix, updates = checkpoint.restore(spec, env, model, optimizer, rng, steps)
+        for row in updates:
+            reports.append(
+                Update(
+                    **{
+                        **row,
+                        "actions": tuple(row["actions"]),
+                        "seoul": RewardTerms(**row["seoul"]),
+                        "truck_work": TruckWork(**row["truck_work"]),
+                    }
+                )
+            )
+    else:
+        _calibrate(env, model, seed)
+        env.reset(seed=seed)
+    remaining = steps - sum(report.steps for report in reports)
     while remaining:
         samples = []
-        for _ in range(min(settings.rollout_steps, remaining)):
-            sample = _collect(env, model, rng)
+        count = min(settings.rollout_steps, remaining)
+        for i in range(count):
+            sample = _collect(env, model, rng, prefix)
             samples.append(sample)
             remaining -= 1
-            if sample.boundary_value is not None and remaining:
+            if sample.boundary_value is not None and i + 1 < count:
                 env.reset()
         next_value = samples[-1].boundary_value
         if next_value is None:
@@ -289,8 +327,12 @@ def _train[T: StationPolicy](
                 next_value = model.value(current.features, current.centers).item()
         report = _update(model, optimizer, samples, next_value, settings, rng)
         reports.append(report)
+        if checkpoint is not None:
+            checkpoint.save(spec, env, model, optimizer, rng, prefix, reports)
         if on_update is not None:
             on_update(report)
+        if remaining and samples[-1].boundary_value is not None:
+            env.reset()
     if not any(sum(report.actions) for report in reports):
         raise ValueError("수집한 단계에 활성 지점이 없습니다. 학습 구간을 늘리세요.")
     return model.eval(), reports

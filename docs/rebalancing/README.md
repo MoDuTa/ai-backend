@@ -160,7 +160,7 @@ env.close()
 
 ## 모델 E 학습
 
-선택 그룹 `rl`에 Gymnasium과 PyTorch가 포함됩니다. Windows와 Linux에서는 CPU용 PyTorch를 설치합니다. [학습 함수](../../src/ai_backend/rebalancing/mileage_training.py)는 마일리지 전용 환경을 받아 [모델 E](../../src/ai_backend/rebalancing/mileage_model.py)와 갱신별 기록을 반환합니다. 결과는 현재 Python 프로세스 안에 남습니다. 체크포인트 저장과 재개는 16번에서 다룹니다.
+선택 그룹 `rl`에 Gymnasium과 PyTorch가 포함됩니다. Windows와 Linux에서는 CPU용 PyTorch를 설치합니다. [학습 함수](../../src/ai_backend/rebalancing/mileage_training.py)는 마일리지 전용 환경을 받아 [모델 E](../../src/ai_backend/rebalancing/mileage_model.py)와 갱신별 기록을 반환합니다. 파일로 남기려면 [정책 저장과 재개](#정책-저장과-재개)의 `checkpoint`를 지정하세요.
 
 위 Gymnasium 예제에서 `layout`을 만든 다음 아래 코드로 학습합니다. `days`에는 **학습 날짜만** 넣습니다. 선택한 각 날짜를 미지급으로 한 번씩 실행해 활성 지점의 입력 평균·표준편차와 서울 보상의 제곱평균제곱근을 구합니다. 이 준비 단계는 학습 횟수에서 제외합니다. 입력과 예측기를 날짜별로 메모리에 보관하는 예제이므로 처음에는 하루만 사용하세요.
 
@@ -228,7 +228,38 @@ print(work)
 | 신규 배정 | `assigned_delivery` / `assigned_pickup` | FieldOps가 제약을 적용한 뒤 새 방문에 할당한 대수입니다. 이전 방문의 잔량은 제외합니다. |
 | 완료 | `completed_delivery` / `completed_pickup` | 해당 구간에 성공한 상하차만 셉니다. 과거 배정의 뒤늦은 완료도 포함합니다. |
 
-긴급 작업이나 이전 회차 작업 때문에 요청이 없는 시각에도 배정·완료가 발생할 수 있습니다. 세 수치의 단순 비율을 작업 성공률로 해석하지 않습니다. 모델 선택용 독립 평가와 체크포인트 저장은 후속 단계입니다.
+긴급 작업이나 이전 회차 작업 때문에 요청이 없는 시각에도 배정·완료가 발생할 수 있습니다. 세 수치의 단순 비율을 작업 성공률로 해석하지 않습니다. 모델 선택용 독립 평가는 후속 단계입니다.
+
+## 정책 저장과 재개
+
+프로젝트 루트에서 [Gymnasium 환경](#gymnasium-환경)의 `days`, `layout`, `build`를 준비합니다. 다음 예시는 E를 288단계까지 학습하고 새 환경에서 총 1,440단계까지 이어갑니다. F는 새 실행 ID와 `ActionSpace.JOINT`, `train_joint`를 사용합니다. 입력·예측기·매핑 판본은 실험에 맞게 정하고 외부 함수나 원본이 바뀌면 갱신합니다.
+
+```python
+import torch
+from ai_backend.rebalancing.mileage_training import train_mileage
+from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, load_policy
+
+torch.set_num_threads(2)
+run = CheckpointRun(
+    run_id="seoul-e-001", input_version="seoul-20250212-v1",
+    predictor_version="past-avg-202502", mapping_version="mock-6-v1",
+)
+with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE) as env:
+    train_mileage(env, steps=288, seed=42, checkpoint=run)
+
+# 프로세스를 다시 시작했다면 위와 같은 입력, 환경 설정과 run을 준비하고 여기부터 실행합니다.
+with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE) as env:
+    model, reports = train_mileage(env, steps=1440, seed=42, checkpoint=run, resume=True)
+    restored = load_policy(run.run_id, env=env)
+    env.reset(seed=42)
+    np.testing.assert_array_equal(model.predict(env.current), restored.predict(env.current))
+```
+
+- `steps`는 누적 목표입니다. 각 PPO 갱신을 저장한 다음 `on_update`를 호출합니다. 중간에 종료하면 마지막으로 저장된 갱신 이후의 수집부터 다시 합니다. 연속 실행과 비교할 때는 두 실행의 갱신 구간을 맞추세요. 예를 들어 기본 288단계 대신 100단계에서 한 번 학습을 끝내면 첫 갱신 크기가 달라집니다.
+- `data/rebalancing_runs/<run_id>/step-000000288/`에 정책과 표준화 통계(`policy.pt`), Adam·난수·당일 행동(`resume.pt`), 설정·입력 해시·학습 기록(`manifest.json`), 명세의 SHA-256(`COMPLETE`)을 둡니다. 임시 디렉터리를 완성한 뒤 한 번에 이름을 바꿉니다. 실행 ID마다 한 프로세스만 학습하고 모든 파일을 로컬에 보관합니다.
+- 재개할 때는 입력 판본, 학습 날짜별 운행·초기 상태와 센터 배정, 과거 평균, 학습 설정과 시드, 코드 해시, PyTorch 버전과 스레드 수를 확인합니다. 진행 중인 하루는 같은 난수 상태에서 시작해 행동을 재생합니다. 재현된 관측·센터 연결·허용 행동이 다르거나 최신 파일이 손상되면 중단합니다.
+- 추론은 `load_policy(run.run_id, step=288, env=env)`처럼 단계를 지정할 수 있습니다. 생략하면 최신 단계를 읽습니다. 검증일은 학습일과 달라도 되며 대여소·센터 슬롯과 관측 열, 행동 형식은 일치해야 합니다. 검증용 날짜까지 필요한 공휴일을 미리 설정하세요. 재개 파일은 추론에 쓰지 않습니다. 체크섬은 손상 검사용이므로 신뢰할 수 있는 로컬 파일만 읽으세요.
+- 확인 명령은 `uv run --locked --group rl pytest -q tests/rebalancing/test_policy_checkpoints.py`입니다.
 
 ## 서울 하루 입력과 수량 검증
 

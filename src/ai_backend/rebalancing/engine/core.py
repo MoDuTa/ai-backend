@@ -34,6 +34,8 @@ class VehicleOperations(Protocol):
     step_distance_m: Mapping[str, int]
     new_assignments: tuple[TruckTask, ...]
 
+    def input_signature(self) -> dict: ...
+
     def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
 
     def dispatch(
@@ -165,6 +167,43 @@ class SimulationEngine:
     @property
     def snapshot(self) -> NetworkSnapshot:
         return self._snapshot
+
+    def input_signature(self) -> dict:
+        """학습 재개 전 초기 상태와 실제 운행·배차 입력을 대조한다. 원본 행은 남기지 않는다."""
+        from hashlib import sha256
+
+        def digest(rows):
+            h = sha256()
+            for row in rows:
+                h.update(repr(row).encode("utf-8") + b"\n")
+            return h.hexdigest()
+
+        snapshot = self.snapshot
+        observation = self.observe()
+        fleet = self._vehicles
+        return {
+            "center_mapping_sha256": digest(
+                sorted((s.station_no, s.center_id) for s in snapshot.stations)
+            ),
+            "network_sha256": digest((*snapshot.stations, *snapshot.centers)),
+            "trips_sha256": digest(self._queue.trips),
+            "carry_in_sha256": digest(self.in_transit.values()),
+            "external_sha256": digest(sorted(self._fleet.external)),
+            "returns_sha256": digest(sorted(self._fleet.options.items())),
+            "offers_sha256": digest(sorted(self._fleet.offer_options.items())),
+            "predictor": type(self._predictor).__qualname__,
+            "profiles_sha256": getattr(self._predictor, "profiles_sha256", None),
+            "initial_forecast_sha256": digest(sorted(observation.forecasts.items())),
+            "initial_ranges_sha256": digest(sorted(observation.ranges.items())),
+            "inventory": [self._planner.safety_stock, self._planner.spare_capacity],
+            "citizen_intercept": self._fleet.response.intercept,
+            "citizen_seed": self._fleet.response.seed,
+            "ledger_sha256": self._ledger.input_digest(),
+            "limits": self.mileage_assumptions["limits"],
+            "routes": fleet.input_signature()
+            if fleet is not None
+            else type(self._dispatcher).__qualname__,
+        }
 
     @property
     def balance(self) -> BikeBalance:

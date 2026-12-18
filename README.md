@@ -51,6 +51,7 @@ ai-backend/
 │  │  ├─ gym_env.py    # 선택 그룹 rl에서 실행하는 서울 하루 Gymnasium 환경
 │  │  ├─ mileage_model.py # 모델 E와 F의 공유 정책망·가치망과 추론
 │  │  ├─ mileage_training.py # 서울 보상과 지점별 확률비를 사용하는 PPO 학습
+│  │  ├─ policy_checkpoints.py # E·F 정책 복원, 입력 판본과 학습 상태 검증
 │  │  ├─ fieldops/workload.py # 정책 요청·신규 배정·완료 수량 집계
 │  │  ├─ contracts/     # 상태·예측·정책·배차·저장 규약
 │  │  └─ engine/        # 10분 단위 실적 갱신, 사건 실행과 자전거 수량 보존 검사
@@ -1288,7 +1289,9 @@ uv run python -m ai_backend.features.rental_windows `
 
 [가변 대여소 관측과 공동 행동](docs/rebalancing/README.md#가변-대여소-관측과-공동-행동)은 같은 시각의 서울 전체 대여소를 담당 센터에 연결합니다. 정책 E는 마일리지를, 정책 F는 마일리지와 차량 개입률을 함께 결정합니다. 현재는 Python에서 점수 함수를 연결해 실행할 수 있습니다.
 
-[Gymnasium 환경](docs/rebalancing/README.md#gymnasium-환경)과 [모델 E](docs/rebalancing/README.md#모델-e-학습)·[모델 F](docs/rebalancing/README.md#모델-f-학습)는 Python 3.13에서 `uv run --locked --group rl pytest -q tests/rebalancing/test_gym_env.py tests/rebalancing/test_mileage_training.py tests/rebalancing/test_vehicle_routing.py`로 검사합니다. 기본 대시보드와 웹 배포는 `rl` 그룹 없이 실행합니다. E는 지급 방향을 학습하고 F는 트럭 개입률도 함께 학습합니다. 차량 경로와 실제 배정은 두 모델 모두 FieldOps가 결정합니다.
+[Gymnasium 환경](docs/rebalancing/README.md#gymnasium-환경)과 [모델 E](docs/rebalancing/README.md#모델-e-학습)·[모델 F](docs/rebalancing/README.md#모델-f-학습)는 Python 3.13에서 `uv run --locked --group rl pytest -q tests/rebalancing/test_gym_env.py tests/rebalancing/test_mileage_training.py tests/rebalancing/test_policy_checkpoints.py tests/rebalancing/test_vehicle_routing.py`로 검사합니다. 기본 대시보드와 웹 배포는 `rl` 그룹 없이 실행합니다. E는 지급 방향을 학습하고 F는 트럭 개입률도 함께 학습합니다. 차량 경로와 실제 배정은 두 모델 모두 FieldOps가 결정합니다.
+
+[정책 저장과 재개](docs/rebalancing/README.md#정책-저장과-재개)는 학습 함수에 `checkpoint`를 지정하면 활성화됩니다. `data/rebalancing_runs/`에 완료한 갱신별로 저장합니다. 현재 이 파일들은 로컬 전용입니다.
 
 대시보드에서 서울과 공유 Drive를 선택하고 **시뮬레이션**을 엽니다. **하루 재생**에서 날짜를 불러오면 실제 대여·반납 시각과 두 대여소 좌표를 지도에 표시합니다. 재생·일시정지, 시간 슬라이더와 재생 간격을 사용할 수 있습니다. 이동 표시는 출발지와 도착지를 잇는 직선 보간입니다.
 

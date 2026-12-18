@@ -4,7 +4,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from hashlib import blake2b
+from hashlib import blake2b, sha256
 from types import MappingProxyType
 
 from ..contracts import Mileage, StationAction
@@ -213,6 +213,15 @@ class MileageLedger:
             if (at.year, at.month) != (self.at.year, self.at.month):
                 self._monthly.clear()
         self.at = at
+
+    def input_digest(self) -> str:
+        """개인별 매핑과 시작 잔액은 파일에 쓰지 않고 재개 조건에만 포함한다."""
+        h = sha256(repr(self._synthetic).encode())
+        for table in (self._riders, self._daily, self._monthly, self._paid):
+            h.update(
+                repr(sorted(table.items(), key=lambda item: repr(item[0]))).encode()
+            )
+        return h.hexdigest()
 
     def snapshot(self) -> MileageState:
         return MileageState(

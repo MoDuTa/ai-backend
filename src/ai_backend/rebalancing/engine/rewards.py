@@ -12,6 +12,16 @@ from .citizens import CitizenChoice
 from .events import EventKind, EventResult, Outcome
 from .mileage import Payment
 
+REWARD_WEIGHTS = MappingProxyType(
+    {
+        "failures": 5,
+        "imbalance_minutes": 0.1,
+        "approved_points": 0.001,
+        "distance_km": 0.2,
+        "detour_minutes": 0.05,
+    }
+)
+
 
 @dataclass(frozen=True, slots=True)
 class RewardTerms:
@@ -27,12 +37,18 @@ class RewardTerms:
         self, *, include_imbalance: bool = True, cost_scale: float = 1.0
     ) -> float:
         cost = (
-            0.001 * self.approved_points
-            + 0.2 * self.distance_km
-            + 0.05 * self.detour_minutes
+            REWARD_WEIGHTS["approved_points"] * self.approved_points
+            + REWARD_WEIGHTS["distance_km"] * self.distance_km
+            + REWARD_WEIGHTS["detour_minutes"] * self.detour_minutes
         )
-        imbalance = 0.1 * self.imbalance_minutes if include_imbalance else 0
-        return -(5 * self.failures + imbalance + cost_scale * cost)
+        imbalance = (
+            REWARD_WEIGHTS["imbalance_minutes"] * self.imbalance_minutes
+            if include_imbalance
+            else 0
+        )
+        return -(
+            REWARD_WEIGHTS["failures"] * self.failures + imbalance + cost_scale * cost
+        )
 
     @classmethod
     def total(cls, rows: Iterable["RewardTerms"]) -> "RewardTerms":
