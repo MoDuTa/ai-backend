@@ -214,10 +214,14 @@ class MonthlyPipeline:
                 profile = manifest.get("rental_profile")
                 if not isinstance(profile, dict) or profile.get("basis") != DAEJEON_PROFILE_BASIS:
                     raise ValueError(f"{month} 기존 대전 학습셋의 평소 이용량 B 기준이 다릅니다.")
-            if (
-                manifest_target_basis(manifest) != basis
-                or bool(manifest.get("station_identity")) != self.station_identity
-            ):
+            identity = manifest.get("station_identity")
+            if self.station_identity:
+                matches_identity = (
+                    isinstance(identity, dict) and identity.get("version") == "station_rekey_v1"
+                )
+            else:
+                matches_identity = identity is None
+            if manifest_target_basis(manifest) != basis or not matches_identity:
                 raise ValueError(
                     f"{month} 기존 학습셋의 대전 정답 정책 또는 내부 ID 버전이 다릅니다."
                 )

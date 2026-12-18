@@ -711,6 +711,14 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     saved = plan.folder(MONTH) / "manifest.json"
     record = json.loads(saved.read_text("utf8"))
     assert record["target_mode"] == "prebuilt"
+    for identity in ({"version": "station_rekey_v2"}, {}, True, None):
+        saved.write_text(json.dumps({**record, "station_identity": identity}), encoding="utf8")
+        with pytest.raises(ValueError, match="내부 ID 버전"):
+            plan.generate(MONTH)
+        with pytest.raises(ValueError, match="내부 ID 버전"):
+            plan.verify(MONTH)
+    saved.write_text(json.dumps(record), encoding="utf8")
+    assert plan.verify(MONTH) == record["dataset_id"]
 
     # 게시 전 60분 기준 정답이 복원되어도 이미 만든 월은 사전 생성본으로 검증한다.
     new.to_parquet(replacement, index=False)
