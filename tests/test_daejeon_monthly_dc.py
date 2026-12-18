@@ -654,6 +654,7 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
             MONTH,
             date(2025, 5, 1),
             cols,
+            region="daejeon",
         )
         assert load_encoding(db, [str(staged)], cols) == {"model_station_id": ["DJ_A"]}
     assert pd.read_parquet(staged).station_no.tolist() == ["ST0003"]
@@ -664,8 +665,12 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     new.assign(target_rental_60_120=1, target_return_60_120=2).to_parquet(prebuilt, index=False)
     meta(prebuilt.with_name("manifest.json"),
          **{**updated, "sha256": checksum(prebuilt), "max_minutes": 120})
-    meta(prebuilt.parents[1] / "manifest.json", identity_sha256=checksum(path))
+    release = prebuilt.parents[1] / "manifest.json"
+    meta(release, identity_sha256=checksum(path), outputs={MONTH: {"sha256": "older"}})
     horizon = PredictionHorizon(120)
+    wrong = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
+    assert "최상위 manifest" in wrong.custom_errors["rentals"]
+    meta(release, identity_sha256=checksum(path), outputs={MONTH: {"sha256": checksum(prebuilt)}})
     inputs = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
     assert not inputs.extended_targets and inputs.files["rentals"][0] == prebuilt
 

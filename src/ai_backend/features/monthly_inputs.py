@@ -212,7 +212,7 @@ class MonthInputs:
     def dataset_source_paths(
         self, features: tuple[str, ...], *, include_estimated_zeros: bool = False
     ) -> tuple[Path, ...]:
-        keys = (*self.required_labels, "target_evidence", "station_identity", *features)
+        keys = (*self.required_labels, "target_evidence", "station_identity", "prebuilt_release", *features)
         if include_estimated_zeros:
             if "rental_status" not in self.files:
                 raise ValueError(self.custom_errors.get("rental_status", "10분 집계와 판정표를 확인하세요."))

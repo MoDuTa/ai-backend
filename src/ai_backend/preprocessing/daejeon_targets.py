@@ -308,12 +308,14 @@ def run(trips: Path, output: Path, *, max_minutes: int = DEFAULT_HORIZON.max_min
         identity = trips.parent / "station_identity_v1/station_identity.parquet"
         release = trips.parent / "station_rekey_v1/manifest.json"
         identity_info = daejeon_rekey.read(release)
-        if identity_info["identity_sha256"] != checksum(identity) or any(
+        if any(
             identity_info["trip_checksums"].get(m) != source["outputs"][m]["sha256"]
             for m in months
         ):
             raise ValueError("대전 실적과 내부 ID의 판본이 다릅니다.")
-        identities = daejeon_rekey.identities(identity)
+        identities = daejeon_rekey.identities(
+            identity, expected_hash=identity_info["identity_sha256"]
+        )
         report["identity_sha256"] = identity_info["identity_sha256"]
     quality = {}
     output.parent.mkdir(parents=True, exist_ok=True)

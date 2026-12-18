@@ -499,7 +499,16 @@ def build_monthly_dataset(
                           FROM read_parquet(?) WHERE target_rental_0_30 IS NOT NULL""",
                        params=[str(inputs.files["rentals"][0])]).write_parquet(str(targets), compression="zstd")
             elif daejeon:
-                shutil.copyfile(inputs.files["rentals"][0], targets)
+                original = inputs.files["rentals"][0]
+                shutil.copyfile(original, targets)
+                if "prebuilt_release" in inputs.files:
+                    digest = checksum(targets)
+                    if digest != source_hashes[local_data.source_name(original, drive)]:
+                        raise ValueError("대전 사전 생성 정답이 복사 중 변경됐습니다.")
+                    daejeon_monthly.validate_prebuilt(
+                        inputs.files["prebuilt_release"][0], month,
+                        inputs.files.get("station_identity"), digest,
+                    )
             else:
                 write_targets(
                     db,

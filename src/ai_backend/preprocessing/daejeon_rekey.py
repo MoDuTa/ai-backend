@@ -1,6 +1,8 @@
 """타슈 전용. 과거 이용량을 당시 모델 ID로 묶고 적용 직전 기준판의 번호로 내보낸다."""
 
 import json
+from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 
 import duckdb
@@ -31,11 +33,16 @@ def save(path, data):
     )
 
 
-def identities(path):
+def identities(path, *, expected_hash=None):
     meta = read(path.with_name("manifest.json"))
-    if checksum(path) != meta["outputs"][path.name]["sha256"]:
+    # 작은 월별 ID 표는 한 번만 읽어 해시를 계산한 바이트로 매핑을 만든다.
+    snapshot = path.read_bytes()
+    digest = sha256(snapshot).hexdigest()
+    if digest != meta["outputs"][path.name]["sha256"] or (
+        expected_hash is not None and digest != expected_hash
+    ):
         raise ValueError("내부 ID 표의 판본 불일치")
-    table = pd.read_parquet(path)
+    table = pd.read_parquet(BytesIO(snapshot))
     for key in ["station_no", "model_station_id"]:
         if table[key].isna().any() or table.duplicated(["snapshot_month", key]).any():
             raise ValueError("월별 대여소 식별자가 누락 또는 중복되었습니다.")

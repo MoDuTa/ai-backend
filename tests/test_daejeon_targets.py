@@ -200,3 +200,25 @@ def test_citywide_gap_and_missing_bucket_are_unknown(tmp_path):
             [str(dest / "targets.parquet")],
         ).fetchall()
         assert actual == [(None, None, 3, 0), (3, 0, None, None)]
+
+
+def test_identity_reads_checked_bytes_and_requires_approved_hash(tmp_path, monkeypatch):
+    from ai_backend.features.data_versions import checksum
+    from ai_backend.preprocessing import daejeon_rekey as rekey
+
+    path = tmp_path / "station_identity.parquet"
+    frame = pd.DataFrame([{"snapshot_month": "2025-03", "station_no": "ST0007", "model_station_id": "A"}])
+    frame.to_parquet(path)
+    digest = checksum(path)
+    rekey.save(tmp_path / "manifest.json", {"outputs": {path.name: {"sha256": digest}}})
+    with pytest.raises(ValueError, match="판본 불일치"):
+        rekey.identities(path, expected_hash="other")
+    read = pd.read_parquet
+
+    def replace_before_read(source):
+        frame.assign(model_station_id="B").to_parquet(path)
+        return read(source)
+
+    monkeypatch.setattr(pd, "read_parquet", replace_before_read)
+    ids = rekey.identities(path, expected_hash=digest)
+    assert ids[pd.Period("2025-03")]["ST0007"] == "A"

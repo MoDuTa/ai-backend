@@ -131,6 +131,16 @@ def target_files(root, month, horizon: PredictionHorizon):
     return targets, target_meta
 
 
+def validate_prebuilt(release, month, version, digest):
+    """월별 표와 명세가 함께 바뀌어도 최상위 발행 기록의 판본을 따른다."""
+    report = manifest(release)
+    identity = checksum(version[0]) if version else None
+    if report.get("identity_sha256") != identity:
+        raise ValueError("타슈 확장 정답과 내부 ID의 판본이 다릅니다.")
+    if not digest or mapping(mapping(report, "outputs"), month).get("sha256") != digest:
+        raise ValueError(f"{month} 타슈 확장 정답과 최상위 manifest의 체크섬이 다릅니다.")
+
+
 def recorded_months(period, last):
     """같은 분할 안에서는 월말 정답에 다음 달 실기록도 필요하다."""
     if period < last and split(str(period)) == split(str(period + 1)):
@@ -188,9 +198,11 @@ def discover(
             # 내부 ID 보정본은 첫 60분을 고정하고, 마지막 구간은 같은 판본의 실적으로 생성한다.
             targets = corrected(targets, version, outputs)
         else:
-            targets, _ = target_files(root, month, horizon)
-            if version and manifest(targets.parent.parent / "manifest.json").get("identity_sha256") != checksum(version[0]):
-                raise ValueError("타슈 확장 정답과 내부 ID의 판본이 다릅니다.")
+            targets, meta = target_files(root, month, horizon)
+            if horizon.max_minutes == 120:
+                release = targets.parent.parent / "manifest.json"
+                validate_prebuilt(release, month, version, manifest(meta).get("sha256"))
+                files["prebuilt_release"] = (release,)
     except (OSError, ValueError, TypeError, KeyError) as exc:
         errors["rentals"] = str(exc)
         return files, errors, extended
