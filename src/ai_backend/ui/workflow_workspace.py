@@ -36,6 +36,9 @@ from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
 STATES = {
     "pending": "대기",
     "running": "실행 중",
+    "stopping": "정지 요청 중",
+    "stopped": "정지 완료",
+    "interrupted": "실행 중단 · 이어 실행 가능",
     "completed": "완료",
     "reused": "재사용",
     "failed": "실패",
@@ -184,11 +187,19 @@ def workflow_workspace(
             )
             with ui.row().classes("w-full items-center justify-between gap-2"):
                 state = ui.label().classes("font-semibold break-all")
+                stop = (
+                    ui.button("안전 정지", icon="stop_circle")
+                    .props("outline no-caps")
+                    .disable()
+                )
                 resume = (
                     ui.button("이어 실행", icon="replay")
                     .props("outline no-caps")
                     .disable()
                 )
+            ui.label(
+                "현재 단계·모델·Trial·검증 월을 마친 뒤 정지합니다. 강제 종료하면 저장 전 작업은 다시 실행될 수 있습니다."
+            ).classes("subtle")
             overview = ui.label().classes("subtle break-all")
             stages = ui.column().classes("w-full gap-0")
 
@@ -205,6 +216,7 @@ def workflow_workspace(
         state.set_text(message)
         overview.set_text("")
         stages.clear()
+        stop.disable()
         resume.disable()
         last_record = None
 
@@ -262,6 +274,12 @@ def workflow_workspace(
             job = WorkflowRecord(workflow_dir, jobs.value)
             record = job.read()
             status = record["status"]
+            active = status in {"running", "stopping"} and job.active()
+            if not active and status in {"running", "stopping"}:
+                status = record["status"] = "interrupted"
+                for step in record["steps"].values():
+                    if step["status"] == "running":
+                        step["status"] = status
             status_label = STATES[status]
             request = WorkflowRequest(**record["request"])
             if record != last_record:
@@ -270,8 +288,12 @@ def workflow_workspace(
         except (OSError, ValueError, KeyError, TypeError):
             clear_record("선택한 실행 기록을 읽을 수 없습니다.")
             return None
+        stop.set_enabled(active and status == "running")
         resumable = (
-            job if not occupied and status in {"pending", "failed", "running"} else None
+            job
+            if not occupied
+            and status in {"pending", "failed", "stopped", "interrupted"}
+            else None
         )
         resume.set_enabled(resumable is not None)
         return resumable
@@ -297,6 +319,10 @@ def workflow_workspace(
         feedback.set_text("Prefect 실행을 준비하는 중")
         try:
             output = await run.io_bound(execute_workflow, job)
+            if output is None and not feedback.is_deleted:
+                feedback.set_text(
+                    "정지 완료" if job.read()["status"] == "stopped" else ""
+                )
             if output is not None and not feedback.is_deleted:
                 feedback.set_text(f"워크플로우 완료 · {output}")
                 on_completed()
@@ -391,6 +417,20 @@ def workflow_workspace(
         last_record = None
         draw()
 
+    async def request_stop() -> None:
+        if not jobs.value:
+            return
+        job = WorkflowRecord(workflow_dir, jobs.value)
+        stop.disable()
+        try:
+            await run.io_bound(job.request_stop)
+        except (OSError, ValueError) as exc:
+            if not feedback.is_deleted:
+                feedback.set_text(f"정지 요청 실패 · {redact_user_home(str(exc))}")
+        if not feedback.is_deleted:
+            draw()
+
+    stop.on_click(request_stop)
     start_button.on_click(start_workflow)
     resume.on_click(resume_workflow)
     jobs.on_value_change(draw)

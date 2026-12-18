@@ -797,4 +797,16 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
             await user.should_see("이전 단계 메시지")
             assert button.enabled
 
+            with job.execution_lock():
+                job.update(status="running")
+                refresh.click()
+                await user.should_see("실행 중 · 실행 1회")
+                assert not button.enabled
+                user.find(kind=ui.button, content="안전 정지").click()
+                await user.should_see("정지 요청 중")
+                assert job.stopping() and not button.enabled
+            refresh.click()
+            await user.should_see("실행 중단 · 이어 실행 가능")
+            assert button.enabled
+
     asyncio.run(check_screen())
