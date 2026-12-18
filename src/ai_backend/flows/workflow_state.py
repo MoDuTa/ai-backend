@@ -192,12 +192,20 @@ class WorkflowRecord:
             data = self.read()
             if (
                 data["status"] != "running"
+                or data.get("publishing")
                 or (attempt is not None and data["attempt"] != attempt)
                 or not self.active()
             ):
                 return False
             self.write({**data, "status": "stopping"})
             return True
+
+    def begin_publish(self) -> None:
+        with self.state_lock():
+            data = self.read()
+            if data["status"] == "stopping":
+                raise WorkflowStopped("안전 정지 요청")
+            self.write({**data, "publishing": True})
 
     def stopping(self) -> bool:
         return self.read()["status"] == "stopping"
@@ -212,7 +220,7 @@ class WorkflowRecord:
             for step in data["steps"].values():
                 if step["status"] == "running":
                     step["status"] = "stopped"
-            self.write({**data, "status": "stopped", "error": ""})
+            self.write({**data, "status": "stopped", "publishing": False, "error": ""})
 
     def update_step(self, key: str, **values: object) -> None:
         with self.state_lock():

@@ -51,6 +51,7 @@ def stop_feedback(
     active: bool,
     *,
     stale_attempt: bool = False,
+    publishing: bool = False,
 ) -> str:
     if stale_attempt:
         return "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다."
@@ -60,6 +61,8 @@ def stop_feedback(
         return "정지 요청 접수" if accepted else "이미 정지 요청 처리 중"
     if status == "completed":
         return "이미 실행이 완료되었습니다."
+    if status == "running" and active and publishing and accepted is False:
+        return "최종 게시가 시작되어 정지할 수 없습니다."
     if not active or status != "running":
         return "현재 정지할 수 없는 실행입니다."
     return "정지 요청 실패"
@@ -325,6 +328,7 @@ def workflow_workspace(
         except (OSError, ValueError, KeyError, TypeError):
             clear_record("선택한 실행 기록을 읽을 수 없습니다.")
             return None
+        publishing = bool(record.get("publishing"))
         if stop_result and stop_result[0] == job.id:
             job_id, requested_attempt, accepted, observed_attempt = stop_result
             current_attempt = record["attempt"]
@@ -338,13 +342,19 @@ def workflow_workspace(
             if observed_attempt == current_attempt:
                 stale = accepted is False and requested_attempt != current_attempt
                 stop_note.set_text(
-                    stop_feedback(accepted, status, active, stale_attempt=stale)
+                    stop_feedback(
+                        accepted,
+                        status,
+                        active,
+                        stale_attempt=stale,
+                        publishing=publishing,
+                    )
                 )
             else:
                 stop_note.set_text("")
         else:
             stop_note.set_text("")
-        if active and status == "running":
+        if active and status == "running" and not publishing:
             set_stop_target(job.id, record["attempt"])
             stop.enable()
         else:

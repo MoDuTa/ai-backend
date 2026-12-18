@@ -300,6 +300,9 @@ def test_inventory_checkpoint_preserves_periods_and_tracks_inputs(tmp_path):
             for v in ([2, 3, 4], [1, 2, 5], [3, 4, 2], [1, 2, np.nan], [8, 18, 22])
         )
     )
+    # v2는 동일한 파일 해시로도 일부 표본을 누락했을 수 있다.
+    cp.save(month, {**identity(), "version": 2}, {}, {})
+    assert cp.load(month, identity()) is None
     cp.save(
         month, identity(), {"test": StockErrors(2, 3, 5, -1)}, {60: scores, 120: scores}
     )
@@ -311,8 +314,24 @@ def test_inventory_checkpoint_preserves_periods_and_tracks_inputs(tmp_path):
     assert cp.load(month, identity()) is None
 
 
+def hide_during_call(monkeypatch, name, path):
+    """Remove the file only while scoring, between the two fingerprint checks."""
+    from ai_backend.training import model_c_metrics as metrics
+
+    original = getattr(metrics, name)
+
+    def run(*args, **kwargs):
+        hidden = path.rename(path.with_suffix(".hidden"))
+        try:
+            return original(*args, **kwargs)
+        finally:
+            hidden.rename(path)
+
+    monkeypatch.setattr(metrics, name, run)
+
+
 @pytest.mark.parametrize("minutes", [60, 120])
-def test_resume_real_inventory_and_history(tmp_path, minutes):
+def test_resume_real_inventory_and_history(tmp_path, minutes, monkeypatch):
     from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
     from ai_backend.training.prediction_horizons import PredictionHorizon
 
@@ -388,9 +407,30 @@ def test_resume_real_inventory_and_history(tmp_path, minutes):
             )
 
         expected = run(None)
+        feb = history / "2024-02.parquet"
+        cp = MonthlyCheckpoint(root, {"run_id": "history"}, lambda: None)
+        march = root / "2024-03.json"
+        partial = root / "2024-03.partial.json"
+        with monkeypatch.context() as scoped:
+            hide_during_call(scoped, "load_history", feb)
+            with pytest.raises(RuntimeError, match="재고 검증 실패"):
+                run(cp)
+        assert not march.exists()
+        before = partial.read_bytes()
+        hidden = feb.rename(tmp_path / "feb.parquet")
+        with pytest.raises(OSError, match="2024-02"):
+            run(cp)
+        assert partial.read_bytes() == before
+        hidden.rename(feb)
         with pytest.raises(InterruptedError):
-            run(MonthlyCheckpoint(root, {}, stop))
-        cp = MonthlyCheckpoint(root, {}, lambda: None)
+            run(MonthlyCheckpoint(root, cp.model, stop))
+        assert not partial.exists()
+        before = march.read_bytes()
+        hidden = feb.rename(tmp_path / "feb.parquet")
+        with pytest.raises(OSError, match="2024-02"):
+            run(cp)
+        assert march.read_bytes() == before
+        hidden.rename(feb)
         assert run(cp) == expected
         for duration in horizon.inventory_minutes:
             comp = expected[
@@ -482,6 +522,13 @@ def test_only_selected_evidence_invalidates_checkpoints(tmp_path, monkeypatch):
         run(history)
         evidence[0].write_bytes(b"changed")
         run(extract)
+        run(history)
+        assert calls == [None, evidence, evidence]
+        hidden = evidence[0].rename(tmp_path / "hidden-evidence")
+        run(extract)
+        with pytest.raises(OSError, match="수집 근거"):
+            run(history)
+        hidden.rename(evidence[0])
         run(history)
         assert calls == [None, evidence, evidence]
         evidence[0].write_bytes(b"again")
@@ -699,3 +746,272 @@ def test_confirmed_stock_disappearing_during_scoring_blocks_completion(
         assert isinstance(failure.value.__cause__, FileNotFoundError)
         assert not (cp.root / f"{month}.json").exists()
         assert (cp.root / f"{month}.partial.json").is_file()
+
+
+@pytest.mark.parametrize("minutes", [60, 120])
+def test_resume_requires_next_month_stock_used_at_month_end(
+    tmp_path, minutes, monkeypatch
+):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    horizon = PredictionHorizon(minutes)
+    stock = tmp_path / "stock"
+    stock.mkdir()
+    files = {}
+    for month, start in (
+        ("2024-03", datetime(2024, 3, 31, 23)),
+        ("2024-04", datetime(2024, 4, 1)),
+    ):
+        files[month] = tmp_path / f"{month}.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1"],
+                    "prediction_at_kst": [start],
+                    "feature": [1],
+                    **{key: [1] for key in horizon.target_columns},
+                }
+            ),
+            files[month],
+        )
+        times = [start] if month == "2024-03" else [start, start + timedelta(hours=1)]
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1"] * len(times),
+                    "observed_at_kst": times,
+                    "stock_count": [5] * len(times),
+                }
+            ),
+            stock / files[month].name,
+        )
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {key: np.zeros(batch.num_rows) for key in horizon.targets},
+    )
+    root = tmp_path / "validation"
+    march = root / "2024-03.json"
+
+    def stop():
+        if march.exists():
+            raise InterruptedError
+
+    with duckdb.connect() as db:
+
+        def run(cp):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                checkpoint=cp,
+                horizon=horizon,
+            )
+
+        expected = run(None)
+        assert expected["monthly"]["2024-03"][f"inventory_{minutes}"]["samples"] == 1
+        model = {"run_id": "r1"}
+        april = stock / "2024-04.parquet"
+        cp = MonthlyCheckpoint(root, model, lambda: None)
+        with monkeypatch.context() as scoped:
+            hide_during_call(scoped, "score_inventory", april)
+            with pytest.raises(RuntimeError, match="재고 검증 실패"):
+                run(cp)
+        assert not march.exists()
+        assert (root / "2024-03.partial.json").is_file()
+        with pytest.raises(InterruptedError):
+            run(MonthlyCheckpoint(root, model, stop))
+        before = march.read_bytes()
+        hidden = april.rename(tmp_path / "hidden.parquet")
+        with pytest.raises(OSError, match="2024-04"):
+            run(cp)
+        assert march.read_bytes() == before
+        assert not (root / "2024-04.json").exists()
+        hidden.rename(april)
+        assert run(cp) == expected
+
+
+@pytest.mark.parametrize("prior_empty_result", [False, True])
+def test_missing_stock_file_in_existing_dir_blocks_resume_and_recovers(
+    tmp_path, monkeypatch, prior_empty_result
+):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    month = "2024-03"
+    stock = tmp_path / "stock"
+    stock.mkdir()
+    start = datetime.fromisoformat(f"{month}-01T08:00")
+    features = tmp_path / f"{month}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1"],
+                "prediction_at_kst": [start],
+                "feature": [1],
+                **{f"target_{k}": [1.0] for k in TARGETS},
+            }
+        ),
+        features,
+    )
+    stock_file = stock / f"{month}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1", "1"],
+                "observed_at_kst": [start, start + timedelta(hours=1)],
+                "stock_count": [5, 4],
+            }
+        ),
+        stock_file,
+    )
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {k: np.zeros(batch.num_rows) for k in TARGETS},
+    )
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "r1"}, lambda: None)
+
+    def fail_inventory(*args, **kwargs):
+        raise MemoryError("inventory boom")
+
+    with duckdb.connect() as db:
+        completed_path = cp.root / f"{month}.json"
+        hidden = tmp_path / "hidden-stock.parquet"
+        original = None
+        if prior_empty_result:
+            # 재고 없이 완료한 뒤 자료가 도착해 재검증하는 경우.
+            stock_file.rename(hidden)
+            files = {month: features}
+            empty = evaluate_months(
+                db, files, files, (month,), scoring, stock, checkpoint=cp
+            )
+            assert empty["monthly"][month]["inventory_60"]["samples"] == 0
+            original = completed_path.read_bytes()
+            hidden.rename(stock_file)
+
+        # 1) 부분 기록(.partial.json) 생성 후 재고 폴더는 유지한 채 파일만 이동
+        with monkeypatch.context() as scoped:
+            scoped.setattr(metrics, "score_inventory", fail_inventory)
+            with pytest.raises(RuntimeError, match="재고 검증 실패"):
+                evaluate_months(
+                    db,
+                    {month: features},
+                    {month: features},
+                    (month,),
+                    scoring,
+                    stock,
+                    checkpoint=cp,
+                )
+        partial_path = cp.root / f"{month}.partial.json"
+        assert partial_path.is_file()
+        partial_snapshot = partial_path.read_bytes()
+
+        stock_file.rename(hidden)
+        assert stock.is_dir()
+        with pytest.raises(OSError, match="실측 재고 파일"):
+            evaluate_months(
+                db,
+                {month: features},
+                {month: features},
+                (month,),
+                scoring,
+                stock,
+                checkpoint=cp,
+            )
+        if original is None:
+            assert not completed_path.exists()
+        else:
+            assert completed_path.read_bytes() == original
+        assert partial_path.read_bytes() == partial_snapshot
+
+        # 다른 실행 ID의 재개는 타 실행의 이전 기록에 막히지 않는다.
+        other = MonthlyCheckpoint(cp.root, {"run_id": "r2"}, lambda: None)
+        assert (
+            other.load(
+                month,
+                {
+                    "version": 2,
+                    "model": {"run_id": "r2"},
+                    "month": month,
+                    "inputs": {"stock": None},
+                    "directories": {"inventory": True},
+                },
+            )
+            is None
+        )
+
+        # 파일 복원 후 재개하면 재고 지표까지 정상 계산하고 완료 기록을 저장한다.
+        hidden.rename(stock_file)
+        report = evaluate_months(
+            db,
+            {month: features},
+            {month: features},
+            (month,),
+            scoring,
+            stock,
+            checkpoint=cp,
+        )
+        assert report["monthly"][month]["inventory_60"]["samples"] == 1
+        assert completed_path.is_file() and not partial_path.exists()
+        completed_snapshot = completed_path.read_bytes()
+
+        # 2) 완료 기록(.json)이 있는 상태에서 재고 폴더는 유지한 채 파일만 이동
+        stock_file.rename(hidden)
+        with pytest.raises(OSError, match="실측 재고 파일"):
+            evaluate_months(
+                db,
+                {month: features},
+                {month: features},
+                (month,),
+                scoring,
+                stock,
+                checkpoint=cp,
+            )
+        assert completed_path.read_bytes() == completed_snapshot
+
+        # 다시 복원 후 재개하면 정상 완료 결과를 반환한다.
+        hidden.rename(stock_file)
+        resumed = evaluate_months(
+            db,
+            {month: features},
+            {month: features},
+            (month,),
+            scoring,
+            stock,
+            checkpoint=cp,
+        )
+        assert resumed["monthly"][month]["inventory_60"]["samples"] == 1
+
+        # 3) 처음부터 재고 파일이 없었던 월은 재개 시에도 정상 완료된다.
+        empty_stock = tmp_path / "empty-stock"
+        empty_stock.mkdir()
+        cp_empty = MonthlyCheckpoint(
+            tmp_path / "val-empty", {"run_id": "r3"}, lambda: None
+        )
+        first = evaluate_months(
+            db,
+            {month: features},
+            {month: features},
+            (month,),
+            scoring,
+            empty_stock,
+            checkpoint=cp_empty,
+        )
+        second = evaluate_months(
+            db,
+            {month: features},
+            {month: features},
+            (month,),
+            scoring,
+            empty_stock,
+            checkpoint=cp_empty,
+        )
+        assert first["monthly"][month]["inventory_60"]["samples"] == 0
+        assert second == first

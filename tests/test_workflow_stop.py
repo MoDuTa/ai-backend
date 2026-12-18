@@ -449,6 +449,120 @@ def test_repair_rejects_source_version_drift_during_rebuild(tmp_path, monkeypatc
     )
 
 
+def test_publish_boundary_and_stop_request_are_atomic(tmp_path, monkeypatch):
+    from test_training_workflow import write_workflow_inputs
+
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    req = WorkflowRequest(
+        str(drive),
+        str(tmp_path / "sets"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        True,
+        rounds=1,
+        max_minutes=30,
+        settings={"num_threads": 1},
+    )
+    job = create_workflow(tmp_path / "jobs", req)
+    request = WorkflowRequest(**job.read()["request"])
+    datasets = {}
+    for month in ("2024-05", "2024-06"):
+        flow.prepare_month.fn(job, request, month)
+        flow.generate_month.fn(job, request, month)
+        datasets[month] = flow.verify_month.fn(job, request, month)
+    flow.train_workflow_model.fn(job, request, datasets)
+    monkeypatch.setattr(flow, "use_configured_api", lambda: True)
+
+    # 순서 1: 정지가 먼저 수락되면 begin_publish()가 WorkflowStopped를 발생시켜 게시를 건너뛴다.
+    publish_calls = []
+
+    def stop_before_begin():
+        assert job.request_stop(attempt=job.read()["attempt"])
+        original_begin()
+
+    original_begin = job.begin_publish
+
+    def run_validate(root, job_id):
+        try:
+            return flow.validate_and_publish.fn(job, request, datasets)
+        except flow.WorkflowStopped:
+            return None
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(flow, "training_workflow", run_validate)
+        scoped.setattr(
+            flow,
+            "publish_run",
+            lambda folder, d: publish_calls.append(folder) or folder,
+        )
+        scoped.setattr(
+            flow.WorkflowRecord, "begin_publish", lambda self: stop_before_begin()
+        )
+        assert flow.execute_workflow(job) is None
+    assert not publish_calls
+    assert job.read()["status"] == "stopped"
+    assert job.read()["publishing"] is False
+
+    # 게시 도중 실패하면 publishing=False로 복원되어 재개 시 정지 요청이 다시 수락된다.
+    def fail_publish(folder, d):
+        assert job.read()["publishing"] is True
+        assert not job.request_stop()
+        raise RuntimeError("drive disconnected")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(flow, "training_workflow", run_validate)
+        scoped.setattr(flow, "publish_run", fail_publish)
+        with pytest.raises(RuntimeError, match="drive disconnected"):
+            flow.execute_workflow(job)
+    assert job.read()["status"] == "failed"
+    assert job.read()["publishing"] is False
+
+    def stop_after_resume(root, job_id):
+        assert job.read()["publishing"] is False
+        assert job.request_stop(attempt=job.read()["attempt"])
+        try:
+            job.boundary()
+        except flow.WorkflowStopped:
+            return None
+        return job_id
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(flow, "training_workflow", stop_after_resume)
+        assert flow.execute_workflow(job) is None
+    assert job.read()["status"] == "stopped"
+    assert job.read()["publishing"] is False
+
+    # 순서 2: 게시가 먼저 시작되면 publish_run 진행 중 정지 요청은 거부되고 완료된다.
+    real_publish = flow.publish_run
+    stop_rejected_during_publish = False
+
+    def publish_with_concurrent_stop(folder, d):
+        nonlocal stop_rejected_during_publish
+        assert job.read()["publishing"] is True
+        assert not job.request_stop()
+        assert not job.request_stop(attempt=job.read()["attempt"])
+        stop_rejected_during_publish = True
+        return real_publish(folder, d)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(flow, "training_workflow", run_validate)
+        scoped.setattr(flow, "publish_run", publish_with_concurrent_stop)
+        output = flow.execute_workflow(job)
+    assert stop_rejected_during_publish
+    assert (
+        output
+        and (drive / "models" / "horizon-30m" / "lightgbm" / job.model_id).is_dir()
+    )
+    assert job.read()["status"] == "completed"
+    assert job.read()["publishing"] is False
+
+
 @pytest.mark.parametrize("link", ["is_symlink", "is_junction"])
 @pytest.mark.parametrize("component", ["root", "profile", "month", "file"])
 def test_repair_rejects_link_components(tmp_path, monkeypatch, link, component):

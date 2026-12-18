@@ -728,8 +728,12 @@ def validate_and_publish(
                 verify_point(f"{request.horizon.mean_metric}/{metric}", value)
         if "elevation" in request.features:
             return False, str(folder)
-        job.boundary()
-        return False, str(publish_run(folder, Path(request.drive)))
+        job.begin_publish()
+        try:
+            return False, str(publish_run(folder, Path(request.drive)))
+        except BaseException:
+            job.update(publishing=False)
+            raise
 
     output = run_stage(job, "validate", work)
     if job.read()["steps"]["train"]["status"] in {"running", "failed"}:
@@ -964,6 +968,7 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
                     **data,
                     "status": "running",
                     "attempt": data["attempt"] + 1,
+                    "publishing": False,
                     "error": "",
                 }
             )
@@ -979,12 +984,14 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
             job.finish_stop()
             return None
         except Exception as exc:
-            job.update(status="failed", error=redact_user_home(str(exc)))
+            job.update(
+                status="failed", publishing=False, error=redact_user_home(str(exc))
+            )
             raise RuntimeError(str(exc)) from exc
         if output is None and job.stopping():
             job.finish_stop()
             return None
-        job.update(status="completed", output=output)
+        job.update(status="completed", publishing=False, output=output)
         return output
 
 

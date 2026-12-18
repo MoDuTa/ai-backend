@@ -32,6 +32,7 @@ from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, month_end
 from ai_backend.training.monthly_checkpoint import (
     MonthlyCheckpoint,
     directory_files,
+    history_months,
     inventory_inputs,
 )
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
@@ -205,6 +206,7 @@ def score_inventory(
     use_history: bool,
     minutes: int = 60,
     require_stock: bool = False,
+    require_next_stock: bool | None = None,
 ) -> None:
     if minutes not in (60, 120):
         raise ValueError("재고 평가는 60분 또는 120분만 지원합니다.")
@@ -256,10 +258,14 @@ def score_inventory(
         return
     # 종료 재고는 시점 관측값이다. 다음 달 00:00은 평가 기간 내부의 월 경계에만 사용한다.
     files = [str(inventory_dir / f"{month}.parquet")]
-    if following < cutoff:
+    if following < cutoff and require_next_stock is not False:
         next_stock = inventory_dir / f"{following:%Y-%m}.parquet"
         if next_stock.is_file():
             files.append(str(next_stock))
+        elif require_next_stock:
+            raise FileNotFoundError(
+                f"{month} 월말 평가에 필요한 다음 달 재고 파일에 접근할 수 없습니다. {next_stock}"
+            )
     # 실제 정각 재고를 두 시점에서 모두 관측한 행을 평가합니다.
     # 대여·반납 정답의 유무는 재고 평가 표본을 결정하지 않습니다.
     history_join = (
@@ -471,7 +477,22 @@ def evaluate_months(
         )
         return directories, evidence
 
-    def compute(month, identity, evidence, *, require_stock=False):
+    def compute(month, identity, evidence):
+        # 체크포인트 검증은 모든 예측 구간에 같은 입력 목록을 사용한다.
+        stock_dir = inventory_dir
+        selected_files = None
+        require_next_stock = None
+        if identity is not None:
+            inputs = identity["inputs"]
+            if not inputs.get("stock"):
+                stock_dir = None
+            require_next_stock = inputs.get("next") is not None
+            if rental_dir is not None:
+                selected_files = tuple(
+                    rental_dir / f"{key}.parquet"
+                    for key in history_months(month)
+                    if inputs.get(key)
+                )
         with ExitStack() as cache:
             month_features = features
             stock_file, flow_file = inventory_features[month], staged[month]
@@ -487,9 +508,9 @@ def evaluate_months(
                 inventory = InventoryScores()
                 use_history = False
                 try:
-                    if (
-                        inventory_dir is not None
-                        and (inventory_dir / f"{month}.parquet").is_file()
+                    if stock_dir is not None and (
+                        identity is not None
+                        or (stock_dir / f"{month}.parquet").is_file()
                     ):
                         use_history = load_history(
                             db,
@@ -497,6 +518,7 @@ def evaluate_months(
                             date.fromisoformat(f"{month}-01"),
                             evidence=evidence,
                             minutes=minutes,
+                            selected_files=selected_files,
                         )
                 except (duckdb.Error, OSError, ValueError, MemoryError) as exc:
                     if checkpoint:
@@ -512,7 +534,7 @@ def evaluate_months(
                 try:
                     score_inventory(
                         db,
-                        inventory_dir,
+                        stock_dir,
                         stock_file,
                         month,
                         cutoff,
@@ -520,7 +542,8 @@ def evaluate_months(
                         inventory,
                         use_history=use_history,
                         minutes=minutes,
-                        require_stock=require_stock,
+                        require_stock=identity is not None and stock_dir is not None,
+                        require_next_stock=require_next_stock,
                     )
                 except (duckdb.Error, OSError, ValueError, MemoryError) as exc:
                     if checkpoint:
@@ -545,23 +568,19 @@ def evaluate_months(
         if progress:
             progress(month)
         directories, evidence = selection()
-        require_stock = False
         if checkpoint:
             inputs = (
                 inventory_inputs(month, cutoff, inventory_dir, rental_dir, evidence)
                 if durations
                 else {}
             )
-            require_stock = inputs.get("stock") is not None
             identity = checkpoint.identity(
                 month, months, horizon, selection_metric, inputs
             )
             identity["directories"] = directories
             cached = checkpoint.load(month, identity)
         if cached is None:
-            scores, stocks = compute(
-                month, identity, evidence, require_stock=require_stock
-            )
+            scores, stocks = compute(month, identity, evidence)
             if checkpoint:
                 if durations and (
                     selection() != (directories, evidence)

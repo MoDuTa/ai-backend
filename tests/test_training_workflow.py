@@ -548,7 +548,9 @@ def prepared_workflow(tmp_path, monkeypatch):
     return job, request, datasets
 
 
-def test_legacy_request_reuses_v2_after_final_progress_failure(prepared_workflow, monkeypatch):
+def test_legacy_request_reuses_v2_after_final_progress_failure(
+    prepared_workflow, monkeypatch
+):
     job, request, datasets = prepared_workflow
     record = job.read()
     del record["scoring_version"]
@@ -566,7 +568,9 @@ def test_legacy_request_reuses_v2_after_final_progress_failure(prepared_workflow
         with pytest.raises(OSError, match="마지막 진행 기록 실패"):
             training_pipeline.train_workflow_model.fn(job, request, datasets)
     assert job.read()["steps"]["train"]["status"] == "failed"
-    assert read_model_run(folder, "로컬").manifest["scoring_version"] == "model-c-flow-v2"
+    assert (
+        read_model_run(folder, "로컬").manifest["scoring_version"] == "model-c-flow-v2"
+    )
     monkeypatch.setattr(
         training_pipeline, "train_model_c", lambda *a, **k: pytest.fail("재학습")
     )
@@ -584,7 +588,9 @@ def test_legacy_request_reuses_v2_after_final_progress_failure(prepared_workflow
     assert job.read()["steps"]["train"] == step
 
 
-def test_finished_v1_workflow_can_retry_publication_only(prepared_workflow, monkeypatch):
+def test_finished_v1_workflow_can_retry_publication_only(
+    prepared_workflow, monkeypatch
+):
     job, request, datasets = prepared_workflow
     drive = Path(request.drive)
     training_pipeline.train_workflow_model.fn(job, request, datasets)
@@ -601,7 +607,11 @@ def test_finished_v1_workflow_can_retry_publication_only(prepared_workflow, monk
     monkeypatch.setattr(
         training_pipeline, "train_model_c", lambda *a, **k: pytest.fail("재학습")
     )
-    for invalid in ({"status": "pending"}, {"status": "failed"}, {"message": "another-run"}):
+    for invalid in (
+        {"status": "pending"},
+        {"status": "failed"},
+        {"message": "another-run"},
+    ):
         job.update_step("train", **invalid)
         with pytest.raises(ValueError, match="평가 기준"):
             training_pipeline.train_workflow_model.fn(job, request, datasets)
@@ -954,13 +964,21 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                 assert "data-attempt" not in stop_el.props
 
                 # 이후 새 실행(3회)이 시작되면 이전 안내 문구는 지워진다.
-                job.update(status="running", attempt=3)
+                job.update(status="running", attempt=3, publishing=False)
                 refresh.click()
                 await user.should_see("실행 중 · 실행 3회")
                 await user.should_not_see("정지 요청 접수")
                 await user.should_not_see(
                     "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다."
                 )
+
+                # 최종 게시가 시작된 뒤 도착한 정지 클릭은 거부되고 버튼이 비활성화된다.
+                job.update(status="running", attempt=3, publishing=True)
+                user.find(kind=ui.button, content="안전 정지").click()
+                await user.should_see("최종 게시가 시작되어 정지할 수 없습니다.")
+                assert not stop_el.enabled
+                assert "data-attempt" not in stop_el.props
+                assert job.read()["status"] == "running"
             refresh.click()
             await user.should_see("실행 중단 · 이어 실행 가능")
             assert button.enabled
@@ -969,19 +987,29 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
 
 
 @pytest.mark.parametrize(
-    ("accepted", "status", "active", "stale_attempt", "message"),
+    ("accepted", "status", "active", "stale_attempt", "publishing", "message"),
     [
-        (True, "stopping", True, False, "정지 요청 접수"),
-        (False, "stopping", True, False, "이미 정지 요청 처리 중"),
-        (True, "stopped", False, False, "정지 완료"),
-        (False, "completed", False, False, "이미 실행이 완료되었습니다."),
-        (False, "running", False, False, "현재 정지할 수 없는 실행입니다."),
-        (None, "running", True, False, "정지 요청 실패"),
+        (True, "stopping", True, False, False, "정지 요청 접수"),
+        (False, "stopping", True, False, False, "이미 정지 요청 처리 중"),
+        (True, "stopped", False, False, False, "정지 완료"),
+        (False, "completed", False, False, False, "이미 실행이 완료되었습니다."),
+        (False, "running", False, False, False, "현재 정지할 수 없는 실행입니다."),
+        (None, "running", True, False, False, "정지 요청 실패"),
+        (
+            False,
+            "running",
+            True,
+            False,
+            True,
+            "최종 게시가 시작되어 정지할 수 없습니다.",
+        ),
+        (None, "running", True, False, True, "정지 요청 실패"),
         (
             False,
             "running",
             True,
             True,
+            False,
             "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다.",
         ),
         (
@@ -989,17 +1017,22 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
             "completed",
             False,
             True,
+            False,
             "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다.",
         ),
     ],
 )
 def test_stop_feedback_uses_latest_status(
-    accepted, status, active, stale_attempt, message
+    accepted, status, active, stale_attempt, publishing, message
 ):
-    if stale_attempt:
+    if stale_attempt or publishing:
         assert (
             workflow_ui.stop_feedback(
-                accepted, status, active, stale_attempt=stale_attempt
+                accepted,
+                status,
+                active,
+                stale_attempt=stale_attempt,
+                publishing=publishing,
             )
             == message
         )
@@ -1025,9 +1058,17 @@ def weather_publication(tmp_path, monkeypatch):
         job = create_workflow(
             tmp_path / "jobs",
             WorkflowRequest(
-                str(drive), str(tmp_path / "sets"), str(tmp_path / "models"),
-                str(tmp_path / "tracking"), ("2024-05",), "2024-06", "2024-06",
-                ("weather",), True, rounds=2, settings={"num_threads": 1},
+                str(drive),
+                str(tmp_path / "sets"),
+                str(tmp_path / "models"),
+                str(tmp_path / "tracking"),
+                ("2024-05",),
+                "2024-06",
+                "2024-06",
+                ("weather",),
+                True,
+                rounds=2,
+                settings={"num_threads": 1},
             ),
         )
         request = WorkflowRequest(**job.read()["request"])
@@ -1043,10 +1084,19 @@ def weather_publication(tmp_path, monkeypatch):
     assert request.profile != original_profile
     monkeypatch.setattr(training_pipeline, "flow_run", SimpleNamespace(id="retry"))
     monkeypatch.setattr(
-        training_pipeline, "validate_and_publish", training_pipeline.validate_and_publish.fn
+        training_pipeline,
+        "validate_and_publish",
+        training_pipeline.validate_and_publish.fn,
     )
-    for name in ("prepare_month", "generate_month", "share_month", "train_workflow_model"):
-        monkeypatch.setattr(training_pipeline, name, lambda *a: pytest.fail("게시 외 단계 실행"))
+    for name in (
+        "prepare_month",
+        "generate_month",
+        "share_month",
+        "train_workflow_model",
+    ):
+        monkeypatch.setattr(
+            training_pipeline, name, lambda *a: pytest.fail("게시 외 단계 실행")
+        )
 
     def retry():
         return training_pipeline.training_workflow.fn(str(job.root), job.id)
@@ -1083,18 +1133,28 @@ def test_weather_publication_allows_only_matching_tuning_history(weather_publica
     manifest = json.loads(original)
     job.update(request=replace(request, tuning_trials=2).to_record())
     job.update_step(
-        "tune", status="completed", best_trial=0, datasets=datasets,
+        "tune",
+        status="completed",
+        best_trial=0,
+        datasets=datasets,
         training_settings=manifest["training_settings"],
     )
     legacy = job.read()
     # 출처가 한쪽에만 남거나 양쪽이 서로 다른 경우는 게시하지 않는다.
     first = {"trial_number": 0}
-    for step_origin, model_origin in ((first, None), (None, first), (first, {"trial_number": 1})):
+    for step_origin, model_origin in (
+        (first, None),
+        (None, first),
+        (first, {"trial_number": 1}),
+    ):
         job.write(legacy)
         if step_origin is not None:
             job.update_step("tune", tuning_origin=step_origin)
         if model_origin is not None:
-            path.write_text(json.dumps({**manifest, "tuning_origin": model_origin}), encoding="utf-8")
+            path.write_text(
+                json.dumps({**manifest, "tuning_origin": model_origin}),
+                encoding="utf-8",
+            )
         with pytest.raises(ValueError, match="이전 튜닝 결과"):
             retry()
         path.write_bytes(original)
@@ -1102,7 +1162,9 @@ def test_weather_publication_allows_only_matching_tuning_history(weather_publica
 
     # 구형 기록도 선택된 설정이 저장된 모델과 일치해야 한다.
     job.write(legacy)
-    job.update_step("tune", training_settings={**manifest["training_settings"], "rounds": 3})
+    job.update_step(
+        "tune", training_settings={**manifest["training_settings"], "rounds": 3}
+    )
     with pytest.raises(ValueError, match="요청 설정"):
         retry()
     assert not published.exists()
@@ -1138,7 +1200,7 @@ def test_weather_publication_after_interrupted_train_checkpoint(
         del record["scoring_version"]
         job.write(record)
     published = Path(request.drive) / "models" / "lightgbm" / job.model_id
-    for status in (("pending", "failed") if legacy else ("pending",)):
+    for status in ("pending", "failed") if legacy else ("pending",):
         job.update_step("train", status=status, message="")
         with pytest.raises(ValueError, match="학습을 완료한 기록"):
             retry()
@@ -1170,6 +1232,8 @@ def test_weather_publication_after_interrupted_train_checkpoint(
     retry()
     assert published.is_dir()
     assert job.read()["steps"]["train"] == {
-        **interrupted, "status": "reused", "message": job.model_id,
+        **interrupted,
+        "status": "reused",
+        "message": job.model_id,
     }
     assert not (request.dataset_root / request.profile).exists()
