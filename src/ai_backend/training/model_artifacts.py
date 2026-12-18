@@ -116,31 +116,33 @@ class ModelArtifacts:
         """이전 시도에서 검증한 파일만 한 개씩 현재 실행에 다시 저장한다."""
         identity = fit_identity(self.manifest)
         root = self.folder.parent
-        if root.resolve() != root.parent.resolve() / root.name:
+        resolved_root = root.resolve()
+        if resolved_root != root.parent.resolve() / root.name:
             raise ValueError("중간 저장 경로가 모델 폴더 밖을 가리킵니다.")
         # 다른 작업이 목록 조회 직후 중간 폴더를 정리해도 나머지 후보는 유효하다.
         markers = []
         for folder in root.iterdir():
+            if folder == self.folder:
+                continue
             marker = folder / "progress.json"
-            if (
-                folder == self.folder
-                or not direct_path(root, marker)
-                or not marker.is_file()
-            ):
-                continue
             try:
+                if not direct_path(root, marker) or not marker.is_file():
+                    continue
                 info = marker.stat()
-                self._previous[marker] = (info.st_ino, info.st_mtime_ns, info.st_size)
-                markers.append((info.st_mtime_ns, marker))
-            except FileNotFoundError:
+            except OSError:
+                logging.getLogger(__name__).warning(
+                    "이전 모델 복구 후보 접근 실패: %s", marker, exc_info=True
+                )
                 continue
+            self._previous[marker] = (info.st_ino, info.st_mtime_ns, info.st_size)
+            markers.append((info.st_mtime_ns, marker))
         for _, marker in sorted(markers, reverse=True):
-            if (
-                marker.parent == self.folder
-                or marker.resolve() != root.resolve() / marker.parent.name / marker.name
-            ):
+            if marker.parent == self.folder:
                 continue
             try:
+                resolved_marker = marker.resolve()
+                if resolved_marker != resolved_root / marker.parent.name / marker.name:
+                    continue
                 state = json.loads(marker.read_text(encoding="utf-8"))
                 old = state["manifest"]
                 if (
@@ -152,7 +154,13 @@ class ModelArtifacts:
                     or not isinstance(state["completed"], dict)
                 ):
                     continue
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            except OSError:
+                self._previous.pop(marker, None)
+                logging.getLogger(__name__).warning(
+                    "이전 모델 복구 후보 접근 실패: %s", marker, exc_info=True
+                )
+                continue
+            except (ValueError, KeyError, TypeError, AttributeError):
                 continue
             for target in self.targets:
                 if target in self.completed:
@@ -166,14 +174,20 @@ class ModelArtifacts:
                     if (
                         not direct_path(root, path)
                         or entry["filename"] != name
-                        or path.resolve() != marker.resolve().parent / "bundle" / name
+                        or path.resolve() != resolved_marker.parent / "bundle" / name
                         or path.stat().st_size != entry["size_bytes"]
                         or checksum(path) != entry["sha256"]
                     ):
                         continue
                     # Random Forest 파일에는 실행 ID가 내장된다. 새 실행의 계약으로 재저장한다.
                     model = read_model(path, target, old, threads)
-                except (KeyError, TypeError, ValueError, OSError):
+                except OSError:
+                    self._previous.pop(marker, None)
+                    logging.getLogger(__name__).warning(
+                        "이전 모델 복구 파일 접근 실패: %s", path, exc_info=True
+                    )
+                    continue
+                except (KeyError, TypeError, ValueError):
                     continue
                 if old.get("run_id") == self.manifest["run_id"]:
                     # Re-serialization (especially skops) can change the scoring identity.

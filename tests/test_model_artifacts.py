@@ -189,8 +189,9 @@ def test_six_model_resume_skips_legacy_eight_target_marker(tmp_path, monkeypatch
     assert not new.completed
 
 
-def test_resume_continues_after_enumerated_marker_disappears(tmp_path, monkeypatch):
-    from pathlib import Path
+def test_resume_continues_after_enumerated_marker_disappears(
+    tmp_path, monkeypatch, caplog
+):
     from unittest.mock import Mock
 
     from ai_backend.training import model_artifacts as mod
@@ -201,16 +202,139 @@ def test_resume_continues_after_enumerated_marker_disappears(tmp_path, monkeypat
     with old.stage(target) as path:
         path.write_bytes(b"valid")
     current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
-    missing = old.folder.parent / "removed" / "progress.json"
-    existing = old.folder / "progress.json"
+    root = old.folder.parent
+    removed_dir = root / "removed"
+    removed_dir.mkdir()
+    missing = removed_dir / "progress.json"
+    missing.write_text("{}", encoding="utf-8")
     model = Mock()
     model.model_to_string.return_value = "valid"
     monkeypatch.setattr(mod, "read_model", lambda *args: model)
+    iterdir = Path.iterdir
+    is_file = Path.is_file
+    disappeared = False
+
+    def enumerated(path):
+        if path == root:
+            return iter([removed_dir, old.folder, current.folder])
+        return iterdir(path)
+
+    def vanish_after_is_file(path):
+        nonlocal disappeared
+        result = is_file(path)
+        if path == missing and result and not disappeared:
+            disappeared = True
+            missing.unlink()
+        return result
+
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "glob", lambda *_: iter([missing, existing]))
+        patch.setattr(Path, "iterdir", enumerated)
+        patch.setattr(Path, "is_file", vanish_after_is_file)
         current.resume(1)
+    assert disappeared
+    assert "복구 후보 접근 실패" in caplog.text
     assert list(current.completed) == [target]
     assert (current.bundle / f"{target}.txt").read_bytes() == b"valid"
+
+
+@pytest.mark.parametrize("stage", ["direct_path", "is_file", "stat", "resolve"])
+def test_resume_skips_inaccessible_candidate_and_preserves_others(
+    tmp_path, monkeypatch, caplog, stage
+):
+    from ai_backend.training import model_artifacts as mod
+
+    spec = {"run_id": RUN_ID, "algorithm": "lightgbm"}
+    valid = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    blocked = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    foreign = ModelArtifacts(tmp_path, {**spec, "run_id": "other-run"}, DEFAULT_HORIZON)
+    target = valid.targets[0]
+    for obj, payload in ((valid, b"valid"), (blocked, b"blocked"), (foreign, b"other")):
+        with obj.stage(target) as path:
+            path.write_bytes(payload)
+    current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    root = valid.folder.parent
+    blocked_marker = blocked.folder / "progress.json"
+    monkeypatch.setattr(mod, "read_model", lambda *args: object())
+    iterdir = Path.iterdir
+
+    def ordered(path):
+        if path == root:
+            return iter([blocked.folder, foreign.folder, valid.folder, current.folder])
+        return iterdir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "iterdir", ordered)
+        if stage == "direct_path":
+            original = mod.direct_path
+
+            def deny(base, path):
+                if path == blocked_marker:
+                    raise PermissionError("blocked direct_path")
+                return original(base, path)
+
+            patch.setattr(mod, "direct_path", deny)
+        else:
+            original = getattr(Path, stage)
+
+            def deny_path(path, *args, **kwargs):
+                if path == blocked_marker:
+                    raise PermissionError(f"blocked {stage}")
+                return original(path, *args, **kwargs)
+
+            patch.setattr(Path, stage, deny_path)
+        current.resume(1, boundary=lambda: None)
+
+    assert "복구 후보 접근 실패" in caplog.text
+    assert list(current.completed) == [target]
+    assert (current.bundle / f"{target}.txt").read_bytes() == b"valid"
+    assert blocked.folder.exists() and blocked_marker.is_file()
+    assert foreign.folder.exists()
+
+    for remaining in current.targets[1:]:
+        with current.stage(remaining) as path:
+            path.write_bytes(b"new")
+    current.publish(tmp_path / RUN_ID)
+    current.cleanup_previous()
+    assert blocked.folder.exists() and blocked_marker.is_file()
+    assert foreign.folder.exists()
+    assert not valid.folder.exists()
+
+
+def test_resume_propagates_root_and_current_stage_errors(tmp_path, monkeypatch):
+    from ai_backend.training import model_artifacts as mod
+
+    spec = {"run_id": RUN_ID, "algorithm": "lightgbm"}
+    old = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    target = old.targets[0]
+    with old.stage(target) as path:
+        path.write_bytes(b"valid")
+    current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    root = old.folder.parent
+    iterdir = Path.iterdir
+
+    def deny_root(path):
+        if path == root:
+            raise PermissionError("root inaccessible")
+        return iterdir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "iterdir", deny_root)
+        with pytest.raises(PermissionError, match="root inaccessible"):
+            current.resume(1)
+
+    monkeypatch.setattr(mod, "read_model", lambda *args: object())
+    replace = Path.replace
+    current_marker = current.folder / "progress.json"
+
+    def fail_stage(path, destination):
+        if destination == current_marker:
+            raise PermissionError("current checkpoint write failed")
+        return replace(path, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_stage)
+        with pytest.raises(PermissionError, match="current checkpoint write failed"):
+            current.resume(1)
 
 
 def test_cleanup_requires_local_publish_and_matching_owner(
