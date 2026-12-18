@@ -4,6 +4,7 @@ from pathlib import Path
 
 import duckdb
 
+from ai_backend.duckdb_config import station_batch_size
 from ai_backend.features.registry import GROUP_OUTPUT_COLUMNS, ND_GROUPS
 from ai_backend.preprocessing.recent_usage_t4 import T4_SQL
 
@@ -36,8 +37,9 @@ def stage_nd(db: duckdb.DuckDBPyConnection, groups: tuple[str, ...]) -> None:
     stations = db.execute(
         "SELECT DISTINCT station_no FROM t4_counts ORDER BY 1"
     ).fetchall()
-    for i in range(0, len(stations), 300):
-        batch = stations[i : i + 300]
+    size = station_batch_size()
+    for i in range(0, len(stations), size):
+        batch = stations[i : i + size]
         db.execute("INSERT INTO nd_recent " + T4_SQL, [batch[0][0], batch[-1][0]])
 
     # 전체 이웃 수는 거래 유무와 무관하다. SD는 예측일의 기준판과 적용일을 모두 확인한다.

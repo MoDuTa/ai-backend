@@ -739,6 +739,32 @@ def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
         build_monthly_dataset(drive, out, "2024-05", ("dc",))
 
 
+def test_stage_nd_respects_station_batch_size(monkeypatch):
+    from unittest.mock import Mock
+
+    from ai_backend.preprocessing.neighbor_usage_nd import stage_nd
+
+    monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", "2")
+    with duckdb.connect() as db:
+        db.execute("""
+            CREATE TEMP TABLE t4_counts AS
+            SELECT id AS station_no, TIMESTAMP '2024-05-01' AS bucket_start_kst,
+                   1 AS rental_count, 0 AS return_count
+            FROM (VALUES ('2'), ('10'), ('1')) AS stations(id)
+        """)
+        tracked = Mock(wraps=db)
+        stage_nd(tracked, ())
+        # 문자열 순서로 두 곳씩 나누고 마지막 한 곳도 집계한다.
+        ranges = [
+            call.args[1] for call in tracked.execute.call_args_list
+            if call.args[0].startswith("INSERT INTO nd_recent")
+        ]
+        assert ranges == [["1", "10"], ["2", "2"]]
+        assert db.execute("""
+            SELECT station_no, count(*) FROM nd_recent GROUP BY 1 ORDER BY 1
+        """).fetchall() == [("1", 6), ("10", 6), ("2", 6)]
+
+
 def test_nd_uses_t4_with_daily_sd_and_monthly_directional_dc(work_dir: Path):
     drive, out = work_dir / "drive", work_dir / "out"
     write_fixture(drive)
