@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import daejeon_monthly, local_data
 from ai_backend.features.custom_features import stage_custom_feature
@@ -648,7 +649,7 @@ def build_monthly_dataset(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--drive-root", required=True, type=Path)
-    parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
+    parser.add_argument("--output-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument("--month", required=True)
     parser.add_argument(
         "--max-minutes",

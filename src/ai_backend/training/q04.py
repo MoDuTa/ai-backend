@@ -11,6 +11,7 @@ import duckdb
 import numpy as np
 import pyarrow.parquet as pq
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import checksum, code_version
 from ai_backend.features.monthly_inputs import station_query
@@ -24,7 +25,7 @@ from ai_backend.training.model_c_data import month_end
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
 HORIZON = PredictionHorizon(120)
-ROOT = Path("data/evaluation")
+ROOT = storage_settings.EVALUATION
 VERSION = "seoul-q04-v1"
 KEYS = "station_no, prediction_at_kst"
 FLAGS = (

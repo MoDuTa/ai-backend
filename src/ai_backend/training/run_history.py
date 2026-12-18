@@ -19,6 +19,7 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param, RunT
 from mlflow.exceptions import MlflowException
 from sqlalchemy.exc import SQLAlchemyError
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
 from ai_backend.features.sharing_policy import (
     NOTICE,
@@ -91,7 +92,7 @@ class Operator:
 
 
 def local_tracking_dir() -> Path:
-    return Path(os.environ.get("MODUTA_MLFLOW_DIR") or "data/mlflow")
+    return storage_settings.tracking_dir()
 
 
 def tracking_client(directory: Path) -> MlflowClient:

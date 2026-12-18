@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.local_job import local_job
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
@@ -407,13 +408,13 @@ def main():
         "--worker", default=os.getenv("MODUTA_WORKER_ID"), help="이 PC에 할당한 고유 ID"
     )
     parser.add_argument(
-        "--drive-root", type=Path, default=os.getenv("MODUTA_DRIVE_ROOT") or None
+        "--drive-root", type=Path, default=storage_settings.drive_root()
     )
-    parser.add_argument("--models-dir", type=Path, default=Path("data/models/model_c"))
+    parser.add_argument("--models-dir", type=Path, default=storage_settings.MODEL_C)
     parser.add_argument(
         "--tracking-dir",
         type=Path,
-        default=os.getenv("MODUTA_MLFLOW_DIR") or "data/mlflow",
+        default=storage_settings.tracking_dir(),
     )
     parser.add_argument("--poll-seconds", type=int, default=30)
     parser.add_argument(

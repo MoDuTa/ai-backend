@@ -23,6 +23,7 @@ from prefect.settings import (
     temporary_settings,
 )
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.features import local_data
 from ai_backend.features.build_monthly_dataset import build_monthly_dataset
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
@@ -948,7 +949,7 @@ def main() -> None:
                 args.workflow_dir,
                 WorkflowRequest(
                     str(args.drive_root.resolve()),
-                    str((args.dataset_dir or Path("data/training_sets")).resolve()),
+                    str((args.dataset_dir or storage_settings.TRAINING_SETS).resolve()),
                     str((args.models_dir or DEFAULT_MODELS_DIR).resolve()),
                     str(local_tracking_dir().resolve()),
                     tuple(args.train_months),

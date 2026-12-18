@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import daejeon_monthly
 from ai_backend.features.data_versions import (
@@ -336,7 +337,7 @@ def main():
         required=True,
         help="기존 60분 학습셋의 월 폴더 한 개 이상",
     )
-    parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
+    parser.add_argument("--output-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument(
         "--max-minutes",
         type=int,

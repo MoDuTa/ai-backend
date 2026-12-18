@@ -32,3 +32,17 @@ def test_relocated_nationwide_user_input(tmp_path):
     assert resolve_regional_input(tmp_path, old, "seoul") == target
     with pytest.raises(ValueError):
         resolve_regional_input(tmp_path, old, "daejeon")
+
+
+def test_local_settings_respect_command_line_and_environment(tmp_path, monkeypatch):
+    from ai_backend.core import settings
+
+    monkeypatch.setenv("MODUTA_DRIVE_ROOT", "")
+    monkeypatch.delenv("MODUTA_MLFLOW_DIR", raising=False)
+    assert settings.drive_root() is None
+    assert settings.tracking_dir().as_posix() == "data/mlflow"
+    monkeypatch.setenv("MODUTA_DRIVE_ROOT", str(tmp_path / "공유"))
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    assert settings.drive_root() == tmp_path / "공유"
+    assert settings.drive_root(tmp_path) == tmp_path
+    assert settings.tracking_dir() == tmp_path / "tracking"
