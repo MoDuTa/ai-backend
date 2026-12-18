@@ -11,7 +11,7 @@ from ai_backend.features.rental_windows import (
     load_evidence,
     target_windows_sql,
 )
-from ai_backend.features.station_batches import write_station_batches
+from ai_backend.features.station_batches import BatchCallback, write_station_batches
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 RECORDED_TARGET_BASIS = "three consecutive recorded buckets; absent buckets are unknown"
@@ -74,6 +74,7 @@ def write_targets(
     end: date,
     output: Path,
     *,
+    batch_progress: BatchCallback | None = None,
     evidence: tuple[Path, ...] = (),
     status_files: tuple[Path, ...] = (),
     horizon: PredictionHorizon = DEFAULT_HORIZON,
@@ -110,6 +111,7 @@ def write_targets(
             [row[0] for row in stations],
             query,
             lambda lo, hi: [first_slot, slot_end, lo, hi, end],
+            batch_progress=batch_progress,
         )
         return
 
@@ -123,6 +125,7 @@ def write_targets(
         [row[0] for row in stations],
         _recorded_sql(horizon, bool(status_files), batched=True),
         lambda lo, hi: [lo, hi, start, end],
+        batch_progress=batch_progress,
     )
 
 

@@ -68,7 +68,7 @@ from ai_backend.features.seoul_weather import (
     stage_weather_fills,
 )
 from ai_backend.features.sharing_policy import srtm_local_only
-from ai_backend.features.station_batches import write_station_batches
+from ai_backend.features.station_batches import BatchCallback, write_station_batches
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.neighbor_usage_nd import (
     nd_coverage,
@@ -131,6 +131,7 @@ def write_features(
     output: Path,
     *,
     legacy: bool,
+    batch_progress: BatchCallback | None = None,
 ) -> dict | None:
     start, end = inputs.start, inputs.end
     files = inputs.files
@@ -337,6 +338,7 @@ def write_features(
         write_station_batches(
             db, output, stations, query,
             lambda lo, hi: query_params + [lo, hi] * bound_pairs,
+            batch_progress=batch_progress,
         )
     finally:
         db.execute("DROP TABLE monthly_stations; DROP TABLE monthly_slots")
@@ -355,6 +357,7 @@ def build_monthly_dataset(
     features: tuple[str, ...] | None = None,
     *,
     progress: Callable[[BuildStage], None] | None = None,
+    batch_progress: BatchCallback | None = None,
     include_estimated_zeros: bool = False,
     region: str = SEOUL,
     expected_catalog: str | None = None,
@@ -500,7 +503,9 @@ def build_monthly_dataset(
                     db, inputs, selected, feature_path, station_hashes=station_hashes
                 )
             else:
-                weather_info = write_features(db, inputs, selected, feature_path, legacy=legacy)
+                weather_info = write_features(
+                    db, inputs, selected, feature_path, legacy=legacy, batch_progress=batch_progress
+                )
             feature_count = pq.read_metadata(feature_path).num_rows
             if not feature_count:
                 raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
@@ -516,6 +521,7 @@ def build_monthly_dataset(
                     targets,
                     evidence=inputs.files.get("target_evidence", ()),
                     status_files=status_files,
+                    batch_progress=batch_progress,
                     horizon=horizon,
                 )
             report(BuildStage.QUALITY)

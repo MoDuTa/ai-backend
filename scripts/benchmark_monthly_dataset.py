@@ -83,6 +83,9 @@ def main():
             include_estimated_zeros=args.estimated,
             horizon=PredictionHorizon(120),
             progress=progress,
+            batch_progress=lambda batch: emit(
+                completed=batch.completed, total=batch.total
+            ),
         )
         emit(feature_rows=features, target_rows=targets)
     except Exception as error:
