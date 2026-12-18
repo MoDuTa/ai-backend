@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
-from ai_backend.duckdb_config import monthly_config
+from ai_backend.duckdb_config import monthly_config, station_batch_size
 from ai_backend.features import daejeon_monthly, local_data
 from ai_backend.features.custom_features import stage_custom_feature
 from ai_backend.features.data_versions import (
@@ -317,18 +317,16 @@ def write_features(
         """
     )
     order = " ORDER BY s.station_no, t.prediction_at_kst"
-    if not recent_keys and not neighbors and not use_t4 and not nd_groups:
-        db.sql(query + order, params=query_params).write_parquet(str(output), compression="zstd")
-        return weather_info
-
-    # 최근 실적은 월 수백만 행입니다. 번호순으로 나눠 조인하고 한 파일에
-    # 차례로 써서 전체 대여소를 동시에 정렬할 때의 메모리 사용을 줄입니다.
+    # 대여소의 시계열을 나누지 않고 번호순으로 월 전체를 한 파일에 이어 쓴다.
+    # 최근 이용량 없이 기상만 선택한 경우도 전체 월을 한꺼번에 정렬하지 않는다.
     numbers = db.execute(
         STATION_SNAPSHOTS_SQL
         + "SELECT DISTINCT station_no FROM stations WHERE nullif(station_no, '') IS NOT NULL ORDER BY 1",
         [query_params[0]],
     ).fetchall()
-    batch_size = 100 if neighbors or use_t4 or nd_groups else 400
+    if not numbers:
+        raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
+    batch_size = station_batch_size()
     bound_pairs = 1 + len(neighbors) + len(nd_groups) + int(use_t4 and not nd_groups)
     writer = None
     try:
