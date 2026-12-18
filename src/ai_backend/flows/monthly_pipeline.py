@@ -11,7 +11,11 @@ from ai_backend.features.build_monthly_dataset import BuildStage, build_monthly_
 from ai_backend.features.daejeon_monthly import source_path
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
-from ai_backend.features.dataset_sharing import publish_monthly_dataset
+from ai_backend.features.dataset_sharing import (
+    DATASET_FILES,
+    QUALITY_FILE,
+    publish_monthly_dataset,
+)
 from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.monthly_inputs import (
     DAEJEON_PRESSURE_RELEASE,
@@ -151,7 +155,16 @@ class MonthlyPipeline:
             created = prepare_seoul_inputs(
                 self.drive, month, self.features, prepare_missing=self.prepare_missing
             )
-        self._inputs(month)
+        inputs = self._inputs(month)
+        if self.region == DAEJEON and self.target_policy in ("B", "C"):
+            from ai_backend.training.daejeon_targets import policy_inputs
+
+            paths = policy_inputs(self.drive, inputs, self.target_policy)
+            missing = [path.stem for path in paths[1:] if not path.is_file()]
+            if missing:
+                raise ValueError(f"대전 B·C 10분 실적 누락 월: {', '.join(missing)}")
+            if not inputs.extended_targets:
+                raise ValueError(f"{month} 대전 B·C에는 60분 기준 정답과 10분 실적이 필요합니다.")
         return created
 
     def _check_manifest(self, month: str, manifest: dict) -> None:
@@ -261,6 +274,9 @@ class MonthlyPipeline:
         """입력 버전이 같은 기존 월은 재사용하고, 새 월은 피처·정답 행 수를 반환한다."""
         folder = self.folder(month)
         if reuse and folder.exists():
+            missing = [name for name in (*DATASET_FILES, QUALITY_FILE) if not (folder / name).is_file()]
+            if missing:
+                raise ValueError(f"{month} 학습셋 재사용 불가 · 누락 파일: {', '.join(missing)}")
             manifest = read_report(folder / "manifest.json", preserve_io=True)
             if expected_catalog is not None and (
                 manifest.get("regional_catalog_sha256") != expected_catalog
@@ -296,4 +312,5 @@ class MonthlyPipeline:
             self.drive,
             expected_id=dataset_id,
             region=self.region,
+            expected_policy=self.target_policy or "A" if self.region == DAEJEON else None,
         )

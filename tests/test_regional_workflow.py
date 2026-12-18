@@ -1,5 +1,6 @@
 """지역별 Prefect 실행과 재개를 임시 Drive에서 검증한다."""
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -189,3 +190,52 @@ def test_daejeon_request_keeps_explicit_regional_keys(tmp_path):
     assert record["region"] == "daejeon"
     assert record["target_policy"] == "C" and record["station_identity"] is True
     assert WorkflowRequest(**record) == request
+
+
+@pytest.mark.parametrize("name", ["features.parquet", "targets.parquet", "quality.json", "manifest.json"])
+def test_reuse_requires_complete_folder(monthly, name):
+    folder = monthly.folder("2025-06")
+    (folder / name).unlink()
+    with pytest.raises(ValueError, match=name):
+        monthly.generate("2025-06")
+    assert folder.exists() and not (folder / name).exists()
+
+
+@pytest.mark.parametrize("policy", ["B", "C"])
+def test_prepare_checks_previous_v4_months(monthly, monkeypatch, policy):
+    from ai_backend.features.daejeon_monthly import source_path
+    from ai_backend.features.monthly_inputs import find_month_inputs
+    from ai_backend.preprocessing.tashu_10min import INTERNAL
+
+    inputs = find_month_inputs(monthly.drive, "2025-06", region="daejeon")
+    inputs.files["station_identity"] = ()
+    monkeypatch.setattr("ai_backend.flows.monthly_pipeline.find_month_inputs",
+                        lambda *args, **kwargs: replace(inputs, extended_targets=True))
+    plan = replace(monthly, station_identity=True, target_policy=policy)
+    trips = source_path(plan.drive, "rentals", "2025-06")
+    trips.parent.mkdir(parents=True, exist_ok=True)
+    trips.touch()
+    trips.with_name("manifest.json").write_text(json.dumps({
+        "region": "daejeon", "range": ["2025-05", "2025-06"],
+        "excluded_if_either_station": sorted(INTERNAL),
+    }))
+    with pytest.raises(ValueError, match="실적 누락 월: 2025-05"):
+        plan.prepare("2025-06")
+
+
+@pytest.mark.parametrize("consistent", [False, True])
+def test_recheck_policy_at_publication(monthly, consistent):
+    from ai_backend.training import daejeon_policy
+
+    month = "2025-06"
+    dataset_id = monthly.verify(month)
+    path = monthly.folder(month) / "manifest.json"
+    record = json.loads(path.read_bytes())
+    record["target_policy"] = "C"
+    if consistent:
+        record["target_basis"] = daejeon_policy.WEIGHTED
+        record.update(daejeon_policy.metadata(daejeon_policy.WEIGHTED))
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="대전 정답 정책"):
+        monthly.publish(month, dataset_id)
+    assert not (monthly.drive / "regions/daejeon/training_sets").exists()

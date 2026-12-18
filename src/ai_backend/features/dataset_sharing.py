@@ -24,6 +24,7 @@ def publish_monthly_dataset(
     drive: Path,
     *,
     expected_id: str | None = None,
+    expected_policy: str | None = None,
     region: str = SEOUL,
 ) -> Path:
     """Keep the relative layout and protect any existing shared copy."""
@@ -61,6 +62,16 @@ def publish_monthly_dataset(
     if manifest.get("region", SEOUL) != region:
         raise ValueError("학습셋 지역과 공유 대상 지역이 다릅니다.")
 
+    if region == DAEJEON:
+        from ai_backend.training import daejeon_policy
+        from ai_backend.training.model_c_data import manifest_target_basis
+
+        # 실제로 복사할 명세에서 검사한다. 검증 이후 바뀐 정책도 게시하지 않는다.
+        basis = manifest_target_basis(manifest)
+        if basis not in daejeon_policy.BASES.values() or (
+            expected_policy is not None and basis != daejeon_policy.BASES.get(expected_policy)
+        ):
+            raise ValueError("대전 정답 정책과 학습셋의 정답 기준이 일치하지 않습니다.")
     minutes = manifest.get("max_minutes", 60)
     horizon = PredictionHorizon(minutes)
     if version != horizon.dataset_folder:
