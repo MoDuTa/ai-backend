@@ -4,6 +4,7 @@ import asyncio
 import shutil
 from functools import partial
 
+import pytest
 from nicegui import ui
 from nicegui.testing import user_simulation
 from test_daejeon_training import monthly as monthly  # noqa: PLC0414
@@ -35,12 +36,16 @@ async def select_training_month(user):
     user.find(kind=ui.checkbox, content="2025-06").click()
 
 
-def test_restore_daejeon_training_after_reconnect(monthly, tmp_path, monkeypatch):
+@pytest.mark.parametrize("stored", [None, {}, {"region": "seoul"}])
+def test_restore_daejeon_training_after_reconnect(monthly, tmp_path, monkeypatch, stored):
+    from ai_backend.ui.tab_state import TabState
+
     status = TrainingStatus(
         "대전 실행", Progress("fit", "타슈 모델 학습 중"), "fit", region="daejeon"
     )
     monkeypatch.setattr(TrainingJob, "status", property(lambda self: status))
-    page = partial(dashboard, monthly.drive, monthly.datasets, tmp_path / "models")
+    state = TabState("test", stored) if stored is not None else None
+    page = partial(dashboard, monthly.drive, monthly.datasets, tmp_path / "models", state=state)
 
     async def reconnect():
         async with user_simulation(page) as user:

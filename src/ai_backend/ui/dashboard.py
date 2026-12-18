@@ -885,6 +885,7 @@ def dashboard(
                 set_source,
                 horizon_field=minutes,
                 state=state,
+                running_region=initial_region if initial_status and initial_status.running else None,
             )
         with (
             ui.tab_panel(training_tab).mark("training-panel"),

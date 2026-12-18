@@ -309,6 +309,7 @@ def dataset_workspace(
     horizon_field: ui.select | None = None,
     *,
     state: TabState | None = None,
+    running_region: str | None = None,
 ) -> Callable[[], dict | None]:
     ready = False
     path_unknown = False
@@ -883,8 +884,11 @@ def dataset_workspace(
         month_inputs = None
         previous_root = connected_root
         wanted = region_field.value or SEOUL
-        if request == 1 and state:
-            wanted = state.string("region", SEOUL)
+        if request == 1:
+            if running_region is not None:
+                wanted = running_region
+            elif state:
+                wanted = state.string("region", wanted)
         if wanted != selected_region:
             entries = []
             table.clear()
