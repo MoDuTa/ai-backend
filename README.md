@@ -1276,6 +1276,8 @@ uv run python -m ai_backend.features.rental_windows `
 
 서울 전역 재배치 실험은 [하루 실행과 성능 측정](docs/rebalancing/README.md#하루-실행과-성능-측정) 명령으로 트럭 미사용과 모의 배차를 비교합니다. `--ortools`를 추가하면 [FieldOps 작업량 계획](docs/rebalancing/README.md#fieldops-전체-계획과-부분-갱신)을 바탕으로 [차량별 방문 순서와 이동·상하차](docs/rebalancing/README.md#or-tools-차량-배차와-사건)를 모의합니다. 세부 예제는 [하루 입력과 자전거 수량 검증](docs/rebalancing/README.md#서울-하루-입력과-수량-검증), [예측기 선택](docs/rebalancing/README.md#예측기-선택), [예상 재고와 적정 재고 확인](docs/rebalancing/README.md#예상-재고와-적정-재고)을 참고하세요. 아래 화면은 기존 시뮬레이터를 사용합니다.
 
+[시민 대여·반납 선택과 마일리지 반응](docs/rebalancing/README.md#시민-대여반납-선택과-마일리지-반응)은 Python에서 제안 금액과 우회 거리에 따른 대여소 변경을 모의합니다. 미지급 조건에서도 대여·반납 실패 시 한 번씩 무상 재탐색합니다. 지급 승인과 개인별 한도는 후속 단계입니다.
+
 대시보드에서 서울과 공유 Drive를 선택하고 **시뮬레이션**을 엽니다. **하루 재생**에서 날짜를 불러오면 실제 대여·반납 시각과 두 대여소 좌표를 지도에 표시합니다. 재생·일시정지, 시간 슬라이더와 재생 간격을 사용할 수 있습니다. 이동 표시는 출발지와 도착지를 잇는 직선 보간입니다.
 
 기본 **생활 지도**는 도로명, 녹지와 주요 지명을 확대 수준에 맞춰 표시합니다. 대여소 마커는 기준판의 위도·경도에 고정되며, 재생 중에는 대여·반납 활동에 따라 색이 바뀝니다. 생활 지도는 인터넷을 사용하며 로컬 개발 주소(`localhost`, `127.0.0.1`)에서는 키 없이 실행할 수 있습니다. 다른 도메인에 배포할 때는 Stadia Maps 인증을 설정합니다. [배경지도 스타일](https://docs.stadiamaps.com/map-styles/alidade-smooth/) · [서비스 인증](https://docs.stadiamaps.com/authentication/)

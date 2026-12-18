@@ -16,7 +16,8 @@ from ..contracts import (
     StationAction,
     TruckTask,
 )
-from .balance import BikeBalance, ConservationError, Fleet, ReturnOption
+from .balance import BikeBalance, ConservationError, Fleet
+from .citizens import CitizenChoice, CitizenResponse, ReturnOption
 from .events import EventQueue, EventResult, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider
 from .network import Interval
@@ -52,6 +53,7 @@ class StepResult:
     events: tuple[EventResult, ...]
     snapshot: NetworkSnapshot
     balance: BikeBalance
+    choices: tuple[CitizenChoice, ...] = ()
 
 
 class SimulationEngine:
@@ -72,10 +74,18 @@ class SimulationEngine:
         carry_in: Iterable[Trip] = (),
         external_stations: Iterable[str] = (),
         return_options: Mapping[str, Iterable[ReturnOption]] | None = None,
+        offer_options: Mapping[str, Iterable[ReturnOption]] | None = None,
+        response: CitizenResponse | None = None,
     ) -> None:
         self._queue = EventQueue(trips)
         self._fleet = Fleet(
-            initial, self._queue, carry_in, external_stations, return_options or {}
+            initial,
+            self._queue,
+            carry_in,
+            external_stations,
+            return_options or {},
+            response or CitizenResponse(),
+            offer_options,
         )
         self._balance = self._fleet.measure(initial)
         self._snapshot = initial
@@ -104,6 +114,11 @@ class SimulationEngine:
     @property
     def held(self) -> Mapping[str, Trip]:
         return MappingProxyType(self._fleet.held)
+
+    @property
+    def pending_choices(self) -> Mapping[str, CitizenChoice]:
+        """아직 대안 지점에 도착하지 않은 이동. 정책 관측과 분리한다."""
+        return MappingProxyType(self._fleet.pending)
 
     def observe(self) -> PolicyInput:
         """현재 구간의 사건을 처리하기 전에 전역 상태를 한 번만 예측한다."""
@@ -166,10 +181,15 @@ class SimulationEngine:
         stop = self.snapshot.at + STEP
         interval = Interval(self.snapshot)
         results = []
+        choices = []
         if self._vehicles is not None:
             self._vehicles.start(self._queue, self.snapshot.at, stop)
         for kind, event in self._queue.before(stop):
-            result = self._fleet.apply(interval, kind, event)
+            result = self._fleet.apply(
+                interval, kind, event, plan.decision.actions, choices
+            )
+            if result is None:
+                continue
             results.append(result)
             if self._vehicles is not None and isinstance(event, TruckCompletion):
                 self._vehicles.complete(event, result)
@@ -181,4 +201,6 @@ class SimulationEngine:
         self._snapshot = updated
         self._observation = None
         self._plan = None
-        return StepResult(plan, tuple(results), self.snapshot, self.balance)
+        return StepResult(
+            plan, tuple(results), self.snapshot, self.balance, tuple(choices)
+        )

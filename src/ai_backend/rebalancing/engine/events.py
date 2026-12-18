@@ -78,6 +78,7 @@ class EventResult:
     after: int | None
     outcome: Outcome
     retry: bool = False
+    diverted: bool = False  # 마일리지 제안을 수락하고 이동한 뒤의 첫 거래
 
 
 class EventQueue:
@@ -113,6 +114,9 @@ class EventQueue:
     def schedule_return(self, trip: Trip) -> None:
         heappush(self._pending, (trip.end, EventKind.RETURN, trip.trip_id, trip))
 
+    def schedule_rental(self, trip: Trip) -> None:
+        heappush(self._pending, (trip.start, EventKind.RENTAL, trip.trip_id, trip))
+
     def before(
         self, stop: datetime
     ) -> Iterator[tuple[EventKind, Trip | TruckCompletion]]:
@@ -124,7 +128,11 @@ class EventQueue:
             if (
                 self._pending
                 and self._pending[0][0] < stop
-                and (upcoming is None or self._pending[0][0] <= upcoming.start)
+                and (
+                    upcoming is None
+                    or self._pending[0][:3]
+                    <= (upcoming.start, EventKind.RENTAL, upcoming.trip_id)
+                )
             ):
                 _, kind, _, event = heappop(self._pending)
                 yield kind, event

@@ -68,7 +68,7 @@ print(engine.snapshot.at, engine.balance)
     = 초기 확인 수량 + 외부 유입 누계 − 외부 유출 누계
 ```
 
-센터를 넘는 시민 운행은 서울 내부 이동입니다. 외부 도착지는 서울 대여 성공 시 유출, 외부 출발지는 서울 최초 반납 시도 시 유입으로 셉니다. 반납 실패 시 기본 300m 안에서 빈자리가 있는 가장 가까운 지점으로 한 번만 이동합니다. 직선거리 100m당 75초, 최소 1초로 가정합니다. 반경 0은 재탐색을 끕니다. 후보가 없거나 도착 시 다시 실패하면 `engine.held`에 남깁니다. 자정에 아직 이동 중인 자전거는 `engine.in_transit`에 남습니다.
+센터를 넘는 시민 운행은 서울 내부 이동입니다. 외부 도착지는 서울 대여 성공 시 유출, 외부 출발지는 서울의 원래 반납지에 처음 도착할 때 유입으로 셉니다. 대여·반납 실패 시 기본 300m 안의 가장 가까운 가용 지점으로 한 번만 이동합니다. `radius_m=0`은 무상 재탐색만 끕니다. 대여가 끝내 실패하면 반납 사건이 생기지 않습니다. 반납이 끝내 실패하면 자전거는 `engine.held`에 남습니다. 자정에 아직 운행 중인 자전거는 `engine.in_transit`에서 확인합니다.
 
 트럭·센터 수량에는 정상과 고장 자전거를 포함합니다. 미수신 값은 검증 합계에서 제외하고, 정상 자전거 적재량을 모르는 차량 작업은 반영하지 않습니다. 거치대 수를 반납 상한으로 쓰는 모의 규칙과 자료 누락 때문에 수량이 보존돼도 실제 정책 효과나 서울 전수 검증을 의미하지 않습니다.
 
@@ -132,6 +132,36 @@ assert engine.observe().projections["102"].after_120m is None
 - **기준** — `safety_stock`과 `spare_capacity`의 기본값은 각각 2대입니다. [재고 산식](../../RF.md#적정-재고와-배차)으로 산출한 값은 다음 전체 계획 때 교체합니다. `operating_ranges(snapshot)`을 주입하면 매 단계 유효한 운영 기준을 `{대여소 번호: InventoryRange}`로 제공할 수 있습니다. 거치대 수를 넘는 기준은 사용하지 않습니다.
 - **산출 상태** — `obs.range_status`는 운영 기준 적용(`operating`), 모의 기준 적용(`computed`), 초기화 불가(`unavailable`), 전체 계획 대기(`waiting_for_plan`), 전체 계획 시 예측 부재(`missing_forecast`), 120분 전망 누락(`missing_120m`), 최소가 최대보다 큰 경우(`infeasible`)를 구분합니다. 기준이 없으면 `ranges`에서 해당 키를 생략합니다. 현재 전망은 `projections`에서 별도로 확인합니다.
 - **시민 실적** — 직전 10·30·60분은 결정 시각 직전까지 성공한 대여·반납만 집계합니다. 전날의 10분 실적부터 시작해 최대 여섯 칸을 유지하며 누락된 방향은 미확인으로 남깁니다. `snapshot.neighbor_10m`은 주변 운영 지점의 직전 10분 합계입니다. 서울의 `neighbor_radius_m` 기본값은 300m이며 반납 재탐색 반경과 독립적으로 바꿀 수 있습니다. 자기 자신을 제외하고, 이웃이 없으면 키를 생략합니다.
+
+## 시민 대여·반납 선택과 마일리지 반응
+
+[서울 하루 입력](#서울-하루-입력과-수량-검증)의 `day`를 사용합니다. 아래는 대여소 번호를 3으로 나눈 나머지에 따라 100P를 제안하는 동작 검사용 정책입니다. 기본 벤치마크와 기존 지도 화면에는 이 정책을 적용하지 않습니다.
+
+```python
+from ai_backend.rebalancing.contracts import Mileage, StationAction
+from ai_backend.rebalancing.engine import CitizenResponse
+from ai_backend.rebalancing.evaluation.day import run_day
+
+class Example:
+    def decide(self, observation):
+        actions = {}
+        for station in observation.snapshot.stations:
+            group = int(station.station_no) % 3
+            if group and station.operating and station.inventory is not None:
+                offer = Mileage.RENTAL_100 if group == 1 else Mileage.RETURN_100
+                actions[station.station_no] = StationAction(offer)
+        return actions
+
+engine = day.engine(policy=Example(), response=CitizenResponse(seed=42, intercept=-1.5))
+report = run_day(engine, mock=False)
+print(report["citizens"], report["balance_error"])
+```
+
+1. 대여 요청 시점과 반납 직전에 각각 해당 방향의 표시 가능액을 확인합니다. 원래 지점에서 300m 이내의 가까운 운영 지점 최대 3곳 중 재고 또는 빈자리가 있고 표시액이 더 큰 첫 지점을 제안합니다. 거리가 같으면 대여소 ID 순입니다. `CitizenResponse.quote`로 이용 ID·방향·대여소·시각·기본액에 따른 표시액을 바꿀 수 있습니다.
+2. 수락 확률은 `sigmoid(intercept + 추가 포인트/100 - 0.8 × 거리(m)/100)`입니다. 100m 이동에 추가 100P라면 기본값에서 약 21.4%입니다. 날짜·이용 ID·대여 또는 반납·시드가 같으면 동일한 난수를 사용합니다. 거절하면 원래 거래를 시도합니다.
+3. 수락하면 원래 사건을 대체하고 100m당 75초를 더합니다. 이동 시간은 초 단위로 반올림하며 최소 1초입니다. 대여 변경은 예정 반납도 같이 늦추고, 반납 변경은 도착까지 자전거를 운행 중으로 유지합니다. 재고를 예약하지 않으므로 도착할 때 실패할 수 있습니다. 이후에는 모든 정책에 같은 무상 재탐색 규칙을 적용합니다.
+
+`step().choices`로 개별 결정을 확인합니다. 하루 보고서의 `citizens.rental`과 `citizens.return`은 제안·수락·제안 지점 거래 성공(`offers`, `accepted`, `completed`)과 무상 이동(`free_moves`)을 구분합니다. `detour_minutes`는 두 이동의 자정까지 누적 시간이고 `pending`은 자정까지 도착하지 않은 건수입니다. 실제 첫 시도와 무상 재시도는 대여의 `first_rental`·`rental_retry`, 반납의 `first_return`·`retry`로 구분합니다. 지급 승인과 한도 차감은 10단계에서 처리할 예정입니다.
 
 ## FieldOps 전체 계획과 부분 갱신
 

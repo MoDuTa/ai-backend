@@ -19,6 +19,7 @@ from ai_backend.rebalancing.contracts import (
     Usage,
 )
 from ai_backend.rebalancing.engine import ReturnOption, SimulationEngine, Trip
+from ai_backend.rebalancing.engine.citizens import RADIUS_M
 from ai_backend.simulation.seoul import DAY, EPOCH, INVENTORY, daily_trips
 
 KST = timezone(timedelta(hours=9))
@@ -41,13 +42,20 @@ class SeoulDay:
     def engine(
         self, *, radius_m: float = 300, neighbor_radius_m: float = 300, **components
     ) -> SimulationEngine:
-        # 이웃 관측 범위는 반납 재탐색 정책과 독립적이다. 같은 반경이면 계산을 공유한다.
+        # 이웃 관측, 무상 재탐색, 마일리지 제안은 서로 독립적이다. 같은 반경이면 계산을 공유한다.
         options = return_options(self.locations, radius_m)
         nearby = (
             options
             if neighbor_radius_m == radius_m
             else return_options(self.locations, neighbor_radius_m)
         )
+        offers = None  # 재탐색 후보가 300m를 포함하면 엔진에서 거리를 제한한다.
+        if radius_m < RADIUS_M:
+            offers = (
+                nearby
+                if neighbor_radius_m == RADIUS_M
+                else return_options(self.locations, RADIUS_M)
+            )
         stations = tuple(
             replace(
                 station,
@@ -63,6 +71,7 @@ class SeoulDay:
             carry_in=self.carry_in,
             external_stations=self.external,
             return_options=options,
+            offer_options=offers,
             **components,
         )
 
@@ -88,7 +97,7 @@ class SeoulDay:
 def return_options(
     locations: Mapping[str, tuple[float, float]], radius_m: float
 ) -> dict[str, tuple[ReturnOption, ...]]:
-    """센터와 무관하게 거리와 ID 순으로 정렬한다. 빈 자리 여부는 도착 실패 때 검사한다."""
+    """센터와 무관하게 거리와 ID 순으로 정렬한다. 재고와 빈자리는 사건 시점에 검사한다."""
     if not np.isfinite(radius_m) or radius_m < 0:
         raise ValueError("재탐색 반경은 0 이상의 유한한 값이어야 합니다.")
     if not locations or not radius_m:
@@ -107,8 +116,7 @@ def return_options(
         )
         # 100m당 1.25분. 같은 좌표의 다른 지점도 동시 사건 순서를 역행하지 않는다.
         result[key] = tuple(
-            ReturnOption(number, timedelta(seconds=max(1, round(meters * 0.75))))
-            for meters, number in nearby
+            ReturnOption.from_meters(number, meters) for meters, number in nearby
         )
     return result
 

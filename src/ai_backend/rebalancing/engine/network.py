@@ -59,6 +59,14 @@ class Interval:
             free_slots=center.free_slots + count,
         )
 
+    def operating(self, number: str) -> bool:
+        station = self._start.by_station[number]
+        return station.operating and station.capacity > 0
+
+    def can_rent(self, number: str) -> bool:
+        stock = self._stock[number]
+        return self.operating(number) and stock is not None and stock > 0
+
     def can_return(self, number: str) -> bool:
         station = self._start.by_station[number]
         stock = self._stock[number]

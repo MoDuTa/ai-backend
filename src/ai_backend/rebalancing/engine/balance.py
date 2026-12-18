@@ -2,9 +2,10 @@
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime
 
-from ..contracts import NetworkSnapshot
+from ..contracts import NetworkSnapshot, StationAction
+from .citizens import CitizenChoice, CitizenResponse, ReturnOption
 from .events import EventKind, EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .network import Interval
 
@@ -32,14 +33,23 @@ class BikeBalance:
         return self.incoming - self.outgoing
 
 
-@dataclass(frozen=True, slots=True)
-class ReturnOption:
-    station_no: str
-    delay: timedelta
-
-    def __post_init__(self) -> None:
-        if self.delay <= timedelta(0):
-            raise ValueError("반납 재탐색 이동 시간은 양수여야 합니다.")
+def _ordered_options(
+    snapshot: NetworkSnapshot, alternatives: Mapping[str, Iterable[ReturnOption]]
+) -> dict[str, tuple[ReturnOption, ...]]:
+    ordered = {}
+    for key, rows in alternatives.items():
+        options = tuple(sorted(rows, key=lambda o: (o.meters, o.station_no)))
+        if (
+            len({o.station_no for o in options}) != len(options)
+            or key not in snapshot.by_station
+            or any(
+                o.station_no not in snapshot.by_station or o.station_no == key
+                for o in options
+            )
+        ):
+            raise ValueError(f"잘못된 재탐색 후보입니다: {key}")
+        ordered[key] = options
+    return ordered
 
 
 class Fleet:
@@ -50,22 +60,24 @@ class Fleet:
         carry_in: Iterable[Trip],
         external: Iterable[str],
         alternatives: Mapping[str, Iterable[ReturnOption]],
+        response: CitizenResponse,
+        offer_options: Mapping[str, Iterable[ReturnOption]] | None,
     ) -> None:
         self.queue = queue
         self.external = frozenset(external)
         if self.external.intersection(snapshot.by_station):
             raise ValueError("서울 대여소를 외부 지점으로 지정할 수 없습니다.")
-        self.options = {key: tuple(rows) for key, rows in alternatives.items()}
-        for key, options in self.options.items():
-            if key not in snapshot.by_station or any(
-                option.station_no not in snapshot.by_station or option.station_no == key
-                for option in options
-            ):
-                raise ValueError(f"잘못된 재탐색 후보입니다: {key}")
+        self.response = response
+        self.options = _ordered_options(snapshot, alternatives)
+        self.offer_options = (
+            self.options
+            if offer_options is None
+            else _ordered_options(snapshot, offer_options)
+        )
 
         self.riding: dict[str, Trip] = {}
         self.held: dict[str, Trip] = {}
-        self.retrying: set[str] = set()
+        self.pending: dict[str, CitizenChoice] = {}
         self.incoming = self.outgoing = 0
         self.failed = False
         ids = {trip.trip_id for trip in queue.trips}
@@ -141,30 +153,90 @@ class Fleet:
     def _moving_net(self) -> int:
         return len(self.riding) + len(self.held) - self.incoming + self.outgoing
 
+    def _redirect(self, trip: Trip, choice: CitizenChoice) -> None:
+        """원래 사건은 소비하고 같은 ID로 도착 후의 사건만 한 번 예약한다."""
+        self.pending[trip.trip_id] = choice
+        option = choice.alternative
+        if choice.kind is EventKind.RENTAL:
+            # 대여소까지 걷는 동안에는 재고를 선점하지 않는다. 원래 주행 시간은 유지한다.
+            self.queue.schedule_rental(
+                replace(
+                    trip,
+                    origin=option.station_no,
+                    start=trip.start + option.delay,
+                    end=trip.end + option.delay,
+                )
+            )
+        else:
+            self._ride(
+                replace(
+                    trip, destination=option.station_no, end=trip.end + option.delay
+                )
+            )
+
     def apply(
-        self, interval: Interval, kind: EventKind, event: Trip | TruckCompletion
-    ) -> EventResult:
+        self,
+        interval: Interval,
+        kind: EventKind,
+        event: Trip | TruckCompletion,
+        actions: Mapping[str, StationAction],
+        choices: list[CitizenChoice],
+    ) -> EventResult | None:
         before = self._moving_net() + interval.truck_change
-        result = interval.apply(kind, event)
+        arrival = None
         if isinstance(event, Trip):
             key = event.trip_id
-            if kind is EventKind.RENTAL:
-                if result.outcome is Outcome.APPLIED:
-                    if event.destination in self.external:
-                        self.outgoing += 1
-                    else:
-                        self._ride(event)
-            else:
-                retry = key in self.retrying
-                self.retrying.discard(key)
-                if retry:
-                    result = replace(result, retry=True)
-                if event.origin in self.external and not retry:
-                    self.incoming += 1
+            arrival = self.pending.pop(key, None)
+            # 외부 출발분은 첫 도착 시 유입한다. 이동을 수락하면 그동안 운행 중으로 센다.
+            if (
+                kind is EventKind.RETURN
+                and event.origin in self.external
+                and arrival is None
+            ):
+                self.incoming += 1
+            if arrival is None:
+                choice = self.response.choose(
+                    event, kind, interval, self.offer_options, actions
+                )
+                if choice is not None:
+                    choices.append(choice)
+                    if choice.accepted:
+                        self._redirect(event, choice)
+                        self._check(
+                            choice.at,
+                            before,
+                            self._moving_net() + interval.truck_change,
+                            key,
+                        )
+                        return None
+        result = interval.apply(kind, event)
+        if isinstance(event, Trip):
+            if arrival is not None:
+                result = replace(
+                    result, retry=arrival.retry, diverted=not arrival.retry
+                )
+            if kind is EventKind.RETURN and (
+                event.origin not in self.external or arrival is not None
+            ):
+                self.riding.pop(event.trip_id)
+            if result.outcome is not Outcome.APPLIED:
+                retry = (
+                    None
+                    if result.retry
+                    else self.response.choose(
+                        event, kind, interval, self.options, actions, retry=True
+                    )
+                )
+                if retry is not None:
+                    choices.append(retry)
+                    self._redirect(event, retry)
+                elif kind is EventKind.RETURN:
+                    self.held[event.trip_id] = event
+            elif kind is EventKind.RENTAL:
+                if event.destination in self.external:
+                    self.outgoing += 1
                 else:
-                    self.riding.pop(key)
-                if result.outcome is not Outcome.APPLIED:
-                    self._retry_or_hold(interval, event, retry)
+                    self._ride(event)
 
         station_change = (result.after or 0) - (result.before or 0)
         self._check(
@@ -174,18 +246,3 @@ class Fleet:
             result.event_id,
         )
         return result
-
-    def _retry_or_hold(self, interval: Interval, trip: Trip, retry: bool) -> None:
-        if not retry:
-            for option in self.options.get(trip.destination, ()):
-                if interval.can_return(option.station_no):
-                    self.retrying.add(trip.trip_id)
-                    self._ride(
-                        replace(
-                            trip,
-                            end=trip.end + option.delay,
-                            destination=option.station_no,
-                        )
-                    )
-                    return
-        self.held[trip.trip_id] = trip

@@ -1,0 +1,267 @@
+"""요청별 선택·우회·무상 재탐색이 같은 자전거 한 대에만 반영되는지 확인한다."""
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from ai_backend.rebalancing.adapters.seoul import SeoulDay
+from ai_backend.rebalancing.contracts import (
+    Mileage,
+    NetworkSnapshot,
+    StationAction,
+    StationState,
+)
+from ai_backend.rebalancing.engine import (
+    CitizenResponse,
+    EventKind,
+    Outcome,
+    ReturnOption,
+    SimulationEngine,
+    Trip,
+)
+from ai_backend.rebalancing.evaluation.day import run_day
+
+AT = datetime(2025, 2, 12, tzinfo=timezone(timedelta(hours=9)))
+M = timedelta(minutes=1)
+WALK = timedelta(seconds=75)
+RENT = StationAction(Mileage.RENTAL_100)
+RETURN = StationAction(Mileage.RETURN_100)
+YES = CitizenResponse(intercept=100)
+NO = CitizenResponse(intercept=-100)
+RIDE = Trip("ride", AT, AT + 5 * M, "A", "B")
+NEAR = {
+    "A": [ReturnOption.from_meters("C", 100)],
+    "B": [ReturnOption.from_meters("D", 100)],
+}
+
+
+def city(**stocks):
+    values = {"A": 1, "B": 0, "C": 1, "D": 0, **stocks}
+    return NetworkSnapshot(
+        AT,
+        tuple(StationState(key, None, 3, value, True) for key, value in values.items()),
+    )
+
+
+def engine(*, trips=(RIDE,), options=NEAR, response=YES, **stocks):
+    return SimulationEngine(
+        city(**stocks), trips, return_options=options, response=response
+    )
+
+
+@pytest.mark.parametrize(
+    ("a", "expected"), [(-2.5, 0.0911), (-1.5, 0.2142), (-0.5, 0.4256)]
+)
+def test_probability_and_common_random_numbers(a, expected):
+    response = CitizenResponse(seed=42, intercept=a)
+    assert response.probability(100, 100) == pytest.approx(expected, abs=0.0001)
+    assert response.probability(100, 300) > 0
+    assert (
+        response.probability(0, 1)
+        == response.probability(-1, 0)
+        == response.probability(100, 300.01)
+        == 0
+    )
+    value = response.draw(AT, "ride", EventKind.RENTAL)
+    assert 0 <= value < 1
+    assert value == CitizenResponse(seed=42).draw(AT + M, "ride", EventKind.RENTAL)
+    assert value != response.draw(AT, "ride", EventKind.RETURN)
+    assert value != response.draw(AT + timedelta(days=1), "ride", EventKind.RENTAL)
+    assert value != CitizenResponse(seed=43).draw(AT, "ride", EventKind.RENTAL)
+
+
+def test_disabled_free_search_does_not_disable_offers_or_require_neighbor_observation():
+    day = SeoulDay(
+        "2024-12",
+        city(A=0),
+        {"A": (37.5, 127), "C": (37.501, 127)},
+        (RIDE,),
+        (),
+        frozenset(),
+        {},
+        {},
+        0,
+        (),
+    )
+    sim = day.engine(radius_m=0, neighbor_radius_m=0, response=YES)
+    assert sim.step({"C": RENT}).events[0].station_no == "C"
+    baseline = day.engine(radius_m=0).step()
+    assert not baseline.choices and baseline.events[0].outcome is Outcome.EMPTY
+
+
+def test_paid_reroutes_replace_both_events_and_shift_trip_duration():
+    sim = engine()
+    result = sim.step({"C": RENT, "D": RETURN})
+    assert [c.at for c in result.choices] == [AT, RIDE.end + WALK]
+    assert [(e.at, e.station_no, e.diverted) for e in result.events] == [
+        (AT + WALK, "C", True),
+        (RIDE.end + 2 * WALK, "D", True),
+    ]
+    assert [s.inventory for s in sim.snapshot.stations] == [1, 0, 0, 1]
+    assert result.snapshot.by_station["C"].recent_10m.rentals == 1
+    assert result.snapshot.by_station["D"].recent_10m.returns == 1
+    assert not sim.in_transit and not sim.pending_choices and sim.balance.total == 2
+    assert not sim.step().events
+
+
+def test_no_offer_for_same_points_wrong_direction_or_out_of_radius():
+    assert not engine().step({"A": RENT, "C": RENT, "D": RENT}).choices
+    assert not engine().step({"C": RETURN, "B": RETURN, "D": RETURN}).choices
+    assert (
+        not engine(options={"A": [ReturnOption.from_meters("C", 300.1)]})
+        .step({"C": RENT})
+        .choices
+    )
+    assert not engine(C=0, D=3).step({"C": RENT, "D": RETURN}).choices
+
+
+def test_nearest_three_operating_then_check_availability_and_tie_by_id():
+    options = {
+        "A": [
+            ReturnOption.from_meters(k, d)
+            for k, d in [("F", 150), ("E", 80), ("C", 80), ("D", 10)]
+        ]
+    }
+    sim = engine(options=options, E=1, F=1)
+    (chosen,) = sim.step({"C": RENT, "E": RENT, "F": RENT}).choices
+    assert chosen.alternative.station_no == "C"
+    assert not engine(options=options, E=1, F=1).step({"F": RENT}).choices
+    initial = city(E=1, F=1)
+    initial = replace(
+        initial,
+        stations=tuple(
+            replace(s, operating=s.station_no != "D") for s in initial.stations
+        ),
+    )
+    sim = SimulationEngine(initial, [RIDE], return_options=options, response=YES)
+    assert sim.step({"F": RENT}).choices[0].alternative.station_no == "F"
+
+
+def test_partial_visible_amount_and_rejection_leave_original_trip():
+    def quote(trip_id, kind, key, at, nominal):
+        assert (
+            trip_id == "ride"
+            and kind is EventKind.RENTAL
+            and at == AT
+            and nominal == 100
+        )
+        return 60 if key == "C" else 20
+
+    response = replace(NO, quote=quote)
+    result = engine(response=response).step({"A": RENT, "C": RENT})
+    (offer,) = result.choices
+    assert not offer.accepted and (offer.original_points, offer.offered_points) == (
+        20,
+        60,
+    )
+    assert offer.probability == response.probability(40, 100)
+    assert [e.station_no for e in result.events] == ["A", "B"]
+
+
+def test_walk_crosses_policy_boundary_without_reservation_or_second_offer():
+    ride = replace(RIDE, start=AT + 9 * M, end=AT + 11 * M)
+    sim = engine(trips=(ride,))
+    first = sim.step({"C": RENT, "D": RETURN})
+    assert not first.events and sim.balance.riding == 0 and sim.balance.stations == 2
+    assert sim.pending_choices["ride"].alternative.station_no == "C"
+    second = sim.step({"A": RENT})
+    assert not second.choices
+    assert [e.station_no for e in second.events] == ["C", "B"]
+    assert [e.at for e in second.events] == [ride.start + WALK, ride.end + WALK]
+
+
+def test_competing_rentals_same_time_do_not_reserve_and_use_id_order():
+    earlier = Trip("a", AT + WALK, AT + 8 * M, "C", "B")
+    sim = engine(
+        trips=(RIDE, earlier),
+        options={"A": NEAR["A"], "C": [ReturnOption.from_meters("A", 100)]},
+    )
+    step = sim.step({"C": RENT})
+    rentals = [e for e in step.events if e.kind is EventKind.RENTAL]
+    assert [(e.event_id, e.outcome, e.retry) for e in rentals] == [
+        ("a", Outcome.APPLIED, False),
+        ("ride", Outcome.EMPTY, False),
+        ("ride", Outcome.APPLIED, True),
+    ]
+    assert rentals[1].diverted and not rentals[2].diverted
+    assert len(step.choices) == 2 and step.choices[1].retry
+    assert sim.snapshot.by_station["B"].inventory == 2
+    assert sim.balance.total == 2
+
+
+def test_free_retry_once_for_empty_origin_and_no_return_if_retry_fails():
+    other = Trip("other", AT + M, AT + 4 * M, "C", "B")
+    sim = engine(
+        trips=(RIDE, other),
+        A=0,
+        D=1,
+        options={"A": NEAR["A"], "C": [ReturnOption.from_meters("D", 100)]},
+    )
+    result = sim.step()
+    assert [(e.outcome, e.retry) for e in result.events if e.event_id == "ride"] == [
+        (Outcome.EMPTY, False),
+        (Outcome.EMPTY, True),
+    ]
+    assert len(result.choices) == 1 and result.choices[0].retry
+    assert not sim.in_transit and not sim.held and not sim.step().events
+
+
+def test_external_return_in_flight_and_held_after_one_free_retry():
+    incoming = Trip("outside", AT - M, AT + 9 * M, "X", "B")
+    fill = Trip("fill", AT - M, AT + 9 * M + timedelta(seconds=5), "X", "D")
+    fill_b = Trip("fill_b", AT - M, AT + 11 * M, "X", "B")
+    options = {"B": NEAR["B"], "D": [ReturnOption.from_meters("B", 100)]}
+    sim = SimulationEngine(
+        city(B=2, D=2),
+        [incoming, fill, fill_b],
+        external_stations={"X"},
+        return_options=options,
+        response=YES,
+    )
+    first = sim.step({"D": RETURN})
+    assert first.balance.incoming == 2 and first.balance.riding == 1
+    assert sim.in_transit["outside"].destination == "D"
+    second = sim.step()
+    assert [(e.retry, e.outcome) for e in second.events if e.event_id == "outside"] == [
+        (False, Outcome.FULL),
+        (True, Outcome.FULL),
+    ]
+    assert sim.balance.incoming == 3 and sim.balance.held == 1 and not sim.in_transit
+    assert set(sim.held) == {"outside"} and not sim.pending_choices
+
+
+def test_daily_counts_do_not_mix_retry_and_paid_choice():
+    class Policy:
+        def decide(self, observation):
+            return {"D": RETURN}
+
+    sim = SimulationEngine(
+        city(A=0), [RIDE], return_options=NEAR, response=YES, policy=Policy()
+    )
+    report = run_day(sim, mock=False)
+    assert report["first_rental"]["attempts"] == report["first_rental"]["failures"] == 1
+    assert report["rental_retry"]["outcomes"] == {"applied": 1}
+    assert report["first_return"]["attempts"] == 1 and report["retry"]["attempts"] == 0
+    assert report["citizens"]["rental"]["free_moves"] == 1
+    assert report["citizens"]["rental"]["offers"] == 0
+    assert report["citizens"]["return"]["completed"] == 1
+    assert report["citizens"]["return"]["detour_minutes"] == 1.25
+
+
+def test_midnight_unfinished_walk_has_no_completed_transaction():
+    class Policy:
+        def decide(self, observation):
+            return {"C": RENT}
+
+    ride = replace(
+        RIDE, start=AT + timedelta(hours=23, minutes=59), end=AT + timedelta(days=1)
+    )
+    sim = SimulationEngine(
+        city(), [ride], return_options=NEAR, response=YES, policy=Policy()
+    )
+    report = run_day(sim, mock=False)
+    rental = report["citizens"]["rental"]
+    assert rental["pending"] == rental["accepted"] == 1
+    assert rental["completed"] == 0 and rental["detour_minutes"] == 1
+    assert report["balance_error"] == 0 and not sim.in_transit

@@ -47,6 +47,9 @@ def run_day(
         raise ValueError("하루 실행은 한국 시간 자정부터 시작합니다.")
     initial = engine.balance
     rentals, returns, retry, trucks = Counter(), Counter(), Counter(), Counter()
+    rental_retry = Counter()
+    responses = {kind: Counter() for kind in (EventKind.RENTAL, EventKind.RETURN)}
+    midnight = start.at + timedelta(days=1)
     ranges = Counter()
     controls = Counter()
     ready = sum(
@@ -78,13 +81,28 @@ def run_day(
                 p.after_120m is not None for p in observation.projections.values()
             )
 
+        for choice in result.choices:
+            counts = responses[choice.kind]
+            if choice.retry:
+                counts["free_moves"] += 1
+            else:
+                counts["offers"] += 1
+                counts["accepted"] += int(choice.accepted)
+            if choice.accepted:
+                # 자정 이후의 이동 비용은 당일 실적에 포함하지 않는다.
+                duration = min(choice.alternative.delay, midnight - choice.at)
+                counts["detour_seconds"] += duration.total_seconds()
         for event in result.events:
+            if event.diverted and event.outcome is Outcome.APPLIED:
+                responses[event.kind]["completed"] += 1
             if event.kind is EventKind.TRUCK:
                 trucks[event.outcome] += 1
                 if event.outcome is Outcome.APPLIED:
                     change = (event.after or 0) - (event.before or 0)
                     controls["delivered"] += max(0, change)
                     controls["picked_up"] += max(0, -change)
+            elif event.kind is EventKind.RENTAL and event.retry:
+                rental_retry[event.outcome] += 1
             elif event.kind is EventKind.RENTAL:
                 rentals[event.outcome] += 1
             elif event.retry:
@@ -123,7 +141,20 @@ def run_day(
         },
         "first_rental": _attempts(rentals),
         "first_return": _attempts(returns),
+        "rental_retry": _attempts(rental_retry),
         "retry": _attempts(retry),
+        "citizens": {
+            kind.name.lower(): {
+                "offers": counts["offers"],
+                "accepted": counts["accepted"],
+                "acceptance_rate": ratio(counts["accepted"], counts["offers"]),
+                "completed": counts["completed"],
+                "free_moves": counts["free_moves"],
+                "detour_minutes": counts["detour_seconds"] / 60,
+                "pending": sum(c.kind is kind for c in engine.pending_choices.values()),
+            }
+            for kind, counts in responses.items()
+        },
         "dispatch": {
             "planned": controls["visits"],
             "outcomes": dict(trucks),
