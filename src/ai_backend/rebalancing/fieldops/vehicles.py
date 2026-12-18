@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from time import perf_counter
 
 from ..contracts import PolicyDecision, TruckTask
+from ..contracts.state import PendingWork
 from ..engine import EventResult, Outcome, TruckCompletion
 from ..engine.events import EventQueue
 from ..engine.network import Interval
@@ -346,9 +347,36 @@ class VehicleFleet:
             t.leg_m = 0
             t.returning = False
         self._unloads.clear()
+        interval.pending = self.pending_work(self._stop)
+
+    def pending_work(self, at: datetime) -> dict[str, PendingWork]:
+        """확정된 방문만 사용한다. 다음 배차와 미래의 시민 거래는 아직 알 수 없다."""
         pending = {}
-        for t in self.trucks.values():
-            for v in t.route:
-                delivery, pickup = pending.get(v.station_no, (0, 0))
-                pending[v.station_no] = (delivery + v.delivery, pickup + v.pickup)
-        interval.pending = pending
+        for truck in self.trucks.values():
+            position, clock = truck.position, at
+            for index, visit in enumerate(truck.route):
+                key = visit.station_no
+                destination = self.locations[key]
+                distance = self.settings.distance(position, destination)
+                clock += timedelta(seconds=self.settings.travel(distance))
+                if visit.delivery or visit.pickup:
+                    prev = pending.get(key, PendingWork())
+                    # 작업 중이면 이미 도착했다. 그 뒤의 정상 방문까지 남은 시간을 따로 센다.
+                    eta = prev.next_eta
+                    if not visit.started and (eta is None or clock < eta):
+                        eta = clock
+                    pending[key] = PendingWork(
+                        prev.delivery + visit.delivery,
+                        prev.pickup + visit.pickup,
+                        prev.in_progress or visit.started,
+                        prev.arrival_protected
+                        or (index == 0 and distance <= self.settings.protect_m),
+                        eta,
+                    )
+                # 고장 수거 자체는 정상 잔량에서 빼되 뒤 방문의 ETA에는 포함한다.
+                service = truck.service_left if index == 0 else None
+                if service is None:
+                    service = self.settings.service_seconds * units(visit)
+                clock += timedelta(seconds=service)
+                position = destination
+        return pending

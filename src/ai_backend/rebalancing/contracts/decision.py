@@ -81,8 +81,12 @@ class PolicyInput:
     ranges: Mapping[str, InventoryRange] = field(default_factory=dict)
     projections: Mapping[str, InventoryProjection] = field(default_factory=dict)
     range_status: Mapping[str, RangeStatus] = field(default_factory=dict)
+    # 전체 차량 경로를 확인했을 때에만 방문이 없는 지점의 미기재 잔량을 0으로 읽는다.
+    complete_routes: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.complete_routes) is not bool:
+            raise ValueError("차량 경로 확인 여부는 bool이어야 합니다.")
         for name, expected in (
             ("forecasts", StationForecast),
             ("ranges", InventoryRange),

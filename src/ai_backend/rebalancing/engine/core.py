@@ -16,12 +16,13 @@ from ..contracts import (
     StationAction,
     TruckTask,
 )
+from ..contracts.state import PendingWork
 from .balance import BikeBalance, ConservationError, Fleet
 from .citizens import CitizenChoice, CitizenResponse, ReturnOption
 from .events import EventQueue, EventResult, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider
 from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
-from .network import Interval
+from .network import EMPTY_WORK, Interval, with_work
 from .rewards import StepReward, score_interval
 
 STEP = timedelta(minutes=10)
@@ -31,6 +32,8 @@ class VehicleOperations(Protocol):
     """차량 상태와 경로 탐색은 엔진 밖에 두고 확정 사건만 시각순으로 처리한다."""
 
     step_distance_m: Mapping[str, int]
+
+    def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
 
     def dispatch(
         self, decision: PolicyDecision
@@ -91,6 +94,31 @@ class SimulationEngine:
         rider_ids: Mapping[str, str] | None = None,
         mileage_seed: int = 0,
     ) -> None:
+        if vehicles is not None:
+            pending = vehicles.pending_work(initial.at)
+            rows = []
+            for station in initial.stations:
+                work = pending.get(station.station_no, EMPTY_WORK)
+                if station.pending_delivery not in (
+                    None,
+                    work.delivery,
+                ) or station.pending_pickup not in (None, work.pickup):
+                    raise ValueError(
+                        f"대여소 {station.station_no}의 관측 잔량과 미완료 방문이 다릅니다."
+                    )
+                # 원본의 미기재 잔량은 이후 별도 경로 검증에서도 미기재로 유지한다.
+                if station.station_no in pending:
+                    rows.append(with_work(station, work))
+                else:
+                    rows.append(
+                        replace(
+                            station,
+                            in_progress=False,
+                            arrival_protected=False,
+                            next_eta=None,
+                        )
+                    )
+            initial = replace(initial, stations=tuple(rows))
         self._queue = EventQueue(trips)
         carry_in = tuple(carry_in)
         if mileage_limits is None:
@@ -172,7 +200,10 @@ class SimulationEngine:
                 else {}
             )
             self._observation = self._planner.observe(
-                self.snapshot, forecasts, full_plan=full_plan
+                self.snapshot,
+                forecasts,
+                full_plan=full_plan,
+                complete_routes=self._vehicles is not None,
             )
         return self._observation
 

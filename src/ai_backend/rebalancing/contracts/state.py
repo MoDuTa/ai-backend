@@ -49,6 +49,17 @@ class Usage:
 
 
 @dataclass(frozen=True, slots=True)
+class PendingWork:
+    """직전 확정 경로에서 아직 끝나지 않은 정상 자전거 작업."""
+
+    delivery: int = 0
+    pickup: int = 0
+    in_progress: bool = False
+    arrival_protected: bool = False
+    next_eta: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class StationState:
     station_no: str
     center_id: str | None
@@ -64,9 +75,21 @@ class StationState:
     usage_history: tuple[Usage, ...] = ()
     neighbor_ids: tuple[str, ...] = ()
     damaged: int = 0  # 정상 재고와 별도로 세는 회수 대기 자전거
+    in_progress: bool = False
+    arrival_protected: bool = False
+    next_eta: datetime | None = None
 
     def __post_init__(self) -> None:
         _identifier(self.station_no)
+        if (
+            type(self.in_progress) is not bool
+            or type(self.arrival_protected) is not bool
+        ):
+            raise ValueError("작업 중·도착 임박 여부는 bool이어야 합니다.")
+        if self.next_eta is not None and self.next_eta.utcoffset() != timedelta(
+            hours=9
+        ):
+            raise ValueError("도착 예정 시각은 한국 시간을 사용하세요.")
         if self.center_id is not None:
             _identifier(self.center_id)
         if type(self.operating) is not bool:

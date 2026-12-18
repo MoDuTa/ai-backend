@@ -63,6 +63,41 @@ CLI는 A~C를 실행합니다. [비교 함수](../../src/ai_backend/rebalancing/
 
 재고 기준이 있는 시간만 `covered_station_minutes`에 들어갑니다. 총점과 함께 이 범위, 불균형을 뺀 `without_imbalance`, 지급·차량·우회 비용만 절반 또는 두 배로 바꾼 `half_cost`와 `double_cost`도 비교하세요. 특히 D는 예측기가 달라 평가에 포함되는 대여소와 재고 기준이 바뀔 수 있습니다.
 
+## 가변 대여소 관측과 공동 행동
+
+10분마다 `engine.observe()`가 반환하는 한 시각의 [관측](../../src/ai_backend/rebalancing/observations.py)을 모든 대여소에 사용합니다. 여러 날에 걸쳐 같은 행 번호가 필요하면 `SlotLayout.union(snapshots)`으로 해당 기간의 대여소·센터 ID 합집합을 한 번 만들고 `layout=`에 넘깁니다. 생략하면 현재 ID를 정렬합니다. 고정 목록에서 빠진 신규 ID는 오류로 알려 줍니다.
+
+| 배열 | 의미 |
+| --- | --- |
+| `stations[N, 26]` | 운영·재고 6개, 30·60분 누적 예측 6개, 최근 10·30·60분 대여·반납 6개, 배치·수거 잔량 2개, 작업 중·도착 임박·도착까지 남은 분·도착 시각 확인 여부 4개, 가까운 운영 지점 최대 세 곳의 현재·30분 뒤 평균 재고율 2개 |
+| `centers[C, 12]` | 시간 주기·주말·공휴일·하루 잔여율·2시간 계획 경과율 6개, 차량 수·정상과 고장 적재량·빈칸 수 4개, 잔여 예산과 확인 여부 2개 |
+| `center_index[N]`, `joined()[N, 38]` | 담당 센터 행 번호와 대여소별 결합 결과. 미연결은 -1로 표시하며 비활성 행은 0으로 채웁니다. ID는 결합에만 씁니다. |
+
+재고·기준·예측은 거치대 수로 나누고 최근 실적과 작업 잔량은 대수로 둡니다. 이웃 정보가 없으면 해당 지점의 값을 사용합니다. 차량 관측은 직전 확정 경로를 사용하며, 전체 경로를 확인한 경우에만 미기재 잔량을 0으로 봅니다. 공휴일은 `holidays`에 KST 날짜 목록으로 전달합니다. 기본값은 빈 목록입니다. 예산 두 열은 연동 전까지 0이며 지급 제한은 원장에서 검사합니다. 미래 반납이나 시민 성향·실제 수락 결과는 입력에 포함하지 않습니다.
+
+[행동](../../src/ai_backend/rebalancing/joint_policy.py)은 지점당 정수 한 개입니다. E는 미지급·대여 100P·반납 100P를 0·1·2로 선택하고 차량은 FieldOps에 맡깁니다. F는 `3 × 마일리지 번호 + 차량 번호`로 0~8 중 하나를 선택합니다. 차량 번호 0·1·2는 각각 개입률 0·50·100%입니다. 적정 재고와 같으면 0·3·6만 허용합니다. 개입 수량은 목표까지 차이에 비율을 곱해 올림하고, 배치 목표는 하한~적정, 수거 목표는 적정~상한으로 제한합니다.
+
+그날 없는 지점, 운영 중지, 필수 정보 누락은 `active=False`로 보존하며 `inactive_reason`으로 구분합니다. 이때 0만 허용하고 정책 결과에서 빼므로 별도의 차량 개입 지시를 보내지 않습니다. 수용량 0은 오류입니다. 다음 예시는 이미 생성한 엔진에서 허용된 행동과 ID 연결을 확인합니다.
+
+```python
+import numpy as np
+from ai_backend.rebalancing.observations import encode_observation
+from ai_backend.rebalancing.joint_policy import ActionSpace, BatchedPolicy
+
+obs = engine.observe()
+city = encode_observation(obs)
+space = ActionSpace.JOINT
+mask = space.masks(city)  # F는 9N, E는 3N
+actions = space.decode(city, np.zeros(len(city.active), dtype=np.int64))
+
+# 예시 점수는 모두 동점이므로 각 지점의 가장 작은 허용 행동을 선택한다.
+policy = BatchedPolicy(lambda x: np.zeros((len(x), 9)), space=space, batch_size=128)
+assert policy.decide(obs) == actions
+result = engine.step(actions)
+```
+
+점수 함수는 각 행을 독립적으로 계산하고 유한한 값으로 채운 [묶음 크기, 행동 수] 배열을 반환해야 합니다. 모든 묶음의 점수 계산과 행동 검사가 끝난 뒤 한 번만 배차합니다. Gymnasium 환경과 학습 모델 연결은 후속 단계입니다.
+
 ## 서울 하루 입력과 수량 검증
 
 공유 Drive의 `bike-ai` 폴더를 환경변수 `MODUTA_DRIVE_ROOT`로 지정하고 프로젝트 루트에서 `uv run --locked python`으로 아래 예제를 실행합니다. 최초 실행은 해당 월과 인접 월의 대여 이력을 읽어 로컬 `data/rebalancing_cache/`에 저장합니다.

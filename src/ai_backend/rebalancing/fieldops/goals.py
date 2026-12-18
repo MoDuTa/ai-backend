@@ -62,7 +62,12 @@ def policy_goals(decision: PolicyDecision) -> dict[str, TruckGoal]:
         # 기존 배정량을 차감하기 전의 총 이동량이다. 반 대는 올림한다.
         quantity = (abs(gap) * intervention.value + 99) // 100
         direction = Direction.DELIVERY if gap > 0 else Direction.PICKUP
-        target = stock + quantity if gap > 0 else stock - quantity
+        # 50% 개입으로도 범위 밖에 남는 경우 가장 가까운 유효 경계까지 보정한다.
+        target = (
+            max(bounds.minimum, stock + quantity)
+            if gap > 0
+            else min(bounds.maximum, stock - quantity)
+        )
         goals[key] = TruckGoal(snapshot.at, period, direction, target)
     return goals
 

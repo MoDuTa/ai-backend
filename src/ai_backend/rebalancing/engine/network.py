@@ -5,7 +5,22 @@ from dataclasses import replace
 from datetime import datetime
 
 from ..contracts import CenterState, NetworkSnapshot, StationState, TruckTask, Usage
+from ..contracts.state import PendingWork
 from .events import EventKind, EventResult, Outcome, Trip, TruckCompletion
+
+EMPTY_WORK = PendingWork()
+
+
+def with_work(station: StationState, work: PendingWork, **changes) -> StationState:
+    return replace(
+        station,
+        pending_delivery=work.delivery,
+        pending_pickup=work.pickup,
+        in_progress=work.in_progress,
+        arrival_protected=work.arrival_protected,
+        next_eta=work.next_eta,
+        **changes,
+    )
 
 
 def _transfer(
@@ -41,7 +56,7 @@ class Interval:
         self._start = snapshot
         self._stock = {s.station_no: s.inventory for s in snapshot.stations}
         self._damaged = {s.station_no: s.damaged for s in snapshot.stations}
-        self.pending: dict[str, tuple[int, int]] | None = None
+        self.pending: dict[str, PendingWork] | None = None
         self._centers = {c.center_id: c for c in snapshot.centers}
         self.rentals: Counter[str] = Counter()
         self.returns: Counter[str] = Counter()
@@ -137,19 +152,14 @@ class Interval:
             )
             # 성공한 시민 사건만 포함한다. 차량 상하차는 재고에만 반영한다.
             history = station.usage_history or (station.recent_10m,)
-            pending = (
-                self.pending.get(number, (0, 0))
-                if self.pending is not None
-                else (station.pending_delivery, station.pending_pickup)
-            )
-            return replace(
-                station,
-                inventory=self._stock[number],
-                damaged=self._damaged[number],
-                pending_delivery=pending[0],
-                pending_pickup=pending[1],
-                usage_history=(*history[-5:], usage),
-            )
+            changes = {
+                "inventory": self._stock[number],
+                "damaged": self._damaged[number],
+                "usage_history": (*history[-5:], usage),
+            }
+            if self.pending is None:
+                return replace(station, **changes)
+            return with_work(station, self.pending.get(number, EMPTY_WORK), **changes)
 
         return NetworkSnapshot(
             stop,

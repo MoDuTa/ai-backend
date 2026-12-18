@@ -65,6 +65,7 @@ class InventoryPlanner:
         forecasts: Mapping[str, StationForecast],
         *,
         full_plan: bool,
+        complete_routes: bool = False,
     ) -> PolicyInput:
         operating = (
             self.operating_ranges(snapshot) if self.operating_ranges is not None else {}
@@ -120,4 +121,11 @@ class InventoryPlanner:
                 if key in self._ranges:
                     ranges[key] = self._ranges[key]
                 status[key] = self._status.get(key, RangeStatus.WAITING_FOR_PLAN)
-        return PolicyInput(snapshot, visible, ranges, projections, status)
+        return PolicyInput(
+            snapshot,
+            visible,
+            ranges,
+            projections,
+            status,
+            complete_routes=complete_routes,
+        )
