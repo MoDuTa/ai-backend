@@ -2,6 +2,7 @@
 
 from datetime import date, timedelta
 
+import duckdb
 import pyarrow.parquet as pq
 
 from ai_backend.features.data_versions import checksum
@@ -88,6 +89,27 @@ def profile_info(paths, start, stations, identity):
     }
 
 
+def stage_observations(db, paths, start, end, *, pressure):
+    params = [[str(p) for p in paths], start, end]
+    if pressure:
+        db.execute(
+            "CREATE TEMP TABLE pressure AS "
+            + pressure_sql(DAEJEON_PRESSURE_RELEASE["station_id"]),
+            params,
+        )
+        check_context_keys(db, "pressure", "observed_at_kst", "해면기압")
+    else:
+        # nx,ny는 대여소 격자다. 동일한 관측원을 공유하는 대체 격자도 각각 한 번만 결합한다.
+        db.execute(
+            f"""CREATE TEMP TABLE weather AS SELECT * FROM read_parquet(?)
+                WHERE observed_at_kst >= ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
+                  AND observed_at_kst < ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
+                  AND observed_at_kst=date_trunc('hour', observed_at_kst)""",
+            params,
+        )
+        check_context_keys(db, "weather", "nx, ny, observed_at_kst", "격자 날씨")
+
+
 def annual_inputs(root, start, source):
     # 1월 첫 6개 시각은 전년도 12월 31일 23시 자료를 참조한다.
     pattern = CATALOG_SOURCES["daejeon"][source].pattern
@@ -104,6 +126,9 @@ def annual_inputs(root, start, source):
     for path in paths:
         if info["outputs"][path.name]["sha256"] != checksum(path):
             raise ValueError(f"대전 기상 자료 체크섬 불일치 · {path.name}")
+    end = (start + timedelta(days=32)).replace(day=1)
+    with duckdb.connect(config={"threads": 1}) as db:
+        stage_observations(db, paths, start, end, pressure=source == "asos_pressure_hourly")
     return (*paths, receipt)
 
 
@@ -116,7 +141,7 @@ def discover_context(root, start, requested, files, errors, stations, profile_pa
             return
         try:
             paths = resolve()
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, duckdb.Error) as exc:
             errors.update(
                 dict.fromkeys(wanted, f"입력 자료와 발행 기록을 확인하세요. {exc}")
             )
@@ -127,7 +152,9 @@ def discover_context(root, start, requested, files, errors, stations, profile_pa
         path = root / HOLIDAY_FILES.format(year=start.year)
         rows = holiday_items(path)
         if not rows or not all(
-            str(item["locdate"])[:4] == str(start.year)
+            len(raw := str(item["locdate"])) == 8
+            and raw.isascii() and raw.isdigit()
+            and date.fromisoformat(raw).year == start.year
             and item["dateName"]
             and item["isHoliday"] in ("Y", "N")
             for item in rows
@@ -174,25 +201,12 @@ def stage_context(db, inputs, selected, stations):
             )
         )
     if "pressure" in selected:
-        db.execute(
-            "CREATE TEMP TABLE pressure AS "
-            + pressure_sql(DAEJEON_PRESSURE_RELEASE["station_id"]),
-            [[str(p) for p in files["pressure"][:-1]], start, end],
-        )
-        check_context_keys(db, "pressure", "observed_at_kst", "해면기압")
+        stage_observations(db, files["pressure"][:-1], start, end, pressure=True)
         joins.append("LEFT JOIN pressure p ON p.observed_at_kst=t.observation_hour")
         columns.append("p.sea_level_pressure_hpa")
     weather = [key for key in WEATHER if key in selected]
     if weather:
-        # nx,ny는 대여소 격자다. 동일한 관측원을 공유하는 대체 격자도 각각 한 번만 결합한다.
-        db.execute(
-            f"""CREATE TEMP TABLE weather AS SELECT * FROM read_parquet(?)
-                WHERE observed_at_kst >= ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
-                  AND observed_at_kst < ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
-                  AND observed_at_kst=date_trunc('hour', observed_at_kst)""",
-            [[str(p) for p in files[weather[0]][:-1]], start, end],
-        )
-        check_context_keys(db, "weather", "nx, ny, observed_at_kst", "격자 날씨")
+        stage_observations(db, files[weather[0]][:-1], start, end, pressure=False)
         joins.append(
             "LEFT JOIN weather w ON w.nx=s.nx AND w.ny=s.ny AND w.observed_at_kst=t.observation_hour"
         )

@@ -81,8 +81,9 @@ def annual(root, key, df, year="2025"):
 
 def test_annual_boundary_and_bad_pressure(drive):
     key = "asos_pressure_hourly"
-    df = pd.DataFrame({"station_id": [133]})
-    prev = annual(drive, key, df, "2024")
+    df = pd.DataFrame({"station_id": [133], "observed_at_kst": [pd.Timestamp("2025-01-01")],
+                           "pressure_status": ["normal"], "sea_level_pressure_hpa": [1000]})
+    prev = annual(drive, key, df.assign(observed_at_kst=pd.Timestamp("2024-12-31 23:00")), "2024")
     now = annual(drive, key, df)
     assert annual_inputs(drive, date(2025, 1, 1), key)[:2] == (prev, now)
     meta(
@@ -285,3 +286,24 @@ def test_month_context(drive, tmp_path):
     invalid = find_month_inputs(drive, MONTH, region="daejeon")
     assert "avg_return_60_120" in invalid.custom_errors["profile_windows"]
     assert "recent_usage" in invalid.files
+
+
+@pytest.mark.parametrize("bad", [20250230, "2025041", "2025-04-01", "202504０１"])
+def test_invalid_holiday_only_disables_holidays(drive, bad):
+    holiday = drive / HOLIDAY_FILES.format(year=2025)
+    holiday.parent.mkdir(parents=True, exist_ok=True)
+    item = {"locdate": bad, "dateName": "example", "isHoliday": "Y"}
+    holiday.write_text(json.dumps({"response": {"body": {"items": {"item": item}}}}))
+    inputs = find_month_inputs(drive, MONTH, region="daejeon")
+    assert "holidays" in inputs.custom_errors and "holidays" not in inputs.files
+    assert "recent_usage" in inputs.files
+
+
+def test_annual_data_without_monthly_observations(drive):
+    df = pd.DataFrame({"station_id": [133], "observed_at_kst": [pd.Timestamp("2025-01-01")],
+                           "pressure_status": ["normal"], "sea_level_pressure_hpa": [1000], "nx": [67], "ny": [100]})
+    annual(drive, "weather_filled", df)
+    annual(drive, "asos_pressure_hourly", df)
+    inputs = find_month_inputs(drive, MONTH, region="daejeon")
+    for key in ("pressure", "weather", "precipitation"):
+        assert key not in inputs.files and "해당 월 자료" in inputs.custom_errors[key]

@@ -657,6 +657,20 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
         )
         assert load_encoding(db, [str(staged)], cols) == {"model_station_id": ["DJ_A"]}
     assert pd.read_parquet(staged).station_no.tolist() == ["ST0003"]
+    # 빈 실적 디렉터리가 있어도 내부 ID와 일치하는 사전 생성 120분 정답을 선택한다.
+    source_path(drive, "rentals", MONTH).parent.mkdir(parents=True, exist_ok=True)
+    prebuilt = target.parents[2] / "model_c_recorded_v1_120m-v2" / MONTH / target.name
+    prebuilt.parent.mkdir(parents=True)
+    new.assign(target_rental_60_120=1, target_return_60_120=2).to_parquet(prebuilt, index=False)
+    meta(prebuilt.with_name("manifest.json"),
+         **{**updated, "sha256": checksum(prebuilt), "max_minutes": 120})
+    meta(prebuilt.parents[1] / "manifest.json", identity_sha256=checksum(path))
+    horizon = PredictionHorizon(120)
+    inputs = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
+    assert not inputs.extended_targets and inputs.files["rentals"][0] == prebuilt
+    plan = MonthlyPipeline(drive, out, (), "daejeon", horizon=horizon)
+    plan.generate(MONTH)
+    assert checksum(plan.folder(MONTH) / "targets.parquet") == checksum(prebuilt)
     snapshots.loc[0, "model_station_id"] = "DJ_B"
     publish()
     with pytest.raises(ValueError, match="일대일"):

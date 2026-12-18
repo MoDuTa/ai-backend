@@ -131,12 +131,34 @@ def target_files(root, month, horizon: PredictionHorizon):
     return targets, target_meta
 
 
+def recorded_months(period, last):
+    """같은 분할 안에서는 월말 정답에 다음 달 실기록도 필요하다."""
+    if period < last and split(str(period)) == split(str(period + 1)):
+        return (period, period + 1)
+    return (period,)
+
+
+def augmentation_available(root, month):
+    import pandas as pd
+
+    path = source_path(root, "rentals", month)
+    receipt = path.with_name("manifest.json")
+    if not path.is_file() or not receipt.is_file():
+        return False
+    first, last = map(pd.Period, manifest(receipt)["range"])
+    period = pd.Period(month)
+    return first < period <= last and all(
+        path.with_name(f"{m}.parquet").is_file() for m in recorded_months(period, last)
+    )
+
+
 def discover(
     root, start, requested=None, *, horizon: PredictionHorizon = DEFAULT_HORIZON
 ):
     month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
     files, errors = {}, {}
+    extended = False
     stations = source_path(root, "monthly_stations", month)
     station_meta = stations.parent.parent / "manifest.json"
     targets = source_path(root, "targets", month)
@@ -152,18 +174,19 @@ def discover(
         files["stations"] = (stations, station_meta)
     except (OSError, ValueError) as exc:
         errors["stations"] = errors["srtm_elevation"] = str(exc)
-        return files, errors
+        return files, errors, extended
     try:
-        if version and (horizon.max_minutes != 120 or source_path(root, "rentals", month).parent.is_dir()):
+        extended = bool(version) and augmentation_available(root, month)
+        if version and (horizon.max_minutes != 120 or extended):
             # 내부 ID 보정본은 첫 60분을 고정하고, 마지막 구간은 같은 판본의 실적으로 생성한다.
             targets = corrected(targets, version, outputs)
         else:
             targets, _ = target_files(root, month, horizon)
             if version and manifest(targets.parent.parent / "manifest.json").get("identity_sha256") != checksum(version[0]):
                 raise ValueError("타슈 확장 정답과 내부 ID의 판본이 다릅니다.")
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, TypeError, KeyError) as exc:
         errors["rentals"] = str(exc)
-        return files, errors
+        return files, errors, extended
     target_meta = targets.with_name("manifest.json")
     if targets.is_file() and target_meta.is_file():
         try:
@@ -196,7 +219,7 @@ def discover(
     groups = [k for k in NEIGHBOR_GROUPS if requested is None or k in requested]
     want_recent = requested is None or "recent_usage" in requested
     if not groups and not want_recent:
-        return files, errors
+        return files, errors, extended
     recent = source_path(root, "recent", month)
     try:
         recent = corrected(recent, version, outputs)
@@ -217,7 +240,7 @@ def discover(
         errors.update(dict.fromkeys(groups, str(exc)))
         if want_recent:
             errors["recent_usage"] = str(exc)
-        return files, errors
+        return files, errors, extended
     if want_recent:
         files["recent_usage"] = common
     for key in groups:
@@ -238,7 +261,7 @@ def discover(
             errors[key] = str(exc)
         else:
             files[key] = paths
-    return files, errors
+    return files, errors, extended
 
 
 def stage_elevation(db, station_paths, paths, start):

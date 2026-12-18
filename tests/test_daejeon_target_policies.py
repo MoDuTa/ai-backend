@@ -378,11 +378,11 @@ def augmented_example(db, root, monkeypatch, policy, ids, frames, gaps):
         outputs[month] = {"sha256": checksum(path), "rows": len(frame)}
         paths.append(path)
     receipt, release = root / "trips.json", root / "release.json"
-    receipt.write_text(json.dumps(dict(
-        region="daejeon", outputs=outputs, citywide_no_rentals_12h_kst_half_open=gaps,
-    )))
+    receipt.write_text(json.dumps({
+        "region": "daejeon", "outputs": outputs, "citywide_no_rentals_12h_kst_half_open": gaps,
+    }))
     hashes = {m: row["sha256"] for m, row in outputs.items()}
-    release.write_text(json.dumps(dict(region="daejeon", trip_checksums=hashes)))
+    release.write_text(json.dumps({"region": "daejeon", "trip_checksums": hashes}))
     monkeypatch.setattr(targets.rekey, "identities", lambda path: ids)
     db.execute("CREATE TABLE gaps(lo TIMESTAMP, hi TIMESTAMP)")
     if gaps:
@@ -407,10 +407,10 @@ def augmented_example(db, root, monkeypatch, policy, ids, frames, gaps):
 def test_v4_gap_must_be_known_before_split(tmp_path, monkeypatch, policy, begin, known):
     ids = {m: pd.Series({"ST0003": "A"}).rename_axis("station_no")
            for m in pd.period_range("2025-05", "2025-06", freq="M")}
-    data = pd.DataFrame(dict(
-        station_no="ST0003", rental_count=0, return_count=1,
-        bucket_start_kst=pd.date_range("2025-06-30 21:00", periods=12, freq="10min"),
-    ))
+    data = pd.DataFrame({
+        "station_no": "ST0003", "rental_count": 0, "return_count": 1,
+        "bucket_start_kst": pd.date_range("2025-06-30 21:00", periods=12, freq="10min"),
+    })
     gaps = [["2025-06-30 " + begin, "2025-07-01 06:10"]]
     with duckdb.connect() as db:
         result = augmented_example(db, tmp_path, monkeypatch, policy, ids, {"2025-06": data}, gaps)
@@ -431,10 +431,10 @@ def test_next_month_uses_same_place_after_renumbering(tmp_path, monkeypatch, pol
     ids[pd.Period("2025-04")] = pd.Series({"ST0007": "B", "ST0008": "A"}).rename_axis("station_no")
 
     def bins(number, start, size, rentals):
-        return pd.DataFrame(dict(
-            station_no=number, rental_count=rentals, return_count=2,
-            bucket_start_kst=pd.date_range(start, periods=size, freq="10min"),
-        ))
+        return pd.DataFrame({
+            "station_no": number, "rental_count": rentals, "return_count": 2,
+            "bucket_start_kst": pd.date_range(start, periods=size, freq="10min"),
+        })
 
     frames = {
         "2025-03": bins("ST0007", "2025-03-31 23:50", 1, 1),

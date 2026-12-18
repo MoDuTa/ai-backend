@@ -396,13 +396,9 @@ def find_month_inputs(
     start = date.fromisoformat(f"{month}-01")
     end = (start + timedelta(days=32)).replace(day=1)
     if region == DAEJEON:
-        from ai_backend.features.daejeon_monthly import discover, source_path
+        from ai_backend.features.daejeon_monthly import discover
 
-        files, errors = discover(root, start, custom_keys, horizon=horizon)
-        extended = (
-            "station_identity" in files
-            and source_path(root, "rentals", month).parent.is_dir()
-        )
+        files, errors, extended = discover(root, start, custom_keys, horizon=horizon)
         return MonthInputs(
             start, end, files, custom_errors=errors, region=region, extended_targets=extended
         )

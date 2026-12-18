@@ -5,12 +5,15 @@ from tempfile import TemporaryDirectory
 
 import pandas as pd
 
-from ai_backend.features.daejeon_monthly import manifest, source_path
+from ai_backend.features.daejeon_monthly import manifest, recorded_months, source_path
 from ai_backend.features.daejeon_periods import SPLIT_END, split
 from ai_backend.preprocessing import daejeon_rekey as rekey
 from ai_backend.preprocessing import daejeon_rental_status as status
 from ai_backend.preprocessing.daejeon_recent_usage import validate_month
-from ai_backend.preprocessing.daejeon_targets import append_long_targets, stage_next_station_numbers
+from ai_backend.preprocessing.daejeon_targets import (
+    append_long_targets,
+    stage_next_station_numbers,
+)
 from ai_backend.preprocessing.tashu_10min import INTERNAL
 from ai_backend.training.daejeon_policy import BASES, WEIGHT
 from ai_backend.training.prediction_horizons import PredictionHorizon
@@ -41,8 +44,7 @@ def policy_inputs(root, inputs, policy="B"):
     )
     months = list(pd.period_range(lower, month))
     # 마지막 예측은 23:50이므로 같은 분할에서만 다음 달 01:40까지의 기록이 필요하다.
-    if month < last and split(str(month)) == split(str(month + 1)):
-        months.append(month + 1)
+    months.extend(recorded_months(month, last)[1:])
     return (receipt, *(trips / f"{m}.parquet" for m in months))
 
 
