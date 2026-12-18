@@ -220,6 +220,8 @@ def dashboard(
     active_region = SEOUL
     # 첫 Drive 조회 전에는 서울 패널이 보이지만 설정은 저장했던 지역에 속한다.
     settings_region = state.string("region", SEOUL) if state else SEOUL
+    # 초기 서울 목록이 먼저 그려져도 저장한 지역의 첫 조회에서만 초안을 소비한다.
+    restore_region = settings_region if state else None
     pending_shared: tuple[Path, str, MonthDraft] | None = None
 
     def saved_months(tab: TabState) -> MonthDraft:
@@ -282,7 +284,7 @@ def dashboard(
         root: Path | None, region: str, labels: dict[str, str] | None
     ) -> None:
         nonlocal active_region, settings, selected_profile, month_draft, selection, tuning_view
-        nonlocal source_root, label_request, pending_shared, settings_region
+        nonlocal source_root, label_request, pending_shared, settings_region, restore_region
         if root is None and labels is not None:
             current = catalog_snapshot()
             horizon = PredictionHorizon(minutes.value)
@@ -308,6 +310,7 @@ def dashboard(
         changed = root != source_root or switched
         source_root = root
         if region != settings_region:
+            restore_region = None
             settings_region = region
             settings = TrainingSettingsState()
             settings.model_count = PredictionHorizon(minutes.value).model_count
@@ -413,7 +416,7 @@ def dashboard(
             display_profile, \
             month_draft, \
             group_count
-        nonlocal profile_picker, label_request, pending_shared
+        nonlocal profile_picker, label_request, pending_shared, restore_region
         label_request += 1
         region = active_region
         horizon = PredictionHorizon(minutes.value)
@@ -432,12 +435,8 @@ def dashboard(
         dataset_sources.update(
             (path, groups) for path, (_, groups) in locations.items()
         )
-        if (
-            state
-            and profile_picker is None
-            and selected_profile is None
-            and profile is None
-        ):
+        if state and restore_region == region and profile is None:
+            restore_region = None
             path, key = state.string("location"), state.string("profile")
             if key in dataset_sources.get(path, {}):
                 location, profile = path, key

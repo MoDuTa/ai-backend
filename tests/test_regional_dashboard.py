@@ -1,6 +1,7 @@
 """작은 타슈 정제 자료에서 지역 전환과 실제 학습·게시를 확인한다."""
 
 import asyncio
+import shutil
 from functools import partial
 
 from nicegui import ui
@@ -222,7 +223,15 @@ def test_restore_daejeon_draft_and_share_regional_evaluation(monthly, tmp_path, 
     settings.set_algorithm("random_forest")
     settings.set_mode("custom")
     draft = settings.tab_snapshot()
+    # 서울 선택기를 먼저 생성하고 대전에서는 첫 번째가 아닌 조합을 복원한다.
+    seoul = monthly.datasets / "features-base" / "2024-01"
+    seoul.mkdir(parents=True)
+    for name in ("features.parquet", "targets.parquet"):
+        (seoul / name).touch()
+    shutil.copytree(monthly.output / monthly.profile, monthly.output / "features-weekend")
     state = TabState("test", {
+        "location": str(monthly.output.resolve()), "profile": "features-weekend",
+        "checked": ["2025-06"], "start": "2025-07", "end": "2025-07",
         **draft, "configured": str(monthly.drive), "region": "daejeon",
         "title": "타슈 실험", "description": "기록 기반", "tab": "training",
     })
@@ -246,6 +255,9 @@ def test_restore_daejeon_draft_and_share_regional_evaluation(monthly, tmp_path, 
             saved = snapshots[-1]()
             assert saved["title"] == "타슈 실험" and saved["description"] == "기록 기반"
             assert saved["algorithm"] == "random_forest" and saved["custom"] == draft["custom"]
+            assert saved["profile"] == "features-weekend"
+            assert saved["checked"] == ["2025-06"]
+            assert saved["start"] == saved["end"] == "2025-07"
             assert dict(slots) == job.evaluations
             [region] = user.find(kind=ui.select, content="지역").elements
             with user:
@@ -254,5 +266,11 @@ def test_restore_daejeon_draft_and_share_regional_evaluation(monthly, tmp_path, 
             saved = snapshots[-1]()
             assert saved["algorithm"] == "lightgbm"
             assert not saved["title"] and not saved["description"]
+            with user:
+                region.set_value("daejeon")
+            await user.should_see("대전은 NASA", retries=100)
+            switched = snapshots[-1]()
+            assert switched["profile"] == monthly.profile
+            assert not switched["checked"] and not switched["start"] and not switched["end"]
 
     asyncio.run(reopen())
