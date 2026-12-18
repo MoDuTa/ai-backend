@@ -48,6 +48,36 @@ print(engine.snapshot.at, engine.balance)
 
 트럭·센터 수량에는 정상과 고장 자전거를 포함합니다. 미수신 값은 검증 합계에서 제외하고, 정상 자전거 적재량을 모르는 차량 작업은 반영하지 않습니다. 거치대 수를 반납 상한으로 쓰는 모의 규칙과 자료 누락 때문에 수량이 보존돼도 실제 정책 효과나 서울 전수 검증을 의미하지 않습니다.
 
+## 예측기 선택
+
+위 예제의 `day`를 재사용합니다. 두 [예측기](../../src/ai_backend/rebalancing/predictors.py)는 같은 `DemandPredictor`를 구현합니다. 예측기는 대여·반납 예상 건수를 정책에 전달합니다. 예측값 자체를 재고에 더하거나 운행으로 실행하지 않습니다.
+
+```python
+from ai_backend.rebalancing.adapters.seoul_average import load_seoul_average
+from ai_backend.rebalancing.contracts import Demand, StationForecast
+from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+# 임의의 대여·반납 건수로 정책을 손계산할 때 사용합니다.
+example = StationForecast(Demand(1, 2), Demand(0, 3), Demand(4, 1))
+fixed = day.engine(predictor=FixedDemandPredictor(example))
+print(len(fixed.observe().forecasts))
+
+# 같은 날짜의 과거 평균은 한 번 읽어 여러 시나리오에서 재사용합니다.
+average = load_seoul_average(Path(os.environ["MODUTA_DRIVE_ROOT"]), day.initial.at.date())
+simulation = day.engine(predictor=average)
+short_count = long_count = 0
+for _ in range(144):
+    forecasts = simulation.step().plan.decision.observation.forecasts
+    short_count += len(forecasts)
+    long_count += sum(f.last_60m is not None for f in forecasts.values())
+print(short_count, long_count)
+```
+
+- **가상 예측기**는 지점별로 값을 고정할 수 있습니다. `FixedDemandPredictor(by_station={"102": example})`은 102번만 예측합니다. 기본값을 함께 주면 나머지 적격 대여소는 기본값을 씁니다. 두 예측기 모두 미운영, 재고 미확인, 거치대 수 0인 지점을 건너뜁니다. 재고 0대인 운영 지점은 포함합니다.
+- **과거 평균 예측기**는 [서울 입력 모듈](../../src/ai_backend/rebalancing/adapters/seoul_average.py)에서 `processed/bike/seoul/features/rental_profile/YYYY-MM.parquet`을 읽습니다. 적용 월 시작 전 최대 56일의 대여소별 같은 요일·10분 칸 평균을 사용합니다. 자정을 넘으면 다음 요일을 조회하되 월말에도 같은 파일을 사용합니다. 다른 날짜를 실행할 때는 해당 날짜로 다시 불러옵니다.
+- 예를 들어 07:10에는 07:10·07:20·07:30 세 칸을 더해 첫 구간을 만들고, 07:40·07:50·08:00 세 칸을 더해 둘째 구간을 만듭니다. 2시간마다 수행하는 전체 계획은 그다음 여섯 칸의 합도 반환합니다. 대여와 반납은 각각 소수점을 유지합니다.
+- 앞 여섯 칸 중 평균이 하나라도 없으면 해당 대여소의 키를 생략합니다. 뒤 여섯 칸만 불완전하면 앞의 두 구간을 유지하고 `last_60m=None`으로 둡니다. 표본이 있는 0건은 유효합니다. 표본이 없는 칸을 다른 지점의 평균이나 0건으로 대체하지 않습니다.
+
 ## 두 구간 실행 예제
 
 프로젝트 루트에서 `uv run --locked python`으로 Python을 열어 실행할 수 있습니다. 08:10에 002번 대여소로 반납된 자전거가 같은 시각에 다시 대여되는 예입니다.

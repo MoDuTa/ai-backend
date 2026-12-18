@@ -1,0 +1,102 @@
+"""시뮬레이션에 주입하는 가상 수요와 과거 평균 수요. 파일과 실제 운행은 읽지 않는다."""
+
+from collections.abc import Iterable, Mapping
+from datetime import date, timedelta
+
+from .contracts import Demand, NetworkSnapshot, StationForecast, StationState
+
+SLOTS_PER_DAY = 24 * 6
+# 23:50 기준 120분 전망에는 다음 날 00:00~01:50의 11칸이 더 필요하다.
+NEXT_DAY_SLOTS = 12 - 1
+
+
+def _eligible(station: StationState) -> bool:
+    return station.operating and station.inventory is not None and station.capacity > 0
+
+
+class FixedDemandPredictor:
+    """손계산용 고정 수요. 지점별 값이 공통값보다 우선하며, 기본값은 미제공이다."""
+
+    def __init__(
+        self,
+        default: StationForecast | None = None,
+        *,
+        by_station: Mapping[str, StationForecast] | None = None,
+    ) -> None:
+        self._default = default
+        self._by_station = dict(by_station or {})
+
+    def predict(
+        self, snapshot: NetworkSnapshot, *, full_plan: bool
+    ) -> dict[str, StationForecast]:
+        forecasts = {}
+        for station in snapshot.stations:
+            if not _eligible(station):
+                continue
+            value = self._by_station.get(station.station_no, self._default)
+            if value is not None:
+                forecasts[station.station_no] = (
+                    value
+                    if full_plan
+                    else StationForecast(value.first_30m, value.next_30m)
+                )
+        return forecasts
+
+
+def _sum_slots(slots: list[Demand | None], start: int, count: int) -> Demand | None:
+    """같은 요일·시간대의 평균 건수를 더한다. 한 칸이라도 비면 구간 전체가 미확인이다."""
+    rentals = returns = 0.0
+    for index in range(start, start + count):
+        value = slots[index]
+        if value is None:
+            return None
+        rentals += value.rentals
+        returns += value.returns
+    return Demand(rentals, returns)
+
+
+class HistoricalAveragePredictor:
+    """하루 동안 재사용할 대여소별 10분 평균. 입력 행은 번호, ISO 요일, 칸 번호, 수요 순이다."""
+
+    def __init__(self, day: date, rows: Iterable[tuple[str, int, int, Demand]]) -> None:
+        self.day = day
+        today = day.isoweekday()
+        tomorrow = (day + timedelta(days=1)).isoweekday()
+        self._profiles: dict[str, list[Demand | None]] = {}
+        for number, weekday, slot, demand in rows:
+            if not 1 <= weekday <= 7 or not 0 <= slot < SLOTS_PER_DAY:
+                raise ValueError(f"잘못된 요일 또는 10분 칸: {weekday}, {slot}")
+            if weekday == tomorrow and slot < NEXT_DAY_SLOTS:
+                slot += SLOTS_PER_DAY
+            elif weekday != today:
+                continue
+            if number not in self._profiles:
+                self._profiles[number] = [None] * (SLOTS_PER_DAY + NEXT_DAY_SLOTS)
+            profile = self._profiles[number]
+            if profile[slot] is not None:
+                raise ValueError(
+                    f"대여소별 평균이 중복되었습니다: {number}, {weekday}, {slot % SLOTS_PER_DAY}"
+                )
+            profile[slot] = demand
+
+    def predict(
+        self, snapshot: NetworkSnapshot, *, full_plan: bool
+    ) -> dict[str, StationForecast]:
+        if snapshot.at.date() != self.day:
+            raise ValueError(
+                f"과거 평균 적용 날짜가 다릅니다: {self.day}, {snapshot.at.date()}"
+            )
+        start = snapshot.at.hour * 6 + snapshot.at.minute // 10
+        forecasts = {}
+        for station in snapshot.stations:
+            slots = self._profiles.get(station.station_no)
+            if slots is None or not _eligible(station):
+                continue
+            first = _sum_slots(slots, start, 3)
+            second = _sum_slots(slots, start + 3, 3)
+            # 공통 계약의 앞 두 구간은 필수다. 120분만 없을 때는 60분 전망을 살린다.
+            if first is None or second is None:
+                continue
+            last = _sum_slots(slots, start + 6, 6) if full_plan else None
+            forecasts[station.station_no] = StationForecast(first, second, last)
+        return forecasts
