@@ -238,6 +238,42 @@ def test_drive_set_roundtrip_and_no_overwrite(fixed, tmp_path):
         cache_set(cache, "../other", drive)
 
 
+def test_repair_cache_preserves_local_scores_and_ignores_drive_scores(fixed, tmp_path):
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    shared = publish_set(fixed, drive)
+    cache = tmp_path / "cache"
+    local = cache_set(cache, fixed.name, drive)
+    for folder, content in ((local, b"private"), (shared, b"shared")):
+        (folder / "scores").mkdir()
+        (folder / "scores/local.json").write_bytes(content)
+
+    (local / "2025-07/keys.parquet").write_bytes(b"broken")
+    (local / "2025-08/manifest.json").unlink()
+    with pytest.raises(ValueError, match="변경"):
+        cache_set(cache, fixed.name, None)
+    assert cache_set(cache, fixed.name, drive) == local
+    assert verify(local) == verify(fixed)
+    assert (local / "scores/local.json").read_bytes() == b"private"
+
+    (local / "manifest.json").write_text("[]")
+    assert cache_set(cache, fixed.name, drive) == local
+    assert verify(local) == verify(fixed)
+    assert (shared / "scores/local.json").read_bytes() == b"shared"
+
+
+def test_invalid_drive_copy_leaves_broken_cache_untouched(fixed, tmp_path):
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    shared = publish_set(fixed, drive)
+    (fixed / "2025-07/keys.parquet").write_bytes(b"local")
+    (shared / "2025-08/keys.parquet").write_bytes(b"bad drive copy")
+    with pytest.raises(ValueError, match="2025-08"):
+        cache_set(fixed.parent, fixed.name, drive)
+    assert (fixed / "2025-07/keys.parquet").read_bytes() == b"local"
+    assert not list(fixed.parent.glob(".q04-repair-*"))
+
+
 @pytest.mark.parametrize("private", [False, True])
 def test_rescore_from_drive_and_view_on_another_pc(
     tmp_path, fixed, monkeypatch, private

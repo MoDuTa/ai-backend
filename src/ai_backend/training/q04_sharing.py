@@ -58,6 +58,16 @@ def _shareable(folder):
     return meta
 
 
+def _stage_set(source: Path, staged: Path, meta: dict, progress):
+    for item in _members(source, meta):
+        target = staged / item.relative_to(source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if item.suffix == ".parquet":
+            progress(f"{item.parent.name} · Q04 평가 키 복사")
+        copyfile(item, target)
+    verify(staged)
+
+
 def _copy_set(source: Path, root: Path, progress):
     """완성된 월별 파일만 복사한다. 기존 키와 scores 폴더는 덮어쓰지 않는다."""
     meta = _shareable(source)
@@ -66,13 +76,7 @@ def _copy_set(source: Path, root: Path, progress):
         root.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=root, prefix=".q04-") as temp:
             staged = Path(temp) / source.name
-            for item in _members(source, meta):
-                target = staged / item.relative_to(source)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                if item.suffix == ".parquet":
-                    progress(f"{item.parent.name} · Q04 평가 키 복사")
-                copyfile(item, target)
-            verify(staged)
+            _stage_set(source, staged, meta, progress)
             try:
                 commit_directory(staged, dest)
             except OSError:
@@ -91,12 +95,45 @@ def publish_set(folder: Path, drive: Path, *, progress=print):
     return _copy_set(folder, shared_root(drive), progress)
 
 
+def _repair_cache(folder: Path, source: Path, progress):
+    """검증이 끝난 동일 ID의 평가 파일만 교체하고 로컬 scores는 그대로 둔다."""
+    if folder.is_symlink() or folder.is_junction() or not folder.is_dir():
+        raise ValueError("Q04 로컬 캐시 경로를 확인하세요.")
+    progress("Q04 로컬 평가셋 손상 · Drive 사본 검증 및 복구")
+    with TemporaryDirectory(dir=folder.parent, prefix=".q04-repair-") as temp:
+        # Drive 동기화가 덜 끝났거나 복사에 실패하면 로컬 파일을 건드리지 않는다.
+        staged = Path(temp) / folder.name
+        meta = _shareable(source)
+        _stage_set(source, staged, meta, progress)
+        targets = list(_members(folder, meta))
+        for target in targets:
+            if (
+                target.parent.is_symlink()
+                or target.parent.is_junction()
+                or target.is_symlink()
+                or (target.exists() and not target.is_file())
+            ):
+                raise ValueError(f"Q04 복구 경로를 확인하세요. {target.name}")
+        # 같은 ID는 월별 체크섬도 같다. 중간에 멈춰도 다음 요청에서 재시도할 수 있다.
+        for target in reversed(targets):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            (staged / target.relative_to(folder)).replace(target)
+    verify(folder)
+    return folder
+
+
 def cache_set(root: Path, set_id: str, drive: Path | None, *, progress=print):
     if not SET_ID.fullmatch(set_id):
         raise ValueError("올바르지 않은 Q04 평가셋 ID입니다.")
     folder = _inside(root, root / set_id)
     if folder.exists():
-        verify(folder)
+        try:
+            verify(folder)
+        except (FileNotFoundError, ValueError, KeyError, TypeError, IndexError):
+            if drive is None:
+                raise
+            shared = shared_root(drive)
+            return _repair_cache(folder, _inside(shared, shared / set_id), progress)
         return folder
     if drive is None:
         raise ValueError("공유 Drive 연결이 필요합니다.")
