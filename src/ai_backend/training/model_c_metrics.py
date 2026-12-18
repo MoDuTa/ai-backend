@@ -34,6 +34,7 @@ from ai_backend.training.monthly_checkpoint import (
     MonthlyCheckpoint,
     directory_files,
     inventory_inputs,
+    inventory_paths,
     stage_inventory_inputs,
 )
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
@@ -457,27 +458,65 @@ def evaluate_months(
     snapshot = InventorySnapshot() if checkpoint and durations else None
     seen = set()
 
-    def selection():
+    def selected_evidence():
+        return (
+            candidates if candidates and all(p.is_file() for p in candidates) else None
+        )
+
+    def selection(month=None):
         directories = {}
+        listings = {}
         if checkpoint and durations:
             paths = {
                 "inventory": inventory_dir,
                 "rental": rental_dir,
                 "evidence": candidates[0].parent if candidates else None,
             }
-            for key, folder in paths.items():
-                if folder is not None:
-                    directories[key] = directory_files(folder) is not None
+            try:
+                for key, folder in paths.items():
+                    if folder is None:
+                        continue
+                    if folder not in listings:
+                        observed = set()
+                        listings[folder] = observed
+                        listings[folder] = directory_files(folder, observed=observed)
+                    directories[key] = listings[folder] is not None
                     if directories[key]:
                         seen.add(key)
                     elif key in seen:
                         raise OSError(f"검증 경로 연결이 끊겼습니다. {key}")
-        evidence = (
-            candidates
-            if candidates and all(path.is_file() for path in candidates)
-            else None
-        )
-        return directories, evidence
+                evidence = selected_evidence()
+            except OSError:
+                if month is not None and inventory_dir is not None:
+                    for target_month in dict.fromkeys(months):
+                        found = {
+                            key: True
+                            for key, path in inventory_paths(
+                                target_month, cutoff, inventory_dir, rental_dir
+                            )
+                            if path.name in (listings.get(path.parent) or ())
+                        }
+                        if not found:
+                            continue
+                        has_history = any(key not in ("stock", "next") for key in found)
+                        if (
+                            has_history
+                            and candidates
+                            and all(
+                                p.name in (listings.get(p.parent) or ())
+                                for p in candidates
+                            )
+                        ):
+                            found.update({p.name: True for p in candidates})
+                        identity = checkpoint.identity(
+                            target_month, months, horizon, selection_metric, found
+                        )
+                        identity["directories"] = directories
+                        checkpoint.remember_interrupted_listing(target_month, identity)
+                raise
+        else:
+            evidence = selected_evidence()
+        return directories, evidence, listings
 
     def compute(month, identity, evidence):
         # 체크포인트 검증은 모든 예측 구간에 같은 입력 목록을 사용한다.
@@ -523,7 +562,7 @@ def evaluate_months(
                         )
                 except (duckdb.Error, OSError, ValueError, MemoryError) as exc:
                     if checkpoint:
-                        checkpoint.save(month, identity, scores, stocks, partial=True)
+                        # The input-only partial was saved before compute().
                         raise RuntimeError(
                             f"{month} 대여·반납 완료 · 재고 검증 실패 · 이어 실행 필요 ({exc})"
                         ) from exc
@@ -548,7 +587,7 @@ def evaluate_months(
                     )
                 except (duckdb.Error, OSError, ValueError, MemoryError) as exc:
                     if checkpoint:
-                        checkpoint.save(month, identity, scores, stocks, partial=True)
+                        # The input-only partial was saved before compute().
                         raise RuntimeError(
                             f"{month} 대여·반납 완료 · 재고 검증 실패 · 이어 실행 필요 ({exc})"
                         ) from exc
@@ -562,47 +601,81 @@ def evaluate_months(
                 stocks[minutes] = inventory
             return scores, stocks
 
+    def month_identity(month, directories, evidence, listings):
+        def identify(inputs):
+            result = checkpoint.identity(
+                month, months, horizon, selection_metric, inputs
+            )
+            result["directories"] = directories
+            return result
+
+        inputs = (
+            inventory_inputs(
+                month,
+                cutoff,
+                inventory_dir,
+                rental_dir,
+                evidence,
+                snapshot=snapshot,
+                listings=listings,
+                before_hash=lambda selected: checkpoint.remember_selection(
+                    month, identify(selected)
+                ),
+            )
+            if durations
+            else {}
+        )
+        return identify(inputs)
+
+    fixed_selection = selection() if checkpoint is None else None
     for month in dict.fromkeys(months):
         identity = cached = None
         if checkpoint:
             checkpoint.boundary()
         if progress:
             progress(month)
-        directories, evidence = selection()
+        directories, evidence, listings = (
+            fixed_selection if fixed_selection is not None else selection(month)
+        )
         if checkpoint:
-            inputs = (
-                inventory_inputs(
-                    month,
-                    cutoff,
-                    inventory_dir,
-                    rental_dir,
-                    evidence,
-                    snapshot=snapshot,
-                )
-                if durations
-                else {}
+            identity = month_identity(month, directories, evidence, listings)
+            present = (
+                {
+                    key
+                    for key, path in inventory_paths(
+                        month, cutoff, inventory_dir, rental_dir
+                    )
+                    if path.name in (listings.get(path.parent) or ())
+                }
+                | {p.name for p in evidence or ()}
+                if durations and inventory_dir is not None
+                else None
             )
-            identity = checkpoint.identity(
-                month, months, horizon, selection_metric, inputs
-            )
-            identity["directories"] = directories
-            cached = checkpoint.load(month, identity)
+            cached = checkpoint.load(month, identity, present=present)
         if cached is None:
             if snapshot is not None:
                 # Preserve the selected inputs even if prediction or final verification fails.
                 checkpoint.save(month, identity, {}, {}, partial=True)
             scores, stocks = compute(month, identity, evidence)
             if checkpoint:
-                if durations and (
-                    selection() != (directories, evidence)
-                    or inputs
-                    != inventory_inputs(
-                        month, cutoff, inventory_dir, rental_dir, evidence
-                    )
-                ):
-                    raise ValueError(
-                        f"{month} 검증 중 재고 또는 과거 이용량 자료가 변경되었습니다."
-                    )
+                if durations:
+                    current_dirs, current_evidence, current_files = selection()
+                    if (
+                        current_dirs != directories
+                        or current_evidence != evidence
+                        or identity["inputs"]
+                        != inventory_inputs(
+                            month,
+                            cutoff,
+                            inventory_dir,
+                            rental_dir,
+                            evidence,
+                            listings=current_files,
+                        )
+                    ):
+                        raise ValueError(
+                            f"{month} 검증 중 재고 또는 과거 이용량 자료가 변경되었습니다."
+                        )
                 checkpoint.save(month, identity, scores, stocks)
         else:
             scores, stocks = cached
@@ -614,8 +687,8 @@ def evaluate_months(
             stock_totals[minutes].merge(inventory)
             monthly[month][f"inventory_{minutes}"] = inventory.model.report()
     if snapshot is not None:
-        _, final_evidence = selection()
-        snapshot.verify(final_evidence)
+        _, final_evidence, final_files = selection()
+        snapshot.verify(final_evidence, final_files)
     overall = summarize(totals)
     for minutes, total in stock_totals.items():
         overall[f"inventory_{minutes}"] = total.model.report()

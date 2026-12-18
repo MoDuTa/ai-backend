@@ -28,14 +28,21 @@ def digest(value):
     ).hexdigest()
 
 
-def directory_files(folder: Path) -> set[str] | None:
+def directory_files(folder: Path, *, observed=None) -> set[str] | None:
     """A missing optional folder is valid only when its parent confirms absence."""
     try:
-        return {item.name for item in folder.iterdir()}
+        scan = os.scandir(folder)
     except FileNotFoundError:
-        if folder.name in {item.name for item in folder.parent.iterdir()}:
-            raise
+        with os.scandir(folder.parent) as siblings:
+            if any(entry.name == folder.name for entry in siblings):
+                raise
         return None
+    # Python 3.13 Path.iterdir() buffers the entire scan before returning entries.
+    names = set() if observed is None else observed
+    with scan as entries:
+        for entry in entries:
+            names.add(entry.name)
+    return names
 
 
 def history_months(month: str):
@@ -47,9 +54,14 @@ def history_months(month: str):
         cursor = month_end(key)
 
 
-def _file_version(path: Path):
-    names = directory_files(path.parent)
-    return checksum(path) if names is not None and path.name in names else None
+def inventory_paths(month, cutoff, inventory_dir, rental_dir):
+    yield "stock", inventory_dir / f"{month}.parquet"
+    following = month_end(month)
+    if following < cutoff:
+        yield "next", inventory_dir / f"{following:%Y-%m}.parquet"
+    if rental_dir is not None:
+        for key in history_months(month):
+            yield key, rental_dir / f"{key}.parquet"
 
 
 class InventorySnapshot:
@@ -69,45 +81,63 @@ class InventorySnapshot:
         if len(self.evidence_selections) > 1:
             raise ValueError("검증 중 수집 근거 선택이 변경되었습니다.")
 
-    def verify(self, evidence):
+    def verify(self, evidence, listings=None):
         if self.evidence_selections:
             self.check_evidence(evidence)
+        if listings is None:
+            listings = {
+                folder: directory_files(folder)
+                for folder in {p.parent for p in self.versions}
+            }
         for path, version in self.versions.items():
-            if _file_version(path) != version:
+            current = (
+                checksum(path) if path.name in (listings[path.parent] or ()) else None
+            )
+            if current != version:
                 raise ValueError(f"검증 중 입력 자료가 변경되었습니다. {path.name}")
 
 
 def inventory_inputs(
-    month, cutoff, inventory_dir, rental_dir, evidence=None, *, snapshot=None
+    month,
+    cutoff,
+    inventory_dir,
+    rental_dir,
+    evidence=None,
+    *,
+    snapshot=None,
+    before_hash=None,
+    listings=None,
 ):
-    """Hash exactly the stock, history and evidence selected for this month."""
-    inputs = {}
+    """Select paths before reading contents so a failed hash cannot erase presence."""
     if inventory_dir is None:
-        return inputs
-
-    def fingerprint(key, path):
-        inputs[key] = _file_version(path)
+        return {}
+    paths = {}
+    if listings is None:
+        listings = {}
+    has_history = False
+    for key, path in inventory_paths(month, cutoff, inventory_dir, rental_dir):
+        if path.parent not in listings:
+            listings[path.parent] = directory_files(path.parent)
+        present = path.name in (listings[path.parent] or ())
+        paths[key] = path if present else None
+        if not present and snapshot is not None:
+            snapshot.observe(path, None)
+        if key == "stock" and not present:
+            break
+        if key not in ("stock", "next") and present:
+            has_history = True
+    if has_history:
         if snapshot is not None:
-            snapshot.observe(path, inputs[key])
-
-    fingerprint("stock", inventory_dir / f"{month}.parquet")
-    if inputs["stock"] is None:
-        return inputs
-    following = month_end(month)
-    if following < cutoff:
-        fingerprint("next", inventory_dir / f"{following:%Y-%m}.parquet")
-    if rental_dir is not None:
-        has_history = False
-        for key in history_months(month):
-            fingerprint(key, rental_dir / f"{key}.parquet")
-            has_history |= inputs[key] is not None
-        if has_history and snapshot is not None:
             snapshot.check_evidence(evidence)
-        if evidence and has_history:
-            for path in evidence:
-                inputs[path.name] = checksum(path)
-                if snapshot is not None:
-                    snapshot.observe(path, inputs[path.name])
+        for path in evidence or ():
+            paths[path.name] = path
+    if before_hash and paths["stock"] is not None:
+        before_hash({key: True if path else None for key, path in paths.items()})
+    inputs = {}
+    for key, path in paths.items():
+        inputs[key] = checksum(path) if path else None
+        if snapshot is not None and path:
+            snapshot.observe(path, inputs[key])
     return inputs
 
 
@@ -187,7 +217,7 @@ class MonthlyCheckpoint:
                 )
 
     def _check_previous_inputs(
-        self, month: str, previous: dict, identity: dict
+        self, month: str, previous: dict, identity: dict, *, present=None
     ) -> None:
         # 모델 정보 없이 경로 상태만 기록한 경우에도 연결 단절을 검사한다.
         prev_model = previous.get("model", {})
@@ -206,20 +236,34 @@ class MonthlyCheckpoint:
             return
         # next는 검증 기간 안의 월 경계에서만 입력으로 선택된다.
         for key in ("stock", "next"):
-            if prev_inputs.get(key) and key in curr_inputs and curr_inputs[key] is None:
-                missing = month if key == "stock" else f"{month_end(month):%Y-%m}"
-                raise OSError(
-                    f"{month} 검증에 사용한 {missing} 실측 재고 파일에 접근할 수 없습니다."
+            if prev_inputs.get(key) and "stock" in curr_inputs:
+                currently_present = (
+                    curr_inputs.get(key) is not None
+                    if key in curr_inputs
+                    else (present is not None and key in present)
                 )
+                if not currently_present:
+                    missing = month if key == "stock" else f"{month_end(month):%Y-%m}"
+                    raise OSError(
+                        f"{month} 검증에 사용한 {missing} 실측 재고 파일에 접근할 수 없습니다."
+                    )
         for key in history_months(month):
-            if prev_inputs.get(key) and not curr_inputs.get(key):
+            if (
+                prev_inputs.get(key)
+                and not curr_inputs.get(key)
+                and (present is None or key not in present)
+            ):
                 raise OSError(
                     f"{month} 검증에 사용한 {key} 과거 이용량 파일에 접근할 수 없습니다."
                 )
         if "evidence" in identity.get("directories", {}):
             for relative in TARGET_EVIDENCE_FILES:
                 name = Path(relative).name
-                if prev_inputs.get(name) and not curr_inputs.get(name):
+                if (
+                    prev_inputs.get(name)
+                    and not curr_inputs.get(name)
+                    and (present is None or name not in present)
+                ):
                     raise OSError(
                         f"{month} 검증에 사용한 수집 근거 파일에 접근할 수 없습니다. {name}"
                     )
@@ -256,7 +300,45 @@ class MonthlyCheckpoint:
             )
         return payload
 
-    def load(self, month, identity):
+    def remember_interrupted_listing(self, month, identity):
+        """An interrupted listing proves presence only. Keep earlier requirements."""
+        partial = self._read_payload(self.root / f"{month}.partial.json", strict=True)
+        if partial:
+            previous = partial["identity"]
+            if previous.get("model", {}).get("run_id") == self.model.get("run_id"):
+                if all(
+                    previous.get(field, {}).get(key)
+                    for field in ("inputs", "directories")
+                    for key, value in identity[field].items()
+                    if value
+                ):
+                    return
+                for field in ("inputs", "directories"):
+                    identity[field] = {
+                        **identity[field],
+                        **{
+                            key: value
+                            for key, value in previous.get(field, {}).items()
+                            if value
+                        },
+                    }
+        self.save(month, identity, {}, {}, partial=True)
+
+    def remember_selection(self, month, identity):
+        """Persist newly selected paths before hashing. Never reuse presence as a hash."""
+        known = set()
+        for suffix in (".partial.json", ".json"):
+            payload = self._read_payload(self.root / (month + suffix), strict=True)
+            if payload is None:
+                continue
+            previous = payload["identity"]
+            self._check_previous_inputs(month, previous, identity)
+            if previous.get("model", {}).get("run_id") == self.model.get("run_id"):
+                known.update(key for key, value in previous["inputs"].items() if value)
+        if any(value and key not in known for key, value in identity["inputs"].items()):
+            self.save(month, identity, {}, {}, partial=True)
+
+    def load(self, month, identity, *, present=None):
         target = self.root / f"{month}.json"
         partial = self.root / f"{month}.partial.json"
         # 재고 없이 완료한 뒤 새 재고로 재검증하다 실패하면 두 기록이 공존한다.
@@ -267,7 +349,7 @@ class MonthlyCheckpoint:
             try:
                 if partial_payload.get("status") == "partial":
                     self._check_previous_inputs(
-                        month, partial_payload["identity"], identity
+                        month, partial_payload["identity"], identity, present=present
                     )
             except (ValueError, KeyError, TypeError, AttributeError):
                 pass
@@ -276,7 +358,9 @@ class MonthlyCheckpoint:
             try:
                 if payload["status"] == "completed":
                     previous = payload["identity"]
-                    self._check_previous_inputs(month, previous, identity)
+                    self._check_previous_inputs(
+                        month, previous, identity, present=present
+                    )
                     directories = identity.get("directories", {})
                     if "directories" in identity and "directories" not in previous:
                         # v1 hashed absent evidence as two null fields.
