@@ -19,7 +19,7 @@ from ..contracts import (
 from ..contracts.state import PendingWork
 from .balance import BikeBalance, ConservationError, Fleet
 from .citizens import CitizenChoice, CitizenResponse, ReturnOption
-from .events import EventQueue, EventResult, Trip, TruckCompletion
+from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider
 from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
 from .network import EMPTY_WORK, Interval, with_work
@@ -32,6 +32,7 @@ class VehicleOperations(Protocol):
     """차량 상태와 경로 탐색은 엔진 밖에 두고 확정 사건만 시각순으로 처리한다."""
 
     step_distance_m: Mapping[str, int]
+    new_assignments: tuple[TruckTask, ...]
 
     def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
 
@@ -52,6 +53,7 @@ def planning_period(at: datetime) -> datetime:
 class StepPlan:
     decision: PolicyDecision
     by_center: Mapping[str, tuple[TruckTask, ...]]
+    new_assignments: tuple[TruckTask, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +65,7 @@ class StepResult:
     reward: StepReward
     choices: tuple[CitizenChoice, ...] = ()
     payments: tuple[Payment, ...] = ()
+    completed_tasks: tuple[TruckTask, ...] = ()
 
     @property
     def approved_points(self) -> int:
@@ -233,7 +236,12 @@ class SimulationEngine:
                             f"센터 {center_id} 관할 밖의 배차입니다: {task.station_no}"
                         )
                 plans[center_id] = tasks
-        self._plan = StepPlan(decision, MappingProxyType(plans))
+        assigned = (
+            self._vehicles.new_assignments
+            if self._vehicles is not None
+            else tuple(task for tasks in plans.values() for task in tasks)
+        )
+        self._plan = StepPlan(decision, MappingProxyType(plans), assigned)
         return self._plan
 
     def schedule_completion(self, event: TruckCompletion) -> None:
@@ -255,6 +263,7 @@ class SimulationEngine:
         results = []
         choices = []
         payments = []
+        completed = []
         # 이번 구간 도중 도착하면 pending에서 제거되므로 시작 시점의 이동을 기억한다.
         ongoing = tuple(self._fleet.pending.values())
         if self._vehicles is not None:
@@ -272,8 +281,11 @@ class SimulationEngine:
                 payment = self._ledger.settle(result, nominal)
                 if payment is not None:
                     payments.append(payment)
-            if self._vehicles is not None and isinstance(event, TruckCompletion):
-                self._vehicles.complete(event, result)
+            if isinstance(event, TruckCompletion):
+                if result.outcome is Outcome.APPLIED:
+                    completed.append(event.task)
+                if self._vehicles is not None:
+                    self._vehicles.complete(event, result)
 
         if self._vehicles is not None:
             self._vehicles.finish(interval)
@@ -299,4 +311,5 @@ class SimulationEngine:
             reward,
             tuple(choices),
             tuple(payments),
+            tuple(completed),
         )

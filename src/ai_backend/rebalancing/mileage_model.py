@@ -1,4 +1,4 @@
-"""모델 E. 한 시각에 모든 대여소의 지급 방향을 고르고 차량은 규칙 배차에 맡긴다."""
+"""서울 전역의 마일리지 전용 모델 E와 마일리지·트럭 공동 모델 F."""
 
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -19,7 +19,6 @@ from .observations import (
 )
 
 WIDTH = len(STATION_COLUMNS) + len(CENTER_COLUMNS)
-SPACE = ActionSpace.MILEAGE
 
 
 @dataclass(frozen=True)
@@ -31,9 +30,11 @@ class ActiveRows:
     allowed: Tensor
 
     @classmethod
-    def from_city(cls, city: CityObservation) -> "ActiveRows":
+    def from_city(
+        cls, city: CityObservation, space: ActionSpace = ActionSpace.MILEAGE
+    ) -> "ActiveRows":
         active = city.active
-        mask = SPACE.masks(city).reshape(-1, SPACE.width)
+        mask = space.masks(city).reshape(-1, space.width)
         return cls(
             torch.from_numpy(city.joined()[active]),
             torch.from_numpy(city.center_index[active]).long(),
@@ -41,8 +42,10 @@ class ActiveRows:
         )
 
 
-class MileageModel(nn.Module):
+class StationPolicy(nn.Module):
     """지점별 공유 정책망과 서울 전체 할인 보상을 추정하는 가치망."""
+
+    space: ActionSpace
 
     def __init__(self, layout: SlotLayout, holidays: Collection[date] = ()):
         super().__init__()
@@ -54,7 +57,7 @@ class MileageModel(nn.Module):
         self.register_buffer("reward_scale", torch.ones(()))
         self.encoder = nn.Sequential(nn.Linear(WIDTH, 128), nn.Tanh())
         self.actor = nn.Sequential(
-            nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, SPACE.width)
+            nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, self.space.width)
         )
         self.critic = nn.Sequential(
             nn.Linear(WIDTH, 128),
@@ -67,19 +70,25 @@ class MileageModel(nn.Module):
     def normalize(self, features: Tensor) -> Tensor:
         return ((features - self.mean) / self.scale).clamp(-10, 10)
 
+    def _center_means(self, encoded: Tensor, centers: Tensor) -> tuple[Tensor, Tensor]:
+        count = len(self.layout.center_ids)
+        sums = encoded.new_zeros((count, encoded.shape[1])).index_add(
+            0, centers, encoded
+        )
+        sizes = torch.bincount(centers, minlength=count)
+        return sums / sizes.clamp_min(1)[:, None], sizes > 0
+
     def log_probs(self, rows: ActiveRows) -> Tensor:
         encoded = self.encoder(self.normalize(rows.features))
         # 지점마다 자신의 표현과 소속 센터의 활성 지점 평균을 함께 본다.
-        count = len(self.layout.center_ids)
-        sums = encoded.new_zeros((count, encoded.shape[1])).index_add(
-            0, rows.centers, encoded
-        )
-        sizes = torch.bincount(rows.centers, minlength=count).clamp_min(1)
-        context = (sums / sizes[:, None])[rows.centers]
+        means, _ = self._center_means(encoded, rows.centers)
+        context = means[rows.centers]
         logits = self.actor(torch.cat((encoded, context), dim=1))
+        if logits.shape != rows.allowed.shape:
+            raise ValueError("모델과 행동 마스크의 크기가 다릅니다.")
         return logits.masked_fill(~rows.allowed, -torch.inf).log_softmax(dim=1)
 
-    def value(self, features: Tensor) -> Tensor:
+    def value(self, features: Tensor, centers: Tensor | None = None) -> Tensor:
         # 결측 행을 평균에 넣으면 같은 도시 상태도 패딩 수에 따라 값이 달라진다.
         pooled = (
             self.normalize(features).mean(0)
@@ -91,18 +100,39 @@ class MileageModel(nn.Module):
     @torch.no_grad()
     def predict(self, city: CityObservation) -> np.ndarray:
         if city.layout != self.layout:
-            raise ValueError("모델 E의 대여소·센터 슬롯이 다릅니다.")
+            raise ValueError("모델의 대여소·센터 슬롯이 다릅니다.")
         actions = np.zeros(len(city.active), dtype=np.int64)
         if city.active.any():
-            scores = self.log_probs(ActiveRows.from_city(city))
+            scores = self.log_probs(ActiveRows.from_city(city, self.space))
             if not torch.isfinite(scores.max(dim=1).values).all():
-                raise FloatingPointError("모델 E의 행동 점수가 유한하지 않습니다.")
+                raise FloatingPointError("모델의 행동 점수가 유한하지 않습니다.")
             actions[city.active] = scores.argmax(dim=1).numpy()
         return actions
 
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
-        """공통 엔진의 MileagePolicy 규약. intervention=None으로 규칙 배차를 유지한다."""
+        """표본 추출 없이 학습과 동일한 행동 제한으로 지점별 결정을 확정한다."""
         city = encode_observation(
             observation, layout=self.layout, holidays=self.holidays
         )
-        return SPACE.decode(city, self.predict(city))
+        return self.space.decode(city, self.predict(city))
+
+
+class MileageModel(StationPolicy):
+    """모델 E는 트럭 개입률을 지정하지 않고 규칙 배차에 위임한다."""
+
+    space = ActionSpace.MILEAGE
+
+
+class JointModel(StationPolicy):
+    """모델 F는 지급 3종과 트럭 개입률 3종의 조합을 학습한다."""
+
+    space = ActionSpace.JOINT
+
+    def value(self, features: Tensor, centers: Tensor | None = None) -> Tensor:
+        # 센터별 평균 관측에 같은 가치망을 적용한다. 활성 지점이 없는 센터는 제외한다.
+        if not len(features):
+            return super().value(features, centers)
+        if centers is None:
+            raise ValueError("모델 F는 담당 센터 인덱스가 필요합니다.")
+        means, present = self._center_means(self.normalize(features), centers)
+        return self.critic(means[present]).mean()

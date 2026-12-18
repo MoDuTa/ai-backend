@@ -28,6 +28,7 @@ from ai_backend.rebalancing.fieldops.routing import (
     Truck,
 )
 from ai_backend.rebalancing.fieldops.vehicles import VehicleFleet
+from ai_backend.rebalancing.fieldops.workload import TruckWork
 
 AT = datetime(2025, 2, 12, 8, tzinfo=timezone(timedelta(hours=9)))
 BASE = (37.5, 127.0)
@@ -105,6 +106,28 @@ def test_t03_started_work_survives_none_replay_and_stale_goal():
         )
 
 
+def test_work_separates_policy_request_new_assignments_and_late_completion():
+    engine, _, _ = setup(
+        normal=2, split=1, service_seconds=360, full_ms=1500, partial_ms=1500
+    )
+    first = TruckWork.from_result(engine.step({"101": HALF}))
+    assert first == TruckWork(
+        requested_delivery=4, assigned_delivery=2, completed_delivery=1
+    )
+    # 이미 시작한 두 번째 작업은 다음 구간에 취소 요청이 와도 완료한다.
+    second = TruckWork.from_result(engine.step({"101": NONE}))
+    assert second == TruckWork(completed_delivery=1)
+    assert TruckWork.total([first, second]) == TruckWork(
+        requested_delivery=4, assigned_delivery=2, completed_delivery=2
+    )
+
+
+def test_zero_intervention_still_counts_emergency_pickup():
+    engine, _, _ = setup((replace(A, inventory=25),), normal=14)
+    work = TruckWork.from_result(engine.step({"101": NONE}))
+    assert work == TruckWork(assigned_pickup=1, completed_pickup=1)
+
+
 def test_t04_empty_truck_cannot_deliver_or_use_damaged():
     for damaged in (0, 4):
         engine, fleet, t = setup(normal=0, damaged=damaged)
@@ -166,6 +189,8 @@ def test_failed_pickup_cannot_use_other_trucks_load():
     assert engine.plan().by_center["C01"][0].pickup == 5
     result = engine.step()
     assert result.events[1].outcome == Outcome.INSUFFICIENT_STOCK
+    work = TruckWork.from_result(result)
+    assert work.assigned_pickup == 5 and work.completed_pickup == 0
     assert result.snapshot.by_station["101"].inventory == 2 and t.normal == 0
     assert fleet.metrics["blocked_units"] > 0 and result.balance.total == 7
 

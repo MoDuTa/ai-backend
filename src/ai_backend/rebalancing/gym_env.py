@@ -10,6 +10,7 @@ import numpy as np
 
 from .engine import SimulationEngine
 from .engine.core import STEP
+from .fieldops.workload import TruckWork
 from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
@@ -152,6 +153,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         info = self._info(city, blocked)
         info["decision_active"] = int(current.active.sum())
         info["seoul"] = asdict(result.reward.seoul)
+        info["truck_work"] = asdict(TruckWork.from_result(result))
         info["by_center"] = {
             key: asdict(terms) for key, terms in result.reward.by_center.items()
         }

@@ -193,6 +193,43 @@ print(reports[-1].actions, engine.balance.total)
 - `Update.actions`는 활성 지점의 선택 건수입니다. 실제 승인액과 첫 실패 등은 `Update.seoul`에서 확인합니다. `clip_fraction`은 지점별 확률비가 제한 범위를 벗어난 비율입니다. 전역 변화는 공동 로그 확률비의 최솟값과 최댓값으로 기록합니다.
 - 예제의 과거 평균 예측과 모의 센터는 연결 검증용입니다. 정식 비교에서는 날짜별로 고정한 지도학습 예측기를 `build`에 주입하고 학습에서 제외한 날짜를 평가합니다.
 
+## 모델 F 학습
+
+[Gymnasium 예제](#gymnasium-환경)에서 준비한 학습일, 대여소·센터 목록과 차량이 있는 `build`를 사용합니다. 환경에 차량 배차를 연결해야 모델의 개입률이 실제 재고에 영향을 줍니다. E와 F는 각자 새 가중치로 학습합니다. F의 입력 통계를 구하는 준비 실행에서는 행동 0을 사용합니다. 마일리지 미지급과 0% 개입을 요청하되 긴급 작업은 허용합니다.
+
+```python
+import torch
+from ai_backend.rebalancing.mileage_training import train_joint
+from ai_backend.rebalancing.fieldops.workload import TruckWork
+
+torch.set_num_threads(2)
+env = RebalancingEnv(days, layout, build, space=ActionSpace.JOINT)
+try:
+    model_f, reports = train_joint(env, steps=288, seed=42, on_update=print)
+finally:
+    env.close()
+
+print(reports[-1].actions, reports[-1].truck_work)
+engine, fleet = routed_engine(
+    data[days[0]], predictors[days[0]], policy=model_f,
+    response=CitizenResponse(seed=42), mileage_seed=42,
+)
+work = TruckWork.total(TruckWork.from_result(engine.step()) for _ in range(144))
+print(work)
+```
+
+행동 번호는 [공동 행동 계약](#가변-대여소-관측과-공동-행동)의 0~8입니다. 학습 중 허용된 행동을 표본 추출하고 추론 시 허용 점수 최댓값을 선택합니다. 정책망은 같은 센터의 활성 지점 정보를 공유합니다. 가치망은 활성 지점이 있는 센터마다 평균 관측을 입력받고 각 센터의 출력을 동일 가중치로 평균해 서울의 할인 보상을 추정합니다.
+
+`info["truck_work"]`는 한 시각, `Update.truck_work`는 한 번의 학습 수집 구간을 집계합니다. 정상 자전거의 배치와 수거를 대수로 구분합니다.
+
+| 단계 | 배치 / 수거 | 해석 |
+| --- | --- | --- |
+| 정책 요청 | `requested_delivery` / `requested_pickup` | 목표와 현재 재고의 차이입니다. 같은 필요량을 10분 후에 다시 요청할 수 있습니다. |
+| 신규 배정 | `assigned_delivery` / `assigned_pickup` | FieldOps가 제약을 적용한 뒤 새 방문에 할당한 대수입니다. 이전 방문의 잔량은 제외합니다. |
+| 완료 | `completed_delivery` / `completed_pickup` | 해당 구간에 성공한 상하차만 셉니다. 과거 배정의 뒤늦은 완료도 포함합니다. |
+
+긴급 작업이나 이전 회차 작업 때문에 요청이 없는 시각에도 배정·완료가 발생할 수 있습니다. 세 수치의 단순 비율을 작업 성공률로 해석하지 않습니다. 모델 선택용 독립 평가와 체크포인트 저장은 후속 단계입니다.
+
 ## 서울 하루 입력과 수량 검증
 
 공유 Drive의 `bike-ai` 폴더를 환경변수 `MODUTA_DRIVE_ROOT`로 지정하고 프로젝트 루트에서 `uv run --locked python`으로 아래 예제를 실행합니다. 최초 실행은 해당 월과 인접 월의 대여 이력을 읽어 로컬 `data/rebalancing_cache/`에 저장합니다.

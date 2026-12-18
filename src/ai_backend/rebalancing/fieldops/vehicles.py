@@ -81,6 +81,7 @@ class VehicleFleet:
             if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 raise ValueError("위도·경도 범위를 확인하세요.")
         self.step_distance_m: Counter[str] = Counter()
+        self.new_assignments: tuple[TruckTask, ...] = ()
         self.metrics = Counter(
             distance_m=0,
             empty_m=0,
@@ -154,11 +155,20 @@ class VehicleFleet:
         )
         self._last_at = at
         result = {}
+        previous_ids = {visit.visit_id for visit in visits}
+        assigned = []
         for center, items in work.by_center.items():
             self._plan_center(center, items, at, work.full_plan)
-            result[center] = tuple(
-                _task(t, v) for t in self.groups[center] for v in t.route
-            )
+            tasks = []
+            for truck in self.groups[center]:
+                for visit in truck.route:
+                    task = _task(truck, visit)
+                    tasks.append(task)
+                    # 다른 차량에 인계된 잔량도 최초 방문 ID가 같으면 새 배정이 아니다.
+                    if visit.visit_id not in previous_ids:
+                        assigned.append(task)
+            result[center] = tuple(tasks)
+        self.new_assignments = tuple(assigned)
         return result
 
     def _plan_center(

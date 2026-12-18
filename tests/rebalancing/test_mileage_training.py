@@ -1,4 +1,4 @@
-"""마일리지 전용 PPO의 규칙 배차 위임, 시각 경계와 수치 안정성을 검증한다."""
+"""마일리지 전용·공동 PPO의 배차 개입, 시각 경계와 수치 안정성을 검증한다."""
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -26,12 +26,13 @@ from ai_backend.rebalancing.predictors import FixedDemandPredictor
 pytest.importorskip("gymnasium")
 torch = pytest.importorskip("torch", reason="uv run --locked --group rl pytest")
 from ai_backend.rebalancing.gym_env import RebalancingEnv
-from ai_backend.rebalancing.mileage_model import ActiveRows, MileageModel
+from ai_backend.rebalancing.mileage_model import ActiveRows, JointModel, MileageModel
 from ai_backend.rebalancing.mileage_training import (
     PPOSettings,
     _advantages,
     _collect,
     _surrogate,
+    train_joint,
     train_mileage,
 )
 
@@ -189,3 +190,85 @@ def test_rejects_wrong_policy_and_no_usable_training_samples():
     other = encode_observation(build(AT.date(), 0).observe())
     with pytest.raises(ValueError, match="슬롯"):
         MileageModel(LAYOUT).predict(other)
+
+
+def test_f_trains_all_actions_independently_of_e_and_repeats_seed():
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(42)
+        initial = JointModel(LAYOUT)
+    with pytest.raises(ValueError, match="공동"):
+        train_joint(environment(), steps=1)
+    env = environment(ActionSpace.JOINT)
+    model, reports = train_joint(env, steps=10, settings=QUICK)
+    assert isinstance(model, JointModel) and not model.training
+    assert not torch.equal(initial.actor[-1].weight, model.actor[-1].weight)
+    assert not torch.equal(initial.critic[-1].weight, model.critic[-1].weight)
+    assert all(len(r.actions) == 9 and sum(r.actions) == r.steps * 3 for r in reports)
+    assert all(
+        np.isfinite(
+            [r.policy_loss, r.value_loss, r.joint_log_ratio_min, r.joint_log_ratio_max]
+        ).all()
+        for r in reports
+    )
+    assert all(
+        r.truck_work.assigned_delivery == r.truck_work.assigned_pickup == 0
+        for r in reports
+    )
+    assert sum(r.truck_work.requested_delivery for r in reports) > 0
+    assert sum(r.truck_work.requested_pickup for r in reports) > 0
+    again, same = train_joint(env, steps=10, settings=QUICK)
+    assert reports == same
+    assert all(
+        torch.equal(v, again.state_dict()[k]) for k, v in model.state_dict().items()
+    )
+    raw = build(AT.date(), 42).observe()
+    decision = model.decide(raw)
+    assert all(a.intervention is not None for a in decision.values())
+    assert set(decision) == set(CITY.by_station)
+    reversed_city = replace(
+        CITY, stations=CITY.stations[::-1], centers=CITY.centers[::-1]
+    )
+    assert (
+        model.decide(build(AT.date(), 42, initial=reversed_city).observe()) == decision
+    )
+
+
+def test_f_critic_pools_each_active_center_once_and_ignores_padding():
+    model = JointModel(SlotLayout(LAYOUT.station_ids, ("C", "D", "empty")))
+    obs = encode_observation(build(AT.date(), 42).observe(), layout=model.layout)
+    rows = ActiveRows.from_city(obs, model.space)
+    actual = model.value(rows.features, rows.centers)
+    # 처음에는 평균 0, 척도 1이다. 수용량 20은 표준화 후 상한 10으로 제한된다.
+    x = rows.features.clamp(-10, 10)
+    expected = model.critic(torch.stack([x[:2].mean(0), x[2]])).mean()
+    torch.testing.assert_close(actual, expected)
+    assert torch.isfinite(model.value(rows.features[:0], rows.centers[:0]))
+
+
+@pytest.mark.parametrize("choice", range(9))
+def test_f_uses_same_target_mask_for_sampling_and_inference(choice):
+    snapshot = replace(CITY, stations=(A, B, replace(C, inventory=10)))
+    env = environment(
+        ActionSpace.JOINT, lambda day, seed: build(day, seed, initial=snapshot)
+    )
+    env.reset()
+    model = JointModel(LAYOUT)
+    with torch.no_grad():
+        model.actor[-1].weight.zero_()
+        model.actor[-1].bias.zero_()
+        model.actor[-1].bias[choice] = 100
+    vector = model.predict(env.current)
+    assert vector.tolist() == [choice, choice, choice if choice % 3 == 0 else 0, 0]
+    raw = build(AT.date(), 1, initial=snapshot).observe()
+    decision = model.decide(raw)
+    assert decision == ActionSpace.JOINT.decode(env.current, vector)
+    assert decision["A"].intervention.value == (choice % 3) * 50
+    assert decision["A"].mileage is list(Mileage)[choice // 3]
+    sample = _collect(env, model, torch.Generator().manual_seed(7))
+    assert sample.actions[:2].tolist() == [choice, choice]
+    assert sample.actions[2] % 3 == 0
+    assert torch.isfinite(sample.old_log_probs).all()
+    if choice == 7:
+        assert sample.truck_work.requested_delivery == 4
+        assert sample.truck_work.requested_pickup == 4
+        assert sample.truck_work.completed_pickup == 0
