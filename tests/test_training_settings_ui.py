@@ -42,6 +42,13 @@ async def select_months(user: User) -> None:
     await user.open("/")
     await user.should_see("Drive 연결됨", retries=50)
     user.find(kind=ui.tab, content="학습").click()
+    [choice] = user.find(marker="training-horizon").elements
+    assert choice.value == 120
+    assert choice.options[120] == "120분 · 모델 6개"
+    # 이 테스트용 학습셋은 기존 60분 경로에 있다.
+    with user:
+        choice.set_value(60)
+    await user.should_see(kind=ui.checkbox, content="2024-01", retries=50)
     [start] = user.find(kind=ui.button, content="학습 시작").elements
     assert not start.enabled
     user.find(kind=ui.checkbox, content="2024-01").click()
@@ -334,8 +341,9 @@ def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
                     else "워크플로우 완료"
                 )
                 if reopen:
+                    # 작업 종료 직후 다음 이벤트 루프에서 완료 콜백이 ID를 정리한다.
                     for _ in range(100):
-                        if not job.occupied:
+                        if not job.occupied and job.workflow_id is None:
                             break
                         await asyncio.sleep(0.02)
                     assert not job.occupied and job.workflow_id is None
@@ -702,13 +710,23 @@ def test_horizon_picker_limits_months_and_resumes_selected_models(
 
     async def interact():
         async with user_simulation(dashboard_page) as user:
-            await select_months(user)
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=50)
+            user.find(kind=ui.tab, content="학습").click()
             [choice] = user.find(marker="training-horizon").elements
             assert set(choice.options) == {30, 60, 120}
+            assert choice.value == 120
+            await user.should_see("한 번의 실행 · 모델 6개")
+            await user.should_not_see(content="2024-03", kind=ui.checkbox)
+            # 두 목록에 모두 있는 1월 대신 60분 전용 3월로 전환 완료를 확인한다.
+            with user:
+                choice.set_value(60)
+            await user.should_see(kind=ui.checkbox, content="2024-03", retries=50)
+            await user.should_see("한 번의 실행 · 모델 4개")
             with user:
                 choice.set_value(120)
             await user.should_see("한 번의 실행 · 모델 6개")
-            await user.should_not_see(content="2024-03", kind=ui.checkbox)
+            await user.should_not_see(content="2024-03", kind=ui.checkbox, retries=50)
             user.find(kind=ui.checkbox, content="2024-01").click()
             for label in ("검증 시작 월", "검증 종료 월"):
                 [field] = user.find(kind=ui.select, content=label).elements

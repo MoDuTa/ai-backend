@@ -222,3 +222,77 @@ def test_confirmed_window_does_not_fill_missing_coverage(tmp_path):
             horizon=FULL,
         )
     assert read_at(out, at) == (0, 12, 0, 0, None, None)
+
+
+@pytest.mark.parametrize("basis", ["recorded", "estimated", "evidence"])
+def test_station_batches_keep_all_target_intervals(tmp_path, monkeypatch, basis):
+    stations = ["1", "10", "2"]
+    records = [
+        bucket(START + i * STEP, i, station)
+        for station in stations
+        for i in range(12)
+        if not (station == "2" and (basis == "evidence" or i == 7))
+    ]
+    counts = tuple(
+        save(
+            tmp_path / f"{month}.parquet",
+            [
+                row
+                for row in records
+                if row["bucket_start_kst"].strftime("%Y-%m") == month
+            ],
+        )
+        for month in ("2024-12", "2025-01")
+    )
+    options = {}
+    if basis == "estimated":
+        options["status_files"] = (
+            save(
+                tmp_path / "status.parquet",
+                [
+                    {
+                        "station_no": "2",
+                        "bucket_start_kst": START + 7 * STEP,
+                        "usage_status": "estimated_zero",
+                        "experiment_rental_count": 0,
+                        "experiment_return_count": 0,
+                        "inventory_pair": True,
+                        "city_hour_ok": True,
+                        "station_bracketed": True,
+                        "net_matches": True,
+                    }
+                ],
+            ),
+        )
+    elif basis == "evidence":
+        period = {"start_kst": START, "end_kst": START + 12 * STEP}
+        options["evidence"] = (
+            save(
+                tmp_path / "operation.parquet",
+                [dict(station_no=s, **period) for s in stations],
+            ),
+            save(tmp_path / "coverage.parquet", [period]),
+        )
+    results = []
+    for size in (100, 1):
+        monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", str(size))
+        path = tmp_path / f"{size}.parquet"
+        events = []
+        with duckdb.connect() as db:
+            write_targets(
+                db,
+                counts,
+                date(2024, 12, 1),
+                date(2025, 1, 1),
+                path,
+                horizon=FULL,
+                batch_progress=events.append,
+                **options,
+            )
+        results.append(pq.read_table(path))
+    assert results[0].equals(results[1])
+    assert [event.completed for event in events] == [0, 1, 2, 3]
+    last = [row for row in results[1].to_pylist() if row["prediction_at_kst"] == START]
+    assert [row["station_no"] for row in last] == stations
+    expected = {"recorded": None, "estimated": 44, "evidence": 0}
+    assert last[-1][FULL.target_columns[4]] == expected[basis]

@@ -409,3 +409,21 @@ def test_local_outage_keeps_shared_months_and_saves_other_edits(
                 assert restored["start"] == restored["end"] == expected
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("draft", "expected"),
+    [
+        ({}, 120),
+        ({"profile": "features-base"}, 60),
+        ({"max_minutes": 30}, 30),
+        ({"max_minutes": 60}, 60),
+        ({"max_minutes": 120}, 120),
+        ({"max_minutes": 90}, 60),
+    ],
+)
+def test_new_tab_and_saved_horizons(draft, expected):
+    from ai_backend.ui.tab_state import TabState
+
+    assert TabState("local", draft).horizon_minutes() == expected
+    assert TabState("remote.test", draft).horizon_minutes() == expected

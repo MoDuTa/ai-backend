@@ -9,6 +9,7 @@ from pathlib import Path
 import duckdb
 import pyarrow.parquet as pq
 
+from ai_backend.duckdb_config import monthly_input_connection
 from ai_backend.features.custom_features import (
     CustomFeature,
     has_values,
@@ -378,7 +379,7 @@ def find_month_inputs(
     schedule = existing(f"{event_dir}/event_schedule.parquet")
     venues = existing(f"{event_dir}/station_event_venues.parquet")
     sdot = existing(SDOT_FEATURE_FILE.format(month=month))
-    with duckdb.connect(config={"threads": 2}) as db:
+    with monthly_input_connection() as db:
         if matching_rows(
             db,
             stations,
