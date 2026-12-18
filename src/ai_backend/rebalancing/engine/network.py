@@ -141,6 +141,24 @@ class Interval:
         self._stock[number] = after
         return EventResult(at, kind, key, number, before, after, outcome)
 
+    def dispatch_state(self) -> NetworkSnapshot:
+        """10분 결정 시각과 이용 이력을 유지하고, 구간 도중의 재고·차량 잔량만 읽는다."""
+        if self.pending is None:
+            raise ValueError("차량 잔량을 갱신한 뒤 중간 배차를 점검하세요.")
+        return NetworkSnapshot(
+            self._start.at,
+            tuple(
+                with_work(
+                    s,
+                    self.pending.get(s.station_no, EMPTY_WORK),
+                    inventory=self._stock[s.station_no],
+                    damaged=self._damaged[s.station_no],
+                )
+                for s in self._start.stations
+            ),
+            tuple(self._centers.values()),
+        )
+
     def finish(self, stop: datetime) -> NetworkSnapshot:
         def advance(station: StationState) -> StationState:
             number = station.station_no

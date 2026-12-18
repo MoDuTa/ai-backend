@@ -145,10 +145,14 @@ class VehicleFleet:
                     f"{center.center_id} 차량별 적재량과 센터 합계가 다릅니다."
                 )
 
-    def dispatch(self, decision: PolicyDecision) -> dict[str, tuple[TruckTask, ...]]:
+    def dispatch(
+        self, decision: PolicyDecision, *, checked_at: datetime | None = None
+    ) -> dict[str, tuple[TruckTask, ...]]:
         self._check_loads(decision)
         snapshot = decision.observation.snapshot
-        at = snapshot.at
+        at = checked_at or snapshot.at
+        if at not in (snapshot.at, snapshot.at + timedelta(minutes=5)):
+            raise ValueError("배차 점검은 결정 시각 또는 5분 뒤에만 가능합니다.")
         if self._last_at is not None and at <= self._last_at:
             raise ValueError("이미 처리한 배차 시각입니다.")
         visits = []
@@ -168,6 +172,7 @@ class VehicleFleet:
             decision,
             visits,
             damaged={s.station_no: s.damaged for s in snapshot.stations if s.damaged},
+            checked_at=at,
         )
         self._last_at = at
         result = {}

@@ -52,6 +52,7 @@ ai-backend/
 │  │  ├─ mileage_model.py # 모델 E와 F의 공유 정책망·가치망과 추론
 │  │  ├─ mileage_training.py # 서울 보상과 지점별 확률비를 사용하는 PPO 학습
 │  │  ├─ policy_checkpoints.py # E·F 정책 복원, 입력 판본과 학습 상태 검증
+│  │  ├─ experiments.py  # 서울 A~G 일괄 실행과 검증 결과 저장
 │  │  ├─ fieldops/workload.py # 정책 요청·신규 배정·완료 수량 집계
 │  │  ├─ contracts/     # 상태·예측·정책·배차·저장 규약
 │  │  └─ engine/        # 10분 단위 실적 갱신, 사건 실행과 자전거 수량 보존 검사
@@ -1296,6 +1297,8 @@ uv run --locked --group rl python -m ai_backend.ui.dashboard --drive-root "$driv
 4. **저장 모델**에서 로컬 실행을 고르고 **재개 후 누적 목표**를 저장 단계보다 크게 지정한 뒤 **이어서 학습**을 누릅니다. [입력 판본과 정책 복원 조건](docs/rebalancing/README.md#정책-저장과-재개)을 적용합니다. 저장 위치는 `data/rebalancing_runs/`입니다.
 
 기본 실행 환경에서도 저장 목록과 상세를 확인할 수 있습니다. 학습에는 선택 그룹 `rl`이 필요합니다. 현재 모의 센터 6곳과 과거 평균 예측기를 사용하고 공휴일을 반영하지 않습니다. 일반 학습·튜닝·워크플로우와 동시에 실행할 수 없습니다. 기존 시뮬레이션 탭의 반납 제안 기능과 E·F 정책 학습은 별도입니다.
+
+저장한 E·F를 비교하려면 [서울 A~G 일괄 검증](docs/rebalancing/README.md#서울-ag-일괄-검증)을 실행하세요. 같은 날짜와 시민 시드로 첫 시도 실패율, 지점별 악화, 예산과 주행거리를 비교합니다. 검증 결과는 로컬 `data/rebalancing_experiments/`에 저장됩니다.
 
 ## 서울 시뮬레이션 사용법
 

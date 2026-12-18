@@ -113,6 +113,13 @@ def load_policy(
     run_id: str, *, step: int | None = None, env: RebalancingEnv | None = None
 ) -> StationPolicy:
     """평가 날짜는 달라도 된다. 재개용 Adam과 난수 상태는 읽지 않는다."""
+    return load_recorded_policy(run_id, step=step, env=env)[0]
+
+
+def load_recorded_policy(
+    run_id: str, *, step: int | None = None, env: RebalancingEnv | None = None
+) -> tuple[StationPolicy, dict]:
+    """실험 도중 최신 단계가 바뀌어도 실제로 읽은 정책과 같은 명세를 반환한다."""
     manifest, state, _ = _read(_root(run_id), step, resume=False)
     spec = manifest["spec"]
     policy = spec["policy"]
@@ -126,7 +133,7 @@ def load_policy(
     with torch.random.fork_rng(devices=[]):
         model = model_type(layout, [date.fromisoformat(d) for d in spec["holidays"]])
     _restore_policy(model, manifest, state)
-    return model.eval()
+    return model.eval(), manifest
 
 
 @dataclass(frozen=True)

@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -38,6 +38,7 @@ class SeoulDay:
     excluded: dict[str, int]
     affected_trips: int
     missing_history_months: tuple[str, ...]
+    districts: dict[str, str] = field(default_factory=dict)
 
     def engine(
         self, *, radius_m: float = 300, neighbor_radius_m: float = 300, **components
@@ -365,4 +366,5 @@ def load_seoul_day(
         excluded,
         affected,
         missing_months,
+        points["district"].dropna().to_dict() if "district" in points else {},
     )

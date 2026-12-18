@@ -76,6 +76,7 @@ def run_day(
     *,
     mock: bool,
     progress: Callable[[int], None] | None = None,
+    include_stations: bool = False,
 ) -> dict:
     """초기 상태와 집계값만 보관하고 단계별 대형 스냅샷은 누적하지 않는다."""
     start = engine.snapshot
@@ -92,6 +93,7 @@ def run_day(
     controls = Counter()
     reward_steps = []
     station_failures = Counter()
+    attempts = {key: Counter() for key in start.by_station} if include_stations else {}
     ready = sum(
         s.operating and s.inventory is not None and s.capacity > 0
         for s in start.stations
@@ -143,6 +145,12 @@ def run_day(
                 duration = min(choice.alternative.delay, midnight - choice.at)
                 counts["detour_seconds"] += duration.total_seconds()
         for event in result.events:
+            if include_stations and event.kind is not EventKind.TRUCK:
+                key = event.kind.name.lower() + ("_retry" if event.retry else "")
+                row = attempts[event.station_no]
+                row[key] += 1
+                if event.outcome is not Outcome.APPLIED:
+                    row[key + "_failed"] += 1
             if (
                 event.kind is not EventKind.TRUCK
                 and not event.retry
@@ -175,6 +183,7 @@ def run_day(
         raise RuntimeError("모의 배차 요청과 차량 처리 건수가 다릅니다.")
     return {
         "scenario": "mock_dispatch" if mock else "no_truck",
+        **({"station_attempts": attempts} if include_stations else {}),
         "steps": STEPS,
         "reward": _reward_report(reward_steps, station_failures, mock),
         "stations": len(start.stations),

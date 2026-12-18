@@ -1,0 +1,232 @@
+"""검증 전용 서울 A~G 실험. 최종 시험일은 후보 선택에 사용하지 않는다."""
+
+import argparse
+import json
+import os
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from .adapters.seoul import load_seoul_day
+from .adapters.seoul_average import load_seoul_average
+from .engine import MileageLimits
+from .engine.rewards import REWARD_WEIGHTS
+from .evaluation.comparison import compare, summarize_case
+from .evaluation.scenarios import run_cases
+from .evaluation.supervised import ModelCSource, digest
+
+
+def _check_pair(e, f, days):
+    left, right = e["spec"], f["spec"]
+    if left["policy"]["policy"] != "E" or right["policy"]["policy"] != "F":
+        raise ValueError("마일리지 E와 공동 정책 F 순서로 선택하세요.")
+    for key in (
+        "seed",
+        "inputs",
+        "input_version",
+        "mapping_version",
+        "predictor_version",
+        "holidays",
+        "rewards",
+        "code_sha256",
+    ):
+        if left[key] != right[key]:
+            raise ValueError(f"E·F 학습 조건이 다릅니다. {key}")
+    training = tuple(date.fromisoformat(d) for d in left["inputs"]["days"])
+    if not training or max(training) >= min(days):
+        raise ValueError("정책 학습 마지막 날 이후의 검증일을 선택하세요.")
+    if e["steps"] != f["steps"] or any(
+        left["policy"][k] != right["policy"][k] for k in ("station_ids", "center_ids")
+    ):
+        raise ValueError("E·F 학습 단계 또는 대여소·센터 구성이 다릅니다.")
+
+
+def _policies(ids_e, ids_f, days):
+    from .policy_checkpoints import load_recorded_policy
+
+    if not ids_e or len(ids_e) != len(ids_f):
+        raise ValueError("각 학습 시드에 E·F 실행 ID를 하나씩 지정하세요.")
+    pairs = {}
+    records = {}
+    reference = None
+    for a, b in zip(ids_e, ids_f, strict=True):
+        e, left = load_recorded_policy(a)
+        f, right = load_recorded_policy(b)
+        _check_pair(left, right, days)
+        spec = left["spec"]
+        seed = spec["seed"]
+        if seed in pairs:
+            raise ValueError("중복된 학습 시드입니다.")
+        identity = (
+            spec["inputs"],
+            spec["holidays"],
+            spec["code_sha256"],
+            left["steps"],
+        )
+        if reference is not None and reference != identity:
+            raise ValueError("학습 시드별 입력·코드 또는 학습 단계가 다릅니다.")
+        reference = identity
+        pairs[seed] = (e, f)
+        records[seed] = {
+            name: {
+                k: record[k]
+                for k in ("run_id", "steps", "spec", "normalization", "sha256")
+            }
+            for name, record in (("E", left), ("F", right))
+        }
+    return pairs, records
+
+
+def _save(path, report):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, ensure_ascii=False, allow_nan=False)
+    return digest(path)
+
+
+def run_batch(
+    drive,
+    model_c,
+    days,
+    seeds,
+    ids_e,
+    ids_f,
+    budget,
+    *,
+    test_days=(),
+    datasets=None,
+    log=print,
+):
+    """날짜별로 한 번 준비하고 모든 시드에 재사용한다. 중단된 실행은 게시하지 않는다."""
+    if (
+        not days
+        or not seeds
+        or len(set(days)) != len(days)
+        or len(set(seeds)) != len(seeds)
+    ):
+        raise ValueError("중복 없는 검증일과 시민 시드가 필요합니다.")
+    if test_days and max(days) >= min(test_days):
+        raise ValueError("최종 시험일은 검증일 이후로 분리하세요.")
+    limits = MileageLimits(city_daily=budget)
+    if budget is None:
+        raise ValueError("서울 일 예산을 지정하세요.")
+    from .policy_checkpoints import _code_hash
+
+    pairs, records = _policies(ids_e, ids_f, days)
+    code_hash = _code_hash()
+    training_start = min(next(iter(records.values()))["E"]["spec"]["inputs"]["days"])
+    root = Path.cwd() / "data" / "rebalancing_experiments"
+    if root.resolve() != root:
+        raise ValueError("실험 결과는 로컬 data에만 저장합니다.")
+    root.mkdir(parents=True, exist_ok=True)
+    output = root / uuid4().hex
+    rows = []
+    files = {}
+    with TemporaryDirectory(dir=root, prefix=".pending-") as tmp:
+        stage = Path(tmp) / "result"
+        stage.mkdir()
+        source = ModelCSource(
+            model_c, datasets or drive / "training_sets", Path(tmp), days
+        )
+        if max(source.metadata["training_months"]) >= training_start[:7]:
+            raise ValueError("모델 C는 정책 학습 첫날 이전 월까지만 학습해야 합니다.")
+        reserved = (
+            source.metadata["validation_months"] + source.metadata["tuning_months"]
+        )
+        if any(d.strftime("%Y-%m") in reserved for d in test_days):
+            raise ValueError("모델 C 선택에 사용한 월은 최종 시험에서 제외하세요.")
+        for day in sorted(days):
+            data = load_seoul_day(drive, day, Path("data/rebalancing_cache"))
+            average = load_seoul_average(drive, day)
+            predictions = source(day)
+            for training_seed, (e, f) in pairs.items():
+                for seed in seeds:
+                    case = run_cases(
+                        data,
+                        average,
+                        predictions,
+                        e,
+                        f,
+                        seed=seed,
+                        limits=limits,
+                        log=log,
+                    )
+                    rows.append(summarize_case(case, training_seed))
+                    filename = f"{day}_{training_seed}_{seed}.json"
+                    files[filename] = _save(stage / filename, case)
+                    del case
+            del predictions
+        summary = compare(rows, budget=budget)
+        summary.update(
+            schema=1,
+            local_only=True,
+            run_id=output.name,
+            phase="validation",
+            validation_dates=sorted(d.isoformat() for d in days),
+            reserved_test_dates=sorted(d.isoformat() for d in test_days),
+            policies=records,
+            code_sha256=code_hash,
+            rewards=dict(REWARD_WEIGHTS),
+            daily_budget=budget,
+            model_c=source.metadata,
+            features=source.months,
+            files=files,
+        )
+        _save(stage / "summary.json", summary)
+        stage.rename(output)
+    return output, summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--drive-root", type=Path, default=os.getenv("MODUTA_DRIVE_ROOT")
+    )
+    parser.add_argument("--model-c", type=Path, required=True)
+    parser.add_argument("--datasets", type=Path)
+    parser.add_argument("--dates", type=date.fromisoformat, nargs="+", required=True)
+    parser.add_argument("--test-days", type=date.fromisoformat, nargs="+", default=[])
+    parser.add_argument("--seeds", type=int, nargs="+", required=True)
+    parser.add_argument("--policy-e", nargs="+", required=True)
+    parser.add_argument("--policy-f", nargs="+", required=True)
+    parser.add_argument("--budget", type=int, required=True)
+    args = parser.parse_args()
+    if not args.drive_root:
+        parser.error("--drive-root 또는 MODUTA_DRIVE_ROOT가 필요합니다.")
+    try:
+        import torch
+
+        torch.set_num_threads(2)
+        path, report = run_batch(
+            args.drive_root,
+            args.model_c,
+            args.dates,
+            args.seeds,
+            args.policy_e,
+            args.policy_f,
+            args.budget,
+            test_days=args.test_days,
+            datasets=args.datasets,
+        )
+    except ImportError as exc:
+        parser.error(f"rl 선택 그룹을 설치하세요. {exc}")
+    except (ValueError, OSError, KeyError) as exc:
+        parser.error(str(exc))
+    for name, metrics in report["metrics"].items():
+        rates = [metrics[k + "_failure_rate"] for k in ("rental", "return")]
+        print(
+            name,
+            metrics["failures"],
+            "대여·반납 실패율",
+            *("산출 불가" if v is None else f"{v:.3%}" for v in rates),
+        )
+    print(
+        "E 대비 F",
+        report["decision"]["verdict"],
+        report["decision"]["recommendation"],
+    )
+    print(path / "summary.json")
+
+
+if __name__ == "__main__":
+    main()

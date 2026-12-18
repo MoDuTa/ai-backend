@@ -1,0 +1,309 @@
+"""A~G 입력 일치, 5분 중간 배차와 검증 판정 회귀 검사."""
+
+import json
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
+from itertools import product
+from types import SimpleNamespace
+
+import duckdb
+import pytest
+
+from ai_backend.rebalancing import experiments
+from ai_backend.rebalancing.adapters.seoul import SeoulDay
+from ai_backend.rebalancing.contracts import (
+    Demand,
+    NetworkSnapshot,
+    StationForecast,
+    StationState,
+)
+from ai_backend.rebalancing.engine import MileageLimits, Trip
+from ai_backend.rebalancing.evaluation.comparison import compare, summarize_case
+from ai_backend.rebalancing.evaluation.dispatch import mock_network
+from ai_backend.rebalancing.evaluation.fleet import routed_engine
+from ai_backend.rebalancing.evaluation.scenarios import run_cases
+from ai_backend.rebalancing.evaluation.supervised import fixed_forecasts
+from ai_backend.rebalancing.policies import NoMileage
+from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+AT = datetime(2025, 7, 2, tzinfo=timezone(timedelta(hours=9)))
+ZERO = Demand(0, 0)
+
+
+def city():
+    stations = tuple(StationState(k, None, 20, 2, True) for k in "AB")
+    trip = Trip("t", AT + timedelta(minutes=2), AT + timedelta(minutes=5), "A", "B")
+    return SeoulDay(
+        "2024-12",
+        NetworkSnapshot(AT, stations),
+        {"A": (37.5, 127), "B": (37.6, 127)},
+        (trip,),
+        (),
+        frozenset(),
+        {},
+        {},
+        0,
+        (),
+        {"A": "동", "B": "서"},
+    )
+
+
+def quiet():
+    return FixedDemandPredictor(StationForecast(ZERO, ZERO, ZERO))
+
+
+class Policy(NoMileage):
+    decisions = 0
+
+    def decide(self, observation):
+        self.decisions += 1
+        return super().decide(observation)
+
+
+def test_seven_cases_share_state_and_reuse_e():
+    e, f = Policy(), Policy()
+    busy = FixedDemandPredictor(StationForecast(Demand(0, 10), ZERO, ZERO))
+    case = run_cases(
+        city(),
+        quiet(),
+        busy,
+        e,
+        f,
+        seed=12,
+        limits=MileageLimits(city_daily=100),
+        centers=2,
+    )
+    runs = case["scenarios"]
+    assert list(runs) == list("ABCDEFG")
+    assert e.decisions == 288 and f.decisions == 144
+    assert [r["operations"]["dispatch_checks"] for r in runs.values()] == [
+        0,
+        144,
+        144,
+        144,
+        144,
+        144,
+        288,
+    ]
+    assert all(r["balance_error"] == 0 for r in runs.values())
+    assert len({s["trips_sha256"] for s in case["signatures"].values()}) == 1
+    assert case["signatures"]["E"] == case["signatures"]["F"] == case["signatures"]["G"]
+    assert runs["D"]["mileage"]["approved_points"] == 100
+    assert runs["C"]["mileage"]["approved_points"] == 0
+    row = summarize_case(case, 4)
+    assert row["totals"]["A"]["rental"] == 1
+    assert runs["A"]["station_attempts"]["A"]["return_failure_rate"] is None
+    assert runs["A"]["by_district"]["동"]["rental_failure_rate"] == 0
+    assert runs["A"]["by_center"]["mock-2"]["return_failure_rate"] == 0
+    assert case["differences"]["G-E"]["rental_retry_success_rate"] is None
+    json.dumps(case, allow_nan=False)
+
+
+def test_midpoint_sees_first_half_only_and_keeps_one_history_slot(monkeypatch):
+    from dataclasses import replace
+
+    data = city()
+    routed = replace(data, initial=mock_network(data.initial, data.locations, 2))
+    policy = Policy()
+    engine, fleet = routed_engine(
+        routed, quiet(), policy=policy, midpoint_dispatch=True
+    )
+    dispatch = fleet.dispatch
+    observations = []
+
+    def check(decision, **kwargs):
+        observations.append(
+            [s.inventory for s in decision.observation.snapshot.stations]
+        )
+        return dispatch(decision, **kwargs)
+
+    monkeypatch.setattr(fleet, "dispatch", check)
+    engine.step()
+    assert observations == [[2, 2], [1, 2]]
+    assert [s.inventory for s in engine.snapshot.stations] == [1, 3]
+    assert policy.decisions == 1
+    assert [s.recent_10m.rentals for s in engine.snapshot.stations] == [1, 0]
+
+
+def sample(day="a", training=7, seed=42, n=10):
+    totals = {
+        k: Counter(
+            rental=n,
+            return_failed=1,
+            rental_failed=2,
+            failures=3,
+            approved_points=10,
+            distance_m=123,
+            score=-8,
+        )
+        for k in "ABCDEFG"
+    }
+    for counts in totals.values():
+        counts["return"] = n
+    totals["F"].update({"rental_failed": -1, "failures": -1})
+    return {
+        "date": day,
+        "training_seed": training,
+        "citizen_seed": seed,
+        "totals": totals,
+        "affected": 0,
+        "forecast_ready": True,
+    }
+
+
+def test_weighted_seed_ranges_and_complete_grid():
+    rows = [
+        sample(day, t, s, 10 if day == "a" else 100)
+        for day, t, s in product("ab", (1, 2), (3, 4))
+    ]
+    rows[0]["totals"]["F"]["distance_m"] -= 1
+    report = compare(rows, budget=10)
+    assert report["metrics"]["F"]["rental_failure_rate"] == pytest.approx(2 / 110)
+    assert report["metrics"]["F"]["score"] == -64
+    assert report["citizen_seed_ranges"]["F-E"]["distance_m"] == [-1, 0]
+    assert report["training_seed_ranges"]["G-E"]["failures"] == [0, 0]
+    assert report["by_date"]["b"]["differences"]["F-E"]["failures"] == -4
+    assert report["decision"]["verdict"] == "통과"
+    for invalid in ([], rows[:-1], rows + [rows[0]]):
+        with pytest.raises(ValueError):
+            compare(invalid, budget=10)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "verdict"),
+    [
+        ("distance_m", 124, "미통과"),
+        ("approved_points", 11, "미통과"),
+        ("failures", 3, "미통과"),
+        ("return", 9, "미통과"),
+        ("rental", 4, "미통과"),
+        ("return", 0, "산출 불가"),
+    ],
+)
+def test_adoption_conditions(key, value, verdict):
+    row = sample()
+    row["totals"]["F"][key] = value
+    assert compare([row], budget=10)["decision"]["verdict"] == verdict
+
+
+def test_local_harm_and_missing_forecast_block_selection():
+    row = sample()
+    row["affected"] = 1
+    assert compare([row], budget=10)["decision"]["verdict"] == "지점별 검토 필요"
+    row["forecast_ready"] = False
+    assert compare([row], budget=10)["decision"]["verdict"] == "산출 불가"
+
+
+def test_offline_model_c_timing_and_duplicate_keys(tmp_path):
+    features = tmp_path / "features.parquet"
+    targets = tuple("abcdef")
+    scorer = SimpleNamespace(
+        fields="x.feature",
+        count=1,
+        joins="",
+        predict=lambda batch: {t: [i] * batch.num_rows for i, t in enumerate(targets)},
+    )
+    with duckdb.connect() as db:
+        db.execute(
+            "create table x as select '001' station_no, timestamp '2025-07-02' + i * interval '10 minutes' prediction_at_kst, 4 feature from range(2) r(i)"
+        )
+        db.execute("copy x to ? (format parquet)", [str(features)])
+        slots = fixed_forecasts(db, features, AT.date(), scorer, targets)
+        assert slots[0]["1"] == StationForecast(
+            Demand(0, 1), Demand(2, 3), Demand(4, 5)
+        )
+        assert slots[1]["1"] == StationForecast(Demand(0, 1), Demand(2, 3), None)
+        assert not slots[2]
+        db.execute("insert into x select * from x")
+        db.execute("copy x to ? (format parquet)", [str(features)])
+        with pytest.raises(ValueError, match="중복"):
+            fixed_forecasts(db, features, AT.date(), scorer, targets)
+
+
+def test_reserve_final_dates_and_require_matched_policies():
+    with pytest.raises(ValueError, match="최종 시험"):
+        experiments.run_batch(
+            None, None, [AT.date()], [1], [], [], 0, test_days=[AT.date()]
+        )
+
+    def manifest(kind):
+        return {
+            "steps": 144,
+            "spec": {
+                "seed": 3,
+                "inputs": {"days": {"2025-02-12": {}}},
+                "input_version": "v",
+                "mapping_version": "m",
+                "predictor_version": "p",
+                "holidays": [],
+                "rewards": {},
+                "code_sha256": "a",
+                "policy": {"policy": kind, "station_ids": ["1"], "center_ids": ["2"]},
+            },
+        }
+
+    e, f = manifest("E"), manifest("F")
+    experiments._check_pair(e, f, [AT.date()])
+    with pytest.raises(ValueError, match="학습 마지막"):
+        experiments._check_pair(e, f, [date(2025, 2, 12)])
+    f["spec"]["seed"] = 4
+    with pytest.raises(ValueError, match="seed"):
+        experiments._check_pair(e, f, [AT.date()])
+
+
+def test_batch_publishes_only_complete_results(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    monkeypatch.chdir(tmp_path)
+    data = city()
+
+    class Source:
+        def __init__(self):
+            self.metadata = {
+                "training_months": ["2025-01"],
+                "validation_months": ["2025-07"],
+                "tuning_months": [],
+            }
+            self.months = {}
+
+        def __call__(self, day):
+            return quiet()
+
+    fake = Source()
+    monkeypatch.setattr(experiments, "ModelCSource", lambda *args: fake)
+    monkeypatch.setattr(experiments, "load_seoul_day", lambda *args: data)
+    monkeypatch.setattr(experiments, "load_seoul_average", lambda *args: quiet())
+    records = {42: {"E": {"spec": {"inputs": {"days": {"2025-02-12": {}}}}}}}
+    monkeypatch.setattr(
+        experiments, "_policies", lambda *args: ({42: (Policy(), Policy())}, records)
+    )
+    run = experiments.run_cases
+
+    def simulate(*args, **kwargs):
+        return run(*args, centers=2, **kwargs)
+
+    monkeypatch.setattr(experiments, "run_cases", simulate)
+    args = (tmp_path, None, [AT.date()], [1, 2], ["e"], ["f"], 0)
+    output, summary = experiments.run_batch(*args)
+    saved = json.loads((output / "summary.json").read_bytes())
+    assert saved["local_only"] and len(saved["files"]) == 2
+    assert all(
+        experiments.digest(output / name) == sha
+        for name, sha in summary["files"].items()
+    )
+    assert len(summary["by_citizen_seed"]) == 2
+    with pytest.raises(ValueError, match="최종 시험"):
+        experiments.run_batch(*args, test_days=[date(2025, 7, 3)])
+
+    def interrupted(*args, **kwargs):
+        if kwargs["seed"] == 2:
+            raise RuntimeError("중단")
+        return simulate(*args, **kwargs)
+
+    monkeypatch.setattr(experiments, "run_cases", interrupted)
+    with pytest.raises(RuntimeError, match="중단"):
+        experiments.run_batch(*args)
+    assert list(output.parent.iterdir()) == [output]
+    fake.metadata["training_months"] = ["2025-02"]
+    with pytest.raises(ValueError, match="정책 학습"):
+        experiments.run_batch(*args)

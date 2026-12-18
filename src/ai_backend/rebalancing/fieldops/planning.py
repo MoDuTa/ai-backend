@@ -117,6 +117,7 @@ def plan_work(
     *,
     damaged: Mapping[str, int] | None = None,
     goals: Mapping[str, TruckGoal] | None = None,
+    checked_at: datetime | None = None,
 ) -> WorkPlan:
     """전역 결정 한 건에서 모든 센터의 유지·취소·추가분을 산출한다.
 
@@ -125,6 +126,7 @@ def plan_work(
     """
     observation = decision.observation
     snapshot = observation.snapshot
+    at = checked_at or snapshot.at
     if goals is None:
         goals = policy_goals(decision)
     damaged = {} if damaged is None else damaged
@@ -164,7 +166,7 @@ def plan_work(
             station,
             observation.ranges.get(key),
             goals.get(key),
-            snapshot.at,
+            at,
             pending_delivery=delivery,
             pending_pickup=pickup,
         )
@@ -172,8 +174,8 @@ def plan_work(
             _adjust(station, existing, need, damaged.get(key, 0))
         )
     return WorkPlan(
-        snapshot.at,
-        planning_period(snapshot.at),
+        at,
+        planning_period(at),
         MappingProxyType({key: tuple(value) for key, value in centers.items()}),
         tuple(missing),
     )

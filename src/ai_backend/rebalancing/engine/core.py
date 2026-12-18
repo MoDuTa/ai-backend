@@ -1,5 +1,6 @@
 """10분 단위 서울 전역 정책 결정과 사건 실행. 외부 서비스나 파일 경로를 참조하지 않는다."""
 
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -39,7 +40,7 @@ class VehicleOperations(Protocol):
     def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
 
     def dispatch(
-        self, decision: PolicyDecision
+        self, decision: PolicyDecision, *, checked_at: datetime | None = None
     ) -> Mapping[str, tuple[TruckTask, ...]]: ...
     def start(self, queue: EventQueue, at: datetime, stop: datetime) -> None: ...
     def complete(self, event: TruckCompletion, result: EventResult) -> None: ...
@@ -98,7 +99,11 @@ class SimulationEngine:
         mileage_opening: MileageState | None = None,
         rider_ids: Mapping[str, str] | None = None,
         mileage_seed: int = 0,
+        midpoint_dispatch: bool = False,
     ) -> None:
+        if midpoint_dispatch and vehicles is None:
+            raise ValueError("5분 점검에는 실제 차량 배차 모듈이 필요합니다.")
+        self._midpoint_dispatch = midpoint_dispatch
         if vehicles is not None:
             pending = vehicles.pending_work(initial.at)
             rows = []
@@ -262,6 +267,10 @@ class SimulationEngine:
                 self._policy.decide(observation) if self._policy is not None else {}
             )
         decision = PolicyDecision(observation, actions)
+        if self._midpoint_dispatch and any(
+            a.intervention is not None for a in actions.values()
+        ):
+            raise ValueError("중간 점검은 규칙 배차에만 적용합니다.")
         plans = {}
         if self._vehicles is not None:
             plans.update(self._vehicles.dispatch(decision))
@@ -305,9 +314,8 @@ class SimulationEngine:
         completed = []
         # 이번 구간 도중 도착하면 pending에서 제거되므로 시작 시점의 이동을 기억한다.
         ongoing = tuple(self._fleet.pending.values())
-        if self._vehicles is not None:
-            self._vehicles.start(self._queue, self.snapshot.at, stop)
-        for kind, event in self._queue.before(stop):
+        distance = Counter()
+        for kind, event in self._interval_events(plan, interval, stop, distance):
             result = self._fleet.apply(
                 interval, kind, event, plan.decision.actions, choices
             )
@@ -326,15 +334,13 @@ class SimulationEngine:
                 if self._vehicles is not None:
                     self._vehicles.complete(event, result)
 
-        if self._vehicles is not None:
-            self._vehicles.finish(interval)
         reward = score_interval(
             plan.decision.observation,
             stop,
             results,
             payments,
             (*ongoing, *choices),
-            self._vehicles.step_distance_m if self._vehicles is not None else {},
+            distance,
         )
         updated = interval.finish(stop)
         self._balance = self._fleet.measure(updated)
@@ -352,3 +358,26 @@ class SimulationEngine:
             tuple(payments),
             tuple(completed),
         )
+
+    def _interval_events(self, plan, interval, stop, distance):
+        """G는 같은 지급 행동을 유지한다. 중간 점검에는 5분 경계 직전까지의 사건만 보인다."""
+        vehicles = self._vehicles
+        if vehicles is None:
+            yield from self._queue.before(stop)
+            return
+        start = self.snapshot.at
+        ends = (start + STEP / 2, stop) if self._midpoint_dispatch else (stop,)
+        for end in ends:
+            vehicles.start(self._queue, start, end)
+            yield from self._queue.before(end)
+            vehicles.finish(interval)
+            distance.update(vehicles.step_distance_m)
+            if end != stop:
+                observation = PolicyInput(
+                    interval.dispatch_state(),
+                    {},
+                    plan.decision.observation.ranges,
+                    complete_routes=True,
+                )
+                vehicles.dispatch(PolicyDecision(observation, {}), checked_at=end)
+                start = end
