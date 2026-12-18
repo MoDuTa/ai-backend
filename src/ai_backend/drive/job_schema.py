@@ -14,6 +14,7 @@ from pydantic import (
     model_validator,
 )
 
+from ai_backend.features.profile_versions import LEGACY_ESTIMATED_SUFFIX, LEGACY_NOTICE
 from ai_backend.training.training_settings import MODEL_ALGORITHMS, validate_run_title
 
 from .auth import DriveError
@@ -82,7 +83,7 @@ class Training(Record):
         if self.training_months[-1] >= self.validation_months[0]:
             raise ValueError("검증 기간은 모든 학습 월보다 뒤여야 합니다.")
         if info.context is not _STORED:
-            self._check_validation_months()
+            self.check_submission()
         return self
 
     def _check_validation_months(self):
@@ -91,6 +92,8 @@ class Training(Record):
 
     def check_submission(self):
         """과거 기록이나 복사된 설정을 다시 제출·실행할 때도 현재 기준을 적용한다."""
+        if self.profile.endswith(LEGACY_ESTIMATED_SUFFIX):
+            raise ValueError(LEGACY_NOTICE)
         validate_run_title(self.title)
         self._check_validation_months()
 

@@ -2,6 +2,7 @@ import asyncio
 import json
 from datetime import datetime, timedelta
 
+import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -33,14 +34,57 @@ from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
 from ai_backend.preprocessing.rental_status import build_rental_status
 from ai_backend.training.build_targets import (
     ESTIMATED_TARGET_BASIS,
+    LEGACY_ESTIMATED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
+    write_targets,
 )
-from ai_backend.training.model_c_data import validate_target_basis
+from ai_backend.training.model_c_data import stage_month, validate_target_basis
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.ui.data_workspace import dataset_workspace
 
 START = datetime(2024, 1, 1)
 END = datetime(2024, 2, 1)
 STEP = timedelta(minutes=10)
+
+
+def test_split_guard_preserves_unaffected_halves_and_rejects_legacy(tmp_path):
+    boundary = END - timedelta(weeks=4)
+    features, targets = tmp_path / "features.parquet", tmp_path / "targets.parquet"
+    manifest = tmp_path / "manifest.json"
+    source = (features, targets)
+    output = tmp_path / "staged.parquet"
+    keys = [
+        {"station_no": str(i), "prediction_at_kst": t}
+        for i, t in enumerate((boundary - 3 * STEP, boundary, boundary, boundary), 1)
+    ]
+    save(features, keys)
+    save(targets, [
+        dict(key, target_rental_0_30=0, target_return_0_30=1,
+             target_rental_30_60=2, target_return_30_60=0,
+             last_estimate_0_30=a, last_estimate_30_60=b)
+        for key, (a, b) in zip(keys, [
+            (boundary - STEP, boundary), (boundary, None),
+            (boundary, boundary + 3 * STEP), (None, None),
+        ], strict=True)
+    ])
+    manifest.write_text(json.dumps({"target_basis": ESTIMATED_TARGET_BASIS}))
+    with duckdb.connect() as db:
+        counts = stage_month(db, source, output, "2024-01", END.date(), ("station_no",))
+        assert list(counts.values()) == [2, 2, 2, 2]
+        rows = {r["station_no"]: r for r in pq.read_table(output).to_pylist()}
+        assert set(rows) == {"1", "2", "4"}
+        assert rows["1"]["target_rental_0_30"] == 0
+        assert rows["1"]["target_return_30_60"] is None
+        assert rows["2"]["target_rental_0_30"] is None
+        assert rows["2"]["target_rental_30_60"] == 2
+        assert "last_estimate_0_30" not in rows["4"]
+        save(targets, [{k: v for k, v in r.items() if not k.startswith("last_estimate")}
+                       for r in rows.values()])
+        with pytest.raises(ValueError, match="다시 생성"):
+            stage_month(db, source, output, "2024-01", END.date(), ("station_no",))
+    manifest.write_text(json.dumps({"target_basis": LEGACY_ESTIMATED_TARGET_BASIS}))
+    with pytest.raises(ValueError, match="다시 생성"):
+        validate_target_basis({"2024-01": source}, ("2024-01",))
 
 
 def save(path, rows):
@@ -146,6 +190,9 @@ def test_status_opt_in_only_changes_targets_and_preserves_month_boundary(tmp_pat
         if r["station_no"] == "101"
     }
     assert rows[START]["target_rental_0_30"] == 0
+    assert rows[START]["last_estimate_0_30"] == START + 2 * STEP
+    assert rows[END - STEP]["last_estimate_30_60"] == END + 4 * STEP
+    assert "last_estimate_0_30" not in pq.read_schema(original[1]).names
     assert rows[START]["target_rental_30_60"] == 1
     assert rows[START + STEP]["target_rental_30_60"] is None
     assert rows[END - STEP]["target_rental_0_30"] == 1
@@ -158,6 +205,24 @@ def test_status_opt_in_only_changes_targets_and_preserves_month_boundary(tmp_pat
         validate_target_basis(
             {"2024-01": original, "2024-02": new}, ("2024-01", "2024-02")
         )
+    # 23시 기준 60~120분은 다음 달의 첫 한 시간이다. 정답 확장과 신규 생성을 대조한다.
+    horizon = PredictionHorizon(120)
+    direct = tmp_path / "direct"
+    build_monthly_dataset(
+        drive, direct, "2024-01", (), include_estimated_zeros=True, horizon=horizon
+    )
+    folder = horizon.dataset_root(direct) / key / "2024-01"
+    upgraded = upgrade_targets(drive, new[1].parent, out)
+    same = pq.read_table(folder / "targets.parquet")
+    assert same.equals(pq.read_table(upgraded / "targets.parquet"))
+    row = next(
+        r for r in same.to_pylist()
+        if r["station_no"] == "101" and r["prediction_at_kst"] == END - 6 * STEP
+    )
+    assert row["last_estimate_60_120"] == END + 4 * STEP
+    assert row["target_rental_60_120"] == 2
+    assert row["target_return_60_120"] == 0
+
     save(drive / RENTAL_COUNTS / "2024-02.parquet", [event(END, count=4)])
     with pytest.raises(ValueError, match="입력 버전"):
         build_monthly_dataset(
@@ -375,3 +440,87 @@ def test_upgrade_retains_estimated_zero_basis(tmp_path):
         filters=[("station_no", "=", "101"), ("prediction_at_kst", "=", START)],
     ).to_pylist()
     assert rows[0]["target_rental_0_30"] == 0
+
+    assert "last_estimate_60_120" in rows[0]
+    assert rows[0]["last_estimate_0_30"] == START + 2 * STEP
+
+
+@pytest.mark.parametrize("minutes", [30, 60, 120])
+def test_estimated_zero_guard_by_interval(tmp_path, minutes):
+    """마지막 추정 칸이 정확히 28일 경계에 닿으면 그 구간만 제외한다."""
+    horizon = PredictionHorizon(minutes)
+    boundary = END - timedelta(weeks=4)
+    slots = minutes // 10
+    at = boundary - (slots - 1) * STEP
+    # 1번은 경계 직전과 경계의 두 추정 칸, 2번은 직전 한 칸만 포함한다.
+    # 3번은 확인된 0건, 4번은 미확인, 5번은 거래만 있다.
+    counts, status, keys = [], [], []
+    for station in ("1", "2", "3", "4", "5"):
+        keys.append({"station_no": station, "prediction_at_kst": at})
+        for i in range(slots):
+            t = at + i * STEP
+            estimated = (station in ("1", "2") and t == boundary - STEP) or (
+                station == "1" and t == boundary
+            )
+            if estimated or (station == "3" and t == boundary):
+                status.append({
+                    "station_no": station,
+                    "bucket_start_kst": t,
+                    "usage_status": "estimated_zero" if estimated else "confirmed_zero",
+                    "experiment_rental_count": 0,
+                    "experiment_return_count": 0,
+                    "inventory_pair": True, "city_hour_ok": True,
+                    "station_bracketed": True, "net_matches": True,
+                })
+            elif not (station == "4" and t == boundary):
+                counts.append(event(t, station))
+
+    events, zeros = tmp_path / "events.parquet", tmp_path / "status.parquet"
+    features, targets = tmp_path / "features.parquet", tmp_path / "targets.parquet"
+    staged = tmp_path / "staged.parquet"
+    save(events, counts)
+    save(zeros, status)
+    save(features, keys)
+    (tmp_path / "manifest.json").write_text(json.dumps({"target_basis": ESTIMATED_TARGET_BASIS}))
+    with duckdb.connect() as db:
+        write_targets(
+            db, (events,), START.date(), END.date(), targets,
+            status_files=(zeros,), horizon=horizon,
+        )
+        rows = {
+            r["station_no"]: r for r in pq.read_table(targets).to_pylist()
+            if r["prediction_at_kst"] == at
+        }
+        lo, hi = horizon.intervals[-1]
+        marker = f"last_estimate_{lo}_{hi}"
+        assert rows["1"][marker] == boundary
+        assert rows["2"][marker] == boundary - STEP
+        assert rows["3"][marker] is None
+        assert rows["1"][f"target_rental_{lo}_{hi}"] == (hi - lo) // 10 - 2
+
+        def stage():
+            return stage_month(
+                db, (features, targets), staged, "2024-01", END.date(),
+                ("station_no",), horizon=horizon,
+            )
+
+        totals = stage()
+        assert list(totals.values()) == [5] * (horizon.model_count - 2) + [3, 3]
+        kept = {r["station_no"]: r for r in pq.read_table(staged).to_pylist()}
+        assert not any(c.startswith("last_estimate_") for c in pq.read_schema(staged).names)
+        if minutes == 30:
+            assert set(kept) == {"2", "3", "5"}
+        else:
+            for key in ("1", "4"):
+                assert kept[key]["target_rental_0_30"] == 3
+                assert kept[key][f"target_rental_{lo}_{hi}"] is None
+                assert kept[key][f"target_return_{lo}_{hi}"] is None
+        if minutes == 120:
+            assert kept["1"]["target_rental_30_60"] == 3
+            assert kept["2"]["target_rental_60_120"] == 5
+            assert kept["3"]["target_return_60_120"] == 0
+
+        # 누락된 표식이 '전부 실측'으로 해석되면 안 된다.
+        pq.write_table(pq.read_table(targets).drop([marker]), targets)
+        with pytest.raises(ValueError, match="다시 생성"):
+            stage()

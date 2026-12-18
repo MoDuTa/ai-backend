@@ -59,6 +59,7 @@ from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
     prepare_model_c_data,
 )
+from ai_backend.training.model_diagnostics import TrainingDiagnostics
 from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
 from ai_backend.training.prediction_horizons import (
     DEFAULT_HORIZON,
@@ -329,29 +330,36 @@ def score_model_c(
     if set(available) != set(data.horizon.targets):
         raise ValueError("학습 데이터와 평가할 모델의 예측 구간이 다릅니다.")
 
-    def scorer(models):
+    diagnostics = None
+
+    def scorer(models, *, tree_limit=0):
         if algorithm == "catboost":
             scoring = catboost_scoring(
                 data.columns,
                 data.categorical,
                 models,
                 threads,
+                tree_limit=tree_limit,
                 missing_token=CATBOOST_MISSING_TOKEN,
                 encoding=CATBOOST_CATEGORY_ENCODING,
             )
         elif algorithm == "xgboost":
             scoring = xgboost_scoring(
-                data.columns, data.xgboost_categories, models, threads
+                data.columns,
+                data.xgboost_categories,
+                models,
+                threads,
+                tree_limit=tree_limit,
             )
         elif algorithm == "random_forest":
             fields, joins = data.encoded_projection
             scoring = random_forest_scoring(
-                fields, joins, len(data.columns), models, threads
+                fields, joins, len(data.columns), models, threads, tree_limit=tree_limit
             )
         elif algorithm == "lightgbm":
             fields, joins = data.encoded_projection
             scoring = lightgbm_scoring(
-                fields, joins, len(data.columns), models, threads
+                fields, joins, len(data.columns), models, threads, tree_limit=tree_limit
             )
         else:
             raise ValueError(f"지원하지 않는 학습 알고리즘입니다. {algorithm}")
@@ -359,15 +367,17 @@ def score_model_c(
 
     if isinstance(models, ModelArtifacts):
         manifest = models.verified_manifest()
+        diagnostics = TrainingDiagnostics(data, algorithm, threads)
 
         def scoring(target):
             model = read_model(
                 models.bundle / manifest["models"][target], target, manifest, threads
             )
+            diagnostics.measure(target, model, scorer)
             return scorer({target: model})
     else:
         scoring = scorer(models)
-    return evaluate_months(
+    report = evaluate_months(
         data.db,
         data.validation_features,
         data.staged,
@@ -382,6 +392,14 @@ def score_model_c(
         checkpoint=checkpoint,
         horizon=data.horizon,
     )
+    if diagnostics is not None:
+        for target in data.horizon.targets:
+            if target not in diagnostics.targets:
+                if checkpoint is not None:
+                    checkpoint.boundary()
+                scoring(target)
+        report["training_diagnostics"] = diagnostics.targets
+    return report
 
 
 @local_job()

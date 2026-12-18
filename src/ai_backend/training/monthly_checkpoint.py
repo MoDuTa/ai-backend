@@ -74,12 +74,22 @@ def errors(values):
     return {key: StockErrors(**row) for key, row in values.items()}
 
 
+def serialize_stock(score: InventoryScores) -> dict:
+    data = asdict(score)
+    data["by_hour"] = {str(hour): row for hour, row in data["by_hour"].items()}
+    return data
+
+
 def restore_stock(row):
     return InventoryScores(
         candidates=row["candidates"],
         model=StockErrors(**row["model"]),
         common=errors(row["common"]),
         periods={key: errors(value) for key, value in row["periods"].items()},
+        by_hour={
+            int(key): StockErrors(**value) for key, value in row["by_hour"].items()
+        },
+        by_capacity=errors(row["by_capacity"]),
     )
 
 
@@ -91,7 +101,7 @@ class MonthlyCheckpoint:
 
     def identity(self, month, months, horizon, metric, inputs):
         return {
-            "version": 1,
+            "version": 2,
             "model": self.model,
             "month": month,
             "months": list(months),
@@ -158,7 +168,7 @@ class MonthlyCheckpoint:
             "identity": identity,
             "status": "partial" if partial else "completed",
             "flows": {k: asdict(v) for k, v in flows.items()},
-            "stocks": {str(k): asdict(v) for k, v in stocks.items()},
+            "stocks": {str(k): serialize_stock(v) for k, v in stocks.items()},
         }
         content = json.dumps(
             {"payload": payload, "sha256": digest(payload)}, allow_nan=False

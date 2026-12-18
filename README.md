@@ -4,6 +4,12 @@
 
 팀원과 코딩 에이전트가 수집·정제·학습 작업을 이어갈 때는 [작업 가이드](AGENTS.md)를 참고하세요.
 
+서울 모델 C를 인계받았다면 [서울 학습 인계 요약](docs/seoul/QUICKSTART.md)부터 읽으세요. [환경 준비](docs/seoul/README.md), [월별 생성](docs/seoul/04-dataset.md), [첫 학습](docs/seoul/05-training.md)을 따라 실행하고 [상세 테스트 명세](seoul-training-tests.md)에 케이스별 결과를 기록하세요.
+
+피처 조합의 폴더명이 추정 0건 접미사를 포함해 255바이트를 초과하면 정렬한 조합명에서 SHA-256 앞 32자리를 구해 `features-set_<ID>`로 줄입니다. 추정 0건 접미사는 유지합니다. 로컬 목록은 월별 `manifest.json`의 `feature_groups`로 조합을 확인하며 원격 화면에는 ID가 표시됩니다.
+
+서울에서 피처를 선택해 생성하면 기상·강수형태에는 `-wx2`, 해면기압에는 `-pa1`을 조합명에 추가합니다. 두 정책을 함께 쓰면 `-wx2-pa1`이고 추정 0건 표시는 마지막에 붙습니다. 로컬과 Drive에서 같은 이름을 사용합니다. 이전 경로도 조회할 수 있으며 새 정책으로 실험하려면 새 조합으로 대상 월을 모두 생성하세요. 같은 버전의 다른 산출물은 자동 교체하지 않습니다.
+
 ## 폴더 구조
 
 ```text
@@ -18,6 +24,7 @@ ai-backend/
 │  │  ├─ dataset_catalog.py       # 수록 기간과 실제 한 행 조회
 │  │  ├─ monthly_inputs.py        # 월별 필수 입력과 선택 피처 탐색
 │  │  ├─ monthly_context.py       # 교통·행사 피처 집계
+│  │  ├─ seoul_weather.py         # 서울 시간별 실황 정제와 대여소별 기상 연결
 │  │  ├─ monthly_quality.py       # 대여소·시각 키, 결측률, 정답 확보율 검사
 │  │  ├─ build_monthly_dataset.py # 월별 피처·정답 파일 생성
 │  │  └─ upgrade_targets.py       # 기존 월별 피처를 재사용해 120분 정답 생성
@@ -25,6 +32,8 @@ ai-backend/
 │  │  ├─ build_targets.py         # 최대 120분까지 구간별 대여·반납 정답 생성
 │  │  ├─ model_c_data.py         # 월별 피처·정답 결합과 범주 인코딩
 │  │  ├─ model_c_metrics.py      # 대여·반납량 및 실측 재고 검증
+│  │  ├─ q04.py                  # 서울 모델 C의 대여소·시각과 실측 평가셋 고정
+│  │  ├─ q04_scoring.py          # 저장한 여러 모델을 같은 실측 표본에서 재채점
 │  │  ├─ model_catalog.py        # 로컬·공유 Drive 모델 실행 탐색
 │  │  ├─ run_history.py          # 로컬 MLflow 실행 기록과 Drive 공유
 │  │  ├─ evaluate_model_c.py     # 저장된 모델로 월별 데이터 재검증
@@ -115,7 +124,7 @@ uv run --locked --env-file .env python -m ai_backend.drive.jobs probe --worker d
 서울 학습 요청 예시입니다. 실행 PC ID는 영문 소문자·숫자로 시작하며 밑줄과 하이픈을 포함해 최대 63자입니다. 요청자는 `--operator` 또는 `MODUTA_OPERATOR_ID`로 지정합니다. 제목은 앞뒤 공백을 제외한 80자 이내이며 탭과 줄바꿈 등 제어 문자는 허용하지 않습니다. 학습 월은 건너뛸 수 있고 검증 월은 마지막 학습 월 이후의 연속된 달을 지정합니다. CLI는 등록 시 파일 존재 여부를 확인하지 않습니다. 과거 요청은 계속 조회할 수 있으며 새 기준에 맞지 않는 대기 요청은 Worker가 해당 건만 실패로 기록합니다.
 
 ```powershell
-uv run --locked --env-file .env python -m ai_backend.drive.jobs submit --worker desktop --operator tester --algorithm catboost --profile features-holidays-weather-precipitation --train 2024-01 2024-02 --validate 2024-03 --title "서울 수요 예측"
+uv run --locked --env-file .env python -m ai_backend.drive.jobs submit --worker desktop --operator tester --algorithm catboost --profile features-holidays-weather-precipitation-wx2 --train 2024-01 2024-02 --validate 2024-03 --title "서울 수요 예측"
 uv run --locked --env-file .env python -m ai_backend.drive.jobs list --worker desktop
 $job = Read-Host '등록할 때 출력된 job-으로 시작하는 ID'
 uv run --locked --env-file .env python -m ai_backend.drive.jobs show --worker desktop --job $job
@@ -128,6 +137,15 @@ uv run --locked --env-file .env python -m ai_backend.drive.jobs show --worker de
 - 같은 OAuth 앱이 생성한 동명 폴더가 여러 개면 내용이 있는 한 곳을 우선하며 모두 빈 경우에는 ID순으로 한 곳을 선택합니다. 여러 폴더에 내용이 있으면 기록 보존을 위해 중단합니다. 이 경우 관리자가 기존 기록과 PC 동기화 경로를 확인해야 합니다. 폴더를 임의로 삭제하거나 요청 파일을 옮기지 마세요.
 
 - 기본 60분 요청과 로컬 처리 기록은 예측 시간 필드를 생략해 기존 v1 형식을 유지합니다. 30·120분 요청은 작업 폴더에 `modutaJobs=3`을 표시하고 로컬에서는 `.worker-horizon-<키>.json`에 기록합니다. 구버전은 해당 요청을 건너뜁니다. 롤백 전에는 신규 접수를 중지하고 현재 버전에서 진행 중인 작업을 정리하세요. 확장 작업을 인수하려면 같은 PC와 Worker ID, 모델 경로에서 해당 버전을 다시 실행합니다. 이전 개발 버전이 v1 폴더에 예측 시간을 명시해 게시한 요청은 자동 변환하지 않으므로 해당 PC는 신버전을 유지합니다.
+
+### 추정 0건 v2 원격 작업 배포 순서
+
+웹은 대상 PC의 Worker 버전을 자동으로 확인하지 않습니다. 60분 요청도 추정 0건 v2 학습셋을 선택하면 구버전 Worker에서 실패할 수 있습니다.
+
+1. 웹·CLI에서 새 요청 접수를 잠시 멈추고 기존 대기·실행 건을 처리한 뒤 Worker를 종료합니다.
+2. 대상 PC마다 v2를 지원하는 동일한 배포 커밋으로 업데이트합니다. 아래 명령으로 의존성을 맞추고 기존 PC ID와 설정을 유지해 `--check` 후 Worker를 재시작합니다. 이 검사는 연결과 대기 건수만 확인합니다.
+3. 웹과 요청 CLI도 같은 버전으로 업데이트합니다. 소규모 60분 v2 요청을 한 건 보내서 Worker의 학습과 결과 게시까지 확인한 뒤 전체 접수를 재개합니다. 업데이트하지 못한 PC에는 v2 요청을 보내지 않습니다.
+4. 구버전 Worker에서 이미 실패로 끝난 요청은 업데이트 후 새 작업 ID로 등록합니다. 웹 접수 시 월별 `manifest.json`을 읽지 못하면 ID 예약 전에 중단됩니다. 이 경우 Drive 권한과 동기화 상태를 확인하고 명세를 다시 읽을 수 있을 때 접수합니다.
 
 ### PC Worker 실행
 
@@ -250,8 +268,10 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset `
 
 - 해제하면 기존 기준을 유지합니다. 운영·수집 근거 두 파일이 있으면 확인 구간을 사용하고, 없으면 10분 집계에 기록된 거래만 사용합니다.
 - 선택하면 기록된 거래와 [판정표 v1](#서울-10분-이용량과-0건-판정)의 `confirmed_zero`, `estimated_zero`를 합칩니다. `unknown`은 결측입니다. 0~30분과 30~60분은 각각 연속 3칸, 60~120분은 연속 6칸이 채워져야 대여·반납 정답을 만듭니다. 이후 관측을 사용한 판정은 피처에 반영하지 않습니다.
-- 월말의 60분 정답에 다음 달 첫 50분의 집계를 사용하면 그달 판정표도 필요합니다. 다음 달 집계 자체가 없으면 자료가 부족한 구간의 정답은 결측으로 둡니다. 판정표가 없거나 정답에 쓰는 입력 버전과 다르면 생성을 중단합니다.
-- 선택한 결과는 `features-<조합>-estimated_zero_v1/YYYY-MM/`에 별도로 저장합니다. 학습 목록의 **추정 0건 포함** 표시와 상세 화면의 정답 기준을 확인하세요. 기존 기준과 추정 포함 기준은 한 번의 학습·검증에 섞을 수 없습니다. 서로 다른 기준의 성능은 같은 실측 표본에서 별도로 비교하세요.
+- 월말에 다음 달 실적을 사용하면 그달 판정표도 필요합니다. 최대 예측 시간이 30·60·120분이면 다음 달 첫 20·50·110분까지 확인합니다. 다음 달 집계 자체가 없으면 자료가 부족한 구간의 정답은 결측으로 둡니다. 판정표가 없거나 정답에 쓰는 입력 버전과 다르면 생성을 중단합니다.
+- 선택한 결과는 `features-<조합>-estimated_zero_v2/YYYY-MM/`에 저장합니다. 10분 판정표는 v1을 계속 사용합니다. 기존 추정 포함 v1 학습셋과 실행 이력은 보존합니다. 원격 목록에서 v1을 제외하고 새 요청을 차단합니다. v1 모델의 독립 테스트는 지원을 종료했습니다. 선택한 월을 v2로 재생성하고 다시 학습한 모델로 독립 테스트를 진행하세요. 폴더명만 바꾸면 정답의 기간 경계 정보가 없어 사용할 수 없습니다. 기록 기반 학습셋은 그대로 사용할 수 있습니다. 120분 추정 포함본은 `horizon-120m-v2/features-<조합>-estimated_zero_v2/YYYY-MM/`에 생성합니다. 기존 60분 v2를 확장할 때 첫 두 구간의 마지막 추정 시각도 대조합니다.
+- v2의 `targets.parquet`는 선택한 구간별 마지막 추정 칸 시작 시각을 기록합니다. 최대 120분이면 `last_estimate_0_30`, `last_estimate_30_60`, `last_estimate_60_120` 세 열입니다. 학습 입력에는 들어가지 않습니다. 판정표가 최대 4주 뒤까지 참고하므로 학습·검증·테스트 준비 시 이 시각에 28일을 더한 값이 해당 분할의 종료 경계 이상이면 해당 구간의 대여·반납 정답 두 개만 제외합니다. 실측이나 확인된 0건만 있는 구간에는 이 제한이 없습니다. 예를 들어 7월 1일 검증 시작 시 6월 3일 00시 이후 추정 칸이 들어간 학습 정답은 빠집니다. 실제로 참조한 날짜를 알 수 없어 보수적으로 제외합니다. 월별 품질 검사와 학습 시 유효 건수가 다를 수 있습니다.
+- 한 실행의 학습·검증 월에는 같은 정답 기준을 사용합니다. 서로 다른 기준의 성능은 동일한 실측 키에서 별도로 비교합니다. [서울 모델 C 실행 목록](seoul-training-tests.md)에 기간과 판정 기준을 정리했습니다. 재고 평가 결과에는 반올림 전 절대오차 1대·2대 이내 비율(`within_1_pct`, `within_2_pct`)을 백분율로 저장합니다. 이전 보고서에 없는 값은 미산출입니다.
 
 월별 CLI와 Prefect CLI에서는 `--include-estimated-zeros`를 추가합니다.
 
@@ -270,7 +290,7 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 
 보유 목록에서 생성된 학습셋을 선택하면 품질과 입력 버전을 확인할 수 있습니다. 이미 만든 로컬 학습셋을 공유하거나 자동 공유를 다시 시도하려면 상세 화면에서 **Drive에 공유**를 누릅니다. 같은 조합·월에 다른 공유본이 있으면 기존 공유본과 로컬 결과를 보존하고 오류를 표시합니다. CLI에서는 `uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "<경로>" --month 2024-05 --features weather subway events`로 실행합니다. CLI에서 공유 Drive에 직접 저장하려면 `--output-dir`로 `bike-ai/training_sets` 경로를 지정합니다.
 
-`--features` 없이 CLI를 실행하면 기존 기본 피처와 기존 월별 경로를 사용합니다. `--features`만 넣으면 필수 입력과 기본 달력 피처로 생성합니다.
+`--features`를 생략하면 서울 기본 조합은 `features-holidays-weather-precipitation-wx2/YYYY-MM/`에 생성합니다. 강수형태 원본이 없는 달에는 해당 열을 NULL로 유지하고 명세의 `missing_optional_groups`에 기록합니다. 예전 버전의 월별 폴더는 그대로 조회할 수 있습니다. `--features`만 넣으면 필수 입력과 기본 달력 피처로 생성합니다.
 
 **월별 정답 생성 CLI의 예측 시간**
 
@@ -334,6 +354,19 @@ uv run --locked python -m ai_backend.preprocessing.rental_profile --drive-root "
 uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2024-05 --features month season weekend capacity usual_rentals usual_returns commute
 ```
 
+**서울 P-F · 평소 10분 대여·반납량 (8·16주 가중평균)** (`usual_pf`)
+
+**데이터 목록·생성 → 사용 가능 입력** 또는 **워크플로우 실행 → 추가 피처**에서 P-F를 체크하면 [P-F 정제 모듈](src/ai_backend/preprocessing/rental_profile_pf.py)이 월별 생성 중 `pf_avg_rental_10min`과 `pf_avg_return_10min`을 계산합니다. 두 값은 해당 시각부터 10분간의 평소 이용 건수입니다. 기존 평소 대여량·반납량, 출퇴근 순유입량, T4와 독립적으로 선택합니다. 기본값은 해제입니다.
+
+- 입력은 `processed/bike/seoul/rental_10min/YYYY-MM.parquet`의 적용 월 시작 전 최대 112일입니다. 별도 정제본을 미리 생성할 필요가 없습니다. 최초 보유 월부터 전월까지 연속된 파일이 필요합니다. 과거 거래가 없는 최초 월에는 선택할 수 없습니다.
+- 월요일 08:10은 최근 8주 월요일 08:10의 대여·반납 기록에 월~금 08:00·08:10·08:20 기록을 보완합니다. 중복을 뺀 추가 기록이 3칸 미만이면 추가 표본 범위를 16주로 넓힙니다. 토·일은 주말끼리 계산하며 자정을 넘기지 않습니다.
+- 동일 요일·시각의 합계와 표본 수를 S, n으로 두고 추가 표본의 평균을 B, 가중치를 k = min(추가 표본 수, 3)으로 둡니다. 두 방향별 평균은 (S + k × B) / (n + k)입니다. 추가 표본만 있으면 B를 쓰고 두 표본 모두 없으면 NULL입니다. 대여·반납 중 한쪽만 거래가 있어도 한 칸으로 셉니다. 양쪽 모두 0인 칸과 정답용 추정 0건은 제외합니다.
+- `manifest.json`의 `usual_pf`에 이력 범위와 기준이 남고 `source_versions`에 입력 파일별 체크섬이 남습니다. 아래 명령은 P-F와 T4를 함께 사용합니다.
+
+```powershell
+uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2025-01 --features usual_pf recent_t4
+```
+
 **직전 이용량 6개**는 서울의 10분 집계만으로 정제할 수 있습니다. 데이터 목록·생성 화면에서 기간과 대여·반납 방향별로 각각 선택합니다. Prefect 워크플로우에서 누락 자료 정제를 켜면 선택 월의 직전 이용량 파일이 없을 때 생성합니다.
 
 | 08:30 예측 시 집계 구간(KST, 종료 시각 제외) | 대여량 | 반납량 |
@@ -351,7 +384,47 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 
 과거 학습은 10분 구간이 끝나는 즉시 해당 실적을 사용할 수 있다고 가정합니다. 실제 예측에서 이 피처를 쓰려면 대여·반납 이벤트의 수신 지연과 수집 완료 여부를 확인해야 합니다. 실시간 연동 전에 운영할 모델은 해당 항목을 해제하고 학습합니다.
 
-**서울 이웃 이용량 18개**는 대시보드를 재시작한 뒤 **데이터 목록·생성 → 생성할 월 → 사용 가능 입력** 또는 **워크플로우 실행 → 추가 피처**에서 방식별로 선택합니다. 각 방식은 직전 10·30·60분의 대여량·반납량 합계 6개를 추가합니다. 대여소 자체의 직전 이용량을 따로 선택할 필요는 없습니다.
+**서울 T4 · 기록된 이용량과 거래 발생 구간 수** (`recent_t4`)
+
+**데이터 목록·생성 → 사용 가능 입력** 또는 **워크플로우 실행 → 추가 피처**에서 T4 한 항목을 선택하면 [T4 정제 코드](src/ai_backend/preprocessing/recent_usage_t4.py)가 월별 생성 중 9개 열을 계산합니다. 전월 마지막 1시간과 당월 `rental_10min`에서 직접 읽으므로 별도의 `recent_usage` 생성 명령이 필요하지 않습니다. 전월 파일이 없으면 당월 기록만 사용하고 `manifest.json`의 `recent_t4.previous_month_available`에 false를 기록합니다.
+
+| 08:00 예측 시 구간(KST, 끝 제외) | 기록된 대여 합계 | 기록된 반납 합계 | 거래가 발생한 10분 칸 수 |
+| --- | --- | --- | --- |
+| 07:50~08:00 | `recorded_rental_last_10m` | `recorded_return_last_10m` | `recorded_slots_10m` (0~1) |
+| 07:30~08:00 | `recorded_rental_last_30m` | `recorded_return_last_30m` | `recorded_slots_30m` (0~3) |
+| 07:00~08:00 | `recorded_rental_last_60m` | `recorded_return_last_60m` | `recorded_slots_60m` (0~6) |
+
+대여나 반납이 한 건이라도 있으면 한 칸입니다. 반납 2건만 기록된 한 칸이 전부라면 대여 0, 반납 2, 칸 수 1입니다. 거래 기록이 전혀 없으면 두 합계는 NULL, 칸 수는 0입니다. 수집 누락 여부는 이 수치만으로 판단할 수 없습니다. 정답의 추정 0건 옵션과 독립적이며 기존 직전 이용량 및 SD·OD·DC의 계산 규칙을 유지합니다.
+
+```powershell
+uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2025-01 --features recent_t4
+```
+
+**서울 N-D · 이웃 이용량과 참여·매핑 수**
+
+대시보드를 재시작하고 **데이터 목록·생성 → 사용 가능 입력** 또는 **워크플로우 실행 → 추가 피처**에서 N-D 항목을 선택합니다. [N-D 정제 모듈](src/ai_backend/preprocessing/neighbor_usage_nd.py)이 월별 생성 시 기존 매핑과 `processed/bike/seoul/rental_10min/`의 전월 말·당월 실적을 결합합니다. 별도로 이웃 이용량 파일을 만들거나 자기 대여소 T4를 선택할 필요가 없습니다. 전월 파일이 없으면 월초 첫 1시간은 당월 기록만 사용합니다.
+
+| 선택 ID | 이웃 목록 | 대여·반납 합계 | 참여 이웃 수 | 전체 매핑 수 | 추가 열 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `nd_sd` | 예측일 기준 가까운 대여소 | 6 | 3 | 1 | 10 |
+| `nd_od` | 월별 이동량 상위 대여소 | 6 | 3 | 1 | 10 |
+| `nd_dc` | 월별 수요 상관 이웃, 대여·반납 각각 선정 | 6 | 6 | 2 | 14 |
+
+예를 들어 08:00의 `nd_sd_rental_sum_30m`은 07:30 이상 08:00 미만에 기록된 SD 이웃의 대여 건수를 더합니다. 이 시간에 대여 또는 반납이 한 번이라도 기록된 곳은 `nd_sd_active_neighbors_30m`에 한 곳으로 셉니다. `nd_sd_mapped_neighbors`는 거래와 무관하게 선정된 전체 이웃 수입니다. DC의 참여 수는 각 방향의 이웃 목록 안에서 같은 기준으로 셉니다.
+
+| 상황 | 전체 매핑 수 | 참여 수 | 대여 합계 |
+| --- | ---: | ---: | ---: |
+| 매핑 없음 | 0 | 0 | NULL |
+| 이웃 5곳 모두 기록 없음 | 5 | 0 | NULL |
+| 5곳 중 2곳에서 반납만 기록 | 5 | 2 | 0 |
+
+미기록 칸에 추정 0건을 넣지 않습니다. 기존 `sd`·`od`·`dc`와 함께 선택해도 열 이름이 구분됩니다. `manifest.json`의 `neighbor_nd`에서 선택 방식·월초 이력 여부를, `quality.json`의 `neighbor_coverage`에서 합계별 전체 매핑 수와 참여 수의 월간 합을 확인합니다.
+
+```powershell
+uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2025-01 --features nd_sd nd_od nd_dc
+```
+
+**서울 기존 이웃 이용량 18개**는 같은 화면에서 방식별로 선택합니다. 각 방식은 직전 10·30·60분의 대여량·반납량 합계 6개를 추가합니다. 대여소 자체의 직전 이용량을 따로 선택할 필요는 없습니다.
 
 | 선택 ID | 이웃 선정 방식 | 입력 파일 (`processed/bike/seoul/` 기준) |
 | --- | --- | --- |
@@ -368,6 +441,21 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 월별 `features.parquet`에 선택한 열만 저장합니다. `quality.json`의 `feature_missing`은 결측률, `neighbor_coverage`는 피처별 전체 합산 대상 수와 실제 관측 수를 보여줍니다. 두 수의 단위는 월간 이웃 연결 × 예측 시각입니다. 현재 공유 자료 기준 2022년 1월은 OD·DC 선행 이력이 없으며 2월 DC는 빈 매핑이라 6개 값이 모두 결측입니다.
 
 대여소 기준판은 기준월 시작일과 게시 다음 날 중 늦은 날부터 사용합니다. 시간별 실황은 1시간 뒤부터 입력으로 사용합니다. 교통 피처는 선택한 월 시작 직전 56일의 같은 요일·시간대 평균입니다. 행사 피처는 행사일이 확인된 주변 일정의 당일 개수를 집계합니다. 일정 보관본은 당시 공개 시점 이력이 없어, 행사 피처를 사용한 평가에는 그 제약이 있습니다.
+
+서울에서 **격자 날씨 실황**, **강수형태**, **서울 해면기압**을 선택하면 [정제 코드](src/ai_backend/preprocessing/seoul_weather.py)가 월별 생성 중 자동으로 적용됩니다. 별도 실행이나 Drive 입력 파일 변경은 필요 없습니다. 07:40 예측에는 06시 관측을 사용하며, 직전 실황은 05시 원본 한 번만 허용합니다. 월초 첫 예측을 위해 전월 말 22시부터 읽습니다.
+
+| 항목 | 결측일 때 첫 후보 | 다음 후보 |
+| --- | --- | --- |
+| 기온·1시간 강수량 | 같은 시각 상하좌우 유효값의 중앙값 | 같은 격자의 직전 실황 |
+| 강수형태 | 같은 시각 상하좌우 최빈 코드. 동률이면 작은 코드 | 같은 격자의 직전 실황 |
+| 습도·풍속 | 같은 격자의 직전 실황 | 같은 시각 상하좌우 유효값의 중앙값 |
+| 서울 해면기압 | 서울 108번 관측소의 직전 유효 정각 값(최대 1시간 전) | 없음 |
+
+유효한 0은 유지합니다. 기온 −40~50°C, 강수량 0~200mm, 습도 0~100%, 풍속 0~60m/s, 강수형태 정수 0~4를 이번 서울 자료의 검사 범위로 사용합니다. 32개 격자가 동시에 −1°C이고 나머지 실황 3개 열이 모두 비면 기온도 결측으로 봅니다. 단독 −1°C와 검토 중인 코드 4는 유지합니다. 대체 후보가 없으면 NULL입니다. 보완한 값은 다른 결측의 입력으로 쓰지 않습니다.
+
+북부 미수집 (59,129)는 (59,128)을, (60,129)는 (60,128)과 (61,129) 중 대여소 좌표에 가까운 격자를 사용합니다. 원래 격자에서 빠진 항목에 한해 고정 후보의 동시각 원본, 직전 정각 원본 순으로 확인합니다. 좌표가 없거나 원래 격자와 일치하지 않으면 고정 후보를 적용하지 않습니다.
+
+기존 학습 열과 `nx`·`ny`는 유지합니다. `manifest.json`의 `weather_fallback.hourly`에는 격자별 보완 시각·항목·방법·출처와 범위 검사 건수가, `stations`에는 북부 고정 후보와 열별 보완 시간 수가 남습니다. `pressure_previous_hours`는 직전 기압을 사용한 대상 관측 시각입니다. 시각은 KST입니다. 기존 파일에는 소급 적용되지 않으므로 이전 결과를 보존하고 새 출력 폴더에 다시 생성하세요. Prefect는 정책이 다른 기존 학습셋을 재사용하지 않습니다.
 
 월별 정답은 0~30분, 30~60분마다 10분 실적 3칸을 합산하고 60~120분은 연속 6칸을 합산합니다. 공유 Drive의 `processed/bike/seoul/features/`에 `station_operation_intervals.parquet`과 `rental_collection_intervals.parquet`이 모두 있으면 [운영·수집 구간](#10분-이용량과-학습-정답)과 10분 집계 월 파일을 사용합니다. 두 근거로 확인된 빈 구간은 0건으로 채우고 미확인 구간은 결측으로 둡니다. 근거 파일이 빠져 있으면 집계에 실제로 기록된 구간만 사용합니다. 다음 달 집계 파일이 있으면 말일의 정답을 만들 때 다음 달 첫 50분(최대 120분 설정은 110분)까지 확인합니다. 기존 월별 학습셋을 다시 만들려면 다른 출력 폴더를 지정합니다.
 
@@ -544,7 +632,7 @@ uv run --locked python -m ai_backend.training.train_model_c --algorithm catboost
 다음 명령은 Drive 학습셋에서 대여·반납 모델 4개를 순서대로 학습하고 결과를 공유합니다. 로컬 학습셋을 사용할 때는 `--dataset-dir`을 생략합니다.
 
 ```powershell
-uv run --locked python -m ai_backend.training.train_model_c --algorithm random_forest --dataset-dir "$drive\training_sets" --profile features-holidays-weather-precipitation-events --train-months 2022-01 --validation-start 2022-02 --validation-end 2022-02 --drive-root "$drive"
+uv run --locked python -m ai_backend.training.train_model_c --algorithm random_forest --dataset-dir "$drive\training_sets" --profile features-holidays-weather-precipitation-events-wx2 --train-months 2022-01 --validation-start 2022-02 --validation-end 2022-02 --drive-root "$drive"
 ```
 
 대여소 번호 등 문자열은 학습 월에서 만든 정수 코드로 변환합니다. 처음 보는 문자열과 결측은 `NaN`으로 처리합니다. 트리는 코드를 수치로 비교하므로 코드 순서가 분할에 영향을 줄 수 있습니다. **성능 검증** 탭에서 `models/random_forest/run-*/`의 공유 모델을 선택하면 학습 시점의 피처 순서와 범주 코드를 복원합니다. 팀에서 생성한 `.skops` 파일과 manifest를 함께 사용하고, `uv sync --locked`로 학습 PC와 scikit-learn 버전을 맞춥니다.
@@ -565,7 +653,7 @@ uv run --locked python -m ai_backend.training.train_model_c --algorithm random_f
 
 ```powershell
 $env:MODUTA_DUCKDB_MEMORY_LIMIT = '1GB'
-$profileId = 'features-holidays-weather-precipitation-events'
+$profileId = 'features-holidays-weather-precipitation-events-wx2'
 uv run --locked python scripts/benchmark_random_forest.py --profile $profileId --train-months 2022-01 --validation-month 2022-02
 $months = 1..12 | ForEach-Object { '2022-{0:D2}' -f $_ }
 uv run --locked python scripts/benchmark_random_forest.py --profile $profileId --train-months $months --validation-month 2023-01 --rounds 4
@@ -583,6 +671,33 @@ uv run --locked python scripts/benchmark_random_forest.py --profile $profileId -
 연간 실험은 입력 규모를 확인하려고 트리 수를 줄였습니다. 1년 전체에 기본 트리 100개를 적용하거나 여러 해를 합친 경우의 최대 메모리는 측정하지 않았습니다. 단계별 RSS는 0.1초 간격의 관측값이고 표의 최대 작업 집합은 Windows가 기록한 프로세스 전체 최댓값입니다.
 
 임시 디스크에는 타깃 하나당 `유효 학습 행 수 × (4 × 피처 수 + 8)`바이트의 메모리맵을 만듭니다. 연간 예시에서 약 928 MiB입니다. 월별 중간 파일, 검증 사본, DuckDB 임시 파일, 모델을 위한 공간도 따로 확보하세요.
+
+### 서울 Q04 공통 평가
+
+**성능 검증 → 서울 Q04 · 공통 평가**에서 Drive 표시가 있는 `seoul-q04-dc34e00ab14e94b72dd1`을 선택합니다. 팀원이 같은 평가셋을 다시 만들 필요는 없습니다. **평가셋·기록 새로고침**으로 목록을 갱신합니다. 첫 재채점 때 평가 키를 로컬에 복사하고 월별 SHA-256을 대조합니다.
+
+재채점 시 로컬 평가 키나 명세가 누락되거나 손상됐으면 같은 ID의 Drive 사본을 검증한 뒤 자동 복구합니다. 로컬 `scores/`의 기존 기록은 유지합니다. Drive 사본도 검증에 실패하면 로컬 파일을 보존하고 재채점을 중단합니다.
+
+새 표본이 필요할 때만 **Q04 평가셋 생성**을 누릅니다. 웹은 2025년 7~12월의 대여소·시각과 실측 정답을 고정해 자동 공유합니다. 생성에는 공유 Drive의 대여소 기준판, 2025년 전체 10분 거래 실적, 하반기 정각 재고가 필요합니다. 1~6월 거래를 기준으로 대여소 이용량 그룹을 정합니다. 아래 CLI는 로컬에만 생성합니다. 이후 웹에서 **평가셋을 Drive에 공유**할 수 있습니다.
+
+```powershell
+$drive = Read-Host '이 PC에서 열 수 있는 공유 Drive의 bike-ai 폴더 경로'
+uv run --locked python -m ai_backend.training.q04 "$drive"
+```
+
+**Q04 피처 위치** 한 곳에 각 모델의 7~12월 학습셋을 준비합니다. 각 월 폴더에 `features.parquet`과 `targets.parquet`이 모두 있어야 목록에 표시됩니다. 공유 Drive에서는 월이 일치하는 `manifest.json`도 필요하며, 명세에 `quality_file`이 지정돼 있으면 `quality.json`도 있어야 합니다.
+
+평가 시작 전에 학습한 서울 120분 모델을 함께 선택하고 **Q04 재채점**을 누릅니다. 채점에는 Q04에 고정된 10분 거래 기록과 정각 재고 실측을 씁니다. 예측을 빠뜨린 모델이 있으면 예측률과 공통 표본 수를 함께 확인하세요.
+
+평가셋과 결과는 로컬 `data/evaluation/<평가셋 ID>/`에 보관합니다. 공유 경로는 `bike-ai/evaluation/seoul/<평가셋 ID>/`입니다. 웹은 공유 가능한 결과만 `scores/<실행 ID>.json`에 자동 게시합니다. 화면의 실행 ID가 `q04-0123456789ab`이면 파일명은 `q04-0123456789ab.json`입니다. 같은 ID의 다른 파일은 덮어쓰지 않습니다. 연결이 끊기면 로컬 결과를 유지하므로 복구 후 **결과를 Drive에 공유**를 누르세요. [검사 결과 및 화면 사용법](docs/seoul/06-evaluation.md)
+
+### 저장 모델의 결과를 보고 다시 실험하기
+
+1. **성능 검증 → 모델 상세정보**에서 **학습·검증 오차와 피처 중요도**를 엽니다. 새 학습의 각 구간·방향별로 고정 표본의 MAE 곡선과 중요도 상위 20개, 다음 실험 제안을 확인합니다. 표본은 학습·검증 각각 최대 4,096행, 곡선은 실제 트리 수 기준 최대 10개 지점입니다. 모델 선택 점수는 전체 유효 검증 자료를 사용합니다.
+2. **저장된 학습 설정 → 이 모델 설정으로 새 학습**을 누릅니다. 학습 탭에서 복사된 알고리즘과 사용자 정의 값을 편집합니다. 기간·피처 조합·최대 예측 시간·선택 지표는 직접 확인합니다. 새로고침하면 원본 설정을 다시 불러와야 합니다. 학습 시작 전까지 새 실행이나 모델 파일이 만들어지지 않습니다.
+3. **모델 비교**에서 두 개 이상의 기록을 고르면 **모델별 파라미터 비교**에서 다른 값을 확인할 수 있습니다. **시간대·대여소 규모별 재고 오차**는 정각 재고와 비교한 60분·120분 결과입니다. `rack_count`가 없으면 규모는 미확인으로 표시합니다.
+
+이전 보고서에는 일부 항목이 없을 수 있습니다. 새 학습은 `metrics.json`에 `training_diagnostics`를, 재고 평가를 포함한 학습·재검증은 `inventory_breakdown`을 기록합니다. [실습 화면](docs/seoul/05-training.md)과 [다음 실험 선택](docs/seoul/07-tuning.md)을 참고하세요.
 
 ### 학습 관리 업데이트 계획
 
@@ -707,6 +822,10 @@ uv run --locked python -m ai_backend.flows.training_pipeline --resume "<워크�
 기본 60분 요청은 구버전에서도 읽을 수 있도록 `workflow.json`의 요청에서 `max_minutes`를 생략합니다. 30분·120분 요청은 예측 시간을 명시합니다.
 
 평가 기준 v1에서 60분 모델 학습을 마치고 게시 전에 중단했다면 원래 워크플로우 ID로 재개하세요. 학습 완료 기록과 모델 ID, 설정, 데이터 버전, 검증 지표와 MLflow 기록을 대조한 뒤 원래 v1 결과를 게시합니다. v2와 비교할 지표가 필요하면 새 워크플로우로 실행하세요.
+
+기상·강수형태·기압 보완 정책이 바뀌기 전에 저장한 평가 기준 v2 모델은 마지막 진행 기록이 실패한 경우에도 같은 ID로 게시를 재시도할 수 있습니다. 기존 월별 품질 기록과 저장 모델 검증이 모두 통과해야 학습 상태가 재사용으로 바뀝니다.
+
+**추정 0건 v1**은 위 평가 기준과 별개인 정답 생성 방식입니다. 이 방식으로 학습한 모델은 게시 재시도를 지원하지 않습니다. 추정 0건 v2 학습셋을 생성하고 새 워크플로우로 학습하세요.
 
 CLI에서 누락 정제를 실행하려면 `--prepare-missing`을 추가합니다. 웹과 CLI 모두 `--workflow-dir`로 실행 기록 폴더를 지정할 수 있습니다.
 
@@ -1145,9 +1264,9 @@ uv run --locked python -m ai_backend.preprocessing.asos_pressure --region seoul 
 uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --month 2025-01 --features pressure
 ```
 
-기압 관측값은 관측 1시간 뒤부터 다음 정각 전까지 사용한다고 가정합니다. 07:00~07:50 예측에는 06:00 관측값을, 08:00 예측에는 07:00 관측값을 사용합니다. 1월 1일 첫 한 시간은 전년도 12월 31일 23시를 참조합니다. 해당 시각에 유효한 값이 없으면 NULL로 둡니다. 실제 수신 시각은 원본에 없으므로 운영 전 수신 지연을 확인하세요.
+기압 관측값은 관측 1시간 뒤부터 다음 정각 전까지 사용한다고 가정합니다. 07:00~07:50 예측에는 06:00 관측값을, 08:00 예측에는 07:00 관측값을 사용합니다. 1월 1일 첫 한 시간은 전년도 12월 31일 23시를 참조합니다. 해당 정각에 유효한 값이 없으면 바로 한 시간 전의 원본을 확인하고, 이 값도 없으면 NULL로 둡니다. 실제 수신 시각은 원본에 없으므로 운영 전 수신 지연을 확인하세요.
 
-학습셋 `manifest.json`의 `pressure_release`에 `hourly_lag`와 지연 시간 60분을 기록합니다. 기존 일별 기압 학습셋은 새 폴더에서 다시 생성하세요. Prefect는 기압 기준이 다르면 기존 결과를 재사용하지 않습니다.
+학습셋 `manifest.json`의 `pressure_release`에 `hourly_lag`, 지연 시간 60분과 `previous_hour_v1`을 기록합니다. 기존 일별 기압 학습셋은 새 폴더에서 다시 생성하세요. Prefect는 기압 기준이 다르면 기존 결과를 재사용하지 않습니다.
 
 #### 대전 ASOS 해면기압 정제
 

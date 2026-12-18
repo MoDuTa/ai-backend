@@ -371,6 +371,11 @@ label = "평소 반납량"
 columns = ["avg_return_10min"]
 sources = ["rental_profile"]
 
+[features.usual_pf]
+label = "P-F · 평소 10분 대여·반납량 (8·16주 가중평균)"
+columns = ["pf_avg_rental_10min", "pf_avg_return_10min"]
+sources = ["rentals"]
+
 [features.commute]
 label = "출퇴근 순유입량"
 columns = ["commute_net_inflow"]
@@ -406,6 +411,15 @@ label = "직전 60분 반납량"
 columns = ["return_last_60m"]
 sources = ["recent_usage"]
 
+[features.recent_t4]
+label = "T4 · 직전 10·30·60분 기록된 대여·반납 합계와 거래 발생 구간 수"
+columns = [
+    "recorded_rental_last_10m", "recorded_return_last_10m", "recorded_slots_10m",
+    "recorded_rental_last_30m", "recorded_return_last_30m", "recorded_slots_30m",
+    "recorded_rental_last_60m", "recorded_return_last_60m", "recorded_slots_60m",
+]
+sources = ["rentals"]
+
 [features.sd]
 label = "SD · 거리 기반 이웃 대여·반납량 (10·30·60분)"
 columns = [
@@ -429,6 +443,37 @@ columns = [
     "dc_return_sum_10m", "dc_return_sum_30m", "dc_return_sum_60m",
 ]
 sources = ["recent_usage", "station_neighbors_dc"]
+
+[features.nd_sd]
+label = "N-D · SD 거리 이웃 이용량과 참여·매핑 수"
+columns = [
+    "nd_sd_rental_sum_10m", "nd_sd_rental_sum_30m", "nd_sd_rental_sum_60m",
+    "nd_sd_return_sum_10m", "nd_sd_return_sum_30m", "nd_sd_return_sum_60m",
+    "nd_sd_active_neighbors_10m", "nd_sd_active_neighbors_30m", "nd_sd_active_neighbors_60m",
+    "nd_sd_mapped_neighbors",
+]
+sources = ["rentals", "station_neighbors_sd"]
+
+[features.nd_od]
+label = "N-D · OD 이동 이력 이웃 이용량과 참여·매핑 수"
+columns = [
+    "nd_od_rental_sum_10m", "nd_od_rental_sum_30m", "nd_od_rental_sum_60m",
+    "nd_od_return_sum_10m", "nd_od_return_sum_30m", "nd_od_return_sum_60m",
+    "nd_od_active_neighbors_10m", "nd_od_active_neighbors_30m", "nd_od_active_neighbors_60m",
+    "nd_od_mapped_neighbors",
+]
+sources = ["rentals", "station_neighbors_od"]
+
+[features.nd_dc]
+label = "N-D · DC 수요 상관 이웃 이용량과 방향별 참여·매핑 수"
+columns = [
+    "nd_dc_rental_sum_10m", "nd_dc_rental_sum_30m", "nd_dc_rental_sum_60m",
+    "nd_dc_return_sum_10m", "nd_dc_return_sum_30m", "nd_dc_return_sum_60m",
+    "nd_dc_rental_active_neighbors_10m", "nd_dc_rental_active_neighbors_30m", "nd_dc_rental_active_neighbors_60m",
+    "nd_dc_return_active_neighbors_10m", "nd_dc_return_active_neighbors_30m", "nd_dc_return_active_neighbors_60m",
+    "nd_dc_rental_mapped_neighbors", "nd_dc_return_mapped_neighbors",
+]
+sources = ["rentals", "station_neighbors_dc"]
 
 [features.holidays]
 label = "공휴일"

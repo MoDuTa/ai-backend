@@ -171,10 +171,15 @@ def formatted(value: float | None, unit: str = "") -> str:
 def inventory_details(comparison: dict) -> None:
     overall = comparison["overall"]
     coverage = formatted(overall["observation_coverage_pct"], "%")
-    ui.label(
-        f"양쪽 정각 실측 {overall['observed_samples']:,} / "
-        f"{overall['candidate_samples']:,}행 · 확보율 {coverage}"
-    ).classes("text-sm")
+    candidates = overall["candidate_samples"]
+    detail = (
+        "후보 집계 미완료 · 확보율 산정 불가"
+        if candidates is None
+        else f"전체 후보 {candidates:,}행 · 확보율 {coverage}"
+    )
+    ui.label(f"양쪽 정각 실측 {overall['observed_samples']:,}행 · {detail}").classes(
+        "text-sm"
+    )
     if not overall["samples"]:
         ui.label(
             "양쪽 정각 실측과 평소 이용량이 모두 있는 공통 표본이 없습니다."
@@ -507,9 +512,12 @@ def comparison_panel(
     labels: dict[str, str],
     latest: str | None = None,
     *,
+    models: dict | None = None,
     initial_metric: str = "mae",
     on_metric_change: Callable[[str], None] | None = None,
 ) -> None:
+    from ai_backend.ui.model_diagnostics import parameter_panel, segment_panel
+
     with ui.element("section").classes("w-full dashboard-card comparison-card"):
         with ui.element("div").classes("panel-heading"):
             ui.html("<h2>모델 비교</h2>")
@@ -595,6 +603,11 @@ def comparison_panel(
                 comparisons = {key: reports[key] for key in selected}
                 flow_score_table(comparisons, labels, score_metric.value)
                 tuning_improvement_panel(comparisons, score_metric.value)
+                parameter_panel(comparisons, labels, models)
+                for run, report in comparisons.items():
+                    if report.get("inventory_breakdown"):
+                        ui.label(labels[run]).classes("text-sm font-semibold break-all")
+                        segment_panel(report)
             bases = {reports[run].get("target_basis") for run in selected}
             notice = ""
             if len(bases - {None}) > 1:

@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from zipfile import ZipFile
 
@@ -21,6 +22,11 @@ from openpyxl import load_workbook
 from ai_backend.features.custom_features import CUSTOM_KEY, custom_labels
 from ai_backend.features.drive_catalog import Catalog, allowed_path, read_catalog
 from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.profile_versions import (
+    LEGACY_ESTIMATED_SUFFIX,
+    POLICY_LABELS,
+    policy_suffix,
+)
 from ai_backend.features.regions import (
     DAEJEON,
     NATIONWIDE,
@@ -419,22 +425,61 @@ def output_months(
     return months
 
 
-ESTIMATED_SUFFIX = "-estimated_zero_v1"
+ESTIMATED_SUFFIX = "-estimated_zero_v2"
 
 
 def feature_profile(
     features: tuple[str, ...], *, include_estimated_zeros: bool = False
 ) -> str:
+    suffix = policy_suffix(features) + (ESTIMATED_SUFFIX if include_estimated_zeros else "")
+    return _profile_with_suffix(features, suffix)
+
+
+def unversioned_feature_profile(
+    features: tuple[str, ...], *, include_estimated_zeros: bool = False
+) -> str:
+    """기상 정책 버전 도입 전에 완료된 모델의 게시 재시도 전용."""
+    return _profile_with_suffix(features, ESTIMATED_SUFFIX if include_estimated_zeros else "")
+
+
+def _profile_with_suffix(features: tuple[str, ...], suffix: str) -> str:
     base = [key for key in FEATURE_LABELS if key in features]
     custom = sorted({key for key in features if CUSTOM_KEY.fullmatch(key)})
     profile = "features-" + ("-".join((*base, *custom)) or "base")
-    return profile + ESTIMATED_SUFFIX if include_estimated_zeros else profile
+    # 단일 경로 구성요소와 원격 요청의 255자 제한을 함께 지킨다.
+    if len((profile + suffix).encode()) > 255:
+        profile = "features-set_" + sha256(profile.encode()).hexdigest()[:32]
+    return profile + suffix
 
 
-def profile_label(profile: str, labels: dict[str, str] | None = None) -> str:
+def profile_groups(profile: str, months: dict | None = None) -> tuple[str, ...]:
+    """축약 경로는 해시가 일치하는 월별 명세에서만 피처 이름을 복원한다."""
+    key = profile.removesuffix(ESTIMATED_SUFFIX).removesuffix(LEGACY_ESTIMATED_SUFFIX)
+    if key.startswith("features-set_"):
+        for features, _ in (months or {}).values():
+            groups = read_report(features.with_name("manifest.json")).get("feature_groups")
+            if not isinstance(groups, list) or not all(isinstance(g, str) for g in groups):
+                continue
+            if feature_profile(
+                tuple(groups), include_estimated_zeros=profile.endswith(ESTIMATED_SUFFIX)
+            ) == profile:
+                return tuple(groups)
+        return ()
+    if key in ("legacy", "features-base"):
+        return ()
+    return tuple(k for k in key.removeprefix("features-").split("-") if k not in POLICY_LABELS)
+
+
+def profile_label(
+    profile: str, labels: dict[str, str] | None = None, *, months: dict | None = None
+) -> str:
     if profile == "legacy":
         return "기존 기본 학습셋"
-    keys = profile.removesuffix(ESTIMATED_SUFFIX).removeprefix("features-").split("-")
+    if profile.endswith(LEGACY_ESTIMATED_SUFFIX):
+        return profile_label(profile.removesuffix(LEGACY_ESTIMATED_SUFFIX), labels) + (
+            " · 추정 0건 포함 (v1, 재생성 필요)"
+        )
+    keys = profile_groups(profile, months)
     # 과거 로컬 고도 학습셋은 기본 피처 조합과 구분해 표시한다.
     names = (
         FEATURE_LABELS | {"elevation": "대여소 고도 (기존 로컬 전용)"} | (labels or {})
@@ -445,8 +490,11 @@ def profile_label(profile: str, labels: dict[str, str] | None = None) -> str:
             for key in keys
             if key in names or CUSTOM_KEY.fullmatch(key)
         )
-        or "기본 피처"
+        or (f"피처 조합 {profile[13:25]}" if profile.startswith("features-set_") else "기본 피처")
     )
+    for part in profile.split("-"):
+        if part in POLICY_LABELS:
+            label += f" · {POLICY_LABELS[part]}"
     return label + " · 추정 0건 포함" if profile.endswith(ESTIMATED_SUFFIX) else label
 
 
@@ -526,7 +574,7 @@ def training_entries(
 ) -> list[CatalogEntry]:
     entries = []
     for profile, months in output_profiles(output_dir, shared=shared).items():
-        title = profile_label(profile, labels)
+        title = profile_label(profile, labels, months=months)
         for month, (features, targets) in months.items():
             first, last = file_period(Path(f"{month}.parquet"))
             suffix = f" · {title}" if profile != "legacy" else ""
@@ -546,7 +594,7 @@ def training_entries(
                         f"{month} 학습 정답{suffix}",
                         "학습",
                         "두 30분 구간의 대여·반납량에 추정 0건을 포함합니다."
-                        if profile.endswith(ESTIMATED_SUFFIX)
+                        if profile.endswith((ESTIMATED_SUFFIX, LEGACY_ESTIMATED_SUFFIX))
                         else "두 30분 구간의 기록 기반 대여·반납량입니다. 피처 키로 붙입니다.",
                         f"{first} ~ {last}",
                         (targets,),

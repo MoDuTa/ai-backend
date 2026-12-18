@@ -35,6 +35,7 @@
 | 피처·정답 | `features/monthly_inputs.py`, `features/build_monthly_dataset.py`, `training/build_targets.py` | 화면에서 선택한 열이 실제 출력에 있는지, 시각 경계·결측·중복 처리가 맞는지 확인. `test_monthly_feature_selection.py` |
 | 알고리즘·튜닝 | `training/training_settings.py`, `train_model_c.py`, `tuning_space.py`, `model_catalog.py`, `evaluate_model_c.py` | 작은 데이터로 구간별 모델을 저장하고 다시 읽어 예측과 설정을 대조. `test_model_c_training.py`, `test_tuning_space.py` |
 | 평가지표·모델 비교 | `training/model_c_metrics.py`, `inventory_benchmarks.py`, `ui/model_c_results.py` | 지표의 대상·단위·표본 수, 이전 결과 호환, 독립 테스트 월 분리. `test_model_c_metrics.py`, `test_evaluation_periods.py`, `test_model_evaluation_ui.py` |
+| 서울 Q04 고정 표본 | `training/q04.py`, `training/q04_scoring.py`, `training/q04_sharing.py`, `ui/q04.py` | 정각 재고와 T01 실측 키의 독립성, 월 경계, 기준판 교체, 파일 변조, 모델별 예측률과 공통 점수, Drive 왕복·공유 제한·기존 결과 보존. `test_q04.py` |
 | 실행 이력·공유·재시도 | `flows/training_pipeline.py`, `flows/workflow_state.py`, `training/run_history.py`, `features/dataset_sharing.py` | 실패한 단계부터 재개하고 기존 결과를 보존하는지 확인. `test_training_workflow.py`, `test_dataset_sharing.py`, `test_study_sharing.py` |
 | 화면·탭 추가 | `ui/dashboard.py`에서 탭을 연결하고 해당 화면의 상태와 이벤트는 `ui/`의 개별 모듈에 둡니다. | 빈 목록, 실행 중 중복 클릭, 실패 후 재시도, 새로고침을 확인. `test_training_settings_ui.py`, `test_simulation_workspace.py` 참고 |
 | 지도·정책 시뮬레이션 | `simulation/seoul.py`, `simulation/policies.py`, `ui/simulation_workspace.py` | 같은 날짜·수요로 정책을 비교하고 동시 반납과 재대여 순서를 확인. `test_seoul_simulation.py` |
@@ -182,6 +183,10 @@ feature_id = register_custom_feature(drive, recipe)
 
 `collection/rental_history.py`는 대여 시간별로 반복 조회합니다. `preprocessing/rental_history_month.py`로 중복을 제거하고 대여·반납 최초 수신 시각을 각각 확인합니다. 건별 원본과 지연 보고서는 기존 과거 대여이력과 분리합니다. 수집 성공을 0건의 근거로 쓰지 않습니다. 반납 후에만 보이는 대여가 있을 수 있으므로 실시간 피처는 각 이벤트의 최초 수신 시각으로 제한하고 보정본의 정보를 과거로 소급하지 않습니다. 회차·월 경계와 중복 처리는 `tests/test_rental_history.py`, `tests/test_rental_history_month.py`에서 확인합니다.
 
+## 학습셋 조합과 버전
+
+월별 생성과 Prefect에서는 `feature_profile`로 조합명을 계산합니다. 서울 기상·기압 보완 정책의 버전은 `features/profile_versions.py`에서 관리합니다. 계산이 바뀌면 해당 버전을 올리고 기존 경로는 보존합니다. 조합명이 축약될 수 있으므로 이름을 직접 분해하지 말고 `profile_groups`와 월별 명세를 사용합니다.
+
 ## 정제와 학습셋 생성
 
 1. [전처리 모듈](src/ai_backend/preprocessing/)의 입출력 형식과 [README의 정제 명령](README.md#데이터-정제-스크립트)을 확인합니다. 형식이 달라졌으면 샘플에서 컬럼명, 인코딩, 날짜, 대여소 키를 먼저 검증합니다. Drive에서 큰 ZIP을 직접 읽기 어렵다면 해당 파일을 로컬로 복사해 처리할 수 있습니다.
@@ -217,6 +222,7 @@ feature_id = register_custom_feature(drive, recipe)
 - 최종 학습은 [공통 워커 관리](src/ai_backend/training/worker_process.py)를 거쳐 한 타깃씩 실행합니다. 새 학습기는 로컬에 준비한 Parquet 경로와 범주 사전만으로 입력을 복원하고 워커 종료 후 부모에서 파일을 확정합니다. Optuna 탐색 경로도 함께 확인합니다. [워커 테스트](tests/test_target_workers.py)에서 이전 워커 종료, 중단 처리, 동일 조건의 예측값을 비교합니다. 메모리 실험은 가상환경 실행기를 포함한 하위 프로세스까지 측정합니다.
 - [모델별 저장 모듈](src/ai_backend/training/model_artifacts.py)은 타깃 하나를 저장한 후 `.partial/<시도>/progress.json`의 `completed`를 갱신합니다. 파일만 남아 있는 타깃을 완료로 간주하지 않습니다. 중간 폴더는 로컬에만 보관하고 최종 실행만 목록·공유에 사용합니다. 저장 방식을 변경할 때는 `tests/test_model_artifacts.py`에서 중단·파일 손상·동일 ID 재시도를 확인합니다.
 - 네 알고리즘의 로컬 학습 결과 기본 경로는 `data/models/model_c/run-*/`이고 `--models-dir`로 실행 폴더들의 상위 경로를 바꿀 수 있습니다. 팀 공용 모델과 평가 결과의 루트는 `PredictionHorizon.model_root(drive)`로 결정합니다. 60분은 기존 models 아래에, 30분과 120분은 각각 horizon-30m, horizon-120m-v2 하위에 저장합니다. 로컬에서 완성한 실행 폴더에 구간별 모델 전체, `manifest.json`, `metrics.json`이 있는지 확인한 뒤 함께 공유합니다.
+- [모델 진단](src/ai_backend/training/model_diagnostics.py)은 경계를 검사한 학습·검증 고정 표본과 실제 모델을 사용합니다. 새 알고리즘에는 트리 수를 제한한 예측과 중요도 계산을 추가합니다. [화면](src/ai_backend/ui/model_diagnostics.py)에서 불러온 설정은 원본 검증·튜닝 월과 로컬 전용 제한을 유지해야 합니다. `tests/test_model_diagnostics.py`와 `tests/test_model_c_training.py`로 설정 편집, 전체 검증 점수와 표본 점수의 구분, 표본이 동일한 경우 마지막 MAE 일치를 확인합니다.
 - **성능 검증** 탭은 설정 모델 폴더와 Drive의 알고리즘별 실행 폴더를 조회합니다. [저장 모델 검증 모듈](src/ai_backend/training/evaluate_model_c.py)에서 학습 때 저장한 범주 변환을 복원하고, 같은 피처 조합의 이후 월로 검증합니다. CatBoost·XGBoost·Random Forest 모델의 manifest에 필요한 값은 [README](README.md#학습-관리-화면)를 확인합니다.
 
 - Random Forest(`random_forest`)는 타깃별로 관측한 행만 디스크 메모리맵에 씁니다. 피처는 float32, 정답은 float64입니다. `max_samples`는 트리마다 추출할 비율이며 입력 행렬 전체의 크기는 그대로입니다. 대규모 학습 전 [측정 절차](README.md#메모리와-저장-모델-재검증)로 짧은 기간부터 확인하고 학습·검증 월, 트리 수, `n_jobs`, 피처 수와 프로세스 최대 메모리를 함께 기록합니다.

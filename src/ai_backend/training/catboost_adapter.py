@@ -119,6 +119,7 @@ def catboost_scoring(
     *,
     missing_token: str | None,
     encoding: str | None = None,
+    tree_limit: int = 0,
 ) -> ScoringFeatures:
     if encoding is not None and (
         encoding != CATBOOST_CATEGORY_ENCODING
@@ -159,7 +160,7 @@ def catboost_scoring(
                 frame[column] = frame[column].fillna(missing_token)
         try:
             return {
-                key: model.predict(frame, thread_count=threads)
+                key: model.predict(frame, thread_count=threads, ntree_end=tree_limit)
                 for key, model in models.items()
             }
         except CatBoostError as exc:

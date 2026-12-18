@@ -13,6 +13,7 @@ from ai_backend.training.model_c_data import TARGETS
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
     ScoringFeatures,
+    cache_predictions,
     evaluate_months,
     normalize_selection_metric,
     rank_reports,
@@ -38,6 +39,22 @@ def write_month(folder: Path, month: str, target_columns: list[list]) -> Path:
     path = folder / f"{month}.parquet"
     pq.write_table(pa.table(table), path)
     return path
+
+
+def test_cache_releases_raw_arrays_after_merging_each_model(tmp_path):
+    original = write_month(tmp_path, "2024-01", [[1, 2]] * len(TARGETS))
+
+    def load(target):
+        return ScoringFeatures(
+            "x.feature", "", 1, lambda batch: {target: batch.column(0).to_numpy()}
+        )
+
+    with duckdb.connect() as db:
+        result, _ = cache_predictions(db, tmp_path, original, None, load, TARGETS)
+        assert all(not (tmp_path / target).exists() for target in TARGETS)
+        data = pq.read_table(result)
+        for target in TARGETS:
+            assert data[target].to_pylist() == [0.0, 1.0]
 
 
 def test_month_and_target_metrics_share_rows_and_pool_errors_before_taking_roots(
