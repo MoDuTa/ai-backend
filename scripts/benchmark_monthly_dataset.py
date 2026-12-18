@@ -2,14 +2,13 @@
 
 import argparse
 import json
-import os
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
 
 import psutil
 
-from ai_backend.duckdb_config import duckdb_memory_limit
+from ai_backend.duckdb_config import monthly_config, station_batch_size
 from ai_backend.features.build_monthly_dataset import build_monthly_dataset
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
@@ -69,9 +68,9 @@ def main():
         month=args.month,
         profile=args.profile,
         estimated=args.estimated,
-        memory_limit=duckdb_memory_limit(),
-        threads=os.getenv("MODUTA_DUCKDB_THREADS"),
-        batch_size=os.getenv("MODUTA_STATION_BATCH_SIZE"),
+        memory_limit=monthly_config()["memory_limit"],
+        threads=monthly_config()["threads"],
+        batch_size=station_batch_size(),
     )
     worker = Thread(target=sample, daemon=True)
     worker.start()

@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 
 import duckdb
 
+from ai_backend.duckdb_config import monthly_config
 from ai_backend.features.monthly_quality import quote_column
 from ai_backend.features.regions import (
     REGION_ID,
@@ -190,7 +191,7 @@ def source_reader(path: Path) -> str:
 def shared_columns(paths: tuple[Path, ...]) -> tuple[str, ...]:
     if not paths:
         return ()
-    with duckdb.connect(config={"threads": 2}) as db:
+    with duckdb.connect(config=monthly_config()) as db:
         schemas = [
             tuple(
                 row[0]
@@ -273,7 +274,7 @@ def has_values(
 def register_custom_feature(root: Path, recipe: CustomFeature) -> str:
     paths = recipe.source_paths(root)
     check_schema(recipe, paths)
-    with duckdb.connect(config={"threads": 2}) as db:
+    with duckdb.connect(config=monthly_config()) as db:
         if not has_values(db, recipe, paths):
             raise ValueError("유효한 키·시각과 수치 값이 있는 행을 찾지 못했습니다.")
     target = recipe.definition(root)

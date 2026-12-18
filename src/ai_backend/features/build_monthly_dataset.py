@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
-from ai_backend.duckdb_config import duckdb_memory_limit
+from ai_backend.duckdb_config import monthly_config
 from ai_backend.features import daejeon_monthly, local_data
 from ai_backend.features.custom_features import stage_custom_feature
 from ai_backend.features.data_versions import (
@@ -495,14 +495,7 @@ def build_monthly_dataset(
             scratch / "features.parquet",
             scratch / "targets.parquet",
         )
-        with duckdb.connect(
-            config={
-                "temp_directory": str(scratch),
-                "memory_limit": duckdb_memory_limit(),
-                "threads": 2,
-                "preserve_insertion_order": False,
-            }
-        ) as db:
+        with duckdb.connect(config=monthly_config(scratch)) as db:
             weather_info = None
             if daejeon:
                 station_hashes = tuple(
