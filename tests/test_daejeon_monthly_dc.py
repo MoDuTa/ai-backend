@@ -771,6 +771,78 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("policy", ["A", "B", "C"])
+@pytest.mark.parametrize("last", ["2025-04", "2025-05"])
+def test_extended_receipt_only_reuses_unchanged_months(drive, tmp_path, policy, last):
+    from ai_backend.preprocessing.tashu_10min import INTERNAL
+
+    trips = source_path(drive, "rentals", MONTH).parent
+    trips.mkdir(parents=True, exist_ok=True)
+    outputs = {}
+    for m in ("2025-03", MONTH, "2025-05", "2025-06"):
+        path = trips / f"{m}.parquet"
+        pd.DataFrame({
+            "station_no": ["ST0003"], "bucket_start_kst": [pd.Timestamp(f"{m}-01 07:10")],
+            "rental_count": [1], "return_count": [1],
+        }).to_parquet(path, index=False)
+        outputs[m] = {"sha256": checksum(path), "rows": 1}
+    receipt = trips / "manifest.json"
+
+    def publish(last, gaps=()):
+        meta(receipt, range=["2025-03", last], excluded_if_either_station=sorted(INTERNAL),
+             citywide_no_rentals_12h_kst_half_open=gaps,
+             outputs={m: entry for m, entry in outputs.items() if m <= last})
+
+    publish(last)
+    stations = source_path(drive, "monthly_stations", MONTH)
+    hashes = {m: entry["sha256"] for m, entry in outputs.items() if m <= "2025-05"}
+    report = stations.parent.parent / "manifest.json"
+    meta(report, trip_checksums=hashes,
+         outputs={"monthly/monthly.parquet": {"sha256": checksum(stations), "rows": 4}})
+    identity = source_path(drive, "station_identity", MONTH)
+    identity.parent.mkdir()
+    table = pd.read_parquet(stations).iloc[:3].copy()
+    table["model_station_id"] = table.station_no
+    table["available_from_kst"] = table.month_end_exclusive_kst
+    pd.concat([table.assign(snapshot_month=m) for m in hashes]).to_parquet(identity, index=False)
+    meta(identity.with_name("manifest.json"), source_manifest_sha256=checksum(report),
+         source_sha256=checksum(stations), outputs={identity.name: {"sha256": checksum(identity)}})
+    release = identity.parent.parent / "station_rekey_v1"
+    release.mkdir()
+    meta(release / "manifest.json", version=release.name, identity_sha256=checksum(identity),
+         trip_checksums=hashes, outputs={})
+    baseline = source_path(drive, "targets", MONTH).with_name("manifest.json")
+    original = json.loads(baseline.read_text("utf8"))
+    original["sources"] = {f"{m}.parquet": h for m, h in hashes.items()}
+    meta(baseline, **original)
+
+    plan = MonthlyPipeline(drive, tmp_path / "out", (), "daejeon", target_policy=policy,
+                           horizon=PredictionHorizon(120))
+    plan.generate(MONTH)
+    dataset_id = plan.verify(MONTH)
+    publish("2025-06", [("2025-06-01", "2025-06-02")])
+    if last == MONTH:
+        # 5월이 추가되면 4월 말의 다음 달 실적 범위가 달라진다.
+        with pytest.raises(ValueError, match="입력 버전"):
+            plan.generate(MONTH)
+        return
+    assert plan.prepare(MONTH) == []
+    assert plan.generate(MONTH) is None
+    assert plan.verify(MONTH) == dataset_id
+    assert plan.publish(MONTH, dataset_id).is_dir()
+    saved = json.loads((plan.folder(MONTH) / "manifest.json").read_text("utf8"))
+    saved.pop("target_receipt_scope")
+    with pytest.raises(ValueError, match="입력 버전"):
+        plan.matching_sources(MONTH, saved)
+    publish("2025-06", [("2025-04-30 12:00", "2025-05-01 01:00")])
+    with pytest.raises(ValueError, match="입력 버전"):
+        plan.generate(MONTH)
+    publish("2025-06")
+    (trips / "2025-05.parquet").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="입력 버전"):
+        plan.generate(MONTH)
+
+
 def test_rekey_rejects_replaced_identity_pair_before_seal(tmp_path):
     from ai_backend.preprocessing import daejeon_rekey as rekey
 

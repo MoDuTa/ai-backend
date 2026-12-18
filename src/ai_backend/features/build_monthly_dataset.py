@@ -403,7 +403,11 @@ def build_monthly_dataset(
     # 사전 생성된 120분 정답은 정책 A에서만 그대로 읽는다.
     extended = daejeon and (policy != "A" or (inputs.extended_targets and horizon.max_minutes == 120))
     if extended:
-        from ai_backend.training.daejeon_targets import policy_inputs, write_augmented
+        from ai_backend.training.daejeon_targets import (
+            policy_inputs,
+            receipt_scope,
+            write_augmented,
+        )
         extra = policy_inputs(drive, inputs, policy)
         used = (*used, *extra)
         basis = daejeon_policy.BASES[policy]
@@ -505,6 +509,7 @@ def build_monthly_dataset(
                 raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
             report(BuildStage.TARGETS)
             if extended:
+                scope = receipt_scope(inputs, extra)
                 estimates = write_augmented(db, inputs, extra, policy, targets, horizon=horizon)
             elif daejeon and horizon.max_minutes == 30 and "station_identity" in inputs.files:
                 db.sql("""SELECT station_no,prediction_at_kst,target_rental_0_30,target_return_0_30
@@ -632,6 +637,8 @@ def build_monthly_dataset(
                 metadata["weather_version"] = DAEJEON_WEATHER_VERSION
             metadata.update(daejeon_policy.metadata(basis))
             metadata["target_horizon_minutes"] = horizon.max_minutes
+            if extended:
+                metadata["target_receipt_scope"] = scope
             if policy == "A" and horizon.max_minutes == 120:
                 metadata["target_mode"] = "augmented" if extended else "prebuilt"
             metadata["target_windows"] = [f"{lo}_{hi}" for lo, hi in horizon.intervals]

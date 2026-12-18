@@ -1,5 +1,7 @@
 """대전 월별 정답 A·B·C. 기존 두 구간을 보존하고 60~120분을 독립 집계한다."""
 
+import json
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -48,6 +50,43 @@ def policy_inputs(root, inputs, policy="B"):
     return (receipt, *(trips / f"{m}.parquet" for m in months))
 
 
+def split_gaps_for(info, period):
+    """해당 분할 안에서만 확정된 도시 전체 공백을 사용한다."""
+    cutoff = pd.Timestamp(SPLIT_END[split(str(period))])
+    return [
+        (lo, hi) for lo, hi in info["citywide_no_rentals_12h_kst_half_open"]
+        if pd.Timestamp(lo) + pd.Timedelta(hours=12) <= cutoff
+    ]
+
+
+def receipt_scope(inputs, paths):
+    """전체 영수증이 연장돼도 실제로 읽는 월, 집계 조건, 적용 공백은 같아야 한다."""
+    receipt, *counts = paths
+    info = manifest(receipt)
+    period = pd.Period(inputs.start, freq="M")
+    start = pd.Period(counts[0].stem, freq="M").start_time
+    end = pd.Timestamp(inputs.end)
+    if counts[-1].stem > str(period):
+        end += pd.Timedelta(minutes=110)
+    gaps = [
+        (lo, hi) for lo, hi in split_gaps_for(info, period)
+        if pd.Timestamp(lo) < end and pd.Timestamp(hi) > start
+    ]
+    # 전체 원본 목록·보관 파일·미수록 월은 수집 시점마다 달라진다.
+    relevant = {
+        key: value for key, value in info.items()
+        if key not in {
+            "range", "outputs", "sources", "archive_sha256", "skipped_older_releases",
+            "outside_months", "citywide_no_rentals_12h_kst_half_open",
+        }
+    }
+    relevant["first"] = info["range"][0]
+    relevant["outputs"] = {p.stem: info["outputs"][p.stem] for p in counts}
+    relevant["gaps"] = gaps
+    payload = json.dumps(relevant, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return {"last_month": info["range"][1], "sha256": sha256(payload.encode()).hexdigest()}
+
+
 def write_augmented(db, inputs, paths, policy, output, *, horizon=LONG_HORIZON):
     """피처 시점에 알려지지 않은 상태 판정은 정답 생성에만 사용한다."""
     receipt, *counts = paths
@@ -73,11 +112,7 @@ def write_augmented(db, inputs, paths, policy, output, *, horizon=LONG_HORIZON):
     if set(blocked) != set(source.get("excluded_changed_ids", [])):
         raise ValueError("내부 ID 변경 대여소와 기록 기반 정답의 제외 기준이 다릅니다.")
     # 이후 분할에서야 확인되는 공백으로 이미 관측한 반납을 지우지 않는다.
-    cutoff = pd.Timestamp(SPLIT_END[split(str(period))])
-    split_gaps = [
-        (lo, hi) for lo, hi in info["citywide_no_rentals_12h_kst_half_open"]
-        if pd.Timestamp(lo) + pd.Timedelta(hours=12) <= cutoff
-    ]
+    split_gaps = split_gaps_for(info, period)
     db.fetchall()
     if policy == "A":
         db.execute(

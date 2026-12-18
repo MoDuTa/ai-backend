@@ -44,6 +44,22 @@ from ai_backend.training.model_c_data import manifest_target_basis
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 
+def _receipt_extended(inputs: MonthInputs, paths: tuple[Path, ...], prior: object) -> bool:
+    """이전 명세의 적용 범위를 증명할 수 없는 월에는 전체 해시 일치를 요구한다."""
+    from ai_backend.training.daejeon_targets import receipt_scope
+
+    if not isinstance(prior, dict):
+        return False
+    last = prior.get("last_month")
+    if not isinstance(last, str) or not MONTH_PATTERN.fullmatch(last):
+        return False
+    try:
+        scope = receipt_scope(inputs, paths)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("대전 10분 실적 명세가 올바르지 않습니다.") from exc
+    return last < scope["last_month"] and prior.get("sha256") == scope["sha256"]
+
+
 def verified_dataset_id(folder: Path, manifest: dict) -> str:
     """정책 검사를 마친 월과 구버전 게시 재시도에서 동일하게 파일 무결성을 확인한다."""
     month = folder.name
@@ -265,12 +281,14 @@ class MonthlyPipeline:
         paths = inputs.dataset_source_paths(
             self.features, include_estimated_zeros=self.include_estimated_zeros
         )
+        extra = ()
         if self.region == DAEJEON and ((inputs.extended_targets and self.horizon.max_minutes == 120) or self.target_policy in ("B", "C")):
             from ai_backend.training.daejeon_targets import policy_inputs
 
             if manifest.get("target_horizon_minutes") != self.horizon.max_minutes:
                 raise ValueError(f"{month} 기존 학습셋에는 120분 정답이 없습니다. 새 경로에 생성하세요.")
-            paths = (*paths, *policy_inputs(drive, inputs, self.target_policy or "A"))
+            extra = policy_inputs(drive, inputs, self.target_policy or "A")
+            paths = (*paths, *extra)
         versions = file_versions(paths)
         current = {
             local_data.source_name(path, drive): checksum(path) for path in paths
@@ -290,7 +308,13 @@ class MonthlyPipeline:
                     break
                 recorded[name] = item.get("sha256")
             else:
-                if file_versions(paths) == versions and current == recorded:
+                matches = current == recorded
+                if not matches and extra:
+                    receipt = local_data.source_name(extra[0], drive)
+                    # 명세 하나만 바뀌고 모든 월별 파일의 경로와 해시가 일치해야 한다.
+                    if receipt in recorded and current == {**recorded, receipt: current[receipt]}:
+                        matches = _receipt_extended(inputs, extra, manifest.get("target_receipt_scope"))
+                if matches and file_versions(paths) == versions:
                     return
         raise ValueError(
             f"{month} 기존 학습셋의 입력 버전을 확인할 수 없습니다. "
