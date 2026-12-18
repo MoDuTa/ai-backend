@@ -378,6 +378,11 @@ def cache_predictions(
         if any(stream.read(1) for stream in streams):
             raise ValueError("검증 피처와 예측 결과의 행 수가 다릅니다.")
 
+    # Q04는 한 달의 여러 모델을 함께 채점한다. 병합 파일을 닫은 뒤
+    # 각 타깃의 원시 배열을 바로 해제해 다음 모델과 디스크를 중복 사용하지 않는다.
+    for target in targets:
+        (folder / target).unlink()
+
     def cached(batch):
         return {target: batch.column(i).to_numpy() for i, target in enumerate(targets)}
 
