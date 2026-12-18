@@ -22,12 +22,15 @@ from .events import EventQueue, EventResult, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider
 from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
 from .network import Interval
+from .rewards import StepReward, score_interval
 
 STEP = timedelta(minutes=10)
 
 
 class VehicleOperations(Protocol):
     """차량 상태와 경로 탐색은 엔진 밖에 두고 확정 사건만 시각순으로 처리한다."""
+
+    step_distance_m: Mapping[str, int]
 
     def dispatch(
         self, decision: PolicyDecision
@@ -54,6 +57,7 @@ class StepResult:
     events: tuple[EventResult, ...]
     snapshot: NetworkSnapshot
     balance: BikeBalance
+    reward: StepReward
     choices: tuple[CitizenChoice, ...] = ()
     payments: tuple[Payment, ...] = ()
 
@@ -220,6 +224,8 @@ class SimulationEngine:
         results = []
         choices = []
         payments = []
+        # 이번 구간 도중 도착하면 pending에서 제거되므로 시작 시점의 이동을 기억한다.
+        ongoing = tuple(self._fleet.pending.values())
         if self._vehicles is not None:
             self._vehicles.start(self._queue, self.snapshot.at, stop)
         for kind, event in self._queue.before(stop):
@@ -240,6 +246,14 @@ class SimulationEngine:
 
         if self._vehicles is not None:
             self._vehicles.finish(interval)
+        reward = score_interval(
+            plan.decision.observation,
+            stop,
+            results,
+            payments,
+            (*ongoing, *choices),
+            self._vehicles.step_distance_m if self._vehicles is not None else {},
+        )
         updated = interval.finish(stop)
         self._balance = self._fleet.measure(updated)
         self._ledger.advance(stop)
@@ -251,6 +265,7 @@ class SimulationEngine:
             tuple(results),
             self.snapshot,
             self.balance,
+            reward,
             tuple(choices),
             tuple(payments),
         )

@@ -5,6 +5,7 @@ from .citizens import CitizenChoice, CitizenResponse, ReturnOption
 from .core import SimulationEngine, StepPlan, StepResult
 from .events import EventKind, EventResult, Outcome, Trip, TruckCompletion
 from .mileage import MileageLedger, MileageLimits, MileageState, Payment
+from .rewards import RewardTerms, StepReward
 
 __all__ = [
     "BikeBalance",
@@ -19,9 +20,11 @@ __all__ = [
     "Outcome",
     "Payment",
     "ReturnOption",
+    "RewardTerms",
     "SimulationEngine",
     "StepPlan",
     "StepResult",
+    "StepReward",
     "Trip",
     "TruckCompletion",
 ]

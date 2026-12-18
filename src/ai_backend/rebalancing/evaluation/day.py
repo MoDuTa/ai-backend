@@ -8,7 +8,14 @@ from math import sqrt
 from time import perf_counter
 
 from ..contracts import DemandPredictor, NetworkSnapshot
-from ..engine import BikeBalance, EventKind, Outcome, SimulationEngine
+from ..engine import (
+    BikeBalance,
+    EventKind,
+    Outcome,
+    RewardTerms,
+    SimulationEngine,
+    StepReward,
+)
 from ..engine.core import STEP, planning_period
 from ..engine.inventory import cumulative_net
 from .dispatch import schedule_visits
@@ -35,6 +42,35 @@ def _attempts(outcomes: Counter) -> dict:
     }
 
 
+def _scores(terms: RewardTerms) -> dict:
+    return {
+        **asdict(terms),
+        "score": terms.score(),
+        "without_imbalance": terms.score(include_imbalance=False),
+        "half_cost": terms.score(cost_scale=0.5),
+        "double_cost": terms.score(cost_scale=2),
+    }
+
+
+def _reward_report(steps: list[StepReward], failures: Counter, mock: bool) -> dict:
+    # 하루 동안 센터 소속은 고정된다. 소속이 없는 지점도 서울 합계에 포함한다.
+    return {
+        "seoul": _scores(RewardTerms.total(step.seoul for step in steps)),
+        "by_center": [
+            {
+                "center_id": key,
+                **_scores(RewardTerms.total(step.by_center[key] for step in steps)),
+            }
+            for key in steps[0].by_center
+        ],
+        "most_first_failures": [
+            {"station_no": key, "failures": failures[key]}
+            for key in sorted(failures, key=lambda k: (-failures[k], k))[:10]
+        ],
+        "distance_measured": not mock,
+    }
+
+
 def run_day(
     engine: SimulationEngine,
     *,
@@ -54,6 +90,8 @@ def run_day(
     midnight = start.at + timedelta(days=1)
     ranges = Counter()
     controls = Counter()
+    reward_steps = []
+    station_failures = Counter()
     ready = sum(
         s.operating and s.inventory is not None and s.capacity > 0
         for s in start.stations
@@ -69,6 +107,7 @@ def run_day(
             controls["visits"] += sum(len(tasks) for tasks in plan.by_center.values())
         planned = perf_counter()
         result = engine.step()
+        reward_steps.append(result.reward)
         planning += planned - before
         execution += perf_counter() - planned
         observation = plan.decision.observation
@@ -104,6 +143,12 @@ def run_day(
                 duration = min(choice.alternative.delay, midnight - choice.at)
                 counts["detour_seconds"] += duration.total_seconds()
         for event in result.events:
+            if (
+                event.kind is not EventKind.TRUCK
+                and not event.retry
+                and event.outcome is not Outcome.APPLIED
+            ):
+                station_failures[event.station_no] += 1
             if event.diverted and event.outcome is Outcome.APPLIED:
                 responses[event.kind]["completed"] += 1
             if event.kind is EventKind.TRUCK:
@@ -131,6 +176,7 @@ def run_day(
     return {
         "scenario": "mock_dispatch" if mock else "no_truck",
         "steps": STEPS,
+        "reward": _reward_report(reward_steps, station_failures, mock),
         "stations": len(start.stations),
         "centers": len(start.centers),
         "trucks": sum(c.active_trucks or 0 for c in start.centers),

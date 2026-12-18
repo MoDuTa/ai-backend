@@ -28,6 +28,41 @@ uv run --locked python -m ai_backend.rebalancing.benchmark `
 
 **모의 배차 가정**은 좌표가 있는 지점을 서쪽부터 균등하게 나누고 센터마다 적재 한도 15대의 빈 트럭 1대를 두는 것입니다. 현재 재고가 유효한 범위를 3대 이상 벗어나거나 0대 또는 거치대 수 이상이면 후보가 됩니다. 목표량까지 수거·배치할 여력이 있는 곳 중 고갈·포화, 목표와의 차이, 대여소 번호 순으로 한 곳을 고릅니다. 5분 뒤에 실제 수량을 다시 검사하고 작업이 완료된 경우만 재고를 바꿉니다. 실제 이동 거리와 경로를 반영하지 않으므로 이 결과는 엔진 검증용입니다.
 
+## 비교 정책과 보상
+
+위와 같은 입력으로 별도 비교 보고서를 만듭니다. `--compare-policies`가 B·C에서 OR-Tools를 실행하므로 `--ortools`는 함께 지정하지 않습니다.
+
+```powershell
+uv run --locked python -m ai_backend.rebalancing.benchmark `
+    --date 2025-02-12 --mock-centers 6 --compare-policies `
+    --output data/policy-comparison-2025-02-12.json
+```
+
+| 시나리오 | 마일리지 | 트럭 | 예측기 |
+| --- | --- | --- | --- |
+| A | 미지급 | 없음 | 재고 이탈 평가에 과거 평균 사용 |
+| B | 미지급 | 규칙 배차 | 과거 평균 |
+| C | 30분 전망으로 지급 방향 결정 | 규칙 배차 | 과거 평균 |
+| D | C와 같은 규칙 | 규칙 배차 | Python에서 전달한 지도학습 예측기 |
+
+CLI는 A~C를 실행합니다. [비교 함수](../../src/ai_backend/rebalancing/evaluation/fleet.py)의 `compare_policies(day, average, supervised=predictor, centers=6, seed=42)`에 `DemandPredictor` 구현체를 주면 D도 실행합니다. 같은 초기 재고·운행·합성 권역을 쓰며 각 실행의 지급 원장과 차량은 독립적입니다. 예측기는 호출 간 이전 시나리오의 상태를 유지하지 않아야 합니다.
+
+[규칙 지급](../../src/ai_backend/rebalancing/policies.py)은 30분 예상 재고가 하한 미만이면 반납 100P, 상한 초과면 대여 100P입니다. 양쪽 경계와 범위 안은 명시적 미지급입니다. 전망이나 기준이 없으면 해당 지점에 지급 정책을 발행하지 않습니다. 차량은 기존 FieldOps 규칙에 맡깁니다.
+
+`engine.step().reward`의 `seoul`과 `by_center`에서 10분 단위 원지표를 얻고 `.score()`로 보상을 계산합니다. 하루 JSON은 `scenarios.C.reward.seoul` 같은 경로에 누적 원지표와 점수를 기록합니다. 점수는 0에 가까울수록 좋습니다.
+
+| 항목 | 단위와 귀속 | 차감 가중치 |
+| --- | --- | --- |
+| `failures` | 첫 시도에서 실패한 대여·반납 건수. 무상 재시도와 트럭 작업 실패 제외 | 5 |
+| `imbalance_minutes` | 재고가 하한 미만 또는 상한 초과였던 대여소·분. 시민 거래와 상하차 시각마다 구간 분할 | 0.1 |
+| `approved_points` | 실제 거래 지점에서 승인한 포인트 | 0.001 |
+| `distance_km` | 차량 소속 센터의 실제 모의 주행 km. 공차·복귀·취소 전 주행 포함 | 0.2 |
+| `detour_minutes` | 마일리지 수락으로 추가된 이용자·분. 원래 지점에 귀속하고 10분 경계에서 분할 | 0.05 |
+
+센터가 없는 지점은 `by_center`에서 `center_id: null`로 집계합니다. `most_first_failures`는 첫 실패 건수가 많은 대여소 최대 10곳입니다. 기존 모의 배차는 주행거리 측정이 없어 `distance_measured`가 거짓입니다. 시민 실적의 `citizens` 우회 시간은 무상 재탐색도 포함하므로 보상 항목과 차이가 있습니다.
+
+재고 기준이 있는 시간만 `covered_station_minutes`에 들어갑니다. 총점과 함께 이 범위, 불균형을 뺀 `without_imbalance`, 지급·차량·우회 비용만 절반 또는 두 배로 바꾼 `half_cost`와 `double_cost`도 비교하세요. 특히 D는 예측기가 달라 평가에 포함되는 대여소와 재고 기준이 바뀔 수 있습니다.
+
 ## 서울 하루 입력과 수량 검증
 
 공유 Drive의 `bike-ai` 폴더를 환경변수 `MODUTA_DRIVE_ROOT`로 지정하고 프로젝트 루트에서 `uv run --locked python`으로 아래 예제를 실행합니다. 최초 실행은 해당 월과 인접 월의 대여 이력을 읽어 로컬 `data/rebalancing_cache/`에 저장합니다.

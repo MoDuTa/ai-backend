@@ -172,12 +172,15 @@ def test_failed_pickup_cannot_use_other_trucks_load():
 
 def test_skip_cooldown_distance_before_cancel_and_return():
     engine, fleet, t = setup(locations={"101": (37.5, 127.05)}, speed_kmh=10)
-    engine.step()
+    first = engine.step().reward
+    assert first.by_center["C01"].distance_km == t.leg_m / 1000
+    distance = first.seoul.distance_km
     assert t.leg_m > 0 and not t.route[0].started
     fleet.skip("T", "101", engine.snapshot.at)
     for _ in range(3):
         assert engine.plan().by_center["C01"] == ()
-        engine.step()
+        distance += engine.step().reward.seoul.distance_km
+    assert distance == pytest.approx(fleet.metrics["distance_m"] / 1000)
     assert fleet.metrics["cancelled_m"] > 0 and fleet.metrics["return_m"] > 0
     assert t.position == BASE
     assert engine.plan().by_center["C01"]

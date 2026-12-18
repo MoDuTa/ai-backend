@@ -138,7 +138,13 @@ def main() -> None:
         "--cache-dir", type=Path, default=Path("data/rebalancing_cache")
     )
     parser.add_argument("--mock-centers", type=int, default=6)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--compare-policies",
+        action="store_true",
+        help="같은 합성 센터와 과거 평균으로 A·B·C를 비교합니다. B·C는 OR-Tools를 사용합니다.",
+    )
+    mode.add_argument(
         "--ortools",
         action="store_true",
         help="같은 합성 권역에서 차량 이동·상하차까지 추가 실행",
@@ -151,13 +157,23 @@ def main() -> None:
         parser.error("--drive-root 또는 MODUTA_DRIVE_ROOT가 필요합니다.")
     if args.output and args.output.exists():
         parser.error("보고서가 이미 있습니다. 새 파일 이름을 지정하세요.")
-    report = benchmark(
-        args.drive_root,
-        args.date,
-        args.cache_dir,
-        args.mock_centers,
-        with_routing=args.ortools,
-    )
+    if args.compare_policies:
+        from .evaluation.fleet import compare_policies
+
+        report = compare_policies(
+            load_seoul_day(args.drive_root, args.date, args.cache_dir),
+            load_seoul_average(args.drive_root, args.date),
+            centers=args.mock_centers,
+            log=_log,
+        )
+    else:
+        report = benchmark(
+            args.drive_root,
+            args.date,
+            args.cache_dir,
+            args.mock_centers,
+            with_routing=args.ortools,
+        )
     content = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

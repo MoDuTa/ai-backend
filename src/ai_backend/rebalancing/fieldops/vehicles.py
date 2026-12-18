@@ -79,6 +79,7 @@ class VehicleFleet:
         ]:
             if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 raise ValueError("위도·경도 범위를 확인하세요.")
+        self.step_distance_m: Counter[str] = Counter()
         self.metrics = Counter(
             distance_m=0,
             empty_m=0,
@@ -259,6 +260,7 @@ class VehicleFleet:
         )
 
     def start(self, queue: EventQueue, at: datetime, stop: datetime):
+        self.step_distance_m.clear()
         self._queue = queue
         self._stop = stop
         for t in self.trucks.values():
@@ -283,6 +285,8 @@ class VehicleFleet:
         t.returning = visit is None
         moved = distance if travel <= remaining else int(distance * remaining / travel)
         self.metrics["distance_m"] += moved
+        # 구간 내 실제 이동분만 더한다. 빈 차·복귀·취소 전 주행도 이미 여기에 포함된다.
+        self.step_distance_m[t.center_id] += moved
         t.leg_m += moved
         if not t.normal and not t.damaged:
             self.metrics["empty_m"] += moved
