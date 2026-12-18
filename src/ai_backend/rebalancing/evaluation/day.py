@@ -9,7 +9,7 @@ from time import perf_counter
 
 from ..contracts import DemandPredictor, NetworkSnapshot
 from ..engine import BikeBalance, EventKind, Outcome, SimulationEngine
-from ..engine.core import STEP
+from ..engine.core import STEP, planning_period
 from ..engine.inventory import cumulative_net
 from .dispatch import schedule_visits
 
@@ -69,7 +69,7 @@ def run_day(
         controls["with_range"] += len(
             observation.projections.keys() & observation.ranges.keys()
         )
-        if observation.snapshot.at.hour % 2 == 0 and not observation.snapshot.at.minute:
+        if observation.snapshot.at == planning_period(observation.snapshot.at):
             ranges.update(observation.range_status.values())
             controls["plans"] += 1
             controls["long"] += sum(

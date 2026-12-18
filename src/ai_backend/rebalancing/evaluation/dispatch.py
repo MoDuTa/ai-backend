@@ -5,13 +5,12 @@ from datetime import timedelta
 
 from ..contracts import (
     CenterState,
-    InventoryRange,
     NetworkSnapshot,
     PolicyDecision,
-    StationState,
     TruckTask,
 )
 from ..engine import SimulationEngine, TruckCompletion
+from ..fieldops import WorkPlan, plan_work
 
 TRUCK_CAPACITY = 15
 VISIT_DELAY = timedelta(minutes=5)
@@ -44,53 +43,37 @@ def mock_network(
     return NetworkSnapshot(initial.at, stations, centers)
 
 
-def _candidate(
-    station: StationState, bounds: InventoryRange, center: CenterState
-) -> TruckTask | None:
-    stock = station.inventory
-    if not station.operating or stock is None:
-        return None
-    # 기준 범위를 3대 이상 벗어나야 방문하되, 0대와 거치대 이상은 즉시 후보에 넣는다.
-    if (
-        0 < stock < station.capacity
-        and max(bounds.minimum - stock, stock - bounds.maximum) < 3
-    ):
-        return None
-    delivery = min(max(0, bounds.target - stock), center.bikes_on_trucks or 0)
-    pickup = min(max(0, stock - bounds.target), center.free_slots or 0)
-    if not (delivery or pickup):
-        return None
-    return TruckTask(f"{center.center_id}-truck", station.station_no, delivery, pickup)
-
-
 class MockDispatcher:
     """센터마다 10분에 한 곳만 방문한다. 긴급도, 목표와의 차이, 번호 순으로 고른다."""
 
     def __init__(self, initial: NetworkSnapshot):
-        self._numbers = {center.center_id: [] for center in initial.centers}
-        for station in initial.stations:
-            if station.center_id is not None:
-                self._numbers[station.center_id].append(station.station_no)
+        if any(c.active_trucks != 1 for c in initial.centers):
+            raise ValueError("모의 배차에는 센터마다 차량 한 대가 필요합니다.")
+        self._last: tuple[PolicyDecision, WorkPlan] | None = None
 
     def plan(self, center_id: str, decision: PolicyDecision) -> tuple[TruckTask, ...]:
-        observation = decision.observation
-        snapshot = observation.snapshot
+        # 5분 뒤 모든 모의 방문이 끝나므로 다음 결정 시 미완료 방문은 없다.
+        # 같은 전역 결정을 받는 센터들은 작업량 계산 결과를 공유한다.
+        if self._last is None or self._last[0] is not decision:
+            self._last = decision, plan_work(decision)
+        snapshot = decision.observation.snapshot
         center = next(c for c in snapshot.centers if c.center_id == center_id)
         best = None
         best_rank = None
-        for number in self._numbers[center_id]:
-            bounds = observation.ranges.get(number)
-            if bounds is None:
+        for work in self._last[1].by_center[center_id]:
+            delivery = min(work.add_delivery, center.bikes_on_trucks or 0)
+            pickup = min(work.add_pickup, center.free_slots or 0)
+            if not (delivery or pickup):
                 continue
-            station = snapshot.by_station[number]
-            task = _candidate(station, bounds, center)
-            if task is None:
-                continue
-            stock = station.inventory
-            assert stock is not None
-            rank = (0 < stock < station.capacity, -abs(bounds.target - stock), number)
+            number = work.station_no
+            rank = (
+                work.need.source != "emergency",
+                -(work.add_delivery + work.add_pickup),
+                number,
+            )
             if best_rank is None or rank < best_rank:
-                best, best_rank = task, rank
+                best = TruckTask(f"{center_id}-truck", number, delivery, pickup)
+                best_rank = rank
         return () if best is None else (best,)
 
 

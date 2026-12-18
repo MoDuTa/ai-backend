@@ -133,6 +133,28 @@ assert engine.observe().projections["102"].after_120m is None
 - **산출 상태** — `obs.range_status`는 운영 기준 적용(`operating`), 모의 기준 적용(`computed`), 초기화 불가(`unavailable`), 전체 계획 대기(`waiting_for_plan`), 전체 계획 시 예측 부재(`missing_forecast`), 120분 전망 누락(`missing_120m`), 최소가 최대보다 큰 경우(`infeasible`)를 구분합니다. 기준이 없으면 `ranges`에서 해당 키를 생략합니다. 현재 전망은 `projections`에서 별도로 확인합니다.
 - **시민 실적** — 직전 10·30·60분은 결정 시각 직전까지 성공한 대여·반납만 집계합니다. 전날의 10분 실적부터 시작해 최대 여섯 칸을 유지하며 누락된 방향은 미확인으로 남깁니다. `snapshot.neighbor_10m`은 주변 운영 지점의 직전 10분 합계입니다. 서울의 `neighbor_radius_m` 기본값은 300m이며 반납 재탐색 반경과 독립적으로 바꿀 수 있습니다. 자기 자신을 제외하고, 이웃이 없으면 키를 생략합니다.
 
+## FieldOps 전체 계획과 부분 갱신
+
+[작업량 계획](../../src/ai_backend/rebalancing/fieldops/planning.py)은 엔진이 확정한 전역 결정 한 건을 읽고 대여소별로 유지할 방문, 취소할 방문 ID와 추가 배정할 수량을 센터별로 반환합니다. 짝수 정각에는 새 재고 기준과 10분 목표를 한 번에 적용합니다. 사이 11회에는 기존 기준을 사용해 최신 재고와 목표를 대조합니다.
+
+```python
+from ai_backend.rebalancing.fieldops import plan_work
+
+# 센터별로 나누기 전에 전역 결정 전체를 한 번 전달합니다.
+decision = engine.plan().decision
+work = plan_work(decision)
+print(work.period, work.full_plan, len(work.unassigned_stations))
+for center, stations in work.by_center.items():
+    print(center, sum(s.add_delivery for s in stations), sum(s.add_pickup for s in stations))
+```
+
+- **입력** — 센터와 대여소의 소속 관계가 필요합니다. 센터가 없는 지점은 `unassigned_stations`에 남습니다. `visits`에는 완료분을 뺀 `Visit` 목록을, `damaged`에는 대여소별 고장 회수 대상 총수를 전달합니다. 관측의 배치·수거 잔량이 있으면 방문 합계와 일치해야 합니다. 중복 ID, 관할 불일치와 잔량 불일치는 오류로 처리합니다.
+- **목표** — `goals` 생략 시 이번 행동의 개입률로 목표를 계산합니다. 예를 들어 현재 3대, 적정 10대, 50%면 4대를 올려 목표는 7대입니다. 별도로 확정한 `TruckGoal`을 전달하면 목표를 다시 계산하지 않습니다. 미수신·만료·다른 2시간 구간의 목표는 규칙 배차에 맡깁니다. 0%는 일반 작업 중단이며 완전 고갈·포화가 우선합니다. 유효한 재고 기준이 없으면 정상 자전거 작업을 새로 만들지 않습니다.
+- **잔량** — 목표 7대인 지점에 시민이 반납해 현재 4대라면 배치 필요량은 3대입니다. 기존 배치 4대 중 2대가 작업 중이면 해당 2대를 유지하고 나머지 2대는 1대로 줄입니다. 시민의 예상 반납량은 차감하지 않습니다. 방향이 바뀌면 반대 작업이 끝날 때까지 신규 배정을 보류하고, 미착수 반대 작업은 해제합니다. 도착 임박 방문은 유효한 작업 사이에서 먼저 유지합니다.
+- **결과** — `need`는 현재 필요량과 판단 근거, `retained`는 수량 조정 후 방문, `cancelled`는 취소 ID입니다. `add_delivery`, `add_pickup`, `add_damaged`가 추가 배정 대상입니다. 정상 작업을 취소해도 같은 방문의 고장 회수는 유지합니다. 운영 중지 지점은 방문에서 제외합니다.
+
+하루 측정의 모의 배차도 이 계산을 공유합니다. 모의 방문은 5분 뒤 처리하므로 다음 결정 시점에는 미완료 방문이 없습니다. 미완료 방문 조정은 [손계산 테스트](../../tests/rebalancing/test_fieldops.py)에서 검사합니다. 실제 차량별 경로, 고장 자전거 운송과 센터 하차는 후속 단계입니다.
+
 ## 두 구간 실행 예제
 
 프로젝트 루트에서 `uv run --locked python`으로 Python을 열어 실행할 수 있습니다. 08:10에 002번 대여소로 반납된 자전거가 같은 시각에 다시 대여되는 예입니다.

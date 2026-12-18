@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import MappingProxyType
 
 from ..contracts import (
@@ -21,6 +21,11 @@ from .inventory import InventoryPlanner, RangeProvider
 from .network import Interval
 
 STEP = timedelta(minutes=10)
+
+
+def planning_period(at: datetime) -> datetime:
+    """서울 재고 기준을 새로 산출하는 2시간 구간의 시작."""
+    return at.replace(hour=at.hour // 2 * 2, minute=0, second=0, microsecond=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,7 +93,7 @@ class SimulationEngine:
         """현재 구간의 사건을 처리하기 전에 전역 상태를 한 번만 예측한다."""
         if self._observation is None:
             at = self.snapshot.at
-            full_plan = at.hour % 2 == 0 and at.minute == 0
+            full_plan = at == planning_period(at)
             forecasts = (
                 self._predictor.predict(self.snapshot, full_plan=full_plan)
                 if self._predictor is not None
