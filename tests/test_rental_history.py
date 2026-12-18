@@ -328,3 +328,81 @@ def test_rental_history_does_not_follow_redirects(monkeypatch):
     monkeypatch.setattr(trips, "fetch", redirect)
     with pytest.raises(SourceError, match="HTTP 302"):
         trips.rental_pages(HOUR)
+
+
+def backfill_plan():
+    now = HOUR + timedelta(days=1)
+    plan = [
+        (key, read)
+        for key, read in trips.rental_tasks(now)
+        if key.endswith(f"/backfill/{HOUR:%Y%m%d_%H}.json.gz")
+    ]
+    assert len(plan) == 1
+    return now, plan
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_partial_backfill_limited_and_immutable(tmp_path, monkeypatch, fixed):
+    from ai_backend.collection.rental_backfill import lookup_keys, variants
+    from ai_backend.preprocessing.rental_history_month import convert
+
+    now, plan = backfill_plan()
+    key = plan[0][0]
+    attempts = list(variants(key))
+    calls = []
+
+    def read(*args):
+        calls.append(1)
+        other = (
+            ride("b") if fixed and len(calls) > 1 else dict(ride("b"), RENT_ID="bad")
+        )
+        return response([ride(), other], at=now + timedelta(minutes=len(calls)))
+
+    monkeypatch.setattr(trips, "fetch", read)
+    root = tmp_path / "drive"
+    report = tmp_path / "report.json"
+    for index in range(4):
+        # 각 회차는 새 작업 폴더를 사용하며 Drive의 파일명만 조회한다.
+        existing = {name for name in lookup_keys(key) if (root / name).is_file()}
+        output = tmp_path / f"run-{index}"
+        assert realtime.collect_plan(
+            "rental_history", now, output, existing, plan, report
+        )
+        info = json.loads(report.read_bytes())
+        assert info["backfill_files"] == 1 and info["recent_files"] == 0
+        for item in output.rglob("*"):
+            if item.is_file():
+                dest = root / item.relative_to(output)
+                assert not dest.exists()
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(item.read_bytes())
+        if index == 0:
+            original = (root / key).read_bytes()
+    assert len(calls) == (2 if fixed else 3)
+    assert (root / key).read_bytes() == original
+    assert all((root / path).is_file() for path in attempts[: len(calls)])
+    result = convert(root, "2026-12", tmp_path / "out")
+    assert result["snapshots"] == len(calls)
+    assert result["rent"]["samples"] == (2 if fixed else 1)
+
+
+def test_failed_backfill_rechecks_are_bounded(tmp_path, monkeypatch):
+    now, plan = backfill_plan()
+    calls = []
+
+    def read(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            return response([ride(), dict(ride("b"), RENT_ID="bad")])
+        raise SourceError("timeout")
+
+    monkeypatch.setattr(trips, "fetch", read)
+    results = [
+        realtime.collect_plan(
+            "rental_history", now, tmp_path, set(), plan, sleep=lambda _: None
+        )
+        for _ in range(4)
+    ]
+    assert results == [True, False, False, True]
+    assert len(calls) == 1 + 2 * 3
+    assert (tmp_path / plan[0][0]).is_file()

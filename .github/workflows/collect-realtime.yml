@@ -78,7 +78,7 @@ jobs:
         run: |
           started=$(date -u +%FT%TZ)
           echo "COLLECTION_STARTED_AT=$started" >> "$GITHUB_ENV"
-          python3 -m ai_backend.collection.realtime "$KIND" --output "$WORK/raw" --started-at "$started" --list-keys > "$WORK/keys"
+          python3 -m ai_backend.collection.realtime "$KIND" --output "$WORK/raw" --started-at "$started" --list-lookup > "$WORK/keys"
           rclone lsf gdrive: --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3 --recursive --files-only --files-from "$WORK/keys" > "$WORK/existing"
       - name: 원본 수집
         id: collect
@@ -87,7 +87,7 @@ jobs:
           SEOUL_API_KEY: ${{ secrets.SEOUL_API_KEY }}
           DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
         run: |
-          python3 -m ai_backend.collection.realtime "$KIND" --output "$WORK/raw" --started-at "$COLLECTION_STARTED_AT" --existing "$WORK/existing" --summary "$WORK/collection-summary.json"
+          python3 -m ai_backend.collection.realtime "$KIND" --output "$WORK/raw" --started-at "$COLLECTION_STARTED_AT" --existing "$WORK/existing" --receipts "$WORK/receipts" --summary "$WORK/collection-summary.json"
       - name: 완성된 원본 및 수집 실패 보고서 게시
         id: upload
         if: ${{ !cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') }}
@@ -129,6 +129,12 @@ jobs:
         if: ${{ always() && steps.setup.outcome == 'success' }}
         run: |
           rclone copy "$WORK/reports" gdrive: --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3 --no-traverse --immutable
+      - name: 서울 대여이력 보완 상태 게시
+        if: ${{ !cancelled() && env.KIND == 'rental_history' && steps.upload.outcome == 'success' && steps.publish.outcome == 'success' }}
+        run: |
+          if [ -d "$WORK/receipts" ]; then
+            rclone copy "$WORK/receipts" gdrive: --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3 --no-traverse --immutable
+          fi
       - name: 실패·취소 실행의 보고서 보관
         if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@v4

@@ -13,6 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from ai_backend.collection import rental_backfill
 from ai_backend.collection.rental_history import NoValidTrips, rental_tasks
 from ai_backend.collection.rows import page_rows
 from ai_backend.collection.sources import (
@@ -151,7 +152,15 @@ def inventory_read(read, started, clock):
 
 
 def collect(
-    kind, now, output, existing, grid_file, summary_path=None, *, retry_inventory=False
+    kind,
+    now,
+    output,
+    existing,
+    grid_file,
+    summary_path=None,
+    *,
+    retry_inventory=False,
+    receipts=None,
 ):
     planned = list(tasks(kind, now, grid_file))
     return collect_plan(
@@ -162,6 +171,7 @@ def collect(
         planned,
         summary_path,
         retry_inventory=retry_inventory,
+        receipts=receipts,
         # 다음 회차 전에 전송 시간을 남긴다. 미시도 보정본은 다음 실행에서 이어진다.
         until=time.monotonic() + 420 if kind == "rental_history" else None,
     )
@@ -176,6 +186,7 @@ def collect_plan(
     summary_path=None,
     *,
     retry_inventory=False,
+    receipts=None,
     clock=lambda: datetime.now(KST),
     sleep=time.sleep,
     until=None,
@@ -183,6 +194,9 @@ def collect_plan(
     retries = {}
     rental_counts = {}
     rental_quality = {}
+    if kind == "rental_history":
+        receipts = receipts or output
+        planned = list(rental_backfill.retry_plan(planned, existing, output, receipts))
     pending = [
         (key, read)
         for key, read in planned
@@ -265,6 +279,17 @@ def collect_plan(
     }
     if kind == "rental_history":
         # 시간대별 집계에는 원본 행 없이 고정된 사유 코드와 건수만 넣는다.
+        failed_keys = {item["key"] for item in failed}
+        for key, quality in rental_quality.items():
+            if (
+                "/backfill" in key
+                and key not in failed_keys
+                and rental_backfill.needs_retry(quality)
+            ):
+                rental_backfill.write_marker(receipts, key, "partial")
+        for key in failed_keys:
+            if "/backfill-" in key:
+                rental_backfill.write_marker(receipts, key, "failed")
         summary["rental_quality"] = rental_quality
         for field in (
             "invalid_rows",
@@ -275,14 +300,14 @@ def collect_plan(
             summary[field] = sum(q[field] for q in rental_quality.values())
         # 파일 수와 거래 행 수를 분리한다. 같은 거래가 다음 조회에도 나타날 수 있다.
         missing = {entry["key"] for entry in failed} | set(deferred)
-        recent = [key for key, _ in planned if "/backfill/" not in key]
+        recent = [key for key, _ in planned if "/backfill" not in key]
         summary["recent_files"] = sum(k not in missing for k in recent)
         summary["recent_rows"] = sum(rental_counts.get(k, 0) for k in recent)
         summary["backfill_files"] = (
             len(planned) - len(missing) - summary["recent_files"]
         )
         summary["backfill_rows"] = sum(
-            v for k, v in rental_counts.items() if "/backfill/" in k
+            v for k, v in rental_counts.items() if "/backfill" in k
         )
     if kind in ("weather", "forecast"):
         # --grids를 다시 읽지 않고 기존 파일로 건너뛴 대상까지 최초 계획에 포함한다.
@@ -321,15 +346,27 @@ def main():
     parser.add_argument(
         "--started-at", type=datetime.fromisoformat, help="동일 실행의 계획 기준 시각"
     )
+    parser.add_argument(
+        "--receipts", type=Path, help="대여이력 보완 상태를 저장할 폴더"
+    )
+    parser.add_argument(
+        "--list-lookup",
+        action="store_true",
+        help="보완 시도와 상태를 포함한 Drive 조회 목록",
+    )
     parser.add_argument("--summary", type=Path, help="수집 결과 JSON 경로")
     args = parser.parse_args()
     now = args.started_at or datetime.now(KST)
     if now.tzinfo is None:
         parser.error("--started-at에 시간대를 지정하세요")
     now = now.astimezone(KST)
-    if args.list_keys:
+    if args.list_keys or args.list_lookup:
         for key, _ in tasks(args.kind, now, args.grids):
-            print(key)
+            if args.list_lookup and args.kind == "rental_history":
+                for candidate in rental_backfill.lookup_keys(key):
+                    print(candidate)
+            else:
+                print(key)
         return
     existing = (
         set(args.existing.read_text(encoding="utf-8").splitlines())
@@ -344,6 +381,7 @@ def main():
         args.grids,
         args.summary,
         retry_inventory=True,
+        receipts=args.receipts,
     ):
         raise SystemExit(1)
 
