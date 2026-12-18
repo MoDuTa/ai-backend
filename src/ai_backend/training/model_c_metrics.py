@@ -321,26 +321,31 @@ def score_inventory(
             scores.add(current, actual, expected, changes, hours, capacity_values)
 
 
-def cache_predictions(db, folder: Path, original: Path, staged: Path, load, targets):
+def cache_predictions(
+    db, folder: Path, original: Path, staged: Path | None, load, targets
+):
     """한 달의 키·정답·변환된 피처를 고정해 모델별 결과를 같은 행 순서로 합친다."""
     source = folder / "input.parquet"
     result = folder / "predictions.parquet"
-    labels = [f"target_{key}" for key in targets]
+    # 고정 평가에서는 예측 후에 평가 키로 정답을 연결한다.
+    labels = [f"target_{key}" for key in targets] if staged is not None else []
     keys = ["_station", "_time", *labels, "_capacity"]
     for index, target in enumerate(targets):
         scoring = load(target)
         if not index:
-            projection = ", ".join(f"y.{key}" for key in labels)
+            projection = "".join(f"y.{key}, " for key in labels)
+            join = ""
+            params = [str(original)]
+            if staged is not None:
+                join = "LEFT JOIN read_parquet(?) y ON x.station_no=y.station_no AND x.prediction_at_kst=y.prediction_at_kst"
+                params.append(str(staged))
             db.sql(
                 f"""
                 SELECT x.station_no AS _station, x.prediction_at_kst AS _time,
-                       {projection}, {_rack_count(original)} AS _capacity, {scoring.fields}
-                FROM read_parquet(?) x
-                LEFT JOIN read_parquet(?) y
-                  ON x.station_no=y.station_no AND x.prediction_at_kst=y.prediction_at_kst
-                {scoring.joins}
-            """,
-                params=[str(original), str(staged)],
+                       {projection}{_rack_count(original)} AS _capacity, {scoring.fields}
+                FROM read_parquet(?) x {join} {scoring.joins}
+                """,
+                params=params,
             ).write_parquet(str(source))
         with pq.ParquetFile(source) as parquet, (folder / target).open("wb") as output:
             columns = parquet.schema_arrow.names[len(keys) :]

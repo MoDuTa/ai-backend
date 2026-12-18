@@ -211,9 +211,10 @@ def evaluation_months(
     if evaluation_kind not in ("revalidation", "independent_test"):
         raise ValueError(f"지원하지 않는 평가 구분입니다. {evaluation_kind}")
     if evaluation_kind == "independent_test":
-        if (
-            run.manifest.get("target_basis") == LEGACY_ESTIMATED_TARGET_BASIS
-            or run.profile.endswith(LEGACY_ESTIMATED_SUFFIX)
+        if run.manifest.get(
+            "target_basis"
+        ) == LEGACY_ESTIMATED_TARGET_BASIS or run.profile.endswith(
+            LEGACY_ESTIMATED_SUFFIX
         ):
             raise ValueError(
                 "추정 0건 v1 모델의 독립 테스트는 지원하지 않습니다. "
@@ -257,6 +258,17 @@ def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
             "목록 조회 후 모델 파일이 변경됐습니다. 모델 목록을 새로고침하세요."
         )
     return snapshot
+
+
+def restore_target(db, model, threads, target):
+    single = replace(model, files={target: model.files[target]})
+    if model.algorithm == "lightgbm":
+        return restore_lightgbm(db, single, threads)
+    if model.algorithm == "random_forest":
+        return restore_random_forest(db, single, threads)
+    if model.algorithm == "catboost":
+        return restore_catboost(single, threads)
+    return restore_xgboost(single, threads)
 
 
 @local_job()
@@ -367,14 +379,7 @@ def evaluate_saved_model(
             raise ValueError("선택한 학습셋의 피처 컬럼이 저장된 모델과 다릅니다.")
 
         def scoring(target):
-            single = replace(model, files={target: model.files[target]})
-            if model.algorithm == "lightgbm":
-                return restore_lightgbm(db, single, threads)
-            if model.algorithm == "random_forest":
-                return restore_random_forest(db, single, threads)
-            if model.algorithm == "catboost":
-                return restore_catboost(single, threads)
-            return restore_xgboost(single, threads)
+            return restore_target(db, model, threads, target)
 
         staged, observed, inputs = {}, 0, []
         cutoff = month_end(months[-1])

@@ -35,6 +35,7 @@ from ai_backend.training.tuning_comparison import has_trial_reference
 from ai_backend.ui.data_workspace import COLUMN_MEANINGS
 from ai_backend.ui.model_c_results import EVALUATION_METRICS, comparison_panel
 from ai_backend.ui.model_diagnostics import settings_panel, training_panel
+from ai_backend.ui.q04 import q04_panel
 from ai_backend.ui.training_job import EvaluationJob
 
 
@@ -121,6 +122,7 @@ def validation_workspace(
         with ui.column().classes("w-full min-w-0 gap-4"):
             with ui.element("section").classes("w-full dashboard-card"):
                 detail = ui.column().classes("w-full gap-2")
+            fixed = ui.column().classes("w-full")
             results = ui.column().classes("w-full")
 
     comparison_metric = "mae"
@@ -588,6 +590,9 @@ def validation_workspace(
         )
         draw_list()
         draw_detail()
+        fixed.clear()
+        with fixed:
+            q04_panel(models, dataset_roots, get_drive, evaluation)
         draw_results(saved_key(selected) if selected else None)
 
     last_running = None

@@ -1,0 +1,200 @@
+"""서울 고정 평가셋의 실제 월 경계와 모형 간 표본 보존 검사."""
+
+import asyncio
+import json
+from pathlib import Path
+
+import duckdb
+import lightgbm as lgb
+import numpy as np
+import pytest
+from nicegui import ui
+from nicegui.testing.user_simulation import user_simulation
+
+from ai_backend.training.model_catalog import read_model_run
+from ai_backend.training.q04 import HORIZON, STATION, build_q04, dump, verify
+from ai_backend.training.q04_scoring import evaluate_q04, score_keys
+from ai_backend.ui.q04 import q04_panel
+
+
+@pytest.fixture
+def fixed(tmp_path):
+    station = tmp_path / STATION
+    station.parent.mkdir(parents=True)
+    station.write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny\n2025-01,2025-01-01,0001,60,127\n2025-07,2025-07-31,002,60,127\n",
+        encoding="utf8",
+    )
+    bike = station.parent.parent
+    rental = bike / "rental_10min"
+    inventory = bike / "inventory"
+    rental.mkdir()
+    inventory.mkdir()
+    with duckdb.connect() as db:
+        for month, start, n in [
+            ("05", "05-01", 1),
+            ("06", "06-24", 12),
+            ("07", "07-01", 3),
+            ("08", "08-01", 12),
+        ]:
+            extra = (
+                """UNION ALL SELECT '2',TIMESTAMP '2025-08-02' + i*INTERVAL '10 minutes',
+                1,1 FROM range(3) t(i)"""
+                if month == "08"
+                else ""
+            )
+            db.sql(f"""SELECT '1' station_no,TIMESTAMP '2025-{start}' + i*INTERVAL '10 minutes' bucket_start_kst,
+               1 rental_count,2 return_count FROM range({n}) t(i) {extra}""").write_parquet(
+                str(rental / f"2025-{month}.parquet")
+            )
+        for month, rows in [
+            (
+                "07",
+                "('07-01 00',5),('07-01 00',5),('07-01 01',6),('07-01 02',7),('07-01 03',9),('07-01 03',8),('07-31 23',8)",
+            ),
+            ("08", "('08-01 00',6),('08-01 01',9),('08-31 23',2),('09-01 00',7)"),
+        ]:
+            db.sql(f"""SELECT '1' station_no, ('2025-'||ts||':00')::TIMESTAMP observed_at_kst, stock_count
+                FROM (VALUES {rows}) t(ts,stock_count)""").write_parquet(
+                str(inventory / f"2025-{month}.parquet")
+            )
+    return build_q04(
+        tmp_path, tmp_path / "evaluation", train_start="2025-05", end="2025-08"
+    )
+
+
+def test_fixed_targets_and_inventory_are_independent(fixed):
+    meta = verify(fixed)
+    july = meta["files"]["2025-07"]
+    assert july["stock_conflicts"] == 1
+    assert july["counts"]["inventory_60"] == 3
+    assert july["counts"]["inventory_120"] == 2
+    # 6월 24일 00시와 01시의 완전한 두 시간은 각각 60분, 함께 120분 표본이다.
+    assert july["counts"]["inventory_common_60"] == 2
+    assert july["counts"]["inventory_common_120"] == 1
+    assert meta["files"]["2025-08"]["counts"]["inventory_60"] == 0
+    path = fixed / "2025-07" / "keys.parquet"
+    with duckdb.connect() as db:
+        rows = db.execute(
+            """SELECT target_rental_0_30,target_return_30_60,target_return_60_120,
+            actual_60,actual_120,net_60,net_120 FROM read_parquet(?)
+            WHERE prediction_at_kst IN ('2025-07-01 00:00','2025-07-31 23:00') ORDER BY prediction_at_kst""",
+            [str(path)],
+        ).fetchall()
+        assert rows == [
+            (3, None, None, 6, 7, 6, 12),
+            (None, None, 12, 6, 9, None, None),
+        ]
+        assert db.execute(
+            "SELECT DISTINCT station_no,usage_group FROM read_parquet(?)",
+            [str(fixed / "2025-08" / "keys.parquet")],
+        ).fetchall() == [("2", "unknown")]
+    with path.open("ab") as stream:
+        stream.write(b"modified")
+    with pytest.raises(ValueError, match="변경"):
+        verify(fixed)
+
+
+def saved_run(tmp_path, profile, partial):
+    # 실제 저장된 LightGBM 6개를 복원한다. 모델 측 정답 파일은 고정 평가에서 읽으면 안 된다.
+    folder = tmp_path / profile
+    folder.mkdir()
+    files = {key: key + ".txt" for key in HORIZON.targets}
+    model = lgb.train(
+        {"objective": "regression", "num_threads": 1, "verbosity": -1},
+        lgb.Dataset(np.zeros((40, 1)), label=np.ones(40), feature_name=["station_no"]),
+        num_boost_round=1,
+    )
+    for name in files.values():
+        model.save_model(str(folder / name))
+    dump(
+        folder / "manifest.json",
+        {
+            "profile": profile,
+            "models": files,
+            "max_minutes": 120,
+            "feature_columns": ["station_no"],
+            "categorical": ["station_no"],
+            "category_values": {"station_no": ["1", "2"]},
+            "training_months": ["2025-05"],
+            "validation_months": ["2025-07"],
+            "run_id": profile,
+            "target_basis": profile,
+        },
+    )
+    with duckdb.connect() as db:
+        for m in ("07", "08"):
+            dest = tmp_path / "sets" / profile / f"2025-{m}"
+            dest.mkdir(parents=True)
+            db.sql(f"""SELECT '1' station_no, TIMESTAMP '2025-{m}-01' + i*INTERVAL '1 hour' prediction_at_kst
+                FROM range({1 if partial else 2}) t(i)""").write_parquet(
+                str(dest / "features.parquet")
+            )
+            (dest / "targets.parquet").touch()
+    return read_model_run(folder, "로컬")
+
+
+def test_compare_uses_intersection_and_keeps_coverage(tmp_path, fixed, monkeypatch):
+    models = [
+        saved_run(tmp_path, "features-base", False),
+        saved_run(tmp_path, "features-base-estimated_zero_v2", True),
+    ]
+    result = evaluate_q04(fixed, models, tmp_path / "sets")
+    row = result["overall"]["inventory_60"]
+    assert row["eligible"] == 3
+    assert [row["methods"][m]["predicted"] for m in ("B01", "M1", "M2")] == [3, 2, 1]
+    assert all(x["samples"] == 1 and x["mae"] == 1 for x in row["methods"].values())
+    assert result["overall"]["inventory_common_60"]["methods"]["B02"]["mae"] == 5
+    assert result["overall"]["rental_0_30"]["methods"]["M1"]["mae"] == 2
+    assert result["overall"]["rental_0_60"]["methods"]["M1"]["samples"] == 0
+    assert (
+        json.loads(next((fixed / "scores").glob("*.json")).read_text(encoding="utf8"))[
+            "set_id"
+        ]
+        == fixed.name
+    )
+
+    monkeypatch.setattr("ai_backend.ui.q04.ROOT", fixed.parent)
+    places = {
+        str(tmp_path / HORIZON.dataset_folder): (
+            "로컬",
+            {m.profile: {"2025-07", "2025-08"} for m in models},
+        )
+    }
+
+    async def interact():
+        async with user_simulation(
+            lambda: q04_panel(models, places, lambda: None, None)
+        ) as user:
+            await user.open("/")
+            [panel] = user.find(
+                kind=ui.expansion, content="서울 Q04 · 공통 평가"
+            ).elements
+            with user:
+                panel.set_value(True)
+            [choice] = user.find(kind=ui.select, content="같이 채점할 모델").elements
+            assert set(choice.options) == {m.identity for m in models}
+            [table] = user.find(kind=ui.table).elements
+            assert [r["missing"] for r in table.rows] == [0, 1, 2]
+            [metric] = user.find(kind=ui.select, content="평가 항목").elements
+            with user:
+                metric.set_value("inventory_common_120")
+            [table] = user.find(kind=ui.table).elements
+            assert [r["model"] for r in table.rows] == ["B01", "M1", "M2", "B02"]
+
+    asyncio.run(interact())
+
+    duplicate = tmp_path / "duplicate.parquet"
+    with duckdb.connect() as db:
+        predictions = ", ".join(f"0.0 AS {key}" for key in HORIZON.targets)
+        db.sql(
+            f"SELECT '1' station_no, TIMESTAMP '2025-07-01' prediction_at_kst,{predictions} FROM range(2)"
+        ).write_parquet(str(duplicate))
+        with pytest.raises(ValueError, match="중복"):
+            score_keys(db, fixed / "2025-07/keys.parquet", [duplicate])
+
+
+def test_requires_complete_inputs(tmp_path: Path):
+    with pytest.raises(ValueError, match="입력 누락"):
+        build_q04(tmp_path, tmp_path / "evaluation")
+    assert not (tmp_path / "evaluation").exists()
