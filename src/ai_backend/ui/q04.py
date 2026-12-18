@@ -1,17 +1,23 @@
 """성능 검증 탭의 서울 Q04 고정 표본 생성·재채점·결과 조회."""
 
-import json
 from asyncio import shield
 from functools import partial
 from pathlib import Path
 
 import duckdb
 from lightgbm.basic import LightGBMError
-from nicegui import ui
+from nicegui import run, ui
 
 from ai_backend.training.model_catalog import model_labels
 from ai_backend.training.q04 import HORIZON, ROOT, build_q04
 from ai_backend.training.q04_scoring import evaluate_q04
+from ai_backend.training.q04_sharing import (
+    cache_set,
+    catalog,
+    publish_score,
+    publish_set,
+)
+from ai_backend.training.run_history import Operator
 
 LABELS = {
     "inventory_60": "60분 재고",
@@ -40,9 +46,46 @@ LABELS = {
 }
 
 
+def share(folder, drive, score_id=None, *, progress):
+    if score_id:
+        publish_score(folder, score_id, drive, progress=progress)
+    else:
+        publish_set(folder, drive, progress=progress)
+    return {"evaluation_id": score_id or folder.name}
+
+
+def auto_share(folder, drive, progress, report=None):
+    result = report or {"evaluation_id": folder.name}
+    if report and report["local_only"]:
+        result["record_warning"] = (
+            "공유 제한 또는 출처 미확인으로 로컬에만 저장했습니다."
+        )
+    elif drive:
+        try:
+            share(folder, drive, report and report["evaluation_id"], progress=progress)
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            AttributeError,
+            IndexError,
+        ) as exc:
+            result["record_warning"] = f"Drive 공유 실패 · {exc}"
+    return result
+
+
 def generate(drive, progress):
-    result = build_q04(drive, progress=progress)
-    return {"evaluation_id": result.name}
+    folder = build_q04(drive, output=ROOT, progress=progress)
+    return auto_share(folder, drive, progress)
+
+
+def rescore(set_id, drive, selected, location, operator, *, progress):
+    folder = cache_set(ROOT, set_id, drive, progress=progress)
+    report = evaluate_q04(
+        folder, selected, location, operator=operator, progress=progress
+    )
+    return auto_share(folder, drive, progress, report)
 
 
 def result_table(report):
@@ -110,12 +153,12 @@ def result_table(report):
     refresh()
 
 
-def q04_panel(models, roots, get_drive, evaluation):
+def q04_panel(models, roots, get_drive, evaluation, operator=None):
     with ui.expansion("서울 Q04 · 공통 평가", icon="fact_check").classes(
         "w-full dashboard-card"
     ) as panel:
         ui.label(
-            "2025년 7~12월 검증용 · 서울 120분 모델 전용 · 이 PC에만 저장"
+            "2025년 7~12월 검증용 · 서울 120분 모델 전용 · 공유 Drive의 평가셋을 선택하면 첫 채점 때 이 PC에 저장합니다."
         ).classes("subtle")
         ui.label(
             "모델별 학습 정답과 무관하게 거래 실측과 정각 재고로 다시 채점합니다. 독립 테스트와 구분됩니다."
@@ -125,37 +168,55 @@ def q04_panel(models, roots, get_drive, evaluation):
             .props("outline no-caps")
             .mark("q04-create")
         )
+        refresh = ui.button("평가셋·기록 새로고침", icon="refresh").props(
+            "flat no-caps"
+        )
         message = ui.label().classes("text-sm break-all")
         body = ui.column().classes("w-full")
 
-    def draw(preferred=None):
+    revision = 0
+
+    async def reload(preferred=None):
+        if body.is_deleted:
+            return
+        nonlocal revision
+        revision += 1
+        current = revision
+        drive = get_drive()
         body.clear()
-        folders = {
-            p.name: p
-            for p in sorted(ROOT.glob("seoul-q04-*"))
-            if (p / "manifest.json").is_file()
-        }
         with body:
+            ui.label("평가셋과 재채점 기록을 확인하고 있습니다.")
+        data = await run.io_bound(catalog, ROOT, drive)
+        if current != revision or body.is_deleted or not panel.value or data is None:
+            return
+        entries, warnings = data
+        body.clear()
+        with body:
+            for warning in warnings:
+                ui.label(warning).classes("text-amber-800 break-all")
+            folders = {
+                key: f"{key} · {' + '.join(sorted(entry.locations))}"
+                for key, entry in entries.items()
+            }
             if not folders:
                 ui.label(
-                    "대여소 기준판과 2025년 10분 실적, 7~12월 정각 재고가 필요합니다."
+                    "평가셋이 없습니다. 공유 Drive를 연결해 새로고침하거나 대여소 기준판, 2025년 10분 실적과 7~12월 정각 재고로 생성하세요."
                 )
                 return
             picker = ui.select(
-                list(folders),
+                folders,
                 value=preferred if preferred in folders else next(iter(folders)),
-                label="로컬 공통 평가셋",
+                label="Q04 공통 평가셋",
             ).classes("w-full")
             details = ui.column().classes("w-full")
 
         def show(last=None):
             details.clear()
-            folder = folders[picker.value]
+            entry = entries[picker.value]
+            folder = ROOT / picker.value
             with details:
                 try:
-                    meta = json.loads(
-                        (folder / "manifest.json").read_text(encoding="utf8")
-                    )
+                    meta = entry.meta
                     months = meta["months"]
                     stats = meta["files"]
                     counts = [stats[m]["counts"] for m in months]
@@ -165,6 +226,11 @@ def q04_panel(models, roots, get_drive, evaluation):
                 except (ValueError, KeyError, OSError, TypeError, IndexError):
                     ui.label("평가셋 명세를 읽지 못했습니다.")
                     return
+                if drive and "Drive" not in entry.locations:
+                    ui.button(
+                        "평가셋을 Drive에 공유",
+                        on_click=lambda: execute(partial(share, folder, drive)),
+                    ).props("outline no-caps")
                 places = {
                     k: v[0]
                     for k, v in roots.items()
@@ -204,7 +270,12 @@ def q04_panel(models, roots, get_drive, evaluation):
                             return
                         await execute(
                             partial(
-                                evaluate_q04, folder, selected, Path(location.value)
+                                rescore,
+                                folder.name,
+                                drive,
+                                selected,
+                                Path(location.value),
+                                operator,
                             ),
                             folder.name,
                         )
@@ -213,18 +284,21 @@ def q04_panel(models, roots, get_drive, evaluation):
                 ui.label(
                     "평가 시작 월 전에 학습을 끝냈고 선택한 위치에 같은 조합의 평가 월 피처가 모두 있는 모델만 표시됩니다."
                 ).classes("subtle")
-                history = {
-                    p.stem: p
-                    for p in sorted(
-                        (folder / "scores").glob("q04-*.json"),
-                        key=lambda p: p.stat().st_mtime,
-                        reverse=True,
+                history = {}
+                for key, report in sorted(
+                    entry.reports.items(),
+                    key=lambda item: str(item[1].get("created_at")),
+                    reverse=True,
+                ):
+                    source = "Drive" if key in entry.published else "로컬"
+                    who = Operator.from_manifest(report).label
+                    history[key] = (
+                        f"{report.get('created_at', '')[:16]} · {who} · {key} · {source}"
                     )
-                }
                 if not history:
                     return
                 logs = ui.select(
-                    list(history),
+                    history,
                     value=last if last in history else next(iter(history)),
                     label="Q04 재채점 기록",
                 ).classes("w-full")
@@ -232,15 +306,21 @@ def q04_panel(models, roots, get_drive, evaluation):
 
                 def open_report():
                     table.clear()
+                    key = logs.value
+                    report = entry.reports[key]
                     with table:
+                        if report.get("local_only") is not False:
+                            ui.label("로컬 전용 · 공유 제한 또는 출처 미확인")
+                        elif drive and key not in entry.published:
+                            ui.button(
+                                "결과를 Drive에 공유",
+                                on_click=lambda: execute(
+                                    partial(share, folder, drive, key), folder.name
+                                ),
+                            ).props("outline no-caps")
                         try:
-                            report = json.loads(
-                                history[logs.value].read_text(encoding="utf8")
-                            )
-                            if report["set_id"] != folder.name:
-                                raise ValueError
                             result_table(report)
-                        except (ValueError, TypeError, KeyError, OSError):
+                        except (ValueError, TypeError, KeyError, AttributeError):
                             ui.label("평가셋과 기록을 확인하세요.")
 
                 logs.on_value_change(open_report)
@@ -261,9 +341,12 @@ def q04_panel(models, roots, get_drive, evaluation):
         try:
             result = await shield(task)
             value = result["evaluation_id"]
-            message.set_text(f"완료 · {value}")
+            if message.is_deleted:
+                return
+            warning = result.get("record_warning", "")
+            message.set_text(f"완료 · {value} · {warning or '저장됨'}")
             preferred_run[0] = value if folder else None
-            draw(folder or value)
+            await reload(folder or value)
         except (
             OSError,
             ValueError,
@@ -286,4 +369,5 @@ def q04_panel(models, roots, get_drive, evaluation):
         await execute(partial(generate, drive))
 
     create.on_click(generate_set)
-    panel.on_value_change(lambda e: draw() if e.value else body.clear())
+    refresh.on_click(lambda: reload())
+    panel.on_value_change(lambda e: reload() if e.value else body.clear())

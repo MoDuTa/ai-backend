@@ -17,6 +17,7 @@ from ai_backend.features.monthly_inputs import station_query
 from ai_backend.features.registry import TARGET_EVIDENCE_FILES
 from ai_backend.features.rental_windows import load_counts
 from ai_backend.local_job import local_job
+from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.training.build_targets import write_recorded_targets
 from ai_backend.training.inventory_benchmarks import PERIODS, load_history
 from ai_backend.training.model_c_data import month_end
@@ -366,7 +367,7 @@ def build_q04(
         if final.exists():
             verify(final)
         else:
-            folder.rename(final)
+            commit_directory(folder, final)
         return final
 
 
@@ -378,7 +379,7 @@ def identity(meta):
     )
 
 
-def verify(folder):
+def read_manifest(folder):
     meta = json.loads((folder / "manifest.json").read_text(encoding="utf8"))
     if (
         meta["version"] != VERSION
@@ -396,7 +397,12 @@ def verify(folder):
         or meta["periods"] != {k: list(v) for k, v in PERIODS.items()}
     ):
         raise ValueError("Q04 평가 기간 또는 실측 기준이 올바르지 않습니다.")
-    for month in months:
+    return meta
+
+
+def verify(folder):
+    meta = read_manifest(folder)
+    for month in meta["months"]:
         monthly = json.loads(
             (folder / month / "manifest.json").read_text(encoding="utf8")
         )

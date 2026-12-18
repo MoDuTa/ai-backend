@@ -14,7 +14,14 @@ from nicegui.testing.user_simulation import user_simulation
 from ai_backend.training.model_catalog import read_model_run
 from ai_backend.training.q04 import HORIZON, STATION, build_q04, dump, verify
 from ai_backend.training.q04_scoring import evaluate_q04, score_keys
-from ai_backend.ui.q04 import q04_panel
+from ai_backend.training.q04_sharing import (
+    cache_set,
+    catalog,
+    publish_score,
+    publish_set,
+)
+from ai_backend.training.run_history import Operator
+from ai_backend.ui.q04 import auto_share, q04_panel, rescore, share
 
 
 @pytest.fixture
@@ -140,6 +147,7 @@ def test_compare_uses_intersection_and_keeps_coverage(tmp_path, fixed, monkeypat
         saved_run(tmp_path, "features-base-estimated_zero_v2", True),
     ]
     result = evaluate_q04(fixed, models, tmp_path / "sets")
+    assert result["local_only"]  # 이전 피처에 출처를 확인할 명세가 없다.
     row = result["overall"]["inventory_60"]
     assert row["eligible"] == 3
     assert [row["methods"][m]["predicted"] for m in ("B01", "M1", "M2")] == [3, 2, 1]
@@ -172,6 +180,7 @@ def test_compare_uses_intersection_and_keeps_coverage(tmp_path, fixed, monkeypat
             ).elements
             with user:
                 panel.set_value(True)
+            await user.should_see("같이 채점할 모델")
             [choice] = user.find(kind=ui.select, content="같이 채점할 모델").elements
             assert set(choice.options) == {m.identity for m in models}
             [table] = user.find(kind=ui.table).elements
@@ -198,3 +207,120 @@ def test_requires_complete_inputs(tmp_path: Path):
     with pytest.raises(ValueError, match="입력 누락"):
         build_q04(tmp_path, tmp_path / "evaluation")
     assert not (tmp_path / "evaluation").exists()
+
+
+def test_drive_set_roundtrip_and_no_overwrite(fixed, tmp_path):
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    (fixed / "scores").mkdir()
+    (fixed / "scores" / "private.json").write_text("{}")
+    (fixed / "2025-07" / "scratch.csv").touch()
+    shared = publish_set(fixed, drive)
+    assert shared == drive / "evaluation/seoul" / fixed.name
+    assert len([p for p in shared.rglob("*") if p.is_file()]) == 5
+    assert not (shared / "scores").exists()
+    entries, warnings = catalog(fixed.parent, drive)
+    assert not warnings and entries[fixed.name].locations == {"Drive", "로컬"}
+    cache = tmp_path / "other"
+    copied = cache_set(cache, fixed.name, drive)
+    assert verify(copied) == verify(fixed)
+    assert cache_set(cache, fixed.name, None) == copied
+    assert publish_set(fixed, drive) == shared
+    bad = shared / "2025-07/keys.parquet"
+    bad.write_bytes(b"invalid")
+    with pytest.raises(ValueError, match="변경"):
+        publish_set(fixed, drive)
+    assert bad.read_bytes() == b"invalid"
+    with pytest.raises(ValueError, match="변경"):
+        cache_set(tmp_path / "third", fixed.name, drive)
+    assert not (tmp_path / "third" / fixed.name).exists()
+    with pytest.raises(ValueError):
+        cache_set(cache, "../other", drive)
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_rescore_from_drive_and_view_on_another_pc(
+    tmp_path, fixed, monkeypatch, private
+):
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    shared = publish_set(fixed, drive)
+    model = saved_run(tmp_path, "features-srtm_elevation", False)
+    sets = tmp_path / "sets"
+    for month in ("2025-07", "2025-08"):
+        dest = sets / model.profile / month
+        dump(
+            dest / "manifest.json",
+            {"feature_groups": ["srtm_elevation"], "local_only": private},
+        )
+        with duckdb.connect() as db:
+            db.sql("SELECT 1 AS unused").write_parquet(str(dest / "targets.parquet"))
+    root = tmp_path / "scorer"
+    monkeypatch.setattr("ai_backend.ui.q04.ROOT", root)
+    result = rescore(
+        fixed.name, drive, [model], sets, Operator("tester"), progress=print
+    )
+    assert result["local_only"] is private
+    key = result["evaluation_id"]
+    score = root / fixed.name / "scores" / f"{key}.json"
+    assert score.exists() and result["operator_id"] == "tester"
+    remote = shared / "scores" / score.name
+    if private:
+        assert "record_warning" in result and not remote.exists()
+        with pytest.raises(ValueError, match="로컬 전용"):
+            publish_score(root / fixed.name, key, drive)
+        return
+    assert remote.read_bytes() == score.read_bytes()
+    assert publish_score(root / fixed.name, key, drive) == remote
+    reviewer = tmp_path / "reviewer"
+    monkeypatch.setattr("ai_backend.ui.q04.ROOT", reviewer)
+
+    async def view():
+        async with user_simulation(
+            lambda: q04_panel([], {}, lambda: drive, None)
+        ) as user:
+            await user.open("/")
+            [panel] = user.find(
+                kind=ui.expansion, content="서울 Q04 · 공통 평가"
+            ).elements
+            with user:
+                panel.set_value(True)
+            await user.should_see("Q04 재채점 기록")
+            [logs] = user.find(kind=ui.select, content="Q04 재채점 기록").elements
+            assert "tester" in logs.options[key] and "Drive" in logs.options[key]
+            [table] = user.find(kind=ui.table).elements
+            assert table.rows[1]["model"] == "M1"
+            assert not reviewer.exists()
+
+    asyncio.run(view())
+    remote.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="보존"):
+        publish_score(root / fixed.name, key, drive)
+    entries, warnings = catalog(root, drive)
+    assert warnings and key not in entries[fixed.name].published
+    assert remote.read_bytes() == b"{}"
+
+
+def test_offline_publication_can_retry(fixed, tmp_path, monkeypatch):
+    offline = tmp_path / "offline"
+    result = auto_share(fixed, offline, print)
+    assert "record_warning" in result and not offline.exists()
+    entries, warnings = catalog(fixed.parent, offline)
+    assert warnings and entries[fixed.name].locations == {"로컬"}
+    offline.mkdir()
+    rename = Path.rename
+    attempts = []
+
+    def temporarily_locked(source, target):
+        attempts.append(target)
+        if len(attempts) == 1:
+            error = PermissionError("Windows 폴더 잠금")
+            error.winerror = 5
+            raise error
+        return rename(source, target)
+
+    monkeypatch.setattr(Path, "rename", temporarily_locked)
+    assert share(fixed, offline, progress=print)["evaluation_id"] == fixed.name
+    assert len(attempts) >= 2
+    entries, warnings = catalog(fixed.parent, offline)
+    assert not warnings and "Drive" in entries[fixed.name].locations

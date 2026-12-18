@@ -592,7 +592,7 @@ def validation_workspace(
         draw_detail()
         fixed.clear()
         with fixed:
-            q04_panel(models, dataset_roots, get_drive, evaluation)
+            q04_panel(models, dataset_roots, get_drive, evaluation, operator)
         draw_results(saved_key(selected) if selected else None)
 
     last_running = None

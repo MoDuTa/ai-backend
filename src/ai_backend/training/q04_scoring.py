@@ -17,6 +17,7 @@ from ai_backend.features.profile_versions import (
     LEGACY_ESTIMATED_SUFFIX,
     LEGACY_ESTIMATED_TARGET_BASIS,
 )
+from ai_backend.features.sharing_policy import input_local_only, run_local_only
 from ai_backend.local_job import local_job
 from ai_backend.scratch import scratch_root
 from ai_backend.training.evaluate_model_c import (
@@ -28,6 +29,7 @@ from ai_backend.training.inventory_benchmarks import StockErrors
 from ai_backend.training.model_c_data import feature_columns
 from ai_backend.training.model_c_metrics import cache_predictions
 from ai_backend.training.q04 import HORIZON, KEYS, PERIODS, dump, verify
+from ai_backend.training.run_history import Operator
 
 
 class Scores:
@@ -183,13 +185,24 @@ def _predict(db, model, source, folder):
 
 
 @local_job()
-def evaluate_q04(folder: Path, runs, location: Path, *, progress=print):
+def evaluate_q04(
+    folder: Path,
+    runs,
+    location: Path,
+    *,
+    operator: Operator | None = None,
+    progress=print,
+):
     meta = verify(folder)
     months = meta["months"]
     if not runs or len({r.identity for r in runs}) != len(runs):
         raise ValueError("서로 다른 모델을 선택하세요.")
     sources = output_profiles(location)
+    operator = operator or Operator.configured()
     report = {
+        "operator_id": operator.id,
+        "operator_name": operator.name,
+        "local_only": bool(meta.get("local_only")),
         "evaluation_id": "q04-" + uuid4().hex[:12],
         "set_id": meta["id"],
         "created_at": datetime.now().astimezone().isoformat(),
@@ -221,6 +234,8 @@ def evaluate_q04(folder: Path, runs, location: Path, *, progress=print):
             )
             key = f"M{i + 1}"
             models.append(snapshot_model(run, scratch / key))
+            if run_local_only(run.manifest) or run_local_only(models[-1].manifest):
+                report["local_only"] = True
             report["models"][key] = {
                 "run": run.version,
                 "identity": run.identity,
@@ -248,9 +263,11 @@ def evaluate_q04(folder: Path, runs, location: Path, *, progress=print):
                     progress(f"{month} · {key} 대여·반납 예측")
                     dest = Path(work) / key
                     dest.mkdir()
-                    pred, digest = _predict(
-                        db, model, sources[model.profile][month][0], dest
-                    )
+                    source = sources[model.profile][month][0]
+                    # 결과 공유 여부만 검사한다. 채점 정답은 항상 고정한 Q04에서 읽는다.
+                    if not report["local_only"] and input_local_only(source.parent):
+                        report["local_only"] = True
+                    pred, digest = _predict(db, model, source, dest)
                     predictions.append(pred)
                     report["models"][key]["feature_sha256"][month] = digest
                     (dest / "input.parquet").unlink()
