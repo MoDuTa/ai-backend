@@ -1313,7 +1313,7 @@ GitHub Actions의 **실시간 재고 및 날씨 수집**에서 수동 실행할 
 | 실행 항목 | 한국 시각의 실행 계획 | MoDuTa-Realtime 안의 상대 경로 |
 | --- | --- | --- |
 | inventory | 매시 03·13·23·33·43·53분 | `{seoul,daejeon}/inventory/YYYY-MM-DD/HHmm.json.gz` |
-| rental_history | 매시 02·12·22·32·42·52분 | `seoul/rental_history/수집일/HHmm/대여일_HH.json.gz` 및 `수집일/backfill/대여일_HH.json.gz` |
+| rental_history | 매시 02·12·22·32·42·52분 | `seoul/rental_history/수집일/HHmm/대여일_HH.json.gz` 및 `수집일/backfill/대여일_HH.json.gz`, 보완 시 `backfill-1/`·`backfill-2/` |
 | weather | 매시 52분 | `weather/{observation,ultra_short_forecast}/YYYY-MM-DD/HHMM/nx_ny.json.gz` |
 | forecast | 02·05·08·11·14·17·20·23시 22분 | `weather/short_forecast/YYYY-MM-DD/HHMM/nx_ny.json.gz` |
 | daily | 매일 00:20 | `{seoul,daejeon}/station_info/YYYY-MM-DD.json.gz`, `seoul/hourly_inventory/YYYY-MM-DD/HH00.json.gz` |
@@ -1322,7 +1322,7 @@ GitHub Actions의 **실시간 재고 및 날씨 수집**에서 수동 실행할 
 - [서울 정각 이력](https://data.seoul.go.kr/dataList/OA-20447/A/1/datasetView.do)은 최근 7개 달력일에서 실행 시점보다 3시간 이상 지난 정각 중 누락된 파일을 수집합니다. 실시간 재고 파일명은 실제 실행 시각을 10분 단위로 내린 값입니다. 관측 지연을 확인할 때 원본 각 페이지의 `collected_at`을 사용합니다. 재고 차이를 실제 대여·반납 이벤트로 처리하지 않습니다.
 - **서울 API 전송 보안** — 건별 대여이력은 실시간 재고와 같은 서울시 공식 주소 HTTP 8088을 사용합니다. 별도 포트 설정 없이 예약과 수동 수집이 실행됩니다. 요청 경로의 인증키와 응답 데이터가 네트워크에서 노출되거나 변조될 수 있습니다. 대여이력 수집기는 리다이렉트를 차단하고 요청 URL과 응답 오류 원문을 로그에 남기지 않습니다. 이 조치로 전송 구간이 암호화되지는 않습니다.
 - **병합 후 확인** — Actions의 실시간 재고 및 날씨 수집에서 develop 브랜치와 rental_history 항목을 선택해 실행합니다. Drive에서 해당 회차의 세 시간대 파일과 응답 건수를 확인하고, Pages 게시 후 자동 수집 현황과 대조합니다. 응답이 비어 있으면 이후 회차와 전날 보정 결과를 함께 확인합니다.
-- [서울 건별 대여이력](https://data.seoul.go.kr/dataList/OA-15182/A/1/datasetView.do)은 기존 `SEOUL_API_KEY`로 `tbCycleRentData`를 대여 시각별로 조회합니다. 대여일 표기는 `YYYYMMDD`, 수집일은 KST `YYYY-MM-DD`입니다. 매 회차 현재와 직전 두 시간을 다시 읽습니다. 04시부터 전날 24시간을 한 번 더 수집하며 이후 실행은 빠진 보정 파일만 채웁니다. 보정본도 수신 당시의 잠정치입니다.
+- [서울 건별 대여이력](https://data.seoul.go.kr/dataList/OA-15182/A/1/datasetView.do)은 기존 `SEOUL_API_KEY`로 `tbCycleRentData`를 대여 시각별로 조회합니다. 대여일 표기는 `YYYYMMDD`, 수집일은 KST `YYYY-MM-DD`입니다. 매 회차 현재와 직전 두 시간을 다시 읽습니다. 04시부터 전날 24시간을 수집하며 같은 날 후속 회차에서 빠진 시간대를 채우고 부분 수집된 시간대를 보완합니다. 보정본도 수신 당시의 잠정치입니다.
 - GitHub 예약과 별도로 cron-job.org를 쓰려면 병합 후 기존 `collect-realtime.yml` 호출을 복제해 `2-52/10 * * * *`와 `{"ref":"develop","inputs":{"kind":"rental_history"}}`를 지정합니다. 재고와 다른 실행 그룹에서 처리하고 같은 회차의 기존 파일은 건너뜁니다. 페이지 누락, 응답 오류, 전체 행 검증 실패 시 해당 시간 전체를 최대 두 번 더 조회합니다. 한 회차의 수집 예산은 7분입니다.
 - [기상청 실황·예보](https://www.data.go.kr/data/15084084/openapi.do)는 서울·대전 대여소 매핑의 `distinct_needed_cells.csv`에서 확인한 좌표를 [격자 목록](src/ai_backend/collection/grids.csv)에 보관합니다. 두 지역에 같은 좌표가 있으면 한 번만 조회합니다. 발표 후 대기 시간은 실황 40분, 초단기예보 45분, 단기예보 15분입니다. 학습 입력은 예측 당시 수신한 회차를 사용하며, 예보 대상 시각과 발표 시각을 분리합니다.
 - 필요한 저장소 Secrets는 `RCLONE_CONFIG`, `SEOUL_API_KEY`, `TASHU_API_KEY`, `DATA_GO_KR_API_KEY`입니다. 기상청 공공데이터포털 서비스와 전국 API는 `DATA_GO_KR_API_KEY`를 사용합니다. 기상청은 53격자 기준 하루 2,968호출(상품·격자당 1페이지, 재시도 제외)을 계획합니다. 서울시 원본은 제공 기관의 HTTP 8088 엔드포인트를 사용합니다.
@@ -1344,8 +1344,15 @@ uv run --locked python -m ai_backend.preprocessing.realtime_month data/realtime 
 - **페이지 조회** — 다음 시작 번호는 필터링 전 행 수로 계산합니다. 매 페이지에서 해당 응답이 밝힌 총건수와 받은 행 수를 대조합니다. 조회 도중 총건수가 늘어도 최초 총건수에 해당하는 마지막 페이지까지만 읽고 그 페이지의 새 행까지 포함합니다. 감소 시 최신 끝에서 멈춥니다. 조회 중 순서가 바뀌거나 범위 밖으로 밀린 거래가 있을 수 있으므로 다음 회차 및 전날 보정본과 함께 확인합니다.
 - **중복 처리** — 자전거 ID·대여 시각·대여소 번호가 같으면 한 건을 저장합니다. 뒤쪽 페이지에서 반납이 확인되면 대여 최초 수신 시각을 유지하고 반납 확인 시각은 해당 페이지에서 가져옵니다. 같은 조회에서 반납 시각이나 장소가 충돌하면 대여만 남기고 반납은 미확정으로 둡니다.
 - **원본 확인** — 각 페이지의 `response.reported_total`은 API가 알린 총건수, `raw_rows`는 해당 페이지 수신 행 수, `total`은 파일 전체의 저장 거래 수입니다. 첫 페이지의 `response.quality`에는 시간대별 집계가 들어갑니다. 수신 행 수는 저장 거래 수와 오류 제외 행 수, 중복 행 수의 합입니다.
-- **실행 보고서** — Drive의 `metadata/runs/rental_history/YYYY-MM-DD/<실행 ID>-<시도>.json`에서 `collection_summary.rental_quality`를 파일별로 확인합니다. `rejected_by_reason`은 고정된 사유별 제외 건수입니다. 전부 무효인 시간대도 마지막 검증 결과를 남기고 기존 파일로 건너뛴 시간대는 다시 세지 않습니다.
+- **실행 보고서** — Drive의 `metadata/runs/rental_history/YYYY-MM-DD/<실행 ID>-<시도>.json`에서 `collection_summary.rental_quality`를 파일별로 확인합니다. `rejected_by_reason`은 고정된 사유별 제외 건수입니다. 마지막 시도에서 전부 무효인 시간대도 검증 결과를 남깁니다. 기존 파일의 거래 행은 신규 저장 행 수에서 제외합니다.
 - **자동 수집 현황** — 파일 확보 수와 함께 오류 제외(`invalid_rows`), 중복(`duplicate_rows`), 반납 충돌 거래(`return_conflicts`), 페이지 간 총건수 변경 횟수(`total_changes`)를 확인합니다. 반납 충돌은 중복 통계와 겹칠 수 있습니다. 성공한 회차도 이 수치가 있으면 품질을 확인하세요. 파일 확보 여부만으로 실제 거래의 완전성이나 이용량 0건을 판단할 수 없습니다.
+
+#### 부분 보정본과 보고서 재시도
+
+1. **전날 보정** — 저장된 거래 중 오류 행 제외, 반납 충돌, 총건수 변동 중 하나라도 있으면 이후 회차에 해당 대여 시간대를 다시 조회합니다. 단순 중복만 있으면 재조회하지 않습니다. 첫 파일을 보존하고 순서대로 `backfill-1/`, `backfill-2/`에 저장합니다. 정상 결과를 얻으면 멈춥니다. 보완 회차 안의 재시도를 모두 소진한 실패도 1회로 세며 시간 부족으로 시작하지 못한 요청은 차감하지 않습니다. 횟수 제한은 원본과 상태 파일이 Drive에 반영된 경우에 적용됩니다.
+2. **게시 확인** — Actions는 원본 업로드, 실행 결과 기록, 보고서 게시가 모두 성공한 뒤 `metadata/rental_history/수집일/회차/대여일_HH.*.json`에 상태를 남깁니다. `partial`은 보완 대상, `failed`는 실패한 보완 시도, `reported`는 보고가 끝난 보정본 또는 경고가 있는 최근 파일입니다. 정상 최근 파일은 별도 상태를 남기지 않습니다.
+3. **보고서만 누락** — 다음 실행 계획에 같은 원본이 있으면 게시 확인이 없는 파일만 별도로 받아 검증된 품질 건수를 이번 실행에 반영합니다. `quality_restored`에 복구한 경로, `quality_unavailable`에 읽지 못했거나 품질 필드가 없는 경로를 남깁니다. 새 조회와 복구 경고가 함께 기록될 수 있습니다. 보고서 게시 뒤 상태 파일만 누락되면 경고가 다시 나타날 수 있으므로 파일별 경로로 대조하세요.
+4. **과거 회차** — 최근 세 시간대의 저장 경로는 10분마다 바뀝니다. 이미 계획에서 빠진 회차나 최초 실행 ID의 보고서가 필요하면 Actions의 `collection-reports-…` 보관본에서 실행 ID·날짜·내용을 확인하고 Drive의 원래 보고서 경로에 누락본만 복원합니다. 원본만으로 최초 실행의 시작·종료 시각과 모든 실패 사유를 재구성할 수 없습니다.
 
 ### 서울 건별 대여이력 중복 제거와 수신 지연 분석
 
@@ -1357,9 +1364,17 @@ uv run --locked python -m ai_backend.preprocessing.rental_history_month data/rea
 
 - 파일 교체가 중단되면 [중단된 정제 게시 복구](#중단된-정제-게시-복구) 절차에 따라 `uv run --locked python -m ai_backend.preprocessing.publication --inspect data/realtime_processed/seoul/rental_history`로 복구할 파일 두 개를 확인합니다. 확인한 64자리 값을 `$expected`에 담아 `uv run --locked python -m ai_backend.preprocessing.rental_history_month --recover 2026-12 --output data/realtime_processed --expect "$expected"`로 해당 월의 두 결과를 이전 상태로 되돌립니다. 원본을 읽지 않으며 새 결과를 게시하지 않습니다. 미완료 기록이 없으면 `recovered`가 `false`입니다. 다른 달의 게시 기록이 있으면 그 달을 지정하세요. 복구 후 원본 오류를 바로잡고 다시 정제합니다.
 - 출력은 `data/realtime_processed/seoul/rental_history/2026-12.parquet`과 `2026-12.delays.json`입니다. 새 스냅샷을 합쳐 다시 만들 때는 전체 원본을 유지하고 `--overwrite`를 붙입니다. 일부 날짜만 있어도 실행되므로 `snapshots`와 `rental_hours`로 입력 범위를 확인합니다.
-- 자전거 ID·대여 시각·대여소 번호가 같은 거래는 한 행으로 합칩니다. 반납 정보가 있으면 우선하며, 같은 거래에 서로 다른 반납 시각·장소가 있으면 중단합니다. `collected_at`은 선택된 행의 페이지 수신 시각입니다. 성별·생년·사용자 구분은 저장하지 않습니다.
+- 자전거 ID·대여 시각·대여소 번호가 같은 거래는 한 행으로 합칩니다. 확인된 반납을 우선합니다. 여러 파일의 반납 시각이나 장소가 충돌하면 해당 거래의 최초 대여 수신 시각은 보존하고 반납 시각·장소·최초 수신 시각·지연·이용 시간·거리를 비웁니다. 이후 회차가 일치해도 충돌은 유지합니다. 페이지 누락 등 구조 오류는 여전히 게시를 중단합니다. `collected_at`은 선택된 행의 페이지 수신 시각입니다. 성별·생년·사용자 구분은 저장하지 않습니다.
 - `rent_first_seen_at`과 `return_first_seen_at`은 해당 정보를 처음 확인한 페이지의 수신 시각(KST)입니다. 예측 시점까지 확인된 이벤트만 각각 사용합니다. 반납 장소·이용 시간·거리는 반납 확인 전에는 사용하지 않습니다. 월초 반납을 집계할 때는 전월 대여분도 읽습니다.
 - 지연은 최초 수신 시각에서 실제 대여 또는 반납 시각을 뺀 초 단위 값입니다. 보고서는 대여와 반납별 표본 수, 중앙값, 95백분위수, 600초 이내 수신 건수·비율을 표시합니다. 반납 미확인 건은 `pending_returns`로 따로 세고 반납 지연 계산에서 제외합니다. 수신 지연에는 수집 주기와 누락 영향도 포함됩니다. 10분 이내 수신율만으로 모든 거래의 확보 여부를 판단할 수 없습니다.
+
+월별 `return_conflicts`는 파일 간 충돌이 있는 고유 거래 수이며 `pending_returns`에 포함됩니다. 수집 보고서의 같은 이름은 한 번의 조회 안에서 발생한 충돌 건수입니다. 두 값을 합산하지 않습니다.
+
+#### 서울 대여이력 배포와 롤백 점검
+
+- **배포 순서** — 먼저 월별 변환기가 앞 페이지의 `rent_first_seen_at`을 읽는지, Pages 게시기가 `invalid_rows`·`duplicate_rows`·`return_conflicts`·`total_changes`를 공개하고 다시 읽는지 확인합니다. 이후 같은 버전의 수집기와 Actions 설정을 적용합니다. 원본 스키마 버전 1만으로는 호환 여부를 알 수 없습니다. 롤백 시에는 새 파일을 읽을 수 있는 변환기와 게시기를 유지하거나 변환과 게시를 일시 중지합니다.
+- **대여 지연 복구** — 구버전 변환기가 뒤 페이지의 반납 수신 시각을 최초 대여 수신 시각으로 사용했을 수 있습니다. 해당 월의 기존 출력 두 개를 백업하고 다음 달 1일 보완본까지 포함한 전체 원본으로 위 변환 명령을 새 출력 폴더에서 실행합니다. 중복 거래의 최초 수신 시각, 스냅샷 수, 지연 표본을 대조한 뒤 기존 출력 경로에 `--overwrite`로 재생성합니다. `--recover`는 중단된 게시에만 사용합니다.
+- **Pages 경고 복구** — 구버전 게시기가 품질 항목을 제거했어도 기존 실행 ID는 조회를 건너뜁니다. 날짜만 지정해 재게시해도 복원되지 않습니다. `collection-status-data`의 현재 커밋을 보관하고 별도 작업 사본의 `status/YYYY-MM-DD.json`에서 Drive 보고서가 온전한 대상 ID만 `rental_runs`에서 제외합니다. 게시 워크플로우와 같은 Drive 조회 환경에서 새 `python -m ai_backend.collection.publish_status --archive <사본의 status 경로> --date YYYY-MM-DD`를 실행합니다. 자정 경계라면 다음 날도 순서대로 재집계해 `rental_carryover`를 대조합니다. 실행 ID가 모두 유지되고 네 품질 건수가 Drive와 일치하며 공개 금지 정보가 없는지 확인합니다. 오늘·어제도 함께 갱신되므로 복구 대상만 최신 이력에 반영하고 Pages를 다시 게시합니다. 원본 실행 보고서 전체를 공개 저장소에 복사하지 않습니다.
 
 ### 수집 실행 이력과 일일 재고 누락 확인
 
