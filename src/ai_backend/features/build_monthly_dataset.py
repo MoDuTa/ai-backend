@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
-from ai_backend.duckdb_config import monthly_config, station_batch_size
+from ai_backend.duckdb_config import monthly_config
 from ai_backend.features import daejeon_monthly, local_data
 from ai_backend.features.custom_features import stage_custom_feature
 from ai_backend.features.data_versions import (
@@ -32,7 +32,6 @@ from ai_backend.features.monthly_inputs import (
     CAPACITY_JOIN,
     PRESSURE_RELEASE,
     SRTM_JOIN,
-    STATION_SNAPSHOTS_SQL,
     TRANSIT_HISTORY_DAYS,
     WEATHER_LAG_MINUTES,
     MonthInputs,
@@ -69,6 +68,7 @@ from ai_backend.features.seoul_weather import (
     stage_weather_fills,
 )
 from ai_backend.features.sharing_policy import srtm_local_only
+from ai_backend.features.station_batches import write_station_batches
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.neighbor_usage_nd import (
     nd_coverage,
@@ -144,7 +144,28 @@ def write_features(
         "(hour(t.prediction_at_kst)*6 + minute(t.prediction_at_kst)//10)::UTINYINT AS slot_10min",
     ]
     joins = []
-    query_params = [str(files["stations"][0]), start, end]
+    query_params = []
+    # 한 달에 적용된 기준판과 시각은 배치마다 바뀌지 않는다. 기준판 선택은
+    # 대여소를 나누기 전에 월 전체에 적용해 게시일 다음 날 규칙을 유지한다.
+    station_sql = station_query(coordinates="srtm_elevation" in selected)
+    station_file = str(files["stations"][0])
+    db.execute(
+        "CREATE TEMP TABLE monthly_slots AS " + station_sql + f"""
+        , slots AS (
+            SELECT t AS prediction_at_kst, t::DATE AS day,
+                   date_trunc('hour',t) - INTERVAL '{WEATHER_LAG_MINUTES} minutes' AS observation_hour
+            FROM range(?::TIMESTAMP, ?::TIMESTAMP, INTERVAL '10 minutes') AS time_grid(t)
+        )
+        SELECT slots.*, snapshots.snapshot_month, snapshots.available_on
+        FROM slots ASOF JOIN snapshots ON slots.day >= snapshots.available_on
+        """, [station_file, start, end],
+    )
+    db.execute(
+        "CREATE TEMP TABLE monthly_stations AS " + station_sql + """
+        SELECT * FROM stations WHERE nullif(station_no, '') IS NOT NULL
+        AND snapshot_month IN (SELECT snapshot_month FROM monthly_slots)
+        """, [station_file],
+    )
     if "month" in selected:
         columns.append("month(t.day)::UTINYINT AS month_of_year")
     if "season" in selected:
@@ -299,51 +320,26 @@ def write_features(
         joins.append(join)
         columns.extend(values)
 
-    query = (
-        station_query(coordinates="srtm_elevation" in selected)
-        + f"""
-        , slots AS (
-            SELECT t AS prediction_at_kst, t::DATE AS day,
-                   date_trunc('hour',t) - INTERVAL '{WEATHER_LAG_MINUTES} minutes' AS observation_hour
-            FROM range(?::TIMESTAMP, ?::TIMESTAMP, INTERVAL '10 minutes') AS time_grid(t)
-        ), as_of_slots AS (
-            SELECT slots.*, snapshots.snapshot_month, snapshots.available_on
-            FROM slots ASOF JOIN snapshots ON slots.day >= snapshots.available_on
-        )
+    query = f"""
         SELECT {", ".join(columns)}
-        FROM as_of_slots t JOIN stations s USING (snapshot_month)
+        FROM monthly_slots t JOIN monthly_stations s USING (snapshot_month)
         {" ".join(joins)}
-        WHERE nullif(s.station_no, '') IS NOT NULL
-        """
-    )
-    order = " ORDER BY s.station_no, t.prediction_at_kst"
-    # 대여소의 시계열을 나누지 않고 번호순으로 월 전체를 한 파일에 이어 쓴다.
-    # 최근 이용량 없이 기상만 선택한 경우도 전체 월을 한꺼번에 정렬하지 않는다.
-    numbers = db.execute(
-        STATION_SNAPSHOTS_SQL
-        + "SELECT DISTINCT station_no FROM stations WHERE nullif(station_no, '') IS NOT NULL ORDER BY 1",
-        [query_params[0]],
-    ).fetchall()
-    if not numbers:
+        WHERE s.station_no BETWEEN ? AND ?
+        ORDER BY s.station_no, t.prediction_at_kst
+    """
+    stations = [row[0] for row in db.execute(
+        "SELECT DISTINCT station_no FROM monthly_stations ORDER BY 1"
+    ).fetchall()]
+    if not stations:
         raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
-    batch_size = station_batch_size()
     bound_pairs = 1 + len(neighbors) + len(nd_groups) + int(use_t4 and not nd_groups)
-    writer = None
     try:
-        for index in range(0, len(numbers), batch_size):
-            group = numbers[index : index + batch_size]
-            bounds = [group[0][0], group[-1][0]]
-            rows = db.sql(
-                query + " AND s.station_no BETWEEN ? AND ?" + order,
-                params=query_params + bounds * bound_pairs,
-            ).to_arrow_reader(100_000)
-            if writer is None:
-                writer = pq.ParquetWriter(output, rows.schema, compression="zstd")
-            for batch in rows:
-                writer.write_batch(batch)
+        write_station_batches(
+            db, output, stations, query,
+            lambda lo, hi: query_params + [lo, hi] * bound_pairs,
+        )
     finally:
-        if writer is not None:
-            writer.close()
+        db.execute("DROP TABLE monthly_stations; DROP TABLE monthly_slots")
         if use_t4 or nd_groups:
             db.execute("DROP TABLE t4_counts")
         if nd_groups:

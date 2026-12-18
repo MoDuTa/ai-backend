@@ -11,11 +11,14 @@ from ai_backend.features.rental_windows import (
     load_evidence,
     target_windows_sql,
 )
+from ai_backend.features.station_batches import write_station_batches
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 RECORDED_TARGET_BASIS = "three consecutive recorded buckets; absent buckets are unknown"
 CONFIRMED_TARGET_BASIS = "three consecutive operation- and collection-confirmed buckets"
-ESTIMATED_TARGET_BASIS = LEGACY_ESTIMATED_TARGET_BASIS + " with split guard v2 (28 days)"
+ESTIMATED_TARGET_BASIS = (
+    LEGACY_ESTIMATED_TARGET_BASIS + " with split guard v2 (28 days)"
+)
 
 
 def append_zero_buckets(
@@ -87,20 +90,39 @@ def write_targets(
         operations, coverage = evidence
         load_evidence(db, operations, coverage)
         columns = ", ".join(horizon.target_columns)
-        db.sql(
-            target_windows_sql(horizon)
+        # 거래가 없어도 운영과 수집이 확인된 대여소의 0건 정답은 유지한다.
+        stations = db.execute(
+            "SELECT station_no FROM evidence WHERE station_no IS NOT NULL "
+            "UNION SELECT station_no FROM source_counts ORDER BY 1"
+        ).fetchall()
+        query = (
+            target_windows_sql(horizon, batched=True)
             + f"""
             SELECT station_no, bucket_start_kst AS prediction_at_kst, {columns}
             FROM targets WHERE bucket_start_kst < ?
                AND coalesce({columns}) IS NOT NULL
             ORDER BY station_no, bucket_start_kst
-            """,
-            params=[first_slot, slot_end, end],
-        ).write_parquet(str(output), compression="zstd")
+        """
+        )
+        write_station_batches(
+            db,
+            output,
+            [row[0] for row in stations],
+            query,
+            lambda lo, hi: [first_slot, slot_end, lo, hi, end],
+        )
         return
 
-    write_recorded_targets(
-        db, start, end, output, horizon=horizon, include_estimated=bool(status_files)
+    # 다음 달에 반납된 기록도 같은 대여소 배치에 남아 있어야 한다.
+    stations = db.execute(
+        "SELECT DISTINCT station_no FROM source_counts ORDER BY 1"
+    ).fetchall()
+    write_station_batches(
+        db,
+        output,
+        [row[0] for row in stations],
+        _recorded_sql(horizon, bool(status_files), batched=True),
+        lambda lo, hi: [lo, hi, start, end],
     )
 
 
@@ -113,6 +135,15 @@ def write_recorded_targets(
     include_estimated: bool = False,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> None:
+    """Q04와 대전은 기존 단일 파일 생성 방식과 정답 계산식을 사용한다."""
+    db.sql(
+        _recorded_sql(horizon, include_estimated), params=[start, end]
+    ).write_parquet(str(output), compression="zstd")
+
+
+def _recorded_sql(
+    horizon: PredictionHorizon, include_estimated: bool, *, batched: bool = False
+) -> str:
     """관측한 10분 칸이 하나도 빠지지 않은 구간만 기준 시각에 맞춰 합산한다."""
     # 실적이 없는 시각에는 행이 없으므로 ROWS 대신 실제 시간 범위로 누락을 검사한다.
     # 0~30과 30~60은 같은 30분 창을 사용하고 60~120은 60분 창을 사용한다.
@@ -154,11 +185,11 @@ def write_recorded_targets(
             f"AS last_estimate_{lo}_{hi}"
             for lo, hi in horizon.intervals
         )
-    db.sql(
-        f"""
+    station_filter = "WHERE station_no BETWEEN ? AND ?" if batched else ""
+    return f"""
         WITH windows AS (
             SELECT station_no, bucket_start_kst, {sums}
-            FROM source_counts WINDOW {windows}
+            FROM source_counts {station_filter} WINDOW {windows}
         ), aligned AS (
             SELECT *, bucket_start_kst - shift_min * INTERVAL '1 minute' AS prediction_at_kst
             FROM windows CROSS JOIN (VALUES {offsets}) AS shifts(shift_min)
@@ -167,6 +198,4 @@ def write_recorded_targets(
         SELECT station_no, prediction_at_kst, {columns}
         FROM aligned WHERE prediction_at_kst >= ?::DATE AND prediction_at_kst < ?::DATE
         GROUP BY station_no, prediction_at_kst ORDER BY station_no, prediction_at_kst
-        """,
-        params=[start, end],
-    ).write_parquet(str(output), compression="zstd")
+        """
