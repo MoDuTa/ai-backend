@@ -1149,7 +1149,20 @@ uv run --locked python -m ai_backend.preprocessing.daejeon_targets `
     --output "data/daejeon_targets/model_c_recorded_v1"
 ```
 
-기록 기반 A를 별도 정제할 때 `--max-minutes 120`과 새 출력 경로 `model_c_recorded_v1_120m-v2/`를 지정하면 세 구간을 생성합니다. 내부 ID가 있으면 10분 실적과 같은 판본의 `station_identity_v1`, `station_rekey_v1`을 사용합니다. 월별 학습셋은 기존 v1 파일과 10분 실적을 사용해 확장하므로 기존 정답 폴더를 교체할 필요가 없습니다.
+기록 기반 A의 120분 정답은 내부 ID와 실적 보유 여부에 따라 준비합니다.
+
+- **내부 ID와 필요한 10분 실적이 모두 있는 경우** 월별 생성기가 기존 v1 정답의 첫 두 구간을 유지하고 60~120분을 계산합니다. `station_identity_v1`과 `station_rekey_v1`은 같은 거래 판본이어야 합니다. 같은 분할에서 다음 달에 번호가 바뀐 대여소는 내부 ID가 같을 때만 실기록을 연결합니다.
+- **내부 ID가 없는 경우** 실적이 있는 PC에서 아래 명령으로 세 구간을 미리 생성합니다. 검증한 출력 폴더 전체를 Drive의 `regions/daejeon/processed/bike/targets/model_c_recorded_v1_120m-v2/`에 배치합니다. 최상위 `manifest.json`과 월별 `YYYY-MM/targets.parquet`, `YYYY-MM/manifest.json`을 함께 보존하고 기존 v1 폴더는 유지합니다.
+- **내부 ID는 있지만 필요한 실적 파일이나 실적 명세가 없는 경우** 같은 내부 ID 판본으로 미리 만든 120분 정답을 위 경로에서 읽습니다. 빈 `rental_10min/` 폴더만 있어도 동일하게 처리합니다. 추정 0건을 사용하는 B·C에는 내부 ID와 V4 판정용 거래 이력이 필요합니다.
+
+```powershell
+uv run --locked python -m ai_backend.preprocessing.daejeon_targets `
+    --trips "$bike/rental_10min" `
+    --max-minutes 120 `
+    --output "data/daejeon_targets/model_c_recorded_v1_120m-v2"
+```
+
+월말 대여소 번호 변경이나 분할 경계의 공백 처리 수정 사항은 새로 계산한 정답에 적용됩니다. 기존 보정본이나 사전 생성 정답을 사용 중이라면 해당 월을 새 폴더에서 다시 정제하고 검증한 뒤 학습셋을 생성합니다.
 
 - 공유 결과는 대전 지역의 `processed/bike/targets/model_c_recorded_v1/YYYY-MM/targets.parquet`입니다. 키는 `station_no × prediction_at_kst`입니다. 08:30 행에는 08:30~09:00과 09:00~09:30의 대여·반납 건수가 각각 들어갑니다. 각 구간은 시작 시각을 포함합니다.
 - `recorded` 기준에서는 해당 구간의 10분 실적 3칸(60~120분은 6칸)이 모두 있어야 합니다. 기록된 대여 0건이나 반납 0건은 유지합니다. 칸이 비었거나 도시 전체 대여 공백과 겹치면 해당 구간만 NULL입니다. 모든 구간이 미확인이면 행을 생략합니다. 피처와 결합할 때 타깃별 유효 행을 사용하고 미확인 정답을 0으로 바꾸지 않습니다.
