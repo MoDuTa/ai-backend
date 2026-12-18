@@ -1,12 +1,14 @@
 """학습이 끝난 타깃부터 로컬에 보존하고 검증된 실행만 공개한다."""
 
 import json
-from contextlib import contextmanager, suppress
+import logging
+from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory, mkdtemp
 
+from ai_backend.checkpoint_files import direct_path
 from ai_backend.features.data_versions import checksum
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
@@ -107,6 +109,8 @@ class ModelArtifacts:
                 list(pair) for pair in horizon.intervals
             ]
         self.completed: dict[str, dict] = {}
+        self._previous: dict[Path, tuple[int, int, int]] = {}
+        self._published = False
 
     def resume(self, threads: int, *, boundary=None) -> None:
         """이전 시도에서 검증한 파일만 한 개씩 현재 실행에 다시 저장한다."""
@@ -116,9 +120,18 @@ class ModelArtifacts:
             raise ValueError("중간 저장 경로가 모델 폴더 밖을 가리킵니다.")
         # 다른 작업이 목록 조회 직후 중간 폴더를 정리해도 나머지 후보는 유효하다.
         markers = []
-        for marker in root.glob("*/progress.json"):
+        for folder in root.iterdir():
+            marker = folder / "progress.json"
+            if (
+                folder == self.folder
+                or not direct_path(root, marker)
+                or not marker.is_file()
+            ):
+                continue
             try:
-                markers.append((marker.stat().st_mtime_ns, marker))
+                info = marker.stat()
+                self._previous[marker] = (info.st_ino, info.st_mtime_ns, info.st_size)
+                markers.append((info.st_mtime_ns, marker))
             except FileNotFoundError:
                 continue
         for _, marker in sorted(markers, reverse=True):
@@ -151,7 +164,8 @@ class ModelArtifacts:
                 try:
                     entry = state["completed"][target]
                     if (
-                        entry["filename"] != name
+                        not direct_path(root, path)
+                        or entry["filename"] != name
                         or path.resolve() != marker.resolve().parent / "bundle" / name
                         or path.stat().st_size != entry["size_bytes"]
                         or checksum(path) != entry["sha256"]
@@ -238,6 +252,70 @@ class ModelArtifacts:
     def publish(self, destination: Path) -> None:
         # 진행 기록은 MLflow 아티팩트나 팀 공유 폴더에 포함하지 않는다.
         self.bundle.rename(destination)
-        with suppress(OSError):
+        self._published = True
+        try:
             (self.folder / "progress.json").unlink(missing_ok=True)
             self.folder.rmdir()
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "현재 모델 임시 폴더 정리 실패", exc_info=True
+            )
+
+    def cleanup_previous(self) -> None:
+        # train_model_c still holds local_job. Only inspect attempts seen before
+        # restoration, never directories created while this fit was running.
+        if not self._published:
+            return
+        for marker in self._previous:
+            try:
+                self._remove_owned_attempt(marker)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                logging.getLogger(__name__).warning(
+                    "이전 모델 복구 파일 정리 실패: %s", marker, exc_info=True
+                )
+
+    def _remove_owned_attempt(self, marker: Path) -> None:
+        root = self.folder.parent
+        folder = marker.parent
+        run_id = self.manifest["run_id"]
+        if (
+            folder == self.folder
+            or folder.parent != root
+            or not folder.name.startswith(run_id + "-")
+            or not direct_path(root, marker)
+        ):
+            return
+        info = marker.stat()
+        if self._previous[marker] != (info.st_ino, info.st_mtime_ns, info.st_size):
+            return
+        state = json.loads(marker.read_bytes())
+        old = state["manifest"]
+        identity = fit_identity(self.manifest)
+        if (
+            old["run_id"] != run_id
+            or state["schema_version"] != 1
+            or state["targets"] != list(self.targets)
+            or state["fit_identity"] != identity
+            or fit_identity(old) != identity
+            or not isinstance(state["completed"], dict)
+            or not state["completed"]
+        ):
+            return
+        bundle = folder / "bundle"
+        if not direct_path(root, bundle) or set(folder.iterdir()) != {marker, bundle}:
+            return
+        files = set()
+        for target, entry in state["completed"].items():
+            name = target + _SUFFIX[self.manifest["algorithm"]]
+            if target not in self.targets or entry["filename"] != name:
+                return
+            files.add(bundle / name)
+        if set(bundle.iterdir()) != files or not all(
+            direct_path(root, path) and path.is_file() for path in files
+        ):
+            return
+        for path in files:
+            path.unlink()
+        bundle.rmdir()
+        marker.unlink()
+        folder.rmdir()

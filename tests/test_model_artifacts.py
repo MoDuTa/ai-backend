@@ -211,3 +211,59 @@ def test_resume_continues_after_enumerated_marker_disappears(tmp_path, monkeypat
         current.resume(1)
     assert list(current.completed) == [target]
     assert (current.bundle / f"{target}.txt").read_bytes() == b"valid"
+
+
+def test_cleanup_requires_local_publish_and_matching_owner(
+    tmp_path, monkeypatch, caplog
+):
+    from ai_backend.training import model_artifacts as mod
+
+    spec = {"run_id": RUN_ID, "algorithm": "lightgbm"}
+
+    def attempt(**values):
+        obj = ModelArtifacts(tmp_path, {**spec, **values}, DEFAULT_HORIZON)
+        for target in obj.targets:
+            with obj.stage(target) as path:
+                path.write_bytes(b"model")
+        return obj
+
+    foreign = attempt(run_id="other")
+    changed = attempt(datasets=["different"])
+    owned = attempt()
+    blocked = attempt()
+    linked = attempt()
+    unknown = attempt()
+    (unknown.folder / "keep").touch()
+    current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    monkeypatch.setattr(mod, "read_model", lambda *args: object())
+    current.resume(1, boundary=lambda: None)
+    final = tmp_path / RUN_ID
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise OSError("publish failed")
+
+        patch.setattr(Path, "rename", fail)
+        with pytest.raises(OSError):
+            current.publish(final)
+    current.cleanup_previous()
+    assert owned.folder.exists()
+    current.publish(final)
+    unlink = Path.unlink
+    junction = Path.is_junction
+
+    def guarded(path, *args, **kwargs):
+        if blocked.folder in path.parents:
+            raise PermissionError("busy")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", guarded)
+    monkeypatch.setattr(
+        Path, "is_junction", lambda path: path == linked.bundle or junction(path)
+    )
+    current.cleanup_previous()
+    assert "정리 실패" in caplog.text
+    assert final.is_dir() and not owned.folder.exists()
+    assert all(
+        obj.folder.exists() for obj in (foreign, changed, blocked, linked, unknown)
+    )

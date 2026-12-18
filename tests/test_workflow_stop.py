@@ -128,8 +128,28 @@ def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch
             "cache_predictions",
             lambda *args: pytest.fail("repeated inference"),
         )
-        assert flow.execute_workflow(job)
+        validation = job.path.parent / "validation"
+        unrelated = validation / "2023-01.json"
+        unrelated.write_bytes(b"unrelated")
+        partial = tmp_path / "models/.partial"
+        assert list(partial.glob("*/progress.json"))
+        from pathlib import Path
+
+        locked = validation / "2024-06.partial.json"
+        locked.write_bytes((validation / "2024-06.json").read_bytes())
+        unlink = Path.unlink
+
+        def busy(path, *args, **kwargs):
+            if path == locked:
+                raise PermissionError("in use")
+            return unlink(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", busy)
+            assert flow.execute_workflow(job)
         assert job.read()["status"] == "completed"
+        assert not list(partial.glob("*/progress.json"))
+        assert set(validation.iterdir()) == {unrelated, locked}
 
 
 def test_repair_only_owned_month(tmp_path):

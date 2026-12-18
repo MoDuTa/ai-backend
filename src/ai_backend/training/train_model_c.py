@@ -765,7 +765,16 @@ def train_model_c(
                 tracking.stage = "save"
             else:
                 (saved / "run.json").unlink(missing_ok=True)
+        for name, content in (("manifest", manifest), ("metrics", metrics)):
+            if json.loads((saved / f"{name}.json").read_bytes()) != json.loads(
+                json.dumps(content)
+            ):
+                raise ValueError(f"모델 저장 결과가 다릅니다. {name}")
         artifacts.publish(destination)
+        if resume:
+            artifacts.cleanup_previous()
+            if checkpoint:
+                checkpoint.cleanup(validation)
     if local_only and share_drive is not None:
         warning = warning or NOTICE
     elif share_drive is not None and warning is None:

@@ -270,6 +270,8 @@ def test_prefect_resumes_validation_using_checked_artifacts(monkeypatch) -> None
                 }
             assert failed["steps"]["train"]["status"] == "completed"
             assert failed["steps"]["validate"]["task_attempt"] == 2
+            assert not (job.path.parent / "validation/2024-06.json").exists()
+            assert (Path(request.models) / job.model_id / "metrics.json").is_file()
             assert (drive / RENTAL_COUNTS / "2024-05.parquet").is_file()
             assert migrate(drive, "seoul", apply=True) == (1, 1)
             assert not source.exists()
@@ -409,7 +411,38 @@ def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
         training_pipeline.prepare_month.fn(job, request, month)
         training_pipeline.generate_month.fn(job, request, month)
         datasets[month] = training_pipeline.verify_month.fn(job, request, month)
+    if algorithm in ("random_forest", "catboost"):
+        from contextlib import contextmanager
+
+        from ai_backend.local_job import WorkflowStopped
+        from ai_backend.training.model_artifacts import ModelArtifacts
+
+        stage = ModelArtifacts.stage
+
+        @contextmanager
+        def interrupt(self, target):
+            with stage(self, target) as pending:
+                yield pending
+            raise WorkflowStopped()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ModelArtifacts, "stage", interrupt)
+            with pytest.raises(WorkflowStopped):
+                training_pipeline.train_workflow_model.fn(job, request, datasets)
+        (previous,) = (Path(request.models) / ".partial").glob("*/progress.json")
+        saved = json.loads(previous.read_bytes())["completed"]["rental_0_30"]
+        if algorithm == "catboost":
+            # Force the CatBoost-specific fallback for the first target.
+            (previous.parent / "bundle" / saved["filename"]).write_bytes(b"broken")
     training_pipeline.train_workflow_model.fn(job, request, datasets)
+    if algorithm in ("random_forest", "catboost"):
+        final = json.loads(
+            (Path(request.models) / job.model_id / "manifest.json").read_bytes()
+        )
+        assert final["resumed_targets"] == ["rental_0_30"]
+        if algorithm == "random_forest":
+            assert final["model_sha256"]["rental_0_30"] == saved["sha256"]
+        assert not previous.parent.exists()
     with pytest.raises(ValueError, match="알고리즘"):
         training_pipeline.checked_model(
             job, replace(request, algorithm="lightgbm"), datasets
