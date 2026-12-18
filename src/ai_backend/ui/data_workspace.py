@@ -1036,7 +1036,9 @@ def dataset_workspace(
                     bar.props(remove="indeterminate")
                 error = failed and step == active_stage
                 bar.props("color=negative" if error else "color=primary")
-                bar.set_value(detail.fraction if detail else float(done or error or step < active_stage))
+                value = detail.fraction if detail else float(done or step < active_stage)
+                # 첫 배치 실패도 빨간 막대로 표시하고 실제 완료 수는 상태 문구에 유지한다.
+                bar.set_value(1.0 if error and value == 0 else value)
 
         def stage_text(state: str) -> str:
             minutes, seconds = divmod(int(monotonic() - started), 60)

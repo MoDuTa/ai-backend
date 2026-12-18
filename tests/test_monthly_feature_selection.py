@@ -2212,7 +2212,8 @@ def test_input_query_error_cleans_only_its_own_scratch(work_dir, monkeypatch):
     assert not any(work_dir.iterdir())
 
 
-def test_monthly_dashboard_reports_last_batch_on_failure(work_dir, monkeypatch):
+@pytest.mark.parametrize("completed", [0, 100])
+def test_monthly_dashboard_reports_last_batch_on_failure(work_dir, monkeypatch, completed):
     from ai_backend.features.station_batches import BatchProgress
 
     drive = work_dir / "drive"
@@ -2220,7 +2221,7 @@ def test_monthly_dashboard_reports_last_batch_on_failure(work_dir, monkeypatch):
 
     def fail(*args, progress, batch_progress, **kwargs):
         progress(BuildStage.FEATURES)
-        batch_progress(BatchProgress(100, 205, 100))
+        batch_progress(BatchProgress(completed, 205, 100))
         raise duckdb.OutOfMemoryException("투입 메모리 부족")
 
     monkeypatch.setattr("ai_backend.ui.data_workspace.build_monthly_dataset", fail)
@@ -2246,7 +2247,13 @@ def test_monthly_dashboard_reports_last_batch_on_failure(work_dir, monkeypatch):
                 await asyncio.sleep(0.1)
             user.find(kind=ui.button, content="월별 데이터셋 생성").click()
             await user.should_see("피처 생성 실패", retries=30)
-            await user.should_see("대여소 100/205곳")
+            await user.should_see(f"대여소 {completed}/205곳")
+            [failed] = [
+                bar for bar in user.find(kind=ui.linear_progress).elements
+                if bar.props.get("color") == "negative"
+            ]
+            assert failed.value == pytest.approx(completed / 205 if completed else 1.0)
+            assert "indeterminate" not in failed.props
             await user.should_see("투입 메모리 부족")
             assert button.enabled
 
