@@ -865,11 +865,42 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                     "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다."
                 )
 
+                # 최신 실행(2회)이 서버에 이미 반영된 뒤에도 브라우저의 이전 시도(1회) 클릭은 거부된다.
+                [stop_el] = user.find(kind=ui.button, content="안전 정지").elements
+                assert stop_el.props.get("data-workflow-id") == job.id
+                assert stop_el.props.get("data-attempt") == "2"
+                user.find(kind=ui.button, content="안전 정지").trigger(
+                    "click", args={"job_id": job.id, "attempt": "1"}
+                )
+                await asyncio.sleep(0.05)
+                for _ in range(20):
+                    if stop_el.enabled:
+                        break
+                    await asyncio.sleep(0.02)
+                await user.should_see("실행 중 · 실행 2회")
+                await user.should_see(
+                    "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다."
+                )
+                assert job.read()["status"] == "running"
+                assert stop_el.enabled
+
+                # 다른 워크플로우 ID로 들어온 지연 클릭도 현재 실행을 정지하지 않는다.
+                user.find(kind=ui.button, content="안전 정지").trigger(
+                    "click",
+                    args={
+                        "job_id": "workflow-20240101-000000-00000000",
+                        "attempt": "2",
+                    },
+                )
+                await asyncio.sleep(0.05)
+                assert job.read()["status"] == "running"
+
                 # 최신 실행(2회)에 대한 정지 요청은 정상 수락된다.
                 user.find(kind=ui.button, content="안전 정지").click()
                 await user.should_see("정지 요청 중 · 실행 2회")
                 await user.should_see("정지 요청 접수")
                 assert job.stopping()
+                assert "data-attempt" not in stop_el.props
 
                 # 이후 새 실행(3회)이 시작되면 이전 안내 문구는 지워진다.
                 job.update(status="running", attempt=3)

@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
 
-from nicegui import run, ui
+from nicegui import events, run, ui
 
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import profile_label
@@ -235,12 +235,24 @@ def workflow_workspace(
         )
         draw()
 
+    def set_stop_target(job_id: str | None, attempt: int | None) -> None:
+        target_attempt = None if attempt is None else str(attempt)
+        if (
+            stop.props.get("data-workflow-id") != job_id
+            or stop.props.get("data-attempt") != target_attempt
+        ):
+            with stop.props.suspend_updates():
+                stop.props.set_optional("data-workflow-id", job_id)
+                stop.props.set_optional("data-attempt", target_attempt)
+            stop.update()
+
     def clear_record(message: str) -> None:
         nonlocal last_record
         state.set_text(message)
         overview.set_text("")
         stages.clear()
         stop_note.set_text("")
+        set_stop_target(None, None)
         stop.disable()
         resume.disable()
         last_record = None
@@ -332,7 +344,12 @@ def workflow_workspace(
                 stop_note.set_text("")
         else:
             stop_note.set_text("")
-        stop.set_enabled(active and status == "running")
+        if active and status == "running":
+            set_stop_target(job.id, record["attempt"])
+            stop.enable()
+        else:
+            set_stop_target(None, None)
+            stop.disable()
         resumable = (
             job
             if not occupied
@@ -461,13 +478,29 @@ def workflow_workspace(
         last_record = None
         draw()
 
-    async def request_stop() -> None:
+    async def request_stop(event: events.GenericEventArguments) -> None:
         nonlocal stop_result
-        if not jobs.value or not last_record:
+        args = event.args
+        if isinstance(args, dict):
+            job_id = args.get("job_id")
+            raw_attempt = args.get("attempt")
+        elif args is None:
+            job_id = stop.props.get("data-workflow-id")
+            raw_attempt = stop.props.get("data-attempt")
+        else:
             return
-        job = WorkflowRecord(workflow_dir, jobs.value)
+        if not job_id or job_id != jobs.value:
+            return
+        if isinstance(raw_attempt, bool):
+            return
+        if isinstance(raw_attempt, int):
+            attempt = raw_attempt
+        elif isinstance(raw_attempt, str) and raw_attempt.isdigit():
+            attempt = int(raw_attempt)
+        else:
+            return
+        job = WorkflowRecord(workflow_dir, job_id)
         stop.disable()
-        attempt = last_record["attempt"]
         try:
             accepted = await run.io_bound(job.request_stop, attempt=attempt)
         except (OSError, ValueError, RuntimeError):
@@ -478,7 +511,19 @@ def workflow_workspace(
             if last_record is None:
                 stop_note.set_text("정지 요청 실패 · 서버 상태를 확인할 수 없습니다.")
 
-    stop.on_click(request_stop)
+    stop.on(
+        "click",
+        request_stop,
+        js_handler=(
+            "(evt) => {"
+            " const ds = evt?.currentTarget?.dataset;"
+            " emit({"
+            '   job_id: ds?.workflowId ?? element.props["data-workflow-id"] ?? null,'
+            '   attempt: ds?.attempt ?? element.props["data-attempt"] ?? null,'
+            " });"
+            "}"
+        ),
+    )
     start_button.on_click(start_workflow)
     resume.on_click(resume_workflow)
     jobs.on_value_change(draw)
