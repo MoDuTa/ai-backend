@@ -693,6 +693,8 @@ CLI에서 기존 Study를 게시하려면 `uv run --locked python -m ai_backend.
 
 안전 정지 시 Prefect UI에서 개별 Task가 실패로 보일 수 있습니다. 대시보드의 **정지 완료** 또는 `workflow.json`의 `stopped`를 확인한 뒤 같은 실행을 이어가세요. Windows 파일 잠금으로 인한 일시적인 접근 거부는 실행 기록 읽기·쓰기와 검증 파일 교체 시 0.05초 간격으로 최대 5회 시도합니다.
 
+**버전 전환 및 롤백** — 안전 정지된 워크플로우는 안전 정지 및 이어 실행 기능을 지원하는 플랫폼 버전에서 재개해야 합니다. 구버전으로 롤백해야 하는 경우 기존 실행 기록(`data/workflows/<ID>/`)과 체크포인트(`studies/`, `validation/`, 모델 폴더의 `.partial/`)를 삭제하거나 변경하지 말고 보존한 뒤 호환 가능한 버전에서 다시 실행하세요.
+
 워크플로우 요청과 실행 기록은 각 PC의 `data/workflows/`에 저장합니다. 화면을 다시 열고 실패한 기록을 선택해 **이어 실행**을 누를 수 있습니다. 입력 체크섬과 품질 기록이 일치하는 학습셋, 같은 요청에서 완성된 모델은 재사용합니다. 월별 **학습셋 공유**는 품질 확인 직후 실행합니다. 학습 단계는 월별 학습셋을 한 번의 실행으로 학습하고 검증 점수를 계산합니다. 마지막 단계는 저장된 모든 모델, 검증 지표와 MLflow 완료 기록을 확인해 Drive에 게시합니다. 게시에서 실패했다면 완료된 모델로 이어서 게시합니다. 정제·월별 생성·품질 확인·게시에서 일시적인 파일 I/O 오류는 Prefect가 한 번 다시 시도합니다.
 
 Prefect API가 설정돼 있으면 해당 서버에 실행을 기록합니다. API URL이 비어 있거나 설정된 로컬 포트에 서버가 꺼져 있으면 작업용 로컬 Prefect 서버를 자동으로 기동합니다. 고정 주소에서 Prefect 화면을 사용하려면 별도 터미널에서 `uv run --locked prefect server start`로 실행할 수 있습니다. [로컬 Prefect 서버 안내](https://docs.prefect.io/v3/how-to-guides/self-hosted/server-cli)
@@ -707,6 +709,13 @@ uv run --locked python -m ai_backend.flows.training_pipeline --resume "<워크�
 평가 기준 v1에서 60분 모델 학습을 마치고 게시 전에 중단했다면 원래 워크플로우 ID로 재개하세요. 학습 완료 기록과 모델 ID, 설정, 데이터 버전, 검증 지표와 MLflow 기록을 대조한 뒤 원래 v1 결과를 게시합니다. v2와 비교할 지표가 필요하면 새 워크플로우로 실행하세요.
 
 CLI에서 누락 정제를 실행하려면 `--prepare-missing`을 추가합니다. 웹과 CLI 모두 `--workflow-dir`로 실행 기록 폴더를 지정할 수 있습니다.
+
+워크플로우 CLI(`python -m ai_backend.flows.training_pipeline`)의 종료 코드는 다음과 같습니다.
+
+- `0`: 정상 완료
+- `1`: 실행 실패
+- `2`: 명령어 인자 오류(`argparse`)
+- `3`: 안전 정지 완료(표준 출력에 `안전 정지 완료` 출력)
 
 #### 평가 및 발표 기준
 

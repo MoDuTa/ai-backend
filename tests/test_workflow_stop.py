@@ -30,8 +30,11 @@ def test_stop_during_unit_and_resume(tmp_path, monkeypatch):
             flow.execute_workflow(job)
 
         def process():
+            assert not job.request_stop(attempt=0)
+            assert not job.request_stop(attempt=2)
+            assert job.read()["status"] == "running"
             with ThreadPoolExecutor() as pool:
-                stop = pool.submit(job.request_stop)
+                stop = pool.submit(job.request_stop, attempt=1)
                 job.update_step("train", message="모델 저장 중")
                 assert stop.result()
             assert job.stopping()
@@ -47,9 +50,83 @@ def test_stop_during_unit_and_resume(tmp_path, monkeypatch):
     assert job.read()["steps"]["train"]["message"] == "모델 저장 완료"
     job.update(status="running")
     assert not job.active()
+
+    def second_attempt(root, job_id):
+        assert job.read()["attempt"] == 2
+        assert not job.request_stop(attempt=1)
+        assert job.read()["status"] == "running"
+        assert job.request_stop()
+        assert job.stopping()
+        job.boundary()
+        return job_id
+
+    monkeypatch.setattr(flow, "training_workflow", second_attempt)
+    assert flow.execute_workflow(job) is None
+    assert job.read()["attempt"] == 2
+    assert job.read()["status"] == "stopped"
+
     monkeypatch.setattr(flow, "training_workflow", lambda root, job_id: job_id)
     assert flow.execute_workflow(job) == job.id
-    assert job.read()["attempt"] == 2
+    assert job.read()["attempt"] == 3
+
+
+def test_cli_exit_codes_for_completed_and_stopped(tmp_path, monkeypatch, capsys):
+    import sys
+
+    job = create_workflow(
+        tmp_path / "jobs",
+        WorkflowRequest(
+            str(tmp_path),
+            "sets",
+            "models",
+            "tracking",
+            ("2024-05",),
+            "2024-06",
+            "2024-06",
+            (),
+            False,
+            rounds=1,
+        ),
+    )
+    argv = [
+        "training_pipeline",
+        "--workflow-dir",
+        str(tmp_path / "jobs"),
+        "--resume",
+        job.id,
+    ]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    monkeypatch.setattr(flow, "execute_workflow", lambda _: str(tmp_path / "out"))
+    flow.main()
+    completed = capsys.readouterr()
+    assert f"워크플로우 ID · {job.id}" in completed.out
+    assert str(tmp_path / "out") in completed.out
+    assert completed.err == ""
+
+    monkeypatch.setattr(flow, "execute_workflow", lambda _: None)
+    with pytest.raises(SystemExit) as stopped_exit:
+        flow.main()
+    assert stopped_exit.value.code == 3
+    stopped = capsys.readouterr()
+    assert f"워크플로우 ID · {job.id}" in stopped.out
+    assert "안전 정지 완료" in stopped.out
+    assert stopped.err == ""
+
+    def fail(_):
+        raise RuntimeError("실행 오류")
+
+    monkeypatch.setattr(flow, "execute_workflow", fail)
+    with pytest.raises(SystemExit) as failed_exit:
+        flow.main()
+    assert failed_exit.value.code == 1
+    failed = capsys.readouterr()
+    assert "워크플로우 오류 · 실행 오류" in failed.err
+
+    monkeypatch.setattr(sys, "argv", ["training_pipeline"])
+    with pytest.raises(SystemExit) as arg_exit:
+        flow.main()
+    assert arg_exit.value.code == 2
 
 
 def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch):

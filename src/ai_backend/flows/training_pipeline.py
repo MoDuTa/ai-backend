@@ -962,7 +962,11 @@ def main() -> None:
                 ),
             )
         print(f"워크플로우 ID · {job.id}", flush=True)
-        print(execute_workflow(job) or "안전 정지 완료")
+        output = execute_workflow(job)
+        if output is None:
+            print("안전 정지 완료")
+            raise SystemExit(3)
+        print(output)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"워크플로우 오류 · {exc}\n")
 
