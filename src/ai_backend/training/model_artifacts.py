@@ -5,7 +5,6 @@ import logging
 from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
-from shutil import copyfile
 from tempfile import TemporaryDirectory, mkdtemp
 
 from ai_backend.checkpoint_files import direct_path
@@ -18,6 +17,10 @@ _SUFFIX = {
     "xgboost": ".ubj",
     "random_forest": ".skops",
 }
+
+
+class _SourceReadError(Exception):
+    """이전 체크포인트 원본 파일 읽기 중 발생한 접근 오류."""
 
 
 def write_model(pending: Path, model, target: str, manifest: dict) -> None:
@@ -191,10 +194,35 @@ class ModelArtifacts:
                     continue
                 if old.get("run_id") == self.manifest["run_id"]:
                     # Re-serialization (especially skops) can change the scoring identity.
-                    with self.stage(target) as pending:
-                        copyfile(path, pending)
-                        if checksum(pending) != entry["sha256"]:
-                            raise ValueError("복원 도중 모델 파일이 변경되었습니다.")
+                    try:
+                        src = path.open("rb")
+                    except OSError:
+                        self._previous.pop(marker, None)
+                        logging.getLogger(__name__).warning(
+                            "이전 모델 복구 파일 접근 실패: %s", path, exc_info=True
+                        )
+                        continue
+                    try:
+                        with src, self.stage(target) as pending:
+                            with pending.open("wb") as dst:
+                                while True:
+                                    try:
+                                        chunk = src.read(1024 * 1024)
+                                    except OSError as exc:
+                                        raise _SourceReadError from exc
+                                    if not chunk:
+                                        break
+                                    dst.write(chunk)
+                            if checksum(pending) != entry["sha256"]:
+                                raise ValueError(
+                                    "복원 도중 모델 파일이 변경되었습니다."
+                                )
+                    except _SourceReadError:
+                        self._previous.pop(marker, None)
+                        logging.getLogger(__name__).warning(
+                            "이전 모델 복구 파일 접근 실패: %s", path, exc_info=True
+                        )
+                        continue
                 else:
                     self.save(target, model)
                 del model

@@ -337,6 +337,90 @@ def test_resume_propagates_root_and_current_stage_errors(tmp_path, monkeypatch):
             current.resume(1)
 
 
+@pytest.mark.parametrize("failure_mode", ["open", "read"])
+def test_resume_isolates_source_copy_oserror_and_propagates_dest_error(
+    tmp_path, monkeypatch, caplog, failure_mode
+):
+    from ai_backend.training import model_artifacts as mod
+
+    spec = {"run_id": RUN_ID, "algorithm": "lightgbm"}
+    valid = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    blocked = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    target = valid.targets[0]
+    for obj, payload in ((valid, b"valid"), (blocked, b"blocked")):
+        with obj.stage(target) as path:
+            path.write_bytes(payload)
+    current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    root = valid.folder.parent
+    blocked_file = blocked.bundle / f"{target}.txt"
+    iterdir = Path.iterdir
+    original_open = Path.open
+    read_model_called = False
+
+    def ordered(path):
+        if path == root:
+            return iter([blocked.folder, valid.folder, current.folder])
+        return iterdir(path)
+
+    def fake_read_model(path, *args):
+        nonlocal read_model_called
+        if path == blocked_file:
+            read_model_called = True
+        return object()
+
+    class FailingReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, *_args):
+            raise OSError("source read failed")
+
+    def failing_source_open(path, mode="r", *args, **kwargs):
+        if path == blocked_file and mode == "rb" and read_model_called:
+            if failure_mode == "open":
+                raise PermissionError("source open blocked")
+            return FailingReader()
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "read_model", fake_read_model)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "iterdir", ordered)
+        patch.setattr(Path, "open", failing_source_open)
+        current.resume(1, boundary=lambda: None)
+
+    assert read_model_called
+    assert "복구 파일 접근 실패" in caplog.text
+    assert list(current.completed) == [target]
+    assert (current.bundle / f"{target}.txt").read_bytes() == b"valid"
+
+    for remaining in current.targets[1:]:
+        with current.stage(remaining) as path:
+            path.write_bytes(b"new")
+    current.publish(tmp_path / RUN_ID)
+    current.cleanup_previous()
+    assert blocked.folder.exists()
+    assert not valid.folder.exists()
+
+    # 현재 실행의 임시 출력 파일 쓰기 오류는 무시하지 않고 전파한다.
+    next_run = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    with next_run.stage(target) as path:
+        path.write_bytes(b"good")
+    failing_dest = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+
+    def fail_dest_open(path, mode="r", *args, **kwargs):
+        if mode == "wb" and failing_dest.folder in path.parents:
+            raise PermissionError("dest write failed")
+        return original_open(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", fail_dest_open)
+        with pytest.raises(PermissionError, match="dest write failed"):
+            failing_dest.resume(1, boundary=lambda: None)
+
+
 def test_cleanup_requires_local_publish_and_matching_owner(
     tmp_path, monkeypatch, caplog
 ):
