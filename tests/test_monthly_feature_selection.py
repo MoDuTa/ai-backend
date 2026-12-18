@@ -2164,6 +2164,46 @@ def test_monthly_duckdb_config_and_invalid_settings(monkeypatch):
             station_batch_size()
 
 
+def test_input_checks_use_separate_scratch_directories(work_dir, monkeypatch):
+    scratch = work_dir / "임시 폴더"
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(scratch))
+    drive = work_dir / "drive"
+    source = "processed/weather/sample.csv"
+    fixture_path(drive, source).write_text(
+        "available_at,rain\n2024-05-01 00:00:00,1\n", encoding="utf-8"
+    )
+    recipe = CustomFeature("강수", (source,), "common", (), "available_at", ("rain",), 60)
+    connect = duckdb.connect
+    folders = []
+
+    def record_connection(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        path = Path(db.execute("SELECT current_setting('temp_directory')").fetchone()[0])
+        assert path.is_dir() and path.parent == scratch.resolve()
+        folders.append(path)
+        return db
+
+    monkeypatch.setattr(duckdb, "connect", record_connection)
+    find_month_inputs(drive, "2024-05")
+    assert len(folders) == 1
+    register_custom_feature(drive, recipe)  # 공통 열 확인 후 유효값 검사
+    assert len(set(folders)) == 3
+    assert not any(scratch.iterdir())
+
+
+def test_input_query_error_cleans_only_its_own_scratch(work_dir, monkeypatch):
+    from ai_backend.duckdb_config import monthly_input_connection
+
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(work_dir))
+    with monthly_input_connection() as outer:
+        active = Path(outer.execute("SELECT current_setting('temp_directory')").fetchone()[0])
+        with pytest.raises(duckdb.CatalogException), monthly_input_connection() as inner:
+            inner.execute("SELECT * FROM missing_table")
+        assert list(work_dir.iterdir()) == [active]
+        assert outer.execute("SELECT 1").fetchone() == (1,)
+    assert not any(work_dir.iterdir())
+
+
 def test_monthly_dashboard_reports_last_batch_on_failure(work_dir, monkeypatch):
     from ai_backend.features.station_batches import BatchProgress
 

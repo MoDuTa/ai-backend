@@ -1,6 +1,10 @@
 """Resource settings for the pipeline's DuckDB connections."""
 
 import os
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
+
+from ai_backend.scratch import scratch_root
 
 
 def duckdb_memory_limit() -> str:
@@ -28,3 +32,15 @@ def monthly_config(temp_directory=None) -> dict:
     if temp_directory is not None:
         config["temp_directory"] = str(temp_directory)
     return config
+
+
+@contextmanager
+def monthly_input_connection():
+    """입력 확인 연결마다 별도 임시 폴더를 만들고 연결을 닫은 뒤 정리한다."""
+    import duckdb
+
+    with (
+        TemporaryDirectory(prefix="moduta-input-", dir=scratch_root()) as scratch,
+        duckdb.connect(config=monthly_config(scratch)) as db,
+    ):
+        yield db
