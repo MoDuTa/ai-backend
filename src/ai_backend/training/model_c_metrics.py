@@ -29,7 +29,11 @@ from ai_backend.training.inventory_benchmarks import (
     load_history,
 )
 from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, month_end
-from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint, inventory_inputs
+from ai_backend.training.monthly_checkpoint import (
+    MonthlyCheckpoint,
+    directory_files,
+    inventory_inputs,
+)
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 FLOW_TARGETS = (*TARGETS, "rental_0_60", "return_0_60")
@@ -352,8 +356,8 @@ def evaluate_months(
     if include_inventory and drive_root is not None:
         inventory_dir = inventory_dir or drive_root / INVENTORY_COUNTS
         rental_dir = rental_dir or drive_root / RENTAL_COUNTS
-    evidence = None
-    if include_inventory and rental_dir is not None:
+    candidates = None
+    if durations and rental_dir is not None:
         rental_root = rental_dir.resolve()
         evidence_dir = rental_root.parent / "features"
         # 공용 폴더 바로 옆에 있는 별도 추출본에도 공용 수집 근거를 적용하지 않습니다.
@@ -367,11 +371,33 @@ def evaluate_months(
             operations, coverage = (
                 evidence_dir / Path(path).name for path in TARGET_EVIDENCE_FILES
             )
-            if operations.is_file() and coverage.is_file():
-                evidence = (operations, coverage)
+            candidates = (operations, coverage)
     cutoff = month_end(months[-1])
+    seen = set()
 
-    def compute(month, identity):
+    def selection():
+        directories = {}
+        if checkpoint and durations:
+            paths = {
+                "inventory": inventory_dir,
+                "rental": rental_dir,
+                "evidence": candidates[0].parent if candidates else None,
+            }
+            for key, folder in paths.items():
+                if folder is not None:
+                    directories[key] = directory_files(folder) is not None
+                    if directories[key]:
+                        seen.add(key)
+                    elif key in seen:
+                        raise OSError(f"검증 경로 연결이 끊겼습니다. {key}")
+        evidence = (
+            candidates
+            if candidates and all(path.is_file() for path in candidates)
+            else None
+        )
+        return directories, evidence
+
+    def compute(month, identity, evidence):
         with ExitStack() as cache:
             month_features = features
             stock_file, flow_file = inventory_features[month], staged[month]
@@ -443,21 +469,27 @@ def evaluate_months(
             checkpoint.boundary()
         if progress:
             progress(month)
+        directories, evidence = selection()
         if checkpoint:
             inputs = (
-                inventory_inputs(month, cutoff, inventory_dir, rental_dir)
+                inventory_inputs(month, cutoff, inventory_dir, rental_dir, evidence)
                 if durations
                 else {}
             )
             identity = checkpoint.identity(
                 month, months, horizon, selection_metric, inputs
             )
+            identity["directories"] = directories
             cached = checkpoint.load(month, identity)
         if cached is None:
-            scores, stocks = compute(month, identity)
+            scores, stocks = compute(month, identity, evidence)
             if checkpoint:
-                if durations and inputs != inventory_inputs(
-                    month, cutoff, inventory_dir, rental_dir
+                if durations and (
+                    selection() != (directories, evidence)
+                    or inputs
+                    != inventory_inputs(
+                        month, cutoff, inventory_dir, rental_dir, evidence
+                    )
                 ):
                     raise ValueError(
                         f"{month} 검증 중 재고 또는 과거 이용량 자료가 변경되었습니다."

@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 from time import sleep
 from uuid import uuid4
 
+from ai_backend.checkpoint_files import windows_access
 from ai_backend.features.custom_features import load_custom_features
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.registry import FEATURE_LABELS
@@ -139,7 +140,7 @@ class WorkflowRecord:
         return self.id.replace("workflow-", "run-", 1)
 
     def read(self) -> dict:
-        return json.loads(self.path.read_text(encoding="utf-8"))
+        return json.loads(windows_access(lambda: self.path.read_text(encoding="utf-8")))
 
     def write(self, data: dict) -> None:
         # 브라우저가 조회할 때 항상 앞 버전 또는 새 버전 전체를 읽습니다.
@@ -154,18 +155,7 @@ class WorkflowRecord:
             ) as stream:
                 pending = Path(stream.name)
                 json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            for attempt in range(5):
-                try:
-                    os.replace(pending, self.path)
-                    break
-                except PermissionError as exc:
-                    if attempt == 4 or getattr(exc, "winerror", None) not in (
-                        5,
-                        32,
-                        33,
-                    ):
-                        raise
-                    sleep(0.05)
+            windows_access(lambda: os.replace(pending, self.path))
         finally:
             if pending is not None:
                 pending.unlink(missing_ok=True)

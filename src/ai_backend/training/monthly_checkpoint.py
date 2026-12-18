@@ -1,6 +1,7 @@
 """Local workflow validation statistics. Never publish these with a model."""
 
 import json
+import logging
 import os
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -9,8 +10,8 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+from ai_backend.checkpoint_files import direct_path, windows_access
 from ai_backend.features.data_versions import checksum
-from ai_backend.features.registry import TARGET_EVIDENCE_FILES
 from ai_backend.training.inventory_benchmarks import (
     HISTORY_DAYS,
     InventoryScores,
@@ -25,18 +26,27 @@ def digest(value):
     ).hexdigest()
 
 
-def inventory_inputs(month, cutoff, inventory_dir, rental_dir):
-    """Include absent files too so late arrivals invalidate a previous result."""
+def directory_files(folder: Path) -> set[str] | None:
+    """A missing optional folder is valid only when its parent confirms absence."""
+    try:
+        return {item.name for item in folder.iterdir()}
+    except FileNotFoundError:
+        if folder.name in {item.name for item in folder.parent.iterdir()}:
+            raise
+        return None
+
+
+def inventory_inputs(month, cutoff, inventory_dir, rental_dir, evidence=None):
+    """Hash exactly the stock, history and evidence selected for this month."""
     inputs = {}
     if inventory_dir is None:
         return inputs
 
     def fingerprint(key, path):
-        try:
+        names = directory_files(path.parent)
+        if names is not None and path.name in names:
             inputs[key] = checksum(path)
-        except FileNotFoundError:
-            # A missing month is allowed, a disconnected drive is not.
-            inventory_dir.parent.stat()
+        else:
             inputs[key] = None
 
     fingerprint("stock", inventory_dir / f"{month}.parquet")
@@ -48,13 +58,15 @@ def inventory_inputs(month, cutoff, inventory_dir, rental_dir):
     if rental_dir is not None:
         before = date.fromisoformat(f"{month}-01")
         cursor = before - timedelta(days=HISTORY_DAYS)
+        has_history = False
         while cursor < before:
             key = f"{cursor:%Y-%m}"
             fingerprint(key, rental_dir / f"{key}.parquet")
+            has_history |= inputs[key] is not None
             cursor = month_end(key)
-        for relative in TARGET_EVIDENCE_FILES:
-            name = Path(relative).name
-            fingerprint(name, rental_dir.parent / "features" / name)
+        if evidence and has_history:
+            for path in evidence:
+                inputs[path.name] = checksum(path)
     return inputs
 
 
@@ -93,11 +105,25 @@ class MonthlyCheckpoint:
         try:
             record = json.loads((self.root / f"{month}.json").read_bytes())
             payload = record["payload"]
-            if (
-                record["sha256"] == digest(payload)
-                and payload["status"] == "completed"
-                and digest(payload["identity"]) == digest(identity)
-            ):
+            if record["sha256"] != digest(payload) or payload["status"] != "completed":
+                return None
+            previous = payload["identity"]
+            directories = identity.get("directories", {})
+            for key, present in previous.get("directories", {}).items():
+                if present and directories.get(key) is False:
+                    raise OSError(
+                        f"{month} 이전에 사용한 검증 경로에 접근할 수 없습니다. {key}"
+                    )
+            if "directories" in identity and "directories" not in previous:
+                # v1 hashed absent evidence as two null fields.
+                previous["directories"] = directories
+                for name in tuple(previous["inputs"]):
+                    if (
+                        name not in identity["inputs"]
+                        and previous["inputs"][name] is None
+                    ):
+                        del previous["inputs"][name]
+            if digest(previous) == digest(identity):
                 return errors(payload["flows"]), {
                     int(key): restore_stock(row)
                     for key, row in payload["stocks"].items()
@@ -105,6 +131,27 @@ class MonthlyCheckpoint:
         except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
             pass
         return None
+
+    def cleanup(self, months):
+        for month in months:
+            for suffix in (".json", ".partial.json"):
+                path = self.root / (month + suffix)
+                try:
+                    if not direct_path(self.root.parent, path) or not path.is_file():
+                        continue
+                    record = json.loads(path.read_bytes())
+                    payload = record["payload"]
+                    identity = payload["identity"]
+                    if (
+                        digest(payload) == record["sha256"]
+                        and identity["month"] == month
+                        and identity["model"]["run_id"] == self.model["run_id"]
+                    ):
+                        path.unlink()
+                except (OSError, ValueError, TypeError, KeyError):
+                    logging.getLogger(__name__).warning(
+                        "월별 검증 임시 파일 정리 실패: %s", path, exc_info=True
+                    )
 
     def save(self, month, identity, flows, stocks, *, partial=False):
         payload = {
@@ -128,8 +175,18 @@ class MonthlyCheckpoint:
                 os.fsync(out.fileno())
             if pending.read_bytes() != content:
                 raise OSError("월별 검증 통계 저장 확인 실패")
-            pending.replace(failed if partial else target)
+            windows_access(lambda: pending.replace(failed if partial else target))
             if not partial:
-                failed.unlink(missing_ok=True)
+                try:
+                    failed.unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).warning(
+                        "부분 검증 기록 정리 실패: %s", failed, exc_info=True
+                    )
         finally:
-            pending.unlink(missing_ok=True)
+            try:
+                pending.unlink(missing_ok=True)
+            except OSError:
+                logging.getLogger(__name__).warning(
+                    "검증 임시 파일 정리 실패: %s", pending, exc_info=True
+                )

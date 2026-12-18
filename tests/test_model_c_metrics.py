@@ -292,3 +292,184 @@ def test_inventory_checkpoint_preserves_periods_and_tracks_inputs(tmp_path):
     assert restored[120].comparison()["observation_coverage_pct"] == 75
     (rental / "2024-02.parquet").write_bytes(b"revised")
     assert cp.load(month, identity()) is None
+
+
+@pytest.mark.parametrize("minutes", [60, 120])
+def test_resume_real_inventory_and_history(tmp_path, minutes):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    horizon = PredictionHorizon(minutes)
+    stock = tmp_path / "stock"
+    history = tmp_path / "rental"
+    stock.mkdir()
+    history.mkdir()
+    files = {}
+    for month in ("2024-03", "2024-04"):
+        start = datetime.fromisoformat(f"{month}-01T08:00")
+        previous = start - timedelta(days=7)
+        files[month] = tmp_path / f"{month}.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1"],
+                    "prediction_at_kst": [start],
+                    "feature": [2],
+                    **{key: [start.month] for key in horizon.target_columns},
+                }
+            ),
+            files[month],
+        )
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1"] * 3,
+                    "observed_at_kst": [start + timedelta(hours=i) for i in range(3)],
+                    "stock_count": [6, 4, start.month],
+                }
+            ),
+            stock / files[month].name,
+        )
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1"] * 12,
+                    "bucket_start_kst": [
+                        previous + timedelta(minutes=10 * i) for i in range(12)
+                    ],
+                    "rental_count": [1, 0, 0, 0, 0, 0] * 2,
+                    "return_count": [0] * 12,
+                }
+            ),
+            history / f"{previous:%Y-%m}.parquet",
+        )
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {key: np.zeros(batch.num_rows) for key in horizon.targets},
+    )
+    root = tmp_path / "validation"
+
+    def stop():
+        if (root / "2024-03.json").exists():
+            raise InterruptedError
+
+    with duckdb.connect() as db:
+
+        def run(cp):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                rental_dir=history,
+                checkpoint=cp,
+                horizon=horizon,
+            )
+
+        expected = run(None)
+        with pytest.raises(InterruptedError):
+            run(MonthlyCheckpoint(root, {}, stop))
+        cp = MonthlyCheckpoint(root, {}, lambda: None)
+        assert run(cp) == expected
+        for duration in horizon.inventory_minutes:
+            comp = expected[
+                "inventory_comparison" if duration == 60 else "inventory_comparison_120"
+            ]
+            assert comp["overall"]["samples"] == 2
+            assert sum(row["samples"] for row in comp["periods"].values()) == 2
+        history.rename(tmp_path / "detached")
+        with pytest.raises(OSError, match="rental"):
+            run(cp)
+
+
+@pytest.mark.parametrize("component", ["stock", "rental", "features"])
+def test_inventory_directory_io_error_is_not_absence(tmp_path, monkeypatch, component):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    cp = MonthlyCheckpoint(tmp_path / "validation", {}, lambda: None)
+    original = Path.iterdir
+
+    def denied(path):
+        if path == tmp_path / component:
+            raise PermissionError(component)
+        return original(path)
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    with pytest.raises(PermissionError, match=component):
+        evaluate_months(
+            None,
+            {},
+            {},
+            ("2024-01",),
+            None,
+            tmp_path / "stock",
+            rental_dir=tmp_path / "rental",
+            checkpoint=cp,
+        )
+    assert not cp.root.exists()
+
+
+def test_only_selected_evidence_invalidates_checkpoints(tmp_path, monkeypatch):
+    from ai_backend.features.registry import RENTAL_COUNTS, TARGET_EVIDENCE_FILES
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    history = tmp_path / RENTAL_COUNTS
+    history.mkdir(parents=True)
+    extract = history.parent / "alternate"
+    extract.mkdir()
+    for folder in (history, extract):
+        (folder / "2023-12.parquet").write_bytes(b"sample")
+    evidence = tuple(tmp_path / key for key in TARGET_EVIDENCE_FILES)
+    for path in evidence:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"data")
+    month = "2024-01"
+    files = {month: write_month(tmp_path, month, [[1]] * 4)}
+    calls = []
+
+    def load(*args, evidence, **kwargs):
+        calls.append(evidence)
+        return False
+
+    monkeypatch.setattr(metrics, "load_history", load)
+    monkeypatch.setattr(metrics, "score_inventory", lambda *args, **kwargs: None)
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {key: np.zeros(batch.num_rows) for key in TARGETS},
+    )
+    with duckdb.connect() as db:
+
+        def run(folder):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                (month,),
+                scoring,
+                tmp_path,
+                rental_dir=folder,
+                drive_root=tmp_path,
+                checkpoint=MonthlyCheckpoint(
+                    tmp_path / f"cp-{folder.name}", {}, lambda: None
+                ),
+            )
+
+        run(extract)
+        run(history)
+        evidence[0].write_bytes(b"changed")
+        run(extract)
+        run(history)
+        assert calls == [None, evidence, evidence]
+        evidence[0].write_bytes(b"again")
+        monkeypatch.setattr(
+            metrics, "score_inventory", lambda *args, **kwargs: evidence[0].unlink()
+        )
+        with pytest.raises(ValueError, match="변경"):
+            run(history)
