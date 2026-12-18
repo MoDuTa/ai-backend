@@ -406,3 +406,120 @@ def test_failed_backfill_rechecks_are_bounded(tmp_path, monkeypatch):
     assert results == [True, False, False, True]
     assert len(calls) == 1 + 2 * 3
     assert (tmp_path / plan[0][0]).is_file()
+
+
+def test_restore_existing_warning_after_report_failure(tmp_path, monkeypatch):
+    from ai_backend.collection.public_status import public_run
+    from ai_backend.collection.rental_backfill import marker, unreported
+
+    plan = [next(trips.rental_tasks(HOUR))]
+    key = plan[0][0]
+    monkeypatch.setattr(
+        trips,
+        "fetch",
+        lambda *_: response([ride(), ride(), dict(ride(), RENT_ID="bad")]),
+    )
+    prior = tmp_path / "prior"
+    assert realtime.collect_plan(
+        "rental_history", HOUR, prior, set(), plan, receipts=tmp_path / "lost"
+    )
+    original = (prior / key).read_bytes()
+    existing = {key, "unrelated.json.gz"}
+    assert list(unreported(plan, existing)) == [key]
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("stored"))
+    summary = tmp_path / "summary.json"
+    receipts = tmp_path / "receipts"
+    assert realtime.collect_plan(
+        "rental_history",
+        HOUR,
+        tmp_path / "raw",
+        existing,
+        plan,
+        summary,
+        prior=prior,
+        receipts=receipts,
+    )
+    result = json.loads(summary.read_bytes())
+    assert result["written"] == result["recent_rows"] == 0
+    assert result["quality_restored"] == [key]
+    assert result["rental_quality"][key]["rejected_by_reason"] == {"rent_station": 1}
+    public = public_run(
+        {"started_at": HOUR.isoformat(), "run": "123-1", "collection_summary": result},
+        "rental_history",
+        HOUR.date(),
+    )
+    assert (
+        public["collection_summary"]["invalid_rows"]
+        == public["collection_summary"]["duplicate_rows"]
+        == 1
+    )
+    assert key not in json.dumps(public)
+    assert (prior / key).read_bytes() == original and not (
+        tmp_path / "raw" / key
+    ).exists()
+    assert (receipts / marker(key, "reported")).is_file()
+    existing.add(marker(key, "reported"))
+    assert not list(unreported(plan, existing))
+    assert realtime.collect_plan(
+        "rental_history", HOUR, tmp_path / "new", existing, plan, summary, prior=prior
+    )
+    assert json.loads(summary.read_bytes())["duplicate_rows"] == 0
+
+
+def test_recovered_partial_triggers_separate_backfill(tmp_path, monkeypatch):
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    key = plan[0][0]
+    monkeypatch.setattr(
+        trips, "fetch", lambda *_: response([ride(), dict(ride("b"), RENT_ID="bad")])
+    )
+    prior = tmp_path / "prior"
+    assert realtime.collect_plan(
+        "rental_history", now, prior, set(), plan, receipts=tmp_path / "lost"
+    )
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), ride("b")]))
+    summary = tmp_path / "summary.json"
+    out = tmp_path / "raw"
+    assert realtime.collect_plan(
+        "rental_history", now, out, {key}, plan, summary, prior=prior
+    )
+    assert (out / marker(key, "partial")).is_file()
+    assert (out / list(variants(key))[1]).is_file()
+    result = json.loads(summary.read_bytes())
+    assert result["invalid_rows"] == result["backfill_files"] == result["written"] == 1
+    assert result["backfill_rows"] == 2
+
+
+@pytest.mark.parametrize("bad", ["corrupt", "legacy", "unexpected"])
+def test_unavailable_quality_keeps_new_collection_and_omits_private_values(
+    tmp_path, monkeypatch, bad
+):
+    plan = list(trips.rental_tasks(HOUR))[:2]
+    key = plan[0][0]
+    prior = tmp_path / "prior"
+    path = prior / key
+    path.parent.mkdir(parents=True)
+    if bad == "corrupt":
+        path.write_bytes(b"private")
+    else:
+        obj = {"rental_hour": HOUR.isoformat(), "total": 1}
+        if bad == "unexpected":
+            obj["quality"] = {
+                "raw_rows": 2,
+                "invalid_rows": 1,
+                "duplicate_rows": 0,
+                "return_conflicts": 0,
+                "total_changes": 0,
+                "rejected_by_reason": {"private": 1},
+            }
+        with gzip.open(path, "wt") as stream:
+            json.dump({"schema_version": 1, "pages": [{"response": obj}]}, stream)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([]))
+    summary = tmp_path / "report.json"
+    assert realtime.collect_plan(
+        "rental_history", HOUR, tmp_path / "raw", {key}, plan, summary, prior=prior
+    )
+    report = json.loads(summary.read_bytes())
+    assert report["quality_unavailable"] == [key] and report["written"] == 1
+    assert "private" not in json.dumps(report)

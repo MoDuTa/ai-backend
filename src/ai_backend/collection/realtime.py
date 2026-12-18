@@ -161,6 +161,7 @@ def collect(
     *,
     retry_inventory=False,
     receipts=None,
+    prior=None,
 ):
     planned = list(tasks(kind, now, grid_file))
     return collect_plan(
@@ -172,6 +173,7 @@ def collect(
         summary_path,
         retry_inventory=retry_inventory,
         receipts=receipts,
+        prior=prior,
         # 다음 회차 전에 전송 시간을 남긴다. 미시도 보정본은 다음 실행에서 이어진다.
         until=time.monotonic() + 420 if kind == "rental_history" else None,
     )
@@ -187,6 +189,7 @@ def collect_plan(
     *,
     retry_inventory=False,
     receipts=None,
+    prior=None,
     clock=lambda: datetime.now(KST),
     sleep=time.sleep,
     until=None,
@@ -196,7 +199,11 @@ def collect_plan(
     rental_quality = {}
     if kind == "rental_history":
         receipts = receipts or output
-        planned = list(rental_backfill.retry_plan(planned, existing, output, receipts))
+        existing, rental_quality, unavailable = rental_backfill.restore(
+            planned, existing, output, receipts, prior
+        )
+        restored = sorted(rental_quality)
+        planned = list(rental_backfill.retry_plan(planned, existing))
     pending = [
         (key, read)
         for key, read in planned
@@ -280,23 +287,23 @@ def collect_plan(
     if kind == "rental_history":
         # 시간대별 집계에는 원본 행 없이 고정된 사유 코드와 건수만 넣는다.
         failed_keys = {item["key"] for item in failed}
+        summary["quality_restored"] = restored
+        summary["quality_unavailable"] = unavailable
         for key, quality in rental_quality.items():
-            if (
-                "/backfill" in key
-                and key not in failed_keys
-                and rental_backfill.needs_retry(quality)
-            ):
+            if key in failed_keys:
+                continue
+            if "/backfill" in key and rental_backfill.needs_retry(quality):
                 rental_backfill.write_marker(receipts, key, "partial")
+            elif "/backfill" in key or any(
+                quality[field] for field in rental_backfill.COUNTS
+            ):
+                # 정상 최근 파일은 같은 회차를 다시 실행할 때만 조회되므로 별도 파일을 만들지 않는다.
+                rental_backfill.write_marker(receipts, key, "reported")
         for key in failed_keys:
             if "/backfill-" in key:
                 rental_backfill.write_marker(receipts, key, "failed")
         summary["rental_quality"] = rental_quality
-        for field in (
-            "invalid_rows",
-            "duplicate_rows",
-            "return_conflicts",
-            "total_changes",
-        ):
+        for field in rental_backfill.COUNTS:
             summary[field] = sum(q[field] for q in rental_quality.values())
         # 파일 수와 거래 행 수를 분리한다. 같은 거래가 다음 조회에도 나타날 수 있다.
         missing = {entry["key"] for entry in failed} | set(deferred)
@@ -354,6 +361,14 @@ def main():
         action="store_true",
         help="보완 시도와 상태를 포함한 Drive 조회 목록",
     )
+    parser.add_argument(
+        "--prior", type=Path, help="품질을 복구할 기존 대여이력 원본 폴더"
+    )
+    parser.add_argument(
+        "--list-unreported",
+        action="store_true",
+        help="보고 확인이 없는 기존 대여이력 경로",
+    )
     parser.add_argument("--summary", type=Path, help="수집 결과 JSON 경로")
     args = parser.parse_args()
     now = args.started_at or datetime.now(KST)
@@ -373,6 +388,12 @@ def main():
         if args.existing
         else set()
     )
+    if args.list_unreported:
+        if args.kind != "rental_history":
+            parser.error("--list-unreported는 대여이력 전용입니다")
+        for key in rental_backfill.unreported(rental_tasks(now), existing):
+            print(key)
+        return
     if not collect(
         args.kind,
         now,
@@ -382,6 +403,7 @@ def main():
         args.summary,
         retry_inventory=True,
         receipts=args.receipts,
+        prior=args.prior,
     ):
         raise SystemExit(1)
 

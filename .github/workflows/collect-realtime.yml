@@ -80,6 +80,14 @@ jobs:
           echo "COLLECTION_STARTED_AT=$started" >> "$GITHUB_ENV"
           python3 -m ai_backend.collection.realtime "$KIND" --output "$WORK/raw" --started-at "$started" --list-lookup > "$WORK/keys"
           rclone lsf gdrive: --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3 --recursive --files-only --files-from "$WORK/keys" > "$WORK/existing"
+          if [ "$KIND" = rental_history ]; then
+            python3 -m ai_backend.collection.realtime "$KIND" --output "$WORK/raw" --started-at "$started" --existing "$WORK/existing" --list-unreported > "$WORK/unreported"
+            if [ -s "$WORK/unreported" ]; then
+              if ! rclone copy gdrive: "$WORK/prior" --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 2 --files-from "$WORK/unreported" --no-traverse; then
+                echo "::warning::일부 대여이력 품질을 복구하지 못했습니다. 새 회차 수집은 계속합니다."
+              fi
+            fi
+          fi
       - name: 원본 수집
         id: collect
         env:
@@ -87,7 +95,7 @@ jobs:
           SEOUL_API_KEY: ${{ secrets.SEOUL_API_KEY }}
           DATA_GO_KR_API_KEY: ${{ secrets.DATA_GO_KR_API_KEY }}
         run: |
-          python3 -m ai_backend.collection.realtime "$KIND" --output "$WORK/raw" --started-at "$COLLECTION_STARTED_AT" --existing "$WORK/existing" --receipts "$WORK/receipts" --summary "$WORK/collection-summary.json"
+          python3 -m ai_backend.collection.realtime "$KIND" --output "$WORK/raw" --started-at "$COLLECTION_STARTED_AT" --existing "$WORK/existing" --receipts "$WORK/receipts" --prior "$WORK/prior" --summary "$WORK/collection-summary.json"
       - name: 완성된 원본 및 수집 실패 보고서 게시
         id: upload
         if: ${{ !cancelled() && (steps.collect.outcome == 'success' || steps.collect.outcome == 'failure') }}
@@ -98,6 +106,7 @@ jobs:
         if: ${{ !cancelled() && env.KIND == 'daily' && steps.setup.outcome == 'success' }}
         run: python3 -m ai_backend.collection.audit coverage --root "$WORK/reports"
       - name: 실행 결과 기록
+        id: record
         if: always()
         env:
           CREATED_AT: ${{ steps.timing.outputs.created }}
@@ -130,7 +139,7 @@ jobs:
         run: |
           rclone copy "$WORK/reports" gdrive: --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3 --no-traverse --immutable
       - name: 서울 대여이력 보완 상태 게시
-        if: ${{ !cancelled() && env.KIND == 'rental_history' && steps.upload.outcome == 'success' && steps.publish.outcome == 'success' }}
+        if: ${{ !cancelled() && env.KIND == 'rental_history' && steps.upload.outcome == 'success' && steps.record.outcome == 'success' && steps.publish.outcome == 'success' }}
         run: |
           if [ -d "$WORK/receipts" ]; then
             rclone copy "$WORK/receipts" gdrive: --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3 --no-traverse --immutable

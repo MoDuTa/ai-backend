@@ -2,6 +2,22 @@
 
 import gzip
 import json
+import zlib
+from datetime import datetime
+
+from ai_backend.collection.sources import KST
+
+COUNTS = ("invalid_rows", "duplicate_rows", "return_conflicts", "total_changes")
+REASONS = {
+    "bike_id",
+    "rent_station",
+    "rent_time",
+    "return_time",
+    "return_station",
+    "return_pair",
+    "use_minutes",
+    "use_distance",
+}
 
 RETRIES = 2
 
@@ -20,10 +36,93 @@ def marker(key, state):
 def lookup_keys(key):
     for candidate in variants(key):
         yield candidate
+        yield marker(candidate, "reported")
         if "/backfill" in candidate:
             yield marker(candidate, "partial")
         if "/backfill-" in candidate:
             yield marker(candidate, "failed")
+
+
+def unreported(planned, existing):
+    # Drive가 반환한 문자열을 그대로 다운로드 경로로 사용하지 않는다.
+    for key, _ in planned:
+        for candidate in variants(key):
+            if candidate in existing and not any(
+                marker(candidate, state) in existing
+                for state in ("reported", "partial")
+            ):
+                yield candidate
+
+
+def read_quality(path):
+    """원본에서 허용한 건수만 복구한다. 구버전에서 빠진 품질은 0건으로 추정하지 않는다."""
+    with gzip.open(path, "rt", encoding="utf8") as stream:
+        data = json.load(stream)
+    obj = data["pages"][0]["response"]
+    hour = datetime.strptime(path.name, "%Y%m%d_%H.json.gz").replace(tzinfo=KST)
+    if (
+        data["schema_version"] != 1
+        or datetime.fromisoformat(obj["rental_hour"]) != hour
+    ):
+        raise ValueError
+    if "quality" not in obj:
+        return None
+    q = obj["quality"]
+    counts = {name: q[name] for name in ("raw_rows", *COUNTS)}
+    reasons = q["rejected_by_reason"]
+    if not isinstance(reasons, dict) or not reasons.keys() <= REASONS:
+        raise ValueError
+    if any(
+        type(n) is not int or n < 0
+        for n in (*counts.values(), *reasons.values(), obj["total"])
+    ):
+        raise ValueError
+    if (
+        sum(reasons.values()) != counts["invalid_rows"]
+        or counts["raw_rows"]
+        != obj["total"] + counts["invalid_rows"] + counts["duplicate_rows"]
+    ):
+        raise ValueError
+    return {**counts, "rejected_by_reason": reasons}
+
+
+def restore(planned, existing, output, receipts, prior):
+    """새 수집과 별개로 게시 확인이 없는 기존 파일의 경고를 이번 보고서에 싣는다."""
+    known = set(existing)
+    for key, _ in planned:
+        for name in lookup_keys(key):
+            root = receipts if name.startswith("metadata/") else output
+            if (root / name).is_file():
+                known.add(name)
+    restored, unavailable = {}, []
+    for key in unreported(planned, known):
+        path = output / key
+        if not path.is_file():
+            if prior is None:
+                continue  # 경로 목록만 받은 호출자는 원격 원본을 열 수 없다.
+            path = prior / key
+        try:
+            quality = read_quality(path)
+        except (
+            OSError,
+            zlib.error,
+            EOFError,
+            ValueError,
+            KeyError,
+            TypeError,
+            IndexError,
+            AttributeError,
+        ):
+            unavailable.append(key)
+            continue
+        if quality is None:
+            unavailable.append(key)
+            write_marker(receipts, key, "reported")
+            continue
+        restored[key] = quality
+        if "/backfill" in key and needs_retry(quality):
+            known.add(marker(key, "partial"))
+    return known, restored, unavailable
 
 
 def needs_retry(quality):
@@ -40,35 +139,20 @@ def write_marker(root, key, state):
     path.write_text(json.dumps({"state": state}), encoding="utf8")
 
 
-def retry_plan(planned, existing, output, receipts):
+def retry_plan(planned, existing):
     """실패한 보완 요청도 한 회로 센다. 시간 부족으로 미시도한 요청은 남겨 둔다."""
 
-    def present(key):
-        return key in existing or (output / key).is_file()
-
     for key, read in planned:
-        if "/backfill/" not in key or not present(key):
+        if "/backfill/" not in key or key not in existing:
             yield key, read
             continue
         latest = key
         for candidate in variants(key):
-            if present(candidate):
+            if candidate in existing:
                 latest = candidate
-                path = output / candidate
-                if path.is_file():
-                    with gzip.open(path, "rt", encoding="utf8") as stream:
-                        quality = json.load(stream)["pages"][0]["response"].get(
-                            "quality", {}
-                        )
-                    partial = needs_retry(quality)
-                else:
-                    partial = marker(candidate, "partial") in existing
-                if not partial:
+                if marker(candidate, "partial") not in existing:
                     break
-            elif (
-                marker(candidate, "failed") not in existing
-                and not (receipts / marker(candidate, "failed")).is_file()
-            ):
+            elif marker(candidate, "failed") not in existing:
                 latest = candidate
                 break
         yield latest, read
