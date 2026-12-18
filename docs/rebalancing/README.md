@@ -161,7 +161,42 @@ print(report["citizens"], report["balance_error"])
 2. 수락 확률은 `sigmoid(intercept + 추가 포인트/100 - 0.8 × 거리(m)/100)`입니다. 100m 이동에 추가 100P라면 기본값에서 약 21.4%입니다. 날짜·이용 ID·대여 또는 반납·시드가 같으면 동일한 난수를 사용합니다. 거절하면 원래 거래를 시도합니다.
 3. 수락하면 원래 사건을 대체하고 100m당 75초를 더합니다. 이동 시간은 초 단위로 반올림하며 최소 1초입니다. 대여 변경은 예정 반납도 같이 늦추고, 반납 변경은 도착까지 자전거를 운행 중으로 유지합니다. 재고를 예약하지 않으므로 도착할 때 실패할 수 있습니다. 이후에는 모든 정책에 같은 무상 재탐색 규칙을 적용합니다.
 
-`step().choices`로 개별 결정을 확인합니다. 하루 보고서의 `citizens.rental`과 `citizens.return`은 제안·수락·제안 지점 거래 성공(`offers`, `accepted`, `completed`)과 무상 이동(`free_moves`)을 구분합니다. `detour_minutes`는 두 이동의 자정까지 누적 시간이고 `pending`은 자정까지 도착하지 않은 건수입니다. 실제 첫 시도와 무상 재시도는 대여의 `first_rental`·`rental_retry`, 반납의 `first_return`·`retry`로 구분합니다. 지급 승인과 한도 차감은 10단계에서 처리할 예정입니다.
+`step().choices`로 개별 결정을 확인합니다. 하루 보고서의 `citizens.rental`과 `citizens.return`은 제안·수락·제안 지점 거래 성공(`offers`, `accepted`, `completed`)과 무상 이동(`free_moves`)을 구분합니다. `detour_minutes`는 두 이동의 자정까지 누적 시간이고 `pending`은 자정까지 도착하지 않은 건수입니다. 실제 첫 시도와 무상 재시도는 대여의 `first_rental`·`rental_retry`, 반납의 `first_return`·`retry`로 구분합니다.
+
+## 마일리지 승인과 한도
+
+공통 엔진은 대여 시작과 반납 완료가 성공한 시각에 각각 해당 지점의 정책을 확인합니다. 우회하지 않은 이용도 대상이 될 수 있습니다. 제안 수락은 예산을 예약하지 않습니다. 우회 도중 정책이 종료되거나 거래가 실패하면 해당 제안에 비용을 부과하지 않습니다. 재탐색 후 성공한 거래에는 도착지 정책을 적용합니다.
+
+| 설정 | 실험 기본값 | 의미 |
+| --- | --- | --- |
+| `per_event`, `per_trip` | 300P, 300P | 방향 한 건과 같은 이용의 대여·반납 합계 한도 |
+| `daily`, `monthly` | 600P, 6,000P | 개인별 KST 일·월 한도 |
+| `city_daily` | `None` | 설정하면 모든 센터가 같은 일 예산을 사건 순서대로 사용 |
+| `partial` | `False` | 100P 요청에 50P만 남으면 0P 승인. `True`면 50P 승인 |
+| `show_available` | `False` | 제안에는 정책 금액을 표시. `True`면 제안 시점의 한도와 승인 방식을 반영 |
+
+위의 `day`와 `Example`로 다음처럼 실행합니다. `step().payments`에는 거래별 심사 내역, `step().approved_points`에는 해당 10분의 승인 합계가 남습니다. 하루 보고서에서는 `mileage.approved_points`가 비용이고 `rental`·`return`의 승인 건수에 부분 승인도 포함됩니다. `limited_by`는 일부 또는 전부를 지급하지 못한 원인별 건수입니다.
+
+```python
+import json
+from ai_backend.rebalancing.engine import MileageLimits, MileageState
+
+limits = MileageLimits(city_daily=100_050)
+engine = day.engine(policy=Example(), response=CitizenResponse(seed=42),
+                    mileage_limits=limits, mileage_seed=42)
+report = run_day(engine, mock=False)
+print(report["mileage"])
+
+# 개별 이용 이력은 로컬에만 보관합니다. 실행별로 새 경로를 사용합니다.
+path = Path("data") / f"mileage-{day.initial.at.date()}-example.json"
+with path.open("x", encoding="utf-8") as file:
+    json.dump(engine.mileage_state.to_dict(), file)
+opening = MileageState.from_dict(json.loads(path.read_text(encoding="utf-8")))
+```
+
+다음 날 입력을 만든 뒤 `next_day.engine(policy=Example(), response=CitizenResponse(seed=42), mileage_limits=limits, mileage_seed=42, mileage_opening=opening)`으로 이어갑니다. 지급 원장의 기준 시각은 새 실행 시작과 같아야 합니다. 자정에는 일 누적, 매월 1일 자정에는 월 누적도 초기화합니다. 이용 ID와 방향별 승인 기록은 유지합니다. 이 파일의 복원 범위는 지급 원장입니다. 자전거와 차량 상태는 하루 입력에서 따로 준비합니다.
+
+개인 자료가 있다면 `rider_ids={이용ID: 가명ID}`로 전날 출발분을 포함한 모든 운행의 이용자를 지정하고, `MileageState(day.initial.at, monthly=월누적액)`에 가명별 잔액 사용분을 넣습니다. 복원 시 누적액에 없는 이용자는 0P에서 시작합니다. 이용자 매핑을 생략하면 시드와 이용 ID로 가상 계정 5만 개 중 하나를 선택합니다. 시작 이력을 생략하면 전날까지 가능한 월 누적액을 100P 단위 균등분포로 합성합니다. 보고서의 `mileage.assumptions`에 한도, 합성 여부, 시드와 시작 월 누적 분포를 기록합니다. 실제 따릉이 지급 규칙이나 이용자 분포를 추정한 값은 아닙니다.
 
 ## FieldOps 전체 계획과 부분 갱신
 

@@ -4,6 +4,7 @@ from .balance import BikeBalance, ConservationError
 from .citizens import CitizenChoice, CitizenResponse, ReturnOption
 from .core import SimulationEngine, StepPlan, StepResult
 from .events import EventKind, EventResult, Outcome, Trip, TruckCompletion
+from .mileage import MileageLedger, MileageLimits, MileageState, Payment
 
 __all__ = [
     "BikeBalance",
@@ -12,7 +13,11 @@ __all__ = [
     "ConservationError",
     "EventKind",
     "EventResult",
+    "MileageLedger",
+    "MileageLimits",
+    "MileageState",
     "Outcome",
+    "Payment",
     "ReturnOption",
     "SimulationEngine",
     "StepPlan",

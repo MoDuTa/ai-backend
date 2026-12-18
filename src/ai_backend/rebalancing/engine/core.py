@@ -1,7 +1,7 @@
 """10분 단위 서울 전역 정책 결정과 사건 실행. 외부 서비스나 파일 경로를 참조하지 않는다."""
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
 from typing import Protocol
@@ -20,6 +20,7 @@ from .balance import BikeBalance, ConservationError, Fleet
 from .citizens import CitizenChoice, CitizenResponse, ReturnOption
 from .events import EventQueue, EventResult, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider
+from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
 from .network import Interval
 
 STEP = timedelta(minutes=10)
@@ -54,6 +55,11 @@ class StepResult:
     snapshot: NetworkSnapshot
     balance: BikeBalance
     choices: tuple[CitizenChoice, ...] = ()
+    payments: tuple[Payment, ...] = ()
+
+    @property
+    def approved_points(self) -> int:
+        return sum(payment.approved for payment in self.payments)
 
 
 class SimulationEngine:
@@ -76,15 +82,37 @@ class SimulationEngine:
         return_options: Mapping[str, Iterable[ReturnOption]] | None = None,
         offer_options: Mapping[str, Iterable[ReturnOption]] | None = None,
         response: CitizenResponse | None = None,
+        mileage_limits: MileageLimits | None = None,
+        mileage_opening: MileageState | None = None,
+        rider_ids: Mapping[str, str] | None = None,
+        mileage_seed: int = 0,
     ) -> None:
         self._queue = EventQueue(trips)
+        carry_in = tuple(carry_in)
+        if mileage_limits is None:
+            mileage_limits = MileageLimits()
+        self._ledger = MileageLedger(
+            initial.at,
+            (trip.trip_id for group in (self._queue.trips, carry_in) for trip in group),
+            limits=mileage_limits,
+            rider_ids=rider_ids,
+            opening=mileage_opening,
+            seed=mileage_seed,
+        )
+        response = response or CitizenResponse()
+        if mileage_limits.show_available:
+            if response.quote is not None:
+                raise ValueError(
+                    "사용자 표시액 함수와 한도 반영 표시를 동시에 설정할 수 없습니다."
+                )
+            response = replace(response, quote=self._ledger.quote)
         self._fleet = Fleet(
             initial,
             self._queue,
             carry_in,
             external_stations,
             return_options or {},
-            response or CitizenResponse(),
+            response,
             offer_options,
         )
         self._balance = self._fleet.measure(initial)
@@ -106,6 +134,15 @@ class SimulationEngine:
     @property
     def balance(self) -> BikeBalance:
         return self._balance
+
+    @property
+    def mileage_state(self) -> MileageState:
+        """현재 경계 직전의 승인 이력을 다음 실행에 전달할 때만 복사한다."""
+        return self._ledger.snapshot()
+
+    @property
+    def mileage_assumptions(self) -> dict:
+        return self._ledger.assumptions.copy()
 
     @property
     def in_transit(self) -> Mapping[str, Trip]:
@@ -182,6 +219,7 @@ class SimulationEngine:
         interval = Interval(self.snapshot)
         results = []
         choices = []
+        payments = []
         if self._vehicles is not None:
             self._vehicles.start(self._queue, self.snapshot.at, stop)
         for kind, event in self._queue.before(stop):
@@ -191,6 +229,12 @@ class SimulationEngine:
             if result is None:
                 continue
             results.append(result)
+            # 원래 제안과 다른 시각·지점에서 성공해도 그때의 행동으로만 정산한다.
+            nominal = policy_points(plan.decision.actions.get(result.station_no), kind)
+            if nominal:
+                payment = self._ledger.settle(result, nominal)
+                if payment is not None:
+                    payments.append(payment)
             if self._vehicles is not None and isinstance(event, TruckCompletion):
                 self._vehicles.complete(event, result)
 
@@ -198,9 +242,15 @@ class SimulationEngine:
             self._vehicles.finish(interval)
         updated = interval.finish(stop)
         self._balance = self._fleet.measure(updated)
+        self._ledger.advance(stop)
         self._snapshot = updated
         self._observation = None
         self._plan = None
         return StepResult(
-            plan, tuple(results), self.snapshot, self.balance, tuple(choices)
+            plan,
+            tuple(results),
+            self.snapshot,
+            self.balance,
+            tuple(choices),
+            tuple(payments),
         )

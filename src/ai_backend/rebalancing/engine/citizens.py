@@ -6,8 +6,9 @@ from datetime import datetime, timedelta
 from hashlib import blake2b
 from math import exp, isfinite
 
-from ..contracts import Mileage, StationAction
+from ..contracts import StationAction
 from .events import EventKind, Trip
+from .mileage import policy_points
 from .network import Interval
 
 SECONDS_PER_METER = 0.75  # 100m에 1.25분
@@ -102,14 +103,15 @@ class CitizenResponse:
         at: datetime,
         kind: EventKind,
     ) -> int:
-        action = actions.get(station)
-        target = Mileage.RENTAL_100 if kind is EventKind.RENTAL else Mileage.RETURN_100
-        if action is None or action.mileage is not target:
+        nominal = policy_points(actions.get(station), kind)
+        if not nominal:
             return 0
         points = (
-            100 if self.quote is None else self.quote(trip_id, kind, station, at, 100)
+            nominal
+            if self.quote is None
+            else self.quote(trip_id, kind, station, at, nominal)
         )
-        if type(points) is not int or not 0 <= points <= 100:
+        if type(points) is not int or not 0 <= points <= nominal:
             raise ValueError("표시 가능액은 0~100의 정수여야 합니다.")
         return points
 

@@ -49,6 +49,8 @@ def run_day(
     rentals, returns, retry, trucks = Counter(), Counter(), Counter(), Counter()
     rental_retry = Counter()
     responses = {kind: Counter() for kind in (EventKind.RENTAL, EventKind.RETURN)}
+    mileage = {kind: Counter() for kind in responses}
+    limited_by = Counter()
     midnight = start.at + timedelta(days=1)
     ranges = Counter()
     controls = Counter()
@@ -81,6 +83,15 @@ def run_day(
                 p.after_120m is not None for p in observation.projections.values()
             )
 
+        for payment in result.payments:
+            paid = mileage[payment.kind]
+            paid["requested_points"] += payment.requested
+            paid["approved_points"] += payment.approved
+            paid["approved"] += int(payment.approved > 0)
+            paid["partial"] += int(0 < payment.approved < payment.requested)
+            paid["rejected"] += int(payment.approved == 0)
+            if payment.approved < payment.requested:
+                limited_by[payment.reason] += 1
         for choice in result.choices:
             counts = responses[choice.kind]
             if choice.retry:
@@ -143,6 +154,24 @@ def run_day(
         "first_return": _attempts(returns),
         "rental_retry": _attempts(rental_retry),
         "retry": _attempts(retry),
+        "mileage": {
+            "assumptions": engine.mileage_assumptions,
+            "approved_points": sum(c["approved_points"] for c in mileage.values()),
+            "limited_by": dict(limited_by),
+            **{
+                kind.name.lower(): {
+                    key: counts[key]
+                    for key in (
+                        "requested_points",
+                        "approved_points",
+                        "approved",
+                        "partial",
+                        "rejected",
+                    )
+                }
+                for kind, counts in mileage.items()
+            },
+        },
         "citizens": {
             kind.name.lower(): {
                 "offers": counts["offers"],
