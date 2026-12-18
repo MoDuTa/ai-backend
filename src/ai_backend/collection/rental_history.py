@@ -147,6 +147,7 @@ def rental_pages(hour):
     rejected = Counter()
     raw_count = 0
     changes = 0
+    previous_received = None
     while True:
         # 중복·오류를 걸러낸 뒤에도 다음 페이지의 시작 번호는 원본 기준이다.
         start = raw_count + 1
@@ -155,6 +156,10 @@ def rental_pages(hour):
         received = datetime.fromisoformat(page["collected_at"])
         if received.tzinfo is None:
             raise SourceError("대여이력 수신 시각 오류")
+        # 뒤 페이지에 반납을 합칠 때 최초 대여 수신 시각이 반납 수신 시각보다 늦어지지 않게 한다.
+        if previous_received is not None and received < previous_received:
+            raise SourceError("대여이력 페이지 수신 시각 역전")
+        previous_received = received
         count, rows = _page_data(page, not pages)
         if (
             count < 0

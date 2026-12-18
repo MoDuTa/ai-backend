@@ -167,6 +167,60 @@ def test_filter_and_dedup_keep_raw_offsets_and_first_seen(monkeypatch, tmp_path)
     assert trip["rent_delay_seconds"] == 120 and trip["return_delay_seconds"] == 180
 
 
+@pytest.mark.parametrize("recover", [True, False])
+def test_reversed_page_time_retries_whole_hour_before_saving(
+    monkeypatch, tmp_path, recover
+):
+    from ai_backend.preprocessing.rental_history_month import convert
+
+    monkeypatch.setattr(trips, "PAGE_SIZE", 1)
+    first = HOUR + timedelta(minutes=8)
+    pending = dict(ride(), RTN_DT="", RTN_ID="")
+    reversed_pages = [
+        response([pending], 2, first),
+        response([ride()], 2, first - timedelta(seconds=1)),
+    ]
+    # 재조회는 첫 페이지부터 다시 시작하며 같은 시각에 받은 두 페이지도 유효하다.
+    retry_at = first + timedelta(seconds=5)
+    normal = [response([pending], 2, retry_at), response([ride()], 2, retry_at)]
+    pages = iter(reversed_pages + (normal if recover else reversed_pages * 2))
+    starts = []
+    plan = [next(trips.rental_tasks(HOUR))]
+    key = plan[0][0]
+    path = tmp_path / key
+
+    def read(url, open_url):
+        assert not path.exists()
+        starts.append(url.split("/tbCycleRentData/")[1].split("/")[0])
+        return next(pages)
+
+    monkeypatch.setattr(trips, "fetch", read)
+    summary = tmp_path / "summary.json"
+    assert (
+        realtime.collect_plan(
+            "rental_history", HOUR, tmp_path, set(), plan, summary, sleep=lambda _: None
+        )
+        is recover
+    )
+    report = json.loads(summary.read_bytes())
+    assert starts == ["1", "2"] * (2 if recover else 3)
+    assert report["retries"] == {key: 1 if recover else 2}
+    if not recover:
+        assert not path.exists()
+        assert report["written"] == 0
+        assert report["failed"] == [
+            {"key": key, "error": "대여이력 페이지 수신 시각 역전"}
+        ]
+        return
+
+    with gzip.open(path, "rt", encoding="utf8") as stream:
+        saved = json.load(stream)["pages"]
+    assert saved[1]["response"]["rows"][0]["rent_first_seen_at"] == retry_at.isoformat()
+    assert report["duplicate_rows"] == 1
+    result = convert(tmp_path, "2026-12", tmp_path / "out")
+    assert result["rent"]["samples"] == result["return"]["samples"] == 1
+
+
 def test_conflicting_returns_do_not_invent_a_destination(monkeypatch):
     rows = [ride(), dict(ride(), RTN_ID="999"), ride(), ride("other")]
     monkeypatch.setattr(trips, "fetch", lambda url, open_url: response(rows))
