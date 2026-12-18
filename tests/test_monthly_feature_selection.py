@@ -1495,9 +1495,13 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
     async def check_teammate() -> None:
         async with user_simulation(teammate) as user:
             await user.open("/")
+            [choice] = user.find(marker="training-horizon").elements
+            with user:
+                choice.set_value(60)
             [tabs] = user.find(kind=ui.tabs).elements
             with user:
                 tabs.set_value("training")
+            await user.should_see(kind=ui.select, content="학습셋 위치", retries=50)
             [location] = user.find(kind=ui.select, content="학습셋 위치").elements
             assert location.value == str(shared)
             user.find(kind=ui.checkbox, content="2024-05").click()
@@ -1529,9 +1533,13 @@ def test_explicit_drive_switch_from_local_elevation(work_dir: Path) -> None:
     async def check():
         async with user_simulation(page) as user:
             await user.open("/")
+            [choice] = user.find(marker="training-horizon").elements
+            with user:
+                choice.set_value(60)
             [tabs] = user.find(kind=ui.tabs).elements
             with user:
                 tabs.set_value("training")
+            await user.should_see(kind=ui.select, content="학습셋 위치", retries=50)
             [field] = user.find(kind=ui.select, content="학습셋 위치").elements
             assert field.value == str(local)
             with user:

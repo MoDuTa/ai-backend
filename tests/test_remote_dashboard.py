@@ -99,7 +99,7 @@ class Queue:
         self.requests = {}
         self.lose_response = False
 
-    def datasets(self, selection=None):
+    def datasets(self, selection=None, *, max_minutes=60):
         if selection:
             selected = selection.training_months + selection.validation_months
             return {PROFILE: tuple(m for m in self.months if m in selected)}
@@ -199,6 +199,7 @@ def test_remote_form_posts_one_request_and_shows_history(queue, retry):
             await user.should_see("대기 · 0%", retries=50)
             assert not submit.enabled
             [saved] = queue.requests.values()
+            assert saved.training.max_minutes == 120
             assert saved.training.training_months == ("2024-01", "2024-02")
             assert (
                 saved.worker_id == "desktop"
