@@ -156,7 +156,9 @@ months = ("2024-01", "2024-02")
 recipe = CustomFeature(
     region="seoul",
     label="대여소 주변 미세먼지 농도",
-    files=tuple(f"processed/environment/seoul/station_air_quality/{m}.parquet" for m in months),
+    files=tuple(
+        f"processed/environment/seoul/station_air_quality/{m}.parquet" for m in months
+    ),
     scope="station",
     keys=("station_no",),
     available_column="available_at_kst",
@@ -247,6 +249,7 @@ feature_id = register_custom_feature(drive, recipe)
 - 부족·포화 기준을 확정하면 판정 기준 버전, 5단계 Macro-F1, 매우 부족·매우 포화 각각의 정밀도·재현율·표본 수를 함께 기록합니다. 마일리지 효과는 후보 선정·제안·참여·재고 변화와 비교 대상을 관측한 운영 평가에서 다룹니다.
 - 워크플로우 상태 변경은 `WorkflowRecord`의 잠금 안에서 갱신하고, 정지 요청은 처리 경계에서 확인합니다. `stopping`은 실행 중인 상태입니다. 실제 종료 처리는 `execute_workflow`에서 수행합니다. 평가 방식을 변경하면 `MonthlyCheckpoint.identity`의 버전과 입력 범위를 확인하고 `tests/test_workflow_stop.py`, `tests/test_model_c_metrics.py`에서 재개 결과를 검증합니다.
 
+- 이어 실행의 이전 체크포인트는 로컬 모델과 지표의 검증·게시가 성공한 뒤에만 정리합니다. 모델은 실행 ID와 `fit_identity`, 검증 파일은 실행 ID와 대상 월을 확인합니다. 링크·Junction·다른 실행의 파일은 건드리지 않으며 정리 실패는 경고로 남깁니다. Drive 게시 재시도에는 완성된 로컬 모델을 사용합니다.
 - 통합 워크플로우의 기록은 로컬 `data/workflows/`에 저장합니다. 정제·학습셋 생성·품질 확인은 월 단위로 실행하고 여러 학습 월을 한 모델 실행으로 묶습니다. 다시 실행할 때 입력과 출력 체크섬, 품질 기록, 모델에 기록된 데이터 ID를 확인합니다. 게시 실패는 동일 모델 ID로 재시도하며 완성된 공유 실행의 파일도 대조합니다.
 
 ## 검증과 인계
