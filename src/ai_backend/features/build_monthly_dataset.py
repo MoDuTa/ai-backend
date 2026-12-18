@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
-from ai_backend.duckdb_config import duckdb_memory_limit
+from ai_backend.duckdb_config import monthly_config
 from ai_backend.features import daejeon_monthly, local_data
 from ai_backend.features.custom_features import stage_custom_feature
 from ai_backend.features.daejeon_periods import split
@@ -32,7 +32,6 @@ from ai_backend.features.monthly_context import (
     load_events,
     load_holidays,
     load_transit,
-    write_station_batches,
 )
 from ai_backend.features.monthly_inputs import (
     CAPACITY_JOIN,
@@ -40,7 +39,6 @@ from ai_backend.features.monthly_inputs import (
     DAEJEON_WEATHER_VERSION,
     PRESSURE_RELEASE,
     SRTM_JOIN,
-    STATION_SNAPSHOTS_SQL,
     TRANSIT_HISTORY_DAYS,
     WEATHER_LAG_MINUTES,
     MonthInputs,
@@ -73,6 +71,7 @@ from ai_backend.features.seoul_weather import (
     stage_weather_fills,
 )
 from ai_backend.features.sharing_policy import srtm_local_only
+from ai_backend.features.station_batches import BatchCallback, write_station_batches
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.neighbor_usage_nd import (
     nd_coverage,
@@ -116,6 +115,7 @@ def write_features(
     output: Path,
     *,
     legacy: bool,
+    batch_progress: BatchCallback | None = None,
 ) -> dict | None:
     start, end = inputs.start, inputs.end
     files = inputs.files
@@ -129,7 +129,28 @@ def write_features(
         "(hour(t.prediction_at_kst)*6 + minute(t.prediction_at_kst)//10)::UTINYINT AS slot_10min",
     ]
     joins = []
-    query_params = [str(files["stations"][0]), start, end]
+    query_params = []
+    # 한 달에 적용된 기준판과 시각은 배치마다 바뀌지 않는다. 기준판 선택은
+    # 대여소를 나누기 전에 월 전체에 적용해 게시일 다음 날 규칙을 유지한다.
+    station_sql = station_query(coordinates="srtm_elevation" in selected)
+    station_file = str(files["stations"][0])
+    db.execute(
+        "CREATE TEMP TABLE monthly_slots AS " + station_sql + f"""
+        , slots AS (
+            SELECT t AS prediction_at_kst, t::DATE AS day,
+                   date_trunc('hour',t) - INTERVAL '{WEATHER_LAG_MINUTES} minutes' AS observation_hour
+            FROM range(?::TIMESTAMP, ?::TIMESTAMP, INTERVAL '10 minutes') AS time_grid(t)
+        )
+        SELECT slots.*, snapshots.snapshot_month, snapshots.available_on
+        FROM slots ASOF JOIN snapshots ON slots.day >= snapshots.available_on
+        """, [station_file, start, end],
+    )
+    db.execute(
+        "CREATE TEMP TABLE monthly_stations AS " + station_sql + """
+        SELECT * FROM stations WHERE nullif(station_no, '') IS NOT NULL
+        AND snapshot_month IN (SELECT snapshot_month FROM monthly_slots)
+        """, [station_file],
+    )
     columns.extend(calendar_columns(selected))
     if "capacity" in selected:
         joins.append(CAPACITY_JOIN)
@@ -275,43 +296,27 @@ def write_features(
         joins.append(join)
         columns.extend(values)
 
-    query = (
-        station_query(coordinates="srtm_elevation" in selected)
-        + f"""
-        , slots AS (
-            SELECT t AS prediction_at_kst, t::DATE AS day,
-                   date_trunc('hour',t) - INTERVAL '{WEATHER_LAG_MINUTES} minutes' AS observation_hour
-            FROM range(?::TIMESTAMP, ?::TIMESTAMP, INTERVAL '10 minutes') AS time_grid(t)
-        ), as_of_slots AS (
-            SELECT slots.*, snapshots.snapshot_month, snapshots.available_on
-            FROM slots ASOF JOIN snapshots ON slots.day >= snapshots.available_on
-        )
+    query = f"""
         SELECT {", ".join(columns)}
-        FROM as_of_slots t JOIN stations s USING (snapshot_month)
+        FROM monthly_slots t JOIN monthly_stations s USING (snapshot_month)
         {" ".join(joins)}
-        WHERE nullif(s.station_no, '') IS NOT NULL
-        """
-    )
-    order = " ORDER BY s.station_no, t.prediction_at_kst"
-    if not recent_keys and not neighbors and not use_t4 and not nd_groups:
-        db.sql(query + order, params=query_params).write_parquet(str(output), compression="zstd")
-        return weather_info
-
-    # 최근 실적은 월 수백만 행입니다. 번호순으로 나눠 조인하고 한 파일에
-    # 차례로 써서 전체 대여소를 동시에 정렬할 때의 메모리 사용을 줄입니다.
-    numbers = db.execute(
-        STATION_SNAPSHOTS_SQL
-        + "SELECT DISTINCT station_no FROM stations WHERE nullif(station_no, '') IS NOT NULL ORDER BY 1",
-        [query_params[0]],
-    ).fetchall()
-    # N-D가 선택되면 T4 실적은 N-D와 함께 한 번만 읽는다.
-    extra_ranges = len(nd_groups) + int(use_t4 and not nd_groups)
+        WHERE s.station_no BETWEEN ? AND ?
+        ORDER BY s.station_no, t.prediction_at_kst
+    """
+    stations = [row[0] for row in db.execute(
+        "SELECT DISTINCT station_no FROM monthly_stations ORDER BY 1"
+    ).fetchall()]
+    if not stations:
+        raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
+    bound_pairs = 1 + len(neighbors) + len(nd_groups) + int(use_t4 and not nd_groups)
     try:
         write_station_batches(
-            db, output, numbers, query, query_params, neighbors, order,
-            extra_ranges=extra_ranges,
+            db, output, stations, query,
+            lambda lo, hi: query_params + [lo, hi] * bound_pairs,
+            batch_progress=batch_progress,
         )
     finally:
+        db.execute("DROP TABLE monthly_stations; DROP TABLE monthly_slots")
         if use_t4 or nd_groups:
             db.execute("DROP TABLE t4_counts")
         if nd_groups:
@@ -327,6 +332,7 @@ def build_monthly_dataset(
     features: tuple[str, ...] | None = None,
     *,
     progress: Callable[[BuildStage], None] | None = None,
+    batch_progress: BatchCallback | None = None,
     include_estimated_zeros: bool = False,
     region: str = SEOUL,
     target_policy: str | None = None,
@@ -461,14 +467,7 @@ def build_monthly_dataset(
             scratch / "features.parquet",
             scratch / "targets.parquet",
         )
-        with duckdb.connect(
-            config={
-                "temp_directory": str(scratch),
-                "memory_limit": duckdb_memory_limit(),
-                "threads": 2,
-                "preserve_insertion_order": False,
-            }
-        ) as db:
+        with duckdb.connect(config=monthly_config(scratch)) as db:
             weather_info = None
             if daejeon:
                 station_hashes = tuple(
@@ -487,7 +486,9 @@ def build_monthly_dataset(
                     db, inputs, selected, feature_path, station_hashes=station_hashes
                 )
             else:
-                weather_info = write_features(db, inputs, selected, feature_path, legacy=legacy)
+                weather_info = write_features(
+                    db, inputs, selected, feature_path, legacy=legacy, batch_progress=batch_progress
+                )
             feature_count = pq.read_metadata(feature_path).num_rows
             if not feature_count:
                 raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
@@ -518,6 +519,7 @@ def build_monthly_dataset(
                     targets,
                     evidence=inputs.files.get("target_evidence", ()),
                     status_files=status_files,
+                    batch_progress=batch_progress,
                     horizon=horizon,
                 )
             report(BuildStage.QUALITY)

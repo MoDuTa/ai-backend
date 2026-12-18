@@ -783,6 +783,7 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
     asyncio.run(submit())
     [job] = executions
     request = job.read()["request"]
+    assert request["max_minutes"] == 120
     assert request["algorithm"] == "random_forest"
     if tune:
         assert request["tuning_trials"] == 2

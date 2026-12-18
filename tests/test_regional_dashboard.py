@@ -25,6 +25,16 @@ async def select_daejeon(user):
     return region
 
 
+async def select_training_month(user):
+    # 대전도 처음에는 120분을 표시하고 기존 60분 학습셋으로 전환할 수 있다.
+    [choice] = user.find(marker="training-horizon").elements
+    assert choice.value == 120
+    with user:
+        choice.set_value(60)
+    await user.should_see(kind=ui.checkbox, content="2025-06", retries=100)
+    user.find(kind=ui.checkbox, content="2025-06").click()
+
+
 def test_restore_daejeon_training_after_reconnect(monthly, tmp_path, monkeypatch):
     status = TrainingStatus(
         "대전 실행", Progress("fit", "타슈 모델 학습 중"), "fit", region="daejeon"
@@ -58,7 +68,7 @@ def test_daejeon_training_tab(monthly, tmp_path):
             user.find(kind=ui.tab, content="학습").click()
             await user.should_see("대전 타슈 · 학습")
             await user.should_see(marker="mode-optuna")
-            user.find(kind=ui.checkbox, content="2025-06").click()
+            await select_training_month(user)
             for label in ("검증 시작 월", "검증 종료 월"):
                 [field] = user.find(kind=ui.select, content=label).elements
                 assert field.options == ["2025-07"]
@@ -129,6 +139,7 @@ def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
             assert job.root == jobs / "regions/daejeon"
             request = job.read()["request"]
             assert request["target_policy"] == "C"
+            assert request["max_minutes"] == 120
             await user.should_see("정답 정책 C · 추정 구간 학습 가중치 0.5")
             assert request["region"] == "daejeon" and not request["prepare_missing"]
             assert request["algorithm"] == "random_forest"
@@ -157,7 +168,7 @@ def test_daejeon_tuning_refit_and_region_switch(monthly, tmp_path):
         async with user_simulation(page) as user:
             region = await select_daejeon(user)
             user.find(kind=ui.tab, content="학습").click()
-            user.find(kind=ui.checkbox, content="2025-06").click()
+            await select_training_month(user)
             for label in ("검증 시작 월", "검증 종료 월"):
                 [field] = user.find(kind=ui.select, content=label).elements
                 with user:

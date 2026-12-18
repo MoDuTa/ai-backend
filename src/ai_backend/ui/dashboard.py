@@ -25,10 +25,7 @@ from ai_backend.features.registry import DAEJEON_LABELS
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
-from ai_backend.training.prediction_horizons import (
-    SUPPORTED_HORIZONS,
-    PredictionHorizon,
-)
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import (
     RUN_DESCRIPTION_LIMIT,
     Operator,
@@ -44,6 +41,7 @@ from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.ui.collection_workspace import collection_workspace
 from ai_backend.ui.connection import RECONNECT_SECONDS, logger, watch_connection
 from ai_backend.ui.data_workspace import dataset_workspace
+from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
 from ai_backend.ui.simulation_workspace import simulation_workspace
@@ -207,7 +205,9 @@ def dashboard(
     if state and isinstance(state.values.get("drive"), str):
         drive = Path(state.string("drive")) if state.string("drive") else None
     source_root = drive
-    initial_horizon = PredictionHorizon(state.horizon_minutes() if state else 60)
+    initial_horizon = PredictionHorizon(
+        state.horizon_minutes() if state else DEFAULT_UI_MINUTES
+    )
     selected_dataset_root = initial_horizon.dataset_root(output_dir.resolve())
     selection: Selection | None = None
     selected_profile: str | None = None
@@ -372,10 +372,7 @@ def dashboard(
             )
             minutes = (
                 ui.select(
-                    {
-                        n: f"{n}분 · 모델 {PredictionHorizon(n).model_count}개"
-                        for n in SUPPORTED_HORIZONS
-                    },
+                    horizon_options(),
                     value=initial_horizon.max_minutes,
                     label="최대 예측 시간",
                 )

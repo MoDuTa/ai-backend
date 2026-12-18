@@ -34,6 +34,7 @@ from ai_backend.features.regions import (
     regional_output,
 )
 from ai_backend.features.registry import DAEJEON_PROFILE, DAEJEON_PROFILE_BASIS
+from ai_backend.features.station_batches import BatchCallback
 from ai_backend.flows.seoul_preparation import prepare_seoul_inputs
 from ai_backend.preprocessing.neighbor_usage_nd import nd_metadata
 from ai_backend.preprocessing.rental_profile_pf import pf_metadata
@@ -298,6 +299,7 @@ class MonthlyPipeline:
         *,
         reuse: bool = True,
         progress: Callable[[BuildStage], None] | None = None,
+        batch_progress: BatchCallback | None = None,
         expected_catalog: str | None = None,
     ) -> tuple[int, int] | None:
         """입력 버전이 같은 기존 월은 재사용하고, 새 월은 피처·정답 행 수를 반환한다."""
@@ -324,6 +326,7 @@ class MonthlyPipeline:
             include_estimated_zeros=self.include_estimated_zeros,
             target_policy=self.target_policy,
             progress=progress,
+            batch_progress=batch_progress,
             expected_catalog=expected_catalog,
             expected_station_identity=self.station_identity,
         )

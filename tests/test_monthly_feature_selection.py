@@ -641,8 +641,7 @@ def write_neighbor_maps(root: Path) -> None:
     )
 
 
-def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
-    drive, out = work_dir / "drive", work_dir / "out"
+def write_neighbor_usage_fixture(drive: Path) -> None:
     write_fixture(drive)
     write_neighbor_maps(drive)
     (drive / STATION_SNAPSHOTS).write_text(
@@ -659,6 +658,38 @@ def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
         CROSS JOIN range(TIMESTAMP '2024-05-06 23:00', TIMESTAMP '2024-05-07 00:10',
                          INTERVAL '10 minutes') AS slots(t)
     """).write_parquet(str(drive / RENTAL_COUNTS / "2024-05.parquet"))
+
+
+def test_neighbor_features_match_across_station_batch_boundaries(work_dir, monkeypatch):
+    drive = work_dir / "drive"
+    write_neighbor_usage_fixture(drive)
+    build_recent_usage(drive, "2024-05")
+    groups = ("sd", "od", "dc", "nd_sd", "nd_od", "nd_dc")
+    outputs = []
+    for size in (100, 1):
+        monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", str(size))
+        out = work_dir / str(size)
+        build_monthly_dataset(drive, out, "2024-05", groups)
+        outputs.append(out / feature_profile(groups) / "2024-05")
+
+    # 배치가 1곳이면 기준 대여소 1과 이웃 2·3은 모두 다른 배치다.
+    # 기준판이 교체되는 자정에 이웃 실적이 실제로 반영되는지도 확인한다.
+    assert duckdb.sql("""
+        SELECT sd_rental_sum_10m, od_return_sum_10m, dc_return_sum_10m,
+               nd_sd_rental_sum_10m, nd_od_return_sum_10m, nd_dc_return_sum_10m
+        FROM read_parquet(?)
+        WHERE station_no='1' AND prediction_at_kst=TIMESTAMP '2024-05-07 00:00'
+    """, params=[str(outputs[1] / "features.parquet")]).fetchall() == [(4, 7, 2, 4, 7, 2)]
+    for name in ("features.parquet", "targets.parquet"):
+        whole, split = [pq.read_table(folder / name) for folder in outputs]
+        assert whole.equals(split)
+    whole, split = [read_quality(folder / "quality.json") for folder in outputs]
+    assert whole["neighbor_coverage"] == split["neighbor_coverage"]
+
+
+def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_neighbor_usage_fixture(drive)
     keys = ("sd", "od", "dc")
     assert not set(keys).intersection(find_month_inputs(drive, "2024-05").files)
     request = WorkflowRequest(
@@ -737,6 +768,32 @@ def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
     dc.with_name("manifest.json").write_text("{}")
     with pytest.raises(ValueError, match="DC 매핑"):
         build_monthly_dataset(drive, out, "2024-05", ("dc",))
+
+
+def test_stage_nd_respects_station_batch_size(monkeypatch):
+    from unittest.mock import Mock
+
+    from ai_backend.preprocessing.neighbor_usage_nd import stage_nd
+
+    monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", "2")
+    with duckdb.connect() as db:
+        db.execute("""
+            CREATE TEMP TABLE t4_counts AS
+            SELECT id AS station_no, TIMESTAMP '2024-05-01' AS bucket_start_kst,
+                   1 AS rental_count, 0 AS return_count
+            FROM (VALUES ('2'), ('10'), ('1')) AS stations(id)
+        """)
+        tracked = Mock(wraps=db)
+        stage_nd(tracked, ())
+        # 문자열 순서로 두 곳씩 나누고 마지막 한 곳도 집계한다.
+        ranges = [
+            call.args[1] for call in tracked.execute.call_args_list
+            if call.args[0].startswith("INSERT INTO nd_recent")
+        ]
+        assert ranges == [["1", "10"], ["2", "2"]]
+        assert db.execute("""
+            SELECT station_no, count(*) FROM nd_recent GROUP BY 1 ORDER BY 1
+        """).fetchall() == [("1", 6), ("10", 6), ("2", 6)]
 
 
 def test_nd_uses_t4_with_daily_sd_and_monthly_directional_dc(work_dir: Path):
@@ -1495,9 +1552,13 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
     async def check_teammate() -> None:
         async with user_simulation(teammate) as user:
             await user.open("/")
+            [choice] = user.find(marker="training-horizon").elements
+            with user:
+                choice.set_value(60)
             [tabs] = user.find(kind=ui.tabs).elements
             with user:
                 tabs.set_value("training")
+            await user.should_see(kind=ui.select, content="학습셋 위치", retries=50)
             [location] = user.find(kind=ui.select, content="학습셋 위치").elements
             assert location.value == str(shared)
             user.find(kind=ui.checkbox, content="2024-05").click()
@@ -1529,9 +1590,13 @@ def test_explicit_drive_switch_from_local_elevation(work_dir: Path) -> None:
     async def check():
         async with user_simulation(page) as user:
             await user.open("/")
+            [choice] = user.find(marker="training-horizon").elements
+            with user:
+                choice.set_value(60)
             [tabs] = user.find(kind=ui.tabs).elements
             with user:
                 tabs.set_value("training")
+            await user.should_see(kind=ui.select, content="학습셋 위치", retries=50)
             [field] = user.find(kind=ui.select, content="학습셋 위치").elements
             assert field.value == str(local)
             with user:
@@ -2071,3 +2136,182 @@ def test_default_cli_keeps_legacy_month_out_of_new_weather_profile(
     assert meta["missing_optional_groups"] == ([] if has_precipitation else ["precipitation"])
     assert meta["weather_fallback"]["policy"] == "seoul_hourly_repair_v2"
     assert profile != feature_profile(("holidays", "weather"))
+
+
+
+def test_seoul_monthly_batches_keep_order_values_and_progress(work_dir, monkeypatch):
+    drive = work_dir / "drive"
+    write_fixture(drive)
+    # 번호는 숫자가 아닌 정규화된 문자열 순서다. 기준판이 바뀌어도 같은
+    # 번호의 월 전체가 한 번만 처리되고 미적용 기준판은 분모에서 빠진다.
+    with (drive / STATION_SNAPSHOTS).open("a", encoding="utf-8") as stream:
+        stream.write(
+            "2024-04,2024-04-30,010,60,127\n"
+            "2024-04,2024-04-30,002,60,127\n"
+            "2024-05,2024-05-15,001,61,127\n"
+            "2024-05,2024-05-15,010,60,127\n"
+            "2024-05,2024-05-15,002,60,127\n"
+            "2024-06,2024-06-01,009,61,127\n"
+        )
+    groups = ("month", "season", "weekend", "holidays", "weather")
+    profile = feature_profile(groups)
+    events = []
+    outputs = []
+    for size in (100, 2):
+        monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", str(size))
+        monkeypatch.setenv("MODUTA_DUCKDB_MEMORY_LIMIT", "256MB")
+        monkeypatch.setenv("MODUTA_DUCKDB_THREADS", "1")
+        output = work_dir / str(size)
+        events.clear()
+        rows, _ = build_monthly_dataset(
+            drive,
+            output,
+            "2024-05",
+            groups,
+            progress=events.append,
+            batch_progress=events.append,
+        )
+        assert rows == 3 * 31 * 144
+        outputs.append(output / profile / "2024-05")
+
+    progress = events[
+        events.index(BuildStage.FEATURES) + 1 : events.index(BuildStage.TARGETS)
+    ]
+    assert [(e.completed, e.total) for e in progress] == [(0, 3), (2, 3), (3, 3)]
+    assert progress[1].fraction == pytest.approx(2 / 3)
+    assert "2/2 배치 완료" in progress[-1].label
+    assert events[events.index(BuildStage.QUALITY) - 1].fraction == 1
+    for name in ("features.parquet", "targets.parquet"):
+        expected, actual = [pq.read_table(folder / name) for folder in outputs]
+        assert expected.equals(actual)
+    features = pq.read_table(outputs[1] / "features.parquet")
+    assert features["station_no"].to_pylist()[:: 31 * 144] == ["1", "10", "2"]
+    assert features["nx"][15 * 144 - 1].as_py() == 60
+    assert features["nx"][15 * 144].as_py() == 61
+    reports = [read_quality(folder / "quality.json") for folder in outputs]
+    for report in reports:
+        report.pop("dataset_id")
+    assert reports[0] == reports[1]
+
+
+def test_seoul_batch_failure_never_publishes_partial_month(work_dir, monkeypatch):
+    write_fixture(work_dir)
+    monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", "1")
+    output = work_dir / "output"
+
+    def stop(event):
+        if event.completed:
+            raise OSError("배치 쓰기 중단")
+
+    with pytest.raises(OSError, match="배치 쓰기 중단"):
+        build_monthly_dataset(work_dir, output, "2024-05", (), batch_progress=stop)
+    assert not (output / feature_profile(()) / "2024-05").exists()
+    assert build_monthly_dataset(work_dir, output, "2024-05", ())[0] == 31 * 144
+
+
+def test_monthly_duckdb_config_and_invalid_settings(monkeypatch):
+    from ai_backend.duckdb_config import monthly_config, station_batch_size
+
+    monkeypatch.setenv("MODUTA_DUCKDB_MEMORY_LIMIT", "256MB")
+    monkeypatch.setenv("MODUTA_DUCKDB_THREADS", "1")
+    monkeypatch.delenv("MODUTA_STATION_BATCH_SIZE", raising=False)
+    assert station_batch_size() == 100
+    with duckdb.connect(config=monthly_config()) as db:
+        assert db.execute(
+            "SELECT current_setting('threads'), current_setting('preserve_insertion_order')"
+        ).fetchone() == (1, False)
+    for bad in ("0", "-1", "3.5", "abc"):
+        monkeypatch.setenv("MODUTA_DUCKDB_THREADS", bad)
+        monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", bad)
+        with pytest.raises(ValueError, match="MODUTA_DUCKDB_THREADS"):
+            monthly_config()
+        with pytest.raises(ValueError, match="MODUTA_STATION_BATCH_SIZE"):
+            station_batch_size()
+
+
+def test_input_checks_use_separate_scratch_directories(work_dir, monkeypatch):
+    scratch = work_dir / "임시 폴더"
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(scratch))
+    drive = work_dir / "drive"
+    source = "processed/weather/sample.csv"
+    fixture_path(drive, source).write_text(
+        "available_at,rain\n2024-05-01 00:00:00,1\n", encoding="utf-8"
+    )
+    recipe = CustomFeature("강수", (source,), "common", (), "available_at", ("rain",), 60)
+    connect = duckdb.connect
+    folders = []
+
+    def record_connection(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        path = Path(db.execute("SELECT current_setting('temp_directory')").fetchone()[0])
+        assert path.is_dir() and path.parent == scratch.resolve()
+        folders.append(path)
+        return db
+
+    monkeypatch.setattr(duckdb, "connect", record_connection)
+    find_month_inputs(drive, "2024-05")
+    assert len(folders) == 1
+    register_custom_feature(drive, recipe)  # 공통 열 확인 후 유효값 검사
+    assert len(set(folders)) == 3
+    assert not any(scratch.iterdir())
+
+
+def test_input_query_error_cleans_only_its_own_scratch(work_dir, monkeypatch):
+    from ai_backend.duckdb_config import monthly_input_connection
+
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(work_dir))
+    with monthly_input_connection() as outer:
+        active = Path(outer.execute("SELECT current_setting('temp_directory')").fetchone()[0])
+        with pytest.raises(duckdb.CatalogException), monthly_input_connection() as inner:
+            inner.execute("SELECT * FROM missing_table")
+        assert list(work_dir.iterdir()) == [active]
+        assert outer.execute("SELECT 1").fetchone() == (1,)
+    assert not any(work_dir.iterdir())
+
+
+@pytest.mark.parametrize("completed", [0, 100])
+def test_monthly_dashboard_reports_last_batch_on_failure(work_dir, monkeypatch, completed):
+    from ai_backend.features.station_batches import BatchProgress
+
+    drive = work_dir / "drive"
+    write_fixture(drive)
+
+    def fail(*args, progress, batch_progress, **kwargs):
+        progress(BuildStage.FEATURES)
+        batch_progress(BatchProgress(completed, 205, 100))
+        raise duckdb.OutOfMemoryException("투입 메모리 부족")
+
+    monkeypatch.setattr("ai_backend.flows.monthly_pipeline.build_monthly_dataset", fail)
+
+    def creator():
+        region = ui.select({"seoul": "서울"}, value="seoul")
+        dataset_workspace(
+            drive, work_dir / "out", region, lambda _: None, lambda *_: None
+        )
+
+    async def check_failure():
+        async with user_simulation(creator) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=30)
+            [month] = user.find(kind=ui.select, content="생성할 월").elements
+            with user:
+                month.set_value("2024-05")
+            await user.should_see(kind=ui.checkbox, content="월", retries=30)
+            [button] = user.find(kind=ui.button, content="월별 데이터셋 생성").elements
+            for _ in range(30):
+                if button.enabled:
+                    break
+                await asyncio.sleep(0.1)
+            user.find(kind=ui.button, content="월별 데이터셋 생성").click()
+            await user.should_see("피처 생성 실패", retries=30)
+            await user.should_see(f"대여소 {completed}/205곳")
+            [failed] = [
+                bar for bar in user.find(kind=ui.linear_progress).elements
+                if bar.props.get("color") == "negative"
+            ]
+            assert failed.value == pytest.approx(completed / 205 if completed else 1.0)
+            assert "indeterminate" not in failed.props
+            await user.should_see("투입 메모리 부족")
+            assert button.enabled
+
+    asyncio.run(check_failure())

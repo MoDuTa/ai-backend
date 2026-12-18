@@ -7,6 +7,7 @@ from pathlib import Path
 import duckdb
 import pyarrow.parquet as pq
 
+from ai_backend.duckdb_config import station_batch_size
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 KEYS = ("station_no", "prediction_at_kst")
@@ -18,7 +19,8 @@ def quote_column(name: str) -> str:
 
 def check_keys(
     db: duckdb.DuckDBPyConnection, path: Path, start: date, end: date
-) -> None:
+) -> list[tuple[str, str]]:
+    """키를 검사하고 동일 대여소가 갈라지지 않는 범위를 반환한다."""
     rows = db.execute(
         """
         SELECT station_no, prediction_at_kst FROM read_parquet(?)
@@ -34,15 +36,26 @@ def check_keys(
         raise ValueError(
             f"{path.name}: 대상 월 10분 구간에서 유효하지 않은 키 {rows[0]}"
         )
-    rows = db.execute(
-        """
-        SELECT station_no, prediction_at_kst FROM read_parquet(?)
-        GROUP BY station_no, prediction_at_kst HAVING count(*) > 1 LIMIT 1
-        """,
-        [str(path)],
+    stations = db.execute(
+        "SELECT DISTINCT station_no FROM read_parquet(?) ORDER BY 1", [str(path)]
     ).fetchall()
-    if rows:
-        raise ValueError(f"{path.name}: 중복 대여소·시각 키 {rows[0]}")
+    ranges = []
+    size = station_batch_size()
+    for i in range(0, len(stations), size):
+        group = stations[i : i + size]
+        low, high = group[0][0], group[-1][0]
+        duplicate = db.execute(
+            """
+            SELECT station_no, prediction_at_kst FROM read_parquet(?)
+            WHERE station_no BETWEEN ? AND ?
+            GROUP BY station_no, prediction_at_kst HAVING count(*) > 1 LIMIT 1
+            """,
+            [str(path), low, high],
+        ).fetchone()
+        if duplicate:
+            raise ValueError(f"{path.name}: 중복 대여소·시각 키 {duplicate}")
+        ranges.append((low, high))
+    return ranges
 
 
 def inspect_quality(
@@ -54,7 +67,7 @@ def inspect_quality(
     *,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> dict:
-    check_keys(db, features, start, end)
+    ranges = check_keys(db, features, start, end)
     check_keys(db, targets, start, end)
     feature_columns = [key for key in pq.read_schema(features).names if key not in KEYS]
     observed = ", ".join(f"count({quote_column(key)})" for key in feature_columns)
@@ -79,14 +92,25 @@ def inspect_quality(
     any_valid = " OR ".join(
         f"{quote_column(key)} IS NOT NULL" for key in target_columns
     )
-    [(matched, target_days, *valid_targets)] = db.execute(
-        f"""
-        SELECT count(*), list(DISTINCT t.prediction_at_kst::DATE) FILTER (WHERE {any_valid}),
-               {totals}
-        FROM read_parquet(?) AS f JOIN read_parquet(?) AS t USING (station_no, prediction_at_kst)
-        """,
-        [str(features), str(targets)],
-    ).fetchall()
+    # 추정 0건을 포함하면 정답도 한 달에 천만 행이 넘을 수 있다.
+    # 서로 겹치지 않는 피처 범위별로 검사하고 유효 날짜는 합집합으로 구한다.
+    matched = 0
+    target_days = set()
+    valid_targets = [0] * (len(target_columns) + int(extended))
+    for low, high in ranges:
+        [(count, dates, *counts)] = db.execute(
+            f"""
+            SELECT count(*), list(DISTINCT t.prediction_at_kst::DATE) FILTER (WHERE {any_valid}),
+                   {totals}
+            FROM read_parquet(?) AS f JOIN read_parquet(?) AS t USING (station_no, prediction_at_kst)
+            WHERE f.station_no BETWEEN ? AND ?
+            """,
+            [str(features), str(targets), low, high],
+        ).fetchall()
+        matched += count
+        target_days.update(dates or [])
+        for index, value in enumerate(counts):
+            valid_targets[index] += value
     common = valid_targets.pop() if extended else None
     if not rows or not any(valid_targets):
         raise ValueError("대여소·시각에 연결할 수 있는 유효한 학습 정답이 없습니다.")
@@ -102,7 +126,7 @@ def inspect_quality(
             day.isoformat() for day in days - set(feature_days)
         ),
         "missing_target_days": sorted(
-            day.isoformat() for day in days - set(target_days or [])
+            day.isoformat() for day in days - target_days
         ),
         "feature_missing": {
             key: {"count": rows - count, "pct": 100 * (rows - count) / rows}
