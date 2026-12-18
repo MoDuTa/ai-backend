@@ -84,6 +84,7 @@ def workflow_workspace(
     training_job = training_job if training_job is not None else TrainingJob()
     last_record = None
     stop_result = None
+    pending_stops: set[tuple[str, int]] = set()
     labels = {}
     feature_request = 0
     with ui.element("main").classes("catalog-layout"):
@@ -307,9 +308,13 @@ def workflow_workspace(
             return None
         try:
             job = WorkflowRecord(workflow_dir, jobs.value)
-            record = job.read()
+            activity = job.read_activity()
+            if activity is None:
+                if not last_record or last_record.get("id") != job.id:
+                    clear_record("실행 상태 확인 중")
+                return None
+            record, active = activity
             status = record["status"]
-            active = status in {"running", "stopping"} and job.active()
             if not active and status in {"running", "stopping"}:
                 status = record["status"] = "interrupted"
                 for step in record["steps"].values():
@@ -330,7 +335,7 @@ def workflow_workspace(
             if observed_attempt is None:
                 observed_attempt = (
                     current_attempt
-                    if accepted is not True and current_attempt != requested_attempt
+                    if accepted is False and current_attempt != requested_attempt
                     else requested_attempt
                 )
                 stop_result = (job_id, requested_attempt, accepted, observed_attempt)
@@ -349,7 +354,12 @@ def workflow_workspace(
                 stop_note.set_text("")
         else:
             stop_note.set_text("")
-        if active and status == "running" and not publishing:
+        if (
+            active
+            and status == "running"
+            and not publishing
+            and (job.id, record["attempt"]) not in pending_stops
+        ):
             set_stop_target(job.id, record["attempt"])
             stop.enable()
         else:
@@ -504,12 +514,18 @@ def workflow_workspace(
             attempt = int(raw_attempt)
         else:
             return
+        target = (job_id, attempt)
+        if target in pending_stops:
+            return
         job = WorkflowRecord(workflow_dir, job_id)
+        pending_stops.add(target)
         stop.disable()
         try:
             accepted = await run.io_bound(job.request_stop, attempt=attempt)
         except (OSError, ValueError, RuntimeError):
             accepted = None
+        finally:
+            pending_stops.discard(target)
         if not feedback.is_deleted and jobs.value == job.id:
             stop_result = (job.id, attempt, accepted, None)
             draw()

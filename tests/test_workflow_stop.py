@@ -129,6 +129,88 @@ def test_cli_exit_codes_for_completed_and_stopped(tmp_path, monkeypatch, capsys)
     assert arg_exit.value.code == 2
 
 
+def test_activity_probe_serializes_resume_and_local_completion(tmp_path, monkeypatch):
+    from threading import Event
+
+    job = create_workflow(
+        tmp_path / "jobs",
+        WorkflowRequest(
+            str(tmp_path),
+            "sets",
+            "models",
+            "tracking",
+            ("2024-05",),
+            "2024-06",
+            "2024-06",
+            (),
+            True,
+            rounds=1,
+        ),
+    )
+    job.update(status="running", attempt=1)
+    with job.state_lock(), monkeypatch.context() as scoped:
+        from ai_backend.flows import workflow_state
+
+        scoped.setattr(
+            workflow_state, "sleep", lambda _: pytest.fail("UI waited for lock")
+        )
+        assert job.read_activity() is None
+    assert job.read_activity()[1] is False
+    started, release = Event(), Event()
+
+    def probe(self):
+        with self.execution_lock():
+            started.set()
+            assert release.wait(5)
+            return False
+
+    def local_result(root, job_id):
+        assert job.request_stop(attempt=2)
+        return "local-model"
+
+    monkeypatch.setattr(flow, "use_configured_api", lambda: True)
+    monkeypatch.setattr(flow, "training_workflow", local_result)
+    with ThreadPoolExecutor() as pool:
+        with monkeypatch.context() as patch:
+            patch.setattr(flow.WorkflowRecord, "active", probe)
+            reading = pool.submit(job.read_activity)
+            assert started.wait(5)
+            resume = pool.submit(flow.execute_workflow, job)
+            try:
+                with pytest.raises(TimeoutError):
+                    resume.result(timeout=0.15)
+            finally:
+                patch.undo()
+                release.set()
+            assert not reading.result()[1]
+        assert resume.result() is None
+    assert job.read()["status"] == "stopped"
+
+
+@pytest.mark.parametrize("errors", [1, 3])
+def test_stop_retries_mlflow_without_masking_stop(
+    tmp_path, monkeypatch, caplog, errors
+):
+    from datetime import datetime
+    from unittest.mock import Mock
+
+    from ai_backend.training import run_history as history
+
+    client = Mock()
+    client.create_run.return_value.info.run_id = "tracked"
+    client.set_terminated.side_effect = [OSError("locked")] * errors + [None]
+    monkeypatch.setattr(history, "tracking_client", lambda directory: client)
+    monkeypatch.setattr(history, "experiment_id", lambda *args: "1")
+    with (
+        pytest.raises(flow.WorkflowStopped),
+        history.tracked_run(tmp_path, "local", datetime.now(), history.Operator(), {}),
+    ):
+        raise flow.WorkflowStopped()
+    assert client.set_terminated.call_count == min(errors + 1, 3)
+    client.set_terminated.assert_called_with("tracked", status="KILLED")
+    assert "MLflow 중지 기록 실패" in caplog.text
+
+
 def test_execute_workflow_serializes_active_lock_and_attempt_init(
     tmp_path, monkeypatch
 ):
@@ -281,7 +363,8 @@ def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch
 
         def wrapped(*args, **kwargs):
             result = original(*args, **kwargs)
-            assert job.request_stop()
+            if owner is not MonthlyCheckpoint or not kwargs.get("partial"):
+                assert job.request_stop()
             return result
 
         with monkeypatch.context() as patch:
@@ -566,6 +649,145 @@ def test_publish_boundary_and_stop_request_are_atomic(tmp_path, monkeypatch):
     )
     assert job.read()["status"] == "completed"
     assert job.read()["publishing"] is False
+
+
+def test_validate_and_publish_blocks_tampered_model_metrics_and_drive_copy(
+    tmp_path, monkeypatch
+):
+    import json
+    import re
+    import shutil
+    from pathlib import Path
+
+    from test_training_workflow import write_workflow_inputs
+
+    from ai_backend.features.data_versions import checksum
+    from ai_backend.training import run_history
+    from ai_backend.training.lightgbm_io import load_lightgbm_model
+
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    req = WorkflowRequest(
+        str(drive),
+        str(tmp_path / "sets"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        True,
+        rounds=2,
+        settings={"num_threads": 1},
+    )
+    job = create_workflow(tmp_path / "jobs", req)
+    request = WorkflowRequest(**job.read()["request"])
+    datasets = {}
+    for month in ("2024-05", "2024-06"):
+        flow.prepare_month.fn(job, request, month)
+        flow.generate_month.fn(job, request, month)
+        datasets[month] = flow.verify_month.fn(job, request, month)
+    flow.train_workflow_model.fn(job, request, datasets)
+
+    local_folder = Path(request.models) / job.model_id
+    published_dir = drive / "models" / "lightgbm" / job.model_id
+
+    # 1) 피처명이 동일한 채로 모델 예측값만 변조된 경우 SHA-256 검증으로 게시 차단
+    model_file = local_folder / "rental_0_30.txt"
+    original_model_bytes = model_file.read_bytes()
+    original_model = original_model_bytes.decode("utf-8")
+    tampered_model, count = re.subn(
+        r"leaf_value=([^\n]+)", "leaf_value=99.5", original_model, count=1
+    )
+    assert count == 1 and tampered_model != original_model
+    model_file.write_text(tampered_model, encoding="utf-8", newline="\n")
+    assert load_lightgbm_model(model_file).feature_name() == list(
+        json.loads((local_folder / "manifest.json").read_text(encoding="utf-8"))[
+            "feature_columns"
+        ]
+    )
+    with pytest.raises(ValueError, match="저장 모델 파일이 변경"):
+        flow.checked_model(job, request, datasets)
+    with pytest.raises(ValueError, match="저장 모델 파일이 변경"):
+        flow.validate_and_publish.fn(job, request, datasets)
+    with pytest.raises(ValueError, match="체크섬"):
+        run_history.publish_run(local_folder, drive)
+    assert not published_dir.exists()
+    model_file.write_bytes(original_model_bytes)
+
+    # model_sha256가 누락된 v2 번들도 차단한다.
+    manifest_file = local_folder / "manifest.json"
+    original_manifest = manifest_file.read_bytes()
+    stripped = json.loads(original_manifest)
+    del stripped["model_sha256"]
+    manifest_file.write_text(json.dumps(stripped), encoding="utf-8")
+    with pytest.raises(ValueError, match="체크섬 기록이 누락"):
+        flow.checked_model(job, request, datasets)
+    with pytest.raises(ValueError, match="체크섬"):
+        run_history.publish_run(local_folder, drive)
+    manifest_file.write_bytes(original_manifest)
+
+    # 2) 저장된 metrics.json의 재고·월별·비교 지표 변조 시 게시 차단
+    metrics_file = local_folder / "metrics.json"
+    original_metrics = metrics_file.read_bytes()
+
+    def mutate_metrics(mutator):
+        data = json.loads(original_metrics)
+        mutator(data)
+        metrics_file.write_text(json.dumps(data), encoding="utf-8")
+        with pytest.raises(ValueError, match="검증 지표|재고 비교|종합 점수"):
+            flow.validate_and_publish.fn(job, request, datasets)
+        assert not published_dir.exists()
+
+    mutate_metrics(lambda d: d["overall"]["inventory_60"].__setitem__("mae", 9876.0))
+    mutate_metrics(
+        lambda d: d["monthly"]["2024-06"]["inventory_60"].__setitem__("mae", 9876.0)
+    )
+    mutate_metrics(
+        lambda d: d["inventory_comparison"]["overall"]["model_c"].__setitem__(
+            "mae", 9876.0
+        )
+    )
+    mutate_metrics(
+        lambda d: d["inventory_comparison"]["monthly"]["2024-06"][
+            "model_c"
+        ].__setitem__("mae", 9876.0)
+    )
+    mutate_metrics(lambda d: d.pop("inventory_comparison"))
+    mutate_metrics(
+        lambda d: (
+            d["overall"].pop("inventory_60"),
+            d["monthly"]["2024-06"].pop("inventory_60"),
+        )
+    )
+    mutate_metrics(lambda d: d["overall"]["inventory_60"].pop("rmse"))
+    metrics_file.write_bytes(original_metrics)
+
+    # 3) Drive 임시 복사본이 손상된 경우 rename 전에 무결성 검증으로 차단
+    real_copyfile = shutil.copyfile
+
+    for corrupt_name in ("rental_0_30.txt", "run.json"):
+
+        def corrupt_drive_copy(src, dst, target_name=corrupt_name):
+            result = real_copyfile(src, dst)
+            if Path(dst).name == target_name:
+                Path(dst).write_bytes(b"corrupted-drive-copy")
+            return result
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(run_history.shutil, "copyfile", corrupt_drive_copy)
+            with pytest.raises(ValueError, match="무결성"):
+                flow.validate_and_publish.fn(job, request, datasets)
+        assert not published_dir.exists()
+        assert not list((drive / "models" / "lightgbm").glob(".pub-*"))
+
+    # 정상 상태에서는 게시 성공 및 Drive 모델 체크섬 일치
+    output = Path(flow.validate_and_publish.fn(job, request, datasets))
+    assert output == published_dir
+    recorded_hashes = json.loads(original_manifest)["model_sha256"]
+    for target, filename in json.loads(original_manifest)["models"].items():
+        assert checksum(output / "artifacts" / filename) == recorded_hashes[target]
 
 
 @pytest.mark.parametrize("link", ["is_symlink", "is_junction"])

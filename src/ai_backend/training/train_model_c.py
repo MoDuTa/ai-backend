@@ -775,6 +775,11 @@ def train_model_c(
                 json.dumps(content, ensure_ascii=False, indent=2, allow_nan=False),
                 encoding="utf-8",
             )
+        for name, content in (("manifest", manifest), ("metrics", metrics)):
+            if json.loads((saved / f"{name}.json").read_bytes()) != json.loads(
+                json.dumps(content)
+            ):
+                raise ValueError(f"모델 저장 결과가 다릅니다. {name}")
         if tracking is not None:
             tracking.stage = "tracking"
             with record_history():
@@ -783,11 +788,6 @@ def train_model_c(
                 tracking.stage = "save"
             else:
                 (saved / "run.json").unlink(missing_ok=True)
-        for name, content in (("manifest", manifest), ("metrics", metrics)):
-            if json.loads((saved / f"{name}.json").read_bytes()) != json.loads(
-                json.dumps(content)
-            ):
-                raise ValueError(f"모델 저장 결과가 다릅니다. {name}")
         artifacts.publish(destination)
         if resume:
             artifacts.cleanup_previous()

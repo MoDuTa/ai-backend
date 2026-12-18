@@ -165,14 +165,14 @@ class WorkflowRecord:
             self.write({**self.read(), **values})
 
     @contextmanager
-    def state_lock(self):
+    def state_lock(self, *, wait=True):
         with ExitStack() as stack:
             for attempt in range(101):
                 try:
                     stack.enter_context(output_lock(self.path.with_suffix(".lock")))
                     break
                 except FileExistsError:
-                    if attempt == 100:
+                    if not wait or attempt == 100:
                         raise
                     sleep(0.02)
             yield
@@ -185,6 +185,31 @@ class WorkflowRecord:
             with self.execution_lock():
                 return False
         except FileExistsError:
+            return True
+
+    def read_activity(self) -> tuple[dict, bool] | None:
+        record = self.read()
+        if record["status"] not in {"running", "stopping"}:
+            return record, False
+        # Serialize the temporary .active probe with execution startup.
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self.state_lock(wait=False))
+            except FileExistsError:
+                # The dashboard will refresh on its next tick.
+                return None
+            record = self.read()
+            active = record["status"] in {"running", "stopping"} and self.active()
+            return record, active
+
+    def complete(self, output: str | None) -> bool:
+        with self.state_lock():
+            data = self.read()
+            if data["status"] == "stopping":
+                return False
+            self.write(
+                {**data, "status": "completed", "publishing": False, "output": output}
+            )
             return True
 
     def request_stop(self, attempt: int | None = None) -> bool:

@@ -899,6 +899,11 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                 refresh.click()
                 await user.should_see("실행 중 · 실행 1회")
                 assert not button.enabled
+                with job.state_lock():
+                    refresh.click()
+                    await asyncio.sleep(0.05)
+                    await user.should_see("실행 중 · 실행 1회")
+                    await user.should_not_see("선택한 실행 기록을 읽을 수 없습니다.")
                 user.find(kind=ui.button, content="작업 중지 예약").click()
                 await user.should_see("중지 예약 중")
                 assert job.stopping() and not button.enabled
@@ -973,8 +978,45 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                     "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다."
                 )
 
+                # 요청을 기다리는 동안 갱신해도 중복 요청을 보내지 않는다.
+                started, release, finished = (
+                    asyncio.Event(),
+                    asyncio.Event(),
+                    asyncio.Event(),
+                )
+                attempts = []
+
+                async def delayed_stop(fn, *, attempt):
+                    attempts.append(attempt)
+                    started.set()
+                    await release.wait()
+                    finished.set()
+                    raise OSError("offline")
+
+                with monkeypatch.context() as scoped:
+                    scoped.setattr(workflow_ui.run, "io_bound", delayed_stop)
+                    stop_button = user.find(kind=ui.button, content="작업 중지 예약")
+                    stop_button.click()
+                    await asyncio.wait_for(started.wait(), 3)
+                    refresh.click()
+                    await asyncio.sleep(0.05)
+                    assert not stop_el.enabled
+                    stop_button.trigger(
+                        "click", args={"job_id": job.id, "attempt": "3"}
+                    )
+                    await asyncio.sleep(0.05)
+                    assert attempts == [3]
+                    job.update(status="running", attempt=4)
+                    refresh.click()
+                    await user.should_see("실행 중 · 실행 4회")
+                    assert stop_el.enabled
+                    release.set()
+                    await asyncio.wait_for(finished.wait(), 3)
+                    await user.should_not_see("중지 예약 실패")
+                    assert stop_el.enabled
+
                 # 최종 게시가 시작된 뒤 도착한 정지 클릭은 거부되고 버튼이 비활성화된다.
-                job.update(status="running", attempt=3, publishing=True)
+                job.update(status="running", attempt=4, publishing=True)
                 user.find(kind=ui.button, content="작업 중지 예약").click()
                 await user.should_see("최종 게시가 시작되어 정지할 수 없습니다.")
                 assert not stop_el.enabled

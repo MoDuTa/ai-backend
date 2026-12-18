@@ -76,6 +76,7 @@ from ai_backend.training.evaluate_model_c import (
     restore_xgboost,
 )
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
+from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.model_catalog import read_model_run, saved_report
@@ -502,6 +503,22 @@ def _legacy_publication(job: WorkflowRecord, request: WorkflowRequest) -> bool:
     return _legacy_request(record, request) and _can_resume_publication(job, record)
 
 
+def _verify_model_checksums(run) -> None:
+    recorded = run.manifest.get("model_sha256")
+    files = getattr(run, "files", None)
+    if files is None:
+        return
+    if recorded is None:
+        if run.manifest.get("scoring_version") == FLOW_SCORING_VERSION:
+            raise ValueError("저장 모델의 파일 체크섬 기록이 누락되었습니다.")
+        return
+    if not isinstance(recorded, dict) or set(recorded) != set(files):
+        raise ValueError("저장 모델의 파일 체크섬 기록이 올바르지 않습니다.")
+    for target, path in files.items():
+        if not isinstance(recorded[target], str) or checksum(path) != recorded[target]:
+            raise ValueError(f"저장 모델 파일이 변경되었습니다. {path.name}")
+
+
 def checked_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> Path:
@@ -560,6 +577,7 @@ def checked_model(
         or run.manifest.get("tuning_origin") != _workflow_origin(job, request)
     ):
         raise ValueError("저장 모델의 요청 설정 또는 데이터 버전이 일치하지 않습니다.")
+    _verify_model_checksums(run)
     return folder
 
 
@@ -689,11 +707,15 @@ def validate_and_publish(
         ):
             raise ValueError("MLflow와 저장된 모델 선택 지표가 다릅니다.")
 
-        def verify_point(key: str, expected: float | None) -> None:
+        verified_points: set[tuple[str, int]] = set()
+
+        def verify_point(key: str, expected: float | None, *, step: int = 0) -> None:
+            metric_name = f"validation/{key}"
+            verified_points.add((metric_name, step))
             values = [
                 p["value"]
-                for p in export["metrics"].get(f"validation/{key}", ())
-                if p["step"] == 0
+                for p in export["metrics"].get(metric_name, ())
+                if p["step"] == step
             ]
             if (expected is None and values) or (
                 expected is not None and expected not in values
@@ -718,14 +740,88 @@ def validate_and_publish(
             ):
                 raise ValueError("구버전 모델과 게시 기록의 평가 기준이 다릅니다.")
             if (
-                stored.get("target_averages") != report["target_averages"]
+                stored.get("overall") != report["overall"]
+                or stored.get("monthly") != report["monthly"]
+                or stored.get("target_averages") != report["target_averages"]
                 or "selection_score" not in stored
                 or stored["selection_score"] != report["selection_score"]
             ):
                 raise ValueError("저장된 종합 점수가 타깃별 지표와 일치하지 않습니다.")
+            for prefix, step, scores in (
+                ("", 0, report["overall"]),
+                *(
+                    ("monthly/", int(month.replace("-", "")), values)
+                    for month, values in report["monthly"].items()
+                ),
+            ):
+                for target, row in scores.items():
+                    for metric, value in row.items():
+                        verify_point(f"{prefix}{target}/{metric}", value, step=step)
             verify_point("score", report["selection_score"])
-            for metric, value in report["target_averages"]["overall"].items():
-                verify_point(f"{request.horizon.mean_metric}/{metric}", value)
+            for prefix, step, row in (
+                ("", 0, report["target_averages"]["overall"]),
+                *(
+                    ("monthly/", int(month.replace("-", "")), values)
+                    for month, values in report["target_averages"]["monthly"].items()
+                ),
+            ):
+                for metric, value in row.items():
+                    verify_point(
+                        f"{prefix}{request.horizon.mean_metric}/{metric}",
+                        value,
+                        step=step,
+                    )
+            for minutes, key in (
+                (60, "inventory_comparison"),
+                (120, "inventory_comparison_120"),
+            ):
+                prefix = f"inventory_{minutes}_comparison"
+                recorded_in_export = any(
+                    name.startswith(f"validation/{prefix}/")
+                    for name in export["metrics"]
+                )
+                comparison = report.get(key)
+                if comparison is None:
+                    if key in stored or recorded_in_export:
+                        raise ValueError(
+                            f"저장된 재고 비교 지표를 확인할 수 없습니다. {key}"
+                        )
+                    continue
+                if stored.get(key) != comparison or set(comparison["monthly"]) != set(
+                    run.validation_months
+                ):
+                    raise ValueError(
+                        f"저장된 재고 비교 지표가 일치하지 않습니다. {key}"
+                    )
+                for scope, step, row in (
+                    (prefix, 0, comparison["overall"]),
+                    *(
+                        (f"{prefix}/monthly", int(month.replace("-", "")), values)
+                        for month, values in comparison["monthly"].items()
+                    ),
+                    *(
+                        (f"{prefix}/periods/{period}", 0, values)
+                        for period, values in comparison["periods"].items()
+                    ),
+                ):
+                    for field in (
+                        "samples",
+                        "candidate_samples",
+                        "observed_samples",
+                        "observation_coverage_pct",
+                    ):
+                        verify_point(f"{scope}/{field}", row.get(field), step=step)
+                    for method in (*METHODS, "improvement_pct"):
+                        for metric, value in row[method].items():
+                            verify_point(f"{scope}/{method}/{metric}", value, step=step)
+            for metric_name, points in export["metrics"].items():
+                if not metric_name.startswith("validation/"):
+                    continue
+                for point in points:
+                    if (metric_name, point["step"]) not in verified_points:
+                        raise ValueError(
+                            f"MLflow에 기록된 검증 지표가 저장된 결과에 없습니다. {metric_name}"
+                        )
         if "elevation" in request.features:
             return False, str(folder)
         job.begin_publish()
@@ -988,10 +1084,9 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
                 status="failed", publishing=False, error=redact_user_home(str(exc))
             )
             raise RuntimeError(str(exc)) from exc
-        if output is None and job.stopping():
+        if not job.complete(output):
             job.finish_stop()
             return None
-        job.update(status="completed", publishing=False, output=output)
         return output
 
 

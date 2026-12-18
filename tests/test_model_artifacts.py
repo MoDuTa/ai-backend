@@ -66,6 +66,34 @@ def test_interrupted_run_remains_private_and_retry_is_isolated(tmp_path, monkeyp
         )
 
 
+def test_verify_metrics_before_tracking_upload(tmp_path, monkeypatch):
+    from ai_backend.training.run_history import TrackedRun
+
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, _ = make_training_fixture(tmp_path)
+    write = Path.write_text
+
+    def corrupt(path, content, *args, **kwargs):
+        if path.name == "metrics.json" and path.parent.name == "bundle":
+            content = "{}"
+        return write(path, content, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", corrupt)
+    monkeypatch.setattr(
+        TrackedRun, "finish", lambda *args: pytest.fail("uploaded invalid metrics")
+    )
+    with pytest.raises(ValueError, match="모델 저장 결과가 다릅니다"):
+        train_model_c(
+            datasets,
+            tmp_path / "models",
+            Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+            tracking_dir=tmp_path / "tracking",
+            run_id=RUN_ID,
+            rounds=1,
+            require_tracking=True,
+        )
+
+
 def test_corruption_before_publication_blocks_sharing(tmp_path, monkeypatch):
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     datasets, _ = make_training_fixture(tmp_path)
@@ -260,10 +288,15 @@ def test_resume_skips_inaccessible_candidate_and_preserves_others(
     monkeypatch.setattr(mod, "read_model", lambda *args: object())
     iterdir = Path.iterdir
 
+    enumerated = False
+
     def ordered(path):
+        nonlocal enumerated
         if path == root:
-            return iter([blocked.folder, foreign.folder, valid.folder, current.folder])
-        return iterdir(path)
+            yield from (blocked.folder, foreign.folder, valid.folder, current.folder)
+            enumerated = True
+        else:
+            yield from iterdir(path)
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "iterdir", ordered)
@@ -280,7 +313,7 @@ def test_resume_skips_inaccessible_candidate_and_preserves_others(
             original = getattr(Path, stage)
 
             def deny_path(path, *args, **kwargs):
-                if path == blocked_marker:
+                if path == blocked_marker and (stage != "resolve" or enumerated):
                     raise PermissionError(f"blocked {stage}")
                 return original(path, *args, **kwargs)
 
@@ -288,6 +321,8 @@ def test_resume_skips_inaccessible_candidate_and_preserves_others(
         current.resume(1, boundary=lambda: None)
 
     assert "복구 후보 접근 실패" in caplog.text
+    if stage == "resolve":
+        assert enumerated and "blocked resolve" in caplog.text
     assert list(current.completed) == [target]
     assert (current.bundle / f"{target}.txt").read_bytes() == b"valid"
     assert blocked.folder.exists() and blocked_marker.is_file()
@@ -447,6 +482,11 @@ def test_cleanup_requires_local_publish_and_matching_owner(
     linked = attempt()
     unknown = attempt()
     (unknown.folder / "keep").touch()
+
+    def unknown_files():
+        return {p: p.read_bytes() for p in unknown.folder.rglob("*") if p.is_file()}
+
+    before = unknown_files()
     current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
     monkeypatch.setattr(mod, "read_model", lambda *args: object())
     current.resume(1, boundary=lambda: None)
@@ -476,6 +516,7 @@ def test_cleanup_requires_local_publish_and_matching_owner(
     )
     current.cleanup_previous()
     assert "정리 실패" in caplog.text
+    assert unknown_files() == before
     assert final.is_dir() and not owned.folder.exists()
     assert all(
         obj.folder.exists() for obj in (foreign, changed, blocked, linked, unknown)
