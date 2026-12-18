@@ -15,7 +15,8 @@ from ..contracts import (
     StationAction,
     TruckTask,
 )
-from .events import EventKind, EventQueue, EventResult, Outcome, Trip, TruckCompletion
+from .balance import BikeBalance, ConservationError, Fleet, ReturnOption
+from .events import EventQueue, EventResult, Trip, TruckCompletion
 from .network import Interval
 
 STEP = timedelta(minutes=10)
@@ -32,6 +33,7 @@ class StepResult:
     plan: StepPlan
     events: tuple[EventResult, ...]
     snapshot: NetworkSnapshot
+    balance: BikeBalance
 
 
 class SimulationEngine:
@@ -45,16 +47,15 @@ class SimulationEngine:
         predictor: DemandPredictor | None = None,
         policy: MileagePolicy | None = None,
         dispatcher: DispatchPolicy | None = None,
+        carry_in: Iterable[Trip] = (),
+        external_stations: Iterable[str] = (),
+        return_options: Mapping[str, Iterable[ReturnOption]] | None = None,
     ) -> None:
         self._queue = EventQueue(trips)
-        for trip in self._queue.trips:
-            if trip.start < initial.at:
-                raise ValueError(f"시작 시각 이전의 운행입니다: {trip.trip_id}")
-            if (
-                trip.origin not in initial.by_station
-                or trip.destination not in initial.by_station
-            ):
-                raise ValueError(f"미등록 대여소가 포함된 운행입니다: {trip.trip_id}")
+        self._fleet = Fleet(
+            initial, self._queue, carry_in, external_stations, return_options or {}
+        )
+        self._balance = self._fleet.measure(initial)
         self._snapshot = initial
         self._predictor = predictor
         self._policy = policy
@@ -65,6 +66,18 @@ class SimulationEngine:
     @property
     def snapshot(self) -> NetworkSnapshot:
         return self._snapshot
+
+    @property
+    def balance(self) -> BikeBalance:
+        return self._balance
+
+    @property
+    def in_transit(self) -> Mapping[str, Trip]:
+        return MappingProxyType(self._fleet.riding)
+
+    @property
+    def held(self) -> Mapping[str, Trip]:
+        return MappingProxyType(self._fleet.held)
 
     def observe(self) -> PolicyInput:
         """현재 구간의 사건을 처리하기 전에 전역 상태를 한 번만 예측한다."""
@@ -115,18 +128,18 @@ class SimulationEngine:
 
     def step(self, actions: Mapping[str, StationAction] | None = None) -> StepResult:
         """[현재 시각, 현재 시각 + 10분) 안의 사건만 처리해 다음 상태를 반환한다."""
+        if self._fleet.failed:
+            raise ConservationError("수량 불일치로 중단한 실행입니다.")
         plan = self.plan(actions)
         stop = self.snapshot.at + STEP
         interval = Interval(self.snapshot)
         results = []
         for kind, event in self._queue.before(stop):
-            result = interval.apply(kind, event)
-            results.append(result)
-            if kind is EventKind.RENTAL and result.outcome is Outcome.APPLIED:
-                assert isinstance(event, Trip)
-                self._queue.schedule_return(event)
+            results.append(self._fleet.apply(interval, kind, event))
 
-        self._snapshot = interval.finish(stop)
+        updated = interval.finish(stop)
+        self._balance = self._fleet.measure(updated)
+        self._snapshot = updated
         self._observation = None
         self._plan = None
-        return StepResult(plan, tuple(results), self.snapshot)
+        return StepResult(plan, tuple(results), self.snapshot, self.balance)

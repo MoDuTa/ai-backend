@@ -39,7 +39,7 @@
 | 실행 이력·공유·재시도 | `flows/training_pipeline.py`, `flows/workflow_state.py`, `training/run_history.py`, `features/dataset_sharing.py` | 실패한 단계부터 재개하고 기존 결과를 보존하는지 확인. `test_training_workflow.py`, `test_dataset_sharing.py`, `test_study_sharing.py` |
 | 화면·탭 추가 | `ui/dashboard.py`에서 탭을 연결하고 해당 화면의 상태와 이벤트는 `ui/`의 개별 모듈에 둡니다. | 빈 목록, 실행 중 중복 클릭, 실패 후 재시도, 새로고침을 확인. `test_training_settings_ui.py`, `test_simulation_workspace.py` 참고 |
 | 지도·정책 시뮬레이션 | `simulation/seoul.py`, `simulation/policies.py`, `ui/simulation_workspace.py` | 같은 날짜·수요로 정책을 비교하고 동시 반납과 재대여 순서를 확인. `test_seoul_simulation.py` |
-| [서울 전역 재배치 실험](docs/rebalancing/README.md) | `rebalancing/contracts/`, `rebalancing/engine/` | 표준 라이브러리만으로 불러오기, 대여소 번호와 결측·0 구분, 10분 경계와 동시 사건 순서, 중복 반영 방지. `rebalancing/test_contracts.py`, `rebalancing/test_engine.py` |
+| [서울 전역 재배치 실험](docs/rebalancing/README.md) | `rebalancing/contracts/`, `rebalancing/engine/`, `rebalancing/adapters/seoul.py` | 엔진은 표준 라이브러리로만 실행합니다. 미등록 지점과 실제 외부 유출입을 구분하고 이동·보류·센터·트럭 수량까지 검사합니다. `tests/rebalancing/`의 계약·엔진·서울 입력·보존 테스트를 함께 실행합니다. |
 
 ### 팀 공유 범위와 확장 방향
 

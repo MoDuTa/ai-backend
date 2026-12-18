@@ -1,0 +1,191 @@
+"""서울 내부 자전거의 위치를 추적하고 경계 순유입과 실제 수량을 대조한다."""
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+
+from ..contracts import NetworkSnapshot
+from .events import EventKind, EventQueue, EventResult, Outcome, Trip, TruckCompletion
+from .network import Interval
+
+
+class ConservationError(RuntimeError):
+    """재고와 이동 내역이 맞지 않으면 해당 실행을 더 진행할 수 없다."""
+
+
+@dataclass(frozen=True, slots=True)
+class BikeBalance:
+    stations: int
+    riding: int
+    trucks: int
+    depots: int
+    held: int
+    incoming: int
+    outgoing: int
+
+    @property
+    def total(self) -> int:
+        return self.stations + self.riding + self.trucks + self.depots + self.held
+
+    @property
+    def net_inflow(self) -> int:
+        return self.incoming - self.outgoing
+
+
+@dataclass(frozen=True, slots=True)
+class ReturnOption:
+    station_no: str
+    delay: timedelta
+
+    def __post_init__(self) -> None:
+        if self.delay <= timedelta(0):
+            raise ValueError("반납 재탐색 이동 시간은 양수여야 합니다.")
+
+
+class Fleet:
+    def __init__(
+        self,
+        snapshot: NetworkSnapshot,
+        queue: EventQueue,
+        carry_in: Iterable[Trip],
+        external: Iterable[str],
+        alternatives: Mapping[str, Iterable[ReturnOption]],
+    ) -> None:
+        self.queue = queue
+        self.external = frozenset(external)
+        if self.external.intersection(snapshot.by_station):
+            raise ValueError("서울 대여소를 외부 지점으로 지정할 수 없습니다.")
+        self.options = {key: tuple(rows) for key, rows in alternatives.items()}
+        for key, options in self.options.items():
+            if key not in snapshot.by_station or any(
+                option.station_no not in snapshot.by_station or option.station_no == key
+                for option in options
+            ):
+                raise ValueError(f"잘못된 재탐색 후보입니다: {key}")
+
+        self.riding: dict[str, Trip] = {}
+        self.held: dict[str, Trip] = {}
+        self.retrying: set[str] = set()
+        self.incoming = self.outgoing = 0
+        self.failed = False
+        ids = {trip.trip_id for trip in queue.trips}
+        for trip in carry_in:
+            if not trip.start < snapshot.at <= trip.end:
+                raise ValueError(
+                    f"시작 시각에 이동 중인 운행이 아닙니다: {trip.trip_id}"
+                )
+            if trip.trip_id in ids:
+                raise ValueError(f"이동 중 운행 ID 중복: {trip.trip_id}")
+            ids.add(trip.trip_id)
+            if (
+                trip.origin not in snapshot.by_station
+                or trip.destination not in snapshot.by_station
+            ):
+                raise ValueError("초기 이동 중 운행에는 서울 내부 지점만 허용합니다.")
+            self._ride(trip)
+
+        # 외부 출발은 반납 시각에 처음 서울 재고에 들어온다. 서울 출발은 대여 시각에 이탈한다.
+        departures = []
+        for trip in queue.trips:
+            if trip.origin in self.external and trip.destination in snapshot.by_station:
+                if trip.end < snapshot.at:
+                    raise ValueError("시작 전에 이미 끝난 외부 유입입니다.")
+                queue.schedule_return(trip)
+                continue
+            if trip.start < snapshot.at:
+                raise ValueError(f"시작 시각 이전의 운행입니다: {trip.trip_id}")
+            if trip.origin not in snapshot.by_station or (
+                trip.destination not in snapshot.by_station
+                and trip.destination not in self.external
+            ):
+                raise ValueError(f"미등록 대여소가 포함된 운행입니다: {trip.trip_id}")
+            departures.append(trip)
+        queue.trips = departures
+        self.initial: int | None = None
+        self.initial = self.measure(snapshot).total
+
+    def _ride(self, trip: Trip) -> None:
+        self.riding[trip.trip_id] = trip
+        self.queue.schedule_return(trip)
+
+    def _check(self, at: datetime, expected: int, actual: int, key: str) -> None:
+        if actual != expected:
+            self.failed = True
+            raise ConservationError(
+                f"{at.isoformat()} {key} 수량 불일치: 기대 {expected}대, 실제 {actual}대"
+            )
+
+    def measure(self, snapshot: NetworkSnapshot) -> BikeBalance:
+        # 관측되지 않은 재고는 검증 범위 밖이다. 입력 누락은 어댑터에서 별도로 보고한다.
+        balance = BikeBalance(
+            sum(s.inventory for s in snapshot.stations if s.inventory is not None),
+            len(self.riding),
+            sum(
+                (c.bikes_on_trucks or 0) + (c.damaged_on_trucks or 0)
+                for c in snapshot.centers
+            ),
+            sum(
+                (c.depot_bikes or 0) + (c.damaged_at_depot or 0)
+                for c in snapshot.centers
+            ),
+            len(self.held),
+            self.incoming,
+            self.outgoing,
+        )
+        if self.initial is not None:
+            self._check(
+                snapshot.at, self.initial + balance.net_inflow, balance.total, "전역"
+            )
+        return balance
+
+    def _moving_net(self) -> int:
+        return len(self.riding) + len(self.held) - self.incoming + self.outgoing
+
+    def apply(
+        self, interval: Interval, kind: EventKind, event: Trip | TruckCompletion
+    ) -> EventResult:
+        before = self._moving_net() + interval.truck_change
+        result = interval.apply(kind, event)
+        if isinstance(event, Trip):
+            key = event.trip_id
+            if kind is EventKind.RENTAL:
+                if result.outcome is Outcome.APPLIED:
+                    if event.destination in self.external:
+                        self.outgoing += 1
+                    else:
+                        self._ride(event)
+            else:
+                retry = key in self.retrying
+                self.retrying.discard(key)
+                if retry:
+                    result = replace(result, retry=True)
+                if event.origin in self.external and not retry:
+                    self.incoming += 1
+                else:
+                    self.riding.pop(key)
+                if result.outcome is not Outcome.APPLIED:
+                    self._retry_or_hold(interval, event, retry)
+
+        station_change = (result.after or 0) - (result.before or 0)
+        self._check(
+            result.at,
+            before,
+            self._moving_net() + interval.truck_change + station_change,
+            result.event_id,
+        )
+        return result
+
+    def _retry_or_hold(self, interval: Interval, trip: Trip, retry: bool) -> None:
+        if not retry:
+            for option in self.options.get(trip.destination, ()):
+                if interval.can_return(option.station_no):
+                    self.retrying.add(trip.trip_id)
+                    self._ride(
+                        replace(
+                            trip,
+                            end=trip.end + option.delay,
+                            destination=option.station_no,
+                        )
+                    )
+                    return
+        self.held[trip.trip_id] = trip

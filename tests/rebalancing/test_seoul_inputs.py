@@ -1,0 +1,138 @@
+"""임시 Drive의 서울 기준판·실적·월 경계 운행을 함께 읽는다."""
+
+from datetime import date, timedelta
+
+import pandas as pd
+import pytest
+
+from ai_backend.features.registry import STATION_CAPACITY, STATION_SNAPSHOTS
+from ai_backend.rebalancing.adapters.seoul import load_seoul_day, return_options
+from ai_backend.rebalancing.contracts import CenterState, Usage
+from ai_backend.simulation.seoul import HISTORY, INVENTORY
+
+DAY = date(2025, 1, 1)
+
+
+@pytest.fixture
+def drive(tmp_path):
+    stations = tmp_path / STATION_SNAPSHOTS
+    stations.parent.mkdir(parents=True)
+    stations.write_text(
+        "snapshot_month,portal_modified_date,station_no,latitude,longitude\n"
+        "2024-06,2024-07-12,001,37.5,127\n"
+        "2024-06,2024-07-12,002,37.5005,127\n"
+        "2024-06,2024-07-12,003,37.51,127\n"
+        "2024-06,2024-07-12,004,,\n"
+        "2024-12,2025-01-01,005,37.52,127\n",
+        encoding="utf-8",
+    )
+    (tmp_path / STATION_CAPACITY).write_text(
+        "snapshot_month,portal_modified_date,station_no,rack_count\n"
+        "2024-06,2024-07-12,1,2\n"
+        "2024-06,2024-07-12,2,2\n"
+        "2024-06,2024-07-12,3,3\n"
+        "2024-06,2024-07-13,4,4\n",
+        encoding="utf-8",
+    )
+    inventory = tmp_path / INVENTORY / "2025-01.parquet"
+    inventory.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "station_no": ["1", "2", "1", "3"],
+            "stock_count": [3, 0, 100, 1],
+            "observed_at_kst": pd.to_datetime(
+                ["2025-01-01 00:00"] * 2 + ["2025-01-01 01:00"] * 2
+            ),
+        }
+    ).to_parquet(inventory)
+    slots = tmp_path / "processed/bike/seoul/rental_10min/2024-12.parquet"
+    slots.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "station_no": ["001"] * 6 + ["2"],
+            "bucket_start_kst": list(
+                pd.date_range("2024-12-31 23:00", periods=6, freq="10min")
+            )
+            + [pd.Timestamp("2024-12-31 23:50")],
+            "rental_count": [1] * 6 + [0],
+            "return_count": [2] * 6 + [1],
+        }
+    ).to_parquet(slots)
+    header = "대여일시,대여 대여소번호,반납일시,반납 대여소번호,자전거번호\n"
+    carry = "2024-12-31 23:55:00,1,2025-01-01 00:00:00,2,X\n"
+    for month, rows in [
+        ("2412", carry),
+        (
+            "2501",
+            carry + "2025-01-01 00:00:00,2,2025-01-01 00:04:00,1,Y\n"
+            "2025-01-01 00:01:00,77,2025-01-01 00:05:00,2,Z\n"
+            "2025-01-01 00:03:00,3,2025-01-01 00:06:00,1,A\n"
+            "2025-01-01 00:12:00,1,2025-01-01 00:13:00,,B\n",
+        ),
+    ]:
+        path = tmp_path / HISTORY / f"20{month[:2]}" / f"서울_{month}.csv"
+        path.parent.mkdir(parents=True)
+        path.write_text(header + rows, encoding="utf-8")
+    return tmp_path
+
+
+def test_seoul_full_join_as_of_midnight_and_previous_month(drive):
+    inputs = load_seoul_day(drive, DAY, drive / "cache")
+    assert inputs.basis_month == "2024-06"
+    stations = inputs.initial.by_station
+    assert set(stations) == {"1", "2", "3", "4"}
+    assert stations["1"].inventory == 3 and stations["2"].inventory == 0
+    assert stations["3"].inventory is None
+    assert not stations["4"].operating
+    assert inputs.issues["invalid_capacity"] == ("4",)
+    assert inputs.issues["over_capacity"] == ("1",)
+    assert inputs.issues["missing_coordinates"] == ("4",)
+    assert stations["1"].recent_60m == Usage(6, 12)
+    assert stations["1"].recent_30m == Usage(3, 6)
+    assert stations["2"].recent_10m == Usage(0, 1)
+    assert stations["2"].recent_30m == Usage()
+    assert len(inputs.carry_in) == 1 and len(inputs.trips) == 2
+    assert inputs.excluded == {"invalid_trip": 1, "unregistered": 1}
+    assert inputs.affected_trips == 1
+    assert inputs.summary()["initialized"] == 2
+    assert inputs.missing_history_months == ("2025-02",)
+    engine = inputs.engine()
+    assert engine.balance.total == 4
+    result = engine.step()
+    assert result.balance.total == 4 and result.balance.incoming == 0
+    assert any(e.retry for e in result.events)
+
+
+def test_explicit_external_and_optional_center_state(drive):
+    inputs = load_seoul_day(
+        drive,
+        DAY,
+        drive / "cache",
+        centers=[CenterState("east", 1, 1, 0, 10, 3, 0)],
+        assignments={"001": "east"},
+        external_stations={"77"},
+        closed_stations={"003"},
+    )
+    assert "unregistered" not in inputs.excluded
+    assert inputs.initial.by_station["1"].center_id == "east"
+    assert not inputs.initial.by_station["3"].operating
+    result = inputs.engine().step()
+    assert result.balance.incoming == 1
+    assert result.balance.total == 9
+
+
+def test_duplicate_station_ids_and_assignments_rejected(drive):
+    with pytest.raises(ValueError, match="담당 센터"):
+        load_seoul_day(drive, DAY, drive / "cache", assignments={"1": "a", "001": "b"})
+    with (drive / STATION_SNAPSHOTS).open("a", encoding="utf-8") as f:
+        f.write("2024-06,2024-07-12,1,37,127\n")
+    with pytest.raises(ValueError, match="기준판 대여소 번호 중복"):
+        load_seoul_day(drive, DAY, drive / "cache")
+
+
+def test_alternatives_ordered_by_distance_then_id():
+    locations = {"1": (37, 127), "3": (37, 127), "2": (37, 127), "4": (37.6, 127)}
+    options = return_options(locations, 300)
+    assert [o.station_no for o in options["1"]] == ["2", "3"]
+    assert options["1"][0].delay == timedelta(seconds=1)
+    assert not return_options(locations, 0)

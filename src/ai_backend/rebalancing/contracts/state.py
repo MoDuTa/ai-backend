@@ -62,6 +62,8 @@ class CenterState:
     bikes_on_trucks: int | None = None
     damaged_on_trucks: int | None = None
     free_slots: int | None = None
+    depot_bikes: int | None = None
+    damaged_at_depot: int | None = None
 
     def __post_init__(self) -> None:
         _identifier(self.center_id)
@@ -70,6 +72,8 @@ class CenterState:
             self.bikes_on_trucks,
             self.damaged_on_trucks,
             self.free_slots,
+            self.depot_bikes,
+            self.damaged_at_depot,
         ):
             if value is not None:
                 _count(value)

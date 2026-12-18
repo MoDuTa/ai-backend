@@ -65,6 +65,7 @@ class Outcome(StrEnum):
     INSUFFICIENT_STOCK = "insufficient_stock"
     INSUFFICIENT_LOAD = "insufficient_load"
     INSUFFICIENT_SPACE = "insufficient_space"
+    UNKNOWN_LOAD = "unknown_load"
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +77,7 @@ class EventResult:
     before: int | None
     after: int | None
     outcome: Outcome
+    retry: bool = False
 
 
 class EventQueue:

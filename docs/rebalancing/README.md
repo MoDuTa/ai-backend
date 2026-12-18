@@ -2,7 +2,51 @@
 
 강화학습 정책 E/F와 A~G 비교 실험, 검증 결과 및 다음 작업은 [강화학습 작업 기록](../../RF.md)에서 관리합니다.
 
-[공통 엔진](../../src/ai_backend/rebalancing/engine/)은 [공통 자료형](../../src/ai_backend/rebalancing/contracts/)으로 받은 초기 상태와 운행 요청을 10분씩 실행합니다. 기존 대시보드의 하루 재생과 정책 비교는 계속 `simulation/`을 사용합니다. 실제 서울 자료 연결, 정책 학습과 화면 연동은 후속 단계입니다.
+[공통 엔진](../../src/ai_backend/rebalancing/engine/)은 [공통 자료형](../../src/ai_backend/rebalancing/contracts/)으로 받은 초기 상태와 운행 요청을 10분씩 실행합니다. 서울 자료는 [입력 모듈](../../src/ai_backend/rebalancing/adapters/seoul.py)에서 읽습니다. 기존 대시보드의 하루 재생과 정책 비교는 계속 `simulation/`을 사용합니다. 정책 학습과 화면 연결은 후속 단계입니다.
+
+## 서울 하루 입력과 수량 검증
+
+공유 Drive의 `bike-ai` 폴더를 환경변수 `MODUTA_DRIVE_ROOT`로 지정하고 프로젝트 루트에서 `uv run --locked python`으로 아래 예제를 실행합니다. 최초 실행은 해당 월과 인접 월의 대여 이력을 읽어 로컬 `data/rebalancing_cache/`에 저장합니다.
+
+```python
+import os
+from datetime import date
+from pathlib import Path
+
+from ai_backend.rebalancing.adapters.seoul import load_seoul_day
+
+day = load_seoul_day(
+    Path(os.environ["MODUTA_DRIVE_ROOT"]), date(2025, 2, 12), Path("data/rebalancing_cache")
+)
+print(day.summary())
+print(day.issues.get("missing_inventory", ()))
+engine = day.engine(radius_m=300)
+initial = engine.balance.total
+for _ in range(144):
+    result = engine.step()
+    assert result.balance.total == initial + result.balance.net_inflow
+print(engine.snapshot.at, engine.balance)
+```
+
+### 입력 진단
+
+- 학습셋과 같은 기준으로 월별 마지막 공개일 다음 날부터 사용할 수 있는 최신 판본을 선택합니다. 서울 입력에서만 숫자 번호의 앞쪽 0을 정리합니다. 기준판·거치대·자정 재고에 중복 번호가 있으면 중단합니다. 당일 이용이 없는 지점도 보존합니다.
+- 자정 재고는 `inventory/YYYY-MM.parquet`의 정확히 00:00인 행만 씁니다. 이후 실측값으로 채우지 않습니다. 직전 10·30·60분은 전날 `rental_10min` 파일에서 해당 구간의 모든 칸이 있을 때 합산합니다. 전날부터 이동 중인 서울 내부 운행은 초기 수량에 포함하고 반납만 예약합니다.
+- `summary()`의 `assumed_operating`은 거치대 수가 유효하고 `closed_stations`에 없는 지점입니다. 실제 영업 여부는 별도 확인이 필요합니다. `issues`는 사유별 대여소 번호, `excluded`는 제외된 운행 수, `affected_trips`는 입력한 운행 중 미운영·재고 미확인 지점과 연결된 건수입니다. `missing_history_months`에 인접 월이 표시되면 월 경계 이력의 완전성을 확인해야 합니다.
+- `load_seoul_day`에 `centers`로 센터별 상태, `assignments`로 대여소 번호와 센터 ID의 매핑을 전달할 수 있습니다. 미지정 지점은 센터 미확인으로 남습니다. 서울 외부로 확인된 번호만 `external_stations`에 지정합니다. 단순 미등록 번호와 잘못된 거래는 제외 사유에 기록합니다.
+
+### 자전거 수량을 세는 방식
+
+매 사건의 증감과 매 10분 경계의 합계를 [수량 검증 코드](../../src/ai_backend/rebalancing/engine/balance.py)에서 대조합니다. 합계가 어긋나면 `ConservationError`로 중단하고 해당 구간의 결과를 확정하지 않습니다.
+
+```text
+대여소 재고 + 시민 이동 중 + 트럭 적재 + 센터 보관 + 반납 보류
+    = 초기 확인 수량 + 외부 유입 누계 − 외부 유출 누계
+```
+
+센터를 넘는 시민 운행은 서울 내부 이동입니다. 외부 도착지는 서울 대여 성공 시 유출, 외부 출발지는 서울 최초 반납 시도 시 유입으로 셉니다. 반납 실패 시 기본 300m 안에서 빈자리가 있는 가장 가까운 지점으로 한 번만 이동합니다. 직선거리 100m당 75초, 최소 1초로 가정합니다. 반경 0은 재탐색을 끕니다. 후보가 없거나 도착 시 다시 실패하면 `engine.held`에 남깁니다. 자정에 아직 이동 중인 자전거는 `engine.in_transit`에 남습니다.
+
+트럭·센터 수량에는 정상과 고장 자전거를 포함합니다. 미수신 값은 검증 합계에서 제외하고, 정상 자전거 적재량을 모르는 차량 작업은 반영하지 않습니다. 거치대 수를 반납 상한으로 쓰는 모의 규칙과 자료 누락 때문에 수량이 보존돼도 실제 정책 효과나 서울 전수 검증을 의미하지 않습니다.
 
 ## 두 구간 실행 예제
 
@@ -40,7 +84,7 @@ assert [(e.before, e.after) for e in second.events] == [(0, 1), (1, 0)]
 
 대여 요청은 최초 한 번 정렬합니다. 이후 성공한 대여의 반납과 차량 작업을 우선순위 큐에 넣습니다. 같은 시각에는 반납 → 차량 상하차 → 대여 순서로, 같은 종류는 문자열 ID 순으로 처리합니다. 0초 운행은 대여가 성공한 직후에만 반납할 수 있습니다. 동일한 운행 ID나 차량 완료 ID의 재전송은 한 번만 반영하며, 같은 ID로 내용이 바뀌면 거부합니다.
 
-**현재 모의 규칙과 한계** — 거치대 수 이상이면 추가 반납이나 순증 배치를 막고 기존 초과 재고는 보존합니다. 반납 실패는 사건으로 남기며 재탐색·보류 처리는 03단계에서 연결합니다. 차량 작업은 대여소 재고와 확인 가능한 센터 총량을 검사합니다. 적재량·여유 공간 미확인 시 해당 검사는 생략합니다. 운행 시작 전부터 이동 중인 자전거와 외부 대여소가 포함된 운행은 아직 입력할 수 없습니다. 새 상태에는 직전 10분의 성공한 시민 이용량을 기록하고, 30·60분 집계는 이전 값을 재사용하지 않고 미확인으로 둡니다.
+**현재 모의 규칙과 한계** — 거치대 수 이상이면 추가 반납이나 순증 배치를 막고 기존 초과 재고는 보존합니다. 차량 작업은 대여소와 센터 총량을 검사하며 차량별 경로·적재 제약은 후속 단계입니다. 새 상태에는 직전 10분의 성공한 시민 이용량을 기록하고, 30·60분 집계는 이전 값을 재사용하지 않고 미확인으로 둡니다.
 
 ## 한 번의 결정에서 주고받는 값
 

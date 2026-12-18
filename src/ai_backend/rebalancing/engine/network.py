@@ -15,7 +15,9 @@ def _transfer(
     if inventory < task.pickup:
         return Outcome.INSUFFICIENT_STOCK, center
     load, space = center.bikes_on_trucks, center.free_slots
-    if load is not None and load < task.delivery:
+    if load is None:
+        return Outcome.UNKNOWN_LOAD, center
+    if load < task.delivery:
         return Outcome.INSUFFICIENT_LOAD, center
     change = task.pickup - task.delivery
     if change < 0 and inventory - change > capacity:
@@ -24,7 +26,7 @@ def _transfer(
         return Outcome.INSUFFICIENT_SPACE, center
     return Outcome.APPLIED, replace(
         center,
-        bikes_on_trucks=None if load is None else load + change,
+        bikes_on_trucks=load + change,
         free_slots=None if space is None else space - change,
     )
 
@@ -36,6 +38,12 @@ class Interval:
         self._centers = {c.center_id: c for c in snapshot.centers}
         self.rentals: Counter[str] = Counter()
         self.returns: Counter[str] = Counter()
+        self.truck_change = 0
+
+    def can_return(self, number: str) -> bool:
+        station = self._start.by_station[number]
+        stock = self._stock[number]
+        return station.operating and stock is not None and stock < station.capacity
 
     def apply(self, kind: EventKind, event: Trip | TruckCompletion) -> EventResult:
         if isinstance(event, TruckCompletion):
@@ -59,6 +67,9 @@ class Interval:
             outcome, updated = _transfer(center, before, station.capacity, event.task)
             if outcome is Outcome.APPLIED:
                 self._centers[center.center_id] = updated
+                self.truck_change += (updated.bikes_on_trucks or 0) - (
+                    center.bikes_on_trucks or 0
+                )
                 after = before + event.task.delivery - event.task.pickup
         elif kind is EventKind.RENTAL:
             if before == 0:
