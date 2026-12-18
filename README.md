@@ -366,6 +366,8 @@ uv run --locked python -m ai_backend.training.train_model_c --region daejeon --p
 
 #### 대전 고도 및 SD·OD·DC 학습 피처 선택
 
+DC 이력과 전월 이용량은 그달 말까지 12시간을 채운 도시 대여 공백만 제외합니다. 일반 집계와 내부 ID 재집계 모두 판정표와 시간별 명세의 `month_end_gaps`에 적용 구간을 남깁니다. 이전 집계에서 다음 달에야 확정된 공백이 발견되면 해당 월의 10분 판정표와 시간별 집계를 다시 생성한 뒤 DC 매핑을 갱신하세요.
+
 1. 대전 월별 생성 코드가 있는 버전으로 대시보드를 시작하고 **데이터 목록·생성 → 지역 → 대전 → 생성할 월**을 선택합니다. 전월 타슈 대여소 기준정보와 해당 월의 기록 기반 모델 C 정답이 필요합니다.
 2. **사용 가능 입력**에서 필요한 항목을 체크하고 **월별 데이터셋 생성**을 누릅니다. 예를 들어 고도와 SD·OD·DC를 선택하면 고도 1열과 이웃 묶음별 직전 10·30·60분 대여·반납 합계 6열씩 총 19열이 추가됩니다.
 3. **보유 데이터 → 학습**에서 결과와 결측률을 확인합니다. 출력은 예측 시간별로 분리합니다. 120분은 `data/training_sets/horizon-120m-v2/regions/daejeon/`, 기본 60분은 `data/training_sets/regions/daejeon/` 아래에 조합별로 저장합니다. 내부 ID v1 적용 시 정답 A에서 고도와 이웃 3종만 선택하면 `features-srtm_elevation-sd-od-dc-id_v1/YYYY-MM/`, 기본 입력은 `features-base-id_v1/YYYY-MM/`입니다. 긴 조합은 Windows 경로 길이를 줄이기 위해 `features-dj1-…`로 저장합니다. 실제 피처 ID는 `manifest.json`의 `feature_groups`에서 확인합니다. 팀원도 같은 [월별 처리 코드](src/ai_backend/features/daejeon_monthly.py)와 대전 등록 설정이 필요합니다.

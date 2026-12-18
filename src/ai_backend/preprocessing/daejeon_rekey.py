@@ -84,7 +84,7 @@ def rebuild_hourly(db, ids, trips, work, tm, roots, hm, month):
     )
     path = work / f"{month}.parquet"
     stat = work / "status.parquet"
-    summary, entry = status.build_month(
+    summary, entry = status.build_dc_month(
         db, paths, month, min(ids), tm["citywide_no_rentals_12h_kst_half_open"], stat
     )
     counts = summary.groupby("version").complete_hours.sum()

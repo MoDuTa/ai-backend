@@ -98,6 +98,7 @@ def build_month(db, source, target, month, entry, expected):
         "complete_hours": complete,
         "all_estimated_hours": {"V3": result[6], "V4": result[7]},
         "input_sha256": entry["sha256"],
+        **({"month_end_gaps": entry["month_end_gaps"]} if "month_end_gaps" in entry else {}),
         "sha256": checksum(target),
     }
 

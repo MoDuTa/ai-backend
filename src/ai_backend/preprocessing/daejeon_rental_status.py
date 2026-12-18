@@ -153,6 +153,14 @@ def gaps_at_month_end(gaps, month):
     return known_gaps(gaps, history_start(month).date(), (month + 1).start_time.date())
 
 
+def build_dc_month(db, paths, month, first, gaps, path):
+    """일반 집계와 번호 변경 재집계 모두 해당 월 마감 시점의 공백만 사용한다."""
+    frozen = gaps_at_month_end(gaps, month)
+    summary, entry = build_month(db, paths, month, first, frozen, path)
+    entry["month_end_gaps"] = frozen
+    return summary, entry
+
+
 def build_month(db, paths, month, first, gaps, path):
     """월말에 동결한다. 해당 월과 이전 월에 기록된 자료만 사용한다."""
     end = (month + 1).start_time
@@ -300,7 +308,7 @@ def run(trips: Path, output: Path, from_month: str, to_month: str):
                     report["inputs"][str(p)] = entry["sha256"]
                 paths.append(str(path))
             dest = work / f"{m}.parquet"
-            table, result = build_month(db, paths, m, first, gaps, dest)
+            table, result = build_dc_month(db, paths, m, first, gaps, dest)
             records.append(table)
             result["trip_checksums"] = {
                 Path(p).stem: report["inputs"][Path(p).stem] for p in paths
