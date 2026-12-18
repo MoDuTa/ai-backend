@@ -568,6 +568,48 @@ def test_restore_existing_warning_after_report_failure(tmp_path, monkeypatch):
     assert json.loads(summary.read_bytes())["duplicate_rows"] == 0
 
 
+def test_partial_prior_download_restores_available_quality_and_collects_new_hour(
+    tmp_path, monkeypatch
+):
+    from ai_backend.collection.rental_backfill import marker, unreported
+
+    plan = list(trips.rental_tasks(HOUR))[:3]
+    downloaded, missing, fresh = [key for key, _ in plan]
+    prior = tmp_path / "prior"
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), ride()]))
+    assert realtime.collect_plan(
+        "rental_history", HOUR, prior, set(), plan[:1], receipts=tmp_path / "lost"
+    )
+
+    # Drive에는 두 파일이 있지만 제한 시간 안에 첫 번째 파일만 내려받았다.
+    existing = {downloaded, missing}
+    receipts = tmp_path / "receipts"
+    summary = tmp_path / "report.json"
+    raw = tmp_path / "raw"
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([]))
+    assert realtime.collect_plan(
+        "rental_history",
+        HOUR,
+        raw,
+        existing,
+        plan,
+        summary,
+        prior=prior,
+        receipts=receipts,
+    )
+    result = json.loads(summary.read_bytes())
+    assert result["quality_restored"] == [downloaded]
+    assert result["quality_unavailable"] == [missing]
+    assert result["duplicate_rows"] == result["written"] == 1
+    assert (raw / fresh).is_file()
+    assert not (raw / missing).exists()
+    assert (receipts / marker(downloaded, "reported")).is_file()
+    assert not (receipts / marker(missing, "reported")).exists()
+    assert list(unreported(plan, existing | {marker(downloaded, "reported")})) == [
+        missing
+    ]
+
+
 def test_recovered_partial_triggers_separate_backfill(tmp_path, monkeypatch):
     from ai_backend.collection.rental_backfill import marker, variants
 

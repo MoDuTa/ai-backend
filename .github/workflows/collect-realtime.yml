@@ -83,8 +83,10 @@ jobs:
           if [ "$KIND" = rental_history ]; then
             python3 -m ai_backend.collection.realtime "$KIND" --output "$WORK/raw" --started-at "$started" --existing "$WORK/existing" --list-unreported > "$WORK/unreported"
             if [ -s "$WORK/unreported" ]; then
-              if ! rclone copy gdrive: "$WORK/prior" --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 2 --files-from "$WORK/unreported" --no-traverse; then
-                echo "::warning::일부 대여이력 품질을 복구하지 못했습니다. 새 회차 수집은 계속합니다."
+              # 이전 원본 복구가 새 수집을 지연시키지 않도록 재시도를 포함한 전체 다운로드 시간을 제한한다.
+              if ! timeout --kill-after=5s 60s rclone copy gdrive: "$WORK/prior" \
+                --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 2 --files-from "$WORK/unreported" --no-traverse; then
+                echo "::warning::대여이력 원본 다운로드가 시간 초과 또는 오류로 중단됐습니다. 받은 파일만 검증하고 새 회차 수집을 계속합니다."
               fi
             fi
           fi
