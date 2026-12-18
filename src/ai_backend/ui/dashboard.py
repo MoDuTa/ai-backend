@@ -218,6 +218,8 @@ def dashboard(
     month_draft = MonthDraft()
     group_count = 1
     active_region = SEOUL
+    # 첫 Drive 조회 전에는 서울 패널이 보이지만 설정은 저장했던 지역에 속한다.
+    settings_region = state.string("region", SEOUL) if state else SEOUL
     pending_shared: tuple[Path, str, MonthDraft] | None = None
 
     def saved_months(tab: TabState) -> MonthDraft:
@@ -280,7 +282,7 @@ def dashboard(
         root: Path | None, region: str, labels: dict[str, str] | None
     ) -> None:
         nonlocal active_region, settings, selected_profile, month_draft, selection, tuning_view
-        nonlocal source_root, label_request, pending_shared
+        nonlocal source_root, label_request, pending_shared, settings_region
         if root is None and labels is not None:
             current = catalog_snapshot()
             horizon = PredictionHorizon(minutes.value)
@@ -305,6 +307,13 @@ def dashboard(
         switched = region != active_region
         changed = root != source_root or switched
         source_root = root
+        if region != settings_region:
+            settings_region = region
+            settings = TrainingSettingsState()
+            settings.model_count = PredictionHorizon(minutes.value).model_count
+            settings_panel.refresh()
+            run_title.set_value("")
+            run_description.set_value("")
         if switched:
             pending_shared = None
             tuning_view.show(False)
@@ -312,11 +321,6 @@ def dashboard(
             tuning_view = tuning_views[region]
             selection = selected_profile = None
             month_draft = MonthDraft()
-            settings = TrainingSettingsState()
-            settings.model_count = PredictionHorizon(minutes.value).model_count
-            settings_panel.refresh()
-            run_title.set_value("")
-            run_description.set_value("")
             for key, panel in result_panels.items():
                 panel.set_visibility(key == region)
             if tabs.value == "training":
@@ -1100,7 +1104,7 @@ def dashboard(
                         lambda: source_root,
                         operator,
                         region=area,
-                        evaluation=training_job.evaluation if area == SEOUL else None,
+                        evaluation=training_job.evaluations[area],
                         load_settings=apply_model_settings if area == SEOUL else None,
                         open_tuning_origin=open_model_study,
                     )

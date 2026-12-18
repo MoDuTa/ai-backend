@@ -208,3 +208,51 @@ def test_daejeon_tuning_refit_and_region_switch(monthly, tmp_path):
 
     with prefect_test_harness():
         asyncio.run(tune())
+
+
+def test_restore_daejeon_draft_and_share_regional_evaluation(monthly, tmp_path, monkeypatch):
+    from ai_backend.ui import dashboard as module
+    from ai_backend.ui.tab_state import TabState
+    from ai_backend.ui.training_settings_state import TrainingSettingsState
+
+    job = TrainingJob()
+    assert job.evaluations["seoul"] is job.evaluation
+    assert job.evaluations["daejeon"] is not job.evaluation
+    settings = TrainingSettingsState()
+    settings.set_algorithm("random_forest")
+    settings.set_mode("custom")
+    draft = settings.tab_snapshot()
+    state = TabState("test", {
+        **draft, "configured": str(monthly.drive), "region": "daejeon",
+        "title": "타슈 실험", "description": "기록 기반", "tab": "training",
+    })
+    snapshots = []
+    monkeypatch.setattr(TabState, "track", lambda self, callback: snapshots.append(callback))
+    workspace = module.validation_workspace
+    slots = []
+
+    def observe(*args, **kwargs):
+        slots.append((kwargs["region"], kwargs["evaluation"]))
+        return workspace(*args, **kwargs)
+
+    monkeypatch.setattr(module, "validation_workspace", observe)
+    page = partial(dashboard, monthly.drive, monthly.datasets, tmp_path / "models",
+                   training_job=job, state=state)
+
+    async def reopen():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("대전은 NASA", retries=100)
+            saved = snapshots[-1]()
+            assert saved["title"] == "타슈 실험" and saved["description"] == "기록 기반"
+            assert saved["algorithm"] == "random_forest" and saved["custom"] == draft["custom"]
+            assert dict(slots) == job.evaluations
+            [region] = user.find(kind=ui.select, content="지역").elements
+            with user:
+                region.set_value("seoul")
+            await user.should_not_see("대전은 NASA", retries=100)
+            saved = snapshots[-1]()
+            assert saved["algorithm"] == "lightgbm"
+            assert not saved["title"] and not saved["description"]
+
+    asyncio.run(reopen())
