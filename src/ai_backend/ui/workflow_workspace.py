@@ -45,6 +45,18 @@ STATES = {
 }
 
 
+def stop_feedback(accepted: bool | None, status: str, active: bool) -> str:
+    if status == "stopped":
+        return "정지 완료"
+    if status == "stopping" and active:
+        return "정지 요청 접수" if accepted else "이미 정지 요청 처리 중"
+    if status == "completed":
+        return "이미 실행이 완료되었습니다."
+    if not active or status != "running":
+        return "현재 정지할 수 없는 실행입니다."
+    return "정지 요청 실패"
+
+
 def stage_title(key: str) -> str:
     stage, _, month = key.partition(":")
     return f"{LABELS[stage]} · {month}" if month else LABELS[stage]
@@ -62,6 +74,7 @@ def workflow_workspace(
 ) -> Callable[[], Awaitable[None]]:
     training_job = training_job if training_job is not None else TrainingJob()
     last_record = None
+    stop_result = None
     labels = {}
     feature_request = 0
     with ui.element("main").classes("catalog-layout"):
@@ -200,6 +213,9 @@ def workflow_workspace(
             ui.label(
                 "현재 단계·모델·Trial·검증 월을 마친 뒤 정지합니다. 강제 종료하면 저장 전 작업은 다시 실행될 수 있습니다."
             ).classes("subtle")
+            stop_note = (
+                ui.label().props('role="status" aria-live="polite"').classes("subtle")
+            )
             overview = ui.label().classes("subtle break-all")
             stages = ui.column().classes("w-full gap-0")
 
@@ -216,6 +232,7 @@ def workflow_workspace(
         state.set_text(message)
         overview.set_text("")
         stages.clear()
+        stop_note.set_text("")
         stop.disable()
         resume.disable()
         last_record = None
@@ -288,6 +305,10 @@ def workflow_workspace(
         except (OSError, ValueError, KeyError, TypeError):
             clear_record("선택한 실행 기록을 읽을 수 없습니다.")
             return None
+        if stop_result and stop_result[:2] == (job.id, record["attempt"]):
+            stop_note.set_text(stop_feedback(stop_result[2], status, active))
+        else:
+            stop_note.set_text("")
         stop.set_enabled(active and status == "running")
         resumable = (
             job
@@ -349,8 +370,8 @@ def workflow_workspace(
         try:
             request = WorkflowRequest(
                 str(drive.resolve()),
-                str(output_dir),
-                str(models_dir),
+                str(output_dir.resolve()),
+                str(models_dir.resolve()),
                 str(local_tracking_dir().resolve()),
                 tuple(re.split(r"[\s,]+", training.value.strip()))
                 if training.value.strip()
@@ -418,17 +439,21 @@ def workflow_workspace(
         draw()
 
     async def request_stop() -> None:
-        if not jobs.value:
+        nonlocal stop_result
+        if not jobs.value or not last_record:
             return
         job = WorkflowRecord(workflow_dir, jobs.value)
         stop.disable()
+        attempt = last_record["attempt"]
         try:
-            await run.io_bound(job.request_stop)
-        except (OSError, ValueError) as exc:
-            if not feedback.is_deleted:
-                feedback.set_text(f"정지 요청 실패 · {redact_user_home(str(exc))}")
-        if not feedback.is_deleted:
+            accepted = await run.io_bound(job.request_stop)
+        except (OSError, ValueError, RuntimeError):
+            accepted = None
+        if not feedback.is_deleted and jobs.value == job.id:
+            stop_result = (job.id, attempt, accepted)
             draw()
+            if last_record is None:
+                stop_note.set_text("정지 요청 실패 · 서버 상태를 확인할 수 없습니다.")
 
     stop.on_click(request_stop)
     start_button.on_click(start_workflow)

@@ -23,6 +23,7 @@ from prefect.settings import (
     temporary_settings,
 )
 
+from ai_backend.checkpoint_files import direct_path
 from ai_backend.features import local_data
 from ai_backend.features.build_monthly_dataset import build_monthly_dataset
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
@@ -131,6 +132,8 @@ def run_stage(
     except WorkflowStopped:
         raise
     except Exception as exc:
+        if job.stopping() and isinstance(exc, OSError):
+            raise WorkflowStopped("정지 요청으로 파일 작업 재시도 생략") from None
         job.update_step(
             key,
             status="failed",
@@ -224,7 +227,20 @@ def prepare_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> 
 
 
 def month_folder(request: WorkflowRequest, month: str) -> Path:
-    return request.dataset_root / request.profile / month
+    folder = request.dataset_root / request.profile / month
+    root = Path(request.datasets)
+    training, validation = request.months()
+    if month not in (*training, *validation) or not all(
+        direct_path(root, folder / name)
+        for name in (
+            "manifest.json",
+            "features.parquet",
+            "targets.parquet",
+            "quality.json",
+        )
+    ):
+        raise ValueError("학습셋 경로에 링크 또는 잘못된 월이 있습니다.")
+    return folder
 
 
 def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> None:
@@ -355,7 +371,7 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
             if (
                 not pin
                 or (Path(request.models) / job.model_id).exists()
-                or folder.resolve() != folder.absolute()
+                or month_folder(request, month) != folder
                 or checksum(manifest) != pin
             ):
                 raise
@@ -377,6 +393,7 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
                 if (
                     check(ready) != original["dataset_id"]
                     or rebuilt.get("local_only") != original.get("local_only")
+                    or month_folder(request, month) != folder
                     or checksum(manifest) != pin
                 ):
                     raise ValueError(f"{month} 복구 결과가 원래 학습셋과 다릅니다.")

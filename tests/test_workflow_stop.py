@@ -100,6 +100,17 @@ def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch
             assert job.read()["status"] == "stopped"
 
     with prefect_test_harness():
+        import errno
+
+        def offline(*args, **kwargs):
+            assert job.request_stop()
+            raise OSError(errno.EIO, "offline during stop")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(flow, "find_month_inputs", offline)
+            assert flow.execute_workflow(job) is None
+        assert job.read()["steps"]["prepare:2024-05"]["task_attempt"] == 1
+        assert job.read()["status"] == "stopped"
         stop_after(flow, "build_monthly_dataset")
         assert job.read()["steps"]["quality:2024-05"]["status"] == "pending"
         stop_after(TuningTracking, "record_trial")
@@ -159,7 +170,7 @@ def test_repair_only_owned_month(tmp_path):
     write_workflow_inputs(drive)
     req = WorkflowRequest(
         str(drive),
-        str(tmp_path / "sets"),
+        str(tmp_path / "alias" / ".." / "sets"),
         str(tmp_path / "models"),
         str(tmp_path / "tracking"),
         ("2024-05",),
@@ -169,6 +180,7 @@ def test_repair_only_owned_month(tmp_path):
         True,
     )
     job = create_workflow(tmp_path / "jobs", req)
+    (tmp_path / "alias").mkdir()
     month = "2024-05"
     flow.prepare_month.fn(job, req, month)
     flow.generate_month.fn(job, req, month)
@@ -183,3 +195,89 @@ def test_repair_only_owned_month(tmp_path):
     assert flow.verify_month.fn(job, req, month) == expected
     assert features.stat().st_mtime_ns == before
     assert job.read()["steps"][f"quality:{month}"]["repaired"]
+
+
+@pytest.mark.parametrize("link", ["is_symlink", "is_junction"])
+@pytest.mark.parametrize("component", ["root", "profile", "month", "file"])
+def test_repair_rejects_link_components(tmp_path, monkeypatch, link, component):
+    from pathlib import Path
+
+    req = WorkflowRequest(
+        str(tmp_path),
+        str(tmp_path / "sets"),
+        "models",
+        "tracking",
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        True,
+        max_minutes=120,
+    )
+    folder = flow.month_folder(req, "2024-05")
+    bad = {
+        "root": req.dataset_root,
+        "profile": folder.parent,
+        "month": folder,
+        "file": folder / "targets.parquet",
+    }[component]
+    original = getattr(Path, link)
+    monkeypatch.setattr(Path, link, lambda p: p == bad or original(p))
+    with pytest.raises(ValueError, match="링크"):
+        flow.month_folder(req, "2024-05")
+
+
+@pytest.mark.parametrize(
+    ("winerror", "failures", "attempts"),
+    [(5, 2, 3), (32, 5, 5), (33, 1, 2), (19, 1, 1)],
+)
+def test_windows_read_and_replace(tmp_path, monkeypatch, winerror, failures, attempts):
+    from pathlib import Path
+
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    job = create_workflow(
+        tmp_path / "jobs",
+        WorkflowRequest(
+            str(tmp_path),
+            "sets",
+            "models",
+            "tracking",
+            ("2024-05",),
+            "2024-06",
+            "2024-06",
+            (),
+            True,
+        ),
+    )
+    cp = MonthlyCheckpoint(tmp_path / "validation", {}, lambda: None)
+    month = "2024-06"
+    cp.save(month, {"v": 1}, {}, {})
+    path = cp.root / (month + ".json")
+    old = path.read_bytes()
+    monkeypatch.setattr("ai_backend.checkpoint_files.sleep", lambda seconds: None)
+    for name, operation in (
+        ("read_text", job.read),
+        ("replace", lambda: cp.save(month, {"v": 2}, {}, {})),
+    ):
+        original = getattr(Path, name)
+        exc = PermissionError("blocked")
+        exc.winerror = winerror
+        calls = []
+
+        def blocked(*args, calls=calls, exc=exc, original=original, **kwargs):
+            calls.append(1)
+            if len(calls) <= failures:
+                raise exc
+            return original(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, name, blocked)
+            if failures >= attempts:
+                with pytest.raises(PermissionError) as failure:
+                    operation()
+                assert failure.value is exc
+                assert path.read_bytes() == old
+            else:
+                operation()
+            assert len(calls) == attempts

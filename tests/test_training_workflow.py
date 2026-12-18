@@ -719,8 +719,8 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
     def page():
         workflow_ui.workflow_workspace(
             tmp_path / "jobs",
-            tmp_path / "sets",
-            tmp_path / "models",
+            tmp_path / "unused/../sets",
+            tmp_path / "unused/../models",
             lambda: drive,
             Operator(),
             lambda: None,
@@ -760,6 +760,8 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
     asyncio.run(submit())
     [job] = executions
     request = job.read()["request"]
+    assert request["datasets"] == str((tmp_path / "sets").resolve())
+    assert request["models"] == str((tmp_path / "models").resolve())
     assert request["algorithm"] == "random_forest"
     if tune:
         assert request["tuning_trials"] == 2
@@ -838,8 +840,29 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                 user.find(kind=ui.button, content="안전 정지").click()
                 await user.should_see("정지 요청 중")
                 assert job.stopping() and not button.enabled
+                await user.should_see("정지 요청 접수")
+                await user.open("/")
+                await user.should_see("정지 요청 중")
+                assert not executions
+                [button] = user.find(kind=ui.button, content="이어 실행").elements
+                refresh = user.find(kind=ui.button, content="실행 기록 새로고침")
             refresh.click()
             await user.should_see("실행 중단 · 이어 실행 가능")
             assert button.enabled
 
     asyncio.run(check_screen())
+
+
+@pytest.mark.parametrize(
+    ("accepted", "status", "active", "message"),
+    [
+        (True, "stopping", True, "정지 요청 접수"),
+        (False, "stopping", True, "이미 정지 요청 처리 중"),
+        (True, "stopped", False, "정지 완료"),
+        (False, "completed", False, "이미 실행이 완료되었습니다."),
+        (False, "running", False, "현재 정지할 수 없는 실행입니다."),
+        (None, "running", True, "정지 요청 실패"),
+    ],
+)
+def test_stop_feedback_uses_latest_status(accepted, status, active, message):
+    assert workflow_ui.stop_feedback(accepted, status, active) == message
