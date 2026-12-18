@@ -22,12 +22,17 @@ def _transfer(
     change = task.pickup - task.delivery
     if change < 0 and inventory - change > capacity:
         return Outcome.FULL, center
-    if space is not None and change > space:
+    if space is not None and change + task.damaged > space:
         return Outcome.INSUFFICIENT_SPACE, center
+    if task.damaged and center.damaged_on_trucks is None:
+        return Outcome.UNKNOWN_LOAD, center
     return Outcome.APPLIED, replace(
         center,
         bikes_on_trucks=load + change,
-        free_slots=None if space is None else space - change,
+        damaged_on_trucks=(center.damaged_on_trucks or 0) + task.damaged
+        if task.damaged
+        else center.damaged_on_trucks,
+        free_slots=None if space is None else space - change - task.damaged,
     )
 
 
@@ -35,10 +40,24 @@ class Interval:
     def __init__(self, snapshot: NetworkSnapshot) -> None:
         self._start = snapshot
         self._stock = {s.station_no: s.inventory for s in snapshot.stations}
+        self._damaged = {s.station_no: s.damaged for s in snapshot.stations}
+        self.pending: dict[str, tuple[int, int]] | None = None
         self._centers = {c.center_id: c for c in snapshot.centers}
         self.rentals: Counter[str] = Counter()
         self.returns: Counter[str] = Counter()
         self.truck_change = 0
+
+    def unload_damaged(self, center_id: str, count: int) -> None:
+        """같은 센터의 차량 적재에서 고장 보관으로만 이동한다."""
+        center = self._centers[center_id]
+        if not 0 < count <= (center.damaged_on_trucks or 0):
+            raise ValueError("센터 하차량이 차량의 고장 적재량과 맞지 않습니다.")
+        self._centers[center_id] = replace(
+            center,
+            damaged_on_trucks=center.damaged_on_trucks - count,
+            damaged_at_depot=(center.damaged_at_depot or 0) + count,
+            free_slots=center.free_slots + count,
+        )
 
     def can_return(self, number: str) -> bool:
         station = self._start.by_station[number]
@@ -58,19 +77,32 @@ class Interval:
         outcome = Outcome.APPLIED
         if not station.operating:
             outcome = Outcome.CLOSED
-        elif before is None:
+        elif (
+            isinstance(event, TruckCompletion)
+            and event.task.damaged > self._damaged[number]
+        ):
+            outcome = Outcome.INSUFFICIENT_STOCK
+        elif before is None and not (
+            isinstance(event, TruckCompletion)
+            and not (event.task.pickup or event.task.delivery)
+        ):
             outcome = Outcome.UNKNOWN_INVENTORY
         elif isinstance(event, TruckCompletion):
             # 등록된 센터의 완료 사건만 큐에 들어온다.
             assert station.center_id is not None
             center = self._centers[station.center_id]
-            outcome, updated = _transfer(center, before, station.capacity, event.task)
+            outcome, updated = _transfer(
+                center, before or 0, station.capacity, event.task
+            )
             if outcome is Outcome.APPLIED:
                 self._centers[center.center_id] = updated
                 self.truck_change += (updated.bikes_on_trucks or 0) - (
                     center.bikes_on_trucks or 0
                 )
-                after = before + event.task.delivery - event.task.pickup
+                # 고장 회수는 대여 가능한 재고를 바꾸지 않는다. 총량은 매 구간 끝에 함께 검사한다.
+                self._damaged[number] -= event.task.damaged
+                if before is not None:
+                    after = before + event.task.delivery - event.task.pickup
         elif kind is EventKind.RENTAL:
             if before == 0:
                 outcome = Outcome.EMPTY
@@ -97,9 +129,17 @@ class Interval:
             )
             # 성공한 시민 사건만 포함한다. 차량 상하차는 재고에만 반영한다.
             history = station.usage_history or (station.recent_10m,)
+            pending = (
+                self.pending.get(number, (0, 0))
+                if self.pending is not None
+                else (station.pending_delivery, station.pending_pickup)
+            )
             return replace(
                 station,
                 inventory=self._stock[number],
+                damaged=self._damaged[number],
+                pending_delivery=pending[0],
+                pending_pickup=pending[1],
                 usage_history=(*history[-5:], usage),
             )
 

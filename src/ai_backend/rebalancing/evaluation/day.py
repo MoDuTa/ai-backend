@@ -60,6 +60,8 @@ def run_day(
         plan = engine.plan()
         if mock:
             controls["visits"] += schedule_visits(engine)
+        else:
+            controls["visits"] += sum(len(tasks) for tasks in plan.by_center.values())
         planned = perf_counter()
         result = engine.step()
         planning += planned - before
@@ -80,7 +82,7 @@ def run_day(
             if event.kind is EventKind.TRUCK:
                 trucks[event.outcome] += 1
                 if event.outcome is Outcome.APPLIED:
-                    change = event.after - event.before
+                    change = (event.after or 0) - (event.before or 0)
                     controls["delivered"] += max(0, change)
                     controls["picked_up"] += max(0, -change)
             elif event.kind is EventKind.RENTAL:

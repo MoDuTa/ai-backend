@@ -155,11 +155,13 @@ class TruckTask:
     station_no: str
     delivery: int = 0
     pickup: int = 0
+    damaged: int = 0
 
     def __post_init__(self) -> None:
         _identifier(self.truck_id)
         _identifier(self.station_no)
         _count(self.delivery)
         _count(self.pickup)
-        if not (self.delivery or self.pickup):
+        _count(self.damaged)
+        if not (self.delivery or self.pickup or self.damaged):
             raise ValueError("배차 작업에는 배치 또는 수거 수량이 필요합니다.")

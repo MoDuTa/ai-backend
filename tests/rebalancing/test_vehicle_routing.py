@@ -1,0 +1,297 @@
+"""FieldOps 연동 설계서 v2.4의 T01~T06과 실제 차량 사건의 제약."""
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from ai_backend.rebalancing.contracts import (
+    CenterState,
+    InventoryRange,
+    Mileage,
+    NetworkSnapshot,
+    StationAction,
+    StationState,
+    TruckIntervention,
+)
+from ai_backend.rebalancing.engine import Outcome, SimulationEngine, Trip
+from ai_backend.rebalancing.fieldops import (
+    Direction,
+    TruckGoal,
+    Visit,
+    plan_work,
+    vehicles,
+)
+from ai_backend.rebalancing.fieldops.routing import (
+    RoutingFailure,
+    RoutingSettings,
+    Truck,
+)
+from ai_backend.rebalancing.fieldops.vehicles import VehicleFleet
+
+AT = datetime(2025, 2, 12, 8, tzinfo=timezone(timedelta(hours=9)))
+BASE = (37.5, 127.0)
+BOUNDS = InventoryRange(5, 10, 15)
+NONE = StationAction(Mileage.NONE, TruckIntervention.NONE)
+HALF = StationAction(Mileage.NONE, TruckIntervention.HALF)
+A = StationState("101", "C01", 25, 2, True)
+B = replace(A, station_no="102", inventory=20)
+
+
+def setup(
+    stations=(A,),
+    normal=8,
+    damaged=0,
+    locations=None,
+    trips=(),
+    ranges=None,
+    **settings,
+):
+    truck = Truck("T", "C01", BASE, normal, damaged)
+    center = CenterState("C01", 1, normal, damaged, truck.space, 0, 0)
+    initial = NetworkSnapshot(AT, stations, (center,))
+    fleet = VehicleFleet(
+        [truck],
+        {"C01": BASE},
+        locations if locations is not None else {s.station_no: BASE for s in stations},
+        RoutingSettings(**settings),
+    )
+    engine = SimulationEngine(
+        initial,
+        trips,
+        vehicles=fleet,
+        operating_ranges=lambda _: ranges or dict.fromkeys(initial.by_station, BOUNDS),
+    )
+    return engine, fleet, truck
+
+
+def test_t01_policy_half_none_and_missing():
+    for actions, quantity in [({"101": HALF}, 4), ({"101": NONE}, 0), ({}, 8)]:
+        engine, fleet, t = setup()
+        plan = engine.plan(actions)
+        assert sum(task.delivery for task in plan.by_center["C01"]) == quantity
+        assert engine.plan() is plan and len(fleet.reports) == 1
+        assert engine.snapshot.by_station["101"].inventory == 2 and t.normal == 8
+        assert engine.step().snapshot.by_station["101"].inventory == 2 + quantity
+        assert t.normal == 8 - quantity
+
+
+def test_t02_pickup_remaining_three():
+    engine, _, _ = setup((replace(A, inventory=20),))
+    decision = engine.plan({"101": HALF}).decision
+    need = plan_work(decision, [Visit("v", "C01", "101", pickup=2)]).by_center["C01"][0]
+    assert need.need.pickup == 5 and need.add_pickup == 3
+
+
+def test_t03_started_work_survives_none_replay_and_stale_goal():
+    engine, fleet, t = setup(service_seconds=200)
+    first = engine.plan({"101": HALF})
+    assert first is engine.plan({"101": HALF})
+    assert not engine.step().events
+    assert t.route[0].started and t.service_left == 200
+    with pytest.raises(ValueError, match="건너"):
+        fleet.skip("T", "101", engine.snapshot.at)
+    second = engine.plan({"101": NONE})
+    assert len(second.by_center["C01"]) == 1
+    assert len(engine.step().events) == 1
+    assert t.normal == 4 and engine.balance.total == 10
+    for at, period in [(AT - timedelta(minutes=10), AT), (AT, AT - timedelta(hours=2))]:
+        stale = TruckGoal(at, period, Direction.NONE, None)
+        assert (
+            plan_work(first.decision, goals={"101": stale})
+            .by_center["C01"][0]
+            .add_delivery
+            == 8
+        )
+
+
+def test_t04_empty_truck_cannot_deliver_or_use_damaged():
+    for damaged in (0, 4):
+        engine, fleet, t = setup(normal=0, damaged=damaged)
+        assert not engine.plan({"101": HALF}).by_center["C01"]
+        assert fleet.reports[0].unassigned == 4
+        assert engine.step().balance.depots == damaged
+        assert t.normal == t.damaged == 0
+
+
+@pytest.mark.parametrize(("stock", "initial", "change"), [(25, 14, -1), (0, 8, 8)])
+def test_t05_emergency_and_capacity(stock, initial, change):
+    engine, _, t = setup((replace(A, inventory=stock),), normal=initial)
+    engine.step({"101": NONE})
+    assert engine.snapshot.by_station["101"].inventory == stock + change
+    assert t.normal == initial - change and t.space >= 0
+
+
+def test_t06_adjust_unstarted_only():
+    engine, _, _ = setup((replace(A, inventory=4),))
+    decision = engine.plan({"101": HALF}).decision
+    for started, expected in [(False, 3), (True, 4)]:
+        v = Visit("v", "C01", "101", delivery=4, started=started)
+        work = plan_work(decision, [v]).by_center["C01"][0]
+        assert work.retained[0].delivery == expected and work.add_delivery == 0
+
+
+def test_collect_then_deliver_and_never_overload():
+    engine, fleet, t = setup((A, B), normal=0, service_seconds=5)
+    tasks = engine.plan().by_center["C01"]
+    assert tasks[0].pickup and all(max(x.pickup, x.delivery) <= 5 for x in tasks)
+    step = engine.step()
+    assert step.balance.total == 22 and t.space >= 0
+    assert any(e.station_no == "101" for e in step.events)
+    assert all(0 <= e.normal <= 15 for e in fleet.events)
+    with pytest.raises(ValueError, match="15"):
+        Truck("x", "C01", BASE, 14, 2)
+
+
+def test_damaged_only_moves_to_home_not_rentable():
+    engine, fleet, t = setup((replace(A, inventory=10, damaged=3),), normal=12)
+    before = engine.balance.total
+    result = engine.step()
+    assert result.snapshot.by_station["101"].inventory == 10
+    assert result.snapshot.by_station["101"].damaged == 0
+    assert t.normal == 12 and t.damaged == 0 and result.balance.depots == 3
+    assert fleet.metrics["damaged_unloaded"] == 3 and result.balance.total == before
+
+
+def test_failed_pickup_cannot_use_other_trucks_load():
+    # 수거 예정 5대 중 한 대를 시민이 먼저 대여한다.
+    origin = replace(B, inventory=5, capacity=5)
+    trips = [Trip("ride", AT, AT + timedelta(minutes=30), "102", "101")]
+    engine, fleet, t = setup(
+        (A, origin),
+        normal=0,
+        trips=trips,
+        ranges={"102": InventoryRange(0, 0, 4), "101": BOUNDS},
+    )
+    assert engine.plan().by_center["C01"][0].pickup == 5
+    result = engine.step()
+    assert result.events[1].outcome == Outcome.INSUFFICIENT_STOCK
+    assert result.snapshot.by_station["101"].inventory == 2 and t.normal == 0
+    assert fleet.metrics["blocked_units"] > 0 and result.balance.total == 7
+
+
+def test_skip_cooldown_distance_before_cancel_and_return():
+    engine, fleet, t = setup(locations={"101": (37.5, 127.05)}, speed_kmh=10)
+    engine.step()
+    assert t.leg_m > 0 and not t.route[0].started
+    fleet.skip("T", "101", engine.snapshot.at)
+    for _ in range(3):
+        assert engine.plan().by_center["C01"] == ()
+        engine.step()
+    assert fleet.metrics["cancelled_m"] > 0 and fleet.metrics["return_m"] > 0
+    assert t.position == BASE
+    assert engine.plan().by_center["C01"]
+
+
+def test_solver_timeout_keeps_previous_and_discloses_backlog(monkeypatch):
+    engine, fleet, t = setup(locations={"101": (37.5, 127.05)}, speed_kmh=10, normal=5)
+    engine.step()
+    prior = t.route
+
+    def timeout(*args):
+        raise RoutingFailure("timeout")
+
+    monkeypatch.setattr(vehicles, "solve", timeout)
+    engine.plan()
+    report = fleet.reports[-1]
+    assert t.route == prior and report.kept_previous and report.status == "timeout"
+    assert report.unassigned == 3
+
+
+def test_two_trucks_split_remainder_and_never_borrow_load():
+    center = CenterState("C01", 2, 8, 0, 22)
+    city = NetworkSnapshot(AT, (A,), (center,))
+    trucks = [Truck("t1", "C01", BASE, 4), Truck("t2", "C01", BASE, 4)]
+    fleet = VehicleFleet(trucks, {"C01": BASE}, {"101": BASE})
+    engine = SimulationEngine(
+        city, [], vehicles=fleet, operating_ranges=lambda _: {"101": BOUNDS}
+    )
+    tasks = engine.plan().by_center["C01"]
+    assert {t.truck_id: t.delivery for t in tasks} == {"t1": 4, "t2": 4}
+    assert engine.step().snapshot.by_station["101"].inventory == 10
+    assert all(t.normal == 0 for t in trucks)
+
+
+def test_skip_only_blocks_one_driver():
+    center = CenterState("C01", 2, 8, 0, 22)
+    city = NetworkSnapshot(AT, (A,), (center,))
+    trucks = [Truck("t1", "C01", BASE, 4), Truck("t2", "C01", BASE, 4)]
+    fleet = VehicleFleet(trucks, {"C01": BASE}, {"101": BASE})
+    fleet.skip("t1", "101", AT)
+    engine = SimulationEngine(
+        city, [], vehicles=fleet, operating_ranges=lambda _: {"101": BOUNDS}
+    )
+    tasks = engine.plan().by_center["C01"]
+    assert len(tasks) == 1 and tasks[0].truck_id == "t2"
+    assert fleet.reports[0].unassigned == 4
+
+
+def test_service_at_boundary_only_changes_stock_next_step():
+    engine, _, truck = setup(service_seconds=150)
+    assert engine.step({"101": HALF}).events == ()
+    assert engine.snapshot.by_station["101"].pending_delivery == 4 and truck.normal == 8
+    result = engine.step({"101": NONE})
+    assert result.events[0].at == AT + timedelta(minutes=10)
+    assert truck.normal == 4 and engine.balance.total == 10
+
+
+def test_partial_plan_protects_imminent_head_and_limits_new_stops():
+    stations = tuple(replace(A, station_no=str(i), inventory=0) for i in range(6))
+    engine, fleet, t = setup(stations, normal=15, split=2, next_visits=2)
+    t.route = (Visit("protected", "C01", "5", delivery=2),)
+    # 부분 갱신 시각인 08:10 스냅샷에서 시작한다.
+    later = replace(engine.snapshot, at=AT + timedelta(minutes=10))
+    engine = SimulationEngine(
+        later,
+        [],
+        vehicles=fleet,
+        operating_ranges=lambda _: dict.fromkeys(later.by_station, BOUNDS),
+    )
+    tasks = engine.plan().by_center["C01"]
+    assert t.route[0].visit_id == "protected" and t.route[0].imminent
+    assert len(tasks) == 2
+
+
+def test_driver_returns_with_damaged_bikes_across_steps():
+    engine, fleet, t = setup(
+        (replace(A, inventory=10, damaged=3),),
+        normal=0,
+        locations={"101": (37.5, 127.02)},
+        speed_kmh=18,
+    )
+    first = engine.step()
+    assert t.returning and t.damaged == 3 and first.balance.depots == 0
+    second = engine.step()
+    assert second.balance.total == 13 and second.balance.depots == 3
+    assert t.damaged == 0 and t.position == BASE
+    assert fleet.metrics["return_m"] > 0 and fleet.metrics["empty_m"] > 0
+    assert sum(e.meters for e in fleet.events) == fleet.metrics["distance_m"]
+
+
+def test_candidate_limit_still_allows_empty_truck_to_collect_first():
+    engine, _, _ = setup((replace(A, inventory=0), B), normal=0, candidate_limit=1)
+    assert engine.plan().by_center["C01"][0].pickup == 5
+
+
+def test_centers_do_not_share_trucks():
+    other = replace(B, center_id="C02")
+    initial = NetworkSnapshot(
+        AT,
+        (A, other),
+        (CenterState("C01", 1, 0, 0, 15), CenterState("C02", 1, 8, 0, 7)),
+    )
+    fleet = VehicleFleet(
+        [Truck("1", "C01", BASE), Truck("2", "C02", BASE, 8)],
+        {"C01": BASE, "C02": BASE},
+        {"101": BASE, "102": BASE},
+    )
+    engine = SimulationEngine(
+        initial,
+        [],
+        vehicles=fleet,
+        operating_ranges=lambda _: {"101": BOUNDS, "102": BOUNDS},
+    )
+    steps = engine.plan().by_center
+    assert not steps["C01"] and steps["C02"]
+    assert all(t.truck_id == "2" and t.station_no == "102" for t in steps["C02"])
+    assert engine.step().balance.total == 30

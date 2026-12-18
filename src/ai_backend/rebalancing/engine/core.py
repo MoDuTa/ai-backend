@@ -4,6 +4,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
+from typing import Protocol
 
 from ..contracts import (
     DemandPredictor,
@@ -21,6 +22,17 @@ from .inventory import InventoryPlanner, RangeProvider
 from .network import Interval
 
 STEP = timedelta(minutes=10)
+
+
+class VehicleOperations(Protocol):
+    """차량 상태와 경로 탐색은 엔진 밖에 두고 확정 사건만 시각순으로 처리한다."""
+
+    def dispatch(
+        self, decision: PolicyDecision
+    ) -> Mapping[str, tuple[TruckTask, ...]]: ...
+    def start(self, queue: EventQueue, at: datetime, stop: datetime) -> None: ...
+    def complete(self, event: TruckCompletion, result: EventResult) -> None: ...
+    def finish(self, interval: Interval) -> None: ...
 
 
 def planning_period(at: datetime) -> datetime:
@@ -56,6 +68,7 @@ class SimulationEngine:
         operating_ranges: RangeProvider | None = None,
         policy: MileagePolicy | None = None,
         dispatcher: DispatchPolicy | None = None,
+        vehicles: VehicleOperations | None = None,
         carry_in: Iterable[Trip] = (),
         external_stations: Iterable[str] = (),
         return_options: Mapping[str, Iterable[ReturnOption]] | None = None,
@@ -69,7 +82,10 @@ class SimulationEngine:
         self._predictor = predictor
         self._planner = InventoryPlanner(safety_stock, spare_capacity, operating_ranges)
         self._policy = policy
+        if dispatcher is not None and vehicles is not None:
+            raise ValueError("모의 배차와 차량 배차는 동시에 사용할 수 없습니다.")
         self._dispatcher = dispatcher
+        self._vehicles = vehicles
         self._observation: PolicyInput | None = None
         self._plan: StepPlan | None = None
 
@@ -118,7 +134,9 @@ class SimulationEngine:
             )
         decision = PolicyDecision(observation, actions)
         plans = {}
-        if self._dispatcher is not None:
+        if self._vehicles is not None:
+            plans.update(self._vehicles.dispatch(decision))
+        elif self._dispatcher is not None:
             for center_id in sorted(c.center_id for c in self.snapshot.centers):
                 tasks = tuple(self._dispatcher.plan(center_id, decision))
                 for task in tasks:
@@ -133,6 +151,8 @@ class SimulationEngine:
 
     def schedule_completion(self, event: TruckCompletion) -> None:
         """현재 또는 이후 구간의 확정 상하차를 등록한다. 동일한 재전송은 무시한다."""
+        if self._vehicles is not None:
+            raise ValueError("차량 배차 중에는 수동 완료 사건을 등록할 수 없습니다.")
         station = self.snapshot.by_station.get(event.task.station_no)
         if station is None or station.center_id is None:
             raise ValueError(f"담당 센터를 확인할 수 없습니다: {event.task.station_no}")
@@ -146,9 +166,16 @@ class SimulationEngine:
         stop = self.snapshot.at + STEP
         interval = Interval(self.snapshot)
         results = []
+        if self._vehicles is not None:
+            self._vehicles.start(self._queue, self.snapshot.at, stop)
         for kind, event in self._queue.before(stop):
-            results.append(self._fleet.apply(interval, kind, event))
+            result = self._fleet.apply(interval, kind, event)
+            results.append(result)
+            if self._vehicles is not None and isinstance(event, TruckCompletion):
+                self._vehicles.complete(event, result)
 
+        if self._vehicles is not None:
+            self._vehicles.finish(interval)
         updated = interval.finish(stop)
         self._balance = self._fleet.measure(updated)
         self._snapshot = updated

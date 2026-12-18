@@ -63,6 +63,7 @@ class StationState:
     # 과거부터 최신 순서의 10분 실적. 합계만 있는 초기 상태를 임의로 역산하지 않는다.
     usage_history: tuple[Usage, ...] = ()
     neighbor_ids: tuple[str, ...] = ()
+    damaged: int = 0  # 정상 재고와 별도로 세는 회수 대기 자전거
 
     def __post_init__(self) -> None:
         _identifier(self.station_no)
@@ -71,6 +72,7 @@ class StationState:
         if type(self.operating) is not bool:
             raise ValueError("운영 여부는 bool이어야 합니다.")
         _count(self.capacity)
+        _count(self.damaged)
         if self.usage_history:
             history = tuple(self.usage_history)
             if len(history) > 6 or not all(isinstance(v, Usage) for v in history):

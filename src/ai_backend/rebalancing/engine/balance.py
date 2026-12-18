@@ -118,7 +118,7 @@ class Fleet:
     def measure(self, snapshot: NetworkSnapshot) -> BikeBalance:
         # 관측되지 않은 재고는 검증 범위 밖이다. 입력 누락은 어댑터에서 별도로 보고한다.
         balance = BikeBalance(
-            sum(s.inventory for s in snapshot.stations if s.inventory is not None),
+            sum((s.inventory or 0) + s.damaged for s in snapshot.stations),
             len(self.riding),
             sum(
                 (c.bikes_on_trucks or 0) + (c.damaged_on_trucks or 0)

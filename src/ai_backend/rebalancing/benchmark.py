@@ -38,7 +38,14 @@ def _log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def benchmark(drive: Path, day: date, cache: Path, mock_centers: int = 6) -> dict:
+def benchmark(
+    drive: Path,
+    day: date,
+    cache: Path,
+    mock_centers: int = 6,
+    *,
+    with_routing: bool = False,
+) -> dict:
     if mock_centers < 1:
         raise ValueError("모의 센터가 한 곳 이상 필요합니다.")
     begin = perf_counter()
@@ -88,6 +95,12 @@ def benchmark(drive: Path, day: date, cache: Path, mock_centers: int = 6) -> dic
         )
         scenarios[name] = {"setup_seconds": setup_seconds, **result}
         del engine
+    if with_routing:
+        from .evaluation.fleet import routed_day
+
+        scenarios["ortools"] = routed_day(
+            replace(inputs, initial=synthetic), average, _log
+        )
     _log("정각 실측 공통 표본 평가 중")
     hourly = load_hourly_inventory(drive, day)
     score = score_hourly(inputs.initial, average, hourly)
@@ -126,6 +139,11 @@ def main() -> None:
     )
     parser.add_argument("--mock-centers", type=int, default=6)
     parser.add_argument(
+        "--ortools",
+        action="store_true",
+        help="같은 합성 권역에서 차량 이동·상하차까지 추가 실행",
+    )
+    parser.add_argument(
         "--output", type=Path, help="새 JSON 파일 경로. 생략하면 표준 출력"
     )
     args = parser.parse_args()
@@ -133,7 +151,13 @@ def main() -> None:
         parser.error("--drive-root 또는 MODUTA_DRIVE_ROOT가 필요합니다.")
     if args.output and args.output.exists():
         parser.error("보고서가 이미 있습니다. 새 파일 이름을 지정하세요.")
-    report = benchmark(args.drive_root, args.date, args.cache_dir, args.mock_centers)
+    report = benchmark(
+        args.drive_root,
+        args.date,
+        args.cache_dir,
+        args.mock_centers,
+        with_routing=args.ortools,
+    )
     content = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
