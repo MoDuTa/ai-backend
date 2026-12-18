@@ -93,6 +93,7 @@ def search_trials(
         study_name=study_name,
         resume=resume,
         progress=progress,
+        stop_requested=workflow_job.stopping if workflow_job else None,
         on_study_ready=ready,
         on_trial_end=trial_end,
         on_study_exit=finished,

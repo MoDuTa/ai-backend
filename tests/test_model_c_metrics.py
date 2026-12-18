@@ -242,3 +242,53 @@ def test_resume_monthly_validation_and_recover_partial(tmp_path, monkeypatch):
         calls.clear()
         assert run(changed) == expected and calls == [1, 3]
         assert not (root / "2024-01.partial.json").exists()
+
+
+def test_inventory_checkpoint_preserves_periods_and_tracks_inputs(tmp_path):
+    from ai_backend.training.inventory_benchmarks import StockErrors
+    from ai_backend.training.monthly_checkpoint import (
+        MonthlyCheckpoint,
+        inventory_inputs,
+    )
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    stock = tmp_path / "stock"
+    rental = tmp_path / "rental"
+    stock.mkdir()
+    rental.mkdir()
+    month = "2024-03"
+    cutoff = date(2024, 5, 1)
+    (stock / "2024-03.parquet").write_bytes(b"march")
+
+    def inputs():
+        return inventory_inputs(month, cutoff, stock, rental)
+
+    initial = inputs()
+    (stock / "2024-04.parquet").write_bytes(b"april")
+    following = inputs()
+    assert following != initial
+    (rental / "2024-02.parquet").write_bytes(b"history")
+    assert inputs() != following
+    cp = MonthlyCheckpoint(tmp_path / "cp", {"datasets": ["v1"]}, lambda: None)
+
+    def identity():
+        return cp.identity(
+            month, (month, "2024-04"), PredictionHorizon(120), "mae", inputs()
+        )
+
+    scores = InventoryScores(candidates=4)
+    scores.add(
+        *(
+            np.array(v)
+            for v in ([2, 3, 4], [1, 2, 5], [3, 4, 2], [1, 2, np.nan], [8, 18, 22])
+        )
+    )
+    cp.save(
+        month, identity(), {"test": StockErrors(2, 3, 5, -1)}, {60: scores, 120: scores}
+    )
+    flows, restored = cp.load(month, identity())
+    assert flows["test"].signed == -1
+    assert restored == {60: scores, 120: scores}
+    assert restored[120].comparison()["observation_coverage_pct"] == 75
+    (rental / "2024-02.parquet").write_bytes(b"revised")
+    assert cp.load(month, identity()) is None

@@ -108,7 +108,7 @@ class ModelArtifacts:
             ]
         self.completed: dict[str, dict] = {}
 
-    def resume(self, threads: int) -> None:
+    def resume(self, threads: int, *, boundary=None) -> None:
         """이전 시도에서 검증한 파일만 한 개씩 현재 실행에 다시 저장한다."""
         identity = fit_identity(self.manifest)
         root = self.folder.parent
@@ -131,7 +131,8 @@ class ModelArtifacts:
                 state = json.loads(marker.read_text(encoding="utf-8"))
                 old = state["manifest"]
                 if (
-                    state["schema_version"] != 1
+                    (boundary is not None and old["run_id"] != self.manifest["run_id"])
+                    or state["schema_version"] != 1
                     or state["targets"] != list(self.targets)
                     or state["fit_identity"] != identity
                     or fit_identity(old) != identity
@@ -143,6 +144,8 @@ class ModelArtifacts:
             for target in self.targets:
                 if target in self.completed:
                     continue
+                if boundary:
+                    boundary()
                 name = target + _SUFFIX[self.manifest["algorithm"]]
                 path = marker.parent / "bundle" / name
                 try:

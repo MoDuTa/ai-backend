@@ -676,7 +676,7 @@ def train_model_c(
             }
             artifacts = ModelArtifacts(models_dir, manifest, data.horizon)
             if resume:
-                artifacts.resume(threads)
+                artifacts.resume(threads, boundary=boundary)
             restored_targets = _fit_targets(
                 data,
                 algorithm=algorithm,
