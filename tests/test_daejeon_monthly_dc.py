@@ -696,6 +696,26 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     trips.touch()
     meta(trips.with_name("manifest.json"), range=["2025-03", MONTH])
     assert listed()[0].files == (replacement,)
+    from ai_backend.preprocessing.publication import PENDING
+    from ai_backend.preprocessing.tashu_10min import INTERNAL
+
+    pending = trips.parent / PENDING
+    pending.touch()
+    for minutes in (30, 60):
+        ready = find_month_inputs(drive, MONTH, region="daejeon", horizon=PredictionHorizon(minutes))
+        assert ready.files["rentals"][0] == replacement
+        assert not ready.can_estimate_targets
+        assert "게시 중" in ready.custom_errors["daejeon_estimates"]
+    pending.unlink()
+    meta(trips.with_name("manifest.json"), range=["2025-01", MONTH],
+         excluded_if_either_station=sorted(INTERNAL))
+    for m in ("2025-01", "2025-03"):
+        trips.with_name(f"{m}.parquet").touch()
+    ready = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
+    assert ready.extended_targets and not ready.can_estimate_targets
+    assert "2025-02" in ready.custom_errors["daejeon_estimates"]
+    trips.with_name("2025-02.parquet").touch()
+    assert find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon).can_estimate_targets
     other = prebuilt.parents[1] / "2025-03" / prebuilt.name
     other.parent.mkdir()
     other.touch()

@@ -662,10 +662,13 @@ def dataset_workspace(
         if ready:
             if selected_region == DAEJEON:
                 note = f"선택한 정책 · {daejeon_policy.TITLES[policy.value]} · 같은 월도 정책별로 따로 저장해요."
-                if not month_inputs.extended_targets:
+                if not month_inputs.can_estimate_targets:
                     if policy.value != "A":
                         ready = False
-                        note = "B·C에는 내부 ID v1과 10분 실적이 필요합니다. 현재 A만 생성할 수 있어요."
+                        reason = month_inputs.custom_errors.get(
+                            "daejeon_estimates", "B·C에는 내부 ID v1과 10분 실적이 필요합니다."
+                        )
+                        note = f"{reason} 현재 A만 생성할 수 있어요."
                     else:
                         note = "기록 기반 A 자료를 사용해요. B·C에는 내부 ID v1과 10분 실적이 필요해요."
             elif estimated.value:
@@ -1076,7 +1079,7 @@ def dataset_workspace(
             return
         chosen_policy = policy.value if selected_region == DAEJEON else None
         identity = "station_identity" in month_inputs.files
-        if chosen_policy in ("B", "C") and not month_inputs.extended_targets:
+        if chosen_policy in ("B", "C") and not month_inputs.can_estimate_targets:
             return
         monthly = MonthlyPipeline(
             root, output_dir, selected, selected_region, include_estimated_zeros=include_zeros,

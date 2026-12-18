@@ -172,6 +172,10 @@ class MonthInputs:
     extended_targets: bool = False
 
     @property
+    def can_estimate_targets(self) -> bool:
+        return self.extended_targets and "daejeon_estimates" not in self.custom_errors
+
+    @property
     def required_labels(self) -> dict[str, str]:
         return DAEJEON_REQUIRED if self.region == DAEJEON else REQUIRED_LABELS
 
@@ -403,9 +407,21 @@ def find_month_inputs(
         files, errors, extended = discover(
             root, start, custom_keys, horizon=horizon, target_mode=target_mode
         )
-        return MonthInputs(
+        inputs = MonthInputs(
             start, end, files, custom_errors=errors, region=region, extended_targets=extended
         )
+        if extended:
+            # B·C는 A의 월 경계 실적에 더해 과거 V4 이력이 필요하다.
+            from ai_backend.training.daejeon_targets import policy_inputs
+
+            try:
+                history = policy_inputs(root, inputs, "B")[1:]
+                missing = [path.stem for path in history if not path.is_file()]
+                if missing:
+                    errors["daejeon_estimates"] = f"대전 B·C 10분 실적 누락 월: {', '.join(missing)}"
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                errors["daejeon_estimates"] = f"대전 B·C 10분 실적 확인 실패 · {exc}"
+        return inputs
     if region != SEOUL:
         raise ValueError("이 지역은 월별 학습셋 생성을 지원하지 않습니다.")
     previous_day = start - timedelta(days=1)

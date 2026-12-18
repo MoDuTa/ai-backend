@@ -200,7 +200,13 @@ def discover(
         if target_mode != "prebuilt" and version:
             if targets.relative_to(version[-1].parent.parent).as_posix() in outputs:
                 base = source_path(root, "id_targets", month)
-            extended = augmentation_available(root, month, base)
+            try:
+                extended = augmentation_available(root, month, base)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                # 30·60분 A는 10분 실적을 읽지 않는다. 증강 오류로 기준 정답을 숨기지 않는다.
+                if horizon.max_minutes == 120 or target_mode == "augmented":
+                    raise
+                errors["daejeon_estimates"] = str(exc)
         if target_mode == "augmented" and not extended:
             raise ValueError(f"{month} 기존 증강 정답의 60분 기준 정답 또는 10분 실적이 없습니다.")
         if version and (horizon.max_minutes != 120 or extended):

@@ -396,8 +396,10 @@ def build_monthly_dataset(
     )
     if status_files:
         basis = ESTIMATED_TARGET_BASIS
-    if policy != "A" and not inputs.extended_targets:
-        raise ValueError("대전 B·C에는 내부 ID와 60분 기준 정답, 10분 실적이 필요합니다.")
+    if policy != "A" and not inputs.can_estimate_targets:
+        raise ValueError(inputs.custom_errors.get(
+            "daejeon_estimates", "대전 B·C에는 내부 ID와 60분 기준 정답, 10분 실적이 필요합니다."
+        ))
     # 사전 생성된 120분 정답은 정책 A에서만 그대로 읽는다.
     extended = daejeon and (policy != "A" or (inputs.extended_targets and horizon.max_minutes == 120))
     if extended:
