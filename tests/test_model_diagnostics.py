@@ -61,6 +61,30 @@ def test_copy_settings_is_editable_but_retains_excluded_periods(algorithm):
         state.load_model(item)
 
 
+@pytest.mark.parametrize(
+    "profile, metadata, expected",
+    [
+        ("features-base", {"tuning_origin": {"local_only": True}}, True),
+        (
+            "features-base",
+            {"local_only": False, "feature_columns": ["elevation_m"]},
+            True,
+        ),
+        ("features-elevation", {}, True),
+        ("features-srtm_elevation", {"feature_columns": ["srtm_elevation_m"]}, False),
+    ],
+)
+def test_copy_settings_preserves_source_restrictions(profile, metadata, expected):
+    item = model()
+    item.profile = profile
+    item.manifest.pop("local_only")
+    item.manifest.update(metadata)
+    state = TrainingSettingsState()
+    state.load_model(item)
+    state.set_value("rounds", 7)
+    assert state.copied_model.local_only is expected
+
+
 def test_sample_is_repeatable_and_balanced_per_month(tmp_path):
     with duckdb.connect() as db:
         paths = []

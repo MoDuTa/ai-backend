@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 from typing import NamedTuple
 
 from ai_backend.features.local_data import local_profile
+from ai_backend.features.sharing_policy import run_local_only
 from ai_backend.training.settings_schema import NumericSetting, SettingsSchema
 from ai_backend.training.training_settings import (
     resolve_training_settings,
@@ -197,7 +198,7 @@ class TrainingSettingsState:
         self._copied[item.algorithm] = CopiedSettings(
             item.version,
             months,
-            bool(item.manifest.get("local_only")) or local_profile(item.profile),
+            run_local_only(item.manifest) or local_profile(item.profile),
         )
 
     def load_trial(
