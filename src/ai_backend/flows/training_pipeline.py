@@ -3,7 +3,7 @@
 import argparse
 import errno
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from datetime import date, timedelta
 from pathlib import Path, PurePosixPath
@@ -819,11 +819,21 @@ def run_workflow_steps(job: WorkflowRecord) -> str:
 
 @local_job()
 def execute_workflow(job: WorkflowRecord) -> str | None:
-    with output_lock(job.root / ".workflow.lock"), job.execution_lock():
-        data = job.read()
-        if data["status"] == "completed":
-            return data["output"]
-        job.update(status="running", attempt=data["attempt"] + 1, error="")
+    with ExitStack() as stack:
+        stack.enter_context(output_lock(job.root / ".workflow.lock"))
+        with job.state_lock():
+            data = job.read()
+            if data["status"] == "completed":
+                return data["output"]
+            stack.enter_context(job.execution_lock())
+            job.write(
+                {
+                    **data,
+                    "status": "running",
+                    "attempt": data["attempt"] + 1,
+                    "error": "",
+                }
+            )
         try:
             if "elevation" not in data["request"]["features"] and use_configured_api():
                 output = training_workflow(str(job.root), job.id)

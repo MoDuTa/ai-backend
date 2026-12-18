@@ -129,6 +129,58 @@ def test_cli_exit_codes_for_completed_and_stopped(tmp_path, monkeypatch, capsys)
     assert arg_exit.value.code == 2
 
 
+def test_execute_workflow_serializes_active_lock_and_attempt_init(
+    tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+    from time import sleep
+
+    job = create_workflow(
+        tmp_path / "jobs",
+        WorkflowRequest(
+            str(tmp_path),
+            "sets",
+            "models",
+            "tracking",
+            ("2024-05",),
+            "2024-06",
+            "2024-06",
+            (),
+            False,
+            rounds=1,
+        ),
+    )
+    # 이전 시도(1회)가 강제 종료되어 status=running, attempt=1만 남은 상태를 재현한다.
+    job.update(status="running", attempt=1)
+    monkeypatch.setattr(flow, "use_configured_api", lambda: True)
+    original_lock = job.execution_lock
+    stop_future = None
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        @contextmanager
+        def lock_with_concurrent_stale_stop():
+            nonlocal stop_future
+            with original_lock():
+                if stop_future is None:
+                    # .active 획득 직후 아직 attempt=2 기록 전이라면 state_lock이 막아야 한다.
+                    stop_future = pool.submit(job.request_stop, attempt=1)
+                    sleep(0.05)
+                yield
+
+        monkeypatch.setattr(
+            flow.WorkflowRecord,
+            "execution_lock",
+            lambda self: lock_with_concurrent_stale_stop(),
+        )
+        monkeypatch.setattr(flow, "training_workflow", lambda root, job_id: job_id)
+        assert flow.execute_workflow(job) == job.id
+        assert stop_future is not None
+        assert not stop_future.result()
+    assert job.read()["status"] == "completed"
+    assert job.read()["attempt"] == 2
+
+
 def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch):
     from prefect.testing.utilities import prefect_test_harness
     from test_training_workflow import write_workflow_inputs
