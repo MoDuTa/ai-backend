@@ -90,15 +90,119 @@ def test_rejects_invalid_trip(monkeypatch, bad):
         trips.rental_pages(HOUR)
 
 
-@pytest.mark.parametrize(
-    "last", [response([], 2), response([ride()], 2), response([ride("b")], 3)]
-)
-def test_rejects_incomplete_or_moving_pages(monkeypatch, last):
+@pytest.mark.parametrize("last", [response([], 2), response([ride("b"), ride("c")], 2)])
+def test_rejects_incomplete_or_oversized_pages(monkeypatch, last):
     monkeypatch.setattr(trips, "PAGE_SIZE", 1)
     pages = iter([response([ride()], 2), last])
     monkeypatch.setattr(trips, "fetch", lambda url, open_url: next(pages))
-    with pytest.raises(SourceError):
+    with pytest.raises(SourceError, match="페이지 누락"):
         trips.rental_pages(HOUR)
+
+
+@pytest.mark.parametrize(
+    ("new_total", "last_rows"), [(5, [ride("c"), ride("d")]), (2, [])]
+)
+def test_total_drift_bounded_by_initial_page_count(monkeypatch, new_total, last_rows):
+    monkeypatch.setattr(trips, "PAGE_SIZE", 2)
+    pages = iter([response([ride("a"), ride("b")], 3), response(last_rows, new_total)])
+    monkeypatch.setattr(trips, "fetch", lambda url, open_url: next(pages))
+    saved = trips.rental_pages(HOUR)
+    assert len(saved) == 2
+    assert saved[0]["response"]["quality"]["total_changes"] == 1
+    assert [p["response"]["reported_total"] for p in saved] == [3, new_total]
+    assert all(p["response"]["total"] == 2 + len(last_rows) for p in saved)
+
+
+def test_filter_and_dedup_keep_raw_offsets_and_first_seen(monkeypatch, tmp_path):
+    import pyarrow.parquet as pq
+
+    from ai_backend.preprocessing.rental_history_month import convert
+
+    monkeypatch.setattr(trips, "PAGE_SIZE", 3)
+    first = HOUR + timedelta(minutes=3)
+    second = HOUR + timedelta(minutes=8)
+    pending = dict(ride(), RTN_DT="", RTN_ID="")
+    pages = iter(
+        [
+            response([pending, pending, dict(ride(), RENT_ID="private")], 7, first),
+            response([ride(), dict(ride("b"), USE_DST="nan"), ride("c")], 7, second),
+            response([ride("d")], 7, second),
+        ]
+    )
+    calls = []
+
+    def read(url, open_url):
+        calls.append(url)
+        return next(pages)
+
+    monkeypatch.setattr(trips, "fetch", read)
+    plan = [next(trips.rental_tasks(HOUR))]
+    summary = tmp_path / "report.json"
+    assert realtime.collect_plan(
+        "rental_history", HOUR, tmp_path, set(), plan, summary, sleep=lambda _: None
+    )
+    assert [url.split("/tbCycleRentData/")[1].split("/2026")[0] for url in calls] == [
+        "1/3",
+        "4/6",
+        "7/9",
+    ]
+    report = json.loads(summary.read_text(encoding="utf8"))
+    key = plan[0][0]
+    assert report["recent_rows"] == 3
+    assert report["invalid_rows"] == report["duplicate_rows"] == 2
+    q = report["rental_quality"][key]
+    assert q["raw_rows"] == 7
+    assert q["rejected_by_reason"] == {"rent_station": 1, "use_distance": 1}
+    with gzip.open(tmp_path / key, "rt", encoding="utf8") as f:
+        saved = json.load(f)
+    assert "private" not in json.dumps([report, saved])
+    assert all(p["response"]["total"] == 3 for p in saved["pages"])
+    assert saved["pages"][0]["response"]["quality"] == q
+    out = tmp_path / "output"
+    assert convert(tmp_path, "2026-12", out)["rent"]["samples"] == 3
+    rows = pq.read_table(out / "seoul/rental_history/2026-12.parquet").to_pylist()
+    (trip,) = [r for r in rows if r["bike_id"] == "bike-1"]
+    assert trip["rent_first_seen_at"] == first
+    assert trip["return_first_seen_at"] == second
+    assert trip["rent_delay_seconds"] == 120 and trip["return_delay_seconds"] == 180
+
+
+def test_conflicting_returns_do_not_invent_a_destination(monkeypatch):
+    rows = [ride(), dict(ride(), RTN_ID="999"), ride(), ride("other")]
+    monkeypatch.setattr(trips, "fetch", lambda url, open_url: response(rows))
+    obj = trips.rental_pages(HOUR)[0]["response"]
+    assert obj["total"] == 2
+    assert obj["quality"]["duplicate_rows"] == 2
+    assert obj["quality"]["return_conflicts"] == 1
+    first, other = obj["rows"]
+    assert (
+        first["return_at"]
+        is first["return_station_no"]
+        is first["use_distance"]
+        is first["use_minutes"]
+        is None
+    )
+    assert other["return_station_no"] == "456"
+
+
+def test_all_invalid_reports_final_attempt_only(tmp_path, monkeypatch):
+    plan = [next(trips.rental_tasks(HOUR))]
+    rows = [None, dict(ride(), RENT_DT="bad"), dict(ride(), RTN_ID="0")]
+    monkeypatch.setattr(trips, "fetch", lambda url, open_url: response(rows))
+    assert not realtime.collect_plan(
+        "rental_history", HOUR, tmp_path, set(), plan, sleep=lambda _: None
+    )
+    assert not (tmp_path / plan[0][0]).exists()
+    report = json.loads(
+        next((tmp_path / "metadata").rglob("*.json")).read_text(encoding="utf8")
+    )
+    assert report["invalid_rows"] == 3
+    assert report["recent_files"] == report["written"] == 0
+    assert report["rental_quality"][plan[0][0]]["rejected_by_reason"] == {
+        "bike_id": 1,
+        "rent_time": 1,
+        "return_station": 1,
+    }
 
 
 def test_no_data_is_distinct_from_api_failure(monkeypatch):

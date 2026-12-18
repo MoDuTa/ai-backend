@@ -71,6 +71,10 @@ def public_run(record, kind, day, *, published=False):
                 "recent_rows",
                 "backfill_files",
                 "backfill_rows",
+                "invalid_rows",
+                "duplicate_rows",
+                "return_conflicts",
+                "total_changes",
                 "deferred",
             ):
                 value = counts.get(key)

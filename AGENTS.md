@@ -178,7 +178,7 @@ feature_id = register_custom_feature(drive, recipe)
 
 ### 실시간 서울 대여이력
 
-`collection/rental_history.py`는 대여 시간별로 반복 조회합니다. `preprocessing/rental_history_month.py`로 중복을 제거하고 대여·반납 최초 수신 시각을 각각 확인합니다. 건별 원본과 지연 보고서는 기존 과거 대여이력과 분리합니다. 수집 성공을 0건의 근거로 쓰지 않습니다. 반납 후에만 보이는 대여가 있을 수 있으므로 실시간 피처는 각 이벤트의 최초 수신 시각으로 제한하고 보정본의 정보를 과거로 소급하지 않습니다. 회차·월 경계와 중복 처리는 `tests/test_rental_history.py`, `tests/test_rental_history_month.py`에서 확인합니다.
+`collection/rental_history.py`는 대여 시간별로 반복 조회합니다. `preprocessing/rental_history_month.py`로 중복을 제거하고 대여·반납 최초 수신 시각을 각각 확인합니다. 건별 원본과 지연 보고서는 기존 과거 대여이력과 분리합니다. 페이지 이동은 원본 수신 행 수, 월별 검증은 중복을 제거한 저장 건수를 기준으로 합니다. 제외 사유는 고정 코드로만 집계하고 Pages에는 허용한 숫자 항목만 게시합니다. 수집 성공을 0건의 근거로 쓰지 않습니다. 반납 후에만 보이는 대여가 있을 수 있으므로 실시간 피처는 각 이벤트의 최초 수신 시각으로 제한하고 보정본의 정보를 과거로 소급하지 않습니다. 회차·월 경계와 중복 처리는 `tests/test_rental_history.py`, `tests/test_rental_history_month.py`에서 확인합니다.
 
 ## 정제와 학습셋 생성
 

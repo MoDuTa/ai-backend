@@ -100,6 +100,11 @@ def _read(path, hour):
             rented = timestamp(row["rent_at"])
             returned = timestamp(row["return_at"]) if row["return_at"] else None
             received = row["collected_at"]
+            first_rent = (
+                timestamp(row.pop("rent_first_seen_at"))
+                if "rent_first_seen_at" in row
+                else received
+            )
             key = row["bike_id"], rented, row["rent_station_no"]
             if (
                 key in seen
@@ -107,13 +112,13 @@ def _read(path, hour):
                 or not key[2]
                 or not hour <= rented < hour + timedelta(hours=1)
                 or received.tzinfo is None
-                or rented > received
+                or not rented <= first_rent <= received
                 or bool(returned) != bool(row["return_station_no"])
                 or (returned and not rented <= returned <= received)
             ):
                 raise ValueError(f"대여이력 중복 또는 값 오류: {path}")
             seen.add(key)
-            yield key, {**row, "rent_at": rented, "return_at": returned}
+            yield key, {**row, "rent_at": rented, "return_at": returned}, first_rent
     if len(seen) != total:
         raise ValueError(f"대여이력 페이지 누락: {path}")
 
@@ -122,17 +127,17 @@ def _merge(paths, hour):
     # 한 대여 시간대만 메모리에 둔다. 파일 순서와 실제 응답 수신 순서는 다를 수 있다.
     rides = {}
     for path in sorted(paths):
-        for key, row in _read(path, hour):
+        for key, row, first_rent in _read(path, hour):
             received = row["collected_at"]
             old = rides.get(key)
             if old is None:
                 rides[key] = {
                     **row,
-                    "rent_first_seen_at": received,
+                    "rent_first_seen_at": first_rent,
                     "return_first_seen_at": received if row["return_at"] else None,
                 }
                 continue
-            old["rent_first_seen_at"] = min(old["rent_first_seen_at"], received)
+            old["rent_first_seen_at"] = min(old["rent_first_seen_at"], first_rent)
             if row["return_at"]:
                 first = old["return_first_seen_at"]
                 if first and (row["return_at"], row["return_station_no"]) != (

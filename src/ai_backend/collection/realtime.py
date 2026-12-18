@@ -13,7 +13,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ai_backend.collection.rental_history import rental_tasks
+from ai_backend.collection.rental_history import NoValidTrips, rental_tasks
 from ai_backend.collection.rows import page_rows
 from ai_backend.collection.sources import (
     KST,
@@ -182,6 +182,7 @@ def collect_plan(
 ):
     retries = {}
     rental_counts = {}
+    rental_quality = {}
     pending = [
         (key, read)
         for key, read in planned
@@ -194,7 +195,7 @@ def collect_plan(
         delays = ()
         deadline = None
         if kind == "rental_history":
-            # 페이지 사이에 건수가 바뀌면 해당 대여 시간의 첫 페이지부터 재시도한다.
+            # 페이지가 누락되거나 요청에 실패하면 해당 시간대 전체를 다시 읽는다.
             delays = (3, 10)
         if kind == "inventory" and retry_inventory:
             read, deadline = inventory_read(read, now, clock)
@@ -204,6 +205,8 @@ def collect_plan(
                 pages = save_snapshot(output / key, read, now, source)
                 if kind == "rental_history":
                     rental_counts[key] = sum(len(p["response"]["rows"]) for p in pages)
+                    if quality := pages[0]["response"].get("quality"):
+                        rental_quality[key] = quality
                 return None
             except (
                 SourceError,
@@ -232,6 +235,9 @@ def collect_plan(
                         and time.monotonic() + delays[attempt] >= until
                     )
                 ):
+                    # 재시도 도중의 제외 건수는 중복 집계하지 않는다.
+                    if isinstance(error, NoValidTrips):
+                        rental_quality[key] = error.quality
                     return {"key": key, "error": reason}
                 sleep(delays[attempt])
                 retries[key] = attempt + 1
@@ -258,6 +264,15 @@ def collect_plan(
         "retries": retries,
     }
     if kind == "rental_history":
+        # 시간대별 집계에는 원본 행 없이 고정된 사유 코드와 건수만 넣는다.
+        summary["rental_quality"] = rental_quality
+        for field in (
+            "invalid_rows",
+            "duplicate_rows",
+            "return_conflicts",
+            "total_changes",
+        ):
+            summary[field] = sum(q[field] for q in rental_quality.values())
         # 파일 수와 거래 행 수를 분리한다. 같은 거래가 다음 조회에도 나타날 수 있다.
         missing = {entry["key"] for entry in failed} | set(deferred)
         recent = [key for key, _ in planned if "/backfill/" not in key]

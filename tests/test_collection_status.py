@@ -204,3 +204,34 @@ def test_rental_midnight_coverage_on_actual_collection_day():
             await user.should_see("7행")
 
     asyncio.run(check())
+
+
+def test_saved_files_show_quality_warnings():
+    from ai_backend.ui.collection_workspace import _rental_panel, _row
+
+    record = {
+        "kind": "rental_history",
+        "collection": "success",
+        "upload": "success",
+        "started_at": "2024-01-05T00:02:00+09:00",
+        "collection_summary": {
+            "recent_files": 3,
+            "invalid_rows": 2,
+            "duplicate_rows": 3,
+            "total_changes": 1,
+        },
+    }
+    detail = _row(record)
+    assert detail["collection"] == "성공 · 품질 확인"
+    assert "제외 2건 · 중복 3건 · 총건수 변동 1회" in detail["coverage"]
+
+    async def check():
+        page = partial(
+            _rental_panel, [record], DAY, datetime(2024, 1, 5, 0, 5, tzinfo=KST)
+        )
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("세 시간대 파일 확보")
+            await user.should_see("제외·중복·총건수 변동 발생 · 00:00")
+
+    asyncio.run(check())

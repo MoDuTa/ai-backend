@@ -172,6 +172,11 @@ def test_rental_summary_survives_republish_without_raw_trip_fields(tmp_path):
                 "collection_summary": {
                     "recent_files": 2,
                     "recent_rows": 123,
+                    "rental_quality": {"private": {"bike_id": "private"}},
+                    "invalid_rows": 5,
+                    "duplicate_rows": 4,
+                    "return_conflicts": 1,
+                    "total_changes": 2,
                     "backfill_files": 24,
                     "backfill_rows": 400,
                     "failed": [{"key": "private"}],
@@ -209,6 +214,13 @@ def test_rental_summary_survives_republish_without_raw_trip_fields(tmp_path):
         counts["failed"],
         counts["deferred"],
     ) == (2, 123, 24, 400, 1, 1)
+    assert "rental_quality" not in counts
+    assert (
+        counts["invalid_rows"],
+        counts["duplicate_rows"],
+        counts["return_conflicts"],
+        counts["total_changes"],
+    ) == (5, 4, 1, 2)
 
 
 def test_rental_report_outage_isolated_and_recovered_after_rollback(tmp_path):
