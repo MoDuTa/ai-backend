@@ -79,6 +79,7 @@ def read_quality(path):
         raise ValueError
     if (
         sum(reasons.values()) != counts["invalid_rows"]
+        or counts["return_conflicts"] > counts["duplicate_rows"]
         or counts["raw_rows"]
         != obj["total"] + counts["invalid_rows"] + counts["duplicate_rows"]
     ):
@@ -131,6 +132,51 @@ def needs_retry(quality):
         quality.get(field, 0)
         for field in ("invalid_rows", "return_conflicts", "total_changes")
     )
+
+
+def receipt_states(summary):
+    """실행 보고서에 근거가 있는 상태만 생성한다. 부분 실패한 실행도 파일별로 판단한다."""
+    qualities = summary["rental_quality"]
+    failed = {item["key"] for item in summary.get("failed", [])}
+    for key, quality in qualities.items():
+        if (
+            key in failed
+            or not isinstance(quality, dict)
+            or any(
+                type(quality.get(field)) is not int or quality[field] < 0
+                for field in COUNTS
+            )
+        ):
+            continue
+        if "/backfill" in key and needs_retry(quality):
+            yield key, "partial"
+        elif "/backfill" in key or any(quality[field] for field in COUNTS):
+            # 정상 최근 파일은 같은 회차를 다시 실행할 때만 조회되므로 별도 파일을 만들지 않는다.
+            yield key, "reported"
+    for key in failed:
+        if "/backfill-" in key:
+            yield key, "failed"
+
+
+def confirmed_receipts(root, summary):
+    """보고서와 실제 생성된 상태 파일을 대조해 Drive 업로드 대상을 제한한다."""
+    if (
+        not isinstance(summary, dict)
+        or summary.get("kind") != "rental_history"
+        or not isinstance(summary.get("rental_quality"), dict)
+    ):
+        return []
+    allowed = {marker(key, state) for key, state in receipt_states(summary)}
+    # 품질 필드가 없는 구버전 원본만 restore에서 별도로 상태 파일을 만든다.
+    allowed.update(
+        marker(key, "reported") for key in summary.get("quality_unavailable", [])
+    )
+    staged = {
+        path.relative_to(root).as_posix()
+        for path in root.rglob("*.json")
+        if path.is_file()
+    }
+    return sorted(staged & allowed)
 
 
 def write_marker(root, key, state):

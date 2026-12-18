@@ -286,23 +286,11 @@ def collect_plan(
     }
     if kind == "rental_history":
         # 시간대별 집계에는 원본 행 없이 고정된 사유 코드와 건수만 넣는다.
-        failed_keys = {item["key"] for item in failed}
         summary["quality_restored"] = restored
         summary["quality_unavailable"] = unavailable
-        for key, quality in rental_quality.items():
-            if key in failed_keys:
-                continue
-            if "/backfill" in key and rental_backfill.needs_retry(quality):
-                rental_backfill.write_marker(receipts, key, "partial")
-            elif "/backfill" in key or any(
-                quality[field] for field in rental_backfill.COUNTS
-            ):
-                # 정상 최근 파일은 같은 회차를 다시 실행할 때만 조회되므로 별도 파일을 만들지 않는다.
-                rental_backfill.write_marker(receipts, key, "reported")
-        for key in failed_keys:
-            if "/backfill-" in key:
-                rental_backfill.write_marker(receipts, key, "failed")
         summary["rental_quality"] = rental_quality
+        for key, state in rental_backfill.receipt_states(summary):
+            rental_backfill.write_marker(receipts, key, state)
         for field in rental_backfill.COUNTS:
             summary[field] = sum(q[field] for q in rental_quality.values())
         # 파일 수와 거래 행 수를 분리한다. 같은 거래가 다음 조회에도 나타날 수 있다.

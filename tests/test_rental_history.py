@@ -577,3 +577,37 @@ def test_unavailable_quality_keeps_new_collection_and_omits_private_values(
     report = json.loads(summary.read_bytes())
     assert report["quality_unavailable"] == [key] and report["written"] == 1
     assert "private" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("duplicates", [0, 1])
+def test_restored_return_conflicts_require_duplicates(
+    tmp_path, monkeypatch, duplicates
+):
+    now, plan = backfill_plan()
+    key = plan[0][0]
+    prior = tmp_path / "prior"
+    path = prior / key
+    path.parent.mkdir(parents=True)
+    quality = {
+        "raw_rows": 1 + duplicates,
+        "invalid_rows": 0,
+        "duplicate_rows": duplicates,
+        "return_conflicts": 1,
+        "total_changes": 0,
+        "rejected_by_reason": {},
+    }
+    obj = {"rental_hour": HOUR.isoformat(), "total": 1, "quality": quality}
+    with gzip.open(path, "wt") as stream:
+        json.dump({"schema_version": 1, "pages": [{"response": obj}]}, stream)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    summary = tmp_path / "summary.json"
+    assert realtime.collect_plan(
+        "rental_history", now, tmp_path / "raw", {key}, plan, summary, prior=prior
+    )
+    result = json.loads(summary.read_bytes())
+    if duplicates:
+        assert result["quality_restored"] == [key]
+        assert result["return_conflicts"] == result["written"] == 1
+    else:
+        assert result["quality_unavailable"] == [key]
+        assert result["return_conflicts"] == result["written"] == 0

@@ -141,8 +141,8 @@ jobs:
       - name: 서울 대여이력 보완 상태 게시
         if: ${{ !cancelled() && env.KIND == 'rental_history' && steps.upload.outcome == 'success' && steps.record.outcome == 'success' && steps.publish.outcome == 'success' }}
         run: |
-          if [ -d "$WORK/receipts" ]; then
-            rclone copy "$WORK/receipts" gdrive: --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3 --no-traverse --immutable
+          if [ -s "$WORK/rental-receipts.txt" ]; then
+            rclone copy "$WORK/receipts" gdrive: --drive-root-folder-id "$DRIVE_FOLDER_ID" --retries 3 --no-traverse --immutable --files-from "$WORK/rental-receipts.txt"
           fi
       - name: 실패·취소 실행의 보고서 보관
         if: ${{ failure() || cancelled() }}
