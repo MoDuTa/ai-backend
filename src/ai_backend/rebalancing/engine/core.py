@@ -1,0 +1,132 @@
+"""10분 단위 서울 전역 정책 결정과 사건 실행. 외부 서비스나 파일 경로를 참조하지 않는다."""
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from datetime import timedelta
+from types import MappingProxyType
+
+from ..contracts import (
+    DemandPredictor,
+    DispatchPolicy,
+    MileagePolicy,
+    NetworkSnapshot,
+    PolicyDecision,
+    PolicyInput,
+    StationAction,
+    TruckTask,
+)
+from .events import EventKind, EventQueue, EventResult, Outcome, Trip, TruckCompletion
+from .network import Interval
+
+STEP = timedelta(minutes=10)
+
+
+@dataclass(frozen=True, slots=True)
+class StepPlan:
+    decision: PolicyDecision
+    by_center: Mapping[str, tuple[TruckTask, ...]]
+
+
+@dataclass(frozen=True, slots=True)
+class StepResult:
+    plan: StepPlan
+    events: tuple[EventResult, ...]
+    snapshot: NetworkSnapshot
+
+
+class SimulationEngine:
+    """한 인스턴스는 한 시나리오만 실행한다. 입력 스냅샷과 운행은 재사용할 수 있다."""
+
+    def __init__(
+        self,
+        initial: NetworkSnapshot,
+        trips: Iterable[Trip],
+        *,
+        predictor: DemandPredictor | None = None,
+        policy: MileagePolicy | None = None,
+        dispatcher: DispatchPolicy | None = None,
+    ) -> None:
+        self._queue = EventQueue(trips)
+        for trip in self._queue.trips:
+            if trip.start < initial.at:
+                raise ValueError(f"시작 시각 이전의 운행입니다: {trip.trip_id}")
+            if (
+                trip.origin not in initial.by_station
+                or trip.destination not in initial.by_station
+            ):
+                raise ValueError(f"미등록 대여소가 포함된 운행입니다: {trip.trip_id}")
+        self._snapshot = initial
+        self._predictor = predictor
+        self._policy = policy
+        self._dispatcher = dispatcher
+        self._observation: PolicyInput | None = None
+        self._plan: StepPlan | None = None
+
+    @property
+    def snapshot(self) -> NetworkSnapshot:
+        return self._snapshot
+
+    def observe(self) -> PolicyInput:
+        """현재 구간의 사건을 처리하기 전에 전역 상태를 한 번만 예측한다."""
+        if self._observation is None:
+            at = self.snapshot.at
+            full_plan = at.hour % 2 == 0 and at.minute == 0
+            forecasts = (
+                self._predictor.predict(self.snapshot, full_plan=full_plan)
+                if self._predictor is not None
+                else {}
+            )
+            self._observation = PolicyInput(self.snapshot, forecasts)
+        return self._observation
+
+    def plan(self, actions: Mapping[str, StationAction] | None = None) -> StepPlan:
+        """직접 전달한 행동이 있으면 내장 정책 대신 사용한다. 계획만으로 재고는 바뀌지 않는다."""
+        if self._plan is not None:
+            if actions is not None and actions != self._plan.decision.actions:
+                raise ValueError("이미 확정한 구간의 행동을 바꿀 수 없습니다.")
+            return self._plan
+
+        observation = self.observe()
+        if actions is None:
+            actions = (
+                self._policy.decide(observation) if self._policy is not None else {}
+            )
+        decision = PolicyDecision(observation, actions)
+        plans = {}
+        if self._dispatcher is not None:
+            for center_id in sorted(c.center_id for c in self.snapshot.centers):
+                tasks = tuple(self._dispatcher.plan(center_id, decision))
+                for task in tasks:
+                    station = self.snapshot.by_station.get(task.station_no)
+                    if station is None or station.center_id != center_id:
+                        raise ValueError(
+                            f"센터 {center_id} 관할 밖의 배차입니다: {task.station_no}"
+                        )
+                plans[center_id] = tasks
+        self._plan = StepPlan(decision, MappingProxyType(plans))
+        return self._plan
+
+    def schedule_completion(self, event: TruckCompletion) -> None:
+        """현재 또는 이후 구간의 확정 상하차를 등록한다. 동일한 재전송은 무시한다."""
+        station = self.snapshot.by_station.get(event.task.station_no)
+        if station is None or station.center_id is None:
+            raise ValueError(f"담당 센터를 확인할 수 없습니다: {event.task.station_no}")
+        self._queue.schedule(event, self.snapshot.at)
+
+    def step(self, actions: Mapping[str, StationAction] | None = None) -> StepResult:
+        """[현재 시각, 현재 시각 + 10분) 안의 사건만 처리해 다음 상태를 반환한다."""
+        plan = self.plan(actions)
+        stop = self.snapshot.at + STEP
+        interval = Interval(self.snapshot)
+        results = []
+        for kind, event in self._queue.before(stop):
+            result = interval.apply(kind, event)
+            results.append(result)
+            if kind is EventKind.RENTAL and result.outcome is Outcome.APPLIED:
+                assert isinstance(event, Trip)
+                self._queue.schedule_return(event)
+
+        self._snapshot = interval.finish(stop)
+        self._observation = None
+        self._plan = None
+        return StepResult(plan, tuple(results), self.snapshot)

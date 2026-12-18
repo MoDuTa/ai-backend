@@ -42,6 +42,9 @@ ai-backend/
 │  │  ├─ tuning_tracking.py      # MLflow Study와 Trial 실행 기록
 │  │  └─ tune_model_c.py         # 한 Study에서 네 회귀 모델의 공통 설정 탐색
 │  ├─ prediction/       # 최신 입력 조회, 모델 추론 및 결과 저장
+│  ├─ rebalancing/      # 서울 전역 재배치 실험
+│  │  ├─ contracts/     # 상태·예측·정책·배차·저장 규약
+│  │  └─ engine/        # 10분 단위 결정과 대여·반납·차량 사건 실행
 │  ├─ flows/            # Prefect 워크플로와 실행 주기
 │  │  ├─ training_pipeline.py # 정제·생성·품질·학습·검증·공유 실행
 │  │  ├─ tuning_pipeline.py   # Optuna 실행 및 Prefect 재시도
@@ -1267,7 +1270,7 @@ uv run python -m ai_backend.features.rental_windows `
 
 ## 서울 시뮬레이션 사용법
 
-서울 전역 재배치 실험의 [공통 인터페이스와 데이터 기준](docs/rebalancing/README.md)은 별도 모듈에서 개발 중입니다. 아래 화면은 기존 시뮬레이터를 사용합니다.
+서울 전역 재배치 실험의 [10분 실행 예제와 사건 처리 기준](docs/rebalancing/README.md)은 별도 모듈에서 확인할 수 있습니다. 아래 화면은 기존 시뮬레이터를 사용합니다.
 
 대시보드에서 서울과 공유 Drive를 선택하고 **시뮬레이션**을 엽니다. **하루 재생**에서 날짜를 불러오면 실제 대여·반납 시각과 두 대여소 좌표를 지도에 표시합니다. 재생·일시정지, 시간 슬라이더와 재생 간격을 사용할 수 있습니다. 이동 표시는 출발지와 도착지를 잇는 직선 보간입니다.
 
