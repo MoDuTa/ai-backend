@@ -624,6 +624,19 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="내부 ID 적용 여부"):
         plan.generate(MONTH)
 
+    def swap_targets(*args, **kwargs):
+        result = find_month_inputs(*args, **kwargs)
+        replacement.write_bytes(target.read_bytes())
+        receipt.write_bytes(target.with_name("manifest.json").read_bytes())
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr("ai_backend.features.build_monthly_dataset.find_month_inputs", swap_targets)
+        with pytest.raises(ValueError, match="보정 정답"):
+            build_monthly_dataset(drive, out, MONTH, ("dc",), region="daejeon")
+    new.to_parquet(replacement, index=False)
+    meta(receipt, **updated)
+
     def swap_after_discovery(*args, **kwargs):
         result = find_month_inputs(*args, **kwargs)
         snapshots.assign(model_station_id=["X", "Y", "Z", "W"]).to_parquet(path, index=False)
@@ -728,6 +741,25 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     assert (
         "rentals" in find_month_inputs(drive, MONTH, region="daejeon").missing_required
     )
+
+
+def test_rekey_rejects_replaced_identity_pair_before_seal(tmp_path):
+    from ai_backend.preprocessing import daejeon_rekey as rekey
+
+    identity = tmp_path / "id.parquet"
+    out = tmp_path / "release"
+    trips = tmp_path / "trips"
+    out.mkdir()
+    trips.mkdir()
+    meta(trips / "manifest.json", outputs={})
+    for model_id in ("old", "new"):
+        pd.DataFrame([{"snapshot_month": MONTH, "station_no": "1", "model_station_id": model_id}]).to_parquet(identity)
+        meta(identity.with_name("manifest.json"), outputs={identity.name: {"sha256": checksum(identity)}})
+        if model_id == "old":
+            approved = checksum(identity)
+    with pytest.raises(ValueError, match="판본 불일치"):
+        rekey.seal(identity, trips, out, expected_hash=approved)
+    assert not (out / "manifest.json").exists()
 
 
 def test_rekey_never_reuses_a_future_number():

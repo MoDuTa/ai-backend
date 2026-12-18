@@ -33,7 +33,7 @@ def save(path, data):
     )
 
 
-def identities(path, *, expected_hash=None):
+def _identity_table(path, expected_hash):
     meta = read(path.with_name("manifest.json"))
     # 작은 월별 ID 표는 한 번만 읽어 해시를 계산한 바이트로 매핑을 만든다.
     snapshot = path.read_bytes()
@@ -43,6 +43,11 @@ def identities(path, *, expected_hash=None):
     ):
         raise ValueError("내부 ID 표의 판본 불일치")
     table = pd.read_parquet(BytesIO(snapshot))
+    return table
+
+
+def identities(path, *, expected_hash=None):
+    table = _identity_table(path, expected_hash)
     for key in ["station_no", "model_station_id"]:
         if table[key].isna().any() or table.duplicated(["snapshot_month", key]).any():
             raise ValueError("월별 대여소 식별자가 누락 또는 중복되었습니다.")
@@ -98,8 +103,8 @@ def rebuild_hourly(db, ids, trips, work, tm, roots, hm, month):
     print("시간별 V4", month, expected, flush=True)
 
 
-def rebuild_dc(identity, trips, hourly_roots, work, out, start, end):
-    ids = identities(identity)
+def rebuild_dc(identity, trips, hourly_roots, work, out, start, end, *, expected_hash):
+    ids = identities(identity, expected_hash=expected_hash)
     periods = pd.period_range(start, end, freq="M")
     required = pd.period_range(dc.history(periods[0])[0], periods[-1] - 1)
     roots, hm, tm = dm.sources(hourly_roots, trips, required)
@@ -163,7 +168,7 @@ def rebuild_dc(identity, trips, hourly_roots, work, out, start, end):
                     str(h): hm["outputs"][f"{h}.parquet"]["sha256"] for h in history
                 },
                 "outputs": {path.name: checksum(path)},
-                "identity_sha256": checksum(identity),
+                "identity_sha256": expected_hash,
             }
             save(dest / "manifest.json", meta)
             print("DC", month, len(pairs), flush=True)
@@ -203,8 +208,8 @@ def aliases_at(ids, prior):
     return {k: s for k, s in numbers.items() if owners[s] == k}
 
 
-def rebuild_od(db, identity, trips, events, out, months):
-    ids = identities(identity)
+def rebuild_od(db, identity, trips, events, out, months, *, expected_hash):
+    ids = identities(identity, expected_hash=expected_hash)
     tm = read(trips / "manifest.json")
     folder = out / "mappings/od"
     folder.mkdir(parents=True, exist_ok=True)
@@ -214,7 +219,7 @@ def rebuild_od(db, identity, trips, events, out, months):
         "history_months": od.HISTORY,
         "default_limit": od.DEFAULT_LIMIT,
         "limit": od.LIMIT,
-        "identity_sha256": checksum(identity),
+        "identity_sha256": expected_hash,
         "rental_manifest_sha256": checksum(trips / "manifest.json"),
         "archive_sha256": tm["archive_sha256"],
         "trip_checksums": {},
@@ -285,8 +290,8 @@ def rebuild_od(db, identity, trips, events, out, months):
     save(folder / "manifest.json", meta)
 
 
-def rebuild_profile(db, identity, trips, work, out, months):
-    ids = identities(identity)
+def rebuild_profile(db, identity, trips, work, out, months, *, expected_hash):
+    ids = identities(identity, expected_hash=expected_hash)
     tm = read(trips / "manifest.json")
     folder = out / "features/rental_profile"
     folder.mkdir(parents=True, exist_ok=True)
@@ -295,7 +300,7 @@ def rebuild_profile(db, identity, trips, work, out, months):
         "history_days": rp.HISTORY_DAYS,
         "gap_policy": "known_at_month_start",
         "input_manifest_sha256": checksum(trips / "manifest.json"),
-        "identity_sha256": checksum(identity),
+        "identity_sha256": expected_hash,
         "outputs": {},
     }
     for m in months:
@@ -341,13 +346,13 @@ def rebuild_profile(db, identity, trips, work, out, months):
     save(folder / "manifest.json", meta)
 
 
-def rebuild_boundaries(db, identity, trips, work, out, changes):
+def rebuild_boundaries(db, identity, trips, work, out, changes, *, expected_hash):
     """신·구 위치가 다른 번호의 거래를 그 달의 이전 기준판에 결합하지 않는다.
 
     이후 월의 평소 이용량과 이웃 선정에는 그 달의 관측을 새 장소 이력으로 보존한다.
     """
     tm = read(trips / "manifest.json")
-    ids = identities(identity)
+    ids = identities(identity, expected_hash=expected_hash)
     work.mkdir(exist_ok=True, parents=True)
     dest = out / "features/recent_usage"
     dest.mkdir(exist_ok=True, parents=True)
@@ -356,7 +361,7 @@ def rebuild_boundaries(db, identity, trips, work, out, changes):
     meta = {
         "region": "daejeon",
         "input_manifest_sha256": checksum(trips / "manifest.json"),
-        "identity_sha256": checksum(identity),
+        "identity_sha256": expected_hash,
         "outputs": {},
     }
     db.execute("CREATE OR REPLACE TEMP TABLE gaps(lo TIMESTAMP,hi TIMESTAMP)")
@@ -405,14 +410,14 @@ def rebuild_boundaries(db, identity, trips, work, out, changes):
             db, str(m), *paths, trips / f"{m - 1}.parquet", folder, tm["outputs"],
             identities=ids,
         )
-        row["identity_sha256"] = checksum(identity)
+        row["identity_sha256"] = expected_hash
         save(folder / "manifest.json", row)
         print("targets", m, row["rows"])
 
 
-def seal(identity, trips, out):
+def seal(identity, trips, out, *, expected_hash):
     """이번 대전 기준판의 변경 구간만 별도 버전으로 묶는다. 나머지는 기존 표를 참조한다."""
-    digest = checksum(identity)
+    digest = expected_hash
     tm = read(trips / "manifest.json")
     sources = {m: row["sha256"] for m, row in tm["outputs"].items()}
     if any(checksum(trips / f"{m}.parquet") != h for m, h in sources.items()):
@@ -425,6 +430,7 @@ def seal(identity, trips, out):
         for p in sorted(out.rglob("*"))
         if p.is_file() and p != out / "manifest.json"
     }
+    identities(identity, expected_hash=digest)
     save(
         out / "manifest.json",
         {
@@ -446,7 +452,8 @@ def run(identity, trips, raw, hourly_roots, work, out):
     """2022-08~2026-10 기준판 재현용. 원본과 이미 공유한 정제본은 덮어쓰지 않는다."""
     if out.exists() or work.exists():
         raise FileExistsError("새 로컬 작업 폴더와 결과 폴더를 지정하세요.")
-    ids = identities(identity)
+    expected_hash = read(identity.with_name("manifest.json"))["outputs"][identity.name]["sha256"]
+    ids = identities(identity, expected_hash=expected_hash)
     changes = pd.period_range("2025-03", "2025-04", freq="M")
     if (min(ids), max(ids), len(ids)) != (
         pd.Period("2022-08"),
@@ -454,7 +461,7 @@ def run(identity, trips, raw, hourly_roots, work, out):
         51,
     ):
         raise ValueError("2022-08~2026-10 기준판 전용입니다.")
-    table = pd.read_parquet(identity)
+    table = _identity_table(identity, expected_hash)
     changed = table.raw_id_location_break | table.match_rule.eq("renumbered_estimate")
     if set(table.loc[changed, "snapshot_month"]) != {str(m) for m in changes}:
         raise ValueError("번호 변경 월이 달라졌습니다. 재계산 범위를 확인하세요.")
@@ -466,7 +473,7 @@ def run(identity, trips, raw, hourly_roots, work, out):
             "temp_directory": str(work / "tmp"),
         }
     ) as db:
-        rebuild_boundaries(db, identity, trips, work / "boundary", out, changes)
+        rebuild_boundaries(db, identity, trips, work / "boundary", out, changes, expected_hash=expected_hash)
         db.fetchall()
         rebuild_profile(
             db,
@@ -475,6 +482,7 @@ def run(identity, trips, raw, hourly_roots, work, out):
             work / "profile",
             out,
             pd.period_range("2025-04", "2025-06", freq="M"),
+            expected_hash=expected_hash,
         )
         months = pd.period_range("2025-04", "2026-04", freq="M")
         stage_events(
@@ -484,10 +492,10 @@ def run(identity, trips, raw, hourly_roots, work, out):
             pd.period_range(months[0] - 12, months[-1] - 1),
             work / "events",
         )
-        rebuild_od(db, identity, trips, work / "events", out, months)
+        rebuild_od(db, identity, trips, work / "events", out, months, expected_hash=expected_hash)
     # V4의 84일 활동 이력과 12개월 상관관계 창을 모두 벗어날 때까지 검증한다.
-    rebuild_dc(identity, trips, hourly_roots, work / "dc", out, "2025-04", "2026-06")
-    seal(identity, trips, out)
+    rebuild_dc(identity, trips, hourly_roots, work / "dc", out, "2025-04", "2026-06", expected_hash=expected_hash)
+    seal(identity, trips, out, expected_hash=expected_hash)
 
 
 if __name__ == "__main__":

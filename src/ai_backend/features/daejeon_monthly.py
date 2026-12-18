@@ -578,19 +578,36 @@ def stage_recent(db, inputs, selected, stations, target_info):
     return usage
 
 
-def _station_snapshot(paths, hashes, scratch):
+def target_snapshot(root, month, paths, release, hashes, scratch):
+    """발견 후 바뀐 보정 대상과 보정 파일 두 개를 고정된 릴리스 기준으로 거부한다."""
+    original = source_path(root, "targets", month)
+    corrected_path = source_path(root, "id_targets", month)
+    folder = source_path(root, "station_identity", month).parent.parent / "station_rekey_v1"
+    outputs = mapping(manifest(release), "outputs")
+    corrected_key = corrected_path.relative_to(folder).as_posix()
+    if corrected_key not in outputs and paths[0] == original:
+        return paths
+    if paths[0] != corrected_path or any(
+        outputs.get(p.relative_to(folder).as_posix()) != digest
+        for p, digest in zip(paths, hashes, strict=True)
+    ):
+        raise ValueError("대전 내부 ID 보정 정답과 릴리스의 체크섬 불일치")
+    return _station_snapshot(paths, hashes, scratch, label="보정 정답")
+
+
+def _station_snapshot(paths, hashes, scratch, *, label="대여소 기준판"):
     """게시 중 교체됐다가 복원되는 원본 대신 출처와 해시가 같은 사본만 읽는다."""
     table, metadata = paths
     pending = metadata.parent / PENDING
     if pending.exists():
-        raise ValueError("대전 대여소 기준판을 게시 중입니다. 완료 후 다시 실행하세요.")
+        raise ValueError(f"대전 {label}을 게시 중입니다. 완료 후 다시 실행하세요.")
     scratch.mkdir()
     copies = (scratch / table.name, scratch / metadata.name)
     for source, copy in zip(paths, copies, strict=True):
         shutil.copyfile(source, copy)
     if pending.exists() or tuple(checksum(path) for path in copies) != hashes:
         raise ValueError(
-            "대전 대여소 기준판 또는 검증 기록이 변경됐습니다. 다시 실행하세요."
+            f"대전 {label} 또는 검증 기록이 변경됐습니다. 다시 실행하세요."
         )
     return copies
 

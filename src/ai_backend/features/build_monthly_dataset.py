@@ -481,7 +481,16 @@ def build_monthly_dataset(
                         scratch, month, inputs.files["stations"][1],
                     )
                     # 피처와 정답이 같은 사본을 읽고 출처에는 원본 경로를 남긴다.
-                    inputs = replace(inputs, files={**inputs.files, "station_identity": frozen})
+                    rentals = inputs.files["rentals"]
+                    if "prebuilt_release" not in inputs.files:
+                        rentals = daejeon_monthly.target_snapshot(
+                            drive, month, rentals, frozen[-1],
+                            tuple(source_hashes[local_data.source_name(p, drive)] for p in rentals),
+                            scratch / "target-snapshot",
+                        )
+                    inputs = replace(inputs, files={
+                        **inputs.files, "station_identity": frozen, "rentals": rentals,
+                    })
                 rental_info, recent_info = daejeon_monthly.write_features(
                     db, inputs, selected, feature_path, station_hashes=station_hashes
                 )
