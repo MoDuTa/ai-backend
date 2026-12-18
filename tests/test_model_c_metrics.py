@@ -490,3 +490,212 @@ def test_only_selected_evidence_invalidates_checkpoints(tmp_path, monkeypatch):
         )
         with pytest.raises(ValueError, match="변경"):
             run(history)
+
+
+def test_partial_checkpoint_blocks_missing_directory_on_resume(tmp_path, monkeypatch):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    month = "2024-03"
+    stock = tmp_path / "stock"
+    stock.mkdir()
+    start = datetime.fromisoformat(f"{month}-01T08:00")
+    features = tmp_path / f"{month}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1"],
+                "prediction_at_kst": [start],
+                "feature": [1],
+                **{f"target_{k}": [1.0] for k in TARGETS},
+            }
+        ),
+        features,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1", "1"],
+                "observed_at_kst": [start, start + timedelta(hours=1)],
+                "stock_count": [5, 4],
+            }
+        ),
+        stock / f"{month}.parquet",
+    )
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {k: np.zeros(batch.num_rows) for k in TARGETS},
+    )
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "r1"}, lambda: None)
+
+    def fail_inventory(*args, **kwargs):
+        raise MemoryError("inventory boom")
+
+    with duckdb.connect() as db:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(metrics, "score_inventory", fail_inventory)
+            with pytest.raises(RuntimeError, match="재고 검증 실패"):
+                evaluate_months(
+                    db,
+                    {month: features},
+                    {month: features},
+                    (month,),
+                    scoring,
+                    stock,
+                    checkpoint=cp,
+                )
+        assert not (cp.root / f"{month}.json").exists()
+        assert (cp.root / f"{month}.partial.json").is_file()
+
+        # 같은 경로가 살아 있으면 부분 기록은 재사용하지 않고 None을 반환해 재계산한다.
+        identity = {
+            "version": 2,
+            "directories": {"inventory": True},
+        }
+        assert cp.load(month, identity) is None
+
+        # 이전 부분 기록에서 True였던 경로가 사라지면 완료 저장 없이 OSError로 차단한다.
+        stock.rename(tmp_path / "detached-stock")
+        with pytest.raises(OSError, match="inventory"):
+            evaluate_months(
+                db,
+                {month: features},
+                {month: features},
+                (month,),
+                scoring,
+                stock,
+                checkpoint=cp,
+            )
+        assert not (cp.root / f"{month}.json").exists()
+
+        # 변조된 partial 파일은 무시한다.
+        (cp.root / f"{month}.partial.json").write_bytes(b"corrupted")
+        assert (
+            cp.load(month, {"version": 2, "directories": {"inventory": False}}) is None
+        )
+
+
+@pytest.mark.parametrize("link", ["is_symlink", "is_junction"])
+@pytest.mark.parametrize("component", ["root", "completed", "partial"])
+def test_monthly_checkpoint_load_and_save_reject_links(
+    tmp_path, monkeypatch, link, component
+):
+    from ai_backend.training.inventory_benchmarks import StockErrors
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    month = "2024-03"
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "r1"}, lambda: None)
+    identity = {"version": 2, "month": month, "directories": {"inventory": True}}
+    if component != "partial":
+        cp.save(month, identity, {"t": StockErrors(1, 1.0, 1.0, 1.0)}, {})
+    cp.save(month, identity, {"t": StockErrors(1, 1.0, 1.0, 1.0)}, {}, partial=True)
+
+    target = {
+        "root": cp.root,
+        "completed": cp.root / f"{month}.json",
+        "partial": cp.root / f"{month}.partial.json",
+    }[component]
+    original = getattr(Path, link)
+    monkeypatch.setattr(Path, link, lambda path: path == target or original(path))
+
+    before = set(cp.root.iterdir())
+    if component == "completed":
+        assert cp.load(month, identity) is None
+        with pytest.raises(OSError, match="inventory"):
+            cp.load(month, {**identity, "directories": {"inventory": False}})
+    else:
+        assert cp.load(month, {**identity, "directories": {"inventory": False}}) is None
+        if component == "root":
+            assert cp.load(month, identity) is None
+    with pytest.raises(OSError, match="링크"):
+        cp.save(month, identity, {"t": StockErrors(1, 1.0, 1.0, 1.0)}, {})
+    assert set(cp.root.iterdir()) == before
+
+
+def test_confirmed_stock_disappearing_during_scoring_blocks_completion(
+    tmp_path, monkeypatch
+):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    month = "2024-03"
+    stock = tmp_path / "stock"
+    stock.mkdir()
+    start = datetime.fromisoformat(f"{month}-01T08:00")
+    features = tmp_path / f"{month}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1"],
+                "prediction_at_kst": [start],
+                "feature": [1],
+                **{f"target_{k}": [1.0] for k in TARGETS},
+            }
+        ),
+        features,
+    )
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {k: np.zeros(batch.num_rows) for k in TARGETS},
+    )
+
+    # 처음부터 재고 파일이 없는 월은 기존처럼 정상 완료된다.
+    cp_absent = MonthlyCheckpoint(
+        tmp_path / "val-absent", {"run_id": "r0"}, lambda: None
+    )
+    with duckdb.connect() as db:
+        report = evaluate_months(
+            db,
+            {month: features},
+            {month: features},
+            (month,),
+            scoring,
+            stock,
+            checkpoint=cp_absent,
+        )
+        assert report["monthly"][month]["inventory_60"]["samples"] == 0
+        assert (cp_absent.root / f"{month}.json").is_file()
+
+        # 확인된 재고 파일이 score_inventory 시점에 일시적으로 사라지면 완료를 차단한다.
+        stock_file = stock / f"{month}.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1", "1"],
+                    "observed_at_kst": [start, start + timedelta(hours=1)],
+                    "stock_count": [5, 4],
+                }
+            ),
+            stock_file,
+        )
+        cp = MonthlyCheckpoint(tmp_path / "val-present", {"run_id": "r1"}, lambda: None)
+        real_score = metrics.score_inventory
+        real_is_file = Path.is_file
+
+        def blip_during_score(*args, **kwargs):
+            with monkeypatch.context() as scoped:
+                scoped.setattr(
+                    Path,
+                    "is_file",
+                    lambda path: False if path == stock_file else real_is_file(path),
+                )
+                return real_score(*args, **kwargs)
+
+        monkeypatch.setattr(metrics, "score_inventory", blip_during_score)
+        with pytest.raises(RuntimeError, match="재고 검증 실패") as failure:
+            evaluate_months(
+                db,
+                {month: features},
+                {month: features},
+                (month,),
+                scoring,
+                stock,
+                checkpoint=cp,
+            )
+        assert isinstance(failure.value.__cause__, FileNotFoundError)
+        assert not (cp.root / f"{month}.json").exists()
+        assert (cp.root / f"{month}.partial.json").is_file()

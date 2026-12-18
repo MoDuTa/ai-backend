@@ -204,6 +204,7 @@ def score_inventory(
     *,
     use_history: bool,
     minutes: int = 60,
+    require_stock: bool = False,
 ) -> None:
     if minutes not in (60, 120):
         raise ValueError("재고 평가는 60분 또는 120분만 지원합니다.")
@@ -244,7 +245,14 @@ def score_inventory(
             raise ValueError(f"{month} 재고 평가에 중복 대여소·정각 키가 있습니다.")
         candidates += counts
     scores.candidates = candidates
-    if inventory_dir is None or not (inventory_dir / f"{month}.parquet").is_file():
+    stock_path = (
+        inventory_dir / f"{month}.parquet" if inventory_dir is not None else None
+    )
+    if stock_path is None or not stock_path.is_file():
+        if require_stock:
+            raise FileNotFoundError(
+                f"{month} 확인된 실측 재고 파일에 접근할 수 없습니다. {stock_path}"
+            )
         return
     # 종료 재고는 시점 관측값이다. 다음 달 00:00은 평가 기간 내부의 월 경계에만 사용한다.
     files = [str(inventory_dir / f"{month}.parquet")]
@@ -463,7 +471,7 @@ def evaluate_months(
         )
         return directories, evidence
 
-    def compute(month, identity, evidence):
+    def compute(month, identity, evidence, *, require_stock=False):
         with ExitStack() as cache:
             month_features = features
             stock_file, flow_file = inventory_features[month], staged[month]
@@ -512,6 +520,7 @@ def evaluate_months(
                         inventory,
                         use_history=use_history,
                         minutes=minutes,
+                        require_stock=require_stock,
                     )
                 except (duckdb.Error, OSError, ValueError, MemoryError) as exc:
                     if checkpoint:
@@ -536,19 +545,23 @@ def evaluate_months(
         if progress:
             progress(month)
         directories, evidence = selection()
+        require_stock = False
         if checkpoint:
             inputs = (
                 inventory_inputs(month, cutoff, inventory_dir, rental_dir, evidence)
                 if durations
                 else {}
             )
+            require_stock = inputs.get("stock") is not None
             identity = checkpoint.identity(
                 month, months, horizon, selection_metric, inputs
             )
             identity["directories"] = directories
             cached = checkpoint.load(month, identity)
         if cached is None:
-            scores, stocks = compute(month, identity, evidence)
+            scores, stocks = compute(
+                month, identity, evidence, require_stock=require_stock
+            )
             if checkpoint:
                 if durations and (
                     selection() != (directories, evidence)

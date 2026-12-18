@@ -111,35 +111,62 @@ class MonthlyCheckpoint:
             "inputs": inputs,
         }
 
-    def load(self, month, identity):
+    def _check_directories(self, month: str, previous: dict, identity: dict) -> None:
+        directories = identity.get("directories", {})
+        for key, present in previous.get("directories", {}).items():
+            if present and directories.get(key) is False:
+                raise OSError(
+                    f"{month} 이전에 사용한 검증 경로에 접근할 수 없습니다. {key}"
+                )
+
+    def _read_payload(self, path: Path) -> dict | None:
+        if not direct_path(self.root.parent, path):
+            return None
         try:
-            record = json.loads((self.root / f"{month}.json").read_bytes())
+            record = json.loads(path.read_bytes())
             payload = record["payload"]
-            if record["sha256"] != digest(payload) or payload["status"] != "completed":
+            if record["sha256"] != digest(payload):
                 return None
-            previous = payload["identity"]
-            directories = identity.get("directories", {})
-            for key, present in previous.get("directories", {}).items():
-                if present and directories.get(key) is False:
-                    raise OSError(
-                        f"{month} 이전에 사용한 검증 경로에 접근할 수 없습니다. {key}"
-                    )
-            if "directories" in identity and "directories" not in previous:
-                # v1 hashed absent evidence as two null fields.
-                previous["directories"] = directories
-                for name in tuple(previous["inputs"]):
-                    if (
-                        name not in identity["inputs"]
-                        and previous["inputs"][name] is None
-                    ):
-                        del previous["inputs"][name]
-            if digest(previous) == digest(identity):
-                return errors(payload["flows"]), {
-                    int(key): restore_stock(row)
-                    for key, row in payload["stocks"].items()
-                }
+            return payload
         except (FileNotFoundError, ValueError, KeyError, TypeError, AttributeError):
-            pass
+            return None
+
+    def load(self, month, identity):
+        target = self.root / f"{month}.json"
+        partial = self.root / f"{month}.partial.json"
+        payload = self._read_payload(target)
+        if payload is not None:
+            try:
+                if payload["status"] == "completed":
+                    previous = payload["identity"]
+                    self._check_directories(month, previous, identity)
+                    directories = identity.get("directories", {})
+                    if "directories" in identity and "directories" not in previous:
+                        # v1 hashed absent evidence as two null fields.
+                        previous["directories"] = directories
+                        for name in tuple(previous["inputs"]):
+                            if (
+                                name not in identity["inputs"]
+                                and previous["inputs"][name] is None
+                            ):
+                                del previous["inputs"][name]
+                    if digest(previous) == digest(identity):
+                        return errors(payload["flows"]), {
+                            int(key): restore_stock(row)
+                            for key, row in payload["stocks"].items()
+                        }
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass
+        # 완료 파일이 없거나 재사용 불가라도 부분 기록의 이전 경로 상태를 확인한다.
+        partial_payload = self._read_payload(partial)
+        if partial_payload is not None:
+            try:
+                if partial_payload.get("status") == "partial":
+                    self._check_directories(
+                        month, partial_payload["identity"], identity
+                    )
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass
         return None
 
     def cleanup(self, months):
@@ -173,9 +200,13 @@ class MonthlyCheckpoint:
         content = json.dumps(
             {"payload": payload, "sha256": digest(payload)}, allow_nan=False
         ).encode()
-        self.root.mkdir(exist_ok=True, parents=True)
         target = self.root / f"{month}.json"
         failed = self.root / f"{month}.partial.json"
+        if not direct_path(self.root.parent, target) or not direct_path(
+            self.root.parent, failed
+        ):
+            raise OSError(f"{month} 검증 체크포인트 경로에 링크가 있습니다.")
+        self.root.mkdir(exist_ok=True, parents=True)
         with NamedTemporaryFile(dir=self.root, delete=False) as stream:
             pending = Path(stream.name)
         try:
