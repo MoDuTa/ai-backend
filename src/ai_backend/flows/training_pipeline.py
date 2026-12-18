@@ -30,7 +30,13 @@ from ai_backend.features.dataset_catalog import unversioned_feature_profile
 from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.features.monthly_inputs import PRESSURE_RELEASE, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
-from ai_backend.features.profile_versions import GRID_GROUPS, WEATHER_POLICY
+from ai_backend.features.profile_versions import (
+    GRID_GROUPS,
+    LEGACY_ESTIMATED_SUFFIX,
+    LEGACY_ESTIMATED_TARGET_BASIS,
+    LEGACY_NOTICE,
+    WEATHER_POLICY,
+)
 from ai_backend.features.regions import SEOUL, nationwide_destination
 from ai_backend.features.registry import (
     FEATURE_LABELS,
@@ -379,12 +385,15 @@ def _legacy_request(record: dict, request: WorkflowRequest) -> bool:
     )
 
 
-def _can_resume_publication(job: WorkflowRecord, record: dict) -> bool:
+def _can_resume_publication(
+    job: WorkflowRecord, record: dict, *, current_scoring: bool = False
+) -> bool:
     # 모델 저장 직후 중단되면 running의 메시지에는 마지막 진행률이 남는다.
     # 실행 ID와 데이터는 checked_model에서, 산출물과 MLflow는 게시 전에 검증한다.
     trained = record["steps"]["train"]
     return record["id"] == job.id and (
         trained["status"] == "running"
+        or (current_scoring and trained["status"] == "failed")
         or (
             trained["status"] in {"completed", "reused"}
             and trained.get("message") == job.model_id
@@ -624,7 +633,7 @@ def validate_and_publish(
         return False, str(publish_run(folder, Path(request.drive)))
 
     output = run_stage(job, "validate", work)
-    if job.read()["steps"]["train"]["status"] == "running":
+    if job.read()["steps"]["train"]["status"] in {"running", "failed"}:
         job.update_step("train", status="reused", message=job.model_id)
     return output
 
@@ -742,14 +751,22 @@ def _pending_publication(
 ) -> tuple[WorkflowRequest, dict[str, str]] | None:
     previous = _UnversionedPublication(**record["request"])
     folder = Path(request.models) / job.model_id
-    if previous.profile == request.profile or not folder.is_dir():
+    if not folder.is_dir():
         return None
     run = read_model_run(folder, "워크플로우")
-    if run.profile == request.profile:
+    if (
+        run.profile.endswith(LEGACY_ESTIMATED_SUFFIX)
+        or run.manifest.get("target_basis") == LEGACY_ESTIMATED_TARGET_BASIS
+    ):
+        raise ValueError(LEGACY_NOTICE)
+    if previous.profile == request.profile or run.profile == request.profile:
         return None
     steps = record["steps"]
     finished = {"completed", "reused"}
-    if run.profile != previous.profile or not _can_resume_publication(job, record):
+    # 평가 기준 v2는 모델 저장 후 진행 기록만 실패한 경우도 게시 검증을 거친다.
+    if run.profile != previous.profile or not _can_resume_publication(
+        job, record, current_scoring=run.manifest.get("scoring_version") == FLOW_SCORING_VERSION
+    ):
         raise ValueError("이전 피처 조합으로 학습을 완료한 기록이 일치하지 않습니다.")
 
     # 검증 실패 시 원래 품질·학습 완료 기록을 덮어쓰지 않는다.

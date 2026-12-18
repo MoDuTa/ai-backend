@@ -956,8 +956,24 @@ def test_weather_publication_allows_only_matching_tuning_history(weather_publica
     assert job.read()["steps"]["tune"] == legacy["steps"]["tune"]
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["v2", "v1"])
-def test_weather_publication_after_interrupted_train_checkpoint(weather_publication, legacy):
+def test_old_estimated_zero_publication_requires_new_dataset(weather_publication):
+    job, request, _, retry = weather_publication
+    job.update(request=replace(request, include_estimated_zeros=True).to_record())
+    path = Path(request.models) / job.model_id / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["profile"] += "-estimated_zero_v1"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="추정 0건 v1.*v2"):
+        retry()
+    assert not (Path(request.drive) / "models" / "lightgbm" / job.model_id).exists()
+
+
+@pytest.mark.parametrize(
+    "legacy,interruption", [(False, "running"), (False, "failed"), (True, "running")]
+)
+def test_weather_publication_after_interrupted_train_checkpoint(
+    weather_publication, legacy, interruption
+):
     job, request, _, retry = weather_publication
     folder = Path(request.models) / job.model_id
     if legacy:
@@ -966,13 +982,13 @@ def test_weather_publication_after_interrupted_train_checkpoint(weather_publicat
         del record["scoring_version"]
         job.write(record)
     published = Path(request.drive) / "models" / "lightgbm" / job.model_id
-    for status in ("pending", "failed"):
+    for status in (("pending", "failed") if legacy else ("pending",)):
         job.update_step("train", status=status, message="")
         with pytest.raises(ValueError, match="학습을 완료한 기록"):
             retry()
 
     # 마지막 진행률을 기록한 뒤 run_stage가 완료를 기록하기 직전에 중단됐다.
-    job.update_step("train", status="running", message="4/4 모델 저장", seconds=None)
+    job.update_step("train", status=interruption, message="4/4 모델 저장", seconds=None)
     interrupted = job.read()["steps"]["train"]
     for filename, field, expected in (
         ("manifest.json", "run_id", "요청 설정"),
