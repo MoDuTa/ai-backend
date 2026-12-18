@@ -29,6 +29,7 @@ from ai_backend.training.inventory_benchmarks import (
     load_history,
 )
 from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, month_end
+from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint, inventory_inputs
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 FLOW_TARGETS = (*TARGETS, "rental_0_60", "return_0_60")
@@ -338,6 +339,7 @@ def evaluate_months(
     drive_root: Path | None = None,
     selection_metric: str = "mae",
     include_inventory: bool = True,
+    checkpoint: MonthlyCheckpoint | None = None,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> dict:
     """Score flows for every run; tuning trials can skip inventory and its historical baselines."""
@@ -368,9 +370,8 @@ def evaluate_months(
             if operations.is_file() and coverage.is_file():
                 evidence = (operations, coverage)
     cutoff = month_end(months[-1])
-    for month in months:
-        if progress:
-            progress(month)
+
+    def compute(month, identity):
         with ExitStack() as cache:
             month_features = features
             stock_file, flow_file = inventory_features[month], staged[month]
@@ -381,9 +382,7 @@ def evaluate_months(
                 )
                 stock_file = flow_file
             scores = score_flows(db, str(flow_file), month_features, horizon)
-            monthly[month] = summarize(scores)
-            for key, errors in scores.items():
-                totals[key].merge(errors)
+            stocks = {}
             for minutes in durations:
                 inventory = InventoryScores()
                 use_history = False
@@ -399,7 +398,14 @@ def evaluate_months(
                             evidence=evidence,
                             minutes=minutes,
                         )
-                except (duckdb.Error, OSError, ValueError) as exc:
+                except (duckdb.Error, OSError, ValueError, MemoryError) as exc:
+                    if checkpoint:
+                        checkpoint.save(month, identity, scores, stocks, partial=True)
+                        raise RuntimeError(
+                            f"{month} 대여·반납 완료 · 재고 검증 실패 · 이어 실행 필요 ({exc})"
+                        ) from exc
+                    if isinstance(exc, MemoryError):
+                        raise
                     inventory_notes.append(
                         f"{month} 과거 대여·반납 집계를 읽지 못했습니다. {exc}"
                     )
@@ -415,15 +421,57 @@ def evaluate_months(
                         use_history=use_history,
                         minutes=minutes,
                     )
-                except (duckdb.Error, OSError) as exc:
+                except (duckdb.Error, OSError, ValueError, MemoryError) as exc:
+                    if checkpoint:
+                        checkpoint.save(month, identity, scores, stocks, partial=True)
+                        raise RuntimeError(
+                            f"{month} 대여·반납 완료 · 재고 검증 실패 · 이어 실행 필요 ({exc})"
+                        ) from exc
+                    if isinstance(exc, (MemoryError, ValueError)):
+                        raise
                     inventory_notes.append(
                         f"{month} 실측 재고를 읽지 못했습니다. {exc}"
                     )
                     # 평가는 월 단위로 완료된 결과만 사용합니다.
                     inventory = InventoryScores(candidates=inventory.candidates)
-                comparisons[minutes][month] = inventory.comparison()
-                stock_totals[minutes].merge(inventory)
-                monthly[month][f"inventory_{minutes}"] = inventory.model.report()
+                stocks[minutes] = inventory
+            return scores, stocks
+
+    for month in dict.fromkeys(months):
+        identity = cached = None
+        if checkpoint:
+            checkpoint.boundary()
+        if progress:
+            progress(month)
+        if checkpoint:
+            inputs = (
+                inventory_inputs(month, cutoff, inventory_dir, rental_dir)
+                if durations
+                else {}
+            )
+            identity = checkpoint.identity(
+                month, months, horizon, selection_metric, inputs
+            )
+            cached = checkpoint.load(month, identity)
+        if cached is None:
+            scores, stocks = compute(month, identity)
+            if checkpoint:
+                if durations and inputs != inventory_inputs(
+                    month, cutoff, inventory_dir, rental_dir
+                ):
+                    raise ValueError(
+                        f"{month} 검증 중 재고 또는 과거 이용량 자료가 변경되었습니다."
+                    )
+                checkpoint.save(month, identity, scores, stocks)
+        else:
+            scores, stocks = cached
+        monthly[month] = summarize(scores)
+        for key, errors in scores.items():
+            totals[key].merge(errors)
+        for minutes, inventory in stocks.items():
+            comparisons[minutes][month] = inventory.comparison()
+            stock_totals[minutes].merge(inventory)
+            monthly[month][f"inventory_{minutes}"] = inventory.model.report()
     overall = summarize(totals)
     for minutes, total in stock_totals.items():
         overall[f"inventory_{minutes}"] = total.model.report()

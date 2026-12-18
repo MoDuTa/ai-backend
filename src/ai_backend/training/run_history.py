@@ -26,6 +26,7 @@ from ai_backend.features.sharing_policy import (
     restricted_file,
     run_local_only,
 )
+from ai_backend.local_job import WorkflowStopped
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.prediction_horizons import PredictionHorizon
@@ -354,6 +355,10 @@ def tracked_run(
             synchronous=True,
         )
         yield run
+    except WorkflowStopped:
+        with suppress(*HISTORY_ERRORS):
+            run.client.set_terminated(run.id, status="KILLED")
+        raise
     except BaseException as exc:
         run.fail(exc)
         raise

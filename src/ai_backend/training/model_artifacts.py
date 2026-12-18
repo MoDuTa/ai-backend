@@ -4,6 +4,7 @@ import json
 from contextlib import contextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
+from shutil import copyfile
 from tempfile import TemporaryDirectory, mkdtemp
 
 from ai_backend.features.data_versions import checksum
@@ -157,7 +158,14 @@ class ModelArtifacts:
                     model = read_model(path, target, old, threads)
                 except (KeyError, TypeError, ValueError, OSError):
                     continue
-                self.save(target, model)
+                if old.get("run_id") == self.manifest["run_id"]:
+                    # Re-serialization (especially skops) can change the scoring identity.
+                    with self.stage(target) as pending:
+                        copyfile(path, pending)
+                        if checksum(pending) != entry["sha256"]:
+                            raise ValueError("복원 도중 모델 파일이 변경되었습니다.")
+                else:
+                    self.save(target, model)
                 del model
             if len(self.completed) == len(self.targets):
                 break

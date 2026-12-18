@@ -43,7 +43,7 @@ from ai_backend.training.evaluation_context import (
 )
 from ai_backend.training.lightgbm_adapter import fit_lightgbm_regressor
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
-from ai_backend.training.model_artifacts import ModelArtifacts, read_model
+from ai_backend.training.model_artifacts import ModelArtifacts, fit_identity, read_model
 from ai_backend.training.model_c_data import (
     parse_months,
     read_target_basis,
@@ -59,6 +59,7 @@ from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
     prepare_model_c_data,
 )
+from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
 from ai_backend.training.prediction_horizons import (
     DEFAULT_HORIZON,
     SUPPORTED_HORIZONS,
@@ -317,6 +318,7 @@ def score_model_c(
     algorithm: str = "lightgbm",
     selection_metric: str = "mae",
     include_inventory: bool = True,
+    checkpoint: MonthlyCheckpoint | None = None,
     inventory_dir: Path | None = None,
     rental_dir: Path | None = None,
     drive_root: Path | None = None,
@@ -377,6 +379,7 @@ def score_model_c(
         drive_root=drive_root,
         selection_metric=selection_metric,
         include_inventory=include_inventory,
+        checkpoint=checkpoint,
         horizon=data.horizon,
     )
 
@@ -400,6 +403,7 @@ def train_model_c(
     run_id: str | None = None,
     run_title: str | None = None,
     resume: bool = False,
+    validation_dir: Path | None = None,
     boundary: Callable[[], None] | None = None,
     horizon: PredictionHorizon | None = None,
     run_description: str | None = None,
@@ -687,9 +691,23 @@ def train_model_c(
             if tracking is not None:
                 tracking.stage = "score"
             count = data.horizon.model_count
+            checkpoint = None
+            if validation_dir is not None and boundary is not None:
+                checkpoint = MonthlyCheckpoint(
+                    validation_dir,
+                    {
+                        "run_id": run_id,
+                        "fit": fit_identity(artifacts.manifest),
+                        "datasets": references,
+                        "scoring_version": FLOW_SCORING_VERSION,
+                        "sha256": artifacts.verified_manifest()["model_sha256"],
+                    },
+                    boundary,
+                )
             metrics = score_model_c(
                 data,
                 artifacts,
+                checkpoint=checkpoint,
                 algorithm=algorithm,
                 threads=threads,
                 inventory_dir=inventory_dir,
@@ -706,6 +724,8 @@ def train_model_c(
                 ),
             )
 
+        if boundary:
+            boundary()
         if tracking is not None:
             tracking.stage = "save"
         report(Progress("save", "저장 모델 확인 및 검증 결과 저장 중", count, 1))

@@ -14,6 +14,7 @@ from uuid import uuid4
 from ai_backend.features.custom_features import load_custom_features
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.registry import FEATURE_LABELS
+from ai_backend.local_job import WorkflowStopped
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.model_c_data import month_end, validation_months
@@ -34,10 +35,6 @@ LABELS = {
     "train": "모델 학습",
     "validate": "저장 결과 검증·공유",
 }
-
-
-class WorkflowStopped(Exception):
-    """A cooperative stop at a completed unit."""
 
 
 def now() -> datetime:

@@ -43,11 +43,10 @@ from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
     WorkflowRequest,
-    WorkflowStopped,
     create_workflow,
     now,
 )
-from ai_backend.local_job import local_job
+from ai_backend.local_job import WorkflowStopped, local_job
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.preprocessing.recent_usage import build_recent_usage
 from ai_backend.preprocessing.rental_10min import (
@@ -490,6 +489,7 @@ def train_workflow_model(
             run_id=job.model_id,
             resume=True,
             boundary=job.boundary,
+            validation_dir=job.path.parent / "validation",
             expected_datasets=datasets,
             require_tracking=True,
             tuning_origin=origin,
@@ -713,8 +713,14 @@ def tune_workflow_settings(
     log_prints=True,
 )
 @local_job()
-def training_workflow(root: str, job_id: str) -> str:
-    job = WorkflowRecord(Path(root), job_id)
+def training_workflow(root: str, job_id: str) -> str | None:
+    try:
+        return run_workflow_steps(WorkflowRecord(Path(root), job_id))
+    except WorkflowStopped:
+        return None
+
+
+def run_workflow_steps(job: WorkflowRecord) -> str:
     data = job.read()
     job.update(prefect_runs=[*data["prefect_runs"], str(flow_run.id)])
     request = WorkflowRequest(**data["request"])
@@ -726,15 +732,21 @@ def training_workflow(root: str, job_id: str) -> str:
     training, validation = request.months()
     months = (*training, *validation)
     for month in months:
+        job.boundary()
         prepare_month(job, request, month)
     datasets = {}
     for month in months:
+        job.boundary()
         generate_month(job, request, month)
+        job.boundary()
         datasets[month] = verify_month(job, request, month)
+        job.boundary()
         share_month(job, request, month, datasets[month])
     if request.tuning_trials is not None:
         request = tune_workflow_settings(job, request, datasets)
+    job.boundary()
     train_workflow_model(job, request, datasets)
+    job.boundary()
     return validate_and_publish(job, request, datasets)
 
 
@@ -759,6 +771,9 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
         except Exception as exc:
             job.update(status="failed", error=redact_user_home(str(exc)))
             raise RuntimeError(str(exc)) from exc
+        if output is None and job.stopping():
+            job.finish_stop()
+            return None
         job.update(status="completed", output=output)
         return output
 

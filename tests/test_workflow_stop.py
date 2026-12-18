@@ -50,3 +50,83 @@ def test_stop_during_unit_and_resume(tmp_path, monkeypatch):
     monkeypatch.setattr(flow, "training_workflow", lambda root, job_id: job_id)
     assert flow.execute_workflow(job) == job.id
     assert job.read()["attempt"] == 2
+
+
+def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch):
+    from prefect.testing.utilities import prefect_test_harness
+    from test_training_workflow import write_workflow_inputs
+
+    from ai_backend.training import model_c_metrics
+    from ai_backend.training.model_artifacts import ModelArtifacts
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+    from ai_backend.training.tuning_storage import load_local_study
+    from ai_backend.training.tuning_tracking import TuningTracking
+
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    job = create_workflow(
+        tmp_path / "jobs",
+        WorkflowRequest(
+            str(drive),
+            str(tmp_path / "sets"),
+            str(tmp_path / "models"),
+            str(tmp_path / "tracking"),
+            ("2024-05",),
+            "2024-06",
+            "2024-06",
+            (),
+            True,
+            max_minutes=30,
+            tuning_trials=2,
+            tuning_space={
+                "ranges": {"rounds": [1, 2]},
+                "fixed_settings": {"num_threads": 1},
+            },
+        ),
+    )
+
+    def stop_after(owner, name):
+        original = getattr(owner, name)
+
+        def wrapped(*args, **kwargs):
+            result = original(*args, **kwargs)
+            assert job.request_stop()
+            return result
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, name, wrapped)
+            assert flow.execute_workflow(job) is None
+            assert job.read()["status"] == "stopped"
+
+    with prefect_test_harness():
+        stop_after(flow, "build_monthly_dataset")
+        assert job.read()["steps"]["quality:2024-05"]["status"] == "pending"
+        stop_after(TuningTracking, "record_trial")
+        assert job.read()["steps"]["dataset:2024-05"]["status"] == "reused"
+        study_name = job.id.replace("workflow-", "study-")
+        store = job.path.parent / "studies"
+        assert len(load_local_study(store, study_name).trials) == 1
+
+        original = ModelArtifacts.stage
+        from contextlib import contextmanager
+
+        @contextmanager
+        def first_model(self, target):
+            with original(self, target) as pending:
+                yield pending
+            assert job.request_stop()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ModelArtifacts, "stage", first_model)
+            assert flow.execute_workflow(job) is None
+        assert len(load_local_study(store, study_name).trials) == 2
+        stop_after(MonthlyCheckpoint, "save")
+        assert (job.path.parent / "validation/2024-06.json").is_file()
+        monkeypatch.setattr(
+            model_c_metrics,
+            "cache_predictions",
+            lambda *args: pytest.fail("repeated inference"),
+        )
+        assert flow.execute_workflow(job)
+        assert job.read()["status"] == "completed"

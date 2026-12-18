@@ -178,3 +178,67 @@ def test_stock_ending_at_the_next_split_is_not_used_or_read(tmp_path):
         )
         assert through_february.model.samples == through_february.candidates == 2
         assert through_february.model.report()["mae"] == 3
+
+
+def test_resume_monthly_validation_and_recover_partial(tmp_path, monkeypatch):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files = {
+        m: write_month(tmp_path, m, [values] * 4)
+        for m, values in [("2024-01", [1]), ("2024-02", [3, 7, 9])]
+    }
+    calls = []
+
+    def predict(batch):
+        calls.append(batch.num_rows)
+        return {k: np.zeros(batch.num_rows) for k in TARGETS}
+
+    scoring = ScoringFeatures("x.feature", "", 1, predict)
+    root = tmp_path / "validation"
+
+    def stop():
+        if (root / "2024-01.json").exists():
+            raise InterruptedError
+
+    checkpoint = MonthlyCheckpoint(root, {"sha256": "a"}, stop)
+    with duckdb.connect() as db:
+
+        def run(cp):
+            return evaluate_months(
+                db, files, files, tuple(files), scoring, None, checkpoint=cp
+            )
+
+        expected = run(None)
+        calls.clear()
+        with pytest.raises(InterruptedError):
+            run(checkpoint)
+        assert calls == [1]
+        checkpoint = MonthlyCheckpoint(root, {"sha256": "a"}, lambda: None)
+        assert run(checkpoint) == expected
+        assert calls == [1, 3]
+        calls.clear()
+        assert run(checkpoint) == expected and not calls
+        first = root / "2024-01.json"
+        first.write_bytes(b"broken")
+        assert run(checkpoint) == expected and calls == [1]
+        prior = first.read_bytes()
+        changed = MonthlyCheckpoint(root, {"sha256": "b"}, lambda: None)
+
+        def fail(*args, **kwargs):
+            raise MemoryError("out of memory")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(metrics, "score_inventory", fail)
+            with pytest.raises(RuntimeError, match="재고 검증 실패"):
+                run(changed)
+        assert (root / "2024-01.partial.json").exists()
+        assert first.read_bytes() == prior
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Path, "replace", fail)
+            with pytest.raises(MemoryError):
+                run(changed)
+        assert first.read_bytes() == prior
+        calls.clear()
+        assert run(changed) == expected and calls == [1, 3]
+        assert not (root / "2024-01.partial.json").exists()

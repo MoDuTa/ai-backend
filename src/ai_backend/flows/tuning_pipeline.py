@@ -97,8 +97,8 @@ def search_trials(
         on_trial_end=trial_end,
         on_study_exit=finished,
     )
-    if workflow_job:
-        workflow_job.boundary()
+    if workflow_job and workflow_job.stopping():
+        return summary
     if not summary["ranking"]:
         raise NoRankedTrials(summary)
     return summary
