@@ -40,18 +40,30 @@ def test_daejeon_catalog_groups_targets_and_keeps_unknown_tables(tmp_path):
 
 
 @pytest.mark.parametrize("source", ["targets", "id_targets"])
-def test_long_targets_keep_alternate_registered_paths_outside_release(tmp_path, source):
+@pytest.mark.parametrize("with_identity", [True, False])
+@pytest.mark.parametrize("subdir", ["alternate", "bike/alternate", "bike/station_rekey_v1/alternate"])
+def test_long_targets_keep_alternate_registered_paths_outside_release(
+    tmp_path, source, with_identity, subdir
+):
     from ai_backend.features.daejeon_monthly import source_path
     from ai_backend.features.drive_catalog import catalog_path
     from ai_backend.training.prediction_horizons import PredictionHorizon
 
     identity = source_path(tmp_path, "station_identity", "")
     identity.parent.mkdir(parents=True)
-    identity.touch()
-    pattern = "regions/daejeon/processed/alternate/model_c_recorded_v1/????-??/targets.parquet"
+    if with_identity:
+        identity.touch()
+    pattern = f"regions/daejeon/processed/{subdir}/model_c_recorded_v1/????-??/targets.parquet"
     path = tmp_path / pattern.replace("????-??", "2025-04")
     path.parent.mkdir(parents=True)
     path.touch()
+    path.with_name("manifest.json").touch()
+    trips = source_path(tmp_path, "rentals", "2025-04")
+    trips.parent.mkdir(parents=True)
+    trips.touch()
+    trips.with_name("manifest.json").write_text(json.dumps({
+        "region": "daejeon", "range": ["2025-01", "2025-04"],
+    }), encoding="utf8")
     config = catalog_path(tmp_path, "daejeon")
     config.parent.mkdir(parents=True)
     spec = {"name": "별도 정답", "kind": "정제", "description": "별도 위치", "patterns": [pattern]}

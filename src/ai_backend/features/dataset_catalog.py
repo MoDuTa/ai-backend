@@ -578,6 +578,7 @@ def _daejeon_long_targets(root, catalog, horizon, known):
         augmentation_available,
         manifest,
         mapping,
+        source_path,
     )
 
     source = catalog.sources["targets"]
@@ -593,19 +594,16 @@ def _daejeon_long_targets(root, catalog, horizon, known):
     prebuilt = _source_entry(root, "targets", long, DAEJEON)
     for entry in (base, corrected, prebuilt):
         known.update(entry.files)
-    identity = root / catalog.sources["station_identity"].pattern
-    if not identity.is_file():
-        return [prebuilt]
-    release = identity.parent.parent / "station_rekey_v1"
-    try:
-        outputs = mapping(manifest(release / "manifest.json"), "outputs")
-    except (OSError, ValueError, KeyError):
-        outputs = {}
     # 카탈로그에 추가한 다른 위치의 표는 표시하되 고정된 보정본과 결합하지 않는다.
     other_entries = []
 
-    def release_files(entry, parent):
-        outside = tuple(p for p in entry.files if not p.is_relative_to(parent))
+    def release_files(entry, key):
+        selected = tuple(
+            p for p in entry.files
+            if MONTH_PATTERN.fullmatch(p.parent.name) and p == source_path(root, key, p.parent.name)
+        )
+        canonical = set(selected)
+        outside = tuple(p for p in entry.files if p not in canonical)
         if outside:
             spans = [span for p in outside if (span := _date_span(p.parent.name))]
             period = (
@@ -615,11 +613,21 @@ def _daejeon_long_targets(root, catalog, horizon, known):
                 entry, files=outside, period=period,
                 selection_key=f"{entry.selection_key}_other",
             ))
-        return (p for p in entry.files if p.is_relative_to(parent))
+        return selected
 
-    candidates = {p.parent.name: p for p in release_files(base, release.parent)
+    originals = release_files(base, "targets")
+    replacements = release_files(corrected, "id_targets")
+    identity = source_path(root, "station_identity", "")
+    if not identity.is_file():
+        return [prebuilt, *other_entries]
+    release = identity.parent.parent / "station_rekey_v1"
+    try:
+        outputs = mapping(manifest(release / "manifest.json"), "outputs")
+    except (OSError, ValueError, KeyError):
+        outputs = {}
+    candidates = {p.parent.name: p for p in originals
                   if p.relative_to(release.parent).as_posix() not in outputs}
-    candidates.update({p.parent.name: p for p in release_files(corrected, release)
+    candidates.update({p.parent.name: p for p in replacements
                        if p.relative_to(release).as_posix() in outputs})
     active = {}
     for month, path in candidates.items():
