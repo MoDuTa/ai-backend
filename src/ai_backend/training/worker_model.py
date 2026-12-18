@@ -9,6 +9,7 @@ from ai_backend.features.data_versions import checksum, dataset_id_from_hashes
 from ai_backend.features.dataset_catalog import shared_training_dir
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
 from ai_backend.features.sharing_policy import check_dataset
+from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.model_catalog import read_model_run
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import (
@@ -21,10 +22,7 @@ from ai_backend.training.train_model_c import Selection, train_model_c
 
 def inside(root: Path, path: Path) -> Path:
     """공유 경로의 심볼릭 링크·정션으로 다른 위치를 읽거나 쓰지 않는다."""
-    resolved = path.resolve()
-    if not resolved.is_relative_to(root.resolve()) or resolved != path.absolute():
-        raise ValueError("Drive 하위 폴더 연결 경로를 확인하세요.")
-    return path
+    return FileStore(root).checked(path, "Drive 하위 폴더 연결 경로를 확인하세요.")
 
 
 def train(request: Request, run_id, drive, models, tracking, versions, report):

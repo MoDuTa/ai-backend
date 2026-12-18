@@ -10,6 +10,7 @@ import duckdb
 from lightgbm.basic import LightGBMError
 from nicegui import run, ui
 
+from ai_backend.core.paths import RegionPaths
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import (
     output_profiles,
@@ -583,7 +584,7 @@ def validation_workspace(
                 (item for item in models if item.folder == selected.folder), None
             )
         detail_text = (
-            f"공유 폴더 · {drive / 'models'}"
+            f"공유 폴더 · {RegionPaths(drive).models}"
             if drive
             else "공유 Drive 경로는 데이터 목록·생성 탭에서 설정하세요."
         )

@@ -65,8 +65,19 @@ class TrainingStore(JobStore):
                 if all(files[folder].get(key) for key in REQUIRED):
                     yield month, files[folder]
 
+    def _shared_folder(self, name):
+        # Mirror RegionPaths: a legacy result folder wins until it is moved.
+        roots = self._folders(self.root, f"{name}|regions")
+        if name in roots:
+            return roots[name]
+        if "regions" in roots:
+            area = self._folders(roots["regions"], "seoul").get("seoul")
+            if area:
+                return self._folders(area, name).get(name)
+        return None
+
     def _profiles(self, selection, max_minutes=60):
-        root = self._folders(self.root, "training_sets").get("training_sets")
+        root = self._shared_folder("training_sets")
         if not root:
             return
         minutes = selection.max_minutes if selection else max_minutes
@@ -127,8 +138,11 @@ class TrainingStore(JobStore):
 
     def published(self, algorithm, run_id, expected, max_minutes=60):
         """동기화 폴더에 저장한 실행이 팀 Drive API에서도 동일한지 확인한다."""
-        folder = self.root
-        for name in (*PredictionHorizon(max_minutes).model_parts, algorithm, run_id):
+        base, *parts = PredictionHorizon(max_minutes).model_parts
+        folder = self._shared_folder(base)
+        if not folder:
+            return False
+        for name in (*parts, algorithm, run_id):
             folder = self._folders(folder, re.escape(name)).get(name)
             if not folder:
                 return False

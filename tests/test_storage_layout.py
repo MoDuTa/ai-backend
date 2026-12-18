@@ -89,3 +89,33 @@ def test_existing_results_are_kept_during_input_migration(tmp_path):
     assert RegionPaths(tmp_path).training_sets == tmp_path / "training_sets"
     with pytest.raises(ValueError):
         RegionPaths(tmp_path, "../seoul")
+
+
+def test_local_and_shared_files_use_the_same_boundary(tmp_path):
+    from ai_backend.storage.filesystem import FileStore
+
+    store = FileStore(tmp_path)
+    assert store.child("2025-05/manifest.json") == tmp_path / "2025-05/manifest.json"
+    for path in ("../escape", tmp_path.absolute(), "a/../other"):
+        with pytest.raises(ValueError):
+            store.child(path)
+
+
+def test_remote_drive_api_resolves_seoul_per_artifact():
+    from ai_backend.drive.training_requests import TrainingStore
+
+    class Store:
+        def _folders(self, parent, pattern):
+            import re
+
+            tree = {
+                "drive": {"regions": "r", "models": "old"},
+                "r": {"seoul": "s", "daejeon": "d"},
+                "s": {"training_sets": "datasets", "models": "new"},
+            }
+            return {k: v for k, v in tree[parent].items() if re.fullmatch(pattern, k)}
+
+        root = "drive"
+
+    assert TrainingStore._shared_folder(Store(), "training_sets") == "datasets"
+    assert TrainingStore._shared_folder(Store(), "models") == "old"

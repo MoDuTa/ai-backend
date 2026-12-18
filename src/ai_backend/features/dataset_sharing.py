@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from ai_backend.features.data_versions import checksum, dataset_id_from_hashes
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, shared_training_dir
 from ai_backend.features.sharing_policy import check_dataset
+from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
 DATASET_FILES = ("features.parquet", "targets.parquet", "manifest.json")
@@ -20,7 +21,7 @@ def publish_monthly_dataset(
     folder: Path, output_dir: Path, drive: Path, *, expected_id: str | None = None
 ) -> Path:
     """Keep the relative layout and protect any existing shared copy."""
-    relative = folder.resolve().relative_to(output_dir.resolve())
+    relative = FileStore(output_dir).checked(folder).resolve().relative_to(output_dir.resolve())
     parts = relative.parts
     version = parts[0] if parts and parts[0].startswith("horizon-") else None
     if version:
@@ -32,9 +33,10 @@ def publish_monthly_dataset(
     if not drive.is_dir():
         raise FileNotFoundError(f"공유 Drive 폴더를 찾을 수 없습니다. {drive}")
     drive_root = drive.resolve()
-    destination = (shared_training_dir(drive_root) / relative).resolve()
-    if destination == drive_root or not destination.is_relative_to(drive_root):
-        raise ValueError(f"학습셋 공유 경로가 Drive 범위를 벗어납니다. {destination}")
+    destination = FileStore(drive_root).checked(
+        shared_training_dir(drive_root) / relative,
+        "학습셋 공유 경로가 Drive 범위를 벗어납니다.",
+    )
     manifest_bytes = (folder / "manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
     if not isinstance(manifest, dict) or manifest.get("month") != folder.name:

@@ -7,7 +7,9 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ai_backend.core.paths import RegionPaths
 from ai_backend.features.sharing_policy import NOTICE, restricted
+from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.model_c_data import validation_months
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
@@ -204,7 +206,9 @@ def _root(drive: Path) -> Path:
     if not drive.is_dir():
         raise FileNotFoundError("연결된 공유 Drive 폴더가 없습니다.")
     base = drive.resolve()
-    return _child(base, "tuning_studies")
+    return FileStore(base).checked(
+        RegionPaths(base).tuning_studies, "Study 공유 경로가 다른 위치를 가리킵니다."
+    )
 
 
 def _child(folder: Path, name: str) -> Path:

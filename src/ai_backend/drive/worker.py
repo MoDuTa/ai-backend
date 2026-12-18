@@ -15,6 +15,7 @@ from uuid import uuid4
 from pydantic import Field, ValidationError
 
 from ai_backend.core import settings as storage_settings
+from ai_backend.core.paths import RegionPaths
 from ai_backend.local_job import local_job
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
@@ -72,7 +73,7 @@ class Worker:
         self.drive = drive.resolve()
         self.models = models.resolve()
         self.tracking = tracking.resolve()
-        if not self.drive.is_dir() or not (self.drive / "training_sets").is_dir():
+        if not self.drive.is_dir() or not RegionPaths(self.drive).training_sets.is_dir():
             raise ValueError(
                 "공유 Drive의 bike-ai와 training_sets 동기화 위치를 확인하세요."
             )
@@ -294,7 +295,7 @@ class Worker:
 
         # 공유 루트가 끊겼거나 PC 폴더 전체가 보이지 않으면 일괄 실패를 피한다.
         folder = self.drive / "jobs" / self.id / req.job_id
-        if not (self.drive / "training_sets").is_dir() or not (
+        if not RegionPaths(self.drive).training_sets.is_dir() or not (
             folder.is_dir() or any(self._synced(other) for other in requests[1:])
         ):
             LOG.warning("%s · Drive 동기화 위치 확인 필요 · 실패 처리 보류", req.job_id)

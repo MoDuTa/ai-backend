@@ -8,10 +8,12 @@ from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
 
+from ai_backend.core.paths import RegionPaths
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.registry import TARGET_EVIDENCE_FILES
 from ai_backend.features.sharing_policy import run_local_only
 from ai_backend.preprocessing.publication import commit_directory
+from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.q04 import STATION, read_manifest, verify
 
 SCOPE = Path("evaluation/seoul")
@@ -28,7 +30,7 @@ def _inside(root: Path, path: Path):
 def shared_root(drive: Path):
     if not drive.is_dir():
         raise FileNotFoundError("공유 Drive 경로를 확인하세요.")
-    return _inside(drive, drive / SCOPE)
+    return FileStore(drive).checked(RegionPaths(drive).evaluation)
 
 
 def _members(folder, meta):

@@ -28,6 +28,7 @@ from ai_backend.features.sharing_policy import (
     run_local_only,
 )
 from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.training_settings import MODEL_ALGORITHMS
@@ -492,8 +493,8 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     # 원본 Study와 모델은 공유 폴더를 만들기 전에 검사한다. 수동 재게시에도 적용한다.
     if source_study and source_study.get("local_only"):
         raise ValueError(NOTICE)
+    output = FileStore(drive).checked(parent / folder.name)
     parent.mkdir(parents=True, exist_ok=True)
-    output = parent / folder.name
 
     def ensure_study(artifacts: Path) -> None:
         manifest = json.loads((artifacts / "manifest.json").read_text(encoding="utf-8"))
