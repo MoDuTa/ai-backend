@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 SEOUL = "seoul"
@@ -14,8 +15,8 @@ def region_root(root: Path, region: str) -> Path:
     if not REGION_ID.fullmatch(region):
         raise ValueError(f"지역 ID 형식이 올바르지 않습니다. {region}")
     scope = root / REGIONS / region
-    if not scope.resolve().is_relative_to(root.resolve()):
-        raise ValueError(f"지역 폴더가 공유 Drive 밖을 가리킵니다. {region}")
+    if scope.resolve() != root.resolve() / REGIONS / region:
+        raise ValueError(f"지역 폴더가 다른 위치를 가리킵니다. {region}")
     return scope
 
 
@@ -30,7 +31,7 @@ class RegionPaths:
         if not REGION_ID.fullmatch(self.region):
             raise ValueError(f"지역 ID 형식이 올바르지 않습니다. {self.region}")
 
-    @property
+    @cached_property
     def area(self) -> Path:
         return region_root(self.root, self.region)
 
@@ -39,23 +40,23 @@ class RegionPaths:
         return self.area / "config"
 
     def _directory(self, name: str, legacy: str | None = None) -> Path:
-        regional = self.area / name
         if self.region != SEOUL:
-            return regional
+            return self.area / name
         old = self.root / (legacy or name)
         # 서울 config와 일부 전국 원본은 이전 전에도 존재한다.
         # 기존 저장소가 있으면 유지하고, 새 저장소는 정제 폴더를 기준으로 연다.
         if old.exists():
             return old
+        regional = self.area / name
         if regional.is_dir() or (self.area / "processed").is_dir():
             return regional
         return old
 
-    @property
+    @cached_property
     def raw(self) -> Path:
         return self._directory("raw")
 
-    @property
+    @cached_property
     def processed(self) -> Path:
         return self._directory("processed")
 

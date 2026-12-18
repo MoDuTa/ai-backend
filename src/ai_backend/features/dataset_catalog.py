@@ -48,6 +48,7 @@ from ai_backend.preprocessing.inventory_hourly import (
     SOURCE_COLUMNS as INVENTORY_COLUMNS,
 )
 from ai_backend.preprocessing.station_event_map import input_events, iso_day
+from ai_backend.storage.inputs import input_key
 from ai_backend.training.prediction_horizons import (
     DEFAULT_HORIZON,
     PredictionHorizon,
@@ -202,12 +203,13 @@ def _catalog_glob(pattern: str) -> str:
 
 
 def _source_entry(
-    root: Path, source_id: str, source: Source, region=SEOUL
+    root: Path, source_id: str, source: Source, region=SEOUL, *, layout=None
 ) -> CatalogEntry:
     matches = set()
     boundary = root.resolve()
     for pattern in (source.pattern, *source.additional_patterns):
-        for path in root.glob(_catalog_glob(pattern)):
+        key = input_key(root, _catalog_glob(pattern), layout=layout)
+        for path in root.glob(key.as_posix()):
             resolved = path.resolve()
             if not resolved.is_relative_to(boundary):
                 continue
@@ -524,6 +526,7 @@ def list_datasets(
     if drive_root is not None:
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
+        layout = RegionPaths(drive_root)
         for source_id, source in catalog.sources.items():
             if (
                 region == DAEJEON
@@ -538,7 +541,7 @@ def list_datasets(
                         / PurePosixPath(source.pattern).relative_to(version)
                     ),
                 )
-            entries.append(_source_entry(drive_root, source_id, source, region))
+            entries.append(_source_entry(drive_root, source_id, source, region, layout=layout))
         if catalog.dem:
             entries.append(
                 CatalogEntry(
@@ -553,7 +556,8 @@ def list_datasets(
             )
         known = {p for entry in entries for p in entry.files}
         for pattern in catalog.metadata_patterns:
-            known.update(drive_root.glob(_catalog_glob(pattern)))
+            key = input_key(drive_root, _catalog_glob(pattern), layout=layout)
+            known.update(drive_root.glob(key.as_posix()))
         entries.extend(discovered_entries(drive_root, known, region))
     labels = catalog.labels() | custom_labels(drive_root, region=region)
     if region == DAEJEON:

@@ -8,7 +8,9 @@ from pathlib import Path
 class FileStore:
     root: Path
 
-    def checked(self, path: Path, message: str = "저장소 하위 연결 경로를 확인하세요.") -> Path:
+    def checked(
+        self, path: Path, message: str = "저장소 하위 연결 경로를 확인하세요."
+    ) -> Path:
         """Allow a mounted root, never a redirected child or a parent traversal."""
         try:
             relative = path.absolute().relative_to(self.root.absolute())

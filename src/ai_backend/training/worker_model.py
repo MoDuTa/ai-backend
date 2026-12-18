@@ -10,6 +10,7 @@ from ai_backend.features.dataset_catalog import shared_training_dir
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
 from ai_backend.features.sharing_policy import check_dataset
 from ai_backend.storage.filesystem import FileStore
+from ai_backend.storage.inputs import input_path
 from ai_backend.training.model_catalog import read_model_run
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import (
@@ -68,8 +69,8 @@ def train(request: Request, run_id, drive, models, tracking, versions, report):
             spec.validation_months[-1],
             spec.max_minutes,
         ),
-        inventory_dir=inside(drive, drive / INVENTORY_COUNTS),
-        rental_dir=inside(drive, drive / RENTAL_COUNTS),
+        inventory_dir=inside(drive, input_path(drive, INVENTORY_COUNTS)),
+        rental_dir=inside(drive, input_path(drive, RENTAL_COUNTS)),
         algorithm=spec.algorithm,
         run_id=run_id,
         run_title=spec.title,

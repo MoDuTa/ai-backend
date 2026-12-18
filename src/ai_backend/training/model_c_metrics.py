@@ -21,6 +21,7 @@ from ai_backend.features.registry import (
     TARGET_EVIDENCE_FILES,
 )
 from ai_backend.scratch import scratch_root
+from ai_backend.storage.inputs import input_path
 from ai_backend.training.inventory_benchmarks import (
     HISTORY_DAYS,
     InventoryScores,
@@ -414,8 +415,8 @@ def evaluate_months(
     comparisons = {m: {} for m in durations}
     stock_totals = {m: InventoryScores() for m in durations}
     if include_inventory and drive_root is not None:
-        inventory_dir = inventory_dir or drive_root / INVENTORY_COUNTS
-        rental_dir = rental_dir or drive_root / RENTAL_COUNTS
+        inventory_dir = inventory_dir or input_path(drive_root, INVENTORY_COUNTS)
+        rental_dir = rental_dir or input_path(drive_root, RENTAL_COUNTS)
     evidence = None
     if include_inventory and rental_dir is not None:
         rental_root = rental_dir.resolve()
@@ -423,9 +424,9 @@ def evaluate_months(
         # 공용 폴더 바로 옆에 있는 별도 추출본에도 공용 수집 근거를 적용하지 않습니다.
         separate_extract_using_shared_evidence = (
             drive_root is not None
-            and rental_root != (drive_root / RENTAL_COUNTS).resolve()
+            and rental_root != (input_path(drive_root, RENTAL_COUNTS)).resolve()
             and evidence_dir.resolve()
-            == (drive_root / Path(TARGET_EVIDENCE_FILES[0]).parent).resolve()
+            == (input_path(drive_root, Path(TARGET_EVIDENCE_FILES[0]).parent)).resolve()
         )
         if not separate_extract_using_shared_evidence:
             operations, coverage = (

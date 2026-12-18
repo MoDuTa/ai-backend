@@ -43,6 +43,7 @@ from ai_backend.features.registry import (
     REQUIRED_LABELS,
 )
 from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
+from ai_backend.storage.inputs import input_path
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
 from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
@@ -929,7 +930,7 @@ def dataset_workspace(
             if entry.kind == "정제" and selected_region == SEOUL
             for path in entry.files
             if connected_root is not None
-            and path.parent == connected_root / RENTAL_COUNTS
+            and path.parent == input_path(connected_root, RENTAL_COUNTS)
             and MONTH_PATTERN.fullmatch(path.stem)
         }
         if selected_region == DAEJEON:

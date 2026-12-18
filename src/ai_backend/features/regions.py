@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 
 from ai_backend.core import paths
 from ai_backend.core.paths import DAEJEON, REGIONS, SEOUL, region_root
+from ai_backend.storage.inputs import input_key
 
 REGION_ID = paths.REGION_ID
 REGION_LABELS = {
@@ -23,7 +24,7 @@ REGION_LABELS = {
 }
 NATIONWIDE = Path("raw/bike/nationwide")
 NATIONWIDE_SNAPSHOT = re.compile(r"20\d\d-\d\d-\d\d")
-NON_DATA_DIRS = {"config", "training_sets", "models", "evaluation", "metadata"}
+NON_DATA_DIRS = {"config", "training_sets", "models", "evaluation", "metadata", "tuning_studies"}
 
 
 def regional_output(output: Path, region: str) -> Path:
@@ -96,7 +97,8 @@ def nationwide_destination(
 def resolve_regional_input(root: Path, relative: PurePosixPath, region: str) -> Path:
     """예전 전국 자료 위치가 비어 있으면 같은 지역의 이동 경로를 사용합니다."""
     boundary = root.resolve()
-    for candidate in (relative, nationwide_destination(relative, region)):
+    mapped = PurePosixPath(input_key(root, relative).as_posix()) if region == SEOUL else relative
+    for candidate in dict.fromkeys((relative, mapped, nationwide_destination(relative, region))):
         if candidate is None:
             continue
         path = root / candidate

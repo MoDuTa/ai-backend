@@ -52,6 +52,7 @@ from ai_backend.preprocessing.rental_profile_pf import HISTORY_DAYS as PF_HISTOR
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.preprocessing.seoul_srtm import RAW as SRTM_RAW
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
+from ai_backend.storage.inputs import comparable_sources, input_path
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 TRANSIT_HISTORY_DAYS = 56
@@ -216,9 +217,9 @@ def neighbor_maps(
             + "SELECT DISTINCT snapshot_month FROM active ORDER BY snapshot_month",
             [str(stations), start, end],
         ).fetchall()
-        paths = tuple(root / pattern.format(month=m) for (m,) in snapshots)
+        paths = tuple(input_path(root, pattern.format(month=m)) for (m,) in snapshots)
     else:
-        path = root / pattern.format(month=start.strftime("%Y-%m"))
+        path = input_path(root, pattern.format(month=start.strftime("%Y-%m")))
         paths = (path, path.with_name("manifest.json")) if key == "dc" else (path,)
     return paths if all(p.is_file() for p in paths) else ()
 
@@ -227,7 +228,8 @@ def _check_sources(root, digests, info, paths):
     for path in paths:
         if path not in digests:
             digests[path] = checksum(path)
-    if info["sources"] != {p.relative_to(root).as_posix(): digests[p] for p in paths}:
+    actual = {p.relative_to(root).as_posix(): digests[p] for p in paths}
+    if comparable_sources(info["sources"]) != comparable_sources(actual):
         raise ValueError("입력 버전 불일치")
 
 
@@ -235,16 +237,20 @@ def _existing(root: Path, *paths: str) -> tuple[Path, ...]:
     return tuple(
         path
         for name in paths
-        if (path := root / name).is_file() and not (path.parent / PENDING).exists()
+        if (path := input_path(root, name)).is_file() and not (path.parent / PENDING).exists()
     )
 
 
 def validate_status_sources(
     status_files: tuple[Path, ...], source_hashes: dict[str, str]
 ) -> None:
+    source_hashes = comparable_sources(source_hashes)
     for path in status_files:
         info = json.loads(pq.read_metadata(path).metadata[b"rental_status"])
-        if any(source_hashes.get(k) != v for k, v in info["sources"].items()):
+        if any(
+            source_hashes.get(k) != v
+            for k, v in comparable_sources(info["sources"]).items()
+        ):
             raise ValueError(
                 f"{path.stem} 0건 판정표와 입력 버전이 다릅니다. 다시 정제하세요."
             )
@@ -297,7 +303,7 @@ def find_seoul_targets(
             # 월말 정답에 필요한 다음 달 구간도 같은 판정 기준을 사용합니다.
             # 판정표가 없어도 기본 정답은 생성할 수 있습니다.
             status = tuple(
-                root / SOURCES["rental_status"].pattern.format(month=p.stem)
+                input_path(root, SOURCES["rental_status"].pattern.format(month=p.stem))
                 for p in rentals
             )
             from ai_backend.preprocessing.rental_status import status_inputs
@@ -360,7 +366,7 @@ def find_month_inputs(
 
     def srtm_manifests(table: Path) -> tuple[Path, ...]:
         # 사용자 피처로 일부 열만 읽어도 같은 원본·정제본의 공유 제한을 적용한다.
-        reports = (table.with_name("manifest.json"), root / SRTM_RAW / "manifest.json")
+        reports = (table.with_name("manifest.json"), input_path(root, SRTM_RAW) / "manifest.json")
         return tuple(path for path in reports if path.is_file())
 
     existing = partial(_existing, root)
@@ -371,7 +377,7 @@ def find_month_inputs(
         *(
             f"{NEARBY_TRANSIT}/{year}.parquet"
             for year in sorted({history_start.year, previous_day.year})
-            if not pending_publication((root / NEARBY_TRANSIT).parent, year).exists()
+            if not pending_publication(input_path(root, NEARBY_TRANSIT).parent, year).exists()
         )
     )
     event_dir = f"{STATION_EVENTS}/{start.year}"
@@ -588,7 +594,7 @@ def find_month_inputs(
                 end,
             ):
                 files["population_sdot"] = (*sdot, metadata)
-        srtm_table = root / SOURCES["station_srtm"].pattern
+        srtm_table = input_path(root, SOURCES["station_srtm"].pattern)
         resolved_srtm = srtm_table.resolve() if custom and srtm_table.is_file() else None
         for key, recipe in custom.items():
             try:

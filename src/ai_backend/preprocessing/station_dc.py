@@ -29,6 +29,7 @@ from ai_backend.preprocessing.rental_status import (
     confirmed_slots,
     inventory,
 )
+from ai_backend.storage.inputs import input_path
 
 DEFAULT_HOURS = 720
 DEFAULT_BASIS = "with_zeros"
@@ -259,17 +260,17 @@ def build_dc(root: Path, output: Path, apply_month: str, *, compare_all=False):
     # 마감 시각 이전 파일만 선택합니다. 앞의 두 달은 직전 8주 참조에만 씁니다.
     periods = pd.period_range(apply - 14, apply - 1, freq="M")
     trips = {
-        m: p for m in periods if (p := root / RENTAL_COUNTS / f"{m}.parquet").is_file()
+        m: p for m in periods if (p := input_path(root, RENTAL_COUNTS) / f"{m}.parquet").is_file()
     }
     if not trips or min(trips) > apply - 1:
         raise ValueError("적용 월 이전의 대여·반납 집계가 없습니다.")
     months = pd.period_range(max(min(trips), apply - 12), apply - 1, freq="M")
-    stocks = {m: root / INVENTORY_COUNTS / f"{m}.parquet" for m in months}
+    stocks = {m: input_path(root, INVENTORY_COUNTS) / f"{m}.parquet" for m in months}
     for month in months:
         if month not in trips or not stocks[month].is_file():
             raise ValueError(f"{month}의 10분 집계 또는 재고가 누락됐습니다.")
-    stations = root / STATION_SNAPSHOTS
-    evidence = tuple(root / key for key in TARGET_EVIDENCE_FILES)
+    stations = input_path(root, STATION_SNAPSHOTS)
+    evidence = tuple(input_path(root, key) for key in TARGET_EVIDENCE_FILES)
     if not all(p.is_file() for p in evidence):
         evidence = ()
     inputs = (stations, *trips.values(), *stocks.values(), *evidence)

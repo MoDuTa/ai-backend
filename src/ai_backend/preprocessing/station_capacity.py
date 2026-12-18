@@ -15,6 +15,7 @@ from openpyxl import load_workbook
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.registry import SOURCES, STATION_CAPACITY, STATION_SNAPSHOTS
 from ai_backend.preprocessing.rental_10min import publish
+from ai_backend.storage.inputs import input_path
 
 
 def source_rows(path: Path) -> Iterator[tuple | list]:
@@ -78,9 +79,9 @@ def read_capacity(path: Path) -> dict[str, tuple]:
 
 def build_capacity(drive: Path, *, overwrite: bool = False) -> Path:
     """격자 기준판의 원본 파일명으로 연결해 같은 기준월·게시일의 수량만 저장합니다."""
-    snapshots = drive / STATION_SNAPSHOTS
-    raw = drive / Path(SOURCES["station_source"].pattern).parent
-    output = drive / STATION_CAPACITY
+    snapshots = input_path(drive, STATION_SNAPSHOTS)
+    raw = input_path(drive, Path(SOURCES["station_source"].pattern).parent)
+    output = input_path(drive, STATION_CAPACITY)
     before = file_versions((snapshots,))
     groups = defaultdict(list)
     seen = set()

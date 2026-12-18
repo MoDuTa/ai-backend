@@ -119,3 +119,76 @@ def test_remote_drive_api_resolves_seoul_per_artifact():
 
     assert TrainingStore._shared_folder(Store(), "training_sets") == "datasets"
     assert TrainingStore._shared_folder(Store(), "models") == "old"
+
+
+@pytest.mark.parametrize("minutes", [30, 60, 120])
+def test_monthly_data_unchanged_after_relocation(tmp_path, minutes, monkeypatch):
+    import duckdb
+    from test_monthly_feature_selection import write_fixture
+
+    from ai_backend.features.build_monthly_dataset import build_monthly_dataset
+    from ai_backend.features.dataset_catalog import list_datasets
+    from ai_backend.features.dataset_sharing import publish_monthly_dataset
+    from ai_backend.preprocessing.recent_usage import build_recent_usage
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    drive = tmp_path / "drive"
+
+    write_fixture(drive)
+    build_recent_usage(drive, "2024-05")
+    horizon = PredictionHorizon(minutes)
+
+    def build(name):
+        root = tmp_path / name
+        build_monthly_dataset(
+            drive, root, "2024-05", ("holidays", "weather", "rental10"), horizon=horizon
+        )
+        return next(horizon.dataset_root(root).glob("features-*/2024-05"))
+
+    before = build("before")
+    area = drive / "regions/seoul"
+    (area / "processed").mkdir(parents=True)
+    (drive / "common").mkdir()
+    (drive / "raw/calendar").rename(drive / "common/calendar")
+    (drive / "processed/bike/seoul").rename(area / "processed/bike")
+    (drive / "processed/weather").rename(area / "processed/weather")
+    # Empty legacy parents and unrelated nationwide files can remain after a move.
+    (drive / "raw/bike/nationwide").mkdir(parents=True)
+    after = build("after")
+    for name in ["features.parquet", "targets.parquet"]:
+
+        def rows(folder, name=name):
+            return duckdb.sql(
+                "SELECT * FROM read_parquet(?) ORDER BY ALL",
+                params=[str(folder / name)],
+            ).fetchall()
+
+        assert rows(before) == rows(after)
+    entries = list_datasets(drive, tmp_path / "after", horizon=horizon)
+    for label in ["공휴일", "10분 대여·반납 집계"]:
+        assert next(entry for entry in entries if entry.name == label).files
+    dest = publish_monthly_dataset(after, tmp_path / "after", drive)
+    assert dest == area / "training_sets" / after.relative_to(tmp_path / "after")
+
+
+def test_legacy_seoul_input_definition_follows_relocation(tmp_path):
+    from pathlib import PurePosixPath
+
+    target = tmp_path / "regions/seoul/processed/bike/user.csv"
+    target.parent.mkdir(parents=True)
+    target.touch()
+    old = PurePosixPath("processed/bike/seoul/user.csv")
+    assert resolve_regional_input(tmp_path, old, "seoul") == target
+    with pytest.raises(ValueError):
+        resolve_regional_input(tmp_path, old, "daejeon")
+
+
+def test_migration_never_masks_a_different_checksum():
+    from ai_backend.storage.inputs import comparable_sources
+
+    old = "processed/bike/seoul/rental_10min/2024-05.parquet"
+    new = "regions/seoul/processed/bike/rental_10min/2024-05.parquet"
+    assert comparable_sources({new: "a"}) == {old: "a"}
+    with pytest.raises(ValueError):
+        comparable_sources({old: "a", new: "b"})

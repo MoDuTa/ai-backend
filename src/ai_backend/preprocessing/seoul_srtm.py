@@ -11,6 +11,7 @@ import pandas as pd
 
 from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing.rental_10min import publish
+from ai_backend.storage.inputs import input_path
 
 PRODUCT = "SRTMGL1.003"
 RAW = Path("raw/terrain/srtm") / PRODUCT
@@ -92,8 +93,9 @@ def build(root: Path) -> dict:
     return build_region(
         root,
         region="seoul",
-        stations=STATIONS,
-        output=OUTPUT,
+        stations=input_path(root, STATIONS).relative_to(root),
+        output=input_path(root, OUTPUT).relative_to(root),
+        raw=input_path(root, RAW).relative_to(root),
         tiles=TILES,
         load_points=station_points,
         availability="max(snapshot month start, last publication date + 1 day), KST",
@@ -110,6 +112,7 @@ def build_region(
     load_points,
     availability,
     extra_inputs=(),
+    raw=RAW,
 ) -> dict:
     """지역별로 준비한 위치 표에 같은 SRTM 표본 추출·무결성 검사를 적용한다."""
     inputs = {
@@ -118,9 +121,9 @@ def build_region(
     grids, sources = {}, []
     for west, tile in tiles.items():
         name = f"{tile}.SRTMGL1.hgt"
-        path = root / RAW / f"{name}.zip"
+        path = root / raw / f"{name}.zip"
         digest = checksum(path)
-        inputs[(RAW / path.name).as_posix()] = digest
+        inputs[(raw / path.name).as_posix()] = digest
         grids[west] = read_tile(path, tile)
         sources.append(
             {
@@ -155,7 +158,7 @@ def build_region(
         report = {
             "region": region,
             "product": PRODUCT,
-            "raw_manifest": (RAW / "manifest.json").as_posix(),
+            "raw_manifest": (raw / "manifest.json").as_posix(),
             "inputs": inputs,
             "output": (output / parquet.name).as_posix(),
             "sha256": checksum(parquet),
@@ -184,7 +187,7 @@ def build_region(
         # 동일한 결과는 재사용하고 변경된 파일은 자동으로 덮어쓰지 않는다.
         pending = []
         for folder, metadata, files in [
-            (RAW, receipt, []),
+            (raw, receipt, []),
             (output, report, [parquet]),
         ]:
             manifest = work / folder / "manifest.json"

@@ -40,6 +40,7 @@ from ai_backend.local_job import local_job
 from ai_backend.preprocessing.daejeon_targets import split
 from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.scratch import scratch_root
+from ai_backend.storage.inputs import comparable_sources
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     ESTIMATED_TARGET_BASIS,
@@ -257,9 +258,10 @@ def upgrade_targets(
             entry["path"]: entry["sha256"]
             for entry in original.get("source_versions", [])
         }
+        original_hashes = comparable_sources(sources)
         if any(
-            path in sources and sources[path] != digest
-            for path, digest in hashes.items()
+            path in original_hashes and original_hashes[path] != digest
+            for path, digest in comparable_sources(hashes).items()
         ):
             raise ValueError("원본 학습셋과 정답 입력 버전이 다릅니다.")
         sources.update(hashes)

@@ -13,6 +13,8 @@ from ai_backend.features.dataset_sharing import publish_monthly_dataset
         "training_sets",
         "training_sets/features-base",
         "training_sets/features-base/2024-05",
+        "regions/seoul/training_sets",
+        "regions/seoul/training_sets/features-base/2024-05",
     ),
 )
 def test_publishing_rejects_a_destination_outside_drive(

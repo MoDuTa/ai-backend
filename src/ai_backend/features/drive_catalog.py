@@ -39,7 +39,7 @@ def catalog_path(root, region):
 def allowed_path(path, region):
     # 팀 공용 공휴일 및 이전 전국 자료의 지역별 경로도 지원한다.
     parts = path.parts
-    if parts[:3] == ("raw", "calendar", "holiday"):
+    if parts[:3] in {("raw", "calendar", "holiday"), ("common", "calendar", "holiday")}:
         return True
     if parts[:3] == ("raw", "bike", "nationwide"):
         return parts[3:5] == ("daily_usage", region) or (

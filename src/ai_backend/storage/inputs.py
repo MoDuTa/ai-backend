@@ -1,0 +1,54 @@
+"""Translate registered source keys at the I/O boundary, keeping original IDs intact."""
+
+from pathlib import Path
+
+from ai_backend.core.paths import SEOUL, RegionPaths
+from ai_backend.storage.filesystem import FileStore
+
+
+def input_key(
+    root: Path, key: str | Path, *, layout: RegionPaths | None = None
+) -> Path:
+    """Map a relative source or glob. Explicit regional and nationwide keys stay intact."""
+    rel = Path(key)
+    if rel.anchor or not rel.parts or ".." in rel.parts:
+        raise ValueError("입력 경로는 Drive 기준 상대 경로여야 합니다.")
+    kind, *parts = rel.parts
+    if kind not in ("raw", "processed") or not parts:
+        return rel
+    paths = layout or RegionPaths(root)
+    if kind == "raw" and parts[0] == "calendar":
+        return paths.calendar.relative_to(root).joinpath(*parts[1:])
+    if parts[:2] == ["bike", "nationwide"]:
+        return rel
+    base = paths.raw if kind == "raw" else paths.processed
+    # 기존 raw 폴더에 전국 자료만 남은 경우에도 이전한 서울 자료를 찾는다.
+    scoped = len(parts) > 1 and parts[1] == SEOUL
+    if base == root / kind:
+        old = base.joinpath(*parts[: 2 if scoped else 1])
+        if old.exists() or not (paths.area / kind / parts[0]).is_dir():
+            return rel
+        base = paths.area / kind
+    if scoped:
+        del parts[1]
+    return base.relative_to(root).joinpath(*parts)
+
+
+def input_path(root: Path, key: str | Path) -> Path:
+    return FileStore(root).child(input_key(root, key))
+
+
+def comparable_sources(hashes: dict[str, str]) -> dict[str, str]:
+    """Compare moved Seoul bike inputs without modifying the stored manifest."""
+    if not isinstance(hashes, dict):
+        raise TypeError("입력 버전 목록을 확인하세요.")
+    result = {}
+    for key, digest in hashes.items():
+        if key.startswith("regions/seoul/processed/bike/"):
+            key = "processed/bike/seoul/" + key.removeprefix(
+                "regions/seoul/processed/bike/"
+            )
+        if key in result and result[key] != digest:
+            raise ValueError("이전 경로와 새 경로의 입력 버전이 다릅니다.")
+        result[key] = digest
+    return result

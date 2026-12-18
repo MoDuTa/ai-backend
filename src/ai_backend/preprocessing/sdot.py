@@ -25,6 +25,7 @@ from ai_backend.preprocessing.station_transit_map import (
     latest_snapshot,
     nearby_point_indices,
 )
+from ai_backend.storage.inputs import input_key, input_path
 
 RELEASE_LAG_DAYS = 8
 DEFAULT_RADIUS_M = 500
@@ -52,7 +53,7 @@ def choose_locations(
         return path, stamp
     choices = [
         (stamp, item)
-        for item in drive.glob(SOURCES["sdot_locations"].pattern)
+        for item in drive.glob(input_key(drive, SOURCES["sdot_locations"].pattern).as_posix())
         if (stamp := snapshot_date(item)) is not None and stamp < first
     ]
     if not choices:
@@ -108,7 +109,7 @@ def available_weeks(
     drive: Path, earliest: date, cutoff: date, release_lag: int
 ) -> list[Path]:
     paths = []
-    for path in sorted(drive.glob(SOURCES["sdot_measurements"].pattern)):
+    for path in sorted(drive.glob(input_key(drive, SOURCES["sdot_measurements"].pattern).as_posix())):
         match = WEEK.fullmatch(path.name)
         if match is None:
             continue
@@ -232,7 +233,7 @@ def observation_sources(
 ) -> tuple[date, tuple[Path, ...]]:
     earliest = max(first - timedelta(days=SDOT_HISTORY_DAYS), stamp + timedelta(days=1))
     return earliest, (
-        drive / STATION_SNAPSHOTS,
+        input_path(drive, STATION_SNAPSHOTS),
         *available_weeks(drive, earliest, first, release_lag),
     )
 
@@ -426,7 +427,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.locations_published and not args.locations_file:
         parser.error("--locations-published는 --locations-file과 함께 지정하세요.")
-    output = args.output_dir or (args.drive_root / SDOT_FEATURE_FILE).parent.parent
+    output = args.output_dir or (input_path(args.drive_root, SDOT_FEATURE_FILE)).parent.parent
     try:
         result = build_foot_traffic(
             args.drive_root,

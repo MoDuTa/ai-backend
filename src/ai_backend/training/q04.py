@@ -19,6 +19,7 @@ from ai_backend.features.registry import TARGET_EVIDENCE_FILES
 from ai_backend.features.rental_windows import load_counts
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.publication import commit_directory
+from ai_backend.storage.inputs import input_path
 from ai_backend.training.build_targets import write_recorded_targets
 from ai_backend.training.inventory_benchmarks import PERIODS, load_history
 from ai_backend.training.model_c_data import month_end
@@ -261,8 +262,8 @@ def build_q04(
     before = date.fromisoformat(start + "-01")
     prior = months_between(train_start, (before - timedelta(days=1)).isoformat()[:7])
     cutoff = month_end(end)
-    rentals = drive / "processed/bike/seoul/rental_10min"
-    inventory = drive / "processed/bike/seoul/inventory"
+    rentals = input_path(drive, "processed/bike/seoul/rental_10min")
+    inventory = input_path(drive, "processed/bike/seoul/inventory")
     flow_files = {
         m: rentals / f"{m}.parquet"
         for m in months_between(
@@ -270,10 +271,10 @@ def build_q04(
         )
     }
     stock_files = {m: inventory / f"{m}.parquet" for m in months}
-    evidence = tuple(drive / p for p in TARGET_EVIDENCE_FILES)
+    evidence = tuple(input_path(drive, p) for p in TARGET_EVIDENCE_FILES)
     evidence = evidence if all(p.is_file() for p in evidence) else None
     paths = [
-        drive / STATION,
+        input_path(drive, STATION),
         *flow_files.values(),
         *stock_files.values(),
         *(evidence or ()),
@@ -344,7 +345,7 @@ def build_q04(
                 )
                 path = dest / "keys.parquet"
                 expected = write_keys(
-                    db, drive / STATION, first, following, targets, path
+                    db, input_path(drive, STATION), first, following, targets, path
                 )
                 stats = audit(db, path, expected)
                 stats["stock_conflicts"] = conflicts

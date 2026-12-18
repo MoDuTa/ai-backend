@@ -16,7 +16,6 @@ from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.q04 import STATION, read_manifest, verify
 
-SCOPE = Path("evaluation/seoul")
 SET_ID = re.compile(r"seoul-q04-[0-9a-f]{20}")
 SCORE_ID = re.compile(r"q04-[0-9a-f]{12}")
 
@@ -44,13 +43,17 @@ def _shareable(folder):
     meta = read_manifest(folder)
     # v1의 실측 정답과 기준선에 쓰는 입력만 허용한다.
     allowed = {STATION.as_posix(), *TARGET_EVIDENCE_FILES}
+    allowed.update(
+        key.replace("processed/bike/seoul/", "regions/seoul/processed/bike/")
+        for key in tuple(allowed)
+    )
     if (
         meta.get("local_only")
         or not meta["inputs"]
         or any(
             key not in allowed
             and not re.fullmatch(
-                r"processed/bike/seoul/(rental_10min|inventory)/[0-9]{4}-[0-9]{2}\.parquet",
+                r"(?:processed/bike/seoul|regions/seoul/processed/bike)/(rental_10min|inventory)/[0-9]{4}-[0-9]{2}\.parquet",
                 key,
             )
             for key in meta["inputs"]
