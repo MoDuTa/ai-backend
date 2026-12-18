@@ -20,8 +20,17 @@ import pyarrow.parquet as pq
 from openpyxl import load_workbook
 
 from ai_backend.core.paths import RegionPaths
-from ai_backend.features.custom_features import CUSTOM_KEY, custom_labels
-from ai_backend.features.drive_catalog import Catalog, allowed_path, read_catalog
+from ai_backend.features.custom_features import (
+    CUSTOM_KEY,
+    CustomFeature,
+    load_custom_features,
+)
+from ai_backend.features.drive_catalog import (
+    Catalog,
+    CatalogDefinitions,
+    allowed_path,
+    read_catalog,
+)
 from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.profile_versions import (
     LEGACY_ESTIMATED_SUFFIX,
@@ -665,10 +674,17 @@ def list_datasets(
     *,
     region: str = SEOUL,
     catalog: Catalog | None = None,
+    recipes: dict[str, CustomFeature] | None = None,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> list[CatalogEntry]:
     output_dir = horizon.dataset_root(output_dir)
     catalog = catalog or read_catalog(drive_root, region)
+    if catalog.region != region:
+        raise ValueError("선택한 지역과 카탈로그 지역이 다릅니다.")
+    if recipes is None:
+        recipes = load_custom_features(drive_root, region=region)
+    if any(recipe.region != region for recipe in recipes.values()):
+        raise ValueError("선택한 지역과 사용자 피처 지역이 다릅니다.")
     entries = []
     if drive_root is not None:
         if not drive_root.is_dir():
@@ -712,7 +728,7 @@ def list_datasets(
             key = input_key(drive_root, _catalog_glob(pattern), layout=layout)
             known.update(drive_root.glob(key.as_posix()))
         entries.extend(discovered_entries(drive_root, known, region))
-    labels = catalog.labels() | custom_labels(drive_root, region=region)
+    labels = CatalogDefinitions(catalog, recipes).labels()
     if region == DAEJEON:
         labels = DAEJEON_LABELS | labels
     if region not in (SEOUL, DAEJEON):

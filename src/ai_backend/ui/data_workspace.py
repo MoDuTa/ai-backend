@@ -13,7 +13,7 @@ import duckdb
 from nicegui import run, ui
 
 from ai_backend.features.build_monthly_dataset import BuildStage
-from ai_backend.features.custom_features import CustomFeature, load_custom_features
+from ai_backend.features.custom_features import CustomFeature
 from ai_backend.features.dataset_catalog import (
     MONTH_PATTERN,
     CatalogEntry,
@@ -23,7 +23,7 @@ from ai_backend.features.dataset_catalog import (
     shared_training_dir,
 )
 from ai_backend.features.dataset_sharing import publish_monthly_dataset
-from ai_backend.features.drive_catalog import read_catalog
+from ai_backend.features.drive_catalog import read_catalog, read_definitions
 from ai_backend.features.local_data import LOCAL_NOTICE, local_profile
 from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
@@ -918,17 +918,15 @@ def dataset_workspace(
                 candidate = Path(value).expanduser().resolve() if value else None
                 options = await run.io_bound(region_options, candidate)
                 target = wanted if wanted in options else SEOUL
-                new_catalog = await run.io_bound(read_catalog, candidate, target)
+                definitions = await run.io_bound(read_definitions, candidate, target)
                 scanned = await run.io_bound(
                     list_datasets,
                     candidate,
                     output_dir,
                     region=target,
-                    catalog=new_catalog,
+                    catalog=definitions.catalog,
+                    recipes=definitions.recipes,
                     **horizon_args(),
-                )
-                loaded = await run.io_bound(
-                    load_custom_features, candidate, region=target
                 )
                 # 대여 입력은 서울 월 선택에만 필요하다. 독립적인 공유 자료는 계속 표시한다.
                 rental_counts = None
@@ -959,8 +957,8 @@ def dataset_workspace(
                 if request != reload_request:
                     return
                 connected_root = candidate
-                recipes = loaded
-                catalog = new_catalog
+                recipes = definitions.recipes
+                catalog = definitions.catalog
                 if remember:
                     path_unknown = False
                 if candidate and remember:
