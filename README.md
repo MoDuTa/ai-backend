@@ -4,6 +4,8 @@
 
 팀원과 코딩 에이전트가 수집·정제·학습 작업을 이어갈 때는 [작업 가이드](AGENTS.md)를 참고하세요.
 
+대전 타슈 모델 C를 인계받았다면 [대전 학습 인계 요약](docs/daejeon/QUICKSTART.md)부터 읽으세요. [환경 준비](docs/daejeon/README.md), [월별 생성](docs/daejeon/04-dataset.md), [첫 학습](docs/daejeon/05-training.md)을 따라 실행하고 [실험 진행표](docs/daejeon/08-experiments.md)에 결과를 기록하세요.
+
 ## 폴더 구조
 
 ```text
