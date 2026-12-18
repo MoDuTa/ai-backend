@@ -156,7 +156,42 @@ env.close()
 - 관측은 합집합 기준 `float32[N, 38]`입니다. E는 `ActionSpace.MILEAGE`, F는 `ActionSpace.JOINT`입니다. `action_masks()`는 현재 행동 선택에 사용합니다. 임의 표본이 마스크를 위반하면 해당 지점만 행동 0으로 바꾸고 `blocked_actions`와 `total_blocked_actions`에 기록합니다. 크기·자료형·번호 범위 오류는 실행 전에 거부합니다.
 - 보상은 직전 10분의 서울 점수입니다. `info`에서 `seoul`과 `by_center`의 원지표, 직전 결정에 참여한 `decision_active`, 다음 관측의 `active`와 `inactive` 사유를 구분합니다.
 - 144단계 후 `terminated=True`가 되며 다음 날 예측을 읽지 않고 0으로 채운 종료 관측을 반환합니다. `max_steps`를 더 짧게 지정하면 마지막에 `truncated=True`와 다음 상태의 관측을 반환합니다. 이후에는 다시 초기화합니다. 수량 보존 오류는 예외로 전파합니다.
-- `policy_spec()`과 `check_policy(spec)`은 고정 크기 정책의 열 순서, 대여소·센터 ID 순서와 행동 구성을 대조합니다. 모델 학습과 체크포인트 저장은 후속 단계입니다.
+- `policy_spec()`과 `check_policy(spec)`은 고정 크기 정책의 열 순서, 대여소·센터 ID 순서와 행동 구성을 대조합니다.
+
+## 모델 E 학습
+
+선택 그룹 `rl`에 Gymnasium과 PyTorch가 포함됩니다. Windows와 Linux에서는 CPU용 PyTorch를 설치합니다. [학습 함수](../../src/ai_backend/rebalancing/mileage_training.py)는 마일리지 전용 환경을 받아 [모델 E](../../src/ai_backend/rebalancing/mileage_model.py)와 갱신별 기록을 반환합니다. 결과는 현재 Python 프로세스 안에 남습니다. 체크포인트 저장과 재개는 16번에서 다룹니다.
+
+위 Gymnasium 예제에서 `layout`을 만든 다음 아래 코드로 학습합니다. `days`에는 **학습 날짜만** 넣습니다. 선택한 각 날짜를 미지급으로 한 번씩 실행해 활성 지점의 입력 평균·표준편차와 서울 보상의 제곱평균제곱근을 구합니다. 이 준비 단계는 학습 횟수에서 제외합니다. 입력과 예측기를 날짜별로 메모리에 보관하는 예제이므로 처음에는 하루만 사용하세요.
+
+```python
+import torch
+from ai_backend.rebalancing.mileage_training import train_mileage
+
+torch.set_num_threads(2)
+env = RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE)
+try:
+    model, reports = train_mileage(env, steps=288, seed=42, on_update=print)
+finally:
+    env.close()
+
+# 같은 학습일에 엔진 연결과 규칙 배차 위임을 확인한다.
+engine, fleet = routed_engine(
+    data[days[0]], predictors[days[0]], policy=model,
+    response=CitizenResponse(seed=42), mileage_seed=42,
+)
+for _ in range(144):
+    result = engine.step()
+    assert all(a.intervention is None for a in result.plan.decision.actions.values())
+
+print(reports[-1].actions, engine.balance.total)
+```
+
+- 매 10분마다 활성 지점의 38개 입력을 공통 정책망으로 처리합니다. 해당 지점과 같은 센터에 속한 활성 지점들의 평균 표현을 함께 사용합니다. 행동은 미지급·대여 100P·반납 100P 순서입니다. 학습 중에는 확률에 따라 표본을 뽑고 `model.decide()`는 허용 점수가 가장 높은 행동을 선택합니다.
+- 학습 단위는 전역 10분입니다. 서울 전체의 이점 추정값을 사용하고 정책 손실은 지점별 확률비에 PPO 제한을 적용한 뒤 시각별로 평균합니다. 비활성 지점은 정책 손실에서 제외합니다. 행동이 없는 시각도 할인 보상과 가치 학습에 포함합니다.
+- `PPOSettings` 기본값은 288단계 수집, 묶음당 48시각, 5회 반복, 학습률 0.0003, 할인율 0.99, GAE 계수 0.95, 확률비 제한 폭 0.2입니다. `steps`가 수집 크기의 배수가 아니면 마지막 묶음은 남은 단계만 사용합니다.
+- `Update.actions`는 활성 지점의 선택 건수입니다. 실제 승인액과 첫 실패 등은 `Update.seoul`에서 확인합니다. `clip_fraction`은 지점별 확률비가 제한 범위를 벗어난 비율입니다. 전역 변화는 공동 로그 확률비의 최솟값과 최댓값으로 기록합니다.
+- 예제의 과거 평균 예측과 모의 센터는 연결 검증용입니다. 정식 비교에서는 날짜별로 고정한 지도학습 예측기를 `build`에 주입하고 학습에서 제외한 날짜를 평가합니다.
 
 ## 서울 하루 입력과 수량 검증
 

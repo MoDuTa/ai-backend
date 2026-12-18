@@ -1,0 +1,258 @@
+"""모델 E의 CPU 단일 환경 PPO. 한 번의 전역 결정과 지점별 정책 손실을 구분한다."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from math import isfinite, sqrt
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from .engine import RewardTerms
+from .gym_env import RebalancingEnv
+from .mileage_model import SPACE, WIDTH, ActiveRows, MileageModel
+
+
+@dataclass(frozen=True)
+class PPOSettings:
+    rollout_steps: int = 288
+    batch_size: int = 48
+    epochs: int = 5
+    learning_rate: float = 0.0003
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    clip: float = 0.2
+
+    def __post_init__(self):
+        for size in (self.rollout_steps, self.batch_size, self.epochs):
+            if type(size) is not int or size < 1:
+                raise ValueError(
+                    "수집 단계·묶음 크기·갱신 횟수는 양의 정수여야 합니다."
+                )
+        if not (
+            0 <= self.gamma <= 1 and 0 <= self.gae_lambda <= 1 and 0 < self.clip < 1
+        ):
+            raise ValueError("할인율·GAE 계수·확률비 제한 범위를 확인하세요.")
+        if not isfinite(self.learning_rate) or self.learning_rate <= 0:
+            raise ValueError("학습률은 유한한 양수여야 합니다.")
+
+
+@dataclass(frozen=True)
+class Update:
+    steps: int
+    # 실제 선택된 활성 지점 수. 미지급, 대여 100P, 반납 100P 순서다.
+    actions: tuple[int, int, int]
+    seoul: RewardTerms
+    policy_loss: float
+    value_loss: float
+    clip_fraction: float
+    joint_log_ratio_min: float
+    joint_log_ratio_max: float
+
+
+@dataclass
+class _Step:
+    rows: ActiveRows
+    actions: Tensor
+    old_log_probs: Tensor
+    value: float
+    reward: float
+    # None이면 같은 날이 이어진다. 종료 시 0, 조기 중단 시 마지막 관측의 가치다.
+    boundary_value: float | None
+    terms: RewardTerms
+
+
+@torch.no_grad()
+def _calibrate(env: RebalancingEnv, model: MileageModel, seed: int) -> None:
+    """지급 없는 학습일만 한 번 돌며 통계를 고정한다. 비활성 슬롯과 평가일은 제외한다."""
+    sums = np.zeros(WIDTH, dtype=np.float64)
+    squares = np.zeros_like(sums)
+    count = steps = 0
+    reward_squares = 0.0
+    zeros = np.zeros(len(env.layout.station_ids), dtype=np.int64)
+    for i, day in enumerate(env.days):
+        obs, _ = env.reset(seed=seed + i, options={"day": day})
+        while True:
+            x = obs[env.current.active].astype(np.float64)
+            count += len(x)
+            sums += x.sum(axis=0)
+            squares += np.square(x).sum(axis=0)
+            obs, reward, done, truncated, _ = env.step(zeros)
+            reward_squares += reward**2
+            steps += 1
+            if done or truncated:
+                break
+    if not count:
+        raise ValueError("모델 E 학습일에 정책을 적용할 수 있는 지점이 없습니다.")
+    mean = sums / count
+    std = np.sqrt(np.maximum(squares / count - mean**2, 0))
+    model.mean.copy_(torch.from_numpy(mean))
+    model.scale.copy_(torch.from_numpy(np.where(std < 1e-6, 1, std)))
+    model.reward_scale.fill_(max(1.0, sqrt(reward_squares / steps)))
+
+
+@torch.no_grad()
+def _collect(env: RebalancingEnv, model: MileageModel, rng: torch.Generator) -> _Step:
+    city = env.current
+    rows = ActiveRows.from_city(city)
+    vector = np.zeros(len(city.active), dtype=np.int64)
+    if len(rows.features):
+        logs = model.log_probs(rows)
+        actions = torch.multinomial(logs.exp(), 1, generator=rng).squeeze(1)
+        chosen = logs.gather(1, actions[:, None]).squeeze(1)
+        vector[city.active] = actions.numpy()
+    else:
+        actions = torch.empty(0, dtype=torch.long)
+        chosen = torch.empty(0)
+    value = model.value(rows.features).item()
+    obs, reward, done, truncated, info = env.step(vector)
+    if info["blocked_actions"]:
+        raise RuntimeError("모델 E가 허용되지 않은 행동을 선택했습니다.")
+    boundary = 0.0 if done else None
+    if truncated:
+        # 조기 중단 직후 환경은 초기화를 요구한다. 반환된 관측에서 운영 행만 읽는다.
+        boundary = model.value(torch.from_numpy(obs[obs[:, 0] == 1])).item()
+    return _Step(
+        rows,
+        actions,
+        chosen,
+        value,
+        reward / model.reward_scale.item(),
+        boundary,
+        RewardTerms(**info["seoul"]),
+    )
+
+
+def _advantages(
+    steps: list[_Step], next_value: float, settings: PPOSettings
+) -> tuple[Tensor, Tensor]:
+    """할인 보상에는 중단 시점의 잔여 가치를 반영하되 다음 날의 이점은 넘기지 않는다."""
+    values = torch.tensor([s.value for s in steps], dtype=torch.float32)
+    advantages = torch.empty_like(values)
+    running = 0.0
+    for i in reversed(range(len(steps))):
+        step = steps[i]
+        if step.boundary_value is not None:
+            running, next_value = 0.0, step.boundary_value
+        delta = step.reward + settings.gamma * next_value - step.value
+        running = delta + settings.gamma * settings.gae_lambda * running
+        advantages[i] = running
+        next_value = step.value
+    targets = values + advantages
+    active = torch.tensor([bool(len(s.actions)) for s in steps])
+    valid = advantages[active]
+    if len(valid) > 1 and valid.std(unbiased=False) > 1e-8:
+        advantages = (advantages - valid.mean()) / valid.std(unbiased=False)
+    return advantages, targets
+
+
+def _surrogate(log_ratio: Tensor, advantage: Tensor, clip: float) -> tuple[Tensor, int]:
+    # 서울 전역의 확률을 곱하지 않는다. 시각별로 활성 지점의 PPO 손실을 평균한다.
+    ratios = log_ratio.exp()
+    if not torch.isfinite(ratios).all():
+        raise FloatingPointError("지점별 행동 확률비가 유한하지 않습니다.")
+    bounded = ratios.clamp(1 - clip, 1 + clip)
+    loss = -torch.minimum(ratios * advantage, bounded * advantage).mean()
+    return loss, int((ratios != bounded).sum())
+
+
+def _update(
+    model: MileageModel,
+    optimizer: torch.optim.Optimizer,
+    steps: list[_Step],
+    next_value: float,
+    settings: PPOSettings,
+    rng: torch.Generator,
+) -> Update:
+    advantages, targets = _advantages(steps, next_value, settings)
+    policy_losses, value_losses, joint = [], [], []
+    clipped = 0
+    counts = torch.bincount(
+        torch.cat([s.actions for s in steps]), minlength=SPACE.width
+    )
+    for _ in range(settings.epochs):
+        order = torch.randperm(len(steps), generator=rng).tolist()
+        for start in range(0, len(order), settings.batch_size):
+            # 지점 대신 결정 시각을 섞어 각 센터의 동시 관측을 온전히 보존한다.
+            actor, critic = [], []
+            for i in order[start : start + settings.batch_size]:
+                step = steps[i]
+                critic.append((model.value(step.rows.features) - targets[i]).square())
+                if not len(step.actions):
+                    continue
+                logs = model.log_probs(step.rows)
+                chosen = logs.gather(1, step.actions[:, None]).squeeze(1)
+                delta = chosen - step.old_log_probs
+                term, blocked = _surrogate(delta, advantages[i], settings.clip)
+                actor.append(term)
+                clipped += blocked
+                joint.append(delta.detach().double().sum().item())
+            value_loss = torch.stack(critic).mean()
+            policy_loss = torch.stack(actor).mean() if actor else torch.zeros(())
+            loss = policy_loss + 0.5 * value_loss
+            if not torch.isfinite(loss):
+                raise FloatingPointError("모델 E 손실이 유한하지 않습니다.")
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), 0.5, error_if_nonfinite=True
+            )
+            optimizer.step()
+            if actor:
+                policy_losses.append(policy_loss.item())
+            value_losses.append(value_loss.item())
+    return Update(
+        len(steps),
+        tuple(counts.tolist()),
+        RewardTerms.total(s.terms for s in steps),
+        float(np.mean(policy_losses)) if policy_losses else 0.0,
+        float(np.mean(value_losses)),
+        clipped / max(1, int(counts.sum()) * settings.epochs),
+        min(joint, default=0.0),
+        max(joint, default=0.0),
+    )
+
+
+def train_mileage(
+    env: RebalancingEnv,
+    *,
+    steps: int = 288,
+    seed: int = 42,
+    settings: PPOSettings = PPOSettings(),
+    on_update: Callable[[Update], None] | None = None,
+) -> tuple[MileageModel, list[Update]]:
+    """학습 날짜만 담은 E 환경을 받는다. 결과 모델은 엔진의 policy로 바로 쓸 수 있다."""
+    if env.space is not SPACE:
+        raise ValueError("모델 E는 마일리지 전용 환경에서만 학습합니다.")
+    if type(steps) is not int or steps < 1 or type(seed) is not int or seed < 0:
+        raise ValueError("학습 단계는 양의 정수, 시드는 음이 아닌 정수여야 합니다.")
+    rng = torch.Generator().manual_seed(seed)
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(seed)
+        model = MileageModel(env.layout, env.holidays)
+    _calibrate(env, model, seed)
+    optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate)
+    reports = []
+    remaining = steps
+    env.reset(seed=seed)
+    while remaining:
+        samples = []
+        for _ in range(min(settings.rollout_steps, remaining)):
+            sample = _collect(env, model, rng)
+            samples.append(sample)
+            remaining -= 1
+            if sample.boundary_value is not None and remaining:
+                env.reset()
+        next_value = samples[-1].boundary_value
+        if next_value is None:
+            with torch.no_grad():
+                next_value = model.value(
+                    ActiveRows.from_city(env.current).features
+                ).item()
+        report = _update(model, optimizer, samples, next_value, settings, rng)
+        reports.append(report)
+        if on_update is not None:
+            on_update(report)
+    if not any(sum(report.actions) for report in reports):
+        raise ValueError("수집한 단계에 활성 지점이 없습니다. 학습 구간을 늘리세요.")
+    return model.eval(), reports

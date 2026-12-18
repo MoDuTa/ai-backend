@@ -46,7 +46,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self.layout = layout
         self.space = ActionSpace(space)
         self._make_engine = make_engine
-        self._holidays = frozenset(holidays)
+        self.holidays = frozenset(holidays)
         self._max_steps = max_steps
         self._city: CityObservation | None = None
         self._engine: SimulationEngine | None = None
@@ -76,18 +76,20 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
                 "정책의 관측 열, 대여소·센터 슬롯 또는 행동 구성이 다릅니다."
             )
 
-    def _current(self) -> CityObservation:
+    @property
+    def current(self) -> CityObservation:
+        """정책이 현재 시점의 센터 연결과 활성 슬롯을 같은 순서로 읽는다."""
         if self._city is None:
             raise gym.error.ResetNeeded("먼저 reset()으로 하루를 시작하세요.")
         return self._city
 
     def action_masks(self) -> np.ndarray:
         """현재 관측과 같은 순서로 펼친 3N 또는 9N개의 허용 여부."""
-        return self.space.masks(self._current())
+        return self.space.masks(self.current)
 
     def _observe(self, engine: SimulationEngine) -> CityObservation:
         return encode_observation(
-            engine.observe(), layout=self.layout, holidays=self._holidays
+            engine.observe(), layout=self.layout, holidays=self.holidays
         )
 
     def _info(self, city: CityObservation | None, blocked: int) -> dict:
@@ -130,7 +132,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         return city.joined(), self._info(city, 0)
 
     def step(self, action: np.ndarray):
-        current = self._current()
+        current = self.current
         actions, blocked = self.space.decode_masked(current, action)
         assert self._engine is not None
         # 무결성 오류가 발생한 구간은 다시 진행하지 않는다. 예외는 호출자에게 전달한다.
