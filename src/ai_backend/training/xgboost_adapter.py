@@ -126,6 +126,7 @@ def xgboost_scoring(
     threads: int,
     *,
     verify_categories: bool = True,
+    tree_limit: int = 0,
 ) -> ScoringFeatures:
     models_by_dtype = {}
     for target, model in models.items():
@@ -188,7 +189,10 @@ def xgboost_scoring(
                 frame = categorical_frame(batch, columns, typed)
                 matrix = xgb.DMatrix(frame, enable_categorical=True, nthread=threads)
                 predictions.update(
-                    {key: model.predict(matrix) for key, model in group.items()}
+                    {
+                        key: model.predict(matrix, iteration_range=(0, tree_limit))
+                        for key, model in group.items()
+                    }
                 )
         except xgb.core.XGBoostError as exc:
             raise ValueError(f"XGBoost 예측을 실행할 수 없습니다. {exc}") from exc

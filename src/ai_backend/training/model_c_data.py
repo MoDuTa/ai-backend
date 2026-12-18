@@ -18,6 +18,7 @@ from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     ESTIMATED_TARGET_BASIS,
+    LEGACY_ESTIMATED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
@@ -31,7 +32,8 @@ TARGET_BASIS_LABELS = {
     **daejeon_policy.LABELS,
     RECORDED_TARGET_BASIS: "기록된 10분 집계만 사용",
     CONFIRMED_TARGET_BASIS: "운영·수집이 확인된 구간 사용",
-    ESTIMATED_TARGET_BASIS: "기록된 집계 + 확인·추정 0건 포함 (v1)",
+    LEGACY_ESTIMATED_TARGET_BASIS: "기록된 집계 + 확인·추정 0건 포함 (v1, 재생성 필요)",
+    ESTIMATED_TARGET_BASIS: "기록된 집계 + 확인·추정 0건 포함 (v2, 기간 경계 적용)",
 }
 
 
@@ -132,6 +134,8 @@ def validate_target_basis(
             for basis, group in by_basis.items()
         )
         raise ValueError(f"정답 기준이 다른 월은 함께 실행할 수 없습니다. {details}")
+    if LEGACY_ESTIMATED_TARGET_BASIS in by_basis:
+        raise ValueError("추정 0건 v1 학습셋은 기간 경계 검사를 위해 v2로 다시 생성하세요.")
     return next(iter(by_basis))
 
 
@@ -237,11 +241,30 @@ def stage_month(
     elif markers & existing:
         raise ValueError(f"{month} 대전 정답 정책과 가중치 열이 일치하지 않습니다.")
     values = [*target_cols, *sorted(markers & existing)]
+    seoul_markers = {f"last_estimate_{lo}_{hi}" for lo, hi in horizon.intervals}
+    guarded = basis == ESTIMATED_TARGET_BASIS
+    if basis == LEGACY_ESTIMATED_TARGET_BASIS or (guarded and not seoul_markers <= existing):
+        raise ValueError(f"{month} 추정 0건 기간 경계 검사용 정답을 다시 생성하세요.")
+    if not guarded and seoul_markers & existing:
+        raise ValueError(f"{month} 추정 0건 정답과 manifest.json의 기준이 다릅니다.")
+
+    # 정답 구간은 [시작, 끝)이므로 끝이 다음 기간의 첫 시각과 같아도 유효하다.
+    # 기간 마지막 날 23:20에는 0~30분만 남기고 30~60분부터는 NULL로 둔다.
     boundary = datetime.combine(cutoff, time.min)
-    observations = ", ".join(
-        f"CASE WHEN f.prediction_at_kst <= ?::TIMESTAMP THEN y.{name} END AS {name}"
-        for name in values
-    )
+    # 각 구간의 마지막 추정 칸이 참조한 4주 뒤 시각도 같은 분할 안에 있어야 한다.
+    # 경계에 걸린 구간만 제외하고 같은 행의 다른 구간과 실측 0건은 보존한다.
+    params = []
+    expressions = []
+    for name in values:
+        minutes = int(name.rsplit("_", 1)[1])
+        condition = "f.prediction_at_kst <= ?::TIMESTAMP"
+        params.append(boundary - timedelta(minutes=minutes))
+        if guarded:
+            marker = "y.last_estimate_" + name.split("_", 2)[2]
+            condition += f" AND ({marker} IS NULL OR {marker} < ?::TIMESTAMP)"
+            params.append(boundary - timedelta(weeks=4))
+        expressions.append(f"CASE WHEN {condition} THEN y.{name} END AS {name}")
+    observations = ", ".join(expressions)
     has_label = " OR ".join(f"{name} IS NOT NULL" for name in target_cols)
     db.sql(
         f"""
@@ -254,7 +277,7 @@ def stage_month(
         SELECT * FROM masked WHERE {has_label}
         """,
         params=[
-            *(boundary - timedelta(minutes=int(name.rsplit("_", 1)[1])) for name in values),
+            *params,
             str(features),
             str(targets),
             f"{month}-01",

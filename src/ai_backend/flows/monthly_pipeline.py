@@ -22,6 +22,7 @@ from ai_backend.features.monthly_inputs import (
     find_month_inputs,
 )
 from ai_backend.features.monthly_quality import read_quality, read_report
+from ai_backend.features.profile_versions import GRID_GROUPS, WEATHER_POLICY
 from ai_backend.features.regions import (
     DAEJEON,
     SEOUL,
@@ -30,10 +31,38 @@ from ai_backend.features.regions import (
 )
 from ai_backend.features.registry import DAEJEON_PROFILE, DAEJEON_PROFILE_BASIS
 from ai_backend.flows.seoul_preparation import prepare_seoul_inputs
+from ai_backend.preprocessing.neighbor_usage_nd import nd_metadata
+from ai_backend.preprocessing.rental_profile_pf import pf_metadata
 from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import ESTIMATED_TARGET_BASIS
 from ai_backend.training.model_c_data import manifest_target_basis
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
+
+
+def verified_dataset_id(folder: Path, manifest: dict) -> str:
+    """정책 검사를 마친 월과 구버전 게시 재시도에서 동일하게 파일 무결성을 확인한다."""
+    month = folder.name
+    quality = read_quality(folder / "quality.json", preserve_io=True)
+    files = (folder / "features.parquet", folder / "targets.parquet")
+    if not quality or not all(path.is_file() for path in files):
+        raise ValueError(
+            f"{month} 학습셋 파일 또는 품질 기록이 불완전합니다. {folder}"
+        )
+    versions = file_versions(files)
+    dataset_id = dataset_checksum(files)
+    rows = tuple(pq.read_metadata(path).num_rows for path in files)
+    if (
+        dataset_id != manifest.get("dataset_id")
+        or dataset_id != quality["dataset_id"]
+        or rows != (manifest.get("feature_rows"), manifest.get("target_rows"))
+        or rows != (quality.get("feature_rows"), quality.get("target_rows"))
+        or not all(rows)
+        or file_versions(files) != versions
+    ):
+        raise ValueError(
+            f"{month} 학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다."
+        )
+    return dataset_id
 
 
 @dataclass(frozen=True)
@@ -156,6 +185,10 @@ class MonthlyPipeline:
                 f"{month} 기존 학습셋의 추정 0건 포함 여부가 요청과 다릅니다."
             )
         release = DAEJEON_PRESSURE_RELEASE if self.region == DAEJEON else PRESSURE_RELEASE
+        if self.region == SEOUL and set(GRID_GROUPS).intersection(self.features):
+            fallback = manifest.get("weather_fallback")
+            if not isinstance(fallback, dict) or fallback.get("policy") != WEATHER_POLICY:
+                raise ValueError(f"{month} 기존 학습셋의 인접 격자 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
         if (
             self.region == DAEJEON
             and {"weather", "precipitation"}.intersection(self.features)
@@ -174,6 +207,14 @@ class MonthlyPipeline:
         self._check_manifest(month, manifest)
         drive = self.drive
         inputs = self._inputs(month)
+        if self.region == SEOUL:
+            nd = nd_metadata(self.features, inputs.files)
+            if nd and manifest.get("neighbor_nd") != nd:
+                raise ValueError(f"{month} 기존 학습셋의 N-D 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
+            if "usual_pf" in self.features and manifest.get("usual_pf") != pf_metadata(
+                inputs.files["usual_pf"], inputs.start
+            ):
+                raise ValueError(f"{month} 기존 학습셋의 P-F 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
         paths = inputs.dataset_source_paths(
             self.features, include_estimated_zeros=self.include_estimated_zeros
         )
@@ -245,27 +286,7 @@ class MonthlyPipeline:
         folder = self.folder(month)
         manifest = read_report(folder / "manifest.json", preserve_io=True)
         self._check_manifest(month, manifest)
-        quality = read_quality(folder / "quality.json", preserve_io=True)
-        files = (folder / "features.parquet", folder / "targets.parquet")
-        if not quality or not all(path.is_file() for path in files):
-            raise ValueError(
-                f"{month} 학습셋 파일 또는 품질 기록이 불완전합니다. {folder}"
-            )
-        versions = file_versions(files)
-        dataset_id = dataset_checksum(files)
-        rows = tuple(pq.read_metadata(path).num_rows for path in files)
-        if (
-            dataset_id != manifest.get("dataset_id")
-            or dataset_id != quality["dataset_id"]
-            or rows != (manifest.get("feature_rows"), manifest.get("target_rows"))
-            or rows != (quality.get("feature_rows"), quality.get("target_rows"))
-            or not all(rows)
-            or file_versions(files) != versions
-        ):
-            raise ValueError(
-                f"{month} 학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다."
-            )
-        return dataset_id
+        return verified_dataset_id(folder, manifest)
 
     def publish(self, month: str, dataset_id: str) -> Path:
         return publish_monthly_dataset(

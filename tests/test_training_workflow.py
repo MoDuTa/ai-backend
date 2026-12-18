@@ -1,5 +1,6 @@
 import asyncio
 import errno
+import gzip
 import json
 from contextlib import contextmanager
 from dataclasses import replace
@@ -25,6 +26,7 @@ from ai_backend.features.registry import (
     RENTAL_COUNTS,
     STATION_SNAPSHOTS,
     TARGET_EVIDENCE_FILES,
+    WEATHER_FILES,
 )
 from ai_backend.flows import training_pipeline, workflow_state
 from ai_backend.flows.workflow_state import (
@@ -465,7 +467,26 @@ def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
         np.testing.assert_array_equal(before[target], after[target])
 
 
-def test_finished_v1_workflow_can_retry_publication_only(tmp_path, monkeypatch):
+def _convert_to_v1_bundle(folder):
+    # 실제 모델 네 개와 지표를 유지하면서 이전 버전의 저장 형식을 재현한다.
+    for name in ("manifest.json", "metrics.json", "run.json"):
+        path = folder / name
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if name == "run.json":
+            params = raw["mlflow"]["params"]
+            params.pop("max_minutes")
+            params.pop("model_count")
+        else:
+            raw.pop("max_minutes")
+            if name == "manifest.json":
+                raw["scoring_version"] = "model-c-flow-v1"
+            else:
+                raw["comparison_context"]["scoring_version"] = "model-c-flow-v1"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+
+
+@pytest.fixture
+def prepared_workflow(tmp_path, monkeypatch):
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     drive = tmp_path / "drive"
     write_workflow_inputs(drive)
@@ -491,24 +512,52 @@ def test_finished_v1_workflow_can_retry_publication_only(tmp_path, monkeypatch):
         training_pipeline.prepare_month.fn(job, request, month)
         training_pipeline.generate_month.fn(job, request, month)
         datasets[month] = training_pipeline.verify_month.fn(job, request, month)
+    return job, request, datasets
+
+
+def test_legacy_request_reuses_v2_after_final_progress_failure(prepared_workflow, monkeypatch):
+    job, request, datasets = prepared_workflow
+    record = job.read()
+    del record["scoring_version"]
+    job.write(record)
+    folder = Path(request.models) / job.model_id
+    update_step = WorkflowRecord.update_step
+
+    def fail_last_progress(self, key, **values):
+        if key == "train" and "status" not in values and folder.is_dir():
+            raise OSError("마지막 진행 기록 실패")
+        update_step(self, key, **values)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkflowRecord, "update_step", fail_last_progress)
+        with pytest.raises(OSError, match="마지막 진행 기록 실패"):
+            training_pipeline.train_workflow_model.fn(job, request, datasets)
+    assert job.read()["steps"]["train"]["status"] == "failed"
+    assert read_model_run(folder, "로컬").manifest["scoring_version"] == "model-c-flow-v2"
+    monkeypatch.setattr(
+        training_pipeline, "train_model_c", lambda *a, **k: pytest.fail("재학습")
+    )
+    with pytest.raises(ValueError, match="데이터 버전"):
+        training_pipeline.train_workflow_model.fn(
+            job, request, {**datasets, "2024-05": "changed"}
+        )
+    assert job.read()["steps"]["train"]["status"] == "failed"
+    training_pipeline.train_workflow_model.fn(job, request, datasets)
+    step = job.read()["steps"]["train"]
+    assert step["status"] == "reused"
+    assert step["message"] == job.model_id
+    result = training_pipeline.validate_and_publish.fn(job, request, datasets)
+    assert Path(result).is_dir()
+    assert job.read()["steps"]["train"] == step
+
+
+def test_finished_v1_workflow_can_retry_publication_only(prepared_workflow, monkeypatch):
+    job, request, datasets = prepared_workflow
+    drive = Path(request.drive)
     training_pipeline.train_workflow_model.fn(job, request, datasets)
 
-    # 실제 모델 네 개와 지표를 유지하면서 이전 버전의 저장 형식을 재현한다.
     folder = Path(request.models) / job.model_id
-    for name in ("manifest.json", "metrics.json", "run.json"):
-        path = folder / name
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if name == "run.json":
-            params = raw["mlflow"]["params"]
-            params.pop("max_minutes")
-            params.pop("model_count")
-        else:
-            raw.pop("max_minutes")
-            if name == "manifest.json":
-                raw["scoring_version"] = "model-c-flow-v1"
-            else:
-                raw["comparison_context"]["scoring_version"] = "model-c-flow-v1"
-        path.write_text(json.dumps(raw), encoding="utf-8")
+    _convert_to_v1_bundle(folder)
 
     # 새 실행의 판본만 v1으로 바꿔서는 게시할 수 없다.
     with pytest.raises(ValueError, match="평가 기준"):
@@ -519,8 +568,10 @@ def test_finished_v1_workflow_can_retry_publication_only(tmp_path, monkeypatch):
     monkeypatch.setattr(
         training_pipeline, "train_model_c", lambda *a, **k: pytest.fail("재학습")
     )
-    for invalid in ({"status": "pending"}, {"message": "another-run"}):
+    for invalid in ({"status": "pending"}, {"status": "failed"}, {"message": "another-run"}):
         job.update_step("train", **invalid)
+        with pytest.raises(ValueError, match="평가 기준"):
+            training_pipeline.train_workflow_model.fn(job, request, datasets)
         with pytest.raises(ValueError, match="평가 기준"):
             training_pipeline.validate_and_publish.fn(job, request, datasets)
         job.write(record)
@@ -802,3 +853,171 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
             assert button.enabled
 
     asyncio.run(check_screen())
+
+
+@pytest.fixture
+def weather_publication(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    weather = drive / WEATHER_FILES.format(year=2024)
+    weather.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(weather, "wt", encoding="utf-8") as stream:
+        stream.write(
+            "observed_at_kst,nx,ny,temperature_c,precipitation_1h_mm,relative_humidity_pct,wind_speed_ms\n"
+            "2024-05-06T06:00:00+09:00,60,127,8.5,0,62,1.2\n"
+            "2024-06-06T06:00:00+09:00,60,127,9.5,0,62,1.2\n"
+        )
+    with monkeypatch.context() as old:
+        old.setattr("ai_backend.features.dataset_catalog.policy_suffix", lambda _: "")
+        job = create_workflow(
+            tmp_path / "jobs",
+            WorkflowRequest(
+                str(drive), str(tmp_path / "sets"), str(tmp_path / "models"),
+                str(tmp_path / "tracking"), ("2024-05",), "2024-06", "2024-06",
+                ("weather",), True, rounds=2, settings={"num_threads": 1},
+            ),
+        )
+        request = WorkflowRequest(**job.read()["request"])
+        original_profile = request.profile
+        datasets = {}
+        for month in ("2024-05", "2024-06"):
+            training_pipeline.prepare_month.fn(job, request, month)
+            training_pipeline.generate_month.fn(job, request, month)
+            datasets[month] = training_pipeline.verify_month.fn(job, request, month)
+            training_pipeline.share_month.fn(job, request, month, datasets[month])
+        training_pipeline.train_workflow_model.fn(job, request, datasets)
+
+    assert request.profile != original_profile
+    monkeypatch.setattr(training_pipeline, "flow_run", SimpleNamespace(id="retry"))
+    monkeypatch.setattr(
+        training_pipeline, "validate_and_publish", training_pipeline.validate_and_publish.fn
+    )
+    for name in ("prepare_month", "generate_month", "share_month", "train_workflow_model"):
+        monkeypatch.setattr(training_pipeline, name, lambda *a: pytest.fail("게시 외 단계 실행"))
+
+    def retry():
+        return training_pipeline.training_workflow.fn(str(job.root), job.id)
+
+    return job, request, datasets, retry
+
+
+def test_weather_profile_change_retries_publication_only(weather_publication):
+    job, request, _, retry = weather_publication
+    saved = job.read()
+    drive = Path(request.drive)
+    published = drive / "models" / "lightgbm" / job.model_id
+    job.update_step("train", message="another-run")
+    with pytest.raises(ValueError, match="학습을 완료한 기록"):
+        retry()
+    job.write(saved)
+    job.update_step("quality:2024-05", message="different")
+    with pytest.raises(ValueError, match="품질 확인 기록"):
+        retry()
+    assert not published.exists()
+    job.write(saved)
+    retry()
+    assert published.is_dir()
+    assert job.read()["steps"]["train"] == saved["steps"]["train"]
+    assert not (request.dataset_root / request.profile).exists()
+    assert not (drive / "training_sets" / request.profile).exists()
+
+
+def test_weather_publication_allows_only_matching_tuning_history(weather_publication):
+    job, request, datasets, retry = weather_publication
+    published = Path(request.drive) / "models" / "lightgbm" / job.model_id
+    path = Path(request.models) / job.model_id / "manifest.json"
+    original = path.read_bytes()
+    manifest = json.loads(original)
+    job.update(request=replace(request, tuning_trials=2).to_record())
+    job.update_step(
+        "tune", status="completed", best_trial=0, datasets=datasets,
+        training_settings=manifest["training_settings"],
+    )
+    legacy = job.read()
+    # 출처가 한쪽에만 남거나 양쪽이 서로 다른 경우는 게시하지 않는다.
+    first = {"trial_number": 0}
+    for step_origin, model_origin in ((first, None), (None, first), (first, {"trial_number": 1})):
+        job.write(legacy)
+        if step_origin is not None:
+            job.update_step("tune", tuning_origin=step_origin)
+        if model_origin is not None:
+            path.write_text(json.dumps({**manifest, "tuning_origin": model_origin}), encoding="utf-8")
+        with pytest.raises(ValueError, match="이전 튜닝 결과"):
+            retry()
+        path.write_bytes(original)
+    assert not published.exists()
+
+    # 구형 기록도 선택된 설정이 저장된 모델과 일치해야 한다.
+    job.write(legacy)
+    job.update_step("tune", training_settings={**manifest["training_settings"], "rounds": 3})
+    with pytest.raises(ValueError, match="요청 설정"):
+        retry()
+    assert not published.exists()
+    job.write(legacy)
+    retry()
+    assert published.is_dir()
+    assert job.read()["steps"]["tune"] == legacy["steps"]["tune"]
+
+
+def test_old_estimated_zero_publication_requires_new_dataset(weather_publication):
+    job, request, _, retry = weather_publication
+    job.update(request=replace(request, include_estimated_zeros=True).to_record())
+    path = Path(request.models) / job.model_id / "manifest.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["profile"] += "-estimated_zero_v1"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="추정 0건 v1.*v2"):
+        retry()
+    assert not (Path(request.drive) / "models" / "lightgbm" / job.model_id).exists()
+
+
+@pytest.mark.parametrize(
+    "legacy,interruption", [(False, "running"), (False, "failed"), (True, "running")]
+)
+def test_weather_publication_after_interrupted_train_checkpoint(
+    weather_publication, legacy, interruption
+):
+    job, request, _, retry = weather_publication
+    folder = Path(request.models) / job.model_id
+    if legacy:
+        _convert_to_v1_bundle(folder)
+        record = job.read()
+        del record["scoring_version"]
+        job.write(record)
+    published = Path(request.drive) / "models" / "lightgbm" / job.model_id
+    for status in (("pending", "failed") if legacy else ("pending",)):
+        job.update_step("train", status=status, message="")
+        with pytest.raises(ValueError, match="학습을 완료한 기록"):
+            retry()
+
+    # 마지막 진행률을 기록한 뒤 run_stage가 완료를 기록하기 직전에 중단됐다.
+    job.update_step("train", status=interruption, message="4/4 모델 저장", seconds=None)
+    interrupted = job.read()["steps"]["train"]
+    for filename, field, expected in (
+        ("manifest.json", "run_id", "요청 설정"),
+        ("manifest.json", "datasets", "데이터 버전"),
+        ("run.json", "status", "MLflow"),
+    ):
+        path = folder / filename
+        original = path.read_bytes()
+        record = json.loads(original)
+        if field == "run_id":
+            record["run_id"] = "another-run"
+        elif field == "datasets":
+            record["datasets"][0]["sha256"] = "changed"
+        else:
+            record["mlflow"]["info"]["status"] = "RUNNING"
+        path.write_text(json.dumps(record), encoding="utf-8")
+        with pytest.raises(ValueError, match=expected):
+            retry()
+        assert job.read()["steps"]["train"] == interrupted
+        assert not published.exists()
+        path.write_bytes(original)
+
+    retry()
+    assert published.is_dir()
+    assert job.read()["steps"]["train"] == {
+        **interrupted, "status": "reused", "message": job.model_id,
+    }
+    assert not (request.dataset_root / request.profile).exists()

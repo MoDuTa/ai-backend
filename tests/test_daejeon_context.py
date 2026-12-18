@@ -24,6 +24,17 @@ from ai_backend.features.registry import (
 from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 
 
+def test_regional_profiles_keep_their_own_weather_and_target_rules():
+    groups = ("pressure", "weather")
+    seoul = feature_profile(groups, region="seoul", include_estimated_zeros=True)
+    daejeon = feature_profile(groups, region="daejeon", station_identity=True, target_policy="C")
+    assert seoul.endswith("-wx2-pa1-estimated_zero_v2")
+    assert daejeon.endswith("-id_v1-daejeon_c_v1")
+    assert "-wx2" not in daejeon and "-pa1" not in daejeon
+    assert set(profile_keys(seoul)) == set(profile_keys(daejeon)) == set(groups)
+    assert feature_profile(groups, station_identity=True, target_policy="C") == daejeon
+
+
 def test_full_profile_round_trip():
     groups = tuple(DAEJEON_LABELS)
 
@@ -200,6 +211,7 @@ def test_month_context(drive, tmp_path):
         (plan.folder(MONTH) / "manifest.json").read_text(encoding="utf8")
     )
     assert manifest["pressure_release"]["station_id"] == 133
+    assert "fallback" not in manifest["pressure_release"]
     assert manifest["rental_profile"]["basis"] == DAEJEON_PROFILE_BASIS
     with pytest.raises(ValueError, match="평소 이용량 B"):
         plan.matching_sources(

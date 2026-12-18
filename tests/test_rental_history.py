@@ -42,7 +42,6 @@ def response(rows, total=None, at=HOUR + timedelta(minutes=12)):
 @pytest.fixture(autouse=True)
 def key(monkeypatch):
     monkeypatch.setenv("SEOUL_API_KEY", "test")
-    monkeypatch.setenv("SEOUL_RENTAL_HTTPS_PORT", "443")
 
 
 def test_pages_and_safe_fields(monkeypatch):
@@ -59,7 +58,7 @@ def test_pages_and_safe_fields(monkeypatch):
     monkeypatch.setattr(trips, "fetch", read)
     pages = trips.rental_pages(HOUR)
     assert all(
-        url.startswith("https://openapi.seoul.go.kr:443/test/json/") for url in calls
+        url.startswith("http://openapi.seoul.go.kr:8088/test/json/") for url in calls
     )
     assert calls[0].endswith("/tbCycleRentData/1/1000/2026-12-16/22")
     assert calls[1].endswith("/1001/2000/2026-12-16/22")
@@ -184,17 +183,35 @@ def test_partial_failure_never_creates_empty_success_file(tmp_path, monkeypatch)
     assert report["failed"] == [{"key": planned[0][0], "error": "network"}]
 
 
-@pytest.mark.parametrize("port", ["", "0", "65536", "443@other", "４４３"])
-def test_rental_history_requires_configured_tls_before_key_lookup(monkeypatch, port):
-    monkeypatch.setenv("SEOUL_RENTAL_HTTPS_PORT", port)
-    monkeypatch.setattr(trips, "api_key", lambda name: pytest.fail("key read"))
-    with pytest.raises(SourceError, match="SEOUL_RENTAL_HTTPS_PORT"):
+def test_rental_history_requires_api_key_before_request(monkeypatch):
+    monkeypatch.delenv("SEOUL_API_KEY")
+    monkeypatch.setattr(trips, "fetch", lambda *args: pytest.fail("unexpected request"))
+    with pytest.raises(SourceError, match="SEOUL_API_KEY"):
         trips.rental_pages(HOUR)
+
+
+def test_rental_error_does_not_log_echoed_request(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SEOUL_API_KEY", "private-token")
+
+    def echo_request(url, open_url):
+        page = response([])
+        page["response"] = {"RESULT": {"CODE": "ERROR-500 " + url, "MESSAGE": url}}
+        return page
+
+    monkeypatch.setattr(trips, "fetch", echo_request)
+    planned = [next(trips.rental_tasks(HOUR))]
+    assert not realtime.collect_plan(
+        "rental_history", HOUR, tmp_path, set(), planned, sleep=lambda delay: None
+    )
+    report = next((tmp_path / "metadata").rglob("*.json")).read_text(encoding="utf8")
+    captured = capsys.readouterr()
+    assert "private-token" not in report + captured.out + captured.err
+    assert json.loads(report)["failed"][0]["error"] == "tbCycleRentData 응답 코드 오류"
 
 
 def test_rental_history_does_not_follow_redirects(monkeypatch):
     def redirect(url, open_url):
-        assert url.startswith("https://")
+        assert url.startswith("http://openapi.seoul.go.kr:8088/")
         (handler,) = [
             h for h in open_url.__self__.handlers if isinstance(h, trips.NoRedirect)
         ]

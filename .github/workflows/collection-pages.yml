@@ -21,10 +21,7 @@ permissions: {}
 
 # 자동 게시가 들어와도 대기 중인 과거 날짜 재집계 요청을 유지한다.
 concurrency:
-  # 작업이 생략돼도 workflow_run은 도착한다. 보류된 회차는 공용 큐에 넣지 않는다.
-  group: >-
-    ${{ github.event.workflow_run.display_title == '서울 대여이력 수집 보류 (HTTPS 미설정)'
-        && format('collection-pages-skip-{0}', github.run_id) || 'collection-pages' }}
+  group: collection-pages
   queue: max
   cancel-in-progress: false
 
@@ -34,7 +31,6 @@ jobs:
       github.ref == 'refs/heads/develop' &&
       (github.event_name != 'workflow_run' ||
         (github.event.workflow_run.head_repository.full_name == github.repository &&
-         github.event.workflow_run.display_title != '서울 대여이력 수집 보류 (HTTPS 미설정)' &&
          (github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch')))
     runs-on: ubuntu-latest
     timeout-minutes: 25

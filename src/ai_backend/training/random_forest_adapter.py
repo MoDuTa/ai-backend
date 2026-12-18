@@ -42,6 +42,8 @@ def random_forest_scoring(
     count: int,
     models: dict[str, RandomForestRegressor],
     threads: int,
+    *,
+    tree_limit: int = 0,
 ) -> ScoringFeatures:
     # 예측 스레드 설정만 분리하고 학습된 트리는 공유한다.
     predictors = {}
@@ -49,6 +51,8 @@ def random_forest_scoring(
         if model.n_features_in_ != count:
             raise ValueError("Random Forest 모델의 입력 피처 수가 일치하지 않습니다.")
         predictors[target] = copy(model).set_params(n_jobs=threads)
+        if tree_limit:
+            predictors[target].estimators_ = model.estimators_[:tree_limit]
 
     def predict(batch: pa.RecordBatch) -> dict[str, np.ndarray]:
         matrix = feature_batch(batch, count)

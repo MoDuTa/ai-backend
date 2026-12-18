@@ -317,6 +317,7 @@ def test_dashboard_daejeon_evaluation_only_offers_matching_months(
             await user.should_see("대전은 NASA", retries=50)
             user.find(kind=ui.tab, content="성능 검증").click()
             await user.should_see("대전 · 조회된 모델 1개", retries=50)
+            await user.should_not_see("서울 Q04 · 공통 평가")
             user.find(kind=ui.button, content="LightGBM · 타슈 실험").click()
             [first] = user.find(marker="evaluation-start-month").elements
             [kind] = user.find(marker="evaluation-kind").elements
@@ -332,6 +333,7 @@ def test_dashboard_daejeon_evaluation_only_offers_matching_months(
             with user:
                 area_select.set_value("seoul")
             await user.should_see("서울 · 조회된 모델 0개", retries=50)
+            await user.should_see("서울 Q04 · 공통 평가", retries=50)
             await user.should_not_see("타슈 실험")
 
     asyncio.run(interact())

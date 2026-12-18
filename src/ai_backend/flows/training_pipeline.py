@@ -19,9 +19,16 @@ from prefect.settings import (
     temporary_settings,
 )
 
+from ai_backend.features.dataset_catalog import unversioned_feature_profile
 from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.profile_versions import (
+    LEGACY_ESTIMATED_SUFFIX,
+    LEGACY_ESTIMATED_TARGET_BASIS,
+    LEGACY_NOTICE,
+)
 from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
+from ai_backend.flows.monthly_pipeline import verified_dataset_id
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
@@ -147,6 +154,23 @@ def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) ->
     run_stage(job, f"dataset:{month}", work)
 
 
+def _checked_dataset_id(request: WorkflowRequest, month: str) -> str:
+    folder = request.monthly.output / request.profile / month
+    manifest = read_report(folder / "manifest.json", preserve_io=True)
+    if (
+        manifest.get("region", SEOUL) != SEOUL
+        or manifest.get("max_minutes", 60) != request.max_minutes
+        or (
+            request.max_minutes == 120
+            and manifest.get("target_columns") != list(request.horizon.target_columns)
+        )
+        or manifest.get("month") != month
+        or set(manifest.get("feature_groups", ())) != set(request.features)
+    ):
+        raise ValueError(f"{month} 학습셋 파일 또는 품질 기록이 불완전합니다. {folder}")
+    return verified_dataset_id(folder, manifest)
+
+
 @task(name="월별 학습셋 품질 확인", task_run_name="품질 확인 {month}", **IO_TASK)
 def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> str:
     key = f"quality:{month}"
@@ -171,19 +195,33 @@ def share_month(
     run_stage(job, f"share:{month}", work)
 
 
-def _legacy_publication(job: WorkflowRecord, request: WorkflowRequest) -> bool:
-    """구버전에서 같은 실행의 60분 모델을 완성한 경우에만 게시를 이어간다."""
-    if request.max_minutes != 60:
-        return False
-    record = job.read()
-    trained = record["steps"]["train"]
+def _legacy_request(record: dict, request: WorkflowRequest) -> bool:
     return (
-        record["id"] == job.id
+        request.max_minutes == 60
         and "scoring_version" not in record
         and "max_minutes" not in record["request"]
-        and trained["status"] in {"completed", "reused"}
-        and trained.get("message") == job.model_id
     )
+
+
+def _can_resume_publication(
+    job: WorkflowRecord, record: dict, *, current_scoring: bool = False
+) -> bool:
+    # 모델 저장 직후 중단되면 running의 메시지에는 마지막 진행률이 남는다.
+    # 실행 ID와 데이터는 checked_model에서, 산출물과 MLflow는 게시 전에 검증한다.
+    trained = record["steps"]["train"]
+    return record["id"] == job.id and (
+        trained["status"] == "running"
+        or (current_scoring and trained["status"] == "failed")
+        or (
+            trained["status"] in {"completed", "reused"}
+            and trained.get("message") == job.model_id
+        )
+    )
+
+
+def _legacy_publication(job: WorkflowRecord, request: WorkflowRequest) -> bool:
+    record = job.read()
+    return _legacy_request(record, request) and _can_resume_publication(job, record)
 
 
 def checked_model(
@@ -263,16 +301,20 @@ def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | No
 def train_workflow_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> None:
-    # run_stage가 완료 기록을 실행 중으로 덮기 전에 구버전 게시 재시도를 구분한다.
-    # 검증 실패 시에도 기존 모델과 완료 증거를 보존해 같은 ID로 다시 확인할 수 있다.
-    if (Path(request.models) / job.model_id).is_dir() and _legacy_publication(
-        job, request
+    folder = request.model_root / job.model_id
+    # 구형 요청도 현재 버전으로 학습할 수 있다. 구형 모델만 run_stage가
+    # pending·failed를 running으로 바꾸기 전에 원래 기록으로 게시 여부를 검사한다.
+    if (
+        folder.is_dir()
+        and _legacy_request(job.read(), request)
+        and read_model_run(folder, "워크플로우").manifest.get("scoring_version")
+        != FLOW_SCORING_VERSION
     ):
         checked_model(job, request, datasets)
         return
 
     def work() -> tuple[bool, str]:
-        if (request.model_root / job.model_id).exists():
+        if folder.exists():
             return True, checked_model(job, request, datasets).name
         training, _ = request.months()
         drive = Path(request.drive)
@@ -416,7 +458,10 @@ def validate_and_publish(
             return False, str(folder)
         return False, str(publish_run(folder, Path(request.drive)))
 
-    return run_stage(job, "validate", work)
+    output = run_stage(job, "validate", work)
+    if job.read()["steps"]["train"]["status"] in {"running", "failed"}:
+        job.update_step("train", status="reused", message=job.model_id)
+    return output
 
 
 def tune_workflow_settings(
@@ -520,6 +565,71 @@ def tune_workflow_settings(
     ).with_resolved_settings()
 
 
+class _UnversionedPublication(WorkflowRequest):
+    """새 학습에는 사용할 수 없는 구버전 경로를 게시 검사에만 적용한다."""
+
+    @property
+    def profile(self) -> str:
+        return unversioned_feature_profile(
+            self.features, include_estimated_zeros=self.include_estimated_zeros
+        )
+
+
+def _pending_publication(
+    job: WorkflowRecord, request: WorkflowRequest, record: dict
+) -> tuple[WorkflowRequest, dict[str, str]] | None:
+    if request.region != SEOUL:
+        return None
+    previous = _UnversionedPublication(**record["request"])
+    folder = request.model_root / job.model_id
+    if not folder.is_dir():
+        return None
+    run = read_model_run(folder, "워크플로우")
+    if (
+        run.profile.endswith(LEGACY_ESTIMATED_SUFFIX)
+        or run.manifest.get("target_basis") == LEGACY_ESTIMATED_TARGET_BASIS
+    ):
+        raise ValueError(LEGACY_NOTICE)
+    if previous.profile == request.profile or run.profile == request.profile:
+        return None
+    steps = record["steps"]
+    finished = {"completed", "reused"}
+    # 평가 기준 v2는 모델 저장 후 진행 기록만 실패한 경우도 게시 검증을 거친다.
+    if run.profile != previous.profile or not _can_resume_publication(
+        job, record, current_scoring=run.manifest.get("scoring_version") == FLOW_SCORING_VERSION
+    ):
+        raise ValueError("이전 피처 조합으로 학습을 완료한 기록이 일치하지 않습니다.")
+
+    # 검증 실패 시 원래 품질·학습 완료 기록을 덮어쓰지 않는다.
+    datasets = {}
+    training, validation = previous.months()
+    for month in (*training, *validation):
+        step = steps[f"quality:{month}"]
+        digest = _checked_dataset_id(previous, month)
+        if step["status"] not in finished or step.get("message") != digest:
+            raise ValueError(f"{month} 학습셋이 기존 품질 확인 기록과 다릅니다.")
+        datasets[month] = digest
+
+    if previous.tuning_trials is not None:
+        tune = steps["tune"]
+        # 출처 도입 전에는 선택한 Trial과 설정만 저장했다. 양쪽이 모두
+        # 구형일 때만 출처 없이 기존 모델의 게시 검증을 이어간다.
+        origin = tune.get("tuning_origin")
+        if (
+            tune["status"] not in finished
+            or tune.get("datasets") != datasets
+            or origin != run.manifest.get("tuning_origin")
+            or (origin is None and "best_trial" not in tune)
+            or (origin is not None and not origin)
+        ):
+            raise ValueError("이전 튜닝 결과를 확인할 수 없습니다.")
+        selected = tune["training_settings"]
+        previous = replace(
+            previous, settings=selected, rounds=selected["rounds"]
+        ).with_resolved_settings()
+    return previous, datasets
+
+
 @flow(
     name="모두타 월별 학습",
     persist_result=False,
@@ -532,6 +642,9 @@ def training_workflow(root: str, job_id: str) -> str:
     data = job.read()
     job.update(prefect_runs=[*data["prefect_runs"], str(flow_run.id)])
     request = WorkflowRequest(**data["request"])
+    pending = _pending_publication(job, request, data)
+    if pending is not None:
+        return validate_and_publish(job, *pending)
     if request.settings is None and not (request.model_root / job.model_id).exists():
         # A legacy workflow reaching training for the first time needs a pinned
         # configuration for future retries, just like a newly created workflow.

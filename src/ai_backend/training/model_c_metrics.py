@@ -34,6 +34,7 @@ from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionH
 FLOW_TARGETS = (*TARGETS, "rental_0_60", "return_0_60")
 METRICS = (*FLOW_TARGETS, "inventory_60")
 SELECTION_METRICS = ("mae", "mse", "rmse")
+INVENTORY_BATCH_STATIONS = 200
 INVENTORY_TIMES = """
     x.prediction_at_kst >= ?::DATE AND x.prediction_at_kst < ?::DATE
     AND x.prediction_at_kst < ?::DATE - INTERVAL '60 minutes'
@@ -112,12 +113,20 @@ def add_errors(errors: StockErrors, actual: np.ndarray, predicted: np.ndarray) -
 
 
 def lightgbm_scoring(
-    fields: str, joins: str, count: int, models: dict[str, lgb.Booster], threads: int
+    fields: str,
+    joins: str,
+    count: int,
+    models: dict[str, lgb.Booster],
+    threads: int,
+    *,
+    tree_limit: int = 0,
 ) -> ScoringFeatures:
     def predict(batch: pa.RecordBatch) -> dict[str, np.ndarray]:
         matrix = feature_batch(batch, count)
         return {
-            key: model.predict(matrix, num_threads=threads)
+            key: model.predict(
+                matrix, num_threads=threads, num_iteration=tree_limit or None
+            )
             for key, model in models.items()
         }
 
@@ -172,6 +181,13 @@ def score_flows(
     return scores
 
 
+def _rack_count(path: Path) -> str:
+    # 조합에 거치대 수가 없으면 최신 기준판을 소급하지 않는다.
+    if "rack_count" in pq.read_schema(path).names:
+        return "try_cast(x.rack_count AS DOUBLE)"
+    return "NULL::DOUBLE"
+
+
 def score_inventory(
     db: duckdb.DuckDBPyConnection,
     inventory_dir: Path | None,
@@ -190,19 +206,39 @@ def score_inventory(
     following = month_end(month)
     first = date.fromisoformat(f"{month}-01")
     times = [first, following, cutoff]
-    [(counts, largest)] = db.execute(
+    # 대여소별로 나눠 정각 키 중복 검사와 재고 결합 시의 최대 메모리를 제한한다.
+    # 모든 배치의 후보 집계가 끝나야 분모가 확정된다. 이후 실측 조회 실패와 구분한다.
+    scores.candidates = None
+    stations = db.execute(
         f"""
-        SELECT coalesce(sum(rows), 0), max(rows) FROM (
-            SELECT count(*) AS rows
-            FROM read_parquet(?) x WHERE {times_filter}
-            GROUP BY x.station_no, x.prediction_at_kst
-        )
+        SELECT DISTINCT station_no FROM read_parquet(?) x
+        WHERE {times_filter} ORDER BY station_no
         """,
         [str(feature_source), *times],
     ).fetchall()
-    if largest and largest > 1:
-        raise ValueError(f"{month} 재고 평가에 중복 대여소·정각 키가 있습니다.")
-    scores.candidates = counts
+    if stations and stations[-1][0] is None:
+        raise ValueError(f"{month} 재고 평가에 대여소 번호가 없는 행이 있습니다.")
+    ranges = [
+        (
+            stations[i][0],
+            stations[min(i + INVENTORY_BATCH_STATIONS, len(stations)) - 1][0],
+        )
+        for i in range(0, len(stations), INVENTORY_BATCH_STATIONS)
+    ]
+    candidates = 0
+    for lo, hi in ranges:
+        counts, unique = db.execute(
+            f"""
+            SELECT count(*), count(DISTINCT (station_no, prediction_at_kst))
+            FROM read_parquet(?) x
+            WHERE {times_filter} AND station_no BETWEEN ? AND ?
+            """,
+            [str(feature_source), *times, lo, hi],
+        ).fetchall()[0]
+        if counts != unique:
+            raise ValueError(f"{month} 재고 평가에 중복 대여소·정각 키가 있습니다.")
+        candidates += counts
+    scores.candidates = candidates
     if inventory_dir is None or not (inventory_dir / f"{month}.parquet").is_file():
         return
     # 종료 재고는 시점 관측값이다. 다음 달 00:00은 평가 기간 내부의 월 경계에만 사용한다.
@@ -221,70 +257,95 @@ def score_inventory(
         if use_history
         else ""
     )
+    capacity = _rack_count(feature_source)
     history_projection = "h.net_returns" if use_history else "NULL::DOUBLE"
-    batches = db.sql(
-        f"""
-        WITH stock AS (
-            SELECT station_no, observed_at_kst, max(stock_count) AS stock_count
-            FROM read_parquet(?)
-            WHERE observed_at_kst >= ?::DATE AND observed_at_kst <= ?::DATE + INTERVAL '{minutes - 60} minutes'
-              AND observed_at_kst < ?::DATE AND stock_count >= 0
-            GROUP BY station_no, observed_at_kst HAVING count(DISTINCT stock_count) = 1
+    # 재고를 두 번 조인하면 같은 대여소의 시각 조합이 중간 결과로 불어날 수 있다.
+    # 시간 범위 창으로 종료 시각이 정확히 일치하는 관측만 짝으로 쓴다.
+    for lo, hi in ranges:
+        batches = db.sql(
+            f"""
+            WITH stock AS (
+                SELECT station_no, observed_at_kst, max(stock_count) AS stock_count
+                FROM read_parquet(?)
+                WHERE observed_at_kst >= ?::DATE AND observed_at_kst <= ?::DATE + INTERVAL '{minutes - 60} minutes'
+                  AND observed_at_kst < ?::DATE AND stock_count >= 0
+                  AND observed_at_kst = date_trunc('hour', observed_at_kst)
+                  AND station_no BETWEEN ? AND ?
+                GROUP BY station_no, observed_at_kst HAVING min(stock_count) = max(stock_count)
+            ), paired AS (
+                SELECT station_no, observed_at_kst, stock_count,
+                       max(stock_count) OVER seq AS end_stock
+                FROM stock WINDOW seq AS (
+                    PARTITION BY station_no ORDER BY observed_at_kst
+                    RANGE BETWEEN INTERVAL '{minutes} minutes' FOLLOWING
+                              AND INTERVAL '{minutes} minutes' FOLLOWING
+                )
+            )
+            SELECT {features.fields}, s0.stock_count, s0.end_stock,
+                   {history_projection}, hour(x.prediction_at_kst), {capacity}
+            FROM read_parquet(?) x
+            JOIN paired s0 ON s0.station_no=x.station_no
+                AND s0.observed_at_kst=x.prediction_at_kst
+                AND s0.end_stock IS NOT NULL
+            {features.joins}
+            {history_join}
+            WHERE {times_filter} AND x.station_no BETWEEN ? AND ?
+            """,
+            params=[
+                files,
+                first,
+                following,
+                cutoff,
+                lo,
+                hi,
+                str(feature_source),
+                *times,
+                lo,
+                hi,
+            ],
         )
-        SELECT {features.fields}, s0.stock_count, s1.stock_count,
-               {history_projection}, hour(x.prediction_at_kst)
-        FROM read_parquet(?) x
-        JOIN stock s0 ON s0.station_no=x.station_no
-            AND s0.observed_at_kst=x.prediction_at_kst
-        JOIN stock s1 ON s1.station_no=x.station_no
-            AND s1.observed_at_kst=x.prediction_at_kst + INTERVAL '{minutes} minutes'
-        {features.joins}
-        {history_join}
-        WHERE {times_filter}
-        """,
-        params=[
-            files,
-            first,
-            following,
-            cutoff,
-            str(feature_source),
-            *times,
-        ],
-    )
-    for batch in batches.to_arrow_reader(BATCH_ROWS):
-        estimates = nonnegative_estimates(features, batch)
-        current = batch.column(features.count).to_numpy(zero_copy_only=False)
-        actual = batch.column(features.count + 1).to_numpy(zero_copy_only=False)
-        estimate = current.astype(np.float64)
-        for direction, sign in (("return", 1), ("rental", -1)):
-            for start, end in PredictionHorizon(minutes).intervals:
-                estimate += sign * estimates[f"{direction}_{start}_{end}"]
-        expected = np.maximum(estimate, 0)
-        changes = batch.column(features.count + 2).to_numpy(zero_copy_only=False)
-        hours = batch.column(features.count + 3).to_numpy(zero_copy_only=False)
-        scores.add(current, actual, expected, changes, hours)
+        for batch in batches.to_arrow_reader(BATCH_ROWS):
+            estimates = nonnegative_estimates(features, batch)
+            current = batch.column(features.count).to_numpy(zero_copy_only=False)
+            actual = batch.column(features.count + 1).to_numpy(zero_copy_only=False)
+            estimate = current.astype(np.float64)
+            for direction, sign in (("return", 1), ("rental", -1)):
+                for start, end in PredictionHorizon(minutes).intervals:
+                    estimate += sign * estimates[f"{direction}_{start}_{end}"]
+            expected = np.maximum(estimate, 0)
+            changes = batch.column(features.count + 2).to_numpy(zero_copy_only=False)
+            hours = batch.column(features.count + 3).to_numpy(zero_copy_only=False)
+            capacity_values = batch.column(features.count + 4).to_numpy(
+                zero_copy_only=False
+            )
+            scores.add(current, actual, expected, changes, hours, capacity_values)
 
 
-def cache_predictions(db, folder: Path, original: Path, staged: Path, load, targets):
+def cache_predictions(
+    db, folder: Path, original: Path, staged: Path | None, load, targets
+):
     """한 달의 키·정답·변환된 피처를 고정해 모델별 결과를 같은 행 순서로 합친다."""
     source = folder / "input.parquet"
     result = folder / "predictions.parquet"
-    labels = [f"target_{key}" for key in targets]
-    keys = ["_station", "_time", *labels]
+    # 고정 평가에서는 예측 후에 평가 키로 정답을 연결한다.
+    labels = [f"target_{key}" for key in targets] if staged is not None else []
+    keys = ["_station", "_time", *labels, "_capacity"]
     for index, target in enumerate(targets):
         scoring = load(target)
         if not index:
-            projection = ", ".join(f"y.{key}" for key in labels)
+            projection = "".join(f"y.{key}, " for key in labels)
+            join = ""
+            params = [str(original)]
+            if staged is not None:
+                join = "LEFT JOIN read_parquet(?) y ON x.station_no=y.station_no AND x.prediction_at_kst=y.prediction_at_kst"
+                params.append(str(staged))
             db.sql(
                 f"""
                 SELECT x.station_no AS _station, x.prediction_at_kst AS _time,
-                       {projection}, {scoring.fields}
-                FROM read_parquet(?) x
-                LEFT JOIN read_parquet(?) y
-                  ON x.station_no=y.station_no AND x.prediction_at_kst=y.prediction_at_kst
-                {scoring.joins}
-            """,
-                params=[str(original), str(staged)],
+                       {projection}{_rack_count(original)} AS _capacity, {scoring.fields}
+                FROM read_parquet(?) x {join} {scoring.joins}
+                """,
+                params=params,
             ).write_parquet(str(source))
         with pq.ParquetFile(source) as parquet, (folder / target).open("wb") as output:
             columns = parquet.schema_arrow.names[len(keys) :]
@@ -295,7 +356,7 @@ def cache_predictions(db, folder: Path, original: Path, staged: Path, load, targ
     with ExitStack() as stack:
         streams = [stack.enter_context((folder / key).open("rb")) for key in targets]
         parquet = stack.enter_context(pq.ParquetFile(source))
-        names = ["station_no", "prediction_at_kst", *labels, *targets]
+        names = ["station_no", "prediction_at_kst", *labels, "rack_count", *targets]
         schema = pa.schema(
             [
                 (name, parquet.schema_arrow.field(key).type)
@@ -316,6 +377,11 @@ def cache_predictions(db, folder: Path, original: Path, staged: Path, load, targ
             )
         if any(stream.read(1) for stream in streams):
             raise ValueError("검증 피처와 예측 결과의 행 수가 다릅니다.")
+
+    # Q04는 한 달의 여러 모델을 함께 채점한다. 병합 파일을 닫은 뒤
+    # 각 타깃의 원시 배열을 바로 해제해 다음 모델과 디스크를 중복 사용하지 않는다.
+    for target in targets:
+        (folder / target).unlink()
 
     def cached(batch):
         return {target: batch.column(i).to_numpy() for i, target in enumerate(targets)}
@@ -450,6 +516,13 @@ def evaluate_months(
     }
     if include_inventory:
         report["inventory_notes"] = inventory_notes
+        report["inventory_breakdown"] = {
+            str(minutes): {
+                "hour": {str(h): e.report() for h, e in total.by_hour.items()},
+                "capacity": {name: e.report() for name, e in total.by_capacity.items()},
+            }
+            for minutes, total in stock_totals.items()
+        }
     for minutes, inventory_total in stock_totals.items():
         report[
             "inventory_comparison" if minutes == 60 else "inventory_comparison_120"

@@ -46,9 +46,12 @@ def calendar_columns(selected):
     return columns
 
 
-def write_station_batches(db, output, numbers, query, query_params, neighbors, order):
+def write_station_batches(
+    db, output, numbers, query, query_params, neighbors, order, *, extra_ranges=0
+):
     """대여소 범위를 이웃 집계와 본문에 동시에 적용해 정렬 메모리를 제한한다."""
-    batch_size = 100 if neighbors else 400
+    bound_pairs = 1 + len(neighbors) + extra_ranges
+    batch_size = 100 if bound_pairs > 1 else 400
     writer = None
     try:
         for index in range(0, len(numbers), batch_size):
@@ -56,7 +59,7 @@ def write_station_batches(db, output, numbers, query, query_params, neighbors, o
             bounds = [group[0][0], group[-1][0]]
             rows = db.sql(
                 query + " AND s.station_no BETWEEN ? AND ?" + order,
-                params=query_params + bounds * (len(neighbors) + 1),
+                params=query_params + bounds * bound_pairs,
             ).to_arrow_reader(100_000)
             if writer is None:
                 writer = pq.ParquetWriter(output, rows.schema, compression="zstd")

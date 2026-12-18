@@ -184,9 +184,16 @@ def _write_targets(db, inputs, original, horizon, target, hashes):
 def _check_overlap(db, previous, current, inputs):
     """추가 구간만 유효해 새로 나타난 행은 허용하고, 기존 정답의 누락·변경은 막는다."""
     check_keys(db, previous, inputs.start, inputs.end)
+    columns = list(DEFAULT_HORIZON.target_columns)
+    if inputs.files.get("rental_status"):
+        # 같은 0건이어도 추정 시점이 다르면 분할 경계에서 유효 표본이 달라진다.
+        markers = [f"last_estimate_{lo}_{hi}" for lo, hi in DEFAULT_HORIZON.intervals]
+        if not set(markers).issubset(pq.read_schema(previous).names):
+            raise ValueError("추정 0건의 마지막 추정 시각이 없습니다. 원본 학습셋을 다시 생성하세요.")
+        columns.extend(markers)
     differs = " OR ".join(
         f"old.{col} IS DISTINCT FROM new.{col}"
-        for col in DEFAULT_HORIZON.target_columns
+        for col in columns
     )
     if db.execute(
         f"""SELECT 1 FROM read_parquet(?) old FULL JOIN read_parquet(?) new

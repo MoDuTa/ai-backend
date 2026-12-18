@@ -407,7 +407,14 @@ def read_report(path: Path, profile: str, *, region: str = SEOUL) -> dict | None
             if type(samples) is not int or samples < 0:
                 raise ValueError(f"검증 행 수가 올바르지 않습니다. {key}")
             values = {"samples": samples}
-            for metric_name in ("mae", "mse", "rmse", "bias"):
+            for metric_name in (
+                "mae",
+                "mse",
+                "rmse",
+                "bias",
+                "within_1_pct",
+                "within_2_pct",
+            ):
                 if metric_name != "mae" and metric_name not in metric:
                     continue
                 value = finite_value(metric.get(metric_name))
@@ -441,7 +448,11 @@ def read_report(path: Path, profile: str, *, region: str = SEOUL) -> dict | None
         }
     except (OSError, AttributeError, KeyError, TypeError, ValueError):
         return None
+    if isinstance(report.get("training_diagnostics"), dict):
+        result["training_diagnostics"] = report["training_diagnostics"]
     if region == SEOUL:
+        if isinstance(report.get("inventory_breakdown"), dict):
+            result["inventory_breakdown"] = report["inventory_breakdown"]
         result["inventory_notes"] = report.get("inventory_notes", [])
         if comparison := read_inventory_comparison(report.get("inventory_comparison")):
             result["inventory_comparison"] = comparison
@@ -538,7 +549,14 @@ def read_inventory_comparison(report: object) -> dict | None:
                 "samples": sample_count(row[method]["samples"]),
                 **{
                     metric: finite_value(row[method][metric])
-                    for metric in ("mae", "rmse", "bias")
+                    for metric in (
+                        "mae",
+                        "rmse",
+                        "bias",
+                        "within_1_pct",
+                        "within_2_pct",
+                    )
+                    if not metric.endswith("_pct") or metric in row[method]
                 },
             }
             for method in METHODS
@@ -555,9 +573,14 @@ def read_inventory_comparison(report: object) -> dict | None:
             },
         }
         if stock_coverage:
-            candidates = sample_count(row["candidate_samples"])
+            raw_count = row["candidate_samples"]
+            candidates = None if raw_count is None else sample_count(raw_count)
             observed = sample_count(row["observed_samples"])
-            if not samples <= observed <= candidates:
+            if candidates is None and row["observation_coverage_pct"] is not None:
+                raise ValueError(
+                    "재고 후보 수가 불명확한 경우 확보율을 계산할 수 없습니다."
+                )
+            if samples > observed or (candidates is not None and observed > candidates):
                 raise ValueError("재고 비교 표본 범위를 확인하세요.")
             result.update(
                 candidate_samples=candidates,
