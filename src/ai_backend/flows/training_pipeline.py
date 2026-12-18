@@ -468,15 +468,20 @@ def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | No
 def train_workflow_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> None:
-    # run_stage가 pending·failed까지 running으로 바꾸기 전에 원래 기록을 검사한다.
-    if (Path(request.models) / job.model_id).is_dir() and _legacy_request(
-        job.read(), request
+    folder = Path(request.models) / job.model_id
+    # 구형 요청도 현재 버전으로 학습할 수 있다. 구형 모델만 run_stage가
+    # pending·failed를 running으로 바꾸기 전에 원래 기록으로 게시 여부를 검사한다.
+    if (
+        folder.is_dir()
+        and _legacy_request(job.read(), request)
+        and read_model_run(folder, "워크플로우").manifest.get("scoring_version")
+        != FLOW_SCORING_VERSION
     ):
         checked_model(job, request, datasets)
         return
 
     def work() -> tuple[bool, str]:
-        if (Path(request.models) / job.model_id).exists():
+        if folder.exists():
             return True, checked_model(job, request, datasets).name
         training, _ = request.months()
         drive = Path(request.drive)

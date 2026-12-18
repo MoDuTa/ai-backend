@@ -485,7 +485,8 @@ def _convert_to_v1_bundle(folder):
         path.write_text(json.dumps(raw), encoding="utf-8")
 
 
-def test_finished_v1_workflow_can_retry_publication_only(tmp_path, monkeypatch):
+@pytest.fixture
+def prepared_workflow(tmp_path, monkeypatch):
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     drive = tmp_path / "drive"
     write_workflow_inputs(drive)
@@ -511,6 +512,48 @@ def test_finished_v1_workflow_can_retry_publication_only(tmp_path, monkeypatch):
         training_pipeline.prepare_month.fn(job, request, month)
         training_pipeline.generate_month.fn(job, request, month)
         datasets[month] = training_pipeline.verify_month.fn(job, request, month)
+    return job, request, datasets
+
+
+def test_legacy_request_reuses_v2_after_final_progress_failure(prepared_workflow, monkeypatch):
+    job, request, datasets = prepared_workflow
+    record = job.read()
+    del record["scoring_version"]
+    job.write(record)
+    folder = Path(request.models) / job.model_id
+    update_step = WorkflowRecord.update_step
+
+    def fail_last_progress(self, key, **values):
+        if key == "train" and "status" not in values and folder.is_dir():
+            raise OSError("마지막 진행 기록 실패")
+        update_step(self, key, **values)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkflowRecord, "update_step", fail_last_progress)
+        with pytest.raises(OSError, match="마지막 진행 기록 실패"):
+            training_pipeline.train_workflow_model.fn(job, request, datasets)
+    assert job.read()["steps"]["train"]["status"] == "failed"
+    assert read_model_run(folder, "로컬").manifest["scoring_version"] == "model-c-flow-v2"
+    monkeypatch.setattr(
+        training_pipeline, "train_model_c", lambda *a, **k: pytest.fail("재학습")
+    )
+    with pytest.raises(ValueError, match="데이터 버전"):
+        training_pipeline.train_workflow_model.fn(
+            job, request, {**datasets, "2024-05": "changed"}
+        )
+    assert job.read()["steps"]["train"]["status"] == "failed"
+    training_pipeline.train_workflow_model.fn(job, request, datasets)
+    step = job.read()["steps"]["train"]
+    assert step["status"] == "reused"
+    assert step["message"] == job.model_id
+    result = training_pipeline.validate_and_publish.fn(job, request, datasets)
+    assert Path(result).is_dir()
+    assert job.read()["steps"]["train"] == step
+
+
+def test_finished_v1_workflow_can_retry_publication_only(prepared_workflow, monkeypatch):
+    job, request, datasets = prepared_workflow
+    drive = Path(request.drive)
     training_pipeline.train_workflow_model.fn(job, request, datasets)
 
     folder = Path(request.models) / job.model_id
