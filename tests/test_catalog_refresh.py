@@ -97,3 +97,66 @@ def test_period_read_failure_is_retried_and_hours_keep_gaps(tmp_path, monkeypatc
         with pytest.raises(OSError):
             _inventory_period((path,), "observed-hours")
     assert "00:00 / 2025-01-01 02:00" in _inventory_period((path,), "observed-hours")
+
+
+def test_ui_cache_isolated_expiring_and_manual_refresh(tmp_path, monkeypatch):
+    from ai_backend.features import dataset_catalog as ds
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    now = 0
+    monkeypatch.setattr(ds, "monotonic", lambda: now)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    out = tmp_path / "out"
+
+    def scan(root=drive, region="seoul", minutes=120, refresh=False):
+        lookup = ds.CatalogLookup(refresh=refresh)
+        entries = list_datasets(
+            root, out, region=region, horizon=PredictionHorizon(minutes), lookup=lookup
+        )
+        return lookup.reused, {p for e in entries for p in e.files}
+
+    assert scan() == (False, set())
+    sample = drive / "raw/bike/seoul/station/test.csv"
+    sample.parent.mkdir(parents=True)
+    sample.touch()
+    assert scan() == (True, set())
+    assert scan(refresh=True) == (False, {sample})
+    assert scan(region="daejeon") == (False, set())
+    assert scan(root=tmp_path) == (False, set())
+    assert scan(minutes=60) == (False, {sample})
+    assert scan() == (False, {sample})
+    sample.unlink()
+    now += 60
+    assert scan() == (False, set())
+    config = drive / "regions/seoul/config/catalog.json"
+    config.parent.mkdir(parents=True)
+    config.write_text('{"version":1,"region":"seoul","sources":{},"groups":{}}')
+    assert scan() == (False, set())
+    assert scan() == (True, set())
+    with monkeypatch.context() as m:
+        def offline(*args):
+            raise OSError("offline")
+
+        m.setattr(ds, "_source_entries", offline)
+        with pytest.raises(OSError):
+            scan(refresh=True)
+    assert scan() == (False, set())
+
+
+def test_shared_month_is_never_cached_with_raw_files(tmp_path):
+    from ai_backend.features.dataset_catalog import CatalogLookup
+
+    out = tmp_path / "local"
+    list_datasets(tmp_path, out, lookup=CatalogLookup())
+    folder = tmp_path / "training_sets/features-base/2025-01"
+    folder.mkdir(parents=True)
+    for file in ("features.parquet", "targets.parquet"):
+        (folder / file).touch()
+    (folder / "manifest.json").write_text('{"month":"2025-01"}')
+    lookup = CatalogLookup()
+    entries = list_datasets(tmp_path, out, lookup=lookup)
+    assert lookup.reused
+    assert len([entry for entry in entries if entry.kind == "학습"]) == 2
+    (folder / "targets.parquet").unlink()
+    assert all(e.kind != "학습" for e in list_datasets(tmp_path, out, lookup=CatalogLookup()))

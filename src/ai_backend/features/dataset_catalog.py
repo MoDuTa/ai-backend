@@ -8,11 +8,12 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from time import monotonic
 from zipfile import ZipFile
 
@@ -624,6 +625,93 @@ def _daejeon_long_targets(root, catalog, horizon, known, index, layout):
     return [*entries, *other_entries]
 
 
+def _source_entries(drive_root: Path, catalog: Catalog, horizon: PredictionHorizon):
+    region = catalog.region
+    entries = []
+    index = FileIndex.scan(drive_root, region)
+    layout = RegionPaths(drive_root)
+    known = set()
+    for source_id, source in catalog.sources.items():
+        if region == DAEJEON and horizon.max_minutes == 120 and source_id in ("targets", "id_targets"):
+            if source_id == "targets":
+                entries.extend(_daejeon_long_targets(drive_root, catalog, horizon, known, index, layout))
+            continue
+        if (
+            region == DAEJEON
+            and source_id == "targets"
+            and horizon != DEFAULT_HORIZON
+            and not (drive_root / catalog.sources["station_identity"].pattern).is_file()
+        ):
+            version = PurePosixPath(source.pattern).parent.parent
+            source = replace(
+                source,
+                pattern=str(
+                    version.with_name(f"{version.name}_{horizon.storage_key}")
+                    / PurePosixPath(source.pattern).relative_to(version)
+                ),
+            )
+        entries.append(
+            _source_entry(drive_root, source_id, source, region, layout=layout, index=index)
+        )
+    if catalog.dem:
+        entries.append(
+            CatalogEntry(
+                catalog.dem["name"],
+                "로컬 전용",
+                catalog.dem["description"],
+                "",
+                (),
+                selection_key="metadata:dem",
+                metadata_only=True,
+            )
+        )
+    known.update(p for entry in entries for p in entry.files)
+    for pattern in catalog.metadata_patterns:
+        key = input_key(drive_root, _catalog_glob(pattern), layout=layout)
+        known.update(index.match(key))
+    entries.extend(discovered_entries(drive_root, known, region, index=index))
+    return entries
+
+
+@dataclass
+class _SourceSlot:
+    lock: Lock = field(default_factory=Lock)
+    version: tuple | None = None
+    scanned: float = 0
+    entries: tuple[CatalogEntry, ...] = ()
+
+
+@lru_cache(maxsize=8)
+def _source_slot(root: Path, region: str) -> _SourceSlot:
+    # Drive와 지역별로 잠금을 나눠 동시 접속 시 같은 폴더를 거듭 읽지 않는다.
+    return _SourceSlot()
+
+
+@dataclass
+class CatalogLookup:
+    """화면 전용. 월별 생성과 게시에 필요한 입력 판정에는 사용하지 않는다."""
+
+    refresh: bool = False
+    reused: bool = False
+
+    def sources(self, root: Path, catalog: Catalog, horizon: PredictionHorizon):
+        slot = _source_slot(root, catalog.region)
+        version = (catalog.digest, horizon.max_minutes)
+        with slot.lock:
+            self.reused = (
+                not self.refresh
+                and slot.version == version
+                and monotonic() - slot.scanned < 60
+            )
+            if not self.reused:
+                slot.version = None  # 재조회가 실패하면 이전 결과를 성공으로 표시하지 않는다.
+                slot.entries = tuple(_source_entries(root, catalog, horizon))
+                slot.scanned = monotonic()
+                slot.version = version
+            # 호출자가 뒤에 붙일 학습셋은 매번 실제 게시 상태를 확인한다.
+            return list(slot.entries)
+
+
 def list_datasets(
     drive_root: Path | None,
     output_dir: Path,
@@ -631,6 +719,7 @@ def list_datasets(
     region: str = SEOUL,
     catalog: Catalog | None = None,
     recipes: dict[str, CustomFeature] | None = None,
+    lookup: CatalogLookup | None = None,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> list[CatalogEntry]:
     output_dir = horizon.dataset_root(output_dir)
@@ -645,48 +734,10 @@ def list_datasets(
     if drive_root is not None:
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
-        index = FileIndex.scan(drive_root, region)
-        layout = RegionPaths(drive_root)
-        known = set()
-        for source_id, source in catalog.sources.items():
-            if region == DAEJEON and horizon.max_minutes == 120 and source_id in ("targets", "id_targets"):
-                if source_id == "targets":
-                    entries.extend(_daejeon_long_targets(drive_root, catalog, horizon, known, index, layout))
-                continue
-            if (
-                region == DAEJEON
-                and source_id == "targets"
-                and horizon != DEFAULT_HORIZON
-                and not (drive_root / catalog.sources["station_identity"].pattern).is_file()
-            ):
-                version = PurePosixPath(source.pattern).parent.parent
-                source = replace(
-                    source,
-                    pattern=str(
-                        version.with_name(f"{version.name}_{horizon.storage_key}")
-                        / PurePosixPath(source.pattern).relative_to(version)
-                    ),
-                )
-            entries.append(
-                _source_entry(drive_root, source_id, source, region, layout=layout, index=index)
-            )
-        if catalog.dem:
-            entries.append(
-                CatalogEntry(
-                    catalog.dem["name"],
-                    "로컬 전용",
-                    catalog.dem["description"],
-                    "",
-                    (),
-                    selection_key="metadata:dem",
-                    metadata_only=True,
-                )
-            )
-        known.update(p for entry in entries for p in entry.files)
-        for pattern in catalog.metadata_patterns:
-            key = input_key(drive_root, _catalog_glob(pattern), layout=layout)
-            known.update(index.match(key))
-        entries.extend(discovered_entries(drive_root, known, region, index=index))
+        if lookup is None:
+            entries = _source_entries(drive_root, catalog, horizon)
+        else:
+            entries = lookup.sources(drive_root, catalog, horizon)
     labels = CatalogDefinitions(catalog, recipes).labels()
     if region == DAEJEON:
         labels = DAEJEON_LABELS | labels

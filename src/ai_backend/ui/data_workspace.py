@@ -17,6 +17,7 @@ from ai_backend.features.custom_features import CustomFeature
 from ai_backend.features.dataset_catalog import (
     MONTH_PATTERN,
     CatalogEntry,
+    CatalogLookup,
     feature_profile,
     list_datasets,
     preview_row,
@@ -41,6 +42,7 @@ from ai_backend.features.registry import (
 from ai_backend.features.station_batches import BatchProgress
 from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
+from ai_backend.storage.filesystem import FileStore
 from ai_backend.storage.inputs import input_path
 from ai_backend.training import daejeon_policy
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
@@ -305,6 +307,22 @@ def quality_view(report: dict, manifest: dict) -> None:
                     )
 
 
+def _resolve_recipes(root, recipes):
+    paths = {}
+    for key, recipe in recipes.items():
+        try:
+            paths[key] = tuple(
+                path.relative_to(root).as_posix() for path in recipe.source_paths(root)
+            )
+        except (OSError, ValueError):
+            paths[key] = recipe.files
+    return paths
+
+
+def _preview_source(root, path):
+    return preview_row(FileStore(root).checked(path))
+
+
 def dataset_workspace(
     drive: Path | None,
     output_dir: Path,
@@ -333,6 +351,7 @@ def dataset_workspace(
     preview_picker: ui.select | None = None
     month_inputs: MonthInputs | None = None
     recipes = {}
+    recipe_paths = {}
     catalog = read_catalog(None, SEOUL)
     choice_request = 0
     reload_request = 0
@@ -411,15 +430,7 @@ def dataset_workspace(
             ui.label("목록에서 데이터를 선택하세요.").classes("subtle")
 
     def recipe_names(recipe: CustomFeature) -> tuple[str, ...]:
-        if connected_root is not None:
-            try:
-                return tuple(
-                    path.relative_to(connected_root).as_posix()
-                    for path in recipe.source_paths(connected_root)
-                )
-            except (OSError, ValueError):
-                pass
-        return recipe.files
+        return recipe_paths.get(recipe.key, recipe.files)
 
     def show_recipes() -> None:
         recipe_box.clear()
@@ -564,7 +575,10 @@ def dataset_workspace(
             with row_box:
                 ui.label("실제 한 행 읽는 중…").classes("subtle")
             try:
-                source, row = await run.io_bound(preview_row, Path(selected))
+                if entry.kind in ("원본", "정제") and connected_root:
+                    source, row = await run.io_bound(_preview_source, connected_root, Path(selected))
+                else:
+                    source, row = await run.io_bound(preview_row, Path(selected))
             except (OSError, ValueError, KeyError, csv.Error, BadZipFile) as exc:
                 if not row_box.is_deleted and current_request == request_id:
                     row_box.clear()
@@ -881,7 +895,10 @@ def dataset_workspace(
             show_month_inputs()
             update_generate()
 
-    async def reload_entries(*, remember: bool = True) -> None:
+    async def reload_entries(*, remember: bool = True, refresh_files: bool = True) -> None:
+        nonlocal recipe_paths
+        started = monotonic()
+        lookup = CatalogLookup(refresh=refresh_files)
         nonlocal entries, connected_root, completed, month_inputs, ready, path_unknown
         nonlocal choice_request, reload_request, recipes, selected_region, preferred, catalog
         reload_request += 1
@@ -915,7 +932,7 @@ def dataset_workspace(
         connection_text.set_text("데이터 목록 확인 중…")
         try:
             try:
-                candidate = Path(value).expanduser().resolve() if value else None
+                candidate = await run.io_bound(Path(value).expanduser().resolve) if value else None
                 options = await run.io_bound(region_options, candidate)
                 target = wanted if wanted in options else SEOUL
                 definitions = await run.io_bound(read_definitions, candidate, target)
@@ -926,7 +943,11 @@ def dataset_workspace(
                     region=target,
                     catalog=definitions.catalog,
                     recipes=definitions.recipes,
+                    lookup=lookup,
                     **horizon_args(),
+                )
+                resolved_recipes = await run.io_bound(
+                    _resolve_recipes, candidate, definitions.recipes
                 )
                 # 대여 입력은 서울 월 선택에만 필요하다. 독립적인 공유 자료는 계속 표시한다.
                 rental_counts = None
@@ -949,6 +970,7 @@ def dataset_workspace(
                 connected_root = None
                 rental_counts = None
                 recipes = {}
+                recipe_paths = {}
                 catalog = read_catalog(None, SEOUL)
                 options = region_options(None)
                 target = SEOUL
@@ -958,6 +980,7 @@ def dataset_workspace(
                     return
                 connected_root = candidate
                 recipes = definitions.recipes
+                recipe_paths = resolved_recipes
                 catalog = definitions.catalog
                 if remember:
                     path_unknown = False
@@ -971,7 +994,10 @@ def dataset_workspace(
                     )
                 if candidate:
                     message = rental_warning or "수록 기간은 파일 구분 또는 날짜 열 기준"
-                    connection_text.set_text(f"Drive 연결됨 · {message}")
+                    status = "최근 1분 이내 목록 재사용" if lookup.reused else "목록 갱신"
+                    connection_text.set_text(
+                        f"Drive 연결됨 · {message} · {status} · 조회 {monotonic() - started:.1f}초"
+                    )
                 else:
                     connection_text.set_text("Drive 폴더를 입력하면 원본·정제 목록을 볼 수 있습니다.")
             entries = scanned
@@ -1249,7 +1275,7 @@ def dataset_workspace(
                 return
             if isinstance(saved, str):
                 drive_field.set_value(saved)
-        await reload_entries(remember=False)
+        await reload_entries(remember=False, refresh_files=False)
 
     refresh.on_click(reload_entries)
     region_field.on_value_change(change_region)
