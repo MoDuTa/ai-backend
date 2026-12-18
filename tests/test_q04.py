@@ -26,6 +26,10 @@ from ai_backend.ui.q04 import auto_share, q04_panel, rescore, share
 
 @pytest.fixture
 def fixed(tmp_path):
+    return build_fixed(tmp_path)
+
+
+def build_fixed(tmp_path, empty=()):
     station = tmp_path / STATION
     station.parent.mkdir(parents=True)
     station.write_text(
@@ -47,9 +51,13 @@ def fixed(tmp_path):
             extra = (
                 """UNION ALL SELECT '2',TIMESTAMP '2025-08-02' + i*INTERVAL '10 minutes',
                 1,1 FROM range(3) t(i)"""
-                if month == "08"
+                if month == "08" and month not in empty
                 else ""
             )
+            # 8월 1일 00시 거래도 7월 말의 30~60분·60~120분 정답이 될 수 있다.
+            # 7월을 비울 때는 8월 2일의 2번 대여소만 유효한 구간으로 남긴다.
+            if month in empty or (month == "08" and "07" in empty):
+                n = 1
             db.sql(f"""SELECT '1' station_no,TIMESTAMP '2025-{start}' + i*INTERVAL '10 minutes' bucket_start_kst,
                1 rental_count,2 return_count FROM range({n}) t(i) {extra}""").write_parquet(
                 str(rental / f"2025-{month}.parquet")
@@ -61,6 +69,8 @@ def fixed(tmp_path):
             ),
             ("08", "('08-01 00',6),('08-01 01',9),('08-31 23',2),('09-01 00',7)"),
         ]:
+            if month in empty:
+                rows = f"('{month}-15 00',5)"  # 정각 재고 쌍도 없음
             db.sql(f"""SELECT '1' station_no, ('2025-'||ts||':00')::TIMESTAMP observed_at_kst, stock_count
                 FROM (VALUES {rows}) t(ts,stock_count)""").write_parquet(
                 str(inventory / f"2025-{month}.parquet")
@@ -197,10 +207,36 @@ def test_compare_uses_intersection_and_keeps_coverage(tmp_path, fixed, monkeypat
     with duckdb.connect() as db:
         predictions = ", ".join(f"0.0 AS {key}" for key in HORIZON.targets)
         db.sql(
-            f"SELECT '1' station_no, TIMESTAMP '2025-07-01' prediction_at_kst,{predictions} FROM range(2)"
+            f"SELECT '999' station_no, TIMESTAMP '2025-07-01' prediction_at_kst,{predictions} FROM range(2)"
         ).write_parquet(str(duplicate))
-        with pytest.raises(ValueError, match="중복"):
+        # 평가 키에 없는 대여소도 JOIN 전에 검사해야 한다.
+        with pytest.raises(ValueError, match="M1.*중복"):
             score_keys(db, fixed / "2025-07/keys.parquet", [duplicate])
+
+
+def test_empty_first_month_preserves_later_results(tmp_path):
+    folder = build_fixed(tmp_path, empty=("07",))
+    model = saved_run(tmp_path, "features-base", False)
+    result = evaluate_q04(folder, [model], tmp_path / "sets")
+    july, august = result["monthly"].values()
+    assert august["rental_0_30"]["eligible"] > 0
+    assert result["overall"] == august
+    assert july.keys() == august.keys()
+    assert set(july["inventory_common_120"]["methods"]) == {"M1", "B01", "B02"}
+    for row in july.values():
+        assert row["eligible"] == 0
+        for method in row["methods"].values():
+            assert method["samples"] == method["predicted"] == 0
+            assert method["mae"] is None and method["coverage_pct"] is None
+    assert (folder / "scores" / f"{result['evaluation_id']}.json").is_file()
+
+
+def test_no_observations_in_any_month_rejects_report(tmp_path):
+    folder = build_fixed(tmp_path, empty=("07", "08"))
+    model = saved_run(tmp_path, "features-base", False)
+    with pytest.raises(ValueError, match="실측 평가 표본"):
+        evaluate_q04(folder, [model], tmp_path / "sets")
+    assert not (folder / "scores").exists()
 
 
 def test_requires_complete_inputs(tmp_path: Path):

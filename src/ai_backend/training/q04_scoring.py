@@ -35,9 +35,9 @@ from ai_backend.training.run_history import Operator
 class Scores:
     """전체 표본 수, 모델별 예측 가능 수, 같은 문제를 푼 행에서의 오차를 각각 남긴다."""
 
-    def __init__(self):
+    def __init__(self, methods=()):
         self.count = 0
-        self.available = defaultdict(int)
+        self.available = defaultdict(int, dict.fromkeys(methods, 0))
         self.errors = defaultdict(StockErrors)
 
     def add(self, actual, estimates):
@@ -129,8 +129,14 @@ def score_keys(db, keys, predictions):
     projections = []
     joins = []
     names = []
-    for i in range(len(predictions)):
+    for i, path in enumerate(predictions):
         name = f"M{i + 1}"
+        # 같은 키가 여러 모델에 중복되면 JOIN 결과가 곱으로 늘어난다.
+        if db.execute(
+            f"SELECT 1 FROM read_parquet(?) GROUP BY {KEYS} HAVING count(*) > 1 LIMIT 1",
+            [str(path)],
+        ).fetchone():
+            raise ValueError(f"{name} 평가 모델의 대여소·시각 키가 중복됩니다.")
         names.append(name)
         projections.extend(f"{name}.{key} AS {name}_{key}" for key in HORIZON.targets)
         joins.append(
@@ -165,8 +171,6 @@ def score_keys(db, keys, predictions):
         # LEFT JOIN이므로 평가 키 수가 증가하는 유일한 경우는 중복 예측이다.
         if seen != sum(n for _, n in group):
             raise ValueError("평가 모델의 대여소·시각 키가 중복됩니다.")
-    if not scores:
-        raise ValueError("Q04 실측 평가 표본이 없습니다.")
     return scores
 
 
@@ -276,6 +280,14 @@ def evaluate_q04(
                 report["monthly"][month] = {k: v.report() for k, v in scores.items()}
                 for k, value in scores.items():
                     combined[k].merge(value)
+    if not any(score.count for score in combined.values()):
+        raise ValueError("Q04 실측 평가 표본이 없습니다.")
+    # 첫 달도 비어 있을 수 있으므로 전체 기간에서 지표별 비교 방법을 확인한다.
+    for month, rows in report["monthly"].items():
+        if not rows:
+            report["monthly"][month] = {
+                key: Scores(score.available).report() for key, score in combined.items()
+            }
     report["overall"] = {k: v.report() for k, v in combined.items()}
     verify(folder)
     output = folder / "scores"
