@@ -86,11 +86,12 @@ def test_annual_boundary_and_bad_pressure(drive):
     prev = annual(drive, key, df.assign(observed_at_kst=pd.Timestamp("2024-12-31 23:00")), "2024")
     now = annual(drive, key, df)
     assert annual_inputs(drive, date(2025, 1, 1), key)[:2] == (prev, now)
-    meta(
-        now.with_name("manifest.json"),
-        station_id=108,
-        outputs={now.name: {"sha256": checksum(now)}},
-    )
+    receipt = now.with_name("manifest.json")
+    info = json.loads(receipt.read_bytes())
+    info["station_id"] = 108
+    receipt.write_text(json.dumps(info), encoding="utf8")
+    with pytest.raises(ValueError, match="관측 지점"):
+        annual_inputs(drive, date(2025, 1, 1), key)
     inputs = find_month_inputs(drive, MONTH, region="daejeon")
     assert "pressure" not in inputs.files
     assert "recent_usage" in inputs.files

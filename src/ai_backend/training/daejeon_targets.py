@@ -74,7 +74,7 @@ def write_augmented(db, inputs, paths, policy, output, *, horizon=LONG_HORIZON):
         raise ValueError("내부 ID 변경 대여소와 기록 기반 정답의 제외 기준이 다릅니다.")
     # 이후 분할에서야 확인되는 공백으로 이미 관측한 반납을 지우지 않는다.
     cutoff = pd.Timestamp(SPLIT_END[split(str(period))])
-    gaps = [
+    split_gaps = [
         (lo, hi) for lo, hi in info["citywide_no_rentals_12h_kst_half_open"]
         if pd.Timestamp(lo) + pd.Timedelta(hours=12) <= cutoff
     ]
@@ -88,7 +88,9 @@ def write_augmented(db, inputs, paths, policy, output, *, horizon=LONG_HORIZON):
             [str(receipt.parent / f"{period}.parquet"), blocked],
         )
     else:
-        stage_v4(db, ids, period, counts, receipt, output, gaps, blocked)
+        # 월말에 V4를 동결한 후 최종 정답에서만 분할 전체의 공백을 제외한다.
+        month_gaps = status.gaps_at_month_end(split_gaps, period)
+        stage_v4(db, ids, period, counts, receipt, output, month_gaps, blocked)
     if counts[-1].stem > str(period):
         if split(counts[-1].stem) != split(str(period)):
             raise ValueError("대전 정답에 다음 분할의 기록을 사용할 수 없습니다.")
@@ -102,7 +104,7 @@ def write_augmented(db, inputs, paths, policy, output, *, horizon=LONG_HORIZON):
             [str(counts[-1]), inputs.end],
         )
     # 분할이 끝나기 전에 12시간을 채운 도시 전체 공백은 다음 달 실적에도 적용한다.
-    for lo, hi in gaps:
+    for lo, hi in split_gaps:
         db.execute("DELETE FROM eligible_slots WHERE t >= ? AND t < ?", [lo, hi])
     return merge_windows(db, original, output, inputs.start, inputs.end, policy, horizon=horizon)
 

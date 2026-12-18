@@ -39,9 +39,8 @@ def status_month(db, trips, ids, tm, month, cache):
             sources[str(m)] = digest
         paths = rk.remap_history(db, ids, month, periods, snapshot, cache / "scratch")
     path = cache / (str(month) + ".parquet")
-    _, entry = st.build_month(
-        db, paths, month, min(ids), tm["citywide_no_rentals_12h_kst_half_open"], path
-    )
+    gaps = st.gaps_at_month_end(tm["citywide_no_rentals_12h_kst_half_open"], month)
+    _, entry = st.build_month(db, paths, month, min(ids), gaps, path)
     entry["sources"] = sources
     return entry
 

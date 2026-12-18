@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing.daejeon_recent_usage import validate_month
+from ai_backend.preprocessing.daejeon_rental_profile import known_gaps
 from ai_backend.preprocessing.publication import PENDING, PUBLISH_LOCK
 from ai_backend.preprocessing.rental_10min import parse_month, publish
 from ai_backend.preprocessing.tashu_10min import INTERNAL
@@ -145,6 +146,11 @@ def batch_table(ids, times, counts, seen, rules, tier, active):
 def history_start(month: pd.Period) -> pd.Timestamp:
     """해당 판정 월에 참조할 수 있는 가장 이른 거래 시각입니다."""
     return month.start_time - pd.Timedelta(days=LOOKBACK)
+
+
+def gaps_at_month_end(gaps, month):
+    """V4 판정 시점까지 12시간을 채운 공백만 이력 구간에 적용한다."""
+    return known_gaps(gaps, history_start(month).date(), (month + 1).start_time.date())
 
 
 def build_month(db, paths, month, first, gaps, path):

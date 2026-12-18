@@ -453,3 +453,29 @@ def test_next_month_uses_same_place_after_renumbering(tmp_path, monkeypatch, pol
         row = frame.loc[("ST0007", pd.Timestamp("2025-03-31 23:50"))]
         assert [row[f"target_rental_{w}"] for w in ("0_30", "30_60", "60_120")] == [3, 3, 6]
         assert [row[f"target_return_{w}"] for w in ("0_30", "30_60", "60_120")] == [6, 6, 12]
+
+
+@pytest.mark.parametrize("policy", ["B", "C"])
+def test_v4_freezes_month_before_final_split_mask(tmp_path, monkeypatch, policy):
+    from ai_backend.preprocessing.daejeon_profile_b import status_month
+
+    ids = {m: pd.Series({"ST0003": "A"}).rename_axis("station_no")
+           for m in pd.period_range("2025-02", "2025-03", freq="M")}
+    data = pd.DataFrame({
+        "station_no": "ST0003", "rental_count": 0, "return_count": 1,
+        "bucket_start_kst": pd.date_range("2025-03-31 18:10", periods=12, freq="10min"),
+    })
+    gaps = [["2025-03-31 18:10", "2025-04-01 06:10"]]
+    with duckdb.connect() as db:
+        result = augmented_example(db, tmp_path, monkeypatch, policy, ids, {"2025-03": data}, gaps)
+        # 프로필에는 3월 이력만 제공하고 같은 V4 판정 결과를 확인한다.
+        month = pd.Period("2025-03")
+        cache = tmp_path / "profile"
+        cache.mkdir()
+        status_month(db, tmp_path, {month: ids[month]}, json.loads((tmp_path / "trips.json").read_bytes()),
+                     month, cache)
+    for path in (tmp_path / "v4.parquet", cache / "2025-03.parquet"):
+        status = pd.read_parquet(path).set_index("bucket_start_kst")
+        assert status.loc[pd.Timestamp("2025-03-31 18:10"), "return_count_v4"] == 1
+    # 6월 말까지 확정된 공백이므로 최종 60~120분 정답에는 포함하지 않는다.
+    assert ("ST0003", pd.Timestamp("2025-03-31 17:10")) not in result.index
