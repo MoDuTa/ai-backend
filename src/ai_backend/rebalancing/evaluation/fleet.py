@@ -16,8 +16,8 @@ from .day import STEPS, run_day
 from .dispatch import mock_network
 
 
-def routed_day(data, predictor, log, **components):
-    before = perf_counter()
+def routed_engine(data, predictor, **components):
+    """하루 평가와 학습 환경의 초기 차량·차고지 조건을 동일하게 구성한다."""
     points = defaultdict(list)
     for station in data.initial.stations:
         if station.center_id:
@@ -29,6 +29,12 @@ def routed_day(data, predictor, log, **components):
     trucks = [Truck(f"{key}-truck", key, point) for key, point in depots.items()]
     fleet = VehicleFleet(trucks, depots, data.locations)
     engine = data.engine(predictor=predictor, vehicles=fleet, **components)
+    return engine, fleet
+
+
+def routed_day(data, predictor, log, **components):
+    before = perf_counter()
+    engine, fleet = routed_engine(data, predictor, **components)
     setup = perf_counter() - before
     result = run_day(engine, mock=False, progress=lambda n: log(f"ortools {n}/{STEPS}"))
     # 같은 방문이 여러 회차에 남을 수 있어 계획 수와 실제 사건 수는 구분한다.
@@ -60,7 +66,7 @@ def routed_day(data, predictor, log, **components):
                 "pending_units": sum(units(v) for v in t.route),
                 "unfinished_leg_m": t.leg_m,
             }
-            for t in trucks
+            for t in fleet.trucks.values()
         ],
         "events": [
             {**asdict(e), "at": e.at.isoformat()}

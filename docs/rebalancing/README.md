@@ -96,7 +96,67 @@ assert policy.decide(obs) == actions
 result = engine.step(actions)
 ```
 
-점수 함수는 각 행을 독립적으로 계산하고 유한한 값으로 채운 [묶음 크기, 행동 수] 배열을 반환해야 합니다. 모든 묶음의 점수 계산과 행동 검사가 끝난 뒤 한 번만 배차합니다. Gymnasium 환경과 학습 모델 연결은 후속 단계입니다.
+점수 함수는 각 행을 독립적으로 계산하고 유한한 값으로 채운 [묶음 크기, 행동 수] 배열을 반환해야 합니다. 모든 묶음의 점수 계산과 행동 검사가 끝난 뒤 한 번만 배차합니다.
+
+## Gymnasium 환경
+
+[RebalancingEnv](../../src/ai_backend/rebalancing/gym_env.py)는 KST 자정부터 한 번에 서울 전역을 10분씩 진행합니다. Python 3.13을 유지하고 Gymnasium을 uv의 선택 그룹 `rl`로 분리했습니다. 기본 설치에서는 환경 테스트가 건너뛰어지며 CI는 `rl`까지 설치합니다. E와 F 모두 CPU 단일 환경에서 검사할 수 있습니다.
+
+```powershell
+uv run --locked --group rl pytest -q tests/rebalancing/test_gym_env.py
+```
+
+실제 서울 자료가 있는 PC에서 `MODUTA_DRIVE_ROOT`에 공유 루트를 지정한 뒤 `uv run --locked --group rl python`으로 아래 예제를 실행합니다. 서울 어댑터와 배차에는 프로젝트 기본 의존성도 필요합니다. 예제는 모의 센터 6곳과 과거 평균 예측을 사용합니다. 행동 0으로 환경을 점검하며 학습이나 파일 게시는 수행하지 않습니다.
+
+```python
+import os
+from dataclasses import replace
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+from ai_backend.rebalancing.adapters.seoul import load_seoul_day
+from ai_backend.rebalancing.adapters.seoul_average import load_seoul_average
+from ai_backend.rebalancing.engine import CitizenResponse
+from ai_backend.rebalancing.evaluation.dispatch import mock_network
+from ai_backend.rebalancing.evaluation.fleet import routed_engine
+from ai_backend.rebalancing.gym_env import RebalancingEnv
+from ai_backend.rebalancing.joint_policy import ActionSpace
+from ai_backend.rebalancing.observations import SlotLayout
+
+drive = Path(os.environ["MODUTA_DRIVE_ROOT"])
+days = [date(2025, 2, 12)]
+data, predictors = {}, {}
+for day in days:
+    raw = load_seoul_day(drive, day, Path("data/rebalancing_cache"))
+    data[day] = replace(raw, initial=mock_network(raw.initial, raw.locations, 6))
+    predictors[day] = load_seoul_average(drive, day)
+
+def build(day, seed):
+    engine, _ = routed_engine(
+        data[day], predictors[day], response=CitizenResponse(seed=seed), mileage_seed=seed
+    )
+    return engine
+
+layout = SlotLayout.union(d.initial for d in data.values())
+env = RebalancingEnv(days, layout, build, space=ActionSpace.JOINT)
+obs, info = env.reset(seed=42, options={"day": days[0]})
+while True:
+    mask = env.action_masks()
+    actions = np.zeros(len(obs), dtype=np.int64)
+    obs, reward, terminated, truncated, info = env.step(actions)
+    if terminated or truncated:
+        break
+
+print(info["step"], info["bike_total"], info["total_blocked_actions"])
+env.close()
+```
+
+- `reset`은 대상 날짜와 실행 시드를 생성 함수에 전달합니다. 날짜를 지정하지 않으면 목록에서 뽑습니다. 매번 차량, 원장, 사건 대기열을 새로 만들고 공휴일은 생성자의 `holidays`로 전달합니다.
+- 관측은 합집합 기준 `float32[N, 38]`입니다. E는 `ActionSpace.MILEAGE`, F는 `ActionSpace.JOINT`입니다. `action_masks()`는 현재 행동 선택에 사용합니다. 임의 표본이 마스크를 위반하면 해당 지점만 행동 0으로 바꾸고 `blocked_actions`와 `total_blocked_actions`에 기록합니다. 크기·자료형·번호 범위 오류는 실행 전에 거부합니다.
+- 보상은 직전 10분의 서울 점수입니다. `info`에서 `seoul`과 `by_center`의 원지표, 직전 결정에 참여한 `decision_active`, 다음 관측의 `active`와 `inactive` 사유를 구분합니다.
+- 144단계 후 `terminated=True`가 되며 다음 날 예측을 읽지 않고 0으로 채운 종료 관측을 반환합니다. `max_steps`를 더 짧게 지정하면 마지막에 `truncated=True`와 다음 상태의 관측을 반환합니다. 이후에는 다시 초기화합니다. 수량 보존 오류는 예외로 전파합니다.
+- `policy_spec()`과 `check_policy(spec)`은 고정 크기 정책의 열 순서, 대여소·센터 ID 순서와 행동 구성을 대조합니다. 모델 학습과 체크포인트 저장은 후속 단계입니다.
 
 ## 서울 하루 입력과 수량 검증
 

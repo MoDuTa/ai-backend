@@ -33,6 +33,22 @@ class ActionSpace(StrEnum):
         self, city: CityObservation, actions: Sequence[int] | np.ndarray
     ) -> dict[str, StationAction]:
         """전체 벡터를 먼저 검사한다. 비활성의 0과 활성의 명시적 미실시를 구분한다."""
+        result, _ = self._decode(city, actions, allow_fallback=False)
+        return result
+
+    def decode_masked(
+        self, city: CityObservation, actions: Sequence[int] | np.ndarray
+    ) -> tuple[dict[str, StationAction], int]:
+        """환경 검사 등에서 공간 안의 금지 행동만 0으로 대체하고 그 수를 반환한다."""
+        return self._decode(city, actions, allow_fallback=True)
+
+    def _decode(
+        self,
+        city: CityObservation,
+        actions: Sequence[int] | np.ndarray,
+        *,
+        allow_fallback: bool,
+    ) -> tuple[dict[str, StationAction], int]:
         if (
             not isinstance(actions, np.ndarray)
             and isinstance(actions, Sequence)
@@ -46,8 +62,12 @@ class ActionSpace(StrEnum):
         if np.any(values < 0) or np.any(values >= self.width):
             raise ValueError("행동 번호가 범위를 벗어났습니다.")
         allowed = self.masks(city).reshape(n, self.width)
-        if not allowed[np.arange(n), values].all():
-            raise ValueError("선택할 수 없는 행동이 포함되어 있습니다.")
+        blocked = ~allowed[np.arange(n), values]
+        count = int(blocked.sum())
+        if count:
+            if not allow_fallback:
+                raise ValueError("선택할 수 없는 행동이 포함되어 있습니다.")
+            values = np.where(blocked, 0, values)
         result = {}
         for i in np.flatnonzero(city.active):
             value = int(values[i])
@@ -57,7 +77,7 @@ class ActionSpace(StrEnum):
             else:
                 action = StationAction(MILEAGE[value])
             result[city.layout.station_ids[i]] = action
-        return result
+        return result, count
 
 
 class BatchedPolicy:

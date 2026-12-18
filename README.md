@@ -48,6 +48,7 @@ ai-backend/
 │  │  ├─ predictors.py  # 고정 수요 가상 예측기와 과거 평균 예측기
 │  │  ├─ observations.py # 서울 전체 대여소와 담당 센터의 정책 입력
 │  │  ├─ joint_policy.py # 마일리지·트럭 개입 행동 검사와 일괄 추론
+│  │  ├─ gym_env.py    # 선택 그룹 rl에서 실행하는 서울 하루 Gymnasium 환경
 │  │  ├─ contracts/     # 상태·예측·정책·배차·저장 규약
 │  │  └─ engine/        # 10분 단위 실적 갱신, 사건 실행과 자전거 수량 보존 검사
 │  │     └─ inventory.py # 시점별 예상 재고와 2시간 단위 최소·적정·최대 재고
@@ -1283,6 +1284,8 @@ uv run python -m ai_backend.features.rental_windows `
 같은 날의 미지급·트럭 배차·규칙 지급 효과는 [비교 정책과 보상](docs/rebalancing/README.md#비교-정책과-보상)의 `--compare-policies`로 확인합니다. 서울 전체와 센터별로 첫 실패, 재고 이탈 시간, 승인액, 주행거리, 시민 우회 시간을 계산합니다.
 
 [가변 대여소 관측과 공동 행동](docs/rebalancing/README.md#가변-대여소-관측과-공동-행동)은 같은 시각의 서울 전체 대여소를 담당 센터에 연결합니다. 정책 E는 마일리지를, 정책 F는 마일리지와 차량 개입률을 함께 결정합니다. 현재는 Python에서 점수 함수를 연결해 실행할 수 있습니다.
+
+[Gymnasium 환경](docs/rebalancing/README.md#gymnasium-환경)은 Python 3.13에서 `uv run --locked --group rl pytest -q tests/rebalancing/test_gym_env.py`로 검사합니다. 기본 대시보드와 웹 배포는 `rl` 그룹 없이 실행합니다. 현재 제공 범위는 정책 E/F의 환경 실행과 검사까지입니다.
 
 대시보드에서 서울과 공유 Drive를 선택하고 **시뮬레이션**을 엽니다. **하루 재생**에서 날짜를 불러오면 실제 대여·반납 시각과 두 대여소 좌표를 지도에 표시합니다. 재생·일시정지, 시간 슬라이더와 재생 간격을 사용할 수 있습니다. 이동 표시는 출발지와 도착지를 잇는 직선 보간입니다.
 
