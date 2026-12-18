@@ -88,7 +88,7 @@ def inspect_quality(
     totals = ", ".join(f"count({quote_column(key)})" for key in target_columns)
     if extended:
         complete = " AND ".join(f"{quote_column(key)} IS NOT NULL" for key in target_columns)
-        totals += f", countif({complete})"
+        totals += f", count(*) FILTER (WHERE {complete})"
     any_valid = " OR ".join(
         f"{quote_column(key)} IS NOT NULL" for key in target_columns
     )
