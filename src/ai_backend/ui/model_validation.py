@@ -540,6 +540,14 @@ def validation_workspace(
         update_submit = update_button
         choose_months()
 
+    def set_q04_busy(active: bool) -> None:
+        nonlocal busy
+        busy = active
+        refresh.set_enabled(not active)
+        operator_filter.set_enabled(not active)
+        if update_submit is not None:
+            update_submit()
+
     async def reload() -> None:
         nonlocal models, dataset_roots, stored, selected, scanning, labels
         if scanning or busy:
@@ -592,7 +600,15 @@ def validation_workspace(
         draw_detail()
         fixed.clear()
         with fixed:
-            q04_panel(models, dataset_roots, get_drive, evaluation, operator)
+            q04_panel(
+                models,
+                dataset_roots,
+                get_drive,
+                evaluation,
+                operator,
+                can_start=lambda: not (scanning or busy),
+                on_busy_change=set_q04_busy,
+            )
         draw_results(saved_key(selected) if selected else None)
 
     last_running = None

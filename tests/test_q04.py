@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import duckdb
@@ -11,6 +12,7 @@ import pytest
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
 
+from ai_backend.features.profile_versions import LEGACY_ESTIMATED_TARGET_BASIS
 from ai_backend.training.model_catalog import read_model_run
 from ai_backend.training.q04 import HORIZON, STATION, build_q04, dump, verify
 from ai_backend.training.q04_scoring import evaluate_q04, score_keys
@@ -21,7 +23,9 @@ from ai_backend.training.q04_sharing import (
     publish_set,
 )
 from ai_backend.training.run_history import Operator
+from ai_backend.ui import model_validation
 from ai_backend.ui.q04 import auto_share, q04_panel, rescore, share
+from ai_backend.ui.training_job import EvaluationJob
 
 
 @pytest.fixture
@@ -173,16 +177,27 @@ def test_compare_uses_intersection_and_keeps_coverage(tmp_path, fixed, monkeypat
     )
 
     monkeypatch.setattr("ai_backend.ui.q04.ROOT", fixed.parent)
+    # 이전 보고서에는 허용 오차별 비율이 없을 수 있다.
+    result["overall"]["inventory_60"]["methods"]["B01"].pop("within_1_pct")
+    dump(fixed / "scores" / f"{result['evaluation_id']}.json", result)
+    legacy = saved_run(tmp_path, "features-base-estimated_zero_v1", False)
+    other = saved_run(tmp_path, "features-other", False)
+    daejeon = replace(other, manifest={**other.manifest, "region": "daejeon"})
+    old_basis = replace(
+        other,
+        manifest={**other.manifest, "target_basis": LEGACY_ESTIMATED_TARGET_BASIS},
+    )
+    candidates = [*models, legacy, daejeon, old_basis]
     places = {
         str(tmp_path / HORIZON.dataset_folder): (
             "로컬",
-            {m.profile: {"2025-07", "2025-08"} for m in models},
+            {m.profile: {"2025-07", "2025-08"} for m in candidates},
         )
     }
 
     async def interact():
         async with user_simulation(
-            lambda: q04_panel(models, places, lambda: None, None)
+            lambda: q04_panel(candidates, places, lambda: None, None)
         ) as user:
             await user.open("/")
             [panel] = user.find(
@@ -195,7 +210,13 @@ def test_compare_uses_intersection_and_keeps_coverage(tmp_path, fixed, monkeypat
             assert set(choice.options) == {m.identity for m in models}
             [table] = user.find(kind=ui.table).elements
             assert [r["missing"] for r in table.rows] == [0, 1, 2]
+            assert table.rows[0]["within_1_pct"] == "—"
+            assert table.rows[1]["within_1_pct"] == table.rows[1]["within_2_pct"] == 100
             [metric] = user.find(kind=ui.select, content="평가 항목").elements
+            with user:
+                metric.set_value("rental_0_30")
+            [table] = user.find(kind=ui.table).elements
+            assert "within_1_pct" not in table.rows[0]
             with user:
                 metric.set_value("inventory_common_120")
             [table] = user.find(kind=ui.table).elements
@@ -212,6 +233,54 @@ def test_compare_uses_intersection_and_keeps_coverage(tmp_path, fixed, monkeypat
         # 평가 키에 없는 대여소도 JOIN 전에 검사해야 한다.
         with pytest.raises(ValueError, match="M1.*중복"):
             score_keys(db, fixed / "2025-07/keys.parquet", [duplicate])
+
+
+def test_refresh_cannot_remove_active_q04_error_panel(tmp_path, monkeypatch):
+    monkeypatch.setattr("ai_backend.ui.q04.ROOT", tmp_path / "local")
+    scans = []
+
+    def scan(*args):
+        scans.append(True)
+        return [], 0, {}, {}
+
+    monkeypatch.setattr(model_validation, "scan_validation_sources", scan)
+    evaluation = EvaluationJob()
+
+    async def interact():
+        pending = asyncio.get_running_loop().create_future()
+        monkeypatch.setattr(evaluation, "start", lambda *args: pending)
+
+        def page():
+            nonlocal reload_models
+            reload_models = model_validation.validation_workspace(
+                tmp_path,
+                tmp_path,
+                lambda: tmp_path,
+                Operator("tester"),
+                evaluation=evaluation,
+            )
+
+        reload_models = None
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [refresh] = user.find(kind=ui.button, content="모델 새로고침").elements
+            user.find(kind=ui.button, content="모델 새로고침").click()
+            await user.should_see("서울 Q04 · 공통 평가", retries=30)
+            [panel] = user.find(
+                kind=ui.expansion, content="서울 Q04 · 공통 평가"
+            ).elements
+            with user:
+                panel.set_value(True)
+            user.find(marker="q04-create").click()
+            await user.should_see("진행 상황은 모델 목록에서 확인하세요.")
+            assert not refresh.enabled
+            await reload_models()
+            assert len(scans) == 1 and not panel.is_deleted
+            pending.set_exception(ValueError("입력 누락"))
+            await user.should_see("Q04 실패 · 입력 누락")
+            assert refresh.enabled
+
+    asyncio.run(interact())
 
 
 def test_empty_first_month_preserves_later_results(tmp_path):

@@ -188,6 +188,16 @@ def _predict(db, model, source, folder):
     return path, digest
 
 
+def eligible_model(run) -> bool:
+    """지역 필드 도입 전의 서울 모델도 동일한 기준으로 선택·채점한다."""
+    return (
+        run.horizon == HORIZON
+        and run.manifest.get("region") in (None, "seoul")
+        and run.manifest.get("target_basis") != LEGACY_ESTIMATED_TARGET_BASIS
+        and not run.profile.endswith(LEGACY_ESTIMATED_SUFFIX)
+    )
+
+
 @local_job()
 def evaluate_q04(
     folder: Path,
@@ -220,12 +230,7 @@ def evaluate_q04(
         scratch = Path(temp)
         models = []
         for i, run in enumerate(runs):
-            if (
-                run.horizon != HORIZON
-                or run.manifest.get("region") not in (None, "seoul")
-                or run.manifest.get("target_basis") == LEGACY_ESTIMATED_TARGET_BASIS
-                or run.profile.endswith(LEGACY_ESTIMATED_SUFFIX)
-            ):
+            if not eligible_model(run):
                 raise ValueError(
                     "서울 120분 6모델을 선택하세요. 추정 0건 v1은 재학습이 필요합니다."
                 )

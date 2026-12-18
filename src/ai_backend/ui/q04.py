@@ -10,7 +10,7 @@ from nicegui import run, ui
 
 from ai_backend.training.model_catalog import model_labels
 from ai_backend.training.q04 import HORIZON, ROOT, build_q04
-from ai_backend.training.q04_scoring import evaluate_q04
+from ai_backend.training.q04_scoring import eligible_model, evaluate_q04
 from ai_backend.training.q04_sharing import (
     cache_set,
     catalog,
@@ -129,13 +129,15 @@ def result_table(report):
                 "rmse": "RMSE",
                 "bias": "편향",
             }
+            if item.value.startswith("inventory"):
+                columns.update(within_1_pct="±1대 이내(%)", within_2_pct="±2대 이내(%)")
             rows = [
                 {
                     "model": key,
                     **{
-                        k: round(v, 3) if v is not None else "—"
-                        for k, v in values.items()
-                        if k in columns
+                        k: round(values[k], 3) if values.get(k) is not None else "—"
+                        for k in columns
+                        if k != "model"
                     },
                 }
                 for key, values in row["methods"].items()
@@ -153,7 +155,16 @@ def result_table(report):
     refresh()
 
 
-def q04_panel(models, roots, get_drive, evaluation, operator=None):
+def q04_panel(
+    models,
+    roots,
+    get_drive,
+    evaluation,
+    operator=None,
+    *,
+    can_start=None,
+    on_busy_change=None,
+):
     with ui.expansion("서울 Q04 · 공통 평가", icon="fact_check").classes(
         "w-full dashboard-card"
     ) as panel:
@@ -252,7 +263,7 @@ def q04_panel(models, roots, get_drive, evaluation, operator=None):
                         usable = [
                             m
                             for m in models
-                            if m.horizon == HORIZON
+                            if eligible_model(m)
                             and m.training_months
                             and max(m.training_months) < months[0]
                             and set(months) <= set(available.get(m.profile, {}))
@@ -332,11 +343,18 @@ def q04_panel(models, roots, get_drive, evaluation, operator=None):
     preferred_run = [None]
 
     async def execute(job, folder=None):
+        if create.is_deleted or (can_start and not can_start()):
+            ui.notify(
+                "모델 목록 갱신 또는 검증이 끝난 뒤 다시 시도하세요.", type="warning"
+            )
+            return
         task = evaluation.start("서울 Q04", job)
         if task is None:
             ui.notify("기존 검증이 끝난 뒤 다시 시도하세요.", type="warning")
             return
         create.disable()
+        if on_busy_change:
+            on_busy_change(True)
         message.set_text("진행 상황은 모델 목록에서 확인하세요.")
         try:
             result = await shield(task)
@@ -357,9 +375,13 @@ def q04_panel(models, roots, get_drive, evaluation, operator=None):
             duckdb.Error,
             LightGBMError,
         ) as exc:
-            message.set_text(f"Q04 실패 · {exc}")
+            if not message.is_deleted:
+                message.set_text(f"Q04 실패 · {exc}")
         finally:
-            create.enable()
+            if not create.is_deleted:
+                create.enable()
+                if on_busy_change:
+                    on_busy_change(False)
 
     async def generate_set():
         drive = get_drive()
