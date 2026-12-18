@@ -289,11 +289,15 @@ uv run --locked python -m ai_backend.flows.training_pipeline --region daejeon --
 uv run --locked python -m ai_backend.flows.training_pipeline --region daejeon --resume "<워크플로우 ID>"
 ```
 
+**구버전으로 롤백할 때** 대전을 지원하지 않는 버전에서는 대전 실행을 조회하거나 재개할 수 없습니다. 가능하면 검증과 Drive 게시를 먼저 완료하세요. 중단된 상태로 롤백해야 한다면 워크플로우 기록, 학습셋, 모델, 추적 기록을 원래 위치에 보존하세요. 대전을 지원하는 버전으로 돌아온 뒤 같은 지역과 실행 ID로 위의 `--resume` 명령을 실행합니다. 별도 작업 경로를 사용했다면 기존 `--workflow-dir`도 지정합니다.
+
+재개할 때는 최초 실행의 내부 ID 설정과 입력 판본을 확인합니다. 모델 저장 후 게시가 중단된 동안 내부 ID를 새로 도입했다면 기존 실행을 그대로 재개하지 못할 수 있습니다. 기존 실행을 보존하고 변경된 입력으로 새 실행을 시작하세요.
+
 #### 대전 학습 탭
 
 지역을 **대전**으로 바꾸고 **학습** 탭에서 로컬 또는 공유 Drive의 피처 조합과 학습·검증 월을 선택합니다. 네 알고리즘의 기본 설정, 사용자 정의 설정과 Optuna 자동 튜닝을 지원합니다. 대전도 최대 예측 시간에 따라 2·4·6개 모델을 학습합니다. 120분은 0~30분, 30~60분, 60~120분에 대여와 반납을 하나씩 학습합니다. 서울의 정각 재고 검증은 대전에 적용하지 않습니다.
 
-지역을 전환하면 피처·월·설정과 제목·설명을 초기화합니다. 실행 중에는 시작한 지역의 모델 경로, 진행 표시와 실패 이력을 유지합니다.
+같은 탭을 새로고침하면 저장한 지역에서 여전히 사용 가능한 피처 조합과 학습·검증 월을 복원합니다. 사용자가 직접 지역을 전환하면 피처·월·설정과 제목·설명을 초기화합니다. 실행 중에는 시작한 지역의 모델 경로, 진행 표시와 실패 이력을 유지합니다.
 
 #### 대전 모델 C 학습 CLI
 
@@ -856,10 +860,10 @@ uv run --locked python -m ai_backend.training.q04 "$drive"
 
 학습 탭, Prefect 워크플로우와 CLI는 [공통 튜닝 모듈](src/ai_backend/training/tuning_context.py)에서 실행 지역에 맞는 학습셋과 Study를 확인합니다. 서울은 기존 경로와 명령을 그대로 씁니다. 대전은 2025년 6월까지 학습하고 2025년 7~12월 중 연속된 기간으로 후보를 비교합니다. 2026년 상반기는 독립 테스트용입니다.
 
-대전 예시에서는 2025년 6·7월 기본 조합을 미리 만들어 둡니다. 새 탐색, 재개와 조회 모두 `--region daejeon`을 지정합니다. 아래 재개 명령은 첫 실행이 중단돼 남은 Trial이 있을 때 사용합니다.
+대전 예시에서는 내부 ID v1과 정답 정책 A를 적용해 2025년 6·7월 기본 조합을 미리 만듭니다. 이때 프로필은 `features-base-id_v1`입니다. 내부 ID가 없는 기존 A 기본 조합은 `features-base`입니다. 다른 정책이나 피처 조합을 사용한다면 `--profile`에 학습 월과 검증 월이 함께 들어 있는 실제 학습셋 폴더명을 지정하세요. 새 탐색, 재개와 조회 모두 `--region daejeon`을 지정합니다. 아래 재개 명령은 첫 실행이 중단돼 남은 Trial이 있을 때 사용합니다.
 
 ```powershell
-uv run --locked python -m ai_backend.training.tune_model_c --region daejeon --study-name tashu-demo --profile features-base --train-months 2025-06 --validation-start 2025-07 --validation-end 2025-07 --trials 2
+uv run --locked python -m ai_backend.training.tune_model_c --region daejeon --study-name tashu-demo --profile features-base-id_v1 --train-months 2025-06 --validation-start 2025-07 --validation-end 2025-07 --trials 2
 uv run --locked python -m ai_backend.training.tune_model_c --region daejeon --resume tashu-demo
 uv run --locked python -m ai_backend.training.tune_model_c --region daejeon --show-study tashu-demo --share-drive "$drive"
 ```
@@ -1151,9 +1155,9 @@ uv run --locked python -m ai_backend.preprocessing.daejeon_targets `
 
 기록 기반 A의 120분 정답은 내부 ID와 실적 보유 여부에 따라 준비합니다.
 
-- **내부 ID와 필요한 10분 실적이 모두 있는 경우** 월별 생성기가 기존 v1 정답의 첫 두 구간을 유지하고 60~120분을 계산합니다. `station_identity_v1`과 `station_rekey_v1`은 같은 거래 판본이어야 합니다. 같은 분할에서 다음 달에 번호가 바뀐 대여소는 내부 ID가 같을 때만 실기록을 연결합니다.
+- **내부 ID, 60분 기준 정답과 필요한 10분 실적이 모두 있는 경우** 월별 생성기가 기존 v1 정답의 첫 두 구간을 유지하고 60~120분을 계산합니다. `station_identity_v1`과 `station_rekey_v1`은 같은 거래 판본이어야 합니다. 같은 분할에서 다음 달에 번호가 바뀐 대여소는 내부 ID가 같을 때만 실기록을 연결합니다.
 - **내부 ID가 없는 경우** 실적이 있는 PC에서 아래 명령으로 세 구간을 미리 생성합니다. 검증한 출력 폴더 전체를 Drive의 `regions/daejeon/processed/bike/targets/model_c_recorded_v1_120m-v2/`에 배치합니다. 최상위 `manifest.json`과 월별 `YYYY-MM/targets.parquet`, `YYYY-MM/manifest.json`을 함께 보존하고 기존 v1 폴더는 유지합니다.
-- **내부 ID는 있지만 필요한 실적 파일이나 실적 명세가 없는 경우** 같은 내부 ID 판본으로 미리 만든 120분 정답을 위 경로에서 읽습니다. 빈 `rental_10min/` 폴더만 있어도 동일하게 처리합니다. 추정 0건을 사용하는 B·C에는 내부 ID와 V4 판정용 거래 이력이 필요합니다.
+- **내부 ID는 있지만 60분 기준 정답, 필요한 실적 파일 또는 실적 명세가 없는 경우** 같은 내부 ID 판본으로 미리 만든 120분 정답을 위 경로에서 읽습니다. 빈 `rental_10min/` 폴더만 있어도 동일하게 처리합니다. 최상위 명세의 월별 해시와 실제 파일이 다르면 생성을 중단합니다. 추정 0건을 사용하는 B·C에는 내부 ID, 60분 기준 정답과 V4 판정용 거래 이력이 필요합니다.
 
 ```powershell
 uv run --locked python -m ai_backend.preprocessing.daejeon_targets `
