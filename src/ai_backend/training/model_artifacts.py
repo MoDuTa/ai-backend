@@ -214,7 +214,7 @@ class ModelArtifacts:
                                         break
                                     dst.write(chunk)
                             if checksum(pending) != entry["sha256"]:
-                                raise ValueError(
+                                raise _SourceReadError(
                                     "복원 도중 모델 파일이 변경되었습니다."
                                 )
                     except _SourceReadError:

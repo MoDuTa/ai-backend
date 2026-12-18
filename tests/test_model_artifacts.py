@@ -1,6 +1,7 @@
 """타깃 저장 중단·손상 및 최종 실행 게시 경계를 검증한다."""
 
 import json
+import os
 from hashlib import sha256
 from pathlib import Path
 
@@ -251,6 +252,8 @@ def test_resume_skips_inaccessible_candidate_and_preserves_others(
     for obj, payload in ((valid, b"valid"), (blocked, b"blocked"), (foreign, b"other")):
         with obj.stage(target) as path:
             path.write_bytes(payload)
+    os.utime(valid.folder / "progress.json", (1_700_000_000, 1_700_000_000))
+    os.utime(blocked.folder / "progress.json", (1_700_000_100, 1_700_000_100))
     current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
     root = valid.folder.parent
     blocked_marker = blocked.folder / "progress.json"
@@ -337,7 +340,7 @@ def test_resume_propagates_root_and_current_stage_errors(tmp_path, monkeypatch):
             current.resume(1)
 
 
-@pytest.mark.parametrize("failure_mode", ["open", "read"])
+@pytest.mark.parametrize("failure_mode", ["open", "read", "checksum"])
 def test_resume_isolates_source_copy_oserror_and_propagates_dest_error(
     tmp_path, monkeypatch, caplog, failure_mode
 ):
@@ -350,22 +353,20 @@ def test_resume_isolates_source_copy_oserror_and_propagates_dest_error(
     for obj, payload in ((valid, b"valid"), (blocked, b"blocked")):
         with obj.stage(target) as path:
             path.write_bytes(payload)
+    # resume()은 st_mtime_ns 내림차순으로 후보를 선택하므로 blocked가 항상 먼저 선택되게 고정한다.
+    os.utime(valid.folder / "progress.json", (1_700_000_000, 1_700_000_000))
+    os.utime(blocked.folder / "progress.json", (1_700_000_100, 1_700_000_100))
     current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
-    root = valid.folder.parent
     blocked_file = blocked.bundle / f"{target}.txt"
-    iterdir = Path.iterdir
     original_open = Path.open
     read_model_called = False
-
-    def ordered(path):
-        if path == root:
-            return iter([blocked.folder, valid.folder, current.folder])
-        return iterdir(path)
 
     def fake_read_model(path, *args):
         nonlocal read_model_called
         if path == blocked_file:
             read_model_called = True
+            if failure_mode == "checksum":
+                blocked_file.write_bytes(b"mutated")
         return object()
 
     class FailingReader:
@@ -382,12 +383,12 @@ def test_resume_isolates_source_copy_oserror_and_propagates_dest_error(
         if path == blocked_file and mode == "rb" and read_model_called:
             if failure_mode == "open":
                 raise PermissionError("source open blocked")
-            return FailingReader()
+            if failure_mode == "read":
+                return FailingReader()
         return original_open(path, mode, *args, **kwargs)
 
     monkeypatch.setattr(mod, "read_model", fake_read_model)
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "iterdir", ordered)
         patch.setattr(Path, "open", failing_source_open)
         current.resume(1, boundary=lambda: None)
 
@@ -395,6 +396,10 @@ def test_resume_isolates_source_copy_oserror_and_propagates_dest_error(
     assert "복구 파일 접근 실패" in caplog.text
     assert list(current.completed) == [target]
     assert (current.bundle / f"{target}.txt").read_bytes() == b"valid"
+    assert {item.name for item in current.folder.iterdir()} == {
+        "bundle",
+        "progress.json",
+    }
 
     for remaining in current.targets[1:]:
         with current.stage(remaining) as path:
