@@ -641,8 +641,7 @@ def write_neighbor_maps(root: Path) -> None:
     )
 
 
-def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
-    drive, out = work_dir / "drive", work_dir / "out"
+def write_neighbor_usage_fixture(drive: Path) -> None:
     write_fixture(drive)
     write_neighbor_maps(drive)
     (drive / STATION_SNAPSHOTS).write_text(
@@ -659,6 +658,38 @@ def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
         CROSS JOIN range(TIMESTAMP '2024-05-06 23:00', TIMESTAMP '2024-05-07 00:10',
                          INTERVAL '10 minutes') AS slots(t)
     """).write_parquet(str(drive / RENTAL_COUNTS / "2024-05.parquet"))
+
+
+def test_neighbor_features_match_across_station_batch_boundaries(work_dir, monkeypatch):
+    drive = work_dir / "drive"
+    write_neighbor_usage_fixture(drive)
+    build_recent_usage(drive, "2024-05")
+    groups = ("sd", "od", "dc", "nd_sd", "nd_od", "nd_dc")
+    outputs = []
+    for size in (100, 1):
+        monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", str(size))
+        out = work_dir / str(size)
+        build_monthly_dataset(drive, out, "2024-05", groups)
+        outputs.append(out / feature_profile(groups) / "2024-05")
+
+    # 배치가 1곳이면 기준 대여소 1과 이웃 2·3은 모두 다른 배치다.
+    # 기준판이 교체되는 자정에 이웃 실적이 실제로 반영되는지도 확인한다.
+    assert duckdb.sql("""
+        SELECT sd_rental_sum_10m, od_return_sum_10m, dc_return_sum_10m,
+               nd_sd_rental_sum_10m, nd_od_return_sum_10m, nd_dc_return_sum_10m
+        FROM read_parquet(?)
+        WHERE station_no='1' AND prediction_at_kst=TIMESTAMP '2024-05-07 00:00'
+    """, params=[str(outputs[1] / "features.parquet")]).fetchall() == [(4, 7, 2, 4, 7, 2)]
+    for name in ("features.parquet", "targets.parquet"):
+        whole, split = [pq.read_table(folder / name) for folder in outputs]
+        assert whole.equals(split)
+    whole, split = [read_quality(folder / "quality.json") for folder in outputs]
+    assert whole["neighbor_coverage"] == split["neighbor_coverage"]
+
+
+def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_neighbor_usage_fixture(drive)
     keys = ("sd", "od", "dc")
     assert not set(keys).intersection(find_month_inputs(drive, "2024-05").files)
     request = WorkflowRequest(
