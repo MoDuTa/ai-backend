@@ -126,6 +126,7 @@ def _read(path, hour):
 def _merge(paths, hour):
     # 한 대여 시간대만 메모리에 둔다. 파일 순서와 실제 응답 수신 순서는 다를 수 있다.
     rides = {}
+    conflicts = set()
     for path in sorted(paths):
         for key, row, first_rent in _read(path, hour):
             received = row["collected_at"]
@@ -144,9 +145,7 @@ def _merge(paths, hour):
                     old["return_at"],
                     old["return_station_no"],
                 ):
-                    raise ValueError(
-                        f"같은 대여에 서로 다른 반납 정보가 있습니다: {path}"
-                    )
+                    conflicts.add(key)
                 old["return_first_seen_at"] = (
                     min(first, received) if first else received
                 )
@@ -156,13 +155,22 @@ def _merge(paths, hour):
                 old["collected_at"],
             ):
                 old.update(row)
+    # 회차 순서나 이후의 같은 응답에 관계없이 충돌한 거래의 대여만 인정한다.
+    for key in conflicts:
+        rides[key].update(
+            return_at=None,
+            return_station_no=None,
+            return_first_seen_at=None,
+            use_minutes=None,
+            use_distance=None,
+        )
     for row in rides.values():
         for event in ("rent", "return"):
             first = row[f"{event}_first_seen_at"]
             row[f"{event}_delay_seconds"] = (
                 (first - row[f"{event}_at"]).total_seconds() if first else None
             )
-    return list(rides.values())
+    return list(rides.values()), len(conflicts)
 
 
 def _delays(path):
@@ -194,15 +202,18 @@ def convert(root: Path, month: str, output: Path, *, overwrite=False):
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / f"{month}.parquet"
         report = Path(tmp) / f"{month}.delays.json"
+        return_conflicts = 0
         with pq.ParquetWriter(path, SCHEMA, compression="zstd") as writer:
             for hour, paths in sorted(groups.items()):
-                records = _merge(paths, hour)
+                records, conflicts = _merge(paths, hour)
+                return_conflicts += conflicts
                 if records:
                     writer.write_table(pa.Table.from_pylist(records, schema=SCHEMA))
         result = {
             "rental_month": month,
             "snapshots": sum(map(len, groups.values())),
             "rental_hours": len(groups),
+            "return_conflicts": return_conflicts,
             **_delays(path),
         }
         result["pending_returns"] = (
