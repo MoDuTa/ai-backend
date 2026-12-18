@@ -130,3 +130,36 @@ def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch
         )
         assert flow.execute_workflow(job)
         assert job.read()["status"] == "completed"
+
+
+def test_repair_only_owned_month(tmp_path):
+    from test_training_workflow import write_workflow_inputs
+
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    req = WorkflowRequest(
+        str(drive),
+        str(tmp_path / "sets"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        True,
+    )
+    job = create_workflow(tmp_path / "jobs", req)
+    month = "2024-05"
+    flow.prepare_month.fn(job, req, month)
+    flow.generate_month.fn(job, req, month)
+    expected = flow.verify_month.fn(job, req, month)
+    folder = flow.month_folder(req, month)
+    features = folder / "features.parquet"
+    before = features.stat().st_mtime_ns
+    (folder / "targets.parquet").write_bytes(b"broken")
+    other = create_workflow(tmp_path / "jobs", req)
+    with pytest.raises(ValueError):
+        flow.verify_month.fn(other, req, month)
+    assert flow.verify_month.fn(job, req, month) == expected
+    assert features.stat().st_mtime_ns == before
+    assert job.read()["steps"][f"quality:{month}"]["repaired"]

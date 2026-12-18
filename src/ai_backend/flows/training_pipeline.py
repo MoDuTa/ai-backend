@@ -295,6 +295,9 @@ def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) ->
             include_estimated_zeros=request.include_estimated_zeros,
             horizon=request.horizon,
         )
+        job.update_step(
+            f"dataset:{month}", created_manifest=checksum(folder / "manifest.json")
+        )
         return False, f"피처 {features:,}행 · 정답 {targets:,}행"
 
     run_stage(job, f"dataset:{month}", work)
@@ -305,8 +308,7 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
     key = f"quality:{month}"
     prior = job.read()["steps"][key].get("message")
 
-    def work() -> tuple[bool, str]:
-        folder = month_folder(request, month)
+    def check(folder: Path) -> str:
         manifest = read_report(folder / "manifest.json", preserve_io=True)
         quality = read_quality(folder / "quality.json", preserve_io=True)
         files = (folder / "features.parquet", folder / "targets.parquet")
@@ -339,6 +341,54 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
             raise ValueError(
                 f"{month} 학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다."
             )
+        return dataset_id
+
+    def work() -> tuple[bool, str]:
+        folder = month_folder(request, month)
+        try:
+            dataset_id = check(folder)
+        except (ValueError, FileNotFoundError):
+            # Only repair a month created here, with its original manifest intact.
+            # A finalized model must keep its original publication checks.
+            pin = job.read()["steps"][f"dataset:{month}"].get("created_manifest")
+            manifest = folder / "manifest.json"
+            if (
+                not pin
+                or (Path(request.models) / job.model_id).exists()
+                or folder.resolve() != folder.absolute()
+                or checksum(manifest) != pin
+            ):
+                raise
+            job.boundary()
+            original = read_report(manifest, preserve_io=True)
+            matching_sources(request, month, original)
+            with TemporaryDirectory(dir=folder.parent, prefix=".repair-") as tmp:
+                staged = replace(request, datasets=tmp)
+                build_monthly_dataset(
+                    Path(request.drive),
+                    Path(tmp),
+                    month,
+                    request.features,
+                    include_estimated_zeros=request.include_estimated_zeros,
+                    horizon=request.horizon,
+                )
+                ready = month_folder(staged, month)
+                rebuilt = read_report(ready / "manifest.json", preserve_io=True)
+                if (
+                    check(ready) != original["dataset_id"]
+                    or rebuilt.get("local_only") != original.get("local_only")
+                    or checksum(manifest) != pin
+                ):
+                    raise ValueError(f"{month} 복구 결과가 원래 학습셋과 다릅니다.")
+                for name in ("features.parquet", "targets.parquet", "quality.json"):
+                    target = folder / name
+                    if not target.exists() or checksum(target) != checksum(
+                        ready / name
+                    ):
+                        (ready / name).replace(target)
+            dataset_id = check(folder)
+            job.update_step(key, repaired=True)
+            return False, dataset_id
         return prior == dataset_id, dataset_id
 
     return run_stage(job, key, work)
