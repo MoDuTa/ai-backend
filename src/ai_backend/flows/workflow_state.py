@@ -187,10 +187,14 @@ class WorkflowRecord:
         except FileExistsError:
             return True
 
-    def request_stop(self) -> bool:
+    def request_stop(self, attempt: int | None = None) -> bool:
         with self.state_lock():
             data = self.read()
-            if data["status"] != "running" or not self.active():
+            if (
+                data["status"] != "running"
+                or (attempt is not None and data["attempt"] != attempt)
+                or not self.active()
+            ):
                 return False
             self.write({**data, "status": "stopping"})
             return True

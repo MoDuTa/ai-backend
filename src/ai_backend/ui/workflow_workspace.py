@@ -45,7 +45,15 @@ STATES = {
 }
 
 
-def stop_feedback(accepted: bool | None, status: str, active: bool) -> str:
+def stop_feedback(
+    accepted: bool | None,
+    status: str,
+    active: bool,
+    *,
+    stale_attempt: bool = False,
+) -> str:
+    if stale_attempt:
+        return "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다."
     if status == "stopped":
         return "정지 완료"
     if status == "stopping" and active:
@@ -281,7 +289,7 @@ def workflow_workspace(
                 )
 
     def draw() -> WorkflowRecord | None:
-        nonlocal last_record
+        nonlocal last_record, stop_result
         occupied = training_job.occupied
         start_button.set_enabled(not occupied)
         if jobs.value is None:
@@ -305,8 +313,23 @@ def workflow_workspace(
         except (OSError, ValueError, KeyError, TypeError):
             clear_record("선택한 실행 기록을 읽을 수 없습니다.")
             return None
-        if stop_result and stop_result[:2] == (job.id, record["attempt"]):
-            stop_note.set_text(stop_feedback(stop_result[2], status, active))
+        if stop_result and stop_result[0] == job.id:
+            job_id, requested_attempt, accepted, observed_attempt = stop_result
+            current_attempt = record["attempt"]
+            if observed_attempt is None:
+                observed_attempt = (
+                    current_attempt
+                    if accepted is not True and current_attempt != requested_attempt
+                    else requested_attempt
+                )
+                stop_result = (job_id, requested_attempt, accepted, observed_attempt)
+            if observed_attempt == current_attempt:
+                stale = accepted is False and requested_attempt != current_attempt
+                stop_note.set_text(
+                    stop_feedback(accepted, status, active, stale_attempt=stale)
+                )
+            else:
+                stop_note.set_text("")
         else:
             stop_note.set_text("")
         stop.set_enabled(active and status == "running")
@@ -446,11 +469,11 @@ def workflow_workspace(
         stop.disable()
         attempt = last_record["attempt"]
         try:
-            accepted = await run.io_bound(job.request_stop)
+            accepted = await run.io_bound(job.request_stop, attempt=attempt)
         except (OSError, ValueError, RuntimeError):
             accepted = None
         if not feedback.is_deleted and jobs.value == job.id:
-            stop_result = (job.id, attempt, accepted)
+            stop_result = (job.id, attempt, accepted, None)
             draw()
             if last_record is None:
                 stop_note.set_text("정지 요청 실패 · 서버 상태를 확인할 수 없습니다.")

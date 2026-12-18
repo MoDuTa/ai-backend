@@ -846,6 +846,39 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                 assert not executions
                 [button] = user.find(kind=ui.button, content="이어 실행").elements
                 refresh = user.find(kind=ui.button, content="실행 기록 새로고침")
+
+                # 화면이 실행 1회를 보고 있는 사이 서버가 실행 2회로 바뀐 경우
+                job.update(status="running", attempt=1)
+                refresh.click()
+                await user.should_see("실행 중 · 실행 1회")
+                stop_btn = user.find(kind=ui.button, content="안전 정지")
+                job.update(status="running", attempt=2)
+                stop_btn.click()
+                await user.should_see("실행 중 · 실행 2회")
+                await user.should_see(
+                    "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다."
+                )
+                assert job.read()["status"] == "running"
+                assert stop_btn.elements.pop().enabled
+                refresh.click()
+                await user.should_see(
+                    "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다."
+                )
+
+                # 최신 실행(2회)에 대한 정지 요청은 정상 수락된다.
+                user.find(kind=ui.button, content="안전 정지").click()
+                await user.should_see("정지 요청 중 · 실행 2회")
+                await user.should_see("정지 요청 접수")
+                assert job.stopping()
+
+                # 이후 새 실행(3회)이 시작되면 이전 안내 문구는 지워진다.
+                job.update(status="running", attempt=3)
+                refresh.click()
+                await user.should_see("실행 중 · 실행 3회")
+                await user.should_not_see("정지 요청 접수")
+                await user.should_not_see(
+                    "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다."
+                )
             refresh.click()
             await user.should_see("실행 중단 · 이어 실행 가능")
             assert button.enabled
@@ -854,15 +887,39 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
 
 
 @pytest.mark.parametrize(
-    ("accepted", "status", "active", "message"),
+    ("accepted", "status", "active", "stale_attempt", "message"),
     [
-        (True, "stopping", True, "정지 요청 접수"),
-        (False, "stopping", True, "이미 정지 요청 처리 중"),
-        (True, "stopped", False, "정지 완료"),
-        (False, "completed", False, "이미 실행이 완료되었습니다."),
-        (False, "running", False, "현재 정지할 수 없는 실행입니다."),
-        (None, "running", True, "정지 요청 실패"),
+        (True, "stopping", True, False, "정지 요청 접수"),
+        (False, "stopping", True, False, "이미 정지 요청 처리 중"),
+        (True, "stopped", False, False, "정지 완료"),
+        (False, "completed", False, False, "이미 실행이 완료되었습니다."),
+        (False, "running", False, False, "현재 정지할 수 없는 실행입니다."),
+        (None, "running", True, False, "정지 요청 실패"),
+        (
+            False,
+            "running",
+            True,
+            True,
+            "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다.",
+        ),
+        (
+            False,
+            "completed",
+            False,
+            True,
+            "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다.",
+        ),
     ],
 )
-def test_stop_feedback_uses_latest_status(accepted, status, active, message):
-    assert workflow_ui.stop_feedback(accepted, status, active) == message
+def test_stop_feedback_uses_latest_status(
+    accepted, status, active, stale_attempt, message
+):
+    if stale_attempt:
+        assert (
+            workflow_ui.stop_feedback(
+                accepted, status, active, stale_attempt=stale_attempt
+            )
+            == message
+        )
+    else:
+        assert workflow_ui.stop_feedback(accepted, status, active) == message
