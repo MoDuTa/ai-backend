@@ -36,7 +36,7 @@ WITH distinct_evidence AS (
 )
 """
 
-OBSERVATIONS_SQL = (
+_OBSERVATIONS_TEMPLATE = (
     MERGED_EVIDENCE_SQL
     + """
 , time_slots AS (
@@ -51,7 +51,7 @@ OBSERVATIONS_SQL = (
 ), stations AS (
     SELECT station_no FROM operations UNION SELECT station_no FROM source_counts
 ), station_slots AS (
-    SELECT * FROM stations CROSS JOIN covered_slots
+    SELECT * FROM stations CROSS JOIN covered_slots {station_filter}
 ), status AS (
     SELECT s.station_no, s.bucket_start_kst, s.coverage_confirmed,
            coalesce(s.bucket_end_kst <= o.end_kst, false) AS operation_confirmed
@@ -69,7 +69,10 @@ OBSERVATIONS_SQL = (
 )
 
 
-def target_windows_sql(horizon: PredictionHorizon) -> str:
+OBSERVATIONS_SQL = _OBSERVATIONS_TEMPLATE.format(station_filter="")
+
+
+def target_windows_sql(horizon: PredictionHorizon, *, batched: bool = False) -> str:
     """운영·수집 근거로 만든 연속 10분 표에서 해당 구간의 모든 칸이 확인된 구간만 합산한다."""
     windows = []
     columns = []
@@ -86,7 +89,9 @@ def target_windows_sql(horizon: PredictionHorizon) -> str:
                 f"AS target_{direction}_{start}_{end}"
             )
     return (
-        OBSERVATIONS_SQL
+        _OBSERVATIONS_TEMPLATE.format(
+            station_filter="WHERE station_no BETWEEN ? AND ?" if batched else ""
+        )
         + f"""
     , targets AS (
         SELECT *, {", ".join(columns)}

@@ -11,7 +11,7 @@ import duckdb
 import pyarrow.parquet as pq
 
 from ai_backend.core import settings as storage_settings
-from ai_backend.duckdb_config import duckdb_memory_limit
+from ai_backend.duckdb_config import monthly_config
 from ai_backend.features import daejeon_monthly
 from ai_backend.features.data_versions import (
     checksum,
@@ -236,14 +236,7 @@ def upgrade_targets(
 
     with (
         TemporaryDirectory(dir=scratch_root(), prefix="moduta-upgrade-") as tmp,
-        duckdb.connect(
-            config={
-                "threads": 2,
-                "preserve_insertion_order": False,
-                "temp_directory": tmp,
-                "memory_limit": duckdb_memory_limit(),
-            }
-        ) as db,
+        duckdb.connect(config=monthly_config(tmp)) as db,
     ):
         inputs = _inputs(db, drive, original, horizon)
         used = inputs.dataset_source_paths(

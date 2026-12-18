@@ -21,16 +21,14 @@ from ai_backend.flows.workflow_state import (
     list_workflows,
 )
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
-from ai_backend.training.prediction_horizons import (
-    SUPPORTED_HORIZONS,
-    PredictionHorizon,
-)
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import (
     Operator,
     local_tracking_dir,
     redact_user_home,
 )
 from ai_backend.training.training_settings import ALGORITHM_LABELS, training_schema
+from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
 
 STATES = {
@@ -81,11 +79,8 @@ def workflow_workspace(
                 )
             minutes = (
                 ui.select(
-                    {
-                        n: f"{n}분 · 모델 {PredictionHorizon(n).model_count}개"
-                        for n in SUPPORTED_HORIZONS
-                    },
-                    value=60,
+                    horizon_options(),
+                    value=DEFAULT_UI_MINUTES,
                     label="워크플로우 최대 예측 시간",
                 )
                 .props("outlined dense")

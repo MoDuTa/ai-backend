@@ -7,6 +7,7 @@ from nicegui import ui
 
 from ai_backend.training.prediction_horizons import SUPPORTED_HORIZONS
 from ai_backend.ui.connection import logger
+from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES
 
 
 class TabState:
@@ -43,7 +44,9 @@ class TabState:
         return value if isinstance(value, str) else default
 
     def horizon_minutes(self) -> int:
-        """예측 시간을 저장하지 않던 탭은 기존 60분 구성을 사용한다."""
+        """새 탭은 120분, 예측 시간 필드가 없던 기존 탭은 60분으로 연다."""
+        if not self.values:
+            return DEFAULT_UI_MINUTES
         minutes = self.values.get("max_minutes", 60)
         return minutes if type(minutes) is int and minutes in SUPPORTED_HORIZONS else 60
 
