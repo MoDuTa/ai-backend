@@ -103,8 +103,7 @@ from ai_backend.training.tuning_space import tuning_space_from_config
 TRANSIENT_ERRORS = {errno.EAGAIN, errno.EIO, errno.ETIMEDOUT, errno.ECONNRESET}
 
 
-def retry_io(_task, _task_run, state) -> bool:
-    error = state.result(raise_on_failure=False)
+def is_transient_io_error(error: BaseException | None) -> bool:
     while isinstance(error, BaseException):
         if isinstance(error, OSError) and (
             error.errno in TRANSIENT_ERRORS
@@ -113,6 +112,10 @@ def retry_io(_task, _task_run, state) -> bool:
             return True
         error = error.__cause__
     return False
+
+
+def retry_io(_task, _task_run, state) -> bool:
+    return is_transient_io_error(state.result(raise_on_failure=False))
 
 
 IO_TASK = {
@@ -142,7 +145,7 @@ def run_stage(
     except WorkflowStopped:
         raise
     except Exception as exc:
-        if job.stopping() and isinstance(exc, OSError):
+        if job.stopping() and is_transient_io_error(exc):
             raise WorkflowStopped("정지 요청으로 파일 작업 재시도 생략") from None
         job.update_step(
             key,
@@ -253,14 +256,44 @@ def month_folder(request: WorkflowRequest, month: str) -> Path:
     return folder
 
 
+def _recorded_source_versions(
+    manifest: dict, target_paths: set[str] | None = None
+) -> dict[str, str | None] | None:
+    stored = manifest.get("source_versions", [])
+    if not isinstance(stored, list):
+        return None
+    recorded = {}
+    for item in stored:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            return None
+        name = item["path"]
+        if (target_paths is None or name not in target_paths) and (
+            moved := nationwide_destination(PurePosixPath(name), SEOUL)
+        ):
+            name = moved.as_posix()
+        if name in recorded:
+            return None
+        recorded[name] = item.get("sha256")
+    return recorded
+
+
 def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> None:
     if set(GRID_GROUPS).intersection(request.features):
         fallback = manifest.get("weather_fallback")
         if not isinstance(fallback, dict) or fallback.get("policy") != WEATHER_POLICY:
-            raise ValueError(f"{month} 기존 학습셋의 인접 격자 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
-    if "pressure" in request.features and manifest.get("pressure_release") != PRESSURE_RELEASE:
-        raise ValueError(f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
-    if (manifest.get("target_basis") == ESTIMATED_TARGET_BASIS) != request.include_estimated_zeros:
+            raise ValueError(
+                f"{month} 기존 학습셋의 인접 격자 기준이 다릅니다. 새 폴더에서 다시 생성하세요."
+            )
+    if (
+        "pressure" in request.features
+        and manifest.get("pressure_release") != PRESSURE_RELEASE
+    ):
+        raise ValueError(
+            f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요."
+        )
+    if (
+        manifest.get("target_basis") == ESTIMATED_TARGET_BASIS
+    ) != request.include_estimated_zeros:
         raise ValueError(f"{month} 기존 학습셋의 추정 0건 포함 여부가 요청과 다릅니다.")
     drive = Path(request.drive)
     inputs = find_month_inputs(
@@ -273,34 +306,30 @@ def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> No
     keys = (*REQUIRED_LABELS, *request.features)
     if any(key not in inputs.files for key in keys):
         raise ValueError(f"{month} 학습셋의 입력을 현재 Drive에서 확인할 수 없습니다.")
-    if (nd := nd_metadata(request.features, inputs.files)) and manifest.get("neighbor_nd") != nd:
-        raise ValueError(f"{month} 기존 학습셋의 N-D 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
+    if (nd := nd_metadata(request.features, inputs.files)) and manifest.get(
+        "neighbor_nd"
+    ) != nd:
+        raise ValueError(
+            f"{month} 기존 학습셋의 N-D 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요."
+        )
     if "usual_pf" in request.features and manifest.get("usual_pf") != pf_metadata(
         inputs.files["usual_pf"], inputs.start
     ):
-        raise ValueError(f"{month} 기존 학습셋의 P-F 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
+        raise ValueError(
+            f"{month} 기존 학습셋의 P-F 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요."
+        )
     paths = inputs.dataset_source_paths(
         request.features, include_estimated_zeros=request.include_estimated_zeros
     )
     versions = file_versions(paths)
     current = {local_data.source_name(path, drive): checksum(path) for path in paths}
-    stored = manifest.get("source_versions", [])
-    recorded = {}
-    if isinstance(stored, list):
-        for item in stored:
-            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-                break
-            name = item["path"]
-            if name not in current and (
-                moved := nationwide_destination(PurePosixPath(name), SEOUL)
-            ):
-                name = moved.as_posix()
-            if name in recorded:
-                break
-            recorded[name] = item.get("sha256")
-        else:
-            if file_versions(paths) == versions and current == recorded:
-                return
+    recorded = _recorded_source_versions(manifest, set(current))
+    if (
+        recorded is not None
+        and file_versions(paths) == versions
+        and current == recorded
+    ):
+        return
     raise ValueError(
         f"{month} 기존 학습셋의 입력 버전을 확인할 수 없습니다. "
         "해당 산출물을 확인하거나 새 학습셋 폴더에서 실행하세요."
@@ -342,16 +371,13 @@ def _checked_dataset_id(request: WorkflowRequest, month: str) -> str:
         or manifest.get("max_minutes", 60) != request.max_minutes
         or (
             request.max_minutes == 120
-            and manifest.get("target_columns")
-            != list(request.horizon.target_columns)
+            and manifest.get("target_columns") != list(request.horizon.target_columns)
         )
         or manifest.get("month") != month
         or set(manifest.get("feature_groups", ())) != set(request.features)
         or not all(path.is_file() for path in files)
     ):
-        raise ValueError(
-            f"{month} 학습셋 파일 또는 품질 기록이 불완전합니다. {folder}"
-        )
+        raise ValueError(f"{month} 학습셋 파일 또는 품질 기록이 불완전합니다. {folder}")
     versions = file_versions(files)
     dataset_id = dataset_checksum(files)
     rows = tuple(pq.read_metadata(path).num_rows for path in files)
@@ -363,9 +389,7 @@ def _checked_dataset_id(request: WorkflowRequest, month: str) -> str:
         or not all(rows)
         or file_versions(files) != versions
     ):
-        raise ValueError(
-            f"{month} 학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다."
-        )
+        raise ValueError(f"{month} 학습셋 체크섬 또는 행 수가 품질 기록과 다릅니다.")
     return dataset_id
 
 
@@ -405,9 +429,14 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
                 )
                 ready = month_folder(staged, month)
                 rebuilt = read_report(ready / "manifest.json", preserve_io=True)
+                rebuilt_sources = _recorded_source_versions(rebuilt)
+                original_sources = _recorded_source_versions(original)
                 if (
                     _checked_dataset_id(staged, month) != original["dataset_id"]
                     or rebuilt.get("local_only") != original.get("local_only")
+                    or not rebuilt_sources
+                    or not original_sources
+                    or rebuilt_sources != original_sources
                     or month_folder(request, month) != folder
                     or checksum(manifest) != pin
                 ):
@@ -838,7 +867,9 @@ def _pending_publication(
     finished = {"completed", "reused"}
     # 평가 기준 v2는 모델 저장 후 진행 기록만 실패한 경우도 게시 검증을 거친다.
     if run.profile != previous.profile or not _can_resume_publication(
-        job, record, current_scoring=run.manifest.get("scoring_version") == FLOW_SCORING_VERSION
+        job,
+        record,
+        current_scoring=run.manifest.get("scoring_version") == FLOW_SCORING_VERSION,
     ):
         raise ValueError("이전 피처 조합으로 학습을 완료한 기록이 일치하지 않습니다.")
 

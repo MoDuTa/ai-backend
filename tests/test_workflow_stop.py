@@ -181,6 +181,65 @@ def test_execute_workflow_serializes_active_lock_and_attempt_init(
     assert job.read()["attempt"] == 2
 
 
+def test_run_stage_converts_only_transient_io_errors_while_stopping(tmp_path):
+    import errno
+
+    from ai_backend.local_job import WorkflowStopped
+
+    job = create_workflow(
+        tmp_path / "jobs",
+        WorkflowRequest(
+            str(tmp_path),
+            "sets",
+            "models",
+            "tracking",
+            ("2024-05",),
+            "2024-06",
+            "2024-06",
+            (),
+            False,
+            rounds=1,
+        ),
+    )
+
+    with job.execution_lock():
+        # 비재시도 OSError(FileExistsError, WinError 5)는 정지 요청 중에도 실패 원인을 보존한다.
+        for exc_type, error in (
+            (FileExistsError, FileExistsError("공유 대상이 이미 존재합니다.")),
+            (
+                PermissionError,
+                type("AccessDenied", (PermissionError,), {"winerror": 5})("접근 거부"),
+            ),
+        ):
+            job.update(status="running", attempt=1)
+
+            def fail_permanent(err=error):
+                assert job.request_stop()
+                raise err
+
+            with pytest.raises(exc_type):
+                flow.run_stage(job, "share:2024-05", fail_permanent)
+            step = job.read()["steps"]["share:2024-05"]
+            assert step["status"] == "failed"
+            assert str(error) in step["message"]
+
+        # 재시도 대상 일시적 OSError(EIO, WinError 32, __cause__ 체인 포함)는 WorkflowStopped로 전환한다.
+        win_busy = PermissionError("sharing violation")
+        win_busy.winerror = 32
+        wrapped = RuntimeError("wrapped io")
+        wrapped.__cause__ = win_busy
+        for transient in (OSError(errno.EIO, "offline"), win_busy, wrapped):
+            job.update(status="running", attempt=2)
+
+            def fail_transient(err=transient):
+                assert job.request_stop()
+                raise err
+
+            with pytest.raises(WorkflowStopped):
+                flow.run_stage(job, "share:2024-05", fail_transient)
+            assert job.read()["steps"]["share:2024-05"]["status"] == "running"
+
+
 def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch):
     from prefect.testing.utilities import prefect_test_harness
     from test_training_workflow import write_workflow_inputs
@@ -324,6 +383,70 @@ def test_repair_only_owned_month(tmp_path):
     assert flow.verify_month.fn(job, req, month) == expected
     assert features.stat().st_mtime_ns == before
     assert job.read()["steps"][f"quality:{month}"]["repaired"]
+
+
+def test_repair_rejects_source_version_drift_during_rebuild(tmp_path, monkeypatch):
+    import json
+
+    from test_training_workflow import write_workflow_inputs
+
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    req = WorkflowRequest(
+        str(drive),
+        str(tmp_path / "sets"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        True,
+    )
+    job = create_workflow(tmp_path / "jobs", req)
+    month = "2024-05"
+    flow.prepare_month.fn(job, req, month)
+    flow.generate_month.fn(job, req, month)
+    flow.verify_month.fn(job, req, month)
+    folder = flow.month_folder(req, month)
+    (folder / "targets.parquet").write_bytes(b"broken")
+
+    original_build = flow.build_monthly_dataset
+
+    def drifted_build(drive_root, out_dir, *args, **kwargs):
+        result = original_build(drive_root, out_dir, *args, **kwargs)
+        rebuilt_manifest = out_dir / req.profile / month / "manifest.json"
+        data = json.loads(rebuilt_manifest.read_text(encoding="utf-8"))
+        data["source_versions"][0]["sha256"] = "0" * 64
+        rebuilt_manifest.write_text(json.dumps(data), encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(flow, "build_monthly_dataset", drifted_build)
+    with pytest.raises(ValueError, match="복구 결과가 원래 학습셋과 다릅니다"):
+        flow.verify_month.fn(job, req, month)
+    assert (folder / "targets.parquet").read_bytes() == b"broken"
+    assert not job.read()["steps"][f"quality:{month}"].get("repaired")
+
+    # 전국 경로에서 서울 지역 경로로 이동한 동일 해시 입력은 정규화 후 일치로 인정한다.
+    legacy = {
+        "source_versions": [
+            {
+                "path": "raw/bike/nationwide/daily_usage/seoul/2024/05/common.csv",
+                "sha256": "abc",
+            }
+        ]
+    }
+    migrated = {
+        "source_versions": [
+            {
+                "path": "regions/seoul/raw/bike/daily_usage/2024/05/common.csv",
+                "sha256": "abc",
+            }
+        ]
+    }
+    assert flow._recorded_source_versions(legacy) == flow._recorded_source_versions(
+        migrated
+    )
 
 
 @pytest.mark.parametrize("link", ["is_symlink", "is_junction"])
