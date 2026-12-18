@@ -223,6 +223,37 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 월별 학습셋 생성, 학습, 재검증, 정각 재고 및 교통 승하차 정제의 DuckDB 메모리 한도는 기본 `2GB`입니다. PC의 여유 메모리에 맞게 `.env`의 `MODUTA_DUCKDB_MEMORY_LIMIT`를 조정하고 `uv run --locked --env-file .env python -m ai_backend.ui.dashboard`로 실행합니다. 실행 중인 화면에 적용하려면 대시보드를 다시 시작합니다. 이 값은 DuckDB 버퍼의 한도이며 Python 프로세스 전체 메모리 사용량은 더 클 수 있습니다. [DuckDB 메모리 설정](https://duckdb.org/docs/current/configuration/pragmas#memory-limit)
 
+#### 서울 월별 학습셋의 메모리 조절
+
+서울은 한 대여소의 한 달을 유지한 채 대여소 번호 순으로 나눠 처리합니다. 100곳씩이면 31일 기준 한 번에 최대 약 45만 개의 대여소·시각 키를 처리합니다. 피처와 정답은 월별 Parquet 한 개씩 생성하고, 중복 키와 피처·정답 연결도 대여소 범위별로 검사합니다.
+
+| `.env` 설정 | 기본값 | 조절 기준 |
+| --- | --- | --- |
+| `MODUTA_DUCKDB_MEMORY_LIMIT` | `2GB` | 기존 DuckDB 연결별 버퍼 한도입니다. 이전에 설정한 값이 있으면 그 값을 사용합니다. |
+| `MODUTA_DUCKDB_THREADS` | `2` | 월별 생성 중 메모리가 부족하면 `1`로 낮춰 봅니다. 모델 학습 스레드와는 별개입니다. |
+| `MODUTA_STATION_BATCH_SIZE` | `100` | 한 번에 처리하는 대여소 수입니다. 메모리가 부족하면 `50`, `25` 순서로 줄입니다. 작을수록 쿼리 반복 횟수가 늘어납니다. |
+| `MODUTA_SCRATCH_DIR` | OS 임시 폴더 | 여유 공간이 있는 로컬 SSD 폴더를 지정합니다. DuckDB 임시 파일과 게시 전 월별 파일이 저장됩니다. |
+
+스레드 수와 배치 크기는 양의 정수입니다. 설정 변경 후 대시보드를 재시작합니다. 피처와 정답은 각각 처리한 대여소 수와 경과 시간을 표시합니다. 실패 시 마지막으로 완료한 배치와 단계, 오류를 확인하세요. 재시도하면 그 달을 처음부터 다시 만듭니다. 입력 검증이나 원본 집계는 월 단위로 수행하는 부분이 있어 배치를 줄여도 모든 단계의 메모리가 비례해 줄어들지는 않습니다.
+
+Windows에서 `WinError 206`이 뜨면 출력이나 공유 경로가 너무 긴지 확인합니다. 특히 F 조합을 공유할 때는 임시 폴더 이름까지 포함됩니다. 로컬 경로를 짧게 두거나, 긴 경로를 지원하는 환경에서는 절대 경로 앞에 `\\?\`를 붙이는 방법이 있습니다. 예를 들어 `.env`에 `MODUTA_DRIVE_ROOT=\\?\G:\팀공유\bike-ai`처럼 지정합니다. 해당 형식으로 임시 공유 폴더의 게시와 재조회를 검증했습니다. 실제 Drive 클라이언트의 동기화 상태는 별도로 확인하세요.
+
+**개발용 실데이터 측정**
+
+저장소 루트에서 `$drive`를 공유 `bike-ai` 경로로 지정하고 아래처럼 새 로컬 출력 폴더를 사용합니다. 측정 스크립트는 Drive에 결과를 게시하지 않습니다.
+
+```powershell
+uv run --locked --env-file .env python scripts/benchmark_monthly_dataset.py "$drive" 2025-01 --profile basic --output data/bench-basic
+uv run --locked --env-file .env python scripts/benchmark_monthly_dataset.py "$drive" 2025-01 --profile C --output data/bench-c
+uv run --locked --env-file .env python scripts/benchmark_monthly_dataset.py "$drive" 2025-01 --profile F --estimated --output data/bench-f
+```
+
+120분 기준입니다. `basic`은 월·계절·주말·거치대 수·NASA SRTM 고도·공휴일·격자 날씨·강수형태·해면기압을 선택합니다. C는 평소 이용량 P-F와 출퇴근 순유입량을 추가하고, F는 C에 직전 이용량 T4와 N-D 이웃 세 그룹을 더합니다. `--estimated`는 추정 0건을 포함합니다. 로그의 `elapsed_s`는 시작부터 누적한 초, `peak_rss_mib`는 0.2초 간격으로 관측한 단계별 프로세스 메모리 최댓값입니다.
+
+파일 내부의 행 묶음이 달라지면 값이 같아도 체크섬과 학습셋 ID가 달라질 수 있습니다. 기존 공유본을 보존하고 동등성 검증에서는 대여소·시각 키와 각 열의 값, 결측 위치, 품질 통계를 대조합니다.
+
+#### 보유 데이터 확인
+
 **데이터 목록·생성** 탭에서 공유 Drive의 `bike-ai` 폴더를 지정합니다. 시작 경로는 `--drive-root`나 `MODUTA_DRIVE_ROOT`로 지정할 수도 있습니다. 화면에서 연결한 경로는 같은 브라우저에 저장합니다. 시작 시와 **목록 새로고침**을 누를 때 `raw/`와 `processed/`의 파일을 탐색합니다. **보유 데이터**에서 원본·정제 파일, 설정한 학습셋 폴더와 공유 Drive의 `training_sets/`를 확인합니다. 등록된 데이터는 설명과 수록 기간 기준을 표시하고, 새 경로는 **미등록**으로 표시합니다. 지원 형식의 파일은 실제 한 행을 미리 볼 수 있습니다.
 
 상단 **지역**에서는 **서울**과 **대전**만 선택할 수 있습니다. 서울은 기본 선택이며 기존 경로의 서울 자료와 공통 입력을 사용합니다. 대전은 연결된 Drive에 `regions/daejeon/` 폴더가 있으면 표시되며 해당 지역의 자료와 공유 학습셋을 보여줍니다. 전국 API의 `page_*.json.gz`도 실제 행을 미리 볼 수 있습니다. 월별 학습셋 생성은 서울과 대전에서 지원합니다. 모델 학습·성능 검증과 워크플로우는 서울에서 실행합니다.
