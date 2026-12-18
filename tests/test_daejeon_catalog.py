@@ -39,6 +39,33 @@ def test_daejeon_catalog_groups_targets_and_keeps_unknown_tables(tmp_path):
     assert all(not e.files for e in list_datasets(tmp_path, tmp_path / "out"))
 
 
+@pytest.mark.parametrize("source", ["targets", "id_targets"])
+def test_long_targets_keep_alternate_registered_paths_outside_release(tmp_path, source):
+    from ai_backend.features.daejeon_monthly import source_path
+    from ai_backend.features.drive_catalog import catalog_path
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    identity = source_path(tmp_path, "station_identity", "")
+    identity.parent.mkdir(parents=True)
+    identity.touch()
+    pattern = "regions/daejeon/processed/alternate/model_c_recorded_v1/????-??/targets.parquet"
+    path = tmp_path / pattern.replace("????-??", "2025-04")
+    path.parent.mkdir(parents=True)
+    path.touch()
+    config = catalog_path(tmp_path, "daejeon")
+    config.parent.mkdir(parents=True)
+    spec = {"name": "별도 정답", "kind": "정제", "description": "별도 위치", "patterns": [pattern]}
+    config.write_text(json.dumps({
+        "version": 1, "region": "daejeon", "sources": {source: spec}, "groups": {},
+    }), encoding="utf-8")
+    entries = list_datasets(tmp_path, tmp_path / "out", region="daejeon",
+                            horizon=PredictionHorizon(120))
+    [item] = [entry for entry in entries if path in entry.files]
+    assert item.registered and item.name == "별도 정답"
+    assert item.period == "2025-04-01 ~ 2025-04-30"
+    assert len({e.selection_key for e in entries}) == len(entries)
+
+
 def test_profile_b_versions_are_separate_catalog_entries(tmp_path):
     root = tmp_path / "regions/daejeon/processed/bike/features"
     for version in ("v1", "v2"):

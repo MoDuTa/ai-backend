@@ -583,7 +583,7 @@ def _daejeon_long_targets(root, catalog, horizon, known):
     source = catalog.sources["targets"]
     version = PurePosixPath(source.pattern).parent.parent
     long = replace(
-        source, pattern=str(version.with_name(f"{version.name}_{horizon.storage_key}")
+        source, additional_patterns=(), pattern=str(version.with_name(f"{version.name}_{horizon.storage_key}")
                             / PurePosixPath(source.pattern).relative_to(version)),
         name=f"{source.name} · 120분 사전 생성",
         description="기록 기반 A의 0~30분, 30~60분, 60~120분 정답입니다.",
@@ -601,9 +601,25 @@ def _daejeon_long_targets(root, catalog, horizon, known):
         outputs = mapping(manifest(release / "manifest.json"), "outputs")
     except (OSError, ValueError, KeyError):
         outputs = {}
-    candidates = {p.parent.name: p for p in base.files
+    # 카탈로그에 추가한 다른 위치의 표는 표시하되 고정된 보정본과 결합하지 않는다.
+    other_entries = []
+
+    def release_files(entry, parent):
+        outside = tuple(p for p in entry.files if not p.is_relative_to(parent))
+        if outside:
+            spans = [span for p in outside if (span := _date_span(p.parent.name))]
+            period = (
+                f"{min(spans)[0]} ~ {max(spans)[1]}" if spans else "기간 확인 불가"
+            )
+            other_entries.append(replace(
+                entry, files=outside, period=period,
+                selection_key=f"{entry.selection_key}_other",
+            ))
+        return (p for p in entry.files if p.is_relative_to(parent))
+
+    candidates = {p.parent.name: p for p in release_files(base, release.parent)
                   if p.relative_to(release.parent).as_posix() not in outputs}
-    candidates.update({p.parent.name: p for p in corrected.files
+    candidates.update({p.parent.name: p for p in release_files(corrected, release)
                        if p.relative_to(release).as_posix() in outputs})
     active = {}
     for month, path in candidates.items():
@@ -616,7 +632,7 @@ def _daejeon_long_targets(root, catalog, horizon, known):
             # 목록 조회는 다른 월까지 중단하지 않는다. 생성기는 손상된 명세를 거부한다.
             continue
     if not active:
-        return [prebuilt]
+        return [prebuilt, *other_entries]
 
     def subset(entry, files):
         paths = tuple(sorted(files, key=lambda p: p.parent.name))
@@ -629,7 +645,7 @@ def _daejeon_long_targets(root, catalog, horizon, known):
                  if MONTH_PATTERN.fullmatch(p.parent.name) and p.parent.name not in active]
     if remaining:
         entries.append(subset(replace(prebuilt, selection_key="source:targets_120m"), remaining))
-    return entries
+    return [*entries, *other_entries]
 
 
 def list_datasets(
