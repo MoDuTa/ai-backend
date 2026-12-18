@@ -51,3 +51,49 @@ def test_one_walk_for_registered_discovered_and_common(tmp_path, monkeypatch):
     assert set(FileIndex.scan(tmp_path, "daejeon").files.values()) == {national, holiday}
     seoul = FileIndex.scan(tmp_path, "seoul")
     assert set(seoul.match(Path("raw/**/*.csv"))) == {station, extra}
+
+
+def test_period_cache_invalidates_only_replaced_files(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ai_backend.features import dataset_catalog as ds
+
+    paths = (tmp_path / "one.csv", tmp_path / "two.csv")
+    for path in paths:
+        path.write_text("date\n2024-01-01\n", encoding="utf-8")
+    opened = []
+    original = Path.open
+
+    def track(self, *args, **kwargs):
+        opened.append(self)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ds, "monotonic", lambda: 1)
+    monkeypatch.setattr(Path, "open", track)
+    first = ds._column_periods(paths, "csv-dates:date")
+    assert ds._column_periods(paths, "csv-dates:date") == first
+    assert opened == list(paths)
+    paths[1].write_text("date\n2025-01-01\n2025-02-01\n", encoding="utf-8")
+    opened.clear()
+    assert str(ds._column_periods(paths, "csv-dates:date")[1][1]) == "2025-02-01"
+    assert opened == [paths[1]]
+    monkeypatch.setattr(ds, "monotonic", lambda: 302)
+    ds._column_periods(paths, "csv-dates:date")
+    assert opened[1:] == list(paths)
+
+
+def test_period_read_failure_is_retried_and_hours_keep_gaps(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ai_backend.features.dataset_catalog import _inventory_period
+
+    path = tmp_path / "hours.csv"
+    path.write_text("observed_at_kst\n2025-01-01 00:00\n2025-01-01 02:00\n", encoding="utf-8")
+    with monkeypatch.context() as m:
+        def unavailable(*args, **kwargs):
+            raise OSError("offline")
+
+        m.setattr(Path, "open", unavailable)
+        with pytest.raises(OSError):
+            _inventory_period((path,), "observed-hours")
+    assert "00:00 / 2025-01-01 02:00" in _inventory_period((path,), "observed-hours")

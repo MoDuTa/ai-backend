@@ -10,8 +10,10 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
+from time import monotonic
 from zipfile import ZipFile
 
 import pyarrow.compute as pc
@@ -129,20 +131,11 @@ def file_period(path: Path) -> tuple[date, date] | None:
 def _inventory_period(files: tuple[Path, ...], coverage: str) -> str:
     spans = set()
     if coverage == "observed-hours":
-        # 같은 표의 CSV와 Parquet 중 시각 열만 읽을 수 있는 Parquet을 우선합니다.
-        parquet_files = tuple(path for path in files if path.suffix == ".parquet")
-        if not parquet_files:
-            for path in files:
-                with path.open(encoding="utf-8-sig", newline="") as stream:
-                    unique = {row["observed_at_kst"] for row in csv.DictReader(stream)}
-                for value in unique:
-                    hour = datetime.fromisoformat(value)
-                    spans.add((hour, hour))
-        files = parquet_files
+        # 동일한 표가 두 형식으로 있으면 시각 열만 읽는 Parquet을 우선한다.
+        files = tuple(path for path in files if path.suffix == ".parquet") or files
     for path in files:
         if coverage == "observed-hours":
-            column = pq.read_table(path, columns=["observed_at_kst"]).column(0)
-            spans.update((hour, hour) for hour in pc.unique(column).to_pylist())
+            spans.update(_file_spans(path, coverage))
         elif path.suffix == ".csv":
             match = re.fullmatch(
                 r"seoul_bike_inventory_hourly_(\d{10})_(\d{10})", path.stem
@@ -176,27 +169,68 @@ def _date_span(value):
     return day, day
 
 
-def _column_periods(files, coverage):
-    kind, column = coverage.split(":", 1)
+def _file_spans(path: Path, coverage: str):
+    # 목록에 표시할 기간만 캐시한다. 원본 내용, 학습 입력 및 체크섬은 캐시하지 않는다.
+    stat = path.stat()
+    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return _cached_spans(path.absolute(), coverage, version, int(monotonic() // 300))
+
+
+@lru_cache(maxsize=2048)
+def _cached_spans(path: Path, coverage: str, version: tuple, window: int):
+    """동일한 파일 정보로 교체된 경우도 최대 5분 동안만 표시값을 재사용한다."""
+    if coverage == "observed-hours":
+        if path.suffix == ".parquet":
+            column = pq.read_table(path, columns=["observed_at_kst"]).column(0)
+            hours = pc.unique(column).to_pylist()
+        else:
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                values = {row["observed_at_kst"] for row in csv.DictReader(stream)}
+            hours = [datetime.fromisoformat(value) for value in values]
+        # 중간에 수집이 끊긴 시각을 구분한다.
+        return tuple((hour, hour) for hour in hours)
+
     values = set()
-    for path in files:
+    if coverage == "metro-event-start":
+        with path.open("rb") as stream:
+            for _, node in ET.iterparse(stream):
+                if node.tag == "item":
+                    values.add(node.findtext("SDate"))
+                    node.clear()
+    elif coverage == "event-start":
+        values.update(iso_day(row["시작일"]) for row in input_events(path))
+    elif coverage == "publication":
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            values.update(date.fromisoformat(row["portal_modified_date"]) for row in csv.DictReader(stream))
+    else:
+        kind, column = coverage.split(":", 1)
         if kind in {"csv-dates", "csv-dates-cp949"}:
             encoding = "cp949" if kind == "csv-dates-cp949" else "utf-8-sig"
             with path.open(encoding=encoding, newline="") as stream:
                 fields = column.split(",")
-                values.update(
-                    row[key] for row in csv.DictReader(stream) for key in fields
-                )
+                values.update(row[key] for row in csv.DictReader(stream) for key in fields)
         else:
-            # 월별 수십만 행을 읽지 않고 Parquet 행 그룹의 최솟값·최댓값만 조회한다.
             with pq.ParquetFile(path) as pf:
                 index = pf.schema.names.index(column)
                 for i in range(pf.num_row_groups):
                     stats = pf.metadata.row_group(i).column(index).statistics
                     if stats is None or not stats.has_min_max:
-                        return []
+                        return None
                     values.update((stats.min, stats.max))
-    return [span for value in values if (span := _date_span(value))]
+    spans = [span for value in values if (span := _date_span(value))]
+    if not spans:
+        return ()
+    return ((min(start for start, _ in spans), max(end for _, end in spans)),)
+
+
+def _column_periods(files, coverage):
+    periods = []
+    for path in files:
+        spans = _file_spans(path, coverage)
+        if spans is None:  # 일부 Parquet의 통계가 없으면 전체 기간을 단정하지 않는다.
+            return []
+        periods.extend(spans)
+    return periods
 
 
 def _catalog_glob(pattern: str) -> str:
@@ -218,7 +252,7 @@ def _source_entry(
     try:
         if source.coverage.startswith(
             ("csv-dates:", "csv-dates-cp949:", "parquet-dates:")
-        ):
+        ) or source.coverage in {"metro-event-start", "event-start"}:
             periods = _column_periods(files, source.coverage)
         elif source.coverage == "static":
             if files:
@@ -236,15 +270,6 @@ def _source_entry(
                 for month, member in members.items()
                 if member["archive"] in archives and MONTH_PATTERN.fullmatch(month)
             ]
-        elif source.coverage == "metro-event-start":
-            periods = []
-            for path in files:
-                with path.open("rb") as stream:
-                    for _, node in ET.iterparse(stream):
-                        if node.tag == "item":
-                            if span := _date_span(node.findtext("SDate")):
-                                periods.append(span)
-                            node.clear()
         elif source.coverage == "snapshot-folder":
             periods = [
                 span
@@ -264,20 +289,8 @@ def _source_entry(
         elif source.coverage in {"recent-inventory-files", "observed-hours"} and files:
             period_label = _inventory_period(files, source.coverage) or period_label
             periods = []
-        elif source.coverage == "publication" and files:
-            with files[0].open(encoding="utf-8-sig", newline="") as stream:
-                days = {
-                    date.fromisoformat(row["portal_modified_date"])
-                    for row in csv.DictReader(stream)
-                }
-                periods = [(day, day) for day in days]
-        elif source.coverage == "event-start":
-            periods = [
-                (day, day)
-                for path in files
-                for row in input_events(path)
-                if (day := iso_day(row["시작일"]))
-            ]
+        elif source.coverage == "publication":
+            periods = _column_periods(files[:1], source.coverage)
         elif source.coverage in {"annual", "weather-folders"}:
             years = {
                 int(path.parent.name)
