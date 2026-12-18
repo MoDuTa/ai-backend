@@ -45,6 +45,7 @@ from ai_backend.ui.connection import RECONNECT_SECONDS, logger, watch_connection
 from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
+from ai_backend.ui.rl_workspace import rl_workspace
 from ai_backend.ui.simulation_workspace import simulation_workspace
 from ai_backend.ui.tab_state import TabState
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob, TrainingStatus
@@ -301,7 +302,7 @@ def dashboard(
             update_summary()
         if region != SEOUL and tabs.value not in ("catalog", "collection"):
             tabs.set_value("catalog")
-        for tab in (training_tab, validation_tab, workflow_tab, simulation_tab):
+        for tab in (training_tab, validation_tab, workflow_tab, rl_tab, simulation_tab):
             if region == SEOUL:
                 tab.props(remove="disable")
             else:
@@ -352,6 +353,7 @@ def dashboard(
         validation_tab = ui.tab("validation", label="성능 검증", icon="analytics")
         workflow_tab = ui.tab("workflow", label="워크플로우", icon="account_tree")
         collection_tab = ui.tab("collection", label="자동 수집 현황", icon="sensors")
+        rl_tab = ui.tab("rl", label="강화학습", icon="psychology")
         simulation_tab = ui.tab("simulation", label="시뮬레이션", icon="map")
 
     @ui.refreshable
@@ -999,6 +1001,12 @@ def dashboard(
             )
         with ui.tab_panel(collection_tab):
             refresh_collection = collection_workspace()
+        with ui.tab_panel(rl_tab):
+            refresh_rl = rl_workspace(
+                training_job,
+                lambda: source_root if region_field.value == SEOUL else None,
+                lambda: tabs.value == "rl" and region_field.value == SEOUL,
+            )
         with ui.tab_panel(simulation_tab):
             enter_simulation, pause_simulation, reset_simulation = simulation_workspace(
                 lambda: source_root
@@ -1024,6 +1032,8 @@ def dashboard(
             await refresh_validation()
         elif event.value == "collection":
             await refresh_collection()
+        elif event.value == "rl":
+            await refresh_rl()
         elif event.value == "workflow":
             await refresh_workflow_features()
 
@@ -1042,6 +1052,7 @@ def dashboard(
             "validation",
             "collection",
             "workflow",
+            "rl",
             "simulation",
         ):
             tabs.set_value(tab)

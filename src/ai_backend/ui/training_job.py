@@ -11,6 +11,7 @@ from threading import Lock
 from nicegui import background_tasks, run
 
 from ai_backend.training.train_model_c import Progress
+from ai_backend.ui.rl_training import PolicyJob
 
 logger = logging.getLogger(__name__)
 JOB_BUSY_MESSAGE = "학습·튜닝 또는 워크플로우가 진행 중입니다. 완료 후 다시 실행하세요."
@@ -70,6 +71,7 @@ class EvaluationJob:
 class TrainingJob:
     def __init__(self) -> None:
         self.evaluation = EvaluationJob()
+        self.policy = PolicyJob()
         self.workflow_id: str | None = None
         self._status: TrainingStatus | None = None
         self._lock = Lock()

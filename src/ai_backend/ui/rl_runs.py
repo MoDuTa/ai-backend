@@ -1,0 +1,148 @@
+"""서울 강화학습 탭의 로컬 실행 목록. 모델 텐서나 학습 의존성을 읽지 않는다."""
+
+import json
+import re
+from dataclasses import dataclass
+from datetime import date, timedelta
+from hashlib import sha256
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class RunRequest:
+    run_id: str
+    policy: str
+    first: date
+    last: date
+    seed: int
+    steps: int
+    completed: int = 0
+
+    def __post_init__(self):
+        if self.policy not in ("E", "F") or self.first > self.last:
+            raise ValueError("모델과 학습 날짜 순서를 확인하세요.")
+        if type(self.seed) is not int or not 0 <= self.seed < 2**32:
+            raise ValueError("시드는 0~4,294,967,295 사이의 정수로 입력하세요.")
+        if type(self.steps) is not int or self.steps <= self.completed:
+            raise ValueError(
+                f"누적 목표는 {self.completed:,}단계보다 큰 정수여야 합니다."
+            )
+
+    @property
+    def days(self):
+        return tuple(
+            self.first + timedelta(days=i)
+            for i in range((self.last - self.first).days + 1)
+        )
+
+
+@dataclass(frozen=True)
+class SavedRun:
+    run_id: str
+    steps: int
+    spec: dict
+    updates: list[dict]
+    checksum: str
+    modified: float
+
+    @property
+    def policy(self):
+        return self.spec["policy"]["policy"]
+
+    @property
+    def days(self):
+        return sorted(self.spec["inputs"]["days"])
+
+    def request(self, target: int) -> RunRequest:
+        request = RunRequest(
+            self.run_id,
+            self.policy,
+            date.fromisoformat(self.days[0]),
+            date.fromisoformat(self.days[-1]),
+            self.spec["seed"],
+            target,
+            self.steps,
+        )
+        if (
+            self.days != [d.isoformat() for d in request.days]
+            or self.spec["inputs"]["max_steps"] != 144
+        ):
+            raise ValueError(
+                "하루 144단계와 연속된 학습일로 저장한 실행만 화면에서 재개할 수 있습니다."
+            )
+        return request
+
+    def reward(self, update):
+        # 모델을 만들 당시의 가중치를 사용한다. 표시 단위는 전역 10분당 평균이다.
+        return (
+            -sum(
+                update["seoul"][key] * weight
+                for key, weight in self.spec["rewards"].items()
+            )
+            / update["steps"]
+        )
+
+
+def read_latest(folder: Path) -> SavedRun | None:
+    """미완성 임시 폴더를 제외한다. 손상된 최신 단계를 이전 것으로 대체하지 않는다."""
+    if folder.resolve() != folder or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", folder.name
+    ):
+        raise ValueError("잘못된 실행 경로")
+    steps = max(
+        (
+            int(p.name[5:])
+            for p in folder.iterdir()
+            if re.fullmatch(r"step-[0-9]{9,}", p.name)
+        ),
+        default=0,
+    )
+    if not steps:
+        return None
+    path = folder / f"step-{steps:09d}"
+    manifest = path / "manifest.json"
+    marker = path / "COMPLETE"
+    for file in (manifest, marker, path / "policy.pt", path / "resume.pt"):
+        if file.resolve() != file or not file.is_file():
+            raise ValueError("저장 파일 누락 또는 경로 오류")
+    data = manifest.read_bytes()
+    if sha256(data).hexdigest() != marker.read_text(encoding="ascii"):
+        raise ValueError("명세 체크섬 불일치")
+    record = json.loads(data)
+    if (
+        record["schema"] != 1
+        or record["local_only"] is not True
+        or record["run_id"] != folder.name
+        or record["steps"] != steps
+        or sum(u["steps"] for u in record["updates"]) != steps
+    ):
+        raise ValueError("실행 기록 불일치")
+    saved = SavedRun(
+        folder.name,
+        steps,
+        record["spec"],
+        record["updates"],
+        record["sha256"]["policy.pt"],
+        manifest.stat().st_mtime,
+    )
+    if saved.policy not in ("E", "F") or not saved.days:
+        raise ValueError("지원하지 않는 정책 또는 학습 날짜")
+    return saved
+
+
+def list_runs() -> tuple[list[SavedRun], list[str]]:
+    root = Path.cwd() / "data" / "rebalancing_runs"
+    if not root.exists():
+        return [], []
+    if root.resolve() != root:
+        raise ValueError("외부로 연결된 체크포인트 폴더는 사용할 수 없습니다.")
+    runs, errors = [], []
+    for path in root.iterdir():
+        if not path.is_dir() or path.name.startswith("."):
+            continue
+        try:
+            if saved := read_latest(path):
+                runs.append(saved)
+        except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+            errors.append(f"{path.name} · {exc}")
+    return sorted(runs, key=lambda r: r.modified, reverse=True), errors

@@ -1,0 +1,215 @@
+"""서울 E·F 학습을 NiceGUI 이벤트 루프 밖에서 실행하고 최근 상태만 보관한다."""
+
+import logging
+from dataclasses import dataclass, replace
+from importlib.util import find_spec
+from pathlib import Path
+from threading import Event, Lock
+
+from nicegui import run
+
+from .rl_runs import RunRequest, read_latest
+
+INSTALL = "uv run --locked --group rl python -m ai_backend.ui.dashboard"
+logger = logging.getLogger(__name__)
+
+
+def available():
+    return all(
+        find_spec(name) is not None for name in ("gymnasium", "torch", "ortools")
+    )
+
+
+@dataclass(frozen=True)
+class Status:
+    request: RunRequest
+    stage: str = "실행 준비"
+    running: bool = True
+    collected: int = 0
+    saved: int = 0
+    at: str = ""
+    stations: int = 0
+    active: int = 0
+    missing: int = 0
+    reward: float | None = None
+    mean_reward: float | None = None
+    loss: float | None = None
+
+
+class _Paused(Exception):
+    pass
+
+
+class PolicyJob:
+    """대시보드의 학습 실행 슬롯을 공유한다. 화면 새로고침과 무관하게 실행한다."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._status = None
+        self.stop = Event()
+
+    @property
+    def status(self) -> Status | None:
+        with self._lock:
+            return self._status
+
+    def report(self, **values):
+        with self._lock:
+            self._status = replace(self._status, **values)
+
+    def start(self, slot, drive: Path, request: RunRequest):
+        task = slot.start_task(
+            "seoul-rl", lambda: run.io_bound(self._execute, drive, request)
+        )
+        if task is None:
+            return None
+        self.stop.clear()
+        with self._lock:
+            self._status = Status(
+                request, collected=request.completed, saved=request.completed
+            )
+        return task
+
+    def _execute(self, drive, request):
+        try:
+            train_seoul(drive, request, self.report, self.stop)
+        except _Paused:
+            self.report(stage="저장 후 중단", running=False)
+        except Exception as exc:
+            logger.exception("서울 정책 학습 실패")
+            self.report(stage=f"학습 실패 · {exc}", running=False)
+        else:
+            self.report(stage="학습 완료", running=False)
+
+
+def _inputs(drive, days, report):
+    from ai_backend.rebalancing.adapters.seoul import load_seoul_day
+    from ai_backend.rebalancing.adapters.seoul_average import load_seoul_average
+    from ai_backend.rebalancing.evaluation.dispatch import mock_network
+
+    data, forecasts = {}, {}
+    for i, day in enumerate(days, 1):
+        report(stage=f"서울 자료 준비 · {day} ({i}/{len(days)})")
+        forecasts[day] = load_seoul_average(drive, day)
+        raw = load_seoul_day(drive, day, Path("data/rebalancing_cache"))
+        data[day] = replace(raw, initial=mock_network(raw.initial, raw.locations, 6))
+    return data, forecasts
+
+
+def train_seoul(drive, request, report, stop):
+    """준비 단계에서 날짜별 자료를 고정한다. 하루 반복 중 Drive를 조회하지 않는다."""
+    import torch
+
+    from ai_backend.rebalancing.engine import CitizenResponse
+    from ai_backend.rebalancing.evaluation.fleet import routed_engine
+    from ai_backend.rebalancing.gym_env import RebalancingEnv
+    from ai_backend.rebalancing.joint_policy import ActionSpace
+    from ai_backend.rebalancing.mileage_training import (
+        PPOSettings,
+        train_joint,
+        train_mileage,
+    )
+    from ai_backend.rebalancing.observations import SlotLayout
+    from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
+
+    days = request.days
+    checkpoint = CheckpointRun(
+        request.run_id, "seoul-history-v1", "past-avg-v1", "mock-6-v1"
+    )
+    settings = PPOSettings()
+    if request.completed:
+        saved = read_latest(Path.cwd() / "data" / "rebalancing_runs" / request.run_id)
+        if (
+            not saved
+            or saved.steps != request.completed
+            or saved.request(request.steps) != request
+        ):
+            raise ValueError("저장 단계가 바뀌었습니다. 목록을 새로고침하세요.")
+        if saved.spec["code_sha256"] != _code_hash():
+            raise ValueError(
+                "저장한 학습 코드와 현재 버전이 다릅니다. 새 실행을 시작하세요."
+            )
+        settings = PPOSettings(**saved.spec["ppo"])
+        checkpoint = CheckpointRun(
+            request.run_id,
+            saved.spec["input_version"],
+            saved.spec["predictor_version"],
+            saved.spec["mapping_version"],
+        )
+    data, forecasts = _inputs(drive, days, report)
+    layout = SlotLayout.union(d.initial for d in data.values())
+    report(stage="입력 판본 대조" if request.completed else "관측 통계 준비")
+
+    def build(day, seed):
+        return routed_engine(
+            data[day],
+            forecasts[day],
+            response=CitizenResponse(seed=seed),
+            mileage_seed=seed,
+        )[0]
+
+    saved_steps = collected = request.completed
+    replay = request.completed % 144
+
+    class Monitor(RebalancingEnv):
+        # 표준화와 당일 복원도 같은 step을 사용하므로 실제 학습 진도에서 분리한다.
+        def reset(self, *, seed=None, options=None):
+            self.calibrating = bool(options and "day" in options)
+            return super().reset(seed=seed, options=options)
+
+        def step(self, action):
+            nonlocal collected, replay
+            city = self.current
+            result = super().step(action)
+            if self.calibrating:
+                stage = "표준화 통계 계산"
+            elif replay:
+                replay -= 1
+                stage = "당일 행동 복원"
+            else:
+                collected += 1
+                updating = (
+                    collected == request.steps
+                    or collected - saved_steps == settings.rollout_steps
+                )
+                stage = "정책 갱신·저장" if updating else "행동 수집"
+            report(
+                stage=stage,
+                collected=collected,
+                at=city.at.strftime("%Y-%m-%d %H:%M"),
+                stations=len(city.active) - city.inactive_reason.count("absent"),
+                active=int(city.active.sum()),
+                missing=sum(
+                    bool(r and r.startswith("missing_")) for r in city.inactive_reason
+                ),
+                reward=result[1] if collected > saved_steps else None,
+            )
+            return result
+
+    def update(row):
+        nonlocal saved_steps
+        saved_steps += row.steps
+        report(
+            saved=saved_steps,
+            mean_reward=row.seoul.score() / row.steps,
+            loss=row.policy_loss,
+        )
+        if stop.is_set() and saved_steps < request.steps:
+            raise _Paused
+
+    train = train_mileage if request.policy == "E" else train_joint
+    original = torch.get_num_threads()
+    try:
+        torch.set_num_threads(2)
+        with Monitor(days, layout, build, space=ActionSpace(request.policy)) as env:
+            train(
+                env,
+                steps=request.steps,
+                seed=request.seed,
+                settings=settings,
+                on_update=update,
+                checkpoint=checkpoint,
+                resume=bool(request.completed),
+            )
+    finally:
+        torch.set_num_threads(original)
