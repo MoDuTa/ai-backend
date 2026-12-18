@@ -349,3 +349,73 @@ def test_six_weighted_models_round_trip(tmp_path, monkeypatch):
         json.loads((saved / "run.json").read_bytes())["mlflow"]["params"]["model_count"]
         == "6"
     )
+
+
+def test_profile_b_rechecks_older_month_before_remapping(tmp_path):
+    from ai_backend.features.data_versions import checksum
+    from ai_backend.preprocessing.daejeon_profile_b import status_month
+
+    months = pd.period_range("2025-03", "2025-04", freq="M")
+    outputs = {}
+    for month in months:
+        path = tmp_path / f"{month}.parquet"
+        path.write_bytes(b"original")
+        outputs[str(month)] = {"sha256": checksum(path)}
+    (tmp_path / "2025-03.parquet").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="2025-03 대전 10분 실적 판본"):
+        status_month(None, tmp_path, months, {"outputs": outputs}, months[-1], tmp_path)
+
+
+def augmented_example(db, root, monkeypatch, policy, ids, frames, gaps):
+    from ai_backend.features.data_versions import checksum
+    from ai_backend.preprocessing.daejeon_targets import build_month
+    from ai_backend.training import daejeon_targets as targets
+
+    paths, outputs = [], {}
+    for month, frame in frames.items():
+        path = root / f"{month}.parquet"
+        frame.to_parquet(path, index=False)
+        outputs[month] = {"sha256": checksum(path), "rows": len(frame)}
+        paths.append(path)
+    receipt, release = root / "trips.json", root / "release.json"
+    receipt.write_text(json.dumps(dict(
+        region="daejeon", outputs=outputs, citywide_no_rentals_12h_kst_half_open=gaps,
+    )))
+    hashes = {m: row["sha256"] for m, row in outputs.items()}
+    release.write_text(json.dumps(dict(region="daejeon", trip_checksums=hashes)))
+    monkeypatch.setattr(targets.rekey, "identities", lambda path: ids)
+    db.execute("CREATE TABLE gaps(lo TIMESTAMP, hi TIMESTAMP)")
+    if gaps:
+        db.executemany("INSERT INTO gaps VALUES (?,?)", gaps)
+    base = root / "base"
+    month = paths[0].stem
+    build_month(db, month, paths[0], paths[1] if len(paths) > 1 else None,
+                None, base, outputs, identities=ids)
+    period = pd.Period(month)
+    inputs = SimpleNamespace(
+        start=period.start_time.date(), end=(period + 1).start_time.date(),
+        files={"station_identity": (None, None, release),
+               "rentals": (base / "targets.parquet", base / "manifest.json")},
+    )
+    out = root / "augmented.parquet"
+    targets.write_augmented(db, inputs, (receipt, *paths), policy, out)
+    return pd.read_parquet(out).set_index(["station_no", "prediction_at_kst"])
+
+
+@pytest.mark.parametrize("policy", ["B", "C"])
+@pytest.mark.parametrize("begin,known", [("18:10", False), ("12:00", True)])
+def test_v4_gap_must_be_known_before_split(tmp_path, monkeypatch, policy, begin, known):
+    ids = {m: pd.Series({"ST0003": "A"}).rename_axis("station_no")
+           for m in pd.period_range("2025-05", "2025-06", freq="M")}
+    data = pd.DataFrame(dict(
+        station_no="ST0003", rental_count=0, return_count=1,
+        bucket_start_kst=pd.date_range("2025-06-30 21:00", periods=12, freq="10min"),
+    ))
+    gaps = [["2025-06-30 " + begin, "2025-07-01 06:10"]]
+    with duckdb.connect() as db:
+        result = augmented_example(db, tmp_path, monkeypatch, policy, ids, {"2025-06": data}, gaps)
+    key = ("ST0003", pd.Timestamp("2025-06-30 21:00"))
+    if known:
+        assert key not in result.index
+    else:
+        assert result.loc[key, "target_return_60_120"] == 6

@@ -1,6 +1,7 @@
 """타슈 월별 평소 이용량 B. 적용 월 전까지 판정한 V4와 실제 거래를 함께 집계한다."""
 
 import argparse
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -25,12 +26,23 @@ def status_month(db, trips, ids, tm, month, cache):
     periods = pd.period_range(
         max(min(ids), st.history_start(month).to_period("M")), month
     )
-    paths = rk.remap_history(db, ids, month, periods, trips, cache / "scratch")
+    # 매월 다시 읽는 과거 거래까지 검증하고, 검증된 사본만 번호 보정에 넘긴다.
+    sources = {}
+    with TemporaryDirectory(dir=cache) as temp:
+        snapshot = Path(temp)
+        for m in periods:
+            copy = snapshot / f"{m}.parquet"
+            shutil.copyfile(trips / copy.name, copy)
+            digest = checksum(copy)
+            if digest != tm["outputs"][str(m)]["sha256"]:
+                raise ValueError(f"{m} 대전 10분 실적 판본 불일치")
+            sources[str(m)] = digest
+        paths = rk.remap_history(db, ids, month, periods, snapshot, cache / "scratch")
     path = cache / (str(month) + ".parquet")
     _, entry = st.build_month(
         db, paths, month, min(ids), tm["citywide_no_rentals_12h_kst_half_open"], path
     )
-    entry["sources"] = {str(m): tm["outputs"][str(m)]["sha256"] for m in periods}
+    entry["sources"] = sources
     return entry
 
 
@@ -135,8 +147,6 @@ def run(bike: Path, output: Path, cache: Path, *, include_120m=False):
     with duckdb.connect(config={"threads": 2, "memory_limit": "768MB"}) as db:
         db.execute("SET temp_directory=?", [str(cache / "spill")])
         for k in pd.period_range(first, last - 1):
-            if checksum(trips / f"{k}.parquet") != tm["outputs"][str(k)]["sha256"]:
-                raise ValueError(f"{k} 대전 10분 실적 판본 불일치")
             meta = status_month(db, trips, ids, tm, k, cache)
             rk.save(cache / f"{k}.json", meta)
             receipt["outputs"][str(k + 1)] = build_profile(
