@@ -94,6 +94,7 @@ RECENT_INPUT_GROUPS = tuple(
     key for key, sources in FEATURE_SOURCES.items() if "recent_usage" in sources
 )
 NEIGHBOR_GROUPS = ("sd", "od", "dc")
+ND_GROUPS = {f"nd_{key}": key for key in NEIGHBOR_GROUPS}
 RECENT_GROUPS = tuple(key for key in RECENT_INPUT_GROUPS if key not in NEIGHBOR_GROUPS)
 INVENTORY_COUNTS = PurePosixPath(SOURCES["inventory"].pattern).parent.as_posix()
 TARGET_EVIDENCE_FILES = (

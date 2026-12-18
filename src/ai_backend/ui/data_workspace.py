@@ -36,6 +36,7 @@ from ai_backend.features.registry import (
     DEFAULT_FEATURES,
     FEATURE_LABELS,
     GROUP_OUTPUT_COLUMNS,
+    ND_GROUPS,
     NEIGHBOR_GROUPS,
     RECENT_GROUPS,
     RENTAL_COUNTS,
@@ -59,6 +60,27 @@ STAGE_LABELS = {
     BuildStage.SAVE: "파일 저장",
 }
 COLUMN_MEANINGS = {
+    **{
+        f"{group}_{direction}_sum_{minutes}m": (
+            f"N-D {method.upper()} 이웃의 직전 {minutes}분 기록된 {label} 합계 (거래 기록 없으면 결측)"
+        )
+        for group, method in ND_GROUPS.items()
+        for direction, label in (("rental", "대여"), ("return", "반납"))
+        for minutes in (10, 30, 60)
+    },
+    **{
+        f"{prefix}_active_neighbors_{minutes}m": (
+            f"직전 {minutes}분 대여 또는 반납이 기록된 {label} 이웃 수 (0~10곳)"
+        )
+        for prefix, label in (
+            ("nd_sd", "SD"), ("nd_od", "OD"), ("nd_dc_rental", "DC 대여"), ("nd_dc_return", "DC 반납")
+        )
+        for minutes in (10, 30, 60)
+    },
+    "nd_sd_mapped_neighbors": "예측일에 매핑된 SD 거리 이웃 수",
+    "nd_od_mapped_neighbors": "적용 월에 매핑된 OD 이동 이력 이웃 수",
+    "nd_dc_rental_mapped_neighbors": "적용 월에 매핑된 DC 대여 이웃 수",
+    "nd_dc_return_mapped_neighbors": "적용 월에 매핑된 DC 반납 이웃 수",
     **{
         f"{method}_{direction}_sum_{minutes}m": (
             f"{method.upper()} 이웃 중 직전 {minutes}분이 관측된 곳의 {label} 건수 합계"
@@ -119,6 +141,8 @@ COLUMN_MEANINGS = {
     "elevation_status": "고도 추출 상태 (ok는 정상, nodata는 원본 결측)",
     "rack_count": "예측 당시 공개된 기준판의 거치대 수 (대)",
     "avg_rental_10min": "월 시작 전 최대 56일간 같은 요일·10분 구간의 평균 대여 건수",
+    "pf_avg_rental_10min": "P-F로 보완한 대여소별 평소 10분 대여 건수",
+    "pf_avg_return_10min": "P-F로 보완한 대여소별 평소 10분 반납 건수",
     "avg_return_10min": "월 시작 전 최대 56일간 같은 요일·10분 구간의 평균 반납 건수",
     "commute_net_inflow": "같은 요일 출근(07~09시)·퇴근(17~19시) 각각의 10분 평균 반납−대여 (월~금, 그 외 0)",
     "sample_count": "해당 평균 계산에 쓰인 같은 요일·10분 구간의 관측 수",
@@ -128,6 +152,19 @@ COLUMN_MEANINGS = {
     "return_last_30m": "예측 시각 직전 30분간 반납 건수 (3칸 모두 관측 시)",
     "rental_last_60m": "예측 시각 직전 60분간 대여 건수 (6칸 모두 관측 시)",
     "return_last_60m": "예측 시각 직전 60분간 반납 건수 (6칸 모두 관측 시)",
+    **{
+        f"recorded_{direction}_last_{minutes}m": (
+            f"직전 {minutes}분 거래 기록이 있는 칸의 {label} 합계 (기록이 없으면 결측)"
+        )
+        for minutes in (10, 30, 60)
+        for direction, label in (("rental", "대여"), ("return", "반납"))
+    },
+    **{
+        f"recorded_slots_{minutes}m": (
+            f"직전 {minutes}분 중 대여 또는 반납이 발생한 10분 구간 수 (0~{minutes // 10}칸)"
+        )
+        for minutes in (10, 30, 60)
+    },
     "slot_10min": "하루 중 10분 구간 번호 (00:00은 0, 23:50은 143)",
     "target_rental_0_30": "기준 시각 후 0~30분 실제 대여 건수",
     "target_return_0_30": "기준 시각 후 0~30분 실제 반납 건수",
@@ -628,9 +665,8 @@ def dataset_workspace(
                     "text-negative text-sm"
                 )
             extra = {key: recipe.label for key, recipe in month_inputs.custom.items()}
-            first_neighbor = next(
-                (k for k in NEIGHBOR_GROUPS if k in month_inputs.files), None
-            )
+            first_neighbor = next((k for k in NEIGHBOR_GROUPS if k in month_inputs.files), None)
+            first_nd = next((k for k in ND_GROUPS if k in month_inputs.files), None)
             for key, title in (required_labels | options | extra).items():
                 if key not in month_inputs.files:
                     if reason := month_inputs.custom_errors.get(key):
@@ -640,9 +676,34 @@ def dataset_workspace(
                     continue
                 if key == RECENT_GROUPS[0]:
                     ui.label(
-                        "직전 이용량은 10분 기록이 한 칸이라도 빠지면 해당 구간 전체가 결측입니다. "
+                        "아래 개별 직전 이용량 6개는 10분 기록이 한 칸이라도 빠지면 해당 구간 전체가 결측입니다. "
                         "생성 후 품질 검사에서 결측률을 확인하세요. 운영 시 실시간 대여·반납 연동이 필요합니다."
                     ).classes("text-sm text-amber-900 bg-amber-50 rounded p-2")
+                if key == "usual_pf":
+                    ui.label(
+                        "P-F는 월 시작 전 8주의 같은 요일·시각에 평일/주말별 ±10분 기록을 "
+                        "최대 3칸만큼 반영합니다. 기록이 부족하면 최대 16주까지 찾아보고 "
+                        "거래 기록이 전혀 없으면 결측으로 둡니다."
+                    ).classes("text-sm subtle")
+                if key == "recent_t4":
+                    ui.label(
+                        "T4는 거래가 기록된 칸만 합산합니다. 한 칸도 없으면 합계는 결측, "
+                        "구간 수는 0입니다. 구간 수는 거래가 발생한 칸을 세며 수집 성공 여부는 알 수 없습니다."
+                    ).classes("text-sm subtle")
+                    if len(month_inputs.files[key]) == 1:
+                        ui.label("전월 실적이 없어 월초 첫 1시간은 당월 기록만 사용합니다.").classes(
+                            "text-sm text-amber-900"
+                        )
+                if key == first_nd:
+                    ui.label(
+                        "N-D는 직전 10·30·60분에 거래가 기록된 칸을 합산합니다. 참여 이웃 수와 "
+                        "전체 매핑 수를 함께 제공하며 이웃 거래가 없으면 합계는 결측입니다. "
+                        "SD·OD는 각 10개 열, DC는 대여·반납 이웃을 구분한 14개 열입니다."
+                    ).classes("text-sm subtle")
+                    if len(month_inputs.files["recent_t4"]) == 1:
+                        ui.label("N-D 월초 첫 1시간은 전월 실적이 없어 당월 기록만 사용합니다.").classes(
+                            "text-sm text-amber-900"
+                        )
                 if key == first_neighbor:
                     ui.label(
                         "이웃 이용량은 방식별 6개 열입니다. 각 구간을 관측한 이웃만 더하고, "

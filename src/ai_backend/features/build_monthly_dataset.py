@@ -31,7 +31,6 @@ from ai_backend.features.monthly_context import load_events, load_transit
 from ai_backend.features.monthly_inputs import (
     CAPACITY_JOIN,
     PRESSURE_RELEASE,
-    PRESSURE_SQL,
     SRTM_JOIN,
     STATION_SNAPSHOTS_SQL,
     TRANSIT_HISTORY_DAYS,
@@ -48,6 +47,7 @@ from ai_backend.features.neighbor_usage import (
     neighbor_join,
     stage_neighbors,
 )
+from ai_backend.features.profile_versions import GRID_GROUPS
 from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
 from ai_backend.features.registry import (
     DAEJEON_LABELS,
@@ -55,6 +55,7 @@ from ai_backend.features.registry import (
     DEFAULT_FEATURES,
     FEATURE_LABELS,
     GROUP_OUTPUT_COLUMNS,
+    ND_GROUPS,
     NEIGHBOR_GROUPS,
     RECENT_GROUPS,
     RECENT_INPUT_GROUPS,
@@ -63,11 +64,23 @@ from ai_backend.features.registry import (
     REQUIRED_LABELS,
     TARGET_EVIDENCE_FILES,
 )
+from ai_backend.features.seoul_weather import (
+    stage_pressure,
+    stage_weather_fills,
+)
 from ai_backend.features.sharing_policy import srtm_local_only
 from ai_backend.local_job import local_job
+from ai_backend.preprocessing.neighbor_usage_nd import (
+    nd_coverage,
+    nd_join,
+    nd_metadata,
+    stage_nd,
+)
 from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.preprocessing.recent_usage import recent_metadata
+from ai_backend.preprocessing.recent_usage_t4 import T4_JOIN, stage_t4, t4_column
 from ai_backend.preprocessing.rental_profile import profile_metadata
+from ai_backend.preprocessing.rental_profile_pf import pf_metadata, stage_pf
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.scratch import scratch_root
 from ai_backend.training.build_targets import (
@@ -118,7 +131,7 @@ def write_features(
     output: Path,
     *,
     legacy: bool,
-) -> None:
+) -> dict | None:
     start, end = inputs.start, inputs.end
     files = inputs.files
     columns = [
@@ -161,10 +174,19 @@ def write_features(
         )
         query_params.append(str(files[profile_keys[0]][0]))
         columns.extend(f"rp.{GROUP_OUTPUT_COLUMNS[key][0]}" for key in profile_keys)
+    if "usual_pf" in selected:
+        stage_pf(db, files["usual_pf"], start)
+        joins.append(
+            "LEFT JOIN pf_profile pf ON pf.station_no=s.station_no "
+            "AND pf.weekday=isodow(t.day) "
+            "AND pf.slot_10min=hour(t.prediction_at_kst)*6 + minute(t.prediction_at_kst)//10"
+        )
+        columns.extend(f"pf.{name}" for name in GROUP_OUTPUT_COLUMNS["usual_pf"])
     recent_keys = [key for key in selected if key in RECENT_GROUPS]
     neighbors = tuple(key for key in selected if key in NEIGHBOR_GROUPS)
-    if neighbors:
-        stage_neighbors(db, inputs, neighbors)
+    nd_groups = tuple(key for key in selected if key in ND_GROUPS)
+    if neighbors or nd_groups:
+        stage_neighbors(db, inputs, neighbors, nd_groups)
     if recent_keys:
         # 관측되지 않은 시각도 학습셋에 남기고 최근 이용량만 NULL로 둡니다.
         recent_table = "recent_counts" if neighbors else "read_parquet(?)"
@@ -186,40 +208,31 @@ def write_features(
             )
         )
 
+    grid_groups = tuple(key for key in GRID_GROUPS if key in selected)
+    weather_info = stage_weather_fills(db, inputs, grid_groups) if grid_groups else {}
     if "pressure" in selected:
-        db.execute(
-            "CREATE TEMP TABLE pressure AS " + PRESSURE_SQL,
-            [[str(path) for path in files["pressure"]], start, end],
-        )
-        # 같은 시각에는 모든 서울 대여소가 직전 정각 값을 공유한다. 누락 시 NULL이다.
+        weather_info["pressure_previous_hours"] = stage_pressure(db, inputs)
         joins.append("LEFT JOIN pressure p ON p.observed_at_kst=t.observation_hour")
         columns.append("p.sea_level_pressure_hpa")
 
-    for key, dtype in (("weather", "FLOAT"), ("precipitation", "UTINYINT")):
-        values = GROUP_OUTPUT_COLUMNS[key]
-        if key not in selected:
-            if legacy and key == "precipitation":
-                columns.append("NULL::UTINYINT AS precipitation_type")
-            continue
-        projections = ", ".join(
-            f"try_cast({name} AS {dtype}) AS {name}" for name in values
-        )
-        db.execute(
-            f"""
-            CREATE TEMP TABLE {key} AS
-            SELECT left(observed_at_kst,19)::TIMESTAMP AS observed_at,
-                   nx::INTEGER AS nx, ny::INTEGER AS ny, {projections}
-            FROM read_csv(?, header=true, all_varchar=true)
-            WHERE left(observed_at_kst,19)::TIMESTAMP >= ?::DATE - INTERVAL '1 hour'
-              AND left(observed_at_kst,19)::TIMESTAMP < ?::DATE - INTERVAL '1 hour'
-            """,
-            [[str(path) for path in files[key]], start, end],
-        )
+    for key in grid_groups:
         joins.append(
             f"LEFT JOIN {key} ON {key}.observed_at=t.observation_hour "
             f"AND {key}.nx=s.nx::INTEGER AND {key}.ny=s.ny::INTEGER"
         )
-        columns.extend(f"{key}.{name}" for name in values)
+    use_fills = bool(weather_info.get("stations"))
+    if use_fills:
+        joins.append(
+            "LEFT JOIN weather_fills wf ON wf.snapshot_month=s.snapshot_month "
+            "AND wf.station_no=s.station_no AND wf.observed_at=t.observation_hour"
+        )
+    for key in grid_groups:
+        for name in GROUP_OUTPUT_COLUMNS[key]:
+            columns.append(
+                f"coalesce({key}.{name}, wf.{name}) AS {name}" if use_fills else f"{key}.{name}"
+            )
+    if legacy and "precipitation" not in selected:
+        columns.append("NULL::UTINYINT AS precipitation_type")
 
     transit = {mode: files[mode] for mode in ("bus", "subway") if mode in selected}
     if transit:
@@ -263,10 +276,28 @@ def write_features(
             joins.append(join)
             columns.extend(values)
 
-    # 이웃 집계의 대여소 번호 범위는 아래 배치 루프에서 마지막에 바인딩한다.
+    # T4와 이웃 집계의 대여소 번호 범위는 아래 배치 루프에서 마지막에 바인딩한다.
+    use_t4 = "recent_t4" in selected
+    if use_t4 or nd_groups:
+        stage_t4(db, files["recent_t4"], start, end)
+    if nd_groups:
+        stage_nd(db, nd_groups)
+    if use_t4 and nd_groups:
+        joins.append(
+            "LEFT JOIN nd_recent t4 ON t4.station_no=s.station_no "
+            "AND t4.prediction_at_kst=t.prediction_at_kst"
+        )
+    elif use_t4:
+        joins.append(T4_JOIN)
+    if use_t4:
+        columns.extend(t4_column(name) for name in GROUP_OUTPUT_COLUMNS["recent_t4"])
     for key in neighbors:
         joins.append(neighbor_join(key))
         columns.extend(f"{key}.{name}" for name in GROUP_OUTPUT_COLUMNS[key])
+    for key in nd_groups:
+        join, values = nd_join(key)
+        joins.append(join)
+        columns.extend(values)
 
     query = (
         station_query(coordinates="srtm_elevation" in selected)
@@ -286,11 +317,9 @@ def write_features(
         """
     )
     order = " ORDER BY s.station_no, t.prediction_at_kst"
-    if not recent_keys and not neighbors:
-        db.sql(query + order, params=query_params).write_parquet(
-            str(output), compression="zstd"
-        )
-        return
+    if not recent_keys and not neighbors and not use_t4 and not nd_groups:
+        db.sql(query + order, params=query_params).write_parquet(str(output), compression="zstd")
+        return weather_info
 
     # 최근 실적은 월 수백만 행입니다. 번호순으로 나눠 조인하고 한 파일에
     # 차례로 써서 전체 대여소를 동시에 정렬할 때의 메모리 사용을 줄입니다.
@@ -299,7 +328,8 @@ def write_features(
         + "SELECT DISTINCT station_no FROM stations WHERE nullif(station_no, '') IS NOT NULL ORDER BY 1",
         [query_params[0]],
     ).fetchall()
-    batch_size = 100 if neighbors else 400
+    batch_size = 100 if neighbors or use_t4 or nd_groups else 400
+    bound_pairs = 1 + len(neighbors) + len(nd_groups) + int(use_t4 and not nd_groups)
     writer = None
     try:
         for index in range(0, len(numbers), batch_size):
@@ -307,7 +337,7 @@ def write_features(
             bounds = [group[0][0], group[-1][0]]
             rows = db.sql(
                 query + " AND s.station_no BETWEEN ? AND ?" + order,
-                params=query_params + bounds * (len(neighbors) + 1),
+                params=query_params + bounds * bound_pairs,
             ).to_arrow_reader(100_000)
             if writer is None:
                 writer = pq.ParquetWriter(output, rows.schema, compression="zstd")
@@ -316,6 +346,11 @@ def write_features(
     finally:
         if writer is not None:
             writer.close()
+        if use_t4 or nd_groups:
+            db.execute("DROP TABLE t4_counts")
+        if nd_groups:
+            db.execute("DROP TABLE nd_recent")
+    return weather_info
 
 
 @local_job()
@@ -379,10 +414,10 @@ def build_monthly_dataset(
     # 기존 60분 학습·공유 목록과 다른 정답 구성이 섞이지 않게 분리한다.
     output_dir = horizon.dataset_root(output_dir)
     parent = regional_output(output_dir, region)
-    if not legacy or include_estimated_zeros:
-        parent /= feature_profile(
-            selected, include_estimated_zeros=include_estimated_zeros
-        )
+    # 기본 호출도 같은 기상 정책 경로에 쓴다. 강수형태 자료가 없는 달에도
+    # 기본 스키마는 NULL 열을 포함하므로 명시적으로 강수형태를 뺀 조합과 구분한다.
+    groups = DEFAULT_FEATURES if legacy else selected
+    parent /= feature_profile(groups, include_estimated_zeros=include_estimated_zeros)
     destination = parent / month
     if destination.exists():
         raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
@@ -468,6 +503,7 @@ def build_monthly_dataset(
                 "preserve_insertion_order": False,
             }
         ) as db:
+            weather_info = None
             if daejeon:
                 station_hashes = tuple(
                     source_hashes[local_data.source_name(file, drive)]
@@ -477,7 +513,7 @@ def build_monthly_dataset(
                     db, inputs, selected, feature_path, station_hashes=station_hashes
                 )
             else:
-                write_features(db, inputs, selected, feature_path, legacy=legacy)
+                weather_info = write_features(db, inputs, selected, feature_path, legacy=legacy)
             feature_count = pq.read_metadata(feature_path).num_rows
             if not feature_count:
                 raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
@@ -502,6 +538,11 @@ def build_monthly_dataset(
             neighbors = tuple(key for key in selected if key in NEIGHBOR_GROUPS)
             if neighbors:
                 quality["neighbor_coverage"] = neighbor_coverage(db, neighbors)
+            nd_groups = tuple(key for key in selected if key in ND_GROUPS)
+            if nd_groups:
+                quality.setdefault("neighbor_coverage", {}).update(
+                    nd_coverage(db, feature_path, nd_groups)
+                )
             for key in selected:
                 if (recipe := inputs.custom.get(key)) and all(
                     quality["feature_missing"][column]["count"] == feature_count
@@ -541,10 +582,18 @@ def build_monthly_dataset(
             "dataset_id": dataset_id,
             "code": code_version(),
             "quality_file": "quality.json",
-            "feature_groups": selected,
+            "feature_groups": groups,
+            "missing_optional_groups": [key for key in groups if key not in selected],
             "local_only": local_only,
             "rental_profile": rental_info,
+            "usual_pf": pf_metadata(inputs.files["usual_pf"], inputs.start)
+            if "usual_pf" in selected else None,
             "recent_usage": recent_info,
+            "neighbor_nd": nd_metadata(selected, inputs.files),
+            "recent_t4": {
+                "basis": "recorded_nonempty_buckets_v1",
+                "previous_month_available": len(inputs.files["recent_t4"]) == 2,
+            } if "recent_t4" in selected else None,
             "regional_catalog_sha256": catalog.digest,
             "feature_rows": feature_count,
             "target_rows": target_count,
@@ -571,6 +620,8 @@ def build_monthly_dataset(
                 if (recipe := inputs.custom.get(key))
             },
         }
+        if weather_info:
+            metadata["weather_fallback"] = weather_info
         if daejeon:
             metadata["region"] = region
             metadata["dc_case"] = daejeon_monthly.CASE if "dc" in selected else None

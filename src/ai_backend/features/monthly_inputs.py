@@ -19,6 +19,7 @@ from ai_backend.features.dataset_catalog import (
     MONTH_PATTERN,
     holiday_items,
 )
+from ai_backend.features.profile_versions import PRESSURE_FALLBACK
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.features.registry import (
     HOLIDAY_FILES,
@@ -42,7 +43,12 @@ from ai_backend.features.registry import (
 )
 from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.recent_usage import recent_metadata
-from ai_backend.preprocessing.rental_profile import profile_inputs, profile_metadata
+from ai_backend.preprocessing.rental_profile import (
+    history_files,
+    profile_inputs,
+    profile_metadata,
+)
+from ai_backend.preprocessing.rental_profile_pf import HISTORY_DAYS as PF_HISTORY_DAYS
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.preprocessing.seoul_srtm import RAW as SRTM_RAW
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
@@ -50,19 +56,22 @@ from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionH
 
 TRANSIT_HISTORY_DAYS = 56
 WEATHER_LAG_MINUTES = 60
+# 첫 예측의 관측값이 빠졌다면 전월 22시까지 필요하다. 공개 시차 자체는 그대로다.
+WEATHER_LOOKBACK_MINUTES = WEATHER_LAG_MINUTES + 60
 
 # 실시간 수신 기록이 없는 과거 ASOS에도 격자 실황과 같은 지연을 가정한다.
 # 월초 00:00~00:50에는 전월 23시가 필요하고, 말일 23시는 다음 달부터 쓴다.
 PRESSURE_RELEASE = {
     "station_id": 108,
     "policy": "hourly_lag",
+    "fallback": PRESSURE_FALLBACK,
     "lag_minutes": WEATHER_LAG_MINUTES,
 }
 PRESSURE_SQL = f"""
 SELECT observed_at_kst, sea_level_pressure_hpa
 FROM read_parquet(?)
 WHERE station_id = {PRESSURE_RELEASE["station_id"]}
-  AND observed_at_kst >= ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
+  AND observed_at_kst >= ?::DATE - INTERVAL '{WEATHER_LOOKBACK_MINUTES} minutes'
   AND observed_at_kst < ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
   AND date_trunc('hour', observed_at_kst) = observed_at_kst
   AND pressure_status IN ('normal', 'unflagged')
@@ -421,20 +430,45 @@ def find_month_inputs(
         custom_errors.update(target_inputs.custom_errors)
         use_evidence = "target_evidence" in files
         if "rentals" in files:
+            previous = existing(f"{RENTAL_COUNTS}/{previous_day:%Y-%m}.parquet")
+            # T4는 전월·당월의 실제 거래만 쓴다. 다음 달 거래는 정답 전용이다.
+            files["recent_t4"] = (*previous, files["rentals"][0])
+            if custom_keys is None or "usual_pf" in custom_keys:
+                try:
+                    history = history_files(root, start, PF_HISTORY_DAYS)
+                except FileNotFoundError as exc:
+                    custom_errors["usual_pf"] = str(exc)
+                else:
+                    if matching_rows(
+                        db,
+                        tuple(history),
+                        """SELECT station_no FROM read_parquet(?)
+                           WHERE bucket_start_kst >= ? AND bucket_start_kst < ?
+                             AND (rental_count > 0 OR return_count > 0) LIMIT 1""",
+                        start - timedelta(days=PF_HISTORY_DAYS),
+                        start,
+                    ):
+                        files["usual_pf"] = tuple(history)
+                    else:
+                        custom_errors["usual_pf"] = "이전 16주에 읽을 수 있는 거래 기록이 없습니다."
             recent = existing(RECENT_USAGE.format(month=month))
             if recent and recent_metadata(recent[0], start, use_evidence):
-                previous = existing(f"{RENTAL_COUNTS}/{previous_day:%Y-%m}.parquet")
                 files.update(dict.fromkeys(RECENT_GROUPS, (*recent, *previous)))
-                for key in NEIGHBOR_GROUPS:
-                    if "stations" not in files or (
-                        custom_keys is not None and key not in custom_keys
-                    ):
-                        continue
-                    maps = neighbor_maps(db, root, stations[0], start, end, key)
+            # 매핑 파일은 공유하지만 N-D는 T4와 같은 10분 실적에서 직접 계산한다.
+            for key in NEIGHBOR_GROUPS:
+                requested = {
+                    name: files[source]
+                    for name, source in ((key, RECENT_GROUPS[0]), (f"nd_{key}", "recent_t4"))
+                    if source in files and (custom_keys is None or name in custom_keys)
+                }
+                if not requested or "stations" not in files:
+                    continue
+                maps = neighbor_maps(db, root, stations[0], start, end, key)
+                for name, sources in requested.items():
                     if maps:
-                        files[key] = (*recent, *previous, *maps)
+                        files[name] = (*sources, *maps)
                     else:
-                        custom_errors[key] = "해당 월에 적용할 매핑 파일이 없습니다."
+                        custom_errors[name] = "해당 월에 적용할 매핑 파일이 없습니다."
             wants_profile = custom_keys is None or set(custom_keys).intersection(RENTAL_PROFILE_GROUPS)
             profile = existing(RENTAL_PROFILE.format(month=month)) if wants_profile else ()
             # 운영 근거가 추가되면 같은 기준으로 프로필도 다시 정제해야 합니다.
@@ -484,8 +518,8 @@ def find_month_inputs(
                     (path,),
                     f"""
                 SELECT nx, ny, {columns} FROM read_csv(?, header=true, all_varchar=true)
-                WHERE try_cast(left(observed_at_kst,19) AS TIMESTAMP) >= ?::DATE - INTERVAL '1 hour'
-                  AND try_cast(left(observed_at_kst,19) AS TIMESTAMP) < ?::DATE - INTERVAL '1 hour'
+                WHERE try_cast(left(observed_at_kst,19) AS TIMESTAMP) >= ?::DATE - INTERVAL '{WEATHER_LOOKBACK_MINUTES} minutes'
+                  AND try_cast(left(observed_at_kst,19) AS TIMESTAMP) < ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
                 LIMIT 1
             """,
                     start,
