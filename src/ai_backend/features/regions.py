@@ -25,7 +25,7 @@ REGION_LABELS = {
 NATIONWIDE = Path("raw/bike/nationwide")
 NATIONWIDE_SNAPSHOT = re.compile(r"20\d\d-\d\d-\d\d")
 ARTIFACT_DIRS = {"training_sets", "models", "tuning_studies"}
-NON_DATA_DIRS = {"config", "evaluation", "evaluations", "metadata", *ARTIFACT_DIRS}
+NON_DATA_DIRS = {"archive", "config", "evaluation", "evaluations", "metadata", *ARTIFACT_DIRS}
 
 
 def training_region(value: object) -> str:
@@ -95,9 +95,13 @@ def catalog_roots(root: Path, region: str) -> Iterator[tuple[str, Path]]:
     if region == SEOUL:
         yield "원본", root / "raw"
         yield "정제", root / "processed"
-        yield "원본", root / NATIONWIDE / "daily_usage" / SEOUL
-        for snapshot in sorted((root / NATIONWIDE / "station").glob("20??-??-??")):
-            yield "원본", snapshot / SEOUL
+    # 전국 원본은 다른 지역의 하위 파일을 훑지 않고 해당 지역만 확인한다.
+    yield "원본", root / NATIONWIDE / "daily_usage" / region
+    for snapshot in (root / NATIONWIDE / "station").glob("20??-??-??"):
+        yield "원본", snapshot / region
+    yield "원본", root / "common/calendar/holiday"
+    if region != SEOUL:
+        yield "원본", root / "raw/calendar/holiday"
     if area.is_dir():
         yield "원본", area
 

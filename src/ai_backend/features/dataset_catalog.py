@@ -5,7 +5,6 @@ import csv
 import gzip
 import io
 import json
-import os
 import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -20,6 +19,7 @@ import pyarrow.parquet as pq
 from openpyxl import load_workbook
 
 from ai_backend.core.paths import RegionPaths
+from ai_backend.features.catalog_index import FileIndex
 from ai_backend.features.custom_features import (
     CUSTOM_KEY,
     CustomFeature,
@@ -28,7 +28,6 @@ from ai_backend.features.custom_features import (
 from ai_backend.features.drive_catalog import (
     Catalog,
     CatalogDefinitions,
-    allowed_path,
     read_catalog,
 )
 from ai_backend.features.monthly_quality import read_report
@@ -39,13 +38,8 @@ from ai_backend.features.profile_versions import (
 )
 from ai_backend.features.regions import (
     DAEJEON,
-    NATIONWIDE,
-    NON_DATA_DIRS,
     SEOUL,
     artifact_region,
-    catalog_roots,
-    is_regional_source,
-    region_root,
     regional_output,
     shared_artifact_dir,
 )
@@ -55,7 +49,6 @@ from ai_backend.features.registry import (
     FEATURE_LABELS,
     Source,
 )
-from ai_backend.features.sharing_policy import restricted_file
 from ai_backend.preprocessing.inventory_hourly import (
     SOURCE_COLUMNS as INVENTORY_COLUMNS,
 )
@@ -80,9 +73,6 @@ class CatalogEntry:
     registered: bool = True
     source_url: str = ""
     metadata_only: bool = False
-
-
-SUPPORTED_SUFFIXES = {".zip", ".csv", ".parquet", ".xlsx", ".json", ".gz", ".xml"}
 
 
 def file_period(path: Path) -> tuple[date, date] | None:
@@ -215,25 +205,14 @@ def _catalog_glob(pattern: str) -> str:
 
 
 def _source_entry(
-    root: Path, source_id: str, source: Source, region=SEOUL, *, layout=None
+    root: Path, source_id: str, source: Source, region=SEOUL, *, layout=None, index=None
 ) -> CatalogEntry:
+    if index is None:
+        index = FileIndex.scan(root, region)
     matches = set()
-    boundary = root.resolve()
     for pattern in (source.pattern, *source.additional_patterns):
         key = input_key(root, _catalog_glob(pattern), layout=layout)
-        for path in root.glob(key.as_posix()):
-            resolved = path.resolve()
-            if not resolved.is_relative_to(boundary):
-                continue
-            relative = PurePosixPath(resolved.relative_to(boundary).as_posix())
-            if (
-                allowed_path(relative, region)
-                and not restricted_file(relative)
-                and not restricted_file(path.relative_to(root))
-                and path.suffix.lower() in SUPPORTED_SUFFIXES
-                and path.is_file()
-            ):
-                matches.add(path)
+        matches.update(index.match(key))
     files = tuple(sorted(matches))
     period_label = "기간 확인 불가" if files else "파일 없음"
     try:
@@ -345,59 +324,20 @@ def _source_entry(
 
 
 def discovered_entries(
-    root: Path, known: set[Path], region: str = SEOUL
+    root: Path, known: set[Path], region: str = SEOUL, *, index=None
 ) -> list[CatalogEntry]:
     groups = defaultdict(list)
-    area = region_root(root, region)
-    root_path = root.resolve()
-    for base_kind, base in catalog_roots(root, region):
-        if not base.is_dir():
-            continue
-        boundary = area.resolve() if base == area else root_path
-        if not base.resolve().is_relative_to(boundary):
-            continue
-        for directory, subdirectories, names in os.walk(base):
-            folder = Path(directory)
-            if not folder.resolve().is_relative_to(boundary):
-                subdirectories.clear()
-                continue
-            subdirectories[:] = [
-                name
-                for name in subdirectories
-                if not name.startswith(".")
-                and not (folder == area and name in NON_DATA_DIRS)
-                and not (base == root / "raw" and folder / name == root / NATIONWIDE)
-            ]
-            if restricted_file(folder.resolve().relative_to(root_path)):
-                subdirectories.clear()
-                continue
-            parts = folder.relative_to(root).parts
-            kind = (
-                "정제" if parts[:3] == ("regions", region, "processed") else base_kind
-            )
-            group = folder
-            if re.fullmatch(r"0[1-9]|1[0-2]", group.name) and re.fullmatch(
-                r"20\d{2}", group.parent.name
-            ):
-                group = group.parent.parent
-            elif re.fullmatch(r"20\d{2}", group.name) or MONTH_PATTERN.fullmatch(
-                group.name
-            ):
-                group = group.parent
-            for name in names:
-                path = folder / name
-                if restricted_file(path.relative_to(root)):
-                    continue
-                if (
-                    path in known
-                    or path.suffix.lower() not in SUPPORTED_SUFFIXES
-                    or name.startswith(".")
-                    or name in {"manifest.json", "quality.json"}
-                    or path.is_symlink()
-                    or not is_regional_source(PurePosixPath(*parts, name), region)
-                ):
-                    continue
-                groups[(group.relative_to(root).as_posix(), kind)].append(path)
+    if index is None:
+        index = FileIndex.scan(root, region)
+    for path, kind in index.unregistered(known):
+        group = path.parent
+        if re.fullmatch(r"0[1-9]|1[0-2]", group.name) and re.fullmatch(
+            r"20\d{2}", group.parent.name
+        ):
+            group = group.parent.parent
+        elif re.fullmatch(r"20\d{2}", group.name) or MONTH_PATTERN.fullmatch(group.name):
+            group = group.parent
+        groups[(group.relative_to(root).as_posix(), kind)].append(path)
     return [
         CatalogEntry(
             folder,
@@ -584,7 +524,7 @@ def output_profiles(
     return profiles
 
 
-def _daejeon_long_targets(root, catalog, horizon, known):
+def _daejeon_long_targets(root, catalog, horizon, known, index, layout):
     """월마다 실제 사용하는 증강 기준과 사전 생성 정답을 구분한다."""
     from ai_backend.features.daejeon_monthly import (
         augmentation_available,
@@ -601,9 +541,12 @@ def _daejeon_long_targets(root, catalog, horizon, known):
         name=f"{source.name} · 120분 사전 생성",
         description="기록 기반 A의 0~30분, 30~60분, 60~120분 정답입니다.",
     )
-    base = _source_entry(root, "targets", source, DAEJEON)
-    corrected = _source_entry(root, "id_targets", catalog.sources["id_targets"], DAEJEON)
-    prebuilt = _source_entry(root, "targets", long, DAEJEON)
+    def entry_for(key, spec):
+        return _source_entry(root, key, spec, DAEJEON, index=index, layout=layout)
+
+    base = entry_for("targets", source)
+    corrected = entry_for("id_targets", catalog.sources["id_targets"])
+    prebuilt = entry_for("targets", long)
     for entry in (base, corrected, prebuilt):
         known.update(entry.files)
     # 카탈로그에 추가한 다른 위치의 표는 표시하되 고정된 보정본과 결합하지 않는다.
@@ -689,12 +632,13 @@ def list_datasets(
     if drive_root is not None:
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
+        index = FileIndex.scan(drive_root, region)
         layout = RegionPaths(drive_root)
         known = set()
         for source_id, source in catalog.sources.items():
             if region == DAEJEON and horizon.max_minutes == 120 and source_id in ("targets", "id_targets"):
                 if source_id == "targets":
-                    entries.extend(_daejeon_long_targets(drive_root, catalog, horizon, known))
+                    entries.extend(_daejeon_long_targets(drive_root, catalog, horizon, known, index, layout))
                 continue
             if (
                 region == DAEJEON
@@ -710,7 +654,9 @@ def list_datasets(
                         / PurePosixPath(source.pattern).relative_to(version)
                     ),
                 )
-            entries.append(_source_entry(drive_root, source_id, source, region, layout=layout))
+            entries.append(
+                _source_entry(drive_root, source_id, source, region, layout=layout, index=index)
+            )
         if catalog.dem:
             entries.append(
                 CatalogEntry(
@@ -726,8 +672,8 @@ def list_datasets(
         known.update(p for entry in entries for p in entry.files)
         for pattern in catalog.metadata_patterns:
             key = input_key(drive_root, _catalog_glob(pattern), layout=layout)
-            known.update(drive_root.glob(key.as_posix()))
-        entries.extend(discovered_entries(drive_root, known, region))
+            known.update(index.match(key))
+        entries.extend(discovered_entries(drive_root, known, region, index=index))
     labels = CatalogDefinitions(catalog, recipes).labels()
     if region == DAEJEON:
         labels = DAEJEON_LABELS | labels
