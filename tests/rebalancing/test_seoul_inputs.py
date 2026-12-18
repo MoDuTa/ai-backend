@@ -1,12 +1,26 @@
 """임시 Drive의 서울 기준판·실적·월 경계 운행을 함께 읽는다."""
 
+import json
+import sys
 from datetime import date, timedelta
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
-from ai_backend.features.registry import STATION_CAPACITY, STATION_SNAPSHOTS
-from ai_backend.rebalancing.adapters.seoul import load_seoul_day, return_options
+from ai_backend.features.registry import (
+    RENTAL_PROFILE,
+    STATION_CAPACITY,
+    STATION_SNAPSHOTS,
+)
+from ai_backend.rebalancing.adapters.seoul import (
+    KST,
+    load_hourly_inventory,
+    load_seoul_day,
+    return_options,
+)
+from ai_backend.rebalancing.benchmark import main
 from ai_backend.rebalancing.contracts import CenterState, Usage
 from ai_backend.simulation.seoul import HISTORY, INVENTORY
 
@@ -74,6 +88,68 @@ def drive(tmp_path):
         path.parent.mkdir(parents=True)
         path.write_text(header + rows, encoding="utf-8")
     return tmp_path
+
+
+def test_benchmark_cli_report_and_cache(drive, monkeypatch):
+    path = drive / RENTAL_PROFILE.format(month="2025-01")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    profile = pa.table(
+        {
+            "station_no": ["1"] * 6,
+            "weekday": [3] * 6,
+            "slot_10min": list(range(6)),
+            "sample_count": [1] * 6,
+            "avg_rental_10min": [0.0] * 6,
+            "avg_return_10min": [1.0] * 6,
+        }
+    )
+    info = {"start": "2024-12-01", "end_exclusive": "2025-01-01", "basis": "recorded"}
+    pq.write_table(
+        profile.replace_schema_metadata({"rental_profile": json.dumps(info)}), path
+    )
+    output = drive / "result.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark",
+            "--date",
+            str(DAY),
+            "--drive-root",
+            str(drive),
+            "--cache-dir",
+            str(drive / "cache"),
+            "--mock-centers",
+            "2",
+            "--output",
+            str(output),
+        ],
+    )
+    main()
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["inputs"]["missing_inventory_rate"] == 1 / 3
+    assert report["inputs"]["excluded_trip_rate"] == 2 / 5
+    assert (
+        report["cost"]["cache_initially_empty"]
+        and report["cost"]["process_peak_bytes"] > 0
+    )
+    assert report["scenarios"]["no_truck"]["trucks"] == 0
+    assert report["scenarios"]["mock_dispatch"]["trucks"] == 2
+    assert report["hourly_60m"]["common_samples"] == 1
+    assert report["hourly_60m"]["metrics"]["historical_average"]["mae"] == 91
+    with pytest.raises(SystemExit):
+        main()
+
+
+def test_hourly_targets_include_next_month_midnight_and_reject_duplicates(drive):
+    day = DAY - timedelta(days=1)
+    midnight = pd.Timestamp("2025-01-01", tz=KST)
+    assert load_hourly_inventory(drive, day) == {midnight: {"1": 3, "2": 0}}
+    path = drive / INVENTORY / "2025-01.parquet"
+    rows = pd.read_parquet(path)
+    pd.concat([rows, rows.iloc[:1].assign(station_no="001")]).to_parquet(path)
+    with pytest.raises(ValueError, match="중복"):
+        load_hourly_inventory(drive, day)
 
 
 def test_seoul_full_join_as_of_midnight_and_previous_month(drive):

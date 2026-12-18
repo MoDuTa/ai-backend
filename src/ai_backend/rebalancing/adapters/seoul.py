@@ -172,12 +172,38 @@ def _midnight(drive: Path, start: datetime) -> dict[str, int]:
         columns=["station_no", "stock_count"],
         filters=[("observed_at_kst", "=", start)],
     ).to_pandas()
-    stocks = _unique(frame, "자정 재고").stock_count
+    return _valid_stocks(frame, "자정 재고")
+
+
+def _valid_stocks(frame: pd.DataFrame, label: str) -> dict[str, int]:
+    stocks = _unique(frame, label).stock_count
     return {
         key: int(value)
         for key, value in stocks.items()
         if pd.notna(value) and value >= 0 and value % 1 == 0
     }
+
+
+def load_hourly_inventory(drive: Path, day: date) -> dict[datetime, dict[str, int]]:
+    """독립 평가용 정각 실측. 마지막 정답인 다음 날 00시까지 읽는다."""
+    start = datetime.combine(day, time())
+    end = start + timedelta(days=1)
+    hourly = {}
+    for month in sorted({start.strftime("%Y-%m"), end.strftime("%Y-%m")}):
+        path = drive / INVENTORY / f"{month}.parquet"
+        if not path.is_file():
+            continue
+        frame = pq.read_table(
+            path,
+            columns=["observed_at_kst", "station_no", "stock_count"],
+            filters=[("observed_at_kst", ">=", start), ("observed_at_kst", "<=", end)],
+        ).to_pandas()
+        for at, rows in frame.groupby("observed_at_kst"):
+            if at.strftime("%Y-%m") == month and at == at.floor("h"):
+                hourly[at.to_pydatetime().replace(tzinfo=KST)] = _valid_stocks(
+                    rows, str(at)
+                )
+    return hourly
 
 
 def _recent(drive: Path, start: datetime) -> dict[str, dict[int, Usage]]:

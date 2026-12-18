@@ -1274,7 +1274,7 @@ uv run python -m ai_backend.features.rental_windows `
 
 ## 서울 시뮬레이션 사용법
 
-서울 전역 재배치 실험은 [하루 입력과 자전거 수량 검증](docs/rebalancing/README.md#서울-하루-입력과-수량-검증), [예측기 선택](docs/rebalancing/README.md#예측기-선택), [예상 재고와 적정 재고 확인](docs/rebalancing/README.md#예상-재고와-적정-재고) 예제로 실행할 수 있습니다. 아래 화면은 기존 시뮬레이터를 사용합니다.
+서울 전역 재배치 실험은 [하루 실행과 성능 측정](docs/rebalancing/README.md#하루-실행과-성능-측정) 명령으로 트럭 미사용과 모의 배차를 비교합니다. 세부 예제는 [하루 입력과 자전거 수량 검증](docs/rebalancing/README.md#서울-하루-입력과-수량-검증), [예측기 선택](docs/rebalancing/README.md#예측기-선택), [예상 재고와 적정 재고 확인](docs/rebalancing/README.md#예상-재고와-적정-재고)을 참고하세요. 아래 화면은 기존 시뮬레이터를 사용합니다.
 
 대시보드에서 서울과 공유 Drive를 선택하고 **시뮬레이션**을 엽니다. **하루 재생**에서 날짜를 불러오면 실제 대여·반납 시각과 두 대여소 좌표를 지도에 표시합니다. 재생·일시정지, 시간 슬라이더와 재생 간격을 사용할 수 있습니다. 이동 표시는 출발지와 도착지를 잇는 직선 보간입니다.
 

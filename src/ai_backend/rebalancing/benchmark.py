@@ -1,0 +1,148 @@
+"""서울 하루를 같은 수요와 초기 재고로 두 번 실행하고 비용과 적용률을 측정한다."""
+
+import argparse
+import json
+import os
+import sys
+from dataclasses import replace
+from datetime import date, timedelta
+from pathlib import Path
+from time import perf_counter
+
+from .adapters.seoul import load_hourly_inventory, load_seoul_day
+from .adapters.seoul_average import load_seoul_average
+from .evaluation.day import STEPS, ratio, run_day, score_hourly
+from .evaluation.dispatch import (
+    TRUCK_CAPACITY,
+    VISIT_DELAY,
+    MockDispatcher,
+    mock_network,
+)
+
+
+def _peak_bytes() -> int:
+    """실행 프로세스 전체의 최대 상주 메모리. 순간 표본의 최대값과 구분한다."""
+    if sys.platform == "win32":
+        import psutil
+
+        memory = psutil.Process().memory_info()
+        return memory.peak_rss if hasattr(memory, "peak_rss") else memory.peak_wset
+
+    import resource
+
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
+
+
+def _log(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def benchmark(drive: Path, day: date, cache: Path, mock_centers: int = 6) -> dict:
+    if mock_centers < 1:
+        raise ValueError("모의 센터가 한 곳 이상 필요합니다.")
+    begin = perf_counter()
+    empty = not cache.exists() or not any(cache.iterdir())
+    _log(f"{day} 서울 하루 입력 로드 중")
+    first = load_seoul_day(drive, day, cache)
+    first_seconds = perf_counter() - begin
+    summary = first.summary()
+    del first
+    _log("같은 운행 캐시로 재로드 중")
+    before = perf_counter()
+    inputs = load_seoul_day(drive, day, cache)
+    reload_seconds = perf_counter() - before
+    if summary != inputs.summary():
+        raise ValueError("다시 읽은 서울 하루 입력의 집계가 다릅니다.")
+    operating = summary["assumed_operating"]
+    if not operating:
+        raise ValueError("서울 운영 대여소가 없습니다.")
+    excluded = sum(inputs.excluded.values())
+    summary = {
+        **summary,
+        "missing_inventory_rate": ratio(operating - summary["initialized"], operating),
+        "excluded_trip_rate": ratio(
+            excluded, len(inputs.trips) + len(inputs.carry_in) + excluded
+        ),
+    }
+    before = perf_counter()
+    average = load_seoul_average(drive, day)
+    profile_seconds = perf_counter() - before
+    synthetic = mock_network(inputs.initial, inputs.locations, mock_centers)
+    scenarios = {}
+    for name, data in (
+        ("no_truck", inputs),
+        ("mock_dispatch", replace(inputs, initial=synthetic)),
+    ):
+        mock = name == "mock_dispatch"
+        _log(f"{name} 준비 중")
+        before = perf_counter()
+        engine = data.engine(
+            predictor=average, dispatcher=MockDispatcher(synthetic) if mock else None
+        )
+        setup_seconds = perf_counter() - before
+        result = run_day(
+            engine,
+            mock=mock,
+            progress=lambda step, label=name: _log(f"{label} {step}/{STEPS}"),
+        )
+        scenarios[name] = {"setup_seconds": setup_seconds, **result}
+        del engine
+    _log("정각 실측 공통 표본 평가 중")
+    hourly = load_hourly_inventory(drive, day)
+    score = score_hourly(inputs.initial, average, hourly)
+    return {
+        "inputs": summary,
+        "predictor": "historical_average",
+        "mock_assumptions": {
+            "synthetic": True,
+            "partition": "longitude",
+            "trucks_per_center": 1,
+            "capacity": TRUCK_CAPACITY,
+            "initial_load": 0,
+            "visit_delay_minutes": VISIT_DELAY // timedelta(minutes=1),
+        },
+        "cost": {
+            "cache_initially_empty": empty,
+            "first_load_seconds": first_seconds,
+            "cached_load_seconds": reload_seconds,
+            "profile_seconds": profile_seconds,
+            "total_seconds": perf_counter() - begin,
+            "process_peak_bytes": _peak_bytes(),
+        },
+        "scenarios": scenarios,
+        "hourly_60m": score,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--drive-root", type=Path, default=os.getenv("MODUTA_DRIVE_ROOT")
+    )
+    parser.add_argument("--date", type=date.fromisoformat, required=True)
+    parser.add_argument(
+        "--cache-dir", type=Path, default=Path("data/rebalancing_cache")
+    )
+    parser.add_argument("--mock-centers", type=int, default=6)
+    parser.add_argument(
+        "--output", type=Path, help="새 JSON 파일 경로. 생략하면 표준 출력"
+    )
+    args = parser.parse_args()
+    if not args.drive_root:
+        parser.error("--drive-root 또는 MODUTA_DRIVE_ROOT가 필요합니다.")
+    if args.output and args.output.exists():
+        parser.error("보고서가 이미 있습니다. 새 파일 이름을 지정하세요.")
+    report = benchmark(args.drive_root, args.date, args.cache_dir, args.mock_centers)
+    content = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        with args.output.open("x", encoding="utf-8") as output:
+            print(content, file=output)
+        _log(f"보고서 저장 완료 {args.output}")
+    else:
+        print(content)
+
+
+if __name__ == "__main__":
+    main()
