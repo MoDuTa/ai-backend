@@ -193,7 +193,7 @@ def test_training_labels_refresh_without_losing_months(tmp_path, monkeypatch):
     path = seed(drive, "seoul", CONFIG)
     data = json.loads(path.read_bytes())
     for month in ("2024-01", "2024-02"):
-        folder = output / "features-weather" / month
+        folder = output / "horizon-120m-v2" / "features-weather" / month
         folder.mkdir(parents=True)
         for part in ("features", "targets"):
             (folder / f"{part}.parquet").touch()

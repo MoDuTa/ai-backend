@@ -823,6 +823,7 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
     request = job.read()["request"]
     assert request["datasets"] == str((tmp_path / "sets").resolve())
     assert request["models"] == str((tmp_path / "models").resolve())
+    assert request["max_minutes"] == 120
     assert request["algorithm"] == "random_forest"
     if tune:
         assert request["tuning_trials"] == 2

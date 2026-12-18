@@ -6,6 +6,7 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
+from time import monotonic
 from zipfile import BadZipFile
 
 import duckdb
@@ -42,6 +43,7 @@ from ai_backend.features.registry import (
     RENTAL_COUNTS,
     REQUIRED_LABELS,
 )
+from ai_backend.features.station_batches import BatchProgress
 from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
 from ai_backend.training.prediction_horizons import (
@@ -1017,7 +1019,9 @@ def dataset_workspace(
         drive_field.disable()
         for checkbox in feature_boxes:
             checkbox.disable()
-        updates: SimpleQueue[BuildStage] = SimpleQueue()
+        updates: SimpleQueue[BuildStage | BatchProgress] = SimpleQueue()
+        batch: BatchProgress | None = None
+        started = monotonic()
         active_stage = BuildStage.INPUTS
         build_detail.set_text("")
         build_status.set_visibility(True)
@@ -1025,30 +1029,45 @@ def dataset_workspace(
         def paint_bars(*, done: bool = False, failed: bool = False) -> None:
             for step, bar in build_bars.items():
                 running = step == active_stage and not (done or failed)
-                if running:
+                detail = batch if step == active_stage and not done else None
+                if running and detail is None:
                     bar.props("indeterminate")
                 else:
                     bar.props(remove="indeterminate")
                 error = failed and step == active_stage
                 bar.props("color=negative" if error else "color=primary")
-                bar.set_value(float(done or error or step < active_stage))
+                value = detail.fraction if detail else float(done or step < active_stage)
+                # 첫 배치 실패도 빨간 막대로 표시하고 실제 완료 수는 상태 문구에 유지한다.
+                bar.set_value(1.0 if error and value == 0 else value)
+
+        def stage_text(state: str) -> str:
+            minutes, seconds = divmod(int(monotonic() - started), 60)
+            info = f" · {batch.label}" if batch else ""
+            return (
+                f"{active_stage} / {len(BuildStage)} · {month} {STAGE_LABELS[active_stage]} {state}"
+                f"{info} · 경과 {minutes:02d}:{seconds:02d}"
+            )
 
         def show_running_stage() -> None:
-            build_text.set_text(
-                f"{active_stage} / {len(BuildStage)} · {month} {STAGE_LABELS[active_stage]} 중"
-            )
+            build_text.set_text(stage_text("중"))
             paint_bars()
 
         def poll_stage() -> None:
-            nonlocal active_stage
-            previous = active_stage
+            nonlocal active_stage, batch
+            previous = (active_stage, batch)
             try:
                 while True:
-                    active_stage = updates.get_nowait()
+                    event = updates.get_nowait()
+                    if isinstance(event, BatchProgress):
+                        batch = event
+                    else:
+                        active_stage, batch = event, None
             except Empty:
                 pass
-            if active_stage != previous:
+            if (active_stage, batch) != previous:
                 show_running_stage()
+            else:
+                build_text.set_text(stage_text("중"))
 
         show_running_stage()
         timer = ui.timer(0.15, poll_stage)
@@ -1060,6 +1079,7 @@ def dataset_workspace(
                 month,
                 selected,
                 progress=updates.put,
+                batch_progress=updates.put,
                 include_estimated_zeros=include_zeros,
                 region=selected_region,
                 expected_catalog=catalog.digest,
@@ -1067,19 +1087,18 @@ def dataset_workspace(
             )
         except (OSError, ValueError, duckdb.Error) as exc:
             poll_stage()
-            build_text.set_text(
-                f"{active_stage} / {len(BuildStage)} · {month} {STAGE_LABELS[active_stage]} 실패"
-            )
+            build_text.set_text(stage_text("실패"))
             build_detail.set_text(str(exc))
             paint_bars(failed=True)
         else:
             if result is not None:
                 features, targets = result
+                timer.cancel()
                 poll_stage()
                 paint_bars(done=True)
                 build_text.set_text(
                     f"{len(BuildStage)} / {len(BuildStage)} · {month} 생성 완료 · "
-                    f"피처 {features:,}행 · 정답 {targets:,}행"
+                    f"피처 {features:,}행 · 정답 {targets:,}행 · 경과 {int(monotonic() - started)}초"
                 )
                 saved = (
                     regional_output(horizon().dataset_root(output_dir), selected_region)

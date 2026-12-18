@@ -121,6 +121,16 @@ def test_dashboard_resumes_only_remaining_trials_with_saved_inputs(
             await user.should_see("resume-demo", retries=100)
             user.find(marker="open-study").click()
             await user.should_see("일부 완료", retries=100)
+
+            # 새 화면은 120분, 저장된 Study는 60분이다. 시간 불일치와 파일 누락을 따로 검증한다.
+            [horizon] = user.find(marker="training-horizon").elements
+            assert horizon.value == 120
+            user.find(marker="resume-study").click()
+            await user.should_see("Study와 같은 최대 예측 시간을 선택하세요", retries=100)
+            with user:
+                horizon.set_value(60)
+            await user.should_see(kind=ui.checkbox, content="2024-02", retries=100)
+
             targets = datasets / "features-base/2024-02/targets.parquet"
             offline = targets.rename(targets.with_suffix(".syncing"))
             user.find(marker="resume-study").click()
