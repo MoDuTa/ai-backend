@@ -22,6 +22,7 @@ from ai_backend.features.dataset_catalog import (
 from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.regions import REGION_LABELS, SEOUL
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
+from ai_backend.rebalancing.regions import supported as rl_supported
 from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.prediction_horizons import (
@@ -300,10 +301,15 @@ def dashboard(
             apply_training_labels(labels)
         if not busy:
             update_summary()
-        if region != SEOUL and tabs.value not in ("catalog", "collection"):
+        if (
+            region != SEOUL
+            and tabs.value not in ("catalog", "collection")
+            and not (tabs.value == "rl" and rl_supported(region))
+        ):
             tabs.set_value("catalog")
         for tab in (training_tab, validation_tab, workflow_tab, rl_tab, simulation_tab):
-            if region == SEOUL:
+            enabled = rl_supported(region) if tab is rl_tab else region == SEOUL
+            if enabled:
                 tab.props(remove="disable")
             else:
                 tab.props("disable")
@@ -1004,8 +1010,9 @@ def dashboard(
         with ui.tab_panel(rl_tab):
             refresh_rl = rl_workspace(
                 training_job,
-                lambda: source_root if region_field.value == SEOUL else None,
-                lambda: tabs.value == "rl" and region_field.value == SEOUL,
+                lambda: source_root if rl_supported(region_field.value) else None,
+                lambda: tabs.value == "rl" and rl_supported(region_field.value),
+                get_region_id=lambda: region_field.value,
             )
         with ui.tab_panel(simulation_tab):
             enter_simulation, pause_simulation, reset_simulation = simulation_workspace(

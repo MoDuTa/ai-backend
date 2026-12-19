@@ -2,7 +2,9 @@
 
 강화학습 정책 E/F와 A~G 비교 실험, 검증 결과 및 다음 작업은 [강화학습 작업 기록](../../RF.md)에서 관리합니다.
 
-[공통 엔진](../../src/ai_backend/rebalancing/engine/)은 [공통 자료형](../../src/ai_backend/rebalancing/contracts/)으로 받은 초기 상태와 운행 요청을 10분씩 실행합니다. 서울 자료는 [입력 모듈](../../src/ai_backend/rebalancing/adapters/seoul.py)에서 읽습니다. 기존 대시보드의 하루 재생과 정책 비교는 계속 `simulation/`을 사용합니다. 정책 학습과 화면 연결은 후속 단계입니다.
+[공통 엔진](../../src/ai_backend/rebalancing/engine/)은 [공통 자료형](../../src/ai_backend/rebalancing/contracts/)으로 받은 초기 상태와 운행 요청을 10분씩 실행합니다. 서울 자료는 [입력 모듈](../../src/ai_backend/rebalancing/adapters/seoul.py)에서 읽어 [CityDay](../../src/ai_backend/rebalancing/adapters/base.py)로 변환합니다. 대시보드의 강화학습 탭에서 E·F를 학습합니다. 기존 대여·반납 이력 재생은 계속 `simulation/`을 사용합니다.
+
+하루 성능 측정, A~G 실험과 최종 시험 명령은 `--region seoul`이 기본값입니다. [등록부](../../src/ai_backend/rebalancing/regions.py)에서 지역별로 하루 입력·과거 평균과 모의 센터 수를 지정합니다. 하루 성능 측정은 정각 실측 로더, A~G는 120분 모델 C용 학습셋 경로도 필요합니다. 현재 지원 지역은 서울입니다. 대전 타슈의 자료 준비 조건은 [지역 확장 준비](../../RF.md#25번-전-지역-확장-준비)에 기록했습니다. 캐시 경로를 직접 지정할 때는 지역마다 다른 폴더를 사용하세요.
 
 ## 하루 실행과 성능 측정
 

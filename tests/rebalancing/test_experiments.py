@@ -275,17 +275,26 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch):
             return quiet()
 
     fake = Source()
-    monkeypatch.setattr(experiments, "ModelCSource", lambda *args: fake)
-    monkeypatch.setattr(experiments, "load_seoul_day", lambda *args: data)
-    monkeypatch.setattr(experiments, "load_seoul_average", lambda *args: quiet())
+    monkeypatch.setattr(experiments, "ModelCSource", lambda *args, **kwargs: fake)
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.seoul.load_seoul_day", lambda *args: data
+    )
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.seoul_average.load_seoul_average",
+        lambda *args: quiet(),
+    )
     records = {42: {"E": {"spec": {"inputs": {"days": {"2025-02-12": {}}}}}}}
     monkeypatch.setattr(
-        experiments, "_policies", lambda *args: ({42: (Policy(), Policy())}, records)
+        experiments,
+        "_policies",
+        lambda *args, region: ({42: (Policy(), Policy())}, records),
     )
     run = experiments.run_cases
 
     def simulate(*args, **kwargs):
-        return run(*args, centers=2, **kwargs)
+        assert kwargs["centers"] == 6
+        kwargs["centers"] = 2
+        return run(*args, **kwargs)
 
     monkeypatch.setattr(experiments, "run_cases", simulate)
     args = (tmp_path, None, [AT.date()], [1, 2], ["e"], ["f"], 0)

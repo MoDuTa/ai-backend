@@ -50,8 +50,13 @@ def sample(tmp_path, monkeypatch):
     )
     model = FixedDemandPredictor(StationForecast(*[Demand(0, 0)] * 3))
     model.profiles_sha256 = "profile-v1"
-    monkeypatch.setattr(validation, "load_seoul_day", lambda *_: data)
-    monkeypatch.setattr(validation, "load_seoul_average", lambda *_: model)
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.seoul.load_seoul_day", lambda *_: data
+    )
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.seoul_average.load_seoul_average",
+        lambda *_: model,
+    )
     return tmp_path
 
 
@@ -63,7 +68,7 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
         meta["signature"]["trips_sha256"] and meta["forecast"]["sha256"] == "profile-v1"
     )
     assert meta["phase"] == "validation" and meta["local_only"]
-    monkeypatch.setattr(validation, "load_seoul_day", None)
+    monkeypatch.setattr("ai_backend.rebalancing.adapters.seoul.load_seoul_day", None)
     with gzip.open(folder / "timeline.jsonl.gz", "rt", encoding="utf8") as stream:
         header = json.loads(stream.readline())
         rows = [json.loads(line) for line in stream]

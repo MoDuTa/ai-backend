@@ -1,7 +1,8 @@
-"""저장한 서울 하루 두 건의 첫 시도·재탐색·운영 비용 비교."""
+"""같은 지역의 하루 기록 두 건에서 첫 시도·재탐색·운영 비용을 비교한다."""
 
 from collections import Counter, defaultdict
 
+from ..regions import SEOUL, get_region
 from .comparison import DIRECTIONS, _rates
 from .day import ratio
 from .recording import read_replay
@@ -23,8 +24,9 @@ def _metrics(counts):
     }
 
 
-def aggregate(report, stations):
+def aggregate(report, stations, region=SEOUL):
     """지역은 원시 건수를 먼저 합산한다. 0건인 지점과 소속 미확인도 남긴다."""
+    city = f"{get_region(region).label} 전체"
     rows = report["station_attempts"]
     if len(rows) != len(stations) or rows.keys() != {s["id"] for s in stations}:
         raise ValueError("기준판과 지점별 시도 기록이 다릅니다.")
@@ -36,13 +38,13 @@ def aggregate(report, stations):
         key = station["id"]
         row = rows[key]
         for scope, name in (
-            ("city", "서울 전체"),
+            ("city", city),
             ("district", station["district"]),
             ("center", station["center"]),
             ("station", key),
         ):
             grouped[scope][name or "미확인"].update(row)
-    totals = grouped["city"]["서울 전체"]
+    totals = grouped["city"][city]
     for kind in DIRECTIONS:
         first = report["first_" + kind]
         if (totals[kind], totals[kind + "_failed"]) != (
@@ -66,10 +68,10 @@ def _costs(report):
     }
 
 
-def compare_replays(left, right):
+def compare_replays(left, right, region=SEOUL):
     if left == right:
         raise ValueError("서로 다른 두 기록을 선택하세요.")
-    a, b = read_replay(left), read_replay(right)
+    a, b = read_replay(left, region), read_replay(right, region)
     first, second = a[0], b[0]
     if any(first[k] != second[k] for k in ("day", "seed", "intercept", "budget")):
         raise ValueError("날짜·시민 시드·반응 강도·예산이 같은 기록을 선택하세요.")
@@ -113,7 +115,7 @@ def compare_replays(left, right):
     return {
         "meta": (first, second),
         "warnings": warnings,
-        "groups": [aggregate(r, s) for _, r, s, _ in (a, b)],
+        "groups": [aggregate(r, s, region) for _, r, s, _ in (a, b)],
         "costs": [_costs(r) for _, r, _, _ in (a, b)],
         "maps": [a[3], b[3]],
     }

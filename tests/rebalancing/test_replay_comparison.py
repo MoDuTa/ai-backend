@@ -48,7 +48,7 @@ def test_incompatible_replay_rejected(monkeypatch):
     with pytest.raises(ValueError, match="서로 다른"):
         rc.compare_replays("a", "a")
 
-    def read(key):
+    def read(key, region):
         return ({"day": key}, None, None, None)
 
     monkeypatch.setattr(rc, "read_replay", read)
@@ -202,7 +202,8 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
                 raise RuntimeError("중단")
             return object()
 
-    def restore(e, f, days, *, frozen):
+    def restore(e, f, days, *, region, frozen):
+        assert region == "seoul"
         assert (e, f, frozen) == (["E"], ["F"], {"E": 1440, "F": 1440})
         return {7: (None, None)}, {7: entry["policies"]["7"]}
 
@@ -232,9 +233,15 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
 
     monkeypatch.setattr(experiments, "_policies", restore)
     monkeypatch.setattr(policy_checkpoints, "_code_hash", lambda: "v1")
-    monkeypatch.setattr(experiments, "ModelCSource", lambda *args: Source())
-    monkeypatch.setattr(experiments, "load_seoul_day", lambda root, day, cache: day)
-    monkeypatch.setattr(experiments, "load_seoul_average", lambda *_: object())
+    monkeypatch.setattr(experiments, "ModelCSource", lambda *args, **kwargs: Source())
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.seoul.load_seoul_day",
+        lambda root, day, cache: day,
+    )
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.seoul_average.load_seoul_average",
+        lambda *_: object(),
+    )
     monkeypatch.setattr(experiments, "run_cases", simulate)
     monkeypatch.setattr(experiments, "summarize_case", summarize)
     if broken:

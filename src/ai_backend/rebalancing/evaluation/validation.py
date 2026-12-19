@@ -1,18 +1,17 @@
-"""학습과 독립된 서울 하루 검증. 저장 시점에 선택한 입력과 정책을 고정한다."""
+"""학습과 독립된 지역별 하루 검증. 저장 시점에 선택한 입력과 정책을 고정한다."""
 
 import gzip
 from dataclasses import asdict, dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import ortools
 
-from ..adapters.seoul import KST, load_seoul_day
-from ..adapters.seoul_average import AVERAGE_VERSION, load_seoul_average
 from ..engine import CitizenResponse, MileageLimits
 from ..policies import ForecastMileage, NoMileage
+from ..regions import SEOUL, get_region
 from ..version import code_hash
 from .day import run_day
 from .dispatch import mock_network
@@ -30,8 +29,10 @@ class Settings:
     seed: int = 42
     intercept: float = -1.5
     budget: int = 30000
+    region: str = SEOUL
 
     def __post_init__(self):
+        get_region(self.region)
         if self.preset not in PRESETS or self.predictor not in ("average", "model-c"):
             raise ValueError("기본 시나리오와 예측기를 확인하세요.")
         if self.minutes not in (0, 5, 10) or self.preset == "F" and self.minutes != 10:
@@ -64,7 +65,7 @@ def _policy(settings, checkpoint):
     from ..policy_checkpoints import load_recorded_policy
 
     run_id, step, checksum = checkpoint
-    model, record = load_recorded_policy(run_id, step=step)
+    model, record = load_recorded_policy(run_id, step=step, region=settings.region)
     spec = record["spec"]
     if spec["policy"]["policy"] != kind or record["sha256"]["policy.pt"] != checksum:
         raise ValueError("선택한 정책의 종류 또는 저장 판본이 다릅니다.")
@@ -85,8 +86,10 @@ def validate_day(
     drive: Path, settings: Settings, model=None, checkpoint=None, progress=print
 ):
     """model은 목록에서 확인한 (폴더, 모델 식별자), checkpoint는 (ID, 단계, 체크섬)이다."""
-    check_unused([settings.day])
-    base = root()
+    area = get_region(settings.region)
+    inputs = area.inputs()
+    check_unused([settings.day], area.id)
+    base = root(area.id)
     base.mkdir(parents=True, exist_ok=True)
     key = uuid4().hex
     progress("정책과 수요 예측 자료 확인")
@@ -94,14 +97,19 @@ def validate_day(
     day = settings.day
     with TemporaryDirectory(dir=base, prefix=".pending-") as tmp:
         if settings.predictor == "average":
-            predictor = load_seoul_average(drive, day)
-            forecast = {"version": AVERAGE_VERSION, "sha256": predictor.profiles_sha256}
+            predictor = inputs.load_average(drive, day)
+            forecast = {
+                "version": inputs.average_version,
+                "sha256": predictor.profiles_sha256,
+            }
         else:
             if not model:
                 raise ValueError("120분 모델 C를 선택하세요.")
             from .supervised import ModelCSource
 
-            source = ModelCSource(model[0], drive / "training_sets", Path(tmp), (day,))
+            source = ModelCSource(
+                model[0], inputs.datasets(drive), Path(tmp), (day,), region=area.id
+            )
             if source.metadata["model"] != model[1]:
                 raise ValueError("모델 판본이 바뀌었습니다. 목록을 새로고침하세요.")
             if (
@@ -114,9 +122,9 @@ def validate_day(
                 )
             predictor = source(day)
             forecast = predictor.metadata
-        progress("서울 전체 재고와 운행 이력 준비")
-        data = load_seoul_day(drive, day, Path("data/rebalancing_cache"))
-        network = mock_network(data.initial, data.locations, 6)
+        progress(f"{area.label} 전체 재고와 운행 이력 준비")
+        data = inputs.load_day(drive, day, area.directory("cache"))
+        network = mock_network(data.initial, data.locations, area.centers)
         data = replace(data, initial=network)
         engine, fleet = scenario_engine(
             data,
@@ -131,7 +139,9 @@ def validate_day(
             "day": day.isoformat(),
             "id": key,
             "scenario": settings.label,
-            "created": datetime.now(KST).isoformat(timespec="seconds"),
+            "created": datetime.now(timezone(timedelta(hours=9))).isoformat(
+                timespec="seconds"
+            ),
             "local_only": True,
             "phase": "validation",
             "schema": 1,
@@ -148,13 +158,13 @@ def validate_day(
             stage / "timeline.jsonl.gz", "wt", encoding="utf-8", compresslevel=2
         ) as stream:
             recorder = Recorder(stream, data, fleet)
-            progress("서울 전역 검증 0/144")
+            progress(f"{area.label} 전역 검증 0/144")
             report = run_day(
                 engine,
                 mock=False,
                 include_stations=True,
                 on_step=recorder,
-                progress=lambda n: progress(f"서울 전역 검증 {n}/144"),
+                progress=lambda n: progress(f"{area.label} 전역 검증 {n}/144"),
             )
         report["scenario"] = settings.label
         report["issues"] = {

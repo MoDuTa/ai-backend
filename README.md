@@ -42,7 +42,9 @@ ai-backend/
 │  │  ├─ tuning_tracking.py      # MLflow Study와 Trial 실행 기록
 │  │  └─ tune_model_c.py         # 한 Study에서 네 회귀 모델의 공통 설정 탐색
 │  ├─ prediction/       # 최신 입력 조회, 모델 추론 및 결과 저장
-│  ├─ rebalancing/      # 서울 전역 재배치 실험
+│  ├─ rebalancing/      # 지역별 재배치 실험 (실자료 지원은 서울)
+│  │  ├─ regions.py     # 지역별 입력 로더·판본·모의 센터 수와 로컬 경로
+│  │  ├─ adapters/base.py # 하루 입력 CityDay와 주변 대여소 탐색
 │  │  ├─ adapters/seoul.py # 서울 기준판·자정 재고·운행 로딩과 입력 누락 진단
 │  │  ├─ adapters/seoul_average.py # 서울 월별 평소 이용량의 기간 검증과 조회
 │  │  ├─ predictors.py  # 고정 수요 가상 예측기와 과거 평균 예측기
@@ -1337,6 +1339,12 @@ uv run --locked --group rl python -m ai_backend.api.seoul --drive-root "$drive" 
 2. 다음 10분 회차에 새 요청 ID·순번·시각, 최신 재고와 이용량, 센터 현황을 보냅니다. 현황이 없으면 `operationsAvailable=false`로 보내고 `currentPlan`은 유지합니다. 차량 0대는 수신된 값입니다.
 3. 응답은 30·60분 누적 전망과 10분간의 마일리지, 기존 계획 ID별 최신 목표 전체를 제공합니다. 이전과 같은 목표와 `NONE`도 포함합니다. 예측만 가능한 지점은 센터 목표에서 빠집니다. 잔량 차감과 배차는 FieldOps에서 처리합니다.
 4. 갱신 응답으로 저장한 재고 기준을 덮어쓰지 않습니다. 유효한 기준이 없거나 만료되면 `currentPlan` 없이 `FULL_PLAN`을 요청합니다. 예를 들어 08:10 복구 계획은 09:50에 갱신할 수 있고 10:00에는 새 계획이 필요합니다.
+
+## 재배치 실험의 지역 선택
+
+현재 실자료로 실행할 수 있는 지역은 **서울**입니다. 대전 타슈는 보유 데이터와 월별 학습셋 생성에 표시돼도 강화학습 탭은 비활성화됩니다. 일괄 실험과 최종 시험 CLI에서 `--region seoul`을 생략하면 서울을 사용합니다. 등록되지 않은 지역을 지정하면 실행을 중단합니다. `--drive-root`에는 항상 공유 루트 `bike-ai`를 전달합니다.
+
+서울은 기존 `data/rebalancing_*`에 저장합니다. 추가 지역은 `data/regions/<지역 ID>/rebalancing_*` 아래에서 학습 기록, 캐시, 재생, 일괄 실험과 최종 시험 이력을 각각 관리합니다. 지역 정보가 없는 이전 기록은 서울에서만 열립니다. [지역 추가 조건과 검증 범위](RF.md#25번-전-지역-확장-준비)를 참고하세요.
 
 ## 서울 강화학습 관리
 

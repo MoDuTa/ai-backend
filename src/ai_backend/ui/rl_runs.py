@@ -1,4 +1,4 @@
-"""서울 강화학습 탭의 로컬 실행 목록. 모델 텐서나 학습 의존성을 읽지 않는다."""
+"""지역별 강화학습 탭의 로컬 실행 목록. 모델 텐서나 학습 의존성을 읽지 않는다."""
 
 import json
 import re
@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
+
+from ai_backend.rebalancing.regions import SEOUL, get_region
 
 
 @dataclass(frozen=True)
@@ -17,8 +19,10 @@ class RunRequest:
     seed: int
     steps: int
     completed: int = 0
+    region: str = SEOUL
 
     def __post_init__(self):
+        get_region(self.region).run_path(self.run_id)
         if self.policy not in ("E", "F") or self.first > self.last:
             raise ValueError("모델과 학습 날짜 순서를 확인하세요.")
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
@@ -62,6 +66,7 @@ class SavedRun:
             self.spec["seed"],
             target,
             self.steps,
+            self.spec.get("region", SEOUL),
         )
         if (
             self.days != [d.isoformat() for d in request.days]
@@ -83,11 +88,9 @@ class SavedRun:
         )
 
 
-def read_latest(folder: Path) -> SavedRun | None:
+def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
     """미완성 임시 폴더를 제외한다. 손상된 최신 단계를 이전 것으로 대체하지 않는다."""
-    if folder.resolve() != folder or not re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", folder.name
-    ):
+    if folder != get_region(region).run_path(folder.name):
         raise ValueError("잘못된 실행 경로")
     steps = max(
         (
@@ -109,6 +112,7 @@ def read_latest(folder: Path) -> SavedRun | None:
     if sha256(data).hexdigest() != marker.read_text(encoding="ascii"):
         raise ValueError("명세 체크섬 불일치")
     record = json.loads(data)
+    get_region(region).check(record["spec"])
     if (
         record["schema"] != 1
         or record["local_only"] is not True
@@ -130,18 +134,16 @@ def read_latest(folder: Path) -> SavedRun | None:
     return saved
 
 
-def list_runs() -> tuple[list[SavedRun], list[str]]:
-    root = Path.cwd() / "data" / "rebalancing_runs"
+def list_runs(region: str = SEOUL) -> tuple[list[SavedRun], list[str]]:
+    root = get_region(region).directory("runs")
     if not root.exists():
         return [], []
-    if root.resolve() != root:
-        raise ValueError("외부로 연결된 체크포인트 폴더는 사용할 수 없습니다.")
     runs, errors = [], []
     for path in root.iterdir():
         if not path.is_dir() or path.name.startswith("."):
             continue
         try:
-            if saved := read_latest(path):
+            if saved := read_latest(path, region=region):
                 runs.append(saved)
         except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
             errors.append(f"{path.name} · {exc}")

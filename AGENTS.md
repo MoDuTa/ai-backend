@@ -62,6 +62,12 @@
 | 시뮬레이션 수요 예측 | `rebalancing/predictors.py`, `rebalancing/adapters/seoul_average.py`, `preprocessing/rental_profile.py` | `DemandPredictor`에 맞춰 구간별 수요를 반환합니다. 적용 월 이전 자료만 사용하고 누락과 관측 0건을 구분합니다. `rebalancing/test_predictors.py`와 `test_monthly_feature_selection.py`의 평소 이용량 테스트를 확인합니다. |
 | 적정 재고와 실적 갱신 | `rebalancing/engine/inventory.py`, `rebalancing/engine/network.py`, `rebalancing/contracts/state.py` | 2시간 재고 기준과 10분 재고 전망을 구분합니다. 실제 모의 운행에 성공한 시민의 대여·반납만 최근 실적에 넣습니다. `rebalancing/test_inventory.py`, `rebalancing/test_seoul_inputs.py`에서 계획 만료·자정·결측을 검사합니다. |
 
+### 재배치 강화학습 지역 추가
+
+[지역 등록부](src/ai_backend/rebalancing/regions.py)는 보유 데이터 목록과 독립적입니다. 지역별 어댑터에서 공유 루트와 날짜를 받아 `CityDay`와 과거 평균 예측기를 구성하세요. 대여소 ID를 문자열로 유지하고, 자정 재고와 전날 출발 운행, 누락·제외 기준을 [RF.md](RF.md)에 기록합니다. 지역별 입력·예측기 판본과 모의 센터 수를 명시하고, 모델 C 경로는 해당 지역의 120분 입력을 검증한 뒤 연결합니다.
+
+학습·검증·시험 기록은 `Region.directory`와 `Region.run_path`로 구분합니다. 새 지역을 등록하기 전에 `tests/rebalancing/test_regional_rl.py`에서 합성 입력과 실제 지원 여부 검사를 구분하고, 같은 실행 ID의 격리, 지역 불일치 거부, 날짜별 자전거 수량 보존을 확인합니다. 지도와 서비스 API 지원은 따로 확인합니다.
+
 ### 팀 공유 범위와 확장 방향
 
 | 위치 | 관리할 내용 |

@@ -5,18 +5,15 @@ import json
 import re
 from collections import defaultdict
 from hashlib import file_digest, sha256
-from pathlib import Path
 
 from ..engine import EventKind, Outcome
+from ..regions import SEOUL, get_region
 
 FILES = ("timeline.jsonl.gz", "report.json")
 
 
-def root():
-    folder = Path.cwd() / "data" / "rebalancing_replays"
-    if folder.resolve() != folder:
-        raise ValueError("재생 기록은 연결 폴더가 아닌 로컬 data에 저장하세요.")
-    return folder
+def root(region=SEOUL):
+    return get_region(region).directory("replays")
 
 
 def checksum(path):
@@ -34,13 +31,13 @@ def publish(stage, manifest, report):
     raw = encode(manifest).encode()
     (stage / "manifest.json").write_bytes(raw)
     (stage / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
-    stage.rename(root() / manifest["id"])
+    stage.rename(root(manifest.get("region", SEOUL)) / manifest["id"])
 
 
-def read_manifest(key):
+def read_manifest(key, region=SEOUL):
     if not re.fullmatch("[a-f0-9]{32}", key):
         raise ValueError("저장된 실행 ID를 선택하세요.")
-    folder = root() / key
+    folder = root(region) / key
     for name in (*FILES, "manifest.json", "COMPLETE"):
         path = folder / name
         if path.resolve() != path or not path.is_file():
@@ -49,6 +46,7 @@ def read_manifest(key):
     if sha256(raw).hexdigest() != (folder / "COMPLETE").read_text(encoding="ascii"):
         raise ValueError("재생 설정의 체크섬이 다릅니다.")
     meta = json.loads(raw)
+    get_region(region).check(meta)
     if (
         meta["schema"] != 1
         or meta["local_only"] is not True
@@ -59,8 +57,8 @@ def read_manifest(key):
     return meta
 
 
-def saved_options():
-    folder = root()
+def saved_options(region=SEOUL):
+    folder = root(region)
     options = {}
     errors = 0
     if folder.exists():
@@ -68,7 +66,7 @@ def saved_options():
             if entry.name.startswith("."):
                 continue
             try:
-                meta = read_manifest(entry.name)
+                meta = read_manifest(entry.name, region)
                 options[entry.name] = (
                     f"{meta['created']} · {meta['scenario']} · {meta['day']} · 시드 {meta['seed']} · {entry.name[:8]}"
                 )
@@ -212,15 +210,15 @@ class Recorder:
         )
 
 
-def replay(key):
+def replay(key, region=SEOUL):
     """검증된 파일에서만 Leaflet용 시간순 배열을 구성한다. 이동과 실제 성공 건수는 분리한다."""
-    return read_replay(key)[-1]
+    return read_replay(key, region)[-1]
 
 
-def read_replay(key):
+def read_replay(key, region=SEOUL):
     """비교 화면에서도 같은 사본의 설정·지표·지점과 지도 자료를 함께 읽는다."""
-    meta = read_manifest(key)
-    folder = root() / key
+    meta = read_manifest(key, region)
+    folder = root(region) / key
     for name in FILES:
         if checksum(folder / name) != meta["files"][name]:
             raise ValueError(f"저장 후 재생 파일이 변경됐습니다. {name}")

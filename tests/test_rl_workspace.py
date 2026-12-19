@@ -66,7 +66,7 @@ def test_job_guard_failure_and_retry(monkeypatch, tmp_path):
         report(saved=100)
         raise rl_training._Paused
 
-    monkeypatch.setattr(rl_training, "train_seoul", train)
+    monkeypatch.setattr(rl_training, "train_region", train)
 
     async def check():
         async with user_simulation(lambda: ui.label("test")) as user:
@@ -97,7 +97,7 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
             raise RuntimeError("중단 요청 누락")
         raise rl_training._Paused
 
-    monkeypatch.setattr(rl_training, "train_seoul", train)
+    monkeypatch.setattr(rl_training, "train_region", train)
 
     def page():
         rl_workspace.rl_workspace(slot, lambda: tmp_path, lambda: True)
@@ -125,7 +125,46 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
-def _tiny_inputs(drive, days, report):
+def test_region_change_clears_last_policy_metrics(tmp_path, monkeypatch):
+    from ai_backend.rebalancing import regions
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(
+        regions._REGIONS,
+        "daejeon",
+        regions.Region("daejeon", "대전", "test", 1, lambda: None),
+    )
+    slot = TrainingJob()
+    slot.policy._status = rl_training.Status(
+        RunRequest("trial", "E", DAY, DAY, 42, 288),
+        running=False,
+        stations=20,
+        active=17,
+    )
+    area = "seoul"
+
+    def page():
+        refresh = rl_workspace.rl_workspace(
+            slot, lambda: tmp_path, lambda: True, get_region_id=lambda: area
+        )
+        ui.button("목록 확인", on_click=refresh)
+
+    async def check():
+        nonlocal area
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="목록 확인").click()
+            await user.should_see("서울 전역")
+            await user.should_see("17 / 20곳")
+            area = "daejeon"
+            await user.should_see("대전 전역", retries=40)
+            await user.should_not_see("17 / 20곳")
+            await user.should_see("실행 대기")
+
+    asyncio.run(check())
+
+
+def _tiny_inputs(drive, days, report, region, inputs):
     from ai_backend.rebalancing.adapters.seoul import SeoulDay
     from ai_backend.rebalancing.contracts import (
         CenterState,
@@ -189,7 +228,7 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     stop = Event()
     stop.set()
     with pytest.raises(rl_training._Paused):
-        rl_training.train_seoul(tmp_path, request, report, stop)
+        rl_training.train_region(tmp_path, request, report, stop)
     [saved], errors = list_runs()
     assert saved.steps == 2 and not errors
     assert saved.policy == policy and saved.days == [str(DAY)]
@@ -199,11 +238,11 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     assert log[-1]["saved"] == 2
     stop.clear()
     log.clear()
-    rl_training.train_seoul(tmp_path, saved.request(4), report, stop)
+    rl_training.train_region(tmp_path, saved.request(4), report, stop)
     assert [x["collected"] for x in log if "collected" in x] == [2, 2, 3, 4]
     assert log[-1]["saved"] == 4
     with pytest.raises(ValueError, match="목록"):
-        rl_training.train_seoul(tmp_path, saved.request(4), report, stop)
+        rl_training.train_region(tmp_path, saved.request(4), report, stop)
     root = Path("data/rebalancing_runs/trial")
     (root / ".pending-x").mkdir()
     [latest], errors = list_runs()

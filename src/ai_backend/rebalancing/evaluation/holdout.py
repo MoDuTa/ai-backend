@@ -9,38 +9,33 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
+from ..regions import SEOUL, get_region
 from .recording import checksum, read_manifest, root
 
 
-def _directory(name):
-    path = Path.cwd() / "data" / name
-    if path.resolve() != path:
-        raise ValueError("검증과 최종 시험은 로컬 폴더만 사용합니다.")
-    return path
+def batches(region=SEOUL):
+    return get_region(region).directory("experiments")
 
 
-def batches():
-    return _directory("rebalancing_experiments")
+def _claims(region=SEOUL):
+    return get_region(region).directory("trials")
 
 
-def _claims():
-    return _directory("rebalancing_trials")
-
-
-def check_unused(days):
+def check_unused(days, region=SEOUL):
     for day in days:
-        if (_claims() / f"{day.isoformat()}.lock").exists():
+        if (_claims(region) / f"{day.isoformat()}.lock").exists():
             raise ValueError(f"{day}은 이미 최종 시험에 사용한 날짜입니다.")
 
 
-def summary(key):
+def summary(key, region=SEOUL):
     if not re.fullmatch("[a-f0-9]{32}", key):
         raise ValueError("잘못된 일괄 검증 ID입니다.")
-    path = batches() / key / "summary.json"
+    path = batches(region) / key / "summary.json"
     if path.resolve() != path:
         raise ValueError("연결된 실험 파일입니다.")
     raw = path.read_bytes()
     entry = json.loads(raw)
+    get_region(region).check(entry)
     if (
         entry["run_id"] != key
         or entry["local_only"] is not True
@@ -56,15 +51,15 @@ def summary(key):
     return entry
 
 
-def history():
+def history(region=SEOUL):
     entries = []
     errors = 0
-    if batches().exists():
-        for folder in batches().iterdir():
+    if batches(region).exists():
+        for folder in batches(region).iterdir():
             if folder.name.startswith("."):
                 continue
             try:
-                entries.append((folder.stat().st_mtime, summary(folder.name)))
+                entries.append((folder.stat().st_mtime, summary(folder.name, region)))
             except (OSError, ValueError, TypeError, KeyError):
                 errors += 1
     return [
@@ -94,7 +89,7 @@ def blockers(entry):
         reasons.append(f"F 검증 {decision['verdict']}")
     if entry["schema"] != 2:
         reasons.append("체크섬이 없는 이전 검증")
-    if (_claims() / entry["run_id"]).exists():
+    if (_claims(entry.get("region", SEOUL)) / entry["run_id"]).exists():
         reasons.append("이미 최종 시험에 사용한 후보")
     if len(set(entry["validation_dates"])) < 3:
         reasons.append("검증일 3일 미만")
@@ -111,7 +106,8 @@ def blockers(entry):
 
 def _check_dates(entry, excluded):
     days = entry["reserved_test_dates"]
-    records, errors = history()
+    region = entry.get("region", SEOUL)
+    records, errors = history(region)
     if errors:
         raise ValueError(
             "읽을 수 없는 일괄 기록이 있어 미사용 여부를 확인할 수 없습니다."
@@ -124,14 +120,16 @@ def _check_dates(entry, excluded):
             for record in pair.values():
                 used.update(record["spec"]["inputs"]["days"])
     # 일괄 검증에 올리지 않은 로컬 정책 학습일도 미사용 시험에서 제외한다.
-    for path in _directory("rebalancing_runs").glob("*/step-*/manifest.json"):
+    for path in get_region(region).directory("runs").glob("*/step-*/manifest.json"):
         if path.resolve() != path:
             raise ValueError("정책 기록의 경로를 확인하세요.")
-        used.update(json.loads(path.read_bytes())["spec"]["inputs"]["days"])
-    if root().exists():
-        for p in root().iterdir():
+        spec = json.loads(path.read_bytes())["spec"]
+        get_region(region).check(spec)
+        used.update(spec["inputs"]["days"])
+    if root(region).exists():
+        for p in root(region).iterdir():
             if not p.name.startswith("."):
-                used.add(read_manifest(p.name)["day"])
+                used.add(read_manifest(p.name, region)["day"])
     model = entry["model_c"]
     known_months = set(
         model["training_months"] + model["validation_months"] + model["tuning_months"]
@@ -144,17 +142,18 @@ def _check_dates(entry, excluded):
     ):
         raise ValueError("이미 사용한 날짜 또는 모델 선택 월이 포함됐습니다.")
     parsed = tuple(date.fromisoformat(d) for d in days)
-    check_unused(parsed)
+    check_unused(parsed, region)
     return parsed
 
 
 class Trial:
     """모델 사본 확인 후 첫 시험 데이터 접근 직전에만 실행 권한을 소진한다."""
 
-    def __init__(self, key, excluded=()):
+    def __init__(self, key, excluded=(), *, region=SEOUL):
+        self.region = region
         self.key = key
         self.output = uuid4().hex
-        self.entry = summary(key)
+        self.entry = summary(key, region)
         reasons = blockers(self.entry)
         if reasons:
             raise ValueError(" · ".join(reasons))
@@ -175,7 +174,7 @@ class Trial:
         if not expected_files or set(self.entry["files"]) != expected_files:
             raise ValueError("검증일과 시드별 상세 파일 구성이 다릅니다.")
         for name, expected in self.entry["files"].items():
-            path = batches() / key / name
+            path = batches(region) / key / name
             if (
                 Path(name).name != name
                 or path.resolve() != path
@@ -184,22 +183,22 @@ class Trial:
                 raise ValueError("검증 상세 파일이 변경됐습니다.")
 
     def claim(self, days, seeds, budget, records, model, code):
-        from ..adapters.seoul_average import AVERAGE_VERSION
 
         entry = self.entry
         if (
-            entry != summary(self.key)
+            entry != summary(self.key, self.region)
             or tuple(days) != self.days
             or tuple(seeds) != self.seeds
             or budget != entry["daily_budget"]
             or code != entry["code_sha256"]
-            or AVERAGE_VERSION != entry["average_version"]
+            or get_region(self.region).inputs().average_version
+            != entry["average_version"]
             or json.loads(json.dumps(records)) != entry["policies"]
             or json.loads(json.dumps(model)) != entry["model_c"]
         ):
             raise ValueError("검증 시점의 정책·모델·설정·코드와 다릅니다.")
         _check_dates(entry, self.excluded)
-        claims = _claims()
+        claims = _claims(self.region)
         claims.mkdir(parents=True, exist_ok=True)
         folder = claims / self.key
         try:
@@ -237,10 +236,11 @@ class Trial:
                 [p["F"]["run_id"] for p in pairs],
                 self.entry["daily_budget"],
                 _trial=self,
+                region=self.region,
             )
         except BaseException as exc:
             if getattr(self, "_claimed", False):
-                (_claims() / self.key / "FAILED").write_text(
+                (_claims(self.region) / self.key / "FAILED").write_text(
                     type(exc).__name__, encoding="utf-8"
                 )
             raise
@@ -248,6 +248,7 @@ class Trial:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--region", default=SEOUL)
     parser.add_argument("--validation", required=True)
     parser.add_argument(
         "--drive-root", type=Path, default=os.getenv("MODUTA_DRIVE_ROOT")
@@ -258,9 +259,9 @@ def main():
     )
     args = parser.parse_args()
     if not args.drive_root:
-        parser.error("서울 자료 경로가 필요합니다.")
+        parser.error("공유 Drive의 bike-ai 경로가 필요합니다.")
     try:
-        candidate = Trial(args.validation, args.exclude_dates)
+        candidate = Trial(args.validation, args.exclude_dates, region=args.region)
         import torch
 
         torch.set_num_threads(2)

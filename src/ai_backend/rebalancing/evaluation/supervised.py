@@ -19,6 +19,7 @@ from ai_backend.training.model_c_metrics import nonnegative_estimates
 from ai_backend.training.model_catalog import read_model_run
 
 from ..contracts import Demand, StationForecast
+from ..regions import SEOUL, get_region
 
 # 실제 당일 이용량 등 정책에 따라 달라질 수 있는 입력은 고정 재생하지 않는다.
 FIXED = frozenset(
@@ -114,9 +115,17 @@ class ModelCSource:
     """모델, 인코딩과 월별 피처 사본을 실행별 로컬 임시 폴더에 고정한다."""
 
     def __init__(
-        self, folder: Path, datasets: Path, scratch: Path, days: tuple[date, ...]
+        self,
+        folder: Path,
+        datasets: Path,
+        scratch: Path,
+        days: tuple[date, ...],
+        *,
+        region: str = SEOUL,
     ):
+        self.region = get_region(region)
         selected = read_model_run(folder, "local")
+        self.region.check(selected.manifest)
         if selected.horizon.max_minutes != 120 or set(selected.columns) - FIXED:
             raise ValueError("고정해도 되는 피처로 학습한 120분 모델 C가 필요합니다.")
         if not selected.training_months or min(days).strftime("%Y-%m") <= max(
@@ -131,6 +140,7 @@ class ModelCSource:
         self.month = None
         self.features = scratch / "features.parquet"
         self.metadata = {
+            "region": self.region.id,
             "model": self.model.identity,
             "profile": selected.profile,
             "algorithm": selected.algorithm,
@@ -146,11 +156,8 @@ class ModelCSource:
             source = self.source / month
             metadata = source / "manifest.json"
             manifest = json.loads(metadata.read_bytes())
-            if (
-                manifest["month"] != month
-                or manifest.get("max_minutes") != 120
-                or manifest.get("region", "seoul") != "seoul"
-            ):
+            self.region.check(manifest)
+            if manifest["month"] != month or manifest.get("max_minutes") != 120:
                 raise ValueError("120분 피처의 기준월 또는 예측 구간이 다릅니다.")
             copyfile(source / "features.parquet", self.features)
             if manifest != json.loads(metadata.read_bytes()):

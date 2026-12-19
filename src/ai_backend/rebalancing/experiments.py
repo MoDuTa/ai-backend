@@ -1,4 +1,4 @@
-"""검증 전용 서울 A~G 실험. 최종 시험일은 후보 선택에 사용하지 않는다."""
+"""지역별 A~G 실험. 최종 시험일은 후보 선택에 사용하지 않는다."""
 
 import argparse
 import json
@@ -8,13 +8,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from .adapters.seoul import load_seoul_day
-from .adapters.seoul_average import AVERAGE_VERSION, load_seoul_average
 from .engine import MileageLimits
 from .engine.rewards import REWARD_WEIGHTS
 from .evaluation.comparison import compare, summarize_case
 from .evaluation.scenarios import run_cases
 from .evaluation.supervised import ModelCSource, digest
+from .regions import SEOUL, get_region
 
 
 def _check_pair(e, f, days):
@@ -42,7 +41,7 @@ def _check_pair(e, f, days):
         raise ValueError("E·F 학습 단계 또는 대여소·센터 구성이 다릅니다.")
 
 
-def _policies(ids_e, ids_f, days, *, frozen=None):
+def _policies(ids_e, ids_f, days, *, region, frozen=None):
     from .policy_checkpoints import load_recorded_policy
 
     if not ids_e or len(ids_e) != len(ids_f):
@@ -51,8 +50,12 @@ def _policies(ids_e, ids_f, days, *, frozen=None):
     records = {}
     reference = None
     for a, b in zip(ids_e, ids_f, strict=True):
-        e, left = load_recorded_policy(a, step=frozen[a] if frozen else None)
-        f, right = load_recorded_policy(b, step=frozen[b] if frozen else None)
+        e, left = load_recorded_policy(
+            a, step=frozen[a] if frozen else None, region=region
+        )
+        f, right = load_recorded_policy(
+            b, step=frozen[b] if frozen else None, region=region
+        )
         _check_pair(left, right, days)
         spec = left["spec"]
         seed = spec["seed"]
@@ -97,6 +100,7 @@ def run_batch(
     datasets=None,
     log=print,
     _trial=None,
+    region=SEOUL,
 ):
     """날짜별로 한 번 준비하고 모든 시드에 재사용한다. 중단된 실행은 게시하지 않는다."""
     if (
@@ -108,20 +112,22 @@ def run_batch(
         raise ValueError("중복 없는 검증일과 시민 시드가 필요합니다.")
     if test_days and max(days) >= min(test_days):
         raise ValueError("최종 시험일은 검증일 이후로 분리하세요.")
+    area = get_region(region)
+    inputs = area.inputs()
+    if _trial and _trial.region != region:
+        raise ValueError("최종 시험 후보 지역이 다릅니다.")
     limits = MileageLimits(city_daily=budget)
     if budget is None:
-        raise ValueError("서울 일 예산을 지정하세요.")
+        raise ValueError("지역 일 예산을 지정하세요.")
     from .evaluation.holdout import check_unused
     from .policy_checkpoints import _code_hash
 
-    check_unused(days)
+    check_unused(days, region)
     pinned = {} if _trial is None else {"frozen": _trial.steps}
-    pairs, records = _policies(ids_e, ids_f, days, **pinned)
+    pairs, records = _policies(ids_e, ids_f, days, region=region, **pinned)
     code_hash = _code_hash()
     training_start = min(next(iter(records.values()))["E"]["spec"]["inputs"]["days"])
-    root = Path.cwd() / "data" / "rebalancing_experiments"
-    if root.resolve() != root:
-        raise ValueError("실험 결과는 로컬 data에만 저장합니다.")
+    root = area.directory("experiments")
     root.mkdir(parents=True, exist_ok=True)
     output = root / (_trial.output if _trial else uuid4().hex)
     rows = []
@@ -129,8 +135,9 @@ def run_batch(
     with TemporaryDirectory(dir=root, prefix=".pending-") as tmp:
         stage = Path(tmp) / "result"
         stage.mkdir()
+        regional_sets = inputs.datasets(drive)
         source = ModelCSource(
-            model_c, datasets or drive / "training_sets", Path(tmp), days
+            model_c, datasets or regional_sets, Path(tmp), days, region=area.id
         )
         if max(source.metadata["training_months"]) >= training_start[:7]:
             raise ValueError("모델 C는 정책 학습 첫날 이전 월까지만 학습해야 합니다.")
@@ -142,8 +149,8 @@ def run_batch(
         if _trial:
             _trial.claim(days, seeds, budget, records, source.metadata, code_hash)
         for day in sorted(days):
-            data = load_seoul_day(drive, day, Path("data/rebalancing_cache"))
-            average = load_seoul_average(drive, day)
+            data = inputs.load_day(drive, day, area.directory("cache"))
+            average = inputs.load_average(drive, day)
             predictions = source(day)
             for training_seed, (e, f) in pairs.items():
                 for seed in seeds:
@@ -153,10 +160,12 @@ def run_batch(
                         predictions,
                         e,
                         f,
+                        centers=area.centers,
                         seed=seed,
                         limits=limits,
                         log=log,
                     )
+                    case["region"] = region
                     rows.append(summarize_case(case, training_seed))
                     filename = f"{day}_{training_seed}_{seed}.json"
                     files[filename] = _save(stage / filename, case)
@@ -165,6 +174,7 @@ def run_batch(
         summary = compare(rows, budget=budget)
         summary.update(
             schema=2,
+            region=region,
             local_only=True,
             run_id=output.name,
             phase="final" if _trial else "validation",
@@ -173,7 +183,7 @@ def run_batch(
             candidate=_trial.key if _trial else None,
             reserved_test_dates=sorted(d.isoformat() for d in test_days),
             policies=records,
-            average_version=AVERAGE_VERSION,
+            average_version=inputs.average_version,
             code_sha256=code_hash,
             rewards=dict(REWARD_WEIGHTS),
             daily_budget=budget,
@@ -196,6 +206,7 @@ def main():
     parser.add_argument(
         "--drive-root", type=Path, default=os.getenv("MODUTA_DRIVE_ROOT")
     )
+    parser.add_argument("--region", default=SEOUL)
     parser.add_argument("--model-c", type=Path, required=True)
     parser.add_argument("--datasets", type=Path)
     parser.add_argument("--dates", type=date.fromisoformat, nargs="+", required=True)
@@ -221,6 +232,7 @@ def main():
             args.budget,
             test_days=args.test_days,
             datasets=args.datasets,
+            region=args.region,
         )
     except ImportError as exc:
         parser.error(f"rl 선택 그룹을 설치하세요. {exc}")

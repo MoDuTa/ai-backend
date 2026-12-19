@@ -1,0 +1,183 @@
+"""대전 타슈를 가정한 합성 입력으로 지역 분리 경계를 확인한다."""
+
+import json
+from datetime import date, datetime, timedelta, timezone
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from ai_backend.rebalancing import benchmark, regions
+from ai_backend.rebalancing.adapters.base import CityDay
+from ai_backend.rebalancing.contracts import (
+    Demand,
+    NetworkSnapshot,
+    StationForecast,
+    StationState,
+    Usage,
+)
+from ai_backend.rebalancing.evaluation import holdout, recording, supervised, validation
+from ai_backend.rebalancing.predictors import FixedDemandPredictor
+from ai_backend.ui import rl_training
+from ai_backend.ui.rl_runs import RunRequest, list_runs
+
+DAY = date(2025, 2, 12)
+CITY = "daejeon"
+
+
+def test_catalog_or_existing_folder_does_not_enable_training(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "regions" / CITY).mkdir(parents=True)
+    assert not regions.supported(CITY)
+    for key in (CITY, "../seoul"):
+        with pytest.raises(ValueError, match="지원하지 않는 지역"):
+            RunRequest("same", "E", DAY, DAY, 1, 2, region=key)
+        with pytest.raises(ValueError, match="지원하지 않는 지역"):
+            validation.Settings("A", DAY, "average", 0, region=key)
+    assert not (tmp_path / "data").exists()
+
+
+@pytest.fixture
+def city(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    start = datetime.combine(DAY, datetime.min.time(), timezone(timedelta(hours=9)))
+    locations = {"ST001": (36.35, 127.38), "ST002": (36.351, 127.38)}
+    stations = tuple(
+        StationState(
+            key,
+            None,
+            20,
+            5,
+            True,
+            pending_delivery=0,
+            pending_pickup=0,
+            usage_history=(Usage(0, 0),) * 6,
+        )
+        for key in locations
+    )
+
+    def load_day(drive, day, cache):
+        assert (drive, day) == (tmp_path, DAY)
+        assert cache == tmp_path / "data/regions/daejeon/rebalancing_cache"
+        return CityDay(
+            "2025-02",
+            NetworkSnapshot(start, stations),
+            locations,
+            (),
+            (),
+            frozenset(),
+            {},
+            {},
+            0,
+            (),
+            {"ST001": "중구", "ST002": "서구"},
+        )
+
+    def load_average(drive, day):
+        assert (drive, day) == (tmp_path, DAY)
+        model = FixedDemandPredictor(StationForecast(*[Demand(0, 0)] * 3))
+        model.profiles_sha256 = "test"
+        return model
+
+    adapter = regions.RegionalInputs(load_day, load_average, "test-average")
+    region = regions.Region(CITY, "대전", "test-tashu", 1, lambda: adapter)
+    monkeypatch.setitem(regions._REGIONS, CITY, region)
+    return region
+
+
+def test_local_day_and_replay_are_scoped(city, tmp_path):
+    key = validation.validate_day(
+        tmp_path, validation.Settings("A", DAY, "average", 0, region=CITY)
+    )
+    assert not recording.saved_options()[0]
+    assert list(recording.saved_options(CITY)[0]) == [key]
+    meta = recording.read_manifest(key, CITY)
+    assert meta["region"] == CITY and meta["forecast"]["version"] == "test-average"
+    assert len(recording.replay(key, CITY)["stations"]) == 2
+    with pytest.raises(ValueError, match="모델 C"):
+        city.inputs().datasets(tmp_path)
+    with pytest.raises(ValueError, match="정각 실측"):
+        benchmark.benchmark(tmp_path, DAY, city.directory("cache"), region=CITY)
+
+
+def test_legacy_results_and_holdout_locks_are_local_to_city(city):
+    key = "a" * 32
+    record = {"run_id": key, "schema": 1, "local_only": True}
+    for region in ("seoul", CITY):
+        folder = holdout.batches(region) / key
+        folder.mkdir(parents=True)
+        (folder / "summary.json").write_text(json.dumps(record), encoding="utf8")
+    assert holdout.summary(key) == record
+    with pytest.raises(ValueError, match="지역"):
+        holdout.summary(key, CITY)
+    record["region"] = CITY
+    (holdout.batches(CITY) / key / "summary.json").write_text(
+        json.dumps(record), encoding="utf8"
+    )
+    assert holdout.summary(key, CITY) == record
+    city.directory("trials").mkdir()
+    (city.directory("trials") / f"{DAY}.lock").touch()
+    holdout.check_unused([DAY])
+    with pytest.raises(ValueError, match="최종 시험"):
+        holdout.check_unused([DAY], CITY)
+
+
+def test_supervised_model_and_month_must_match_region(city, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        supervised,
+        "read_model_run",
+        lambda *_: SimpleNamespace(manifest={"region": "seoul"}),
+    )
+    with pytest.raises(ValueError, match="지역"):
+        supervised.ModelCSource(tmp_path, tmp_path, tmp_path, (DAY,), region=CITY)
+    selected = SimpleNamespace(
+        manifest={"region": CITY},
+        horizon=SimpleNamespace(max_minutes=120, dataset_root=lambda root: root),
+        columns=["station_no"],
+        profile="features-test",
+        algorithm="lightgbm",
+        training_months=("2025-01",),
+        validation_months=(),
+        tuning_validation_months=(),
+    )
+    monkeypatch.setattr(supervised, "read_model_run", lambda *_: selected)
+    monkeypatch.setattr(
+        supervised, "snapshot_model", lambda *_: SimpleNamespace(identity="test")
+    )
+    model = supervised.ModelCSource(tmp_path, tmp_path, tmp_path, (DAY,), region=CITY)
+    month = tmp_path / selected.profile / "2025-02"
+    month.mkdir(parents=True)
+    (month / "manifest.json").write_text(
+        '{"month":"2025-02","max_minutes":120}', encoding="utf8"
+    )
+    with pytest.raises(ValueError, match="지역"):
+        model(DAY)
+
+
+def test_same_id_in_both_regions_does_not_mix_models(city, tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from shutil import copytree
+
+    from ai_backend.rebalancing import mileage_training
+    from ai_backend.rebalancing.policy_checkpoints import load_policy
+
+    settings = mileage_training.PPOSettings(rollout_steps=2, batch_size=2, epochs=1)
+    monkeypatch.setattr(mileage_training, "PPOSettings", lambda **kwargs: settings)
+    request = RunRequest("same", "E", DAY, DAY, 42, 2, region=CITY)
+    rl_training.train_region(tmp_path, request, lambda **kw: None, Event())
+    [saved], errors = list_runs(CITY)
+    assert not errors and saved.request(4).region == CITY
+    assert saved.spec["mapping_version"] == "mock-1-v1"
+    assert set(load_policy("same", region=CITY).layout.station_ids) == {
+        "ST001",
+        "ST002",
+    }
+    assert list_runs() == ([], [])
+    # 같은 이름으로 다른 지역에 잘못 복사한 모델은 목록과 추론에서 모두 거부한다.
+    copytree(city.run_path("same"), regions.get_region("seoul").run_path("same"))
+    assert not list_runs()[0] and list_runs()[1]
+    with pytest.raises(ValueError, match="지역"):
+        load_policy("same")
+    rl_training.train_region(tmp_path, saved.request(4), lambda **kw: None, Event())
+    assert list_runs(CITY)[0][0].steps == 4

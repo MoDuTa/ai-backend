@@ -17,16 +17,8 @@ from .gym_env import RebalancingEnv, policy_spec
 from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy
 from .observations import SlotLayout
+from .regions import SEOUL, get_region
 from .version import code_hash as _code_hash
-
-
-def _root(run_id: str) -> Path:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", run_id):
-        raise ValueError("실행 ID에는 영문, 숫자, 밑줄과 하이픈을 사용하세요.")
-    path = Path.cwd() / "data" / "rebalancing_runs" / run_id
-    if path.resolve() != path:
-        raise ValueError("체크포인트 경로에 외부 연결을 사용할 수 없습니다.")
-    return path
 
 
 def _latest(root: Path) -> int:
@@ -65,7 +57,9 @@ def _verified(path: Path, expected: str) -> bytes:
     return data
 
 
-def _read(root: Path, step: int | None, *, resume: bool) -> tuple[dict, dict, dict]:
+def _read(
+    root: Path, step: int | None, *, resume: bool, region: str
+) -> tuple[dict, dict, dict]:
     if step is None:
         step = _latest(root)
     if type(step) is not int or step <= 0:
@@ -77,6 +71,7 @@ def _read(root: Path, step: int | None, *, resume: bool) -> tuple[dict, dict, di
     manifest = json.loads(
         _verified(folder / "manifest.json", marker.read_text(encoding="ascii"))
     )
+    get_region(region).check(manifest["spec"])
     if (
         manifest["schema"] != 1
         or manifest["local_only"] is not True
@@ -102,17 +97,27 @@ def _restore_policy(model: StationPolicy, manifest: dict, state: dict) -> None:
 
 
 def load_policy(
-    run_id: str, *, step: int | None = None, env: RebalancingEnv | None = None
+    run_id: str,
+    *,
+    step: int | None = None,
+    env: RebalancingEnv | None = None,
+    region: str = SEOUL,
 ) -> StationPolicy:
     """평가 날짜는 달라도 된다. 재개용 Adam과 난수 상태는 읽지 않는다."""
-    return load_recorded_policy(run_id, step=step, env=env)[0]
+    return load_recorded_policy(run_id, step=step, env=env, region=region)[0]
 
 
 def load_recorded_policy(
-    run_id: str, *, step: int | None = None, env: RebalancingEnv | None = None
+    run_id: str,
+    *,
+    step: int | None = None,
+    env: RebalancingEnv | None = None,
+    region: str = SEOUL,
 ) -> tuple[StationPolicy, dict]:
     """실험 도중 최신 단계가 바뀌어도 실제로 읽은 정책과 같은 명세를 반환한다."""
-    manifest, state, _ = _read(_root(run_id), step, resume=False)
+    manifest, state, _ = _read(
+        get_region(region).run_path(run_id), step, resume=False, region=region
+    )
     spec = manifest["spec"]
     policy = spec["policy"]
     if env is not None:
@@ -134,14 +139,15 @@ class CheckpointRun:
     input_version: str
     predictor_version: str
     mapping_version: str
+    region: str = SEOUL
 
     def __post_init__(self):
-        _root(self.run_id)
+        get_region(self.region).run_path(self.run_id)
         if not all(isinstance(v, str) and v.strip() for v in asdict(self).values()):
             raise ValueError("입력·예측기·센터 매핑 판본이 필요합니다.")
 
     def prepare(self, env: RebalancingEnv, settings, seed: int, resume: bool) -> dict:
-        if not resume and _latest(_root(self.run_id)):
+        if not resume and _latest(get_region(self.region).run_path(self.run_id)):
             raise FileExistsError("기존 실행입니다. 재개하거나 새 ID를 사용하세요.")
         return {
             **asdict(self),
@@ -157,7 +163,7 @@ class CheckpointRun:
         }
 
     def save(self, spec, env, model, optimizer, rng, prefix, reports):
-        root = _root(self.run_id)
+        root = get_region(self.region).run_path(self.run_id)
         root.mkdir(parents=True, exist_ok=True)
         steps = sum(r.steps for r in reports)
         # 하루가 끝났으면 다음 날짜 추첨 직전, 아니면 진행 중인 날짜 추첨 직전으로 돌아간다.
@@ -197,7 +203,12 @@ class CheckpointRun:
             stage.rename(root / f"step-{steps:09d}")
 
     def restore(self, spec, env, model, optimizer, rng, steps):
-        manifest, state, saved = _read(_root(self.run_id), None, resume=True)
+        manifest, state, saved = _read(
+            get_region(self.region).run_path(self.run_id),
+            None,
+            resume=True,
+            region=self.region,
+        )
         changed = sorted(
             key
             for key in spec.keys() | manifest["spec"].keys()

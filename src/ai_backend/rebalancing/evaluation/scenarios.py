@@ -1,4 +1,4 @@
-"""한 날짜·한 시민 시드에 서울 A~G를 동일한 초기 상태에서 각각 실행한다."""
+"""같은 지역·날짜·시민 시드에서 A~G를 동일한 초기 상태로 실행한다."""
 
 from collections import Counter
 from dataclasses import replace
@@ -56,7 +56,7 @@ def run_cases(
         x is None for x in (average, supervised, mileage, joint)
     ):
         raise ValueError(
-            "A~G에는 두 예측기, E·F 정책과 서울 일 예산이 모두 필요합니다."
+            "A~G에는 두 예측기, E·F 정책과 지역 일 예산이 모두 필요합니다."
         )
     network = mock_network(data.initial, data.locations, centers)
     routed = replace(data, initial=network)

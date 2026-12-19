@@ -1,9 +1,11 @@
-"""서울 전체 정책 학습과 로컬 체크포인트 조회. 지도 재생과 독립적으로 동작한다."""
+"""지역별 정책 학습과 로컬 체크포인트 조회. 지도 재생과 독립적으로 동작한다."""
 
 from datetime import date, datetime
 from uuid import uuid4
 
 from nicegui import run, ui
+
+from ai_backend.rebalancing.regions import SEOUL, get_region, supported
 
 from .rl_runs import RunRequest, SavedRun, list_runs
 from .rl_training import INSTALL, available
@@ -69,27 +71,35 @@ def _details(saved: SavedRun):
             ui.label(f"{key} · {value}").classes("text-xs break-all")
 
 
-def rl_workspace(slot, get_drive, visible):
+def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
     job = slot.policy
     ready = available()
     runs = {}
     last_status = None
     last_saved = None
+    displayed_region = None
     revision = 0
 
+    def local_status():
+        status = job.status
+        return status if status and status.request.region == get_region_id() else None
+
     def begin(resuming=False):
+        region = get_region_id()
         drive = get_drive()
-        if not ready or not drive or not visible():
-            ui.notify("서울과 공유 Drive, 강화학습 환경을 확인하세요.", type="warning")
+        if not supported(region) or not ready or not drive or not visible():
+            ui.notify(
+                "지원 지역과 공유 Drive, 강화학습 환경을 확인하세요.", type="warning"
+            )
             return
         try:
             if resuming:
                 saved = runs.get(picker.value)
-                if not saved:
+                if not saved or saved.spec.get("region", SEOUL) != region:
                     raise ValueError("저장한 모델을 선택하세요.")
                 request = saved.request(_integer(target.value))
             else:
-                run_id = f"seoul-{policy.value}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+                run_id = f"{region}-{policy.value}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
                 request = RunRequest(
                     run_id,
                     policy.value,
@@ -97,6 +107,7 @@ def rl_workspace(slot, get_drive, visible):
                     date.fromisoformat(last.value or ""),
                     _integer(seed.value),
                     _integer(steps.value),
+                    region=region,
                 )
         except (ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
@@ -106,7 +117,7 @@ def rl_workspace(slot, get_drive, visible):
         controls()
 
     def pause():
-        status = job.status
+        status = local_status()
         if (
             visible()
             and status
@@ -118,9 +129,14 @@ def rl_workspace(slot, get_drive, visible):
             controls()
 
     def controls():
-        status = job.status
+        status = local_status()
         running = bool(status and status.running)
-        enabled = ready and bool(get_drive()) and not slot.occupied
+        enabled = (
+            ready
+            and supported(get_region_id())
+            and bool(get_drive())
+            and not slot.occupied
+        )
         for field in fields:
             field.set_enabled(not running)
         start.set_enabled(enabled)
@@ -156,7 +172,7 @@ def rl_workspace(slot, get_drive, visible):
         detail.clear()
         resume_row.set_visibility(bool(saved))
         if saved:
-            status = job.status
+            status = local_status()
             goal = saved.steps + saved.spec["ppo"]["rollout_steps"]
             if (
                 status
@@ -170,23 +186,44 @@ def rl_workspace(slot, get_drive, visible):
         controls()
 
     async def refresh():
-        nonlocal revision
+        nonlocal revision, displayed_region, last_status, last_saved
         revision += 1
         current = revision
+        region = get_region_id()
+        if not supported(region):
+            return
+        if displayed_region != region:
+            displayed_region = region
+            last_status = last_saved = None
+            runs.clear()
+            picker.set_options({}, value=None)
+            picker.set_visibility(False)
+            warning.set_visibility(False)
+            select_run()
+            caption.set_text("모델과 학습 기간을 선택하세요.")
+            phase.set_text("실행 대기")
+            progress.set_value(0)
+            count.set_text("수집한 단계 없음")
+            timestamp.set_text("관측 대기")
+            for field in (active, missing, reward, mean):
+                field.set_text("—")
+        badge.set_text(f"{get_region(region).label} 전역")
         try:
-            result = await run.io_bound(list_runs)
-            if result is None or current != revision:
+            result = await run.io_bound(list_runs, region)
+            if result is None:
                 return
             saved, errors = result
         except (ValueError, OSError) as exc:
             saved, errors = [], [str(exc)]
+        if current != revision or region != get_region_id():
+            return
         runs.clear()
         runs.update((s.run_id, s) for s in saved)
         options = {
             s.run_id: f"{s.policy}  ·  {s.days[0]} ~ {s.days[-1]}  ·  {s.steps:,}단계  ·  {s.run_id}"
             for s in saved
         }
-        status = job.status
+        status = local_status()
         preferred = (
             status.request.run_id
             if status and status.request.run_id in runs
@@ -205,7 +242,10 @@ def rl_workspace(slot, get_drive, visible):
         nonlocal last_status, last_saved
         if not visible():
             return
-        status = job.status
+        if displayed_region is not None and displayed_region != get_region_id():
+            await refresh()
+            return
+        status = local_status()
         if status is None or status is last_status:
             controls()
             return
@@ -223,7 +263,7 @@ def rl_workspace(slot, get_drive, visible):
         timestamp.set_text(
             f"{status.at} KST"
             if status.at
-            else "서울 입력 확인 중"
+            else "지역 입력 확인 중"
             if status.running
             else "관측 없음"
         )
@@ -237,7 +277,7 @@ def rl_workspace(slot, get_drive, visible):
         mean.set_text(
             f"{status.mean_reward:,.2f}" if status.mean_reward is not None else "—"
         )
-        key = (request.run_id, status.saved)
+        key = (request.region, request.run_id, status.saved)
         if status.saved and key != last_saved:
             last_saved = key
             await refresh()
@@ -247,7 +287,7 @@ def rl_workspace(slot, get_drive, visible):
             with ui.element("section").classes("dashboard-card w-full"):
                 with ui.row().classes("panel-heading w-full items-center"):
                     ui.html("<h2>재배치 정책 학습</h2>")
-                    ui.badge("서울 전역", color="primary").props("outline")
+                    badge = ui.badge("지역 확인 중", color="primary").props("outline")
                 policy = (
                     ui.toggle(POLICIES, value="E")
                     .props("no-caps unelevated")

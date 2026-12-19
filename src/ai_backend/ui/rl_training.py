@@ -1,4 +1,4 @@
-"""서울 E·F 학습을 NiceGUI 이벤트 루프 밖에서 실행하고 최근 상태만 보관한다."""
+"""지역별 E·F 학습을 NiceGUI 이벤트 루프 밖에서 실행하고 최근 상태만 보관한다."""
 
 import logging
 from dataclasses import dataclass, replace
@@ -7,6 +7,8 @@ from pathlib import Path
 from threading import Event, Lock
 
 from nicegui import run
+
+from ai_backend.rebalancing.regions import get_region
 
 from .rl_runs import RunRequest, read_latest
 
@@ -59,7 +61,7 @@ class PolicyJob:
 
     def start(self, slot, drive: Path, request: RunRequest):
         task = slot.start_task(
-            "seoul-rl", lambda: run.io_bound(self._execute, drive, request)
+            f"{request.region}-rl", lambda: run.io_bound(self._execute, drive, request)
         )
         if task is None:
             return None
@@ -72,35 +74,35 @@ class PolicyJob:
 
     def _execute(self, drive, request):
         try:
-            train_seoul(drive, request, self.report, self.stop)
+            train_region(drive, request, self.report, self.stop)
         except _Paused:
             self.report(stage="저장 후 중단", running=False)
         except Exception as exc:
-            logger.exception("서울 정책 학습 실패")
+            logger.exception("%s 정책 학습 실패", request.region)
             self.report(stage=f"학습 실패 · {exc}", running=False)
         else:
             self.report(stage="학습 완료", running=False)
 
 
-def _inputs(drive, days, report):
-    from ai_backend.rebalancing.adapters.seoul import load_seoul_day
-    from ai_backend.rebalancing.adapters.seoul_average import load_seoul_average
+def _inputs(drive, days, report, region, inputs):
     from ai_backend.rebalancing.evaluation.dispatch import mock_network
 
     data, forecasts = {}, {}
+    cache = region.directory("cache")
     for i, day in enumerate(days, 1):
-        report(stage=f"서울 자료 준비 · {day} ({i}/{len(days)})")
-        forecasts[day] = load_seoul_average(drive, day)
-        raw = load_seoul_day(drive, day, Path("data/rebalancing_cache"))
-        data[day] = replace(raw, initial=mock_network(raw.initial, raw.locations, 6))
+        report(stage=f"{region.label} 자료 준비 · {day} ({i}/{len(days)})")
+        forecasts[day] = inputs.load_average(drive, day)
+        raw = inputs.load_day(drive, day, cache)
+        data[day] = replace(
+            raw, initial=mock_network(raw.initial, raw.locations, region.centers)
+        )
     return data, forecasts
 
 
-def train_seoul(drive, request, report, stop):
+def train_region(drive, request, report, stop):
     """준비 단계에서 날짜별 자료를 고정한다. 하루 반복 중 Drive를 조회하지 않는다."""
     import torch
 
-    from ai_backend.rebalancing.adapters.seoul_average import AVERAGE_VERSION
     from ai_backend.rebalancing.engine import CitizenResponse
     from ai_backend.rebalancing.evaluation.fleet import routed_engine
     from ai_backend.rebalancing.gym_env import RebalancingEnv
@@ -113,13 +115,19 @@ def train_seoul(drive, request, report, stop):
     from ai_backend.rebalancing.observations import SlotLayout
     from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
 
+    region = get_region(request.region)
+    inputs = region.inputs()
     days = request.days
     checkpoint = CheckpointRun(
-        request.run_id, "seoul-history-v1", AVERAGE_VERSION, "mock-6-v1"
+        request.run_id,
+        region.input_version,
+        inputs.average_version,
+        region.mapping_version,
+        region.id,
     )
     settings = PPOSettings()
     if request.completed:
-        saved = read_latest(Path.cwd() / "data" / "rebalancing_runs" / request.run_id)
+        saved = read_latest(region.run_path(request.run_id), region=region.id)
         if (
             not saved
             or saved.steps != request.completed
@@ -131,13 +139,7 @@ def train_seoul(drive, request, report, stop):
                 "저장한 학습 코드와 현재 버전이 다릅니다. 새 실행을 시작하세요."
             )
         settings = PPOSettings(**saved.spec["ppo"])
-        checkpoint = CheckpointRun(
-            request.run_id,
-            saved.spec["input_version"],
-            saved.spec["predictor_version"],
-            saved.spec["mapping_version"],
-        )
-    data, forecasts = _inputs(drive, days, report)
+    data, forecasts = _inputs(drive, days, report, region, inputs)
     layout = SlotLayout.union(d.initial for d in data.values())
     report(stage="입력 판본 대조" if request.completed else "관측 통계 준비")
 
