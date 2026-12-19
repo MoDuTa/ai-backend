@@ -320,3 +320,44 @@ def test_archive_is_only_visible_through_explicit_references(tmp_path, region):
     assert [p for e in entries for p in e.files] == [target]
     recipe = CustomFeature("이전 행사", (relative,), "common", (), "observed_at", ("n",), 60, region)
     assert recipe.source_paths(tmp_path) == (target,)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_form_rechecks_cached_paths_before_schema_read(tmp_path, monkeypatch, region):
+    from pathlib import Path
+
+    from ai_backend.features.dataset_catalog import CatalogLookup
+    from ai_backend.ui import custom_feature_form as form
+
+    root = tmp_path / "drive"
+    sample = root / "regions" / region / "raw/extra/events.csv"
+    sample.parent.mkdir(parents=True)
+    sample.write_text("time,count\n2024-01-01,2\n", encoding="utf8")
+    lookup = CatalogLookup()
+
+    def files():
+        entries = list_datasets(root, tmp_path / "out", region=region, lookup=lookup)
+        return next(e.files for e in entries if sample in e.files)
+
+    assert form._checked_columns(root, region, files()) == ("time", "count")
+    cached = files()
+    assert lookup.reused
+    monkeypatch.setattr(form, "shared_columns", lambda *_: pytest.fail("unchecked schema"))
+    other = "daejeon" if region == "seoul" else "seoul"
+    with pytest.raises(ValueError):
+        form._checked_columns(root, other, cached)
+
+    resolve = Path.resolve
+
+    def redirected(path, *args, **kwargs):
+        if path == sample:
+            return tmp_path / "outside.csv"
+        return resolve(path, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "resolve", redirected)
+        with pytest.raises(ValueError, match="연결 경로"):
+            form._checked_columns(root, region, cached)
+    sample.unlink()
+    with pytest.raises(ValueError):
+        form._checked_columns(root, region, cached)
