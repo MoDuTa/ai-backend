@@ -114,7 +114,9 @@
 
 **공유 설정 확장 목표**는 한 PC에서 정리한 파일 묶음과 피처를 다른 PC에서도 새로고침으로 사용하는 것입니다. 결합 키, 공개 시차, 유효 기간을 설정으로 확장할 때는 지원하는 방식만 허용하고, 생성 당시 적용한 정의와 버전을 학습셋에 남깁니다. 예를 들어 공개 시차가 60분에서 120분으로 바뀌면 같은 이름의 이전 학습셋과 구분해야 합니다. 화면 표시만 바꾼 경우와 계산 결과가 바뀌는 경우를 나눠 검증합니다.
 
-**지역별 화면 연결**은 `ui/dashboard.py`의 `update_policy_tabs`에서 관리합니다. 강화학습은 `rebalancing/regions.py`에 입력이 등록된 지역에서 열고, 시뮬레이션 지도는 `ui/regional_map.py`의 `MAPS`에서 지원 지역을 확인합니다. 서울은 재생과 정책 비교, 대전은 지도 미리보기까지 지원합니다. 대전의 운행 자료를 연결하기 전까지 서울 조회·재생 함수를 호출하지 않습니다. 변경 시 `tests/test_regional_dashboard.py`와 `tests/test_simulation_workspace.py`에서 전환·재접속과 경계 좌표를 확인합니다.
+**지역별 화면 연결**은 `ui/dashboard.py`의 `update_policy_tabs`에서 관리합니다. 지도는 `ui/regional_map.py`의 `MAPS`, 강화학습과 검증은 `rebalancing/regions.py`에서 지원 지역을 확인합니다. 서울은 재생과 정책 비교, 대전은 지도 미리보기까지 지원합니다.
+
+**운행 재생**을 연결할 때는 `simulation/replay.py`의 `ReplaySource`에 해당 지역의 대여소 기준판과 하루 운행 조회 함수를 함께 등록합니다. 대여소 인덱스와 운행 출발·도착 ID의 자료형을 맞추고, 캐시는 공통 코드가 분리한 경로를 사용합니다. 기존 기간 비교 규칙과 실측 재고를 검증한 경우에만 `observations`를 연결합니다. 모델·검증 기록·비교 이력을 조회할 때 지역 ID를 명시하고, 미등록 지역에 서울 자료를 대신 표시하지 않습니다. 변경 후 `tests/test_regional_replay.py`, `tests/test_regional_dashboard.py`와 `tests/test_simulation_workspace.py`에서 지역별 재생·전환·재접속을 확인합니다.
 
 **S3 이전**은 향후 검토 항목입니다. 저장소를 확장할 때는 상대 경로와 데이터 버전 규칙을 유지하고 파일 조회·게시를 계산 코드와 분리합니다.
 

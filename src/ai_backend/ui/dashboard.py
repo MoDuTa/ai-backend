@@ -1169,7 +1169,7 @@ def dashboard(
             )
         with ui.tab_panel(simulation_tab):
             enter_simulation, pause_simulation, reset_simulation = simulation_workspace(
-                lambda: source_root if region_field.value == active_region == SEOUL else None,
+                lambda: source_root if region_field.value == active_region else None,
                 models_dir,
             )
 

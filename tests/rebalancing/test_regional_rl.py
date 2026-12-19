@@ -93,7 +93,16 @@ def test_local_day_and_replay_are_scoped(city, tmp_path):
     assert list(recording.saved_options(CITY)[0]) == [key]
     meta = recording.read_manifest(key, CITY)
     assert meta["region"] == CITY and meta["forecast"]["version"] == "test-average"
-    assert len(recording.replay(key, CITY)["stations"]) == 2
+    payload = recording.replay(key, CITY)
+    assert payload["region"] == CITY and len(payload["stations"]) == 2
+    # 같은 ID 폴더를 다른 지역에 복사해도 목록·직접 조회 모두 거부한다.
+    from shutil import copytree
+
+    copytree(recording.root(CITY) / key, recording.root() / key)
+    assert recording.saved_options() == ({}, 1)
+    with pytest.raises(ValueError, match="지역이 다릅니다"):
+        recording.replay(key)
+    assert recording.replay(key, CITY) == payload
     with pytest.raises(ValueError, match="모델 C"):
         city.inputs().datasets(tmp_path)
     with pytest.raises(ValueError, match="정각 실측"):

@@ -133,8 +133,8 @@ def _breakdown(groups, maps):
     ).classes("subtle")
 
 
-def _totals(groups, costs):
-    a, b = [v["city"]["서울 전체"] for v in groups]
+def _totals(groups, costs, city_label):
+    a, b = [v["city"][f"{city_label} 전체"] for v in groups]
     with ui.element("div").classes("w-full grid grid-cols-2 lg:grid-cols-4 gap-3"):
         for title, field in (
             ("첫 실패 건수", "failures"),
@@ -247,7 +247,7 @@ def comparison_workspace(mode, city, renderer, colors):
         if busy:
             return
         try:
-            options, errors = saved_options()
+            options, errors = saved_options(city.region)
             keys = list(options)
             first = next(
                 (k for k in keys if " · E · " in options[k]), next(iter(keys), None)
@@ -262,7 +262,7 @@ def comparison_workspace(mode, city, renderer, colors):
                     value=control.value if control.value in options else default,
                 )
             load.set_enabled(len(keys) > 1)
-            entries, invalid = history()
+            entries, invalid = history(city.region)
             records.clear()
             records.update({e["run_id"]: e for e in entries})
             labels = {
@@ -289,8 +289,10 @@ def comparison_workspace(mode, city, renderer, colors):
                 ui.label("참고 비교 · " + " / ".join(result["warnings"])).classes(
                     "text-amber-900 font-semibold"
                 )
-            ui.label(f"{city.label} 전체 · 하루 합계 (기준 → 비교)").classes("font-bold")
-            _totals(result["groups"], result["costs"])
+            ui.label(f"{city.label} 전체 · 하루 합계 (기준 → 비교)").classes(
+                "font-bold"
+            )
+            _totals(result["groups"], result["costs"], city.label)
             with ui.row().classes("w-full items-center"):
                 play = ui.button("재생", on_click=toggle).props("outline").disable()
                 clock = ui.label("00:00").classes("font-mono")
@@ -377,7 +379,9 @@ def comparison_workspace(mode, city, renderer, colors):
             c.disable()
         try:
             status.set_text("두 실행의 입력과 사건을 확인하는 중…")
-            result = await run.io_bound(compare_replays, left.value, right.value)
+            result = await run.io_bound(
+                compare_replays, left.value, right.value, city.region
+            )
             if result is None:
                 return
             status.set_text(f"{city.label} 지도 두 개를 준비하는 중…")

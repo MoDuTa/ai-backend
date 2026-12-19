@@ -2,7 +2,9 @@
 
 import json
 import os
-from datetime import date
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from zipfile import BadZipFile
@@ -12,8 +14,9 @@ from nicegui import run, ui
 from ai_backend.core import settings as storage_settings
 from ai_backend.features.regions import SEOUL
 from ai_backend.rebalancing.evaluation.recording import replay as replay_validation
+from ai_backend.rebalancing.regions import supported
 from ai_backend.simulation.policies import compare
-from ai_backend.simulation.seoul import replay
+from ai_backend.simulation.replay import ReplaySource, replay, source_for
 from ai_backend.ui.regional_map import RegionalMap, fullscreen_buttons, regional_map
 from ai_backend.ui.replay_compare import comparison_workspace
 from ai_backend.ui.scenario_workspace import scenario_workspace
@@ -38,6 +41,14 @@ POLICIES = {
     "fixed": "규칙 기반 고정 지급",
     "rl": "강화학습",
 }
+
+
+@dataclass
+class _Panel:
+    container: ui.column
+    show: Callable[[], None]
+    pause: Callable[[], None] = lambda: None
+    reset: Callable[[], None] = lambda: None
 
 
 def _preview(city: RegionalMap):
@@ -84,44 +95,68 @@ def simulation_workspace(get_drive, models_dir=Path("data/models")):
         .replay-card:fullscreen .replay-hint { display: none; }
     """)
 
-    # 시뮬레이션 탭을 열 때만 해당 지역을 구성한다. 대전에서는 서울 기록을 조회하지 않는다.
-    seoul_panel = ui.column().classes("w-full").mark("seoul-simulation")
-    preview_panel = ui.column().classes("w-full").mark("map-preview")
-    replay_controls = None
-    preview = None
+    # 지도와 조작 상태를 지역별로 한 번씩만 만들고, 떠나는 화면의 요청은 무효화한다.
+    container = ui.column().classes("w-full")
+    panels: dict[str, _Panel] = {}
     current = None
 
     def pause():
-        if replay_controls:
-            replay_controls[1]()
+        if current is not None:
+            panels[current].pause()
 
     def reset():
-        pause()
-        if replay_controls:
-            replay_controls[2]()
+        nonlocal current
+        if current is not None:
+            panel = panels[current]
+            current = None
+            panel.pause()
+            panel.reset()
+            panel.container.set_visibility(False)
 
     def enter(region=SEOUL):
-        nonlocal current, preview, replay_controls
-        city = regional_map(region)
-        seoul_panel.set_visibility(region == SEOUL)
-        preview_panel.set_visibility(region != SEOUL)
-        if region == SEOUL:
-            if replay_controls is None:
-                with seoul_panel:
-                    replay_controls = _seoul_workspace(city, get_drive, models_dir)
-            replay_controls[0]()
-        elif preview is None or current != region:
-            preview_panel.clear()
-            with preview_panel:
-                preview = _preview(city)
-        else:
-            preview.run_map_method("invalidateSize")
+        nonlocal current
+        if region != current:
+            reset()
+        if region not in panels:
+            city = regional_map(region)
+            source = source_for(region)
+            with container:
+                panel = ui.column().classes("w-full")
+            with panel:
+                if source is None:
+                    panel.mark("map-preview")
+                    view = _preview(city)
+                    panels[region] = _Panel(
+                        panel, lambda: view.run_map_method("invalidateSize")
+                    )
+                else:
+                    panel.mark(f"{region}-simulation")
+                    controls = _replay_workspace(
+                        city,
+                        source,
+                        lambda: get_drive() if current == region else None,
+                        models_dir,
+                        lambda: current == region,
+                    )
+                    panels[region] = _Panel(panel, *controls)
         current = region
+        panels[region].container.set_visibility(True)
+        panels[region].show()
 
     return enter, pause, reset
 
 
-def _seoul_workspace(city, get_drive, models_dir):
+def _replay_workspace(
+    city: RegionalMap, source: ReplaySource, get_drive, models_dir, is_active
+):
+    periods = source.observations is not None
+    validation = supported(city.region)
+    modes = ["하루 재생"]
+    if periods:
+        modes.append("기간 비교")
+    if validation:
+        modes.extend(["A~G 검증", "비교·판정"])
+    period_controls = []
     map_view = None
     generation = 0
     ready = busy = playing = False
@@ -183,26 +218,15 @@ def _seoul_workspace(city, get_drive, models_dir):
     def set_busy(value):
         nonlocal busy
         busy = value
-        for field in (
-            day,
-            start,
-            end,
-            reward,
-            chance,
-            radius,
-            limit,
-            budget,
-            mode,
-            replay_policy,
-            load,
-            evaluate,
-        ):
+        for field in (day, mode, replay_policy, load, *period_controls):
             field.set_enabled(not value)
-        use_rl.set_enabled(not value and bool(rl_factory))
+        if periods:
+            use_rl.set_enabled(not value and bool(rl_factory))
 
     def reset():
         nonlocal generation, ready, comparison, loaded_day, updates
-        reset_validation()
+        if validation:
+            reset_validation()
         saved_controls(False)
         trucks.set_visibility(False)
         generation += 1
@@ -222,7 +246,8 @@ def _seoul_workspace(city, get_drive, models_dir):
             )
         slider.set_value(0)
         render_frame()
-        report.clear()
+        if periods:
+            report.clear()
         offer_details.clear()
         detour_legend.set_visibility(False)
 
@@ -241,7 +266,7 @@ def _seoul_workspace(city, get_drive, models_dir):
 
     async def execute(period: bool, saved_key=None):
         nonlocal generation, ready, comparison, loaded_day, updates
-        if busy:
+        if busy or not is_active() or (period and not periods):
             return
         drive = get_drive()
         if not drive and not saved_key:
@@ -254,7 +279,7 @@ def _seoul_workspace(city, get_drive, models_dir):
         set_busy(True)
 
         def current():
-            return generation == request and get_drive() == drive
+            return is_active() and generation == request and get_drive() == drive
 
         try:
             if period:
@@ -272,6 +297,7 @@ def _seoul_workspace(city, get_drive, models_dir):
                     float(chance.value) / 100,
                     int(radius.value),
                     updates.put,
+                    region=city.region,
                     offer_limit=int(limit.value),
                     daily_budget=int(budget.value),
                     rl_factory=rl_factory if use_rl.value else "",
@@ -401,16 +427,26 @@ def _seoul_workspace(city, get_drive, models_dir):
                     trace = traces[selected_policy]
                 if saved_key:
                     status.set_text("저장한 사건과 차량 동선을 확인하는 중…")
-                    result = await run.io_bound(replay_validation, saved_key)
+                    result = await run.io_bound(
+                        replay_validation, saved_key, city.region
+                    )
                 else:
                     status.set_text(
                         "대여 이력을 읽는 중… 처음 읽는 월은 로컬에 캐시합니다."
                     )
                     result = await run.io_bound(
-                        replay, drive, selected, CACHE, trace, snapshot_day
+                        replay,
+                        drive,
+                        selected,
+                        CACHE,
+                        trace,
+                        snapshot_day,
+                        region=city.region,
                     )
                 if not current() or result is None:
                     return
+                if result["region"] != city.region:
+                    raise ValueError("선택 지역과 재생 결과의 지역이 다릅니다.")
                 await map_view.initialized()
                 if not current():
                     return
@@ -489,7 +525,7 @@ def _seoul_workspace(city, get_drive, models_dir):
         with ui.row().classes("w-full items-center justify-between"):
             ui.label(city.title).classes("text-2xl font-bold")
             mode = ui.toggle(
-                ["하루 재생", "기간 비교", "A~G 검증", "비교·판정"],
+                modes,
                 value="하루 재생",
                 on_change=pause,
             )
@@ -500,9 +536,9 @@ def _seoul_workspace(city, get_drive, models_dir):
             .bind_visibility_from(mode, "value", value="하루 재생")
         ) as replay_card:
             with ui.row().classes("items-center"):
-                day = ui.input("재생일 (KST)", value="2022-01-01").props(
-                    "type=date outlined dense"
-                )
+                day = ui.input(
+                    "재생일 (KST)", value=source.first_day.isoformat()
+                ).props("type=date outlined dense")
                 replay_policy = ui.select(
                     {"actual": "실제 이력"}, value="actual", label="재생할 정책"
                 ).classes("w-40")
@@ -582,60 +618,71 @@ def _seoul_workspace(city, get_drive, models_dir):
             "fullscreenchange",
             lambda: map_view and map_view.run_map_method("invalidateSize"),
         )
-        with (
-            ui.column()
-            .classes("dashboard-card w-full")
-            .bind_visibility_from(mode, "value", value="기간 비교")
-        ):
-            with ui.row().classes("items-center"):
-                start = ui.input("시작일 (KST)", value="2022-01-01").props(
-                    "type=date outlined dense"
+        if periods:
+            with (
+                ui.column()
+                .classes("dashboard-card w-full")
+                .bind_visibility_from(mode, "value", value="기간 비교")
+            ):
+                with ui.row().classes("items-center"):
+                    start = ui.input(
+                        "시작일 (KST)", value=source.first_day.isoformat()
+                    ).props("type=date outlined dense")
+                    end = ui.input(
+                        "종료일 (포함)",
+                        value=(source.first_day + timedelta(days=1)).isoformat(),
+                    ).props("type=date outlined dense")
+                    reward = ui.number(
+                        "반납 1건 지급 (P)", value=500, min=1, precision=0
+                    ).classes("w-36")
+                    chance = ui.number(
+                        "가정 수락률 (%)", value=30, min=0, max=100
+                    ).classes("w-32")
+                    radius = ui.number(
+                        "우회 반경 (m)", value=300, min=1, precision=0
+                    ).classes("w-32")
+                    limit = ui.number(
+                        "하루 제안 한도 (건)", value=100, min=0, precision=0
+                    ).classes("w-36")
+                    budget = ui.number(
+                        "하루 예산 (P)", value=30000, min=0, precision=0
+                    ).classes("w-36")
+                    use_rl = ui.switch(
+                        "강화학습 포함" if rl_factory else "강화학습 · 모델 미연결",
+                        value=False,
+                    )
+                    use_rl.set_enabled(bool(rl_factory))
+                    evaluate = ui.button(
+                        "정책 비교 실행", on_click=lambda: execute(True)
+                    )
+                ui.label(
+                    "반납 후 15대 이상이 되는 곳에서 반경 내 가장 가까운 2대 이하 대여소로 반납을 제안합니다. 우회 속도는 10km/h로 가정하고 도착 시 지급합니다. 부족·과잉 시간과 미충족 대여는 이 조건에서 추정한 값입니다."
+                ).classes("subtle")
+                report = ui.column().classes("w-full")
+            period_controls.extend(
+                (start, end, reward, chance, radius, limit, budget, evaluate)
+            )
+        if validation:
+            with (
+                ui.column()
+                .classes("w-full")
+                .bind_visibility_from(mode, "value", value="A~G 검증")
+            ):
+                reset_validation = scenario_workspace(
+                    get_drive, models_dir, open_saved, region=city.region
                 )
-                end = ui.input("종료일 (포함)", value="2022-01-02").props(
-                    "type=date outlined dense"
-                )
-                reward = ui.number(
-                    "반납 1건 지급 (P)", value=500, min=1, precision=0
-                ).classes("w-36")
-                chance = ui.number("가정 수락률 (%)", value=30, min=0, max=100).classes(
-                    "w-32"
-                )
-                radius = ui.number(
-                    "우회 반경 (m)", value=300, min=1, precision=0
-                ).classes("w-32")
-                limit = ui.number(
-                    "하루 제안 한도 (건)", value=100, min=0, precision=0
-                ).classes("w-36")
-                budget = ui.number(
-                    "하루 예산 (P)", value=30000, min=0, precision=0
-                ).classes("w-36")
-                use_rl = ui.switch(
-                    "강화학습 포함" if rl_factory else "강화학습 · 모델 미연결",
-                    value=False,
-                )
-                use_rl.set_enabled(bool(rl_factory))
-                evaluate = ui.button("정책 비교 실행", on_click=lambda: execute(True))
-            ui.label(
-                "반납 후 15대 이상이 되는 곳에서 반경 내 가장 가까운 2대 이하 대여소로 반납을 제안합니다. 우회 속도는 10km/h로 가정하고 도착 시 지급합니다. 부족·과잉 시간과 미충족 대여는 이 조건에서 추정한 값입니다."
-            ).classes("subtle")
-            report = ui.column().classes("w-full")
-        with (
-            ui.column()
-            .classes("w-full")
-            .bind_visibility_from(mode, "value", value="A~G 검증")
-        ):
-            reset_validation = scenario_workspace(get_drive, models_dir, open_saved)
-        with (
-            ui.column()
-            .classes("w-full")
-            .bind_visibility_from(mode, "value", value="비교·판정")
-        ):
-            pause_pair = comparison_workspace(mode, city, RENDERER, MAP_COLORS)
-    mode.on_value_change(pause_pair)
+            with (
+                ui.column()
+                .classes("w-full")
+                .bind_visibility_from(mode, "value", value="비교·판정")
+            ):
+                pause_pair = comparison_workspace(mode, city, RENDERER, MAP_COLORS)
+            mode.on_value_change(pause_pair)
     ui.timer(0.6, tick)
 
     def pause_all():
         pause()
-        pause_pair()
+        if validation:
+            pause_pair()
 
     return enter, pause_all, reset

@@ -1,4 +1,4 @@
-"""하루 검증 설정과 로컬 기록 목록. 재생은 기존 서울 지도의 시간 조작을 공유한다."""
+"""하루 검증 설정과 로컬 기록 목록. 재생은 해당 지역 지도의 시간 조작을 공유한다."""
 
 from datetime import date
 from queue import Empty, SimpleQueue
@@ -10,6 +10,7 @@ from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
 from ai_backend.rebalancing.evaluation.recording import saved_options
 from ai_backend.rebalancing.evaluation.scenarios import PRESETS
 from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
+from ai_backend.rebalancing.regions import get_region
 from ai_backend.training.model_catalog import list_model_runs, model_labels
 
 from . import rl_runs, rl_training
@@ -26,10 +27,10 @@ LABELS = {
 }
 
 
-def _models(models_dir, drive):
+def _models(models_dir, drive, region):
     from ai_backend.rebalancing.evaluation.supervised import FIXED
 
-    rows, _ = list_model_runs(models_dir, drive)
+    rows, _ = list_model_runs(models_dir, drive, region=region)
     rows = [
         r for r in rows if r.horizon.max_minutes == 120 and not set(r.columns) - FIXED
     ]
@@ -38,14 +39,15 @@ def _models(models_dir, drive):
 
 def _validate(*args):
     if not SLOTS.acquire(blocking=False):
-        raise ValueError("이미 서울 시나리오를 검증 중입니다.")
+        raise ValueError("이미 다른 시나리오를 검증 중입니다.")
     try:
         return validate_day(*args)
     finally:
         SLOTS.release()
 
 
-def scenario_workspace(get_drive, models_dir, open_saved):
+def scenario_workspace(get_drive, models_dir, open_saved, *, region):
+    area = get_region(region)
     revision = 0
     models = {}
     policies = {}
@@ -56,7 +58,7 @@ def scenario_workspace(get_drive, models_dir, open_saved):
         try:
             settings = read_settings()
             description.set_text(
-                f"{settings.label} · 서울 전역 · 모의 센터 6곳 · 144회"
+                f"{settings.label} · {area.label} 전역 · 모의 센터 {area.centers}곳 · 144회"
             )
         except (ValueError, TypeError) as exc:
             description.set_text(str(exc))
@@ -71,6 +73,7 @@ def scenario_workspace(get_drive, models_dir, open_saved):
             int(seed.value),
             response.value,
             int(budget.value),
+            region=region,
         )
 
     def apply_preset():
@@ -85,7 +88,7 @@ def scenario_workspace(get_drive, models_dir, open_saved):
         update_label()
 
     def refresh_saved(selected=None):
-        entries, errors = saved_options()
+        entries, errors = saved_options(region)
         key = selected or saved.value
         saved.set_options(
             entries, value=key if key in entries else next(iter(entries), None)
@@ -126,8 +129,8 @@ def scenario_workspace(get_drive, models_dir, open_saved):
                 refresh_saved()
                 play.disable()
                 status.set_text("모델 확인 중…")
-                runs, errors = rl_runs.list_runs()
-                labels, paths = await run.io_bound(_models, models_dir, drive)
+                runs, errors = rl_runs.list_runs(region)
+                labels, paths = await run.io_bound(_models, models_dir, drive, region)
                 if current != revision:
                     return
                 models.clear()
@@ -203,12 +206,12 @@ def scenario_workspace(get_drive, models_dir, open_saved):
 
     with ui.column().classes("dashboard-card w-full gap-3"):
         with ui.row().classes("w-full items-center justify-between"):
-            ui.label("서울 하루 검증").classes("text-lg font-bold")
+            ui.label(f"{area.label} 하루 검증").classes("text-lg font-bold")
             refresh_button = ui.button(
                 "모델·기록 새로고침", icon="refresh", on_click=lambda: execute(True)
             ).props("outline")
         ui.label(
-            "서울 모의 실험은 거치대 수를 넘어도 시민 반납을 허용합니다. 반납 실패율과 거치대 초과 반납 건수를 함께 확인하세요."
+            f"{area.label} 모의 실험은 거치대 수를 넘어도 시민 반납을 허용합니다. 반납 실패율과 거치대 초과 반납 건수를 함께 확인하세요."
         ).classes("subtle")
         with ui.row().classes("w-full items-center"):
             preset = ui.select(LABELS, value="A", label="기본 시나리오").classes("w-60")

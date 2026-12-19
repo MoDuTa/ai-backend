@@ -223,6 +223,7 @@ def replay(key, region=SEOUL):
 def read_replay(key, region=SEOUL):
     """비교 화면에서도 같은 사본의 설정·지표·지점과 지도 자료를 함께 읽는다."""
     meta = read_manifest(key, region)
+    label = get_region(region).label
     folder = root(region) / key
     for name in FILES:
         if checksum(folder / name) != meta["files"][name]:
@@ -240,7 +241,7 @@ def read_replay(key, region=SEOUL):
             stations.append(
                 [
                     s["id"],
-                    s["district"] or "서울",
+                    s["district"] or label,
                     *s["location"],
                     s["inventory"],
                     s["capacity"],
@@ -314,6 +315,7 @@ def read_replay(key, region=SEOUL):
         report,
         head["stations"],
         {
+            "region": region,
             "stations": stations,
             "trips": trips,
             "changes": changes,

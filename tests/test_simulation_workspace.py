@@ -40,14 +40,15 @@ def test_regional_boundaries_and_backgrounds():
         regional_map("unknown")
 
 
-@pytest.mark.parametrize("delay_at", ["map_init", "browser_response"])
+@pytest.mark.parametrize("delay_at", ["map_init", "browser_response", "region"])
 def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
     drive = tmp_path / "A"
     waiting, resume = asyncio.Event(), asyncio.Event()
     render_calls = []
 
-    async def read_day(_replay, root, *_args):
+    async def read_day(_replay, root, *_args, region):
         return {
+            "region": region,
             "offers": [],
             "mapped_trips": 1,
             "excluded": 0,
@@ -56,7 +57,7 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
         }
 
     async def initialize(_map):
-        if delay_at == "map_init" and not waiting.is_set():
+        if delay_at in ("map_init", "region") and not waiting.is_set():
             waiting.set()
             await resume.wait()
 
@@ -79,11 +80,15 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
 
         def switch():
             nonlocal drive
+            if delay_at == "region":
+                enter("daejeon")
+                return
             drive = tmp_path / "B"
             reset()
             enter()
 
-        ui.button("Drive B", on_click=switch)
+        ui.button("전환", on_click=switch)
+        ui.button("서울 복귀", on_click=lambda: enter("seoul"))
 
     async def check():
         async with user_simulation(page) as user:
@@ -91,17 +96,21 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
             load = user.find(kind=ui.button, content="하루 불러오기")
             load.click()
             await asyncio.wait_for(waiting.wait(), timeout=5)
-            user.find(kind=ui.button, content="Drive B").click()
+            user.find(kind=ui.button, content="전환").click()
             await user.should_not_see("대여 이력을 읽는 중", retries=5)
             resume.set()
             await asyncio.sleep(0)
             await user.should_not_see("재생 준비 완료")
+            if delay_at == "region":
+                await user.should_see(marker="map-daejeon")
+                user.find(kind=ui.button, content="서울 복귀").click()
+                await user.should_see(marker="map-seoul")
             [slider] = user.find(kind=ui.slider).elements
             assert not slider.enabled
             assert len(render_calls) == (1 if delay_at == "browser_response" else 0)
             load.click()
             await user.should_see("재생 준비 완료")
-            await user.should_see("대여소 위치 기준 B")
+            await user.should_see(f"대여소 위치 기준 {drive.name}")
             assert slider.enabled
 
     monkeypatch.setattr(workspace.run, "io_bound", read_day)
@@ -114,11 +123,13 @@ def test_offline_validation_playback_and_preset(monkeypatch):
     from ai_backend.ui import scenario_workspace as panel
 
     key = "1" * 32
-    monkeypatch.setattr(panel, "saved_options", lambda: ({key: "검증 기록"}, 0))
+    monkeypatch.setattr(panel, "saved_options", lambda region: ({key: "검증 기록"}, 0))
 
-    def read(selected):
+    def read(selected, region):
+        assert region == "seoul"
         assert selected == key
         return {
+            "region": region,
             "offers": [],
             "caption": "모의 결과 · 검증 기록",
             "trucks": {"t": [[0, 37.5, 127]]},

@@ -1730,6 +1730,10 @@ uv run --locked --group rl python -m ai_backend.ui.dashboard --drive-root "$driv
 | 서울 따릉이 | 생활 지도 | 하루 재생, 기간 비교, A~G 검증, 비교·판정 |
 | 대전 타슈 | 간략 지도 | 대전 5개 구의 경계·이름, 확대·축소, 생활·상세 지도 전환. 대여소 표시와 운행 재생·정책 비교는 준비 중 |
 
+하루 재생은 선택한 지역의 대여소 기준판과 운행 자료를 함께 읽습니다. 지역이나 공유 Drive를 바꾸면 진행 중인 하루 재생 요청과 기간 비교 선택이 초기화됩니다. 저장한 하루 검증은 Drive 연결 없이 해당 지역에서 열 수 있습니다. 지역 표시가 없던 기존 기록은 서울에서만 엽니다.
+
+서울의 월별 운행 캐시와 검증 기록은 기존 `data/simulation_cache/`와 `data/rebalancing_replays/`에 둡니다. 추가 지역은 각각 `data/simulation_cache/regions/<지역>/`와 `data/regions/<지역>/rebalancing_replays/`를 사용합니다. 폴더만 만들어도 운행 재생이 활성화되지는 않습니다.
+
 대전의 간략 지도는 인터넷 연결 없이 열립니다. 대전 지역 선택에는 Drive의 `regions/daejeon/` 폴더가 필요합니다. 생활·상세 지도는 온라인 타일을 사용하고 주요 도로 배경은 서울에만 있습니다. 대전 구 경계는 [통계청 2013년 시군구 TopoJSON](https://github.com/southkorea/southkorea-maps/blob/master/kostat/2013/json/skorea_municipalities_topo.json)에서 코드 25010~25050의 5개 구를 추출하고 구 사이의 공통 경계를 제외해 시 외곽선을 만들었습니다. 배경 지도는 위치 안내에만 사용합니다.
 
 ## 서울 시뮬레이션 사용법
