@@ -22,7 +22,7 @@ from ai_backend.rebalancing.fieldops.goals import policy_goals
 from ai_backend.rebalancing.observations import inactive_reason
 
 from .main import unsupported
-from .prediction_input import FullRequest, PredictRequest, next_boundary
+from .prediction_input import FullRequest, PredictRequest, TargetsRequest, next_boundary
 
 
 @dataclass(frozen=True)
@@ -117,6 +117,8 @@ def _predictions(obs, key):
         ("60", forecast.next_30m, projection.after_60m),
         ("120", forecast.last_60m, projection.after_120m),
     ):
+        if demand is None:  # 갱신 회차에는 60~120분 구간을 노출하지 않는다.
+            break
         rentals.append(demand.rentals)
         returns.append(demand.returns)
         result[minutes] = {
@@ -149,22 +151,23 @@ def _identifier(prefix, *values):
     return prefix + "-" + sha256(data.encode()).hexdigest()
 
 
-def full_plan(request: FullRequest, models: TenantModels) -> dict:
+def _infer(request: PredictRequest, models: TenantModels):
     snapshot = request.snapshot()
-    raw = models.predictor.predict(snapshot, full_plan=True)
-    # 날짜 전체용 예측기가 반환한 미관측 지점과 60분 전용 예측은 제외한다.
+    full = isinstance(request, FullRequest)
+    raw = models.predictor.predict(snapshot, full_plan=full)
     forecasts = {
         s.station_no: raw[s.station_no]
         for s in snapshot.stations
         if s.operating
         and s.station_no in raw
-        and raw[s.station_no].last_60m is not None
+        and (not full or raw[s.station_no].last_60m is not None)
     }
-    # 08:10 복구도 새 전체 계획이다. 이전 회차의 기준이나 잔량을 서버에 저장하지 않는다.
-    obs = InventoryPlanner(2, 2, None).observe(snapshot, forecasts, full_plan=True)
+
+    # 전체 계획과 복구는 새 기준을 만들고 갱신은 요청의 기준만 사용한다.
+    provider = request.current_ranges if isinstance(request, TargetsRequest) else None
+    planner = InventoryPlanner(2, 2, provider)
+    obs = planner.observe(snapshot, forecasts, full_plan=full)
     decision = _joint_decision(obs, models.joint)
-    goals = policy_goals(decision)
-    groups = defaultdict(list)
     stations = []
     for s in snapshot.stations:
         key = s.station_no
@@ -180,6 +183,22 @@ def full_plan(request: FullRequest, models: TenantModels) -> dict:
                 "mileage": _mileage(action) if action else None,
             }
         )
+    header = request.model_dump(
+        mode="json", by_alias=True, exclude={"stations", "centers"}
+    )
+    header.update(
+        policyUntil=(snapshot.at + timedelta(minutes=10)).isoformat(),
+        forecastVersion=models.forecast_version if forecasts else None,
+        policyVersion=models.joint.version if decision.actions else None,
+    )
+    return header, stations, obs, policy_goals(decision)
+
+
+def full_plan(request: FullRequest, models: TenantModels) -> dict:
+    header, stations, obs, goals = _infer(request, models)
+    groups = defaultdict(list)
+    for s in obs.snapshot.stations:
+        key = s.station_no
         if key not in obs.ranges:
             continue
         band = obs.ranges[key]
@@ -189,7 +208,7 @@ def full_plan(request: FullRequest, models: TenantModels) -> dict:
             "targetInventory": band.target,
             "maxInventory": band.maximum,
         }
-        if action:
+        if key in goals:
             goal = goals[key]
             row.update(
                 truckAction=goal.direction.name,
@@ -200,15 +219,7 @@ def full_plan(request: FullRequest, models: TenantModels) -> dict:
             )
         groups[s.center_id].append(row)
 
-    at = snapshot.at
-    header = request.model_dump(
-        mode="json", by_alias=True, exclude={"stations", "centers"}
-    )
-    header.update(
-        policyUntil=(at + timedelta(minutes=10)).isoformat(),
-        forecastVersion=models.forecast_version if forecasts else None,
-        policyVersion=models.joint.version if decision.actions else None,
-    )
+    at = request.base_time
     # 같은 회차와 판본, 같은 결과에는 배열 순서와 관계없이 같은 ID를 준다.
     policy_id = _identifier("policy", header, stations, groups)
     return {
@@ -228,16 +239,41 @@ def full_plan(request: FullRequest, models: TenantModels) -> dict:
     }
 
 
+def truck_targets(request: TargetsRequest, models: TenantModels) -> dict:
+    """기준은 연장하지 않고 정책 지원 지점 전체의 최신 목표를 반환한다."""
+    header, stations, obs, goals = _infer(request, models)
+    plans = {c.center_id: c.current_plan for c in request.centers}
+    groups = defaultdict(list)
+    for s in obs.snapshot.stations:
+        goal = goals.get(s.station_no)
+        if goal is not None:  # 명시적인 NONE도 유효한 목표다.
+            groups[s.center_id].append(
+                {
+                    "stationId": s.station_no,
+                    "truckAction": goal.direction.name,
+                    "truckTargetInventory": goal.target,
+                }
+            )
+    centers = [
+        {"centerId": key, "planId": plans[key].plan_id, "stations": rows}
+        for key, rows in sorted(groups.items())
+    ]
+    return {
+        **header,
+        "policyId": _identifier("policy", header, stations, centers),
+        "stations": stations,
+        "centers": centers,
+    }
+
+
 class PredictionService:
     def __init__(self, tenants: Mapping[str, TenantModels]):
         self.tenants = dict(tenants)
 
     def __call__(self, request: PredictRequest) -> dict:
         models = self.tenants.get(request.tenant_id)
-        if (
-            not isinstance(request, FullRequest)
-            or models is None
-            or (models.day and models.day != request.base_time.date())
-        ):
+        if models is None or (models.day and models.day != request.base_time.date()):
             return unsupported(request)
+        if isinstance(request, TargetsRequest):
+            return truck_targets(request, models)
         return full_plan(request, models)

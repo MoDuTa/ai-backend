@@ -248,6 +248,17 @@ class TargetsRequest(RequestBase):
     plan_type: Literal["TRUCK_TARGETS"]
     centers: list[TargetsAvailable | TargetsMissing] = Field(min_length=1)
 
+    def current_ranges(self, snapshot: NetworkSnapshot) -> dict[str, InventoryRange]:
+        """유효 기간과 소속을 확인한 기준 중 이번에 재고를 받은 지점만 복원한다."""
+        return {
+            band.station_id: InventoryRange(
+                band.min_inventory, band.target_inventory, band.max_inventory
+            )
+            for center in self.centers
+            for band in center.current_plan.stations
+            if band.station_id in snapshot.by_station
+        }
+
 
 PredictRequest = Annotated[
     FullRequest | TargetsRequest, Field(discriminator="plan_type")
