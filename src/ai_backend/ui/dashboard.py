@@ -46,6 +46,7 @@ from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
+from ai_backend.ui.regional_map import MAPS
 from ai_backend.ui.rl_workspace import rl_workspace
 from ai_backend.ui.simulation_workspace import simulation_workspace
 from ai_backend.ui.tab_state import TabState
@@ -306,7 +307,7 @@ def dashboard(
     def update_policy_tabs(region: str) -> None:
         # 지도학습, 정책 학습용 입력, 지도 재생은 지역별로 준비 시점이 다르다.
         rl_tab.set_enabled(rl_supported(region))
-        simulation_tab.set_enabled(region == SEOUL)
+        simulation_tab.set_enabled(region in MAPS)
         if not tab_supported(tabs.value):
             tabs.set_value("catalog")
 
@@ -375,6 +376,8 @@ def dashboard(
         if not busy:
             update_summary()
         update_policy_tabs(region)
+        if tabs.value == "simulation":
+            enter_simulation(region)
         if tabs.value == "rl" and changed:
             ui.timer(0, refresh_rl, once=True)
         for area, panel in workflow_panels.items():
@@ -1176,7 +1179,8 @@ def dashboard(
             tabs.set_value("catalog")
             return
         if event.value == "simulation":
-            enter_simulation()
+            # Drive 최초 조회가 끝나기 전에는 저장된 지역으로 지도를 복원한다.
+            enter_simulation(settings_region)
         else:
             pause_simulation()
         if event.value == "training":

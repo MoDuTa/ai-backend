@@ -1,4 +1,4 @@
-"""Seoul trip replay and continuous-period policy comparison."""
+"""지역별 지도와 지원 지역의 운행 재생·정책 비교 화면."""
 
 import json
 import os
@@ -10,9 +10,11 @@ from zipfile import BadZipFile
 from nicegui import run, ui
 
 from ai_backend.core import settings as storage_settings
+from ai_backend.features.regions import SEOUL
 from ai_backend.rebalancing.evaluation.recording import replay as replay_validation
 from ai_backend.simulation.policies import compare
 from ai_backend.simulation.seoul import replay
+from ai_backend.ui.regional_map import RegionalMap, fullscreen_buttons, regional_map
 from ai_backend.ui.replay_compare import comparison_workspace
 from ai_backend.ui.scenario_workspace import scenario_workspace
 
@@ -24,21 +26,6 @@ MAP_COLORS = {
 }
 PIN_CSS = Path(__file__).with_name("station_pins.css").read_text(encoding="utf-8")
 RENDERER = Path(__file__).with_name("replay_map.js").read_text(encoding="utf-8")
-BASEMAP_JS = Path(__file__).with_name("seoul_basemap.js").read_text(encoding="utf-8")
-BASEMAP_JSON = (
-    Path(__file__).with_name("seoul_basemap.geojson").read_text(encoding="utf-8")
-)
-MAJOR_ROADS_JSON = (
-    Path(__file__).with_name("seoul_major_roads.geojson").read_text(encoding="utf-8")
-)
-_boundary = json.loads(
-    Path(__file__).with_name("seoul_boundary.geojson").read_text(encoding="utf-8")
-)
-SEOUL_RING = [[lat, lon] for lon, lat in _boundary["geometry"]["coordinates"][0]]
-SEOUL_BOUNDS = [
-    [min(p[i] for p in SEOUL_RING) for i in (0, 1)],
-    [max(p[i] for p in SEOUL_RING) for i in (0, 1)],
-]
 METRICS = {
     "low": "부족 (대여소·분)",
     "high": "과잉 (대여소·분)",
@@ -53,66 +40,88 @@ POLICIES = {
 }
 
 
-def seoul_map():
-    map_view = ui.leaflet(
-        center=(37.565, 126.974),
-        zoom=11,
-        options={
-            "maxBounds": SEOUL_BOUNDS,
-            "maxBoundsViscosity": 1,
-            "zoomSnap": 0.25,
-            "minZoom": 9.5,
-            "maxZoom": 19,
-        },
-    ).classes("w-full h-full rounded-lg")
-    map_view.clear_layers()
-    # The cutout covers tiles and replay markers outside Seoul at every zoom.
-    mask = [[-85, -180], [-85, 180], [85, 180], [85, -180]]
-    map_view.generic_layer(
-        name="polygon",
-        args=[
-            [mask, SEOUL_RING],
-            {
-                "pane": "shadowPane",
-                "fillRule": "evenodd",
-                "fillColor": "#edf1f3",
-                "fillOpacity": 1,
-                "stroke": False,
-                "smoothFactor": 0,
-                "interactive": True,
-                "bubblingMouseEvents": False,
-            },
-        ],
-    )
-    map_view.generic_layer(
-        name="polygon",
-        args=[
-            SEOUL_RING,
-            {
-                "pane": "shadowPane",
-                "fill": False,
-                "weight": 2,
-                "color": "#486976",
-                "smoothFactor": 0,
-                "interactive": False,
-            },
-        ],
-    )
-
-    def initialize_map():
-        ui.run_javascript(
-            f"({BASEMAP_JS})(getElement({map_view.id}).map,"
-            f"{BASEMAP_JSON},{MAJOR_ROADS_JSON},{json.dumps(SEOUL_BOUNDS)})"
-        )
-        map_view.run_map_method(
-            "fitBounds", SEOUL_BOUNDS, {"padding": [10, 10], "animate": False}
-        )
-
-    map_view.on("init", initialize_map)
-    return map_view
+def _preview(city: RegionalMap):
+    """운행 자료가 연결되기 전에도 해당 지역의 지도를 열 수 있다."""
+    with ui.column().classes("w-full px-2 sm:px-4 py-4 gap-4"):
+        with ui.row().classes("w-full items-center"):
+            ui.label(city.title).classes("text-2xl font-bold")
+            ui.badge("지도 미리보기", color="primary").props("outline")
+        with ui.column().classes("dashboard-card replay-card w-full") as card:
+            with ui.row().classes("w-full items-center"):
+                ui.label("운행 재생과 정책 비교는 준비 중입니다.").classes(
+                    "subtle flex-1"
+                )
+                ui.button(
+                    f"{city.label} 전체 보기",
+                    icon="center_focus_strong",
+                    on_click=lambda: city.fit(view),
+                ).props("outline")
+                fullscreen_buttons()
+            with ui.column().classes("w-full replay-map-box"):
+                view = city.create()
+            card.on("fullscreenchange", lambda: view.run_map_method("invalidateSize"))
+    return view
 
 
 def simulation_workspace(get_drive, models_dir=Path("data/models")):
+    ui.add_css(PIN_CSS)
+    ui.add_css("""
+        .replay-map-box { height: 72dvh; min-height: 320px; }
+        .replay-map-box > .nicegui-leaflet { height: 100%; background: #f5f6ef; }
+        .replay-map-box .city-district-label {
+            background: transparent; border: 0; box-shadow: none; padding: 0;
+            color: #566561; font: 600 12px/1.2 sans-serif;
+            text-shadow: 0 0 3px #fff, 0 0 5px #fff;
+        }
+        .replay-card:not(:fullscreen) .exit-map-fullscreen,
+        .replay-card:fullscreen .enter-map-fullscreen { display: none; }
+        .replay-card:fullscreen {
+            width: 100%; height: 100%; border: 0; border-radius: 0;
+            padding: 10px; gap: 8px; overflow: auto; flex-wrap: nowrap;
+        }
+        .replay-card:fullscreen .replay-map-box { flex: 1 0 150px; min-height: 0; }
+        .replay-card:fullscreen > :not(.replay-map-box) { flex-shrink: 0; }
+        .replay-card:fullscreen .replay-hint { display: none; }
+    """)
+
+    # 시뮬레이션 탭을 열 때만 해당 지역을 구성한다. 대전에서는 서울 기록을 조회하지 않는다.
+    seoul_panel = ui.column().classes("w-full").mark("seoul-simulation")
+    preview_panel = ui.column().classes("w-full").mark("map-preview")
+    replay_controls = None
+    preview = None
+    current = None
+
+    def pause():
+        if replay_controls:
+            replay_controls[1]()
+
+    def reset():
+        pause()
+        if replay_controls:
+            replay_controls[2]()
+
+    def enter(region=SEOUL):
+        nonlocal current, preview, replay_controls
+        city = regional_map(region)
+        seoul_panel.set_visibility(region == SEOUL)
+        preview_panel.set_visibility(region != SEOUL)
+        if region == SEOUL:
+            if replay_controls is None:
+                with seoul_panel:
+                    replay_controls = _seoul_workspace(city, get_drive, models_dir)
+            replay_controls[0]()
+        elif preview is None or current != region:
+            preview_panel.clear()
+            with preview_panel:
+                preview = _preview(city)
+        else:
+            preview.run_map_method("invalidateSize")
+        current = region
+
+    return enter, pause, reset
+
+
+def _seoul_workspace(city, get_drive, models_dir):
     map_view = None
     generation = 0
     ready = busy = playing = False
@@ -121,11 +130,9 @@ def simulation_workspace(get_drive, models_dir=Path("data/models")):
     loaded_day = None
     updates = SimpleQueue()
 
-    def fit_seoul():
+    def fit_city():
         if map_view is not None:
-            map_view.run_map_method(
-                "fitBounds", SEOUL_BOUNDS, {"padding": [12, 12], "animate": False}
-            )
+            city.fit(map_view)
 
     def update_travel_layers():
         if ready and map_view is not None:
@@ -223,7 +230,7 @@ def simulation_workspace(get_drive, models_dir=Path("data/models")):
         nonlocal map_view
         if map_view is None:
             with map_box:
-                map_view = seoul_map()
+                map_view = city.create()
         else:
             map_view.run_map_method("invalidateSize")
 
@@ -478,28 +485,9 @@ def simulation_workspace(get_drive, models_dir=Path("data/models")):
             if current():
                 set_busy(False)
 
-    ui.add_css(PIN_CSS)
-    ui.add_css("""
-        .replay-map-box { height: 72dvh; min-height: 320px; }
-        .replay-map-box > .nicegui-leaflet { height: 100%; background: #f5f6ef; }
-        .replay-map-box .seoul-district-label {
-            background: transparent; border: 0; box-shadow: none; padding: 0;
-            color: #566561; font: 600 12px/1.2 sans-serif;
-            text-shadow: 0 0 3px #fff, 0 0 5px #fff;
-        }
-        .replay-card:not(:fullscreen) .exit-map-fullscreen,
-        .replay-card:fullscreen .enter-map-fullscreen { display: none; }
-        .replay-card:fullscreen {
-            width: 100%; height: 100%; border: 0; border-radius: 0;
-            padding: 10px; gap: 8px; overflow: auto; flex-wrap: nowrap;
-        }
-        .replay-card:fullscreen .replay-map-box { flex: 1 0 150px; min-height: 0; }
-        .replay-card:fullscreen > :not(.replay-map-box) { flex-shrink: 0; }
-        .replay-card:fullscreen .replay-hint { display: none; }
-    """)
     with ui.column().classes("w-full px-2 sm:px-4 py-4 gap-4"):
         with ui.row().classes("w-full items-center justify-between"):
-            ui.label("서울 따릉이 시뮬레이션").classes("text-2xl font-bold")
+            ui.label(city.title).classes("text-2xl font-bold")
             mode = ui.toggle(
                 ["하루 재생", "기간 비교", "A~G 검증", "비교·판정"],
                 value="하루 재생",
@@ -524,7 +512,9 @@ def simulation_workspace(get_drive, models_dir=Path("data/models")):
                 ).props("outline")
                 actual.set_visibility(False)
                 ui.button(
-                    "서울 전체 보기", icon="center_focus_strong", on_click=fit_seoul
+                    f"{city.label} 전체 보기",
+                    icon="center_focus_strong",
+                    on_click=fit_city,
                 ).props("outline")
                 bikes = ui.switch(
                     "이동 자전거 표시", value=True, on_change=update_travel_layers
@@ -536,17 +526,7 @@ def simulation_workspace(get_drive, models_dir=Path("data/models")):
                     "주황색 트럭·동선", value=True, on_change=update_travel_layers
                 )
                 trucks.set_visibility(False)
-                ui.button("지도 전체화면", icon="fullscreen").props("outline").classes(
-                    "enter-map-fullscreen"
-                ).on(
-                    "click",
-                    js_handler="e => e.currentTarget.closest('.replay-card').requestFullscreen()",
-                )
-                ui.button("전체화면 종료", icon="fullscreen_exit").props(
-                    "outline"
-                ).classes("exit-map-fullscreen").on(
-                    "click", js_handler="() => document.exitFullscreen()"
-                )
+                fullscreen_buttons()
             day_caption = ui.label().classes("font-semibold")
             with (
                 ui.row()
@@ -650,9 +630,7 @@ def simulation_workspace(get_drive, models_dir=Path("data/models")):
             .classes("w-full")
             .bind_visibility_from(mode, "value", value="비교·판정")
         ):
-            pause_pair = comparison_workspace(
-                mode, seoul_map, RENDERER, MAP_COLORS, SEOUL_BOUNDS
-            )
+            pause_pair = comparison_workspace(mode, city, RENDERER, MAP_COLORS)
     mode.on_value_change(pause_pair)
     ui.timer(0.6, tick)
 

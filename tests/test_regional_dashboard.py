@@ -43,15 +43,25 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
             [region] = user.find(kind=ui.select, content="지역").elements
             [rl] = user.find(kind=ui.tab, content="강화학습").elements
             [simulation] = user.find(kind=ui.tab, content="시뮬레이션").elements
-            # NiceGUI는 비활성 패널의 요소도 보존하므로 선택된 탭을 직접 확인한다.
-            assert rl.tabs.value == "catalog"
-            assert not rl.enabled and not simulation.enabled
+            assert not rl.enabled and simulation.enabled
+            if tab == "simulation":
+                assert rl.tabs.value == "simulation"
+                await user.should_see(marker="map-daejeon")
+                await user.should_see("대전 타슈 시뮬레이션")
+                await user.should_not_see("하루 불러오기")
+                await user.should_not_see(marker="map-seoul")
+            else:
+                assert rl.tabs.value == "catalog"
             with user:
                 region.set_value("seoul")
             await user.should_not_see("대전은 NASA", retries=100)
             assert rl.enabled and simulation.enabled
-            label = "강화학습" if tab == "rl" else "시뮬레이션"
-            user.find(kind=ui.tab, content=label).click()
+            if tab == "rl":
+                user.find(kind=ui.tab, content="강화학습").click()
+            else:
+                await user.should_see(marker="map-seoul")
+                await user.should_see("서울 전체 보기")
+                await user.should_not_see("대전 전체 보기")
             message = "서울 전역" if tab == "rl" else "하루 불러오기"
             await user.should_see(message, retries=100)
             assert rl.tabs.value == tab
@@ -59,8 +69,17 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
             with user:
                 region.set_value("daejeon")
             await user.should_see("대전은 NASA", retries=100)
-            assert rl.tabs.value == "catalog"
-            assert not rl.enabled and not simulation.enabled
+            assert not rl.enabled and simulation.enabled
+            if tab == "simulation":
+                assert rl.tabs.value == "simulation"
+                await user.should_see("대전 전체 보기")
+                await user.should_not_see("하루 불러오기")
+                await user.should_not_see("서울 전체 보기")
+            else:
+                assert rl.tabs.value == "catalog"
+                user.find(kind=ui.tab, content="시뮬레이션").click()
+                await user.should_see(marker="map-daejeon")
+                await user.should_not_see(marker="map-seoul")
             user.find(kind=ui.tab, content="워크플로우").click()
             assert rl.tabs.value == "workflow"
             await user.should_see("대전 타슈 · 정제된 입력")

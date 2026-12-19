@@ -1,10 +1,43 @@
 import asyncio
+import json
 
 import pytest
 from nicegui import ui
 from nicegui.testing import user_simulation
 
 from ai_backend.ui import simulation_workspace as workspace
+from ai_backend.ui.regional_map import regional_map
+
+
+def test_regional_boundaries_and_backgrounds():
+    seoul = regional_map("seoul")
+    daejeon = regional_map("daejeon")
+    assert seoul.bounds[0][0] > daejeon.bounds[1][0]
+    for city, location in ((seoul, (37.566, 126.978)), (daejeon, (36.35, 127.38))):
+        assert city.ring[0] == city.ring[-1]
+        assert all(city.bounds[0][k] < location[k] < city.bounds[1][k] for k in (0, 1))
+        assert all(
+            city.bounds[0][k] <= point[k] <= city.bounds[1][k]
+            for point in city.ring
+            for k in (0, 1)
+        )
+    districts = json.loads(daejeon.geography)["features"]
+    assert {f["properties"]["name"] for f in districts} == {
+        "대덕구",
+        "동구",
+        "서구",
+        "유성구",
+        "중구",
+    }
+    assert all(
+        daejeon.bounds[0][0] <= lat <= daejeon.bounds[1][0]
+        and daejeon.bounds[0][1] <= lon <= daejeon.bounds[1][1]
+        for district in districts
+        for lon, lat in district["geometry"]["coordinates"][0]
+    )
+    assert json.loads(daejeon.roads) is None and json.loads(seoul.roads)["features"]
+    with pytest.raises(ValueError, match="지원하지 않는 지역"):
+        regional_map("unknown")
 
 
 @pytest.mark.parametrize("delay_at", ["map_init", "browser_response"])

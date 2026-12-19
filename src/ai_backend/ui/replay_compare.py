@@ -200,7 +200,7 @@ def _decision(entry):
     ui.label(f"일괄 실행 ID {entry['run_id']}").classes("subtle")
 
 
-def comparison_workspace(mode, make_map, renderer, colors, bounds):
+def comparison_workspace(mode, city, renderer, colors):
     playing = busy = False
     maps = []
     records = {}
@@ -279,9 +279,7 @@ def comparison_workspace(mode, make_map, renderer, colors, bounds):
 
     def reset_view():
         for m in maps:
-            m.run_map_method(
-                "fitBounds", bounds, {"padding": [10, 10], "animate": False}
-            )
+            city.fit(m)
 
     async def render(result):
         nonlocal slider, clock, play
@@ -291,7 +289,7 @@ def comparison_workspace(mode, make_map, renderer, colors, bounds):
                 ui.label("참고 비교 · " + " / ".join(result["warnings"])).classes(
                     "text-amber-900 font-semibold"
                 )
-            ui.label("서울 전체 · 하루 합계 (기준 → 비교)").classes("font-bold")
+            ui.label(f"{city.label} 전체 · 하루 합계 (기준 → 비교)").classes("font-bold")
             _totals(result["groups"], result["costs"])
             with ui.row().classes("w-full items-center"):
                 play = ui.button("재생", on_click=toggle).props("outline").disable()
@@ -301,7 +299,7 @@ def comparison_workspace(mode, make_map, renderer, colors, bounds):
                     .classes("flex-1 min-w-40")
                     .disable()
                 )
-                ui.button("서울 전체", on_click=reset_view).props("flat")
+                ui.button(f"{city.label} 전체", on_click=reset_view).props("flat")
             with ui.element("div").classes(
                 "w-full grid grid-cols-1 lg:grid-cols-2 gap-3"
             ):
@@ -315,7 +313,7 @@ def comparison_workspace(mode, make_map, renderer, colors, bounds):
                             .classes("replay-map-box w-full")
                             .style("height:46vh")
                         ):
-                            maps.append(make_map())
+                            maps.append(city.create())
 
             def layers():
                 args = json.dumps([bikes.value, routes.value, trucks.value])
@@ -382,7 +380,7 @@ def comparison_workspace(mode, make_map, renderer, colors, bounds):
             result = await run.io_bound(compare_replays, left.value, right.value)
             if result is None:
                 return
-            status.set_text("서울 지도 두 개를 준비하는 중…")
+            status.set_text(f"{city.label} 지도 두 개를 준비하는 중…")
             await render(result)
             status.set_text("동시 재생 준비 완료 · 시간은 두 지도에 함께 적용됩니다.")
         except (
