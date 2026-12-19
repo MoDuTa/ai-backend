@@ -102,7 +102,12 @@ def test_daejeon_cli_resume_uses_the_same_job(tmp_path, monkeypatch):
     drive.mkdir()
     jobs = tmp_path / "jobs"
     called = []
-    monkeypatch.setattr(training_pipeline, "execute_workflow", called.append)
+
+    def record(job):
+        called.append(job)
+        return str(job.path)
+
+    monkeypatch.setattr(training_pipeline, "execute_workflow", record)
     args = ["training_pipeline", "--region", "daejeon", "--workflow-dir", str(jobs)]
     monkeypatch.setattr(
         sys,

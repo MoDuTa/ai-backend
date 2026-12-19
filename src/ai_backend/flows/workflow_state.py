@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,12 +11,15 @@ from tempfile import NamedTemporaryFile
 from time import sleep
 from uuid import uuid4
 
+from ai_backend.checkpoint_files import windows_access
 from ai_backend.features.custom_features import load_custom_features
 from ai_backend.features.daejeon_periods import check_training_periods
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.features.regions import DAEJEON, SEOUL, regional_output, training_region
 from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
 from ai_backend.flows.monthly_pipeline import MonthlyPipeline
+from ai_backend.local_job import WorkflowStopped
+from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.model_c_metrics import normalize_selection_metric
@@ -173,7 +177,7 @@ class WorkflowRecord:
         return self.id.replace("workflow-", "run-", 1)
 
     def read(self) -> dict:
-        return json.loads(self.path.read_text(encoding="utf-8"))
+        return json.loads(windows_access(lambda: self.path.read_text(encoding="utf-8")))
 
     def write(self, data: dict) -> None:
         # 브라우저가 조회할 때 항상 앞 버전 또는 새 버전 전체를 읽습니다.
@@ -188,30 +192,107 @@ class WorkflowRecord:
             ) as stream:
                 pending = Path(stream.name)
                 json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            for attempt in range(5):
-                try:
-                    os.replace(pending, self.path)
-                    break
-                except PermissionError as exc:
-                    if attempt == 4 or getattr(exc, "winerror", None) not in (
-                        5,
-                        32,
-                        33,
-                    ):
-                        raise
-                    sleep(0.05)
+            windows_access(lambda: os.replace(pending, self.path))
         finally:
             if pending is not None:
                 pending.unlink(missing_ok=True)
 
     def update(self, **values: object) -> None:
-        self.write({**self.read(), **values})
+        with self.state_lock():
+            self.write({**self.read(), **values})
+
+    @contextmanager
+    def state_lock(self, *, wait=True):
+        with ExitStack() as stack:
+            for attempt in range(101):
+                try:
+                    stack.enter_context(output_lock(self.path.with_suffix(".lock")))
+                    break
+                except FileExistsError:
+                    if not wait or attempt == 100:
+                        raise
+                    sleep(0.02)
+            yield
+
+    def execution_lock(self):
+        return output_lock(self.path.parent / ".active")
+
+    def active(self) -> bool:
+        try:
+            with self.execution_lock():
+                return False
+        except FileExistsError:
+            return True
+
+    def read_activity(self) -> tuple[dict, bool] | None:
+        record = self.read()
+        if record["status"] not in {"running", "stopping"}:
+            return record, False
+        # Serialize the temporary .active probe with execution startup.
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self.state_lock(wait=False))
+            except FileExistsError:
+                # The dashboard will refresh on its next tick.
+                return None
+            record = self.read()
+            active = record["status"] in {"running", "stopping"} and self.active()
+            return record, active
+
+    def complete(self, output: str | None) -> bool:
+        with self.state_lock():
+            data = self.read()
+            if data["status"] == "stopping":
+                return False
+            self.write(
+                {**data, "status": "completed", "publishing": False, "output": output}
+            )
+            return True
+
+    def request_stop(self, attempt: int | None = None) -> bool:
+        with self.state_lock():
+            data = self.read()
+            if (
+                data["status"] != "running"
+                or data.get("publishing")
+                or (attempt is not None and data["attempt"] != attempt)
+                or not self.active()
+            ):
+                return False
+            self.write({**data, "status": "stopping"})
+            return True
+
+    def begin_publish(self) -> None:
+        with self.state_lock():
+            data = self.read()
+            if data["status"] == "stopping":
+                raise WorkflowStopped("안전 정지 요청")
+            self.write({**data, "publishing": True})
+
+    def stopping(self) -> bool:
+        return self.read()["status"] == "stopping"
+
+    def boundary(self) -> None:
+        if self.stopping():
+            raise WorkflowStopped("안전 정지 요청")
+
+    def finish_stop(self) -> None:
+        with self.state_lock():
+            data = self.read()
+            attempt = data["attempt"]
+            for step in data["steps"].values():
+                if step["status"] == "running" and step.get("attempt") == attempt:
+                    step["status"] = "stopped"
+            self.write({**data, "status": "stopped", "publishing": False, "error": ""})
 
     def update_step(self, key: str, **values: object) -> None:
-        data = self.read()
-        # 이전에 만든 실행에도 새 학습셋 공유 단계를 기록할 수 있습니다.
-        data["steps"].setdefault(key, {"status": "pending"}).update(values)
-        self.write(data)
+        with self.state_lock():
+            data = self.read()
+            step = data["steps"].setdefault(key, {"status": "pending"})
+            if values.get("status") == "running" and "attempt" not in values:
+                values["attempt"] = data["attempt"]
+            step.update(values)
+            self.write(data)
 
 
 def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
