@@ -18,6 +18,10 @@ def _rates(counts):
         successes = attempts - counts[kind + "_retry_failed"]
         rates[kind + "_retry_successes"] = successes
         rates[kind + "_retry_success_rate"] = ratio(successes, attempts)
+    rates["failure_rate"] = ratio(
+        sum(counts[k + "_failed"] for k in DIRECTIONS),
+        sum(counts[k] for k in DIRECTIONS),
+    )
     return rates
 
 

@@ -165,6 +165,16 @@ function installReplay(map, data, colors, generation) {
   map.on('zoomend', sizePins);
   map.on('zoomend', drawTravel);
   map.modutaReplay = {
+    focusStation(id, center) {
+      const marker = markers[stations.findIndex(row => row[0] === id)];
+      if (!marker) return false;
+      if (center) {
+        map.getContainer().scrollIntoView({block: 'center'});
+        map.setView(marker.getLatLng(), 15, {animate: false});
+      }
+      marker.openPopup();
+      return true;
+    },
     frame(minute) {
       seconds = Math.min(data.changes ? 86400 : 86399, Math.max(0, minute * 60));
       drawStations();

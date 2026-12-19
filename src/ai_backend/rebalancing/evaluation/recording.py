@@ -214,6 +214,11 @@ class Recorder:
 
 def replay(key):
     """검증된 파일에서만 Leaflet용 시간순 배열을 구성한다. 이동과 실제 성공 건수는 분리한다."""
+    return read_replay(key)[-1]
+
+
+def read_replay(key):
+    """비교 화면에서도 같은 사본의 설정·지표·지점과 지도 자료를 함께 읽는다."""
     meta = read_manifest(key)
     folder = root() / key
     for name in FILES:
@@ -290,13 +295,18 @@ def replay(key):
         f" · {policy['run_id']} ({policy['steps']}단계)" if "run_id" in policy else ""
     )
     dispatch = f"{meta['minutes']}분 배차" if meta["minutes"] else "트럭 없음"
-    return {
-        "stations": stations,
-        "trips": trips,
-        "changes": changes,
-        "trucks": trucks,
-        "offers": [],
-        "caption": f"모의 결과 · {meta['day']} · {meta['scenario']} · {dispatch} · 지도 {len(stations):,}/{report['stations']:,}곳 · "
-        f"초기화 {report['coverage']['initialized']:,}곳 · 승인 {points:,}/{meta['budget']:,}P · "
-        f"차량 {report['reward']['seoul']['distance_km']:,.1f}km · 시드 {meta['seed']} · 반응 {meta['intercept']} · {model}{policy_label} · {key[:8]}",
-    }
+    return (
+        meta,
+        report,
+        head["stations"],
+        {
+            "stations": stations,
+            "trips": trips,
+            "changes": changes,
+            "trucks": trucks,
+            "offers": [],
+            "caption": f"모의 결과 · {meta['day']} · {meta['scenario']} · {dispatch} · 지도 {len(stations):,}/{report['stations']:,}곳 · "
+            f"초기화 {report['coverage']['initialized']:,}곳 · 승인 {points:,}/{meta['budget']:,}P · "
+            f"차량 {report['reward']['seoul']['distance_km']:,.1f}km · 시드 {meta['seed']} · 반응 {meta['intercept']} · {model}{policy_label} · {key[:8]}",
+        },
+    )

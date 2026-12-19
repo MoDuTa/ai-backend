@@ -12,6 +12,7 @@ from nicegui import run, ui
 from ai_backend.rebalancing.evaluation.recording import replay as replay_validation
 from ai_backend.simulation.policies import compare
 from ai_backend.simulation.seoul import replay
+from ai_backend.ui.replay_compare import comparison_workspace
 from ai_backend.ui.scenario_workspace import scenario_workspace
 
 CACHE = Path("data/simulation_cache")
@@ -49,6 +50,65 @@ POLICIES = {
     "fixed": "규칙 기반 고정 지급",
     "rl": "강화학습",
 }
+
+
+def seoul_map():
+    map_view = ui.leaflet(
+        center=(37.565, 126.974),
+        zoom=11,
+        options={
+            "maxBounds": SEOUL_BOUNDS,
+            "maxBoundsViscosity": 1,
+            "zoomSnap": 0.25,
+            "minZoom": 9.5,
+            "maxZoom": 19,
+        },
+    ).classes("w-full h-full rounded-lg")
+    map_view.clear_layers()
+    # The cutout covers tiles and replay markers outside Seoul at every zoom.
+    mask = [[-85, -180], [-85, 180], [85, 180], [85, -180]]
+    map_view.generic_layer(
+        name="polygon",
+        args=[
+            [mask, SEOUL_RING],
+            {
+                "pane": "shadowPane",
+                "fillRule": "evenodd",
+                "fillColor": "#edf1f3",
+                "fillOpacity": 1,
+                "stroke": False,
+                "smoothFactor": 0,
+                "interactive": True,
+                "bubblingMouseEvents": False,
+            },
+        ],
+    )
+    map_view.generic_layer(
+        name="polygon",
+        args=[
+            SEOUL_RING,
+            {
+                "pane": "shadowPane",
+                "fill": False,
+                "weight": 2,
+                "color": "#486976",
+                "smoothFactor": 0,
+                "interactive": False,
+            },
+        ],
+    )
+
+    def initialize_map():
+        ui.run_javascript(
+            f"({BASEMAP_JS})(getElement({map_view.id}).map,"
+            f"{BASEMAP_JSON},{MAJOR_ROADS_JSON},{json.dumps(SEOUL_BOUNDS)})"
+        )
+        map_view.run_map_method(
+            "fitBounds", SEOUL_BOUNDS, {"padding": [10, 10], "animate": False}
+        )
+
+    map_view.on("init", initialize_map)
+    return map_view
 
 
 def simulation_workspace(get_drive, models_dir=Path("data/models")):
@@ -162,59 +222,7 @@ def simulation_workspace(get_drive, models_dir=Path("data/models")):
         nonlocal map_view
         if map_view is None:
             with map_box:
-                map_view = ui.leaflet(
-                    center=(37.565, 126.974),
-                    zoom=11,
-                    options={
-                        "maxBounds": SEOUL_BOUNDS,
-                        "maxBoundsViscosity": 1,
-                        "zoomSnap": 0.25,
-                        "minZoom": 9.5,
-                        "maxZoom": 19,
-                    },
-                ).classes("w-full h-full rounded-lg")
-                map_view.clear_layers()
-                # The cutout covers tiles and replay markers outside Seoul at every zoom.
-                mask = [[-85, -180], [-85, 180], [85, 180], [85, -180]]
-                map_view.generic_layer(
-                    name="polygon",
-                    args=[
-                        [mask, SEOUL_RING],
-                        {
-                            "pane": "shadowPane",
-                            "fillRule": "evenodd",
-                            "fillColor": "#edf1f3",
-                            "fillOpacity": 1,
-                            "stroke": False,
-                            "smoothFactor": 0,
-                            "interactive": True,
-                            "bubblingMouseEvents": False,
-                        },
-                    ],
-                )
-                map_view.generic_layer(
-                    name="polygon",
-                    args=[
-                        SEOUL_RING,
-                        {
-                            "pane": "shadowPane",
-                            "fill": False,
-                            "weight": 2,
-                            "color": "#486976",
-                            "smoothFactor": 0,
-                            "interactive": False,
-                        },
-                    ],
-                )
-
-                def initialize_map():
-                    ui.run_javascript(
-                        f"({BASEMAP_JS})(getElement({map_view.id}).map,"
-                        f"{BASEMAP_JSON},{MAJOR_ROADS_JSON},{json.dumps(SEOUL_BOUNDS)})"
-                    )
-                    fit_seoul()
-
-                map_view.on("init", initialize_map)
+                map_view = seoul_map()
         else:
             map_view.run_map_method("invalidateSize")
 
@@ -492,7 +500,7 @@ def simulation_workspace(get_drive, models_dir=Path("data/models")):
         with ui.row().classes("w-full items-center justify-between"):
             ui.label("서울 따릉이 시뮬레이션").classes("text-2xl font-bold")
             mode = ui.toggle(
-                ["하루 재생", "기간 비교", "A~G 검증"],
+                ["하루 재생", "기간 비교", "A~G 검증", "비교·판정"],
                 value="하루 재생",
                 on_change=pause,
             )
@@ -636,5 +644,19 @@ def simulation_workspace(get_drive, models_dir=Path("data/models")):
             .bind_visibility_from(mode, "value", value="A~G 검증")
         ):
             reset_validation = scenario_workspace(get_drive, models_dir, open_saved)
+        with (
+            ui.column()
+            .classes("w-full")
+            .bind_visibility_from(mode, "value", value="비교·판정")
+        ):
+            pause_pair = comparison_workspace(
+                mode, seoul_map, RENDERER, MAP_COLORS, SEOUL_BOUNDS
+            )
+    mode.on_value_change(pause_pair)
     ui.timer(0.6, tick)
-    return enter, pause, reset
+
+    def pause_all():
+        pause()
+        pause_pair()
+
+    return enter, pause_all, reset

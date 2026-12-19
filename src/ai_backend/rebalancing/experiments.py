@@ -42,7 +42,7 @@ def _check_pair(e, f, days):
         raise ValueError("E·F 학습 단계 또는 대여소·센터 구성이 다릅니다.")
 
 
-def _policies(ids_e, ids_f, days):
+def _policies(ids_e, ids_f, days, *, frozen=None):
     from .policy_checkpoints import load_recorded_policy
 
     if not ids_e or len(ids_e) != len(ids_f):
@@ -51,8 +51,8 @@ def _policies(ids_e, ids_f, days):
     records = {}
     reference = None
     for a, b in zip(ids_e, ids_f, strict=True):
-        e, left = load_recorded_policy(a)
-        f, right = load_recorded_policy(b)
+        e, left = load_recorded_policy(a, step=frozen[a] if frozen else None)
+        f, right = load_recorded_policy(b, step=frozen[b] if frozen else None)
         _check_pair(left, right, days)
         spec = left["spec"]
         seed = spec["seed"]
@@ -96,6 +96,7 @@ def run_batch(
     test_days=(),
     datasets=None,
     log=print,
+    _trial=None,
 ):
     """날짜별로 한 번 준비하고 모든 시드에 재사용한다. 중단된 실행은 게시하지 않는다."""
     if (
@@ -110,16 +111,19 @@ def run_batch(
     limits = MileageLimits(city_daily=budget)
     if budget is None:
         raise ValueError("서울 일 예산을 지정하세요.")
+    from .evaluation.holdout import check_unused
     from .policy_checkpoints import _code_hash
 
-    pairs, records = _policies(ids_e, ids_f, days)
+    check_unused(days)
+    pinned = {} if _trial is None else {"frozen": _trial.steps}
+    pairs, records = _policies(ids_e, ids_f, days, **pinned)
     code_hash = _code_hash()
     training_start = min(next(iter(records.values()))["E"]["spec"]["inputs"]["days"])
     root = Path.cwd() / "data" / "rebalancing_experiments"
     if root.resolve() != root:
         raise ValueError("실험 결과는 로컬 data에만 저장합니다.")
     root.mkdir(parents=True, exist_ok=True)
-    output = root / uuid4().hex
+    output = root / (_trial.output if _trial else uuid4().hex)
     rows = []
     files = {}
     with TemporaryDirectory(dir=root, prefix=".pending-") as tmp:
@@ -135,6 +139,8 @@ def run_batch(
         )
         if any(d.strftime("%Y-%m") in reserved for d in test_days):
             raise ValueError("모델 C 선택에 사용한 월은 최종 시험에서 제외하세요.")
+        if _trial:
+            _trial.claim(days, seeds, budget, records, source.metadata, code_hash)
         for day in sorted(days):
             data = load_seoul_day(drive, day, Path("data/rebalancing_cache"))
             average = load_seoul_average(drive, day)
@@ -158,11 +164,13 @@ def run_batch(
             del predictions
         summary = compare(rows, budget=budget)
         summary.update(
-            schema=1,
+            schema=2,
             local_only=True,
             run_id=output.name,
-            phase="validation",
-            validation_dates=sorted(d.isoformat() for d in days),
+            phase="final" if _trial else "validation",
+            validation_dates=sorted(d.isoformat() for d in days) if not _trial else [],
+            test_dates=sorted(d.isoformat() for d in days) if _trial else [],
+            candidate=_trial.key if _trial else None,
             reserved_test_dates=sorted(d.isoformat() for d in test_days),
             policies=records,
             average_version=AVERAGE_VERSION,
@@ -173,7 +181,12 @@ def run_batch(
             features=source.months,
             files=files,
         )
-        _save(stage / "summary.json", summary)
+        if _trial:
+            summary["decision"]["recommendation"] = (
+                "고정 후보 최종 시험 결과 · 재선정 금지"
+            )
+        checksum = _save(stage / "summary.json", summary)
+        (stage / "COMPLETE").write_text(checksum, encoding="ascii")
         stage.rename(output)
     return output, summary
 

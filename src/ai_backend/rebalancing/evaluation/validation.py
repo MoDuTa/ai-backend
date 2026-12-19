@@ -16,6 +16,7 @@ from ..policies import ForecastMileage, NoMileage
 from ..version import code_hash
 from .day import run_day
 from .dispatch import mock_network
+from .holdout import check_unused
 from .recording import Recorder, publish, root
 from .scenarios import PRESETS, scenario_engine
 
@@ -84,6 +85,7 @@ def validate_day(
     drive: Path, settings: Settings, model=None, checkpoint=None, progress=print
 ):
     """model은 목록에서 확인한 (폴더, 모델 식별자), checkpoint는 (ID, 단계, 체크섬)이다."""
+    check_unused([settings.day])
     base = root()
     base.mkdir(parents=True, exist_ok=True)
     key = uuid4().hex
