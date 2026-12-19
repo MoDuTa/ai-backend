@@ -4,6 +4,7 @@ import argparse
 import csv
 import gzip
 import json
+import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -153,7 +154,20 @@ def save_snapshot(path, read, started, source, *, versions=None):
             # 다른 실행이 같은 경로를 교체해도 현재 보고한 판본에만 완료 상태를 붙인다.
             with temp.open("rb") as raw:
                 digest = file_digest(raw, "sha256").hexdigest()
-        temp.replace(path)
+        if source == "seoul/rental_history":
+            # 조회 중 다른 실행이 완성한 파일을 덮어쓰지 않는다. POSIX rename은
+            # 목적지를 교체하므로 같은 디렉터리에서 완성된 파일의 링크를 생성한다.
+            try:
+                if os.name == "nt":
+                    temp.rename(path)
+                else:
+                    path.hardlink_to(temp)
+            except FileExistsError:
+                if not path.is_file():
+                    raise
+                return None
+        else:
+            temp.replace(path)
         if versions is not None:
             versions[path] = digest
         return pages
@@ -267,6 +281,8 @@ def collect_plan(
                     versions=written_versions if kind == "rental_history" else None,
                 )
                 if kind == "rental_history":
+                    if pages is None:
+                        return {"key": key, "skipped": True}
                     rental_counts[key] = sum(len(p["response"]["rows"]) for p in pages)
                     if quality := pages[0]["response"].get("quality"):
                         rental_quality[key] = quality
@@ -330,13 +346,14 @@ def collect_plan(
         results = [result for result in workers.map(run_item, pending) if result]
     failed = [result for result in results if "error" in result]
     deferred = [result["key"] for result in results if result.get("deferred")]
+    skipped = sum(1 for result in results if result.get("skipped"))
     summary = {
         "kind": kind,
         "started_at": now.isoformat(),
         "planned": len(planned),
-        "written": len(pending) - len(failed) - len(deferred),
+        "written": len(pending) - len(failed) - len(deferred) - skipped,
         "deferred": deferred,
-        "skipped": len(planned) - len(pending),
+        "skipped": len(planned) - len(pending) + skipped,
         "failed": failed,
         "retries": retries,
     }
@@ -362,7 +379,7 @@ def collect_plan(
         # 보완 시도가 실패하거나 미뤄져도 기존 파일은 남는다. 원래 계획의 대여 시간대별로 한 번만 센다.
         summary["backfill_files"] = sum(
             any(
-                path in existing or path in rental_counts
+                path in existing or path in rental_counts or (output / path).is_file()
                 for path in rental_backfill.variants(key)
             )
             for key, _ in planned

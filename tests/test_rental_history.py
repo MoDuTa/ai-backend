@@ -384,6 +384,13 @@ def test_rental_history_does_not_follow_redirects(monkeypatch):
         trips.rental_pages(HOUR)
 
 
+def replace_snapshot(path, read, now):
+    # 수집기 바깥에서 사용자가 파일을 교체한 상황을 재현한다.
+    replacement = path.with_suffix(".replacement")
+    realtime.save_snapshot(replacement, read, now, "seoul/rental_history")
+    replacement.replace(path)
+
+
 def backfill_plan():
     now = HOUR + timedelta(days=1)
     plan = [
@@ -887,7 +894,7 @@ def test_local_receipts_require_the_same_root_and_snapshot(tmp_path, monkeypatch
     assert run(a, "same.json")["quality_restored"] == []
 
     monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None, None]))
-    realtime.save_snapshot(a / key, plan[0][1], HOUR, "seoul/rental_history")
+    replace_snapshot(a / key, plan[0][1], HOUR)
     replaced = run(a, "replaced.json")
     assert replaced["quality_restored"] == [key] and replaced["invalid_rows"] == 2
     assert run(a, "again.json")["quality_restored"] == []
@@ -935,9 +942,7 @@ def test_replacement_before_marker_does_not_acknowledge_other_snapshot(
 
     def replace(*params):
         monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None, None]))
-        realtime.save_snapshot(
-            raw / plan[0][0], plan[0][1], HOUR, "seoul/rental_history"
-        )
+        replace_snapshot(raw / plan[0][0], plan[0][1], HOUR)
         write_marker(*params)
 
     with monkeypatch.context() as patch:
@@ -1039,7 +1044,7 @@ def test_final_retry_depends_on_first_partial_version(tmp_path, monkeypatch, rep
     assert not realtime.collect_plan(*args, tmp_path / "last.json", sleep=lambda _: None)
     if replace_first:
         monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None, None]))
-        realtime.save_snapshot(raw / first, plan[0][1], now, "seoul/rental_history")
+        replace_snapshot(raw / first, plan[0][1], now)
     monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
     remote = {key, first, marker(key, "partial"), marker(first, "partial"), marker(second, "failed")}
     assert realtime.collect_plan("rental_history", now, raw, remote, plan)
@@ -1122,3 +1127,53 @@ def test_final_backfill_retry_deadline(tmp_path, monkeypatch, finish, incomplete
     monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
     assert realtime.collect_plan(*args, tmp_path / "ok.json")
     assert (raw / (first if incomplete else second)).is_file()
+
+
+@pytest.mark.parametrize("backfill", [False, True])
+def test_slow_partial_snapshot_cannot_replace_concurrent_winner(tmp_path, monkeypatch, backfill):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    raw = tmp_path / "raw"
+    args = ("rental_history", now, raw, set())
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    if backfill:
+        assert realtime.collect_plan(*args, plan, tmp_path / "initial.json")
+        _, destination, _ = variants(plan[0][0])
+    else:
+        plan = [next(trips.rental_tasks(HOUR))]
+        destination = plan[0][0]
+    key, read = plan[0]
+    partial = read()
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), ride("bike-2")]))
+    ready, release = Event(), Event()
+
+    def slow():
+        ready.set()
+        assert release.wait(15)
+        return partial
+
+    late = tmp_path / "late.json"
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(realtime.collect_plan, *args, [(key, slow)], late)
+        try:
+            assert ready.wait(10)
+            assert realtime.collect_plan(*args, plan, tmp_path / "first.json")
+            winner = (raw / destination).read_bytes()
+        finally:
+            release.set()
+        assert future.result()
+
+    assert (raw / destination).read_bytes() == winner
+    assert json.loads(gzip.decompress(winner))["pages"][0]["response"]["total"] == 2
+    summary = json.loads(late.read_bytes())
+    assert summary["written"] == 0 and summary["skipped"] == 1
+    assert not summary["failed"] and not summary["retries"]
+    assert not summary["rental_quality"] and not summary["invalid_rows"]
+    assert summary["backfill_files" if backfill else "recent_files"] == 1
+    assert summary["backfill_rows"] == summary["recent_rows"] == 0
+    assert not (tmp_path / "raw.receipts" / marker(destination, "partial")).exists()
+    assert not list(raw.rglob("*.tmp"))
