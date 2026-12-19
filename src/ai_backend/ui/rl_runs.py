@@ -27,7 +27,10 @@ class RunRequest:
     budget: int = DEFAULT_DAILY_BUDGET
 
     def __post_init__(self):
-        get_region(self.region).run_path(self.run_id)
+        area = get_region(self.region)
+        area.run_path(self.run_id)
+        if area.mileage_only and self.policy != "E":
+            raise ValueError(f"{area.label}은 마일리지 정책 E만 지원합니다.")
         experiment_limits(self.budget)
         if self.policy not in ("E", "F") or self.first > self.last:
             raise ValueError("모델과 학습 날짜 순서를 확인하세요.")

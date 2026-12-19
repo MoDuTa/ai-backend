@@ -311,6 +311,7 @@ def _train[T: StationPolicy](
         _calibrate(env, model, seed)
         env.reset(seed=seed)
     remaining = steps - sum(report.steps for report in reports)
+    has_actions = any(sum(row.actions) for row in reports)
     while remaining:
         samples = []
         count = min(settings.rollout_steps, remaining)
@@ -327,12 +328,16 @@ def _train[T: StationPolicy](
                 next_value = model.value(current.features, current.centers).item()
         report = _update(model, optimizer, samples, next_value, settings, rng)
         reports.append(report)
-        if checkpoint is not None:
+        # 타슈의 자정 직후처럼 직전 실적이 부족하면 첫 행동이 나올 때까지 저장을 미룬다.
+        has_actions = has_actions or any(report.actions)
+        if not remaining and not has_actions:
+            raise ValueError(
+                "수집한 단계에 활성 지점이 없습니다. 학습 구간을 늘리세요."
+            )
+        if has_actions and checkpoint is not None:
             checkpoint.save(spec, env, model, optimizer, rng, prefix, reports)
-        if on_update is not None:
+        if has_actions and on_update is not None:
             on_update(report)
         if remaining and samples[-1].boundary_value is not None:
             env.reset()
-    if not any(sum(report.actions) for report in reports):
-        raise ValueError("수집한 단계에 활성 지점이 없습니다. 학습 구간을 늘리세요.")
     return model.eval(), reports

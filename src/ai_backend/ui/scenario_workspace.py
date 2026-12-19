@@ -8,7 +8,7 @@ from nicegui import run, ui
 
 from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
 from ai_backend.rebalancing.evaluation.recording import saved_options
-from ai_backend.rebalancing.evaluation.scenarios import PRESETS
+from ai_backend.rebalancing.evaluation.scenarios import regional_presets
 from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
 from ai_backend.rebalancing.regions import get_region
 from ai_backend.training.model_catalog import list_model_runs, model_labels
@@ -48,6 +48,7 @@ def _validate(*args):
 
 def scenario_workspace(get_drive, models_dir, open_saved, *, region):
     area = get_region(region)
+    presets = regional_presets(area)
     revision = 0
     models = {}
     policies = {}
@@ -77,10 +78,10 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
         )
 
     def apply_preset():
-        source, kind, minutes = PRESETS[preset.value]
+        source, kind, minutes = presets[preset.value]
         predictor.set_value(source)
         interval.set_value(minutes)
-        interval.set_enabled(kind != "F")
+        interval.set_enabled(not area.mileage_only and kind != "F")
         budget.set_value(DEFAULT_DAILY_BUDGET)
         response.set_value(-1.5)
         policy.set_visibility(kind in ("E", "F"))
@@ -130,7 +131,11 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 play.disable()
                 status.set_text("모델 확인 중…")
                 runs, errors = rl_runs.list_runs(region)
-                labels, paths = await run.io_bound(_models, models_dir, drive, region)
+                labels, paths = (
+                    ({}, {})
+                    if area.mileage_only
+                    else await run.io_bound(_models, models_dir, drive, region)
+                )
                 if current != revision:
                     return
                 models.clear()
@@ -159,7 +164,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 if model.value not in models:
                     raise ValueError("목록을 새로고침하고 120분 모델 C를 선택하세요.")
                 chosen = models[model.value], model.value
-            if PRESETS[settings.preset][1] in ("E", "F"):
+            if presets[settings.preset][1] in ("E", "F"):
                 if policy.value not in policies:
                     raise ValueError("목록을 새로고침하고 저장 정책을 선택하세요.")
                 if not rl_training.available():
@@ -194,7 +199,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             play.set_enabled(bool(saved.value))
 
     def update_policies():
-        kind = PRESETS[preset.value][1]
+        kind = presets[preset.value][1]
         options = {key: label for key, (label, p, _) in policies.items() if p == kind}
         policy.set_options(
             options, value=policy.value if policy.value in options else None
@@ -210,20 +215,33 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             refresh_button = ui.button(
                 "모델·기록 새로고침", icon="refresh", on_click=lambda: execute(True)
             ).props("outline")
+        if area.mileage_only:
+            ui.label(
+                "B 미지급 · C 규칙 지급 · E 학습 정책을 같은 과거 평균과 10분 규칙 배차로 비교합니다."
+            ).classes("subtle")
         ui.label(
-            f"{area.label} 모의 실험은 거치대 수를 넘어도 시민 반납을 허용합니다. 반납 실패율과 거치대 초과 반납 건수를 함께 확인하세요."
+            area.assumptions
+            or f"{area.label} 모의 실험은 거치대 수를 넘어도 시민 반납을 허용합니다. 반납 실패율과 거치대 초과 반납 건수를 함께 확인하세요."
         ).classes("subtle")
         with ui.row().classes("w-full items-center"):
-            preset = ui.select(LABELS, value="A", label="기본 시나리오").classes("w-60")
-            day = ui.input("검증일 (KST)", value="2025-07-02").props(
-                "type=date outlined dense"
-            )
+            preset = ui.select(
+                {k: LABELS[k] for k in presets},
+                value="B" if area.mileage_only else "A",
+                label="기본 시나리오",
+            ).classes("w-60")
+            day = ui.input(
+                "검증일 (KST)",
+                value="2026-05-06" if area.mileage_only else "2025-07-02",
+            ).props("type=date outlined dense")
             seed = ui.number("시민 시드", value=42, min=0, precision=0).classes("w-28")
             predictor = ui.select(
-                {"average": "과거 평균", "model-c": "모델 C · 120분"},
+                {"average": "과거 평균"}
+                if area.mileage_only
+                else {"average": "과거 평균", "model-c": "모델 C · 120분"},
                 value="average",
                 label="예측기",
             ).classes("w-44")
+            predictor.set_enabled(not area.mileage_only)
             interval = ui.select(
                 {0: "사용 안 함", 10: "10분", 5: "5분"}, value=0, label="FieldOps 배차"
             ).classes("w-36")

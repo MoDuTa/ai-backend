@@ -14,7 +14,7 @@ from nicegui import run, ui
 from ai_backend.core import settings as storage_settings
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.rebalancing.evaluation.recording import replay as replay_validation
-from ai_backend.rebalancing.regions import supported
+from ai_backend.rebalancing.regions import get_region, supported
 from ai_backend.simulation.policies import compare
 from ai_backend.simulation.replay import ReplaySource, replay, source_for
 from ai_backend.ui.regional_map import RegionalMap, fullscreen_buttons, regional_map
@@ -155,7 +155,10 @@ def _replay_workspace(
     if periods:
         modes.append("기간 비교")
     if validation:
-        modes.extend(["A~G 검증", "비교·판정"])
+        validation_label = (
+            "마일리지 검증" if get_region(city.region).mileage_only else "A~G 검증"
+        )
+        modes.extend([validation_label, "비교·판정"])
     period_controls = []
     map_view = None
     generation = 0
@@ -672,7 +675,7 @@ def _replay_workspace(
             with (
                 ui.column()
                 .classes("w-full")
-                .bind_visibility_from(mode, "value", value="A~G 검증")
+                .bind_visibility_from(mode, "value", value=validation_label)
             ):
                 reset_validation = scenario_workspace(
                     get_drive, models_dir, open_saved, region=city.region

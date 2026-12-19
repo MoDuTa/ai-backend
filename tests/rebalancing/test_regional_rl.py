@@ -27,14 +27,33 @@ CITY = "daejeon"
 
 def test_catalog_or_existing_folder_does_not_enable_training(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "regions" / CITY).mkdir(parents=True)
-    assert not regions.supported(CITY)
-    for key in (CITY, "../seoul"):
+    (tmp_path / "regions" / "other").mkdir(parents=True)
+    assert not regions.supported("other")
+    for key in ("other", "../seoul"):
         with pytest.raises(ValueError, match="지원하지 않는 지역"):
             RunRequest("same", "E", DAY, DAY, 1, 2, region=key)
         with pytest.raises(ValueError, match="지원하지 않는 지역"):
             validation.Settings("A", DAY, "average", 0, region=key)
     assert not (tmp_path / "data").exists()
+
+
+def test_tashu_supports_mileage_with_matching_forecast_and_dispatch():
+    area = regions.get_region(CITY)
+    assert area.centers == 1 and area.mileage_only
+    assert "재고 5대" in area.assumptions and "거치대 10개" in area.assumptions
+    assert RunRequest("run", "E", DAY, DAY, 42, 10, region=CITY).region == CITY
+    with pytest.raises(ValueError, match="정책 E"):
+        RunRequest("run", "F", DAY, DAY, 42, 10, region=CITY)
+    for key in "BCE":
+        config = validation.Settings(key, DAY, "average", 10, region=CITY)
+        assert config.label == key
+    for kind, source, minutes in (
+        ("F", "average", 10),
+        ("E", "model-c", 10),
+        ("C", "average", 5),
+    ):
+        with pytest.raises(ValueError):
+            validation.Settings(kind, DAY, source, minutes, region=CITY)
 
 
 @pytest.fixture

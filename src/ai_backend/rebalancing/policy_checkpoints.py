@@ -149,8 +149,10 @@ class CheckpointRun:
     def prepare(self, env: RebalancingEnv, settings, seed: int, resume: bool) -> dict:
         if not resume and _latest(get_region(self.region).run_path(self.run_id)):
             raise FileExistsError("기존 실행입니다. 재개하거나 새 ID를 사용하세요.")
+        assumptions = get_region(self.region).assumptions
         return {
             **asdict(self),
+            **({"assumptions": assumptions} if assumptions else {}),
             "code_sha256": _code_hash(),
             "torch": str(torch.__version__),
             "threads": torch.get_num_threads(),

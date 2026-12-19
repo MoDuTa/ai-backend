@@ -43,7 +43,7 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
             [region] = user.find(kind=ui.select, content="지역").elements
             [rl] = user.find(kind=ui.tab, content="강화학습").elements
             [simulation] = user.find(kind=ui.tab, content="시뮬레이션").elements
-            assert not rl.enabled and simulation.enabled
+            assert rl.enabled and simulation.enabled
             if tab == "simulation":
                 assert rl.tabs.value == "simulation"
                 await user.should_see(marker="map-daejeon")
@@ -51,15 +51,26 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
                 await user.should_see("하루 불러오기")
                 await user.should_see("타슈 실제 운행 이력")
                 await user.should_not_see("정책 비교 실행")
+                await user.should_see("마일리지 검증")
                 await user.should_not_see(marker="map-seoul")
             else:
-                assert rl.tabs.value == "catalog"
+                assert rl.tabs.value == "rl"
+                await user.should_see("대전 전역", retries=100)
+                await user.should_see("모의 초기값")
+                [policy] = [t for t in user.find(kind=ui.toggle).elements if "E" in t.options]
+                assert set(policy.options) == {"E"}
+                [start] = user.find(kind=ui.input, content="학습 시작일").elements
+                assert start.value == "2026-05-04"
+                with user:
+                    start.set_value("2026-05-03")
             with user:
                 region.set_value("seoul")
             await user.should_not_see("대전은 NASA", retries=100)
             assert rl.enabled and simulation.enabled
             if tab == "rl":
-                user.find(kind=ui.tab, content="강화학습").click()
+                await user.should_see("서울 전역", retries=100)
+                assert set(policy.options) == {"E", "F"}
+                assert start.value == "2025-02-12"
             else:
                 await user.should_see(marker="map-seoul")
                 await user.should_see("서울 전체 보기")
@@ -71,16 +82,21 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
             with user:
                 region.set_value("daejeon")
             await user.should_see("대전은 NASA", retries=100)
-            assert not rl.enabled and simulation.enabled
+            assert rl.enabled and simulation.enabled
             if tab == "simulation":
                 assert rl.tabs.value == "simulation"
                 await user.should_see("대전 전체 보기")
                 await user.should_see("하루 불러오기")
                 await user.should_see("타슈 실제 운행 이력")
                 await user.should_not_see("정책 비교 실행")
+                await user.should_see("마일리지 검증")
                 await user.should_not_see("서울 전체 보기")
             else:
-                assert rl.tabs.value == "catalog"
+                assert rl.tabs.value == "rl"
+                await user.should_see("대전 전역", retries=100)
+                await user.should_see("모의 초기값")
+                assert set(policy.options) == {"E"}
+                assert start.value == "2026-05-03"
                 user.find(kind=ui.tab, content="시뮬레이션").click()
                 await user.should_see(marker="map-daejeon")
                 await user.should_not_see(marker="map-seoul")

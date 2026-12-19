@@ -49,7 +49,13 @@ def run(tmp_path, monkeypatch):
 
 
 def environment(
-    space=ActionSpace.MILEAGE, *, center="C", limit=4, holidays=(DAY,), rider=None
+    space=ActionSpace.MILEAGE,
+    *,
+    center="C",
+    limit=4,
+    holidays=(DAY,),
+    rider=None,
+    history=None,
 ):
     def build(day, seed):
         at = datetime.combine(day, datetime.min.time(), timezone(timedelta(hours=9)))
@@ -61,7 +67,7 @@ def environment(
             True,
             pending_delivery=0,
             pending_pickup=0,
-            usage_history=(Usage(0, 0),) * 6,
+            usage_history=(Usage(0, 0),) * 6 if history is None else history,
         )
         other = replace(station, station_no="B", inventory=16, center_id="D")
         snapshot = NetworkSnapshot(
@@ -87,6 +93,21 @@ def environment(
         max_steps=limit,
         holidays=holidays,
     )
+
+
+def test_waits_for_first_active_station_before_saving(run):
+    def sparse():
+        return environment(limit=10, history=(Usage(),) * 6)
+
+    updates = []
+    args = {"settings": SETTINGS, "checkpoint": run, "on_update": updates.append}
+    with pytest.raises(ValueError, match="학습 구간"):
+        train_mileage(sparse(), steps=5, **args)
+    assert not updates and not list(ROOT.glob("step-*"))
+    _, reports = train_mileage(sparse(), steps=9, **args)
+    assert updates == [reports[-1]]
+    assert len(list(ROOT.glob("step-*"))) == 1
+    assert sum(r.steps for r in reports) == 9
 
 
 @pytest.mark.parametrize(

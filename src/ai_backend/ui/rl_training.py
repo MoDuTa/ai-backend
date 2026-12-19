@@ -196,7 +196,8 @@ def train_region(drive, request, report, stop):
 
     def update(row):
         nonlocal saved_steps
-        saved_steps += row.steps
+        # 첫 행동 전에는 저장을 미루므로 이번 저장에 여러 갱신이 포함될 수 있다.
+        saved_steps = collected
         report(
             saved=saved_steps,
             mean_reward=row.seoul.score() / row.steps,

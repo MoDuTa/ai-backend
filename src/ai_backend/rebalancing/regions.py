@@ -7,7 +7,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ai_backend.features.regions import REGION_ID, SEOUL
+from ai_backend.features.regions import DAEJEON, REGION_ID, SEOUL
 
 if TYPE_CHECKING:
     from .adapters.base import CityDay
@@ -44,6 +44,13 @@ def _seoul_inputs() -> RegionalInputs:
     )
 
 
+def _daejeon_inputs() -> RegionalInputs:
+    from .adapters.daejeon import load_experiment_day
+    from .adapters.daejeon_average import AVERAGE_VERSION, load_daejeon_average
+
+    return RegionalInputs(load_experiment_day, load_daejeon_average, AVERAGE_VERSION)
+
+
 @dataclass(frozen=True)
 class Region:
     id: str
@@ -51,6 +58,8 @@ class Region:
     input_version: str
     centers: int
     inputs: Callable[[], RegionalInputs]
+    mileage_only: bool = False
+    assumptions: str = ""
 
     def __post_init__(self):
         if not REGION_ID.fullmatch(self.id) or self.centers < 1:
@@ -87,7 +96,20 @@ class Region:
 
 
 # 보유 데이터 목록에 표시되는 것과 강화학습 지원 여부는 별개다.
-_REGIONS = {SEOUL: Region(SEOUL, "서울", "seoul-history-v1", 6, _seoul_inputs)}
+TASHU_STOCK = 5
+TASHU_RACKS = 10
+_REGIONS = {
+    SEOUL: Region(SEOUL, "서울", "seoul-history-v1", 6, _seoul_inputs),
+    DAEJEON: Region(
+        DAEJEON,
+        "대전",
+        f"tashu-v1-mock-{TASHU_STOCK}-of-{TASHU_RACKS}-racks",
+        1,
+        _daejeon_inputs,
+        mileage_only=True,
+        assumptions=f"모의 초기값 · 대여소당 자정 재고 {TASHU_STOCK}대 · 거치대 {TASHU_RACKS}개 · 반납 상한 100%",
+    ),
+}
 
 
 def supported(region: str) -> bool:

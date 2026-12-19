@@ -88,7 +88,39 @@ def test_reject_wrong_region_or_drive_before_reading_trips(
     assert not sources
 
 
+def test_tashu_uses_same_average_and_dispatch_for_mileage_comparison(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+
+    def page():
+        enter, _, _ = workspace.simulation_workspace(lambda: None)
+        enter(DAEJEON)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [mode] = user.find(kind=ui.toggle).elements
+            mode.set_value("마일리지 검증")
+            await user.should_see("대전 전역 · 모의 센터 1곳")
+            [scenario] = user.find(kind=ui.select, content="기본 시나리오").elements
+            [forecast] = user.find(kind=ui.select, content="예측기").elements
+            [interval] = user.find(kind=ui.select, content="FieldOps 배차").elements
+            assert set(scenario.options) == set("ABCE")
+            for key in "ABCE":
+                scenario.set_value(key)
+                assert forecast.value == "average" and not forecast.enabled
+                assert interval.value == (0 if key == "A" else 10)
+                assert not interval.enabled
+            mode.set_value("비교·판정")
+            await user.should_see("타슈 모의 실험")
+
+    asyncio.run(check())
+
+
 def test_daily_only_region_does_not_load_seoul_controls(tmp_path, sources, monkeypatch):
+    monkeypatch.delitem(regions._REGIONS, DAEJEON)
+
     def page():
         enter, _, _ = workspace.simulation_workspace(lambda: tmp_path)
         enter(DAEJEON)

@@ -10,7 +10,11 @@ import pytest
 
 from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing import tashu_10min
-from ai_backend.rebalancing.adapters.daejeon import audit_day, load_daejeon_day
+from ai_backend.rebalancing.adapters.daejeon import (
+    audit_day,
+    load_daejeon_day,
+    load_experiment_day,
+)
 from ai_backend.rebalancing.contracts import NetworkSnapshot, StationState
 from ai_backend.rebalancing.engine import ReturnLimit
 from ai_backend.simulation import daejeon
@@ -184,3 +188,74 @@ def test_engine_requires_explicit_inventory_and_conserves_synthetic_fleet(drive)
     assert replay(drive, DAY, drive / "cache", region="daejeon")["warning"]
     with pytest.raises(ValueError, match="일부 시간대"):
         load(initial)
+
+
+def test_tashu_experiment_midnight_uses_only_previous_slots(drive):
+    data = load_experiment_day(drive, DAY, drive / "cache")
+    station = data.initial.by_station["ST0002"]
+    assert (station.inventory, station.capacity) == (5, 10)
+    assert station.recent_10m.rentals == 1 and station.recent_10m.returns == 0
+    assert station.recent_30m.rentals is None
+    assert data.return_limit == ReturnLimit.RACKS
+    assert len(data.carry_in) == 2
+    assert data.engine().balance.total == 12
+
+
+def test_tashu_average_uses_only_verified_prior_month_and_keeps_station_id(drive):
+    from ai_backend.features.registry import (
+        DAEJEON_PROFILE,
+        DAEJEON_PROFILE_BASIS,
+        DAEJEON_PROFILE_WINDOWS,
+        GROUP_OUTPUT_COLUMNS,
+    )
+    from ai_backend.rebalancing.regions import get_region
+
+    area = drive / "regions/daejeon"
+    basis = (area / daejeon.STATIONS).parent.parent / "manifest.json"
+    trips = {"2026-04": "prev", "2026-05": "current"}
+    _save(basis.parent, **json.loads(basis.read_text("utf-8")), trip_checksums=trips)
+    path = area / "processed/bike/features/rental_profile_b_v2/2026-05.parquet"
+    path.parent.mkdir(parents=True)
+    values = {c: 1 for group in DAEJEON_PROFILE for c in GROUP_OUTPUT_COLUMNS[group]}
+    values.update(sample_count=3, avg_rental_10min=2.0, avg_return_10min=0.0)
+    pd.DataFrame(
+        [
+            dict(station_no="ST0002", weekday=5, slot_10min=i, **values)
+            for i in range(12)
+        ]
+    ).to_parquet(path)
+    info = {
+        "region": "daejeon",
+        "basis": DAEJEON_PROFILE_BASIS,
+        "start": "2026-04-01",
+        "end_exclusive": "2026-05-01",
+        "sources": {"2026-04.parquet": "prev"},
+        "v4_sources": {"2026-04": "prev"},
+        "sha256": checksum(path),
+    }
+
+    def save():
+        _save(
+            path.parent,
+            history_days=56,
+            basis=DAEJEON_PROFILE_BASIS,
+            complete_windows_minutes_half_open=DAEJEON_PROFILE_WINDOWS,
+            identity_sha256=checksum(area / daejeon.IDENTITY),
+            zero_rule="daejeon_v4_month_end_v1",
+            ratio_basis="estimated_slots_over_valid_slots",
+            gap_policy="known_at_month_start",
+            outputs={"2026-05": info},
+        )
+
+    save()
+    inputs = get_region("daejeon").inputs()
+    initial = inputs.load_day(drive, DAY, drive / "cache").initial
+    forecast = inputs.load_average(drive, DAY).predict(initial, full_plan=True)
+    assert set(forecast) == {"ST0002"}
+    assert forecast["ST0002"].first_30m.rentals == 6
+    assert forecast["ST0002"].next_30m.returns == 0
+    assert forecast["ST0002"].last_60m.rentals == 12
+    info["end_exclusive"] = "2026-05-02"
+    save()
+    with pytest.raises(ValueError, match="선행 56일"):
+        inputs.load_average(drive, DAY)

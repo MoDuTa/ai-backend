@@ -113,6 +113,8 @@ def run_batch(
     if test_days and max(days) >= min(test_days):
         raise ValueError("최종 시험일은 검증일 이후로 분리하세요.")
     area = get_region(region)
+    if area.mileage_only:
+        raise ValueError("대전은 A~G 일괄 실험 대신 마일리지 하루 검증을 사용하세요.")
     inputs = area.inputs()
     if _trial and _trial.region != region:
         raise ValueError("최종 시험 후보 지역이 다릅니다.")

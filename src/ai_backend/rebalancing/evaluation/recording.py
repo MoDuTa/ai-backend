@@ -307,7 +307,7 @@ def read_replay(key, region=SEOUL):
             budget_label += (
                 f" · 지급 가능액 부족 {budget['offer_unavailable_at'][11:19]}"
             )
-    capacity = _return_label(meta)
+    capacity = meta.get("assumptions") or _return_label(meta)
     if "return_capacity" in report:
         capacity += f" · 거치대 초과 반납 {report['return_capacity']['accepted_above_racks']:,}건"
     return (

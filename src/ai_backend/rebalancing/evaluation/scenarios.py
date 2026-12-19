@@ -23,6 +23,13 @@ PRESETS = {
 }
 
 
+def regional_presets(area):
+    """타슈 E는 B·C와 동일한 과거 평균과 10분 규칙 배차를 사용한다."""
+    if area.mileage_only:
+        return {key: PRESETS[key] for key in "ABC"} | {"E": ("average", "E", 10)}
+    return PRESETS
+
+
 def scenario_engine(data, predictor, policy, minutes, response, limits):
     """모든 시나리오에 같은 합성 권역을 적용한다. A에서도 센터별 지표를 유지한다."""
     common = {

@@ -76,6 +76,11 @@ def compare_replays(left, right, region=SEOUL):
     first, second = a[0], b[0]
     if any(first[k] != second[k] for k in ("day", "seed", "intercept", "budget")):
         raise ValueError("날짜·시민 시드·반응 강도·예산이 같은 기록을 선택하세요.")
+    if get_region(region).mileage_only and any(
+        first.get(k) != second.get(k)
+        for k in ("input_version", "mapping_version", "assumptions", "forecast")
+    ):
+        raise ValueError("타슈 초기 조건 또는 수요 예측 입력이 다릅니다.")
     sig1, sig2 = first["signature"], second["signature"]
     # 반납 상한이 기록되지 않은 이전 실행은 거치대 100%에서 반납을 막았다.
     if sig1.get("return_limit", "100%") != sig2.get("return_limit", "100%"):

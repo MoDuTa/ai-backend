@@ -18,7 +18,7 @@ from .day import run_day
 from .dispatch import mock_network
 from .holdout import check_unused
 from .recording import Recorder, publish, root
-from .scenarios import PRESETS, scenario_engine
+from .scenarios import regional_presets, scenario_engine
 
 
 @dataclass(frozen=True)
@@ -33,9 +33,15 @@ class Settings:
     region: str = SEOUL
 
     def __post_init__(self):
-        get_region(self.region)
-        if self.preset not in PRESETS or self.predictor not in ("average", "model-c"):
+        area = get_region(self.region)
+        presets = regional_presets(area)
+        if self.preset not in presets or self.predictor not in ("average", "model-c"):
             raise ValueError("기본 시나리오와 예측기를 확인하세요.")
+        predictor, _, minutes = presets[self.preset]
+        if area.mileage_only and (self.predictor, self.minutes) != (predictor, minutes):
+            raise ValueError(
+                "대전은 과거 평균과 시나리오별 고정 배차 주기를 사용합니다."
+            )
         if self.minutes not in (0, 5, 10) or self.preset == "F" and self.minutes != 10:
             raise ValueError("공동 정책 F는 10분 배차가 필요합니다.")
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
@@ -44,8 +50,12 @@ class Settings:
         experiment_limits(self.budget)
 
     @property
+    def preset_config(self):
+        return regional_presets(get_region(self.region))[self.preset]
+
+    @property
     def label(self):
-        predictor, _, minutes = PRESETS[self.preset]
+        predictor, _, minutes = self.preset_config
         changed = (self.predictor, self.minutes, self.intercept, self.budget) != (
             predictor,
             minutes,
@@ -56,7 +66,7 @@ class Settings:
 
 
 def _policy(settings, checkpoint):
-    kind = PRESETS[settings.preset][1]
+    kind = settings.preset_config[1]
     if kind in ("none", "rule"):
         return (NoMileage() if kind == "none" else ForecastMileage()), {"kind": kind}
     if not checkpoint:
@@ -68,6 +78,13 @@ def _policy(settings, checkpoint):
     spec = record["spec"]
     if spec["policy"]["policy"] != kind or record["sha256"]["policy.pt"] != checksum:
         raise ValueError("선택한 정책의 종류 또는 저장 판본이 다릅니다.")
+    area = get_region(settings.region)
+    if area.mileage_only and (
+        spec.get("input_version") != area.input_version
+        or spec.get("mapping_version") != area.mapping_version
+        or spec.get("predictor_version") != area.inputs().average_version
+    ):
+        raise ValueError("학습과 검증의 지역 입력 또는 예측기 판본이 다릅니다.")
     days = spec["inputs"]["days"]
     if max(days) >= settings.day.isoformat():
         raise ValueError("정책 학습일 이후의 날짜를 선택하세요.")
@@ -149,6 +166,9 @@ def validate_day(
             "code_sha256": code_hash(),
             "ortools": ortools.__version__,
             "inputs": data.summary(),
+            "input_version": area.input_version,
+            "assumptions": area.assumptions,
+            "mapping_version": area.mapping_version,
             "signature": engine.input_signature(),
         }
         stage = Path(tmp) / "recording"

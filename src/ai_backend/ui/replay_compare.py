@@ -10,6 +10,7 @@ from ai_backend.rebalancing.evaluation.replay_comparison import (
     compare_replays,
     improvement,
 )
+from ai_backend.rebalancing.regions import get_region
 
 CHECKS = {
     "fewer_failures": "첫 실패 감소",
@@ -201,6 +202,7 @@ def _decision(entry):
 
 
 def comparison_workspace(mode, city, renderer, colors):
+    mileage_only = get_region(city.region).mileage_only
     playing = busy = False
     maps = []
     records = {}
@@ -249,11 +251,13 @@ def comparison_workspace(mode, city, renderer, colors):
         try:
             options, errors = saved_options(city.region)
             keys = list(options)
+            baseline, candidate = ("C", "E") if mileage_only else ("E", "F")
             first = next(
-                (k for k in keys if " · E · " in options[k]), next(iter(keys), None)
+                (k for k in keys if f" · {baseline} · " in options[k]),
+                next(iter(keys), None),
             )
             second = next(
-                (k for k in keys if k != first and " · F · " in options[k]),
+                (k for k in keys if k != first and f" · {candidate} · " in options[k]),
                 next((k for k in keys if k != first), None),
             )
             for control, default in ((left, first), (right, second)):
@@ -262,6 +266,9 @@ def comparison_workspace(mode, city, renderer, colors):
                     value=control.value if control.value in options else default,
                 )
             load.set_enabled(len(keys) > 1)
+            if mileage_only:
+                status.set_text(f"하루 기록 {len(keys)}건 · 읽기 오류 {errors}건")
+                return
             entries, invalid = history(city.region)
             records.clear()
             records.update({e["run_id"]: e for e in entries})
@@ -431,15 +438,20 @@ def comparison_workspace(mode, city, renderer, colors):
             refresh_button = ui.button("새로고침", on_click=refresh).props("outline")
         status = ui.label().classes("subtle").props('role="status"')
         body = ui.column().classes("w-full gap-3")
-    with ui.column().classes("dashboard-card w-full"):
-        ui.label("시연 판정 · A~G 일괄 결과").classes("text-lg font-bold")
+    if mileage_only:
         ui.label(
-            "하루 지도 비교는 참고용입니다. 검증 후보는 동일 조건의 일괄 실험에서 E 대비 F로 판정합니다."
+            "같은 날짜의 타슈 모의 실험을 비교합니다. 대전 실측 재고와 정책 효과는 확인되지 않았습니다."
         ).classes("subtle")
-        batch = ui.select(
-            {}, label="일괄 검증 또는 최종 시험", on_change=show_decision
-        ).classes("w-full")
-        verdict = ui.column().classes("w-full gap-2")
+    else:
+        with ui.column().classes("dashboard-card w-full"):
+            ui.label("시연 판정 · A~G 일괄 결과").classes("text-lg font-bold")
+            ui.label(
+                "하루 지도 비교는 참고용입니다. 검증 후보는 동일 조건의 일괄 실험에서 E 대비 F로 판정합니다."
+            ).classes("subtle")
+            batch = ui.select(
+                {}, label="일괄 검증 또는 최종 시험", on_change=show_decision
+            ).classes("w-full")
+            verdict = ui.column().classes("w-full gap-2")
     mode.on_value_change(enter)
     ui.timer(0.6, tick)
     return pause

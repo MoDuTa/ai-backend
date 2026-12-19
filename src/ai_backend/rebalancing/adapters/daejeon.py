@@ -13,8 +13,9 @@ from ai_backend.core.settings import SIMULATION_CACHE
 from ai_backend.features.regions import regional_output
 from ai_backend.simulation import DAY, EPOCH, daejeon
 
-from ..contracts import NetworkSnapshot
+from ..contracts import NetworkSnapshot, StationState, Usage
 from ..engine import ReturnLimit, Trip
+from ..regions import TASHU_RACKS, TASHU_STOCK
 from .base import CityDay
 
 KST = timezone(timedelta(hours=9))
@@ -40,6 +41,46 @@ def _rides(frame, points, day):
     return tuple(trips), tuple(carry), int((~linked).sum())
 
 
+def _previous_hour(drive: Path, day: date) -> dict[str, tuple[Usage, ...]]:
+    """자정 이전 6칸만 사용한다. 기록이 없는 칸은 관측 0건으로 채우지 않는다."""
+    table = daejeon.monthly_counts(drive, day - timedelta(days=1))
+    end = pd.Timestamp(day)
+    start = end - pd.Timedelta(hours=1)
+    rows = table.loc[table.bucket_start_kst.between(start, end, inclusive="left")]
+    slots = {}
+    for row in rows.itertuples(index=False):
+        at = row.bucket_start_kst
+        if at != at.floor("10min"):
+            raise ValueError("타슈 직전 실적의 10분 경계를 확인하세요.")
+        index = int((at - start).total_seconds() // 600)
+        history = slots.setdefault(row.station_no, [Usage()] * 6)
+        if history[index].rentals is not None:
+            raise ValueError("타슈 직전 실적에 중복된 구간이 있습니다.")
+        history[index] = Usage(int(row.rental_count), int(row.return_count))
+    return {key: tuple(values) for key, values in slots.items()}
+
+
+def load_experiment_day(drive: Path, day: date, cache: Path) -> CityDay:
+    """타슈 정책 실험 전용 초기 상태. 전날 출발한 자전거는 별도 이동 수량으로 센다."""
+    snapshot, points = daejeon.stations(drive, day)
+    recent = _previous_hour(drive, day)
+    initial = NetworkSnapshot(
+        datetime.combine(day, time(), KST),
+        tuple(
+            StationState(
+                key,
+                None,
+                TASHU_RACKS,
+                TASHU_STOCK,
+                True,
+                usage_history=recent.get(key, (Usage(),) * 6),
+            )
+            for key in sorted(points.index)
+        ),
+    )
+    return _build_day(drive, day, cache, initial, ReturnLimit.RACKS, snapshot, points)
+
+
 def load_daejeon_day(
     drive: Path,
     day: date,
@@ -54,6 +95,10 @@ def load_daejeon_day(
     ):
         raise ValueError("타슈 초기 상태는 재생일 자정이어야 합니다.")
     snapshot, points = daejeon.stations(drive, day)
+    return _build_day(drive, day, cache, initial, return_limit, snapshot, points)
+
+
+def _build_day(drive, day, cache, initial, return_limit, snapshot, points):
     if set(initial.by_station) != set(points.index):
         raise ValueError("타슈 초기 상태와 전월 기준판의 대여소가 다릅니다.")
     if any(s.capacity <= 0 or s.inventory is None for s in initial.stations):
@@ -62,6 +107,8 @@ def load_daejeon_day(
     if frame.attrs.get("warning"):
         raise ValueError(frame.attrs["warning"])
     trips, carry, excluded = _rides(frame, points, day)
+    if not trips:
+        raise ValueError("기준판과 연결되는 당일 타슈 운행이 없습니다.")
     return CityDay(
         basis_month=snapshot.basis_date.strftime("%Y-%m"),
         initial=initial,

@@ -63,6 +63,8 @@ def _details(saved: SavedRun):
         f"학습률 {spec['ppo']['learning_rate']}  ·  예측기 {spec['predictor_version']}  ·  센터 {spec['mapping_version']}"
     ).classes("subtle")
     ui.label(saved.budget_label).classes("subtle")
+    if spec.get("assumptions"):
+        ui.label(spec["assumptions"]).classes("subtle")
     with ui.expansion("실행 ID와 판본 확인", icon="fingerprint").classes("w-full"):
         for key, value in (
             ("실행", saved.run_id),
@@ -80,6 +82,7 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
     last_status = None
     last_saved = None
     displayed_region = None
+    drafts = {}
     revision = 0
 
     def local_status():
@@ -197,8 +200,28 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
         region = get_region_id()
         if not supported(region):
             return
+        area = get_region(region)
         if displayed_region != region:
+            if displayed_region is not None:
+                drafts[displayed_region] = tuple(field.value for field in fields)
             displayed_region = region
+            day = "2026-05-04" if area.mileage_only else "2025-02-12"
+            values = drafts.get(region, ("E", day, day, 42, 288, DEFAULT_DAILY_BUDGET))
+            policy.set_options(
+                {"E": POLICIES["E"]} if area.mileage_only else POLICIES, value=values[0]
+            )
+            for field, value in zip(fields[1:], values[1:], strict=True):
+                field.set_value(value)
+            policy_hint.set_text(
+                "대전은 E로 마일리지를 결정하고 10분마다 규칙으로 배차합니다."
+                if area.mileage_only
+                else "E는 마일리지를 결정하고 트럭 배차를 규칙에 맡깁니다. F는 트럭 개입률도 결정합니다."
+            )
+            assumptions.set_text(area.assumptions)
+            assumptions.set_visibility(bool(area.assumptions))
+            forecast_hint.set_text(
+                f"과거 평균 수요 · 모의 센터 {area.centers}곳 · 센터별 트럭 1대 · 공휴일 미반영"
+            )
             last_status = last_saved = None
             runs.clear()
             picker.set_options({}, value=None)
@@ -212,7 +235,7 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
             timestamp.set_text("관측 대기")
             for field in (active, missing, reward, mean):
                 field.set_text("—")
-        badge.set_text(f"{get_region(region).label} 전역")
+        badge.set_text(f"{area.label} 전역")
         try:
             result = await run.io_bound(list_runs, region)
             if result is None:
@@ -303,9 +326,8 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
                     .props("no-caps unelevated")
                     .classes("w-full")
                 )
-                ui.label(
-                    "E는 마일리지를 결정하고 트럭 배차를 규칙에 맡깁니다. F는 트럭 개입률도 결정합니다."
-                ).classes("subtle")
+                policy_hint = ui.label().classes("subtle")
+                assumptions = ui.label().classes("text-amber-900 font-semibold")
                 with ui.element("div").classes("period-form"):
                     first = ui.input("학습 시작일", value="2025-02-12").props(
                         "type=date outlined dense"
@@ -330,9 +352,7 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
                 ui.label(
                     "10분마다 결정 · 하루 144단계 · 288단계마다 저장 · 마지막 구간도 저장"
                 ).classes("text-sm font-medium")
-                ui.label(
-                    "과거 평균 수요 · 모의 센터 6곳 · 센터별 트럭 1대 · 공휴일 미반영"
-                ).classes("subtle")
+                forecast_hint = ui.label().classes("subtle")
                 start = ui.button(
                     "새 정책 학습", icon="play_arrow", on_click=lambda: begin()
                 ).props("unelevated no-caps")
