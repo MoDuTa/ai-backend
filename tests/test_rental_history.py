@@ -946,3 +946,52 @@ def test_replacement_before_marker_does_not_acknowledge_other_snapshot(
     retry = tmp_path / "retry.json"
     assert realtime.collect_plan(*args, retry)
     assert json.loads(retry.read_bytes())["invalid_rows"] == 2
+
+
+@pytest.mark.parametrize(("budget", "calls"), [(2, 1), (8, 2), (4, 1)])
+def test_deadline_does_not_spend_backfill_slot(tmp_path, monkeypatch, budget, calls):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import rental_backfill
+
+    now, plan = backfill_plan()
+    raw = tmp_path / "raw"
+    args = ("rental_history", now, raw, set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args, tmp_path / "original.json")
+    retry = list(rental_backfill.variants(plan[0][0]))[1]
+    clock = 0
+    requests = 0
+
+    def wait(delay):
+        nonlocal clock
+        # 별도 사례로 대기 도중 회차 마감이 지난 상황도 재현한다.
+        clock += delay if budget != 4 else budget
+
+    def invalid(*_):
+        nonlocal requests
+        requests += 1
+        return response([None, None])
+
+    monkeypatch.setattr(realtime, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(trips, "fetch", invalid)
+    for index in range(2):
+        requests = 0
+        summary = tmp_path / f"retry-{index}.json"
+        assert not realtime.collect_plan(
+            *args, summary, until=clock + budget, sleep=wait
+        )
+        assert requests == calls
+        info = json.loads(summary.read_bytes())
+        assert info["failed"][0]["key"] == retry
+        assert info["failed"][0]["retry_incomplete"] is True
+        assert info["invalid_rows"] == 2 and info["backfill_files"] == 1
+        assert not info["deferred"] and not info["failed_versions"]
+        assert not list(rental_backfill.receipt_states(info))
+        assert not (
+            tmp_path / "raw.receipts" / rental_backfill.marker(retry, "failed")
+        ).exists()
+
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    assert realtime.collect_plan(*args, tmp_path / "ok.json")
+    assert (raw / retry).is_file()

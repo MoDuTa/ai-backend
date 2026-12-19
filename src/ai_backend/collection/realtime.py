@@ -285,23 +285,27 @@ def collect_plan(
                     if isinstance(error, SourceError)
                     else type(error).__name__
                 )
+                if attempt < len(delays):
+                    delay = delays[attempt]
+                    if (
+                        deadline is None
+                        or clock() + timedelta(seconds=delay) < deadline
+                    ) and (until is None or time.monotonic() + delay < until):
+                        sleep(delay)
+                        if until is None or time.monotonic() < until:
+                            retries[key] = attempt + 1
+                            continue
+                # 실패는 보고하되 회차 마감으로 재시도를 다 쓰지 못한 보완은 다음에 이어 간다.
+                failure = {"key": key, "error": reason}
                 if (
-                    attempt == len(delays)
-                    or (
-                        deadline is not None
-                        and clock() + timedelta(seconds=delays[attempt]) >= deadline
-                    )
-                    or (
-                        until is not None
-                        and time.monotonic() + delays[attempt] >= until
-                    )
+                    kind == "rental_history"
+                    and "/backfill-" in key
+                    and attempt < len(delays)
                 ):
-                    # 재시도 도중의 제외 건수는 중복 집계하지 않는다.
-                    if isinstance(error, NoValidTrips):
-                        rental_quality[key] = error.quality
-                    return {"key": key, "error": reason}
-                sleep(delays[attempt])
-                retries[key] = attempt + 1
+                    failure["retry_incomplete"] = True
+                if isinstance(error, NoValidTrips):
+                    rental_quality[key] = error.quality
+                return failure
 
     def run_item(item):
         # 스레드 풀에 이미 들어간 대기 항목도 실제 시작 직전에 검사한다.
@@ -328,9 +332,9 @@ def collect_plan(
         # 시간대별 집계에는 원본 행 없이 고정된 사유 코드와 건수만 넣는다.
         versions.update({k: written_versions[output / k] for k in rental_counts})
         summary["failed_versions"] = {
-            item["key"]: attempts[item["key"]]
-            for item in failed
-            if item["key"] in attempts
+            key: attempts[key]
+            for key in rental_backfill.exhausted_retries(failed)
+            if key in attempts
         }
         summary["quality_restored"] = restored
         summary["quality_unavailable"] = unavailable

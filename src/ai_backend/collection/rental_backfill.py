@@ -117,6 +117,16 @@ def failed_versions(planned, versions, known):
     }
 
 
+def exhausted_retries(errors):
+    """실패 보고서 복구와 Drive 게시에 같은 보완 횟수 차감 기준을 적용한다."""
+    for error in errors:
+        if not isinstance(error, dict) or error.get("retry_incomplete"):
+            continue
+        key = error.get("key")
+        if isinstance(key, str) and "/backfill-" in key:
+            yield key
+
+
 def recover_failures(output, day, attempts, known):
     # 실패 보고서 저장과 상태 기록 사이에 종료된 경우에도 같은 보완 횟수를 다시 쓰지 않는다.
     missing = {
@@ -138,13 +148,8 @@ def recover_failures(output, day, attempts, known):
         errors = report.get("failed")
         if not isinstance(recorded, dict) or not isinstance(errors, list):
             continue
-        for error in errors:
-            key = error.get("key") if isinstance(error, dict) else None
-            if (
-                isinstance(key, str)
-                and key in missing
-                and recorded.get(key) == attempts[key]
-            ):
+        for key in exhausted_retries(errors):
+            if key in missing and recorded.get(key) == attempts[key]:
                 known.add(marker(key, "failed"))
                 missing.remove(key)
         if not missing:
@@ -242,9 +247,8 @@ def receipt_states(summary):
     for key in summary.get("quality_legacy", []):
         if key in summary.get("quality_unavailable", []) and key not in failed:
             yield key, "reported"
-    for key in failed:
-        if "/backfill-" in key:
-            yield key, "failed"
+    for key in exhausted_retries(summary.get("failed", [])):
+        yield key, "failed"
 
 
 def confirmed_receipts(root, summary):
@@ -275,7 +279,7 @@ def write_marker(root, key, state, output=None, digest=None):
 
 
 def retry_plan(planned, existing):
-    """실패한 보완 요청도 한 회로 센다. 시간 부족으로 미시도한 요청은 남겨 둔다."""
+    """회차 내 재시도까지 소진한 보완 실패만 차감한다."""
 
     for key, read in planned:
         if "/backfill/" not in key or key not in existing:
