@@ -224,6 +224,8 @@ def test_saved_files_show_quality_warnings():
     detail = _row(record)
     assert detail["collection"] == "성공 · 품질 확인"
     assert "제외 2건 · 중복 3건 · 총건수 변동 1회" in detail["coverage"]
+    record["collection_summary"]["quality_unavailable"] = 2
+    assert "제외 2건" in _row(record)["coverage"]
 
     async def check():
         page = partial(
@@ -233,5 +235,22 @@ def test_saved_files_show_quality_warnings():
             await user.open("/")
             await user.should_see("세 시간대 파일 확보")
             await user.should_see("제외·중복·총건수 변동 발생 · 00:00")
+            await user.should_see("원본 품질 미확인 · 00:00")
 
     asyncio.run(check())
+
+
+def test_unavailable_quality_distinguished_from_zero_and_failure():
+    from ai_backend.ui.collection_workspace import _row
+
+    summary = {"recent_files": 3, "written": 3, "invalid_rows": 0}
+    record = {"kind": "rental_history", "collection": "success", "collection_summary": summary}
+    assert _row(record)["collection"] == "성공"
+    for value in (0, [], 2, ["private/a", "private/b"]):
+        summary["quality_unavailable"] = value
+        detail = _row(record)
+        assert detail["collection"] == ("성공 · 품질 미확인" if value else "성공")
+        assert ("품질 미확인 2개" in detail["coverage"]) == bool(value)
+        assert "private" not in detail["coverage"]
+    summary["failed"] = 1
+    assert _row(record)["collection"] == "부분 성공"

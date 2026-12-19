@@ -173,6 +173,7 @@ def test_rental_summary_survives_republish_without_raw_trip_fields(tmp_path):
                     "recent_files": 2,
                     "recent_rows": 123,
                     "rental_quality": {"private": {"bike_id": "private"}},
+                    "quality_unavailable": ["private/a", "private/b"],
                     "invalid_rows": 5,
                     "duplicate_rows": 4,
                     "return_conflicts": 1,
@@ -213,7 +214,8 @@ def test_rental_summary_survives_republish_without_raw_trip_fields(tmp_path):
         counts["backfill_rows"],
         counts["failed"],
         counts["deferred"],
-    ) == (2, 123, 24, 400, 1, 1)
+        counts["quality_unavailable"],
+    ) == (2, 123, 24, 400, 1, 1, 2)
     assert "rental_quality" not in counts
     assert (
         counts["invalid_rows"],
