@@ -94,6 +94,9 @@ def run_day(
     controls = Counter()
     reward_steps = []
     station_failures = Counter()
+    overflow_returns = Counter()
+    over_rack_slots = 0
+    excess_bike_slots = 0
     attempts = {key: Counter() for key in start.by_station} if include_stations else {}
     ready = sum(
         s.operating and s.inventory is not None and s.capacity > 0
@@ -116,6 +119,16 @@ def run_day(
         planning += planned - before
         execution += perf_counter() - planned
         observation = plan.decision.observation
+        # 매 구간 시작 시각의 관측치다. 성공한 초과 반납 건수와 지속시간 표본을 구분한다.
+        for station in observation.snapshot.stations:
+            if (
+                station.operating
+                and station.capacity > 0
+                and station.inventory is not None
+                and station.inventory > station.capacity
+            ):
+                over_rack_slots += 1
+                excess_bike_slots += station.inventory - station.capacity
         controls["forecasts"] += len(observation.projections)
         controls["with_range"] += len(
             observation.projections.keys() & observation.ranges.keys()
@@ -148,6 +161,12 @@ def run_day(
                 duration = min(choice.alternative.delay, midnight - choice.at)
                 counts["detour_seconds"] += duration.total_seconds()
         for event in result.events:
+            if (
+                event.kind is EventKind.RETURN
+                and event.outcome is Outcome.APPLIED
+                and event.after > start.by_station[event.station_no].capacity
+            ):
+                overflow_returns["retry" if event.retry else "first"] += 1
             if include_stations and event.kind is not EventKind.TRUCK:
                 key = event.kind.name.lower() + ("_retry" if event.retry else "")
                 row = attempts[event.station_no]
@@ -210,6 +229,14 @@ def run_day(
         },
         "first_rental": _attempts(rentals),
         "first_return": _attempts(returns),
+        "return_capacity": {
+            "limit": engine.return_limit.value,
+            "accepted_above_racks": overflow_returns.total(),
+            "first_above_racks": overflow_returns["first"],
+            "retry_above_racks": overflow_returns["retry"],
+            "over_rack_station_slots": over_rack_slots,
+            "excess_bike_slots": excess_bike_slots,
+        },
         "rental_retry": _attempts(rental_retry),
         "retry": _attempts(retry),
         "mileage": {

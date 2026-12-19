@@ -65,6 +65,7 @@ def _costs(report):
         "points": report["mileage"]["approved_points"],
         "detour": score["detour_minutes"],
         "moves": sum(report["citizens"][k]["completed"] for k in DIRECTIONS),
+        "above_racks": report.get("return_capacity", {}).get("accepted_above_racks"),
     }
 
 
@@ -76,6 +77,9 @@ def compare_replays(left, right, region=SEOUL):
     if any(first[k] != second[k] for k in ("day", "seed", "intercept", "budget")):
         raise ValueError("날짜·시민 시드·반응 강도·예산이 같은 기록을 선택하세요.")
     sig1, sig2 = first["signature"], second["signature"]
+    # 반납 상한이 기록되지 않은 이전 실행은 거치대 100%에서 반납을 막았다.
+    if sig1.get("return_limit", "100%") != sig2.get("return_limit", "100%"):
+        raise ValueError("시민 반납 상한이 다른 기록은 정책 효과를 비교할 수 없습니다.")
     fields = (
         "trips_sha256",
         "carry_in_sha256",

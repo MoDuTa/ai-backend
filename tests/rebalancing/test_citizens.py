@@ -16,6 +16,7 @@ from ai_backend.rebalancing.engine import (
     CitizenResponse,
     EventKind,
     Outcome,
+    ReturnLimit,
     ReturnOption,
     SimulationEngine,
     Trip,
@@ -69,6 +70,25 @@ def test_probability_and_common_random_numbers(a, expected):
     assert value != response.draw(AT, "ride", EventKind.RETURN)
     assert value != response.draw(AT + timedelta(days=1), "ride", EventKind.RENTAL)
     assert value != CitizenResponse(seed=43).draw(AT, "ride", EventKind.RENTAL)
+
+
+def test_limit_applies_to_mileage_candidates_and_free_retry():
+    sim = SimulationEngine(
+        city(D=3),
+        [RIDE],
+        response=YES,
+        return_options=NEAR,
+        return_limit=ReturnLimit.DOUBLE,
+    )
+    result = sim.step({"D": RETURN})
+    assert result.choices[0].accepted and result.snapshot.by_station["D"].inventory == 4
+    retry = SimulationEngine(
+        city(B=6, D=3), [RIDE], return_options=NEAR, return_limit=ReturnLimit.DOUBLE
+    )
+    report = run_day(retry, mock=False)
+    assert report["first_return"]["failures"] == 1
+    assert report["return_capacity"]["retry_above_racks"] == 1
+    assert not report["balance_error"]
 
 
 def test_disabled_free_search_does_not_disable_offers_or_require_neighbor_observation():

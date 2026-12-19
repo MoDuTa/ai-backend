@@ -91,6 +91,8 @@ def test_seven_cases_share_state_and_reuse_e():
     assert runs["D"]["mileage"]["approved_points"] == 100
     assert runs["C"]["mileage"]["approved_points"] == 0
     row = summarize_case(case, 4)
+    assert row["return_limit"] == "100%"
+    assert row["totals"]["A"]["accepted_above_racks"] == 0
     assert row["totals"]["A"]["rental"] == 1
     assert runs["A"]["station_attempts"]["A"]["return_failure_rate"] is None
     assert runs["A"]["by_district"]["동"]["rental_failure_rate"] == 0
@@ -164,6 +166,8 @@ def test_weighted_seed_ranges_and_complete_grid():
     assert report["training_seed_ranges"]["G-E"]["failures"] == [0, 0]
     assert report["by_date"]["b"]["differences"]["F-E"]["failures"] == -4
     assert report["decision"]["verdict"] == "통과"
+    with pytest.raises(ValueError, match="반납 상한"):
+        compare([{**rows[0], "return_limit": "unlimited"}, *rows[1:]], budget=10)
     for invalid in ([], rows[:-1], rows + [rows[0]]):
         with pytest.raises(ValueError):
             compare(invalid, budget=10)

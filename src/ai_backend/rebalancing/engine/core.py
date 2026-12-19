@@ -23,7 +23,7 @@ from .citizens import CitizenChoice, CitizenResponse, ReturnOption
 from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider
 from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
-from .network import EMPTY_WORK, Interval, with_work
+from .network import EMPTY_WORK, Interval, ReturnLimit, with_work
 from .rewards import StepReward, score_interval
 
 STEP = timedelta(minutes=10)
@@ -100,7 +100,9 @@ class SimulationEngine:
         rider_ids: Mapping[str, str] | None = None,
         mileage_seed: int = 0,
         midpoint_dispatch: bool = False,
+        return_limit: ReturnLimit = ReturnLimit.RACKS,
     ) -> None:
+        self._return_limit = ReturnLimit(return_limit)
         if midpoint_dispatch and vehicles is None:
             raise ValueError("5분 점검에는 실제 차량 배차 모듈이 필요합니다.")
         self._midpoint_dispatch = midpoint_dispatch
@@ -170,6 +172,10 @@ class SimulationEngine:
         self._plan: StepPlan | None = None
 
     @property
+    def return_limit(self) -> ReturnLimit:
+        return self._return_limit
+
+    @property
     def snapshot(self) -> NetworkSnapshot:
         return self._snapshot
 
@@ -201,6 +207,7 @@ class SimulationEngine:
             "initial_forecast_sha256": digest(sorted(observation.forecasts.items())),
             "initial_ranges_sha256": digest(sorted(observation.ranges.items())),
             "inventory": [self._planner.safety_stock, self._planner.spare_capacity],
+            "return_limit": self.return_limit.value,
             "citizen_intercept": self._fleet.response.intercept,
             "citizen_seed": self._fleet.response.seed,
             "ledger_sha256": self._ledger.input_digest(),
@@ -307,7 +314,7 @@ class SimulationEngine:
             raise ConservationError("수량 불일치로 중단한 실행입니다.")
         plan = self.plan(actions)
         stop = self.snapshot.at + STEP
-        interval = Interval(self.snapshot)
+        interval = Interval(self.snapshot, self.return_limit)
         results = []
         choices = []
         payments = []

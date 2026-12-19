@@ -15,7 +15,7 @@ from ai_backend.rebalancing.contracts import (
     StationState,
     Usage,
 )
-from ai_backend.rebalancing.engine import Trip
+from ai_backend.rebalancing.engine import ReturnLimit, Trip
 from ai_backend.simulation.seoul import DAY, EPOCH, INVENTORY, daily_trips
 
 from .base import CityDay as SeoulDay
@@ -269,4 +269,6 @@ def load_seoul_day(
         affected,
         missing_months,
         points["district"].dropna().to_dict() if "district" in points else {},
+        # 서울의 자정 실측에도 거치대 수 초과 재고가 있다. 물리적 반납 상한은 미확인이다.
+        return_limit=ReturnLimit.UNLIMITED,
     )

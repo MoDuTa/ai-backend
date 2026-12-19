@@ -56,6 +56,27 @@ def test_incompatible_replay_rejected(monkeypatch):
         rc.compare_replays("a", "b")
 
 
+def test_legacy_replay_has_a_hard_rack_limit(monkeypatch):
+    def read(key, region):
+        signature = {} if key == "old" else {"return_limit": "unlimited"}
+        return (
+            {
+                "day": "2025-07-02",
+                "seed": 1,
+                "intercept": -1.5,
+                "budget": 100,
+                "signature": signature,
+            },
+            None,
+            None,
+            None,
+        )
+
+    monkeypatch.setattr(rc, "read_replay", read)
+    with pytest.raises(ValueError, match="반납 상한"):
+        rc.compare_replays("old", "new")
+
+
 @pytest.fixture
 def candidate(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)

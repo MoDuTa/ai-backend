@@ -7,7 +7,7 @@ import numpy as np
 from sklearn.neighbors import BallTree
 
 from ..contracts import NetworkSnapshot
-from ..engine import ReturnOption, SimulationEngine, Trip
+from ..engine import ReturnLimit, ReturnOption, SimulationEngine, Trip
 from ..engine.citizens import RADIUS_M
 
 EARTH_RADIUS_M = 6_371_000
@@ -26,6 +26,7 @@ class CityDay:
     affected_trips: int
     missing_history_months: tuple[str, ...]
     districts: dict[str, str] = field(default_factory=dict)
+    return_limit: ReturnLimit = ReturnLimit.RACKS
 
     def engine(
         self, *, radius_m: float = 300, neighbor_radius_m: float = 300, **components
@@ -58,6 +59,7 @@ class CityDay:
             self.trips,
             carry_in=self.carry_in,
             external_stations=self.external,
+            return_limit=self.return_limit,
             return_options=options,
             offer_options=offers,
             **components,
@@ -69,6 +71,7 @@ class CityDay:
         return {
             "date": self.initial.at.date().isoformat(),
             "basis_month": self.basis_month,
+            "return_limit": self.return_limit.value,
             "registered": len(rows),
             "assumed_operating": sum(s.operating for s in rows),
             "initialized": len(ready),

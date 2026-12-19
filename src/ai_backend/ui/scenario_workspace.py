@@ -206,6 +206,9 @@ def scenario_workspace(get_drive, models_dir, open_saved):
             refresh_button = ui.button(
                 "모델·기록 새로고침", icon="refresh", on_click=lambda: execute(True)
             ).props("outline")
+        ui.label(
+            "서울 모의 실험은 거치대 수를 넘어도 시민 반납을 허용합니다. 반납 실패율과 거치대 초과 반납 건수를 함께 확인하세요."
+        ).classes("subtle")
         with ui.row().classes("w-full items-center"):
             preset = ui.select(LABELS, value="A", label="기본 시나리오").classes("w-60")
             day = ui.input("검증일 (KST)", value="2025-07-02").props(

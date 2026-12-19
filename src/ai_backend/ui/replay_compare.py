@@ -153,6 +153,8 @@ def _totals(groups, costs):
                 ui.label(f"개선율 {_improved(x, y)}").classes("text-sm")
     x, y = costs
     with ui.row().classes("w-full gap-x-6 text-sm"):
+        if x.get("above_racks") is not None and y.get("above_racks") is not None:
+            ui.label(f"거치대 초과 반납  {x['above_racks']:,} → {y['above_racks']:,}건")
         for key, label, unit in (
             ("points", "승인액", "P"),
             ("distance", "주행거리", "km"),
@@ -166,6 +168,11 @@ def _totals(groups, costs):
 def _decision(entry):
     decision = entry["decision"]
     delta = entry["differences"]["F-E"]
+    if entry.get("return_limit") == "unlimited":
+        ui.label(
+            f"시민 반납 상한 없음 · F − E 거치대 초과 반납 {delta['accepted_above_racks']:+,}건 · "
+            f"초과 재고 합계 {delta['excess_bike_slots']:+,}대·10분"
+        ).classes("subtle")
     ui.label(f"{decision['verdict']} · {decision['recommendation']}").classes(
         "font-bold text-lg"
     )

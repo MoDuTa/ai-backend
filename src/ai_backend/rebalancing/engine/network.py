@@ -3,12 +3,32 @@
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime
+from enum import StrEnum
 
 from ..contracts import CenterState, NetworkSnapshot, StationState, TruckTask, Usage
 from ..contracts.state import PendingWork
 from .events import EventKind, EventResult, Outcome, Trip, TruckCompletion
 
 EMPTY_WORK = PendingWork()
+
+
+class ReturnLimit(StrEnum):
+    """시민 반납 실험 가정. 거치대 수 자체나 트럭 하차 가능량을 바꾸지 않는다."""
+
+    RACKS = "100%"
+    ONE_AND_HALF = "150%"
+    DOUBLE = "200%"
+    UNLIMITED = "unlimited"
+
+    def allows(self, stock: int, racks: int) -> bool:
+        # 홀수 거치대의 150%는 내림한다. 상한을 넘는 기존 재고는 자르지 않는다.
+        if racks <= 0:
+            return False
+        if self is ReturnLimit.UNLIMITED:
+            return True
+        if self is ReturnLimit.ONE_AND_HALF:
+            return stock < racks * 3 // 2
+        return stock < (2 * racks if self is ReturnLimit.DOUBLE else racks)
 
 
 def with_work(station: StationState, work: PendingWork, **changes) -> StationState:
@@ -52,8 +72,11 @@ def _transfer(
 
 
 class Interval:
-    def __init__(self, snapshot: NetworkSnapshot) -> None:
+    def __init__(
+        self, snapshot: NetworkSnapshot, return_limit: ReturnLimit = ReturnLimit.RACKS
+    ) -> None:
         self._start = snapshot
+        self._return_limit = return_limit
         self._stock = {s.station_no: s.inventory for s in snapshot.stations}
         self._damaged = {s.station_no: s.damaged for s in snapshot.stations}
         self.pending: dict[str, PendingWork] | None = None
@@ -85,7 +108,11 @@ class Interval:
     def can_return(self, number: str) -> bool:
         station = self._start.by_station[number]
         stock = self._stock[number]
-        return station.operating and stock is not None and stock < station.capacity
+        return (
+            station.operating
+            and stock is not None
+            and self._return_limit.allows(stock, station.capacity)
+        )
 
     def apply(self, kind: EventKind, event: Trip | TruckCompletion) -> EventResult:
         if isinstance(event, TruckCompletion):
@@ -132,7 +159,7 @@ class Interval:
             else:
                 after = before - 1
                 self.rentals[number] += 1
-        elif before >= station.capacity:
+        elif not self.can_return(number):
             outcome = Outcome.FULL
         else:
             after = before + 1

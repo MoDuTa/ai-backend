@@ -1348,6 +1348,8 @@ uv run --locked --group rl python -m ai_backend.api.seoul --drive-root "$drive" 
 
 ## 서울 강화학습 관리
 
+서울에서는 시민이 거치대 수를 넘어 반납할 수 있다고 가정합니다. 적정 재고와 트럭 배치 기준은 기존 거치대 수를 사용합니다. [반납 상한 비교 명령](docs/rebalancing/README.md#시민-반납-상한-비교)으로 네 조건의 실패 건수와 초과 재고를 대조할 수 있습니다.
+
 프로젝트 루트에서 로컬 대시보드를 실행합니다. 아래 명령에 `--drive-root`를 생략하면 **데이터 목록·생성**에서 공유 Drive를 연결할 수 있습니다.
 
 ```powershell

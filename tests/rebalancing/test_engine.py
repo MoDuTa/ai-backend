@@ -20,6 +20,7 @@ from ai_backend.rebalancing.contracts import (
 from ai_backend.rebalancing.engine import (
     EventKind,
     Outcome,
+    ReturnLimit,
     SimulationEngine,
     Trip,
     TruckCompletion,
@@ -121,6 +122,56 @@ def test_zero_duration_only_returns_after_success_and_can_supply_next_rental():
         ("b", EventKind.RENTAL),
         ("b", EventKind.RETURN),
     ]
+
+
+@pytest.mark.parametrize(
+    ("limit", "stock", "applied"),
+    [
+        (ReturnLimit.RACKS, 3, False),
+        (ReturnLimit.ONE_AND_HALF, 3, True),
+        (ReturnLimit.ONE_AND_HALF, 4, False),
+        (ReturnLimit.DOUBLE, 5, True),
+        (ReturnLimit.DOUBLE, 6, False),
+        (ReturnLimit.UNLIMITED, 8, True),
+    ],
+)
+def test_citizen_return_limit_does_not_change_racks_or_truck_space(
+    limit, stock, applied
+):
+    sim = SimulationEngine(city(b=stock), [trip("ride", 0, 2)], return_limit=limit)
+    sim.schedule_completion(
+        TruckCompletion("T", AT + 3 * MINUTE, TruckTask("truck", "002", delivery=1))
+    )
+    assert sim.input_signature()["return_limit"] == limit.value
+    result = sim.step()
+    assert result.events[1].outcome is (Outcome.APPLIED if applied else Outcome.FULL)
+    assert result.events[2].outcome is Outcome.FULL
+    station = result.snapshot.by_station["002"]
+    assert station.capacity == 3 and station.inventory == stock + int(applied)
+    assert result.balance.total == 3 + stock
+    assert result.balance.held == int(not applied)
+
+
+@pytest.mark.parametrize(
+    ("stock", "operating", "racks", "expected"),
+    [
+        (None, True, 3, Outcome.UNKNOWN_INVENTORY),
+        (3, False, 3, Outcome.CLOSED),
+        (0, True, 0, Outcome.FULL),
+    ],
+)
+def test_unlimited_return_requires_usable_station(stock, operating, racks, expected):
+    initial = city(b=stock)
+    a, b = initial.stations
+    network = replace(
+        initial, stations=(a, replace(b, operating=operating, capacity=racks))
+    )
+    sim = SimulationEngine(
+        network, [trip("ride", 0, 2)], return_limit=ReturnLimit.UNLIMITED
+    )
+    result = sim.step()
+    assert result.events[-1].outcome is expected
+    assert result.balance.held == 1
 
 
 def test_missing_closed_and_full_are_distinct_and_failed_trips_do_not_return():

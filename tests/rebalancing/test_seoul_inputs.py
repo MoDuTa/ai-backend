@@ -22,6 +22,7 @@ from ai_backend.rebalancing.adapters.seoul import (
 )
 from ai_backend.rebalancing.benchmark import main
 from ai_backend.rebalancing.contracts import CenterState, Usage
+from ai_backend.rebalancing.engine import ReturnLimit
 from ai_backend.simulation.seoul import HISTORY, INVENTORY
 
 DAY = date(2025, 1, 1)
@@ -181,12 +182,48 @@ def test_seoul_full_join_as_of_midnight_and_previous_month(drive):
     assert engine.balance.total == 4
     result = engine.step()
     assert result.balance.total == 4 and result.balance.incoming == 0
-    assert any(e.retry for e in result.events)
-    assert result.snapshot.by_station["1"].recent_30m == Usage(2, 4)
-    assert result.snapshot.by_station["1"].recent_60m == Usage(5, 10)
-    assert result.snapshot.neighbor_10m["1"] == Usage(1, 2)
+    assert inputs.return_limit is ReturnLimit.UNLIMITED
+    assert not any(e.retry for e in result.events)
+    assert result.snapshot.by_station["1"].inventory == 4
+    assert result.snapshot.by_station["1"].recent_30m == Usage(2, 5)
+    assert result.snapshot.by_station["1"].recent_60m == Usage(5, 11)
+    assert result.snapshot.neighbor_10m["1"] == Usage(1, 1)
     assert inputs.engine(radius_m=0).snapshot.neighbor_10m["1"] == Usage(0, 1)
     assert not inputs.engine(neighbor_radius_m=0).snapshot.neighbor_10m
+
+
+def test_return_limit_comparison_uses_same_inputs_without_forecasts(drive, monkeypatch):
+    monkeypatch.chdir(drive)
+    output = drive / "limits.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark",
+            "--compare-return-limits",
+            "--drive-root",
+            str(drive),
+            "--date",
+            str(DAY),
+            "--output",
+            str(output),
+        ],
+    )
+    main()
+    rows = json.loads(output.read_text(encoding="utf-8"))["scenarios"]
+    assert set(rows) == {"100%", "150%", "200%", "unlimited"}
+    for limit, row in rows.items():
+        assert row["steps"] == 144 and row["balance_error"] == 0
+        assert row["return_capacity"]["limit"] == limit
+        assert row["initial"] == rows["100%"]["initial"]
+        assert row["trucks"] == row["mileage"]["approved_points"] == 0
+    assert rows["100%"]["retry"]["attempts"] == 1
+    assert rows["150%"]["first_return"]["failures"] == 1
+    for limit in ("200%", "unlimited"):
+        assert rows[limit]["first_return"]["failures"] == 0
+        assert rows[limit]["return_capacity"]["first_above_racks"] == 1
+        assert rows[limit]["return_capacity"]["over_rack_station_slots"] == 144
+        assert rows[limit]["return_capacity"]["excess_bike_slots"] == 287
 
 
 def test_explicit_external_and_optional_center_state(drive):

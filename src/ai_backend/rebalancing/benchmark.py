@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from time import perf_counter
 
+from .engine import ReturnLimit
 from .evaluation.day import STEPS, ratio, run_day, score_hourly
 from .evaluation.dispatch import (
     TRUCK_CAPACITY,
@@ -136,6 +137,31 @@ def benchmark(
     }
 
 
+def compare_return_limits(
+    drive: Path, day: date, cache: Path, *, region: str = SEOUL
+) -> dict:
+    """모든 조건에 같은 자정 재고와 운행을 쓰고 시민 반납 상한만 바꾼다."""
+    from .evaluation.holdout import check_unused
+
+    check_unused([day], region)
+    area = get_region(region)
+    data = area.inputs().load_day(drive, day, cache)
+    scenarios = {}
+    for limit in ReturnLimit:
+        _log(f"{area.label} {day} 시민 반납 상한 {limit.value} · 트럭·마일리지 없음")
+        engine = replace(data, return_limit=limit).engine()
+        result = run_day(engine, mock=False)
+        if result["balance_error"]:
+            raise RuntimeError("반납 상한 비교 중 자전거 수량이 일치하지 않습니다.")
+        scenarios[limit.value] = result
+        del engine
+    return {
+        "region": region,
+        "inputs": data.summary(),
+        "scenarios": scenarios,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -146,6 +172,11 @@ def main() -> None:
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--mock-centers", type=int)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--compare-return-limits",
+        action="store_true",
+        help="트럭과 마일리지 없이 시민 반납 상한을 바꿔 같은 하루를 비교합니다.",
+    )
     mode.add_argument(
         "--compare-policies",
         action="store_true",
@@ -170,7 +201,11 @@ def main() -> None:
         parser.error(str(exc))
     cache = args.cache_dir or area.directory("cache")
     centers = area.centers if args.mock_centers is None else args.mock_centers
-    if args.compare_policies:
+    if args.compare_return_limits:
+        report = compare_return_limits(
+            args.drive_root, args.date, cache, region=area.id
+        )
+    elif args.compare_policies:
         from .evaluation.fleet import compare_policies
 
         adapter = area.inputs()

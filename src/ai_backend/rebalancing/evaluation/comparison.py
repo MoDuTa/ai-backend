@@ -42,6 +42,8 @@ def _totals(result):
             counts[kind + suffix] = result[field]["attempts"]
             counts[kind + suffix + "_failed"] = result[field]["failures"]
     counts.update(result["reward"]["seoul"])
+    for key in ("accepted_above_racks", "over_rack_station_slots", "excess_bike_slots"):
+        counts[key] = result["return_capacity"][key]
     for key in ("unassigned_units", "cancellations", "cancelled_m", "distance_m"):
         counts[key] = result["operations"][key]
     if (
@@ -90,6 +92,9 @@ def _harm(before, after):
 def summarize_case(case, training_seed):
     """보존용 일별 상세에 지역별 수치를 더하고, 반복 집계에는 작은 합계만 넘긴다."""
     totals = {}
+    limits = {case["scenarios"][name]["return_capacity"]["limit"] for name in SCENARIOS}
+    if len(limits) != 1:
+        raise ValueError("A~G 시나리오의 시민 반납 상한이 다릅니다.")
     for name in SCENARIOS:
         result = case["scenarios"][name]
         totals[name] = _totals(result)
@@ -108,6 +113,7 @@ def summarize_case(case, training_seed):
     case["differences"] = _deltas(metrics)
     return {
         "date": case["date"],
+        "return_limit": limits.pop(),
         "training_seed": training_seed,
         "citizen_seed": case["citizen_seed"],
         "totals": totals,
@@ -158,7 +164,11 @@ def compare(rows, *, budget):
         raise ValueError("비어 있거나 중복 또는 누락된 날짜·시드 조합입니다.")
     if type(budget) is not int or budget < 0:
         raise ValueError("검증용 일 예산을 지정하세요.")
+    limits = {row.get("return_limit", "100%") for row in rows}
+    if len(limits) != 1:
+        raise ValueError("시민 반납 상한이 다른 실험은 합산할 수 없습니다.")
     report = _aggregate(rows)
+    report["return_limit"] = limits.pop()
     for axis in axes:
         grouped = defaultdict(list)
         for row in rows:

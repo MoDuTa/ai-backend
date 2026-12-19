@@ -57,6 +57,11 @@ def read_manifest(key, region=SEOUL):
     return meta
 
 
+def _return_label(meta):
+    limit = meta["signature"].get("return_limit", "100%")
+    return "반납 상한 없음" if limit == "unlimited" else f"반납 상한 {limit}"
+
+
 def saved_options(region=SEOUL):
     folder = root(region)
     options = {}
@@ -68,7 +73,7 @@ def saved_options(region=SEOUL):
             try:
                 meta = read_manifest(entry.name, region)
                 options[entry.name] = (
-                    f"{meta['created']} · {meta['scenario']} · {meta['day']} · 시드 {meta['seed']} · {entry.name[:8]}"
+                    f"{meta['created']} · {meta['scenario']} · {meta['day']} · {_return_label(meta)} · 시드 {meta['seed']} · {entry.name[:8]}"
                 )
             except (ValueError, OSError, TypeError, KeyError):
                 errors += 1
@@ -293,6 +298,9 @@ def read_replay(key, region=SEOUL):
         f" · {policy['run_id']} ({policy['steps']}단계)" if "run_id" in policy else ""
     )
     dispatch = f"{meta['minutes']}분 배차" if meta["minutes"] else "트럭 없음"
+    capacity = _return_label(meta)
+    if "return_capacity" in report:
+        capacity += f" · 거치대 초과 반납 {report['return_capacity']['accepted_above_racks']:,}건"
     return (
         meta,
         report,
@@ -303,7 +311,7 @@ def read_replay(key, region=SEOUL):
             "changes": changes,
             "trucks": trucks,
             "offers": [],
-            "caption": f"모의 결과 · {meta['day']} · {meta['scenario']} · {dispatch} · 지도 {len(stations):,}/{report['stations']:,}곳 · "
+            "caption": f"모의 결과 · {meta['day']} · {meta['scenario']} · {dispatch} · {capacity} · 지도 {len(stations):,}/{report['stations']:,}곳 · "
             f"초기화 {report['coverage']['initialized']:,}곳 · 승인 {points:,}/{meta['budget']:,}P · "
             f"차량 {report['reward']['seoul']['distance_km']:,.1f}km · 시드 {meta['seed']} · 반응 {meta['intercept']} · {model}{policy_label} · {key[:8]}",
         },

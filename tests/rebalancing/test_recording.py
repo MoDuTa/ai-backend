@@ -75,6 +75,8 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     assert len(rows) == 144 and rows[-1]["until"] == 86400
     assert [e["kind"] for e in rows[0]["events"]] == ["RETURN", "RENTAL", "RETURN"]
     restored = recording.replay(first)
+    assert "반납 상한 100%" in restored["caption"]
+    assert "거치대 초과 반납" in restored["caption"]
     assert restored["stations"][-1][4] is None and len(header["stations"]) == 7
     assert restored["changes"][0] == [[120, 6, "RETURN"], [120, 5, "RENTAL"]]
     assert restored["trips"] == [[-300, 120, 2, 0, "ride"], [120, 480, 0, 1, "ride"]]
