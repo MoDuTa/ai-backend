@@ -1590,3 +1590,60 @@ def test_interrupted_listing_preserves_next_month_regardless_of_scan_order(
         recovered = run(cp_absent)
         assert recovered["monthly"]["2024-03"]["inventory_60"]["samples"] == 0
         assert recovered["monthly"]["2024-04"]["inventory_60"]["samples"] == 1
+
+        # 재고가 없는 3월은 과거 이용량 폴더 열거 실패 시 불필요한 1월 이용량을 필수 입력으로 남기지 않는다.
+        rental_dir = tmp_path / "rental"
+        rental_dir.mkdir()
+        jan = rental_dir / "2024-01.parquet"
+        jan.write_bytes(b"unused-jan")
+
+        class RentalFailScan:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                entries = {entry.name: entry for entry in real_scandir(rental_dir)}
+                yield entries["2024-01.parquet"]
+                raise PermissionError("rental offline")
+
+        def rental_interrupted_scan(path):
+            if Path(path) == rental_dir:
+                return RentalFailScan()
+            return real_scandir(path)
+
+        cp_no_stock = MonthlyCheckpoint(
+            tmp_path / "validation-no-stock",
+            {"run_id": "order-no-stock"},
+            lambda: None,
+        )
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "scandir", rental_interrupted_scan)
+            with pytest.raises(PermissionError, match="rental offline"):
+                evaluate_months(
+                    db,
+                    files,
+                    files,
+                    tuple(files),
+                    scoring,
+                    stock,
+                    rental_dir=rental_dir,
+                    checkpoint=cp_no_stock,
+                    horizon=horizon,
+                )
+        jan.unlink()
+        resumed = evaluate_months(
+            db,
+            files,
+            files,
+            tuple(files),
+            scoring,
+            stock,
+            rental_dir=rental_dir,
+            checkpoint=cp_no_stock,
+            horizon=horizon,
+        )
+        assert resumed["monthly"]["2024-03"]["inventory_60"]["samples"] == 0
+        assert resumed["monthly"]["2024-04"]["inventory_60"]["samples"] == 1

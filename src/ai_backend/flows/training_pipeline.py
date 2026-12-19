@@ -718,7 +718,8 @@ def validate_and_publish(
                 if p["step"] == step
             ]
             if (expected is None and values) or (
-                expected is not None and expected not in values
+                expected is not None
+                and (not values or any(value != expected for value in values))
             ):
                 raise ValueError(f"MLflow와 저장된 검증 지표가 다릅니다. {key}")
 

@@ -522,9 +522,6 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
 
             ensure_origin_study(drive, origin, source_study, local_run=folder)
 
-    if folder.resolve() == output.resolve():
-        ensure_study(output / "artifacts")
-        return output
     source_run = folder / "run.json"
     source_paths = (source_run, *files)
     source_versions = file_versions(source_paths)
@@ -555,6 +552,9 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
                 raise ValueError(
                     "저장 모델 파일의 체크섬이 manifest와 일치하지 않습니다."
                 )
+    if folder.resolve() == output.resolve():
+        ensure_study(output / "artifacts")
+        return output
     with TemporaryDirectory(dir=parent, prefix=".pub-") as temp:
         prepared = Path(temp)
         artifacts = prepared / "artifacts"

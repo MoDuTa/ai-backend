@@ -496,6 +496,8 @@ def evaluate_months(
                             )
                             if path.name in (listings.get(path.parent) or ())
                         }
+                        if "stock" not in found:
+                            found = {k: v for k, v in found.items() if k == "next"}
                         if not found:
                             continue
                         has_history = any(key not in ("stock", "next") for key in found)

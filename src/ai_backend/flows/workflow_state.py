@@ -242,15 +242,19 @@ class WorkflowRecord:
     def finish_stop(self) -> None:
         with self.state_lock():
             data = self.read()
+            attempt = data["attempt"]
             for step in data["steps"].values():
-                if step["status"] == "running":
+                if step["status"] == "running" and step.get("attempt") == attempt:
                     step["status"] = "stopped"
             self.write({**data, "status": "stopped", "publishing": False, "error": ""})
 
     def update_step(self, key: str, **values: object) -> None:
         with self.state_lock():
             data = self.read()
-            data["steps"].setdefault(key, {"status": "pending"}).update(values)
+            step = data["steps"].setdefault(key, {"status": "pending"})
+            if values.get("status") == "running" and "attempt" not in values:
+                values["attempt"] = data["attempt"]
+            step.update(values)
             self.write(data)
 
 

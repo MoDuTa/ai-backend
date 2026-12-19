@@ -764,6 +764,19 @@ def test_validate_and_publish_blocks_tampered_model_metrics_and_drive_copy(
     mutate_metrics(lambda d: d["overall"]["inventory_60"].pop("rmse"))
     metrics_file.write_bytes(original_metrics)
 
+    # 같은 (지표, step)에 상충하는 MLflow 값이 섞여 있으면 게시를 차단한다.
+    run_file = local_folder / "run.json"
+    original_run_json = run_file.read_bytes()
+    conflicted = json.loads(original_run_json)
+    conflicted["mlflow"]["metrics"]["validation/inventory_60/mae"].append(
+        {"step": 0, "timestamp": 0, "value": 9876.0}
+    )
+    run_file.write_text(json.dumps(conflicted), encoding="utf-8")
+    with pytest.raises(ValueError, match="검증 지표"):
+        flow.validate_and_publish.fn(job, request, datasets)
+    assert not published_dir.exists()
+    run_file.write_bytes(original_run_json)
+
     # 3) Drive 임시 복사본이 손상된 경우 rename 전에 무결성 검증으로 차단
     real_copyfile = shutil.copyfile
 
@@ -788,6 +801,64 @@ def test_validate_and_publish_blocks_tampered_model_metrics_and_drive_copy(
     recorded_hashes = json.loads(original_manifest)["model_sha256"]
     for target, filename in json.loads(original_manifest)["models"].items():
         assert checksum(output / "artifacts" / filename) == recorded_hashes[target]
+
+    # 이미 게시된 동일 폴더를 다시 publish_run에 넘겨도 변조된 모델은 차단한다.
+    published_model = output / "artifacts" / "rental_0_30.txt"
+    published_bytes = published_model.read_bytes()
+    published_model.write_bytes(b"tampered-in-place")
+    with pytest.raises(ValueError, match="체크섬"):
+        run_history.publish_run(output, drive)
+    published_model.write_bytes(published_bytes)
+    assert run_history.publish_run(output, drive) == output
+
+
+def test_finish_stop_preserves_prior_attempt_running_step_for_publication_resume(
+    tmp_path,
+):
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    job = create_workflow(
+        tmp_path / "jobs",
+        WorkflowRequest(
+            str(drive),
+            "sets",
+            "models",
+            "tracking",
+            ("2024-05",),
+            "2024-06",
+            "2024-06",
+            (),
+            True,
+        ),
+    )
+    # 1회차 학습 저장 직후 중단되어 train=running(attempt=1)이 남은 상태
+    job.update(status="running", attempt=1)
+    job.update_step("train", status="running", message="4/4 모델 저장")
+    # 2회차 게시 재개 중 validate 실행 시점에 안전 정지 요청
+    job.update(status="running", attempt=2)
+    job.update_step("validate", status="running")
+    job.finish_stop()
+    stopped = job.read()
+    assert stopped["status"] == "stopped"
+    assert stopped["steps"]["validate"]["status"] == "stopped"
+    assert stopped["steps"]["train"]["status"] == "running"
+    assert flow._can_resume_publication(job, stopped)
+
+    # attempt 키가 없는 구버전 기록의 train=running도 보존한다.
+    legacy = job.read()
+    legacy["steps"]["train"].pop("attempt", None)
+    legacy["attempt"] = 3
+    job.write(legacy)
+    job.update_step("validate", status="running")
+    job.finish_stop()
+    assert job.read()["steps"]["train"]["status"] == "running"
+    assert flow._can_resume_publication(job, job.read())
+
+    # 현재 시도에서 시작한 train=running은 정상적으로 stopped로 전환된다.
+    job.update(status="running", attempt=4)
+    job.update_step("train", status="running")
+    job.finish_stop()
+    assert job.read()["steps"]["train"]["status"] == "stopped"
 
 
 @pytest.mark.parametrize("link", ["is_symlink", "is_junction"])
