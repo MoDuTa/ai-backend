@@ -40,7 +40,7 @@ from ai_backend.local_job import local_job
 from ai_backend.preprocessing.daejeon_targets import split
 from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.scratch import scratch_root
-from ai_backend.storage.inputs import comparable_sources
+from ai_backend.storage.inputs import comparable_sources, seoul_source_metadata
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     ESTIMATED_TARGET_BASIS,
@@ -308,6 +308,8 @@ def upgrade_targets(
                     "target_sources": list(hashes),
                 },
             }
+            if region == SEOUL:
+                metadata.update(seoul_source_metadata(sources, parent=original))
             if region == DAEJEON:
                 metadata["target_horizon_minutes"] = horizon.max_minutes
                 metadata["target_windows"] = [f"{lo}_{hi}" for lo, hi in horizon.intervals]

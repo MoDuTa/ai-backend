@@ -213,6 +213,19 @@ def test_monthly_data_unchanged_after_relocation(tmp_path, minutes, monkeypatch)
         assert next(entry for entry in entries if entry.name == label).files
     dest = publish_monthly_dataset(after, tmp_path / "after", drive)
     assert dest == area / "training_sets" / after.relative_to(tmp_path / "after")
+    # 롤백 시 구버전은 경로 변환 없이 기존 키와 체크섬을 직접 비교한다.
+    relocated = json.loads((after / "manifest.json").read_bytes())
+    legacy = json.loads(original)
+    assert relocated["source_files"] == legacy["source_files"]
+    assert relocated["source_versions"] == legacy["source_versions"]
+    locations = relocated["source_locations"]
+    assert any(p.startswith("common/calendar/") for p in locations.values())
+    assert any(p.startswith("regions/seoul/processed/bike/") for p in locations.values())
+    matching_sources(request, "2024-05", relocated)
+    (area / "processed/bike").rename(drive / "processed/bike/seoul")
+    (area / "processed/weather").rename(drive / "processed/weather")
+    (drive / "common/calendar").rename(drive / "raw/calendar")
+    matching_sources(request, "2024-05", relocated)
 
 
 def test_legacy_seoul_input_definition_follows_relocation(tmp_path):

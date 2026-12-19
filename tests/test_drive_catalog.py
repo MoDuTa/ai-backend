@@ -311,3 +311,20 @@ def test_v1_catalog_writes_portable_holiday_patterns(tmp_path, region):
     data["sources"]["holidays"]["patterns"] = ["common/calendar/holiday/{year}.json"]
     path.write_text(json.dumps(data), encoding="utf8")
     assert read_catalog(drive, region).sources["holidays"].pattern.startswith("common/")
+
+
+def test_seoul_v1_catalog_preserves_srtm_allowlist(tmp_path):
+    config = tmp_path / "regional.toml"
+    config.write_text(
+        CONFIG.read_text("utf8").replace(
+            "processed/bike/seoul/station_elevation/", "regions/seoul/processed/bike/station_elevation/"
+        ).replace("raw/terrain/srtm/", "regions/seoul/raw/terrain/srtm/"),
+        encoding="utf8",
+    )
+    path = seed(tmp_path, "seoul", config)
+    sources = json.loads(path.read_bytes())["sources"]
+    assert sources["station_srtm"]["patterns"] == [
+        "processed/bike/seoul/station_elevation/srtm/station_elevation.parquet"
+    ]
+    assert all(p.startswith("raw/terrain/srtm/") for p in sources["seoul_srtm_raw"]["patterns"])
+    assert restricted_file(Path("regions/seoul/processed/bike/station_elevation/private.parquet"))

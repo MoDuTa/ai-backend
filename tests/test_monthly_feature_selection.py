@@ -2358,3 +2358,31 @@ def test_sdot_follows_moved_internal_override(work_dir: Path, prepare_missing: b
     (target / explicit.relative_to(old)).write_bytes(b"changed")
     with pytest.raises(ValueError, match="원본이 바뀌었습니다"):
         refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_seoul_regional_srtm_uses_legacy_source_keys(work_dir: Path, private):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    table = write_srtm(drive)
+    table.with_name("manifest.json").write_text(json.dumps({"local_only": private}), "utf8")
+    (drive / STATION_SNAPSHOTS).write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny,latitude,longitude\n"
+        "2024-04,2024-04-30,001,60,127,37.5,127.0\n", encoding="utf8"
+    )
+    target = drive / "regions/seoul/processed/bike"
+    target.parent.mkdir(parents=True)
+    (drive / "processed/bike/seoul").rename(target)
+    build_monthly_dataset(drive, out, "2024-05", ("srtm_elevation",))
+    folder = out / "features-srtm_elevation/2024-05"
+    report = json.loads((folder / "manifest.json").read_bytes())
+    key = SOURCES["station_srtm"].pattern
+    assert report["source_locations"][key].startswith("regions/seoul/processed/bike/")
+    assert key in report["source_files"]
+    assert key in {entry["path"] for entry in report["source_versions"]}
+    assert report["local_only"] is private
+    if private:
+        with pytest.raises(ValueError, match="로컬 전용"):
+            publish_monthly_dataset(folder, out, drive)
+    else:
+        assert publish_monthly_dataset(folder, out, drive).is_dir()

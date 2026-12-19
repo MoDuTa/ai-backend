@@ -87,7 +87,7 @@ from ai_backend.preprocessing.rental_profile import profile_metadata
 from ai_backend.preprocessing.rental_profile_pf import pf_metadata, stage_pf
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.scratch import scratch_root
-from ai_backend.storage.inputs import comparable_sources
+from ai_backend.storage.inputs import comparable_sources, seoul_source_metadata
 from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
@@ -637,6 +637,8 @@ def build_monthly_dataset(
                 if (recipe := inputs.custom.get(key))
             },
         }
+        if not daejeon:
+            metadata.update(seoul_source_metadata(source_hashes))
         if weather_info:
             metadata["weather_fallback"] = weather_info
         if daejeon:

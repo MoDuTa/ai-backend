@@ -295,7 +295,11 @@ def quality_view(report: dict, manifest: dict) -> None:
             )
             for source in sources:
                 if isinstance(source, dict) and "path" in source and "sha256" in source:
-                    ui.label(str(source["path"])).classes("text-sm break-all")
+                    locations = manifest.get("source_locations", {})
+                    path = source["path"]
+                    if isinstance(locations, dict) and isinstance(path, str):
+                        path = locations.get(path, path)
+                    ui.label(str(path)).classes("text-sm break-all")
                     ui.label(f"SHA-256 · {source['sha256']}").classes(
                         "subtle break-all"
                     )

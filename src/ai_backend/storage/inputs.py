@@ -64,3 +64,22 @@ def comparable_sources(hashes: dict[str, str]) -> dict[str, str]:
             raise ValueError("이전 경로와 새 경로의 입력 버전이 다릅니다.")
         result[key] = digest
     return result
+
+
+def seoul_source_metadata(hashes: dict[str, str], *, parent: dict | None = None) -> dict:
+    """월별 공유 명세의 비교 키와 실제로 읽은 위치를 분리한다."""
+    parent = parent or {}
+    versions = comparable_sources(hashes)
+    locations = dict(parent.get("source_locations", {}))
+    files = dict.fromkeys((*parent.get("source_files", ()), *hashes))
+    for name in files:
+        key = comparable_key(name)
+        if key != name:
+            locations[key] = name
+    return {
+        "source_files": list(dict.fromkeys(comparable_key(p) for p in files)),
+        "source_versions": [
+            {"path": key, "sha256": digest} for key, digest in versions.items()
+        ],
+        **({"source_locations": locations} if locations else {}),
+    }

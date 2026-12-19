@@ -18,8 +18,15 @@ from ai_backend.features.registry import (
     GROUP_OUTPUT_COLUMNS,
     Source,
 )
-from ai_backend.features.sharing_policy import NOTICE, restricted, restricted_file
+from ai_backend.features.sharing_policy import (
+    NOTICE,
+    SRTM_REPORTS,
+    SRTM_TABLES,
+    restricted,
+    restricted_file,
+)
 from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.storage.inputs import comparable_key
 
 DEM = {
     "name": "대여소 고도 (로컬 전용)",
@@ -176,10 +183,14 @@ def parse_catalog(raw, region, defaults):
 
 
 def _v1_pattern(value: str, region: str) -> str:
-    """공유 v1에는 이전 클라이언트가 읽는 공휴일 키를 쓰고 조회 시 실제 위치를 찾는다."""
+    """공유 v1에는 공휴일과 공개 NASA 고도의 구버전 호환 키를 쓴다."""
     path = PurePosixPath(safe_pattern(value, region))
-    if path.parts[:3] == ("common", "calendar", "holiday"):
-        return PurePosixPath("raw", *path.parts[1:]).as_posix()
+    if (
+        path.parts[:3] == ("common", "calendar", "holiday")
+        or path.as_posix() in SRTM_TABLES | SRTM_REPORTS
+        or path.parts[:5] == ("regions", "seoul", "raw", "terrain", "srtm")
+    ):
+        return comparable_key(path.as_posix())
     return value
 
 
