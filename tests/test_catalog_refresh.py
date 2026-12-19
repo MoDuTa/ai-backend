@@ -1,0 +1,463 @@
+import pytest
+
+from ai_backend.features.dataset_catalog import list_datasets
+from ai_backend.features.drive_catalog import read_definitions
+
+
+def test_definitions_reused_only_for_selected_region(tmp_path, monkeypatch):
+    import ai_backend.features.dataset_catalog as datasets
+
+    definitions = read_definitions(tmp_path, "seoul")
+    monkeypatch.setattr(datasets, "load_custom_features", lambda *a, **kw: pytest.fail())
+    options = {"catalog": definitions.catalog, "recipes": definitions.recipes}
+    assert list_datasets(tmp_path, tmp_path / "out", **options)
+    with pytest.raises(ValueError, match="지역"):
+        list_datasets(tmp_path, tmp_path / "out", region="daejeon", **options)
+
+
+def test_one_walk_for_registered_discovered_and_common(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    from ai_backend.features.catalog_index import FileIndex
+
+    def write(key):
+        path = tmp_path / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        return path
+
+    station = write("raw/bike/seoul/station/2024.csv")
+    extra = write("raw/bike/seoul/station/extras/nested.csv")
+    holiday = write("common/calendar/holiday/2024.json")
+    write("regions/seoul/archive/old.csv")
+    write("regions/seoul/config/secret.json")
+    write("regions/seoul/processed/private/dem.csv")
+    national = write("raw/bike/nationwide/station/2024-01-01/daejeon/page_1.json.gz")
+    calls = []
+    scan = os.scandir
+
+    def count(folder):
+        calls.append(Path(folder))
+        return scan(folder)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", count)
+        entries = list_datasets(tmp_path, tmp_path / "out")
+    assert calls.count(station.parent) == 1
+    assert {p for entry in entries for p in entry.files} == {station, extra, holiday}
+    assert next(e.files for e in entries if e.selection_key == "source:station_source") == (station,)
+    assert next(e.files for e in entries if not e.registered) == (extra,)
+    assert set(FileIndex.scan(tmp_path, "daejeon").files.values()) == {national, holiday}
+    seoul = FileIndex.scan(tmp_path, "seoul")
+    assert set(seoul.match(Path("raw/**/*.csv"))) == {station, extra}
+
+
+def test_period_cache_invalidates_only_replaced_files(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ai_backend.features import dataset_catalog as ds
+
+    paths = (tmp_path / "one.csv", tmp_path / "two.csv")
+    for path in paths:
+        path.write_text("date\n2024-01-01\n", encoding="utf-8")
+    opened = []
+    original = Path.open
+
+    def track(self, *args, **kwargs):
+        opened.append(self)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ds, "monotonic", lambda: 1)
+    monkeypatch.setattr(Path, "open", track)
+    first = ds._column_periods(paths, "csv-dates:date")
+    assert ds._column_periods(paths, "csv-dates:date") == first
+    assert opened == list(paths)
+    paths[1].write_text("date\n2025-01-01\n2025-02-01\n", encoding="utf-8")
+    opened.clear()
+    assert str(ds._column_periods(paths, "csv-dates:date")[1][1]) == "2025-02-01"
+    assert opened == [paths[1]]
+    monkeypatch.setattr(ds, "monotonic", lambda: 302)
+    ds._column_periods(paths, "csv-dates:date")
+    assert opened[1:] == list(paths)
+
+
+def test_period_read_failure_is_retried_and_hours_keep_gaps(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ai_backend.features.dataset_catalog import _inventory_period
+
+    path = tmp_path / "hours.csv"
+    path.write_text("observed_at_kst\n2025-01-01 00:00\n2025-01-01 02:00\n", encoding="utf-8")
+    with monkeypatch.context() as m:
+        def unavailable(*args, **kwargs):
+            raise OSError("offline")
+
+        m.setattr(Path, "open", unavailable)
+        with pytest.raises(OSError):
+            _inventory_period((path,), "observed-hours")
+    assert "00:00 / 2025-01-01 02:00" in _inventory_period((path,), "observed-hours")
+
+
+def test_ui_cache_isolated_expiring_and_manual_refresh(tmp_path, monkeypatch):
+    from ai_backend.features import dataset_catalog as ds
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    now = 0
+    monkeypatch.setattr(ds, "monotonic", lambda: now)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    out = tmp_path / "out"
+
+    def scan(root=drive, region="seoul", minutes=120, refresh=False):
+        lookup = ds.CatalogLookup(refresh=refresh)
+        entries = list_datasets(
+            root, out, region=region, horizon=PredictionHorizon(minutes), lookup=lookup
+        )
+        return lookup.reused, {p for e in entries for p in e.files}
+
+    assert scan() == (False, set())
+    sample = drive / "raw/bike/seoul/station/test.csv"
+    sample.parent.mkdir(parents=True)
+    sample.touch()
+    assert scan() == (True, set())
+    assert scan(refresh=True) == (False, {sample})
+    assert scan(region="daejeon") == (False, set())
+    assert scan(root=tmp_path) == (False, set())
+    assert scan(minutes=60) == (False, {sample})
+    assert scan() == (False, {sample})
+    sample.unlink()
+    now += 60
+    assert scan() == (False, set())
+    config = drive / "regions/seoul/config/catalog.json"
+    config.parent.mkdir(parents=True)
+    config.write_text('{"version":1,"region":"seoul","sources":{},"groups":{}}')
+    assert scan() == (False, set())
+    assert scan() == (True, set())
+    with monkeypatch.context() as m:
+        def offline(*args):
+            raise OSError("offline")
+
+        m.setattr(ds, "_source_entries", offline)
+        with pytest.raises(OSError):
+            scan(refresh=True)
+    assert scan() == (False, set())
+
+
+def test_shared_month_is_never_cached_with_raw_files(tmp_path):
+    from ai_backend.features.dataset_catalog import CatalogLookup
+
+    out = tmp_path / "local"
+    list_datasets(tmp_path, out, lookup=CatalogLookup())
+    folder = tmp_path / "training_sets/features-base/2025-01"
+    folder.mkdir(parents=True)
+    for file in ("features.parquet", "targets.parquet"):
+        (folder / file).touch()
+    (folder / "manifest.json").write_text('{"month":"2025-01"}')
+    lookup = CatalogLookup()
+    entries = list_datasets(tmp_path, out, lookup=lookup)
+    assert lookup.reused
+    assert len([entry for entry in entries if entry.kind == "학습"]) == 2
+    (folder / "targets.parquet").unlink()
+    assert all(e.kind != "학습" for e in list_datasets(tmp_path, out, lookup=CatalogLookup()))
+
+
+def test_concurrent_pages_scan_once(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from ai_backend.features import dataset_catalog as ds
+
+    start = Barrier(4)
+    catalog = ds.read_catalog(tmp_path, "seoul")
+    scans = []
+    original = ds._source_entries
+
+    def counted(*args):
+        scans.append(args[0])
+        return original(*args)
+
+    def read(_):
+        lookup = ds.CatalogLookup()
+        start.wait(timeout=10)
+        lookup.sources(tmp_path, catalog, ds.DEFAULT_HORIZON)
+        return lookup.reused
+
+    monkeypatch.setattr(ds, "_source_entries", counted)
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        assert sum(executor.map(read, range(4))) == 3
+    assert scans == [tmp_path]
+
+
+def test_dashboard_reopen_and_manual_refresh(tmp_path):
+    import asyncio
+
+    from nicegui import ui
+    from nicegui.testing import user_simulation
+
+    from ai_backend.ui.data_workspace import dataset_workspace
+
+    drive = tmp_path / "drive"
+    sample = drive / "raw/added/2024.csv"
+    sample.parent.mkdir(parents=True)
+
+    def page():
+        region = ui.select({"seoul": "서울"}, value="seoul")
+        dataset_workspace(drive, tmp_path / "sets", region, lambda _: None, lambda *_: None)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("목록 갱신", retries=50)
+            sample.touch()
+            await user.open("/")
+            await user.should_see("최근 1분 이내 목록 재사용", retries=50)
+            await user.should_not_see("raw/added")
+            user.find(kind=ui.button, content="목록 새로고침").click()
+            await user.should_see("raw/added", retries=50)
+            sample.unlink()
+            user.find(kind=ui.button, content="목록 새로고침").click()
+            await user.should_not_see("raw/added", retries=50)
+
+    asyncio.run(check())
+
+
+def test_daejeon_long_targets_reuse_single_scan(tmp_path, monkeypatch):
+    from ai_backend.features.catalog_index import FileIndex
+    from ai_backend.features.dataset_catalog import CatalogLookup
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    targets = tmp_path / "regions/daejeon/processed/bike/targets"
+    current = targets / "model_c_recorded_v1_120m-v2/2025-12/targets.parquet"
+    legacy = targets / "model_c_recorded_v1/2025-12/targets.parquet"
+    for path in (current, legacy):
+        path.parent.mkdir(parents=True)
+        path.touch()
+    scans = []
+    scan = FileIndex.scan
+
+    def count(root, region):
+        scans.append(region)
+        return scan(root, region)
+
+    monkeypatch.setattr(FileIndex, "scan", staticmethod(count))
+    for minutes, expected in ((60, legacy), (120, current), (120, current)):
+        entries = list_datasets(
+            tmp_path, tmp_path / "out", region="daejeon",
+            horizon=PredictionHorizon(minutes), lookup=CatalogLookup(),
+        )
+        selected = next(e for e in entries if e.selection_key == "source:targets")
+        assert selected.files == (expected,)
+    assert scans == ["daejeon", "daejeon"]
+
+
+@pytest.mark.parametrize("folder", [
+    "processed/bike/seoul/rental_10min",
+    "raw/bike/nationwide/station",
+])
+def test_partial_scan_keeps_other_files_and_retries(tmp_path, monkeypatch, folder):
+    import os
+    from pathlib import Path
+
+    from ai_backend.features.dataset_catalog import CatalogLookup
+
+    blocked = tmp_path / folder
+    name = "2024-01-01/seoul/file.json" if folder.endswith("station") else "2024-01.parquet"
+    target = blocked / name
+    other = tmp_path / "raw/bike/seoul/station/other.csv"
+    for file in (target, other):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+    scan = os.scandir
+
+    def offline(path):
+        if Path(path) == blocked:
+            raise PermissionError("offline")
+        return scan(path)
+
+    def read(lookup):
+        entries = list_datasets(tmp_path, tmp_path / "out", lookup=lookup)
+        return {path for entry in entries for path in entry.files}
+
+    lookup = CatalogLookup()
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", offline)
+        assert read(lookup) == {other}
+        assert lookup.unreadable_dirs == {blocked}
+    assert read(lookup) == {target, other}
+    assert not lookup.reused and not lookup.unreadable_dirs
+    assert read(lookup) == {target, other} and lookup.reused
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_archive_is_only_visible_through_explicit_references(tmp_path, region):
+    import json
+
+    from ai_backend.features.custom_features import CustomFeature
+    from ai_backend.features.drive_catalog import catalog_path
+
+    relative = f"regions/{region}/archive/events.csv"
+    config = catalog_path(tmp_path, region)
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({
+        "region": region, "version": 1, "groups": {},
+        "sources": {"old_events": {
+            "name": "이전 행사", "kind": "원본", "description": "행사 수",
+            "patterns": [relative],
+        }},
+    }), encoding="utf8")
+
+    def read():
+        return list_datasets(tmp_path, tmp_path / "out", region=region)
+
+    assert not next(e.files for e in read() if e.name == "이전 행사")
+    target = tmp_path / relative
+    target.parent.mkdir()
+    target.touch()
+    target.with_name("unregistered.csv").touch()
+    entries = read()
+    assert next(e.files for e in entries if e.name == "이전 행사") == (target,)
+    assert [p for e in entries for p in e.files] == [target]
+    recipe = CustomFeature("이전 행사", (relative,), "common", (), "observed_at", ("n",), 60, region)
+    assert recipe.source_paths(tmp_path) == (target,)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_form_rechecks_cached_paths_before_schema_read(tmp_path, monkeypatch, region):
+    from pathlib import Path
+
+    from ai_backend.features.dataset_catalog import CatalogLookup
+    from ai_backend.ui import custom_feature_form as form
+
+    root = tmp_path / "drive"
+    sample = root / "regions" / region / "raw/extra/events.csv"
+    sample.parent.mkdir(parents=True)
+    sample.write_text("time,count\n2024-01-01,2\n", encoding="utf8")
+    lookup = CatalogLookup()
+
+    def files():
+        entries = list_datasets(root, tmp_path / "out", region=region, lookup=lookup)
+        return next(e.files for e in entries if sample in e.files)
+
+    assert form._checked_columns(root, region, files()) == ("time", "count")
+    cached = files()
+    assert lookup.reused
+    monkeypatch.setattr(form, "shared_columns", lambda *_: pytest.fail("unchecked schema"))
+    other = "daejeon" if region == "seoul" else "seoul"
+    with pytest.raises(ValueError):
+        form._checked_columns(root, other, cached)
+
+    resolve = Path.resolve
+
+    def redirected(path, *args, **kwargs):
+        if path == sample:
+            return tmp_path / "outside.csv"
+        return resolve(path, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "resolve", redirected)
+        with pytest.raises(ValueError, match="연결 경로"):
+            form._checked_columns(root, region, cached)
+    sample.unlink()
+    with pytest.raises(ValueError):
+        form._checked_columns(root, region, cached)
+
+
+def test_lookup_obeys_period_window_and_retries_read_error(tmp_path, monkeypatch):
+    from ai_backend.features import dataset_catalog as ds
+
+    sample = tmp_path / "raw/weather/asos/sea_level_pressure/2025/OBS_ASOS_TIM_1.csv"
+    sample.parent.mkdir(parents=True)
+    sample.write_text("일시\n2025-01-01\n", encoding="cp949")
+    clock = 1
+    attempts = 0
+    original = ds._column_periods
+
+    def flaky(files, coverage):
+        nonlocal attempts
+        if sample in files:
+            attempts += 1
+            if attempts == 1:
+                raise OSError("offline")
+        return original(files, coverage)
+
+    monkeypatch.setattr(ds, "_column_periods", flaky)
+    monkeypatch.setattr(ds, "monotonic", lambda: clock)
+
+    def read(refresh=False):
+        lookup = ds.CatalogLookup(refresh=refresh)
+        entries = list_datasets(tmp_path, tmp_path / "out", lookup=lookup)
+        return lookup.reused, next(entry.period for entry in entries if sample in entry.files)
+
+    assert read() == (False, "기간 확인 불가")
+    expected = "2025-01-01 ~ 2025-01-01"
+    assert read() == (False, expected)
+    assert read() == (True, expected)
+    clock = 299
+    assert read(refresh=True) == (False, expected)
+    assert read() == (True, expected)
+    clock = 300
+    assert read() == (False, expected)
+    assert attempts == 4
+
+
+@pytest.mark.parametrize("failed", ["release", "rentals"])
+def test_daejeon_120m_rechecks_incomplete_manifest_without_manual_refresh(
+    tmp_path, monkeypatch, failed
+):
+    import json
+    from pathlib import Path
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ai_backend.features.daejeon_monthly import source_path
+    from ai_backend.features.dataset_catalog import CatalogLookup
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    month = "2025-04"
+    identity = source_path(tmp_path, "station_identity", "")
+    target = source_path(tmp_path, "id_targets", month)
+    rental = source_path(tmp_path, "rentals", month)
+    bike = identity.parent.parent
+    prebuilt = bike / "targets/model_c_recorded_v1_120m-v2/2025-03/targets.parquet"
+    for path in (identity, target, rental, prebuilt):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    # 기준판의 기간 읽기까지 성공해야 명세 복구 후 목록을 재사용할 수 있다.
+    pq.write_table(pa.table({"snapshot_month": [month]}), identity)
+    target.with_name("manifest.json").touch()
+    release = bike / "station_rekey_v1/manifest.json"
+    release.write_text(json.dumps({
+        "region": "daejeon",
+        "outputs": {target.relative_to(release.parent).as_posix(): {}},
+    }), encoding="utf8")
+    receipt = rental.with_name("manifest.json")
+    receipt.write_text(json.dumps({
+        "region": "daejeon", "range": ["2025-01", month],
+    }), encoding="utf8")
+    unavailable = release if failed == "release" else receipt
+    read_text = Path.read_text
+
+    def offline(path, *args, **kwargs):
+        if path == unavailable:
+            raise PermissionError("offline")
+        return read_text(path, *args, **kwargs)
+
+    def months():
+        lookup = CatalogLookup()
+        entries = list_datasets(
+            tmp_path, tmp_path / "out", region="daejeon",
+            horizon=PredictionHorizon(120), lookup=lookup,
+        )
+        return lookup.reused, {
+            file for entry in entries
+            if entry.selection_key in {"source:targets", "source:targets_120m"}
+            for file in entry.files
+        }
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", offline)
+        assert months() == (False, {prebuilt})
+    assert months() == (False, {prebuilt, target})
+    assert months() == (True, {prebuilt, target})
