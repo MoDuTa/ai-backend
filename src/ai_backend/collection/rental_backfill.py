@@ -87,6 +87,17 @@ def read_quality(path):
     return {**counts, "rejected_by_reason": reasons}
 
 
+def receipt_root(output, receipts):
+    """원본 업로드 범위 밖에 출력 폴더별로 보완 상태를 보관한다."""
+    raw = output.resolve()
+    if receipts is None:
+        receipts = raw.parent / f"{raw.name}.receipts"
+    root = receipts.resolve()
+    if root.is_relative_to(raw):
+        raise ValueError("--receipts는 --output 폴더 밖에 지정하세요.")
+    return root
+
+
 def restore(planned, existing, output, receipts, prior):
     """새 수집과 별개로 게시 확인이 없는 기존 파일의 경고를 이번 보고서에 싣는다."""
     known = set(existing)
@@ -95,7 +106,7 @@ def restore(planned, existing, output, receipts, prior):
             root = receipts if name.startswith("metadata/") else output
             if (root / name).is_file():
                 known.add(name)
-    restored, unavailable = {}, []
+    restored, unavailable, legacy = {}, [], []
     for key in unreported(planned, known):
         path = output / key
         if not path.is_file():
@@ -118,12 +129,12 @@ def restore(planned, existing, output, receipts, prior):
             continue
         if quality is None:
             unavailable.append(key)
-            write_marker(receipts, key, "reported")
+            legacy.append(key)
             continue
         restored[key] = quality
         if "/backfill" in key and needs_retry(quality):
             known.add(marker(key, "partial"))
-    return known, restored, unavailable
+    return known, restored, unavailable, legacy
 
 
 def needs_retry(quality):
@@ -153,6 +164,10 @@ def receipt_states(summary):
         elif "/backfill" in key or any(quality[field] for field in COUNTS):
             # 정상 최근 파일은 같은 회차를 다시 실행할 때만 조회되므로 별도 파일을 만들지 않는다.
             yield key, "reported"
+    # 품질 필드가 없는 구버전만 보고 완료로 인정하고 읽기 실패는 다시 복구한다.
+    for key in summary.get("quality_legacy", []):
+        if key in summary.get("quality_unavailable", []) and key not in failed:
+            yield key, "reported"
     for key in failed:
         if "/backfill-" in key:
             yield key, "failed"
@@ -167,10 +182,6 @@ def confirmed_receipts(root, summary):
     ):
         return []
     allowed = {marker(key, state) for key, state in receipt_states(summary)}
-    # 품질 필드가 없는 구버전 원본만 restore에서 별도로 상태 파일을 만든다.
-    allowed.update(
-        marker(key, "reported") for key in summary.get("quality_unavailable", [])
-    )
     staged = {
         path.relative_to(root).as_posix()
         for path in root.rglob("*.json")

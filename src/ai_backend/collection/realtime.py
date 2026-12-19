@@ -199,8 +199,8 @@ def collect_plan(
     rental_quality = {}
     request_plan = planned
     if kind == "rental_history":
-        receipts = receipts or output
-        existing, rental_quality, unavailable = rental_backfill.restore(
+        receipts = rental_backfill.receipt_root(output, receipts)
+        existing, rental_quality, unavailable, legacy = rental_backfill.restore(
             planned, existing, output, receipts, prior
         )
         restored = sorted(rental_quality)
@@ -289,9 +289,8 @@ def collect_plan(
         # 시간대별 집계에는 원본 행 없이 고정된 사유 코드와 건수만 넣는다.
         summary["quality_restored"] = restored
         summary["quality_unavailable"] = unavailable
+        summary["quality_legacy"] = legacy
         summary["rental_quality"] = rental_quality
-        for key, state in rental_backfill.receipt_states(summary):
-            rental_backfill.write_marker(receipts, key, state)
         for field in rental_backfill.COUNTS:
             summary[field] = sum(q[field] for q in rental_quality.values())
         # 파일 수와 거래 행 수를 분리한다. 같은 거래가 다음 조회에도 나타날 수 있다.
@@ -329,6 +328,12 @@ def collect_plan(
         )
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+    if kind == "rental_history":
+        # 요약 저장 전에는 경고를 다시 읽을 수 있어야 한다. 요약을 생략해도
+        # 실패 보고서에 기록한 보완 시도는 재시도 한도에 반영한다.
+        for key, state in rental_backfill.receipt_states(summary):
+            if summary_path is not None or state == "failed":
+                rental_backfill.write_marker(receipts, key, state)
     return not failed and not deferred
 
 
@@ -349,7 +354,9 @@ def main():
         "--started-at", type=datetime.fromisoformat, help="동일 실행의 계획 기준 시각"
     )
     parser.add_argument(
-        "--receipts", type=Path, help="대여이력 보완 상태를 저장할 폴더"
+        "--receipts",
+        type=Path,
+        help="원본 밖의 대여이력 상태 폴더 (기본: <output>.receipts)",
     )
     parser.add_argument(
         "--list-lookup",

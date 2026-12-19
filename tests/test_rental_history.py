@@ -424,12 +424,13 @@ def test_partial_backfill_limited_and_immutable(tmp_path, monkeypatch, fixed):
         )
         info = json.loads(report.read_bytes())
         assert info["backfill_files"] == 1 and info["recent_files"] == 0
-        for item in output.rglob("*"):
-            if item.is_file():
-                dest = root / item.relative_to(output)
-                assert not dest.exists()
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(item.read_bytes())
+        for folder in (output, tmp_path / f"run-{index}.receipts"):
+            for item in folder.rglob("*"):
+                if item.is_file():
+                    dest = root / item.relative_to(folder)
+                    assert not dest.exists()
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(item.read_bytes())
         if index == 0:
             original = (root / key).read_bytes()
     assert len(calls) == (2 if fixed else 3)
@@ -508,6 +509,50 @@ def test_backfill_coverage_independent_of_retry_outcome(
     assert result["failed"] == (
         [] if deferred else [{"key": keys[requested], "error": "timeout"}]
     )
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_local_warning_waits_for_saved_summary(tmp_path, monkeypatch, explicit):
+    from ai_backend.collection.rental_backfill import marker
+
+    plan = [next(trips.rental_tasks(HOUR))]
+    key = plan[0][0]
+    raw = tmp_path / "raw"
+    receipts = tmp_path / ("custom" if explicit else "raw.receipts")
+    kwargs = {"receipts": receipts} if explicit else {}
+    args = ("rental_history", HOUR, raw, set(), plan)
+    monkeypatch.setattr(
+        trips, "fetch", lambda *_: response([ride(), dict(ride("b"), RENT_ID="bad")])
+    )
+    # 요약을 쓸 수 없는 경로여도 이미 저장한 원본은 남는다.
+    with pytest.raises(OSError):
+        realtime.collect_plan(*args, tmp_path, **kwargs)
+    original = (raw / key).read_bytes()
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("stored"))
+    assert realtime.collect_plan(*args, **kwargs)
+    assert not receipts.exists()
+    assert not (raw / "metadata" / "rental_history").exists()
+
+    summary = tmp_path / "summary.json"
+    assert realtime.collect_plan(*args, summary, **kwargs)
+    result = json.loads(summary.read_bytes())
+    assert result["quality_restored"] == [key]
+    assert result["invalid_rows"] == 1
+    assert (receipts / marker(key, "reported")).is_file()
+    assert not (raw / "metadata" / "rental_history").exists()
+    assert realtime.collect_plan(*args, summary, **kwargs)
+    assert json.loads(summary.read_bytes())["quality_restored"] == []
+    assert (raw / key).read_bytes() == original
+
+
+@pytest.mark.parametrize("name", [".", "nested"])
+def test_receipts_cannot_be_staged_inside_raw(tmp_path, name):
+    raw = tmp_path / "raw"
+    with pytest.raises(ValueError, match="--receipts"):
+        realtime.collect_plan(
+            "rental_history", HOUR, raw, set(), [], receipts=raw / name
+        )
+    assert not raw.exists()
 
 
 def test_restore_existing_warning_after_report_failure(tmp_path, monkeypatch):
@@ -628,7 +673,7 @@ def test_recovered_partial_triggers_separate_backfill(tmp_path, monkeypatch):
     assert realtime.collect_plan(
         "rental_history", now, out, {key}, plan, summary, prior=prior
     )
-    assert (out / marker(key, "partial")).is_file()
+    assert (tmp_path / "raw.receipts" / marker(key, "partial")).is_file()
     assert (out / list(variants(key))[1]).is_file()
     result = json.loads(summary.read_bytes())
     assert result["invalid_rows"] == result["backfill_files"] == result["written"] == 1
@@ -639,6 +684,8 @@ def test_recovered_partial_triggers_separate_backfill(tmp_path, monkeypatch):
 def test_unavailable_quality_keeps_new_collection_and_omits_private_values(
     tmp_path, monkeypatch, bad
 ):
+    from ai_backend.collection.rental_backfill import confirmed_receipts, marker
+
     plan = list(trips.rental_tasks(HOUR))[:2]
     key = plan[0][0]
     prior = tmp_path / "prior"
@@ -661,11 +708,26 @@ def test_unavailable_quality_keeps_new_collection_and_omits_private_values(
             json.dump({"schema_version": 1, "pages": [{"response": obj}]}, stream)
     monkeypatch.setattr(trips, "fetch", lambda *_: response([]))
     summary = tmp_path / "report.json"
+    receipts = tmp_path / "raw.receipts"
+    with pytest.raises(OSError):
+        realtime.collect_plan(
+            "rental_history",
+            HOUR,
+            tmp_path / "raw",
+            {key},
+            plan[:1],
+            tmp_path,
+            prior=prior,
+        )
+    assert not receipts.exists()
     assert realtime.collect_plan(
         "rental_history", HOUR, tmp_path / "raw", {key}, plan, summary, prior=prior
     )
     report = json.loads(summary.read_bytes())
     assert report["quality_unavailable"] == [key] and report["written"] == 1
+    expected = [marker(key, "reported")] if bad == "legacy" else []
+    assert confirmed_receipts(receipts, report) == expected
+    assert (receipts / marker(key, "reported")).exists() == (bad == "legacy")
     assert "private" not in json.dumps(report)
 
 
