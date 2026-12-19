@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.duckdb_config import monthly_config
 from ai_backend.features import daejeon_monthly, local_data
 from ai_backend.features.custom_features import stage_custom_feature
@@ -86,6 +87,7 @@ from ai_backend.preprocessing.rental_profile import profile_metadata
 from ai_backend.preprocessing.rental_profile_pf import pf_metadata, stage_pf
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.scratch import scratch_root
+from ai_backend.storage.inputs import comparable_sources, seoul_source_metadata
 from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
@@ -439,6 +441,7 @@ def build_monthly_dataset(
         if key == "srtm_elevation" or key in inputs.custom
     )
     source_hashes = {s["path"]: s["sha256"] for s in sources}
+    comparable = comparable_sources(source_hashes)
     validate_status_sources(status_files, source_hashes)
     recent_info = None
     if not daejeon and (
@@ -461,7 +464,10 @@ def build_monthly_dataset(
         )
         if not rental_info or rental_info["basis"] != expected_basis:
             raise ValueError("평소 이용량의 적용 월과 운영·수집 기준을 확인하세요.")
-        if any(source_hashes.get(k) != v for k, v in rental_info["sources"].items()):
+        if any(
+            comparable.get(k) != v
+            for k, v in comparable_sources(rental_info["sources"]).items()
+        ):
             raise ValueError("평소 이용량 입력 버전이 다릅니다. 다시 정제하세요.")
     if sdot_pending is not None and (
         sdot_pending.exists() or file_versions(sdot) != sdot_versions
@@ -571,11 +577,11 @@ def build_monthly_dataset(
                 for day in (inputs.start, inputs.start - timedelta(days=1))
             }
             actual = {
-                item["path"]: item["sha256"]
-                for item in sources
-                if item["path"] in TARGET_EVIDENCE_FILES or item["path"] in recent_paths
+                path: digest
+                for path, digest in comparable.items()
+                if path in TARGET_EVIDENCE_FILES or path in recent_paths
             }
-            if actual != recent_info.get("sources"):
+            if actual != comparable_sources(recent_info["sources"]):
                 raise ValueError(
                     "10분 집계 또는 운영·수집 근거가 바뀌었습니다. 직전 이용량을 다시 정제하세요."
                 )
@@ -631,6 +637,8 @@ def build_monthly_dataset(
                 if (recipe := inputs.custom.get(key))
             },
         }
+        if not daejeon:
+            metadata.update(seoul_source_metadata(source_hashes))
         if weather_info:
             metadata["weather_fallback"] = weather_info
         if daejeon:
@@ -682,7 +690,7 @@ def build_monthly_dataset(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--drive-root", required=True, type=Path)
-    parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
+    parser.add_argument("--output-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument("--month", required=True)
     parser.add_argument(
         "--max-minutes",

@@ -4,10 +4,11 @@ import re
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
-SEOUL = "seoul"
-DAEJEON = "daejeon"
-REGIONS = Path("regions")
-REGION_ID = re.compile(r"[a-z][a-z0-9_]*")
+from ai_backend.core import paths
+from ai_backend.core.paths import DAEJEON, REGIONS, SEOUL, region_root
+from ai_backend.storage.inputs import input_key
+
+REGION_ID = paths.REGION_ID
 REGION_LABELS = {
     SEOUL: "서울",
     "busan_gijang": "부산 기장",
@@ -65,22 +66,14 @@ def shared_artifact_dir(drive: Path, kind: str, region: str = SEOUL) -> Path:
     """Drive는 지역별 루트 아래에 학습셋, 모델, 완료한 튜닝 이력을 보관한다."""
     if kind not in ARTIFACT_DIRS:
         raise ValueError("학습 산출물 폴더 종류를 확인하세요.")
-    parent = regional_output(drive, region)
-    return artifact_path(parent, kind)
+    layout = paths.RegionPaths(drive, training_region(region))
+    selected = getattr(layout, kind)
+    return artifact_path(drive, *selected.relative_to(drive).parts)
 
 
 def evaluation_dir(models: Path, identity: str) -> Path:
     """지역이 결정된 모델 루트에서 해당 모델의 검증 결과 폴더를 찾는다."""
     return artifact_path(models, "evaluations", identity)
-
-
-def region_root(root: Path, region: str) -> Path:
-    if not REGION_ID.fullmatch(region):
-        raise ValueError(f"지역 ID 형식이 올바르지 않습니다. {region}")
-    scope = root / REGIONS / region
-    if not scope.resolve().is_relative_to(root.resolve()):
-        raise ValueError(f"지역 폴더가 공유 Drive 밖을 가리킵니다. {region}")
-    return scope
 
 
 def region_options(root: Path | None) -> dict[str, str]:
@@ -121,6 +114,8 @@ def is_seoul_legacy(parts: tuple[str, ...]) -> bool:
 
 def is_regional_source(relative: PurePosixPath, region: str) -> bool:
     parts = relative.parts
+    if region == SEOUL and parts[:3] == ("common", "calendar", "holiday"):
+        return True
     if parts[:2] == ("regions", region):
         return len(parts) > 2 and (len(parts) == 3 or parts[2] not in NON_DATA_DIRS)
     return region == SEOUL and is_seoul_legacy(parts)
@@ -148,7 +143,8 @@ def nationwide_destination(
 def resolve_regional_input(root: Path, relative: PurePosixPath, region: str) -> Path:
     """예전 전국 자료 위치가 비어 있으면 같은 지역의 이동 경로를 사용합니다."""
     boundary = root.resolve()
-    for candidate in (relative, nationwide_destination(relative, region)):
+    mapped = PurePosixPath(input_key(root, relative).as_posix()) if region == SEOUL else relative
+    for candidate in dict.fromkeys((relative, mapped, nationwide_destination(relative, region))):
         if candidate is None:
             continue
         path = root / candidate

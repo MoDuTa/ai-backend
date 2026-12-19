@@ -14,6 +14,8 @@ from uuid import uuid4
 
 from pydantic import Field, ValidationError
 
+from ai_backend.core import settings as storage_settings
+from ai_backend.core.paths import RegionPaths
 from ai_backend.local_job import local_job
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
@@ -21,7 +23,7 @@ from .auth import Client, DriveError
 from .client import Conflict
 from .job_schema import TERMINAL, JobId, Record, Request, Status
 from .job_store import WORKER, folder_version
-from .training_requests import TrainingStore
+from .training_requests import ModelRoot, TrainingStore
 
 LOG = logging.getLogger("moduta.worker")
 DEFAULT_REQUEST_SYNC_TIMEOUT = 600
@@ -41,6 +43,7 @@ class Active(Record):
     run_id: str = Field(pattern=r"^run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}$")
     phase: Literal["claim", "training", "publish", "sync", "failed"] = "claim"
     checksums: dict[str, str] | None = None
+    model_root: ModelRoot | None = Field(default=None, exclude_if=lambda value: value is None)
     error: str = ""
 
 
@@ -71,7 +74,7 @@ class Worker:
         self.drive = drive.resolve()
         self.models = models.resolve()
         self.tracking = tracking.resolve()
-        if not self.drive.is_dir() or not (self.drive / "training_sets").is_dir():
+        if not self.drive.is_dir() or not RegionPaths(self.drive).training_sets.is_dir():
             raise ValueError(
                 "공유 Drive의 bike-ai와 training_sets 동기화 위치를 확인하세요."
             )
@@ -238,14 +241,14 @@ class Worker:
             if self.status.progress < 95:
                 self._post("running", 95, "모델과 검증 결과 게시 중")
             try:
-                hashes = worker_model.publish(req, folder, self.drive)
+                hashes, model_root = worker_model.publish(req, folder, self.drive)
             except (ValueError, KeyError, TypeError, FileExistsError):
                 LOG.exception("게시 검증 실패 · %s", self.active.run_id)
                 self._save(
                     "failed", error="게시 검증 실패 · 로컬 실행 기록을 확인하세요."
                 )
             else:
-                self._save("sync", checksums=hashes)
+                self._save("sync", checksums=hashes, model_root=model_root)
         if self.active.phase == "failed":
             self._post("failed", self.status.progress, self.active.error)
             return self._finish()
@@ -256,6 +259,7 @@ class Worker:
             self.active.run_id,
             self.active.checksums,
             req.training.max_minutes,
+            model_root=self.active.model_root,
         ):
             return "sync"
         self._post(
@@ -293,7 +297,7 @@ class Worker:
 
         # 공유 루트가 끊겼거나 PC 폴더 전체가 보이지 않으면 일괄 실패를 피한다.
         folder = self.drive / "jobs" / self.id / req.job_id
-        if not (self.drive / "training_sets").is_dir() or not (
+        if not RegionPaths(self.drive).training_sets.is_dir() or not (
             folder.is_dir() or any(self._synced(other) for other in requests[1:])
         ):
             LOG.warning("%s · Drive 동기화 위치 확인 필요 · 실패 처리 보류", req.job_id)
@@ -407,13 +411,13 @@ def main():
         "--worker", default=os.getenv("MODUTA_WORKER_ID"), help="이 PC에 할당한 고유 ID"
     )
     parser.add_argument(
-        "--drive-root", type=Path, default=os.getenv("MODUTA_DRIVE_ROOT") or None
+        "--drive-root", type=Path, default=storage_settings.drive_root()
     )
-    parser.add_argument("--models-dir", type=Path, default=Path("data/models/model_c"))
+    parser.add_argument("--models-dir", type=Path, default=storage_settings.MODEL_C)
     parser.add_argument(
         "--tracking-dir",
         type=Path,
-        default=os.getenv("MODUTA_MLFLOW_DIR") or "data/mlflow",
+        default=storage_settings.tracking_dir(),
     )
     parser.add_argument("--poll-seconds", type=int, default=30)
     parser.add_argument(

@@ -465,3 +465,21 @@ def test_offline_publication_can_retry(fixed, tmp_path, monkeypatch):
     assert len(attempts) >= 2
     entries, warnings = catalog(fixed.parent, offline)
     assert not warnings and "Drive" in entries[fixed.name].locations
+
+
+def test_regional_q04_inputs_and_publication(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    area = tmp_path / "regions/seoul"
+    (area / "processed").mkdir(parents=True)
+    before = build_fixed(tmp_path)
+    (tmp_path / "processed/bike/seoul").rename(area / "processed/bike")
+    fixed = build_q04(
+        tmp_path, tmp_path / "local", train_start="2025-05", end="2025-08"
+    )
+    assert verify(fixed)["inputs"] == verify(before)["inputs"]
+    assert all(key.startswith("processed/bike/seoul/") for key in verify(fixed)["inputs"])
+    assert fixed.name == before.name
+    shared = publish_set(fixed, tmp_path)
+    assert shared == area / "evaluation" / fixed.name
+    assert verify(shared) == verify(fixed)

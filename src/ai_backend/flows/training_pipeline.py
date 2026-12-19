@@ -19,6 +19,7 @@ from prefect.settings import (
     temporary_settings,
 )
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.features.dataset_catalog import unversioned_feature_profile
 from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.profile_versions import (
@@ -38,6 +39,7 @@ from ai_backend.flows.workflow_state import (
 )
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.storage.inputs import input_path
 from ai_backend.training import daejeon_policy
 from ai_backend.training.evaluate_model_c import (
     restore_catboost,
@@ -331,8 +333,8 @@ def train_workflow_model(
             Path(request.models),
             Selection(request.profile, training, request.start, request.end, request.max_minutes),
             region=request.region,
-            inventory_dir=drive / INVENTORY_COUNTS if request.region == SEOUL else None,
-            rental_dir=drive / RENTAL_COUNTS if request.region == SEOUL else None,
+            inventory_dir=input_path(drive, INVENTORY_COUNTS) if request.region == SEOUL else None,
+            rental_dir=input_path(drive, RENTAL_COUNTS) if request.region == SEOUL else None,
             rounds=request.rounds,
             settings=request.settings,
             algorithm=request.algorithm,
@@ -786,7 +788,7 @@ def main() -> None:
                 args.workflow_dir,
                 WorkflowRequest(
                     str(args.drive_root.resolve()),
-                    str((args.dataset_dir or Path("data/training_sets")).resolve()),
+                    str((args.dataset_dir or storage_settings.TRAINING_SETS).resolve()),
                     str((args.models_dir or DEFAULT_MODELS_DIR).resolve()),
                     str(local_tracking_dir().resolve()),
                     tuple(args.train_months),

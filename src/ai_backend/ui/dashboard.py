@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 from asyncio import Task, shield
 from copy import copy
 from dataclasses import replace
@@ -12,6 +11,7 @@ from pathlib import Path
 import psutil
 from nicegui import run, ui
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.features import local_data
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import (
@@ -191,7 +191,7 @@ def dashboard(
     output_dir: Path,
     models_dir: Path,
     workflow_dir: Path = DEFAULT_WORKFLOWS_DIR,
-    tuning_dir: Path = Path("data/optuna"),
+    tuning_dir: Path = storage_settings.OPTUNA,
     *,
     training_job: TrainingJob | None = None,
     state: TabState | None = None,
@@ -1293,7 +1293,7 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("data/training_sets"),
+        default=storage_settings.TRAINING_SETS,
         help="생성한 월별 데이터셋 폴더",
     )
     parser.add_argument(
@@ -1306,13 +1306,11 @@ def main() -> None:
     parser.add_argument(
         "--tuning-dir",
         type=Path,
-        default=Path("data/optuna"),
+        default=storage_settings.OPTUNA,
         help="로컬 Optuna Study 폴더",
     )
     args = parser.parse_args()
-    drive = args.drive_root
-    if drive is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
-        drive = Path(configured_drive)
+    drive = storage_settings.drive_root(args.drive_root)
     training_job = TrainingJob()
 
     @ui.page("/", reconnect_timeout=RECONNECT_SECONDS)

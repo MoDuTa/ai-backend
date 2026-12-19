@@ -28,6 +28,7 @@ from ai_backend.features.rental_windows import (
 )
 from ai_backend.preprocessing.rental_10min import parse_month, publish
 from ai_backend.scratch import scratch_root
+from ai_backend.storage.inputs import input_path
 
 SLOTS_PER_DAY = 144
 WEEK = 7 * SLOTS_PER_DAY
@@ -238,17 +239,17 @@ SCHEMA = pa.schema(
 def status_inputs(root: Path, month: str):
     start = datetime.fromisoformat(f"{parse_month(month)}-01")
     end = (start + timedelta(days=32)).replace(day=1)
-    snapshot = root / STATION_SNAPSHOTS
+    snapshot = input_path(root, STATION_SNAPSHOTS)
     previous = (start - timedelta(days=1)).strftime("%Y-%m")
     following = end.strftime("%Y-%m")
     rental_paths = [
-        root / RENTAL_COUNTS / f"{m}.parquet" for m in (previous, month, following)
+        input_path(root, RENTAL_COUNTS) / f"{m}.parquet" for m in (previous, month, following)
     ]
-    stock_paths = [root / INVENTORY_COUNTS / f"{m}.parquet" for m in (month, following)]
+    stock_paths = [input_path(root, INVENTORY_COUNTS) / f"{m}.parquet" for m in (month, following)]
     for required in (snapshot, rental_paths[1], stock_paths[0]):
         if not required.is_file():
             raise FileNotFoundError(required)
-    evidence = tuple(root / key for key in TARGET_EVIDENCE_FILES)
+    evidence = tuple(input_path(root, key) for key in TARGET_EVIDENCE_FILES)
     if not all(p.is_file() for p in evidence):
         evidence = ()
     rentals = [p for p in rental_paths if p.is_file()]
@@ -259,7 +260,7 @@ def status_inputs(root: Path, month: str):
 def build_rental_status(root: Path, month: str, *, overwrite: bool = False) -> Path:
     start = datetime.fromisoformat(f"{parse_month(month)}-01")
     end = (start + timedelta(days=32)).replace(day=1)
-    output = root / SOURCES["rental_status"].pattern.format(month=month)
+    output = input_path(root, SOURCES["rental_status"].pattern.format(month=month))
     if output.exists() and not overwrite:
         raise FileExistsError(
             f"이미 저장된 월입니다. 교체하려면 --overwrite 사용: {output}"
@@ -281,7 +282,7 @@ def build_rental_status(root: Path, month: str, *, overwrite: bool = False) -> P
             for p in (
                 *rental_paths,
                 *stock_paths,
-                *(root / key for key in TARGET_EVIDENCE_FILES),
+                *(input_path(root, key) for key in TARGET_EVIDENCE_FILES),
             )
             if not p.is_file()
         ],

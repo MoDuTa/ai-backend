@@ -19,6 +19,7 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param, RunT
 from mlflow.exceptions import MlflowException
 from sqlalchemy.exc import SQLAlchemyError
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
 from ai_backend.features.publish_directory import publish_directory
 from ai_backend.features.regions import (
@@ -34,6 +35,7 @@ from ai_backend.features.sharing_policy import (
     run_local_only,
 )
 from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.training_settings import MODEL_ALGORITHMS
@@ -98,7 +100,7 @@ class Operator:
 
 
 def local_tracking_dir() -> Path:
-    return Path(os.environ.get("MODUTA_MLFLOW_DIR") or "data/mlflow")
+    return storage_settings.tracking_dir()
 
 
 def tracking_client(directory: Path) -> MlflowClient:
@@ -510,7 +512,7 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     # 원본 Study와 모델은 공유 폴더를 만들기 전에 검사한다. 수동 재게시에도 적용한다.
     if source_study and source_study.get("local_only"):
         raise ValueError(NOTICE)
-    output = artifact_path(parent, folder.name)
+    output = FileStore(drive).checked(artifact_path(parent, folder.name))
     parent.mkdir(parents=True, exist_ok=True)
 
     def ensure_study(artifacts: Path) -> None:

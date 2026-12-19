@@ -42,6 +42,8 @@
 
 ### 팀 공유 범위와 확장 방향
 
+공유 경로를 추가할 때 [저장소 전환 기준](docs/storage-layout.md)을 확인합니다. 지역별 저장 위치는 `core.paths.RegionPaths`, 기존 등록 키의 파일 조회는 `storage.inputs.input_path`, 상대 경로와 연결 폴더 검사는 `storage.filesystem.FileStore`를 사용합니다. 공유 루트에는 항상 `bike-ai`를 넘깁니다. 폴더를 실제로 이동하거나 정제본의 원본 해시를 다시 쓰지 않고 임시 Drive에서 두 구조를 검증합니다. 경로 변경 시 `tests/test_storage_layout.py`와 `tests/test_dataset_sharing.py`를 함께 실행합니다.
+
 | 위치 | 관리할 내용 |
 | --- | --- |
 | GitHub | 공통 Python 코드, 기본 등록 설정, 화면, 테스트, 문서. 새로운 계산·결합 방식은 이를 지원하는 코드도 함께 배포합니다. |

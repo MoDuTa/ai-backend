@@ -16,6 +16,7 @@ from ai_backend.features.registry import STATION_SNAPSHOTS
 from ai_backend.preprocessing.rental_10min import csv_streams, read_chunks, source_month
 from ai_backend.preprocessing.station_transit_map import Snapshot, bike_snapshots
 from ai_backend.simulation.return_policy import PolicyTrace
+from ai_backend.storage.inputs import input_path
 
 HISTORY = Path("raw/bike/seoul/rental_history")
 INVENTORY = Path("processed/bike/seoul/inventory")
@@ -35,7 +36,7 @@ class ReplayInputs:
 
 
 def stations(drive: Path, day: date) -> tuple[Snapshot, pd.DataFrame]:
-    snapshots = bike_snapshots(drive / STATION_SNAPSHOTS, day)
+    snapshots = bike_snapshots(input_path(drive, STATION_SNAPSHOTS), day)
     if not snapshots:
         raise ValueError(f"{day} 이전에 공개된 대여소 기준판이 없습니다.")
     snapshot = max(snapshots, key=lambda s: s.basis_date)
@@ -46,7 +47,7 @@ def stations(drive: Path, day: date) -> tuple[Snapshot, pd.DataFrame]:
 
 def trip_month(drive: Path, month: str, cache: Path) -> Path | None:
     """Cache only the selected month. A failed download never publishes a partial file."""
-    directory = drive / HISTORY / month[:4]
+    directory = input_path(drive, HISTORY) / month[:4]
     paths = sorted(
         p
         for p in directory.glob("*")
@@ -225,7 +226,7 @@ def daily_trips(
 
 
 def observations(drive: Path, day: date) -> pd.DataFrame:
-    path = drive / INVENTORY / f"{day:%Y-%m}.parquet"
+    path = input_path(drive, INVENTORY) / f"{day:%Y-%m}.parquet"
     if not path.is_file():
         return pd.DataFrame(columns=["observed_at_kst", "station_no", "stock_count"])
     start = datetime.combine(day, time())

@@ -261,3 +261,19 @@ def test_cli_produces_distinct_months_from_one_profile(tmp_path, monkeypatch):
         assert checksum(folder / "features.parquet") == checksum(
             source.parent / month / "features.parquet"
         )
+
+
+@pytest.mark.parametrize("copied_location", [True, False])
+def test_upgrade_refreshes_only_reread_locations_after_rollback(tmp_path, copied_location):
+    drive, source, out = seoul(tmp_path)
+    parent = read(source / "manifest.json")
+    rental = f"{RENTAL_COUNTS}/{MONTH}.parquet"
+    old = "processed/bike/seoul/"
+    new = "regions/seoul/processed/bike/"
+    keep = {STATION_SNAPSHOTS: STATION_SNAPSHOTS.replace(old, new)} if copied_location else {}
+    parent["source_locations"] = {**keep, rental: rental.replace(old, new)}
+    save(source / "manifest.json", parent)
+
+    folder = upgrade.upgrade_targets(drive, source, out)
+    assert read(folder / "manifest.json").get("source_locations", {}) == keep
+    assert read(source / "manifest.json") == parent

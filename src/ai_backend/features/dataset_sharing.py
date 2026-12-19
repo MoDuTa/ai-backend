@@ -12,6 +12,7 @@ from ai_backend.features.dataset_catalog import MONTH_PATTERN, shared_training_d
 from ai_backend.features.publish_directory import publish_directory
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.features.sharing_policy import check_dataset
+from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
 DATASET_FILES = ("features.parquet", "targets.parquet", "manifest.json")
@@ -30,7 +31,7 @@ def publish_monthly_dataset(
     """Keep the relative layout and protect any existing shared copy."""
     if region not in (SEOUL, DAEJEON):
         raise ValueError("지원하지 않는 학습셋 지역입니다.")
-    relative = folder.resolve().relative_to(output_dir.resolve())
+    relative = FileStore(output_dir).checked(folder).resolve().relative_to(output_dir.resolve())
     parts = relative.parts
     version = parts[0] if parts and parts[0].startswith("horizon-") else None
     if version:
@@ -49,11 +50,10 @@ def publish_monthly_dataset(
         shared = shared_training_dir(drive_root, region)
     except ValueError as exc:
         raise ValueError("학습셋 공유 경로가 Drive 범위를 벗어납니다. 지역 폴더를 확인하세요.") from exc
-    destination = (shared / relative).resolve()
-    if not destination.is_relative_to(drive_root):
-        raise ValueError(f"학습셋 공유 경로가 Drive 범위를 벗어납니다. {destination}")
-    if destination != shared / relative:
-        raise ValueError("학습셋 공유 경로가 다른 지역 또는 피처 폴더를 가리킵니다.")
+    destination = FileStore(drive_root).checked(
+        shared / relative,
+        "학습셋 공유 경로가 Drive 범위를 벗어납니다.",
+    )
     manifest_bytes = (folder / "manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
     if not isinstance(manifest, dict) or manifest.get("month") != folder.name:

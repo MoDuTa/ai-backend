@@ -308,3 +308,27 @@ def test_annual_data_without_monthly_observations(drive):
     inputs = find_month_inputs(drive, MONTH, region="daejeon")
     for key in ("pressure", "weather", "precipitation"):
         assert key not in inputs.files and "해당 월 자료" in inputs.custom_errors[key]
+
+
+def test_common_holidays_survive_move_and_rollback(drive, tmp_path):
+    old = drive / HOLIDAY_FILES.format(year=2025)
+    old.parent.mkdir(parents=True, exist_ok=True)
+    item = {"locdate": 20250401, "dateName": "공휴일 예시", "isHoliday": "Y"}
+    old.write_text(json.dumps({"response": {"body": {"items": {"item": item}}}}), "utf8")
+    plan = MonthlyPipeline(drive, tmp_path / "before", ("holidays",), "daejeon")
+    plan.generate(MONTH)
+    moved = drive / "common/calendar"
+    moved.parent.mkdir(exist_ok=True)
+    (drive / "raw/calendar").rename(moved)
+    previous = json.loads((plan.folder(MONTH) / "manifest.json").read_bytes())
+    plan.matching_sources(MONTH, previous)
+    current = MonthlyPipeline(drive, tmp_path / "after", ("holidays",), "daejeon")
+    current.generate(MONTH)
+    frame = pd.read_parquet(current.folder(MONTH) / "features.parquet")
+    assert frame.loc[frame.prediction_at_kst.dt.day == 1, "is_holiday"].all()
+    moved.rename(drive / "raw/calendar")
+    report = json.loads((current.folder(MONTH) / "manifest.json").read_bytes())
+    current.matching_sources(MONTH, report)
+    old.write_text(old.read_text("utf8") + " ", "utf8")
+    with pytest.raises(ValueError, match="입력 버전"):
+        current.matching_sources(MONTH, report)

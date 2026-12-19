@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from itertools import batched
+from typing import Literal, get_args
 
 from pydantic import ValidationError
 
@@ -21,6 +22,7 @@ from .client import FOLDER, Conflict
 from .job_schema import MONTH_PATTERN, PROFILE_PATTERN, Request, Training
 from .job_store import WORKER, JobStore, valid_id
 
+ModelRoot = Literal["models", "regions/seoul/models"]
 REQUIRED = ("manifest.json", "features.parquet", "targets.parquet")
 
 
@@ -28,8 +30,12 @@ class TrainingStore(JobStore):
     """학습셋 본문을 내려받지 않고 선택 가능한 월과 파일 버전을 확인한다."""
 
     def _folders(self, parent, pattern):
+        return self._checked_folders(self._children(parent), pattern)
+
+    @staticmethod
+    def _checked_folders(items, pattern):
         folders = {}
-        for item in self._children(parent):
+        for item in items:
             name = item["name"]
             if not re.fullmatch(pattern, name):
                 continue
@@ -65,8 +71,22 @@ class TrainingStore(JobStore):
                 if all(files[folder].get(key) for key in REQUIRED):
                     yield month, files[folder]
 
+    def _shared_folder(self, name):
+        # Mirror RegionPaths: a legacy result folder wins until it is moved.
+        # 한 번 조회한 전체 페이지에서 실제로 선택할 분기만 검증한다.
+        items = [item for item in self._children(self.root) if item["name"] in (name, "regions")]
+        legacy = self._checked_folders(items, re.escape(name))
+        if name in legacy:
+            return legacy[name]
+        regions = self._checked_folders(items, "regions")
+        if "regions" in regions:
+            area = self._folders(regions["regions"], "seoul").get("seoul")
+            if area:
+                return self._folders(area, name).get(name)
+        return None
+
     def _profiles(self, selection, max_minutes=60):
-        root = self._folders(self.root, "training_sets").get("training_sets")
+        root = self._shared_folder("training_sets")
         if not root:
             return
         minutes = selection.max_minutes if selection else max_minutes
@@ -125,10 +145,22 @@ class TrainingStore(JobStore):
                 raise ValueError(f"{month} 공유 학습셋의 체크섬이 없습니다.")
         return versions
 
-    def published(self, algorithm, run_id, expected, max_minutes=60):
+    def published(
+        self, algorithm, run_id, expected, max_minutes=60, *, model_root: ModelRoot | None = None
+    ):
         """동기화 폴더에 저장한 실행이 팀 Drive API에서도 동일한지 확인한다."""
-        folder = self.root
-        for name in (*PredictionHorizon(max_minutes).model_parts, algorithm, run_id):
+        base, *parts = PredictionHorizon(max_minutes).model_parts
+        if model_root is None:
+            # 게시 위치를 기록하지 않은 구버전 복구 파일만 기존 탐색 규칙을 사용한다.
+            folder = self._shared_folder(base)
+        else:
+            if model_root not in get_args(ModelRoot):
+                raise ValueError("모델 게시 위치를 확인하세요.")
+            folder = self.root
+            parts = [*model_root.split("/"), *parts]
+        if not folder:
+            return False
+        for name in (*parts, algorithm, run_id):
             folder = self._folders(folder, re.escape(name)).get(name)
             if not folder:
                 return False

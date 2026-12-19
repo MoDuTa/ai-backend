@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+from ai_backend.core.paths import SEOUL, RegionPaths
+
 # 기준 시각부터의 분 단위 오프셋. 각 구간은 시작을 포함하고 끝은 제외한다.
 PREDICTION_INTERVALS = ((0, 30), (30, 60), (60, 120))
 SUPPORTED_HORIZONS = tuple(end for _, end in PREDICTION_INTERVALS)
@@ -37,8 +39,8 @@ class PredictionHorizon:
         """구버전 카탈로그가 확장 모델을 기본 4개 모델로 오인하지 않도록 분리한다."""
         return ("models", self.dataset_folder) if self.dataset_folder else ("models",)
 
-    def model_root(self, drive):
-        return drive.joinpath(*self.model_parts)
+    def model_root(self, drive, region=SEOUL):
+        return self.dataset_root(RegionPaths(drive, region).models)
 
     def dataset_root(self, root):
         """기본 학습셋은 기존 폴더를 유지하고 확장 학습셋만 별도로 둔다."""
