@@ -36,6 +36,20 @@ class RentalSummaryExists(FileExistsError):
         )
 
 
+def _save_rental_summary(path, payload):
+    # 수집 중 다른 실행이 먼저 만든 요약은 보존하고 직접 생성한 부분 파일만 정리한다.
+    try:
+        stream = path.open("x", encoding="utf-8")
+    except FileExistsError as exc:
+        raise RentalSummaryExists(path) from exc
+    try:
+        with stream:
+            stream.write(payload)
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
+
+
 def latest_base(product, now):
     # 발표 직후 아직 제공되지 않는 회차는 요청하지 않는다.
     delay = {"observation": 40, "ultra_short_forecast": 45, "short_forecast": 15}[
@@ -323,18 +337,18 @@ def collect_plan(
     if kind in ("weather", "forecast"):
         # --grids를 다시 읽지 않고 기존 파일로 건너뛴 대상까지 최초 계획에 포함한다.
         summary["grid_sha256"] = grid_fingerprint(key for key, _ in planned)
+    payload = json.dumps(summary, ensure_ascii=False)
+    summary_error = None
     if summary_path is not None:
-        payload = json.dumps(summary, ensure_ascii=False)
         if kind == "rental_history":
-            # 사전 검사와 저장 사이에 다른 실행이 만든 파일도 덮어쓰지 않는다.
             try:
-                with summary_path.open("x", encoding="utf-8") as stream:
-                    stream.write(payload)
-            except FileExistsError as error:
-                raise RentalSummaryExists(summary_path) from error
+                _save_rental_summary(summary_path, payload)
+            except OSError as exc:
+                # 전체 무효인 경우 원본이 없어 실패 보고서에만 제외 건수를 남길 수 있다.
+                summary_error = exc
         else:
             summary_path.write_text(payload, encoding="utf-8")
-    print(json.dumps(summary, ensure_ascii=False), flush=True)
+    print(payload, flush=True)
     if failed or deferred:
         report = (
             output
@@ -344,7 +358,9 @@ def collect_plan(
             / f"{now:%Y-%m-%d}/{uuid.uuid4().hex}.json"
         )
         report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+        report.write_text(payload, encoding="utf-8")
+    if summary_error is not None:
+        raise summary_error
     if kind == "rental_history":
         # 요약 저장 전에는 경고를 다시 읽을 수 있어야 한다. 요약을 생략해도
         # 실패 보고서에 기록한 보완 시도는 재시도 한도에 반영한다.

@@ -801,3 +801,59 @@ def test_restored_return_conflicts_require_duplicates(
     else:
         assert result["quality_unavailable"] == [key]
         assert result["return_conflicts"] == result["written"] == 0
+
+
+@pytest.mark.parametrize("collision", [True, False])
+def test_all_invalid_keeps_failure_report_on_summary_error(tmp_path, monkeypatch, capsys, collision):
+    plan = [next(trips.rental_tasks(HOUR))]
+    summary = tmp_path / ("other.json" if collision else "missing/summary.json")
+
+    def invalid(*_):
+        if collision:
+            summary.write_bytes(b"other")
+        return response([None, dict(ride(), RENT_DT="bad")])
+
+    monkeypatch.setattr(trips, "fetch", invalid)
+    raw = tmp_path / "raw"
+    with pytest.raises(realtime.RentalSummaryExists if collision else FileNotFoundError):
+        realtime.collect_plan(
+            "rental_history", HOUR, raw, set(), plan, summary, sleep=lambda _: None
+        )
+    report = next((raw / "metadata/failures").rglob("*.json"))
+    info = json.loads(report.read_bytes())
+    assert json.loads(capsys.readouterr().out) == info
+    assert info["invalid_rows"] == 2 and info["written"] == 0
+    assert not (raw / plan[0][0]).exists() and not (tmp_path / "raw.receipts").exists()
+    if collision:
+        assert summary.read_bytes() == b"other"
+
+
+@pytest.mark.parametrize("fail_on_close", [False, True])
+def test_failed_summary_removes_own_partial_file(tmp_path, monkeypatch, fail_on_close):
+    from pathlib import Path
+
+    path = tmp_path / "summary.json"
+    original = Path.open
+
+    class BrokenStream:
+        def __enter__(self):
+            self.file = original(path, "x", encoding="utf8")
+            return self
+
+        def write(self, payload):
+            self.file.write(payload[:1])
+            if not fail_on_close:
+                raise OSError("write failed")
+
+        def __exit__(self, *_):
+            self.file.close()
+            if fail_on_close:
+                raise OSError("close failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", lambda *_a, **_kw: BrokenStream())
+        with pytest.raises(OSError, match="failed"):
+            realtime._save_rental_summary(path, "{}")
+    assert not path.exists()
+    realtime._save_rental_summary(path, "{}")
+    assert path.read_bytes() == b"{}"
