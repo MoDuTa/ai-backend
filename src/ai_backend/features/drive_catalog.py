@@ -175,6 +175,14 @@ def parse_catalog(raw, region, defaults):
         raise ValueError(f"{region} 공유 카탈로그 형식이 올바르지 않습니다.") from exc
 
 
+def _v1_pattern(value: str, region: str) -> str:
+    """공유 v1에는 이전 클라이언트가 읽는 공휴일 키를 쓰고 조회 시 실제 위치를 찾는다."""
+    path = PurePosixPath(safe_pattern(value, region))
+    if path.parts[:3] == ("common", "calendar", "holiday"):
+        return PurePosixPath("raw", *path.parts[1:]).as_posix()
+    return value
+
+
 def seed(root: Path, region: str, config: Path):
     """공개 가능한 설정 필드만 투영한다. 표나 DEM 파일은 열지 않는다."""
     with config.open("rb") as stream:
@@ -189,7 +197,7 @@ def seed(root: Path, region: str, config: Path):
         ):
             continue
         sources[key] = {k: spec[k] for k in ("name", "kind", "description")}
-        sources[key]["patterns"] = [safe_pattern(p, region) for p in paths]
+        sources[key]["patterns"] = [_v1_pattern(p, region) for p in paths]
     groups = {}
     for key, spec in registry.get("features", {}).items():
         if (
@@ -207,7 +215,7 @@ def seed(root: Path, region: str, config: Path):
         "groups": groups,
     }
     data["metadata_patterns"] = [
-        safe_pattern(p, region) for p in registry.get("metadata_patterns", [])
+        _v1_pattern(p, region) for p in registry.get("metadata_patterns", [])
     ]
     encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf8")
     parse_catalog(encoded, region, dict(CATALOG_SOURCES.get(region, {})))

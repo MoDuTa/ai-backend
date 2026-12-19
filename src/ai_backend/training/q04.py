@@ -19,7 +19,7 @@ from ai_backend.features.registry import TARGET_EVIDENCE_FILES
 from ai_backend.features.rental_windows import load_counts
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.publication import commit_directory
-from ai_backend.storage.inputs import input_path
+from ai_backend.storage.inputs import comparable_sources, input_path
 from ai_backend.training.build_targets import write_recorded_targets
 from ai_backend.training.inventory_benchmarks import PERIODS, load_history
 from ai_backend.training.model_c_data import month_end
@@ -283,7 +283,11 @@ def build_q04(
         raise ValueError("Q04 입력 누락 · " + ", ".join(missing))
 
     def inputs():
-        return {p.relative_to(drive).as_posix(): checksum(p) for p in paths}
+        # v1은 입력 키가 평가셋 ID에 포함된다. 실제 파일은 이동한 위치에서 읽되
+        # ID 계산 전에 기존 판독기도 지원하는 서울 논리 경로로 기록한다.
+        return comparable_sources(
+            {p.relative_to(drive).as_posix(): checksum(p) for p in paths}
+        )
 
     meta = {
         "version": VERSION,

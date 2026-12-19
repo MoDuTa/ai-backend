@@ -286,3 +286,28 @@ def test_workflow_switches_drive_during_alias_read(tmp_path, monkeypatch):
             assert custom.options == {"custom": "B"}
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_v1_catalog_writes_portable_holiday_patterns(tmp_path, region):
+    config = tmp_path / "holidays.toml"
+    config.write_text(
+        'metadata_patterns = ["common/calendar/holiday/report-*.csv"]\n'
+        '[sources.holidays]\nname = "공휴일"\nkind = "원본"\n'
+        'description = "공휴일 원본"\npattern = "common/calendar/holiday/{year}.json"\n',
+        encoding="utf8",
+    )
+    drive = tmp_path / "drive"
+    sample = drive / "common/calendar/holiday/2025.json"
+    sample.parent.mkdir(parents=True)
+    sample.write_text("{}", encoding="utf8")
+    path = seed(drive, region, config)
+    data = json.loads(path.read_bytes())
+    assert data["sources"]["holidays"]["patterns"] == ["raw/calendar/holiday/{year}.json"]
+    assert data["metadata_patterns"] == ["raw/calendar/holiday/report-*.csv"]
+    entries = list_datasets(drive, tmp_path / "out", region=region)
+    assert any(sample in entry.files for entry in entries)
+    # 이미 지역 전환 중에 기록한 새 경로도 읽는다.
+    data["sources"]["holidays"]["patterns"] = ["common/calendar/holiday/{year}.json"]
+    path.write_text(json.dumps(data), encoding="utf8")
+    assert read_catalog(drive, region).sources["holidays"].pattern.startswith("common/")
