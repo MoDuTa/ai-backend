@@ -78,7 +78,7 @@ ai-backend/
 │  │  ├─ model_validation.py # 성능 검증 탭과 모델 상세
 │  │  ├─ data_workspace.py # Drive 목록, 예시 행, 월별 데이터셋 생성
 │  │  └─ workflow_workspace.py # Prefect 실행·기록 조회·이어 실행
-│  └─ api/              # FastAPI 예측 결과 조회
+│  └─ api/              # 지자체별 FastAPI 예측 요청·응답 검증
 ├─ scripts/             # 수동 실행 스크립트와 스모크 테스트
 ├─ tests/               # 자동화 테스트
 ├─ data/                # 로컬 데이터 작업 폴더, Git 제외
@@ -90,7 +90,7 @@ ai-backend/
 1. `preprocessing/`에서 대여·반납 실적, 정각 실측 재고, 교통 승하차 및 문화행사 자료를 정리합니다.
 2. `features/`에서 0건과 결측을 구분하고 예측 기준 시각 이전 기록으로 평균 대여·반납량을 계산합니다. 월별 학습셋 생성에서는 달력·공휴일, 날씨, 주변 교통·행사·유동인구 정보를 선택해 대여소와 기준 시각에 연결합니다.
 3. `training/`에서 LightGBM·XGBoost·CatBoost·Random Forest 중 하나로 예측 구간마다 대여와 반납 모델을 각각 학습합니다. 최대 60분이면 4개, 120분이면 6개입니다. 현재 재고에 누적 예상 반납량을 더하고 누적 예상 대여량을 뺍니다. 정각 기준 60분·120분 예측은 시작·종료 실측 재고가 있을 때 평가합니다.
-4. 운영 단계에서는 `prediction/`에 최신 입력의 추론을, `flows/`에 정제·학습 실행과 10분 예측 주기를, `api/`에 예측 결과 조회를 연결할 계획입니다.
+4. `api/`는 [지자체 통합 API 계약](#지자체-통합-api-계약)을 검증합니다. 최신 자료를 사용한 모델 추론과 10분 주기 실행은 후속 작업입니다.
 
 모델 C의 구간과 대여·반납 정답 열 순서는 [prediction_horizons.py](src/ai_backend/training/prediction_horizons.py)에서 정의합니다. 월별 생성과 학습, 평가, 공유에서 같은 예측 구성을 사용합니다. 기본 60분은 30분씩 두 구간입니다. 최대 120분을 선택하면 두 번째 한 시간 전체의 대여량과 반납량을 예측하는 모델을 하나씩 추가합니다.
 
@@ -1282,6 +1282,27 @@ uv run python -m ai_backend.features.rental_windows `
 결과의 `target_*`는 기준 시각부터 0~30분, 30~60분, 0~60분 구간의 대여·반납 건수입니다. 구간을 이루는 10분 실적 중 하나라도 결측이면 해당 정답도 `NULL`입니다. `avg_*`는 `--history-from`부터 기준 시각 직전까지 같은 대여소·요일·10분 시작 시각의 평균입니다. 평균에서 0은 포함하고 `NULL`은 제외합니다. 예측 입력에는 과거 `avg_*`를 사용하고, 같은 행의 `rental_count`와 `return_count`는 기준 시각 이후 첫 10분의 실적 확인에 사용합니다.
 
 팀 공용 학습셋은 공유 Drive의 `training_sets/`에 저장합니다. GUI의 `--output-dir`는 로컬 출력 기본 경로를 바꿉니다. 교통 자료의 제공 범위와 누락 기간은 Drive의 `raw/transit/seoul/metadata/`에서 확인합니다.
+
+## 지자체 통합 API 계약
+
+Prediction이 10분마다 `POST /api/v1/tenants/{tenantId}/predict`에 한 지자체의 관측 자료를 보냅니다. AI 추론 API v1.0 검토안과 FieldOps v2.4를 기준으로 합니다. 기본 앱은 계약 확인용입니다. 아직 모델이 연결되지 않아 유효한 요청에는 관측 지점별로 `predictionAvailable=false`, `rlAvailable=false`, `predictions=null`, `mileage=null`과 빈 센터 목록을 반환합니다. 테스트 예측값을 실제 응답에 넣지 않습니다.
+
+```powershell
+uv run --locked uvicorn ai_backend.api.main:app --host 127.0.0.1 --port 8000
+```
+
+[로컬 API 문서](http://127.0.0.1:8000/docs)에서 스키마를 조회합니다. 다른 PowerShell 창에서 다음과 같이 [명세 예시](tests/fixtures/prediction_api_v1.json)의 전체 계획 요청을 보낼 수 있습니다.
+
+```powershell
+$examples = Get-Content -Raw -Encoding UTF8 tests/fixtures/prediction_api_v1.json | ConvertFrom-Json
+$body = $examples.full.request | ConvertTo-Json -Depth 12
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tenants/001/predict' -ContentType 'application/json' -Body $body
+```
+
+- `FULL_PLAN`은 이전 기준을 생략합니다. `TRUCK_TARGETS`는 운행 현황 미수신 센터에도 유효한 `currentPlan`을 요구합니다. 운행 현황과 현재 재고가 실제 0인 경우를 구분합니다.
+- [요청 모델](src/ai_backend/api/prediction_input.py)의 `snapshot()`이 관측 지점을 ID 순으로 정렬해 엔진에 넘깁니다. [응답 검사](src/ai_backend/api/prediction_output.py)는 지점별 소속, 누락·중복, 예측 재고 산식과 행동·금액·유효 기간을 대조한 뒤 요청 순서로 돌려줍니다.
+- 추론 구현은 `create_app(predict)`에 주입합니다. 함수는 요청 객체를 받아 명세의 JSON 키를 사용하는 사전을 반환합니다. 미지원과 유효한 미지급·`NONE`은 별개입니다. 일시적 장애는 `ServiceUnavailable`로 알립니다. 검증 오류는 400 또는 422, 추론 실패는 500, 일시적 장애는 503입니다.
+- `uv run --locked pytest -q tests/test_prediction_api.py`로 명세의 예시 6쌍과 잘못된 입출력을 검사합니다. 실제 모델 계산, 호출 인증, 회차별 재시도와 중복 적용 방지, 저장·발행 및 배포 검증은 후속 작업입니다.
 
 ## 서울 강화학습 관리
 
