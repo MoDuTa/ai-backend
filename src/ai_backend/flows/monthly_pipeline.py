@@ -8,7 +8,11 @@ import pyarrow.parquet as pq
 
 from ai_backend.features import local_data
 from ai_backend.features.build_monthly_dataset import BuildStage, build_monthly_dataset
-from ai_backend.features.daejeon_monthly import source_path, target_path
+from ai_backend.features.daejeon_monthly import (
+    source_path,
+    target_path,
+    validate_prebuilt,
+)
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.dataset_sharing import (
@@ -46,7 +50,7 @@ from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionH
 
 def _receipt_extended(inputs: MonthInputs, paths: tuple[Path, ...], prior: object) -> bool:
     """이전 명세의 적용 범위를 증명할 수 없는 월에는 전체 해시 일치를 요구한다."""
-    from ai_backend.training.daejeon_targets import receipt_scope
+    from ai_backend.training.daejeon_targets import prebuilt_scope, receipt_scope
 
     if not isinstance(prior, dict):
         return False
@@ -54,10 +58,17 @@ def _receipt_extended(inputs: MonthInputs, paths: tuple[Path, ...], prior: objec
     if not isinstance(last, str) or not MONTH_PATTERN.fullmatch(last):
         return False
     try:
-        scope = receipt_scope(inputs, paths)
+        if "prebuilt_release" in inputs.files:
+            release = validate_prebuilt(
+                paths[0], inputs.start.strftime("%Y-%m"), inputs.files.get("station_identity"),
+                checksum(inputs.files["rentals"][0]),
+            )
+            scope = prebuilt_scope(inputs, release)
+        else:
+            scope = receipt_scope(inputs, paths)
     except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError("대전 10분 실적 명세가 올바르지 않습니다.") from exc
-    return last < scope["last_month"] and prior.get("sha256") == scope["sha256"]
+        raise ValueError("대전 정답 또는 10분 실적 명세가 올바르지 않습니다.") from exc
+    return scope is not None and last < scope["last_month"] and prior.get("sha256") == scope["sha256"]
 
 
 def verified_dataset_id(folder: Path, manifest: dict) -> str:
@@ -309,11 +320,12 @@ class MonthlyPipeline:
                 recorded[name] = item.get("sha256")
             else:
                 matches = current == recorded
-                if not matches and extra:
-                    receipt = local_data.source_name(extra[0], drive)
+                receipts = extra or inputs.files.get("prebuilt_release", ())
+                if not matches and receipts:
+                    receipt = local_data.source_name(receipts[0], drive)
                     # 명세 하나만 바뀌고 모든 월별 파일의 경로와 해시가 일치해야 한다.
                     if receipt in recorded and current == {**recorded, receipt: current[receipt]}:
-                        matches = _receipt_extended(inputs, extra, manifest.get("target_receipt_scope"))
+                        matches = _receipt_extended(inputs, receipts, manifest.get("target_receipt_scope"))
                 if matches and file_versions(paths) == versions:
                     return
         raise ValueError(

@@ -59,6 +59,38 @@ def split_gaps_for(info, period):
     ]
 
 
+def prebuilt_scope(inputs, report):
+    """120분 A 사전 생성본에서 선택한 월의 정답과 계산 조건만 고정한다."""
+    month = inputs.start.strftime("%Y-%m")
+    outputs = report["outputs"]
+    period = report.get("range")
+    # 기간을 증명하지 못하는 구버전은 기존처럼 전체 명세 해시로만 비교한다.
+    if not isinstance(period, list) or len(period) != 2 or period != [min(outputs), max(outputs)]:
+        return None
+    if sorted(outputs) != [str(p) for p in pd.period_range(*period, freq="M")]:
+        return None
+    start = pd.Timestamp(inputs.start)
+    end = pd.Timestamp(inputs.end) + pd.Timedelta(minutes=LONG_HORIZON.next_month_minutes)
+    cutoff = pd.Timestamp(SPLIT_END[split(month)])
+    end = min(end, cutoff)
+    gaps = []
+    for lo, hi in report.get("gaps_kst_half_open", []):
+        first = pd.Timestamp(lo)
+        if (first < end and pd.Timestamp(hi) > start
+                and first + pd.Timedelta(hours=12) <= cutoff):
+            gaps.append((lo, hi))
+    relevant = {
+        key: value for key, value in report.items()
+        if key not in {"range", "outputs", "input_manifest_sha256", "coverage_sha256",
+                       "gaps_kst_half_open"}
+    }
+    relevant["first"] = period[0]
+    relevant["outputs"] = {month: outputs[month]}
+    relevant["gaps"] = gaps
+    payload = json.dumps(relevant, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return {"last_month": period[1], "sha256": sha256(payload.encode()).hexdigest()}
+
+
 def receipt_scope(inputs, paths):
     """전체 영수증이 연장돼도 실제로 읽는 월, 집계 조건, 적용 공백은 같아야 한다."""
     receipt, *counts = paths

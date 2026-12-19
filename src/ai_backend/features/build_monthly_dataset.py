@@ -402,6 +402,7 @@ def build_monthly_dataset(
         ))
     # 사전 생성된 120분 정답은 정책 A에서만 그대로 읽는다.
     extended = daejeon and (policy != "A" or (inputs.extended_targets and horizon.max_minutes == 120))
+    scope = None
     if extended:
         from ai_backend.training.daejeon_targets import (
             policy_inputs,
@@ -522,10 +523,13 @@ def build_monthly_dataset(
                     digest = checksum(targets)
                     if digest != source_hashes[local_data.source_name(original, drive)]:
                         raise ValueError("대전 사전 생성 정답이 복사 중 변경됐습니다.")
-                    daejeon_monthly.validate_prebuilt(
+                    from ai_backend.training.daejeon_targets import prebuilt_scope
+
+                    release = daejeon_monthly.validate_prebuilt(
                         inputs.files["prebuilt_release"][0], month,
                         inputs.files.get("station_identity"), digest,
                     )
+                    scope = prebuilt_scope(inputs, release)
             else:
                 write_targets(
                     db,
@@ -637,7 +641,7 @@ def build_monthly_dataset(
                 metadata["weather_version"] = DAEJEON_WEATHER_VERSION
             metadata.update(daejeon_policy.metadata(basis))
             metadata["target_horizon_minutes"] = horizon.max_minutes
-            if extended:
+            if scope is not None:
                 metadata["target_receipt_scope"] = scope
             if policy == "A" and horizon.max_minutes == 120:
                 metadata["target_mode"] = "augmented" if extended else "prebuilt"

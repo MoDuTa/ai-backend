@@ -683,7 +683,8 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     horizon = PredictionHorizon(120)
     wrong = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
     assert "최상위 manifest" in wrong.custom_errors["rentals"]
-    meta(release, identity_sha256=checksum(path), outputs={MONTH: {"sha256": checksum(prebuilt)}})
+    meta(release, identity_sha256=checksum(path), range=[MONTH, MONTH],
+         outputs={MONTH: {"sha256": checksum(prebuilt)}})
     inputs = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
     assert not inputs.extended_targets and inputs.files["rentals"][0] == prebuilt
 
@@ -739,6 +740,18 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
             plan.verify(MONTH)
     saved.write_text(json.dumps(record), encoding="utf8")
     assert plan.verify(MONTH) == record["dataset_id"]
+
+    # 내부 ID가 있는 사전 생성본도 새 월을 추가하면 기존 월을 다시 사용할 수 있다.
+    base = json.loads(release.read_text("utf8"))
+    extended = {**base, "range": [MONTH, "2025-05"],
+                "outputs": {**base["outputs"], "2025-05": {"sha256": "new"}}}
+    meta(release, **extended)
+    assert plan.generate(MONTH) is None
+    assert plan.verify(MONTH) == record["dataset_id"]
+    meta(release, **{**extended, "identity_sha256": "changed"})
+    with pytest.raises(ValueError, match="내부 ID"):
+        plan.generate(MONTH)
+    meta(release, **base)
 
     # 게시 전 60분 기준 정답이 복원되어도 이미 만든 월은 사전 생성본으로 검증한다.
     new.to_parquet(replacement, index=False)
@@ -1016,6 +1029,39 @@ def test_extended_daejeon_target_generation_and_monthly_selection(
         find_month_inputs(drive, MONTH, region="daejeon").files["rentals"][0]
         == original
     )
+
+    if minutes == 120:
+        release = extended / "manifest.json"
+        original_release = release.read_bytes()
+        saved = json.loads((folder / "manifest.json").read_text("utf8"))
+        assert saved["target_mode"] == "prebuilt"
+        expanded = {
+            **report, "range": [MONTH, "2025-05"],
+            "outputs": {**report["outputs"], "2025-05": {"sha256": "new"}},
+            "input_manifest_sha256": "extended", "coverage_sha256": "extended",
+            "gaps_kst_half_open": [["2025-05-10", "2025-05-12"]],
+        }
+        meta(release, **expanded)
+        assert plan.generate(MONTH) is None
+        assert plan.verify(MONTH) == saved["dataset_id"]
+        assert plan.publish(MONTH, saved["dataset_id"]) == published
+
+        legacy = dict(saved)
+        legacy.pop("target_receipt_scope")
+        with pytest.raises(ValueError, match="입력 버전"):
+            plan.matching_sources(MONTH, legacy)
+        for change in (
+            {"target_writer_sha256": "changed"},
+            {"gaps_kst_half_open": [["2025-05-01 00:30", "2025-05-02"]]},
+            {"outputs": {**expanded["outputs"], MONTH: {**report["outputs"][MONTH], "rows": 0}}},
+            {"range": [MONTH, MONTH], "outputs": report["outputs"]},
+        ):
+            meta(release, **{**expanded, **change})
+            with pytest.raises(ValueError, match="입력 버전"):
+                plan.generate(MONTH)
+        # 적용 범위 기록이 없는 구버전은 원래 명세의 바이트가 같아야 한다.
+        release.write_bytes(original_release)
+        plan.matching_sources(MONTH, legacy)
 
 
 def test_pipeline_rejects_missing_identity_before_generation(drive, tmp_path):

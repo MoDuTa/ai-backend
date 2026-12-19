@@ -144,6 +144,7 @@ def validate_prebuilt(release, month, version, digest):
         raise ValueError("타슈 확장 정답과 내부 ID의 판본이 다릅니다.")
     if not digest or mapping(mapping(report, "outputs"), month).get("sha256") != digest:
         raise ValueError(f"{month} 타슈 확장 정답과 최상위 manifest의 체크섬이 다릅니다.")
+    return report
 
 
 def recorded_months(period, last):
