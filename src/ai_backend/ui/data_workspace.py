@@ -918,12 +918,6 @@ def dataset_workspace(
                 candidate = Path(value).expanduser().resolve() if value else None
                 options = await run.io_bound(region_options, candidate)
                 target = wanted if wanted in options else SEOUL
-                # 연결 경로 검증도 목록 조회와 같은 실패 처리 및 로컬 복구를 거친다.
-                rental_counts = (
-                    await run.io_bound(input_path, candidate, RENTAL_COUNTS)
-                    if candidate is not None and target == SEOUL
-                    else None
-                )
                 new_catalog = await run.io_bound(read_catalog, candidate, target)
                 scanned = await run.io_bound(
                     list_datasets,
@@ -936,6 +930,15 @@ def dataset_workspace(
                 loaded = await run.io_bound(
                     load_custom_features, candidate, region=target
                 )
+                # 대여 입력은 서울 월 선택에만 필요하다. 독립적인 공유 자료는 계속 표시한다.
+                rental_counts = None
+                rental_warning = ""
+                if candidate is not None and target == SEOUL:
+                    try:
+                        rental_counts = await run.io_bound(input_path, candidate, RENTAL_COUNTS)
+                    except (OSError, ValueError) as exc:
+                        logger.warning("서울 대여 경로 확인 실패 (%s)", type(exc).__name__)
+                        rental_warning = f"서울 월별 생성 불가 · {exc}"
             except (OSError, ValueError, KeyError) as exc:
                 if request != reload_request:
                     return
@@ -968,11 +971,11 @@ def dataset_workspace(
                     ui.run_javascript(
                         f"localStorage.removeItem({json.dumps(DRIVE_STORAGE_KEY)})"
                     )
-                connection_text.set_text(
-                    "Drive 연결됨 · 수록 기간은 파일 구분 또는 날짜 열 기준"
-                    if candidate
-                    else "Drive 폴더를 입력하면 원본·정제 목록을 볼 수 있습니다."
-                )
+                if candidate:
+                    message = rental_warning or "수록 기간은 파일 구분 또는 날짜 열 기준"
+                    connection_text.set_text(f"Drive 연결됨 · {message}")
+                else:
+                    connection_text.set_text("Drive 폴더를 입력하면 원본·정제 목록을 볼 수 있습니다.")
             entries = scanned
             changed = previous_root != connected_root or selected_region != target
             if selected_region != target:
