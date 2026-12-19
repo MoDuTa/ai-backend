@@ -1044,3 +1044,33 @@ def test_final_retry_depends_on_first_partial_version(tmp_path, monkeypatch, rep
     remote = {key, first, marker(key, "partial"), marker(first, "partial"), marker(second, "failed")}
     assert realtime.collect_plan("rental_history", now, raw, remote, plan)
     assert (raw / second).exists() == replace_first
+
+
+@pytest.mark.parametrize("api_key", [None, "   "])
+def test_missing_api_key_does_not_spend_backfill_attempt(tmp_path, monkeypatch, api_key):
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    _, first, _ = variants(plan[0][0])
+    raw = tmp_path / "raw"
+    args = ("rental_history", now, raw, set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args, tmp_path / "original.json")
+    if api_key is None:
+        monkeypatch.delenv("SEOUL_API_KEY")
+    else:
+        monkeypatch.setenv("SEOUL_API_KEY", api_key)
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("unexpected HTTP request"))
+    for i in range(2):
+        summary = tmp_path / f"error-{i}.json"
+        assert not realtime.collect_plan(*args, summary, sleep=lambda _: pytest.fail("retry"))
+        info = json.loads(summary.read_bytes())
+        assert info["failed"][0]["key"] == first
+        assert info["failed"][0]["retry_incomplete"] is True
+        assert "SEOUL_API_KEY" in info["failed"][0]["error"]
+        assert not info["retries"] and not info["failed_versions"]
+        assert not (tmp_path / "raw.receipts" / marker(first, "failed")).exists()
+    monkeypatch.setenv("SEOUL_API_KEY", "test")
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    assert realtime.collect_plan(*args, tmp_path / "restored.json")
+    assert (raw / first).is_file()

@@ -18,6 +18,7 @@ from ai_backend.collection.rental_history import NoValidTrips, rental_tasks
 from ai_backend.collection.rows import page_rows
 from ai_backend.collection.sources import (
     KST,
+    MissingApiKey,
     SourceError,
     daejeon_stations,
     seoul_pages,
@@ -285,7 +286,9 @@ def collect_plan(
                     if isinstance(error, SourceError)
                     else type(error).__name__
                 )
-                if attempt < len(delays):
+                # 키가 없으면 실제 요청을 시작하지 못하므로 같은 설정으로 재시도하지 않는다.
+                missing_key = kind == "rental_history" and isinstance(error, MissingApiKey)
+                if attempt < len(delays) and not missing_key:
                     delay = delays[attempt]
                     if (
                         deadline is None
@@ -300,7 +303,7 @@ def collect_plan(
                 if (
                     kind == "rental_history"
                     and "/backfill-" in key
-                    and attempt < len(delays)
+                    and (missing_key or attempt < len(delays))
                 ):
                     failure["retry_incomplete"] = True
                 if isinstance(error, NoValidTrips):

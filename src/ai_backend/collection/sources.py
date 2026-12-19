@@ -30,6 +30,10 @@ class SourceError(Exception):
     """URL에 포함된 인증 정보는 오류 로그에 쓰지 않는다."""
 
 
+class MissingApiKey(SourceError):
+    """네트워크 요청 전에 발견한 설정 누락이다."""
+
+
 def _read_json(opener, url, timeout):
     """제한이 있으면 연결부터 본문 해석까지 같은 마감 시각을 적용한다."""
     if remaining_seconds() is None:
@@ -104,7 +108,7 @@ def fetch(url, open_url=None, *, deadline=None, weather=False):
 def api_key(name):
     value = os.environ.get(name, "").strip()
     if not value:
-        raise SourceError(f"{name} 설정이 필요합니다")
+        raise MissingApiKey(f"{name} 설정이 필요합니다")
     return unquote(value)
 
 
