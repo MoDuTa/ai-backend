@@ -11,7 +11,7 @@ import pandas as pd
 
 from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing.rental_10min import publish
-from ai_backend.storage.inputs import input_path
+from ai_backend.storage.inputs import comparable_key, comparable_sources, input_path
 
 PRODUCT = "SRTMGL1.003"
 RAW = Path("raw/terrain/srtm") / PRODUCT
@@ -100,6 +100,23 @@ def build(root: Path) -> dict:
         load_points=station_points,
         availability="max(snapshot month start, last publication date + 1 day), KST",
     )
+
+
+def _same_seoul_report(path: Path, report: dict) -> bool:
+    """이전한 서울 보고서의 경로만 비교용으로 변환하고 원본은 유지한다."""
+    def normalized(data):
+        return {
+            **data,
+            "inputs": comparable_sources(data["inputs"]),
+            "raw_manifest": comparable_key(data["raw_manifest"]),
+            "output": comparable_key(data["output"]),
+        }
+
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        return normalized(stored) == normalized(report)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 def build_region(
@@ -201,6 +218,11 @@ def build_region(
                 if not dest.exists():
                     pending.append((file, dest.parent))
                 elif checksum(dest) != checksum(file):
+                    if (
+                        region == "seoul" and folder == output and file == manifest
+                        and _same_seoul_report(dest, report)
+                    ):
+                        continue
                     raise FileExistsError(f"기존 파일과 내용이 다릅니다: {dest}")
         for file, folder in pending:
             publish([file], folder, overwrite=False, lock_name=".srtm.lock")
