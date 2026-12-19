@@ -1302,7 +1302,8 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tenants/001/pr
 - `FULL_PLAN`은 이전 기준을 생략합니다. `TRUCK_TARGETS`는 운행 현황 미수신 센터에도 유효한 `currentPlan`을 요구합니다. 운행 현황과 현재 재고가 실제 0인 경우를 구분합니다.
 - [요청 모델](src/ai_backend/api/prediction_input.py)의 `snapshot()`이 관측 지점을 ID 순으로 정렬해 엔진에 넘깁니다. [응답 검사](src/ai_backend/api/prediction_output.py)는 지점별 소속, 누락·중복, 예측 재고 산식과 행동·금액·유효 기간을 대조한 뒤 요청 순서로 돌려줍니다.
 - 추론 구현은 `create_app(predict)`에 주입합니다. 함수는 요청 객체를 받아 명세의 JSON 키를 사용하는 사전을 반환합니다. 미지원과 유효한 미지급·`NONE`은 별개입니다. 일시적 장애는 `ServiceUnavailable`로 알립니다. 검증 오류는 400 또는 422, 추론 실패는 500, 일시적 장애는 503입니다.
-- `uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py`로 명세 예시, 잘못된 입출력, 전체 계획과 부분 미지원을 검사합니다. 호출 인증, 재시도와 중복 적용 방지, 저장·발행과 배포 검증은 후속 작업입니다.
+- [Docker 실행과 장애·배차 검증](docs/rebalancing/api-check.md)에서 서울 전역 요청을 재현할 수 있습니다. 로컬 Prediction 대역이 동일 요청을 한 번 재시도하고 실패·중복 회차를 걸러냅니다. 실제 서비스의 인증·영구 저장·발행과 Java 배차는 별도 통합 검증이 필요합니다.
+- 센터의 운행 현황이 없거나 기준 시각보다 10분 이상 오래되면 해당 센터의 마일리지와 트럭 목표를 함께 보류합니다. 가능한 수요 예측과 재고 기준은 계속 반환합니다.
 
 ### 서울 FULL_PLAN 로컬 검증
 

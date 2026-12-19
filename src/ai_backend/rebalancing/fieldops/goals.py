@@ -1,7 +1,7 @@
 """정책이 권고한 10분 목표와 FieldOps가 현재 재고로 확정하는 필요량."""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from enum import StrEnum
 
 from ..contracts import InventoryRange, PolicyDecision, StationState, TruckIntervention
@@ -35,7 +35,7 @@ class TruckGoal:
 
     def valid_for(self, at: datetime, capacity: int) -> bool:
         return (
-            self.at == at
+            self.at <= at < self.at + timedelta(minutes=10)
             and self.period == planning_period(at)
             and (self.target is None or self.target <= capacity)
         )

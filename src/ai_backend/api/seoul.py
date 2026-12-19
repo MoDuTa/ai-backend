@@ -131,6 +131,7 @@ def main():
         "--validated-centers", type=Path, help="서울 대여소 ID → 센터 ID JSON"
     )
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--host", default="127.0.0.1")
     args = parser.parse_args()
     if not args.drive_root:
         parser.error("--drive-root 또는 MODUTA_DRIVE_ROOT가 필요합니다.")
@@ -151,7 +152,7 @@ def main():
         )
     except (ValueError, OSError, ImportError) as exc:
         parser.error(str(exc))
-    uvicorn.run(app, host="127.0.0.1", port=args.port)
+    uvicorn.run(app, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

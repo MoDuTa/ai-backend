@@ -127,6 +127,12 @@ class CurrentPlan(WireModel):
 class Center(WireModel):
     center_id: Identifier
 
+    def current_at(self, at: datetime) -> bool:
+        """직전 10분 경계 또는 그 이전의 현황은 공동 정책에 사용하지 않는다."""
+        return self.operations_available and timedelta(
+            0
+        ) <= at - self.snapshot_at < timedelta(minutes=10)
+
     @field_validator("operations_available", mode="before", check_fields=False)
     @classmethod
     def strict_flag(cls, flag):
@@ -198,7 +204,7 @@ class RequestBase(Round):
         pending = {}
         centers = []
         for c in sorted(self.centers, key=lambda item: item.center_id):
-            if c.operations_available:
+            if c.current_at(self.base_time):
                 pending.update({row.station_id: row for row in c.stations})
                 centers.append(
                     CenterState(

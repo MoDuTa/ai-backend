@@ -301,6 +301,8 @@ def test_targets_keep_supplied_bands_and_all_unchanged_actions_by_center():
     data["stations"].reverse()
     assert send(data, config)["policyId"] == result["policyId"]
     data.update(requestId="0820", policySeq=44, baseTime="2027-01-09T08:20:00+09:00")
+    for center in data["centers"]:
+        center["snapshotAt"] = data["baseTime"]
     latest = send(data, config)
     assert latest["centers"] == result["centers"]
     assert latest["policyId"] != result["policyId"]
@@ -380,6 +382,7 @@ def test_recovered_plan_updates_until_boundary_then_requires_new_full_plan():
     data = deepcopy(EXAMPLES["targets"]["request"])
     data["centers"][0]["currentPlan"] = current
     data.update(baseTime="2027-01-09T09:50:00+09:00", policySeq=53, requestId="0950")
+    data["centers"][0]["snapshotAt"] = data["baseTime"]
     result = send(data, config)
     assert result["centers"][0]["planId"] == current["planId"]
     assert result["policyUntil"] == current["validUntil"]

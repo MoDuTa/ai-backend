@@ -10,6 +10,7 @@ from ..contracts.state import PendingWork
 from ..engine import EventResult, Outcome, TruckCompletion
 from ..engine.events import EventQueue
 from ..engine.network import Interval
+from .goals import TruckGoal
 from .planning import StationWork, Visit, plan_work
 from .routing import (
     Point,
@@ -146,7 +147,12 @@ class VehicleFleet:
                 )
 
     def dispatch(
-        self, decision: PolicyDecision, *, checked_at: datetime | None = None
+        self,
+        decision: PolicyDecision,
+        *,
+        checked_at: datetime | None = None,
+        goals: dict[str, TruckGoal] | None = None,
+        full_plan: bool | None = None,
     ) -> dict[str, tuple[TruckTask, ...]]:
         self._check_loads(decision)
         snapshot = decision.observation.snapshot
@@ -172,6 +178,7 @@ class VehicleFleet:
             decision,
             visits,
             damaged={s.station_no: s.damaged for s in snapshot.stations if s.damaged},
+            goals=goals,
             checked_at=at,
         )
         self._last_at = at
@@ -179,7 +186,9 @@ class VehicleFleet:
         previous_ids = {visit.visit_id for visit in visits}
         assigned = []
         for center, items in work.by_center.items():
-            self._plan_center(center, items, at, work.full_plan)
+            self._plan_center(
+                center, items, at, work.full_plan if full_plan is None else full_plan
+            )
             tasks = []
             for truck in self.groups[center]:
                 for visit in truck.route:

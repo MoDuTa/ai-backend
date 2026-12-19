@@ -184,9 +184,11 @@ def checked_response(request: PredictRequest, payload: dict) -> PredictResponse:
             raise ValueError("지점 소속이 다릅니다.")
         _check_forecasts(s, row)
         if row.rl_available:
-            if not s.operating or not centers[s.center_id].operations_available:
+            if not s.operating or not centers[s.center_id].current_at(
+                request.base_time
+            ):
                 raise ValueError(
-                    "운영 중지 또는 운행 미수신 센터에 정책을 제안했습니다."
+                    "운영 중지 또는 최신 운행 현황이 없는 센터에 정책을 제안했습니다."
                 )
             supported.add(key)
     if bool(supported) != (response.policy_version is not None) or any(
