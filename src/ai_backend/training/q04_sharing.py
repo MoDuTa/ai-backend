@@ -8,13 +8,14 @@ from pathlib import Path
 from shutil import copyfile
 from tempfile import TemporaryDirectory
 
+from ai_backend.core.paths import RegionPaths
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.registry import TARGET_EVIDENCE_FILES
 from ai_backend.features.sharing_policy import run_local_only
 from ai_backend.preprocessing.publication import commit_directory
+from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.q04 import STATION, read_manifest, verify
 
-SCOPE = Path("evaluation/seoul")
 SET_ID = re.compile(r"seoul-q04-[0-9a-f]{20}")
 SCORE_ID = re.compile(r"q04-[0-9a-f]{12}")
 
@@ -28,7 +29,7 @@ def _inside(root: Path, path: Path):
 def shared_root(drive: Path):
     if not drive.is_dir():
         raise FileNotFoundError("공유 Drive 경로를 확인하세요.")
-    return _inside(drive, drive / SCOPE)
+    return FileStore(drive).checked(RegionPaths(drive).evaluation)
 
 
 def _members(folder, meta):
@@ -42,13 +43,17 @@ def _shareable(folder):
     meta = read_manifest(folder)
     # v1의 실측 정답과 기준선에 쓰는 입력만 허용한다.
     allowed = {STATION.as_posix(), *TARGET_EVIDENCE_FILES}
+    allowed.update(
+        key.replace("processed/bike/seoul/", "regions/seoul/processed/bike/")
+        for key in tuple(allowed)
+    )
     if (
         meta.get("local_only")
         or not meta["inputs"]
         or any(
             key not in allowed
             and not re.fullmatch(
-                r"processed/bike/seoul/(rental_10min|inventory)/[0-9]{4}-[0-9]{2}\.parquet",
+                r"(?:processed/bike/seoul|regions/seoul/processed/bike)/(rental_10min|inventory)/[0-9]{4}-[0-9]{2}\.parquet",
                 key,
             )
             for key in meta["inputs"]

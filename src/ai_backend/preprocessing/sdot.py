@@ -25,6 +25,12 @@ from ai_backend.preprocessing.station_transit_map import (
     latest_snapshot,
     nearby_point_indices,
 )
+from ai_backend.storage.inputs import (
+    comparable_key,
+    comparable_sources,
+    input_key,
+    input_path,
+)
 
 RELEASE_LAG_DAYS = 8
 DEFAULT_RADIUS_M = 500
@@ -52,7 +58,7 @@ def choose_locations(
         return path, stamp
     choices = [
         (stamp, item)
-        for item in drive.glob(SOURCES["sdot_locations"].pattern)
+        for item in drive.glob(input_key(drive, SOURCES["sdot_locations"].pattern).as_posix())
         if (stamp := snapshot_date(item)) is not None and stamp < first
     ]
     if not choices:
@@ -108,7 +114,7 @@ def available_weeks(
     drive: Path, earliest: date, cutoff: date, release_lag: int
 ) -> list[Path]:
     paths = []
-    for path in sorted(drive.glob(SOURCES["sdot_measurements"].pattern)):
+    for path in sorted(drive.glob(input_key(drive, SOURCES["sdot_measurements"].pattern).as_posix())):
         match = WEEK.fullmatch(path.name)
         if match is None:
             continue
@@ -232,7 +238,7 @@ def observation_sources(
 ) -> tuple[date, tuple[Path, ...]]:
     earliest = max(first - timedelta(days=SDOT_HISTORY_DAYS), stamp + timedelta(days=1))
     return earliest, (
-        drive / STATION_SNAPSHOTS,
+        input_path(drive, STATION_SNAPSHOTS),
         *available_weeks(drive, earliest, first, release_lag),
     )
 
@@ -288,9 +294,8 @@ def refresh_foot_traffic(
             and publication_date is not None
             and publication_date < first
         ):
-            location_file = drive / name
-            if not location_file.resolve().is_relative_to(drive.resolve()):
-                raise ValueError("S-DoT 위치 기준판이 공유 Drive 밖을 가리킵니다.")
+            # 명시한 기준판도 주별 관측 파일과 같은 이전 규칙과 경로 검증을 거친다.
+            location_file = input_path(drive, name)
             published = publication_date
         selected, stamp = choose_locations(drive, first, location_file, published)
     earliest, paths = observation_sources(drive, first, stamp, release_lag)
@@ -311,7 +316,8 @@ def refresh_foot_traffic(
         current = source_checksums(drive, sources)
         if (
             file_versions(sources) == versions
-            and current == metadata["source_checksums"]
+            and isinstance(metadata["source_checksums"], dict)
+            and comparable_sources(current) == comparable_sources(metadata["source_checksums"])
         ):
             return False
     if external:
@@ -355,7 +361,10 @@ def build_foot_traffic(
         raise FileExistsError(f"이미 생성된 S-DoT 월입니다. {destination}")
     sources = (location_file, station_file, *paths)
     versions = file_versions(sources)
-    checksums = source_checksums(drive, sources)
+    # 원본을 기존 위치로 복구하면 구버전도 같은 키로 기준판과 체크섬을 읽어야 한다.
+    actual = source_checksums(drive, sources)
+    checksums = comparable_sources(actual)
+    moved = {comparable_key(name): name for name in actual if comparable_key(name) != name}
     features = station_profiles(
         station_file,
         read_locations(location_file),
@@ -376,11 +385,12 @@ def build_foot_traffic(
         "rows": len(features),
         "sources": list(checksums),
         "source_checksums": checksums,
+        **({"source_locations": moved} if moved else {}),
     }
     if not location_file.is_relative_to(drive):
         metadata["external_location_file"] = location_file.name
     elif locations is not None:
-        metadata["locations_override"] = location_file.relative_to(drive).as_posix()
+        metadata["locations_override"] = comparable_key(location_file.relative_to(drive).as_posix())
     output_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output_dir, prefix=".sdot-") as temp:
         pending = Path(temp)
@@ -426,7 +436,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.locations_published and not args.locations_file:
         parser.error("--locations-published는 --locations-file과 함께 지정하세요.")
-    output = args.output_dir or (args.drive_root / SDOT_FEATURE_FILE).parent.parent
+    output = args.output_dir or (input_path(args.drive_root, SDOT_FEATURE_FILE)).parent.parent
     try:
         result = build_foot_traffic(
             args.drive_root,

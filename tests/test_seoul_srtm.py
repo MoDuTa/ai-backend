@@ -53,6 +53,30 @@ def test_seoul_srtm(tmp_path, monkeypatch):
     derived = _source_entry(tmp_path, "station_srtm", SOURCES["station_srtm"])
     assert len(derived.files) == 1
     assert preview_row(derived.files[0])[1]["elevation_m"] == -3
+    # 기준판과 고도 결과를 함께 옮겨도 기존 보고서는 그대로 보관한다.
+    moved = tmp_path / "regions/seoul/processed/bike"
+    moved.parent.mkdir(parents=True)
+    (tmp_path / "processed/bike/seoul").rename(moved)
+    path = moved / srtm.STATIONS.relative_to("processed/bike/seoul")
+    folder = moved / srtm.OUTPUT.relative_to("processed/bike/seoul")
+    manifest = folder / "manifest.json"
+    original = manifest.read_bytes()
+    assert srtm.build(tmp_path)["sha256"] == report["sha256"]
+    assert manifest.read_bytes() == original
+    terrain = tmp_path / "regions/seoul/raw/terrain"
+    terrain.parent.mkdir()
+    (tmp_path / "raw/terrain").rename(terrain)
+    assert srtm.build(tmp_path)["sha256"] == report["sha256"]
+    assert manifest.read_bytes() == original
+    manifest.write_bytes(original.replace(b"station_elevation.parquet", b"other.parquet"))
+    with pytest.raises(FileExistsError):
+        srtm.build(tmp_path)
+    manifest.write_bytes(original)
+    # 공백 한 줄은 결과 표가 동일해도 기준판 해시가 달라진다.
+    with path.open("ab") as stream:
+        stream.write(b"\n")
+    with pytest.raises(FileExistsError):
+        srtm.build(tmp_path)
     with path.open("a", encoding="utf-8") as stream:
         stream.write("2024-06,2024-07-01,1,37.49,126.6\n")
     with pytest.raises(ValueError, match="중복"):

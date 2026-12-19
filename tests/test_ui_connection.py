@@ -427,3 +427,62 @@ def test_new_tab_and_saved_horizons(draft, expected):
 
     assert TabState("local", draft).horizon_minutes() == expected
     assert TabState("remote.test", draft).horizon_minutes() == expected
+
+
+@pytest.mark.parametrize("error", [ValueError, OSError])
+def test_rental_link_error_keeps_shared_list_and_allows_retry(tmp_path, monkeypatch, error):
+    import json
+
+    drive = (tmp_path / "drive").resolve()
+    calendar = drive / "raw/calendar/holiday/2025.json"
+    calendar.parent.mkdir(parents=True)
+    calendar.write_text("{}", encoding="utf8")
+    catalog = drive / "regions/seoul/config/catalog.json"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text(json.dumps({
+        "version": 1, "region": "seoul", "groups": {},
+        "sources": {"holidays": {
+            "name": "공유 휴일 목록", "kind": "원본", "description": "공휴일",
+            "patterns": ["raw/calendar/holiday/{year}.json"],
+        }},
+    }), encoding="utf8")
+    rentals = drive / data_workspace.RENTAL_COUNTS
+    rentals.mkdir(parents=True)
+    (rentals / "2025-04.parquet").touch()
+    sources = []
+    checked = []
+    original = data_workspace.input_path
+
+    def validate(root, key):
+        checked.append((root, key))
+        if len(checked) == 1:
+            raise error("대여 경로 연결 오류")
+        return original(root, key)
+
+    def page():
+        data_workspace.dataset_workspace(
+            drive,
+            tmp_path / "sets",
+            ui.select(["seoul"], value="seoul", label="지역"),
+            lambda _: None,
+            lambda root, region, labels: sources.append(root) if labels is not None else None,
+        )
+
+    monkeypatch.setattr(data_workspace, "input_path", validate)
+
+    async def scenario():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("대여 경로 연결 오류")
+            await user.should_see("공유 휴일 목록")
+            [month] = user.find(kind=ui.select, content="생성할 월").elements
+            [generate] = user.find(kind=ui.button, content="월별 데이터셋 생성").elements
+            assert sources == [drive]
+            assert not month.options and not generate.enabled
+            user.find(kind=ui.button, content="목록 새로고침").click()
+            await user.should_see("Drive 연결됨 · 수록 기간")
+            assert month.options == ["2025-04"]
+            assert sources == [drive, drive]
+            assert checked == [(drive, data_workspace.RENTAL_COUNTS)] * 2
+
+    asyncio.run(scenario())

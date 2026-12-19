@@ -23,6 +23,7 @@ from ai_backend.features.rental_windows import (
 )
 from ai_backend.preprocessing.rental_10min import parse_month, publish
 from ai_backend.scratch import scratch_root
+from ai_backend.storage.inputs import input_path
 
 # 08:20 행은 08:20~08:30의 실적이므로 08:30부터 입력에 쓸 수 있습니다.
 # load_counts가 10분 정렬과 키 중복을 검사합니다. 따라서 3칸·6칸의 첫 시각을
@@ -72,14 +73,14 @@ def build_recent_usage(root: Path, month: str, *, overwrite: bool = False) -> Pa
     start = datetime.combine(date.fromisoformat(f"{month}-01"), time.min)
     end = (start + timedelta(days=32)).replace(day=1)
     first = start - timedelta(hours=1)
-    folder = root / RENTAL_COUNTS
+    folder = input_path(root, RENTAL_COUNTS)
     previous = folder / f"{first:%Y-%m}.parquet"
     current = folder / f"{month}.parquet"
     if not current.is_file():
         raise FileNotFoundError(current)
     # 전월이 없을 때도 당월에서 관측이 충분한 시각부터 값을 만듭니다.
     paths = [previous, current] if previous.is_file() else [current]
-    evidence = tuple(root / key for key in TARGET_EVIDENCE_FILES)
+    evidence = tuple(input_path(root, key) for key in TARGET_EVIDENCE_FILES)
     if not all(path.is_file() for path in evidence):
         evidence = ()
     inputs = (*paths, *evidence)
@@ -90,7 +91,7 @@ def build_recent_usage(root: Path, month: str, *, overwrite: bool = False) -> Pa
         "previous_month_available": previous in paths,
         "sources": {p.relative_to(root).as_posix(): checksum(p) for p in inputs},
     }
-    output = root / RECENT_USAGE.format(month=month)
+    output = input_path(root, RECENT_USAGE.format(month=month))
     with TemporaryDirectory(dir=scratch_root()) as tmp:
         staged = Path(tmp) / output.name
         with duckdb.connect(

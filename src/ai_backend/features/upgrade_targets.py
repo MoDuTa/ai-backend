@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.duckdb_config import monthly_config
 from ai_backend.features import daejeon_monthly
 from ai_backend.features.data_versions import (
@@ -39,6 +40,7 @@ from ai_backend.local_job import local_job
 from ai_backend.preprocessing.daejeon_targets import split
 from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.scratch import scratch_root
+from ai_backend.storage.inputs import comparable_sources, seoul_source_metadata
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     ESTIMATED_TARGET_BASIS,
@@ -249,9 +251,10 @@ def upgrade_targets(
             entry["path"]: entry["sha256"]
             for entry in original.get("source_versions", [])
         }
+        original_hashes = comparable_sources(sources)
         if any(
-            path in sources and sources[path] != digest
-            for path, digest in hashes.items()
+            path in original_hashes and original_hashes[path] != digest
+            for path, digest in comparable_sources(hashes).items()
         ):
             raise ValueError("원본 학습셋과 정답 입력 버전이 다릅니다.")
         sources.update(hashes)
@@ -305,6 +308,8 @@ def upgrade_targets(
                     "target_sources": list(hashes),
                 },
             }
+            if region == SEOUL:
+                metadata.update(seoul_source_metadata(sources, parent=original, reread=hashes))
             if region == DAEJEON:
                 metadata["target_horizon_minutes"] = horizon.max_minutes
                 metadata["target_windows"] = [f"{lo}_{hi}" for lo, hi in horizon.intervals]
@@ -332,7 +337,7 @@ def main():
         required=True,
         help="기존 60분 학습셋의 월 폴더 한 개 이상",
     )
-    parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
+    parser.add_argument("--output-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument(
         "--max-minutes",
         type=int,

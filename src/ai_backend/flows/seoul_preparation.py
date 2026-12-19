@@ -22,12 +22,13 @@ from ai_backend.preprocessing.rental_10min import (
 )
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
 from ai_backend.scratch import scratch_root
+from ai_backend.storage.inputs import input_path
 
 
 def aggregate_rental_month(drive: Path, month: str) -> None:
     first = date.fromisoformat(f"{month}-01")
     before = first - timedelta(days=1)
-    root = drive / "raw/bike/seoul/rental_history"
+    root = input_path(drive, "raw/bike/seoul/rental_history")
     folders = [root / str(year) for year in sorted({before.year, first.year})]
     paths = input_files([folder for folder in folders if folder.is_dir()])
     # 직전 달 원본이 있는 경우 해당 달 대여분의 반납도 포함합니다.
@@ -49,14 +50,14 @@ def aggregate_rental_month(drive: Path, month: str) -> None:
         outputs = write_months(work, months)
         if file_versions(tuple(paths)) != versions:
             raise ValueError("대여·반납 집계 중 원본이 변경됐습니다.")
-        publish(outputs, drive / RENTAL_COUNTS, False)
+        publish(outputs, input_path(drive, RENTAL_COUNTS), False)
 
 
 def prepare_seoul_inputs(
     drive: Path, month: str, features: tuple[str, ...], *, prepare_missing: bool
 ) -> list[str]:
-    rental = drive / RENTAL_COUNTS / f"{month}.parquet"
-    sdot = drive / SDOT_FEATURE_FILE.format(month=month)
+    rental = input_path(drive, RENTAL_COUNTS) / f"{month}.parquet"
+    sdot = input_path(drive, SDOT_FEATURE_FILE.format(month=month))
     created = []
     if not rental.exists() and prepare_missing:
         aggregate_rental_month(drive, month)
@@ -64,7 +65,7 @@ def prepare_seoul_inputs(
     if (
         prepare_missing
         and set(features).intersection(RECENT_INPUT_GROUPS)
-        and not (drive / RECENT_USAGE.format(month=month)).exists()
+        and not input_path(drive, RECENT_USAGE.format(month=month)).exists()
     ):
         build_recent_usage(drive, month)
         created.append("직전 10·30·60분 대여·반납량")

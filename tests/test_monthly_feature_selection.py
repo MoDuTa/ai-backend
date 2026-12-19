@@ -2315,3 +2315,125 @@ def test_monthly_dashboard_reports_last_batch_on_failure(work_dir, monkeypatch, 
             assert button.enabled
 
     asyncio.run(check_failure())
+
+
+def test_sdot_reuses_moved_station_snapshot(work_dir: Path) -> None:
+    drive = work_dir / "drive"
+    processed, _, _ = write_sdot_fixture(drive)
+    folder = build_foot_traffic(drive, "2024-05", processed)
+    manifest = folder / "manifest.json"
+    original = manifest.read_bytes()
+    target = drive / "regions/seoul/processed/bike"
+    target.parent.mkdir(parents=True)
+    (drive / "processed/bike/seoul").rename(target)
+    assert not refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+    assert manifest.read_bytes() == original
+    snapshot = target / Path(STATION_SNAPSHOTS).relative_to("processed/bike/seoul")
+    with snapshot.open("ab") as stream:
+        stream.write(b"\n")
+    with pytest.raises(ValueError, match="원본이 바뀌었습니다"):
+        refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+
+
+@pytest.mark.parametrize("prepare_missing", [True, False])
+def test_sdot_follows_moved_internal_override(work_dir: Path, prepare_missing: bool):
+    drive = work_dir / "drive"
+    processed, locations, _ = write_sdot_fixture(drive)
+    explicit = locations.with_name("manual.xlsx")
+    copyfile(locations, explicit)
+    folder = build_foot_traffic(
+        drive, "2024-05", processed, locations=explicit, published=date(2024, 4, 2)
+    )
+    manifest = folder / "manifest.json"
+    original = manifest.read_bytes()
+    old = drive / "raw/population/seoul"
+    target = drive / "regions/seoul/raw/population"
+    target.parent.mkdir(parents=True)
+    old.rename(target)
+    assert not refresh_foot_traffic(
+        drive, "2024-05", processed, prepare_missing=prepare_missing
+    )
+    assert manifest.read_bytes() == original
+    # 일반 위치 기준판이 남아 있어도 직접 지정한 파일의 변경을 감지해야 한다.
+    (target / explicit.relative_to(old)).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="원본이 바뀌었습니다"):
+        refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_seoul_regional_srtm_uses_legacy_source_keys(work_dir: Path, private):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    table = write_srtm(drive)
+    table.with_name("manifest.json").write_text(json.dumps({"local_only": private}), "utf8")
+    (drive / STATION_SNAPSHOTS).write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny,latitude,longitude\n"
+        "2024-04,2024-04-30,001,60,127,37.5,127.0\n", encoding="utf8"
+    )
+    target = drive / "regions/seoul/processed/bike"
+    target.parent.mkdir(parents=True)
+    (drive / "processed/bike/seoul").rename(target)
+    build_monthly_dataset(drive, out, "2024-05", ("srtm_elevation",))
+    folder = out / "features-srtm_elevation/2024-05"
+    report = json.loads((folder / "manifest.json").read_bytes())
+    key = SOURCES["station_srtm"].pattern
+    assert report["source_locations"][key].startswith("regions/seoul/processed/bike/")
+    assert key in report["source_files"]
+    assert key in {entry["path"] for entry in report["source_versions"]}
+    assert report["local_only"] is private
+    if private:
+        with pytest.raises(ValueError, match="로컬 전용"):
+            publish_monthly_dataset(folder, out, drive)
+    else:
+        assert publish_monthly_dataset(folder, out, drive).is_dir()
+
+
+def test_malformed_profile_sources_only_disable_profile_features(work_dir: Path):
+    drive = work_dir / "drive"
+    write_fixture(drive)
+    write_rentals(drive, "2024-04")
+    profile = build_profile(drive, "2024-05")
+    assert "commute" in find_month_inputs(drive, "2024-05").files
+    table = pq.read_table(profile)
+    metadata = dict(table.schema.metadata or {})
+    info = json.loads(metadata[b"rental_profile"])
+    metadata[b"rental_profile"] = json.dumps({**info, "sources": []}).encode()
+    pq.write_table(table.replace_schema_metadata(metadata), profile)
+
+    inputs = find_month_inputs(drive, "2024-05")
+    assert "commute" in inputs.custom_errors and "commute" not in inputs.files
+    assert "holidays" in inputs.files
+
+
+def test_sdot_regional_build_keeps_legacy_keys_for_rollback(work_dir: Path):
+    drive = work_dir / "drive"
+    processed, locations, observed = write_sdot_fixture(drive)
+    explicit = locations.with_name("manual.xlsx")
+    copyfile(locations, explicit)
+    old = drive / "raw/population/seoul"
+    regional = drive / "regions/seoul/raw/population"
+    stations = drive / "processed/bike/seoul"
+    moved_stations = drive / "regions/seoul/processed/bike"
+    regional.parent.mkdir(parents=True)
+    moved_stations.parent.mkdir(parents=True)
+    old.rename(regional)
+    stations.rename(moved_stations)
+    override = regional / explicit.relative_to(old)
+    folder = build_foot_traffic(
+        drive, "2024-05", processed, locations=override, published=date(2024, 4, 2)
+    )
+    manifest = folder / "manifest.json"
+    original = manifest.read_bytes()
+    meta = json.loads(original)
+    key = explicit.relative_to(drive).as_posix()
+    assert meta["locations_override"] == key
+    assert meta["source_locations"][key] == override.relative_to(drive).as_posix()
+    assert {key, observed.relative_to(drive).as_posix(), STATION_SNAPSHOTS} <= set(meta["sources"])
+    assert not refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+
+    regional.rename(old)
+    moved_stations.rename(stations)
+    assert drive / meta["locations_override"] == explicit
+    assert meta["source_checksums"] == {name: checksum(drive / name) for name in meta["sources"]}
+    assert not refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+    assert manifest.read_bytes() == original

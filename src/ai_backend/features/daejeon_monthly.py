@@ -24,13 +24,14 @@ from ai_backend.preprocessing.daejeon_dc_mapping import BASIS, CASE, MIN_HOURS
 from ai_backend.preprocessing.daejeon_srtm import STATION_META, STATIONS
 from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.seoul_srtm import PRODUCT, RAW
+from ai_backend.storage.inputs import input_path
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 
 def source_path(root, key, month):
     pattern = CATALOG_SOURCES[DAEJEON][key].pattern
-    return root / pattern.replace("????-??", month).format(month=month)
+    return input_path(root, pattern.replace("????-??", month).format(month=month))
 
 
 def manifest(path):

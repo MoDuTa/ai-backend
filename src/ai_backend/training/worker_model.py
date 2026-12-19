@@ -2,13 +2,16 @@
 
 import json
 from pathlib import Path
+from typing import get_args
 
 from ai_backend.drive.job_schema import Request, consecutive
-from ai_backend.drive.training_requests import REQUIRED
+from ai_backend.drive.training_requests import REQUIRED, ModelRoot
 from ai_backend.features.data_versions import checksum, dataset_id_from_hashes
 from ai_backend.features.dataset_catalog import shared_training_dir
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
 from ai_backend.features.sharing_policy import check_dataset
+from ai_backend.storage.filesystem import FileStore
+from ai_backend.storage.inputs import input_path
 from ai_backend.training.model_catalog import read_model_run
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import (
@@ -21,10 +24,7 @@ from ai_backend.training.train_model_c import Selection, train_model_c
 
 def inside(root: Path, path: Path) -> Path:
     """공유 경로의 심볼릭 링크·정션으로 다른 위치를 읽거나 쓰지 않는다."""
-    resolved = path.resolve()
-    if not resolved.is_relative_to(root.resolve()) or resolved != path.absolute():
-        raise ValueError("Drive 하위 폴더 연결 경로를 확인하세요.")
-    return path
+    return FileStore(root).checked(path, "Drive 하위 폴더 연결 경로를 확인하세요.")
 
 
 def train(request: Request, run_id, drive, models, tracking, versions, report):
@@ -70,8 +70,8 @@ def train(request: Request, run_id, drive, models, tracking, versions, report):
             spec.validation_months[-1],
             spec.max_minutes,
         ),
-        inventory_dir=inside(drive, drive / INVENTORY_COUNTS),
-        rental_dir=inside(drive, drive / RENTAL_COUNTS),
+        inventory_dir=inside(drive, input_path(drive, INVENTORY_COUNTS)),
+        rental_dir=inside(drive, input_path(drive, RENTAL_COUNTS)),
         algorithm=spec.algorithm,
         run_id=run_id,
         run_title=spec.title,
@@ -83,7 +83,9 @@ def train(request: Request, run_id, drive, models, tracking, versions, report):
     )
 
 
-def publish(request: Request, folder: Path, drive: Path) -> dict[str, str]:
+def publish(
+    request: Request, folder: Path, drive: Path
+) -> tuple[dict[str, str], ModelRoot]:
     """재시작 때도 해당 요청의 완성된 모델만 같은 실행 ID로 게시한다."""
     spec = request.training
     model = read_model_run(folder, "Worker")
@@ -107,5 +109,9 @@ def publish(request: Request, folder: Path, drive: Path) -> dict[str, str]:
         expected["artifacts/" + file.name] = checksum(inside(folder, file))
     for key in expected:
         inside(drive, remote / key)
-    publish_run(folder, drive)
-    return expected
+    published = inside(drive, publish_run(folder, drive))
+    # 동기화 중 폴더 우선순위가 바뀌어도 실제 게시한 위치에서만 완료를 확인한다.
+    for root in get_args(ModelRoot):
+        if published == model.horizon.dataset_root(drive / root) / spec.algorithm / folder.name:
+            return expected, root
+    raise ValueError("요청한 모델의 게시 위치가 올바르지 않습니다.")

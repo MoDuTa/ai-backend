@@ -22,6 +22,7 @@ from prefect.settings import (
 )
 
 from ai_backend.checkpoint_files import direct_path
+from ai_backend.core import settings as storage_settings
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import unversioned_feature_profile
 from ai_backend.features.monthly_quality import read_report
@@ -47,6 +48,7 @@ from ai_backend.flows.workflow_state import (
 )
 from ai_backend.local_job import WorkflowStopped, local_job
 from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.storage.inputs import comparable_sources, input_path
 from ai_backend.training import daejeon_policy
 from ai_backend.training.evaluate_model_c import (
     restore_catboost,
@@ -188,7 +190,10 @@ def _recorded_source_versions(
         if name in recorded:
             return None
         recorded[name] = item.get("sha256")
-    return recorded
+    try:
+        return comparable_sources(recorded)
+    except ValueError:
+        return None
 
 
 def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> None:
@@ -481,8 +486,12 @@ def train_workflow_model(
                 request.max_minutes,
             ),
             region=request.region,
-            inventory_dir=drive / INVENTORY_COUNTS if request.region == SEOUL else None,
-            rental_dir=drive / RENTAL_COUNTS if request.region == SEOUL else None,
+            inventory_dir=input_path(drive, INVENTORY_COUNTS)
+            if request.region == SEOUL
+            else None,
+            rental_dir=input_path(drive, RENTAL_COUNTS)
+            if request.region == SEOUL
+            else None,
             rounds=request.rounds,
             settings=request.settings,
             algorithm=request.algorithm,
@@ -1053,7 +1062,7 @@ def main() -> None:
                 args.workflow_dir,
                 WorkflowRequest(
                     str(args.drive_root.resolve()),
-                    str((args.dataset_dir or Path("data/training_sets")).resolve()),
+                    str((args.dataset_dir or storage_settings.TRAINING_SETS).resolve()),
                     str((args.models_dir or DEFAULT_MODELS_DIR).resolve()),
                     str(local_tracking_dir().resolve()),
                     tuple(args.train_months),

@@ -41,6 +41,7 @@ from ai_backend.features.registry import (
 from ai_backend.features.station_batches import BatchProgress
 from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
+from ai_backend.storage.inputs import input_path
 from ai_backend.training import daejeon_policy
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
 from ai_backend.training.prediction_horizons import (
@@ -294,7 +295,11 @@ def quality_view(report: dict, manifest: dict) -> None:
             )
             for source in sources:
                 if isinstance(source, dict) and "path" in source and "sha256" in source:
-                    ui.label(str(source["path"])).classes("text-sm break-all")
+                    locations = manifest.get("source_locations", {})
+                    path = source["path"]
+                    if isinstance(locations, dict) and isinstance(path, str):
+                        path = locations.get(path, path)
+                    ui.label(str(path)).classes("text-sm break-all")
                     ui.label(f"SHA-256 · {source['sha256']}").classes(
                         "subtle break-all"
                     )
@@ -925,6 +930,15 @@ def dataset_workspace(
                 loaded = await run.io_bound(
                     load_custom_features, candidate, region=target
                 )
+                # 대여 입력은 서울 월 선택에만 필요하다. 독립적인 공유 자료는 계속 표시한다.
+                rental_counts = None
+                rental_warning = ""
+                if candidate is not None and target == SEOUL:
+                    try:
+                        rental_counts = await run.io_bound(input_path, candidate, RENTAL_COUNTS)
+                    except (OSError, ValueError) as exc:
+                        logger.warning("서울 대여 경로 확인 실패 (%s)", type(exc).__name__)
+                        rental_warning = f"서울 월별 생성 불가 · {exc}"
             except (OSError, ValueError, KeyError) as exc:
                 if request != reload_request:
                     return
@@ -935,6 +949,7 @@ def dataset_workspace(
                 if request != reload_request:
                     return
                 connected_root = None
+                rental_counts = None
                 recipes = {}
                 catalog = read_catalog(None, SEOUL)
                 options = region_options(None)
@@ -956,11 +971,11 @@ def dataset_workspace(
                     ui.run_javascript(
                         f"localStorage.removeItem({json.dumps(DRIVE_STORAGE_KEY)})"
                     )
-                connection_text.set_text(
-                    "Drive 연결됨 · 수록 기간은 파일 구분 또는 날짜 열 기준"
-                    if candidate
-                    else "Drive 폴더를 입력하면 원본·정제 목록을 볼 수 있습니다."
-                )
+                if candidate:
+                    message = rental_warning or "수록 기간은 파일 구분 또는 날짜 열 기준"
+                    connection_text.set_text(f"Drive 연결됨 · {message}")
+                else:
+                    connection_text.set_text("Drive 폴더를 입력하면 원본·정제 목록을 볼 수 있습니다.")
             entries = scanned
             changed = previous_root != connected_root or selected_region != target
             if selected_region != target:
@@ -1006,8 +1021,8 @@ def dataset_workspace(
             for entry in entries
             if entry.kind == "정제" and selected_region == SEOUL
             for path in entry.files
-            if connected_root is not None
-            and path.parent == connected_root / RENTAL_COUNTS
+            if rental_counts is not None
+            and path.parent == rental_counts
             and MONTH_PATTERN.fullmatch(path.stem)
         }
         if selected_region == DAEJEON:

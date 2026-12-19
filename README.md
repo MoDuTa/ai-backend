@@ -14,9 +14,13 @@
 
 ## 폴더 구조
 
+[저장소 경로와 전환 기준](docs/storage-layout.md)에서 기존 서울 경로와 지역별 경로의 대응 관계를 확인할 수 있습니다. `--drive-root`와 `MODUTA_DRIVE_ROOT`에는 두 구조 모두 **bike-ai 루트**를 지정하세요. 별도 폴더 이동 없이 기존 환경을 그대로 사용할 수 있습니다.
+
 ```text
 ai-backend/
 ├─ src/ai_backend/
+│  ├─ core/             # 로컬 기본 설정, 지역별 공유 폴더 선택
+│  ├─ storage/          # 로컬·Drive 경계 검사, 기존 입력 경로 호환
 │  ├─ config/datasets.toml # Drive 데이터 경로, 기간 기준, 선택 피처 정의
 │  ├─ drive/            # Google OAuth, 카탈로그 조회, 실행 PC별 작업 요청·진행 이력 저장
 │  │  └─ worker.py      # 지정 PC의 대기 요청 감지, 진행 이력과 게시 복구

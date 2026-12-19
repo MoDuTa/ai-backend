@@ -11,6 +11,7 @@ import duckdb
 import numpy as np
 import pyarrow.parquet as pq
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import checksum, code_version
 from ai_backend.features.monthly_inputs import station_query
@@ -18,13 +19,14 @@ from ai_backend.features.registry import TARGET_EVIDENCE_FILES
 from ai_backend.features.rental_windows import load_counts
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.publication import commit_directory
+from ai_backend.storage.inputs import comparable_sources, input_path
 from ai_backend.training.build_targets import write_recorded_targets
 from ai_backend.training.inventory_benchmarks import PERIODS, load_history
 from ai_backend.training.model_c_data import month_end
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
 HORIZON = PredictionHorizon(120)
-ROOT = Path("data/evaluation")
+ROOT = storage_settings.EVALUATION
 VERSION = "seoul-q04-v1"
 KEYS = "station_no, prediction_at_kst"
 FLAGS = (
@@ -260,8 +262,8 @@ def build_q04(
     before = date.fromisoformat(start + "-01")
     prior = months_between(train_start, (before - timedelta(days=1)).isoformat()[:7])
     cutoff = month_end(end)
-    rentals = drive / "processed/bike/seoul/rental_10min"
-    inventory = drive / "processed/bike/seoul/inventory"
+    rentals = input_path(drive, "processed/bike/seoul/rental_10min")
+    inventory = input_path(drive, "processed/bike/seoul/inventory")
     flow_files = {
         m: rentals / f"{m}.parquet"
         for m in months_between(
@@ -269,10 +271,10 @@ def build_q04(
         )
     }
     stock_files = {m: inventory / f"{m}.parquet" for m in months}
-    evidence = tuple(drive / p for p in TARGET_EVIDENCE_FILES)
+    evidence = tuple(input_path(drive, p) for p in TARGET_EVIDENCE_FILES)
     evidence = evidence if all(p.is_file() for p in evidence) else None
     paths = [
-        drive / STATION,
+        input_path(drive, STATION),
         *flow_files.values(),
         *stock_files.values(),
         *(evidence or ()),
@@ -281,7 +283,11 @@ def build_q04(
         raise ValueError("Q04 입력 누락 · " + ", ".join(missing))
 
     def inputs():
-        return {p.relative_to(drive).as_posix(): checksum(p) for p in paths}
+        # v1은 입력 키가 평가셋 ID에 포함된다. 실제 파일은 이동한 위치에서 읽되
+        # ID 계산 전에 기존 판독기도 지원하는 서울 논리 경로로 기록한다.
+        return comparable_sources(
+            {p.relative_to(drive).as_posix(): checksum(p) for p in paths}
+        )
 
     meta = {
         "version": VERSION,
@@ -343,7 +349,7 @@ def build_q04(
                 )
                 path = dest / "keys.parquet"
                 expected = write_keys(
-                    db, drive / STATION, first, following, targets, path
+                    db, input_path(drive, STATION), first, following, targets, path
                 )
                 stats = audit(db, path, expected)
                 stats["stock_conflicts"] = conflicts

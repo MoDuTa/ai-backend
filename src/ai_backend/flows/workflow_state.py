@@ -12,6 +12,7 @@ from time import sleep
 from uuid import uuid4
 
 from ai_backend.checkpoint_files import windows_access
+from ai_backend.core import settings as storage_settings
 from ai_backend.features.custom_features import load_custom_features
 from ai_backend.features.daejeon_periods import check_training_periods
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
@@ -28,7 +29,7 @@ from ai_backend.training.run_history import Operator
 from ai_backend.training.training_settings import resolve_training_settings
 from ai_backend.training.tuning_space import tuning_space_from_config
 
-DEFAULT_WORKFLOWS_DIR = Path("data/workflows")
+DEFAULT_WORKFLOWS_DIR = storage_settings.WORKFLOWS
 JOB_ID = re.compile(r"workflow-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}")
 LABELS = {
     "prepare": "정제",

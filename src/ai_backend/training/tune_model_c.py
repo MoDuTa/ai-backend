@@ -17,6 +17,7 @@ from lightgbm.basic import LightGBMError
 from optuna.trial import TrialState
 from xgboost.core import XGBoostError
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.features import local_data
 from ai_backend.features.data_versions import code_version
 from ai_backend.features.regions import DAEJEON, SEOUL
@@ -305,14 +306,14 @@ def main() -> None:
     action.add_argument(
         "--show-study", metavar="STUDY", help="저장된 상태와 Trial 순위 조회"
     )
-    parser.add_argument("--storage-dir", type=Path, default=Path("data/optuna"))
+    parser.add_argument("--storage-dir", type=Path, default=storage_settings.OPTUNA)
     parser.add_argument(
         "--share-drive", type=Path, help="완료한 Study를 공유할 Drive 루트"
     )
     tracking = parser.add_mutually_exclusive_group()
     tracking.add_argument("--tracking-dir", type=Path, default=local_tracking_dir())
     tracking.add_argument("--no-mlflow", action="store_true")
-    parser.add_argument("--dataset-dir", type=Path, default=Path("data/training_sets"))
+    parser.add_argument("--dataset-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument("--profile")
     parser.add_argument("--train-months", nargs="+")
     parser.add_argument("--validation-start")

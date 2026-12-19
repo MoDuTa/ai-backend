@@ -8,7 +8,8 @@ from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 
-from ai_backend.features.regions import DAEJEON, SEOUL, is_regional_source, region_root
+from ai_backend.core.paths import RegionPaths
+from ai_backend.features.regions import DAEJEON, SEOUL, is_regional_source
 from ai_backend.features.registry import (
     CATALOG_METADATA,
     CATALOG_SOURCES,
@@ -17,8 +18,15 @@ from ai_backend.features.registry import (
     GROUP_OUTPUT_COLUMNS,
     Source,
 )
-from ai_backend.features.sharing_policy import NOTICE, restricted, restricted_file
+from ai_backend.features.sharing_policy import (
+    NOTICE,
+    SRTM_REPORTS,
+    SRTM_TABLES,
+    restricted,
+    restricted_file,
+)
 from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.storage.inputs import comparable_key
 
 DEM = {
     "name": "대여소 고도 (로컬 전용)",
@@ -27,8 +35,9 @@ DEM = {
 
 
 def catalog_path(root, region):
-    area = region_root(root, region)
-    path = area / "config/catalog.json"
+    paths = RegionPaths(root, region)
+    area = paths.area
+    path = paths.config / "catalog.json"
     if not path.resolve().is_relative_to(area.resolve()):
         raise ValueError("지역 설정 폴더의 연결 경로를 확인하세요.")
     return path
@@ -37,7 +46,7 @@ def catalog_path(root, region):
 def allowed_path(path, region):
     # 팀 공용 공휴일 및 이전 전국 자료의 지역별 경로도 지원한다.
     parts = path.parts
-    if parts[:3] == ("raw", "calendar", "holiday"):
+    if parts[:3] in {("raw", "calendar", "holiday"), ("common", "calendar", "holiday")}:
         return True
     if parts[:3] == ("raw", "bike", "nationwide"):
         return parts[3:5] == ("daily_usage", region) or (
@@ -173,6 +182,18 @@ def parse_catalog(raw, region, defaults):
         raise ValueError(f"{region} 공유 카탈로그 형식이 올바르지 않습니다.") from exc
 
 
+def _v1_pattern(value: str, region: str) -> str:
+    """공유 v1에는 공휴일과 공개 NASA 고도의 구버전 호환 키를 쓴다."""
+    path = PurePosixPath(safe_pattern(value, region))
+    if (
+        path.parts[:3] == ("common", "calendar", "holiday")
+        or path.as_posix() in SRTM_TABLES | SRTM_REPORTS
+        or path.parts[:5] == ("regions", "seoul", "raw", "terrain", "srtm")
+    ):
+        return comparable_key(path.as_posix())
+    return value
+
+
 def seed(root: Path, region: str, config: Path):
     """공개 가능한 설정 필드만 투영한다. 표나 DEM 파일은 열지 않는다."""
     with config.open("rb") as stream:
@@ -187,7 +208,7 @@ def seed(root: Path, region: str, config: Path):
         ):
             continue
         sources[key] = {k: spec[k] for k in ("name", "kind", "description")}
-        sources[key]["patterns"] = [safe_pattern(p, region) for p in paths]
+        sources[key]["patterns"] = [_v1_pattern(p, region) for p in paths]
     groups = {}
     for key, spec in registry.get("features", {}).items():
         if (
@@ -205,7 +226,7 @@ def seed(root: Path, region: str, config: Path):
         "groups": groups,
     }
     data["metadata_patterns"] = [
-        safe_pattern(p, region) for p in registry.get("metadata_patterns", [])
+        _v1_pattern(p, region) for p in registry.get("metadata_patterns", [])
     ]
     encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf8")
     parse_catalog(encoded, region, dict(CATALOG_SOURCES.get(region, {})))

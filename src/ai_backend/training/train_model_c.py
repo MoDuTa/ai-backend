@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 import re
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
@@ -21,6 +20,7 @@ import xgboost as xgb
 from mlflow.entities import Param, RunTag
 from sklearn.ensemble import RandomForestRegressor
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.features import local_data
 from ai_backend.features.daejeon_periods import check_training_periods
 from ai_backend.features.dataset_catalog import output_profiles
@@ -105,7 +105,7 @@ from ai_backend.training.xgboost_adapter import (
 )
 
 MODEL_LABELS = DEFAULT_HORIZON.model_labels
-DEFAULT_MODELS_DIR = Path("data/models/model_c")
+DEFAULT_MODELS_DIR = storage_settings.MODEL_C
 type ModelCRegressor = (
     lgb.Booster | xgb.Booster | cb.CatBoostRegressor | RandomForestRegressor
 )
@@ -901,7 +901,7 @@ def load_refit_settings(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
-    parser.add_argument("--dataset-dir", type=Path, default=Path("data/training_sets"))
+    parser.add_argument("--dataset-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
     parser.add_argument("--profile", required=True)
     parser.add_argument("--train-months", nargs="+", required=True)
@@ -950,9 +950,7 @@ def main() -> None:
         args.validation_start,
         args.validation_end,
     )
-    drive_root = args.drive_root
-    if drive_root is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
-        drive_root = Path(configured_drive)
+    drive_root = storage_settings.drive_root(args.drive_root)
     try:
         settings, study_months, tuning_local_only = (
             load_refit_settings(args.settings, region=args.region)

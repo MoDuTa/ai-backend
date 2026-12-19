@@ -42,6 +42,7 @@ from ai_backend.features.station_batches import BatchCallback
 from ai_backend.flows.seoul_preparation import prepare_seoul_inputs
 from ai_backend.preprocessing.neighbor_usage_nd import nd_metadata
 from ai_backend.preprocessing.rental_profile_pf import pf_metadata
+from ai_backend.storage.inputs import comparable_sources
 from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import ESTIMATED_TARGET_BASIS
 from ai_backend.training.model_c_data import manifest_target_basis
@@ -319,6 +320,9 @@ class MonthlyPipeline:
                     break
                 recorded[name] = item.get("sha256")
             else:
+                # 공휴일은 두 지역 모두 같은 입력이다. 대전 전용 경로는 변환하지 않는다.
+                current = comparable_sources(current)
+                recorded = comparable_sources(recorded)
                 matches = current == recorded
                 receipts = extra or inputs.files.get("prebuilt_release", ())
                 if not matches and receipts:
