@@ -100,6 +100,7 @@ def train_seoul(drive, request, report, stop):
     """준비 단계에서 날짜별 자료를 고정한다. 하루 반복 중 Drive를 조회하지 않는다."""
     import torch
 
+    from ai_backend.rebalancing.adapters.seoul_average import AVERAGE_VERSION
     from ai_backend.rebalancing.engine import CitizenResponse
     from ai_backend.rebalancing.evaluation.fleet import routed_engine
     from ai_backend.rebalancing.gym_env import RebalancingEnv
@@ -114,7 +115,7 @@ def train_seoul(drive, request, report, stop):
 
     days = request.days
     checkpoint = CheckpointRun(
-        request.run_id, "seoul-history-v1", "past-avg-v1", "mock-6-v1"
+        request.run_id, "seoul-history-v1", AVERAGE_VERSION, "mock-6-v1"
     )
     settings = PPOSettings()
     if request.completed:

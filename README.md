@@ -1306,15 +1306,25 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tenants/001/pr
 
 ### 서울 FULL_PLAN 로컬 검증
 
-[서울 앱](src/ai_backend/api/seoul.py)을 사용하려면 기본 앱을 종료하고 아래 명령을 실행합니다. `$drive`는 공유 `bike-ai` 경로입니다. 지정일의 120분 모델 C 입력이 `training_sets/`에 있어야 합니다. 시작 시 하루 144회분의 수요를 미리 계산하고, 요청이 들어오면 해당 시각의 수요와 요청의 현재 재고로 전망과 기준을 계산합니다.
+[서울 앱](src/ai_backend/api/seoul.py)을 사용하려면 기본 앱을 종료하고 아래 두 방식 중 하나로 실행합니다. `$drive`는 공유 `bike-ai` 경로입니다. 시작할 때 지정일의 예측 자료를 고정하고, 요청을 받으면 해당 시각의 수요와 요청의 현재 재고로 전망과 기준을 계산합니다. 예측기를 바꾸거나 다른 날짜를 검증하려면 앱을 다시 시작합니다.
+
+**과거 평균으로 시작**할 때는 해당 월의 `processed/bike/seoul/features/rental_profile/YYYY-MM.parquet`만 있으면 됩니다. 지도학습 모델과 월별 학습셋 없이도 전체 계획과 목표 갱신 요청을 처리할 수 있습니다.
+
+```powershell
+uv run --locked python -m ai_backend.api.seoul --drive-root "$drive" --day 2025-07-02 --tenant-id 001 --predictor average
+```
+
+[과거 평균 보완 방식](docs/rebalancing/README.md#예측기-선택)은 같은 대여소·10분 칸에서 같은 요일, 평일 또는 주말, 전체 요일 순으로 근거를 찾습니다. 결과의 `forecastVersion`은 `past-avg-v2/적용일/프로필해시`입니다. 전망을 제공한 지점이 없으면 버전은 null입니다.
+
+**모델 C로 시작**할 때는 120분 모델 폴더와 `training_sets/`의 해당 월 입력이 필요합니다. 하루 144회분의 수요를 미리 계산합니다. 기존처럼 `--model-c`만 지정해도 됩니다. 모델 로딩에 실패하면 시작을 중지합니다.
 
 ```powershell
 $model = Join-Path $drive 'models/horizon-120m-v2/lightgbm/run-20261218-135932-cfbfb477'
-uv run --locked --group rl python -m ai_backend.api.seoul --drive-root "$drive" --day 2025-07-02 --tenant-id 001 --model-c "$model"
+uv run --locked --group rl python -m ai_backend.api.seoul --drive-root "$drive" --day 2025-07-02 --tenant-id 001 --predictor model-c --model-c "$model"
 ```
 
 - 위 주소로 같은 지자체·날짜의 `FULL_PLAN`을 보냅니다. 30·60·120분 값은 기준 시각부터 누적한 대여·반납과 예상 재고입니다. 적정 범위를 산출할 수 있는 지점만 센터 계획에 넣습니다. 08:10에 복구하면 전망은 10:10까지, 재고 기준은 10:00까지 유효합니다.
-- 공동 정책을 검증할 때만 명령 끝에 `--policy-f <로컬 F 실행 ID> --validated-centers "data/validated_centers.json"`을 추가합니다. 매핑 파일은 검증한 대여소 ID와 센터 ID의 문자열 사전입니다. 예를 들어 `{"101":"C01"}`처럼 작성합니다. 두 ID 모두 모델의 학습 슬롯에 있어야 하고 검증일은 F 학습일 이후여야 합니다.
+- 두 예측기 모두 공동 정책을 검증할 때는 `uv run --locked --group rl python`으로 실행하고 명령 끝에 `--policy-f <로컬 F 실행 ID> --validated-centers "data/validated_centers.json"`을 추가합니다. 이때는 대여소 기준판과 수용량 자료도 필요합니다. 매핑 파일은 검증한 대여소 ID와 센터 ID의 문자열 사전입니다. 예를 들어 `{"101":"C01"}`처럼 작성합니다. 두 ID 모두 모델의 학습 슬롯에 있어야 하고 검증일은 F 학습일 이후여야 합니다.
 - 지점과 센터가 일치하고 운행 현황·작업 잔량·최근 이용량과 재고 기준이 준비된 곳에만 10분간 마일리지와 트럭 목표를 제공합니다. 권장량은 목표와 현재 재고의 차이로, 차량 배정 전 수량입니다. `rlAvailable=false`인 지점에는 정책을 적용하지 않습니다.
 - [전체 계획 계산](src/ai_backend/api/full_plan.py)은 같은 요청·버전·결과에 같은 정책 ID와 센터별 계획 ID를 부여합니다. 등록하지 않은 지자체나 날짜는 미지원으로 반환합니다. 이 앱은 실시간 수요 수집이나 자동 배차를 수행하지 않습니다.
 

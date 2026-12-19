@@ -10,7 +10,7 @@ from pathlib import Path
 from time import perf_counter
 
 from .adapters.seoul import load_hourly_inventory, load_seoul_day
-from .adapters.seoul_average import load_seoul_average
+from .adapters.seoul_average import AVERAGE_VERSION, load_seoul_average
 from .evaluation.day import STEPS, ratio, run_day, score_hourly
 from .evaluation.dispatch import (
     TRUCK_CAPACITY,
@@ -107,6 +107,7 @@ def benchmark(
     return {
         "inputs": summary,
         "predictor": "historical_average",
+        "predictor_version": AVERAGE_VERSION,
         "mock_assumptions": {
             "synthetic": True,
             "partition": "longitude",
@@ -166,6 +167,7 @@ def main() -> None:
             centers=args.mock_centers,
             log=_log,
         )
+        report["predictor_version"] = AVERAGE_VERSION
     else:
         report = benchmark(
             args.drive_root,

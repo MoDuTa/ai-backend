@@ -1,4 +1,4 @@
-"""로컬 검증용 서울 API. 지정일의 모델 C 피처와 선택한 F를 시작 시 한 번만 읽는다."""
+"""로컬 검증용 서울 API. 시작 시 과거 평균 또는 모델 C와 선택한 F를 준비한다."""
 
 import argparse
 import json
@@ -55,34 +55,55 @@ def _load_joint(drive, day, run_id, validated):
     )
 
 
+def _load_forecast(drive, day, predictor, model_c):
+    # 이전 --model-c 명령은 그대로 허용한다. 모형 로딩 실패를 다른 예측값으로 숨기지 않는다.
+    if predictor == "average":
+        if model_c is not None:
+            raise ValueError("과거 평균과 --model-c를 함께 지정할 수 없습니다.")
+        from ai_backend.rebalancing.adapters.seoul_average import (
+            AVERAGE_VERSION,
+            load_seoul_average,
+        )
+
+        average = load_seoul_average(drive, day)
+        return average, f"{AVERAGE_VERSION}/{day}/{average.profiles_sha256}"
+    if predictor not in (None, "model-c"):
+        raise ValueError("예측기는 average 또는 model-c를 선택하세요.")
+    if model_c is None:
+        raise ValueError(
+            "--predictor average 또는 120분 모델 경로 --model-c를 지정하세요."
+        )
+    from ai_backend.rebalancing.evaluation.supervised import ModelCSource
+
+    with TemporaryDirectory() as scratch:
+        source = ModelCSource(model_c, drive / "training_sets", Path(scratch), (day,))
+        forecast = source(day, allow_recovery=True)
+    meta = forecast.metadata
+    return forecast, f"{meta['model']}/{meta['sha256']}"
+
+
 def seoul_app(
     *,
     drive: Path,
     day: date,
-    model_c: Path,
     tenant_id: str,
+    predictor: str | None = None,
+    model_c: Path | None = None,
     policy_f: str | None = None,
     validated_centers: dict[str, str] | None = None,
 ):
     """운영 모델을 자동 선택하지 않는다. 검증 지점 지정 없이 실행하면 예측과 기준만 제공한다."""
-    from ai_backend.rebalancing.evaluation.supervised import ModelCSource
-
     if not tenant_id or tenant_id.strip() != tenant_id:
         raise ValueError("서울 지자체 ID가 필요합니다.")
     if (policy_f is None) != (validated_centers is None):
         raise ValueError("모델 F 실행 ID와 검증된 센터 매핑을 함께 지정하세요.")
+    forecast, version = _load_forecast(drive, day, predictor, model_c)
     joint = (
         _load_joint(drive, day, policy_f, validated_centers)
         if policy_f is not None
         else None
     )
-    with TemporaryDirectory() as scratch:
-        source = ModelCSource(model_c, drive / "training_sets", Path(scratch), (day,))
-        predictor = source(day, allow_recovery=True)
-    meta = predictor.metadata
-    models = TenantModels(
-        "seoul", predictor, f"{meta['model']}/{meta['sha256']}", joint, day
-    )
+    models = TenantModels("seoul", forecast, version, joint, day)
     return create_app(PredictionService({tenant_id: models}))
 
 
@@ -94,7 +115,16 @@ def main():
         "--drive-root", type=Path, default=os.getenv("MODUTA_DRIVE_ROOT")
     )
     parser.add_argument("--day", type=date.fromisoformat, required=True)
-    parser.add_argument("--model-c", type=Path, required=True)
+    parser.add_argument(
+        "--predictor",
+        choices=("average", "model-c"),
+        help="과거 평균 또는 지도학습 모델 C",
+    )
+    parser.add_argument(
+        "--model-c",
+        type=Path,
+        help="120분 모델 경로. 단독 지정해도 모델 C를 사용합니다.",
+    )
     parser.add_argument("--tenant-id", required=True)
     parser.add_argument("--policy-f")
     parser.add_argument(
@@ -113,6 +143,7 @@ def main():
         app = seoul_app(
             drive=args.drive_root,
             day=args.day,
+            predictor=args.predictor,
             model_c=args.model_c,
             tenant_id=args.tenant_id,
             policy_f=args.policy_f,

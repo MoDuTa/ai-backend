@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .adapters.seoul import load_seoul_day
-from .adapters.seoul_average import load_seoul_average
+from .adapters.seoul_average import AVERAGE_VERSION, load_seoul_average
 from .engine import MileageLimits
 from .engine.rewards import REWARD_WEIGHTS
 from .evaluation.comparison import compare, summarize_case
@@ -165,6 +165,7 @@ def run_batch(
             validation_dates=sorted(d.isoformat() for d in days),
             reserved_test_dates=sorted(d.isoformat() for d in test_days),
             policies=records,
+            average_version=AVERAGE_VERSION,
             code_sha256=code_hash,
             rewards=dict(REWARD_WEIGHTS),
             daily_budget=budget,
