@@ -2333,3 +2333,28 @@ def test_sdot_reuses_moved_station_snapshot(work_dir: Path) -> None:
         stream.write(b"\n")
     with pytest.raises(ValueError, match="원본이 바뀌었습니다"):
         refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+
+
+@pytest.mark.parametrize("prepare_missing", [True, False])
+def test_sdot_follows_moved_internal_override(work_dir: Path, prepare_missing: bool):
+    drive = work_dir / "drive"
+    processed, locations, _ = write_sdot_fixture(drive)
+    explicit = locations.with_name("manual.xlsx")
+    copyfile(locations, explicit)
+    folder = build_foot_traffic(
+        drive, "2024-05", processed, locations=explicit, published=date(2024, 4, 2)
+    )
+    manifest = folder / "manifest.json"
+    original = manifest.read_bytes()
+    old = drive / "raw/population/seoul"
+    target = drive / "regions/seoul/raw/population"
+    target.parent.mkdir(parents=True)
+    old.rename(target)
+    assert not refresh_foot_traffic(
+        drive, "2024-05", processed, prepare_missing=prepare_missing
+    )
+    assert manifest.read_bytes() == original
+    # 일반 위치 기준판이 남아 있어도 직접 지정한 파일의 변경을 감지해야 한다.
+    (target / explicit.relative_to(old)).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="원본이 바뀌었습니다"):
+        refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)

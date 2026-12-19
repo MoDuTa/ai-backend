@@ -289,9 +289,8 @@ def refresh_foot_traffic(
             and publication_date is not None
             and publication_date < first
         ):
-            location_file = drive / name
-            if not location_file.resolve().is_relative_to(drive.resolve()):
-                raise ValueError("S-DoT 위치 기준판이 공유 Drive 밖을 가리킵니다.")
+            # 명시한 기준판도 주별 관측 파일과 같은 이전 규칙과 경로 검증을 거친다.
+            location_file = input_path(drive, name)
             published = publication_date
         selected, stamp = choose_locations(drive, first, location_file, published)
     earliest, paths = observation_sources(drive, first, stamp, release_lag)
