@@ -1,0 +1,258 @@
+"""하루 검증 설정과 로컬 기록 목록. 재생은 기존 서울 지도의 시간 조작을 공유한다."""
+
+from datetime import date
+from queue import Empty, SimpleQueue
+from threading import Lock
+
+from nicegui import run, ui
+
+from ai_backend.rebalancing.evaluation.recording import saved_options
+from ai_backend.rebalancing.evaluation.scenarios import PRESETS
+from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
+from ai_backend.training.model_catalog import list_model_runs, model_labels
+
+from . import rl_runs, rl_training
+
+SLOTS = Lock()
+LABELS = {
+    "A": "A · 미지급 / 트럭 없음",
+    "B": "B · 미지급 / 규칙 배차",
+    "C": "C · 과거 평균 / 규칙 지급",
+    "D": "D · 모델 C / 규칙 지급",
+    "E": "E · 마일리지 정책 E",
+    "F": "F · 공동 정책 F",
+    "G": "G · 정책 E / 5분 배차",
+}
+
+
+def _models(models_dir, drive):
+    from ai_backend.rebalancing.evaluation.supervised import FIXED
+
+    rows, _ = list_model_runs(models_dir, drive)
+    rows = [
+        r for r in rows if r.horizon.max_minutes == 120 and not set(r.columns) - FIXED
+    ]
+    return model_labels(rows), {r.identity: r.folder for r in rows}
+
+
+def _validate(*args):
+    if not SLOTS.acquire(blocking=False):
+        raise ValueError("이미 서울 시나리오를 검증 중입니다.")
+    try:
+        return validate_day(*args)
+    finally:
+        SLOTS.release()
+
+
+def scenario_workspace(get_drive, models_dir, open_saved):
+    revision = 0
+    models = {}
+    policies = {}
+    busy = False
+    messages = SimpleQueue()
+
+    def update_label():
+        try:
+            settings = read_settings()
+            description.set_text(
+                f"{settings.label} · 서울 전역 · 모의 센터 6곳 · 144회"
+            )
+        except (ValueError, TypeError) as exc:
+            description.set_text(str(exc))
+        model.set_visibility(predictor.value == "model-c")
+
+    def read_settings():
+        return Settings(
+            preset.value,
+            date.fromisoformat(day.value or ""),
+            predictor.value,
+            interval.value,
+            int(seed.value),
+            response.value,
+            int(budget.value),
+        )
+
+    def apply_preset():
+        source, kind, minutes = PRESETS[preset.value]
+        predictor.set_value(source)
+        interval.set_value(minutes)
+        interval.set_enabled(kind != "F")
+        budget.set_value(30000)
+        response.set_value(-1.5)
+        policy.set_visibility(kind in ("E", "F"))
+        update_policies()
+        update_label()
+
+    def refresh_saved(selected=None):
+        entries, errors = saved_options()
+        key = selected or saved.value
+        saved.set_options(
+            entries, value=key if key in entries else next(iter(entries), None)
+        )
+        play.set_enabled(bool(entries))
+        note.set_text(
+            f"이 PC에 저장한 검증 {len(entries)}건 · 읽을 수 없는 기록 {errors}건"
+        )
+
+    def reset():
+        nonlocal revision, messages
+        revision += 1
+        messages = SimpleQueue()
+        models.clear()
+        policies.clear()
+        model.set_options({}, value=None)
+        policy.set_options({}, value=None)
+        status.set_text("")
+
+    def tick():
+        try:
+            while True:
+                status.set_text(messages.get_nowait())
+        except Empty:
+            pass
+
+    async def execute(refresh=False):
+        nonlocal busy
+        if busy:
+            return
+        drive = get_drive()
+        current = revision
+        busy = True
+        for control in (start, refresh_button, play):
+            control.disable()
+        try:
+            if refresh:
+                refresh_saved()
+                play.disable()
+                status.set_text("모델 확인 중…")
+                runs, errors = rl_runs.list_runs()
+                labels, paths = await run.io_bound(_models, models_dir, drive)
+                if current != revision:
+                    return
+                models.clear()
+                models.update(paths)
+                model.set_options(
+                    labels, value=model.value if model.value in labels else None
+                )
+                policies.clear()
+                for r in runs:
+                    policies[r.run_id] = (
+                        f"{r.run_id} · {r.steps:,}단계",
+                        r.policy,
+                        (r.run_id, r.steps, r.checksum),
+                    )
+                update_policies()
+                status.set_text(
+                    f"120분 모델 {len(paths)}개 · 정책 {len(runs)}개 · 정책 오류 {len(errors)}건"
+                )
+                return
+            if not drive:
+                raise ValueError("새 검증에는 공유 Drive 연결이 필요합니다.")
+            settings = read_settings()
+            chosen = None
+            checkpoint = None
+            if settings.predictor == "model-c":
+                if model.value not in models:
+                    raise ValueError("목록을 새로고침하고 120분 모델 C를 선택하세요.")
+                chosen = models[model.value], model.value
+            if PRESETS[settings.preset][1] in ("E", "F"):
+                if policy.value not in policies:
+                    raise ValueError("목록을 새로고침하고 저장 정책을 선택하세요.")
+                if not rl_training.available():
+                    raise ValueError(
+                        f"강화학습 의존성이 필요합니다. {rl_training.INSTALL}"
+                    )
+                checkpoint = policies[policy.value][2]
+            status.set_text("검증 준비 중…")
+            key = await run.io_bound(
+                _validate, drive, settings, chosen, checkpoint, messages.put
+            )
+            if current == revision and key:
+                tick()
+                refresh_saved(key)
+                status.set_text(f"{settings.day} · {settings.label} 저장 완료")
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            ImportError,
+            RuntimeError,
+            EOFError,
+        ) as exc:
+            if current == revision:
+                tick()
+                status.set_text(f"실행할 수 없습니다. {exc}")
+        finally:
+            busy = False
+            start.enable()
+            refresh_button.enable()
+            play.set_enabled(bool(saved.value))
+
+    def update_policies():
+        kind = PRESETS[preset.value][1]
+        options = {key: label for key, (label, p, _) in policies.items() if p == kind}
+        policy.set_options(
+            options, value=policy.value if policy.value in options else None
+        )
+
+    async def open_result():
+        if saved.value and not busy:
+            await open_saved(saved.value)
+
+    with ui.column().classes("dashboard-card w-full gap-3"):
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label("서울 하루 검증").classes("text-lg font-bold")
+            refresh_button = ui.button(
+                "모델·기록 새로고침", icon="refresh", on_click=lambda: execute(True)
+            ).props("outline")
+        with ui.row().classes("w-full items-center"):
+            preset = ui.select(LABELS, value="A", label="기본 시나리오").classes("w-60")
+            day = ui.input("검증일 (KST)", value="2025-07-02").props(
+                "type=date outlined dense"
+            )
+            seed = ui.number("시민 시드", value=42, min=0, precision=0).classes("w-28")
+            predictor = ui.select(
+                {"average": "과거 평균", "model-c": "모델 C · 120분"},
+                value="average",
+                label="예측기",
+            ).classes("w-44")
+            interval = ui.select(
+                {0: "사용 안 함", 10: "10분", 5: "5분"}, value=0, label="FieldOps 배차"
+            ).classes("w-36")
+            response = ui.select(
+                {-2.5: "낮음 (−2.5)", -1.5: "기본 (−1.5)", -0.5: "높음 (−0.5)"},
+                value=-1.5,
+                label="시민 반응 강도",
+            ).classes("w-40")
+            budget = ui.number(
+                "하루 예산 (P)", value=30000, min=0, precision=0
+            ).classes("w-36")
+        model = ui.select({}, label="120분 모델 C · 고정 피처").classes("w-full")
+        policy = ui.select({}, label="저장 정책 · 로컬 체크포인트").classes("w-full")
+        with ui.row().classes("w-full items-center"):
+            start = ui.button(
+                "검증 실행 및 저장", icon="play_arrow", on_click=lambda: execute()
+            )
+            description = ui.label().classes("subtle")
+        status = ui.label().props('role="status"')
+        ui.separator()
+        ui.label("저장 결과").classes("text-lg font-bold")
+        with ui.row().classes("items-center w-full"):
+            saved = ui.select({}, label="이 PC의 검증 기록").classes("flex-1 min-w-64")
+            play = ui.button("저장 결과 재생", icon="map", on_click=open_result)
+        note = ui.label().classes("subtle")
+        ui.label(
+            "저장된 결과는 Drive 연결 없이 하루 재생 지도에서 열립니다. 새 검증은 기존 결과를 덮어쓰지 않습니다."
+        ).classes("subtle")
+    preset.on_value_change(apply_preset)
+    for control in (day, seed, predictor, interval, response, budget):
+        control.on_value_change(update_label)
+    apply_preset()
+    try:
+        refresh_saved()
+    except (OSError, ValueError) as exc:
+        note.set_text(str(exc))
+        play.disable()
+    ui.timer(0.5, tick)
+    return reset

@@ -9,12 +9,19 @@ function installReplay(map, data, colors, generation) {
   const departures = stations.map(() => []);
   const returns = stations.map(() => []);
   const buckets = Array.from({length: 144}, () => []);
+  // 검증 기록에는 미수용 반납·재탐색도 있다. 이동 경로만 보고 거래 성공으로 세지 않는다.
+  if (data.changes) data.changes.forEach((rows, i) => {
+    for (const [at, , kind] of rows) {
+      if (kind === 'RENTAL') departures[i].push(at);
+      if (kind === 'RETURN') returns[i].push(at);
+    }
+  });
   for (const trip of data.trips) {
     const [start, end, origin, destination, leg] = trip;
-    if (start >= 0 && start < 86400 && (!leg || leg === 'through' || leg === 'departure_only')) {
+    if (!data.changes && start >= 0 && start < 86400 && (!leg || leg === 'through' || leg === 'departure_only')) {
       departures[origin].push(start);
     }
-    if (end >= 0 && end < 86400 && (!leg || leg === 'detour' || leg === 'return_only')) {
+    if (!data.changes && end >= 0 && end < 86400 && (!leg || leg === 'detour' || leg === 'return_only')) {
       returns[destination].push(end);
     }
     for (let b = Math.max(0, Math.floor(start / 600)); b <= Math.min(143, Math.floor(end / 600)); b++) {
@@ -26,7 +33,8 @@ function installReplay(map, data, colors, generation) {
     let low = 0, high = times.length;
     while (low < high) {
       const mid = (low + high) >>> 1;
-      if (times[mid] <= until) low = mid + 1;
+      const item = times[mid];
+      if ((Array.isArray(item) ? item[0] : item) <= until) low = mid + 1;
       else high = mid;
     }
     return low;
@@ -52,6 +60,11 @@ function installReplay(map, data, colors, generation) {
       const info = document.createElement('div');
       info.textContent = name + ' (' + id + ') · 당일 누적 대여 ' +
         count(departures[i], seconds) + '건 · 반납 ' + count(returns[i], seconds) + '건';
+      if (data.changes) {
+        const rows = data.changes[i], n = count(rows, seconds);
+        const inventory = n ? rows[n - 1][1] : stations[i][4];
+        info.textContent += ' · 모의 재고 ' + (inventory == null ? '미확인' : inventory + '대');
+      }
       return info;
     });
     return marker;
@@ -71,6 +84,30 @@ function installReplay(map, data, colors, generation) {
     color: colors.route, weight: 2, opacity: 0.8, dashArray: '5 4', lineCap: 'round',
   });
   const detours = L.polyline([], {...routes.options, color: colors.detour, weight: 3});
+  // 저장된 차고지·작업·구간 끝 좌표만 이어 그린다. 역방향 탐색도 현재 시각부터 다시 계산한다.
+  const vehicles = L.layerGroup().addTo(map);
+  const tracks = Object.entries(data.trucks || {}).map(([id, points]) => {
+    const line = L.polyline([], {color: '#c64c08', weight: 3, opacity: 0.85, interactive: false}).addTo(vehicles);
+    const dot = L.circleMarker(points[0].slice(1), {
+      pane: 'markerPane', radius: 9, color: 'white', weight: 2, fillColor: '#ea580c', fillOpacity: 1,
+    }).addTo(vehicles);
+    const label = document.createElement('span');
+    label.textContent = id + ' · 모의 위치';
+    dot.bindTooltip(label);
+    return {points, line, dot};
+  });
+  function drawVehicles() {
+    for (const {points, line, dot} of tracks) {
+      const n = count(points, seconds);
+      const [t, lat, lon] = points[n - 1];
+      const [end, y, x] = points[n] || points[n - 1];
+      const f = end === t ? 0 : (seconds - t) / (end - t);
+      const pos = [lat + f * (y - lat), lon + f * (x - lon)];
+      dot.setLatLng(pos);
+      const first = Math.max(0, count(points, seconds - 600) - 1);
+      line.setLatLngs([...points.slice(first, n).map(p => p.slice(1)), pos]);
+    }
+  }
   const bikes = [];
   function drawTravel() {
     let used = 0;
@@ -79,20 +116,20 @@ function installReplay(map, data, colors, generation) {
     const seen = new Set();
     const radius = map.getZoom() >= 14 ? 6 : 4.5;
     if (bikesVisible || routesVisible) {
-      for (const [start, end, origin, destination, leg] of buckets[Math.floor(seconds / 600)]) {
+      for (const [start, end, origin, destination, leg] of buckets[Math.floor(seconds / 600)] || []) {
         if (seconds < start || seconds >= end) continue;
         const a = markers[origin].getLatLng(), b = markers[destination].getLatLng();
         if (routesVisible && origin !== destination) {
           // Opposite directions share the same dashed line. Each rider keeps their own dot.
           const key = Math.min(origin, destination) * stations.length + Math.max(origin, destination);
-          if (leg === 'detour') {
+          if (leg === 'detour' || leg === 'walk') {
             changedSegments.push([a, b]);
           } else if (!seen.has(key)) {
             segments.push([a, b]);
             seen.add(key);
           }
         }
-        if (!bikesVisible) continue;
+        if (!bikesVisible || leg === 'walk') continue;
         const fraction = (seconds - start) / (end - start);
         const position = [a.lat + (b.lat - a.lat) * fraction, a.lng + (b.lng - a.lng) * fraction];
         const fillColor = leg === 'detour' ? colors.detour : colors.bike;
@@ -129,11 +166,14 @@ function installReplay(map, data, colors, generation) {
   map.on('zoomend', drawTravel);
   map.modutaReplay = {
     frame(minute) {
-      seconds = Math.min(86399, Math.max(0, minute * 60));
+      seconds = Math.min(data.changes ? 86400 : 86399, Math.max(0, minute * 60));
       drawStations();
       drawTravel();
+      drawVehicles();
     },
-    setTravelLayers(showBikes, showRoutes) {
+    setTravelLayers(showBikes, showRoutes, showTrucks = true) {
+      if (showTrucks && !map.hasLayer(vehicles)) vehicles.addTo(map);
+      if (!showTrucks && map.hasLayer(vehicles)) vehicles.remove();
       bikesVisible = showBikes;
       routesVisible = showRoutes;
       for (const layer of [routes, detours]) {
@@ -150,6 +190,7 @@ function installReplay(map, data, colors, generation) {
       routeRenderer.remove();
       for (const bike of bikes) bike.remove();
       stationLayer.remove();
+      vehicles.remove();
       bikeRenderer.remove();
       delete map.modutaReplay;
     },

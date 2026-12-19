@@ -17,6 +17,7 @@ from .gym_env import RebalancingEnv, policy_spec
 from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy
 from .observations import SlotLayout
+from .version import code_hash as _code_hash
 
 
 def _root(run_id: str) -> Path:
@@ -39,15 +40,6 @@ def _latest(root: Path) -> int:
         ),
         default=0,
     )
-
-
-def _code_hash() -> str:
-    base = Path(__file__).parent
-    digest = sha256()
-    for path in sorted(base.rglob("*.py")):
-        digest.update(path.relative_to(base).as_posix().encode())
-        digest.update(path.read_text(encoding="utf-8").encode())
-    return digest.hexdigest()
 
 
 def _stats(model: StationPolicy) -> dict:

@@ -1,0 +1,302 @@
+"""검증용 로컬 하루 기록. 재생에는 원본 Drive와 추론 라이브러리가 필요 없다."""
+
+import gzip
+import json
+import re
+from collections import defaultdict
+from hashlib import file_digest, sha256
+from pathlib import Path
+
+from ..engine import EventKind, Outcome
+
+FILES = ("timeline.jsonl.gz", "report.json")
+
+
+def root():
+    folder = Path.cwd() / "data" / "rebalancing_replays"
+    if folder.resolve() != folder:
+        raise ValueError("재생 기록은 연결 폴더가 아닌 로컬 data에 저장하세요.")
+    return folder
+
+
+def checksum(path):
+    with path.open("rb") as stream:
+        return file_digest(stream, "sha256").hexdigest()
+
+
+def encode(row):
+    return json.dumps(row, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def publish(stage, manifest, report):
+    (stage / "report.json").write_text(encode(report), encoding="utf-8")
+    manifest["files"] = {name: checksum(stage / name) for name in FILES}
+    raw = encode(manifest).encode()
+    (stage / "manifest.json").write_bytes(raw)
+    (stage / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
+    stage.rename(root() / manifest["id"])
+
+
+def read_manifest(key):
+    if not re.fullmatch("[a-f0-9]{32}", key):
+        raise ValueError("저장된 실행 ID를 선택하세요.")
+    folder = root() / key
+    for name in (*FILES, "manifest.json", "COMPLETE"):
+        path = folder / name
+        if path.resolve() != path or not path.is_file():
+            raise ValueError("재생 파일이 없거나 외부 경로입니다.")
+    raw = (folder / "manifest.json").read_bytes()
+    if sha256(raw).hexdigest() != (folder / "COMPLETE").read_text(encoding="ascii"):
+        raise ValueError("재생 설정의 체크섬이 다릅니다.")
+    meta = json.loads(raw)
+    if (
+        meta["schema"] != 1
+        or meta["local_only"] is not True
+        or meta["id"] != key
+        or set(meta["files"]) != set(FILES)
+    ):
+        raise ValueError("재생 형식 또는 실행 ID가 다릅니다.")
+    return meta
+
+
+def saved_options():
+    folder = root()
+    options = {}
+    errors = 0
+    if folder.exists():
+        for entry in folder.iterdir():
+            if entry.name.startswith("."):
+                continue
+            try:
+                meta = read_manifest(entry.name)
+                options[entry.name] = (
+                    f"{meta['created']} · {meta['scenario']} · {meta['day']} · 시드 {meta['seed']} · {entry.name[:8]}"
+                )
+            except (ValueError, OSError, TypeError, KeyError):
+                errors += 1
+    return dict(sorted(options.items(), key=lambda p: p[1], reverse=True)), errors
+
+
+class Recorder:
+    """10분 결과를 즉시 압축한다. 사람별 지급 원장과 대형 상태 객체는 보존하지 않는다."""
+
+    def __init__(self, stream, data, fleet):
+        self.stream = stream
+        self.fleet = fleet
+        self.cursor = 0
+        self.start = data.initial.at
+        self.rides = {t.trip_id: t for t in data.trips}
+        self.stock = {s.station_no: s.inventory for s in data.initial.stations}
+        self.write(
+            {
+                "stations": [
+                    {
+                        "id": s.station_no,
+                        "location": data.locations.get(s.station_no),
+                        "capacity": s.capacity,
+                        "inventory": s.inventory,
+                        "operating": s.operating,
+                        "center": s.center_id,
+                        "district": data.districts.get(s.station_no),
+                    }
+                    for s in data.initial.stations
+                ],
+                "carry": [
+                    [
+                        self.seconds(t.start),
+                        self.seconds(t.end),
+                        t.origin,
+                        t.destination,
+                    ]
+                    for t in data.carry_in
+                ],
+                "trucks": self.positions(),
+            }
+        )
+
+    def seconds(self, at):
+        return (at - self.start).total_seconds()
+
+    def positions(self):
+        if not self.fleet:
+            return {}
+        return {k: t.position for k, t in self.fleet.trucks.items()}
+
+    def write(self, row):
+        self.stream.write(encode(row) + "\n")
+
+    def __call__(self, step):
+        events = []
+        rides = []
+        for e in step.events:
+            if self.stock[e.station_no] != e.before:
+                raise RuntimeError("사건 직전 재고가 이전 기록과 다릅니다.")
+            self.stock[e.station_no] = e.after
+            events.append(
+                {
+                    "at": self.seconds(e.at),
+                    "kind": e.kind.name,
+                    "id": e.event_id,
+                    "station": e.station_no,
+                    "before": e.before,
+                    "after": e.after,
+                    "outcome": e.outcome,
+                    "retry": e.retry,
+                    "diverted": e.diverted,
+                }
+            )
+            if e.kind is EventKind.RENTAL and e.outcome is Outcome.APPLIED:
+                # 대여소 변경 후에도 주행 시간은 동일하다. 반납 우회는 별도 구간이다.
+                trip = self.rides[e.event_id]
+                rides.append(
+                    [
+                        self.seconds(e.at),
+                        self.seconds(e.at + (trip.end - trip.start)),
+                        e.station_no,
+                        trip.destination,
+                    ]
+                )
+        if any(s.inventory != self.stock[s.station_no] for s in step.snapshot.stations):
+            raise RuntimeError("사건으로 복원한 재고가 시뮬레이션과 다릅니다.")
+        vehicles = []
+        if self.fleet:
+            for v in self.fleet.events[self.cursor :]:
+                vehicles.append(
+                    {
+                        "at": self.seconds(v.at),
+                        "truck": v.truck_id,
+                        "kind": v.kind,
+                        "station": v.station_no,
+                        "position": v.position,
+                        "meters": v.meters,
+                        "normal": v.normal,
+                        "damaged": v.damaged,
+                    }
+                )
+            self.cursor = len(self.fleet.events)
+        self.write(
+            {
+                "until": self.seconds(step.snapshot.at),
+                "events": events,
+                "rides": rides,
+                "vehicles": vehicles,
+                "trucks": self.positions(),
+                "payments": [
+                    {
+                        "at": self.seconds(p.at),
+                        "id": p.trip_id,
+                        "kind": p.kind.name,
+                        "station": p.station_no,
+                        "requested": p.requested,
+                        "approved": p.approved,
+                        "reason": p.reason,
+                    }
+                    for p in step.payments
+                ],
+                "choices": [
+                    {
+                        "at": self.seconds(c.at),
+                        "id": c.trip_id,
+                        "kind": c.kind.name,
+                        "origin": c.original,
+                        "destination": c.alternative.station_no,
+                        "seconds": c.alternative.delay.total_seconds(),
+                        "accepted": c.accepted,
+                        "retry": c.retry,
+                        "probability": c.probability,
+                        "offered": c.offered_points,
+                    }
+                    for c in step.choices
+                ],
+            }
+        )
+
+
+def replay(key):
+    """검증된 파일에서만 Leaflet용 시간순 배열을 구성한다. 이동과 실제 성공 건수는 분리한다."""
+    meta = read_manifest(key)
+    folder = root() / key
+    for name in FILES:
+        if checksum(folder / name) != meta["files"][name]:
+            raise ValueError(f"저장 후 재생 파일이 변경됐습니다. {name}")
+    report = json.loads((folder / "report.json").read_bytes())
+    with gzip.open(folder / "timeline.jsonl.gz", "rt", encoding="utf-8") as stream:
+        head = json.loads(stream.readline())
+        stations = []
+        changes = []
+        index = {}
+        for s in head["stations"]:
+            if s["location"] is None:
+                continue
+            index[s["id"]] = len(stations)
+            stations.append(
+                [
+                    s["id"],
+                    s["district"] or "서울",
+                    *s["location"],
+                    s["inventory"],
+                    s["capacity"],
+                ]
+            )
+            changes.append([])
+        trucks = defaultdict(list)
+        trips = []
+        points = 0
+
+        def leg(start, end, a, b, kind="ride"):
+            if a in index and b in index:
+                trips.append([start, end, index[a], index[b], kind])
+
+        for ride in head["carry"]:
+            leg(*ride)
+        for k, pos in head["trucks"].items():
+            trucks[k].append([0, *pos])
+        count = 0
+        for count, line in enumerate(stream, 1):
+            row = json.loads(line)
+            if row["until"] != count * 600:
+                raise ValueError("재생 구간이 누락되었습니다.")
+            for e in row["events"]:
+                if e["outcome"] == "applied" and e["station"] in index:
+                    changes[index[e["station"]]].append(
+                        [e["at"], e["after"], e["kind"]]
+                    )
+            for ride in row["rides"]:
+                leg(*ride)
+            for choice in row["choices"]:
+                if choice["accepted"]:
+                    leg(
+                        choice["at"],
+                        choice["at"] + choice["seconds"],
+                        choice["origin"],
+                        choice["destination"],
+                        "detour" if choice["kind"] == "RETURN" else "walk",
+                    )
+            for v in row["vehicles"]:
+                trucks[v["truck"]].append([v["at"], *v["position"]])
+            for k, pos in row["trucks"].items():
+                trucks[k].append([row["until"], *pos])
+            points += sum(p["approved"] for p in row["payments"])
+    if count != 144 or points != report["mileage"]["approved_points"]:
+        raise ValueError("재생 시간 또는 지급 합계가 일치하지 않습니다.")
+    policy = meta["policy"]
+    forecast = meta["forecast"]
+    model = (
+        f"모델 C · {forecast['algorithm']} ({forecast['model'][-8:]})"
+        if "model" in forecast
+        else f"과거 평균 {forecast['version']}"
+    )
+    policy_label = (
+        f" · {policy['run_id']} ({policy['steps']}단계)" if "run_id" in policy else ""
+    )
+    dispatch = f"{meta['minutes']}분 배차" if meta["minutes"] else "트럭 없음"
+    return {
+        "stations": stations,
+        "trips": trips,
+        "changes": changes,
+        "trucks": trucks,
+        "offers": [],
+        "caption": f"모의 결과 · {meta['day']} · {meta['scenario']} · {dispatch} · 지도 {len(stations):,}/{report['stations']:,}곳 · "
+        f"초기화 {report['coverage']['initialized']:,}곳 · 승인 {points:,}/{meta['budget']:,}P · "
+        f"차량 {report['reward']['seoul']['distance_km']:,.1f}km · 시드 {meta['seed']} · 반응 {meta['intercept']} · {model}{policy_label} · {key[:8]}",
+    }

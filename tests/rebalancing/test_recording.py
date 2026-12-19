@@ -1,0 +1,139 @@
+"""하루 검증 결과는 입력 자료를 제거해도 같은 시각별 상태를 복구해야 한다."""
+
+import gzip
+import json
+from dataclasses import replace
+from datetime import datetime, timedelta
+
+import pytest
+
+from ai_backend.rebalancing.adapters.seoul import KST, SeoulDay
+from ai_backend.rebalancing.contracts import (
+    Demand,
+    Mileage,
+    NetworkSnapshot,
+    StationAction,
+    StationForecast,
+    StationState,
+)
+from ai_backend.rebalancing.engine import Trip
+from ai_backend.rebalancing.evaluation import recording, validation
+from ai_backend.rebalancing.evaluation.scenarios import PRESETS
+from ai_backend.rebalancing.evaluation.validation import Settings
+from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+START = datetime(2025, 7, 2, tzinfo=KST)
+DAY = START.date()
+
+
+@pytest.fixture
+def sample(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    stations = tuple(
+        StationState(k, None, 20, None if k == "G" else 5, True) for k in "ABCDEFG"
+    )
+    trip = Trip(
+        "today", START + timedelta(minutes=2), START + timedelta(minutes=8), "A", "B"
+    )
+    previous = Trip("previous", START - timedelta(minutes=5), trip.start, "C", "A")
+    data = SeoulDay(
+        "2025-06",
+        NetworkSnapshot(START, stations),
+        {k: (37.5, 127 + i / 100) for i, k in enumerate("ABCDEFG")},
+        (trip,),
+        (previous,),
+        frozenset(),
+        {"missing_inventory": ("G",)},
+        {},
+        0,
+        (),
+    )
+    model = FixedDemandPredictor(StationForecast(*[Demand(0, 0)] * 3))
+    model.profiles_sha256 = "profile-v1"
+    monkeypatch.setattr(validation, "load_seoul_day", lambda *_: data)
+    monkeypatch.setattr(validation, "load_seoul_average", lambda *_: model)
+    return tmp_path
+
+
+def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
+    first = validation.validate_day(sample, Settings("A", DAY, "average", 0))
+    folder = recording.root() / first
+    meta = recording.read_manifest(first)
+    assert (
+        meta["signature"]["trips_sha256"] and meta["forecast"]["sha256"] == "profile-v1"
+    )
+    assert meta["phase"] == "validation" and meta["local_only"]
+    monkeypatch.setattr(validation, "load_seoul_day", None)
+    with gzip.open(folder / "timeline.jsonl.gz", "rt", encoding="utf8") as stream:
+        header = json.loads(stream.readline())
+        rows = [json.loads(line) for line in stream]
+    assert len(rows) == 144 and rows[-1]["until"] == 86400
+    assert [e["kind"] for e in rows[0]["events"]] == ["RETURN", "RENTAL", "RETURN"]
+    restored = recording.replay(first)
+    assert restored["stations"][-1][4] is None and len(header["stations"]) == 7
+    assert restored["changes"][0] == [[120, 6, "RETURN"], [120, 5, "RENTAL"]]
+    assert restored["trips"] == [[-300, 120, 2, 0, "ride"], [120, 480, 0, 1, "ride"]]
+    assert not restored["trucks"]
+    assert restored == recording.replay(first)
+    assert list(recording.saved_options()[0]) == [first]
+
+
+def test_vehicle_positions_payments_and_distinct_runs(sample, monkeypatch):
+    class Always:
+        def decide(self, obs):
+            return {"A": StationAction(Mileage.RENTAL_100)}
+
+    monkeypatch.setattr(validation, "ForecastMileage", Always)
+    settings = Settings("C", DAY, "average", 10)
+    first = validation.validate_day(sample, settings)
+    second = validation.validate_day(sample, replace(settings, budget=0))
+    assert first != second
+    assert recording.read_manifest(first)["scenario"] == "C"
+    assert "사용자 설정" in recording.read_manifest(second)["scenario"]
+    restored = recording.replay(first)
+    assert len(restored["trucks"]) == 6
+    for positions in restored["trucks"].values():
+        assert positions[0][0] == 0 and positions[-1][0] == 86400
+        assert positions == sorted(positions, key=lambda pos: pos[0])
+    assert "승인 100/" in restored["caption"]
+    assert "승인 0/" in recording.replay(second)["caption"]
+    with gzip.open(
+        recording.root() / first / "timeline.jsonl.gz", "rt", encoding="utf8"
+    ) as stream:
+        stream.readline()
+        payment = json.loads(stream.readline())["payments"][0]
+    assert payment["approved"] == 100 and "rider_id" not in payment
+
+
+def test_partial_failure_and_tampering(sample, monkeypatch):
+    settings = Settings("A", DAY, "average", 0)
+    key = validation.validate_day(sample, settings)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("중단")
+
+    monkeypatch.setattr(validation, "run_day", fail)
+    with pytest.raises(RuntimeError, match="중단"):
+        validation.validate_day(sample, settings)
+    assert [p.name for p in recording.root().iterdir()] == [key]
+    (recording.root() / key / "timeline.jsonl.gz").write_bytes(b"bad")
+    with pytest.raises(ValueError, match="변경"):
+        recording.replay(key)
+    (recording.root() / key / "COMPLETE").unlink()
+    assert recording.saved_options() == ({}, 1)
+    with pytest.raises(ValueError):
+        recording.replay("../outside")
+
+
+def test_presets_policy_and_model_guards(sample):
+    for name, (source, _, interval) in PRESETS.items():
+        settings = Settings(name, DAY, source, interval)
+        assert settings.label == name
+        assert "사용자 설정" in replace(settings, intercept=-0.5).label
+    with pytest.raises(ValueError, match="공동 정책"):
+        Settings("F", DAY, "average", 5)
+    with pytest.raises(ValueError, match="저장된 정책"):
+        validation.validate_day(sample, Settings("G", DAY, "model-c", 5))
+    with pytest.raises(ValueError, match="120분"):
+        validation.validate_day(sample, Settings("D", DAY, "model-c", 10))
+    assert not list(recording.root().iterdir())

@@ -1,0 +1,174 @@
+"""학습과 독립된 서울 하루 검증. 저장 시점에 선택한 입력과 정책을 고정한다."""
+
+import gzip
+from dataclasses import asdict, dataclass, replace
+from datetime import date, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+import ortools
+
+from ..adapters.seoul import KST, load_seoul_day
+from ..adapters.seoul_average import AVERAGE_VERSION, load_seoul_average
+from ..engine import CitizenResponse, MileageLimits
+from ..policies import ForecastMileage, NoMileage
+from ..version import code_hash
+from .day import run_day
+from .dispatch import mock_network
+from .recording import Recorder, publish, root
+from .scenarios import PRESETS, scenario_engine
+
+
+@dataclass(frozen=True)
+class Settings:
+    preset: str
+    day: date
+    predictor: str
+    minutes: int
+    seed: int = 42
+    intercept: float = -1.5
+    budget: int = 30000
+
+    def __post_init__(self):
+        if self.preset not in PRESETS or self.predictor not in ("average", "model-c"):
+            raise ValueError("기본 시나리오와 예측기를 확인하세요.")
+        if self.minutes not in (0, 5, 10) or self.preset == "F" and self.minutes != 10:
+            raise ValueError("공동 정책 F는 10분 배차가 필요합니다.")
+        if type(self.seed) is not int or not 0 <= self.seed < 2**32:
+            raise ValueError("시드는 0~4,294,967,295 사이의 정수여야 합니다.")
+        CitizenResponse(self.seed, self.intercept)
+        if self.budget is None:
+            raise ValueError("일 예산이 필요합니다.")
+        MileageLimits(city_daily=self.budget)
+
+    @property
+    def label(self):
+        predictor, _, minutes = PRESETS[self.preset]
+        changed = (self.predictor, self.minutes, self.intercept, self.budget) != (
+            predictor,
+            minutes,
+            -1.5,
+            30000,
+        )
+        return f"사용자 설정 ({self.preset} 기반)" if changed else self.preset
+
+
+def _policy(settings, checkpoint):
+    kind = PRESETS[settings.preset][1]
+    if kind in ("none", "rule"):
+        return (NoMileage() if kind == "none" else ForecastMileage()), {"kind": kind}
+    if not checkpoint:
+        raise ValueError(f"저장된 정책 {kind}를 선택하세요.")
+    from ..policy_checkpoints import load_recorded_policy
+
+    run_id, step, checksum = checkpoint
+    model, record = load_recorded_policy(run_id, step=step)
+    spec = record["spec"]
+    if spec["policy"]["policy"] != kind or record["sha256"]["policy.pt"] != checksum:
+        raise ValueError("선택한 정책의 종류 또는 저장 판본이 다릅니다.")
+    days = spec["inputs"]["days"]
+    if max(days) >= settings.day.isoformat():
+        raise ValueError("정책 학습일 이후의 날짜를 선택하세요.")
+    return model, {
+        "kind": kind,
+        "run_id": run_id,
+        "steps": step,
+        "sha256": checksum,
+        "training_days": days,
+        "code_sha256": spec["code_sha256"],
+    }
+
+
+def validate_day(
+    drive: Path, settings: Settings, model=None, checkpoint=None, progress=print
+):
+    """model은 목록에서 확인한 (폴더, 모델 식별자), checkpoint는 (ID, 단계, 체크섬)이다."""
+    base = root()
+    base.mkdir(parents=True, exist_ok=True)
+    key = uuid4().hex
+    progress("정책과 수요 예측 자료 확인")
+    policy, version = _policy(settings, checkpoint)
+    day = settings.day
+    with TemporaryDirectory(dir=base, prefix=".pending-") as tmp:
+        if settings.predictor == "average":
+            predictor = load_seoul_average(drive, day)
+            forecast = {"version": AVERAGE_VERSION, "sha256": predictor.profiles_sha256}
+        else:
+            if not model:
+                raise ValueError("120분 모델 C를 선택하세요.")
+            from .supervised import ModelCSource
+
+            source = ModelCSource(model[0], drive / "training_sets", Path(tmp), (day,))
+            if source.metadata["model"] != model[1]:
+                raise ValueError("모델 판본이 바뀌었습니다. 목록을 새로고침하세요.")
+            if (
+                "training_days" in version
+                and max(source.metadata["training_months"])
+                >= min(version["training_days"])[:7]
+            ):
+                raise ValueError(
+                    "모델 C는 정책 학습 첫날 이전 월까지만 학습해야 합니다."
+                )
+            predictor = source(day)
+            forecast = predictor.metadata
+        progress("서울 전체 재고와 운행 이력 준비")
+        data = load_seoul_day(drive, day, Path("data/rebalancing_cache"))
+        network = mock_network(data.initial, data.locations, 6)
+        data = replace(data, initial=network)
+        engine, fleet = scenario_engine(
+            data,
+            predictor,
+            policy,
+            settings.minutes,
+            CitizenResponse(settings.seed, settings.intercept),
+            MileageLimits(city_daily=settings.budget),
+        )
+        meta = {
+            **asdict(settings),
+            "day": day.isoformat(),
+            "id": key,
+            "scenario": settings.label,
+            "created": datetime.now(KST).isoformat(timespec="seconds"),
+            "local_only": True,
+            "phase": "validation",
+            "schema": 1,
+            "policy": version,
+            "forecast": forecast,
+            "code_sha256": code_hash(),
+            "ortools": ortools.__version__,
+            "inputs": data.summary(),
+            "signature": engine.input_signature(),
+        }
+        stage = Path(tmp) / "recording"
+        stage.mkdir()
+        with gzip.open(
+            stage / "timeline.jsonl.gz", "wt", encoding="utf-8", compresslevel=2
+        ) as stream:
+            recorder = Recorder(stream, data, fleet)
+            progress("서울 전역 검증 0/144")
+            report = run_day(
+                engine,
+                mock=False,
+                include_stations=True,
+                on_step=recorder,
+                progress=lambda n: progress(f"서울 전역 검증 {n}/144"),
+            )
+        report["scenario"] = settings.label
+        report["issues"] = {
+            k: v for k, v in data.issues.items() if k != "missing_center"
+        }
+        report["issues"]["missing_center"] = [
+            s.station_no for s in network.stations if s.center_id is None
+        ]
+        meta["inputs"]["issues"]["missing_center"] = len(
+            report["issues"]["missing_center"]
+        )
+        meters = fleet.metrics["distance_m"] if fleet else 0
+        if (
+            report["balance_error"]
+            or round(report["reward"]["seoul"]["distance_km"] * 1000) != meters
+        ):
+            raise RuntimeError("하루 자전거 수량 또는 차량 거리 불일치")
+        publish(stage, meta, report)
+    return key

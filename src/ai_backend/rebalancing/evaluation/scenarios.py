@@ -11,6 +11,34 @@ from .day import run_day
 from .dispatch import mock_network
 from .fleet import routed_engine
 
+# 화면에서 불러오는 프리셋과 일괄 검증의 예측기·정책·배차 주기를 일치시킨다.
+PRESETS = {
+    "A": ("average", "none", 0),
+    "B": ("average", "none", 10),
+    "C": ("average", "rule", 10),
+    "D": ("model-c", "rule", 10),
+    "E": ("model-c", "E", 10),
+    "F": ("model-c", "F", 10),
+    "G": ("model-c", "E", 5),
+}
+
+
+def scenario_engine(data, predictor, policy, minutes, response, limits):
+    """모든 시나리오에 같은 합성 권역을 적용한다. A에서도 센터별 지표를 유지한다."""
+    common = {
+        "response": response,
+        "mileage_seed": response.seed,
+        "mileage_limits": limits,
+        "policy": policy,
+    }
+    if not minutes:
+        empty = tuple(
+            replace(c, active_trucks=0, free_slots=0) for c in data.initial.centers
+        )
+        baseline = replace(data, initial=replace(data.initial, centers=empty))
+        return baseline.engine(predictor=predictor, **common), None
+    return routed_engine(data, predictor, midpoint_dispatch=minutes == 5, **common)
+
 
 def run_cases(
     data,
@@ -32,36 +60,25 @@ def run_cases(
         )
     network = mock_network(data.initial, data.locations, centers)
     routed = replace(data, initial=network)
-    empty = tuple(replace(c, active_trucks=0, free_slots=0) for c in network.centers)
-    baseline = replace(data, initial=replace(network, centers=empty))
-    common = {
-        "response": CitizenResponse(seed=seed),
-        "mileage_seed": seed,
-        "mileage_limits": limits,
+    predictors = {"average": average, "model-c": supervised}
+    policies = {
+        "none": NoMileage(),
+        "rule": ForecastMileage(),
+        "E": mileage,
+        "F": joint,
     }
     results = {}
     signatures = {}
-    for name, predictor, policy in (
-        ("A", average, NoMileage()),
-        ("B", average, NoMileage()),
-        ("C", average, ForecastMileage()),
-        ("D", supervised, ForecastMileage()),
-        ("E", supervised, mileage),
-        ("F", supervised, joint),
-        ("G", supervised, mileage),
-    ):
+    for name, (predictor, policy, minutes) in PRESETS.items():
         log(f"{data.initial.at.date()} / {seed} / {name}")
-        if name == "A":
-            engine = baseline.engine(predictor=predictor, policy=policy, **common)
-            fleet = None
-        else:
-            engine, fleet = routed_engine(
-                routed,
-                predictor,
-                policy=policy,
-                midpoint_dispatch=name == "G",
-                **common,
-            )
+        engine, fleet = scenario_engine(
+            routed,
+            predictors[predictor],
+            policies[policy],
+            minutes,
+            CitizenResponse(seed=seed),
+            limits,
+        )
         signatures[name] = engine.input_signature()
         result = run_day(engine, mock=False, include_stations=True)
         result["scenario"] = name

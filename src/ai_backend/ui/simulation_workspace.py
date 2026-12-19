@@ -9,8 +9,10 @@ from zipfile import BadZipFile
 
 from nicegui import run, ui
 
+from ai_backend.rebalancing.evaluation.recording import replay as replay_validation
 from ai_backend.simulation.policies import compare
 from ai_backend.simulation.seoul import replay
+from ai_backend.ui.scenario_workspace import scenario_workspace
 
 CACHE = Path("data/simulation_cache")
 MAP_COLORS = {
@@ -49,7 +51,7 @@ POLICIES = {
 }
 
 
-def simulation_workspace(get_drive):
+def simulation_workspace(get_drive, models_dir=Path("data/models")):
     map_view = None
     generation = 0
     ready = busy = playing = False
@@ -68,7 +70,7 @@ def simulation_workspace(get_drive):
         if ready and map_view is not None:
             ui.run_javascript(
                 f"getElement({map_view.id}).map.modutaReplay?.setTravelLayers("
-                f"{json.dumps(bikes.value)}, {json.dumps(routes.value)})"
+                f"{json.dumps(bikes.value)}, {json.dumps(routes.value)}, {json.dumps(trucks.value)})"
             )
 
     def render_frame():
@@ -83,6 +85,11 @@ def simulation_workspace(get_drive):
         nonlocal playing
         playing = False
         play.set_text("재생")
+
+    def saved_controls(active):
+        for control in (day, replay_policy, load):
+            control.set_visibility(not active)
+        actual.set_visibility(active)
 
     def toggle():
         nonlocal playing
@@ -127,6 +134,9 @@ def simulation_workspace(get_drive):
 
     def reset():
         nonlocal generation, ready, comparison, loaded_day, updates
+        reset_validation()
+        saved_controls(False)
+        trucks.set_visibility(False)
         generation += 1
         updates = SimpleQueue()
         set_busy(False)
@@ -208,12 +218,17 @@ def simulation_workspace(get_drive):
         else:
             map_view.run_map_method("invalidateSize")
 
-    async def execute(period: bool):
+    async def open_saved(key):
+        if not busy:
+            mode.set_value("하루 재생")
+            await execute(False, key)
+
+    async def execute(period: bool, saved_key=None):
         nonlocal generation, ready, comparison, loaded_day, updates
         if busy:
             return
         drive = get_drive()
-        if not drive:
+        if not drive and not saved_key:
             status.set_text("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
             return
         pause()
@@ -355,10 +370,10 @@ def simulation_workspace(get_drive):
                     f"비교 완료 · {int(reward.value):,}P · 수락률 {chance.value:g}% · 반경 {radius.value:g}m"
                 )
             else:
-                selected = date.fromisoformat(day.value or "")
-                selected_policy = replay_policy.value
+                selected = saved_key or date.fromisoformat(day.value or "")
+                selected_policy = "saved" if saved_key else replay_policy.value
                 trace = snapshot_day = None
-                if selected_policy != "actual":
+                if not saved_key and selected_policy != "actual":
                     if (
                         comparison is None
                         or not comparison[0] <= selected <= comparison[1]
@@ -368,18 +383,23 @@ def simulation_workspace(get_drive):
                         )
                     snapshot_day, _, traces = comparison
                     trace = traces[selected_policy]
-                status.set_text(
-                    "대여 이력을 읽는 중… 처음 읽는 월은 로컬에 캐시합니다."
-                )
-                result = await run.io_bound(
-                    replay, drive, selected, CACHE, trace, snapshot_day
-                )
+                if saved_key:
+                    status.set_text("저장한 사건과 차량 동선을 확인하는 중…")
+                    result = await run.io_bound(replay_validation, saved_key)
+                else:
+                    status.set_text(
+                        "대여 이력을 읽는 중… 처음 읽는 월은 로컬에 캐시합니다."
+                    )
+                    result = await run.io_bound(
+                        replay, drive, selected, CACHE, trace, snapshot_day
+                    )
                 if not current() or result is None:
                     return
                 await map_view.initialized()
                 if not current():
                     return
                 offer_rows = result.pop("offers")
+                caption = result.pop("caption", None)
                 payload = json.dumps(
                     result, ensure_ascii=True, separators=(",", ":"), allow_nan=False
                 )
@@ -390,12 +410,16 @@ def simulation_workspace(get_drive):
                 if not current() or not installed:
                     return
                 ready = True
+                saved_controls(bool(saved_key))
                 update_travel_layers()
                 slider.enable()
                 play.enable()
                 slider.set_value(slider.value if selected == loaded_day else 0)
                 loaded_day = selected
-                detour_legend.set_visibility(selected_policy in ("fixed", "rl"))
+                trucks.set_visibility(bool(result.get("trucks")))
+                detour_legend.set_visibility(
+                    selected_policy in ("fixed", "rl", "saved")
+                )
                 offer_details.clear()
                 if trace is not None:
                     with (
@@ -423,12 +447,22 @@ def simulation_workspace(get_drive):
                         ).classes("w-full")
                 render_frame()
                 day_caption.set_text(
-                    f"{selected} · {POLICIES.get(selected_policy, '실제 이력')} · 운행 {result['mapped_trips']:,}건"
+                    caption
+                    or f"{selected} · {POLICIES.get(selected_policy, '실제 이력')} · 운행 {result['mapped_trips']:,}건"
                     f" · 시각·좌표 불완전 {result['excluded']:,}건 제외"
                     f"　|　대여소 위치 기준 {result['snapshot_month']} (게시일 {result['snapshot_published_on']})"
                 )
                 status.set_text("재생 준비 완료")
-        except (ValueError, OSError, RuntimeError, BadZipFile, TypeError) as exc:
+        except (
+            ValueError,
+            OSError,
+            RuntimeError,
+            BadZipFile,
+            TypeError,
+            KeyError,
+            EOFError,
+            TimeoutError,
+        ) as exc:
             if current():
                 status.set_text(f"실행할 수 없습니다. {exc}")
         finally:
@@ -458,7 +492,9 @@ def simulation_workspace(get_drive):
         with ui.row().classes("w-full items-center justify-between"):
             ui.label("서울 따릉이 시뮬레이션").classes("text-2xl font-bold")
             mode = ui.toggle(
-                ["하루 재생", "기간 비교"], value="하루 재생", on_change=pause
+                ["하루 재생", "기간 비교", "A~G 검증"],
+                value="하루 재생",
+                on_change=pause,
             )
         status = ui.label().classes("subtle").props('role="status"')
         with (
@@ -474,6 +510,10 @@ def simulation_workspace(get_drive):
                     {"actual": "실제 이력"}, value="actual", label="재생할 정책"
                 ).classes("w-40")
                 load = ui.button("하루 불러오기", on_click=lambda: execute(False))
+                actual = ui.button(
+                    "다른 하루 불러오기", on_click=lambda: saved_controls(False)
+                ).props("outline")
+                actual.set_visibility(False)
                 ui.button(
                     "서울 전체 보기", icon="center_focus_strong", on_click=fit_seoul
                 ).props("outline")
@@ -483,6 +523,10 @@ def simulation_workspace(get_drive):
                 routes = ui.switch(
                     "추정 이동 경로", value=False, on_change=update_travel_layers
                 )
+                trucks = ui.switch(
+                    "주황색 트럭·동선", value=True, on_change=update_travel_layers
+                )
+                trucks.set_visibility(False)
                 ui.button("지도 전체화면", icon="fullscreen").props("outline").classes(
                     "enter-map-fullscreen"
                 ).on(
@@ -503,7 +547,7 @@ def simulation_workspace(get_drive):
                 for key, label in (
                     ("bike", "이동 중인 자전거 (추정 위치)"),
                     ("route", "대여소 간 추정 경로"),
-                    ("detour", "수락 후 우회 반납"),
+                    ("detour", "우회·재탐색"),
                     ("rental", "대여가 더 많음"),
                     ("return", "반납이 더 많음"),
                     ("equal", "대여·반납 같음 (0건 포함)"),
@@ -586,5 +630,11 @@ def simulation_workspace(get_drive):
                 "반납 후 15대 이상이 되는 곳에서 반경 내 가장 가까운 2대 이하 대여소로 반납을 제안합니다. 우회 속도는 10km/h로 가정하고 도착 시 지급합니다. 부족·과잉 시간과 미충족 대여는 이 조건에서 추정한 값입니다."
             ).classes("subtle")
             report = ui.column().classes("w-full")
+        with (
+            ui.column()
+            .classes("w-full")
+            .bind_visibility_from(mode, "value", value="A~G 검증")
+        ):
+            reset_validation = scenario_workspace(get_drive, models_dir, open_saved)
     ui.timer(0.6, tick)
     return enter, pause, reset

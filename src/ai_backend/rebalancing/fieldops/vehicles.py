@@ -45,6 +45,7 @@ class VehicleEvent:
     meters: int
     normal: int
     damaged: int
+    position: Point
 
 
 def _task(truck: Truck, visit: Visit) -> TruckTask:
@@ -297,7 +298,9 @@ class VehicleFleet:
         self, t: Truck, at: datetime, kind: str, station: str | None, meters: int
     ):
         self.events.append(
-            VehicleEvent(at, t.truck_id, kind, station, meters, t.normal, t.damaged)
+            VehicleEvent(
+                at, t.truck_id, kind, station, meters, t.normal, t.damaged, t.position
+            )
         )
 
     def start(self, queue: EventQueue, at: datetime, stop: datetime):

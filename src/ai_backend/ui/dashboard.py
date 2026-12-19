@@ -1009,7 +1009,7 @@ def dashboard(
             )
         with ui.tab_panel(simulation_tab):
             enter_simulation, pause_simulation, reset_simulation = simulation_workspace(
-                lambda: source_root
+                lambda: source_root, models_dir
             )
 
     async def tab_changed(event) -> None:

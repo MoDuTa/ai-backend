@@ -75,3 +75,59 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
     monkeypatch.setattr(ui.leaflet, "initialized", initialize)
     monkeypatch.setattr(workspace.ui, "run_javascript", javascript)
     asyncio.run(check())
+
+
+def test_offline_validation_playback_and_preset(monkeypatch):
+    from ai_backend.ui import scenario_workspace as panel
+
+    key = "1" * 32
+    monkeypatch.setattr(panel, "saved_options", lambda: ({key: "검증 기록"}, 0))
+
+    def read(selected):
+        assert selected == key
+        return {
+            "offers": [],
+            "caption": "모의 결과 · 검증 기록",
+            "trucks": {"t": [[0, 37.5, 127]]},
+        }
+
+    monkeypatch.setattr(workspace, "replay_validation", read)
+
+    async def initialized(_map):
+        pass
+
+    def js(code, **kwargs):
+        if "timeout" in kwargs:
+
+            async def installed():
+                assert '"trucks"' in code
+                return True
+
+            return installed()
+
+    monkeypatch.setattr(ui.leaflet, "initialized", initialized)
+    monkeypatch.setattr(workspace.ui, "run_javascript", js)
+
+    def page():
+        enter, _, _ = workspace.simulation_workspace(lambda: None)
+        enter()
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [mode] = user.find(kind=ui.toggle).elements
+            mode.set_value("A~G 검증")
+            selects = {item.label: item for item in user.find(kind=ui.select).elements}
+            selects["기본 시나리오"].set_value("F")
+            assert selects["예측기"].value == "model-c"
+            assert not selects["FieldOps 배차"].enabled
+            selects["예측기"].set_value("average")
+            await user.should_see("사용자 설정 (F 기반)")
+            user.find(kind=ui.button, content="검증 실행 및 저장").click()
+            await user.should_see("새 검증에는 공유 Drive 연결이 필요합니다.")
+            user.find(kind=ui.button, content="저장 결과 재생").click()
+            await user.should_see("모의 결과 · 검증 기록")
+            await user.should_see("주황색 트럭·동선")
+            await user.should_see("다른 하루 불러오기")
+
+    asyncio.run(check())

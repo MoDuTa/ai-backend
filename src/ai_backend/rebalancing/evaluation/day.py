@@ -77,6 +77,7 @@ def run_day(
     mock: bool,
     progress: Callable[[int], None] | None = None,
     include_stations: bool = False,
+    on_step: Callable | None = None,
 ) -> dict:
     """초기 상태와 집계값만 보관하고 단계별 대형 스냅샷은 누적하지 않는다."""
     start = engine.snapshot
@@ -109,6 +110,8 @@ def run_day(
             controls["visits"] += sum(len(tasks) for tasks in plan.by_center.values())
         planned = perf_counter()
         result = engine.step()
+        if on_step is not None:
+            on_step(result)
         reward_steps.append(result.reward)
         planning += planned - before
         execution += perf_counter() - planned
