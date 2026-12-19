@@ -170,11 +170,15 @@ def _date_span(value):
     return day, day
 
 
+def _period_window() -> int:
+    return int(monotonic() // 300)
+
+
 def _file_spans(path: Path, coverage: str):
     # 목록에 표시할 기간만 캐시한다. 원본 내용, 학습 입력 및 체크섬은 캐시하지 않는다.
     stat = path.stat()
     version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    return _cached_spans(path.absolute(), coverage, version, int(monotonic() // 300))
+    return _cached_spans(path.absolute(), coverage, version, _period_window())
 
 
 @lru_cache(maxsize=2048)
@@ -264,7 +268,7 @@ def _source_entry(
             manifest = (
                 root / "regions/daejeon/processed/bike/rental_10min/manifest.json"
             )
-            members = read_report(manifest).get("sources", {})
+            members = read_report(manifest, preserve_io=True).get("sources", {}) if files else {}
             archives = {path.name for path in files}
             periods = [
                 _date_span(month)
@@ -321,6 +325,7 @@ def _source_entry(
                 period for path in files if (period := file_period(path)) is not None
             ]
     except (OSError, ValueError, KeyError, csv.Error, ET.ParseError):
+        index.incomplete = True
         periods = []
     if periods:
         period_label = (
@@ -697,8 +702,9 @@ class CatalogLookup:
 
     def sources(self, root: Path, catalog: Catalog, horizon: PredictionHorizon):
         slot = _source_slot(root, catalog.region)
-        version = (catalog.digest, horizon.max_minutes)
         with slot.lock:
+            # 기간 캐시의 구간이 끝나면 목록에 포함된 이전 표시값도 함께 만료한다.
+            version = (catalog.digest, horizon.max_minutes, _period_window())
             self.unreadable_dirs = set()
             self.reused = (
                 not self.refresh
@@ -709,7 +715,7 @@ class CatalogLookup:
                 slot.version = None  # 재조회가 실패하면 이전 결과를 성공으로 표시하지 않는다.
                 entries, index = _source_entries(root, catalog, horizon)
                 self.unreadable_dirs = index.unreadable_dirs
-                if self.unreadable_dirs:
+                if self.unreadable_dirs or index.incomplete:
                     return entries
                 slot.entries = tuple(entries)
                 slot.scanned = monotonic()

@@ -25,6 +25,7 @@ class FileIndex:
     files: dict[str, Path]
     discovered: dict[Path, str]
     unreadable_dirs: set[Path] = field(default_factory=set)
+    incomplete: bool = False
     _archive: dict[str, Path] | None = None
 
     @classmethod

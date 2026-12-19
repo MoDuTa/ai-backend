@@ -361,3 +361,41 @@ def test_form_rechecks_cached_paths_before_schema_read(tmp_path, monkeypatch, re
     sample.unlink()
     with pytest.raises(ValueError):
         form._checked_columns(root, region, cached)
+
+
+def test_lookup_obeys_period_window_and_retries_read_error(tmp_path, monkeypatch):
+    from ai_backend.features import dataset_catalog as ds
+
+    sample = tmp_path / "raw/weather/asos/sea_level_pressure/2025/OBS_ASOS_TIM_1.csv"
+    sample.parent.mkdir(parents=True)
+    sample.write_text("일시\n2025-01-01\n", encoding="cp949")
+    clock = 1
+    attempts = 0
+    original = ds._column_periods
+
+    def flaky(files, coverage):
+        nonlocal attempts
+        if sample in files:
+            attempts += 1
+            if attempts == 1:
+                raise OSError("offline")
+        return original(files, coverage)
+
+    monkeypatch.setattr(ds, "_column_periods", flaky)
+    monkeypatch.setattr(ds, "monotonic", lambda: clock)
+
+    def read(refresh=False):
+        lookup = ds.CatalogLookup(refresh=refresh)
+        entries = list_datasets(tmp_path, tmp_path / "out", lookup=lookup)
+        return lookup.reused, next(entry.period for entry in entries if sample in entry.files)
+
+    assert read() == (False, "기간 확인 불가")
+    expected = "2025-01-01 ~ 2025-01-01"
+    assert read() == (False, expected)
+    assert read() == (True, expected)
+    clock = 299
+    assert read(refresh=True) == (False, expected)
+    assert read() == (True, expected)
+    clock = 300
+    assert read() == (False, expected)
+    assert attempts == 4
