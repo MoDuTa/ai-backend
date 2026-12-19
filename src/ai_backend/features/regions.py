@@ -25,7 +25,7 @@ REGION_LABELS = {
 NATIONWIDE = Path("raw/bike/nationwide")
 NATIONWIDE_SNAPSHOT = re.compile(r"20\d\d-\d\d-\d\d")
 ARTIFACT_DIRS = {"training_sets", "models", "tuning_studies"}
-NON_DATA_DIRS = {"archive", "config", "evaluation", "evaluations", "metadata", *ARTIFACT_DIRS}
+NON_DATA_DIRS = {"config", "evaluation", "evaluations", "metadata", *ARTIFACT_DIRS}
 
 
 def training_region(value: object) -> str:

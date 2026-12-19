@@ -287,3 +287,36 @@ def test_partial_scan_keeps_other_files_and_retries(tmp_path, monkeypatch, folde
     assert read(lookup) == {target, other}
     assert not lookup.reused and not lookup.unreadable_dirs
     assert read(lookup) == {target, other} and lookup.reused
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_archive_is_only_visible_through_explicit_references(tmp_path, region):
+    import json
+
+    from ai_backend.features.custom_features import CustomFeature
+    from ai_backend.features.drive_catalog import catalog_path
+
+    relative = f"regions/{region}/archive/events.csv"
+    config = catalog_path(tmp_path, region)
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({
+        "region": region, "version": 1, "groups": {},
+        "sources": {"old_events": {
+            "name": "이전 행사", "kind": "원본", "description": "행사 수",
+            "patterns": [relative],
+        }},
+    }), encoding="utf8")
+
+    def read():
+        return list_datasets(tmp_path, tmp_path / "out", region=region)
+
+    assert not next(e.files for e in read() if e.name == "이전 행사")
+    target = tmp_path / relative
+    target.parent.mkdir()
+    target.touch()
+    target.with_name("unregistered.csv").touch()
+    entries = read()
+    assert next(e.files for e in entries if e.name == "이전 행사") == (target,)
+    assert [p for e in entries for p in e.files] == [target]
+    recipe = CustomFeature("이전 행사", (relative,), "common", (), "observed_at", ("n",), 60, region)
+    assert recipe.source_paths(tmp_path) == (target,)

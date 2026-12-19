@@ -247,7 +247,7 @@ def _source_entry(
     matches = set()
     for pattern in (source.pattern, *source.additional_patterns):
         key = input_key(root, _catalog_glob(pattern), layout=layout)
-        matches.update(index.match(key))
+        matches.update(index.registered_files(root, region, key))
     files = tuple(sorted(matches))
     period_label = "기간 확인 불가" if files else "파일 없음"
     try:

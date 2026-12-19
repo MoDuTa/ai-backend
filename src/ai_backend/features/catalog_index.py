@@ -25,6 +25,7 @@ class FileIndex:
     files: dict[str, Path]
     discovered: dict[Path, str]
     unreadable_dirs: set[Path] = field(default_factory=set)
+    _archive: dict[str, Path] | None = None
 
     @classmethod
     def scan(cls, root: Path, region: str) -> "FileIndex":
@@ -32,21 +33,24 @@ class FileIndex:
         area = region_root(root, region)
         boundary = root.resolve()
         for kind, base in catalog_roots(root, region, index.unreadable_dirs):
-            try:
-                if not base.is_dir() or base.resolve() != boundary / base.relative_to(root):
-                    continue
-            except OSError:
-                index.unreadable_dirs.add(base)
-                continue
-            pending = [base]
-            while pending:
-                folder = pending.pop()
-                try:
-                    index._scan_folder(folder, pending, root, region, area, kind)
-                except OSError:
-                    # 한 폴더가 동기화 중이어도 다른 등록 자료는 계속 표시한다.
-                    index.unreadable_dirs.add(folder)
+            index._walk(root, region, area, boundary, kind, base)
         return index
+
+    def _walk(self, root, region, area, boundary, kind, base):
+        try:
+            if not base.is_dir() or base.resolve() != boundary / base.relative_to(root):
+                return
+        except OSError:
+            self.unreadable_dirs.add(base)
+            return
+        pending = [base]
+        while pending:
+            folder = pending.pop()
+            try:
+                self._scan_folder(folder, pending, root, region, area, kind)
+            except OSError:
+                # 한 폴더가 동기화 중이어도 다른 등록 자료는 계속 표시한다.
+                self.unreadable_dirs.add(folder)
 
     def _scan_folder(self, folder, pending, root, region, area, kind):
         # scandir가 제공한 파일 유형을 재사용한다. 파일별 resolve/stat은
@@ -57,7 +61,7 @@ class FileIndex:
                     continue
                 path = folder / item.name
                 if item.is_dir(follow_symlinks=False):
-                    if folder == area and item.name in NON_DATA_DIRS:
+                    if folder == area and (item.name == "archive" or item.name in NON_DATA_DIRS):
                         continue
                     if path != root / NATIONWIDE:
                         pending.append(path)
@@ -69,6 +73,9 @@ class FileIndex:
                 rel = PurePosixPath(*path.relative_to(root).parts)
                 if restricted_file(rel) or not allowed_path(rel, region):
                     continue
+                if kind is None:
+                    self._archive[rel.as_posix()] = path
+                    continue
                 self.files[rel.as_posix()] = path
                 if item.name in {"manifest.json", "quality.json"}:
                     continue
@@ -76,11 +83,26 @@ class FileIndex:
                     processed = rel.parts[:3] == ("regions", region, "processed")
                     self.discovered[path] = "정제" if processed else kind
 
+    def registered_files(self, root: Path, region: str, pattern: Path) -> Iterator[Path]:
+        """기존에 명시한 보관 경로만 별도 조회하고 자동 탐색 결과에는 섞지 않는다."""
+        if pattern.parts[:3] != ("regions", region, "archive"):
+            return self.match(pattern)
+        if self._archive is None:
+            area = region_root(root, region)
+            archive = area / "archive"
+            self._archive = {}
+            self._walk(root, region, area, root.resolve(), None, archive)
+        return self._match(self._archive, pattern)
+
     def match(self, pattern: Path) -> Iterator[Path]:
+        return self._match(self.files, pattern)
+
+    @staticmethod
+    def _match(files: dict[str, Path], pattern: Path) -> Iterator[Path]:
         # Path.glob과 같이 '*'는 한 단계, '**'만 하위 경로 전체를 허용한다.
         regex = glob.translate(pattern.as_posix(), recursive=True, seps="/")
         matches = re.compile(regex, re.IGNORECASE if os.name == "nt" else 0).match
-        return (path for key, path in self.files.items() if matches(key))
+        return (path for key, path in files.items() if matches(key))
 
     def unregistered(self, known: set[Path]) -> Iterator[tuple[Path, str]]:
         return ((path, kind) for path, kind in self.discovered.items() if path not in known)
