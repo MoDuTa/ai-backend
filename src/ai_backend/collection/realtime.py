@@ -9,7 +9,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from functools import partial
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -120,7 +120,7 @@ def tasks(kind, now, grid_file):
                 yield key, partial(weather_pages, product, base, nx, ny)
 
 
-def save_snapshot(path, read, started, source):
+def save_snapshot(path, read, started, source, *, versions=None):
     # 모든 페이지 검증 후에만 최종 경로를 만든다. 실패한 임시 파일은 업로드 대상에서 제외된다.
     pages = read()
     for page_no, page in enumerate(pages, start=1):
@@ -147,7 +147,13 @@ def save_snapshot(path, read, started, source):
     try:
         with gzip.open(temp, "wt", encoding="utf-8") as out:
             json.dump(payload, out, ensure_ascii=False, separators=(",", ":"))
+        if versions is not None:
+            # 다른 실행이 같은 경로를 교체해도 현재 보고한 판본에만 완료 상태를 붙인다.
+            with temp.open("rb") as raw:
+                digest = file_digest(raw, "sha256").hexdigest()
         temp.replace(path)
+        if versions is not None:
+            versions[path] = digest
         return pages
     finally:
         temp.unlink(missing_ok=True)
@@ -217,6 +223,7 @@ def collect_plan(
 ):
     retries = {}
     rental_counts = {}
+    written_versions = {}
     rental_quality = {}
     request_plan = planned
     if kind == "rental_history":
@@ -224,8 +231,10 @@ def collect_plan(
         if summary_path is not None and summary_path.exists():
             raise RentalSummaryExists(summary_path)
         receipts = rental_backfill.receipt_root(output, receipts)
-        existing, rental_quality, unavailable, legacy = rental_backfill.restore(
-            planned, existing, output, receipts, prior
+        existing, rental_quality, unavailable, legacy, versions, attempts = (
+            rental_backfill.restore(
+                planned, existing, output, receipts, prior, now.date().isoformat()
+            )
         )
         restored = sorted(rental_quality)
         request_plan = rental_backfill.retry_plan(planned, existing)
@@ -248,7 +257,13 @@ def collect_plan(
             delays = (15, 45, 90)
         for attempt in range(len(delays) + 1):
             try:
-                pages = save_snapshot(output / key, read, now, source)
+                pages = save_snapshot(
+                    output / key,
+                    read,
+                    now,
+                    source,
+                    versions=written_versions if kind == "rental_history" else None,
+                )
                 if kind == "rental_history":
                     rental_counts[key] = sum(len(p["response"]["rows"]) for p in pages)
                     if quality := pages[0]["response"].get("quality"):
@@ -311,6 +326,12 @@ def collect_plan(
     }
     if kind == "rental_history":
         # 시간대별 집계에는 원본 행 없이 고정된 사유 코드와 건수만 넣는다.
+        versions.update({k: written_versions[output / k] for k in rental_counts})
+        summary["failed_versions"] = {
+            item["key"]: attempts[item["key"]]
+            for item in failed
+            if item["key"] in attempts
+        }
         summary["quality_restored"] = restored
         summary["quality_unavailable"] = unavailable
         summary["quality_legacy"] = legacy
@@ -366,7 +387,8 @@ def collect_plan(
         # 실패 보고서에 기록한 보완 시도는 재시도 한도에 반영한다.
         for key, state in rental_backfill.receipt_states(summary):
             if summary_path is not None or state == "failed":
-                rental_backfill.write_marker(receipts, key, state)
+                digest = (attempts if state == "failed" else versions).get(key)
+                rental_backfill.write_marker(receipts, key, state, output, digest)
     return not failed and not deferred
 
 

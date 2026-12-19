@@ -4,6 +4,7 @@ import gzip
 import json
 import zlib
 from datetime import datetime
+from hashlib import file_digest, sha256
 
 from ai_backend.collection.sources import KST
 
@@ -54,9 +55,10 @@ def unreported(planned, existing):
                 yield candidate
 
 
-def read_quality(path):
-    """원본에서 허용한 건수만 복구한다. 구버전에서 빠진 품질은 0건으로 추정하지 않는다."""
-    with gzip.open(path, "rt", encoding="utf8") as stream:
+def read_quality(path, raw):
+    """해시를 구한 파일과 같은 판본에서 허용한 건수만 복구한다."""
+    raw.seek(0)
+    with gzip.open(raw, "rt", encoding="utf8") as stream:
         data = json.load(stream)
     obj = data["pages"][0]["response"]
     hour = datetime.strptime(path.name, "%Y%m%d_%H.json.gz").replace(tzinfo=KST)
@@ -98,15 +100,69 @@ def receipt_root(output, receipts):
     return root
 
 
-def restore(planned, existing, output, receipts, prior):
+def local_marker(receipts, output, name, digest):
+    """공유용 상태와 분리한다. 원본 루트와 압축 파일 판본까지 일치할 때만 재사용한다."""
+    identity = f"{output.resolve()}\0{name}\0{digest}"
+    return receipts / ".local" / sha256(identity.encode()).hexdigest()
+
+
+def failed_versions(planned, versions, known):
+    """보완 실패에는 파일이 없으므로 해당 시간대 최초 보정본의 판본에 연결한다."""
+    return {
+        candidate: versions[key]
+        for key, _ in planned
+        if "/backfill/" in key and key in versions and marker(key, "partial") in known
+        for candidate in variants(key)
+        if candidate != key
+    }
+
+
+def recover_failures(output, day, attempts, known):
+    # 실패 보고서 저장과 상태 기록 사이에 종료된 경우에도 같은 보완 횟수를 다시 쓰지 않는다.
+    missing = {
+        key
+        for key in attempts
+        if key not in known and marker(key, "failed") not in known
+    }
+    if not missing:
+        return
+    folder = output / "metadata/failures/rental_history" / day
+    for path in folder.glob("*.json"):
+        try:
+            report = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(report, dict) or report.get("kind") != "rental_history":
+            continue
+        recorded = report.get("failed_versions")
+        errors = report.get("failed")
+        if not isinstance(recorded, dict) or not isinstance(errors, list):
+            continue
+        for error in errors:
+            key = error.get("key") if isinstance(error, dict) else None
+            if (
+                isinstance(key, str)
+                and key in missing
+                and recorded.get(key) == attempts[key]
+            ):
+                known.add(marker(key, "failed"))
+                missing.remove(key)
+        if not missing:
+            return
+
+
+def restore(planned, existing, output, receipts, prior, day):
     """새 수집과 별개로 게시 확인이 없는 기존 파일의 경고를 이번 보고서에 싣는다."""
     known = set(existing)
-    for key, _ in planned:
-        for name in lookup_keys(key):
-            root = receipts if name.startswith("metadata/") else output
-            if (root / name).is_file():
-                known.add(name)
+    versions = {}
     restored, unavailable, legacy = {}, [], []
+    for key, _ in planned:
+        for candidate in variants(key):
+            if (output / candidate).is_file():
+                known.add(candidate)
+                # 원격 상태가 있어도 로컬 원본은 별도 판본일 수 있다.
+                for state in ("reported", "partial"):
+                    known.discard(marker(candidate, state))
     for key in unreported(planned, known):
         path = output / key
         if not path.is_file():
@@ -114,7 +170,19 @@ def restore(planned, existing, output, receipts, prior):
                 continue  # 경로 목록만 받은 호출자는 원격 원본을 열 수 없다.
             path = prior / key
         try:
-            quality = read_quality(path)
+            with path.open("rb") as raw:
+                digest = file_digest(raw, "sha256").hexdigest()
+                versions[key] = digest
+                names = (marker(key, "reported"), marker(key, "partial"))
+                matched = [
+                    name
+                    for name in names
+                    if local_marker(receipts, output, name, digest).is_file()
+                ]
+                if matched:
+                    known.update(matched)
+                    continue
+                quality = read_quality(path, raw)
         except (
             OSError,
             zlib.error,
@@ -134,7 +202,13 @@ def restore(planned, existing, output, receipts, prior):
         restored[key] = quality
         if "/backfill" in key and needs_retry(quality):
             known.add(marker(key, "partial"))
-    return known, restored, unavailable, legacy
+    attempts = failed_versions(planned, versions, known)
+    for key, digest in attempts.items():
+        name = marker(key, "failed")
+        if local_marker(receipts, output, name, digest).is_file():
+            known.add(name)
+    recover_failures(output, day, attempts, known)
+    return known, restored, unavailable, legacy, versions, attempts
 
 
 def needs_retry(quality):
@@ -190,10 +264,14 @@ def confirmed_receipts(root, summary):
     return sorted(staged & allowed)
 
 
-def write_marker(root, key, state):
+def write_marker(root, key, state, output=None, digest=None):
     path = root / marker(key, state)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"state": state}), encoding="utf8")
+    if output is not None and digest:
+        local = local_marker(root, output, marker(key, state), digest)
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.touch()
 
 
 def retry_plan(planned, existing):
