@@ -598,6 +598,8 @@ def _daejeon_long_targets(root, catalog, horizon, known, index, layout):
     try:
         outputs = mapping(manifest(release / "manifest.json"), "outputs")
     except (OSError, ValueError, KeyError):
+        # 보정본을 판별하지 못한 임시 목록을 다른 화면의 월 선택에 쓰지 않는다.
+        index.incomplete = True
         outputs = {}
     candidates = {p.parent.name: p for p in originals
                   if p.relative_to(release.parent).as_posix() not in outputs}
@@ -611,7 +613,8 @@ def _daejeon_long_targets(root, catalog, horizon, known, index, layout):
             if augmentation_available(root, month, path):
                 active[month] = path
         except (OSError, ValueError, TypeError, KeyError):
-            # 목록 조회는 다른 월까지 중단하지 않는다. 생성기는 손상된 명세를 거부한다.
+            # 나머지 월과 사전 생성본은 보여 주고 다음 조회에서 명세를 다시 읽는다.
+            index.incomplete = True
             continue
     if not active:
         return [prebuilt, *other_entries]

@@ -399,3 +399,65 @@ def test_lookup_obeys_period_window_and_retries_read_error(tmp_path, monkeypatch
     clock = 300
     assert read() == (False, expected)
     assert attempts == 4
+
+
+@pytest.mark.parametrize("failed", ["release", "rentals"])
+def test_daejeon_120m_rechecks_incomplete_manifest_without_manual_refresh(
+    tmp_path, monkeypatch, failed
+):
+    import json
+    from pathlib import Path
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ai_backend.features.daejeon_monthly import source_path
+    from ai_backend.features.dataset_catalog import CatalogLookup
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    month = "2025-04"
+    identity = source_path(tmp_path, "station_identity", "")
+    target = source_path(tmp_path, "id_targets", month)
+    rental = source_path(tmp_path, "rentals", month)
+    bike = identity.parent.parent
+    prebuilt = bike / "targets/model_c_recorded_v1_120m-v2/2025-03/targets.parquet"
+    for path in (identity, target, rental, prebuilt):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    # 기준판의 기간 읽기까지 성공해야 명세 복구 후 목록을 재사용할 수 있다.
+    pq.write_table(pa.table({"snapshot_month": [month]}), identity)
+    target.with_name("manifest.json").touch()
+    release = bike / "station_rekey_v1/manifest.json"
+    release.write_text(json.dumps({
+        "region": "daejeon",
+        "outputs": {target.relative_to(release.parent).as_posix(): {}},
+    }), encoding="utf8")
+    receipt = rental.with_name("manifest.json")
+    receipt.write_text(json.dumps({
+        "region": "daejeon", "range": ["2025-01", month],
+    }), encoding="utf8")
+    unavailable = release if failed == "release" else receipt
+    read_text = Path.read_text
+
+    def offline(path, *args, **kwargs):
+        if path == unavailable:
+            raise PermissionError("offline")
+        return read_text(path, *args, **kwargs)
+
+    def months():
+        lookup = CatalogLookup()
+        entries = list_datasets(
+            tmp_path, tmp_path / "out", region="daejeon",
+            horizon=PredictionHorizon(120), lookup=lookup,
+        )
+        return lookup.reused, {
+            file for entry in entries
+            if entry.selection_key in {"source:targets", "source:targets_120m"}
+            for file in entry.files
+        }
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "read_text", offline)
+        assert months() == (False, {prebuilt})
+    assert months() == (False, {prebuilt, target})
+    assert months() == (True, {prebuilt, target})
