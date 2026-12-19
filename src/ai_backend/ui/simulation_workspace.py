@@ -12,7 +12,7 @@ from zipfile import BadZipFile
 from nicegui import run, ui
 
 from ai_backend.core import settings as storage_settings
-from ai_backend.features.regions import SEOUL
+from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.rebalancing.evaluation.recording import replay as replay_validation
 from ai_backend.rebalancing.regions import supported
 from ai_backend.simulation.policies import compare
@@ -501,8 +501,9 @@ def _replay_workspace(
                 day_caption.set_text(
                     caption
                     or f"{selected} · {POLICIES.get(selected_policy, '실제 이력')} · 운행 {result['mapped_trips']:,}건"
-                    f" · 시각·좌표 불완전 {result['excluded']:,}건 제외"
+                    f" · 시각·위치 미연결 {result['excluded']:,}건 제외"
                     f"　|　대여소 위치 기준 {result['snapshot_month']} (게시일 {result['snapshot_published_on']})"
+                    f" {result.get('warning', '')}"
                 )
                 status.set_text("재생 준비 완료")
         except (
@@ -563,6 +564,11 @@ def _replay_workspace(
                 )
                 trucks.set_visibility(False)
                 fullscreen_buttons()
+            if city.region == DAEJEON:
+                ui.label(
+                    "타슈 실제 운행 이력 · 전월 기준판과 연결되는 시민 운행만 표시합니다. "
+                    "과거 실측 재고와 거치대 수는 확인되지 않았습니다."
+                ).classes("subtle")
             day_caption = ui.label().classes("font-semibold")
             with (
                 ui.row()

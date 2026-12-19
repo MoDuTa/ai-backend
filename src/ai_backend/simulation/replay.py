@@ -8,10 +8,10 @@ from typing import Protocol
 
 import pandas as pd
 
-from ai_backend.features.regions import SEOUL, regional_output
+from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
 from ai_backend.preprocessing.station_transit_map import Snapshot
 
-from . import DAY, EPOCH, seoul
+from . import DAY, EPOCH, daejeon, seoul
 from .return_policy import PolicyTrace
 
 
@@ -42,6 +42,9 @@ class ReplaySource:
 
 
 _SOURCES = {
+    DAEJEON: ReplaySource(
+        DAEJEON, date(2026, 5, 4), daejeon.stations, daejeon.daily_trips
+    ),
     SEOUL: ReplaySource(
         SEOUL, date(2022, 1, 1), seoul.stations, seoul.daily_trips, seoul.observations
     ),
@@ -163,6 +166,7 @@ def replay(
         offers.sort(key=lambda row: row["time"])
     return {
         "region": region,
+        "warning": trips.attrs.get("warning", ""),
         "snapshot_month": snapshot.basis_date.strftime("%Y-%m"),
         "snapshot_published_on": snapshot.published_on.isoformat()
         if snapshot.published_on

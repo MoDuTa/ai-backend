@@ -48,7 +48,9 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
                 assert rl.tabs.value == "simulation"
                 await user.should_see(marker="map-daejeon")
                 await user.should_see("대전 타슈 시뮬레이션")
-                await user.should_not_see("하루 불러오기")
+                await user.should_see("하루 불러오기")
+                await user.should_see("타슈 실제 운행 이력")
+                await user.should_not_see("정책 비교 실행")
                 await user.should_not_see(marker="map-seoul")
             else:
                 assert rl.tabs.value == "catalog"
@@ -73,7 +75,9 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
             if tab == "simulation":
                 assert rl.tabs.value == "simulation"
                 await user.should_see("대전 전체 보기")
-                await user.should_not_see("하루 불러오기")
+                await user.should_see("하루 불러오기")
+                await user.should_see("타슈 실제 운행 이력")
+                await user.should_not_see("정책 비교 실행")
                 await user.should_not_see("서울 전체 보기")
             else:
                 assert rl.tabs.value == "catalog"
