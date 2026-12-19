@@ -90,20 +90,29 @@ def region_options(root: Path | None) -> dict[str, str]:
     return options
 
 
-def catalog_roots(root: Path, region: str) -> Iterator[tuple[str, Path]]:
+def catalog_roots(
+    root: Path, region: str, unreadable: set[Path]
+) -> Iterator[tuple[str, Path]]:
     area = region_root(root, region)
     if region == SEOUL:
         yield "원본", root / "raw"
         yield "정제", root / "processed"
     # 전국 원본은 다른 지역의 하위 파일을 훑지 않고 해당 지역만 확인한다.
     yield "원본", root / NATIONWIDE / "daily_usage" / region
-    for snapshot in (root / NATIONWIDE / "station").glob("20??-??-??"):
-        yield "원본", snapshot / region
+    station = root / NATIONWIDE / "station"
+    try:
+        if station.resolve() == root.resolve() / NATIONWIDE / "station":
+            for snapshot in station.iterdir():
+                if NATIONWIDE_SNAPSHOT.fullmatch(snapshot.name):
+                    yield "원본", snapshot / region
+    except FileNotFoundError:
+        pass  # 전국 자료를 수집하지 않은 Drive도 지원한다.
+    except OSError:
+        unreadable.add(station)
     yield "원본", root / "common/calendar/holiday"
     if region != SEOUL:
         yield "원본", root / "raw/calendar/holiday"
-    if area.is_dir():
-        yield "원본", area
+    yield "원본", area
 
 
 def is_seoul_legacy(parts: tuple[str, ...]) -> bool:

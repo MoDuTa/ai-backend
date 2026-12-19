@@ -249,3 +249,41 @@ def test_daejeon_long_targets_reuse_single_scan(tmp_path, monkeypatch):
         selected = next(e for e in entries if e.selection_key == "source:targets")
         assert selected.files == (expected,)
     assert scans == ["daejeon", "daejeon"]
+
+
+@pytest.mark.parametrize("folder", [
+    "processed/bike/seoul/rental_10min",
+    "raw/bike/nationwide/station",
+])
+def test_partial_scan_keeps_other_files_and_retries(tmp_path, monkeypatch, folder):
+    import os
+    from pathlib import Path
+
+    from ai_backend.features.dataset_catalog import CatalogLookup
+
+    blocked = tmp_path / folder
+    name = "2024-01-01/seoul/file.json" if folder.endswith("station") else "2024-01.parquet"
+    target = blocked / name
+    other = tmp_path / "raw/bike/seoul/station/other.csv"
+    for file in (target, other):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+    scan = os.scandir
+
+    def offline(path):
+        if Path(path) == blocked:
+            raise PermissionError("offline")
+        return scan(path)
+
+    def read(lookup):
+        entries = list_datasets(tmp_path, tmp_path / "out", lookup=lookup)
+        return {path for entry in entries for path in entry.files}
+
+    lookup = CatalogLookup()
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", offline)
+        assert read(lookup) == {other}
+        assert lookup.unreadable_dirs == {blocked}
+    assert read(lookup) == {target, other}
+    assert not lookup.reused and not lookup.unreadable_dirs
+    assert read(lookup) == {target, other} and lookup.reused

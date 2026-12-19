@@ -429,9 +429,11 @@ def test_new_tab_and_saved_horizons(draft, expected):
     assert TabState("remote.test", draft).horizon_minutes() == expected
 
 
-@pytest.mark.parametrize("error", [ValueError, OSError])
+@pytest.mark.parametrize("error", [ValueError, OSError, PermissionError])
 def test_rental_link_error_keeps_shared_list_and_allows_retry(tmp_path, monkeypatch, error):
     import json
+    import os
+    from pathlib import Path
 
     drive = (tmp_path / "drive").resolve()
     calendar = drive / "raw/calendar/holiday/2025.json"
@@ -455,7 +457,7 @@ def test_rental_link_error_keeps_shared_list_and_allows_retry(tmp_path, monkeypa
 
     def validate(root, key):
         checked.append((root, key))
-        if len(checked) == 1:
+        if len(checked) == 1 and error is not PermissionError:
             raise error("대여 경로 연결 오류")
         return original(root, key)
 
@@ -469,11 +471,22 @@ def test_rental_link_error_keeps_shared_list_and_allows_retry(tmp_path, monkeypa
         )
 
     monkeypatch.setattr(data_workspace, "input_path", validate)
+    warning = "대여 경로 연결 오류"
+    if error is PermissionError:
+        scan = os.scandir
+
+        def denied(folder):
+            if not checked and Path(folder) == rentals:
+                raise PermissionError("offline")
+            return scan(folder)
+
+        monkeypatch.setattr(os, "scandir", denied)
+        warning = "대여 집계 폴더 읽기 실패"
 
     async def scenario():
         async with user_simulation(page) as user:
             await user.open("/")
-            await user.should_see("대여 경로 연결 오류")
+            await user.should_see(warning)
             await user.should_see("공유 휴일 목록")
             [month] = user.find(kind=ui.select, content="생성할 월").elements
             [generate] = user.find(kind=ui.button, content="월별 데이터셋 생성").elements

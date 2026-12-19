@@ -670,7 +670,7 @@ def _source_entries(drive_root: Path, catalog: Catalog, horizon: PredictionHoriz
         key = input_key(drive_root, _catalog_glob(pattern), layout=layout)
         known.update(index.match(key))
     entries.extend(discovered_entries(drive_root, known, region, index=index))
-    return entries
+    return entries, index
 
 
 @dataclass
@@ -693,11 +693,13 @@ class CatalogLookup:
 
     refresh: bool = False
     reused: bool = False
+    unreadable_dirs: set[Path] = field(default_factory=set, init=False)
 
     def sources(self, root: Path, catalog: Catalog, horizon: PredictionHorizon):
         slot = _source_slot(root, catalog.region)
         version = (catalog.digest, horizon.max_minutes)
         with slot.lock:
+            self.unreadable_dirs = set()
             self.reused = (
                 not self.refresh
                 and slot.version == version
@@ -705,7 +707,11 @@ class CatalogLookup:
             )
             if not self.reused:
                 slot.version = None  # 재조회가 실패하면 이전 결과를 성공으로 표시하지 않는다.
-                slot.entries = tuple(_source_entries(root, catalog, horizon))
+                entries, index = _source_entries(root, catalog, horizon)
+                self.unreadable_dirs = index.unreadable_dirs
+                if self.unreadable_dirs:
+                    return entries
+                slot.entries = tuple(entries)
                 slot.scanned = monotonic()
                 slot.version = version
             # 호출자가 뒤에 붙일 학습셋은 매번 실제 게시 상태를 확인한다.
@@ -735,7 +741,7 @@ def list_datasets(
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
         if lookup is None:
-            entries = _source_entries(drive_root, catalog, horizon)
+            entries, _ = _source_entries(drive_root, catalog, horizon)
         else:
             entries = lookup.sources(drive_root, catalog, horizon)
     labels = CatalogDefinitions(catalog, recipes).labels()

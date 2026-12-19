@@ -955,6 +955,9 @@ def dataset_workspace(
                 if candidate is not None and target == SEOUL:
                     try:
                         rental_counts = await run.io_bound(input_path, candidate, RENTAL_COUNTS)
+                        if any(rental_counts.is_relative_to(p) for p in lookup.unreadable_dirs):
+                            rental_counts = None
+                            rental_warning = "서울 월별 생성 불가 · 대여 집계 폴더 읽기 실패"
                     except (OSError, ValueError) as exc:
                         logger.warning("서울 대여 경로 확인 실패 (%s)", type(exc).__name__)
                         rental_warning = f"서울 월별 생성 불가 · {exc}"
@@ -994,6 +997,8 @@ def dataset_workspace(
                     )
                 if candidate:
                     message = rental_warning or "수록 기간은 파일 구분 또는 날짜 열 기준"
+                    if lookup.unreadable_dirs:
+                        message += f" · 폴더 {len(lookup.unreadable_dirs)}개 조회 실패"
                     status = "최근 1분 이내 목록 재사용" if lookup.reused else "목록 갱신"
                     connection_text.set_text(
                         f"Drive 연결됨 · {message} · {status} · 조회 {monotonic() - started:.1f}초"
