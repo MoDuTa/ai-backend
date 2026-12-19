@@ -25,7 +25,12 @@ from ai_backend.preprocessing.station_transit_map import (
     latest_snapshot,
     nearby_point_indices,
 )
-from ai_backend.storage.inputs import comparable_sources, input_key, input_path
+from ai_backend.storage.inputs import (
+    comparable_key,
+    comparable_sources,
+    input_key,
+    input_path,
+)
 
 RELEASE_LAG_DAYS = 8
 DEFAULT_RADIUS_M = 500
@@ -356,7 +361,10 @@ def build_foot_traffic(
         raise FileExistsError(f"이미 생성된 S-DoT 월입니다. {destination}")
     sources = (location_file, station_file, *paths)
     versions = file_versions(sources)
-    checksums = source_checksums(drive, sources)
+    # 원본을 기존 위치로 복구하면 구버전도 같은 키로 기준판과 체크섬을 읽어야 한다.
+    actual = source_checksums(drive, sources)
+    checksums = comparable_sources(actual)
+    moved = {comparable_key(name): name for name in actual if comparable_key(name) != name}
     features = station_profiles(
         station_file,
         read_locations(location_file),
@@ -377,11 +385,12 @@ def build_foot_traffic(
         "rows": len(features),
         "sources": list(checksums),
         "source_checksums": checksums,
+        **({"source_locations": moved} if moved else {}),
     }
     if not location_file.is_relative_to(drive):
         metadata["external_location_file"] = location_file.name
     elif locations is not None:
-        metadata["locations_override"] = location_file.relative_to(drive).as_posix()
+        metadata["locations_override"] = comparable_key(location_file.relative_to(drive).as_posix())
     output_dir.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output_dir, prefix=".sdot-") as temp:
         pending = Path(temp)

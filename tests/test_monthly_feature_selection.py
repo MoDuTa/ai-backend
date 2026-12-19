@@ -2403,3 +2403,37 @@ def test_malformed_profile_sources_only_disable_profile_features(work_dir: Path)
     inputs = find_month_inputs(drive, "2024-05")
     assert "commute" in inputs.custom_errors and "commute" not in inputs.files
     assert "holidays" in inputs.files
+
+
+def test_sdot_regional_build_keeps_legacy_keys_for_rollback(work_dir: Path):
+    drive = work_dir / "drive"
+    processed, locations, observed = write_sdot_fixture(drive)
+    explicit = locations.with_name("manual.xlsx")
+    copyfile(locations, explicit)
+    old = drive / "raw/population/seoul"
+    regional = drive / "regions/seoul/raw/population"
+    stations = drive / "processed/bike/seoul"
+    moved_stations = drive / "regions/seoul/processed/bike"
+    regional.parent.mkdir(parents=True)
+    moved_stations.parent.mkdir(parents=True)
+    old.rename(regional)
+    stations.rename(moved_stations)
+    override = regional / explicit.relative_to(old)
+    folder = build_foot_traffic(
+        drive, "2024-05", processed, locations=override, published=date(2024, 4, 2)
+    )
+    manifest = folder / "manifest.json"
+    original = manifest.read_bytes()
+    meta = json.loads(original)
+    key = explicit.relative_to(drive).as_posix()
+    assert meta["locations_override"] == key
+    assert meta["source_locations"][key] == override.relative_to(drive).as_posix()
+    assert {key, observed.relative_to(drive).as_posix(), STATION_SNAPSHOTS} <= set(meta["sources"])
+    assert not refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+
+    regional.rename(old)
+    moved_stations.rename(stations)
+    assert drive / meta["locations_override"] == explicit
+    assert meta["source_checksums"] == {name: checksum(drive / name) for name in meta["sources"]}
+    assert not refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+    assert manifest.read_bytes() == original
