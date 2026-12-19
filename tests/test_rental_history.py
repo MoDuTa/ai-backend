@@ -1074,3 +1074,51 @@ def test_missing_api_key_does_not_spend_backfill_attempt(tmp_path, monkeypatch, 
     monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
     assert realtime.collect_plan(*args, tmp_path / "restored.json")
     assert (raw / first).is_file()
+
+
+@pytest.mark.parametrize(
+    ("finish", "incomplete"), [(19, False), (20, True), (21, True), (19.5, True)]
+)
+def test_final_backfill_retry_deadline(tmp_path, monkeypatch, finish, incomplete):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import sources
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    _, first, second = variants(plan[0][0])
+    raw = tmp_path / "raw"
+    args = ("rental_history", now, raw, set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args, tmp_path / "original.json")
+    clock = calls = 0
+
+    def timeout(*_):
+        nonlocal calls, clock
+        calls += 1
+        if calls == 3:
+            clock = finish
+            if finish == 19.5:
+                # 남은 0.5초로는 내부 HTTP 재시도 대기 1초를 채울 수 없다.
+                return sources.fetch("unused")
+        raise TimeoutError
+
+    def read_timeout(*_):
+        raise TimeoutError
+
+    monkeypatch.setattr(sources, "_read_json", read_timeout)
+    monkeypatch.setattr(sources, "remaining_seconds", lambda: 20 - clock)
+    monkeypatch.setattr(realtime, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(trips, "fetch", timeout)
+    summary = tmp_path / "failed.json"
+    assert not realtime.collect_plan(*args, summary, until=20, sleep=lambda _: None)
+    assert calls == 3
+    info = json.loads(summary.read_bytes())
+    assert info["failed"][0]["error"] == "TimeoutError"
+    assert info["failed"][0].get("retry_incomplete", False) is incomplete
+    assert bool(info["failed_versions"]) is not incomplete
+    assert (tmp_path / "raw.receipts" / marker(first, "failed")).exists() is not incomplete
+
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    assert realtime.collect_plan(*args, tmp_path / "ok.json")
+    assert (raw / (first if incomplete else second)).is_file()

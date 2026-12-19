@@ -19,6 +19,7 @@ from ai_backend.collection.rows import page_rows
 from ai_backend.collection.sources import (
     KST,
     MissingApiKey,
+    RetryDeadlineExceeded,
     SourceError,
     daejeon_stations,
     seoul_pages,
@@ -281,11 +282,13 @@ def collect_plan(
                 OverflowError,
             ) as error:
                 # 인증 정보가 포함될 수 있는 예외 문자열은 기록하지 않는다.
-                reason = (
-                    str(error)
-                    if isinstance(error, SourceError)
-                    else type(error).__name__
-                )
+                if isinstance(error, SourceError):
+                    reason = str(error)
+                elif isinstance(error, TimeoutError):
+                    # 내부 마감 구분과 무관하게 기존 복구 보고서의 오류 이름을 유지한다.
+                    reason = "TimeoutError"
+                else:
+                    reason = type(error).__name__
                 # 키가 없으면 실제 요청을 시작하지 못하므로 같은 설정으로 재시도하지 않는다.
                 missing_key = kind == "rental_history" and isinstance(error, MissingApiKey)
                 if attempt < len(delays) and not missing_key:
@@ -303,7 +306,13 @@ def collect_plan(
                 if (
                     kind == "rental_history"
                     and "/backfill-" in key
-                    and (missing_key or attempt < len(delays))
+                    and (
+                        missing_key
+                        or attempt < len(delays)
+                        # 마지막 요청도 HTTP 내부 재시도나 응답 수신 중 마감될 수 있다.
+                        or isinstance(error, RetryDeadlineExceeded)
+                        or (until is not None and time.monotonic() >= until)
+                    )
                 ):
                     failure["retry_incomplete"] = True
                 if isinstance(error, NoValidTrips):

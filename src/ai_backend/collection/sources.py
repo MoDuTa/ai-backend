@@ -34,6 +34,10 @@ class MissingApiKey(SourceError):
     """네트워크 요청 전에 발견한 설정 누락이다."""
 
 
+class RetryDeadlineExceeded(TimeoutError):
+    """다음 HTTP 재시도까지 기다리면 회차 마감을 넘긴다."""
+
+
 def _read_json(opener, url, timeout):
     """제한이 있으면 연결부터 본문 해석까지 같은 마감 시각을 적용한다."""
     if remaining_seconds() is None:
@@ -100,7 +104,7 @@ def fetch(url, open_url=None, *, deadline=None, weather=False):
             delay = delays[attempt]
             left = remaining_seconds()
             if left is not None and left <= delay:
-                raise TimeoutError("수집 재시도 시간 부족")
+                raise RetryDeadlineExceeded("수집 재시도 시간 부족")
             time.sleep(delay)
     raise SourceError(reason)
 
