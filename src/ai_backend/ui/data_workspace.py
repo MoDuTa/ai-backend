@@ -840,6 +840,12 @@ def dataset_workspace(
                 candidate = Path(value).expanduser().resolve() if value else None
                 options = await run.io_bound(region_options, candidate)
                 target = wanted if wanted in options else SEOUL
+                # 연결 경로 검증도 목록 조회와 같은 실패 처리 및 로컬 복구를 거친다.
+                rental_counts = (
+                    await run.io_bound(input_path, candidate, RENTAL_COUNTS)
+                    if candidate is not None and target == SEOUL
+                    else None
+                )
                 new_catalog = await run.io_bound(read_catalog, candidate, target)
                 scanned = await run.io_bound(
                     list_datasets,
@@ -862,6 +868,7 @@ def dataset_workspace(
                 if request != reload_request:
                     return
                 connected_root = None
+                rental_counts = None
                 recipes = {}
                 catalog = read_catalog(None, SEOUL)
                 options = region_options(None)
@@ -931,8 +938,8 @@ def dataset_workspace(
             for entry in entries
             if entry.kind == "정제" and selected_region == SEOUL
             for path in entry.files
-            if connected_root is not None
-            and path.parent == input_path(connected_root, RENTAL_COUNTS)
+            if rental_counts is not None
+            and path.parent == rental_counts
             and MONTH_PATTERN.fullmatch(path.stem)
         }
         if selected_region == DAEJEON:

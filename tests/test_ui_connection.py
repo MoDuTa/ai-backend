@@ -427,3 +427,40 @@ def test_new_tab_and_saved_horizons(draft, expected):
 
     assert TabState("local", draft).horizon_minutes() == expected
     assert TabState("remote.test", draft).horizon_minutes() == expected
+
+
+def test_rental_link_error_restores_local_list_and_allows_retry(tmp_path, monkeypatch):
+    drive = (tmp_path / "drive").resolve()
+    drive.mkdir()
+    sources = []
+    checked = []
+    original = data_workspace.input_path
+
+    def validate(root, key):
+        checked.append((root, key))
+        if len(checked) == 1:
+            raise ValueError("대여 경로 연결 오류")
+        return original(root, key)
+
+    def page():
+        data_workspace.dataset_workspace(
+            drive,
+            tmp_path / "sets",
+            ui.select(["seoul"], value="seoul", label="지역"),
+            lambda _: None,
+            lambda root, region, labels: sources.append(root) if labels is not None else None,
+        )
+
+    monkeypatch.setattr(data_workspace, "input_path", validate)
+
+    async def scenario():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("대여 경로 연결 오류")
+            assert sources == [None]
+            user.find(kind=ui.button, content="목록 새로고침").click()
+            await user.should_see("Drive 연결됨")
+            assert sources == [None, drive]
+            assert checked == [(drive, data_workspace.RENTAL_COUNTS)] * 2
+
+    asyncio.run(scenario())
