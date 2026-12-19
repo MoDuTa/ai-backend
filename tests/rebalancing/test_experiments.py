@@ -214,6 +214,11 @@ def test_offline_model_c_timing_and_duplicate_keys(tmp_path):
         )
         assert slots[1]["1"] == StationForecast(Demand(0, 1), Demand(2, 3), None)
         assert not slots[2]
+        recovery = fixed_forecasts(
+            db, features, AT.date(), scorer, targets, allow_recovery=True
+        )
+        assert recovery[1]["1"].last_60m == Demand(4, 5)
+        assert not recovery[2]
         db.execute("insert into x select * from x")
         db.execute("copy x to ? (format parquet)", [str(features)])
         with pytest.raises(ValueError, match="중복"):

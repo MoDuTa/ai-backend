@@ -163,7 +163,10 @@ def _station_row(station: StationState, obs: PolicyInput) -> tuple:
     )
 
 
-def _inactive(station: StationState, obs: PolicyInput, ready: set[str]) -> str | None:
+def inactive_reason(
+    station: StationState, obs: PolicyInput, ready: set[str]
+) -> str | None:
+    """학습과 API에 공통으로 적용할 지점별 공동 정책 제외 사유."""
     key = station.station_no
     if not station.capacity:
         raise ValueError(f"{key}의 관측 수용량은 양수여야 합니다.")
@@ -244,7 +247,7 @@ def encode_observation(
             reasons.append("absent")
             continue
         center_index[i] = index.get(station.center_id, -1)
-        reason = _inactive(station, observation, ready)
+        reason = inactive_reason(station, observation, ready)
         reasons.append(reason)
         if reason is None:
             stations[i] = _station_row(station, observation)

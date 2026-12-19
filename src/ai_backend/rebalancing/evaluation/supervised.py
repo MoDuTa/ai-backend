@@ -67,7 +67,7 @@ class DailyForecast:
         return self.slots[at.hour * 6 + at.minute // 10]
 
 
-def fixed_forecasts(db, features, day, scorer, targets):
+def fixed_forecasts(db, features, day, scorer, targets, *, allow_recovery=False):
     """정답을 읽지 않는다. 누락된 대여소에는 다른 예측기나 0을 넣지 않는다."""
     slots = [{} for _ in range(144)]
     rows = db.sql(
@@ -100,7 +100,10 @@ def fixed_forecasts(db, features, day, scorer, targets):
             slot[number] = StationForecast(
                 Demand(*values[:2]),
                 Demand(*values[2:4]),
-                Demand(*values[4:]) if at.hour % 2 == 0 and at.minute == 0 else None,
+                # 복구용 FULL_PLAN은 정규 경계 밖에서도 60~120분 구간이 필요하다.
+                Demand(*values[4:])
+                if allow_recovery or (at.hour % 2 == 0 and at.minute == 0)
+                else None,
             )
     if not any(slots):
         raise ValueError(f"{day} 모델 C 입력이 없습니다.")
@@ -137,7 +140,7 @@ class ModelCSource:
         }
         self.months = {}
 
-    def __call__(self, day):
+    def __call__(self, day, *, allow_recovery=False):
         month = day.strftime("%Y-%m")
         if month != self.month:
             source = self.source / month
@@ -170,6 +173,11 @@ class ModelCSource:
             else:
                 scorer = restore_xgboost(model, 2)
             slots = fixed_forecasts(
-                db, self.features, day, scorer, model.horizon.targets
+                db,
+                self.features,
+                day,
+                scorer,
+                model.horizon.targets,
+                allow_recovery=allow_recovery,
             )
         return DailyForecast(day, slots, {**self.metadata, **self.months[month]})

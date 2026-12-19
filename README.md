@@ -78,7 +78,7 @@ ai-backend/
 │  │  ├─ model_validation.py # 성능 검증 탭과 모델 상세
 │  │  ├─ data_workspace.py # Drive 목록, 예시 행, 월별 데이터셋 생성
 │  │  └─ workflow_workspace.py # Prefect 실행·기록 조회·이어 실행
-│  └─ api/              # 지자체별 FastAPI 예측 요청·응답 검증
+│  └─ api/              # 지자체별 FastAPI 계약과 서울 전체 계획 추론
 ├─ scripts/             # 수동 실행 스크립트와 스모크 테스트
 ├─ tests/               # 자동화 테스트
 ├─ data/                # 로컬 데이터 작업 폴더, Git 제외
@@ -90,7 +90,7 @@ ai-backend/
 1. `preprocessing/`에서 대여·반납 실적, 정각 실측 재고, 교통 승하차 및 문화행사 자료를 정리합니다.
 2. `features/`에서 0건과 결측을 구분하고 예측 기준 시각 이전 기록으로 평균 대여·반납량을 계산합니다. 월별 학습셋 생성에서는 달력·공휴일, 날씨, 주변 교통·행사·유동인구 정보를 선택해 대여소와 기준 시각에 연결합니다.
 3. `training/`에서 LightGBM·XGBoost·CatBoost·Random Forest 중 하나로 예측 구간마다 대여와 반납 모델을 각각 학습합니다. 최대 60분이면 4개, 120분이면 6개입니다. 현재 재고에 누적 예상 반납량을 더하고 누적 예상 대여량을 뺍니다. 정각 기준 60분·120분 예측은 시작·종료 실측 재고가 있을 때 평가합니다.
-4. `api/`는 [지자체 통합 API 계약](#지자체-통합-api-계약)을 검증합니다. 최신 자료를 사용한 모델 추론과 10분 주기 실행은 후속 작업입니다.
+4. `api/`는 [지자체 통합 API 계약](#지자체-통합-api-계약)을 검증하고 [서울 전체 계획](#서울-full_plan-로컬-검증)을 지정일의 저장 모델과 피처로 계산합니다. 실시간 피처 생성과 10분 주기 호출은 별도입니다.
 
 모델 C의 구간과 대여·반납 정답 열 순서는 [prediction_horizons.py](src/ai_backend/training/prediction_horizons.py)에서 정의합니다. 월별 생성과 학습, 평가, 공유에서 같은 예측 구성을 사용합니다. 기본 60분은 30분씩 두 구간입니다. 최대 120분을 선택하면 두 번째 한 시간 전체의 대여량과 반납량을 예측하는 모델을 하나씩 추가합니다.
 
@@ -1285,7 +1285,7 @@ uv run python -m ai_backend.features.rental_windows `
 
 ## 지자체 통합 API 계약
 
-Prediction이 10분마다 `POST /api/v1/tenants/{tenantId}/predict`에 한 지자체의 관측 자료를 보냅니다. AI 추론 API v1.0 검토안과 FieldOps v2.4를 기준으로 합니다. 기본 앱은 계약 확인용입니다. 아직 모델이 연결되지 않아 유효한 요청에는 관측 지점별로 `predictionAvailable=false`, `rlAvailable=false`, `predictions=null`, `mileage=null`과 빈 센터 목록을 반환합니다. 테스트 예측값을 실제 응답에 넣지 않습니다.
+Prediction이 10분마다 `POST /api/v1/tenants/{tenantId}/predict`에 한 지자체의 관측 자료를 보냅니다. AI 추론 API v1.0 검토안과 FieldOps v2.4를 기준으로 합니다. 기본 앱 `ai_backend.api.main:app`은 계약 확인용입니다. 모델을 지정하지 않은 이 앱은 유효한 요청에는 관측 지점별로 `predictionAvailable=false`, `rlAvailable=false`, `predictions=null`, `mileage=null`과 빈 센터 목록을 반환합니다. 테스트 예측값을 실제 응답에 넣지 않습니다.
 
 ```powershell
 uv run --locked uvicorn ai_backend.api.main:app --host 127.0.0.1 --port 8000
@@ -1302,7 +1302,21 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8000/api/v1/tenants/001/pr
 - `FULL_PLAN`은 이전 기준을 생략합니다. `TRUCK_TARGETS`는 운행 현황 미수신 센터에도 유효한 `currentPlan`을 요구합니다. 운행 현황과 현재 재고가 실제 0인 경우를 구분합니다.
 - [요청 모델](src/ai_backend/api/prediction_input.py)의 `snapshot()`이 관측 지점을 ID 순으로 정렬해 엔진에 넘깁니다. [응답 검사](src/ai_backend/api/prediction_output.py)는 지점별 소속, 누락·중복, 예측 재고 산식과 행동·금액·유효 기간을 대조한 뒤 요청 순서로 돌려줍니다.
 - 추론 구현은 `create_app(predict)`에 주입합니다. 함수는 요청 객체를 받아 명세의 JSON 키를 사용하는 사전을 반환합니다. 미지원과 유효한 미지급·`NONE`은 별개입니다. 일시적 장애는 `ServiceUnavailable`로 알립니다. 검증 오류는 400 또는 422, 추론 실패는 500, 일시적 장애는 503입니다.
-- `uv run --locked pytest -q tests/test_prediction_api.py`로 명세의 예시 6쌍과 잘못된 입출력을 검사합니다. 실제 모델 계산, 호출 인증, 회차별 재시도와 중복 적용 방지, 저장·발행 및 배포 검증은 후속 작업입니다.
+- `uv run --locked pytest -q tests/test_prediction_api.py tests/test_full_plan.py`로 명세 예시, 잘못된 입출력, 전체 계획과 부분 미지원을 검사합니다. 호출 인증, 재시도와 중복 적용 방지, 저장·발행과 배포 검증은 후속 작업입니다.
+
+### 서울 FULL_PLAN 로컬 검증
+
+[서울 앱](src/ai_backend/api/seoul.py)을 사용하려면 기본 앱을 종료하고 아래 명령을 실행합니다. `$drive`는 공유 `bike-ai` 경로입니다. 지정일의 120분 모델 C 입력이 `training_sets/`에 있어야 합니다. 시작 시 하루 144회분의 수요를 미리 계산하고, 요청이 들어오면 해당 시각의 수요와 요청의 현재 재고로 전망과 기준을 계산합니다.
+
+```powershell
+$model = Join-Path $drive 'models/horizon-120m-v2/lightgbm/run-20261218-135932-cfbfb477'
+uv run --locked --group rl python -m ai_backend.api.seoul --drive-root "$drive" --day 2025-07-02 --tenant-id 001 --model-c "$model"
+```
+
+- 위 주소로 같은 지자체·날짜의 `FULL_PLAN`을 보냅니다. 30·60·120분 값은 기준 시각부터 누적한 대여·반납과 예상 재고입니다. 적정 범위를 산출할 수 있는 지점만 센터 계획에 넣습니다. 08:10에 복구하면 전망은 10:10까지, 재고 기준은 10:00까지 유효합니다.
+- 공동 정책을 검증할 때만 명령 끝에 `--policy-f <로컬 F 실행 ID> --validated-centers "data/validated_centers.json"`을 추가합니다. 매핑 파일은 검증한 대여소 ID와 센터 ID의 문자열 사전입니다. 예를 들어 `{"101":"C01"}`처럼 작성합니다. 두 ID 모두 모델의 학습 슬롯에 있어야 하고 검증일은 F 학습일 이후여야 합니다.
+- 지점과 센터가 일치하고 운행 현황·작업 잔량·최근 이용량과 재고 기준이 준비된 곳에만 10분간 마일리지와 트럭 목표를 제공합니다. 권장량은 목표와 현재 재고의 차이로, 차량 배정 전 수량입니다. `rlAvailable=false`인 지점에는 정책을 적용하지 않습니다.
+- [전체 계획 계산](src/ai_backend/api/full_plan.py)은 같은 요청·버전·결과에 같은 정책 ID와 센터별 계획 ID를 부여합니다. 등록하지 않은 지자체나 날짜, `TRUCK_TARGETS` 요청은 미지원으로 반환합니다. 이 앱은 실시간 수요 수집이나 자동 배차를 수행하지 않습니다.
 
 ## 서울 강화학습 관리
 
