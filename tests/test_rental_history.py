@@ -995,3 +995,52 @@ def test_deadline_does_not_spend_backfill_slot(tmp_path, monkeypatch, budget, ca
     monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
     assert realtime.collect_plan(*args, tmp_path / "ok.json")
     assert (raw / retry).is_file()
+
+
+def test_local_partial_ignores_remote_failures_but_keeps_own_failure(tmp_path, monkeypatch):
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    key, first, second = variants(plan[0][0])
+    raw = tmp_path / "raw"
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan("rental_history", now, raw, set(), plan)
+    remote = {key, marker(key, "partial"), marker(first, "failed"), marker(second, "failed")}
+    args = ("rental_history", now, raw, remote, plan)
+
+    def offline(*_):
+        raise SourceError("offline")
+
+    monkeypatch.setattr(trips, "fetch", offline)
+    summary = tmp_path / "failed.json"
+    assert not realtime.collect_plan(*args, summary, sleep=lambda _: None)
+    assert json.loads(summary.read_bytes())["failed"][0]["key"] == first
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    assert realtime.collect_plan(*args)
+    assert (raw / second).is_file() and not (raw / first).exists()
+
+
+@pytest.mark.parametrize("replace_first", [True, False])
+def test_final_retry_depends_on_first_partial_version(tmp_path, monkeypatch, replace_first):
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    key, first, second = variants(plan[0][0])
+    raw = tmp_path / "raw"
+    args = ("rental_history", now, raw, set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args, tmp_path / "base.json")
+    assert realtime.collect_plan(*args, tmp_path / "first.json")
+
+    def offline(*_):
+        raise SourceError("offline")
+
+    monkeypatch.setattr(trips, "fetch", offline)
+    assert not realtime.collect_plan(*args, tmp_path / "last.json", sleep=lambda _: None)
+    if replace_first:
+        monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None, None]))
+        realtime.save_snapshot(raw / first, plan[0][1], now, "seoul/rental_history")
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    remote = {key, first, marker(key, "partial"), marker(first, "partial"), marker(second, "failed")}
+    assert realtime.collect_plan("rental_history", now, raw, remote, plan)
+    assert (raw / second).exists() == replace_first

@@ -107,14 +107,26 @@ def local_marker(receipts, output, name, digest):
 
 
 def failed_versions(planned, versions, known):
-    """보완 실패에는 파일이 없으므로 해당 시간대 최초 보정본의 판본에 연결한다."""
-    return {
-        candidate: versions[key]
-        for key, _ in planned
-        if "/backfill/" in key and key in versions and marker(key, "partial") in known
-        for candidate in variants(key)
-        if candidate != key
-    }
+    """실패한 보완 번호는 그 조회를 결정한 부분 보정본들의 판본에만 적용한다."""
+    attempts = {}
+    for key, _ in planned:
+        if "/backfill/" not in key:
+            continue
+        digest = None
+        for candidate in variants(key):
+            if candidate in known:
+                if marker(candidate, "partial") not in known:
+                    break
+                current = versions.get(candidate)
+                # 1차 결과가 있으면 최초 원본과 1차 결과가 모두 같아야 2차 실패를 복원한다.
+                if digest and current:
+                    digest = sha256(f"{digest}:{current}".encode()).hexdigest()
+                else:
+                    digest = current
+            elif digest:
+                # 1차가 파일 없이 실패하면 2차도 동일한 최초 보정본을 기준으로 한다.
+                attempts[candidate] = digest
+    return attempts
 
 
 def exhausted_retries(errors):
@@ -162,8 +174,13 @@ def restore(planned, existing, output, receipts, prior, day):
     versions = {}
     restored, unavailable, legacy = {}, [], []
     for key, _ in planned:
+        local_predecessor = False
         for candidate in variants(key):
+            # Drive의 경로 목록만으로는 로컬 판본에 대한 실패인지 알 수 없다.
+            if local_predecessor:
+                known.discard(marker(candidate, "failed"))
             if (output / candidate).is_file():
+                local_predecessor = True
                 known.add(candidate)
                 # 원격 상태가 있어도 로컬 원본은 별도 판본일 수 있다.
                 for state in ("reported", "partial"):
