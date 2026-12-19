@@ -196,11 +196,41 @@ def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> No
     request.monthly.matching_sources(month, manifest)
 
 
+def _repairable_month_manifest(
+    job: WorkflowRecord, request: WorkflowRequest, month: str, folder: Path
+) -> tuple[str, Path] | None:
+    pin = job.read()["steps"][f"dataset:{month}"].get("created_manifest")
+    manifest = folder / "manifest.json"
+    if (
+        not pin
+        or (request.model_root / job.model_id).exists()
+        or month_folder(request, month) != folder
+        or not manifest.is_file()
+        or checksum(manifest) != pin
+    ):
+        return None
+    return pin, manifest
+
+
 @task(name="월별 학습셋 생성", task_run_name="학습셋 {month}", **IO_TASK)
 def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> None:
     def work() -> tuple[bool, str]:
         folder = month_folder(request, month)
-        result = request.monthly.generate(month)
+        try:
+            result = request.monthly.generate(month)
+        except ValueError:
+            if not folder.exists() or not (
+                repairable := _repairable_month_manifest(job, request, month, folder)
+            ):
+                raise
+            _, manifest = repairable
+            if all(
+                (folder / name).is_file()
+                for name in ("features.parquet", "targets.parquet", "quality.json")
+            ):
+                raise
+            matching_sources(request, month, read_report(manifest, preserve_io=True))
+            return True, "누락된 학습셋 파일 복구 예정"
         if result is None:
             return True, "기존 학습셋의 입력 체크섬 일치"
         features, targets = result
@@ -241,15 +271,10 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
         except (ValueError, FileNotFoundError):
             # Only repair a month created here, with its original manifest intact.
             # A finalized model must keep its original publication checks.
-            pin = job.read()["steps"][f"dataset:{month}"].get("created_manifest")
-            manifest = folder / "manifest.json"
-            if (
-                not pin
-                or (request.model_root / job.model_id).exists()
-                or month_folder(request, month) != folder
-                or checksum(manifest) != pin
-            ):
+            repairable = _repairable_month_manifest(job, request, month, folder)
+            if repairable is None:
                 raise
+            pin, manifest = repairable
             job.boundary()
             original = read_report(manifest, preserve_io=True)
             matching_sources(request, month, original)
@@ -663,11 +688,7 @@ def validate_and_publish(
         if "elevation" in request.features:
             return False, str(folder)
         job.begin_publish()
-        try:
-            return False, str(publish_run(folder, Path(request.drive)))
-        except BaseException:
-            job.update(publishing=False)
-            raise
+        return False, str(publish_run(folder, Path(request.drive)))
 
     output = run_stage(job, "validate", work)
     if job.read()["steps"]["train"]["status"] in {"running", "failed"}:

@@ -948,3 +948,141 @@ def test_windows_read_and_replace(tmp_path, monkeypatch, winerror, failures, att
             else:
                 operation()
             assert len(calls) == attempts
+
+
+def test_uncertain_publish_outcome_never_marks_stopped(tmp_path, monkeypatch):
+    import errno
+    from pathlib import Path
+
+    from test_training_workflow import write_workflow_inputs
+
+    from ai_backend.training import run_history
+
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    req = WorkflowRequest(
+        str(drive),
+        str(tmp_path / "sets"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        True,
+        rounds=2,
+        settings={"num_threads": 1},
+    )
+    job = create_workflow(tmp_path / "jobs", req)
+    request = WorkflowRequest(**job.read()["request"])
+    datasets = {}
+    for month in ("2024-05", "2024-06"):
+        flow.prepare_month.fn(job, request, month)
+        flow.generate_month.fn(job, request, month)
+        datasets[month] = flow.verify_month.fn(job, request, month)
+    flow.train_workflow_model.fn(job, request, datasets)
+
+    published = drive / "models" / "lightgbm" / job.model_id
+    real_publish_dir = run_history.publish_directory
+    real_read_export = run_history.read_run_export
+    stop_attempt_result = []
+
+    def publish_then_lose_ack(source, destination):
+        real_publish_dir(source, destination)
+        raise OSError(errno.EIO, "drive ack lost")
+
+    def fail_drive_reread(folder):
+        if Path(folder) == published:
+            raise OSError(errno.EIO, "drive reread failed")
+        return real_read_export(folder)
+
+    def run_validate_and_try_stop(root, job_id):
+        try:
+            return flow.validate_and_publish.fn(job, request, datasets)
+        except OSError:
+            assert job.read()["publishing"] is True
+            stop_attempt_result.append(job.request_stop(attempt=job.read()["attempt"]))
+            raise
+
+    monkeypatch.setattr(flow, "use_configured_api", lambda: True)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(run_history, "publish_directory", publish_then_lose_ack)
+        scoped.setattr(run_history, "read_run_export", fail_drive_reread)
+        scoped.setattr(flow, "training_workflow", run_validate_and_try_stop)
+        with pytest.raises(RuntimeError, match="drive reread failed"):
+            flow.execute_workflow(job)
+
+    assert stop_attempt_result == [False]
+    assert job.read()["status"] == "failed"
+    assert job.read()["publishing"] is False
+    assert (published / "run.json").is_file()
+    assert real_read_export(published)["info"]["status"] == "FINISHED"
+
+    # Drive가 복구된 뒤 같은 ID로 재개하면 기존 공유본을 대조해 정상 완료된다.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            flow,
+            "training_workflow",
+            lambda root, job_id: flow.validate_and_publish.fn(job, request, datasets),
+        )
+        assert flow.execute_workflow(job) == str(published)
+    assert job.read()["status"] == "completed"
+    assert job.read()["publishing"] is False
+
+
+def test_resume_repairs_deleted_month_file_from_generate_through_verify(tmp_path):
+    from test_training_workflow import write_workflow_inputs
+
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    req = WorkflowRequest(
+        str(drive),
+        str(tmp_path / "sets"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        True,
+    )
+    job = create_workflow(tmp_path / "jobs", req)
+    month = "2024-05"
+    flow.prepare_month.fn(job, req, month)
+    flow.generate_month.fn(job, req, month)
+    original_id = flow.verify_month.fn(job, req, month)
+    folder = flow.month_folder(req, month)
+    targets = folder / "targets.parquet"
+    targets.unlink()
+    assert not targets.exists()
+
+    # 이어 실행 순서(generate_month -> verify_month)로 누락 파일이 복구되고 동일 ID를 유지한다.
+    flow.generate_month.fn(job, req, month)
+    assert flow.verify_month.fn(job, req, month) == original_id
+    assert targets.is_file()
+    assert job.read()["steps"][f"quality:{month}"].get("repaired") is True
+
+    # 다른 실행이 만든 월은 누락 파일이 있어도 복구로 넘기지 않고 차단한다.
+    other = create_workflow(tmp_path / "jobs", req)
+    targets.unlink()
+    with pytest.raises(ValueError, match="누락 파일"):
+        flow.generate_month.fn(other, req, month)
+    assert not targets.exists()
+
+    # 입력이 바뀐 월도 복구로 넘기지 않고 차단한다.
+    stations = drive / "processed/bike/seoul/station/station_weather_grid_snapshots.csv"
+    original_stations = stations.read_bytes()
+    updated_stations = original_stations.replace(b",127", b",128")
+    assert updated_stations != original_stations
+    stations.write_bytes(updated_stations)
+    with pytest.raises(ValueError, match="입력 버전"):
+        flow.generate_month.fn(job, req, month)
+    assert not targets.exists()
+    stations.write_bytes(original_stations)
+
+    # manifest.json이 누락된 월도 복구하지 않고 차단한다.
+    manifest = folder / "manifest.json"
+    manifest.unlink()
+    with pytest.raises(ValueError, match="누락 파일"):
+        flow.generate_month.fn(job, req, month)
