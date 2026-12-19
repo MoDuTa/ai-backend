@@ -365,9 +365,9 @@ def test_training_results_and_button_follow_jobs_across_polls(
     tasks = []
     start_job = job.start
 
-    def track_start(label, train, *, max_minutes):
-        assert max_minutes == 60
-        task = start_job(label, train, max_minutes=max_minutes)
+    def track_start(label, train, *, region, max_minutes):
+        assert region == "seoul"
+        task = start_job(label, train, region=region, max_minutes=max_minutes)
         assert task is not None
         tasks.append(task)
         return task

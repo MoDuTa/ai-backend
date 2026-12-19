@@ -12,6 +12,7 @@ from threadpoolctl import threadpool_limits
 
 from ai_backend.features.data_versions import checksum
 from ai_backend.preprocessing.daejeon_dc_report import write_report
+from ai_backend.preprocessing.daejeon_rental_status import gaps_at_month_end
 from ai_backend.preprocessing.rental_10min import parse_month
 from ai_backend.preprocessing.station_dc import pair_activity
 from ai_backend.preprocessing.tashu_10min import INTERNAL
@@ -47,7 +48,8 @@ def population(trips, manifest, prior):
     if not days.between(prior.start_time, prior.end_time).all():
         raise ValueError(f"{prior} 외 거래 발견")
     valid_days = pd.date_range(prior.start_time, periods=prior.days_in_month)
-    for start, end in manifest["citywide_no_rentals_12h_kst_half_open"]:
+    gaps = gaps_at_month_end(manifest["citywide_no_rentals_12h_kst_half_open"], prior)
+    for start, end in gaps:
         overlap = (valid_days < pd.Timestamp(end)) & (
             valid_days + pd.Timedelta(days=1) > pd.Timestamp(start)
         )
@@ -72,6 +74,19 @@ def validate_history(hourly, trips, months):
     versions = {}
     for month in months:
         entry = hourly["outputs"].get(f"{month}.parquet", {})
+        gaps = trips.get("citywide_no_rentals_12h_kst_half_open", [])
+        period = pd.Period(month, freq="M")
+        cutoff = (period + 1).start_time
+        if "month_end_gaps" in entry:
+            mismatch = entry["month_end_gaps"] != gaps_at_month_end(gaps, period)
+        else:
+            # 구판은 전체 공백을 적용했다. 월말 이후에야 확정된 공백이 겹칠 때만 재생성한다.
+            mismatch = any(
+                cutoff - pd.Timedelta(hours=12) < pd.Timestamp(lo) < cutoff
+                for lo, _ in gaps
+            )
+        if mismatch:
+            raise ValueError(f"{month} 월말 공백 기준 불일치. 판정표와 시간별 집계를 다시 생성하세요.")
         sources = entry.get("trip_checksums")
         if not isinstance(sources, dict) or not sources.get(str(month)):
             raise ValueError(f"{month} 원천 판본 누락. 시간별 집계를 다시 생성하세요.")

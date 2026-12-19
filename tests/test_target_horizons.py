@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from ai_backend.features.build_monthly_dataset import build_monthly_dataset
+from ai_backend.features.monthly_quality import inspect_quality
 from ai_backend.features.registry import RENTAL_COUNTS, STATION_SNAPSHOTS
 from ai_backend.preprocessing.daejeon_targets import build_month
 from ai_backend.training.build_targets import write_targets
@@ -23,6 +24,24 @@ def save(path, records):
     path.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.Table.from_pylist(records), path)
     return path
+
+
+def test_complete_120m_rows_across_batches(tmp_path, monkeypatch):
+    monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", "1")
+    keys = [{"station_no": number, "prediction_at_kst": START} for number in ("1", "2", "3", "4")]
+    features = save(tmp_path / "features.parquet", keys)
+    rows = [{**key, **dict.fromkeys(FULL.target_columns, 0)} for key in keys[:3]]
+    # 네 번째 대여소는 정답과 매칭되는 행이 없는 빈 배치다.
+    rows[1][FULL.target_columns[-1]] = None
+    targets = save(tmp_path / "targets.parquet", rows)
+    with duckdb.connect() as db:
+        report = inspect_quality(
+            db, features, targets, date(2024, 12, 31), date(2025, 1, 1), horizon=FULL
+        )
+    assert report["feature_rows"] == 4
+    assert report["complete_120m_rows"] == 2
+    assert report["matched_target_rows"] == 3
+    assert [entry["count"] for entry in report["target_coverage"].values()] == [3] * 5 + [2]
 
 
 def bucket(at, i, station="1"):

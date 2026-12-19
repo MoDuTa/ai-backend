@@ -23,6 +23,9 @@ from ai_backend.features.dataset_catalog import (
 from ai_backend.features.profile_versions import PRESSURE_FALLBACK
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.features.registry import (
+    DAEJEON_LABELS,
+    DAEJEON_REQUIRED,
+    FEATURE_LABELS,
     HOLIDAY_FILES,
     NEARBY_TRANSIT,
     NEIGHBOR_GROUPS,
@@ -69,16 +72,28 @@ PRESSURE_RELEASE = {
     "fallback": PRESSURE_FALLBACK,
     "lag_minutes": WEATHER_LAG_MINUTES,
 }
-PRESSURE_SQL = f"""
+DAEJEON_PRESSURE_RELEASE = {
+    "station_id": 133, "policy": "hourly_lag", "lag_minutes": WEATHER_LAG_MINUTES
+}
+DAEJEON_WEATHER_VERSION = "observation_hourly_filled_v1"
+
+
+def pressure_sql(station_id: int) -> str:
+    # 서울만 직전 시간의 관측으로 누락을 보완한다.
+    lookback = WEATHER_LOOKBACK_MINUTES if station_id == PRESSURE_RELEASE["station_id"] else WEATHER_LAG_MINUTES
+    return f"""
 SELECT observed_at_kst, sea_level_pressure_hpa
 FROM read_parquet(?)
-WHERE station_id = {PRESSURE_RELEASE["station_id"]}
-  AND observed_at_kst >= ?::DATE - INTERVAL '{WEATHER_LOOKBACK_MINUTES} minutes'
+WHERE station_id = {station_id}
+  AND observed_at_kst >= ?::DATE - INTERVAL '{lookback} minutes'
   AND observed_at_kst < ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
   AND date_trunc('hour', observed_at_kst) = observed_at_kst
   AND pressure_status IN ('normal', 'unflagged')
   AND sea_level_pressure_hpa BETWEEN 900 AND 1100
 """
+
+
+PRESSURE_SQL = pressure_sql(PRESSURE_RELEASE["station_id"])
 
 
 # 교통·행사 매핑과 같이 기준월과 게시 다음 날 중 늦은 날부터 적용합니다.
@@ -154,15 +169,56 @@ class MonthInputs:
     custom: dict[str, CustomFeature] = field(default_factory=dict)
     custom_errors: dict[str, str] = field(default_factory=dict)
     dependencies: dict[str, tuple[Path, ...]] = field(default_factory=dict)
+    region: str = SEOUL
+    extended_targets: bool = False
+
+    @property
+    def can_estimate_targets(self) -> bool:
+        return self.extended_targets and "daejeon_estimates" not in self.custom_errors
+
+    @property
+    def required_labels(self) -> dict[str, str]:
+        return DAEJEON_REQUIRED if self.region == DAEJEON else REQUIRED_LABELS
+
+    @property
+    def feature_labels(self) -> dict[str, str]:
+        if self.region == DAEJEON:
+            return DAEJEON_LABELS
+        return FEATURE_LABELS | {key: recipe.label for key, recipe in self.custom.items()}
 
     @property
     def missing_required(self) -> tuple[str, ...]:
-        return tuple(key for key in REQUIRED_LABELS if key not in self.files)
+        return tuple(key for key in self.required_labels if key not in self.files)
+
+    def select_features(
+        self, requested: tuple[str, ...], *, legacy: bool = False
+    ) -> tuple[str, ...]:
+        """화면과 워크플로우가 같은 지역의 필수 입력과 피처 순서를 사용한다."""
+        labels = self.feature_labels
+        if unknown := set(requested) - labels.keys():
+            raise ValueError(f"지원하지 않는 피처입니다. {', '.join(sorted(unknown))}")
+        if self.missing_required:
+            missing = ", ".join(
+                self._missing_label(key, self.required_labels) for key in self.missing_required
+            )
+            raise ValueError(f"선택한 월의 필수 입력을 사용할 수 없습니다. {missing}")
+        missing_features = [
+            key for key in requested if key not in self.files
+            and not (legacy and key == "precipitation")
+        ]
+        if missing_features:
+            missing = ", ".join(self._missing_label(key, labels) for key in missing_features)
+            raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
+        return tuple(key for key in labels if key in requested and key in self.files)
+
+    def _missing_label(self, key: str, labels: dict[str, str]) -> str:
+        reason = self.custom_errors.get(key)
+        return f"{labels[key]} ({reason})" if reason else labels[key]
 
     def dataset_source_paths(
         self, features: tuple[str, ...], *, include_estimated_zeros: bool = False
     ) -> tuple[Path, ...]:
-        keys = (*REQUIRED_LABELS, "target_evidence", *features)
+        keys = (*self.required_labels, "target_evidence", "station_identity", "prebuilt_release", *features)
         if include_estimated_zeros:
             if "rental_status" not in self.files:
                 raise ValueError(self.custom_errors.get("rental_status", "10분 집계와 판정표를 확인하세요."))
@@ -345,6 +401,7 @@ def find_month_inputs(
     root: Path, month: str, *, custom_keys: tuple[str, ...] | None = None, region: str = SEOUL,
     check_status: bool = True,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
+    target_mode: str | None = None,
 ) -> MonthInputs:
     if not MONTH_PATTERN.fullmatch(month):
         raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
@@ -353,8 +410,24 @@ def find_month_inputs(
     if region == DAEJEON:
         from ai_backend.features.daejeon_monthly import discover
 
-        files, errors = discover(root, start, custom_keys, horizon=horizon)
-        return MonthInputs(start, end, files, custom_errors=errors)
+        files, errors, extended = discover(
+            root, start, custom_keys, horizon=horizon, target_mode=target_mode
+        )
+        inputs = MonthInputs(
+            start, end, files, custom_errors=errors, region=region, extended_targets=extended
+        )
+        if extended:
+            # B·C는 A의 월 경계 실적에 더해 과거 V4 이력이 필요하다.
+            from ai_backend.training.daejeon_targets import policy_inputs
+
+            try:
+                history = policy_inputs(root, inputs, "B")[1:]
+                missing = [path.stem for path in history if not path.is_file()]
+                if missing:
+                    errors["daejeon_estimates"] = f"대전 B·C 10분 실적 누락 월: {', '.join(missing)}"
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                errors["daejeon_estimates"] = f"대전 B·C 10분 실적 확인 실패 · {exc}"
+        return inputs
     if region != SEOUL:
         raise ValueError("이 지역은 월별 학습셋 생성을 지원하지 않습니다.")
     previous_day = start - timedelta(days=1)

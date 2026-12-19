@@ -92,6 +92,60 @@ def test_single_hidden_event_is_removed_from_city_counts():
     assert not seen[0, -4] and masked["V4"][0, -4]
 
 
+@pytest.mark.parametrize("start, visible", [("12:00", False), ("12:10", True)])
+def test_dc_month_end_cutoff_matches_rekey_and_population(tmp_path, start, visible):
+    import duckdb
+
+    from ai_backend.preprocessing import daejeon_dc as dc
+    from ai_backend.preprocessing import daejeon_demand_hourly as hourly
+    from ai_backend.preprocessing.daejeon_rekey import rebuild_hourly
+
+    period = pd.Period("2024-03")
+    months = pd.period_range("2023-12", period, freq="M")
+    ids, entries = {}, {}
+    for m in months:
+        station = "ST0004" if m == period else "ST0003"
+        ids[m] = pd.Series(["A"], index=pd.Index([station], name="station_no"))
+        table = pd.DataFrame({
+            "station_no": station,
+            "bucket_start_kst": pd.date_range(m.end_time.normalize() + pd.Timedelta(hours=19),
+                                               periods=6, freq="10min"),
+            "rental_count": 0, "return_count": 1,
+        })
+        path = tmp_path / f"{m}.parquet"
+        table.to_parquet(path, index=False)
+        entries[str(m)] = {"sha256": checksum(path), "rows": len(table)}
+    tm = {
+        "region": "daejeon", "range": ["2023-12", "2024-03"],
+        "excluded_if_either_station": INTERNAL, "outputs": entries,
+        "citywide_no_rentals_12h_kst_half_open": [[f"2024-03-31 {start}", "2024-04-01 06:00"]],
+    }
+    (tmp_path / "manifest.json").write_text(json.dumps(tm), encoding="utf8")
+    status, regular, rekey = (tmp_path / d for d in ("status", "hours", "rekey"))
+    run(tmp_path, status, "2024-03", "2024-03")
+    report = hourly.run(status, regular, "2024-03", "2024-03")
+    rebuilt = {"outputs": {}}
+    with duckdb.connect() as db:
+        rebuild_hourly(db, ids, tmp_path, rekey, tm, {}, rebuilt, period)
+    for folder, meta in ((regular, report), (rekey, rebuilt)):
+        dc.validate_history(meta, tm, [period])
+        result = pd.read_parquet(folder / "2024-03.parquet")
+        value = result.loc[result.hour_start_kst == "2024-03-31 19:00", "return_count_v4"].item()
+        if visible:
+            assert value == 6
+        else:
+            assert pd.isna(value)
+    population, days = dc.population(tmp_path, tm, period)
+    assert days == (31 if visible else 30)
+    assert population.daily_trips.item() == (6 / 31 if visible else 0)
+    del report["outputs"]["2024-03.parquet"]["month_end_gaps"]
+    if visible:
+        with pytest.raises(ValueError, match="월말 공백"):
+            dc.validate_history(report, tm, [period])
+    else:
+        dc.validate_history(report, tm, [period])
+
+
 def test_monthly_export_excludes_outages_and_preserves_observations(tmp_path):
     entries = {}
     for m in ("2024-01", "2024-02", "2024-03"):
@@ -111,7 +165,7 @@ def test_monthly_export_excludes_outages_and_preserves_observations(tmp_path):
                     pd.DataFrame(
                         {
                             "station_no": "ST0004",
-                            "bucket_start_kst": dates[[2, 4, 6]],
+                            "bucket_start_kst": dates[[2, 4, 77]],
                             "rental_count": 0,
                             "return_count": 1,
                         }
@@ -127,7 +181,7 @@ def test_monthly_export_excludes_outages_and_preserves_observations(tmp_path):
         "excluded_if_either_station": INTERNAL,
         "outputs": entries,
         "citywide_no_rentals_12h_kst_half_open": [
-            ["2024-03-01 00:50", "2024-03-01 01:00"]
+            ["2024-03-01 00:50", "2024-03-01 12:50"]
         ],
     }
     (tmp_path / "manifest.json").write_text(json.dumps(meta), encoding="utf-8")
@@ -139,7 +193,7 @@ def test_monthly_export_excludes_outages_and_preserves_observations(tmp_path):
     assert summary.filled_pct.between(0, 100).all()
     result = pd.read_parquet(output / "2024-03.parquet")
     b = result.loc[result.station_no == "ST0004"].reset_index(drop=True)
-    assert b.status_v3.iloc[2:7].tolist() == [
+    assert b.status_v3.iloc[[2, 3, 4, 5, 77]].tolist() == [
         "observed",
         "estimated_zero",
         "observed",

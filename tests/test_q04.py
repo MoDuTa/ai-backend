@@ -239,8 +239,8 @@ def test_refresh_cannot_remove_active_q04_error_panel(tmp_path, monkeypatch):
     monkeypatch.setattr("ai_backend.ui.q04.ROOT", tmp_path / "local")
     scans = []
 
-    def scan(*args):
-        scans.append(True)
+    def scan(*args, region):
+        scans.append(region)
         return [], 0, {}, {}
 
     monkeypatch.setattr(model_validation, "scan_validation_sources", scan)
@@ -275,7 +275,7 @@ def test_refresh_cannot_remove_active_q04_error_panel(tmp_path, monkeypatch):
             await user.should_see("진행 상황은 모델 목록에서 확인하세요.")
             assert not refresh.enabled
             await reload_models()
-            assert len(scans) == 1 and not panel.is_deleted
+            assert scans == ["seoul"] and not panel.is_deleted
             pending.set_exception(ValueError("입력 누락"))
             await user.should_see("Q04 실패 · 입력 누락")
             assert refresh.enabled

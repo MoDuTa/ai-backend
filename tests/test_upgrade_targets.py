@@ -201,6 +201,8 @@ def test_daejeon_upgrade_uses_split_checked_targets(tmp_path):
         source / "manifest.json",
         {
             "region": "daejeon",
+            "target_horizon_minutes": 60,
+            "target_windows": ["0_30", "30_60"],
             "source_versions": [
                 {"path": prior.relative_to(drive).as_posix(), "sha256": checksum(prior)}
             ],
@@ -219,6 +221,9 @@ def test_daejeon_upgrade_uses_split_checked_targets(tmp_path):
     assert checksum(result / "targets.parquet") == checksum(
         root / MONTH / "targets.parquet"
     )
+    upgraded = read(result / "manifest.json")
+    assert upgraded["target_horizon_minutes"] == 120
+    assert upgraded["target_windows"] == ["0_30", "30_60", "60_120"]
     assert checksum(source / "targets.parquet") == old["outputs"][MONTH]["sha256"]
     meta = root / MONTH / "manifest.json"
     actual = read(meta)

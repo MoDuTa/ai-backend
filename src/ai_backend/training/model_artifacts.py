@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 
 from ai_backend.features.data_versions import checksum
+from ai_backend.features.publish_directory import publish_directory
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
 _SUFFIX = {
@@ -226,7 +227,7 @@ class ModelArtifacts:
 
     def publish(self, destination: Path) -> None:
         # 진행 기록은 MLflow 아티팩트나 팀 공유 폴더에 포함하지 않는다.
-        self.bundle.rename(destination)
+        publish_directory(self.bundle, destination)
         with suppress(OSError):
             (self.folder / "progress.json").unlink(missing_ok=True)
             self.folder.rmdir()

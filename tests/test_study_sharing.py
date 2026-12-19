@@ -55,6 +55,30 @@ def completed(count=2):
     }
 
 
+def test_study_snapshots_are_scoped_to_the_region(tmp_path):
+    from shutil import copytree
+
+    from ai_backend.training.study_sharing import ensure_origin_study
+    from ai_backend.training.tuning_origin import trial_origin
+
+    seoul = completed()
+    daejeon = {**seoul, "region": "daejeon"}
+    uuid = seoul["study_uuid"]
+    first = publish_study(tmp_path, seoul)
+    second = publish_study(tmp_path, daejeon)
+    assert set(list_shared_studies(tmp_path)) == {f"{uuid}/{first}"}
+    assert set(list_shared_studies(tmp_path, region="daejeon")) == {f"{uuid}/{second}"}
+    assert read_shared_study(tmp_path, uuid, second, region="daejeon")["region"] == "daejeon"
+    ensure_origin_study(tmp_path, trial_origin(daejeon, 0), None)
+    copytree(
+        tmp_path / "regions/daejeon/tuning_studies" / uuid / second,
+        tmp_path / "tuning_studies" / uuid / second,
+    )
+    assert set(list_shared_studies(tmp_path)) == {f"{uuid}/{first}"}
+    with pytest.raises(ValueError, match="지역"):
+        read_shared_study(tmp_path, uuid, second)
+
+
 def test_snapshots_are_repeatable_and_remain_available_after_a_resume(tmp_path):
     report = completed()
     with ThreadPoolExecutor(2) as workers:

@@ -10,14 +10,23 @@ import duckdb
 from lightgbm.basic import LightGBMError
 from nicegui import run, ui
 
-from ai_backend.core.paths import RegionPaths
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import (
     output_profiles,
     profile_label,
     shared_training_dir,
 )
+from ai_backend.features.drive_catalog import read_catalog
+from ai_backend.features.regions import (
+    DAEJEON,
+    REGION_LABELS,
+    SEOUL,
+    regional_output,
+    shared_artifact_dir,
+)
+from ai_backend.training import daejeon_policy
 from ai_backend.training.evaluate_model_c import (
+    allowed_evaluation_month,
     evaluate_saved_model,
     evaluation_months,
     model_selection_months,
@@ -41,28 +50,29 @@ from ai_backend.ui.training_job import EvaluationJob
 
 
 def scan_validation_sources(
-    models_dir: Path, output_dir: Path, drive: Path | None
+    models_dir: Path, output_dir: Path, drive: Path | None, *, region: str = SEOUL
 ) -> tuple:
-    runs, unavailable = list_model_runs(models_dir, drive)
+    runs, unavailable = list_model_runs(models_dir, drive, region=region)
     names = model_labels(runs)
-    roots = {str(output_dir): ("설정 학습셋 폴더", output_profiles(output_dir))}
+    local = regional_output(output_dir, region)
+    roots = {str(local): ("설정 학습셋 폴더", output_profiles(local, region=region))}
     if drive is not None:
-        shared = shared_training_dir(drive)
+        shared = shared_training_dir(drive, region)
         if shared.is_dir():
-            if output_dir.resolve() == shared.resolve():
+            if local.resolve() == shared.resolve():
                 roots.clear()
             roots[str(shared)] = (
                 "공유 Drive 학습셋",
-                output_profiles(shared, shared=True),
+                output_profiles(shared, shared=True, region=region),
             )
     for horizon in {item.horizon for item in runs if item.horizon.max_minutes != 60}:
         for base, label, is_shared in [(output_dir, "설정 학습셋 폴더", False)] + (
-            [(shared_training_dir(drive), "공유 Drive 학습셋", True)] if drive else []
+            [(shared_training_dir(drive, region), "공유 Drive 학습셋", True)] if drive else []
         ):
-            folder = horizon.dataset_root(base)
+            folder = horizon.dataset_root(base) if is_shared else regional_output(horizon.dataset_root(base), region)
             roots[str(folder)] = (
                 f"{label} · {horizon.max_minutes}분",
-                output_profiles(folder, shared=is_shared),
+                output_profiles(folder, shared=is_shared, region=region),
             )
     reports = {
         saved_key(item): (f"{names[item.identity]} · {item.source}", report)
@@ -88,6 +98,8 @@ def validation_workspace(
     get_drive: Callable[[], Path | None],
     operator: Operator,
     *,
+    region: str = SEOUL,
+
     evaluation: EvaluationJob | None = None,
     load_settings: Callable[[ModelRun], None] | None = None,
     open_tuning_origin: Callable[[dict], Awaitable[None]] | None = None,
@@ -178,7 +190,7 @@ def validation_workspace(
                         "w-full text-left break-all"
                     ).mark(f"select-{item.identity}")
                     ui.label(
-                        f"{item.operator.label} · {item.source} · {profile_label(item.profile, labels)}"
+                        f"{item.operator.label} · {item.source} · {profile_label(item.profile, labels, region=item.region)}"
                     ).classes("subtle px-3 pb-1")
 
     def change_operator() -> None:
@@ -203,6 +215,8 @@ def validation_workspace(
                 ui.label("목록에서 검증할 모델을 선택하세요.").classes("subtle")
                 return
             ui.label(f"실행 제목 · {item.title}").classes("font-bold break-all")
+            if item.region == DAEJEON:
+                ui.label(f"정답 정책 · {daejeon_policy.label(item.manifest.get('target_basis'))}")
             if item.description:
                 ui.label("실행 설명").classes("subtle")
                 ui.label(item.description).classes(
@@ -210,7 +224,8 @@ def validation_workspace(
                 ).style("overflow-wrap: anywhere").mark("model-description")
             ui.label(f"실행자 · {item.operator.label}").classes("text-sm break-all")
             ui.label(
-                f"{ALGORITHMS[item.algorithm]} · {item.source} · {profile_label(item.profile, labels)}"
+                f"{ALGORITHMS[item.algorithm]} · {item.source} · "
+                f"{profile_label(item.profile, labels, region=item.region)}"
             )
             if created := item.manifest.get("created_at_kst"):
                 ui.label(f"생성 시각 · {created}").classes("subtle")
@@ -302,12 +317,8 @@ def validation_workspace(
                 for path, (label, profiles) in dataset_roots.items()
                 if Path(path)
                 in {
-                    item.horizon.dataset_root(base)
-                    for base in (
-                        [output_dir, shared_training_dir(get_drive())]
-                        if get_drive()
-                        else [output_dir]
-                    )
+                    regional_output(item.horizon.dataset_root(output_dir), region),
+                    *([item.horizon.dataset_root(shared_training_dir(get_drive(),region))] if get_drive() else []),
                 }
             }
             choices = {path: label for path, (label, months) in roots.items() if months}
@@ -351,6 +362,7 @@ def validation_workspace(
             with ui.row().classes("w-full gap-2"):
                 start = (
                     ui.select([], label="검증 시작 월")
+                    .mark("evaluation-start-month")
                     .props("outlined dense")
                     .classes("flex-1 min-w-[130px]")
                 )
@@ -380,8 +392,20 @@ def validation_workspace(
             )
             bar.set_visibility(False)
 
+        def available_months() -> tuple[str, ...]:
+            return tuple(
+                month
+                for month in roots.get(location.value, ("", ()))[1]
+                if allowed_evaluation_month(region, month, kind.value)
+            )
+
         def can_evaluate() -> bool:
-            available = roots.get(location.value, ("", ()))[1]
+            available = available_months()
+            if region == DAEJEON and not available:
+                range_note.set_text(
+                    "대전 재검증은 2025-07~12, 독립 테스트는 2026-01~06 학습셋이 필요합니다."
+                )
+                return False
             if kind.value == "independent_test":
                 if not selection_months:
                     range_note.set_text(
@@ -399,6 +423,8 @@ def validation_workspace(
                     return False
             else:
                 guidance = "일반 재검증에서는 학습 종료 이후의 기존 검증 월을 다시 평가할 수 있습니다."
+            if region == DAEJEON:
+                guidance = "대전 재검증은 2025-07~12, 독립 테스트는 2026-01~06입니다. 대여·반납 오차를 평가합니다."
             if not (start.value and end.value):
                 range_note.set_text(guidance)
                 return False
@@ -422,7 +448,7 @@ def validation_workspace(
             )
 
         def choose_months() -> None:
-            options = roots.get(location.value, ("", ()))[1]
+            options = available_months()
             if kind.value == "independent_test":
                 prior = selection_months
                 options = tuple(
@@ -435,6 +461,8 @@ def validation_workspace(
                 previous = tuple(
                     month for month in item.validation_months if month in options
                 )
+                if region == DAEJEON and not previous:
+                    previous = options[:1]
             start.set_options(list(options), value=previous[0] if previous else None)
             end.set_options(list(options), value=previous[-1] if previous else None)
             update_button()
@@ -562,12 +590,13 @@ def validation_workspace(
         summary.set_text("모델 목록 확인 중…")
         try:
             scanned = await run.io_bound(
-                scan_validation_sources,
-                models_dir,
-                output_dir,
-                drive,
+                scan_validation_sources, models_dir, output_dir, drive, region=region
             )
-            scanned_labels = await run.io_bound(custom_labels, drive)
+            catalog = await run.io_bound(read_catalog, drive, region)
+            scanned_labels = catalog.labels() | await run.io_bound(
+                custom_labels, drive, region=region
+            )
+            shared = shared_artifact_dir(drive, "models", region) if drive else None
             models, unavailable, dataset_roots, stored = scanned
             labels = scanned_labels
         except (OSError, ValueError) as exc:
@@ -584,12 +613,14 @@ def validation_workspace(
                 (item for item in models if item.folder == selected.folder), None
             )
         detail_text = (
-            f"공유 폴더 · {RegionPaths(drive).models}"
+            f"공유 폴더 · {shared}"
             if drive
             else "공유 Drive 경로는 데이터 목록·생성 탭에서 설정하세요."
         )
         skipped = f" · 확인이 필요한 실행 {unavailable}개" if unavailable else ""
-        summary.set_text(f"조회된 모델 {len(models)}개{skipped} · {detail_text}")
+        summary.set_text(
+            f"{REGION_LABELS[region]} · 조회된 모델 {len(models)}개{skipped} · {detail_text}"
+        )
         options = {"all": "전체 실행자"}
         for item in models:
             options.setdefault(operator_key(item), item.operator.label)
@@ -600,16 +631,17 @@ def validation_workspace(
         draw_list()
         draw_detail()
         fixed.clear()
-        with fixed:
-            q04_panel(
-                models,
-                dataset_roots,
-                get_drive,
-                evaluation,
-                operator,
-                can_start=lambda: not (scanning or busy),
-                on_busy_change=set_q04_busy,
-            )
+        if region == SEOUL:
+            with fixed:
+                q04_panel(
+                    models,
+                    dataset_roots,
+                    get_drive,
+                    evaluation,
+                    operator,
+                    can_start=lambda: not (scanning or busy),
+                    on_busy_change=set_q04_busy,
+                )
         draw_results(saved_key(selected) if selected else None)
 
     last_running = None

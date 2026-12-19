@@ -8,17 +8,18 @@ from optuna import Study
 from optuna.exceptions import OptunaError
 from sqlalchemy.exc import SQLAlchemyError
 
+from ai_backend.features.regions import SEOUL, regional_output
 from ai_backend.training.tune_model_c import study_summary
 from ai_backend.training.tuning_storage import load_local_study, local_study_database
 
 
-def list_local_studies(storage_dir: Path) -> list[str]:
+def list_local_studies(storage_dir: Path, *, region: str = SEOUL) -> list[str]:
     """List published DBs newest first without opening a connection for each study."""
     items = []
     try:
-        for folder in storage_dir.iterdir():
+        for folder in regional_output(storage_dir, region).iterdir():
             try:
-                stat = local_study_database(storage_dir, folder.name).stat()
+                stat = local_study_database(storage_dir, folder.name, region=region).stat()
             except (FileNotFoundError, NotADirectoryError, PermissionError, ValueError):
                 continue
             if S_ISREG(stat.st_mode):
@@ -33,10 +34,11 @@ def list_local_studies(storage_dir: Path) -> list[str]:
 class StudyReader:
     """Reuse the Optuna reader while allowing another process to finish new trials."""
 
-    def __init__(self, storage_dir: Path, study_name: str):
+    def __init__(self, storage_dir: Path, study_name: str, *, region: str = SEOUL):
         self.storage_dir = storage_dir
         self.study_name = study_name
-        self.database = local_study_database(storage_dir, study_name)
+        self.region = region
+        self.database = local_study_database(storage_dir, study_name, region=region)
         self._study: Study | None = None
         self._identity: tuple[int, int] | None = None
         self._lock = Lock()
@@ -56,7 +58,9 @@ class StudyReader:
             try:
                 identity = (stat.st_dev, stat.st_ino)
                 if self._study is None or self._identity != identity:
-                    self._study = load_local_study(self.storage_dir, self.study_name)
+                    self._study = load_local_study(
+                        self.storage_dir, self.study_name, region=self.region
+                    )
                     self._identity = identity
                 # Optuna refreshes unfinished/new trials and caches terminal trial rows.
                 report = study_summary(self._study)

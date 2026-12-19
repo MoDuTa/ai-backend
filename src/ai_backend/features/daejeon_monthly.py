@@ -5,12 +5,17 @@ from datetime import timedelta
 
 import duckdb
 
+from ai_backend.features.daejeon_context import discover_context, stage_context
+from ai_backend.features.daejeon_periods import split
 from ai_backend.features.data_versions import checksum
+from ai_backend.features.monthly_context import write_station_batches
+from ai_backend.features.monthly_inputs import WEATHER_LAG_MINUTES
 from ai_backend.features.monthly_quality import check_keys, read_report
 from ai_backend.features.neighbor_usage import neighbor_join
 from ai_backend.features.regions import DAEJEON
 from ai_backend.features.registry import (
     CATALOG_SOURCES,
+    DAEJEON_PROFILE_SOURCE,
     DAEJEON_SOURCES,
     GROUP_OUTPUT_COLUMNS,
     NEIGHBOR_GROUPS,
@@ -47,7 +52,64 @@ def mapping(record, key):
     raise ValueError(f"대전 manifest의 {key} 항목을 확인하세요.")
 
 
-def target_files(root, month, horizon: PredictionHorizon):
+def identity_version(root, month, station_meta, station_info):
+    table = source_path(root, "station_identity", month)
+    receipt = table.with_name("manifest.json")
+    release = table.parent.parent / "station_rekey_v1" / "manifest.json"
+    # 두 폴더가 모두 없는 이전 자료만 종전 방식으로 사용할 수 있다.
+    if not table.parent.exists() and not release.parent.exists():
+        return (), {}
+    return (table, receipt, release), validate_identity(
+        table, receipt, release, month, station_meta, station_info
+    )
+
+
+def identity_snapshot(paths, hashes, scratch, month, station_meta):
+    copies = []
+    for source, expected in zip(paths, hashes, strict=True):
+        copy = scratch / source.parent.name / source.name
+        copy.parent.mkdir(exist_ok=True)
+        shutil.copyfile(source, copy)
+        if checksum(copy) != expected:
+            raise ValueError("대전 내부 ID 입력이 생성 중 변경됐습니다.")
+        copies.append(copy)
+    validate_identity(*copies, month, station_meta, manifest(station_meta))
+    return tuple(copies)
+
+
+def validate_identity(table, receipt, release, month, station_meta, station_info):
+    info = manifest(receipt)
+    report = manifest(release)
+    digest = checksum(table)
+    if (
+        report.get("version") != "station_rekey_v1"
+        or report.get("identity_sha256") != digest
+        or mapping(mapping(info, "outputs"), table.name).get("sha256") != digest
+        or info.get("source_manifest_sha256") != checksum(station_meta)
+        or info.get("source_sha256")
+        != mapping(mapping(station_info, "outputs"), "monthly/monthly.parquet").get("sha256")
+        or mapping(report, "trip_checksums") != mapping(station_info, "trip_checksums")
+        or month not in report["trip_checksums"]
+    ):
+        raise ValueError("대전 내부 ID·기준판·재정제본 판본이 다릅니다.")
+    return mapping(report, "outputs")
+
+
+def corrected(path, version, outputs):
+    if not version:
+        return path
+    folder = version[-1].parent
+    relative = path.relative_to(folder.parent)
+    if relative.as_posix() not in outputs:
+        return path
+    replacement = folder / relative
+    for item in (replacement, replacement.with_name("manifest.json")):
+        if outputs.get(item.relative_to(folder).as_posix()) != checksum(item):
+            raise ValueError(f"대전 내부 ID 보정본의 체크섬 불일치 · {relative}")
+    return replacement
+
+
+def target_path(root, month, horizon: PredictionHorizon):
     targets = source_path(root, "targets", month)
     if horizon != DEFAULT_HORIZON:
         # 기존 model_c_recorded_v1은 그대로 사용하고 확장 정답은 별도 폴더에서 읽는다.
@@ -57,6 +119,11 @@ def target_files(root, month, horizon: PredictionHorizon):
             / month
             / targets.name
         )
+    return targets
+
+
+def target_files(root, month, horizon: PredictionHorizon):
+    targets = target_path(root, month, horizon)
     target_meta = targets.with_name("manifest.json")
     if not targets.is_file() or not target_meta.is_file():
         raise FileNotFoundError(
@@ -70,27 +137,102 @@ def target_files(root, month, horizon: PredictionHorizon):
     return targets, target_meta
 
 
+def validate_prebuilt(release, month, version, digest):
+    """월별 표와 명세가 함께 바뀌어도 최상위 발행 기록의 판본을 따른다."""
+    report = manifest(release)
+    identity = checksum(version[0]) if version else None
+    if report.get("identity_sha256") != identity:
+        raise ValueError("타슈 확장 정답과 내부 ID의 판본이 다릅니다.")
+    if not digest or mapping(mapping(report, "outputs"), month).get("sha256") != digest:
+        raise ValueError(f"{month} 타슈 확장 정답과 최상위 manifest의 체크섬이 다릅니다.")
+    return report
+
+
+def recorded_months(period, last):
+    """같은 분할 안에서는 월말 정답에 다음 달 실기록도 필요하다."""
+    if period < last and split(str(period)) == split(str(period + 1)):
+        return (period, period + 1)
+    return (period,)
+
+
+def augmentation_available(root, month, base):
+    """60분 정답과 월 경계까지 필요한 실적이 모두 있어야 증강할 수 있다."""
+    import pandas as pd
+
+    if not base.is_file() or not base.with_name("manifest.json").is_file():
+        return False
+    path = source_path(root, "rentals", month)
+    receipt = path.with_name("manifest.json")
+    if not path.is_file() or not receipt.is_file():
+        return False
+    first, last = map(pd.Period, manifest(receipt)["range"])
+    period = pd.Period(month)
+    return first < period <= last and all(
+        path.with_name(f"{m}.parquet").is_file() for m in recorded_months(period, last)
+    )
+
+
 def discover(
-    root, start, requested=None, *, horizon: PredictionHorizon = DEFAULT_HORIZON
+    root, start, requested=None, *, horizon: PredictionHorizon = DEFAULT_HORIZON,
+    target_mode: str | None = None,
 ):
     month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
     files, errors = {}, {}
+    extended = False
     stations = source_path(root, "monthly_stations", month)
     station_meta = stations.parent.parent / "manifest.json"
+    targets = source_path(root, "targets", month)
     try:
         if not stations.is_file() or not station_meta.is_file():
             raise ValueError("타슈 전월 기준판 또는 manifest가 없습니다.")
         station_info = manifest(station_meta)
         if not mapping(station_info, "trip_checksums").get(prior):
             raise ValueError("타슈 전월 기준판의 거래 판본이 없습니다.")
+        version, outputs = identity_version(root, month, station_meta, station_info)
+        if version:
+            files["station_identity"] = version
         files["stations"] = (stations, station_meta)
     except (OSError, ValueError) as exc:
         errors["stations"] = errors["srtm_elevation"] = str(exc)
+        return files, errors, extended
     try:
-        files["rentals"] = target_files(root, month, horizon)
-    except (OSError, ValueError) as exc:
+        # 보정 대상으로 지정된 달은 보정본이 없을 때 원래 번호의 정답을 대신 쓰지 않는다.
+        base = targets
+        if target_mode != "prebuilt" and version:
+            if targets.relative_to(version[-1].parent.parent).as_posix() in outputs:
+                base = source_path(root, "id_targets", month)
+            try:
+                extended = augmentation_available(root, month, base)
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                # 30·60분 A는 10분 실적을 읽지 않는다. 증강 오류로 기준 정답을 숨기지 않는다.
+                if horizon.max_minutes == 120 or target_mode == "augmented":
+                    raise
+                errors["daejeon_estimates"] = str(exc)
+        if target_mode == "augmented" and not extended:
+            raise ValueError(f"{month} 기존 증강 정답의 60분 기준 정답 또는 10분 실적이 없습니다.")
+        if version and (horizon.max_minutes != 120 or extended):
+            # 내부 ID 보정본은 첫 60분을 고정하고, 마지막 구간은 같은 판본의 실적으로 생성한다.
+            targets = corrected(targets, version, outputs)
+        else:
+            targets, meta = target_files(root, month, horizon)
+            if horizon.max_minutes == 120:
+                release = targets.parent.parent / "manifest.json"
+                validate_prebuilt(release, month, version, manifest(meta).get("sha256"))
+                files["prebuilt_release"] = (release,)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
         errors["rentals"] = str(exc)
+        return files, errors, extended
+    target_meta = targets.with_name("manifest.json")
+    if targets.is_file() and target_meta.is_file():
+        try:
+            if manifest(target_meta).get("gap_policy") != "within_split":
+                raise ValueError("타슈 정답을 분할별 공백 기준으로 다시 생성하세요.")
+            files["rentals"] = (targets, target_meta)
+        except (OSError, ValueError) as exc:
+            errors["rentals"] = str(exc)
+    discover_context(root, start, requested, files, errors, station_info,
+                     source_path(root, DAEJEON_PROFILE_SOURCE, month))
     # 고도는 이웃의 최근 이용량 파일이 없는 월에도 독립적으로 사용할 수 있다.
     if "stations" in files and (requested is None or "srtm_elevation" in requested):
         table, tile = (
@@ -111,11 +253,13 @@ def discover(
             files["srtm_elevation"] = paths
     # 세 방법은 직전 실적을 공유한다. 한 매핑이 빠져도 다른 방법은 선택할 수 있다.
     groups = [k for k in NEIGHBOR_GROUPS if requested is None or k in requested]
-    if not groups:
-        return files, errors
+    want_recent = requested is None or "recent_usage" in requested
+    if not groups and not want_recent:
+        return files, errors, extended
     recent = source_path(root, "recent", month)
-    common = (recent, recent.with_name("manifest.json"))
     try:
+        recent = corrected(recent, version, outputs)
+        common = (recent, recent.with_name("manifest.json"))
         if "stations" not in files or "rentals" not in files:
             raise ValueError("최근 이용량의 기준판·정답 판본을 확인할 수 없습니다.")
         target_info = manifest(files["rentals"][1])
@@ -130,12 +274,17 @@ def discover(
             )
     except (OSError, ValueError, duckdb.Error) as exc:
         errors.update(dict.fromkeys(groups, str(exc)))
-        return files, errors
+        if want_recent:
+            errors["recent_usage"] = str(exc)
+        return files, errors, extended
+    if want_recent:
+        files["recent_usage"] = common
     for key in groups:
         _, source = DAEJEON_SOURCES[key]
         edges = source_path(root, source, month)
-        paths = (*common, edges, edges.with_name("manifest.json"))
         try:
+            edges = corrected(edges, version, outputs)
+            paths = (*common, edges, edges.with_name("manifest.json"))
             with duckdb.connect() as db:
                 db.execute(
                     """CREATE TEMP TABLE stations AS SELECT station_no FROM read_parquet(?)
@@ -148,7 +297,7 @@ def discover(
             errors[key] = str(exc)
         else:
             files[key] = paths
-    return files, errors
+    return files, errors, extended
 
 
 def stage_elevation(db, station_paths, paths, start):
@@ -418,12 +567,14 @@ def stage_map(db, paths, key, start, usage, stations):
         stage_sd_od(db, paths[2], start, key, info)
 
 
-def stage_neighbors(db, inputs, selected, stations, target_info):
-    common = inputs.files[selected[0]][:2]
+def stage_recent(db, inputs, selected, stations, target_info):
+    common = inputs.files[selected[0] if selected else "recent_usage"][:2]
     usage = check_usage(db, common, inputs.start, inputs.end, stations, target_info)
     db.execute(
         "CREATE TEMP TABLE recent_counts AS FROM read_parquet(?)", [str(common[0])]
     )
+    if not selected:
+        return usage
     for key in selected:
         stage_map(db, inputs.files[key], key, inputs.start, usage, stations)
     db.execute(
@@ -431,28 +582,47 @@ def stage_neighbors(db, inputs, selected, stations, target_info):
         SELECT s.station_no, s.snapshot_month, d::DATE AS day FROM stations s
         CROSS JOIN range(?::DATE,?::DATE,INTERVAL '1 day') AS days(d)""",
         [inputs.start, inputs.end],
-    )
+    ).fetchall()
+    return usage
 
 
-def _station_snapshot(paths, hashes, scratch):
+def target_snapshot(root, month, paths, release, hashes, scratch):
+    """발견 후 바뀐 보정 대상과 보정 파일 두 개를 고정된 릴리스 기준으로 거부한다."""
+    original = source_path(root, "targets", month)
+    corrected_path = source_path(root, "id_targets", month)
+    folder = source_path(root, "station_identity", month).parent.parent / "station_rekey_v1"
+    outputs = mapping(manifest(release), "outputs")
+    corrected_key = corrected_path.relative_to(folder).as_posix()
+    if corrected_key not in outputs and paths[0] == original:
+        return paths
+    if paths[0] != corrected_path or any(
+        outputs.get(p.relative_to(folder).as_posix()) != digest
+        for p, digest in zip(paths, hashes, strict=True)
+    ):
+        raise ValueError("대전 내부 ID 보정 정답과 릴리스의 체크섬 불일치")
+    return _station_snapshot(paths, hashes, scratch, label="보정 정답")
+
+
+def _station_snapshot(paths, hashes, scratch, *, label="대여소 기준판"):
     """게시 중 교체됐다가 복원되는 원본 대신 출처와 해시가 같은 사본만 읽는다."""
     table, metadata = paths
     pending = metadata.parent / PENDING
     if pending.exists():
-        raise ValueError("대전 대여소 기준판을 게시 중입니다. 완료 후 다시 실행하세요.")
+        raise ValueError(f"대전 {label}을 게시 중입니다. 완료 후 다시 실행하세요.")
     scratch.mkdir()
     copies = (scratch / table.name, scratch / metadata.name)
     for source, copy in zip(paths, copies, strict=True):
         shutil.copyfile(source, copy)
     if pending.exists() or tuple(checksum(path) for path in copies) != hashes:
         raise ValueError(
-            "대전 대여소 기준판 또는 검증 기록이 변경됐습니다. 다시 실행하세요."
+            f"대전 {label} 또는 검증 기록이 변경됐습니다. 다시 실행하세요."
         )
     return copies
 
 
 def write_features(db, inputs, selected, path, *, station_hashes):
     start, end = inputs.start, inputs.end
+    month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
     station_path, station_meta = _station_snapshot(
         inputs.files["stations"], station_hashes, path.parent / "station-snapshot"
@@ -461,7 +631,8 @@ def write_features(db, inputs, selected, path, *, station_hashes):
     stations = manifest(station_meta)
     target_info = manifest(target_meta)
     if (
-        target_info.get("month") != start.strftime("%Y-%m")
+        target_info.get("month") != month
+        or target_info.get("split", split(month)) != split(month)
         or target_info.get("target_basis") != RECORDED_TARGET_BASIS
         or target_info.get("gap_policy") != "within_split"
         or checksum(targets) != target_info.get("sha256")
@@ -486,30 +657,53 @@ def write_features(db, inputs, selected, path, *, station_hashes):
           AND NOT excluded_from_trips""",
         [str(station_path), prior, start],
     )
-    lo, hi, n, unique = db.execute("""SELECT min(station_no),max(station_no),count(*),
+    n, unique = db.execute("""SELECT count(*),
         count(DISTINCT station_no) FROM stations""").fetchall()[0]
     if not n or n != unique:
         raise ValueError("타슈 전월 기준판이 없거나 대여소 키가 중복됩니다.")
     columns, join = height_column, ""
-    params = [start, end]
+    if "station_identity" in inputs.files:
+        # 기준판은 월 전체를 집계한 사후 자료다. 당월의 새 번호는 다음 달부터 쓴다.
+        table, _, _ = inputs.files["station_identity"]
+        db.execute(
+            """CREATE TEMP TABLE station_ids AS
+            SELECT station_no, model_station_id FROM read_parquet(?)
+            WHERE snapshot_month=? AND available_from_kst=?::TIMESTAMP""",
+            [str(table), prior, start],
+        )
+        count, matched, distinct = db.execute(
+            """SELECT count(*), count(nullif(trim(model_station_id),'')),
+                      count(DISTINCT model_station_id)
+               FROM stations FULL JOIN station_ids USING(station_no)"""
+        ).fetchall()[0]
+        if (count, matched, distinct) != (n, n, n):
+            raise ValueError("대전 전월 기준판과 학습용 대여소 ID가 일대일로 맞지 않습니다.")
+        columns += ", i.model_station_id"
+        join = " JOIN station_ids i ON i.station_no=s.station_no "
     neighbors = tuple(k for k in selected if k in NEIGHBOR_GROUPS)
-    if neighbors:
-        stage_neighbors(db, inputs, neighbors, stations, target_info)
-        for key in neighbors:
-            columns += ", " + ", ".join(
-                f"{key}.{name}" for name in GROUP_OUTPUT_COLUMNS[key]
-            )
-            join += neighbor_join(key)
-            params.extend([lo, hi])
-    db.sql(
-        f"""
+    usage = None
+    if neighbors or "recent_usage" in selected:
+        usage = stage_recent(db, inputs, neighbors, stations, target_info)
+    extra, context, profile = stage_context(db, inputs, selected, stations)
+    columns += extra
+    join += " " + context
+    for key in neighbors:
+        columns += ", " + ", ".join(f"{key}.{name}" for name in GROUP_OUTPUT_COLUMNS[key])
+        join += neighbor_join(key)
+    query = f"""
+        WITH slots AS (
+            SELECT ts AS prediction_at_kst, ts::DATE AS day,
+                   isodow(ts)::UTINYINT AS weekday,
+                   (hour(ts)*6 + minute(ts)//10)::UTINYINT AS slot_10min,
+                   date_trunc('hour', ts) - INTERVAL '{WEATHER_LAG_MINUTES} minutes' AS observation_hour
+            FROM range(?::TIMESTAMP,?::TIMESTAMP,INTERVAL '10 minutes') AS times(ts)
+        )
         SELECT s.station_no,t.prediction_at_kst,s.snapshot_month,s.nx::INTEGER AS nx,
-               s.ny::INTEGER AS ny,isodow(t.prediction_at_kst)::UTINYINT AS weekday,
-               (hour(t.prediction_at_kst)*6+minute(t.prediction_at_kst)//10)::UTINYINT AS slot_10min
+               s.ny::INTEGER AS ny,t.weekday,t.slot_10min
                {columns}
-        FROM stations s CROSS JOIN range(?::TIMESTAMP,?::TIMESTAMP,INTERVAL '10 minutes')
-            AS t(prediction_at_kst) {join}
-        ORDER BY s.station_no,t.prediction_at_kst
-    """,
-        params=params,
-    ).write_parquet(str(path), compression="zstd")
+        FROM stations s CROSS JOIN slots t {join} WHERE true
+    """
+    numbers = db.execute("SELECT station_no FROM stations ORDER BY 1").fetchall()
+    write_station_batches(db, path, numbers, query, [start, end], neighbors,
+                          " ORDER BY s.station_no,t.prediction_at_kst")
+    return profile, usage
