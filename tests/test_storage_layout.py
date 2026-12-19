@@ -101,24 +101,46 @@ def test_local_and_shared_files_use_the_same_boundary(tmp_path):
             store.child(path)
 
 
-def test_remote_drive_api_resolves_seoul_per_artifact():
+@pytest.mark.parametrize("invalid", ["duplicate", "shortcut"])
+def test_remote_drive_api_resolves_seoul_per_artifact(invalid):
+    from ai_backend.drive.auth import DriveError
+    from ai_backend.drive.client import FOLDER
     from ai_backend.drive.training_requests import TrainingStore
 
-    class Store:
-        def _folders(self, parent, pattern):
-            import re
+    def folder(name, key):
+        return {"name": name, "id": key, "mimeType": FOLDER}
 
-            tree = {
-                "drive": {"regions": "r", "models": "old"},
-                "r": {"seoul": "s", "daejeon": "d"},
-                "s": {"training_sets": "datasets", "models": "new"},
-            }
-            return {k: v for k, v in tree[parent].items() if re.fullmatch(pattern, k)}
+    tree = {
+        "drive": [folder("regions", "regions-id"), folder("models", "legacy-models")],
+        "regions-id": [folder("seoul", "seoul-folder")],
+        "seoul-folder": [folder("training_sets", "seoul-datasets"), folder("models", "new-models")],
+    }
+    calls = []
 
+    class Store(TrainingStore):
         root = "drive"
 
-    assert TrainingStore._shared_folder(Store(), "training_sets") == "datasets"
-    assert TrainingStore._shared_folder(Store(), "models") == "old"
+        def _children(self, parent):
+            calls.append(parent)
+            yield from tree[parent]
+
+    store = Store.__new__(Store)
+    assert store._shared_folder("training_sets") == "seoul-datasets"
+    assert calls == ["drive", "regions-id", "seoul-folder"]
+    if invalid == "duplicate":
+        tree["drive"].append(folder("regions", "second-regions"))
+    else:
+        tree["drive"][0]["mimeType"] = "application/vnd.google-apps.shortcut"
+    calls.clear()
+    assert store._shared_folder("models") == "legacy-models"
+    assert calls == ["drive"]
+    with pytest.raises(DriveError):
+        store._shared_folder("training_sets")
+    # 기존 경로 자체가 잘못된 경우 지역 폴더로 우회해서는 안 된다.
+    tree["drive"] = [folder("regions", "regions-id"), folder("models", "legacy-models"),
+                     folder("models", "duplicate-models")]
+    with pytest.raises(DriveError):
+        store._shared_folder("models")
 
 
 @pytest.mark.parametrize("minutes", [30, 60, 120])

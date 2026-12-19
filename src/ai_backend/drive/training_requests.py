@@ -28,8 +28,12 @@ class TrainingStore(JobStore):
     """학습셋 본문을 내려받지 않고 선택 가능한 월과 파일 버전을 확인한다."""
 
     def _folders(self, parent, pattern):
+        return self._checked_folders(self._children(parent), pattern)
+
+    @staticmethod
+    def _checked_folders(items, pattern):
         folders = {}
-        for item in self._children(parent):
+        for item in items:
             name = item["name"]
             if not re.fullmatch(pattern, name):
                 continue
@@ -67,11 +71,14 @@ class TrainingStore(JobStore):
 
     def _shared_folder(self, name):
         # Mirror RegionPaths: a legacy result folder wins until it is moved.
-        roots = self._folders(self.root, f"{name}|regions")
-        if name in roots:
-            return roots[name]
-        if "regions" in roots:
-            area = self._folders(roots["regions"], "seoul").get("seoul")
+        # 한 번 조회한 전체 페이지에서 실제로 선택할 분기만 검증한다.
+        items = [item for item in self._children(self.root) if item["name"] in (name, "regions")]
+        legacy = self._checked_folders(items, re.escape(name))
+        if name in legacy:
+            return legacy[name]
+        regions = self._checked_folders(items, "regions")
+        if "regions" in regions:
+            area = self._folders(regions["regions"], "seoul").get("seoul")
             if area:
                 return self._folders(area, name).get(name)
         return None
