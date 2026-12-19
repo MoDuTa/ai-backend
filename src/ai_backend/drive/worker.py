@@ -23,7 +23,7 @@ from .auth import Client, DriveError
 from .client import Conflict
 from .job_schema import TERMINAL, JobId, Record, Request, Status
 from .job_store import WORKER, folder_version
-from .training_requests import TrainingStore
+from .training_requests import ModelRoot, TrainingStore
 
 LOG = logging.getLogger("moduta.worker")
 DEFAULT_REQUEST_SYNC_TIMEOUT = 600
@@ -43,6 +43,7 @@ class Active(Record):
     run_id: str = Field(pattern=r"^run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}$")
     phase: Literal["claim", "training", "publish", "sync", "failed"] = "claim"
     checksums: dict[str, str] | None = None
+    model_root: ModelRoot | None = Field(default=None, exclude_if=lambda value: value is None)
     error: str = ""
 
 
@@ -240,14 +241,14 @@ class Worker:
             if self.status.progress < 95:
                 self._post("running", 95, "모델과 검증 결과 게시 중")
             try:
-                hashes = worker_model.publish(req, folder, self.drive)
+                hashes, model_root = worker_model.publish(req, folder, self.drive)
             except (ValueError, KeyError, TypeError, FileExistsError):
                 LOG.exception("게시 검증 실패 · %s", self.active.run_id)
                 self._save(
                     "failed", error="게시 검증 실패 · 로컬 실행 기록을 확인하세요."
                 )
             else:
-                self._save("sync", checksums=hashes)
+                self._save("sync", checksums=hashes, model_root=model_root)
         if self.active.phase == "failed":
             self._post("failed", self.status.progress, self.active.error)
             return self._finish()
@@ -258,6 +259,7 @@ class Worker:
             self.active.run_id,
             self.active.checksums,
             req.training.max_minutes,
+            model_root=self.active.model_root,
         ):
             return "sync"
         self._post(

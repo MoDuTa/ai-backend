@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from itertools import batched
+from typing import Literal, get_args
 
 from pydantic import ValidationError
 
@@ -21,6 +22,7 @@ from .client import FOLDER, Conflict
 from .job_schema import MONTH_PATTERN, PROFILE_PATTERN, Request, Training
 from .job_store import WORKER, JobStore, valid_id
 
+ModelRoot = Literal["models", "regions/seoul/models"]
 REQUIRED = ("manifest.json", "features.parquet", "targets.parquet")
 
 
@@ -143,10 +145,19 @@ class TrainingStore(JobStore):
                 raise ValueError(f"{month} 공유 학습셋의 체크섬이 없습니다.")
         return versions
 
-    def published(self, algorithm, run_id, expected, max_minutes=60):
+    def published(
+        self, algorithm, run_id, expected, max_minutes=60, *, model_root: ModelRoot | None = None
+    ):
         """동기화 폴더에 저장한 실행이 팀 Drive API에서도 동일한지 확인한다."""
         base, *parts = PredictionHorizon(max_minutes).model_parts
-        folder = self._shared_folder(base)
+        if model_root is None:
+            # 게시 위치를 기록하지 않은 구버전 복구 파일만 기존 탐색 규칙을 사용한다.
+            folder = self._shared_folder(base)
+        else:
+            if model_root not in get_args(ModelRoot):
+                raise ValueError("모델 게시 위치를 확인하세요.")
+            folder = self.root
+            parts = [*model_root.split("/"), *parts]
         if not folder:
             return False
         for name in (*parts, algorithm, run_id):
