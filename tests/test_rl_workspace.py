@@ -24,6 +24,8 @@ def test_period_and_resume_validation():
         {"policy": "G"},
         {"seed": -1},
         {"steps": 2.5},
+        {"budget": -1},
+        {"budget": 1.1},
         {"completed": 288},
         {"last": DAY - timedelta(days=1)},
     ):
@@ -114,6 +116,7 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
             await user.should_see("28.0%")
             await user.should_see("-1.25")
             assert slot.policy.status.request.policy == "F"
+            assert slot.policy.status.request.budget == 30_000
             assert not next(iter(start.elements)).enabled
             user.find(kind=ui.button, content="저장 후 중단").click()
             for _ in range(50):
@@ -219,7 +222,8 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     monkeypatch.setattr(rl_training, "_inputs", _tiny_inputs)
     settings = mileage_training.PPOSettings(rollout_steps=2, batch_size=2, epochs=1)
     monkeypatch.setattr(mileage_training, "PPOSettings", lambda **kwargs: settings)
-    request = RunRequest("trial", policy, DAY, DAY, 42, 4)
+    budget = 0 if policy == "E" else 150
+    request = RunRequest("trial", policy, DAY, DAY, 42, 4, budget=budget)
     log = []
 
     def report(**row):
@@ -231,6 +235,13 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
         rl_training.train_region(tmp_path, request, report, stop)
     [saved], errors = list_runs()
     assert saved.steps == 2 and not errors
+    assert saved.budget == saved.request(4).budget == budget
+    assert log[-2]["remaining"] == budget
+    assert saved.spec["inputs"]["days"][str(DAY)]["limits"]["show_available"]
+    with pytest.raises(ValueError, match="저장 단계"):
+        rl_training.train_region(
+            tmp_path, replace(saved.request(4), budget=300), report, stop
+        )
     assert saved.policy == policy and saved.days == [str(DAY)]
     assert log[-1]["mean_reward"] == pytest.approx(saved.reward(saved.updates[-1]))
     assert log[-2]["stations"] == 2 and log[-2]["missing"] == 1

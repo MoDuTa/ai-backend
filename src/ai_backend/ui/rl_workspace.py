@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from nicegui import run, ui
 
+from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
 from ai_backend.rebalancing.regions import SEOUL, get_region, supported
 
 from .rl_runs import RunRequest, SavedRun, list_runs
@@ -16,7 +17,7 @@ POLICIES = {"E": "E · 마일리지", "F": "F · 마일리지 + 트럭 개입률
 
 def _integer(value):
     if value is None or not float(value).is_integer():
-        raise ValueError("시드와 목표 단계는 정수로 입력하세요.")
+        raise ValueError("시드, 목표 단계와 예산은 정수로 입력하세요.")
     return int(value)
 
 
@@ -61,6 +62,7 @@ def _details(saved: SavedRun):
         f"시드 {spec['seed']}  ·  수집 {spec['ppo']['rollout_steps']}단계  ·  "
         f"학습률 {spec['ppo']['learning_rate']}  ·  예측기 {spec['predictor_version']}  ·  센터 {spec['mapping_version']}"
     ).classes("subtle")
+    ui.label(saved.budget_label).classes("subtle")
     with ui.expansion("실행 ID와 판본 확인", icon="fingerprint").classes("w-full"):
         for key, value in (
             ("실행", saved.run_id),
@@ -108,6 +110,7 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
                     _integer(seed.value),
                     _integer(steps.value),
                     region=region,
+                    budget=_integer(budget.value),
                 )
         except (ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
@@ -148,7 +151,9 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
                 and not job.stop.is_set()
             )
         )
-        resume.set_enabled(enabled and picker.value in runs)
+        resume.set_enabled(
+            enabled and picker.value in runs and runs[picker.value].budget is not None
+        )
         if not ready:
             message = f"강화학습 환경으로 다시 실행하세요. {INSTALL}"
         elif not get_drive():
@@ -254,7 +259,7 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
         request = status.request
         phase.set_text(status.stage)
         caption.set_text(
-            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  시드 {request.seed}"
+            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  시드 {request.seed}  ·  일 예산 {request.budget:,}P"
         )
         progress.set_value(status.collected / request.steps)
         count.set_text(
@@ -262,6 +267,11 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
         )
         timestamp.set_text(
             f"{status.at} KST"
+            + (
+                f" 구간 종료 잔액 {status.remaining:,}P"
+                if status.remaining is not None
+                else ""
+            )
             if status.at
             else "지역 입력 확인 중"
             if status.running
@@ -309,7 +319,14 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
                     steps = ui.number("목표 단계", value=288, min=1, step=1).props(
                         "outlined dense"
                     )
-                fields = (policy, first, last, seed, steps)
+                    budget = ui.number(
+                        "도시 일 예산 (P)", value=DEFAULT_DAILY_BUDGET, min=0, step=1
+                    ).props("outlined dense")
+                fields = (policy, first, last, seed, steps, budget)
+                ui.label(
+                    "모든 센터가 일 예산을 공유합니다. 잔액이 100P 미만이면 새 지급 제안을 멈춥니다. "
+                    "기본 30,000P는 100P씩 300건을 지급할 수 있는 실험값입니다."
+                ).classes("subtle")
                 ui.label(
                     "10분마다 결정 · 하루 144단계 · 288단계마다 저장 · 마지막 구간도 저장"
                 ).classes("text-sm font-medium")

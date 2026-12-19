@@ -73,6 +73,30 @@ class RangeStatus(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class CityBudget:
+    """결정 직전까지 승인한 금액만 차감한 도시 공통 잔액(P). 개인 원장은 노출하지 않는다."""
+
+    limit: int
+    remaining: int
+    partial: bool = False
+
+    def __post_init__(self):
+        _count(self.limit)
+        _count(self.remaining)
+        if self.remaining > self.limit or type(self.partial) is not bool:
+            raise ValueError("도시 일 예산의 잔액과 부분 승인 설정을 확인하세요.")
+
+    @property
+    def fraction(self) -> float:
+        return self.remaining / self.limit if self.limit else 0.0
+
+    @property
+    def can_offer(self) -> bool:
+        # 현재 정책의 유일한 양수 행동은 100P다.
+        return self.remaining >= (1 if self.partial else 100)
+
+
+@dataclass(frozen=True, slots=True)
 class PolicyInput:
     """예측 또는 재고 기준이 없는 지점은 해당 매핑에서만 생략한다."""
 
@@ -83,8 +107,11 @@ class PolicyInput:
     range_status: Mapping[str, RangeStatus] = field(default_factory=dict)
     # 전체 차량 경로를 확인했을 때에만 방문이 없는 지점의 미기재 잔량을 0으로 읽는다.
     complete_routes: bool = False
+    budget: CityBudget | None = None
 
     def __post_init__(self) -> None:
+        if self.budget is not None and not isinstance(self.budget, CityBudget):
+            raise TypeError("도시 일 예산은 CityBudget으로 지정하세요.")
         if type(self.complete_routes) is not bool:
             raise ValueError("차량 경로 확인 여부는 bool이어야 합니다.")
         for name, expected in (

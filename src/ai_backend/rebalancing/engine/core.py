@@ -8,6 +8,7 @@ from types import MappingProxyType
 from typing import Protocol
 
 from ..contracts import (
+    CityBudget,
     DemandPredictor,
     DispatchPolicy,
     MileagePolicy,
@@ -69,6 +70,7 @@ class StepResult:
     choices: tuple[CitizenChoice, ...] = ()
     payments: tuple[Payment, ...] = ()
     completed_tasks: tuple[TruckTask, ...] = ()
+    closing_budget: CityBudget | None = None
 
     @property
     def approved_points(self) -> int:
@@ -222,6 +224,11 @@ class SimulationEngine:
         return self._balance
 
     @property
+    def budget(self) -> CityBudget | None:
+        """예측을 실행하거나 개인 원장을 복사하지 않고 현재 도시 잔액을 확인한다."""
+        return self._ledger.budget
+
+    @property
     def mileage_state(self) -> MileageState:
         """현재 경계 직전의 승인 이력을 다음 실행에 전달할 때만 복사한다."""
         return self._ledger.snapshot()
@@ -258,6 +265,7 @@ class SimulationEngine:
                 forecasts,
                 full_plan=full_plan,
                 complete_routes=self._vehicles is not None,
+                budget=self.budget,
             )
         return self._observation
 
@@ -351,6 +359,8 @@ class SimulationEngine:
         )
         updated = interval.finish(stop)
         self._balance = self._fleet.measure(updated)
+        # 23:50 구간의 승인 결과는 다음 날 일 한도 초기화 전에 고정한다.
+        closing_budget = self.budget
         self._ledger.advance(stop)
         self._snapshot = updated
         self._observation = None
@@ -364,6 +374,7 @@ class SimulationEngine:
             tuple(choices),
             tuple(payments),
             tuple(completed),
+            closing_budget,
         )
 
     def _interval_events(self, plan, interval, stop, distance):
@@ -385,6 +396,7 @@ class SimulationEngine:
                     {},
                     plan.decision.observation.ranges,
                     complete_routes=True,
+                    budget=self.budget,
                 )
                 vehicles.dispatch(PolicyDecision(observation, {}), checked_at=end)
                 start = end

@@ -9,7 +9,8 @@ from uuid import uuid4
 
 import ortools
 
-from ..engine import CitizenResponse, MileageLimits
+from ..engine import CitizenResponse
+from ..engine.mileage import DEFAULT_DAILY_BUDGET, experiment_limits
 from ..policies import ForecastMileage, NoMileage
 from ..regions import SEOUL, get_region
 from ..version import code_hash
@@ -28,7 +29,7 @@ class Settings:
     minutes: int
     seed: int = 42
     intercept: float = -1.5
-    budget: int = 30000
+    budget: int = DEFAULT_DAILY_BUDGET
     region: str = SEOUL
 
     def __post_init__(self):
@@ -40,9 +41,7 @@ class Settings:
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
             raise ValueError("시드는 0~4,294,967,295 사이의 정수여야 합니다.")
         CitizenResponse(self.seed, self.intercept)
-        if self.budget is None:
-            raise ValueError("일 예산이 필요합니다.")
-        MileageLimits(city_daily=self.budget)
+        experiment_limits(self.budget)
 
     @property
     def label(self):
@@ -51,7 +50,7 @@ class Settings:
             predictor,
             minutes,
             -1.5,
-            30000,
+            DEFAULT_DAILY_BUDGET,
         )
         return f"사용자 설정 ({self.preset} 기반)" if changed else self.preset
 
@@ -132,7 +131,7 @@ def validate_day(
             policy,
             settings.minutes,
             CitizenResponse(settings.seed, settings.intercept),
-            MileageLimits(city_daily=settings.budget),
+            experiment_limits(settings.budget),
         )
         meta = {
             **asdict(settings),

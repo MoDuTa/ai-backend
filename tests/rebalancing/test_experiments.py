@@ -297,6 +297,7 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch):
 
     def simulate(*args, **kwargs):
         assert kwargs["centers"] == 6
+        assert kwargs["limits"].show_available and kwargs["limits"].city_daily == 0
         kwargs["centers"] = 2
         return run(*args, **kwargs)
 

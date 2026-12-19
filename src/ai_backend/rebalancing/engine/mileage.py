@@ -7,9 +7,11 @@ from datetime import datetime
 from hashlib import blake2b, sha256
 from types import MappingProxyType
 
-from ..contracts import Mileage, StationAction
+from ..contracts import CityBudget, Mileage, StationAction
 from ..contracts.state import _count, _identifier
 from .events import EventKind, EventResult, Outcome, _check_time
+
+DEFAULT_DAILY_BUDGET = 30_000  # 서울 학습·검증 실험 가정(P)
 
 
 def policy_points(action: StationAction | None, kind: EventKind) -> int:
@@ -39,6 +41,13 @@ class MileageLimits:
             _count(self.city_daily)
         if type(self.partial) is not bool or type(self.show_available) is not bool:
             raise ValueError("부분 승인과 잔액 표시 여부는 bool로 지정하세요.")
+
+
+def experiment_limits(budget: int) -> MileageLimits:
+    """학습과 검증은 같은 전액 승인·잔액 표시 규칙을 사용한다."""
+    if budget is None:
+        raise ValueError("지역 일 예산을 지정하세요.")
+    return MileageLimits(city_daily=budget, show_available=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +222,13 @@ class MileageLedger:
             if (at.year, at.month) != (self.at.year, self.at.month):
                 self._monthly.clear()
         self.at = at
+
+    @property
+    def budget(self) -> CityBudget | None:
+        limit = self.limits.city_daily
+        if limit is None:
+            return None
+        return CityBudget(limit, limit - self._city, self.limits.partial)
 
     def input_digest(self) -> str:
         """개인별 매핑과 시작 잔액은 파일에 쓰지 않고 재개 조건에만 포함한다."""

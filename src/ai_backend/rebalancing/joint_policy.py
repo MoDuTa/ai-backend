@@ -26,6 +26,9 @@ class ActionSpace(StrEnum):
         mask = np.repeat(city.active[:, None], self.width, axis=1)
         if self is ActionSpace.JOINT:
             mask[city.at_target] = np.arange(9) % 3 == 0
+        if not city.mileage_available:
+            # F의 0~2는 미지급과 트럭 개입률 세 가지의 조합이다.
+            mask[:, 3 if self is ActionSpace.JOINT else 1 :] = False
         mask[:, 0] = True
         return mask.ravel()
 

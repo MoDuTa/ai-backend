@@ -7,6 +7,10 @@ from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
 
+from ai_backend.rebalancing.engine.mileage import (
+    DEFAULT_DAILY_BUDGET,
+    experiment_limits,
+)
 from ai_backend.rebalancing.regions import SEOUL, get_region
 
 
@@ -20,9 +24,11 @@ class RunRequest:
     steps: int
     completed: int = 0
     region: str = SEOUL
+    budget: int = DEFAULT_DAILY_BUDGET
 
     def __post_init__(self):
         get_region(self.region).run_path(self.run_id)
+        experiment_limits(self.budget)
         if self.policy not in ("E", "F") or self.first > self.last:
             raise ValueError("모델과 학습 날짜 순서를 확인하세요.")
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
@@ -57,7 +63,30 @@ class SavedRun:
     def days(self):
         return sorted(self.spec["inputs"]["days"])
 
+    @property
+    def budget(self) -> int | None:
+        days = self.spec["inputs"]["days"]
+        if not isinstance(days, dict):
+            raise TypeError("날짜별 입력 명세가 없습니다.")
+        limits = {day["limits"]["city_daily"] for day in days.values()}
+        if len(limits) != 1:
+            raise ValueError("날짜별 도시 일 예산이 서로 다릅니다.")
+        return limits.pop()
+
+    @property
+    def budget_label(self) -> str:
+        budget = self.budget
+        return (
+            f"일 예산 {budget:,}P"
+            if budget is not None
+            else "일 예산 미설정 · 이전 학습"
+        )
+
     def request(self, target: int) -> RunRequest:
+        if self.budget is None:
+            raise ValueError(
+                "도시 예산 없이 학습한 이전 기록입니다. 새 학습을 시작하세요."
+            )
         request = RunRequest(
             self.run_id,
             self.policy,
@@ -67,6 +96,7 @@ class SavedRun:
             target,
             self.steps,
             self.spec.get("region", SEOUL),
+            self.budget,
         )
         if (
             self.days != [d.isoformat() for d in request.days]
@@ -131,6 +161,8 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
     )
     if saved.policy not in ("E", "F") or not saved.days:
         raise ValueError("지원하지 않는 정책 또는 학습 날짜")
+    if saved.budget is not None:
+        experiment_limits(saved.budget)
     return saved
 
 

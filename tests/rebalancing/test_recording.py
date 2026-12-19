@@ -103,6 +103,8 @@ def test_vehicle_positions_payments_and_distinct_runs(sample, monkeypatch):
         assert positions[0][0] == 0 and positions[-1][0] == 86400
         assert positions == sorted(positions, key=lambda pos: pos[0])
     assert "승인 100/" in restored["caption"]
+    assert "잔액 29,900P" in restored["caption"]
+    assert recording.read_manifest(first)["signature"]["limits"]["show_available"]
     assert "승인 0/" in recording.replay(second)["caption"]
     with gzip.open(
         recording.root() / first / "timeline.jsonl.gz", "rt", encoding="utf8"

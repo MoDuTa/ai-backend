@@ -24,6 +24,7 @@ from ai_backend.rebalancing.engine import (
     SimulationEngine,
     Trip,
 )
+from ai_backend.rebalancing.engine.mileage import experiment_limits
 from ai_backend.rebalancing.evaluation.day import run_day
 
 AT = datetime(2025, 2, 12, tzinfo=timezone(timedelta(hours=9)))
@@ -142,6 +143,47 @@ def test_duplicate_attempts_and_per_event_and_trip_caps():
     other = MileageLedger(AT, ["ride"], opening=MileageState(AT, {}))
     assert other.settle(event(), 301).reason == "event"
     assert not other.snapshot().paid
+
+
+def test_same_interval_stops_offers_and_preserves_first_observation():
+    later = replace(RIDE, trip_id="later", origin="B", start=RIDE.start + M)
+    sim = engine(
+        trips=(RIDE, later),
+        limits=experiment_limits(150),
+        response=CitizenResponse(intercept=100),
+        return_options={"B": [ReturnOption.from_meters("C", 100)]},
+    )
+    opening = sim.observe()
+    assert opening.budget.remaining == 150
+    result = sim.step({"A": RENT, "C": RENT})
+    assert not any(c for c in result.choices if not c.retry)
+    assert opening.budget.remaining == 150 and result.approved_points == 100
+    assert sim.observe().budget.remaining == result.closing_budget.remaining == 50
+    assert not sim.observe().budget.can_offer
+
+
+def test_daily_budget_report_and_kst_reset_with_restored_spending():
+    class Always:
+        def decide(self, observation):
+            return ACTIONS
+
+    sim = engine(monthly=100, daily=100, limits=experiment_limits(250), policy=Always())
+    summary = run_day(sim, mock=False)["mileage"]
+    assert summary["approved_points"] == 100
+    assert summary["budget"] == {
+        "limit": 250,
+        "opening_remaining": 150,
+        "closing_remaining": 50,
+        "utilization": 0.8,
+        "offer_unavailable_at": RIDE.start.isoformat(),
+    }
+    assert sim.budget.remaining == 250
+    zero = run_day(engine(limits=experiment_limits(0), policy=Always()), mock=False)[
+        "mileage"
+    ]
+    assert zero["budget"]["utilization"] is None
+    assert zero["budget"]["offer_unavailable_at"] == AT.isoformat()
+    assert zero["approved_points"] == 0
 
 
 def test_city_budget_is_shared_and_does_not_pay_a_fraction_by_default():

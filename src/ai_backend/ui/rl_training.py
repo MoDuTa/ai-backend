@@ -34,6 +34,7 @@ class Status:
     active: int = 0
     missing: int = 0
     reward: float | None = None
+    remaining: int | None = None
     mean_reward: float | None = None
     loss: float | None = None
 
@@ -104,6 +105,7 @@ def train_region(drive, request, report, stop):
     import torch
 
     from ai_backend.rebalancing.engine import CitizenResponse
+    from ai_backend.rebalancing.engine.mileage import experiment_limits
     from ai_backend.rebalancing.evaluation.fleet import routed_engine
     from ai_backend.rebalancing.gym_env import RebalancingEnv
     from ai_backend.rebalancing.joint_policy import ActionSpace
@@ -141,6 +143,7 @@ def train_region(drive, request, report, stop):
         settings = PPOSettings(**saved.spec["ppo"])
     data, forecasts = _inputs(drive, days, report, region, inputs)
     layout = SlotLayout.union(d.initial for d in data.values())
+    limits = experiment_limits(request.budget)
     report(stage="입력 판본 대조" if request.completed else "관측 통계 준비")
 
     def build(day, seed):
@@ -149,6 +152,7 @@ def train_region(drive, request, report, stop):
             forecasts[day],
             response=CitizenResponse(seed=seed),
             mileage_seed=seed,
+            mileage_limits=limits,
         )[0]
 
     saved_steps = collected = request.completed
@@ -186,6 +190,7 @@ def train_region(drive, request, report, stop):
                     bool(r and r.startswith("missing_")) for r in city.inactive_reason
                 ),
                 reward=result[1] if collected > saved_steps else None,
+                remaining=result[4]["budget_remaining"],
             )
             return result
 

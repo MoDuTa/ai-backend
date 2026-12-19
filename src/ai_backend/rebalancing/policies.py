@@ -27,7 +27,9 @@ class ForecastMileage:
                 or not station.capacity
             ):
                 continue
-            if projection.after_30m < bounds.minimum:
+            if observation.budget is not None and not observation.budget.can_offer:
+                mileage = Mileage.NONE
+            elif projection.after_30m < bounds.minimum:
                 mileage = Mileage.RETURN_100
             elif projection.after_30m > bounds.maximum:
                 mileage = Mileage.RENTAL_100

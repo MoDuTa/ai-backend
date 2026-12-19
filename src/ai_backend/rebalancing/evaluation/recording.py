@@ -298,6 +298,14 @@ def read_replay(key, region=SEOUL):
         f" · {policy['run_id']} ({policy['steps']}단계)" if "run_id" in policy else ""
     )
     dispatch = f"{meta['minutes']}분 배차" if meta["minutes"] else "트럭 없음"
+    budget = report["mileage"].get("budget")
+    budget_label = f"승인 {points:,}/{meta['budget']:,}P"
+    if budget:
+        budget_label += f" · 잔액 {budget['closing_remaining']:,}P"
+        if budget["offer_unavailable_at"]:
+            budget_label += (
+                f" · 지급 가능액 부족 {budget['offer_unavailable_at'][11:19]}"
+            )
     capacity = _return_label(meta)
     if "return_capacity" in report:
         capacity += f" · 거치대 초과 반납 {report['return_capacity']['accepted_above_racks']:,}건"
@@ -312,7 +320,7 @@ def read_replay(key, region=SEOUL):
             "trucks": trucks,
             "offers": [],
             "caption": f"모의 결과 · {meta['day']} · {meta['scenario']} · {dispatch} · {capacity} · 지도 {len(stations):,}/{report['stations']:,}곳 · "
-            f"초기화 {report['coverage']['initialized']:,}곳 · 승인 {points:,}/{meta['budget']:,}P · "
+            f"초기화 {report['coverage']['initialized']:,}곳 · {budget_label} · "
             f"차량 {report['reward']['seoul']['distance_km']:,.1f}km · 시드 {meta['seed']} · 반응 {meta['intercept']} · {model}{policy_label} · {key[:8]}",
         },
     )

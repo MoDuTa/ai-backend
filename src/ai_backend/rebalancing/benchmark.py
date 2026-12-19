@@ -10,6 +10,7 @@ from pathlib import Path
 from time import perf_counter
 
 from .engine import ReturnLimit
+from .engine.mileage import DEFAULT_DAILY_BUDGET, experiment_limits
 from .evaluation.day import STEPS, ratio, run_day, score_hourly
 from .evaluation.dispatch import (
     TRUCK_CAPACITY,
@@ -171,6 +172,9 @@ def main() -> None:
     parser.add_argument("--region", default=SEOUL)
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--mock-centers", type=int)
+    parser.add_argument(
+        "--budget", type=int, help="--compare-policies의 도시 일 예산(P), 기본 30000"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--compare-return-limits",
@@ -191,6 +195,8 @@ def main() -> None:
         "--output", type=Path, help="새 JSON 파일 경로. 생략하면 표준 출력"
     )
     args = parser.parse_args()
+    if args.budget is not None and (not args.compare_policies or args.budget < 0):
+        parser.error("--budget은 --compare-policies와 함께 0 이상으로 지정하세요.")
     if not args.drive_root:
         parser.error("--drive-root 또는 MODUTA_DRIVE_ROOT가 필요합니다.")
     if args.output and args.output.exists():
@@ -213,6 +219,9 @@ def main() -> None:
             adapter.load_day(args.drive_root, args.date, cache),
             adapter.load_average(args.drive_root, args.date),
             centers=centers,
+            limits=experiment_limits(
+                DEFAULT_DAILY_BUDGET if args.budget is None else args.budget
+            ),
             log=_log,
         )
         report["region"] = area.id

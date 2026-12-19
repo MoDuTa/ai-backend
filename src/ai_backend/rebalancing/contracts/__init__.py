@@ -1,6 +1,7 @@
 """시뮬레이션 엔진과 정책 구현체가 공유하는 공개 인터페이스."""
 
 from .decision import (
+    CityBudget,
     Demand,
     InventoryProjection,
     InventoryRange,
@@ -18,6 +19,7 @@ from .state import CenterState, NetworkSnapshot, StationState, Usage
 
 __all__ = [
     "CenterState",
+    "CityBudget",
     "Demand",
     "DemandPredictor",
     "DispatchPolicy",

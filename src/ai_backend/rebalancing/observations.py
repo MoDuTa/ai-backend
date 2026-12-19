@@ -90,6 +90,7 @@ class CityObservation:
     at_target: np.ndarray
     # 고정 슬롯의 결측과 실제 0대를 구분한다. 비활성 행은 배차에도 전달하지 않는다.
     inactive_reason: tuple[str | None, ...]
+    mileage_available: bool = True
 
     def joined(self) -> np.ndarray:
         """센터가 없는 -1 인덱스로 마지막 센터를 잘못 읽지 않는다."""
@@ -221,6 +222,7 @@ def encode_observation(
         (minutes % 120) / 120,
     )
     centers = np.zeros((len(index), len(CENTER_COLUMNS)), dtype=np.float32)
+    budget = observation.budget
     ready = set()
     for center in snapshot.centers:
         trucks = (
@@ -231,8 +233,13 @@ def encode_observation(
         )
         if None in trucks:
             continue
-        # 예산은 현재 외부 요청에서 받지 않는다. 원장과 미래 지급액을 읽지 않는다.
-        centers[index[center.center_id]] = (*time, *trucks, 0, 0)
+        # 모든 센터가 같은 잔여율을 본다. 미제공(0, 0)과 소진(0, 1)을 구분한다.
+        centers[index[center.center_id]] = (
+            *time,
+            *trucks,
+            budget.fraction if budget else 0,
+            budget is not None,
+        )
         ready.add(center.center_id)
 
     n = len(layout.station_ids)
@@ -258,5 +265,13 @@ def encode_observation(
     for array in (stations, centers, center_index, active, at_target):
         array.setflags(write=False)
     return CityObservation(
-        at, layout, stations, centers, center_index, active, at_target, tuple(reasons)
+        at,
+        layout,
+        stations,
+        centers,
+        center_index,
+        active,
+        at_target,
+        tuple(reasons),
+        mileage_available=budget is None or budget.can_offer,
     )

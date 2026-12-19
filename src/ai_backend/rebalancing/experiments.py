@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from .engine import MileageLimits
+from .engine.mileage import experiment_limits
 from .engine.rewards import REWARD_WEIGHTS
 from .evaluation.comparison import compare, summarize_case
 from .evaluation.scenarios import run_cases
@@ -116,9 +116,7 @@ def run_batch(
     inputs = area.inputs()
     if _trial and _trial.region != region:
         raise ValueError("최종 시험 후보 지역이 다릅니다.")
-    limits = MileageLimits(city_daily=budget)
-    if budget is None:
-        raise ValueError("지역 일 예산을 지정하세요.")
+    limits = experiment_limits(budget)
     from .evaluation.holdout import check_unused
     from .policy_checkpoints import _code_hash
 

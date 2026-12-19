@@ -89,6 +89,8 @@ def run_day(
     responses = {kind: Counter() for kind in (EventKind.RENTAL, EventKind.RETURN)}
     mileage = {kind: Counter() for kind in responses}
     limited_by = Counter()
+    opening_budget = engine.budget
+    stopped_at = start.at if opening_budget and not opening_budget.can_offer else None
     midnight = start.at + timedelta(days=1)
     ranges = Counter()
     controls = Counter()
@@ -140,7 +142,12 @@ def run_day(
                 p.after_120m is not None for p in observation.projections.values()
             )
 
+        budget = observation.budget
         for payment in result.payments:
+            if budget and payment.approved and stopped_at is None:
+                budget = replace(budget, remaining=budget.remaining - payment.approved)
+                if not budget.can_offer:
+                    stopped_at = payment.at
             paid = mileage[payment.kind]
             paid["requested_points"] += payment.requested
             paid["approved_points"] += payment.approved
@@ -203,6 +210,22 @@ def run_day(
         raise RuntimeError("다음 날 자정까지 실행하지 못했습니다.")
     if mock and trucks.total() != controls["visits"]:
         raise RuntimeError("모의 배차 요청과 차량 처리 건수가 다릅니다.")
+    approved_points = sum(c["approved_points"] for c in mileage.values())
+    budget_report = None
+    if opening_budget:
+        closing = result.closing_budget
+        if (
+            not closing
+            or opening_budget.remaining - closing.remaining != approved_points
+        ):
+            raise RuntimeError("일 예산 잔액과 마일리지 승인 합계가 일치하지 않습니다.")
+        budget_report = {
+            "limit": opening_budget.limit,
+            "opening_remaining": opening_budget.remaining,
+            "closing_remaining": closing.remaining,
+            "utilization": ratio(closing.limit - closing.remaining, closing.limit),
+            "offer_unavailable_at": stopped_at.isoformat() if stopped_at else None,
+        }
     return {
         "scenario": "mock_dispatch" if mock else "no_truck",
         **({"station_attempts": attempts} if include_stations else {}),
@@ -241,7 +264,8 @@ def run_day(
         "retry": _attempts(retry),
         "mileage": {
             "assumptions": engine.mileage_assumptions,
-            "approved_points": sum(c["approved_points"] for c in mileage.values()),
+            "approved_points": approved_points,
+            "budget": budget_report,
             "limited_by": dict(limited_by),
             **{
                 kind.name.lower(): {

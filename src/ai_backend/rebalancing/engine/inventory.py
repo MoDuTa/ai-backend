@@ -4,6 +4,7 @@ from collections.abc import Callable, Mapping
 from math import ceil, floor, fsum
 
 from ..contracts import (
+    CityBudget,
     InventoryProjection,
     InventoryRange,
     NetworkSnapshot,
@@ -66,6 +67,7 @@ class InventoryPlanner:
         *,
         full_plan: bool,
         complete_routes: bool = False,
+        budget: CityBudget | None = None,
     ) -> PolicyInput:
         operating = (
             self.operating_ranges(snapshot) if self.operating_ranges is not None else {}
@@ -128,4 +130,5 @@ class InventoryPlanner:
             projections,
             status,
             complete_routes=complete_routes,
+            budget=budget,
         )

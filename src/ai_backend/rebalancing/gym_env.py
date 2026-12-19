@@ -168,6 +168,9 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             else city.joined()
         )
         info = self._info(city, blocked)
+        info["budget_remaining"] = (
+            result.closing_budget.remaining if result.closing_budget else None
+        )
         info["decision_active"] = int(current.active.sum())
         info["seoul"] = asdict(result.reward.seoul)
         info["truck_work"] = asdict(TruckWork.from_result(result))

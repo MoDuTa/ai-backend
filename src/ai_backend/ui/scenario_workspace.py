@@ -6,6 +6,7 @@ from threading import Lock
 
 from nicegui import run, ui
 
+from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
 from ai_backend.rebalancing.evaluation.recording import saved_options
 from ai_backend.rebalancing.evaluation.scenarios import PRESETS
 from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
@@ -77,7 +78,7 @@ def scenario_workspace(get_drive, models_dir, open_saved):
         predictor.set_value(source)
         interval.set_value(minutes)
         interval.set_enabled(kind != "F")
-        budget.set_value(30000)
+        budget.set_value(DEFAULT_DAILY_BUDGET)
         response.set_value(-1.5)
         policy.set_visibility(kind in ("E", "F"))
         update_policies()
@@ -137,7 +138,7 @@ def scenario_workspace(get_drive, models_dir, open_saved):
                 policies.clear()
                 for r in runs:
                     policies[r.run_id] = (
-                        f"{r.run_id} · {r.steps:,}단계",
+                        f"{r.run_id} · {r.steps:,}단계 · 학습 {r.budget_label}",
                         r.policy,
                         (r.run_id, r.steps, r.checksum),
                     )
@@ -229,7 +230,7 @@ def scenario_workspace(get_drive, models_dir, open_saved):
                 label="시민 반응 강도",
             ).classes("w-40")
             budget = ui.number(
-                "하루 예산 (P)", value=30000, min=0, precision=0
+                "하루 예산 (P)", value=DEFAULT_DAILY_BUDGET, min=0, precision=0
             ).classes("w-36")
         model = ui.select({}, label="120분 모델 C · 고정 피처").classes("w-full")
         policy = ui.select({}, label="저장 정책 · 로컬 체크포인트").classes("w-full")
