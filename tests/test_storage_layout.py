@@ -248,3 +248,20 @@ def test_migration_never_masks_a_different_checksum():
     assert comparable_sources({new: "a"}) == {old: "a"}
     with pytest.raises(ValueError):
         comparable_sources({old: "a", new: "b"})
+
+
+def test_seoul_calendar_custom_source_only_allows_common_holidays(tmp_path):
+    from pathlib import PurePosixPath
+
+    legacy = PurePosixPath("raw/calendar/holiday/year.csv")
+    common = tmp_path / "common/calendar/holiday/year.csv"
+    common.parent.mkdir(parents=True)
+    common.touch()
+    assert resolve_regional_input(tmp_path, legacy, "seoul") == common
+    for key in ("common/calendar/private.csv", "common/other/year.csv"):
+        with pytest.raises(ValueError):
+            resolve_regional_input(tmp_path, PurePosixPath(key), "seoul")
+    old = tmp_path / legacy
+    old.parent.mkdir(parents=True)
+    old.touch()
+    assert resolve_regional_input(tmp_path, legacy, "seoul") == old

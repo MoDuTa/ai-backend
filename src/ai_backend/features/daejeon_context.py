@@ -23,6 +23,7 @@ from ai_backend.features.registry import (
     HOLIDAY_FILES,
 )
 from ai_backend.preprocessing.publication import PENDING
+from ai_backend.storage.inputs import input_path
 
 PROFILE = DAEJEON_PROFILE
 WEATHER = ("weather", "precipitation")
@@ -149,7 +150,7 @@ def discover_context(root, start, requested, files, errors, stations, profile_pa
             files.update(dict.fromkeys(wanted, paths))
 
     def holidays():
-        path = root / HOLIDAY_FILES.format(year=start.year)
+        path = input_path(root, HOLIDAY_FILES.format(year=start.year))
         rows = holiday_items(path)
         if not rows or not all(
             len(raw := str(item["locdate"])) == 8

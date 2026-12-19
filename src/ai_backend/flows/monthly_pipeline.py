@@ -320,9 +320,9 @@ class MonthlyPipeline:
                     break
                 recorded[name] = item.get("sha256")
             else:
-                if self.region == SEOUL:
-                    current = comparable_sources(current)
-                    recorded = comparable_sources(recorded)
+                # 공휴일은 두 지역 모두 같은 입력이다. 대전 전용 경로는 변환하지 않는다.
+                current = comparable_sources(current)
+                recorded = comparable_sources(recorded)
                 matches = current == recorded
                 receipts = extra or inputs.files.get("prebuilt_release", ())
                 if not matches and receipts:

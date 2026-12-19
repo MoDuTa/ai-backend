@@ -114,6 +114,8 @@ def is_seoul_legacy(parts: tuple[str, ...]) -> bool:
 
 def is_regional_source(relative: PurePosixPath, region: str) -> bool:
     parts = relative.parts
+    if region == SEOUL and parts[:3] == ("common", "calendar", "holiday"):
+        return True
     if parts[:2] == ("regions", region):
         return len(parts) > 2 and (len(parts) == 3 or parts[2] not in NON_DATA_DIRS)
     return region == SEOUL and is_seoul_legacy(parts)
