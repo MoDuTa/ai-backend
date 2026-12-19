@@ -17,14 +17,25 @@ from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import local_data
+from ai_backend.features.daejeon_periods import check_training_periods, split
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.profile_versions import (
     LEGACY_ESTIMATED_SUFFIX,
     LEGACY_ESTIMATED_TARGET_BASIS,
 )
+from ai_backend.features.publish_directory import publish_directory
+from ai_backend.features.regions import (
+    DAEJEON,
+    SEOUL,
+    artifact_region,
+    evaluation_dir,
+    regional_output,
+)
 from ai_backend.features.sharing_policy import NOTICE, input_local_only, run_local_only
 from ai_backend.local_job import local_job
 from ai_backend.scratch import scratch_root
+from ai_backend.training import daejeon_policy
 from ai_backend.training.catboost_adapter import catboost_scoring
 from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
@@ -33,6 +44,7 @@ from ai_backend.training.evaluation_context import (
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_data import (
     CATEGORICAL_NUMBERS,
+    TEXT_CATEGORIES,
     encoded_sql,
     feature_columns,
     install_encoding,
@@ -48,6 +60,10 @@ from ai_backend.training.model_c_metrics import (
     evaluate_months,
     lightgbm_scoring,
     normalize_selection_metric,
+)
+from ai_backend.training.model_c_preparation import (
+    check_month_manifest,
+    model_dataset_dir,
 )
 from ai_backend.training.model_catalog import ALGORITHMS, ModelRun, read_model_run
 from ai_backend.training.random_forest_adapter import random_forest_scoring
@@ -80,7 +96,7 @@ def saved_categories(run: ModelRun) -> tuple[str, ...]:
 
 def _saved_encoding(run: ModelRun) -> dict[str, list[str]]:
     encoding = run.manifest.get("category_values")
-    required = {"station_no", "holiday_name"}.intersection(run.columns)
+    required = set(TEXT_CATEGORIES).intersection(run.columns)
     if (
         not isinstance(encoding, dict)
         or encoding.keys() != required
@@ -200,6 +216,13 @@ def model_selection_months(run: ModelRun) -> tuple[str, ...]:
     return tuple(sorted(set(run.validation_months).union(run.tuning_validation_months)))
 
 
+def allowed_evaluation_month(region: str, month: str, kind: str) -> bool:
+    """타슈의 검증·독립 테스트 기간은 학습 월 선택과 관계없이 고정한다."""
+    if region == SEOUL:
+        return True
+    return split(month) == ("test" if kind == "independent_test" else "validation")
+
+
 def evaluation_months(
     run: ModelRun,
     start: str,
@@ -229,9 +252,18 @@ def evaluation_months(
             raise ValueError(
                 f"독립 테스트 시작 월은 모델 선택에 사용한 마지막 검증 월({reserved[-1]}) 이후여야 합니다."
             )
-    return validation_months(
+    months = validation_months(
         run.training_months, start, end, available | set(run.training_months)
     )
+    if run.region == DAEJEON:
+        check_training_periods(run.training_months, model_selection_months(run))
+        if not all(
+            allowed_evaluation_month(run.region, m, evaluation_kind) for m in months
+        ):
+            raise ValueError(
+                "대전 재검증은 2025-07~12, 독립 테스트는 2026-01~06만 가능합니다."
+            )
+    return months
 
 
 def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
@@ -247,6 +279,7 @@ def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
     snapshot = read_model_run(folder, run.source)
     if (
         snapshot.identity != run.identity
+        or snapshot.manifest.get("target_basis") != run.manifest.get("target_basis")
         or snapshot.validation_months != run.validation_months
         or snapshot.tuning_validation_months != run.tuning_validation_months
         or snapshot.manifest.get("selection_metric")
@@ -288,6 +321,7 @@ def evaluate_saved_model(
     tracking_dir: Path | None = None,
     share_drive: Path | None = None,
 ) -> dict:
+    dataset_dir = model_dataset_dir(dataset_dir, run.region, inventory_dir, rental_dir)
     private = local_data.local_profile(run.profile)
     if private:
         local_data.check_training_paths(
@@ -296,7 +330,7 @@ def evaluate_saved_model(
             tracking_dir or local_tracking_dir(),
             drive=share_drive,
         )
-    sources = output_profiles(dataset_dir).get(run.profile, {})
+    sources = output_profiles(dataset_dir, region=run.region).get(run.profile, {})
     months = evaluation_months(run, start, end, set(sources), evaluation_kind)
     metric = normalize_selection_metric(
         run.manifest.get("selection_metric", "mae")
@@ -318,6 +352,10 @@ def evaluate_saved_model(
     started = datetime.now(timezone(timedelta(hours=9)))
     evaluation_id = f"eval-{started:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     operator = operator if operator is not None else Operator.configured()
+    policy = (
+        daejeon_policy.metadata(run.manifest.get("target_basis"))
+        if run.region == DAEJEON else {}
+    )
     tracking_context = (
         tracked_run(
             tracking_dir or local_tracking_dir(),
@@ -326,7 +364,11 @@ def evaluate_saved_model(
             operator,
             {
                 "algorithm": run.algorithm,
+                "region": run.region,
+                "max_minutes": run.horizon.max_minutes,
+                "model_count": run.horizon.model_count,
                 "profile": run.profile,
+                **policy,
                 "selection_metric": metric,
                 **{
                     key: ",".join(value) if isinstance(value, list) else value
@@ -356,11 +398,28 @@ def evaluate_saved_model(
         scratch = Path(temp)
         model = snapshot_model(run, scratch / "model")
         validation_sources = snapshot_validation_sources(sources, months, scratch)
+        if run.region == SEOUL:
+            # 서울 구형 학습셋은 manifest가 없어도 허용하되 복사 중 지역 변경은 차단한다.
+            for month, (_, targets) in validation_sources.items():
+                path = targets.with_name("manifest.json")
+                if (
+                    path.is_file()
+                    and artifact_region(read_report(path, preserve_io=True)) != SEOUL
+                ):
+                    raise ValueError(f"{month} 학습셋의 지역이 저장 모델과 다릅니다.")
         local_only = run_local_only(model.manifest) or any(
             input_local_only(paths[1].parent, original_folder=sources[month][1].parent)
             for month, paths in validation_sources.items()
         )
-        if evaluation_kind == "independent_test":
+        if run.region == DAEJEON:
+            target_basis = validate_target_basis(validation_sources, months)
+            if (
+                read_target_basis(model.folder / "manifest.json") != target_basis
+            ):
+                raise ValueError(
+                    "대전 모델과 평가 월의 정답 기준이 다릅니다. 같은 정책과 버전을 선택하세요."
+                )
+        elif evaluation_kind == "independent_test":
             target_basis = validate_target_basis(validation_sources, months)
             model_basis = model.manifest.get("target_basis")
             if model_basis is not None and model_basis != target_basis:
@@ -399,8 +458,17 @@ def evaluate_saved_model(
                     content_paths=source,
                 )
             )
+            if run.region == DAEJEON:
+                check_month_manifest(
+                    source[1].with_name("manifest.json"),
+                    month,
+                    run.region,
+                    target_basis,
+                    dataset_reference(inputs[-1])["sha256"],
+                    model.horizon,
+                )
             counts = stage_month(
-                db, source, path, month, cutoff, model.columns, horizon=model.horizon
+                db, source, path, month, cutoff, model.columns, region=run.region, horizon=model.horizon
             )
             observed += sum(counts.values())
         if not observed:
@@ -417,6 +485,8 @@ def evaluate_saved_model(
             ),
             rental_dir=rental_dir,
             drive_root=share_drive,
+            # Drive의 기본 재고·대여 집계 경로는 서울 전용이다.
+            include_inventory=run.region == SEOUL,
             selection_metric=metric,
             horizon=model.horizon,
         )
@@ -432,8 +502,10 @@ def evaluate_saved_model(
                 row.update(dict.fromkeys(row))
         result = {
             "run_id": run.version,
+            "region": run.region,
             "profile": run.profile,
             "target_basis": target_basis,
+            **policy,
             **periods,
             "comparison_context": comparison_context(
                 region=model.manifest.get("region"),
@@ -473,13 +545,14 @@ def evaluate_saved_model(
                 "region": model.manifest.get("region"),
                 "scoring_version": FLOW_SCORING_VERSION,
                 "target_basis": target_basis,
+                **policy,
                 "datasets": [dataset_reference(item) for item in inputs],
             }
             if comparable is not None:
                 manifest["comparison_model"] = comparable
             result["evaluation_id"] = evaluation_id
             result["record_warning"] = store_evaluation(
-                record_to / "evaluations" / identity,
+                evaluation_dir(regional_output(record_to, run.region), identity),
                 manifest,
                 result,
                 tracking,
@@ -516,7 +589,7 @@ def store_evaluation(
         except HISTORY_ERRORS as exc:
             tracking.fail(exc)
             warning = f"MLflow 기록·내보내기 실패 · {redact_user_home(str(exc))}"
-        prepared.rename(destination)
+        publish_directory(prepared, destination)
     if drive is not None and warning is None:
         if manifest.get("local_only"):
             return NOTICE

@@ -80,11 +80,15 @@ def inspect_quality(
         """,
         [str(features)],
     ).fetchall()
+    extended = horizon.max_minutes == 120
     target_columns = horizon.target_columns
     actual = {key for key in pq.read_schema(targets).names if key.startswith("target_")}
     if actual != set(target_columns):
         raise ValueError("최대 예측 시간과 정답 열 구성이 일치하지 않습니다.")
     totals = ", ".join(f"count({quote_column(key)})" for key in target_columns)
+    if extended:
+        complete = " AND ".join(f"{quote_column(key)} IS NOT NULL" for key in target_columns)
+        totals += f", count(*) FILTER (WHERE {complete})"
     any_valid = " OR ".join(
         f"{quote_column(key)} IS NOT NULL" for key in target_columns
     )
@@ -92,7 +96,7 @@ def inspect_quality(
     # 서로 겹치지 않는 피처 범위별로 검사하고 유효 날짜는 합집합으로 구한다.
     matched = 0
     target_days = set()
-    valid_targets = [0] * len(target_columns)
+    valid_targets = [0] * (len(target_columns) + int(extended))
     for low, high in ranges:
         [(count, dates, *counts)] = db.execute(
             f"""
@@ -107,6 +111,7 @@ def inspect_quality(
         target_days.update(dates or [])
         for index, value in enumerate(counts):
             valid_targets[index] += value
+    common = valid_targets.pop() if extended else None
     if not rows or not any(valid_targets):
         raise ValueError("대여소·시각에 연결할 수 있는 유효한 학습 정답이 없습니다.")
     days = {start + timedelta(days=offset) for offset in range((end - start).days)}
@@ -116,6 +121,7 @@ def inspect_quality(
         "stations": stations,
         "target_rows": pq.read_metadata(targets).num_rows,
         "matched_target_rows": matched,
+        **({"complete_120m_rows": common} if extended else {}),
         "missing_feature_days": sorted(
             day.isoformat() for day in days - set(feature_days)
         ),

@@ -19,11 +19,10 @@ from xgboost.core import XGBoostError
 
 from ai_backend.features import local_data
 from ai_backend.features.data_versions import code_version
-from ai_backend.features.dataset_catalog import output_profiles
-from ai_backend.features.regions import SEOUL
+from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.local_job import local_job
+from ai_backend.training.daejeon_policy import metadata as policy_metadata
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
-from ai_backend.training.model_c_data import validation_months
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
     normalize_selection_metric,
@@ -48,6 +47,7 @@ from ai_backend.training.training_settings import (
     load_training_settings,
     training_schema,
 )
+from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_space import TuningSpace, tuning_space_from_config
 from ai_backend.training.tuning_storage import count_budgeted_trials, open_tuning_study
 
@@ -94,6 +94,7 @@ def tune_model_c(
     selection: Selection,
     space: TuningSpace,
     *,
+    region: str = SEOUL,
     n_trials: int = 20,
     selection_metric: str = "mae",
     sampler: str = "tpe",
@@ -127,10 +128,8 @@ def tune_model_c(
     if sampler not in {"random", "tpe"}:
         raise ValueError("Sampler는 tpe 또는 random을 선택하세요.")
     notify = progress if progress is not None else lambda _: None
-    sources = output_profiles(dataset_dir).get(selection.profile, {})
-    training = tuple(sorted(set(selection.training)))
-    validation = validation_months(
-        training, selection.validation_start, selection.validation_end, set(sources)
+    dataset_dir, sources, training, validation = TuningContext(region).inputs(
+        dataset_dir, selection
     )
     horizon = PredictionHorizon(selection.max_minutes)
     bundle_size = horizon.model_count
@@ -144,6 +143,7 @@ def tune_model_c(
         sources,
         training,
         validation,
+        region=region,
         threads=space.fixed_settings[schema.thread_key],
         progress=lambda month: notify(f"{month} 입력 준비"),
         expected_datasets=expected_datasets,
@@ -162,13 +162,14 @@ def tune_model_c(
 
         metadata = {
             **({"local_only": True} if data.local_only else {}),
-            "region": SEOUL,
+            "region": region,
             "profile": selection.profile,
             "algorithm": space.algorithm,
             "training_months": list(training),
             "validation_months": list(validation),
             "datasets": [dataset_reference(item) for item in data.inputs],
             "target_basis": data.target_basis,
+            **(policy_metadata(data.target_basis) if region == DAEJEON else {}),
             "scoring_version": FLOW_SCORING_VERSION,
             "selection_metric": metric,
             "search_space": space.to_dict(),
@@ -295,9 +296,9 @@ def study_summary(study: optuna.Study) -> dict:
 def main() -> None:
     from ai_backend.flows.tuning_pipeline import NoRankedTrials, run_tuning_flow
     from ai_backend.training.study_sharing import publish_study
-    from ai_backend.training.tuning_storage import load_local_study
 
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--study-name", help="새로 만들 Study 이름")
     action.add_argument("--resume", metavar="STUDY", help="저장된 Study를 이어 실행")
@@ -331,6 +332,7 @@ def main() -> None:
         help="이번 탐색의 시간 제한(초). 재개 시 생략하면 저장된 제한을 사용합니다.",
     )
     args = parser.parse_args()
+    context = TuningContext(args.region)
 
     def output(report: dict) -> None:
         if args.share_drive is not None:
@@ -339,11 +341,11 @@ def main() -> None:
 
     try:
         if args.show_study:
-            report = study_summary(load_local_study(args.storage_dir, args.show_study))
+            report = study_summary(context.local(args.storage_dir, args.show_study))
             output(report)
             return
         if args.resume:
-            saved = load_local_study(args.storage_dir, args.resume).user_attrs
+            saved = context.local(args.storage_dir, args.resume).user_attrs
             if not saved.get("validation_months"):
                 raise ValueError("Study의 실행 설정이 아직 저장되지 않았습니다.")
         else:
@@ -378,6 +380,7 @@ def main() -> None:
                 args.dataset_dir,
                 selection,
                 tuning_space_from_config(algorithm, options),
+                region=context.region,
                 storage_dir=args.storage_dir,
                 study_name=name,
                 resume=bool(args.resume),

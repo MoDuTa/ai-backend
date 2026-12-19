@@ -133,7 +133,11 @@ unit = "대여소 × 이용 가능 시각"
 
 서울 기본 등록은 `datasets.toml`을 사용합니다. 대전은 [등록 모듈](src/ai_backend/features/registry.py)에서 `config/daejeon.toml`과 공통 공휴일을 함께 읽습니다. 대전 자료 추가 시 기존 패턴과 한 행의 의미가 같은지 확인하고, 수집·검증 기록은 데이터 표와 분리합니다. 등록한 경로 밖의 새 표는 미등록으로 표시됩니다.
 
-대전 월별 생성은 [대전 처리 모듈](src/ai_backend/features/daejeon_monthly.py)에서 전월 기준판·기록 기반 정답과 독립적으로 선택하는 NASA SRTM 고도·SD·OD·DC 19번을 지원합니다. 고도는 이웃의 직전 이용량 파일 없이도 사용할 수 있어야 합니다. 공유 카탈로그의 그룹을 추가할 때 실제 계산과 화면 선택도 연결하고 `tests/test_daejeon_catalog.py`와 `tests/test_daejeon_monthly_dc.py`로 검증합니다. 대전 출력은 로컬 `data/training_sets/regions/daejeon/`에 분리합니다. 현재 대시보드의 학습·검증과 자동 게시는 서울에서 지원합니다. 지역을 확장할 때는 목록 조회, 월별 생성, 학습, 시뮬레이션 지원 여부를 각각 명시합니다.
+대전 월별 생성은 [대전 처리 모듈](src/ai_backend/features/daejeon_monthly.py)에서 전월 기준판·기록 기반 정답과 독립적으로 선택하는 16개 피처 묶음을 지원합니다. 달력·기상·평소 이용량은 [대전 보조 입력](src/ai_backend/features/daejeon_context.py), 최근 실적과 고도·SD·OD·DC는 대전 처리 모듈을 확인합니다. 대전 피처를 추가할 때 긴 경로용 단축 코드도 dataset_catalog.py에 등록하고 tests/test_daejeon_context.py에서 조합 복원을 검증합니다. 고도는 이웃의 직전 이용량 파일 없이도 사용할 수 있어야 합니다. 공유 카탈로그의 그룹을 추가할 때 실제 계산과 화면 선택도 연결하고 `tests/test_daejeon_catalog.py`와 `tests/test_daejeon_monthly_dc.py`로 검증합니다. 대전 출력은 예측 시간별 학습셋 루트 아래 `regions/daejeon/`에 분리합니다. 학습·성능 검증·워크플로우 탭은 서울과 대전을 지원합니다. 대전 워크플로우는 정제된 타슈 자료에서 시작하며, 요청과 실행 기록에 지역을 유지합니다. 변경 시 tests/test_regional_dashboard.py와 tests/test_regional_workflow.py로 전환·재개·공유 경로를 확인합니다. 대전의 월 선택은 features/daejeon_periods.py를 따르며 지역별 경로와 MLflow 실패 이력은 분리합니다. 지역을 확장할 때는 목록 조회, 월별 생성, 학습, 시뮬레이션 지원 여부를 각각 명시합니다.
+
+대전의 평소 이용량 그룹은 [B 방식 정제](src/ai_backend/preprocessing/daejeon_profile_b.py)를 사용합니다. 정답 선택과 독립적으로 V4를 적용합니다. `profile_quality`는 10분 및 0~30·30~60·60~90·60~120분 구간에 대해 표본 수와 추정 칸 비율을 제공합니다. 신규 B v2 조합의 경로는 `features-dj3-`로 시작합니다. 기존 A 조합과 섞지 않고 월별 manifest의 `rental_profile.basis`와 내부 ID·V4 입력 판본을 검증합니다.
+
+대전 정답 정책은 [정책 정의](src/ai_backend/training/daejeon_policy.py)와 [화면 설명](src/ai_backend/ui/daejeon_policy.py)을 함께 관리합니다. A는 기록 기반, B는 V4 추정 0건 포함, C는 B와 같은 표본에서 추정 구간만 가중치 0.5로 학습합니다. 정답 정책은 모델 C의 예측 시간별 2·4·6개 회귀 타깃과 구별합니다. 추정 칸 수와 가중치는 피처에서 제외하고 검증·테스트에는 가중치를 적용하지 않습니다. 규칙이나 가중치를 바꿀 때는 기존 산출물을 보존하고 정책 버전·저장 경로·실행 이력과 테스트를 함께 갱신합니다. 월별 생성과 Prefect에서 같은 정책을 사용하고 `tests/test_daejeon_target_policies.py`로 모델과 MLflow의 기록을 대조합니다.
 
 ### 3. 의미 단위로 학습 피처 등록하기
 
@@ -246,7 +250,8 @@ feature_id = register_custom_feature(drive, recipe)
 - Optuna 탐색은 [`tune_model_c`](src/ai_backend/training/tune_model_c.py)에서 월별 입력과 데이터 버전을 Study당 한 번 준비합니다. 한 Trial은 공통 설정으로 전체 타깃을 학습하고 검증 월의 대여·반납 지표만 계산합니다. 테스트 월은 탐색에 전달하지 않습니다. 탐색 범위나 조건을 변경하면 [`tuning_space`](src/ai_backend/training/tuning_space.py)가 기존 알고리즘 스키마로 검증하는지, 실제 학습 횟수와 추천 점수가 일치하는지 확인합니다. 실행 방법은 [Optuna CLI](README.md#optuna로-모델-c-공통-설정-탐색)를 참고합니다.
 - Optuna의 실행 중인 Study는 각 PC의 로컬 SQLite에 저장합니다. 재개 시 데이터 버전·평가 지표·탐색 범위를 대조하고, 완료한 Trial과 중단한 시도를 구분합니다. Prefect 재시도와 MLflow 이력 변경을 검증할 때 같은 Study ID의 완료 Trial 수와 부모·자식 실행 수를 함께 확인합니다. 월별 통합 요청의 `--tune-trials`는 1위 Trial의 설정을 후속 모델 학습에 전달합니다.
 - 학습 탭은 `run_tuning_flow`로 탐색을 시작하고 로컬 Study의 Trial 상태로 진행률과 추천 순위를 표시합니다. 추천 설정을 변경할 때는 선택한 Trial의 전체 적용값이 상세 화면, 복사본, 사용자 정의 폼, 최종 모델의 manifest에서 일치하는지 확인합니다.
-- 완료 Study는 Drive의 `tuning_studies/<study_uuid>/<share_digest>/`에서 읽습니다. 재학습 결과에 원본 Study·Trial과 데이터 버전을 연결하고 로컬 MLflow와 공유 모델에서도 같은 출처를 확인합니다. 자세한 팀원 작업 순서는 [두 PC에서 튜닝 결과 공유와 기본 설정 비교](README.md#두-pc에서-튜닝-결과-공유와-기본-설정-비교)를 참고합니다.
+- 튜닝은 [TuningContext](src/ai_backend/training/tuning_context.py)를 거쳐 학습·검증 월, 입력 폴더와 원본 Study를 확인합니다. 재개와 추천 설정 적용 시점에도 같은 지역을 사용합니다. 대전은 2026년 독립 테스트 월을 탐색에 포함하지 않습니다. 변경 후 `tests/test_regional_tuning.py`, `tests/test_regional_dashboard.py`, `tests/test_regional_workflow.py`에서 CLI·화면·자동 재학습을 검증합니다.
+- 완료 Study는 서울의 경우 Drive 루트, 대전의 경우 `regions/daejeon/` 아래의 `tuning_studies/<study_uuid>/<share_digest>/`에서 읽습니다. 재학습 결과에 원본 Study·Trial과 데이터 버전을 연결하고 로컬 MLflow와 공유 모델에서도 같은 출처를 확인합니다. 자세한 팀원 작업 순서는 [두 PC에서 튜닝 결과 공유와 기본 설정 비교](README.md#두-pc에서-튜닝-결과-공유와-기본-설정-비교)를 참고합니다.
 - 기본 설정 대비 튜닝 개선율은 같은 알고리즘과 학습 데이터 조건에서 생성한 두 모델의 같은 독립 테스트 기록으로 계산합니다. 기본 실행 또는 원본 Trial 출처를 확인할 수 없는 경우, 평가 조건이 다른 경우와 기본 점수가 0인 경우를 구분합니다.
 - 손실함수와 모델 선택 지표를 독립적으로 지정합니다. 모델 C의 전체 타깃별 유효 행에서 같은 후처리로 오차를 계산한 뒤 타깃별 점수의 산술평균을 최소화합니다. 선택 지표는 MAE(기본)·MSE·RMSE이며, 타깃 하나라도 표본이 없으면 종합 점수는 `null`입니다.
 - 독립 테스트 월은 실제 학습·모델 선택에 쓰인 모든 월보다 뒤에 두고 새 평가로 기록합니다. 추천 Trial에서 가져온 설정은 최종 학습 조건을 바꿔도 원래 튜닝 검증 월(`tuning_validation_months`)을 최종 검증 월(`validation_months`)과 별도로 보관합니다. 독립 테스트 결과의 MLflow 지표·입력은 `test`로 구분합니다. 공정한 비교에는 월별 평가 데이터 체크섬, 정답·후처리 기준 및 타깃별 표본 수가 필요합니다.

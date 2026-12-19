@@ -10,6 +10,7 @@ import numpy as np
 import pyarrow as pa
 
 from ai_backend.scratch import check_space, scratch_root
+from ai_backend.training.daejeon_policy import WEIGHTED
 from ai_backend.training.model_c_data import BATCH_ROWS, encoded_sql
 from ai_backend.training.model_c_metrics import feature_batch
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
@@ -24,10 +25,19 @@ class TargetData:
     encoding: dict[str, list[str]]
     categorical: list[str]
     horizon: PredictionHorizon = DEFAULT_HORIZON
+    target_basis: str = ""
 
     @property
     def encoded_projection(self) -> tuple[str, str]:
         return encoded_sql(self.columns, self.encoding)
+
+    def weight_sql(self, target: str) -> str:
+        """두 방향은 한 구간의 추정 칸을 공유한다. 검증 SQL에는 사용하지 않는다."""
+        if target not in self.horizon.targets:
+            raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
+        if self.target_basis != WEIGHTED:
+            return ""
+        return ", x.weight_" + target.split("_", 1)[1]
 
     def training_batches(self, target: str) -> pa.RecordBatchReader:
         """Stream encoded features and observed labels for one regression target."""
@@ -35,7 +45,7 @@ class TargetData:
             raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
         fields, joins = self.encoded_projection
         rows = self.db.sql(
-            f"SELECT {fields}, x.target_{target} FROM read_parquet(?) x {joins} "
+            f"SELECT {fields}, x.target_{target}{self.weight_sql(target)} FROM read_parquet(?) x {joins} "
             f"WHERE x.target_{target} IS NOT NULL",
             params=[self.train_files],
         )
@@ -45,6 +55,17 @@ class TargetData:
     def training_matrix(
         self, target: str, *, label_dtype: type = np.float32
     ) -> Iterator[tuple[np.memmap, np.memmap]]:
+        with self.weighted_matrix(target, label_dtype=label_dtype) as (x, y, weights):
+            if weights is not None:
+                raise ValueError(
+                    "대전 C 방식은 가중치가 포함된 학습 행렬을 사용하세요."
+                )
+            yield x, y
+
+    @contextmanager
+    def weighted_matrix(
+        self, target: str, *, label_dtype: type = np.float32
+    ) -> Iterator[tuple[np.memmap, np.memmap, np.memmap | None]]:
         """Stage one target on disk, using the same category codes as validation."""
         if target not in self.horizon.targets:
             raise ValueError(f"지원하지 않는 Model C 정답입니다. {target}")
@@ -56,13 +77,23 @@ class TargetData:
         row_bytes = (
             width * np.dtype(np.float32).itemsize + np.dtype(label_dtype).itemsize
         )
-        check_space(folder, count * row_bytes)
+        weighted = self.target_basis == WEIGHTED
+        check_space(folder, count * (row_bytes + (4 if weighted else 0)))
         # 임시 파일은 타깃마다 닫는다. 여러 달의 배열을 RAM에 한꺼번에 쌓지 않는다.
-        with TemporaryFile(dir=folder) as x_file, TemporaryFile(dir=folder) as y_file:
+        with (
+            TemporaryFile(dir=folder) as x_file,
+            TemporaryFile(dir=folder) as y_file,
+            TemporaryFile(dir=folder) as w_file,
+        ):
             matrix = np.memmap(
                 x_file, mode="w+", dtype=np.float32, shape=(count, width)
             )
             labels = np.memmap(y_file, mode="w+", dtype=label_dtype, shape=(count,))
+            weights = (
+                np.memmap(w_file, mode="w+", dtype=np.float32, shape=(count,))
+                if weighted
+                else None
+            )
             offset = 0
             with self.training_batches(target) as batches:
                 for batch in batches:
@@ -73,7 +104,11 @@ class TargetData:
                     labels[offset:end] = batch.column(width).to_numpy(
                         zero_copy_only=False
                     )
+                    if weights is not None:
+                        weights[offset:end] = batch.column(width + 1).to_numpy(
+                            zero_copy_only=False
+                        )
                     offset = end
             if offset != count:
                 raise ValueError(f"{target} 학습 행 수가 준비 기록과 다릅니다.")
-            yield matrix, labels
+            yield matrix, labels, weights

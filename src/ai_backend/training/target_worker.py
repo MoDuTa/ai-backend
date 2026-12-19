@@ -68,6 +68,7 @@ def main(folder: Path) -> None:
         ) as db,
     ):
         data = TargetData(
+            target_basis=request.get("target_basis", ""),
             db=db,
             columns=tuple(request["feature_columns"]),
             train_files=request["train_files"],

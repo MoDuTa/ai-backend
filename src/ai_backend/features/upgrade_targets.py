@@ -305,6 +305,9 @@ def upgrade_targets(
                     "target_sources": list(hashes),
                 },
             }
+            if region == DAEJEON:
+                metadata["target_horizon_minutes"] = horizon.max_minutes
+                metadata["target_windows"] = [f"{lo}_{hi}" for lo, hi in horizon.intervals]
             for name, data in (("manifest", metadata), ("quality", quality)):
                 (ready / f"{name}.json").write_text(
                     json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False),

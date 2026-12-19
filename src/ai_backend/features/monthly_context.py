@@ -1,11 +1,73 @@
 """Prepare optional context at the granularity used by the monthly feature join."""
 
+from collections import defaultdict
 from datetime import date, timedelta
 from pathlib import Path
 
 import duckdb
+import pyarrow.parquet as pq
 
+from ai_backend.features.dataset_catalog import holiday_items
 from ai_backend.features.monthly_inputs import TRANSIT_HISTORY_DAYS
+
+
+def load_holidays(db: duckdb.DuckDBPyConnection, path: Path) -> None:
+    holiday_days: dict[int, set[str]] = defaultdict(set)
+    for row in holiday_items(path):
+        if row.get("isHoliday") == "Y":
+            holiday_days[int(row["locdate"])].add(row["dateName"])
+    db.execute("CREATE TEMP TABLE holidays(day DATE, name VARCHAR, substitute BOOLEAN)")
+    if holiday_days:
+        db.executemany(
+            "INSERT INTO holidays VALUES (strptime(?, '%Y%m%d')::DATE, ?, ?)",
+            [
+                (
+                    str(key),
+                    ", ".join(sorted(names)),
+                    any("대체" in name for name in names),
+                )
+                for key, names in holiday_days.items()
+            ],
+        )
+
+
+def calendar_columns(selected):
+    columns = []
+    if "month" in selected:
+        columns.append("month(t.day)::UTINYINT AS month_of_year")
+    if "season" in selected:
+        columns.append("""CASE
+            WHEN month(t.day) BETWEEN 3 AND 5 THEN 1
+            WHEN month(t.day) BETWEEN 6 AND 8 THEN 2
+            WHEN month(t.day) BETWEEN 9 AND 11 THEN 3
+            ELSE 4 END::UTINYINT AS season""")
+    if "weekend" in selected:
+        columns.append("isodow(t.day) >= 6 AS is_weekend")
+    return columns
+
+
+def write_station_batches(
+    db, output, numbers, query, query_params, neighbors, order, *, extra_ranges=0
+):
+    """대여소 범위를 이웃 집계와 본문에 동시에 적용해 정렬 메모리를 제한한다."""
+    bound_pairs = 1 + len(neighbors) + extra_ranges
+    batch_size = 100 if bound_pairs > 1 else 400
+    writer = None
+    try:
+        for index in range(0, len(numbers), batch_size):
+            group = numbers[index:index + batch_size]
+            bounds = [group[0][0], group[-1][0]]
+            rows = db.sql(
+                query + " AND s.station_no BETWEEN ? AND ?" + order,
+                params=query_params + bounds * bound_pairs,
+            ).to_arrow_reader(100_000)
+            if writer is None:
+                writer = pq.ParquetWriter(output, rows.schema, compression="zstd")
+            for batch in rows:
+                writer.write_batch(batch)
+    finally:
+        if writer is not None:
+            writer.close()
 
 
 def load_transit(

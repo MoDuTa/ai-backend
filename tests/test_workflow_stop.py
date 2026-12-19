@@ -328,6 +328,7 @@ def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch
     from prefect.testing.utilities import prefect_test_harness
     from test_training_workflow import write_workflow_inputs
 
+    from ai_backend.flows import monthly_pipeline
     from ai_backend.training import model_c_metrics
     from ai_backend.training.model_artifacts import ModelArtifacts
     from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
@@ -380,11 +381,11 @@ def test_prefect_stops_after_dataset_trial_model_and_month(tmp_path, monkeypatch
             raise OSError(errno.EIO, "offline during stop")
 
         with monkeypatch.context() as patch:
-            patch.setattr(flow, "find_month_inputs", offline)
+            patch.setattr(monthly_pipeline, "find_month_inputs", offline)
             assert flow.execute_workflow(job) is None
         assert job.read()["steps"]["prepare:2024-05"]["task_attempt"] == 1
         assert job.read()["status"] == "stopped"
-        stop_after(flow, "build_monthly_dataset")
+        stop_after(monthly_pipeline, "build_monthly_dataset")
         assert job.read()["steps"]["quality:2024-05"]["status"] == "pending"
         stop_after(TuningTracking, "record_trial")
         assert job.read()["steps"]["dataset:2024-05"]["status"] == "reused"
@@ -499,7 +500,9 @@ def test_repair_rejects_source_version_drift_during_rebuild(tmp_path, monkeypatc
     folder = flow.month_folder(req, month)
     (folder / "targets.parquet").write_bytes(b"broken")
 
-    original_build = flow.build_monthly_dataset
+    from ai_backend.flows import monthly_pipeline
+
+    original_build = monthly_pipeline.build_monthly_dataset
 
     def drifted_build(drive_root, out_dir, *args, **kwargs):
         result = original_build(drive_root, out_dir, *args, **kwargs)
@@ -509,7 +512,7 @@ def test_repair_rejects_source_version_drift_during_rebuild(tmp_path, monkeypatc
         rebuilt_manifest.write_text(json.dumps(data), encoding="utf-8")
         return result
 
-    monkeypatch.setattr(flow, "build_monthly_dataset", drifted_build)
+    monkeypatch.setattr(monthly_pipeline, "build_monthly_dataset", drifted_build)
     with pytest.raises(ValueError, match="복구 결과가 원래 학습셋과 다릅니다"):
         flow.verify_month.fn(job, req, month)
     assert (folder / "targets.parquet").read_bytes() == b"broken"

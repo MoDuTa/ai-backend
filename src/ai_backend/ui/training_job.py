@@ -10,6 +10,7 @@ from threading import Lock
 
 from nicegui import background_tasks, run
 
+from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.training.train_model_c import Progress
 
 logger = logging.getLogger(__name__)
@@ -22,10 +23,11 @@ class TrainingStatus:
     progress: Progress
     active_stage: str
     running: bool = True
+    region: str = SEOUL
 
 
 class EvaluationJob:
-    """One independent evaluation slot per local dashboard process."""
+    """One regional evaluation slot shared across dashboard pages."""
 
     def __init__(self):
         self.task: Task | None = None
@@ -69,7 +71,8 @@ class EvaluationJob:
 
 class TrainingJob:
     def __init__(self) -> None:
-        self.evaluation = EvaluationJob()
+        self.evaluations = {area: EvaluationJob() for area in (SEOUL, DAEJEON)}
+        self.evaluation = self.evaluations[SEOUL]
         self.workflow_id: str | None = None
         self._status: TrainingStatus | None = None
         self._lock = Lock()
@@ -115,6 +118,8 @@ class TrainingJob:
         label: str,
         train: Callable[[Callable[[Progress], None]], Path],
         *,
+        region: str = SEOUL,
+
         max_minutes: int = 60,
     ) -> Task[None] | None:
         task = self.start_task(
@@ -127,6 +132,7 @@ class TrainingJob:
                 label,
                 Progress("data", "학습 실행 준비 중", max_minutes=max_minutes),
                 "data",
+                region=region,
             )
         return task
 

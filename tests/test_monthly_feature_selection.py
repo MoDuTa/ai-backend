@@ -2281,7 +2281,7 @@ def test_monthly_dashboard_reports_last_batch_on_failure(work_dir, monkeypatch, 
         batch_progress(BatchProgress(completed, 205, 100))
         raise duckdb.OutOfMemoryException("투입 메모리 부족")
 
-    monkeypatch.setattr("ai_backend.ui.data_workspace.build_monthly_dataset", fail)
+    monkeypatch.setattr("ai_backend.flows.monthly_pipeline.build_monthly_dataset", fail)
 
     def creator():
         region = ui.select({"seoul": "서울"}, value="seoul")

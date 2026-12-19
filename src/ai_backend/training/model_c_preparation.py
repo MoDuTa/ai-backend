@@ -12,14 +12,25 @@ from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import local_data
+from ai_backend.features.daejeon_periods import check_training_periods, split
 from ai_backend.features.data_versions import file_versions
+from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.regions import (
+    DAEJEON,
+    SEOUL,
+    artifact_region,
+    regional_output,
+    training_region,
+)
 from ai_backend.features.sharing_policy import input_local_only, restricted
 from ai_backend.scratch import scratch_root
+from ai_backend.training.daejeon_policy import BASES, LABELS
 from ai_backend.training.model_c_data import (
     CATEGORICAL_NUMBERS,
     feature_columns,
     identifier,
     load_encoding,
+    manifest_target_basis,
     period_cutoffs,
     snapshot_validation_sources,
     stage_month,
@@ -38,9 +49,9 @@ class PreparedModelCData(TargetData):
     staged: dict[str, Path]
     validation_features: dict[str, Path]
     validation_rows: dict[str, int]
-    target_basis: str
     inputs: list[DatasetInput]
     local_only: bool
+    region: str = SEOUL
 
     @cached_property
     def xgboost_categories(self) -> dict[str, list]:
@@ -60,6 +71,55 @@ class PreparedModelCData(TargetData):
             categories[column] = [int(value) for (value,) in values]
         return categories
 
+def model_dataset_dir(
+    root: Path, region: str, inventory_dir: Path | None, rental_dir: Path | None
+) -> Path:
+    """학습과 재검증에서 기본 로컬 루트 또는 직접 선택한 지역 폴더를 받는다."""
+    if region == DAEJEON:
+        if inventory_dir is not None or rental_dir is not None:
+            raise ValueError("대전은 서울 전용 재고·기준 모델 경로를 사용할 수 없습니다.")
+        local = regional_output(root, region)
+        if local.is_dir():
+            return local
+    return root
+
+
+def check_month_manifest(
+    path: Path,
+    month: str,
+    region: str,
+    basis: str,
+    dataset_id: str,
+    horizon: PredictionHorizon = DEFAULT_HORIZON,
+) -> None:
+    """목록 조회 이후 교체된 파일도 실제 결합할 시점에 다시 확인한다."""
+    info = read_report(path, preserve_io=True)
+    if artifact_region(info) != region or info.get("month", month) != month:
+        raise ValueError(f"{month} 학습셋의 지역 또는 월이 요청과 다릅니다.")
+    if manifest_target_basis(info) != basis:
+        raise ValueError(f"{month} 학습셋의 정답 기준이 바뀌었습니다.")
+    if region == SEOUL and (basis in LABELS or "target_policy" in info):
+        raise ValueError(f"{month} 서울 학습셋에 대전 정답 정책이 포함되어 있습니다.")
+    if region == DAEJEON:
+        columns = list(horizon.target_columns)
+        windows = [f"{lo}_{hi}" for lo, hi in horizon.intervals]
+        if (
+            info.get("max_minutes", 60) != horizon.max_minutes
+            or info.get("target_horizon_minutes", horizon.max_minutes) != horizon.max_minutes
+            or info.get("target_columns", columns) != columns
+            or info.get("target_windows", windows) != windows
+        ):
+            raise ValueError(f"{month} 대전 학습셋과 요청한 예측 시간·정답 구간이 다릅니다.")
+        if info.get("dataset_id", dataset_id) != dataset_id:
+            raise ValueError(f"{month} 타슈 학습셋의 체크섬이 기록과 다릅니다.")
+        if (
+            basis not in BASES.values()
+            or info.get("include_estimated_zeros", False) is not (basis in LABELS)
+            or info.get("split", split(month)) != split(month)
+            or info.get("gap_policy", "within_split") != "within_split"
+        ):
+            raise ValueError(f"{month} 대전 분할과 정답 정책을 확인하세요. 기록 기반 A 또는 V4 기반 B·C가 필요합니다.")
+
 
 @contextmanager
 def prepare_model_c_data(
@@ -70,6 +130,8 @@ def prepare_model_c_data(
     validation: tuple[str, ...],
     *,
     threads: int,
+    region: str = SEOUL,
+
     horizon: PredictionHorizon = DEFAULT_HORIZON,
     progress: Callable[[str], None] | None = None,
     expected_datasets: dict[str, str] | None = None,
@@ -79,7 +141,10 @@ def prepare_model_c_data(
         training, validation[0], validation[-1], set(sources)
     ):
         raise ValueError("검증 월은 학습 기간 이후의 연속된 월이어야 합니다.")
+    training_region(region)
     months = (*training, *validation)
+    if region == DAEJEON:
+        check_training_periods(training, validation)
     # 학습 마지막 월과 검증 첫 월이 연속이어도 두 기간은 이어 붙이지 않는다.
     cutoffs = period_cutoffs(training) | period_cutoffs(validation)
     with TemporaryDirectory(prefix="moduta-fit-", dir=scratch_root()) as tmp:
@@ -120,10 +185,10 @@ def prepare_model_c_data(
                     "training" if month in training else "validation",
                     content_paths=snapshots.get(month),
                 )
-                if expected_datasets is not None and (
-                    expected_datasets.get(month) != dataset_reference(version)["sha256"]
-                ):
+                dataset_id = dataset_reference(version)["sha256"]
+                if expected_datasets is not None and expected_datasets.get(month) != dataset_id:
                     raise ValueError(f"품질 확인 이후 {month} 학습셋이 변경됐습니다.")
+                check_month_manifest(files[-1], month, region, target_basis, dataset_id, horizon)
                 inputs.append(version)
                 counts[month] = stage_month(
                     db,
@@ -132,6 +197,8 @@ def prepare_model_c_data(
                     month,
                     cutoffs[month],
                     columns,
+                    region=region,
+
                     horizon=horizon,
                 )
                 if file_versions(files) != versions:
@@ -149,6 +216,8 @@ def prepare_model_c_data(
                 }
 
             yield PreparedModelCData(
+                region=region,
+
                 horizon=horizon,
                 local_only=local_only,
                 db=db,

@@ -664,6 +664,7 @@ def test_workflow_request_round_trip_preserves_legacy_default(tmp_path, minutes)
     )
     job = create_workflow(tmp_path / "jobs", request)
     stored = job.read()["request"]
+    assert {"region", "target_policy", "station_identity"}.isdisjoint(stored)
     if minutes == 60:
         assert "max_minutes" not in stored
     else:
@@ -712,6 +713,7 @@ def test_workflow_checks_resolved_settings_before_reusing_model(
     }
     run = SimpleNamespace(
         manifest=model_manifest,
+        region=request.region,
         algorithm="lightgbm",
         profile=request.profile,
         training_months=("2024-05",),
@@ -741,6 +743,9 @@ def test_workflow_checks_resolved_settings_before_reusing_model(
     with pytest.raises(ValueError, match="요청 설정"):
         training_pipeline.checked_model(job, persisted, datasets)
     assert training_pipeline.checked_model(job, request, datasets).name == job.model_id
+    run.region = "daejeon"
+    with pytest.raises(ValueError, match="지역"):
+        training_pipeline.checked_model(job, request, datasets)
 
 
 def test_workflow_keeps_previous_record_and_cleans_up_on_close_error(
