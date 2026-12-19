@@ -309,7 +309,7 @@ def upgrade_targets(
                 },
             }
             if region == SEOUL:
-                metadata.update(seoul_source_metadata(sources, parent=original))
+                metadata.update(seoul_source_metadata(sources, parent=original, reread=hashes))
             if region == DAEJEON:
                 metadata["target_horizon_minutes"] = horizon.max_minutes
                 metadata["target_windows"] = [f"{lo}_{hi}" for lo, hi in horizon.intervals]

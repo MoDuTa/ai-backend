@@ -55,8 +55,10 @@ def comparable_key(key: str) -> str:
 
 def comparable_sources(hashes: dict[str, str]) -> dict[str, str]:
     """Compare moved Seoul inputs without modifying the stored manifest."""
-    if not isinstance(hashes, dict):
-        raise TypeError("입력 버전 목록을 확인하세요.")
+    if not isinstance(hashes, dict) or any(
+        not isinstance(k, str) or not isinstance(v, str) for k, v in hashes.items()
+    ):
+        raise ValueError("입력 버전 목록을 확인하세요.")
     result = {}
     for key, digest in hashes.items():
         key = comparable_key(key)
@@ -66,7 +68,9 @@ def comparable_sources(hashes: dict[str, str]) -> dict[str, str]:
     return result
 
 
-def seoul_source_metadata(hashes: dict[str, str], *, parent: dict | None = None) -> dict:
+def seoul_source_metadata(
+    hashes: dict[str, str], *, parent: dict | None = None, reread: dict[str, str] | None = None
+) -> dict:
     """월별 공유 명세의 비교 키와 실제로 읽은 위치를 분리한다."""
     parent = parent or {}
     versions = comparable_sources(hashes)
@@ -76,10 +80,17 @@ def seoul_source_metadata(hashes: dict[str, str], *, parent: dict | None = None)
         key = comparable_key(name)
         if key != name:
             locations[key] = name
+    # 정답 확장 시 다시 읽은 입력만 현재 위치로 갱신한다. 복사한 피처의 출처는 유지한다.
+    for name in reread or ():
+        key = comparable_key(name)
+        if key == name:
+            locations.pop(key, None)
+        else:
+            locations[key] = name
     return {
         "source_files": list(dict.fromkeys(comparable_key(p) for p in files)),
         "source_versions": [
             {"path": key, "sha256": digest} for key, digest in versions.items()
         ],
-        **({"source_locations": locations} if locations else {}),
+        **({"source_locations": locations} if locations or "source_locations" in parent else {}),
     }

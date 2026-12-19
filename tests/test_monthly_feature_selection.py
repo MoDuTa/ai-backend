@@ -2386,3 +2386,20 @@ def test_seoul_regional_srtm_uses_legacy_source_keys(work_dir: Path, private):
             publish_monthly_dataset(folder, out, drive)
     else:
         assert publish_monthly_dataset(folder, out, drive).is_dir()
+
+
+def test_malformed_profile_sources_only_disable_profile_features(work_dir: Path):
+    drive = work_dir / "drive"
+    write_fixture(drive)
+    write_rentals(drive, "2024-04")
+    profile = build_profile(drive, "2024-05")
+    assert "commute" in find_month_inputs(drive, "2024-05").files
+    table = pq.read_table(profile)
+    metadata = dict(table.schema.metadata or {})
+    info = json.loads(metadata[b"rental_profile"])
+    metadata[b"rental_profile"] = json.dumps({**info, "sources": []}).encode()
+    pq.write_table(table.replace_schema_metadata(metadata), profile)
+
+    inputs = find_month_inputs(drive, "2024-05")
+    assert "commute" in inputs.custom_errors and "commute" not in inputs.files
+    assert "holidays" in inputs.files
