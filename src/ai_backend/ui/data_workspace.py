@@ -310,6 +310,7 @@ def dataset_workspace(
     *,
     state: TabState | None = None,
     running_region: str | None = None,
+    on_region_selected: Callable[[], None] | None = None,
 ) -> Callable[[], dict | None]:
     ready = False
     path_unknown = False
@@ -1061,6 +1062,8 @@ def dataset_workspace(
 
     async def change_region() -> None:
         if region_field.value != selected_region and not busy:
+            if on_region_selected is not None:
+                on_region_selected()
             await reload_entries()
 
     async def generate_month() -> None:

@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from asyncio import Task, shield
+from copy import copy
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -202,6 +203,21 @@ def dashboard(
     configured = str(drive or "")
     if state and state.string("configured") != configured:
         state.values.clear()
+    initial_status = training_job.status
+    running_region = initial_status.region if initial_status and initial_status.running else None
+    # 실행 화면은 임시로 열고, 저장한 지역의 제목·설정·월 선택은 그대로 둔다.
+    saved_draft = None
+    if state and running_region and state.string("region", running_region) != running_region:
+        saved_draft = state.values
+        view = saved_draft.get("running_view")
+        state = copy(state)
+        if isinstance(view, dict) and view.get("region") == running_region:
+            state.values = view
+        else:
+            state.values = {
+                key: saved_draft[key] for key in ("drive", "max_minutes", "tab") if key in saved_draft
+            }
+            state.values["region"] = running_region
     if state and isinstance(state.values.get("drive"), str):
         drive = Path(state.string("drive")) if state.string("drive") else None
     source_root = drive
@@ -279,6 +295,11 @@ def dashboard(
         if names != profile_picker.options:
             profile_picker.set_options(names, value=selected_profile)
             display_profile = names[selected_profile]
+
+    def select_region() -> None:
+        # 최초 조회나 Drive 장애로 인한 자동 변경은 기존 초안을 폐기하지 않는다.
+        nonlocal saved_draft
+        saved_draft = None
 
     def set_source(
         root: Path | None, region: str, labels: dict[str, str] | None
@@ -366,10 +387,7 @@ def dashboard(
         with ui.element("div").classes("dashboard-actions"):
             ui.label("모델 C").classes("subtle")
             # 재접속하면 진행 중인 지역으로 열고, Drive 조회 시 실제 지역 목록을 확인한다.
-            initial_status = training_job.status
-            initial_region = (
-                initial_status.region if initial_status and initial_status.running else SEOUL
-            )
+            initial_region = running_region or SEOUL
             minutes = (
                 ui.select(
                     horizon_options(),
@@ -885,7 +903,8 @@ def dashboard(
                 set_source,
                 horizon_field=minutes,
                 state=state,
-                running_region=initial_region if initial_status and initial_status.running else None,
+                running_region=running_region,
+                on_region_selected=select_region,
             )
         with (
             ui.tab_panel(training_tab).mark("training-panel"),
@@ -1191,7 +1210,7 @@ def dashboard(
                 inputs = settings.tab_snapshot()
             except ValueError:
                 inputs = {"algorithm": settings.algorithm, "mode": "default"}
-            return dict(
+            values = dict(
                 **catalog,
                 configured=configured,
                 max_minutes=minutes.value,
@@ -1207,6 +1226,9 @@ def dashboard(
                 title=run_title.value,
                 description=run_description.value,
             )
+            if saved_draft is not None:
+                return {**saved_draft, "running_view": values}
+            return values
 
         state.track(snapshot)
 

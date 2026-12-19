@@ -227,6 +227,66 @@ def test_daejeon_tuning_refit_and_region_switch(monthly, tmp_path):
         asyncio.run(tune())
 
 
+@pytest.mark.parametrize(("stored", "running"), [("daejeon", "seoul"), ("seoul", "daejeon")])
+def test_running_region_preserves_other_draft_until_manual_switch(
+    monthly, tmp_path, monkeypatch, stored, running
+):
+    from ai_backend.ui.tab_state import TabState
+    from ai_backend.ui.training_settings_state import TrainingSettingsState
+
+    status = TrainingStatus("실행", Progress("fit", "지역 모델 학습 중"), "fit", region=running)
+    monkeypatch.setattr(TrainingJob, "status", property(lambda self: status))
+    snapshots = []
+    monkeypatch.setattr(TabState, "track", lambda self, callback: snapshots.append(callback))
+    settings = TrainingSettingsState()
+    settings.set_algorithm("random_forest")
+    settings.set_mode("custom")
+    draft = {
+        **settings.tab_snapshot(), "configured": str(monthly.drive), "region": stored,
+        "title": "저장한 제목", "description": "기존 설명", "tab": "training",
+        "max_minutes": 60, "checked": ["2025-06"],
+    }
+
+    async def reopen(saved, *, switch=False):
+        page = partial(dashboard, monthly.drive, monthly.datasets, tmp_path / "models",
+                       state=TabState("test", saved))
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=100)
+            [region] = user.find(kind=ui.select, content="지역").elements
+            [title] = user.find(marker="run-title").elements
+            if status is None:
+                assert region.value == stored and title.value == draft["title"]
+                restored = snapshots[-1]()
+                assert restored["description"] == draft["description"]
+                assert restored["custom"] == draft["custom"]
+                assert "running_view" not in restored
+                return
+            await user.should_see("지역 모델 학습 중", retries=100)
+            assert region.value == running
+            assert title.value == ("임시 제목" if "running_view" in saved else "")
+            with user:
+                title.set_value("임시 제목")
+            snapshot = snapshots[-1]()
+            assert all(snapshot[key] == value for key, value in draft.items())
+            assert snapshot["running_view"]["region"] == running
+            assert snapshot["running_view"]["title"] == "임시 제목"
+            if switch:
+                with user:
+                    region.set_value(stored)
+                await user.should_not_see("지역 모델 학습 중", retries=100)
+                await user.should_see("Drive 연결됨", retries=100)
+                updated = snapshots[-1]()
+                assert updated["region"] == stored and "running_view" not in updated
+                assert updated["algorithm"] == "lightgbm" and not updated["title"]
+            return snapshot
+
+    saved = asyncio.run(reopen(draft))
+    asyncio.run(reopen(saved, switch=True))
+    status = None
+    asyncio.run(reopen(saved))
+
+
 def test_restore_daejeon_draft_and_share_regional_evaluation(monthly, tmp_path, monkeypatch):
     from ai_backend.ui import dashboard as module
     from ai_backend.ui.tab_state import TabState
