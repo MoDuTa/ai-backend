@@ -9,14 +9,17 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from functools import partial
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ai_backend.collection.rental_history import rental_tasks
+from ai_backend.collection import rental_backfill
+from ai_backend.collection.rental_history import NoValidTrips, rental_tasks
 from ai_backend.collection.rows import page_rows
 from ai_backend.collection.sources import (
     KST,
+    MissingApiKey,
+    RetryDeadlineExceeded,
     SourceError,
     daejeon_stations,
     seoul_pages,
@@ -26,6 +29,27 @@ from ai_backend.collection.sources import (
 from ai_backend.collection.time_limit import time_limit
 
 KINDS = ("inventory", "weather", "forecast", "daily", "rental_history")
+
+
+class RentalSummaryExists(FileExistsError):
+    def __init__(self, path):
+        super().__init__(
+            f"대여이력 요약이 이미 있습니다. --summary에 새 파일명을 지정하세요. ({path})"
+        )
+
+
+def _save_rental_summary(path, payload):
+    # 수집 중 다른 실행이 먼저 만든 요약은 보존하고 직접 생성한 부분 파일만 정리한다.
+    try:
+        stream = path.open("x", encoding="utf-8")
+    except FileExistsError as exc:
+        raise RentalSummaryExists(path) from exc
+    try:
+        with stream:
+            stream.write(payload)
+    except OSError:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def latest_base(product, now):
@@ -98,7 +122,7 @@ def tasks(kind, now, grid_file):
                 yield key, partial(weather_pages, product, base, nx, ny)
 
 
-def save_snapshot(path, read, started, source):
+def save_snapshot(path, read, started, source, *, versions=None):
     # 모든 페이지 검증 후에만 최종 경로를 만든다. 실패한 임시 파일은 업로드 대상에서 제외된다.
     pages = read()
     for page_no, page in enumerate(pages, start=1):
@@ -125,7 +149,13 @@ def save_snapshot(path, read, started, source):
     try:
         with gzip.open(temp, "wt", encoding="utf-8") as out:
             json.dump(payload, out, ensure_ascii=False, separators=(",", ":"))
+        if versions is not None:
+            # 다른 실행이 같은 경로를 교체해도 현재 보고한 판본에만 완료 상태를 붙인다.
+            with temp.open("rb") as raw:
+                digest = file_digest(raw, "sha256").hexdigest()
         temp.replace(path)
+        if versions is not None:
+            versions[path] = digest
         return pages
     finally:
         temp.unlink(missing_ok=True)
@@ -151,7 +181,16 @@ def inventory_read(read, started, clock):
 
 
 def collect(
-    kind, now, output, existing, grid_file, summary_path=None, *, retry_inventory=False
+    kind,
+    now,
+    output,
+    existing,
+    grid_file,
+    summary_path=None,
+    *,
+    retry_inventory=False,
+    receipts=None,
+    prior=None,
 ):
     planned = list(tasks(kind, now, grid_file))
     return collect_plan(
@@ -162,6 +201,8 @@ def collect(
         planned,
         summary_path,
         retry_inventory=retry_inventory,
+        receipts=receipts,
+        prior=prior,
         # 다음 회차 전에 전송 시간을 남긴다. 미시도 보정본은 다음 실행에서 이어진다.
         until=time.monotonic() + 420 if kind == "rental_history" else None,
     )
@@ -176,15 +217,32 @@ def collect_plan(
     summary_path=None,
     *,
     retry_inventory=False,
+    receipts=None,
+    prior=None,
     clock=lambda: datetime.now(KST),
     sleep=time.sleep,
     until=None,
 ):
     retries = {}
     rental_counts = {}
+    written_versions = {}
+    rental_quality = {}
+    request_plan = planned
+    if kind == "rental_history":
+        # 보고가 끝난 경고는 다시 집계하지 않으므로 기존 실행의 요약을 보존한다.
+        if summary_path is not None and summary_path.exists():
+            raise RentalSummaryExists(summary_path)
+        receipts = rental_backfill.receipt_root(output, receipts)
+        existing, rental_quality, unavailable, legacy, versions, attempts = (
+            rental_backfill.restore(
+                planned, existing, output, receipts, prior, now.date().isoformat()
+            )
+        )
+        restored = sorted(rental_quality)
+        request_plan = rental_backfill.retry_plan(planned, existing)
     pending = [
         (key, read)
-        for key, read in planned
+        for key, read in request_plan
         if key not in existing and not (output / key).is_file()
     ]
 
@@ -194,16 +252,24 @@ def collect_plan(
         delays = ()
         deadline = None
         if kind == "rental_history":
-            # 페이지 사이에 건수가 바뀌면 해당 대여 시간의 첫 페이지부터 재시도한다.
+            # 페이지가 누락되거나 요청에 실패하면 해당 시간대 전체를 다시 읽는다.
             delays = (3, 10)
         if kind == "inventory" and retry_inventory:
             read, deadline = inventory_read(read, now, clock)
             delays = (15, 45, 90)
         for attempt in range(len(delays) + 1):
             try:
-                pages = save_snapshot(output / key, read, now, source)
+                pages = save_snapshot(
+                    output / key,
+                    read,
+                    now,
+                    source,
+                    versions=written_versions if kind == "rental_history" else None,
+                )
                 if kind == "rental_history":
                     rental_counts[key] = sum(len(p["response"]["rows"]) for p in pages)
+                    if quality := pages[0]["response"].get("quality"):
+                        rental_quality[key] = quality
                 return None
             except (
                 SourceError,
@@ -216,25 +282,42 @@ def collect_plan(
                 OverflowError,
             ) as error:
                 # 인증 정보가 포함될 수 있는 예외 문자열은 기록하지 않는다.
-                reason = (
-                    str(error)
-                    if isinstance(error, SourceError)
-                    else type(error).__name__
-                )
+                if isinstance(error, SourceError):
+                    reason = str(error)
+                elif isinstance(error, TimeoutError):
+                    # 내부 마감 구분과 무관하게 기존 복구 보고서의 오류 이름을 유지한다.
+                    reason = "TimeoutError"
+                else:
+                    reason = type(error).__name__
+                # 키가 없으면 실제 요청을 시작하지 못하므로 같은 설정으로 재시도하지 않는다.
+                missing_key = kind == "rental_history" and isinstance(error, MissingApiKey)
+                if attempt < len(delays) and not missing_key:
+                    delay = delays[attempt]
+                    if (
+                        deadline is None
+                        or clock() + timedelta(seconds=delay) < deadline
+                    ) and (until is None or time.monotonic() + delay < until):
+                        sleep(delay)
+                        if until is None or time.monotonic() < until:
+                            retries[key] = attempt + 1
+                            continue
+                # 실패는 보고하되 회차 마감으로 재시도를 다 쓰지 못한 보완은 다음에 이어 간다.
+                failure = {"key": key, "error": reason}
                 if (
-                    attempt == len(delays)
-                    or (
-                        deadline is not None
-                        and clock() + timedelta(seconds=delays[attempt]) >= deadline
-                    )
-                    or (
-                        until is not None
-                        and time.monotonic() + delays[attempt] >= until
+                    kind == "rental_history"
+                    and "/backfill-" in key
+                    and (
+                        missing_key
+                        or attempt < len(delays)
+                        # 마지막 요청도 HTTP 내부 재시도나 응답 수신 중 마감될 수 있다.
+                        or isinstance(error, RetryDeadlineExceeded)
+                        or (until is not None and time.monotonic() >= until)
                     )
                 ):
-                    return {"key": key, "error": reason}
-                sleep(delays[attempt])
-                retries[key] = attempt + 1
+                    failure["retry_incomplete"] = True
+                if isinstance(error, NoValidTrips):
+                    rental_quality[key] = error.quality
+                return failure
 
     def run_item(item):
         # 스레드 풀에 이미 들어간 대기 항목도 실제 시작 직전에 검사한다.
@@ -258,25 +341,51 @@ def collect_plan(
         "retries": retries,
     }
     if kind == "rental_history":
+        # 시간대별 집계에는 원본 행 없이 고정된 사유 코드와 건수만 넣는다.
+        versions.update({k: written_versions[output / k] for k in rental_counts})
+        summary["failed_versions"] = {
+            key: attempts[key]
+            for key in rental_backfill.exhausted_retries(failed)
+            if key in attempts
+        }
+        summary["quality_restored"] = restored
+        summary["quality_unavailable"] = unavailable
+        summary["quality_legacy"] = legacy
+        summary["rental_quality"] = rental_quality
+        for field in rental_backfill.COUNTS:
+            summary[field] = sum(q[field] for q in rental_quality.values())
         # 파일 수와 거래 행 수를 분리한다. 같은 거래가 다음 조회에도 나타날 수 있다.
         missing = {entry["key"] for entry in failed} | set(deferred)
-        recent = [key for key, _ in planned if "/backfill/" not in key]
+        recent = [key for key, _ in planned if "/backfill" not in key]
         summary["recent_files"] = sum(k not in missing for k in recent)
         summary["recent_rows"] = sum(rental_counts.get(k, 0) for k in recent)
-        summary["backfill_files"] = (
-            len(planned) - len(missing) - summary["recent_files"]
+        # 보완 시도가 실패하거나 미뤄져도 기존 파일은 남는다. 원래 계획의 대여 시간대별로 한 번만 센다.
+        summary["backfill_files"] = sum(
+            any(
+                path in existing or path in rental_counts
+                for path in rental_backfill.variants(key)
+            )
+            for key, _ in planned
+            if "/backfill/" in key
         )
         summary["backfill_rows"] = sum(
-            v for k, v in rental_counts.items() if "/backfill/" in k
+            v for k, v in rental_counts.items() if "/backfill" in k
         )
     if kind in ("weather", "forecast"):
         # --grids를 다시 읽지 않고 기존 파일로 건너뛴 대상까지 최초 계획에 포함한다.
         summary["grid_sha256"] = grid_fingerprint(key for key, _ in planned)
+    payload = json.dumps(summary, ensure_ascii=False)
+    summary_error = None
     if summary_path is not None:
-        summary_path.write_text(
-            json.dumps(summary, ensure_ascii=False), encoding="utf-8"
-        )
-    print(json.dumps(summary, ensure_ascii=False), flush=True)
+        if kind == "rental_history":
+            try:
+                _save_rental_summary(summary_path, payload)
+            except OSError as exc:
+                # 전체 무효인 경우 원본이 없어 실패 보고서에만 제외 건수를 남길 수 있다.
+                summary_error = exc
+        else:
+            summary_path.write_text(payload, encoding="utf-8")
+    print(payload, flush=True)
     if failed or deferred:
         report = (
             output
@@ -286,7 +395,16 @@ def collect_plan(
             / f"{now:%Y-%m-%d}/{uuid.uuid4().hex}.json"
         )
         report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
+        report.write_text(payload, encoding="utf-8")
+    if summary_error is not None:
+        raise summary_error
+    if kind == "rental_history":
+        # 요약 저장 전에는 경고를 다시 읽을 수 있어야 한다. 요약을 생략해도
+        # 실패 보고서에 기록한 보완 시도는 재시도 한도에 반영한다.
+        for key, state in rental_backfill.receipt_states(summary):
+            if summary_path is not None or state == "failed":
+                digest = (attempts if state == "failed" else versions).get(key)
+                rental_backfill.write_marker(receipts, key, state, output, digest)
     return not failed and not deferred
 
 
@@ -306,21 +424,53 @@ def main():
     parser.add_argument(
         "--started-at", type=datetime.fromisoformat, help="동일 실행의 계획 기준 시각"
     )
-    parser.add_argument("--summary", type=Path, help="수집 결과 JSON 경로")
+    parser.add_argument(
+        "--receipts",
+        type=Path,
+        help="원본 밖의 대여이력 상태 폴더 (기본: <output>.receipts)",
+    )
+    parser.add_argument(
+        "--list-lookup",
+        action="store_true",
+        help="보완 시도와 상태를 포함한 Drive 조회 목록",
+    )
+    parser.add_argument(
+        "--prior", type=Path, help="품질을 복구할 기존 대여이력 원본 폴더"
+    )
+    parser.add_argument(
+        "--list-unreported",
+        action="store_true",
+        help="보고 확인이 없는 기존 대여이력 경로",
+    )
+    parser.add_argument(
+        "--summary",
+        type=Path,
+        help="수집 결과 JSON 경로 (대여이력은 실행마다 새 파일명 지정)",
+    )
     args = parser.parse_args()
     now = args.started_at or datetime.now(KST)
     if now.tzinfo is None:
         parser.error("--started-at에 시간대를 지정하세요")
     now = now.astimezone(KST)
-    if args.list_keys:
+    if args.list_keys or args.list_lookup:
         for key, _ in tasks(args.kind, now, args.grids):
-            print(key)
+            if args.list_lookup and args.kind == "rental_history":
+                for candidate in rental_backfill.lookup_keys(key):
+                    print(candidate)
+            else:
+                print(key)
         return
     existing = (
         set(args.existing.read_text(encoding="utf-8").splitlines())
         if args.existing
         else set()
     )
+    if args.list_unreported:
+        if args.kind != "rental_history":
+            parser.error("--list-unreported는 대여이력 전용입니다")
+        for key in rental_backfill.unreported(rental_tasks(now), existing):
+            print(key)
+        return
     if not collect(
         args.kind,
         now,
@@ -329,9 +479,14 @@ def main():
         args.grids,
         args.summary,
         retry_inventory=True,
+        receipts=args.receipts,
+        prior=args.prior,
     ):
         raise SystemExit(1)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RentalSummaryExists as error:
+        raise SystemExit(str(error)) from None

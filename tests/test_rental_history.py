@@ -90,15 +90,173 @@ def test_rejects_invalid_trip(monkeypatch, bad):
         trips.rental_pages(HOUR)
 
 
-@pytest.mark.parametrize(
-    "last", [response([], 2), response([ride()], 2), response([ride("b")], 3)]
-)
-def test_rejects_incomplete_or_moving_pages(monkeypatch, last):
+@pytest.mark.parametrize("last", [response([], 2), response([ride("b"), ride("c")], 2)])
+def test_rejects_incomplete_or_oversized_pages(monkeypatch, last):
     monkeypatch.setattr(trips, "PAGE_SIZE", 1)
     pages = iter([response([ride()], 2), last])
     monkeypatch.setattr(trips, "fetch", lambda url, open_url: next(pages))
-    with pytest.raises(SourceError):
+    with pytest.raises(SourceError, match="페이지 누락"):
         trips.rental_pages(HOUR)
+
+
+@pytest.mark.parametrize(
+    ("new_total", "last_rows"), [(5, [ride("c"), ride("d")]), (2, [])]
+)
+def test_total_drift_bounded_by_initial_page_count(monkeypatch, new_total, last_rows):
+    monkeypatch.setattr(trips, "PAGE_SIZE", 2)
+    pages = iter([response([ride("a"), ride("b")], 3), response(last_rows, new_total)])
+    monkeypatch.setattr(trips, "fetch", lambda url, open_url: next(pages))
+    saved = trips.rental_pages(HOUR)
+    assert len(saved) == 2
+    assert saved[0]["response"]["quality"]["total_changes"] == 1
+    assert [p["response"]["reported_total"] for p in saved] == [3, new_total]
+    assert all(p["response"]["total"] == 2 + len(last_rows) for p in saved)
+
+
+def test_filter_and_dedup_keep_raw_offsets_and_first_seen(monkeypatch, tmp_path):
+    import pyarrow.parquet as pq
+
+    from ai_backend.preprocessing.rental_history_month import convert
+
+    monkeypatch.setattr(trips, "PAGE_SIZE", 3)
+    first = HOUR + timedelta(minutes=3)
+    second = HOUR + timedelta(minutes=8)
+    pending = dict(ride(), RTN_DT="", RTN_ID="")
+    pages = iter(
+        [
+            response([pending, pending, dict(ride(), RENT_ID="private")], 7, first),
+            response([ride(), dict(ride("b"), USE_DST="nan"), ride("c")], 7, second),
+            response([ride("d")], 7, second),
+        ]
+    )
+    calls = []
+
+    def read(url, open_url):
+        calls.append(url)
+        return next(pages)
+
+    monkeypatch.setattr(trips, "fetch", read)
+    plan = [next(trips.rental_tasks(HOUR))]
+    summary = tmp_path / "report.json"
+    assert realtime.collect_plan(
+        "rental_history", HOUR, tmp_path, set(), plan, summary, sleep=lambda _: None
+    )
+    assert [url.split("/tbCycleRentData/")[1].split("/2026")[0] for url in calls] == [
+        "1/3",
+        "4/6",
+        "7/9",
+    ]
+    report = json.loads(summary.read_text(encoding="utf8"))
+    key = plan[0][0]
+    assert report["recent_rows"] == 3
+    assert report["invalid_rows"] == report["duplicate_rows"] == 2
+    q = report["rental_quality"][key]
+    assert q["raw_rows"] == 7
+    assert q["rejected_by_reason"] == {"rent_station": 1, "use_distance": 1}
+    with gzip.open(tmp_path / key, "rt", encoding="utf8") as f:
+        saved = json.load(f)
+    assert "private" not in json.dumps([report, saved])
+    assert all(p["response"]["total"] == 3 for p in saved["pages"])
+    assert saved["pages"][0]["response"]["quality"] == q
+    out = tmp_path / "output"
+    assert convert(tmp_path, "2026-12", out)["rent"]["samples"] == 3
+    rows = pq.read_table(out / "seoul/rental_history/2026-12.parquet").to_pylist()
+    (trip,) = [r for r in rows if r["bike_id"] == "bike-1"]
+    assert trip["rent_first_seen_at"] == first
+    assert trip["return_first_seen_at"] == second
+    assert trip["rent_delay_seconds"] == 120 and trip["return_delay_seconds"] == 180
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_reversed_page_time_retries_whole_hour_before_saving(
+    monkeypatch, tmp_path, recover
+):
+    from ai_backend.preprocessing.rental_history_month import convert
+
+    monkeypatch.setattr(trips, "PAGE_SIZE", 1)
+    first = HOUR + timedelta(minutes=8)
+    pending = dict(ride(), RTN_DT="", RTN_ID="")
+    reversed_pages = [
+        response([pending], 2, first),
+        response([ride()], 2, first - timedelta(seconds=1)),
+    ]
+    # 재조회는 첫 페이지부터 다시 시작하며 같은 시각에 받은 두 페이지도 유효하다.
+    retry_at = first + timedelta(seconds=5)
+    normal = [response([pending], 2, retry_at), response([ride()], 2, retry_at)]
+    pages = iter(reversed_pages + (normal if recover else reversed_pages * 2))
+    starts = []
+    plan = [next(trips.rental_tasks(HOUR))]
+    key = plan[0][0]
+    path = tmp_path / key
+
+    def read(url, open_url):
+        assert not path.exists()
+        starts.append(url.split("/tbCycleRentData/")[1].split("/")[0])
+        return next(pages)
+
+    monkeypatch.setattr(trips, "fetch", read)
+    summary = tmp_path / "summary.json"
+    assert (
+        realtime.collect_plan(
+            "rental_history", HOUR, tmp_path, set(), plan, summary, sleep=lambda _: None
+        )
+        is recover
+    )
+    report = json.loads(summary.read_bytes())
+    assert starts == ["1", "2"] * (2 if recover else 3)
+    assert report["retries"] == {key: 1 if recover else 2}
+    if not recover:
+        assert not path.exists()
+        assert report["written"] == 0
+        assert report["failed"] == [
+            {"key": key, "error": "대여이력 페이지 수신 시각 역전"}
+        ]
+        return
+
+    with gzip.open(path, "rt", encoding="utf8") as stream:
+        saved = json.load(stream)["pages"]
+    assert saved[1]["response"]["rows"][0]["rent_first_seen_at"] == retry_at.isoformat()
+    assert report["duplicate_rows"] == 1
+    result = convert(tmp_path, "2026-12", tmp_path / "out")
+    assert result["rent"]["samples"] == result["return"]["samples"] == 1
+
+
+def test_conflicting_returns_do_not_invent_a_destination(monkeypatch):
+    rows = [ride(), dict(ride(), RTN_ID="999"), ride(), ride("other")]
+    monkeypatch.setattr(trips, "fetch", lambda url, open_url: response(rows))
+    obj = trips.rental_pages(HOUR)[0]["response"]
+    assert obj["total"] == 2
+    assert obj["quality"]["duplicate_rows"] == 2
+    assert obj["quality"]["return_conflicts"] == 1
+    first, other = obj["rows"]
+    assert (
+        first["return_at"]
+        is first["return_station_no"]
+        is first["use_distance"]
+        is first["use_minutes"]
+        is None
+    )
+    assert other["return_station_no"] == "456"
+
+
+def test_all_invalid_reports_final_attempt_only(tmp_path, monkeypatch):
+    plan = [next(trips.rental_tasks(HOUR))]
+    rows = [None, dict(ride(), RENT_DT="bad"), dict(ride(), RTN_ID="0")]
+    monkeypatch.setattr(trips, "fetch", lambda url, open_url: response(rows))
+    assert not realtime.collect_plan(
+        "rental_history", HOUR, tmp_path, set(), plan, sleep=lambda _: None
+    )
+    assert not (tmp_path / plan[0][0]).exists()
+    report = json.loads(
+        next((tmp_path / "metadata").rglob("*.json")).read_text(encoding="utf8")
+    )
+    assert report["invalid_rows"] == 3
+    assert report["recent_files"] == report["written"] == 0
+    assert report["rental_quality"][plan[0][0]]["rejected_by_reason"] == {
+        "bike_id": 1,
+        "rent_time": 1,
+        "return_station": 1,
+    }
 
 
 def test_no_data_is_distinct_from_api_failure(monkeypatch):
@@ -224,3 +382,743 @@ def test_rental_history_does_not_follow_redirects(monkeypatch):
     monkeypatch.setattr(trips, "fetch", redirect)
     with pytest.raises(SourceError, match="HTTP 302"):
         trips.rental_pages(HOUR)
+
+
+def backfill_plan():
+    now = HOUR + timedelta(days=1)
+    plan = [
+        (key, read)
+        for key, read in trips.rental_tasks(now)
+        if key.endswith(f"/backfill/{HOUR:%Y%m%d_%H}.json.gz")
+    ]
+    assert len(plan) == 1
+    return now, plan
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_partial_backfill_limited_and_immutable(tmp_path, monkeypatch, fixed):
+    from ai_backend.collection.rental_backfill import lookup_keys, variants
+    from ai_backend.preprocessing.rental_history_month import convert
+
+    now, plan = backfill_plan()
+    key = plan[0][0]
+    attempts = list(variants(key))
+    calls = []
+
+    def read(*args):
+        calls.append(1)
+        other = (
+            ride("b") if fixed and len(calls) > 1 else dict(ride("b"), RENT_ID="bad")
+        )
+        return response([ride(), other], at=now + timedelta(minutes=len(calls)))
+
+    monkeypatch.setattr(trips, "fetch", read)
+    root = tmp_path / "drive"
+    for index in range(4):
+        # 각 회차는 새 작업 폴더를 사용하며 Drive의 파일명만 조회한다.
+        report = tmp_path / f"report-{index}.json"
+        existing = {name for name in lookup_keys(key) if (root / name).is_file()}
+        output = tmp_path / f"run-{index}"
+        assert realtime.collect_plan(
+            "rental_history", now, output, existing, plan, report
+        )
+        info = json.loads(report.read_bytes())
+        assert info["backfill_files"] == 1 and info["recent_files"] == 0
+        for folder in (output, tmp_path / f"run-{index}.receipts"):
+            for item in folder.rglob("*"):
+                if item.is_file():
+                    dest = root / item.relative_to(folder)
+                    assert not dest.exists()
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(item.read_bytes())
+        if index == 0:
+            original = (root / key).read_bytes()
+    assert len(calls) == (2 if fixed else 3)
+    assert (root / key).read_bytes() == original
+    assert all((root / path).is_file() for path in attempts[: len(calls)])
+    result = convert(root, "2026-12", tmp_path / "out")
+    assert result["snapshots"] == len(calls)
+    assert result["rent"]["samples"] == (2 if fixed else 1)
+
+
+def test_failed_backfill_rechecks_are_bounded(tmp_path, monkeypatch):
+    now, plan = backfill_plan()
+    calls = []
+
+    def read(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            return response([ride(), dict(ride("b"), RENT_ID="bad")])
+        raise SourceError("timeout")
+
+    monkeypatch.setattr(trips, "fetch", read)
+    results = [
+        realtime.collect_plan(
+            "rental_history", now, tmp_path, set(), plan, sleep=lambda _: None
+        )
+        for _ in range(4)
+    ]
+    assert results == [True, False, False, True]
+    assert len(calls) == 1 + 2 * 3
+    assert (tmp_path / plan[0][0]).is_file()
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+@pytest.mark.parametrize(
+    ("stored", "requested", "covered"),
+    [
+        ((), 0, 0),  # 상태 파일만으로는 확보되지 않는다.
+        ((0,), 1, 1),
+        ((0, 1), 2, 1),  # 같은 대여 시간대의 원본과 보완본
+        ((1,), 0, 1),  # 원본이 없어도 보완본은 남아 있다.
+    ],
+)
+def test_backfill_coverage_independent_of_retry_outcome(
+    tmp_path, monkeypatch, stored, requested, covered, deferred
+):
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    keys = list(variants(plan[0][0]))
+    existing = {keys[i] for i in stored}
+    existing.update(marker(key, "partial") for key in keys)
+    # 다른 시간대에 있는 파일은 이번 계획에 포함되지 않는다.
+    existing.add(keys[0].replace("_22.json.gz", "_21.json.gz"))
+
+    def fail(*args):
+        if deferred:
+            pytest.fail("미시도 요청이 실행됨")
+        raise SourceError("timeout")
+
+    monkeypatch.setattr(trips, "fetch", fail)
+    summary = tmp_path / "summary.json"
+    assert not realtime.collect_plan(
+        "rental_history",
+        now,
+        tmp_path,
+        existing,
+        plan,
+        summary,
+        sleep=lambda _: None,
+        until=0 if deferred else None,
+    )
+    result = json.loads(summary.read_bytes())
+    assert result["backfill_files"] == covered
+    assert result["backfill_rows"] == result["written"] == 0
+    assert result["deferred"] == ([keys[requested]] if deferred else [])
+    assert result["failed"] == (
+        [] if deferred else [{"key": keys[requested], "error": "timeout"}]
+    )
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_local_warning_waits_for_saved_summary(tmp_path, monkeypatch, explicit):
+    from ai_backend.collection.rental_backfill import marker
+
+    plan = [next(trips.rental_tasks(HOUR))]
+    key = plan[0][0]
+    raw = tmp_path / "raw"
+    receipts = tmp_path / ("custom" if explicit else "raw.receipts")
+    kwargs = {"receipts": receipts} if explicit else {}
+    args = ("rental_history", HOUR, raw, set(), plan)
+    monkeypatch.setattr(
+        trips, "fetch", lambda *_: response([ride(), dict(ride("b"), RENT_ID="bad")])
+    )
+    # 부모 폴더가 없어 요약 저장에 실패해도 이미 저장한 원본은 남는다.
+    with pytest.raises(FileNotFoundError):
+        realtime.collect_plan(*args, tmp_path / "missing" / "summary.json", **kwargs)
+    original = (raw / key).read_bytes()
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("stored"))
+    assert realtime.collect_plan(*args, **kwargs)
+    assert not receipts.exists()
+    assert not (raw / "metadata" / "rental_history").exists()
+
+    summary = tmp_path / "summary.json"
+    assert realtime.collect_plan(*args, summary, **kwargs)
+    result = json.loads(summary.read_bytes())
+    assert result["quality_restored"] == [key]
+    assert result["invalid_rows"] == 1
+    assert (receipts / marker(key, "reported")).is_file()
+    assert not (raw / "metadata" / "rental_history").exists()
+    saved = summary.read_bytes()
+    with pytest.raises(FileExistsError, match="--summary"):
+        realtime.collect_plan(*args, summary, **kwargs)
+    assert summary.read_bytes() == saved
+    retry = tmp_path / "retry.json"
+    assert realtime.collect_plan(*args, retry, **kwargs)
+    assert json.loads(retry.read_bytes())["quality_restored"] == []
+    assert (raw / key).read_bytes() == original
+
+
+def test_existing_summary_stops_before_rental_request(tmp_path, monkeypatch):
+    plan = [next(trips.rental_tasks(HOUR))]
+    summary = tmp_path / "summary.json"
+    summary.write_bytes(b'{"invalid_rows": 3}')
+    raw = tmp_path / "raw"
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("unexpected request"))
+    with pytest.raises(FileExistsError, match="--summary"):
+        realtime.collect_plan("rental_history", HOUR, raw, set(), plan, summary)
+    assert not raw.exists()
+    assert json.loads(summary.read_bytes()) == {"invalid_rows": 3}
+
+
+def test_rental_summary_created_during_collection_is_preserved(tmp_path, monkeypatch):
+    plan = [next(trips.rental_tasks(HOUR))]
+    summary = tmp_path / "summary.json"
+    args = ("rental_history", HOUR, tmp_path / "raw", set(), plan)
+
+    def competing_run(*_):
+        summary.write_bytes(b'{"duplicate_rows": 2}')
+        return response([ride(), dict(ride("b"), RENT_ID="bad")])
+
+    monkeypatch.setattr(trips, "fetch", competing_run)
+    with pytest.raises(FileExistsError):
+        realtime.collect_plan(*args, summary)
+    assert json.loads(summary.read_bytes()) == {"duplicate_rows": 2}
+    assert not (tmp_path / "raw.receipts").exists()
+    retry = tmp_path / "retry.json"
+    assert realtime.collect_plan(*args, retry)
+    assert json.loads(retry.read_bytes())["invalid_rows"] == 1
+
+
+@pytest.mark.parametrize("name", [".", "nested"])
+def test_receipts_cannot_be_staged_inside_raw(tmp_path, name):
+    raw = tmp_path / "raw"
+    with pytest.raises(ValueError, match="--receipts"):
+        realtime.collect_plan(
+            "rental_history", HOUR, raw, set(), [], receipts=raw / name
+        )
+    assert not raw.exists()
+
+
+def test_restore_existing_warning_after_report_failure(tmp_path, monkeypatch):
+    from ai_backend.collection.public_status import public_run
+    from ai_backend.collection.rental_backfill import marker, unreported
+
+    plan = [next(trips.rental_tasks(HOUR))]
+    key = plan[0][0]
+    monkeypatch.setattr(
+        trips,
+        "fetch",
+        lambda *_: response([ride(), ride(), dict(ride(), RENT_ID="bad")]),
+    )
+    prior = tmp_path / "prior"
+    assert realtime.collect_plan(
+        "rental_history", HOUR, prior, set(), plan, receipts=tmp_path / "lost"
+    )
+    original = (prior / key).read_bytes()
+    existing = {key, "unrelated.json.gz"}
+    assert list(unreported(plan, existing)) == [key]
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("stored"))
+    summary = tmp_path / "summary.json"
+    receipts = tmp_path / "receipts"
+    assert realtime.collect_plan(
+        "rental_history",
+        HOUR,
+        tmp_path / "raw",
+        existing,
+        plan,
+        summary,
+        prior=prior,
+        receipts=receipts,
+    )
+    result = json.loads(summary.read_bytes())
+    assert result["written"] == result["recent_rows"] == 0
+    assert result["quality_restored"] == [key]
+    assert result["rental_quality"][key]["rejected_by_reason"] == {"rent_station": 1}
+    public = public_run(
+        {"started_at": HOUR.isoformat(), "run": "123-1", "collection_summary": result},
+        "rental_history",
+        HOUR.date(),
+    )
+    assert (
+        public["collection_summary"]["invalid_rows"]
+        == public["collection_summary"]["duplicate_rows"]
+        == 1
+    )
+    assert key not in json.dumps(public)
+    assert (prior / key).read_bytes() == original and not (
+        tmp_path / "raw" / key
+    ).exists()
+    assert (receipts / marker(key, "reported")).is_file()
+    existing.add(marker(key, "reported"))
+    assert not list(unreported(plan, existing))
+    retry = tmp_path / "retry.json"
+    assert realtime.collect_plan(
+        "rental_history", HOUR, tmp_path / "new", existing, plan, retry, prior=prior
+    )
+    assert json.loads(retry.read_bytes())["duplicate_rows"] == 0
+    assert json.loads(summary.read_bytes())["duplicate_rows"] == 1
+
+
+def test_partial_prior_download_restores_available_quality_and_collects_new_hour(
+    tmp_path, monkeypatch
+):
+    from ai_backend.collection.rental_backfill import marker, unreported
+
+    plan = list(trips.rental_tasks(HOUR))[:3]
+    downloaded, missing, fresh = [key for key, _ in plan]
+    prior = tmp_path / "prior"
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), ride()]))
+    assert realtime.collect_plan(
+        "rental_history", HOUR, prior, set(), plan[:1], receipts=tmp_path / "lost"
+    )
+
+    # Drive에는 두 파일이 있지만 제한 시간 안에 첫 번째 파일만 내려받았다.
+    existing = {downloaded, missing}
+    receipts = tmp_path / "receipts"
+    summary = tmp_path / "report.json"
+    raw = tmp_path / "raw"
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([]))
+    assert realtime.collect_plan(
+        "rental_history",
+        HOUR,
+        raw,
+        existing,
+        plan,
+        summary,
+        prior=prior,
+        receipts=receipts,
+    )
+    result = json.loads(summary.read_bytes())
+    assert result["quality_restored"] == [downloaded]
+    assert result["quality_unavailable"] == [missing]
+    assert result["duplicate_rows"] == result["written"] == 1
+    assert (raw / fresh).is_file()
+    assert not (raw / missing).exists()
+    assert (receipts / marker(downloaded, "reported")).is_file()
+    assert not (receipts / marker(missing, "reported")).exists()
+    assert list(unreported(plan, existing | {marker(downloaded, "reported")})) == [
+        missing
+    ]
+
+
+def test_recovered_partial_triggers_separate_backfill(tmp_path, monkeypatch):
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    key = plan[0][0]
+    monkeypatch.setattr(
+        trips, "fetch", lambda *_: response([ride(), dict(ride("b"), RENT_ID="bad")])
+    )
+    prior = tmp_path / "prior"
+    assert realtime.collect_plan(
+        "rental_history", now, prior, set(), plan, receipts=tmp_path / "lost"
+    )
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), ride("b")]))
+    summary = tmp_path / "summary.json"
+    out = tmp_path / "raw"
+    assert realtime.collect_plan(
+        "rental_history", now, out, {key}, plan, summary, prior=prior
+    )
+    assert (tmp_path / "raw.receipts" / marker(key, "partial")).is_file()
+    assert (out / list(variants(key))[1]).is_file()
+    result = json.loads(summary.read_bytes())
+    assert result["invalid_rows"] == result["backfill_files"] == result["written"] == 1
+    assert result["backfill_rows"] == 2
+
+
+@pytest.mark.parametrize("bad", ["corrupt", "legacy", "unexpected"])
+def test_unavailable_quality_keeps_new_collection_and_omits_private_values(
+    tmp_path, monkeypatch, bad
+):
+    from ai_backend.collection.rental_backfill import confirmed_receipts, marker
+
+    plan = list(trips.rental_tasks(HOUR))[:2]
+    key = plan[0][0]
+    prior = tmp_path / "prior"
+    path = prior / key
+    path.parent.mkdir(parents=True)
+    if bad == "corrupt":
+        path.write_bytes(b"private")
+    else:
+        obj = {"rental_hour": HOUR.isoformat(), "total": 1}
+        if bad == "unexpected":
+            obj["quality"] = {
+                "raw_rows": 2,
+                "invalid_rows": 1,
+                "duplicate_rows": 0,
+                "return_conflicts": 0,
+                "total_changes": 0,
+                "rejected_by_reason": {"private": 1},
+            }
+        with gzip.open(path, "wt") as stream:
+            json.dump({"schema_version": 1, "pages": [{"response": obj}]}, stream)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([]))
+    summary = tmp_path / "report.json"
+    receipts = tmp_path / "raw.receipts"
+    with pytest.raises(FileNotFoundError):
+        realtime.collect_plan(
+            "rental_history",
+            HOUR,
+            tmp_path / "raw",
+            {key},
+            plan[:1],
+            tmp_path / "missing" / "summary.json",
+            prior=prior,
+        )
+    assert not receipts.exists()
+    assert realtime.collect_plan(
+        "rental_history", HOUR, tmp_path / "raw", {key}, plan, summary, prior=prior
+    )
+    report = json.loads(summary.read_bytes())
+    assert report["quality_unavailable"] == [key] and report["written"] == 1
+    expected = [marker(key, "reported")] if bad == "legacy" else []
+    assert confirmed_receipts(receipts, report) == expected
+    assert (receipts / marker(key, "reported")).exists() == (bad == "legacy")
+    assert "private" not in json.dumps(report)
+
+
+@pytest.mark.parametrize("duplicates", [0, 1])
+def test_restored_return_conflicts_require_duplicates(
+    tmp_path, monkeypatch, duplicates
+):
+    now, plan = backfill_plan()
+    key = plan[0][0]
+    prior = tmp_path / "prior"
+    path = prior / key
+    path.parent.mkdir(parents=True)
+    quality = {
+        "raw_rows": 1 + duplicates,
+        "invalid_rows": 0,
+        "duplicate_rows": duplicates,
+        "return_conflicts": 1,
+        "total_changes": 0,
+        "rejected_by_reason": {},
+    }
+    obj = {"rental_hour": HOUR.isoformat(), "total": 1, "quality": quality}
+    with gzip.open(path, "wt") as stream:
+        json.dump({"schema_version": 1, "pages": [{"response": obj}]}, stream)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    summary = tmp_path / "summary.json"
+    assert realtime.collect_plan(
+        "rental_history", now, tmp_path / "raw", {key}, plan, summary, prior=prior
+    )
+    result = json.loads(summary.read_bytes())
+    if duplicates:
+        assert result["quality_restored"] == [key]
+        assert result["return_conflicts"] == result["written"] == 1
+    else:
+        assert result["quality_unavailable"] == [key]
+        assert result["return_conflicts"] == result["written"] == 0
+
+
+@pytest.mark.parametrize("collision", [True, False])
+def test_all_invalid_keeps_failure_report_on_summary_error(
+    tmp_path, monkeypatch, capsys, collision
+):
+    plan = [next(trips.rental_tasks(HOUR))]
+    summary = tmp_path / ("other.json" if collision else "missing/summary.json")
+
+    def invalid(*_):
+        if collision:
+            summary.write_bytes(b"other")
+        return response([None, dict(ride(), RENT_DT="bad")])
+
+    monkeypatch.setattr(trips, "fetch", invalid)
+    raw = tmp_path / "raw"
+    with pytest.raises(
+        realtime.RentalSummaryExists if collision else FileNotFoundError
+    ):
+        realtime.collect_plan(
+            "rental_history", HOUR, raw, set(), plan, summary, sleep=lambda _: None
+        )
+    report = next((raw / "metadata/failures").rglob("*.json"))
+    info = json.loads(report.read_bytes())
+    assert json.loads(capsys.readouterr().out) == info
+    assert info["invalid_rows"] == 2 and info["written"] == 0
+    assert not (raw / plan[0][0]).exists() and not (tmp_path / "raw.receipts").exists()
+    if collision:
+        assert summary.read_bytes() == b"other"
+
+
+@pytest.mark.parametrize("fail_on_close", [False, True])
+def test_failed_summary_removes_own_partial_file(tmp_path, monkeypatch, fail_on_close):
+    from pathlib import Path
+
+    path = tmp_path / "summary.json"
+    original = Path.open
+
+    class BrokenStream:
+        def __enter__(self):
+            self.file = original(path, "x", encoding="utf8")
+            return self
+
+        def write(self, payload):
+            self.file.write(payload[:1])
+            if not fail_on_close:
+                raise OSError("write failed")
+
+        def __exit__(self, *_):
+            self.file.close()
+            if fail_on_close:
+                raise OSError("close failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", lambda *_a, **_kw: BrokenStream())
+        with pytest.raises(OSError, match="failed"):
+            realtime._save_rental_summary(path, "{}")
+    assert not path.exists()
+    realtime._save_rental_summary(path, "{}")
+    assert path.read_bytes() == b"{}"
+
+
+def test_local_receipts_require_the_same_root_and_snapshot(tmp_path, monkeypatch):
+    from ai_backend.collection.rental_backfill import confirmed_receipts, marker
+
+    receipts = tmp_path / "shared"
+    plan = [next(trips.rental_tasks(HOUR))]
+    key = plan[0][0]
+    a, b = tmp_path / "a", tmp_path / "b"
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+
+    def run(output, name):
+        summary = tmp_path / name
+        assert realtime.collect_plan(
+            "rental_history", HOUR, output, set(), plan, summary, receipts=receipts
+        )
+        return json.loads(summary.read_bytes())
+
+    info = run(a, "first.json")
+    assert confirmed_receipts(receipts, info) == [marker(key, "reported")]
+    (b / key).parent.mkdir(parents=True)
+    (b / key).write_bytes((a / key).read_bytes())
+    assert run(b, "other-root.json")["quality_restored"] == [key]
+    assert run(a, "same.json")["quality_restored"] == []
+
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None, None]))
+    realtime.save_snapshot(a / key, plan[0][1], HOUR, "seoul/rental_history")
+    replaced = run(a, "replaced.json")
+    assert replaced["quality_restored"] == [key] and replaced["invalid_rows"] == 2
+    assert run(a, "again.json")["quality_restored"] == []
+
+
+def test_failed_slot_recovered_after_report_before_marker(tmp_path, monkeypatch):
+    from ai_backend.collection import rental_backfill
+
+    now, plan = backfill_plan()
+    raw = tmp_path / "raw"
+    args = ("rental_history", now, raw, set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args)
+
+    def fail(*_):
+        raise SourceError("offline")
+
+    def interrupted(*_):
+        raise OSError("interrupted")
+
+    monkeypatch.setattr(trips, "fetch", fail)
+    with monkeypatch.context() as patch:
+        patch.setattr(rental_backfill, "write_marker", interrupted)
+        with pytest.raises(OSError, match="interrupted"):
+            realtime.collect_plan(*args, sleep=lambda _: None)
+    report = next((raw / "metadata/failures").rglob("*.json"))
+    assert "/backfill-1/" in json.loads(report.read_bytes())["failed"][0]["key"]
+    report.with_name("broken.json").write_bytes(b"{")
+    retry = tmp_path / "retry.json"
+    assert not realtime.collect_plan(*args, retry, sleep=lambda _: None)
+    assert "/backfill-2/" in json.loads(retry.read_bytes())["failed"][0]["key"]
+    assert realtime.collect_plan(*args, sleep=lambda _: None)
+
+
+def test_replacement_before_marker_does_not_acknowledge_other_snapshot(
+    tmp_path, monkeypatch
+):
+    from ai_backend.collection import rental_backfill
+
+    plan = [next(trips.rental_tasks(HOUR))]
+    raw = tmp_path / "raw"
+    args = ("rental_history", HOUR, raw, set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    write_marker = rental_backfill.write_marker
+
+    def replace(*params):
+        monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None, None]))
+        realtime.save_snapshot(
+            raw / plan[0][0], plan[0][1], HOUR, "seoul/rental_history"
+        )
+        write_marker(*params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rental_backfill, "write_marker", replace)
+        assert realtime.collect_plan(*args, tmp_path / "first.json")
+    retry = tmp_path / "retry.json"
+    assert realtime.collect_plan(*args, retry)
+    assert json.loads(retry.read_bytes())["invalid_rows"] == 2
+
+
+@pytest.mark.parametrize(("budget", "calls"), [(2, 1), (8, 2), (4, 1)])
+def test_deadline_does_not_spend_backfill_slot(tmp_path, monkeypatch, budget, calls):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import rental_backfill
+
+    now, plan = backfill_plan()
+    raw = tmp_path / "raw"
+    args = ("rental_history", now, raw, set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args, tmp_path / "original.json")
+    retry = list(rental_backfill.variants(plan[0][0]))[1]
+    clock = 0
+    requests = 0
+
+    def wait(delay):
+        nonlocal clock
+        # 별도 사례로 대기 도중 회차 마감이 지난 상황도 재현한다.
+        clock += delay if budget != 4 else budget
+
+    def invalid(*_):
+        nonlocal requests
+        requests += 1
+        return response([None, None])
+
+    monkeypatch.setattr(realtime, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(trips, "fetch", invalid)
+    for index in range(2):
+        requests = 0
+        summary = tmp_path / f"retry-{index}.json"
+        assert not realtime.collect_plan(
+            *args, summary, until=clock + budget, sleep=wait
+        )
+        assert requests == calls
+        info = json.loads(summary.read_bytes())
+        assert info["failed"][0]["key"] == retry
+        assert info["failed"][0]["retry_incomplete"] is True
+        assert info["invalid_rows"] == 2 and info["backfill_files"] == 1
+        assert not info["deferred"] and not info["failed_versions"]
+        assert not list(rental_backfill.receipt_states(info))
+        assert not (
+            tmp_path / "raw.receipts" / rental_backfill.marker(retry, "failed")
+        ).exists()
+
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    assert realtime.collect_plan(*args, tmp_path / "ok.json")
+    assert (raw / retry).is_file()
+
+
+def test_local_partial_ignores_remote_failures_but_keeps_own_failure(tmp_path, monkeypatch):
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    key, first, second = variants(plan[0][0])
+    raw = tmp_path / "raw"
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan("rental_history", now, raw, set(), plan)
+    remote = {key, marker(key, "partial"), marker(first, "failed"), marker(second, "failed")}
+    args = ("rental_history", now, raw, remote, plan)
+
+    def offline(*_):
+        raise SourceError("offline")
+
+    monkeypatch.setattr(trips, "fetch", offline)
+    summary = tmp_path / "failed.json"
+    assert not realtime.collect_plan(*args, summary, sleep=lambda _: None)
+    assert json.loads(summary.read_bytes())["failed"][0]["key"] == first
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    assert realtime.collect_plan(*args)
+    assert (raw / second).is_file() and not (raw / first).exists()
+
+
+@pytest.mark.parametrize("replace_first", [True, False])
+def test_final_retry_depends_on_first_partial_version(tmp_path, monkeypatch, replace_first):
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    key, first, second = variants(plan[0][0])
+    raw = tmp_path / "raw"
+    args = ("rental_history", now, raw, set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args, tmp_path / "base.json")
+    assert realtime.collect_plan(*args, tmp_path / "first.json")
+
+    def offline(*_):
+        raise SourceError("offline")
+
+    monkeypatch.setattr(trips, "fetch", offline)
+    assert not realtime.collect_plan(*args, tmp_path / "last.json", sleep=lambda _: None)
+    if replace_first:
+        monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None, None]))
+        realtime.save_snapshot(raw / first, plan[0][1], now, "seoul/rental_history")
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    remote = {key, first, marker(key, "partial"), marker(first, "partial"), marker(second, "failed")}
+    assert realtime.collect_plan("rental_history", now, raw, remote, plan)
+    assert (raw / second).exists() == replace_first
+
+
+@pytest.mark.parametrize("api_key", [None, "   "])
+def test_missing_api_key_does_not_spend_backfill_attempt(tmp_path, monkeypatch, api_key):
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    _, first, _ = variants(plan[0][0])
+    raw = tmp_path / "raw"
+    args = ("rental_history", now, raw, set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args, tmp_path / "original.json")
+    if api_key is None:
+        monkeypatch.delenv("SEOUL_API_KEY")
+    else:
+        monkeypatch.setenv("SEOUL_API_KEY", api_key)
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("unexpected HTTP request"))
+    for i in range(2):
+        summary = tmp_path / f"error-{i}.json"
+        assert not realtime.collect_plan(*args, summary, sleep=lambda _: pytest.fail("retry"))
+        info = json.loads(summary.read_bytes())
+        assert info["failed"][0]["key"] == first
+        assert info["failed"][0]["retry_incomplete"] is True
+        assert "SEOUL_API_KEY" in info["failed"][0]["error"]
+        assert not info["retries"] and not info["failed_versions"]
+        assert not (tmp_path / "raw.receipts" / marker(first, "failed")).exists()
+    monkeypatch.setenv("SEOUL_API_KEY", "test")
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    assert realtime.collect_plan(*args, tmp_path / "restored.json")
+    assert (raw / first).is_file()
+
+
+@pytest.mark.parametrize(
+    ("finish", "incomplete"), [(19, False), (20, True), (21, True), (19.5, True)]
+)
+def test_final_backfill_retry_deadline(tmp_path, monkeypatch, finish, incomplete):
+    from types import SimpleNamespace
+
+    from ai_backend.collection import sources
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    _, first, second = variants(plan[0][0])
+    raw = tmp_path / "raw"
+    args = ("rental_history", now, raw, set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args, tmp_path / "original.json")
+    clock = calls = 0
+
+    def timeout(*_):
+        nonlocal calls, clock
+        calls += 1
+        if calls == 3:
+            clock = finish
+            if finish == 19.5:
+                # 남은 0.5초로는 내부 HTTP 재시도 대기 1초를 채울 수 없다.
+                return sources.fetch("unused")
+        raise TimeoutError
+
+    def read_timeout(*_):
+        raise TimeoutError
+
+    monkeypatch.setattr(sources, "_read_json", read_timeout)
+    monkeypatch.setattr(sources, "remaining_seconds", lambda: 20 - clock)
+    monkeypatch.setattr(realtime, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(trips, "fetch", timeout)
+    summary = tmp_path / "failed.json"
+    assert not realtime.collect_plan(*args, summary, until=20, sleep=lambda _: None)
+    assert calls == 3
+    info = json.loads(summary.read_bytes())
+    assert info["failed"][0]["error"] == "TimeoutError"
+    assert info["failed"][0].get("retry_incomplete", False) is incomplete
+    assert bool(info["failed_versions"]) is not incomplete
+    assert (tmp_path / "raw.receipts" / marker(first, "failed")).exists() is not incomplete
+
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    assert realtime.collect_plan(*args, tmp_path / "ok.json")
+    assert (raw / (first if incomplete else second)).is_file()

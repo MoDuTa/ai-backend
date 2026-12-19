@@ -83,21 +83,50 @@ def test_pending_and_empty_with_no_fabricated_return(tmp_path):
     )
 
 
-def test_inconsistent_or_truncated_snapshot_preserves_result(tmp_path):
+def test_cross_snapshot_conflicts_keep_rent_and_other_returns(tmp_path):
+    out = tmp_path / "processed"
+    write(tmp_path, "2026-12-31/2350", RENT)
+    write(tmp_path, "2027-01-01/0010", RETURN, returned=True)
+    write(tmp_path, "2027-01-01/0020", RETURN, returned=True, bike="two")
+    for slot, dest in [
+        ("backfill", "789"),
+        ("backfill-1", "456"),
+        ("backfill-2", "456"),
+    ]:
+        write(
+            tmp_path,
+            "2027-01-01/" + slot,
+            RETURN + timedelta(hours=5),
+            returned=True,
+            destination=dest,
+        )
+    result = convert(tmp_path, "2026-12", out)
+    assert result["return_conflicts"] == result["pending_returns"] == 1
+    assert result["rent"]["samples"] == 2 and result["return"]["samples"] == 1
+    rows = pq.read_table(out / "seoul/rental_history/2026-12.parquet").to_pylist()
+    by_bike = {row["bike_id"]: row for row in rows}
+    assert by_bike["two"]["return_at"] == RETURN
+    assert by_bike["one"]["rent_first_seen_at"] == RENT
+    for name in (
+        "return_at",
+        "return_station_no",
+        "return_first_seen_at",
+        "return_delay_seconds",
+        "use_distance",
+        "use_minutes",
+    ):
+        assert by_bike["one"][name] is None
+
+
+def test_truncated_snapshot_preserves_result(tmp_path):
     out = tmp_path / "processed"
     write(tmp_path, "2027-01-01/0010", RETURN, returned=True)
     convert(tmp_path, "2026-12", out)
     file = out / "seoul/rental_history/2026-12.parquet"
     original = file.read_bytes()
-    bad = write(
-        tmp_path, "2027-01-01/backfill", RETURN, returned=True, destination="789"
-    )
-    with pytest.raises(ValueError, match="반납 정보"):
-        convert(tmp_path, "2026-12", out, overwrite=True)
+    bad = write(tmp_path, "2027-01-01/backfill", RETURN, returned=True)
     with gzip.open(bad, "rt", encoding="utf8") as f:
         data = json.load(f)
-    # 반납 충돌은 해소하고 이번에는 누락만 발생시킨다.
-    data["pages"][0]["response"]["rows"][0]["return_station_no"] = "456"
     data["pages"][0]["response"]["total"] = 3
     with gzip.open(bad, "wt", encoding="utf8") as f:
         json.dump(data, f)
@@ -147,7 +176,7 @@ def test_api_snapshots_to_monthly_report(tmp_path, monkeypatch):
     assert "SEX_CD" not in trip
 
 
-def test_recover_interrupted_pair_without_parsing_conflicting_input(
+def test_recover_interrupted_pair_without_parsing_invalid_input(
     tmp_path, monkeypatch, capsys
 ):
     from ai_backend.preprocessing import rental_history_month as monthly
@@ -168,8 +197,10 @@ def test_recover_interrupted_pair_without_parsing_conflicting_input(
     parquet.replace(pending / "old" / parquet.name)
     parquet.write_bytes(b"replacement")
     (pending / "ready" / report.name).write_bytes(b"waiting")
-    write(tmp_path, "2027-01-01/backfill", RETURN, returned=True, destination="789")
-    with pytest.raises(ValueError, match="반납 정보"):
+    bad = write(tmp_path, "2027-01-01/backfill", RETURN, returned=True)
+    with gzip.open(bad, "wt", encoding="utf8") as stream:
+        json.dump({"schema_version": 0}, stream)
+    with pytest.raises(ValueError, match="지원하지 않는"):
         convert(tmp_path, "2026-12", out, overwrite=True)
     from ai_backend.preprocessing import publication
 

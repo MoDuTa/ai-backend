@@ -18,6 +18,7 @@ from ai_backend.collection.realtime import (
     grid_fingerprint,
     tasks,
 )
+from ai_backend.collection.rental_backfill import COUNTS
 from ai_backend.collection.sources import KST
 from ai_backend.collection.status import rental_attempts
 from ai_backend.collection.time_limit import remaining_seconds, time_limit
@@ -141,7 +142,25 @@ def check_weather(drive, record, now):
     }
 
 
-def _read_reports(drive, kind, day, known):
+def _read_reports(drive, kind, day, runs):
+    known = set()
+    repair = set()
+    for run, previous in runs.items():
+        if previous["kind"] != kind:
+            continue
+        summary = previous.get("collection_summary") or {}
+        if kind in ("weather", "forecast") and summary and "started_at" not in summary:
+            continue  # 구버전 공개본에 없던 수집 기준 시각을 다시 읽는다.
+        if (
+            kind == "rental_history"
+            and "quality_unavailable" not in summary
+            and all(field in summary for field in COUNTS)
+        ):
+            # 네 품질 지표만 보존한 중간 버전의 실행 ID를 다시 조회한다.
+            repair.add(run)
+            continue
+        known.add(run)
+
     added = {}
     unreadable = 0
     for file in drive.reports(kind, day, known):
@@ -151,6 +170,19 @@ def _read_reports(drive, kind, day, known):
             record = public_run(json.loads(file.read_text(encoding="utf-8")), kind, day)
             if record["run"] != file.stem:
                 raise ValueError("실행 ID 불일치")
+            if file.stem in repair:
+                # public_run이 검증한 건수만 복구한다. 누락을 0으로 간주하지 않는다.
+                count = record.get("collection_summary", {}).get("quality_unavailable")
+                if count is None:
+                    continue
+                previous = runs[file.stem]
+                record = {
+                    **previous,
+                    "collection_summary": {
+                        **previous["collection_summary"],
+                        "quality_unavailable": count,
+                    },
+                }
             added[file.stem] = record
         except (ValueError, KeyError, TypeError, AttributeError):
             unreadable += 1
@@ -169,7 +201,7 @@ def _rental_carryover(drive, archive, day, now):
         if checked == now and previous.rental_available:
             return rental_attempts(records.values(), day)
     # 단독 과거 날짜 재게시나 구버전 아카이브에도 자정 회차를 복원한다.
-    extra, _ = _read_reports(drive, "rental_history", prior, set(records))
+    extra, _ = _read_reports(drive, "rental_history", prior, records)
     records.update(extra)
     return rental_attempts(records.values(), day)
 
@@ -195,22 +227,11 @@ def publish_day(drive, archive, day, now):
     unreadable = 0
     rental_available = True
     for kind in KINDS:
-        # 이전 공개본에는 수집 기준 시각이 없으므로 원본 실행 보고서를 다시 읽는다.
-        known = {
-            k
-            for k, r in runs.items()
-            if r["kind"] == kind
-            and not (
-                kind in ("weather", "forecast")
-                and r.get("collection_summary")
-                and "started_at" not in r["collection_summary"]
-            )
-        }
         try:
             # 일부 폴더만 복사된 경우도 이전에 확인한 대여이력 전체를 보존한다.
             until = time.monotonic() + 120 if kind == "rental_history" else None
             with time_limit(until):
-                added, skipped = _read_reports(drive, kind, day, known)
+                added, skipped = _read_reports(drive, kind, day, runs)
                 if kind == "rental_history":
                     carry = _rental_carryover(drive, archive, day, now)
         except (
