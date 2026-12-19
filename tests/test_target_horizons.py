@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from ai_backend.features.build_monthly_dataset import build_monthly_dataset
+from ai_backend.features.monthly_quality import inspect_quality
 from ai_backend.features.registry import RENTAL_COUNTS, STATION_SNAPSHOTS
 from ai_backend.preprocessing.daejeon_targets import build_month
 from ai_backend.training.build_targets import write_targets
@@ -23,6 +24,24 @@ def save(path, records):
     path.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.Table.from_pylist(records), path)
     return path
+
+
+def test_complete_120m_rows_across_batches(tmp_path, monkeypatch):
+    monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", "1")
+    keys = [{"station_no": number, "prediction_at_kst": START} for number in ("1", "2", "3", "4")]
+    features = save(tmp_path / "features.parquet", keys)
+    rows = [{**key, **dict.fromkeys(FULL.target_columns, 0)} for key in keys[:3]]
+    # 네 번째 대여소는 정답과 매칭되는 행이 없는 빈 배치다.
+    rows[1][FULL.target_columns[-1]] = None
+    targets = save(tmp_path / "targets.parquet", rows)
+    with duckdb.connect() as db:
+        report = inspect_quality(
+            db, features, targets, date(2024, 12, 31), date(2025, 1, 1), horizon=FULL
+        )
+    assert report["feature_rows"] == 4
+    assert report["complete_120m_rows"] == 2
+    assert report["matched_target_rows"] == 3
+    assert [entry["count"] for entry in report["target_coverage"].values()] == [3] * 5 + [2]
 
 
 def bucket(at, i, station="1"):
@@ -222,3 +241,77 @@ def test_confirmed_window_does_not_fill_missing_coverage(tmp_path):
             horizon=FULL,
         )
     assert read_at(out, at) == (0, 12, 0, 0, None, None)
+
+
+@pytest.mark.parametrize("basis", ["recorded", "estimated", "evidence"])
+def test_station_batches_keep_all_target_intervals(tmp_path, monkeypatch, basis):
+    stations = ["1", "10", "2"]
+    records = [
+        bucket(START + i * STEP, i, station)
+        for station in stations
+        for i in range(12)
+        if not (station == "2" and (basis == "evidence" or i == 7))
+    ]
+    counts = tuple(
+        save(
+            tmp_path / f"{month}.parquet",
+            [
+                row
+                for row in records
+                if row["bucket_start_kst"].strftime("%Y-%m") == month
+            ],
+        )
+        for month in ("2024-12", "2025-01")
+    )
+    options = {}
+    if basis == "estimated":
+        options["status_files"] = (
+            save(
+                tmp_path / "status.parquet",
+                [
+                    {
+                        "station_no": "2",
+                        "bucket_start_kst": START + 7 * STEP,
+                        "usage_status": "estimated_zero",
+                        "experiment_rental_count": 0,
+                        "experiment_return_count": 0,
+                        "inventory_pair": True,
+                        "city_hour_ok": True,
+                        "station_bracketed": True,
+                        "net_matches": True,
+                    }
+                ],
+            ),
+        )
+    elif basis == "evidence":
+        period = {"start_kst": START, "end_kst": START + 12 * STEP}
+        options["evidence"] = (
+            save(
+                tmp_path / "operation.parquet",
+                [dict(station_no=s, **period) for s in stations],
+            ),
+            save(tmp_path / "coverage.parquet", [period]),
+        )
+    results = []
+    for size in (100, 1):
+        monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", str(size))
+        path = tmp_path / f"{size}.parquet"
+        events = []
+        with duckdb.connect() as db:
+            write_targets(
+                db,
+                counts,
+                date(2024, 12, 1),
+                date(2025, 1, 1),
+                path,
+                horizon=FULL,
+                batch_progress=events.append,
+                **options,
+            )
+        results.append(pq.read_table(path))
+    assert results[0].equals(results[1])
+    assert [event.completed for event in events] == [0, 1, 2, 3]
+    last = [row for row in results[1].to_pylist() if row["prediction_at_kst"] == START]
+    assert [row["station_no"] for row in last] == stations
+    expected = {"recorded": None, "estimated": 44, "evidence": 0}
+    assert last[-1][FULL.target_columns[4]] == expected[basis]

@@ -30,6 +30,8 @@ class RegionalInputs:
 
 
 def _seoul_inputs() -> RegionalInputs:
+    from ai_backend.features.dataset_catalog import shared_training_dir
+
     from .adapters.seoul import load_hourly_inventory, load_seoul_day
     from .adapters.seoul_average import AVERAGE_VERSION, load_seoul_average
 
@@ -37,7 +39,7 @@ def _seoul_inputs() -> RegionalInputs:
         load_seoul_day,
         load_seoul_average,
         AVERAGE_VERSION,
-        training_sets=lambda drive: drive / "training_sets",
+        training_sets=shared_training_dir,
         load_hourly=load_hourly_inventory,
     )
 

@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -11,6 +12,14 @@ from pathlib import Path
 
 from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.features.regions import (
+    SEOUL,
+    artifact_path,
+    artifact_region,
+    evaluation_dir,
+    regional_output,
+    shared_artifact_dir,
+)
 from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context_from_references,
@@ -77,6 +86,10 @@ class ModelRun:
     )
 
     @property
+    def region(self) -> str:
+        return artifact_region(self.manifest)
+
+    @property
     def horizon(self):
         return PredictionHorizon(self.manifest.get("max_minutes", 60))
 
@@ -127,6 +140,9 @@ class ModelRun:
         }
         if "category_encoding" in self.manifest:
             metadata["category_encoding"] = self.manifest["category_encoding"]
+        # 서울 모델의 기존 식별자는 유지해 과거 재검증 기록과의 연결을 보존한다.
+        if self.region != SEOUL:
+            metadata["region"] = self.region
         data = {
             "algorithm": self.algorithm,
             "profile": self.profile,
@@ -289,13 +305,19 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
     )
 
 
-def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun], int]:
-    roots = [(models_dir, "설정 모델 폴더", None)]
+def _model_roots(models_dir: Path, drive: Path | None, region: str) -> list[tuple[Path, str, int | None]]:
+    roots = [(regional_output(models_dir, region), "설정 모델 폴더", None)]
     if drive is not None:
         for minutes in SUPPORTED_HORIZONS:
-            roots.insert(
-                0, (PredictionHorizon(minutes).model_root(drive), "공유 Drive", minutes)
-            )
+            root = shared_artifact_dir(drive, "models", region)
+            roots.insert(0, (PredictionHorizon(minutes).dataset_root(root), "공유 Drive", minutes))
+    return roots
+
+
+def list_model_runs(
+    models_dir: Path, drive: Path | None, *, region: str = SEOUL
+) -> tuple[list[ModelRun], int]:
+    roots = _model_roots(models_dir, drive, region)
     runs: dict[str, ModelRun] = {}
     seen: set[Path] = set()
     unavailable = 0
@@ -309,7 +331,11 @@ def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun
                     continue
                 seen.add(path)
                 try:
+                    artifact_path(root, *folder.relative_to(root).parts)
                     run = read_model_run(folder, source)
+                    if run.region != region:
+                        raise ValueError("모델과 보관 폴더의 지역이 다릅니다.")
+
                     if minutes is not None and run.horizon.max_minutes != minutes:
                         raise ValueError("공유 모델 경로와 예측 시간이 다릅니다.")
                     identity = run.identity
@@ -324,13 +350,23 @@ def list_model_runs(models_dir: Path, drive: Path | None) -> tuple[list[ModelRun
 
 
 def artifacts_directory(folder: Path) -> Path:
+    # Drive에 게시한 평가 폴더는 짧은 임시 이름에서 실행 ID로 바뀐 뒤
+    # artifacts/manifest.json이 Windows의 기본 경로 길이를 넘을 수 있다.
+    if os.name == "nt":
+        absolute = os.path.abspath(folder)
+        if len(absolute + "\\artifacts\\manifest.json") >= 260 and not absolute.startswith(
+            ("\\\\?\\", "\\\\.\\")
+        ):
+            if absolute.startswith("\\\\"):
+                absolute = "UNC\\" + absolute[2:]
+            folder = Path("\\\\?\\" + absolute)
     shared = folder / "artifacts"
     return shared if (shared / "manifest.json").is_file() else folder
 
 
 def saved_report(run: ModelRun) -> dict | None:
     if (
-        report := read_report(run.artifact_dir / "metrics.json", run.profile)
+        report := read_report(run.artifact_dir / "metrics.json", run.profile, region=run.region)
     ) and report.get("max_minutes", 60) == run.horizon.max_minutes:
         return report
     for folder, expected_identity in run.report_fallbacks:
@@ -347,7 +383,7 @@ def saved_report(run: ModelRun) -> dict | None:
             ):
                 continue
             if (
-                (report := read_report(metrics, run.profile))
+                (report := read_report(metrics, run.profile, region=run.region))
                 and report.get("max_minutes", 60) == run.horizon.max_minutes
                 and file_versions(paths) == versions
             ):
@@ -357,19 +393,28 @@ def saved_report(run: ModelRun) -> dict | None:
     return None
 
 
-def read_report(path: Path, profile: str) -> dict | None:
+def read_report(path: Path, profile: str, *, region: str = SEOUL) -> dict | None:
     def metric_row(row: dict) -> dict:
         # 이전 120분 기록은 마지막 한 시간의 두 점수를 단일 모델 점수로 환산할 수 없다.
         if horizon.max_minutes == 120 and not set(horizon.targets).issubset(row):
             raise ValueError("120분 평가에 필요한 구간별 지표가 없습니다.")
         metrics = {}
         for key in horizon.metric_keys:
+            if region != SEOUL and key.startswith("inventory_"):
+                continue
             metric = row.get(key, {})
             samples = metric.get("samples", 0)
             if type(samples) is not int or samples < 0:
                 raise ValueError(f"검증 행 수가 올바르지 않습니다. {key}")
             values = {"samples": samples}
-            for metric_name in ("mae", "mse", "rmse", "bias"):
+            for metric_name in (
+                "mae",
+                "mse",
+                "rmse",
+                "bias",
+                "within_1_pct",
+                "within_2_pct",
+            ):
                 if metric_name != "mae" and metric_name not in metric:
                     continue
                 value = finite_value(metric.get(metric_name))
@@ -382,9 +427,16 @@ def read_report(path: Path, profile: str) -> dict | None:
     manifest_path = path.with_name("manifest.json")
     try:
         report = read_json(path)
+        # 지역 정보가 없는 기존 지표는 같은 폴더의 manifest를 따른다.
+        manifest = read_json(manifest_path) if manifest_path.is_file() else {}
+        if artifact_region(manifest) != region or (
+            "region" in report and artifact_region(report) != region
+        ):
+            return None
         horizon = PredictionHorizon(report.get("max_minutes", 60))
         result = {
             "max_minutes": horizon.max_minutes,
+            "region": region,
             "profile": profile,
             "target_basis": read_target_basis(manifest_path),
             "overall": metric_row(report["overall"]),
@@ -393,14 +445,19 @@ def read_report(path: Path, profile: str) -> dict | None:
                 for month, row in report["monthly"].items()
                 if MONTH_PATTERN.fullmatch(month)
             },
-            "inventory_notes": report.get("inventory_notes", []),
         }
     except (OSError, AttributeError, KeyError, TypeError, ValueError):
         return None
-    if comparison := read_inventory_comparison(report.get("inventory_comparison")):
-        result["inventory_comparison"] = comparison
-    if comparison := read_inventory_comparison(report.get("inventory_comparison_120")):
-        result["inventory_comparison_120"] = comparison
+    if isinstance(report.get("training_diagnostics"), dict):
+        result["training_diagnostics"] = report["training_diagnostics"]
+    if region == SEOUL:
+        if isinstance(report.get("inventory_breakdown"), dict):
+            result["inventory_breakdown"] = report["inventory_breakdown"]
+        result["inventory_notes"] = report.get("inventory_notes", [])
+        if comparison := read_inventory_comparison(report.get("inventory_comparison")):
+            result["inventory_comparison"] = comparison
+        if comparison := read_inventory_comparison(report.get("inventory_comparison_120")):
+            result["inventory_comparison_120"] = comparison
     reason = report.get("selection_unavailable_reason")
     if isinstance(reason, str) and reason:
         result["selection_unavailable_reason"] = reason
@@ -438,7 +495,6 @@ def read_report(path: Path, profile: str) -> dict | None:
     if isinstance(context, dict):
         # A copied or partially synced metrics file must match its manifest before ranking.
         try:
-            manifest = read_json(manifest_path)
             expected = comparison_context_from_references(
                 region=manifest["region"],
                 profile=manifest["profile"],
@@ -493,7 +549,14 @@ def read_inventory_comparison(report: object) -> dict | None:
                 "samples": sample_count(row[method]["samples"]),
                 **{
                     metric: finite_value(row[method][metric])
-                    for metric in ("mae", "rmse", "bias")
+                    for metric in (
+                        "mae",
+                        "rmse",
+                        "bias",
+                        "within_1_pct",
+                        "within_2_pct",
+                    )
+                    if not metric.endswith("_pct") or metric in row[method]
                 },
             }
             for method in METHODS
@@ -510,9 +573,14 @@ def read_inventory_comparison(report: object) -> dict | None:
             },
         }
         if stock_coverage:
-            candidates = sample_count(row["candidate_samples"])
+            raw_count = row["candidate_samples"]
+            candidates = None if raw_count is None else sample_count(raw_count)
             observed = sample_count(row["observed_samples"])
-            if not samples <= observed <= candidates:
+            if candidates is None and row["observation_coverage_pct"] is not None:
+                raise ValueError(
+                    "재고 후보 수가 불명확한 경우 확보율을 계산할 수 없습니다."
+                )
+            if samples > observed or (candidates is not None and observed > candidates):
                 raise ValueError("재고 비교 표본 범위를 확인하세요.")
             result.update(
                 candidate_samples=candidates,
@@ -549,21 +617,19 @@ def evaluation_reports(
     catalog: list[ModelRun] | None = None,
     model_label: str | None = None,
 ) -> dict[str, tuple[str, dict]]:
-    roots = [models_dir]
-    if drive is not None:
-        roots.insert(0, run.horizon.model_root(drive))
     reports = {}
-    for root in roots:
-        evaluations = root / "evaluations"
-        identity_folders = list((evaluations / run.identity).glob("eval-*"))
+    for root, _, minutes in _model_roots(models_dir, drive, run.region):
+        if minutes is not None and minutes != run.horizon.max_minutes:
+            continue
+        identity_folders = list(evaluation_dir(root, run.identity).glob("eval-*"))
         previous_folders = (
-            list((evaluations / run.previous_identity).glob("eval-*"))
+            list(evaluation_dir(root, run.previous_identity).glob("eval-*"))
             if run.previous_identity != run.identity
             else []
         )
-        legacy_folders = tuple((evaluations / run.version).glob("eval-*"))
+        legacy_folders = tuple(evaluation_dir(root, run.version).glob("eval-*"))
         if (previous_folders or legacy_folders) and catalog is None:
-            catalog, _ = list_model_runs(models_dir, drive)
+            catalog, _ = list_model_runs(models_dir, drive, region=run.region)
         if previous_folders and not any(
             item.identity != run.identity
             and item.previous_identity == run.previous_identity
@@ -597,7 +663,8 @@ def evaluation_reports(
                     or manifest.get("model_run_id") == run.version
                 )
                 if (
-                    manifest.get("run_id") != folder.name
+                    artifact_region(manifest) != run.region
+                    or manifest.get("run_id") != folder.name
                     or manifest.get("max_minutes", 60) != run.horizon.max_minutes
                     or not linked
                     or manifest.get("profile") != run.profile
@@ -607,7 +674,7 @@ def evaluation_reports(
                     continue
             except (OSError, TypeError, ValueError):
                 continue
-            report = read_report(artifacts / "metrics.json", run.profile)
+            report = read_report(artifacts / "metrics.json", run.profile, region=run.region)
             if report and report.get("max_minutes", 60) == run.horizon.max_minutes:
                 # Reloaded evaluations must still belong to the baseline/Trial used to score them.
                 if "comparison_model" in report and report[

@@ -1,6 +1,7 @@
 """Drive 기반 학습 요청 화면과 로컬 학습 모듈 간 경계를 검사한다."""
 
 import asyncio
+import json
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -68,6 +69,7 @@ class Catalog(TrainingStore):
                 continue
             for name in remote.REQUIRED:
                 file = {
+                    "id": uuid4().hex,
                     "parents": [month["id"]],
                     "name": name,
                     "mimeType": "application/octet-stream",
@@ -97,7 +99,7 @@ class Queue:
         self.requests = {}
         self.lose_response = False
 
-    def datasets(self, selection=None):
+    def datasets(self, selection=None, *, max_minutes=60):
         if selection:
             selected = selection.training_months + selection.validation_months
             return {PROFILE: tuple(m for m in self.months if m in selected)}
@@ -197,6 +199,7 @@ def test_remote_form_posts_one_request_and_shows_history(queue, retry):
             await user.should_see("대기 · 0%", retries=50)
             assert not submit.enabled
             [saved] = queue.requests.values()
+            assert saved.training.max_minutes == 120
             assert saved.training.training_months == ("2024-01", "2024-02")
             assert (
                 saved.worker_id == "desktop"
@@ -595,3 +598,31 @@ def test_outage_edits_survive_reload_with_last_valid_months(queue, monkeypatch, 
             assert not queue.requests
 
     asyncio.run(scenario())
+
+
+def test_legacy_estimated_history_is_readable_but_not_submittable(monkeypatch):
+    from ai_backend.features.profile_versions import LEGACY_ESTIMATED_TARGET_BASIS
+
+    store = Catalog()
+    old = PROFILE + "-estimated_zero_v1"
+    store.profiles.append({"id": "legacy000001", "name": old, "mimeType": FOLDER})
+    assert store.datasets() == {PROFILE: ("2024-03",)}
+    params = {
+        "algorithm": "lightgbm", "profile": old,
+        "training_months": ["2024-01"], "validation_months": ["2024-03"],
+    }
+    saved = Training.read_saved(json.dumps(params).encode())
+    assert saved.profile == old
+    with pytest.raises(ValueError, match="추정 0건 v1"):
+        saved.check_submission()
+    with pytest.raises(ValueError, match="추정 0건 v1"):
+        Training.model_validate_json(json.dumps(params))
+    with pytest.raises(DriveError, match="추정 0건 v1"):
+        TrainingService(("desktop",)).prepare("desktop", "operator", saved)
+
+    # 폴더명만 새 버전으로 바꾼 경우에도 월별 명세에서 걸러낸다.
+    renamed = saved.model_copy(update={"profile": PROFILE})
+    meta = {"target_basis": LEGACY_ESTIMATED_TARGET_BASIS}
+    monkeypatch.setattr(store, "_get", lambda *args, **kwargs: json.dumps(meta).encode())
+    with pytest.raises(DriveError, match="2024-03.*v1"):
+        store.datasets(renamed)

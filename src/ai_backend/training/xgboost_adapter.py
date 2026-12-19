@@ -59,13 +59,14 @@ class _TrainingBatches(xgb.DataIter):
         self.target = target
         self.categories = categories
         self.fields = raw_fields(data.columns, tuple(data.encoding))
+        self.weight = data.weight_sql(target)
         self.reader = None
 
     def reset(self) -> None:
         if self.reader is not None:
             self.reader.close()
         self.reader = self.data.db.sql(
-            f"SELECT {self.fields}, x.target_{self.target} FROM read_parquet(?) x "
+            f"SELECT {self.fields}, x.target_{self.target}{self.weight} FROM read_parquet(?) x "
             f"WHERE x.target_{self.target} IS NOT NULL",
             params=[self.data.train_files],
         ).to_arrow_reader(BATCH_ROWS)
@@ -75,7 +76,9 @@ class _TrainingBatches(xgb.DataIter):
         if batch is None:
             return False
         frame = categorical_frame(batch, self.data.columns, self.categories)
-        input_data(data=frame, label=batch.column(len(self.data.columns)).to_numpy())
+        width = len(self.data.columns)
+        weight = batch.column(width + 1).to_numpy() if self.weight else None
+        input_data(data=frame, label=batch.column(width).to_numpy(), weight=weight)
         return True
 
 
@@ -123,6 +126,7 @@ def xgboost_scoring(
     threads: int,
     *,
     verify_categories: bool = True,
+    tree_limit: int = 0,
 ) -> ScoringFeatures:
     models_by_dtype = {}
     for target, model in models.items():
@@ -185,7 +189,10 @@ def xgboost_scoring(
                 frame = categorical_frame(batch, columns, typed)
                 matrix = xgb.DMatrix(frame, enable_categorical=True, nthread=threads)
                 predictions.update(
-                    {key: model.predict(matrix) for key, model in group.items()}
+                    {
+                        key: model.predict(matrix, iteration_range=(0, tree_limit))
+                        for key, model in group.items()
+                    }
                 )
         except xgb.core.XGBoostError as exc:
             raise ValueError(f"XGBoost 예측을 실행할 수 없습니다. {exc}") from exc

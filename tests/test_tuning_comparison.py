@@ -224,7 +224,7 @@ def test_open_origin_uses_exact_saved_trial_and_shared_snapshot(
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf8")
     model = read_model_run(folder, "로컬")
     monkeypatch.setattr(
-        model_validation, "scan_validation_sources", lambda *_: ([model], 0, {}, {})
+        model_validation, "scan_validation_sources", lambda *_, region: ([model], 0, {}, {})
     )
     calls = []
 

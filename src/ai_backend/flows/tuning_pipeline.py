@@ -13,13 +13,14 @@ from prefect.settings import (
 )
 
 from ai_backend.features import local_data
+from ai_backend.features.regions import SEOUL
 from ai_backend.flows.training_pipeline import IO_TASK, use_configured_api
 from ai_backend.local_job import local_job
 from ai_backend.training.run_history import Operator
 from ai_backend.training.train_model_c import Selection
 from ai_backend.training.tune_model_c import study_summary, tune_model_c
+from ai_backend.training.tuning_context import TuningContext
 from ai_backend.training.tuning_space import TuningSpace, build_tuning_space
-from ai_backend.training.tuning_storage import load_local_study
 from ai_backend.training.tuning_tracking import TuningTracking
 
 
@@ -47,7 +48,9 @@ def search_trials(
     if not resume and task_run.run_count > 1:
         # Only a failed attempt of this very flow may reopen a newly created study.
         try:
-            existing = load_local_study(storage_dir, study_name)
+            existing = TuningContext(request.get("region", SEOUL)).local(
+                storage_dir, study_name
+            )
         except FileNotFoundError:
             pass
         else:
@@ -106,6 +109,7 @@ def run_tuning_flow(
     space: TuningSpace,
     *,
     storage_dir: Path,
+    region: str = SEOUL,
     study_name: str | None = None,
     resume: bool = False,
     n_trials: int = 20,
@@ -127,6 +131,7 @@ def run_tuning_flow(
     if study_name is None:
         study_name = f"study-{uuid4().hex}"
     request = {
+        "region": TuningContext(region).region,
         "dataset_dir": dataset_dir,
         "selection": selection,
         "space": space.to_dict(),

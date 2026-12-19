@@ -12,22 +12,28 @@ import pyarrow.parquet as pq
 
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
+from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.scratch import check_space
+from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     ESTIMATED_TARGET_BASIS,
+    LEGACY_ESTIMATED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 KEYS = ("station_no", "prediction_at_kst")
+TEXT_CATEGORIES = ("station_no", "model_station_id", "holiday_name")
 TARGETS = DEFAULT_HORIZON.targets
 CATEGORICAL_NUMBERS = ("weekday", "month_of_year", "season", "precipitation_type")
 BATCH_ROWS = 65536
 TARGET_BASIS_LABELS = {
+    **daejeon_policy.LABELS,
     RECORDED_TARGET_BASIS: "기록된 10분 집계만 사용",
     CONFIRMED_TARGET_BASIS: "운영·수집이 확인된 구간 사용",
-    ESTIMATED_TARGET_BASIS: "기록된 집계 + 확인·추정 0건 포함 (v1)",
+    LEGACY_ESTIMATED_TARGET_BASIS: "기록된 집계 + 확인·추정 0건 포함 (v1, 재생성 필요)",
+    ESTIMATED_TARGET_BASIS: "기록된 집계 + 확인·추정 0건 포함 (v2, 기간 경계 적용)",
 }
 
 
@@ -84,8 +90,27 @@ def read_target_basis(manifest_path: Path) -> str | None:
         metadata = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    basis = metadata.get("target_basis") if isinstance(metadata, dict) else None
-    return basis if isinstance(basis, str) and basis in TARGET_BASIS_LABELS else None
+    return manifest_target_basis(metadata)
+
+
+def manifest_target_basis(metadata: object) -> str | None:
+    if not isinstance(metadata, dict):
+        return None
+    basis = metadata.get("target_basis")
+    if not isinstance(basis, str) or basis not in TARGET_BASIS_LABELS:
+        return None
+    if "target_policy" in metadata or basis in daejeon_policy.LABELS:
+        if basis not in daejeon_policy.BASES.values():
+            return None
+        expected = daejeon_policy.metadata(basis)
+        # 2단계 생성본은 정책 ID와 기준에 v1이 내포되어 있다.
+        if metadata.get("target_policy_version", "v1") != expected.pop("target_policy_version"):
+            return None
+        if any(metadata.get(k) != value for k, value in expected.items()):
+            return None
+        if basis in daejeon_policy.LABELS and isinstance(metadata.get("estimated_weight"), bool):
+            return None
+    return basis
 
 
 def validate_target_basis(
@@ -109,6 +134,8 @@ def validate_target_basis(
             for basis, group in by_basis.items()
         )
         raise ValueError(f"정답 기준이 다른 월은 함께 실행할 수 없습니다. {details}")
+    if LEGACY_ESTIMATED_TARGET_BASIS in by_basis:
+        raise ValueError("추정 0건 v1 학습셋은 기간 경계 검사를 위해 v2로 다시 생성하세요.")
     return next(iter(by_basis))
 
 
@@ -125,6 +152,9 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
             for name, dtype in fields.items()
             if name not in {"prediction_at_kst", "snapshot_month"}
         }
+        # 대전의 원본 번호는 정답·실측 연결에만 쓰고 장소를 나타내는 범주 하나만 학습한다.
+        if "model_station_id" in features:
+            del features["station_no"]
         if reference is None:
             reference = features
             columns = tuple(features)
@@ -133,13 +163,15 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
                 f"선택한 월의 피처 열이나 자료형이 다릅니다. {path.parent.name}"
             )
         for name, dtype in features.items():
-            if name in {"station_no", "holiday_name"}:
+            if name in TEXT_CATEGORIES:
                 continue
             if not (
                 pa.types.is_integer(dtype)
                 or pa.types.is_floating(dtype)
                 or pa.types.is_boolean(dtype)
-            ) or name.startswith("target_"):
+            ) or name.startswith(
+                ("target_", "estimated_slots_", "weight_0_30", "weight_30_60", "weight_60_120")
+            ):
                 raise ValueError(f"학습에 사용할 수 없는 피처입니다. {name}")
     return columns
 
@@ -179,21 +211,60 @@ def stage_month(
     columns: tuple[str, ...],
     *,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
+    region: str = SEOUL,
 ) -> dict[str, int]:
     features, targets = source
-    deadlines = horizon.target_end_minutes
-    target_cols = tuple(deadlines)
-    existing = set(pq.read_schema(targets).names)
+    target_cols = horizon.target_columns
+    target_schema = pq.read_schema(targets)
+    existing = set(target_schema.names)
     if not {*KEYS, *target_cols}.issubset(existing):
         raise ValueError(f"모델 C 정답 열을 찾을 수 없습니다. {month}")
     projection = ", ".join(f"f.{identifier(name)}" for name in columns)
+    if "model_station_id" in columns:
+        projection = "f.station_no, " + projection
+    # 구간 종료가 선택 기간을 넘어갈 때 해당 구간의 정답과 가중치만 함께 가린다.
+    if region == DAEJEON:
+        for schema in (pq.read_schema(features), target_schema):
+            dtype = schema.field("station_no").type
+            if not (pa.types.is_string(dtype) or pa.types.is_large_string(dtype)):
+                raise ValueError(f"타슈 대여소 번호는 ST로 시작하는 문자열이어야 합니다. {month}")
+    windows = {f"{lo}_{hi}": (hi-lo)//10 for lo, hi in horizon.intervals}
+    basis = read_target_basis(targets.with_name("manifest.json"))
+    markers = {
+        f"{kind}_{half}"
+        for half in windows
+        for kind in ("estimated_slots", "weight")
+    }
+    if basis in daejeon_policy.LABELS:
+        if not markers <= existing:
+            raise ValueError(f"{month} 대전 추정 칸 수·가중치가 없습니다.")
+    elif markers & existing:
+        raise ValueError(f"{month} 대전 정답 정책과 가중치 열이 일치하지 않습니다.")
+    values = [*target_cols, *sorted(markers & existing)]
+    seoul_markers = {f"last_estimate_{lo}_{hi}" for lo, hi in horizon.intervals}
+    guarded = basis == ESTIMATED_TARGET_BASIS
+    if basis == LEGACY_ESTIMATED_TARGET_BASIS or (guarded and not seoul_markers <= existing):
+        raise ValueError(f"{month} 추정 0건 기간 경계 검사용 정답을 다시 생성하세요.")
+    if not guarded and seoul_markers & existing:
+        raise ValueError(f"{month} 추정 0건 정답과 manifest.json의 기준이 다릅니다.")
+
     # 정답 구간은 [시작, 끝)이므로 끝이 다음 기간의 첫 시각과 같아도 유효하다.
     # 기간 마지막 날 23:20에는 0~30분만 남기고 30~60분부터는 NULL로 둔다.
     boundary = datetime.combine(cutoff, time.min)
-    observations = ", ".join(
-        f"CASE WHEN f.prediction_at_kst <= ?::TIMESTAMP THEN y.{name} END AS {name}"
-        for name in target_cols
-    )
+    # 각 구간의 마지막 추정 칸이 참조한 4주 뒤 시각도 같은 분할 안에 있어야 한다.
+    # 경계에 걸린 구간만 제외하고 같은 행의 다른 구간과 실측 0건은 보존한다.
+    params = []
+    expressions = []
+    for name in values:
+        minutes = int(name.rsplit("_", 1)[1])
+        condition = "f.prediction_at_kst <= ?::TIMESTAMP"
+        params.append(boundary - timedelta(minutes=minutes))
+        if guarded:
+            marker = "y.last_estimate_" + name.split("_", 2)[2]
+            condition += f" AND ({marker} IS NULL OR {marker} < ?::TIMESTAMP)"
+            params.append(boundary - timedelta(weeks=4))
+        expressions.append(f"CASE WHEN {condition} THEN y.{name} END AS {name}")
+    observations = ", ".join(expressions)
     has_label = " OR ".join(f"{name} IS NOT NULL" for name in target_cols)
     db.sql(
         f"""
@@ -206,7 +277,7 @@ def stage_month(
         SELECT * FROM masked WHERE {has_label}
         """,
         params=[
-            *(boundary - timedelta(minutes=deadlines[name]) for name in target_cols),
+            *params,
             str(features),
             str(targets),
             f"{month}-01",
@@ -219,13 +290,34 @@ def stage_month(
         [str(output)],
     ).fetchall():
         raise ValueError(f"피처 또는 정답에 중복된 대여소·시각 키가 있습니다. {month}")
+    if basis in daejeon_policy.LABELS:
+        factor = daejeon_policy.WEIGHT if basis == daejeon_policy.WEIGHTED else 1.0
+        # 결측은 두 방향과 표본 정보가 모두 NULL이어야 한다. 임의의 가중치 혼입을 막는다.
+        checks = [
+            f"""((target_rental_{half} IS NULL AND target_return_{half} IS NULL
+                  AND estimated_slots_{half} IS NULL AND weight_{half} IS NULL)
+              OR (target_rental_{half} >= 0 AND target_return_{half} >= 0
+                  AND estimated_slots_{half} BETWEEN 0 AND {windows[half]} AND estimated_slots_{half}=floor(estimated_slots_{half})
+                  AND weight_{half} = if(estimated_slots_{half}>0,{factor},1.0))) IS NOT TRUE"""
+            for half in windows
+        ]
+        if db.execute(
+            "SELECT 1 FROM read_parquet(?) WHERE " + " OR ".join(checks) + " LIMIT 1",
+            [str(output)],
+        ).fetchall():
+            raise ValueError(
+                f"{month} 대전 추정 칸 수 또는 구간별 학습 가중치가 잘못됐습니다."
+            )
     counts = db.execute(
         "SELECT "
         + ", ".join(f"count({name})" for name in target_cols)
+        + (", countif(NOT regexp_full_match(station_no, 'ST[0-9]+'))" if region == DAEJEON else "")
         + " FROM read_parquet(?)",
         [str(output)],
-    ).fetchall()
-    return dict(zip(horizon.targets, counts[0], strict=True))
+    ).fetchall()[0]
+    if region == DAEJEON and counts[-1]:
+        raise ValueError(f"타슈 대여소 번호 형식을 확인하세요. {month}")
+    return dict(zip(horizon.targets, counts[:horizon.model_count], strict=True))
 
 
 def identifier(name: str) -> str:
@@ -238,7 +330,7 @@ def load_encoding(
     columns: tuple[str, ...],
 ) -> dict[str, list[str]]:
     encoding = {}
-    for key in ("station_no", "holiday_name"):
+    for key in TEXT_CATEGORIES:
         if key not in columns:
             continue
         values = db.execute(
@@ -256,7 +348,7 @@ def install_encoding(
 ) -> None:
     """Restore the same category codes used for training."""
     for key, labels in encoding.items():
-        if key not in {"station_no", "holiday_name"}:
+        if key not in TEXT_CATEGORIES:
             raise ValueError(f"지원하지 않는 범주 코드 열입니다. {key}")
         db.execute(
             f"CREATE OR REPLACE TEMP TABLE code_{key}(label VARCHAR, code FLOAT)"

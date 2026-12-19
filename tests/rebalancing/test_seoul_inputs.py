@@ -1,6 +1,7 @@
 """임시 Drive의 서울 기준판·실적·월 경계 운행을 함께 읽는다."""
 
 import json
+import shutil
 import sys
 from datetime import date, timedelta
 
@@ -23,6 +24,7 @@ from ai_backend.rebalancing.adapters.seoul import (
 from ai_backend.rebalancing.benchmark import main
 from ai_backend.rebalancing.contracts import CenterState, Usage
 from ai_backend.rebalancing.engine import ReturnLimit
+from ai_backend.rebalancing.regions import get_region
 from ai_backend.simulation.seoul import HISTORY, INVENTORY
 
 DAY = date(2025, 1, 1)
@@ -91,7 +93,8 @@ def drive(tmp_path):
     return tmp_path
 
 
-def test_benchmark_cli_report_and_cache(drive, monkeypatch):
+@pytest.mark.parametrize("regional", [False, True])
+def test_benchmark_cli_report_and_cache(drive, monkeypatch, regional):
     path = drive / RENTAL_PROFILE.format(month="2025-01")
     path.parent.mkdir(parents=True, exist_ok=True)
     profile = pa.table(
@@ -108,6 +111,16 @@ def test_benchmark_cli_report_and_cache(drive, monkeypatch):
     pq.write_table(
         profile.replace_schema_metadata({"rental_profile": json.dumps(info)}), path
     )
+    if regional:
+        migrated = drive / "migrated"
+        for kind in ("raw", "processed"):
+            shutil.copytree(
+                drive / kind / "bike/seoul", migrated / "regions/seoul" / kind / "bike"
+            )
+        drive = migrated
+    datasets = (drive / "regions/seoul" if regional else drive) / "training_sets"
+    datasets.mkdir(parents=True)
+    assert get_region("seoul").inputs().datasets(drive) == datasets
     output = drive / "result.json"
     monkeypatch.setattr(
         sys,

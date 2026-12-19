@@ -8,6 +8,7 @@ from test_model_c_training import make_training_fixture
 
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
+    LEGACY_ESTIMATED_TARGET_BASIS,
     RECORDED_TARGET_BASIS,
 )
 from ai_backend.training.evaluate_model_c import evaluate_saved_model, evaluation_months
@@ -257,3 +258,13 @@ def test_independent_test_requires_one_known_matching_target_basis(
         evaluate_saved_model(
             model, datasets, "2024-04", "2024-04", evaluation_kind="independent_test"
         )
+
+
+def test_legacy_estimated_model_requires_retraining_for_independent_test():
+    run = ModelRun(
+        Path("run-example"), "local", "lightgbm", "features-base", ("station_no",),
+        ("2024-01",), ("2024-02",), {}, {"target_basis": LEGACY_ESTIMATED_TARGET_BASIS},
+    )
+    for legacy in (run, replace(run, profile="features-base-estimated_zero_v1", manifest={})):
+        with pytest.raises(ValueError, match="v1 모델.*독립 테스트.*v2"):
+            evaluation_months(legacy, "2024-03", "2024-03", {"2024-03"}, "independent_test")

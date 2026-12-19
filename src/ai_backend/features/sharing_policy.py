@@ -19,6 +19,7 @@ PRIVATE = re.compile(
 # 국내 DEM과 NASA 피처가 같은 조합에 있으면 국내 DEM 제한을 유지한다.
 SRTM_TABLES = {
     "processed/bike/seoul/station_elevation/srtm/station_elevation.parquet",
+    "regions/seoul/processed/bike/station_elevation/srtm/station_elevation.parquet",
     "regions/daejeon/processed/bike/station_elevation/srtm/station_elevation.parquet",
 }
 SRTM_REPORTS = {PurePath(table).with_name("manifest.json").as_posix() for table in SRTM_TABLES}

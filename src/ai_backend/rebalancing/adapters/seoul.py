@@ -8,7 +8,11 @@ from pathlib import Path
 import pandas as pd
 import pyarrow.parquet as pq
 
-from ai_backend.features.registry import STATION_CAPACITY, STATION_SNAPSHOTS
+from ai_backend.features.registry import (
+    RENTAL_COUNTS,
+    STATION_CAPACITY,
+    STATION_SNAPSHOTS,
+)
 from ai_backend.rebalancing.contracts import (
     CenterState,
     NetworkSnapshot,
@@ -17,6 +21,7 @@ from ai_backend.rebalancing.contracts import (
 )
 from ai_backend.rebalancing.engine import ReturnLimit, Trip
 from ai_backend.simulation.seoul import DAY, EPOCH, INVENTORY, daily_trips
+from ai_backend.storage.inputs import input_path
 
 from .base import CityDay as SeoulDay
 from .base import return_options as return_options  # noqa: PLC0414 - 기존 서울 API 호환
@@ -43,8 +48,8 @@ def _unique(frame: pd.DataFrame, label: str) -> pd.DataFrame:
 
 
 def _basis(drive: Path, day: date) -> tuple[str, pd.DataFrame]:
-    stations = pd.read_csv(drive / STATION_SNAPSHOTS, dtype=str)
-    capacities = pd.read_csv(drive / STATION_CAPACITY, dtype=str)
+    stations = pd.read_csv(input_path(drive, STATION_SNAPSHOTS), dtype=str)
+    capacities = pd.read_csv(input_path(drive, STATION_CAPACITY), dtype=str)
     # 학습셋과 동일하게 월별 마지막 공개일 다음 날부터 유효하다.
     published = stations.groupby("snapshot_month").portal_modified_date.max()
     unpublished = set(
@@ -75,7 +80,7 @@ def _basis(drive: Path, day: date) -> tuple[str, pd.DataFrame]:
 
 
 def _midnight(drive: Path, start: datetime) -> dict[str, int]:
-    path = drive / INVENTORY / f"{start:%Y-%m}.parquet"
+    path = input_path(drive, INVENTORY) / f"{start:%Y-%m}.parquet"
     if not path.is_file():
         raise ValueError(f"자정 재고 파일이 없습니다: {path.name}")
     frame = pq.read_table(
@@ -101,7 +106,7 @@ def load_hourly_inventory(drive: Path, day: date) -> dict[datetime, dict[str, in
     end = start + timedelta(days=1)
     hourly = {}
     for month in sorted({start.strftime("%Y-%m"), end.strftime("%Y-%m")}):
-        path = drive / INVENTORY / f"{month}.parquet"
+        path = input_path(drive, INVENTORY) / f"{month}.parquet"
         if not path.is_file():
             continue
         frame = pq.read_table(
@@ -119,7 +124,7 @@ def load_hourly_inventory(drive: Path, day: date) -> dict[datetime, dict[str, in
 
 def _recent(drive: Path, start: datetime) -> dict[str, dict[int, Usage]]:
     previous = start - timedelta(hours=1)
-    path = drive / "processed/bike/seoul/rental_10min" / f"{previous:%Y-%m}.parquet"
+    path = input_path(drive, RENTAL_COUNTS) / f"{previous:%Y-%m}.parquet"
     buckets = defaultdict(dict)
     if path.is_file():
         frame = pq.read_table(

@@ -19,6 +19,7 @@ from ai_backend.features.dataset_catalog import list_datasets
 from ai_backend.features.drive_catalog import seed
 from ai_backend.features.monthly_inputs import find_month_inputs
 from ai_backend.features.registry import DAEJEON_LABELS, GROUP_OUTPUT_COLUMNS
+from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.preprocessing import daejeon_srtm, daejeon_targets, seoul_srtm
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
 from ai_backend.training.prediction_horizons import PredictionHorizon
@@ -143,11 +144,78 @@ def drive(tmp_path: Path):
     return root
 
 
+def test_monthly_pipeline_separates_regions_and_rechecks_sources(drive, tmp_path, monkeypatch):
+    def reject_seoul(*args, **kwargs):
+        pytest.fail("대전 요청에서 서울 원본에 접근했습니다.")
+
+    monkeypatch.setattr("ai_backend.flows.monthly_pipeline.prepare_seoul_inputs", reject_seoul)
+    out = tmp_path / "sets"
+    plan = MonthlyPipeline(drive, out, ("dc",), "daejeon")
+    seoul = MonthlyPipeline(drive, out, ("dc",), "seoul")
+    assert plan.prepare(MONTH) == []
+    assert plan.generate(MONTH) == (3 * 144 * 30, 1)
+    assert plan.generate(MONTH) is None
+    with pytest.raises(ValueError, match="카탈로그"):
+        plan.generate(MONTH, expected_catalog="changed")
+    with pytest.raises(FileExistsError):
+        plan.generate(MONTH, reuse=False)
+    dataset_id = plan.verify(MONTH)
+    published = plan.publish(MONTH, dataset_id)
+    assert published == drive.resolve() / "regions/daejeon/training_sets/features-dc" / MONTH
+    assert plan.publish(MONTH, dataset_id) == published
+    assert not seoul.folder(MONTH).exists()
+    assert not (drive / "training_sets").exists()
+    assert not (drive / "processed").exists()
+
+    # 이전 서울 학습셋은 지역 항목이 없다. 대전 폴더에 있더라도 재사용할 수 없다.
+    path = plan.folder(MONTH) / "manifest.json"
+    original = path.read_bytes()
+    record = json.loads(original)
+    del record["region"]
+    path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="지역"):
+        plan.generate(MONTH)
+    with pytest.raises(ValueError, match="지역"):
+        plan.verify(MONTH)
+    with pytest.raises(ValueError, match="지역"):
+        plan.publish(MONTH, dataset_id)
+    path.write_bytes(original)
+    record = json.loads(original)
+    record["feature_groups"] = ["sd"]
+    path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="피처 조합"):
+        plan.generate(MONTH)
+    path.write_bytes(original)
+    target = source_path(drive, "targets", MONTH).with_name("manifest.json")
+    target.write_bytes(target.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="입력 버전"):
+        plan.generate(MONTH)
+
+
+def test_daejeon_pipeline_rejects_seoul_options_and_missing_gap_policy(drive, tmp_path):
+    out = tmp_path / "sets"
+    with pytest.raises(ValueError, match="자동 정제"):
+        MonthlyPipeline(drive, out, (), "daejeon", prepare_missing=True)
+    with pytest.raises(ValueError, match="기록 기반"):
+        MonthlyPipeline(drive, out, (), "daejeon", include_estimated_zeros=True)
+    with pytest.raises(ValueError, match="지역"):
+        MonthlyPipeline(drive, out, (), "unknown")
+    with pytest.raises(ValueError, match="피처"):
+        MonthlyPipeline(drive, out, ("population_sdot",), "daejeon").prepare(MONTH)
+    target = source_path(drive, "targets", MONTH).with_name("manifest.json")
+    record = json.loads(target.read_bytes())
+    del record["gap_policy"]
+    target.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="분할별 공백"):
+        MonthlyPipeline(drive, out, (), "daejeon").prepare(MONTH)
+    assert not out.exists()
+
+
 def test_dc_selection_and_region_isolation(drive, tmp_path):
     out = tmp_path / "out"
     entries = list_datasets(drive, out, region="daejeon")
     assert not any(not e.registered for e in entries)
-    [dc] = [e for e in entries if "DC" in e.name]
+    [dc] = [e for e in entries if "DC" in e.name and e.files]
     assert dc.period == "2025-04-01 ~ 2025-04-30"
     assert "dc" not in find_month_inputs(drive, MONTH).files
     assert "dc" in find_month_inputs(drive, MONTH, region="daejeon").files
@@ -336,7 +404,9 @@ def test_one_bad_map_does_not_disable_other_groups(all_maps, key):
     path = source_path(all_maps, "station_neighbors_" + key, MONTH)
     path.write_bytes(b"damaged")
     inputs = find_month_inputs(all_maps, MONTH, region="daejeon")
-    assert set(inputs.files) & set(DAEJEON_LABELS) == {"sd", "od", "dc"} - {key}
+    assert set(inputs.files) & set(DAEJEON_LABELS) == {
+        "month", "season", "weekend", "recent_usage", "sd", "od", "dc"
+    } - {key}
     assert key in inputs.custom_errors
 
 
@@ -418,7 +488,9 @@ def test_height_mismatch_keeps_neighbor_options(all_maps, heights, invalid, tmp_
     report.write_text(json.dumps(info), encoding="utf8")
     inputs = find_month_inputs(all_maps, MONTH, region="daejeon")
     assert "srtm_elevation" in inputs.custom_errors
-    assert set(inputs.files) & set(DAEJEON_LABELS) == {"sd", "od", "dc"}
+    assert set(inputs.files) & set(DAEJEON_LABELS) == {
+        "month", "season", "weekend", "recent_usage", "sd", "od", "dc"
+    }
     with pytest.raises(ValueError, match="NASA SRTM"):
         build_monthly_dataset(
             all_maps, tmp_path / "out", MONTH, ("srtm_elevation",), region="daejeon"
@@ -453,6 +525,26 @@ def test_daejeon_neighbor_checkboxes(all_maps, heights, tmp_path):
             await user.should_see(
                 kind=ui.checkbox, content=DAEJEON_LABELS["dc"], retries=40
             )
+            [policy] = user.find(marker="dataset-target-policy").elements
+            await user.should_see("60~120분은 6칸")
+            await user.should_see("기록 기반 A 자료")
+            await user.should_not_see("target_rental_60_120")
+            assert policy.value == "A" and set(policy.options) == {"A", "B", "C"}
+            [generate] = user.find(kind=ui.button, content="월별 데이터셋 생성").elements
+            for choice in ("B", "C"):
+                with user:
+                    policy.set_value(choice)
+                await user.should_see("현재 A만 생성할 수 있어요.")
+                assert not generate.enabled
+            with user:
+                policy.set_value("A")
+            assert generate.enabled
+            for key in ("recent_usage", "month", "season", "weekend"):
+                [box] = [
+                    item for item in user.find(kind=ui.checkbox).elements
+                    if item.text == DAEJEON_LABELS[key]
+                ]
+                assert box.enabled and not box.value
             for key in ("srtm_elevation", "sd", "od", "dc"):
                 [box] = user.find(
                     kind=ui.checkbox, content=DAEJEON_LABELS[key]
@@ -468,9 +560,333 @@ def test_daejeon_neighbor_checkboxes(all_maps, heights, tmp_path):
             for key in ("srtm_elevation", "sd", "od", "dc"):
                 assert set(GROUP_OUTPUT_COLUMNS[key]) <= set(frame.columns)
             assert not (all_maps / "training_sets").exists()
+            await user.should_see("이미 생성됐습니다.", retries=80)
+            assert region.enabled
+            with user:
+                region.set_value("seoul")
+            await user.should_not_see("대전 정답 정책", retries=80)
 
     asyncio.run(view())
 
+
+def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
+    from ai_backend.training.model_c_data import (
+        feature_columns,
+        load_encoding,
+        stage_month,
+    )
+
+    path = source_path(drive, "station_identity", MONTH)
+    path.parent.mkdir()
+    stations = source_path(drive, "monthly_stations", MONTH)
+    report = stations.parent.parent / "manifest.json"
+    station_report = json.loads(report.read_text("utf8"))
+    station_report["trip_checksums"][MONTH] = "current"
+    report.write_text(json.dumps(station_report), encoding="utf8")
+    snapshots = pd.read_parquet(stations)
+    snapshots["model_station_id"] = ["DJ_A", "DJ_B", "DJ_C", "DJ_FUTURE"]
+    snapshots["available_from_kst"] = snapshots.month_end_exclusive_kst
+    version = path.parent.parent / "station_rekey_v1"
+    version.mkdir()
+    target = source_path(drive, "targets", MONTH)
+    replacement = version / target.relative_to(version.parent)
+    replacement.parent.mkdir(parents=True)
+    new = pd.read_parquet(target)
+    new["target_rental_0_30"] = 7
+    new.to_parquet(replacement, index=False)
+    updated = json.loads(target.with_name("manifest.json").read_text("utf8"))
+    updated["sha256"] = checksum(replacement)
+    receipt = replacement.with_name("manifest.json")
+    meta(receipt, **updated)
+
+    def publish():
+        snapshots.to_parquet(path, index=False)
+        meta(
+            path.with_name("manifest.json"),
+            source_manifest_sha256=checksum(report),
+            source_sha256=checksum(stations),
+            outputs={path.name: {"sha256": checksum(path)}},
+        )
+        meta(
+            version / "manifest.json",
+            version=version.name,
+            identity_sha256=checksum(path),
+            trip_checksums=json.loads(report.read_text("utf8"))["trip_checksums"],
+            outputs={
+                p.relative_to(version).as_posix(): checksum(p)
+                for p in (replacement, receipt)
+            },
+        )
+
+    out = tmp_path / "sets"
+    plan = MonthlyPipeline(drive, out, ("dc",), "daejeon", station_identity=False)
+    publish()
+    with pytest.raises(ValueError, match="내부 ID 적용 여부"):
+        plan.generate(MONTH)
+
+    def swap_targets(*args, **kwargs):
+        result = find_month_inputs(*args, **kwargs)
+        replacement.write_bytes(target.read_bytes())
+        receipt.write_bytes(target.with_name("manifest.json").read_bytes())
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr("ai_backend.features.build_monthly_dataset.find_month_inputs", swap_targets)
+        with pytest.raises(ValueError, match="보정 정답"):
+            build_monthly_dataset(drive, out, MONTH, ("dc",), region="daejeon")
+    new.to_parquet(replacement, index=False)
+    meta(receipt, **updated)
+
+    def swap_after_discovery(*args, **kwargs):
+        result = find_month_inputs(*args, **kwargs)
+        snapshots.assign(model_station_id=["X", "Y", "Z", "W"]).to_parquet(path, index=False)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr("ai_backend.features.build_monthly_dataset.find_month_inputs", swap_after_discovery)
+        with pytest.raises(ValueError, match="내부 ID"):
+            build_monthly_dataset(drive, out, MONTH, ("dc",), region="daejeon")
+    assert not list(out.rglob("features.parquet"))
+    publish()
+    build_monthly_dataset(drive, out, MONTH, ("dc",), region="daejeon")
+    folder = out / "regions/daejeon/features-dc-id_v1" / MONTH
+    features = folder / "features.parquet"
+    assert set(pd.read_parquet(features).model_station_id) == {"DJ_A", "DJ_B", "DJ_C"}
+    assert checksum(folder / "targets.parquet") == checksum(replacement)
+    manifest = json.loads((folder / "manifest.json").read_text("utf8"))
+    assert manifest["station_identity"]["snapshot_month"] == "2025-03"
+    assert any(p.endswith("station_identity.parquet") for p in manifest["source_files"])
+    cols = feature_columns([features])
+    assert "model_station_id" in cols and "station_no" not in cols
+    staged = tmp_path / "sample.parquet"
+    with duckdb.connect() as db:
+        stage_month(
+            db,
+            (features, folder / "targets.parquet"),
+            staged,
+            MONTH,
+            date(2025, 5, 1),
+            cols,
+            region="daejeon",
+        )
+        assert load_encoding(db, [str(staged)], cols) == {"model_station_id": ["DJ_A"]}
+    assert pd.read_parquet(staged).station_no.tolist() == ["ST0003"]
+    # 빈 실적 디렉터리가 있어도 내부 ID와 일치하는 사전 생성 120분 정답을 선택한다.
+    source_path(drive, "rentals", MONTH).parent.mkdir(parents=True, exist_ok=True)
+    prebuilt = target.parents[2] / "model_c_recorded_v1_120m-v2" / MONTH / target.name
+    prebuilt.parent.mkdir(parents=True)
+    new.assign(target_rental_60_120=1, target_return_60_120=2).to_parquet(prebuilt, index=False)
+    meta(prebuilt.with_name("manifest.json"),
+         **{**updated, "sha256": checksum(prebuilt), "max_minutes": 120})
+    release = prebuilt.parents[1] / "manifest.json"
+    meta(release, identity_sha256=checksum(path), outputs={MONTH: {"sha256": "older"}})
+    horizon = PredictionHorizon(120)
+    wrong = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
+    assert "최상위 manifest" in wrong.custom_errors["rentals"]
+    meta(release, identity_sha256=checksum(path), range=[MONTH, MONTH],
+         outputs={MONTH: {"sha256": checksum(prebuilt)}})
+    inputs = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
+    assert not inputs.extended_targets and inputs.files["rentals"][0] == prebuilt
+
+    def listed():
+        return [e for e in list_datasets(drive, out, region="daejeon", horizon=horizon)
+                if e.selection_key.startswith("source:targets")]
+
+    assert listed()[0].files == (prebuilt,)
+    trips = source_path(drive, "rentals", MONTH)
+    trips.touch()
+    meta(trips.with_name("manifest.json"), range=["2025-03", MONTH])
+    assert listed()[0].files == (replacement,)
+    from ai_backend.preprocessing.publication import PENDING
+    from ai_backend.preprocessing.tashu_10min import INTERNAL
+
+    pending = trips.parent / PENDING
+    pending.touch()
+    for minutes in (30, 60):
+        ready = find_month_inputs(drive, MONTH, region="daejeon", horizon=PredictionHorizon(minutes))
+        assert ready.files["rentals"][0] == replacement
+        assert not ready.can_estimate_targets
+        assert "게시 중" in ready.custom_errors["daejeon_estimates"]
+    pending.unlink()
+    meta(trips.with_name("manifest.json"), range=["2025-01", MONTH],
+         excluded_if_either_station=sorted(INTERNAL))
+    for m in ("2025-01", "2025-03"):
+        trips.with_name(f"{m}.parquet").touch()
+    ready = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
+    assert ready.extended_targets and not ready.can_estimate_targets
+    assert "2025-02" in ready.custom_errors["daejeon_estimates"]
+    trips.with_name("2025-02.parquet").touch()
+    assert find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon).can_estimate_targets
+    other = prebuilt.parents[1] / "2025-03" / prebuilt.name
+    other.parent.mkdir()
+    other.touch()
+    assert [e.files for e in listed()] == [(replacement,), (other,)]
+    other.unlink()
+    replacement.unlink()
+    inputs = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
+    assert not inputs.extended_targets and inputs.files["rentals"][0] == prebuilt
+    assert listed()[0].files == (prebuilt,)
+    plan = MonthlyPipeline(drive, out, (), "daejeon", horizon=horizon)
+    plan.generate(MONTH)
+    assert checksum(plan.folder(MONTH) / "targets.parquet") == checksum(prebuilt)
+    saved = plan.folder(MONTH) / "manifest.json"
+    record = json.loads(saved.read_text("utf8"))
+    assert record["target_mode"] == "prebuilt"
+    for identity in ({"version": "station_rekey_v2"}, {}, True, None):
+        saved.write_text(json.dumps({**record, "station_identity": identity}), encoding="utf8")
+        with pytest.raises(ValueError, match="내부 ID 버전"):
+            plan.generate(MONTH)
+        with pytest.raises(ValueError, match="내부 ID 버전"):
+            plan.verify(MONTH)
+    saved.write_text(json.dumps(record), encoding="utf8")
+    assert plan.verify(MONTH) == record["dataset_id"]
+
+    # 내부 ID가 있는 사전 생성본도 새 월을 추가하면 기존 월을 다시 사용할 수 있다.
+    base = json.loads(release.read_text("utf8"))
+    extended = {**base, "range": [MONTH, "2025-05"],
+                "outputs": {**base["outputs"], "2025-05": {"sha256": "new"}}}
+    meta(release, **extended)
+    assert plan.generate(MONTH) is None
+    assert plan.verify(MONTH) == record["dataset_id"]
+    meta(release, **{**extended, "identity_sha256": "changed"})
+    with pytest.raises(ValueError, match="내부 ID"):
+        plan.generate(MONTH)
+    meta(release, **base)
+
+    # 게시 전 60분 기준 정답이 복원되어도 이미 만든 월은 사전 생성본으로 검증한다.
+    new.to_parquet(replacement, index=False)
+    assert find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon).extended_targets
+    assert plan.prepare(MONTH) == []
+    assert plan.generate(MONTH) is None
+    del record["target_mode"]
+    saved.write_text(json.dumps(record), encoding="utf8")
+    assert plan.generate(MONTH) is None
+    original = prebuilt.read_bytes()
+    prebuilt.write_bytes(original + b"modified")
+    with pytest.raises(ValueError, match="입력 버전"):
+        plan.generate(MONTH)
+    prebuilt.write_bytes(original)
+    replacement.unlink()
+    with pytest.raises(ValueError, match="60분 기준 정답"):
+        plan.matching_sources(MONTH, {**record, "target_mode": "augmented"})
+    with pytest.raises(ValueError, match="생성 방식"):
+        plan.matching_sources(MONTH, {**record, "target_mode": "invalid"})
+    with pytest.raises(ValueError, match="60분 기준 정답"):
+        build_monthly_dataset(drive, out, MONTH, (), region="daejeon", horizon=horizon, target_policy="B")
+    new.to_parquet(replacement, index=False)
+    snapshots.loc[0, "model_station_id"] = "DJ_B"
+    publish()
+    with pytest.raises(ValueError, match="일대일"):
+        build_monthly_dataset(drive, out, MONTH, (), region="daejeon")
+    replacement.unlink()
+    assert (
+        "rentals" in find_month_inputs(drive, MONTH, region="daejeon").missing_required
+    )
+
+
+@pytest.mark.parametrize("policy", ["A", "B", "C"])
+@pytest.mark.parametrize("last", ["2025-04", "2025-05"])
+def test_extended_receipt_only_reuses_unchanged_months(drive, tmp_path, policy, last):
+    from ai_backend.preprocessing.tashu_10min import INTERNAL
+
+    trips = source_path(drive, "rentals", MONTH).parent
+    trips.mkdir(parents=True, exist_ok=True)
+    outputs = {}
+    for m in ("2025-03", MONTH, "2025-05", "2025-06"):
+        path = trips / f"{m}.parquet"
+        pd.DataFrame({
+            "station_no": ["ST0003"], "bucket_start_kst": [pd.Timestamp(f"{m}-01 07:10")],
+            "rental_count": [1], "return_count": [1],
+        }).to_parquet(path, index=False)
+        outputs[m] = {"sha256": checksum(path), "rows": 1}
+    receipt = trips / "manifest.json"
+
+    def publish(last, gaps=()):
+        meta(receipt, range=["2025-03", last], excluded_if_either_station=sorted(INTERNAL),
+             citywide_no_rentals_12h_kst_half_open=gaps,
+             outputs={m: entry for m, entry in outputs.items() if m <= last})
+
+    publish(last)
+    stations = source_path(drive, "monthly_stations", MONTH)
+    hashes = {m: entry["sha256"] for m, entry in outputs.items() if m <= "2025-05"}
+    report = stations.parent.parent / "manifest.json"
+    meta(report, trip_checksums=hashes,
+         outputs={"monthly/monthly.parquet": {"sha256": checksum(stations), "rows": 4}})
+    identity = source_path(drive, "station_identity", MONTH)
+    identity.parent.mkdir()
+    table = pd.read_parquet(stations).iloc[:3].copy()
+    table["model_station_id"] = table.station_no
+    table["available_from_kst"] = table.month_end_exclusive_kst
+    pd.concat([table.assign(snapshot_month=m) for m in hashes]).to_parquet(identity, index=False)
+    meta(identity.with_name("manifest.json"), source_manifest_sha256=checksum(report),
+         source_sha256=checksum(stations), outputs={identity.name: {"sha256": checksum(identity)}})
+    release = identity.parent.parent / "station_rekey_v1"
+    release.mkdir()
+    meta(release / "manifest.json", version=release.name, identity_sha256=checksum(identity),
+         trip_checksums=hashes, outputs={})
+    baseline = source_path(drive, "targets", MONTH).with_name("manifest.json")
+    original = json.loads(baseline.read_text("utf8"))
+    original["sources"] = {f"{m}.parquet": h for m, h in hashes.items()}
+    meta(baseline, **original)
+
+    plan = MonthlyPipeline(drive, tmp_path / "out", (), "daejeon", target_policy=policy,
+                           horizon=PredictionHorizon(120))
+    plan.generate(MONTH)
+    dataset_id = plan.verify(MONTH)
+    publish("2025-06", [("2025-06-01", "2025-06-02")])
+    if last == MONTH:
+        # 5월이 추가되면 4월 말의 다음 달 실적 범위가 달라진다.
+        with pytest.raises(ValueError, match="입력 버전"):
+            plan.generate(MONTH)
+        return
+    assert plan.prepare(MONTH) == []
+    assert plan.generate(MONTH) is None
+    assert plan.verify(MONTH) == dataset_id
+    assert plan.publish(MONTH, dataset_id).is_dir()
+    saved = json.loads((plan.folder(MONTH) / "manifest.json").read_text("utf8"))
+    saved.pop("target_receipt_scope")
+    with pytest.raises(ValueError, match="입력 버전"):
+        plan.matching_sources(MONTH, saved)
+    publish("2025-06", [("2025-04-30 12:00", "2025-05-01 01:00")])
+    with pytest.raises(ValueError, match="입력 버전"):
+        plan.generate(MONTH)
+    publish("2025-06")
+    (trips / "2025-05.parquet").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="입력 버전"):
+        plan.generate(MONTH)
+
+
+def test_rekey_rejects_replaced_identity_pair_before_seal(tmp_path):
+    from ai_backend.preprocessing import daejeon_rekey as rekey
+
+    identity = tmp_path / "id.parquet"
+    out = tmp_path / "release"
+    trips = tmp_path / "trips"
+    out.mkdir()
+    trips.mkdir()
+    meta(trips / "manifest.json", outputs={})
+    for model_id in ("old", "new"):
+        pd.DataFrame([{"snapshot_month": MONTH, "station_no": "1", "model_station_id": model_id}]).to_parquet(identity)
+        meta(identity.with_name("manifest.json"), outputs={identity.name: {"sha256": checksum(identity)}})
+        if model_id == "old":
+            approved = checksum(identity)
+    with pytest.raises(ValueError, match="판본 불일치"):
+        rekey.seal(identity, trips, out, expected_hash=approved)
+    assert not (out / "manifest.json").exists()
+
+
+def test_rekey_never_reuses_a_future_number():
+    from ai_backend.preprocessing.daejeon_rekey import aliases_at
+
+    feb, mar, apr = pd.period_range("2025-02", "2025-04", freq="M")
+    ids = {
+        feb: pd.Series({"ST1": "A", "ST2": "B"}),
+        mar: pd.Series({"ST1": "B"}),
+        apr: pd.Series({"ST3": "A"}),
+    }
+    assert aliases_at(ids, feb) == {"A": "ST1", "B": "ST2"}
+    assert aliases_at(ids, mar) == {"B": "ST1"}
+    assert aliases_at(ids, apr) == {"B": "ST1", "A": "ST3"}
 
 @pytest.mark.parametrize("with_height", [False, True])
 def test_station_rollback_during_feature_read_uses_verified_snapshot(
@@ -602,6 +1018,10 @@ def test_extended_daejeon_target_generation_and_monthly_selection(
     assert report["outputs"][MONTH]["all_intervals"] == complete
     build_monthly_dataset(drive, out, MONTH, (), region="daejeon", horizon=horizon)
     folder = out / f"horizon-{tag}/regions/daejeon/features-base" / MONTH
+    plan = MonthlyPipeline(drive, out, (), "daejeon", horizon=horizon)
+    assert plan.folder(MONTH) == folder
+    published = plan.publish(MONTH, plan.verify(MONTH))
+    assert published == drive / f"regions/daejeon/training_sets/horizon-{tag}/features-base" / MONTH
     assert checksum(folder / "targets.parquet") == checksum(
         extended / MONTH / "targets.parquet"
     )
@@ -609,3 +1029,42 @@ def test_extended_daejeon_target_generation_and_monthly_selection(
         find_month_inputs(drive, MONTH, region="daejeon").files["rentals"][0]
         == original
     )
+
+    if minutes == 120:
+        release = extended / "manifest.json"
+        original_release = release.read_bytes()
+        saved = json.loads((folder / "manifest.json").read_text("utf8"))
+        assert saved["target_mode"] == "prebuilt"
+        expanded = {
+            **report, "range": [MONTH, "2025-05"],
+            "outputs": {**report["outputs"], "2025-05": {"sha256": "new"}},
+            "input_manifest_sha256": "extended", "coverage_sha256": "extended",
+            "gaps_kst_half_open": [["2025-05-10", "2025-05-12"]],
+        }
+        meta(release, **expanded)
+        assert plan.generate(MONTH) is None
+        assert plan.verify(MONTH) == saved["dataset_id"]
+        assert plan.publish(MONTH, saved["dataset_id"]) == published
+
+        legacy = dict(saved)
+        legacy.pop("target_receipt_scope")
+        with pytest.raises(ValueError, match="입력 버전"):
+            plan.matching_sources(MONTH, legacy)
+        for change in (
+            {"target_writer_sha256": "changed"},
+            {"gaps_kst_half_open": [["2025-05-01 00:30", "2025-05-02"]]},
+            {"outputs": {**expanded["outputs"], MONTH: {**report["outputs"][MONTH], "rows": 0}}},
+            {"range": [MONTH, MONTH], "outputs": report["outputs"]},
+        ):
+            meta(release, **{**expanded, **change})
+            with pytest.raises(ValueError, match="입력 버전"):
+                plan.generate(MONTH)
+        # 적용 범위 기록이 없는 구버전은 원래 명세의 바이트가 같아야 한다.
+        release.write_bytes(original_release)
+        plan.matching_sources(MONTH, legacy)
+
+
+def test_pipeline_rejects_missing_identity_before_generation(drive, tmp_path):
+    plan = MonthlyPipeline(drive, tmp_path / "sets", ("dc",), "daejeon", station_identity=True)
+    with pytest.raises(ValueError, match="내부 ID 적용 여부"):
+        plan.generate(MONTH)

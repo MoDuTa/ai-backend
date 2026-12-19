@@ -1,11 +1,12 @@
 name: Discord merge notifications
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 permissions: {}
 jobs:
   notify:
-    if: github.event.pull_request.merged == true
+    # Fork PRs cannot access the Discord Actions secret.
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -15,7 +16,7 @@ jobs:
         shell: python
         run: |
           import json, os, urllib.request
-          from urllib.parse import urlparse
+          from urllib.parse import parse_qsl, urlencode, urlparse
           with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as f:
               event = json.load(f)
           pr = event['pull_request']
@@ -25,6 +26,10 @@ jobs:
           parsed = urlparse(url)
           if parsed.scheme != 'https' or parsed.hostname != 'discord.com' or not parsed.path.startswith('/api/webhooks/'):
               raise SystemExit('Missing or invalid DISCORD_MERGE_WEBHOOK secret')
+          # Ask Discord to return the saved message instead of an empty 204.
+          query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+          query['wait'] = 'true'
+          url = parsed._replace(query=urlencode(query)).geturl()
           repo = event['repository']['full_name']
           title = pr['title'][:200]
           payload = {
@@ -46,6 +51,9 @@ jobs:
           }, method='POST')
           try:
               with urllib.request.urlopen(request, timeout=20) as response:
-                  print(f'Discord notification delivered: HTTP {response.status}')
+                  message_id = json.load(response).get('id') if response.status == 200 else None
+                  if not isinstance(message_id, str) or not message_id.isdigit():
+                      raise SystemExit('Discord did not confirm message creation')
+                  print(f'Discord confirmed message creation for PR #{pr["number"]}')
           except Exception:
               raise SystemExit('Discord delivery failed; check webhook configuration and rerun this job') from None

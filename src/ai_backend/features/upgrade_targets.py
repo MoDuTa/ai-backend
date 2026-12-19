@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 import duckdb
 import pyarrow.parquet as pq
 
-from ai_backend.duckdb_config import duckdb_memory_limit
+from ai_backend.core import settings as storage_settings
+from ai_backend.duckdb_config import monthly_config
 from ai_backend.features import daejeon_monthly
 from ai_backend.features.data_versions import (
     checksum,
@@ -39,6 +40,7 @@ from ai_backend.local_job import local_job
 from ai_backend.preprocessing.daejeon_targets import split
 from ai_backend.preprocessing.publication import commit_directory
 from ai_backend.scratch import scratch_root
+from ai_backend.storage.inputs import comparable_sources, seoul_source_metadata
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     ESTIMATED_TARGET_BASIS,
@@ -184,9 +186,16 @@ def _write_targets(db, inputs, original, horizon, target, hashes):
 def _check_overlap(db, previous, current, inputs):
     """추가 구간만 유효해 새로 나타난 행은 허용하고, 기존 정답의 누락·변경은 막는다."""
     check_keys(db, previous, inputs.start, inputs.end)
+    columns = list(DEFAULT_HORIZON.target_columns)
+    if inputs.files.get("rental_status"):
+        # 같은 0건이어도 추정 시점이 다르면 분할 경계에서 유효 표본이 달라진다.
+        markers = [f"last_estimate_{lo}_{hi}" for lo, hi in DEFAULT_HORIZON.intervals]
+        if not set(markers).issubset(pq.read_schema(previous).names):
+            raise ValueError("추정 0건의 마지막 추정 시각이 없습니다. 원본 학습셋을 다시 생성하세요.")
+        columns.extend(markers)
     differs = " OR ".join(
         f"old.{col} IS DISTINCT FROM new.{col}"
-        for col in DEFAULT_HORIZON.target_columns
+        for col in columns
     )
     if db.execute(
         f"""SELECT 1 FROM read_parquet(?) old FULL JOIN read_parquet(?) new
@@ -227,14 +236,7 @@ def upgrade_targets(
 
     with (
         TemporaryDirectory(dir=scratch_root(), prefix="moduta-upgrade-") as tmp,
-        duckdb.connect(
-            config={
-                "threads": 2,
-                "preserve_insertion_order": False,
-                "temp_directory": tmp,
-                "memory_limit": duckdb_memory_limit(),
-            }
-        ) as db,
+        duckdb.connect(config=monthly_config(tmp)) as db,
     ):
         inputs = _inputs(db, drive, original, horizon)
         used = inputs.dataset_source_paths(
@@ -249,9 +251,10 @@ def upgrade_targets(
             entry["path"]: entry["sha256"]
             for entry in original.get("source_versions", [])
         }
+        original_hashes = comparable_sources(sources)
         if any(
-            path in sources and sources[path] != digest
-            for path, digest in hashes.items()
+            path in original_hashes and original_hashes[path] != digest
+            for path, digest in comparable_sources(hashes).items()
         ):
             raise ValueError("원본 학습셋과 정답 입력 버전이 다릅니다.")
         sources.update(hashes)
@@ -305,6 +308,11 @@ def upgrade_targets(
                     "target_sources": list(hashes),
                 },
             }
+            if region == SEOUL:
+                metadata.update(seoul_source_metadata(sources, parent=original, reread=hashes))
+            if region == DAEJEON:
+                metadata["target_horizon_minutes"] = horizon.max_minutes
+                metadata["target_windows"] = [f"{lo}_{hi}" for lo, hi in horizon.intervals]
             for name, data in (("manifest", metadata), ("quality", quality)):
                 (ready / f"{name}.json").write_text(
                     json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False),
@@ -329,7 +337,7 @@ def main():
         required=True,
         help="기존 60분 학습셋의 월 폴더 한 개 이상",
     )
-    parser.add_argument("--output-dir", type=Path, default=Path("data/training_sets"))
+    parser.add_argument("--output-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument(
         "--max-minutes",
         type=int,

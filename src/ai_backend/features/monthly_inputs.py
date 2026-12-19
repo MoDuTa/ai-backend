@@ -9,6 +9,7 @@ from pathlib import Path
 import duckdb
 import pyarrow.parquet as pq
 
+from ai_backend.duckdb_config import monthly_input_connection
 from ai_backend.features.custom_features import (
     CustomFeature,
     has_values,
@@ -19,8 +20,12 @@ from ai_backend.features.dataset_catalog import (
     MONTH_PATTERN,
     holiday_items,
 )
+from ai_backend.features.profile_versions import PRESSURE_FALLBACK
 from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.features.registry import (
+    DAEJEON_LABELS,
+    DAEJEON_REQUIRED,
+    FEATURE_LABELS,
     HOLIDAY_FILES,
     NEARBY_TRANSIT,
     NEIGHBOR_GROUPS,
@@ -42,32 +47,53 @@ from ai_backend.features.registry import (
 )
 from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.recent_usage import recent_metadata
-from ai_backend.preprocessing.rental_profile import profile_inputs, profile_metadata
+from ai_backend.preprocessing.rental_profile import (
+    history_files,
+    profile_inputs,
+    profile_metadata,
+)
+from ai_backend.preprocessing.rental_profile_pf import HISTORY_DAYS as PF_HISTORY_DAYS
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.preprocessing.seoul_srtm import RAW as SRTM_RAW
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
+from ai_backend.storage.inputs import comparable_sources, input_path
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 TRANSIT_HISTORY_DAYS = 56
 WEATHER_LAG_MINUTES = 60
+# 첫 예측의 관측값이 빠졌다면 전월 22시까지 필요하다. 공개 시차 자체는 그대로다.
+WEATHER_LOOKBACK_MINUTES = WEATHER_LAG_MINUTES + 60
 
 # 실시간 수신 기록이 없는 과거 ASOS에도 격자 실황과 같은 지연을 가정한다.
 # 월초 00:00~00:50에는 전월 23시가 필요하고, 말일 23시는 다음 달부터 쓴다.
 PRESSURE_RELEASE = {
     "station_id": 108,
     "policy": "hourly_lag",
+    "fallback": PRESSURE_FALLBACK,
     "lag_minutes": WEATHER_LAG_MINUTES,
 }
-PRESSURE_SQL = f"""
+DAEJEON_PRESSURE_RELEASE = {
+    "station_id": 133, "policy": "hourly_lag", "lag_minutes": WEATHER_LAG_MINUTES
+}
+DAEJEON_WEATHER_VERSION = "observation_hourly_filled_v1"
+
+
+def pressure_sql(station_id: int) -> str:
+    # 서울만 직전 시간의 관측으로 누락을 보완한다.
+    lookback = WEATHER_LOOKBACK_MINUTES if station_id == PRESSURE_RELEASE["station_id"] else WEATHER_LAG_MINUTES
+    return f"""
 SELECT observed_at_kst, sea_level_pressure_hpa
 FROM read_parquet(?)
-WHERE station_id = {PRESSURE_RELEASE["station_id"]}
-  AND observed_at_kst >= ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
+WHERE station_id = {station_id}
+  AND observed_at_kst >= ?::DATE - INTERVAL '{lookback} minutes'
   AND observed_at_kst < ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
   AND date_trunc('hour', observed_at_kst) = observed_at_kst
   AND pressure_status IN ('normal', 'unflagged')
   AND sea_level_pressure_hpa BETWEEN 900 AND 1100
 """
+
+
+PRESSURE_SQL = pressure_sql(PRESSURE_RELEASE["station_id"])
 
 
 # 교통·행사 매핑과 같이 기준월과 게시 다음 날 중 늦은 날부터 적용합니다.
@@ -143,15 +169,56 @@ class MonthInputs:
     custom: dict[str, CustomFeature] = field(default_factory=dict)
     custom_errors: dict[str, str] = field(default_factory=dict)
     dependencies: dict[str, tuple[Path, ...]] = field(default_factory=dict)
+    region: str = SEOUL
+    extended_targets: bool = False
+
+    @property
+    def can_estimate_targets(self) -> bool:
+        return self.extended_targets and "daejeon_estimates" not in self.custom_errors
+
+    @property
+    def required_labels(self) -> dict[str, str]:
+        return DAEJEON_REQUIRED if self.region == DAEJEON else REQUIRED_LABELS
+
+    @property
+    def feature_labels(self) -> dict[str, str]:
+        if self.region == DAEJEON:
+            return DAEJEON_LABELS
+        return FEATURE_LABELS | {key: recipe.label for key, recipe in self.custom.items()}
 
     @property
     def missing_required(self) -> tuple[str, ...]:
-        return tuple(key for key in REQUIRED_LABELS if key not in self.files)
+        return tuple(key for key in self.required_labels if key not in self.files)
+
+    def select_features(
+        self, requested: tuple[str, ...], *, legacy: bool = False
+    ) -> tuple[str, ...]:
+        """화면과 워크플로우가 같은 지역의 필수 입력과 피처 순서를 사용한다."""
+        labels = self.feature_labels
+        if unknown := set(requested) - labels.keys():
+            raise ValueError(f"지원하지 않는 피처입니다. {', '.join(sorted(unknown))}")
+        if self.missing_required:
+            missing = ", ".join(
+                self._missing_label(key, self.required_labels) for key in self.missing_required
+            )
+            raise ValueError(f"선택한 월의 필수 입력을 사용할 수 없습니다. {missing}")
+        missing_features = [
+            key for key in requested if key not in self.files
+            and not (legacy and key == "precipitation")
+        ]
+        if missing_features:
+            missing = ", ".join(self._missing_label(key, labels) for key in missing_features)
+            raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
+        return tuple(key for key in labels if key in requested and key in self.files)
+
+    def _missing_label(self, key: str, labels: dict[str, str]) -> str:
+        reason = self.custom_errors.get(key)
+        return f"{labels[key]} ({reason})" if reason else labels[key]
 
     def dataset_source_paths(
         self, features: tuple[str, ...], *, include_estimated_zeros: bool = False
     ) -> tuple[Path, ...]:
-        keys = (*REQUIRED_LABELS, "target_evidence", *features)
+        keys = (*self.required_labels, "target_evidence", "station_identity", "prebuilt_release", *features)
         if include_estimated_zeros:
             if "rental_status" not in self.files:
                 raise ValueError(self.custom_errors.get("rental_status", "10분 집계와 판정표를 확인하세요."))
@@ -207,9 +274,9 @@ def neighbor_maps(
             + "SELECT DISTINCT snapshot_month FROM active ORDER BY snapshot_month",
             [str(stations), start, end],
         ).fetchall()
-        paths = tuple(root / pattern.format(month=m) for (m,) in snapshots)
+        paths = tuple(input_path(root, pattern.format(month=m)) for (m,) in snapshots)
     else:
-        path = root / pattern.format(month=start.strftime("%Y-%m"))
+        path = input_path(root, pattern.format(month=start.strftime("%Y-%m")))
         paths = (path, path.with_name("manifest.json")) if key == "dc" else (path,)
     return paths if all(p.is_file() for p in paths) else ()
 
@@ -218,7 +285,8 @@ def _check_sources(root, digests, info, paths):
     for path in paths:
         if path not in digests:
             digests[path] = checksum(path)
-    if info["sources"] != {p.relative_to(root).as_posix(): digests[p] for p in paths}:
+    actual = {p.relative_to(root).as_posix(): digests[p] for p in paths}
+    if comparable_sources(info["sources"]) != comparable_sources(actual):
         raise ValueError("입력 버전 불일치")
 
 
@@ -226,16 +294,20 @@ def _existing(root: Path, *paths: str) -> tuple[Path, ...]:
     return tuple(
         path
         for name in paths
-        if (path := root / name).is_file() and not (path.parent / PENDING).exists()
+        if (path := input_path(root, name)).is_file() and not (path.parent / PENDING).exists()
     )
 
 
 def validate_status_sources(
     status_files: tuple[Path, ...], source_hashes: dict[str, str]
 ) -> None:
+    source_hashes = comparable_sources(source_hashes)
     for path in status_files:
         info = json.loads(pq.read_metadata(path).metadata[b"rental_status"])
-        if any(source_hashes.get(k) != v for k, v in info["sources"].items()):
+        if any(
+            source_hashes.get(k) != v
+            for k, v in comparable_sources(info["sources"]).items()
+        ):
             raise ValueError(
                 f"{path.stem} 0건 판정표와 입력 버전이 다릅니다. 다시 정제하세요."
             )
@@ -288,7 +360,7 @@ def find_seoul_targets(
             # 월말 정답에 필요한 다음 달 구간도 같은 판정 기준을 사용합니다.
             # 판정표가 없어도 기본 정답은 생성할 수 있습니다.
             status = tuple(
-                root / SOURCES["rental_status"].pattern.format(month=p.stem)
+                input_path(root, SOURCES["rental_status"].pattern.format(month=p.stem))
                 for p in rentals
             )
             from ai_backend.preprocessing.rental_status import status_inputs
@@ -329,6 +401,7 @@ def find_month_inputs(
     root: Path, month: str, *, custom_keys: tuple[str, ...] | None = None, region: str = SEOUL,
     check_status: bool = True,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
+    target_mode: str | None = None,
 ) -> MonthInputs:
     if not MONTH_PATTERN.fullmatch(month):
         raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
@@ -337,8 +410,24 @@ def find_month_inputs(
     if region == DAEJEON:
         from ai_backend.features.daejeon_monthly import discover
 
-        files, errors = discover(root, start, custom_keys, horizon=horizon)
-        return MonthInputs(start, end, files, custom_errors=errors)
+        files, errors, extended = discover(
+            root, start, custom_keys, horizon=horizon, target_mode=target_mode
+        )
+        inputs = MonthInputs(
+            start, end, files, custom_errors=errors, region=region, extended_targets=extended
+        )
+        if extended:
+            # B·C는 A의 월 경계 실적에 더해 과거 V4 이력이 필요하다.
+            from ai_backend.training.daejeon_targets import policy_inputs
+
+            try:
+                history = policy_inputs(root, inputs, "B")[1:]
+                missing = [path.stem for path in history if not path.is_file()]
+                if missing:
+                    errors["daejeon_estimates"] = f"대전 B·C 10분 실적 누락 월: {', '.join(missing)}"
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                errors["daejeon_estimates"] = f"대전 B·C 10분 실적 확인 실패 · {exc}"
+        return inputs
     if region != SEOUL:
         raise ValueError("이 지역은 월별 학습셋 생성을 지원하지 않습니다.")
     previous_day = start - timedelta(days=1)
@@ -351,7 +440,7 @@ def find_month_inputs(
 
     def srtm_manifests(table: Path) -> tuple[Path, ...]:
         # 사용자 피처로 일부 열만 읽어도 같은 원본·정제본의 공유 제한을 적용한다.
-        reports = (table.with_name("manifest.json"), root / SRTM_RAW / "manifest.json")
+        reports = (table.with_name("manifest.json"), input_path(root, SRTM_RAW) / "manifest.json")
         return tuple(path for path in reports if path.is_file())
 
     existing = partial(_existing, root)
@@ -362,14 +451,14 @@ def find_month_inputs(
         *(
             f"{NEARBY_TRANSIT}/{year}.parquet"
             for year in sorted({history_start.year, previous_day.year})
-            if not pending_publication((root / NEARBY_TRANSIT).parent, year).exists()
+            if not pending_publication(input_path(root, NEARBY_TRANSIT).parent, year).exists()
         )
     )
     event_dir = f"{STATION_EVENTS}/{start.year}"
     schedule = existing(f"{event_dir}/event_schedule.parquet")
     venues = existing(f"{event_dir}/station_event_venues.parquet")
     sdot = existing(SDOT_FEATURE_FILE.format(month=month))
-    with duckdb.connect(config={"threads": 2}) as db:
+    with monthly_input_connection() as db:
         if matching_rows(
             db,
             stations,
@@ -421,20 +510,45 @@ def find_month_inputs(
         custom_errors.update(target_inputs.custom_errors)
         use_evidence = "target_evidence" in files
         if "rentals" in files:
+            previous = existing(f"{RENTAL_COUNTS}/{previous_day:%Y-%m}.parquet")
+            # T4는 전월·당월의 실제 거래만 쓴다. 다음 달 거래는 정답 전용이다.
+            files["recent_t4"] = (*previous, files["rentals"][0])
+            if custom_keys is None or "usual_pf" in custom_keys:
+                try:
+                    history = history_files(root, start, PF_HISTORY_DAYS)
+                except FileNotFoundError as exc:
+                    custom_errors["usual_pf"] = str(exc)
+                else:
+                    if matching_rows(
+                        db,
+                        tuple(history),
+                        """SELECT station_no FROM read_parquet(?)
+                           WHERE bucket_start_kst >= ? AND bucket_start_kst < ?
+                             AND (rental_count > 0 OR return_count > 0) LIMIT 1""",
+                        start - timedelta(days=PF_HISTORY_DAYS),
+                        start,
+                    ):
+                        files["usual_pf"] = tuple(history)
+                    else:
+                        custom_errors["usual_pf"] = "이전 16주에 읽을 수 있는 거래 기록이 없습니다."
             recent = existing(RECENT_USAGE.format(month=month))
             if recent and recent_metadata(recent[0], start, use_evidence):
-                previous = existing(f"{RENTAL_COUNTS}/{previous_day:%Y-%m}.parquet")
                 files.update(dict.fromkeys(RECENT_GROUPS, (*recent, *previous)))
-                for key in NEIGHBOR_GROUPS:
-                    if "stations" not in files or (
-                        custom_keys is not None and key not in custom_keys
-                    ):
-                        continue
-                    maps = neighbor_maps(db, root, stations[0], start, end, key)
+            # 매핑 파일은 공유하지만 N-D는 T4와 같은 10분 실적에서 직접 계산한다.
+            for key in NEIGHBOR_GROUPS:
+                requested = {
+                    name: files[source]
+                    for name, source in ((key, RECENT_GROUPS[0]), (f"nd_{key}", "recent_t4"))
+                    if source in files and (custom_keys is None or name in custom_keys)
+                }
+                if not requested or "stations" not in files:
+                    continue
+                maps = neighbor_maps(db, root, stations[0], start, end, key)
+                for name, sources in requested.items():
                     if maps:
-                        files[key] = (*recent, *previous, *maps)
+                        files[name] = (*sources, *maps)
                     else:
-                        custom_errors[key] = "해당 월에 적용할 매핑 파일이 없습니다."
+                        custom_errors[name] = "해당 월에 적용할 매핑 파일이 없습니다."
             wants_profile = custom_keys is None or set(custom_keys).intersection(RENTAL_PROFILE_GROUPS)
             profile = existing(RENTAL_PROFILE.format(month=month)) if wants_profile else ()
             # 운영 근거가 추가되면 같은 기준으로 프로필도 다시 정제해야 합니다.
@@ -484,8 +598,8 @@ def find_month_inputs(
                     (path,),
                     f"""
                 SELECT nx, ny, {columns} FROM read_csv(?, header=true, all_varchar=true)
-                WHERE try_cast(left(observed_at_kst,19) AS TIMESTAMP) >= ?::DATE - INTERVAL '1 hour'
-                  AND try_cast(left(observed_at_kst,19) AS TIMESTAMP) < ?::DATE - INTERVAL '1 hour'
+                WHERE try_cast(left(observed_at_kst,19) AS TIMESTAMP) >= ?::DATE - INTERVAL '{WEATHER_LOOKBACK_MINUTES} minutes'
+                  AND try_cast(left(observed_at_kst,19) AS TIMESTAMP) < ?::DATE - INTERVAL '{WEATHER_LAG_MINUTES} minutes'
                 LIMIT 1
             """,
                     start,
@@ -554,7 +668,7 @@ def find_month_inputs(
                 end,
             ):
                 files["population_sdot"] = (*sdot, metadata)
-        srtm_table = root / SOURCES["station_srtm"].pattern
+        srtm_table = input_path(root, SOURCES["station_srtm"].pattern)
         resolved_srtm = srtm_table.resolve() if custom and srtm_table.is_file() else None
         for key, recipe in custom.items():
             try:

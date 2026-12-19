@@ -25,6 +25,7 @@ from ai_backend.features.custom_features import (
 )
 from ai_backend.features.data_versions import checksum, dataset_checksum
 from ai_backend.features.dataset_catalog import (
+    feature_profile,
     list_datasets,
     output_profiles,
     preview_row,
@@ -38,7 +39,9 @@ from ai_backend.features.registry import (
     FEATURE_LABELS,
     GROUP_OUTPUT_COLUMNS,
     HOLIDAY_FILES,
+    ND_GROUPS,
     NEARBY_TRANSIT,
+    PRECIPITATION_FILES,
     PRESSURE_FILES,
     RECENT_GROUPS,
     RECENT_USAGE,
@@ -63,7 +66,7 @@ from ai_backend.preprocessing.sdot import (
 from ai_backend.preprocessing.station_capacity import build_capacity, rack_count
 from ai_backend.preprocessing.transit_ridership_hourly import pending_publication
 from ai_backend.ui import dashboard as dashboard_ui
-from ai_backend.ui.data_workspace import dataset_workspace
+from ai_backend.ui.data_workspace import column_meaning, dataset_workspace
 
 
 def fixture_path(root: Path, name: str) -> Path:
@@ -181,7 +184,7 @@ def test_pressure_hourly_lag_and_year_boundary(work_dir: Path):
            (108, '2025-01-31 22:00', 1005.6, 'normal')""",
     )
     build_monthly_dataset(drive, out, "2025-01", ("pressure",))
-    folder = out / "features-pressure/2025-01"
+    folder = out / "features-pressure-pa1/2025-01"
     features = folder / "features.parquet"
     rows = duckdb.sql(
         """
@@ -195,14 +198,18 @@ def test_pressure_hourly_lag_and_year_boundary(work_dir: Path):
         """,
         params=[str(features)],
     ).fetchall()
-    expected = [1005.2, 1005.2, 1005.3, None, None, 1005.4, 1005.4, 1005.5, 1005.6]
+    expected = [1005.2, 1005.2, 1005.3, 1005.3, None, 1005.4, 1005.4, 1005.5, 1005.6]
     assert [row[1:] for row in rows] == [(2, v, v) for v in expected]
     meta = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     assert meta["pressure_release"] == {
         "station_id": 108,
         "policy": "hourly_lag",
+        "fallback": "previous_hour_v1",
         "lag_minutes": 60,
     }
+    assert meta["weather_fallback"]["pressure_previous_hours"] == [
+        "2025-01-01T01:00:00", "2025-01-01T08:00:00"
+    ]
     assert meta["weather_lag_minutes"] == 60
     request = WorkflowRequest(
         str(drive),
@@ -226,7 +233,51 @@ def test_pressure_hourly_lag_and_year_boundary(work_dir: Path):
     quality = read_quality(folder / "quality.json")
     assert quality["feature_rows"] == 2 * 31 * 144
     missing = quality["feature_missing"]["sea_level_pressure_hpa"]
-    assert missing["count"] == 2 * (31 * 144 - 5 * 6)
+    assert missing["count"] == 2 * (31 * 144 - 7 * 6)
+
+
+def test_grid_weather_year_boundary_and_no_chained_repairs(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    write_rentals(drive, "2025-01")
+    # 전년도 파일에는 직전 22시만 있다. 23시 행이 없어도 전년도 파일이 필요하다.
+    header = "observed_at_kst,nx,ny,temperature_c,precipitation_1h_mm,relative_humidity_pct,wind_speed_ms\n"
+    for year, data in {
+        2024: "2024-12-31T22:00:00+09:00,60,127,10,0,55,1\n",
+        2025: (
+            "2025-01-01T00:00:00+09:00,60,127,-50,0,,\n"
+            "2025-01-01T01:00:00+09:00,60,127,-1,2,42,0\n"
+            "2025-01-01T02:00:00+09:00,60,127,-50,-1,101,-1\n"
+            "2025-01-01T02:00:00+09:00,59,127,9,0,22,2\n"
+            "2025-01-01T02:00:00+09:00,61,127,13,8,62,4\n"
+            "2025-01-01T02:00:00+09:00,61,128,37,80,99,8\n"
+        ),
+    }.items():
+        with gzip.open(fixture_path(drive, WEATHER_FILES.format(year=year)), "wt") as f:
+            f.write(header + data)
+    build_monthly_dataset(drive, out, "2025-01", ("weather",))
+    folder = out / "features-weather-wx2" / "2025-01"
+    rows = duckdb.sql("""
+        SELECT temperature_c, precipitation_1h_mm, relative_humidity_pct, wind_speed_ms
+        FROM read_parquet(?) WHERE prediction_at_kst < '2025-01-01 05:00'
+        ORDER BY prediction_at_kst
+    """, params=[str(folder / "features.parquet")]).fetchall()
+    assert rows == (
+        [(10, 0, 55, 1)] * 6
+        + [(None, 0, None, None)] * 6
+        + [(-1, 2, 42, 0)] * 6
+        + [(11, 4, 42, 0)] * 6
+        + [(None, None, None, None)] * 6
+    )
+    meta = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    assert WEATHER_FILES.format(year=2024) in meta["source_files"]
+    report = meta["weather_fallback"]["hourly"]["weather"]
+    assert report["invalid_counts"]["temperature_c"] == 2
+    assert any(
+        item["column"] == "temperature_c" and item["method"] == "adjacent"
+        and item["source_grids"] == [[59, 127], [61, 127]]
+        for item in report["fills"]
+    )
 
 
 def test_pending_transit_output_is_not_selected(work_dir: Path) -> None:
@@ -246,6 +297,7 @@ def test_selected_features_use_only_available_sources(work_dir: Path) -> None:
     assert set(inputs.files) == {
         "stations",
         "rentals",
+        "recent_t4",
         "month",
         "season",
         "weekend",
@@ -262,7 +314,7 @@ def test_selected_features_use_only_available_sources(work_dir: Path) -> None:
     )
     assert stages == list(BuildStage)
     assert rows == 31 * 144 and target_rows > 0
-    profile = "features-weather-subway-events"
+    profile = "features-weather-subway-events-wx2"
     features, _ = output_profiles(out)[profile]["2024-05"]
     with duckdb.connect() as db:
         result = db.execute(
@@ -300,7 +352,7 @@ def test_selected_features_use_only_available_sources(work_dir: Path) -> None:
     assert quality["missing_feature_days"] == []
     assert "2024-05-06" not in quality["missing_target_days"]
     assert quality["target_coverage"]["target_rental_0_30"]["count"] == 4
-    assert quality["feature_missing"]["temperature_c"]["count"] == rows - 6
+    assert quality["feature_missing"]["temperature_c"]["count"] == rows - 12
 
     build_monthly_dataset(drive, out, "2024-05", ())
     assert set(output_profiles(out)) == {profile, "features-base"}
@@ -310,6 +362,84 @@ def test_selected_features_use_only_available_sources(work_dir: Path) -> None:
     with pytest.raises(ValueError, match="주변 버스"):
         build_monthly_dataset(drive, out, "2024-05", ("bus",), progress=stages.append)
     assert stages == [BuildStage.INPUTS]
+
+
+@pytest.mark.parametrize(
+    "groups", [("weather",), ("precipitation",), ("weather", "precipitation")]
+)
+def test_seoul_weather_fixed_grids_use_only_direct_observations(work_dir: Path, groups):
+    drive, out = work_dir / "drive", work_dir / "output"
+    write_fixture(drive)
+    # 1번은 6일 게시된 기준판이 적용되는 7일에 동쪽 후보에서 남쪽 후보로 바뀐다.
+    (drive / STATION_SNAPSHOTS).write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny,latitude,longitude\n"
+        "2024-04,2024-04-30,001,60,129,37.66366577,127.01242828\n"
+        "2024-04,2024-04-30,002,59,129,37.65676880,126.94200897\n"
+        "2024-04,2024-04-30,003,59,127,37.55,126.94\n"
+        "2024-04,2024-04-30,004,60,129,,\n"
+        "2024-05,2024-05-06,001,60,129,37.64967346,127.01345062\n",
+        encoding="utf-8",
+    )
+    with gzip.open(drive / WEATHER_FILES.format(year=2024), "wt", encoding="utf-8") as f:
+        f.write(
+            "observed_at_kst,nx,ny,temperature_c,precipitation_1h_mm,relative_humidity_pct,wind_speed_ms\n"
+            "2024-05-06T22:00:00+09:00,60,129,0,0,,1\n"
+            "2024-05-06T22:00:00+09:00,61,129,8,3,82,2\n"
+            "2024-05-06T22:00:00+09:00,59,128,9,2,70,3\n"
+            "2024-05-06T23:00:00+09:00,60,128,10,1,80,4\n"
+            "2024-05-06T23:00:00+09:00,61,129,20,1,60,5\n"
+        )
+    with gzip.open(
+        fixture_path(drive, PRECIPITATION_FILES.format(year=2024)), "wt", encoding="utf-8"
+    ) as f:
+        f.write(
+            "observed_at_kst,nx,ny,precipitation_type\n"
+            "2024-05-06T22:00:00+09:00,60,129,0\n"
+            "2024-05-06T22:00:00+09:00,61,129,3\n"
+            "2024-05-06T22:00:00+09:00,59,128,2\n"
+            "2024-05-06T23:00:00+09:00,60,128,1\n"
+        )
+    build_monthly_dataset(drive, out, "2024-05", groups)
+    folder = out / feature_profile(groups) / "2024-05"
+    path = folder / "features.parquet"
+    fields = [name for group in groups for name in GROUP_OUTPUT_COLUMNS[group]]
+    assert set(pq.read_schema(path).names) == set(GROUP_OUTPUT_COLUMNS["stations"]) | set(fields)
+    rows = duckdb.sql(
+        f"""SELECT station_no, nx, ny, {", ".join(fields)} FROM read_parquet(?)
+            WHERE prediction_at_kst IN ('2024-05-06 23:50','2024-05-07 00:00','2024-05-07 01:00')
+            ORDER BY prediction_at_kst, station_no""",
+        params=[str(path)],
+    ).fetchall()
+    expected = [
+        ("1", 60, 129, 0, 0, 82, 1, 0),
+        ("2", 59, 129, 9, 2, 70, 3, 2),
+        ("3", 59, 127, 9, 2, 70, 3, 2),
+        ("4", 60, 129, 0, 0, None, 1, 0),
+        ("1", 60, 129, 10, 1, 80, 4, 1),
+        ("1", 60, 129, 10, 1, 80, 4, 1),
+    ]
+    assert rows == [
+        row[:3] + (row[3:7] if "weather" in groups else ())
+        + (row[7:] if "precipitation" in groups else ()) for row in expected
+    ]
+    meta = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    mappings = meta["weather_fallback"]["stations"]
+    assert [(m["weather_source_nx"], m["weather_source_ny"]) for m in mappings] == [
+        (61, 129), (59, 128), (60, 128)
+    ]
+    assert mappings[0]["imputed_hours"] == {
+        name: int(name == "relative_humidity_pct") for name in fields
+    }
+    assert mappings[2]["imputed_hours"] == dict.fromkeys(fields, 2)
+    assert mappings[2]["previous_hours"] == dict.fromkeys(fields, 1)
+    request = WorkflowRequest(
+        str(drive), str(out), str(work_dir / "models"), str(work_dir / "tracking"),
+        ("2024-05",), "2024-06", "2024-06", groups, True, 1,
+    )
+    matching_sources(request, "2024-05", meta)
+    del meta["weather_fallback"]
+    with pytest.raises(ValueError, match="인접 격자 기준"):
+        matching_sources(request, "2024-05", meta)
 
 
 def test_rental_profile_uses_only_prior_observations_and_selected_columns(
@@ -362,6 +492,85 @@ def test_rental_profile_uses_only_prior_observations_and_selected_columns(
     assert "commute" not in find_month_inputs(drive, "2024-05").files
     with pytest.raises(ValueError, match="입력 버전"):
         build_monthly_dataset(drive, out, "2024-05", ("commute",))
+
+
+def test_pf_uses_only_prior_recorded_slots_and_preserves_targets(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "output"
+    write_fixture(drive)
+    assert "usual_pf" not in find_month_inputs(drive, "2024-05").files
+    # 5월 1일 기준 16주 시작은 1월 10일, 8주 시작은 3월 6일이다.
+    for month, values in {
+        "01": "('01-09 08:00', 99, 99), ('01-10 08:00', 7, 1)",
+        "02": "('02-01 07:00', 99, 99)",
+        "03": "('03-05 08:10', 4, 2), ('03-06 07:00', 2, 0)",
+        "04": """('04-03 07:00', 4, 2), ('04-04 06:50', 0, 2), ('04-04 07:00', 2, 2),
+                 ('04-04 07:10', 4, 2), ('04-05 07:00', 6, 2), ('04-06 07:00', 99, 99),
+                 ('04-03 08:00', 1, 3), ('04-04 08:00', 0, 0), ('04-03 23:50', 2, 0),
+                 ('05-01 08:00', 99, 99)""",
+    }.items():
+        path = fixture_path(drive, f"{RENTAL_COUNTS}/2024-{month}.parquet")
+        duckdb.sql(f"""
+            SELECT '001' station_no, ('2024-' || t)::TIMESTAMP bucket_start_kst,
+                   r rental_count, b return_count FROM (VALUES {values}) AS v(t,r,b)
+        """).write_parquet(str(path))
+    write_rentals(drive, "2024-06")
+    inputs = find_month_inputs(drive, "2024-05")
+    assert [p.stem for p in inputs.files["usual_pf"]] == [
+        "2024-01", "2024-02", "2024-03", "2024-04"
+    ]
+    keys = ("usual_pf",)
+    build_monthly_dataset(drive, out, "2024-05", keys)
+    folder = out / feature_profile(keys) / "2024-05"
+    cols = GROUP_OUTPUT_COLUMNS["usual_pf"]
+    [r, b] = cols
+    rows = duckdb.sql(
+        f"""SELECT {r}, {b} FROM read_parquet(?)
+            WHERE prediction_at_kst IN ('2024-05-01 00:00', '2024-05-01 07:00',
+                '2024-05-01 08:00', '2024-05-01 23:50', '2024-05-02 23:40',
+                '2024-05-04 07:00', '2024-05-04 08:00') ORDER BY prediction_at_kst""",
+        params=[str(folder / "features.parquet")],
+    ).fetchall()
+    assert rows[0] == (None, None)  # 23:50은 자정을 넘기지 않는다.
+    assert rows[1] == pytest.approx((3, 1.6))  # 추가 4칸의 가중치는 3으로 제한
+    assert rows[2:] == [(4, 2), (2, 0), (2, 0), (99, 99), (None, None)]
+    meta = json.loads((folder / "manifest.json").read_text(encoding="utf8"))
+    assert meta["usual_pf"]["start"] == "2024-01-10"
+    assert meta["usual_pf"]["exact_start"] == "2024-03-06"
+    assert meta["usual_pf"]["end_exclusive"] == "2024-05-01"
+    assert meta["rental_profile"] is None
+    assert set(cols) <= read_quality(folder / "quality.json")["feature_missing"].keys()
+    request = WorkflowRequest(
+        str(drive), str(out), str(work_dir / "models"), str(work_dir / "tracking"),
+        ("2024-05",), "2024-06", "2024-06", keys, True, 1,
+    )
+    matching_sources(request, "2024-05", meta)
+    with pytest.raises(ValueError, match="P-F"):
+        matching_sources(request, "2024-05", {**meta, "usual_pf": {}})
+    build_profile(drive, "2024-05")
+    together = ("usual_rentals", "usual_pf", "recent_t4")
+    build_monthly_dataset(drive, out, "2024-05", together)
+    combined = out / feature_profile(together) / "2024-05"
+    assert pq.read_table(combined / "features.parquet", columns=list(cols)).equals(
+        pq.read_table(folder / "features.parquet", columns=list(cols))
+    )
+    assert pq.read_table(combined / "targets.parquet").equals(pq.read_table(folder / "targets.parquet"))
+    assert {"avg_rental_10min", "recorded_slots_10m"} <= set(
+        pq.read_schema(combined / "features.parquet").names
+    )
+
+
+def test_pf_short_history_and_missing_month(work_dir: Path):
+    write_fixture(work_dir)
+    write_rentals(work_dir, "2024-02")
+    write_rentals(work_dir, "2024-04")
+    inputs = find_month_inputs(work_dir, "2024-05")
+    assert "usual_pf" not in inputs.files
+    assert "2024-03" in inputs.custom_errors["usual_pf"]
+    write_rentals(work_dir, "2024-03")
+    out = work_dir / "out"
+    build_monthly_dataset(work_dir, out, "2024-05", ("usual_pf",))
+    meta = json.loads(next(out.rglob("manifest.json")).read_text(encoding="utf8"))
+    assert meta["usual_pf"]["start"] == "2024-02-01"
 
 
 def test_rental_profile_confirmed_empty_buckets(work_dir: Path):
@@ -432,8 +641,7 @@ def write_neighbor_maps(root: Path) -> None:
     )
 
 
-def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
-    drive, out = work_dir / "drive", work_dir / "out"
+def write_neighbor_usage_fixture(drive: Path) -> None:
     write_fixture(drive)
     write_neighbor_maps(drive)
     (drive / STATION_SNAPSHOTS).write_text(
@@ -450,6 +658,38 @@ def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
         CROSS JOIN range(TIMESTAMP '2024-05-06 23:00', TIMESTAMP '2024-05-07 00:10',
                          INTERVAL '10 minutes') AS slots(t)
     """).write_parquet(str(drive / RENTAL_COUNTS / "2024-05.parquet"))
+
+
+def test_neighbor_features_match_across_station_batch_boundaries(work_dir, monkeypatch):
+    drive = work_dir / "drive"
+    write_neighbor_usage_fixture(drive)
+    build_recent_usage(drive, "2024-05")
+    groups = ("sd", "od", "dc", "nd_sd", "nd_od", "nd_dc")
+    outputs = []
+    for size in (100, 1):
+        monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", str(size))
+        out = work_dir / str(size)
+        build_monthly_dataset(drive, out, "2024-05", groups)
+        outputs.append(out / feature_profile(groups) / "2024-05")
+
+    # 배치가 1곳이면 기준 대여소 1과 이웃 2·3은 모두 다른 배치다.
+    # 기준판이 교체되는 자정에 이웃 실적이 실제로 반영되는지도 확인한다.
+    assert duckdb.sql("""
+        SELECT sd_rental_sum_10m, od_return_sum_10m, dc_return_sum_10m,
+               nd_sd_rental_sum_10m, nd_od_return_sum_10m, nd_dc_return_sum_10m
+        FROM read_parquet(?)
+        WHERE station_no='1' AND prediction_at_kst=TIMESTAMP '2024-05-07 00:00'
+    """, params=[str(outputs[1] / "features.parquet")]).fetchall() == [(4, 7, 2, 4, 7, 2)]
+    for name in ("features.parquet", "targets.parquet"):
+        whole, split = [pq.read_table(folder / name) for folder in outputs]
+        assert whole.equals(split)
+    whole, split = [read_quality(folder / "quality.json") for folder in outputs]
+    assert whole["neighbor_coverage"] == split["neighbor_coverage"]
+
+
+def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_neighbor_usage_fixture(drive)
     keys = ("sd", "od", "dc")
     assert not set(keys).intersection(find_month_inputs(drive, "2024-05").files)
     request = WorkflowRequest(
@@ -530,6 +770,124 @@ def test_neighbor_usage_switches_sd_and_separates_dc(work_dir: Path):
         build_monthly_dataset(drive, out, "2024-05", ("dc",))
 
 
+def test_stage_nd_respects_station_batch_size(monkeypatch):
+    from unittest.mock import Mock
+
+    from ai_backend.preprocessing.neighbor_usage_nd import stage_nd
+
+    monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", "2")
+    with duckdb.connect() as db:
+        db.execute("""
+            CREATE TEMP TABLE t4_counts AS
+            SELECT id AS station_no, TIMESTAMP '2024-05-01' AS bucket_start_kst,
+                   1 AS rental_count, 0 AS return_count
+            FROM (VALUES ('2'), ('10'), ('1')) AS stations(id)
+        """)
+        tracked = Mock(wraps=db)
+        stage_nd(tracked, ())
+        # 문자열 순서로 두 곳씩 나누고 마지막 한 곳도 집계한다.
+        ranges = [
+            call.args[1] for call in tracked.execute.call_args_list
+            if call.args[0].startswith("INSERT INTO nd_recent")
+        ]
+        assert ranges == [["1", "10"], ["2", "2"]]
+        assert db.execute("""
+            SELECT station_no, count(*) FROM nd_recent GROUP BY 1 ORDER BY 1
+        """).fetchall() == [("1", 6), ("10", 6), ("2", 6)]
+
+
+def test_nd_uses_t4_with_daily_sd_and_monthly_directional_dc(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    write_neighbor_maps(drive)
+    (drive / STATION_SNAPSHOTS).write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny\n"
+        + "".join(
+            f"{m},{d},{i},60,127\n"
+            for m, d in (("2024-04", "2024-04-30"), ("2024-05", "2024-05-06"))
+            for i in range(1, 6)
+        )
+    )
+    previous = fixture_path(drive, f"{RENTAL_COUNTS}/2024-04.parquet")
+    duckdb.sql("""
+        SELECT '002' station_no, TIMESTAMP '2024-04-30 23:10' bucket_start_kst,
+               1 rental_count, 0 return_count
+    """).write_parquet(str(previous))
+    duckdb.sql("""
+        SELECT id station_no, t::TIMESTAMP bucket_start_kst, r rental_count, b return_count
+        FROM (VALUES ('2','2024-05-06 23:30',0,2), ('2','2024-05-06 23:50',0,3),
+                     ('3','2024-05-06 23:40',4,0), ('4','2024-05-06 23:50',0,0),
+                     ('5','2024-05-06 23:50',9,9), ('4','2024-05-07 00:00',5,1),
+                     ('1','2024-05-07 00:00',11,12), ('1','2024-05-07 00:10',1,1),
+                     ('1','2024-05-07 00:20',2,1)) AS v(id,t,r,b)
+    """).write_parquet(str(drive / RENTAL_COUNTS / "2024-05.parquet"))
+    keys = tuple(ND_GROUPS)
+    inputs = find_month_inputs(drive, "2024-05")
+    assert set(keys) <= inputs.files.keys()
+    assert not set(ND_GROUPS.values()).intersection(inputs.files)
+    request = WorkflowRequest(
+        str(drive), str(out), str(work_dir / "models"), str(work_dir / "tracking"),
+        ("2024-05",), "2024-06", "2024-06", keys, True, 1,
+    )
+    prepare_month.fn(create_workflow(work_dir / "jobs", request), request, "2024-05")
+    assert not (drive / RECENT_USAGE.format(month="2024-05")).exists()
+    build_monthly_dataset(drive, out, "2024-05", keys)
+    folder = out / feature_profile(keys) / "2024-05"
+    path = folder / "features.parquet"
+    cols = [c for k in keys for c in GROUP_OUTPUT_COLUMNS[k]]
+    assert len(set(cols)) == 34
+    assert all(column_meaning(c, "seoul") for c in cols)
+    assert pq.read_metadata(path).num_rows == 31 * 144 * 5
+
+    def values(station, when, key):
+        return duckdb.sql(
+            f"""SELECT {', '.join(GROUP_OUTPUT_COLUMNS[key])} FROM read_parquet(?)
+                WHERE station_no=? AND prediction_at_kst=?::TIMESTAMP""",
+            params=[str(path), station, when],
+        ).fetchall()[0]
+
+    # 월초에는 전월 실적을 사용하고, 이웃이 없는 곳과 실적이 없는 곳은 전체 수로 구분한다.
+    assert values("1", "2024-05-01 00:00", "nd_od") == (None, None, 1, None, None, 0, 0, 0, 1, 2)
+    assert values("1", "2024-05-01 01:00", "nd_sd") == (None,) * 6 + (0, 0, 0, 2)
+    assert values("2", "2024-05-01 01:00", "nd_sd") == (None,) * 6 + (0, 0, 0, 0)
+    # 7일 00시부터 SD의 이웃 2가 3으로 교체된다. 00시 시작 거래는 00:10부터 사용한다.
+    assert values("1", "2024-05-06 23:50", "nd_sd") == (None, 0, 0, None, 2, 2, 0, 1, 1, 2)
+    assert values("1", "2024-05-07 00:00", "nd_sd") == (None, 4, 4, None, 0, 0, 0, 1, 1, 2)
+    assert values("1", "2024-05-07 00:10", "nd_sd") == (5, 9, 9, 1, 1, 1, 1, 2, 2, 2)
+    assert values("1", "2024-05-07 00:00", "nd_od") == (0, 4, 4, 3, 5, 5, 1, 2, 2, 2)
+    assert values("1", "2024-05-07 00:00", "nd_dc") == (
+        None, 4, 4, 3, 5, 5, 0, 1, 1, 1, 1, 1, 1, 1,
+    )
+    meta = json.loads((folder / "manifest.json").read_text(encoding="utf8"))
+    assert meta["recent_usage"] is None and meta["recent_t4"] is None
+    assert meta["neighbor_nd"]["previous_month_available"]
+    assert meta["source_files"].count(previous.relative_to(drive).as_posix()) == 1
+    matching_sources(request, "2024-05", meta)
+    with pytest.raises(ValueError, match="N-D"):
+        matching_sources(request, "2024-05", {**meta, "neighbor_nd": None})
+    report = read_quality(folder / "quality.json")
+    assert set(cols) <= report["feature_missing"].keys()
+    assert report["neighbor_coverage"]["nd_od_rental_sum_10m"] == {
+        "selected_neighbor_slots": 31 * 144 * 2,
+        "observed_neighbor_slots": 3,
+    }
+
+    # 기존 이웃, 자기 T4, N-D가 한 파일에서 같은 매핑과 집계 원본을 공유한다.
+    build_recent_usage(drive, "2024-05")
+    together = ("recent_t4", "od", "nd_od")
+    build_monthly_dataset(drive, out, "2024-05", together)
+    combined = out / feature_profile(together) / "2024-05"
+    both = combined / "features.parquet"
+    assert duckdb.sql("""
+        SELECT recorded_rental_last_30m, od_rental_sum_30m, nd_od_rental_sum_30m
+        FROM read_parquet(?) WHERE station_no='1' AND prediction_at_kst='2024-05-07 00:10'
+    """, params=[str(both)]).fetchall() == [(11, None, 4)]
+    assert pq.read_table(path, columns=list(GROUP_OUTPUT_COLUMNS["nd_od"])).equals(
+        pq.read_table(both, columns=list(GROUP_OUTPUT_COLUMNS["nd_od"]))
+    )
+    assert pq.read_table(folder / "targets.parquet").equals(pq.read_table(combined / "targets.parquet"))
+
+
 def test_empty_dc_keeps_nulls_and_invalid_map_blocks_build(work_dir: Path):
     drive, out = work_dir / "drive", work_dir / "out"
     write_fixture(drive)
@@ -549,6 +907,13 @@ def test_empty_dc_keeps_nulls_and_invalid_map_blocks_build(work_dir: Path):
         quality["feature_missing"][name]["pct"] == 100
         for name in GROUP_OUTPUT_COLUMNS["dc"]
     )
+    build_monthly_dataset(drive, out, "2024-05", ("nd_dc",))
+    nd = out / "features-nd_dc" / "2024-05"
+    assert duckdb.sql("""
+        SELECT count(nd_dc_return_sum_60m), max(nd_dc_rental_mapped_neighbors),
+               max(nd_dc_return_active_neighbors_30m) FROM read_parquet(?)
+    """, params=[str(nd / "features.parquet")]).fetchall() == [(0, 0, 0)]
+    assert not json.loads((nd / "manifest.json").read_text(encoding="utf8"))["neighbor_nd"]["previous_month_available"]
     od = drive / SOURCES["station_neighbors_od"].pattern.format(month="2024-05")
     source = duckdb.sql("FROM read_parquet(?)", params=[str(od)]).df()
     for bad in (
@@ -558,6 +923,75 @@ def test_empty_dc_keeps_nulls_and_invalid_map_blocks_build(work_dir: Path):
         bad.to_parquet(od, index=False)
         with pytest.raises(ValueError, match="OD 매핑"):
             build_monthly_dataset(drive, out, "2024-05", ("od",))
+
+
+def test_t4_partial_windows_preserve_recorded_zeros_and_exclude_future(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    previous = fixture_path(drive, f"{RENTAL_COUNTS}/2024-04.parquet")
+    current = drive / RENTAL_COUNTS / "2024-05.parquet"
+    write_rentals(drive, "2024-06")
+    duckdb.sql("""
+        SELECT '001' AS station_no, TIMESTAMP '2024-04-30 23:30' AS bucket_start_kst,
+               3 AS rental_count, 0 AS return_count
+    """).write_parquet(str(previous))
+    duckdb.sql("""
+        SELECT station_no, t::TIMESTAMP AS bucket_start_kst, r AS rental_count, b AS return_count
+        FROM (VALUES ('1','2024-05-01 00:00',0,2), ('2','2024-05-01 00:10',7,7),
+                     ('1','2024-05-01 00:20',0,0), ('1','2024-05-01 00:30',1,4),
+                     ('1','2024-05-01 00:40',2,1), ('1','2024-05-01 00:50',100,10))
+        AS v(station_no,t,r,b)
+    """).write_parquet(str(current))
+    inputs = find_month_inputs(drive, "2024-05")
+    assert inputs.files["recent_t4"] == (previous, current)
+    assert "rental10" not in inputs.files
+    request = WorkflowRequest(
+        str(drive), str(out), str(work_dir / "models"), str(work_dir / "tracking"),
+        ("2024-05",), "2024-06", "2024-06", ("recent_t4",), True, 1,
+    )
+    prepare_month.fn(create_workflow(work_dir / "jobs", request), request, "2024-05")
+    assert not (drive / RECENT_USAGE.format(month="2024-05")).exists()
+    build_monthly_dataset(drive, out, "2024-05", ("recent_t4",))
+    folder = out / "features-recent_t4/2024-05"
+    cols = GROUP_OUTPUT_COLUMNS["recent_t4"]
+    rows = duckdb.sql(
+        f"SELECT {', '.join(cols)} FROM read_parquet(?) ORDER BY prediction_at_kst LIMIT 14",
+        params=[str(folder / "features.parquet")],
+    ).fetchall()
+    empty = (None, None, 0)
+    assert rows[0] == (*empty, 3, 0, 1, 3, 0, 1)
+    assert rows[1] == (0, 2, 1, 0, 2, 1, 3, 2, 2)
+    assert rows[3] == (*empty, 0, 2, 1, 3, 2, 2)
+    assert rows[4] == (1, 4, 1, 1, 4, 1, 1, 6, 2)
+    assert rows[5] == (2, 1, 1, 3, 5, 2, 3, 7, 3)
+    assert rows[12] == empty * 3
+    meta = json.loads((folder / "manifest.json").read_text(encoding="utf8"))
+    assert meta["recent_t4"]["previous_month_available"]
+    matching_sources(request, "2024-05", meta)
+    assert previous.relative_to(drive).as_posix() in meta["source_files"]
+    assert set(cols) <= read_quality(folder / "quality.json")["feature_missing"].keys()
+    build_monthly_dataset(drive, out, "2024-05", ())
+    base = out / "features-base/2024-05"
+    assert pq.read_table(base / "targets.parquet").equals(pq.read_table(folder / "targets.parquet"))
+    assert not set(cols).intersection(pq.read_schema(base / "features.parquet").names)
+
+
+def test_t4_first_month_combines_with_strict_and_neighbor_features(work_dir: Path):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    build_recent_usage(drive, "2024-05")
+    write_neighbor_maps(drive)
+    keys = ("rental30", "recent_t4", "od")
+    build_monthly_dataset(drive, out, "2024-05", keys)
+    folder = out / feature_profile(keys) / "2024-05"
+    meta = json.loads((folder / "manifest.json").read_text("utf8"))
+    assert not meta["recent_t4"]["previous_month_available"]
+    assert duckdb.sql("""
+        SELECT rental_last_30m, recorded_rental_last_30m, recorded_slots_30m
+        FROM read_parquet(?) WHERE station_no='1'
+        AND prediction_at_kst IN ('2024-05-01 00:00', '2024-05-06 07:10')
+        ORDER BY prediction_at_kst
+    """, params=[str(folder / "features.parquet")]).fetchall() == [(None, None, 0), (None, 2, 1)]
 
 
 def test_recent_usage_crosses_month_without_future_or_missing_buckets(work_dir: Path):
@@ -838,6 +1272,8 @@ def test_new_month_files_appear_on_rescan(work_dir: Path) -> None:
     assert set(find_month_inputs(drive, "2024-06").files) == {
         "stations",
         "rentals",
+        "usual_pf",
+        "recent_t4",
         "month",
         "season",
         "weekend",
@@ -1029,7 +1465,7 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
     ) as stream:
         stream.write("2024-06-06T06:00:00+09:00,60,127,15.0,0,62,1.2\n")
     build_monthly_dataset(drive, output, "2024-06", ("holidays", "weather"))
-    legacy = output / "features-holidays-weather" / "2024-06"
+    legacy = output / "features-holidays-weather-wx2" / "2024-06"
     manifest = legacy / "manifest.json"
     metadata = json.loads(manifest.read_text(encoding="utf-8"))
     del metadata["quality_file"]
@@ -1062,6 +1498,7 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
                 FEATURE_LABELS["srtm_elevation"],
                 "평소 대여량",
                 "평소 반납량",
+                FEATURE_LABELS["usual_pf"],
                 "출퇴근 순유입량",
                 "직전 10분 대여량",
                 "직전 10분 반납량",
@@ -1069,7 +1506,9 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
                 "직전 30분 반납량",
                 "직전 60분 대여량",
                 "직전 60분 반납량",
+                FEATURE_LABELS["recent_t4"],
                 FEATURE_LABELS["pressure"],
+                *(FEATURE_LABELS[key] for key in ND_GROUPS),
                 *(FEATURE_LABELS[key] for key in ("sd", "od", "dc")),
             ):
                 box = options[label]
@@ -1089,14 +1528,14 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
             await user.should_see("Drive에 공유", retries=30)
             user.find(kind=ui.button, content="Drive에 공유").click()
             await user.should_see(
-                "2024-06 학습 피처 · 공휴일 + 격자 날씨 실황 · 공유 Drive", retries=30
+                "2024-06 학습 피처 · 공휴일 + 격자 날씨 실황 · 기상 보완 v2 · 공유 Drive", retries=30
             )
 
     asyncio.run(check_creator())
     shared = drive / "training_sets"
-    assert (shared / "features-holidays-weather" / "2024-05" / "quality.json").is_file()
+    assert (shared / "features-holidays-weather-wx2" / "2024-05" / "quality.json").is_file()
     assert not (
-        shared / "features-holidays-weather" / "2024-06" / "quality.json"
+        shared / "features-holidays-weather-wx2" / "2024-06" / "quality.json"
     ).exists()
     trained_from = []
 
@@ -1113,9 +1552,13 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
     async def check_teammate() -> None:
         async with user_simulation(teammate) as user:
             await user.open("/")
+            [choice] = user.find(marker="training-horizon").elements
+            with user:
+                choice.set_value(60)
             [tabs] = user.find(kind=ui.tabs).elements
             with user:
                 tabs.set_value("training")
+            await user.should_see(kind=ui.select, content="학습셋 위치", retries=50)
             [location] = user.find(kind=ui.select, content="학습셋 위치").elements
             assert location.value == str(shared)
             user.find(kind=ui.checkbox, content="2024-05").click()
@@ -1147,9 +1590,13 @@ def test_explicit_drive_switch_from_local_elevation(work_dir: Path) -> None:
     async def check():
         async with user_simulation(page) as user:
             await user.open("/")
+            [choice] = user.find(marker="training-horizon").elements
+            with user:
+                choice.set_value(60)
             [tabs] = user.find(kind=ui.tabs).elements
             with user:
                 tabs.set_value("training")
+            await user.should_see(kind=ui.select, content="학습셋 위치", retries=50)
             [field] = user.find(kind=ui.select, content="학습셋 위치").elements
             assert field.value == str(local)
             with user:
@@ -1584,3 +2031,409 @@ def test_dem_excluded_from_new_datasets_and_legacy_outputs_stay_local(work_dir: 
     with pytest.raises(ValueError, match="로컬 전용"):
         publish_study(drive, {"profile": folder.parent.name})
     assert not (drive / "training_sets").exists()
+
+
+@pytest.mark.parametrize("estimated", [False, True])
+def test_long_feature_profile_round_trip(tmp_path, estimated):
+    from ai_backend.drive.job_schema import Training
+    from ai_backend.features.dataset_catalog import profile_groups
+
+    groups = tuple(FEATURE_LABELS)
+    profile = feature_profile(groups, include_estimated_zeros=estimated)
+    assert profile.startswith("features-set_") and len(profile.encode()) <= 255
+    assert profile.endswith("-estimated_zero_v2") == estimated
+    assert feature_profile(("month",)) == "features-month"
+    request = WorkflowRequest(
+        "drive", "datasets", "models", "tracking", ("2025-01",), "2025-02",
+        "2025-02", tuple(reversed(groups)), False, include_estimated_zeros=estimated,
+    )
+    assert request.profile == profile
+    assert feature_profile(groups + ("custom_0123456789abcdef",), include_estimated_zeros=estimated) != profile
+    Training(
+        algorithm="lightgbm", profile=profile,
+        training_months=("2025-01",), validation_months=("2025-02",),
+    )
+    folder = tmp_path / profile / "2025-01"
+    folder.mkdir(parents=True)
+    for filename in ("features.parquet", "targets.parquet"):
+        (folder / filename).touch()
+    manifest = folder / "manifest.json"
+    manifest.write_text(json.dumps({"month": folder.name, "feature_groups": groups}))
+    months = output_profiles(tmp_path, shared=True)[profile]
+    assert profile_groups(profile, months) == groups
+    assert FEATURE_LABELS["month"] in profile_label(profile, months=months)
+    manifest.write_text('{"feature_groups":["month"]}')
+    assert not profile_groups(profile, months)
+    assert "피처 조합" in profile_label(profile, months=months)
+
+
+def test_weather_workflow_publishes_beside_legacy_month(work_dir):
+    from ai_backend.flows.training_pipeline import (
+        generate_month,
+        share_month,
+        verify_month,
+    )
+
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    month = "2024-05"
+    request = WorkflowRequest(
+        str(drive), str(out), str(work_dir / "models"), str(work_dir / "tracking"),
+        (month,), "2024-06", "2024-06", ("weather",), False,
+    )
+    job = create_workflow(work_dir / "jobs", request)
+    shared = drive / "training_sets"
+    for root in (out, shared):
+        old = root / "features-weather" / month
+        old.mkdir(parents=True)
+        (old / "manifest.json").write_text('{"policy":"old"}')
+
+    assert request.profile == "features-weather-wx2"
+    assert feature_profile(("precipitation", "pressure")) == "features-precipitation-pressure-wx2-pa1"
+    assert profile_label(request.profile) != profile_label("features-weather")
+    for _ in range(2):
+        generate_month.fn(job, request, month)
+        dataset_id = verify_month.fn(job, request, month)
+        share_month.fn(job, request, month, dataset_id)
+    for root in (out, shared):
+        assert (root / "features-weather" / month / "manifest.json").read_text() == '{"policy":"old"}'
+        current = root / request.profile / month / "manifest.json"
+        assert json.loads(current.read_text(encoding="utf8"))["dataset_id"] == dataset_id
+
+
+@pytest.mark.parametrize("has_precipitation", [False, True])
+def test_default_cli_keeps_legacy_month_out_of_new_weather_profile(
+    work_dir, monkeypatch, has_precipitation
+):
+    import sys
+
+    from ai_backend.features.registry import DEFAULT_FEATURES
+
+    drive, out = work_dir / "drive", work_dir / "output"
+    write_fixture(drive)
+    old = out / "2024-04"
+    old.mkdir(parents=True)
+    for name in ("features.parquet", "targets.parquet"):
+        (old / name).write_bytes(b"old")
+    if has_precipitation:
+        with gzip.open(
+            fixture_path(drive, PRECIPITATION_FILES.format(year=2024)), "wt", encoding="utf-8"
+        ) as stream:
+            stream.write("observed_at_kst,nx,ny,precipitation_type\n2024-05-06T06:00:00+09:00,60,127,0\n")
+    monkeypatch.setattr(sys, "argv", [
+        "build_monthly_dataset", "--drive-root", str(drive),
+        "--output-dir", str(out), "--month", "2024-05",
+    ])
+    monthly_builder.main()
+    profile = feature_profile(DEFAULT_FEATURES)
+    assert profile.endswith("-wx2")
+    profiles = output_profiles(out)
+    assert set(profiles["legacy"]) == {"2024-04"}
+    assert (old / "features.parquet").read_bytes() == b"old"
+    features, _ = profiles[profile]["2024-05"]
+    meta = json.loads(features.with_name("manifest.json").read_text(encoding="utf-8"))
+    assert meta["feature_groups"] == list(DEFAULT_FEATURES)
+    assert meta["missing_optional_groups"] == ([] if has_precipitation else ["precipitation"])
+    assert meta["weather_fallback"]["policy"] == "seoul_hourly_repair_v2"
+    assert profile != feature_profile(("holidays", "weather"))
+
+
+
+def test_seoul_monthly_batches_keep_order_values_and_progress(work_dir, monkeypatch):
+    drive = work_dir / "drive"
+    write_fixture(drive)
+    # 번호는 숫자가 아닌 정규화된 문자열 순서다. 기준판이 바뀌어도 같은
+    # 번호의 월 전체가 한 번만 처리되고 미적용 기준판은 분모에서 빠진다.
+    with (drive / STATION_SNAPSHOTS).open("a", encoding="utf-8") as stream:
+        stream.write(
+            "2024-04,2024-04-30,010,60,127\n"
+            "2024-04,2024-04-30,002,60,127\n"
+            "2024-05,2024-05-15,001,61,127\n"
+            "2024-05,2024-05-15,010,60,127\n"
+            "2024-05,2024-05-15,002,60,127\n"
+            "2024-06,2024-06-01,009,61,127\n"
+        )
+    groups = ("month", "season", "weekend", "holidays", "weather")
+    profile = feature_profile(groups)
+    events = []
+    outputs = []
+    for size in (100, 2):
+        monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", str(size))
+        monkeypatch.setenv("MODUTA_DUCKDB_MEMORY_LIMIT", "256MB")
+        monkeypatch.setenv("MODUTA_DUCKDB_THREADS", "1")
+        output = work_dir / str(size)
+        events.clear()
+        rows, _ = build_monthly_dataset(
+            drive,
+            output,
+            "2024-05",
+            groups,
+            progress=events.append,
+            batch_progress=events.append,
+        )
+        assert rows == 3 * 31 * 144
+        outputs.append(output / profile / "2024-05")
+
+    progress = events[
+        events.index(BuildStage.FEATURES) + 1 : events.index(BuildStage.TARGETS)
+    ]
+    assert [(e.completed, e.total) for e in progress] == [(0, 3), (2, 3), (3, 3)]
+    assert progress[1].fraction == pytest.approx(2 / 3)
+    assert "2/2 배치 완료" in progress[-1].label
+    assert events[events.index(BuildStage.QUALITY) - 1].fraction == 1
+    for name in ("features.parquet", "targets.parquet"):
+        expected, actual = [pq.read_table(folder / name) for folder in outputs]
+        assert expected.equals(actual)
+    features = pq.read_table(outputs[1] / "features.parquet")
+    assert features["station_no"].to_pylist()[:: 31 * 144] == ["1", "10", "2"]
+    assert features["nx"][15 * 144 - 1].as_py() == 60
+    assert features["nx"][15 * 144].as_py() == 61
+    reports = [read_quality(folder / "quality.json") for folder in outputs]
+    for report in reports:
+        report.pop("dataset_id")
+    assert reports[0] == reports[1]
+
+
+def test_seoul_batch_failure_never_publishes_partial_month(work_dir, monkeypatch):
+    write_fixture(work_dir)
+    monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", "1")
+    output = work_dir / "output"
+
+    def stop(event):
+        if event.completed:
+            raise OSError("배치 쓰기 중단")
+
+    with pytest.raises(OSError, match="배치 쓰기 중단"):
+        build_monthly_dataset(work_dir, output, "2024-05", (), batch_progress=stop)
+    assert not (output / feature_profile(()) / "2024-05").exists()
+    assert build_monthly_dataset(work_dir, output, "2024-05", ())[0] == 31 * 144
+
+
+def test_monthly_duckdb_config_and_invalid_settings(monkeypatch):
+    from ai_backend.duckdb_config import monthly_config, station_batch_size
+
+    monkeypatch.setenv("MODUTA_DUCKDB_MEMORY_LIMIT", "256MB")
+    monkeypatch.setenv("MODUTA_DUCKDB_THREADS", "1")
+    monkeypatch.delenv("MODUTA_STATION_BATCH_SIZE", raising=False)
+    assert station_batch_size() == 100
+    with duckdb.connect(config=monthly_config()) as db:
+        assert db.execute(
+            "SELECT current_setting('threads'), current_setting('preserve_insertion_order')"
+        ).fetchone() == (1, False)
+    for bad in ("0", "-1", "3.5", "abc"):
+        monkeypatch.setenv("MODUTA_DUCKDB_THREADS", bad)
+        monkeypatch.setenv("MODUTA_STATION_BATCH_SIZE", bad)
+        with pytest.raises(ValueError, match="MODUTA_DUCKDB_THREADS"):
+            monthly_config()
+        with pytest.raises(ValueError, match="MODUTA_STATION_BATCH_SIZE"):
+            station_batch_size()
+
+
+def test_input_checks_use_separate_scratch_directories(work_dir, monkeypatch):
+    scratch = work_dir / "임시 폴더"
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(scratch))
+    drive = work_dir / "drive"
+    source = "processed/weather/sample.csv"
+    fixture_path(drive, source).write_text(
+        "available_at,rain\n2024-05-01 00:00:00,1\n", encoding="utf-8"
+    )
+    recipe = CustomFeature("강수", (source,), "common", (), "available_at", ("rain",), 60)
+    connect = duckdb.connect
+    folders = []
+
+    def record_connection(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        path = Path(db.execute("SELECT current_setting('temp_directory')").fetchone()[0])
+        assert path.is_dir() and path.parent == scratch.resolve()
+        folders.append(path)
+        return db
+
+    monkeypatch.setattr(duckdb, "connect", record_connection)
+    find_month_inputs(drive, "2024-05")
+    assert len(folders) == 1
+    register_custom_feature(drive, recipe)  # 공통 열 확인 후 유효값 검사
+    assert len(set(folders)) == 3
+    assert not any(scratch.iterdir())
+
+
+def test_input_query_error_cleans_only_its_own_scratch(work_dir, monkeypatch):
+    from ai_backend.duckdb_config import monthly_input_connection
+
+    monkeypatch.setenv("MODUTA_SCRATCH_DIR", str(work_dir))
+    with monthly_input_connection() as outer:
+        active = Path(outer.execute("SELECT current_setting('temp_directory')").fetchone()[0])
+        with pytest.raises(duckdb.CatalogException), monthly_input_connection() as inner:
+            inner.execute("SELECT * FROM missing_table")
+        assert list(work_dir.iterdir()) == [active]
+        assert outer.execute("SELECT 1").fetchone() == (1,)
+    assert not any(work_dir.iterdir())
+
+
+@pytest.mark.parametrize("completed", [0, 100])
+def test_monthly_dashboard_reports_last_batch_on_failure(work_dir, monkeypatch, completed):
+    from ai_backend.features.station_batches import BatchProgress
+
+    drive = work_dir / "drive"
+    write_fixture(drive)
+
+    def fail(*args, progress, batch_progress, **kwargs):
+        progress(BuildStage.FEATURES)
+        batch_progress(BatchProgress(completed, 205, 100))
+        raise duckdb.OutOfMemoryException("투입 메모리 부족")
+
+    monkeypatch.setattr("ai_backend.flows.monthly_pipeline.build_monthly_dataset", fail)
+
+    def creator():
+        region = ui.select({"seoul": "서울"}, value="seoul")
+        dataset_workspace(
+            drive, work_dir / "out", region, lambda _: None, lambda *_: None
+        )
+
+    async def check_failure():
+        async with user_simulation(creator) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=30)
+            [month] = user.find(kind=ui.select, content="생성할 월").elements
+            with user:
+                month.set_value("2024-05")
+            await user.should_see(kind=ui.checkbox, content="월", retries=30)
+            [button] = user.find(kind=ui.button, content="월별 데이터셋 생성").elements
+            for _ in range(30):
+                if button.enabled:
+                    break
+                await asyncio.sleep(0.1)
+            user.find(kind=ui.button, content="월별 데이터셋 생성").click()
+            await user.should_see("피처 생성 실패", retries=30)
+            await user.should_see(f"대여소 {completed}/205곳")
+            [failed] = [
+                bar for bar in user.find(kind=ui.linear_progress).elements
+                if bar.props.get("color") == "negative"
+            ]
+            assert failed.value == pytest.approx(completed / 205 if completed else 1.0)
+            assert "indeterminate" not in failed.props
+            await user.should_see("투입 메모리 부족")
+            assert button.enabled
+
+    asyncio.run(check_failure())
+
+
+def test_sdot_reuses_moved_station_snapshot(work_dir: Path) -> None:
+    drive = work_dir / "drive"
+    processed, _, _ = write_sdot_fixture(drive)
+    folder = build_foot_traffic(drive, "2024-05", processed)
+    manifest = folder / "manifest.json"
+    original = manifest.read_bytes()
+    target = drive / "regions/seoul/processed/bike"
+    target.parent.mkdir(parents=True)
+    (drive / "processed/bike/seoul").rename(target)
+    assert not refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+    assert manifest.read_bytes() == original
+    snapshot = target / Path(STATION_SNAPSHOTS).relative_to("processed/bike/seoul")
+    with snapshot.open("ab") as stream:
+        stream.write(b"\n")
+    with pytest.raises(ValueError, match="원본이 바뀌었습니다"):
+        refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+
+
+@pytest.mark.parametrize("prepare_missing", [True, False])
+def test_sdot_follows_moved_internal_override(work_dir: Path, prepare_missing: bool):
+    drive = work_dir / "drive"
+    processed, locations, _ = write_sdot_fixture(drive)
+    explicit = locations.with_name("manual.xlsx")
+    copyfile(locations, explicit)
+    folder = build_foot_traffic(
+        drive, "2024-05", processed, locations=explicit, published=date(2024, 4, 2)
+    )
+    manifest = folder / "manifest.json"
+    original = manifest.read_bytes()
+    old = drive / "raw/population/seoul"
+    target = drive / "regions/seoul/raw/population"
+    target.parent.mkdir(parents=True)
+    old.rename(target)
+    assert not refresh_foot_traffic(
+        drive, "2024-05", processed, prepare_missing=prepare_missing
+    )
+    assert manifest.read_bytes() == original
+    # 일반 위치 기준판이 남아 있어도 직접 지정한 파일의 변경을 감지해야 한다.
+    (target / explicit.relative_to(old)).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="원본이 바뀌었습니다"):
+        refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_seoul_regional_srtm_uses_legacy_source_keys(work_dir: Path, private):
+    drive, out = work_dir / "drive", work_dir / "out"
+    write_fixture(drive)
+    table = write_srtm(drive)
+    table.with_name("manifest.json").write_text(json.dumps({"local_only": private}), "utf8")
+    (drive / STATION_SNAPSHOTS).write_text(
+        "snapshot_month,portal_modified_date,station_no,nx,ny,latitude,longitude\n"
+        "2024-04,2024-04-30,001,60,127,37.5,127.0\n", encoding="utf8"
+    )
+    target = drive / "regions/seoul/processed/bike"
+    target.parent.mkdir(parents=True)
+    (drive / "processed/bike/seoul").rename(target)
+    build_monthly_dataset(drive, out, "2024-05", ("srtm_elevation",))
+    folder = out / "features-srtm_elevation/2024-05"
+    report = json.loads((folder / "manifest.json").read_bytes())
+    key = SOURCES["station_srtm"].pattern
+    assert report["source_locations"][key].startswith("regions/seoul/processed/bike/")
+    assert key in report["source_files"]
+    assert key in {entry["path"] for entry in report["source_versions"]}
+    assert report["local_only"] is private
+    if private:
+        with pytest.raises(ValueError, match="로컬 전용"):
+            publish_monthly_dataset(folder, out, drive)
+    else:
+        assert publish_monthly_dataset(folder, out, drive).is_dir()
+
+
+def test_malformed_profile_sources_only_disable_profile_features(work_dir: Path):
+    drive = work_dir / "drive"
+    write_fixture(drive)
+    write_rentals(drive, "2024-04")
+    profile = build_profile(drive, "2024-05")
+    assert "commute" in find_month_inputs(drive, "2024-05").files
+    table = pq.read_table(profile)
+    metadata = dict(table.schema.metadata or {})
+    info = json.loads(metadata[b"rental_profile"])
+    metadata[b"rental_profile"] = json.dumps({**info, "sources": []}).encode()
+    pq.write_table(table.replace_schema_metadata(metadata), profile)
+
+    inputs = find_month_inputs(drive, "2024-05")
+    assert "commute" in inputs.custom_errors and "commute" not in inputs.files
+    assert "holidays" in inputs.files
+
+
+def test_sdot_regional_build_keeps_legacy_keys_for_rollback(work_dir: Path):
+    drive = work_dir / "drive"
+    processed, locations, observed = write_sdot_fixture(drive)
+    explicit = locations.with_name("manual.xlsx")
+    copyfile(locations, explicit)
+    old = drive / "raw/population/seoul"
+    regional = drive / "regions/seoul/raw/population"
+    stations = drive / "processed/bike/seoul"
+    moved_stations = drive / "regions/seoul/processed/bike"
+    regional.parent.mkdir(parents=True)
+    moved_stations.parent.mkdir(parents=True)
+    old.rename(regional)
+    stations.rename(moved_stations)
+    override = regional / explicit.relative_to(old)
+    folder = build_foot_traffic(
+        drive, "2024-05", processed, locations=override, published=date(2024, 4, 2)
+    )
+    manifest = folder / "manifest.json"
+    original = manifest.read_bytes()
+    meta = json.loads(original)
+    key = explicit.relative_to(drive).as_posix()
+    assert meta["locations_override"] == key
+    assert meta["source_locations"][key] == override.relative_to(drive).as_posix()
+    assert {key, observed.relative_to(drive).as_posix(), STATION_SNAPSHOTS} <= set(meta["sources"])
+    assert not refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+
+    regional.rename(old)
+    moved_stations.rename(stations)
+    assert drive / meta["locations_override"] == explicit
+    assert meta["source_checksums"] == {name: checksum(drive / name) for name in meta["sources"]}
+    assert not refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+    assert manifest.read_bytes() == original

@@ -68,8 +68,9 @@ def fit_catboost_regressor(
                     "disk_free_bytes": free,
                 }
             )
+        weight = data.weight_sql(target)
         rows = data.db.sql(
-            f"SELECT x.target_{target}, {fields} FROM read_parquet(?) x "
+            f"SELECT x.target_{target}, {fields}{weight} FROM read_parquet(?) x "
             f"WHERE x.target_{target} IS NOT NULL",
             params=[data.train_files],
         )
@@ -78,6 +79,8 @@ def fit_catboost_regressor(
             "Label",
             *("Categ" if c in data.categorical else "Num" for c in data.columns),
         ]
+        if weight:
+            types.append("Weight")
         description.write_text(
             "".join(f"{index}\t{kind}\n" for index, kind in enumerate(types)),
             encoding="utf-8",
@@ -119,6 +122,7 @@ def catboost_scoring(
     *,
     missing_token: str | None,
     encoding: str | None = None,
+    tree_limit: int = 0,
 ) -> ScoringFeatures:
     if encoding is not None and (
         encoding != CATBOOST_CATEGORY_ENCODING
@@ -159,7 +163,7 @@ def catboost_scoring(
                 frame[column] = frame[column].fillna(missing_token)
         try:
             return {
-                key: model.predict(frame, thread_count=threads)
+                key: model.predict(frame, thread_count=threads, ntree_end=tree_limit)
                 for key, model in models.items()
             }
         except CatBoostError as exc:

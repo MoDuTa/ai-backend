@@ -57,7 +57,9 @@ def history(db, paths, start, end, gaps):
     return table
 
 
-def profile(table: pa.Table, start: date, end: date) -> pa.Table:
+def profile(
+    table: pa.Table, start: date, end: date, *, include_120m: bool = False
+) -> pa.Table:
     """같은 요일의 표본을 합산한다. 월말을 넘어간 미래 관측은 받지 않는다."""
     ids = table["station_no"].combine_chunks().dictionary_encode()
     stations = ids.dictionary
@@ -72,6 +74,13 @@ def profile(table: pa.Table, start: date, end: date) -> pa.Table:
     duration = (end - start).days * DAY
     rentals = table["rental_count"].to_numpy()
     returns = table["return_count"].to_numpy()
+    # B 방식은 V4로 판정된 빈 칸만 0건으로 가져온다. 미확인 칸은 입력에서 제외한다.
+    estimated = None
+    if "estimated" in table.column_names:
+        if table["estimated"].null_count or not pa.types.is_boolean(table["estimated"].type):
+            raise ValueError("추정 0건 여부를 확인하세요.")
+        estimated = table["estimated"].to_numpy().astype(np.uint8)
+    empty = (rentals + returns) == 0
     if (
         not 0 < duration <= HISTORY_DAYS * DAY
         or (bucket < 0).any()
@@ -79,7 +88,7 @@ def profile(table: pa.Table, start: date, end: date) -> pa.Table:
         or (delta != bucket * np.timedelta64(10, "m")).any()
         or (rentals < 0).any()
         or (returns < 0).any()
-        or ((rentals + returns) == 0).any()
+        or (empty.any() if estimated is None else not np.array_equal(empty, estimated))
     ):
         raise ValueError("10분 시각 또는 건수 오류")
     # 대여소 경계에 빈 한 칸을 둬 서로 다른 대여소의 연속 시각을 합치지 않는다.
@@ -113,6 +122,16 @@ def profile(table: pa.Table, start: date, end: date) -> pa.Table:
         "avg_return_10min": avg_t,
     }
     present = count > 0
+
+    def ratio(idx, zeros, slots):
+        # 분모는 유효 표본에 들어간 10분 칸 수다. 표본이 없으면 비율도 미확인이다.
+        return np.divide(
+            np.bincount(idx, weights=zeros, minlength=size), slots,
+            out=np.full(size, np.nan, dtype=np.float32), where=slots > 0,
+        )
+
+    if estimated is not None:
+        columns["estimated_zero_ratio_10min"] = ratio(indices(station, bucket), estimated, count)
     # 서울과 동일하게 평일 출근·퇴근 시간대의 표본 가중 순반납량을 사용한다.
     commute = np.zeros(size, dtype=np.float32)
     shape = (-1, 7, DAY)
@@ -127,22 +146,38 @@ def profile(table: pa.Table, start: date, end: date) -> pa.Table:
     commute[count == 0] = np.nan
     columns["commute_net_inflow"] = commute
 
-    # 세 칸이 실제로 연속인 30분 합계만 표본이다. 관측 없는 칸은 0건이 아니다.
-    pos = np.flatnonzero(sequence[2:] - sequence[:-2] == 2)
-    r30 = rentals[pos] + rentals[pos + 1] + rentals[pos + 2]
-    t30 = returns[pos] + returns[pos + 1] + returns[pos + 2]
-    for name, shift in WINDOWS.items():
-        # 예: 00:10의 과거 30분 합계는 전날 23:40 기준 30~60분 표본이다.
-        valid = bucket[pos] >= shift
-        first = pos[valid]
-        n, r, t = aggregate(
-            indices(station[first], bucket[first] - shift), r30[valid], t30[valid]
-        )
-        columns[f"sample_count_{name}"] = n
-        columns[f"avg_rental_{name}"] = r
-        columns[f"avg_return_{name}"] = t
-        columns[f"avg_net_inflow_{name}"] = t - r
-        present |= n > 0
+
+    def add_windows(width, windows):
+        # 시각이 엄격히 증가하므로 양 끝의 차이가 칸 수와 맞아야 중간 누락이 없다.
+        span = width - 1
+        pos = np.flatnonzero(sequence[span:] - sequence[:-span] == span)
+
+        def totals(values):
+            result = values[pos].astype(np.int64)
+            for step in range(1, width):
+                result += values[pos + step]
+            return result
+
+        rental_sum, return_sum = totals(rentals), totals(returns)
+        zeros = totals(estimated) if estimated is not None else None
+        for name, shift in windows.items():
+            # 자정을 넘더라도 요일과 시간대는 예측 기준 시각으로 복원한다.
+            valid = bucket[pos] >= shift
+            first = pos[valid]
+            idx = indices(station[first], bucket[first] - shift)
+            n, r, t = aggregate(idx, rental_sum[valid], return_sum[valid])
+            if zeros is not None:
+                columns[f"estimated_zero_ratio_{name}"] = ratio(idx, zeros[valid], n * width)
+            columns[f"sample_count_{name}"] = n
+            columns[f"avg_rental_{name}"] = r
+            columns[f"avg_return_{name}"] = t
+            columns[f"avg_net_inflow_{name}"] = t - r
+            np.logical_or(present, n > 0, out=present)
+
+    add_windows(3, WINDOWS)
+    if include_120m:
+        # 같은 과거 날짜의 60~120분 여섯 칸을 하나의 표본으로 사용한다.
+        add_windows(6, {"60_120": 6})
     keys = np.flatnonzero(present)
     return pa.table(
         {

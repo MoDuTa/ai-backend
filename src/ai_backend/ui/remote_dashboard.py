@@ -13,12 +13,11 @@ from pydantic import ValidationError
 from ai_backend.drive.auth import DriveError
 from ai_backend.drive.job_schema import Training, consecutive
 from ai_backend.drive.training_requests import TrainingService, worker_ids
+from ai_backend.features.profile_versions import POLICY_LABELS
 from ai_backend.features.registry import FEATURE_LABELS
-from ai_backend.training.prediction_horizons import (
-    SUPPORTED_HORIZONS,
-)
 from ai_backend.training.training_settings import ALGORITHM_LABELS, RUN_TITLE_LIMIT
 from ai_backend.ui.connection import RECONNECT_SECONDS, logger, watch_connection
+from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.remote_auth import RemoteAuth
 from ai_backend.ui.tab_state import TabState
 
@@ -51,8 +50,11 @@ body {background:#eff4f5;color:#142837;font-family:'Malgun Gothic',sans-serif}
 
 def profile_label(name):
     keys = name.removeprefix("features-").split("-")
+    names = FEATURE_LABELS | POLICY_LABELS | {"base": "기본 피처"}
     return " · ".join(
-        FEATURE_LABELS.get(key, "기본 피처" if key == "base" else key) for key in keys
+        f"피처 조합 {key[4:16]}" if key.startswith("set_")
+        else names.get(key, key)
+        for key in keys
     )
 
 
@@ -342,11 +344,12 @@ def dashboard(
                 )
             minutes = (
                 ui.select(
-                    {n: f"{n}분" for n in SUPPORTED_HORIZONS},
-                    value=state.horizon_minutes() if state else 60,
+                    horizon_options(),
+                    value=state.horizon_minutes() if state else DEFAULT_UI_MINUTES,
                     label="최대 예측 시간",
                 )
                 .props("outlined dense")
+                .classes("w-44")
                 .mark("remote-horizon")
             )
             profile = ui.select({}, label="피처 조합").props("outlined dense")

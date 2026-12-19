@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from functools import partial
 from shutil import copyfile
 from threading import Event
@@ -25,7 +26,29 @@ from ai_backend.training.tuning_space import build_tuning_space
 from ai_backend.training.tuning_storage import load_local_study
 from ai_backend.ui.dashboard import dashboard
 from ai_backend.ui.model_c_results import tuning_improvement
+from ai_backend.ui.training_job import TrainingJob
 from ai_backend.ui.training_months import study_dataset_location
+
+
+@pytest.fixture
+def dashboard_user(tmp_path, monkeypatch):
+    # 한 테스트 안의 모든 작업은 같은 실제 파일 잠금을 사용한다.
+    monkeypatch.setattr("ai_backend.local_job._lock_folder", lambda: tmp_path)
+
+    @asynccontextmanager
+    async def simulate(page):
+        job = TrainingJob()
+        async with user_simulation(partial(page, training_job=job)) as user:
+            try:
+                yield user
+            finally:
+                # SQLite 폴링이 먼저 '탐색 완료'를 표시할 수 있다. Prefect 서버와
+                # NiceGUI 루프를 닫기 전에 실행 스레드가 잠금을 반환할 때까지 기다린다.
+                async with asyncio.timeout(120):
+                    while job.occupied:
+                        await asyncio.sleep(0.05)
+
+    return simulate
 
 
 def test_study_location_requires_all_feature_and_target_versions_in_one_copy(tmp_path):
@@ -61,7 +84,7 @@ def test_study_location_requires_all_feature_and_target_versions_in_one_copy(tmp
 
 
 def test_dashboard_resumes_only_remaining_trials_with_saved_inputs(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, dashboard_user
 ):
     datasets, _ = make_training_fixture(tmp_path)
     drive = tmp_path / "drive"
@@ -91,13 +114,23 @@ def test_dashboard_resumes_only_remaining_trials_with_saved_inputs(
     )
 
     async def exercise():
-        async with user_simulation(page) as user:
+        async with dashboard_user(page) as user:
             await user.open("/")
             user.find(kind=ui.tab, content="학습").click()
             user.find(marker="mode-optuna").click()
             await user.should_see("resume-demo", retries=100)
             user.find(marker="open-study").click()
             await user.should_see("일부 완료", retries=100)
+
+            # 새 화면은 120분, 저장된 Study는 60분이다. 시간 불일치와 파일 누락을 따로 검증한다.
+            [horizon] = user.find(marker="training-horizon").elements
+            assert horizon.value == 120
+            user.find(marker="resume-study").click()
+            await user.should_see("Study와 같은 최대 예측 시간을 선택하세요", retries=100)
+            with user:
+                horizon.set_value(60)
+            await user.should_see(kind=ui.checkbox, content="2024-02", retries=100)
+
             targets = datasets / "features-base/2024-02/targets.parquet"
             offline = targets.rename(targets.with_suffix(".syncing"))
             user.find(marker="resume-study").click()
@@ -111,7 +144,7 @@ def test_dashboard_resumes_only_remaining_trials_with_saved_inputs(
             [resume] = user.find(marker="resume-study").elements
             assert not resume.enabled
 
-    with prefect_test_harness():
+    with prefect_test_harness(server_startup_timeout=90):
         asyncio.run(exercise())
     assert [db.parent.name for db in studies.glob("*/study.sqlite3")] == ["resume-demo"]
     after = tuner.study_summary(load_local_study(studies, "resume-demo"))
@@ -131,7 +164,9 @@ def test_dashboard_resumes_only_remaining_trials_with_saved_inputs(
     assert [trial["number"] for trial in after["trials"]] == [0, 1]
 
 
-def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypatch):
+def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(
+    tmp_path, monkeypatch, dashboard_user
+):
     datasets, _ = make_training_fixture(tmp_path)
     models, studies = tmp_path / "models", tmp_path / "studies"
     drive = tmp_path / "drive"
@@ -170,7 +205,7 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
     monkeypatch.setattr(tuner, "_evaluate_trial", evaluate_after_poll)
 
     async def run():
-        async with user_simulation(page) as user:
+        async with dashboard_user(page) as user:
             await select_months(user)
             user.find(marker="mode-optuna").click()
             for key, value in (
@@ -215,7 +250,7 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
             validation_targets,
         )
         # Re-open as a fresh client so recommendations must come from the local database.
-        async with user_simulation(page) as user:
+        async with dashboard_user(page) as user:
             await select_months(user)
             user.find(marker="mode-optuna").click()
             [local] = user.find(marker="local-study").elements
@@ -277,7 +312,7 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
         # PC B has separate tracking, model and SQLite directories. It can only see
         # PC A's study and dataset through the Drive exports.
         monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(pc_b / "mlflow"))
-        async with user_simulation(second_page) as user:
+        async with dashboard_user(second_page) as user:
             await user.open("/")
             await user.should_see("Drive 연결됨", retries=50)
             user.find(kind=ui.tab, content="학습").click()
@@ -315,7 +350,7 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
             await user.should_see("공유 Drive 게시 완료", retries=450)
             return name, second, expected, digest
 
-    with prefect_test_harness():
+    with prefect_test_harness(server_startup_timeout=90):
         name, number, expected, digest = asyncio.run(run())
     assert not (pc_b / "studies").exists()
     [folder] = (pc_b / "models").glob("run-*")
@@ -375,7 +410,7 @@ def test_dashboard_tunes_reopens_and_refits_the_chosen_trial(tmp_path, monkeypat
     assert difference["improvement_pct"] == pytest.approx(100 * (base - tuned) / base)
 
     async def inspect_shared_results():
-        async with user_simulation(second_page) as user:
+        async with dashboard_user(second_page) as user:
             await user.open("/")
             await user.should_see("Drive 연결됨", retries=50)
             user.find(kind=ui.tab, content="성능 검증").click()

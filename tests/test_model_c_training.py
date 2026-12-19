@@ -75,6 +75,26 @@ from ai_backend.training.xgboost_adapter import categorical_frame
 from ai_backend.ui.model_validation import saved_key, scan_validation_sources
 
 
+def assert_diagnostics(report, method):
+    # 작은 예제는 모든 유효 검증 행을 포함하므로 마지막 점과 전체 MAE가 같다.
+    records = report["training_diagnostics"]
+    assert len(records) == 4
+    for target, row in records.items():
+        assert row["method"] == method
+        assert 0 < len(row["curve"]) <= 10
+        assert row["curve"][-1]["round"] == row["rounds"]
+        assert row["train_n"] > 0
+        assert row["validation_n"] == report["overall"][target]["samples"]
+        if row["validation_n"]:
+            assert row["curve"][-1]["validation"] == pytest.approx(
+                report["overall"][target]["mae"], abs=1e-6
+            )
+    assert (
+        report["inventory_breakdown"]["60"]["capacity"]["unknown"]["samples"]
+        == report["overall"]["inventory_60"]["samples"]
+    )
+
+
 def make_training_fixture(root: Path) -> tuple[Path, Path]:
     datasets = root / "sets"
     inventory = root / "inventory"
@@ -295,6 +315,7 @@ def test_random_forest_shared_bundle_revalidates_and_imports_mlflow(
     )
     assert not result["record_warning"]
     # 학습과 재검증 시 병렬 트리의 예측 합산 순서가 달라질 수 있다.
+    assert_diagnostics(saved_report(run), "impurity_decrease")
     expected = saved_report(run)["overall"]
     assert result["overall"].keys() == expected.keys()
     for key, scores in expected.items():
@@ -508,6 +529,7 @@ def test_xgboost_bundle_preserves_predictions_with_unseen_categories(
         run, datasets, "2024-02", "2024-02", inventory_dir=inventory
     )
     saved = json.loads((local / "metrics.json").read_text(encoding="utf-8"))
+    assert_diagnostics(saved, "total_gain")
     assert scored["overall"] == saved["overall"]
     assert scored["overall"]["inventory_60"]["samples"] == 1
 
@@ -678,6 +700,7 @@ def test_catboost_shared_bundle_restores_categories_and_predictions(
         shared, datasets, "2024-02", "2024-02", inventory_dir=inventory
     )
     saved = json.loads((local / "metrics.json").read_text(encoding="utf-8"))
+    assert_diagnostics(saved, "PredictionValuesChange")
     assert rescored["overall"] == saved["overall"]
     assert rescored["overall"]["inventory_60"]["samples"] == 1
     for key in ("category_encoding", "category_missing_token"):
@@ -783,6 +806,7 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         runs, skipped = list_model_runs(root / "models", drive)
         assert not skipped and len(runs) == 1 and runs[0].source == "공유 Drive"
         assert runs[0].operator == Operator("ai-01", "팀원 A")
+        assert_diagnostics(saved_report(runs[0]), "gain")
         assert saved_report(runs[0])["overall"] == report["overall"]
         assert saved_report(runs[0])["target_basis"] == RECORDED_TARGET_BASIS
         assert saved_report(runs[0])["inventory_comparison"] == comparison

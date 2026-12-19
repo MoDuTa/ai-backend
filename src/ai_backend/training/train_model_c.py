@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import os
 import re
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
@@ -21,12 +20,22 @@ import xgboost as xgb
 from mlflow.entities import Param, RunTag
 from sklearn.ensemble import RandomForestRegressor
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.features import local_data
+from ai_backend.features.daejeon_periods import check_training_periods
 from ai_backend.features.dataset_catalog import output_profiles
-from ai_backend.features.regions import SEOUL
+from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.regions import (
+    DAEJEON,
+    SEOUL,
+    artifact_region,
+    regional_output,
+    training_region,
+)
 from ai_backend.features.sharing_policy import NOTICE
 from ai_backend.local_job import local_job
 from ai_backend.scratch import scratch_root
+from ai_backend.training import daejeon_policy
 from ai_backend.training.catboost_adapter import (
     CATBOOST_CATEGORY_ENCODING,
     CATBOOST_MISSING_TOKEN,
@@ -57,8 +66,10 @@ from ai_backend.training.model_c_metrics import (
 )
 from ai_backend.training.model_c_preparation import (
     PreparedModelCData,
+    model_dataset_dir,
     prepare_model_c_data,
 )
+from ai_backend.training.model_diagnostics import TrainingDiagnostics
 from ai_backend.training.prediction_horizons import (
     DEFAULT_HORIZON,
     SUPPORTED_HORIZONS,
@@ -93,7 +104,7 @@ from ai_backend.training.xgboost_adapter import (
 )
 
 MODEL_LABELS = DEFAULT_HORIZON.model_labels
-DEFAULT_MODELS_DIR = Path("data/models/model_c")
+DEFAULT_MODELS_DIR = storage_settings.MODEL_C
 type ModelCRegressor = (
     lgb.Booster | xgb.Booster | cb.CatBoostRegressor | RandomForestRegressor
 )
@@ -173,6 +184,7 @@ def _fit_in_worker(
             "max_minutes": data.horizon.max_minutes,
             "train_files": data.train_files,
             "rows": data.training_rows[target],
+            "target_basis": data.target_basis,
             "feature_columns": data.columns,
             "categorical": data.categorical,
             "category_values": data.encoding,
@@ -324,29 +336,36 @@ def score_model_c(
     if set(available) != set(data.horizon.targets):
         raise ValueError("학습 데이터와 평가할 모델의 예측 구간이 다릅니다.")
 
-    def scorer(models):
+    diagnostics = None
+
+    def scorer(models, *, tree_limit=0):
         if algorithm == "catboost":
             scoring = catboost_scoring(
                 data.columns,
                 data.categorical,
                 models,
                 threads,
+                tree_limit=tree_limit,
                 missing_token=CATBOOST_MISSING_TOKEN,
                 encoding=CATBOOST_CATEGORY_ENCODING,
             )
         elif algorithm == "xgboost":
             scoring = xgboost_scoring(
-                data.columns, data.xgboost_categories, models, threads
+                data.columns,
+                data.xgboost_categories,
+                models,
+                threads,
+                tree_limit=tree_limit,
             )
         elif algorithm == "random_forest":
             fields, joins = data.encoded_projection
             scoring = random_forest_scoring(
-                fields, joins, len(data.columns), models, threads
+                fields, joins, len(data.columns), models, threads, tree_limit=tree_limit
             )
         elif algorithm == "lightgbm":
             fields, joins = data.encoded_projection
             scoring = lightgbm_scoring(
-                fields, joins, len(data.columns), models, threads
+                fields, joins, len(data.columns), models, threads, tree_limit=tree_limit
             )
         else:
             raise ValueError(f"지원하지 않는 학습 알고리즘입니다. {algorithm}")
@@ -354,15 +373,17 @@ def score_model_c(
 
     if isinstance(models, ModelArtifacts):
         manifest = models.verified_manifest()
+        diagnostics = TrainingDiagnostics(data, algorithm, threads)
 
         def scoring(target):
             model = read_model(
                 models.bundle / manifest["models"][target], target, manifest, threads
             )
+            diagnostics.measure(target, model, scorer)
             return scorer({target: model})
     else:
         scoring = scorer(models)
-    return evaluate_months(
+    report = evaluate_months(
         data.db,
         data.validation_features,
         data.staged,
@@ -373,9 +394,12 @@ def score_model_c(
         rental_dir=rental_dir,
         drive_root=drive_root,
         selection_metric=selection_metric,
-        include_inventory=include_inventory,
+        include_inventory=include_inventory and data.region == SEOUL,
         horizon=data.horizon,
     )
+    if diagnostics is not None:
+        report["training_diagnostics"] = diagnostics.targets
+    return report
 
 
 @local_job()
@@ -384,6 +408,7 @@ def train_model_c(
     models_dir: Path,
     selection: Selection,
     *,
+    region: str = SEOUL,
     inventory_dir: Path | None = None,
     rental_dir: Path | None = None,
     algorithm: str = "lightgbm",
@@ -407,6 +432,9 @@ def train_model_c(
     source_study: dict | None = None,
 ) -> Path:
     """Save one complete run with model files, its feature encoding and held-out metrics."""
+    training_region(region)
+    models_dir = regional_output(models_dir, region)
+    dataset_dir = model_dataset_dir(dataset_dir, region, inventory_dir, rental_dir)
     horizon = horizon or PredictionHorizon(selection.max_minutes)
 
     def report(event: Progress):
@@ -426,6 +454,8 @@ def train_model_c(
     study_months = tuning_validation_periods(
         list(tuning_validation_months), tuning_origin
     )
+    if region == DAEJEON:
+        check_training_periods(training, (selection.validation_start, selection.validation_end, *study_months))
     created_at = datetime.now(timezone(timedelta(hours=9)))
     # 제목은 표시용이며 중복될 수 있다. 경로와 이력 연결은 실행 ID만 사용한다.
     title = validate_run_title(run_title or "") or created_at.date().isoformat()
@@ -459,6 +489,7 @@ def train_model_c(
         "max_minutes": str(horizon.max_minutes),
         "model_count": str(horizon.model_count),
         "algorithm": algorithm,
+        "region": region,
         "profile": selection.profile,
         "training_months": ",".join(training),
         "selection_metric": selection_metric,
@@ -513,7 +544,7 @@ def train_model_c(
                         for key, value in training_settings.items()
                     ],
                 )
-        sources = output_profiles(dataset_dir).get(selection.profile, {})
+        sources = output_profiles(dataset_dir, region=region).get(selection.profile, {})
         validation = validation_months(
             training, selection.validation_start, selection.validation_end, set(sources)
         )
@@ -532,6 +563,7 @@ def train_model_c(
             training,
             validation,
             threads=threads,
+            region=region,
             expected_datasets=expected_datasets,
             horizon=horizon,
             progress=lambda month: report(
@@ -539,10 +571,11 @@ def train_model_c(
             ),
         ) as data:
             references = [dataset_reference(item) for item in data.inputs]
+            policy = daejeon_policy.metadata(data.target_basis) if region == DAEJEON else {}
             if tuning_origin is not None:
                 # Compare actual staged inputs, including the roles and hashes of every month.
                 context = {
-                    "region": SEOUL,
+                    "region": region,
                     "profile": selection.profile,
                     "algorithm": algorithm,
                     "training_settings": training_settings,
@@ -568,6 +601,15 @@ def train_model_c(
             if tracking is not None:
                 with record_history():
                     tracking.client.log_inputs(tracking.id, datasets=data.inputs)
+                    if policy:
+                        tracking.client.log_batch(
+                            tracking.id,
+                            synchronous=True,
+                            params=[
+                                Param(key, str(value))
+                                for key, value in dict(policy, target_basis=data.target_basis).items()
+                            ],
+                        )
                     if tuning_origin is not None:
                         tracking.client.log_batch(
                             tracking.id,
@@ -597,6 +639,7 @@ def train_model_c(
                         models_dir,
                         run_id,
                         {
+                            **({"region": region} if region == DAEJEON else {}),
                             "profile": selection.profile,
                             "local_only": data.local_only
                             or tuning_local_only
@@ -646,7 +689,8 @@ def train_model_c(
                 "training_months": training,
                 "validation_months": validation,
                 "selection_metric": selection_metric,
-                "region": SEOUL,
+                "region": region,
+                **policy,
                 "evaluation_kind": "training_validation",
                 "scoring_version": FLOW_SCORING_VERSION,
                 "target_basis": data.target_basis,
@@ -714,11 +758,13 @@ def train_model_c(
             save_model_study(saved, tuning_origin, source_study)
         metrics = {
             "run_id": run_id,
+            "region": region,
             "profile": selection.profile,
+            **policy,
             **metrics,
             "evaluation_kind": "training_validation",
             "comparison_context": comparison_context(
-                region=SEOUL,
+                region=region,
                 profile=selection.profile,
                 target_basis=data.target_basis,
                 evaluation_kind="training_validation",
@@ -758,10 +804,14 @@ def train_model_c(
     return destination
 
 
-def load_reports(models_dir: Path) -> dict[str, dict]:
+def load_reports(models_dir: Path, *, region: str = SEOUL) -> dict[str, dict]:
     reports = {}
+    models_dir = regional_output(models_dir, region)
     for folder in sorted(models_dir.glob("run-*"), reverse=True):
         try:
+            manifest = folder / "manifest.json"
+            if artifact_region(read_report(manifest)) != region:
+                continue
             content = json.loads((folder / "metrics.json").read_text(encoding="utf-8"))
             if (
                 content["run_id"] == folder.name
@@ -775,11 +825,13 @@ def load_reports(models_dir: Path) -> dict[str, dict]:
     return reports
 
 
-def load_refit_settings(path: Path) -> tuple[dict, tuple[str, ...], bool]:
+def load_refit_settings(path: Path, *, region: str = SEOUL) -> tuple[dict, tuple[str, ...], bool]:
     """Read plain algorithm settings or a recommendation copied from the dashboard."""
     payload = load_training_settings(path)
     if "training_settings" not in payload and "tuning_validation_months" not in payload:
         return payload, (), False
+    if payload.pop("region",SEOUL) != region:
+        raise ValueError("추천 설정과 학습 지역이 다릅니다.")
     local_only = payload.pop("local_only", False)
     if type(local_only) is not bool:
         raise ValueError("추천 설정의 local_only는 불리언이어야 합니다.")
@@ -798,7 +850,8 @@ def load_refit_settings(path: Path) -> tuple[dict, tuple[str, ...], bool]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset-dir", type=Path, default=Path("data/training_sets"))
+    parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
+    parser.add_argument("--dataset-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
     parser.add_argument("--profile", required=True)
     parser.add_argument("--train-months", nargs="+", required=True)
@@ -847,17 +900,16 @@ def main() -> None:
         args.validation_start,
         args.validation_end,
     )
-    drive_root = args.drive_root
-    if drive_root is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
-        drive_root = Path(configured_drive)
+    drive_root = storage_settings.drive_root(args.drive_root)
     try:
         settings, study_months, tuning_local_only = (
-            load_refit_settings(args.settings) if args.settings else (None, (), False)
+            load_refit_settings(args.settings,region=args.region) if args.settings else (None, (), False)
         )
         output = train_model_c(
             args.dataset_dir,
             args.models_dir,
             selection,
+            region=args.region,
             inventory_dir=args.inventory_dir,
             rental_dir=args.rental_dir,
             rounds=args.rounds,

@@ -9,13 +9,14 @@ from zipfile import BadZipFile
 
 from nicegui import run, ui
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.rebalancing.evaluation.recording import replay as replay_validation
 from ai_backend.simulation.policies import compare
 from ai_backend.simulation.seoul import replay
 from ai_backend.ui.replay_compare import comparison_workspace
 from ai_backend.ui.scenario_workspace import scenario_workspace
 
-CACHE = Path("data/simulation_cache")
+CACHE = storage_settings.SIMULATION_CACHE
 MAP_COLORS = {
     "bike": "#1755e0",
     "route": "#4776cf",

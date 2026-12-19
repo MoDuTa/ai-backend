@@ -42,6 +42,13 @@ async def select_months(user: User) -> None:
     await user.open("/")
     await user.should_see("Drive 연결됨", retries=50)
     user.find(kind=ui.tab, content="학습").click()
+    [choice] = user.find(marker="training-horizon").elements
+    assert choice.value == 120
+    assert choice.options[120] == "120분 · 모델 6개"
+    # 이 테스트용 학습셋은 기존 60분 경로에 있다.
+    with user:
+        choice.set_value(60)
+    await user.should_see(kind=ui.checkbox, content="2024-01", retries=50)
     [start] = user.find(kind=ui.button, content="학습 시작").elements
     assert not start.enabled
     user.find(kind=ui.checkbox, content="2024-01").click()
@@ -334,8 +341,9 @@ def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
                     else "워크플로우 완료"
                 )
                 if reopen:
+                    # 작업 종료 직후 다음 이벤트 루프에서 완료 콜백이 ID를 정리한다.
                     for _ in range(100):
-                        if not job.occupied:
+                        if not job.occupied and job.workflow_id is None:
                             break
                         await asyncio.sleep(0.02)
                     assert not job.occupied and job.workflow_id is None
@@ -357,9 +365,9 @@ def test_training_results_and_button_follow_jobs_across_polls(
     tasks = []
     start_job = job.start
 
-    def track_start(label, train, *, max_minutes):
-        assert max_minutes == 60
-        task = start_job(label, train, max_minutes=max_minutes)
+    def track_start(label, train, *, region, max_minutes):
+        assert region == "seoul"
+        task = start_job(label, train, region=region, max_minutes=max_minutes)
         assert task is not None
         tasks.append(task)
         return task
@@ -609,7 +617,8 @@ def test_dashboard_trains_and_shares_the_selected_settings(
             await asyncio.sleep(0)
             assert not button.enabled
             assert not notes.enabled
-            await user.should_see("공유 Drive 게시 완료", retries=300)
+            # Windows에서 구간별 워커 4개를 차례로 시작하면 30초를 넘길 수 있다.
+            await user.should_see("공유 Drive 게시 완료", retries=900)
             if title:
                 await user.should_see(f"학습과 검증 완료 · {title}")
             assert button.enabled
@@ -626,6 +635,15 @@ def test_dashboard_trains_and_shares_the_selected_settings(
                 assert display.text == description
             else:
                 await user.should_not_see(marker="model-description")
+            # 사용자가 실제 실행 설정을 복사해도 새 모델이 즉시 학습되지는 않는다.
+            [saved] = user.find(kind=ui.expansion, content="저장된 학습 설정").elements
+            with user:
+                saved.set_value(True)
+            user.find(marker="reuse-model-settings").click()
+            await user.should_see(f"설정 원본 · {model.version}")
+            [applied] = user.find(marker="effective-settings").elements
+            assert json.loads(applied.text) == displayed
+            assert button.enabled
             return displayed
 
     displayed = asyncio.run(train())
@@ -692,13 +710,23 @@ def test_horizon_picker_limits_months_and_resumes_selected_models(
 
     async def interact():
         async with user_simulation(dashboard_page) as user:
-            await select_months(user)
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=50)
+            user.find(kind=ui.tab, content="학습").click()
             [choice] = user.find(marker="training-horizon").elements
             assert set(choice.options) == {30, 60, 120}
+            assert choice.value == 120
+            await user.should_see("한 번의 실행 · 모델 6개")
+            await user.should_not_see(content="2024-03", kind=ui.checkbox)
+            # 두 목록에 모두 있는 1월 대신 60분 전용 3월로 전환 완료를 확인한다.
+            with user:
+                choice.set_value(60)
+            await user.should_see(kind=ui.checkbox, content="2024-03", retries=50)
+            await user.should_see("한 번의 실행 · 모델 4개")
             with user:
                 choice.set_value(120)
             await user.should_see("한 번의 실행 · 모델 6개")
-            await user.should_not_see(content="2024-03", kind=ui.checkbox)
+            await user.should_not_see(content="2024-03", kind=ui.checkbox, retries=50)
             user.find(kind=ui.checkbox, content="2024-01").click()
             for label in ("검증 시작 월", "검증 종료 월"):
                 [field] = user.find(kind=ui.select, content=label).elements

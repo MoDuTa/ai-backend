@@ -9,7 +9,7 @@ import duckdb
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.monthly_inputs import STATION_SNAPSHOTS_SQL, MonthInputs
 from ai_backend.features.monthly_quality import check_keys
-from ai_backend.features.registry import RECENT_GROUPS
+from ai_backend.features.registry import ND_GROUPS, RECENT_GROUPS
 
 DIRECTIONS = ("rental", "return")
 WINDOWS = (10, 30, 60)
@@ -29,15 +29,17 @@ def _check_dc(path: Path, manifest: Path, inputs: MonthInputs) -> None:
 
 
 def stage_neighbors(
-    db: duckdb.DuckDBPyConnection, inputs: MonthInputs, groups: tuple[str, ...]
+    db: duckdb.DuckDBPyConnection, inputs: MonthInputs, groups: tuple[str, ...],
+    nd_groups: tuple[str, ...] = (),
 ) -> None:
     """직전 실적의 키를 검사하고 모든 방식과 대여소 묶음이 같은 임시 표를 쓴다."""
     files = inputs.files
-    recent = files[RECENT_GROUPS[0]]
-    check_keys(db, recent[0], inputs.start, inputs.end)
-    db.execute(
-        "CREATE TEMP TABLE recent_counts AS FROM read_parquet(?)", [str(recent[0])]
-    )
+    if groups:
+        recent = files[RECENT_GROUPS[0]]
+        check_keys(db, recent[0], inputs.start, inputs.end)
+        db.execute(
+            "CREATE TEMP TABLE recent_counts AS FROM read_parquet(?)", [str(recent[0])]
+        )
     # 정답의 다음 달 자료 및 사후 추정 0건 판정표는 여기서 참조하지 않는다.
     db.execute(
         "CREATE TEMP TABLE active_days AS "
@@ -52,8 +54,11 @@ def stage_neighbors(
         """,
         [str(files["stations"][0]), inputs.start, inputs.end],
     )
-    for key in groups:
-        paths = files[key][len(recent) :]
+    # 기존 방식과 N-D를 함께 골라도 각 매핑은 한 번만 읽고 검증한다.
+    mapping_paths = {ND_GROUPS[g]: files[g][len(files["recent_t4"]):] for g in nd_groups}
+    if groups:
+        mapping_paths.update({key: files[key][len(recent):] for key in groups})
+    for key, paths in mapping_paths.items():
         if key == "dc":
             _check_dc(paths[0], paths[1], inputs)
             paths = paths[:1]

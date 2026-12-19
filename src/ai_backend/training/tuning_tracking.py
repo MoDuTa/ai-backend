@@ -108,11 +108,16 @@ class TuningTracking:
             "sampler",
             "seed",
         ]
+        self.policy = {
+            key: str(attrs[key])
+            for key in ("target_basis", "target_policy", "target_policy_version", "zero_rule", "estimated_weight")
+            if key in attrs
+        }
         self.client.log_batch(
             parent,
             params=[
                 Param(k, str(attrs[k]))
-                for k in (*params, "max_minutes", "final_refit_fits")
+                for k in (*params, *self.policy, "max_minutes", "final_refit_fits")
                 if k in attrs
             ],
             synchronous=True,
@@ -176,7 +181,7 @@ class TuningTracking:
         run_id = run.info.run_id
         end = int(trial.datetime_complete.timestamp() * 1000)
         settings = trial.user_attrs.get("training_settings", trial.params)
-        params = [Param(k, str(v)) for k, v in settings.items()]
+        params = [Param(k, str(v)) for k, v in (settings | self.policy).items()]
         tags = [RunTag("moduta.trial_state", trial.state.name)]
         if interrupted:
             tags.append(RunTag("moduta.interrupted", "true"))

@@ -2,8 +2,8 @@
 
 import argparse
 import json
-import os
 from asyncio import Task, shield
+from copy import copy
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -11,24 +11,23 @@ from pathlib import Path
 import psutil
 from nicegui import run, ui
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.features import local_data
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import (
-    ESTIMATED_SUFFIX,
     output_profiles,
+    profile_groups,
     profile_label,
     shared_training_dir,
 )
 from ai_backend.features.drive_catalog import read_catalog
-from ai_backend.features.regions import REGION_LABELS, SEOUL
+from ai_backend.features.regions import DAEJEON, REGION_LABELS, SEOUL, regional_output
+from ai_backend.features.registry import DAEJEON_LABELS
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.rebalancing.regions import supported as rl_supported
 from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
-from ai_backend.training.prediction_horizons import (
-    SUPPORTED_HORIZONS,
-    PredictionHorizon,
-)
+from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import (
     RUN_DESCRIPTION_LIMIT,
     Operator,
@@ -44,6 +43,7 @@ from ai_backend.training.tuning_origin import trial_origin
 from ai_backend.ui.collection_workspace import collection_workspace
 from ai_backend.ui.connection import RECONNECT_SECONDS, logger, watch_connection
 from ai_backend.ui.data_workspace import dataset_workspace
+from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
 from ai_backend.ui.rl_workspace import rl_workspace
@@ -193,7 +193,7 @@ def dashboard(
     output_dir: Path,
     models_dir: Path,
     workflow_dir: Path = DEFAULT_WORKFLOWS_DIR,
-    tuning_dir: Path = Path("data/optuna"),
+    tuning_dir: Path = storage_settings.OPTUNA,
     *,
     training_job: TrainingJob | None = None,
     state: TabState | None = None,
@@ -205,10 +205,27 @@ def dashboard(
     configured = str(drive or "")
     if state and state.string("configured") != configured:
         state.values.clear()
+    initial_status = training_job.status
+    running_region = initial_status.region if initial_status and initial_status.running else None
+    # 실행 화면은 임시로 열고, 저장한 지역의 제목·설정·월 선택은 그대로 둔다.
+    saved_draft = None
+    if state and running_region and state.string("region", running_region) != running_region:
+        saved_draft = state.values
+        view = saved_draft.get("running_view")
+        state = copy(state)
+        if isinstance(view, dict) and view.get("region") == running_region:
+            state.values = view
+        else:
+            state.values = {
+                key: saved_draft[key] for key in ("drive", "max_minutes", "tab") if key in saved_draft
+            }
+            state.values["region"] = running_region
     if state and isinstance(state.values.get("drive"), str):
         drive = Path(state.string("drive")) if state.string("drive") else None
     source_root = drive
-    initial_horizon = PredictionHorizon(state.horizon_minutes() if state else 60)
+    initial_horizon = PredictionHorizon(
+        state.horizon_minutes() if state else DEFAULT_UI_MINUTES
+    )
     selected_dataset_root = initial_horizon.dataset_root(output_dir.resolve())
     selection: Selection | None = None
     selected_profile: str | None = None
@@ -217,6 +234,12 @@ def dashboard(
     label_request = 0
     dataset_sources: dict[str, dict[str, dict[str, tuple[Path, Path]]]] = {}
     month_draft = MonthDraft()
+    group_count = 1
+    active_region = SEOUL
+    # 첫 Drive 조회 전에는 서울 패널이 보이지만 설정은 저장했던 지역에 속한다.
+    settings_region = state.string("region", SEOUL) if state else SEOUL
+    # 초기 서울 목록이 먼저 그려져도 저장한 지역의 첫 조회에서만 초안을 소비한다.
+    restore_region = settings_region if state else None
     pending_shared: tuple[Path, str, MonthDraft] | None = None
 
     def saved_months(tab: TabState) -> MonthDraft:
@@ -241,6 +264,8 @@ def dashboard(
             "저장한 학습 설정이 유효하지 않아 기본값으로 열었습니다.", type="warning"
         )
     settings.model_count = initial_horizon.model_count
+    if state and state.values.get("reload_model"):
+        ui.notify("저장 모델 설정은 성능 검증에서 다시 불러와 주세요.", type="warning")
     if state and state.values.get("reload_trial"):
         ui.notify("추천 설정은 원본 Study에서 Trial을 다시 선택하세요.", type="warning")
     busy = False
@@ -249,27 +274,54 @@ def dashboard(
     operator = Operator.configured()
     tracking_dir = local_tracking_dir()
 
-    def read_training_labels(root: Path | None) -> dict[str, str]:
-        labels = custom_labels(root)
+    def read_training_labels(root: Path | None, region: str) -> dict[str, str]:
+        labels = custom_labels(root, region=region)
+        defaults = DAEJEON_LABELS if region == DAEJEON else {}
         try:
-            return read_catalog(root, SEOUL).labels() | labels
+            return defaults | read_catalog(root, region).labels() | labels
         except (OSError, ValueError):
-            return labels
+            return defaults | labels
 
     def apply_training_labels(labels: dict[str, str]) -> None:
         nonlocal display_profile
         if profile_picker is None or selected_profile is None:
             return
+        if active_region == DAEJEON:
+            labels = DAEJEON_LABELS | labels
         # 이름만 바뀌면 기존 학습 월과 검증 기간을 선택한 상태로 유지한다.
-        names = {key: profile_label(key, labels) for key in profile_picker.options}
+        profiles = dataset_sources.get(str(selected_dataset_root), {})
+        names = {
+            key: profile_label(key, labels, region=active_region, months=profiles.get(key))
+            for key in profile_picker.options
+        }
         if names != profile_picker.options:
             profile_picker.set_options(names, value=selected_profile)
             display_profile = names[selected_profile]
 
+    def select_region() -> None:
+        # 최초 조회나 Drive 장애로 인한 자동 변경은 기존 초안을 폐기하지 않는다.
+        nonlocal saved_draft
+        saved_draft = None
+
+    def update_policy_tabs(region: str) -> None:
+        # 지도학습, 정책 학습용 입력, 지도 재생은 지역별로 준비 시점이 다르다.
+        rl_tab.set_enabled(rl_supported(region))
+        simulation_tab.set_enabled(region == SEOUL)
+        if not tab_supported(tabs.value):
+            tabs.set_value("catalog")
+
+    def tab_supported(name: str) -> bool:
+        if name == "rl":
+            return rl_tab.enabled
+        if name == "simulation":
+            return simulation_tab.enabled
+        return True
+
     def set_source(
         root: Path | None, region: str, labels: dict[str, str] | None
     ) -> None:
-        nonlocal source_root, label_request, pending_shared
+        nonlocal active_region, settings, selected_profile, month_draft, selection, tuning_view
+        nonlocal source_root, label_request, pending_shared, settings_region, restore_region
         if root is None and labels is not None:
             current = catalog_snapshot()
             horizon = PredictionHorizon(minutes.value)
@@ -278,12 +330,12 @@ def dashboard(
             elif (
                 source_root
                 and selected_profile
-                and selected_dataset_root != horizon.dataset_root(output_dir.resolve())
+                and selected_dataset_root != regional_output(horizon.dataset_root(output_dir.resolve()), active_region)
             ):
                 pending_shared = (selected_dataset_root, selected_profile, month_draft)
             elif source_root and state and current is None:
                 # 장애 중 페이지까지 다시 열면 공유 목록이 처음부터 비어 있을 수 있다.
-                path = horizon.dataset_root(shared_training_dir(source_root).resolve())
+                path = horizon.dataset_root(shared_training_dir(source_root, region).resolve())
                 if state.string("location") == str(path) and state.string("profile"):
                     pending_shared = (
                         path,
@@ -291,28 +343,48 @@ def dashboard(
                         saved_months(state),
                     )
         label_request += 1
-        changed = root != source_root
+        switched = region != active_region
+        changed = root != source_root or switched
         source_root = root
+        if region != settings_region:
+            restore_region = None
+            settings_region = region
+            settings = TrainingSettingsState()
+            settings.model_count = PredictionHorizon(minutes.value).model_count
+            settings_panel.refresh()
+            run_title.set_value("")
+            run_description.set_value("")
+        if switched:
+            pending_shared = None
+            tuning_view.show(False)
+            active_region = region
+            tuning_view = tuning_views[region]
+            selection = selected_profile = None
+            month_draft = MonthDraft()
+            for key, panel in result_panels.items():
+                panel.set_visibility(key == region)
+            if tabs.value == "training":
+                ui.timer(0, failure_refreshers[region], once=True)
         if changed:
             reset_simulation()
-            tuning_view.drive_changed()
+            for view in tuning_views.values():
+                view.drive_changed()
             training_datasets.refresh(None, None)
-        elif region == SEOUL and labels is not None:
+        elif labels is not None:
             apply_training_labels(labels)
         if not busy:
             update_summary()
-        if (
-            region != SEOUL
-            and tabs.value not in ("catalog", "collection")
-            and not (tabs.value == "rl" and rl_supported(region))
-        ):
-            tabs.set_value("catalog")
-        for tab in (training_tab, validation_tab, workflow_tab, rl_tab, simulation_tab):
-            enabled = rl_supported(region) if tab is rl_tab else region == SEOUL
-            if enabled:
-                tab.props(remove="disable")
-            else:
-                tab.props("disable")
+        update_policy_tabs(region)
+        if tabs.value == "rl" and changed:
+            ui.timer(0, refresh_rl, once=True)
+        for area, panel in workflow_panels.items():
+            panel.set_visibility(area == region)
+        if tabs.value == "workflow" and labels is not None:
+            ui.timer(0, workflow_refreshers[region], once=True)
+        for area, panel in validation_panels.items():
+            panel.set_visibility(area == region)
+        if tabs.value == "validation" and labels is not None:
+            ui.timer(0, validation_refreshers[region], once=True)
 
     def set_selection(value: Selection | None) -> None:
         nonlocal selection
@@ -327,12 +399,11 @@ def dashboard(
             ui.html(f"<h1>{TITLE}</h1>")
         with ui.element("div").classes("dashboard-actions"):
             ui.label("모델 C").classes("subtle")
+            # 재접속하면 진행 중인 지역으로 열고, Drive 조회 시 실제 지역 목록을 확인한다.
+            initial_region = running_region or SEOUL
             minutes = (
                 ui.select(
-                    {
-                        n: f"{n}분 · 모델 {PredictionHorizon(n).model_count}개"
-                        for n in SUPPORTED_HORIZONS
-                    },
+                    horizon_options(),
                     value=initial_horizon.max_minutes,
                     label="최대 예측 시간",
                 )
@@ -342,8 +413,8 @@ def dashboard(
             )
             region_field = (
                 ui.select(
-                    {SEOUL: REGION_LABELS[SEOUL]},
-                    value=SEOUL,
+                    {key: REGION_LABELS[key] for key in (SEOUL, initial_region)},
+                    value=initial_region,
                     label="지역",
                 )
                 .props("outlined dense options-dense")
@@ -368,31 +439,33 @@ def dashboard(
         location: str | None = None,
         restored_months: MonthDraft | None = None,
     ) -> None:
-        nonlocal selected_dataset_root, selected_profile, display_profile, month_draft
-        nonlocal profile_picker, label_request, pending_shared
+        nonlocal \
+            selected_dataset_root, \
+            selected_profile, \
+            display_profile, \
+            month_draft, \
+            group_count
+        nonlocal profile_picker, label_request, pending_shared, restore_region
         label_request += 1
+        region = active_region
         horizon = PredictionHorizon(minutes.value)
-        local = horizon.dataset_root(output_dir.resolve())
+        local = regional_output(horizon.dataset_root(output_dir.resolve()), region)
         shared = (
-            horizon.dataset_root(shared_training_dir(source_root).resolve())
+            horizon.dataset_root(shared_training_dir(source_root,region).resolve())
             if source_root
             else None
         )
         locations = {}
-        if local != shared and (local_profiles := output_profiles(local)):
+        if local != shared and (local_profiles := output_profiles(local,region=region)):
             locations[str(local)] = ("설정 학습셋 폴더", local_profiles)
-        if shared and (shared_profiles := output_profiles(shared, shared=True)):
+        if shared and (shared_profiles := output_profiles(shared, shared=True, region=region)):
             locations[str(shared)] = ("공유 Drive 학습셋", shared_profiles)
         dataset_sources.clear()
         dataset_sources.update(
             (path, groups) for path, (_, groups) in locations.items()
         )
-        if (
-            state
-            and profile_picker is None
-            and selected_profile is None
-            and profile is None
-        ):
+        if state and restore_region == region and profile is None:
+            restore_region = None
             path, key = state.string("location"), state.string("profile")
             if key in dataset_sources.get(path, {}):
                 location, profile = path, key
@@ -419,12 +492,19 @@ def dashboard(
         elif (root, profile) != (selected_dataset_root, selected_profile):
             month_draft = MonthDraft()
         selected_dataset_root, selected_profile = root, profile
-        labels = read_training_labels(source_root) if profiles else {}
-        profile_names = {key: profile_label(key, labels) for key in profiles}
+        labels = read_training_labels(source_root, region) if profiles else {}
+        profile_names = {
+            key: profile_label(key, labels, region=region, months=months)
+            for key, months in profiles.items()
+        }
+        group_count = 1 + len(
+            profile_groups(profile or "legacy", profiles.get(profile))
+        )
         display_profile = profile_names.get(profile, "미선택")
         profile_picker = dataset_panel(
             profiles.get(profile, {}),
             draft=month_draft,
+            region=region,
             profiles=profile_names,
             active_profile=profile,
             on_profile_change=lambda chosen: training_datasets.refresh(
@@ -433,13 +513,29 @@ def dashboard(
             locations={path: label for path, (label, _) in locations.items()},
             active_location=location,
             on_location_change=lambda path: training_datasets.refresh(profile, path),
-            on_selection=set_selection,
+            on_selection=lambda value: set_selection(value) if active_region == region else None,
         )
 
-    def apply_trial(report: dict, trial: dict) -> None:
-        if busy or region_field.value != SEOUL:
+    def apply_model_settings(item) -> None:
+        if busy or training_job.occupied or region_field.value != SEOUL:
+            ui.notify("진행 중인 작업이 없는 서울 탭에서 불러오세요.", type="warning")
             return
         try:
+            settings.load_model(item)
+        except (KeyError, TypeError, ValueError):
+            ui.notify(
+                "저장 설정이 현재 지원하는 항목과 일치하지 않습니다.", type="warning"
+            )
+            return
+        tabs.set_value("training")
+        redraw_settings()
+        ui.notify("사용자 정의에 설정을 복사했습니다. 데이터와 예측 시간을 확인하세요.")
+
+    def apply_trial(report: dict, trial: dict) -> None:
+        if busy or region_field.value != active_region or report.get("region") != active_region:
+            return
+        try:
+            tuning_view.context.check(report)
             settings.load_trial(
                 report["algorithm"], trial["training_settings"], source=(report, trial)
             )
@@ -458,15 +554,19 @@ def dashboard(
         if busy:
             ui.notify("학습이 끝나면 원본 Study를 열 수 있습니다.", type="warning")
             return
-        if source_root is None or region_field.value != SEOUL:
-            ui.notify("서울 팀 Drive를 연결하세요.", type="warning")
+        if (source_root is None or region_field.value != active_region
+                or origin.get("region",SEOUL) != active_region):
+            ui.notify("모델과 같은 지역의 팀 Drive를 연결하세요.", type="warning")
             return
         if origin.get("algorithm") in ALGORITHM_LABELS:
             settings.set_algorithm(origin["algorithm"])
         settings.set_mode("optuna")
         tabs.set_value("training")
         redraw_settings()
-        await tuning_view.open_origin(origin)
+        view = tuning_view
+        await view.open_origin(origin)
+        if view is not tuning_view:
+            return
         ui.run_javascript(
             f"getHtmlElement({tuning_view.container.id})?.scrollIntoView()"
         )
@@ -484,6 +584,7 @@ def dashboard(
         )
 
     async def locate_study_inputs(study: dict, preferred: Path) -> str:
+        tuning_view.context.check(study)
         candidates = {
             path: dataset_sources[path].get(study["profile"], {})
             for path in sorted(dataset_sources, key=lambda p: p != str(preferred))
@@ -509,7 +610,7 @@ def dashboard(
         study, _ = recommendation
         drive_at_start = source_root
         preferred = (
-            shared_training_dir(source_root).resolve()
+            PredictionHorizon(minutes.value).dataset_root(shared_training_dir(source_root, active_region).resolve())
             if source_root and study.get("share_digest")
             else selected_dataset_root
         )
@@ -522,7 +623,7 @@ def dashboard(
             if (
                 settings.recommendation is recommendation
                 and source_root == drive_at_start
-                and region_field.value == SEOUL
+                and region_field.value == active_region == study["region"]
             ):
                 await select_study_inputs(study, path)
                 ui.notify("Study와 같은 버전의 학습셋을 선택했습니다.")
@@ -546,12 +647,7 @@ def dashboard(
             REGION_LABELS.get(region_field.value, str(region_field.value))
         )
         if selected_profile and selected_profile.startswith("features-"):
-            keys = (
-                selected_profile.removesuffix(ESTIMATED_SUFFIX)
-                .removeprefix("features-")
-                .split("-")
-            )
-            count = 1 if keys == ["base"] else len(keys) + 1
+            count = group_count
             groups = display_profile if count == 1 else f"기본 + {display_profile}"
             profile_display.set_text(f"{count}개 · {groups}")
         else:
@@ -569,12 +665,15 @@ def dashboard(
         else:
             validation_display.set_text("미선택")
         tuning = settings.mode == "optuna"
+        copied = settings.copied_model
         drive_display.set_text(
             "로컬 Study"
             if tuning
             else (
                 "로컬 모델 · Drive 게시"
-                if source_root and not local_data.local_profile(selected_profile)
+                if source_root
+                and not local_data.local_profile(selected_profile)
+                and not (copied and copied.local_only)
                 else "로컬 모델"
             )
         )
@@ -583,7 +682,9 @@ def dashboard(
         run_description.set_visibility(not tuning)
         tuning_view.show(tuning)
         training_status = training_job.status
-        manual_results.set_visibility(not tuning or training_status is not None)
+        manual_results.set_visibility(
+            not tuning or (training_status is not None and training_status.region == active_region)
+        )
         displayed_job_busy = training_job.occupied
         tuning_view.update_resume_button()
         try:
@@ -603,7 +704,11 @@ def dashboard(
             planned_fits.set_text("입력 확인")
         planned_row.set_visibility(tuning)
         recommendation = settings.recommendation
-        preset_label.set_visibility(recommendation is not None)
+        preset_label.set_visibility(recommendation is not None or copied is not None)
+        if copied:
+            preset_label.set_text(
+                f"설정 원본 · {copied.version} · 기존 검증 월 {', '.join(copied.validation_months)} 이후에 독립 테스트"
+            )
         restore_button.set_visibility(recommendation is not None)
         if recommendation is not None:
             study, trial = recommendation
@@ -628,24 +733,29 @@ def dashboard(
                 and effective
                 and not busy
                 and not displayed_job_busy
-                and region_field.value == SEOUL
+                and region_field.value == active_region
             )
         )
 
         resume_models.set_visibility(not tuning)
         resume_models.set_enabled(run_button.enabled)
 
+    async def resume_current(region: str) -> None:
+        if region == active_region:
+            await execute_training(resume=True)
+
     async def execute_training(
         *, resume: bool = False, restore_models: bool = False
     ) -> None:
         nonlocal busy
-        if busy or region_field.value != SEOUL:
+        if busy or region_field.value != active_region:
             return
         if training_job.occupied:
             ui.notify(JOB_BUSY_MESSAGE, type="warning")
             return
         tuning = settings.mode == "optuna"
-        saved = tuning_view.resumable_study if resume and tuning else None
+        view = tuning_view
+        saved = view.resumable_study if resume and tuning else None
         if (resume and saved is None) or (not resume and selection is None):
             return
         busy = True
@@ -665,20 +775,20 @@ def dashboard(
             if saved is not None:
                 drive = source_root
                 path = await locate_study_inputs(saved, selected_dataset_root)
-                current = tuning_view.resumable_study
+                current = view.resumable_study
                 if (
                     drive != source_root
-                    or region_field.value != SEOUL
+                    or view is not tuning_view or region_field.value != view.context.region
                     or not current
                     or current["study_uuid"] != saved["study_uuid"]
                 ):
                     return
                 work = partial(
-                    tuning_view.resume, current, Path(path), operator, tracking_dir
+                    view.resume, current, Path(path), operator, tracking_dir
                 )
             elif tuning:
                 work = partial(
-                    tuning_view.start,
+                    view.start,
                     selected_dataset_root,
                     selection,
                     settings.tuning_space(),
@@ -712,6 +822,7 @@ def dashboard(
         selection: Selection, effective: dict, restore_models: bool
     ) -> None:
         nonlocal submitted_training
+        region = active_region
         title = run_title.value
         description = run_description.value
         dataset_root = selected_dataset_root
@@ -719,7 +830,8 @@ def dashboard(
         algorithm = settings.algorithm
         metric = selection_metric.value
         origin = None
-        study_months = ()
+        copied = settings.copied_model
+        study_months = copied.validation_months if copied else ()
         if recommendation := settings.recommendation:
             study, trial = recommendation
             study_months = tuple(study["validation_months"])
@@ -734,7 +846,7 @@ def dashboard(
                     return
                 finally:
                     study_preflight.set_visibility(False)
-                if source_root != drive_at_start or region_field.value != SEOUL:
+                if source_root != drive_at_start or region_field.value != region or settings.recommendation is not recommendation:
                     ui.notify(
                         "데이터 위치가 변경되었습니다. 학습을 다시 시작하세요.",
                         type="warning",
@@ -745,7 +857,7 @@ def dashboard(
                 dataset_root = Path(path)
                 revision = label_request
                 origin = await run.io_bound(trial_origin, study, trial["number"])
-                if revision != label_request or selection.max_minutes != minutes.value:
+                if source_root != drive_at_start or region_field.value != region or settings.recommendation is not recommendation or revision != label_request or selection.max_minutes != minutes.value:
                     ui.notify(
                         "추천 설정을 조회하는 동안 학습 조건이 변경되었습니다. 다시 시도하세요.",
                         type="warning",
@@ -756,6 +868,7 @@ def dashboard(
             dataset_root,
             models_dir,
             selection,
+            region=region,
             algorithm=algorithm,
             settings=effective,
             selection_metric=metric,
@@ -768,7 +881,8 @@ def dashboard(
             tuning_origin=origin,
             tuning_validation_months=study_months,
             tuning_local_only=bool(
-                recommendation and recommendation[0].get("local_only")
+                (copied and copied.local_only)
+                or (recommendation and recommendation[0].get("local_only"))
             ),
             source_study=recommendation[0] if origin is not None else None,
         )
@@ -780,6 +894,7 @@ def dashboard(
             label,
             lambda progress: train(progress=progress),
             max_minutes=selection.max_minutes,
+                    region=region,
         )
         if submitted_training is None:
             ui.notify(JOB_BUSY_MESSAGE, type="warning")
@@ -802,6 +917,8 @@ def dashboard(
                 set_source,
                 horizon_field=minutes,
                 state=state,
+                running_region=running_region,
+                on_region_selected=select_region,
             )
         with (
             ui.tab_panel(training_tab).mark("training-panel"),
@@ -916,7 +1033,13 @@ def dashboard(
                     ).props("outline no-caps")
                 # Build display elements before the monthly picker reports its initial selection.
                 picker = ui.element("div").classes("w-full")
-                redraw_settings = training_settings_form(settings, update_summary)
+                redraw_settings = None
+                @ui.refreshable
+                def settings_panel():
+                    nonlocal redraw_settings
+                    redraw_settings = training_settings_form(settings, update_summary)
+
+                settings_panel()
                 with ui.element("section").classes("dashboard-card"):
                     with ui.element("div").classes("panel-heading"):
                         ui.html("<h2>검증 기준</h2>")
@@ -965,15 +1088,26 @@ def dashboard(
                 with ui.column().classes(
                     "w-full items-stretch gap-4"
                 ) as manual_results:
-                    show_progress = progress_panel()
-                    refresh_training_failures = training_failure_history(tracking_dir)
-                tuning_view = TuningWorkspace(
-                    tuning_dir,
-                    apply_trial,
-                    get_drive=lambda: source_root,
-                    on_resume=lambda: execute_training(resume=True),
-                    can_resume=lambda: not busy and not training_job.occupied,
-                )
+                    result_panels, progress_panels, failure_refreshers = {}, {}, {}
+                    for area in (SEOUL, DAEJEON):
+                        with ui.column().classes("w-full items-stretch gap-4") as panel:
+                            result_panels[area] = panel
+                            panel.set_visibility(area == SEOUL)
+                            progress_panels[area] = progress_panel()
+                            failure_refreshers[area] = training_failure_history(tracking_dir, region=area)
+                # 각 지역의 비동기 응답은 탐색을 시작한 화면에만 반영한다.
+                tuning_views = {
+                    area: TuningWorkspace(
+                        tuning_dir,
+                        apply_trial,
+                        get_drive=lambda: source_root,
+                        on_resume=lambda key=area: resume_current(key),
+                        region=area,
+                        can_resume=lambda: not busy and not training_job.occupied,
+                    )
+                    for area in (SEOUL, DAEJEON)
+                }
+                tuning_view = tuning_views[active_region]
             with picker:
 
                 def horizon_changed():
@@ -987,40 +1121,60 @@ def dashboard(
                 minutes.on_value_change(horizon_changed)
                 training_datasets()
         with ui.tab_panel(validation_tab):
-            refresh_validation = validation_workspace(
-                models_dir,
-                output_dir,
-                lambda: source_root,
-                operator,
-                evaluation=training_job.evaluation,
-                open_tuning_origin=open_model_study,
-            )
+            # 지역 전환 중 완료된 비동기 검증도 시작한 지역의 패널에만 표시한다.
+            validation_panels = {}
+            validation_refreshers = {}
+            for area in (SEOUL, DAEJEON):
+                with ui.column().classes("w-full") as panel:
+                    validation_panels[area] = panel
+                    panel.set_visibility(area == SEOUL)
+                    validation_refreshers[area] = validation_workspace(
+                        models_dir,
+                        output_dir,
+                        lambda: source_root,
+                        operator,
+                        region=area,
+                        evaluation=training_job.evaluations[area],
+                        load_settings=apply_model_settings if area == SEOUL else None,
+                        open_tuning_origin=open_model_study,
+                    )
         with ui.tab_panel(workflow_tab):
-            refresh_workflow_features = workflow_workspace(
-                workflow_dir,
-                output_dir,
-                models_dir,
-                lambda: source_root,
-                operator,
-                training_datasets.refresh,
-                training_job=training_job,
-            )
+            workflow_panels, workflow_refreshers = {}, {}
+            for area in (SEOUL, DAEJEON):
+                with ui.column().classes("w-full items-stretch") as panel:
+                    workflow_panels[area] = panel
+                    panel.set_visibility(area == SEOUL)
+                    workflow_refreshers[area] = workflow_workspace(
+                        workflow_dir,
+                        output_dir,
+                        models_dir,
+                        lambda: source_root,
+                        operator,
+                        training_datasets.refresh,
+                        region=area,
+                        training_job=training_job,
+                        is_current=lambda key=area: region_field.value == active_region == key,
+                    )
         with ui.tab_panel(collection_tab):
             refresh_collection = collection_workspace()
         with ui.tab_panel(rl_tab):
             refresh_rl = rl_workspace(
                 training_job,
-                lambda: source_root if rl_supported(region_field.value) else None,
-                lambda: tabs.value == "rl" and rl_supported(region_field.value),
-                get_region_id=lambda: region_field.value,
+                lambda: source_root if region_field.value == active_region and rl_tab.enabled else None,
+                lambda: tabs.value == "rl" and rl_tab.enabled and region_field.value == active_region,
+                get_region_id=lambda: active_region,
             )
         with ui.tab_panel(simulation_tab):
             enter_simulation, pause_simulation, reset_simulation = simulation_workspace(
-                lambda: source_root, models_dir
+                lambda: source_root if region_field.value == active_region == SEOUL else None,
+                models_dir,
             )
 
     async def tab_changed(event) -> None:
         nonlocal label_request
+        if not tab_supported(event.value):
+            tabs.set_value("catalog")
+            return
         if event.value == "simulation":
             enter_simulation()
         else:
@@ -1029,21 +1183,22 @@ def dashboard(
             if profile_picker is not None and source_root is not None:
                 label_request += 1
                 request = label_request
-                labels = await run.io_bound(read_training_labels, source_root)
+                labels = await run.io_bound(read_training_labels, source_root, active_region)
                 if request == label_request and tabs.value == "training":
                     apply_training_labels(labels)
                     if not busy:
                         update_summary()
-            await refresh_training_failures()
+            await failure_refreshers[active_region]()
         elif event.value == "validation":
-            await refresh_validation()
+            await validation_refreshers[region_field.value]()
         elif event.value == "collection":
             await refresh_collection()
         elif event.value == "rl":
             await refresh_rl()
         elif event.value == "workflow":
-            await refresh_workflow_features()
+            await workflow_refreshers[active_region]()
 
+    update_policy_tabs(running_region or settings_region)
     if open_collection:
         tabs.set_value("collection")
         ui.timer(0, refresh_collection, once=True)
@@ -1053,7 +1208,7 @@ def dashboard(
         run_title.set_value(state.string("title")[:RUN_TITLE_LIMIT])
         run_description.set_value(state.string("description")[:RUN_DESCRIPTION_LIMIT])
         tab = state.string("tab")
-        if not open_collection and tab in (
+        if not open_collection and tab_supported(tab) and tab in (
             "catalog",
             "training",
             "validation",
@@ -1084,7 +1239,7 @@ def dashboard(
                 inputs = settings.tab_snapshot()
             except ValueError:
                 inputs = {"algorithm": settings.algorithm, "mode": "default"}
-            return dict(
+            values = dict(
                 **catalog,
                 configured=configured,
                 max_minutes=minutes.value,
@@ -1100,6 +1255,9 @@ def dashboard(
                 title=run_title.value,
                 description=run_description.value,
             )
+            if saved_draft is not None:
+                return {**saved_draft, "running_view": values}
+            return values
 
         state.track(snapshot)
 
@@ -1128,12 +1286,12 @@ def dashboard(
             or not previous.running
         ):
             update_summary()
-        show_progress(status.progress, status.active_stage, status.label)
-        if not status.running:
+        progress_panels[status.region](status.progress, status.active_stage, status.label)
+        if not status.running and status.region == active_region:
             if tabs.value == "training":
-                await refresh_training_failures()
+                await failure_refreshers[status.region]()
             elif tabs.value == "validation" and status.progress.stage == "done":
-                await refresh_validation()
+                await validation_refreshers[status.region]()
 
     def memory_usage():
         # 부모 프로세스와 현재 실행 중인 학습 워커의 RSS 합계. 공유 메모리가 중복될 수 있다.
@@ -1164,7 +1322,7 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("data/training_sets"),
+        default=storage_settings.TRAINING_SETS,
         help="생성한 월별 데이터셋 폴더",
     )
     parser.add_argument(
@@ -1177,13 +1335,11 @@ def main() -> None:
     parser.add_argument(
         "--tuning-dir",
         type=Path,
-        default=Path("data/optuna"),
+        default=storage_settings.OPTUNA,
         help="로컬 Optuna Study 폴더",
     )
     args = parser.parse_args()
-    drive = args.drive_root
-    if drive is None and (configured_drive := os.environ.get("MODUTA_DRIVE_ROOT")):
-        drive = Path(configured_drive)
+    drive = storage_settings.drive_root(args.drive_root)
     training_job = TrainingJob()
 
     @ui.page("/", reconnect_timeout=RECONNECT_SECONDS)

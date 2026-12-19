@@ -19,7 +19,15 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param, RunT
 from mlflow.exceptions import MlflowException
 from sqlalchemy.exc import SQLAlchemyError
 
+from ai_backend.core import settings as storage_settings
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
+from ai_backend.features.publish_directory import publish_directory
+from ai_backend.features.regions import (
+    artifact_path,
+    artifact_region,
+    evaluation_dir,
+    shared_artifact_dir,
+)
 from ai_backend.features.sharing_policy import (
     NOTICE,
     restricted,
@@ -27,6 +35,7 @@ from ai_backend.features.sharing_policy import (
     run_local_only,
 )
 from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.training_settings import MODEL_ALGORITHMS
@@ -91,7 +100,7 @@ class Operator:
 
 
 def local_tracking_dir() -> Path:
-    return Path(os.environ.get("MODUTA_MLFLOW_DIR") or "data/mlflow")
+    return storage_settings.tracking_dir()
 
 
 def tracking_client(directory: Path) -> MlflowClient:
@@ -130,7 +139,7 @@ class TrainingFailure:
     title: str
 
 
-def list_training_failures(directory: Path) -> list[TrainingFailure]:
+def list_training_failures(directory: Path, *, region: str | None = None) -> list[TrainingFailure]:
     if not (directory / "tracking.db").is_file():
         return []
     client = tracking_client(directory)
@@ -148,6 +157,8 @@ def list_training_failures(directory: Path) -> list[TrainingFailure]:
             page_token=token,
         )
         for run in page:
+            if region is not None and run.data.params.get("region", "seoul") != region:
+                continue
             ended = run.info.end_time
             tags = run.data.tags
             failures.append(
@@ -419,7 +430,9 @@ def read_run_export(folder: Path) -> dict:
     return payload["mlflow"]
 
 
-def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
+def _publication_bundle(
+    folder: Path, is_evaluation: bool
+) -> tuple[dict, tuple[Path, ...]]:
     artifact_dir = folder / "artifacts" if (folder / "artifacts").is_dir() else folder
     manifest = artifact_dir / "manifest.json"
     names = ["manifest.json", "metrics.json"]
@@ -451,7 +464,12 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
     files = tuple(artifact_dir / name for name in names)
     if any(not path.is_file() for path in files):
         raise ValueError("실행에 필요한 모델 또는 검증 결과 파일이 누락됐습니다.")
-    return files
+    return info, files
+
+
+def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
+    """Worker 체크섬 대상과 실제 게시 파일에 같은 검사를 적용한다."""
+    return _publication_bundle(folder, is_evaluation)[1]
 
 
 def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) -> Path:
@@ -467,14 +485,17 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     if algorithm not in MODEL_ALGORITHMS:
         raise ValueError("지원하지 않는 모델 알고리즘입니다.")
     is_evaluation = record["tags"].get("moduta.run_kind") == "evaluation"
-    files = artifacts_to_publish(folder, is_evaluation)
-    info = json.loads(files[0].read_text(encoding="utf-8"))
-    horizon = PredictionHorizon(info.get("max_minutes", 60))
+    metadata, files = _publication_bundle(folder, is_evaluation)
+    region = artifact_region(metadata)
+    if record["params"].get("region", region) != region:
+        raise ValueError("실행 기록과 산출물의 지역이 다릅니다.")
+    models = shared_artifact_dir(drive, "models", region)
+    horizon = PredictionHorizon(metadata.get("max_minutes", 60))
     if str(record["params"].get("max_minutes", horizon.max_minutes)) != str(
         horizon.max_minutes
     ):
         raise ValueError("실행 기록과 공유 산출물의 예측 시간이 다릅니다.")
-    root = horizon.model_root(drive)
+    models = horizon.dataset_root(models)
     if is_evaluation:
         model_version = record["tags"]["moduta.model_run_id"]
         if not model_version.startswith("run-") or any(
@@ -485,18 +506,18 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
             if not re.fullmatch(r"model-[a-f0-9]{64}", identity):
                 raise ValueError("재검증 대상 모델 식별자가 올바르지 않습니다.")
             model_version = identity
-        parent = root / "evaluations" / model_version
+        parent = evaluation_dir(models, model_version)
     else:
-        parent = root / algorithm
+        parent = artifact_path(models, algorithm)
     # 원본 Study와 모델은 공유 폴더를 만들기 전에 검사한다. 수동 재게시에도 적용한다.
     if source_study and source_study.get("local_only"):
         raise ValueError(NOTICE)
+    output = FileStore(drive).checked(artifact_path(parent, folder.name))
     parent.mkdir(parents=True, exist_ok=True)
-    output = parent / folder.name
 
     def ensure_study(artifacts: Path) -> None:
         manifest = json.loads((artifacts / "manifest.json").read_text(encoding="utf-8"))
-        if manifest != info:
+        if manifest != metadata:
             raise ValueError("게시 중 실행 정보가 변경되었습니다.")
         if is_evaluation:
             return
@@ -504,6 +525,8 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
         if origin is not None:
             if not isinstance(origin, dict):
                 raise ValueError("모델에 기록된 원본 Study 정보를 확인할 수 없습니다.")
+            if artifact_region(origin) != region:
+                raise ValueError("학습 모델과 튜닝 Study의 지역이 다릅니다.")
             from ai_backend.training.study_sharing import ensure_origin_study
 
             ensure_origin_study(drive, origin, source_study, local_run=folder)
@@ -520,7 +543,7 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
             shutil.copyfile(file, artifacts / file.name)
         ensure_study(artifacts)
         try:
-            prepared.rename(output)
+            publish_directory(prepared, output)
         except OSError:
             if not output.is_dir():
                 raise
@@ -552,7 +575,7 @@ def import_run(folder: Path, directory: Path) -> str:
     if not artifacts.is_dir():
         raise ValueError("공유 실행의 artifacts 폴더가 누락됐습니다.")
     is_evaluation = original_id.startswith("eval-")
-    files = artifacts_to_publish(folder, is_evaluation)
+    _, files = _publication_bundle(folder, is_evaluation)
     versions = file_versions(files)
     required_sizes = {path.name: path.stat().st_size for path in files}
     if not all(required_sizes.values()):

@@ -424,7 +424,8 @@ def test_once_and_check(pc):
     assert worker.run(pc, flags) == 0
 
 
-def test_drive_request_uses_120_minute_inputs_and_checks_all_six_artifacts(pc):
+@pytest.mark.parametrize("regional", [False, True])
+def test_drive_request_uses_120_minute_inputs_and_checks_all_six_artifacts(pc, regional):
     from datetime import datetime
 
     from test_prediction_horizons import make_month
@@ -432,7 +433,13 @@ def test_drive_request_uses_120_minute_inputs_and_checks_all_six_artifacts(pc):
     from ai_backend.training.prediction_horizons import PredictionHorizon
 
     horizon = PredictionHorizon(120)
-    datasets = pc.drive / "training_sets"
+    area = pc.drive
+    if regional:
+        area = pc.drive / "regions/seoul"
+        (area / "processed").mkdir(parents=True)
+        (pc.drive / "training_sets").rename(area / "training_sets")
+        pc = restart(pc)
+    datasets = area / "training_sets"
     for month, day in [(1, 31), (2, 29)]:
         features, _ = make_month(
             horizon.dataset_root(datasets),
@@ -445,21 +452,30 @@ def test_drive_request_uses_120_minute_inputs_and_checks_all_six_artifacts(pc):
             json.dumps({**info, "month": features.parent.name, "max_minutes": 120}),
             encoding="utf-8",
         )
-    pc.store.sync_folder(datasets)
+    pc.store.sync_folder(pc.drive / "regions" if regional else datasets)
     assert pc.store.datasets() == {}
     assert pc.store.datasets(max_minutes=120) == {
         "features-base": ("2024-01", "2024-02")
     }
     request = submit(pc, max_minutes=120)
     assert pc.poll() == "sync"
-    folder = pc.drive / "models/horizon-120m-v2/lightgbm" / pc.active.run_id
-    assert not (pc.drive / "models/lightgbm" / pc.active.run_id).exists()
+    folder = area / "models/horizon-120m-v2/lightgbm" / pc.active.run_id
+    assert not (area / "models/lightgbm" / pc.active.run_id).exists()
     model = read_model_run(folder, "Drive")
     assert tuple(model.files) == horizon.targets
-    pc.store.sync_folder(pc.drive / "models")
+    parent = None
+    if regional:
+        parent = next(
+            item["id"] for item in pc.store.memory.items.values() if item["name"] == "seoul"
+        )
+        # API에만 남은 기존 위치에 동일한 체크섬이 보여도 지역 게시를 확정하면 안 된다.
+        pc.store.sync_folder(area / "models")
+        assert restart(pc).poll() == "sync"
+    assert pc.active.model_root == ("regions/seoul/models" if regional else "models")
+    pc.store.sync_folder(area / "models", parent)
     final = next(
         item
-        for item in pc.store.memory.items.values()
+        for item in reversed(pc.store.memory.items.values())
         if item["name"] == model.files["return_60_120"].name
     )
     digest = final["sha256Checksum"]
@@ -508,6 +524,7 @@ def test_request_and_receipt_keep_v1_compatible(pc, minutes):
     receipt = restart(pc).pending_receipt()
     assert (receipt == pc.receipt) == (minutes == 60)
     assert json.loads(receipt.read_bytes())["request"] == json.loads(raw)
+    assert "model_root" not in json.loads(receipt.read_bytes())
     assert worker.Active.read_saved(receipt.read_bytes()) == pc.active
 
 
@@ -529,3 +546,18 @@ def test_extended_job_cannot_reuse_empty_v1_folder(pc):
     with pytest.raises(worker.DriveError, match="형식"):
         pc.store.submit(req)
     assert pc.store.list_jobs(pc.id) == []
+
+
+def test_only_unpinned_sync_uses_available_regional_fallback(pc):
+    run_id = "run-20241212-123456-12345678"
+    folder = pc.drive / "regions/seoul/models/lightgbm" / run_id
+    (folder / "artifacts").mkdir(parents=True)
+    record = folder / "run.json"
+    record.write_bytes(b"{}")
+    pc.store.sync_folder(pc.drive / "regions")
+    expected = {"run.json": checksum(record)}
+
+    assert pc.store.published("lightgbm", run_id, expected)
+    assert not pc.store.published("lightgbm", run_id, expected, model_root="models")
+    with pytest.raises(ValueError, match="게시 위치"):
+        pc.store.published("lightgbm", run_id, expected, model_root="../models")

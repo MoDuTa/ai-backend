@@ -23,6 +23,7 @@ from ai_backend.features.rental_windows import (
 )
 from ai_backend.preprocessing.rental_10min import parse_month, publish
 from ai_backend.scratch import scratch_root
+from ai_backend.storage.inputs import input_path
 
 HISTORY_DAYS = 56
 
@@ -73,14 +74,14 @@ def profile_metadata(path: Path, start: date) -> dict | None:
     return None
 
 
-def profile_inputs(root: Path, month: str):
+def history_files(root: Path, end: date, days: int) -> list[Path]:
+    """최초 보유 월부터 전월까지 연속된 10분 실적만 반환한다."""
     # 적용 월의 첫날 00:00 이후 자료는 입력 목록에서도 제외합니다.
-    end = date.fromisoformat(f"{month}-01")
-    start = end - timedelta(days=HISTORY_DAYS)
-    directory = root / RENTAL_COUNTS
+    start = end - timedelta(days=days)
+    directory = input_path(root, RENTAL_COUNTS)
     paths = []
     for key in sorted(
-        {(start + timedelta(days=i)).strftime("%Y-%m") for i in range(HISTORY_DAYS)}
+        {(start + timedelta(days=i)).strftime("%Y-%m") for i in range(days)}
     ):
         path = directory / f"{key}.parquet"
         if path.is_file():
@@ -88,10 +89,17 @@ def profile_inputs(root: Path, month: str):
         elif paths:
             raise FileNotFoundError(f"과거 집계 누락: {path}")
     if not paths:
-        raise FileNotFoundError(f"{month} 이전 56일에 사용할 10분 집계가 없습니다.")
+        raise FileNotFoundError(f"{end:%Y-%m} 이전 {days}일에 사용할 10분 집계가 없습니다.")
+    return paths
+
+
+def profile_inputs(root: Path, month: str):
+    end = date.fromisoformat(f"{month}-01")
+    start = end - timedelta(days=HISTORY_DAYS)
+    paths = history_files(root, end, HISTORY_DAYS)
     # 최초 수집 월부터만 계산합니다. 예를 들어 2022-02에는 1월만 사용합니다.
     start = max(start, date.fromisoformat(f"{paths[0].stem}-01"))
-    evidence = tuple(root / key for key in TARGET_EVIDENCE_FILES)
+    evidence = tuple(input_path(root, key) for key in TARGET_EVIDENCE_FILES)
     if not all(p.is_file() for p in evidence):
         evidence = ()
     return start, end, paths, evidence
@@ -107,7 +115,7 @@ def build_profile(root: Path, month: str, *, overwrite: bool = False) -> Path:
         "basis": "confirmed" if evidence else "recorded",
         "sources": {p.relative_to(root).as_posix(): checksum(p) for p in inputs},
     }
-    output = root / RENTAL_PROFILE.format(month=month)
+    output = input_path(root, RENTAL_PROFILE.format(month=month))
     first, last = (datetime.combine(day, time.min) for day in (start, end))
     with TemporaryDirectory(dir=scratch_root()) as tmp:
         staged = Path(tmp) / output.name
