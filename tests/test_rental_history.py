@@ -414,9 +414,9 @@ def test_partial_backfill_limited_and_immutable(tmp_path, monkeypatch, fixed):
 
     monkeypatch.setattr(trips, "fetch", read)
     root = tmp_path / "drive"
-    report = tmp_path / "report.json"
     for index in range(4):
         # 각 회차는 새 작업 폴더를 사용하며 Drive의 파일명만 조회한다.
+        report = tmp_path / f"report-{index}.json"
         existing = {name for name in lookup_keys(key) if (root / name).is_file()}
         output = tmp_path / f"run-{index}"
         assert realtime.collect_plan(
@@ -524,9 +524,9 @@ def test_local_warning_waits_for_saved_summary(tmp_path, monkeypatch, explicit):
     monkeypatch.setattr(
         trips, "fetch", lambda *_: response([ride(), dict(ride("b"), RENT_ID="bad")])
     )
-    # 요약을 쓸 수 없는 경로여도 이미 저장한 원본은 남는다.
-    with pytest.raises(OSError):
-        realtime.collect_plan(*args, tmp_path, **kwargs)
+    # 부모 폴더가 없어 요약 저장에 실패해도 이미 저장한 원본은 남는다.
+    with pytest.raises(FileNotFoundError):
+        realtime.collect_plan(*args, tmp_path / "missing" / "summary.json", **kwargs)
     original = (raw / key).read_bytes()
     monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("stored"))
     assert realtime.collect_plan(*args, **kwargs)
@@ -540,9 +540,45 @@ def test_local_warning_waits_for_saved_summary(tmp_path, monkeypatch, explicit):
     assert result["invalid_rows"] == 1
     assert (receipts / marker(key, "reported")).is_file()
     assert not (raw / "metadata" / "rental_history").exists()
-    assert realtime.collect_plan(*args, summary, **kwargs)
-    assert json.loads(summary.read_bytes())["quality_restored"] == []
+    saved = summary.read_bytes()
+    with pytest.raises(FileExistsError, match="--summary"):
+        realtime.collect_plan(*args, summary, **kwargs)
+    assert summary.read_bytes() == saved
+    retry = tmp_path / "retry.json"
+    assert realtime.collect_plan(*args, retry, **kwargs)
+    assert json.loads(retry.read_bytes())["quality_restored"] == []
     assert (raw / key).read_bytes() == original
+
+
+def test_existing_summary_stops_before_rental_request(tmp_path, monkeypatch):
+    plan = [next(trips.rental_tasks(HOUR))]
+    summary = tmp_path / "summary.json"
+    summary.write_bytes(b'{"invalid_rows": 3}')
+    raw = tmp_path / "raw"
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("unexpected request"))
+    with pytest.raises(FileExistsError, match="--summary"):
+        realtime.collect_plan("rental_history", HOUR, raw, set(), plan, summary)
+    assert not raw.exists()
+    assert json.loads(summary.read_bytes()) == {"invalid_rows": 3}
+
+
+def test_rental_summary_created_during_collection_is_preserved(tmp_path, monkeypatch):
+    plan = [next(trips.rental_tasks(HOUR))]
+    summary = tmp_path / "summary.json"
+    args = ("rental_history", HOUR, tmp_path / "raw", set(), plan)
+
+    def competing_run(*_):
+        summary.write_bytes(b'{"duplicate_rows": 2}')
+        return response([ride(), dict(ride("b"), RENT_ID="bad")])
+
+    monkeypatch.setattr(trips, "fetch", competing_run)
+    with pytest.raises(FileExistsError):
+        realtime.collect_plan(*args, summary)
+    assert json.loads(summary.read_bytes()) == {"duplicate_rows": 2}
+    assert not (tmp_path / "raw.receipts").exists()
+    retry = tmp_path / "retry.json"
+    assert realtime.collect_plan(*args, retry)
+    assert json.loads(retry.read_bytes())["invalid_rows"] == 1
 
 
 @pytest.mark.parametrize("name", [".", "nested"])
@@ -607,10 +643,12 @@ def test_restore_existing_warning_after_report_failure(tmp_path, monkeypatch):
     assert (receipts / marker(key, "reported")).is_file()
     existing.add(marker(key, "reported"))
     assert not list(unreported(plan, existing))
+    retry = tmp_path / "retry.json"
     assert realtime.collect_plan(
-        "rental_history", HOUR, tmp_path / "new", existing, plan, summary, prior=prior
+        "rental_history", HOUR, tmp_path / "new", existing, plan, retry, prior=prior
     )
-    assert json.loads(summary.read_bytes())["duplicate_rows"] == 0
+    assert json.loads(retry.read_bytes())["duplicate_rows"] == 0
+    assert json.loads(summary.read_bytes())["duplicate_rows"] == 1
 
 
 def test_partial_prior_download_restores_available_quality_and_collects_new_hour(
@@ -709,14 +747,14 @@ def test_unavailable_quality_keeps_new_collection_and_omits_private_values(
     monkeypatch.setattr(trips, "fetch", lambda *_: response([]))
     summary = tmp_path / "report.json"
     receipts = tmp_path / "raw.receipts"
-    with pytest.raises(OSError):
+    with pytest.raises(FileNotFoundError):
         realtime.collect_plan(
             "rental_history",
             HOUR,
             tmp_path / "raw",
             {key},
             plan[:1],
-            tmp_path,
+            tmp_path / "missing" / "summary.json",
             prior=prior,
         )
     assert not receipts.exists()

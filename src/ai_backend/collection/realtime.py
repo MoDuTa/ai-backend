@@ -29,6 +29,13 @@ from ai_backend.collection.time_limit import time_limit
 KINDS = ("inventory", "weather", "forecast", "daily", "rental_history")
 
 
+class RentalSummaryExists(FileExistsError):
+    def __init__(self, path):
+        super().__init__(
+            f"대여이력 요약이 이미 있습니다. --summary에 새 파일명을 지정하세요. ({path})"
+        )
+
+
 def latest_base(product, now):
     # 발표 직후 아직 제공되지 않는 회차는 요청하지 않는다.
     delay = {"observation": 40, "ultra_short_forecast": 45, "short_forecast": 15}[
@@ -199,6 +206,9 @@ def collect_plan(
     rental_quality = {}
     request_plan = planned
     if kind == "rental_history":
+        # 보고가 끝난 경고는 다시 집계하지 않으므로 기존 실행의 요약을 보존한다.
+        if summary_path is not None and summary_path.exists():
+            raise RentalSummaryExists(summary_path)
         receipts = rental_backfill.receipt_root(output, receipts)
         existing, rental_quality, unavailable, legacy = rental_backfill.restore(
             planned, existing, output, receipts, prior
@@ -314,9 +324,16 @@ def collect_plan(
         # --grids를 다시 읽지 않고 기존 파일로 건너뛴 대상까지 최초 계획에 포함한다.
         summary["grid_sha256"] = grid_fingerprint(key for key, _ in planned)
     if summary_path is not None:
-        summary_path.write_text(
-            json.dumps(summary, ensure_ascii=False), encoding="utf-8"
-        )
+        payload = json.dumps(summary, ensure_ascii=False)
+        if kind == "rental_history":
+            # 사전 검사와 저장 사이에 다른 실행이 만든 파일도 덮어쓰지 않는다.
+            try:
+                with summary_path.open("x", encoding="utf-8") as stream:
+                    stream.write(payload)
+            except FileExistsError as error:
+                raise RentalSummaryExists(summary_path) from error
+        else:
+            summary_path.write_text(payload, encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False), flush=True)
     if failed or deferred:
         report = (
@@ -371,7 +388,11 @@ def main():
         action="store_true",
         help="보고 확인이 없는 기존 대여이력 경로",
     )
-    parser.add_argument("--summary", type=Path, help="수집 결과 JSON 경로")
+    parser.add_argument(
+        "--summary",
+        type=Path,
+        help="수집 결과 JSON 경로 (대여이력은 실행마다 새 파일명 지정)",
+    )
     args = parser.parse_args()
     now = args.started_at or datetime.now(KST)
     if now.tzinfo is None:
@@ -411,4 +432,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RentalSummaryExists as error:
+        raise SystemExit(str(error)) from None
