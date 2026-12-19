@@ -156,6 +156,27 @@ def test_monthly_data_unchanged_after_relocation(tmp_path, minutes, monkeypatch)
     # Empty legacy parents and unrelated nationwide files can remain after a move.
     (drive / "raw/bike/nationwide").mkdir(parents=True)
     after = build("after")
+    # 새로 만드는 경우와 별도로, 이전 전에 생성한 학습셋을 그대로 재개한다.
+    import json
+
+    from ai_backend.flows.training_pipeline import matching_sources
+    from ai_backend.flows.workflow_state import WorkflowRequest
+
+    request = WorkflowRequest(
+        drive=str(drive), datasets=str(tmp_path / "before"), models="", tracking="",
+        training=("2024-05",), start="2024-06", end="2024-06",
+        features=("holidays", "weather", "rental10"), prepare_missing=False,
+        max_minutes=minutes,
+    )
+    saved = before / "manifest.json"
+    original = saved.read_bytes()
+    record = json.loads(original)
+    matching_sources(request, "2024-05", record)
+    assert saved.read_bytes() == original and record == json.loads(original)
+    record["source_versions"][0]["sha256"] = "changed"
+    with pytest.raises(ValueError, match="입력 버전"):
+        matching_sources(request, "2024-05", record)
+
     for name in ["features.parquet", "targets.parquet"]:
 
         def rows(folder, name=name):

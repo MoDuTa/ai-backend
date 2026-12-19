@@ -69,7 +69,7 @@ from ai_backend.preprocessing.rental_10min import (
 from ai_backend.preprocessing.rental_profile_pf import pf_metadata
 from ai_backend.preprocessing.sdot import refresh_foot_traffic
 from ai_backend.scratch import scratch_root
-from ai_backend.storage.inputs import input_path
+from ai_backend.storage.inputs import comparable_sources, input_path
 from ai_backend.training.build_targets import ESTIMATED_TARGET_BASIS
 from ai_backend.training.evaluate_model_c import (
     restore_catboost,
@@ -282,7 +282,10 @@ def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> No
                 break
             recorded[name] = item.get("sha256")
         else:
-            if file_versions(paths) == versions and current == recorded:
+            if (
+                file_versions(paths) == versions
+                and comparable_sources(current) == comparable_sources(recorded)
+            ):
                 return
     raise ValueError(
         f"{month} 기존 학습셋의 입력 버전을 확인할 수 없습니다. "

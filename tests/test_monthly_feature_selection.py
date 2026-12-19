@@ -2315,3 +2315,21 @@ def test_monthly_dashboard_reports_last_batch_on_failure(work_dir, monkeypatch, 
             assert button.enabled
 
     asyncio.run(check_failure())
+
+
+def test_sdot_reuses_moved_station_snapshot(work_dir: Path) -> None:
+    drive = work_dir / "drive"
+    processed, _, _ = write_sdot_fixture(drive)
+    folder = build_foot_traffic(drive, "2024-05", processed)
+    manifest = folder / "manifest.json"
+    original = manifest.read_bytes()
+    target = drive / "regions/seoul/processed/bike"
+    target.parent.mkdir(parents=True)
+    (drive / "processed/bike/seoul").rename(target)
+    assert not refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)
+    assert manifest.read_bytes() == original
+    snapshot = target / Path(STATION_SNAPSHOTS).relative_to("processed/bike/seoul")
+    with snapshot.open("ab") as stream:
+        stream.write(b"\n")
+    with pytest.raises(ValueError, match="원본이 바뀌었습니다"):
+        refresh_foot_traffic(drive, "2024-05", processed, prepare_missing=False)

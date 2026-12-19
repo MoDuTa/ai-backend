@@ -38,16 +38,28 @@ def input_path(root: Path, key: str | Path) -> Path:
     return FileStore(root).child(input_key(root, key))
 
 
+def comparable_key(key: str) -> str:
+    """Return the legacy comparison key only for documented Seoul moves."""
+    if key.startswith("common/calendar/holiday/"):
+        return "raw/" + key.removeprefix("common/")
+    if key.startswith("regions/seoul/"):
+        parts = key.split("/", 4)
+        if len(parts) == 5 and parts[2] in ("raw", "processed"):
+            kind, group, rest = parts[2:]
+            if group in {"bike", "transit", "population", "event"}:
+                return f"{kind}/{group}/seoul/{rest}"
+            if group in {"weather", "terrain"}:
+                return f"{kind}/{group}/{rest}"
+    return key
+
+
 def comparable_sources(hashes: dict[str, str]) -> dict[str, str]:
-    """Compare moved Seoul bike inputs without modifying the stored manifest."""
+    """Compare moved Seoul inputs without modifying the stored manifest."""
     if not isinstance(hashes, dict):
         raise TypeError("입력 버전 목록을 확인하세요.")
     result = {}
     for key, digest in hashes.items():
-        if key.startswith("regions/seoul/processed/bike/"):
-            key = "processed/bike/seoul/" + key.removeprefix(
-                "regions/seoul/processed/bike/"
-            )
+        key = comparable_key(key)
         if key in result and result[key] != digest:
             raise ValueError("이전 경로와 새 경로의 입력 버전이 다릅니다.")
         result[key] = digest

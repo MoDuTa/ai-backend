@@ -25,7 +25,7 @@ from ai_backend.preprocessing.station_transit_map import (
     latest_snapshot,
     nearby_point_indices,
 )
-from ai_backend.storage.inputs import input_key, input_path
+from ai_backend.storage.inputs import comparable_sources, input_key, input_path
 
 RELEASE_LAG_DAYS = 8
 DEFAULT_RADIUS_M = 500
@@ -312,7 +312,8 @@ def refresh_foot_traffic(
         current = source_checksums(drive, sources)
         if (
             file_versions(sources) == versions
-            and current == metadata["source_checksums"]
+            and isinstance(metadata["source_checksums"], dict)
+            and comparable_sources(current) == comparable_sources(metadata["source_checksums"])
         ):
             return False
     if external:
