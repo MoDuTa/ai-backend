@@ -32,13 +32,16 @@ from ai_backend.features.regions import (
     NATIONWIDE,
     NON_DATA_DIRS,
     SEOUL,
+    artifact_region,
     catalog_roots,
     is_regional_source,
     region_root,
     regional_output,
+    shared_artifact_dir,
 )
 from ai_backend.features.registry import (
     DAEJEON_LABELS,
+    DAEJEON_PROFILE,
     FEATURE_LABELS,
     Source,
 )
@@ -398,12 +401,11 @@ def discovered_entries(
 
 
 def shared_training_dir(drive_root: Path, region: str = SEOUL) -> Path:
-    parent = drive_root if region == SEOUL else region_root(drive_root, region)
-    return parent / "training_sets"
+    return shared_artifact_dir(drive_root, "training_sets", region)
 
 
 def output_months(
-    output_dir: Path, *, shared: bool = False
+    output_dir: Path, *, shared: bool = False, region: str = SEOUL
 ) -> dict[str, tuple[Path, Path]]:
     months = {}
     for folder in sorted(output_dir.glob("20??-??")):
@@ -414,13 +416,18 @@ def output_months(
             and features.is_file()
             and targets.is_file()
         ):
-            if shared:
-                manifest = read_report(folder / "manifest.json")
-                if manifest.get("month") != folder.name or (
-                    manifest.get("quality_file")
-                    and not (folder / "quality.json").is_file()
-                ):
+            manifest_path = folder / "manifest.json"
+            manifest = read_report(manifest_path)
+            try:
+                if artifact_region(manifest) != region:
                     continue
+            except ValueError:
+                continue
+            if shared and (
+                manifest.get("month") != folder.name
+                or (manifest.get("quality_file") and not (folder / "quality.json").is_file())
+            ):
+                continue
             months[folder.name] = (features, targets)
     return months
 
@@ -428,11 +435,38 @@ def output_months(
 ESTIMATED_SUFFIX = "-estimated_zero_v2"
 
 
-def feature_profile(
-    features: tuple[str, ...], *, include_estimated_zeros: bool = False
-) -> str:
-    suffix = policy_suffix(features) + (ESTIMATED_SUFFIX if include_estimated_zeros else "")
-    return _profile_with_suffix(features, suffix)
+# Windows에서 Drive 경로와 임시 저장 폴더까지 포함할 수 있도록 긴 조합만 축약한다.
+# 저장된 dj1 조합을 다시 읽을 때도 사용하므로 기존 코드의 의미는 유지한다.
+_DJ_CODES = {
+    "month": "mo", "season": "se", "weekend": "we", "srtm_elevation": "el",
+    "commute": "cm", "sd": "sd", "od": "od", "dc": "dc", "holidays": "ho",
+    "weather": "wx", "precipitation": "pt", "pressure": "pr", "profile_avg": "pa",
+    "profile_windows": "pw", "recent_usage": "ru", "profile_quality": "pq",
+}
+
+
+def feature_profile(features: tuple[str, ...], *, include_estimated_zeros: bool = False,
+                    station_identity: bool = False, target_policy: str = "A",
+                    region: str | None = None) -> str:
+    # 기존 타슈 호출은 지역 인자 없이 내부 ID·정답 정책만 지정하기도 한다.
+    if region is None:
+        region = DAEJEON if station_identity or target_policy in ("B", "C") else SEOUL
+    if region == SEOUL:
+        suffix = policy_suffix(features) + (ESTIMATED_SUFFIX if include_estimated_zeros else "")
+        return _profile_with_suffix(features, suffix)
+    base = [key for key in FEATURE_LABELS | DAEJEON_LABELS if key in features]
+    custom = sorted({key for key in features if CUSTOM_KEY.fullmatch(key)})
+    profile = "features-" + ("-".join((*base, *custom)) or "base")
+    # 평균 산정 정책은 정답 정책과 별개다. 같은 열의 옛 기록 기반 학습셋도 보존한다.
+    use_b = region == DAEJEON and not set(DAEJEON_PROFILE).isdisjoint(base)
+    if region == DAEJEON and (use_b or len(profile) > 75):
+        codes = [_DJ_CODES[key] for key in base]
+        profile = ("features-dj3-" if use_b else "features-dj1-") + "-".join((*codes, *custom))
+    if station_identity:
+        profile += "-id_v1"
+    if target_policy in ("B", "C"):
+        profile += f"-daejeon_{target_policy.lower()}_v1"
+    return profile + ESTIMATED_SUFFIX if include_estimated_zeros else profile
 
 
 def unversioned_feature_profile(
@@ -465,14 +499,43 @@ def profile_groups(profile: str, months: dict | None = None) -> tuple[str, ...]:
             ) == profile:
                 return tuple(groups)
         return ()
+    for suffix in ("-daejeon_b_v1", "-daejeon_c_v1", "-id_v1"):
+        key = key.removesuffix(suffix)
+    parts = key.removeprefix("features-").split("-")
+    if parts[0] in ("dj1", "dj2", "dj3"):
+        names = {code: name for name, code in _DJ_CODES.items()}
+        return tuple(names.get(part, part) for part in parts[1:])
     if key in ("legacy", "features-base"):
         return ()
-    return tuple(k for k in key.removeprefix("features-").split("-") if k not in POLICY_LABELS)
+    return tuple(k for k in parts if k not in POLICY_LABELS)
+
+
+def profile_keys(profile: str) -> list[str]:
+    """기존 대전 조합 조회 API도 공통 접미사 및 축약 규칙을 따른다."""
+    return list(profile_groups(profile)) or ["base"]
 
 
 def profile_label(
-    profile: str, labels: dict[str, str] | None = None, *, months: dict | None = None
+    profile: str, labels: dict[str, str] | None = None, *, region: str = SEOUL, months: dict | None = None
 ) -> str:
+    basis = ""
+    if region == DAEJEON:
+        labels = DAEJEON_LABELS | (labels or {})
+        if not set(DAEJEON_PROFILE).isdisjoint(profile_groups(profile, months)):
+            if profile.startswith("features-dj3-"):
+                basis = " · 평소 이용량 B v2"
+            else:
+                # 이전 결과에 현재의 60~120분 열이 포함된 것처럼 표시하지 않는다.
+                labels["profile_windows"] = "타슈 평소 30분 구간별 대여·반납·순유입량 (0~90분)"
+                basis = " · 평소 이용량 B v1" if profile.startswith("features-dj2-") else " · 평소 이용량 A (기록만)"
+    for policy in ("B", "C"):
+        suffix = f"-daejeon_{policy.lower()}_v1"
+        if profile.endswith(suffix):
+            return profile_label(profile.removesuffix(suffix), labels) + basis + f" · 정답 {policy}"
+    if region == DAEJEON:
+        return profile_label(profile, labels) + basis + " · 정답 A"
+    if profile.endswith("-id_v1"):
+        return profile_label(profile.removesuffix("-id_v1"), labels) + " · 대전 내부 ID v1"
     if profile == "legacy":
         return "기존 기본 학습셋"
     if profile.endswith(LEGACY_ESTIMATED_SUFFIX):
@@ -481,9 +544,7 @@ def profile_label(
         )
     keys = profile_groups(profile, months)
     # 과거 로컬 고도 학습셋은 기본 피처 조합과 구분해 표시한다.
-    names = (
-        FEATURE_LABELS | {"elevation": "대여소 고도 (기존 로컬 전용)"} | (labels or {})
-    )
+    names = DAEJEON_LABELS | FEATURE_LABELS | {"elevation": "대여소 고도 (기존 로컬 전용)"} | (labels or {})
     label = (
         " + ".join(
             names.get(key, f"사용자 피처 {key[-8:]}")
@@ -499,15 +560,100 @@ def profile_label(
 
 
 def output_profiles(
-    output_dir: Path, *, shared: bool = False
+    output_dir: Path, *, shared: bool = False, region: str = SEOUL
 ) -> dict[str, dict[str, tuple[Path, Path]]]:
+    """이미 지역별로 선택한 학습셋 폴더에서 같은 지역의 월만 읽는다."""
     profiles = {}
-    if months := output_months(output_dir, shared=shared):
+    if months := output_months(output_dir, shared=shared, region=region):
         profiles["legacy"] = months
     for folder in sorted(output_dir.glob("features-*")):
-        if months := output_months(folder, shared=shared):
+        if months := output_months(folder, shared=shared, region=region):
             profiles[folder.name] = months
     return profiles
+
+
+def _daejeon_long_targets(root, catalog, horizon, known):
+    """월마다 실제 사용하는 증강 기준과 사전 생성 정답을 구분한다."""
+    from ai_backend.features.daejeon_monthly import (
+        augmentation_available,
+        manifest,
+        mapping,
+        source_path,
+    )
+
+    source = catalog.sources["targets"]
+    version = PurePosixPath(source.pattern).parent.parent
+    long = replace(
+        source, additional_patterns=(), pattern=str(version.with_name(f"{version.name}_{horizon.storage_key}")
+                            / PurePosixPath(source.pattern).relative_to(version)),
+        name=f"{source.name} · 120분 사전 생성",
+        description="기록 기반 A의 0~30분, 30~60분, 60~120분 정답입니다.",
+    )
+    base = _source_entry(root, "targets", source, DAEJEON)
+    corrected = _source_entry(root, "id_targets", catalog.sources["id_targets"], DAEJEON)
+    prebuilt = _source_entry(root, "targets", long, DAEJEON)
+    for entry in (base, corrected, prebuilt):
+        known.update(entry.files)
+    # 카탈로그에 추가한 다른 위치의 표는 표시하되 고정된 보정본과 결합하지 않는다.
+    other_entries = []
+
+    def release_files(entry, key):
+        selected = tuple(
+            p for p in entry.files
+            if MONTH_PATTERN.fullmatch(p.parent.name) and p == source_path(root, key, p.parent.name)
+        )
+        canonical = set(selected)
+        outside = tuple(p for p in entry.files if p not in canonical)
+        if outside:
+            spans = [span for p in outside if (span := _date_span(p.parent.name))]
+            period = (
+                f"{min(spans)[0]} ~ {max(spans)[1]}" if spans else "기간 확인 불가"
+            )
+            other_entries.append(replace(
+                entry, files=outside, period=period,
+                selection_key=f"{entry.selection_key}_other",
+            ))
+        return selected
+
+    originals = release_files(base, "targets")
+    replacements = release_files(corrected, "id_targets")
+    identity = source_path(root, "station_identity", "")
+    if not identity.is_file():
+        return [prebuilt, *other_entries]
+    release = identity.parent.parent / "station_rekey_v1"
+    try:
+        outputs = mapping(manifest(release / "manifest.json"), "outputs")
+    except (OSError, ValueError, KeyError):
+        outputs = {}
+    candidates = {p.parent.name: p for p in originals
+                  if p.relative_to(release.parent).as_posix() not in outputs}
+    candidates.update({p.parent.name: p for p in replacements
+                       if p.relative_to(release).as_posix() in outputs})
+    active = {}
+    for month, path in candidates.items():
+        if not MONTH_PATTERN.fullmatch(month):
+            continue
+        try:
+            if augmentation_available(root, month, path):
+                active[month] = path
+        except (OSError, ValueError, TypeError, KeyError):
+            # 목록 조회는 다른 월까지 중단하지 않는다. 생성기는 손상된 명세를 거부한다.
+            continue
+    if not active:
+        return [prebuilt, *other_entries]
+
+    def subset(entry, files):
+        paths = tuple(sorted(files, key=lambda p: p.parent.name))
+        start = _date_span(paths[0].parent.name)[0]
+        end = _date_span(paths[-1].parent.name)[1]
+        return replace(entry, files=paths, period=f"{start} ~ {end}")
+
+    entries = [subset(replace(base, name=f"{source.name} · 120분 증강용 60분 기준"), active.values())]
+    remaining = [p for p in prebuilt.files
+                 if MONTH_PATTERN.fullmatch(p.parent.name) and p.parent.name not in active]
+    if remaining:
+        entries.append(subset(replace(prebuilt, selection_key="source:targets_120m"), remaining))
+    return [*entries, *other_entries]
 
 
 def list_datasets(
@@ -524,11 +670,17 @@ def list_datasets(
     if drive_root is not None:
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
+        known = set()
         for source_id, source in catalog.sources.items():
+            if region == DAEJEON and horizon.max_minutes == 120 and source_id in ("targets", "id_targets"):
+                if source_id == "targets":
+                    entries.extend(_daejeon_long_targets(drive_root, catalog, horizon, known))
+                continue
             if (
                 region == DAEJEON
                 and source_id == "targets"
                 and horizon != DEFAULT_HORIZON
+                and not (drive_root / catalog.sources["station_identity"].pattern).is_file()
             ):
                 version = PurePosixPath(source.pattern).parent.parent
                 source = replace(
@@ -551,32 +703,42 @@ def list_datasets(
                     metadata_only=True,
                 )
             )
-        known = {p for entry in entries for p in entry.files}
+        known.update(p for entry in entries for p in entry.files)
         for pattern in catalog.metadata_patterns:
             known.update(drive_root.glob(_catalog_glob(pattern)))
         entries.extend(discovered_entries(drive_root, known, region))
     labels = catalog.labels() | custom_labels(drive_root, region=region)
     if region == DAEJEON:
         labels = DAEJEON_LABELS | labels
-    if region in (SEOUL, DAEJEON):
-        entries.extend(
-            training_entries(regional_output(output_dir, region), labels=labels)
-        )
+    if region not in (SEOUL, DAEJEON):
+        return entries
+    local = regional_output(output_dir, region)
+    entries.extend(training_entries(local, labels=labels, region=region))
     if drive_root is not None:
         shared = horizon.dataset_root(shared_training_dir(drive_root, region))
-        if region != SEOUL or shared.resolve() != output_dir.resolve():
-            entries.extend(training_entries(shared, shared=True, labels=labels))
+        if shared.resolve() != local.resolve():
+            entries.extend(
+                training_entries(shared, shared=True, labels=labels, region=region)
+            )
     return entries
 
 
 def training_entries(
-    output_dir: Path, *, shared: bool = False, labels: dict[str, str] | None = None
+    output_dir: Path, *, shared: bool = False, labels: dict[str, str] | None = None,
+    region: str = SEOUL,
 ) -> list[CatalogEntry]:
     entries = []
-    for profile, months in output_profiles(output_dir, shared=shared).items():
-        title = profile_label(profile, labels, months=months)
+    for profile, months in output_profiles(output_dir, shared=shared, region=region).items():
+        title = profile_label(profile, labels, region=region, months=months)
         for month, (features, targets) in months.items():
             first, last = file_period(Path(f"{month}.parquet"))
+            periods = "두 30분 구간"
+            if region == DAEJEON:
+                info = read_report(targets.with_name("manifest.json"))
+                if info.get("max_minutes") == 30:
+                    periods = "0~30분 한 구간"
+                elif info.get("max_minutes", info.get("target_horizon_minutes")) == 120:
+                    periods = "0~30분·30~60분·60~120분 세 구간"
             suffix = f" · {title}" if profile != "legacy" else ""
             if shared:
                 suffix += " · 공유 Drive"
@@ -593,9 +755,9 @@ def training_entries(
                     CatalogEntry(
                         f"{month} 학습 정답{suffix}",
                         "학습",
-                        "두 30분 구간의 대여·반납량에 추정 0건을 포함합니다."
-                        if profile.endswith((ESTIMATED_SUFFIX, LEGACY_ESTIMATED_SUFFIX))
-                        else "두 30분 구간의 기록 기반 대여·반납량입니다. 피처 키로 붙입니다.",
+                        f"{periods}의 대여·반납량에 추정 0건을 포함합니다."
+                        if profile.endswith((ESTIMATED_SUFFIX, LEGACY_ESTIMATED_SUFFIX, "-daejeon_b_v1", "-daejeon_c_v1"))
+                        else f"{periods}의 기록 기반 대여·반납량입니다. 피처 키로 붙입니다.",
                         f"{first} ~ {last}",
                         (targets,),
                         selection_key=f"training:{targets}",

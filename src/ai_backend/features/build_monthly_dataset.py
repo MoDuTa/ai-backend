@@ -3,8 +3,8 @@
 import argparse
 import json
 import shutil
-from collections import defaultdict
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import timedelta
 from enum import IntEnum
 from pathlib import Path
@@ -16,6 +16,7 @@ import pyarrow.parquet as pq
 from ai_backend.duckdb_config import monthly_config
 from ai_backend.features import daejeon_monthly, local_data
 from ai_backend.features.custom_features import stage_custom_feature
+from ai_backend.features.daejeon_periods import split
 from ai_backend.features.data_versions import (
     checksum,
     code_version,
@@ -24,12 +25,18 @@ from ai_backend.features.data_versions import (
 )
 from ai_backend.features.dataset_catalog import (
     feature_profile,
-    holiday_items,
 )
 from ai_backend.features.drive_catalog import read_catalog
-from ai_backend.features.monthly_context import load_events, load_transit
+from ai_backend.features.monthly_context import (
+    calendar_columns,
+    load_events,
+    load_holidays,
+    load_transit,
+)
 from ai_backend.features.monthly_inputs import (
     CAPACITY_JOIN,
+    DAEJEON_PRESSURE_RELEASE,
+    DAEJEON_WEATHER_VERSION,
     PRESSURE_RELEASE,
     SRTM_JOIN,
     TRANSIT_HISTORY_DAYS,
@@ -49,10 +56,7 @@ from ai_backend.features.neighbor_usage import (
 from ai_backend.features.profile_versions import GRID_GROUPS
 from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
 from ai_backend.features.registry import (
-    DAEJEON_LABELS,
-    DAEJEON_REQUIRED,
     DEFAULT_FEATURES,
-    FEATURE_LABELS,
     GROUP_OUTPUT_COLUMNS,
     ND_GROUPS,
     NEIGHBOR_GROUPS,
@@ -60,7 +64,6 @@ from ai_backend.features.registry import (
     RECENT_INPUT_GROUPS,
     RENTAL_COUNTS,
     RENTAL_PROFILE_GROUPS,
-    REQUIRED_LABELS,
     TARGET_EVIDENCE_FILES,
 )
 from ai_backend.features.seoul_weather import (
@@ -83,6 +86,7 @@ from ai_backend.preprocessing.rental_profile import profile_metadata
 from ai_backend.preprocessing.rental_profile_pf import pf_metadata, stage_pf
 from ai_backend.preprocessing.sdot import SDOT_PENDING
 from ai_backend.scratch import scratch_root
+from ai_backend.training import daejeon_policy
 from ai_backend.training.build_targets import (
     CONFIRMED_TARGET_BASIS,
     ESTIMATED_TARGET_BASIS,
@@ -102,26 +106,6 @@ class BuildStage(IntEnum):
     TARGETS = 3
     QUALITY = 4
     SAVE = 5
-
-
-def load_holidays(db: duckdb.DuckDBPyConnection, path: Path) -> None:
-    holiday_days: dict[int, set[str]] = defaultdict(set)
-    for row in holiday_items(path):
-        if row.get("isHoliday") == "Y":
-            holiday_days[int(row["locdate"])].add(row["dateName"])
-    db.execute("CREATE TEMP TABLE holidays(day DATE, name VARCHAR, substitute BOOLEAN)")
-    if holiday_days:
-        db.executemany(
-            "INSERT INTO holidays VALUES (strptime(?, '%Y%m%d')::DATE, ?, ?)",
-            [
-                (
-                    str(key),
-                    ", ".join(sorted(names)),
-                    any("대체" in name for name in names),
-                )
-                for key, names in holiday_days.items()
-            ],
-        )
 
 
 def write_features(
@@ -167,16 +151,7 @@ def write_features(
         AND snapshot_month IN (SELECT snapshot_month FROM monthly_slots)
         """, [station_file],
     )
-    if "month" in selected:
-        columns.append("month(t.day)::UTINYINT AS month_of_year")
-    if "season" in selected:
-        columns.append("""CASE
-            WHEN month(t.day) BETWEEN 3 AND 5 THEN 1
-            WHEN month(t.day) BETWEEN 6 AND 8 THEN 2
-            WHEN month(t.day) BETWEEN 9 AND 11 THEN 3
-            ELSE 4 END::UTINYINT AS season""")
-    if "weekend" in selected:
-        columns.append("isodow(t.day) >= 6 AS is_weekend")
+    columns.extend(calendar_columns(selected))
     if "capacity" in selected:
         joins.append(CAPACITY_JOIN)
         query_params.append(str(files["capacity"][0]))
@@ -360,7 +335,9 @@ def build_monthly_dataset(
     batch_progress: BatchCallback | None = None,
     include_estimated_zeros: bool = False,
     region: str = SEOUL,
+    target_policy: str | None = None,
     expected_catalog: str | None = None,
+    expected_station_identity: bool | None = None,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> tuple[int, int]:
     """각 피처 조합의 월별 결과를 덮어쓰기 없이 저장합니다."""
@@ -372,8 +349,13 @@ def build_monthly_dataset(
             "지역 카탈로그가 변경됐습니다. 목록을 새로고침한 뒤 생성하세요."
         )
     daejeon = region == DAEJEON
+    if target_policy is not None and (
+        not daejeon or target_policy not in daejeon_policy.BASES
+    ):
+        raise ValueError("대전에서만 정답 정책 A·B·C를 선택할 수 있습니다.")
+    policy = target_policy or "A"
     if daejeon and include_estimated_zeros:
-        raise ValueError("대전은 기록 기반 정답만 지원합니다.")
+        raise ValueError("대전의 기본값은 기록 기반 정답입니다. 추정 0건은 --target-policy B 또는 C로 선택하세요.")
     legacy = features is None and not daejeon
     requested = DEFAULT_FEATURES if legacy else (features or ())
     inputs = find_month_inputs(
@@ -384,37 +366,21 @@ def build_monthly_dataset(
         check_status=include_estimated_zeros,
         horizon=horizon,
     )
-    labels = (
-        DAEJEON_LABELS
-        if daejeon
-        else FEATURE_LABELS
-        | {key: recipe.label for key, recipe in inputs.custom.items()}
-    )
-    if unknown := set(requested) - labels.keys():
-        raise ValueError(f"지원하지 않는 피처입니다. {', '.join(sorted(unknown))}")
-    if inputs.missing_required:
-        required = DAEJEON_REQUIRED if daejeon else REQUIRED_LABELS
-        missing = ", ".join(required[key] for key in inputs.missing_required)
-        raise ValueError(f"선택한 월의 필수 입력을 사용할 수 없습니다. {missing}")
-    missing_features = [key for key in requested if key not in inputs.files]
-    if legacy:
-        missing_features = [key for key in missing_features if key != "precipitation"]
-    if missing_features:
-        missing = ", ".join(
-            f"{labels[key]} ({inputs.custom_errors[key]})"
-            if key in inputs.custom_errors
-            else labels[key]
-            for key in missing_features
-        )
-        raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
-    selected = tuple(key for key in labels if key in requested and key in inputs.files)
-    # 기존 60분 학습·공유 목록과 다른 정답 구성이 섞이지 않게 분리한다.
+    if daejeon and expected_station_identity is not None and (
+        expected_station_identity != ("station_identity" in inputs.files)
+    ):
+        raise ValueError("대전 내부 ID 적용 여부가 실행 계획과 다릅니다.")
     output_dir = horizon.dataset_root(output_dir)
+    selected = inputs.select_features(requested, legacy=legacy)
     parent = regional_output(output_dir, region)
     # 기본 호출도 같은 기상 정책 경로에 쓴다. 강수형태 자료가 없는 달에도
     # 기본 스키마는 NULL 열을 포함하므로 명시적으로 강수형태를 뺀 조합과 구분한다.
     groups = DEFAULT_FEATURES if legacy else selected
-    parent /= feature_profile(groups, include_estimated_zeros=include_estimated_zeros)
+    parent /= feature_profile(
+        groups, include_estimated_zeros=include_estimated_zeros,
+        region=region, station_identity=daejeon and "station_identity" in inputs.files,
+        target_policy=policy,
+    )
     destination = parent / month
     if destination.exists():
         raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
@@ -430,6 +396,22 @@ def build_monthly_dataset(
     )
     if status_files:
         basis = ESTIMATED_TARGET_BASIS
+    if policy != "A" and not inputs.can_estimate_targets:
+        raise ValueError(inputs.custom_errors.get(
+            "daejeon_estimates", "대전 B·C에는 내부 ID와 60분 기준 정답, 10분 실적이 필요합니다."
+        ))
+    # 사전 생성된 120분 정답은 정책 A에서만 그대로 읽는다.
+    extended = daejeon and (policy != "A" or (inputs.extended_targets and horizon.max_minutes == 120))
+    scope = None
+    if extended:
+        from ai_backend.training.daejeon_targets import (
+            policy_inputs,
+            receipt_scope,
+            write_augmented,
+        )
+        extra = policy_inputs(drive, inputs, policy)
+        used = (*used, *extra)
+        basis = daejeon_policy.BASES[policy]
     sdot = inputs.files["population_sdot"] if "population_sdot" in selected else ()
     sdot_pending = None
     sdot_versions = ()
@@ -470,9 +452,9 @@ def build_monthly_dataset(
         if not recent_info:
             raise ValueError("직전 이용량의 적용 월과 운영·수집 기준을 확인하세요.")
     rental_info = None
-    if profile_key := next(
+    if not daejeon and (profile_key := next(
         (key for key in selected if key in RENTAL_PROFILE_GROUPS), None
-    ):
+    )):
         rental_info = profile_metadata(inputs.files[profile_key][0], inputs.start)
         expected_basis = (
             "confirmed" if "target_evidence" in inputs.files else "recorded"
@@ -499,7 +481,24 @@ def build_monthly_dataset(
                     source_hashes[local_data.source_name(file, drive)]
                     for file in inputs.files["stations"]
                 )
-                daejeon_monthly.write_features(
+                if "station_identity" in inputs.files:
+                    paths = inputs.files["station_identity"]
+                    frozen = daejeon_monthly.identity_snapshot(
+                        paths, tuple(source_hashes[local_data.source_name(p, drive)] for p in paths),
+                        scratch, month, inputs.files["stations"][1],
+                    )
+                    # 피처와 정답이 같은 사본을 읽고 출처에는 원본 경로를 남긴다.
+                    rentals = inputs.files["rentals"]
+                    if "prebuilt_release" not in inputs.files:
+                        rentals = daejeon_monthly.target_snapshot(
+                            drive, month, rentals, frozen[-1],
+                            tuple(source_hashes[local_data.source_name(p, drive)] for p in rentals),
+                            scratch / "target-snapshot",
+                        )
+                    inputs = replace(inputs, files={
+                        **inputs.files, "station_identity": frozen, "rentals": rentals,
+                    })
+                rental_info, recent_info = daejeon_monthly.write_features(
                     db, inputs, selected, feature_path, station_hashes=station_hashes
                 )
             else:
@@ -510,8 +509,27 @@ def build_monthly_dataset(
             if not feature_count:
                 raise ValueError("선택한 월에 사용할 수 있는 대여소 기준판이 없습니다.")
             report(BuildStage.TARGETS)
-            if daejeon:
-                shutil.copyfile(inputs.files["rentals"][0], targets)
+            if extended:
+                scope = receipt_scope(inputs, extra)
+                estimates = write_augmented(db, inputs, extra, policy, targets, horizon=horizon)
+            elif daejeon and horizon.max_minutes == 30 and "station_identity" in inputs.files:
+                db.sql("""SELECT station_no,prediction_at_kst,target_rental_0_30,target_return_0_30
+                          FROM read_parquet(?) WHERE target_rental_0_30 IS NOT NULL""",
+                       params=[str(inputs.files["rentals"][0])]).write_parquet(str(targets), compression="zstd")
+            elif daejeon:
+                original = inputs.files["rentals"][0]
+                shutil.copyfile(original, targets)
+                if "prebuilt_release" in inputs.files:
+                    digest = checksum(targets)
+                    if digest != source_hashes[local_data.source_name(original, drive)]:
+                        raise ValueError("대전 사전 생성 정답이 복사 중 변경됐습니다.")
+                    from ai_backend.training.daejeon_targets import prebuilt_scope
+
+                    release = daejeon_monthly.validate_prebuilt(
+                        inputs.files["prebuilt_release"][0], month,
+                        inputs.files.get("station_identity"), digest,
+                    )
+                    scope = prebuilt_scope(inputs, release)
             else:
                 write_targets(
                     db,
@@ -546,7 +564,7 @@ def build_monthly_dataset(
                         "대여소·격자 키와 값의 유지 시간을 확인하세요."
                     )
         target_count = pq.read_metadata(targets).num_rows
-        if recent_info:
+        if recent_info and not daejeon:
             # 정답과 직전 이용량의 당월 실적은 같아야 합니다. 새로 추가된 전월도 검사합니다.
             recent_paths = {
                 f"{RENTAL_COUNTS}/{day:%Y-%m}.parquet"
@@ -617,6 +635,29 @@ def build_monthly_dataset(
             metadata["weather_fallback"] = weather_info
         if daejeon:
             metadata["region"] = region
+            if "pressure" in selected:
+                metadata["pressure_release"] = DAEJEON_PRESSURE_RELEASE
+            if {"weather", "precipitation"}.intersection(selected):
+                metadata["weather_version"] = DAEJEON_WEATHER_VERSION
+            metadata.update(daejeon_policy.metadata(basis))
+            metadata["target_horizon_minutes"] = horizon.max_minutes
+            if scope is not None:
+                metadata["target_receipt_scope"] = scope
+            if policy == "A" and horizon.max_minutes == 120:
+                metadata["target_mode"] = "augmented" if extended else "prebuilt"
+            metadata["target_windows"] = [f"{lo}_{hi}" for lo, hi in horizon.intervals]
+            if policy != "A":
+                metadata["include_estimated_zeros"] = True
+                quality["estimated_target_windows"] = estimates
+            if "station_identity" in inputs.files:
+                metadata["station_identity"] = {
+                    "version": "station_rekey_v1",
+                    "category": "model_station_id",
+                    "snapshot_month": (inputs.start - timedelta(days=1)).strftime("%Y-%m"),
+                    "join_key": "station_no",
+                }
+            metadata["split"] = split(month)
+            metadata["gap_policy"] = "within_split"
             metadata["dc_case"] = daejeon_monthly.CASE if "dc" in selected else None
             metadata["online_availability_verified"] = False
         quality["dataset_id"] = dataset_id
@@ -652,8 +693,10 @@ def main() -> None:
     )
     parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
     parser.add_argument(
-        "--include-estimated-zeros", action="store_true", help="정답에만 추정 0건 포함"
+        "--target-policy", choices=tuple(daejeon_policy.BASES), type=str.upper,
+        help="대전 A 실기록만(기본), B V4 추정 0건 포함, C 추정 포함 구간의 학습 가중치 0.5",
     )
+    parser.add_argument("--include-estimated-zeros", action="store_true", help="정답에만 추정 0건 포함")
     parser.add_argument(
         "--features", nargs="*", help="기본 피처 이름 또는 등록된 custom_ ID"
     )
@@ -666,6 +709,7 @@ def main() -> None:
             args.month,
             selected,
             include_estimated_zeros=args.include_estimated_zeros,
+            target_policy=args.target_policy,
             region=args.region,
             horizon=PredictionHorizon(args.max_minutes),
         )

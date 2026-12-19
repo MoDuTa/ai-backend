@@ -5,6 +5,8 @@ from collections.abc import Callable
 
 from nicegui import ui
 
+from ai_backend.features.regions import DAEJEON
+from ai_backend.training import daejeon_policy
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
@@ -245,8 +247,13 @@ class TuningResults:
             summary.get("validation_months"),
         )
         if months and validation:
+            policy = (
+                f" · 정답 정책 {daejeon_policy.label(summary.get('target_basis'))}"
+                if summary.get("region") == DAEJEON else ""
+            )
             self.split.set_text(
                 f"{summary['profile']} · 학습 {', '.join(months)} · 검증 {validation[0]} ~ {validation[-1]}"
+                + policy
             )
         self.split.set_visibility(bool(months and validation))
         total = summary["n_trials"]
@@ -444,6 +451,8 @@ class TuningResults:
                 "training_settings": trial["training_settings"],
                 "tuning_validation_months": months,
             }
+            if "region" in self.report:
+                payload["region"] = self.report["region"]
             if self.report.get("local_only"):
                 payload["local_only"] = True
             ui.clipboard.write(

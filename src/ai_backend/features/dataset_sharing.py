@@ -9,6 +9,8 @@ from tempfile import TemporaryDirectory
 
 from ai_backend.features.data_versions import checksum, dataset_id_from_hashes
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, shared_training_dir
+from ai_backend.features.publish_directory import publish_directory
+from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.features.sharing_policy import check_dataset
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
@@ -17,14 +19,25 @@ QUALITY_FILE = "quality.json"
 
 
 def publish_monthly_dataset(
-    folder: Path, output_dir: Path, drive: Path, *, expected_id: str | None = None
+    folder: Path,
+    output_dir: Path,
+    drive: Path,
+    *,
+    expected_id: str | None = None,
+    expected_policy: str | None = None,
+    region: str = SEOUL,
 ) -> Path:
     """Keep the relative layout and protect any existing shared copy."""
+    if region not in (SEOUL, DAEJEON):
+        raise ValueError("지원하지 않는 학습셋 지역입니다.")
     relative = folder.resolve().relative_to(output_dir.resolve())
     parts = relative.parts
     version = parts[0] if parts and parts[0].startswith("horizon-") else None
     if version:
         parts = parts[1:]
+    if region == DAEJEON and parts[:2] == ("regions", DAEJEON):
+        parts = parts[2:]
+        relative = Path(version, *parts) if version else Path(*parts)
     if not MONTH_PATTERN.fullmatch(folder.name) or not (
         len(parts) == 1 or (len(parts) == 2 and parts[0].startswith("features-"))
     ):
@@ -32,13 +45,33 @@ def publish_monthly_dataset(
     if not drive.is_dir():
         raise FileNotFoundError(f"공유 Drive 폴더를 찾을 수 없습니다. {drive}")
     drive_root = drive.resolve()
-    destination = (shared_training_dir(drive_root) / relative).resolve()
-    if destination == drive_root or not destination.is_relative_to(drive_root):
+    try:
+        shared = shared_training_dir(drive_root, region)
+    except ValueError as exc:
+        raise ValueError("학습셋 공유 경로가 Drive 범위를 벗어납니다. 지역 폴더를 확인하세요.") from exc
+    destination = (shared / relative).resolve()
+    if not destination.is_relative_to(drive_root):
         raise ValueError(f"학습셋 공유 경로가 Drive 범위를 벗어납니다. {destination}")
+    if destination != shared / relative:
+        raise ValueError("학습셋 공유 경로가 다른 지역 또는 피처 폴더를 가리킵니다.")
     manifest_bytes = (folder / "manifest.json").read_bytes()
     manifest = json.loads(manifest_bytes)
     if not isinstance(manifest, dict) or manifest.get("month") != folder.name:
         raise ValueError(f"학습셋 manifest의 월이 폴더와 다릅니다. {folder}")
+    # 지역 항목을 쓰기 전에 만든 서울 학습셋도 그대로 공유할 수 있다.
+    if manifest.get("region", SEOUL) != region:
+        raise ValueError("학습셋 지역과 공유 대상 지역이 다릅니다.")
+
+    if region == DAEJEON:
+        from ai_backend.training import daejeon_policy
+        from ai_backend.training.model_c_data import manifest_target_basis
+
+        # 실제로 복사할 명세에서 검사한다. 검증 이후 바뀐 정책도 게시하지 않는다.
+        basis = manifest_target_basis(manifest)
+        if basis not in daejeon_policy.BASES.values() or (
+            expected_policy is not None and basis != daejeon_policy.BASES.get(expected_policy)
+        ):
+            raise ValueError("대전 정답 정책과 학습셋의 정답 기준이 일치하지 않습니다.")
     minutes = manifest.get("max_minutes", 60)
     horizon = PredictionHorizon(minutes)
     if version != horizon.dataset_folder:
@@ -103,7 +136,7 @@ def _publish_snapshot(pinned, destination, check_existing):
             if checksum(staged / source.name) != checksum(source):
                 raise ValueError(f"공유 파일 체크섬 불일치 · {source.name}")
         try:
-            staged.rename(destination)
+            publish_directory(staged, destination)
         except OSError:
             if not destination.is_dir():
                 raise

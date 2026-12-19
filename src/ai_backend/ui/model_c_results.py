@@ -8,7 +8,8 @@ from pathlib import Path
 
 from nicegui import run, ui
 
-from ai_backend.features.regions import REGION_ID
+from ai_backend.features.regions import DAEJEON, REGION_ID
+from ai_backend.training import daejeon_policy
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.model_c_data import TARGET_BASIS_LABELS
@@ -104,7 +105,7 @@ def progress_panel() -> Callable[..., None]:
     return update
 
 
-def training_failure_history(directory: Path) -> Callable[[], Awaitable[None]]:
+def training_failure_history(directory: Path, *, region: str | None = None) -> Callable[[], Awaitable[None]]:
     load_lock = Lock()
     stage_labels = {key: label for key, (label, _) in TRAINING_STEPS.items()}
     stage_labels["tracking"] = "MLflow 기록"
@@ -138,7 +139,7 @@ def training_failure_history(directory: Path) -> Callable[[], Awaitable[None]]:
         async with load_lock:
             refresh.disable()
             try:
-                failures = await run.io_bound(list_training_failures, directory)
+                failures = await run.io_bound(list_training_failures, directory, region=region)
             except HISTORY_ERRORS:
                 feedback.set_text("로컬 MLflow에서 학습 실패 기록을 읽지 못했습니다.")
                 feedback.set_visibility(True)
@@ -527,7 +528,11 @@ def comparison_panel(
             ).classes("subtle")
             return
         labels = {
-            key: f"{label} · {TARGET_BASIS_LABELS.get(reports[key].get('target_basis'), '정답 기준 미기록')}"
+            key: f"{label} · " + (
+                f"정답 정책 {daejeon_policy.label(reports[key].get('target_basis'))}"
+                if reports[key].get("region") == DAEJEON
+                else TARGET_BASIS_LABELS.get(reports[key].get("target_basis"), "정답 기준 미기록")
+            )
             for key, label in labels.items()
         }
         for key, report in reports.items():
@@ -571,8 +576,11 @@ def comparison_panel(
             .props('role="status"')
         )
         with ui.row().classes("w-full items-center justify-between gap-2"):
+            choices = {"rental": "대여량", "return": "반납량"}
+            if all(report.get("region") != DAEJEON for report in reports.values()):
+                choices["inventory"] = "실측 재고"
             metric = ui.toggle(
-                {"rental": "대여량", "return": "반납량", "inventory": "실측 재고"},
+                choices,
                 value="inventory" if initial_inventory else "rental",
             ).props("dense no-caps")
             horizon = ui.toggle(
@@ -610,7 +618,9 @@ def comparison_panel(
                         segment_panel(report)
             bases = {reports[run].get("target_basis") for run in selected}
             notice = ""
-            if len(bases - {None}) > 1:
+            if bases == set(daejeon_policy.LABELS):
+                notice = "B와 C의 정답 생성 규칙은 같고 학습 가중치가 다릅니다. 검증 월과 표본 수도 확인하세요."
+            elif len(bases - {None}) > 1:
                 notice = (
                     "선택한 실행의 정답 기준이 달라 대여·반납 지표의 평가 표본이 다를 수 있습니다. "
                     "수치를 직접 비교할 때 주의하세요."
