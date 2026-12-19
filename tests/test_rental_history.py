@@ -1177,3 +1177,68 @@ def test_slow_partial_snapshot_cannot_replace_concurrent_winner(tmp_path, monkey
     assert summary["backfill_rows"] == summary["recent_rows"] == 0
     assert not (tmp_path / "raw.receipts" / marker(destination, "partial")).exists()
     assert not list(raw.rglob("*.tmp"))
+
+
+@pytest.mark.parametrize("recovery", ["marker", "report", "replace_base", "local_first"])
+def test_remote_partial_keeps_local_final_failure(tmp_path, monkeypatch, recovery):
+    from ai_backend.collection import rental_backfill
+
+    now, plan = backfill_plan()
+    key, first, second = rental_backfill.variants(plan[0][0])
+    raw = tmp_path / "raw"
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan("rental_history", now, raw, set(), plan, tmp_path / "base.json")
+    remote = {first, rental_backfill.marker(first, "partial")}
+    args = ("rental_history", now, raw, remote, plan)
+    calls = []
+
+    def offline(*_):
+        calls.append(1)
+        raise SourceError("offline")
+
+    monkeypatch.setattr(trips, "fetch", offline)
+    failed = tmp_path / "failed.json"
+    assert not realtime.collect_plan(*args, failed, sleep=lambda _: None)
+    assert len(calls) == 3
+    info = json.loads(failed.read_bytes())
+    assert info["failed"][0]["key"] == second
+    digest = info["failed_versions"][second]
+    name = rental_backfill.marker(second, "failed")
+    marker = rental_backfill.local_marker(tmp_path / "raw.receipts", raw, name, digest)
+    assert marker.is_file()
+    remote.add(name)
+
+    def recovered(*_):
+        calls.append(1)
+        return response([ride(), None, None])
+
+    if recovery == "report":
+        marker.unlink()  # 실패 보고서만으로도 같은 판본의 소진 횟수를 복원한다.
+    elif recovery == "marker":
+        next((raw / "metadata/failures").rglob("*.json")).unlink()
+    elif recovery == "replace_base":
+        monkeypatch.setattr(trips, "fetch", recovered)
+        replace_snapshot(raw / key, plan[0][1], now)
+    else:
+        monkeypatch.setattr(trips, "fetch", recovered)
+        realtime.save_snapshot(raw / first, plan[0][1], now, "seoul/rental_history")
+
+    calls.clear()
+    monkeypatch.setattr(trips, "fetch", recovered)
+    assert realtime.collect_plan(*args, tmp_path / "next.json")
+    expected = recovery in ("replace_base", "local_first")
+    assert len(calls) == int(expected)
+    assert (raw / second).is_file() is expected
+
+
+def test_remote_partial_has_distinct_identity_from_missing_first_file():
+    from ai_backend.collection.rental_backfill import failed_versions, marker, variants
+
+    _, plan = backfill_plan()
+    key, first, second = variants(plan[0][0])
+    base = {key, marker(key, "partial")}
+    versions = {key: "base-digest"}
+    missing = failed_versions(plan, versions, base | {marker(first, "failed")})
+    partial = failed_versions(plan, versions, base | {first, marker(first, "partial")})
+    assert missing[second] == versions[key]
+    assert partial[second] != missing[second]

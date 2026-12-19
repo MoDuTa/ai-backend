@@ -118,9 +118,11 @@ def failed_versions(planned, versions, known):
                 if marker(candidate, "partial") not in known:
                     break
                 current = versions.get(candidate)
-                # 1차 결과가 있으면 최초 원본과 1차 결과가 모두 같아야 2차 실패를 복원한다.
-                if digest and current:
-                    digest = sha256(f"{digest}:{current}".encode()).hexdigest()
+                if digest:
+                    # Drive에만 있는 partial은 해시를 받지 않는다. 덮어쓰지 않는
+                    # 원격 경로를 결합해 1차 파일 없이 실패한 경우와 구분한다.
+                    identity = current or f"remote-partial:{candidate}"
+                    digest = sha256(f"{digest}:{identity}".encode()).hexdigest()
                 else:
                     digest = current
             elif digest:
