@@ -117,11 +117,12 @@ def replay(
         trips.loc[depart_only, "destination"] = trips.loc[depart_only, "origin"]
         trips.loc[return_only, "start"] = trips.loc[return_only, "end"]
         trips.loc[return_only, "origin"] = trips.loc[return_only, "destination"]
-    mapped = trips[
-        trips.origin.isin(indices)
-        & trips.destination.isin(indices)
-        & (trips.end >= trips.start)
-    ].copy()
+    linked = (
+        snapshot.linked_trips(trips)
+        if isinstance(snapshot, daejeon.TashuSnapshot)
+        else trips.origin.isin(indices) & trips.destination.isin(indices)
+    )
+    mapped = trips[linked & (trips.end >= trips.start)].copy()
     mapped["origin"] = mapped.origin.map(indices)
     mapped["destination"] = mapped.destination.map(indices)
     mapped[["start", "end"]] -= start

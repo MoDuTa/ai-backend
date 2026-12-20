@@ -179,6 +179,65 @@ def test_snapshot_checked_against_trip_month(drive):
         )
 
 
+@pytest.mark.parametrize(
+    "drive",
+    [
+        {
+            "05": [
+                "2026-05-30 23:00:00,ST0002,2026-05-30 23:05:00,ST0003",
+                "2026-05-31 08:00:00,ST0002,2026-05-31 08:05:00,ST0003",
+                "2026-05-31 17:00:00,ST0003,2026-05-31 17:05:00,ST0002",
+                "2026-05-31 23:58:00,ST0003,2026-06-01 00:00:00,ST0002",
+                "2026-05-31 23:59:00,ST0002,2026-06-01 00:03:00,ST0003",
+            ]
+        }
+    ],
+    indirect=True,
+)
+def test_month_end_uses_each_endpoint_month_for_replay_audit_and_engine(drive):
+    day, cache = date(2026, 5, 31), drive / "cache"
+    ids = drive / "regions/daejeon" / daejeon.IDENTITY
+    source = json.loads((ids.parent / "manifest.json").read_text("utf-8"))[
+        "source_sha256"
+    ]
+    data = pd.read_parquet(ids)
+    june = data.loc[data.snapshot_month.eq("2026-05")].copy()
+    june["snapshot_month"] = "2026-06"
+
+    # 6월 자료 누락 → 동일 지점 확인 → ST0003만 6월부터 다른 지점으로 재사용.
+    for new_id, outgoing in ((None, 0), ("b", 2), ("changed", 1)):
+        if new_id is not None:
+            june.loc[june.station_no.eq("ST0003"), "model_station_id"] = new_id
+            pd.concat([data, june], ignore_index=True).to_parquet(ids)
+            _save(
+                ids.parent,
+                source_sha256=source,
+                outputs={ids.name: {"sha256": checksum(ids)}},
+            )
+        result = replay(drive, day, cache, region="daejeon")
+        audit = audit_day(drive, day, cache)
+        city = load_experiment_day(drive, day, cache)
+        assert (
+            result["mapped_trips"]
+            == audit["rentals"]
+            == len(city.trips)
+            == 2 + outgoing
+        )
+        assert (
+            result["excluded"]
+            == audit["excluded_unmapped"]
+            == city.excluded["unmapped"]
+            == 2 - outgoing
+        )
+        assert audit["checked_station_buckets"] == 6
+        assert audit["carry_out"] == outgoing and audit["returns"] == 2
+    # ST0003에서 5월에 출발한 건은 유지하고, 6월에 그 번호로 반납한 건만 제외한다.
+    assert result["trips"][-1] == [86280, 86400, 1, 0]
+    assert [(t.origin, t.destination) for t in city.trips if t.end.date() > day] == [
+        ("ST0003", "ST0002")
+    ]
+
+
 def test_mismatched_sources_rejected(drive):
     area = drive / "regions/daejeon"
     with pytest.raises(ValueError, match="전월 기준판"):

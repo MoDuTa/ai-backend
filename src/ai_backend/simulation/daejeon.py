@@ -1,6 +1,7 @@
 """대전 타슈의 전월 대여소와 건별 운행 원본을 지도·엔진 공통 입력으로 읽는다."""
 
 import json
+from dataclasses import dataclass
 from datetime import date, timedelta
 from hashlib import sha256
 from io import BytesIO
@@ -52,9 +53,28 @@ def monthly_counts(drive: Path, day: date) -> pd.DataFrame:
     )
 
 
+@dataclass
+class TashuSnapshot(Snapshot):
+    # 선택한 위치와 내부 ID가 같은 (월, 대여소 번호) 쌍만 보관한다.
+    station_months: pd.MultiIndex
+
+    def linked_trips(self, trips: pd.DataFrame) -> pd.Series:
+        """타슈 원본의 KST 초를 기준으로 출발과 반납 지점을 독립적으로 대조한다."""
+
+        def matches(stamp, station):
+            month = pd.to_datetime(trips[stamp], unit="s").dt.strftime("%Y-%m")
+            keys = pd.MultiIndex.from_arrays([month, trips[station]])
+            return keys.isin(self.station_months)
+
+        return pd.Series(
+            matches("start", "origin") & matches("end", "destination"),
+            index=trips.index,
+        )
+
+
 def stations(
     drive: Path, day: date, *, snapshot_day: date | None = None
-) -> tuple[Snapshot, pd.DataFrame]:
+) -> tuple[TashuSnapshot, pd.DataFrame]:
     """선택한 기준일의 전월 위치를 사용하고, 번호 재사용은 실제 운행 월에 대조한다."""
     area = FileStore(RegionPaths(drive, DAEJEON).area)
     locations = area.child(STATIONS)
@@ -84,14 +104,17 @@ def stations(
     if not points.month_end_exclusive_kst.eq(month.start_time).all():
         raise ValueError("타슈 전월 기준판의 적용일을 확인하세요.")
 
+    check_ids(ids, ["snapshot_month", "station_no"])
+    if (
+        ids.model_station_id.isna().any()
+        or ids.duplicated(["snapshot_month", "model_station_id"]).any()
+    ):
+        raise ValueError("타슈 내부 ID가 누락되었거나 중복되었습니다.")
+
     def identity(key):
         rows = ids.loc[ids.snapshot_month.eq(key)]
-        check_ids(rows, ["station_no"])
-        if (
-            rows.model_station_id.isna().any()
-            or rows.model_station_id.duplicated().any()
-        ):
-            raise ValueError("타슈 내부 ID가 누락되었거나 중복되었습니다.")
+        if rows.empty:
+            raise ValueError(f"{key} 타슈 대여소의 내부 ID가 없습니다.")
         return rows.set_index("station_no").model_station_id
 
     before, now = identity(prior), identity(str(trip_month))
@@ -107,8 +130,15 @@ def stations(
     if points.empty:
         raise ValueError("번호 변경 검수 후 재생할 타슈 대여소가 없습니다.")
     points["station_name"] = points.station_name.fillna(points.station_no)
-    snapshot = Snapshot(
-        (month - 1).start_time.date(), month.start_time.date(), None, points
+    # 번호가 같아도 월별 내부 ID가 다르거나 확인할 수 없으면 운행에 연결하지 않는다.
+    selected = before.loc[points.station_no]
+    matched = ids.model_station_id.eq(ids.station_no.map(selected))
+    snapshot = TashuSnapshot(
+        (month - 1).start_time.date(),
+        month.start_time.date(),
+        None,
+        points,
+        pd.MultiIndex.from_frame(ids.loc[matched, ["snapshot_month", "station_no"]]),
     )
     return snapshot, points.set_index("station_no")
 

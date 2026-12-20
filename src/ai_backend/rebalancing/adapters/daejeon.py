@@ -21,11 +21,10 @@ from .base import CityDay
 KST = timezone(timedelta(hours=9))
 
 
-def _rides(frame, points, day):
+def _rides(frame, linked, day):
     """두 지점이 전월 기준판에 연결된 운행만 내부 요청으로 사용한다."""
     start = (day - EPOCH).days * DAY
     midnight = datetime.combine(day, time(), KST)
-    linked = frame.origin.isin(points.index) & frame.destination.isin(points.index)
     trips, carry = [], []
     for key, depart, arrive, origin, dest in frame.loc[linked].itertuples(
         index=False, name=None
@@ -106,7 +105,7 @@ def _build_day(drive, day, cache, initial, return_limit, snapshot, points):
     frame = daejeon.daily_trips(drive, day, cache)
     if frame.attrs.get("warning"):
         raise ValueError(frame.attrs["warning"])
-    trips, carry, excluded = _rides(frame, points, day)
+    trips, carry, excluded = _rides(frame, snapshot.linked_trips(frame), day)
     if not trips:
         raise ValueError("기준판과 연결되는 당일 타슈 운행이 없습니다.")
     return CityDay(
@@ -172,15 +171,12 @@ def audit_day(drive: Path, day: date, cache: Path = SIMULATION_CACHE) -> dict:
     events = daejeon.daily_events(drive, day, regional_output(cache, DAEJEON))
     checked = _check_counts(drive, day, events)
     frame = daejeon.complete_trips(events)
-    trips, carry, excluded = _rides(frame, points, day)
+    linked = snapshot.linked_trips(frame)
+    trips, carry, excluded = _rides(frame, linked, day)
     stop = datetime.combine(day + timedelta(days=1), time(), KST)
     returns = sum(t.end < stop for group in (carry, trips) for t in group)
     # 다음 자정에 정확히 반납하는 건도 다음 날 첫 사건이다.
-    outgoing = int(
-        frame.end.ge((day - EPOCH).days * DAY + DAY)
-        .loc[frame.origin.isin(points.index) & frame.destination.isin(points.index)]
-        .sum()
-    )
+    outgoing = int(frame.loc[linked, "end"].ge((day - EPOCH).days * DAY + DAY).sum())
     if len(carry) + len(trips) != returns + outgoing:
         raise ValueError("타슈 운행의 자정 경계 수량이 일치하지 않습니다.")
     return {
