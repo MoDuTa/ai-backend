@@ -34,21 +34,23 @@ class RewardTerms:
     covered_station_minutes: float = 0
 
     def score(
-        self, *, include_imbalance: bool = True, cost_scale: float = 1.0
+        self,
+        *,
+        include_imbalance: bool = True,
+        cost_scale: float = 1.0,
+        weights=REWARD_WEIGHTS,
     ) -> float:
         cost = (
-            REWARD_WEIGHTS["approved_points"] * self.approved_points
-            + REWARD_WEIGHTS["distance_km"] * self.distance_km
-            + REWARD_WEIGHTS["detour_minutes"] * self.detour_minutes
+            weights["approved_points"] * self.approved_points
+            + weights["distance_km"] * self.distance_km
+            + weights["detour_minutes"] * self.detour_minutes
         )
         imbalance = (
-            REWARD_WEIGHTS["imbalance_minutes"] * self.imbalance_minutes
+            weights["imbalance_minutes"] * self.imbalance_minutes
             if include_imbalance
             else 0
         )
-        return -(
-            REWARD_WEIGHTS["failures"] * self.failures + imbalance + cost_scale * cost
-        )
+        return -(weights["failures"] * self.failures + imbalance + cost_scale * cost)
 
     @classmethod
     def total(cls, rows: Iterable["RewardTerms"]) -> "RewardTerms":

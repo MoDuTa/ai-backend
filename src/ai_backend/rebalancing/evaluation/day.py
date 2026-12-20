@@ -18,6 +18,7 @@ from ..engine import (
 )
 from ..engine.core import STEP, planning_period
 from ..engine.inventory import cumulative_net
+from ..engine.rewards import REWARD_WEIGHTS
 from .dispatch import schedule_visits
 
 STEPS = timedelta(days=1) // STEP
@@ -42,24 +43,28 @@ def _attempts(outcomes: Counter) -> dict:
     }
 
 
-def _scores(terms: RewardTerms) -> dict:
+def _scores(terms: RewardTerms, weights) -> dict:
     return {
         **asdict(terms),
-        "score": terms.score(),
-        "without_imbalance": terms.score(include_imbalance=False),
-        "half_cost": terms.score(cost_scale=0.5),
-        "double_cost": terms.score(cost_scale=2),
+        "score": terms.score(weights=weights),
+        "without_imbalance": terms.score(include_imbalance=False, weights=weights),
+        "half_cost": terms.score(cost_scale=0.5, weights=weights),
+        "double_cost": terms.score(cost_scale=2, weights=weights),
     }
 
 
-def _reward_report(steps: list[StepReward], failures: Counter, mock: bool) -> dict:
+def _reward_report(
+    steps: list[StepReward], failures: Counter, mock: bool, weights
+) -> dict:
     # 하루 동안 센터 소속은 고정된다. 소속이 없는 지점도 서울 합계에 포함한다.
     return {
-        "seoul": _scores(RewardTerms.total(step.seoul for step in steps)),
+        "seoul": _scores(RewardTerms.total(step.seoul for step in steps), weights),
         "by_center": [
             {
                 "center_id": key,
-                **_scores(RewardTerms.total(step.by_center[key] for step in steps)),
+                **_scores(
+                    RewardTerms.total(step.by_center[key] for step in steps), weights
+                ),
             }
             for key in steps[0].by_center
         ],
@@ -78,6 +83,7 @@ def run_day(
     progress: Callable[[int], None] | None = None,
     include_stations: bool = False,
     on_step: Callable | None = None,
+    weights=REWARD_WEIGHTS,
 ) -> dict:
     """초기 상태와 집계값만 보관하고 단계별 대형 스냅샷은 누적하지 않는다."""
     start = engine.snapshot
@@ -230,7 +236,7 @@ def run_day(
         "scenario": "mock_dispatch" if mock else "no_truck",
         **({"station_attempts": attempts} if include_stations else {}),
         "steps": STEPS,
-        "reward": _reward_report(reward_steps, station_failures, mock),
+        "reward": _reward_report(reward_steps, station_failures, mock, weights),
         "stations": len(start.stations),
         "centers": len(start.centers),
         "trucks": sum(c.active_trucks or 0 for c in start.centers),

@@ -1,4 +1,4 @@
-"""합성 센터별로 차량 한 대를 배정해 경로와 실제 처리 결과를 비교한다."""
+"""합성 센터별로 차량을 배정해 경로와 실제 처리 결과를 비교한다."""
 
 from collections import Counter, defaultdict
 from dataclasses import asdict, replace
@@ -9,14 +9,15 @@ import ortools
 
 from ..contracts import DemandPredictor
 from ..engine import CitizenResponse, MileageLimits
-from ..fieldops.routing import Truck, units
+from ..experiment_settings import DEFAULT_EXPERIMENT
+from ..fieldops.routing import CAPACITY, RoutingSettings, Truck, units
 from ..fieldops.vehicles import VehicleFleet
 from ..policies import ForecastMileage, NoMileage
 from .day import STEPS, run_day
 from .dispatch import mock_network
 
 
-def routed_engine(data, predictor, **components):
+def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **components):
     """하루 평가와 학습 환경의 초기 차량·차고지 조건을 동일하게 구성한다."""
     points = defaultdict(list)
     for station in data.initial.stations:
@@ -26,8 +27,22 @@ def routed_engine(data, predictor, **components):
         key: (mean(p[0] for p in rows), mean(p[1] for p in rows))
         for key, rows in points.items()
     }
-    trucks = [Truck(f"{key}-truck", key, point) for key, point in depots.items()]
-    fleet = VehicleFleet(trucks, depots, data.locations)
+    count = experiment.trucks_per_center
+    if count != 1:
+        centers = tuple(
+            replace(c, active_trucks=count, free_slots=count * CAPACITY)
+            for c in data.initial.centers
+        )
+        data = replace(data, initial=replace(data.initial, centers=centers))
+    trucks = [
+        Truck(f"{key}-truck" if i == 1 else f"{key}-truck-{i}", key, point)
+        for key, point in depots.items()
+        for i in range(1, count + 1)
+    ]
+    settings = RoutingSettings(
+        speed_kmh=experiment.speed_kmh, service_seconds=experiment.service_seconds
+    )
+    fleet = VehicleFleet(trucks, depots, data.locations, settings)
     engine = data.engine(predictor=predictor, vehicles=fleet, **components)
     return engine, fleet
 

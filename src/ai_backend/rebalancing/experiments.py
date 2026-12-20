@@ -9,15 +9,19 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .engine.mileage import experiment_limits
-from .engine.rewards import REWARD_WEIGHTS
 from .evaluation.comparison import compare, summarize_case
 from .evaluation.scenarios import run_cases
 from .evaluation.supervised import ModelCSource, digest
+from .experiment_settings import Experiment
 from .regions import SEOUL, get_region
 
 
 def _check_pair(e, f, days):
     left, right = e["spec"], f["spec"]
+    if Experiment(**left.get("experiment", {})) != Experiment(
+        **right.get("experiment", {})
+    ):
+        raise ValueError("E·F 트럭 조건 또는 보상 가중치가 다릅니다.")
     if left["policy"]["policy"] != "E" or right["policy"]["policy"] != "F":
         raise ValueError("마일리지 E와 공동 정책 F 순서로 선택하세요.")
     for key in (
@@ -62,6 +66,7 @@ def _policies(ids_e, ids_f, days, *, region, frozen=None):
         if seed in pairs:
             raise ValueError("중복된 학습 시드입니다.")
         identity = (
+            spec.get("experiment", {}),
             spec["inputs"],
             spec["holidays"],
             spec["code_sha256"],
@@ -125,6 +130,15 @@ def run_batch(
     check_unused(days, region)
     pinned = {} if _trial is None else {"frozen": _trial.steps}
     pairs, records = _policies(ids_e, ids_f, days, region=region, **pinned)
+    spec = next(iter(records.values()))["E"]["spec"]
+    experiment = Experiment(**spec.get("experiment", {}))
+    training = spec["inputs"]["days"]
+    # 이전 일괄 기록은 학습 날짜 목록만 저장했고 시민 반응은 기본값이었다.
+    intercept = (
+        next(iter(training.values())).get("citizen_intercept", -1.5)
+        if isinstance(training, dict)
+        else -1.5
+    )
     code_hash = _code_hash()
     training_start = min(next(iter(records.values()))["E"]["spec"]["inputs"]["days"])
     root = area.directory("experiments")
@@ -168,6 +182,8 @@ def run_batch(
                         e,
                         f,
                         centers=area.centers,
+                        experiment=experiment,
+                        intercept=intercept,
                         seed=seed,
                         limits=limits,
                         log=log,
@@ -192,7 +208,8 @@ def run_batch(
             policies=records,
             average_version=inputs.average_version,
             code_sha256=code_hash,
-            rewards=dict(REWARD_WEIGHTS),
+            rewards=experiment.weights,
+            citizen_intercept=intercept,
             daily_budget=budget,
             model_c=source.metadata,
             features=source.months,

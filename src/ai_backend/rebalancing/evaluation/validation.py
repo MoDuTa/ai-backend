@@ -11,6 +11,7 @@ import ortools
 
 from ..engine import CitizenResponse
 from ..engine.mileage import DEFAULT_DAILY_BUDGET, experiment_limits
+from ..experiment_settings import DEFAULT_EXPERIMENT, Experiment
 from ..policies import ForecastMileage, NoMileage
 from ..regions import SEOUL, get_region
 from ..version import code_hash
@@ -32,6 +33,7 @@ class Settings:
     intercept: float = -1.5
     budget: int = DEFAULT_DAILY_BUDGET
     region: str = SEOUL
+    experiment: Experiment = DEFAULT_EXPERIMENT
 
     def __post_init__(self):
         area = get_region(self.region)
@@ -60,7 +62,11 @@ class Settings:
             -1.5,
             DEFAULT_DAILY_BUDGET,
         )
-        return f"사용자 설정 ({self.preset} 기반)" if changed else self.preset
+        return (
+            f"사용자 설정 ({self.preset} 기반)"
+            if changed or self.experiment != DEFAULT_EXPERIMENT
+            else self.preset
+        )
 
 
 def _policy(settings, checkpoint):
@@ -156,6 +162,7 @@ def validate_day(
             settings.minutes,
             CitizenResponse(settings.seed, settings.intercept),
             experiment_limits(settings.budget),
+            settings.experiment,
         )
         meta = {
             **asdict(settings),
@@ -196,6 +203,7 @@ def validate_day(
                 mock=False,
                 include_stations=True,
                 on_step=collect,
+                weights=settings.experiment.weights,
                 progress=lambda n: progress(f"{area.label} 전역 검증 {n}/144"),
             )
         report["policy_diagnostics"] = diagnostics.report()

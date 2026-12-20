@@ -6,6 +6,7 @@ from dataclasses import replace
 import ortools
 
 from ..engine import CitizenResponse, MileageLimits
+from ..experiment_settings import DEFAULT_EXPERIMENT
 from ..policies import ForecastMileage, NoMileage
 from .day import run_day
 from .dispatch import mock_network
@@ -30,7 +31,9 @@ def regional_presets(area):
     return PRESETS
 
 
-def scenario_engine(data, predictor, policy, minutes, response, limits):
+def scenario_engine(
+    data, predictor, policy, minutes, response, limits, experiment=DEFAULT_EXPERIMENT
+):
     """모든 시나리오에 같은 합성 권역을 적용한다. A에서도 센터별 지표를 유지한다."""
     common = {
         "response": response,
@@ -44,7 +47,9 @@ def scenario_engine(data, predictor, policy, minutes, response, limits):
         )
         baseline = replace(data, initial=replace(data.initial, centers=empty))
         return baseline.engine(predictor=predictor, **common), None
-    return routed_engine(data, predictor, midpoint_dispatch=minutes == 5, **common)
+    return routed_engine(
+        data, predictor, midpoint_dispatch=minutes == 5, experiment=experiment, **common
+    )
 
 
 def run_cases(
@@ -57,6 +62,8 @@ def run_cases(
     seed: int,
     limits: MileageLimits,
     centers=6,
+    experiment=DEFAULT_EXPERIMENT,
+    intercept=-1.5,
     log=print,
 ):
     if limits.city_daily is None or any(
@@ -83,11 +90,14 @@ def run_cases(
             predictors[predictor],
             policies[policy],
             minutes,
-            CitizenResponse(seed=seed),
+            CitizenResponse(seed=seed, intercept=intercept),
             limits,
+            experiment,
         )
         signatures[name] = engine.input_signature()
-        result = run_day(engine, mock=False, include_stations=True)
+        result = run_day(
+            engine, mock=False, include_stations=True, weights=experiment.weights
+        )
         result["scenario"] = name
         # 계획 수에는 10분 결정 시점에 남아 있던 방문만 들어간다.
         result["dispatch"]["planned_at_10min"] = result["dispatch"].pop("planned")

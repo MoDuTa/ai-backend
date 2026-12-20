@@ -12,7 +12,6 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
-from .engine.rewards import REWARD_WEIGHTS
 from .gym_env import RebalancingEnv, policy_spec
 from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy
@@ -159,7 +158,8 @@ class CheckpointRun:
             "seed": seed,
             "ppo": asdict(settings),
             "policy": env.policy_spec(),
-            "rewards": dict(REWARD_WEIGHTS),
+            "rewards": env.experiment.weights,
+            "experiment": asdict(env.experiment),
             "holidays": sorted(d.isoformat() for d in env.holidays),
             "inputs": env.training_inputs(),
         }

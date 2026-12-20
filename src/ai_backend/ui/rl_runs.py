@@ -7,10 +7,12 @@ from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
 
+from ai_backend.rebalancing.engine import CitizenResponse
 from ai_backend.rebalancing.engine.mileage import (
     DEFAULT_DAILY_BUDGET,
     experiment_limits,
 )
+from ai_backend.rebalancing.experiment_settings import DEFAULT_EXPERIMENT, Experiment
 from ai_backend.rebalancing.regions import SEOUL, get_region
 
 
@@ -27,6 +29,8 @@ class RunRequest:
     budget: int = DEFAULT_DAILY_BUDGET
     model_id: str | None = None
     models_dir: Path = Path("data/models")
+    intercept: float = -1.5
+    experiment: Experiment = DEFAULT_EXPERIMENT
 
     def __post_init__(self):
         area = get_region(self.region)
@@ -34,6 +38,7 @@ class RunRequest:
         if area.mileage_only and self.policy != "E":
             raise ValueError(f"{area.label}은 마일리지 정책 E만 지원합니다.")
         experiment_limits(self.budget)
+        CitizenResponse(self.seed, self.intercept)
         if self.model_id is not None and not re.fullmatch(
             r"model-[0-9a-f]{64}", self.model_id
         ):
@@ -91,6 +96,14 @@ class SavedRun:
             else "일 예산 미설정 · 이전 학습"
         )
 
+    @property
+    def experiment(self):
+        return Experiment(**self.spec.get("experiment", {}))
+
+    @property
+    def intercept(self):
+        return self.spec["inputs"]["days"][self.days[0]].get("citizen_intercept", -1.5)
+
     def request(self, target: int, *, models_dir=Path("data/models")) -> RunRequest:
         if self.budget is None:
             raise ValueError(
@@ -110,6 +123,8 @@ class SavedRun:
             if self.spec["predictor_version"].startswith("model-c:")
             else None,
             models_dir,
+            self.intercept,
+            self.experiment,
         )
         if (
             self.days != [d.isoformat() for d in request.days]

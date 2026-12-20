@@ -74,6 +74,12 @@ def compare_replays(left, right, region=SEOUL):
         raise ValueError("서로 다른 두 기록을 선택하세요.")
     a, b = read_replay(left, region), read_replay(right, region)
     first, second = a[0], b[0]
+    from ..experiment_settings import Experiment
+
+    if Experiment(**first.get("experiment", {})) != Experiment(
+        **second.get("experiment", {})
+    ):
+        raise ValueError("차량 조건과 보상 가중치가 같은 두 기록을 선택하세요.")
     if any(first[k] != second[k] for k in ("day", "seed", "intercept", "budget")):
         raise ValueError("날짜·시민 시드·반응 강도·예산이 같은 기록을 선택하세요.")
     if get_region(region).mileage_only and any(

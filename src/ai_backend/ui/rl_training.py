@@ -202,7 +202,8 @@ def _train(drive, request, report, stop, store):
         return routed_engine(
             data,
             forecast,
-            response=CitizenResponse(seed=seed),
+            response=CitizenResponse(seed=seed, intercept=request.intercept),
+            experiment=request.experiment,
             mileage_seed=seed,
             mileage_limits=limits,
         )[0]
@@ -259,7 +260,7 @@ def _train(drive, request, report, stop, store):
         saved_steps = collected
         report(
             saved=saved_steps,
-            mean_reward=row.seoul.score() / row.steps,
+            mean_reward=row.seoul.score(weights=request.experiment.weights) / row.steps,
             loss=row.policy_loss,
         )
         if stop.is_set() and saved_steps < request.steps:
@@ -269,7 +270,13 @@ def _train(drive, request, report, stop, store):
     original = torch.get_num_threads()
     try:
         torch.set_num_threads(2)
-        with Monitor(days, layout, build, space=ActionSpace(request.policy)) as env:
+        with Monitor(
+            days,
+            layout,
+            build,
+            space=ActionSpace(request.policy),
+            experiment=request.experiment,
+        ) as env:
             train(
                 env,
                 steps=request.steps,

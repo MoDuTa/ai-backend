@@ -10,6 +10,7 @@ import numpy as np
 
 from .engine import SimulationEngine
 from .engine.core import STEP
+from .experiment_settings import DEFAULT_EXPERIMENT, Experiment
 from .fieldops.workload import TruckWork
 from .joint_policy import ActionSpace
 from .observations import (
@@ -47,6 +48,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         space: ActionSpace = ActionSpace.JOINT,
         holidays: Collection[date] = (),
         max_steps: int = DAY_STEPS,
+        experiment: Experiment = DEFAULT_EXPERIMENT,
     ):
         super().__init__()
         if not days or any(type(day) is not date for day in days):
@@ -61,6 +63,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self._make_engine = make_engine
         self.holidays = frozenset(holidays)
         self._max_steps = max_steps
+        self.experiment = experiment
         self._city: CityObservation | None = None
         self._engine: SimulationEngine | None = None
         n = len(layout.station_ids)
@@ -179,7 +182,13 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         }
         if not truncated:
             self._city = city
-        return observation, result.reward.seoul.score(), terminated, truncated, info
+        return (
+            observation,
+            result.reward.seoul.score(weights=self.experiment.weights),
+            terminated,
+            truncated,
+            info,
+        )
 
     def close(self) -> None:
         self._engine = self._city = None

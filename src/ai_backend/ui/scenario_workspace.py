@@ -13,6 +13,7 @@ from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
 from ai_backend.rebalancing.regions import get_region
 
 from . import rl_runs, rl_training
+from .experiment_settings import ExperimentPanel, describe, response_field
 from .policy_diagnostics import show_diagnostics
 
 SLOTS = Lock()
@@ -69,6 +70,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             response.value,
             int(budget.value),
             region=region,
+            experiment=panel.read(),
         )
 
     def apply_preset():
@@ -76,8 +78,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
         predictor.set_value(source)
         interval.set_value(minutes)
         interval.set_enabled(not area.mileage_only and kind != "F")
-        budget.set_value(DEFAULT_DAILY_BUDGET)
-        response.set_value(-1.5)
+        # 시나리오만 바꿔 비교할 때 시민 반응과 예산을 유지한다.
         policy.set_visibility(kind in ("E", "F"))
         update_policies()
         update_label()
@@ -137,7 +138,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 policies.clear()
                 for r in runs:
                     policies[r.run_id] = (
-                        f"{r.run_id} · {r.steps:,}단계 · 학습 {r.budget_label}",
+                        f"{r.run_id} · {r.steps:,}단계 · 학습 {r.budget_label} · {describe(r.experiment, r.intercept)}",
                         r.policy,
                         (r.run_id, r.steps, r.checksum),
                     )
@@ -249,14 +250,11 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             interval = ui.select(
                 {0: "사용 안 함", 10: "10분", 5: "5분"}, value=0, label="FieldOps 배차"
             ).classes("w-36")
-            response = ui.select(
-                {-2.5: "낮음 (−2.5)", -1.5: "기본 (−1.5)", -0.5: "높음 (−0.5)"},
-                value=-1.5,
-                label="시민 반응 강도",
-            ).classes("w-40")
+            response = response_field()
             budget = ui.number(
                 "하루 예산 (P)", value=DEFAULT_DAILY_BUDGET, min=0, precision=0
             ).classes("w-36")
+        panel = ExperimentPanel()
         model = ui.select({}, label="120분 모델 C · 고정 피처").classes("w-full")
         policy = ui.select({}, label="저장 정책 · 로컬 체크포인트").classes("w-full")
         with ui.row().classes("w-full items-center"):
@@ -280,7 +278,15 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             "저장된 결과는 Drive 연결 없이 하루 재생 지도에서 열립니다. 새 검증은 기존 결과를 덮어쓰지 않습니다."
         ).classes("subtle")
     preset.on_value_change(apply_preset)
-    for control in (day, seed, predictor, interval, response, budget):
+    for control in (
+        day,
+        seed,
+        predictor,
+        interval,
+        response,
+        budget,
+        *panel.controls.values(),
+    ):
         control.on_value_change(update_label)
     apply_preset()
     try:

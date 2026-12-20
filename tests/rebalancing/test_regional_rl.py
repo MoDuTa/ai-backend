@@ -104,6 +104,39 @@ def city(tmp_path, monkeypatch):
     return region
 
 
+def test_experiment_reaches_vehicles_rewards_and_saved_comparison(city, tmp_path):
+    from ai_backend.rebalancing.engine.rewards import RewardTerms
+    from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
+    from ai_backend.rebalancing.experiment_settings import Experiment
+
+    exp = Experiment(trucks_per_center=2, speed_kmh=18, service_seconds=45, failures=9)
+    assert RewardTerms(failures=2).score(weights=exp.weights) == -18
+
+    def run(settings):
+        return validation.validate_day(
+            tmp_path,
+            validation.Settings(
+                "B", DAY, "average", 10, region=CITY, experiment=settings
+            ),
+        )
+
+    key = run(exp)
+    meta, report, _, _ = recording.read_replay(key, CITY)
+    assert meta["signature"]["routes"]["routing"]["speed_kmh"] == 18
+    assert meta["experiment"]["service_seconds"] == 45
+    assert report["trucks"] == 2
+    with pytest.raises(ValueError, match="보상 가중치"):
+        compare_replays(key, run(Experiment()), CITY)
+    for invalid in [
+        {"trucks_per_center": 0},
+        {"speed_kmh": float("inf")},
+        {"service_seconds": -1},
+        {"failures": -1},
+    ]:
+        with pytest.raises(ValueError):
+            Experiment(**invalid)
+
+
 def test_local_day_and_replay_are_scoped(city, tmp_path):
     key = validation.validate_day(
         tmp_path, validation.Settings("A", DAY, "average", 0, region=CITY)

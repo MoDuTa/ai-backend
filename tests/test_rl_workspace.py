@@ -223,7 +223,12 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     settings = mileage_training.PPOSettings(rollout_steps=2, batch_size=2, epochs=1)
     monkeypatch.setattr(mileage_training, "PPOSettings", lambda **kwargs: settings)
     budget = 0 if policy == "E" else 150
-    request = RunRequest("trial", policy, DAY, DAY, 42, 4, budget=budget)
+    from ai_backend.rebalancing.experiment_settings import Experiment
+
+    exp = Experiment(trucks_per_center=2, speed_kmh=17, service_seconds=40, failures=7)
+    request = RunRequest(
+        "trial", policy, DAY, DAY, 42, 4, budget=budget, intercept=-0.5, experiment=exp
+    )
     log = []
 
     def report(**row):
@@ -235,6 +240,8 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
         rl_training.train_region(tmp_path, request, report, stop)
     [saved], errors = list_runs()
     assert saved.steps == 2 and not errors
+    assert saved.request(4).experiment == exp and saved.request(4).intercept == -0.5
+    assert saved.spec["rewards"]["failures"] == 7
     assert saved.budget == saved.request(4).budget == budget
     assert log[-2]["remaining"] == budget
     assert saved.spec["inputs"]["days"][str(DAY)]["limits"]["show_available"]

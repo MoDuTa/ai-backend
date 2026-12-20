@@ -9,6 +9,7 @@ from nicegui import run, ui
 from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
 from ai_backend.rebalancing.regions import SEOUL, get_region, supported
 
+from .experiment_settings import LABELS, ExperimentPanel, describe, response_field
 from .rl_runs import RunRequest, SavedRun, list_runs, prediction_models
 from .rl_training import INSTALL, available
 from .training_job import JOB_BUSY_MESSAGE
@@ -64,6 +65,10 @@ def _details(saved: SavedRun):
         f"학습률 {spec['ppo']['learning_rate']}  ·  예측기 {spec['predictor_version']}  ·  센터 {spec['mapping_version']}"
     ).classes("subtle")
     ui.label(saved.budget_label).classes("subtle")
+    ui.label(describe(saved.experiment, saved.intercept)).classes("subtle")
+    ui.label(
+        "감점 · " + " · ".join(f"{LABELS[k]} {v:g}" for k, v in spec["rewards"].items())
+    ).classes("subtle")
     if spec.get("assumptions"):
         ui.label(spec["assumptions"]).classes("subtle")
     with ui.expansion("실행 ID와 판본 확인", icon="fingerprint").classes("w-full"):
@@ -144,6 +149,8 @@ def rl_workspace(
                     budget=_integer(budget.value),
                     model_id=None if predictor.value == "average" else predictor.value,
                     models_dir=models_dir,
+                    intercept=response.value,
+                    experiment=panel.read(),
                 )
         except (ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
@@ -239,7 +246,19 @@ def rl_workspace(
             displayed_region = region
             predictor.set_options({"average": "과거 평균"}, value="average")
             day = "2026-05-04" if area.mileage_only else "2025-02-12"
-            values = drafts.get(region, ("E", day, day, 42, 288, DEFAULT_DAILY_BUDGET))
+            values = drafts.get(
+                region,
+                (
+                    "E",
+                    day,
+                    day,
+                    42,
+                    288,
+                    DEFAULT_DAILY_BUDGET,
+                    -1.5,
+                    *panel.defaults.values(),
+                ),
+            )
             policy.set_options(
                 {"E": POLICIES["E"]} if area.mileage_only else POLICIES, value=values[0]
             )
@@ -253,7 +272,7 @@ def rl_workspace(
             assumptions.set_text(area.assumptions)
             assumptions.set_visibility(bool(area.assumptions))
             forecast_hint.set_text(
-                f"모의 센터 {area.centers}곳 · 센터별 트럭 1대 · 정책 관측에 공휴일 미반영"
+                f"모의 센터 {area.centers}곳 · 정책 관측에 공휴일 미반영"
             )
             last_status = last_saved = None
             runs.clear()
@@ -383,7 +402,18 @@ def rl_workspace(
                     budget = ui.number(
                         "도시 일 예산 (P)", value=DEFAULT_DAILY_BUDGET, min=0, step=1
                     ).props("outlined dense")
-                fields = (policy, first, last, seed, steps, budget)
+                    response = response_field()
+                panel = ExperimentPanel()
+                fields = (
+                    policy,
+                    first,
+                    last,
+                    seed,
+                    steps,
+                    budget,
+                    response,
+                    *panel.controls.values(),
+                )
                 ui.label(
                     "모든 센터가 일 예산을 공유합니다. 잔액이 100P 미만이면 새 지급 제안을 멈춥니다. "
                     "기본 30,000P는 100P씩 300건을 지급할 수 있는 실험값입니다."
