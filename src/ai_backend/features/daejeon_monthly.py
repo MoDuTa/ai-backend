@@ -163,7 +163,12 @@ def augmentation_available(root, month, base, *, boundary=None):
     if not base.is_file() or not base.with_name("manifest.json").is_file():
         return False
     path = source_path(root, "rentals", month)
-    receipt = FileStore(root).checked(path.with_name("manifest.json"))
+    receipt = FileStore(root).checked(
+        path.with_name("manifest.json"),
+        f"대전 {month} 10분 실적 명세에 연결 경로를 사용할 수 없습니다. "
+        "rental_10min 경로에 실제 폴더를 사용하고 실적과 같은 판본의 "
+        "manifest.json을 실제 파일로 복원한 뒤 다시 시도하세요.",
+    )
     if not path.is_file() or not receipt.is_file():
         return False
     expected = (boundary or root.resolve(strict=True)) / receipt.relative_to(root)

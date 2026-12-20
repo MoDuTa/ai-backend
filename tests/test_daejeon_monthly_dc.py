@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from zipfile import ZipFile
@@ -569,6 +570,21 @@ def test_daejeon_neighbor_checkboxes(all_maps, heights, tmp_path):
     asyncio.run(view())
 
 
+@contextmanager
+def linked_rental_manifest(monkeypatch, receipt):
+    # Windows에서 링크 생성 권한 없이도 같은 Drive 내부로 연결된 명세를 재현한다.
+    other = receipt.with_name("original.json")
+    other.write_bytes(receipt.read_bytes())
+    resolve = Path.resolve
+
+    def redirected(path, *args, **kwargs):
+        return resolve(other if path == receipt else path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", redirected)
+        yield
+
+
 def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     from ai_backend.training.model_c_data import (
         feature_columns,
@@ -697,6 +713,23 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     trips.touch()
     meta(trips.with_name("manifest.json"), range=["2025-03", MONTH])
     assert listed()[0].files == (replacement,)
+
+    # 10분 명세만 내부 링크이면 증강 후보를 제외하되 고정된 사전 생성본은 유지한다.
+    with linked_rental_manifest(monkeypatch, trips.with_name("manifest.json")):
+        assert listed()[0].files == (prebuilt,)
+        auto = find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon)
+        assert "rentals" not in auto.files
+        assert "manifest.json을 실제 파일로 복원" in auto.custom_errors["rentals"]
+        pinned = find_month_inputs(
+            drive, MONTH, region="daejeon", horizon=horizon, target_mode="prebuilt"
+        )
+        assert pinned.files["rentals"][0] == prebuilt
+        for minutes in (30, 60):
+            short = find_month_inputs(
+                drive, MONTH, region="daejeon", horizon=PredictionHorizon(minutes)
+            )
+            assert short.files["rentals"][0] == replacement
+    assert listed()[0].files == (replacement,)
     from ai_backend.preprocessing.publication import PENDING
     from ai_backend.preprocessing.tashu_10min import INTERNAL
 
@@ -786,7 +819,7 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("policy", ["A", "B", "C"])
 @pytest.mark.parametrize("last", ["2025-04", "2025-05"])
-def test_extended_receipt_only_reuses_unchanged_months(drive, tmp_path, policy, last):
+def test_extended_receipt_only_reuses_unchanged_months(drive, tmp_path, policy, last, monkeypatch):
     from ai_backend.preprocessing.tashu_10min import INTERNAL
 
     trips = source_path(drive, "rentals", MONTH).parent
@@ -833,6 +866,14 @@ def test_extended_receipt_only_reuses_unchanged_months(drive, tmp_path, policy, 
                            horizon=PredictionHorizon(120))
     plan.generate(MONTH)
     dataset_id = plan.verify(MONTH)
+    if policy == "A" and last == MONTH:
+        with (
+            linked_rental_manifest(monkeypatch, receipt),
+            pytest.raises(ValueError, match="10분 실적 명세.*manifest.json을 실제 파일로 복원"),
+        ):
+            plan.generate(MONTH)
+        assert plan.generate(MONTH) is None
+        assert plan.verify(MONTH) == dataset_id
     publish("2025-06", [("2025-06-01", "2025-06-02")])
     if last == MONTH:
         # 5월이 추가되면 4월 말의 다음 달 실적 범위가 달라진다.
