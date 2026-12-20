@@ -24,7 +24,7 @@ from ai_backend.preprocessing.daejeon_dc_mapping import BASIS, CASE, MIN_HOURS
 from ai_backend.preprocessing.daejeon_srtm import STATION_META, STATIONS
 from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.seoul_srtm import PRODUCT, RAW
-from ai_backend.storage.filesystem import FileStore
+from ai_backend.storage.filesystem import CheckedFile, FileStore
 from ai_backend.storage.inputs import input_path
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
@@ -35,10 +35,10 @@ def source_path(root, key, month):
     return input_path(root, pattern.replace("????-??", month).format(month=month))
 
 
-def manifest(path):
+def manifest(path, *, snapshot=None):
     if (path.parent / PENDING).exists():
         raise ValueError("대전 정제 결과를 게시 중입니다. 완료 후 다시 확인하세요.")
-    info = read_report(path, preserve_io=True)
+    info = read_report(snapshot or path, preserve_io=True)
     if info.get("region") != DAEJEON:
         raise ValueError(
             f"대전 자료의 지역과 manifest를 확인하세요. {path.parent.name}"
@@ -156,7 +156,7 @@ def recorded_months(period, last):
     return (period,)
 
 
-def augmentation_available(root, month, base):
+def augmentation_available(root, month, base, *, boundary=None):
     """60분 정답과 월 경계까지 필요한 실적이 모두 있어야 증강할 수 있다."""
     import pandas as pd
 
@@ -166,7 +166,9 @@ def augmentation_available(root, month, base):
     receipt = FileStore(root).checked(path.with_name("manifest.json"))
     if not path.is_file() or not receipt.is_file():
         return False
-    first, last = map(pd.Period, manifest(receipt)["range"])
+    expected = (boundary or root.resolve(strict=True)) / receipt.relative_to(root)
+    snapshot = CheckedFile.capture(receipt, expected)
+    first, last = map(pd.Period, manifest(receipt, snapshot=snapshot)["range"])
     period = pd.Period(month)
     return first < period <= last and all(
         path.with_name(f"{m}.parquet").is_file() for m in recorded_months(period, last)

@@ -17,6 +17,7 @@ from ai_backend.features.regions import (
     region_root,
 )
 from ai_backend.features.sharing_policy import restricted_directory, restricted_file
+from ai_backend.storage.filesystem import CheckedFile
 
 SUPPORTED_SUFFIXES = {".zip", ".csv", ".parquet", ".xlsx", ".json", ".gz", ".xml"}
 
@@ -96,11 +97,17 @@ class FileIndex:
             raise ValueError("탐색 도중 등록 자료의 실제 경로가 변경됐습니다.")
         return path
 
-    def checked_files(self, root: Path, paths: set[Path]) -> Iterator[Path]:
+    def checked_files(
+        self, root: Path, paths: set[Path], snapshots: dict[Path, CheckedFile] | None = None
+    ) -> Iterator[Path]:
         # 등록 자료의 수록 기간을 읽기 전에 탐색 당시와 같은 경로인지 확인한다.
         for path in paths:
             try:
-                yield self.checked(root, path)
+                if snapshots is not None:
+                    snapshots[path] = CheckedFile.capture(path, self.boundary / path.relative_to(root))
+                else:
+                    self.checked(root, path)
+                yield path
             except (OSError, ValueError):
                 self.incomplete = True
                 self.discovered.pop(path, None)  # 미등록 자료로 다시 노출하지 않는다.

@@ -55,7 +55,8 @@ from ai_backend.features.registry import (
 from ai_backend.preprocessing.inventory_hourly import (
     SOURCE_COLUMNS as INVENTORY_COLUMNS,
 )
-from ai_backend.preprocessing.station_event_map import input_events, iso_day
+from ai_backend.preprocessing.station_event_map import iso_day, parse_events
+from ai_backend.storage.filesystem import CheckedFile
 from ai_backend.storage.inputs import input_key
 from ai_backend.training.prediction_horizons import (
     DEFAULT_HORIZON,
@@ -129,14 +130,14 @@ def file_period(path: Path) -> tuple[date, date] | None:
     return None
 
 
-def _inventory_period(files: tuple[Path, ...], coverage: str) -> str:
+def _inventory_period(files: tuple[Path, ...], coverage: str, snapshots) -> str:
     spans = set()
     if coverage == "observed-hours":
         # 동일한 표가 두 형식으로 있으면 시각 열만 읽는 Parquet을 우선한다.
         files = tuple(path for path in files if path.suffix == ".parquet") or files
     for path in files:
         if coverage == "observed-hours":
-            spans.update(_file_spans(path, coverage))
+            spans.update(_file_spans(snapshots[path], coverage))
         elif path.suffix == ".csv":
             match = re.fullmatch(
                 r"seoul_bike_inventory_hourly_(\d{10})_(\d{10})", path.stem
@@ -174,48 +175,49 @@ def _period_window() -> int:
     return int(monotonic() // 300)
 
 
-def _file_spans(path: Path, coverage: str):
-    # 목록에 표시할 기간만 캐시한다. 원본 내용, 학습 입력 및 체크섬은 캐시하지 않는다.
-    stat = path.stat()
-    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    return _cached_spans(path.absolute(), coverage, version, _period_window())
+def _file_spans(snapshot: CheckedFile, coverage: str):
+    return _cached_spans(snapshot, coverage, _period_window())
 
 
 @lru_cache(maxsize=2048)
-def _cached_spans(path: Path, coverage: str, version: tuple, window: int):
-    """동일한 파일 정보로 교체된 경우도 최대 5분 동안만 표시값을 재사용한다."""
+def _cached_spans(snapshot: CheckedFile, coverage: str, window: int):
+    """완전히 읽고 판본을 재확인한 기간만 최대 5분간 재사용한다."""
+    with snapshot.open() as stream:
+        return _read_spans(stream, snapshot.path.suffix, coverage)
+
+
+def _read_spans(stream, suffix, coverage):
     if coverage == "observed-hours":
-        if path.suffix == ".parquet":
-            column = pq.read_table(path, columns=["observed_at_kst"]).column(0)
+        if suffix == ".parquet":
+            column = pq.read_table(stream, columns=["observed_at_kst"]).column(0)
             hours = pc.unique(column).to_pylist()
         else:
-            with path.open(encoding="utf-8-sig", newline="") as stream:
-                values = {row["observed_at_kst"] for row in csv.DictReader(stream)}
+            with io.TextIOWrapper(stream, encoding="utf-8-sig", newline="") as text:
+                values = {row["observed_at_kst"] for row in csv.DictReader(text)}
             hours = [datetime.fromisoformat(value) for value in values]
         # 중간에 수집이 끊긴 시각을 구분한다.
         return tuple((hour, hour) for hour in hours)
 
     values = set()
     if coverage == "metro-event-start":
-        with path.open("rb") as stream:
-            for _, node in ET.iterparse(stream):
-                if node.tag == "item":
-                    values.add(node.findtext("SDate"))
-                    node.clear()
+        for _, node in ET.iterparse(stream):
+            if node.tag == "item":
+                values.add(node.findtext("SDate"))
+                node.clear()
     elif coverage == "event-start":
-        values.update(iso_day(row["시작일"]) for row in input_events(path))
+        values.update(iso_day(row["시작일"]) for row in parse_events(stream.read()))
     elif coverage == "publication":
-        with path.open(encoding="utf-8-sig", newline="") as stream:
-            values.update(date.fromisoformat(row["portal_modified_date"]) for row in csv.DictReader(stream))
+        with io.TextIOWrapper(stream, encoding="utf-8-sig", newline="") as text:
+            values.update(date.fromisoformat(row["portal_modified_date"]) for row in csv.DictReader(text))
     else:
         kind, column = coverage.split(":", 1)
         if kind in {"csv-dates", "csv-dates-cp949"}:
             encoding = "cp949" if kind == "csv-dates-cp949" else "utf-8-sig"
-            with path.open(encoding=encoding, newline="") as stream:
+            with io.TextIOWrapper(stream, encoding=encoding, newline="") as text:
                 fields = column.split(",")
-                values.update(row[key] for row in csv.DictReader(stream) for key in fields)
+                values.update(row[key] for row in csv.DictReader(text) for key in fields)
         else:
-            with pq.ParquetFile(path) as pf:
+            with pq.ParquetFile(stream) as pf:
                 index = pf.schema.names.index(column)
                 for i in range(pf.num_row_groups):
                     stats = pf.metadata.row_group(i).column(index).statistics
@@ -228,10 +230,10 @@ def _cached_spans(path: Path, coverage: str, version: tuple, window: int):
     return ((min(start for start, _ in spans), max(end for _, end in spans)),)
 
 
-def _column_periods(files, coverage):
+def _column_periods(snapshots, coverage):
     periods = []
-    for path in files:
-        spans = _file_spans(path, coverage)
+    for snapshot in snapshots:
+        spans = _file_spans(snapshot, coverage)
         if spans is None:  # 일부 Parquet의 통계가 없으면 전체 기간을 단정하지 않는다.
             return []
         periods.extend(spans)
@@ -252,13 +254,17 @@ def _source_entry(
     for pattern in (source.pattern, *source.additional_patterns):
         key = input_key(root, _catalog_glob(pattern), layout=layout)
         matches.update(index.registered_files(root, region, key))
-    files = tuple(sorted(index.checked_files(root, matches)))
+    column_dates = source.coverage.startswith(
+        ("csv-dates:", "csv-dates-cp949:", "parquet-dates:")
+    ) or source.coverage in {"metro-event-start", "event-start", "publication"}
+    # 파일명으로 기간을 알 수 있는 자료는 추가 메타데이터 조회를 피한다.
+    snapshots = {} if column_dates or source.coverage == "observed-hours" else None
+    files = tuple(sorted(index.checked_files(root, matches, snapshots)))
     period_label = "기간 확인 불가" if files else "파일 없음"
     try:
-        if source.coverage.startswith(
-            ("csv-dates:", "csv-dates-cp949:", "parquet-dates:")
-        ) or source.coverage in {"metro-event-start", "event-start"}:
-            periods = _column_periods(files, source.coverage)
+        if column_dates:
+            selected = files[:1] if source.coverage == "publication" else files
+            periods = _column_periods([snapshots[p] for p in selected], source.coverage)
         elif source.coverage == "static":
             if files:
                 period_label = "공간 기준표"
@@ -268,7 +274,9 @@ def _source_entry(
             manifest = (
                 root / "regions/daejeon/processed/bike/rental_10min/manifest.json"
             )
-            report = read_report_strict(index.checked(root, manifest)) if files else {}
+            report = read_report_strict(
+                CheckedFile.capture(manifest, index.boundary / manifest.relative_to(root))
+            ) if files else {}
             members = report.get("sources", {})
             if not isinstance(members, dict) or any(
                 not isinstance(item, dict) or not isinstance(item.get("archive"), str)
@@ -298,10 +306,8 @@ def _source_entry(
                 if (span := _date_span(f"{path.parent.parent.name}-{path.parent.name}"))
             ]
         elif source.coverage in {"recent-inventory-files", "observed-hours"} and files:
-            period_label = _inventory_period(files, source.coverage) or period_label
+            period_label = _inventory_period(files, source.coverage, snapshots) or period_label
             periods = []
-        elif source.coverage == "publication":
-            periods = _column_periods(files[:1], source.coverage)
         elif source.coverage in {"annual", "weather-folders"}:
             years = {
                 int(path.parent.name)
@@ -602,7 +608,9 @@ def _daejeon_long_targets(root, catalog, horizon, known, index, layout):
         return [prebuilt, *other_entries]
     release = identity.parent.parent / "station_rekey_v1"
     try:
-        outputs = mapping(manifest(index.checked(root, release / "manifest.json")), "outputs")
+        receipt = release / "manifest.json"
+        snapshot = CheckedFile.capture(receipt, index.boundary / receipt.relative_to(root))
+        outputs = mapping(manifest(receipt, snapshot=snapshot), "outputs")
     except (OSError, ValueError, KeyError):
         # 보정본을 판별하지 못한 임시 목록을 다른 화면의 월 선택에 쓰지 않는다.
         index.incomplete = True
@@ -616,7 +624,7 @@ def _daejeon_long_targets(root, catalog, horizon, known, index, layout):
         if not MONTH_PATTERN.fullmatch(month):
             continue
         try:
-            if augmentation_available(root, month, path):
+            if augmentation_available(root, month, path, boundary=index.boundary):
                 active[month] = path
         except (OSError, ValueError, TypeError, KeyError):
             # 나머지 월과 사전 생성본은 보여 주고 다음 조회에서 명세를 다시 읽는다.

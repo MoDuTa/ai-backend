@@ -54,7 +54,10 @@ def tidy(value: str | None) -> str:
 
 
 def input_events(path: Path) -> list[dict]:
-    raw = path.read_bytes()
+    return parse_events(path.read_bytes())
+
+
+def parse_events(raw: bytes) -> list[dict]:
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:

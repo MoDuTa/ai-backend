@@ -70,15 +70,19 @@ def test_period_cache_invalidates_only_replaced_files(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ds, "monotonic", lambda: 1)
     monkeypatch.setattr(Path, "open", track)
-    first = ds._column_periods(paths, "csv-dates:date")
-    assert ds._column_periods(paths, "csv-dates:date") == first
+    def periods():
+        snapshots = [ds.CheckedFile.capture(p, p.resolve()) for p in paths]
+        return ds._column_periods(snapshots, "csv-dates:date")
+
+    first = periods()
+    assert periods() == first
     assert opened == list(paths)
     paths[1].write_text("date\n2025-01-01\n2025-02-01\n", encoding="utf-8")
     opened.clear()
-    assert str(ds._column_periods(paths, "csv-dates:date")[1][1]) == "2025-02-01"
+    assert str(periods()[1][1]) == "2025-02-01"
     assert opened == [paths[1]]
     monkeypatch.setattr(ds, "monotonic", lambda: 302)
-    ds._column_periods(paths, "csv-dates:date")
+    periods()
     assert opened[1:] == list(paths)
 
 
@@ -86,17 +90,87 @@ def test_period_read_failure_is_retried_and_hours_keep_gaps(tmp_path, monkeypatc
     from pathlib import Path
 
     from ai_backend.features.dataset_catalog import _inventory_period
+    from ai_backend.storage.filesystem import CheckedFile
 
     path = tmp_path / "hours.csv"
     path.write_text("observed_at_kst\n2025-01-01 00:00\n2025-01-01 02:00\n", encoding="utf-8")
+    snapshots = {path: CheckedFile.capture(path, path.resolve())}
     with monkeypatch.context() as m:
         def unavailable(*args, **kwargs):
             raise OSError("offline")
 
         m.setattr(Path, "open", unavailable)
         with pytest.raises(OSError):
-            _inventory_period((path,), "observed-hours")
-    assert "00:00 / 2025-01-01 02:00" in _inventory_period((path,), "observed-hours")
+            _inventory_period((path,), "observed-hours", snapshots)
+    assert "00:00 / 2025-01-01 02:00" in _inventory_period((path,), "observed-hours", snapshots)
+
+
+def test_period_rejects_other_handle_before_parsing_and_retries(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    from ai_backend.features import dataset_catalog as ds
+
+    root = tmp_path / "drive"
+    sample = root / "raw/weather/asos/sea_level_pressure/2025/OBS_ASOS_TIM_1.csv"
+    sample.parent.mkdir(parents=True)
+    sample.write_text("일시\n2025-01-01\n", encoding="cp949")
+    other = tmp_path / "other.csv"
+    other.write_text("일시\n2026-01-01\n", encoding="cp949")
+    # 경로 조회 결과와 크기·수정 시각이 같아도 다른 파일 핸들이면 거부한다.
+    os.utime(other, ns=(sample.stat().st_atime_ns, sample.stat().st_mtime_ns))
+    original_open = Path.open
+    original_read = ds._read_spans
+    parsed = []
+
+    def redirected(path, *args, **kwargs):
+        return original_open(other if path == sample else path, *args, **kwargs)
+
+    def track(stream, *args):
+        parsed.append(stream.name)
+        return original_read(stream, *args)
+
+    def read():
+        lookup = ds.CatalogLookup()
+        entries = list_datasets(root, tmp_path / "out", lookup=lookup)
+        return lookup.reused, next(e.period for e in entries if sample in e.files)
+
+    monkeypatch.setattr(ds, "_read_spans", track)
+    with monkeypatch.context() as m:
+        m.setattr(Path, "open", redirected)
+        assert read() == (False, "기간 확인 불가")
+        assert parsed == []
+    assert read() == (False, "2025-01-01 ~ 2025-01-01")
+    assert read() == (True, "2025-01-01 ~ 2025-01-01")
+    assert parsed == [str(sample)]
+
+
+@pytest.mark.parametrize("coverage", ["observed-hours", "parquet-dates:observed_at_kst"])
+def test_parquet_period_uses_one_verified_handle(tmp_path, monkeypatch, coverage):
+    from datetime import datetime
+    from pathlib import Path
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ai_backend.features import dataset_catalog as ds
+
+    path = tmp_path / "hours.parquet"
+    hour = datetime(2025, 1, 1, 7)
+    pq.write_table(pa.table({"observed_at_kst": [hour]}), path)
+    snapshot = ds.CheckedFile.capture(path, path.resolve())
+    original = Path.open
+    opened = []
+
+    def track(file, *args, **kwargs):
+        stream = original(file, *args, **kwargs)
+        opened.append(stream)
+        return stream
+
+    monkeypatch.setattr(Path, "open", track)
+    expected = hour if coverage == "observed-hours" else hour.date()
+    assert ds._file_spans(snapshot, coverage) == ((expected, expected),)
+    assert len(opened) == 1 and opened[0].closed
 
 
 def test_ui_cache_isolated_expiring_and_manual_refresh(tmp_path, monkeypatch):
@@ -375,7 +449,7 @@ def test_lookup_obeys_period_window_and_retries_read_error(tmp_path, monkeypatch
 
     def flaky(files, coverage):
         nonlocal attempts
-        if sample in files:
+        if any(snapshot.path == sample for snapshot in files):
             attempts += 1
             if attempts == 1:
                 raise OSError("offline")
@@ -437,12 +511,12 @@ def test_daejeon_120m_rechecks_incomplete_manifest_without_manual_refresh(
         "region": "daejeon", "range": ["2025-01", month],
     }), encoding="utf8")
     unavailable = release if failed == "release" else receipt
-    read_text = Path.read_text
+    open_file = Path.open
 
     def offline(path, *args, **kwargs):
         if path == unavailable:
             raise PermissionError("offline")
-        return read_text(path, *args, **kwargs)
+        return open_file(path, *args, **kwargs)
 
     def months():
         lookup = CatalogLookup()
@@ -457,7 +531,7 @@ def test_daejeon_120m_rechecks_incomplete_manifest_without_manual_refresh(
         }
 
     with monkeypatch.context() as m:
-        m.setattr(Path, "read_text", offline)
+        m.setattr(Path, "open", offline)
         assert months() == (False, {prebuilt})
     assert months() == (False, {prebuilt, target})
     assert months() == (True, {prebuilt, target})

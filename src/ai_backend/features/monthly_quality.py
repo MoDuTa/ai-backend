@@ -8,6 +8,7 @@ import duckdb
 import pyarrow.parquet as pq
 
 from ai_backend.duckdb_config import station_batch_size
+from ai_backend.storage.filesystem import CheckedFile
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 KEYS = ("station_no", "prediction_at_kst")
@@ -139,7 +140,7 @@ def inspect_quality(
     }
 
 
-def read_report_strict(path: Path) -> dict:
+def read_report_strict(path: Path | CheckedFile) -> dict:
     """유효한 빈 객체와 읽기·파싱 실패를 구분해야 하는 호출에 사용한다."""
     report = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(report, dict):
@@ -147,7 +148,7 @@ def read_report_strict(path: Path) -> dict:
     return report
 
 
-def read_report(path: Path, *, preserve_io: bool = False) -> dict:
+def read_report(path: Path | CheckedFile, *, preserve_io: bool = False) -> dict:
     try:
         return read_report_strict(path)
     except OSError:
