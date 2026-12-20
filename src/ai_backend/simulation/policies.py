@@ -9,6 +9,9 @@ from pathlib import Path
 import numpy as np
 from sklearn.neighbors import BallTree
 
+from ai_backend.features.regions import SEOUL, regional_output
+from ai_backend.simulation import DAY, EPOCH
+from ai_backend.simulation.replay import ReplayInputs, source_for
 from ai_backend.simulation.return_policy import (
     Candidate,
     Diversion,
@@ -17,14 +20,6 @@ from ai_backend.simulation.return_policy import (
     ReturnPolicy,
     choose,
     load_policy,
-)
-from ai_backend.simulation.seoul import (
-    DAY,
-    EPOCH,
-    ReplayInputs,
-    daily_trips,
-    observations,
-    stations,
 )
 
 LOW = 2
@@ -192,6 +187,7 @@ def compare(
     rl_factory: str = "",
     offer_limit: int = 100,
     daily_budget: int = 30_000,
+    region: str = SEOUL,
 ) -> dict:
     if (
         last < first
@@ -202,9 +198,13 @@ def compare(
         or daily_budget < 0
     ):
         raise ValueError("기간과 고정 지급 조건을 확인하세요.")
-    snapshot, points = stations(drive, first)
-    inputs = ReplayInputs(first, last, snapshot, points)
-    initial = observations(drive, first)
+    source = source_for(region)
+    if source is None or source.observations is None:
+        raise ValueError(f"기간 비교를 지원하지 않는 지역입니다. {region}")
+    cache = regional_output(cache, region)
+    snapshot, points = source.stations(drive, first)
+    inputs = ReplayInputs(region, drive.resolve(), first, last, snapshot, points)
+    initial = source.observations(drive, first)
     initial = initial[initial.observed_at_kst == first.isoformat() + " 00:00:00"]
     stock = {
         int(s): int(v)
@@ -248,7 +248,7 @@ def compare(
         for s in scenarios.values():
             s.offers_today = s.committed_today = 0
         events = []
-        for trip, depart, arrive, origin, destination in daily_trips(
+        for trip, depart, arrive, origin, destination in source.daily_trips(
             drive, day, cache, months=inputs.months
         ).itertuples(index=False, name=None):
             if begin <= depart < stop:
@@ -257,7 +257,7 @@ def compare(
             if begin <= arrive < stop:
                 order = ZERO_DURATION_RIDE if depart == arrive else EARLIER_RIDE_RETURN
                 events.append((arrive, order, trip, True, destination, False))
-        observed = observations(drive, day)
+        observed = source.observations(drive, day)
         hourly = {}
         for stamp, rows in observed.groupby("observed_at_kst"):
             t = begin + stamp.hour * 3600

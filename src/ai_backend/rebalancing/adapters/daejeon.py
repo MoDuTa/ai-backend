@@ -1,0 +1,217 @@
+"""타슈 건별 운행을 대여소별 10분 실적과 대조하고 자정 경계의 이동 수량을 검증한다."""
+
+import argparse
+import json
+import os
+from datetime import date, datetime, time, timedelta, timezone
+from pathlib import Path
+
+import pandas as pd
+
+from ai_backend.core.paths import DAEJEON
+from ai_backend.core.settings import SIMULATION_CACHE
+from ai_backend.features.regions import regional_output
+from ai_backend.simulation import DAY, EPOCH, daejeon
+
+from ..contracts import NetworkSnapshot, StationState, Usage
+from ..engine import ReturnLimit, Trip
+from ..regions import TASHU_RACKS, TASHU_STOCK
+from .base import CityDay
+
+KST = timezone(timedelta(hours=9))
+
+
+def _rides(frame, points, day):
+    """두 지점이 전월 기준판에 연결된 운행만 내부 요청으로 사용한다."""
+    start = (day - EPOCH).days * DAY
+    midnight = datetime.combine(day, time(), KST)
+    linked = frame.origin.isin(points.index) & frame.destination.isin(points.index)
+    trips, carry = [], []
+    for key, depart, arrive, origin, dest in frame.loc[linked].itertuples(
+        index=False, name=None
+    ):
+        trip = Trip(
+            str(key),
+            midnight + timedelta(seconds=depart - start),
+            midnight + timedelta(seconds=arrive - start),
+            origin,
+            dest,
+        )
+        (carry if depart < start else trips).append(trip)
+    return tuple(trips), tuple(carry), int((~linked).sum())
+
+
+def _previous_hour(drive: Path, day: date) -> dict[str, tuple[Usage, ...]]:
+    """자정 이전 6칸만 사용한다. 기록이 없는 칸은 관측 0건으로 채우지 않는다."""
+    table = daejeon.monthly_counts(drive, day - timedelta(days=1))
+    end = pd.Timestamp(day)
+    start = end - pd.Timedelta(hours=1)
+    rows = table.loc[table.bucket_start_kst.between(start, end, inclusive="left")]
+    slots = {}
+    for row in rows.itertuples(index=False):
+        at = row.bucket_start_kst
+        if at != at.floor("10min"):
+            raise ValueError("타슈 직전 실적의 10분 경계를 확인하세요.")
+        index = int((at - start).total_seconds() // 600)
+        history = slots.setdefault(row.station_no, [Usage()] * 6)
+        if history[index].rentals is not None:
+            raise ValueError("타슈 직전 실적에 중복된 구간이 있습니다.")
+        history[index] = Usage(int(row.rental_count), int(row.return_count))
+    return {key: tuple(values) for key, values in slots.items()}
+
+
+def load_experiment_day(drive: Path, day: date, cache: Path) -> CityDay:
+    """타슈 정책 실험 전용 초기 상태. 전날 출발한 자전거는 별도 이동 수량으로 센다."""
+    snapshot, points = daejeon.stations(drive, day)
+    recent = _previous_hour(drive, day)
+    initial = NetworkSnapshot(
+        datetime.combine(day, time(), KST),
+        tuple(
+            StationState(
+                key,
+                None,
+                TASHU_RACKS,
+                TASHU_STOCK,
+                True,
+                usage_history=recent.get(key, (Usage(),) * 6),
+            )
+            for key in sorted(points.index)
+        ),
+    )
+    return _build_day(drive, day, cache, initial, ReturnLimit.RACKS, snapshot, points)
+
+
+def load_daejeon_day(
+    drive: Path,
+    day: date,
+    cache: Path,
+    *,
+    initial: NetworkSnapshot,
+    return_limit: ReturnLimit,
+) -> CityDay:
+    """검증자가 별도로 제공한 초기 상태만 허용한다. 실측이 없는 지점에 기본값을 채우지 않는다."""
+    if initial.at.utcoffset() != timedelta(hours=9) or initial.at != datetime.combine(
+        day, time(), KST
+    ):
+        raise ValueError("타슈 초기 상태는 재생일 자정이어야 합니다.")
+    snapshot, points = daejeon.stations(drive, day)
+    return _build_day(drive, day, cache, initial, return_limit, snapshot, points)
+
+
+def _build_day(drive, day, cache, initial, return_limit, snapshot, points):
+    if set(initial.by_station) != set(points.index):
+        raise ValueError("타슈 초기 상태와 전월 기준판의 대여소가 다릅니다.")
+    if any(s.capacity <= 0 or s.inventory is None for s in initial.stations):
+        raise ValueError("타슈 초기 재고와 거치대 수를 명시해야 합니다.")
+    frame = daejeon.daily_trips(drive, day, cache)
+    if frame.attrs.get("warning"):
+        raise ValueError(frame.attrs["warning"])
+    trips, carry, excluded = _rides(frame, points, day)
+    if not trips:
+        raise ValueError("기준판과 연결되는 당일 타슈 운행이 없습니다.")
+    return CityDay(
+        basis_month=snapshot.basis_date.strftime("%Y-%m"),
+        initial=initial,
+        locations={
+            key: (row.latitude, row.longitude) for key, row in points.iterrows()
+        },
+        trips=trips,
+        carry_in=carry,
+        external=frozenset(),
+        issues={},
+        excluded={"unmapped": excluded},
+        affected_trips=sum(
+            not initial.by_station[t.origin].operating
+            or not initial.by_station[t.destination].operating
+            for batch in (trips, carry)
+            for t in batch
+        ),
+        missing_history_months=(),
+        districts=points.district.dropna().to_dict(),
+        return_limit=return_limit,
+    )
+
+
+def _check_counts(drive, day, frame):
+    """지도에 연결하지 못한 운행도 원본 대조에는 포함한다."""
+    table = daejeon.monthly_counts(drive, day)
+    start = pd.Timestamp(day)
+    end = start + pd.Timedelta(days=1)
+    keys = ["station_no", "bucket_start_kst"]
+    expected = table.loc[
+        table.bucket_start_kst.between(start, end, inclusive="left")
+    ].set_index(keys)
+    if expected.empty or not expected.index.is_unique:
+        raise ValueError("타슈 10분 실적이 없거나 키가 중복되었습니다.")
+    counts = {}
+    for column, station, stamp in (
+        ("rental_count", "origin", "start"),
+        ("return_count", "destination", "end"),
+    ):
+        times = pd.to_datetime(frame[stamp], unit="s")
+        events = pd.DataFrame(
+            {"station_no": frame[station], "bucket_start_kst": times.dt.floor("10min")}
+        )
+        counts[column] = (
+            events.loc[times.between(start, end, inclusive="left")].groupby(keys).size()
+        )
+    actual = pd.DataFrame(counts).fillna(0).astype("int64")
+    if (
+        len(expected) != len(actual)
+        or not actual.eq(expected[list(counts)].reindex(actual.index))
+        .fillna(False)
+        .all()
+        .all()
+    ):
+        raise ValueError("타슈 운행과 대여소별 10분 대여·반납 실적이 다릅니다.")
+    return len(actual)
+
+
+def audit_day(drive: Path, day: date, cache: Path = SIMULATION_CACHE) -> dict:
+    snapshot, points = daejeon.stations(drive, day)
+    frame = daejeon.daily_trips(drive, day, regional_output(cache, DAEJEON))
+    checked = _check_counts(drive, day, frame)
+    trips, carry, excluded = _rides(frame, points, day)
+    stop = datetime.combine(day + timedelta(days=1), time(), KST)
+    returns = sum(t.end < stop for group in (carry, trips) for t in group)
+    # 다음 자정에 정확히 반납하는 건도 다음 날 첫 사건이다.
+    outgoing = int(
+        frame.end.ge((day - EPOCH).days * DAY + DAY)
+        .loc[frame.origin.isin(points.index) & frame.destination.isin(points.index)]
+        .sum()
+    )
+    if len(carry) + len(trips) != returns + outgoing:
+        raise ValueError("타슈 운행의 자정 경계 수량이 일치하지 않습니다.")
+    return {
+        "region": DAEJEON,
+        "date": day.isoformat(),
+        "basis_month": snapshot.basis_date.strftime("%Y-%m"),
+        "stations": len(points),
+        "checked_station_buckets": checked,
+        "excluded_unmapped": excluded,
+        "carry_in": len(carry),
+        "rentals": len(trips),
+        "returns": returns,
+        "carry_out": outgoing,
+        "observed_midnight_inventory": None,
+        "observed_rack_count": None,
+        "warning": frame.attrs.get("warning"),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--drive-root", type=Path, default=os.getenv("MODUTA_DRIVE_ROOT")
+    )
+    parser.add_argument("--date", type=date.fromisoformat, required=True)
+    args = parser.parse_args()
+    if not args.drive_root:
+        parser.error("--drive-root 또는 MODUTA_DRIVE_ROOT가 필요합니다.")
+    print(
+        json.dumps(audit_day(args.drive_root, args.date), ensure_ascii=False, indent=2)
+    )
+
+
+if __name__ == "__main__":
+    main()

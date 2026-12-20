@@ -1,0 +1,122 @@
+"""정책이 권고한 10분 목표와 FieldOps가 현재 재고로 확정하는 필요량."""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from enum import StrEnum
+
+from ..contracts import InventoryRange, PolicyDecision, StationState, TruckIntervention
+from ..contracts.state import _count
+from ..engine.core import planning_period
+
+
+class Direction(StrEnum):
+    DELIVERY = "delivery"
+    PICKUP = "pickup"
+    NONE = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class TruckGoal:
+    """목표가 발행된 결정 시각과 참조한 2시간 기준의 시작 시각(KST)."""
+
+    at: datetime
+    period: datetime
+    direction: Direction
+    target: int | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.direction, Direction):
+            raise TypeError("트럭 목표 방향을 확인하세요.")
+        if self.direction is Direction.NONE:
+            if self.target is not None:
+                raise ValueError("미실시 목표에는 재고를 지정할 수 없습니다.")
+        else:
+            _count(self.target)
+
+    def valid_for(self, at: datetime, capacity: int) -> bool:
+        return (
+            self.at <= at < self.at + timedelta(minutes=10)
+            and self.period == planning_period(at)
+            and (self.target is None or self.target <= capacity)
+        )
+
+
+def policy_goals(decision: PolicyDecision) -> dict[str, TruckGoal]:
+    """개입률을 목표로 한 번만 변환한다. 시민의 예상 반응을 미리 빼지 않는다."""
+    observation = decision.observation
+    snapshot = observation.snapshot
+    period = planning_period(snapshot.at)
+    goals = {}
+    for key, action in decision.actions.items():
+        intervention = action.intervention
+        bounds = observation.ranges.get(key)
+        station = snapshot.by_station[key]
+        if intervention is None or bounds is None or bounds.maximum > station.capacity:
+            continue
+        stock = station.inventory
+        assert stock is not None
+        gap = bounds.target - stock
+        if intervention is TruckIntervention.NONE or gap == 0:
+            goals[key] = TruckGoal(snapshot.at, period, Direction.NONE, None)
+            continue
+        # 기존 배정량을 차감하기 전의 총 이동량이다. 반 대는 올림한다.
+        quantity = (abs(gap) * intervention.value + 99) // 100
+        direction = Direction.DELIVERY if gap > 0 else Direction.PICKUP
+        # 50% 개입으로도 범위 밖에 남는 경우 가장 가까운 유효 경계까지 보정한다.
+        target = (
+            max(bounds.minimum, stock + quantity)
+            if gap > 0
+            else min(bounds.maximum, stock - quantity)
+        )
+        goals[key] = TruckGoal(snapshot.at, period, direction, target)
+    return goals
+
+
+@dataclass(frozen=True, slots=True)
+class Need:
+    """대여소 기준의 요청량. 기배정 잔량은 이후 단계에서 한 번만 반영한다."""
+
+    source: str
+    delivery: int = 0
+    pickup: int = 0
+
+
+def normal_need(
+    station: StationState,
+    bounds: InventoryRange | None,
+    goal: TruckGoal | None,
+    at: datetime,
+    *,
+    pending_delivery: int,
+    pending_pickup: int,
+) -> Need:
+    stock = station.inventory
+    if not station.operating or station.capacity == 0:
+        return Need("closed")
+    if stock is None:
+        return Need("unknown_inventory")
+    if bounds is None or bounds.maximum > station.capacity:
+        return Need("missing_range")
+    if stock == 0 or stock >= station.capacity:
+        # 고갈·포화는 명시적 0%도 무시하고 적정 재고까지 요청한다.
+        source = "emergency"
+    elif goal is not None and goal.valid_for(at, station.capacity):
+        if goal.direction is Direction.NONE:
+            return Need("policy_none")
+        assert goal.target is not None
+        # 시민 이용으로 목표를 지나쳤더라도 반대 방향의 작업을 만들지 않는다.
+        if goal.direction is Direction.DELIVERY:
+            return Need("policy", delivery=max(0, goal.target - stock))
+        return Need("policy", pickup=max(0, stock - goal.target))
+    else:
+        if bounds.minimum <= stock <= bounds.maximum:
+            return Need("in_range")
+        source = "rule"
+        # 3대 문턱은 신규 후보에만 적용한다. 1~2대 이탈은 유효한 기존분만 유지한다.
+        if max(bounds.minimum - stock, stock - bounds.maximum) < 3:
+            return Need(
+                "below_threshold",
+                delivery=min(pending_delivery, max(0, bounds.target - stock)),
+                pickup=min(pending_pickup, max(0, stock - bounds.target)),
+            )
+    return Need(source, max(0, bounds.target - stock), max(0, stock - bounds.target))

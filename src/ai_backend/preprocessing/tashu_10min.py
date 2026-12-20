@@ -113,7 +113,7 @@ def load_trips(db, path, name, month):
                min(t1),max(t1) FROM trips
     """,
         [month, month],
-    ).fetchone()
+    ).fetchall()[0]
     if not rows or wrong:
         raise ValueError(f"{name}: 원본 {rows}행, 대여 시각/월 불일치 {wrong}행")
     return rows, excluded, cross, first, last

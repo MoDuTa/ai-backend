@@ -3,7 +3,6 @@
 import hashlib
 import os
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,27 +11,17 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ai_backend.features.regions import SEOUL
 from ai_backend.features.registry import STATION_SNAPSHOTS
 from ai_backend.preprocessing.rental_10min import csv_streams, read_chunks, source_month
 from ai_backend.preprocessing.station_transit_map import Snapshot, bike_snapshots
+from ai_backend.simulation import DAY, EPOCH
 from ai_backend.simulation.return_policy import PolicyTrace
 from ai_backend.storage.inputs import input_path
 
 HISTORY = Path("raw/bike/seoul/rental_history")
 INVENTORY = Path("processed/bike/seoul/inventory")
-DAY = 86400
-EPOCH = date(1970, 1, 1)
 COLUMNS = ("id", "start", "end", "origin", "destination")
-
-
-@dataclass
-class ReplayInputs:
-    first: date
-    last: date
-    snapshot: Snapshot
-    points: pd.DataFrame
-    # Retain the exact versioned local Parquet paths, including absent neighbors.
-    months: dict[str, Path | None] = field(default_factory=dict)
 
 
 def stations(drive: Path, day: date) -> tuple[Snapshot, pd.DataFrame]:
@@ -249,92 +238,7 @@ def replay(
     trace: PolicyTrace | None = None,
     snapshot_day: date | None = None,
 ) -> dict:
-    if trace is None:
-        snapshot, points = stations(drive, snapshot_day or day)
-        trips = daily_trips(drive, day, cache)
-    else:
-        inputs = trace.inputs
-        if not inputs.first <= day <= inputs.last:
-            raise ValueError("정책 재생은 비교 기간 안의 날짜를 선택하세요.")
-        snapshot, points = inputs.snapshot, inputs.points
-        trips = daily_trips(drive, day, cache, months=inputs.months)
-    start = (day - EPOCH).days * DAY
-    indices = {key: i for i, key in enumerate(points.index)}
-    if trace is not None:
-        flags = trips.id.map(trace.events_for)
-        trips = trips.loc[flags != 0].copy()
-        # A successful departure or an external arrival can have no other known
-        # endpoint. Show a station event even when no route can be drawn.
-        valid_route = (
-            trips.origin.isin(indices)
-            & trips.destination.isin(indices)
-            & (trips.end >= trips.start)
-        )
-        depart_only = ~valid_route & flags.loc[trips.index].eq(PolicyTrace.DEPARTURE)
-        return_only = ~valid_route & flags.loc[trips.index].eq(PolicyTrace.RETURN)
-        trips.loc[depart_only, "end"] = trips.loc[depart_only, "start"]
-        trips.loc[depart_only, "destination"] = trips.loc[depart_only, "origin"]
-        trips.loc[return_only, "start"] = trips.loc[return_only, "end"]
-        trips.loc[return_only, "origin"] = trips.loc[return_only, "destination"]
-    mapped = trips[
-        trips.origin.isin(indices)
-        & trips.destination.isin(indices)
-        & (trips.end >= trips.start)
-    ].copy()
-    mapped["origin"] = mapped.origin.map(indices)
-    mapped["destination"] = mapped.destination.map(indices)
-    mapped[["start", "end"]] -= start
-    mapped = mapped.sort_values("start")
-    display = mapped[["start", "end", "origin", "destination"]].to_numpy().tolist()
-    offers = []
-    if trace is not None:
-        for leg, trip_id, events in zip(display, mapped.id, flags.loc[mapped.index]):
-            if trip_id in trace.diversions and events == PolicyTrace.RETURN:
-                leg.append(
-                    "transit"
-                )  # External arrival followed by an accepted detour.
-            elif trip_id in trace.diversions:
-                leg.append("through")  # No return at the originally intended station.
-            elif events == PolicyTrace.RETURN:
-                leg.append("return_only")
-            elif events == PolicyTrace.DEPARTURE:
-                leg.append("departure_only")
-        for move in trace.diversions.values():
-            if move.offered_at < start + DAY and move.arrived_at >= start:
-                display.append(
-                    [
-                        move.offered_at - start,
-                        move.arrived_at - start,
-                        indices[move.planned_station],
-                        indices[move.target],
-                        "detour",
-                    ]
-                )
-        display.sort(key=lambda leg: leg[0])
-        for accepted, decisions in ((True, trace.diversions), (False, trace.declined)):
-            for trip_id, move in decisions.items():
-                if start <= move.offered_at < start + DAY:
-                    seconds = move.offered_at - start
-                    offers.append(
-                        {
-                            "trip": str(trip_id),
-                            "time": f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}",
-                            "planned": f"{points.at[move.planned_station, 'station_name']} ({move.planned_station})",
-                            "target": f"{points.at[move.target, 'station_name']} ({move.target})",
-                            "extra": move.arrived_at - move.offered_at,
-                            "decision": "수락" if accepted else "거절",
-                        }
-                    )
-        offers.sort(key=lambda row: row["time"])
-    return {
-        "snapshot_month": snapshot.basis_date.strftime("%Y-%m"),
-        "snapshot_published_on": snapshot.published_on.isoformat(),
-        "stations": [
-            [int(key), str(row.station_name), row.latitude, row.longitude]
-            for key, row in points.iterrows()
-        ],
-        "trips": display,
-        "mapped_trips": len(mapped),
-        "offers": offers,
-        "excluded": len(trips) - len(mapped),
-    }
+    """기존 서울 전용 호출을 유지한다."""
+    from .replay import replay as replay_day
+
+    return replay_day(drive, day, cache, trace, snapshot_day, region=SEOUL)
