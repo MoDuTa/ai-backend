@@ -1,0 +1,297 @@
+"""한 PC에서 서울·대전 워크플로우가 공유하는 로컬 FIFO 대기열."""
+
+import hashlib
+import json
+import sqlite3
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+from ai_backend.features.regions import artifact_path, regional_output, training_region
+from ai_backend.flows.workflow_state import (
+    DEFAULT_WORKFLOWS_DIR,
+    WorkflowRecord,
+    now,
+)
+from ai_backend.preprocessing.output_lock import output_lock
+from ai_backend.training.run_history import redact_user_home
+
+_SCHEMA = """
+CREATE TABLE queue (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    region TEXT NOT NULL,
+    workflow_id TEXT NOT NULL,
+    experiment_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    operator_id TEXT NOT NULL,
+    algorithm TEXT NOT NULL,
+    input_digest TEXT NOT NULL,
+    queued_attempt INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN (
+        'queued', 'running', 'completed', 'stopped', 'failed', 'interrupted', 'cancelled'
+    )),
+    queued_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    message TEXT NOT NULL DEFAULT ''
+)
+"""
+
+
+@dataclass(frozen=True)
+class QueueEntry:
+    """한 번 대기열에 넣은 기록. 같은 실험을 재시도해도 이전 행은 보존한다."""
+
+    id: int
+    region: str
+    workflow_id: str
+    experiment_id: str
+    group_id: str
+    title: str
+    operator_id: str
+    algorithm: str
+    input_digest: str
+    queued_attempt: int
+    status: str
+    queued_at: str
+    started_at: str | None
+    finished_at: str | None
+    message: str
+
+
+def _digest(data: dict) -> str:
+    # 재개 중 수시로 바뀌는 단계·진행률은 제외하고 실행 조건만 비교한다.
+    values = [data.get("experiment"), data["request"]]
+    encoded = json.dumps(values, sort_keys=True, allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _inactive_record(job: WorkflowRecord) -> dict:
+    activity = job.read_activity()
+    if activity is None or activity[1]:
+        raise BlockingIOError("이미 실행 중이거나 상태 변경 중인 워크플로우입니다.")
+    data = activity[0]
+    if data.get("id") != job.id:
+        raise ValueError("대기열과 워크플로우의 ID가 다릅니다.")
+    if type(data.get("attempt")) is not int or data["attempt"] < 0:
+        raise ValueError("워크플로우 실행 횟수를 확인하세요.")
+    if data["status"] not in (
+        "pending",
+        "running",
+        "stopping",
+        "stopped",
+        "failed",
+        "completed",
+        "interrupted",
+    ):
+        raise ValueError("지원하지 않는 워크플로우 상태입니다.")
+    return data
+
+
+class WorkflowQueue:
+    """SQLite 쓰기 잠금은 상태 변경 동안만, 실행권은 OS 파일 잠금으로 유지한다."""
+
+    def __init__(self, root: Path = DEFAULT_WORKFLOWS_DIR):
+        self.root = root.resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.path = artifact_path(self.root, "queue.sqlite3")
+        self._lock = artifact_path(self.root, ".queue.lock")
+        with self._transaction() as db:
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                db.execute(_SCHEMA)
+                db.execute(
+                    "CREATE UNIQUE INDEX active_experiment ON queue(experiment_id) "
+                    "WHERE status IN ('queued', 'running')"
+                )
+                db.execute(
+                    "CREATE UNIQUE INDEX single_runner ON queue(status) WHERE status='running'"
+                )
+                db.execute("CREATE INDEX fifo ON queue(status, id)")
+                db.execute("PRAGMA user_version = 1")
+            elif version != 1:
+                raise ValueError(f"지원하지 않는 대기열 DB 버전입니다. {version}")
+
+    @contextmanager
+    def _transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
+        # 스레드 사이에 연결을 공유하지 않고 Windows에서도 즉시 파일을 닫는다.
+        with closing(sqlite3.connect(self.path, timeout=5)) as db, db:
+            db.row_factory = sqlite3.Row
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def entries(
+        self,
+        *,
+        region: str | None = None,
+        group_id: str | None = None,
+        status: str | None = None,
+    ) -> list[QueueEntry]:
+        """목록은 SQLite만 읽는다. 월별 파일이나 실행 폴더를 순회하지 않는다."""
+        if region is not None:
+            training_region(region)
+        with self._transaction(write=False) as db:
+            rows = db.execute(
+                "SELECT * FROM queue WHERE (? IS NULL OR region=?) "
+                "AND (? IS NULL OR group_id=?) AND (? IS NULL OR status=?) ORDER BY id",
+                (region, region, group_id, group_id, status, status),
+            )
+            return [QueueEntry(**row) for row in rows]
+
+    def _job(self, region: str, workflow_id: str) -> WorkflowRecord:
+        job = WorkflowRecord(regional_output(self.root, region), workflow_id)
+        artifact_path(job.root, job.id, "workflow.json")
+        return job
+
+    def enqueue(self, job: WorkflowRecord) -> QueueEntry:
+        return self.enqueue_many([job])[0]
+
+    def enqueue_many(self, jobs: Iterable[WorkflowRecord]) -> list[QueueEntry]:
+        """사전 검사를 마친 실험 묶음을 요청 순서대로 전부 등록하거나 전부 취소한다."""
+        values = []
+        for job in jobs:
+            data = _inactive_record(job)
+            spec = job.experiment(data)
+            req = spec.request
+            if job != self._job(req.region, job.id):
+                raise ValueError("대기열 루트와 실험의 지역별 저장 경로가 다릅니다.")
+            if data["status"] == "completed":
+                raise ValueError("완료한 실험은 새 워크플로우로 등록하세요.")
+            values.append(
+                (
+                    req.region,
+                    job.id,
+                    spec.experiment_id,
+                    spec.group_id,
+                    spec.title,
+                    req.operator_id,
+                    req.algorithm,
+                    _digest(data),
+                    data["attempt"],
+                )
+            )
+        entries = []
+        with self._transaction() as db:
+            for fields in values:
+                row = db.execute(
+                    "INSERT INTO queue (region,workflow_id,experiment_id,group_id,title,"
+                    "operator_id,algorithm,input_digest,queued_attempt,status,queued_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,'queued',?) ON CONFLICT DO NOTHING RETURNING *",
+                    (*fields, now().isoformat()),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("이미 대기 중이거나 실행 중인 실험입니다.")
+                entries.append(QueueEntry(**row))
+        return entries
+
+    def cancel(self, entry_id: int) -> bool:
+        """대기 중에만 취소한다. 실행 중인 모델의 안전 정지는 WorkflowRecord가 담당한다."""
+        with self._transaction() as db:
+            return (
+                db.execute(
+                    "UPDATE queue SET status='cancelled', finished_at=? "
+                    "WHERE id=? AND status='queued'",
+                    (now().isoformat(), entry_id),
+                ).rowcount
+                == 1
+            )
+
+    def _finish(self, entry: QueueEntry, status: str, message: str = "") -> None:
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE queue SET status=?, finished_at=?, message=? "
+                "WHERE id=? AND status='running'",
+                (
+                    status,
+                    now().isoformat(),
+                    redact_user_home(str(message))[:500],
+                    entry.id,
+                ),
+            )
+
+    def _reconcile(self, entry: QueueEntry, *, error: str = "") -> None:
+        # 프로세스가 모델 게시와 DB 갱신 사이에 종료됐을 수도 있다.
+        try:
+            job = self._job(entry.region, entry.workflow_id)
+            data = _inactive_record(job)
+            status = data["status"]
+        except BlockingIOError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            self._finish(entry, "failed", str(exc))
+            return
+        # 재시도 시작 전에 종료되면 이전 시도의 실패·정지 결과를 복사하지 않는다.
+        if status == "completed" or (
+            status in ("stopped", "failed") and data["attempt"] > entry.queued_attempt
+        ):
+            self._finish(entry, status, data.get("error") or error)
+        elif error:
+            self._finish(entry, "failed", error)
+        else:
+            self._finish(
+                entry,
+                "interrupted",
+                "실행 종료를 확인할 수 없습니다. 이어 실행을 검토하세요.",
+            )
+
+    def _recover_running(self) -> None:
+        # 실행 중인 행은 최대 하나다. 매번 누적 이력 전체를 조회하지 않는다.
+        with self._transaction(write=False) as db:
+            row = db.execute("SELECT * FROM queue WHERE status='running'").fetchone()
+        if row:
+            self._reconcile(QueueEntry(**row))
+
+    def recover(self) -> None:
+        """재시작 시 이전 소비자가 종료된 경우만 복구한다. 자동 재학습하지 않는다."""
+        with output_lock(self._lock):
+            self._recover_running()
+
+    def _take(self) -> QueueEntry | None:
+        with self._transaction() as db:
+            row = db.execute(
+                "UPDATE queue SET status='running', started_at=? WHERE id="
+                "(SELECT id FROM queue WHERE status='queued' ORDER BY id LIMIT 1) "
+                "RETURNING *",
+                (now().isoformat(),),
+            ).fetchone()
+            return QueueEntry(**row) if row else None
+
+    @contextmanager
+    def claim_next(self) -> Iterator[WorkflowRecord | None]:
+        """다음 한 건의 실행권을 빌린다. 학습 중에도 다른 요청 등록·취소가 가능하다."""
+        with output_lock(self._lock):
+            self._recover_running()
+            while (entry := self._take()) is not None:
+                try:
+                    job = self._job(entry.region, entry.workflow_id)
+                    data = _inactive_record(job)
+                    if _digest(data) != entry.input_digest:
+                        raise ValueError(
+                            "등록 후 실험 명세가 변경됐습니다. 다시 등록하세요."
+                        )
+                    # 등록 뒤 수동 실행한 요청을 또 실행하지 않는다.
+                    if (
+                        data["status"] == "completed"
+                        or data["attempt"] != entry.queued_attempt
+                    ):
+                        self._reconcile(entry)
+                        continue
+                except BlockingIOError:
+                    # 다른 실행이 끝난 뒤 다음 소비자가 결과를 확인하도록 남긴다.
+                    raise
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    self._finish(entry, "failed", str(exc))
+                    continue
+
+                try:
+                    yield job
+                except Exception as exc:
+                    self._reconcile(entry, error=str(exc))
+                    raise
+                else:
+                    self._reconcile(entry)
+                return
+            yield None

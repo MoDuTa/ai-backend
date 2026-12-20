@@ -268,6 +268,9 @@ feature_id = register_custom_feature(drive, recipe)
 - 통합 워크플로우의 기록은 로컬 `data/workflows/`에 저장합니다. 정제·학습셋 생성·품질 확인은 월 단위로 실행하고 여러 학습 월을 한 모델 실행으로 묶습니다. 다시 실행할 때 입력과 출력 체크섬, 품질 기록, 모델에 기록된 데이터 ID를 확인합니다. 게시 실패는 동일 모델 ID로 재시도하며 완성된 공유 실행의 파일도 대조합니다.
 - V3 실험은 `WorkflowRecord.experiment()`로 조회합니다. 지역별 로컬 `workflow.json`에서 `experiment`(명세 버전 1, 실험 ID, 그룹 ID, 제목, 설명)와 `request`(실행자, 학습·검증 월, 피처, 예측 시간, 알고리즘, 적용 설정과 탐색 조건)를 함께 저장합니다. 구버전 기록에 실험 정보가 없으면 기존 워크플로우 ID로 단독 실험을 식별하며 조회 때 파일을 수정하지 않습니다. 이 실험 ID는 MLflow 내부 실험 ID와 구분합니다.
 - 워크플로우 CLI는 새 실행에 `--run-title`, `--run-description`, `--group-id`를 받습니다. 제목을 생략하면 생성일을 쓰며, 제목과 설명은 공유 모델과 MLflow에도 남으므로 비밀값을 입력하지 않습니다. 기본 그룹 ID는 해당 실험 ID입니다. 여러 실행을 묶으려면 동일한 그룹 ID를 지정합니다. `--resume`은 기존 명세를 유지합니다. 그룹 ID만으로 다음 실험을 자동 실행하지 않습니다.
+- V3 로컬 대기열은 [WorkflowQueue](src/ai_backend/flows/workflow_queue.py)에서 관리합니다. 기본 DB는 `data/workflows/queue.sqlite3`입니다. 별도 경로를 쓰면 `create_workflow`에 넘긴 지역 분리 전 루트를 그대로 사용합니다. 한 루트에서 서울·대전은 한 번에 한 건만 처리하고 실험 명세와 진행 단계는 기존 지역별 `workflow.json`을 사용합니다. DB와 잠금 파일은 각 PC 로컬에 두고 Drive에 동기화하지 않습니다.
+- `enqueue(job)`와 `enqueue_many(jobs)`는 등록 순서대로 저장합니다. 중복된 대기·실행 건이 있으면 묶음 전체를 취소합니다. `entries(region=..., group_id=..., status=...)`로 조회하고 대기 중인 건만 `cancel(entry_id)`로 취소합니다. 다시 등록할 때 이전 기록을 보존하고 맨 뒤에 새 항목을 추가합니다.
+- 소비자는 `with queue.claim_next() as job:` 안에서만 해당 작업을 실행합니다. 대기 건이 없으면 `None`, 다른 소비자가 실행권을 보유하면 `FileExistsError`입니다. 실행 중에는 기존 안전 정지를 사용합니다. 재시작 뒤 `recover()` 또는 다음 실행권 요청 시 실제로 끝난 기록을 반영하고 종료 여부가 불분명하면 `interrupted`로 분리합니다. 자동 재학습은 하지 않습니다. 대기열 저장 모듈은 아직 화면과 자동 연속 실행에 연결하지 않았습니다. 변경 시 `tests/test_workflow_queue.py`와 `tests/test_experiment_spec.py`로 검증합니다.
 
 ## 검증과 인계
 
