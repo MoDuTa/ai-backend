@@ -21,6 +21,7 @@ def load_history(
     *,
     evidence: tuple[Path, Path] | None = None,
     minutes: int = 60,
+    selected_files: tuple[Path, ...] | None = None,
 ) -> bool:
     if minutes not in (60, 120):
         raise ValueError("지원하지 않는 재고 비교 기간입니다.")
@@ -36,11 +37,14 @@ def load_history(
     if rental_dir is None:
         return False
     since = before - timedelta(days=HISTORY_DAYS)
-    files = sorted(
-        path
-        for path in rental_dir.glob("20??-??.parquet")
-        if since.isoformat()[:7] <= path.stem < before.isoformat()[:7]
-    )
+    # 빈 튜플도 확정된 선택이다. 재탐색하면 일시적으로 사라진 월을 놓칠 수 있다.
+    files = selected_files
+    if files is None:
+        files = sorted(
+            path
+            for path in rental_dir.glob("20??-??.parquet")
+            if since.isoformat()[:7] <= path.stem < before.isoformat()[:7]
+        )
     if not files:
         return False
     prefix = "WITH"

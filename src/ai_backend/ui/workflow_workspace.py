@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
 
-from nicegui import run, ui
+from nicegui import events, run, ui
 
 from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import profile_label
@@ -36,10 +36,36 @@ from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
 STATES = {
     "pending": "대기",
     "running": "실행 중",
+    "stopping": "중지 예약 중",
+    "stopped": "정지 완료",
+    "interrupted": "실행 중단 · 이어 실행 가능",
     "completed": "완료",
     "reused": "재사용",
     "failed": "실패",
 }
+
+
+def stop_feedback(
+    accepted: bool | None,
+    status: str,
+    active: bool,
+    *,
+    stale_attempt: bool = False,
+    publishing: bool = False,
+) -> str:
+    if stale_attempt:
+        return "이전 실행 시도에 대한 정지 요청이 적용되지 않았습니다."
+    if status == "stopped":
+        return "정지 완료"
+    if status == "stopping" and active:
+        return "작업 중지 예약 완료" if accepted else "이미 중지가 예약되었습니다."
+    if status == "completed":
+        return "이미 실행이 완료되었습니다."
+    if status == "running" and active and publishing and accepted is False:
+        return "최종 게시가 시작되어 정지할 수 없습니다."
+    if not active or status != "running":
+        return "현재 정지할 수 없는 실행입니다."
+    return "중지 예약 실패"
 
 
 def stage_title(key: str) -> str:
@@ -63,6 +89,8 @@ def workflow_workspace(
     history_root = regional_output(workflow_dir, region)
     daejeon = region == DAEJEON
     last_record = None
+    stop_result = None
+    pending_stops: set[tuple[str, int]] = set()
     labels = {}
     feature_request = 0
     with ui.element("main").classes("catalog-layout"):
@@ -180,11 +208,22 @@ def workflow_workspace(
             )
             with ui.row().classes("w-full items-center justify-between gap-2"):
                 state = ui.label().classes("font-semibold break-all")
+                stop = (
+                    ui.button("작업 중지 예약", icon="stop_circle")
+                    .props("outline no-caps")
+                    .disable()
+                )
                 resume = (
                     ui.button("이어 실행", icon="replay")
                     .props("outline no-caps")
                     .disable()
                 )
+            ui.label(
+                "중지를 예약하면 현재 단계·모델·Trial·검증 월을 마친 뒤 멈춥니다. 강제 종료하면 저장 전 작업은 다시 실행될 수 있습니다."
+            ).classes("subtle")
+            stop_note = (
+                ui.label().props('role="status" aria-live="polite"').classes("subtle")
+            )
             overview = ui.label().classes("subtle break-all")
             stages = ui.column().classes("w-full gap-0")
 
@@ -196,11 +235,25 @@ def workflow_workspace(
         )
         draw()
 
+    def set_stop_target(job_id: str | None, attempt: int | None) -> None:
+        target_attempt = None if attempt is None else str(attempt)
+        if (
+            stop.props.get("data-workflow-id") != job_id
+            or stop.props.get("data-attempt") != target_attempt
+        ):
+            with stop.props.suspend_updates():
+                stop.props.set_optional("data-workflow-id", job_id)
+                stop.props.set_optional("data-attempt", target_attempt)
+            stop.update()
+
     def clear_record(message: str) -> None:
         nonlocal last_record
         state.set_text(message)
         overview.set_text("")
         stages.clear()
+        stop_note.set_text("")
+        set_stop_target(None, None)
+        stop.disable()
         resume.disable()
         last_record = None
 
@@ -218,7 +271,11 @@ def workflow_workspace(
         state.set_text(f"{status_label} · 실행 {attempt}회")
         details = (
             f"{ALGORITHM_LABELS[request.algorithm]} · 최대 {request.max_minutes}분 · "
-            + (f"정답 정책 {daejeon_policy.TITLES[request.target_policy]} · " if daejeon else "")
+            + (
+                f"정답 정책 {daejeon_policy.TITLES[request.target_policy]} · "
+                if daejeon
+                else ""
+            )
             + f"{profile_label(request.profile, labels, region=request.region)} · 학습 {', '.join(request.training)} · "
             f"검증 {request.start} ~ {request.end}"
         )
@@ -249,7 +306,7 @@ def workflow_workspace(
                 )
 
     def draw() -> WorkflowRecord | None:
-        nonlocal last_record
+        nonlocal last_record, stop_result
         occupied = training_job.occupied
         start_button.set_enabled(not occupied and picker.ready())
         if jobs.value is None:
@@ -257,8 +314,18 @@ def workflow_workspace(
             return None
         try:
             job = WorkflowRecord(history_root, jobs.value)
-            record = job.read()
+            activity = job.read_activity()
+            if activity is None:
+                if not last_record or last_record.get("id") != job.id:
+                    clear_record("실행 상태 확인 중")
+                return None
+            record, active = activity
             status = record["status"]
+            if not active and status in {"running", "stopping"}:
+                status = record["status"] = "interrupted"
+                for step in record["steps"].values():
+                    if step["status"] == "running":
+                        step["status"] = status
             status_label = STATES[status]
             request = WorkflowRequest(**record["request"])
             if request.region != region:
@@ -269,8 +336,48 @@ def workflow_workspace(
         except (OSError, ValueError, KeyError, TypeError):
             clear_record("선택한 실행 기록을 읽을 수 없습니다.")
             return None
+        publishing = bool(record.get("publishing"))
+        if stop_result and stop_result[0] == job.id:
+            job_id, requested_attempt, accepted, observed_attempt = stop_result
+            current_attempt = record["attempt"]
+            if observed_attempt is None:
+                observed_attempt = (
+                    current_attempt
+                    if accepted is False and current_attempt != requested_attempt
+                    else requested_attempt
+                )
+                stop_result = (job_id, requested_attempt, accepted, observed_attempt)
+            if observed_attempt == current_attempt:
+                stale = accepted is False and requested_attempt != current_attempt
+                stop_note.set_text(
+                    stop_feedback(
+                        accepted,
+                        status,
+                        active,
+                        stale_attempt=stale,
+                        publishing=publishing,
+                    )
+                )
+            else:
+                stop_note.set_text("")
+        else:
+            stop_note.set_text("")
+        if (
+            active
+            and status == "running"
+            and not publishing
+            and (job.id, record["attempt"]) not in pending_stops
+        ):
+            set_stop_target(job.id, record["attempt"])
+            stop.enable()
+        else:
+            set_stop_target(None, None)
+            stop.disable()
         resumable = (
-            job if not occupied and status in {"pending", "failed", "running"} else None
+            job
+            if not occupied
+            and status in {"pending", "failed", "stopped", "interrupted"}
+            else None
         )
         resume.set_enabled(resumable is not None)
         return resumable
@@ -296,6 +403,10 @@ def workflow_workspace(
         feedback.set_text("Prefect 실행을 준비하는 중")
         try:
             output = await run.io_bound(execute_workflow, job)
+            if output is None and not feedback.is_deleted:
+                feedback.set_text(
+                    "정지 완료" if job.read()["status"] == "stopped" else ""
+                )
             if output is not None and not feedback.is_deleted:
                 feedback.set_text(f"워크플로우 완료 · {output}")
                 if is_current():
@@ -326,8 +437,8 @@ def workflow_workspace(
             period, features = picker.selection()
             request = WorkflowRequest(
                 str(drive.resolve()),
-                str(output_dir),
-                str(models_dir),
+                str(output_dir.resolve()),
+                str(models_dir.resolve()),
                 str(local_tracking_dir().resolve()),
                 period.training,
                 period.validation[0],
@@ -394,6 +505,58 @@ def workflow_workspace(
         last_record = None
         draw()
 
+    async def request_stop(event: events.GenericEventArguments) -> None:
+        nonlocal stop_result
+        args = event.args
+        if isinstance(args, dict):
+            job_id = args.get("job_id")
+            raw_attempt = args.get("attempt")
+        elif args is None:
+            job_id = stop.props.get("data-workflow-id")
+            raw_attempt = stop.props.get("data-attempt")
+        else:
+            return
+        if not job_id or job_id != jobs.value:
+            return
+        if isinstance(raw_attempt, bool):
+            return
+        if isinstance(raw_attempt, int):
+            attempt = raw_attempt
+        elif isinstance(raw_attempt, str) and raw_attempt.isdigit():
+            attempt = int(raw_attempt)
+        else:
+            return
+        target = (job_id, attempt)
+        if target in pending_stops:
+            return
+        job = WorkflowRecord(history_root, job_id)
+        pending_stops.add(target)
+        stop.disable()
+        try:
+            accepted = await run.io_bound(job.request_stop, attempt=attempt)
+        except (OSError, ValueError, RuntimeError):
+            accepted = None
+        finally:
+            pending_stops.discard(target)
+        if not feedback.is_deleted and jobs.value == job.id:
+            stop_result = (job.id, attempt, accepted, None)
+            draw()
+            if last_record is None:
+                stop_note.set_text("중지 예약 실패 · 서버 상태를 확인할 수 없습니다.")
+
+    stop.on(
+        "click",
+        request_stop,
+        js_handler=(
+            "(evt) => {"
+            " const ds = evt?.currentTarget?.dataset;"
+            " emit({"
+            '   job_id: ds?.workflowId ?? element.props["data-workflow-id"] ?? null,'
+            '   attempt: ds?.attempt ?? element.props["data-attempt"] ?? null,'
+            " });"
+            "}"
+        ),
+    )
     picker.on_change = lambda: start_button.set_enabled(not training_job.occupied and picker.ready())
     start_button.on_click(start_workflow)
     resume.on_click(resume_workflow)
