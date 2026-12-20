@@ -221,6 +221,7 @@ def test_saved_files_show_quality_warnings():
             "total_changes": 1,
         },
     }
+    record["collection_summary"]["quality_unavailable"] = 0
     detail = _row(record)
     assert detail["collection"] == "성공 · 품질 확인"
     assert "제외 2건 · 중복 3건 · 총건수 변동 1회" in detail["coverage"]
@@ -238,6 +239,48 @@ def test_saved_files_show_quality_warnings():
             await user.should_see("원본 품질 미확인 · 00:00")
 
     asyncio.run(check())
+
+
+def test_legacy_quality_counts_do_not_imply_full_coverage():
+    from ai_backend.ui.collection_workspace import _rental_panel, _row
+
+    summary = {
+        "recent_files": 3,
+        "written": 3,
+        "invalid_rows": 1,
+        "duplicate_rows": 0,
+        "return_conflicts": 0,
+        "total_changes": 0,
+    }
+    record = {
+        "kind": "rental_history",
+        "collection": "success",
+        "upload": "success",
+        "started_at": "2024-01-05T00:02:00+09:00",
+        "collection_summary": summary,
+    }
+    detail = _row(record)
+    assert detail["collection"] == "성공 · 검증 범위 미상"
+    assert "제외 1건" in detail["coverage"] and "검증 범위 미상" in detail["coverage"]
+
+    async def check():
+        page = partial(
+            _rental_panel, [record], DAY, datetime(2024, 1, 5, 0, 5, tzinfo=KST)
+        )
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("품질 검증 범위 미상 · 00:00")
+
+    asyncio.run(check())
+    for value in (None, -1, False, "0"):
+        summary["quality_unavailable"] = value
+        assert _row(record)["collection"] == "성공 · 검증 범위 미상"
+    for value in (0, []):
+        summary["quality_unavailable"] = value
+        assert _row(record)["collection"] == "성공 · 품질 확인"
+    del summary["quality_unavailable"]
+    summary["failed"] = 1
+    assert _row(record)["collection"] == "부분 성공"
 
 
 def test_unavailable_quality_distinguished_from_zero_and_failure():
