@@ -472,6 +472,7 @@ def train_workflow_model(
             if origin and origin.get("share_digest")
             else None
         )
+        spec = job.experiment()
         saved = train_model_c(
             request.dataset_root,
             Path(request.models),
@@ -493,6 +494,8 @@ def train_workflow_model(
             operator=request.operator,
             tracking_dir=Path(request.tracking),
             run_id=job.model_id,
+            run_title=spec.title,
+            run_description=spec.description,
             resume=True,
             boundary=job.boundary,
             validation_dir=job.path.parent / "validation",
@@ -886,7 +889,7 @@ def training_workflow(root: str, job_id: str) -> str | None:
 def run_workflow_steps(job: WorkflowRecord) -> str:
     data = job.read()
     job.update(prefect_runs=[*data["prefect_runs"], str(flow_run.id)])
-    request = WorkflowRequest(**data["request"])
+    request = job.experiment(data).request
     pending = _pending_publication(job, request, data)
     if pending is not None:
         return validate_and_publish(job, *pending)
@@ -975,6 +978,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
     parser.add_argument("--resume")
+    parser.add_argument("--run-title", help="실험 제목 (기본값은 생성일)")
+    parser.add_argument("--run-description", help="실험 설명")
+    parser.add_argument("--group-id", help="함께 비교할 실험의 그룹 ID")
     parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
     parser.add_argument("--drive-root", type=Path)
     parser.add_argument("--dataset-dir", type=Path)
@@ -1025,6 +1031,9 @@ def main() -> None:
                         args.features,
                         args.tune_trials,
                         args.tune_space,
+                        args.run_title,
+                        args.run_description,
+                        args.group_id,
                     )
                 )
                 or args.prepare_missing
@@ -1080,6 +1089,9 @@ def main() -> None:
                     if args.settings
                     else None,
                 ),
+                title=args.run_title or "",
+                description=args.run_description or "",
+                group_id=args.group_id,
             )
         print(f"워크플로우 ID · {job.id}", flush=True)
         output = execute_workflow(job)

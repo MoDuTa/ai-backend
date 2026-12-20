@@ -14,6 +14,7 @@ from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
 from ai_backend.flows.training_pipeline import execute_workflow
 from ai_backend.flows.workflow_state import (
     LABELS,
+    ExperimentSpec,
     WorkflowRecord,
     WorkflowRequest,
     create_workflow,
@@ -130,6 +131,18 @@ def workflow_workspace(
             )
             minutes.on_value_change(picker.invalidate)
             ui.separator()
+            title = (
+                ui.input("실험 제목 (선택)", placeholder="비워 두면 생성일 사용")
+                .props("outlined dense")
+                .classes("w-full")
+                .mark("workflow-title")
+            )
+            description = (
+                ui.textarea("실험 설명 (선택)", placeholder="비교할 조건이나 가설")
+                .props("outlined dense autogrow")
+                .classes("w-full")
+                .mark("workflow-description")
+            )
             algorithm = (
                 ui.select(ALGORITHM_LABELS, value="lightgbm", label="학습 알고리즘")
                 .props("outlined dense")
@@ -257,7 +270,8 @@ def workflow_workspace(
         resume.disable()
         last_record = None
 
-    def show_record(record: dict, status_label: str, request: WorkflowRequest) -> None:
+    def show_record(record: dict, status_label: str, spec: ExperimentSpec) -> None:
+        request = spec.request
         attempt = record["attempt"]
         prefect_runs = record["prefect_runs"]
         steps = record["steps"]
@@ -283,6 +297,10 @@ def workflow_workspace(
             details += f" · Optuna {request.tuning_trials} Trial"
         if prefect_runs:
             details += f" · Prefect {prefect_runs[-1]}"
+        if spec.title:
+            details = f"{spec.title} · {details}"
+        if spec.description:
+            details += f" · {spec.description}"
         overview.set_text(details)
         stages.clear()
         with stages:
@@ -327,11 +345,11 @@ def workflow_workspace(
                     if step["status"] == "running":
                         step["status"] = status
             status_label = STATES[status]
-            request = WorkflowRequest(**record["request"])
-            if request.region != region:
+            spec = job.experiment(record)
+            if spec.request.region != region:
                 raise ValueError("선택한 지역과 실행 기록이 다릅니다.")
             if record != last_record:
-                show_record(record, status_label, request)
+                show_record(record, status_label, spec)
                 last_record = record
         except (OSError, ValueError, KeyError, TypeError):
             clear_record("선택한 실행 기록을 읽을 수 없습니다.")
@@ -415,9 +433,13 @@ def workflow_workspace(
             if not feedback.is_deleted:
                 feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
 
-    async def create_and_execute(request: WorkflowRequest) -> None:
+    async def create_and_execute(
+        request: WorkflowRequest, run_title: str, run_description: str
+    ) -> None:
         try:
-            job = create_workflow(workflow_dir, request)
+            job = create_workflow(
+                workflow_dir, request, title=run_title, description=run_description
+            )
         except (OSError, ValueError) as exc:
             feedback.set_text(str(exc))
             return
@@ -459,7 +481,9 @@ def workflow_workspace(
         except (OSError, ValueError) as exc:
             feedback.set_text(str(exc))
             return
-        await submit(partial(create_and_execute, request))
+        await submit(
+            partial(create_and_execute, request, title.value or "", description.value or "")
+        )
 
     async def resume_workflow() -> None:
         if training_job.occupied:

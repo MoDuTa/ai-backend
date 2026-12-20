@@ -61,6 +61,17 @@ USER_HOME = re.compile(
 )
 
 
+def validate_run_description(run_description: str | None) -> str:
+    description = (
+        (run_description or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    )
+    if len(description) > RUN_DESCRIPTION_LIMIT:
+        raise ValueError(f"실행 설명은 {RUN_DESCRIPTION_LIMIT}자 이내로 입력하세요.")
+    if "\x00" in description:
+        raise ValueError("실행 설명에 널 문자를 사용할 수 없습니다.")
+    return description
+
+
 def redact_user_home(message: str) -> str:
     """Mask a home directory while retaining the file or subfolder named by the error."""
     home = Path(os.path.expanduser("~"))

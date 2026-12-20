@@ -406,6 +406,8 @@ def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
             algorithm=algorithm,
             settings={thread_key: 1},
         ),
+        title="월별 비교",
+        description="검증 기간 고정",
     )
     request = WorkflowRequest(**job.read()["request"])
     datasets = {}
@@ -472,6 +474,8 @@ def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
         == published_dir
     )
     shared = read_model_run(published_dir, "공유 Drive")
+    assert shared.manifest["run_title"] == "월별 비교"
+    assert shared.manifest["run_description"] == "검증 기간 고정"
     assert shared.algorithm == algorithm
     assert shared.manifest["training_settings"] == request.settings
     feature_file = (
@@ -811,6 +815,8 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
             [algorithm] = user.find(marker="workflow-algorithm").elements
             [rounds] = user.find(marker="workflow-rounds").elements
             with user:
+                user.find(marker="workflow-title").elements.pop().set_value("봄 비교")
+                user.find(marker="workflow-description").elements.pop().set_value("월 피처만")
                 algorithm.set_value("random_forest")
                 assert rounds.value == 100
                 rounds.set_value(7)
@@ -832,6 +838,8 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
 
     asyncio.run(submit())
     [job] = executions
+    assert job.experiment().title == "봄 비교"
+    assert job.experiment().description == "월 피처만"
     request = job.read()["request"]
     assert request["training"] == ["2024-04", "2024-05"]
     assert request["features"] == ["month"]

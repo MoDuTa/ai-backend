@@ -88,6 +88,7 @@ from ai_backend.training.run_history import (
     local_tracking_dir,
     publish_run,
     tracked_run,
+    validate_run_description,
 )
 from ai_backend.training.study_sharing import save_model_study
 from ai_backend.training.training_settings import (
@@ -475,13 +476,7 @@ def train_model_c(
     created_at = datetime.now(timezone(timedelta(hours=9)))
     # 제목은 표시용이며 중복될 수 있다. 경로와 이력 연결은 실행 ID만 사용한다.
     title = validate_run_title(run_title or "") or created_at.date().isoformat()
-    description = (
-        (run_description or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-    )
-    if len(description) > RUN_DESCRIPTION_LIMIT:
-        raise ValueError(f"실행 설명은 {RUN_DESCRIPTION_LIMIT}자 이내로 입력하세요.")
-    if "\x00" in description:
-        raise ValueError("실행 설명에 널 문자를 사용할 수 없습니다.")
+    description = validate_run_description(run_description)
     if run_id is None:
         run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     elif not re.fullmatch(r"run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}", run_id):

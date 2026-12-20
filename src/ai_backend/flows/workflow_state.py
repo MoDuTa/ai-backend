@@ -25,8 +25,11 @@ from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
 from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.model_c_metrics import normalize_selection_metric
 from ai_backend.training.prediction_horizons import PredictionHorizon
-from ai_backend.training.run_history import Operator
-from ai_backend.training.training_settings import resolve_training_settings
+from ai_backend.training.run_history import Operator, validate_run_description
+from ai_backend.training.training_settings import (
+    resolve_training_settings,
+    validate_run_title,
+)
 from ai_backend.training.tuning_space import tuning_space_from_config
 
 DEFAULT_WORKFLOWS_DIR = storage_settings.WORKFLOWS
@@ -174,6 +177,39 @@ class WorkflowRequest:
 
 
 @dataclass(frozen=True)
+class ExperimentSpec:
+    """한 실행의 식별 정보와 실제 입력을 묶되, 기존 request를 중복 저장하지 않는다."""
+
+    experiment_id: str
+    group_id: str
+    title: str
+    description: str
+    request: WorkflowRequest
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.group_id, str) or not re.fullmatch(
+            r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", self.group_id
+        ):
+            raise ValueError("실험 그룹 ID는 영문·숫자로 시작하는 64자 이내 영문·숫자·_·- 조합입니다.")
+        if not isinstance(self.title, str) or not isinstance(self.description, str):
+            raise TypeError("실험 제목과 설명은 문자열로 입력하세요.")
+        object.__setattr__(self, "title", validate_run_title(self.title))
+        object.__setattr__(self, "description", validate_run_description(self.description))
+
+    def to_record(self) -> dict:
+        return {
+            "experiment": {
+                "schema_version": 1,
+                "experiment_id": self.experiment_id,
+                "group_id": self.group_id,
+                "title": self.title,
+                "description": self.description,
+            },
+            "request": self.request.to_record(),
+        }
+
+
+@dataclass(frozen=True)
 class WorkflowRecord:
     root: Path
     id: str
@@ -192,6 +228,34 @@ class WorkflowRecord:
 
     def read(self) -> dict:
         return json.loads(windows_access(lambda: self.path.read_text(encoding="utf-8")))
+
+    @property
+    def experiment_id(self) -> str:
+        return self.id.replace("workflow-", "experiment-", 1)
+
+    def experiment(self, data: dict | None = None) -> ExperimentSpec:
+        """구버전의 단독 실험도 파일을 바꾸지 않고 항상 같은 ID로 조회한다."""
+        if data is None:
+            data = self.read()
+        request = WorkflowRequest(**data["request"])
+        if "experiment" not in data:
+            return ExperimentSpec(self.experiment_id, self.experiment_id, "", "", request)
+        meta = data["experiment"]
+        if (
+            not isinstance(meta, dict)
+            or type(meta.get("schema_version")) is not int
+            or meta["schema_version"] != 1
+            or meta.get("experiment_id") != self.experiment_id
+            or data.get("id") != self.id
+        ):
+            raise ValueError("실험 명세 버전 또는 실행 ID를 확인하세요.")
+        return ExperimentSpec(
+            self.experiment_id,
+            meta.get("group_id"),
+            meta.get("title"),
+            meta.get("description"),
+            request,
+        )
 
     def write(self, data: dict) -> None:
         # 브라우저가 조회할 때 항상 앞 버전 또는 새 버전 전체를 읽습니다.
@@ -309,7 +373,14 @@ class WorkflowRecord:
             self.write(data)
 
 
-def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
+def create_workflow(
+    root: Path,
+    request: WorkflowRequest,
+    *,
+    title: str = "",
+    description: str = "",
+    group_id: str | None = None,
+) -> WorkflowRecord:
     if not Path(request.drive).is_dir():
         raise ValueError("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
     if request.region == SEOUL:
@@ -335,6 +406,16 @@ def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
         regional_output(root.resolve(), request.region),
         f"workflow-{created:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}",
     )
+    # 단독 실행은 자신을 그룹의 시작으로 삼는다. 이어 실행은 이 명세를 유지한다.
+    spec = ExperimentSpec(
+        job.experiment_id,
+        job.experiment_id if group_id is None else group_id,
+        title,
+        description,
+        replace(request, training=training),
+    )
+    if not spec.title:
+        spec = replace(spec, title=created.date().isoformat())
     job.path.parent.mkdir(parents=True)
     steps = {
         f"{stage}:{month}": {"status": "pending"}
@@ -347,7 +428,7 @@ def create_workflow(root: Path, request: WorkflowRequest) -> WorkflowRecord:
     job.write(
         {
             "id": job.id,
-            "request": request.to_record(),
+            **spec.to_record(),
             "scoring_version": FLOW_SCORING_VERSION,
             "created_at": created.isoformat(timespec="seconds"),
             "attempt": 0,
