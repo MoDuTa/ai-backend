@@ -139,6 +139,58 @@ def test_midpoint_pickup_is_reported_in_step_and_day_totals():
     assert dispatch["assigned_pickup"] == dispatch["picked_up"] == 8
 
 
+@pytest.mark.parametrize("fail_at_midpoint", [False, True])
+def test_dispatch_failure_requires_fresh_engine(monkeypatch, fail_at_midpoint):
+    stations = tuple(replace(s, inventory=10) for s in (A, B))
+    initial = NetworkSnapshot(AT, stations, (CenterState("C01", 1, 0, 0, 15),))
+    ride = Trip(
+        "ride", AT + timedelta(minutes=1), AT + timedelta(minutes=2), "101", "102"
+    )
+
+    def build():
+        fleet = VehicleFleet(
+            [Truck("T", "C01", BASE)], {"C01": BASE}, {"101": BASE, "102": BASE}
+        )
+        return SimulationEngine(
+            initial,
+            [ride],
+            vehicles=fleet,
+            midpoint_dispatch=True,
+            operating_ranges=lambda _: {"101": BOUNDS, "102": BOUNDS},
+        ), fleet
+
+    engine, fleet = build()
+    dispatch = fleet.dispatch
+
+    def fail_once(decision, *, checked_at=None):
+        if (checked_at is not None) == fail_at_midpoint:
+            if checked_at is not None:
+                assert checked_at == AT + timedelta(minutes=5)
+                assert [
+                    s.inventory for s in decision.observation.snapshot.stations
+                ] == [9, 11]
+            monkeypatch.setattr(fleet, "dispatch", dispatch)
+            raise RuntimeError("배차 실패")
+        return dispatch(decision, checked_at=checked_at)
+
+    monkeypatch.setattr(fleet, "dispatch", fail_once)
+    with pytest.raises(ValueError, match="규칙 배차"):
+        engine.step({"101": HALF})
+    assert not engine.failed
+    with pytest.raises(RuntimeError, match="배차 실패"):
+        engine.step()
+    assert engine.failed and engine.snapshot.at == AT
+    for retry in (engine.observe, engine.plan, engine.step):
+        with pytest.raises(RuntimeError, match="새 엔진"):
+            retry()
+
+    fresh, _ = build()
+    result = fresh.step()
+    assert len(result.events) == 2
+    assert [s.inventory for s in result.snapshot.stations] == [9, 11]
+    assert not fresh.failed
+
+
 def test_midpoint_retained_visit_does_not_count_as_new_assignment():
     truck = Truck("T", "C01", BASE, 4)
     initial = NetworkSnapshot(AT, (A,), (CenterState("C01", 1, 4, 0, 11),))

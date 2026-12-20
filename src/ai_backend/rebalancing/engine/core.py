@@ -1,7 +1,8 @@
 """10분 단위 서울 전역 정책 결정과 사건 실행. 외부 서비스나 파일 경로를 참조하지 않는다."""
 
 from collections import Counter
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
@@ -182,6 +183,29 @@ class SimulationEngine:
         self._vehicles = vehicles
         self._observation: PolicyInput | None = None
         self._plan: StepPlan | None = None
+        self._failed = False
+
+    @property
+    def failed(self) -> bool:
+        """부분 처리된 실행은 진단만 가능하며, 같은 입력으로 새 엔진을 만들어야 한다."""
+        return self._failed or self._fleet.failed
+
+    def _ensure_usable(self) -> None:
+        if self._fleet.failed:
+            raise ConservationError("수량 불일치로 중단한 실행입니다.")
+        if self._failed:
+            raise RuntimeError(
+                "배차 또는 구간 처리가 중단되었습니다. 새 엔진으로 다시 실행하세요."
+            )
+
+    @contextmanager
+    def _mutating(self) -> Iterator[None]:
+        # 큐·차량·정산은 스냅샷보다 먼저 바뀌므로 예외 후 같은 구간을 다시 실행할 수 없다.
+        try:
+            yield
+        except BaseException:
+            self._failed = True
+            raise
 
     @property
     def return_limit(self) -> ReturnLimit:
@@ -262,6 +286,7 @@ class SimulationEngine:
 
     def observe(self) -> PolicyInput:
         """현재 구간의 사건을 처리하기 전에 전역 상태를 한 번만 예측한다."""
+        self._ensure_usable()
         if self._observation is None:
             at = self.snapshot.at
             full_plan = at == planning_period(at)
@@ -281,6 +306,7 @@ class SimulationEngine:
 
     def plan(self, actions: Mapping[str, StationAction] | None = None) -> StepPlan:
         """직접 전달한 행동이 있으면 내장 정책 대신 사용한다. 계획만으로 재고는 바뀌지 않는다."""
+        self._ensure_usable()
         if self._plan is not None:
             if actions is not None and actions != self._plan.decision.actions:
                 raise ValueError("이미 확정한 구간의 행동을 바꿀 수 없습니다.")
@@ -296,6 +322,11 @@ class SimulationEngine:
             a.intervention is not None for a in actions.values()
         ):
             raise ValueError("중간 점검은 규칙 배차에만 적용합니다.")
+        # 행동 검증 오류는 수정 후 재시도할 수 있다. 차량 상태 변경은 여기서 시작한다.
+        with self._mutating():
+            return self._dispatch(decision)
+
+    def _dispatch(self, decision: PolicyDecision) -> StepPlan:
         plans = {}
         if self._vehicles is not None:
             plans.update(self._vehicles.dispatch(decision))
@@ -319,6 +350,7 @@ class SimulationEngine:
 
     def schedule_completion(self, event: TruckCompletion) -> None:
         """현재 또는 이후 구간의 확정 상하차를 등록한다. 동일한 재전송은 무시한다."""
+        self._ensure_usable()
         if self._vehicles is not None:
             raise ValueError("차량 배차 중에는 수동 완료 사건을 등록할 수 없습니다.")
         station = self.snapshot.by_station.get(event.task.station_no)
@@ -328,9 +360,11 @@ class SimulationEngine:
 
     def step(self, actions: Mapping[str, StationAction] | None = None) -> StepResult:
         """[현재 시각, 현재 시각 + 10분) 안의 사건만 처리해 다음 상태를 반환한다."""
-        if self._fleet.failed:
-            raise ConservationError("수량 불일치로 중단한 실행입니다.")
         plan = self.plan(actions)
+        with self._mutating():
+            return self._execute_step(plan)
+
+    def _execute_step(self, plan: StepPlan) -> StepResult:
         stop = self.snapshot.at + STEP
         interval = Interval(self.snapshot, self.return_limit)
         results = []
