@@ -88,10 +88,33 @@ def test_reject_wrong_region_or_drive_before_reading_trips(
     assert not sources
 
 
-def test_tashu_uses_same_average_and_dispatch_for_mileage_comparison(
-    tmp_path, monkeypatch
-):
+def test_tashu_forecast_dispatch_and_offline_diagnostics(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    sample = {"active": 3, "slots": 4, "rate": 0.75, "inactive": {"missing_range": 1}}
+
+    def saved(key, region):
+        assert (key, region) == ("sample", DAEJEON)
+        return {
+            **sample,
+            "by_center": {"1": sample},
+            "intervals": [
+                dict(
+                    sample,
+                    at="2026-05-06T00:00:00+09:00",
+                    approved_points=100,
+                    remaining=0,
+                )
+            ],
+        }, {
+            "limit": 100,
+            "closing_remaining": 0,
+            "offer_unavailable_at": "2026-05-06T00:09:00+09:00",
+        }
+
+    monkeypatch.setattr(
+        scenario_workspace, "saved_options", lambda region: ({"sample": "기록"}, 0)
+    )
+    monkeypatch.setattr(scenario_workspace, "read_diagnostics", saved)
 
     def page():
         enter, _, _ = workspace.simulation_workspace(lambda: None)
@@ -116,6 +139,10 @@ def test_tashu_uses_same_average_and_dispatch_for_mileage_comparison(
                 )
                 assert interval.value == (0 if key == "A" else 10)
                 assert not interval.enabled
+            user.find(kind=ui.button, content="적용률·예산 진단").click()
+            await user.should_see("정책 적용 가능 75.0%")
+            await user.should_see("추가 지급 제안 중단 · 00:09:00")
+            await user.should_see("제외 사유 · 적정 재고 1")
             mode.set_value("비교·판정")
             await user.should_see("타슈 모의 실험")
 

@@ -116,7 +116,9 @@
 
 **지역별 화면 연결**은 `ui/dashboard.py`의 `update_policy_tabs`에서 관리합니다. 지도는 `ui/regional_map.py`의 `MAPS`, 강화학습과 검증은 `rebalancing/regions.py`에서 지원 지역을 확인합니다. 두 지역 모두 운행 재생과 정책 검증을 지원합니다. 대전은 `simulation/daejeon.py`에서 전월 기준판과 건별 ZIP을 읽습니다. `rebalancing/adapters/daejeon.py`의 `audit_day`로 10분 실적을 대조하고, 공통 엔진에 넘길 때는 자정 상태와 반납 규칙을 명시합니다. 타슈 입력 변경 시 `tests/test_tashu_replay.py`를 실행합니다.
 
-**대전 정책 E**는 `load_experiment_day`에서 대여소별 모의 재고 5대·거치대 10개를 지정합니다. 모의 센터 1곳, 과거 평균 B v2, 10분 규칙 배차를 공통으로 두고 B·C·E를 비교합니다. 서울 공동 정책 F와 실측 재고 평가는 대전에 적용하지 않습니다. 초기 조건·예측 방식 변경 시 입력·예측기 버전을 갱신하고 `tests/rebalancing/test_regional_rl.py`, `tests/test_regional_dashboard.py`, `tests/test_regional_replay.py`로 두 지역의 정책 선택과 기록 분리를 검증합니다.
+**대전 정책 E**는 `load_experiment_day`에서 대여소별 모의 재고 5대·거치대 10개를 지정합니다. 모의 센터 1곳, 같은 예측기(과거 평균 B v2 또는 대전 120분 모델 C), 10분 규칙 배차를 공통으로 두고 B·C·E를 비교합니다. 서울 공동 정책 F와 실측 재고 평가는 대전에 적용하지 않습니다. 초기 조건·예측 방식 변경 시 입력·예측기 버전을 갱신하고 `tests/rebalancing/test_regional_rl.py`, `tests/test_regional_dashboard.py`, `tests/test_regional_replay.py`로 두 지역의 정책 선택과 기록 분리를 검증합니다.
+
+두 지역의 정책 학습·검증에는 `rebalancing/experiment_settings.py`의 동일한 운영 조건과 보상 정의를 사용합니다. 모델 C는 당일 시민 반응과 무관한 피처로 한정하고 모델을 선정한 마지막 달 이후에 정책을 학습합니다. 예측기와 저장 형식을 바꾸면 `uv run --locked --group rl pytest -q tests/test_rl_model_bridge.py tests/test_regional_replay.py tests/rebalancing`으로 6개 회귀 모델 연결, 정책 재개, 하루 진단과 과거 기록 호환을 확인합니다.
 
 **운행 재생**을 연결할 때는 `simulation/replay.py`의 `ReplaySource`에 해당 지역의 대여소 기준판과 하루 운행 조회 함수를 함께 등록합니다. 대여소 인덱스와 운행 출발·도착 ID의 자료형을 맞추고, 캐시는 공통 코드가 분리한 경로를 사용합니다. 기존 기간 비교 규칙과 실측 재고를 검증한 경우에만 `observations`를 연결합니다. 모델·검증 기록·비교 이력을 조회할 때 지역 ID를 명시하고, 미등록 지역에 서울 자료를 대신 표시하지 않습니다. 변경 후 `tests/test_regional_replay.py`, `tests/test_regional_dashboard.py`와 `tests/test_simulation_workspace.py`에서 지역별 재생·전환·재접속을 확인합니다.
 

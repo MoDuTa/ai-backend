@@ -97,9 +97,10 @@ def test_dashboard_all_regions_and_card_drilldown(tmp_path, monkeypatch):
             await user.should_see("Drive 연결됨", retries=60)
             tabs = user.find(kind=ui.tab).elements
             ordered = [t.props["name"] for t in sorted(tabs, key=lambda t: t.id)]
-            assert ordered[ordered.index("workflow") :][:3] == [
+            assert ordered[ordered.index("workflow") :][:4] == [
                 "workflow",
                 "collection",
+                "rl",
                 "simulation",
             ]
             await user.should_see(marker="inventory-seoul", retries=60)
