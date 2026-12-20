@@ -1,0 +1,241 @@
+"""갱신 직후 중단한 서울 E/F 정책을 새 환경에서 복원한다."""
+
+import json
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from ai_backend.rebalancing.contracts import (
+    CenterState,
+    Demand,
+    InventoryRange,
+    NetworkSnapshot,
+    StationForecast,
+    StationState,
+    Usage,
+)
+from ai_backend.rebalancing.engine import SimulationEngine, Trip
+from ai_backend.rebalancing.joint_policy import ActionSpace
+from ai_backend.rebalancing.observations import SlotLayout
+from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+pytest.importorskip("gymnasium")
+torch = pytest.importorskip("torch")
+from ai_backend.rebalancing.gym_env import RebalancingEnv
+from ai_backend.rebalancing.mileage_training import (
+    PPOSettings,
+    train_joint,
+    train_mileage,
+)
+from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, load_policy
+
+DAY = datetime(2025, 2, 12, tzinfo=timezone(timedelta(hours=9))).date()
+SETTINGS = PPOSettings(rollout_steps=3, batch_size=2, epochs=2)
+ROOT = Path("data/rebalancing_runs/example")
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    old = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield CheckpointRun("example", "input-1", "predictor-1", "mapping-1")
+    finally:
+        torch.set_num_threads(old)
+
+
+def environment(
+    space=ActionSpace.MILEAGE,
+    *,
+    center="C",
+    limit=4,
+    holidays=(DAY,),
+    rider=None,
+    history=None,
+):
+    def build(day, seed):
+        at = datetime.combine(day, datetime.min.time(), timezone(timedelta(hours=9)))
+        station = StationState(
+            "A",
+            center,
+            20,
+            2 + seed % 4,
+            True,
+            pending_delivery=0,
+            pending_pickup=0,
+            usage_history=(Usage(0, 0),) * 6 if history is None else history,
+        )
+        other = replace(station, station_no="B", inventory=16, center_id="D")
+        snapshot = NetworkSnapshot(
+            at, (station, other), tuple(CenterState(i, 0, 0, 0, 0) for i in ("C", "D"))
+        )
+        zero = Demand(0, 0)
+        return SimulationEngine(
+            snapshot,
+            [Trip("t", at, at + timedelta(minutes=5), "A", "B")],
+            mileage_seed=seed,
+            rider_ids={"t": rider} if rider is not None else None,
+            predictor=FixedDemandPredictor(StationForecast(zero, zero, zero)),
+            operating_ranges=lambda s: dict.fromkeys(
+                s.by_station, InventoryRange(5, 10, 15)
+            ),
+        )
+
+    return RebalancingEnv(
+        [DAY, DAY + timedelta(days=1)],
+        SlotLayout(("A", "B", "absent"), ("C", "D")),
+        build,
+        space=space,
+        max_steps=limit,
+        holidays=holidays,
+    )
+
+
+def test_waits_for_first_active_station_before_saving(run):
+    def sparse():
+        return environment(limit=10, history=(Usage(),) * 6)
+
+    updates = []
+    args = {"settings": SETTINGS, "checkpoint": run, "on_update": updates.append}
+    with pytest.raises(ValueError, match="학습 구간"):
+        train_mileage(sparse(), steps=5, **args)
+    assert not updates and not list(ROOT.glob("step-*"))
+    _, reports = train_mileage(sparse(), steps=9, **args)
+    assert updates == [reports[-1]]
+    assert len(list(ROOT.glob("step-*"))) == 1
+    assert sum(r.steps for r in reports) == 9
+
+
+@pytest.mark.parametrize(
+    "space,train",
+    [(ActionSpace.MILEAGE, train_mileage), (ActionSpace.JOINT, train_joint)],
+)
+@pytest.mark.parametrize("limit", [3, 4])
+def test_resume_and_inference_match_uninterrupted(run, space, train, limit):
+    args = {"steps": 12, "settings": SETTINGS, "seed": 17}
+    expected, updates = train(environment(space, limit=limit), **args)
+
+    def interrupt(_):
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        train(
+            environment(space, limit=limit), checkpoint=run, on_update=interrupt, **args
+        )
+    (ROOT / ".pending-crash").mkdir()
+    env = environment(space, limit=limit)
+    callbacks = []
+    actual, reports = train(
+        env, checkpoint=run, resume=True, on_update=callbacks.append, **args
+    )
+    assert reports == updates and callbacks == reports[1:]
+    assert len(list(ROOT.glob("step-*"))) == 4
+    assert load_policy(run.run_id, step=3).layout == env.layout
+    state = torch.random.get_rng_state()
+    restored = load_policy(run.run_id, env=env)
+    assert torch.equal(state, torch.random.get_rng_state())
+    assert restored.holidays == actual.holidays == {DAY}
+    for k, v in expected.state_dict().items():
+        assert torch.equal(v, actual.state_dict()[k])
+        assert torch.equal(v, restored.state_dict()[k])
+    env.reset(seed=31)
+    for _ in range(limit):
+        a = actual.predict(env.current)
+        np.testing.assert_array_equal(a, restored.predict(env.current))
+        assert a[-1] == 0
+        assert env.step(a)[-1]["blocked_actions"] == 0
+    manifest = json.loads((ROOT / "step-000000012/manifest.json").read_bytes())
+    assert manifest["local_only"] and manifest["spec"]["seed"] == 17
+    assert manifest["normalization"]["mean"] == actual.mean.tolist()
+    assert manifest["spec"]["inputs"]["days"][str(DAY)]["center_mapping_sha256"]
+    assert manifest["spec"]["rewards"]["failures"] == 5
+
+
+def test_changed_training_inputs_rejected(run):
+    train_mileage(environment(), checkpoint=run, steps=3, settings=SETTINGS)
+    args = {"checkpoint": run, "steps": 6, "settings": SETTINGS}
+    with pytest.raises(FileExistsError):
+        train_mileage(environment(), **args)
+    with pytest.raises(ValueError, match="환경|정책"):
+        load_policy(run.run_id, env=environment(ActionSpace.JOINT))
+    for field in ("input_version", "predictor_version", "mapping_version"):
+        with pytest.raises(ValueError, match=field):
+            train_mileage(
+                environment(),
+                resume=True,
+                **{**args, "checkpoint": replace(run, **{field: "v2"})},
+            )
+    for env in (
+        environment(center="D"),
+        environment(limit=2),
+        environment(holidays=()),
+        environment(rider="new"),
+    ):
+        with pytest.raises(ValueError, match="재개 조건"):
+            train_mileage(env, resume=True, **args)
+    for change in (
+        {"seed": 3},
+        {"settings": replace(SETTINGS, gamma=0.5)},
+        {"steps": 1},
+    ):
+        with pytest.raises(ValueError):
+            train_mileage(environment(), resume=True, **{**args, **change})
+
+
+@pytest.mark.parametrize(
+    "name", ["policy.pt", "resume.pt", "manifest.json", "COMPLETE"]
+)
+def test_corruption_never_falls_back_to_previous_update(run, name):
+    train_mileage(environment(), checkpoint=run, steps=6, settings=SETTINGS)
+    (ROOT / "step-000000006" / name).write_bytes(b"broken")
+    with pytest.raises(ValueError, match="체크섬"):
+        train_mileage(
+            environment(), checkpoint=run, steps=9, settings=SETTINGS, resume=True
+        )
+    if name == "resume.pt":
+        assert not load_policy(run.run_id).training
+    else:
+        with pytest.raises(ValueError, match="체크섬"):
+            load_policy(run.run_id)
+    assert not load_policy(run.run_id, step=3).training
+
+
+def test_replay_rejects_mask_drift_and_inference_rejects_changed_columns(
+    run, monkeypatch
+):
+    train_mileage(environment(), checkpoint=run, steps=3, settings=SETTINGS)
+    env = environment()
+    masks = env.action_masks
+    monkeypatch.setattr(env, "action_masks", lambda: ~masks())
+    with pytest.raises(ValueError, match="마스크"):
+        train_mileage(env, checkpoint=run, resume=True, steps=6, settings=SETTINGS)
+    from ai_backend.rebalancing import gym_env
+
+    monkeypatch.setattr(
+        gym_env, "STATION_COLUMNS", tuple(reversed(gym_env.STATION_COLUMNS))
+    )
+    with pytest.raises(ValueError, match="관측 열"):
+        load_policy(run.run_id)
+
+
+def test_failed_write_preserves_previous_and_rejects_escape(run, monkeypatch):
+    with pytest.raises(ValueError):
+        replace(run, run_id="../outside")
+    with pytest.raises(ValueError):
+        train_mileage(environment(), steps=3, resume=True, checkpoint=run)
+    train_mileage(environment(), checkpoint=run, steps=3, settings=SETTINGS)
+
+    def failure(*args):
+        raise OSError("disk")
+
+    monkeypatch.setattr(torch, "save", failure)
+    with pytest.raises(OSError, match="disk"):
+        train_mileage(
+            environment(), checkpoint=run, steps=6, settings=SETTINGS, resume=True
+        )
+    assert list(ROOT.iterdir()) == [ROOT / "step-000000003"]
+    assert not load_policy(run.run_id).training

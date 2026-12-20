@@ -1,0 +1,282 @@
+"""지역별 A~G 실험. 최종 시험일은 후보 선택에 사용하지 않는다."""
+
+import argparse
+import json
+import os
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from .engine.mileage import experiment_limits
+from .evaluation.comparison import compare, summarize_case
+from .evaluation.scenarios import run_cases
+from .evaluation.supervised import ModelCSource, digest
+from .experiment_settings import Experiment
+from .regions import SEOUL, get_region
+
+
+def _check_pair(e, f, days):
+    left, right = e["spec"], f["spec"]
+    if Experiment(**left.get("experiment", {})) != Experiment(
+        **right.get("experiment", {})
+    ):
+        raise ValueError("E·F 트럭 조건 또는 보상 가중치가 다릅니다.")
+    if left["policy"]["policy"] != "E" or right["policy"]["policy"] != "F":
+        raise ValueError("마일리지 E와 공동 정책 F 순서로 선택하세요.")
+    for key in (
+        "seed",
+        "inputs",
+        "input_version",
+        "mapping_version",
+        "predictor_version",
+        "holidays",
+        "rewards",
+        "code_sha256",
+    ):
+        if left[key] != right[key]:
+            raise ValueError(f"E·F 학습 조건이 다릅니다. {key}")
+    training = tuple(date.fromisoformat(d) for d in left["inputs"]["days"])
+    if not training or max(training) >= min(days):
+        raise ValueError("정책 학습 마지막 날 이후의 검증일을 선택하세요.")
+    if e["steps"] != f["steps"] or any(
+        left["policy"][k] != right["policy"][k] for k in ("station_ids", "center_ids")
+    ):
+        raise ValueError("E·F 학습 단계 또는 대여소·센터 구성이 다릅니다.")
+
+
+def _policies(ids_e, ids_f, days, *, region, frozen=None):
+    from .policy_checkpoints import load_recorded_policy
+
+    if not ids_e or len(ids_e) != len(ids_f):
+        raise ValueError("각 학습 시드에 E·F 실행 ID를 하나씩 지정하세요.")
+    pairs = {}
+    records = {}
+    reference = None
+    for a, b in zip(ids_e, ids_f, strict=True):
+        e, left = load_recorded_policy(
+            a, step=frozen[a] if frozen else None, region=region
+        )
+        f, right = load_recorded_policy(
+            b, step=frozen[b] if frozen else None, region=region
+        )
+        _check_pair(left, right, days)
+        spec = left["spec"]
+        seed = spec["seed"]
+        if seed in pairs:
+            raise ValueError("중복된 학습 시드입니다.")
+        identity = (
+            spec.get("experiment", {}),
+            spec["inputs"],
+            spec["holidays"],
+            spec["code_sha256"],
+            left["steps"],
+        )
+        if reference is not None and reference != identity:
+            raise ValueError("학습 시드별 입력·코드 또는 학습 단계가 다릅니다.")
+        reference = identity
+        pairs[seed] = (e, f)
+        records[seed] = {
+            name: {
+                k: record[k]
+                for k in ("run_id", "steps", "spec", "normalization", "sha256")
+            }
+            for name, record in (("E", left), ("F", right))
+        }
+    return pairs, records
+
+
+def _save(path, report):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(report, stream, ensure_ascii=False, allow_nan=False)
+    return digest(path)
+
+
+def run_batch(
+    drive,
+    model_c,
+    days,
+    seeds,
+    ids_e,
+    ids_f,
+    budget,
+    *,
+    test_days=(),
+    datasets=None,
+    log=print,
+    _trial=None,
+    region=SEOUL,
+):
+    """날짜별로 한 번 준비하고 모든 시드에 재사용한다. 중단된 실행은 게시하지 않는다."""
+    if (
+        not days
+        or not seeds
+        or len(set(days)) != len(days)
+        or len(set(seeds)) != len(seeds)
+    ):
+        raise ValueError("중복 없는 검증일과 시민 시드가 필요합니다.")
+    if test_days and max(days) >= min(test_days):
+        raise ValueError("최종 시험일은 검증일 이후로 분리하세요.")
+    area = get_region(region)
+    if area.mileage_only:
+        raise ValueError("대전은 A~G 일괄 실험 대신 마일리지 하루 검증을 사용하세요.")
+    inputs = area.inputs()
+    if _trial and _trial.region != region:
+        raise ValueError("최종 시험 후보 지역이 다릅니다.")
+    limits = experiment_limits(budget)
+    from .evaluation.holdout import check_unused
+    from .policy_checkpoints import _code_hash
+
+    check_unused(days, region)
+    pinned = {} if _trial is None else {"frozen": _trial.steps}
+    pairs, records = _policies(ids_e, ids_f, days, region=region, **pinned)
+    spec = next(iter(records.values()))["E"]["spec"]
+    experiment = Experiment(**spec.get("experiment", {}))
+    training = spec["inputs"]["days"]
+    # 이전 일괄 기록은 학습 날짜 목록만 저장했고 시민 반응은 기본값이었다.
+    intercept = (
+        next(iter(training.values())).get("citizen_intercept", -1.5)
+        if isinstance(training, dict)
+        else -1.5
+    )
+    code_hash = _code_hash()
+    training_start = min(next(iter(records.values()))["E"]["spec"]["inputs"]["days"])
+    root = area.directory("experiments")
+    root.mkdir(parents=True, exist_ok=True)
+    output = root / (_trial.output if _trial else uuid4().hex)
+    rows = []
+    files = {}
+    with TemporaryDirectory(dir=root, prefix=".pending-") as tmp:
+        stage = Path(tmp) / "result"
+        stage.mkdir()
+        regional_sets = inputs.datasets(drive)
+        source = ModelCSource(
+            model_c, datasets or regional_sets, Path(tmp), days, region=area.id
+        )
+        for pair in records.values():
+            trained = pair["E"]["spec"].get("predictor_version", "")
+            if (
+                trained.startswith("model-c:")
+                and trained != "model-c:" + source.metadata["model"]
+            ):
+                raise ValueError("정책 학습에 사용한 동일한 모델 C를 선택하세요.")
+        if max(source.metadata["training_months"]) >= training_start[:7]:
+            raise ValueError("모델 C는 정책 학습 첫날 이전 월까지만 학습해야 합니다.")
+        reserved = (
+            source.metadata["validation_months"] + source.metadata["tuning_months"]
+        )
+        if any(d.strftime("%Y-%m") in reserved for d in test_days):
+            raise ValueError("모델 C 선택에 사용한 월은 최종 시험에서 제외하세요.")
+        if _trial:
+            _trial.claim(days, seeds, budget, records, source.metadata, code_hash)
+        for day in sorted(days):
+            data = inputs.load_day(drive, day, area.directory("cache"))
+            average = inputs.load_average(drive, day)
+            predictions = source(day)
+            for training_seed, (e, f) in pairs.items():
+                for seed in seeds:
+                    case = run_cases(
+                        data,
+                        average,
+                        predictions,
+                        e,
+                        f,
+                        centers=area.centers,
+                        experiment=experiment,
+                        intercept=intercept,
+                        seed=seed,
+                        limits=limits,
+                        log=log,
+                    )
+                    case["region"] = region
+                    rows.append(summarize_case(case, training_seed))
+                    filename = f"{day}_{training_seed}_{seed}.json"
+                    files[filename] = _save(stage / filename, case)
+                    del case
+            del predictions
+        summary = compare(rows, budget=budget)
+        summary.update(
+            schema=2,
+            region=region,
+            local_only=True,
+            run_id=output.name,
+            phase="final" if _trial else "validation",
+            validation_dates=sorted(d.isoformat() for d in days) if not _trial else [],
+            test_dates=sorted(d.isoformat() for d in days) if _trial else [],
+            candidate=_trial.key if _trial else None,
+            reserved_test_dates=sorted(d.isoformat() for d in test_days),
+            policies=records,
+            average_version=inputs.average_version,
+            code_sha256=code_hash,
+            rewards=experiment.weights,
+            citizen_intercept=intercept,
+            daily_budget=budget,
+            model_c=source.metadata,
+            features=source.months,
+            files=files,
+        )
+        if _trial:
+            summary["decision"]["recommendation"] = (
+                "고정 후보 최종 시험 결과 · 재선정 금지"
+            )
+        checksum = _save(stage / "summary.json", summary)
+        (stage / "COMPLETE").write_text(checksum, encoding="ascii")
+        stage.rename(output)
+    return output, summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--drive-root", type=Path, default=os.getenv("MODUTA_DRIVE_ROOT")
+    )
+    parser.add_argument("--region", default=SEOUL)
+    parser.add_argument("--model-c", type=Path, required=True)
+    parser.add_argument("--datasets", type=Path)
+    parser.add_argument("--dates", type=date.fromisoformat, nargs="+", required=True)
+    parser.add_argument("--test-days", type=date.fromisoformat, nargs="+", default=[])
+    parser.add_argument("--seeds", type=int, nargs="+", required=True)
+    parser.add_argument("--policy-e", nargs="+", required=True)
+    parser.add_argument("--policy-f", nargs="+", required=True)
+    parser.add_argument("--budget", type=int, required=True)
+    args = parser.parse_args()
+    if not args.drive_root:
+        parser.error("--drive-root 또는 MODUTA_DRIVE_ROOT가 필요합니다.")
+    try:
+        import torch
+
+        torch.set_num_threads(2)
+        path, report = run_batch(
+            args.drive_root,
+            args.model_c,
+            args.dates,
+            args.seeds,
+            args.policy_e,
+            args.policy_f,
+            args.budget,
+            test_days=args.test_days,
+            datasets=args.datasets,
+            region=args.region,
+        )
+    except ImportError as exc:
+        parser.error(f"rl 선택 그룹을 설치하세요. {exc}")
+    except (ValueError, OSError, KeyError) as exc:
+        parser.error(str(exc))
+    for name, metrics in report["metrics"].items():
+        rates = [metrics[k + "_failure_rate"] for k in ("rental", "return")]
+        print(
+            name,
+            metrics["failures"],
+            "대여·반납 실패율",
+            *("산출 불가" if v is None else f"{v:.3%}" for v in rates),
+        )
+    print(
+        "E 대비 F",
+        report["decision"]["verdict"],
+        report["decision"]["recommendation"],
+    )
+    print(path / "summary.json")
+
+
+if __name__ == "__main__":
+    main()

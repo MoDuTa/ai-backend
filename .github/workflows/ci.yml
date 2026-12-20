@@ -22,7 +22,7 @@ jobs:
         with:
           enable-cache: true
       - run: uv python install 3.13
-      - run: uv sync --locked --python 3.13
+      - run: uv sync --locked --python 3.13 --group rl
       - run: uv run --no-sync ruff check .
       - run: uv build
       - name: Run collected tests

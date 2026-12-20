@@ -1,0 +1,290 @@
+"""지역별 E·F 학습을 NiceGUI 이벤트 루프 밖에서 실행하고 최근 상태만 보관한다."""
+
+import logging
+from dataclasses import dataclass, replace
+from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Lock
+from time import perf_counter
+
+import psutil
+from nicegui import run
+
+from ai_backend.rebalancing.regions import get_region
+
+from .rl_runs import RunRequest, prediction_models, read_latest
+
+INSTALL = "uv run --locked --group rl python -m ai_backend.ui.dashboard"
+logger = logging.getLogger(__name__)
+
+
+def available():
+    return all(
+        find_spec(name) is not None for name in ("gymnasium", "torch", "ortools")
+    )
+
+
+@dataclass(frozen=True)
+class Status:
+    request: RunRequest
+    stage: str = "실행 준비"
+    running: bool = True
+    collected: int = 0
+    saved: int = 0
+    at: str = ""
+    stations: int = 0
+    active: int = 0
+    missing: int = 0
+    reward: float | None = None
+    remaining: int | None = None
+    mean_reward: float | None = None
+    loss: float | None = None
+    cache_bytes: int = 0
+    rss_bytes: int = 0
+    steps_per_second: float = 0
+
+
+class _Paused(Exception):
+    pass
+
+
+class PolicyJob:
+    """대시보드의 학습 실행 슬롯을 공유한다. 화면 새로고침과 무관하게 실행한다."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._status = None
+        self.stop = Event()
+
+    @property
+    def status(self) -> Status | None:
+        with self._lock:
+            return self._status
+
+    def report(self, **values):
+        with self._lock:
+            self._status = replace(self._status, **values)
+
+    def start(self, slot, drive: Path, request: RunRequest):
+        task = slot.start_task(
+            f"{request.region}-rl", lambda: run.io_bound(self._execute, drive, request)
+        )
+        if task is None:
+            return None
+        self.stop.clear()
+        with self._lock:
+            self._status = Status(
+                request, collected=request.completed, saved=request.completed
+            )
+        return task
+
+    def _execute(self, drive, request):
+        try:
+            train_region(drive, request, self.report, self.stop)
+        except _Paused:
+            self.report(stage="저장 후 중단", running=False)
+        except Exception as exc:
+            logger.exception("%s 정책 학습 실패", request.region)
+            self.report(stage=f"학습 실패 · {exc}", running=False)
+        else:
+            self.report(stage="학습 완료", running=False)
+
+
+def _inputs(drive, days, report, region, inputs, store):
+    from ai_backend.rebalancing.evaluation.dispatch import mock_network
+
+    process = psutil.Process()
+    cache = region.directory("cache")
+    for i, day in enumerate(days, 1):
+        report(stage=f"{region.label} 자료 준비 · {day} ({i}/{len(days)})")
+        forecast = inputs.load_average(drive, day)
+        raw = inputs.load_day(drive, day, cache)
+        data = replace(
+            raw, initial=mock_network(raw.initial, raw.locations, region.centers)
+        )
+        store.add(day, data, forecast)
+        del forecast, raw, data
+        report(cache_bytes=store.size, rss_bytes=process.memory_info().rss)
+
+
+def _prepare(drive, request, report, region, inputs, store):
+    from ai_backend.rebalancing.evaluation.holdout import check_unused
+
+    check_unused(request.days, region.id)
+    if request.model_id is None:
+        return _inputs(drive, request.days, report, region, inputs, store)
+    from ai_backend.rebalancing.evaluation.supervised import ModelCSource
+
+    report(stage="모델 C와 월별 피처 판본 확인")
+    _, paths = prediction_models(request.models_dir, drive, region.id)
+    if request.model_id not in paths:
+        raise ValueError("선택한 지역에서 동일한 모델 C를 찾지 못했습니다.")
+    with TemporaryDirectory(prefix="rl-c-") as tmp:
+        source = ModelCSource(
+            paths[request.model_id],
+            inputs.datasets(drive),
+            Path(tmp),
+            request.days,
+            region=region.id,
+        )
+        if source.metadata["model"] != request.model_id:
+            raise ValueError("선택 후 모델 C가 변경되었습니다.")
+        used = [
+            month
+            for key in ("training_months", "validation_months", "tuning_months")
+            for month in source.metadata[key]
+        ]
+        if max(used) >= request.first.strftime("%Y-%m"):
+            raise ValueError(
+                "모델 C 학습·검증·튜닝이 끝난 다음 달부터 정책 학습이 가능합니다."
+            )
+        selected = replace(inputs, load_average=lambda _, day: source(day))
+        return _inputs(drive, request.days, report, region, selected, store)
+
+
+def train_region(drive, request, report, stop):
+    """입력 준비 실패, 일시 중단, 정상 완료 때 모두 이번 실행의 캐시를 해제한다."""
+    from ai_backend.rebalancing.day_cache import DayCache
+
+    with DayCache(request.days) as store:
+        _train(drive, request, report, stop, store)
+
+
+def _train(drive, request, report, stop, store):
+    import torch
+
+    from ai_backend.rebalancing.engine import CitizenResponse
+    from ai_backend.rebalancing.engine.mileage import experiment_limits
+    from ai_backend.rebalancing.evaluation.fleet import routed_engine
+    from ai_backend.rebalancing.gym_env import RebalancingEnv
+    from ai_backend.rebalancing.joint_policy import ActionSpace
+    from ai_backend.rebalancing.mileage_training import (
+        PPOSettings,
+        train_joint,
+        train_mileage,
+    )
+    from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
+
+    region = get_region(request.region)
+    inputs = region.inputs()
+    days = request.days
+    checkpoint = CheckpointRun(
+        request.run_id,
+        region.input_version,
+        f"model-c:{request.model_id}" if request.model_id else inputs.average_version,
+        region.mapping_version,
+        region.id,
+    )
+    settings = PPOSettings()
+    if request.completed:
+        saved = read_latest(region.run_path(request.run_id), region=region.id)
+        if (
+            not saved
+            or saved.steps != request.completed
+            or saved.request(request.steps, models_dir=request.models_dir) != request
+        ):
+            raise ValueError("저장 단계가 바뀌었습니다. 목록을 새로고침하세요.")
+        if saved.spec["code_sha256"] != _code_hash():
+            raise ValueError(
+                "저장한 학습 코드와 현재 버전이 다릅니다. 새 실행을 시작하세요."
+            )
+        settings = PPOSettings(**saved.spec["ppo"])
+    _prepare(drive, request, report, region, inputs, store)
+    layout = store.layout
+    process = psutil.Process()
+    started = None
+    limits = experiment_limits(request.budget)
+    report(stage="입력 판본 대조" if request.completed else "관측 통계 준비")
+
+    def build(day, seed):
+        data, forecast = store.get(day)
+        return routed_engine(
+            data,
+            forecast,
+            response=CitizenResponse(seed=seed, intercept=request.intercept),
+            experiment=request.experiment,
+            mileage_seed=seed,
+            mileage_limits=limits,
+        )[0]
+
+    saved_steps = collected = request.completed
+    replay = request.completed % 144
+
+    class Monitor(RebalancingEnv):
+        # 표준화와 당일 복원도 같은 step을 사용하므로 실제 학습 진도에서 분리한다.
+        def reset(self, *, seed=None, options=None):
+            self.calibrating = bool(options and "day" in options)
+            return super().reset(seed=seed, options=options)
+
+        def step(self, action):
+            nonlocal collected, replay, started
+            if not self.calibrating and not replay and started is None:
+                started = perf_counter()
+            city = self.current
+            result = super().step(action)
+            if self.calibrating:
+                stage = "표준화 통계 계산"
+            elif replay:
+                replay -= 1
+                stage = "당일 행동 복원"
+            else:
+                collected += 1
+                updating = (
+                    collected == request.steps
+                    or collected - saved_steps == settings.rollout_steps
+                )
+                stage = "정책 갱신·저장" if updating else "행동 수집"
+            report(
+                stage=stage,
+                collected=collected,
+                at=city.at.strftime("%Y-%m-%d %H:%M"),
+                stations=len(city.active) - city.inactive_reason.count("absent"),
+                active=int(city.active.sum()),
+                missing=sum(
+                    bool(r and r.startswith("missing_")) for r in city.inactive_reason
+                ),
+                reward=result[1] if collected > saved_steps else None,
+                remaining=result[4]["budget_remaining"],
+                rss_bytes=process.memory_info().rss,
+                steps_per_second=(collected - request.completed)
+                / max(1e-6, perf_counter() - started)
+                if started is not None
+                else 0,
+            )
+            return result
+
+    def update(row):
+        nonlocal saved_steps
+        # 첫 행동 전에는 저장을 미루므로 이번 저장에 여러 갱신이 포함될 수 있다.
+        saved_steps = collected
+        report(
+            saved=saved_steps,
+            mean_reward=row.seoul.score(weights=request.experiment.weights) / row.steps,
+            loss=row.policy_loss,
+        )
+        if stop.is_set() and saved_steps < request.steps:
+            raise _Paused
+
+    train = train_mileage if request.policy == "E" else train_joint
+    original = torch.get_num_threads()
+    try:
+        torch.set_num_threads(2)
+        with Monitor(
+            days,
+            layout,
+            build,
+            space=ActionSpace(request.policy),
+            experiment=request.experiment,
+        ) as env:
+            train(
+                env,
+                steps=request.steps,
+                seed=request.seed,
+                settings=settings,
+                on_update=update,
+                checkpoint=checkpoint,
+                resume=bool(request.completed),
+            )
+    finally:
+        torch.set_num_threads(original)

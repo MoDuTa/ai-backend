@@ -1,11 +1,17 @@
 """임시 Drive의 서울 기준판·실적·월 경계 운행을 함께 읽는다."""
 
+import json
+import shutil
+import sys
 from datetime import date, timedelta
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from ai_backend.features.registry import (
+    RENTAL_PROFILE,
     STATION_CAPACITY,
     STATION_SNAPSHOTS,
 )
@@ -15,8 +21,10 @@ from ai_backend.rebalancing.adapters.seoul import (
     load_seoul_day,
     return_options,
 )
+from ai_backend.rebalancing.benchmark import main
 from ai_backend.rebalancing.contracts import CenterState, Usage
 from ai_backend.rebalancing.engine import ReturnLimit
+from ai_backend.rebalancing.regions import get_region
 from ai_backend.simulation.seoul import HISTORY, INVENTORY
 
 DAY = date(2025, 1, 1)
@@ -85,6 +93,73 @@ def drive(tmp_path):
     return tmp_path
 
 
+@pytest.mark.parametrize("regional", [False, True])
+def test_benchmark_cli_report_and_cache(drive, monkeypatch, regional):
+    path = drive / RENTAL_PROFILE.format(month="2025-01")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    profile = pa.table(
+        {
+            "station_no": ["1"] * 6,
+            "weekday": [3] * 6,
+            "slot_10min": list(range(6)),
+            "sample_count": [1] * 6,
+            "avg_rental_10min": [0.0] * 6,
+            "avg_return_10min": [1.0] * 6,
+        }
+    )
+    info = {"start": "2024-12-01", "end_exclusive": "2025-01-01", "basis": "recorded"}
+    pq.write_table(
+        profile.replace_schema_metadata({"rental_profile": json.dumps(info)}), path
+    )
+    if regional:
+        migrated = drive / "migrated"
+        for kind in ("raw", "processed"):
+            shutil.copytree(
+                drive / kind / "bike/seoul", migrated / "regions/seoul" / kind / "bike"
+            )
+        drive = migrated
+    datasets = (drive / "regions/seoul" if regional else drive) / "training_sets"
+    datasets.mkdir(parents=True)
+    assert get_region("seoul").inputs().datasets(drive) == datasets
+    output = drive / "result.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark",
+            "--ortools",
+            "--date",
+            str(DAY),
+            "--drive-root",
+            str(drive),
+            "--cache-dir",
+            str(drive / "cache"),
+            "--mock-centers",
+            "2",
+            "--output",
+            str(output),
+        ],
+    )
+    main()
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["inputs"]["missing_inventory_rate"] == 1 / 3
+    assert report["inputs"]["excluded_trip_rate"] == 2 / 5
+    assert (
+        report["cost"]["cache_initially_empty"]
+        and report["cost"]["process_peak_bytes"] > 0
+    )
+    assert report["scenarios"]["no_truck"]["trucks"] == 0
+    assert report["scenarios"]["mock_dispatch"]["trucks"] == 2
+    routed = report["scenarios"]["ortools"]
+    assert routed["steps"] == 144 and len(routed["centers"]) == 288
+    assert routed["balance_error"] == 0 and routed["trucks"] == 2
+    assert routed["settings"]["distance_factor"] == 1.3
+    assert report["hourly_60m"]["common_samples"] == 1
+    assert report["hourly_60m"]["metrics"]["historical_average"]["mae"] == 91
+    with pytest.raises(SystemExit):
+        main()
+
+
 def test_hourly_targets_include_next_month_midnight_and_reject_duplicates(drive):
     day = DAY - timedelta(days=1)
     midnight = pd.Timestamp("2025-01-01", tz=KST)
@@ -128,6 +203,40 @@ def test_seoul_full_join_as_of_midnight_and_previous_month(drive):
     assert result.snapshot.neighbor_10m["1"] == Usage(1, 1)
     assert inputs.engine(radius_m=0).snapshot.neighbor_10m["1"] == Usage(0, 1)
     assert not inputs.engine(neighbor_radius_m=0).snapshot.neighbor_10m
+
+
+def test_return_limit_comparison_uses_same_inputs_without_forecasts(drive, monkeypatch):
+    monkeypatch.chdir(drive)
+    output = drive / "limits.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark",
+            "--compare-return-limits",
+            "--drive-root",
+            str(drive),
+            "--date",
+            str(DAY),
+            "--output",
+            str(output),
+        ],
+    )
+    main()
+    rows = json.loads(output.read_text(encoding="utf-8"))["scenarios"]
+    assert set(rows) == {"100%", "150%", "200%", "unlimited"}
+    for limit, row in rows.items():
+        assert row["steps"] == 144 and row["balance_error"] == 0
+        assert row["return_capacity"]["limit"] == limit
+        assert row["initial"] == rows["100%"]["initial"]
+        assert row["trucks"] == row["mileage"]["approved_points"] == 0
+    assert rows["100%"]["retry"]["attempts"] == 1
+    assert rows["150%"]["first_return"]["failures"] == 1
+    for limit in ("200%", "unlimited"):
+        assert rows[limit]["first_return"]["failures"] == 0
+        assert rows[limit]["return_capacity"]["first_above_racks"] == 1
+        assert rows[limit]["return_capacity"]["over_rack_station_slots"] == 144
+        assert rows[limit]["return_capacity"]["excess_bike_slots"] == 287
 
 
 def test_explicit_external_and_optional_center_state(drive):

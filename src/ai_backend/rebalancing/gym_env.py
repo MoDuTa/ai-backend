@@ -1,0 +1,194 @@
+"""선택 의존성 rl 전용. 서울 전역의 한 시각을 Gymnasium 한 단계로 실행한다."""
+
+from collections import Counter
+from collections.abc import Callable, Collection
+from dataclasses import asdict
+from datetime import date, timedelta
+
+import gymnasium as gym
+import numpy as np
+
+from .engine import SimulationEngine
+from .engine.core import STEP
+from .experiment_settings import DEFAULT_EXPERIMENT, Experiment
+from .fieldops.workload import TruckWork
+from .joint_policy import ActionSpace
+from .observations import (
+    CENTER_COLUMNS,
+    STATION_COLUMNS,
+    CityObservation,
+    SlotLayout,
+    encode_observation,
+)
+
+DAY_STEPS = timedelta(days=1) // STEP
+
+
+def policy_spec(layout: SlotLayout, space: ActionSpace) -> dict:
+    """저장 시점과 추론 시점에 같은 입출력 계약을 사용한다."""
+    return {
+        "version": 1,
+        "policy": space.value,
+        "actions_per_station": space.width,
+        "station_ids": list(layout.station_ids),
+        "center_ids": list(layout.center_ids),
+        "columns": [*STATION_COLUMNS, *CENTER_COLUMNS],
+    }
+
+
+class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
+    """날짜와 난수 시드로 새 엔진을 만들고, 모든 날짜에 같은 슬롯을 사용한다."""
+
+    def __init__(
+        self,
+        days: Collection[date],
+        layout: SlotLayout,
+        make_engine: Callable[[date, int], SimulationEngine],
+        *,
+        space: ActionSpace = ActionSpace.JOINT,
+        holidays: Collection[date] = (),
+        max_steps: int = DAY_STEPS,
+        experiment: Experiment = DEFAULT_EXPERIMENT,
+    ):
+        super().__init__()
+        if not days or any(type(day) is not date for day in days):
+            raise ValueError("실행할 날짜가 필요합니다.")
+        if not layout.station_ids:
+            raise ValueError("대여소 슬롯이 필요합니다.")
+        if type(max_steps) is not int or not 1 <= max_steps <= DAY_STEPS:
+            raise ValueError(f"실행 제한은 1~{DAY_STEPS}단계여야 합니다.")
+        self.days = tuple(sorted(set(days)))
+        self.layout = layout
+        self.space = ActionSpace(space)
+        self._make_engine = make_engine
+        self.holidays = frozenset(holidays)
+        self._max_steps = max_steps
+        self.experiment = experiment
+        self._city: CityObservation | None = None
+        self._engine: SimulationEngine | None = None
+        n = len(layout.station_ids)
+        width = len(STATION_COLUMNS) + len(CENTER_COLUMNS)
+        # 재고 전망은 음수이거나 수용량을 초과할 수 있다. 관측기는 비유한 값을 거부한다.
+        limit = np.finfo(np.float32).max
+        self.observation_space = gym.spaces.Box(
+            -limit, limit, (n, width), dtype=np.float32
+        )
+        self.action_space = gym.spaces.MultiDiscrete(np.full(n, self.space.width))
+
+    def policy_spec(self) -> dict:
+        """고정 크기 정책을 로드하기 전 비교할 JSON 호환 입출력 명세."""
+        return policy_spec(self.layout, self.space)
+
+    def training_inputs(self) -> dict:
+        """날짜별 초기 상태를 같은 시드로 비교한다. 실제 학습용 난수는 소비하지 않는다."""
+        return {
+            "max_steps": self._max_steps,
+            "days": {
+                day.isoformat(): self._make_engine(day, 0).input_signature()
+                for day in self.days
+            },
+        }
+
+    def check_policy(self, spec: dict) -> None:
+        if self.policy_spec() != spec:
+            raise ValueError(
+                "정책의 관측 열, 대여소·센터 슬롯 또는 행동 구성이 다릅니다."
+            )
+
+    @property
+    def current(self) -> CityObservation:
+        """정책이 현재 시점의 센터 연결과 활성 슬롯을 같은 순서로 읽는다."""
+        if self._city is None:
+            raise gym.error.ResetNeeded("먼저 reset()으로 하루를 시작하세요.")
+        return self._city
+
+    def action_masks(self) -> np.ndarray:
+        """현재 관측과 같은 순서로 펼친 3N 또는 9N개의 허용 여부."""
+        return self.space.masks(self.current)
+
+    def _observe(self, engine: SimulationEngine) -> CityObservation:
+        return encode_observation(
+            engine.observe(), layout=self.layout, holidays=self.holidays
+        )
+
+    def _info(self, city: CityObservation | None, blocked: int) -> dict:
+        assert self._engine is not None
+        return {
+            "day": self._day.isoformat(),
+            "episode_seed": self._episode_seed,
+            "step": self._steps,
+            "at": self._engine.snapshot.at.isoformat(),
+            "bike_total": self._engine.balance.total,
+            "active": int(city.active.sum()) if city is not None else 0,
+            "inactive": dict(Counter(r for r in city.inactive_reason if r))
+            if city is not None
+            else {},
+            "blocked_actions": blocked,
+            "total_blocked_actions": self._blocked,
+        }
+
+    def reset(self, *, seed: int | None = None, options: dict | None = None):
+        super().reset(seed=seed)
+        self.close()
+        # 학습 중에는 날짜를 뽑기 직전 상태부터 복원해 같은 시민·운행 시드를 재현한다.
+        self.episode_rng = self.np_random.bit_generator.state
+        options = options or {}
+        if options.keys() - {"day"}:
+            raise ValueError("reset 옵션은 day만 지원합니다.")
+        if "day" in options:
+            day = options["day"]
+            if day not in self.days:
+                raise ValueError("실행 목록에 없는 날짜입니다.")
+        else:
+            day = self.days[int(self.np_random.integers(len(self.days)))]
+        episode_seed = int(self.np_random.integers(2**32))
+        engine = self._make_engine(day, episode_seed)
+        at = engine.snapshot.at
+        if at.date() != day or at.hour or at.minute:
+            raise ValueError("선택한 날짜의 한국 시간 자정부터 시작해야 합니다.")
+        city = self._observe(engine)
+        self._engine, self._city = engine, city
+        self._day, self._episode_seed = day, episode_seed
+        self._steps = self._blocked = 0
+        return city.joined(), self._info(city, 0)
+
+    def step(self, action: np.ndarray):
+        current = self.current
+        actions, blocked = self.space.decode_masked(current, action)
+        assert self._engine is not None
+        # 무결성 오류가 발생한 구간은 다시 진행하지 않는다. 예외는 호출자에게 전달한다.
+        self._city = None
+        result = self._engine.step(actions)
+        self._steps += 1
+        self._blocked += blocked
+        terminated = self._steps == DAY_STEPS
+        truncated = not terminated and self._steps == self._max_steps
+        # 하루 끝에는 다음 날 예측을 조회하지 않는다. 조기 중단에는 가치 추정용 관측을 남긴다.
+        city = None if terminated else self._observe(self._engine)
+        observation = (
+            np.zeros(self.observation_space.shape, dtype=np.float32)
+            if city is None
+            else city.joined()
+        )
+        info = self._info(city, blocked)
+        info["budget_remaining"] = (
+            result.closing_budget.remaining if result.closing_budget else None
+        )
+        info["decision_active"] = int(current.active.sum())
+        info["seoul"] = asdict(result.reward.seoul)
+        info["truck_work"] = asdict(TruckWork.from_result(result))
+        info["by_center"] = {
+            key: asdict(terms) for key, terms in result.reward.by_center.items()
+        }
+        if not truncated:
+            self._city = city
+        return (
+            observation,
+            result.reward.seoul.score(weights=self.experiment.weights),
+            terminated,
+            truncated,
+            info,
+        )
+
+    def close(self) -> None:
+        self._engine = self._city = None
