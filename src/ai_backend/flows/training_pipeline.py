@@ -2,6 +2,7 @@
 
 import argparse
 import errno
+import sqlite3
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
@@ -39,6 +40,7 @@ from ai_backend.features.regions import (
 )
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
 from ai_backend.flows.monthly_pipeline import verified_dataset_id
+from ai_backend.flows.workflow_queue import WorkflowQueue
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
@@ -919,6 +921,14 @@ def run_workflow_steps(job: WorkflowRecord) -> str:
     return validate_and_publish(job, request, datasets)
 
 
+class WorkflowFailed(RuntimeError):
+    """워크플로우 실패 기록과 함께 이미 수락한 정지 요청도 실행기에 전달한다."""
+
+    def __init__(self, message: str, *, stop_requested: bool):
+        super().__init__(message)
+        self.stop_requested = stop_requested
+
+
 @local_job()
 def execute_workflow(job: WorkflowRecord) -> str | None:
     with ExitStack() as stack:
@@ -949,10 +959,13 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
             job.finish_stop()
             return None
         except Exception as exc:
-            job.update(
-                status="failed", publishing=False, error=redact_user_home(str(exc))
-            )
-            raise RuntimeError(str(exc)) from exc
+            # 정지를 수락한 직후 복구 불가능한 오류가 나도 다음 실험을 시작하면 안 된다.
+            with job.state_lock():
+                state = job.read()
+                stop_requested = state["status"] == "stopping"
+                state.update(status="failed", publishing=False, error=redact_user_home(str(exc)))
+                job.write(state)
+            raise WorkflowFailed(str(exc), stop_requested=stop_requested) from exc
         if not job.complete(output):
             job.finish_stop()
             return None
@@ -978,6 +991,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
     parser.add_argument("--resume")
+    parser.add_argument(
+        "--enqueue", action="store_true", help="지금 실행하지 않고 로컬 대기열에 등록"
+    )
     parser.add_argument("--run-title", help="실험 제목 (기본값은 생성일)")
     parser.add_argument("--run-description", help="실험 설명")
     parser.add_argument("--group-id", help="함께 비교할 실험의 그룹 ID")
@@ -1094,12 +1110,16 @@ def main() -> None:
                 group_id=args.group_id,
             )
         print(f"워크플로우 ID · {job.id}", flush=True)
+        if args.enqueue:
+            entry = WorkflowQueue(args.workflow_dir).enqueue(job)
+            print(f"대기열 등록 · {entry.id} · {entry.title}")
+            return
         output = execute_workflow(job)
         if output is None:
             print("안전 정지 완료")
             raise SystemExit(3)
         print(output)
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         parser.exit(1, f"워크플로우 오류 · {exc}\n")
 
 

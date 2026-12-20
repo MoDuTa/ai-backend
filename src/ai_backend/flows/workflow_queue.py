@@ -40,6 +40,10 @@ CREATE TABLE queue (
 """
 
 
+class InvalidQueueEntry(ValueError):
+    """실행 전에 명세가 사라졌거나 달라져 실패로 기록한 항목."""
+
+
 @dataclass(frozen=True)
 class QueueEntry:
     """한 번 대기열에 넣은 기록. 같은 실험을 재시도해도 이전 행은 보존한다."""
@@ -199,6 +203,16 @@ class WorkflowQueue:
                 == 1
             )
 
+    def request_stop(self) -> bool:
+        """현재 대기열이 시작한 차수에만 기존 워크플로우의 안전 정지를 요청한다."""
+        with self._transaction(write=False) as db:
+            row = db.execute("SELECT * FROM queue WHERE status='running'").fetchone()
+        if row is None:
+            return False
+        entry = QueueEntry(**row)
+        job = self._job(entry.region, entry.workflow_id)
+        return job.request_stop(attempt=entry.queued_attempt + 1)
+
     def _finish(self, entry: QueueEntry, status: str, message: str = "") -> None:
         with self._transaction() as db:
             db.execute(
@@ -260,7 +274,9 @@ class WorkflowQueue:
             return QueueEntry(**row) if row else None
 
     @contextmanager
-    def claim_next(self) -> Iterator[WorkflowRecord | None]:
+    def claim_next(
+        self, *, raise_on_invalid: bool = False
+    ) -> Iterator[WorkflowRecord | None]:
         """다음 한 건의 실행권을 빌린다. 학습 중에도 다른 요청 등록·취소가 가능하다."""
         with output_lock(self._lock):
             self._recover_running()
@@ -284,6 +300,10 @@ class WorkflowQueue:
                     raise
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     self._finish(entry, "failed", str(exc))
+                    if raise_on_invalid:
+                        raise InvalidQueueEntry(
+                            f"{entry.workflow_id} · {redact_user_home(str(exc))}"
+                        ) from exc
                     continue
 
                 try:

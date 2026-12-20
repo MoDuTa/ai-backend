@@ -1,0 +1,238 @@
+"""Prefect 진입부만 대체해 대기열 제어와 실제 워크플로우 상태 갱신을 검증한다."""
+
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import pytest
+
+from ai_backend.flows import training_pipeline, workflow_runner
+from ai_backend.flows.workflow_queue import WorkflowQueue
+from ai_backend.flows.workflow_runner import QueueResult, run_queue
+from ai_backend.flows.workflow_state import (
+    WorkflowRecord,
+    WorkflowRequest,
+    create_workflow,
+)
+from ai_backend.local_job import local_job
+
+
+@pytest.fixture
+def queue(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        "LOCALAPPDATA" if os.name == "nt" else "XDG_STATE_HOME", str(tmp_path)
+    )
+    monkeypatch.setattr(training_pipeline, "use_configured_api", lambda: True)
+    monkeypatch.setattr(
+        training_pipeline, "training_workflow", lambda root, job_id: job_id
+    )
+    return WorkflowQueue(tmp_path / "jobs")
+
+
+def make_job(queue, region="seoul"):
+    request = WorkflowRequest(
+        str(queue.root.parent),
+        "sets",
+        "models",
+        "tracking",
+        ("2025-06",),
+        "2025-07",
+        "2025-07",
+        (),
+        False,
+        rounds=1,
+        region=region,
+    )
+    return create_workflow(queue.root, request)
+
+
+def test_fifo_includes_new_jobs_but_not_cancelled_jobs(queue, monkeypatch):
+    first, second, late = make_job(queue), make_job(queue), make_job(queue, "daejeon")
+    _, waiting = queue.enqueue_many([first, second])
+    calls = []
+
+    def flow(root, job_id):
+        job = WorkflowRecord(Path(root), job_id)
+        calls.append(job)
+        assert job.active()
+        assert [row.workflow_id for row in queue.entries(status="running")] == [job_id]
+        if job == first:
+            assert queue.cancel(waiting.id)
+            queue.enqueue(late)
+        else:
+            assert not first.active()
+            assert first.read()["status"] == "completed"
+        return job_id
+
+    monkeypatch.setattr(training_pipeline, "training_workflow", flow)
+    assert run_queue(queue) == QueueResult(2, 0, False)
+    assert calls == [first, late]
+    assert run_queue(queue) == QueueResult(0, 0, False)
+    assert [row.status for row in queue.entries()] == [
+        "completed",
+        "cancelled",
+        "completed",
+    ]
+
+
+@pytest.mark.parametrize("stop_on_error", [False, True])
+@pytest.mark.parametrize("invalid", [False, True])
+def test_failure_policy_preserves_following_entry(
+    queue, monkeypatch, stop_on_error, invalid
+):
+    first, second = make_job(queue), make_job(queue)
+    queue.enqueue_many([first, second])
+    if invalid:
+        first.path.unlink()
+
+    def flow(root, job_id):
+        if job_id == first.id:
+            raise ValueError("실험 오류")
+        return job_id
+
+    monkeypatch.setattr(training_pipeline, "training_workflow", flow)
+    messages = []
+    result = run_queue(queue, stop_on_error=stop_on_error, progress=messages.append)
+    assert result == QueueResult(0 if stop_on_error else 1, 1, False)
+    failed, other = queue.entries()
+    assert failed.status == "failed" and failed.message
+    assert any(first.id in msg and "실행 실패" in msg for msg in messages)
+    assert other.status == ("queued" if stop_on_error else "completed")
+    if stop_on_error:
+        assert run_queue(queue) == QueueResult(1, 0, False)
+
+
+def test_safe_stop_does_not_advance_or_retry_without_request(queue, monkeypatch):
+    first, second = make_job(queue), make_job(queue)
+    queue.enqueue_many([first, second])
+    assert not queue.request_stop()
+
+    def flow(root, job_id):
+        if job_id == first.id and first.read()["attempt"] == 1:
+            assert WorkflowQueue(queue.root).request_stop()
+            first.boundary()
+        return job_id
+
+    monkeypatch.setattr(training_pipeline, "training_workflow", flow)
+    assert run_queue(queue) == QueueResult(0, 0, True)
+    assert [row.status for row in queue.entries()] == ["stopped", "queued"]
+    assert second.read()["attempt"] == 0
+    assert not queue.request_stop()
+    queue.enqueue(first)
+    assert run_queue(queue) == QueueResult(2, 0, False)
+    assert first.read()["attempt"] == 2
+
+
+def test_busy_pc_rejects_before_claim(queue):
+    row = queue.enqueue(make_job(queue))
+    with local_job(), ThreadPoolExecutor() as pool, pytest.raises(FileExistsError):
+        pool.submit(run_queue, queue).result(timeout=5)
+    assert queue.entries() == [row]
+
+
+def test_hard_interrupt_requires_explicit_recovery(queue, monkeypatch):
+    first, second = make_job(queue), make_job(queue)
+    queue.enqueue_many([first, second])
+
+    def crash(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(training_pipeline, "training_workflow", crash)
+    with pytest.raises(KeyboardInterrupt):
+        run_queue(queue)
+    queue.recover()
+    assert [row.status for row in queue.entries()] == ["interrupted", "queued"]
+
+
+def test_storage_error_does_not_start_next_job(queue, monkeypatch):
+    queue.enqueue_many([make_job(queue), make_job(queue)])
+
+    def unavailable(*args, **kwargs):
+        raise OSError("상태 저장 불가")
+
+    monkeypatch.setattr(queue, "_finish", unavailable)
+    with pytest.raises(OSError, match="상태 저장 불가"):
+        run_queue(queue)
+    assert [row.status for row in queue.entries()] == ["running", "queued"]
+    WorkflowQueue(queue.root).recover()
+    assert [row.status for row in queue.entries()] == ["completed", "queued"]
+
+
+def test_cli_enqueue_drain_and_resume(queue, monkeypatch, capsys):
+    args = ["workflow", "--workflow-dir", str(queue.root)]
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            *args,
+            "--enqueue",
+            "--drive-root",
+            str(queue.root.parent),
+            "--train-months",
+            "2025-05",
+            "--validation-start",
+            "2025-06",
+            "--validation-end",
+            "2025-06",
+            "--run-title",
+            "실험",
+        ],
+    )
+    training_pipeline.main()
+    [row] = queue.entries()
+    assert row.status == "queued"
+    assert "대기열 등록" in capsys.readouterr().out
+
+    def stop(root, job_id):
+        monkeypatch.setattr(sys, "argv", [*args, "--stop-current"])
+        workflow_runner.main()
+        WorkflowRecord(Path(root), job_id).boundary()
+
+    monkeypatch.setattr(sys, "argv", args)
+    with monkeypatch.context() as patch:
+        patch.setattr(training_pipeline, "training_workflow", stop)
+        with pytest.raises(SystemExit) as stopped:
+            workflow_runner.main()
+        assert stopped.value.code == 3
+    monkeypatch.setattr(sys, "argv", [*args, "--resume", row.workflow_id, "--enqueue"])
+    training_pipeline.main()
+    monkeypatch.setattr(sys, "argv", args)
+    workflow_runner.main()
+    assert [row.status for row in queue.entries()] == ["stopped", "completed"]
+    assert "완료 1건" in capsys.readouterr().out
+
+
+def test_cli_exit_code_on_failure(queue, monkeypatch):
+    first, second = make_job(queue), make_job(queue)
+    queue.enqueue_many([first, second])
+    first.path.unlink()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "runner",
+            "--workflow-dir",
+            str(queue.root),
+            "--stop-on-error",
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        workflow_runner.main()
+    assert error.value.code == 1
+    assert queue.entries()[1].status == "queued"
+
+
+def test_failure_after_accepted_stop_keeps_error_without_advancing(queue, monkeypatch):
+    first, second = make_job(queue), make_job(queue)
+    queue.enqueue_many([first, second])
+
+    def fail_during_stop(root, job_id):
+        assert queue.request_stop()
+        raise PermissionError("게시 권한 없음")
+
+    monkeypatch.setattr(training_pipeline, "training_workflow", fail_during_stop)
+    assert run_queue(queue) == QueueResult(0, 1, True)
+    assert first.read()["error"] == "게시 권한 없음"
+    assert [entry.status for entry in queue.entries()] == ["failed", "queued"]
+    assert second.read()["attempt"] == 0

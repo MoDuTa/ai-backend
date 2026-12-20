@@ -270,7 +270,25 @@ feature_id = register_custom_feature(drive, recipe)
 - 워크플로우 CLI는 새 실행에 `--run-title`, `--run-description`, `--group-id`를 받습니다. 제목을 생략하면 생성일을 쓰며, 제목과 설명은 공유 모델과 MLflow에도 남으므로 비밀값을 입력하지 않습니다. 기본 그룹 ID는 해당 실험 ID입니다. 여러 실행을 묶으려면 동일한 그룹 ID를 지정합니다. `--resume`은 기존 명세를 유지합니다. 그룹 ID만으로 다음 실험을 자동 실행하지 않습니다.
 - V3 로컬 대기열은 [WorkflowQueue](src/ai_backend/flows/workflow_queue.py)에서 관리합니다. 기본 DB는 `data/workflows/queue.sqlite3`입니다. 별도 경로를 쓰면 `create_workflow`에 넘긴 지역 분리 전 루트를 그대로 사용합니다. 한 루트에서 서울·대전은 한 번에 한 건만 처리하고 실험 명세와 진행 단계는 기존 지역별 `workflow.json`을 사용합니다. DB와 잠금 파일은 각 PC 로컬에 두고 Drive에 동기화하지 않습니다.
 - `enqueue(job)`와 `enqueue_many(jobs)`는 등록 순서대로 저장합니다. 중복된 대기·실행 건이 있으면 묶음 전체를 취소합니다. `entries(region=..., group_id=..., status=...)`로 조회하고 대기 중인 건만 `cancel(entry_id)`로 취소합니다. 다시 등록할 때 이전 기록을 보존하고 맨 뒤에 새 항목을 추가합니다.
-- 소비자는 `with queue.claim_next() as job:` 안에서만 해당 작업을 실행합니다. 대기 건이 없으면 `None`, 다른 소비자가 실행권을 보유하면 `FileExistsError`입니다. 실행 중에는 기존 안전 정지를 사용합니다. 재시작 뒤 `recover()` 또는 다음 실행권 요청 시 실제로 끝난 기록을 반영하고 종료 여부가 불분명하면 `interrupted`로 분리합니다. 자동 재학습은 하지 않습니다. 대기열 저장 모듈은 아직 화면과 자동 연속 실행에 연결하지 않았습니다. 변경 시 `tests/test_workflow_queue.py`와 `tests/test_experiment_spec.py`로 검증합니다.
+- 소비자는 `with queue.claim_next() as job:` 안에서만 해당 작업을 실행합니다. 대기 건이 없으면 `None`, 다른 소비자가 실행권을 보유하면 `FileExistsError`입니다. 실행 중에는 기존 안전 정지를 사용합니다. 재시작 뒤 `recover()` 또는 다음 실행권 요청 시 실제로 끝난 기록을 반영하고 종료 여부가 불분명하면 `interrupted`로 분리합니다. 중단된 실험을 자동 재학습하지 않습니다.
+- [대기열 실행기](src/ai_backend/flows/workflow_runner.py)의 `run_queue`는 PC의 학습 실행권을 얻은 다음 등록 순서대로 한 건씩 `execute_workflow`에 전달합니다. 실험마다 독립된 Prefect 실행을 만들며 기존 검증과 모델 게시가 끝나야 다음 건을 시작합니다. 실행 중 추가한 실험도 처리하고 대기열이 비면 종료합니다. 종료 후 등록한 건은 실행기를 다시 시작해야 합니다. 현재는 CLI와 Python에서 지원하며 웹의 기존 워크플로우 실행 버튼은 한 건을 즉시 실행합니다.
+
+#### V3 대기열 CLI
+
+아래는 서울의 같은 학습·검증 기간에 반복 횟수가 다른 두 실험을 등록해 순서대로 실행하는 예시입니다. `$drive`는 공유 Drive의 `bike-ai` 경로입니다. 별도 저장 위치를 쓸 때는 등록·실행·정지 명령에 모두 같은 `--workflow-dir`을 지정합니다.
+
+```powershell
+foreach ($rounds in 50, 100) {
+    uv run --locked python -m ai_backend.flows.training_pipeline --enqueue --drive-root "$drive" --train-months 2025-05 2025-06 --validation-start 2025-07 --validation-end 2025-08 --max-minutes 120 --rounds $rounds --group-id rounds-test --run-title "서울 반복 $rounds"
+    if ($LASTEXITCODE -ne 0) { throw "대기 등록 실패" }
+}
+uv run --locked python -m ai_backend.flows.workflow_runner
+```
+
+- `--enqueue`를 생략하면 기존처럼 즉시 실행합니다. 대기열 실행기는 같은 루트의 서울·대전 전체 대기 건을 처리합니다. 그룹 ID는 비교용이며 실행 범위를 제한하지 않습니다.
+- 기본 동작은 오류를 기록한 뒤 다음 실험으로 진행합니다. 첫 실패에서 멈추려면 실행기에 `--stop-on-error`를 붙입니다. 잠금이나 대기열 상태 저장 오류가 발생하면 다음 실험을 시작하지 않습니다.
+- 안전 정지는 별도 터미널에서 `uv run --locked python -m ai_backend.flows.workflow_runner --stop-current`로 요청합니다. 정지가 수락되면 현재 작업 경계에서 멈추고 나머지는 대기합니다. 게시 중에는 정지를 요청할 수 없습니다. 중단된 건을 대기열 끝에 다시 넣으려면 `uv run --locked python -m ai_backend.flows.training_pipeline --region seoul --resume <워크플로우ID> --enqueue`를 사용합니다. 대전은 `--region daejeon`을 지정합니다.
+- 실행기 종료 코드는 정상 0, 실패 포함 1, 안전 정지 3입니다. 변경 시 `tests/test_workflow_queue.py`, `tests/test_experiment_spec.py`, `tests/test_workflow_runner.py`, `tests/test_workflow_runner_prefect.py`를 확인합니다.
 
 ## 검증과 인계
 

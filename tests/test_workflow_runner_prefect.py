@@ -1,0 +1,61 @@
+"""임시 Drive에서 두 실험의 실제 Prefect 학습·검증·게시 순서를 확인한다."""
+
+from dataclasses import replace
+
+from prefect.testing.utilities import prefect_test_harness
+from test_training_workflow import write_workflow_inputs
+
+from ai_backend.flows.workflow_queue import WorkflowQueue
+from ai_backend.flows.workflow_runner import QueueResult, run_queue
+from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
+from ai_backend.training.model_catalog import read_model_run
+
+
+def test_two_prefect_runs_publish_separate_models(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_workflow_inputs(drive)
+    queue = WorkflowQueue(tmp_path / "jobs")
+    request = WorkflowRequest(
+        str(drive),
+        str(tmp_path / "sets"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        ("2024-05",),
+        "2024-06",
+        "2024-06",
+        (),
+        True,
+        rounds=1,
+        max_minutes=30,
+        settings={"num_threads": 1},
+    )
+    jobs = [
+        create_workflow(
+            queue.root,
+            replace(request, rounds=n),
+            group_id="compare",
+            title=f"실험 {n}",
+        )
+        for n in (1, 2)
+    ]
+    queue.enqueue_many(jobs)
+    with prefect_test_harness():
+        assert run_queue(queue) == QueueResult(completed=2, failed=0, stopped=False)
+    rows = queue.entries()
+    assert [row.status for row in rows] == ["completed", "completed"]
+    assert rows[0].finished_at <= rows[1].started_at
+    runs = set()
+    for n, job in enumerate(jobs, start=1):
+        record = job.read()
+        [flow_id] = record["prefect_runs"]
+        runs.add(flow_id)
+        assert record["status"] == "completed"
+        for root in (
+            request.model_root,
+            request.horizon.model_root(drive, request.region) / request.algorithm,
+        ):
+            model = read_model_run(root / job.model_id, "대기열")
+            assert model.manifest["run_title"] == f"실험 {n}"
+            assert model.manifest["training_settings"]["rounds"] == n
+    assert len(runs) == 2
