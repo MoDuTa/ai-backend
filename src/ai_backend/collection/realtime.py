@@ -39,6 +39,18 @@ class RentalSummaryExists(FileExistsError):
         )
 
 
+def _save_failure_report(output, kind, now, payload):
+    report = (
+        output
+        / "metadata"
+        / "failures"
+        / kind
+        / f"{now:%Y-%m-%d}/{uuid.uuid4().hex}.json"
+    )
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(payload, encoding="utf-8")
+
+
 def _save_rental_summary(path, payload):
     # 수집 중 다른 실행이 먼저 만든 요약은 보존하고 직접 생성한 부분 파일만 정리한다.
     try:
@@ -392,36 +404,27 @@ def collect_plan(
         # --grids를 다시 읽지 않고 기존 파일로 건너뛴 대상까지 최초 계획에 포함한다.
         summary["grid_sha256"] = grid_fingerprint(key for key, _ in planned)
     payload = json.dumps(summary, ensure_ascii=False)
-    summary_error = None
-    if summary_path is not None:
-        if kind == "rental_history":
-            try:
-                _save_rental_summary(summary_path, payload)
-            except OSError as exc:
-                # 전체 무효인 경우 원본이 없어 실패 보고서에만 제외 건수를 남길 수 있다.
-                summary_error = exc
-        else:
-            summary_path.write_text(payload, encoding="utf-8")
-    print(payload, flush=True)
-    if failed or deferred:
-        report = (
-            output
-            / "metadata"
-            / "failures"
-            / kind
-            / f"{now:%Y-%m-%d}/{uuid.uuid4().hex}.json"
-        )
-        report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(payload, encoding="utf-8")
-    if summary_error is not None:
-        raise summary_error
+    # 대여이력 재시작은 실행마다 경로가 다른 요약 대신 같은 날의 실패 보고서를 읽는다.
+    # 요약 저장 직후 종료돼도 소진한 보완 번호를 복원할 수 있도록 먼저 기록한다.
     if kind == "rental_history":
+        if failed or deferred:
+            _save_failure_report(output, kind, now, payload)
+        # 요약 파일을 만들지 못해도 터미널에는 제외 건수와 실패 사유를 남긴다.
+        print(payload, flush=True)
+        if summary_path is not None:
+            _save_rental_summary(summary_path, payload)
         # 요약 저장 전에는 경고를 다시 읽을 수 있어야 한다. 요약을 생략해도
         # 실패 보고서에 기록한 보완 시도는 재시도 한도에 반영한다.
         for key, state in rental_backfill.receipt_states(summary):
             if summary_path is not None or state == "failed":
                 digest = (attempts if state == "failed" else versions).get(key)
                 rental_backfill.write_marker(receipts, key, state, output, digest)
+    else:
+        if summary_path is not None:
+            summary_path.write_text(payload, encoding="utf-8")
+        print(payload, flush=True)
+        if failed or deferred:
+            _save_failure_report(output, kind, now, payload)
     return not failed and not deferred
 
 

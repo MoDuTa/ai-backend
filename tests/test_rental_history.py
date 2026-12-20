@@ -900,7 +900,8 @@ def test_local_receipts_require_the_same_root_and_snapshot(tmp_path, monkeypatch
     assert run(a, "again.json")["quality_restored"] == []
 
 
-def test_failed_slot_recovered_after_report_before_marker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stop_after", ["report", "summary"])
+def test_failed_slot_recovered_after_report_before_marker(tmp_path, monkeypatch, stop_after):
     from ai_backend.collection import rental_backfill
 
     now, plan = backfill_plan()
@@ -912,15 +913,26 @@ def test_failed_slot_recovered_after_report_before_marker(tmp_path, monkeypatch)
     def fail(*_):
         raise SourceError("offline")
 
-    def interrupted(*_):
-        raise OSError("interrupted")
+    summary = tmp_path / "first.json" if stop_after == "summary" else None
+    save_summary = realtime._save_rental_summary
+
+    def interrupted(*params):
+        if summary is not None:
+            save_summary(*params)
+        raise RuntimeError("interrupted")
 
     monkeypatch.setattr(trips, "fetch", fail)
     with monkeypatch.context() as patch:
-        patch.setattr(rental_backfill, "write_marker", interrupted)
-        with pytest.raises(OSError, match="interrupted"):
-            realtime.collect_plan(*args, sleep=lambda _: None)
+        if summary is None:
+            patch.setattr(rental_backfill, "write_marker", interrupted)
+        else:
+            patch.setattr(realtime, "_save_rental_summary", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            realtime.collect_plan(*args, summary, sleep=lambda _: None)
     report = next((raw / "metadata/failures").rglob("*.json"))
+    if summary is not None:
+        assert summary.read_bytes() == report.read_bytes()
+        assert json.loads(summary.read_bytes())["failed_versions"]
     assert "/backfill-1/" in json.loads(report.read_bytes())["failed"][0]["key"]
     report.with_name("broken.json").write_bytes(b"{")
     retry = tmp_path / "retry.json"
