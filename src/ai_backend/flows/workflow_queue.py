@@ -145,6 +145,20 @@ class WorkflowQueue:
             )
             return [QueueEntry(**row) for row in rows]
 
+    def dashboard_entries(self) -> tuple[QueueEntry, ...]:
+        """모든 대기·실행 건과 최근 종료 8건만 가벼운 화면 목록으로 읽는다."""
+        with self._transaction(write=False) as db:
+            rows = db.execute(
+                """SELECT * FROM queue
+                WHERE status IN ('queued','running') OR id IN (
+                    SELECT id FROM queue WHERE status NOT IN ('queued','running')
+                    ORDER BY finished_at DESC, id DESC LIMIT 8
+                )
+                ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
+                    CASE WHEN status = 'queued' THEN id END, finished_at DESC, id DESC"""
+            )
+            return tuple(QueueEntry(**row) for row in rows)
+
     def planned_features(self) -> tuple[str, ...] | None:
         """같은 월별 입력을 연이어 쓸 실험의 열만 미리 계산한다. None은 전체 열이다."""
         # 실행권이나 대기 상태를 바꾸지 않는다. 로컬 명세만 한정해서 읽고
@@ -157,8 +171,17 @@ class WorkflowQueue:
         if not rows or rows[0]["status"] != "running":
             return ()
         fields = (
-            "drive", "datasets", "region", "features", "training", "start", "end",
-            "max_minutes", "target_policy", "station_identity", "include_estimated_zeros",
+            "drive",
+            "datasets",
+            "region",
+            "features",
+            "training",
+            "start",
+            "end",
+            "max_minutes",
+            "target_policy",
+            "station_identity",
+            "include_estimated_zeros",
         )
         groups = set()
         current = None

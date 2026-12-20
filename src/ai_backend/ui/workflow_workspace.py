@@ -33,6 +33,8 @@ from ai_backend.ui.daejeon_policy import policy_picker
 from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
+from ai_backend.ui.workflow_experiments import ExperimentForm
+from ai_backend.ui.workflow_queue_panel import QueuePanel
 
 STATES = {
     "pending": "대기",
@@ -85,6 +87,7 @@ def workflow_workspace(
     training_job: TrainingJob | None = None,
     region: str = SEOUL,
     is_current: Callable[[], bool] = lambda: True,
+    is_visible: Callable[[], bool] = lambda: True,
 ) -> Callable[[], Awaitable[None]]:
     training_job = training_job if training_job is not None else TrainingJob()
     history_root = regional_output(workflow_dir, region)
@@ -126,8 +129,13 @@ def workflow_workspace(
             )
             prepare.set_visibility(not daejeon)
             picker = MonthlySelection(
-                "workflow", get_drive, lambda: region,
-                lambda: PredictionHorizon(minutes.value), estimated, policy, prepare,
+                "workflow",
+                get_drive,
+                lambda: region,
+                lambda: PredictionHorizon(minutes.value),
+                estimated,
+                policy,
+                prepare,
             )
             minutes.on_value_change(picker.invalidate)
             ui.separator()
@@ -199,6 +207,13 @@ def workflow_workspace(
                 value="mae",
                 label="워크플로우 검증 지표",
             ).props("outlined dense")
+            ui.separator()
+            ui.label("학습 피처와 실험 구성").classes("font-bold")
+            experiments = ExperimentForm(
+                workflow_dir, picker, tune, lambda: form(), is_current
+            )
+            for field in (title, description, algorithm, rounds, trials, metric):
+                field.on_value_change(experiments.invalidate)
             with ui.row().classes("w-full items-center gap-2"):
                 start_button = ui.button("워크플로우 실행", icon="play_arrow").props(
                     "unelevated no-caps"
@@ -212,6 +227,15 @@ def workflow_workspace(
                 .props('role="status" aria-live="polite"')
             )
         with ui.element("section").classes("dashboard-card"):
+            queue = QueuePanel(
+                workflow_dir,
+                region,
+                training_job,
+                is_current,
+                is_visible,
+                lambda key: reload(key),
+            )
+            ui.separator()
             ui.html("<h2>실행 기록</h2>").classes("catalog-title")
             jobs = (
                 ui.select({}, label="워크플로우")
@@ -293,6 +317,10 @@ def workflow_workspace(
             + f"{profile_label(request.profile, labels, region=request.region)} · 학습 {', '.join(request.training)} · "
             f"검증 {request.start} ~ {request.end}"
         )
+        if request.training_features is not None:
+            details += f" · 학습 피처 {experiments.labels(request.training_features)}"
+        if spec.group_id != spec.experiment_id or request.training_features is not None:
+            details += f" · 그룹 {spec.group_id}"
         if request.tuning_trials is not None:
             details += f" · Optuna {request.tuning_trials} Trial"
         if prefect_runs:
@@ -326,7 +354,9 @@ def workflow_workspace(
     def draw() -> WorkflowRecord | None:
         nonlocal last_record, stop_result
         occupied = training_job.occupied
-        start_button.set_enabled(not occupied and picker.ready())
+        experiments.update()
+        queue.update()
+        update_controls()
         if jobs.value is None:
             clear_record("저장된 실행이 없습니다.")
             return None
@@ -394,6 +424,8 @@ def workflow_workspace(
         resumable = (
             job
             if not occupied
+            and queue.available
+            and job.id not in queue.active
             and status in {"pending", "failed", "stopped", "interrupted"}
             else None
         )
@@ -445,51 +477,77 @@ def workflow_workspace(
             return
         await execute(job)
 
+    def form() -> tuple[WorkflowRequest, str, str]:
+        drive = get_drive()
+        if drive is None:
+            raise ValueError("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
+        period, features = picker.selection()
+        request = WorkflowRequest(
+            str(drive.resolve()),
+            str(output_dir.resolve()),
+            str(models_dir.resolve()),
+            str(local_tracking_dir().resolve()),
+            period.training,
+            period.validation[0],
+            period.validation[-1],
+            features,
+            period.prepare,
+            region=region,
+            station_identity=picker.identity if daejeon else None,
+            training_features=experiments.selected(),
+            rounds=None if tune.value else int(rounds.value or 0),
+            operator_id=operator.id,
+            operator_name=operator.name,
+            algorithm=algorithm.value,
+            max_minutes=minutes.value,
+            tuning_trials=int(trials.value or 0) if tune.value else None,
+            selection_metric=metric.value,
+            include_estimated_zeros=period.estimated,
+            target_policy=period.policy,
+        )
+        return request, title.value or "", description.value or ""
+
     async def start_workflow() -> None:
-        if not is_current():
+        if not is_current() or experiments.comparing or experiments.busy:
             return
         if training_job.occupied:
             feedback.set_text(JOB_BUSY_MESSAGE)
             return
-        drive = get_drive()
-        if drive is None:
-            feedback.set_text("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
-            return
         try:
-            period, features = picker.selection()
-            request = WorkflowRequest(
-                str(drive.resolve()),
-                str(output_dir.resolve()),
-                str(models_dir.resolve()),
-                str(local_tracking_dir().resolve()),
-                period.training,
-                period.validation[0],
-                period.validation[-1],
-                features,
-                period.prepare,
-                region=region,
-                rounds=None if tune.value else int(rounds.value or 0),
-                operator_id=operator.id,
-                operator_name=operator.name,
-                algorithm=algorithm.value,
-                max_minutes=minutes.value,
-                tuning_trials=int(trials.value or 0) if tune.value else None,
-                selection_metric=metric.value,
-                include_estimated_zeros=period.estimated,
-                target_policy=period.policy,
-            )
+            values = form()
         except (OSError, ValueError) as exc:
             feedback.set_text(str(exc))
             return
-        await submit(
-            partial(create_and_execute, request, title.value or "", description.value or "")
-        )
+        experiments.invalidate()
+        await submit(partial(create_and_execute, *values))
+
+    async def enqueue() -> None:
+        if job_id := await experiments.register():
+            await queue.refresh()
+            if not jobs.is_deleted and is_current():
+                reload(job_id)
+
+    async def drain() -> None:
+        completed = await queue.execute()
+        if not jobs.is_deleted and is_current():
+            reload()
+            if completed:
+                on_completed()
+
+    async def start_queue() -> None:
+        if is_current() and queue.start.enabled:
+            await submit(drain)
 
     async def resume_workflow() -> None:
         if training_job.occupied:
             feedback.set_text(JOB_BUSY_MESSAGE)
             return
-        if is_current() and (job := draw()) is not None:
+        if not is_current() or (job := draw()) is None:
+            return
+        # 다른 브라우저나 CLI에서 등록한 실행도 직접 이어 실행하지 않는다.
+        if not await queue.refresh():
+            return
+        if is_current() and not jobs.is_deleted and draw() == job:
             await submit(partial(execute, job))
 
     def read_labels(drive: Path | None) -> tuple[dict[str, str], dict[str, str]]:
@@ -501,6 +559,7 @@ def workflow_workspace(
         nonlocal labels, last_record, feature_request
         feature_request += 1
         request = feature_request
+        await queue.poll()
         # 두 목록을 같은 경로에서 읽고, 조회 중 연결이 바뀌면 새 경로로 다시 읽는다.
         while request == feature_request:
             drive = get_drive()
@@ -581,7 +640,24 @@ def workflow_workspace(
             "}"
         ),
     )
-    picker.on_change = lambda: start_button.set_enabled(not training_job.occupied and picker.ready())
+
+    def update_controls() -> None:
+        start_button.set_visibility(not experiments.comparing)
+        start_button.set_enabled(
+            not training_job.occupied
+            and picker.ready()
+            and not experiments.busy
+            and not experiments.comparing
+        )
+
+    def picker_changed() -> None:
+        experiments.sync_picker()
+        update_controls()
+
+    picker.on_change = picker_changed
+    experiments.mode.on_value_change(update_controls)
+    experiments.add.on_click(enqueue)
+    queue.start.on_click(start_queue)
     start_button.on_click(start_workflow)
     resume.on_click(resume_workflow)
     jobs.on_value_change(draw)

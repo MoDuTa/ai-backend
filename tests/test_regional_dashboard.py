@@ -155,6 +155,7 @@ def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
             assert job.root == jobs / "regions/daejeon"
             request = job.read()["request"]
             assert request["target_policy"] == "C"
+            assert request["station_identity"] is True
             assert request["max_minutes"] == 120
             await user.should_see("정답 정책 C · 추정 구간 학습 가중치 0.5")
             assert request["region"] == "daejeon" and not request["prepare_missing"]

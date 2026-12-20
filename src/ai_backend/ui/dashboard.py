@@ -1140,6 +1140,7 @@ def dashboard(
                         region=area,
                         training_job=training_job,
                         is_current=lambda key=area: region_field.value == active_region == key,
+                        is_visible=lambda: tabs.value == "workflow",
                     )
         with ui.tab_panel(collection_tab):
             refresh_collection = collection_workspace()

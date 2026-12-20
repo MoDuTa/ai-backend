@@ -42,6 +42,18 @@ def make_job(root, tmp_path):
     return make
 
 
+def test_dashboard_keeps_all_active_and_only_recent_finished(root, make_job):
+    queue = WorkflowQueue(root)
+    rows = queue.enqueue_many([make_job() for _ in range(12)])
+    for row in rows[2:]:
+        assert queue.cancel(row.id)
+    with queue.claim_next() as job:
+        shown = queue.dashboard_entries()
+        assert [r.status for r in shown] == ["running", "queued"] + ["cancelled"] * 8
+        assert [r.id for r in shown] == [1, 2, *range(12, 4, -1)]
+        assert job.complete("ok")
+
+
 def test_persistent_fifo_across_regions_and_filters(root, make_job):
     first, second, third = make_job(), make_job("daejeon"), make_job(group="other")
     saved = WorkflowQueue(root).enqueue_many([first, second, third])
