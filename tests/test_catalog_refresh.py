@@ -578,3 +578,39 @@ def test_trip_period_recovers_after_invalid_manifest(tmp_path, damaged):
     manifest.write_text("{}", encoding="utf8")
     assert read(refresh=True) == (False, "기간 확인 불가")
     assert read() == (True, "기간 확인 불가")
+
+
+def test_inaccessible_base_is_not_cached_when_is_dir_suppresses_errors(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ai_backend.features.dataset_catalog import CatalogLookup
+
+    base = tmp_path / "raw/bike/nationwide/daily_usage/seoul"
+    base.mkdir(parents=True)
+    sample = base / "2025.csv"
+    sample.touch()
+    other = tmp_path / "raw/other.csv"
+    other.touch()
+    original_stat, original_is_dir = Path.stat, Path.is_dir
+
+    def denied(path, *args, **kwargs):
+        if path == base:
+            raise PermissionError("offline")
+        return original_stat(path, *args, **kwargs)
+
+    def silent(path, *args, **kwargs):
+        if path == base:
+            return False
+        return original_is_dir(path, *args, **kwargs)
+
+    def read():
+        lookup = CatalogLookup()
+        entries = list_datasets(tmp_path, tmp_path / "out", lookup=lookup)
+        return lookup.reused, lookup.unreadable_dirs, {p for entry in entries for p in entry.files}
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "is_dir", silent)
+        m.setattr(Path, "stat", denied)
+        assert read() == (False, {base}, {other})
+    assert read() == (False, set(), {sample, other})
+    assert read() == (True, set(), {sample, other})

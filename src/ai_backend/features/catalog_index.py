@@ -3,6 +3,7 @@
 import glob
 import os
 import re
+import stat
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -39,8 +40,11 @@ class FileIndex:
 
     def _walk(self, root, region, area, kind, base):
         try:
-            if not base.is_dir():
+            # Python 3.14의 is_dir()은 권한 오류도 False로 바꾼다.
+            if not stat.S_ISDIR(base.stat().st_mode):
                 return
+        except (FileNotFoundError, NotADirectoryError):
+            return  # 선택 자료가 없는 Drive는 정상적인 빈 목록이다.
         except OSError:
             self.unreadable_dirs.add(base)
             return
