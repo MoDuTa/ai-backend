@@ -33,7 +33,7 @@ from ai_backend.features.drive_catalog import (
     CatalogDefinitions,
     read_catalog,
 )
-from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.monthly_quality import read_report, read_report_strict
 from ai_backend.features.profile_versions import (
     LEGACY_ESTIMATED_SUFFIX,
     POLICY_LABELS,
@@ -268,10 +268,13 @@ def _source_entry(
             manifest = (
                 root / "regions/daejeon/processed/bike/rental_10min/manifest.json"
             )
-            members = (
-                read_report(index.checked(root, manifest), preserve_io=True).get("sources", {})
-                if files else {}
-            )
+            report = read_report_strict(index.checked(root, manifest)) if files else {}
+            members = report.get("sources", {})
+            if not isinstance(members, dict) or any(
+                not isinstance(item, dict) or not isinstance(item.get("archive"), str)
+                for item in members.values()
+            ):
+                raise ValueError("대전 대여이력 원본 명세를 확인하세요.")
             archives = {path.name for path in files}
             periods = [
                 _date_span(month)
@@ -327,7 +330,7 @@ def _source_entry(
             periods = [
                 period for path in files if (period := file_period(path)) is not None
             ]
-    except (OSError, ValueError, KeyError, csv.Error, ET.ParseError):
+    except (OSError, ValueError, TypeError, KeyError, csv.Error, ET.ParseError):
         index.incomplete = True
         periods = []
     if periods:

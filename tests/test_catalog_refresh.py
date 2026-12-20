@@ -543,3 +543,38 @@ def test_excluded_subtrees_are_not_scanned_but_public_srtm_is_kept(tmp_path, mon
     assert set(index.files.values()) == expected
     assert set(index.discovered) == public
     assert not index.unreadable_dirs
+
+
+@pytest.mark.parametrize("damaged", ["{", "[]", '{"sources":null}', '{"sources":{"2025-04":{}}}'])
+def test_trip_period_recovers_after_invalid_manifest(tmp_path, damaged):
+    import json
+
+    from ai_backend.features.dataset_catalog import CatalogLookup
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    area = tmp_path / "regions/daejeon"
+    archive = area / "raw/bike/rental_history/타슈.zip"
+    archive.parent.mkdir(parents=True)
+    archive.touch()
+    manifest = area / "processed/bike/rental_10min/manifest.json"
+    manifest.parent.mkdir(parents=True)
+
+    def read(refresh=False):
+        lookup = CatalogLookup(refresh=refresh)
+        entries = list_datasets(
+            tmp_path, tmp_path / "out", region="daejeon",
+            horizon=PredictionHorizon(60), lookup=lookup,
+        )
+        return lookup.reused, next(entry.period for entry in entries if archive in entry.files)
+
+    manifest.write_text(damaged, encoding="utf8")
+    assert read() == (False, "기간 확인 불가")
+    manifest.write_text(json.dumps({
+        "sources": {"2025-04": {"archive": archive.name}},
+    }), encoding="utf8")
+    assert read() == (False, "2025-04-01 ~ 2025-04-30")
+    assert read() == (True, "2025-04-01 ~ 2025-04-30")
+
+    manifest.write_text("{}", encoding="utf8")
+    assert read(refresh=True) == (False, "기간 확인 불가")
+    assert read() == (True, "기간 확인 불가")

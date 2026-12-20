@@ -139,16 +139,23 @@ def inspect_quality(
     }
 
 
+def read_report_strict(path: Path) -> dict:
+    """유효한 빈 객체와 읽기·파싱 실패를 구분해야 하는 호출에 사용한다."""
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(report, dict):
+        raise TypeError("명세는 JSON 객체여야 합니다.")
+    return report
+
+
 def read_report(path: Path, *, preserve_io: bool = False) -> dict:
     try:
-        report = json.loads(path.read_text(encoding="utf-8"))
+        return read_report_strict(path)
     except OSError:
         if preserve_io:
             raise
         return {}
-    except ValueError:
+    except (ValueError, TypeError):
         return {}
-    return report if isinstance(report, dict) else {}
 
 
 def read_quality(path: Path, *, preserve_io: bool = False) -> dict | None:
