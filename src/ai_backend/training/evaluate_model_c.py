@@ -398,15 +398,6 @@ def evaluate_saved_model(
         scratch = Path(temp)
         model = snapshot_model(run, scratch / "model")
         validation_sources = snapshot_validation_sources(sources, months, scratch)
-        if run.region == SEOUL:
-            # 서울 구형 학습셋은 manifest가 없어도 허용하되 복사 중 지역 변경은 차단한다.
-            for month, (_, targets) in validation_sources.items():
-                path = targets.with_name("manifest.json")
-                if (
-                    path.is_file()
-                    and artifact_region(read_report(path, preserve_io=True)) != SEOUL
-                ):
-                    raise ValueError(f"{month} 학습셋의 지역이 저장 모델과 다릅니다.")
         local_only = run_local_only(model.manifest) or any(
             input_local_only(paths[1].parent, original_folder=sources[month][1].parent)
             for month, paths in validation_sources.items()
@@ -432,10 +423,7 @@ def evaluate_saved_model(
                 for paths in validation_sources.values()
             }
             target_basis = next(iter(target_bases)) if len(target_bases) == 1 else None
-        if set(
-            feature_columns([validation_sources[month][0] for month in months])
-        ) != set(model.columns):
-            raise ValueError("선택한 학습셋의 피처 컬럼이 저장된 모델과 다릅니다.")
+        available = feature_columns([validation_sources[month][0] for month in months])
 
         def scoring(target):
             return restore_target(db, model, threads, target)
@@ -458,8 +446,9 @@ def evaluate_saved_model(
                     content_paths=source,
                 )
             )
+            info = {}
             if run.region == DAEJEON:
-                check_month_manifest(
+                info = check_month_manifest(
                     source[1].with_name("manifest.json"),
                     month,
                     run.region,
@@ -467,6 +456,14 @@ def evaluate_saved_model(
                     dataset_reference(inputs[-1])["sha256"],
                     model.horizon,
                 )
+            else:
+                # 서울의 구형 전체 입력은 월별 명세가 없어도 허용한다.
+                manifest_path = source[1].with_name("manifest.json")
+                if manifest_path.is_file():
+                    info = read_report(manifest_path, preserve_io=True)
+                if artifact_region(info) != SEOUL:
+                    raise ValueError(f"{month} 학습셋의 지역이 저장 모델과 다릅니다.")
+            model.check_features(available, month, info)
             counts = stage_month(
                 db, source, path, month, cutoff, model.columns, region=run.region, horizon=model.horizon
             )
@@ -504,6 +501,7 @@ def evaluate_saved_model(
             "run_id": run.version,
             "region": run.region,
             "profile": run.profile,
+            **model.feature_metadata,
             "target_basis": target_basis,
             **policy,
             **periods,
@@ -533,6 +531,7 @@ def evaluate_saved_model(
                 "model_run_id": run.version,
                 "max_minutes": model.horizon.max_minutes,
                 "model_identity": identity,
+                **model.feature_metadata,
                 "mlflow_run_id": tracking.id,
                 "operator_id": operator.id or None,
                 "operator_name": operator.name or None,

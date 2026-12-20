@@ -450,6 +450,7 @@ def train_model_c(
     """Save one complete run with model files, its feature encoding and held-out metrics."""
     training_region(region)
     groups = training_groups(training_features, region)
+    selection_record = {"training_features": list(groups)} if groups is not None else {}
     if groups is not None and tuning_origin is not None:
         raise ValueError("기존 Optuna 설정의 피처 구성을 변경할 수 없습니다.")
     models_dir = regional_output(models_dir, region)
@@ -669,6 +670,7 @@ def train_model_c(
                             "datasets": references,
                             "target_basis": data.target_basis,
                             "columns": data.columns,
+                            **selection_record,
                             "categorical": data.categorical,
                             "settings": training_settings,
                             "encoding": CATBOOST_CATEGORY_ENCODING,
@@ -719,7 +721,7 @@ def train_model_c(
                 "training_settings": training_settings,
                 **versions,
                 "feature_columns": data.columns,
-                **({"training_features": list(groups)} if groups is not None else {}),
+                **selection_record,
                 "categorical": data.categorical,
                 **category_metadata,
                 "training_rows": data.training_rows,
@@ -803,6 +805,8 @@ def train_model_c(
             "profile": selection.profile,
             **policy,
             **metrics,
+            **selection_record,
+            **({"feature_columns": data.columns} if selection_record else {}),
             "evaluation_kind": "training_validation",
             "comparison_context": comparison_context(
                 region=region,

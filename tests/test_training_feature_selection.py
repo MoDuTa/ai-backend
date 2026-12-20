@@ -8,14 +8,17 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from test_daejeon_target_policies import sample
+from test_model_c_training import make_training_fixture
 from test_training_workflow import write_workflow_inputs
 
 from ai_backend.flows import training_pipeline as pipeline
 from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
+from ai_backend.training.evaluate_model_c import evaluate_saved_model, snapshot_model
 from ai_backend.training.feature_selection import training_columns, training_groups
 from ai_backend.training.model_c_preparation import prepare_model_c_data
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.queue_staging import queue_staging
+from ai_backend.training.train_model_c import Selection, train_model_c
 
 
 @pytest.fixture
@@ -161,8 +164,44 @@ def test_same_months_train_two_different_inputs(tmp_path, request_args, monkeypa
     assert b.columns == tuple(c for c in a.columns if c != "season")
     assert "season" not in b.manifest["categorical"]
     assert b.manifest["training_features"] == ["month", "weekend"]
+    assert saved_report(b)["training_features"] == ["month", "weekend"]
+    assert saved_report(b)["feature_columns"] == list(b.columns)
     with pytest.raises(ValueError, match="요청 설정"):
         pipeline.checked_model(subset, req, datasets)
+
+    # 동일한 월별 파일로 재검증하면서 선택한 열과 모델 순서를 유지한다.
+    scores = evaluate_saved_model(b, req.dataset_root, req.start, req.end)
+    assert scores["training_features"] == ["month", "weekend"]
+    assert scores["feature_columns"] == list(b.columns)
+    for target, row in reports[1].items():
+        if target in b.horizon.targets:
+            assert scores["overall"][target]["mae"] == row["mae"]
+
+    # 선택 기록 없이 전체 열을 쓰던 모델은 계속 정확히 같은 열이 필요하다.
+    assert a.training_features is None
+    a.check_features(a.columns[::-1], req.start, {})
+    with pytest.raises(ValueError, match="피처 컬럼"):
+        a.check_features((*a.columns, "extra"), req.start, {})
+    with pytest.raises(ValueError, match="사용할 수 없는"):
+        b.check_features(a.columns, req.start, {"feature_groups": ["month"]})
+    with pytest.raises(ValueError, match="누락"):
+        b.check_features(
+            tuple(c for c in a.columns if c != "is_weekend"),
+            req.start,
+            {"feature_groups": list(req.features)},
+        )
+    # 디스크의 선택만 바뀌어도 이전 목록에서 선택한 모델을 평가하면 안 된다.
+    path = b.artifact_dir / "manifest.json"
+    info = json.loads(path.read_bytes())
+    info["training_features"] = []
+    path.write_text(json.dumps(info), "utf8")
+    with pytest.raises(ValueError, match="변경"):
+        snapshot_model(b, tmp_path / "copy")
+    for invalid in (None, "month", ["month", "month"], ["not_a_group"]):
+        info["training_features"] = invalid
+        path.write_text(json.dumps(info), "utf8")
+        with pytest.raises((ValueError, TypeError), match="피처"):
+            read_model_run(b.folder, "local")
 
 
 def test_daejeon_identity_weights_and_validation_month_check(tmp_path):
@@ -201,6 +240,77 @@ def test_daejeon_identity_weights_and_validation_month_check(tmp_path):
     validation.write_text(json.dumps(bad), "utf8")
     with pytest.raises(ValueError, match="2025-07.*month"), prepare():
         pytest.fail("검증 월에 없는 피처로 학습을 시작했습니다.")
+
+
+def test_catboost_checkpoint_separates_base_from_implicit_all(tmp_path, monkeypatch):
+    from ai_backend.training import train_model_c as trainer
+
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    root, _ = make_training_fixture(tmp_path)
+    for path in root.glob("*/*/manifest.json"):
+        info = json.loads(path.read_bytes())
+        info["feature_groups"] = []
+        path.write_text(json.dumps(info), "utf8")
+
+    # 동일한 열로 학습해도 선택 조건이 다르면 다른 중간 저장 폴더를 써야 한다.
+    attempts = []
+
+    def stop_before_fit(data, *, checkpoints, **kwargs):
+        attempts.append((data.columns, checkpoints.folder))
+        raise RuntimeError("학습 직전 중단")
+
+    monkeypatch.setattr(trainer, "_fit_targets", stop_before_fit)
+    for groups in (None, (), ()):
+        with pytest.raises(RuntimeError, match="학습 직전 중단"):
+            train_model_c(
+                root,
+                tmp_path / "models",
+                Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+                algorithm="catboost",
+                training_features=groups,
+                settings={"rounds": 1, "thread_count": 1},
+                tracking_dir=tmp_path / "tracking",
+                resume=True,
+            )
+    full, base, retry = attempts
+    assert full[0] == base[0]
+    assert full[1] != base[1]
+    assert base == retry
+
+
+def test_daejeon_base_only_independent_test(tmp_path, monkeypatch):
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    for month in ("2025-06", "2025-07", "2026-01"):
+        features, _ = sample(tmp_path, month, "C")
+        path = features.with_name("manifest.json")
+        info = json.loads(path.read_bytes())
+        info["feature_groups"] = []
+        path.write_text(json.dumps(info), "utf8")
+
+    folder = train_model_c(
+        tmp_path,
+        tmp_path / "models",
+        Selection(features.parent.parent.name, ("2025-06",), "2025-07", "2025-07"),
+        region="daejeon",
+        training_features=(),
+        settings={"rounds": 1, "num_threads": 1},
+        tracking_dir=tmp_path / "tracking",
+    )
+    run = read_model_run(folder, "로컬")
+    assert run.training_features == ()
+    assert run.columns == ("model_station_id",)
+    report = evaluate_saved_model(
+        run, tmp_path, "2026-01", "2026-01", evaluation_kind="independent_test",
+        record_to=tmp_path / "reports", tracking_dir=tmp_path / "tracking",
+    )
+    assert report["target_policy"] == "C"
+    assert report["overall"]["rental_0_30"]["samples"] == 4
+    assert report["feature_columns"] == ["model_station_id"]
+    assert report["training_features"] == []
+    saved, = (tmp_path / "reports").rglob("manifest.json")
+    metadata = json.loads(saved.read_bytes())
+    assert metadata["training_features"] == []
+    assert metadata["feature_columns"] == ["model_station_id"]
 
 
 def test_planned_columns_stop_at_mismatched_or_modified_request(tmp_path, request_args):

@@ -155,6 +155,38 @@ def saved_run(tmp_path, profile, partial):
     return read_model_run(folder, "로컬")
 
 
+def test_q04_subset_uses_model_columns_and_fixed_labels(tmp_path, fixed):
+    model = saved_run(tmp_path, "features-base", False)
+    root = tmp_path / "sets"
+    # 월별 파일에는 계절도 있지만 기본 열로 학습한 모델은 대여소 번호만 쓴다.
+    with duckdb.connect() as db:
+        for month in ("2025-07", "2025-08"):
+            folder = root / model.profile / month
+            path = folder / "features.parquet"
+            rows = db.read_parquet(str(path)).project("3 AS season, *").to_arrow_table()
+            db.from_arrow(rows).write_parquet(str(path))
+            # 공유 제한 검사는 파일 스키마를 읽지만 점수는 Q04의 실측만 써야 한다.
+            db.sql("SELECT 999 AS target_rental_0_30").write_parquet(
+                str(folder / "targets.parquet")
+            )
+            dump(folder / "manifest.json", {"month": month, "feature_groups": ["season"]})
+    with pytest.raises(ValueError, match="피처 컬럼"):
+        evaluate_q04(fixed, [model], root)
+    manifest = model.artifact_dir / "manifest.json"
+    dump(manifest, {**model.manifest, "training_features": []})
+    selected = read_model_run(model.folder, "로컬")
+    assert selected.identity != model.identity
+    report = evaluate_q04(fixed, [selected], root)
+    assert report["overall"]["rental_0_30"]["methods"]["M1"]["mae"] == 2
+    assert report["models"]["M1"]["training_features"] == []
+    assert report["models"]["M1"]["feature_columns"] == ["station_no"]
+    assert report["overall"]["inventory_60"]["methods"]["M1"]["predicted"] == 2
+    # 잘못된 묶음은 실제 모델이 필요한 열을 모두 갖고 있어도 거부한다.
+    dump(manifest, {**model.manifest, "training_features": ["season"]})
+    with pytest.raises(ValueError, match="피처 컬럼"):
+        evaluate_q04(fixed, [read_model_run(model.folder, "로컬")], root)
+
+
 def test_compare_uses_intersection_and_keeps_coverage(tmp_path, fixed, monkeypatch):
     models = [
         saved_run(tmp_path, "features-base", False),
