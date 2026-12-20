@@ -52,8 +52,10 @@ def monthly_counts(drive: Path, day: date) -> pd.DataFrame:
     )
 
 
-def stations(drive: Path, day: date) -> tuple[Snapshot, pd.DataFrame]:
-    """위치는 전월 자료만 사용한다. 당월 내부 ID는 번호 재사용을 거르는 검수에만 쓴다."""
+def stations(
+    drive: Path, day: date, *, snapshot_day: date | None = None
+) -> tuple[Snapshot, pd.DataFrame]:
+    """선택한 기준일의 전월 위치를 사용하고, 번호 재사용은 실제 운행 월에 대조한다."""
     area = FileStore(RegionPaths(drive, DAEJEON).area)
     locations = area.child(STATIONS)
     links = area.child(IDENTITY)
@@ -64,7 +66,10 @@ def stations(drive: Path, day: date) -> tuple[Snapshot, pd.DataFrame]:
         raise ValueError("타슈 대여소와 내부 ID의 기준판이 다릅니다.")
     frame = _table(locations, digest)
     ids = _table(links, version["outputs"][links.name]["sha256"])
-    month = pd.Period(day, freq="M")
+    trip_month = pd.Period(day, freq="M")
+    month = pd.Period(snapshot_day or day, freq="M")
+    if month > trip_month:
+        raise ValueError("타슈 운행 월 이후의 기준판은 사용할 수 없습니다.")
     prior = str(month - 1)
     points = frame.loc[
         frame.snapshot_month.eq(prior)
@@ -89,12 +94,16 @@ def stations(drive: Path, day: date) -> tuple[Snapshot, pd.DataFrame]:
             raise ValueError("타슈 내부 ID가 누락되었거나 중복되었습니다.")
         return rows.set_index("station_no").model_station_id
 
-    before, now = identity(prior), identity(str(month))
+    before, now = identity(prior), identity(str(trip_month))
     if not points.station_no.isin(before.index).all():
         raise ValueError("타슈 전월 대여소의 내부 ID가 없습니다.")
     common = before.index.intersection(now.index)
-    changed = common[before.loc[common].ne(now.loc[common])]
-    points = points.loc[~points.station_no.isin(changed)].copy()
+    same = common[before.loc[common].eq(now.loc[common])]
+    # 과거 기준판을 명시하면 운행 월과 동일한 지점임을 확인한 번호만 허용한다.
+    eligible = (
+        same if month != trip_month else same.union(before.index.difference(common))
+    )
+    points = points.loc[points.station_no.isin(eligible)].copy()
     if points.empty:
         raise ValueError("번호 변경 검수 후 재생할 타슈 대여소가 없습니다.")
     points["station_name"] = points.station_name.fillna(points.station_no)
@@ -115,7 +124,7 @@ def _cache_month(archive, record, month, digest, cache, verified):
         sorted(tashu_10min.INTERNAL),
     )
     key = sha256(repr(signature).encode()).hexdigest()[:24]
-    output = FileStore(cache).child(f"tashu-v1-{month}-{key}.parquet")
+    output = FileStore(cache).child(f"tashu-v2-{month}-{key}.parquet")
     if output.is_file():
         return output
     if archive not in verified:
@@ -142,10 +151,10 @@ def _cache_month(archive, record, month, digest, cache, verified):
                 """
                 WITH numbered AS (SELECT row_number() OVER () AS n, * FROM trips)
                 SELECT ? + n AS id, epoch_ms(t1) // 1000 AS "start",
-                       epoch_ms(t2) // 1000 AS "end", origin, dest AS destination
-                FROM numbered WHERE NOT internal AND isfinite(t2) AND t2 >= t1
-                    AND regexp_full_match(origin, 'ST[0-9]+')
-                    AND regexp_full_match(dest, 'ST[0-9]+')
+                       CASE WHEN valid_return THEN epoch_ms(t2) // 1000 END AS "end",
+                       CASE WHEN valid_rental THEN origin END AS origin,
+                       CASE WHEN valid_return THEN dest END AS destination
+                FROM numbered WHERE valid_rental OR valid_return
             """,
                 params=[int(month.replace("-", "")) << 32],
             ).write_parquet(str(staged))
@@ -155,8 +164,8 @@ def _cache_month(archive, record, month, digest, cache, verified):
     return output
 
 
-def daily_trips(drive: Path, day: date, cache: Path, *, months=None) -> pd.DataFrame:
-    """해당 일자 대여와 자정 현재 운행 중인 건을 대여 월 기준으로 한 번씩만 읽는다."""
+def daily_events(drive: Path, day: date, cache: Path, *, months=None) -> pd.DataFrame:
+    """10분 집계 대조용으로 한쪽 사건만 유효한 운행도 보존한다."""
     area = FileStore(RegionPaths(drive, DAEJEON).area)
     report = _manifest(area.child("processed/bike/rental_10min"))
     if report["excluded_if_either_station"] != tashu_10min.INTERNAL:
@@ -196,7 +205,11 @@ def daily_trips(drive: Path, day: date, cache: Path, *, months=None) -> pd.DataF
             raise ValueError("타슈 비교에 사용한 운행 원본이 변경되었습니다.")
         frames.append(
             pq.read_table(
-                path, filters=[("start", "<", start + DAY), ("end", ">=", start)]
+                path,
+                filters=[
+                    [("start", ">=", start), ("start", "<", start + DAY)],
+                    [("start", "<", start), ("end", ">=", start)],
+                ],
             ).to_pandas()
         )
     trips = pd.concat(frames, ignore_index=True)
@@ -213,4 +226,18 @@ def daily_trips(drive: Path, day: date, cache: Path, *, months=None) -> pd.DataF
         for a, b in gaps
     ):
         trips.attrs["warning"] = "일부 시간대에 도시 전체 대여 기록이 없습니다."
+    return trips
+
+
+def complete_trips(events: pd.DataFrame) -> pd.DataFrame:
+    """지도와 엔진에는 출발·도착 양쪽이 유효한 운행만 전달한다."""
+    return events.dropna(subset=["origin", "destination"]).astype({"end": "int64"})
+
+
+def daily_trips(drive: Path, day: date, cache: Path, *, months=None) -> pd.DataFrame:
+    trips = complete_trips(daily_events(drive, day, cache, months=months))
+    if not trips.start.ge((day - EPOCH).days * DAY).any():
+        raise ValueError(
+            f"{day} 타슈 당일 완전한 운행 기록이 없습니다. 수집 공백을 확인하세요."
+        )
     return trips

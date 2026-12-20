@@ -30,7 +30,7 @@ def _save(folder, **fields):
 
 
 @pytest.fixture
-def drive(tmp_path):
+def drive(tmp_path, request):
     area = tmp_path / "regions/daejeon"
     raw = area / "raw/bike/rental_history"
     raw.mkdir(parents=True)
@@ -54,6 +54,7 @@ def drive(tmp_path):
                 ],
             ),
         ):
+            rows.extend(getattr(request, "param", {}).get(month, ()))
             body = ",".join(tashu_10min.COLUMNS) + "\n" + "\n".join(rows)
             archive.writestr(f"26년{month}월.csv", body.encode("cp949"))
     tashu_10min.run(raw, bike / "rental_10min")
@@ -118,6 +119,64 @@ def test_real_format_and_midnight(drive, monkeypatch):
     assert audit["excluded_unmapped"] == 1
     with pytest.raises(ValueError, match="수집 공백"):
         replay(drive, date(2026, 5, 2), cache, region="daejeon")
+
+
+@pytest.mark.parametrize(
+    "drive",
+    [
+        {
+            "04": ["2026-04-30 23:40,UNKNOWN,2026-05-01 00:40,ST0003"],
+            "05": [
+                "2026-05-01 12:00,ST0002,2026-05-01 12:01,UNKNOWN",
+                "2026-05-01 13:00,ST0002,2026-05-01 12:59,ST0003",
+                "2026-05-01 14:00,ST0002,,ST0003",
+                "2026-05-01 15:00,UNKNOWN,2026-05-01 15:01,ST0002",
+            ],
+        }
+    ],
+    indirect=True,
+)
+def test_audit_keeps_one_sided_events_out_of_replay(drive):
+    cache = drive / "cache"
+    result = replay(drive, DAY, cache, region="daejeon")
+    assert result["mapped_trips"] == 4
+    audit = audit_day(drive, DAY, cache)
+    assert (audit["rentals"], audit["returns"], audit["carry_in"]) == (2, 3, 2)
+    counts = daejeon.monthly_counts(drive, DAY)
+    day = counts.loc[counts.bucket_start_kst.dt.date.eq(DAY)]
+    assert audit["checked_station_buckets"] == len(day)
+    assert (day.rental_count.sum(), day.return_count.sum()) == (6, 6)
+
+
+def test_snapshot_checked_against_trip_month(drive):
+    area = drive / "regions/daejeon"
+    locations = area / daejeon.STATIONS
+    ids = area / daejeon.IDENTITY
+    # ST0004는 3·4월에 같은 위치지만, 실제 운행 월인 5월에는 다른 지점이다.
+    for path in (locations, ids):
+        data = pd.read_parquet(path)
+        prior = data[data.snapshot_month == "2026-04"].copy()
+        prior["snapshot_month"] = "2026-03"
+        if path == locations:
+            prior["month_end_exclusive_kst"] = pd.Timestamp("2026-04-01")
+        pd.concat([prior, data], ignore_index=True).to_parquet(path)
+    digest = checksum(locations)
+    _save(
+        locations.parent.parent, outputs={"monthly/monthly.parquet": {"sha256": digest}}
+    )
+    _save(
+        ids.parent, source_sha256=digest, outputs={ids.name: {"sha256": checksum(ids)}}
+    )
+    result = replay(
+        drive, DAY, drive / "cache", snapshot_day=date(2026, 4, 2), region="daejeon"
+    )
+    assert result["snapshot_month"] == "2026-03"
+    assert [row[0] for row in result["stations"]] == ["ST0002", "ST0003"]
+    assert result["mapped_trips"] == 4
+    with pytest.raises(ValueError, match="운행 월 이후"):
+        replay(
+            drive, DAY, drive / "cache", snapshot_day=date(2026, 6, 1), region="daejeon"
+        )
 
 
 def test_mismatched_sources_rejected(drive):

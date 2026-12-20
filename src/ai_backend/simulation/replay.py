@@ -84,7 +84,10 @@ def replay(
         raise ValueError(f"운행 재생을 지원하지 않는 지역입니다. {region}")
     cache = regional_output(cache, region)
     if trace is None:
-        snapshot, points = source.stations(drive, snapshot_day or day)
+        if region == DAEJEON and snapshot_day is not None:
+            snapshot, points = daejeon.stations(drive, day, snapshot_day=snapshot_day)
+        else:
+            snapshot, points = source.stations(drive, snapshot_day or day)
         trips = source.daily_trips(drive, day, cache)
     else:
         inputs = trace.inputs

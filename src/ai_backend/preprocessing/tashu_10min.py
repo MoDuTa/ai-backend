@@ -92,11 +92,19 @@ def load_trips(db, path, name, month):
         db.execute(
             """
             CREATE OR REPLACE TEMP TABLE trips AS
-            SELECT trim(origin) AS origin, trim(dest) AS dest,
+            WITH parsed AS (
+                SELECT trim(origin) AS origin, trim(dest) AS dest,
                    try_cast(start_at AS TIMESTAMP) AS t1, try_cast(end_at AS TIMESTAMP) AS t2,
                    coalesce(trim(origin) IN (SELECT unnest(?)), false)
                    OR coalesce(trim(dest) IN (SELECT unnest(?)), false) AS internal
-            FROM raw_trips
+                FROM raw_trips
+            )
+            SELECT *,
+                   NOT internal AND regexp_full_match(origin, 'ST[0-9]+')
+                       AND isfinite(t1) AS valid_rental,
+                   NOT internal AND regexp_full_match(dest, 'ST[0-9]+')
+                       AND isfinite(t2) AND t2 >= t1 AS valid_return
+            FROM parsed
         """,
             [list(INTERNAL), list(INTERNAL)],
         )
@@ -107,8 +115,7 @@ def load_trips(db, path, name, month):
         """
         SELECT count(*), count(*) FILTER (WHERE strftime(t1,'%Y-%m') IS DISTINCT FROM ?),
                count(*) FILTER (WHERE internal),
-               count(*) FILTER (WHERE NOT internal AND t2 >= t1 AND isfinite(t2)
-                               AND regexp_full_match(dest, 'ST[0-9]+')
+               count(*) FILTER (WHERE valid_return
                                AND strftime(t2,'%Y-%m') <> ?),
                min(t1),max(t1) FROM trips
     """,
@@ -126,10 +133,10 @@ def stage_month(db, path, name, month, work):
         CREATE OR REPLACE TEMP TABLE events AS
         SELECT station_no, time_bucket(INTERVAL '10 minutes', event_time) AS bucket_start_kst,
                is_rental FROM (
-            SELECT origin AS station_no, t1 AS event_time, true AS is_rental FROM trips WHERE NOT internal
+            SELECT origin AS station_no, t1 AS event_time, true AS is_rental FROM trips WHERE valid_rental
             UNION ALL
-            SELECT dest, t2, false FROM trips WHERE NOT internal AND t2 >= t1
-        ) WHERE regexp_full_match(station_no, 'ST[0-9]+') AND isfinite(event_time)
+            SELECT dest, t2, false FROM trips WHERE valid_return
+        )
     """)
     db.execute("DROP TABLE trips")
     counts = {}

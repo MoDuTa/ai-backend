@@ -169,8 +169,9 @@ def _check_counts(drive, day, frame):
 
 def audit_day(drive: Path, day: date, cache: Path = SIMULATION_CACHE) -> dict:
     snapshot, points = daejeon.stations(drive, day)
-    frame = daejeon.daily_trips(drive, day, regional_output(cache, DAEJEON))
-    checked = _check_counts(drive, day, frame)
+    events = daejeon.daily_events(drive, day, regional_output(cache, DAEJEON))
+    checked = _check_counts(drive, day, events)
+    frame = daejeon.complete_trips(events)
     trips, carry, excluded = _rides(frame, points, day)
     stop = datetime.combine(day + timedelta(days=1), time(), KST)
     returns = sum(t.end < stop for group in (carry, trips) for t in group)
