@@ -39,6 +39,11 @@ from ai_backend.features.regions import (
     regional_output,
 )
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
+from ai_backend.flows.feature_experiments import (
+    FEATURE_MODES,
+    enqueue_feature_experiments,
+    plan_feature_experiments,
+)
 from ai_backend.flows.monthly_pipeline import verified_dataset_id
 from ai_backend.flows.workflow_queue import WorkflowQueue
 from ai_backend.flows.workflow_state import (
@@ -1016,6 +1021,16 @@ def main() -> None:
         nargs="*",
         help="--features 중 학습할 묶음 (생략하면 전체, 값 없이 지정하면 기본 열만)",
     )
+    parser.add_argument(
+        "--feature-mode",
+        choices=FEATURE_MODES,
+        help="피처를 하나씩 제외(drop-one), 추가(add-one), 전체 조합(all). --enqueue 없이 미리보기",
+    )
+    parser.add_argument(
+        "--vary-features",
+        nargs="+",
+        help="조합에서 바꿀 피처. 나머지 학습 피처는 고정 (기본값은 학습 피처 전체)",
+    )
     parser.add_argument("--prepare-missing", action="store_true")
     parser.add_argument("--include-estimated-zeros", action="store_true")
     parser.add_argument("--target-policy", choices=("A", "B", "C"))
@@ -1035,6 +1050,8 @@ def main() -> None:
     )
     parser.add_argument("--max-minutes", type=int, choices=SUPPORTED_HORIZONS)
     args = parser.parse_args()
+    if args.vary_features and not args.feature_mode:
+        parser.error("--vary-features는 --feature-mode와 함께 지정하세요.")
     try:
         if args.resume:
             if (
@@ -1053,6 +1070,7 @@ def main() -> None:
                         args.validation_end,
                         args.features,
                         args.training_features,
+                        args.feature_mode,
                         args.tune_trials,
                         args.tune_space,
                         args.run_title,
@@ -1084,40 +1102,66 @@ def main() -> None:
             ):
                 parser.error("Drive 경로, 학습 월과 검증 기간을 입력하세요.")
             operator = Operator.configured()
-            job = create_workflow(
-                args.workflow_dir,
-                WorkflowRequest(
-                    str(args.drive_root.resolve()),
-                    str((args.dataset_dir or storage_settings.TRAINING_SETS).resolve()),
-                    str((args.models_dir or DEFAULT_MODELS_DIR).resolve()),
-                    str(local_tracking_dir().resolve()),
-                    tuple(args.train_months),
-                    args.validation_start,
-                    args.validation_end,
-                    tuple(args.features or ()),
-                    args.prepare_missing,
-                    args.rounds,
-                    operator.id,
-                    operator.name,
-                    region=args.region,
-                    training_features=args.training_features,
-                    include_estimated_zeros=args.include_estimated_zeros,
-                    target_policy=args.target_policy,
-                    max_minutes=args.max_minutes or 60,
-                    tuning_trials=args.tune_trials,
-                    tuning_space=load_training_settings(args.tune_space)
-                    if args.tune_space
-                    else None,
-                    algorithm=args.algorithm or "lightgbm",
-                    selection_metric=args.selection_metric or "mae",
-                    settings=load_training_settings(args.settings)
-                    if args.settings
-                    else None,
-                ),
-                title=args.run_title or "",
-                description=args.run_description or "",
-                group_id=args.group_id,
+            request = WorkflowRequest(
+                str(args.drive_root.resolve()),
+                str((args.dataset_dir or storage_settings.TRAINING_SETS).resolve()),
+                str((args.models_dir or DEFAULT_MODELS_DIR).resolve()),
+                str(local_tracking_dir().resolve()),
+                tuple(args.train_months),
+                args.validation_start,
+                args.validation_end,
+                tuple(args.features or ()),
+                args.prepare_missing,
+                args.rounds,
+                operator.id,
+                operator.name,
+                region=args.region,
+                training_features=args.training_features,
+                include_estimated_zeros=args.include_estimated_zeros,
+                target_policy=args.target_policy,
+                max_minutes=args.max_minutes or 60,
+                tuning_trials=args.tune_trials,
+                tuning_space=load_training_settings(args.tune_space)
+                if args.tune_space
+                else None,
+                algorithm=args.algorithm or "lightgbm",
+                selection_metric=args.selection_metric or "mae",
+                settings=load_training_settings(args.settings)
+                if args.settings
+                else None,
             )
+            metadata = {
+                "title": args.run_title or "",
+                "description": args.run_description or "",
+                "group_id": args.group_id,
+            }
+            if args.feature_mode:
+                plans = plan_feature_experiments(
+                    args.workflow_dir,
+                    request,
+                    mode=args.feature_mode,
+                    vary=tuple(args.vary_features) if args.vary_features else None,
+                    **metadata,
+                )
+                print(
+                    f"실험 {len(plans)}개 · 모델 {len(plans) * request.horizon.model_count}개"
+                )
+                for plan in plans:
+                    keys = ", ".join(plan.spec.request.training_features or ())
+                    print(f"{plan.spec.title} · {keys or '기본 열만'}")
+                if args.enqueue:
+                    entries = enqueue_feature_experiments(
+                        WorkflowQueue(args.workflow_dir), plans
+                    )
+                    print(f"대기열 등록 · 그룹 {entries[0].group_id}")
+                    for entry in entries:
+                        print(f"{entry.id} · {entry.workflow_id} · {entry.title}")
+                else:
+                    print(
+                        "미리보기만 완료했습니다. 대기열에 등록하려면 --enqueue를 추가하세요."
+                    )
+                return
+            job = create_workflow(args.workflow_dir, request, **metadata)
         print(f"워크플로우 ID · {job.id}", flush=True)
         if args.enqueue:
             entry = WorkflowQueue(args.workflow_dir).enqueue(job)

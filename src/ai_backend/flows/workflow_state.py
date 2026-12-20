@@ -384,14 +384,8 @@ class WorkflowRecord:
             self.write(data)
 
 
-def create_workflow(
-    root: Path,
-    request: WorkflowRequest,
-    *,
-    title: str = "",
-    description: str = "",
-    group_id: str | None = None,
-) -> WorkflowRecord:
+def prepare_workflow_request(request: WorkflowRequest) -> WorkflowRequest:
+    """한 묶음의 공통 Drive 입력과 실행 설정을 한 번만 확인하고 고정한다."""
     if not Path(request.drive).is_dir():
         raise ValueError("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
     if request.region == SEOUL:
@@ -410,45 +404,91 @@ def create_workflow(
         request = replace(request, tuning_space=space.to_dict())
     elif request.tuning_space is not None:
         raise ValueError("탐색 공간을 사용하려면 튜닝 Trial 횟수를 지정하세요.")
-    request = request.with_resolved_settings()
-    training, validation = request.months()
-    created = now()
-    job = WorkflowRecord(
-        regional_output(root.resolve(), request.region),
-        f"workflow-{created:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}",
+    training, _ = request.months()
+    return replace(
+        request.with_resolved_settings(),
+        training=training,
+        features=tuple(request.features),
     )
-    # 단독 실행은 자신을 그룹의 시작으로 삼는다. 이어 실행은 이 명세를 유지한다.
-    spec = ExperimentSpec(
-        job.experiment_id,
-        job.experiment_id if group_id is None else group_id,
-        title,
-        description,
-        replace(request, training=training),
-    )
-    if not spec.title:
-        spec = replace(spec, title=created.date().isoformat())
-    job.path.parent.mkdir(parents=True)
-    steps = {
-        f"{stage}:{month}": {"status": "pending"}
-        for month in (*training, *validation)
-        for stage in ("prepare", "dataset", "quality", "share")
-    }
-    if request.tuning_trials is not None:
-        steps["tune"] = {"status": "pending"}
-    steps.update({stage: {"status": "pending"} for stage in ("train", "validate")})
-    job.write(
-        {
-            "id": job.id,
-            **spec.to_record(),
-            "scoring_version": FLOW_SCORING_VERSION,
-            "created_at": created.isoformat(timespec="seconds"),
-            "attempt": 0,
-            "prefect_runs": [],
-            "status": "pending",
-            "steps": steps,
+
+
+@dataclass(frozen=True)
+class WorkflowPlan:
+    """파일을 만들기 전에 제목과 실행 조건을 검증하고 미리 볼 수 있는 단일 실험."""
+
+    job: WorkflowRecord
+    spec: ExperimentSpec
+    created: datetime
+
+    @classmethod
+    def from_prepared(
+        cls,
+        root: Path,
+        request: WorkflowRequest,
+        *,
+        title: str = "",
+        description: str = "",
+        group_id: str | None = None,
+    ) -> "WorkflowPlan":
+        created = now()
+        job = WorkflowRecord(
+            regional_output(root.resolve(), request.region),
+            f"workflow-{created:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}",
+        )
+        spec = ExperimentSpec(
+            job.experiment_id,
+            job.experiment_id if group_id is None else group_id,
+            title,
+            description,
+            request,
+        )
+        if not spec.title:
+            spec = replace(spec, title=created.date().isoformat())
+        return cls(job, spec, created)
+
+    def save(self) -> WorkflowRecord:
+        job, spec, created = self.job, self.spec, self.created
+        request = spec.request
+        training, validation = request.months()
+        job.path.parent.mkdir(parents=True)
+        steps = {
+            f"{stage}:{month}": {"status": "pending"}
+            for month in (*training, *validation)
+            for stage in ("prepare", "dataset", "quality", "share")
         }
-    )
-    return job
+        if request.tuning_trials is not None:
+            steps["tune"] = {"status": "pending"}
+        steps.update({stage: {"status": "pending"} for stage in ("train", "validate")})
+        job.write(
+            {
+                "id": job.id,
+                **spec.to_record(),
+                "scoring_version": FLOW_SCORING_VERSION,
+                "created_at": created.isoformat(timespec="seconds"),
+                "attempt": 0,
+                "prefect_runs": [],
+                "status": "pending",
+                "steps": steps,
+            }
+        )
+        return job
+
+
+def create_workflow(
+    root: Path,
+    request: WorkflowRequest,
+    *,
+    title: str = "",
+    description: str = "",
+    group_id: str | None = None,
+) -> WorkflowRecord:
+    return WorkflowPlan.from_prepared(
+        root,
+        prepare_workflow_request(request),
+        title=title,
+        description=description,
+        group_id=group_id,
+    ).save()
 
 
 def list_workflows(root: Path) -> dict[str, str]:

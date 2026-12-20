@@ -293,7 +293,15 @@ foreach ($rounds in 50, 100) {
 uv run --locked python -m ai_backend.flows.workflow_runner
 ```
 
-- `--enqueue`를 생략하면 기존처럼 즉시 실행합니다. 대기열 실행기는 같은 루트의 서울·대전 전체 대기 건을 처리합니다. 그룹 ID는 비교용이며 실행 범위를 제한하지 않습니다.
+- 단일 워크플로우는 `--enqueue`를 생략하면 즉시 실행합니다. 피처 자동 조합은 `--enqueue`를 생략하면 미리보기만 합니다. 대기열 실행기는 같은 루트의 서울·대전 전체 대기 건을 처리합니다. 그룹 ID는 비교용이며 실행 범위를 제한하지 않습니다.
+- [피처 조합 실험](src/ai_backend/flows/feature_experiments.py)은 서울·대전 공통입니다. `--features`는 월별 학습셋 구성이고 `--training-features`는 비교에 사용할 피처 범위입니다. 후자를 생략하면 월별 묶음 전체가 범위입니다. 그중 `--vary-features`에 지정한 묶음만 바꾸고 나머지는 고정합니다. 지정하지 않으면 범위 전체를 바꿉니다.
+- `--feature-mode drop-one`은 모두 포함한 기준에서 하나씩 제외합니다. `add-one`은 고정 입력만 쓰는 기준에 후보를 하나씩 추가합니다. `all`은 고정 입력만 쓰는 경우부터 모든 부분집합을 만듭니다. 기준을 포함해 최대 64개 실험이며 전체 조합은 후보 6개까지입니다. 같은 그룹 ID로 등록하고 실행별 제목과 모델 ID는 분리합니다. 조합 생성에는 `--resume`이나 Optuna 탐색을 함께 쓸 수 없습니다.
+- 예를 들어 월을 고정하고 계절·주말을 비교하면 월, 월+계절, 월+주말, 월+계절+주말의 4개 실험이 됩니다. 120분 설정이면 6개 모델씩 총 24개입니다. 아래 명령으로 미리 본 뒤 등록할 때만 끝에 `--enqueue`를 붙여 한 번 실행합니다. 순차 실행은 기존 `ai_backend.flows.workflow_runner`를 사용합니다. 변경 시 `tests/test_feature_experiments.py`로 확인합니다.
+
+```powershell
+uv run --locked python -m ai_backend.flows.training_pipeline --drive-root "$drive" --train-months 2025-05 2025-06 --validation-start 2025-07 --validation-end 2025-08 --max-minutes 120 --features month season weekend --feature-mode all --vary-features season weekend --run-title "달력 비교"
+```
+
 - 기본 동작은 오류를 기록한 뒤 다음 실험으로 진행합니다. 첫 실패에서 멈추려면 실행기에 `--stop-on-error`를 붙입니다. 잠금이나 대기열 상태 저장 오류가 발생하면 다음 실험을 시작하지 않습니다.
 - 안전 정지는 별도 터미널에서 `uv run --locked python -m ai_backend.flows.workflow_runner --stop-current`로 요청합니다. 정지가 수락되면 현재 작업 경계에서 멈추고 나머지는 대기합니다. 게시 중에는 정지를 요청할 수 없습니다. 중단된 건을 대기열 끝에 다시 넣으려면 `uv run --locked python -m ai_backend.flows.training_pipeline --region seoul --resume <워크플로우ID> --enqueue`를 사용합니다. 대전은 `--region daejeon`을 지정합니다.
 - 실행기 종료 코드는 정상 0, 실패 포함 1, 안전 정지 3입니다. 변경 시 `tests/test_workflow_queue.py`, `tests/test_experiment_spec.py`, `tests/test_workflow_runner.py`, `tests/test_workflow_runner_prefect.py`를 확인합니다.
