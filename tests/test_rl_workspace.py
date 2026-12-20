@@ -167,7 +167,7 @@ def test_region_change_clears_last_policy_metrics(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
-def _tiny_inputs(drive, days, report, region, inputs):
+def _tiny_inputs(drive, days, report, region, inputs, store):
     from ai_backend.rebalancing.adapters.seoul import SeoulDay
     from ai_backend.rebalancing.contracts import (
         CenterState,
@@ -209,7 +209,7 @@ def _tiny_inputs(drive, days, report, region, inputs):
         (),
     )
     zero = Demand(0, 0)
-    return {DAY: data}, {DAY: FixedDemandPredictor(StationForecast(zero, zero, zero))}
+    store.add(DAY, data, FixedDemandPredictor(StationForecast(zero, zero, zero)))
 
 
 @pytest.mark.parametrize("policy", ["E", "F"])

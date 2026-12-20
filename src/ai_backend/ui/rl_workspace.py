@@ -266,6 +266,7 @@ def rl_workspace(
             progress.set_value(0)
             count.set_text("수집한 단계 없음")
             timestamp.set_text("관측 대기")
+            resources.set_text("")
             for field in (active, missing, reward, mean):
                 field.set_text("—")
         badge.set_text(f"{area.label} 전역")
@@ -320,6 +321,11 @@ def rl_workspace(
         progress.set_value(status.collected / request.steps)
         count.set_text(
             f"{status.collected:,} / {request.steps:,}단계  ·  저장 {status.saved:,}단계"
+        )
+        resources.set_text(
+            f"프로세스 메모리 {status.rss_bytes / 2**20:,.0f} MiB · 임시 캐시 {status.cache_bytes / 2**20:,.0f} MiB · 학습 {status.steps_per_second:.2f}단계/초"
+            if status.rss_bytes
+            else ""
         )
         timestamp.set_text(
             f"{status.at} KST"
@@ -447,6 +453,7 @@ def rl_workspace(
                 )
                 count = ui.label("수집한 단계 없음").classes("subtle")
             timestamp = ui.label("관측 대기").classes("text-sm font-semibold")
+            resources = ui.label().classes("subtle")
             with ui.element("div").classes("period-form"):
                 active = _metric("적용 / 당일 대여소")
                 missing = _metric("입력 결측률")

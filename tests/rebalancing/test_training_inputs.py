@@ -40,12 +40,14 @@ def test_model_c_pinned_before_policy_training(region, tmp_path, monkeypatch):
     monkeypatch.setattr(
         rl_training,
         "_inputs",
-        lambda drive, days, report, region, inputs: inputs.load_average(drive, days[0]),
+        lambda drive, days, report, region, inputs, store: inputs.load_average(
+            drive, days[0]
+        ),
     )
 
     def prepare():
         return rl_training._prepare(
-            tmp_path, req, lambda **kw: None, area, area.inputs()
+            tmp_path, req, lambda **kw: None, area, area.inputs(), None
         )
 
     assert prepare() == "pinned"
@@ -55,6 +57,32 @@ def test_model_c_pinned_before_policy_training(region, tmp_path, monkeypatch):
     info["model"] = "another"
     with pytest.raises(ValueError, match="변경"):
         prepare()
+
+
+def test_day_cache_roundtrip_and_release():
+    from datetime import datetime, timedelta, timezone
+
+    from ai_backend.rebalancing.contracts import NetworkSnapshot, StationState
+    from ai_backend.rebalancing.day_cache import DayCache
+
+    tomorrow = DAY + timedelta(days=1)
+    with DayCache([DAY, tomorrow]) as cache:
+        for day, key in ((DAY, "ST0002"), (tomorrow, "ST0003")):
+            at = datetime.combine(
+                day, datetime.min.time(), timezone(timedelta(hours=9))
+            )
+            snapshot = NetworkSnapshot(at, (StationState(key, None, 10, 5, True),))
+            cache.add(day, SimpleNamespace(initial=snapshot), key)
+        assert cache.layout.station_ids == ("ST0002", "ST0003")
+        assert cache.size > 0
+        assert cache.get(DAY) is cache.get(DAY)
+        assert cache.get(tomorrow)[1] == "ST0003"
+        assert cache.get(DAY)[0].initial.by_station["ST0002"].inventory == 5
+    assert cache._file.closed and cache._value is None
+    with DayCache([DAY]) as single:
+        with pytest.raises(ValueError):
+            single.get(DAY)
+        assert single.size == 0
 
 
 def test_digest_covers_late_slots():

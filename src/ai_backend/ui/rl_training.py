@@ -6,7 +6,9 @@ from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
+from time import perf_counter
 
+import psutil
 from nicegui import run
 
 from ai_backend.rebalancing.regions import get_region
@@ -38,6 +40,9 @@ class Status:
     remaining: int | None = None
     mean_reward: float | None = None
     loss: float | None = None
+    cache_bytes: int = 0
+    rss_bytes: int = 0
+    steps_per_second: float = 0
 
 
 class _Paused(Exception):
@@ -86,27 +91,29 @@ class PolicyJob:
             self.report(stage="학습 완료", running=False)
 
 
-def _inputs(drive, days, report, region, inputs):
+def _inputs(drive, days, report, region, inputs, store):
     from ai_backend.rebalancing.evaluation.dispatch import mock_network
 
-    data, forecasts = {}, {}
+    process = psutil.Process()
     cache = region.directory("cache")
     for i, day in enumerate(days, 1):
         report(stage=f"{region.label} 자료 준비 · {day} ({i}/{len(days)})")
-        forecasts[day] = inputs.load_average(drive, day)
+        forecast = inputs.load_average(drive, day)
         raw = inputs.load_day(drive, day, cache)
-        data[day] = replace(
+        data = replace(
             raw, initial=mock_network(raw.initial, raw.locations, region.centers)
         )
-    return data, forecasts
+        store.add(day, data, forecast)
+        del forecast, raw, data
+        report(cache_bytes=store.size, rss_bytes=process.memory_info().rss)
 
 
-def _prepare(drive, request, report, region, inputs):
+def _prepare(drive, request, report, region, inputs, store):
     from ai_backend.rebalancing.evaluation.holdout import check_unused
 
     check_unused(request.days, region.id)
     if request.model_id is None:
-        return _inputs(drive, request.days, report, region, inputs)
+        return _inputs(drive, request.days, report, region, inputs, store)
     from ai_backend.rebalancing.evaluation.supervised import ModelCSource
 
     report(stage="모델 C와 월별 피처 판본 확인")
@@ -133,11 +140,18 @@ def _prepare(drive, request, report, region, inputs):
                 "모델 C 학습·검증·튜닝이 끝난 다음 달부터 정책 학습이 가능합니다."
             )
         selected = replace(inputs, load_average=lambda _, day: source(day))
-        return _inputs(drive, request.days, report, region, selected)
+        return _inputs(drive, request.days, report, region, selected, store)
 
 
 def train_region(drive, request, report, stop):
-    """준비 단계에서 날짜별 자료를 고정한다. 하루 반복 중 Drive를 조회하지 않는다."""
+    """입력 준비 실패, 일시 중단, 정상 완료 때 모두 이번 실행의 캐시를 해제한다."""
+    from ai_backend.rebalancing.day_cache import DayCache
+
+    with DayCache(request.days) as store:
+        _train(drive, request, report, stop, store)
+
+
+def _train(drive, request, report, stop, store):
     import torch
 
     from ai_backend.rebalancing.engine import CitizenResponse
@@ -150,7 +164,6 @@ def train_region(drive, request, report, stop):
         train_joint,
         train_mileage,
     )
-    from ai_backend.rebalancing.observations import SlotLayout
     from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
 
     region = get_region(request.region)
@@ -177,15 +190,18 @@ def train_region(drive, request, report, stop):
                 "저장한 학습 코드와 현재 버전이 다릅니다. 새 실행을 시작하세요."
             )
         settings = PPOSettings(**saved.spec["ppo"])
-    data, forecasts = _prepare(drive, request, report, region, inputs)
-    layout = SlotLayout.union(d.initial for d in data.values())
+    _prepare(drive, request, report, region, inputs, store)
+    layout = store.layout
+    process = psutil.Process()
+    started = None
     limits = experiment_limits(request.budget)
     report(stage="입력 판본 대조" if request.completed else "관측 통계 준비")
 
     def build(day, seed):
+        data, forecast = store.get(day)
         return routed_engine(
-            data[day],
-            forecasts[day],
+            data,
+            forecast,
             response=CitizenResponse(seed=seed),
             mileage_seed=seed,
             mileage_limits=limits,
@@ -201,7 +217,9 @@ def train_region(drive, request, report, stop):
             return super().reset(seed=seed, options=options)
 
         def step(self, action):
-            nonlocal collected, replay
+            nonlocal collected, replay, started
+            if not self.calibrating and not replay and started is None:
+                started = perf_counter()
             city = self.current
             result = super().step(action)
             if self.calibrating:
@@ -227,6 +245,11 @@ def train_region(drive, request, report, stop):
                 ),
                 reward=result[1] if collected > saved_steps else None,
                 remaining=result[4]["budget_remaining"],
+                rss_bytes=process.memory_info().rss,
+                steps_per_second=(collected - request.completed)
+                / max(1e-6, perf_counter() - started)
+                if started is not None
+                else 0,
             )
             return result
 
