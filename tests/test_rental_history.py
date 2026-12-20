@@ -1452,8 +1452,47 @@ def test_new_actions_workspace_restores_remote_failures(tmp_path, monkeypatch, f
     assert not (output / day).exists()
 
 
+def test_new_actions_workspace_restores_only_run_report(tmp_path, monkeypatch):
+    from ai_backend.collection import audit
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    base, first, second = variants(plan[0][0])
+    existing = {base, marker(base, "partial")}
+    prior = tmp_path / "reports"
+    for name in ("LOOKUP_STATUS", "UPLOAD_STATUS", "AUDIT_STATUS"):
+        monkeypatch.setenv(name, "success")
+    monkeypatch.setenv("COLLECT_STATUS", "failure")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+
+    def deny_report(*_):
+        raise PermissionError("report denied")
+
+    def offline(*_):
+        raise SourceError("offline")
+
+    # 임시 작업 폴더는 매번 달라지고 감사 단계의 일반 실행 보고서만 Drive에 남는다.
+    monkeypatch.setattr(realtime, "_save_failure_report", deny_report)
+    monkeypatch.setattr(trips, "fetch", offline)
+    for index, expected in enumerate((first, second)):
+        summary = tmp_path / "collection-summary.json"
+        with pytest.raises(PermissionError, match="report denied"):
+            realtime.collect_plan(
+                "rental_history", now, tmp_path / f"raw-{index}", existing, plan,
+                summary, prior=prior, sleep=lambda _: None,
+            )
+        assert set(json.loads(summary.read_bytes())["failed_versions"]) == {expected}
+        audit.record_run(prior, str(index), now, "rental_history")
+        summary.unlink()
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("spent attempt"))
+    assert realtime.collect_plan(
+        "rental_history", now, tmp_path / "next", existing, plan, prior=prior
+    )
+
+
+@pytest.mark.parametrize("source", ["failures", "runs"])
 @pytest.mark.parametrize("invalid", ["other_day", "wrong_version", "incomplete", "local"])
-def test_remote_failure_requires_same_day_version_and_exhaustion(tmp_path, monkeypatch, invalid):
+def test_remote_failure_requires_same_day_version_and_exhaustion(tmp_path, monkeypatch, invalid, source):
     from ai_backend.collection import rental_backfill as rb
 
     now, plan = backfill_plan()
@@ -1469,7 +1508,7 @@ def test_remote_failure_requires_same_day_version_and_exhaustion(tmp_path, monke
     if invalid == "wrong_version":
         versions[first] = "wrong"
     day = now.date() - timedelta(days=int(invalid == "other_day"))
-    folder = prior / "metadata/failures/rental_history" / str(day)
+    folder = prior / "metadata" / source / "rental_history" / str(day)
     folder.mkdir(parents=True)
     (folder / "broken.json").write_text("{")
     report = {
@@ -1477,6 +1516,9 @@ def test_remote_failure_requires_same_day_version_and_exhaustion(tmp_path, monke
         "failed_versions": versions,
         "failed": [{"key": first, "retry_incomplete": invalid == "incomplete"}],
     }
+    if source == "runs":
+        report["started_at"] = now.isoformat()
+        report = {"kind": "rental_history", "collection_summary": report}
     (folder / "failure.json").write_text(json.dumps(report), encoding="utf8")
     monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
     assert realtime.collect_plan("rental_history", now, raw, existing, plan, prior=prior)

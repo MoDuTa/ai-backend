@@ -182,6 +182,31 @@ def exhausted_retries(errors):
             yield key
 
 
+def _failure_summaries(root, day):
+    # 전용 보고서를 우선하고, 감사 단계만 게시에 성공한 경우에는 실행 요약을 사용한다.
+    for source in ("failures", "runs"):
+        folder = root / "metadata" / source / "rental_history" / day
+        for path in folder.glob("*.json"):
+            try:
+                report = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(report, dict) or report.get("kind") != "rental_history":
+                continue
+            if source == "runs":
+                report = report.get("collection_summary")
+                if not isinstance(report, dict) or report.get("kind") != "rental_history":
+                    continue
+                # 실행 보고서의 날짜는 작업 시작일이므로 실제 수집일도 확인한다.
+                try:
+                    started = datetime.fromisoformat(report.get("started_at"))
+                    if started.tzinfo is None or started.astimezone(KST).date().isoformat() != day:
+                        continue
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            yield report
+
+
 def recover_failures(output, day, attempts, known):
     # 실패 보고서 저장과 상태 기록 사이에 종료된 경우에도 같은 보완 횟수를 다시 쓰지 않는다.
     missing = {
@@ -191,14 +216,7 @@ def recover_failures(output, day, attempts, known):
     }
     if not missing:
         return
-    folder = output / "metadata/failures/rental_history" / day
-    for path in folder.glob("*.json"):
-        try:
-            report = json.loads(path.read_bytes())
-        except (OSError, ValueError):
-            continue
-        if not isinstance(report, dict) or report.get("kind") != "rental_history":
-            continue
+    for report in _failure_summaries(output, day):
         recorded = report.get("failed_versions")
         errors = report.get("failed")
         if not isinstance(recorded, dict) or not isinstance(errors, list):

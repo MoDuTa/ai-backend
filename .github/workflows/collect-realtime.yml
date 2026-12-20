@@ -85,13 +85,19 @@ jobs:
             # 보완 원본이 있는 날만 조회한다. 이전 보고서는 업로드 대상인 raw에 넣지 않는다.
             if grep -q '^seoul/rental_history/[^/]*/backfill/' "$WORK/existing"; then
               day=$(TZ=Asia/Seoul date -d "$started" +%F)
-              failures="metadata/failures/rental_history/$day"
-              status=0
-              timeout --kill-after=5s 30s rclone copy "gdrive:$failures" "$WORK/prior/$failures" \
-                --drive-root-folder-id "$DRIVE_FOLDER_ID" --max-depth 1 --include '*.json' --retries 2 || status=$?
-              # 해당 수집일에 아직 실패 보고서 폴더가 없을 수 있다.
-              if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
-                echo "::warning::대여이력 실패 보고서를 일부만 복구했습니다. 보완 번호가 재조회될 수 있습니다."
+              # 부분 보정본 또는 아직 품질을 확인하지 않은 보정본만 보완 대상이 될 수 있다.
+              if grep -qE '/backfill(-[0-9]+)?/.*\.partial\.json$' "$WORK/existing" ||
+                 grep -qE '/backfill(-[0-9]+)?/' "$WORK/unreported"; then
+                for source in failures runs; do
+                  folder="metadata/$source/rental_history/$day"
+                  status=0
+                  timeout --kill-after=5s 30s rclone copy "gdrive:$folder" "$WORK/prior/$folder" \
+                    --drive-root-folder-id "$DRIVE_FOLDER_ID" --max-depth 1 --include '*.json' --retries 2 || status=$?
+                  # 해당 수집일의 폴더가 아직 없으면 다음 종류를 계속 조회한다.
+                  if [ "$status" -ne 0 ] && [ "$status" -ne 3 ]; then
+                    echo "::warning::대여이력 보고서($source)를 일부만 복구했습니다. 보완 번호가 재조회될 수 있습니다."
+                  fi
+                done
               fi
             fi
             if [ -s "$WORK/unreported" ]; then

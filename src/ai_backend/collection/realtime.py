@@ -479,7 +479,7 @@ def main():
         help="보완 시도와 상태를 포함한 Drive 조회 목록",
     )
     parser.add_argument(
-        "--prior", type=Path, help="기존 대여이력 원본과 수집일별 실패 보고서가 있는 복구 루트"
+        "--prior", type=Path, help="기존 대여이력 원본과 수집일별 실패·실행 보고서가 있는 복구 루트"
     )
     parser.add_argument(
         "--list-unreported",
