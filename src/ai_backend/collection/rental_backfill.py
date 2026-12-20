@@ -143,7 +143,7 @@ def local_marker(receipts, output, name, digest):
     return receipts / ".local" / sha256(identity.encode()).hexdigest()
 
 
-def failed_versions(planned, versions, known):
+def failed_versions(planned, versions, known, *, remote=()):
     """실패한 보완 번호는 그 조회를 결정한 부분 보정본들의 판본에만 적용한다."""
     attempts = {}
     for key, _ in planned:
@@ -155,6 +155,10 @@ def failed_versions(planned, versions, known):
                 if marker(candidate, "partial") not in known:
                     break
                 current = versions.get(candidate)
+                if key in remote and candidate in remote:
+                    # Actions의 --immutable 원본은 경로가 판본이다. 미보고 때만
+                    # --prior로 받는 사본의 유무에 따라 복원 키가 바뀌면 안 된다.
+                    current = sha256(f"drive-immutable:{candidate}".encode()).hexdigest()
                 if digest:
                     # Drive에만 있는 partial은 해시를 받지 않는다. 덮어쓰지 않는
                     # 원격 경로를 결합해 1차 파일 없이 실패한 경우와 구분한다.
@@ -210,6 +214,7 @@ def recover_failures(output, day, attempts, known):
 def restore(planned, existing, output, receipts, prior, day):
     """새 수집과 별개로 게시 확인이 없는 기존 파일의 경고를 이번 보고서에 싣는다."""
     known = set(existing)
+    remote = set(existing)
     versions = {}
     restored, unavailable, legacy = {}, [], []
     for key, _ in planned:
@@ -220,6 +225,7 @@ def restore(planned, existing, output, receipts, prior, day):
                 known.discard(marker(candidate, "failed"))
             if (output / candidate).is_file():
                 local_predecessor = True
+                remote.discard(candidate)
                 known.add(candidate)
                 # 원격 상태가 있어도 로컬 원본은 별도 판본일 수 있다.
                 for state in ("reported", "partial"):
@@ -265,12 +271,15 @@ def restore(planned, existing, output, receipts, prior, day):
         restored[key] = quality
         if "/backfill" in key and needs_retry(quality):
             known.add(marker(key, "partial"))
-    attempts = failed_versions(planned, versions, known)
+    attempts = failed_versions(planned, versions, known, remote=remote)
     for key, digest in attempts.items():
         name = marker(key, "failed")
         if local_marker(receipts, output, name, digest).is_file():
             known.add(name)
     recover_failures(output, day, attempts, known)
+    if prior is not None:
+        # Drive에서 받은 보고서는 재게시하지 않도록 새 원본과 분리한다.
+        recover_failures(prior, day, attempts, known)
     return known, restored, unavailable, legacy, versions, attempts
 
 

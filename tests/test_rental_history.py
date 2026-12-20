@@ -1360,6 +1360,78 @@ def test_remote_partial_keeps_local_final_failure(tmp_path, monkeypatch, recover
     assert (raw / second).is_file() is expected
 
 
+@pytest.mark.parametrize("first_from_copy", [False, True])
+def test_new_actions_workspace_restores_remote_failures(tmp_path, monkeypatch, first_from_copy):
+    from ai_backend.collection.rental_backfill import marker, variants
+
+    now, plan = backfill_plan()
+    base, first, second = variants(plan[0][0])
+    existing = {base, marker(base, "partial")}
+    prior = tmp_path / "prior"
+    if first_from_copy:
+        existing.add(first)
+        monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+        realtime.save_snapshot(prior / first, plan[0][1], now, "seoul/rental_history")
+
+    def fail(*_):
+        raise SourceError("offline")
+
+    monkeypatch.setattr(trips, "fetch", fail)
+    day = f"metadata/failures/rental_history/{now:%Y-%m-%d}"
+    # 매번 새 작업 폴더를 만들고 Drive에는 실패 보고서만 게시된 중단을 재현한다.
+    for index, expected in enumerate([second] if first_from_copy else [first, second]):
+        raw = tmp_path / f"run-{index}"
+        assert not realtime.collect_plan(
+            "rental_history", now, raw, existing, plan, tmp_path / f"{index}.json",
+            prior=prior, sleep=lambda _: None,
+        )
+        report, = (raw / day).glob("*.json")
+        info = json.loads(report.read_bytes())
+        assert set(info["failed_versions"]) == {expected}
+        (prior / day).mkdir(parents=True, exist_ok=True)
+        (prior / day / report.name).write_bytes(report.read_bytes())
+    if first_from_copy:
+        existing.add(marker(first, "partial"))
+        (prior / first).unlink()  # 다음 회차에는 게시가 확인된 원본을 다시 받지 않는다.
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("spent attempt"))
+    output = tmp_path / "next"
+    assert realtime.collect_plan(
+        "rental_history", now, output, existing, plan, tmp_path / "next.json", prior=prior
+    )
+    assert not (output / day).exists()
+
+
+@pytest.mark.parametrize("invalid", ["other_day", "wrong_version", "incomplete", "local"])
+def test_remote_failure_requires_same_day_version_and_exhaustion(tmp_path, monkeypatch, invalid):
+    from ai_backend.collection import rental_backfill as rb
+
+    now, plan = backfill_plan()
+    base, first, second = rb.variants(plan[0][0])
+    existing = {base, rb.marker(base, "partial")}
+    versions = rb.failed_versions(plan, {}, existing, remote=existing)
+    assert versions[first]
+    prior = tmp_path / "prior"
+    raw = tmp_path / "raw"
+    if invalid == "local":
+        monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+        realtime.save_snapshot(raw / base, plan[0][1], now, "seoul/rental_history")
+    if invalid == "wrong_version":
+        versions[first] = "wrong"
+    day = now.date() - timedelta(days=int(invalid == "other_day"))
+    folder = prior / "metadata/failures/rental_history" / str(day)
+    folder.mkdir(parents=True)
+    (folder / "broken.json").write_text("{")
+    report = {
+        "kind": "rental_history",
+        "failed_versions": versions,
+        "failed": [{"key": first, "retry_incomplete": invalid == "incomplete"}],
+    }
+    (folder / "failure.json").write_text(json.dumps(report), encoding="utf8")
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    assert realtime.collect_plan("rental_history", now, raw, existing, plan, prior=prior)
+    assert (raw / first).is_file() and not (raw / second).exists()
+
+
 def test_remote_partial_has_distinct_identity_from_missing_first_file():
     from ai_backend.collection.rental_backfill import failed_versions, marker, variants
 
