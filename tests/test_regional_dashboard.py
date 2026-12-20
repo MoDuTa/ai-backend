@@ -26,6 +26,87 @@ async def select_daejeon(user):
     return region
 
 
+@pytest.mark.parametrize("tab", ["rl", "simulation"])
+def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
+    from ai_backend.ui.tab_state import TabState
+
+    monkeypatch.chdir(tmp_path)
+    drive = tmp_path / "drive"
+    (drive / "regions/daejeon").mkdir(parents=True)
+    state = TabState("test", {"configured": str(drive), "region": "daejeon", "tab": tab})
+    page = partial(dashboard, drive, tmp_path / "datasets", tmp_path / "models", state=state)
+
+    async def switch():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("대전은 NASA", retries=100)
+            [region] = user.find(kind=ui.select, content="지역").elements
+            [rl] = user.find(kind=ui.tab, content="강화학습").elements
+            [simulation] = user.find(kind=ui.tab, content="시뮬레이션").elements
+            assert rl.enabled and simulation.enabled
+            if tab == "simulation":
+                assert rl.tabs.value == "simulation"
+                await user.should_see(marker="map-daejeon")
+                await user.should_see("대전 타슈 시뮬레이션")
+                await user.should_see("하루 불러오기")
+                await user.should_see("타슈 실제 운행 이력")
+                await user.should_not_see("정책 비교 실행")
+                await user.should_see("마일리지 검증")
+                await user.should_not_see(marker="map-seoul")
+            else:
+                assert rl.tabs.value == "rl"
+                await user.should_see("대전 전역", retries=100)
+                await user.should_see("모의 초기값")
+                [policy] = [t for t in user.find(kind=ui.toggle).elements if "E" in t.options]
+                assert set(policy.options) == {"E"}
+                [start] = user.find(kind=ui.input, content="학습 시작일").elements
+                assert start.value == "2026-05-04"
+                with user:
+                    start.set_value("2026-05-03")
+            with user:
+                region.set_value("seoul")
+            await user.should_not_see("대전은 NASA", retries=100)
+            assert rl.enabled and simulation.enabled
+            if tab == "rl":
+                await user.should_see("서울 전역", retries=100)
+                assert set(policy.options) == {"E", "F"}
+                assert start.value == "2025-02-12"
+            else:
+                await user.should_see(marker="map-seoul")
+                await user.should_see("서울 전체 보기")
+                await user.should_not_see("대전 전체 보기")
+            message = "서울 전역" if tab == "rl" else "하루 불러오기"
+            await user.should_see(message, retries=100)
+            assert rl.tabs.value == tab
+            await user.should_see("Drive 연결됨", retries=100)
+            with user:
+                region.set_value("daejeon")
+            await user.should_see("대전은 NASA", retries=100)
+            assert rl.enabled and simulation.enabled
+            if tab == "simulation":
+                assert rl.tabs.value == "simulation"
+                await user.should_see("대전 전체 보기")
+                await user.should_see("하루 불러오기")
+                await user.should_see("타슈 실제 운행 이력")
+                await user.should_not_see("정책 비교 실행")
+                await user.should_see("마일리지 검증")
+                await user.should_not_see("서울 전체 보기")
+            else:
+                assert rl.tabs.value == "rl"
+                await user.should_see("대전 전역", retries=100)
+                await user.should_see("모의 초기값")
+                assert set(policy.options) == {"E"}
+                assert start.value == "2026-05-03"
+                user.find(kind=ui.tab, content="시뮬레이션").click()
+                await user.should_see(marker="map-daejeon")
+                await user.should_not_see(marker="map-seoul")
+            user.find(kind=ui.tab, content="워크플로우").click()
+            assert rl.tabs.value == "workflow"
+            await user.should_see("대전 타슈 · 정제된 입력")
+
+    asyncio.run(switch())
+
+
 async def select_training_month(user):
     # 대전도 처음에는 120분을 표시하고 기존 60분 학습셋으로 전환할 수 있다.
     [choice] = user.find(marker="training-horizon").elements

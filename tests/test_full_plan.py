@@ -1,0 +1,400 @@
+"""실제 FastAPI 경계에서 엔진의 누적 전망과 정책 목표를 대조한다."""
+
+import json
+from copy import deepcopy
+from datetime import date
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from ai_backend.api.full_plan import JointPolicy, PredictionService, TenantModels
+from ai_backend.api.main import create_app
+from ai_backend.api.seoul import seoul_app
+from ai_backend.rebalancing.contracts import (
+    Demand,
+    Mileage,
+    StationAction,
+    StationForecast,
+    TruckIntervention,
+)
+from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+EXAMPLES = json.loads(
+    (Path(__file__).parent / "fixtures/prediction_api_v1.json").read_bytes()
+)
+DEMAND = StationForecast(Demand(6, 3), Demand(3, 5), Demand(5, 9))
+
+
+class Joint:
+    def __init__(self, truck=TruckIntervention.HALF, mileage=Mileage.RETURN_100):
+        self.action = StationAction(mileage, truck)
+        self.seen = []
+
+    def decide(self, obs):
+        self.seen.append(obs)
+        return {k: self.action for k in obs.ranges}
+
+
+def models(
+    policy=None,
+    predictor=None,
+    *,
+    version="forecast-1",
+    region="seoul",
+    day=None,
+    scope=None,
+):
+    joint = JointPolicy(policy, "F-1", scope or {"101": "C01"}) if policy else None
+    return TenantModels(
+        region, predictor or FixedDemandPredictor(DEMAND), version, joint, day
+    )
+
+
+def send(body, config):
+    service = PredictionService({"001": config})
+    with TestClient(create_app(service)) as client:
+        response = client.post(f"/api/v1/tenants/{body['tenantId']}/predict", json=body)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_full_plan_matches_design_quantities_and_replays():
+    pair = EXAMPLES["full"]
+    policy = Joint()
+    config = models(policy)
+    result = send(pair["request"], config)
+    assert result["stations"] == pair["response"]["stations"]
+    center = result["centers"][0]
+    assert center["stations"] == pair["response"]["centers"][0]["stations"]
+    assert (
+        result["policyVersion"] == "F-1" and result["forecastVersion"] == "forecast-1"
+    )
+    assert result["policyUntil"] == "2027-01-09T08:10:00+09:00"
+    assert center["validUntil"] == "2027-01-09T10:00:00+09:00"
+    assert len(policy.seen) == 1
+    assert send(pair["request"], config) == result
+    changed = send(pair["request"], models(policy, version="forecast-2"))
+    assert changed["policyId"] != result["policyId"]
+    assert changed["centers"][0]["planId"] != center["planId"]
+
+
+def test_recovery_has_full_forecast_and_shorter_plan():
+    data = EXAMPLES["recovery"]["request"]
+    result = send(data, models(Joint()))
+    center = result["centers"][0]
+    assert center["validFrom"] == data["baseTime"]
+    assert center["validUntil"] == "2027-01-09T10:00:00+09:00"
+    assert result["policyUntil"] == "2027-01-09T08:20:00+09:00"
+    assert result["stations"][0]["predictions"]["120"]["inventory"] == 7
+
+
+def test_group_once_by_id_with_out_of_scope_stations():
+    data = deepcopy(EXAMPLES["full"]["request"])
+    s = data["stations"][0]
+    c = data["centers"][0]
+    data["stations"].extend(
+        [
+            {**s, "stationId": "102", "centerId": "C02", "normalInventory": 21},
+            {**s, "stationId": "00101"},
+            {**s, "stationId": "104", "operating": False},
+        ]
+    )
+    data["centers"].append(
+        {
+            **c,
+            "centerId": "C02",
+            "stations": [
+                {**c["stations"][0], "stationId": "102", "pendingPickupQty": 2}
+            ],
+        }
+    )
+    policy = Joint()
+    config = models(policy, scope={"101": "C01", "102": "C02", "00101": "other"})
+    result = send(data, config)
+    assert len(policy.seen) == 1
+    assert set(policy.seen[0].snapshot.by_station) == {"101", "102"}
+    assert len(result["centers"]) == 2
+    assert [r["rlAvailable"] for r in result["stations"]] == [True, True, False, False]
+    assert [r["predictionAvailable"] for r in result["stations"]] == [
+        True,
+        True,
+        True,
+        False,
+    ]
+    a, b = result["centers"]
+    assert a["planId"] != b["planId"]
+    assert "truckAction" not in a["stations"][0]
+    task = b["stations"][0]
+    # 현재 21, 적정 10 → 50% 수거 6대. 이미 배정된 2대를 다시 빼지 않는다.
+    assert (
+        task["truckAction"],
+        task["truckTargetInventory"],
+        task["recommendedQty"],
+    ) == ("PICKUP", 15, 6)
+    data["stations"].reverse()
+    data["centers"].reverse()
+    reordered = send(data, config)
+    assert reordered["stations"] == result["stations"][::-1]
+    assert reordered["centers"] == result["centers"]
+    assert reordered["policyId"] == result["policyId"]
+
+
+def test_mixed_center_and_usage_gaps_do_not_disable_other_stations():
+    data = deepcopy(EXAMPLES["full"]["request"])
+    station = data["stations"][0]
+    data["stations"].extend(
+        [
+            {**station, "stationId": "102", "centerId": "C02"},
+            {**station, "stationId": "103", "rentals": [1, None, None]},
+            {**station, "stationId": "104"},
+        ]
+    )
+    data["centers"].append({"centerId": "C02", "operationsAvailable": False})
+    work = data["centers"][0]["stations"]
+    work.append({**work[0], "stationId": "103"})
+    policy = Joint(mileage=Mileage.RENTAL_100)
+    scope = {s["stationId"]: s["centerId"] for s in data["stations"]}
+    result = send(data, models(policy, scope=scope))
+    assert list(policy.seen[0].ranges) == ["101"]
+    assert result["stations"][0]["mileage"]["rentalMileage"] == 100
+    assert [s["rlAvailable"] for s in result["stations"]] == [True, False, False, False]
+    assert all(s["predictionAvailable"] for s in result["stations"])
+    assert sum(len(c["stations"]) for c in result["centers"]) == 4
+
+
+def test_forecast_only_for_missing_operations_or_no_policy():
+    policy = Joint()
+    result = send(EXAMPLES["missing"]["request"], models(policy))
+    assert not policy.seen
+    assert result["stations"] == EXAMPLES["missing"]["response"]["stations"]
+    assert result["policyVersion"] is None
+    assert (
+        result["centers"][0]["stations"]
+        == EXAMPLES["missing"]["response"]["centers"][0]["stations"]
+    )
+    result = send(EXAMPLES["full"]["request"], models(region="daejeon"))
+    assert result["stations"][0]["mileage"] is None
+    assert result["stations"][0]["predictionAvailable"]
+    with pytest.raises(ValueError, match="서울"):
+        models(policy, region="daejeon")
+
+
+def test_none_zero_trucks_and_zero_inventory_are_observations():
+    data = deepcopy(EXAMPLES["full"]["request"])
+    data["stations"][0]["normalInventory"] = 0
+    data["centers"][0].update(
+        activeTruckCount=0, normalLoad=0, damagedLoad=0, freeCapacity=0
+    )
+    result = send(data, models(Joint(TruckIntervention.NONE, Mileage.NONE)))
+    s = result["stations"][0]
+    assert s["predictions"]["30"]["inventory"] == -3
+    assert (
+        s["rlAvailable"]
+        and s["mileage"] == EXAMPLES["none"]["response"]["stations"][0]["mileage"]
+    )
+    task = result["centers"][0]["stations"][0]
+    assert (
+        task["truckAction"] == "NONE"
+        and task["truckTargetInventory"] is None
+        and task["recommendedQty"] == 0
+    )
+
+
+def test_infeasible_range_still_returns_fractional_demand_and_no_policy():
+    predictor = FixedDemandPredictor(
+        StationForecast(Demand(20.25, 0), Demand(1.5, 0), Demand(0, 1.25))
+    )
+    result = send(EXAMPLES["full"]["request"], models(Joint(), predictor))
+    assert not result["centers"]
+    s = result["stations"][0]
+    assert s["predictions"]["120"] == {
+        "rental": 21.75,
+        "return": 1.25,
+        "inventory": -18.5,
+    }
+    assert s["mileage"] is None and not s["rlAvailable"]
+
+
+def test_no_substitution_across_tenants_dates_or_forecast_lengths():
+    body = EXAMPLES["full"]["request"]
+    short = FixedDemandPredictor(StationForecast(DEMAND.first_30m, DEMAND.next_30m))
+    for data, config in (
+        (body, models(predictor=short)),
+        (body, models(day=date(2026, 1, 1))),
+        ({**body, "tenantId": "002"}, models()),
+        (EXAMPLES["targets"]["request"], models(day=date(2026, 1, 1))),
+    ):
+        result = send(data, config)
+        assert result["forecastVersion"] is result["policyVersion"] is None
+        assert not result["centers"] and result["stations"][0]["predictions"] is None
+
+
+def test_seoul_loader_requires_explicit_validated_scope(tmp_path):
+    with pytest.raises(ValueError, match="함께"):
+        seoul_app(
+            drive=tmp_path,
+            model_c=tmp_path,
+            day=date(2025, 7, 2),
+            tenant_id="001",
+            policy_f="test",
+        )
+
+
+def test_targets_match_spec_with_only_two_periods_and_restore_pending_work():
+    pair = EXAMPLES["targets"]
+    data = deepcopy(pair["request"])
+    work = data["centers"][0]["stations"][0]
+    work.update(inProgress=True, arrivalProtected=True, pendingPickupQty=2)
+    predictor = FixedDemandPredictor(StationForecast(Demand(5, 3), Demand(4, 5)))
+    policy = Joint()
+    config = models(policy, predictor)
+    result = send(data, config)
+    assert result["stations"] == pair["response"]["stations"]
+    assert result["centers"] == pair["response"]["centers"]
+    assert result["policyUntil"] == pair["response"]["policyUntil"]
+    assert (result["forecastVersion"], result["policyVersion"]) == ("forecast-1", "F-1")
+    (obs,) = policy.seen
+    s = obs.snapshot.by_station["101"]
+    assert (s.pending_delivery, s.pending_pickup) == (4, 2)
+    assert s.in_progress and s.arrival_protected
+    assert s.next_eta.isoformat() == work["nextEta"]
+    assert obs.range_status["101"] == "operating"
+    assert send(data, config) == result
+
+
+def test_targets_keep_supplied_bands_and_all_unchanged_actions_by_center():
+    data = deepcopy(EXAMPLES["targets"]["request"])
+    first = data["centers"][0]
+    first["currentPlan"]["stations"][0].update(minInventory=8, targetInventory=14)
+    second = deepcopy(first)
+    second.update(centerId="C02")
+    second["currentPlan"]["planId"] = "another"
+    second["currentPlan"]["stations"][0].update(stationId="102", maxInventory=16)
+    second["stations"][0].update(stationId="102")
+    data["centers"].append(second)
+    data["stations"].append(
+        {
+            **data["stations"][0],
+            "stationId": "102",
+            "centerId": "C02",
+            "normalInventory": 20,
+        }
+    )
+    policy = Joint()
+    config = models(policy, scope={"101": "C01", "102": "C02"})
+    result = send(data, config)
+    (obs,) = policy.seen
+    assert all(f.last_60m is None for f in obs.forecasts.values())
+    assert all(p.after_120m is None for p in obs.projections.values())
+    assert all(set(s["predictions"]) == {"30", "60"} for s in result["stations"])
+    # 적정 14대를 기준으로 절반을 이동하고 수거 목표는 최대 16대로 제한한다.
+    a, b = result["centers"]
+    assert a["stations"] == [
+        {"stationId": "101", "truckAction": "DELIVERY", "truckTargetInventory": 9}
+    ]
+    assert b["stations"] == [
+        {"stationId": "102", "truckAction": "PICKUP", "truckTargetInventory": 16}
+    ]
+    assert [a["planId"], b["planId"]] == ["C01-20270109-0800", "another"]
+    data["centers"].reverse()
+    data["stations"].reverse()
+    assert send(data, config)["policyId"] == result["policyId"]
+    data.update(requestId="0820", policySeq=44, baseTime="2027-01-09T08:20:00+09:00")
+    for center in data["centers"]:
+        center["snapshotAt"] = data["baseTime"]
+    latest = send(data, config)
+    assert latest["centers"] == result["centers"]
+    assert latest["policyId"] != result["policyId"]
+
+
+def test_targets_none_with_zero_trucks_is_distinct_from_missing_operations():
+    data = deepcopy(EXAMPLES["targets"]["request"])
+    center = data["centers"][0]
+    center.update(activeTruckCount=0, normalLoad=0, damagedLoad=0, freeCapacity=0)
+    center["stations"][0].update(pendingDeliveryQty=0, nextEta=None)
+    policy = Joint(TruckIntervention.NONE, Mileage.NONE)
+    config = models(policy)
+    result = send(data, config)
+    assert policy.seen[0].snapshot.centers[0].active_trucks == 0
+    assert result["stations"][0]["rlAvailable"]
+    assert (
+        result["stations"][0]["mileage"]
+        == EXAMPLES["none"]["response"]["stations"][0]["mileage"]
+    )
+    assert result["centers"][0]["stations"] == [
+        {"stationId": "101", "truckAction": "NONE", "truckTargetInventory": None}
+    ]
+    data["centers"] = [
+        {
+            "centerId": "C01",
+            "operationsAvailable": False,
+            "currentPlan": center["currentPlan"],
+        }
+    ]
+    missing = send(data, config)
+    assert len(policy.seen) == 1
+    assert missing["centers"] == [] and missing["policyVersion"] is None
+    station = missing["stations"][0]
+    assert station["predictionAvailable"] and not station["rlAvailable"]
+    assert station["mileage"] is None
+
+
+def test_targets_only_for_observed_stations_with_forecast_and_existing_band():
+    data = deepcopy(EXAMPLES["targets"]["request"])
+    center = data["centers"][0]
+    work = center["stations"]
+    bands = center["currentPlan"]["stations"]
+    # 102는 신규 관측, 103은 예측 누락, 104는 이번 회차에 재고 미수신이다.
+    for key in ("102", "103", "104"):
+        work.append({**work[0], "stationId": key})
+        if key != "102":
+            bands.append({**bands[0], "stationId": key})
+        if key != "104":
+            data["stations"].append({**data["stations"][0], "stationId": key})
+    policy = Joint()
+    predictor = FixedDemandPredictor(
+        by_station={"101": DEMAND, "102": DEMAND, "104": DEMAND}
+    )
+    scope = {s["stationId"]: "C01" for s in work}
+    result = send(data, models(policy, predictor, scope=scope))
+    assert list(policy.seen[0].ranges) == ["101"]
+    assert [
+        (s["stationId"], s["predictionAvailable"], s["rlAvailable"])
+        for s in result["stations"]
+    ] == [("101", True, True), ("102", True, False), ("103", False, False)]
+    assert [s["stationId"] for s in result["centers"][0]["stations"]] == ["101"]
+
+
+def test_recovered_plan_updates_until_boundary_then_requires_new_full_plan():
+    policy = Joint()
+    config = models(policy)
+    recovery = send(EXAMPLES["recovery"]["request"], config)
+    center = recovery["centers"][0]
+    current = {key: center[key] for key in ("planId", "validFrom", "validUntil")}
+    current["stations"] = [
+        {
+            k: s[k]
+            for k in ("stationId", "minInventory", "targetInventory", "maxInventory")
+        }
+        for s in center["stations"]
+    ]
+    data = deepcopy(EXAMPLES["targets"]["request"])
+    data["centers"][0]["currentPlan"] = current
+    data.update(baseTime="2027-01-09T09:50:00+09:00", policySeq=53, requestId="0950")
+    data["centers"][0]["snapshotAt"] = data["baseTime"]
+    result = send(data, config)
+    assert result["centers"][0]["planId"] == current["planId"]
+    assert result["policyUntil"] == current["validUntil"]
+    data.update(baseTime=current["validUntil"], policySeq=54, requestId="1000")
+    with TestClient(create_app(PredictionService({"001": config}))) as client:
+        invalid = client.post("/api/v1/tenants/001/predict", json=data)
+        assert invalid.status_code == 422
+        assert len(policy.seen) == 2
+        data["planType"] = "FULL_PLAN"
+        del data["centers"][0]["currentPlan"]
+        response = client.post("/api/v1/tenants/001/predict", json=data)
+        assert response.status_code == 200
+        new = response.json()["centers"][0]
+        assert new["planId"] != current["planId"]
+        assert new["validUntil"] == "2027-01-09T12:00:00+09:00"
