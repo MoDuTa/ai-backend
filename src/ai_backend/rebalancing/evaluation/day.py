@@ -121,6 +121,14 @@ def run_day(
             controls["visits"] += sum(len(tasks) for tasks in plan.by_center.values())
         planned = perf_counter()
         result = engine.step()
+        if result.midpoint_plan is not None:
+            controls["midpoint_visits"] += sum(
+                len(tasks) for tasks in result.midpoint_plan.by_center.values()
+            )
+        if not mock:
+            for task in result.new_assignments:
+                controls["assigned_pickup"] += task.pickup
+                controls["assigned_delivery"] += task.delivery
         if on_step is not None:
             on_step(result)
         reward_steps.append(result.reward)
@@ -216,6 +224,20 @@ def run_day(
         raise RuntimeError("다음 날 자정까지 실행하지 못했습니다.")
     if mock and trucks.total() != controls["visits"]:
         raise RuntimeError("모의 배차 요청과 차량 처리 건수가 다릅니다.")
+    # 기존 planned는 10분 시작 시점의 방문 수다. 중간 재계획의 방문은 별도로 보존한다.
+    dispatch = {
+        "planned": controls["visits"],
+        "outcomes": dict(trucks),
+        "picked_up": controls["picked_up"],
+        "delivered": controls["delivered"],
+    }
+    if not mock:
+        dispatch.update(
+            planned_at_5min=controls["midpoint_visits"],
+            planned_total=controls["visits"] + controls["midpoint_visits"],
+            assigned_pickup=controls["assigned_pickup"],
+            assigned_delivery=controls["assigned_delivery"],
+        )
     approved_points = sum(c["approved_points"] for c in mileage.values())
     budget_report = None
     if opening_budget:
@@ -299,12 +321,7 @@ def run_day(
             }
             for kind, counts in responses.items()
         },
-        "dispatch": {
-            "planned": controls["visits"],
-            "outcomes": dict(trucks),
-            "picked_up": controls["picked_up"],
-            "delivered": controls["delivered"],
-        },
+        "dispatch": dispatch,
         "initial": _balance(initial),
         "final": _balance(engine.balance),
         "balance_error": engine.balance.total

@@ -27,12 +27,14 @@ class TruckWork:
                 change = goal.target - stations[key].inventory
                 delivery += max(change, 0)
                 pickup += max(-change, 0)
+        # 중간 점검은 새 정책 요청 없이 규칙 배차만 수행한다.
+        assigned = result.new_assignments
         # 긴급 작업이나 전 회차 잔량 완료 때문에 세 값 사이에 대소 관계는 없다.
         return cls(
             delivery,
             pickup,
-            sum(task.delivery for task in result.plan.new_assignments),
-            sum(task.pickup for task in result.plan.new_assignments),
+            sum(task.delivery for task in assigned),
+            sum(task.pickup for task in assigned),
             sum(task.delivery for task in result.completed_tasks),
             sum(task.pickup for task in result.completed_tasks),
         )

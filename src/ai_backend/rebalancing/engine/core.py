@@ -71,6 +71,14 @@ class StepResult:
     payments: tuple[Payment, ...] = ()
     completed_tasks: tuple[TruckTask, ...] = ()
     closing_budget: CityBudget | None = None
+    midpoint_plan: StepPlan | None = None
+
+    @property
+    def new_assignments(self) -> tuple[TruckTask, ...]:
+        # 기존 방문이 중간 계획에도 남아 있어도 새로 배정된 작업만 한 번씩 센다.
+        if self.midpoint_plan is None:
+            return self.plan.new_assignments
+        return self.plan.new_assignments + self.midpoint_plan.new_assignments
 
     @property
     def approved_points(self) -> int:
@@ -332,7 +340,8 @@ class SimulationEngine:
         # 이번 구간 도중 도착하면 pending에서 제거되므로 시작 시점의 이동을 기억한다.
         ongoing = tuple(self._fleet.pending.values())
         distance = Counter()
-        for kind, event in self._interval_events(plan, interval, stop, distance):
+        plans = [plan]
+        for kind, event in self._interval_events(plans, interval, stop, distance):
             result = self._fleet.apply(
                 interval, kind, event, plan.decision.actions, choices
             )
@@ -377,9 +386,10 @@ class SimulationEngine:
             tuple(payments),
             tuple(completed),
             closing_budget,
+            midpoint_plan=plans[1] if len(plans) > 1 else None,
         )
 
-    def _interval_events(self, plan, interval, stop, distance):
+    def _interval_events(self, plans, interval, stop, distance):
         """G는 같은 지급 행동을 유지한다. 중간 점검에는 5분 경계 직전까지의 사건만 보인다."""
         vehicles = self._vehicles
         if vehicles is None:
@@ -396,9 +406,17 @@ class SimulationEngine:
                 observation = PolicyInput(
                     interval.dispatch_state(),
                     {},
-                    plan.decision.observation.ranges,
+                    plans[0].decision.observation.ranges,
                     complete_routes=True,
                     budget=self.budget,
                 )
-                vehicles.dispatch(PolicyDecision(observation, {}), checked_at=end)
+                decision = PolicyDecision(observation, {})
+                by_center = vehicles.dispatch(decision, checked_at=end)
+                plans.append(
+                    StepPlan(
+                        decision,
+                        MappingProxyType(dict(by_center)),
+                        vehicles.new_assignments,
+                    )
+                )
                 start = end

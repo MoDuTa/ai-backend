@@ -16,6 +16,7 @@ from ai_backend.rebalancing.contracts import (
     TruckIntervention,
 )
 from ai_backend.rebalancing.engine import Outcome, SimulationEngine, Trip
+from ai_backend.rebalancing.evaluation.day import run_day
 from ai_backend.rebalancing.evaluation.fleet import routed_day
 from ai_backend.rebalancing.experiment_settings import Experiment
 from ai_backend.rebalancing.fieldops import (
@@ -101,6 +102,62 @@ def test_routed_day_scores_same_failure_with_selected_weights():
         reward = routed_day(data, None, lambda _: None, **settings)["reward"]
         assert reward["seoul"]["failures"] == 1
         assert reward["seoul"]["score"] == expected
+
+
+def test_midpoint_pickup_is_reported_in_step_and_day_totals():
+    # 00:01에 3대가 반납돼 상한 15대를 3대 초과한다. 00:05에 목표 10대까지 8대를 수거한다.
+    at = AT.replace(hour=0)
+    initial = NetworkSnapshot(
+        at, (replace(A, inventory=15),), (CenterState("C01", 1, 0, 0, 15),)
+    )
+    carry = [
+        Trip(str(i), at - timedelta(minutes=1), at + timedelta(minutes=1), "101", "101")
+        for i in range(3)
+    ]
+    fleet = VehicleFleet([Truck("T", "C01", BASE)], {"C01": BASE}, {"101": BASE})
+    engine = SimulationEngine(
+        initial,
+        [],
+        carry_in=carry,
+        vehicles=fleet,
+        midpoint_dispatch=True,
+        operating_ranges=lambda _: {"101": BOUNDS},
+    )
+    steps = []
+    report = run_day(engine, mock=False, on_step=steps.append)
+    first = steps[0]
+    assert not first.plan.new_assignments
+    assert first.midpoint_plan is not None
+    assert sum(t.pickup for t in first.midpoint_plan.new_assignments) == 8
+    assert TruckWork.from_result(first) == TruckWork(
+        assigned_pickup=8, completed_pickup=8
+    )
+    assert report["balance_error"] == 0
+    dispatch = report["dispatch"]
+    assert dispatch["planned"] == 0
+    assert dispatch["planned_at_5min"] == dispatch["planned_total"] == 2
+    assert dispatch["assigned_pickup"] == dispatch["picked_up"] == 8
+
+
+def test_midpoint_retained_visit_does_not_count_as_new_assignment():
+    truck = Truck("T", "C01", BASE, 4)
+    initial = NetworkSnapshot(AT, (A,), (CenterState("C01", 1, 4, 0, 11),))
+    fleet = VehicleFleet(
+        [truck], {"C01": BASE}, {"101": BASE}, RoutingSettings(service_seconds=100)
+    )
+    engine = SimulationEngine(
+        initial,
+        [],
+        vehicles=fleet,
+        midpoint_dispatch=True,
+        operating_ranges=lambda _: {"101": BOUNDS},
+    )
+    first = engine.step()
+    assert first.midpoint_plan.by_center["C01"]
+    assert not first.midpoint_plan.new_assignments
+    assert TruckWork.from_result(first) == TruckWork(
+        assigned_delivery=4, completed_delivery=4
+    )
 
 
 def test_t01_policy_half_none_and_missing():
