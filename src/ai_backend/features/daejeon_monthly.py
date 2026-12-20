@@ -24,6 +24,7 @@ from ai_backend.preprocessing.daejeon_dc_mapping import BASIS, CASE, MIN_HOURS
 from ai_backend.preprocessing.daejeon_srtm import STATION_META, STATIONS
 from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.seoul_srtm import PRODUCT, RAW
+from ai_backend.storage.filesystem import FileStore
 from ai_backend.storage.inputs import input_path
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
@@ -162,7 +163,7 @@ def augmentation_available(root, month, base):
     if not base.is_file() or not base.with_name("manifest.json").is_file():
         return False
     path = source_path(root, "rentals", month)
-    receipt = path.with_name("manifest.json")
+    receipt = FileStore(root).checked(path.with_name("manifest.json"))
     if not path.is_file() or not receipt.is_file():
         return False
     first, last = map(pd.Period, manifest(receipt)["range"])

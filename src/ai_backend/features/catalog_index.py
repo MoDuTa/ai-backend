@@ -23,6 +23,7 @@ SUPPORTED_SUFFIXES = {".zip", ".csv", ".parquet", ".xlsx", ".json", ".gz", ".xml
 @dataclass
 class FileIndex:
     files: dict[str, Path]
+    boundary: Path
     discovered: dict[Path, str]
     unreadable_dirs: set[Path] = field(default_factory=set)
     incomplete: bool = False
@@ -30,16 +31,15 @@ class FileIndex:
 
     @classmethod
     def scan(cls, root: Path, region: str) -> "FileIndex":
-        index = cls({}, {})
+        index = cls(files={}, boundary=root.resolve(strict=True), discovered={})
         area = region_root(root, region)
-        boundary = root.resolve()
         for kind, base in catalog_roots(root, region, index.unreadable_dirs):
-            index._walk(root, region, area, boundary, kind, base)
+            index._walk(root, region, area, kind, base)
         return index
 
-    def _walk(self, root, region, area, boundary, kind, base):
+    def _walk(self, root, region, area, kind, base):
         try:
-            if not base.is_dir() or base.resolve() != boundary / base.relative_to(root):
+            if not base.is_dir():
                 return
         except OSError:
             self.unreadable_dirs.add(base)
@@ -48,14 +48,17 @@ class FileIndex:
         while pending:
             folder = pending.pop()
             try:
+                # 대기 중에 연결 폴더로 바뀌었으면 그 아래의 파일을 열거하지 않는다.
+                if folder.resolve(strict=True) != self.boundary / folder.relative_to(root):
+                    self.unreadable_dirs.add(folder)
+                    continue
                 self._scan_folder(folder, pending, root, region, area, kind)
             except OSError:
                 # 한 폴더가 동기화 중이어도 다른 등록 자료는 계속 표시한다.
                 self.unreadable_dirs.add(folder)
 
     def _scan_folder(self, folder, pending, root, region, area, kind):
-        # scandir가 제공한 파일 유형을 재사용한다. 파일별 resolve/stat은
-        # 동기화 Drive에서 각각 별도 I/O가 될 수 있다.
+        # 탐색 시에는 scandir가 제공한 파일 유형을 재사용한다.
         with os.scandir(folder) as entries:
             for item in entries:
                 if item.name.startswith(".") or item.is_symlink() or item.is_junction():
@@ -84,6 +87,20 @@ class FileIndex:
                     processed = rel.parts[:3] == ("regions", region, "processed")
                     self.discovered[path] = "정제" if processed else kind
 
+    def checked(self, root: Path, path: Path) -> Path:
+        if path.resolve(strict=True) != self.boundary / path.relative_to(root):
+            raise ValueError("탐색 도중 등록 자료의 실제 경로가 변경됐습니다.")
+        return path
+
+    def checked_files(self, root: Path, paths: set[Path]) -> Iterator[Path]:
+        # 등록 자료의 수록 기간을 읽기 전에 탐색 당시와 같은 경로인지 확인한다.
+        for path in paths:
+            try:
+                yield self.checked(root, path)
+            except (OSError, ValueError):
+                self.incomplete = True
+                self.discovered.pop(path, None)  # 미등록 자료로 다시 노출하지 않는다.
+
     def registered_files(self, root: Path, region: str, pattern: Path) -> Iterator[Path]:
         """기존에 명시한 보관 경로만 별도 조회하고 자동 탐색 결과에는 섞지 않는다."""
         if pattern.parts[:3] != ("regions", region, "archive"):
@@ -92,7 +109,7 @@ class FileIndex:
             area = region_root(root, region)
             archive = area / "archive"
             self._archive = {}
-            self._walk(root, region, area, root.resolve(), None, archive)
+            self._walk(root, region, area, None, archive)
         return self._match(self._archive, pattern)
 
     def match(self, pattern: Path) -> Iterator[Path]:

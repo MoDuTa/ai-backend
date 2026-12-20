@@ -252,7 +252,7 @@ def _source_entry(
     for pattern in (source.pattern, *source.additional_patterns):
         key = input_key(root, _catalog_glob(pattern), layout=layout)
         matches.update(index.registered_files(root, region, key))
-    files = tuple(sorted(matches))
+    files = tuple(sorted(index.checked_files(root, matches)))
     period_label = "기간 확인 불가" if files else "파일 없음"
     try:
         if source.coverage.startswith(
@@ -268,7 +268,10 @@ def _source_entry(
             manifest = (
                 root / "regions/daejeon/processed/bike/rental_10min/manifest.json"
             )
-            members = read_report(manifest, preserve_io=True).get("sources", {}) if files else {}
+            members = (
+                read_report(index.checked(root, manifest), preserve_io=True).get("sources", {})
+                if files else {}
+            )
             archives = {path.name for path in files}
             periods = [
                 _date_span(month)
@@ -596,7 +599,7 @@ def _daejeon_long_targets(root, catalog, horizon, known, index, layout):
         return [prebuilt, *other_entries]
     release = identity.parent.parent / "station_rekey_v1"
     try:
-        outputs = mapping(manifest(release / "manifest.json"), "outputs")
+        outputs = mapping(manifest(index.checked(root, release / "manifest.json")), "outputs")
     except (OSError, ValueError, KeyError):
         # 보정본을 판별하지 못한 임시 목록을 다른 화면의 월 선택에 쓰지 않는다.
         index.incomplete = True

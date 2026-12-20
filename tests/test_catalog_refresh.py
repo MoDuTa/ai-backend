@@ -461,3 +461,46 @@ def test_daejeon_120m_rechecks_incomplete_manifest_without_manual_refresh(
         assert months() == (False, {prebuilt})
     assert months() == (False, {prebuilt, target})
     assert months() == (True, {prebuilt, target})
+
+
+@pytest.mark.parametrize("change", ["folder", "file"])
+def test_catalog_rechecks_pending_folders_and_registered_files(tmp_path, monkeypatch, change):
+    import os
+    from pathlib import Path
+
+    from ai_backend.features.dataset_catalog import CatalogLookup
+
+    root = tmp_path / "drive"
+    sample = root / "raw/weather/asos/sea_level_pressure/2025/OBS_ASOS_TIM_1.csv"
+    sample.parent.mkdir(parents=True)
+    sample.write_text("일시\n2025-01-01\n", encoding="cp949")
+    other = root / "raw/other.csv"
+    other.touch()
+    resolve, scan, open_file = Path.resolve, os.scandir, Path.open
+    changed = sample.parent if change == "folder" else sample
+
+    def redirected(path, *args, **kwargs):
+        if path == changed:
+            return tmp_path / "elsewhere"
+        return resolve(path, *args, **kwargs)
+
+    def checked_scan(folder):
+        assert Path(folder) != changed
+        return scan(folder)
+
+    def checked_open(path, *args, **kwargs):
+        assert path != sample
+        return open_file(path, *args, **kwargs)
+
+    def read():
+        lookup = CatalogLookup()
+        entries = list_datasets(root, tmp_path / "out", lookup=lookup)
+        return lookup.reused, {file for entry in entries for file in entry.files}
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "resolve", redirected)
+        m.setattr(os, "scandir", checked_scan)
+        m.setattr(Path, "open", checked_open)
+        assert read() == (False, {other})
+    assert read() == (False, {sample, other})
+    assert read() == (True, {sample, other})
