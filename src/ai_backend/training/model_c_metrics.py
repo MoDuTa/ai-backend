@@ -29,7 +29,12 @@ from ai_backend.training.inventory_benchmarks import (
     compare_methods,
     load_history,
 )
-from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, month_end
+from ai_backend.training.model_c_data import (
+    BATCH_ROWS,
+    TARGETS,
+    feature_batch_rows,
+    month_end,
+)
 from ai_backend.training.monthly_checkpoint import (
     InventorySnapshot,
     MonthlyCheckpoint,
@@ -172,7 +177,7 @@ def score_flows(
         f"SELECT {features.fields}, {labels} FROM read_parquet(?) x {features.joins}",
         params=[source],
     )
-    for batch in batches.to_arrow_reader(BATCH_ROWS):
+    for batch in batches.to_arrow_reader(feature_batch_rows(features.count)):
         estimates = nonnegative_estimates(features, batch)
         actuals = {
             key: np.asarray(
@@ -331,7 +336,7 @@ def score_inventory(
                 hi,
             ],
         )
-        for batch in batches.to_arrow_reader(BATCH_ROWS):
+        for batch in batches.to_arrow_reader(feature_batch_rows(features.count)):
             estimates = nonnegative_estimates(features, batch)
             current = batch.column(features.count).to_numpy(zero_copy_only=False)
             actual = batch.column(features.count + 1).to_numpy(zero_copy_only=False)
@@ -376,7 +381,9 @@ def cache_predictions(
             ).write_parquet(str(source))
         with pq.ParquetFile(source) as parquet, (folder / target).open("wb") as output:
             columns = parquet.schema_arrow.names[len(keys) :]
-            for batch in parquet.iter_batches(batch_size=BATCH_ROWS, columns=columns):
+            for batch in parquet.iter_batches(
+                batch_size=feature_batch_rows(scoring.count), columns=columns
+            ):
                 nonnegative_estimates(scoring, batch)[target].tofile(output)
         del scoring
 

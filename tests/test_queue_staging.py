@@ -183,3 +183,100 @@ def test_direct_matrix_write_preserves_offsets_missing_values_and_order(tmp_path
     expected = np.array([[1.2, np.nan], [np.nan, 2], [-4, 0]], dtype=np.float32)
     np.testing.assert_array_equal(dest[1:4], expected)
     np.testing.assert_array_equal(feature_batch(batch, 2), expected)
+
+
+def test_union_cache_preserves_selected_columns_values_and_scores(inputs, monkeypatch):
+    from ai_backend.training import model_c_data
+    from ai_backend.training.model_c_metrics import lightgbm_scoring, score_flows
+    from ai_backend.training.model_diagnostics import sample_split
+
+    prepare, joins, sources, scratch = inputs
+    for path, _ in sources.values():
+        table = pq.read_table(path)
+        for key, value in (
+            ("month_of_year", 1),
+            ("season", 4),
+            ("is_weekend", False),
+            ("is_holiday", True),
+            ("holiday_name", "설날"),
+            ("is_substitute_holiday", False),
+        ):
+            table = table.append_column(key, pa.array([value] * len(table)))
+        pq.write_table(table, path)
+        manifest = path.with_name("manifest.json")
+        info = json.loads(manifest.read_bytes())
+        info["feature_groups"] = ["month", "season", "weekend", "holidays"]
+        manifest.write_text(json.dumps(info), "utf8")
+
+    class Predict:
+        def predict(self, matrix, **kwargs):
+            assert matrix.shape[1] == 3
+            return matrix[:, 2]
+
+    def results(data):
+        fields, codes = data.encoded_projection
+        scorer = lightgbm_scoring(
+            fields,
+            codes,
+            len(data.columns),
+            {k: Predict() for k in data.horizon.targets},
+            1,
+        )
+        with data.training_matrix("rental_0_30") as (matrix, labels):
+            x, y = matrix.copy(), labels.copy()
+        scores = score_flows(data.db, str(data.staged["2024-02"]), scorer, data.horizon)
+        return x, y, scores
+
+    with prepare(training_features=("month",)) as direct:
+        assert direct.columns == ("station_no", "slot_10min", "month_of_year")
+        assert "season" not in pq.read_schema(direct.train_files[0]).names
+        expected = results(direct)
+    joins.clear()
+    plans = []
+
+    def plan():
+        plans.append(True)
+        return ("season", "month", "holidays")
+
+    # 작은 한도로 여러 배치 경계에서도 행렬과 점수가 같은지 검사한다.
+    monkeypatch.setattr(model_c_data, "FEATURE_BATCH_BYTES", 3 * 4 * 5)
+    with queue_staging(plan):
+        with prepare(training_features=("month",)) as data:
+            staged = pq.read_schema(data.train_files[0]).names
+            assert "holiday_name" in staged and "season" in staged
+            assert "is_weekend" not in staged
+            assert "holiday_name" not in data.encoding
+            assert "season" not in data.categorical
+            sample = sample_split(
+                data.db, data.train_files, (*data.columns, *data.horizon.target_columns)
+            )
+            assert sample.column_names == [*data.columns, *data.horizon.target_columns]
+            x, y, scores = results(data)
+            np.testing.assert_array_equal(x, expected[0])
+            np.testing.assert_array_equal(y, expected[1])
+            assert scores == expected[2]
+        with prepare(training_features=("holidays",)) as other:
+            assert other.encoding["holiday_name"] == ["설날"]
+            assert "month_of_year" not in other.columns
+        with prepare(training_features=("season",)) as season:
+            assert season.columns == ("station_no", "slot_10min", "season")
+        assert joins == ["2024-01", "2024-02"]
+        assert len(plans) == 1
+        # 등록 이후 늦게 추가된 열은 누락된 캐시를 쓰지 않는다.
+        with prepare(training_features=("weekend",)) as late:
+            assert "is_weekend" in pq.read_schema(late.train_files[0]).names
+        assert joins == ["2024-01", "2024-02"] * 2
+    assert not list(scratch.iterdir())
+
+
+def test_wide_batches_bound_float32_width():
+    from ai_backend.training.model_c_data import (
+        BATCH_ROWS,
+        FEATURE_BATCH_BYTES,
+        feature_batch_rows,
+    )
+
+    assert feature_batch_rows(12) == BATCH_ROWS
+    assert feature_batch_rows(128) == BATCH_ROWS // 2
+    assert feature_batch_rows(231) * 231 * 4 <= FEATURE_BATCH_BYTES
+    assert feature_batch_rows(128, 17) == 17

@@ -201,3 +201,35 @@ def test_daejeon_identity_weights_and_validation_month_check(tmp_path):
     validation.write_text(json.dumps(bad), "utf8")
     with pytest.raises(ValueError, match="2025-07.*month"), prepare():
         pytest.fail("검증 월에 없는 피처로 학습을 시작했습니다.")
+
+
+def test_planned_columns_stop_at_mismatched_or_modified_request(tmp_path, request_args):
+    from ai_backend.flows.workflow_queue import WorkflowQueue
+
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    queue = WorkflowQueue(tmp_path / "jobs")
+    jobs = [
+        create_workflow(
+            queue.root,
+            replace(request_args, training_features=groups, max_minutes=horizon),
+        )
+        for groups, horizon in (
+            (("month",), 60),
+            (("season",), 60),
+            (("weekend",), 60),
+            (None, 120),
+        )
+    ]
+    rows = queue.enqueue_many(jobs)
+    assert queue.cancel(rows[2].id)
+    assert queue.planned_features() == ()
+    with queue.claim_next() as current:
+        assert current == jobs[0]
+        assert queue.planned_features() == ("month", "season")
+        jobs[1].update(request={})
+        assert queue.planned_features() == ("month",)
+        jobs[1].path.write_text("[]", encoding="utf-8")
+        assert queue.planned_features() == ("month",)
+        assert queue.entries()[1].status == "queued"
+        assert current.complete("ok")

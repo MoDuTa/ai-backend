@@ -145,6 +145,43 @@ class WorkflowQueue:
             )
             return [QueueEntry(**row) for row in rows]
 
+    def planned_features(self) -> tuple[str, ...] | None:
+        """같은 월별 입력을 연이어 쓸 실험의 열만 미리 계산한다. None은 전체 열이다."""
+        # 실행권이나 대기 상태를 바꾸지 않는다. 로컬 명세만 한정해서 읽고
+        # 다음 실험의 Drive 입력 검증과 실패 처리는 실제 실행 차례에 맡긴다.
+        with self._transaction(write=False) as db:
+            rows = db.execute(
+                "SELECT region, workflow_id, input_digest, status FROM queue "
+                "WHERE status IN ('running', 'queued') ORDER BY id LIMIT 64"
+            ).fetchall()
+        if not rows or rows[0]["status"] != "running":
+            return ()
+        fields = (
+            "drive", "datasets", "region", "features", "training", "start", "end",
+            "max_minutes", "target_policy", "station_identity", "include_estimated_zeros",
+        )
+        groups = set()
+        current = None
+        for row in rows:
+            try:
+                data = self._job(row["region"], row["workflow_id"]).read()
+                if not isinstance(data, dict) or _digest(data) != row["input_digest"]:
+                    break
+                request = data["request"]
+                scope = tuple(request.get(k) for k in fields)
+                if current is None:
+                    current = scope
+                elif current != scope:
+                    break
+                selected = request.get("training_features")
+                if selected is None:
+                    return None
+                groups.update(selected)
+            except (OSError, ValueError, KeyError, TypeError):
+                # 취소·이동·변경된 뒷순번의 명세는 현재 학습에 영향을 주지 않는다.
+                break
+        return tuple(sorted(groups))
+
     def _job(self, region: str, workflow_id: str) -> WorkflowRecord:
         job = WorkflowRecord(regional_output(self.root, region), workflow_id)
         artifact_path(job.root, job.id, "workflow.json")

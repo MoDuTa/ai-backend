@@ -11,7 +11,7 @@ import pyarrow as pa
 
 from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.daejeon_policy import WEIGHTED
-from ai_backend.training.model_c_data import BATCH_ROWS, encoded_sql
+from ai_backend.training.model_c_data import BATCH_ROWS, encoded_sql, feature_batch_rows
 from ai_backend.training.model_c_metrics import fill_feature_batch
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
@@ -49,7 +49,7 @@ class TargetData:
             f"WHERE x.target_{target} IS NOT NULL",
             params=[self.train_files],
         )
-        return rows.to_arrow_reader(BATCH_ROWS)
+        return rows.to_arrow_reader(feature_batch_rows(len(self.columns), BATCH_ROWS))
 
     @contextmanager
     def training_matrix(

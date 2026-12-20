@@ -25,7 +25,7 @@ def test_two_prefect_runs_publish_separate_models(tmp_path, monkeypatch):
         ("2024-05",),
         "2024-06",
         "2024-06",
-        (),
+        ("month", "season", "weekend"),
         True,
         rounds=1,
         max_minutes=30,
@@ -34,7 +34,9 @@ def test_two_prefect_runs_publish_separate_models(tmp_path, monkeypatch):
     jobs = [
         create_workflow(
             queue.root,
-            replace(request, rounds=n),
+            replace(
+                request, rounds=n, training_features=("month" if n == 1 else "season",)
+            ),
             group_id="compare",
             title=f"실험 {n}",
         )
@@ -44,9 +46,12 @@ def test_two_prefect_runs_publish_separate_models(tmp_path, monkeypatch):
     joins = []
     stage_month = model_c_preparation.stage_month
 
-    def record_join(db, source, output, month, *args, **kwargs):
+    def record_join(db, source, output, month, cutoff, columns, **kwargs):
+        # 월과 계절은 한 번에 결합하고 두 실험이 모두 제외한 주말은 건너뛴다.
+        assert {"month_of_year", "season"}.issubset(columns)
+        assert "is_weekend" not in columns
         joins.append(month)
-        return stage_month(db, source, output, month, *args, **kwargs)
+        return stage_month(db, source, output, month, cutoff, columns, **kwargs)
 
     monkeypatch.setattr(model_c_preparation, "stage_month", record_join)
     with prefect_test_harness():
@@ -67,5 +72,8 @@ def test_two_prefect_runs_publish_separate_models(tmp_path, monkeypatch):
             model = read_model_run(root / job.model_id, "대기열")
             assert model.manifest["run_title"] == f"실험 {n}"
             assert model.manifest["training_settings"]["rounds"] == n
+            assert ("month_of_year" in model.columns) == (n == 1)
+            assert ("season" in model.columns) == (n == 2)
+            assert "is_weekend" not in model.columns
     assert len(runs) == 2
     assert joins == ["2024-05", "2024-06"]

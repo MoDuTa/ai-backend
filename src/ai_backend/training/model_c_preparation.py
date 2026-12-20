@@ -214,14 +214,20 @@ def prepare_model_c_data(
                 # 원본과 검증용 사본은 매번 새로 확인한다. 재사용 대상은 결합 결과뿐이다.
                 key = None
                 cached = None
+                staged_columns = columns
                 if cache is not None:
                     if local_only:
                         cache.discard(month)
                     else:
                         key = (
-                            dataset_id, checksum(files[-1]), columns, target_basis, cutoffs[month]
+                            dataset_id, checksum(files[-1]), available_columns,
+                            target_basis, cutoffs[month],
                         )
-                        cached = cache.lookup(month, key)
+                        cached = cache.lookup(month, key, columns)
+                        if cached is None:
+                            # 뒤 실험의 열은 임시 Parquet에만 둔다. 행렬과 인코딩은
+                            # 현재 실험의 columns로 한정한다.
+                            staged_columns = cache.projection(month, info, available_columns, columns)
                 if cached is not None:
                     staged[month] = cache.path(month)
                     counts[month] = cached
@@ -232,7 +238,7 @@ def prepare_model_c_data(
                         staged[month],
                         month,
                         cutoffs[month],
-                        columns,
+                        staged_columns,
                         region=region,
                         horizon=horizon,
                     )
@@ -241,7 +247,9 @@ def prepare_model_c_data(
                         f"학습 준비 중 {month} 입력 파일이 변경됐습니다. 다시 실행하세요."
                     )
                 if cache is not None and key is not None and cached is None:
-                    staged[month] = cache.remember(month, key, staged[month], counts[month])
+                    staged[month] = cache.remember(
+                        month, key, staged[month], counts[month], staged_columns
+                    )
 
             train_files = [str(staged[month]) for month in training]
             encoding = load_encoding(db, train_files, columns)

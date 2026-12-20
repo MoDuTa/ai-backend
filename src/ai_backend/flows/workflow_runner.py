@@ -22,14 +22,22 @@ class QueueResult:
 
 
 @local_job()
-@queue_staging()
 def run_queue(
     queue: WorkflowQueue,
     *,
     stop_on_error: bool = False,
     progress: Callable[[str], None] | None = None,
 ) -> QueueResult:
-    """대기열이 비거나 정지를 확인할 때까지 실행한다. 다음 건을 미리 읽지 않는다."""
+    """로컬 피처 명세만 미리 확인하고 실행권은 매번 한 건씩 얻는다."""
+    with queue_staging(queue.planned_features):
+        return _drain(queue, stop_on_error, progress)
+
+
+def _drain(
+    queue: WorkflowQueue,
+    stop_on_error: bool,
+    progress: Callable[[str], None] | None,
+) -> QueueResult:
     # PC 실행권을 먼저 얻어야 다른 학습이 실행 중일 때 첫 대기 건을 잃지 않는다.
     # execute_workflow는 동일한 local_job 안에서 재진입할 수 있다.
     completed = failed = 0
