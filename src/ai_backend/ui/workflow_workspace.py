@@ -33,6 +33,7 @@ from ai_backend.ui.daejeon_policy import policy_picker
 from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
+from ai_backend.ui.workflow_comparison import WorkflowComparison
 from ai_backend.ui.workflow_experiments import ExperimentForm
 from ai_backend.ui.workflow_queue_panel import QueuePanel
 
@@ -263,6 +264,7 @@ def workflow_workspace(
             )
             overview = ui.label().classes("subtle break-all")
             stages = ui.column().classes("w-full gap-0")
+        comparison = WorkflowComparison(queue, models_dir, experiments.labels)
 
     def reload(selected: str | None = None) -> None:
         options = list_workflows(history_root)
@@ -461,6 +463,8 @@ def workflow_workspace(
                 feedback.set_text(f"워크플로우 완료 · {output}")
                 if is_current():
                     on_completed()
+                    if comparison.results:
+                        await comparison.refresh()
         except (OSError, ValueError, RuntimeError) as exc:
             if not feedback.is_deleted:
                 feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
@@ -526,6 +530,10 @@ def workflow_workspace(
             await queue.refresh()
             if not jobs.is_deleted and is_current():
                 reload(job_id)
+                group_id = next(
+                    (r.group_id for r in queue.entries if r.workflow_id == job_id), None
+                )
+                await comparison.refresh(group_id)
 
     async def drain() -> None:
         completed = await queue.execute()
@@ -533,6 +541,7 @@ def workflow_workspace(
             reload()
             if completed:
                 on_completed()
+            await comparison.refresh()
 
     async def start_queue() -> None:
         if is_current() and queue.start.enabled:

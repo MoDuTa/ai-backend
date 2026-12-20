@@ -42,7 +42,7 @@ class QueuePanel:
             select_record,
         )
         self.is_visible = is_visible
-        self.queue: WorkflowQueue | None = None
+        self.store: WorkflowQueue | None = None
         self.entries = ()
         self.active = set()
         self.revision = 0
@@ -76,12 +76,12 @@ class QueuePanel:
 
     def read(self):
         if not (self.root / "queue.sqlite3").is_file():
-            self.queue = None
+            self.store = None
             return ()
         # 초기화 시의 쓰기 잠금은 한 번만 잡는다. 조회마다 읽기 연결은 따로 연다.
-        if self.queue is None:
-            self.queue = WorkflowQueue(self.root)
-        queue = self.queue
+        if self.store is None:
+            self.store = WorkflowQueue(self.root)
+        queue = self.store
         rows = queue.dashboard_entries()
         if any(row.status == "running" for row in rows) and not self.job.occupied:
             # 다른 프로세스가 실행권을 갖고 있으면 기록에 손대지 않는다.

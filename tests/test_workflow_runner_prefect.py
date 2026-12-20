@@ -5,6 +5,7 @@ from dataclasses import replace
 from prefect.testing.utilities import prefect_test_harness
 from test_training_workflow import write_workflow_inputs
 
+from ai_backend.flows.workflow_comparison import group_results
 from ai_backend.flows.workflow_queue import WorkflowQueue
 from ai_backend.flows.workflow_runner import QueueResult, run_queue
 from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
@@ -76,4 +77,11 @@ def test_two_prefect_runs_publish_separate_models(tmp_path, monkeypatch):
             assert ("season" in model.columns) == (n == 2)
             assert "is_weekend" not in model.columns
     assert len(runs) == 2
+    results = group_results(queue, request.model_root, "seoul", "compare")
+    assert len(results) == 2
+    assert [row.groups for row in results] == [("month",), ("season",)]
+    for row in results:
+        assert not row.issue and row.report["comparison_context"]["region"] == "seoul"
+        assert row.columns and row.seconds is not None
+    assert results[0].versions == results[1].versions
     assert joins == ["2024-05", "2024-06"]

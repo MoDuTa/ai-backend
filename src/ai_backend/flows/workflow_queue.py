@@ -145,6 +145,25 @@ class WorkflowQueue:
             )
             return [QueueEntry(**row) for row in rows]
 
+    def comparison_groups(self, region: str) -> dict[str, str]:
+        """재시도는 한 실험으로 세고 가장 최근에 등록한 그룹부터 표시한다."""
+        with self._transaction(write=False) as db:
+            rows = db.execute(
+                """WITH groups AS (
+                    SELECT group_id, COUNT(DISTINCT workflow_id) AS total,
+                           MIN(id) AS first_id, MAX(id) AS last_id
+                    FROM queue WHERE region=? GROUP BY group_id
+                    HAVING COUNT(DISTINCT workflow_id)>1
+                )
+                SELECT groups.*, queue.title FROM groups JOIN queue ON queue.id=first_id
+                ORDER BY last_id DESC""",
+                (training_region(region),),
+            )
+            return {
+                row["group_id"]: f"#{row['first_id']} · {row['title']} · {row['total']}개"
+                for row in rows
+            }
+
     def dashboard_entries(self) -> tuple[QueueEntry, ...]:
         """모든 대기·실행 건과 최근 종료 8건만 가벼운 화면 목록으로 읽는다."""
         with self._transaction(write=False) as db:

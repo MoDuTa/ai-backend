@@ -430,7 +430,9 @@ def saved_report(run: ModelRun) -> dict | None:
     return None
 
 
-def read_report(path: Path, profile: str, *, region: str = SEOUL) -> dict | None:
+def read_report(
+    path: Path, profile: str, *, region: str = SEOUL, expected_run_id: str | None = None
+) -> dict | None:
     def metric_row(row: dict) -> dict:
         # 이전 120분 기록은 마지막 한 시간의 두 점수를 단일 모델 점수로 환산할 수 없다.
         if horizon.max_minutes == 120 and not set(horizon.targets).issubset(row):
@@ -466,6 +468,11 @@ def read_report(path: Path, profile: str, *, region: str = SEOUL) -> dict | None
         report = read_json(path)
         # 지역 정보가 없는 기존 지표는 같은 폴더의 manifest를 따른다.
         manifest = read_json(manifest_path) if manifest_path.is_file() else {}
+        if expected_run_id is not None and any(
+            item.get("run_id") != expected_run_id or item.get("profile") != profile
+            for item in (report, manifest)
+        ):
+            return None
         if artifact_region(manifest) != region or (
             "region" in report and artifact_region(report) != region
         ):
