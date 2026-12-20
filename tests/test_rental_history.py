@@ -569,6 +569,67 @@ def test_existing_summary_stops_before_rental_request(tmp_path, monkeypatch):
     assert json.loads(summary.read_bytes()) == {"invalid_rows": 3}
 
 
+@pytest.mark.parametrize("denied", ["parent", "local", "metadata"])
+def test_receipt_permission_before_fetch_and_alternate_path(tmp_path, monkeypatch, denied):
+    from pathlib import Path
+
+    from ai_backend.collection import rental_backfill as rb
+
+    plan = [next(trips.rental_tasks(HOUR))]
+    key = plan[0][0]
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    receipts = tmp_path / "raw.receipts"
+    summary = tmp_path / "summary.json"
+    args = ("rental_history", HOUR, raw, set(), plan, summary)
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("unexpected request"))
+
+    def reject(*args, **kwargs):
+        assert Path(kwargs["dir"]) == blocked
+        raise PermissionError("read only")
+
+    with monkeypatch.context() as patch:
+        if denied == "parent":
+            blocked = tmp_path
+            patch.setattr(rb, "TemporaryDirectory", reject)
+        else:
+            blocked = receipts / ".local" if denied == "local" else (
+                receipts / rb.marker(key, "reported")
+            ).parent
+            blocked.mkdir(parents=True)
+            probe = rb.NamedTemporaryFile
+
+            def check_file(*args, **kwargs):
+                if Path(kwargs["dir"]) == blocked:
+                    reject(*args, **kwargs)
+                return probe(*args, **kwargs)
+
+            patch.setattr(rb, "NamedTemporaryFile", check_file)
+        with pytest.raises(rb.ReceiptWriteError, match="--receipts"):
+            realtime.collect_plan(*args)
+    assert not summary.exists() and not list(raw.iterdir())
+    assert not any(p.is_file() for p in receipts.rglob("*"))
+
+    alternate = tmp_path / "writable"
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args, receipts=alternate)
+    assert (alternate / rb.marker(key, "reported")).is_file()
+
+
+def test_retry_without_summary_still_checks_receipt_directory(tmp_path, monkeypatch):
+    from ai_backend.collection import rental_backfill as rb
+
+    now, plan = backfill_plan()
+    args = ("rental_history", now, tmp_path / "raw", set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args)
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("unexpected retry"))
+    blocked = tmp_path / "blocked"
+    blocked.touch()
+    with pytest.raises(rb.ReceiptWriteError, match="--receipts"):
+        realtime.collect_plan(*args, receipts=blocked)
+
+
 def test_rental_summary_created_during_collection_is_preserved(tmp_path, monkeypatch):
     plan = [next(trips.rental_tasks(HOUR))]
     summary = tmp_path / "summary.json"

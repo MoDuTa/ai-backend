@@ -3,8 +3,10 @@
 import gzip
 import json
 import zlib
+from contextlib import nullcontext
 from datetime import datetime
 from hashlib import file_digest, sha256
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from ai_backend.collection.sources import KST
 
@@ -98,6 +100,41 @@ def receipt_root(output, receipts):
     if root.is_relative_to(raw):
         raise ValueError("--receipts는 --output 폴더 밖에 지정하세요.")
     return root
+
+
+class ReceiptWriteError(OSError):
+    """원본 수집 전 상태 기록 경로를 준비하지 못했다."""
+
+
+def check_receipt_writes(root, keys):
+    """실제로 쓸 폴더를 검사하되, 실패한 실행에 빈 상태 폴더를 남기지 않는다."""
+    folders = {(root / marker(key, "reported")).parent for key in keys}
+    if not folders:
+        return
+    folders.add(root / ".local")
+    checked = set()
+    try:
+        for folder in sorted(folders):
+            # 아직 없는 경로는 가장 가까운 상위 폴더에서 생성 권한까지 확인한다.
+            parent = folder
+            while parent != parent.parent:
+                try:
+                    parent.stat()
+                    break
+                except FileNotFoundError:
+                    parent = parent.parent
+            probe = (parent, parent == folder)
+            if probe in checked:
+                continue
+            location = nullcontext(folder) if parent == folder else TemporaryDirectory(dir=parent)
+            with location as directory, NamedTemporaryFile(dir=directory) as stream:
+                stream.write(b"1")
+            checked.add(probe)
+    except OSError as exc:
+        raise ReceiptWriteError(
+            f"대여이력 상태 폴더에 쓸 수 없습니다 ({root}). "
+            "--receipts로 원본 폴더 밖의 쓰기 가능한 경로를 지정하세요."
+        ) from exc
 
 
 def local_marker(receipts, output, name, digest):

@@ -272,6 +272,14 @@ def collect_plan(
         if key not in existing and not (output / key).is_file()
     ]
 
+    if kind == "rental_history":
+        # 요약을 생략한 실행에서도 보완 실패는 별도 상태로 기록한다.
+        keys = {key for key, _ in pending if summary_path is not None or "/backfill-" in key}
+        if summary_path is not None:
+            keys.update(restored)
+            keys.update(legacy)
+        rental_backfill.check_receipt_writes(receipts, keys)
+
     def process(item):
         key, read = item
         source = "/".join(key.split("/", 2)[:2])
@@ -447,7 +455,7 @@ def main():
     parser.add_argument(
         "--receipts",
         type=Path,
-        help="원본 밖의 대여이력 상태 폴더 (기본: <output>.receipts)",
+        help="원본 밖의 쓰기 가능한 대여이력 상태 폴더 (기본: <output>.receipts)",
     )
     parser.add_argument(
         "--list-lookup",
@@ -508,5 +516,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except RentalSummaryExists as error:
+    except (RentalSummaryExists, rental_backfill.ReceiptWriteError) as error:
         raise SystemExit(str(error)) from None
