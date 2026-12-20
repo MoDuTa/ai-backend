@@ -1068,6 +1068,38 @@ def test_report_write_error_keeps_only_spent_local_attempts(tmp_path, monkeypatc
     assert json.loads(retry.read_bytes())["quality_restored"] == [base]
 
 
+def test_summary_collision_keeps_local_marker_failure_on_stderr(tmp_path, monkeypatch, capsys):
+    from ai_backend.collection import rental_backfill as rb
+
+    now, plan = backfill_plan()
+    base, first, _ = rb.variants(plan[0][0])
+    summary = tmp_path / "summary.json"
+
+    def offline(*_):
+        raise SourceError("offline")
+
+    def deny_report(*_):
+        # 수집 시작 시에는 없던 요약을 다른 실행이 먼저 저장했다.
+        summary.write_text("existing", encoding="utf8")
+        raise PermissionError("report denied")
+
+    def deny_marker(*_):
+        raise PermissionError("marker denied")
+
+    monkeypatch.setattr(trips, "fetch", offline)
+    monkeypatch.setattr(realtime, "_save_failure_report", deny_report)
+    monkeypatch.setattr(rb, "write_local_marker", deny_marker)
+    with pytest.raises(realtime.RentalSummaryExists, match="새 파일명"):
+        realtime.collect_plan(
+            "rental_history", now, tmp_path / "raw", {base, rb.marker(base, "partial")},
+            plan, summary, sleep=lambda _: None,
+        )
+    captured = capsys.readouterr()
+    assert first in captured.err and "보완 횟수도 저장하지 못했습니다" in captured.err
+    assert first in json.loads(captured.out)["failed_versions"]
+    assert summary.read_text(encoding="utf8") == "existing"
+
+
 @pytest.mark.parametrize("stop_after", ["report", "summary"])
 def test_failed_slot_recovered_after_report_before_marker(tmp_path, monkeypatch, stop_after):
     from ai_backend.collection import rental_backfill
