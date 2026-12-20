@@ -59,10 +59,15 @@ class ScoringFeatures:
     predict: Callable[[pa.RecordBatch], dict[str, np.ndarray]]
 
 
+def fill_feature_batch(batch: pa.RecordBatch, matrix: np.ndarray) -> None:
+    """이미 할당된 float32 행렬에 Arrow 열을 직접 기록한다."""
+    for index in range(matrix.shape[1]):
+        matrix[:, index] = batch.column(index).to_numpy(zero_copy_only=False)
+
+
 def feature_batch(batch: pa.RecordBatch, feature_count: int) -> np.ndarray:
     matrix = np.empty((batch.num_rows, feature_count), dtype=np.float32)
-    for index in range(feature_count):
-        matrix[:, index] = batch.column(index).to_numpy(zero_copy_only=False)
+    fill_feature_batch(batch, matrix)
     return matrix
 
 

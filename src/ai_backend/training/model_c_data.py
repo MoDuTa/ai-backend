@@ -354,9 +354,12 @@ def install_encoding(
             f"CREATE OR REPLACE TEMP TABLE code_{key}(label VARCHAR, code FLOAT)"
         )
         if labels:
-            db.executemany(
-                f"INSERT INTO code_{key} VALUES (?, ?)",
-                list(zip(labels, range(len(labels)))),
+            # 학습 때 확정한 목록 순서를 그대로 사용해 타깃 워커마다 한 번에 등록한다.
+            db.execute(
+                f"INSERT INTO code_{key} "
+                "SELECT label, ordinal - 1 FROM unnest(?::VARCHAR[]) "
+                "WITH ORDINALITY AS labels(label, ordinal)",
+                [labels],
             )
 
 

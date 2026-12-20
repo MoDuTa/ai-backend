@@ -10,6 +10,7 @@ from ai_backend.flows.training_pipeline import WorkflowFailed, execute_workflow
 from ai_backend.flows.workflow_queue import InvalidQueueEntry, WorkflowQueue
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.local_job import local_job
+from ai_backend.training.queue_staging import queue_staging
 from ai_backend.training.run_history import redact_user_home
 
 
@@ -21,6 +22,7 @@ class QueueResult:
 
 
 @local_job()
+@queue_staging()
 def run_queue(
     queue: WorkflowQueue,
     *,

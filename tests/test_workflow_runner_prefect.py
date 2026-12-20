@@ -8,6 +8,7 @@ from test_training_workflow import write_workflow_inputs
 from ai_backend.flows.workflow_queue import WorkflowQueue
 from ai_backend.flows.workflow_runner import QueueResult, run_queue
 from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
+from ai_backend.training import model_c_preparation
 from ai_backend.training.model_catalog import read_model_run
 
 
@@ -40,6 +41,14 @@ def test_two_prefect_runs_publish_separate_models(tmp_path, monkeypatch):
         for n in (1, 2)
     ]
     queue.enqueue_many(jobs)
+    joins = []
+    stage_month = model_c_preparation.stage_month
+
+    def record_join(db, source, output, month, *args, **kwargs):
+        joins.append(month)
+        return stage_month(db, source, output, month, *args, **kwargs)
+
+    monkeypatch.setattr(model_c_preparation, "stage_month", record_join)
     with prefect_test_harness():
         assert run_queue(queue) == QueueResult(completed=2, failed=0, stopped=False)
     rows = queue.entries()
@@ -59,3 +68,4 @@ def test_two_prefect_runs_publish_separate_models(tmp_path, monkeypatch):
             assert model.manifest["run_title"] == f"실험 {n}"
             assert model.manifest["training_settings"]["rounds"] == n
     assert len(runs) == 2
+    assert joins == ["2024-05", "2024-06"]

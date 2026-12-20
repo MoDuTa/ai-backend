@@ -12,7 +12,7 @@ import pyarrow as pa
 from ai_backend.scratch import check_space, scratch_root
 from ai_backend.training.daejeon_policy import WEIGHTED
 from ai_backend.training.model_c_data import BATCH_ROWS, encoded_sql
-from ai_backend.training.model_c_metrics import feature_batch
+from ai_backend.training.model_c_metrics import fill_feature_batch
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 
@@ -100,7 +100,7 @@ class TargetData:
                     end = offset + batch.num_rows
                     if end > count:
                         raise ValueError(f"{target} 학습 행 수가 준비 기록과 다릅니다.")
-                    matrix[offset:end] = feature_batch(batch, width)
+                    fill_feature_batch(batch, matrix[offset:end])
                     labels[offset:end] = batch.column(width).to_numpy(
                         zero_copy_only=False
                     )
@@ -109,6 +109,8 @@ class TargetData:
                             zero_copy_only=False
                         )
                     offset = end
+                    # 다음 배치나 모델이 할당되는 동안 직전 Arrow 버퍼를 붙잡지 않는다.
+                    del batch
             if offset != count:
                 raise ValueError(f"{target} 학습 행 수가 준비 기록과 다릅니다.")
             yield matrix, labels, weights
