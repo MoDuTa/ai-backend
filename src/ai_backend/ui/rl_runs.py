@@ -25,6 +25,8 @@ class RunRequest:
     completed: int = 0
     region: str = SEOUL
     budget: int = DEFAULT_DAILY_BUDGET
+    model_id: str | None = None
+    models_dir: Path = Path("data/models")
 
     def __post_init__(self):
         area = get_region(self.region)
@@ -32,6 +34,10 @@ class RunRequest:
         if area.mileage_only and self.policy != "E":
             raise ValueError(f"{area.label}은 마일리지 정책 E만 지원합니다.")
         experiment_limits(self.budget)
+        if self.model_id is not None and not re.fullmatch(
+            r"model-[0-9a-f]{64}", self.model_id
+        ):
+            raise ValueError("120분 모델 C의 식별자를 확인하세요.")
         if self.policy not in ("E", "F") or self.first > self.last:
             raise ValueError("모델과 학습 날짜 순서를 확인하세요.")
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
@@ -85,7 +91,7 @@ class SavedRun:
             else "일 예산 미설정 · 이전 학습"
         )
 
-    def request(self, target: int) -> RunRequest:
+    def request(self, target: int, *, models_dir=Path("data/models")) -> RunRequest:
         if self.budget is None:
             raise ValueError(
                 "도시 예산 없이 학습한 이전 기록입니다. 새 학습을 시작하세요."
@@ -100,6 +106,10 @@ class SavedRun:
             self.steps,
             self.spec.get("region", SEOUL),
             self.budget,
+            self.spec["predictor_version"].removeprefix("model-c:")
+            if self.spec["predictor_version"].startswith("model-c:")
+            else None,
+            models_dir,
         )
         if (
             self.days != [d.isoformat() for d in request.days]
@@ -167,6 +177,18 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
     if saved.budget is not None:
         experiment_limits(saved.budget)
     return saved
+
+
+def prediction_models(models_dir, drive, region):
+    from ai_backend.rebalancing.evaluation.supervised import fixed_columns
+    from ai_backend.training.model_catalog import list_model_runs, model_labels
+
+    rows, _ = list_model_runs(models_dir, drive, region=region)
+    allowed = fixed_columns(region)
+    rows = [
+        r for r in rows if r.horizon.max_minutes == 120 and not set(r.columns) - allowed
+    ]
+    return model_labels(rows), {r.identity: r.folder for r in rows}
 
 
 def list_runs(region: str = SEOUL) -> tuple[list[SavedRun], list[str]]:

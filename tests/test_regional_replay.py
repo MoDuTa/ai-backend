@@ -109,7 +109,11 @@ def test_tashu_uses_same_average_and_dispatch_for_mileage_comparison(
             assert set(scenario.options) == set("ABCE")
             for key in "ABCE":
                 scenario.set_value(key)
-                assert forecast.value == "average" and not forecast.enabled
+                assert (
+                    forecast.value == "average"
+                    and "model-c" in forecast.options
+                    and forecast.enabled
+                )
                 assert interval.value == (0 if key == "A" else 10)
                 assert not interval.enabled
             mode.set_value("비교·판정")

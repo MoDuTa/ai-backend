@@ -38,11 +38,8 @@ class Settings:
         presets = regional_presets(area)
         if self.preset not in presets or self.predictor not in ("average", "model-c"):
             raise ValueError("기본 시나리오와 예측기를 확인하세요.")
-        predictor, _, minutes = presets[self.preset]
-        if area.mileage_only and (self.predictor, self.minutes) != (predictor, minutes):
-            raise ValueError(
-                "대전은 과거 평균과 시나리오별 고정 배차 주기를 사용합니다."
-            )
+        if area.mileage_only and self.minutes != presets[self.preset][2]:
+            raise ValueError("대전은 시나리오별 고정 배차 주기를 사용합니다.")
         if self.minutes not in (0, 5, 10) or self.preset == "F" and self.minutes != 10:
             raise ValueError("공동 정책 F는 10분 배차가 필요합니다.")
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
@@ -83,7 +80,10 @@ def _policy(settings, checkpoint):
     if area.mileage_only and (
         spec.get("input_version") != area.input_version
         or spec.get("mapping_version") != area.mapping_version
-        or spec.get("predictor_version") != area.inputs().average_version
+        or (
+            not spec["predictor_version"].startswith("model-c:")
+            and spec["predictor_version"] != area.inputs().average_version
+        )
     ):
         raise ValueError("학습과 검증의 지역 입력 또는 예측기 판본이 다릅니다.")
     days = spec["inputs"]["days"]
@@ -95,6 +95,7 @@ def _policy(settings, checkpoint):
         "steps": step,
         "sha256": checksum,
         "training_days": days,
+        "predictor_version": spec["predictor_version"],
         "code_sha256": spec["code_sha256"],
     }
 
@@ -111,6 +112,11 @@ def validate_day(
     key = uuid4().hex
     progress("정책과 수요 예측 자료 확인")
     policy, version = _policy(settings, checkpoint)
+    trained = version.get("predictor_version", "")
+    if trained.startswith("model-c:") and (
+        settings.predictor != "model-c" or not model or trained != f"model-c:{model[1]}"
+    ):
+        raise ValueError("정책 학습에 사용한 동일한 모델 C를 선택하세요.")
     day = settings.day
     with TemporaryDirectory(dir=base, prefix=".pending-") as tmp:
         if settings.predictor == "average":

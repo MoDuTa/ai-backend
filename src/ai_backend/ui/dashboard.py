@@ -1166,6 +1166,7 @@ def dashboard(
                 lambda: source_root if region_field.value == active_region and rl_tab.enabled else None,
                 lambda: tabs.value == "rl" and rl_tab.enabled and region_field.value == active_region,
                 get_region_id=lambda: active_region,
+                models_dir=models_dir,
             )
         with ui.tab_panel(simulation_tab):
             enter_simulation, pause_simulation, reset_simulation = simulation_workspace(

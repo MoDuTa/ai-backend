@@ -223,6 +223,13 @@ def test_offline_model_c_timing_and_duplicate_keys(tmp_path):
         )
         assert recovery[1]["1"].last_60m == Demand(4, 5)
         assert not recovery[2]
+        db.execute("update x set station_no='ST0002'")
+        db.execute("copy x to ? (format parquet)", [str(features)])
+        tashu = fixed_forecasts(
+            db, features, AT.date(), scorer, targets, region="daejeon"
+        )
+        assert tashu[0]["ST0002"] == slots[0]["1"]
+        db.execute("update x set station_no='001'")
         db.execute("insert into x select * from x")
         db.execute("copy x to ? (format parquet)", [str(features)])
         with pytest.raises(ValueError, match="중복"):

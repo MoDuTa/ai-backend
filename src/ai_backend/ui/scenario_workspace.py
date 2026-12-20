@@ -11,7 +11,6 @@ from ai_backend.rebalancing.evaluation.recording import read_diagnostics, saved_
 from ai_backend.rebalancing.evaluation.scenarios import regional_presets
 from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
 from ai_backend.rebalancing.regions import get_region
-from ai_backend.training.model_catalog import list_model_runs, model_labels
 
 from . import rl_runs, rl_training
 from .policy_diagnostics import show_diagnostics
@@ -29,13 +28,7 @@ LABELS = {
 
 
 def _models(models_dir, drive, region):
-    from ai_backend.rebalancing.evaluation.supervised import FIXED
-
-    rows, _ = list_model_runs(models_dir, drive, region=region)
-    rows = [
-        r for r in rows if r.horizon.max_minutes == 120 and not set(r.columns) - FIXED
-    ]
-    return model_labels(rows), {r.identity: r.folder for r in rows}
+    return rl_runs.prediction_models(models_dir, drive, region)
 
 
 def _validate(*args):
@@ -133,11 +126,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 play.disable()
                 status.set_text("모델 확인 중…")
                 runs, errors = rl_runs.list_runs(region)
-                labels, paths = (
-                    ({}, {})
-                    if area.mileage_only
-                    else await run.io_bound(_models, models_dir, drive, region)
-                )
+                labels, paths = await run.io_bound(_models, models_dir, drive, region)
                 if current != revision:
                     return
                 models.clear()
@@ -234,7 +223,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             ).props("outline")
         if area.mileage_only:
             ui.label(
-                "B 미지급 · C 규칙 지급 · E 학습 정책을 같은 과거 평균과 10분 규칙 배차로 비교합니다."
+                "B 미지급 · C 규칙 지급 · E 학습 정책은 같은 예측기와 10분 규칙 배차로 비교하세요."
             ).classes("subtle")
         ui.label(
             area.assumptions
@@ -252,13 +241,11 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             ).props("type=date outlined dense")
             seed = ui.number("시민 시드", value=42, min=0, precision=0).classes("w-28")
             predictor = ui.select(
-                {"average": "과거 평균"}
-                if area.mileage_only
-                else {"average": "과거 평균", "model-c": "모델 C · 120분"},
+                {"average": "과거 평균", "model-c": "모델 C · 120분"},
                 value="average",
                 label="예측기",
             ).classes("w-44")
-            predictor.set_enabled(not area.mileage_only)
+            # 대전도 정책을 학습할 때 선택한 예측기를 그대로 검증에 사용한다.
             interval = ui.select(
                 {0: "사용 안 함", 10: "10분", 5: "5분"}, value=0, label="FieldOps 배차"
             ).classes("w-36")

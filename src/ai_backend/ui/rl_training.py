@@ -4,13 +4,14 @@ import logging
 from dataclasses import dataclass, replace
 from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Lock
 
 from nicegui import run
 
 from ai_backend.rebalancing.regions import get_region
 
-from .rl_runs import RunRequest, read_latest
+from .rl_runs import RunRequest, prediction_models, read_latest
 
 INSTALL = "uv run --locked --group rl python -m ai_backend.ui.dashboard"
 logger = logging.getLogger(__name__)
@@ -100,6 +101,41 @@ def _inputs(drive, days, report, region, inputs):
     return data, forecasts
 
 
+def _prepare(drive, request, report, region, inputs):
+    from ai_backend.rebalancing.evaluation.holdout import check_unused
+
+    check_unused(request.days, region.id)
+    if request.model_id is None:
+        return _inputs(drive, request.days, report, region, inputs)
+    from ai_backend.rebalancing.evaluation.supervised import ModelCSource
+
+    report(stage="모델 C와 월별 피처 판본 확인")
+    _, paths = prediction_models(request.models_dir, drive, region.id)
+    if request.model_id not in paths:
+        raise ValueError("선택한 지역에서 동일한 모델 C를 찾지 못했습니다.")
+    with TemporaryDirectory(prefix="rl-c-") as tmp:
+        source = ModelCSource(
+            paths[request.model_id],
+            inputs.datasets(drive),
+            Path(tmp),
+            request.days,
+            region=region.id,
+        )
+        if source.metadata["model"] != request.model_id:
+            raise ValueError("선택 후 모델 C가 변경되었습니다.")
+        used = [
+            month
+            for key in ("training_months", "validation_months", "tuning_months")
+            for month in source.metadata[key]
+        ]
+        if max(used) >= request.first.strftime("%Y-%m"):
+            raise ValueError(
+                "모델 C 학습·검증·튜닝이 끝난 다음 달부터 정책 학습이 가능합니다."
+            )
+        selected = replace(inputs, load_average=lambda _, day: source(day))
+        return _inputs(drive, request.days, report, region, selected)
+
+
 def train_region(drive, request, report, stop):
     """준비 단계에서 날짜별 자료를 고정한다. 하루 반복 중 Drive를 조회하지 않는다."""
     import torch
@@ -123,7 +159,7 @@ def train_region(drive, request, report, stop):
     checkpoint = CheckpointRun(
         request.run_id,
         region.input_version,
-        inputs.average_version,
+        f"model-c:{request.model_id}" if request.model_id else inputs.average_version,
         region.mapping_version,
         region.id,
     )
@@ -133,7 +169,7 @@ def train_region(drive, request, report, stop):
         if (
             not saved
             or saved.steps != request.completed
-            or saved.request(request.steps) != request
+            or saved.request(request.steps, models_dir=request.models_dir) != request
         ):
             raise ValueError("저장 단계가 바뀌었습니다. 목록을 새로고침하세요.")
         if saved.spec["code_sha256"] != _code_hash():
@@ -141,7 +177,7 @@ def train_region(drive, request, report, stop):
                 "저장한 학습 코드와 현재 버전이 다릅니다. 새 실행을 시작하세요."
             )
         settings = PPOSettings(**saved.spec["ppo"])
-    data, forecasts = _inputs(drive, days, report, region, inputs)
+    data, forecasts = _prepare(drive, request, report, region, inputs)
     layout = SlotLayout.union(d.initial for d in data.values())
     limits = experiment_limits(request.budget)
     report(stage="입력 판본 대조" if request.completed else "관측 통계 준비")

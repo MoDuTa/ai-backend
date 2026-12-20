@@ -2,7 +2,7 @@
 
 import json
 from datetime import date, timedelta
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 from pathlib import Path
 from shutil import copyfile
 
@@ -19,7 +19,7 @@ from ai_backend.training.model_c_metrics import nonnegative_estimates
 from ai_backend.training.model_catalog import read_model_run
 
 from ..contracts import Demand, StationForecast
-from ..regions import SEOUL, get_region
+from ..regions import DAEJEON, SEOUL, get_region
 
 # 실제 당일 이용량 등 정책에 따라 달라질 수 있는 입력은 고정 재생하지 않는다.
 FIXED = frozenset(
@@ -50,6 +50,22 @@ FIXED = frozenset(
 )
 
 
+def fixed_columns(region):
+    if region == DAEJEON:
+        from ai_backend.features.registry import DAEJEON_PROFILE, GROUP_OUTPUT_COLUMNS
+
+        return (
+            FIXED
+            | {"model_station_id"}
+            | {
+                name
+                for group in DAEJEON_PROFILE
+                for name in GROUP_OUTPUT_COLUMNS[group]
+            }
+        )
+    return FIXED
+
+
 def digest(path):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
@@ -60,6 +76,11 @@ class DailyForecast:
         self.day = day
         self.slots = slots
         self.metadata = metadata
+        # 자정 예측 외에 나머지 143개 구간과 원본 판본도 재개 시 대조한다.
+        signature = sha256(json.dumps(metadata, sort_keys=True).encode())
+        for slot in slots:
+            signature.update(repr(sorted(slot.items())).encode())
+        self.profiles_sha256 = signature.hexdigest()
 
     def predict(self, snapshot, *, full_plan):
         at = snapshot.at
@@ -68,8 +89,14 @@ class DailyForecast:
         return self.slots[at.hour * 6 + at.minute // 10]
 
 
-def fixed_forecasts(db, features, day, scorer, targets, *, allow_recovery=False):
+def fixed_forecasts(
+    db, features, day, scorer, targets, *, allow_recovery=False, region=SEOUL
+):
     """정답을 읽지 않는다. 누락된 대여소에는 다른 예측기나 0을 넣지 않는다."""
+    if region == DAEJEON:
+        from ..adapters.daejeon_average import _station_key
+    else:
+        from ..adapters.seoul import _station_key
     slots = [{} for _ in range(144)]
     rows = db.sql(
         f"""
@@ -84,16 +111,9 @@ def fixed_forecasts(db, features, day, scorer, targets, *, allow_recovery=False)
         numbers = batch.column(scorer.count).to_pylist()
         times = batch.column(scorer.count + 1).to_pylist()
         for i, (key, at) in enumerate(zip(numbers, times, strict=True)):
-            if (
-                not key
-                or not key.isascii()
-                or not key.isdecimal()
-                or at.minute % 10
-                or at.second
-                or at.microsecond
-            ):
-                raise ValueError("서울 예측 대여소 번호 또는 시각 오류")
-            number = str(int(key))
+            if not key or at.minute % 10 or at.second or at.microsecond:
+                raise ValueError("예측 대여소 번호 또는 시각 오류")
+            number = _station_key(key)
             slot = slots[at.hour * 6 + at.minute // 10]
             if number in slot:
                 raise ValueError("대여소·시각별 예측 입력이 중복되었습니다.")
@@ -126,7 +146,9 @@ class ModelCSource:
         self.region = get_region(region)
         selected = read_model_run(folder, "local")
         self.region.check(selected.manifest)
-        if selected.horizon.max_minutes != 120 or set(selected.columns) - FIXED:
+        if selected.horizon.max_minutes != 120 or set(selected.columns) - fixed_columns(
+            region
+        ):
             raise ValueError("고정해도 되는 피처로 학습한 120분 모델 C가 필요합니다.")
         if not selected.training_months or min(days).strftime("%Y-%m") <= max(
             selected.training_months
@@ -186,5 +208,6 @@ class ModelCSource:
                 scorer,
                 model.horizon.targets,
                 allow_recovery=allow_recovery,
+                region=self.region.id,
             )
         return DailyForecast(day, slots, {**self.metadata, **self.months[month]})

@@ -45,10 +45,17 @@ def _seoul_inputs() -> RegionalInputs:
 
 
 def _daejeon_inputs() -> RegionalInputs:
+    from ai_backend.features.dataset_catalog import shared_training_dir
+
     from .adapters.daejeon import load_experiment_day
     from .adapters.daejeon_average import AVERAGE_VERSION, load_daejeon_average
 
-    return RegionalInputs(load_experiment_day, load_daejeon_average, AVERAGE_VERSION)
+    return RegionalInputs(
+        load_experiment_day,
+        load_daejeon_average,
+        AVERAGE_VERSION,
+        training_sets=lambda drive: shared_training_dir(drive, DAEJEON),
+    )
 
 
 @dataclass(frozen=True)

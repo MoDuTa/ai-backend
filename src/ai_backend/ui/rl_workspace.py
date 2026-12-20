@@ -1,6 +1,7 @@
 """지역별 정책 학습과 로컬 체크포인트 조회. 지도 재생과 독립적으로 동작한다."""
 
 from datetime import date, datetime
+from pathlib import Path
 from uuid import uuid4
 
 from nicegui import run, ui
@@ -8,7 +9,7 @@ from nicegui import run, ui
 from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
 from ai_backend.rebalancing.regions import SEOUL, get_region, supported
 
-from .rl_runs import RunRequest, SavedRun, list_runs
+from .rl_runs import RunRequest, SavedRun, list_runs, prediction_models
 from .rl_training import INSTALL, available
 from .training_job import JOB_BUSY_MESSAGE
 
@@ -75,7 +76,14 @@ def _details(saved: SavedRun):
             ui.label(f"{key} · {value}").classes("text-xs break-all")
 
 
-def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
+def rl_workspace(
+    slot,
+    get_drive,
+    visible,
+    *,
+    get_region_id=lambda: SEOUL,
+    models_dir=Path("data/models"),
+):
     job = slot.policy
     ready = available()
     runs = {}
@@ -88,6 +96,24 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
     def local_status():
         status = job.status
         return status if status and status.request.region == get_region_id() else None
+
+    async def load_predictors():
+        drive, region, current = get_drive(), get_region_id(), revision
+        if not drive:
+            ui.notify("공유 Drive를 먼저 연결하세요.", type="warning")
+            return
+        try:
+            labels, _ = await run.io_bound(prediction_models, models_dir, drive, region)
+            if current != revision or region != get_region_id() or drive != get_drive():
+                return
+            old = predictor.value
+            predictor.set_options(
+                {"average": "과거 평균", **labels},
+                value=old if old in labels or old == "average" else None,
+            )
+            ui.notify(f"사용 가능한 120분 모델 C {len(labels)}개")
+        except (OSError, ValueError, TypeError) as exc:
+            ui.notify(str(exc), type="warning")
 
     def begin(resuming=False):
         region = get_region_id()
@@ -102,9 +128,11 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
                 saved = runs.get(picker.value)
                 if not saved or saved.spec.get("region", SEOUL) != region:
                     raise ValueError("저장한 모델을 선택하세요.")
-                request = saved.request(_integer(target.value))
+                request = saved.request(_integer(target.value), models_dir=models_dir)
             else:
                 run_id = f"{region}-{policy.value}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+                if not predictor.value:
+                    raise ValueError("예측기를 선택하세요.")
                 request = RunRequest(
                     run_id,
                     policy.value,
@@ -114,6 +142,8 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
                     _integer(steps.value),
                     region=region,
                     budget=_integer(budget.value),
+                    model_id=None if predictor.value == "average" else predictor.value,
+                    models_dir=models_dir,
                 )
         except (ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
@@ -145,6 +175,8 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
         )
         for field in fields:
             field.set_enabled(not running)
+        predictor.set_enabled(not running)
+        load_models.set_enabled(not running)
         start.set_enabled(enabled)
         stop.set_enabled(
             bool(
@@ -205,6 +237,7 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
             if displayed_region is not None:
                 drafts[displayed_region] = tuple(field.value for field in fields)
             displayed_region = region
+            predictor.set_options({"average": "과거 평균"}, value="average")
             day = "2026-05-04" if area.mileage_only else "2025-02-12"
             values = drafts.get(region, ("E", day, day, 42, 288, DEFAULT_DAILY_BUDGET))
             policy.set_options(
@@ -220,7 +253,7 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
             assumptions.set_text(area.assumptions)
             assumptions.set_visibility(bool(area.assumptions))
             forecast_hint.set_text(
-                f"과거 평균 수요 · 모의 센터 {area.centers}곳 · 센터별 트럭 1대 · 공휴일 미반영"
+                f"모의 센터 {area.centers}곳 · 센터별 트럭 1대 · 정책 관측에 공휴일 미반영"
             )
             last_status = last_saved = None
             runs.clear()
@@ -352,6 +385,17 @@ def rl_workspace(slot, get_drive, visible, *, get_region_id=lambda: SEOUL):
                 ui.label(
                     "10분마다 결정 · 하루 144단계 · 288단계마다 저장 · 마지막 구간도 저장"
                 ).classes("text-sm font-medium")
+                predictor = ui.select(
+                    {"average": "과거 평균"},
+                    value="average",
+                    label="학습용 수요 예측기",
+                ).classes("w-full")
+                load_models = ui.button(
+                    "120분 모델 C 불러오기", on_click=load_predictors
+                ).props("outline")
+                ui.label(
+                    "고정 피처로 30·60·120분 수요를 예측합니다. 모델 학습·검증·튜닝의 마지막 달 이후부터 사용하세요."
+                ).classes("subtle")
                 forecast_hint = ui.label().classes("subtle")
                 start = ui.button(
                     "새 정책 학습", icon="play_arrow", on_click=lambda: begin()

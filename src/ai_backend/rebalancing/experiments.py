@@ -139,6 +139,13 @@ def run_batch(
         source = ModelCSource(
             model_c, datasets or regional_sets, Path(tmp), days, region=area.id
         )
+        for pair in records.values():
+            trained = pair["E"]["spec"].get("predictor_version", "")
+            if (
+                trained.startswith("model-c:")
+                and trained != "model-c:" + source.metadata["model"]
+            ):
+                raise ValueError("정책 학습에 사용한 동일한 모델 C를 선택하세요.")
         if max(source.metadata["training_months"]) >= training_start[:7]:
             raise ValueError("모델 C는 정책 학습 첫날 이전 월까지만 학습해야 합니다.")
         reserved = (

@@ -49,7 +49,7 @@ def test_tashu_supports_mileage_with_matching_forecast_and_dispatch():
         assert config.label == key
     for kind, source, minutes in (
         ("F", "average", 10),
-        ("E", "model-c", 10),
+        ("E", "model-c", 5),
         ("C", "average", 5),
     ):
         with pytest.raises(ValueError):
