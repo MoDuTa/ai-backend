@@ -52,6 +52,21 @@ def test_carry_in_precedes_midnight_rental_and_cross_center_is_internal():
     assert not engine.in_transit
 
 
+def test_input_signature_includes_incoming_destination_and_time():
+    incoming = Trip("incoming", T - M, T + M, "X", "A")
+    local = Trip("local", T + 15 * M, T + 20 * M, "A", "B")
+
+    def signature(*trips):
+        engine = SimulationEngine(start(), iter(trips), external_stations={"X"})
+        return engine.input_signature()["trips_sha256"]
+
+    original = signature(incoming, local)
+    assert original == signature(local, incoming, incoming)
+    assert original != signature(local)
+    assert original != signature(replace(incoming, destination="B"), local)
+    assert original != signature(replace(incoming, end=T + 2 * M), local)
+
+
 def test_cross_boundary_only_on_success_and_explicit_external_station():
     trips = [
         Trip("incoming", T - M, T + M, "X", "A"),

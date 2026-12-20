@@ -134,6 +134,8 @@ class SimulationEngine:
                     )
             initial = replace(initial, stations=tuple(rows))
         self._queue = EventQueue(trips)
+        # Fleet은 외부 출발 건을 반납 큐로 옮긴다. 그 전에 정렬·중복 제거된 전체 입력을 고정한다.
+        self._input_trips = tuple(self._queue.trips)
         carry_in = tuple(carry_in)
         if mileage_limits is None:
             mileage_limits = MileageLimits()
@@ -199,7 +201,7 @@ class SimulationEngine:
                 sorted((s.station_no, s.center_id) for s in snapshot.stations)
             ),
             "network_sha256": digest((*snapshot.stations, *snapshot.centers)),
-            "trips_sha256": digest(self._queue.trips),
+            "trips_sha256": digest(self._input_trips),
             "carry_in_sha256": digest(self.in_transit.values()),
             "external_sha256": digest(sorted(self._fleet.external)),
             "returns_sha256": digest(sorted(self._fleet.options.items())),

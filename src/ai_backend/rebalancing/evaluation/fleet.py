@@ -47,11 +47,16 @@ def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **component
     return engine, fleet
 
 
-def routed_day(data, predictor, log, **components):
+def routed_day(data, predictor, log, *, experiment=DEFAULT_EXPERIMENT, **components):
     before = perf_counter()
-    engine, fleet = routed_engine(data, predictor, **components)
+    engine, fleet = routed_engine(data, predictor, experiment=experiment, **components)
     setup = perf_counter() - before
-    result = run_day(engine, mock=False, progress=lambda n: log(f"ortools {n}/{STEPS}"))
+    result = run_day(
+        engine,
+        mock=False,
+        weights=experiment.weights,
+        progress=lambda n: log(f"ortools {n}/{STEPS}"),
+    )
     # 같은 방문이 여러 회차에 남을 수 있어 계획 수와 실제 사건 수는 구분한다.
     dispatch = result["dispatch"]
     dispatch["planned_visit_slots"] = dispatch.pop("planned")

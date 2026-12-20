@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from ai_backend.rebalancing.adapters.base import CityDay
 from ai_backend.rebalancing.contracts import (
     CenterState,
     InventoryRange,
@@ -15,6 +16,8 @@ from ai_backend.rebalancing.contracts import (
     TruckIntervention,
 )
 from ai_backend.rebalancing.engine import Outcome, SimulationEngine, Trip
+from ai_backend.rebalancing.evaluation.fleet import routed_day
+from ai_backend.rebalancing.experiment_settings import Experiment
 from ai_backend.rebalancing.fieldops import (
     Direction,
     TruckGoal,
@@ -64,6 +67,40 @@ def setup(
         operating_ranges=lambda _: ranges or dict.fromkeys(initial.by_station, BOUNDS),
     )
     return engine, fleet, truck
+
+
+def test_routed_day_scores_same_failure_with_selected_weights():
+    at = AT.replace(hour=0)
+    initial = NetworkSnapshot(
+        at, (replace(A, inventory=0),), (CenterState("C01", 1, 0, 0, 15),)
+    )
+    data = CityDay(
+        basis_month="2025-01",
+        initial=initial,
+        locations={"101": BASE},
+        trips=(
+            Trip(
+                "failed",
+                at + timedelta(minutes=1),
+                at + timedelta(minutes=2),
+                "101",
+                "101",
+            ),
+        ),
+        carry_in=(),
+        external=frozenset(),
+        issues={},
+        excluded={},
+        affected_trips=0,
+        missing_history_months=(),
+    )
+    for settings, expected in [
+        ({}, -5),
+        ({"experiment": Experiment(failures=10)}, -10),
+    ]:
+        reward = routed_day(data, None, lambda _: None, **settings)["reward"]
+        assert reward["seoul"]["failures"] == 1
+        assert reward["seoul"]["score"] == expected
 
 
 def test_t01_policy_half_none_and_missing():
