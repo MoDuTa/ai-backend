@@ -55,6 +55,12 @@ def _result(root: Path, models: Path, entry: QueueEntry) -> ExperimentResult:
         # 게시 때 검증된 모델의 메타데이터만 읽는다. 원본·학습 행렬·모델 본문은 읽지 않는다.
         model = read_model_run(artifact_path(models, job.model_id), "워크플로우")
         meta = model.manifest
+        # 구버전 모델에는 이 항목이 없다. 새 모델은 지표와 대기열 모두에 일치해야 한다.
+        if "workflow_experiment" in meta and meta["workflow_experiment"] != {
+            "experiment_id": entry.experiment_id,
+            "group_id": entry.group_id,
+        }:
+            raise ValueError
         if (
             meta.get("run_id") != job.model_id
             or model.region != entry.region

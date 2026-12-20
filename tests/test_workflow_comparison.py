@@ -149,6 +149,22 @@ def test_no_invented_gain_and_cancelled_jobs_keep_their_place(tmp_path, first):
         assert len(retry) == 3 and retry[0].status == "queued"
 
 
+@pytest.mark.parametrize("field", ["group_id", "experiment_id"])
+def test_matching_model_and_metrics_must_also_match_queue(tmp_path, field):
+    queue, jobs = group(tmp_path)
+    folder = tmp_path / "models" / jobs[0].model_id
+    for filename in ("manifest.json", "metrics.json"):
+        path = folder / filename
+        payload = json.loads(path.read_bytes())
+        payload["workflow_experiment"] = {**jobs[0].experiment_link, field: "other"}
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    results = group_results(queue, tmp_path / "models", "seoul", "calendar")
+    assert results[0].issue and results[0].report is None
+    # 그룹 기록을 저장하지 않던 이전 모델은 계속 조회할 수 있다.
+    assert all(row.report and not row.issue for row in results[1:])
+
+
 def test_copied_metrics_and_wrong_group_are_not_ranked(tmp_path):
     queue, jobs = group(tmp_path)
     paths = [tmp_path / "models" / j.model_id / "metrics.json" for j in jobs]

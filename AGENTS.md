@@ -2,6 +2,33 @@
 
 모두타는 공공자전거 대여소별로 향후 최대 120분 동안의 대여와 반납을 예측해 재고 판단과 재배치를 지원합니다. 팀원은 각자 PC에서 학습 관리 화면을 실행하고, 같은 조건의 학습셋과 실험 결과를 공유해 비교합니다.
 
+## V3 피처 비교 빠른 시작
+
+**같은 월별 학습셋에서 계절 피처의 효과를 비교하는 예시**입니다. 로컬 대시보드의 **워크플로우**에서 시작합니다. 월별 파일만 필요하면 **데이터 목록·생성 → 기간 선택**을 사용합니다.
+
+1. 지역과 예측 시간 120분을 선택합니다. 학습·검증 기간을 정하고 **공통 피처 확인**을 누릅니다. 아래 예시 월은 통합 테스트용이며 실제 Drive에서는 필수 입력이 준비된 월을 고릅니다.
+2. 월별 학습셋에 월·주말·계절을 포함합니다. **비교 · 모든 조합**에서 학습 범위에 세 묶음을 두고 **비교할 피처**로 계절만 지정합니다. 월과 주말은 두 실험에 모두 들어갑니다.
+3. **실험 미리보기**에서 기준과 계절 추가 실험을 확인합니다. 120분은 0~30분, 30~60분, 60~120분에 대여·반납 모델을 하나씩 학습합니다. 지역당 2개 실험에 최종 모델 12개입니다. Optuna 5회를 켜면 최대 72회 학습합니다. 피처 하나의 영향만 확인할 때는 먼저 튜닝을 끄고 설정을 고정합니다.
+4. **대기열에 등록**한 뒤 **이 PC의 대기열**에서 다른 지역의 대기 건도 확인하고 **대기열 실행**을 누릅니다. 같은 PC에서 지역을 바꿔도 순서는 유지됩니다. 실행기를 종료한 후 새로 등록한 작업은 다시 실행해야 합니다.
+5. **실험별 성능 비교**에서 같은 지역·그룹의 점수와 기준 대비 개선율을 확인합니다. 모델 선정에는 검증 월을 쓰고 최종 평가는 선정에 사용하지 않은 이후 월로 진행합니다.
+
+| 지역 | 예시 학습 → 검증 | 실행 전에 확인할 것 |
+| --- | --- | --- |
+| 서울 | 2024-05 → 2024-06 | 대여·반납 이력과 대여소 기준판. 자동 정제할 때는 해당 월의 원본을 확인합니다. 재고 점수는 시작·종료 정각의 관측 쌍이 있어야 표시됩니다. |
+| 대전 | 2025-06 → 2025-07 | 전월 대여소 기준판과 120분 정답을 준비합니다. 예시는 정책 A의 사전 생성 정답을 사용합니다. [지역별 분할](src/ai_backend/features/daejeon_periods.py)에 따라 학습은 2025-06까지, 검증·튜닝은 2025-07~12입니다. |
+
+### 무엇을 다시 만들고 무엇을 공유하나요?
+
+| 상황 | 처리 방법 |
+| --- | --- |
+| 같은 학습셋에서 계절을 넣고 빼기 | 월별 파일을 재사용합니다. 각 모델의 실제 입력은 모델 명세의 `training_features`와 `feature_columns`로 확인합니다. 선택 목록 생략은 전체 열, 빈 목록은 필수 입력만 뜻합니다. |
+| 새 피처가 일부 월에 없음 | 해당 월의 입력과 정제 상태를 확인합니다. 새 묶음이 필요한 경우 월별 학습셋에 먼저 포함하고 같은 판본으로 기준 실험도 다시 실행합니다. |
+| 반복 실행의 메모리와 디스크 | 대기열은 한 번에 한 실험을 학습합니다. 같은 분할에서 재사용할 열을 임시 Parquet에 모으고 파일 버전과 열을 확인합니다. 분할이 바뀌거나 실행기가 종료되면 임시 캐시를 정리합니다. |
+| 다른 PC에서 결과 확인 | **성능 검증 → 실험 그룹**에서 공유 모델을 조회합니다. 공유 대상은 게시 가능한 학습셋·모델·실행 이력과 완료된 Study 요약입니다. 대기열 DB, 진행 중인 Study와 워크플로우 비교표는 실행 PC에서 관리합니다. |
+| 모델 기록 확인 필요 | 대기열의 지역·실험 ID·그룹 ID와 모델 및 지표 파일을 대조합니다. 서로 다른 실험의 파일을 섞지 않습니다. 그룹 정보가 없는 이전 모델은 기존 실행 ID와 데이터 검사를 유지합니다. |
+
+[화면 검수](Design.md#v3-서울대전-통합-검수) · [CLI와 중단 복구](#v3-대기열-cli) · [통합 테스트](#v3-통합-검증)
+
 ## 작업을 시작하기 전에
 
 1. `git status -sb`, `git log -1 --oneline`으로 브랜치와 기존 변경을 확인합니다. 파일이 로컬에만 있는지 확인할 때는 `git ls-files -- <경로>`를 사용합니다. 개인 PC의 미커밋 파일이나 열린 PR의 기능을 팀원 환경에 이미 배포된 것으로 가정하지 않습니다.
@@ -279,7 +306,7 @@ feature_id = register_custom_feature(drive, recipe)
 - V3 로컬 대기열은 [WorkflowQueue](src/ai_backend/flows/workflow_queue.py)에서 관리합니다. 기본 DB는 `data/workflows/queue.sqlite3`입니다. 별도 경로를 쓰면 `create_workflow`에 넘긴 지역 분리 전 루트를 그대로 사용합니다. 한 루트에서 서울·대전은 한 번에 한 건만 처리하고 실험 명세와 진행 단계는 기존 지역별 `workflow.json`을 사용합니다. DB와 잠금 파일은 각 PC 로컬에 두고 Drive에 동기화하지 않습니다.
 - `enqueue(job)`와 `enqueue_many(jobs)`는 등록 순서대로 저장합니다. 중복된 대기·실행 건이 있으면 묶음 전체를 취소합니다. `entries(region=..., group_id=..., status=...)`로 조회하고 대기 중인 건만 `cancel(entry_id)`로 취소합니다. 다시 등록할 때 이전 기록을 보존하고 맨 뒤에 새 항목을 추가합니다.
 - 소비자는 `with queue.claim_next() as job:` 안에서만 해당 작업을 실행합니다. 대기 건이 없으면 `None`, 다른 소비자가 실행권을 보유하면 `FileExistsError`입니다. 실행 중에는 기존 안전 정지를 사용합니다. 재시작 뒤 `recover()` 또는 다음 실행권 요청 시 실제로 끝난 기록을 반영하고 종료 여부가 불분명하면 `interrupted`로 분리합니다. 중단된 실험을 자동 재학습하지 않습니다.
-- [대기열 실행기](src/ai_backend/flows/workflow_runner.py)의 `run_queue`는 PC의 학습 실행권을 얻은 다음 등록 순서대로 한 건씩 `execute_workflow`에 전달합니다. 실험마다 독립된 Prefect 실행을 만들며 기존 검증과 모델 게시가 끝나야 다음 건을 시작합니다. 실행 중 추가한 실험도 처리하고 대기열이 비면 종료합니다. 종료 후 등록한 건은 실행기를 다시 시작해야 합니다. 현재는 CLI와 Python에서 지원하며 웹의 기존 워크플로우 실행 버튼은 한 건을 즉시 실행합니다.
+- [대기열 실행기](src/ai_backend/flows/workflow_runner.py)의 `run_queue`는 PC의 학습 실행권을 얻은 다음 등록 순서대로 한 건씩 `execute_workflow`에 전달합니다. 실험마다 독립된 Prefect 실행을 만들며 기존 검증과 모델 게시가 끝나야 다음 건을 시작합니다. 실행 중 추가한 실험도 처리하고 대기열이 비면 종료합니다. 종료 후 등록한 건은 실행기를 다시 시작해야 합니다. 로컬 웹의 **대기열 실행**, CLI와 Python에서 같은 실행기를 사용합니다. 단일 실험을 바로 실행하면 대기열을 거치지 않습니다.
 
 #### V3 대기열 CLI
 
@@ -310,6 +337,19 @@ uv run --locked python -m ai_backend.flows.training_pipeline --drive-root "$driv
 - 기본 동작은 오류를 기록한 뒤 다음 실험으로 진행합니다. 첫 실패에서 멈추려면 실행기에 `--stop-on-error`를 붙입니다. 잠금이나 대기열 상태 저장 오류가 발생하면 다음 실험을 시작하지 않습니다.
 - 안전 정지는 별도 터미널에서 `uv run --locked python -m ai_backend.flows.workflow_runner --stop-current`로 요청합니다. 정지가 수락되면 현재 작업 경계에서 멈추고 나머지는 대기합니다. 게시 중에는 정지를 요청할 수 없습니다. 중단된 건을 대기열 끝에 다시 넣으려면 `uv run --locked python -m ai_backend.flows.training_pipeline --region seoul --resume <워크플로우ID> --enqueue`를 사용합니다. 대전은 `--region daejeon`을 지정합니다.
 - 실행기 종료 코드는 정상 0, 실패 포함 1, 안전 정지 3입니다. 변경 시 `tests/test_workflow_queue.py`, `tests/test_experiment_spec.py`, `tests/test_workflow_runner.py`, `tests/test_workflow_runner_prefect.py`를 확인합니다.
+
+## V3 통합 검증
+
+[서울·대전 통합 테스트](tests/test_training_platform_v3.py)는 임시 Drive에 두 지역의 작은 자료를 만들고 같은 그룹 ID로 4건을 등록합니다. Prefect와 LightGBM으로 실제 학습·검증·게시를 수행합니다. 모델 24개가 각 지역에 저장되는지, 기준 실험과 계절 추가 실험이 같은 월별 판본을 쓰는지, 지역별 순위와 MLflow 태그가 맞는지 확인합니다. 학습 횟수를 줄인 합성 데이터이므로 성능 목표 판정이나 실자료 처리 시간 추정에 사용하지 않습니다.
+
+```powershell
+uv run --locked pytest -q tests/test_training_platform_v3.py tests/test_workflow_comparison.py
+uv run --locked pytest -q tests/test_monthly_selection.py tests/test_feature_experiments.py tests/test_workflow_experiments_ui.py tests/test_regional_workflow.py
+uv run --locked pytest -q tests/test_workflow_queue.py tests/test_workflow_runner.py tests/test_workflow_stop.py tests/test_queue_staging.py tests/test_workflow_runner_prefect.py
+```
+
+- 월 선택과 학습 조합이 달라지면 [기간 확인](src/ai_backend/flows/monthly_selection.py) → [실험 명세](src/ai_backend/flows/feature_experiments.py) → [입력 열 결정](src/ai_backend/training/feature_selection.py) 순으로 확인합니다.
+- 비교표의 특정 행에 점수가 없으면 [지역별 실행 결과 조회](src/ai_backend/flows/workflow_comparison.py)를 확인합니다. 개별 점수는 있지만 순위가 없으면 [비교 조건과 기준값](src/ai_backend/ui/workflow_comparison.py)을 확인합니다.
 
 ## 검증과 인계
 
