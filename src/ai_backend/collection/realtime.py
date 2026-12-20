@@ -415,12 +415,15 @@ def collect_plan(
     # 대여이력 재시작은 실행마다 경로가 다른 요약 대신 같은 날의 실패 보고서를 읽는다.
     # 요약 저장 직후 종료돼도 소진한 보완 번호를 복원할 수 있도록 먼저 기록한다.
     if kind == "rental_history":
-        if failed or deferred:
-            _save_failure_report(output, kind, now, payload)
-        # 요약 파일을 만들지 못해도 터미널에는 제외 건수와 실패 사유를 남긴다.
-        print(payload, flush=True)
-        if summary_path is not None:
-            _save_rental_summary(summary_path, payload)
+        try:
+            if failed or deferred:
+                _save_failure_report(output, kind, now, payload)
+        finally:
+            # 모든 행이 무효면 원본이 없다. 보고서 쓰기가 실패해도 집계는 남기고
+            # 예외를 전파해 아래의 완료 상태가 잘못 기록되지 않도록 한다.
+            print(payload, flush=True)
+            if summary_path is not None:
+                _save_rental_summary(summary_path, payload)
         # 요약 저장 전에는 경고를 다시 읽을 수 있어야 한다. 요약을 생략해도
         # 실패 보고서에 기록한 보완 시도는 재시도 한도에 반영한다.
         for key, state in rental_backfill.receipt_states(summary):

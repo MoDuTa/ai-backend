@@ -900,6 +900,32 @@ def test_all_invalid_keeps_failure_report_on_summary_error(
         assert summary.read_bytes() == b"other"
 
 
+@pytest.mark.parametrize("save_summary", [True, False])
+def test_unwritable_failure_report_preserves_invalid_counts(
+    tmp_path, monkeypatch, capsys, save_summary
+):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "metadata").touch()  # 실패 보고서 폴더 생성만 막는다.
+    summary = tmp_path / "run.json" if save_summary else None
+    plan = list(trips.rental_tasks(HOUR))[:2]
+    monkeypatch.setattr(
+        trips, "fetch", lambda *_: response([None, dict(ride(), RENT_DT="bad")])
+    )
+    with pytest.raises(OSError):
+        realtime.collect_plan(
+            "rental_history", HOUR, raw, set(), plan, summary, sleep=lambda _: None
+        )
+
+    info = json.loads(capsys.readouterr().out)
+    assert info["invalid_rows"] == 4 and info["written"] == 0
+    assert len(info["failed"]) == 2
+    if summary is not None:
+        assert json.loads(summary.read_bytes()) == info
+    assert not (tmp_path / "raw.receipts").exists()
+    assert not list(raw.rglob("*.json.gz"))
+
+
 @pytest.mark.parametrize("fail_on_close", [False, True])
 def test_failed_summary_removes_own_partial_file(tmp_path, monkeypatch, fail_on_close):
     from pathlib import Path
