@@ -252,6 +252,9 @@ feature_id = register_custom_feature(drive, recipe)
 
 ### 평가와 워크플로우
 
+- **V3 실험별 입력 선택** — `ai_backend.flows.training_pipeline`에서 `--features month season weekend --training-features month weekend`로 실행하면 월·계절·주말이 저장된 월별 학습셋에서 기본 열과 월·주말만 학습합니다. 같은 학습셋을 쓰는 다른 실험은 `--features`를 유지하고 `--training-features`만 바꿉니다. 옵션을 생략하면 기존처럼 전체 모델 입력 열을 사용하고, 값 없이 지정하면 대여소·격자·요일·10분 시간대만 사용합니다.
+- `WorkflowRequest.features`는 월별 생성·공유 경로를 결정합니다. `training_features`는 학습·검증 월 모두에 존재해야 하며, 실제 열과 순서는 모델의 `feature_columns`에 기록합니다. 일부 열을 빼도 원본의 공유 제한은 유지합니다. 부분 선택은 현재 일반 워크플로우 CLI에서 지원하며 Optuna와 함께 지정할 수 없습니다. [선택 검증](tests/test_training_feature_selection.py)에서 동일한 입력 버전과 표본 수를 확인합니다.
+
 - Optuna 탐색은 [`tune_model_c`](src/ai_backend/training/tune_model_c.py)에서 월별 입력과 데이터 버전을 Study당 한 번 준비합니다. 한 Trial은 공통 설정으로 전체 타깃을 학습하고 검증 월의 대여·반납 지표만 계산합니다. 테스트 월은 탐색에 전달하지 않습니다. 탐색 범위나 조건을 변경하면 [`tuning_space`](src/ai_backend/training/tuning_space.py)가 기존 알고리즘 스키마로 검증하는지, 실제 학습 횟수와 추천 점수가 일치하는지 확인합니다. 실행 방법은 [Optuna CLI](README.md#optuna로-모델-c-공통-설정-탐색)를 참고합니다.
 - Optuna의 실행 중인 Study는 각 PC의 로컬 SQLite에 저장합니다. 재개 시 데이터 버전·평가 지표·탐색 범위를 대조하고, 완료한 Trial과 중단한 시도를 구분합니다. Prefect 재시도와 MLflow 이력 변경을 검증할 때 같은 Study ID의 완료 Trial 수와 부모·자식 실행 수를 함께 확인합니다. 월별 통합 요청의 `--tune-trials`는 1위 Trial의 설정을 후속 모델 학습에 전달합니다.
 - 학습 탭은 `run_tuning_flow`로 탐색을 시작하고 로컬 Study의 Trial 상태로 진행률과 추천 순위를 표시합니다. 추천 설정을 변경할 때는 선택한 Trial의 전체 적용값이 상세 화면, 복사본, 사용자 정의 폼, 최종 모델의 manifest에서 일치하는지 확인합니다.

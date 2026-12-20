@@ -50,6 +50,7 @@ from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context,
 )
+from ai_backend.training.feature_selection import training_groups
 from ai_backend.training.lightgbm_adapter import fit_lightgbm_regressor
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
 from ai_backend.training.model_artifacts import ModelArtifacts, fit_identity, read_model
@@ -439,6 +440,7 @@ def train_model_c(
     horizon: PredictionHorizon | None = None,
     run_description: str | None = None,
     expected_datasets: dict[str, str] | None = None,
+    training_features: tuple[str, ...] | None = None,
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
     tuning_validation_months: tuple[str, ...] = (),
@@ -447,6 +449,9 @@ def train_model_c(
 ) -> Path:
     """Save one complete run with model files, its feature encoding and held-out metrics."""
     training_region(region)
+    groups = training_groups(training_features, region)
+    if groups is not None and tuning_origin is not None:
+        raise ValueError("기존 Optuna 설정의 피처 구성을 변경할 수 없습니다.")
     models_dir = regional_output(models_dir, region)
     dataset_dir = model_dataset_dir(dataset_dir, region, inventory_dir, rental_dir)
     horizon = horizon or PredictionHorizon(selection.max_minutes)
@@ -576,6 +581,7 @@ def train_model_c(
             threads=threads,
             region=region,
             expected_datasets=expected_datasets,
+            training_features=groups,
             horizon=horizon,
             progress=lambda month: report(
                 Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")
@@ -713,6 +719,7 @@ def train_model_c(
                 "training_settings": training_settings,
                 **versions,
                 "feature_columns": data.columns,
+                **({"training_features": list(groups)} if groups is not None else {}),
                 "categorical": data.categorical,
                 **category_metadata,
                 "training_rows": data.training_rows,

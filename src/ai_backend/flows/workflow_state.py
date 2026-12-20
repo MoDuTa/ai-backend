@@ -22,6 +22,7 @@ from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.local_job import WorkflowStopped
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
+from ai_backend.training.feature_selection import training_groups
 from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.model_c_metrics import normalize_selection_metric
 from ai_backend.training.prediction_horizons import PredictionHorizon
@@ -102,10 +103,16 @@ class WorkflowRequest:
     region: str = SEOUL
     target_policy: str | None = None
     station_identity: bool | None = None
+    # features는 월별 파일의 구성, training_features는 이 실행에만 적용할 부분집합.
+    training_features: tuple[str, ...] | None = None
 
     def __post_init__(self):
         PredictionHorizon(self.max_minutes)
         training_region(self.region)
+        groups = training_groups(self.training_features, self.region, self.features)
+        if groups is not None and self.tuning_trials is not None:
+            raise ValueError("Optuna 탐색은 현재 학습셋 전체 피처로만 실행할 수 있습니다.")
+        object.__setattr__(self, "training_features", groups)
         if self.region == DAEJEON:
             if set(self.features) - DAEJEON_LABELS.keys():
                 raise ValueError("대전에서 지원하는 학습 피처를 선택하세요.")
@@ -131,6 +138,10 @@ class WorkflowRequest:
     def to_record(self) -> dict:
         """서울 요청은 지역 구분 이전의 실행기도 읽을 수 있는 형식으로 저장한다."""
         record = asdict(self)
+        if self.training_features is None:
+            del record["training_features"]
+        else:
+            record["training_features"] = list(self.training_features)
         if self.region == SEOUL:
             for key in ("region", "target_policy", "station_identity"):
                 del record[key]

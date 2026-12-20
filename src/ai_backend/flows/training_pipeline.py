@@ -427,6 +427,7 @@ def checked_model(
         or request.selection_metric != run.manifest.get("selection_metric", "mae")
         or run.manifest.get("max_minutes", 60) != request.max_minutes
         or run.profile != request.profile
+        or run.manifest.get("training_features") != request.to_record().get("training_features")
         or run.training_months != training
         or run.validation_months != validation
         or run.manifest.get("run_id") != job.model_id
@@ -502,6 +503,7 @@ def train_workflow_model(
             boundary=job.boundary,
             validation_dir=job.path.parent / "validation",
             expected_datasets=datasets,
+            training_features=request.training_features,
             require_tracking=True,
             tuning_origin=origin,
             source_study=source_study,
@@ -1007,7 +1009,12 @@ def main() -> None:
     parser.add_argument(
         "--features",
         nargs="*",
-        help="기본 피처 이름 또는 등록된 custom_ ID",
+        help="월별 학습셋에 넣을 피처 묶음 또는 등록된 custom_ ID",
+    )
+    parser.add_argument(
+        "--training-features",
+        nargs="*",
+        help="--features 중 학습할 묶음 (생략하면 전체, 값 없이 지정하면 기본 열만)",
     )
     parser.add_argument("--prepare-missing", action="store_true")
     parser.add_argument("--include-estimated-zeros", action="store_true")
@@ -1045,6 +1052,7 @@ def main() -> None:
                         args.validation_start,
                         args.validation_end,
                         args.features,
+                        args.training_features,
                         args.tune_trials,
                         args.tune_space,
                         args.run_title,
@@ -1092,6 +1100,7 @@ def main() -> None:
                     operator.id,
                     operator.name,
                     region=args.region,
+                    training_features=args.training_features,
                     include_estimated_zeros=args.include_estimated_zeros,
                     target_policy=args.target_policy,
                     max_minutes=args.max_minutes or 60,
