@@ -1017,6 +1017,57 @@ def test_local_receipts_require_the_same_root_and_snapshot(tmp_path, monkeypatch
     assert run(a, "again.json")["quality_restored"] == []
 
 
+@pytest.mark.parametrize(
+    "mode", ["same", "no_summary", "replaced", "incomplete", "marker_denied"]
+)
+def test_report_write_error_keeps_only_spent_local_attempts(tmp_path, monkeypatch, mode):
+    from ai_backend.collection import rental_backfill as rb
+
+    now, plan = backfill_plan()
+    base, first, second = rb.variants(plan[0][0])
+    raw = tmp_path / "raw"
+    receipts = tmp_path / "states"
+    args = ("rental_history", now, raw, set(), plan)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    assert realtime.collect_plan(*args, receipts=receipts)
+    summary = None if mode == "no_summary" else tmp_path / "failed.json"
+
+    def offline(*_):
+        raise SourceError("offline")
+
+    def deny_report(*_):
+        raise PermissionError("report denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(realtime, "_save_failure_report", deny_report)
+        patch.setattr(trips, "fetch", offline)
+        if mode == "incomplete":
+            patch.delenv("SEOUL_API_KEY")
+        if mode == "marker_denied":
+            patch.setattr(rb, "write_local_marker", deny_report)
+        with pytest.raises(PermissionError, match="report denied") as error:
+            realtime.collect_plan(
+                *args, summary, receipts=receipts, sleep=lambda _: None
+            )
+    if mode == "marker_denied":
+        assert first in error.value.__notes__[0]
+    if summary is not None:
+        info = json.loads(summary.read_bytes())
+        assert info["failed"][0]["key"] == first
+        assert (first in info["failed_versions"]) == (mode != "incomplete")
+    # 보고서 없이 공유용 상태를 게시하거나 원본 품질을 확인 처리하지 않는다.
+    assert not list(receipts.rglob("*.json"))
+    if mode == "replaced":
+        monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None, None]))
+        replace_snapshot(raw / base, plan[0][1], now)
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride()]))
+    retry = tmp_path / "next.json"
+    assert realtime.collect_plan(*args, retry, receipts=receipts)
+    expected = second if mode in {"same", "no_summary"} else first
+    assert (raw / expected).is_file()
+    assert json.loads(retry.read_bytes())["quality_restored"] == [base]
+
+
 @pytest.mark.parametrize("stop_after", ["report", "summary"])
 def test_failed_slot_recovered_after_report_before_marker(tmp_path, monkeypatch, stop_after):
     from ai_backend.collection import rental_backfill

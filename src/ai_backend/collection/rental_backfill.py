@@ -335,14 +335,18 @@ def confirmed_receipts(root, summary):
     return sorted(staged & allowed)
 
 
+def write_local_marker(root, key, state, output, digest):
+    local = local_marker(root, output, marker(key, state), digest)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    local.touch()
+
+
 def write_marker(root, key, state, output=None, digest=None):
     path = root / marker(key, state)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"state": state}), encoding="utf8")
     if output is not None and digest:
-        local = local_marker(root, output, marker(key, state), digest)
-        local.parent.mkdir(parents=True, exist_ok=True)
-        local.touch()
+        write_local_marker(root, key, state, output, digest)
 
 
 def retry_plan(planned, existing):

@@ -418,6 +418,19 @@ def collect_plan(
         try:
             if failed or deferred:
                 _save_failure_report(output, kind, now, payload)
+        except OSError as report_error:
+            # 복구용 보고서가 없으면 소진된 번호만 판본별로 남긴다.
+            # 요약 저장 전이며 Drive 게시용 상태와 품질 확인 표시는 만들지 않는다.
+            for key, digest in summary["failed_versions"].items():
+                try:
+                    rental_backfill.write_local_marker(
+                        receipts, key, "failed", output, digest
+                    )
+                except OSError as marker_error:
+                    report_error.add_note(
+                        f"{key} 보완 횟수도 저장하지 못했습니다. {marker_error}"
+                    )
+            raise
         finally:
             # 모든 행이 무효면 원본이 없다. 보고서 쓰기가 실패해도 집계는 남기고
             # 예외를 전파해 아래의 완료 상태가 잘못 기록되지 않도록 한다.
