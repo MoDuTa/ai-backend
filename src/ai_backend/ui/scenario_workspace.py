@@ -7,13 +7,14 @@ from threading import Lock
 from nicegui import run, ui
 
 from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
-from ai_backend.rebalancing.evaluation.recording import saved_options
+from ai_backend.rebalancing.evaluation.recording import read_diagnostics, saved_options
 from ai_backend.rebalancing.evaluation.scenarios import regional_presets
 from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
 from ai_backend.rebalancing.regions import get_region
 from ai_backend.training.model_catalog import list_model_runs, model_labels
 
 from . import rl_runs, rl_training
+from .policy_diagnostics import show_diagnostics
 
 SLOTS = Lock()
 LABELS = {
@@ -108,6 +109,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
         model.set_options({}, value=None)
         policy.set_options({}, value=None)
         status.set_text("")
+        diagnostics.clear()
 
     def tick():
         try:
@@ -205,6 +207,21 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             options, value=policy.value if policy.value in options else None
         )
 
+    async def inspect_result():
+        selected, current = saved.value, revision
+        if not selected or busy:
+            return
+        diagnostics.clear()
+        try:
+            values = await run.io_bound(read_diagnostics, selected, region)
+            if selected == saved.value and current == revision:
+                diagnostics.clear()
+                with diagnostics:
+                    show_diagnostics(*values)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if selected == saved.value and current == revision:
+                status.set_text(f"진단 조회 실패 · {exc}")
+
     async def open_result():
         if saved.value and not busy:
             await open_saved(saved.value)
@@ -266,6 +283,11 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
         with ui.row().classes("items-center w-full"):
             saved = ui.select({}, label="이 PC의 검증 기록").classes("flex-1 min-w-64")
             play = ui.button("저장 결과 재생", icon="map", on_click=open_result)
+            ui.button(
+                "적용률·예산 진단", icon="analytics", on_click=inspect_result
+            ).bind_enabled_from(saved, "value", bool)
+        diagnostics = ui.column().classes("w-full gap-2")
+        saved.on_value_change(lambda: diagnostics.clear())
         note = ui.label().classes("subtle")
         ui.label(
             "저장된 결과는 Drive 연결 없이 하루 재생 지도에서 열립니다. 새 검증은 기존 결과를 덮어쓰지 않습니다."

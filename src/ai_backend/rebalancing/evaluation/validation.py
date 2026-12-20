@@ -15,6 +15,7 @@ from ..policies import ForecastMileage, NoMileage
 from ..regions import SEOUL, get_region
 from ..version import code_hash
 from .day import run_day
+from .diagnostics import PolicyDiagnostics
 from .dispatch import mock_network
 from .holdout import check_unused
 from .recording import Recorder, publish, root
@@ -177,14 +178,21 @@ def validate_day(
             stage / "timeline.jsonl.gz", "wt", encoding="utf-8", compresslevel=2
         ) as stream:
             recorder = Recorder(stream, data, fleet)
+            diagnostics = PolicyDiagnostics()
+
+            def collect(step):
+                diagnostics.collect(step)
+                recorder(step)
+
             progress(f"{area.label} 전역 검증 0/144")
             report = run_day(
                 engine,
                 mock=False,
                 include_stations=True,
-                on_step=recorder,
+                on_step=collect,
                 progress=lambda n: progress(f"{area.label} 전역 검증 {n}/144"),
             )
+        report["policy_diagnostics"] = diagnostics.report()
         report["scenario"] = settings.label
         report["issues"] = {
             k: v for k, v in data.issues.items() if k != "missing_center"

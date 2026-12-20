@@ -164,6 +164,15 @@ def _station_row(station: StationState, obs: PolicyInput) -> tuple:
     )
 
 
+def center_features(center):
+    return (
+        center.active_trucks,
+        center.bikes_on_trucks,
+        center.damaged_on_trucks,
+        center.free_slots,
+    )
+
+
 def inactive_reason(
     station: StationState, obs: PolicyInput, ready: set[str]
 ) -> str | None:
@@ -225,12 +234,7 @@ def encode_observation(
     budget = observation.budget
     ready = set()
     for center in snapshot.centers:
-        trucks = (
-            center.active_trucks,
-            center.bikes_on_trucks,
-            center.damaged_on_trucks,
-            center.free_slots,
-        )
+        trucks = center_features(center)
         if None in trucks:
             continue
         # 모든 센터가 같은 잔여율을 본다. 미제공(0, 0)과 소진(0, 1)을 구분한다.

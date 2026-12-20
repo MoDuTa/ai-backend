@@ -112,6 +112,13 @@ def test_local_day_and_replay_are_scoped(city, tmp_path):
     assert list(recording.saved_options(CITY)[0]) == [key]
     meta = recording.read_manifest(key, CITY)
     assert meta["region"] == CITY and meta["forecast"]["version"] == "test-average"
+    summary, budget = recording.read_diagnostics(key, CITY)
+    assert len(summary["intervals"]) == 144
+    assert summary["slots"] == 2 * 144
+    assert sum(r["active"] for r in summary["by_center"].values()) == summary["active"]
+    assert summary["slots"] == summary["active"] + sum(summary["inactive"].values())
+    assert budget["closing_remaining"] == budget["limit"]
+    assert summary["intervals"][-1]["at"] == "23:50"
     payload = recording.replay(key, CITY)
     assert payload["region"] == CITY and len(payload["stations"]) == 2
     # 같은 ID 폴더를 다른 지역에 복사해도 목록·직접 조회 모두 거부한다.

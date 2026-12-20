@@ -57,6 +57,16 @@ def read_manifest(key, region=SEOUL):
     return meta
 
 
+def read_diagnostics(key, region=SEOUL):
+    """지도 전체를 풀지 않고 검증 당시의 집계만 읽는다."""
+    meta = read_manifest(key, region)
+    raw = (root(region) / key / "report.json").read_bytes()
+    if sha256(raw).hexdigest() != meta["files"]["report.json"]:
+        raise ValueError("진단 보고서의 체크섬이 다릅니다.")
+    report = json.loads(raw)
+    return report.get("policy_diagnostics"), report["mileage"]["budget"]
+
+
 def _return_label(meta):
     limit = meta["signature"].get("return_limit", "100%")
     return "반납 상한 없음" if limit == "unlimited" else f"반납 상한 {limit}"
