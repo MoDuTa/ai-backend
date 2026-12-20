@@ -719,6 +719,36 @@ def test_restore_existing_warning_after_report_failure(tmp_path, monkeypatch):
     assert json.loads(summary.read_bytes())["duplicate_rows"] == 1
 
 
+@pytest.mark.parametrize("with_prior", [False, True])
+def test_remote_listing_without_copy_keeps_coverage_and_reports_unknown_quality(
+    tmp_path, monkeypatch, with_prior
+):
+    from ai_backend.collection.public_status import public_run
+    from ai_backend.collection.rental_backfill import marker
+
+    plan = list(trips.rental_tasks(HOUR))[:2]
+    unknown, reported = (key for key, _ in plan)
+    existing = {unknown, reported, marker(reported, "reported"), "unrelated.json.gz"}
+    monkeypatch.setattr(trips, "fetch", lambda *_: pytest.fail("already collected"))
+    summary = tmp_path / "summary.json"
+    assert realtime.collect_plan(
+        "rental_history", HOUR, tmp_path / "raw", existing, plan, summary,
+        prior=tmp_path / "missing" if with_prior else None,
+    )
+    info = json.loads(summary.read_bytes())
+    assert info["quality_unavailable"] == [unknown]
+    assert info["recent_files"] == 2 and info["written"] == 0
+    assert not info["quality_restored"] and not info["rental_quality"]
+    public = public_run(
+        {"started_at": HOUR.isoformat(), "run": "123-1", "collection_summary": info},
+        "rental_history",
+        HOUR.date(),
+    )
+    assert public["collection_summary"]["quality_unavailable"] == 1
+    assert unknown not in json.dumps(public)
+    assert not (tmp_path / "raw.receipts").exists()
+
+
 def test_partial_prior_download_restores_available_quality_and_collects_new_hour(
     tmp_path, monkeypatch
 ):

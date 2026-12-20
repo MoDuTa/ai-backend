@@ -228,7 +228,9 @@ def restore(planned, existing, output, receipts, prior, day):
         path = output / key
         if not path.is_file():
             if prior is None:
-                continue  # 경로 목록만 받은 호출자는 원격 원본을 열 수 없다.
+                # 경로로 확보 여부는 알 수 있지만 품질은 원본 없이는 확인할 수 없다.
+                unavailable.append(key)
+                continue
             path = prior / key
         try:
             with path.open("rb") as raw:
