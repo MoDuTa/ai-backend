@@ -50,6 +50,7 @@ from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context,
 )
+from ai_backend.training.experiment_metadata import experiment_metadata
 from ai_backend.training.feature_selection import training_groups
 from ai_backend.training.lightgbm_adapter import fit_lightgbm_regressor
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
@@ -441,6 +442,7 @@ def train_model_c(
     run_description: str | None = None,
     expected_datasets: dict[str, str] | None = None,
     training_features: tuple[str, ...] | None = None,
+    workflow_experiment: dict | None = None,
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
     tuning_validation_months: tuple[str, ...] = (),
@@ -451,8 +453,17 @@ def train_model_c(
     training_region(region)
     groups = training_groups(training_features, region)
     selection_record = {"training_features": list(groups)} if groups is not None else {}
-    if groups is not None and tuning_origin is not None:
-        raise ValueError("기존 Optuna 설정의 피처 구성을 변경할 수 없습니다.")
+    link = experiment_metadata(workflow_experiment)
+    if tuning_origin is not None and (
+        tuning_origin.get("training_features")
+        != selection_record.get("training_features")
+        or (
+            link
+            and tuning_origin.get("workflow_experiment", workflow_experiment)
+            != workflow_experiment
+        )
+    ):
+        raise ValueError("원본 Optuna Study와 학습 피처 또는 실험 그룹이 다릅니다.")
     models_dir = regional_output(models_dir, region)
     dataset_dir = model_dataset_dir(dataset_dir, region, inventory_dir, rental_dir)
     horizon = horizon or PredictionHorizon(selection.max_minutes)
@@ -542,6 +553,7 @@ def train_model_c(
                     params,
                     run_title=title,
                     run_description=description,
+                    experiment={**link, **selection_record, "region": region},
                 )
             )
         if tracking is not None:
@@ -608,6 +620,10 @@ def train_model_c(
                 source_data = tuning_origin.get("datasets", [])
                 if (
                     tuning_origin.get("max_minutes", 60) != horizon.max_minutes
+                    or (
+                        groups is not None
+                        and tuning_origin.get("feature_columns") != list(data.columns)
+                    )
                     or any(
                         tuning_origin.get(key) != value
                         for key, value in context.items()
@@ -698,6 +714,7 @@ def train_model_c(
                 or bool(source_study and source_study.get("local_only"))
             )
             manifest = {
+                **link,
                 "local_only": local_only,
                 "schema_version": 1,
                 "run_id": run_id,
@@ -800,6 +817,7 @@ def train_model_c(
             # Commit the exact, portable Study revision atomically with its local model.
             save_model_study(saved, tuning_origin, source_study)
         metrics = {
+            **link,
             "run_id": run_id,
             "region": region,
             "profile": selection.profile,
@@ -882,12 +900,23 @@ def load_reports(models_dir: Path, *, region: str = SEOUL) -> dict[str, dict]:
 def load_refit_settings(
     path: Path, *, region: str = SEOUL
 ) -> tuple[dict, tuple[str, ...], bool]:
-    """Read plain algorithm settings or a recommendation copied from the dashboard."""
+    """기존 설정 파일의 세 항목 반환 형식을 유지한다."""
+    settings, months, local_only, groups = load_refit_config(path, region=region)
+    if groups is not None:
+        raise ValueError("선택 피처가 포함된 추천 설정은 load_refit_config로 읽으세요.")
+    return settings, months, local_only
+
+
+def load_refit_config(
+    path: Path, *, region: str = SEOUL
+) -> tuple[dict, tuple[str, ...], bool, tuple[str, ...] | None]:
+    """복사한 추천 설정의 피처와 튜닝 검증 기간을 함께 읽는다."""
     payload = load_training_settings(path)
     if "training_settings" not in payload and "tuning_validation_months" not in payload:
-        return payload, (), False
+        return payload, (), False, None
     if payload.pop("region", SEOUL) != region:
         raise ValueError("추천 설정과 학습 지역이 다릅니다.")
+    groups = training_groups(payload.pop("training_features", None), region)
     local_only = payload.pop("local_only", False)
     if type(local_only) is not bool:
         raise ValueError("추천 설정의 local_only는 불리언이어야 합니다.")
@@ -901,7 +930,7 @@ def load_refit_settings(
     months = parse_months(payload["tuning_validation_months"])
     if not months:
         raise ValueError("추천 설정의 튜닝 검증 월이 비어 있습니다.")
-    return payload["training_settings"], months, local_only
+    return payload["training_settings"], months, local_only, groups
 
 
 def main() -> None:
@@ -958,10 +987,10 @@ def main() -> None:
     )
     drive_root = storage_settings.drive_root(args.drive_root)
     try:
-        settings, study_months, tuning_local_only = (
-            load_refit_settings(args.settings, region=args.region)
+        settings, study_months, tuning_local_only, groups = (
+            load_refit_config(args.settings, region=args.region)
             if args.settings
-            else (None, (), False)
+            else (None, (), False, None)
         )
         output = train_model_c(
             args.dataset_dir,
@@ -979,6 +1008,7 @@ def main() -> None:
             selection_metric=args.selection_metric,
             settings=settings,
             tuning_validation_months=study_months,
+            training_features=groups,
             tuning_local_only=tuning_local_only,
             progress=lambda event: print(event.message, flush=True),
             share_drive=drive_root,

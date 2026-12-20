@@ -398,6 +398,8 @@ class TuningWorkspace:
                 "sampler": saved["sampler"],
                 "seed": saved["seed"],
                 "timeout_seconds": saved.get("timeout_seconds"),
+                "training_features": saved.get("training_features"),
+                "workflow_experiment": saved.get("workflow_experiment"),
             }
             self.panel.update(saved, active=True)
         else:

@@ -43,6 +43,7 @@ from ai_backend.flows.feature_experiments import (
     FEATURE_MODES,
     enqueue_feature_experiments,
     plan_feature_experiments,
+    plan_summary,
 )
 from ai_backend.flows.monthly_pipeline import verified_dataset_id
 from ai_backend.flows.workflow_queue import WorkflowQueue
@@ -432,7 +433,12 @@ def checked_model(
         or request.selection_metric != run.manifest.get("selection_metric", "mae")
         or run.manifest.get("max_minutes", 60) != request.max_minutes
         or run.profile != request.profile
-        or run.manifest.get("training_features") != request.to_record().get("training_features")
+        or run.manifest.get("training_features")
+        != request.to_record().get("training_features")
+        or (
+            "workflow_experiment" in run.manifest
+            and run.manifest["workflow_experiment"] != job.experiment_link
+        )
         or run.training_months != training
         or run.validation_months != validation
         or run.manifest.get("run_id") != job.model_id
@@ -492,8 +498,12 @@ def train_workflow_model(
                 request.max_minutes,
             ),
             region=request.region,
-            inventory_dir=input_path(drive, INVENTORY_COUNTS) if request.region == SEOUL else None,
-            rental_dir=input_path(drive, RENTAL_COUNTS) if request.region == SEOUL else None,
+            inventory_dir=input_path(drive, INVENTORY_COUNTS)
+            if request.region == SEOUL
+            else None,
+            rental_dir=input_path(drive, RENTAL_COUNTS)
+            if request.region == SEOUL
+            else None,
             rounds=request.rounds,
             settings=request.settings,
             algorithm=request.algorithm,
@@ -509,6 +519,7 @@ def train_workflow_model(
             validation_dir=job.path.parent / "validation",
             expected_datasets=datasets,
             training_features=request.training_features,
+            workflow_experiment=job.experiment_link,
             require_tracking=True,
             tuning_origin=origin,
             source_study=source_study,
@@ -777,6 +788,8 @@ def tune_workflow_settings(
                 study_name=study_name,
                 resume=resume,
                 workflow_job=job,
+                training_features=request.training_features,
+                workflow_experiment=job.experiment_link,
                 n_trials=request.tuning_trials,
                 selection_metric=request.selection_metric,
                 tracking_dir=Path(request.tracking),
@@ -788,6 +801,15 @@ def tune_workflow_settings(
             origin = trial_origin(report, number)
 
         context.check(report)
+        if (
+            report.get("training_features")
+            != request.to_record().get("training_features")
+            or report.get("workflow_experiment", job.experiment_link)
+            != job.experiment_link
+        ):
+            raise ValueError(
+                "추천 Study와 워크플로우의 학습 피처 또는 실험 그룹이 다릅니다."
+            )
         # Persist selection *before* Drive I/O; retrying a publish never reruns Optuna.
         job.update_step(
             "tune",
@@ -1143,9 +1165,7 @@ def main() -> None:
                     vary=tuple(args.vary_features) if args.vary_features else None,
                     **metadata,
                 )
-                print(
-                    f"실험 {len(plans)}개 · 모델 {len(plans) * request.horizon.model_count}개"
-                )
+                print(plan_summary(request, len(plans)))
                 for plan in plans:
                     keys = ", ".join(plan.spec.request.training_features or ())
                     print(f"{plan.spec.title} · {keys or '기본 열만'}")

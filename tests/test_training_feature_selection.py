@@ -64,8 +64,10 @@ def test_invalid_selection_fails_before_enqueue(request_args, groups):
 def test_group_validation_uses_region_and_complete_manifest(request_args):
     with pytest.raises(ValueError, match="지원하지 않는"):
         training_groups(("profile_avg",), "seoul")
-    with pytest.raises(ValueError, match="Optuna"):
-        replace(request_args, training_features=(), tuning_trials=2)
+    assert (
+        replace(request_args, training_features=(), tuning_trials=2).training_features
+        == ()
+    )
     manifest = {"feature_groups": ["weather"]}
     with pytest.raises(ValueError, match="2024-05.*누락"):
         training_columns(

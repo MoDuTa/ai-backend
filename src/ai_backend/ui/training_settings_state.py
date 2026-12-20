@@ -18,6 +18,7 @@ class CopiedSettings(NamedTuple):
     version: str
     validation_months: tuple[str, ...]
     local_only: bool
+    training_features: tuple[str, ...] | None = None
 
 
 def _number_input(value: object, rule: NumericSetting) -> object:
@@ -186,6 +187,13 @@ class TrainingSettingsState:
     def copied_model(self) -> CopiedSettings | None:
         return self._copied.get(self.algorithm) if self.mode == "custom" else None
 
+    @property
+    def training_features(self) -> tuple[str, ...] | None:
+        if recommendation := self.recommendation:
+            groups = recommendation[0].get("training_features")
+            return tuple(groups) if groups is not None else None
+        return self.copied_model.training_features if self.copied_model else None
+
     def load_model(self, item) -> None:
         """실제 적용값만 편집하고 원본의 평가 기간과 공유 제한은 보존한다."""
         values = item.manifest.get("training_settings")
@@ -199,6 +207,7 @@ class TrainingSettingsState:
             item.version,
             months,
             run_local_only(item.manifest) or local_profile(item.profile),
+            getattr(item, "training_features", None),
         )
 
     def load_trial(

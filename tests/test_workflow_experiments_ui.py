@@ -77,7 +77,14 @@ def test_preview_enqueue_cancel_and_run_in_order(tmp_path, monkeypatch, region):
     async def check():
         async with user_simulation(page) as user:
             await configure(user)
-            assert not field(user, "tune").enabled
+            assert field(user, "tune").enabled
+            user.find(marker="workflow-tune").click()
+            user.find(marker="workflow-preview").click()
+            await user.should_see(
+                "탐색 최대 120회 + 최종 모델 24개 · 최대 144회 학습", retries=50
+            )
+            user.find(marker="workflow-tune").click()
+            await user.should_not_see(marker="workflow-enqueue")
             await user.should_not_see(kind=ui.button, content="워크플로우 실행")
             await user.should_see("고정 피처 · 월")
             user.find(marker="workflow-preview").click()
@@ -160,7 +167,7 @@ def test_subset_single_and_input_invalidation(tmp_path, monkeypatch):
             with user:
                 field(user, "feature-mode").set_value("single")
             user.find(marker="workflow-tune").click()
-            assert not field(user, "feature-mode").enabled
+            assert field(user, "feature-mode").enabled
 
     asyncio.run(check())
 

@@ -20,12 +20,22 @@ FEATURE_MODES = ("drop-one", "add-one", "all")
 MAX_EXPERIMENTS = 64
 
 
+def plan_summary(request: WorkflowRequest, count: int) -> str:
+    final = request.horizon.model_count * count
+    if request.tuning_trials is None:
+        return f"실험 {count}개 · 모델 {final}개"
+    trials = request.tuning_trials * count
+    return (
+        f"실험 {count}개 · 조합별 {request.tuning_trials} Trial · "
+        f"탐색 최대 {trials * request.horizon.model_count}회 + 최종 모델 {final}개 · "
+        f"최대 {final * (request.tuning_trials + 1)}회 학습"
+    )
+
+
 def _variants(request: WorkflowRequest, mode: str, vary: tuple[str, ...] | None):
     """기준 조합을 먼저 내보낸다. 후보가 아닌 피처는 모든 실험에 고정한다."""
     if mode not in FEATURE_MODES:
         raise ValueError("피처 조합 방식을 확인하세요.")
-    if request.tuning_trials is not None or request.tuning_space is not None:
-        raise ValueError("피처 조합 실험과 Optuna 탐색은 함께 실행할 수 없습니다.")
     available = training_groups(request.features, request.region)
     pool = available if request.training_features is None else request.training_features
     candidates = pool if vary is None else training_groups(vary, request.region, pool)

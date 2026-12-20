@@ -1,7 +1,9 @@
 """한 월별 학습셋에서 피처 묶음만 바꾸는 실험 생성·등록 검증."""
 
+import json
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from prefect.testing.utilities import prefect_test_harness
@@ -16,6 +18,13 @@ from ai_backend.flows.workflow_queue import WorkflowQueue
 from ai_backend.flows.workflow_runner import QueueResult, run_queue
 from ai_backend.flows.workflow_state import WorkflowRecord, WorkflowRequest
 from ai_backend.training.model_catalog import read_model_run
+from ai_backend.training.run_history import (
+    EXPERIMENT,
+    import_run,
+    read_run_export,
+    tracking_client,
+)
+from ai_backend.training.study_sharing import read_shared_study
 
 
 @pytest.fixture
@@ -213,13 +222,14 @@ def test_reject_mixed_duplicate_or_repeated_group_before_write(tmp_path, base):
     assert queue.entries() == saved
 
 
-def test_tuning_and_explicit_empty_selection_cannot_launch_combinations(tmp_path, base):
+def test_tuning_uses_independent_studies_and_rejects_empty_combinations(tmp_path, base):
     root = tmp_path / "jobs"
     trial = replace(
         base, training_features=None, settings=None, rounds=None, tuning_trials=3
     )
-    with pytest.raises(ValueError, match="Optuna"):
-        plan_feature_experiments(root, trial, mode="all")
+    plans = plan_feature_experiments(root, trial, mode="all", vary=("month",))
+    assert len(plans) == 2 and all(p.spec.request.tuning_trials == 3 for p in plans)
+    assert plans[0].job.id != plans[1].job.id
     with pytest.raises(ValueError, match="한 개 이상"):
         plan_feature_experiments(
             root, replace(base, training_features=()), mode="add-one"
@@ -227,7 +237,10 @@ def test_tuning_and_explicit_empty_selection_cannot_launch_combinations(tmp_path
     assert not root.exists()
 
 
-def test_prefect_runs_generated_variants_on_one_dataset(tmp_path, base, monkeypatch):
+@pytest.mark.parametrize("tuned", [True, False])
+def test_prefect_runs_generated_variants_on_one_dataset(
+    tmp_path, base, monkeypatch, tuned
+):
     monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
     drive = tmp_path / "drive"
     write_workflow_inputs(drive)
@@ -242,6 +255,17 @@ def test_prefect_runs_generated_variants_on_one_dataset(tmp_path, base, monkeypa
         end="2024-06",
         max_minutes=30,
     )
+    if tuned:
+        request = replace(
+            request,
+            settings=None,
+            rounds=None,
+            tuning_trials=1,
+            tuning_space={
+                "ranges": {"rounds": [1, 2]},
+                "fixed_settings": {"num_threads": 1},
+            },
+        )
     queue = WorkflowQueue(tmp_path / "jobs")
     plans = plan_feature_experiments(queue.root, request, mode="all", vary=("season",))
     enqueue_feature_experiments(queue, plans)
@@ -253,3 +277,47 @@ def test_prefect_runs_generated_variants_on_one_dataset(tmp_path, base, monkeypa
     assert runs[1].training_features == ("month", "season")
     assert "season" not in runs[0].columns and "season" in runs[1].columns
     assert all("is_weekend" not in run.columns for run in runs)
+    tracking = tracking_client(Path(request.tracking))
+    experiment = tracking.get_experiment_by_name(EXPERIMENT)
+    history = tracking.search_runs([experiment.experiment_id])
+    studies = set()
+    for plan, model in zip(plans, runs, strict=True):
+        link = plan.job.experiment_link
+        assert model.manifest["workflow_experiment"] == link
+        shared = (
+            request.horizon.model_root(drive) / request.algorithm / plan.job.model_id
+        )
+        tags = read_run_export(shared)["tags"]
+        matching = [
+            r.data.tags
+            for r in history
+            if r.data.tags.get("moduta.experiment_id") == link["experiment_id"]
+        ]
+        assert {r["moduta.run_kind"] for r in matching} == (
+            {"training", "tuning_study", "tuning_trial"} if tuned else {"training"}
+        )
+        restored = import_run(shared, tmp_path / "pc2")
+        restored_tags = tracking_client(tmp_path / "pc2").get_run(restored).data.tags
+        for saved in [*matching, tags, restored_tags]:
+            assert saved["moduta.group_id"] == link["group_id"]
+            assert saved["moduta.experiment_id"] == link["experiment_id"]
+            assert json.loads(saved["moduta.training_features"]) == list(
+                model.training_features
+            )
+        if tuned:
+            origin = model.manifest["tuning_origin"]
+            study = read_shared_study(
+                drive, origin["study_uuid"], origin["share_digest"]
+            )
+            studies.add(study["study_uuid"])
+            for data in (study, origin):
+                assert data["training_features"] == list(model.training_features)
+                assert data["feature_columns"] == list(model.columns)
+                assert data["workflow_experiment"] == link
+    assert len(studies) == (2 if tuned else 0)
+    metrics = shared / "artifacts/metrics.json"
+    wrong = json.loads(metrics.read_bytes())
+    wrong["workflow_experiment"]["group_id"] = "other"
+    metrics.write_text(json.dumps(wrong))
+    with pytest.raises(ValueError, match="실험 그룹"):
+        import_run(shared, tmp_path / "pc2")

@@ -24,6 +24,8 @@ from ai_backend.features.regions import DAEJEON, SEOUL
 from ai_backend.local_job import local_job
 from ai_backend.training.daejeon_policy import metadata as policy_metadata
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
+from ai_backend.training.experiment_metadata import experiment_metadata
+from ai_backend.training.feature_selection import training_groups
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
     normalize_selection_metric,
@@ -106,6 +108,8 @@ def tune_model_c(
     study_name: str | None = None,
     resume: bool = False,
     expected_datasets: dict[str, str] | None = None,
+    training_features: tuple[str, ...] | None = None,
+    workflow_experiment: dict | None = None,
     stop_requested: Callable[[], bool] | None = None,
     on_study_ready: Callable[[optuna.Study], None] | None = None,
     on_trial_end: Callable[[optuna.Study, optuna.trial.FrozenTrial], None]
@@ -138,6 +142,7 @@ def tune_model_c(
         f"탐색 계획 · {n_trials} Trial × 모델 {bundle_size}개 = 최대 {n_trials * bundle_size}회 학습 · 최종 설정 재학습 시 별도 {bundle_size}회"
     )
     schema = training_schema(space.algorithm)
+    groups = training_groups(training_features, region)
     with prepare_model_c_data(
         dataset_dir,
         selection.profile,
@@ -148,6 +153,7 @@ def tune_model_c(
         threads=space.fixed_settings[schema.thread_key],
         progress=lambda month: notify(f"{month} 입력 준비"),
         expected_datasets=expected_datasets,
+        training_features=groups,
         horizon=horizon,
     ) as data:
         for label, counts in (
@@ -162,6 +168,15 @@ def tune_model_c(
                 )
 
         metadata = {
+            **experiment_metadata(workflow_experiment),
+            **(
+                {
+                    "training_features": list(groups),
+                    "feature_columns": list(data.columns),
+                }
+                if groups is not None
+                else {}
+            ),
             **({"local_only": True} if data.local_only else {}),
             "region": region,
             "profile": selection.profile,
@@ -313,6 +328,11 @@ def main() -> None:
     tracking = parser.add_mutually_exclusive_group()
     tracking.add_argument("--tracking-dir", type=Path, default=local_tracking_dir())
     tracking.add_argument("--no-mlflow", action="store_true")
+    parser.add_argument(
+        "--training-features",
+        nargs="*",
+        help="학습 피처 묶음 ID. 값 없이 지정하면 기본 열만 사용",
+    )
     parser.add_argument("--dataset-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument("--profile")
     parser.add_argument("--train-months", nargs="+")
@@ -382,6 +402,10 @@ def main() -> None:
                 selection,
                 tuning_space_from_config(algorithm, options),
                 region=context.region,
+                training_features=args.training_features
+                if args.training_features is not None
+                else saved.get("training_features"),
+                workflow_experiment=saved.get("workflow_experiment"),
                 storage_dir=args.storage_dir,
                 study_name=name,
                 resume=bool(args.resume),

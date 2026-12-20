@@ -109,7 +109,7 @@ class WorkflowComparison:
                     ui.select(EVALUATION_METRICS, value="mae", label="순위 지표")
                     .classes("w-32")
                     .props("outlined dense")
-                    .mark("comparison-metric")
+                    .mark("workflow-comparison-metric")
                 )
                 self.baseline = (
                     ui.select({}, label="기준 실험")

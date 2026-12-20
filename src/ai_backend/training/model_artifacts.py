@@ -81,6 +81,7 @@ def fit_identity(manifest: dict) -> str:
     """실행자·표시 정보와 무관하게 학습 입력, 데이터 버전, 권한이 같아야 한다."""
     labels = {
         "run_id",
+        "workflow_experiment",
         "run_title",
         "run_description",
         "created_at_kst",

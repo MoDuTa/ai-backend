@@ -377,6 +377,7 @@ def evaluate_saved_model(
             },
             model_run_id=run.version,
             model_identity=identity,
+            experiment=run.manifest,
         )
         if record_to is not None
         else nullcontext()

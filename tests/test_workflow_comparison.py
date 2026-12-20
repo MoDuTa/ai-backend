@@ -200,7 +200,7 @@ def test_nicegui_comparison_uses_only_current_region_and_switches_metric(
                 region == "seoul"
             )
             with user:
-                element("comparison-metric").set_value("mse")
+                element("workflow-comparison-metric").set_value("mse")
                 element("comparison-baseline").set_value(jobs[2].id)
             rows = element("experiment-scores").rows
             assert rows[0]["id"] == jobs[0].id and rows[0]["gain"] == "+25.00%"

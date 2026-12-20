@@ -11,6 +11,7 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param, RunT
 from optuna import Study
 from optuna.trial import FrozenTrial, TrialState
 
+from ai_backend.training.experiment_metadata import experiment_tags
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import (
     CONTEXT_TAG,
@@ -76,7 +77,11 @@ class TuningTracking:
         identity = attrs["study_uuid"]
         query = f"tags.`{STUDY_UUID}` = '{identity}' AND tags.`{RUN_KIND_TAG}` = 'tuning_study'"
         existing = self.client.search_runs([self.experiment], query, max_results=1)
-        tags = {STUDY_ID: study.study_name, STUDY_UUID: identity}
+        tags = {
+            STUDY_ID: study.study_name,
+            STUDY_UUID: identity,
+            **experiment_tags(attrs),
+        }
         if self.operator.id:
             tags.update(
                 {OPERATOR_TAG: self.operator.id, "mlflow.user": self.operator.id}

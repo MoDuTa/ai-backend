@@ -11,6 +11,7 @@ from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
 from ai_backend.flows.feature_experiments import (
     enqueue_feature_experiments,
     plan_feature_experiments,
+    plan_summary,
 )
 from ai_backend.flows.workflow_queue import WorkflowQueue
 from ai_backend.flows.workflow_state import (
@@ -129,9 +130,12 @@ class ExperimentForm:
         self.invalidate()
 
     def mode_changed(self):
-        self.mode.set_enabled(not self.tune.value)
-        self.tune.set_enabled(self.mode.value == "single")
-        self.hint.set_text(HINTS[self.mode.value])
+        notice = (
+            " 조합마다 별도 Study로 탐색하고 추천 설정으로 다시 학습합니다."
+            if self.tune.value and self.comparing
+            else ""
+        )
+        self.hint.set_text(HINTS[self.mode.value] + notice)
         self.pool.set_visibility(self.mode.value != "single")
         self.vary.set_visibility(self.comparing)
         self.fixed.set_visibility(self.comparing)
@@ -196,10 +200,7 @@ class ExperimentForm:
                 return
             self.plans = plans
             self.snapshot = form
-            n = len(plans)
-            self.summary.set_text(
-                f"실험 {n}개 · 모델 {n * form[0].horizon.model_count}개"
-            )
+            self.summary.set_text(plan_summary(form[0], len(plans)))
             self.rows.clear()
             with self.rows:
                 for plan in plans:

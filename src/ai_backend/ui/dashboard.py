@@ -708,6 +708,13 @@ def dashboard(
                     else f" · 사용자 정의 학습 · 튜닝 검증 월 {', '.join(study['validation_months'])}"
                 )
             )
+        selected_groups = settings.training_features
+        if selected_groups is not None:
+            preset_label.set_text(
+                preset_label.text
+                + " · 학습 피처 "
+                + (", ".join(selected_groups) or "필수 입력만")
+            )
         config_json.set_text(
             json.dumps(effective, ensure_ascii=False, indent=2)
             if effective
@@ -864,6 +871,7 @@ def dashboard(
             run_title=title,
             run_description=description,
             resume=restore_models,
+            training_features=settings.training_features,
             tuning_origin=origin,
             tuning_validation_months=study_months,
             tuning_local_only=bool(

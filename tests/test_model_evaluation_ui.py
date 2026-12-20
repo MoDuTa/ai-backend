@@ -192,6 +192,10 @@ def test_independent_evaluation_filters_months_and_runs_selected_metric(
         json.dumps(
             {
                 "run_id": folder.name,
+                "workflow_experiment": {
+                    "experiment_id": "exp-1",
+                    "group_id": "group-check",
+                },
                 "created_at_kst": "2024-04-01T16:00:00+09:00",
                 "profile": "features-base",
                 "algorithm": "lightgbm",
@@ -237,6 +241,11 @@ def test_independent_evaluation_filters_months_and_runs_selected_metric(
             await user.should_see(model.label)
             user.find(kind=ui.button, content=model.label).click()
             await user.should_see("실행 제목 · 2024-04-01")
+            [groups] = user.find(marker="validation-experiment-group").elements
+            assert "group-check" in groups.options
+            with user:
+                groups.set_value("group-check")
+            await user.should_see("실험 그룹 · group-check · exp-1")
             [kind] = user.find(marker="evaluation-kind").elements
             [metric] = user.find(marker="evaluation-metric").elements
             [first] = user.find(kind=ui.select, content="검증 시작 월").elements

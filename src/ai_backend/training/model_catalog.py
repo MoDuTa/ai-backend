@@ -24,6 +24,7 @@ from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context_from_references,
 )
+from ai_backend.training.experiment_metadata import experiment_metadata
 from ai_backend.training.feature_selection import training_columns, training_groups
 from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
 from ai_backend.training.model_c_data import parse_months, read_target_basis
@@ -115,9 +116,14 @@ class ModelRun:
     @property
     def feature_metadata(self) -> dict:
         groups = self.training_features
+        link = experiment_metadata(self.manifest.get("workflow_experiment"))
         if groups is None:
-            return {}
-        return {"training_features": list(groups), "feature_columns": list(self.columns)}
+            return link
+        return {
+            **link,
+            "training_features": list(groups),
+            "feature_columns": list(self.columns),
+        }
 
     def check_features(self, available: tuple[str, ...], month: str, info: dict) -> None:
         """월별 묶음을 다시 해석한다. 실제 예측 열 순서는 항상 모델의 columns를 쓴다."""
@@ -329,6 +335,7 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
         raise ValueError("모델 알고리즘과 파일 형식이 일치하지 않습니다.")
     # 잘못된 선택 기록을 전체 열 모델로 취급해 목록에 노출하지 않는다.
     _saved_groups(manifest)
+    experiment_metadata(manifest.get("workflow_experiment"))
     return ModelRun(
         folder,
         source,
@@ -468,6 +475,8 @@ def read_report(
         report = read_json(path)
         # 지역 정보가 없는 기존 지표는 같은 폴더의 manifest를 따른다.
         manifest = read_json(manifest_path) if manifest_path.is_file() else {}
+        if manifest.get("workflow_experiment") != report.get("workflow_experiment"):
+            return None
         if expected_run_id is not None and any(
             item.get("run_id") != expected_run_id or item.get("profile") != profile
             for item in (report, manifest)

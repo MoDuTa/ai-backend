@@ -110,8 +110,6 @@ class WorkflowRequest:
         PredictionHorizon(self.max_minutes)
         training_region(self.region)
         groups = training_groups(self.training_features, self.region, self.features)
-        if groups is not None and self.tuning_trials is not None:
-            raise ValueError("Optuna 탐색은 현재 학습셋 전체 피처로만 실행할 수 있습니다.")
         object.__setattr__(self, "training_features", groups)
         if self.region == DAEJEON:
             if set(self.features) - DAEJEON_LABELS.keys():
@@ -243,6 +241,11 @@ class WorkflowRecord:
     @property
     def experiment_id(self) -> str:
         return self.id.replace("workflow-", "experiment-", 1)
+
+    @property
+    def experiment_link(self) -> dict[str, str]:
+        spec = self.experiment()
+        return {"experiment_id": spec.experiment_id, "group_id": spec.group_id}
 
     def experiment(self, data: dict | None = None) -> ExperimentSpec:
         """구버전의 단독 실험도 파일을 바꾸지 않고 항상 같은 ID로 조회한다."""
