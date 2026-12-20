@@ -15,7 +15,7 @@ from ai_backend.features.regions import (
     is_regional_source,
     region_root,
 )
-from ai_backend.features.sharing_policy import restricted_file
+from ai_backend.features.sharing_policy import restricted_directory, restricted_file
 
 SUPPORTED_SUFFIXES = {".zip", ".csv", ".parquet", ".xlsx", ".json", ".gz", ".xml"}
 
@@ -67,7 +67,7 @@ class FileIndex:
                 if item.is_dir(follow_symlinks=False):
                     if folder == area and (item.name == "archive" or item.name in NON_DATA_DIRS):
                         continue
-                    if path != root / NATIONWIDE:
+                    if path != root / NATIONWIDE and not restricted_directory(path.relative_to(root)):
                         pending.append(path)
                     continue
                 if path.suffix.lower() not in SUPPORTED_SUFFIXES or not item.is_file(

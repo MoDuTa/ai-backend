@@ -504,3 +504,42 @@ def test_catalog_rechecks_pending_folders_and_registered_files(tmp_path, monkeyp
         assert read() == (False, {other})
     assert read() == (False, {sample, other})
     assert read() == (True, {sample, other})
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_excluded_subtrees_are_not_scanned_but_public_srtm_is_kept(tmp_path, monkeypatch, region):
+    import os
+    from pathlib import Path
+
+    from ai_backend.features.catalog_index import FileIndex
+    from ai_backend.features.sharing_policy import SRTM_TABLES
+
+    area = tmp_path / "regions" / region
+    blocked = {area / "raw" / f"tile.{ext}" for ext in ("img", "dem", "DT0", "dt1", "dt2")}
+    for folder in blocked:
+        folder.mkdir(parents=True)
+        (folder / "points.csv").touch()
+
+    public = {tmp_path / key for key in SRTM_TABLES if region in Path(key).parts}
+    assert public
+    expected = set(public)
+    for table in public:
+        table.parent.mkdir(parents=True)
+        table.touch()
+        receipt = table.with_name("manifest.json")
+        receipt.touch()
+        expected.add(receipt)
+        table.with_name("other.csv").touch()
+        table.parent.parent.joinpath("private.csv").touch()
+
+    scan = os.scandir
+
+    def checked_scan(folder):
+        assert Path(folder) not in blocked
+        return scan(folder)
+
+    monkeypatch.setattr(os, "scandir", checked_scan)
+    index = FileIndex.scan(tmp_path, region)
+    assert set(index.files.values()) == expected
+    assert set(index.discovered) == public
+    assert not index.unreadable_dirs

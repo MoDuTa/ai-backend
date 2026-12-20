@@ -25,6 +25,16 @@ SRTM_TABLES = {
 SRTM_REPORTS = {PurePath(table).with_name("manifest.json").as_posix() for table in SRTM_TABLES}
 
 
+# 공개 표까지 내려가는 경로만 허용한다. 그 안의 파일은 계속 개별 검사한다.
+SRTM_DIRECTORIES = {
+    parent.as_posix() for table in SRTM_TABLES for parent in PurePath(table).parents
+}
+
+
+def restricted_directory(path: PurePath) -> bool:
+    return path.as_posix() not in SRTM_DIRECTORIES and restricted_file(path)
+
+
 def srtm_local_only(paths: tuple[Path, ...]) -> bool:
     """공개 제품의 경로 예외보다 입력에 명시된 공유 제한을 우선합니다."""
     for path in paths:
