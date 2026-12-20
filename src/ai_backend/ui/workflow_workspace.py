@@ -1,6 +1,5 @@
 """Launch, inspect and resume the local Prefect training workflow."""
 
-import re
 from asyncio import shield
 from collections.abc import Awaitable, Callable
 from functools import partial
@@ -12,7 +11,6 @@ from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import profile_label
 from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
-from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
 from ai_backend.flows.training_pipeline import execute_workflow
 from ai_backend.flows.workflow_state import (
     LABELS,
@@ -32,6 +30,7 @@ from ai_backend.training.run_history import (
 from ai_backend.training.training_settings import ALGORITHM_LABELS, training_schema
 from ai_backend.ui.daejeon_policy import policy_picker
 from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
+from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
 
 STATES = {
@@ -63,7 +62,6 @@ def workflow_workspace(
     training_job = training_job if training_job is not None else TrainingJob()
     history_root = regional_output(workflow_dir, region)
     daejeon = region == DAEJEON
-    feature_labels = DAEJEON_LABELS if daejeon else FEATURE_LABELS
     last_record = None
     labels = {}
     feature_request = 0
@@ -78,25 +76,6 @@ def workflow_workspace(
                 ui.label("학습은 2025년 6월까지, 검증은 2025년 7~12월입니다.").classes(
                     "subtle"
                 )
-            training = ui.input(
-                "학습 월",
-                placeholder="2025-05, 2025-06" if daejeon else "2024-01, 2024-02",
-            ).props("outlined dense")
-            with ui.row().classes("w-full gap-2"):
-                start = (
-                    ui.input(
-                        "검증 시작 월", placeholder="2025-07" if daejeon else "2024-03"
-                    )
-                    .props("outlined dense")
-                    .classes("flex-1")
-                )
-                end = (
-                    ui.input(
-                        "검증 종료 월", placeholder="2025-12" if daejeon else "2024-04"
-                    )
-                    .props("outlined dense")
-                    .classes("flex-1")
-                )
             minutes = (
                 ui.select(
                     horizon_options(),
@@ -106,6 +85,23 @@ def workflow_workspace(
                 .props("outlined dense")
                 .mark("workflow-horizon")
             )
+            estimated = ui.checkbox("학습·검증 정답에 추정 0건 포함", value=False)
+            estimated.set_visibility(not daejeon)
+            policy = policy_picker("workflow-target-policy") if daejeon else None
+            if not daejeon:
+                ui.label(
+                    "선택하면 미리 생성한 서울 0건 판정표 v1을 사용합니다."
+                ).classes("subtle")
+            prepare = ui.checkbox(
+                "누락된 10분 집계와 선택한 S-DoT 정제", value=not daejeon
+            )
+            prepare.set_visibility(not daejeon)
+            picker = MonthlySelection(
+                "workflow", get_drive, lambda: region,
+                lambda: PredictionHorizon(minutes.value), estimated, policy, prepare,
+            )
+            minutes.on_value_change(picker.invalidate)
+            ui.separator()
             algorithm = (
                 ui.select(ALGORITHM_LABELS, value="lightgbm", label="학습 알고리즘")
                 .props("outlined dense")
@@ -162,33 +158,6 @@ def workflow_workspace(
                 value="mae",
                 label="워크플로우 검증 지표",
             ).props("outlined dense")
-            with ui.expansion("추가 피처", icon="tune").classes("w-full"):
-                if daejeon:
-                    ui.label(
-                        "평소 이용량 B v2는 정답 정책과 별개입니다. 구간별 평균 12열과 "
-                        "표본 수·추정 0건 비율 10열을 따로 선택할 수 있습니다. "
-                        "60~120분 평균에는 과거 동일 요일·시각의 연속 6칸을 사용합니다."
-                    ).classes("subtle")
-                choices = {
-                    key: ui.checkbox(label) for key, label in feature_labels.items()
-                }
-                custom = (
-                    ui.select({}, value=[], label="등록한 사용자 피처", multiple=True)
-                    .props("outlined dense use-chips")
-                    .classes("w-full")
-                )
-                custom.set_visibility(False)
-            estimated = ui.checkbox("학습·검증 정답에 추정 0건 포함", value=False)
-            estimated.set_visibility(not daejeon)
-            policy = policy_picker("workflow-target-policy") if daejeon else None
-            if not daejeon:
-                ui.label(
-                    "선택하면 미리 생성한 서울 0건 판정표 v1을 사용합니다."
-                ).classes("subtle")
-            prepare = ui.checkbox(
-                "누락된 10분 집계와 선택한 S-DoT 정제", value=not daejeon
-            )
-            prepare.set_visibility(not daejeon)
             with ui.row().classes("w-full items-center gap-2"):
                 start_button = ui.button("워크플로우 실행", icon="play_arrow").props(
                     "unelevated no-caps"
@@ -282,7 +251,7 @@ def workflow_workspace(
     def draw() -> WorkflowRecord | None:
         nonlocal last_record
         occupied = training_job.occupied
-        start_button.set_enabled(not occupied)
+        start_button.set_enabled(not occupied and picker.ready())
         if jobs.value is None:
             clear_record("저장된 실행이 없습니다.")
             return None
@@ -354,21 +323,17 @@ def workflow_workspace(
             feedback.set_text("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
             return
         try:
+            period, features = picker.selection()
             request = WorkflowRequest(
                 str(drive.resolve()),
                 str(output_dir),
                 str(models_dir),
                 str(local_tracking_dir().resolve()),
-                tuple(re.split(r"[\s,]+", training.value.strip()))
-                if training.value.strip()
-                else (),
-                start.value.strip(),
-                end.value.strip(),
-                (
-                    *[key for key, box in choices.items() if box.value],
-                    *(custom.value or []),
-                ),
-                prepare.value,
+                period.training,
+                period.validation[0],
+                period.validation[-1],
+                features,
+                period.prepare,
                 region=region,
                 rounds=None if tune.value else int(rounds.value or 0),
                 operator_id=operator.id,
@@ -377,8 +342,8 @@ def workflow_workspace(
                 max_minutes=minutes.value,
                 tuning_trials=int(trials.value or 0) if tune.value else None,
                 selection_metric=metric.value,
-                include_estimated_zeros=estimated.value,
-                target_policy=policy.value if policy is not None else None,
+                include_estimated_zeros=period.estimated,
+                target_policy=period.policy,
             )
         except (OSError, ValueError) as exc:
             feedback.set_text(str(exc))
@@ -410,24 +375,26 @@ def workflow_workspace(
                 if drive != get_drive():
                     continue
                 if request == feature_request:
+                    picker.invalidate()
                     feedback.set_text(f"피처 목록 확인 실패 · {exc}")
                 return
             if drive == get_drive():
                 break
         if request != feature_request:
             return
-        for key, box in choices.items():
-            box.set_text(aliases.get(key, feature_labels[key]))
+        # 탭을 열 때 시작한 이름 조회가 늦게 끝나도 같은 Drive의 새 검사는 유지한다.
+        if picker.checked is not None and picker.checked.drive != drive:
+            picker.invalidate()
         if (aliases | current) == labels:
             return
         labels = aliases | current
-        custom.set_options(
-            current, value=[key for key in custom.value or [] if key in current]
-        )
-        custom.set_visibility(bool(current))
+        picker.labels = labels
+        if picker.checked is not None:
+            picker.invalidate()
         last_record = None
         draw()
 
+    picker.on_change = lambda: start_button.set_enabled(not training_job.occupied and picker.ready())
     start_button.on_click(start_workflow)
     resume.on_click(resume_workflow)
     jobs.on_value_change(draw)

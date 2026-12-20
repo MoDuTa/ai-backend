@@ -42,6 +42,35 @@ def now() -> datetime:
     return datetime.now(timezone(timedelta(hours=9)))
 
 
+def month_range(start: str, end: str, label: str) -> tuple[str, ...]:
+    """양 끝과 자료가 없는 중간 월까지 모두 포함한다."""
+    if not all(m and MONTH_PATTERN.fullmatch(m) for m in (start, end)):
+        raise ValueError(f"{label} 시작·종료 월을 YYYY-MM 형식으로 선택하세요.")
+    if start > end:
+        raise ValueError(f"{label} 종료 월은 시작 월 이후로 선택하세요.")
+    months = []
+    while start <= end:
+        months.append(start)
+        start = month_end(start).isoformat()[:7]
+    return tuple(months)
+
+
+def workflow_months(
+    training: tuple[str, ...], start: str, end: str, region: str
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """화면의 사전 확인과 CLI·기록 재개가 동일한 기간 규칙을 사용한다."""
+    if not training:
+        raise ValueError("학습할 월을 한 개 이상 입력하세요.")
+    if any(not MONTH_PATTERN.fullmatch(m) for m in (*training, start, end)):
+        raise ValueError("학습·검증 월을 YYYY-MM 형식으로 입력하세요.")
+    training = tuple(sorted(set(training)))
+    available = set(training).union(month_range(start, end, "검증"))
+    validation = validation_months(training, start, end, available)
+    if region == DAEJEON:
+        check_training_periods(training, validation)
+    return training, validation
+
+
 @dataclass(frozen=True)
 class WorkflowRequest:
     drive: str
@@ -137,23 +166,7 @@ class WorkflowRequest:
         return Operator(self.operator_id, self.operator_name)
 
     def months(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
-        if not self.training:
-            raise ValueError("학습할 월을 한 개 이상 입력하세요.")
-        if any(
-            not MONTH_PATTERN.fullmatch(month)
-            for month in (*self.training, self.start, self.end)
-        ):
-            raise ValueError("학습·검증 월을 YYYY-MM 형식으로 입력하세요.")
-        training = tuple(sorted(set(self.training)))
-        available = set(training)
-        current = self.start
-        while current <= self.end:
-            available.add(current)
-            current = month_end(current).isoformat()[:7]
-        validation = validation_months(training, self.start, self.end, available)
-        if self.region == DAEJEON:
-            check_training_periods(training, validation)
-        return training, validation
+        return workflow_months(self.training, self.start, self.end, self.region)
 
 
 @dataclass(frozen=True)

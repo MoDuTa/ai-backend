@@ -734,7 +734,10 @@ def test_workflow_rejects_non_ascii_run_id(tmp_path: Path) -> None:
 @pytest.mark.parametrize("tune", [False, True])
 def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
     drive = tmp_path / "drive"
-    drive.mkdir()
+    write_workflow_inputs(drive)
+    # 4월에도 공개된 기준판이 있어야 두 학습 월 모두에 같은 피처를 만들 수 있다.
+    with (drive / STATION_SNAPSHOTS).open("a", encoding="utf-8") as stream:
+        stream.write("2024-03,2024-03-31,1,60,127\n")
     executions = []
     monkeypatch.setattr(workflow_ui, "execute_workflow", executions.append)
     monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
@@ -753,11 +756,15 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
         async with user_simulation(page) as user:
             await user.open("/")
             for label, month in (
-                ("학습 월", "2024-05"),
+                ("학습 시작 월", "2024-04"),
+                ("학습 종료 월", "2024-05"),
                 ("검증 시작 월", "2024-06"),
                 ("검증 종료 월", "2024-06"),
             ):
                 user.find(kind=ui.input, content=label).type(month)
+            user.find(marker="workflow-check").click()
+            await user.should_see("학습 2개월 · 검증 1개월", retries=100)
+            user.find(marker="workflow-feature-month").click()
             [algorithm] = user.find(marker="workflow-algorithm").elements
             [rounds] = user.find(marker="workflow-rounds").elements
             with user:
@@ -783,6 +790,8 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
     asyncio.run(submit())
     [job] = executions
     request = job.read()["request"]
+    assert request["training"] == ["2024-04", "2024-05"]
+    assert request["features"] == ["month"]
     assert request["max_minutes"] == 120
     assert request["algorithm"] == "random_forest"
     if tune:
