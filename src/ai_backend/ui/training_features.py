@@ -56,6 +56,10 @@ class TrainingFeaturePicker:
             # 이전 형식의 알 수 없는 조합은 기존 전체 열 학습만 제공한다.
             available = ()
         changed = self._scope != scope or tuple(self.groups.options) != available
+        if changed and self._scope == scope and restored is None and self.draft is not None:
+            restored = tuple(key for key in self.draft if key in available)
+            if restored != self.draft:
+                ui.notify("선택한 월에 없는 피처를 제외했습니다.", type="warning")
         self._scope = scope
         self._updating = True
         try:

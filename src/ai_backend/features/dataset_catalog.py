@@ -388,7 +388,8 @@ def shared_training_dir(drive_root: Path, region: str = SEOUL) -> Path:
 
 
 def output_months(
-    output_dir: Path, *, shared: bool = False, region: str = SEOUL
+    output_dir: Path, *, shared: bool = False, region: str = SEOUL,
+    missing_groups: dict[Path, frozenset[str]] | None = None,
 ) -> dict[str, tuple[Path, Path]]:
     months = {}
     for folder in sorted(output_dir.glob("20??-??")):
@@ -411,6 +412,11 @@ def output_months(
                 or (manifest.get("quality_file") and not (folder / "quality.json").is_file())
             ):
                 continue
+            # 목록 조회 때 읽은 명세를 활용해 월 선택마다 Drive를 재조회하지 않는다.
+            if missing_groups is not None:
+                missing = manifest.get("missing_optional_groups")
+                if isinstance(missing, list) and missing:
+                    missing_groups[features] = frozenset(k for k in missing if isinstance(k, str))
             months[folder.name] = (features, targets)
     return months
 
@@ -543,14 +549,19 @@ def profile_label(
 
 
 def output_profiles(
-    output_dir: Path, *, shared: bool = False, region: str = SEOUL
+    output_dir: Path, *, shared: bool = False, region: str = SEOUL,
+    missing_groups: dict[Path, frozenset[str]] | None = None,
 ) -> dict[str, dict[str, tuple[Path, Path]]]:
     """이미 지역별로 선택한 학습셋 폴더에서 같은 지역의 월만 읽는다."""
     profiles = {}
-    if months := output_months(output_dir, shared=shared, region=region):
+    if months := output_months(
+        output_dir, shared=shared, region=region, missing_groups=missing_groups
+    ):
         profiles["legacy"] = months
     for folder in sorted(output_dir.glob("features-*")):
-        if months := output_months(folder, shared=shared, region=region):
+        if months := output_months(
+            folder, shared=shared, region=region, missing_groups=missing_groups
+        ):
             profiles[folder.name] = months
     return profiles
 

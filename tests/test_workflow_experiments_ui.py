@@ -17,7 +17,7 @@ from ai_backend.ui.workflow_experiments import ExperimentForm
 KEYS = ("month", "season", "weekend")
 
 
-def page_for(root, monkeypatch, region="seoul"):
+def page_for(root, monkeypatch, region="seoul", is_current=lambda: True):
     monkeypatch.setattr(
         "ai_backend.ui.monthly_selection.inspect_month",
         lambda period, month: MonthOptions(frozenset(KEYS), frozenset(), False),
@@ -33,6 +33,7 @@ def page_for(root, monkeypatch, region="seoul"):
             Operator("tester"),
             lambda: completed.append(True),
             region=region,
+            is_current=is_current,
         )
 
     return page, completed
@@ -137,6 +138,35 @@ def test_preview_enqueue_cancel_and_run_in_order(tmp_path, monkeypatch, region):
                     break
                 await asyncio.sleep(0.02)
             assert completed == [True]
+
+    asyncio.run(check())
+
+
+def test_queue_completion_refreshes_datasets_after_region_switch(tmp_path, monkeypatch):
+    current = True
+    page, completed = page_for(tmp_path, monkeypatch, is_current=lambda: current)
+
+    def execute(job):
+        nonlocal current
+        current = False
+        assert job.complete("ok")
+        return "ok"
+
+    monkeypatch.setattr(workflow_runner, "execute_workflow", execute)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await configure(user)
+            user.find(marker="workflow-preview").click()
+            await user.should_see(marker="workflow-enqueue", retries=50)
+            user.find(marker="workflow-enqueue").click()
+            await user.should_see("대기 4개", retries=80)
+            user.find(marker="workflow-run-queue").click()
+            for _ in range(150):
+                if completed:
+                    break
+                await asyncio.sleep(0.05)
+            assert not current and completed == [True]
 
     asyncio.run(check())
 

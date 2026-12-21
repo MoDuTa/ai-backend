@@ -1182,11 +1182,11 @@ def dataset_workspace(
         if not multiple and (monthly.profile, months[0]) in completed:
             return
         busy = True
-        controls = [refresh, region_field, range_mode, month_field, drive_field, *feature_boxes]
+        controls = [refresh, region_field, range_mode, month_field, drive_field]
         if horizon_field is not None:
             controls.append(horizon_field)
         picker.set_enabled(False)
-        for control in controls:
+        for control in (*controls, *feature_boxes):
             control.disable()
         update_generate()
         done = 0
@@ -1206,7 +1206,8 @@ def dataset_workspace(
         finally:
             busy = False
             picker.set_enabled(True)
-            for control in controls:
+            # reload_entries가 새로 그린 현재 체크박스를 활성화한다.
+            for control in (*controls, *feature_boxes):
                 if not control.is_deleted:
                     control.enable()
             update_generate()

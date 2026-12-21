@@ -449,9 +449,14 @@ def dashboard(
             else None
         )
         locations = {}
-        if local != shared and (local_profiles := output_profiles(local,region=region)):
+        missing: dict[Path, frozenset[str]] = {}
+        if local != shared and (local_profiles := output_profiles(
+            local, region=region, missing_groups=missing
+        )):
             locations[str(local)] = ("설정 학습셋 폴더", local_profiles)
-        if shared and (shared_profiles := output_profiles(shared, shared=True, region=region)):
+        if shared and (shared_profiles := output_profiles(
+            shared, shared=True, region=region, missing_groups=missing
+        )):
             locations[str(shared)] = ("공유 Drive 학습셋", shared_profiles)
         dataset_sources.clear()
         dataset_sources.update(
@@ -493,10 +498,36 @@ def dashboard(
             key: profile_label(key, labels, region=region, months=months)
             for key, months in profiles.items()
         }
-        available = profile_groups(profile or "legacy", profiles.get(profile))
-        group_count = 1 + len(available)
-        feature_picker.configure(region, root, profile, available, labels, restored_features)
+        sources = profiles.get(profile, {})
+        groups = profile_groups(profile or "legacy", sources)
         display_profile = profile_names.get(profile, "미선택")
+        previous_groups = None
+
+        def choose_months(value: Selection | None) -> None:
+            nonlocal group_count, restored_features, previous_groups, display_profile
+            if active_region != region:
+                return
+            # CLI 기본 조합은 폴더 이름에 있어도 특정 월에는 강수형태 등이 빠질 수 있다.
+            chosen = set(month_draft.checked)
+            if month_draft.start and month_draft.end:
+                chosen.update(m for m in sources if month_draft.start <= m <= month_draft.end)
+            excluded = {
+                key for month in chosen if month in sources
+                for key in missing.get(sources[month][0], ())
+            }
+            available = tuple(key for key in groups if key not in excluded)
+            if previous_groups != available:
+                previous_groups = available
+                group_count = 1 + len(available)
+                feature_picker.configure(region, root, profile, available, labels, restored_features)
+                restored_features = None
+                display_profile = profile_names.get(profile, "미선택")
+                if available != groups:
+                    display_profile = " + ".join(
+                        feature_picker.groups.options.get(key, key) for key in available
+                    ) or "기본 피처"
+            set_selection(value)
+
         profile_picker = dataset_panel(
             profiles.get(profile, {}),
             draft=month_draft,
@@ -509,7 +540,7 @@ def dashboard(
             locations={path: label for path, (label, _) in locations.items()},
             active_location=location,
             on_location_change=lambda path: training_datasets.refresh(profile, path),
-            on_selection=lambda value: set_selection(value) if active_region == region else None,
+            on_selection=choose_months,
         )
 
     def apply_model_settings(item) -> None:

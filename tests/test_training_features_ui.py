@@ -39,6 +39,37 @@ def monthly_page(dashboard_page, tmp_path):
     return dashboard_page
 
 
+@pytest.mark.parametrize("missing_month", ["2024-01", "2024-02"])
+def test_legacy_optional_groups_follow_training_and_validation_months(
+    dashboard_page, tmp_path, missing_month
+):
+    root = tmp_path / "sets"
+    profile = root / "features-holidays-weather-precipitation-wx2"
+    (root / "features-base").rename(profile)
+    path = profile / missing_month / "manifest.json"
+    info = json.loads(path.read_bytes())
+    info["feature_groups"] = ["holidays", "weather", "precipitation"]
+    info["missing_optional_groups"] = ["precipitation"]
+    path.write_text(json.dumps(info), encoding="utf-8")
+
+    async def exercise():
+        async with user_simulation(dashboard_page) as user:
+            await select_months(user)
+            [mode] = user.find(marker="training-feature-mode").elements
+            with user:
+                mode.set_value("subset")
+            [groups] = user.find(marker="training-features").elements
+            assert set(groups.options) == {"holidays", "weather"}
+            with user:
+                groups.set_value(["holidays"])
+            user.find(kind=ui.checkbox, content="2024-01").click()
+            if missing_month == "2024-01":
+                assert "precipitation" in groups.options
+            assert groups.value == ["holidays"]
+
+    asyncio.run(exercise())
+
+
 def test_manual_subset_and_saved_settings(monthly_page, tmp_path, monkeypatch):
     estimates = []
     original = dashboard_ui.ResourcePreview.select

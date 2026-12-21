@@ -540,10 +540,13 @@ def workflow_workspace(
 
     async def drain() -> None:
         completed = await queue.execute()
+        if jobs.is_deleted:
+            return
+        if completed:
+            # 대기열은 지역 공통이다. 목록은 완료 시점에 사용자가 보고 있는 지역을 읽는다.
+            on_completed()
         if not jobs.is_deleted and is_current():
             reload()
-            if completed:
-                on_completed()
             await comparison.refresh()
 
     async def start_queue() -> None:

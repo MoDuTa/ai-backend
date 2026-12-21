@@ -1524,6 +1524,12 @@ def test_dashboard_shares_new_and_legacy_datasets_for_another_pc(
             assert build.enabled
             user.find(kind=ui.button, content="월별 데이터셋 생성").click()
             await user.should_see("Drive 공유 완료", retries=60)
+            for _ in range(60):
+                if options["월"].is_deleted and month.enabled:
+                    break
+                await asyncio.sleep(0.1)
+            [current] = user.find(kind=ui.checkbox, content="거치대 수").elements
+            assert current is not options["거치대 수"] and current.enabled
             user.find(kind=ui.button, content="2024-06 학습 피처").click()
             await user.should_see("Drive에 공유", retries=30)
             user.find(kind=ui.button, content="Drive에 공유").click()
