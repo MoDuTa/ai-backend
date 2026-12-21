@@ -102,8 +102,13 @@ def _trip(row, hour, received):
 def _page_data(page, first):
     data = page["response"].get("rentData", page["response"])
     code = data.get("RESULT", {}).get("CODE")
-    if code == "INFO-200" and first and not data.get("row"):
-        return 0, []
+    if code == "INFO-200" and data.get("row") in (None, []):
+        if first:
+            if number(data, "list_total_count", int) not in (None, 0):
+                raise SourceError("대여이력 빈 응답과 총건수 불일치")
+            return 0, []
+        # 뒤 페이지의 빈 응답만으로는 총건수가 줄었는지 알 수 없다.
+        return None, []
     if code != "INFO-000":
         if not isinstance(code, str) or not re.fullmatch(
             r"(?:INFO|ERROR)-[0-9]{3}", code
@@ -111,6 +116,25 @@ def _page_data(page, first):
             raise SourceError("tbCycleRentData 응답 코드 오류")
         raise SourceError(f"tbCycleRentData 응답 오류 {code}")
     return number(data, "list_total_count", int, optional=False), data["row"]
+
+
+def _read_page(hour, token, opener, offset, previous_received):
+    start = offset + 1
+    url = f"{SEOUL}/{token}/json/tbCycleRentData/{start}/{start + PAGE_SIZE - 1}/{hour:%Y-%m-%d/%H}"
+    page = fetch(url, opener.open)
+    received = datetime.fromisoformat(page["collected_at"])
+    if received.tzinfo is None:
+        raise SourceError("대여이력 수신 시각 오류")
+    if previous_received is not None and received < previous_received:
+        raise SourceError("대여이력 페이지 수신 시각 역전")
+    count, rows = _page_data(page, offset == 0)
+    if count is not None and (
+        count < 0
+        or not isinstance(rows, list)
+        or len(rows) != min(PAGE_SIZE, max(0, count - offset))
+    ):
+        raise SourceError("대여이력 페이지 누락 또는 행 수 불일치")
+    return received, count, rows
 
 
 def _merge_trip(trips, trip, page, conflicts):
@@ -150,23 +174,16 @@ def rental_pages(hour):
     previous_received = None
     while True:
         # 중복·오류를 걸러낸 뒤에도 다음 페이지의 시작 번호는 원본 기준이다.
-        start = raw_count + 1
-        url = f"{SEOUL}/{token}/json/tbCycleRentData/{start}/{start + PAGE_SIZE - 1}/{hour:%Y-%m-%d/%H}"
-        page = fetch(url, opener.open)
-        received = datetime.fromisoformat(page["collected_at"])
-        if received.tzinfo is None:
-            raise SourceError("대여이력 수신 시각 오류")
-        # 뒤 페이지에 반납을 합칠 때 최초 대여 수신 시각이 반납 수신 시각보다 늦어지지 않게 한다.
-        if previous_received is not None and received < previous_received:
-            raise SourceError("대여이력 페이지 수신 시각 역전")
+        received, count, rows = _read_page(
+            hour, token, opener, raw_count, previous_received
+        )
+        if count is None:
+            # 첫 페이지를 한 번만 재확인한다. 확인용 행을 합치면 최초 수신 시각과
+            # 중복 건수가 바뀌므로 총건수만 사용하고 이전 거래는 그대로 둔다.
+            received, count, _ = _read_page(hour, token, opener, 0, received)
+            if count > raw_count:
+                raise SourceError("대여이력 페이지 누락 (INFO-200)")
         previous_received = received
-        count, rows = _page_data(page, not pages)
-        if (
-            count < 0
-            or not isinstance(rows, list)
-            or len(rows) != min(PAGE_SIZE, max(0, count - raw_count))
-        ):
-            raise SourceError("대여이력 페이지 누락 또는 행 수 불일치")
         if pages:
             changes += int(count != pages[-1]["response"]["reported_total"])
         else:

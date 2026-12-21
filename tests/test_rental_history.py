@@ -269,6 +269,64 @@ def test_no_data_is_distinct_from_api_failure(monkeypatch):
         trips.rental_pages(HOUR)
 
 
+@pytest.mark.parametrize("remaining", [0, 1, 2])
+def test_empty_later_page_checks_total_once_and_keeps_valid_rows(
+    monkeypatch, remaining
+):
+    from ai_backend.collection.rental_backfill import needs_retry
+
+    monkeypatch.setattr(trips, "PAGE_SIZE", 2)
+    empty = {
+        "collected_at": response([])["collected_at"],
+        "response": {"RESULT": {"CODE": "INFO-200"}},
+    }
+    probe = (
+        response([ride("probe"), ride("probe2")][:remaining]) if remaining else empty
+    )
+    replies = iter([response([ride("a"), ride("b")], 4), empty, probe])
+    starts = []
+
+    def read(url, _):
+        starts.append(url.split("/tbCycleRentData/")[1].split("/")[0])
+        return next(replies)
+
+    monkeypatch.setattr(trips, "fetch", read)
+    pages = trips.rental_pages(HOUR)
+    assert starts == ["1", "3", "1"]
+    first, last = (page["response"] for page in pages)
+    assert [row["bike_id"] for row in first["rows"]] == ["a", "b"]
+    assert last["reported_total"] == remaining and last["rows"] == []
+    assert first["total"] == first["quality"]["raw_rows"] == 2
+    assert first["quality"]["total_changes"] == 1
+    assert needs_retry(first["quality"])
+
+
+@pytest.mark.parametrize(
+    "scenario", ["still_exists", "bad_count", "error", "probe_error"]
+)
+def test_empty_page_never_masks_a_query_failure(monkeypatch, scenario):
+    monkeypatch.setattr(trips, "PAGE_SIZE", 2)
+    empty = {
+        "collected_at": response([])["collected_at"],
+        "response": {"RESULT": {"CODE": "INFO-200"}},
+    }
+    error = {**empty, "response": {"RESULT": {"CODE": "ERROR-500"}}}
+    replies = [response([ride("a"), ride("b")], 4)]
+    if scenario == "error":
+        replies.append(error)
+    else:
+        probe = {
+            "still_exists": response([ride("a"), ride("b")], 3),
+            "bad_count": response([], 2),
+            "probe_error": error,
+        }[scenario]
+        replies.extend([empty, probe])
+    monkeypatch.setattr(trips, "fetch", lambda *_: replies.pop(0))
+    with pytest.raises(SourceError):
+        trips.rental_pages(HOUR)
+    assert not replies
+
+
 def test_midnight_overlap_and_backfill_schedule():
     midnight = HOUR.replace(hour=0, minute=2)
 
