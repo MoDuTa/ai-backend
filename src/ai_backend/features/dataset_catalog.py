@@ -360,7 +360,7 @@ def discovered_entries(
     groups = defaultdict(list)
     if index is None:
         index = FileIndex.scan(root, region)
-    for path, kind in index.unregistered(known):
+    for path, kind in index.unregistered(root, known):
         group = path.parent
         if re.fullmatch(r"0[1-9]|1[0-2]", group.name) and re.fullmatch(
             r"20\d{2}", group.parent.name

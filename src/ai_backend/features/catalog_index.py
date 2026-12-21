@@ -53,44 +53,59 @@ class FileIndex:
         while pending:
             folder = pending.pop()
             try:
-                # 대기 중에 연결 폴더로 바뀌었으면 그 아래의 파일을 열거하지 않는다.
-                if folder.resolve(strict=True) != self.boundary / folder.relative_to(root):
-                    self.unreadable_dirs.add(folder)
-                    continue
-                self._scan_folder(folder, pending, root, region, area, kind)
-            except OSError:
-                # 한 폴더가 동기화 중이어도 다른 등록 자료는 계속 표시한다.
+                before = self._directory_stat(root, folder)
+                children, files = self._scan_folder(folder, root, region, area)
+                if not os.path.samestat(before, self._directory_stat(root, folder)):
+                    raise ValueError("조회 도중 폴더가 교체됐습니다.")
+            except (OSError, ValueError):
+                # 일부 항목을 읽은 뒤 실패해도 파일과 하위 탐색 대기열을 함께 폐기한다.
                 self.unreadable_dirs.add(folder)
+                continue
 
-    def _scan_folder(self, folder, pending, root, region, area, kind):
-        # 탐색 시에는 scandir가 제공한 파일 유형을 재사용한다.
+            pending.extend(children)
+            for rel, path in files:
+                if kind is None:
+                    self._archive[rel.as_posix()] = path
+                    continue
+                self.files[rel.as_posix()] = path
+                if path.name in {"manifest.json", "quality.json"}:
+                    continue
+                if is_regional_source(rel, region):
+                    processed = rel.parts[:3] == ("regions", region, "processed")
+                    self.discovered[path] = "정제" if processed else kind
+
+    def _directory_stat(self, root: Path, folder: Path) -> os.stat_result:
+        info = folder.lstat()
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError("탐색 대상이 일반 폴더가 아닙니다.")
+        self.checked(root, folder)
+        return info
+
+    @staticmethod
+    def _scan_folder(folder, root, region, area):
+        # 폴더 하나의 결과만 임시 보관하고 열거 전후의 실제 경로와 파일 ID를 대조한다.
+        children, files = [], []
         with os.scandir(folder) as entries:
             for item in entries:
                 if item.name.startswith(".") or item.is_symlink() or item.is_junction():
                     continue
-                path = folder / item.name
+                path = Path(item.path)
+                if path.parent != folder:
+                    raise ValueError("다른 폴더의 항목이 반환됐습니다.")
                 if item.is_dir(follow_symlinks=False):
                     if folder == area and (item.name == "archive" or item.name in NON_DATA_DIRS):
                         continue
                     if path != root / NATIONWIDE and not restricted_directory(path.relative_to(root)):
-                        pending.append(path)
+                        children.append(path)
                     continue
                 if path.suffix.lower() not in SUPPORTED_SUFFIXES or not item.is_file(
                     follow_symlinks=False
                 ):
                     continue
                 rel = PurePosixPath(*path.relative_to(root).parts)
-                if restricted_file(rel) or not allowed_path(rel, region):
-                    continue
-                if kind is None:
-                    self._archive[rel.as_posix()] = path
-                    continue
-                self.files[rel.as_posix()] = path
-                if item.name in {"manifest.json", "quality.json"}:
-                    continue
-                if is_regional_source(rel, region):
-                    processed = rel.parts[:3] == ("regions", region, "processed")
-                    self.discovered[path] = "정제" if processed else kind
+                if not restricted_file(rel) and allowed_path(rel, region):
+                    files.append((rel, path))
+        return children, files
 
     def checked(self, root: Path, path: Path) -> Path:
         if path.resolve(strict=True) != self.boundary / path.relative_to(root):
@@ -133,5 +148,14 @@ class FileIndex:
         matches = re.compile(regex, re.IGNORECASE if os.name == "nt" else 0).match
         return (path for key, path in files.items() if matches(key))
 
-    def unregistered(self, known: set[Path]) -> Iterator[tuple[Path, str]]:
-        return ((path, kind) for path, kind in self.discovered.items() if path not in known)
+    def unregistered(self, root: Path, known: set[Path]) -> Iterator[tuple[Path, str]]:
+        # 등록 자료를 분류하는 동안 바뀌거나 사라진 파일도 그룹에 노출하지 않는다.
+        for path, kind in self.discovered.items():
+            if path in known:
+                continue
+            try:
+                CheckedFile.capture(path, self.boundary / path.relative_to(root))
+            except (OSError, ValueError):
+                self.incomplete = True
+                continue
+            yield path, kind

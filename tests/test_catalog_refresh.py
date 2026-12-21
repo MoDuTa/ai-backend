@@ -688,3 +688,102 @@ def test_inaccessible_base_is_not_cached_when_is_dir_suppresses_errors(tmp_path,
         assert read() == (False, {base}, {other})
     assert read() == (False, set(), {sample, other})
     assert read() == (True, set(), {sample, other})
+
+
+@pytest.mark.parametrize("change", ["location", "identity", "partial", "other_entries"])
+def test_discard_unstable_folder_before_indexing(tmp_path, monkeypatch, change):
+    import os
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    from ai_backend.features.dataset_catalog import CatalogLookup
+
+    root = tmp_path / "drive"
+    folder = root / "raw/bike/seoul/station"
+    registered = folder / "2024.csv"
+    nested = folder / "extras/nested.csv"
+    other = root / "raw/other.csv"
+    alternate = tmp_path / "alternate"
+    for path in (registered, nested, other, alternate / "unknown.csv"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+    scan, resolve, lstat = os.scandir, Path.resolve, Path.lstat
+    finished = False
+    visited = []
+
+    @contextmanager
+    def changing_scan(path):
+        nonlocal finished
+        visited.append(Path(path))
+        different = path == folder and change == "other_entries"
+        with scan(alternate if different else path) as entries:
+            yield entries
+        if path == folder:
+            finished = True
+            if change == "partial":
+                raise OSError("동기화 중 목록 조회 실패")
+
+    def actual_path(path, *args, **kwargs):
+        if finished and path == folder and change == "location":
+            return alternate
+        return resolve(path, *args, **kwargs)
+
+    def identity(path):
+        if finished and path == folder and change == "identity":
+            return lstat(alternate)
+        return lstat(path)
+
+    lookup = CatalogLookup()
+
+    def read():
+        entries = list_datasets(root, tmp_path / "out", lookup=lookup)
+        return {p for entry in entries for p in entry.files}
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "scandir", changing_scan)
+        m.setattr(Path, "resolve", actual_path)
+        m.setattr(Path, "lstat", identity)
+        assert read() == {other}
+        assert nested.parent not in visited
+        assert lookup.unreadable_dirs == {folder}
+    assert read() == {registered, nested, other} and not lookup.reused
+    assert read() == {registered, nested, other} and lookup.reused
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_recheck_unregistered_before_grouping_and_retry(tmp_path, monkeypatch, region):
+    from pathlib import Path
+
+    from ai_backend.features import dataset_catalog
+    from ai_backend.features.dataset_catalog import CatalogLookup
+
+    root = tmp_path / "drive"
+    folder = root / "regions" / region / "raw/extras"
+    folder.mkdir(parents=True)
+    changed, other = folder / "changed.csv", folder / "other.csv"
+    changed.touch()
+    other.touch()
+    group, resolve = dataset_catalog.discovered_entries, Path.resolve
+
+    def redirected(path, *args, **kwargs):
+        if path == changed:
+            return tmp_path / "elsewhere.csv"
+        return resolve(path, *args, **kwargs)
+
+    def regroup(*args, **kwargs):
+        with monkeypatch.context() as m:
+            m.setattr(Path, "resolve", redirected)
+            return group(*args, **kwargs)
+
+    lookup = CatalogLookup()
+
+    def read():
+        entries = list_datasets(root, tmp_path / "out", region=region, lookup=lookup)
+        return {p for entry in entries if not entry.registered for p in entry.files}
+
+    with monkeypatch.context() as m:
+        m.setattr(dataset_catalog, "discovered_entries", regroup)
+        assert read() == {other}
+    assert read() == {changed, other} and not lookup.reused
+    assert read() == {changed, other} and lookup.reused
