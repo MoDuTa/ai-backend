@@ -7,16 +7,11 @@ import subprocess
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+from ai_backend.collection.rental_backfill import confirmed_receipts
+from ai_backend.collection.rows import timestamp
 from ai_backend.collection.sources import KST
 
 REGIONS = ("seoul", "daejeon")
-
-
-def timestamp(value):
-    moment = datetime.fromisoformat(value)
-    if moment.tzinfo is None:
-        raise ValueError("시간대가 있는 시각을 지정하세요")
-    return moment.astimezone(KST)
 
 
 def scheduled_time(cron, event_time, created_at):
@@ -174,6 +169,14 @@ def record_run(root, run, started, kind):
         "collection_summary": summary,
     }
     write_report(root, f"metadata/runs/{kind}/{started:%Y-%m-%d}/{run}.json", result)
+    if kind == "rental_history":
+        # 보고서가 게시되더라도 수집 요약을 남기지 못한 파일은 다음 회차에 복구한다.
+        paths = confirmed_receipts(
+            root.parent / "receipts", result["collection_summary"]
+        )
+        (root.parent / "rental-receipts.txt").write_text(
+            "".join(f"{path}\n" for path in paths), encoding="utf8"
+        )
     print(json.dumps(result, ensure_ascii=False))
 
 

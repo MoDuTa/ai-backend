@@ -112,3 +112,64 @@ def test_previous_day_audit_counts_each_region_and_preserves_lookup_failure(
         }
         assert report["regions"]["daejeon"]["present"] == 1
         assert report["regions"]["daejeon"]["missing_count"] == 143
+
+
+@pytest.mark.parametrize("has_summary", [False, True])
+def test_rental_receipt_list_only_includes_recorded_states(
+    monkeypatch, tmp_path, has_summary
+):
+    from ai_backend.collection.rental_backfill import marker, write_marker
+
+    for name, value in {
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "SCHEDULE": "",
+        "LOOKUP_STATUS": "success",
+        "COLLECT_STATUS": "failure",
+        "UPLOAD_STATUS": "success",
+        "AUDIT_STATUS": "skipped",
+    }.items():
+        monkeypatch.setenv(name, value)
+
+    root = "seoul/rental_history/2026-12-10"
+    partial = f"{root}/backfill/20261209_01.json.gz"
+    failed = f"{root}/backfill-1/20261209_01.json.gz"
+    missing = f"{root}/backfill/20261209_02.json.gz"
+    reported = f"{root}/0710/20261210_07.json.gz"
+    for key, state in [
+        (partial, "partial"),
+        (failed, "failed"),
+        (missing, "reported"),
+        (reported, "reported"),
+    ]:
+        write_marker(tmp_path / "receipts", key, state)
+
+    if has_summary:
+        quality = {
+            "invalid_rows": 0,
+            "duplicate_rows": 1,
+            "return_conflicts": 0,
+            "total_changes": 0,
+        }
+        summary = {
+            "kind": "rental_history",
+            "rental_quality": {
+                partial: dict(quality, return_conflicts=1),
+                reported: quality,
+            },
+            "failed": [{"key": failed, "error": "timeout"}],
+            "quality_unavailable": [],
+        }
+        (tmp_path / "collection-summary.json").write_text(json.dumps(summary))
+    audit.record_run(
+        tmp_path / "reports",
+        "123-2",
+        audit.timestamp("2026-12-10T07:14:00+09:00"),
+        "rental_history",
+    )
+    paths = (tmp_path / "rental-receipts.txt").read_text(encoding="utf8").splitlines()
+    expected = {
+        marker(partial, "partial"),
+        marker(failed, "failed"),
+        marker(reported, "reported"),
+    }
+    assert set(paths) == (expected if has_summary else set())

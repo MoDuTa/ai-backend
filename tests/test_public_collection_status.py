@@ -172,6 +172,12 @@ def test_rental_summary_survives_republish_without_raw_trip_fields(tmp_path):
                 "collection_summary": {
                     "recent_files": 2,
                     "recent_rows": 123,
+                    "rental_quality": {"private": {"bike_id": "private"}},
+                    "quality_unavailable": ["private/a", "private/b"],
+                    "invalid_rows": 5,
+                    "duplicate_rows": 4,
+                    "return_conflicts": 1,
+                    "total_changes": 2,
                     "backfill_files": 24,
                     "backfill_rows": 400,
                     "failed": [{"key": "private"}],
@@ -208,7 +214,15 @@ def test_rental_summary_survives_republish_without_raw_trip_fields(tmp_path):
         counts["backfill_rows"],
         counts["failed"],
         counts["deferred"],
-    ) == (2, 123, 24, 400, 1, 1)
+        counts["quality_unavailable"],
+    ) == (2, 123, 24, 400, 1, 1, 2)
+    assert "rental_quality" not in counts
+    assert (
+        counts["invalid_rows"],
+        counts["duplicate_rows"],
+        counts["return_conflicts"],
+        counts["total_changes"],
+    ) == (5, 4, 1, 2)
 
 
 def test_rental_report_outage_isolated_and_recovered_after_rollback(tmp_path):
@@ -272,6 +286,11 @@ def test_midnight_run_is_listed_once_but_counts_for_next_day(tmp_path):
                     "started_at": "2024-12-10T15:02:00+00:00",
                     "recent_files": 3,
                     "recent_rows": 7,
+                    "invalid_rows": 0,
+                    "duplicate_rows": 0,
+                    "return_conflicts": 0,
+                    "total_changes": 0,
+                    "quality_unavailable": ["private/original"],
                     "failed": [],
                     "written": 3,
                     "deferred": ["private"],
@@ -307,3 +326,51 @@ def test_midnight_run_is_listed_once_but_counts_for_next_day(tmp_path):
         assert record["run"] == "321-1"
         assert _row(record)["collection"] == "부분 성공"
         assert "미시도 1개" in _row(record)["coverage"]
+
+    # 전날의 구버전 공개본만 남은 상태에서 다음 날 단독 게시로도 경고를 복원한다.
+    path = tmp_path / f"{prior}.json"
+    previous = json.loads(path.read_bytes())
+    previous["checked_at"] = NOW.replace(minute=12).isoformat()
+    del previous["rental_runs"][0]["collection_summary"]["quality_unavailable"]
+    path.write_text(json.dumps(previous))
+    (recovered,) = publish(DAY).rental_carryover
+    assert recovered["collection_summary"]["quality_unavailable"] == 1
+
+
+@pytest.mark.parametrize("missing", [[], ["private/a", "private/b"]])
+def test_republish_restores_only_missing_quality_count(tmp_path, missing):
+    path = tmp_path / f"{DAY}.json"
+    report = tmp_path / "321-1.json"
+    counts = {"invalid_rows": 5, "duplicate_rows": 4, "return_conflicts": 1, "total_changes": 2}
+
+    class Drive:
+        reads = 0
+
+        def inventory(self, region, day):
+            return set()
+
+        def reports(self, kind, day, known):
+            if kind == "rental_history" and day == DAY and report.stem not in known:
+                self.reads += 1
+                yield report
+
+    drive = Drive()
+
+    def publish(summary):
+        report.write_text(json.dumps({
+            "run": report.stem,
+            "started_at": NOW.isoformat(),
+            "collection_summary": summary,
+        }))
+        publish_status.publish_day(drive, tmp_path, DAY, NOW)
+        assert b"private" not in path.read_bytes()
+        snapshot, _ = public_status.decode_day(json.loads(path.read_bytes()), DAY)
+        (run,) = snapshot.runs
+        return run["collection_summary"]
+
+    assert publish(counts) == counts
+    assert publish({"quality_unavailable": -1}) == counts
+    restored = {**counts, "quality_unavailable": len(missing)}
+    assert publish({"quality_unavailable": missing}) == restored
+    assert publish({}) == restored
+    assert drive.reads == 3

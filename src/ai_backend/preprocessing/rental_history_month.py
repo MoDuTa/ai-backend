@@ -13,8 +13,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ai_backend.collection.audit import timestamp
-from ai_backend.collection.rows import page_rows
+from ai_backend.collection.rows import rental_snapshot_rows
 from ai_backend.collection.sources import KST
 from ai_backend.preprocessing.publication import (
     inspect_publication,
@@ -88,60 +87,32 @@ def _files(root, month):
 def _read(path, hour):
     with gzip.open(path, "rt", encoding="utf8") as stream:
         data = json.load(stream)
-    if data["schema_version"] != 1 or not data["pages"]:
-        raise ValueError(f"지원하지 않는 대여이력 스냅샷: {path}")
-    total = data["pages"][0]["response"]["total"]
-    seen = set()
-    for page in data["pages"]:
-        obj = page["response"]
-        if obj["total"] != total or timestamp(obj["rental_hour"]) != hour:
-            raise ValueError(f"대여 시각 또는 페이지 총건수 불일치: {path}")
-        for row in page_rows("seoul/rental_history", page):
-            rented = timestamp(row["rent_at"])
-            returned = timestamp(row["return_at"]) if row["return_at"] else None
-            received = row["collected_at"]
-            key = row["bike_id"], rented, row["rent_station_no"]
-            if (
-                key in seen
-                or not key[0]
-                or not key[2]
-                or not hour <= rented < hour + timedelta(hours=1)
-                or received.tzinfo is None
-                or rented > received
-                or bool(returned) != bool(row["return_station_no"])
-                or (returned and not rented <= returned <= received)
-            ):
-                raise ValueError(f"대여이력 중복 또는 값 오류: {path}")
-            seen.add(key)
-            yield key, {**row, "rent_at": rented, "return_at": returned}
-    if len(seen) != total:
-        raise ValueError(f"대여이력 페이지 누락: {path}")
+    yield from rental_snapshot_rows(data, hour, path)
 
 
 def _merge(paths, hour):
     # 한 대여 시간대만 메모리에 둔다. 파일 순서와 실제 응답 수신 순서는 다를 수 있다.
     rides = {}
+    conflicts = set()
     for path in sorted(paths):
-        for key, row in _read(path, hour):
+        for key, row, first_rent in _read(path, hour):
             received = row["collected_at"]
             old = rides.get(key)
             if old is None:
                 rides[key] = {
                     **row,
-                    "rent_first_seen_at": received,
+                    "rent_first_seen_at": first_rent,
                     "return_first_seen_at": received if row["return_at"] else None,
                 }
                 continue
-            old["rent_first_seen_at"] = min(old["rent_first_seen_at"], received)
+            old["rent_first_seen_at"] = min(old["rent_first_seen_at"], first_rent)
             if row["return_at"]:
                 first = old["return_first_seen_at"]
                 if first and (row["return_at"], row["return_station_no"]) != (
                     old["return_at"],
                     old["return_station_no"],
                 ):
-                    raise ValueError(
-                        f"같은 대여에 서로 다른 반납 정보가 있습니다: {path}"
-                    )
+                    conflicts.add(key)
                 old["return_first_seen_at"] = (
                     min(first, received) if first else received
                 )
@@ -151,13 +122,22 @@ def _merge(paths, hour):
                 old["collected_at"],
             ):
                 old.update(row)
+    # 회차 순서나 이후의 같은 응답에 관계없이 충돌한 거래의 대여만 인정한다.
+    for key in conflicts:
+        rides[key].update(
+            return_at=None,
+            return_station_no=None,
+            return_first_seen_at=None,
+            use_minutes=None,
+            use_distance=None,
+        )
     for row in rides.values():
         for event in ("rent", "return"):
             first = row[f"{event}_first_seen_at"]
             row[f"{event}_delay_seconds"] = (
                 (first - row[f"{event}_at"]).total_seconds() if first else None
             )
-    return list(rides.values())
+    return list(rides.values()), len(conflicts)
 
 
 def _delays(path):
@@ -189,15 +169,18 @@ def convert(root: Path, month: str, output: Path, *, overwrite=False):
     with TemporaryDirectory() as tmp:
         path = Path(tmp) / f"{month}.parquet"
         report = Path(tmp) / f"{month}.delays.json"
+        return_conflicts = 0
         with pq.ParquetWriter(path, SCHEMA, compression="zstd") as writer:
             for hour, paths in sorted(groups.items()):
-                records = _merge(paths, hour)
+                records, conflicts = _merge(paths, hour)
+                return_conflicts += conflicts
                 if records:
                     writer.write_table(pa.Table.from_pylist(records, schema=SCHEMA))
         result = {
             "rental_month": month,
             "snapshots": sum(map(len, groups.values())),
             "rental_hours": len(groups),
+            "return_conflicts": return_conflicts,
             **_delays(path),
         }
         result["pending_returns"] = (
