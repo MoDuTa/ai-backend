@@ -231,6 +231,25 @@ class ExperimentSpec:
         }
 
 
+@contextmanager
+def _short_lock(path: Path, *, wait: bool = True):
+    with ExitStack() as stack:
+        for attempt in range(101):
+            try:
+                stack.enter_context(output_lock(path))
+                break
+            except FileExistsError:
+                if not wait or attempt == 100:
+                    raise
+                sleep(0.02)
+        yield
+
+
+def registration_lock(root: Path):
+    """폴더 공개·등록과 실행 시작을 직렬화한다. 학습 중에는 등록을 허용한다."""
+    return _short_lock(root / ".registration.lock")
+
+
 @dataclass(frozen=True)
 class WorkflowRecord:
     root: Path
@@ -306,18 +325,8 @@ class WorkflowRecord:
         with self.state_lock():
             self.write({**self.read(), **values})
 
-    @contextmanager
     def state_lock(self, *, wait=True):
-        with ExitStack() as stack:
-            for attempt in range(101):
-                try:
-                    stack.enter_context(output_lock(self.path.with_suffix(".lock")))
-                    break
-                except FileExistsError:
-                    if not wait or attempt == 100:
-                        raise
-                    sleep(0.02)
-            yield
+        return _short_lock(self.path.with_suffix(".lock"), wait=wait)
 
     def execution_lock(self):
         return output_lock(self.path.parent / ".active")

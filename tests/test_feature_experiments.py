@@ -228,12 +228,48 @@ def test_group_registration_rolls_back_moved_folders(tmp_path, base, monkeypatch
         if failure == "rename":
             patch.setattr(Path, "rename", rename)
         else:
-            patch.setattr(queue, "enqueue_many", reject)
+            patch.setattr(queue, "_register", reject)
         with pytest.raises((OSError, sqlite3.OperationalError), match="실패"):
             enqueue_feature_experiments(queue, plans)
     assert not queue.entries()
     assert list(queue.root.glob("workflow-*")) == [existing]
     assert not list(queue.root.glob(".group-*"))
+    assert len(enqueue_feature_experiments(queue, plans)) == len(plans)
+
+
+def test_registration_blocks_execution_until_after_rollback(tmp_path, base, monkeypatch):
+    queue = WorkflowQueue(tmp_path / "jobs")
+    plans = plan_feature_experiments(queue.root, base, mode="drop-one")
+    first = plans[0].job
+    monkeypatch.setattr(workflow_state, "sleep", lambda _: None)
+    monkeypatch.setattr(training_pipeline, "use_configured_api", lambda: True)
+    monkeypatch.setattr(training_pipeline, "training_workflow", lambda *_: pytest.fail("등록 중 실행"))
+
+    def attempt_start():
+        assert first.path.is_file()
+        with pytest.raises(FileExistsError):
+            training_pipeline.execute_workflow(first)
+        assert first.read()["attempt"] == 0
+
+    original = Path.replace
+
+    def rollback(target, source):
+        if target == first.path.parent:
+            attempt_start()
+        return original(target, source)
+
+    def fail_registration(jobs):
+        attempt_start()
+        with pytest.raises(FileExistsError):
+            WorkflowQueue(queue.root).enqueue(first)
+        raise sqlite3.OperationalError("등록 실패")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", rollback)
+        patch.setattr(queue, "_register", fail_registration)
+        with pytest.raises(sqlite3.OperationalError, match="등록 실패"):
+            enqueue_feature_experiments(queue, plans)
+    assert not first.path.exists() and not queue.entries()
     assert len(enqueue_feature_experiments(queue, plans)) == len(plans)
 
 

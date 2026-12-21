@@ -53,6 +53,7 @@ from ai_backend.flows.workflow_state import (
     WorkflowRequest,
     create_workflow,
     now,
+    registration_lock,
 )
 from ai_backend.local_job import WorkflowStopped, local_job
 from ai_backend.preprocessing.output_lock import output_lock
@@ -978,7 +979,7 @@ class WorkflowFailed(RuntimeError):
 def execute_workflow(job: WorkflowRecord) -> str | None:
     with ExitStack() as stack:
         stack.enter_context(output_lock(job.root / ".workflow.lock"))
-        with job.state_lock():
+        with registration_lock(job.root), job.state_lock():
             data = job.read()
             if data["status"] == "completed":
                 return data["output"]

@@ -4,15 +4,21 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Iterable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from ai_backend.features.regions import artifact_path, regional_output, training_region
+from ai_backend.features.regions import (
+    DAEJEON,
+    artifact_path,
+    regional_output,
+    training_region,
+)
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
     now,
+    registration_lock,
 )
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.run_history import redact_user_home
@@ -235,8 +241,33 @@ class WorkflowQueue:
     def enqueue(self, job: WorkflowRecord) -> QueueEntry:
         return self.enqueue_many([job])[0]
 
-    def enqueue_many(self, jobs: Iterable[WorkflowRecord]) -> list[QueueEntry]:
-        """사전 검사를 마친 실험 묶음을 요청 순서대로 전부 등록하거나 전부 취소한다."""
+    def enqueue_many(
+        self, jobs: Iterable[WorkflowRecord], *, staging: Path | None = None
+    ) -> list[QueueEntry]:
+        """폴더 공개부터 DB 커밋 또는 롤백까지 수동 실행과 다른 등록을 막는다."""
+        batch = tuple(jobs)
+        roots = {job.root for job in batch}
+        allowed = {self.root}
+        if roots - allowed:
+            allowed.add(regional_output(self.root, DAEJEON))
+        if not roots <= allowed or (staging is not None and roots != {staging.parent}):
+            raise ValueError("대기열 루트와 실험의 지역별 저장 경로가 다릅니다.")
+        with ExitStack() as locks, ExitStack() as rollback:
+            for root in sorted(roots):
+                locks.enter_context(registration_lock(root))
+            if staging is not None:
+                for job in batch:
+                    source = artifact_path(staging, job.id)
+                    target = artifact_path(job.root, job.id)
+                    if target.exists():
+                        raise FileExistsError(f"이미 저장한 실험입니다. {job.id}")
+                    source.rename(target)
+                    rollback.callback(target.replace, source)
+            entries = self._register(batch)
+            rollback.pop_all()
+            return entries
+
+    def _register(self, jobs: tuple[WorkflowRecord, ...]) -> list[QueueEntry]:
         values = []
         for job in jobs:
             data = _inactive_record(job)
