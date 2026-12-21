@@ -36,6 +36,33 @@ def study_with_metadata():
     return study
 
 
+@pytest.mark.parametrize("reopen", [True, False])
+def test_parent_reflects_features_selected_before_first_trial(tmp_path, reopen):
+    study = study_with_metadata()
+    study.set_user_attr("workflow_experiment", {"experiment_id": "e1", "group_id": "g1"})
+    tracking = tuning_tracking.TuningTracking(tmp_path, Operator("original", "First"))
+    tracking.start(study)
+    parent = tracking.parent
+    key = "moduta.training_features"
+    assert tracking.client.get_run(parent).data.tags[key] == "all"
+
+    study.set_user_attr("training_features", [])
+    if reopen:
+        tracking = tuning_tracking.TuningTracking(tmp_path, Operator("next", "Next"))
+    tracking.start(study)
+    trial = study.ask()
+    trial.set_user_attr("training_settings", {"rounds": 2})
+    study.tell(trial, 1.0)
+    assert tracking.sync(study) == parent
+    tags = tracking.client.get_run(parent).data.tags
+    assert tags[key] == "[]"
+    assert tags[OPERATOR_TAG] == "original"
+    children = tracking.client.search_runs(
+        [tracking.experiment], f"tags.`mlflow.parentRunId` = '{parent}'"
+    )
+    assert [child.data.tags[key] for child in children] == ["[]"]
+
+
 def test_sync_repairs_interrupted_writes_and_preserves_run_identity(
     tmp_path, monkeypatch
 ):

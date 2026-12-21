@@ -736,7 +736,8 @@ def tune_workflow_settings(
     study_name = job.id.replace("workflow-", "study-", 1)
     storage = job.path.parent / "studies"
     training, _ = request.months()
-    saved = job.read()["steps"]["tune"]
+    record = job.read()
+    saved = record["steps"]["tune"]
 
     def explore() -> tuple[bool, str]:
         drive = Path(request.drive)
@@ -771,12 +772,20 @@ def tune_workflow_settings(
             ):
                 raise ValueError("선택해 둔 원본 Study·Trial이 변경되었습니다.")
         else:
+            experiment_link = job.experiment_link
             try:
-                context.local(storage, study_name)
+                previous = context.local(storage, study_name)
             except FileNotFoundError:
                 resume = False
             else:
                 resume = True
+                # V3 이전 실험의 조회용 ID를 기존 Study의 새 실행 조건으로 주입하지 않는다.
+                if (
+                    "experiment" not in record
+                    and request.training_features is None
+                    and "workflow_experiment" not in previous.user_attrs
+                ):
+                    experiment_link = None
             report = run_tuning_flow(
                 request.dataset_root,
                 Selection(
@@ -793,7 +802,7 @@ def tune_workflow_settings(
                 resume=resume,
                 workflow_job=job,
                 training_features=request.training_features,
-                workflow_experiment=job.experiment_link,
+                workflow_experiment=experiment_link,
                 n_trials=request.tuning_trials,
                 selection_metric=request.selection_metric,
                 tracking_dir=Path(request.tracking),

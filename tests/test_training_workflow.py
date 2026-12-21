@@ -47,6 +47,48 @@ from ai_backend.training.tuning_storage import load_local_study
 from ai_backend.ui import workflow_workspace as workflow_ui
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_resume_unranked_study_keeps_original_experiment_condition(tmp_path, monkeypatch, legacy):
+    import optuna
+
+    from ai_backend.training.tuning_storage import _configure
+
+    (tmp_path / "drive").mkdir()
+    request = WorkflowRequest(
+        str(tmp_path / "drive"), str(tmp_path / "sets"), str(tmp_path / "models"),
+        str(tmp_path / "tracking"), ("2024-05",), "2024-06", "2024-06", (), True,
+        tuning_trials=2, tuning_space={"ranges": {"rounds": [2, 3]}},
+    )
+    job = create_workflow(tmp_path / "jobs", request)
+    if legacy:
+        record = job.read()
+        del record["experiment"]
+        job.path.write_text(json.dumps(record), encoding="utf-8")
+    study = optuna.create_study()
+    _configure(study, {"n_trials": 2}, resume=False)
+    study.tell(study.ask(), 1.0)
+    monkeypatch.setattr(training_pipeline.TuningContext, "local", lambda *args: study)
+    monkeypatch.setattr(training_pipeline, "run_stage", lambda job, key, action: action())
+
+    def resume(*args, **kwargs):
+        assert kwargs["resume"]
+        metadata = {"n_trials": 2}
+        if kwargs["workflow_experiment"] is not None:
+            metadata["workflow_experiment"] = kwargs["workflow_experiment"]
+        _configure(study, metadata, resume=True)
+        raise RuntimeError("resumed")
+
+    monkeypatch.setattr("ai_backend.flows.tuning_pipeline.run_tuning_flow", resume)
+    if legacy:
+        with pytest.raises(RuntimeError, match="resumed"):
+            training_pipeline.tune_workflow_settings(job, request, {})
+    else:
+        with pytest.raises(ValueError, match="workflow_experiment"):
+            training_pipeline.tune_workflow_settings(job, request, {})
+    assert "workflow_experiment" not in study.user_attrs
+    assert study.best_value == 1.0
+
+
 def write_workflow_inputs(drive: Path) -> None:
     stations = drive / STATION_SNAPSHOTS
     stations.parent.mkdir(parents=True)
