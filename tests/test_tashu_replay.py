@@ -304,6 +304,58 @@ def test_cache_rejects_changed_zip_with_same_size_and_timestamp(drive):
         daejeon.daily_events(drive, DAY, cache)
 
 
+def _republish_trips(drive):
+    # 자정 전 대여 구간은 바꾸되 다음 날 10분별 반납 건수는 유지한다.
+    area = drive / "regions/daejeon"
+    raw = area / "raw/bike/rental_history"
+    with (
+        ZipFile(raw / "타슈_20260601.zip") as old,
+        ZipFile(raw / "타슈_20260602.zip", "w") as new,
+    ):
+        for member in old.namelist():
+            new.writestr(
+                member,
+                old.read(member).replace(
+                    b"23:59:00,ST0002,2026-05-01 00:00:00",
+                    b"23:48:00,ST0002,2026-05-01 00:03:00",
+                ),
+            )
+    tashu_10min.run(raw, area / "processed/bike/rental_10min", overwrite=True)
+
+
+@pytest.mark.parametrize(
+    "reader,first_read",
+    [
+        (audit_day, "daily_events"),
+        (load_experiment_day, "monthly_counts"),
+    ],
+)
+def test_republish_between_reads_rejects_mixed_day(
+    drive, monkeypatch, reader, first_read
+):
+    cache = drive / "cache"
+    before = daejeon.monthly_counts(drive, DAY)
+    read = getattr(daejeon, first_read)
+
+    def switch(*args, **kwargs):
+        result = read(*args, **kwargs)
+        _republish_trips(drive)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(daejeon, first_read, switch)
+        with pytest.raises(ValueError, match="판본"):
+            reader(drive, DAY, cache)
+
+    # 새 게시본만으로 다시 읽으면 감사와 실험이 모두 성공한다.
+    pd.testing.assert_frame_equal(before, daejeon.monthly_counts(drive, DAY))
+    assert audit_day(drive, DAY, cache)["carry_in"] == 2
+    city = load_experiment_day(drive, DAY, cache)
+    assert city.initial.by_station["ST0002"].recent_10m.rentals is None
+    trip = next(t for t in city.carry_in if t.origin == "ST0002")
+    assert (trip.start.minute, trip.end.minute) == (48, 3)
+
+
 def test_mismatched_sources_rejected(drive):
     area = drive / "regions/daejeon"
     with pytest.raises(ValueError, match="전월 기준판"):

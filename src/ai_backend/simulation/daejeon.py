@@ -1,6 +1,8 @@
 """대전 타슈의 전월 대여소와 건별 운행 원본을 지도·엔진 공통 입력으로 읽는다."""
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
 from hashlib import sha256
@@ -45,11 +47,25 @@ def _table(path: Path, digest: str) -> pd.DataFrame:
     return pd.read_parquet(BytesIO(content))
 
 
-def monthly_counts(drive: Path, day: date) -> pd.DataFrame:
+@contextmanager
+def rental_publication(drive: Path) -> Iterator[dict]:
+    """건별 운행과 10분 실적을 같은 명세로 읽고, 읽는 도중 재게시되면 결과를 버린다."""
+    area = FileStore(RegionPaths(drive, DAEJEON).area)
+    folder = area.child("processed/bike/rental_10min")
+    publication = _manifest(folder)
+    yield publication
+    # 건수가 같은 정정이나 게시 도중에는 개별 파일의 체크섬만으로 판별할 수 없다.
+    if _manifest(folder) != publication:
+        raise ValueError("타슈 대여 이력 게시 판본이 변경되었습니다. 다시 실행하세요.")
+
+
+def monthly_counts(
+    drive: Path, day: date, *, publication: dict | None = None
+) -> pd.DataFrame:
     area = FileStore(RegionPaths(drive, DAEJEON).area)
     folder = area.child("processed/bike/rental_10min")
     month = day.strftime("%Y-%m")
-    info = _manifest(folder)
+    info = publication if publication is not None else _manifest(folder)
     return _table(
         area.checked(folder / f"{month}.parquet"), info["outputs"][month]["sha256"]
     )
@@ -233,10 +249,16 @@ def _cache_month(archive, record, month, digest, cache, verified):
     return output, content
 
 
-def daily_events(drive: Path, day: date, cache: Path, *, months=None) -> pd.DataFrame:
+def daily_events(
+    drive: Path, day: date, cache: Path, *, months=None, publication: dict | None = None
+) -> pd.DataFrame:
     """10분 집계 대조용으로 한쪽 사건만 유효한 운행도 보존한다."""
     area = FileStore(RegionPaths(drive, DAEJEON).area)
-    report = _manifest(area.child("processed/bike/rental_10min"))
+    report = (
+        publication
+        if publication is not None
+        else _manifest(area.child("processed/bike/rental_10min"))
+    )
     if report["excluded_if_either_station"] != tashu_10min.INTERNAL:
         raise ValueError("타슈 내부 대여소 제외 기준 불일치")
     current = day.strftime("%Y-%m")
@@ -303,8 +325,12 @@ def complete_trips(events: pd.DataFrame) -> pd.DataFrame:
     return events.dropna(subset=["origin", "destination"]).astype({"end": "int64"})
 
 
-def daily_trips(drive: Path, day: date, cache: Path, *, months=None) -> pd.DataFrame:
-    trips = complete_trips(daily_events(drive, day, cache, months=months))
+def daily_trips(
+    drive: Path, day: date, cache: Path, *, months=None, publication: dict | None = None
+) -> pd.DataFrame:
+    trips = complete_trips(
+        daily_events(drive, day, cache, months=months, publication=publication)
+    )
     if not trips.start.ge((day - EPOCH).days * DAY).any():
         raise ValueError(
             f"{day} 타슈 당일 완전한 운행 기록이 없습니다. 수집 공백을 확인하세요."

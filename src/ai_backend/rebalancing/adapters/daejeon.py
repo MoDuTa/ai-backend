@@ -40,9 +40,13 @@ def _rides(frame, linked, day):
     return tuple(trips), tuple(carry), int((~linked).sum())
 
 
-def _previous_hour(drive: Path, day: date) -> dict[str, tuple[Usage, ...]]:
+def _previous_hour(
+    drive: Path, day: date, publication: dict
+) -> dict[str, tuple[Usage, ...]]:
     """자정 이전 6칸만 사용한다. 기록이 없는 칸은 관측 0건으로 채우지 않는다."""
-    table = daejeon.monthly_counts(drive, day - timedelta(days=1))
+    table = daejeon.monthly_counts(
+        drive, day - timedelta(days=1), publication=publication
+    )
     end = pd.Timestamp(day)
     start = end - pd.Timedelta(hours=1)
     rows = table.loc[table.bucket_start_kst.between(start, end, inclusive="left")]
@@ -62,22 +66,32 @@ def _previous_hour(drive: Path, day: date) -> dict[str, tuple[Usage, ...]]:
 def load_experiment_day(drive: Path, day: date, cache: Path) -> CityDay:
     """타슈 정책 실험 전용 초기 상태. 전날 출발한 자전거는 별도 이동 수량으로 센다."""
     snapshot, points = daejeon.stations(drive, day)
-    recent = _previous_hour(drive, day)
-    initial = NetworkSnapshot(
-        datetime.combine(day, time(), KST),
-        tuple(
-            StationState(
-                key,
-                None,
-                TASHU_RACKS,
-                TASHU_STOCK,
-                True,
-                usage_history=recent.get(key, (Usage(),) * 6),
-            )
-            for key in sorted(points.index)
-        ),
-    )
-    return _build_day(drive, day, cache, initial, ReturnLimit.RACKS, snapshot, points)
+    with daejeon.rental_publication(drive) as publication:
+        recent = _previous_hour(drive, day, publication)
+        initial = NetworkSnapshot(
+            datetime.combine(day, time(), KST),
+            tuple(
+                StationState(
+                    key,
+                    None,
+                    TASHU_RACKS,
+                    TASHU_STOCK,
+                    True,
+                    usage_history=recent.get(key, (Usage(),) * 6),
+                )
+                for key in sorted(points.index)
+            ),
+        )
+        return _build_day(
+            drive,
+            day,
+            cache,
+            initial,
+            ReturnLimit.RACKS,
+            snapshot,
+            points,
+            publication=publication,
+        )
 
 
 def load_daejeon_day(
@@ -97,12 +111,14 @@ def load_daejeon_day(
     return _build_day(drive, day, cache, initial, return_limit, snapshot, points)
 
 
-def _build_day(drive, day, cache, initial, return_limit, snapshot, points):
+def _build_day(
+    drive, day, cache, initial, return_limit, snapshot, points, *, publication=None
+):
     if set(initial.by_station) != set(points.index):
         raise ValueError("타슈 초기 상태와 전월 기준판의 대여소가 다릅니다.")
     if any(s.capacity <= 0 or s.inventory is None for s in initial.stations):
         raise ValueError("타슈 초기 재고와 거치대 수를 명시해야 합니다.")
-    frame = daejeon.daily_trips(drive, day, cache)
+    frame = daejeon.daily_trips(drive, day, cache, publication=publication)
     if frame.attrs.get("warning"):
         raise ValueError(frame.attrs["warning"])
     trips, carry, excluded = _rides(frame, snapshot.linked_trips(frame), day)
@@ -131,9 +147,9 @@ def _build_day(drive, day, cache, initial, return_limit, snapshot, points):
     )
 
 
-def _check_counts(drive, day, frame):
+def _check_counts(drive, day, frame, publication):
     """지도에 연결하지 못한 운행도 원본 대조에는 포함한다."""
-    table = daejeon.monthly_counts(drive, day)
+    table = daejeon.monthly_counts(drive, day, publication=publication)
     start = pd.Timestamp(day)
     end = start + pd.Timedelta(days=1)
     keys = ["station_no", "bucket_start_kst"]
@@ -168,8 +184,11 @@ def _check_counts(drive, day, frame):
 
 def audit_day(drive: Path, day: date, cache: Path = SIMULATION_CACHE) -> dict:
     snapshot, points = daejeon.stations(drive, day)
-    events = daejeon.daily_events(drive, day, regional_output(cache, DAEJEON))
-    checked = _check_counts(drive, day, events)
+    with daejeon.rental_publication(drive) as publication:
+        events = daejeon.daily_events(
+            drive, day, regional_output(cache, DAEJEON), publication=publication
+        )
+        checked = _check_counts(drive, day, events, publication)
     frame = daejeon.complete_trips(events)
     linked = snapshot.linked_trips(frame)
     trips, carry, excluded = _rides(frame, linked, day)
