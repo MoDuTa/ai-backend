@@ -52,7 +52,7 @@ from ai_backend.training.evaluation_context import (
 )
 from ai_backend.training.lightgbm_adapter import fit_lightgbm_regressor
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
-from ai_backend.training.model_artifacts import ModelArtifacts, fit_identity, read_model
+from ai_backend.training.model_artifacts import ModelArtifacts, read_model
 from ai_backend.training.model_c_data import (
     parse_months,
     read_target_basis,
@@ -70,7 +70,6 @@ from ai_backend.training.model_c_preparation import (
     prepare_model_c_data,
 )
 from ai_backend.training.model_diagnostics import TrainingDiagnostics
-from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
 from ai_backend.training.prediction_horizons import (
     DEFAULT_HORIZON,
     SUPPORTED_HORIZONS,
@@ -207,7 +206,6 @@ def _fit_targets(
     algorithm: str,
     settings: Mapping | None,
     report: Callable[[Progress], None],
-    boundary: Callable[[], None] | None = None,
     sink: ModelArtifacts | Callable[[str, ModelCRegressor], None],
     checkpoints: CatBoostCheckpoints | None = None,
     rounds: int | None = None,
@@ -245,8 +243,6 @@ def _fit_targets(
     labels = data.horizon.model_labels
     model_count = len(labels)
     for index, (target, title) in enumerate(labels.items()):
-        if boundary:
-            boundary()
         if artifacts is not None and target in artifacts.completed:
             restored_targets.append(target)
             emit(
@@ -330,7 +326,6 @@ def score_model_c(
     algorithm: str = "lightgbm",
     selection_metric: str = "mae",
     include_inventory: bool = True,
-    checkpoint: MonthlyCheckpoint | None = None,
     inventory_dir: Path | None = None,
     rental_dir: Path | None = None,
     drive_root: Path | None = None,
@@ -400,15 +395,9 @@ def score_model_c(
         drive_root=drive_root,
         selection_metric=selection_metric,
         include_inventory=include_inventory and data.region == SEOUL,
-        checkpoint=checkpoint,
         horizon=data.horizon,
     )
     if diagnostics is not None:
-        for target in data.horizon.targets:
-            if target not in diagnostics.targets:
-                if checkpoint is not None:
-                    checkpoint.boundary()
-                scoring(target)
         report["training_diagnostics"] = diagnostics.targets
     return report
 
@@ -433,8 +422,6 @@ def train_model_c(
     run_id: str | None = None,
     run_title: str | None = None,
     resume: bool = False,
-    validation_dir: Path | None = None,
-    boundary: Callable[[], None] | None = None,
     horizon: PredictionHorizon | None = None,
     run_description: str | None = None,
     expected_datasets: dict[str, str] | None = None,
@@ -468,10 +455,7 @@ def train_model_c(
         list(tuning_validation_months), tuning_origin
     )
     if region == DAEJEON:
-        check_training_periods(
-            training,
-            (selection.validation_start, selection.validation_end, *study_months),
-        )
+        check_training_periods(training, (selection.validation_start, selection.validation_end, *study_months))
     created_at = datetime.now(timezone(timedelta(hours=9)))
     # 제목은 표시용이며 중복될 수 있다. 경로와 이력 연결은 실행 ID만 사용한다.
     title = validate_run_title(run_title or "") or created_at.date().isoformat()
@@ -587,9 +571,7 @@ def train_model_c(
             ),
         ) as data:
             references = [dataset_reference(item) for item in data.inputs]
-            policy = (
-                daejeon_policy.metadata(data.target_basis) if region == DAEJEON else {}
-            )
+            policy = daejeon_policy.metadata(data.target_basis) if region == DAEJEON else {}
             if tuning_origin is not None:
                 # Compare actual staged inputs, including the roles and hashes of every month.
                 context = {
@@ -625,9 +607,7 @@ def train_model_c(
                             synchronous=True,
                             params=[
                                 Param(key, str(value))
-                                for key, value in dict(
-                                    policy, target_basis=data.target_basis
-                                ).items()
+                                for key, value in dict(policy, target_basis=data.target_basis).items()
                             ],
                         )
                     if tuning_origin is not None:
@@ -732,7 +712,7 @@ def train_model_c(
             }
             artifacts = ModelArtifacts(models_dir, manifest, data.horizon)
             if resume:
-                artifacts.resume(threads, boundary=boundary)
+                artifacts.resume(threads)
             restored_targets = _fit_targets(
                 data,
                 algorithm=algorithm,
@@ -740,30 +720,13 @@ def train_model_c(
                 report=report,
                 checkpoints=checkpoints,
                 sink=artifacts,
-                boundary=boundary,
             )
-            if boundary:
-                boundary()
             if tracking is not None:
                 tracking.stage = "score"
             count = data.horizon.model_count
-            checkpoint = None
-            if validation_dir is not None and boundary is not None:
-                checkpoint = MonthlyCheckpoint(
-                    validation_dir,
-                    {
-                        "run_id": run_id,
-                        "fit": fit_identity(artifacts.manifest),
-                        "datasets": references,
-                        "scoring_version": FLOW_SCORING_VERSION,
-                        "sha256": artifacts.verified_manifest()["model_sha256"],
-                    },
-                    boundary,
-                )
             metrics = score_model_c(
                 data,
                 artifacts,
-                checkpoint=checkpoint,
                 algorithm=algorithm,
                 threads=threads,
                 inventory_dir=inventory_dir,
@@ -780,8 +743,6 @@ def train_model_c(
                 ),
             )
 
-        if boundary:
-            boundary()
         if tracking is not None:
             tracking.stage = "save"
         report(Progress("save", "저장 모델 확인 및 검증 결과 저장 중", count, 1))
@@ -815,11 +776,6 @@ def train_model_c(
                 json.dumps(content, ensure_ascii=False, indent=2, allow_nan=False),
                 encoding="utf-8",
             )
-        for name, content in (("manifest", manifest), ("metrics", metrics)):
-            if json.loads((saved / f"{name}.json").read_bytes()) != json.loads(
-                json.dumps(content)
-            ):
-                raise ValueError(f"모델 저장 결과가 다릅니다. {name}")
         if tracking is not None:
             tracking.stage = "tracking"
             with record_history():
@@ -829,10 +785,6 @@ def train_model_c(
             else:
                 (saved / "run.json").unlink(missing_ok=True)
         artifacts.publish(destination)
-        if resume:
-            artifacts.cleanup_previous()
-            if checkpoint:
-                checkpoint.cleanup(validation)
     if local_only and share_drive is not None:
         warning = warning or NOTICE
     elif share_drive is not None and warning is None:
@@ -873,14 +825,12 @@ def load_reports(models_dir: Path, *, region: str = SEOUL) -> dict[str, dict]:
     return reports
 
 
-def load_refit_settings(
-    path: Path, *, region: str = SEOUL
-) -> tuple[dict, tuple[str, ...], bool]:
+def load_refit_settings(path: Path, *, region: str = SEOUL) -> tuple[dict, tuple[str, ...], bool]:
     """Read plain algorithm settings or a recommendation copied from the dashboard."""
     payload = load_training_settings(path)
     if "training_settings" not in payload and "tuning_validation_months" not in payload:
         return payload, (), False
-    if payload.pop("region", SEOUL) != region:
+    if payload.pop("region",SEOUL) != region:
         raise ValueError("추천 설정과 학습 지역이 다릅니다.")
     local_only = payload.pop("local_only", False)
     if type(local_only) is not bool:
@@ -953,9 +903,7 @@ def main() -> None:
     drive_root = storage_settings.drive_root(args.drive_root)
     try:
         settings, study_months, tuning_local_only = (
-            load_refit_settings(args.settings, region=args.region)
-            if args.settings
-            else (None, (), False)
+            load_refit_settings(args.settings,region=args.region) if args.settings else (None, (), False)
         )
         output = train_model_c(
             args.dataset_dir,

@@ -2,7 +2,6 @@
 
 import argparse
 import json
-import logging
 import os
 import re
 import shutil
@@ -35,7 +34,6 @@ from ai_backend.features.sharing_policy import (
     restricted_file,
     run_local_only,
 )
-from ai_backend.local_job import WorkflowStopped
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.inventory_benchmarks import METHODS
@@ -141,9 +139,7 @@ class TrainingFailure:
     title: str
 
 
-def list_training_failures(
-    directory: Path, *, region: str | None = None
-) -> list[TrainingFailure]:
+def list_training_failures(directory: Path, *, region: str | None = None) -> list[TrainingFailure]:
     if not (directory / "tracking.db").is_file():
         return []
     client = tracking_client(directory)
@@ -369,18 +365,6 @@ def tracked_run(
             synchronous=True,
         )
         yield run
-    except WorkflowStopped:
-        for attempt in range(1, 4):
-            try:
-                run.client.set_terminated(run.id, status="KILLED")
-                break
-            except HISTORY_ERRORS:
-                logging.getLogger(__name__).warning(
-                    "MLflow 중지 기록 실패 · %s · %d/3", run.id, attempt, exc_info=True
-                )
-                if attempt < 3:
-                    time.sleep(0.1 * attempt)
-        raise
     except BaseException as exc:
         run.fail(exc)
         raise
@@ -547,36 +531,6 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
 
             ensure_origin_study(drive, origin, source_study, local_run=folder)
 
-    source_run = folder / "run.json"
-    source_paths = (source_run, *files)
-    source_versions = file_versions(source_paths)
-    expected_hashes = {
-        "run.json": checksum(source_run),
-        **{file.name: checksum(file) for file in files},
-    }
-    if file_versions(source_paths) != source_versions:
-        raise ValueError("게시 중 원본 산출물이 변경되었습니다.")
-    if not is_evaluation:
-        from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
-
-        if (
-            "model_sha256" in metadata
-            or metadata.get("scoring_version") == FLOW_SCORING_VERSION
-        ):
-            recorded = metadata.get("model_sha256")
-            models_map = metadata.get("models")
-            if (
-                not isinstance(recorded, dict)
-                or not isinstance(models_map, dict)
-                or set(recorded) != set(models_map)
-                or any(
-                    expected_hashes.get(filename) != recorded[target]
-                    for target, filename in models_map.items()
-                )
-            ):
-                raise ValueError(
-                    "저장 모델 파일의 체크섬이 manifest와 일치하지 않습니다."
-                )
     if folder.resolve() == output.resolve():
         ensure_study(output / "artifacts")
         return output
@@ -584,16 +538,9 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
         prepared = Path(temp)
         artifacts = prepared / "artifacts"
         artifacts.mkdir()
-        shutil.copyfile(source_run, prepared / "run.json")
+        shutil.copyfile(folder / "run.json", prepared / "run.json")
         for file in files:
             shutil.copyfile(file, artifacts / file.name)
-        if checksum(prepared / "run.json") != expected_hashes["run.json"] or any(
-            checksum(artifacts / file.name) != expected_hashes[file.name]
-            for file in files
-        ):
-            raise ValueError("Drive 게시 복사본의 무결성 확인에 실패했습니다.")
-        if read_run_export(prepared) != record:
-            raise ValueError("게시 중 실행 기록이 변경되었습니다.")
         ensure_study(artifacts)
         try:
             publish_directory(prepared, output)
@@ -603,7 +550,7 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
             existing = read_run_export(output)
             if existing != record or not all(
                 (destination := output / "artifacts" / path.name).is_file()
-                and expected_hashes[path.name] == checksum(destination)
+                and checksum(path) == checksum(destination)
                 for path in files
             ):
                 raise

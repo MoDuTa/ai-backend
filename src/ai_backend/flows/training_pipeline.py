@@ -3,11 +3,9 @@
 import argparse
 import errno
 from collections.abc import Callable
-from contextlib import ExitStack
 from dataclasses import replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from socket import create_connection
-from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -21,9 +19,7 @@ from prefect.settings import (
     temporary_settings,
 )
 
-from ai_backend.checkpoint_files import direct_path
 from ai_backend.core import settings as storage_settings
-from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import unversioned_feature_profile
 from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.profile_versions import (
@@ -31,12 +27,7 @@ from ai_backend.features.profile_versions import (
     LEGACY_ESTIMATED_TARGET_BASIS,
     LEGACY_NOTICE,
 )
-from ai_backend.features.regions import (
-    DAEJEON,
-    SEOUL,
-    nationwide_destination,
-    regional_output,
-)
+from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
 from ai_backend.flows.monthly_pipeline import verified_dataset_id
 from ai_backend.flows.workflow_state import (
@@ -46,9 +37,9 @@ from ai_backend.flows.workflow_state import (
     create_workflow,
     now,
 )
-from ai_backend.local_job import WorkflowStopped, local_job
+from ai_backend.local_job import local_job
 from ai_backend.preprocessing.output_lock import output_lock
-from ai_backend.storage.inputs import comparable_sources, input_path
+from ai_backend.storage.inputs import input_path
 from ai_backend.training import daejeon_policy
 from ai_backend.training.evaluate_model_c import (
     restore_catboost,
@@ -56,7 +47,6 @@ from ai_backend.training.evaluate_model_c import (
     restore_xgboost,
 )
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
-from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.lightgbm_io import load_lightgbm_model
 from ai_backend.training.model_c_data import manifest_target_basis
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
@@ -86,7 +76,8 @@ from ai_backend.training.tuning_space import tuning_space_from_config
 TRANSIENT_ERRORS = {errno.EAGAIN, errno.EIO, errno.ETIMEDOUT, errno.ECONNRESET}
 
 
-def is_transient_io_error(error: BaseException | None) -> bool:
+def retry_io(_task, _task_run, state) -> bool:
+    error = state.result(raise_on_failure=False)
     while isinstance(error, BaseException):
         if isinstance(error, OSError) and (
             error.errno in TRANSIENT_ERRORS
@@ -95,10 +86,6 @@ def is_transient_io_error(error: BaseException | None) -> bool:
             return True
         error = error.__cause__
     return False
-
-
-def retry_io(_task, _task_run, state) -> bool:
-    return is_transient_io_error(state.result(raise_on_failure=False))
 
 
 IO_TASK = {
@@ -113,7 +100,6 @@ IO_TASK = {
 def run_stage(
     job: WorkflowRecord, key: str, action: Callable[[], tuple[bool, str]]
 ) -> str:
-    job.boundary()
     started = monotonic()
     job.update_step(
         key,
@@ -125,11 +111,7 @@ def run_stage(
     )
     try:
         reused, message = action()
-    except WorkflowStopped:
-        raise
     except Exception as exc:
-        if job.stopping() and is_transient_io_error(exc):
-            raise WorkflowStopped("정지 요청으로 파일 작업 재시도 생략") from None
         job.update_step(
             key,
             status="failed",
@@ -157,91 +139,18 @@ def prepare_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> 
     run_stage(job, f"prepare:{month}", work)
 
 
-def month_folder(request: WorkflowRequest, month: str) -> Path:
-    folder = request.monthly.folder(month)
-    root = Path(request.datasets)
-    training, validation = request.months()
-    if month not in (*training, *validation) or not all(
-        direct_path(root, folder / name)
-        for name in (
-            "manifest.json",
-            "features.parquet",
-            "targets.parquet",
-            "quality.json",
-        )
-    ):
-        raise ValueError("학습셋 경로에 링크 또는 잘못된 월이 있습니다.")
-    return folder
-
-
-def _recorded_source_versions(
-    manifest: dict, region: str = SEOUL
-) -> dict[str, str | None] | None:
-    stored = manifest.get("source_versions", [])
-    if not isinstance(stored, list):
-        return None
-    recorded = {}
-    for item in stored:
-        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-            return None
-        name = item["path"]
-        if moved := nationwide_destination(PurePosixPath(name), region):
-            name = moved.as_posix()
-        if name in recorded:
-            return None
-        recorded[name] = item.get("sha256")
-    try:
-        return comparable_sources(recorded)
-    except ValueError:
-        return None
-
-
 def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> None:
     """기존 호출부도 월별 처리와 같은 기준으로 입력 판본을 확인한다."""
     request.monthly.matching_sources(month, manifest)
 
 
-def _repairable_month_manifest(
-    job: WorkflowRecord, request: WorkflowRequest, month: str, folder: Path
-) -> tuple[str, Path] | None:
-    pin = job.read()["steps"][f"dataset:{month}"].get("created_manifest")
-    manifest = folder / "manifest.json"
-    if (
-        not pin
-        or (request.model_root / job.model_id).exists()
-        or month_folder(request, month) != folder
-        or not manifest.is_file()
-        or checksum(manifest) != pin
-    ):
-        return None
-    return pin, manifest
-
-
 @task(name="월별 학습셋 생성", task_run_name="학습셋 {month}", **IO_TASK)
 def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> None:
     def work() -> tuple[bool, str]:
-        folder = month_folder(request, month)
-        try:
-            result = request.monthly.generate(month)
-        except ValueError:
-            if not folder.exists() or not (
-                repairable := _repairable_month_manifest(job, request, month, folder)
-            ):
-                raise
-            _, manifest = repairable
-            if all(
-                (folder / name).is_file()
-                for name in ("features.parquet", "targets.parquet", "quality.json")
-            ):
-                raise
-            matching_sources(request, month, read_report(manifest, preserve_io=True))
-            return True, "누락된 학습셋 파일 복구 예정"
+        result = request.monthly.generate(month)
         if result is None:
             return True, "기존 학습셋의 입력 체크섬 일치"
         features, targets = result
-        job.update_step(
-            f"dataset:{month}", created_manifest=checksum(folder / "manifest.json")
-        )
         return False, f"피처 {features:,}행 · 정답 {targets:,}행"
 
     run_stage(job, f"dataset:{month}", work)
@@ -270,45 +179,7 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
     prior = job.read()["steps"][key].get("message")
 
     def work() -> tuple[bool, str]:
-        folder = month_folder(request, month)
-        try:
-            dataset_id = request.monthly.verify(month)
-        except (ValueError, FileNotFoundError):
-            # Only repair a month created here, with its original manifest intact.
-            # A finalized model must keep its original publication checks.
-            repairable = _repairable_month_manifest(job, request, month, folder)
-            if repairable is None:
-                raise
-            pin, manifest = repairable
-            job.boundary()
-            original = read_report(manifest, preserve_io=True)
-            matching_sources(request, month, original)
-            with TemporaryDirectory(dir=folder.parent, prefix=".repair-") as tmp:
-                staged = replace(request, datasets=tmp)
-                staged.monthly.generate(month, reuse=False)
-                ready = month_folder(staged, month)
-                rebuilt = read_report(ready / "manifest.json", preserve_io=True)
-                rebuilt_sources = _recorded_source_versions(rebuilt, request.region)
-                original_sources = _recorded_source_versions(original, request.region)
-                if (
-                    staged.monthly.verify(month) != original["dataset_id"]
-                    or rebuilt.get("local_only") != original.get("local_only")
-                    or not rebuilt_sources
-                    or not original_sources
-                    or rebuilt_sources != original_sources
-                    or month_folder(request, month) != folder
-                    or checksum(manifest) != pin
-                ):
-                    raise ValueError(f"{month} 복구 결과가 원래 학습셋과 다릅니다.")
-                for name in ("features.parquet", "targets.parquet", "quality.json"):
-                    target = folder / name
-                    if not target.exists() or checksum(target) != checksum(
-                        ready / name
-                    ):
-                        (ready / name).replace(target)
-            dataset_id = request.monthly.verify(month)
-            job.update_step(key, repaired=True)
-            return False, dataset_id
+        dataset_id = request.monthly.verify(month)
         return prior == dataset_id, dataset_id
 
     return run_stage(job, key, work)
@@ -355,22 +226,6 @@ def _legacy_publication(job: WorkflowRecord, request: WorkflowRequest) -> bool:
     return _legacy_request(record, request) and _can_resume_publication(job, record)
 
 
-def _verify_model_checksums(run) -> None:
-    recorded = run.manifest.get("model_sha256")
-    files = getattr(run, "files", None)
-    if files is None:
-        return
-    if recorded is None:
-        if run.manifest.get("scoring_version") == FLOW_SCORING_VERSION:
-            raise ValueError("저장 모델의 파일 체크섬 기록이 누락되었습니다.")
-        return
-    if not isinstance(recorded, dict) or set(recorded) != set(files):
-        raise ValueError("저장 모델의 파일 체크섬 기록이 올바르지 않습니다.")
-    for target, path in files.items():
-        if not isinstance(recorded[target], str) or checksum(path) != recorded[target]:
-            raise ValueError(f"저장 모델 파일이 변경되었습니다. {path.name}")
-
-
 def checked_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
 ) -> Path:
@@ -393,8 +248,7 @@ def checked_model(
     if run.region != request.region:
         raise ValueError("저장 모델과 워크플로우의 지역이 다릅니다.")
     if request.region == DAEJEON and (
-        manifest_target_basis(run.manifest)
-        != daejeon_policy.BASES[request.target_policy]
+        manifest_target_basis(run.manifest) != daejeon_policy.BASES[request.target_policy]
     ):
         raise ValueError("저장 모델과 워크플로우의 대전 정답 정책이 다릅니다.")
     if run.algorithm != request.algorithm:
@@ -436,7 +290,6 @@ def checked_model(
         or run.manifest.get("tuning_origin") != _workflow_origin(job, request)
     ):
         raise ValueError("저장 모델의 요청 설정 또는 데이터 버전이 일치하지 않습니다.")
-    _verify_model_checksums(run)
     return folder
 
 
@@ -478,20 +331,10 @@ def train_workflow_model(
         saved = train_model_c(
             request.dataset_root,
             Path(request.models),
-            Selection(
-                request.profile,
-                training,
-                request.start,
-                request.end,
-                request.max_minutes,
-            ),
+            Selection(request.profile, training, request.start, request.end, request.max_minutes),
             region=request.region,
-            inventory_dir=input_path(drive, INVENTORY_COUNTS)
-            if request.region == SEOUL
-            else None,
-            rental_dir=input_path(drive, RENTAL_COUNTS)
-            if request.region == SEOUL
-            else None,
+            inventory_dir=input_path(drive, INVENTORY_COUNTS) if request.region == SEOUL else None,
+            rental_dir=input_path(drive, RENTAL_COUNTS) if request.region == SEOUL else None,
             rounds=request.rounds,
             settings=request.settings,
             algorithm=request.algorithm,
@@ -501,8 +344,6 @@ def train_workflow_model(
             tracking_dir=Path(request.tracking),
             run_id=job.model_id,
             resume=True,
-            boundary=job.boundary,
-            validation_dir=job.path.parent / "validation",
             expected_datasets=datasets,
             require_tracking=True,
             tuning_origin=origin,
@@ -578,19 +419,14 @@ def validate_and_publish(
         ):
             raise ValueError("MLflow와 저장된 모델 선택 지표가 다릅니다.")
 
-        verified_points: set[tuple[str, int]] = set()
-
-        def verify_point(key: str, expected: float | None, *, step: int = 0) -> None:
-            metric_name = f"validation/{key}"
-            verified_points.add((metric_name, step))
+        def verify_point(key: str, expected: float | None) -> None:
             values = [
                 p["value"]
-                for p in export["metrics"].get(metric_name, ())
-                if p["step"] == step
+                for p in export["metrics"].get(f"validation/{key}", ())
+                if p["step"] == 0
             ]
             if (expected is None and values) or (
-                expected is not None
-                and (not values or any(value != expected for value in values))
+                expected is not None and expected not in values
             ):
                 raise ValueError(f"MLflow와 저장된 검증 지표가 다릅니다. {key}")
 
@@ -612,91 +448,16 @@ def validate_and_publish(
             ):
                 raise ValueError("구버전 모델과 게시 기록의 평가 기준이 다릅니다.")
             if (
-                stored.get("overall") != report["overall"]
-                or stored.get("monthly") != report["monthly"]
-                or stored.get("target_averages") != report["target_averages"]
+                stored.get("target_averages") != report["target_averages"]
                 or "selection_score" not in stored
                 or stored["selection_score"] != report["selection_score"]
             ):
                 raise ValueError("저장된 종합 점수가 타깃별 지표와 일치하지 않습니다.")
-            for prefix, step, scores in (
-                ("", 0, report["overall"]),
-                *(
-                    ("monthly/", int(month.replace("-", "")), values)
-                    for month, values in report["monthly"].items()
-                ),
-            ):
-                for target, row in scores.items():
-                    for metric, value in row.items():
-                        verify_point(f"{prefix}{target}/{metric}", value, step=step)
             verify_point("score", report["selection_score"])
-            for prefix, step, row in (
-                ("", 0, report["target_averages"]["overall"]),
-                *(
-                    ("monthly/", int(month.replace("-", "")), values)
-                    for month, values in report["target_averages"]["monthly"].items()
-                ),
-            ):
-                for metric, value in row.items():
-                    verify_point(
-                        f"{prefix}{request.horizon.mean_metric}/{metric}",
-                        value,
-                        step=step,
-                    )
-            for minutes, key in (
-                (60, "inventory_comparison"),
-                (120, "inventory_comparison_120"),
-            ):
-                prefix = f"inventory_{minutes}_comparison"
-                recorded_in_export = any(
-                    name.startswith(f"validation/{prefix}/")
-                    for name in export["metrics"]
-                )
-                comparison = report.get(key)
-                if comparison is None:
-                    if key in stored or recorded_in_export:
-                        raise ValueError(
-                            f"저장된 재고 비교 지표를 확인할 수 없습니다. {key}"
-                        )
-                    continue
-                if stored.get(key) != comparison or set(comparison["monthly"]) != set(
-                    run.validation_months
-                ):
-                    raise ValueError(
-                        f"저장된 재고 비교 지표가 일치하지 않습니다. {key}"
-                    )
-                for scope, step, row in (
-                    (prefix, 0, comparison["overall"]),
-                    *(
-                        (f"{prefix}/monthly", int(month.replace("-", "")), values)
-                        for month, values in comparison["monthly"].items()
-                    ),
-                    *(
-                        (f"{prefix}/periods/{period}", 0, values)
-                        for period, values in comparison["periods"].items()
-                    ),
-                ):
-                    for field in (
-                        "samples",
-                        "candidate_samples",
-                        "observed_samples",
-                        "observation_coverage_pct",
-                    ):
-                        verify_point(f"{scope}/{field}", row.get(field), step=step)
-                    for method in (*METHODS, "improvement_pct"):
-                        for metric, value in row[method].items():
-                            verify_point(f"{scope}/{method}/{metric}", value, step=step)
-            for metric_name, points in export["metrics"].items():
-                if not metric_name.startswith("validation/"):
-                    continue
-                for point in points:
-                    if (metric_name, point["step"]) not in verified_points:
-                        raise ValueError(
-                            f"MLflow에 기록된 검증 지표가 저장된 결과에 없습니다. {metric_name}"
-                        )
+            for metric, value in report["target_averages"]["overall"].items():
+                verify_point(f"{request.horizon.mean_metric}/{metric}", value)
         if "elevation" in request.features:
             return False, str(folder)
-        job.begin_publish()
         return False, str(publish_run(folder, Path(request.drive)))
 
     output = run_stage(job, "validate", work)
@@ -771,14 +532,12 @@ def tune_workflow_settings(
                 storage_dir=storage,
                 study_name=study_name,
                 resume=resume,
-                workflow_job=job,
                 n_trials=request.tuning_trials,
                 selection_metric=request.selection_metric,
                 tracking_dir=Path(request.tracking),
                 operator=request.operator,
                 expected_datasets=datasets,
             )
-            job.boundary()
             number = report["ranking"][0]["trial"]
             origin = trial_origin(report, number)
 
@@ -794,7 +553,6 @@ def tune_workflow_settings(
             training_settings=origin["training_settings"],
             tuning_origin=origin,
         )
-        job.boundary()
         if "share_digest" in origin and not report.get("share_digest"):
             publish_study(drive, report)
         return (
@@ -840,9 +598,7 @@ def _pending_publication(
     finished = {"completed", "reused"}
     # 평가 기준 v2는 모델 저장 후 진행 기록만 실패한 경우도 게시 검증을 거친다.
     if run.profile != previous.profile or not _can_resume_publication(
-        job,
-        record,
-        current_scoring=run.manifest.get("scoring_version") == FLOW_SCORING_VERSION,
+        job, record, current_scoring=run.manifest.get("scoring_version") == FLOW_SCORING_VERSION
     ):
         raise ValueError("이전 피처 조합으로 학습을 완료한 기록이 일치하지 않습니다.")
 
@@ -883,14 +639,8 @@ def _pending_publication(
     log_prints=True,
 )
 @local_job()
-def training_workflow(root: str, job_id: str) -> str | None:
-    try:
-        return run_workflow_steps(WorkflowRecord(Path(root), job_id))
-    except WorkflowStopped:
-        return None
-
-
-def run_workflow_steps(job: WorkflowRecord) -> str:
+def training_workflow(root: str, job_id: str) -> str:
+    job = WorkflowRecord(Path(root), job_id)
     data = job.read()
     job.update(prefect_runs=[*data["prefect_runs"], str(flow_run.id)])
     request = WorkflowRequest(**data["request"])
@@ -905,42 +655,25 @@ def run_workflow_steps(job: WorkflowRecord) -> str:
     training, validation = request.months()
     months = (*training, *validation)
     for month in months:
-        job.boundary()
         prepare_month(job, request, month)
     datasets = {}
     for month in months:
-        job.boundary()
         generate_month(job, request, month)
-        job.boundary()
         datasets[month] = verify_month(job, request, month)
-        job.boundary()
         share_month(job, request, month, datasets[month])
     if request.tuning_trials is not None:
         request = tune_workflow_settings(job, request, datasets)
-    job.boundary()
     train_workflow_model(job, request, datasets)
-    job.boundary()
     return validate_and_publish(job, request, datasets)
 
 
 @local_job()
-def execute_workflow(job: WorkflowRecord) -> str | None:
-    with ExitStack() as stack:
-        stack.enter_context(output_lock(job.root / ".workflow.lock"))
-        with job.state_lock():
-            data = job.read()
-            if data["status"] == "completed":
-                return data["output"]
-            stack.enter_context(job.execution_lock())
-            job.write(
-                {
-                    **data,
-                    "status": "running",
-                    "attempt": data["attempt"] + 1,
-                    "publishing": False,
-                    "error": "",
-                }
-            )
+def execute_workflow(job: WorkflowRecord) -> str:
+    with output_lock(job.root / ".workflow.lock"):
+        data = job.read()
+        if data["status"] == "completed":
+            return data["output"]
+        job.update(status="running", attempt=data["attempt"] + 1, error="")
         try:
             if "elevation" not in data["request"]["features"] and use_configured_api():
                 output = training_workflow(str(job.root), job.id)
@@ -949,17 +682,10 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
                     {PREFECT_API_URL: None, PREFECT_SERVER_EPHEMERAL_ENABLED: True}
                 ):
                     output = training_workflow(str(job.root), job.id)
-        except WorkflowStopped:
-            job.finish_stop()
-            return None
         except Exception as exc:
-            job.update(
-                status="failed", publishing=False, error=redact_user_home(str(exc))
-            )
+            job.update(status="failed", error=redact_user_home(str(exc)))
             raise RuntimeError(str(exc)) from exc
-        if not job.complete(output):
-            job.finish_stop()
-            return None
+        job.update(status="completed", output=output)
         return output
 
 
@@ -1076,6 +802,7 @@ def main() -> None:
                     region=args.region,
                     include_estimated_zeros=args.include_estimated_zeros,
                     target_policy=args.target_policy,
+
                     max_minutes=args.max_minutes or 60,
                     tuning_trials=args.tune_trials,
                     tuning_space=load_training_settings(args.tune_space)
@@ -1089,11 +816,7 @@ def main() -> None:
                 ),
             )
         print(f"워크플로우 ID · {job.id}", flush=True)
-        output = execute_workflow(job)
-        if output is None:
-            print("안전 정지 완료")
-            raise SystemExit(3)
-        print(output)
+        print(execute_workflow(job))
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"워크플로우 오류 · {exc}\n")
 

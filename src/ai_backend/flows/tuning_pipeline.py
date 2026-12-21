@@ -42,7 +42,6 @@ def search_trials(
     tracking_dir: Path | None,
     operator: Operator,
     request: dict,
-    workflow_job=None,
 ) -> dict:
     log = get_run_logger()
     run_id = str(flow_run.id)
@@ -74,19 +73,6 @@ def search_trials(
         # Snapshot the report while this execution still holds the study's writer lock.
         summary.update(study_summary(study), mlflow_run_id=parent_id)
 
-    if workflow_job:
-        workflow_job.boundary()
-
-    def trial_end(study, trial):
-        tracker.record_trial(study, trial)
-        if workflow_job and workflow_job.stopping():
-            study.stop()
-
-    def progress(message):
-        log.info(message)
-        if workflow_job:
-            workflow_job.update_step("tune", message=message)
-
     options = dict(request)
     space = build_tuning_space(**options.pop("space"))
     tune_model_c(
@@ -95,14 +81,11 @@ def search_trials(
         storage_dir=storage_dir,
         study_name=study_name,
         resume=resume,
-        progress=progress,
-        stop_requested=workflow_job.stopping if workflow_job else None,
+        progress=log.info,
         on_study_ready=ready,
-        on_trial_end=trial_end,
+        on_trial_end=tracker.record_trial,
         on_study_exit=finished,
     )
-    if workflow_job and workflow_job.stopping():
-        return summary
     if not summary["ranking"]:
         raise NoRankedTrials(summary)
     return summary
@@ -136,7 +119,6 @@ def run_tuning_flow(
     timeout_seconds: float | None = None,
     tracking_dir: Path | None = None,
     operator: Operator | None = None,
-    workflow_job=None,
     expected_datasets: dict[str, str] | None = None,
 ) -> dict:
     """Run from the CLI or a parent flow, retaining the same study name on task retries."""
@@ -177,5 +159,4 @@ def run_tuning_flow(
             tracking_dir=tracking_dir,
             operator=operator if operator is not None else Operator.configured(),
             request=request,
-            workflow_job=workflow_job,
         )

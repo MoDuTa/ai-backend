@@ -30,14 +30,6 @@ from ai_backend.training.inventory_benchmarks import (
     load_history,
 )
 from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, month_end
-from ai_backend.training.monthly_checkpoint import (
-    InventorySnapshot,
-    MonthlyCheckpoint,
-    directory_files,
-    inventory_inputs,
-    inventory_paths,
-    stage_inventory_inputs,
-)
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
 
 FLOW_TARGETS = (*TARGETS, "rental_0_60", "return_0_60")
@@ -208,8 +200,6 @@ def score_inventory(
     *,
     use_history: bool,
     minutes: int = 60,
-    require_stock: bool = False,
-    require_next_stock: bool | None = None,
 ) -> None:
     if minutes not in (60, 120):
         raise ValueError("재고 평가는 60분 또는 120분만 지원합니다.")
@@ -250,25 +240,14 @@ def score_inventory(
             raise ValueError(f"{month} 재고 평가에 중복 대여소·정각 키가 있습니다.")
         candidates += counts
     scores.candidates = candidates
-    stock_path = (
-        inventory_dir / f"{month}.parquet" if inventory_dir is not None else None
-    )
-    if stock_path is None or not stock_path.is_file():
-        if require_stock:
-            raise FileNotFoundError(
-                f"{month} 확인된 실측 재고 파일에 접근할 수 없습니다. {stock_path}"
-            )
+    if inventory_dir is None or not (inventory_dir / f"{month}.parquet").is_file():
         return
     # 종료 재고는 시점 관측값이다. 다음 달 00:00은 평가 기간 내부의 월 경계에만 사용한다.
     files = [str(inventory_dir / f"{month}.parquet")]
-    if following < cutoff and require_next_stock is not False:
+    if following < cutoff:
         next_stock = inventory_dir / f"{following:%Y-%m}.parquet"
         if next_stock.is_file():
             files.append(str(next_stock))
-        elif require_next_stock:
-            raise FileNotFoundError(
-                f"{month} 월말 평가에 필요한 다음 달 재고 파일에 접근할 수 없습니다. {next_stock}"
-            )
     # 실제 정각 재고를 두 시점에서 모두 관측한 행을 평가합니다.
     # 대여·반납 정답의 유무는 재고 평가 표본을 결정하지 않습니다.
     history_join = (
@@ -426,7 +405,6 @@ def evaluate_months(
     drive_root: Path | None = None,
     selection_metric: str = "mae",
     include_inventory: bool = True,
-    checkpoint: MonthlyCheckpoint | None = None,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> dict:
     """Score flows for every run; tuning trials can skip inventory and its historical baselines."""
@@ -439,8 +417,8 @@ def evaluate_months(
     if include_inventory and drive_root is not None:
         inventory_dir = inventory_dir or input_path(drive_root, INVENTORY_COUNTS)
         rental_dir = rental_dir or input_path(drive_root, RENTAL_COUNTS)
-    candidates = None
-    if durations and rental_dir is not None:
+    evidence = None
+    if include_inventory and rental_dir is not None:
         rental_root = rental_dir.resolve()
         evidence_dir = rental_root.parent / "features"
         # 공용 폴더 바로 옆에 있는 별도 추출본에도 공용 수집 근거를 적용하지 않습니다.
@@ -454,89 +432,13 @@ def evaluate_months(
             operations, coverage = (
                 evidence_dir / Path(path).name for path in TARGET_EVIDENCE_FILES
             )
-            candidates = (operations, coverage)
+            if operations.is_file() and coverage.is_file():
+                evidence = (operations, coverage)
     cutoff = month_end(months[-1])
-    snapshot = InventorySnapshot() if checkpoint and durations else None
-    seen = set()
-
-    def selected_evidence():
-        return (
-            candidates if candidates and all(p.is_file() for p in candidates) else None
-        )
-
-    def selection(month=None):
-        directories = {}
-        listings = {}
-        if checkpoint and durations:
-            paths = {
-                "inventory": inventory_dir,
-                "rental": rental_dir,
-                "evidence": candidates[0].parent if candidates else None,
-            }
-            try:
-                for key, folder in paths.items():
-                    if folder is None:
-                        continue
-                    if folder not in listings:
-                        observed = set()
-                        listings[folder] = observed
-                        listings[folder] = directory_files(folder, observed=observed)
-                    directories[key] = listings[folder] is not None
-                    if directories[key]:
-                        seen.add(key)
-                    elif key in seen:
-                        raise OSError(f"검증 경로 연결이 끊겼습니다. {key}")
-                evidence = selected_evidence()
-            except OSError:
-                if month is not None and inventory_dir is not None:
-                    for target_month in dict.fromkeys(months):
-                        found = {
-                            key: True
-                            for key, path in inventory_paths(
-                                target_month, cutoff, inventory_dir, rental_dir
-                            )
-                            if path.name in (listings.get(path.parent) or ())
-                        }
-                        if "stock" not in found:
-                            found = {k: v for k, v in found.items() if k == "next"}
-                        if not found:
-                            continue
-                        has_history = any(key not in ("stock", "next") for key in found)
-                        if (
-                            has_history
-                            and candidates
-                            and all(
-                                p.name in (listings.get(p.parent) or ())
-                                for p in candidates
-                            )
-                        ):
-                            found.update({p.name: True for p in candidates})
-                        identity = checkpoint.identity(
-                            target_month, months, horizon, selection_metric, found
-                        )
-                        identity["directories"] = directories
-                        checkpoint.remember_interrupted_listing(target_month, identity)
-                raise
-        else:
-            evidence = selected_evidence()
-        return directories, evidence, listings
-
-    def compute(month, identity, evidence):
-        # 체크포인트 검증은 모든 예측 구간에 같은 입력 목록을 사용한다.
-        stock_dir = inventory_dir
-        selected_files = None
-        require_next_stock = None
-        if identity is not None:
-            inputs = identity["inputs"]
-            if not inputs.get("stock"):
-                stock_dir = None
-            require_next_stock = inputs.get("next") is not None
+    for month in months:
+        if progress:
+            progress(month)
         with ExitStack() as cache:
-            if identity is not None and stock_dir is not None:
-                folder = cache.enter_context(TemporaryDirectory(dir=scratch_root()))
-                stock_dir, selected_files, evidence = stage_inventory_inputs(
-                    Path(folder), month, stock_dir, rental_dir, evidence, inputs
-                )
             month_features = features
             stock_file, flow_file = inventory_features[month], staged[month]
             if callable(features):
@@ -546,14 +448,16 @@ def evaluate_months(
                 )
                 stock_file = flow_file
             scores = score_flows(db, str(flow_file), month_features, horizon)
-            stocks = {}
+            monthly[month] = summarize(scores)
+            for key, errors in scores.items():
+                totals[key].merge(errors)
             for minutes in durations:
                 inventory = InventoryScores()
                 use_history = False
                 try:
-                    if stock_dir is not None and (
-                        identity is not None
-                        or (stock_dir / f"{month}.parquet").is_file()
+                    if (
+                        inventory_dir is not None
+                        and (inventory_dir / f"{month}.parquet").is_file()
                     ):
                         use_history = load_history(
                             db,
@@ -561,23 +465,15 @@ def evaluate_months(
                             date.fromisoformat(f"{month}-01"),
                             evidence=evidence,
                             minutes=minutes,
-                            selected_files=selected_files,
                         )
-                except (duckdb.Error, OSError, ValueError, MemoryError) as exc:
-                    if checkpoint:
-                        # The input-only partial was saved before compute().
-                        raise RuntimeError(
-                            f"{month} 대여·반납 완료 · 재고 검증 실패 · 이어 실행 필요 ({exc})"
-                        ) from exc
-                    if isinstance(exc, MemoryError):
-                        raise
+                except (duckdb.Error, OSError, ValueError) as exc:
                     inventory_notes.append(
                         f"{month} 과거 대여·반납 집계를 읽지 못했습니다. {exc}"
                     )
                 try:
                     score_inventory(
                         db,
-                        stock_dir,
+                        inventory_dir,
                         stock_file,
                         month,
                         cutoff,
@@ -585,113 +481,16 @@ def evaluate_months(
                         inventory,
                         use_history=use_history,
                         minutes=minutes,
-                        require_stock=identity is not None and stock_dir is not None,
-                        require_next_stock=require_next_stock,
                     )
-                except (duckdb.Error, OSError, ValueError, MemoryError) as exc:
-                    if checkpoint:
-                        # The input-only partial was saved before compute().
-                        raise RuntimeError(
-                            f"{month} 대여·반납 완료 · 재고 검증 실패 · 이어 실행 필요 ({exc})"
-                        ) from exc
-                    if isinstance(exc, (MemoryError, ValueError)):
-                        raise
+                except (duckdb.Error, OSError) as exc:
                     inventory_notes.append(
                         f"{month} 실측 재고를 읽지 못했습니다. {exc}"
                     )
                     # 평가는 월 단위로 완료된 결과만 사용합니다.
                     inventory = InventoryScores(candidates=inventory.candidates)
-                stocks[minutes] = inventory
-            return scores, stocks
-
-    def month_identity(month, directories, evidence, listings):
-        def identify(inputs):
-            result = checkpoint.identity(
-                month, months, horizon, selection_metric, inputs
-            )
-            result["directories"] = directories
-            return result
-
-        inputs = (
-            inventory_inputs(
-                month,
-                cutoff,
-                inventory_dir,
-                rental_dir,
-                evidence,
-                snapshot=snapshot,
-                listings=listings,
-                before_hash=lambda selected: checkpoint.remember_selection(
-                    month, identify(selected)
-                ),
-            )
-            if durations
-            else {}
-        )
-        return identify(inputs)
-
-    fixed_selection = selection() if checkpoint is None else None
-    for month in dict.fromkeys(months):
-        identity = cached = None
-        if checkpoint:
-            checkpoint.boundary()
-        if progress:
-            progress(month)
-        directories, evidence, listings = (
-            fixed_selection if fixed_selection is not None else selection(month)
-        )
-        if checkpoint:
-            identity = month_identity(month, directories, evidence, listings)
-            present = (
-                {
-                    key
-                    for key, path in inventory_paths(
-                        month, cutoff, inventory_dir, rental_dir
-                    )
-                    if path.name in (listings.get(path.parent) or ())
-                }
-                | {p.name for p in evidence or ()}
-                if durations and inventory_dir is not None
-                else None
-            )
-            cached = checkpoint.load(month, identity, present=present)
-        if cached is None:
-            if snapshot is not None:
-                # Preserve the selected inputs even if prediction or final verification fails.
-                checkpoint.save(month, identity, {}, {}, partial=True)
-            scores, stocks = compute(month, identity, evidence)
-            if checkpoint:
-                if durations:
-                    current_dirs, current_evidence, current_files = selection()
-                    if (
-                        current_dirs != directories
-                        or current_evidence != evidence
-                        or identity["inputs"]
-                        != inventory_inputs(
-                            month,
-                            cutoff,
-                            inventory_dir,
-                            rental_dir,
-                            evidence,
-                            listings=current_files,
-                        )
-                    ):
-                        raise ValueError(
-                            f"{month} 검증 중 재고 또는 과거 이용량 자료가 변경되었습니다."
-                        )
-                checkpoint.save(month, identity, scores, stocks)
-        else:
-            scores, stocks = cached
-        monthly[month] = summarize(scores)
-        for key, errors in scores.items():
-            totals[key].merge(errors)
-        for minutes, inventory in stocks.items():
-            comparisons[minutes][month] = inventory.comparison()
-            stock_totals[minutes].merge(inventory)
-            monthly[month][f"inventory_{minutes}"] = inventory.model.report()
-    if snapshot is not None:
-        _, final_evidence, final_files = selection()
-        snapshot.verify(final_evidence, final_files)
+                comparisons[minutes][month] = inventory.comparison()
+                stock_totals[minutes].merge(inventory)
+                monthly[month][f"inventory_{minutes}"] = inventory.model.report()
     overall = summarize(totals)
     for minutes, total in stock_totals.items():
         overall[f"inventory_{minutes}"] = total.model.report()
