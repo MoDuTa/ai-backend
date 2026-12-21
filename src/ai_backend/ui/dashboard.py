@@ -513,8 +513,12 @@ def dashboard(
         )
 
     def apply_model_settings(item) -> None:
-        if busy or training_job.occupied or region_field.value != SEOUL:
-            ui.notify("진행 중인 작업이 없는 서울 탭에서 불러오세요.", type="warning")
+        if busy or training_job.occupied:
+            ui.notify("진행 중인 작업이 끝난 뒤 설정을 불러오세요.", type="warning")
+            return
+        # 지역을 전환하는 동안 이전 검증 패널에서 늦게 도착한 클릭도 차단한다.
+        if item.region != active_region or region_field.value != active_region:
+            ui.notify("현재 선택한 지역의 모델만 불러올 수 있습니다.", type="warning")
             return
         try:
             settings.load_model(item)
@@ -1160,7 +1164,7 @@ def dashboard(
                         operator,
                         region=area,
                         evaluation=training_job.evaluations[area],
-                        load_settings=apply_model_settings if area == SEOUL else None,
+                        load_settings=apply_model_settings,
                         open_tuning_origin=open_model_study,
                     )
         with ui.tab_panel(workflow_tab):

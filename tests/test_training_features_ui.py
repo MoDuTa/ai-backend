@@ -4,6 +4,7 @@ import asyncio
 import json
 from dataclasses import replace
 from functools import partial
+from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -104,6 +105,27 @@ def test_manual_subset_and_saved_settings(monthly_page, tmp_path, monkeypatch):
     asyncio.run(exercise())
 
 
+def test_reject_delayed_settings_from_other_region(dashboard_page, monkeypatch):
+    callbacks = {}
+    workspace = dashboard_ui.validation_workspace
+
+    def capture(*args, **kwargs):
+        callbacks[kwargs["region"]] = kwargs["load_settings"]
+        return workspace(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_ui, "validation_workspace", capture)
+
+    async def exercise():
+        async with user_simulation(dashboard_page) as user:
+            await select_months(user)
+            # 대전 패널의 이전 클릭이 서울을 선택한 뒤 도착한 경우
+            with user:
+                callbacks["daejeon"](SimpleNamespace(region="daejeon"))
+            assert user.notify.contains("현재 선택한 지역의 모델만 불러올 수 있습니다.")
+
+    asyncio.run(exercise())
+
+
 def test_daejeon_reuses_generated_months(monthly, tmp_path):
     plan = replace(monthly, features=("month", "season"))
     for month in ("2025-06", "2025-07"):
@@ -115,7 +137,7 @@ def test_daejeon_reuses_generated_months(monthly, tmp_path):
 
     async def exercise():
         async with user_simulation(page) as user:
-            await select_daejeon(user)
+            region = await select_daejeon(user)
             user.find(kind=ui.tab, content="학습").click()
             [horizon] = user.find(marker="training-horizon").elements
             with user:
@@ -144,6 +166,44 @@ def test_daejeon_reuses_generated_months(monthly, tmp_path):
             model = read_model_run(folder, "로컬")
             assert model.training_features == ("season",)
             assert "season" in model.columns and "month_of_year" not in model.columns
+
+            # 다른 설정으로 바꿔 둔 뒤 대전 모델을 불러와 원래 조합으로 재학습한다.
+            with user:
+                mode.set_value("all")
+            user.find(marker="algorithm-catboost").click()
+            user.find(kind=ui.tab, content="성능 검증").click()
+            marker = f"select-{model.identity}"
+            await user.should_see(marker=marker, retries=100)
+            user.find(marker=marker).click()
+            [saved] = user.find(kind=ui.expansion, content="저장된 학습 설정").elements
+            with user:
+                saved.set_value(True)
+            user.find(marker="reuse-model-settings").click()
+            await user.should_see(f"설정 원본 · {model.version}")
+            await user.should_see("불러온 설정의 피처를 유지합니다")
+            [summary] = user.find(marker="effective-settings").elements
+            assert json.loads(summary.text) == model.manifest["training_settings"]
+            assert region.value == "daejeon"
+            assert not mode.visible and not groups.visible
+            assert list(folder.parent.glob("run-*")) == [folder]
+
+            user.find(marker="run-title").type("타슈 설정 재사용")
+            user.find(kind=ui.button, content="학습 시작").click()
+            await user.should_see("학습과 검증 완료 · 타슈 설정 재사용", retries=400)
+            [new_folder] = set(folder.parent.glob("run-*")) - {folder}
+            refit = read_model_run(new_folder, "로컬")
+            assert refit.region == model.region == "daejeon"
+            assert refit.algorithm == model.algorithm
+            assert refit.training_features == model.training_features
+            assert refit.tuning_validation_months == model.validation_months
+            assert (
+                refit.manifest["training_settings"]
+                == model.manifest["training_settings"]
+            )
+            with user:
+                region.set_value("seoul")
+            await user.should_see("선택할 학습셋이 없습니다.", retries=100)
+            await user.should_not_see(f"설정 원본 · {model.version}")
 
     asyncio.run(exercise())
 
