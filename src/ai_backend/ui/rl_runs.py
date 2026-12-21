@@ -14,6 +14,7 @@ from ai_backend.rebalancing.engine.mileage import (
 )
 from ai_backend.rebalancing.experiment_settings import DEFAULT_EXPERIMENT, Experiment
 from ai_backend.rebalancing.regions import SEOUL, get_region
+from ai_backend.rebalancing.training_device import DEVICES
 
 
 @dataclass(frozen=True)
@@ -31,8 +32,11 @@ class RunRequest:
     models_dir: Path = Path("data/models")
     intercept: float = -1.5
     experiment: Experiment = DEFAULT_EXPERIMENT
+    device: str = "auto"
 
     def __post_init__(self):
+        if self.device not in DEVICES:
+            raise ValueError("학습 장치를 확인하세요.")
         area = get_region(self.region)
         area.run_path(self.run_id)
         if area.mileage_only and self.policy != "E":
@@ -68,6 +72,7 @@ class SavedRun:
     updates: list[dict]
     checksum: str
     modified: float
+    device_label: str = "CPU"
 
     @property
     def policy(self):
@@ -104,7 +109,9 @@ class SavedRun:
     def intercept(self):
         return self.spec["inputs"]["days"][self.days[0]].get("citizen_intercept", -1.5)
 
-    def request(self, target: int, *, models_dir=Path("data/models")) -> RunRequest:
+    def request(
+        self, target: int, *, models_dir=Path("data/models"), device="auto"
+    ) -> RunRequest:
         if self.budget is None:
             raise ValueError(
                 "도시 예산 없이 학습한 이전 기록입니다. 새 학습을 시작하세요."
@@ -125,6 +132,7 @@ class SavedRun:
             models_dir,
             self.intercept,
             self.experiment,
+            device=device,
         )
         if (
             self.days != [d.isoformat() for d in request.days]
@@ -186,6 +194,7 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
         record["updates"],
         record["sha256"]["policy.pt"],
         manifest.stat().st_mtime,
+        device_label=record.get("device_label", "CPU"),
     )
     if saved.policy not in ("E", "F") or not saved.days:
         raise ValueError("지원하지 않는 정책 또는 학습 날짜")

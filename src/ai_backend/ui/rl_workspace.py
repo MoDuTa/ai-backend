@@ -15,6 +15,7 @@ from .rl_training import INSTALL, available
 from .training_job import JOB_BUSY_MESSAGE
 
 POLICIES = {"E": "E · 마일리지", "F": "F · 마일리지 + 트럭 개입률"}
+DEVICE_OPTIONS = {"auto": "자동 감지", "cpu": "CPU", "cuda": "GPU (NVIDIA CUDA)"}
 
 
 def _integer(value):
@@ -64,6 +65,7 @@ def _details(saved: SavedRun):
         f"시드 {spec['seed']}  ·  수집 {spec['ppo']['rollout_steps']}단계  ·  "
         f"학습률 {spec['ppo']['learning_rate']}  ·  예측기 {spec['predictor_version']}  ·  센터 {spec['mapping_version']}"
     ).classes("subtle")
+    ui.label(f"마지막 학습 장치 · {saved.device_label}").classes("subtle")
     ui.label(saved.budget_label).classes("subtle")
     ui.label(describe(saved.experiment, saved.intercept)).classes("subtle")
     ui.label(
@@ -133,7 +135,9 @@ def rl_workspace(
                 saved = runs.get(picker.value)
                 if not saved or saved.spec.get("region", SEOUL) != region:
                     raise ValueError("저장한 모델을 선택하세요.")
-                request = saved.request(_integer(target.value), models_dir=models_dir)
+                request = saved.request(
+                    _integer(target.value), models_dir=models_dir, device=device.value
+                )
             else:
                 run_id = f"{region}-{policy.value}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
                 if not predictor.value:
@@ -151,6 +155,7 @@ def rl_workspace(
                     models_dir=models_dir,
                     intercept=response.value,
                     experiment=panel.read(),
+                    device=device.value,
                 )
         except (ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
@@ -256,6 +261,7 @@ def rl_workspace(
                     288,
                     DEFAULT_DAILY_BUDGET,
                     -1.5,
+                    "auto",
                     *panel.defaults.values(),
                 ),
             )
@@ -282,6 +288,7 @@ def rl_workspace(
             select_run()
             caption.set_text("모델과 학습 기간을 선택하세요.")
             phase.set_text("실행 대기")
+            hardware.set_text("")
             progress.set_value(0)
             count.set_text("수집한 단계 없음")
             timestamp.set_text("관측 대기")
@@ -334,6 +341,11 @@ def rl_workspace(
         controls()
         request = status.request
         phase.set_text(status.stage)
+        hardware.set_text(
+            f"학습 장치 · {status.device_label}"
+            if status.device_label
+            else f"선택한 장치 · {DEVICE_OPTIONS[request.device]}"
+        )
         caption.set_text(
             f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  시드 {request.seed}  ·  일 예산 {request.budget:,}P"
         )
@@ -403,6 +415,23 @@ def rl_workspace(
                         "도시 일 예산 (P)", value=DEFAULT_DAILY_BUDGET, min=0, step=1
                     ).props("outlined dense")
                     response = response_field()
+                device = (
+                    ui.select(DEVICE_OPTIONS, label="학습 장치", value="auto")
+                    .props("outlined dense")
+                    .classes("w-full")
+                    .mark("rl-device")
+                )
+                ui.label(
+                    "새 학습과 이어서 학습에 적용합니다. 자동 감지는 CUDA를 사용할 수 있으면 GPU를, 그 외에는 CPU를 선택합니다."
+                ).classes("subtle")
+                with ui.expansion("GPU 실행 방법", icon="memory").classes("w-full"):
+                    ui.label(
+                        "NVIDIA 드라이버가 설치된 PC에서 아래 명령으로 대시보드를 실행하세요. 시뮬레이션은 CPU에서 처리합니다."
+                    ).classes("subtle")
+                    ui.code(
+                        "uv run --locked --group rl-cuda python -m ai_backend.ui.dashboard",
+                        language="powershell",
+                    ).classes("w-full")
                 panel = ExperimentPanel()
                 fields = (
                     policy,
@@ -412,6 +441,7 @@ def rl_workspace(
                     steps,
                     budget,
                     response,
+                    device,
                     *panel.controls.values(),
                 )
                 ui.label(
@@ -474,6 +504,7 @@ def rl_workspace(
                 ui.html("<h2>학습 현황</h2>")
                 ui.icon("monitor_heart", size="sm", color="primary")
             caption = ui.label("모델과 학습 기간을 선택하세요.").classes("subtle")
+            hardware = ui.label().classes("text-sm font-semibold text-primary")
             with ui.column().classes("training-state w-full gap-2"):
                 phase = ui.label("실행 대기").classes("font-bold break-all")
                 progress = (

@@ -178,6 +178,19 @@
 - **기존 국내 DEM** — 국토지리정보원 DEM 원본과 파생값, 이를 사용한 기존 산출물은 계속 로컬 전용입니다. 팀 목록에는 이름과 설명만 공유합니다. NASA 자료와 섞인 경우에도 국내 DEM의 제한을 유지합니다. 공유용 결과가 필요하면 NASA 원본에서 다시 생성합니다.
 - **게시 검증** — 원본이나 임시 사본에 적용된 `local_only`는 재시도·수동 게시에도 유지합니다. 공유 코드를 변경할 때는 임시 Drive에서 NASA 단독 자료의 게시·재조회와 국내 DEM 포함 자료의 게시 차단을 각각 검사합니다.
 
+## 강화학습 장치 선택
+
+서울 E·F와 대전 E는 **강화학습 → 학습 장치**에서 자동 감지, CPU, GPU(NVIDIA CUDA)를 선택합니다. 플랫폼을 구동하는 PC의 장치를 사용합니다. Windows·Linux에서 다음 명령 중 하나로 실행하세요. 두 그룹은 함께 설치하지 않습니다.
+
+```powershell
+# CPU 또는 CI
+uv run --locked --group rl python -m ai_backend.ui.dashboard
+# CUDA 13.2 빌드를 지원하는 NVIDIA 드라이버가 있는 PC
+uv run --locked --group rl-cuda python -m ai_backend.ui.dashboard
+```
+
+자동 감지는 설치된 PyTorch로 CUDA 계산을 확인한 후 장치를 정합니다. CPU 그룹을 설치했다면 GPU가 장착돼 있어도 CPU로 실행됩니다. GPU를 직접 선택했는데 사용할 수 없으면 날짜별 입력을 읽기 전에 중단합니다. 실행 장치는 학습 현황과 저장 모델 상세에서 확인합니다. [학습과 재개 조건](docs/rebalancing/README.md#학습-장치)을 확인하세요.
+
 ## 시작하기
 
 Python 3.13과 `uv`를 사용합니다. `$drive`에는 각 PC에서 접근 가능한 공유 Drive의 `bike-ai` 폴더를 지정합니다.

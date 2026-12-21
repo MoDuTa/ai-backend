@@ -43,6 +43,7 @@ class Status:
     cache_bytes: int = 0
     rss_bytes: int = 0
     steps_per_second: float = 0
+    device_label: str = ""
 
 
 class _Paused(Exception):
@@ -160,6 +161,7 @@ def _train(drive, request, report, stop, store):
         train_mileage,
     )
     from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
+    from ai_backend.rebalancing.training_device import device_label, resolve_device
 
     region = get_region(request.region)
     inputs = region.inputs()
@@ -177,7 +179,10 @@ def _train(drive, request, report, stop, store):
         if (
             not saved
             or saved.steps != request.completed
-            or saved.request(request.steps, models_dir=request.models_dir) != request
+            or saved.request(
+                request.steps, models_dir=request.models_dir, device=request.device
+            )
+            != request
         ):
             raise ValueError("저장 단계가 바뀌었습니다. 목록을 새로고침하세요.")
         if saved.spec["code_sha256"] != _code_hash():
@@ -185,6 +190,10 @@ def _train(drive, request, report, stop, store):
                 "저장한 학습 코드와 현재 버전이 다릅니다. 새 실행을 시작하세요."
             )
         settings = PPOSettings(**saved.spec["ppo"])
+    # 재개 조건을 통과한 뒤, 대용량 입력을 읽기 전에 장치를 확인한다.
+    report(stage="학습 장치 확인")
+    device = resolve_device(request.device)
+    report(device_label=device_label(device))
     _prepare(drive, request, report, region, inputs, store)
     layout = store.layout
     process = psutil.Process()
@@ -280,6 +289,7 @@ def _train(drive, request, report, stop, store):
                 on_update=update,
                 checkpoint=checkpoint,
                 resume=bool(request.completed),
+                device=device,
             )
     finally:
         torch.set_num_threads(original)

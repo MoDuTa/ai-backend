@@ -178,6 +178,12 @@ env.close()
 - 144단계 후 `terminated=True`가 되며 다음 날 예측을 읽지 않고 0으로 채운 종료 관측을 반환합니다. `max_steps`를 더 짧게 지정하면 마지막에 `truncated=True`와 다음 상태의 관측을 반환합니다. 이후에는 다시 초기화합니다. 수량 보존 오류는 예외로 전파합니다.
 - `policy_spec()`과 `check_policy(spec)`은 고정 크기 정책의 열 순서, 대여소·센터 ID 순서와 행동 구성을 대조합니다.
 
+## 학습 장치
+
+[대시보드 실행 명령](../../AGENTS.md#강화학습-장치-선택)에서 CPU용 `rl` 또는 CUDA용 `rl-cuda`를 선택합니다. `train_mileage`, `train_joint`, `load_policy`, `load_recorded_policy`에는 `device="auto"`, `"cpu"`, `"cuda"`를 전달할 수 있습니다. Python 함수 기본값은 기존 실험을 위해 CPU로 유지하며, 화면에서 학습을 시작할 때는 자동 감지가 기본입니다.
+
+신경망과 PPO 손실은 선택한 장치에서 계산합니다. 환경과 행동 추첨·셔플은 CPU에 유지합니다. 저장한 단계의 `manifest.json`에서 `device`, `device_label`, `spec.torch`를 확인하세요. 기존 코드·입력·설정·스레드 수 검사를 통과하고 PyTorch 버전이 같으면 CPU와 CUDA 빌드를 바꿔 재개할 수 있습니다. 장치가 달라지면 수치 차이가 발생할 수 있습니다. 코드 버전이 바뀐 이전 실행은 정책을 읽어 평가할 수 있지만 학습은 새로 시작해야 합니다.
+
 ## 모델 E 학습
 
 선택 그룹 `rl`에 Gymnasium과 PyTorch가 포함됩니다. Windows와 Linux에서는 CPU용 PyTorch를 설치합니다. [학습 함수](../../src/ai_backend/rebalancing/mileage_training.py)는 마일리지 전용 환경을 받아 [모델 E](../../src/ai_backend/rebalancing/mileage_model.py)와 갱신별 기록을 반환합니다. 파일로 남기려면 [정책 저장과 재개](#정책-저장과-재개)의 `checkpoint`를 지정하세요.

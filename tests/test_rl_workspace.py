@@ -22,6 +22,7 @@ def test_period_and_resume_validation():
     assert request.days == (DAY, DAY + timedelta(days=1))
     for change in (
         {"policy": "G"},
+        {"device": "other"},
         {"seed": -1},
         {"steps": 2.5},
         {"budget": -1},
@@ -94,7 +95,14 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
     monkeypatch.setattr(rl_workspace, "available", lambda: True)
 
     def train(drive, request, report, stop):
-        report(stage="행동 수집", stations=100, active=70, missing=28, reward=-1.25)
+        report(
+            stage="행동 수집",
+            stations=100,
+            active=70,
+            missing=28,
+            reward=-1.25,
+            device_label="GPU · 테스트 장치",
+        )
         if not stop.wait(timeout=10):
             raise RuntimeError("중단 요청 누락")
         raise rl_training._Paused
@@ -108,14 +116,19 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
         async with user_simulation(page) as user:
             await user.open("/")
             [policy] = user.find(kind=ui.toggle).elements
+            [device] = user.find(kind=ui.select, content="학습 장치").elements
+            assert device.value == "auto"
             with user:
                 policy.set_value("F")
+                device.set_value("cuda")
             start = user.find(kind=ui.button, content="새 정책 학습")
             start.click()
             await user.should_see("70 / 100곳", retries=50)
             await user.should_see("28.0%")
             await user.should_see("-1.25")
             assert slot.policy.status.request.policy == "F"
+            assert slot.policy.status.request.device == "cuda" and not device.enabled
+            await user.should_see("학습 장치 · GPU · 테스트 장치")
             assert slot.policy.status.request.budget == 30_000
             assert not next(iter(start.elements)).enabled
             user.find(kind=ui.button, content="저장 후 중단").click()
@@ -143,6 +156,7 @@ def test_region_change_clears_last_policy_metrics(tmp_path, monkeypatch):
         running=False,
         stations=20,
         active=17,
+        device_label="CPU",
     )
     area = "seoul"
 
@@ -159,12 +173,33 @@ def test_region_change_clears_last_policy_metrics(tmp_path, monkeypatch):
             user.find(kind=ui.button, content="목록 확인").click()
             await user.should_see("서울 전역")
             await user.should_see("17 / 20곳")
+            await user.should_see("학습 장치 · CPU")
+            [device] = user.find(kind=ui.select, content="학습 장치").elements
+            with user:
+                device.set_value("cpu")
             area = "daejeon"
             await user.should_see("대전 전역", retries=40)
             await user.should_not_see("17 / 20곳")
             await user.should_see("실행 대기")
+            await user.should_not_see("학습 장치 · CPU")
+            assert device.value == "auto"
+            area = "seoul"
+            await user.should_see("서울 전역", retries=40)
+            assert device.value == "cpu"
 
     asyncio.run(check())
+
+
+def test_cuda_failure_precedes_drive_access(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        rl_training, "_prepare", lambda *args: pytest.fail("입력을 읽음")
+    )
+    request = RunRequest("trial", "E", DAY, DAY, 42, 2, device="cuda")
+    with pytest.raises(RuntimeError, match="rl-cuda"):
+        rl_training.train_region(tmp_path, request, lambda **kw: None, Event())
 
 
 def _tiny_inputs(drive, days, report, region, inputs, store):
@@ -240,6 +275,8 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
         rl_training.train_region(tmp_path, request, report, stop)
     [saved], errors = list_runs()
     assert saved.steps == 2 and not errors
+    assert any(row.get("device_label") == saved.device_label for row in log)
+    assert saved.request(4, device="cuda").device == "cuda"
     assert saved.request(4).experiment == exp and saved.request(4).intercept == -0.5
     assert saved.spec["rewards"]["failures"] == 7
     assert saved.budget == saved.request(4).budget == budget
@@ -256,7 +293,8 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     assert log[-1]["saved"] == 2
     stop.clear()
     log.clear()
-    rl_training.train_region(tmp_path, saved.request(4), report, stop)
+    rl_training.train_region(tmp_path, saved.request(4, device="cpu"), report, stop)
+    assert any(row.get("device_label") == "CPU" for row in log)
     assert [x["collected"] for x in log if "collected" in x] == [2, 2, 3, 4]
     assert log[-1]["saved"] == 4
     with pytest.raises(ValueError, match="목록"):
