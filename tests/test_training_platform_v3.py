@@ -127,11 +127,14 @@ def test_two_regions_share_queue_but_not_models_or_rankings(monthly, tmp_path):
             assert all(row["stock120"] == "—" for row in rows)
         for i, plan in enumerate(pair):
             req = plan.spec.request
+            summary = plan.job.read()["resource_summary"]
+            assert "최대 입력 환산" in summary and "가용 RAM" in summary
             local = read_model_run(req.model_root / plan.job.model_id, "로컬")
             folder = (
                 HORIZON.model_root(drive, region) / req.algorithm / plan.job.model_id
             )
             shared = read_model_run(folder, "Drive")
+            assert f"피처 {len(local.columns)}개" in summary
             assert shared.region == local.region == region
             assert shared.manifest == local.manifest
             assert shared.manifest["workflow_experiment"] == plan.job.experiment_link

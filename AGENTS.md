@@ -17,6 +17,16 @@
 | 서울 | 2024-05 → 2024-06 | 대여·반납 이력과 대여소 기준판. 자동 정제할 때는 해당 월의 원본을 확인합니다. 재고 점수는 시작·종료 정각의 관측 쌍이 있어야 표시됩니다. |
 | 대전 | 2025-06 → 2025-07 | 전월 대여소 기준판과 120분 정답을 준비합니다. 예시는 정책 A의 사전 생성 정답을 사용합니다. [지역별 분할](src/ai_backend/features/daejeon_periods.py)에 따라 학습은 2025-06까지, 검증·튜닝은 2025-07~12입니다. |
 
+### 학습 전 예상 메모리
+
+**학습** 탭에서 학습 월과 검증 기간을 정하거나 **워크플로우**에서 실험을 미리 봅니다. **학습 전 예상 메모리**의 새로고침 버튼은 현재 PC의 RAM과 임시 디스크 여유를 다시 확인합니다. 아직 월별 파일이 없는 워크플로우는 생성·품질 확인 후 학습 또는 튜닝 직전의 값을 로컬 실행 기록에 남깁니다.
+
+- [예상량 계산](src/ai_backend/training/resource_estimate.py)은 각 타깃의 학습 월별 유효 행 수를 합산하고 가장 큰 타깃과 가장 넓은 피처 조합을 사용합니다. 품질표 기준 행 수에는 기간 경계에서 제외할 표본이 포함될 수 있습니다. 품질표가 없는 구버전은 두 Parquet 파일의 행 수 중 작은 값으로 상한을 잡습니다. 필수 품질표가 누락되거나 판본이 다르면 숫자를 표시하지 않습니다.
+- 입력 환산량은 행당 피처마다 4바이트, 정답 4바이트(Random Forest 8바이트), 대전 정책 C는 가중치 4바이트를 더합니다. 검증 월은 검증 사본의 디스크 사용량에만 포함합니다. 학습은 순차 실행하므로 모델 수·조합 수·Trial 수를 곱하지 않습니다.
+- 입력 환산량은 실제 최대 RAM을 보장하지 않습니다. LightGBM과 Random Forest의 메모리맵은 디스크도 사용합니다. 임시 공간에는 검증 사본과 해당 메모리맵만 반영하므로 DuckDB 작업 파일, 월별 결합 캐시, CatBoost TSV를 위한 여유를 남겨 둡니다.
+- CatBoost는 해당 지역 모델 폴더의 최근 진단 로그 5개(파일당 8 MiB 이하)에서 열 수가 같고 행 수 차이가 ±20% 이내인 완료 워커의 최대 관측 RSS를 함께 표시합니다. 피처 종류와 설정이 다를 수 있고 표본 사이의 순간 최대치는 더 높을 수 있습니다.
+- 입력 환산량과 유사 워커 관측값 중 큰 값이 현재 가용 RAM의 50% 이상이면 주의, 100% 이상이면 부족 위험을 표시합니다. 이 기준은 안내용입니다. 경고가 뜨면 학습 월이나 선택 피처 수를 줄이거나 임시 저장 위치를 바꾸고 재확인합니다. 기존 학습 시작 조건과 실제 디스크 검사는 유지합니다.
+
 ### 무엇을 다시 만들고 무엇을 공유하나요?
 
 | 상황 | 처리 방법 |
@@ -343,7 +353,7 @@ uv run --locked python -m ai_backend.flows.training_pipeline --drive-root "$driv
 [서울·대전 통합 테스트](tests/test_training_platform_v3.py)는 임시 Drive에 두 지역의 작은 자료를 만들고 같은 그룹 ID로 4건을 등록합니다. Prefect와 LightGBM으로 실제 학습·검증·게시를 수행합니다. 모델 24개가 각 지역에 저장되는지, 기준 실험과 계절 추가 실험이 같은 월별 판본을 쓰는지, 지역별 순위와 MLflow 태그가 맞는지 확인합니다. 학습 횟수를 줄인 합성 데이터이므로 성능 목표 판정이나 실자료 처리 시간 추정에 사용하지 않습니다.
 
 ```powershell
-uv run --locked pytest -q tests/test_training_platform_v3.py tests/test_workflow_comparison.py
+uv run --locked pytest -q tests/test_training_platform_v3.py tests/test_workflow_comparison.py tests/test_resource_estimate.py
 uv run --locked pytest -q tests/test_monthly_selection.py tests/test_feature_experiments.py tests/test_workflow_experiments_ui.py tests/test_regional_workflow.py
 uv run --locked pytest -q tests/test_workflow_queue.py tests/test_workflow_runner.py tests/test_workflow_stop.py tests/test_queue_staging.py tests/test_workflow_runner_prefect.py
 ```

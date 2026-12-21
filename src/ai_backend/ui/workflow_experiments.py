@@ -21,6 +21,7 @@ from ai_backend.flows.workflow_state import (
 )
 from ai_backend.training.run_history import redact_user_home
 from ai_backend.ui.monthly_selection import MonthlySelection
+from ai_backend.ui.resource_preview import ResourcePreview
 
 MODES = {
     "single": "단일 실험 · 전체 피처",
@@ -79,6 +80,7 @@ class ExperimentForm:
         self.pool.on_value_change(self.pool_changed)
         self.vary.on_value_change(self.invalidate)
         tune.on_value_change(self.mode_changed)
+        self.resources = ResourcePreview("workflow-memory-estimate")
         self.preview = (
             ui.button("실험 미리보기", icon="preview", on_click=self.build)
             .props("outline no-caps")
@@ -149,6 +151,13 @@ class ExperimentForm:
         varied = set(self.vary.value or ())
         fixed = [k for k in self.pool.value or () if k not in varied]
         self.fixed.set_text("고정 피처 · " + self.labels(fixed))
+        inputs = None
+        if self.picker.ready() and not self.comparing and self.is_current():
+            try:
+                inputs = self.get_form()[0].estimate_input()
+            except (ValueError, OSError, TypeError):
+                pass  # 설정이 완성되기 전에는 이전 예상량을 표시하지 않는다.
+        self.resources.select(inputs)
         self.update()
 
     def update(self):
@@ -200,6 +209,8 @@ class ExperimentForm:
                 return
             self.plans = plans
             self.snapshot = form
+            variants = tuple(p.spec.request.training_features for p in plans)
+            self.resources.select(form[0].estimate_input(variants))
             self.summary.set_text(plan_summary(form[0], len(plans)))
             self.rows.clear()
             with self.rows:

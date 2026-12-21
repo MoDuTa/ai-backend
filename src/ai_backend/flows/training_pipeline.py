@@ -70,6 +70,7 @@ from ai_backend.training.model_c_data import manifest_target_basis
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.prediction_horizons import SUPPORTED_HORIZONS
+from ai_backend.training.resource_estimate import resource_summary
 from ai_backend.training.run_history import (
     Operator,
     local_tracking_dir,
@@ -942,6 +943,9 @@ def run_workflow_steps(job: WorkflowRecord) -> str:
         datasets[month] = verify_month(job, request, month)
         job.boundary()
         share_month(job, request, month, datasets[month])
+    # 처음 생성한 월도 실제 학습 직전에는 품질표가 있다. 대기 중 달라진 여유량도 갱신한다.
+    job.boundary()
+    job.update(resource_summary=resource_summary(request.estimate_input()))
     if request.tuning_trials is not None:
         request = tune_workflow_settings(job, request, datasets)
     job.boundary()

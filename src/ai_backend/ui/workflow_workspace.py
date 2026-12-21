@@ -334,6 +334,9 @@ def workflow_workspace(
         overview.set_text(details)
         stages.clear()
         with stages:
+            if record.get("resource_summary"):
+                ui.label("학습 직전 예상 메모리").classes("font-semibold")
+                ui.label(record["resource_summary"]).classes("text-sm whitespace-pre-line")
             for key, step in steps.items():
                 with ui.column().classes("w-full gap-0 border-b border-slate-200 py-2"):
                     with ui.row().classes("w-full items-center justify-between gap-2"):

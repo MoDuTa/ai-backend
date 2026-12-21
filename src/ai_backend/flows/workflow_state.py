@@ -26,6 +26,7 @@ from ai_backend.training.feature_selection import training_groups
 from ai_backend.training.model_c_data import month_end, validation_months
 from ai_backend.training.model_c_metrics import normalize_selection_metric
 from ai_backend.training.prediction_horizons import PredictionHorizon
+from ai_backend.training.resource_estimate import EstimateInput
 from ai_backend.training.run_history import Operator, validate_run_description
 from ai_backend.training.training_settings import (
     resolve_training_settings,
@@ -180,6 +181,18 @@ class WorkflowRequest:
     @property
     def operator(self) -> Operator:
         return Operator(self.operator_id, self.operator_name)
+
+    def estimate_input(self, variants=None) -> EstimateInput:
+        training, validation = self.months()
+        return EstimateInput(
+            self.monthly.output / self.profile,
+            self.model_root,
+            training,
+            validation,
+            self.horizon,
+            self.algorithm,
+            variants or (self.training_features,),
+        )
 
     def months(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         return workflow_months(self.training, self.start, self.end, self.region)

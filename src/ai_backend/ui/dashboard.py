@@ -23,10 +23,11 @@ from ai_backend.features.dataset_catalog import (
 from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.regions import DAEJEON, REGION_LABELS, SEOUL, regional_output
 from ai_backend.features.registry import DAEJEON_LABELS
-from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
+from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR, month_range
 from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.prediction_horizons import PredictionHorizon
+from ai_backend.training.resource_estimate import EstimateInput
 from ai_backend.training.run_history import (
     RUN_DESCRIPTION_LIMIT,
     Operator,
@@ -45,6 +46,7 @@ from ai_backend.ui.data_workspace import dataset_workspace
 from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
 from ai_backend.ui.model_c_results import progress_panel, training_failure_history
 from ai_backend.ui.model_validation import validation_workspace
+from ai_backend.ui.resource_preview import ResourcePreview
 from ai_backend.ui.simulation_workspace import simulation_workspace
 from ai_backend.ui.tab_state import TabState
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob, TrainingStatus
@@ -709,6 +711,21 @@ def dashboard(
                 )
             )
         selected_groups = settings.training_features
+        estimate = None
+        if selection and region_field.value == active_region:
+            folder = selected_dataset_root
+            if selection.profile != "legacy":
+                folder = folder / selection.profile
+            estimate = EstimateInput(
+                folder,
+                regional_output(models_dir, active_region),
+                selection.training,
+                month_range(selection.validation_start, selection.validation_end, "검증"),
+                PredictionHorizon(selection.max_minutes),
+                settings.algorithm,
+                (selected_groups,),
+            )
+        resources.select(estimate)
         if selected_groups is not None:
             preset_label.set_text(
                 preset_label.text
@@ -980,6 +997,7 @@ def dashboard(
                 drive_display = summary_row("저장 위치")
                 memory_display = summary_row("프로세스 메모리", "대기 중")
                 scratch_display = summary_row("임시 디스크", scratch_status())
+                resources = ResourcePreview("training-memory-estimate")
                 ui.timer(
                     5,
                     lambda: (
