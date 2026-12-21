@@ -36,7 +36,7 @@ from ai_backend.training.prediction_horizons import (
     SUPPORTED_HORIZONS,
     PredictionHorizon,
 )
-from ai_backend.training.run_history import Operator
+from ai_backend.training.run_history import SELECTED_FEATURE_MODELS, Operator
 from ai_backend.training.training_settings import ALGORITHM_LABELS as ALGORITHMS
 from ai_backend.training.tuning_comparison import comparison_model
 from ai_backend.training.tuning_origin import tuning_validation_periods
@@ -366,7 +366,16 @@ def list_model_runs(
     seen: set[Path] = set()
     unavailable = 0
     for root, source, minutes in roots:
-        for parent in (root, *(root / key for key in ALGORITHMS), root / "model_c"):
+        parents = [root, *(root / key for key in ALGORITHMS), root / "model_c"]
+        if minutes is not None:
+            # 공유 모델만 새 경로를 사용한다. 기존 경로와 평가 이력은 그대로 읽는다.
+            try:
+                selected = artifact_path(root, SELECTED_FEATURE_MODELS)
+                if selected.is_dir():
+                    parents.extend(selected / key for key in ALGORITHMS)
+            except (OSError, ValueError):
+                unavailable += 1
+        for parent in parents:
             for folder in parent.glob("run-*"):
                 if not folder.is_dir():
                     continue

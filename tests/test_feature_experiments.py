@@ -316,7 +316,7 @@ def test_prefect_runs_generated_variants_on_one_dataset(
         link = plan.job.experiment_link
         assert model.manifest["workflow_experiment"] == link
         shared = (
-            request.horizon.model_root(drive) / request.algorithm / plan.job.model_id
+            request.horizon.model_root(drive) / "v3" / request.algorithm / plan.job.model_id
         )
         tags = read_run_export(shared)["tags"]
         matching = [

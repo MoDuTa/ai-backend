@@ -16,8 +16,13 @@ from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
 from ai_backend.training.evaluate_model_c import evaluate_saved_model, snapshot_model
 from ai_backend.training.feature_selection import training_columns, training_groups
 from ai_backend.training.model_c_preparation import prepare_model_c_data
-from ai_backend.training.model_catalog import read_model_run, saved_report
+from ai_backend.training.model_catalog import (
+    list_model_runs,
+    read_model_run,
+    saved_report,
+)
 from ai_backend.training.queue_staging import queue_staging
+from ai_backend.training.run_history import publish_run
 from ai_backend.training.train_model_c import Selection, train_model_c
 
 
@@ -171,8 +176,19 @@ def test_same_months_train_two_different_inputs(tmp_path, request_args, monkeypa
     with pytest.raises(ValueError, match="요청 설정"):
         pipeline.checked_model(subset, req, datasets)
 
+    # 전체 열 모델만 이전 평가기의 알고리즘별 검색 경로에 나타난다.
+    drive = tmp_path / "drive"
+    root = req.horizon.model_root(drive)
+    assert publish_run(a.folder, drive) == root / req.algorithm / a.version
+    shared = publish_run(b.folder, drive)
+    assert shared == root / "v3" / req.algorithm / b.version
+    assert publish_run(b.folder, drive) == shared
+    assert list((root / req.algorithm).glob("run-*")) == [root / req.algorithm / a.version]
+    catalog, unavailable = list_model_runs(tmp_path / "other-pc", drive)
+    assert unavailable == 0 and {r.identity for r in catalog} == {a.identity, b.identity}
+    remote = next(r for r in catalog if r.identity == b.identity)
     # 동일한 월별 파일로 재검증하면서 선택한 열과 모델 순서를 유지한다.
-    scores = evaluate_saved_model(b, req.dataset_root, req.start, req.end)
+    scores = evaluate_saved_model(remote, req.dataset_root, req.start, req.end)
     assert scores["training_features"] == ["month", "weekend"]
     assert scores["feature_columns"] == list(b.columns)
     for target, row in reports[1].items():
@@ -301,6 +317,17 @@ def test_daejeon_base_only_independent_test(tmp_path, monkeypatch):
     run = read_model_run(folder, "로컬")
     assert run.training_features == ()
     assert run.columns == ("model_station_id",)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    shared = publish_run(folder, drive)
+    root = run.horizon.model_root(drive, "daejeon")
+    assert shared == root / "v3" / run.algorithm / run.version
+    other_pc = tmp_path / "other-pc"
+    assert list_model_runs(other_pc, drive) == ([], 0)
+    catalog, unavailable = list_model_runs(other_pc, drive, region="daejeon")
+    assert unavailable == 0 and len(catalog) == 1
+    assert catalog[0].identity == run.identity
+    run = catalog[0]
     report = evaluate_saved_model(
         run, tmp_path, "2026-01", "2026-01", evaluation_kind="independent_test",
         record_to=tmp_path / "reports", tracking_dir=tmp_path / "tracking",

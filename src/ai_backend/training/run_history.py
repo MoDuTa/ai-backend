@@ -43,6 +43,8 @@ from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
+# 이전 평가기는 입력 열이 정확히 일치해야 한다. 선택 학습은 구버전 검색 경로와 분리한다.
+SELECTED_FEATURE_MODELS = "v3"
 EXPERIMENT = "moduta-model-c"
 RUN_TAG = "moduta.run_id"
 RUN_TITLE_TAG = "moduta.run_title"
@@ -560,6 +562,9 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
                 raise ValueError("재검증 대상 모델 식별자가 올바르지 않습니다.")
             model_version = identity
         parent = evaluation_dir(models, model_version)
+    elif "training_features" in metadata:
+        # 명시적으로 필수 입력만 선택한 빈 목록도 포함한다.
+        parent = artifact_path(models, SELECTED_FEATURE_MODELS, algorithm)
     else:
         parent = artifact_path(models, algorithm)
     # 원본 Study와 모델은 공유 폴더를 만들기 전에 검사한다. 수동 재게시에도 적용한다.

@@ -68,7 +68,7 @@ def test_two_prefect_runs_publish_separate_models(tmp_path, monkeypatch):
         assert record["status"] == "completed"
         for root in (
             request.model_root,
-            request.horizon.model_root(drive, request.region) / request.algorithm,
+            request.horizon.model_root(drive, request.region) / "v3" / request.algorithm,
         ):
             model = read_model_run(root / job.model_id, "대기열")
             assert model.manifest["run_title"] == f"실험 {n}"
