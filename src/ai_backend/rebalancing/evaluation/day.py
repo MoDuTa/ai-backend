@@ -200,7 +200,9 @@ def run_day(
                 and event.after > start.by_station[event.station_no].capacity
             ):
                 overflow_returns["retry" if event.retry else "first"] += 1
-            # 이월 도착의 재고·초과 반납·지급은 실제 거래일에 반영하되 첫 시도는 전날 마감했다.
+            # 우회 완료는 실제 거래일에 기록한다. 이월된 첫 시도와 실패는 전날 마감했다.
+            if event.diverted and event.outcome is Outcome.APPLIED:
+                responses[event.kind]["completed"] += 1
             if event.carried_over:
                 continue
             if include_stations and event.kind is not EventKind.TRUCK:
@@ -215,8 +217,6 @@ def run_day(
                 and event.outcome is not Outcome.APPLIED
             ):
                 station_failures[event.station_no] += 1
-            if event.diverted and event.outcome is Outcome.APPLIED:
-                responses[event.kind]["completed"] += 1
             if event.kind is EventKind.TRUCK:
                 trucks[event.outcome] += 1
                 if event.outcome is Outcome.APPLIED:

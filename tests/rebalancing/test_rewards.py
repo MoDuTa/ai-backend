@@ -67,6 +67,7 @@ def test_return_at_midnight_is_charged_to_original_center_once(seconds):
     assert report["first_return"]["attempts"] == 1
     assert report["first_return"]["failures"] == pending
     assert report["citizens"]["return"]["pending"] == pending
+    assert report["citizens"]["return"]["completed"] == 1 - pending
     assert report["station_attempts"]["B"]["return_failed"] == pending
     assert steps[-1].reward.by_center["east"].failures == pending
     assert steps[-1].reward.by_center["west"].failures == 0
@@ -74,6 +75,9 @@ def test_return_at_midnight_is_charged_to_original_center_once(seconds):
     assert report["balance_error"] == 0
     following = run_day(engine, mock=False)
     assert following["first_return"]["attempts"] == 0
+    assert following["citizens"]["return"]["completed"] == pending
+    assert following["mileage"]["approved_points"] == 100 * pending
+    assert following["reward"]["seoul"]["failures"] == 0
     assert following["balance_error"] == 0
 
 

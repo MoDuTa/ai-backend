@@ -305,6 +305,7 @@ def test_midnight_counts_same_first_request_once_even_with_free_retry(offer):
     assert first["attempts"] == first["failures"] == first["failure_rate"] == 1
     assert first["outcomes"] == {("midnight_pending" if offer else "empty"): 1}
     assert report["citizens"]["rental"]["pending"] == 1
+    assert report["citizens"]["rental"]["completed"] == 0
     assert report["reward"]["seoul"]["failures"] == 1
     assert report["station_attempts"]["A"]["rental"] == 1
     assert report["station_attempts"]["A"]["rental_failed"] == 1
@@ -317,6 +318,8 @@ def test_midnight_counts_same_first_request_once_even_with_free_retry(offer):
     # 다음 날 도착분의 거래와 반납은 처리하되 전날의 첫 대여는 다시 세지 않는다.
     following = run_day(sim, mock=False)
     assert following["first_rental"]["attempts"] == 0
+    assert following["citizens"]["rental"]["completed"] == int(offer)
+    assert following["mileage"]["approved_points"] == (100 if offer else 0)
     assert following["rental_retry"]["attempts"] == int(not offer)
     assert following["first_return"]["attempts"] == 1
     assert following["reward"]["seoul"]["failures"] == 0
