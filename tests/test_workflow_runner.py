@@ -206,7 +206,7 @@ def test_second_crash_preserves_recovery_until_reported(queue, status):
     assert run_queue(WorkflowQueue(queue.root), stop_on_error=True) == QueueResult(1, 0, False)
 
 
-def test_cli_stops_after_recovering_an_accepted_stop(queue, monkeypatch):
+def test_cli_stops_after_recovering_an_accepted_stop(queue, monkeypatch, capsys):
     queue.enqueue_many([make_job(queue), make_job(queue)])
     with pytest.raises(SystemExit), queue.claim_next() as job:
         job.update(status="stopping", attempt=1)
@@ -215,6 +215,7 @@ def test_cli_stops_after_recovering_an_accepted_stop(queue, monkeypatch):
     with pytest.raises(SystemExit) as stopped:
         workflow_runner.main()
     assert stopped.value.code == 3
+    assert "정지 요청 · 종료 미확인" in capsys.readouterr().out
     assert [r.status for r in queue.entries()] == ["interrupted", "queued"]
 
 

@@ -143,14 +143,20 @@ def test_preview_enqueue_cancel_and_run_in_order(tmp_path, monkeypatch, region):
     asyncio.run(check())
 
 
-def test_web_waits_for_browser_confirmation_even_if_nothing_is_queued(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("state", "summary"),
+    [("stopped", "정지 완료"), ("stopping", "정지 요청 · 종료 미확인")],
+)
+def test_web_waits_for_browser_confirmation_even_if_nothing_is_queued(
+    tmp_path, monkeypatch, state, summary
+):
     from test_workflow_runner import make_job
 
     page, _ = page_for(tmp_path, monkeypatch)
     queue = WorkflowQueue(tmp_path / "jobs")
     queue.enqueue(make_job(queue))
     with pytest.raises(SystemExit), queue.claim_next() as job:
-        job.update(status="stopped", attempt=1)
+        job.update(status=state, attempt=1)
         raise SystemExit
 
     async def check():
@@ -166,7 +172,7 @@ def test_web_waits_for_browser_confirmation_even_if_nothing_is_queued(tmp_path, 
                 await user.open("/")
                 await user.should_see("대기 0개", retries=60)
                 user.find(marker="workflow-run-queue").click()
-                await user.should_see("정지 완료 · 완료 0개", retries=60)
+                await user.should_see(f"{summary} · 완료 0개", retries=60)
                 for _ in range(100):
                     if received.is_set() and (not confirm or queue.pending_outcome() is None):
                         break

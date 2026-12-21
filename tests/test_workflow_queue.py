@@ -6,7 +6,7 @@ from threading import Barrier
 
 import pytest
 
-from ai_backend.flows.workflow_queue import WorkflowQueue
+from ai_backend.flows.workflow_queue import RecoveredOutcome, WorkflowQueue
 from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
 
 
@@ -137,6 +137,7 @@ def test_single_consumer_without_holding_sqlite_during_training(root, make_job):
     assert retry.id > next_entry.id and retry.experiment_id == entry.experiment_id
     assert queue.entries()[0].status == "stopped"
     assert queue.cancel(next_entry.id)
+    queue.acknowledge((entry.id,))
     with queue.claim_next() as selected:
         assert selected == first
         selected.complete("result")
@@ -182,9 +183,29 @@ def test_recover_after_consumer_disappears(root, make_job, workflow_status, expe
     restarted.recover()
     assert [r.status for r in restarted.entries()] == [expected, "queued"]
     assert job.read()["status"] == workflow_status
+    if workflow_status in ("stopping", "stopped"):
+        with pytest.raises(RecoveredOutcome) as held, restarted.claim_next():
+            pytest.fail("정지 미확인 상태에서 다음 실험을 시작했습니다.")
+        assert held.value.stop_confirmed == (workflow_status == "stopped")
+        assert restarted.entries()[1].status == "queued"
+        restarted.acknowledge((held.value.entry_id,))
     with restarted.claim_next() as selected:
         assert selected == second
         selected.complete("done")
+
+
+def test_direct_claim_cannot_skip_stop_behind_nonblocking_failure(root, make_job):
+    queue = WorkflowQueue(root)
+    failed, stopped, following = queue.enqueue_many([make_job(), make_job(), make_job()])
+    with queue.claim_next() as job:
+        job.update(status="failed", attempt=1)
+    with queue.claim_next() as job:
+        job.update(status="stopped", attempt=1)
+    assert queue.pending_outcome().entry_id == failed.id
+    with pytest.raises(RecoveredOutcome) as held, queue.claim_next(after=following.id):
+        pytest.fail("정지를 건너뛰었습니다.")
+    assert held.value.entry_id == stopped.id
+    assert queue.entries(status="queued") == [following]
 
 
 def test_recover_does_not_interrupt_an_active_workflow(root, make_job):
@@ -269,8 +290,10 @@ def test_queue_reflects_workflow_stop_and_resume(root, make_job, monkeypatch):
 
     monkeypatch.setattr(pipeline, "training_workflow", flow)
     for status in ("stopped", "completed"):
-        queue.enqueue(job)
+        entry = queue.enqueue(job)
         with queue.claim_next() as selected:
             pipeline.execute_workflow(selected)
         assert queue.entries()[-1].status == job.read()["status"] == status
+        if status == "stopped":
+            queue.acknowledge((entry.id,))
     assert job.read()["attempt"] == 2

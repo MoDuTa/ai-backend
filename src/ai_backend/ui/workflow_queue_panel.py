@@ -223,8 +223,7 @@ class QueuePanel:
             )
             if result is None:
                 return False
-            status = "정지 완료" if result.stopped else "실행 종료"
-            text = f"{status} · 완료 {result.completed}개 · 실패 {result.failed}개"
+            text = f"{result.summary} · 완료 {result.completed}개 · 실패 {result.failed}개"
             completed = result.completed > 0
             if self.note.is_deleted:
                 return completed

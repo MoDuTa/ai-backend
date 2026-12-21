@@ -25,6 +25,13 @@ class QueueResult:
     stopped: bool
     pending: tuple[int, ...] = field(default=(), compare=False)
     halted: bool = field(default=False, compare=False)
+    stop_confirmed: bool = field(default=False, compare=False)
+
+    @property
+    def summary(self) -> str:
+        if not self.stopped:
+            return "실행 종료"
+        return "정지 완료" if self.stop_confirmed else "정지 요청 · 종료 미확인"
 
 
 @local_job()
@@ -75,7 +82,10 @@ def _drain(
             if progress:
                 progress(redact_user_home(str(outcome)))
             if outcome.stop_requested or (outcome.failed and (outcome.fail_fast or stop_on_error)):
-                return QueueResult(completed, failed, outcome.stop_requested, tuple(pending), True)
+                return QueueResult(
+                    completed, failed, outcome.stop_requested, tuple(pending),
+                    halted=True, stop_confirmed=outcome.stop_confirmed,
+                )
             continue
         except (InvalidQueueEntry, WorkflowFailed):
             # 정상 실패도 다음 실행권 요청에서 영속화한 결과로 한 번만 집계한다.
@@ -127,7 +137,7 @@ def main() -> None:
             defer_ack=True,
             acknowledge=args.acknowledge,
         )
-        print(f"대기열 종료 · 완료 {result.completed}건 · 실패 {result.failed}건", flush=True)
+        print(f"대기열 {result.summary} · 완료 {result.completed}건 · 실패 {result.failed}건", flush=True)
         # 프로세스는 자신의 종료 코드 전달을 확인할 수 없다. 중단한 항목만
         # 다음 호출이 명시적으로 확인하게 해, 종료 직전 재중단에도 대기 상태를 지킨다.
         if result.halted:

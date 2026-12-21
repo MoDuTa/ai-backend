@@ -91,8 +91,11 @@ class RecoveredOutcome(Exception):
         self.entry_id = row["id"]
         self.failed = row["status"] == "failed"
         self.stop_requested = bool(row["stop_requested"])
+        self.stop_confirmed = row["status"] == "stopped"
         self.fail_fast = bool(row["fail_fast"])
-        reason = "실행 실패" if self.failed else "정지 요청"
+        reason = "정지 완료" if self.stop_confirmed else "정지 요청 · 종료 미확인"
+        if self.failed:
+            reason = "정지 요청 후 실행 실패" if self.stop_requested else "실행 실패"
         super().__init__(f"{row['workflow_id']} · {reason} · {row['message']}")
 
 
@@ -437,18 +440,21 @@ class WorkflowQueue:
         if row:
             self._reconcile(QueueEntry(**row))
 
-    def pending_outcome(self, after: int = 0) -> RecoveredOutcome | None:
-        """같은 실행에서 이미 집계한 결과는 건너뛰되 전달 전까지 DB에 남긴다."""
+    def pending_outcome(
+        self, after: int = 0, *, blocking_only: bool = False
+    ) -> RecoveredOutcome | None:
+        """일반 실패만 건너뛸 수 있다. 정지와 첫 실패 중단은 확인 전까지 유지한다."""
         with self._transaction(write=False) as db:
             row = db.execute(
                 """SELECT id, workflow_id, status, message,
                           id IN (SELECT id FROM recovered_stops) AS stop_requested,
                           id IN (SELECT id FROM fail_fast) AS fail_fast
                    FROM queue WHERE id=(
-                       SELECT id FROM recovered_failures WHERE id>?
-                       UNION ALL SELECT id FROM recovered_stops WHERE id>?
+                       SELECT id FROM recovered_failures
+                       WHERE (id>? AND ?) OR id IN (SELECT id FROM fail_fast)
+                       UNION ALL SELECT id FROM recovered_stops
                        ORDER BY id LIMIT 1
-                   )""", (after, after)
+                   )""", (after, not blocking_only)
             ).fetchone()
         return RecoveredOutcome(row) if row else None
 
@@ -487,7 +493,11 @@ class WorkflowQueue:
         with output_lock(self._lock):
             self._recover_running()
             while True:
-                if raise_on_invalid and (outcome := self.pending_outcome(after)):
+                # 직접 호출도 정지 결과를 확인하기 전에는 다음 실행권을 주지 않는다.
+                outcome = self.pending_outcome(
+                    after, blocking_only=not (raise_on_invalid or stop_on_error)
+                )
+                if outcome is not None:
                     if stop_on_error and outcome.failed and not outcome.fail_fast:
                         # 복구를 실행한 사용자가 선택한 중단 조건도 확인 전까지 유지한다.
                         with self._transaction() as db:
