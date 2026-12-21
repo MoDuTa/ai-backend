@@ -585,6 +585,83 @@ def linked_rental_manifest(monkeypatch, receipt):
         yield
 
 
+def test_only_corrected_month_with_linked_rekey_manifest(drive, tmp_path, monkeypatch):
+    from ai_backend.features.dataset_catalog import CatalogLookup
+    from ai_backend.preprocessing.publication import PENDING
+
+    horizon = PredictionHorizon(120)
+    table = source_path(drive, "station_identity", MONTH)
+    stations = source_path(drive, "monthly_stations", MONTH)
+    station_meta = stations.parent.parent / "manifest.json"
+    info = json.loads(station_meta.read_text("utf8"))
+    info["trip_checksums"][MONTH] = "current"
+    meta(station_meta, **info)
+    table.parent.mkdir()
+    pd.read_parquet(stations).to_parquet(table, index=False)
+    meta(table.with_name("manifest.json"), source_manifest_sha256=checksum(station_meta),
+         source_sha256=checksum(stations), outputs={table.name: {"sha256": checksum(table)}})
+
+    original = source_path(drive, "targets", MONTH)
+    corrected = source_path(drive, "id_targets", MONTH)
+    corrected.parent.mkdir(parents=True)
+    original.rename(corrected)
+    receipt = corrected.with_name("manifest.json")
+    original.with_name("manifest.json").rename(receipt)
+    trips = source_path(drive, "rentals", MONTH)
+    trips.parent.mkdir(exist_ok=True)
+    trips.touch()
+    meta(trips.with_name("manifest.json"), range=["2025-03", MONTH])
+
+    release = table.parent.parent / "station_rekey_v1/manifest.json"
+    release.touch()
+    actual = drive / "versions/rekey.json"
+    actual.parent.mkdir()
+    meta(actual, version="station_rekey_v1", identity_sha256=checksum(table),
+         trip_checksums=info["trip_checksums"],
+         outputs={p.relative_to(release.parent).as_posix(): checksum(p)
+                  for p in (corrected, receipt)})
+    outside = tmp_path / "outside.json"
+    outside.write_bytes(actual.read_bytes())
+    resolve = Path.resolve
+    destination = outside
+
+    def redirected(path, *args, **kwargs):
+        return resolve(destination if path == release else path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", redirected)
+    lookup = CatalogLookup()
+
+    def listed():
+        entries = list_datasets(drive, tmp_path / "out", region="daejeon",
+                                horizon=horizon, lookup=lookup)
+        return next(e.files for e in entries if e.selection_key == "source:targets")
+
+    def discover():
+        return find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon, custom_keys=())
+
+    assert listed() == ()
+    assert "stations" in discover().custom_errors
+    destination = actual
+    pending = actual.parent / PENDING
+    pending.touch()
+    assert listed() == () and not lookup.reused
+    assert "게시 중" in discover().custom_errors["stations"]
+    pending.unlink()
+    assert listed() == (corrected,) and not lookup.reused
+    inputs = discover()
+    assert inputs.extended_targets and inputs.files["rentals"][0] == corrected
+    paths = inputs.files["station_identity"]
+    assert paths[-1] == actual
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    copies = daejeon_monthly.identity_snapshot(
+        paths, tuple(map(checksum, paths)), scratch, MONTH, station_meta
+    )
+    assert checksum(copies[-1]) == checksum(actual)
+    corrected.write_bytes(b"changed")
+    assert "체크섬" in discover().custom_errors["rentals"]
+
+
 def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     from ai_backend.training.model_c_data import (
         feature_columns,
@@ -1075,7 +1152,9 @@ def test_extended_daejeon_target_generation_and_monthly_selection(
         release = extended / "manifest.json"
         original_release = release.read_bytes()
         saved = json.loads((folder / "manifest.json").read_text("utf8"))
-        assert saved["target_mode"] == "prebuilt"
+        # 내부 ID가 없는 기존 자료는 10분 실적 명세 없이 사전 생성본을 자동 선택한다.
+        assert not source_path(drive, "rentals", MONTH).with_name("manifest.json").exists()
+        assert "station_identity" not in saved and saved["target_mode"] == "prebuilt"
         expanded = {
             **report, "range": [MONTH, "2025-05"],
             "outputs": {**report["outputs"], "2025-05": {"sha256": "new"}},

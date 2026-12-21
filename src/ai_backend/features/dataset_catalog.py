@@ -559,8 +559,8 @@ def _daejeon_long_targets(root, catalog, horizon, known, index, layout):
     """월마다 실제 사용하는 증강 기준과 사전 생성 정답을 구분한다."""
     from ai_backend.features.daejeon_monthly import (
         augmentation_available,
-        manifest,
         mapping,
+        rekey_manifest,
         source_path,
     )
 
@@ -608,9 +608,8 @@ def _daejeon_long_targets(root, catalog, horizon, known, index, layout):
         return [prebuilt, *other_entries]
     release = identity.parent.parent / "station_rekey_v1"
     try:
-        receipt = release / "manifest.json"
-        snapshot = CheckedFile.capture(receipt, index.boundary / receipt.relative_to(root))
-        outputs = mapping(manifest(receipt, snapshot=snapshot), "outputs")
+        _, report = rekey_manifest(root, release / "manifest.json", boundary=index.boundary)
+        outputs = mapping(report, "outputs")
     except (OSError, ValueError, KeyError):
         # 보정본을 판별하지 못한 임시 목록을 다른 화면의 월 선택에 쓰지 않는다.
         index.incomplete = True
