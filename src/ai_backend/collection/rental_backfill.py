@@ -233,8 +233,8 @@ def recover_failures(output, day, attempts, known):
             return
 
 
-def restore(planned, existing, output, receipts, prior, day):
-    """새 수집과 별개로 게시 확인이 없는 기존 파일의 경고를 이번 보고서에 싣는다."""
+def restore(planned, existing, output, receipts, prior, day, *, verify_quality=False):
+    """정기 수집은 미보고 파일을 복원하고 롤백 점검은 모든 원본의 품질을 읽는다."""
     known = set(existing)
     remote = set(existing)
     versions = {}
@@ -252,7 +252,14 @@ def restore(planned, existing, output, receipts, prior, day):
                 # 원격 상태가 있어도 로컬 원본은 별도 판본일 수 있다.
                 for state in ("reported", "partial"):
                     known.discard(marker(candidate, state))
-    for key in unreported(planned, known):
+    if verify_quality:
+        # reported는 구버전의 품질 미확인 경고를 보고했을 때도 존재한다.
+        candidates = (
+            key for base, _ in planned for key in variants(base) if key in known
+        )
+    else:
+        candidates = unreported(planned, known)
+    for key in candidates:
         path = output / key
         if not path.is_file():
             if prior is None:
@@ -272,7 +279,8 @@ def restore(planned, existing, output, receipts, prior, day):
                 ]
                 if matched:
                     known.update(matched)
-                    continue
+                    if not verify_quality:
+                        continue
                 quality = read_quality(path, raw)
         except (
             OSError,

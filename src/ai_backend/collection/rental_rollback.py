@@ -11,13 +11,20 @@ from ai_backend.collection.rental_history import rental_tasks
 from ai_backend.collection.sources import KST
 
 
-def _inconsistent(key, known):
+def _inconsistent(key, known, qualities):
     partial = backfill.marker(key, "partial") in known
     reported = backfill.marker(key, "reported") in known
     failed = backfill.marker(key, "failed") in known
     if key not in known:
         return partial or reported
-    return failed or (partial and reported)
+    # 원본을 읽지 못하거나 기존 상태가 실제 품질과 모순되면 완료로 판정하지 않는다.
+    if key not in qualities:
+        return True
+    return (
+        failed
+        or (partial and reported)
+        or partial != backfill.needs_retry(qualities[key])
+    )
 
 
 def _inspect(day, plan, output, receipts, drive=None):
@@ -29,8 +36,8 @@ def _inspect(day, plan, output, receipts, drive=None):
             for path in backfill.lookup_keys(key)
             if (drive / path).is_file()
         }
-    known, _, unavailable, *_ = backfill.restore(
-        plan, existing, output, receipts, drive, day.isoformat()
+    known, qualities, *_ = backfill.restore(
+        plan, existing, output, receipts, drive, day.isoformat(), verify_quality=True
     )
     # 수집기와 같은 판본·실패 차감 규칙으로 다음 조회 번호를 결정한다.
     issues = []
@@ -42,7 +49,7 @@ def _inspect(day, plan, output, receipts, drive=None):
         item = {"rental_hour_kst": hour.strftime("%Y-%m-%d %H:00")}
         if base not in known:
             item["status"] = "missing_base"
-        elif any(key in unavailable or _inconsistent(key, known) for key in paths):
+        elif any(_inconsistent(key, known, qualities) for key in paths):
             item["status"] = "unknown"
         elif next_key not in known:
             remaining = sum(
