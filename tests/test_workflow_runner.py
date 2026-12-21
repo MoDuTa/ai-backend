@@ -218,6 +218,52 @@ def test_cli_stops_after_recovering_an_accepted_stop(queue, monkeypatch):
     assert [r.status for r in queue.entries()] == ["interrupted", "queued"]
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_cli_cannot_jump_queue_but_can_resume_after_cancellation(
+    queue, monkeypatch, capsys, region
+):
+    first, second = make_job(queue), make_job(queue, region)
+    rows = queue.enqueue_many([first, second])
+    monkeypatch.setattr(
+        sys, "argv",
+        ["workflow", "--workflow-dir", str(queue.root), "--region", region, "--resume", second.id],
+    )
+    with pytest.raises(SystemExit) as blocked:
+        training_pipeline.main()
+    assert blocked.value.code == 1 and "대기열에 등록" in capsys.readouterr().err
+    assert second.read()["attempt"] == 0 and queue.entries() == rows
+    # 이미 열린 웹 화면이 등록 전의 선택을 갖고 있어도 같은 검사로 막는다.
+    with pytest.raises(ValueError, match="대기열에 등록"):
+        training_pipeline.execute_workflow(second)
+    assert queue.cancel(rows[1].id)
+    training_pipeline.main()
+    assert second.read()["status"] == "completed"
+    assert first.read()["attempt"] == 0
+    assert run_queue(queue) == QueueResult(1, 0, False)
+
+
+def test_claim_only_authorizes_its_own_execution(queue):
+    first, second = make_job(queue), make_job(queue)
+    queue.enqueue_many([first, second])
+    with queue.claim_next() as selected:
+        assert first == selected
+        with pytest.raises(ValueError, match="대기열에 등록"):
+            training_pipeline.execute_workflow(first)
+        with pytest.raises(ValueError, match="대기열에 등록"):
+            training_pipeline.execute_workflow(second)
+        assert training_pipeline.execute_workflow(selected) == first.id
+    assert run_queue(queue) == QueueResult(1, 0, False)
+
+
+def test_unreadable_queue_cannot_be_bypassed(tmp_path):
+    root = tmp_path / "jobs"
+    job = make_job(WorkflowQueue(root))
+    (root / "queue.sqlite3").write_bytes(b"broken test database")
+    with pytest.raises(ValueError, match="대기열 상태"):
+        training_pipeline.execute_workflow(job)
+    assert job.read()["attempt"] == 0
+
+
 def test_cli_enqueue_drain_and_resume(queue, monkeypatch, capsys):
     args = ["workflow", "--workflow-dir", str(queue.root)]
     monkeypatch.setattr(

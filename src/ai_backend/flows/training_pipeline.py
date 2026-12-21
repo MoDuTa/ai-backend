@@ -46,7 +46,7 @@ from ai_backend.flows.feature_experiments import (
     plan_summary,
 )
 from ai_backend.flows.monthly_pipeline import verified_dataset_id
-from ai_backend.flows.workflow_queue import WorkflowQueue
+from ai_backend.flows.workflow_queue import WorkflowQueue, check_execution_order
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
@@ -981,6 +981,7 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
         stack.enter_context(output_lock(job.root / ".workflow.lock"))
         with registration_lock(job.root), job.state_lock():
             data = job.read()
+            check_execution_order(job, data["request"].get("region", SEOUL))
             if data["status"] == "completed":
                 return data["output"]
             stack.enter_context(job.execution_lock())

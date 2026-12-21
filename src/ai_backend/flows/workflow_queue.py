@@ -5,6 +5,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,6 +45,39 @@ CREATE TABLE queue (
     message TEXT NOT NULL DEFAULT ''
 )
 """
+
+
+# 같은 ID를 읽은 다른 화면이나 CLI에는 현재 소비자의 실행권이 없다.
+_claim: ContextVar[tuple[WorkflowRecord, int] | None] = ContextVar(
+    "workflow_queue_claim", default=None
+)
+
+
+def check_execution_order(job: WorkflowRecord, region: str) -> None:
+    """등록 잠금 안에서 대기열의 현재 실행권을 확인한다. 단독 실행은 DB를 만들지 않는다."""
+    root = job.root.parent.parent if training_region(region) == DAEJEON else job.root
+    if regional_output(root, region) != job.root:
+        raise ValueError("워크플로우 경로와 실행 지역이 다릅니다.")
+    database = artifact_path(root, "queue.sqlite3")
+    if not database.exists():
+        return
+    try:
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            active = db.execute(
+                "SELECT id, status FROM queue WHERE experiment_id=? "
+                "AND status IN ('queued', 'running')",
+                (job.experiment_id,),
+            ).fetchone()
+    except sqlite3.Error as exc:
+        raise ValueError("대기열 상태를 확인할 수 없어 실행을 중단했습니다.") from exc
+    if active is None:
+        return
+    claim = _claim.get()
+    if claim is None or claim[0] is not job or active != (claim[1], "running"):
+        raise ValueError(
+            "대기열에 등록된 워크플로우입니다. 대기열 실행을 사용하세요. "
+            "직접 재개하려면 먼저 해당 대기 건을 취소하세요."
+        )
 
 
 class InvalidQueueEntry(ValueError):
@@ -466,6 +500,7 @@ class WorkflowQueue:
                         ) from exc
                     continue
 
+                token = _claim.set((job, entry.id))
                 try:
                     yield job
                 except Exception as exc:
@@ -473,5 +508,7 @@ class WorkflowQueue:
                     raise
                 else:
                     self._reconcile(entry)
+                finally:
+                    _claim.reset(token)
                 return
             yield None
