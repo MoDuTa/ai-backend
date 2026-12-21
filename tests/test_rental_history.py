@@ -152,6 +152,7 @@ def test_filter_and_dedup_keep_raw_offsets_and_first_seen(monkeypatch, tmp_path)
     assert report["invalid_rows"] == report["duplicate_rows"] == 2
     q = report["rental_quality"][key]
     assert q["raw_rows"] == 7
+    assert q["cross_page_duplicates"] == 1
     assert q["rejected_by_reason"] == {"rent_station": 1, "use_distance": 1}
     with gzip.open(tmp_path / key, "rt", encoding="utf8") as f:
         saved = json.load(f)
@@ -458,6 +459,57 @@ def backfill_plan():
     ]
     assert len(plan) == 1
     return now, plan
+
+
+@pytest.mark.parametrize("cross_page", [False, True])
+def test_only_cross_page_duplicates_trigger_bounded_backfill(
+    tmp_path, monkeypatch, cross_page
+):
+    from ai_backend.collection import rental_backfill as rb
+
+    now, plan = backfill_plan()
+    base, first, second = rb.variants(plan[0][0])
+    monkeypatch.setattr(trips, "PAGE_SIZE", 2)
+    starts = []
+
+    def read(url, _):
+        start = int(url.split("/tbCycleRentData/")[1].split("/")[0])
+        starts.append(start)
+        if start == 1:
+            return response([ride("a"), ride("b")], 4)
+        return response([ride("b" if cross_page else "d"), ride("d")], 4)
+
+    monkeypatch.setattr(trips, "fetch", read)
+    raw = tmp_path / "raw"
+    for index in range(4):
+        # 마커가 없는 새 상태 폴더에서도 압축 원본의 품질 정보로 같은 결정을 내려야 한다.
+        summary = tmp_path / f"run-{index}.json"
+        assert realtime.collect_plan(
+            "rental_history",
+            now,
+            raw,
+            set(),
+            plan,
+            summary,
+            receipts=tmp_path / f"receipts-{index}",
+        )
+        info = json.loads(summary.read_bytes())
+        quality = info["rental_quality"][base]
+        assert quality["duplicate_rows"] == 1 and quality["total_changes"] == 0
+        assert quality["cross_page_duplicates"] == int(cross_page)
+        assert rb.needs_retry(quality) is cross_page
+        expected = "partial" if cross_page else "reported"
+        assert (base, expected) in set(rb.receipt_states(info))
+    assert starts == [1, 3] * (3 if cross_page else 1)
+    assert (raw / first).exists() is cross_page
+    assert (raw / second).exists() is cross_page
+    with gzip.open(raw / base, "rt", encoding="utf8") as stream:
+        pages = json.load(stream)["pages"]
+    assert [row["bike_id"] for page in pages for row in page["response"]["rows"]] == [
+        "a",
+        "b",
+        "d",
+    ]
 
 
 @pytest.mark.parametrize("fixed", [False, True])

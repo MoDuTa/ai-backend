@@ -73,6 +73,9 @@ def read_quality(path, raw):
         return None
     q = obj["quality"]
     counts = {name: q[name] for name in ("raw_rows", *COUNTS)}
+    # 이전 스냅샷은 전체 중복만 기록했으므로 페이지 간 중복으로 추정하지 않는다.
+    if "cross_page_duplicates" in q:
+        counts["cross_page_duplicates"] = q["cross_page_duplicates"]
     reasons = q["rejected_by_reason"]
     if not isinstance(reasons, dict) or not reasons.keys() <= REASONS:
         raise ValueError
@@ -84,6 +87,7 @@ def read_quality(path, raw):
     if (
         sum(reasons.values()) != counts["invalid_rows"]
         or counts["return_conflicts"] > counts["duplicate_rows"]
+        or counts.get("cross_page_duplicates", 0) > counts["duplicate_rows"]
         or counts["raw_rows"]
         != obj["total"] + counts["invalid_rows"] + counts["duplicate_rows"]
     ):
@@ -302,10 +306,15 @@ def restore(planned, existing, output, receipts, prior, day):
 
 
 def needs_retry(quality):
-    # 같은 반납을 가진 중복은 한 번만 저장하면 되므로 그 자체로 재조회하지 않는다.
+    # 페이지 사이에서 순서가 바뀌면 총건수가 같아도 다른 거래가 빠질 수 있다.
     return any(
         quality.get(field, 0)
-        for field in ("invalid_rows", "return_conflicts", "total_changes")
+        for field in (
+            "invalid_rows",
+            "return_conflicts",
+            "total_changes",
+            "cross_page_duplicates",
+        )
     )
 
 
@@ -317,10 +326,14 @@ def receipt_states(summary):
         if (
             key in failed
             or not isinstance(quality, dict)
+            or type(quality.get("cross_page_duplicates", 0)) is not int
             or any(
                 type(quality.get(field)) is not int or quality[field] < 0
                 for field in COUNTS
             )
+            or not 0
+            <= quality.get("cross_page_duplicates", 0)
+            <= quality["duplicate_rows"]
         ):
             continue
         if "/backfill" in key and needs_retry(quality):

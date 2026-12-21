@@ -137,8 +137,7 @@ def _read_page(hour, token, opener, offset, previous_received):
     return received, count, rows
 
 
-def _merge_trip(trips, trip, page, conflicts):
-    key = trip["bike_id"], trip["rent_at"], trip["rent_station_no"]
+def _merge_trip(trips, key, trip, page, conflicts):
     if key not in trips:
         trips[key] = (trip, page)
         return
@@ -171,6 +170,7 @@ def rental_pages(hour):
     rejected = Counter()
     raw_count = 0
     changes = 0
+    cross_page_duplicates = 0
     previous_received = None
     while True:
         # 중복·오류를 걸러낸 뒤에도 다음 페이지의 시작 번호는 원본 기준이다.
@@ -200,13 +200,20 @@ def rental_pages(hour):
             },
         }
         pages.append(snapshot)
+        page_keys = set()
         for row in rows:
             try:
                 trip = _trip(row, hour, received)
             except ValueError as error:
                 rejected[str(error)] += 1
                 continue
-            _merge_trip(trips, trip, snapshot, conflicts)
+            key = trip["bike_id"], trip["rent_at"], trip["rent_station_no"]
+            # 이전 페이지에도 있던 거래는 이번 페이지에서 처음 나타날 때만 센다.
+            # 반납 정보가 갱신되어 저장 페이지가 바뀌어도 같은 기준으로 판정한다.
+            if key in trips and key not in page_keys:
+                cross_page_duplicates += 1
+            page_keys.add(key)
+            _merge_trip(trips, key, trip, snapshot, conflicts)
         raw_count += len(rows)
         if raw_count >= min(initial_total, count):
             break
@@ -216,6 +223,7 @@ def rental_pages(hour):
         "invalid_rows": rejected.total(),
         "rejected_by_reason": dict(rejected),
         "duplicate_rows": raw_count - rejected.total() - len(trips),
+        "cross_page_duplicates": cross_page_duplicates,
         "return_conflicts": len(conflicts),
         "total_changes": changes,
     }
