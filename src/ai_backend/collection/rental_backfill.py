@@ -8,6 +8,7 @@ from datetime import datetime
 from hashlib import file_digest, sha256
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
+from ai_backend.collection.rows import rental_snapshot_rows
 from ai_backend.collection.sources import KST
 
 COUNTS = ("invalid_rows", "duplicate_rows", "return_conflicts", "total_changes")
@@ -57,7 +58,7 @@ def unreported(planned, existing):
                 yield candidate
 
 
-def read_quality(path, raw):
+def read_quality(path, raw, *, verify_rows=False):
     """해시를 구한 파일과 같은 판본에서 허용한 건수만 복구한다."""
     raw.seek(0)
     with gzip.open(raw, "rt", encoding="utf8") as stream:
@@ -92,6 +93,10 @@ def read_quality(path, raw):
         != obj["total"] + counts["invalid_rows"] + counts["duplicate_rows"]
     ):
         raise ValueError
+    if verify_rows:
+        # 롤백 점검은 같은 판본을 끝까지 순회해 월별 변환의 최종 건수 검사도 수행한다.
+        for _ in rental_snapshot_rows(data, hour, path):
+            pass
     return {**counts, "rejected_by_reason": reasons}
 
 
@@ -281,7 +286,7 @@ def restore(planned, existing, output, receipts, prior, day, *, verify_quality=F
                     known.update(matched)
                     if not verify_quality:
                         continue
-                quality = read_quality(path, raw)
+                quality = read_quality(path, raw, verify_rows=verify_quality)
         except (
             OSError,
             zlib.error,
@@ -290,6 +295,7 @@ def restore(planned, existing, output, receipts, prior, day, *, verify_quality=F
             KeyError,
             TypeError,
             IndexError,
+            OverflowError,
             AttributeError,
         ):
             unavailable.append(key)

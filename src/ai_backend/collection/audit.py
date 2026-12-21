@@ -8,16 +8,10 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from ai_backend.collection.rental_backfill import confirmed_receipts
+from ai_backend.collection.rows import timestamp
 from ai_backend.collection.sources import KST
 
 REGIONS = ("seoul", "daejeon")
-
-
-def timestamp(value):
-    moment = datetime.fromisoformat(value)
-    if moment.tzinfo is None:
-        raise ValueError("시간대가 있는 시각을 지정하세요")
-    return moment.astimezone(KST)
 
 
 def scheduled_time(cron, event_time, created_at):

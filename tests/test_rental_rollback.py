@@ -35,8 +35,58 @@ def snapshot(key, *, partial=False, legacy=False):
             "rejected_by_reason": {},
         }
     return gzip.compress(
-        json.dumps({"schema_version": 1, "pages": [{"response": obj}]}).encode()
+        json.dumps(
+            {
+                "schema_version": 1,
+                "pages": [{"collected_at": START.isoformat(), "response": obj}],
+            }
+        ).encode()
     )
+
+
+@pytest.mark.parametrize("problem", ["missing", "duplicate", "hour", "total", "valid"])
+def test_rollback_and_monthly_reader_agree_on_stored_trips(tmp_path, problem):
+    from ai_backend.preprocessing.rental_history_month import _read
+
+    for key, _ in PLAN:
+        put(tmp_path, key, snapshot(key))
+        rb.write_marker(tmp_path, key, "reported")
+
+    data = json.loads(gzip.decompress(snapshot(BASE)))
+    first = data["pages"][0]["response"]
+    hour = datetime.fromisoformat(first["rental_hour"])
+    trip = {
+        "bike_id": "B1",
+        "rent_at": hour.isoformat(),
+        "rent_station_no": "101",
+        "return_at": None,
+        "return_station_no": None,
+    }
+    # 요약 수치는 서로 맞지만 저장된 거래가 누락되거나 페이지끼리 모순될 수 있다.
+    first["total"] = first["quality"]["raw_rows"] = 1
+    if problem != "missing":
+        first["total"] = first["quality"]["raw_rows"] = 2
+        first["rows"] = [trip]
+        second = {
+            "rental_hour": START.isoformat() if problem == "hour" else hour.isoformat(),
+            "total": 1 if problem == "total" else 2,
+            "rows": [trip if problem == "duplicate" else {**trip, "bike_id": "B2"}],
+        }
+        data["pages"].append({"collected_at": START.isoformat(), "response": second})
+    put(tmp_path, BASE, gzip.compress(json.dumps(data).encode()))
+
+    result = rental_rollback.check(DAY, drive=tmp_path)
+    if problem == "valid":
+        assert len(list(_read(tmp_path / BASE, hour))) == 2
+        assert result["complete_hours"] == 24
+        assert not result["issues"]
+    else:
+        with pytest.raises(ValueError):
+            list(_read(tmp_path / BASE, hour))
+        assert result["complete_hours"] == 23
+        assert result["issues"] == [
+            {"rental_hour_kst": "2026-12-31 00:00", "status": "unknown"}
+        ]
 
 
 @pytest.mark.parametrize("remote", [False, True])
