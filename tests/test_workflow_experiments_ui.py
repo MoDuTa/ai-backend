@@ -1,6 +1,7 @@
 """실제 NiceGUI 조작과 로컬 SQLite를 사용하고 월별 원본과 모델 학습만 대체한다."""
 
 import asyncio
+import re
 from threading import Event
 
 import pytest
@@ -138,6 +139,40 @@ def test_preview_enqueue_cancel_and_run_in_order(tmp_path, monkeypatch, region):
                     break
                 await asyncio.sleep(0.02)
             assert completed == [True]
+
+    asyncio.run(check())
+
+
+def test_web_waits_for_browser_confirmation_even_if_nothing_is_queued(tmp_path, monkeypatch):
+    from test_workflow_runner import make_job
+
+    page, _ = page_for(tmp_path, monkeypatch)
+    queue = WorkflowQueue(tmp_path / "jobs")
+    queue.enqueue(make_job(queue))
+    with pytest.raises(SystemExit), queue.claim_next() as job:
+        job.update(status="stopped", attempt=1)
+        raise SystemExit
+
+    async def check():
+        async with user_simulation(page) as user:
+            for confirm in (False, True):
+                received = Event()
+
+                def browser_reply(_, received=received, confirm=confirm):
+                    received.set()
+                    return confirm
+
+                user.javascript_rules[re.compile("return getHtmlElement")] = browser_reply
+                await user.open("/")
+                await user.should_see("대기 0개", retries=60)
+                user.find(marker="workflow-run-queue").click()
+                await user.should_see("정지 완료 · 완료 0개", retries=60)
+                for _ in range(100):
+                    if received.is_set() and (not confirm or queue.pending_outcome() is None):
+                        break
+                    await asyncio.sleep(0.02)
+                assert received.is_set()
+                assert (queue.pending_outcome() is None) == confirm
 
     asyncio.run(check())
 

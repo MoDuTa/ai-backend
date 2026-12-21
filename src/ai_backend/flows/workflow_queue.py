@@ -91,8 +91,9 @@ class RecoveredOutcome(Exception):
         self.entry_id = row["id"]
         self.failed = row["status"] == "failed"
         self.stop_requested = bool(row["stop_requested"])
-        reason = "실패" if self.failed else "정지 요청"
-        super().__init__(f"{row['workflow_id']} · 이전 실행 {reason} 복구 · {row['message']}")
+        self.fail_fast = bool(row["fail_fast"])
+        reason = "실행 실패" if self.failed else "정지 요청"
+        super().__init__(f"{row['workflow_id']} · {reason} · {row['message']}")
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,8 @@ class WorkflowQueue:
             # 기존 미처리 실패를 보존한다. 정지 요청 후 실패한 건은 두 조건에 모두 해당한다.
             db.execute("CREATE TABLE IF NOT EXISTS recovered_failures (id INTEGER PRIMARY KEY)")
             db.execute("CREATE TABLE IF NOT EXISTS recovered_stops (id INTEGER PRIMARY KEY)")
+            # 실행 중 프로세스가 사라져도 당시의 첫 실패 중단 설정을 유지한다.
+            db.execute("CREATE TABLE IF NOT EXISTS fail_fast (id INTEGER PRIMARY KEY)")
 
     @contextmanager
     def _transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
@@ -374,7 +377,7 @@ class WorkflowQueue:
 
     def _finish(
         self, entry: QueueEntry, status: str, message: str = "", *,
-        recovered: bool = False, stop_requested: bool = False,
+        stop_requested: bool = False,
     ) -> None:
         with self._transaction() as db:
             db.execute(
@@ -388,13 +391,16 @@ class WorkflowQueue:
                 ),
             )
 
-            if recovered and status == "failed":
+            # 정상 종료와 재시작 복구 모두 상태 확정과 통지를 같은 트랜잭션에 쓴다.
+            if status == "failed":
                 db.execute("INSERT INTO recovered_failures VALUES (?)", (entry.id,))
-            if recovered and stop_requested:
+            else:
+                db.execute("DELETE FROM fail_fast WHERE id=?", (entry.id,))
+            if stop_requested:
                 db.execute("INSERT INTO recovered_stops VALUES (?)", (entry.id,))
 
     def _reconcile(
-        self, entry: QueueEntry, *, error: str = "", recovered=False
+        self, entry: QueueEntry, *, error: str = ""
     ) -> None:
         # 프로세스가 모델 게시와 DB 갱신 사이에 종료됐을 수도 있다.
         try:
@@ -404,13 +410,13 @@ class WorkflowQueue:
         except BlockingIOError:
             raise
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            self._finish(entry, "failed", str(exc), recovered=recovered)
+            self._finish(entry, "failed", str(exc))
             return
         # 재시도 시작 전에 종료되면 이전 시도의 실패·정지 결과를 복사하지 않는다.
         started = data["attempt"] > entry.queued_attempt
         if status == "completed" or (status in ("stopped", "failed") and started):
             self._finish(
-                entry, status, data.get("error") or error, recovered=recovered,
+                entry, status, data.get("error") or error,
                 stop_requested=status == "stopped"
                 or (status == "failed" and data.get("stop_requested") is True),
             )
@@ -421,7 +427,7 @@ class WorkflowQueue:
                 entry,
                 "interrupted",
                 "실행 종료를 확인할 수 없습니다. 이어 실행을 검토하세요.",
-                recovered=recovered, stop_requested=started and status == "stopping",
+                stop_requested=started and status == "stopping",
             )
 
     def _recover_running(self) -> None:
@@ -429,33 +435,39 @@ class WorkflowQueue:
         with self._transaction(write=False) as db:
             row = db.execute("SELECT * FROM queue WHERE status='running'").fetchone()
         if row:
-            self._reconcile(QueueEntry(**row), recovered=True)
+            self._reconcile(QueueEntry(**row))
 
-    def _report_recovery(self) -> None:
+    def pending_outcome(self, after: int = 0) -> RecoveredOutcome | None:
+        """같은 실행에서 이미 집계한 결과는 건너뛰되 전달 전까지 DB에 남긴다."""
         with self._transaction(write=False) as db:
             row = db.execute(
                 """SELECT id, workflow_id, status, message,
-                          id IN (SELECT id FROM recovered_stops) AS stop_requested
+                          id IN (SELECT id FROM recovered_stops) AS stop_requested,
+                          id IN (SELECT id FROM fail_fast) AS fail_fast
                    FROM queue WHERE id=(
-                       SELECT id FROM recovered_failures UNION SELECT id FROM recovered_stops
+                       SELECT id FROM recovered_failures WHERE id>?
+                       UNION ALL SELECT id FROM recovered_stops WHERE id>?
                        ORDER BY id LIMIT 1
-                   )"""
+                   )""", (after, after)
             ).fetchone()
-        if row:
-            raise RecoveredOutcome(row)
+        return RecoveredOutcome(row) if row else None
 
-    def acknowledge_recovery(self, outcome: RecoveredOutcome) -> None:
-        """보고 도중 종료되면 다음 실행기가 같은 결과를 다시 처리한다."""
+    def acknowledge(self, ids: tuple[int, ...]) -> None:
+        """전달된 결과만 제거한다. 뒤늦게 발생한 다른 실행의 결과는 남긴다."""
+        if not ids:
+            return
+        args = [(key,) for key in ids]
         with self._transaction() as db:
-            db.execute("DELETE FROM recovered_failures WHERE id=?", (outcome.entry_id,))
-            db.execute("DELETE FROM recovered_stops WHERE id=?", (outcome.entry_id,))
+            db.executemany("DELETE FROM recovered_failures WHERE id=?", args)
+            db.executemany("DELETE FROM recovered_stops WHERE id=?", args)
+            db.executemany("DELETE FROM fail_fast WHERE id=?", args)
 
     def recover(self) -> None:
         """재시작 시 이전 소비자가 종료된 경우만 복구한다. 자동 재학습하지 않는다."""
         with output_lock(self._lock):
             self._recover_running()
 
-    def _take(self) -> QueueEntry | None:
+    def _take(self, stop_on_error: bool) -> QueueEntry | None:
         with self._transaction() as db:
             row = db.execute(
                 "UPDATE queue SET status='running', started_at=? WHERE id="
@@ -463,18 +475,31 @@ class WorkflowQueue:
                 "RETURNING *",
                 (now().isoformat(),),
             ).fetchone()
+            if row and stop_on_error:
+                db.execute("INSERT INTO fail_fast VALUES (?)", (row["id"],))
             return QueueEntry(**row) if row else None
 
     @contextmanager
     def claim_next(
-        self, *, raise_on_invalid: bool = False
+        self, *, raise_on_invalid: bool = False, after: int = 0, stop_on_error: bool = False
     ) -> Iterator[WorkflowRecord | None]:
         """다음 한 건의 실행권을 빌린다. 학습 중에도 다른 요청 등록·취소가 가능하다."""
         with output_lock(self._lock):
             self._recover_running()
-            if raise_on_invalid:
-                self._report_recovery()
-            while (entry := self._take()) is not None:
+            while True:
+                if raise_on_invalid and (outcome := self.pending_outcome(after)):
+                    if stop_on_error and outcome.failed and not outcome.fail_fast:
+                        # 복구를 실행한 사용자가 선택한 중단 조건도 확인 전까지 유지한다.
+                        with self._transaction() as db:
+                            db.execute(
+                                "INSERT OR IGNORE INTO fail_fast SELECT id "
+                                "FROM recovered_failures WHERE id=?", (outcome.entry_id,)
+                            )
+                    raise outcome
+                entry = self._take(stop_on_error)
+                if entry is None:
+                    yield None
+                    return
                 try:
                     job = self._job(entry.region, entry.workflow_id)
                     data = _inactive_record(job)
@@ -511,4 +536,3 @@ class WorkflowQueue:
                 finally:
                     _claim.reset(token)
                 return
-            yield None

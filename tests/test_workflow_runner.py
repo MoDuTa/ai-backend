@@ -302,10 +302,52 @@ def test_cli_enqueue_drain_and_resume(queue, monkeypatch, capsys):
         assert stopped.value.code == 3
     monkeypatch.setattr(sys, "argv", [*args, "--resume", row.workflow_id, "--enqueue"])
     training_pipeline.main()
-    monkeypatch.setattr(sys, "argv", args)
+    monkeypatch.setattr(sys, "argv", [*args, "--acknowledge", str(row.id)])
     workflow_runner.main()
     assert [row.status for row in queue.entries()] == ["stopped", "completed"]
     assert "완료 1건" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_crash_after_normal_finish_preserves_halt(queue, monkeypatch, stop):
+    first, second = make_job(queue), make_job(queue)
+    queue.enqueue_many([first, second])
+    finish = queue._finish
+
+    def after_commit(*args, **kwargs):
+        finish(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    def flow(*args):
+        if stop:
+            assert queue.request_stop()
+            first.boundary()
+        raise ValueError("실패")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "_finish", after_commit)
+        patch.setattr(training_pipeline, "training_workflow", flow)
+        with pytest.raises(KeyboardInterrupt):
+            run_queue(queue, stop_on_error=True)
+    assert run_queue(WorkflowQueue(queue.root)) == QueueResult(0, int(not stop), stop)
+    assert second.read()["attempt"] == 0
+    assert run_queue(queue) == QueueResult(1, 0, False)
+
+
+def test_cli_halt_requires_the_reported_id_even_after_restart(queue, monkeypatch, capsys):
+    first, second = make_job(queue), make_job(queue)
+    row, _ = queue.enqueue_many([first, second])
+    first.path.unlink()
+    args = ["runner", "--workflow-dir", str(queue.root)]
+    for extra in (["--stop-on-error"], [], ["--acknowledge", str(row.id + 1)]):
+        monkeypatch.setattr(sys, "argv", args + extra)
+        with pytest.raises(SystemExit) as exc:
+            workflow_runner.main()
+        assert exc.value.code == 1 and second.read()["attempt"] == 0
+    assert f"--acknowledge {row.id}" in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", [*args, "--acknowledge", str(row.id)])
+    workflow_runner.main()
+    assert second.read()["attempt"] == 1
 
 
 def test_cli_exit_code_on_failure(queue, monkeypatch):

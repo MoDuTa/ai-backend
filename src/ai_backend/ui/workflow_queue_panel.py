@@ -1,5 +1,6 @@
 """서울·대전이 함께 쓰는 이 PC의 워크플로우 대기열."""
 
+import json
 import sqlite3
 from collections.abc import Callable
 from functools import partial
@@ -44,6 +45,7 @@ class QueuePanel:
         self.is_visible = is_visible
         self.store: WorkflowQueue | None = None
         self.entries = ()
+        self.unreported = False
         self.active = set()
         self.revision = 0
         self.available = not (root / "queue.sqlite3").is_file()
@@ -77,7 +79,7 @@ class QueuePanel:
     def read(self):
         if not (self.root / "queue.sqlite3").is_file():
             self.store = None
-            return ()
+            return (), False
         # 초기화 시의 쓰기 잠금은 한 번만 잡는다. 조회마다 읽기 연결은 따로 연다.
         if self.store is None:
             self.store = WorkflowQueue(self.root)
@@ -91,7 +93,7 @@ class QueuePanel:
                 pass
             else:
                 rows = queue.dashboard_entries()
-        return rows
+        return rows, queue.pending_outcome() is not None
 
     async def poll(self):
         if (
@@ -107,7 +109,7 @@ class QueuePanel:
             self.available
             and not self.job.occupied
             and self.running is None
-            and any(row.status == "queued" for row in self.entries)
+            and (self.unreported or any(row.status == "queued" for row in self.entries))
         )
 
     async def refresh(self) -> bool:
@@ -115,9 +117,10 @@ class QueuePanel:
         revision = self.revision
         self.loading = True
         try:
-            entries = await run.io_bound(self.read)
-            if revision != self.revision or self.rows.is_deleted or entries is None:
+            snapshot = await run.io_bound(self.read)
+            if revision != self.revision or self.rows.is_deleted or snapshot is None:
                 return False
+            entries, self.unreported = snapshot
             if not self.available or entries != self.entries:
                 self.available = True
                 self.entries = entries
@@ -196,19 +199,41 @@ class QueuePanel:
             self.note.set_text(text)
             await self.refresh()
 
+    async def _shown(self, text: str) -> bool:
+        # set_text는 전송 예약만 한다. 닫힌 탭이나 응답이 없는 탭은 확인 처리하지 않는다.
+        if self.note.is_deleted:
+            return False
+        try:
+            return await self.note.client.run_javascript(
+                f"return getHtmlElement({self.note.id})?.textContent === {json.dumps(text)}",
+                timeout=3,
+            ) is True
+        except TimeoutError:
+            return False
+
     async def execute(self):
         self.start.disable()
         self.note.set_text("대기열을 순서대로 실행하고 있습니다.")
         fail_fast = self.fail_fast.value
         try:
             result = await run.io_bound(
-                lambda: run_queue(WorkflowQueue(self.root), stop_on_error=fail_fast)
+                lambda: run_queue(
+                    WorkflowQueue(self.root), stop_on_error=fail_fast, defer_ack=True
+                )
             )
             if result is None:
                 return False
             status = "정지 완료" if result.stopped else "실행 종료"
             text = f"{status} · 완료 {result.completed}개 · 실패 {result.failed}개"
             completed = result.completed > 0
+            if self.note.is_deleted:
+                return completed
+            self.note.set_text(text)
+            refreshed = await self.refresh()
+            if result.pending and refreshed and await self._shown(text):
+                await run.io_bound(lambda: WorkflowQueue(self.root).acknowledge(result.pending))
+                await self.refresh()
+            return completed
         except ERRORS as exc:
             text = "대기열 실행 실패 · " + redact_user_home(str(exc))
             completed = False
