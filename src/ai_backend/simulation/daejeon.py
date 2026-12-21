@@ -185,7 +185,10 @@ def _cache_month(archive, record, month, digest, cache, verified):
     if identity not in verified:
         if checksum(archive) != digest:
             raise ValueError(f"{month} 타슈 운행 원본 체크섬 불일치")
-        verified.add(identity)
+        verified[identity] = tashu_10min.archive_members(archive)
+    member = verified[identity].get(month)
+    if not member or member != record.get("member"):
+        raise ValueError(f"{month} 타슈 ZIP과 10분 집계의 판본이 다릅니다.")
 
     source = {
         "version": EVENT_CACHE_VERSION,
@@ -268,27 +271,29 @@ def daily_events(
     first, last = report["range"]
     if set(records) != set(pd.period_range(first, last, freq="M").astype(str)):
         raise ValueError("타슈 대여 이력 명세에 누락된 월이 있습니다.")
-    sources, _ = tashu_10min.select_sources(area.child("raw/bike/rental_history"))
+    # 최신 공개본 선택은 정제할 때만 한다. 아직 게시되지 않은 정정 ZIP은 열지 않는다.
+    raw = area.child("raw/bike/rental_history")
+    archives = {path.name: path for path in raw.glob("*타슈*.zip")}
     start = (day - EPOCH).days * DAY
     frames = []
-    verified = set()
+    verified = {}
     # 반납 월별 건수가 있는 명세를 이용해 여러 달에 걸친 운행도 빠뜨리지 않는다.
     for month, record in sorted(records.items()):
         if month > current or (
             month < current and max(record["by_event_month"], default="") < current
         ):
             continue
-        if month not in sources:
-            raise ValueError(f"{month} 타슈 ZIP이 없습니다.")
-        _, archive, member = sources[month]
-        area.checked(archive)
-        if (archive.name, member) != (record["archive"], record["member"]):
-            raise ValueError(f"{month} 타슈 ZIP과 10분 집계의 판본이 다릅니다.")
+        archive = archives.get(record.get("archive"))
+        if archive is None or not area.checked(archive).is_file():
+            raise ValueError(f"{month} 게시 명세에 지정된 타슈 ZIP이 없습니다.")
+        digest = report.get("archive_sha256", {}).get(archive.name)
+        if not digest:
+            raise ValueError(f"{month} 타슈 운행 원본 체크섬이 없습니다.")
         path, content = _cache_month(
             archive,
             record,
             month,
-            report["archive_sha256"][archive.name],
+            digest,
             cache,
             verified,
         )

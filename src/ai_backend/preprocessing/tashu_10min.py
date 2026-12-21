@@ -35,6 +35,23 @@ INTERNAL = {
 }
 
 
+def archive_members(path: Path) -> dict[str, str]:
+    """정제와 재생에서 같은 규칙으로 ZIP 내부의 월별 CSV 이름을 확인한다."""
+    members = {}
+    with ZipFile(path, metadata_encoding="cp949") as archive:
+        for name in archive.namelist():
+            if not name.lower().endswith(".csv") or name.startswith("__MACOSX/"):
+                continue
+            match = re.search(r"(\d{2})년\s*(\d{1,2})월", name)
+            if not match:
+                raise ValueError(name)
+            month = parse_month(f"20{match[1]}-{int(match[2]):02}")
+            if month in members:
+                raise ValueError(f"{month} 같은 공개일에 중복된 파일")
+            members[month] = name
+    return members
+
+
 def select_sources(folder: Path):
     """같은 월은 공개일이 가장 늦은 ZIP을 사용합니다. 선택본의 실제 월은 집계 때 검사합니다."""
     sources, skipped = {}, []
@@ -42,22 +59,15 @@ def select_sources(folder: Path):
         release = re.search(r"_(\d{8})\.zip$", path.name)
         if not release:
             raise ValueError(f"공개일을 확인할 수 없습니다: {path.name}")
-        with ZipFile(path, metadata_encoding="cp949") as archive:
-            for name in archive.namelist():
-                if not name.lower().endswith(".csv") or name.startswith("__MACOSX/"):
-                    continue
-                match = re.search(r"(\d{2})년\s*(\d{1,2})월", name)
-                if not match:
-                    raise ValueError(name)
-                month = parse_month(f"20{match[1]}-{int(match[2]):02}")
-                candidate = (release[1], path, name)
-                if month in sources:
-                    old = sources[month]
-                    if old[0] == candidate[0]:
-                        raise ValueError(f"{month} 같은 공개일에 중복된 파일")
-                    older, candidate = sorted([old, candidate])
-                    skipped.append([month, older[1].name, older[2]])
-                sources[month] = candidate
+        for month, name in archive_members(path).items():
+            candidate = (release[1], path, name)
+            if month in sources:
+                old = sources[month]
+                if old[0] == candidate[0]:
+                    raise ValueError(f"{month} 같은 공개일에 중복된 파일")
+                older, candidate = sorted([old, candidate])
+                skipped.append([month, older[1].name, older[2]])
+            sources[month] = candidate
     if not sources:
         raise ValueError("타슈 ZIP이 없습니다.")
     return sources, skipped

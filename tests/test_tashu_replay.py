@@ -304,10 +304,8 @@ def test_cache_rejects_changed_zip_with_same_size_and_timestamp(drive):
         daejeon.daily_events(drive, DAY, cache)
 
 
-def _republish_trips(drive):
+def _add_correction(raw):
     # 자정 전 대여 구간은 바꾸되 다음 날 10분별 반납 건수는 유지한다.
-    area = drive / "regions/daejeon"
-    raw = area / "raw/bike/rental_history"
     with (
         ZipFile(raw / "타슈_20260601.zip") as old,
         ZipFile(raw / "타슈_20260602.zip", "w") as new,
@@ -320,7 +318,35 @@ def _republish_trips(drive):
                     b"23:48:00,ST0002,2026-05-01 00:03:00",
                 ),
             )
+
+
+def _republish_trips(drive):
+    area = drive / "regions/daejeon"
+    raw = area / "raw/bike/rental_history"
+    _add_correction(raw)
     tashu_10min.run(raw, area / "processed/bike/rental_10min", overwrite=True)
+
+
+def test_readers_switch_to_correction_only_after_publication(drive):
+    area = drive / "regions/daejeon"
+    raw = area / "raw/bike/rental_history"
+    before = daejeon.daily_trips(drive, DAY, drive / "before")
+    _add_correction(raw)
+    cache = drive / "cache"
+
+    # 캐시가 없어도 새 원본에 영향받지 않고 기존 게시본을 읽는다.
+    pd.testing.assert_frame_equal(daejeon.daily_trips(drive, DAY, cache), before)
+    assert audit_day(drive, DAY, cache)["carry_in"] == 2
+    city = load_experiment_day(drive, DAY, cache)
+    trip = next(t for t in city.carry_in if t.origin == "ST0002")
+    assert (trip.start.minute, trip.end.minute) == (59, 0)
+
+    tashu_10min.run(raw, area / "processed/bike/rental_10min", overwrite=True)
+    assert not daejeon.daily_trips(drive, DAY, cache).equals(before)
+    assert audit_day(drive, DAY, cache)["carry_in"] == 2
+    city = load_experiment_day(drive, DAY, cache)
+    trip = next(t for t in city.carry_in if t.origin == "ST0002")
+    assert (trip.start.minute, trip.end.minute) == (48, 3)
 
 
 @pytest.mark.parametrize(
@@ -363,11 +389,29 @@ def test_mismatched_sources_rejected(drive):
     (area / daejeon.IDENTITY).write_bytes(b"invalid")
     with pytest.raises(ValueError, match="체크섬"):
         daejeon.stations(drive, DAY)
+
+
+def test_published_sources_must_match_even_with_cache_and_newer_zip(drive):
+    area = drive / "regions/daejeon"
     raw = area / "raw/bike/rental_history"
-    with ZipFile(raw / "타슈_20260701.zip", "w") as z:
-        z.writestr("26년05월.csv", "")
+    cache = drive / "cache"
+    daejeon.daily_trips(drive, DAY, cache)
+    _add_correction(raw)
+    manifest = area / "processed/bike/rental_10min/manifest.json"
+    publication = json.loads(manifest.read_text("utf-8"))
+    with pytest.raises(ValueError, match="체크섬이 없습니다"):
+        daejeon.daily_trips(
+            drive, DAY, cache, publication={**publication, "archive_sha256": {}}
+        )
+
+    # 같은 ZIP 안에 실제로 존재하지만 요청 월과 다른 CSV도 거부한다.
+    publication["sources"]["2026-05"]["member"] = "26년04월.csv"
     with pytest.raises(ValueError, match="판본"):
-        daejeon.daily_trips(drive, DAY, drive / "cache")
+        daejeon.daily_trips(drive, DAY, cache, publication=publication)
+
+    (raw / "타슈_20260601.zip").rename(raw / "unavailable.zip")
+    with pytest.raises(ValueError, match="ZIP이 없습니다"):
+        daejeon.daily_trips(drive, DAY, cache)
 
 
 def test_10min_check_detects_changed_bucket(drive):
