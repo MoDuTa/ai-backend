@@ -93,6 +93,8 @@ def workflow_workspace(
     daejeon = region == DAEJEON
     feature_labels = DAEJEON_LABELS if daejeon else FEATURE_LABELS
     last_record = None
+    # 조회 실패로 상세 화면을 비워도 이전 회차의 지연 응답은 계속 차단한다.
+    latest_attempts: dict[str, int] = {}
     stop_result = None
     stopped_target = None
     pending_stops: set[tuple[str, int]] = set()
@@ -375,7 +377,7 @@ def workflow_workspace(
             clear_record("선택한 실행 기록을 읽을 수 없습니다.")
             if stopped_target:
                 stop_note.set_text("정지 완료")
-            elif stop_result:
+            elif stop_result and stop_result[1] >= latest_attempts.get(jobs.value, 0):
                 stop_note.set_text(
                     {
                         True: "작업 중지 예약 완료",
@@ -384,6 +386,7 @@ def workflow_workspace(
                     }[stop_result[2]]
                 )
             return None
+        latest_attempts[job.id] = max(latest_attempts.get(job.id, 0), record["attempt"])
         stopped_target = (job.id, record["attempt"]) if status == "stopped" else None
         publishing = bool(record.get("publishing"))
         if stop_result and stop_result[0] == job.id:
@@ -462,9 +465,11 @@ def workflow_workspace(
         if feedback.is_deleted:
             return
         if result.stopped_attempt is not None:
-            if jobs.value == job.id and (
-                not last_record or last_record["attempt"] <= result.stopped_attempt
+            if (
+                jobs.value == job.id
+                and latest_attempts.get(job.id, 0) <= result.stopped_attempt
             ):
+                latest_attempts[job.id] = result.stopped_attempt
                 stopped_target = (job.id, result.stopped_attempt)
                 stop_note.set_text("정지 완료")
             feedback.set_text("")
@@ -600,11 +605,17 @@ def workflow_workspace(
         finally:
             pending_stops.discard(target)
         if not feedback.is_deleted and jobs.value == job.id:
-            if (
-                accepted is not False
-                and last_record
-                and last_record["attempt"] > attempt
-            ):
+            latest = latest_attempts.get(job.id, 0)
+            if latest > attempt:
+                # 현재 회차에 대한 응답을 덮지 않고, 확인된 이전 클릭 거절만 안내한다.
+                if (
+                    accepted is False
+                    and last_record
+                    and last_record["status"] == "running"
+                    and last_record["attempt"] == latest
+                    and stop_result is None
+                ):
+                    stop_result = (job.id, attempt, False, latest)
                 draw()
                 return
             stop_result = (job.id, attempt, accepted, None)
