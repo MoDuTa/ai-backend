@@ -95,6 +95,8 @@ def workflow_workspace(
     last_record = None
     # 조회 실패로 상세 화면을 비워도 이전 회차의 지연 응답은 계속 차단한다.
     latest_attempts: dict[str, int] = {}
+    # 새 회차를 처음 읽기 전에도 이어 실행 이전의 중지 응답을 구분한다.
+    execution_tokens: dict[str, object] = {}
     stop_result = None
     stopped_target = None
     pending_stops: set[tuple[str, int]] = set()
@@ -452,6 +454,7 @@ def workflow_workspace(
 
     async def execute(job: WorkflowRecord) -> None:
         nonlocal stopped_target, stop_result
+        execution_tokens[job.id] = object()
         training_job.workflow_id = job.id
         reload(job.id)
         stopped_target = stop_result = None
@@ -596,6 +599,7 @@ def workflow_workspace(
         if target in pending_stops:
             return
         job = WorkflowRecord(history_root, job_id)
+        token = execution_tokens.get(job.id)
         pending_stops.add(target)
         stop.disable()
         try:
@@ -604,6 +608,8 @@ def workflow_workspace(
             accepted = None
         finally:
             pending_stops.discard(target)
+        if token is not execution_tokens.get(job.id):
+            return
         if not feedback.is_deleted and jobs.value == job.id:
             latest = latest_attempts.get(job.id, 0)
             if latest > attempt:

@@ -845,7 +845,12 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
 
 
 @pytest.mark.parametrize("accepted", [True, False, None])
-def test_delayed_stop_after_new_attempt_and_read_error(tmp_path, monkeypatch, accepted):
+@pytest.mark.parametrize(
+    "scenario", ["already_seen", "first_read_error", "resume_failed"]
+)
+def test_delayed_stop_after_new_attempt_and_read_error(
+    tmp_path, monkeypatch, accepted, scenario
+):
     root = tmp_path / "jobs"
     datasets, models = tmp_path / "sets", tmp_path / "models"
     request = WorkflowRequest(
@@ -868,13 +873,32 @@ def test_delayed_stop_after_new_attempt_and_read_error(tmp_path, monkeypatch, ac
             root, datasets, models, lambda: tmp_path, Operator(), lambda: None
         )
 
-    def unavailable(self):
-        raise OSError("offline")
-
     async def check_screen():
         started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-        async def delayed_stop(fn, *, attempt):
+        resumed, finish_run = asyncio.Event(), asyncio.Event()
+        offline = False
+        read_activity = type(job).read_activity
+
+        def read(self):
+            if offline:
+                raise OSError("offline")
+            return read_activity(self)
+
+        async def worker(fn, *args, **kwargs):
+            nonlocal offline
+            if fn is workflow_ui.execute_workflow_result:
+                resumed.set()
+                if scenario == "resume_failed":
+                    raise RuntimeError("재개 오류")
+                job.update(status="running", attempt=2)
+                offline = True
+                await finish_run.wait()
+                job.finish_stop()
+                return training_pipeline.WorkflowOutcome(None, 2)
+            attempt = kwargs["attempt"]
+            if attempt == 2:
+                return fn(attempt=attempt)
             assert attempt == 1
             started.set()
             await release.wait()
@@ -886,22 +910,41 @@ def test_delayed_stop_after_new_attempt_and_read_error(tmp_path, monkeypatch, ac
         async with user_simulation(page) as user:
             await user.open("/")
             await user.should_see("실행 중 · 실행 1회")
-            monkeypatch.setattr(workflow_ui.run, "io_bound", delayed_stop)
+            monkeypatch.setattr(workflow_ui.run, "io_bound", worker)
+            monkeypatch.setattr(type(job), "read_activity", read)
             user.find(kind=ui.button, content="작업 중지 예약").click()
             await asyncio.wait_for(started.wait(), 3)
-            job.update(status="running", attempt=2)
             refresh = user.find(kind=ui.button, content="실행 기록 새로고침")
-            refresh.click()
-            await user.should_see("실행 중 · 실행 2회")
-            with monkeypatch.context() as scoped:
-                scoped.setattr(type(job), "read_activity", unavailable)
+            if scenario == "already_seen":
+                job.update(status="running", attempt=2)
+                refresh.click()
+                await user.should_see("실행 중 · 실행 2회")
+                offline = True
+            else:
+                job.update(status="stopped")
+                refresh.click()
+                await user.should_see("정지 완료 · 실행 1회")
+                user.find(kind=ui.button, content="이어 실행").click()
+                await asyncio.wait_for(resumed.wait(), 3)
+            if offline:
                 refresh.click()
                 await user.should_see("선택한 실행 기록을 읽을 수 없습니다.")
-                release.set()
-                await asyncio.wait_for(finished.wait(), 3)
-                await user.should_not_see("작업 중지 예약 완료")
-                await user.should_not_see("중지 요청이 적용되지 않았습니다.")
-                await user.should_not_see("중지 예약 결과를 확인할 수 없습니다.")
+            release.set()
+            await asyncio.wait_for(finished.wait(), 3)
+            await user.should_not_see("작업 중지 예약 완료")
+            await user.should_not_see("중지 요청이 적용되지 않았습니다.")
+            await user.should_not_see("중지 예약 결과를 확인할 수 없습니다.")
+            if scenario == "resume_failed":
+                await user.should_see("워크플로우 실패 · 재개 오류")
+                await user.should_see("정지 완료 · 실행 1회")
+                assert (
+                    user.find(kind=ui.button, content="이어 실행")
+                    .elements.pop()
+                    .enabled
+                )
+                return
+            assert job.read()["status"] == "running" and job.read()["attempt"] == 2
+            offline = False
             refresh.click()
             await user.should_see("실행 중 · 실행 2회")
             assert (
@@ -909,6 +952,12 @@ def test_delayed_stop_after_new_attempt_and_read_error(tmp_path, monkeypatch, ac
                 .elements.pop()
                 .enabled
             )
+            if scenario == "first_read_error":
+                user.find(kind=ui.button, content="작업 중지 예약").click()
+                await user.should_see("작업 중지 예약 완료")
+                assert job.stopping()
+                finish_run.set()
+                await user.should_see("정지 완료 · 실행 2회")
 
     with job.execution_lock():
         asyncio.run(check_screen())
