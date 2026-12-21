@@ -17,6 +17,7 @@ from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy
 from .observations import SlotLayout
 from .regions import SEOUL, get_region
+from .training_device import device_label, resolve_device
 from .version import code_hash as _code_hash
 
 
@@ -101,9 +102,12 @@ def load_policy(
     step: int | None = None,
     env: RebalancingEnv | None = None,
     region: str = SEOUL,
+    device: str = "cpu",
 ) -> StationPolicy:
     """평가 날짜는 달라도 된다. 재개용 Adam과 난수 상태는 읽지 않는다."""
-    return load_recorded_policy(run_id, step=step, env=env, region=region)[0]
+    return load_recorded_policy(
+        run_id, step=step, env=env, region=region, device=device
+    )[0]
 
 
 def load_recorded_policy(
@@ -112,6 +116,7 @@ def load_recorded_policy(
     step: int | None = None,
     env: RebalancingEnv | None = None,
     region: str = SEOUL,
+    device: str = "cpu",
 ) -> tuple[StationPolicy, dict]:
     """실험 도중 최신 단계가 바뀌어도 실제로 읽은 정책과 같은 명세를 반환한다."""
     manifest, state, _ = _read(
@@ -129,7 +134,7 @@ def load_recorded_policy(
     with torch.random.fork_rng(devices=[]):
         model = model_type(layout, [date.fromisoformat(d) for d in spec["holidays"]])
     _restore_policy(model, manifest, state)
-    return model.eval(), manifest
+    return model.to(resolve_device(device)).eval(), manifest
 
 
 @dataclass(frozen=True)
@@ -175,6 +180,8 @@ class CheckpointRun:
             "run_id": self.run_id,
             "steps": steps,
             "spec": spec,
+            "device": model.mean.device.type,
+            "device_label": device_label(model.mean.device.type),
             "normalization": _stats(model),
             "updates": [asdict(r) for r in reports],
             "episode_rng": env.episode_rng
@@ -211,10 +218,16 @@ class CheckpointRun:
             resume=True,
             region=self.region,
         )
+        # +cpu와 +cu132 같은 빌드 표기만 허용한다. 코드·학습 조건·PyTorch 버전은 그대로 검증한다.
+        previous = manifest["spec"].copy()
+        if re.sub(r"\+(cpu|cu[0-9]+)$", "", previous["torch"]) == re.sub(
+            r"\+(cpu|cu[0-9]+)$", "", spec["torch"]
+        ):
+            previous["torch"] = spec["torch"]
         changed = sorted(
             key
-            for key in spec.keys() | manifest["spec"].keys()
-            if manifest["spec"].get(key) != spec.get(key)
+            for key in spec.keys() | previous.keys()
+            if previous.get(key) != spec.get(key)
         )
         if changed:
             raise ValueError(f"재개 조건이 다릅니다: {', '.join(changed)}")

@@ -1,4 +1,4 @@
-"""모델 E/F의 CPU 단일 환경 PPO. 한 번의 전역 결정과 지점별 정책 손실을 구분한다."""
+"""모델 E/F의 단일 환경 PPO. 시뮬레이션은 CPU, 신경망은 CPU 또는 CUDA에서 실행한다."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -13,6 +13,7 @@ from .fieldops.workload import TruckWork
 from .gym_env import RebalancingEnv
 from .mileage_model import WIDTH, ActiveRows, JointModel, MileageModel, StationPolicy
 from .policy_checkpoints import CheckpointRun
+from .training_device import resolve_device
 
 
 @dataclass(frozen=True)
@@ -103,16 +104,18 @@ def _collect(
     prefix: list[np.ndarray] | None = None,
 ) -> _Step:
     city = env.current
-    rows = ActiveRows.from_city(city, model.space)
+    rows = model.active_rows(city)
     vector = np.zeros(len(city.active), dtype=np.int64)
     if len(rows.features):
         logs = model.log_probs(rows)
-        actions = torch.multinomial(logs.exp(), 1, generator=rng).squeeze(1)
+        # 환경과 추첨·셔플 난수는 CPU에서 유지해 장치 전환 후에도 같은 난수 상태를 복원한다.
+        sampled = torch.multinomial(logs.exp().cpu(), 1, generator=rng).squeeze(1)
+        vector[city.active] = sampled.numpy()
+        actions = sampled.to(logs.device)
         chosen = logs.gather(1, actions[:, None]).squeeze(1)
-        vector[city.active] = actions.numpy()
     else:
-        actions = torch.empty(0, dtype=torch.long)
-        chosen = torch.empty(0)
+        actions = rows.centers.new_empty(0)
+        chosen = rows.features.new_empty(0)
     value = model.value(rows.features, rows.centers).item()
     obs, reward, done, truncated, info = env.step(vector)
     if info["blocked_actions"]:
@@ -128,8 +131,8 @@ def _collect(
         active = obs[:, 0] == 1
         # 같은 날짜 안에서는 담당 센터가 고정된다. 다음 관측의 활성 지점만 남긴다.
         boundary = model.value(
-            torch.from_numpy(obs[active]),
-            torch.from_numpy(city.center_index[active]).long(),
+            torch.from_numpy(obs[active]).to(rows.features.device),
+            rows.centers.new_tensor(city.center_index[active]),
         ).item()
     return _Step(
         rows,
@@ -185,6 +188,8 @@ def _update(
     rng: torch.Generator,
 ) -> Update:
     advantages, targets = _advantages(steps, next_value, settings)
+    advantages = advantages.to(model.mean.device)
+    targets = targets.to(model.mean.device)
     policy_losses, value_losses, joint = [], [], []
     clipped = 0
     counts = torch.bincount(
@@ -212,7 +217,9 @@ def _update(
                 clipped += blocked
                 joint.append(delta.detach().double().sum().item())
             value_loss = torch.stack(critic).mean()
-            policy_loss = torch.stack(actor).mean() if actor else torch.zeros(())
+            policy_loss = (
+                torch.stack(actor).mean() if actor else value_loss.new_zeros(())
+            )
             loss = policy_loss + 0.5 * value_loss
             if not torch.isfinite(loss):
                 raise FloatingPointError("모델 손실이 유한하지 않습니다.")
@@ -247,12 +254,13 @@ def train_mileage(
     on_update: Callable[[Update], None] | None = None,
     checkpoint: CheckpointRun | None = None,
     resume: bool = False,
+    device: str = "cpu",
 ) -> tuple[MileageModel, list[Update]]:
     """학습 날짜만 담은 E 환경을 받는다. 결과 모델은 엔진의 policy로 바로 쓸 수 있다."""
     if env.space is not MileageModel.space:
         raise ValueError("모델 E는 마일리지 전용 환경에서만 학습합니다.")
     return _train(
-        env, MileageModel, steps, seed, settings, on_update, checkpoint, resume
+        env, MileageModel, steps, seed, settings, on_update, checkpoint, resume, device
     )
 
 
@@ -265,11 +273,14 @@ def train_joint(
     on_update: Callable[[Update], None] | None = None,
     checkpoint: CheckpointRun | None = None,
     resume: bool = False,
+    device: str = "cpu",
 ) -> tuple[JointModel, list[Update]]:
     """모델 F의 전역 결정을 수집한다. 차량 노선과 실제 작업은 FieldOps가 처리한다."""
     if env.space is not JointModel.space:
         raise ValueError("모델 F는 공동 행동 환경에서만 학습합니다.")
-    return _train(env, JointModel, steps, seed, settings, on_update, checkpoint, resume)
+    return _train(
+        env, JointModel, steps, seed, settings, on_update, checkpoint, resume, device
+    )
 
 
 def _train[T: StationPolicy](
@@ -281,13 +292,15 @@ def _train[T: StationPolicy](
     on_update: Callable[[Update], None] | None,
     checkpoint: CheckpointRun | None,
     resume: bool,
+    device: str,
 ) -> tuple[T, list[Update]]:
     if type(steps) is not int or steps < 1 or type(seed) is not int or seed < 0:
         raise ValueError("학습 단계는 양의 정수, 시드는 음이 아닌 정수여야 합니다.")
+    device = resolve_device(device)
     rng = torch.Generator().manual_seed(seed)
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)
-        model = model_type(env.layout, env.holidays)
+        model = model_type(env.layout, env.holidays).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate)
     reports: list[Update] = []
     prefix = [] if checkpoint else None
@@ -324,7 +337,7 @@ def _train[T: StationPolicy](
         next_value = samples[-1].boundary_value
         if next_value is None:
             with torch.no_grad():
-                current = ActiveRows.from_city(env.current, model.space)
+                current = model.active_rows(env.current)
                 next_value = model.value(current.features, current.centers).item()
         report = _update(model, optimizer, samples, next_value, settings, rng)
         reports.append(report)

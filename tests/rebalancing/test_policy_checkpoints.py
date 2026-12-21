@@ -31,6 +31,7 @@ from ai_backend.rebalancing.mileage_training import (
     train_mileage,
 )
 from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, load_policy
+from ai_backend.rebalancing.training_device import resolve_device
 
 DAY = datetime(2025, 2, 12, tzinfo=timezone(timedelta(hours=9))).date()
 SETTINGS = PPOSettings(rollout_steps=3, batch_size=2, epochs=2)
@@ -153,6 +154,65 @@ def test_resume_and_inference_match_uninterrupted(run, space, train, limit):
     assert manifest["normalization"]["mean"] == actual.mean.tolist()
     assert manifest["spec"]["inputs"]["days"][str(DAY)]["center_mapping_sha256"]
     assert manifest["spec"]["rewards"]["failures"] == 5
+
+
+def test_auto_falls_back_and_explicit_cuda_stops_before_collection(run, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert resolve_device("auto") == "cpu"
+    with pytest.raises(ValueError, match="장치"):
+        resolve_device("gpu")
+    with pytest.raises(RuntimeError, match="rl-cuda"):
+        train_mileage(environment(), checkpoint=run, steps=3, device="cuda")
+    assert not ROOT.exists()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("driver error")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch, "ones", broken)
+    assert resolve_device("cpu") == resolve_device("auto") == "cpu"
+    with pytest.raises(RuntimeError, match="driver error"):
+        resolve_device("cuda")
+
+
+def test_resume_accepts_torch_build_change_but_not_version_change(run, monkeypatch):
+    args = {"settings": SETTINGS, "checkpoint": run}
+    monkeypatch.setattr(torch, "__version__", "2.16.0+cu132")
+    train_mileage(environment(), steps=3, device="cpu", **args)
+    monkeypatch.setattr(torch, "__version__", "2.16.0+cpu")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    model, _ = train_mileage(environment(), steps=6, device="auto", resume=True, **args)
+    record = json.loads((ROOT / "step-000000006/manifest.json").read_bytes())
+    assert record["device"] == model.mean.device.type == "cpu"
+    assert record["device_label"] == "CPU"
+    monkeypatch.setattr(torch, "__version__", "2.15.0+cpu")
+    with pytest.raises(ValueError, match="torch"):
+        train_mileage(environment(), steps=9, resume=True, **args)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="실제 CUDA 장치 필요")
+@pytest.mark.parametrize(
+    "space,train",
+    [(ActionSpace.MILEAGE, train_mileage), (ActionSpace.JOINT, train_joint)],
+)
+def test_cuda_update_inference_and_resume_across_devices(run, space, train):
+    args = {"settings": SETTINGS, "checkpoint": run}
+    assert resolve_device("auto") == "cuda"
+    model, _ = train(environment(space), steps=3, device="auto", **args)
+    assert model.mean.is_cuda and all(p.is_cuda for p in model.parameters())
+    env = environment(space)
+    env.reset(seed=23)
+    restored = load_policy(run.run_id, device="cuda")
+    np.testing.assert_array_equal(
+        restored.predict(env.current), model.predict(env.current)
+    )
+    assert load_policy(run.run_id).mean.device.type == "cpu"
+    cpu, _ = train(environment(space), steps=6, resume=True, device="cpu", **args)
+    assert not cpu.mean.is_cuda
+    gpu, updates = train(
+        environment(space), steps=9, resume=True, device="cuda", **args
+    )
+    assert gpu.mean.is_cuda and len(updates) == 3
 
 
 def test_changed_training_inputs_rejected(run):

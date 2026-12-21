@@ -31,14 +31,20 @@ class ActiveRows:
 
     @classmethod
     def from_city(
-        cls, city: CityObservation, space: ActionSpace = ActionSpace.MILEAGE
+        cls,
+        city: CityObservation,
+        space: ActionSpace = ActionSpace.MILEAGE,
+        *,
+        device: torch.device | str = "cpu",
     ) -> "ActiveRows":
         active = city.active
         mask = space.masks(city).reshape(-1, space.width)
         return cls(
-            torch.from_numpy(city.joined()[active]),
-            torch.from_numpy(city.center_index[active]).long(),
-            torch.from_numpy(mask[active]),
+            torch.from_numpy(city.joined()[active]).to(device),
+            torch.from_numpy(city.center_index[active]).to(
+                device=device, dtype=torch.long
+            ),
+            torch.from_numpy(mask[active]).to(device),
         )
 
 
@@ -66,6 +72,9 @@ class StationPolicy(nn.Module):
             nn.Tanh(),
             nn.Linear(128, 1),
         )
+
+    def active_rows(self, city: CityObservation) -> ActiveRows:
+        return ActiveRows.from_city(city, self.space, device=self.mean.device)
 
     def normalize(self, features: Tensor) -> Tensor:
         return ((features - self.mean) / self.scale).clamp(-10, 10)
@@ -103,10 +112,10 @@ class StationPolicy(nn.Module):
             raise ValueError("모델의 대여소·센터 슬롯이 다릅니다.")
         actions = np.zeros(len(city.active), dtype=np.int64)
         if city.active.any():
-            scores = self.log_probs(ActiveRows.from_city(city, self.space))
+            scores = self.log_probs(self.active_rows(city))
             if not torch.isfinite(scores.max(dim=1).values).all():
                 raise FloatingPointError("모델의 행동 점수가 유한하지 않습니다.")
-            actions[city.active] = scores.argmax(dim=1).numpy()
+            actions[city.active] = scores.argmax(dim=1).cpu().numpy()
         return actions
 
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
