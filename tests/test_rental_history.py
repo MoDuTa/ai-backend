@@ -558,7 +558,77 @@ def test_partial_backfill_limited_and_immutable(tmp_path, monkeypatch, fixed):
     assert result["rent"]["samples"] == (2 if fixed else 1)
 
 
-def test_failed_backfill_rechecks_are_bounded(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage", ["mkdir", "write", "publish"])
+@pytest.mark.parametrize("attempt", [1, 2])
+def test_snapshot_storage_failure_preserves_backfill_slot(
+    tmp_path, monkeypatch, stage, attempt
+):
+    from pathlib import Path
+
+    from ai_backend.collection import rental_backfill as rb
+    from ai_backend.collection import rental_rollback
+
+    now, plan = backfill_plan()
+    raw = tmp_path / "raw"
+    args = ("rental_history", now, raw, set(), plan)
+    keys = list(rb.variants(plan[0][0]))
+    key = keys[attempt]
+    target = raw / key
+    monkeypatch.setattr(trips, "fetch", lambda *_: response([ride(), None]))
+    for index in range(attempt):
+        assert realtime.collect_plan(*args, tmp_path / f"partial-{index}.json")
+    original = (raw / keys[0]).read_bytes()
+    calls = []
+
+    def healthy(*_):
+        calls.append(1)
+        return response([ride()])
+
+    def deny_mkdir(path, *args, **kwargs):
+        if path == target.parent:
+            raise PermissionError("private directory")
+        return mkdir(path, *args, **kwargs)
+
+    def deny_write(path, mode, *args, **kwargs):
+        if mode == "wt" and path.parent == target.parent:
+            raise OSError("private disk")
+        return gzip_open(path, mode, *args, **kwargs)
+
+    def deny_publish(*_):
+        raise PermissionError("private destination")
+
+    monkeypatch.setattr(trips, "fetch", healthy)
+    mkdir, gzip_open = Path.mkdir, gzip.open
+    with monkeypatch.context() as patch:
+        if stage == "mkdir":
+            patch.setattr(Path, "mkdir", deny_mkdir)
+        elif stage == "write":
+            patch.setattr(gzip, "open", deny_write)
+        else:
+            method = "rename" if realtime.os.name == "nt" else "hardlink_to"
+            patch.setattr(Path, method, deny_publish)
+        for index in range(2):
+            summary = tmp_path / f"failed-{index}.json"
+            assert not realtime.collect_plan(*args, summary, sleep=lambda _: None)
+            info = json.loads(summary.read_bytes())
+            (failure,) = info["failed"]
+            assert failure["key"] == key and failure["retry_incomplete"]
+            assert "private" not in failure["error"]
+            assert not info["written"] and not info["failed_versions"]
+            assert (key, "failed") not in set(rb.receipt_states(info))
+            assert not (tmp_path / "raw.receipts" / rb.marker(key, "failed")).exists()
+            assert not target.exists() and not list(raw.rglob("*.tmp"))
+    assert len(calls) == 2
+    issues = rental_rollback.check(now.date(), output=raw)["issues"]
+    (pending,) = [item for item in issues if item["status"] == "pending"]
+    assert pending["next_key"] == key and pending["remaining"] == 3 - attempt
+    assert realtime.collect_plan(*args, tmp_path / "recovered.json")
+    assert target.is_file() and (raw / keys[0]).read_bytes() == original
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("error", [SourceError, OSError])
+def test_failed_backfill_rechecks_are_bounded(tmp_path, monkeypatch, error):
     now, plan = backfill_plan()
     calls = []
 
@@ -566,7 +636,7 @@ def test_failed_backfill_rechecks_are_bounded(tmp_path, monkeypatch):
         calls.append(1)
         if len(calls) == 1:
             return response([ride(), dict(ride("b"), RENT_ID="bad")])
-        raise SourceError("timeout")
+        raise error("timeout")
 
     monkeypatch.setattr(trips, "fetch", read)
     results = [

@@ -33,6 +33,10 @@ from ai_backend.collection.time_limit import time_limit
 KINDS = ("inventory", "weather", "forecast", "daily", "rental_history")
 
 
+class RentalSnapshotWriteError(OSError):
+    """조회와 행 검증이 끝난 뒤 대여이력 원본을 저장하지 못한 경우."""
+
+
 class RentalSummaryExists(FileExistsError):
     def __init__(self, path):
         super().__init__(
@@ -152,6 +156,16 @@ def save_snapshot(path, read, started, source, *, versions=None):
             raise SourceError(
                 f"{source} {page_no}페이지: 필드 자료형 또는 값 오류 ({type(error).__name__})"
             ) from None
+    try:
+        return _write_snapshot(path, pages, started, source, versions)
+    except OSError as error:
+        if source != "seoul/rental_history":
+            raise
+        # 조회 중의 OSError는 기존 재시도 대상으로 남기고 로컬 경로는 보고하지 않는다.
+        raise RentalSnapshotWriteError(type(error).__name__) from error
+
+
+def _write_snapshot(path, pages, started, source, versions):
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema_version": 1,
@@ -319,7 +333,15 @@ def collect_plan(
                 OverflowError,
             ) as error:
                 # 인증 정보가 포함될 수 있는 예외 문자열은 기록하지 않는다.
-                if isinstance(error, SourceError):
+                if isinstance(error, RentalSnapshotWriteError) and "/backfill-" in key:
+                    # 정상 응답을 다시 요청해도 저장 장애는 해결되지 않는다.
+                    # 회차는 실패로 남기되 다음 실행에서 같은 보완 번호를 쓰도록 한다.
+                    return {
+                        "key": key,
+                        "error": f"대여이력 원본 저장 실패 ({error})",
+                        "retry_incomplete": True,
+                    }
+                if isinstance(error, (SourceError, RentalSnapshotWriteError)):
                     reason = str(error)
                 elif isinstance(error, TimeoutError):
                     # 내부 마감 구분과 무관하게 기존 복구 보고서의 오류 이름을 유지한다.
