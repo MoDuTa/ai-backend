@@ -1,5 +1,6 @@
 """같은 월별 학습셋 위에서 입력 피처만 바꾸는 실험 묶음."""
 
+from contextlib import ExitStack
 from dataclasses import replace
 from itertools import combinations
 from pathlib import Path
@@ -128,6 +129,14 @@ def enqueue_feature_experiments(
         for plan in plans:
             draft = replace(plan.job, root=staging)
             replace(plan, job=draft).save()
-        for plan in plans:
-            (staging / plan.job.id).rename(plan.job.path.parent)
-    return queue.enqueue_many(plan.job for plan in plans)
+        # 이 호출에서 이동을 마친 폴더만 역순으로 복원한다. SQLite 등록까지
+        # 성공하면 롤백을 해제하고, 실패하면 임시 폴더와 함께 정리한다.
+        with ExitStack() as rollback:
+            for plan in plans:
+                source = staging / plan.job.id
+                target = plan.job.path.parent
+                source.rename(target)
+                rollback.callback(target.replace, source)
+            entries = queue.enqueue_many(plan.job for plan in plans)
+            rollback.pop_all()
+            return entries

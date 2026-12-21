@@ -1,6 +1,7 @@
 """한 월별 학습셋에서 피처 묶음만 바꾸는 실험 생성·등록 검증."""
 
 import json
+import sqlite3
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -204,6 +205,36 @@ def test_failed_write_cannot_enqueue_partial_group(tmp_path, base, monkeypatch):
     assert not queue.entries()
     assert not list(queue.root.glob("workflow-*"))
     assert not list(queue.root.glob(".group-*"))
+
+
+@pytest.mark.parametrize("failure", ["rename", "database"])
+def test_group_registration_rolls_back_moved_folders(tmp_path, base, monkeypatch, failure):
+    queue = WorkflowQueue(tmp_path / "jobs")
+    plans = plan_feature_experiments(queue.root, base, mode="drop-one")
+    existing = queue.root / "workflow-existing"
+    existing.mkdir()
+    original = Path.rename
+
+    def rename(source, target):
+        if target == plans[1].job.path.parent:
+            raise OSError("이동 실패")
+        return original(source, target)
+
+    def reject(jobs):
+        assert all(job.path.exists() for job in jobs)
+        raise sqlite3.OperationalError("등록 실패")
+
+    with monkeypatch.context() as patch:
+        if failure == "rename":
+            patch.setattr(Path, "rename", rename)
+        else:
+            patch.setattr(queue, "enqueue_many", reject)
+        with pytest.raises((OSError, sqlite3.OperationalError), match="실패"):
+            enqueue_feature_experiments(queue, plans)
+    assert not queue.entries()
+    assert list(queue.root.glob("workflow-*")) == [existing]
+    assert not list(queue.root.glob(".group-*"))
+    assert len(enqueue_feature_experiments(queue, plans)) == len(plans)
 
 
 def test_reject_mixed_duplicate_or_repeated_group_before_write(tmp_path, base):

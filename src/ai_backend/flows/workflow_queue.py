@@ -118,6 +118,9 @@ class WorkflowQueue:
             elif version != 1:
                 raise ValueError(f"지원하지 않는 대기열 DB 버전입니다. {version}")
 
+            # 화면 조회가 먼저 복구해도 다음 실행기가 실패를 한 번은 보고해야 한다.
+            db.execute("CREATE TABLE IF NOT EXISTS recovered_failures (id INTEGER PRIMARY KEY)")
+
     @contextmanager
     def _transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
         # 스레드 사이에 연결을 공유하지 않고 Windows에서도 즉시 파일을 닫는다.
@@ -292,7 +295,9 @@ class WorkflowQueue:
         job = self._job(entry.region, entry.workflow_id)
         return job.request_stop(attempt=entry.queued_attempt + 1)
 
-    def _finish(self, entry: QueueEntry, status: str, message: str = "") -> None:
+    def _finish(
+        self, entry: QueueEntry, status: str, message: str = "", *, recovered=False
+    ) -> None:
         with self._transaction() as db:
             db.execute(
                 "UPDATE queue SET status=?, finished_at=?, message=? "
@@ -305,7 +310,12 @@ class WorkflowQueue:
                 ),
             )
 
-    def _reconcile(self, entry: QueueEntry, *, error: str = "") -> None:
+            if recovered and status == "failed":
+                db.execute("INSERT INTO recovered_failures VALUES (?)", (entry.id,))
+
+    def _reconcile(
+        self, entry: QueueEntry, *, error: str = "", recovered=False
+    ) -> None:
         # 프로세스가 모델 게시와 DB 갱신 사이에 종료됐을 수도 있다.
         try:
             job = self._job(entry.region, entry.workflow_id)
@@ -314,13 +324,13 @@ class WorkflowQueue:
         except BlockingIOError:
             raise
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            self._finish(entry, "failed", str(exc))
+            self._finish(entry, "failed", str(exc), recovered=recovered)
             return
         # 재시도 시작 전에 종료되면 이전 시도의 실패·정지 결과를 복사하지 않는다.
         if status == "completed" or (
             status in ("stopped", "failed") and data["attempt"] > entry.queued_attempt
         ):
-            self._finish(entry, status, data.get("error") or error)
+            self._finish(entry, status, data.get("error") or error, recovered=recovered)
         elif error:
             self._finish(entry, "failed", error)
         else:
@@ -335,7 +345,21 @@ class WorkflowQueue:
         with self._transaction(write=False) as db:
             row = db.execute("SELECT * FROM queue WHERE status='running'").fetchone()
         if row:
-            self._reconcile(QueueEntry(**row))
+            self._reconcile(QueueEntry(**row), recovered=True)
+
+    def _report_recovered_failure(self) -> None:
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT id, workflow_id, message FROM queue "
+                "WHERE id=(SELECT MIN(id) FROM recovered_failures)"
+            ).fetchone()
+            if row:
+                db.execute("DELETE FROM recovered_failures WHERE id=?", (row["id"],))
+        # 소비 기록을 커밋한 뒤 예외를 전달해야 재시작 시 같은 실패를 반복하지 않는다.
+        if row:
+            raise InvalidQueueEntry(
+                f"{row['workflow_id']} · 이전 실행 실패 복구 · {row['message']}"
+            )
 
     def recover(self) -> None:
         """재시작 시 이전 소비자가 종료된 경우만 복구한다. 자동 재학습하지 않는다."""
@@ -359,6 +383,8 @@ class WorkflowQueue:
         """다음 한 건의 실행권을 빌린다. 학습 중에도 다른 요청 등록·취소가 가능하다."""
         with output_lock(self._lock):
             self._recover_running()
+            if raise_on_invalid:
+                self._report_recovered_failure()
             while (entry := self._take()) is not None:
                 try:
                     job = self._job(entry.region, entry.workflow_id)

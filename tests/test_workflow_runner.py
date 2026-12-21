@@ -159,6 +159,24 @@ def test_storage_error_does_not_start_next_job(queue, monkeypatch):
     assert [row.status for row in queue.entries()] == ["completed", "queued"]
 
 
+@pytest.mark.parametrize("stop_on_error", [True, False])
+@pytest.mark.parametrize("ui_first", [True, False])
+def test_recovered_failure_is_counted_once_before_next_claim(queue, stop_on_error, ui_first):
+    first, second = make_job(queue), make_job(queue)
+    queue.enqueue_many([first, second])
+    with pytest.raises(SystemExit), queue.claim_next() as job:
+        job.update(status="failed", attempt=1, error="실험 실패")
+        raise SystemExit
+    if ui_first:
+        WorkflowQueue(queue.root).recover()
+    messages = []
+    result = run_queue(WorkflowQueue(queue.root), stop_on_error=stop_on_error, progress=messages.append)
+    assert result == QueueResult(0 if stop_on_error else 1, 1, False)
+    assert first.id in messages[0] and "실험 실패" in messages[0]
+    assert queue.entries()[1].status == ("queued" if stop_on_error else "completed")
+    assert run_queue(queue, stop_on_error=True) == QueueResult(int(stop_on_error), 0, False)
+
+
 def test_cli_enqueue_drain_and_resume(queue, monkeypatch, capsys):
     args = ["workflow", "--workflow-dir", str(queue.root)]
     monkeypatch.setattr(
