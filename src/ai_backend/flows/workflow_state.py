@@ -3,6 +3,7 @@
 import json
 import os
 import re
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -363,7 +364,12 @@ class WorkflowRecord:
             )
             return True
 
-    def request_stop(self, attempt: int | None = None) -> bool:
+    def request_stop(
+        self,
+        attempt: int | None = None,
+        *,
+        still_current: Callable[[], bool] | None = None,
+    ) -> bool:
         with self.state_lock():
             data = self.read()
             if (
@@ -371,6 +377,7 @@ class WorkflowRecord:
                 or data.get("publishing")
                 or (attempt is not None and data["attempt"] != attempt)
                 or not self.active()
+                or (still_current is not None and not still_current())
             ):
                 return False
             self.write({**data, "status": "stopping"})

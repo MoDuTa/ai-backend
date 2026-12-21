@@ -103,6 +103,35 @@ def test_failure_policy_preserves_following_entry(
         assert run_queue(queue) == QueueResult(1, 0, False)
 
 
+def test_delayed_cli_stop_cannot_target_requeued_same_attempt(queue, monkeypatch):
+    job = make_job(queue)
+    old = queue.enqueue(job)
+    # 등록 건만 실행 중으로 바뀌고 워크플로우 차수 증가 전에 소비자가 종료됐다.
+    with pytest.raises(SystemExit), queue.claim_next():
+        raise SystemExit
+    original = WorkflowRecord.request_stop
+
+    def delayed(record, *args, **kwargs):
+        # CLI가 실행 중인 행을 읽은 뒤 상태 잠금을 기다리는 동안 재등록한다.
+        restarted = WorkflowQueue(queue.root)
+        restarted.recover()
+        new = restarted.enqueue(job)
+        assert new.id != old.id and new.queued_attempt == old.queued_attempt
+        with restarted.claim_next() as active, active.execution_lock():
+            active.update(status="running", attempt=new.queued_attempt + 1)
+            accepted = original(record, *args, **kwargs)
+            assert active.read()["status"] == "running"
+            assert active.complete("ok")
+            return accepted
+
+    monkeypatch.setattr(WorkflowRecord, "request_stop", delayed)
+    monkeypatch.setattr(sys, "argv", ["runner", "--workflow-dir", str(queue.root), "--stop-current"])
+    with pytest.raises(SystemExit) as rejected:
+        workflow_runner.main()
+    assert rejected.value.code == 1
+    assert [row.status for row in queue.entries()] == ["interrupted", "completed"]
+
+
 def test_safe_stop_does_not_advance_or_retry_without_request(queue, monkeypatch):
     first, second = make_job(queue), make_job(queue)
     queue.enqueue_many([first, second])

@@ -376,7 +376,20 @@ class WorkflowQueue:
             return False
         entry = QueueEntry(**row)
         job = self._job(entry.region, entry.workflow_id)
-        return job.request_stop(attempt=entry.queued_attempt + 1)
+
+        def still_current() -> bool:
+            # 시작 전에 끊긴 작업은 재등록해도 같은 차수를 쓸 수 있다.
+            # 상태 잠금을 얻은 뒤 최초로 조회한 등록 건이 맞는지 다시 확인한다.
+            with self._transaction(write=False) as db:
+                return db.execute(
+                    "SELECT 1 FROM queue WHERE id=? AND status='running' "
+                    "AND workflow_id=? AND region=? AND queued_attempt=?",
+                    (entry.id, entry.workflow_id, entry.region, entry.queued_attempt),
+                ).fetchone() is not None
+
+        return job.request_stop(
+            attempt=entry.queued_attempt + 1, still_current=still_current
+        )
 
     def _finish(
         self, entry: QueueEntry, status: str, message: str = "", *,
