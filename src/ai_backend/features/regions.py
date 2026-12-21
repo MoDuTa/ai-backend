@@ -92,7 +92,8 @@ def region_options(root: Path | None) -> dict[str, str]:
 
 def catalog_roots(
     root: Path, region: str, unreadable: set[Path]
-) -> Iterator[tuple[str, Path]]:
+) -> Iterator[tuple[str | None, Path]]:
+    """종류가 없는 경로는 등록 패턴이 일치할 때만 열어 볼 후보로 남긴다."""
     area = region_root(root, region)
     if region == SEOUL:
         yield "원본", root / "raw"
@@ -103,8 +104,10 @@ def catalog_roots(
     try:
         if station.resolve() == root.resolve() / NATIONWIDE / "station":
             for snapshot in station.iterdir():
-                if NATIONWIDE_SNAPSHOT.fullmatch(snapshot.name):
-                    yield "원본", snapshot / region
+                if snapshot.name.startswith("."):
+                    continue
+                kind = "원본" if NATIONWIDE_SNAPSHOT.fullmatch(snapshot.name) else None
+                yield kind, snapshot / region
     except FileNotFoundError:
         pass  # 전국 자료를 수집하지 않은 Drive도 지원한다.
     except OSError:

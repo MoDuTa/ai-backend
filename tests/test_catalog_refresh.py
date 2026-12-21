@@ -364,6 +364,101 @@ def test_partial_scan_keeps_other_files_and_retries(tmp_path, monkeypatch, folde
 
 
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_registered_nationwide_station_snapshot_reuses_scan(tmp_path, monkeypatch, region):
+    import json
+    import os
+    from pathlib import Path
+
+    from ai_backend.features.dataset_catalog import CatalogLookup
+    from ai_backend.features.drive_catalog import catalog_path
+
+    station = tmp_path / "raw/bike/nationwide/station"
+    month = station / "2025-04" / region
+    daily = station / "2025-04-01" / region / "stations.csv"
+    other = station / "2025-04" / ("daejeon" if region == "seoul" else "seoul")
+    sample = month / "stations.csv"
+    extra = month / "unlisted.csv"
+    for file in (sample, extra, daily, other / sample.name, month / "dem.csv"):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+
+    def read(lookup):
+        return list_datasets(tmp_path, tmp_path / "out", region=region, lookup=lookup)
+
+    scan, visited = os.scandir, []
+
+    def count(path):
+        visited.append(Path(path))
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", count)
+        assert not any(sample in entry.files for entry in read(CatalogLookup()))
+        assert month not in visited
+
+    config = catalog_path(tmp_path, region)
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps({
+        "region": region, "version": 1, "groups": {},
+        "sources": {"station_history": {
+            "name": "전국 대여소 이력", "kind": "원본", "description": "월별 기준판",
+            "patterns": [
+                f"raw/bike/nationwide/station/{{month}}/{region}/stations.csv",
+                f"raw/bike/nationwide/station/2025-04/{region}/*.json",
+            ],
+        }},
+    }), encoding="utf8")
+
+    def check(lookup):
+        entries = read(lookup)
+        files = next(e.files for e in entries if e.selection_key == "source:station_history")
+        assert set(files) == {sample, daily}
+        assert not any(extra in e.files or sample in e.files for e in entries if not e.registered)
+
+    visited.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", count)
+        check(CatalogLookup())
+        cached = CatalogLookup()
+        check(cached)
+        assert cached.reused
+        assert visited.count(station) == visited.count(month) == visited.count(daily.parent) == 1
+        assert other not in visited
+        check(CatalogLookup(refresh=True))
+        assert visited.count(month) == 2
+
+
+def test_registered_nationwide_station_rechecks_boundaries(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ai_backend.features.catalog_index import FileIndex
+
+    base = Path("raw/bike/nationwide/station")
+    folder = tmp_path / base / "2025-04/seoul"
+    folder.mkdir(parents=True)
+    sample = folder / "stations.csv"
+    sample.touch()
+    (folder / "dem.csv").touch()
+    (folder / "directory.csv").mkdir()
+    pattern = base / "*/seoul/*.csv"
+    resolve = Path.resolve
+
+    def outside(path, *args, **kwargs):
+        if path == folder:
+            return tmp_path.parent / "outside"
+        return resolve(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "resolve", outside)
+        index = FileIndex.scan(tmp_path, "seoul")
+        assert not list(index.registered_files(tmp_path, "seoul", pattern))
+        assert folder in index.unreadable_dirs
+    index = FileIndex.scan(tmp_path, "seoul")
+    assert list(index.registered_files(tmp_path, "seoul", pattern)) == [sample]
+    assert sample not in index.discovered
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
 def test_archive_is_only_visible_through_explicit_references(tmp_path, region):
     import json
 

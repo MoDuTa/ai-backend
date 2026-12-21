@@ -6,6 +6,7 @@ import re
 import stat
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path, PurePosixPath
 
 from ai_backend.features.drive_catalog import allowed_path
@@ -29,13 +30,19 @@ class FileIndex:
     discovered: dict[Path, str]
     unreadable_dirs: set[Path] = field(default_factory=set)
     incomplete: bool = False
-    _archive: dict[str, Path] | None = None
+    _pending_explicit: set[Path] = field(default_factory=set)
+    _explicit: dict[str, Path] = field(default_factory=dict)
 
     @classmethod
     def scan(cls, root: Path, region: str) -> "FileIndex":
         index = cls(files={}, boundary=root.resolve(strict=True), discovered={})
         area = region_root(root, region)
+        index._pending_explicit.add(area / "archive")
         for kind, base in catalog_roots(root, region, index.unreadable_dirs):
+            if kind is None:
+                if not restricted_directory(base.relative_to(root)):
+                    index._pending_explicit.add(base)
+                continue
             index._walk(root, region, area, kind, base)
         return index
 
@@ -65,7 +72,7 @@ class FileIndex:
             pending.extend(children)
             for rel, path in files:
                 if kind is None:
-                    self._archive[rel.as_posix()] = path
+                    self._explicit[rel.as_posix()] = path
                     continue
                 self.files[rel.as_posix()] = path
                 if path.name in {"manifest.json", "quality.json"}:
@@ -128,15 +135,23 @@ class FileIndex:
                 self.discovered.pop(path, None)  # 미등록 자료로 다시 노출하지 않는다.
 
     def registered_files(self, root: Path, region: str, pattern: Path) -> Iterator[Path]:
-        """기존에 명시한 보관 경로만 별도 조회하고 자동 탐색 결과에는 섞지 않는다."""
-        if pattern.parts[:3] != ("regions", region, "archive"):
+        """등록된 전국 대여소·보관 경로는 한 번만 읽고 자동 탐색 결과와 분리한다."""
+        parts = pattern.parts
+        if parts[:3] == ("regions", region, "archive"):
+            prefix = Path(*parts[:3])
+        elif parts[:4] == (*NATIONWIDE.parts, "station") and parts[5:6] == (region,):
+            prefix = Path(*parts[:6])
+        else:
             return self.match(pattern)
-        if self._archive is None:
+
+        # 날짜별 폴더는 이미 탐색했다. 월별 폴더 등은 선택한 지역 아래만 조회한다.
+        matches = {base for base in self._pending_explicit if base.relative_to(root).full_match(prefix)}
+        if matches:
             area = region_root(root, region)
-            archive = area / "archive"
-            self._archive = {}
-            self._walk(root, region, area, None, archive)
-        return self._match(self._archive, pattern)
+            self._pending_explicit.difference_update(matches)
+            for base in matches:
+                self._walk(root, region, area, None, base)
+        return chain(self.match(pattern), self._match(self._explicit, pattern))
 
     def match(self, pattern: Path) -> Iterator[Path]:
         return self._match(self.files, pattern)
