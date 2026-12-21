@@ -379,6 +379,7 @@ class TuningWorkspace:
         tracking_dir: Path,
         *,
         saved: dict | None = None,
+        training_features: tuple[str, ...] | None = None,
     ) -> None:
         name = saved["study_id"] if saved else f"study-{uuid4().hex}"
         self.request += 1
@@ -393,12 +394,12 @@ class TuningWorkspace:
         self.info.set_text("")
         resume_options = {}
         if saved:
+            training_features = saved.get("training_features")
             resume_options = {
                 "resume": True,
                 "sampler": saved["sampler"],
                 "seed": saved["seed"],
                 "timeout_seconds": saved.get("timeout_seconds"),
-                "training_features": saved.get("training_features"),
                 "workflow_experiment": saved.get("workflow_experiment"),
             }
             self.panel.update(saved, active=True)
@@ -420,6 +421,7 @@ class TuningWorkspace:
                 selection_metric=metric,
                 tracking_dir=tracking_dir,
                 operator=operator,
+                training_features=training_features,
                 **resume_options,
             )
         except NoRankedTrials as exc:

@@ -1,0 +1,213 @@
+"""학습 탭의 피처 선택이 원본 변경 없이 모델과 실험에 전달되는지 확인한다."""
+
+import asyncio
+import json
+from dataclasses import replace
+from functools import partial
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from nicegui import ui
+from nicegui.testing.user_simulation import user_simulation
+from test_daejeon_training import monthly as monthly  # noqa: PLC0414
+from test_regional_dashboard import select_daejeon
+from test_training_settings_ui import dashboard_page as dashboard_page  # noqa: PLC0414
+from test_training_settings_ui import select_months, set_field
+
+from ai_backend.training.model_catalog import read_model_run
+from ai_backend.ui import dashboard as dashboard_ui
+from ai_backend.ui.tab_state import TabState
+
+
+@pytest.fixture
+def monthly_page(dashboard_page, tmp_path):
+    root = tmp_path / "sets"
+    profile = root / "features-month-season"
+    (root / "features-base").rename(profile)
+    for folder in profile.iterdir():
+        path = folder / "features.parquet"
+        table = pq.read_table(path)
+        for column in ("month_of_year", "season"):
+            table = table.append_column(column, pa.array([1] * len(table)))
+        pq.write_table(table, path)
+        manifest = folder / "manifest.json"
+        info = json.loads(manifest.read_bytes())
+        info["feature_groups"] = ["month", "season"]
+        manifest.write_text(json.dumps(info), encoding="utf-8")
+    return dashboard_page
+
+
+def test_manual_subset_and_saved_settings(monthly_page, tmp_path, monkeypatch):
+    estimates = []
+    original = dashboard_ui.ResourcePreview.select
+
+    def observe(self, inputs):
+        if inputs:
+            estimates.append(inputs.variants)
+        original(self, inputs)
+
+    monkeypatch.setattr(dashboard_ui.ResourcePreview, "select", observe)
+
+    async def exercise():
+        async with user_simulation(monthly_page) as user:
+            await select_months(user)
+            [mode] = user.find(marker="training-feature-mode").elements
+            assert mode.value == "all"
+            assert estimates[-1] == (None,)
+            with user:
+                mode.set_value("subset")
+            [groups] = user.find(marker="training-features").elements
+            assert groups.options == {"month": "월", "season": "계절"}
+            with user:
+                groups.set_value([])
+            await user.should_see("필수 입력만")
+            assert estimates[-1] == ((),)
+            with user:
+                groups.set_value(["month"])
+            await user.should_see("2개 · 기본 + 월")
+            assert estimates[-1] == (("month",),)
+            [previous] = user.find(kind=ui.checkbox, content="2024-01").elements
+            user.find(kind=ui.button, content="학습셋 새로고침").click()
+            for _ in range(50):
+                await asyncio.sleep(0.02)
+                if previous.is_deleted:
+                    break
+            assert previous.is_deleted
+            await user.should_see("2개 · 기본 + 월")
+            user.find(marker="mode-custom").click()
+            set_field(user, "rounds", 2)
+            assert groups.value == ["month"]
+            user.find(kind=ui.button, content="학습 시작").click()
+            await user.should_see("공유 Drive 게시 완료", retries=400)
+            [path] = (tmp_path / "models").glob("run-*")
+            model = read_model_run(path, "로컬")
+            assert model.training_features == ("month",)
+            assert "month_of_year" in model.columns and "season" not in model.columns
+            for file in (tmp_path / "sets").glob("*/*/features.parquet"):
+                assert "season" in pq.read_schema(file).names
+            with user:
+                mode.set_value("all")
+            assert estimates[-1] == (None,)
+            user.find(kind=ui.tab, content="성능 검증").click()
+            marker = f"select-{model.identity}"
+            await user.should_see(marker=marker, retries=100)
+            user.find(marker=marker).click()
+            [saved] = user.find(kind=ui.expansion, content="저장된 학습 설정").elements
+            with user:
+                saved.set_value(True)
+            user.find(marker="reuse-model-settings").click()
+            await user.should_see("불러온 설정의 피처를 유지합니다")
+            assert not mode.visible and not groups.visible
+            assert estimates[-1] == (("month",),)
+
+    asyncio.run(exercise())
+
+
+def test_daejeon_reuses_generated_months(monthly, tmp_path):
+    plan = replace(monthly, features=("month", "season"))
+    for month in ("2025-06", "2025-07"):
+        plan.generate(month)
+    models = tmp_path / "models"
+    page = partial(
+        dashboard_ui.dashboard, plan.drive, plan.datasets, models, tmp_path / "jobs"
+    )
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            await select_daejeon(user)
+            user.find(kind=ui.tab, content="학습").click()
+            [horizon] = user.find(marker="training-horizon").elements
+            with user:
+                horizon.set_value(60)
+            await user.should_see(kind=ui.checkbox, content="2025-06", retries=100)
+            [profile] = user.find(kind=ui.select, content="피처 조합").elements
+            with user:
+                profile.set_value(plan.profile)
+            await user.should_see(marker="training-feature-mode")
+            [mode] = user.find(marker="training-feature-mode").elements
+            with user:
+                mode.set_value("subset")
+            [groups] = user.find(marker="training-features").elements
+            with user:
+                groups.set_value(["season"])
+            user.find(kind=ui.checkbox, content="2025-06").click()
+            for label in ("검증 시작 월", "검증 종료 월"):
+                [field] = user.find(kind=ui.select, content=label).elements
+                with user:
+                    field.set_value("2025-07")
+            user.find(marker="mode-custom").click()
+            set_field(user, "rounds", 2)
+            user.find(kind=ui.button, content="학습 시작").click()
+            await user.should_see("공유 Drive 게시 완료", retries=400)
+            [folder] = (models / "regions/daejeon").glob("run-*")
+            model = read_model_run(folder, "로컬")
+            assert model.training_features == ("season",)
+            assert "season" in model.columns and "month_of_year" not in model.columns
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("draft", [[], ["season"]])
+def test_session_restores_only_selected_groups(monthly_page, tmp_path, draft):
+    state = TabState(
+        "local",
+        {
+            "configured": str(tmp_path / "drive"),
+            "drive": str(tmp_path / "drive"),
+            "region": "seoul",
+            "location": str((tmp_path / "sets").resolve()),
+            "profile": "features-month-season",
+            "training_features": draft,
+            "max_minutes": 60,
+            "tab": "training",
+        },
+    )
+
+    def page():
+        monthly_page(state=state)
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see(marker="training-features", retries=50)
+            [groups] = user.find(marker="training-features").elements
+            assert groups.value == draft
+
+    asyncio.run(exercise())
+
+
+def test_tuning_uses_explicit_base_and_horizon_change_resets(monthly_page, monkeypatch):
+    calls = []
+
+    async def start(self, *args, **kwargs):
+        calls.append(kwargs["training_features"])
+
+    monkeypatch.setattr(dashboard_ui.TuningWorkspace, "start", start)
+
+    async def exercise():
+        async with user_simulation(monthly_page) as user:
+            await select_months(user)
+            [mode] = user.find(marker="training-feature-mode").elements
+            with user:
+                mode.set_value("subset")
+            [groups] = user.find(marker="training-features").elements
+            with user:
+                groups.set_value([])
+            user.find(marker="mode-optuna").click()
+            user.find(kind=ui.button, content="튜닝 시작").click()
+            for _ in range(50):
+                await asyncio.sleep(0.02)
+                if calls:
+                    break
+            assert calls == [()]
+            [horizon] = user.find(marker="training-horizon").elements
+            with user:
+                horizon.set_value(120)
+            await user.should_see("선택할 학습셋이 없습니다")
+            with user:
+                horizon.set_value(60)
+            await user.should_see(kind=ui.checkbox, content="2024-01")
+            assert mode.value == "all"
+
+    asyncio.run(exercise())

@@ -49,6 +49,7 @@ from ai_backend.ui.model_validation import validation_workspace
 from ai_backend.ui.resource_preview import ResourcePreview
 from ai_backend.ui.simulation_workspace import simulation_workspace
 from ai_backend.ui.tab_state import TabState
+from ai_backend.ui.training_features import TrainingFeaturePicker
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob, TrainingStatus
 from ai_backend.ui.training_months import (
     MonthDraft,
@@ -240,7 +241,7 @@ def dashboard(
     settings_region = state.string("region", SEOUL) if state else SEOUL
     # 초기 서울 목록이 먼저 그려져도 저장한 지역의 첫 조회에서만 초안을 소비한다.
     restore_region = settings_region if state else None
-    pending_shared: tuple[Path, str, MonthDraft] | None = None
+    pending_shared: tuple[Path, str, MonthDraft, object] | None = None
 
     def saved_months(tab: TabState) -> MonthDraft:
         return MonthDraft(
@@ -294,6 +295,7 @@ def dashboard(
             key: profile_label(key, labels, region=active_region, months=profiles.get(key))
             for key in profile_picker.options
         }
+        feature_picker.relabel(labels)
         if names != profile_picker.options:
             profile_picker.set_options(names, value=selected_profile)
             display_profile = names[selected_profile]
@@ -318,7 +320,9 @@ def dashboard(
                 and selected_profile
                 and selected_dataset_root != regional_output(horizon.dataset_root(output_dir.resolve()), active_region)
             ):
-                pending_shared = (selected_dataset_root, selected_profile, month_draft)
+                pending_shared = (
+                    selected_dataset_root, selected_profile, month_draft, feature_picker.draft
+                )
             elif source_root and state and current is None:
                 # 장애 중 페이지까지 다시 열면 공유 목록이 처음부터 비어 있을 수 있다.
                 path = horizon.dataset_root(shared_training_dir(source_root, region).resolve())
@@ -327,6 +331,7 @@ def dashboard(
                         path,
                         state.string("profile"),
                         saved_months(state),
+                        state.values.get("training_features"),
                     )
         label_request += 1
         switched = region != active_region
@@ -452,17 +457,20 @@ def dashboard(
         dataset_sources.update(
             (path, groups) for path, (_, groups) in locations.items()
         )
+        restored_features = None
         if state and restore_region == region and profile is None:
             restore_region = None
             path, key = state.string("location"), state.string("profile")
             if key in dataset_sources.get(path, {}):
                 location, profile = path, key
                 restored_months = saved_months(state)
+                restored_features = state.values.get("training_features")
         if shared is not None and pending_shared:
             if saved := shared_selection():
-                path, key, draft = saved
+                path, key, draft, features = saved
                 if path == shared and key in dataset_sources.get(str(shared), {}):
                     location, profile, restored_months = str(shared), key, draft
+                    restored_features = features
             pending_shared = None
         if location is None and local_data.local_profile(profile):
             # 직전에 공유본을 보던 중이어도 새 고도 학습셋은 로컬 목록에서 선택한다.
@@ -485,9 +493,9 @@ def dashboard(
             key: profile_label(key, labels, region=region, months=months)
             for key, months in profiles.items()
         }
-        group_count = 1 + len(
-            profile_groups(profile or "legacy", profiles.get(profile))
-        )
+        available = profile_groups(profile or "legacy", profiles.get(profile))
+        group_count = 1 + len(available)
+        feature_picker.configure(region, root, profile, available, labels, restored_features)
         display_profile = profile_names.get(profile, "미선택")
         profile_picker = dataset_panel(
             profiles.get(profile, {}),
@@ -634,7 +642,9 @@ def dashboard(
         region_display.set_text(
             REGION_LABELS.get(region_field.value, str(region_field.value))
         )
-        if selected_profile and selected_profile.startswith("features-"):
+        if summary := feature_picker.summarize(settings):
+            profile_display.set_text(summary)
+        elif selected_profile and selected_profile.startswith("features-"):
             count = group_count
             groups = display_profile if count == 1 else f"기본 + {display_profile}"
             profile_display.set_text(f"{count}개 · {groups}")
@@ -710,7 +720,7 @@ def dashboard(
                     else f" · 사용자 정의 학습 · 튜닝 검증 월 {', '.join(study['validation_months'])}"
                 )
             )
-        selected_groups = settings.training_features
+        selected_groups = feature_picker.selected(settings)
         estimate = None
         if selection and region_field.value == active_region:
             folder = selected_dataset_root
@@ -726,7 +736,7 @@ def dashboard(
                 (selected_groups,),
             )
         resources.select(estimate)
-        if selected_groups is not None:
+        if selected_groups is not None and (recommendation or copied):
             preset_label.set_text(
                 preset_label.text
                 + " · 학습 피처 "
@@ -806,6 +816,7 @@ def dashboard(
                     selection_metric.value,
                     operator,
                     tracking_dir,
+                    training_features=feature_picker.selected(settings),
                 )
             else:
                 await execute_manual(selection, settings.resolved(), restore_models)
@@ -838,6 +849,7 @@ def dashboard(
         dataset_root = selected_dataset_root
         drive_at_start = source_root
         algorithm = settings.algorithm
+        selected_groups = feature_picker.selected(settings)
         metric = selection_metric.value
         origin = None
         copied = settings.copied_model
@@ -888,7 +900,7 @@ def dashboard(
             run_title=title,
             run_description=description,
             resume=restore_models,
-            training_features=settings.training_features,
+            training_features=selected_groups,
             tuning_origin=origin,
             tuning_validation_months=study_months,
             tuning_local_only=bool(
@@ -1045,6 +1057,7 @@ def dashboard(
                     ).props("outline no-caps")
                 # Build display elements before the monthly picker reports its initial selection.
                 picker = ui.element("div").classes("w-full")
+                feature_picker = TrainingFeaturePicker(update_summary)
                 redraw_settings = None
                 @ui.refreshable
                 def settings_panel():
@@ -1228,10 +1241,11 @@ def dashboard(
             if current is None:
                 return None
             catalog.update(current)
-            path, profile, months = shared_selection() or (
+            path, profile, months, features = shared_selection() or (
                 selected_dataset_root,
                 selected_profile,
                 month_draft,
+                feature_picker.draft,
             )
             try:
                 inputs = settings.tab_snapshot()
@@ -1244,6 +1258,7 @@ def dashboard(
                 tab=tabs.value,
                 location=str(path),
                 profile=profile,
+                training_features=features,
                 checked=sorted(months.checked),
                 start=months.start,
                 end=months.end,
