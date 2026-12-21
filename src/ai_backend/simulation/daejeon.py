@@ -25,6 +25,8 @@ from ai_backend.storage.filesystem import FileStore
 from . import DAY, EPOCH
 
 IDENTITY = Path("processed/bike/station_identity_v1/station_identity.parquet")
+# 사건의 유효성·변환 규칙이나 Parquet 열이 바뀌면 올린다.
+EVENT_CACHE_VERSION = 3
 
 
 def _manifest(folder: Path) -> dict:
@@ -143,24 +145,51 @@ def stations(
     return snapshot, points.set_index("station_no")
 
 
+def _cached_events(output: Path, metadata: Path, source: dict) -> bytes | None:
+    """검증한 바이트를 그대로 읽어 검사와 재생 사이의 파일 교체를 피한다."""
+    try:
+        saved = json.loads(metadata.read_text("utf-8"))
+        if not isinstance(saved, dict):
+            return None
+        expected = saved.pop("sha256", None)
+        if saved != source or not expected:
+            return None
+        content = output.read_bytes()
+    except (FileNotFoundError, ValueError):
+        return None
+    if expected != sha256(content).hexdigest():
+        return None
+    return content
+
+
 def _cache_month(archive, record, month, digest, cache, verified):
-    # 원본 판본·수정 시각이 달라지면 다시 읽는다. 월별 CSV 하나씩만 메모리에 올린다.
+    # 여러 달이 같은 ZIP에 있으면 하루를 읽는 동안 한 번만 검증한다.
     stat = archive.stat()
-    signature = (
-        digest,
-        record["member"],
-        stat.st_size,
-        stat.st_mtime_ns,
-        sorted(tashu_10min.INTERNAL),
-    )
-    key = sha256(repr(signature).encode()).hexdigest()[:24]
-    output = FileStore(cache).child(f"tashu-v2-{month}-{key}.parquet")
-    if output.is_file():
-        return output
-    if archive not in verified:
+    identity = (archive, digest, stat.st_size, stat.st_mtime_ns)
+    if identity not in verified:
         if checksum(archive) != digest:
             raise ValueError(f"{month} 타슈 운행 원본 체크섬 불일치")
-        verified.add(archive)
+        verified.add(identity)
+
+    source = {
+        "version": EVENT_CACHE_VERSION,
+        "month": month,
+        "archive": archive.name,
+        "archive_sha256": digest,
+        "member": record["member"],
+        "rows": record["rows"],
+        "internal_trips": record["internal_trips"],
+        "excluded_stations": sorted(tashu_10min.INTERNAL),
+    }
+    key = sha256(json.dumps(source, sort_keys=True).encode()).hexdigest()[:24]
+    store = FileStore(cache)
+    output = store.child(f"tashu-v{EVENT_CACHE_VERSION}-{month}-{key}.parquet")
+    metadata = store.checked(output.with_suffix(".json"))
+    content = _cached_events(output, metadata, source)
+    if content is not None:
+        if archive.stat().st_mtime_ns != stat.st_mtime_ns:
+            raise ValueError("읽는 동안 타슈 운행 원본이 변경되었습니다.")
+        return output, content
     cache.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=cache) as tmp:
         staged = Path(tmp) / "trips.parquet"
@@ -190,8 +219,18 @@ def _cache_month(archive, record, month, digest, cache, verified):
             ).write_parquet(str(staged))
         if archive.stat().st_mtime_ns != stat.st_mtime_ns:
             raise ValueError("읽는 동안 타슈 운행 원본이 변경되었습니다.")
+        content = staged.read_bytes()
+        staged_meta = staged.with_suffix(".json")
+        staged_meta.write_text(
+            json.dumps(
+                {**source, "sha256": sha256(content).hexdigest()}, ensure_ascii=False
+            ),
+            encoding="utf-8",
+        )
+        # 명세는 마지막에 게시한다. 중단돼 두 파일이 맞지 않으면 다음 조회에서 복구한다.
         staged.replace(output)
-    return output
+        staged_meta.replace(metadata)
+    return output, content
 
 
 def daily_events(drive: Path, day: date, cache: Path, *, months=None) -> pd.DataFrame:
@@ -223,7 +262,7 @@ def daily_events(drive: Path, day: date, cache: Path, *, months=None) -> pd.Data
         area.checked(archive)
         if (archive.name, member) != (record["archive"], record["member"]):
             raise ValueError(f"{month} 타슈 ZIP과 10분 집계의 판본이 다릅니다.")
-        path = _cache_month(
+        path, content = _cache_month(
             archive,
             record,
             month,
@@ -235,7 +274,7 @@ def daily_events(drive: Path, day: date, cache: Path, *, months=None) -> pd.Data
             raise ValueError("타슈 비교에 사용한 운행 원본이 변경되었습니다.")
         frames.append(
             pq.read_table(
-                path,
+                BytesIO(content),
                 filters=[
                     [("start", ">=", start), ("start", "<", start + DAY)],
                     [("start", "<", start), ("end", ">=", start)],

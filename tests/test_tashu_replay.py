@@ -1,6 +1,7 @@
 """실제 정제기와 동일한 ZIP·명세 형식으로 타슈 재생 경계를 확인한다."""
 
 import json
+import os
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from zipfile import ZipFile
@@ -236,6 +237,71 @@ def test_month_end_uses_each_endpoint_month_for_replay_audit_and_engine(drive):
     assert [(t.origin, t.destination) for t in city.trips if t.end.date() > day] == [
         ("ST0003", "ST0002")
     ]
+
+
+def test_month_cache_repairs_missing_and_changed_trips(drive, monkeypatch):
+    cache = drive / "cache"
+    local = cache / "regions/daejeon"
+    original = replay(drive, DAY, cache, region="daejeon")
+    (path,) = local.glob("tashu-*-2026-05-*.parquet")
+    data = pd.read_parquet(path)
+    rebuilt = []
+    load = tashu_10min.load_trips
+
+    def track(db, archive, member, month):
+        rebuilt.append(month)
+        return load(db, archive, member, month)
+
+    monkeypatch.setattr(tashu_10min, "load_trips", track)
+    # 정상 형식의 Parquet에서 실제 대여 1건을 빼도 지도와 정책 입력은 복구되어야 한다.
+    data.iloc[1:].to_parquet(path, index=False)
+    city = load_experiment_day(drive, DAY, local)
+    assert len(city.trips) == 2 and len(city.carry_in) == 2
+    assert rebuilt == ["2026-05"]
+    assert replay(drive, DAY, cache, region="daejeon")["trips"] == original["trips"]
+    assert rebuilt == ["2026-05"]
+
+    # 행 수는 그대로 두고 도착지를 변경한 경우에도 다시 생성한다.
+    changed = data.copy()
+    changed.loc[0, "destination"] = "ST0003"
+    changed.to_parquet(path, index=False)
+    assert replay(drive, DAY, cache, region="daejeon")["trips"] == original["trips"]
+    pd.testing.assert_frame_equal(pd.read_parquet(path), data)
+    assert rebuilt == ["2026-05", "2026-05"]
+
+
+def test_cache_requires_matching_metadata(drive):
+    cache = drive / "cache"
+    expected = daejeon.daily_events(drive, DAY, cache)
+    (path,) = cache.glob("tashu-*-2026-04-*.parquet")
+    meta = path.with_suffix(".json")
+    record = json.loads(meta.read_text("utf-8"))
+    assert record["sha256"] == checksum(path)
+    for invalid in (
+        "{",
+        json.dumps({**record, "version": 0}),
+        json.dumps({**record, "month": "2026-05"}),
+    ):
+        meta.write_text(invalid, encoding="utf-8")
+        pd.testing.assert_frame_equal(daejeon.daily_events(drive, DAY, cache), expected)
+        assert json.loads(meta.read_text("utf-8")) == record
+    meta.unlink()
+    pd.testing.assert_frame_equal(daejeon.daily_events(drive, DAY, cache), expected)
+    assert json.loads(meta.read_text("utf-8")) == record
+
+
+def test_cache_rejects_changed_zip_with_same_size_and_timestamp(drive):
+    cache = drive / "cache"
+    daejeon.daily_events(drive, DAY, cache)
+    (archive,) = (drive / "regions/daejeon/raw/bike/rental_history").glob("*.zip")
+    stat = archive.stat()
+    data = archive.read_bytes()
+    changed = data.replace(b"ST0002", b"ST0003", 1)
+    assert changed != data
+    archive.write_bytes(changed)
+    os.utime(archive, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    with pytest.raises(ValueError, match="원본 체크섬"):
+        daejeon.daily_events(drive, DAY, cache)
 
 
 def test_mismatched_sources_rejected(drive):
