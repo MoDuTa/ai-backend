@@ -13,7 +13,7 @@ from ai_backend.features.dataset_catalog import profile_label
 from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
 from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
-from ai_backend.flows.training_pipeline import execute_workflow
+from ai_backend.flows.training_pipeline import execute_workflow_result
 from ai_backend.flows.workflow_state import (
     LABELS,
     WorkflowRecord,
@@ -66,7 +66,9 @@ def stop_feedback(
         return "최종 게시가 시작되어 정지할 수 없습니다."
     if not active or status != "running":
         return "현재 정지할 수 없는 실행입니다."
-    return "중지 예약 실패"
+    return (
+        "중지 예약 결과를 확인할 수 없습니다." if accepted is None else "중지 예약 실패"
+    )
 
 
 def stage_title(key: str) -> str:
@@ -92,6 +94,7 @@ def workflow_workspace(
     feature_labels = DAEJEON_LABELS if daejeon else FEATURE_LABELS
     last_record = None
     stop_result = None
+    stopped_target = None
     pending_stops: set[tuple[str, int]] = set()
     labels = {}
     feature_request = 0
@@ -337,12 +340,16 @@ def workflow_workspace(
                 )
 
     def draw() -> WorkflowRecord | None:
-        nonlocal last_record, stop_result
+        nonlocal last_record, stop_result, stopped_target
         occupied = training_job.occupied
         start_button.set_enabled(not occupied)
         if jobs.value is None:
             clear_record("저장된 실행이 없습니다.")
             return None
+        if stopped_target and stopped_target[0] != jobs.value:
+            stopped_target = None
+        if stop_result and stop_result[0] != jobs.value:
+            stop_result = None
         try:
             job = WorkflowRecord(history_root, jobs.value)
             activity = job.read_activity()
@@ -366,7 +373,18 @@ def workflow_workspace(
                 last_record = record
         except (OSError, ValueError, KeyError, TypeError):
             clear_record("선택한 실행 기록을 읽을 수 없습니다.")
+            if stopped_target:
+                stop_note.set_text("정지 완료")
+            elif stop_result:
+                stop_note.set_text(
+                    {
+                        True: "작업 중지 예약 완료",
+                        False: "중지 요청이 적용되지 않았습니다.",
+                        None: "중지 예약 결과를 확인할 수 없습니다.",
+                    }[stop_result[2]]
+                )
             return None
+        stopped_target = (job.id, record["attempt"]) if status == "stopped" else None
         publishing = bool(record.get("publishing"))
         if stop_result and stop_result[0] == job.id:
             job_id, requested_attempt, accepted, observed_attempt = stop_result
@@ -390,6 +408,7 @@ def workflow_workspace(
                     )
                 )
             else:
+                stop_result = None
                 stop_note.set_text("")
         else:
             stop_note.set_text("")
@@ -429,22 +448,30 @@ def workflow_workspace(
                 draw()
 
     async def execute(job: WorkflowRecord) -> None:
+        nonlocal stopped_target, stop_result
         training_job.workflow_id = job.id
         reload(job.id)
+        stopped_target = stop_result = None
         feedback.set_text("Prefect 실행을 준비하는 중")
         try:
-            output = await run.io_bound(execute_workflow, job)
-            if output is None and not feedback.is_deleted:
-                feedback.set_text(
-                    "정지 완료" if job.read()["status"] == "stopped" else ""
-                )
-            if output is not None and not feedback.is_deleted:
-                feedback.set_text(f"워크플로우 완료 · {output}")
-                if is_current():
-                    on_completed()
+            result = await run.io_bound(execute_workflow_result, job)
         except (OSError, ValueError, RuntimeError) as exc:
             if not feedback.is_deleted:
                 feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
+            return
+        if feedback.is_deleted:
+            return
+        if result.stopped_attempt is not None:
+            if jobs.value == job.id and (
+                not last_record or last_record["attempt"] <= result.stopped_attempt
+            ):
+                stopped_target = (job.id, result.stopped_attempt)
+                stop_note.set_text("정지 완료")
+            feedback.set_text("")
+        else:
+            feedback.set_text(f"워크플로우 완료 · {result.output or ''}")
+            if is_current():
+                on_completed()
 
     async def create_and_execute(request: WorkflowRequest) -> None:
         try:
@@ -573,10 +600,15 @@ def workflow_workspace(
         finally:
             pending_stops.discard(target)
         if not feedback.is_deleted and jobs.value == job.id:
+            if (
+                accepted is not False
+                and last_record
+                and last_record["attempt"] > attempt
+            ):
+                draw()
+                return
             stop_result = (job.id, attempt, accepted, None)
             draw()
-            if last_record is None:
-                stop_note.set_text("중지 예약 실패 · 서버 상태를 확인할 수 없습니다.")
 
     stop.on(
         "click",

@@ -103,10 +103,16 @@ def test_daejeon_training_tab(monthly, tmp_path):
 
 
 def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
+    from ai_backend.flows.training_pipeline import WorkflowOutcome
     from ai_backend.ui import workflow_workspace
 
     calls = []
-    monkeypatch.setattr(workflow_workspace, "execute_workflow", calls.append)
+
+    def execute(record):
+        calls.append(record)
+        return WorkflowOutcome(record.id)
+
+    monkeypatch.setattr(workflow_workspace, "execute_workflow_result", execute)
     jobs = tmp_path / "jobs"
     page = partial(
         dashboard, monthly.drive, monthly.datasets, tmp_path / "models", jobs

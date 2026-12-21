@@ -4,7 +4,7 @@ import argparse
 import errno
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from socket import create_connection
 from tempfile import TemporaryDirectory
@@ -175,8 +175,8 @@ def month_folder(request: WorkflowRequest, month: str) -> Path:
 
 
 def _recorded_source_versions(
-    manifest: dict, region: str = SEOUL
-) -> dict[str, str | None] | None:
+    manifest: dict, region: str = SEOUL, *, current: dict[str, str] | None = None
+) -> dict[str, str] | None:
     stored = manifest.get("source_versions", [])
     if not isinstance(stored, list):
         return None
@@ -185,7 +185,9 @@ def _recorded_source_versions(
         if not isinstance(item, dict) or not isinstance(item.get("path"), str):
             return None
         name = item["path"]
-        if moved := nationwide_destination(PurePosixPath(name), region):
+        if (current is None or name not in current) and (
+            moved := nationwide_destination(PurePosixPath(name), region)
+        ):
             name = moved.as_posix()
         if name in recorded:
             return None
@@ -282,20 +284,23 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
             pin, manifest = repairable
             job.boundary()
             original = read_report(manifest, preserve_io=True)
-            matching_sources(request, month, original)
-            with TemporaryDirectory(dir=folder.parent, prefix=".repair-") as tmp:
+            pinned_sources = request.monthly.matching_sources(month, original)
+            # 재생성 시 예측 구간·지역·피처 경로가 다시 붙으므로 중복을 피한다.
+            with TemporaryDirectory(dir=request.datasets, prefix=".repair-") as tmp:
                 staged = replace(request, datasets=tmp)
-                staged.monthly.generate(month, reuse=False)
+                staged.monthly.generate(month, reuse=False, repair_manifest=original)
                 ready = month_folder(staged, month)
                 rebuilt = read_report(ready / "manifest.json", preserve_io=True)
-                rebuilt_sources = _recorded_source_versions(rebuilt, request.region)
-                original_sources = _recorded_source_versions(original, request.region)
+                rebuilt_sources = _recorded_source_versions(
+                    rebuilt, request.region, current=pinned_sources
+                )
                 if (
                     staged.monthly.verify(month) != original["dataset_id"]
                     or rebuilt.get("local_only") != original.get("local_only")
                     or not rebuilt_sources
-                    or not original_sources
-                    or rebuilt_sources != original_sources
+                    or rebuilt_sources != pinned_sources
+                    or request.monthly.matching_sources(month, original)
+                    != pinned_sources
                     or month_folder(request, month) != folder
                     or checksum(manifest) != pin
                 ):
@@ -923,20 +928,31 @@ def run_workflow_steps(job: WorkflowRecord) -> str:
     return validate_and_publish(job, request, datasets)
 
 
-@local_job()
+@dataclass(frozen=True)
+class WorkflowOutcome:
+    output: str | None
+    stopped_attempt: int | None = None
+
+
 def execute_workflow(job: WorkflowRecord) -> str | None:
+    return execute_workflow_result(job).output
+
+
+@local_job()
+def execute_workflow_result(job: WorkflowRecord) -> WorkflowOutcome:
     with ExitStack() as stack:
         stack.enter_context(output_lock(job.root / ".workflow.lock"))
         with job.state_lock():
             data = job.read()
             if data["status"] == "completed":
-                return data["output"]
+                return WorkflowOutcome(data["output"])
             stack.enter_context(job.execution_lock())
+            attempt = data["attempt"] + 1
             job.write(
                 {
                     **data,
                     "status": "running",
-                    "attempt": data["attempt"] + 1,
+                    "attempt": attempt,
                     "publishing": False,
                     "error": "",
                 }
@@ -951,7 +967,7 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
                     output = training_workflow(str(job.root), job.id)
         except WorkflowStopped:
             job.finish_stop()
-            return None
+            return WorkflowOutcome(None, attempt)
         except Exception as exc:
             job.update(
                 status="failed", publishing=False, error=redact_user_home(str(exc))
@@ -959,8 +975,8 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
             raise RuntimeError(str(exc)) from exc
         if not job.complete(output):
             job.finish_stop()
-            return None
-        return output
+            return WorkflowOutcome(None, attempt)
+        return WorkflowOutcome(output)
 
 
 def use_configured_api() -> bool:

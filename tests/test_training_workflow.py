@@ -779,7 +779,12 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
     drive = tmp_path / "drive"
     drive.mkdir()
     executions = []
-    monkeypatch.setattr(workflow_ui, "execute_workflow", executions.append)
+
+    def execute(job):
+        executions.append(job)
+        return training_pipeline.WorkflowOutcome("out")
+
+    monkeypatch.setattr(workflow_ui, "execute_workflow_result", execute)
     monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
 
     def page():
@@ -864,7 +869,7 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
     job.update_step("prepare:2024-05", status="failed", message="이전 단계 메시지")
     original = job.read()
     executions = []
-    monkeypatch.setattr(workflow_ui, "execute_workflow", executions.append)
+    monkeypatch.setattr(workflow_ui, "execute_workflow_result", executions.append)
 
     def page() -> None:
         workflow_ui.workflow_workspace(
@@ -909,7 +914,17 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                     await asyncio.sleep(0.05)
                     await user.should_see("실행 중 · 실행 1회")
                     await user.should_not_see("선택한 실행 기록을 읽을 수 없습니다.")
-                user.find(kind=ui.button, content="작업 중지 예약").click()
+
+                def unavailable(self):
+                    raise OSError("offline")
+
+                with monkeypatch.context() as scoped:
+                    scoped.setattr(type(job), "read_activity", unavailable)
+                    user.find(kind=ui.button, content="작업 중지 예약").click()
+                    await user.should_see("작업 중지 예약 완료")
+                    await user.should_see("선택한 실행 기록을 읽을 수 없습니다.")
+                    await user.should_not_see("중지 예약 실패")
+                refresh.click()
                 await user.should_see("중지 예약 중")
                 assert job.stopping() and not button.enabled
                 await user.should_see("작업 중지 예약 완료")
@@ -1031,6 +1046,17 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
             await user.should_see("실행 중단 · 이어 실행 가능")
             assert button.enabled
 
+            def stopped(record):
+                record.update(attempt=5, status="stopped", publishing=False)
+                monkeypatch.setattr(type(job), "read_activity", unavailable)
+                return training_pipeline.WorkflowOutcome(None, 5)
+
+            monkeypatch.setattr(workflow_ui, "execute_workflow_result", stopped)
+            user.find(kind=ui.button, content="이어 실행").click()
+            await user.should_see("정지 완료")
+            await user.should_see("선택한 실행 기록을 읽을 수 없습니다.")
+            await user.should_not_see("워크플로우 실패")
+
     asyncio.run(check_screen())
 
 
@@ -1042,7 +1068,7 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
         (True, "stopped", False, False, False, "정지 완료"),
         (False, "completed", False, False, False, "이미 실행이 완료되었습니다."),
         (False, "running", False, False, False, "현재 정지할 수 없는 실행입니다."),
-        (None, "running", True, False, False, "중지 예약 실패"),
+        (None, "running", True, False, False, "중지 예약 결과를 확인할 수 없습니다."),
         (
             False,
             "running",
@@ -1051,7 +1077,7 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
             True,
             "최종 게시가 시작되어 정지할 수 없습니다.",
         ),
-        (None, "running", True, False, True, "중지 예약 실패"),
+        (None, "running", True, False, True, "중지 예약 결과를 확인할 수 없습니다."),
         (
             False,
             "running",
