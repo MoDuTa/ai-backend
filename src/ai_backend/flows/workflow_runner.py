@@ -7,7 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ai_backend.flows.training_pipeline import WorkflowFailed, execute_workflow
-from ai_backend.flows.workflow_queue import InvalidQueueEntry, WorkflowQueue
+from ai_backend.flows.workflow_queue import (
+    InvalidQueueEntry,
+    RecoveredOutcome,
+    WorkflowQueue,
+)
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.local_job import local_job
 from ai_backend.training.queue_staging import queue_staging
@@ -49,6 +53,16 @@ def _drain(
                 if progress:
                     progress(f"실행 시작 · {job.id}")
                 output = execute_workflow(job)
+        except RecoveredOutcome as outcome:
+            failed += int(outcome.failed)
+            halt = outcome.stop_requested or (outcome.failed and stop_on_error)
+            if progress:
+                progress(redact_user_home(str(outcome)))
+            # 실패 집계·중지 판단과 진행 알림이 끝나기 전에 복구 기록을 지우지 않는다.
+            queue.acknowledge_recovery(outcome)
+            if halt:
+                return QueueResult(completed, failed, stopped=outcome.stop_requested)
+            continue
         except (InvalidQueueEntry, WorkflowFailed) as exc:
             # 대기열과 워크플로우가 실패를 기록한 뒤에만 다음 실험으로 넘어간다.
             # DB·잠금·상태 저장 오류와 프로세스 종료는 여기서 삼키지 않는다.

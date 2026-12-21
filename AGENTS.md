@@ -379,6 +379,7 @@ uv run --locked python -m ai_backend.flows.training_pipeline --drive-root "$driv
 ```
 
 - 기본 동작은 오류를 기록한 뒤 다음 실험으로 진행합니다. 첫 실패에서 멈추려면 실행기에 `--stop-on-error`를 붙입니다. 잠금이나 대기열 상태 저장 오류가 발생하면 다음 실험을 시작하지 않습니다.
+- 실행기가 정지 요청을 수락한 뒤 대기열 기록을 갱신하기 전에 종료되면 다음 대기열 실행은 정지 결과를 먼저 보고하고 멈춥니다. 후속 실험은 그다음 실행에서 시작합니다. 정지 완료를 확인하지 못한 실험은 `interrupted`로 남습니다. 복구된 실패는 실행기의 첫 실패 중단 설정을 따르며, 결과를 보고하다 다시 종료되면 다음 실행에 재전달합니다.
 - 안전 정지는 별도 터미널에서 `uv run --locked python -m ai_backend.flows.workflow_runner --stop-current`로 요청합니다. 정지가 수락되면 현재 작업 경계에서 멈추고 나머지는 대기합니다. 게시 중에는 정지를 요청할 수 없습니다. 중단된 건을 대기열 끝에 다시 넣으려면 `uv run --locked python -m ai_backend.flows.training_pipeline --region seoul --resume <워크플로우ID> --enqueue`를 사용합니다. 대전은 `--region daejeon`을 지정합니다.
 - 실행기 종료 코드는 정상 0, 실패 포함 1, 안전 정지 3입니다. 변경 시 `tests/test_workflow_queue.py`, `tests/test_experiment_spec.py`, `tests/test_workflow_runner.py`, `tests/test_workflow_runner_prefect.py`를 확인합니다.
 

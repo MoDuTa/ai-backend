@@ -989,6 +989,7 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
                     **data,
                     "status": "running",
                     "attempt": data["attempt"] + 1,
+                    "stop_requested": False,
                     "publishing": False,
                     "error": "",
                 }
@@ -1009,7 +1010,10 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
             with job.state_lock():
                 state = job.read()
                 stop_requested = state["status"] == "stopping"
-                state.update(status="failed", publishing=False, error=redact_user_home(str(exc)))
+                state.update(
+                    status="failed", publishing=False, error=redact_user_home(str(exc)),
+                    stop_requested=stop_requested,
+                )
                 job.write(state)
             raise WorkflowFailed(str(exc), stop_requested=stop_requested) from exc
         if not job.complete(output):

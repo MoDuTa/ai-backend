@@ -177,6 +177,47 @@ def test_recovered_failure_is_counted_once_before_next_claim(queue, stop_on_erro
     assert run_queue(queue, stop_on_error=True) == QueueResult(int(stop_on_error), 0, False)
 
 
+@pytest.mark.parametrize("status", ["failed", "stopping", "stopped", "failed_after_stop"])
+def test_second_crash_preserves_recovery_until_reported(queue, status):
+    first, second = make_job(queue), make_job(queue)
+    queue.enqueue_many([first, second])
+    with pytest.raises(SystemExit), queue.claim_next() as job, job.execution_lock():
+        job.update(status="running", attempt=1)
+        if status != "failed":
+            assert job.request_stop()
+        if status == "stopped":
+            job.finish_stop()
+        elif status.startswith("failed"):
+            job.update(status="failed", stop_requested=status == "failed_after_stop")
+        raise SystemExit
+    queue.recover()  # 화면이 먼저 복구한 뒤 실행기에서 결과를 읽는다.
+
+    def interrupt(message):
+        assert first.id in message
+        raise KeyboardInterrupt
+
+    fail_fast = status == "failed"
+    with pytest.raises(KeyboardInterrupt):
+        run_queue(WorkflowQueue(queue.root), stop_on_error=fail_fast, progress=interrupt)
+    assert second.read()["attempt"] == 0
+    result = run_queue(WorkflowQueue(queue.root), stop_on_error=fail_fast)
+    assert result == QueueResult(0, int(status.startswith("failed")), not fail_fast)
+    assert queue.entries()[1].status == "queued"
+    assert run_queue(WorkflowQueue(queue.root), stop_on_error=True) == QueueResult(1, 0, False)
+
+
+def test_cli_stops_after_recovering_an_accepted_stop(queue, monkeypatch):
+    queue.enqueue_many([make_job(queue), make_job(queue)])
+    with pytest.raises(SystemExit), queue.claim_next() as job:
+        job.update(status="stopping", attempt=1)
+        raise SystemExit
+    monkeypatch.setattr(sys, "argv", ["runner", "--workflow-dir", str(queue.root)])
+    with pytest.raises(SystemExit) as stopped:
+        workflow_runner.main()
+    assert stopped.value.code == 3
+    assert [r.status for r in queue.entries()] == ["interrupted", "queued"]
+
+
 def test_cli_enqueue_drain_and_resume(queue, monkeypatch, capsys):
     args = ["workflow", "--workflow-dir", str(queue.root)]
     monkeypatch.setattr(
