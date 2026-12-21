@@ -84,6 +84,15 @@ def _weather_state(record, summary, failed):
     return state, " · ".join(details)
 
 
+def _unavailable_count(summary):
+    # 로컬 실행 보고서의 경로 목록과 공개 현황의 건수를 같은 방식으로 표시한다.
+    value = summary.get("quality_unavailable")
+    if isinstance(value, list):
+        return len(value)
+    # 구버전 보고서에는 이 항목 자체가 없다. 확인된 0건과 구분한다.
+    return value if type(value) is int and value >= 0 else None
+
+
 def _row(record):
     run_id = str(record.get("run", ""))
     summary = record.get("collection_summary")
@@ -105,7 +114,27 @@ def _row(record):
     current, coverage = _weather_state(record, summary, failed)
     if record["kind"] == "rental_history" and "recent_files" in summary:
         current = f"최근 {summary['recent_files']}/3개"
+        unavailable = _unavailable_count(summary)
+        if collection == "성공" and unavailable:
+            collection = "성공 · 품질 미확인"
+        elif collection == "성공" and any(
+            summary.get(k) for k in ("invalid_rows", "duplicate_rows", "total_changes")
+        ):
+            collection = "성공 · 품질 확인" if unavailable == 0 else "성공 · 검증 범위 미상"
         coverage = f"신규 {summary.get('recent_rows', 0):,}행 · 보정 {summary.get('backfill_rows', 0):,}행"
+        for field, label in (
+            ("invalid_rows", "제외"),
+            ("duplicate_rows", "중복"),
+            ("return_conflicts", "반납 충돌"),
+            ("total_changes", "총건수 변동"),
+        ):
+            if summary.get(field):
+                unit = "회" if field == "total_changes" else "건"
+                coverage += f" · {label} {summary[field]:,}{unit}"
+        if unavailable is None:
+            coverage += " · 품질 검증 범위 미상"
+        elif unavailable:
+            coverage += f" · 품질 미확인 {unavailable:,}개"
         if type(deferred) is int and deferred > 0:
             coverage += f" · 미시도 {deferred}개"
     scheduled = _time(record.get("scheduled_at"))
@@ -190,6 +219,9 @@ def _rental_panel(records, day, checked_at):
         }
         complete, partial, attempted = set(), set(), set()
         recent_rows = backfill_rows = backfill = 0
+        quality_slots = set()
+        unavailable_slots = set()
+        unknown_slots = set()
         for record in attempts:
             summary = record.get("collection_summary") or {}
             moment = timestamp(summary.get("started_at") or record["started_at"])
@@ -197,6 +229,16 @@ def _rental_panel(records, day, checked_at):
             attempted.add(slot)
             if record.get("upload") != "success" or "recent_files" not in summary:
                 continue
+            if any(
+                summary.get(k)
+                for k in ("invalid_rows", "duplicate_rows", "total_changes")
+            ):
+                quality_slots.add(slot)
+            unavailable = _unavailable_count(summary)
+            if unavailable is None:
+                unknown_slots.add(slot)
+            elif unavailable:
+                unavailable_slots.add(slot)
             if summary["recent_files"] == 3:
                 complete.add(slot)
             elif summary["recent_files"] in (1, 2):
@@ -206,7 +248,7 @@ def _rental_panel(records, day, checked_at):
             backfill = max(backfill, summary.get("backfill_files", 0))
         with ui.element("div").classes("cs-rental-stats"):
             for label, value in (
-                ("세 시간대 모두 확보", f"{len(complete & due)}/{len(due)}회"),
+                ("세 시간대 파일 확보", f"{len(complete & due)}/{len(due)}회"),
                 ("최근 3시간 신규 저장", f"{recent_rows:,}행"),
                 (
                     "전날 보정",
@@ -219,6 +261,9 @@ def _rental_panel(records, day, checked_at):
                     ui.label(label).classes("cs-note")
                     ui.label(value).classes("cs-detail-title")
         for label, slots in (
+            ("제외·중복·총건수 변동 발생", quality_slots & due),
+            ("원본 품질 미확인", unavailable_slots & due),
+            ("품질 검증 범위 미상", unknown_slots & due),
             ("일부 시간대 누락", (partial - complete) & due),
             ("수집 실패·업로드 미확인", (attempted - complete - partial) & due),
             ("실행 기록 없음", due - attempted),
