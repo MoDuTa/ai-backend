@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 
 from ai_backend.core.paths import RegionPaths
+from ai_backend.features.custom_features import CustomFeature, load_custom_features
 from ai_backend.features.regions import DAEJEON, SEOUL, is_regional_source
 from ai_backend.features.registry import (
     CATALOG_METADATA,
@@ -110,6 +111,25 @@ def read_catalog(root, region):
     if not path.exists():
         return empty
     return parse_catalog(path.read_bytes(), region, defaults)
+
+
+@dataclass(frozen=True)
+class CatalogDefinitions:
+    """한 번의 화면 조회에서 목록·피처 이름·사용자 정의가 같은 설정을 사용한다."""
+
+    catalog: Catalog
+    recipes: dict[str, CustomFeature]
+
+    def labels(self) -> dict[str, str]:
+        return self.catalog.labels() | {
+            key: recipe.label for key, recipe in self.recipes.items()
+        }
+
+
+def read_definitions(root: Path | None, region: str) -> CatalogDefinitions:
+    return CatalogDefinitions(
+        read_catalog(root, region), load_custom_features(root, region=region)
+    )
 
 
 def restricted_label(key: str, label: str) -> bool:
