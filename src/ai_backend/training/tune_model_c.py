@@ -106,6 +106,7 @@ def tune_model_c(
     study_name: str | None = None,
     resume: bool = False,
     expected_datasets: dict[str, str] | None = None,
+    stop_requested: Callable[[], bool] | None = None,
     on_study_ready: Callable[[optuna.Study], None] | None = None,
     on_trial_end: Callable[[optuna.Study, optuna.trial.FrozenTrial], None]
     | None = None,
@@ -224,7 +225,7 @@ def tune_model_c(
                     on_study_ready(study)
                 notify(f"Study {study.study_name} · 전체 목표 {n_trials} Trial")
                 remaining = n_trials - count_budgeted_trials(study)
-                if remaining > 0:
+                if remaining > 0 and not (stop_requested and stop_requested()):
                     study.optimize(
                         objective,
                         n_trials=remaining,

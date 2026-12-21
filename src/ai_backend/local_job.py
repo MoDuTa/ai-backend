@@ -10,6 +10,10 @@ from pathlib import Path
 from ai_backend.preprocessing.output_lock import output_lock
 
 
+class WorkflowStopped(Exception):
+    """An explicit cooperative stop at a safe workflow boundary."""
+
+
 @dataclass
 class _Lease:
     pid: int = field(default_factory=os.getpid)

@@ -1,4 +1,6 @@
 import math
+import os
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -195,3 +197,1453 @@ def test_stock_ending_at_the_next_split_is_not_used_or_read(tmp_path):
         )
         assert through_february.model.samples == through_february.candidates == 2
         assert through_february.model.report()["mae"] == 3
+
+
+def test_resume_monthly_validation_and_recover_partial(tmp_path, monkeypatch):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files = {
+        m: write_month(tmp_path, m, [values] * 4)
+        for m, values in [("2024-01", [1]), ("2024-02", [3, 7, 9])]
+    }
+    calls = []
+
+    def predict(batch):
+        calls.append(batch.num_rows)
+        return {k: np.zeros(batch.num_rows) for k in TARGETS}
+
+    scoring = ScoringFeatures("x.feature", "", 1, predict)
+    root = tmp_path / "validation"
+
+    def stop():
+        if (root / "2024-01.json").exists():
+            raise InterruptedError
+
+    checkpoint = MonthlyCheckpoint(root, {"sha256": "a"}, stop)
+    with duckdb.connect() as db:
+
+        def run(cp):
+            return evaluate_months(
+                db, files, files, tuple(files), scoring, None, checkpoint=cp
+            )
+
+        expected = run(None)
+        calls.clear()
+        with pytest.raises(InterruptedError):
+            run(checkpoint)
+        assert calls == [1]
+        checkpoint = MonthlyCheckpoint(root, {"sha256": "a"}, lambda: None)
+        assert run(checkpoint) == expected
+        assert calls == [1, 3]
+        calls.clear()
+        assert run(checkpoint) == expected and not calls
+        first = root / "2024-01.json"
+        first.write_bytes(b"broken")
+        assert run(checkpoint) == expected and calls == [1]
+        prior = first.read_bytes()
+        changed = MonthlyCheckpoint(root, {"sha256": "b"}, lambda: None)
+
+        def fail(*args, **kwargs):
+            raise MemoryError("out of memory")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(metrics, "score_inventory", fail)
+            with pytest.raises(RuntimeError, match="재고 검증 실패"):
+                run(changed)
+        assert (root / "2024-01.partial.json").exists()
+        assert first.read_bytes() == prior
+        with monkeypatch.context() as scoped:
+            original_replace = Path.replace
+
+            def fail_completed(path, destination):
+                if destination == first:
+                    fail()
+                return original_replace(path, destination)
+
+            scoped.setattr(Path, "replace", fail_completed)
+            with pytest.raises(MemoryError):
+                run(changed)
+        assert first.read_bytes() == prior
+        calls.clear()
+        assert run(changed) == expected and calls == [1, 3]
+        assert not (root / "2024-01.partial.json").exists()
+
+
+def test_inventory_checkpoint_preserves_periods_and_tracks_inputs(tmp_path):
+    from ai_backend.training.inventory_benchmarks import StockErrors
+    from ai_backend.training.monthly_checkpoint import (
+        MonthlyCheckpoint,
+        inventory_inputs,
+    )
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    stock = tmp_path / "stock"
+    rental = tmp_path / "rental"
+    stock.mkdir()
+    rental.mkdir()
+    month = "2024-03"
+    cutoff = date(2024, 5, 1)
+    (stock / "2024-03.parquet").write_bytes(b"march")
+
+    def inputs():
+        return inventory_inputs(month, cutoff, stock, rental)
+
+    initial = inputs()
+    (stock / "2024-04.parquet").write_bytes(b"april")
+    following = inputs()
+    assert following != initial
+    (rental / "2024-02.parquet").write_bytes(b"history")
+    assert inputs() != following
+    cp = MonthlyCheckpoint(tmp_path / "cp", {"datasets": ["v1"]}, lambda: None)
+
+    def identity():
+        return cp.identity(
+            month, (month, "2024-04"), PredictionHorizon(120), "mae", inputs()
+        )
+
+    scores = InventoryScores(candidates=4)
+    scores.add(
+        *(
+            np.array(v)
+            for v in ([2, 3, 4], [1, 2, 5], [3, 4, 2], [1, 2, np.nan], [8, 18, 22])
+        )
+    )
+    # v2는 동일한 파일 해시로도 일부 표본을 누락했을 수 있다.
+    cp.save(month, {**identity(), "version": 2}, {}, {})
+    assert cp.load(month, identity()) is None
+    cp.save(
+        month, identity(), {"test": StockErrors(2, 3, 5, -1)}, {60: scores, 120: scores}
+    )
+    flows, restored = cp.load(month, identity())
+    assert flows["test"].signed == -1
+    assert restored == {60: scores, 120: scores}
+    assert restored[120].comparison()["observation_coverage_pct"] == 75
+    (rental / "2024-02.parquet").write_bytes(b"revised")
+    assert cp.load(month, identity()) is None
+
+
+def hide_during_call(monkeypatch, name, path):
+    """Remove the file only while scoring, between the two fingerprint checks."""
+    from ai_backend.training import model_c_metrics as metrics
+
+    original = getattr(metrics, name)
+
+    def run(*args, **kwargs):
+        local = (
+            args[1] / path.name
+            if name == "score_inventory"
+            else next(f for f in kwargs["selected_files"] if f.name == path.name)
+        )
+        assert local != path
+        hidden = local.rename(local.with_suffix(".hidden"))
+        try:
+            return original(*args, **kwargs)
+        finally:
+            hidden.rename(local)
+
+    monkeypatch.setattr(metrics, name, run)
+
+
+@pytest.mark.parametrize("minutes", [60, 120])
+def test_resume_real_inventory_and_history(tmp_path, minutes, monkeypatch):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    horizon = PredictionHorizon(minutes)
+    stock = tmp_path / "stock"
+    history = tmp_path / "rental"
+    stock.mkdir()
+    history.mkdir()
+    files = {}
+    for month in ("2024-03", "2024-04"):
+        start = datetime.fromisoformat(f"{month}-01T08:00")
+        previous = start - timedelta(days=7)
+        files[month] = tmp_path / f"{month}.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1"],
+                    "prediction_at_kst": [start],
+                    "feature": [2],
+                    **{key: [start.month] for key in horizon.target_columns},
+                }
+            ),
+            files[month],
+        )
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1"] * 3,
+                    "observed_at_kst": [start + timedelta(hours=i) for i in range(3)],
+                    "stock_count": [6, 4, start.month],
+                }
+            ),
+            stock / files[month].name,
+        )
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1"] * 12,
+                    "bucket_start_kst": [
+                        previous + timedelta(minutes=10 * i) for i in range(12)
+                    ],
+                    "rental_count": [1, 0, 0, 0, 0, 0] * 2,
+                    "return_count": [0] * 12,
+                }
+            ),
+            history / f"{previous:%Y-%m}.parquet",
+        )
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {key: np.zeros(batch.num_rows) for key in horizon.targets},
+    )
+    root = tmp_path / "validation"
+
+    def stop():
+        if (root / "2024-03.json").exists():
+            raise InterruptedError
+
+    with duckdb.connect() as db:
+
+        def run(cp):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                rental_dir=history,
+                checkpoint=cp,
+                horizon=horizon,
+            )
+
+        expected = run(None)
+        feb = history / "2024-02.parquet"
+        cp = MonthlyCheckpoint(root, {"run_id": "history"}, lambda: None)
+        march = root / "2024-03.json"
+        partial = root / "2024-03.partial.json"
+        with monkeypatch.context() as scoped:
+            hide_during_call(scoped, "load_history", feb)
+            with pytest.raises(RuntimeError, match="재고 검증 실패"):
+                run(cp)
+        assert not march.exists()
+        before = partial.read_bytes()
+        hidden = feb.rename(tmp_path / "feb.parquet")
+        with pytest.raises(OSError, match="2024-02"):
+            run(cp)
+        assert partial.read_bytes() == before
+        hidden.rename(feb)
+        with pytest.raises(InterruptedError):
+            run(MonthlyCheckpoint(root, cp.model, stop))
+        assert not partial.exists()
+        before = march.read_bytes()
+        hidden = feb.rename(tmp_path / "feb.parquet")
+        with pytest.raises(OSError, match="2024-02"):
+            run(cp)
+        assert march.read_bytes() == before
+        hidden.rename(feb)
+        assert run(cp) == expected
+        for duration in horizon.inventory_minutes:
+            comp = expected[
+                "inventory_comparison" if duration == 60 else "inventory_comparison_120"
+            ]
+            assert comp["overall"]["samples"] == 2
+            assert sum(row["samples"] for row in comp["periods"].values()) == 2
+        history.rename(tmp_path / "detached")
+        with pytest.raises(OSError, match="rental"):
+            run(cp)
+
+
+@pytest.mark.parametrize("component", ["stock", "rental", "features"])
+def test_inventory_directory_io_error_is_not_absence(tmp_path, monkeypatch, component):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    cp = MonthlyCheckpoint(tmp_path / "validation", {}, lambda: None)
+    original = os.scandir
+
+    def denied(path):
+        if Path(path) == tmp_path / component:
+            raise PermissionError(component)
+        return original(path)
+
+    monkeypatch.setattr(os, "scandir", denied)
+    with pytest.raises(PermissionError, match=component):
+        evaluate_months(
+            None,
+            {},
+            {},
+            ("2024-01",),
+            None,
+            tmp_path / "stock",
+            rental_dir=tmp_path / "rental",
+            checkpoint=cp,
+        )
+    assert not cp.root.exists()
+
+
+def test_only_selected_evidence_invalidates_checkpoints(tmp_path, monkeypatch):
+    from ai_backend.features.registry import RENTAL_COUNTS, TARGET_EVIDENCE_FILES
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    history = tmp_path / RENTAL_COUNTS
+    history.mkdir(parents=True)
+    extract = history.parent / "alternate"
+    extract.mkdir()
+    for folder in (history, extract):
+        (folder / "2023-12.parquet").write_bytes(b"sample")
+    evidence = tuple(tmp_path / key for key in TARGET_EVIDENCE_FILES)
+    for path in evidence:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"data")
+    month = "2024-01"
+    files = {month: write_month(tmp_path, month, [[1]] * 4)}
+    calls = []
+
+    def load(*args, evidence, **kwargs):
+        if evidence:
+            assert all(
+                p.is_file() and not p.is_relative_to(history.parent) for p in evidence
+            )
+        calls.append(tuple(p.name for p in evidence) if evidence else None)
+        return False
+
+    monkeypatch.setattr(metrics, "load_history", load)
+    monkeypatch.setattr(metrics, "score_inventory", lambda *args, **kwargs: None)
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {key: np.zeros(batch.num_rows) for key in TARGETS},
+    )
+    with duckdb.connect() as db:
+
+        def run(folder):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                (month,),
+                scoring,
+                tmp_path,
+                rental_dir=folder,
+                drive_root=tmp_path,
+                checkpoint=MonthlyCheckpoint(
+                    tmp_path / f"cp-{folder.name}", {}, lambda: None
+                ),
+            )
+
+        run(extract)
+        run(history)
+        evidence[0].write_bytes(b"changed")
+        run(extract)
+        run(history)
+        assert calls == [None] + [tuple(p.name for p in evidence)] * 2
+        hidden = evidence[0].rename(tmp_path / "hidden-evidence")
+        run(extract)
+        with pytest.raises(OSError, match="수집 근거"):
+            run(history)
+        hidden.rename(evidence[0])
+        run(history)
+        assert calls == [None] + [tuple(p.name for p in evidence)] * 2
+        evidence[0].write_bytes(b"again")
+        monkeypatch.setattr(
+            metrics, "score_inventory", lambda *args, **kwargs: evidence[0].unlink()
+        )
+        with pytest.raises(ValueError, match="변경"):
+            run(history)
+
+
+def test_partial_checkpoint_blocks_missing_directory_on_resume(tmp_path, monkeypatch):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    month = "2024-03"
+    stock = tmp_path / "stock"
+    stock.mkdir()
+    start = datetime.fromisoformat(f"{month}-01T08:00")
+    features = tmp_path / f"{month}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1"],
+                "prediction_at_kst": [start],
+                "feature": [1],
+                **{f"target_{k}": [1.0] for k in TARGETS},
+            }
+        ),
+        features,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1", "1"],
+                "observed_at_kst": [start, start + timedelta(hours=1)],
+                "stock_count": [5, 4],
+            }
+        ),
+        stock / f"{month}.parquet",
+    )
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {k: np.zeros(batch.num_rows) for k in TARGETS},
+    )
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "r1"}, lambda: None)
+
+    def fail_inventory(*args, **kwargs):
+        raise MemoryError("inventory boom")
+
+    with duckdb.connect() as db:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(metrics, "score_inventory", fail_inventory)
+            with pytest.raises(RuntimeError, match="재고 검증 실패"):
+                evaluate_months(
+                    db,
+                    {month: features},
+                    {month: features},
+                    (month,),
+                    scoring,
+                    stock,
+                    checkpoint=cp,
+                )
+        assert not (cp.root / f"{month}.json").exists()
+        assert (cp.root / f"{month}.partial.json").is_file()
+
+        # 같은 경로가 살아 있으면 부분 기록은 재사용하지 않고 None을 반환해 재계산한다.
+        identity = {
+            "version": 2,
+            "directories": {"inventory": True},
+        }
+        assert cp.load(month, identity) is None
+
+        # 이전 부분 기록에서 True였던 경로가 사라지면 완료 저장 없이 OSError로 차단한다.
+        stock.rename(tmp_path / "detached-stock")
+        with pytest.raises(OSError, match="inventory"):
+            evaluate_months(
+                db,
+                {month: features},
+                {month: features},
+                (month,),
+                scoring,
+                stock,
+                checkpoint=cp,
+            )
+        assert not (cp.root / f"{month}.json").exists()
+
+        partial = cp.root / f"{month}.partial.json"
+        partial.write_bytes(b"corrupted")
+        with pytest.raises(ValueError, match="검증 기록 손상"):
+            evaluate_months(
+                db,
+                {month: features},
+                {month: features},
+                (month,),
+                scoring,
+                stock,
+                checkpoint=cp,
+            )
+        assert partial.read_bytes() == b"corrupted"
+
+
+@pytest.mark.parametrize("link", ["is_symlink", "is_junction"])
+@pytest.mark.parametrize("component", ["root", "completed", "partial"])
+def test_monthly_checkpoint_load_and_save_reject_links(
+    tmp_path, monkeypatch, link, component
+):
+    from ai_backend.training.inventory_benchmarks import StockErrors
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    month = "2024-03"
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "r1"}, lambda: None)
+    identity = {"version": 2, "month": month, "directories": {"inventory": True}}
+    if component != "partial":
+        cp.save(month, identity, {"t": StockErrors(1, 1.0, 1.0, 1.0)}, {})
+    cp.save(month, identity, {"t": StockErrors(1, 1.0, 1.0, 1.0)}, {}, partial=True)
+
+    target = {
+        "root": cp.root,
+        "completed": cp.root / f"{month}.json",
+        "partial": cp.root / f"{month}.partial.json",
+    }[component]
+    original = getattr(Path, link)
+    monkeypatch.setattr(Path, link, lambda path: path == target or original(path))
+
+    before = set(cp.root.iterdir())
+    if component == "completed":
+        assert cp.load(month, identity) is None
+        with pytest.raises(OSError, match="inventory"):
+            cp.load(month, {**identity, "directories": {"inventory": False}})
+    else:
+        assert cp.load(month, {**identity, "directories": {"inventory": False}}) is None
+        if component == "root":
+            assert cp.load(month, identity) is None
+    with pytest.raises(OSError, match="링크"):
+        cp.save(month, identity, {"t": StockErrors(1, 1.0, 1.0, 1.0)}, {})
+    assert set(cp.root.iterdir()) == before
+
+
+def test_confirmed_stock_disappearing_during_scoring_blocks_completion(
+    tmp_path, monkeypatch
+):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    month = "2024-03"
+    stock = tmp_path / "stock"
+    stock.mkdir()
+    start = datetime.fromisoformat(f"{month}-01T08:00")
+    features = tmp_path / f"{month}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1"],
+                "prediction_at_kst": [start],
+                "feature": [1],
+                **{f"target_{k}": [1.0] for k in TARGETS},
+            }
+        ),
+        features,
+    )
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {k: np.zeros(batch.num_rows) for k in TARGETS},
+    )
+
+    # 처음부터 재고 파일이 없는 월은 기존처럼 정상 완료된다.
+    cp_absent = MonthlyCheckpoint(
+        tmp_path / "val-absent", {"run_id": "r0"}, lambda: None
+    )
+    with duckdb.connect() as db:
+        report = evaluate_months(
+            db,
+            {month: features},
+            {month: features},
+            (month,),
+            scoring,
+            stock,
+            checkpoint=cp_absent,
+        )
+        assert report["monthly"][month]["inventory_60"]["samples"] == 0
+        assert (cp_absent.root / f"{month}.json").is_file()
+
+        # 확인된 재고 파일이 score_inventory 시점에 일시적으로 사라지면 완료를 차단한다.
+        stock_file = stock / f"{month}.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1", "1"],
+                    "observed_at_kst": [start, start + timedelta(hours=1)],
+                    "stock_count": [5, 4],
+                }
+            ),
+            stock_file,
+        )
+        cp = MonthlyCheckpoint(tmp_path / "val-present", {"run_id": "r1"}, lambda: None)
+        real_score = metrics.score_inventory
+        real_is_file = Path.is_file
+
+        def blip_during_score(*args, **kwargs):
+            with monkeypatch.context() as scoped:
+                scoped.setattr(
+                    Path,
+                    "is_file",
+                    lambda path: (
+                        False
+                        if path == args[1] / stock_file.name
+                        else real_is_file(path)
+                    ),
+                )
+                return real_score(*args, **kwargs)
+
+        monkeypatch.setattr(metrics, "score_inventory", blip_during_score)
+        with pytest.raises(RuntimeError, match="재고 검증 실패") as failure:
+            evaluate_months(
+                db,
+                {month: features},
+                {month: features},
+                (month,),
+                scoring,
+                stock,
+                checkpoint=cp,
+            )
+        assert isinstance(failure.value.__cause__, FileNotFoundError)
+        assert not (cp.root / f"{month}.json").exists()
+        assert (cp.root / f"{month}.partial.json").is_file()
+
+
+@pytest.mark.parametrize("change", ["history", "evidence", "deselected", "added"])
+def test_shared_history_snapshot(tmp_path, change):
+    from ai_backend.training.monthly_checkpoint import (
+        InventorySnapshot,
+        inventory_inputs,
+    )
+
+    stock = tmp_path / "stock"
+    history = tmp_path / "history"
+    stock.mkdir()
+    history.mkdir()
+    for month in ("2024-03", "2024-04"):
+        (stock / f"{month}.parquet").write_bytes(b"stock")
+    feb = history / "2024-02.parquet"
+    feb.write_bytes(b"history")
+    evidence = (tmp_path / "operations", tmp_path / "coverage")
+    for path in evidence:
+        path.write_bytes(b"original")
+    snapshot = InventorySnapshot()
+
+    def capture(month, selected):
+        return inventory_inputs(
+            month, date(2024, 5, 1), stock, history, selected, snapshot=snapshot
+        )
+
+    capture("2024-03", None if change == "added" else evidence)
+    if change == "history":
+        feb.write_bytes(b"changed")
+    if change == "evidence":
+        evidence[0].write_bytes(b"changed")
+    with pytest.raises(ValueError, match="변경"):
+        capture("2024-04", None if change == "deselected" else evidence)
+
+
+def month_boundary_inputs(tmp_path, minutes):
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    horizon = PredictionHorizon(minutes)
+    stock = tmp_path / "stock"
+    stock.mkdir()
+    files = {}
+    for month, start in (
+        ("2024-03", datetime(2024, 3, 31, 23)),
+        ("2024-04", datetime(2024, 4, 1)),
+    ):
+        files[month] = tmp_path / f"{month}.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1"],
+                    "prediction_at_kst": [start],
+                    "feature": [1],
+                    **{key: [1] for key in horizon.target_columns},
+                }
+            ),
+            files[month],
+        )
+        times = [start] if month == "2024-03" else [start, start + timedelta(hours=1)]
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": ["1"] * len(times),
+                    "observed_at_kst": times,
+                    "stock_count": [5] * len(times),
+                }
+            ),
+            stock / files[month].name,
+        )
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {key: np.zeros(batch.num_rows) for key in horizon.targets},
+    )
+    return files, scoring, stock, horizon
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_misnamed_checkpoint_blocks_resume_without_overwrite(tmp_path, partial):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    cp = MonthlyCheckpoint(
+        tmp_path / "validation", {"run_id": "misnamed"}, lambda: None
+    )
+    with duckdb.connect() as db:
+
+        def run():
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                checkpoint=cp,
+                horizon=horizon,
+            )
+
+        expected = run()
+        completed = cp.root / "2024-03.json"
+        pending = cp.root / "2024-03.partial.json"
+        if partial:
+            import json
+
+            identity = json.loads(completed.read_bytes())["payload"]["identity"]
+            cp.save("2024-03", identity, {}, {}, partial=True)
+            pending.replace(completed)
+        else:
+            completed.rename(pending)
+        missing = (stock / "2024-03.parquet").rename(tmp_path / "hidden.parquet")
+        before = {p: p.read_bytes() for p in cp.root.iterdir()}
+        with pytest.raises(ValueError, match="검증 기록 손상"):
+            run()
+        assert {p: p.read_bytes() for p in cp.root.iterdir()} == before
+        if partial:
+            completed.rename(pending)
+        else:
+            pending.rename(completed)
+        with pytest.raises(OSError, match="실측 재고"):
+            run()
+        missing.rename(stock / "2024-03.parquet")
+        assert run() == expected
+
+
+@pytest.mark.parametrize("failure", ["stock", "history", "evidence"])
+def test_interrupted_listing_preserves_observed_files(tmp_path, monkeypatch, failure):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    history = tmp_path / "history"
+    history.mkdir()
+    evidence = tmp_path / "features"
+    evidence.mkdir()
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "listing"}, lambda: None)
+    original = os.scandir
+    march = stock / "2024-03.parquet"
+    failed = {"stock": stock, "history": history, "evidence": evidence}[failure]
+    calls = []
+
+    def fail_during_scan(entries):
+        if failed == stock:
+            yield next(entry for entry in entries if entry.name == march.name)
+        raise PermissionError("listing offline")
+
+    @contextmanager
+    def interrupted(path):
+        path = Path(path)
+        if path == stock:
+            calls.append(path)
+        with original(path) as entries:
+            yield fail_during_scan(entries) if path == failed else entries
+
+    with duckdb.connect() as db:
+
+        def run(checkpoint):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                rental_dir=history,
+                checkpoint=checkpoint,
+                horizon=horizon,
+            )
+
+        expected = run(None)
+        assert expected["monthly"]["2024-03"]["inventory_60"]["samples"] == 1
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "scandir", interrupted)
+            with pytest.raises(PermissionError, match="listing offline"):
+                run(cp)
+        assert calls == [stock]
+        partial = cp.root / "2024-03.partial.json"
+        before = partial.read_bytes()
+        if failure == "evidence":
+            # A later, shorter listing must not erase the April dependency.
+            failed = stock
+            with monkeypatch.context() as scoped:
+                scoped.setattr(os, "scandir", interrupted)
+                with pytest.raises(PermissionError, match="listing offline"):
+                    run(cp)
+            assert partial.read_bytes() == before
+            april = stock / "2024-04.parquet"
+            backup = april.rename(tmp_path / "april")
+            with pytest.raises(OSError, match="2024-04"):
+                run(cp)
+            backup.rename(april)
+        hidden = march.rename(tmp_path / "hidden")
+        with pytest.raises(OSError, match="실측 재고"):
+            run(cp)
+        assert partial.read_bytes() == before
+        assert not (cp.root / "2024-03.json").exists()
+        hidden.rename(march)
+        assert run(cp) == expected
+
+
+def test_checksum_failure_preserves_selected_stock(tmp_path, monkeypatch):
+    from ai_backend.training import monthly_checkpoint as checkpoints
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    cp = checkpoints.MonthlyCheckpoint(
+        tmp_path / "validation", {"run_id": "hash"}, lambda: None
+    )
+    original = checkpoints.checksum
+
+    def fail(path):
+        if path.name == "2024-04.parquet":
+            raise PermissionError("offline")
+        return original(path)
+
+    with duckdb.connect() as db:
+
+        def run(checkpoint):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                checkpoint=checkpoint,
+                horizon=horizon,
+            )
+
+        expected = run(None)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(checkpoints, "checksum", fail)
+            with pytest.raises(PermissionError, match="offline"):
+                run(cp)
+        partial = cp.root / "2024-03.partial.json"
+        before = partial.read_bytes()
+        path = stock / "2024-03.parquet"
+        hidden = path.rename(tmp_path / "hidden")
+        with pytest.raises(OSError, match="실측 재고"):
+            run(cp)
+        assert partial.read_bytes() == before
+        hidden.rename(path)
+        assert run(cp) == expected
+
+
+def test_independent_evaluation_fixes_evidence_at_start(tmp_path, monkeypatch):
+    from ai_backend.features.registry import TARGET_EVIDENCE_FILES
+    from ai_backend.training import model_c_metrics as metrics
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    rental = tmp_path / "rental"
+    rental.mkdir()
+
+    def progress(month):
+        if month == "2024-04":
+            folder = tmp_path / "features"
+            folder.mkdir()
+            for relative in TARGET_EVIDENCE_FILES:
+                (folder / Path(relative).name).touch()
+
+    seen = []
+
+    def history(*args, evidence, **kwargs):
+        seen.append(evidence)
+        return False
+
+    monkeypatch.setattr(metrics, "load_history", history)
+    with duckdb.connect() as db:
+        evaluate_months(
+            db,
+            files,
+            files,
+            tuple(files),
+            scoring,
+            stock,
+            rental_dir=rental,
+            horizon=horizon,
+            progress=progress,
+        )
+    assert seen == [None, None]
+
+
+def test_scoring_error_survives_partial_write_failure(tmp_path, monkeypatch):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "score"}, lambda: None)
+
+    def no_space(*args, **kwargs):
+        raise OSError("disk full")
+
+    def fail(*args, **kwargs):
+        monkeypatch.setattr(MonthlyCheckpoint, "save", no_space)
+        raise ValueError("original error")
+
+    monkeypatch.setattr(metrics, "score_inventory", fail)
+    with (
+        duckdb.connect() as db,
+        pytest.raises(RuntimeError, match="original error") as caught,
+    ):
+        evaluate_months(
+            db,
+            files,
+            files,
+            tuple(files),
+            scoring,
+            stock,
+            horizon=horizon,
+            checkpoint=cp,
+        )
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert (cp.root / "2024-03.partial.json").exists()
+
+
+def test_recompute_v3_and_reject_corrupt_copy(tmp_path, monkeypatch):
+    import json
+
+    from ai_backend.training import monthly_checkpoint as checkpoints
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    cp = checkpoints.MonthlyCheckpoint(
+        tmp_path / "validation", {"run_id": "v3"}, lambda: None
+    )
+    with duckdb.connect() as db:
+
+        def run():
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                checkpoint=cp,
+                horizon=horizon,
+            )
+
+        expected = run()
+        path = cp.root / "2024-03.json"
+        record = json.loads(path.read_bytes())
+        record["payload"]["identity"]["version"] = 3
+        record["sha256"] = checkpoints.digest(record["payload"])
+        old = json.dumps(record).encode()
+        path.write_bytes(old)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                checkpoints.shutil,
+                "copyfile",
+                lambda src, dst: dst.write_bytes(b"broken"),
+            )
+            with pytest.raises(ValueError, match="복사 중"):
+                run()
+        assert path.read_bytes() == old
+        assert (cp.root / "2024-03.partial.json").exists()
+        assert run() == expected
+        assert json.loads(path.read_bytes())["payload"]["identity"]["version"] == 4
+
+
+def test_inventory_source_swap_during_scoring(tmp_path, monkeypatch):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "swap"}, lambda: None)
+    april = stock / "2024-04.parquet"
+    original = metrics.score_inventory
+    staged = []
+
+    def swap(*args, **kwargs):
+        staged.append(args[1])
+        backup = april.rename(tmp_path / "original.parquet")
+        try:
+            table = pq.read_table(backup)
+            pq.write_table(table.set_column(2, "stock_count", pa.array([9, 5])), april)
+            return original(*args, **kwargs)
+        finally:
+            backup.replace(april)
+
+    with duckdb.connect() as db:
+
+        def run(checkpoint):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                checkpoint=checkpoint,
+                horizon=horizon,
+            )
+
+        expected = run(None)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(metrics, "score_inventory", swap)
+            assert run(cp) == expected
+        assert staged and all(not path.exists() for path in staged)
+        assert run(cp) == expected
+        completed = cp.root / "2024-03.json"
+        completed.write_bytes(b"broken")
+        (stock / "2024-03.parquet").rename(tmp_path / "hidden.parquet")
+        with pytest.raises(ValueError, match="검증 기록 손상"):
+            run(cp)
+        assert completed.read_bytes() == b"broken"
+
+
+@pytest.mark.parametrize("change", ["replace", "remove", "after_score"])
+def test_validation_input_consistency(tmp_path, monkeypatch, change):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "r1"}, lambda: None)
+    april = stock / "2024-04.parquet"
+    hidden = tmp_path / "hidden.parquet"
+
+    def progress(month):
+        if month == "2024-04":
+            april.rename(hidden)
+            if change == "replace":
+                table = pq.read_table(hidden)
+                pq.write_table(
+                    table.set_column(2, "stock_count", pa.array([9, 5])), april
+                )
+
+    original = metrics.score_inventory
+
+    def remove_after_score(*args, **kwargs):
+        original(*args, **kwargs)
+        april.rename(hidden)
+
+    with duckdb.connect() as db:
+
+        def run(checkpoint, callback=None):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                checkpoint=checkpoint,
+                horizon=horizon,
+                progress=callback,
+            )
+
+        with monkeypatch.context() as scoped:
+            if change == "after_score":
+                scoped.setattr(metrics, "score_inventory", remove_after_score)
+            with pytest.raises(ValueError, match="변경"):
+                run(cp, progress)
+        assert not (cp.root / "2024-04.json").exists()
+        if change == "after_score":
+            assert (cp.root / "2024-03.partial.json").is_file()
+            assert not (cp.root / "2024-03.json").exists()
+        if change != "replace":
+            with pytest.raises(OSError, match="2024-04"):
+                run(cp)
+            hidden.rename(april)
+        assert run(cp) == run(None)
+
+
+@pytest.mark.parametrize("changed_month", ["2024-03", "2024-04"])
+def test_cached_month_inputs_checked_until_final_result(tmp_path, changed_month):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "cached"}, lambda: None)
+    path = stock / files[changed_month].name
+    hidden = tmp_path / "hidden.parquet"
+
+    def progress(month):
+        if month == "2024-04":
+            path.rename(hidden)
+
+    with duckdb.connect() as db:
+
+        def run(callback=None):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                checkpoint=cp,
+                horizon=horizon,
+                progress=callback,
+            )
+
+        expected = run()
+        before = {p: p.read_bytes() for p in cp.root.iterdir()}
+        with pytest.raises(ValueError, match="변경"):
+            run(progress)
+        assert {p: p.read_bytes() for p in cp.root.iterdir()} == before
+        hidden.rename(path)
+        assert run() == expected
+
+
+@pytest.mark.parametrize("minutes", [60, 120])
+def test_resume_requires_next_month_stock_used_at_month_end(
+    tmp_path, minutes, monkeypatch
+):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, minutes)
+    root = tmp_path / "validation"
+    march = root / "2024-03.json"
+
+    def stop():
+        if march.exists():
+            raise InterruptedError
+
+    with duckdb.connect() as db:
+
+        def run(cp):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                checkpoint=cp,
+                horizon=horizon,
+            )
+
+        expected = run(None)
+        assert expected["monthly"]["2024-03"][f"inventory_{minutes}"]["samples"] == 1
+        model = {"run_id": "r1"}
+        april = stock / "2024-04.parquet"
+        cp = MonthlyCheckpoint(root, model, lambda: None)
+        with monkeypatch.context() as scoped:
+            hide_during_call(scoped, "score_inventory", april)
+            with pytest.raises(RuntimeError, match="재고 검증 실패"):
+                run(cp)
+        assert not march.exists()
+        assert (root / "2024-03.partial.json").is_file()
+        with pytest.raises(InterruptedError):
+            run(MonthlyCheckpoint(root, model, stop))
+        before = march.read_bytes()
+        hidden = april.rename(tmp_path / "hidden.parquet")
+        with pytest.raises(OSError, match="2024-04"):
+            run(cp)
+        assert march.read_bytes() == before
+        assert not (root / "2024-04.json").exists()
+        hidden.rename(april)
+        assert run(cp) == expected
+
+
+@pytest.mark.parametrize("prior_empty_result", [False, True])
+def test_missing_stock_file_in_existing_dir_blocks_resume_and_recovers(
+    tmp_path, monkeypatch, prior_empty_result
+):
+    from ai_backend.training import model_c_metrics as metrics
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    month = "2024-03"
+    stock = tmp_path / "stock"
+    stock.mkdir()
+    start = datetime.fromisoformat(f"{month}-01T08:00")
+    features = tmp_path / f"{month}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1"],
+                "prediction_at_kst": [start],
+                "feature": [1],
+                **{f"target_{k}": [1.0] for k in TARGETS},
+            }
+        ),
+        features,
+    )
+    stock_file = stock / f"{month}.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1", "1"],
+                "observed_at_kst": [start, start + timedelta(hours=1)],
+                "stock_count": [5, 4],
+            }
+        ),
+        stock_file,
+    )
+    scoring = ScoringFeatures(
+        "x.feature",
+        "",
+        1,
+        lambda batch: {k: np.zeros(batch.num_rows) for k in TARGETS},
+    )
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "r1"}, lambda: None)
+
+    def fail_inventory(*args, **kwargs):
+        raise MemoryError("inventory boom")
+
+    with duckdb.connect() as db:
+        completed_path = cp.root / f"{month}.json"
+        hidden = tmp_path / "hidden-stock.parquet"
+        original = None
+        if prior_empty_result:
+            # 재고 없이 완료한 뒤 자료가 도착해 재검증하는 경우.
+            stock_file.rename(hidden)
+            files = {month: features}
+            empty = evaluate_months(
+                db, files, files, (month,), scoring, stock, checkpoint=cp
+            )
+            assert empty["monthly"][month]["inventory_60"]["samples"] == 0
+            original = completed_path.read_bytes()
+            hidden.rename(stock_file)
+
+        # 1) 부분 기록(.partial.json) 생성 후 재고 폴더는 유지한 채 파일만 이동
+        with monkeypatch.context() as scoped:
+            scoped.setattr(metrics, "score_inventory", fail_inventory)
+            with pytest.raises(RuntimeError, match="재고 검증 실패"):
+                evaluate_months(
+                    db,
+                    {month: features},
+                    {month: features},
+                    (month,),
+                    scoring,
+                    stock,
+                    checkpoint=cp,
+                )
+        partial_path = cp.root / f"{month}.partial.json"
+        assert partial_path.is_file()
+        partial_snapshot = partial_path.read_bytes()
+
+        stock_file.rename(hidden)
+        assert stock.is_dir()
+        with pytest.raises(OSError, match="실측 재고 파일"):
+            evaluate_months(
+                db,
+                {month: features},
+                {month: features},
+                (month,),
+                scoring,
+                stock,
+                checkpoint=cp,
+            )
+        if original is None:
+            assert not completed_path.exists()
+        else:
+            assert completed_path.read_bytes() == original
+        assert partial_path.read_bytes() == partial_snapshot
+
+        # 다른 실행 ID의 재개는 타 실행의 이전 기록에 막히지 않는다.
+        other = MonthlyCheckpoint(cp.root, {"run_id": "r2"}, lambda: None)
+        assert (
+            other.load(
+                month,
+                {
+                    "version": 2,
+                    "model": {"run_id": "r2"},
+                    "month": month,
+                    "inputs": {"stock": None},
+                    "directories": {"inventory": True},
+                },
+            )
+            is None
+        )
+
+        # 파일 복원 후 재개하면 재고 지표까지 정상 계산하고 완료 기록을 저장한다.
+        hidden.rename(stock_file)
+        report = evaluate_months(
+            db,
+            {month: features},
+            {month: features},
+            (month,),
+            scoring,
+            stock,
+            checkpoint=cp,
+        )
+        assert report["monthly"][month]["inventory_60"]["samples"] == 1
+        assert completed_path.is_file() and not partial_path.exists()
+        completed_snapshot = completed_path.read_bytes()
+
+        # 2) 완료 기록(.json)이 있는 상태에서 재고 폴더는 유지한 채 파일만 이동
+        stock_file.rename(hidden)
+        with pytest.raises(OSError, match="실측 재고 파일"):
+            evaluate_months(
+                db,
+                {month: features},
+                {month: features},
+                (month,),
+                scoring,
+                stock,
+                checkpoint=cp,
+            )
+        assert completed_path.read_bytes() == completed_snapshot
+
+        # 다시 복원 후 재개하면 정상 완료 결과를 반환한다.
+        hidden.rename(stock_file)
+        resumed = evaluate_months(
+            db,
+            {month: features},
+            {month: features},
+            (month,),
+            scoring,
+            stock,
+            checkpoint=cp,
+        )
+        assert resumed["monthly"][month]["inventory_60"]["samples"] == 1
+
+        # 3) 처음부터 재고 파일이 없었던 월은 재개 시에도 정상 완료된다.
+        empty_stock = tmp_path / "empty-stock"
+        empty_stock.mkdir()
+        cp_empty = MonthlyCheckpoint(
+            tmp_path / "val-empty", {"run_id": "r3"}, lambda: None
+        )
+        first = evaluate_months(
+            db,
+            {month: features},
+            {month: features},
+            (month,),
+            scoring,
+            empty_stock,
+            checkpoint=cp_empty,
+        )
+        second = evaluate_months(
+            db,
+            {month: features},
+            {month: features},
+            (month,),
+            scoring,
+            empty_stock,
+            checkpoint=cp_empty,
+        )
+        assert first["monthly"][month]["inventory_60"]["samples"] == 0
+        assert second == first
+
+
+def test_interrupted_listing_preserves_next_month_regardless_of_scan_order(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+
+    files, scoring, stock, horizon = month_boundary_inputs(tmp_path, 60)
+    march = stock / "2024-03.parquet"
+    april = stock / "2024-04.parquet"
+    real_scandir = os.scandir
+
+    class ReverseFailScan:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def __iter__(self):
+            entries = {entry.name: entry for entry in real_scandir(stock)}
+            yield entries["2024-04.parquet"]
+            raise PermissionError("listing offline")
+
+    def interrupted_scan(path):
+        if Path(path) == stock:
+            return ReverseFailScan()
+        return real_scandir(path)
+
+    cp = MonthlyCheckpoint(tmp_path / "validation", {"run_id": "order"}, lambda: None)
+    with duckdb.connect() as db:
+
+        def run(checkpoint):
+            return evaluate_months(
+                db,
+                files,
+                files,
+                tuple(files),
+                scoring,
+                stock,
+                checkpoint=checkpoint,
+                horizon=horizon,
+            )
+
+        expected = run(None)
+        assert expected["monthly"]["2024-03"]["inventory_60"]["samples"] == 1
+        assert expected["monthly"]["2024-04"]["inventory_60"]["samples"] == 1
+
+        # 4월 파일이 먼저 열거된 뒤 OSError가 발생해도 3월(next)·4월(stock) 의존성이 보존된다.
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "scandir", interrupted_scan)
+            with pytest.raises(PermissionError, match="listing offline"):
+                run(cp)
+        assert (cp.root / "2024-03.partial.json").is_file()
+        assert (cp.root / "2024-04.partial.json").is_file()
+
+        # 두 파일이 모두 빠진 채 재개하면 0건으로 완료되지 않고 차단된다.
+        hidden_march = march.rename(tmp_path / "hidden-march.parquet")
+        hidden_april = april.rename(tmp_path / "hidden-april.parquet")
+        with pytest.raises(OSError, match="2024-04"):
+            run(cp)
+        assert not (cp.root / "2024-03.json").exists()
+        assert not (cp.root / "2024-04.json").exists()
+
+        # 두 파일이 복원되면 정상 재개되어 전체 표본을 복구한다.
+        hidden_march.rename(march)
+        hidden_april.rename(april)
+        assert run(cp) == expected
+
+        # 반대로 3월 재고가 원래 없고 4월 재고만 존재하던 상황에서는 복구 후 교착하지 않는다.
+        cp_absent = MonthlyCheckpoint(
+            tmp_path / "validation-absent", {"run_id": "order-absent"}, lambda: None
+        )
+        march.rename(hidden_march)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "scandir", interrupted_scan)
+            with pytest.raises(PermissionError, match="listing offline"):
+                run(cp_absent)
+        recovered = run(cp_absent)
+        assert recovered["monthly"]["2024-03"]["inventory_60"]["samples"] == 0
+        assert recovered["monthly"]["2024-04"]["inventory_60"]["samples"] == 1
+
+        # 재고가 없는 3월은 과거 이용량 폴더 열거 실패 시 불필요한 1월 이용량을 필수 입력으로 남기지 않는다.
+        rental_dir = tmp_path / "rental"
+        rental_dir.mkdir()
+        jan = rental_dir / "2024-01.parquet"
+        jan.write_bytes(b"unused-jan")
+
+        class RentalFailScan:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                entries = {entry.name: entry for entry in real_scandir(rental_dir)}
+                yield entries["2024-01.parquet"]
+                raise PermissionError("rental offline")
+
+        def rental_interrupted_scan(path):
+            if Path(path) == rental_dir:
+                return RentalFailScan()
+            return real_scandir(path)
+
+        cp_no_stock = MonthlyCheckpoint(
+            tmp_path / "validation-no-stock",
+            {"run_id": "order-no-stock"},
+            lambda: None,
+        )
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "scandir", rental_interrupted_scan)
+            with pytest.raises(PermissionError, match="rental offline"):
+                evaluate_months(
+                    db,
+                    files,
+                    files,
+                    tuple(files),
+                    scoring,
+                    stock,
+                    rental_dir=rental_dir,
+                    checkpoint=cp_no_stock,
+                    horizon=horizon,
+                )
+        jan.unlink()
+        resumed = evaluate_months(
+            db,
+            files,
+            files,
+            tuple(files),
+            scoring,
+            stock,
+            rental_dir=rental_dir,
+            checkpoint=cp_no_stock,
+            horizon=horizon,
+        )
+        assert resumed["monthly"]["2024-03"]["inventory_60"]["samples"] == 0
+        assert resumed["monthly"]["2024-04"]["inventory_60"]["samples"] == 1

@@ -1,6 +1,7 @@
 """타깃 저장 중단·손상 및 최종 실행 게시 경계를 검증한다."""
 
 import json
+import os
 from hashlib import sha256
 from pathlib import Path
 
@@ -62,6 +63,34 @@ def test_interrupted_run_remains_private_and_retry_is_isolated(tmp_path, monkeyp
         assert (
             sha256((saved / filename).read_bytes()).hexdigest()
             == manifest["model_sha256"][target]
+        )
+
+
+def test_verify_metrics_before_tracking_upload(tmp_path, monkeypatch):
+    from ai_backend.training.run_history import TrackedRun
+
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    datasets, _ = make_training_fixture(tmp_path)
+    write = Path.write_text
+
+    def corrupt(path, content, *args, **kwargs):
+        if path.name == "metrics.json" and path.parent.name == "bundle":
+            content = "{}"
+        return write(path, content, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", corrupt)
+    monkeypatch.setattr(
+        TrackedRun, "finish", lambda *args: pytest.fail("uploaded invalid metrics")
+    )
+    with pytest.raises(ValueError, match="모델 저장 결과가 다릅니다"):
+        train_model_c(
+            datasets,
+            tmp_path / "models",
+            Selection("features-base", ("2024-01",), "2024-02", "2024-02"),
+            tracking_dir=tmp_path / "tracking",
+            run_id=RUN_ID,
+            rounds=1,
+            require_tracking=True,
         )
 
 
@@ -189,8 +218,9 @@ def test_six_model_resume_skips_legacy_eight_target_marker(tmp_path, monkeypatch
     assert not new.completed
 
 
-def test_resume_continues_after_enumerated_marker_disappears(tmp_path, monkeypatch):
-    from pathlib import Path
+def test_resume_continues_after_enumerated_marker_disappears(
+    tmp_path, monkeypatch, caplog
+):
     from unittest.mock import Mock
 
     from ai_backend.training import model_artifacts as mod
@@ -201,13 +231,293 @@ def test_resume_continues_after_enumerated_marker_disappears(tmp_path, monkeypat
     with old.stage(target) as path:
         path.write_bytes(b"valid")
     current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
-    missing = old.folder.parent / "removed" / "progress.json"
-    existing = old.folder / "progress.json"
+    root = old.folder.parent
+    removed_dir = root / "removed"
+    removed_dir.mkdir()
+    missing = removed_dir / "progress.json"
+    missing.write_text("{}", encoding="utf-8")
     model = Mock()
     model.model_to_string.return_value = "valid"
     monkeypatch.setattr(mod, "read_model", lambda *args: model)
+    iterdir = Path.iterdir
+    is_file = Path.is_file
+    disappeared = False
+
+    def enumerated(path):
+        if path == root:
+            return iter([removed_dir, old.folder, current.folder])
+        return iterdir(path)
+
+    def vanish_after_is_file(path):
+        nonlocal disappeared
+        result = is_file(path)
+        if path == missing and result and not disappeared:
+            disappeared = True
+            missing.unlink()
+        return result
+
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "glob", lambda *_: iter([missing, existing]))
+        patch.setattr(Path, "iterdir", enumerated)
+        patch.setattr(Path, "is_file", vanish_after_is_file)
         current.resume(1)
+    assert disappeared
+    assert "복구 후보 접근 실패" in caplog.text
     assert list(current.completed) == [target]
     assert (current.bundle / f"{target}.txt").read_bytes() == b"valid"
+
+
+@pytest.mark.parametrize("stage", ["direct_path", "is_file", "stat", "resolve"])
+def test_resume_skips_inaccessible_candidate_and_preserves_others(
+    tmp_path, monkeypatch, caplog, stage
+):
+    from ai_backend.training import model_artifacts as mod
+
+    spec = {"run_id": RUN_ID, "algorithm": "lightgbm"}
+    valid = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    blocked = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    foreign = ModelArtifacts(tmp_path, {**spec, "run_id": "other-run"}, DEFAULT_HORIZON)
+    target = valid.targets[0]
+    for obj, payload in ((valid, b"valid"), (blocked, b"blocked"), (foreign, b"other")):
+        with obj.stage(target) as path:
+            path.write_bytes(payload)
+    os.utime(valid.folder / "progress.json", (1_700_000_000, 1_700_000_000))
+    os.utime(blocked.folder / "progress.json", (1_700_000_100, 1_700_000_100))
+    current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    root = valid.folder.parent
+    blocked_marker = blocked.folder / "progress.json"
+    monkeypatch.setattr(mod, "read_model", lambda *args: object())
+    iterdir = Path.iterdir
+
+    enumerated = False
+
+    def ordered(path):
+        nonlocal enumerated
+        if path == root:
+            yield from (blocked.folder, foreign.folder, valid.folder, current.folder)
+            enumerated = True
+        else:
+            yield from iterdir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "iterdir", ordered)
+        if stage == "direct_path":
+            original = mod.direct_path
+
+            def deny(base, path):
+                if path == blocked_marker:
+                    raise PermissionError("blocked direct_path")
+                return original(base, path)
+
+            patch.setattr(mod, "direct_path", deny)
+        else:
+            original = getattr(Path, stage)
+
+            def deny_path(path, *args, **kwargs):
+                if path == blocked_marker and (stage != "resolve" or enumerated):
+                    raise PermissionError(f"blocked {stage}")
+                return original(path, *args, **kwargs)
+
+            patch.setattr(Path, stage, deny_path)
+        current.resume(1, boundary=lambda: None)
+
+    assert "복구 후보 접근 실패" in caplog.text
+    if stage == "resolve":
+        assert enumerated and "blocked resolve" in caplog.text
+    assert list(current.completed) == [target]
+    assert (current.bundle / f"{target}.txt").read_bytes() == b"valid"
+    assert blocked.folder.exists() and blocked_marker.is_file()
+    assert foreign.folder.exists()
+
+    for remaining in current.targets[1:]:
+        with current.stage(remaining) as path:
+            path.write_bytes(b"new")
+    current.publish(tmp_path / RUN_ID)
+    current.cleanup_previous()
+    assert blocked.folder.exists() and blocked_marker.is_file()
+    assert foreign.folder.exists()
+    assert not valid.folder.exists()
+
+
+def test_resume_propagates_root_and_current_stage_errors(tmp_path, monkeypatch):
+    from ai_backend.training import model_artifacts as mod
+
+    spec = {"run_id": RUN_ID, "algorithm": "lightgbm"}
+    old = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    target = old.targets[0]
+    with old.stage(target) as path:
+        path.write_bytes(b"valid")
+    current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    root = old.folder.parent
+    iterdir = Path.iterdir
+
+    def deny_root(path):
+        if path == root:
+            raise PermissionError("root inaccessible")
+        return iterdir(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "iterdir", deny_root)
+        with pytest.raises(PermissionError, match="root inaccessible"):
+            current.resume(1)
+
+    monkeypatch.setattr(mod, "read_model", lambda *args: object())
+    replace = Path.replace
+    current_marker = current.folder / "progress.json"
+
+    def fail_stage(path, destination):
+        if destination == current_marker:
+            raise PermissionError("current checkpoint write failed")
+        return replace(path, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_stage)
+        with pytest.raises(PermissionError, match="current checkpoint write failed"):
+            current.resume(1)
+
+
+@pytest.mark.parametrize("failure_mode", ["open", "read", "checksum"])
+def test_resume_isolates_source_copy_oserror_and_propagates_dest_error(
+    tmp_path, monkeypatch, caplog, failure_mode
+):
+    from ai_backend.training import model_artifacts as mod
+
+    spec = {"run_id": RUN_ID, "algorithm": "lightgbm"}
+    valid = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    blocked = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    target = valid.targets[0]
+    for obj, payload in ((valid, b"valid"), (blocked, b"blocked")):
+        with obj.stage(target) as path:
+            path.write_bytes(payload)
+    # resume()은 st_mtime_ns 내림차순으로 후보를 선택하므로 blocked가 항상 먼저 선택되게 고정한다.
+    os.utime(valid.folder / "progress.json", (1_700_000_000, 1_700_000_000))
+    os.utime(blocked.folder / "progress.json", (1_700_000_100, 1_700_000_100))
+    current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    blocked_file = blocked.bundle / f"{target}.txt"
+    original_open = Path.open
+    read_model_called = False
+
+    def fake_read_model(path, *args):
+        nonlocal read_model_called
+        if path == blocked_file:
+            read_model_called = True
+            if failure_mode == "checksum":
+                blocked_file.write_bytes(b"mutated")
+        return object()
+
+    class FailingReader:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, *_args):
+            raise OSError("source read failed")
+
+    def failing_source_open(path, mode="r", *args, **kwargs):
+        if path == blocked_file and mode == "rb" and read_model_called:
+            if failure_mode == "open":
+                raise PermissionError("source open blocked")
+            if failure_mode == "read":
+                return FailingReader()
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "read_model", fake_read_model)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", failing_source_open)
+        current.resume(1, boundary=lambda: None)
+
+    assert read_model_called
+    assert "복구 파일 접근 실패" in caplog.text
+    assert list(current.completed) == [target]
+    assert (current.bundle / f"{target}.txt").read_bytes() == b"valid"
+    assert {item.name for item in current.folder.iterdir()} == {
+        "bundle",
+        "progress.json",
+    }
+
+    for remaining in current.targets[1:]:
+        with current.stage(remaining) as path:
+            path.write_bytes(b"new")
+    current.publish(tmp_path / RUN_ID)
+    current.cleanup_previous()
+    assert blocked.folder.exists()
+    assert not valid.folder.exists()
+
+    # 현재 실행의 임시 출력 파일 쓰기 오류는 무시하지 않고 전파한다.
+    next_run = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    with next_run.stage(target) as path:
+        path.write_bytes(b"good")
+    failing_dest = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+
+    def fail_dest_open(path, mode="r", *args, **kwargs):
+        if mode == "wb" and failing_dest.folder in path.parents:
+            raise PermissionError("dest write failed")
+        return original_open(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", fail_dest_open)
+        with pytest.raises(PermissionError, match="dest write failed"):
+            failing_dest.resume(1, boundary=lambda: None)
+
+
+def test_cleanup_requires_local_publish_and_matching_owner(
+    tmp_path, monkeypatch, caplog
+):
+    from ai_backend.training import model_artifacts as mod
+
+    spec = {"run_id": RUN_ID, "algorithm": "lightgbm"}
+
+    def attempt(**values):
+        obj = ModelArtifacts(tmp_path, {**spec, **values}, DEFAULT_HORIZON)
+        for target in obj.targets:
+            with obj.stage(target) as path:
+                path.write_bytes(b"model")
+        return obj
+
+    foreign = attempt(run_id="other")
+    changed = attempt(datasets=["different"])
+    owned = attempt()
+    blocked = attempt()
+    linked = attempt()
+    unknown = attempt()
+    (unknown.folder / "keep").touch()
+
+    def unknown_files():
+        return {p: p.read_bytes() for p in unknown.folder.rglob("*") if p.is_file()}
+
+    before = unknown_files()
+    current = ModelArtifacts(tmp_path, spec, DEFAULT_HORIZON)
+    monkeypatch.setattr(mod, "read_model", lambda *args: object())
+    current.resume(1, boundary=lambda: None)
+    final = tmp_path / RUN_ID
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise OSError("publish failed")
+
+        patch.setattr(Path, "rename", fail)
+        with pytest.raises(OSError):
+            current.publish(final)
+    current.cleanup_previous()
+    assert owned.folder.exists()
+    current.publish(final)
+    unlink = Path.unlink
+    junction = Path.is_junction
+
+    def guarded(path, *args, **kwargs):
+        if blocked.folder in path.parents:
+            raise PermissionError("busy")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", guarded)
+    monkeypatch.setattr(
+        Path, "is_junction", lambda path: path == linked.bundle or junction(path)
+    )
+    current.cleanup_previous()
+    assert "정리 실패" in caplog.text
+    assert unknown_files() == before
+    assert final.is_dir() and not owned.folder.exists()
+    assert all(
+        obj.folder.exists() for obj in (foreign, changed, blocked, linked, unknown)
+    )
