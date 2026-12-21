@@ -78,13 +78,15 @@ def score_interval(
     payments: Iterable[Payment],
     moves: Iterable[CitizenChoice],
     distance_m: Mapping[str, int],
+    *,
+    midnight_pending: Iterable[CitizenChoice] = (),
 ) -> StepReward:
-    """같은 거래의 출발과 도착은 각각 실제 사건 지점의 센터에 한 번만 반영한다."""
+    """자정 미완료는 최초 요청 센터에 실패 1건으로 귀속하고 이월 도착은 재평가하지 않는다."""
     snapshot = observation.snapshot
     stations = snapshot.by_station
     start = snapshot.at
     duration = (stop - start).total_seconds()
-    failures = Counter()
+    failures = Counter(stations[move.original].center_id for move in midnight_pending)
     points = Counter()
     walking = Counter()
     covered = Counter()
@@ -98,7 +100,11 @@ def score_interval(
         if event.outcome is Outcome.APPLIED:
             if event.before != event.after:
                 changes[event.station_no].append(event)
-        elif event.kind is not EventKind.TRUCK and not event.retry:
+        elif (
+            event.kind is not EventKind.TRUCK
+            and not event.retry
+            and not event.carried_over
+        ):
             failures[stations[event.station_no].center_id] += 1
 
     for number, station in stations.items():

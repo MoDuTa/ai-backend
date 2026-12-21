@@ -73,6 +73,7 @@ class StepResult:
     completed_tasks: tuple[TruckTask, ...] = ()
     closing_budget: CityBudget | None = None
     midpoint_plan: StepPlan | None = None
+    midnight_pending: tuple[CitizenChoice, ...] = ()
 
     @property
     def new_assignments(self) -> tuple[TruckTask, ...]:
@@ -394,6 +395,15 @@ class SimulationEngine:
                 if self._vehicles is not None:
                     self._vehicles.complete(event, result)
 
+        # [당일 00:00, 다음 날 00:00) 안에 도착하지 못한 첫 우회만 마감한다.
+        # 재탐색은 최초 실패가 이미 기록됐다. 실제 도착 예약과 재고는 그대로 둔다.
+        midnight_pending = ()
+        if stop.date() != self.snapshot.at.date():
+            midnight_pending = tuple(
+                move
+                for move in self._fleet.pending.values()
+                if not move.retry and move.at.date() == self.snapshot.at.date()
+            )
         reward = score_interval(
             plan.decision.observation,
             stop,
@@ -401,6 +411,7 @@ class SimulationEngine:
             payments,
             (*ongoing, *choices),
             distance,
+            midnight_pending=midnight_pending,
         )
         updated = interval.finish(stop)
         self._balance = self._fleet.measure(updated)
@@ -421,6 +432,7 @@ class SimulationEngine:
             tuple(completed),
             closing_budget,
             midpoint_plan=plans[1] if len(plans) > 1 else None,
+            midnight_pending=midnight_pending,
         )
 
     def _interval_events(self, plans, interval, stop, distance):

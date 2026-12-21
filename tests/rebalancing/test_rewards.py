@@ -46,6 +46,37 @@ RENT = StationAction(Mileage.RENTAL_100)
 RETURN = StationAction(Mileage.RETURN_100)
 
 
+@pytest.mark.parametrize("seconds", [75, 76])
+def test_return_at_midnight_is_charged_to_original_center_once(seconds):
+    class Policy:
+        def decide(self, observation):
+            return {"A": RETURN}
+
+    midnight = AT + timedelta(days=1)
+    ride = replace(RIDE, end=midnight - timedelta(seconds=seconds))
+    engine = SimulationEngine(
+        CITY,
+        [ride],
+        policy=Policy(),
+        response=CitizenResponse(intercept=100),
+        return_options={"B": [ReturnOption.from_meters("A", 100)]},
+    )
+    steps = []
+    report = run_day(engine, mock=False, on_step=steps.append, include_stations=True)
+    pending = int(seconds == 75)  # 100m 이동에 75초. 자정 도착은 다음 날 처리한다.
+    assert report["first_return"]["attempts"] == 1
+    assert report["first_return"]["failures"] == pending
+    assert report["citizens"]["return"]["pending"] == pending
+    assert report["station_attempts"]["B"]["return_failed"] == pending
+    assert steps[-1].reward.by_center["east"].failures == pending
+    assert steps[-1].reward.by_center["west"].failures == 0
+    assert steps[-1].reward.seoul.failures == pending
+    assert report["balance_error"] == 0
+    following = run_day(engine, mock=False)
+    assert following["first_return"]["attempts"] == 0
+    assert following["balance_error"] == 0
+
+
 def test_reward_example_and_sensitivity():
     terms = RewardTerms(1, 10, 200, 2, 4)
     assert terms.score() == pytest.approx(-6.8)

@@ -85,7 +85,11 @@ def run_day(
     on_step: Callable | None = None,
     weights=REWARD_WEIGHTS,
 ) -> dict:
-    """초기 상태와 집계값만 보관하고 단계별 대형 스냅샷은 누적하지 않는다."""
+    """최초 요청일 기준으로 대여·반납을 평가한다.
+
+    자정 미완료(midnight_pending)는 시도와 실패에 각각 1건, 보상에 실패 1건을
+    반영한다. 이미 최초 실패를 기록한 재탐색은 미완료여도 추가 감점하지 않는다.
+    """
     start = engine.snapshot
     if start.at.hour or start.at.minute:
         raise ValueError("하루 실행은 한국 시간 자정부터 시작합니다.")
@@ -181,6 +185,14 @@ def run_day(
                 # 자정 이후의 이동 비용은 당일 실적에 포함하지 않는다.
                 duration = min(choice.alternative.delay, midnight - choice.at)
                 counts["detour_seconds"] += duration.total_seconds()
+        for move in result.midnight_pending:
+            first = rentals if move.kind is EventKind.RENTAL else returns
+            first["midnight_pending"] += 1
+            station_failures[move.original] += 1
+            if include_stations:
+                key = move.kind.name.lower()
+                attempts[move.original][key] += 1
+                attempts[move.original][key + "_failed"] += 1
         for event in result.events:
             if (
                 event.kind is EventKind.RETURN
@@ -188,6 +200,9 @@ def run_day(
                 and event.after > start.by_station[event.station_no].capacity
             ):
                 overflow_returns["retry" if event.retry else "first"] += 1
+            # 이월 도착의 재고·초과 반납·지급은 실제 거래일에 반영하되 첫 시도는 전날 마감했다.
+            if event.carried_over:
+                continue
             if include_stations and event.kind is not EventKind.TRUCK:
                 key = event.kind.name.lower() + ("_retry" if event.retry else "")
                 row = attempts[event.station_no]

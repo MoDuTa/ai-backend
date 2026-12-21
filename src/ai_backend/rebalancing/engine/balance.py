@@ -213,7 +213,11 @@ class Fleet:
         if isinstance(event, Trip):
             if arrival is not None:
                 result = replace(
-                    result, retry=arrival.retry, diverted=not arrival.retry
+                    result,
+                    retry=arrival.retry,
+                    diverted=not arrival.retry,
+                    carried_over=not arrival.retry
+                    and arrival.at.date() < result.at.date(),
                 )
             if kind is EventKind.RETURN and (
                 event.origin not in self.external or arrival is not None

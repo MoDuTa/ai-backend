@@ -79,6 +79,7 @@ class EventResult:
     outcome: Outcome
     retry: bool = False
     diverted: bool = False  # 마일리지 제안을 수락하고 이동한 뒤의 첫 거래
+    carried_over: bool = False  # 전날 미완료로 이미 평가한 최초 우회 요청의 실제 도착
 
 
 class EventQueue:
