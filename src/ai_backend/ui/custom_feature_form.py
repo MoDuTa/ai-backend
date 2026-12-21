@@ -1,7 +1,7 @@
 """Build a feature recipe from the tables selected in a data catalog entry."""
 
 from collections.abc import Awaitable, Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import duckdb
 from nicegui import run, ui
@@ -12,7 +12,25 @@ from ai_backend.features.custom_features import (
     shared_columns,
     source_format,
 )
-from ai_backend.features.regions import REGION_LABELS
+from ai_backend.features.regions import REGION_LABELS, is_regional_source
+from ai_backend.features.sharing_policy import restricted_file
+from ai_backend.storage.filesystem import FileStore
+
+
+def _checked_columns(root: Path, region: str, paths: tuple[Path, ...]) -> tuple[str, ...]:
+    """목록 캐시가 만들어진 후 폴더 연결이나 파일이 바뀌었을 수 있다."""
+    store = FileStore(root)
+    for path in paths:
+        checked = store.checked(path)
+        relative = PurePosixPath(*checked.relative_to(root).parts)
+        if (
+            not is_regional_source(relative, region)
+            or restricted_file(relative)
+            or not source_format(checked)
+            or not checked.is_file()
+        ):
+            raise ValueError("선택한 지역의 원본·정제 파일을 다시 확인하세요.")
+    return shared_columns(paths)
 
 
 def custom_feature_button(
@@ -132,7 +150,7 @@ def custom_feature_button(
                 return
             feedback.set_text("공통 열을 읽는 중…")
             try:
-                names = list(await run.io_bound(shared_columns, paths))
+                names = list(await run.io_bound(_checked_columns, root, region, paths))
             except (OSError, ValueError, duckdb.Error) as exc:
                 if request == current:
                     feedback.set_text(f"파일의 열을 읽을 수 없습니다. {exc}")

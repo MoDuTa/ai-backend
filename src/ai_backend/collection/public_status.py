@@ -71,10 +71,15 @@ def public_run(record, kind, day, *, published=False):
                 "recent_rows",
                 "backfill_files",
                 "backfill_rows",
+                "invalid_rows",
+                "duplicate_rows",
+                "return_conflicts",
+                "total_changes",
+                "quality_unavailable",
                 "deferred",
             ):
                 value = counts.get(key)
-                if key == "deferred" and isinstance(value, list):
+                if key in ("deferred", "quality_unavailable") and isinstance(value, list):
                     value = len(value)
                 if type(value) is int and value >= 0:
                     summary[key] = value

@@ -5,14 +5,16 @@ import csv
 import gzip
 import io
 import json
-import os
 import re
 import xml.etree.ElementTree as ET
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
+from threading import Lock
+from time import monotonic
 from zipfile import ZipFile
 
 import pyarrow.compute as pc
@@ -20,9 +22,18 @@ import pyarrow.parquet as pq
 from openpyxl import load_workbook
 
 from ai_backend.core.paths import RegionPaths
-from ai_backend.features.custom_features import CUSTOM_KEY, custom_labels
-from ai_backend.features.drive_catalog import Catalog, allowed_path, read_catalog
-from ai_backend.features.monthly_quality import read_report
+from ai_backend.features.catalog_index import FileIndex
+from ai_backend.features.custom_features import (
+    CUSTOM_KEY,
+    CustomFeature,
+    load_custom_features,
+)
+from ai_backend.features.drive_catalog import (
+    Catalog,
+    CatalogDefinitions,
+    read_catalog,
+)
+from ai_backend.features.monthly_quality import read_report, read_report_strict
 from ai_backend.features.profile_versions import (
     LEGACY_ESTIMATED_SUFFIX,
     POLICY_LABELS,
@@ -30,13 +41,8 @@ from ai_backend.features.profile_versions import (
 )
 from ai_backend.features.regions import (
     DAEJEON,
-    NATIONWIDE,
-    NON_DATA_DIRS,
     SEOUL,
     artifact_region,
-    catalog_roots,
-    is_regional_source,
-    region_root,
     regional_output,
     shared_artifact_dir,
 )
@@ -46,11 +52,11 @@ from ai_backend.features.registry import (
     FEATURE_LABELS,
     Source,
 )
-from ai_backend.features.sharing_policy import restricted_file
 from ai_backend.preprocessing.inventory_hourly import (
     SOURCE_COLUMNS as INVENTORY_COLUMNS,
 )
-from ai_backend.preprocessing.station_event_map import input_events, iso_day
+from ai_backend.preprocessing.station_event_map import iso_day, parse_events
+from ai_backend.storage.filesystem import CheckedFile
 from ai_backend.storage.inputs import input_key
 from ai_backend.training.prediction_horizons import (
     DEFAULT_HORIZON,
@@ -71,9 +77,6 @@ class CatalogEntry:
     registered: bool = True
     source_url: str = ""
     metadata_only: bool = False
-
-
-SUPPORTED_SUFFIXES = {".zip", ".csv", ".parquet", ".xlsx", ".json", ".gz", ".xml"}
 
 
 def file_period(path: Path) -> tuple[date, date] | None:
@@ -127,23 +130,14 @@ def file_period(path: Path) -> tuple[date, date] | None:
     return None
 
 
-def _inventory_period(files: tuple[Path, ...], coverage: str) -> str:
+def _inventory_period(files: tuple[Path, ...], coverage: str, snapshots) -> str:
     spans = set()
     if coverage == "observed-hours":
-        # 같은 표의 CSV와 Parquet 중 시각 열만 읽을 수 있는 Parquet을 우선합니다.
-        parquet_files = tuple(path for path in files if path.suffix == ".parquet")
-        if not parquet_files:
-            for path in files:
-                with path.open(encoding="utf-8-sig", newline="") as stream:
-                    unique = {row["observed_at_kst"] for row in csv.DictReader(stream)}
-                for value in unique:
-                    hour = datetime.fromisoformat(value)
-                    spans.add((hour, hour))
-        files = parquet_files
+        # 동일한 표가 두 형식으로 있으면 시각 열만 읽는 Parquet을 우선한다.
+        files = tuple(path for path in files if path.suffix == ".parquet") or files
     for path in files:
         if coverage == "observed-hours":
-            column = pq.read_table(path, columns=["observed_at_kst"]).column(0)
-            spans.update((hour, hour) for hour in pc.unique(column).to_pylist())
+            spans.update(_file_spans(snapshots[path], coverage))
         elif path.suffix == ".csv":
             match = re.fullmatch(
                 r"seoul_bike_inventory_hourly_(\d{10})_(\d{10})", path.stem
@@ -177,27 +171,73 @@ def _date_span(value):
     return day, day
 
 
-def _column_periods(files, coverage):
-    kind, column = coverage.split(":", 1)
+def _period_window() -> int:
+    return int(monotonic() // 300)
+
+
+def _file_spans(snapshot: CheckedFile, coverage: str):
+    return _cached_spans(snapshot, coverage, _period_window())
+
+
+@lru_cache(maxsize=2048)
+def _cached_spans(snapshot: CheckedFile, coverage: str, window: int):
+    """완전히 읽고 판본을 재확인한 기간만 최대 5분간 재사용한다."""
+    with snapshot.open() as stream:
+        return _read_spans(stream, snapshot.path.suffix, coverage)
+
+
+def _read_spans(stream, suffix, coverage):
+    if coverage == "observed-hours":
+        if suffix == ".parquet":
+            column = pq.read_table(stream, columns=["observed_at_kst"]).column(0)
+            hours = pc.unique(column).to_pylist()
+        else:
+            with io.TextIOWrapper(stream, encoding="utf-8-sig", newline="") as text:
+                values = {row["observed_at_kst"] for row in csv.DictReader(text)}
+            hours = [datetime.fromisoformat(value) for value in values]
+        # 중간에 수집이 끊긴 시각을 구분한다.
+        return tuple((hour, hour) for hour in hours)
+
     values = set()
-    for path in files:
+    if coverage == "metro-event-start":
+        for _, node in ET.iterparse(stream):
+            if node.tag == "item":
+                values.add(node.findtext("SDate"))
+                node.clear()
+    elif coverage == "event-start":
+        values.update(iso_day(row["시작일"]) for row in parse_events(stream.read()))
+    elif coverage == "publication":
+        with io.TextIOWrapper(stream, encoding="utf-8-sig", newline="") as text:
+            values.update(date.fromisoformat(row["portal_modified_date"]) for row in csv.DictReader(text))
+    else:
+        kind, column = coverage.split(":", 1)
         if kind in {"csv-dates", "csv-dates-cp949"}:
             encoding = "cp949" if kind == "csv-dates-cp949" else "utf-8-sig"
-            with path.open(encoding=encoding, newline="") as stream:
+            with io.TextIOWrapper(stream, encoding=encoding, newline="") as text:
                 fields = column.split(",")
-                values.update(
-                    row[key] for row in csv.DictReader(stream) for key in fields
-                )
+                values.update(row[key] for row in csv.DictReader(text) for key in fields)
         else:
-            # 월별 수십만 행을 읽지 않고 Parquet 행 그룹의 최솟값·최댓값만 조회한다.
-            with pq.ParquetFile(path) as pf:
+            with pq.ParquetFile(stream) as pf:
                 index = pf.schema.names.index(column)
                 for i in range(pf.num_row_groups):
                     stats = pf.metadata.row_group(i).column(index).statistics
                     if stats is None or not stats.has_min_max:
-                        return []
+                        return None
                     values.update((stats.min, stats.max))
-    return [span for value in values if (span := _date_span(value))]
+    spans = [span for value in values if (span := _date_span(value))]
+    if not spans:
+        return ()
+    return ((min(start for start, _ in spans), max(end for _, end in spans)),)
+
+
+def _column_periods(snapshots, coverage):
+    periods = []
+    for snapshot in snapshots:
+        spans = _file_spans(snapshot, coverage)
+        if spans is None:  # 일부 Parquet의 통계가 없으면 전체 기간을 단정하지 않는다.
+            return []
+        periods.extend(spans)
+    return periods
 
 
 def _catalog_glob(pattern: str) -> str:
@@ -206,32 +246,25 @@ def _catalog_glob(pattern: str) -> str:
 
 
 def _source_entry(
-    root: Path, source_id: str, source: Source, region=SEOUL, *, layout=None
+    root: Path, source_id: str, source: Source, region=SEOUL, *, layout=None, index=None
 ) -> CatalogEntry:
+    if index is None:
+        index = FileIndex.scan(root, region)
     matches = set()
-    boundary = root.resolve()
     for pattern in (source.pattern, *source.additional_patterns):
         key = input_key(root, _catalog_glob(pattern), layout=layout)
-        for path in root.glob(key.as_posix()):
-            resolved = path.resolve()
-            if not resolved.is_relative_to(boundary):
-                continue
-            relative = PurePosixPath(resolved.relative_to(boundary).as_posix())
-            if (
-                allowed_path(relative, region)
-                and not restricted_file(relative)
-                and not restricted_file(path.relative_to(root))
-                and path.suffix.lower() in SUPPORTED_SUFFIXES
-                and path.is_file()
-            ):
-                matches.add(path)
-    files = tuple(sorted(matches))
+        matches.update(index.registered_files(root, region, key))
+    column_dates = source.coverage.startswith(
+        ("csv-dates:", "csv-dates-cp949:", "parquet-dates:")
+    ) or source.coverage in {"metro-event-start", "event-start", "publication"}
+    # 파일명으로 기간을 알 수 있는 자료는 추가 메타데이터 조회를 피한다.
+    snapshots = {} if column_dates or source.coverage == "observed-hours" else None
+    files = tuple(sorted(index.checked_files(root, matches, snapshots)))
     period_label = "기간 확인 불가" if files else "파일 없음"
     try:
-        if source.coverage.startswith(
-            ("csv-dates:", "csv-dates-cp949:", "parquet-dates:")
-        ):
-            periods = _column_periods(files, source.coverage)
+        if column_dates:
+            selected = files[:1] if source.coverage == "publication" else files
+            periods = _column_periods([snapshots[p] for p in selected], source.coverage)
         elif source.coverage == "static":
             if files:
                 period_label = "공간 기준표"
@@ -241,22 +274,21 @@ def _source_entry(
             manifest = (
                 root / "regions/daejeon/processed/bike/rental_10min/manifest.json"
             )
-            members = read_report(manifest).get("sources", {})
+            report = read_report_strict(
+                CheckedFile.capture(manifest, index.boundary / manifest.relative_to(root))
+            ) if files else {}
+            members = report.get("sources", {})
+            if not isinstance(members, dict) or any(
+                not isinstance(item, dict) or not isinstance(item.get("archive"), str)
+                for item in members.values()
+            ):
+                raise ValueError("대전 대여이력 원본 명세를 확인하세요.")
             archives = {path.name for path in files}
             periods = [
                 _date_span(month)
                 for month, member in members.items()
                 if member["archive"] in archives and MONTH_PATTERN.fullmatch(month)
             ]
-        elif source.coverage == "metro-event-start":
-            periods = []
-            for path in files:
-                with path.open("rb") as stream:
-                    for _, node in ET.iterparse(stream):
-                        if node.tag == "item":
-                            if span := _date_span(node.findtext("SDate")):
-                                periods.append(span)
-                            node.clear()
         elif source.coverage == "snapshot-folder":
             periods = [
                 span
@@ -274,22 +306,8 @@ def _source_entry(
                 if (span := _date_span(f"{path.parent.parent.name}-{path.parent.name}"))
             ]
         elif source.coverage in {"recent-inventory-files", "observed-hours"} and files:
-            period_label = _inventory_period(files, source.coverage) or period_label
+            period_label = _inventory_period(files, source.coverage, snapshots) or period_label
             periods = []
-        elif source.coverage == "publication" and files:
-            with files[0].open(encoding="utf-8-sig", newline="") as stream:
-                days = {
-                    date.fromisoformat(row["portal_modified_date"])
-                    for row in csv.DictReader(stream)
-                }
-                periods = [(day, day) for day in days]
-        elif source.coverage == "event-start":
-            periods = [
-                (day, day)
-                for path in files
-                for row in input_events(path)
-                if (day := iso_day(row["시작일"]))
-            ]
         elif source.coverage in {"annual", "weather-folders"}:
             years = {
                 int(path.parent.name)
@@ -318,7 +336,8 @@ def _source_entry(
             periods = [
                 period for path in files if (period := file_period(path)) is not None
             ]
-    except (OSError, ValueError, KeyError, csv.Error, ET.ParseError):
+    except (OSError, ValueError, TypeError, KeyError, csv.Error, ET.ParseError):
+        index.incomplete = True
         periods = []
     if periods:
         period_label = (
@@ -336,59 +355,20 @@ def _source_entry(
 
 
 def discovered_entries(
-    root: Path, known: set[Path], region: str = SEOUL
+    root: Path, known: set[Path], region: str = SEOUL, *, index=None
 ) -> list[CatalogEntry]:
     groups = defaultdict(list)
-    area = region_root(root, region)
-    root_path = root.resolve()
-    for base_kind, base in catalog_roots(root, region):
-        if not base.is_dir():
-            continue
-        boundary = area.resolve() if base == area else root_path
-        if not base.resolve().is_relative_to(boundary):
-            continue
-        for directory, subdirectories, names in os.walk(base):
-            folder = Path(directory)
-            if not folder.resolve().is_relative_to(boundary):
-                subdirectories.clear()
-                continue
-            subdirectories[:] = [
-                name
-                for name in subdirectories
-                if not name.startswith(".")
-                and not (folder == area and name in NON_DATA_DIRS)
-                and not (base == root / "raw" and folder / name == root / NATIONWIDE)
-            ]
-            if restricted_file(folder.resolve().relative_to(root_path)):
-                subdirectories.clear()
-                continue
-            parts = folder.relative_to(root).parts
-            kind = (
-                "정제" if parts[:3] == ("regions", region, "processed") else base_kind
-            )
-            group = folder
-            if re.fullmatch(r"0[1-9]|1[0-2]", group.name) and re.fullmatch(
-                r"20\d{2}", group.parent.name
-            ):
-                group = group.parent.parent
-            elif re.fullmatch(r"20\d{2}", group.name) or MONTH_PATTERN.fullmatch(
-                group.name
-            ):
-                group = group.parent
-            for name in names:
-                path = folder / name
-                if restricted_file(path.relative_to(root)):
-                    continue
-                if (
-                    path in known
-                    or path.suffix.lower() not in SUPPORTED_SUFFIXES
-                    or name.startswith(".")
-                    or name in {"manifest.json", "quality.json"}
-                    or path.is_symlink()
-                    or not is_regional_source(PurePosixPath(*parts, name), region)
-                ):
-                    continue
-                groups[(group.relative_to(root).as_posix(), kind)].append(path)
+    if index is None:
+        index = FileIndex.scan(root, region)
+    for path, kind in index.unregistered(root, known):
+        group = path.parent
+        if re.fullmatch(r"0[1-9]|1[0-2]", group.name) and re.fullmatch(
+            r"20\d{2}", group.parent.name
+        ):
+            group = group.parent.parent
+        elif re.fullmatch(r"20\d{2}", group.name) or MONTH_PATTERN.fullmatch(group.name):
+            group = group.parent
+        groups[(group.relative_to(root).as_posix(), kind)].append(path)
     return [
         CatalogEntry(
             folder,
@@ -575,12 +555,12 @@ def output_profiles(
     return profiles
 
 
-def _daejeon_long_targets(root, catalog, horizon, known):
+def _daejeon_long_targets(root, catalog, horizon, known, index, layout):
     """월마다 실제 사용하는 증강 기준과 사전 생성 정답을 구분한다."""
     from ai_backend.features.daejeon_monthly import (
         augmentation_available,
-        manifest,
         mapping,
+        rekey_manifest,
         source_path,
     )
 
@@ -592,9 +572,12 @@ def _daejeon_long_targets(root, catalog, horizon, known):
         name=f"{source.name} · 120분 사전 생성",
         description="기록 기반 A의 0~30분, 30~60분, 60~120분 정답입니다.",
     )
-    base = _source_entry(root, "targets", source, DAEJEON)
-    corrected = _source_entry(root, "id_targets", catalog.sources["id_targets"], DAEJEON)
-    prebuilt = _source_entry(root, "targets", long, DAEJEON)
+    def entry_for(key, spec):
+        return _source_entry(root, key, spec, DAEJEON, index=index, layout=layout)
+
+    base = entry_for("targets", source)
+    corrected = entry_for("id_targets", catalog.sources["id_targets"])
+    prebuilt = entry_for("targets", long)
     for entry in (base, corrected, prebuilt):
         known.update(entry.files)
     # 카탈로그에 추가한 다른 위치의 표는 표시하되 고정된 보정본과 결합하지 않는다.
@@ -625,8 +608,11 @@ def _daejeon_long_targets(root, catalog, horizon, known):
         return [prebuilt, *other_entries]
     release = identity.parent.parent / "station_rekey_v1"
     try:
-        outputs = mapping(manifest(release / "manifest.json"), "outputs")
+        _, report = rekey_manifest(root, release / "manifest.json", boundary=index.boundary)
+        outputs = mapping(report, "outputs")
     except (OSError, ValueError, KeyError):
+        # 보정본을 판별하지 못한 임시 목록을 다른 화면의 월 선택에 쓰지 않는다.
+        index.incomplete = True
         outputs = {}
     candidates = {p.parent.name: p for p in originals
                   if p.relative_to(release.parent).as_posix() not in outputs}
@@ -637,10 +623,11 @@ def _daejeon_long_targets(root, catalog, horizon, known):
         if not MONTH_PATTERN.fullmatch(month):
             continue
         try:
-            if augmentation_available(root, month, path):
+            if augmentation_available(root, month, path, boundary=index.boundary):
                 active[month] = path
         except (OSError, ValueError, TypeError, KeyError):
-            # 목록 조회는 다른 월까지 중단하지 않는다. 생성기는 손상된 명세를 거부한다.
+            # 나머지 월과 사전 생성본은 보여 주고 다음 조회에서 명세를 다시 읽는다.
+            index.incomplete = True
             continue
     if not active:
         return [prebuilt, *other_entries]
@@ -659,60 +646,127 @@ def _daejeon_long_targets(root, catalog, horizon, known):
     return [*entries, *other_entries]
 
 
+def _source_entries(drive_root: Path, catalog: Catalog, horizon: PredictionHorizon):
+    region = catalog.region
+    entries = []
+    index = FileIndex.scan(drive_root, region)
+    layout = RegionPaths(drive_root)
+    known = set()
+    for source_id, source in catalog.sources.items():
+        if region == DAEJEON and horizon.max_minutes == 120 and source_id in ("targets", "id_targets"):
+            if source_id == "targets":
+                entries.extend(_daejeon_long_targets(drive_root, catalog, horizon, known, index, layout))
+            continue
+        if (
+            region == DAEJEON
+            and source_id == "targets"
+            and horizon != DEFAULT_HORIZON
+            and not (drive_root / catalog.sources["station_identity"].pattern).is_file()
+        ):
+            version = PurePosixPath(source.pattern).parent.parent
+            source = replace(
+                source,
+                pattern=str(
+                    version.with_name(f"{version.name}_{horizon.storage_key}")
+                    / PurePosixPath(source.pattern).relative_to(version)
+                ),
+            )
+        entries.append(
+            _source_entry(drive_root, source_id, source, region, layout=layout, index=index)
+        )
+    if catalog.dem:
+        entries.append(
+            CatalogEntry(
+                catalog.dem["name"],
+                "로컬 전용",
+                catalog.dem["description"],
+                "",
+                (),
+                selection_key="metadata:dem",
+                metadata_only=True,
+            )
+        )
+    known.update(p for entry in entries for p in entry.files)
+    for pattern in catalog.metadata_patterns:
+        key = input_key(drive_root, _catalog_glob(pattern), layout=layout)
+        known.update(index.match(key))
+    entries.extend(discovered_entries(drive_root, known, region, index=index))
+    return entries, index
+
+
+@dataclass
+class _SourceSlot:
+    lock: Lock = field(default_factory=Lock)
+    version: tuple | None = None
+    scanned: float = 0
+    entries: tuple[CatalogEntry, ...] = ()
+
+
+@lru_cache(maxsize=8)
+def _source_slot(root: Path, region: str) -> _SourceSlot:
+    # Drive와 지역별로 잠금을 나눠 동시 접속 시 같은 폴더를 거듭 읽지 않는다.
+    return _SourceSlot()
+
+
+@dataclass
+class CatalogLookup:
+    """화면 전용. 월별 생성과 게시에 필요한 입력 판정에는 사용하지 않는다."""
+
+    refresh: bool = False
+    reused: bool = False
+    unreadable_dirs: set[Path] = field(default_factory=set, init=False)
+
+    def sources(self, root: Path, catalog: Catalog, horizon: PredictionHorizon):
+        slot = _source_slot(root, catalog.region)
+        with slot.lock:
+            # 기간 캐시의 구간이 끝나면 목록에 포함된 이전 표시값도 함께 만료한다.
+            version = (catalog.digest, horizon.max_minutes, _period_window())
+            self.unreadable_dirs = set()
+            self.reused = (
+                not self.refresh
+                and slot.version == version
+                and monotonic() - slot.scanned < 60
+            )
+            if not self.reused:
+                slot.version = None  # 재조회가 실패하면 이전 결과를 성공으로 표시하지 않는다.
+                entries, index = _source_entries(root, catalog, horizon)
+                self.unreadable_dirs = index.unreadable_dirs
+                if self.unreadable_dirs or index.incomplete:
+                    return entries
+                slot.entries = tuple(entries)
+                slot.scanned = monotonic()
+                slot.version = version
+            # 호출자가 뒤에 붙일 학습셋은 매번 실제 게시 상태를 확인한다.
+            return list(slot.entries)
+
+
 def list_datasets(
     drive_root: Path | None,
     output_dir: Path,
     *,
     region: str = SEOUL,
     catalog: Catalog | None = None,
+    recipes: dict[str, CustomFeature] | None = None,
+    lookup: CatalogLookup | None = None,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> list[CatalogEntry]:
     output_dir = horizon.dataset_root(output_dir)
     catalog = catalog or read_catalog(drive_root, region)
+    if catalog.region != region:
+        raise ValueError("선택한 지역과 카탈로그 지역이 다릅니다.")
+    if recipes is None:
+        recipes = load_custom_features(drive_root, region=region)
+    if any(recipe.region != region for recipe in recipes.values()):
+        raise ValueError("선택한 지역과 사용자 피처 지역이 다릅니다.")
     entries = []
     if drive_root is not None:
         if not drive_root.is_dir():
             raise FileNotFoundError(f"Drive 폴더를 찾을 수 없습니다. {drive_root}")
-        layout = RegionPaths(drive_root)
-        known = set()
-        for source_id, source in catalog.sources.items():
-            if region == DAEJEON and horizon.max_minutes == 120 and source_id in ("targets", "id_targets"):
-                if source_id == "targets":
-                    entries.extend(_daejeon_long_targets(drive_root, catalog, horizon, known))
-                continue
-            if (
-                region == DAEJEON
-                and source_id == "targets"
-                and horizon != DEFAULT_HORIZON
-                and not (drive_root / catalog.sources["station_identity"].pattern).is_file()
-            ):
-                version = PurePosixPath(source.pattern).parent.parent
-                source = replace(
-                    source,
-                    pattern=str(
-                        version.with_name(f"{version.name}_{horizon.storage_key}")
-                        / PurePosixPath(source.pattern).relative_to(version)
-                    ),
-                )
-            entries.append(_source_entry(drive_root, source_id, source, region, layout=layout))
-        if catalog.dem:
-            entries.append(
-                CatalogEntry(
-                    catalog.dem["name"],
-                    "로컬 전용",
-                    catalog.dem["description"],
-                    "",
-                    (),
-                    selection_key="metadata:dem",
-                    metadata_only=True,
-                )
-            )
-        known.update(p for entry in entries for p in entry.files)
-        for pattern in catalog.metadata_patterns:
-            key = input_key(drive_root, _catalog_glob(pattern), layout=layout)
-            known.update(drive_root.glob(key.as_posix()))
-        entries.extend(discovered_entries(drive_root, known, region))
-    labels = catalog.labels() | custom_labels(drive_root, region=region)
+        if lookup is None:
+            entries, _ = _source_entries(drive_root, catalog, horizon)
+        else:
+            entries = lookup.sources(drive_root, catalog, horizon)
+    labels = CatalogDefinitions(catalog, recipes).labels()
     if region == DAEJEON:
         labels = DAEJEON_LABELS | labels
     if region not in (SEOUL, DAEJEON):

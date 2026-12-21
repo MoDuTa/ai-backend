@@ -20,10 +20,12 @@ from ai_backend.features.registry import (
     GROUP_OUTPUT_COLUMNS,
     NEIGHBOR_GROUPS,
 )
+from ai_backend.features.sharing_policy import restricted_file
 from ai_backend.preprocessing.daejeon_dc_mapping import BASIS, CASE, MIN_HOURS
 from ai_backend.preprocessing.daejeon_srtm import STATION_META, STATIONS
 from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.seoul_srtm import PRODUCT, RAW
+from ai_backend.storage.filesystem import CheckedFile, FileStore
 from ai_backend.storage.inputs import input_path
 from ai_backend.training.build_targets import RECORDED_TARGET_BASIS
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
@@ -34,10 +36,10 @@ def source_path(root, key, month):
     return input_path(root, pattern.replace("????-??", month).format(month=month))
 
 
-def manifest(path):
+def manifest(path, *, snapshot=None):
     if (path.parent / PENDING).exists():
         raise ValueError("대전 정제 결과를 게시 중입니다. 완료 후 다시 확인하세요.")
-    info = read_report(path, preserve_io=True)
+    info = read_report(snapshot or path, preserve_io=True)
     if info.get("region") != DAEJEON:
         raise ValueError(
             f"대전 자료의 지역과 manifest를 확인하세요. {path.parent.name}"
@@ -52,6 +54,24 @@ def mapping(record, key):
     raise ValueError(f"대전 manifest의 {key} 항목을 확인하세요.")
 
 
+def rekey_manifest(root, release, *, boundary=None):
+    """보정 명세 파일만 Drive 내부 연결을 허용하고 검증한 실제 판본을 후속 단계에 넘긴다."""
+    boundary = boundary or root.resolve(strict=True)
+    if release.parent.resolve(strict=True) != boundary / release.parent.relative_to(root):
+        raise ValueError("대전 보정 폴더에 연결 경로를 사용할 수 없습니다.")
+    resolved = release.resolve(strict=True)
+    if not resolved.is_relative_to(boundary) or restricted_file(resolved.relative_to(boundary)):
+        raise ValueError("대전 보정 명세는 공유 가능한 Drive 내부 파일이어야 합니다.")
+    source = root / resolved.relative_to(boundary)
+    snapshot = CheckedFile.capture(source, resolved)
+    if (release.parent / PENDING).exists():
+        raise ValueError("대전 보정 결과를 게시 중입니다. 완료 후 다시 확인하세요.")
+    report = manifest(source, snapshot=snapshot)
+    if release.resolve(strict=True) != resolved:
+        raise ValueError("조회 도중 대전 보정 명세의 연결 대상이 변경됐습니다.")
+    return source, report
+
+
 def identity_version(root, month, station_meta, station_info):
     table = source_path(root, "station_identity", month)
     receipt = table.with_name("manifest.json")
@@ -59,27 +79,33 @@ def identity_version(root, month, station_meta, station_info):
     # 두 폴더가 모두 없는 이전 자료만 종전 방식으로 사용할 수 있다.
     if not table.parent.exists() and not release.parent.exists():
         return (), {}
-    return (table, receipt, release), validate_identity(
-        table, receipt, release, month, station_meta, station_info
+    source, report = rekey_manifest(root, release)
+    return (table, receipt, source), validate_identity(
+        table, receipt, report, month, station_meta, station_info
     )
 
 
 def identity_snapshot(paths, hashes, scratch, month, station_meta):
-    copies = []
-    for source, expected in zip(paths, hashes, strict=True):
-        copy = scratch / source.parent.name / source.name
+    # 연결된 명세가 다른 폴더나 이름을 써도 임시 사본은 보정본 전용 경로에 둔다.
+    table, receipt, _ = paths
+    copies = (
+        scratch / table.parent.name / table.name,
+        scratch / receipt.parent.name / receipt.name,
+        scratch / "station_rekey_v1/manifest.json",
+    )
+    for source, expected, copy in zip(paths, hashes, copies, strict=True):
         copy.parent.mkdir(exist_ok=True)
         shutil.copyfile(source, copy)
         if checksum(copy) != expected:
             raise ValueError("대전 내부 ID 입력이 생성 중 변경됐습니다.")
-        copies.append(copy)
-    validate_identity(*copies, month, station_meta, manifest(station_meta))
-    return tuple(copies)
+    validate_identity(
+        copies[0], copies[1], manifest(copies[2]), month, station_meta, manifest(station_meta)
+    )
+    return copies
 
 
-def validate_identity(table, receipt, release, month, station_meta, station_info):
+def validate_identity(table, receipt, report, month, station_meta, station_info):
     info = manifest(receipt)
-    report = manifest(release)
     digest = checksum(table)
     if (
         report.get("version") != "station_rekey_v1"
@@ -98,7 +124,8 @@ def validate_identity(table, receipt, release, month, station_meta, station_info
 def corrected(path, version, outputs):
     if not version:
         return path
-    folder = version[-1].parent
+    # 보정 표의 위치는 명세의 연결 대상과 무관하게 내부 ID 표를 기준으로 정한다.
+    folder = version[0].parent.parent / "station_rekey_v1"
     relative = path.relative_to(folder.parent)
     if relative.as_posix() not in outputs:
         return path
@@ -155,17 +182,24 @@ def recorded_months(period, last):
     return (period,)
 
 
-def augmentation_available(root, month, base):
+def augmentation_available(root, month, base, *, boundary=None):
     """60분 정답과 월 경계까지 필요한 실적이 모두 있어야 증강할 수 있다."""
     import pandas as pd
 
     if not base.is_file() or not base.with_name("manifest.json").is_file():
         return False
     path = source_path(root, "rentals", month)
-    receipt = path.with_name("manifest.json")
+    receipt = FileStore(root).checked(
+        path.with_name("manifest.json"),
+        f"대전 {month} 10분 실적 명세에 연결 경로를 사용할 수 없습니다. "
+        "rental_10min 경로에 실제 폴더를 사용하고 실적과 같은 판본의 "
+        "manifest.json을 실제 파일로 복원한 뒤 다시 시도하세요.",
+    )
     if not path.is_file() or not receipt.is_file():
         return False
-    first, last = map(pd.Period, manifest(receipt)["range"])
+    expected = (boundary or root.resolve(strict=True)) / receipt.relative_to(root)
+    snapshot = CheckedFile.capture(receipt, expected)
+    first, last = map(pd.Period, manifest(receipt, snapshot=snapshot)["range"])
     period = pd.Period(month)
     return first < period <= last and all(
         path.with_name(f"{m}.parquet").is_file() for m in recorded_months(period, last)
@@ -200,7 +234,7 @@ def discover(
         # 보정 대상으로 지정된 달은 보정본이 없을 때 원래 번호의 정답을 대신 쓰지 않는다.
         base = targets
         if target_mode != "prebuilt" and version:
-            if targets.relative_to(version[-1].parent.parent).as_posix() in outputs:
+            if targets.relative_to(version[0].parent.parent).as_posix() in outputs:
                 base = source_path(root, "id_targets", month)
             try:
                 extended = augmentation_available(root, month, base)

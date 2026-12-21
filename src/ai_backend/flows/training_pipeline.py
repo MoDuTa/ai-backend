@@ -56,7 +56,7 @@ from ai_backend.flows.workflow_state import (
 )
 from ai_backend.local_job import WorkflowStopped, local_job
 from ai_backend.preprocessing.output_lock import output_lock
-from ai_backend.storage.inputs import input_path
+from ai_backend.storage.inputs import comparable_sources, input_path
 from ai_backend.training import daejeon_policy
 from ai_backend.training.evaluate_model_c import (
     restore_catboost,
@@ -199,7 +199,10 @@ def _recorded_source_versions(
         if name in recorded:
             return None
         recorded[name] = item.get("sha256")
-    return recorded
+    try:
+        return comparable_sources(recorded)
+    except ValueError:
+        return None
 
 
 def matching_sources(request: WorkflowRequest, month: str, manifest: dict) -> None:
