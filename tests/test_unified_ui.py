@@ -90,17 +90,31 @@ def test_dashboard_common(city, monthly, tmp_path):
     asyncio.run(exercise())
 
 
-def test_range_build_and_publish(tmp_path):
+@pytest.mark.parametrize("city", ["seoul", "daejeon"])
+def test_range_build_and_publish(tmp_path, city, request):
+    import json
+
+    from ai_backend.features.daejeon_monthly import source_path
+    from ai_backend.features.dataset_catalog import shared_training_dir
+    from ai_backend.features.regions import regional_output
     from ai_backend.ui.data_workspace import dataset_workspace
 
     drive = tmp_path / "drive"
-    write_fixture(drive)
-    write_rentals(drive, "2024-06")
+    if city == "daejeon":
+        drive = request.getfixturevalue("monthly").drive
+        first, last = "2025-06", "2025-07"
+        receipt = source_path(drive, "targets", first).with_name("manifest.json")
+        info = json.loads(receipt.read_bytes())
+        receipt.write_text(json.dumps({**info, "local_only": True}), encoding="utf8")
+    else:
+        first, last = "2024-05", "2024-06"
+        write_fixture(drive)
+        write_rentals(drive, last)
     output = tmp_path / "sets"
     finished = []
 
     def page():
-        region = ui.select({"seoul": "서울"}, value="seoul")
+        region = ui.select({"seoul": "서울", "daejeon": "대전"}, value=city)
         dataset_workspace(drive, output, region, finished.append, lambda *_: None)
 
     async def exercise():
@@ -117,8 +131,8 @@ def test_range_build_and_publish(tmp_path):
             await user.should_see(marker="dataset-check")
             set_field("unified", True)
             for key in ("start", "end"):
-                set_field(f"train-{key}", "2024-05")
-                set_field(f"validation-{key}", "2024-06")
+                set_field(f"train-{key}", first)
+                set_field(f"validation-{key}", last)
             user.find(marker="dataset-check").click()
             await user.should_see("월별 입력 준비 상태", retries=150)
             user.find(kind=ui.button, content="선택 기간 데이터셋 생성").click()
@@ -129,9 +143,17 @@ def test_range_build_and_publish(tmp_path):
                 await asyncio.sleep(0.1)
             [profile] = finished
             assert profile.startswith("features-unified2-")
-            for month in ("2024-05", "2024-06"):
-                for root in (output, drive / "training_sets"):
-                    assert (root / profile / month / "quality.json").is_file()
+            shared = shared_training_dir(drive, city) / profile
+            for month in (first, last):
+                assert (
+                    regional_output(output, city) / profile / month / "quality.json"
+                ).is_file()
+            assert (shared / last / "quality.json").is_file()
+            if city == "daejeon":
+                assert not (shared / first).exists()
+                assert user.notify.contains(f"{first} 로컬 전용 · Drive 공유 제외")
+            else:
+                assert (shared / first / "quality.json").is_file()
 
     asyncio.run(exercise())
 

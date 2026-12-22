@@ -45,6 +45,7 @@ from ai_backend.features.registry import (
     RECENT_GROUPS,
     RENTAL_COUNTS,
 )
+from ai_backend.features.sharing_policy import dataset_local_only
 from ai_backend.features.station_batches import BatchProgress
 from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
@@ -1348,6 +1349,11 @@ def dataset_workspace(
             if monthly.unified_revision:
                 meta = await run.io_bound(read_report, saved / "manifest.json")
                 details += " · 정답 " + " / ".join(meta["available_policies"])
+                if await run.io_bound(dataset_local_only, saved, meta):
+                    notice = f"{month} 로컬 전용 · Drive 공유 제외"
+                    build_detail.set_text(f"{details} · {notice}")
+                    ui.notify(notice)
+                    return True
                 for item in meta["target_files"].values():
                     if not item["ready"]:
                         details += f" · {month} {item['reason']}"

@@ -90,12 +90,14 @@ def build_estimated(scratch, features, info, quality, inputs, paths, sources, ho
     with duckdb.connect(config=monthly_config(scratch)) as db:
         if inputs.region == DAEJEON:
             temp = scratch / "v4-targets.parquet"
+            # 보충 기준본도 공유 제한 검사 대상이다. V4 계산용 목록만 분리한다.
+            policy_paths = paths
             if base := inputs.files.get("estimate_base"):
-                paths = paths[: -len(base)]
+                policy_paths = paths[: -len(base)]
                 if checksum(base[0]) != json.loads(base[1].read_bytes())["sha256"]:
                     raise ValueError("대전 보충 정답의 기록 판본이 다릅니다.")
                 inputs = replace(inputs, files={**inputs.files, "rentals": base})
-            write_augmented(db, inputs, paths, "B", temp, horizon=horizon)
+            write_augmented(db, inputs, policy_paths, "B", temp, horizon=horizon)
             if base:
                 # 사전 생성 A와 V4에서 기록으로 분류된 구간은 키와 값이 모두 같아야 한다.
                 conditions = []

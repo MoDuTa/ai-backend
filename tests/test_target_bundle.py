@@ -230,7 +230,8 @@ def test_policy_models(tmp_path, region, request, monkeypatch):
         assert estimates["C"].matrix > estimates["B"].matrix
 
 
-def test_prebuilt_120_append(monthly):
+@pytest.mark.parametrize("private_base", [False, True])
+def test_prebuilt_120_append(monthly, private_base):
     from test_daejeon_training import metadata
 
     from ai_backend.features.daejeon_monthly import source_path, target_path
@@ -265,6 +266,21 @@ def test_prebuilt_120_append(monthly):
     current = trips / f"{month}.parquet"
     payload = current.read_bytes()
     current.unlink()
+    if private_base:
+        plan.generate(month)
+        current.write_bytes(payload)
+        receipt = source_path(monthly.drive, "targets", month).with_name(
+            "manifest.json"
+        )
+        metadata(receipt, **json.loads(receipt.read_bytes()), local_only=True)
+        extra = replace(plan, target_policy="B")
+        extra.generate(month)
+        info = json.loads((extra.folder(month) / "manifest.json").read_bytes())
+        assert info["local_only"]
+        proof = extra.verify(month)
+        with pytest.raises(ValueError, match="로컬 전용"):
+            extra.publish(month, proof)
+        return
     append_and_check(
         plan,
         month,

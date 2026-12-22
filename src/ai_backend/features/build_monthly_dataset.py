@@ -466,7 +466,7 @@ def build_monthly_dataset(
         if key == "srtm_elevation" or key in inputs.custom
     )
     if common:
-        local_only = local_only or srtm_local_only(used)
+        local_only = local_only or srtm_local_only((*used, *estimates_paths))
     source_hashes = {s["path"]: s["sha256"] for s in sources}
     comparable = comparable_sources(source_hashes)
     validate_status_sources(status_files, source_hashes)
