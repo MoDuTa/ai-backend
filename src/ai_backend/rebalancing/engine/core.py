@@ -1,0 +1,468 @@
+"""10분 단위 서울 전역 정책 결정과 사건 실행. 외부 서비스나 파일 경로를 참조하지 않는다."""
+
+from collections import Counter
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from types import MappingProxyType
+from typing import Protocol
+
+from ..contracts import (
+    CityBudget,
+    DemandPredictor,
+    DispatchPolicy,
+    MileagePolicy,
+    NetworkSnapshot,
+    PolicyDecision,
+    PolicyInput,
+    StationAction,
+    TruckTask,
+)
+from ..contracts.state import PendingWork
+from .balance import BikeBalance, ConservationError, Fleet
+from .citizens import CitizenChoice, CitizenResponse, ReturnOption
+from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
+from .inventory import InventoryPlanner, RangeProvider
+from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
+from .network import EMPTY_WORK, Interval, ReturnLimit, with_work
+from .rewards import StepReward, score_interval
+
+STEP = timedelta(minutes=10)
+
+
+class VehicleOperations(Protocol):
+    """차량 상태와 경로 탐색은 엔진 밖에 두고 확정 사건만 시각순으로 처리한다."""
+
+    step_distance_m: Mapping[str, int]
+    new_assignments: tuple[TruckTask, ...]
+
+    def input_signature(self) -> dict: ...
+
+    def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
+
+    def dispatch(
+        self, decision: PolicyDecision, *, checked_at: datetime | None = None
+    ) -> Mapping[str, tuple[TruckTask, ...]]: ...
+    def start(self, queue: EventQueue, at: datetime, stop: datetime) -> None: ...
+    def complete(self, event: TruckCompletion, result: EventResult) -> None: ...
+    def finish(self, interval: Interval) -> None: ...
+
+
+def planning_period(at: datetime) -> datetime:
+    """서울 재고 기준을 새로 산출하는 2시간 구간의 시작."""
+    return at.replace(hour=at.hour // 2 * 2, minute=0, second=0, microsecond=0)
+
+
+@dataclass(frozen=True, slots=True)
+class StepPlan:
+    decision: PolicyDecision
+    by_center: Mapping[str, tuple[TruckTask, ...]]
+    new_assignments: tuple[TruckTask, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StepResult:
+    plan: StepPlan
+    events: tuple[EventResult, ...]
+    snapshot: NetworkSnapshot
+    balance: BikeBalance
+    reward: StepReward
+    choices: tuple[CitizenChoice, ...] = ()
+    payments: tuple[Payment, ...] = ()
+    completed_tasks: tuple[TruckTask, ...] = ()
+    closing_budget: CityBudget | None = None
+    midpoint_plan: StepPlan | None = None
+    midnight_pending: tuple[CitizenChoice, ...] = ()
+
+    @property
+    def new_assignments(self) -> tuple[TruckTask, ...]:
+        # 기존 방문이 중간 계획에도 남아 있어도 새로 배정된 작업만 한 번씩 센다.
+        if self.midpoint_plan is None:
+            return self.plan.new_assignments
+        return self.plan.new_assignments + self.midpoint_plan.new_assignments
+
+    @property
+    def approved_points(self) -> int:
+        return sum(payment.approved for payment in self.payments)
+
+
+class SimulationEngine:
+    """한 인스턴스는 한 시나리오만 실행한다. 입력 스냅샷과 운행은 재사용할 수 있다."""
+
+    def __init__(
+        self,
+        initial: NetworkSnapshot,
+        trips: Iterable[Trip],
+        *,
+        predictor: DemandPredictor | None = None,
+        safety_stock: int = 2,
+        spare_capacity: int = 2,
+        operating_ranges: RangeProvider | None = None,
+        policy: MileagePolicy | None = None,
+        dispatcher: DispatchPolicy | None = None,
+        vehicles: VehicleOperations | None = None,
+        carry_in: Iterable[Trip] = (),
+        external_stations: Iterable[str] = (),
+        return_options: Mapping[str, Iterable[ReturnOption]] | None = None,
+        offer_options: Mapping[str, Iterable[ReturnOption]] | None = None,
+        response: CitizenResponse | None = None,
+        mileage_limits: MileageLimits | None = None,
+        mileage_opening: MileageState | None = None,
+        rider_ids: Mapping[str, str] | None = None,
+        mileage_seed: int = 0,
+        midpoint_dispatch: bool = False,
+        return_limit: ReturnLimit = ReturnLimit.RACKS,
+    ) -> None:
+        self._return_limit = ReturnLimit(return_limit)
+        if midpoint_dispatch and vehicles is None:
+            raise ValueError("5분 점검에는 실제 차량 배차 모듈이 필요합니다.")
+        self._midpoint_dispatch = midpoint_dispatch
+        if vehicles is not None:
+            pending = vehicles.pending_work(initial.at)
+            rows = []
+            for station in initial.stations:
+                work = pending.get(station.station_no, EMPTY_WORK)
+                if station.pending_delivery not in (
+                    None,
+                    work.delivery,
+                ) or station.pending_pickup not in (None, work.pickup):
+                    raise ValueError(
+                        f"대여소 {station.station_no}의 관측 잔량과 미완료 방문이 다릅니다."
+                    )
+                # 원본의 미기재 잔량은 이후 별도 경로 검증에서도 미기재로 유지한다.
+                if station.station_no in pending:
+                    rows.append(with_work(station, work))
+                else:
+                    rows.append(
+                        replace(
+                            station,
+                            in_progress=False,
+                            arrival_protected=False,
+                            next_eta=None,
+                        )
+                    )
+            initial = replace(initial, stations=tuple(rows))
+        self._queue = EventQueue(trips)
+        # Fleet은 외부 출발 건을 반납 큐로 옮긴다. 그 전에 정렬·중복 제거된 전체 입력을 고정한다.
+        self._input_trips = tuple(self._queue.trips)
+        carry_in = tuple(carry_in)
+        if mileage_limits is None:
+            mileage_limits = MileageLimits()
+        self._ledger = MileageLedger(
+            initial.at,
+            (trip.trip_id for group in (self._queue.trips, carry_in) for trip in group),
+            limits=mileage_limits,
+            rider_ids=rider_ids,
+            opening=mileage_opening,
+            seed=mileage_seed,
+        )
+        response = response or CitizenResponse()
+        if mileage_limits.show_available:
+            if response.quote is not None:
+                raise ValueError(
+                    "사용자 표시액 함수와 한도 반영 표시를 동시에 설정할 수 없습니다."
+                )
+            response = replace(response, quote=self._ledger.quote)
+        self._fleet = Fleet(
+            initial,
+            self._queue,
+            carry_in,
+            external_stations,
+            return_options or {},
+            response,
+            offer_options,
+        )
+        self._balance = self._fleet.measure(initial)
+        self._snapshot = initial
+        self._predictor = predictor
+        self._planner = InventoryPlanner(safety_stock, spare_capacity, operating_ranges)
+        self._policy = policy
+        if dispatcher is not None and vehicles is not None:
+            raise ValueError("모의 배차와 차량 배차는 동시에 사용할 수 없습니다.")
+        self._dispatcher = dispatcher
+        self._vehicles = vehicles
+        self._observation: PolicyInput | None = None
+        self._plan: StepPlan | None = None
+        self._failed = False
+
+    @property
+    def failed(self) -> bool:
+        """부분 처리된 실행은 진단만 가능하며, 같은 입력으로 새 엔진을 만들어야 한다."""
+        return self._failed or self._fleet.failed
+
+    def _ensure_usable(self) -> None:
+        if self._fleet.failed:
+            raise ConservationError("수량 불일치로 중단한 실행입니다.")
+        if self._failed:
+            raise RuntimeError(
+                "배차 또는 구간 처리가 중단되었습니다. 새 엔진으로 다시 실행하세요."
+            )
+
+    @contextmanager
+    def _mutating(self) -> Iterator[None]:
+        # 큐·차량·정산은 스냅샷보다 먼저 바뀌므로 예외 후 같은 구간을 다시 실행할 수 없다.
+        try:
+            yield
+        except BaseException:
+            self._failed = True
+            raise
+
+    @property
+    def return_limit(self) -> ReturnLimit:
+        return self._return_limit
+
+    @property
+    def snapshot(self) -> NetworkSnapshot:
+        return self._snapshot
+
+    def input_signature(self) -> dict:
+        """학습 재개 전 초기 상태와 실제 운행·배차 입력을 대조한다. 원본 행은 남기지 않는다."""
+        from hashlib import sha256
+
+        def digest(rows):
+            h = sha256()
+            for row in rows:
+                h.update(repr(row).encode("utf-8") + b"\n")
+            return h.hexdigest()
+
+        snapshot = self.snapshot
+        observation = self.observe()
+        fleet = self._vehicles
+        return {
+            "center_mapping_sha256": digest(
+                sorted((s.station_no, s.center_id) for s in snapshot.stations)
+            ),
+            "network_sha256": digest((*snapshot.stations, *snapshot.centers)),
+            "trips_sha256": digest(self._input_trips),
+            "carry_in_sha256": digest(self.in_transit.values()),
+            "external_sha256": digest(sorted(self._fleet.external)),
+            "returns_sha256": digest(sorted(self._fleet.options.items())),
+            "offers_sha256": digest(sorted(self._fleet.offer_options.items())),
+            "predictor": type(self._predictor).__qualname__,
+            "profiles_sha256": getattr(self._predictor, "profiles_sha256", None),
+            "initial_forecast_sha256": digest(sorted(observation.forecasts.items())),
+            "initial_ranges_sha256": digest(sorted(observation.ranges.items())),
+            "inventory": [self._planner.safety_stock, self._planner.spare_capacity],
+            "return_limit": self.return_limit.value,
+            "citizen_intercept": self._fleet.response.intercept,
+            "citizen_seed": self._fleet.response.seed,
+            "ledger_sha256": self._ledger.input_digest(),
+            "limits": self.mileage_assumptions["limits"],
+            "routes": fleet.input_signature()
+            if fleet is not None
+            else type(self._dispatcher).__qualname__,
+        }
+
+    @property
+    def balance(self) -> BikeBalance:
+        return self._balance
+
+    @property
+    def budget(self) -> CityBudget | None:
+        """예측을 실행하거나 개인 원장을 복사하지 않고 현재 도시 잔액을 확인한다."""
+        return self._ledger.budget
+
+    @property
+    def mileage_state(self) -> MileageState:
+        """현재 경계 직전의 승인 이력을 다음 실행에 전달할 때만 복사한다."""
+        return self._ledger.snapshot()
+
+    @property
+    def mileage_assumptions(self) -> dict:
+        return self._ledger.assumptions.copy()
+
+    @property
+    def in_transit(self) -> Mapping[str, Trip]:
+        return MappingProxyType(self._fleet.riding)
+
+    @property
+    def held(self) -> Mapping[str, Trip]:
+        return MappingProxyType(self._fleet.held)
+
+    @property
+    def pending_choices(self) -> Mapping[str, CitizenChoice]:
+        """아직 대안 지점에 도착하지 않은 이동. 정책 관측과 분리한다."""
+        return MappingProxyType(self._fleet.pending)
+
+    def observe(self) -> PolicyInput:
+        """현재 구간의 사건을 처리하기 전에 전역 상태를 한 번만 예측한다."""
+        self._ensure_usable()
+        if self._observation is None:
+            at = self.snapshot.at
+            full_plan = at == planning_period(at)
+            forecasts = (
+                self._predictor.predict(self.snapshot, full_plan=full_plan)
+                if self._predictor is not None
+                else {}
+            )
+            self._observation = self._planner.observe(
+                self.snapshot,
+                forecasts,
+                full_plan=full_plan,
+                complete_routes=self._vehicles is not None,
+                budget=self.budget,
+            )
+        return self._observation
+
+    def plan(self, actions: Mapping[str, StationAction] | None = None) -> StepPlan:
+        """직접 전달한 행동이 있으면 내장 정책 대신 사용한다. 계획만으로 재고는 바뀌지 않는다."""
+        self._ensure_usable()
+        if self._plan is not None:
+            if actions is not None and actions != self._plan.decision.actions:
+                raise ValueError("이미 확정한 구간의 행동을 바꿀 수 없습니다.")
+            return self._plan
+
+        observation = self.observe()
+        if actions is None:
+            actions = (
+                self._policy.decide(observation) if self._policy is not None else {}
+            )
+        decision = PolicyDecision(observation, actions)
+        if self._midpoint_dispatch and any(
+            a.intervention is not None for a in actions.values()
+        ):
+            raise ValueError("중간 점검은 규칙 배차에만 적용합니다.")
+        # 행동 검증 오류는 수정 후 재시도할 수 있다. 차량 상태 변경은 여기서 시작한다.
+        with self._mutating():
+            return self._dispatch(decision)
+
+    def _dispatch(self, decision: PolicyDecision) -> StepPlan:
+        plans = {}
+        if self._vehicles is not None:
+            plans.update(self._vehicles.dispatch(decision))
+        elif self._dispatcher is not None:
+            for center_id in sorted(c.center_id for c in self.snapshot.centers):
+                tasks = tuple(self._dispatcher.plan(center_id, decision))
+                for task in tasks:
+                    station = self.snapshot.by_station.get(task.station_no)
+                    if station is None or station.center_id != center_id:
+                        raise ValueError(
+                            f"센터 {center_id} 관할 밖의 배차입니다: {task.station_no}"
+                        )
+                plans[center_id] = tasks
+        assigned = (
+            self._vehicles.new_assignments
+            if self._vehicles is not None
+            else tuple(task for tasks in plans.values() for task in tasks)
+        )
+        self._plan = StepPlan(decision, MappingProxyType(plans), assigned)
+        return self._plan
+
+    def schedule_completion(self, event: TruckCompletion) -> None:
+        """현재 또는 이후 구간의 확정 상하차를 등록한다. 동일한 재전송은 무시한다."""
+        self._ensure_usable()
+        if self._vehicles is not None:
+            raise ValueError("차량 배차 중에는 수동 완료 사건을 등록할 수 없습니다.")
+        station = self.snapshot.by_station.get(event.task.station_no)
+        if station is None or station.center_id is None:
+            raise ValueError(f"담당 센터를 확인할 수 없습니다: {event.task.station_no}")
+        self._queue.schedule(event, self.snapshot.at)
+
+    def step(self, actions: Mapping[str, StationAction] | None = None) -> StepResult:
+        """[현재 시각, 현재 시각 + 10분) 안의 사건만 처리해 다음 상태를 반환한다."""
+        plan = self.plan(actions)
+        with self._mutating():
+            return self._execute_step(plan)
+
+    def _execute_step(self, plan: StepPlan) -> StepResult:
+        stop = self.snapshot.at + STEP
+        interval = Interval(self.snapshot, self.return_limit)
+        results = []
+        choices = []
+        payments = []
+        completed = []
+        # 이번 구간 도중 도착하면 pending에서 제거되므로 시작 시점의 이동을 기억한다.
+        ongoing = tuple(self._fleet.pending.values())
+        distance = Counter()
+        plans = [plan]
+        for kind, event in self._interval_events(plans, interval, stop, distance):
+            result = self._fleet.apply(
+                interval, kind, event, plan.decision.actions, choices
+            )
+            if result is None:
+                continue
+            results.append(result)
+            # 원래 제안과 다른 시각·지점에서 성공해도 그때의 행동으로만 정산한다.
+            nominal = policy_points(plan.decision.actions.get(result.station_no), kind)
+            if nominal:
+                payment = self._ledger.settle(result, nominal)
+                if payment is not None:
+                    payments.append(payment)
+            if isinstance(event, TruckCompletion):
+                if result.outcome is Outcome.APPLIED:
+                    completed.append(event.task)
+                if self._vehicles is not None:
+                    self._vehicles.complete(event, result)
+
+        # [당일 00:00, 다음 날 00:00) 안에 도착하지 못한 첫 우회만 마감한다.
+        # 재탐색은 최초 실패가 이미 기록됐다. 실제 도착 예약과 재고는 그대로 둔다.
+        midnight_pending = ()
+        if stop.date() != self.snapshot.at.date():
+            midnight_pending = tuple(
+                move
+                for move in self._fleet.pending.values()
+                if not move.retry and move.at.date() == self.snapshot.at.date()
+            )
+        reward = score_interval(
+            plan.decision.observation,
+            stop,
+            results,
+            payments,
+            (*ongoing, *choices),
+            distance,
+            midnight_pending=midnight_pending,
+        )
+        updated = interval.finish(stop)
+        self._balance = self._fleet.measure(updated)
+        # 23:50 구간의 승인 결과는 다음 날 일 한도 초기화 전에 고정한다.
+        closing_budget = self.budget
+        self._ledger.advance(stop)
+        self._snapshot = updated
+        self._observation = None
+        self._plan = None
+        return StepResult(
+            plan,
+            tuple(results),
+            self.snapshot,
+            self.balance,
+            reward,
+            tuple(choices),
+            tuple(payments),
+            tuple(completed),
+            closing_budget,
+            midpoint_plan=plans[1] if len(plans) > 1 else None,
+            midnight_pending=midnight_pending,
+        )
+
+    def _interval_events(self, plans, interval, stop, distance):
+        """G는 같은 지급 행동을 유지한다. 중간 점검에는 5분 경계 직전까지의 사건만 보인다."""
+        vehicles = self._vehicles
+        if vehicles is None:
+            yield from self._queue.before(stop)
+            return
+        start = self.snapshot.at
+        ends = (start + STEP / 2, stop) if self._midpoint_dispatch else (stop,)
+        for end in ends:
+            vehicles.start(self._queue, start, end)
+            yield from self._queue.before(end)
+            vehicles.finish(interval)
+            distance.update(vehicles.step_distance_m)
+            if end != stop:
+                observation = PolicyInput(
+                    interval.dispatch_state(),
+                    {},
+                    plans[0].decision.observation.ranges,
+                    complete_routes=True,
+                    budget=self.budget,
+                )
+                decision = PolicyDecision(observation, {})
+                by_center = vehicles.dispatch(decision, checked_at=end)
+                plans.append(
+                    StepPlan(
+                        decision,
+                        MappingProxyType(dict(by_center)),
+                        vehicles.new_assignments,
+                    )
+                )
+                start = end

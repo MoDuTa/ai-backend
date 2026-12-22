@@ -1,0 +1,405 @@
+"""두 시나리오의 10분 단위 진단과 정각 실측 기반의 독립 평가."""
+
+from collections import Counter
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta
+from math import sqrt
+from time import perf_counter
+
+from ..contracts import DemandPredictor, NetworkSnapshot
+from ..engine import (
+    BikeBalance,
+    EventKind,
+    Outcome,
+    RewardTerms,
+    SimulationEngine,
+    StepReward,
+)
+from ..engine.core import STEP, planning_period
+from ..engine.inventory import cumulative_net
+from ..engine.rewards import REWARD_WEIGHTS
+from .dispatch import schedule_visits
+
+STEPS = timedelta(days=1) // STEP
+
+
+def ratio(numerator: int, denominator: int) -> float | None:
+    return numerator / denominator if denominator else None
+
+
+def _balance(balance: BikeBalance) -> dict:
+    return {**asdict(balance), "total": balance.total, "net_inflow": balance.net_inflow}
+
+
+def _attempts(outcomes: Counter) -> dict:
+    attempts = outcomes.total()
+    failed = attempts - outcomes[Outcome.APPLIED]
+    return {
+        "attempts": attempts,
+        "failures": failed,
+        "failure_rate": ratio(failed, attempts),
+        "outcomes": dict(outcomes),
+    }
+
+
+def _scores(terms: RewardTerms, weights) -> dict:
+    return {
+        **asdict(terms),
+        "score": terms.score(weights=weights),
+        "without_imbalance": terms.score(include_imbalance=False, weights=weights),
+        "half_cost": terms.score(cost_scale=0.5, weights=weights),
+        "double_cost": terms.score(cost_scale=2, weights=weights),
+    }
+
+
+def _reward_report(
+    steps: list[StepReward], failures: Counter, mock: bool, weights
+) -> dict:
+    # 하루 동안 센터 소속은 고정된다. 소속이 없는 지점도 서울 합계에 포함한다.
+    return {
+        "seoul": _scores(RewardTerms.total(step.seoul for step in steps), weights),
+        "by_center": [
+            {
+                "center_id": key,
+                **_scores(
+                    RewardTerms.total(step.by_center[key] for step in steps), weights
+                ),
+            }
+            for key in steps[0].by_center
+        ],
+        "most_first_failures": [
+            {"station_no": key, "failures": failures[key]}
+            for key in sorted(failures, key=lambda k: (-failures[k], k))[:10]
+        ],
+        "distance_measured": not mock,
+    }
+
+
+def run_day(
+    engine: SimulationEngine,
+    *,
+    mock: bool,
+    progress: Callable[[int], None] | None = None,
+    include_stations: bool = False,
+    on_step: Callable | None = None,
+    weights=REWARD_WEIGHTS,
+) -> dict:
+    """최초 요청일 기준으로 대여·반납을 평가한다.
+
+    자정 미완료(midnight_pending)는 시도와 실패에 각각 1건, 보상에 실패 1건을
+    반영한다. 이미 최초 실패를 기록한 재탐색은 미완료여도 추가 감점하지 않는다.
+    """
+    start = engine.snapshot
+    if start.at.hour or start.at.minute:
+        raise ValueError("하루 실행은 한국 시간 자정부터 시작합니다.")
+    initial = engine.balance
+    rentals, returns, retry, trucks = Counter(), Counter(), Counter(), Counter()
+    rental_retry = Counter()
+    responses = {kind: Counter() for kind in (EventKind.RENTAL, EventKind.RETURN)}
+    mileage = {kind: Counter() for kind in responses}
+    limited_by = Counter()
+    opening_budget = engine.budget
+    stopped_at = start.at if opening_budget and not opening_budget.can_offer else None
+    midnight = start.at + timedelta(days=1)
+    ranges = Counter()
+    controls = Counter()
+    reward_steps = []
+    station_failures = Counter()
+    overflow_returns = Counter()
+    over_rack_slots = 0
+    excess_bike_slots = 0
+    attempts = {key: Counter() for key in start.by_station} if include_stations else {}
+    ready = sum(
+        s.operating and s.inventory is not None and s.capacity > 0
+        for s in start.stations
+    )
+    planning = execution = 0.0
+    begin = perf_counter()
+    for index in range(STEPS):
+        before = perf_counter()
+        plan = engine.plan()
+        if mock:
+            controls["visits"] += schedule_visits(engine)
+        else:
+            controls["visits"] += sum(len(tasks) for tasks in plan.by_center.values())
+        planned = perf_counter()
+        result = engine.step()
+        if result.midpoint_plan is not None:
+            controls["midpoint_visits"] += sum(
+                len(tasks) for tasks in result.midpoint_plan.by_center.values()
+            )
+        if not mock:
+            for task in result.new_assignments:
+                controls["assigned_pickup"] += task.pickup
+                controls["assigned_delivery"] += task.delivery
+        if on_step is not None:
+            on_step(result)
+        reward_steps.append(result.reward)
+        planning += planned - before
+        execution += perf_counter() - planned
+        observation = plan.decision.observation
+        # 매 구간 시작 시각의 관측치다. 성공한 초과 반납 건수와 지속시간 표본을 구분한다.
+        for station in observation.snapshot.stations:
+            if (
+                station.operating
+                and station.capacity > 0
+                and station.inventory is not None
+                and station.inventory > station.capacity
+            ):
+                over_rack_slots += 1
+                excess_bike_slots += station.inventory - station.capacity
+        controls["forecasts"] += len(observation.projections)
+        controls["with_range"] += len(
+            observation.projections.keys() & observation.ranges.keys()
+        )
+        if observation.snapshot.at == planning_period(observation.snapshot.at):
+            ranges.update(observation.range_status.values())
+            controls["plans"] += 1
+            controls["long"] += sum(
+                p.after_120m is not None for p in observation.projections.values()
+            )
+
+        budget = observation.budget
+        for payment in result.payments:
+            if budget and payment.approved and stopped_at is None:
+                budget = replace(budget, remaining=budget.remaining - payment.approved)
+                if not budget.can_offer:
+                    stopped_at = payment.at
+            paid = mileage[payment.kind]
+            paid["requested_points"] += payment.requested
+            paid["approved_points"] += payment.approved
+            paid["approved"] += int(payment.approved > 0)
+            paid["partial"] += int(0 < payment.approved < payment.requested)
+            paid["rejected"] += int(payment.approved == 0)
+            if payment.approved < payment.requested:
+                limited_by[payment.reason] += 1
+        for choice in result.choices:
+            counts = responses[choice.kind]
+            if choice.retry:
+                counts["free_moves"] += 1
+            else:
+                counts["offers"] += 1
+                counts["accepted"] += int(choice.accepted)
+            if choice.accepted:
+                # 자정 이후의 이동 비용은 당일 실적에 포함하지 않는다.
+                duration = min(choice.alternative.delay, midnight - choice.at)
+                counts["detour_seconds"] += duration.total_seconds()
+        for move in result.midnight_pending:
+            first = rentals if move.kind is EventKind.RENTAL else returns
+            first["midnight_pending"] += 1
+            station_failures[move.original] += 1
+            if include_stations:
+                key = move.kind.name.lower()
+                attempts[move.original][key] += 1
+                attempts[move.original][key + "_failed"] += 1
+        for event in result.events:
+            if (
+                event.kind is EventKind.RETURN
+                and event.outcome is Outcome.APPLIED
+                and event.after > start.by_station[event.station_no].capacity
+            ):
+                overflow_returns["retry" if event.retry else "first"] += 1
+            # 우회 완료는 실제 거래일에 기록한다. 이월된 첫 시도와 실패는 전날 마감했다.
+            if event.diverted and event.outcome is Outcome.APPLIED:
+                responses[event.kind]["completed"] += 1
+            if event.carried_over:
+                continue
+            if include_stations and event.kind is not EventKind.TRUCK:
+                key = event.kind.name.lower() + ("_retry" if event.retry else "")
+                row = attempts[event.station_no]
+                row[key] += 1
+                if event.outcome is not Outcome.APPLIED:
+                    row[key + "_failed"] += 1
+            if (
+                event.kind is not EventKind.TRUCK
+                and not event.retry
+                and event.outcome is not Outcome.APPLIED
+            ):
+                station_failures[event.station_no] += 1
+            if event.kind is EventKind.TRUCK:
+                trucks[event.outcome] += 1
+                if event.outcome is Outcome.APPLIED:
+                    change = (event.after or 0) - (event.before or 0)
+                    controls["delivered"] += max(0, change)
+                    controls["picked_up"] += max(0, -change)
+            elif event.kind is EventKind.RENTAL and event.retry:
+                rental_retry[event.outcome] += 1
+            elif event.kind is EventKind.RENTAL:
+                rentals[event.outcome] += 1
+            elif event.retry:
+                retry[event.outcome] += 1
+            else:
+                returns[event.outcome] += 1
+        if progress and (index + 1) % 36 == 0:
+            progress(index + 1)
+
+    elapsed = perf_counter() - begin
+    if engine.snapshot.at != start.at + timedelta(days=1):
+        raise RuntimeError("다음 날 자정까지 실행하지 못했습니다.")
+    if mock and trucks.total() != controls["visits"]:
+        raise RuntimeError("모의 배차 요청과 차량 처리 건수가 다릅니다.")
+    # 기존 planned는 10분 시작 시점의 방문 수다. 중간 재계획의 방문은 별도로 보존한다.
+    dispatch = {
+        "planned": controls["visits"],
+        "outcomes": dict(trucks),
+        "picked_up": controls["picked_up"],
+        "delivered": controls["delivered"],
+    }
+    if not mock:
+        dispatch.update(
+            planned_at_5min=controls["midpoint_visits"],
+            planned_total=controls["visits"] + controls["midpoint_visits"],
+            assigned_pickup=controls["assigned_pickup"],
+            assigned_delivery=controls["assigned_delivery"],
+        )
+    approved_points = sum(c["approved_points"] for c in mileage.values())
+    budget_report = None
+    if opening_budget:
+        closing = result.closing_budget
+        if (
+            not closing
+            or opening_budget.remaining - closing.remaining != approved_points
+        ):
+            raise RuntimeError("일 예산 잔액과 마일리지 승인 합계가 일치하지 않습니다.")
+        budget_report = {
+            "limit": opening_budget.limit,
+            "opening_remaining": opening_budget.remaining,
+            "closing_remaining": closing.remaining,
+            "utilization": ratio(closing.limit - closing.remaining, closing.limit),
+            "offer_unavailable_at": stopped_at.isoformat() if stopped_at else None,
+        }
+    return {
+        "scenario": "mock_dispatch" if mock else "no_truck",
+        **({"station_attempts": attempts} if include_stations else {}),
+        "steps": STEPS,
+        "reward": _reward_report(reward_steps, station_failures, mock, weights),
+        "stations": len(start.stations),
+        "centers": len(start.centers),
+        "trucks": sum(c.active_trucks or 0 for c in start.centers),
+        "elapsed_seconds": elapsed,
+        "steps_per_second": STEPS / elapsed,
+        "planning_seconds": planning,
+        "execution_seconds": execution,
+        "coverage": {
+            "initialized": ready,
+            "decision_slots": ready * STEPS,
+            "forecast_60m": controls["forecasts"],
+            "forecast_60m_rate": ratio(controls["forecasts"], ready * STEPS),
+            "forecast_and_range": controls["with_range"],
+            "forecast_and_range_rate": ratio(controls["with_range"], ready * STEPS),
+            "full_plans": controls["plans"],
+            "forecast_120m": controls["long"],
+            "forecast_120m_rate": ratio(controls["long"], ready * controls["plans"]),
+            "range_status_all_stations": dict(ranges),
+        },
+        "first_rental": _attempts(rentals),
+        "first_return": _attempts(returns),
+        "return_capacity": {
+            "limit": engine.return_limit.value,
+            "accepted_above_racks": overflow_returns.total(),
+            "first_above_racks": overflow_returns["first"],
+            "retry_above_racks": overflow_returns["retry"],
+            "over_rack_station_slots": over_rack_slots,
+            "excess_bike_slots": excess_bike_slots,
+        },
+        "rental_retry": _attempts(rental_retry),
+        "retry": _attempts(retry),
+        "mileage": {
+            "assumptions": engine.mileage_assumptions,
+            "approved_points": approved_points,
+            "budget": budget_report,
+            "limited_by": dict(limited_by),
+            **{
+                kind.name.lower(): {
+                    key: counts[key]
+                    for key in (
+                        "requested_points",
+                        "approved_points",
+                        "approved",
+                        "partial",
+                        "rejected",
+                    )
+                }
+                for kind, counts in mileage.items()
+            },
+        },
+        "citizens": {
+            kind.name.lower(): {
+                "offers": counts["offers"],
+                "accepted": counts["accepted"],
+                "acceptance_rate": ratio(counts["accepted"], counts["offers"]),
+                "completed": counts["completed"],
+                "free_moves": counts["free_moves"],
+                "detour_minutes": counts["detour_seconds"] / 60,
+                "pending": sum(c.kind is kind for c in engine.pending_choices.values()),
+            }
+            for kind, counts in responses.items()
+        },
+        "dispatch": dispatch,
+        "initial": _balance(initial),
+        "final": _balance(engine.balance),
+        "balance_error": engine.balance.total
+        - initial.total
+        - engine.balance.net_inflow
+        + initial.net_inflow,
+    }
+
+
+def score_hourly(
+    initial: NetworkSnapshot,
+    predictor: DemandPredictor,
+    hourly: Mapping[datetime, Mapping[str, int]],
+) -> dict:
+    """각 정각의 실측 재고에서 출발한다. 다음 정각 실측은 오차 계산에만 쓴다."""
+    eligible = tuple(s for s in initial.stations if s.operating and s.capacity > 0)
+    pairs = samples = 0
+    stations = set()
+    absolute = Counter()
+    squared = Counter()
+    for hour in range(24):
+        at = initial.at + timedelta(hours=hour)
+        current, actual = hourly.get(at, {}), hourly.get(at + timedelta(hours=1), {})
+        # 모의 재고와 섞지 않고, 다음 실측의 존재 여부도 예측기에는 전달하지 않는다.
+        snapshot = NetworkSnapshot(
+            at,
+            tuple(
+                replace(s, inventory=current.get(s.station_no), neighbor_ids=())
+                for s in eligible
+            ),
+            initial.centers,
+        )
+        forecasts = predictor.predict(snapshot, full_plan=False)
+        for station in eligible:
+            key = station.station_no
+            if key not in current or key not in actual:
+                continue
+            pairs += 1
+            if key not in forecasts:
+                continue
+            samples += 1
+            stations.add(key)
+            delta = cumulative_net(forecasts[key])[2]
+            for model, prediction in (
+                ("persistence", current[key]),
+                ("historical_average", current[key] + delta),
+            ):
+                error = prediction - actual[key]
+                absolute[model] += abs(error)
+                squared[model] += error**2
+    return {
+        "eligible_station_hours": len(eligible) * 24,
+        "observed_pairs": pairs,
+        "common_samples": samples,
+        "stations_with_samples": len(stations),
+        "station_coverage": ratio(len(stations), len(eligible)),
+        "slot_coverage": ratio(samples, len(eligible) * 24),
+        "observed_pair_coverage": ratio(samples, pairs),
+        "metrics": {
+            name: {
+                "mae": absolute[name] / samples if samples else None,
+                "rmse": sqrt(squared[name] / samples) if samples else None,
+            }
+            for name in ("historical_average", "persistence")
+        },
+    }

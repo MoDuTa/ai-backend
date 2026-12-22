@@ -1,0 +1,141 @@
+"""합성 센터별로 차량을 배정해 경로와 실제 처리 결과를 비교한다."""
+
+from collections import Counter, defaultdict
+from dataclasses import asdict, replace
+from statistics import mean
+from time import perf_counter
+
+import ortools
+
+from ..contracts import DemandPredictor
+from ..engine import CitizenResponse, MileageLimits
+from ..experiment_settings import DEFAULT_EXPERIMENT
+from ..fieldops.routing import CAPACITY, RoutingSettings, Truck, units
+from ..fieldops.vehicles import VehicleFleet
+from ..policies import ForecastMileage, NoMileage
+from .day import STEPS, run_day
+from .dispatch import mock_network
+
+
+def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **components):
+    """하루 평가와 학습 환경의 초기 차량·차고지 조건을 동일하게 구성한다."""
+    points = defaultdict(list)
+    for station in data.initial.stations:
+        if station.center_id:
+            points[station.center_id].append(data.locations[station.station_no])
+    depots = {
+        key: (mean(p[0] for p in rows), mean(p[1] for p in rows))
+        for key, rows in points.items()
+    }
+    count = experiment.trucks_per_center
+    if count != 1:
+        centers = tuple(
+            replace(c, active_trucks=count, free_slots=count * CAPACITY)
+            for c in data.initial.centers
+        )
+        data = replace(data, initial=replace(data.initial, centers=centers))
+    trucks = [
+        Truck(f"{key}-truck" if i == 1 else f"{key}-truck-{i}", key, point)
+        for key, point in depots.items()
+        for i in range(1, count + 1)
+    ]
+    settings = RoutingSettings(
+        speed_kmh=experiment.speed_kmh, service_seconds=experiment.service_seconds
+    )
+    fleet = VehicleFleet(trucks, depots, data.locations, settings)
+    engine = data.engine(predictor=predictor, vehicles=fleet, **components)
+    return engine, fleet
+
+
+def routed_day(data, predictor, log, *, experiment=DEFAULT_EXPERIMENT, **components):
+    before = perf_counter()
+    engine, fleet = routed_engine(data, predictor, experiment=experiment, **components)
+    setup = perf_counter() - before
+    result = run_day(
+        engine,
+        mock=False,
+        weights=experiment.weights,
+        progress=lambda n: log(f"ortools {n}/{STEPS}"),
+    )
+    # 같은 방문이 여러 회차에 남을 수 있어 계획 수와 실제 사건 수는 구분한다.
+    dispatch = result["dispatch"]
+    dispatch["planned_visit_slots"] = dispatch.pop("planned")
+    dispatch["completed_visits"] = dispatch["outcomes"].get("applied", 0)
+    if (
+        round(result["reward"]["seoul"]["distance_km"] * 1000)
+        != fleet.metrics["distance_m"]
+    ):
+        raise RuntimeError("보상에 반영한 주행거리와 차량별 이동 합계가 다릅니다.")
+    return {
+        **result,
+        "scenario": "ortools",
+        "setup_seconds": setup,
+        "synthetic_depot": "mean_station_coordinates",
+        "ortools_version": ortools.__version__,
+        "settings": asdict(fleet.settings),
+        "travel_and_handling": dict(fleet.metrics),
+        "center_status": dict(Counter(r.status for r in fleet.reports)),
+        "over_budget_count": sum(r.over_budget for r in fleet.reports),
+        "centers": [{**asdict(r), "at": r.at.isoformat()} for r in fleet.reports],
+        "vehicles": [
+            {
+                "id": t.truck_id,
+                "normal": t.normal,
+                "damaged": t.damaged,
+                "returning": t.returning,
+                "pending_units": sum(units(v) for v in t.route),
+                "unfinished_leg_m": t.leg_m,
+            }
+            for t in fleet.trucks.values()
+        ],
+        "events": [
+            {**asdict(e), "at": e.at.isoformat()}
+            for e in sorted(fleet.events, key=lambda e: e.at)
+        ],
+    }
+
+
+def compare_policies(
+    data,
+    average: DemandPredictor,
+    *,
+    supervised: DemandPredictor | None = None,
+    centers: int = 6,
+    seed: int = 42,
+    limits: MileageLimits | None = None,
+    log=print,
+) -> dict:
+    """같은 서울 입력에 합성 권역을 한 번만 붙인다. D에는 외부 예측기를 명시해야 한다."""
+    network = mock_network(data.initial, data.locations, centers)
+    routed = replace(data, initial=network)
+    # A도 B와 같은 기준으로 불균형 시간을 평가하되 차량은 두지 않는다.
+    empty = tuple(replace(c, active_trucks=0, free_slots=0) for c in network.centers)
+    baseline = replace(data, initial=replace(network, centers=empty))
+    common = {
+        "response": CitizenResponse(seed=seed),
+        "mileage_limits": limits,
+        "mileage_seed": seed,
+    }
+    log("A 미지급 · 트럭 없음")
+    engine = baseline.engine(predictor=average, policy=NoMileage(), **common)
+    scenarios = {"A": run_day(engine, mock=False)}
+    del engine
+    for name, predictor, policy in (
+        ("B", average, NoMileage()),
+        ("C", average, ForecastMileage()),
+        ("D", supervised, ForecastMileage()),
+    ):
+        if predictor is None:
+            continue
+        log(f"{name} {type(policy).__name__} · {type(predictor).__name__}")
+        scenarios[name] = routed_day(routed, predictor, log, policy=policy, **common)
+    return {
+        "inputs": data.summary(),
+        "seed": seed,
+        "synthetic_centers": centers,
+        "average_predictor": type(average).__name__,
+        "supervised_predictor": type(supervised).__name__
+        if supervised is not None
+        else None,
+        "scenarios": scenarios,
+    }

@@ -7,7 +7,7 @@ from numbers import Integral
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from ai_backend.simulation.seoul import ReplayInputs
+    from ai_backend.simulation.replay import ReplayInputs
 
 
 @dataclass(frozen=True)
