@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from .engine.mileage import experiment_limits
 from .evaluation.comparison import compare, summarize_case
+from .evaluation.periods import check_model_period
 from .evaluation.scenarios import run_cases
 from .evaluation.supervised import ModelCSource, digest
 from .experiment_settings import Experiment
@@ -162,11 +163,23 @@ def run_batch(
                 raise ValueError("정책 학습에 사용한 동일한 모델 C를 선택하세요.")
         if max(source.metadata["training_months"]) >= training_start[:7]:
             raise ValueError("모델 C는 정책 학습 첫날 이전 월까지만 학습해야 합니다.")
-        reserved = (
-            source.metadata["validation_months"] + source.metadata["tuning_months"]
+        check_model_period(
+            source.metadata,
+            min(days),
+            "최종 시험" if _trial else "정책 검증",
+            independent=bool(_trial),
         )
-        if any(d.strftime("%Y-%m") in reserved for d in test_days):
-            raise ValueError("모델 C 선택에 사용한 월은 최종 시험에서 제외하세요.")
+        if test_days:
+            check_model_period(
+                source.metadata, min(test_days), "최종 시험", independent=True
+            )
+        if any(
+            pair["E"]["spec"].get("predictor_version", "").startswith("model-c:")
+            for pair in records.values()
+        ):
+            check_model_period(
+                source.metadata, date.fromisoformat(training_start), "정책 학습"
+            )
         if _trial:
             _trial.claim(days, seeds, budget, records, source.metadata, code_hash)
         for day in sorted(days):

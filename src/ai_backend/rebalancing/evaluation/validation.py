@@ -19,6 +19,7 @@ from .day import run_day
 from .diagnostics import PolicyDiagnostics
 from .dispatch import mock_network
 from .holdout import check_unused
+from .periods import check_model_period
 from .recording import Recorder, publish, root
 from .scenarios import regional_presets, scenario_engine
 
@@ -141,13 +142,12 @@ def validate_day(
             )
             if source.metadata["model"] != model[1]:
                 raise ValueError("모델 판본이 바뀌었습니다. 목록을 새로고침하세요.")
-            if (
-                "training_days" in version
-                and max(source.metadata["training_months"])
-                >= min(version["training_days"])[:7]
-            ):
-                raise ValueError(
-                    "모델 C는 정책 학습 첫날 이전 월까지만 학습해야 합니다."
+            check_model_period(source.metadata, day, "정책 검증")
+            if "training_days" in version:
+                check_model_period(
+                    source.metadata,
+                    date.fromisoformat(min(version["training_days"])),
+                    "정책 학습",
                 )
             predictor = source(day)
             forecast = predictor.metadata

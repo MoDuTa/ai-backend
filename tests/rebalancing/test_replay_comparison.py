@@ -100,7 +100,7 @@ def candidate(tmp_path, monkeypatch):
         "policies": {"7": pair},
         "model_c": {
             "training_months": ["2025-01"],
-            "validation_months": [],
+            "validation_months": ["2025-02"],
             "tuning_months": [],
         },
         "decision": {
@@ -178,6 +178,15 @@ def test_reused_date_and_tuning_period_block_before_claim(candidate):
     (path / "manifest.json").write_bytes(raw)
     (path / "COMPLETE").write_text(sha256(raw).hexdigest())
     with pytest.raises(ValueError, match="이미 사용"):
+        holdout.Trial(save())
+    assert not holdout._claims().exists()
+
+
+@pytest.mark.parametrize("selection", [[], ["2025-03"], ["2025-06"]])
+def test_final_requires_selection_before_validation_and_trial(candidate, selection):
+    entry, save = candidate
+    entry["model_c"]["validation_months"] = selection
+    with pytest.raises(ValueError, match="검증"):
         holdout.Trial(save())
     assert not holdout._claims().exists()
 

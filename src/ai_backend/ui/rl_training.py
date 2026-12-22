@@ -114,6 +114,7 @@ def _prepare(drive, request, report, region, inputs, store):
     check_unused(request.days, region.id)
     if request.model_id is None:
         return _inputs(drive, request.days, report, region, inputs, store)
+    from ai_backend.rebalancing.evaluation.periods import check_model_period
     from ai_backend.rebalancing.evaluation.supervised import ModelCSource
 
     report(stage="모델 C와 월별 피처 판본 확인")
@@ -130,15 +131,7 @@ def _prepare(drive, request, report, region, inputs, store):
         )
         if source.metadata["model"] != request.model_id:
             raise ValueError("선택 후 모델 C가 변경되었습니다.")
-        used = [
-            month
-            for key in ("training_months", "validation_months", "tuning_months")
-            for month in source.metadata[key]
-        ]
-        if max(used) >= request.first.strftime("%Y-%m"):
-            raise ValueError(
-                "모델 C 학습·검증·튜닝이 끝난 다음 달부터 정책 학습이 가능합니다."
-            )
+        check_model_period(source.metadata, request.first, "정책 학습")
         selected = replace(inputs, load_average=lambda _, day: source(day))
         return _inputs(drive, request.days, report, region, selected, store)
 

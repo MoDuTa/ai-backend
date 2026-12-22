@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from ..regions import SEOUL, get_region
+from .periods import check_model_period
 from .recording import checksum, read_manifest, root
 
 
@@ -130,18 +131,19 @@ def _check_dates(entry, excluded):
         for p in root(region).iterdir():
             if not p.name.startswith("."):
                 used.add(read_manifest(p.name, region)["day"])
-    model = entry["model_c"]
-    known_months = set(
-        model["training_months"] + model["validation_months"] + model["tuning_months"]
+    parsed = tuple(date.fromisoformat(d) for d in days)
+    check_model_period(entry["model_c"], min(parsed), "최종 시험", independent=True)
+    check_model_period(
+        entry["model_c"],
+        date.fromisoformat(min(entry["validation_dates"])),
+        "정책 검증",
     )
     if (
         len(days) != len(set(days))
         or min(days) <= max(entry["validation_dates"])
         or used.intersection(days)
-        or any(d[:7] in known_months for d in days)
     ):
         raise ValueError("이미 사용한 날짜 또는 모델 선택 월이 포함됐습니다.")
-    parsed = tuple(date.fromisoformat(d) for d in days)
     check_unused(parsed, region)
     return parsed
 

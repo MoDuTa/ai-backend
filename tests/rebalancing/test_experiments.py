@@ -277,7 +277,7 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch):
         def __init__(self):
             self.metadata = {
                 "training_months": ["2025-01"],
-                "validation_months": ["2025-07"],
+                "validation_months": ["2025-03"],
                 "tuning_months": [],
             }
             self.months = {}
@@ -310,6 +310,10 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch):
 
     monkeypatch.setattr(experiments, "run_cases", simulate)
     args = (tmp_path, None, [AT.date()], [1, 2], ["e"], ["f"], 0)
+    fake.metadata["tuning_months"] = ["2025-08"]
+    with pytest.raises(ValueError, match="튜닝"):
+        experiments.run_batch(*args)
+    fake.metadata["tuning_months"] = []
     output, summary = experiments.run_batch(*args)
     saved = json.loads((output / "summary.json").read_bytes())
     assert saved["local_only"] and len(saved["files"]) == 2
@@ -318,8 +322,10 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch):
         for name, sha in summary["files"].items()
     )
     assert len(summary["by_citizen_seed"]) == 2
+    fake.metadata["validation_months"] = []
     with pytest.raises(ValueError, match="최종 시험"):
-        experiments.run_batch(*args, test_days=[date(2025, 7, 3)])
+        experiments.run_batch(*args, test_days=[date(2025, 8, 3)])
+    fake.metadata["validation_months"] = ["2025-03"]
 
     def interrupted(*args, **kwargs):
         if kwargs["seed"] == 2:
