@@ -1823,6 +1823,8 @@ uv run --locked python -m ai_backend.rebalancing.adapters.daejeon --drive-root "
 
 ### A~G 하루 검증과 저장 결과 재생
 
+**이번 버전의 판정은 플랫폼 동작을 확인하는 개발용입니다.** 서울 A~G와 대전 B·C·E의 모의 결과는 최종 정책 성능으로 인용하지 않습니다. 재고 기준, 마일리지 산정, 보상과 성공 판정은 후속 PR에서 설계를 반영한 뒤 같은 입력으로 다시 검증합니다.
+
 1. **서울 → 시뮬레이션 → A~G 검증**을 엽니다. 기본 설정은 2025-07-02, 시민 시드 42, 반응 절편 −1.5, 서울 하루 예산 30,000P입니다. 실행할 때 서울 기준판·수용량·운행·재고·최근 이용량 자료를 확인하세요. A~C에는 [과거 평균 프로필](docs/rebalancing/README.md#예측기-선택)이 필요합니다.
 2. **모델·기록 새로고침**으로 모델을 불러옵니다. D~G에는 [고정 가능한 피처](src/ai_backend/rebalancing/evaluation/supervised.py)로 학습한 120분 모델 C와 Drive의 해당 월 학습셋이 필요합니다. E·G는 로컬 정책 E, F는 로컬 정책 F를 선택합니다. 저장 정책을 사용하려면 `uv run --locked --group rl python -m ai_backend.ui.dashboard`로 시작하세요. 모델 C 학습 월, 정책 학습일, 검증일 순서를 확인합니다.
 3. 기본 조합은 A(미지급·트럭 없음), B(미지급·규칙 배차), C(과거 평균·규칙 지급), D(모델 C·규칙 지급), E(마일리지 정책), F(공동 정책), G(E와 5분 배차)입니다. 예측기·배차 주기·반응 강도·예산을 바꾸면 **사용자 설정**으로 구분합니다. 예를 들어 F에서 과거 평균을 고르면 모델 C가 없어도 저장한 F 정책을 확인할 수 있습니다. 공동 정책의 배차는 10분으로 고정합니다.
@@ -1844,7 +1846,11 @@ uv run --locked python -m ai_backend.rebalancing.adapters.daejeon --drive-root "
 uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.holdout --drive-root "$drive" --model-c "$model" --validation "<일괄 검증 ID>" --exclude-dates 2025-07-02
 ```
 
-검증 파일과 모델·정책·코드 판본을 대조한 뒤 첫 시험일을 읽기 직전에 이 PC의 `data/rebalancing_trials/`에 후보와 날짜를 고정합니다. 이때부터 중단돼도 같은 후보·시험일로 다시 실행할 수 없습니다. 최종 결과는 `data/rebalancing_experiments/`에 저장하며 새로고침 후 판정에서 조회합니다. 다른 PC와 잠금을 공유하지 않으므로 팀에서 한 PC를 정해 실행하세요.
+최종 시험은 검증 당시의 Drive와 학습셋 경로를 사용합니다. 검증 때 `--datasets`로 지정한 경로는 자동으로 다시 사용합니다. 검증 월과 예약 월의 피처 ID·체크섬, 평소 이용량 파일의 체크섬이 달라지면 시험일을 사용하기 전에 중단합니다. [검증 및 시험 입력 조건](docs/rebalancing/README.md#서울-ag-일괄-검증)을 먼저 확인하세요.
+
+- **날짜 기록**은 기본적으로 OS 사용자 홈의 `.moduta/rebalancing_trials/<지역 ID>/`에 저장됩니다. 같은 계정은 작업 폴더를 옮겨도 같은 기록을 사용합니다. 필요하면 모든 실행 환경에서 `MODUTA_RL_STATE_DIR`에 같은 로컬 절대 경로를 지정하세요. 지정한 경로 아래에 `rebalancing_trials/<지역 ID>/`가 생깁니다.
+- **이전 기록**은 현재 작업 폴더의 `data/rebalancing_trials/`에서도 확인합니다. 다른 작업 폴더의 옛 기록이나 다른 PC에서 사용한 날짜는 자동으로 합쳐지지 않으므로 `--exclude-dates`에 포함하세요.
+- **시험일 확정**은 첫 시험일의 운행 자료를 읽기 직전에 후보와 모든 시험일을 한 번에 기록하는 시점입니다. 이후 중단해도 재사용할 수 없습니다. 결과는 `data/rebalancing_experiments/`에 저장됩니다. 팀에서 시험 담당 PC와 계정을 정해 실행하세요.
 
 ### 기존 서울 재생과 정책 비교
 
