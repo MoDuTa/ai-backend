@@ -1,8 +1,10 @@
 """기록 정답은 고정하고 준비된 추정 정답만 추가한다."""
 
 import json
+import os
 import shutil
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -158,7 +160,7 @@ def append_files(folder, staged):
     original = quality.read_bytes()
     for name in ("features.parquet", RECORDED, ESTIMATED):
         store.checked(folder / name)
-    check_bundle(old, unified.read_coverage(folder, old), folder)
+    unified.validate_manifest(old, folder.parent.name)
     if (
         old["target_files"][ESTIMATED]["ready"]
         or not new["target_files"][ESTIMATED]["ready"]
@@ -181,42 +183,58 @@ def append_files(folder, staged):
         or (old.get("local_only") and not new.get("local_only"))
     ):
         raise ValueError("공통 피처 또는 기록 정답의 판본이 달라 추가할 수 없습니다.")
+    target = folder / ESTIMATED
+    expected = new["target_files"][ESTIMATED]["sha256"]
+    # 강제 종료 후 품질표만 먼저 교체된 경우 같은 게시본을 검증하고 명세만 완료한다.
+    resume_quality = sha256(original).hexdigest() == new["quality_sha256"]
+    current = new if resume_quality else old
+    check_bundle(current, unified.read_coverage(folder, current), folder)
+    reuse_target = target.exists()
+    if reuse_target and checksum(target) != expected:
+        raise FileExistsError("다른 판본의 추정 정답이 이미 있습니다.")
     with TemporaryDirectory(dir=folder.parent, prefix=".append-") as tmp:
         stage = Path(tmp)
-        for name in (ESTIMATED, "quality.json", "manifest.json"):
+        if not reuse_target:
+            shutil.copyfile(staged / ESTIMATED, stage / ESTIMATED)
+        for name in ("quality.json", "manifest.json"):
             shutil.copyfile(staged / name, stage / name)
         if (
-            checksum(stage / ESTIMATED) != new["target_files"][ESTIMATED]["sha256"]
+            (not reuse_target and checksum(stage / ESTIMATED) != expected)
             or checksum(stage / "quality.json") != new["quality_sha256"]
             or json.loads((stage / "manifest.json").read_bytes()) != new
             or manifest.read_bytes() != old_bytes
             or quality.read_bytes() != original
         ):
             raise ValueError("추정 정답 게시 중 파일이 변경됐습니다.")
-        target = folder / ESTIMATED
-        with (stage / ESTIMATED).open("rb") as src:
-            out = target.open("xb")
-            try:
-                with out:
-                    shutil.copyfileobj(src, out)
-            except Exception:
-                target.unlink()
-                raise
-        installed_quality = False
+        # 완성된 파일만 배타적으로 공개한다. 이전 시도의 사본은 해시가 같을 때만 재사용한다.
+        created = replacing_quality = False
         try:
-            if checksum(target) != new["target_files"][ESTIMATED]["sha256"]:
+            if not reuse_target:
+                if os.name == "nt":
+                    (stage / ESTIMATED).rename(target)
+                else:
+                    target.hardlink_to(stage / ESTIMATED)
+                created = True
+            if checksum(target) != expected:
                 raise ValueError("추정 정답 복사 오류")
             if manifest.read_bytes() != old_bytes or quality.read_bytes() != original:
                 raise ValueError("추정 정답을 추가하는 동안 월별 기록이 변경됐습니다.")
-            (stage / "quality.json").replace(quality)
-            installed_quality = True
+            if not resume_quality:
+                replacing_quality = True
+                (stage / "quality.json").replace(quality)
             (stage / "manifest.json").replace(manifest)
-        except Exception:
+        except BaseException:
+            # Ctrl+C가 replace 직후에 도착해도 실제로 교체한 품질표만 복원한다.
             if manifest.read_bytes() == old_bytes:
-                if installed_quality and checksum(quality) == new["quality_sha256"]:
+                if replacing_quality and checksum(quality) == new["quality_sha256"]:
                     (stage / "previous").write_bytes(original)
                     (stage / "previous").replace(quality)
-                target.unlink()
+                if (
+                    created
+                    and quality.read_bytes() == original
+                    and checksum(target) == expected
+                ):
+                    target.unlink()
             raise
 
 

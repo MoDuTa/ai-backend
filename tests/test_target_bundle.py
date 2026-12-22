@@ -398,7 +398,8 @@ def test_cli_selection(tmp_path, monkeypatch, region, policy):
     assert error.value.code == 1 and len(seen) == 3
 
 
-def test_interrupted_append_keeps_recorded_month(tmp_path, monkeypatch):
+@pytest.mark.parametrize("after_quality", [False, True])
+def test_interrupted_append_keeps_recorded_month(tmp_path, monkeypatch, after_quality):
     from pathlib import Path
 
     plan = seoul_plan(tmp_path)
@@ -412,13 +413,16 @@ def test_interrupted_append_keeps_recorded_month(tmp_path, monkeypatch):
     original_replace = Path.replace
 
     def interrupt(source, destination):
-        if destination == folder / "manifest.json":
+        if not after_quality and destination == folder / "manifest.json":
             raise PermissionError("명세 쓰기 중단")
-        return original_replace(source, destination)
+        result = original_replace(source, destination)
+        if after_quality and source.name == "quality.json":
+            raise KeyboardInterrupt("품질표 교체 직후")
+        return result
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "replace", interrupt)
-        with pytest.raises(PermissionError, match="명세 쓰기 중단"):
+        with pytest.raises(KeyboardInterrupt if after_quality else PermissionError):
             plan.generate(month)
     assert {p: checksum(p) for p in folder.iterdir()} == originals
     assert plan.verify(month) == first
@@ -451,3 +455,48 @@ def test_status_corruption_is_not_missing(tmp_path):
     with pytest.raises(ValueError, match="판정표 읽기"):
         plan.generate("2024-01")
     assert not plan.folder("2024-01").exists()
+
+
+@pytest.mark.parametrize("quality_installed", [False, True])
+def test_drive_append_recovers_same_version_only(tmp_path, quality_installed):
+    from shutil import copyfile
+
+    plan = seoul_plan(tmp_path)
+    month = "2024-01"
+    plan.generate(month)
+    shared = plan.publish(month, plan.verify(month))
+    fixed = fixed_files([shared])
+    original = (shared / "manifest.json").read_bytes()
+    for m in (month, "2024-02"):
+        build_rental_status(plan.drive, m)
+    extra = replace(plan, include_estimated_zeros=True)
+    extra.generate(month)
+    proof = extra.verify(month)
+    local = plan.folder(month)
+
+    # 프로세스가 추정 파일 또는 품질표까지 게시한 뒤 종료된 상태를 만든다.
+    target = shared / bundle.ESTIMATED
+    target.write_bytes(b"another version")
+    if quality_installed:
+        copyfile(local / "quality.json", shared / "quality.json")
+    with pytest.raises(ValueError if quality_installed else FileExistsError):
+        extra.publish(month, proof)
+    assert target.read_bytes() == b"another version"
+    assert (shared / "manifest.json").read_bytes() == original
+
+    copyfile(local / bundle.ESTIMATED, target)
+    stamp = target.stat().st_mtime_ns
+    quality = shared / "quality.json"
+    correct = quality.read_bytes()
+    quality.write_bytes(b"unrelated quality")
+    with pytest.raises(ValueError, match="품질표"):
+        extra.publish(month, proof)
+    assert quality.read_bytes() == b"unrelated quality"
+    assert (shared / "manifest.json").read_bytes() == original
+    quality.write_bytes(correct)
+    assert extra.publish(month, proof) == shared
+    assert target.stat().st_mtime_ns == stamp
+    assert fixed_files([shared]) == fixed
+    for name in ("quality.json", "manifest.json", bundle.ESTIMATED):
+        assert checksum(shared / name) == checksum(local / name)
+    assert extra.publish(month, proof) == shared
