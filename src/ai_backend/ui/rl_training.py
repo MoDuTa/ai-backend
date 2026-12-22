@@ -1,12 +1,13 @@
 """지역별 E·F 학습을 NiceGUI 이벤트 루프 밖에서 실행하고 최근 상태만 보관한다."""
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
 from time import perf_counter
+from uuid import uuid4
 
 import psutil
 from nicegui import run
@@ -44,6 +45,9 @@ class Status:
     rss_bytes: int = 0
     steps_per_second: float = 0
     device_label: str = ""
+    # 같은 체크포인트를 같은 설정으로 재시도해도 이전 탭의 요청과 구별한다.
+    attempt_id: str = field(default_factory=lambda: uuid4().hex)
+    stopping: bool = False
 
 
 class _Paused(Exception):
@@ -56,12 +60,26 @@ class PolicyJob:
     def __init__(self):
         self._lock = Lock()
         self._status = None
-        self.stop = Event()
+        self._stop = Event()
 
     @property
     def status(self) -> Status | None:
         with self._lock:
             return self._status
+
+    def request_stop(self, attempt_id: str) -> bool:
+        with self._lock:
+            current = self._status
+            if (
+                not current
+                or not current.running
+                or current.stopping
+                or current.attempt_id != attempt_id
+            ):
+                return False
+            self._status = replace(current, stopping=True)
+            self._stop.set()
+            return True
 
     def report(self, **values):
         with self._lock:
@@ -73,8 +91,8 @@ class PolicyJob:
         )
         if task is None:
             return None
-        self.stop.clear()
         with self._lock:
+            self._stop.clear()
             self._status = Status(
                 request, collected=request.completed, saved=request.completed
             )
@@ -82,7 +100,7 @@ class PolicyJob:
 
     def _execute(self, drive, request):
         try:
-            train_region(drive, request, self.report, self.stop)
+            train_region(drive, request, self.report, self._stop)
         except _Paused:
             self.report(stage="저장 후 중단", running=False)
         except Exception as exc:

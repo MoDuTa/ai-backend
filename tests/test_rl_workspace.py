@@ -78,11 +78,17 @@ def test_job_guard_failure_and_retry(monkeypatch, tmp_path):
             assert slot.occupied and slot.policy.status.running
             assert slot.policy.start(slot, tmp_path, request) is None
             assert slot.start_task("other", lambda: asyncio.sleep(0)) is None
+            first = slot.policy.status.attempt_id
             gate.set()
             await task
             assert "서울 자료 누락" in slot.policy.status.stage
             retry = slot.policy.start(slot, tmp_path, request)
-            slot.policy.stop.set()
+            current = slot.policy.status.attempt_id
+            assert first != current
+            assert not slot.policy.request_stop(first)
+            assert not slot.policy.status.stopping
+            assert slot.policy.request_stop(current)
+            assert not slot.policy.request_stop(current)
             await retry
             assert slot.policy.status.saved == 100 and not slot.policy.status.running
 
@@ -136,6 +142,51 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
                 if not slot.occupied:
                     break
                 await asyncio.sleep(0.05)
+            assert slot.policy.status.stage == "저장 후 중단"
+
+    asyncio.run(check())
+
+
+def test_daejeon_job_remains_stoppable_after_drive_disconnect(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_workspace, "available", lambda: True)
+    slot = TrainingJob()
+    drive, region = tmp_path, "daejeon"
+
+    def train(root, request, report, stop):
+        report(stage="대전 자료 준비 완료", stations=20, active=17)
+        if not stop.wait(timeout=15):
+            raise RuntimeError("중단 요청 누락")
+        raise rl_training._Paused
+
+    monkeypatch.setattr(rl_training, "train_region", train)
+
+    def page():
+        refresh = rl_workspace.rl_workspace(
+            slot, lambda: drive, lambda: True, get_region_id=lambda: region
+        )
+        ui.button("목록 확인", on_click=refresh)
+
+    async def check():
+        nonlocal drive, region
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="목록 확인").click()
+            await user.should_see("대전 전역")
+            user.find(kind=ui.button, content="새 정책 학습").click()
+            await user.should_see("17 / 20곳", retries=40)
+            drive, region = None, "seoul"
+            await user.should_see("서울 전역", retries=40)
+            await user.should_not_see("17 / 20곳")
+            await user.should_see("이 PC에서 학습 중 · 대전 · E")
+            [start] = user.find(kind=ui.button, content="새 정책 학습").elements
+            assert not start.enabled
+            user.find(kind=ui.button, content="저장 후 중단").click()
+            for _ in range(60):
+                if not slot.occupied:
+                    break
+                await asyncio.sleep(0.05)
+            assert not slot.occupied
             assert slot.policy.status.stage == "저장 후 중단"
 
     asyncio.run(check())

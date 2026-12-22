@@ -164,19 +164,43 @@ def rl_workspace(
             ui.notify(JOB_BUSY_MESSAGE, type="warning")
         controls()
 
-    def pause():
-        status = local_status()
-        if (
-            visible()
-            and status
-            and last_status
-            and status.running
-            and status.request == last_status.request
-        ):
-            job.stop.set()
+    def pause(attempt_id):
+        if visible():
+            if not job.request_stop(attempt_id):
+                ui.notify(
+                    "실행 상태가 바뀌었습니다. 현재 작업을 확인하세요.", type="warning"
+                )
             controls()
 
+    def show_job(status):
+        # 실행 슬롯은 PC 공통이다. 지역별 폼·저장 목록과 분리해 연결 해제 후에도 중단할 수 있다.
+        nonlocal shown_attempt
+        key = (
+            (status.attempt_id, status.stopping) if status and status.running else None
+        )
+        if key == shown_attempt:
+            return
+        shown_attempt = key
+        job_panel.clear()
+        job_panel.set_visibility(key is not None)
+        if key is None:
+            return
+        request = status.request
+        with job_panel:
+            ui.label(
+                f"이 PC에서 학습 중 · {get_region(request.region).label} · {request.policy} · {request.run_id}"
+            ).classes("text-sm font-semibold break-all")
+            if status.stopping:
+                ui.label("중단 요청을 받았습니다. 이번 갱신을 저장한 뒤 멈춥니다.")
+            else:
+                ui.button(
+                    "저장 후 중단",
+                    icon="pause",
+                    on_click=lambda: pause(status.attempt_id),
+                ).props("outline")
+
     def controls():
+        show_job(job.status)
         status = local_status()
         running = bool(status and status.running)
         enabled = (
@@ -190,14 +214,6 @@ def rl_workspace(
         predictor.set_enabled(not running)
         load_models.set_enabled(not running)
         start.set_enabled(enabled)
-        stop.set_enabled(
-            bool(
-                running
-                and last_status
-                and status.request == last_status.request
-                and not job.stop.is_set()
-            )
-        )
         resume.set_enabled(
             enabled and picker.value in runs and runs[picker.value].budget is not None
         )
@@ -206,11 +222,7 @@ def rl_workspace(
         elif not get_drive():
             message = "데이터 목록·생성에서 공유 Drive를 연결하세요."
         elif running:
-            message = (
-                "중단 요청을 받았습니다. 이번 갱신을 저장한 뒤 멈춥니다."
-                if job.stop.is_set()
-                else "탭을 닫아도 서버가 실행 중이면 학습이 계속됩니다."
-            )
+            message = "탭을 닫아도 서버가 실행 중이면 학습이 계속됩니다."
         else:
             message = (
                 JOB_BUSY_MESSAGE
@@ -523,9 +535,9 @@ def rl_workspace(
             ui.label(
                 "결측률은 당일 대여소 중 재고·수요 예측 등 필수 입력이 없는 비율입니다. 미운영은 제외 사유로 따로 처리합니다."
             ).classes("subtle")
-            stop = ui.button("저장 후 중단", icon="pause", on_click=pause).props(
-                "outline"
-            )
+            shown_attempt = None
+            job_panel = ui.column().classes("w-full gap-2")
+            job_panel.set_visibility(False)
     controls()
     ui.timer(0.6, sync)
     return refresh
