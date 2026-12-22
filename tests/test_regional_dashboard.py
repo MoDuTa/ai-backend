@@ -177,6 +177,40 @@ def test_reopen_daejeon_replay_after_drive_disconnect(tmp_path, monkeypatch, dis
     asyncio.run(check())
 
 
+def test_offline_region_survives_page_reload_without_replacing_drive(tmp_path, monkeypatch):
+    from ai_backend.ui.tab_state import TabState
+
+    monkeypatch.chdir(tmp_path)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    state = TabState("test", {"configured": str(drive), "drive": str(drive), "region": "seoul"})
+    snapshots = []
+    monkeypatch.setattr(TabState, "track", lambda self, callback: snapshots.append(callback))
+    page = partial(dashboard, drive, tmp_path / "datasets", tmp_path / "models", state=state)
+
+    async def check():
+        async with user_simulation(page) as user:
+            client = await user.open("/")
+            await user.should_see("Drive 연결됨", retries=100)
+            [region] = user.find(kind=ui.select, content="지역").elements
+            [path] = user.find(kind=ui.input, content="공유 Drive의 bike-ai 폴더").elements
+            with user:
+                path.set_value(str(tmp_path / "missing"))
+                region.set_value("daejeon")
+            await user.should_see("로컬 기록만 표시합니다.", retries=100)
+            saved = snapshots[-1]()
+            assert saved["region"] == "daejeon" and saved["month"] is None
+            assert saved["drive"] == str(drive)
+            client.delete()
+            state.values = saved
+            await user.open("/")
+            await user.should_see("로컬 기록만 표시합니다.", retries=100)
+            [restored] = user.find(kind=ui.select, content="지역").elements
+            assert restored.value == "daejeon"
+
+    asyncio.run(check())
+
+
 async def select_training_month(user):
     # 대전도 처음에는 120분을 표시하고 기존 60분 학습셋으로 전환할 수 있다.
     [choice] = user.find(marker="training-horizon").elements

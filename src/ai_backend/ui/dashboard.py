@@ -336,7 +336,7 @@ def dashboard(
         if root is None and labels is not None:
             current = catalog_snapshot()
             horizon = PredictionHorizon(minutes.value)
-            if current:
+            if current is not None and current.get("drive") == "":
                 pending_shared = None  # 사용자가 직접 연결 해제
             elif (
                 source_root
@@ -919,18 +919,22 @@ def dashboard(
                 study
             ):
                 study_preflight.set_visibility(True)
+                lookup_error = None
                 try:
                     path = await locate_study_inputs(study, selected_dataset_root)
                 except ValueError as exc:
-                    ui.notify(str(exc), type="warning")
-                    return
+                    lookup_error = str(exc)
                 finally:
                     study_preflight.set_visibility(False)
+                # 지역을 바꾸면 목록 버전도 변경된다. 이전 위치의 조회 결과는 오류까지 폐기한다.
                 if source_root != drive_at_start or region_field.value != region or settings.recommendation is not recommendation:
                     ui.notify(
                         "데이터 위치가 변경되었습니다. 학습을 다시 시작하세요.",
                         type="warning",
                     )
+                    return
+                if lookup_error is not None:
+                    ui.notify(lookup_error, type="warning")
                     return
                 if path != str(selected_dataset_root):
                     await select_study_inputs(study, path)

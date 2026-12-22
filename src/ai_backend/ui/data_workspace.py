@@ -1373,8 +1373,10 @@ def dataset_workspace(
     def snapshot():
         if not ready or not refresh.enabled:
             return None
-        if path_unknown or (not connected_root and drive_field.value):
-            return {}  # 조회 실패 후에도 Drive 외의 입력은 저장한다.
-        return {"region": selected_region, "month": month_field.value, "drive": str(connected_root or "")}
+        # 조회에 실패하면 마지막으로 확인한 Drive 경로만 보존한다.
+        values = {"region": selected_region, "month": month_field.value}
+        if not path_unknown and (connected_root or not drive_field.value):
+            values["drive"] = str(connected_root or "")
+        return values
 
     return snapshot
