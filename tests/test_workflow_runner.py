@@ -1,13 +1,14 @@
 """Prefect 진입부만 대체해 대기열 제어와 실제 워크플로우 상태 갱신을 검증한다."""
 
 import os
+import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from ai_backend.flows import training_pipeline, workflow_runner
+from ai_backend.flows import training_pipeline, workflow_queue, workflow_runner
 from ai_backend.flows.workflow_queue import WorkflowQueue
 from ai_backend.flows.workflow_runner import QueueResult, run_queue
 from ai_backend.flows.workflow_state import (
@@ -331,6 +332,110 @@ def test_failed_stop_write_preserves_hold_on_restart(queue, monkeypatch, boundar
         assert queue.entries(status="queued") == [following]
     queue.acknowledge(result.pending)
     assert run_queue(queue) == QueueResult(1, 0, False)
+
+
+@pytest.mark.parametrize("source", ["cli", "web", "no_stop"])
+def test_reconcile_read_error_preserves_only_requested_stops(queue, monkeypatch, source):
+    first, second = make_job(queue, "daejeon"), make_job(queue)
+    entry, following = queue.enqueue_many([first, second])
+    read = workflow_queue._inactive_record
+
+    def unreadable(job):
+        if job == first and first.read()["status"] in ("stopped", "failed"):
+            raise OSError("종료 파일 읽기 오류")
+        return read(job)
+
+    def flow(root, job_id):
+        if job_id == first.id:
+            if source == "no_stop":
+                raise ValueError("일반 실패")
+            if source == "cli":
+                assert queue.request_stop()
+            else:
+                assert first.request_stop(attempt=1)
+            first.boundary()
+        return job_id
+
+    monkeypatch.setattr(workflow_queue, "_inactive_record", unreadable)
+    monkeypatch.setattr(training_pipeline, "training_workflow", flow)
+    result = run_queue(queue, stop_on_error=False)
+    assert result.failed == 1 and not result.stop_confirmed
+    assert queue.entries()[0].message == "종료 파일 읽기 오류"
+    if source == "no_stop":
+        assert not result.stopped and result.completed == 1
+        return
+    assert result.stopped and result.halted and result.pending == (entry.id,)
+    assert run_queue(WorkflowQueue(queue.root)).stopped
+    assert queue.entries(status="queued") == [following]
+    assert second.read()["attempt"] == 0
+    queue.acknowledge(result.pending)
+    assert run_queue(queue) == QueueResult(1, 0, False)
+
+
+@pytest.mark.parametrize("failure", ["crash", "publish", "complete"])
+def test_stop_survives_interruption_between_database_and_json(queue, monkeypatch, failure):
+    first, second = make_job(queue), make_job(queue)
+    entry, following = queue.enqueue_many([first, second])
+    write = WorkflowRecord.write
+
+    def fail_json(record, data):
+        if data["status"] == "stopping":
+            if failure == "crash":
+                raise KeyboardInterrupt
+            raise OSError("정지 JSON 쓰기 오류")
+        write(record, data)
+
+    def flow(root, job_id):
+        if failure == "crash":
+            queue.request_stop()
+            pytest.fail("정지 기록 도중 실행기가 종료돼야 합니다.")
+        with pytest.raises(OSError, match="정지 JSON"):
+            queue.request_stop()
+        assert first.read()["status"] == "running" and first.stopping()
+        if failure == "publish":
+            first.begin_publish()
+            pytest.fail("정지한 실험의 게시를 시작했습니다.")
+        return job_id
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WorkflowRecord, "write", fail_json)
+        patch.setattr(training_pipeline, "training_workflow", flow)
+        if failure == "crash":
+            with pytest.raises(KeyboardInterrupt):
+                run_queue(queue)
+        else:
+            assert run_queue(queue).stop_confirmed
+    result = run_queue(WorkflowQueue(queue.root))
+    assert result.stopped and result.stop_confirmed == (failure != "crash")
+    assert result.pending == (entry.id,)
+    assert queue.entries(status="queued") == [following]
+    queue.acknowledge(result.pending)
+    assert run_queue(queue) == QueueResult(1, 0, False)
+
+
+def test_stop_notification_failure_rolls_back_request_deletion(queue, monkeypatch):
+    first, second = make_job(queue), make_job(queue)
+    entry, following = queue.enqueue_many([first, second])
+
+    def flow(root, job_id):
+        assert first.request_stop()
+        first.boundary()
+
+    monkeypatch.setattr(training_pipeline, "training_workflow", flow)
+    with queue._transaction() as db:
+        db.execute(
+            "CREATE TRIGGER reject_stop BEFORE INSERT ON recovered_stops "
+            "BEGIN SELECT RAISE(ABORT, 'test rollback'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="test rollback"):
+        run_queue(queue)
+    with queue._transaction() as db:
+        assert db.execute("SELECT id FROM stop_requests").fetchone()[0] == entry.id
+        db.execute("DROP TRIGGER reject_stop")
+    assert run_queue(WorkflowQueue(queue.root)).stop_confirmed
+    with queue._transaction(write=False) as db:
+        assert db.execute("SELECT id FROM stop_requests").fetchone() is None
+    assert queue.entries(status="queued") == [following]
 
 
 def test_cli_stops_after_recovering_an_accepted_stop(queue, monkeypatch, capsys):

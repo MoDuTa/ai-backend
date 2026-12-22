@@ -403,7 +403,12 @@ class WorkflowQueue:
                 db.execute("INSERT INTO recovered_failures VALUES (?)", (entry.id,))
             else:
                 db.execute("DELETE FROM fail_fast WHERE id=?", (entry.id,))
-            if stop_requested:
+            # JSON을 재조회하지 못해도 정지 요청을 미확인 결과로 넘긴다.
+            # 통지 저장이 실패하면 요청 삭제와 종료 상태 변경도 함께 롤백된다.
+            requested = db.execute(
+                "DELETE FROM stop_requests WHERE id=? RETURNING id", (entry.id,)
+            ).fetchone()
+            if stop_requested or requested is not None:
                 db.execute("INSERT INTO recovered_stops VALUES (?)", (entry.id,))
 
     def _reconcile(
