@@ -214,7 +214,8 @@ def validate_fields(path, schema):
 
 
 def reuse_previous(
-    destination, schema, revision, sources, missing, catalog, local_only, check_inputs, estimate_sources
+    destination, schema, revision, sources, missing, catalog, local_only, check_inputs, estimate_sources,
+    *, shared=False,
 ):
     """직전 판본과 모든 입력이 같은 월만 새 폴더에 복사한다. 원본과 링크하지 않는다."""
     import shutil
@@ -250,6 +251,10 @@ def reuse_previous(
         or info.get("local_only") is not local_only
     ):
         return None
+    if shared:
+        from ai_backend.features.sharing_policy import check_dataset
+
+        check_dataset(previous, info)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent, prefix=".publish-") as tmp:
         ready = Path(tmp)

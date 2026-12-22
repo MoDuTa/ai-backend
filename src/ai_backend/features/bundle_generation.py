@@ -16,7 +16,7 @@ from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.features.monthly_inputs import validate_status_sources
 from ai_backend.features.monthly_quality import target_quality
 from ai_backend.features.regions import DAEJEON
-from ai_backend.features.sharing_policy import srtm_local_only
+from ai_backend.features.sharing_policy import check_dataset, srtm_local_only
 from ai_backend.features.target_bundle import (
     ESTIMATED,
     RECORDED,
@@ -286,10 +286,13 @@ def append_files(folder, staged, *, local=False):
 
 
 def add_estimates(
-    folder, inputs, paths, sources, horizon, base_sources, catalog, check_inputs
+    folder, inputs, paths, sources, horizon, base_sources, catalog, check_inputs, *, shared=False
 ):
     info = json.loads((folder / "manifest.json").read_bytes())
-    recover_local_quality(folder, info)
+    if shared:
+        check_dataset(folder, info)
+    else:
+        recover_local_quality(folder, info)
     quality = unified.read_coverage(folder, info)
     if (
         info["source_versions"] != base_sources
@@ -316,5 +319,7 @@ def add_estimates(
         check_inputs()
         if versions != file_versions(paths):
             raise ValueError("추정 정답 생성 중 입력이 변경됐습니다.")
-        append_files(folder, stage, local=True)
+        if shared:
+            check_dataset(folder, info)
+        append_files(folder, stage, local=not shared)
     return info["feature_rows"], info["target_rows"]

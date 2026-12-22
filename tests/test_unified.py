@@ -397,6 +397,46 @@ def test_seoul_preserves_targets_and_requires_evidence(tmp_path, minutes):
         common.generate("2024-06")
 
 
+def test_common_cli_blocks_private_custom_output_on_drive(tmp_path, monkeypatch, capsys):
+    import sys
+
+    import pyarrow as pa
+
+    from ai_backend.features.build_monthly_dataset import main
+    from ai_backend.features.custom_features import CustomFeature, register_custom_feature
+
+    drive = tmp_path / "drive"
+    write_fixture(drive)
+    name = "raw/visitors/may.parquet"
+    path = drive / name
+    path.parent.mkdir(parents=True)
+    table = pa.table({"id": [1], "at": ["2024-05-06 07:00"], "x": [2]})
+    pq.write_table(table.replace_schema_metadata({b"local_only": b"true"}), path)
+    register_custom_feature(
+        drive, CustomFeature("방문자", (name,), "station", ("id",), "at", ("x",), 10)
+    )
+    shared = drive / "sets"
+    args = [
+        "build", "--drive-root", str(drive), "--month", "2024-05",
+        "--unified-revision", "1", "--output-dir",
+    ]
+    monkeypatch.setattr(sys, "argv", [*args, str(tmp_path / "other" / ".." / "drive" / "sets")])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1 and "로컬 전용" in capsys.readouterr().err
+    assert not shared.exists()
+
+    local = tmp_path / "sets"
+    monkeypatch.setattr(sys, "argv", [*args, str(local)])
+    main()
+    manifest = next(local.glob("features-*/2024-05/manifest.json"))
+    assert json.loads(manifest.read_bytes())["local_only"] is True
+    pq.write_table(table, path)
+    monkeypatch.setattr(sys, "argv", [*args, str(shared)])
+    main()
+    assert next(shared.glob("features-*/2024-05/manifest.json")).is_file()
+
+
 def test_custom_columns_partial_files_and_private(tmp_path):
     from ai_backend.features.custom_features import (
         CustomFeature,

@@ -77,7 +77,7 @@ from ai_backend.features.seoul_weather import (
     stage_pressure,
     stage_weather_fills,
 )
-from ai_backend.features.sharing_policy import srtm_local_only
+from ai_backend.features.sharing_policy import NOTICE, check_dataset, srtm_local_only
 from ai_backend.features.station_batches import BatchCallback, write_station_batches
 from ai_backend.local_job import local_job
 from ai_backend.preprocessing.neighbor_usage_nd import (
@@ -509,13 +509,18 @@ def build_monthly_dataset(
                 "학습셋 생성 중 입력 파일이 변경됐습니다. 다시 실행하세요."
             )
 
+    # CLI 직접 출력은 게시 함수를 거치지 않는다. Drive에 임시 사본을 만들기 전에 검사한다.
+    shared_output = common and destination.resolve().is_relative_to(drive.resolve())
+    if shared_output and local_only:
+        raise ValueError(NOTICE)
     if common and destination.exists():
         return bundle_generation.add_estimates(destination, inputs, estimates_paths,
-            estimate_sources, horizon, sources, catalog.digest, check_inputs)
+            estimate_sources, horizon, sources, catalog.digest, check_inputs, shared=shared_output)
     if common and unified_revision > 1:
         check_inputs()
         reused = unified.reuse_previous(destination, schema, unified_revision, sources,
-            [key for key in groups if key not in selected], catalog.digest, local_only, check_inputs, estimate_sources)
+            [key for key in groups if key not in selected], catalog.digest, local_only, check_inputs, estimate_sources,
+            shared=shared_output)
         if reused:
             report(BuildStage.SAVE)
             return reused
@@ -735,6 +740,8 @@ def build_monthly_dataset(
         manifest.write_text(
             json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        if shared_output:
+            check_dataset(scratch, metadata)
         # 복사가 끝난 결과만 완성된 월 폴더 이름으로 게시합니다.
         parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=parent, prefix=".publish-") as temp_out:
