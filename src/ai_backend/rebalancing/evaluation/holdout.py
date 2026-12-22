@@ -7,7 +7,10 @@ import re
 from datetime import date
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
+
+from ai_backend.preprocessing.output_lock import output_lock
 
 from ..regions import SEOUL, get_region
 from .periods import check_model_period
@@ -23,9 +26,47 @@ def _claims(region=SEOUL):
 
 
 def check_unused(days, region=SEOUL):
+    """빠른 사전 검사. 실제 접근 권한은 반드시 같은 지역 잠금 아래에서 확정한다."""
+    claims = _claims(region)
+    if not claims.exists():
+        return
+    # 이전 버전의 루트 날짜 잠금과 새로 한 번에 게시한 후보별 잠금을 모두 읽는다.
+    folders = [claims] + [
+        path for path in claims.iterdir() if re.fullmatch("[a-f0-9]{32}", path.name)
+    ]
     for day in days:
-        if (_claims(region) / f"{day.isoformat()}.lock").exists():
+        if any((folder / f"{day.isoformat()}.lock").exists() for folder in folders):
             raise ValueError(f"{day}은 이미 최종 시험에 사용한 날짜입니다.")
+
+
+def _usage(claims):
+    path = claims / "usage.json"
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict) or any(
+        not isinstance(row, list) for row in data.values()
+    ):
+        raise ValueError("날짜 사용 이력을 확인할 수 없습니다.")
+    return data
+
+
+def record_usage(days, purpose, region=SEOUL):
+    """같은 PC의 일반 실행은 첫 입력 접근 직전에 날짜를 기록한다. 실패해도 사용 이력은 남긴다."""
+    claims = _claims(region)
+    claims.mkdir(parents=True, exist_ok=True)
+    days = tuple(days)
+    with output_lock(claims / ".access"):
+        check_unused(days, region)
+        usage = _usage(claims)
+        for day in days:
+            purposes = usage.setdefault(day.isoformat(), [])
+            if purpose not in purposes:
+                purposes.append(purpose)
+        with TemporaryDirectory(dir=claims, prefix=".pending-") as tmp:
+            path = Path(tmp) / "usage.json"
+            path.write_text(json.dumps(usage, sort_keys=True), encoding="utf8")
+            path.replace(claims / "usage.json")
 
 
 def summary(key, region=SEOUL):
@@ -114,6 +155,7 @@ def _check_dates(entry, excluded):
             "읽을 수 없는 일괄 기록이 있어 미사용 여부를 확인할 수 없습니다."
         )
     used = {d.isoformat() for d in excluded}
+    used.update(_usage(_claims(region)))
     for r in records:
         used.update(r["validation_dates"])
         used.update(r.get("test_dates", []))
@@ -199,28 +241,32 @@ class Trial:
             or json.loads(json.dumps(model)) != entry["model_c"]
         ):
             raise ValueError("검증 시점의 정책·모델·설정·코드와 다릅니다.")
-        _check_dates(entry, self.excluded)
         claims = _claims(self.region)
         claims.mkdir(parents=True, exist_ok=True)
         folder = claims / self.key
-        try:
-            folder.mkdir()
-        except FileExistsError as exc:
-            raise ValueError("이미 개봉한 최종 시험입니다.") from exc
-        self._claimed = True
         frozen = {
             "validation": entry,
             "output": self.output,
             "excluded": [d.isoformat() for d in self.excluded],
         }
-        (folder / "candidate.json").write_text(
-            json.dumps(frozen, ensure_ascii=False), encoding="utf8"
-        )
-        for day in sorted(self.days):
-            with (claims / f"{day.isoformat()}.lock").open(
-                "x", encoding="ascii"
-            ) as stream:
-                stream.write(self.key)
+        # 예약 중단으로 남은 .pending-*는 개봉 기록이 아니다. 새 실행에서 무시한다.
+        with TemporaryDirectory(dir=claims, prefix=".pending-") as tmp:
+            stage = Path(tmp) / self.key
+            stage.mkdir()
+            (stage / "candidate.json").write_text(
+                json.dumps(frozen, ensure_ascii=False), encoding="utf8"
+            )
+            for day in sorted(self.days):
+                (stage / f"{day.isoformat()}.lock").write_text(
+                    self.key, encoding="ascii"
+                )
+            with output_lock(claims / ".access"):
+                if folder.exists():
+                    raise ValueError("이미 개봉한 최종 시험입니다.")
+                _check_dates(entry, self.excluded)
+                # 입력을 읽기 직전 이 한 번의 이름 변경으로 후보와 모든 날짜를 함께 소진한다.
+                stage.rename(folder)
+                self._claimed = True
 
     def run(self, drive, model_c):
         from ..experiments import run_batch

@@ -125,7 +125,7 @@ def run_batch(
     if _trial and _trial.region != region:
         raise ValueError("최종 시험 후보 지역이 다릅니다.")
     limits = experiment_limits(budget)
-    from .evaluation.holdout import check_unused
+    from .evaluation.holdout import check_unused, record_usage
     from .policy_checkpoints import _code_hash
 
     check_unused(days, region)
@@ -182,6 +182,8 @@ def run_batch(
             )
         if _trial:
             _trial.claim(days, seeds, budget, records, source.metadata, code_hash)
+        else:
+            record_usage(days, "batch", region)
         for day in sorted(days):
             data = inputs.load_day(drive, day, area.directory("cache"))
             average = inputs.load_average(drive, day)

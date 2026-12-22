@@ -93,9 +93,11 @@ class PolicyJob:
 
 def _inputs(drive, days, report, region, inputs, store):
     from ai_backend.rebalancing.evaluation.dispatch import mock_network
+    from ai_backend.rebalancing.evaluation.holdout import record_usage
 
     process = psutil.Process()
     cache = region.directory("cache")
+    record_usage(days, "training", region.id)
     for i, day in enumerate(days, 1):
         report(stage=f"{region.label} 자료 준비 · {day} ({i}/{len(days)})")
         forecast = inputs.load_average(drive, day)

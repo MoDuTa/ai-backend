@@ -18,7 +18,7 @@ from ..version import code_hash
 from .day import run_day
 from .diagnostics import PolicyDiagnostics
 from .dispatch import mock_network
-from .holdout import check_unused
+from .holdout import check_unused, record_usage
 from .periods import check_model_period
 from .recording import Recorder, publish, root
 from .scenarios import regional_presets, scenario_engine
@@ -127,6 +127,7 @@ def validate_day(
     day = settings.day
     with TemporaryDirectory(dir=base, prefix=".pending-") as tmp:
         if settings.predictor == "average":
+            record_usage([day], "validation", area.id)
             predictor = inputs.load_average(drive, day)
             forecast = {
                 "version": inputs.average_version,
@@ -149,6 +150,7 @@ def validate_day(
                     date.fromisoformat(min(version["training_days"])),
                     "정책 학습",
                 )
+            record_usage([day], "validation", area.id)
             predictor = source(day)
             forecast = predictor.metadata
         progress(f"{area.label} 전체 재고와 운행 이력 준비")

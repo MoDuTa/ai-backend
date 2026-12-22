@@ -136,6 +136,72 @@ def candidate(tmp_path, monkeypatch):
     return entry, save
 
 
+def _claim(trial):
+    entry = trial.entry
+    trial.claim(
+        trial.days,
+        trial.seeds,
+        entry["daily_budget"],
+        entry["policies"],
+        entry["model_c"],
+        entry["code_sha256"],
+    )
+
+
+@pytest.mark.parametrize("purpose", ["training", "validation", "batch"])
+def test_regular_use_blocks_prechecked_trial_before_any_results(candidate, purpose):
+    _, save = candidate
+    trial = holdout.Trial(save())
+    holdout.record_usage(trial.days[1:], purpose)
+    holdout.record_usage(trial.days[1:], purpose)
+    with pytest.raises(ValueError, match="이미 사용"):
+        _claim(trial)
+    assert not (holdout._claims() / trial.key).exists()
+
+
+def test_claim_and_regular_use_share_one_gate(candidate):
+    _, save = candidate
+    trial = holdout.Trial(save())
+    claims = holdout._claims()
+    claims.mkdir()
+    with holdout.output_lock(claims / ".access"):
+        with pytest.raises(FileExistsError):
+            _claim(trial)
+        with pytest.raises(FileExistsError):
+            holdout.record_usage(trial.days, "training")
+    _claim(trial)
+    with pytest.raises(ValueError, match="최종 시험"):
+        holdout.record_usage(trial.days, "batch")
+    assert not (claims / "usage.json").exists()
+
+
+def test_interrupted_reservation_does_not_consume_candidate_or_dates(
+    candidate, monkeypatch
+):
+    _, save = candidate
+    trial = holdout.Trial(save())
+    original = holdout.Path.write_text
+
+    def interrupt(path, *args, **kwargs):
+        if path.name == "2025-04-02.lock":
+            raise OSError("disk full")
+        return original(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(holdout.Path, "write_text", interrupt)
+        with pytest.raises(OSError, match="disk full"):
+            _claim(trial)
+    # 강제 종료로 정리되지 못한 임시 파일도 개봉한 날짜로 취급하지 않는다.
+    leftover = holdout._claims() / ".pending-aborted"
+    leftover.mkdir()
+    (leftover / "2025-04-01.lock").touch()
+    holdout.check_unused(trial.days)
+    _claim(holdout.Trial(trial.key))
+    for day in trial.days:
+        with pytest.raises(ValueError, match="최종 시험"):
+            holdout.check_unused([day])
+
+
 def test_lock_pins_actual_policy_and_rejects_second_run(candidate):
     entry, save = candidate
     key = save()
