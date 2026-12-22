@@ -37,6 +37,8 @@ class MonthlySelection:
             "공통 학습셋 판본", value=1, min=1, max=999999, precision=0
         ).props("outlined dense")
         self.version.bind_visibility_from(self.common, "value")
+        if datasets is None:
+            ui.label("기록 정답을 먼저 만들고, 근거가 있는 월은 추정 정답도 함께 만듭니다. 정답 정책은 학습할 때 선택합니다.").classes("subtle").bind_visibility_from(self.common, "value")
         self.drive, self.region, self.horizon = drive, region, horizon
         self.estimated, self.policy, self.prepare = estimated, policy, prepare
         self.checked: Period | None = None
@@ -84,8 +86,12 @@ class MonthlySelection:
             )
             if f is not None
         ]
+        self.policy_options = dict(policy.options) if policy is not None else {}
         for control in self.fields:
-            control.on_value_change(self.invalidate)
+            if self.datasets is not None and control in (estimated, policy):
+                control.on_value_change(self.change_policy)
+            else:
+                control.on_value_change(self.invalidate)
         self.check = (
             ui.button("공통 피처 확인", icon="checklist", on_click=self.scan)
             .props("outline no-caps")
@@ -115,15 +121,26 @@ class MonthlySelection:
             training,
             validation,
             bool(self.prepare is not None and self.prepare.value),
-            self.estimated.value,
-            self.policy.value if region == DAEJEON else None,
+            self.estimated.value if region != DAEJEON and not (self.common.value and self.datasets is None) else False,
+            ("A" if self.common.value and self.datasets is None else self.policy.value) if region == DAEJEON else None,
             int(self.version.value) if self.common.value else None,
         )
+
+    def change_policy(self):
+        refresh = self.checked is not None and self.common.value
+        self.invalidate()
+        if refresh:
+            return self.scan()
 
     def invalidate(self):
         # 조회 중 조건이 바뀌면 이전 결과와 사용자가 체크한 값이 남지 않도록 한다.
         self.revision += 1
         self.checked = None
+        if self.datasets is not None and self.enabled:
+            if self.policy is not None and self.policy.options != self.policy_options:
+                self.policy.set_options(self.policy_options)
+            if self.policy is None:
+                self.estimated.enable()
         if self.include_validation is not None:
             name = "학습" if self.include_validation.value else "생성"
             self.first.set_label(f"{name} 시작 월")
@@ -170,9 +187,13 @@ class MonthlySelection:
     def _existing(self, period):
         plan = self._plan(period)
         if all(plan.folder(m).is_dir() for m in period.months):
+            from ai_backend.features.target_bundle import period_summary
+            summary, missing = period_summary(plan.output / plan.profile, period.training, period.validation, plan.selected_policy)
+            if missing and plan.selected_policy in ("T02", "B", "C"):
+                raise ValueError("추정 정답 준비 불가 · " + missing)
             return plan, period_report(
-                plan.output / plan.profile, period.training, period.validation
-            )
+                plan.output / plan.profile, period.training, period.validation, plan.selected_policy
+            ), summary, missing
         return None
 
     async def scan(self):
@@ -201,13 +222,21 @@ class MonthlySelection:
                 ):
                     return
                 if saved:
-                    plan, self.coverage = saved
+                    plan, self.coverage, summary, missing = saved
+                    if missing:
+                        if self.policy is not None:
+                            self.policy.set_options({"A": self.policy_options["A"]})
+                        else:
+                            self.estimated.disable()
                     self.common_groups = plan.features
                     self.identity = bool(plan.station_identity)
                     self.note.set_text(
                         f"공통 학습셋 판본 {period.unified_revision} · 학습 {len(period.training)}개월 · 검증 {len(period.validation)}개월"
                     )
                     with self.options:
+                        ui.label(summary)
+                        if missing:
+                            ui.label("추정 정답 준비 불가 · " + missing).classes("text-warning")
                         render_coverage(self.coverage, names)
                     self.checked = period
                     self.on_change()

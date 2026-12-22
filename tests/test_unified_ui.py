@@ -57,6 +57,13 @@ def test_dashboard_common(city, monthly, tmp_path):
                 with user:
                     field.set_value(valid)
             await user.should_see("피처 보유율 · 피처 행 기준", retries=50)
+            await user.should_see("기간 경계 제외 전", retries=50)
+            if city == "seoul":
+                [target] = user.find(marker="training-estimated").elements
+                assert not target.value and not target.enabled
+            else:
+                [target] = user.find(marker="training-target-policy").elements
+                assert target.value == "A" and set(target.options) == {"A"}
             set_field("training-feature-mode", "subset")
             [groups] = user.find(marker="training-features").elements
             assert "weather" in groups.options and "weather" not in groups.value
@@ -121,9 +128,149 @@ def test_range_build_and_publish(tmp_path):
                     break
                 await asyncio.sleep(0.1)
             [profile] = finished
-            assert profile.startswith("features-unified1-")
+            assert profile.startswith("features-unified2-")
             for month in ("2024-05", "2024-06"):
                 for root in (output, drive / "training_sets"):
                     assert (root / profile / month / "quality.json").is_file()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("city", ["seoul", "daejeon"])
+def test_available_policy_switch(city, monthly, tmp_path):
+    from dataclasses import replace
+
+    from test_target_bundle import seoul_plan
+    from test_unified import identity_inputs
+
+    from ai_backend.preprocessing.rental_status import build_rental_status
+
+    if city == "seoul":
+        plan = seoul_plan(tmp_path)
+        train, valid = "2024-01", "2024-02"
+        for month in (train, valid):
+            build_rental_status(plan.drive, month)
+        initial, selected = "T01", "T02"
+    else:
+        identity_inputs(monthly)
+        plan = replace(monthly, station_identity=True, unified_revision=1)
+        train, valid = "2025-06", "2025-07"
+        initial, selected = "A", "C"
+    for month in (train, valid):
+        plan.generate(month)
+    page = partial(
+        dashboard, plan.drive, plan.datasets, tmp_path / "models", tmp_path / "jobs"
+    )
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            if city == "daejeon":
+                await select_daejeon(user)
+            else:
+                await user.open("/")
+                await user.should_see("Drive 연결됨", retries=100)
+
+            def set_field(marker, value):
+                [field] = user.find(marker=marker).elements
+                with user:
+                    field.set_value(value)
+
+            user.find(kind=ui.tab, content="학습").click()
+            set_field("training-horizon", 60)
+            await user.should_see(kind=ui.checkbox, content=train, retries=100)
+            [field] = user.find(kind=ui.select, content="피처 조합").elements
+            with user:
+                field.set_value(plan.profile)
+            await user.should_see(marker="training-target-samples", retries=80)
+            user.find(kind=ui.checkbox, content=train).click()
+            for label in ("검증 시작 월", "검증 종료 월"):
+                [control] = user.find(kind=ui.select, content=label).elements
+                with user:
+                    control.set_value(valid)
+            await user.should_see(f"{initial} · 기간 경계 제외 전", retries=60)
+            if city == "daejeon":
+                set_field("training-target-policy", selected)
+            else:
+                set_field("training-estimated", True)
+            await user.should_see(f"{selected} · 기간 경계 제외 전", retries=60)
+            user.find(kind=ui.tab, content="워크플로우").click()
+            await user.should_see(marker="workflow-check")
+            set_field("workflow-horizon", 60)
+            set_field("workflow-unified", True)
+            for kind, value in (("train", train), ("validation", valid)):
+                for part in ("start", "end"):
+                    set_field(f"workflow-{kind}-{part}", value)
+            user.find(marker="workflow-check").click()
+            await user.should_see(f"{initial} · 기간 경계 제외 전", retries=120)
+            if city == "daejeon":
+                set_field("workflow-target-policy", selected)
+            else:
+                user.find(
+                    kind=ui.checkbox, content="학습·검증 정답에 추정 0건 포함"
+                ).click()
+            await user.should_see(f"{selected} · 기간 경계 제외 전", retries=120)
+
+    asyncio.run(exercise())
+
+
+def test_restore_policy_requires_saved_profile(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from test_target_bundle import seoul_plan
+
+    import ai_backend.ui.dashboard as dashboard_ui
+    from ai_backend.preprocessing.rental_status import build_rental_status
+    from ai_backend.training.build_targets import ESTIMATED_TARGET_BASIS
+
+    plan = seoul_plan(tmp_path)
+    for month in ("2024-01", "2024-02"):
+        build_rental_status(plan.drive, month)
+    plan.generate("2024-01")
+    plan.publish("2024-01", plan.verify("2024-01"))
+    callbacks, loaded = {}, []
+    original = dashboard_ui.validation_workspace
+
+    def capture(*args, **kwargs):
+        callbacks[kwargs["region"]] = kwargs["load_settings"]
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dashboard_ui, "validation_workspace", capture)
+    monkeypatch.setattr(
+        dashboard_ui.TrainingSettingsState,
+        "load_model",
+        lambda self, item: loaded.append(item.manifest["profile"]),
+    )
+    page = partial(
+        dashboard, plan.drive, plan.datasets, tmp_path / "models", tmp_path / "jobs"
+    )
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=100)
+            info = {
+                "region": "seoul",
+                "profile": plan.profile + "9",
+                "target_basis": ESTIMATED_TARGET_BASIS,
+                "selected_policy": "T02",
+                "target_policy_version": "v2",
+                "max_minutes": 60,
+            }
+            with user:
+                callbacks["seoul"](SimpleNamespace(region="seoul", manifest=info))
+            assert not loaded
+            assert user.notify.contains(
+                "저장된 정답 정책의 공통 학습셋을 찾을 수 없습니다. 학습셋을 새로고침하세요."
+            )
+            with user:
+                callbacks["seoul"](
+                    SimpleNamespace(
+                        region="seoul", manifest=dict(info, profile=plan.profile)
+                    )
+                )
+            assert loaded == [plan.profile]
+            await user.should_see(marker="training-estimated")
+            [picker] = user.find(marker="training-estimated").elements
+            assert picker.value
 
     asyncio.run(exercise())

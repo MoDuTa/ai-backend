@@ -630,7 +630,7 @@ def dataset_workspace(
             report = await run.io_bound(
                 read_quality, entry.files[0].with_name("quality.json")
             )
-            if entry.files[0].parent.parent.name.startswith("features-unified1-"):
+            if entry.files[0].parent.parent.name.startswith("features-unified"):
                 from ai_backend.features.unified import read_coverage
                 folder = entry.files[0].parent
                 try:
@@ -648,6 +648,14 @@ def dataset_workspace(
                 )
                 if not quality_box.is_deleted:
                     with quality_box:
+                        if "target_files" in report:
+                            ui.label("사용 가능 정답 · " + " / ".join(manifest["available_policies"]))
+                            for name, stats in report["target_files"].items():
+                                if stats["ready"]:
+                                    counts = ", ".join(f"{k} {v['count']:,}" for k, v in stats["target_coverage"].items())
+                                    ui.label(f"{name} · {counts}").classes("text-sm")
+                                else:
+                                    ui.label(f"{folder.name} · {stats['reason']}").classes("text-warning")
                         quality_view(report, manifest)
 
     def show_entries() -> None:
@@ -1327,13 +1335,19 @@ def dataset_workspace(
                     details += f" · 중복 키 검사 통과 · 유효 정답 없는 날 {len(quality['missing_target_days'])}일"
                 if monthly.region == DAEJEON and quality and (summary := long_target_summary(quality)):
                     details += f" · {summary}"
-            if monthly.region == DAEJEON:
+            if monthly.unified_revision:
+                meta = await run.io_bound(read_report, saved / "manifest.json")
+                details += " · 정답 " + " / ".join(meta["available_policies"])
+                for item in meta["target_files"].values():
+                    if not item["ready"]:
+                        details += f" · {month} {item['reason']}"
+            if monthly.region == DAEJEON and monthly.unified_revision is None:
                 build_detail.set_text(f"정답 정책 {monthly.target_policy} · {details}")
             else:
                 build_detail.set_text(f"{details} · 공유 Drive에 복사 중…")
                 try:
                     published = await run.io_bound(
-                        publish_monthly_dataset, saved, output_dir, monthly.drive
+                        publish_monthly_dataset, saved, output_dir, monthly.drive, region=monthly.region
                     )
                 except (OSError, ValueError) as exc:
                     build_detail.set_text(f"{details} · Drive 공유 실패 · {exc}")
