@@ -308,6 +308,15 @@ def test_annual_data_without_monthly_observations(drive):
     inputs = find_month_inputs(drive, MONTH, region="daejeon")
     for key in ("pressure", "weather", "precipitation"):
         assert key not in inputs.files and "해당 월 자료" in inputs.custom_errors[key]
+    with pytest.raises(ValueError, match="기상 필수 열 누락"):
+        find_month_inputs(drive, MONTH, region="daejeon", strict=True)
+    annual(drive, "weather_filled", df.assign(
+        temperature_c=9, relative_humidity_pct=37, wind_speed_ms=2,
+        precipitation_1h_mm=0, precipitation_type=0,
+    ))
+    checked = find_month_inputs(drive, MONTH, region="daejeon", strict=True)
+    assert "weather" not in checked.files
+    assert "해당 월 자료" in checked.custom_errors["weather"]
 
 
 def test_common_holidays_survive_move_and_rollback(drive, tmp_path):

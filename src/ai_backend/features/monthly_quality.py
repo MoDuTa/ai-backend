@@ -114,7 +114,7 @@ def target_quality(db, features, targets, start, end, horizon, rows, ranges=None
             windows[key] = 0
             marker = f"t.{estimate_marker}_{key}"
             test = f"{marker} > 0" if estimate_marker == "estimated_slots" else f"{marker} IS NOT NULL"
-            totals += f", countif({test})"
+            totals += f", count(*) FILTER (WHERE {test})"
     any_valid = " OR ".join(
         f"{quote_column(key)} IS NOT NULL" for key in target_columns
     )

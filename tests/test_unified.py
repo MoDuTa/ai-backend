@@ -739,3 +739,39 @@ def test_invalid_custom_definition_blocks_unified_only(tmp_path, payload):
     assert load_custom_features(drive) == {}
     with pytest.raises(ValueError, match=path.name):
         MonthlyPipeline(drive, tmp_path / "sets", (), "seoul", unified_revision=1)
+
+
+@pytest.mark.parametrize("marker", ["estimated_slots", "last_estimate"])
+def test_estimated_windows_skip_unmatched_station_batch(tmp_path, monkeypatch, marker):
+    from datetime import date
+
+    from ai_backend.features import monthly_quality
+    from ai_backend.training.prediction_horizons import DEFAULT_HORIZON
+
+    monkeypatch.setattr(monthly_quality, "station_batch_size", lambda: 1)
+    features, targets = tmp_path / "features.parquet", tmp_path / "targets.parquet"
+    frame = pd.DataFrame(
+        {"station_no": ["a", "b"], "prediction_at_kst": pd.Timestamp("2025-06-01")}
+    )
+    frame.to_parquet(features, index=False)
+    matched = frame.iloc[1:].copy()
+    for key in DEFAULT_HORIZON.target_columns:
+        matched[key] = 1
+    matched[f"{marker}_0_30"] = (
+        1 if marker == "estimated_slots" else pd.Timestamp("2025-06-01")
+    )
+    matched[f"{marker}_30_60"] = 0 if marker == "estimated_slots" else pd.NaT
+    matched.to_parquet(targets, index=False)
+    with duckdb.connect() as db:
+        stats = monthly_quality.target_quality(
+            db,
+            features,
+            targets,
+            date(2025, 6, 1),
+            date(2025, 7, 1),
+            DEFAULT_HORIZON,
+            2,
+            estimate_marker=marker,
+        )
+    assert stats["matched_target_rows"] == 1
+    assert stats["estimated_target_windows"] == {"0_30": 1, "30_60": 0}

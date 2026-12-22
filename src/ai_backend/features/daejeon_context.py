@@ -133,12 +133,17 @@ def annual_inputs(root, start, source, *, strict=False):
     for path in paths:
         if info["outputs"][path.name]["sha256"] != checksum(path):
             raise ValueError(f"대전 기상 자료 체크섬 불일치 · {path.name}")
+        if strict and source == "weather_filled":
+            # 빈 월로 판정하기 전에 전년도 경계 파일까지 각각 검사한다.
+            required = {
+                "nx", "ny", "observed_at_kst", "temperature_c", "relative_humidity_pct",
+                "wind_speed_ms", "precipitation_1h_mm", "precipitation_type",
+            }
+            if missing := required.difference(pq.read_schema(path).names):
+                raise ValueError(f"대전 기상 필수 열 누락 · {path.name} · {', '.join(sorted(missing))}")
     end = (start + timedelta(days=32)).replace(day=1)
     with duckdb.connect(config={"threads": 1}) as db:
         stage_observations(db, paths, start, end, pressure=source == "asos_pressure_hourly")
-        if strict and source == "weather_filled":
-            db.execute("SELECT temperature_c, relative_humidity_pct, wind_speed_ms, "
-                       "precipitation_1h_mm, precipitation_type FROM weather LIMIT 0")
     return (*paths, receipt)
 
 
