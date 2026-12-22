@@ -115,6 +115,50 @@ def test_different_reports_cannot_receive_a_joint_ranking(mismatch: str):
     assert not ranks and reason
 
 
+@pytest.mark.parametrize(
+    "counts, comparable",
+    [
+        ((4, 6), False),
+        ((4, 4), True),
+        ((None, 6), True),
+        ((None, 4, 4), True),
+        ((None, 4, 6), False),
+        ((4, None, 6), False),
+        ((4, 6, None), False),
+    ],
+)
+def test_ranking_compares_known_candidate_counts_across_models(counts, comparable):
+    selected = {}
+    for i, count in enumerate(counts):
+        scores = report(i + 1, (i + 1) ** 2)
+        if count is not None:
+            for row in (scores["overall"], scores["monthly"]["2024-03"]):
+                for target in TARGETS:
+                    row[target]["candidate_samples"] = count
+        selected[str(i)] = scores
+
+    ranked, reason = comparable_flow_scores(selected, "mae")
+    if comparable:
+        assert ranked == [(str(i), i + 1) for i in range(len(counts))]
+        assert not reason
+    else:
+        assert not ranked and "후보 표본 수" in reason
+
+
+def test_ranking_checks_each_month_and_target_even_when_totals_match():
+    first, second = report(1, 1), report(2, 4)
+    for scores, counts in ((first, (4, 6)), (second, (6, 4))):
+        scores["comparison_context"]["datasets"]["2024-04"] = "b" * 64
+        scores["monthly"]["2024-04"] = deepcopy(scores["monthly"]["2024-03"])
+        for target in TARGETS:
+            scores["overall"][target]["samples"] = 6
+        scores["overall"][TARGETS[-1]]["candidate_samples"] = 10
+        for month, count in zip(("2024-03", "2024-04"), counts, strict=True):
+            scores["monthly"][month][TARGETS[-1]]["candidate_samples"] = count
+    ranked, reason = comparable_flow_scores({"A": first, "B": second}, "rmse")
+    assert not ranked and "후보 표본 수" in reason
+
+
 def test_daejeon_policy_labels_and_comparison_notice():
     from ai_backend.training.daejeon_policy import BASES
 

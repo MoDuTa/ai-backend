@@ -290,11 +290,14 @@ def comparable_flow_scores(
         return [], " ".join(sorted(reasons))
     if len(selected) == 1:
         return [], "같은 평가 조건의 기록을 두 개 이상 선택하면 순위를 볼 수 있습니다."
-    if len({row.get("max_minutes", 60) for row in selected.values()}) > 1:
+    durations = {row.get("max_minutes", 60) for row in selected.values()}
+    if len(durations) > 1:
         return [], "최대 예측 시간이 달라 개별 점수만 표시합니다."
+    horizon = PredictionHorizon(next(iter(durations)))
+    targets = horizon.targets
     reference = None
+    candidate_counts: dict[tuple[str, str], int] = {}
     for report in selected.values():
-        targets = PredictionHorizon(report.get("max_minutes", 60)).targets
         context = report.get("comparison_context")
         if not isinstance(context, dict):
             return [], "평가 조건이 기록되지 않은 실행이 있어 개별 점수만 표시합니다."
@@ -343,6 +346,18 @@ def comparable_flow_scores(
                 "평가 종류·지역·피처·정답·월별 데이터 버전·표본 또는 계산 방식이 다른 기록은 개별 점수만 표시합니다.",
             )
         reference = conditions
+        # 첫 기록이 구버전이어도 각 월·타깃에서 처음 확인한 후보 수와 대조한다.
+        for month, row in monthly.items():
+            for target in targets:
+                count = row[target].get("candidate_samples")
+                if count is None:
+                    continue
+                if candidate_counts.setdefault((month, target), count) != count:
+                    label = horizon.model_labels[target]
+                    return (
+                        [],
+                        f"{month} {label} 후보 표본 수가 달라 순위와 개선율 없이 개별 점수만 표시합니다.",
+                    )
     ranked = rank_reports(selected, metric)
     if len(ranked) < 2:
         return (
