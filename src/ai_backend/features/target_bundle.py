@@ -257,13 +257,21 @@ def check_bundle(info, quality, folder: Path | None = None):
             choose(info, key)
 
 
+def recorded_quality(report):
+    """추정 정답을 보완할 때도 유지해야 하는 피처 및 기록 정답 집계."""
+    return (
+        {k: v for k, v in report.items() if k not in ("available_policies", "target_files")},
+        report["target_files"][RECORDED],
+    )
+
+
 def is_estimate_append(old, new):
     """추정 정답만 보완한 같은 판본인지 게시와 조회에서 동일하게 확인한다."""
     return (
         is_bundle(old)
         and is_bundle(new)
-        and not old["target_files"][ESTIMATED]["ready"]
-        and new["target_files"][ESTIMATED]["ready"]
+        and ESTIMATED not in names(old)
+        and ESTIMATED in names(new)
         and all(
             old.get(key) == new.get(key)
             for key in (
@@ -274,6 +282,10 @@ def is_estimate_append(old, new):
                 "feature_id",
                 "dataset_id",
                 "source_versions",
+                "feature_rows",
+                "target_rows",
+                "target_columns",
+                "missing_optional_groups",
                 "regional_catalog_sha256",
                 "target_basis",
                 "station_identity",

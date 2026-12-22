@@ -24,6 +24,7 @@ from ai_backend.features.target_bundle import (
     is_estimate_append,
     names,
     policies,
+    recorded_quality,
     rule,
 )
 from ai_backend.local_job import local_job
@@ -218,7 +219,8 @@ def _append_files(folder, staged, *, local):
     if not resume_quality and actual_hash != old["quality_sha256"]:
         raise ValueError("보완 중인 품질표 판본이 다릅니다.")
     current = new if resume_quality else old
-    check_bundle(current, unified.read_coverage(folder, current), folder)
+    current_quality = unified.read_coverage(folder, current)
+    check_bundle(current, current_quality, folder)
     reuse_target = target.exists()
     if reuse_target and checksum(target) != expected:
         raise FileExistsError("다른 판본의 추정 정답이 이미 있습니다.")
@@ -236,6 +238,10 @@ def _append_files(folder, staged, *, local):
             or quality.read_bytes() != original
         ):
             raise ValueError("추정 정답 게시 중 파일이 변경됐습니다.")
+        if not resume_quality:
+            incoming = json.loads((stage / "quality.json").read_bytes())
+            if recorded_quality(current_quality) != recorded_quality(incoming):
+                raise ValueError("기존 피처 또는 기록 정답의 품질 집계가 다릅니다.")
         # 완성된 파일만 배타적으로 공개한다. 이전 시도의 사본은 해시가 같을 때만 재사용한다.
         backup = unified.quality_backup(folder, old_bytes, new["quality_sha256"], local=local)
         created = replacing_quality = False

@@ -38,21 +38,34 @@ def fixed_files(roots):
 
 
 def append_and_check(plan, month, extra, prepare):
+    from shutil import copytree
+
     plan.generate(month)
     before = plan.verify(month)
     roots = (plan.folder(month), plan.publish(month, before))
     pinned = fixed_files(roots)
+    recorded_pc = replace(plan, datasets=plan.datasets.parent / "recorded")
+    copytree(roots[0], recorded_pc.folder(month))
     assert all(not (p / bundle.ESTIMATED).exists() for p in roots)
     with pytest.raises(ValueError, match=month):
         extra.verify(month)
     prepare()
     extra.generate(month)
     extra.publish(month, extra.verify(month))
+    # 추정 근거가 없는 PC가 공유할 때 기존 완료본을 내려쓰지 않는다.
+    shared = roots[1]
+    snapshot = {p: (checksum(p), p.stat().st_mtime_ns) for p in shared.iterdir()}
+    assert recorded_pc.publish(month, recorded_pc.verify(month)) == shared
+    assert snapshot == {p: (checksum(p), p.stat().st_mtime_ns) for p in shared.iterdir()}
+    assert not (recorded_pc.folder(month) / bundle.ESTIMATED).exists()
     assert fixed_files(roots) == pinned
     assert before == plan.verify(month)
     for p in roots:
         assert len(list(p.glob("*.parquet"))) == 3
         assert (p / bundle.ESTIMATED).is_file()
+    (shared / bundle.ESTIMATED).write_bytes(b"broken")
+    with pytest.raises((ValueError, OSError)):
+        recorded_pc.publish(month, before)
 
 
 def seoul_plan(tmp_path):
@@ -595,6 +608,22 @@ def test_drive_append_recovers_same_version_only(tmp_path, quality_installed):
     proof = extra.verify(month)
     local = plan.folder(month)
 
+    if not quality_installed:
+        report = shared / "quality.json"
+        saved = report.read_bytes()
+        data = json.loads(saved)
+        data["group_coverage"]["month"]["valid"] = 0
+        report.write_text(json.dumps(data), encoding="utf8")
+        (shared / "manifest.json").write_text(
+            json.dumps({**json.loads(original), "quality_sha256": checksum(report)}),
+            encoding="utf8",
+        )
+        with pytest.raises(ValueError, match="품질"):
+            extra.publish(month, proof)
+        assert not (shared / bundle.ESTIMATED).exists()
+        report.write_bytes(saved)
+        (shared / "manifest.json").write_bytes(original)
+
     # 프로세스가 추정 파일 또는 품질표까지 게시한 뒤 종료된 상태를 만든다.
     target = shared / bundle.ESTIMATED
     target.write_bytes(b"another version")
@@ -621,6 +650,34 @@ def test_drive_append_recovers_same_version_only(tmp_path, quality_installed):
     for name in ("quality.json", "manifest.json", bundle.ESTIMATED):
         assert checksum(shared / name) == checksum(local / name)
     assert extra.publish(month, proof) == shared
+
+
+def test_drive_append_rechecks_source_before_copy(tmp_path, monkeypatch):
+    from ai_backend.features import dataset_sharing
+
+    plan = seoul_plan(tmp_path)
+    month = "2024-01"
+    plan.generate(month)
+    shared = plan.publish(month, plan.verify(month))
+    before = {p: checksum(p) for p in shared.iterdir()}
+    for key in (month, "2024-02"):
+        build_rental_status(plan.drive, key)
+    extra = replace(plan, include_estimated_zeros=True)
+    extra.generate(month)
+    proof = extra.verify(month)
+    check = dataset_sharing.check_dataset
+
+    def change_after_check(folder, manifest):
+        check(folder, manifest)
+        if folder == plan.folder(month):
+            (folder / "manifest.json").write_text(
+                json.dumps({**manifest, "local_only": True}), encoding="utf8"
+            )
+
+    monkeypatch.setattr(dataset_sharing, "check_dataset", change_after_check)
+    with pytest.raises(ValueError, match="공유 중 학습셋 파일이 변경"):
+        extra.publish(month, proof)
+    assert {p: checksum(p) for p in shared.iterdir()} == before
 
 
 def test_drive_append_serializes_publishers_and_resumes_after_cancel(tmp_path, monkeypatch):
