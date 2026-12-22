@@ -88,13 +88,16 @@ def test_reject_wrong_region_or_drive_before_reading_trips(
     assert not sources
 
 
-def test_tashu_forecast_dispatch_and_offline_diagnostics(tmp_path, monkeypatch):
+@pytest.mark.parametrize("budget_only", [False, True])
+def test_tashu_forecast_dispatch_and_offline_diagnostics(
+    tmp_path, monkeypatch, budget_only
+):
     monkeypatch.chdir(tmp_path)
     sample = {"active": 3, "slots": 4, "rate": 0.75, "inactive": {"missing_range": 1}}
 
     def saved(key, region):
         assert (key, region) == ("sample", DAEJEON)
-        return {
+        summary = {
             **sample,
             "by_center": {"1": sample},
             "intervals": [
@@ -105,7 +108,8 @@ def test_tashu_forecast_dispatch_and_offline_diagnostics(tmp_path, monkeypatch):
                     remaining=0,
                 )
             ],
-        }, {
+        }
+        return (None if budget_only else summary), {
             "limit": 100,
             "closing_remaining": 0,
             "offer_unavailable_at": "2026-05-06T00:09:00+09:00",
@@ -140,9 +144,14 @@ def test_tashu_forecast_dispatch_and_offline_diagnostics(tmp_path, monkeypatch):
                 assert interval.value == (0 if key == "A" else 10)
                 assert not interval.enabled
             user.find(kind=ui.button, content="적용률·예산 진단").click()
-            await user.should_see("정책 적용 가능 75.0%")
             await user.should_see("추가 지급 제안 중단 · 00:09:00")
-            await user.should_see("제외 사유 · 적정 재고 1")
+            await user.should_see("일 예산 100P · 마감 잔액 0P")
+            if budget_only:
+                await user.should_see("이전 검증에는 적용률 기록이 없습니다.")
+                await user.should_not_see("정책 적용 가능 75.0%")
+            else:
+                await user.should_see("정책 적용 가능 75.0%")
+                await user.should_see("제외 사유 · 적정 재고 1")
             mode.set_value("비교·판정")
             await user.should_see("타슈 모의 실험")
 

@@ -27,6 +27,14 @@ def _missing(row):
 
 
 def show_diagnostics(summary, budget):
+    if budget:
+        at = budget["offer_unavailable_at"]
+        end = (
+            datetime.fromisoformat(at).strftime("%H:%M:%S") if at else "하루 동안 가능"
+        )
+        ui.label(
+            f"추가 지급 제안 중단 · {end}   |   일 예산 {budget['limit']:,}P · 마감 잔액 {budget['closing_remaining']:,}P"
+        )
     if not summary:
         ui.label("이전 검증에는 적용률 기록이 없습니다. 새 하루 검증에서 확인하세요.")
         return
@@ -37,14 +45,6 @@ def show_diagnostics(summary, budget):
     ui.label(
         "강화학습에 필요한 입력이 갖춰진 비율입니다. 예산과 실제 지급 여부는 별도로 집계하며, 제외 사유는 첫 항목만 셉니다."
     ).classes("subtle")
-    if budget:
-        at = budget["offer_unavailable_at"]
-        end = (
-            datetime.fromisoformat(at).strftime("%H:%M:%S") if at else "하루 동안 가능"
-        )
-        ui.label(
-            f"추가 지급 제안 중단 · {end}   |   일 예산 {budget['limit']:,}P · 마감 잔액 {budget['closing_remaining']:,}P"
-        )
     for label, rows, timeline in (
         ("센터", summary["by_center"].items(), False),
         ("시각", ((r["at"], r) for r in summary["intervals"]), True),
