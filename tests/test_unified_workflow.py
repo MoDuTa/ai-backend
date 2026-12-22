@@ -16,20 +16,37 @@ from ai_backend.training.train_model_c import Selection, train_model_c
 from ai_backend.training.tuning_context import TuningContext
 
 
-def test_unified_tune_resume(monthly, tmp_path, monkeypatch):
-    import ai_backend.flows.training_pipeline as pipeline
+@pytest.mark.parametrize("choice", ["A", "C", "T02"])
+def test_unified_tune_resume(monthly, tmp_path, monkeypatch, choice):
+    from test_target_bundle import seoul_plan
+    from test_unified import identity_inputs
 
-    plan = with_weather(monthly)
-    for month in ("2025-06", "2025-07"):
+    import ai_backend.flows.training_pipeline as pipeline
+    from ai_backend.features.target_bundle import policy_for
+    from ai_backend.preprocessing.rental_status import build_rental_status
+
+    if choice == "T02":
+        plan = replace(seoul_plan(tmp_path), include_estimated_zeros=True)
+        train, valid = "2024-01", "2024-02"
+        for month in (train, valid):
+            build_rental_status(plan.drive, month)
+    else:
+        if choice == "C":
+            identity_inputs(monthly)
+        plan = replace(
+            with_weather(monthly), station_identity=choice == "C", target_policy=choice
+        )
+        train, valid = "2025-06", "2025-07"
+    for month in (train, valid):
         plan.generate(month)
-    selection = Selection(plan.profile, ("2025-06",), "2025-07", "2025-07")
-    groups = ("month", "weather")
+    selection = Selection(plan.profile, (train,), valid, valid, policy=choice)
+    groups = ("month",) if choice == "T02" else ("month", "weather")
     model = read_model_run(
         train_model_c(
             plan.datasets,
             tmp_path / "reference",
             selection,
-            region="daejeon",
+            region=plan.region,
             settings={"rounds": 2, "num_threads": 1},
             training_features=groups,
         ),
@@ -38,6 +55,13 @@ def test_unified_tune_resume(monthly, tmp_path, monkeypatch):
     request = replace(
         request_for(tmp_path),
         unified_revision=1,
+        region=plan.region,
+        training=(train,),
+        start=valid,
+        end=valid,
+        station_identity=plan.station_identity,
+        target_policy=plan.target_policy,
+        include_estimated_zeros=plan.include_estimated_zeros,
         training_features=groups,
         rounds=None,
         settings=None,
@@ -60,9 +84,15 @@ def test_unified_tune_resume(monthly, tmp_path, monkeypatch):
                 execute_workflow(job)
         output = Path(execute_workflow(job))
     run = read_model_run(output, "공유")
-    study = TuningContext("daejeon").local(
+    study = TuningContext(plan.region).local(
         job.path.parent / "studies", job.read()["steps"]["tune"]["study_id"]
     )
+    assert policy_for(study.user_attrs) == policy_for(run.manifest) == choice
+    assert policy_for(run.manifest["tuning_origin"]) == choice
+    assert job.experiment().request.monthly.selected_policy == choice
+    if choice == "C":
+        with pytest.raises(ValueError, match="고정한 정답"):
+            replace(job.experiment().request, target_policy="B")
     assert run.training_features == model.training_features == groups
     assert run.columns == model.columns == tuple(study.user_attrs["feature_columns"])
     assert job.read()["steps"]["tune"]["status"] == "reused"
@@ -89,3 +119,40 @@ def test_first_workflow_pins_after_quality(monthly, tmp_path):
     assert "weather" not in run.training_features and "month" in run.training_features
     with pytest.raises(ValueError, match="판본"):
         replace(stored, pinned_datasets={"2025-06": "다른 ID"}).coverage()
+
+
+def test_repair_keeps_recorded_bundle_when_estimates_become_available(tmp_path):
+    from test_target_bundle import fixed_files, seoul_plan
+
+    import ai_backend.flows.training_pipeline as pipeline
+    from ai_backend.preprocessing.rental_status import build_rental_status
+
+    plan = seoul_plan(tmp_path)
+    month = "2024-01"
+    request = replace(
+        request_for(tmp_path),
+        region="seoul",
+        training=(month,),
+        target_policy=None,
+        station_identity=None,
+        start="2024-02",
+        end="2024-02",
+        unified_revision=1,
+    )
+    job = create_workflow(tmp_path / "jobs", request)
+    pipeline.generate_month.fn(job, request, month)
+    folder = plan.folder(month)
+    pinned = fixed_files((folder,))
+    manifest = (folder / "manifest.json").read_bytes()
+    original_id = plan.verify(month)
+    quality = folder / "quality.json"
+    quality.unlink()
+    assert pipeline.verify_month.fn(job, request, month) == original_id
+    for m in (month, "2024-02"):
+        build_rental_status(plan.drive, m)
+    quality.unlink()
+    with pytest.raises(ValueError, match="복구 결과"):
+        pipeline.verify_month.fn(job, request, month)
+    assert not quality.exists()
+    assert fixed_files((folder,)) == pinned
+    assert (folder / "manifest.json").read_bytes() == manifest

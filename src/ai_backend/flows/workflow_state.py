@@ -110,6 +110,7 @@ class WorkflowRequest:
     unified_revision: int | None = None
     pinned_datasets: dict[str, str] | None = None
     unified_profile: str | None = None
+    pinned_policy: dict | None = None
 
     def __post_init__(self):
         PredictionHorizon(self.max_minutes)
@@ -121,7 +122,17 @@ class WorkflowRequest:
                 object.__setattr__(self, "unified_profile", plan.profile)
                 if self.region == DAEJEON:
                     object.__setattr__(self, "station_identity", plan.station_identity)
-        elif self.pinned_datasets is not None or self.unified_profile is not None:
+            from ai_backend.training.daejeon_policy import BASES, metadata
+            if self.region == DAEJEON:
+                if (self.target_policy or "A") not in BASES:
+                    raise ValueError("대전 정답 정책 A·B·C 중 하나를 선택하세요.")
+                expected = metadata(BASES[self.target_policy or "A"])
+            else:
+                expected = {"id": "T02", "version": "v2"} if self.include_estimated_zeros else {"id": "T01", "version": "v1"}
+            if self.pinned_policy is not None and self.pinned_policy != expected:
+                raise ValueError("대기열에 고정한 정답 정책·가중치가 변경됐습니다.")
+            object.__setattr__(self, "pinned_policy", expected)
+        elif self.pinned_datasets is not None or self.unified_profile is not None or self.pinned_policy is not None:
             raise ValueError("공통 판본을 확인하세요.")
         groups = training_groups(self.training_features, self.region, self.features)
         object.__setattr__(self, "training_features", groups)
@@ -151,7 +162,7 @@ class WorkflowRequest:
     def to_record(self) -> dict:
         """서울 요청은 지역 구분 이전의 실행기도 읽을 수 있는 형식으로 저장한다."""
         record = asdict(self)
-        for key in ("unified_revision", "pinned_datasets", "unified_profile"):
+        for key in ("unified_revision", "pinned_datasets", "unified_profile", "pinned_policy"):
             if record[key] is None:
                 del record[key]
         if self.training_features is None:
@@ -213,12 +224,12 @@ class WorkflowRequest:
             validation,
             self.horizon,
             self.algorithm,
-            variants or (self.training_features,),
+            variants or (self.training_features,), self.monthly.selected_policy,
         )
 
     def coverage(self):
         from ai_backend.training.feature_coverage import period_report
-        report = period_report(self.monthly.output / self.profile, *self.months())
+        report = period_report(self.monthly.output / self.profile, *self.months(), self.monthly.selected_policy)
         if self.pinned_datasets is not None and self.pinned_datasets != report.datasets:
             raise ValueError("공통 학습셋 판본이 변경됐습니다. 실험을 다시 확인하세요.")
         return report

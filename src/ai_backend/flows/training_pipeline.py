@@ -24,6 +24,7 @@ from prefect.settings import (
 
 from ai_backend.checkpoint_files import direct_path
 from ai_backend.core import settings as storage_settings
+from ai_backend.features import target_bundle
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import unversioned_feature_profile
 from ai_backend.features.monthly_quality import read_report
@@ -180,7 +181,7 @@ def month_folder(request: WorkflowRequest, month: str) -> Path:
         for name in (
             "manifest.json",
             "features.parquet",
-            "targets.parquet",
+            *((target_bundle.RECORDED, target_bundle.ESTIMATED) if request.unified_revision else (target_bundle.LEGACY,)),
             "quality.json",
         )
     ):
@@ -247,7 +248,7 @@ def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) ->
             _, manifest = repairable
             if all(
                 (folder / name).is_file()
-                for name in ("features.parquet", "targets.parquet", "quality.json")
+                for name in ("features.parquet", *target_bundle.names(read_report(manifest)), "quality.json")
             ):
                 raise
             matching_sources(request, month, read_report(manifest, preserve_io=True))
@@ -309,7 +310,12 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
                     rebuilt, request.region, current=pinned_sources
                 )
                 if (
-                    staged.monthly.verify(month) != original["dataset_id"]
+                    staged.monthly.verify(month) != target_bundle.choose(original, request.monthly.selected_policy)["dataset_id"]
+                    # 선택하지 않은 정답까지 같은 판본일 때만 원래 명세로 복구할 수 있다.
+                    or (target_bundle.is_bundle(original) and any(
+                        rebuilt.get(field) != original.get(field)
+                        for field in ("feature_id", "target_files", "quality_sha256")
+                    ))
                     or rebuilt.get("local_only") != original.get("local_only")
                     or not rebuilt_sources
                     or rebuilt_sources != pinned_sources
@@ -319,7 +325,7 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
                     or checksum(manifest) != pin
                 ):
                     raise ValueError(f"{month} 복구 결과가 원래 학습셋과 다릅니다.")
-                for name in ("features.parquet", "targets.parquet", "quality.json"):
+                for name in ("features.parquet", *target_bundle.names(original), "quality.json"):
                     target = folder / name
                     if not target.exists() or checksum(target) != checksum(
                         ready / name
@@ -411,6 +417,8 @@ def checked_model(
     # a bundle that records its complete settings before it can reuse or publish it.
     if run.region != request.region:
         raise ValueError("저장 모델과 워크플로우의 지역이 다릅니다.")
+    if request.unified_revision and target_bundle.policy_for(run.manifest) != request.monthly.selected_policy:
+        raise ValueError("저장 모델과 워크플로우의 공통 정답 정책이 다릅니다.")
     if request.region == DAEJEON and (
         manifest_target_basis(run.manifest)
         != daejeon_policy.BASES[request.target_policy]
@@ -509,7 +517,7 @@ def train_workflow_model(
                 training,
                 request.start,
                 request.end,
-                request.max_minutes,
+                request.max_minutes, request.monthly.selected_policy,
             ),
             region=request.region,
             inventory_dir=input_path(drive, INVENTORY_COUNTS)
@@ -806,7 +814,7 @@ def tune_workflow_settings(
                     training,
                     request.start,
                     request.end,
-                    request.max_minutes,
+                    request.max_minutes, request.monthly.selected_policy,
                 ),
                 tuning_space_from_config(request.algorithm, request.tuning_space),
                 region=request.region,
@@ -827,6 +835,8 @@ def tune_workflow_settings(
             origin = trial_origin(report, number)
 
         context.check(report)
+        if request.unified_revision and target_bundle.policy_for(report) != request.monthly.selected_policy:
+            raise ValueError("추천 Study와 워크플로우의 정답 정책이 다릅니다.")
         if (
             report.get("training_features")
             != request.to_record().get("training_features")

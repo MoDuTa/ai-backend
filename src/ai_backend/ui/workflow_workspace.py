@@ -327,6 +327,8 @@ def workflow_workspace(
             + f"{profile_label(request.profile, labels, region=request.region)} · 학습 {', '.join(request.training)} · "
             f"검증 {request.start} ~ {request.end}"
         )
+        if request.unified_revision and not daejeon:
+            details += " · 정답 " + ("T02" if request.include_estimated_zeros else "T01")
         if request.training_features is not None:
             details += f" · 학습 피처 {experiments.labels(request.training_features)}"
         if spec.group_id != spec.experiment_id or request.training_features is not None:

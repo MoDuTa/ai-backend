@@ -235,7 +235,10 @@ class ExperimentForm:
             self.snapshot = form
             variants = tuple(p.spec.request.training_features for p in plans)
             self.resources.select(form[0].estimate_input(variants))
-            self.summary.set_text(plan_summary(form[0], len(plans)))
+            summary = plan_summary(form[0], len(plans))
+            if form[0].unified_revision:
+                summary += f" · 정답 {form[0].monthly.selected_policy}"
+            self.summary.set_text(summary)
             self.rows.clear()
             with self.rows:
                 for plan in plans:
