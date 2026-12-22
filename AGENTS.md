@@ -351,6 +351,7 @@ Drive에만 있는 보정본과 보완본은 `--immutable`로 게시한 경로�
 - `enqueue(job)`와 `enqueue_many(jobs)`는 등록 순서대로 저장합니다. 중복된 대기·실행 건이 있으면 묶음 전체를 취소합니다. `entries(region=..., group_id=..., status=...)`로 조회하고 대기 중인 건만 `cancel(entry_id)`로 취소합니다. 다시 등록할 때 이전 기록을 보존하고 맨 뒤에 새 항목을 추가합니다.
 - 소비자는 `with queue.claim_next() as job:` 안에서만 해당 작업을 실행합니다. 대기 건이 없으면 `None`, 다른 소비자가 실행권을 보유하면 `FileExistsError`입니다. 미확인 정지 또는 첫 실패 중단이 있으면 `RecoveredOutcome`을 받습니다. 결과를 확인한 뒤 `queue.acknowledge((outcome.entry_id,))`로 해당 번호만 확인 처리하고 다음 실행권을 요청합니다. 실행 중에는 기존 안전 정지를 사용합니다. 재시작 뒤 `recover()` 또는 다음 실행권 요청 시 실제로 끝난 기록을 반영하고 종료 여부가 불분명하면 `interrupted`로 분리합니다. 중단된 실험을 자동 재학습하지 않습니다.
 - [대기열 실행기](src/ai_backend/flows/workflow_runner.py)의 `run_queue`는 PC의 학습 실행권을 얻은 다음 등록 순서대로 한 건씩 `execute_workflow`에 전달합니다. 실험마다 독립된 Prefect 실행을 만들며 기존 검증과 모델 게시가 끝나야 다음 건을 시작합니다. 실행 중 추가한 실험도 처리하고 대기열이 비면 종료합니다. 종료 후 등록한 건은 실행기를 다시 시작해야 합니다. 로컬 웹의 **대기열 실행**, CLI와 Python에서 같은 실행기를 사용합니다. 단일 실험을 바로 실행하면 대기열을 거치지 않습니다.
+- Python에서 `result = run_queue(queue)`로 받은 실패·정지 결과는 기본적으로 확인 전까지 남습니다. 결과를 출력하거나 저장한 후 `queue.acknowledge(result.pending)`을 호출합니다. 확인하지 않은 정지와 첫 실패 중단은 다음 실행에서 다시 보고되며 후속 실험은 대기합니다.
 
 #### V3 대기열 CLI
 

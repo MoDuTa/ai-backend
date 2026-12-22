@@ -99,6 +99,8 @@ def test_failure_policy_preserves_following_entry(
     assert failed.status == "failed" and failed.message
     assert any(first.id in msg and "실행 실패" in msg for msg in messages)
     assert other.status == ("queued" if stop_on_error else "completed")
+    assert result.pending == (failed.id,)
+    queue.acknowledge(result.pending)
     if stop_on_error:
         assert run_queue(queue) == QueueResult(1, 0, False)
 
@@ -144,7 +146,9 @@ def test_safe_stop_does_not_advance_or_retry_without_request(queue, monkeypatch)
         return job_id
 
     monkeypatch.setattr(training_pipeline, "training_workflow", flow)
-    assert run_queue(queue) == QueueResult(0, 0, True)
+    result = run_queue(queue)
+    assert result == QueueResult(0, 0, True)
+    queue.acknowledge(result.pending)
     assert [row.status for row in queue.entries()] == ["stopped", "queued"]
     assert second.read()["attempt"] == 0
     assert not queue.request_stop()
@@ -203,6 +207,7 @@ def test_recovered_failure_is_counted_once_before_next_claim(queue, stop_on_erro
     assert result == QueueResult(0 if stop_on_error else 1, 1, False)
     assert first.id in messages[0] and "실험 실패" in messages[0]
     assert queue.entries()[1].status == ("queued" if stop_on_error else "completed")
+    queue.acknowledge(result.pending)
     assert run_queue(queue, stop_on_error=True) == QueueResult(int(stop_on_error), 0, False)
 
 
@@ -232,6 +237,7 @@ def test_second_crash_preserves_recovery_until_reported(queue, status):
     result = run_queue(WorkflowQueue(queue.root), stop_on_error=fail_fast)
     assert result == QueueResult(0, int(status.startswith("failed")), not fail_fast)
     assert queue.entries()[1].status == "queued"
+    queue.acknowledge(result.pending)
     assert run_queue(WorkflowQueue(queue.root), stop_on_error=True) == QueueResult(1, 0, False)
 
 
@@ -359,9 +365,27 @@ def test_crash_after_normal_finish_preserves_halt(queue, monkeypatch, stop):
         patch.setattr(training_pipeline, "training_workflow", flow)
         with pytest.raises(KeyboardInterrupt):
             run_queue(queue, stop_on_error=True)
-    assert run_queue(WorkflowQueue(queue.root)) == QueueResult(0, int(not stop), stop)
+    # Python 호출자가 결과를 전달하기 전에 종료해도 다음 소비자는 같은 중단을 받는다.
+    result = run_queue(WorkflowQueue(queue.root))
+    assert result == QueueResult(0, int(not stop), stop)
+    repeated = run_queue(WorkflowQueue(queue.root))
+    assert repeated == result
+    assert repeated.pending == result.pending == (queue.entries()[0].id,)
+    queue.acknowledge(repeated.pending)
     assert second.read()["attempt"] == 0
     assert run_queue(queue) == QueueResult(1, 0, False)
+
+
+def test_python_pending_failure_survives_return_until_confirmed(queue):
+    job = make_job(queue)
+    row = queue.enqueue(job)
+    job.path.unlink()
+    result = run_queue(queue)
+    assert result.pending == (row.id,) and not result.halted
+    restarted = WorkflowQueue(queue.root)
+    assert run_queue(restarted).pending == result.pending
+    restarted.acknowledge(result.pending)
+    assert run_queue(restarted) == QueueResult(0, 0, False)
 
 
 def test_cli_halt_requires_the_reported_id_even_after_restart(queue, monkeypatch, capsys):

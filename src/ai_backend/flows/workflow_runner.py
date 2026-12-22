@@ -40,10 +40,13 @@ def run_queue(
     *,
     stop_on_error: bool = False,
     progress: Callable[[str], None] | None = None,
-    defer_ack: bool = False,
+    defer_ack: bool = True,
     acknowledge: int | None = None,
 ) -> QueueResult:
-    """로컬 피처 명세만 미리 확인하고 실행권은 매번 한 건씩 얻는다."""
+    """실행 결과를 전달한 뒤 호출자가 queue.acknowledge(result.pending)로 확인한다.
+
+    defer_ack=False는 결과 반환 전 종료 시 통지가 사라져도 되는 경우에만 사용한다.
+    """
     if acknowledge is not None:
         outcome = queue.pending_outcome()
         if outcome is None or outcome.entry_id != acknowledge:
