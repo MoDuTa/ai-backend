@@ -525,6 +525,52 @@ def test_drive_append_recovers_same_version_only(tmp_path, quality_installed):
     assert extra.publish(month, proof) == shared
 
 
+def test_drive_append_serializes_publishers_and_resumes_after_cancel(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from ai_backend.flows.monthly_pipeline import verified_dataset_id
+
+    plan = seoul_plan(tmp_path)
+    month = "2024-01"
+    plan.generate(month)
+    recorded = plan.verify(month)
+    shared = plan.publish(month, recorded)
+    fixed = fixed_files([shared])
+    for key in (month, "2024-02"):
+        build_rental_status(plan.drive, key)
+    extra = replace(plan, include_estimated_zeros=True)
+    extra.generate(month)
+    proof = extra.verify(month)
+    original_replace = Path.replace
+
+    def cancel_at_manifest(source, destination):
+        if destination == shared / "manifest.json":
+            # 첫 게시자가 품질표를 교체한 동안 다른 게시자가 명세 교체를 시도한다.
+            with monkeypatch.context() as nested:
+                nested.setattr(Path, "replace", original_replace)
+                with pytest.raises(FileExistsError, match="게시 중"):
+                    extra.publish(month, proof)
+            raise KeyboardInterrupt
+        return original_replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", cancel_at_manifest)
+        with pytest.raises(KeyboardInterrupt):
+            extra.publish(month, proof)
+    manifest = json.loads((shared / "manifest.json").read_bytes())
+    assert verified_dataset_id(shared, manifest, "T01") == recorded
+    assert not manifest["target_files"][bundle.ESTIMATED]["ready"]
+    target = shared / bundle.ESTIMATED
+    stamp = target.stat().st_mtime_ns
+    assert extra.publish(month, proof) == shared
+    assert target.stat().st_mtime_ns == stamp
+    complete = json.loads((shared / "manifest.json").read_bytes())
+    assert verified_dataset_id(shared, complete, "T01") == recorded
+    assert verified_dataset_id(shared, complete, "T02") == proof
+    assert fixed_files([shared]) == fixed
+    assert not list(shared.glob(".share-*.bak"))
+
+
 def test_drive_interruption_keeps_recorded_period_readable(tmp_path, monkeypatch):
     from pathlib import Path
     from shutil import copytree

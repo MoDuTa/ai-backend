@@ -25,6 +25,7 @@ from ai_backend.features.target_bundle import (
     rule,
 )
 from ai_backend.local_job import local_job
+from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.scratch import scratch_root
 from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.build_targets import write_targets
@@ -180,7 +181,16 @@ def recover_local_quality(folder, info):
 
 
 def append_files(folder, staged, *, local=False):
-    """체크섬이 일치하는 기록본에만 추가한다. Drive 게시 도중에도 기존 기록본을 읽을 수 있게 보존한다."""
+    """같은 판본·월의 Drive 보완은 명세 확인부터 정리까지 한 게시자만 진행한다."""
+    if local:
+        # 로컬은 생성과 복구 모두 local_job 안에서 실행한다.
+        return _append_files(folder, staged, local=True)
+    lock = FileStore(folder.parent).checked(folder.parent / f".append-{folder.name}.lock")
+    with output_lock(lock):
+        _append_files(folder, staged, local=False)
+
+
+def _append_files(folder, staged, *, local):
     store = FileStore(folder.parent)
     manifest = store.checked(folder / "manifest.json")
     old_bytes = manifest.read_bytes()
@@ -191,6 +201,10 @@ def append_files(folder, staged, *, local=False):
     for name in ("features.parquet", RECORDED, ESTIMATED):
         store.checked(folder / name)
     unified.validate_manifest(old, folder.parent.name)
+    if not local and old == new and old["target_files"][ESTIMATED]["ready"]:
+        # 잠금을 얻기 전에 같은 완료본이 게시된 경우에도 모든 파일을 검증한다.
+        check_bundle(old, unified.read_coverage(folder, old), folder)
+        return
     if (
         old["target_files"][ESTIMATED]["ready"]
         or not new["target_files"][ESTIMATED]["ready"]
@@ -260,8 +274,9 @@ def append_files(folder, staged, *, local=False):
                 (stage / "quality.json").replace(quality)
             (stage / "manifest.json").replace(manifest)
         except BaseException:
-            # Ctrl+C가 replace 직후에 도착해도 실제로 교체한 품질표만 복원한다.
-            if manifest.read_bytes() == old_bytes:
+            # 동기화된 다른 PC는 같은 OS 잠금을 공유하지 않을 수 있다.
+            # Drive는 다른 게시자가 사용하는 파일을 되돌리지 않고 같은 완료본으로 재개한다.
+            if local and manifest.read_bytes() == old_bytes:
                 if replacing_quality and checksum(quality) == new["quality_sha256"]:
                     (stage / "previous").write_bytes(original)
                     (stage / "previous").replace(quality)
