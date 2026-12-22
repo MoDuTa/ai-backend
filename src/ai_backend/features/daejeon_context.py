@@ -111,12 +111,18 @@ def stage_observations(db, paths, start, end, *, pressure):
         check_context_keys(db, "weather", "nx, ny, observed_at_kst", "격자 날씨")
 
 
-def annual_inputs(root, start, source):
+def annual_inputs(root, start, source, *, strict=False):
     # 1월 첫 6개 시각은 전년도 12월 31일 23시 자료를 참조한다.
     pattern = CATALOG_SOURCES["daejeon"][source].pattern
     years = sorted({start.year, (start - timedelta(days=1)).year})
     paths = tuple(root / pattern.replace("20??", str(year)) for year in years)
+    if strict:
+        paths = tuple(p for p in paths if p.is_file())
+        if not paths:
+            raise FileNotFoundError(source)
     receipt = paths[0].with_name("manifest.json")
+    if strict and not receipt.is_file():
+        raise ValueError("대전 기상 발행 기록이 없습니다.")
     if (receipt.parent / PENDING).exists():
         raise ValueError("대전 기상 자료 게시를 마친 뒤 다시 확인하세요.")
     info = read_report(receipt, preserve_io=True)
@@ -130,10 +136,13 @@ def annual_inputs(root, start, source):
     end = (start + timedelta(days=32)).replace(day=1)
     with duckdb.connect(config={"threads": 1}) as db:
         stage_observations(db, paths, start, end, pressure=source == "asos_pressure_hourly")
+        if strict and source == "weather_filled":
+            db.execute("SELECT temperature_c, relative_humidity_pct, wind_speed_ms, "
+                       "precipitation_1h_mm, precipitation_type FROM weather LIMIT 0")
     return (*paths, receipt)
 
 
-def discover_context(root, start, requested, files, errors, stations, profile_path):
+def discover_context(root, start, requested, files, errors, stations, profile_path, *, strict=False):
     """하나의 입력이 누락돼도 나머지 묶음은 선택 가능하게 둔다."""
 
     def register(keys, resolve):
@@ -143,6 +152,8 @@ def discover_context(root, start, requested, files, errors, stations, profile_pa
         try:
             paths = resolve()
         except (OSError, ValueError, KeyError, TypeError, AttributeError, duckdb.Error) as exc:
+            if strict and not isinstance(exc, (FileNotFoundError, EmptyMonth)):
+                raise ValueError(f"{wanted[0]} 입력 검사 실패 · {exc}") from exc
             errors.update(
                 dict.fromkeys(wanted, f"입력 자료와 발행 기록을 확인하세요. {exc}")
             )
@@ -151,6 +162,8 @@ def discover_context(root, start, requested, files, errors, stations, profile_pa
 
     def holidays():
         path = input_path(root, HOLIDAY_FILES.format(year=start.year))
+        if strict and not path.is_file():
+            raise FileNotFoundError(path)
         rows = holiday_items(path)
         if not rows or not all(
             len(raw := str(item["locdate"])) == 8
@@ -165,6 +178,8 @@ def discover_context(root, start, requested, files, errors, stations, profile_pa
 
     def profile():
         table = profile_path
+        if strict and not table.is_file():
+            raise FileNotFoundError(table)
         paths = (table, table.with_name("manifest.json"))
         if not all(p.is_file() for p in paths):
             raise ValueError(f"{start:%Y-%m} 타슈 평소 이용량 B v2 파일과 manifest가 필요합니다.")
@@ -174,8 +189,12 @@ def discover_context(root, start, requested, files, errors, stations, profile_pa
     register(("month", "season", "weekend"), tuple)
     register(("holidays",), holidays)
     register(PROFILE, profile)
-    register(WEATHER, lambda: annual_inputs(root, start, "weather_filled"))
-    register(("pressure",), lambda: annual_inputs(root, start, "asos_pressure_hourly"))
+    register(WEATHER, lambda: annual_inputs(root, start, "weather_filled", strict=strict))
+    register(("pressure",), lambda: annual_inputs(root, start, "asos_pressure_hourly", strict=strict))
+
+
+class EmptyMonth(ValueError):
+    pass
 
 
 def check_context_keys(db, table, keys, label):
@@ -183,7 +202,9 @@ def check_context_keys(db, table, keys, label):
     total, unique = db.execute(
         f"SELECT count(*), count(DISTINCT ({keys})) FROM {table}"
     ).fetchall()[0]
-    if not total or total != unique:
+    if not total:
+        raise EmptyMonth(f"대전 {label}에 해당 월 자료가 없습니다.")
+    if total != unique:
         raise ValueError(f"대전 {label}에 해당 월 자료가 없거나 결합 키가 중복됩니다.")
 
 
@@ -236,7 +257,7 @@ def stage_context(db, inputs, selected, stations):
         )
         columns.extend(
             f"coalesce(rp.{col},0)::UTINYINT AS {col}"
-            if col.startswith("sample_count")
+            if col.startswith("sample_count") and not inputs.unified_schema
             else f"rp.{col}"
             for key in profile
             for col in GROUP_OUTPUT_COLUMNS[key]
