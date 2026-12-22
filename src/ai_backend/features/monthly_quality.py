@@ -69,7 +69,6 @@ def inspect_quality(
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> dict:
     ranges = check_keys(db, features, start, end)
-    check_keys(db, targets, start, end)
     feature_columns = [key for key in pq.read_schema(features).names if key not in KEYS]
     observed = ", ".join(f"count({quote_column(key)})" for key in feature_columns)
     projection = f", {observed}" if observed else ""
@@ -81,6 +80,24 @@ def inspect_quality(
         """,
         [str(features)],
     ).fetchall()
+    days = {start + timedelta(days=offset) for offset in range((end - start).days)}
+    return {
+        "key_check": "passed",
+        "feature_rows": rows,
+        "stations": stations,
+        "missing_feature_days": sorted(day.isoformat() for day in days - set(feature_days)),
+        "feature_missing": {
+            key: {"count": rows - count, "pct": 100 * (rows - count) / rows}
+            for key, count in zip(feature_columns, valid, strict=True)
+        },
+        **target_quality(db, features, targets, start, end, horizon, rows, ranges),
+    }
+
+
+def target_quality(db, features, targets, start, end, horizon, rows, ranges=None, *, estimate_marker=None):
+    if ranges is None:
+        ranges = check_keys(db, features, start, end)
+    check_keys(db, targets, start, end)
     extended = horizon.max_minutes == 120
     target_columns = horizon.target_columns
     actual = {key for key in pq.read_schema(targets).names if key.startswith("target_")}
@@ -90,6 +107,14 @@ def inspect_quality(
     if extended:
         complete = " AND ".join(f"{quote_column(key)} IS NOT NULL" for key in target_columns)
         totals += f", count(*) FILTER (WHERE {complete})"
+    windows = {}
+    if estimate_marker:
+        for lo, hi in horizon.intervals:
+            key = f"{lo}_{hi}"
+            windows[key] = 0
+            marker = f"t.{estimate_marker}_{key}"
+            test = f"{marker} > 0" if estimate_marker == "estimated_slots" else f"{marker} IS NOT NULL"
+            totals += f", countif({test})"
     any_valid = " OR ".join(
         f"{quote_column(key)} IS NOT NULL" for key in target_columns
     )
@@ -110,29 +135,22 @@ def inspect_quality(
         ).fetchall()
         matched += count
         target_days.update(dates or [])
-        for index, value in enumerate(counts):
+        for index, key in enumerate(windows, len(valid_targets)):
+            windows[key] += counts[index]
+        for index, value in enumerate(counts[:len(valid_targets)]):
             valid_targets[index] += value
     common = valid_targets.pop() if extended else None
     if not rows or not any(valid_targets):
         raise ValueError("대여소·시각에 연결할 수 있는 유효한 학습 정답이 없습니다.")
     days = {start + timedelta(days=offset) for offset in range((end - start).days)}
     return {
-        "key_check": "passed",
-        "feature_rows": rows,
-        "stations": stations,
+        **({"estimated_target_windows": windows} if windows else {}),
         "target_rows": pq.read_metadata(targets).num_rows,
         "matched_target_rows": matched,
         **({"complete_120m_rows": common} if extended else {}),
-        "missing_feature_days": sorted(
-            day.isoformat() for day in days - set(feature_days)
-        ),
         "missing_target_days": sorted(
             day.isoformat() for day in days - target_days
         ),
-        "feature_missing": {
-            key: {"count": rows - count, "pct": 100 * (rows - count) / rows}
-            for key, count in zip(feature_columns, valid, strict=True)
-        },
         "target_coverage": {
             key: {"count": count, "pct": 100 * count / rows}
             for key, count in zip(target_columns, valid_targets, strict=True)

@@ -7,6 +7,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from ai_backend.features import target_bundle
 from ai_backend.features.data_versions import checksum, dataset_id_from_hashes
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, shared_training_dir
 from ai_backend.features.publish_directory import publish_directory
@@ -26,6 +27,7 @@ def publish_monthly_dataset(
     *,
     expected_id: str | None = None,
     expected_policy: str | None = None,
+    selected_policy: str | None = None,
     region: str = SEOUL,
 ) -> Path:
     """Keep the relative layout and protect any existing shared copy."""
@@ -62,12 +64,14 @@ def publish_monthly_dataset(
     if manifest.get("region", SEOUL) != region:
         raise ValueError("학습셋 지역과 공유 대상 지역이 다릅니다.")
 
+    bundle = target_bundle.is_bundle(manifest)
+    selected = target_bundle.choose(manifest, (selected_policy or expected_policy) if bundle else None)
     if region == DAEJEON:
         from ai_backend.training import daejeon_policy
         from ai_backend.training.model_c_data import manifest_target_basis
 
         # 실제로 복사할 명세에서 검사한다. 검증 이후 바뀐 정책도 게시하지 않는다.
-        basis = manifest_target_basis(manifest)
+        basis = manifest_target_basis(selected)
         if basis not in daejeon_policy.BASES.values() or (
             expected_policy is not None and basis != daejeon_policy.BASES.get(expected_policy)
         ):
@@ -83,10 +87,11 @@ def publish_monthly_dataset(
     from ai_backend.features import unified
 
     if manifest.get("unified_schema") or folder.parent.name.startswith(unified.PREFIX):
-        unified.read_coverage(folder, manifest)
+        quality = unified.read_coverage(folder, manifest)
+        target_bundle.check_bundle(manifest, quality, folder)
         unified.validate_fields(folder / "features.parquet", manifest["unified_schema"])
     check_dataset(folder, manifest)
-    names = DATASET_FILES
+    names = ("features.parquet", *target_bundle.names(manifest), "manifest.json")
     if manifest.get("quality_file") or (folder / QUALITY_FILE).is_file():
         names += (QUALITY_FILE,)
     hashes = {
@@ -100,9 +105,9 @@ def publish_monthly_dataset(
     ):
         raise ValueError("공통 학습셋 품질표 판본이 다릅니다.")
     dataset_id = dataset_id_from_hashes(
-        hashes["features.parquet"], hashes["targets.parquet"]
+        hashes["features.parquet"], hashes[selected.get("target_file", "targets.parquet")]
     )
-    recorded_id = manifest.get("dataset_id")
+    recorded_id = selected.get("dataset_id")
     if (recorded_id is not None and dataset_id != recorded_id) or (
         expected_id is not None and dataset_id != expected_id
     ):
@@ -121,6 +126,11 @@ def publish_monthly_dataset(
         )
 
     if destination.exists():
+        if bundle and target_bundle.ESTIMATED in names:
+            from ai_backend.features.bundle_generation import append_files
+            previous = json.loads(FileStore(drive_root).checked(destination / "manifest.json").read_bytes())
+            if target_bundle.is_bundle(previous) and not previous["target_files"][target_bundle.ESTIMATED]["ready"]:
+                append_files(destination, folder)
         check_existing()
         return destination
     local_temp = Path(tempfile.gettempdir()).resolve()

@@ -12,7 +12,7 @@ from ai_backend.features.registry import (
     GROUP_OUTPUT_COLUMNS,
 )
 
-PREFIX = "features-unified1-"
+PREFIX = "features-unified"
 TYPES = {
     "station_no": "VARCHAR",
     "model_station_id": "VARCHAR",
@@ -49,7 +49,7 @@ def schema_for(region, custom, identity, policy, estimated, minutes):
             custom[key].output_columns if key in custom else GROUP_OUTPUT_COLUMNS[key]
         )
     return {
-        "version": 1,
+        "version": 2,
         "calculation": (
             [DAEJEON_PROFILE_BASIS, DAEJEON_WEATHER_VERSION, "v1"]
             if region == DAEJEON
@@ -57,9 +57,6 @@ def schema_for(region, custom, identity, policy, estimated, minutes):
         ),
         "region": region,
         "identity": bool(identity),
-        "policy": policy
-        if region == DAEJEON
-        else ("estimated" if estimated else "standard"),
         "max_minutes": minutes,
         "groups": columns,
         "fields": [
@@ -79,7 +76,7 @@ def digest(schema):
 def profile_name(schema, revision):
     if type(revision) is not int or not 1 <= revision <= 999999:
         raise ValueError("공통 학습셋 판본은 1~999999 정수로 입력하세요.")
-    return f"{PREFIX}{digest(schema)[:20]}-r{revision}"
+    return f"{PREFIX}{schema['version']}-{digest(schema)[:20]}-r{revision}"
 
 
 def project(query, schema, selected):
@@ -103,18 +100,18 @@ def validate_manifest(info, profile):
     if schema is None and not (profile or "").startswith(PREFIX):
         return
     if not isinstance(schema, dict) or (
-        schema.get("version") != 1
+        schema.get("version") not in (1, 2)
         or profile_name(schema, info.get("revision")) != profile
         or digest(schema) != info.get("schema_id")
         or schema.get("region") != info.get("region")
-        or schema.get("policy")
+        or (schema.get("version") == 1 and schema.get("policy")
         != (
             info.get("target_policy")
             if info.get("region") == DAEJEON
             else "estimated"
             if info.get("include_estimated_zeros")
             else "standard"
-        )
+        ))
         or schema.get("max_minutes") != info.get("max_minutes")
         or schema.get("identity") != bool(info.get("station_identity"))
         or not isinstance(schema.get("groups"), dict)
@@ -189,6 +186,8 @@ def read_coverage(folder, info):
                     )
                 ):
                     raise ValueError(f"{name}의 집계 또는 결측일을 확인하세요.")
+        from ai_backend.features.target_bundle import check_bundle
+        check_bundle(info, quality)
         return quality
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise ValueError(f"{folder.name} 공통 학습셋 품질표 판본 오류 · {exc}") from exc
@@ -215,13 +214,14 @@ def validate_fields(path, schema):
 
 
 def reuse_previous(
-    destination, schema, revision, sources, missing, catalog, local_only, check_inputs
+    destination, schema, revision, sources, missing, catalog, local_only, check_inputs, estimate_sources
 ):
     """직전 판본과 모든 입력이 같은 월만 새 폴더에 복사한다. 원본과 링크하지 않는다."""
     import shutil
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
+    from ai_backend.features import target_bundle
     from ai_backend.features.data_versions import checksum, dataset_checksum
     from ai_backend.preprocessing.publication import commit_directory
     from ai_backend.storage.filesystem import FileStore
@@ -246,23 +246,25 @@ def reuse_previous(
         or info.get("source_versions") != sources
         or info.get("missing_optional_groups") != missing
         or info.get("regional_catalog_sha256") != catalog
+        or info["target_files"][target_bundle.ESTIMATED].get("sources", []) != estimate_sources
         or info.get("local_only") is not local_only
     ):
         return None
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent, prefix=".publish-") as tmp:
         ready = Path(tmp)
-        for name in ("features.parquet", "targets.parquet", "quality.json"):
+        for name in ("features.parquet", *target_bundle.names(info), "quality.json"):
             source = store.checked(previous / name)
             if not source.is_file():
                 return None
             shutil.copyfile(source, ready / name)
         if (
-            dataset_checksum((ready / "features.parquet", ready / "targets.parquet"))
+            dataset_checksum((ready / "features.parquet", ready / target_bundle.RECORDED))
             != info["dataset_id"]
             or checksum(ready / "quality.json") != info["quality_sha256"]
         ):
             return None
+        target_bundle.check_bundle(info, json.loads((ready / "quality.json").read_bytes()), ready)
         validate_fields(ready / "features.parquet", schema)
         info.update(revision=revision, reused_revision=revision - 1)
         (ready / "manifest.json").write_text(

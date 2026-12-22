@@ -176,7 +176,7 @@ class MonthInputs:
 
     @property
     def can_estimate_targets(self) -> bool:
-        return self.extended_targets and "daejeon_estimates" not in self.custom_errors
+        return (self.extended_targets or "estimate_base" in self.files) and "daejeon_estimates" not in self.custom_errors
 
     @property
     def required_labels(self) -> dict[str, str]:
@@ -400,7 +400,9 @@ def find_seoul_targets(
                     deps = (snap, *trips, *stocks, *evidence_paths)
                     _check_sources(root, digests, info, deps)
                     status_deps.extend(deps)
-            except (OSError, KeyError, ValueError, TypeError):
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                if strict and not isinstance(exc, FileNotFoundError):
+                    raise ValueError(f"{path.stem} 추정 0건 판정표 읽기 또는 판본 오류 · {exc}") from exc
                 custom_errors["rental_status"] = (
                     f"{path.stem} 추정 0건 판정표가 없거나 기준 또는 입력 버전이 다릅니다. "
                     "rental_status 정제를 확인하세요."
@@ -432,7 +434,12 @@ def find_month_inputs(
         inputs = MonthInputs(
             start, end, files, custom_errors=errors, region=region, extended_targets=extended
         )
-        if extended:
+        # 이미 고정한 120분 A가 사전 생성본이어도 나중에 60분·V4 근거만 보충할 수 있다.
+        if strict and "prebuilt_release" in files and "station_identity" in files:
+            base_files, _, available = discover(root, start, (), horizon=DEFAULT_HORIZON, strict=True)
+            if available and "rentals" in base_files and base_files.get("station_identity") == files["station_identity"]:
+                files["estimate_base"] = base_files["rentals"]
+        if extended or "estimate_base" in files:
             # B·C는 A의 월 경계 실적에 더해 과거 V4 이력이 필요하다.
             from ai_backend.training.daejeon_targets import policy_inputs
 

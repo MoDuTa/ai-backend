@@ -38,7 +38,10 @@ def build(plan, months):
         plan.generate(month)
         seconds += perf_counter() - before
         folder = plan.folder(month)
-        sources[month] = folder / "features.parquet", folder / "targets.parquet"
+        sources[month] = (
+            folder / "features.parquet",
+            folder / "targets_recorded.parquet",
+        )
         assert plan.verify(month)
         plan.publish(month, plan.verify(month))
         assert duckdb.sql(
@@ -311,7 +314,7 @@ def test_feature_nulls_do_not_change_evaluation_population(monthly, tmp_path):
         # V3 기본 학습셋과 공통 판본의 대여소·시각·정답이 동일하다.
         pd.testing.assert_frame_equal(
             pd.read_parquet(monthly.folder(month) / "targets.parquet"),
-            pd.read_parquet(plan.folder(month) / "targets.parquet"),
+            pd.read_parquet(plan.folder(month) / "targets_recorded.parquet"),
         )
     coverage = period_report(plan.output / plan.profile, (training,), (validation,))
     assert coverage.groups["weather"].status == "검증 자료 없음"
@@ -383,7 +386,7 @@ def test_seoul_preserves_targets_and_requires_evidence(tmp_path, minutes):
     for item in (plan, common):
         item.generate("2024-05")
         assert item.verify("2024-05")
-    target = pd.read_parquet(common.folder("2024-05") / "targets.parquet")
+    target = pd.read_parquet(common.folder("2024-05") / "targets_recorded.parquet")
     pd.testing.assert_frame_equal(
         target, pd.read_parquet(plan.folder("2024-05") / "targets.parquet")
     )
@@ -489,17 +492,15 @@ def test_target_precheck_and_base_only(monthly):
         assert base.training_rows["rental_0_30"] == 290
 
 
-@pytest.mark.parametrize("policy", ["A", "B", "C"])
-def test_daejeon_identity_policy(monthly, policy):
+def identity_inputs(monthly):
     from ai_backend.preprocessing.tashu_10min import INTERNAL
-    from ai_backend.training.prediction_horizons import PredictionHorizon
 
     drive = monthly.drive
     month = "2025-06"
     trips = source_path(drive, "rentals", month).parent
     trips.mkdir(parents=True)
     outputs = {}
-    for m in ("2025-05", month):
+    for m in ("2025-05", month, "2025-07"):
         p = trips / f"{m}.parquet"
         pd.DataFrame(
             {
@@ -512,7 +513,7 @@ def test_daejeon_identity_policy(monthly, policy):
         outputs[m] = {"sha256": checksum(p), "rows": 12}
     metadata(
         trips / "manifest.json",
-        range=["2025-05", month],
+        range=["2025-05", "2025-07"],
         excluded_if_either_station=sorted(INTERNAL),
         citywide_no_rentals_12h_kst_half_open=[],
         outputs=outputs,
@@ -528,7 +529,17 @@ def test_daejeon_identity_policy(monthly, policy):
     identity = source_path(drive, "station_identity", month)
     identity.parent.mkdir()
     table = pd.read_parquet(stations)
-    table = table[table.snapshot_month.isin(hashes)].copy()
+    table = table.copy()
+    table.loc[table.snapshot_month == "2025-12", "snapshot_month"] = "2025-07"
+    table.loc[table.snapshot_month == "2025-07", "month_end_exclusive_kst"] = (
+        pd.Timestamp("2025-08-01")
+    )
+    table.to_parquet(stations, index=False)
+    metadata(
+        report,
+        trip_checksums=hashes,
+        outputs={"monthly/monthly.parquet": {"sha256": checksum(stations), "rows": 6}},
+    )
     table["model_station_id"] = table.station_no
     table["available_from_kst"] = table.month_end_exclusive_kst
     table.to_parquet(identity, index=False)
@@ -547,10 +558,20 @@ def test_daejeon_identity_policy(monthly, policy):
         trip_checksums=hashes,
         outputs={},
     )
-    meta = source_path(drive, "targets", month).with_name("manifest.json")
-    info = json.loads(meta.read_bytes())
-    info["sources"] = {f"{m}.parquet": sha for m, sha in hashes.items()}
-    meta.write_text(json.dumps(info))
+    for m in (month, "2025-07"):
+        meta = source_path(drive, "targets", m).with_name("manifest.json")
+        info = json.loads(meta.read_bytes())
+        info["sources"] = {f"{m}.parquet": sha for m, sha in hashes.items()}
+        meta.write_text(json.dumps(info))
+    return trips
+
+
+@pytest.mark.parametrize("policy", ["A", "B", "C"])
+def test_daejeon_identity_policy(monthly, policy):
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    month = "2025-06"
+    identity_inputs(monthly)
     plan = replace(
         monthly,
         station_identity=True,
@@ -562,11 +583,27 @@ def test_daejeon_identity_policy(monthly, policy):
     assert plan.verify(month)
     folder = plan.folder(month)
     saved = json.loads((folder / "manifest.json").read_bytes())
-    assert saved["target_policy"] == policy and saved["unified_schema"]["identity"]
+    assert (
+        saved["target_policy"] == "A"
+        and policy in saved["available_policies"]
+        and saved["unified_schema"]["identity"]
+    )
     assert "model_station_id" in pq.read_schema(folder / "features.parquet").names
-    assert "target_rental_60_120" in pq.read_schema(folder / "targets.parquet").names
-    assert len({replace(plan, target_policy=p).profile for p in ("A", "B", "C")}) == 3
-    assert plan.publish(month, plan.verify(month)).is_dir()
+    assert (
+        "target_rental_60_120"
+        in pq.read_schema(folder / "targets_recorded.parquet").names
+    )
+    assert len({replace(plan, target_policy=p).profile for p in ("A", "B", "C")}) == 1
+    shared = plan.publish(month, plan.verify(month))
+    for root in (folder, shared):
+        assert sorted(p.name for p in root.glob("*.parquet")) == [
+            "features.parquet",
+            "targets_estimated.parquet",
+            "targets_recorded.parquet",
+        ]
+        columns = pq.read_schema(root / "targets_estimated.parquet").names
+        assert "estimated_slots_60_120" in columns
+        assert not any(k.startswith("weight_") for k in columns)
 
 
 def test_duplicate_transit_and_incomplete_evidence(tmp_path):
@@ -613,7 +650,7 @@ def test_seoul_selected_columns_preserve_flow_samples(tmp_path, monkeypatch):
             plan.generate(month)
         pd.testing.assert_frame_equal(
             pd.read_parquet(legacy.folder(month) / "targets.parquet"),
-            pd.read_parquet(common.folder(month) / "targets.parquet"),
+            pd.read_parquet(common.folder(month) / "targets_recorded.parquet"),
         )
     coverage = period_report(common.output / common.profile, (train,), (valid,))
     assert coverage.groups["weather"].status == "검증 자료 없음"

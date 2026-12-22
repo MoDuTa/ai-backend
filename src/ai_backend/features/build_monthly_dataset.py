@@ -15,7 +15,13 @@ import pyarrow.parquet as pq
 
 from ai_backend.core import settings as storage_settings
 from ai_backend.duckdb_config import monthly_config
-from ai_backend.features import daejeon_monthly, local_data, unified
+from ai_backend.features import (
+    bundle_generation,
+    daejeon_monthly,
+    local_data,
+    target_bundle,
+    unified,
+)
 from ai_backend.features.custom_features import stage_custom_feature
 from ai_backend.features.daejeon_periods import split
 from ai_backend.features.data_versions import (
@@ -361,6 +367,9 @@ def build_monthly_dataset(
     if daejeon and include_estimated_zeros:
         raise ValueError("대전의 기본값은 기록 기반 정답입니다. 추정 0건은 --target-policy B 또는 C로 선택하세요.")
     common = unified_revision is not None
+    require_estimated = common and (include_estimated_zeros or policy != "A")
+    if common:
+        policy, include_estimated_zeros = "A", False
     legacy = features is None and not daejeon and not common
     requested = DEFAULT_FEATURES if legacy else (features or ())
     inputs = find_month_inputs(
@@ -368,7 +377,7 @@ def build_monthly_dataset(
         month,
         custom_keys=None if common else requested, strict=common,
         region=region,
-        check_status=include_estimated_zeros,
+        check_status=common or include_estimated_zeros,
         horizon=horizon,
         target_mode=target_mode,
     )
@@ -395,7 +404,7 @@ def build_monthly_dataset(
         target_policy=policy,
     )
     destination = parent / month
-    if destination.exists():
+    if destination.exists() and not common:
         raise FileExistsError(f"이 월과 피처 조합은 이미 생성됐습니다. {destination}")
 
     used = inputs.dataset_source_paths(
@@ -441,6 +450,11 @@ def build_monthly_dataset(
                 "S-DoT 피처와 manifest의 체크섬이 일치하지 않습니다. "
                 "S-DoT를 --refresh로 다시 정제하세요."
             )
+    estimates_paths, reason = bundle_generation.estimate_inputs(drive, inputs) if common else ((), "")
+    if require_estimated and not estimates_paths:
+        raise ValueError(f"{month} · {reason}")
+    estimate_versions = file_versions(estimates_paths)
+    estimate_sources = bundle_generation.source_records(drive, estimates_paths)
     initial_versions = file_versions(used)
     sources = [
         {"path": local_data.source_name(path, drive), "sha256": checksum(path)}
@@ -488,17 +502,20 @@ def build_monthly_dataset(
         raise ValueError("S-DoT 입력 확인 중 파일이 변경됐습니다. 다시 실행하세요.")
 
     def check_inputs():
-        if file_versions(used) != initial_versions or (
+        if file_versions(estimates_paths) != estimate_versions or file_versions(used) != initial_versions or (
             sdot_pending is not None and sdot_pending.exists()
         ):
             raise ValueError(
                 "학습셋 생성 중 입력 파일이 변경됐습니다. 다시 실행하세요."
             )
 
+    if common and destination.exists():
+        return bundle_generation.add_estimates(destination, inputs, estimates_paths,
+            estimate_sources, horizon, sources, catalog.digest, check_inputs)
     if common and unified_revision > 1:
         check_inputs()
         reused = unified.reuse_previous(destination, schema, unified_revision, sources,
-            [key for key in groups if key not in selected], catalog.digest, local_only, check_inputs)
+            [key for key in groups if key not in selected], catalog.digest, local_only, check_inputs, estimate_sources)
         if reused:
             report(BuildStage.SAVE)
             return reused
@@ -507,7 +524,7 @@ def build_monthly_dataset(
         scratch = Path(temp)
         feature_path, targets = (
             scratch / "features.parquet",
-            scratch / "targets.parquet",
+            scratch / (target_bundle.RECORDED if common else "targets.parquet"),
         )
         with duckdb.connect(config=monthly_config(scratch)) as db:
             weather_info = None
@@ -700,6 +717,14 @@ def build_monthly_dataset(
             metadata["dc_case"] = daejeon_monthly.CASE if "dc" in selected else None
             metadata["online_availability_verified"] = False
         quality["dataset_id"] = dataset_id
+        files = [feature_path, targets]
+        if common:
+            bundle_generation.initialize(metadata, quality, feature_path, targets, reason)
+            if estimates_paths:
+                bundle_generation.build_estimated(scratch, feature_path, metadata, quality,
+                    inputs, estimates_paths, estimate_sources, horizon)
+                files.append(scratch / target_bundle.ESTIMATED)
+                check_inputs()
         quality_path = scratch / "quality.json"
         quality_path.write_text(
             json.dumps(quality, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -714,7 +739,7 @@ def build_monthly_dataset(
         parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=parent, prefix=".publish-") as temp_out:
             ready = Path(temp_out)
-            for file in (feature_path, targets, manifest, quality_path):
+            for file in (*files, manifest, quality_path):
                 shutil.copyfile(file, ready / file.name)
             commit_directory(ready, destination)
     return feature_count, target_count
