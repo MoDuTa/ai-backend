@@ -1,7 +1,10 @@
+"""공통 학습셋 회귀 검사. 모든 파일은 임시 Drive에서 생성한다."""
+
 import gzip
 import json
 from dataclasses import replace
 from time import perf_counter
+
 import duckdb
 import pandas as pd
 import psutil
@@ -12,6 +15,7 @@ from test_daejeon_training import metadata
 from test_daejeon_training import monthly as monthly  # noqa: PLC0414
 from test_monthly_feature_selection import write_fixture, write_rentals
 from test_regional_workflow import request_for
+
 from ai_backend.features.daejeon_monthly import source_path
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import output_profiles, profile_groups
@@ -19,7 +23,10 @@ from ai_backend.features.registry import HOLIDAY_FILES, WEATHER_FILES
 from ai_backend.flows.feature_experiments import plan_feature_experiments
 from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.flows.workflow_state import WorkflowRequest, prepare_workflow_request
+from ai_backend.training.evaluate_model_c import evaluate_saved_model
 from ai_backend.training.feature_coverage import period_report
+from ai_backend.training.model_catalog import read_model_run, saved_report
+from ai_backend.training.train_model_c import Selection, train_model_c
 
 
 def build(plan, months):
@@ -227,6 +234,128 @@ def test_daejeon(monthly, tmp_path, monkeypatch):
             replace(request, training_features=("weather",)),
             mode="all",
         )
+
+
+@pytest.mark.parametrize(
+    "algorithm,settings",
+    [
+        ("lightgbm", {"rounds": 2, "num_threads": 1}),
+        ("xgboost", {"rounds": 2, "nthread": 1, "max_bin": 32}),
+        ("catboost", {"rounds": 2, "thread_count": 1, "depth": 3}),
+        ("random_forest", {"n_estimators": 3, "n_jobs": 1, "min_samples_leaf": 2}),
+    ],
+)
+def test_models(monthly, tmp_path, algorithm, settings):
+    plan = with_weather(monthly)
+    for month in ("2025-06", "2025-07"):
+        plan.generate(month)
+    selection = Selection(plan.profile, ("2025-06",), "2025-07", "2025-07")
+    saved = train_model_c(
+        plan.datasets,
+        tmp_path / "models",
+        selection,
+        region="daejeon",
+        algorithm=algorithm,
+        settings=settings,
+        training_features=("weather", "holidays", "precipitation"),
+    )
+    run = read_model_run(saved, "로컬")
+    from ai_backend.ui.training_settings_state import TrainingSettingsState
+
+    restored = TrainingSettingsState()
+    restored.load_model(run)
+    assert (
+        restored.training_features
+        == run.training_features
+        == ("holidays", "precipitation", "weather")
+    )
+    assert restored.copied_model.validation_months == ("2025-07",)
+    assert "holiday_name" in run.columns and "temperature_c" in run.columns
+    assert run.manifest["training_rows"]["rental_0_30"] == 290
+    report = evaluate_saved_model(run, plan.datasets, "2025-07", "2025-07")
+    recorded = json.loads((saved / "metrics.json").read_bytes())
+    catalog = saved_report(run)
+    assert catalog["feature_columns"] == report["feature_columns"] == list(run.columns)
+    assert (
+        catalog["training_features"]
+        == report["training_features"]
+        == list(run.training_features)
+    )
+    assert report["selection_score"] == pytest.approx(recorded["selection_score"])
+    assert catalog["selection_score"] == pytest.approx(recorded["selection_score"])
+    assert set(catalog["target_averages"]["overall"]) == {"mae", "mse", "rmse"}
+    for key in ("wape", "r2", "bias", "mae", "mse", "rmse"):
+        assert recorded["pooled_flows"][key] is not None
+    for result in (catalog, report):
+        assert result["pooled_flows"] == pytest.approx(recorded["pooled_flows"])
+        for key, score in recorded["overall"].items():
+            assert result["overall"][key] == pytest.approx(score)
+            assert result["monthly"]["2025-07"][key] == pytest.approx(score)
+
+
+def test_feature_nulls_do_not_change_evaluation_population(monthly, tmp_path):
+    """같은 정답에 대해 V3 전체 열과 공통 판본의 필수·부분 선택을 비교한다."""
+    plan = with_weather(monthly)
+    training, validation = "2025-06", "2025-07"
+    weather = source_path(plan.drive, "weather_filled", training).with_name(
+        "2025.parquet"
+    )
+    records = pd.read_parquet(weather)
+    annual(
+        plan.drive,
+        "weather_filled",
+        records.loc[records.observed_at_kst < "2025-06-30"],
+    )
+    for month in (training, validation):
+        plan.generate(month)
+        # V3 기본 학습셋과 공통 판본의 대여소·시각·정답이 동일하다.
+        pd.testing.assert_frame_equal(
+            pd.read_parquet(monthly.folder(month) / "targets.parquet"),
+            pd.read_parquet(plan.folder(month) / "targets.parquet"),
+        )
+    coverage = period_report(plan.output / plan.profile, (training,), (validation,))
+    assert coverage.groups["weather"].status == "검증 자료 없음"
+    assert "weather" not in coverage.automatic
+    assert not coverage.groups["dc"].training.valid
+    assert not coverage.groups["dc"].validation.valid
+
+    def fit(dataset, groups):
+        path = train_model_c(
+            dataset.datasets,
+            tmp_path / "models",
+            Selection(dataset.profile, (training,), validation, validation),
+            region="daejeon",
+            settings={"rounds": 2, "num_threads": 1},
+            expected_datasets=coverage.datasets if groups is not None else None,
+            training_features=groups,
+        )
+        model = read_model_run(path, "로컬")
+        assert model.training_features == groups
+        assert ("temperature_c" in model.columns) == (groups == ("weather",))
+        if groups is not None:
+            assert [d["sha256"] for d in model.manifest["datasets"]] == [
+                coverage.datasets[training],
+                coverage.datasets[validation],
+            ]
+        report = saved_report(model)
+        assert report["selection_score"] is not None
+        assert "selection_unavailable_reason" not in report
+        if groups == ("weather",):
+            rescored = evaluate_saved_model(
+                model, dataset.datasets, validation, validation
+            )
+            assert rescored["pooled_flows"] == pytest.approx(report["pooled_flows"])
+        return report
+
+    # 첫날 두 대여소 288행 + 월말 첫 구간 2행, 둘째 구간 1행.
+    for dataset, groups in ((monthly, None), (plan, ()), (plan, ("weather",))):
+        result = fit(dataset, groups)
+        for target, row in result["overall"].items():
+            assert row["candidate_samples"] == 290
+            assert row["samples"] == (290 if target.endswith("_0_30") else 289)
+            assert result["monthly"][validation][target] == row
+        assert result["pooled_flows"]["candidate_samples"] == 1160
+        assert result["pooled_flows"]["samples"] == 1158
 
 
 @pytest.mark.parametrize("minutes", [30, 60, 120])
@@ -456,6 +585,63 @@ def test_duplicate_transit_and_incomplete_evidence(tmp_path):
     with pytest.raises(ValueError, match="운영·수집 근거"):
         plan.generate("2024-05")
     assert not plan.folder("2024-05").exists()
+
+
+def test_seoul_selected_columns_preserve_flow_samples(tmp_path, monkeypatch):
+    """검증 월에 날씨가 없더라도 같은 정답으로 대여·반납을 평가한다."""
+    from ai_backend.features.registry import RENTAL_COUNTS
+
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    drive = tmp_path / "drive"
+    write_fixture(drive)
+    train, valid = "2024-05", "2024-06"
+    legacy = MonthlyPipeline(drive, tmp_path / "sets", ("month",), "seoul")
+    common = replace(legacy, features=(), unified_revision=1)
+    for month in (train, valid):
+        pd.DataFrame(
+            {
+                "station_no": "1",
+                "bucket_start_kst": pd.date_range(
+                    f"{month}-06 07:00", periods=24, freq="10min"
+                ),
+                "rental_count": [0, 1, 2, 3] * 6,
+                "return_count": [1, 0, 2, 1] * 6,
+            }
+        ).to_parquet(drive / RENTAL_COUNTS / f"{month}.parquet", index=False)
+        for plan in (legacy, common):
+            plan.generate(month)
+        pd.testing.assert_frame_equal(
+            pd.read_parquet(legacy.folder(month) / "targets.parquet"),
+            pd.read_parquet(common.folder(month) / "targets.parquet"),
+        )
+    coverage = period_report(common.output / common.profile, (train,), (valid,))
+    assert coverage.groups["weather"].status == "검증 자료 없음"
+    results = []
+    for plan, groups in ((legacy, None), (common, ("month",))):
+        model = read_model_run(
+            train_model_c(
+                plan.datasets,
+                tmp_path / "models",
+                Selection(plan.profile, (train,), valid, valid),
+                settings={"rounds": 2, "num_threads": 1},
+                training_features=groups,
+            ),
+            "로컬",
+        )
+        report = saved_report(model)
+        assert report["selection_score"] is not None
+        assert "temperature_c" not in model.columns
+        assert report["overall"]["rental_0_30"]["samples"] > 0
+        results.append((model.columns, report["pooled_flows"]))
+    assert results[0][0] == results[1][0]
+    assert results[0][1] == pytest.approx(results[1][1])
+    # 점수 파일이 다른 입력 순서를 가리키면 카탈로그에서 비교할 수 없다.
+    metrics = model.artifact_dir / "metrics.json"
+    payload = json.loads(metrics.read_bytes())
+    payload["feature_columns"].reverse()
+    metrics.write_text(json.dumps(payload), encoding="utf-8")
+    assert saved_report(model) is None
 
 
 def test_schema_contract():

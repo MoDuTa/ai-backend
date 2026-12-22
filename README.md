@@ -2,6 +2,17 @@
 
 서울 따릉이와 대전 타슈의 대여·반납 수요를 예측하고 재배치 정책을 검증하는 AI 서비스입니다. [V3 학습 워크플로우](AGENTS.md#v3-피처-비교-빠른-시작)에서 월별 학습셋을 재사용해 피처 조합을 순차 학습하고 지역별 성능을 비교할 수 있습니다.
 
+## 서울·대전 월별 공통 학습셋
+
+**데이터 목록·생성 → 기간 선택 → 월별 공통 학습셋**을 켜고 판본과 기간을 고릅니다. 입력 확인 후 월별 준비 상태를 보고 생성합니다. 선택 자료가 없는 달에도 같은 열을 저장합니다. **학습**에서 같은 지역·예측 시간·판본을 고른 뒤 학습 월과 검증 월을 바꾸면 보유율을 다시 계산합니다. **자동 선택**은 두 기간 모두 유효한 묶음만 사용합니다. 일부 결측과 검증 자료 없음은 **직접 선택**에서 확인하세요. 아래는 임시 입력을 준비한 경우의 60분 예시입니다.
+
+~~~powershell
+uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --output-dir data/example-sets --region seoul --month 2024-05 --max-minutes 60 --unified-revision 1
+uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --output-dir data/example-sets --region daejeon --month 2025-06 --max-minutes 60 --target-policy A --unified-revision 1
+~~~
+
+기존 명시적 생성은 그대로 사용할 수 있습니다. 공통 생성 시 `--features`는 생략합니다. 워크플로우 CLI에서도 `--unified-revision`으로 판본을 정하고 `--training-features`로 이번 학습 범위를 정합니다. [판본 관리와 검증 예시](docs/unified-training-dataset.md)를 참고하세요.
+
 팀원과 코딩 에이전트가 수집·정제·학습 작업을 이어갈 때는 [작업 가이드](AGENTS.md)를 참고하세요.
 
 서울 모델 C를 인계받았다면 [서울 학습 인계 요약](docs/seoul/QUICKSTART.md)부터 읽으세요. [환경 준비](docs/seoul/README.md), [월별 생성](docs/seoul/04-dataset.md), [첫 학습](docs/seoul/05-training.md)을 따라 실행하고 [상세 테스트 명세](seoul-training-tests.md)에 케이스별 결과를 기록하세요.
