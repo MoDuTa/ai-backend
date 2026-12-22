@@ -706,3 +706,36 @@ def test_shared_quality_guard(monthly):
     (plan.folder(month) / "quality.json").write_text("{}")
     with pytest.raises(ValueError, match="품질표"):
         plan.publish(month, dataset)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "{",
+        "{}",
+        '{"files": 1}',
+        json.dumps(
+            {
+                "label": "잘못된 정의",
+                "files": ["raw/data.csv"],
+                "scope": "unknown",
+                "keys": [],
+                "available_column": "time",
+                "values": ["value"],
+                "max_age_minutes": 10,
+            }
+        ),
+    ],
+)
+def test_invalid_custom_definition_blocks_unified_only(tmp_path, payload):
+    from ai_backend.features.custom_features import load_custom_features
+    from ai_backend.features.regions import region_root
+
+    drive = tmp_path / "drive"
+    folder = region_root(drive, "seoul") / "config/custom_features"
+    folder.mkdir(parents=True)
+    path = folder / "custom_1234567890abcdef.json"
+    path.write_text(payload, encoding="utf8")
+    assert load_custom_features(drive) == {}
+    with pytest.raises(ValueError, match=path.name):
+        MonthlyPipeline(drive, tmp_path / "sets", (), "seoul", unified_revision=1)

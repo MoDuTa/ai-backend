@@ -173,3 +173,21 @@ def test_common_features_exclude_validation_gaps_and_reset_on_range_change(
             assert picker.selection()[1] == ()
 
     asyncio.run(check())
+
+
+def test_common_inspection_allows_missing_status_but_rejects_damage(tmp_path):
+    from test_target_bundle import seoul_plan
+
+    from ai_backend.preprocessing.rental_status import build_rental_status
+
+    plan = seoul_plan(tmp_path)
+    month = "2024-01"
+    period = Period(
+        plan.drive, "seoul", plan.horizon, (month,), ("2024-02",), False, False, None, 1
+    )
+    inspect_month(period, month)
+    table = build_rental_status(plan.drive, month)
+    table.write_bytes(b"broken")
+    inspect_month(replace(period, unified_revision=None), month)
+    with pytest.raises(ValueError, match="판정표 읽기"):
+        inspect_month(period, month)

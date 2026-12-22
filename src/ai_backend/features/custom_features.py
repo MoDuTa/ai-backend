@@ -181,16 +181,17 @@ def load_custom_features(
                     raise TypeError(f"'{name}'은 배열이어야 합니다.")
                 data[name] = tuple(data[name])
             recipe = CustomFeature(**data)
-            if recipe.region == region and path.stem == recipe.key:
-                recipes[recipe.key] = recipe
-        except json.JSONDecodeError as exc:
-            if strict_io:
-                raise ValueError(f"사용자 피처 정의 파일을 읽을 수 없습니다. {path.name}") from exc
+            if recipe.region != region or path.stem != recipe.key:
+                raise ValueError("지역 또는 피처 ID가 정의와 다릅니다.")
+            recipes[recipe.key] = recipe
         except OSError:
             if strict_io:
                 raise
-        except (KeyError, TypeError, ValueError):
-            continue
+        except (KeyError, TypeError, ValueError) as exc:
+            if strict_io:
+                raise ValueError(
+                    f"사용자 피처 정의 파일을 읽을 수 없습니다. {path.name}"
+                ) from exc
     return recipes
 
 
