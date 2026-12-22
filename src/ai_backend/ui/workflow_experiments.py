@@ -13,7 +13,7 @@ from ai_backend.flows.feature_experiments import (
     plan_feature_experiments,
     plan_summary,
 )
-from ai_backend.flows.workflow_queue import WorkflowQueue
+from ai_backend.flows.workflow_queue import WorkflowQueue, queue_error_message
 from ai_backend.flows.workflow_state import (
     WorkflowPlan,
     WorkflowRequest,
@@ -258,7 +258,7 @@ class ExperimentForm:
             if not self.panel.is_deleted:
                 self.invalidate()
                 self.message.set_text(
-                    f"대기열 등록 실패 · {redact_user_home(str(exc))}"
+                    f"대기열 등록 실패 · {queue_error_message(exc)}"
                 )
         finally:
             self.busy = False

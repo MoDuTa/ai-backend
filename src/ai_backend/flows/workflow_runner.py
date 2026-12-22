@@ -11,6 +11,7 @@ from ai_backend.flows.workflow_queue import (
     InvalidQueueEntry,
     RecoveredOutcome,
     WorkflowQueue,
+    queue_error_message,
 )
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.local_job import local_job
@@ -147,7 +148,7 @@ def main() -> None:
             print(f"이 결과를 확인하고 계속하려면 --acknowledge {result.pending[-1]} 옵션을 추가하세요.", flush=True)
         queue.acknowledge(result.pending[:-1] if result.halted else result.pending)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        parser.exit(1, f"대기열 실행 오류 · {redact_user_home(str(exc))}\n")
+        parser.exit(1, f"대기열 실행 오류 · {queue_error_message(exc)}\n")
 
     if result.stopped:
         raise SystemExit(3)

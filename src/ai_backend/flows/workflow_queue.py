@@ -54,6 +54,18 @@ _claim: ContextVar[tuple[WorkflowRecord, int] | None] = ContextVar(
 )
 
 
+def queue_error_message(exc: Exception) -> str:
+    """DB를 임의로 초기화하지 않고 등록 순서와 미확인 정지 기록을 보존하도록 안내한다."""
+    if not isinstance(exc, sqlite3.Error):
+        return redact_user_home(str(exc))
+    code = getattr(exc, "sqlite_errorname", "SQLite")
+    return (
+        f"대기열 상태를 확인할 수 없습니다({code}). "
+        "queue.sqlite3를 삭제하지 마세요. 잠금과 접근 권한을 확인하고 다시 시도하세요. "
+        "계속 실패하면 AGENTS.md의 ‘대기열 DB 복구’를 확인하세요."
+    )
+
+
 def check_execution_order(job: WorkflowRecord, region: str) -> int | None:
     """등록 잠금 안에서 대기열의 현재 실행권을 확인한다. 단독 실행은 DB를 만들지 않는다."""
     database = queue_database(job.root, region)
@@ -67,7 +79,7 @@ def check_execution_order(job: WorkflowRecord, region: str) -> int | None:
                 (job.experiment_id,),
             ).fetchone()
     except sqlite3.Error as exc:
-        raise ValueError("대기열 상태를 확인할 수 없어 실행을 중단했습니다.") from exc
+        raise ValueError(queue_error_message(exc)) from exc
     if active is None:
         return None
     claim = _claim.get()

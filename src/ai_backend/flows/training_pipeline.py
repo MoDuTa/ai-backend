@@ -46,7 +46,11 @@ from ai_backend.flows.feature_experiments import (
     plan_summary,
 )
 from ai_backend.flows.monthly_pipeline import verified_dataset_id
-from ai_backend.flows.workflow_queue import WorkflowQueue, check_execution_order
+from ai_backend.flows.workflow_queue import (
+    WorkflowQueue,
+    check_execution_order,
+    queue_error_message,
+)
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
@@ -1216,7 +1220,8 @@ def main() -> None:
             raise SystemExit(3)
         print(output)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        parser.exit(1, f"워크플로우 오류 · {exc}\n")
+        message = queue_error_message(exc) if args.enqueue else str(exc)
+        parser.exit(1, f"워크플로우 오류 · {message}\n")
 
 
 if __name__ == "__main__":

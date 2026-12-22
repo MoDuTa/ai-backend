@@ -488,13 +488,38 @@ def test_claim_only_authorizes_its_own_execution(queue):
     assert run_queue(queue) == QueueResult(1, 0, False)
 
 
-def test_unreadable_queue_cannot_be_bypassed(tmp_path):
+def test_unreadable_queue_cannot_be_bypassed(tmp_path, monkeypatch, capsys):
     root = tmp_path / "jobs"
     job = make_job(WorkflowQueue(root))
     (root / "queue.sqlite3").write_bytes(b"broken test database")
-    with pytest.raises(ValueError, match="대기열 상태"):
+    with pytest.raises(ValueError, match="대기열 상태") as error:
         training_pipeline.execute_workflow(job)
+    assert "queue.sqlite3를 삭제하지 마세요" in str(error.value)
     assert job.read()["attempt"] == 0
+    monkeypatch.setattr(sys, "argv", ["runner", "--workflow-dir", str(root)])
+    with pytest.raises(SystemExit) as rejected:
+        workflow_runner.main()
+    assert rejected.value.code == 1
+    assert "대기열 DB 복구" in capsys.readouterr().err
+    assert (root / "queue.sqlite3").read_bytes() == b"broken test database"
+
+
+def test_recovered_db_preserves_queue_ownership_and_single_resume(queue):
+    registered, direct = make_job(queue), make_job(queue)
+    entry = queue.enqueue(registered)
+    direct.update(status="interrupted", attempt=1)
+    backup = queue.path.read_bytes()
+    queue.path.write_bytes(b"broken test database")
+    with pytest.raises(ValueError, match="대기열 DB 복구"):
+        training_pipeline.execute_workflow(direct)
+    assert direct.read()["attempt"] == 1
+
+    queue.path.write_bytes(backup)
+    with pytest.raises(ValueError, match="대기열에 등록"):
+        training_pipeline.execute_workflow(registered)
+    assert training_pipeline.execute_workflow(direct) == direct.id
+    assert direct.read()["attempt"] == 2
+    assert queue.entries() == [entry]
 
 
 def test_cli_enqueue_drain_and_resume(queue, monkeypatch, capsys):

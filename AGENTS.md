@@ -387,6 +387,15 @@ uv run --locked python -m ai_backend.flows.training_pipeline --drive-root "$driv
 - CLI에서 안전 정지 또는 첫 실패로 멈춘 경우 출력된 `--acknowledge <대기열 번호>`를 다음 실행 명령에 추가합니다. 예를 들어 `uv run --locked python -m ai_backend.flows.workflow_runner --stop-on-error --acknowledge 12`는 12번의 결과를 확인하고 후속 작업을 시작합니다. 번호가 다르면 실행하지 않습니다. 웹은 결과 표시 후 자동으로 확인합니다.
 - 실행기 종료 코드는 정상 0, 실패 포함 1, 안전 정지 3입니다. 변경 시 `tests/test_workflow_queue.py`, `tests/test_experiment_spec.py`, `tests/test_workflow_runner.py`, `tests/test_workflow_runner_prefect.py`를 확인합니다.
 
+### 대기열 DB 복구
+
+같은 워크플로우 루트에서 서울과 대전이 `queue.sqlite3` 하나를 사용합니다. DB가 처음부터 없는 단독 실행은 그대로 동작합니다. 기존 DB를 읽지 못하면 대기열 등록 여부를 확인할 수 없어 단독 실행과 이어 실행도 차수를 올리기 전에 중단합니다. **DB 삭제, 이름 변경, 빈 DB로 교체는 기존 대기 순서와 정지 요청을 잃게 하므로 피하세요.**
+
+1. 화면이나 CLI의 SQLite 오류 코드를 기록합니다. 다른 프로세스의 쓰기 작업이 끝난 뒤 대기열을 새로고침합니다. 실행 계정의 폴더 접근 권한과 여유 공간을 확인합니다.
+2. 문제가 계속되면 새 작업 등록을 멈춥니다. 실행 중인 학습이 안전하게 끝났는지 확인하고 같은 루트를 쓰는 대시보드와 CLI를 종료합니다. 원본을 보존한 채 지역별 실행 폴더와 DB, 존재하는 `-wal`, `-shm`, `-journal` 파일을 포함해 루트 전체를 별도 로컬 위치에 백업합니다.
+3. 복사본에서 SQLite `PRAGMA integrity_check;` 결과와 `queue`의 등록 번호·지역·실행 차수를 해당 `workflow.json`과 대조합니다. `stop_requests`, `recovered_stops`, `recovered_failures`, `fail_fast` 기록도 확인합니다. 손상이 확인되면 동일 시점의 정상 백업을 별도 위치에서 검증합니다. 백업 이후의 등록·취소·정지를 확인할 수 없으면 자동 실행을 보류하고 담당자와 대조합니다.
+4. 일치하는 상태로 복구한 뒤 **대기열 새로고침**으로 순서와 각 지역 실행 기록을 확인합니다. 대기열 실행은 실제 학습을 시작할 수 있습니다. 미확인 정지·실패 결과는 위 절차에 따라 확인한 뒤 진행합니다.
+
 ## V3 통합 검증
 
 [서울·대전 통합 테스트](tests/test_training_platform_v3.py)는 임시 Drive에 두 지역의 작은 자료를 만들고 같은 그룹 ID로 4건을 등록합니다. Prefect와 LightGBM으로 실제 학습·검증·게시를 수행합니다. 모델 24개가 각 지역에 저장되는지, 기준 실험과 계절 추가 실험이 같은 월별 판본을 쓰는지, 지역별 순위와 MLflow 태그가 맞는지 확인합니다. 학습 횟수를 줄인 합성 데이터이므로 성능 목표 판정이나 실자료 처리 시간 추정에 사용하지 않습니다.

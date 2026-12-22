@@ -183,6 +183,21 @@ def test_web_waits_for_browser_confirmation_even_if_nothing_is_queued(
     asyncio.run(check())
 
 
+def test_queue_database_failure_shows_recovery_without_reset(tmp_path, monkeypatch):
+    page, _ = page_for(tmp_path, monkeypatch)
+    queue = WorkflowQueue(tmp_path / "jobs")
+    queue.path.write_bytes(b"broken test database")
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("대기열 DB 복구", retries=60)
+            assert not field(user, "run-queue").enabled
+            assert queue.path.read_bytes() == b"broken test database"
+
+    asyncio.run(check())
+
+
 def test_queue_completion_refreshes_datasets_after_region_switch(tmp_path, monkeypatch):
     current = True
     page, completed = page_for(tmp_path, monkeypatch, is_current=lambda: current)

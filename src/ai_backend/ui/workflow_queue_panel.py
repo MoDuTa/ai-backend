@@ -9,9 +9,8 @@ from pathlib import Path
 from nicegui import run, ui
 
 from ai_backend.features.regions import REGION_LABELS
-from ai_backend.flows.workflow_queue import WorkflowQueue
+from ai_backend.flows.workflow_queue import WorkflowQueue, queue_error_message
 from ai_backend.flows.workflow_runner import run_queue
-from ai_backend.training.run_history import redact_user_home
 from ai_backend.ui.training_job import TrainingJob
 
 STATUS = {
@@ -130,7 +129,7 @@ class QueuePanel:
             if revision == self.revision and not self.rows.is_deleted:
                 self.available = False
                 self.summary.set_text(
-                    "대기열 확인 실패 · " + redact_user_home(str(exc))
+                    "대기열 확인 실패 · " + queue_error_message(exc)
                 )
             return False
         finally:
@@ -194,7 +193,7 @@ class QueuePanel:
                 else "이미 실행됐거나 취소된 작업입니다."
             )
         except ERRORS as exc:
-            text = "취소 실패 · " + redact_user_home(str(exc))
+            text = "취소 실패 · " + queue_error_message(exc)
         if not self.note.is_deleted:
             self.note.set_text(text)
             await self.refresh()
@@ -234,7 +233,7 @@ class QueuePanel:
                 await self.refresh()
             return completed
         except ERRORS as exc:
-            text = "대기열 실행 실패 · " + redact_user_home(str(exc))
+            text = "대기열 실행 실패 · " + queue_error_message(exc)
             completed = False
         if not self.note.is_deleted:
             self.note.set_text(text)
