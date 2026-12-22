@@ -56,3 +56,31 @@ dev = [
     "pytest>=9.2.0",
     "ruff>=0.17.6",
 ]
+rl = [
+    "gymnasium>=1.1,<2",
+    "torch>=2.8,<3",
+]
+
+rl-cuda = [
+    "gymnasium>=1.1,<2",
+    "torch>=2.8,<3",
+]
+
+[tool.uv]
+conflicts = [[{ group = "rl" }, { group = "rl-cuda" }]]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", group = "rl", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { index = "pytorch-cu132", group = "rl-cuda", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]

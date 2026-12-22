@@ -26,7 +26,7 @@ jobs:
         with:
           enable-cache: true
       - run: uv python install 3.13
-      - run: uv sync --locked --python 3.13
+      - run: uv sync --locked --python 3.13 --group rl
       - if: matrix.group == 'core'
         run: uv run --no-sync ruff check .
       - if: matrix.group == 'core'

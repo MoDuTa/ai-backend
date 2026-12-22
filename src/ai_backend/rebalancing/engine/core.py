@@ -22,6 +22,7 @@ from ..contracts import (
 from ..contracts.state import PendingWork
 from .balance import BikeBalance, ConservationError, Fleet
 from .citizens import CitizenChoice, CitizenResponse, ReturnOption
+from .dispatch_history import DispatchHistory
 from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider
 from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
@@ -34,6 +35,7 @@ STEP = timedelta(minutes=10)
 class VehicleOperations(Protocol):
     """차량 상태와 경로 탐색은 엔진 밖에 두고 확정 사건만 시각순으로 처리한다."""
 
+    dispatch_history: DispatchHistory | None
     step_distance_m: Mapping[str, int]
     new_assignments: tuple[TruckTask, ...]
 
@@ -207,6 +209,13 @@ class SimulationEngine:
         except BaseException:
             self._failed = True
             raise
+
+    def track_dispatch(self) -> DispatchHistory:
+        """학습할 때만 경로 결정을 기록한다. 차량이 없는 환경의 기록은 비어 있다."""
+        history = DispatchHistory()
+        if self._vehicles is not None:
+            self._vehicles.dispatch_history = history
+        return history
 
     @property
     def return_limit(self) -> ReturnLimit:

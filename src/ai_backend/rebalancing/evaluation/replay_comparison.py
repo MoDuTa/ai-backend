@@ -1,0 +1,136 @@
+"""같은 지역의 하루 기록 두 건에서 첫 시도·재탐색·운영 비용을 비교한다."""
+
+from collections import Counter, defaultdict
+
+from ..regions import SEOUL, get_region
+from .comparison import DIRECTIONS, _rates
+from .day import ratio
+from .recording import read_replay
+
+
+def improvement(before, after):
+    """낮을수록 좋은 지표의 상대 개선율. 기준이 0이면 정의되지 않는다."""
+    if before is None or after is None:
+        return None
+    return ratio(before - after, before)
+
+
+def _metrics(counts):
+    return {
+        **counts,
+        **_rates(counts),
+        "attempts": sum(counts[k] for k in DIRECTIONS),
+        "failures": sum(counts[k + "_failed"] for k in DIRECTIONS),
+    }
+
+
+def aggregate(report, stations, region=SEOUL):
+    """지역은 원시 건수를 먼저 합산한다. 0건인 지점과 소속 미확인도 남긴다."""
+    city = f"{get_region(region).label} 전체"
+    rows = report["station_attempts"]
+    if len(rows) != len(stations) or rows.keys() != {s["id"] for s in stations}:
+        raise ValueError("기준판과 지점별 시도 기록이 다릅니다.")
+    grouped = {
+        scope: defaultdict(Counter)
+        for scope in ("city", "district", "center", "station")
+    }
+    for station in stations:
+        key = station["id"]
+        row = rows[key]
+        for scope, name in (
+            ("city", city),
+            ("district", station["district"]),
+            ("center", station["center"]),
+            ("station", key),
+        ):
+            grouped[scope][name or "미확인"].update(row)
+    totals = grouped["city"][city]
+    for kind in DIRECTIONS:
+        first = report["first_" + kind]
+        if (totals[kind], totals[kind + "_failed"]) != (
+            first["attempts"],
+            first["failures"],
+        ):
+            raise ValueError("전체와 대여소별 첫 시도 합계가 다릅니다.")
+    return {
+        scope: {key: _metrics(counts) for key, counts in values.items()}
+        for scope, values in grouped.items()
+    }
+
+
+def _costs(report):
+    score = report["reward"]["seoul"]
+    return {
+        "distance": score["distance_km"],
+        "points": report["mileage"]["approved_points"],
+        "detour": score["detour_minutes"],
+        "moves": sum(report["citizens"][k]["completed"] for k in DIRECTIONS),
+        "above_racks": report.get("return_capacity", {}).get("accepted_above_racks"),
+    }
+
+
+def compare_replays(left, right, region=SEOUL):
+    if left == right:
+        raise ValueError("서로 다른 두 기록을 선택하세요.")
+    a, b = read_replay(left, region), read_replay(right, region)
+    first, second = a[0], b[0]
+    from ..experiment_settings import Experiment
+
+    if Experiment(**first.get("experiment", {})) != Experiment(
+        **second.get("experiment", {})
+    ):
+        raise ValueError("차량 조건과 보상 가중치가 같은 두 기록을 선택하세요.")
+    if any(first[k] != second[k] for k in ("day", "seed", "intercept", "budget")):
+        raise ValueError("날짜·시민 시드·반응 강도·예산이 같은 기록을 선택하세요.")
+    if get_region(region).mileage_only and any(
+        first.get(k) != second.get(k)
+        for k in ("input_version", "mapping_version", "assumptions", "forecast")
+    ):
+        raise ValueError("타슈 초기 조건 또는 수요 예측 입력이 다릅니다.")
+    sig1, sig2 = first["signature"], second["signature"]
+    # 반납 상한이 기록되지 않은 이전 실행은 거치대 100%에서 반납을 막았다.
+    if sig1.get("return_limit", "100%") != sig2.get("return_limit", "100%"):
+        raise ValueError("시민 반납 상한이 다른 기록은 정책 효과를 비교할 수 없습니다.")
+    fields = (
+        "trips_sha256",
+        "carry_in_sha256",
+        "external_sha256",
+        "returns_sha256",
+        "offers_sha256",
+        "center_mapping_sha256",
+        "inventory",
+        "limits",
+        "ledger_sha256",
+    )
+    if a[2] != b[2] or any(sig1[k] != sig2[k] for k in fields):
+        raise ValueError("대여소·초기 재고·수요 또는 지급 조건이 다릅니다.")
+    if (
+        first["minutes"]
+        and second["minutes"]
+        and any(sig1[k] != sig2[k] for k in ("network_sha256", "routes"))
+    ):
+        raise ValueError("초기 네트워크 또는 차량 조건이 다릅니다.")
+    warnings = []
+    if (
+        first["code_sha256"] != second["code_sha256"]
+        or first["ortools"] != second["ortools"]
+    ):
+        warnings.append("계산 코드 판본이 다름")
+    if first["forecast"] != second["forecast"]:
+        warnings.append("예측기가 다름")
+    if any(m["scenario"] != m["preset"] for m in (first, second)):
+        warnings.append("사용자 설정 포함")
+    if {first["preset"], second["preset"]} == {"E", "F"} and any(
+        first["policy"][k] != second["policy"][k]
+        for k in ("training_days", "steps", "code_sha256")
+    ):
+        warnings.append("정책 학습 조건이 다름")
+    if any(r["steps"] != 144 or r["balance_error"] for _, r, _, _ in (a, b)):
+        raise ValueError("완주 또는 자전거 수량 보존을 확인할 수 없습니다.")
+    return {
+        "meta": (first, second),
+        "warnings": warnings,
+        "groups": [aggregate(r, s, region) for _, r, s, _ in (a, b)],
+        "costs": [_costs(r) for _, r, _, _ in (a, b)],
+        "maps": [a[3], b[3]],
+    }

@@ -1,0 +1,415 @@
+"""갱신 직후 중단한 서울 E/F 정책을 새 환경에서 복원한다."""
+
+import json
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from ai_backend.rebalancing.contracts import (
+    CenterState,
+    Demand,
+    InventoryRange,
+    NetworkSnapshot,
+    StationForecast,
+    StationState,
+    Usage,
+)
+from ai_backend.rebalancing.engine import SimulationEngine, Trip
+from ai_backend.rebalancing.joint_policy import ActionSpace
+from ai_backend.rebalancing.observations import SlotLayout
+from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+pytest.importorskip("gymnasium")
+torch = pytest.importorskip("torch")
+from ai_backend.rebalancing.gym_env import RebalancingEnv
+from ai_backend.rebalancing.mileage_training import (
+    PPOSettings,
+    train_joint,
+    train_mileage,
+)
+from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, load_policy
+from ai_backend.rebalancing.training_device import resolve_device
+
+DAY = datetime(2025, 2, 12, tzinfo=timezone(timedelta(hours=9))).date()
+SETTINGS = PPOSettings(rollout_steps=3, batch_size=2, epochs=2)
+ROOT = Path("data/rebalancing_runs/example")
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    old = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        yield CheckpointRun("example", "input-1", "predictor-1", "mapping-1")
+    finally:
+        torch.set_num_threads(old)
+
+
+def environment(
+    space=ActionSpace.MILEAGE,
+    *,
+    center="C",
+    limit=4,
+    holidays=(DAY,),
+    rider=None,
+    history=None,
+    routed=False,
+):
+    def build(day, seed):
+        at = datetime.combine(day, datetime.min.time(), timezone(timedelta(hours=9)))
+        station = StationState(
+            "A",
+            center,
+            20,
+            2 + seed % 4,
+            True,
+            pending_delivery=0,
+            pending_pickup=0,
+            usage_history=(Usage(0, 0),) * 6 if history is None else history,
+        )
+        other = replace(station, station_no="B", inventory=16, center_id="D")
+        snapshot = NetworkSnapshot(
+            at, (station, other), tuple(CenterState(i, 0, 0, 0, 0) for i in ("C", "D"))
+        )
+        fleet = None
+        if routed:
+            from ai_backend.rebalancing.fieldops.routing import RoutingSettings, Truck
+            from ai_backend.rebalancing.fieldops.vehicles import VehicleFleet
+
+            base = (37.55, 127.0)
+            snapshot = replace(
+                snapshot,
+                centers=(
+                    CenterState("C", 1, 8, 0, 7, 0, 0),
+                    CenterState("D", 0, 0, 0, 0, 0, 0),
+                ),
+            )
+            fleet = VehicleFleet(
+                [Truck("T", "C", base, 8)],
+                {"C": base, "D": base},
+                {"A": base, "B": base},
+                RoutingSettings(
+                    split=1, service_seconds=360, full_ms=1500, partial_ms=1500
+                ),
+            )
+        zero = Demand(0, 0)
+        return SimulationEngine(
+            snapshot,
+            [Trip("t", at, at + timedelta(minutes=5), "A", "B")],
+            vehicles=fleet,
+            mileage_seed=seed,
+            rider_ids={"t": rider} if rider is not None else None,
+            predictor=FixedDemandPredictor(StationForecast(zero, zero, zero)),
+            operating_ranges=lambda s: dict.fromkeys(
+                s.by_station, InventoryRange(5, 10, 15)
+            ),
+        )
+
+    return RebalancingEnv(
+        [DAY, DAY + timedelta(days=1)],
+        SlotLayout(("A", "B", "absent"), ("C", "D")),
+        build,
+        space=space,
+        max_steps=limit,
+        holidays=holidays,
+    )
+
+
+def test_waits_for_first_active_station_before_saving(run):
+    def sparse():
+        return environment(limit=10, history=(Usage(),) * 6)
+
+    updates = []
+    args = {"settings": SETTINGS, "checkpoint": run, "on_update": updates.append}
+    with pytest.raises(ValueError, match="학습 구간"):
+        train_mileage(sparse(), steps=5, **args)
+    assert not updates and not list(ROOT.glob("step-*"))
+    _, reports = train_mileage(sparse(), steps=9, **args)
+    assert updates == [reports[-1]]
+    assert len(list(ROOT.glob("step-*"))) == 1
+    assert sum(r.steps for r in reports) == 9
+
+
+@pytest.mark.parametrize(
+    "space,train",
+    [(ActionSpace.MILEAGE, train_mileage), (ActionSpace.JOINT, train_joint)],
+)
+@pytest.mark.parametrize("limit", [3, 4])
+def test_resume_and_inference_match_uninterrupted(run, space, train, limit):
+    args = {"steps": 12, "settings": SETTINGS, "seed": 17}
+    expected, updates = train(environment(space, limit=limit), **args)
+
+    def interrupt(_):
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        train(
+            environment(space, limit=limit), checkpoint=run, on_update=interrupt, **args
+        )
+    (ROOT / ".pending-crash").mkdir()
+    env = environment(space, limit=limit)
+    callbacks = []
+    actual, reports = train(
+        env, checkpoint=run, resume=True, on_update=callbacks.append, **args
+    )
+    assert reports == updates and callbacks == reports[1:]
+    assert len(list(ROOT.glob("step-*"))) == 4
+    assert load_policy(run.run_id, step=3).layout == env.layout
+    state = torch.random.get_rng_state()
+    restored = load_policy(run.run_id, env=env)
+    assert torch.equal(state, torch.random.get_rng_state())
+    assert restored.holidays == actual.holidays == {DAY}
+    for k, v in expected.state_dict().items():
+        assert torch.equal(v, actual.state_dict()[k])
+        assert torch.equal(v, restored.state_dict()[k])
+    env.reset(seed=31)
+    for _ in range(limit):
+        a = actual.predict(env.current)
+        np.testing.assert_array_equal(a, restored.predict(env.current))
+        assert a[-1] == 0
+        assert env.step(a)[-1]["blocked_actions"] == 0
+    manifest = json.loads((ROOT / "step-000000012/manifest.json").read_bytes())
+    assert manifest["local_only"] and manifest["spec"]["seed"] == 17
+    assert manifest["normalization"]["mean"] == actual.mean.tolist()
+    assert manifest["spec"]["inputs"]["days"][str(DAY)]["center_mapping_sha256"]
+    assert manifest["spec"]["rewards"]["failures"] == 5
+
+
+def test_auto_falls_back_and_explicit_cuda_stops_before_collection(run, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert resolve_device("auto") == "cpu"
+    with pytest.raises(ValueError, match="장치"):
+        resolve_device("gpu")
+    with pytest.raises(RuntimeError, match="rl-cuda"):
+        train_mileage(environment(), checkpoint=run, steps=3, device="cuda")
+    assert not ROOT.exists()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("driver error")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch, "ones", broken)
+    assert resolve_device("cpu") == resolve_device("auto") == "cpu"
+    with pytest.raises(RuntimeError, match="driver error"):
+        resolve_device("cuda")
+
+
+def test_resume_accepts_torch_build_change_but_not_version_change(run, monkeypatch):
+    args = {"settings": SETTINGS, "checkpoint": run}
+    monkeypatch.setattr(torch, "__version__", "2.16.0+cu132")
+    train_mileage(environment(), steps=3, device="cpu", **args)
+    monkeypatch.setattr(torch, "__version__", "2.16.0+cpu")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    model, _ = train_mileage(environment(), steps=6, device="auto", resume=True, **args)
+    record = json.loads((ROOT / "step-000000006/manifest.json").read_bytes())
+    assert record["device"] == model.mean.device.type == "cpu"
+    assert record["device_label"] == "CPU"
+    monkeypatch.setattr(torch, "__version__", "2.15.0+cpu")
+    with pytest.raises(ValueError, match="torch"):
+        train_mileage(environment(), steps=9, resume=True, **args)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="실제 CUDA 장치 필요")
+@pytest.mark.parametrize(
+    "space,train",
+    [(ActionSpace.MILEAGE, train_mileage), (ActionSpace.JOINT, train_joint)],
+)
+def test_cuda_update_inference_and_resume_across_devices(run, space, train):
+    args = {"settings": SETTINGS, "checkpoint": run}
+    assert resolve_device("auto") == "cuda"
+    model, _ = train(environment(space), steps=3, device="auto", **args)
+    assert model.mean.is_cuda and all(p.is_cuda for p in model.parameters())
+    env = environment(space)
+    env.reset(seed=23)
+    restored = load_policy(run.run_id, device="cuda")
+    np.testing.assert_array_equal(
+        restored.predict(env.current), model.predict(env.current)
+    )
+    assert load_policy(run.run_id).mean.device.type == "cpu"
+    cpu, _ = train(environment(space), steps=6, resume=True, device="cpu", **args)
+    assert not cpu.mean.is_cuda
+    gpu, updates = train(
+        environment(space), steps=9, resume=True, device="cuda", **args
+    )
+    assert gpu.mean.is_cuda and len(updates) == 3
+
+
+def test_changed_training_inputs_rejected(run):
+    train_mileage(environment(), checkpoint=run, steps=3, settings=SETTINGS)
+    args = {"checkpoint": run, "steps": 6, "settings": SETTINGS}
+    with pytest.raises(FileExistsError):
+        train_mileage(environment(), **args)
+    with pytest.raises(ValueError, match="환경|정책"):
+        load_policy(run.run_id, env=environment(ActionSpace.JOINT))
+    for field in ("input_version", "predictor_version", "mapping_version"):
+        with pytest.raises(ValueError, match=field):
+            train_mileage(
+                environment(),
+                resume=True,
+                **{**args, "checkpoint": replace(run, **{field: "v2"})},
+            )
+    for env in (
+        environment(center="D"),
+        environment(limit=2),
+        environment(holidays=()),
+        environment(rider="new"),
+    ):
+        with pytest.raises(ValueError, match="재개 조건"):
+            train_mileage(env, resume=True, **args)
+    for change in (
+        {"seed": 3},
+        {"settings": replace(SETTINGS, gamma=0.5)},
+        {"steps": 1},
+    ):
+        with pytest.raises(ValueError):
+            train_mileage(environment(), resume=True, **{**args, **change})
+
+
+@pytest.mark.parametrize(
+    "name", ["policy.pt", "resume.pt", "manifest.json", "COMPLETE"]
+)
+def test_corruption_never_falls_back_to_previous_update(run, name):
+    train_mileage(environment(), checkpoint=run, steps=6, settings=SETTINGS)
+    (ROOT / "step-000000006" / name).write_bytes(b"broken")
+    with pytest.raises(ValueError, match="체크섬"):
+        train_mileage(
+            environment(), checkpoint=run, steps=9, settings=SETTINGS, resume=True
+        )
+    if name == "resume.pt":
+        assert not load_policy(run.run_id).training
+    else:
+        with pytest.raises(ValueError, match="체크섬"):
+            load_policy(run.run_id)
+    assert not load_policy(run.run_id, step=3).training
+
+
+def test_replay_rejects_mask_drift_and_inference_rejects_changed_columns(
+    run, monkeypatch
+):
+    train_mileage(environment(), checkpoint=run, steps=3, settings=SETTINGS)
+    env = environment()
+    masks = env.action_masks
+    monkeypatch.setattr(env, "action_masks", lambda: ~masks())
+    with pytest.raises(ValueError, match="마스크"):
+        train_mileage(env, checkpoint=run, resume=True, steps=6, settings=SETTINGS)
+    from ai_backend.rebalancing import gym_env
+
+    monkeypatch.setattr(
+        gym_env, "STATION_COLUMNS", tuple(reversed(gym_env.STATION_COLUMNS))
+    )
+    with pytest.raises(ValueError, match="관측 열"):
+        load_policy(run.run_id)
+
+
+def test_failed_write_preserves_previous_and_rejects_escape(run, monkeypatch):
+    with pytest.raises(ValueError):
+        replace(run, run_id="../outside")
+    with pytest.raises(ValueError):
+        train_mileage(environment(), steps=3, resume=True, checkpoint=run)
+    train_mileage(environment(), checkpoint=run, steps=3, settings=SETTINGS)
+
+    def failure(*args):
+        raise OSError("disk")
+
+    monkeypatch.setattr(torch, "save", failure)
+    with pytest.raises(OSError, match="disk"):
+        train_mileage(
+            environment(), checkpoint=run, steps=6, settings=SETTINGS, resume=True
+        )
+    assert list(ROOT.iterdir()) == [ROOT / "step-000000003"]
+    assert not load_policy(run.run_id).training
+
+
+@pytest.mark.parametrize(
+    "space,train",
+    [(ActionSpace.MILEAGE, train_mileage), (ActionSpace.JOINT, train_joint)],
+)
+def test_restored_policy_ignores_new_station_without_removing_it_from_evaluation(
+    run, space, train
+):
+    env = environment(space)
+    train(env, steps=3, settings=SETTINGS, checkpoint=run)
+    policy = load_policy(run.run_id)
+    obs = env._make_engine(DAY, 0).observe()
+    expected = policy.decide(obs)
+    assert set(expected) == {"A", "B"}
+    for operating in (False, True):
+        new = replace(
+            obs.snapshot.stations[0],
+            station_no="new",
+            operating=operating,
+            capacity=20 if operating else 0,
+            inventory=2 if operating else None,
+        )
+        expanded = replace(obs.snapshot, stations=(new, *obs.snapshot.stations))
+        inputs = replace(obs, snapshot=expanded)
+        assert policy.decide(inputs) == expected
+        assert set(inputs.snapshot.by_station) == {"A", "B", "new"}
+    extra = CenterState("unknown", 0, 0, 0, 0)
+    with pytest.raises(ValueError, match="센터"):
+        policy.decide(
+            replace(
+                obs,
+                snapshot=replace(obs.snapshot, centers=(*obs.snapshot.centers, extra)),
+            )
+        )
+
+
+def test_checkpoint_replays_saved_vehicle_decisions_even_if_solver_times_out(
+    run, monkeypatch
+):
+    from ai_backend.rebalancing.fieldops import vehicles
+
+    def routed():
+        return environment(routed=True, limit=6)
+
+    args = {"settings": SETTINGS, "seed": 17, "checkpoint": run}
+    first = routed()
+    train_mileage(first, steps=3, **args)
+    history = first.dispatch_history.records
+    assert any(row["routes"].get("T") for row in history)
+    calls = []
+
+    def timeout(*args):
+        calls.append(args[6])
+        raise TimeoutError
+
+    monkeypatch.setattr(vehicles, "solve", timeout)
+    restored = routed()
+    train_mileage(restored, steps=3, resume=True, **args)
+    assert not calls
+    assert restored.dispatch_history.records == history
+    np.testing.assert_array_equal(first.current.joined(), restored.current.joined())
+
+    # 복원한 구간을 지나면 새 배차를 계산하며, 대체 경로도 다음 체크포인트에 남긴다.
+    continued = routed()
+    train_mileage(continued, steps=4, resume=True, **args)
+    assert len(calls) == 1 and calls[0].minute == 30
+    assert any(row["status"] == "timeout" for row in continued.dispatch_history.records)
+    calls.clear()
+    again = routed()
+    train_mileage(again, steps=4, resume=True, **args)
+    assert (
+        not calls
+        and continued.dispatch_history.records == again.dispatch_history.records
+    )
+
+
+def test_dispatch_replay_rejects_incomplete_or_mismatched_history():
+    from ai_backend.rebalancing.engine.dispatch_history import DispatchHistory
+
+    env = environment(routed=True)
+    env.reset(seed=12)
+    at = env.current.at
+    trace = DispatchHistory()
+    with pytest.raises(ValueError, match="부족"), trace.replay([]):
+        trace.next_saved(at, "C", True)
+    row = {"at": at.isoformat(), "center": "C", "full": True}
+    with pytest.raises(ValueError, match="센터"), trace.replay([row]):
+        trace.next_saved(at, "D", True)
+    with pytest.raises(ValueError, match="남았"), trace.replay([row]):
+        pass

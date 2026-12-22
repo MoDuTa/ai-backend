@@ -1,0 +1,253 @@
+"""E/F 학습의 로컬 체크포인트. 완성된 갱신 단위로만 읽고 쓴다."""
+
+import io
+import json
+import re
+from dataclasses import asdict, dataclass
+from datetime import date
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+import torch
+
+from .gym_env import RebalancingEnv, policy_spec
+from .joint_policy import ActionSpace
+from .mileage_model import JointModel, MileageModel, StationPolicy
+from .observations import SlotLayout
+from .regions import SEOUL, get_region
+from .training_device import device_label, resolve_device
+from .version import code_hash as _code_hash
+
+
+def _latest(root: Path) -> int:
+    if not root.exists():
+        return 0
+    return max(
+        (
+            int(p.name[5:])
+            for p in root.iterdir()
+            if re.fullmatch(r"step-[0-9]{9,}", p.name)
+        ),
+        default=0,
+    )
+
+
+def _stats(model: StationPolicy) -> dict:
+    return {
+        name: getattr(model, name).tolist()
+        for name in ("mean", "scale", "reward_scale")
+    }
+
+
+def _observation(env: RebalancingEnv) -> str:
+    h = sha256(env.current.joined().tobytes())
+    h.update(env.current.center_index.tobytes())
+    h.update(env.action_masks().tobytes())
+    return h.hexdigest()
+
+
+def _verified(path: Path, expected: str) -> bytes:
+    if path.resolve() != path or not path.is_file():
+        raise ValueError(f"체크포인트 파일 경로 오류: {path.name}")
+    data = path.read_bytes()
+    if sha256(data).hexdigest() != expected:
+        raise ValueError(f"체크포인트 체크섬 불일치: {path.name}")
+    return data
+
+
+def _read(
+    root: Path, step: int | None, *, resume: bool, region: str
+) -> tuple[dict, dict, dict]:
+    if step is None:
+        step = _latest(root)
+    if type(step) is not int or step <= 0:
+        raise ValueError("저장된 학습 단계가 없습니다.")
+    folder = root / f"step-{step:09d}"
+    marker = folder / "COMPLETE"
+    if marker.resolve() != marker or not marker.is_file():
+        raise ValueError("완료된 체크포인트가 아닙니다.")
+    manifest = json.loads(
+        _verified(folder / "manifest.json", marker.read_text(encoding="ascii"))
+    )
+    get_region(region).check(manifest["spec"])
+    if (
+        manifest["schema"] != 1
+        or manifest["local_only"] is not True
+        or manifest["run_id"] != root.name
+        or manifest["steps"] != step
+        or sum(r["steps"] for r in manifest["updates"]) != step
+    ):
+        raise ValueError("체크포인트의 실행 ID 또는 학습 기록이 올바르지 않습니다.")
+
+    def load(name):
+        data = _verified(folder / name, manifest["sha256"][name])
+        return torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+
+    return manifest, load("policy.pt"), load("resume.pt") if resume else {}
+
+
+def _restore_policy(model: StationPolicy, manifest: dict, state: dict) -> None:
+    model.load_state_dict(state, strict=True)
+    if _stats(model) != manifest["normalization"] or not all(
+        torch.isfinite(value).all() for value in model.state_dict().values()
+    ):
+        raise ValueError("정책의 표준화 통계 또는 가중치가 잘못되었습니다.")
+
+
+def load_policy(
+    run_id: str,
+    *,
+    step: int | None = None,
+    env: RebalancingEnv | None = None,
+    region: str = SEOUL,
+    device: str = "cpu",
+) -> StationPolicy:
+    """평가 날짜는 달라도 된다. 재개용 Adam과 난수 상태는 읽지 않는다."""
+    return load_recorded_policy(
+        run_id, step=step, env=env, region=region, device=device
+    )[0]
+
+
+def load_recorded_policy(
+    run_id: str,
+    *,
+    step: int | None = None,
+    env: RebalancingEnv | None = None,
+    region: str = SEOUL,
+    device: str = "cpu",
+) -> tuple[StationPolicy, dict]:
+    """실험 도중 최신 단계가 바뀌어도 실제로 읽은 정책과 같은 명세를 반환한다."""
+    manifest, state, _ = _read(
+        get_region(region).run_path(run_id), step, resume=False, region=region
+    )
+    spec = manifest["spec"]
+    policy = spec["policy"]
+    if env is not None:
+        env.check_policy(policy)
+    layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
+    space = ActionSpace(policy["policy"])
+    if policy_spec(layout, space) != policy:
+        raise ValueError("저장된 관측 열 또는 행동 형식이 현재 정책과 다릅니다.")
+    model_type = MileageModel if space is ActionSpace.MILEAGE else JointModel
+    with torch.random.fork_rng(devices=[]):
+        model = model_type(layout, [date.fromisoformat(d) for d in spec["holidays"]])
+    _restore_policy(model, manifest, state)
+    return model.to(resolve_device(device)).eval(), manifest
+
+
+@dataclass(frozen=True)
+class CheckpointRun:
+    run_id: str
+    input_version: str
+    predictor_version: str
+    mapping_version: str
+    region: str = SEOUL
+
+    def __post_init__(self):
+        get_region(self.region).run_path(self.run_id)
+        if not all(isinstance(v, str) and v.strip() for v in asdict(self).values()):
+            raise ValueError("입력·예측기·센터 매핑 판본이 필요합니다.")
+
+    def prepare(self, env: RebalancingEnv, settings, seed: int, resume: bool) -> dict:
+        if not resume and _latest(get_region(self.region).run_path(self.run_id)):
+            raise FileExistsError("기존 실행입니다. 재개하거나 새 ID를 사용하세요.")
+        assumptions = get_region(self.region).assumptions
+        return {
+            **asdict(self),
+            **({"assumptions": assumptions} if assumptions else {}),
+            "code_sha256": _code_hash(),
+            "torch": str(torch.__version__),
+            "threads": torch.get_num_threads(),
+            "seed": seed,
+            "ppo": asdict(settings),
+            "policy": env.policy_spec(),
+            "rewards": env.experiment.weights,
+            "experiment": asdict(env.experiment),
+            "holidays": sorted(d.isoformat() for d in env.holidays),
+            "inputs": env.training_inputs(),
+        }
+
+    def save(self, spec, env, model, optimizer, rng, prefix, reports):
+        root = get_region(self.region).run_path(self.run_id)
+        root.mkdir(parents=True, exist_ok=True)
+        steps = sum(r.steps for r in reports)
+        # 하루가 끝났으면 다음 날짜 추첨 직전, 아니면 진행 중인 날짜 추첨 직전으로 돌아간다.
+        manifest = {
+            "schema": 1,
+            "local_only": True,
+            "run_id": self.run_id,
+            "steps": steps,
+            "spec": spec,
+            "device": model.mean.device.type,
+            "device_label": device_label(model.mean.device.type),
+            "normalization": _stats(model),
+            "updates": [asdict(r) for r in reports],
+            "episode_rng": env.episode_rng
+            if prefix
+            else env.np_random.bit_generator.state,
+            "observation_sha256": _observation(env) if prefix else None,
+        }
+        with TemporaryDirectory(dir=root, prefix=".pending-") as tmp:
+            stage = Path(tmp) / "checkpoint"
+            stage.mkdir()
+            torch.save(model.state_dict(), stage / "policy.pt")
+            torch.save(
+                {
+                    "optimizer": optimizer.state_dict(),
+                    "rng": rng.get_state(),
+                    "actions": torch.from_numpy(np.asarray(prefix, dtype=np.uint8)),
+                    "dispatch": env.dispatch_history.records if prefix else [],
+                },
+                stage / "resume.pt",
+            )
+            manifest["sha256"] = {
+                p.name: sha256(p.read_bytes()).hexdigest() for p in stage.iterdir()
+            }
+            data = json.dumps(
+                manifest, ensure_ascii=False, allow_nan=False, sort_keys=True, indent=2
+            ).encode()
+            (stage / "manifest.json").write_bytes(data)
+            (stage / "COMPLETE").write_text(sha256(data).hexdigest(), encoding="ascii")
+            stage.rename(root / f"step-{steps:09d}")
+
+    def restore(self, spec, env, model, optimizer, rng, steps):
+        manifest, state, saved = _read(
+            get_region(self.region).run_path(self.run_id),
+            None,
+            resume=True,
+            region=self.region,
+        )
+        # +cpu와 +cu132 같은 빌드 표기만 허용한다. 코드·학습 조건·PyTorch 버전은 그대로 검증한다.
+        previous = manifest["spec"].copy()
+        if re.sub(r"\+(cpu|cu[0-9]+)$", "", previous["torch"]) == re.sub(
+            r"\+(cpu|cu[0-9]+)$", "", spec["torch"]
+        ):
+            previous["torch"] = spec["torch"]
+        changed = sorted(
+            key
+            for key in spec.keys() | previous.keys()
+            if previous.get(key) != spec.get(key)
+        )
+        if changed:
+            raise ValueError(f"재개 조건이 다릅니다: {', '.join(changed)}")
+        if steps < manifest["steps"]:
+            raise ValueError("목표 단계가 완료한 단계보다 작습니다.")
+        _restore_policy(model, manifest, state)
+        optimizer.load_state_dict(saved["optimizer"])
+        rng.set_state(saved["rng"])
+        prefix = list(saved["actions"].numpy())
+        env.np_random.bit_generator.state = manifest["episode_rng"]
+        if steps > manifest["steps"] or prefix:
+            env.reset()
+        if prefix:
+            # 시드로 복원되지 않는 시간 제한 배차는 저장한 결정으로만 재생한다.
+            with env.dispatch_history.replay(saved.get("dispatch", [])):
+                for action in prefix:
+                    _, _, done, truncated, info = env.step(action.astype(np.int64))
+                    if done or truncated or info["blocked_actions"]:
+                        raise ValueError("재개 시 기존 행동을 재현할 수 없습니다.")
+        if prefix and _observation(env) != manifest["observation_sha256"]:
+            raise ValueError("재개 시 관측 또는 행동 마스크가 달라졌습니다.")
+        return prefix, manifest["updates"]
