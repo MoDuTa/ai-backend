@@ -462,7 +462,12 @@ def flow_counts_match(report: dict) -> bool:
 
 
 def read_report(
-    path: Path, profile: str, *, region: str = SEOUL, expected_run_id: str | None = None
+    path: Path,
+    profile: str,
+    *,
+    region: str = SEOUL,
+    expected_run_id: str | None = None,
+    legacy_model_run_id: str | None = None,
 ) -> dict | None:
     def read_metric(metric: dict, key: str) -> dict:
         samples = metric.get("samples", 0)
@@ -517,10 +522,23 @@ def read_report(
         manifest = read_json(manifest_path) if manifest_path.is_file() else {}
         if manifest.get("workflow_experiment") != report.get("workflow_experiment"):
             return None
-        # Training metrics use the model ID. A saved evaluation has a separate ID.
+        # 이전 모델 실행 ID 경로에 복사된 평가는 원래 평가 ID가 남을 수 있다.
+        # 카탈로그에서 모델을 하나로 확정한 경우에만 개별 점수 조회를 허용한다.
+        evaluation_id = report.get("evaluation_id", manifest.get("run_id"))
+        legacy_copy = (
+            manifest.get("run_id") is not None and evaluation_id != manifest["run_id"]
+        )
+        if legacy_copy and not (
+            legacy_model_run_id
+            and "model_identity" not in manifest
+            and manifest.get("model_run_id") == legacy_model_run_id
+            and report.get("run_id") == legacy_model_run_id
+            and isinstance(evaluation_id, str)
+            and evaluation_id.startswith("eval-")
+        ):
+            return None
         identity = {
             "run_id": manifest.get("model_run_id", manifest.get("run_id")),
-            "evaluation_id": manifest.get("run_id"),
             "profile": profile,
             **{k: manifest[k] for k in ("max_minutes", "target_basis") if k in manifest},
         }
@@ -609,7 +627,9 @@ def read_report(
     except ValueError:
         result["period_issue"] = "평가 요청 기간을 확인할 수 없습니다."
     reason = report.get("selection_unavailable_reason")
-    if result.get("period_issue"):
+    if legacy_copy:
+        reason = "이전 기록의 평가 ID가 달라 개별 점수만 표시합니다."
+    elif result.get("period_issue"):
         reason = result["period_issue"] + " 부분 결과는 순위에서 제외합니다."
     elif not flow_counts_match(result):
         reason = "월별·전체 표본 수가 일치하지 않아 순위에서 제외합니다."
@@ -646,7 +666,7 @@ def read_report(
             except ValueError:
                 pass
     context = report.get("comparison_context")
-    if isinstance(context, dict):
+    if isinstance(context, dict) and not legacy_copy:
         # A copied or partially synced metrics file must match its manifest before ranking.
         try:
             expected = comparison_context_from_references(
@@ -835,7 +855,12 @@ def evaluation_reports(
                     continue
             except (OSError, TypeError, ValueError):
                 continue
-            report = read_report(artifacts / "metrics.json", run.profile, region=run.region)
+            report = read_report(
+                artifacts / "metrics.json",
+                run.profile,
+                region=run.region,
+                legacy_model_run_id=run.version if folder in legacy_folders else None,
+            )
             if report and report.get("max_minutes", 60) == run.horizon.max_minutes:
                 # Reloaded evaluations must still belong to the baseline/Trial used to score them.
                 if "comparison_model" in report and report[

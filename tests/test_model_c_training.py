@@ -1139,7 +1139,27 @@ def test_inventory_uses_recorded_snapshot_after_feature_replacement(
     del old_manifest["model_identity"]
     old_manifest["run_id"] = legacy.name
     (legacy / "manifest.json").write_text(json.dumps(old_manifest), encoding="utf-8")
-    assert len(evaluation_reports(runs[0], models, None)) == 2
+    reports = evaluation_reports(runs[0], models, None)
+    assert len(reports) == 2
+    old = reports[f"evaluated:{runs[0].identity}:{legacy.name}"][1]
+    assert old["overall"]["inventory_60"]["samples"] == 1
+    assert "평가 ID" in old["selection_unavailable_reason"]
+    assert old["selection_score"] is None
+    assert "comparison_context" not in old
+    assert "pooled_flows" not in old
+    current = reports[f"evaluated:{runs[0].identity}:{evaluation.name}"][1]
+    assert current["selection_score"] is not None
+    assert "comparison_context" in current
+
+    # 이전 형식이어도 다른 모델의 점수를 연결하지 않는다.
+    legacy_metrics = legacy / "metrics.json"
+    original_metrics = legacy_metrics.read_bytes()
+    mismatched = {**json.loads(original_metrics), "run_id": "run-other"}
+    legacy_metrics.write_text(json.dumps(mismatched), encoding="utf-8")
+    assert set(evaluation_reports(runs[0], models, None)) == {
+        f"evaluated:{runs[0].identity}:{evaluation.name}"
+    }
+    legacy_metrics.write_bytes(original_metrics)
 
     drive = tmp_path / "drive"
     other_model = drive / "models" / "lightgbm" / result.name
