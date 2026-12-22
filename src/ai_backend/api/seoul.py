@@ -83,10 +83,13 @@ def _load_forecast(drive, day, predictor, model_c):
         raise ValueError(
             "--predictor average 또는 120분 모델 경로 --model-c를 지정하세요."
         )
+    from ai_backend.features.dataset_catalog import shared_training_dir
     from ai_backend.rebalancing.evaluation.supervised import ModelCSource
 
     with TemporaryDirectory() as scratch:
-        source = ModelCSource(model_c, drive / "training_sets", Path(scratch), (day,))
+        source = ModelCSource(
+            model_c, shared_training_dir(drive), Path(scratch), (day,)
+        )
         forecast = source(day, allow_recovery=True)
     meta = forecast.metadata
     return forecast, f"{meta['model']}/{meta['sha256']}", f"model-c:{meta['model']}"

@@ -1722,7 +1722,7 @@ uv run --locked python -m ai_backend.api.seoul --drive-root "$drive" --day 2025-
 
 [과거 평균 보완 방식](docs/rebalancing/README.md#예측기-선택)은 같은 대여소·10분 칸에서 같은 요일, 평일 또는 주말, 전체 요일 순으로 근거를 찾습니다. 결과의 `forecastVersion`은 `past-avg-v2/적용일/프로필해시`입니다. 전망을 제공한 지점이 없으면 버전은 null입니다.
 
-**모델 C로 시작**할 때는 120분 모델 폴더와 `training_sets/`의 해당 월 입력이 필요합니다. 하루 144회분의 수요를 미리 계산합니다. 기존처럼 `--model-c`만 지정해도 됩니다. 모델 로딩에 실패하면 시작을 중지합니다.
+**모델 C로 시작**할 때는 120분 모델 폴더와 해당 월의 입력이 필요합니다. `--drive-root`에는 공유 루트를 지정하세요. 서울 학습셋은 `training_sets/`와 `regions/seoul/training_sets/`를 지원하며 두 폴더가 모두 있으면 `training_sets/`를 우선합니다. 하루 144회분의 수요를 미리 계산합니다. 기존처럼 `--model-c`만 지정해도 됩니다. 모델 로딩에 실패하면 시작을 중지합니다.
 
 ```powershell
 $model = Join-Path $drive 'models/horizon-120m-v2/lightgbm/run-20261218-135932-cfbfb477'

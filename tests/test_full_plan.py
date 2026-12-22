@@ -2,7 +2,7 @@
 
 import json
 from copy import deepcopy
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -231,6 +231,67 @@ def test_no_substitution_across_tenants_dates_or_forecast_lengths():
         result = send(data, config)
         assert result["forecastVersion"] is result["policyVersion"] is None
         assert not result["centers"] and result["stations"][0]["predictions"] is None
+
+
+def test_seoul_model_c_reads_both_training_set_layouts(tmp_path, monkeypatch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from test_prediction_horizons import make_month
+
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+    from ai_backend.training.train_model_c import Selection, train_model_c
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("MLFLOW_SQLALCHEMYSTORE_POOLCLASS", "NullPool")
+    horizon = PredictionHorizon(120)
+    training = tmp_path / "training"
+    for month, last in [(1, 31), (2, 29)]:
+        make_month(training, datetime(2024, month, last, 21), horizon.targets)
+    model = train_model_c(
+        training,
+        tmp_path / "models",
+        Selection("features-base", ("2024-01",), "2024-02", "2024-02", 120),
+        settings={"rounds": 2, "num_threads": 1, "min_data_in_leaf": 2},
+        tracking_dir=tmp_path / "tracking",
+    )
+
+    # 한쪽 경로만 존재하는 독립된 Drive에서 같은 요청과 월별 피처로 대조한다.
+    request = EXAMPLES["full"]["request"]
+    at = datetime.fromisoformat(request["baseTime"]).replace(tzinfo=None)
+    month = at.strftime("%Y-%m")
+    results = []
+    for name, layout in (
+        ("legacy", "training_sets"),
+        ("regional", "regions/seoul/training_sets"),
+    ):
+        drive = tmp_path / name
+        folder = horizon.dataset_root(drive / layout) / "features-base" / month
+        folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text(
+            json.dumps({"month": month, "max_minutes": 120, "dataset_id": "sample"}),
+            encoding="utf-8",
+        )
+        pq.write_table(
+            pa.table(
+                {
+                    "station_no": [request["stations"][0]["stationId"]],
+                    "prediction_at_kst": [at],
+                    "slot_10min": [at.hour * 6 + at.minute // 10],
+                }
+            ),
+            folder / "features.parquet",
+        )
+        app = seoul_app(drive=drive, day=at.date(), tenant_id="001", model_c=model)
+        with TestClient(app) as client:
+            response = client.post("/api/v1/tenants/001/predict", json=request)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["forecastVersion"]
+        assert result["stations"][0]["predictions"]["120"] is not None
+        results.append(result)
+    assert results[0] == results[1]
 
 
 def test_seoul_loader_requires_explicit_validated_scope(tmp_path):

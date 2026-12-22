@@ -39,7 +39,7 @@ uv run --locked python -m ai_backend.api.benchmark --drive-root "$drive" --day 2
 
 정책 F를 지정하면 API 시작 시 학습 체크포인트의 `predictor_version`과 실제 예측기를 대조한다. 모델 C는 학습에 사용한 모델 ID, 과거 평균은 알고리즘 판본이 일치해야 한다. 불일치하거나 기록이 없으면 시작을 중단한다. 검증 날짜별 피처와 프로필 체크섬은 응답용 판본에만 포함한다.
 
-모델 C를 검증할 때는 위 컨테이너를 종료하고 같은 Compose 파일에서 빌드 대상을 바꾼다. `MODUTA_API_INPUT`은 `training_sets/`와 선택한 모델 폴더 `selected-model/`만 준비한 검증용 경로로 지정한다. 아래 명령은 Compose의 기본 실행 인자를 덮어쓰므로 포트 전달과 실행 인자를 명시한다.
+모델 C를 검증할 때는 위 컨테이너를 종료하고 같은 Compose 파일에서 빌드 대상을 바꾼다. `MODUTA_API_INPUT`은 서울 학습셋과 선택한 모델 폴더 `selected-model/`를 담은 검증용 루트로 지정한다. 학습셋은 `training_sets/` 또는 `regions/seoul/training_sets/` 아래에 `horizon-120m-v2/<피처 조합>/<기준월>/` 구조로 둔다. 두 경로가 모두 있으면 `training_sets/`를 우선한다. 아래 명령은 Compose의 기본 실행 인자를 덮어쓰므로 포트 전달과 실행 인자를 명시한다.
 
 ```powershell
 $env:MODUTA_API_TARGET = 'models'
