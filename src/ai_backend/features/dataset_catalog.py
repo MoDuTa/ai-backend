@@ -478,6 +478,16 @@ def _profile_with_suffix(features: tuple[str, ...], suffix: str) -> str:
 def profile_groups(profile: str, months: dict | None = None) -> tuple[str, ...]:
     """축약 경로는 해시가 일치하는 월별 명세에서만 피처 이름을 복원한다."""
     key = profile.removesuffix(ESTIMATED_SUFFIX).removesuffix(LEGACY_ESTIMATED_SUFFIX)
+    if key.startswith("features-unified1-"):
+        from ai_backend.features.unified import validate_manifest
+        for features, _ in (months or {}).values():
+            info = read_report(features.with_name("manifest.json"))
+            try:
+                validate_manifest(info, profile)
+            except ValueError:
+                continue
+            return tuple(info["feature_groups"])
+        return ()
     if key.startswith("features-set_"):
         for features, _ in (months or {}).values():
             groups = read_report(features.with_name("manifest.json")).get("feature_groups")
@@ -507,6 +517,14 @@ def profile_keys(profile: str) -> list[str]:
 def profile_label(
     profile: str, labels: dict[str, str] | None = None, *, region: str = SEOUL, months: dict | None = None
 ) -> str:
+    if profile.startswith("features-unified1-"):
+        first = next(iter((months or {}).values()), None)
+        schema = read_report(first[0].with_name("manifest.json")).get("unified_schema") if first else None
+        schema = schema if isinstance(schema, dict) else {}
+        policy = schema.get("policy", "")
+        policy = {"standard":"기록·확인 기준", "estimated":"추정 0건 포함"}.get(policy, f"정답 {policy}" if policy else "")
+        identity = " · 내부 ID" if schema.get("identity") else ""
+        return f"공통 학습셋 · {profile.split('-')[2][:8]} · {profile.split('-')[-1]} · {policy}{identity}".rstrip(" ·")
     basis = ""
     if region == DAEJEON:
         labels = DAEJEON_LABELS | (labels or {})

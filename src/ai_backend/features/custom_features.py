@@ -117,7 +117,7 @@ class CustomFeature:
             / f"{self.key}.json"
         )
 
-    def source_paths(self, root: Path) -> tuple[Path, ...]:
+    def source_paths(self, root: Path, *, allow_missing=False) -> tuple[Path, ...]:
         paths = []
         for name in self.files:
             relative = PurePosixPath(name)
@@ -128,7 +128,12 @@ class CustomFeature:
                 raise ValueError(
                     f"선택한 지역에 속한 원본·정제 경로를 사용하세요. {name}"
                 )
-            path = resolve_regional_input(root, relative, self.region)
+            try:
+                path = resolve_regional_input(root, relative, self.region)
+            except FileNotFoundError:
+                if allow_missing:
+                    continue
+                raise
             if restricted_file(path.resolve().relative_to(root.resolve())):
                 raise ValueError(NOTICE)
             paths.append(path)
@@ -143,13 +148,21 @@ def load_custom_features(
     root: Path | None,
     keys: tuple[str, ...] | None = None,
     *,
-    region: str = SEOUL,
+    region: str = SEOUL, strict_io: bool = False,
 ) -> dict[str, CustomFeature]:
     if root is None:
         return {}
     directory = region_root(root, region) / "config/custom_features"
+    def definitions():
+        if not strict_io:
+            return sorted(directory.glob("custom_*.json"))
+        try:
+            return sorted(p for p in directory.iterdir() if CUSTOM_KEY.fullmatch(p.stem) and p.suffix == ".json")
+        except FileNotFoundError:
+            return []
+
     paths = (
-        sorted(directory.glob("custom_*.json"))
+        definitions()
         if keys is None
         else (
             directory / f"{key}.json"
@@ -170,7 +183,13 @@ def load_custom_features(
             recipe = CustomFeature(**data)
             if recipe.region == region and path.stem == recipe.key:
                 recipes[recipe.key] = recipe
-        except (OSError, KeyError, TypeError, ValueError):
+        except json.JSONDecodeError as exc:
+            if strict_io:
+                raise ValueError(f"사용자 피처 정의 파일을 읽을 수 없습니다. {path.name}") from exc
+        except OSError:
+            if strict_io:
+                raise
+        except (KeyError, TypeError, ValueError):
             continue
     return recipes
 
