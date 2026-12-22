@@ -50,6 +50,8 @@ from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context,
 )
+from ai_backend.training.experiment_metadata import experiment_metadata
+from ai_backend.training.feature_selection import training_groups
 from ai_backend.training.lightgbm_adapter import fit_lightgbm_regressor
 from ai_backend.training.lightgbm_settings import DEFAULT_ROUNDS
 from ai_backend.training.model_artifacts import ModelArtifacts, fit_identity, read_model
@@ -88,6 +90,7 @@ from ai_backend.training.run_history import (
     local_tracking_dir,
     publish_run,
     tracked_run,
+    validate_run_description,
 )
 from ai_backend.training.study_sharing import save_model_study
 from ai_backend.training.training_settings import (
@@ -438,6 +441,8 @@ def train_model_c(
     horizon: PredictionHorizon | None = None,
     run_description: str | None = None,
     expected_datasets: dict[str, str] | None = None,
+    training_features: tuple[str, ...] | None = None,
+    workflow_experiment: dict | None = None,
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
     tuning_validation_months: tuple[str, ...] = (),
@@ -446,6 +451,19 @@ def train_model_c(
 ) -> Path:
     """Save one complete run with model files, its feature encoding and held-out metrics."""
     training_region(region)
+    groups = training_groups(training_features, region)
+    selection_record = {"training_features": list(groups)} if groups is not None else {}
+    link = experiment_metadata(workflow_experiment)
+    if tuning_origin is not None and (
+        tuning_origin.get("training_features")
+        != selection_record.get("training_features")
+        or (
+            link
+            and tuning_origin.get("workflow_experiment", workflow_experiment)
+            != workflow_experiment
+        )
+    ):
+        raise ValueError("원본 Optuna Study와 학습 피처 또는 실험 그룹이 다릅니다.")
     models_dir = regional_output(models_dir, region)
     dataset_dir = model_dataset_dir(dataset_dir, region, inventory_dir, rental_dir)
     horizon = horizon or PredictionHorizon(selection.max_minutes)
@@ -475,13 +493,7 @@ def train_model_c(
     created_at = datetime.now(timezone(timedelta(hours=9)))
     # 제목은 표시용이며 중복될 수 있다. 경로와 이력 연결은 실행 ID만 사용한다.
     title = validate_run_title(run_title or "") or created_at.date().isoformat()
-    description = (
-        (run_description or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-    )
-    if len(description) > RUN_DESCRIPTION_LIMIT:
-        raise ValueError(f"실행 설명은 {RUN_DESCRIPTION_LIMIT}자 이내로 입력하세요.")
-    if "\x00" in description:
-        raise ValueError("실행 설명에 널 문자를 사용할 수 없습니다.")
+    description = validate_run_description(run_description)
     if run_id is None:
         run_id = f"run-{created_at:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
     elif not re.fullmatch(r"run-[0-9]{8}-[0-9]{6}-[a-f0-9]{8}", run_id):
@@ -541,6 +553,7 @@ def train_model_c(
                     params,
                     run_title=title,
                     run_description=description,
+                    experiment={**link, **selection_record, "region": region},
                 )
             )
         if tracking is not None:
@@ -581,6 +594,7 @@ def train_model_c(
             threads=threads,
             region=region,
             expected_datasets=expected_datasets,
+            training_features=groups,
             horizon=horizon,
             progress=lambda month: report(
                 Progress("data", f"{month} 학습셋 버전 기록·피처와 정답 결합 중")
@@ -606,6 +620,10 @@ def train_model_c(
                 source_data = tuning_origin.get("datasets", [])
                 if (
                     tuning_origin.get("max_minutes", 60) != horizon.max_minutes
+                    or (
+                        groups is not None
+                        and tuning_origin.get("feature_columns") != list(data.columns)
+                    )
                     or any(
                         tuning_origin.get(key) != value
                         for key, value in context.items()
@@ -668,6 +686,7 @@ def train_model_c(
                             "datasets": references,
                             "target_basis": data.target_basis,
                             "columns": data.columns,
+                            **selection_record,
                             "categorical": data.categorical,
                             "settings": training_settings,
                             "encoding": CATBOOST_CATEGORY_ENCODING,
@@ -695,6 +714,7 @@ def train_model_c(
                 or bool(source_study and source_study.get("local_only"))
             )
             manifest = {
+                **link,
                 "local_only": local_only,
                 "schema_version": 1,
                 "run_id": run_id,
@@ -718,6 +738,7 @@ def train_model_c(
                 "training_settings": training_settings,
                 **versions,
                 "feature_columns": data.columns,
+                **selection_record,
                 "categorical": data.categorical,
                 **category_metadata,
                 "training_rows": data.training_rows,
@@ -796,11 +817,14 @@ def train_model_c(
             # Commit the exact, portable Study revision atomically with its local model.
             save_model_study(saved, tuning_origin, source_study)
         metrics = {
+            **link,
             "run_id": run_id,
             "region": region,
             "profile": selection.profile,
             **policy,
             **metrics,
+            **selection_record,
+            **({"feature_columns": data.columns} if selection_record else {}),
             "evaluation_kind": "training_validation",
             "comparison_context": comparison_context(
                 region=region,
@@ -876,12 +900,23 @@ def load_reports(models_dir: Path, *, region: str = SEOUL) -> dict[str, dict]:
 def load_refit_settings(
     path: Path, *, region: str = SEOUL
 ) -> tuple[dict, tuple[str, ...], bool]:
-    """Read plain algorithm settings or a recommendation copied from the dashboard."""
+    """기존 설정 파일의 세 항목 반환 형식을 유지한다."""
+    settings, months, local_only, groups = load_refit_config(path, region=region)
+    if groups is not None:
+        raise ValueError("선택 피처가 포함된 추천 설정은 load_refit_config로 읽으세요.")
+    return settings, months, local_only
+
+
+def load_refit_config(
+    path: Path, *, region: str = SEOUL
+) -> tuple[dict, tuple[str, ...], bool, tuple[str, ...] | None]:
+    """복사한 추천 설정의 피처와 튜닝 검증 기간을 함께 읽는다."""
     payload = load_training_settings(path)
     if "training_settings" not in payload and "tuning_validation_months" not in payload:
-        return payload, (), False
+        return payload, (), False, None
     if payload.pop("region", SEOUL) != region:
         raise ValueError("추천 설정과 학습 지역이 다릅니다.")
+    groups = training_groups(payload.pop("training_features", None), region)
     local_only = payload.pop("local_only", False)
     if type(local_only) is not bool:
         raise ValueError("추천 설정의 local_only는 불리언이어야 합니다.")
@@ -895,7 +930,7 @@ def load_refit_settings(
     months = parse_months(payload["tuning_validation_months"])
     if not months:
         raise ValueError("추천 설정의 튜닝 검증 월이 비어 있습니다.")
-    return payload["training_settings"], months, local_only
+    return payload["training_settings"], months, local_only, groups
 
 
 def main() -> None:
@@ -952,10 +987,10 @@ def main() -> None:
     )
     drive_root = storage_settings.drive_root(args.drive_root)
     try:
-        settings, study_months, tuning_local_only = (
-            load_refit_settings(args.settings, region=args.region)
+        settings, study_months, tuning_local_only, groups = (
+            load_refit_config(args.settings, region=args.region)
             if args.settings
-            else (None, (), False)
+            else (None, (), False, None)
         )
         output = train_model_c(
             args.dataset_dir,
@@ -973,6 +1008,7 @@ def main() -> None:
             selection_metric=args.selection_metric,
             settings=settings,
             tuning_validation_months=study_months,
+            training_features=groups,
             tuning_local_only=tuning_local_only,
             progress=lambda event: print(event.message, flush=True),
             share_drive=drive_root,

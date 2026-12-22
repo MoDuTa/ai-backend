@@ -1,6 +1,5 @@
 """Launch, inspect and resume the local Prefect training workflow."""
 
-import re
 from asyncio import shield
 from collections.abc import Awaitable, Callable
 from functools import partial
@@ -12,10 +11,10 @@ from ai_backend.features.custom_features import custom_labels
 from ai_backend.features.dataset_catalog import profile_label
 from ai_backend.features.drive_catalog import read_catalog
 from ai_backend.features.regions import DAEJEON, SEOUL, regional_output
-from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
 from ai_backend.flows.training_pipeline import execute_workflow
 from ai_backend.flows.workflow_state import (
     LABELS,
+    ExperimentSpec,
     WorkflowRecord,
     WorkflowRequest,
     create_workflow,
@@ -32,7 +31,11 @@ from ai_backend.training.run_history import (
 from ai_backend.training.training_settings import ALGORITHM_LABELS, training_schema
 from ai_backend.ui.daejeon_policy import policy_picker
 from ai_backend.ui.horizon_picker import DEFAULT_UI_MINUTES, horizon_options
+from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.training_job import JOB_BUSY_MESSAGE, TrainingJob
+from ai_backend.ui.workflow_comparison import WorkflowComparison
+from ai_backend.ui.workflow_experiments import ExperimentForm
+from ai_backend.ui.workflow_queue_panel import QueuePanel
 
 STATES = {
     "pending": "대기",
@@ -85,11 +88,11 @@ def workflow_workspace(
     training_job: TrainingJob | None = None,
     region: str = SEOUL,
     is_current: Callable[[], bool] = lambda: True,
+    is_visible: Callable[[], bool] = lambda: True,
 ) -> Callable[[], Awaitable[None]]:
     training_job = training_job if training_job is not None else TrainingJob()
     history_root = regional_output(workflow_dir, region)
     daejeon = region == DAEJEON
-    feature_labels = DAEJEON_LABELS if daejeon else FEATURE_LABELS
     last_record = None
     stop_result = None
     pending_stops: set[tuple[str, int]] = set()
@@ -106,25 +109,6 @@ def workflow_workspace(
                 ui.label("학습은 2025년 6월까지, 검증은 2025년 7~12월입니다.").classes(
                     "subtle"
                 )
-            training = ui.input(
-                "학습 월",
-                placeholder="2025-05, 2025-06" if daejeon else "2024-01, 2024-02",
-            ).props("outlined dense")
-            with ui.row().classes("w-full gap-2"):
-                start = (
-                    ui.input(
-                        "검증 시작 월", placeholder="2025-07" if daejeon else "2024-03"
-                    )
-                    .props("outlined dense")
-                    .classes("flex-1")
-                )
-                end = (
-                    ui.input(
-                        "검증 종료 월", placeholder="2025-12" if daejeon else "2024-04"
-                    )
-                    .props("outlined dense")
-                    .classes("flex-1")
-                )
             minutes = (
                 ui.select(
                     horizon_options(),
@@ -133,6 +117,40 @@ def workflow_workspace(
                 )
                 .props("outlined dense")
                 .mark("workflow-horizon")
+            )
+            estimated = ui.checkbox("학습·검증 정답에 추정 0건 포함", value=False)
+            estimated.set_visibility(not daejeon)
+            policy = policy_picker("workflow-target-policy") if daejeon else None
+            if not daejeon:
+                ui.label(
+                    "선택하면 미리 생성한 서울 0건 판정표 v1을 사용합니다."
+                ).classes("subtle")
+            prepare = ui.checkbox(
+                "누락된 10분 집계와 선택한 S-DoT 정제", value=not daejeon
+            )
+            prepare.set_visibility(not daejeon)
+            picker = MonthlySelection(
+                "workflow",
+                get_drive,
+                lambda: region,
+                lambda: PredictionHorizon(minutes.value),
+                estimated,
+                policy,
+                prepare,
+            )
+            minutes.on_value_change(picker.invalidate)
+            ui.separator()
+            title = (
+                ui.input("실험 제목 (선택)", placeholder="비워 두면 생성일 사용")
+                .props("outlined dense")
+                .classes("w-full")
+                .mark("workflow-title")
+            )
+            description = (
+                ui.textarea("실험 설명 (선택)", placeholder="비교할 조건이나 가설")
+                .props("outlined dense autogrow")
+                .classes("w-full")
+                .mark("workflow-description")
             )
             algorithm = (
                 ui.select(ALGORITHM_LABELS, value="lightgbm", label="학습 알고리즘")
@@ -190,33 +208,13 @@ def workflow_workspace(
                 value="mae",
                 label="워크플로우 검증 지표",
             ).props("outlined dense")
-            with ui.expansion("추가 피처", icon="tune").classes("w-full"):
-                if daejeon:
-                    ui.label(
-                        "평소 이용량 B v2는 정답 정책과 별개입니다. 구간별 평균 12열과 "
-                        "표본 수·추정 0건 비율 10열을 따로 선택할 수 있습니다. "
-                        "60~120분 평균에는 과거 동일 요일·시각의 연속 6칸을 사용합니다."
-                    ).classes("subtle")
-                choices = {
-                    key: ui.checkbox(label) for key, label in feature_labels.items()
-                }
-                custom = (
-                    ui.select({}, value=[], label="등록한 사용자 피처", multiple=True)
-                    .props("outlined dense use-chips")
-                    .classes("w-full")
-                )
-                custom.set_visibility(False)
-            estimated = ui.checkbox("학습·검증 정답에 추정 0건 포함", value=False)
-            estimated.set_visibility(not daejeon)
-            policy = policy_picker("workflow-target-policy") if daejeon else None
-            if not daejeon:
-                ui.label(
-                    "선택하면 미리 생성한 서울 0건 판정표 v1을 사용합니다."
-                ).classes("subtle")
-            prepare = ui.checkbox(
-                "누락된 10분 집계와 선택한 S-DoT 정제", value=not daejeon
+            ui.separator()
+            ui.label("학습 피처와 실험 구성").classes("font-bold")
+            experiments = ExperimentForm(
+                workflow_dir, picker, tune, lambda: form(), is_current
             )
-            prepare.set_visibility(not daejeon)
+            for field in (title, description, algorithm, rounds, trials, metric):
+                field.on_value_change(experiments.invalidate)
             with ui.row().classes("w-full items-center gap-2"):
                 start_button = ui.button("워크플로우 실행", icon="play_arrow").props(
                     "unelevated no-caps"
@@ -230,6 +228,15 @@ def workflow_workspace(
                 .props('role="status" aria-live="polite"')
             )
         with ui.element("section").classes("dashboard-card"):
+            queue = QueuePanel(
+                workflow_dir,
+                region,
+                training_job,
+                is_current,
+                is_visible,
+                lambda key: reload(key),
+            )
+            ui.separator()
             ui.html("<h2>실행 기록</h2>").classes("catalog-title")
             jobs = (
                 ui.select({}, label="워크플로우")
@@ -257,6 +264,7 @@ def workflow_workspace(
             )
             overview = ui.label().classes("subtle break-all")
             stages = ui.column().classes("w-full gap-0")
+        comparison = WorkflowComparison(queue, models_dir, experiments.labels)
 
     def reload(selected: str | None = None) -> None:
         options = list_workflows(history_root)
@@ -288,7 +296,8 @@ def workflow_workspace(
         resume.disable()
         last_record = None
 
-    def show_record(record: dict, status_label: str, request: WorkflowRequest) -> None:
+    def show_record(record: dict, status_label: str, spec: ExperimentSpec) -> None:
+        request = spec.request
         attempt = record["attempt"]
         prefect_runs = record["prefect_runs"]
         steps = record["steps"]
@@ -310,13 +319,24 @@ def workflow_workspace(
             + f"{profile_label(request.profile, labels, region=request.region)} · 학습 {', '.join(request.training)} · "
             f"검증 {request.start} ~ {request.end}"
         )
+        if request.training_features is not None:
+            details += f" · 학습 피처 {experiments.labels(request.training_features)}"
+        if spec.group_id != spec.experiment_id or request.training_features is not None:
+            details += f" · 그룹 {spec.group_id}"
         if request.tuning_trials is not None:
             details += f" · Optuna {request.tuning_trials} Trial"
         if prefect_runs:
             details += f" · Prefect {prefect_runs[-1]}"
+        if spec.title:
+            details = f"{spec.title} · {details}"
+        if spec.description:
+            details += f" · {spec.description}"
         overview.set_text(details)
         stages.clear()
         with stages:
+            if record.get("resource_summary"):
+                ui.label("학습 직전 예상 메모리").classes("font-semibold")
+                ui.label(record["resource_summary"]).classes("text-sm whitespace-pre-line")
             for key, step in steps.items():
                 with ui.column().classes("w-full gap-0 border-b border-slate-200 py-2"):
                     with ui.row().classes("w-full items-center justify-between gap-2"):
@@ -339,7 +359,9 @@ def workflow_workspace(
     def draw() -> WorkflowRecord | None:
         nonlocal last_record, stop_result
         occupied = training_job.occupied
-        start_button.set_enabled(not occupied)
+        experiments.update()
+        queue.update()
+        update_controls()
         if jobs.value is None:
             clear_record("저장된 실행이 없습니다.")
             return None
@@ -358,11 +380,11 @@ def workflow_workspace(
                     if step["status"] == "running":
                         step["status"] = status
             status_label = STATES[status]
-            request = WorkflowRequest(**record["request"])
-            if request.region != region:
+            spec = job.experiment(record)
+            if spec.request.region != region:
                 raise ValueError("선택한 지역과 실행 기록이 다릅니다.")
             if record != last_record:
-                show_record(record, status_label, request)
+                show_record(record, status_label, spec)
                 last_record = record
         except (OSError, ValueError, KeyError, TypeError):
             clear_record("선택한 실행 기록을 읽을 수 없습니다.")
@@ -407,6 +429,8 @@ def workflow_workspace(
         resumable = (
             job
             if not occupied
+            and queue.available
+            and job.id not in queue.active
             and status in {"pending", "failed", "stopped", "interrupted"}
             else None
         )
@@ -442,65 +466,103 @@ def workflow_workspace(
                 feedback.set_text(f"워크플로우 완료 · {output}")
                 if is_current():
                     on_completed()
+                    if comparison.results:
+                        await comparison.refresh()
         except (OSError, ValueError, RuntimeError) as exc:
             if not feedback.is_deleted:
                 feedback.set_text(f"워크플로우 실패 · {redact_user_home(str(exc))}")
 
-    async def create_and_execute(request: WorkflowRequest) -> None:
+    async def create_and_execute(
+        request: WorkflowRequest, run_title: str, run_description: str
+    ) -> None:
         try:
-            job = create_workflow(workflow_dir, request)
+            job = create_workflow(
+                workflow_dir, request, title=run_title, description=run_description
+            )
         except (OSError, ValueError) as exc:
             feedback.set_text(str(exc))
             return
         await execute(job)
 
+    def form() -> tuple[WorkflowRequest, str, str]:
+        drive = get_drive()
+        if drive is None:
+            raise ValueError("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
+        period, features = picker.selection()
+        request = WorkflowRequest(
+            str(drive.resolve()),
+            str(output_dir.resolve()),
+            str(models_dir.resolve()),
+            str(local_tracking_dir().resolve()),
+            period.training,
+            period.validation[0],
+            period.validation[-1],
+            features,
+            period.prepare,
+            region=region,
+            station_identity=picker.identity if daejeon else None,
+            training_features=experiments.selected(),
+            rounds=None if tune.value else int(rounds.value or 0),
+            operator_id=operator.id,
+            operator_name=operator.name,
+            algorithm=algorithm.value,
+            max_minutes=minutes.value,
+            tuning_trials=int(trials.value or 0) if tune.value else None,
+            selection_metric=metric.value,
+            include_estimated_zeros=period.estimated,
+            target_policy=period.policy,
+        )
+        return request, title.value or "", description.value or ""
+
     async def start_workflow() -> None:
-        if not is_current():
+        if not is_current() or experiments.comparing or experiments.busy:
             return
         if training_job.occupied:
             feedback.set_text(JOB_BUSY_MESSAGE)
             return
-        drive = get_drive()
-        if drive is None:
-            feedback.set_text("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
-            return
         try:
-            request = WorkflowRequest(
-                str(drive.resolve()),
-                str(output_dir.resolve()),
-                str(models_dir.resolve()),
-                str(local_tracking_dir().resolve()),
-                tuple(re.split(r"[\s,]+", training.value.strip()))
-                if training.value.strip()
-                else (),
-                start.value.strip(),
-                end.value.strip(),
-                (
-                    *[key for key, box in choices.items() if box.value],
-                    *(custom.value or []),
-                ),
-                prepare.value,
-                region=region,
-                rounds=None if tune.value else int(rounds.value or 0),
-                operator_id=operator.id,
-                operator_name=operator.name,
-                algorithm=algorithm.value,
-                max_minutes=minutes.value,
-                tuning_trials=int(trials.value or 0) if tune.value else None,
-                selection_metric=metric.value,
-                include_estimated_zeros=estimated.value,
-                target_policy=policy.value if policy is not None else None,
-            )
+            values = form()
         except (OSError, ValueError) as exc:
             feedback.set_text(str(exc))
             return
-        await submit(partial(create_and_execute, request))
+        experiments.invalidate()
+        await submit(partial(create_and_execute, *values))
+
+    async def enqueue() -> None:
+        if job_id := await experiments.register():
+            await queue.refresh()
+            if not jobs.is_deleted and is_current():
+                reload(job_id)
+                group_id = next(
+                    (r.group_id for r in queue.entries if r.workflow_id == job_id), None
+                )
+                await comparison.refresh(group_id)
+
+    async def drain() -> None:
+        completed = await queue.execute()
+        if jobs.is_deleted:
+            return
+        if completed:
+            # 대기열은 지역 공통이다. 목록은 완료 시점에 사용자가 보고 있는 지역을 읽는다.
+            on_completed()
+        if not jobs.is_deleted and is_current():
+            reload()
+            await comparison.refresh()
+
+    async def start_queue() -> None:
+        if is_current() and queue.start.enabled:
+            await submit(drain)
 
     async def resume_workflow() -> None:
         if training_job.occupied:
             feedback.set_text(JOB_BUSY_MESSAGE)
             return
-        if is_current() and (job := draw()) is not None:
+        if not is_current() or (job := draw()) is None:
+            return
+        # 다른 브라우저나 CLI에서 등록한 실행도 직접 이어 실행하지 않는다.
+        if not await queue.refresh():
+            return
+        if is_current() and not jobs.is_deleted and draw() == job:
             await submit(partial(execute, job))
 
     def read_labels(drive: Path | None) -> tuple[dict[str, str], dict[str, str]]:
@@ -512,6 +574,7 @@ def workflow_workspace(
         nonlocal labels, last_record, feature_request
         feature_request += 1
         request = feature_request
+        await queue.poll()
         # 두 목록을 같은 경로에서 읽고, 조회 중 연결이 바뀌면 새 경로로 다시 읽는다.
         while request == feature_request:
             drive = get_drive()
@@ -521,21 +584,22 @@ def workflow_workspace(
                 if drive != get_drive():
                     continue
                 if request == feature_request:
+                    picker.invalidate()
                     feedback.set_text(f"피처 목록 확인 실패 · {exc}")
                 return
             if drive == get_drive():
                 break
         if request != feature_request:
             return
-        for key, box in choices.items():
-            box.set_text(aliases.get(key, feature_labels[key]))
+        # 탭을 열 때 시작한 이름 조회가 늦게 끝나도 같은 Drive의 새 검사는 유지한다.
+        if picker.checked is not None and picker.checked.drive != drive:
+            picker.invalidate()
         if (aliases | current) == labels:
             return
         labels = aliases | current
-        custom.set_options(
-            current, value=[key for key in custom.value or [] if key in current]
-        )
-        custom.set_visibility(bool(current))
+        picker.labels = labels
+        if picker.checked is not None:
+            picker.invalidate()
         last_record = None
         draw()
 
@@ -591,6 +655,24 @@ def workflow_workspace(
             "}"
         ),
     )
+
+    def update_controls() -> None:
+        start_button.set_visibility(not experiments.comparing)
+        start_button.set_enabled(
+            not training_job.occupied
+            and picker.ready()
+            and not experiments.busy
+            and not experiments.comparing
+        )
+
+    def picker_changed() -> None:
+        experiments.sync_picker()
+        update_controls()
+
+    picker.on_change = picker_changed
+    experiments.mode.on_value_change(update_controls)
+    experiments.add.on_click(enqueue)
+    queue.start.on_click(start_queue)
     start_button.on_click(start_workflow)
     resume.on_click(resume_workflow)
     jobs.on_value_change(draw)

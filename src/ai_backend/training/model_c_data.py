@@ -28,6 +28,8 @@ TEXT_CATEGORIES = ("station_no", "model_station_id", "holiday_name")
 TARGETS = DEFAULT_HORIZON.targets
 CATEGORICAL_NUMBERS = ("weekday", "month_of_year", "season", "precipitation_type")
 BATCH_ROWS = 65536
+# 한 번에 변환할 float32 피처 배열의 목표 상한. 모델과 Arrow 버퍼는 별도다.
+FEATURE_BATCH_BYTES = 16 * 1024 * 1024
 TARGET_BASIS_LABELS = {
     **daejeon_policy.LABELS,
     RECORDED_TARGET_BASIS: "기록된 10분 집계만 사용",
@@ -35,6 +37,11 @@ TARGET_BASIS_LABELS = {
     LEGACY_ESTIMATED_TARGET_BASIS: "기록된 집계 + 확인·추정 0건 포함 (v1, 재생성 필요)",
     ESTIMATED_TARGET_BASIS: "기록된 집계 + 확인·추정 0건 포함 (v2, 기간 경계 적용)",
 }
+
+
+def feature_batch_rows(width: int, row_limit: int = BATCH_ROWS) -> int:
+    """열이 많을 때만 배치를 줄여 학습·검증 중 큰 배열의 동시 할당을 제한한다."""
+    return max(1, min(row_limit, FEATURE_BATCH_BYTES // (4 * max(1, width))))
 
 
 def parse_months(values: object) -> tuple[str, ...]:
@@ -354,9 +361,12 @@ def install_encoding(
             f"CREATE OR REPLACE TEMP TABLE code_{key}(label VARCHAR, code FLOAT)"
         )
         if labels:
-            db.executemany(
-                f"INSERT INTO code_{key} VALUES (?, ?)",
-                list(zip(labels, range(len(labels)))),
+            # 학습 때 확정한 목록 순서를 그대로 사용해 타깃 워커마다 한 번에 등록한다.
+            db.execute(
+                f"INSERT INTO code_{key} "
+                "SELECT label, ordinal - 1 FROM unnest(?::VARCHAR[]) "
+                "WITH ORDINALITY AS labels(label, ordinal)",
+                [labels],
             )
 
 

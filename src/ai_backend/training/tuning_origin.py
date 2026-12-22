@@ -5,6 +5,7 @@ from copy import deepcopy
 from math import isfinite
 
 from ai_backend.features import local_data
+from ai_backend.training.experiment_metadata import study_inputs
 from ai_backend.training.model_c_data import parse_months
 from ai_backend.training.model_c_metrics import target_average
 from ai_backend.training.prediction_horizons import PredictionHorizon
@@ -64,6 +65,7 @@ def trial_origin(report: dict, number: int) -> dict:
                 "datasets",
             )
         }
+        origin.update(study_inputs(report))
         if "max_minutes" in report:
             origin["max_minutes"] = report["max_minutes"]
         origin.update(

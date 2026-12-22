@@ -12,7 +12,7 @@ from test_model_c_training import make_training_fixture
 
 from ai_backend.training.evaluate_model_c import evaluation_months
 from ai_backend.training.model_catalog import read_model_run
-from ai_backend.training.train_model_c import MODEL_LABELS
+from ai_backend.training.train_model_c import MODEL_LABELS, load_refit_config
 from ai_backend.training.train_model_c import main as train_cli
 from ai_backend.training.training_settings import resolve_training_settings
 from ai_backend.ui.tuning_results import TuningResults
@@ -46,7 +46,10 @@ def scored_trial(number: int) -> dict:
     }
 
 
-def test_selected_recommendation_drives_chart_details_clipboard_and_reuse(monkeypatch):
+@pytest.mark.parametrize("groups", [None, [], ["month", "weekend"]])
+def test_selected_recommendation_drives_chart_details_clipboard_and_reuse(
+    monkeypatch, tmp_path, groups
+):
     trials = [scored_trial(number) for number in range(6)]
     report = {
         "study_id": "study-1",
@@ -67,6 +70,8 @@ def test_selected_recommendation_drives_chart_details_clipboard_and_reuse(monkey
             {"trial": t["number"], "score": t["score"]} for t in reversed(trials)
         ],
     }
+    selection = {"training_features": groups} if groups is not None else {}
+    report.update(selection)
     copied, applied = Mock(), Mock()
     monkeypatch.setattr(ui.clipboard, "write", copied)
     panels = []
@@ -119,7 +124,13 @@ def test_selected_recommendation_drives_chart_details_clipboard_and_reuse(monkey
             assert json.loads(copied.call_args.args[0]) == {
                 "training_settings": trials[2]["training_settings"],
                 "tuning_validation_months": ["2024-03", "2024-04"],
+                **selection,
             }
+            config = tmp_path / "refit.json"
+            config.write_text(copied.call_args.args[0], encoding="utf-8")
+            assert load_refit_config(config)[3] == (
+                tuple(groups) if groups is not None else None
+            )
             # A final refresh must keep a deliberate selection when the rank still exists.
             final = {
                 **report,

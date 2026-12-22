@@ -253,14 +253,24 @@ def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
     monkeypatch.setattr(dashboard_ui, "train_model_c", train)
     monkeypatch.setattr(workflow_ui, "execute_workflow", execute_workflow)
 
-    def open_workflow(user: User) -> None:
+    from ai_backend.flows.monthly_selection import MonthOptions
+
+    monkeypatch.setattr(
+        "ai_backend.ui.monthly_selection.inspect_month",
+        lambda *_: MonthOptions(frozenset({"month"}), frozenset(), False),
+    )
+
+    async def open_workflow(user: User) -> None:
         user.find(kind=ui.tab, content="워크플로우").click()
         for label, month in (
-            ("학습 월", "2024-01"),
+            ("학습 시작 월", "2024-01"),
+            ("학습 종료 월", "2024-01"),
             ("검증 시작 월", "2024-02"),
             ("검증 종료 월", "2024-02"),
         ):
             user.find(kind=ui.input, content=label).type(month)
+        user.find(marker="workflow-check").click()
+        await user.should_see(marker="workflow-feature-month", retries=100)
 
     async def interact() -> None:
         nonlocal loop
@@ -269,11 +279,11 @@ def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
             other = User(user.http_client)
             await select_months(user)
             await select_months(other)
-            open_workflow(other)
+            await open_workflow(other)
             if first == "manual":
                 user.find(kind=ui.button, content="학습 시작").click()
             else:
-                open_workflow(user)
+                await open_workflow(user)
                 user.find(
                     kind=ui.button,
                     content="워크플로우 실행"

@@ -138,6 +138,8 @@ def run_tuning_flow(
     operator: Operator | None = None,
     workflow_job=None,
     expected_datasets: dict[str, str] | None = None,
+    training_features: tuple[str, ...] | None = None,
+    workflow_experiment: dict | None = None,
 ) -> dict:
     """Run from the CLI or a parent flow, retaining the same study name on task retries."""
     if local_data.local_profile(selection.profile):
@@ -159,6 +161,8 @@ def run_tuning_flow(
         "seed": seed,
         "timeout_seconds": timeout_seconds,
         "expected_datasets": expected_datasets,
+        "training_features": training_features,
+        "workflow_experiment": workflow_experiment,
     }
     # A nested flow shares its parent's API, including ephemeral test/dashboard servers.
     context = (

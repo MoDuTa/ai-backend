@@ -244,6 +244,7 @@ def test_workflow_switches_drive_during_alias_read(tmp_path, monkeypatch):
     from nicegui import ui
     from nicegui.testing import user_simulation
 
+    from ai_backend.flows.monthly_selection import MonthOptions
     from ai_backend.training.run_history import Operator
     from ai_backend.ui import workflow_workspace as workspace
 
@@ -263,7 +264,11 @@ def test_workflow_switches_drive_during_alias_read(tmp_path, monkeypatch):
         return catalog
 
     monkeypatch.setattr(workspace, "read_catalog", switch_on_read)
-    monkeypatch.setattr(workspace, "custom_labels", lambda root: {"custom": root.name})
+    monkeypatch.setattr(workspace, "custom_labels", lambda root: {"custom_test": root.name})
+    monkeypatch.setattr(
+        "ai_backend.ui.monthly_selection.inspect_month",
+        lambda *_: MonthOptions(frozenset({"weather", "custom_test"}), frozenset(), False),
+    )
 
     def page():
         nonlocal refresh
@@ -280,10 +285,15 @@ def test_workflow_switches_drive_during_alias_read(tmp_path, monkeypatch):
         async with user_simulation(page) as user:
             await user.open("/")
             await refresh()
+            with user:
+                for key in ("train-start", "train-end", "validation-start", "validation-end"):
+                    [field] = user.find(marker=f"workflow-{key}").elements
+                    field.set_value("2024-01" if key.startswith("train") else "2024-02")
+            user.find(marker="workflow-check").click()
+            await user.should_see("공통 피처 2개")
             labels = {box.text for box in user.find(kind=ui.checkbox).elements}
             assert "날씨 B" in labels and "날씨 A" not in labels
-            [custom] = user.find(kind=ui.select, content="등록한 사용자 피처").elements
-            assert custom.options == {"custom": "B"}
+            assert "B" in labels and "A" not in labels
 
     asyncio.run(check())
 

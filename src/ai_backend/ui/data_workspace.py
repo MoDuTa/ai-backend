@@ -52,6 +52,7 @@ from ai_backend.training.prediction_horizons import (
 from ai_backend.ui.connection import logger
 from ai_backend.ui.custom_feature_form import custom_feature_button
 from ai_backend.ui.daejeon_policy import policy_picker
+from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.tab_state import TabState
 
 DRIVE_STORAGE_KEY = "moduta-drive-root"
@@ -374,6 +375,9 @@ def dataset_workspace(
                 )
             connection_text = ui.label().classes("subtle").props('aria-live="polite"')
             with ui.row().classes("w-full items-center gap-2") as generation_controls:
+                range_mode = ui.toggle(
+                    {"single": "한 달", "range": "기간 선택"}, value="single"
+                ).props("dense no-caps").mark("dataset-mode")
                 month_field = (
                     ui.select([], label="생성할 월")
                     .props("outlined dense")
@@ -389,6 +393,14 @@ def dataset_workspace(
                     policy = policy_picker("dataset-target-policy")
                 policy_box.set_visibility(False)
                 target_note = ui.label().classes("subtle w-full break-words")
+                with ui.column().classes("w-full gap-2") as range_box:
+                    picker = MonthlySelection(
+                        "dataset", lambda: connected_root, lambda: selected_region,
+                        horizon, estimated, policy,
+                    )
+                    generate_range = ui.button(
+                        "선택 기간 데이터셋 생성", icon="playlist_add"
+                    ).props("unelevated no-caps").disable()
             with ui.column().classes("w-full gap-2") as build_status:
                 build_text = (
                     ui.label()
@@ -670,6 +682,14 @@ def dataset_workspace(
         )
 
     def update_generate() -> None:
+        if range_mode.value == "range":
+            estimated.set_enabled(not busy and selected_region == SEOUL)
+            policy.set_enabled(not busy and selected_region == DAEJEON)
+            generate.disable()
+            generate_range.set_enabled(
+                not busy and refresh.enabled and region_field.value == selected_region and picker.ready()
+            )
+            return
         ready = (
             region_field.value == selected_region
             and selected_region in (SEOUL, DAEJEON)
@@ -871,7 +891,7 @@ def dataset_workspace(
         root, month = connected_root, month_field.value
         month_inputs = None
         update_generate()
-        if selected_region not in (SEOUL, DAEJEON):
+        if range_mode.value == "range" or selected_region not in (SEOUL, DAEJEON):
             input_box.clear()
             return
         if root is None or month is None:
@@ -905,6 +925,9 @@ def dataset_workspace(
         request = reload_request
         choice_request += 1
         month_inputs = None
+        picker.invalidate()
+        picker.set_enabled(False)
+        range_mode.disable()
         previous_root = connected_root
         wanted = region_field.value or SEOUL
         if request == 1:
@@ -1024,9 +1047,12 @@ def dataset_workspace(
                 if horizon_field is not None:
                     horizon_field.enable()
                 month_field.enable()
+                range_mode.enable()
+                picker.set_enabled(True)
         labels = catalog.labels() | {
             key: recipe.label for key, recipe in recipes.items()
         }
+        picker.labels = labels
         on_source_changed(connected_root, selected_region, labels)
         generation_controls.set_visibility(selected_region in (SEOUL, DAEJEON))
         estimated.set_visibility(selected_region == SEOUL)
@@ -1097,7 +1123,9 @@ def dataset_workspace(
                 if request != reload_request:
                     return
         ready = True
-        if unchanged:
+        if range_mode.value == "range":
+            update_generate()
+        elif unchanged:
             await load_month_options()
 
     async def feature_registered(key: str) -> None:
@@ -1110,44 +1138,82 @@ def dataset_workspace(
                 on_region_selected()
             await reload_entries()
 
+    async def change_mode() -> None:
+        picker.invalidate()
+        await load_month_options()
+
     async def generate_month() -> None:
         nonlocal busy
-        root, month = connected_root, month_field.value
+        root = connected_root
         if (
-            busy
-            or region_field.value != selected_region
-            or selected_region not in (SEOUL, DAEJEON)
-            or root is None
-            or month is None
-            or month_inputs is None
-            or month_inputs.missing_required
-            or month_inputs.start.strftime("%Y-%m") != month
+            busy or not refresh.enabled or region_field.value != selected_region
+            or selected_region not in (SEOUL, DAEJEON) or root is None
         ):
             return
-        selected = selected_groups()
-        include_zeros = estimated.value
-        if include_zeros and "rental_status" not in month_inputs.files:
-            return
-        chosen_policy = policy.value if selected_region == DAEJEON else None
-        identity = "station_identity" in month_inputs.files
-        if chosen_policy in ("B", "C") and not month_inputs.can_estimate_targets:
-            return
+        multiple = range_mode.value == "range"
+        if multiple:
+            if not picker.ready():
+                return
+            period, selected = picker.selection()
+            months = period.months
+            include_zeros = period.estimated
+            chosen_policy = period.policy
+            identity = picker.identity
+        else:
+            month = month_field.value
+            if (
+                month is None or month_inputs is None or month_inputs.missing_required
+                or month_inputs.start.strftime("%Y-%m") != month
+            ):
+                return
+            months = (month,)
+            selected = selected_groups()
+            include_zeros = estimated.value
+            if include_zeros and "rental_status" not in month_inputs.files:
+                return
+            chosen_policy = policy.value if selected_region == DAEJEON else None
+            identity = "station_identity" in month_inputs.files
+            if chosen_policy in ("B", "C") and not month_inputs.can_estimate_targets:
+                return
         monthly = MonthlyPipeline(
             root, output_dir, selected, selected_region, include_estimated_zeros=include_zeros,
             target_policy=chosen_policy, station_identity=identity, horizon=horizon(),
         )
-        if (monthly.profile, month) in completed:
+        if not multiple and (monthly.profile, months[0]) in completed:
             return
         busy = True
-        update_generate()
-        refresh.disable()
-        region_field.disable()
+        controls = [refresh, region_field, range_mode, month_field, drive_field]
         if horizon_field is not None:
-            horizon_field.disable()
-        month_field.disable()
-        drive_field.disable()
-        for checkbox in feature_boxes:
-            checkbox.disable()
+            controls.append(horizon_field)
+        picker.set_enabled(False)
+        for control in (*controls, *feature_boxes):
+            control.disable()
+        update_generate()
+        done = 0
+        try:
+            for number, month in enumerate(months, 1):
+                prefix = f"[{number}/{len(months)}] " if multiple else ""
+                if not await build_one(monthly, month, prefix, reuse=multiple):
+                    break
+                done += 1
+            else:
+                if multiple:
+                    build_text.set_text(f"기간 생성 완료 · 기존 결과 포함 {done}개월")
+            if done or multiple:
+                await reload_entries()
+                if done:
+                    on_generated(monthly.profile)
+        finally:
+            busy = False
+            picker.set_enabled(True)
+            # reload_entries가 새로 그린 현재 체크박스를 활성화한다.
+            for control in (*controls, *feature_boxes):
+                if not control.is_deleted:
+                    control.enable()
+            update_generate()
+
+    async def build_one(monthly: MonthlyPipeline, month: str, prefix: str, *, reuse: bool) -> bool:
+        """한 달의 입력과 결과를 검증한 뒤 다음 달로 진행한다."""
         updates: SimpleQueue[BuildStage | BatchProgress] = SimpleQueue()
         batch: BatchProgress | None = None
         started = monotonic()
@@ -1173,7 +1239,7 @@ def dataset_workspace(
             minutes, seconds = divmod(int(monotonic() - started), 60)
             info = f" · {batch.label}" if batch else ""
             return (
-                f"{active_stage} / {len(BuildStage)} · {month} {STAGE_LABELS[active_stage]} {state}"
+                f"{prefix}{active_stage} / {len(BuildStage)} · {month} {STAGE_LABELS[active_stage]} {state}"
                 f"{info} · 경과 {minutes:02d}:{seconds:02d}"
             )
 
@@ -1204,62 +1270,57 @@ def dataset_workspace(
             result = await run.io_bound(
                 monthly.generate,
                 month,
-                reuse=False,
+                reuse=reuse,
                 progress=updates.put,
                 batch_progress=updates.put,
                 expected_catalog=catalog.digest,
             )
+            if result is None:
+                await run.io_bound(monthly.verify, month)
         except (OSError, ValueError, duckdb.Error) as exc:
             poll_stage()
             build_text.set_text(stage_text("실패"))
             build_detail.set_text(str(exc))
             paint_bars(failed=True)
+            return False
         else:
-            if result is not None:
+            timer.cancel()
+            poll_stage()
+            paint_bars(done=True)
+            saved = monthly.folder(month)
+            if result is None:
+                build_text.set_text(f"{prefix}{month} 기존 학습셋 검증 완료")
+                details = f"재사용 · {saved}"
+            else:
                 features, targets = result
-                timer.cancel()
-                poll_stage()
-                paint_bars(done=True)
                 build_text.set_text(
-                    f"{len(BuildStage)} / {len(BuildStage)} · {month} 생성 완료 · "
+                    f"{prefix}{len(BuildStage)} / {len(BuildStage)} · {month} 생성 완료 · "
                     f"피처 {features:,}행 · 정답 {targets:,}행 · 경과 {int(monotonic() - started)}초"
                 )
-                saved = monthly.folder(month)
                 quality = await run.io_bound(read_quality, saved / "quality.json")
                 details = f"저장 위치 · {saved}"
                 if quality:
                     details += f" · 중복 키 검사 통과 · 유효 정답 없는 날 {len(quality['missing_target_days'])}일"
-                if selected_region == DAEJEON:
-                    if quality and (summary := long_target_summary(quality)):
-                        details += f" · {summary}"
-                    build_detail.set_text(f"정답 정책 {chosen_policy} · {details}")
-                    await reload_entries()
-                    on_generated(monthly.profile)
-                    return
+                if monthly.region == DAEJEON and quality and (summary := long_target_summary(quality)):
+                    details += f" · {summary}"
+            if monthly.region == DAEJEON:
+                build_detail.set_text(f"정답 정책 {monthly.target_policy} · {details}")
+            else:
                 build_detail.set_text(f"{details} · 공유 Drive에 복사 중…")
                 try:
                     published = await run.io_bound(
-                        publish_monthly_dataset, saved, output_dir, root
+                        publish_monthly_dataset, saved, output_dir, monthly.drive
                     )
                 except (OSError, ValueError) as exc:
-                    details += f" · Drive 공유 실패 · {exc}"
+                    build_detail.set_text(f"{details} · Drive 공유 실패 · {exc}")
+                    if reuse:
+                        build_text.set_text(f"{prefix}{month} 로컬 저장 완료 · 공유 중단")
+                        return False
                 else:
-                    details += f" · Drive 공유 완료 · {published}"
-                build_detail.set_text(details)
-                await reload_entries()
-                on_generated(monthly.profile)
+                    build_detail.set_text(f"{details} · Drive 공유 완료 · {published}")
+            return True
         finally:
             timer.cancel()
-            busy = False
-            refresh.enable()
-            region_field.enable()
-            if horizon_field is not None:
-                horizon_field.enable()
-            month_field.enable()
-            drive_field.enable()
-            for checkbox in feature_boxes:
-                checkbox.enable()
-            update_generate()
 
     async def initial_load() -> None:
         nonlocal path_unknown
@@ -1286,6 +1347,12 @@ def dataset_workspace(
     region_field.on_value_change(change_region)
     if horizon_field is not None:
         horizon_field.on_value_change(reload_entries)
+    for control in (month_field, generate, target_note, input_box):
+        control.bind_visibility_from(range_mode, "value", backward=lambda mode: mode == "single")
+    range_box.bind_visibility_from(range_mode, "value", backward=lambda mode: mode == "range")
+    picker.on_change = update_generate
+    range_mode.on_value_change(change_mode)
+    generate_range.on_click(generate_month)
     generate.on_click(generate_month)
     estimated.on_value_change(update_generate)
     policy.on_value_change(update_generate)

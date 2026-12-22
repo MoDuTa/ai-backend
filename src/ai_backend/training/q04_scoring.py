@@ -13,6 +13,7 @@ import numpy as np
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features.data_versions import checksum, code_version, file_versions
 from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.profile_versions import (
     LEGACY_ESTIMATED_SUFFIX,
     LEGACY_ESTIMATED_TARGET_BASIS,
@@ -174,16 +175,19 @@ def score_keys(db, keys, predictions):
     return scores
 
 
-def _predict(db, model, source, folder):
+def _predict(db, model, source, folder, month):
     # 원본 피처만 사용한다. 추정 0건이나 모델 학습 당시의 정답은 채점에 쓰지 않는다.
-    if set(feature_columns([source])) != set(model.columns):
-        raise ValueError("평가 피처가 저장 모델의 열과 다릅니다.")
-    before = file_versions((source,))
+    manifest = source.with_name("manifest.json")
+    selected = model.training_features is not None
+    inputs = (source, manifest) if selected else (source,)
+    before = file_versions(inputs)
+    info = read_report(manifest, preserve_io=True) if selected else {}
+    model.check_features(feature_columns([source]), month, info)
     path, _ = cache_predictions(
         db, folder, source, None, partial(restore_target, db, model, 2), HORIZON.targets
     )
     digest = checksum(source)
-    if file_versions((source,)) != before:
+    if file_versions(inputs) != before:
         raise ValueError("평가 중 입력 피처가 변경되었습니다.")
     return path, digest
 
@@ -252,6 +256,7 @@ def evaluate_q04(
                 "profile": run.profile,
                 "target_basis": run.manifest.get("target_basis"),
                 "training_months": run.training_months,
+                **models[-1].feature_metadata,
                 "feature_sha256": {},
             }
         for month in months:
@@ -276,7 +281,7 @@ def evaluate_q04(
                     # 결과 공유 여부만 검사한다. 채점 정답은 항상 고정한 Q04에서 읽는다.
                     if not report["local_only"] and input_local_only(source.parent):
                         report["local_only"] = True
-                    pred, digest = _predict(db, model, source, dest)
+                    pred, digest = _predict(db, model, source, dest, month)
                     predictions.append(pred)
                     report["models"][key]["feature_sha256"][month] = digest
                     (dest / "input.parquet").unlink()
