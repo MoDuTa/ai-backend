@@ -266,11 +266,11 @@ class MonthlyPipeline:
             raise ValueError("월별 정답과 요청한 예측 시간이 다릅니다.")
         if manifest.get("region", SEOUL) != self.region:
             raise ValueError(f"{month} 기존 학습셋의 지역이 다릅니다.")
+        unified.validate_manifest(manifest, self.profile)
         if manifest.get("month") != month or set(
             manifest.get("feature_groups", ())
         ) != set(self.features):
             raise ValueError(f"{month} 기존 학습셋의 월 또는 피처 조합이 다릅니다.")
-        unified.validate_manifest(manifest, self.profile)
         manifest = target_bundle.choose(manifest, self.selected_policy)
         active = set(self.features)
         if self.unified_revision is not None:

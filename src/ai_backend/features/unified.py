@@ -96,10 +96,12 @@ def project(query, schema, selected):
 
 
 def validate_manifest(info, profile):
-    schema = info.get("unified_schema")
+    from ai_backend.features.target_bundle import manifest_schema
+
+    schema = manifest_schema(info)
     if schema is None and not (profile or "").startswith(PREFIX):
         return
-    if not isinstance(schema, dict) or (
+    if schema is None or (
         schema.get("version") not in (1, 2)
         or profile_name(schema, info.get("revision")) != profile
         or digest(schema) != info.get("schema_id")
@@ -119,10 +121,12 @@ def validate_manifest(info, profile):
         or not isinstance(info.get("missing_optional_groups"), list)
         or not isinstance(info.get("custom_features"), dict)
         or not isinstance(info.get("feature_groups"), list)
+        or not all(isinstance(k, str) for k in info["feature_groups"])
         or not all(isinstance(k, str) for k in info["missing_optional_groups"])
         or not set(info["missing_optional_groups"]).issubset(info["feature_groups"])
         or not info.get("dataset_id")
         or not info.get("quality_sha256")
+        or (schema.get("version") == 2 and not isinstance(info.get("feature_id"), str))
     ):
         raise ValueError("공통 학습셋 스키마 또는 판본이 다릅니다. 다시 검사하세요.")
 

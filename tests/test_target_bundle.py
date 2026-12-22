@@ -487,7 +487,9 @@ def test_interrupted_append_keeps_recorded_month(tmp_path, monkeypatch, after_qu
     assert plan.verify(month) == first
 
 
-def test_rules_cannot_swap_weight_or_region(monthly):
+def test_rules_cannot_swap_weight_or_region(monthly, tmp_path):
+    from test_regional_workflow import request_for
+
     identity_inputs(monthly)
     plan = replace(monthly, station_identity=True, unified_revision=1)
     month = "2025-06"
@@ -497,12 +499,74 @@ def test_rules_cannot_swap_weight_or_region(monthly):
     info = json.loads(manifest.read_bytes())
     with pytest.raises(ValueError, match="지역"):
         bundle.choose(info, "T02")
-    info["target_files"][bundle.ESTIMATED]["rules"]["C"]["estimated_weight"] = 1
+    rules = info["target_files"][bundle.ESTIMATED]["rules"]
+    request = replace(request_for(tmp_path), unified_revision=1, target_policy="B")
+    invalid = {**request.pinned_policy, "estimated_weight": True}
+    with pytest.raises(ValueError, match="가중치"):
+        replace(request, pinned_policy=invalid)
+    with pytest.raises(ValueError, match="가중치"):
+        bundle.policy_for({**info, **rules["B"], "profile": plan.profile, "estimated_weight": True})
+    rules["B"]["estimated_weight"] = True
+    with pytest.raises(ValueError, match="판본"):
+        bundle.choose(info, "B")
+    rules["B"]["estimated_weight"] = 1.0
+    rules["C"]["estimated_weight"] = 1
     manifest.write_text(json.dumps(info))
     with pytest.raises(ValueError, match="판본"):
         replace(plan, target_policy="C").verify(month)
     with pytest.raises(ValueError, match="단일 정답"):
         bundle.choose({"target_basis": daejeon_policy.BASES["A"]}, "B")
+
+
+def test_legacy_month_without_manifest_keeps_parquet_estimate(tmp_path):
+    from ai_backend.features.unified import validate_manifest
+    from ai_backend.training.resource_estimate import EstimateInput, estimate
+
+    month = "2024-01"
+    folder = tmp_path / month
+    folder.mkdir()
+    pd.DataFrame({"station_no": [1, 2]}).to_parquet(folder / "features.parquet", index=False)
+    pd.DataFrame({k: [0] for k in DEFAULT_HORIZON.target_columns}).to_parquet(
+        folder / bundle.LEGACY, index=False
+    )
+    request = EstimateInput(
+        tmp_path, tmp_path / "models", (month,), (), DEFAULT_HORIZON, "lightgbm", (None,)
+    )
+    result = estimate(request)
+    assert result.upper_bound and result.rows == 1
+    validate_manifest({}, "legacy")
+    with pytest.raises(ValueError):
+        validate_manifest({}, "features-unified2-invalid-r1")
+
+
+def test_invalid_bundle_manifest_stops_reuse_and_publication(tmp_path):
+    plan = seoul_plan(tmp_path)
+    month = "2024-01"
+    plan.generate(month)
+    proof = plan.verify(month)
+    manifest = plan.folder(month) / "manifest.json"
+    original = json.loads(manifest.read_bytes())
+    from ai_backend.features.dataset_catalog import profile_label, training_entries
+
+    assert "확인" in profile_label("features-unified")
+    missing_source = json.loads(manifest.read_bytes())
+    del missing_source["target_files"][bundle.RECORDED]["sources"]
+    for damaged in (
+        {k: v for k, v in original.items() if k != "target_files"},
+        {k: v for k, v in original.items() if k != "quality_sha256"},
+        {**original, "target_files": {bundle.ESTIMATED: None}},
+        {**original, "feature_groups": None},
+        {k: v for k, v in original.items() if k != "feature_id"},
+        missing_source,
+    ):
+        manifest.write_text(json.dumps(damaged), encoding="utf8")
+        assert training_entries(plan.output)
+        with pytest.raises(ValueError):
+            plan.verify(month)
+        with pytest.raises(ValueError):
+            plan.generate(month, reuse=True)
+        with pytest.raises(ValueError):
+            plan.publish(month, proof)
 
 
 def test_status_corruption_is_not_missing(tmp_path):

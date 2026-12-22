@@ -22,6 +22,7 @@ from ai_backend.features.target_bundle import (
     RECORDED,
     check_bundle,
     is_estimate_append,
+    names,
     policies,
     rule,
 )
@@ -157,7 +158,8 @@ def build_estimated(scratch, features, info, quality, inputs, paths, sources, ho
 @local_job()
 def recover_local_quality(folder, info):
     """명세 교체 전 강제 종료된 로컬 월만 기록본으로 되돌린다."""
-    if info["target_files"][ESTIMATED]["ready"]:
+    unified.validate_manifest(info, folder.parent.name)
+    if ESTIMATED in names(info):
         return
     store = FileStore(folder.parent)
     manifest = store.checked(folder / "manifest.json")

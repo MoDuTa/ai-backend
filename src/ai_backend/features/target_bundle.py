@@ -18,9 +18,18 @@ ESTIMATED = "targets_estimated.parquet"
 LEGACY = "targets.parquet"
 
 
+def manifest_schema(info):
+    """구버전의 빈 명세와 형식이 손상된 공통 스키마를 구분한다."""
+    if isinstance(info, dict):
+        schema = info.get("unified_schema")
+        if schema is None or isinstance(schema, dict):
+            return schema
+    raise ValueError("학습셋 명세 또는 공통 스키마 형식을 확인하세요.")
+
+
 def is_bundle(info):
-    schema = info.get("unified_schema")
-    return isinstance(schema, dict) and schema.get("version") == 2
+    schema = manifest_schema(info)
+    return schema is not None and schema.get("version") == 2
 
 
 def policies(region):
@@ -34,7 +43,9 @@ def policy_for(info):
     basis = info.get("target_basis")
     if info.get("region") == DAEJEON:
         expected = daejeon_policy.metadata(basis)
-        if any(info.get(k) != v for k, v in expected.items()):
+        if isinstance(info.get("estimated_weight"), bool) or any(
+            info.get(k) != v for k, v in expected.items()
+        ):
             raise ValueError("저장된 대전 정책과 가중치가 다릅니다.")
         return expected["target_policy"]
     if basis not in (
@@ -68,6 +79,24 @@ def rule(info, policy):
     }
 
 
+def _target_entry(info, filename):
+    files = info.get("target_files")
+    entry = files.get(filename) if isinstance(files, dict) else None
+    if not isinstance(entry, dict) or type(entry.get("ready")) is not bool:
+        raise ValueError(f"공통 학습셋 정답 준비 기록을 확인하세요. {filename}")
+    if entry["ready"]:
+        if (
+            not isinstance(entry.get("rules"), dict)
+            or not isinstance(entry.get("sha256"), str)
+            or type(entry.get("target_rows")) is not int
+            or entry["target_rows"] <= 0
+        ):
+            raise ValueError(f"공통 학습셋 정답 판본을 확인하세요. {filename}")
+    elif filename == RECORDED or not entry.get("reason"):
+        raise ValueError(f"공통 학습셋 정답 누락 사유를 확인하세요. {filename}")
+    return entry
+
+
 def choose(info, policy=None):
     """공통 원본을 변경하지 않고 선택 정답의 명세를 만든다."""
     if not is_bundle(info):
@@ -81,13 +110,21 @@ def choose(info, policy=None):
     expected = rule(info, key)
     estimated = key != default
     filename = ESTIMATED if estimated else RECORDED
-    item = info["target_files"][filename]
+    item = _target_entry(info, filename)
     if not item["ready"]:
         raise ValueError(f"{info['month']} {key} 준비 불가 · {item['reason']}")
-    if item["rules"].get(key) != expected or (
-        estimated
-        and info["region"] == DAEJEON
-        and (info.get("station_identity") or {}).get("version") != "station_rekey_v1"
+    saved = item["rules"].get(key)
+    if (
+        saved != expected
+        or isinstance(saved.get("estimated_weight"), bool)
+        or (
+            estimated
+            and info["region"] == DAEJEON
+            and (
+                not isinstance(info.get("station_identity"), dict)
+                or info["station_identity"].get("version") != "station_rekey_v1"
+            )
+        )
     ):
         raise ValueError(f"{info['month']} {key} 정답 판본 또는 내부 ID가 다릅니다.")
     digest = dataset_id_from_hashes(info["feature_id"], item["sha256"])
@@ -129,11 +166,22 @@ def select_sources(sources, months, policy):
 def names(info):
     if not is_bundle(info):
         return (LEGACY,)
-    return (
-        (RECORDED, ESTIMATED)
-        if info["target_files"][ESTIMATED]["ready"]
-        else (RECORDED,)
-    )
+    result = []
+    for filename in (RECORDED, ESTIMATED):
+        entry = _target_entry(info, filename)
+        if not entry["ready"]:
+            continue
+        sources = entry.get("sources")
+        if not isinstance(sources, list) or any(
+            not isinstance(source, dict)
+            or not isinstance(source.get("path"), str)
+            or not source["path"]
+            or not isinstance(source.get("sha256"), str)
+            for source in sources
+        ):
+            raise ValueError(f"공통 학습셋 정답 출처를 확인하세요. {filename}")
+        result.append(filename)
+    return tuple(result)
 
 
 def check_bundle(info, quality, folder: Path | None = None):
@@ -162,6 +210,7 @@ def check_bundle(info, quality, folder: Path | None = None):
     if (
         info["available_policies"] != expected
         or quality["available_policies"] != expected
+        or not isinstance(quality.get("target_files"), dict)
         or set(info["target_files"]) != {RECORDED, ESTIMATED}
         or set(quality["target_files"]) != {RECORDED, ESTIMATED}
         or info["target_basis"] != rule(info, allowed[0])["target_basis"]
@@ -180,7 +229,8 @@ def check_bundle(info, quality, folder: Path | None = None):
             continue
         if (
             not item["ready"]
-            or not stats["ready"]
+            or not isinstance(stats, dict)
+            or stats["ready"] is not True
             or stats["sha256"] != item["sha256"]
             or item["target_rows"] != stats["target_rows"]
             or set(item["rules"]) != set(keys)

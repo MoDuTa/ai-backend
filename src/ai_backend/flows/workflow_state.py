@@ -129,7 +129,10 @@ class WorkflowRequest:
                 expected = metadata(BASES[self.target_policy or "A"])
             else:
                 expected = {"id": "T02", "version": "v2"} if self.include_estimated_zeros else {"id": "T01", "version": "v1"}
-            if self.pinned_policy is not None and self.pinned_policy != expected:
+            if self.pinned_policy is not None and (
+                self.pinned_policy != expected
+                or isinstance(self.pinned_policy.get("estimated_weight"), bool)
+            ):
                 raise ValueError("대기열에 고정한 정답 정책·가중치가 변경됐습니다.")
             object.__setattr__(self, "pinned_policy", expected)
         elif self.pinned_datasets is not None or self.unified_profile is not None or self.pinned_policy is not None:

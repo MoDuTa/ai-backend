@@ -519,15 +519,20 @@ def profile_label(
     profile: str, labels: dict[str, str] | None = None, *, region: str = SEOUL, months: dict | None = None
 ) -> str:
     if profile.startswith("features-unified"):
+        parts = profile.split("-")
+        if len(parts) != 4 or not parts[2] or not parts[3]:
+            return f"공통 학습셋 · 판본 확인 필요 · {profile}"
         first = next(iter((months or {}).values()), None)
         schema = read_report(first[0].with_name("manifest.json")).get("unified_schema") if first else None
         schema = schema if isinstance(schema, dict) else {}
         policy = schema.get("policy", "")
+        if not isinstance(policy, str):
+            policy = "정책 확인 필요"
         policy = {"standard":"기록·확인 기준", "estimated":"추정 0건 포함"}.get(policy, f"정답 {policy}" if policy else "")
         if schema.get("version") == 2:
             policy = "학습 시 정답 선택"
         identity = " · 내부 ID" if schema.get("identity") else ""
-        return f"공통 학습셋 · {profile.split('-')[2][:8]} · {profile.split('-')[-1]} · {policy}{identity}".rstrip(" ·")
+        return f"공통 학습셋 · {parts[2][:8]} · {parts[3]} · {policy}{identity}".rstrip(" ·")
     basis = ""
     if region == DAEJEON:
         labels = DAEJEON_LABELS | (labels or {})
@@ -818,6 +823,8 @@ def training_entries(
     output_dir: Path, *, shared: bool = False, labels: dict[str, str] | None = None,
     region: str = SEOUL,
 ) -> list[CatalogEntry]:
+    from ai_backend.features.target_bundle import ESTIMATED
+
     entries = []
     for profile, months in output_profiles(output_dir, shared=shared, region=region).items():
         title = profile_label(profile, labels, region=region, months=months)
@@ -827,8 +834,10 @@ def training_entries(
             target_files = (targets,)
             if region == DAEJEON or profile.startswith("features-unified2-"):
                 info = read_report(targets.with_name("manifest.json"))
-                if "targets_estimated.parquet" in info.get("target_files", {}) and info["target_files"]["targets_estimated.parquet"].get("ready"):
-                    target_files += (targets.with_name("targets_estimated.parquet"),)
+                files = info.get("target_files")
+                estimated = files.get(ESTIMATED) if isinstance(files, dict) else None
+                if isinstance(estimated, dict) and estimated.get("ready") is True:
+                    target_files += (targets.with_name(ESTIMATED),)
                 if info.get("max_minutes") == 30:
                     periods = "0~30분 한 구간"
                 elif info.get("max_minutes", info.get("target_horizon_minutes")) == 120:
