@@ -957,7 +957,6 @@ def dashboard(
         drive_at_start = source_root
         algorithm = settings.algorithm
         selected_groups = feature_picker.selected(settings)
-        pinned = feature_picker.coverage.datasets if feature_picker.coverage else None
         metric = selection_metric.value
         origin = None
         copied = settings.copied_model
@@ -988,6 +987,12 @@ def dashboard(
                     return
                 if path != str(selected_dataset_root):
                     await select_study_inputs(study, path)
+                    if (
+                        str(selected_dataset_root) != path
+                        or not matches_study_selection(study)
+                        or not feature_picker.allowed(settings)
+                    ):
+                        raise ValueError("Study 학습셋 전환 후 기간과 피처를 다시 확인하세요.")
                 dataset_root = Path(path)
                 revision = label_request
                 origin = await run.io_bound(trial_origin, study, trial["number"])
@@ -997,6 +1002,8 @@ def dashboard(
                         type="warning",
                     )
                     return
+        # Study가 다른 위치의 사본을 선택하면 해당 위치에서 다시 집계한 판본을 고정한다.
+        pinned = feature_picker.coverage.datasets if feature_picker.coverage else None
         train = partial(
             train_model_c,
             dataset_root,

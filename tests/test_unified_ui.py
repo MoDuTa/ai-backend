@@ -341,3 +341,110 @@ def test_offline_policy_draft_and_region_switch(monthly, tmp_path, monkeypatch):
             await user.should_not_see(marker="training-target-policy")
 
     asyncio.run(exercise())
+
+
+def test_refit_pins_drive_versions_after_automatic_switch(tmp_path, monkeypatch):
+    import json
+
+    from test_rental_status import END, STEP, event, save
+    from test_target_bundle import seoul_plan
+
+    from ai_backend.features.registry import RENTAL_COUNTS
+    from ai_backend.training.feature_coverage import period_report
+    from ai_backend.ui import dashboard as dashboard_ui
+    from ai_backend.ui.tab_state import TabState
+
+    train, valid = "2024-01", "2024-02"
+    local, source = seoul_plan(tmp_path / "local"), seoul_plan(tmp_path / "source")
+    save(
+        local.drive / RENTAL_COUNTS / f"{valid}.parquet",
+        [event(END + i * STEP, "202", count=3) for i in range(18)],
+    )
+    for month in (train, valid):
+        local.generate(month)
+        source.generate(month)
+        shared = source.publish(month, source.verify(month)).parent
+    expected = period_report(shared, (train,), (valid,), "T01").datasets
+    before = period_report(local.output / local.profile, (train,), (valid,), "T01")
+    assert before.datasets != expected
+    manifest = json.loads((shared / train / "manifest.json").read_bytes())
+    study = {
+        "study_id": "different-copies",
+        "region": "seoul",
+        "profile": source.profile,
+        "target_basis": manifest["target_basis"],
+        "selected_policy": "T01",
+        "target_policy_version": "v1",
+        "training_months": [train],
+        "validation_months": [valid],
+        "selection_metric": "mae",
+        "training_features": ["month"],
+        "max_minutes": 60,
+        "datasets": [
+            {"name": f"{source.profile}/{m}", "context": context, "sha256": expected[m]}
+            for m, context in ((train, "training"), (valid, "validation"))
+        ],
+    }
+    settings = dashboard_ui.TrainingSettingsState()
+    trial = {"number": 1, "training_settings": settings.resolved()}
+    settings.load_trial(
+        settings.algorithm, trial["training_settings"], source=(study, trial)
+    )
+    monkeypatch.setattr(
+        dashboard_ui.TrainingSettingsState, "from_tab", lambda _: settings
+    )
+    monkeypatch.setattr(dashboard_ui, "trial_origin", lambda *_: {"trial_number": 1})
+    submitted = []
+
+    def capture(root, models, selection, **options):
+        submitted.append(
+            (root, options["expected_datasets"], options["training_features"])
+        )
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", capture)
+    job = dashboard_ui.TrainingJob()
+    monkeypatch.setattr(job, "start", lambda label, run, **kwargs: run(None))
+    state = TabState(
+        "refit",
+        {
+            "configured": str(source.drive),
+            "drive": str(source.drive),
+            "region": "seoul",
+            "tab": "training",
+            "max_minutes": 60,
+            "location": str(local.output),
+            "profile": local.profile,
+            "checked": [train],
+            "year": "2024",
+            "start": valid,
+            "end": valid,
+            "target_choice": "T01",
+            "metric": "mae",
+        },
+    )
+    page = partial(
+        dashboard,
+        source.drive,
+        local.datasets,
+        tmp_path / "models",
+        tmp_path / "jobs",
+        tmp_path / "studies",
+        state=state,
+        training_job=job,
+    )
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=100)
+            await user.should_see("재학습 시 데이터 버전 확인", retries=100)
+            [location] = user.find(kind=ui.select, content="학습셋 위치").elements
+            assert location.value == str(local.output)
+            user.find(kind=ui.button, content="학습 시작").click()
+            for _ in range(100):
+                if submitted:
+                    break
+                await asyncio.sleep(0.05)
+            assert submitted == [(shared.parent, expected, ("month",))]
+
+    asyncio.run(exercise())
