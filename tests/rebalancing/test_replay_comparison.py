@@ -445,3 +445,17 @@ def test_legacy_trial_and_usage_are_still_protected(candidate):
     (legacy / key).mkdir()
     with pytest.raises(ValueError, match="이미 최종 시험"):
         holdout.Trial(key)
+
+
+def test_worse_filter_and_separate_denominators():
+    from ai_backend.ui.replay_compare import location_rows
+
+    report, stations = day()
+    before = rc.aggregate(report, stations)
+    report["station_attempts"]["b"]["rental_failed"] = 1
+    report["first_rental"]["failures"] = 2
+    after = rc.aggregate(report, stations)
+    rows = location_rows([before, after], "station", "rental", True)
+    assert len(rows) == 1 and rows[0]["key"] == "b" and rows[0]["gain"] == "산출 불가"
+    assert not location_rows([before, after], "station", "return", True)
+    assert location_rows([before, after], "city", "", False)[0]["gain"] == "-50.00%"

@@ -1,12 +1,13 @@
 """지역별 E·F 학습을 NiceGUI 이벤트 루프 밖에서 실행하고 최근 상태만 보관한다."""
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
 from time import perf_counter
+from uuid import uuid4
 
 import psutil
 from nicegui import run
@@ -43,6 +44,10 @@ class Status:
     cache_bytes: int = 0
     rss_bytes: int = 0
     steps_per_second: float = 0
+    device_label: str = ""
+    # 같은 체크포인트를 같은 설정으로 재시도해도 이전 탭의 요청과 구별한다.
+    attempt_id: str = field(default_factory=lambda: uuid4().hex)
+    stopping: bool = False
 
 
 class _Paused(Exception):
@@ -55,12 +60,26 @@ class PolicyJob:
     def __init__(self):
         self._lock = Lock()
         self._status = None
-        self.stop = Event()
+        self._stop = Event()
 
     @property
     def status(self) -> Status | None:
         with self._lock:
             return self._status
+
+    def request_stop(self, attempt_id: str) -> bool:
+        with self._lock:
+            current = self._status
+            if (
+                not current
+                or not current.running
+                or current.stopping
+                or current.attempt_id != attempt_id
+            ):
+                return False
+            self._status = replace(current, stopping=True)
+            self._stop.set()
+            return True
 
     def report(self, **values):
         with self._lock:
@@ -72,8 +91,8 @@ class PolicyJob:
         )
         if task is None:
             return None
-        self.stop.clear()
         with self._lock:
+            self._stop.clear()
             self._status = Status(
                 request, collected=request.completed, saved=request.completed
             )
@@ -81,7 +100,7 @@ class PolicyJob:
 
     def _execute(self, drive, request):
         try:
-            train_region(drive, request, self.report, self.stop)
+            train_region(drive, request, self.report, self._stop)
         except _Paused:
             self.report(stage="저장 후 중단", running=False)
         except Exception as exc:
@@ -160,6 +179,7 @@ def _train(drive, request, report, stop, store):
         train_mileage,
     )
     from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
+    from ai_backend.rebalancing.training_device import device_label, resolve_device
 
     region = get_region(request.region)
     inputs = region.inputs()
@@ -177,7 +197,10 @@ def _train(drive, request, report, stop, store):
         if (
             not saved
             or saved.steps != request.completed
-            or saved.request(request.steps, models_dir=request.models_dir) != request
+            or saved.request(
+                request.steps, models_dir=request.models_dir, device=request.device
+            )
+            != request
         ):
             raise ValueError("저장 단계가 바뀌었습니다. 목록을 새로고침하세요.")
         if saved.spec["code_sha256"] != _code_hash():
@@ -185,6 +208,10 @@ def _train(drive, request, report, stop, store):
                 "저장한 학습 코드와 현재 버전이 다릅니다. 새 실행을 시작하세요."
             )
         settings = PPOSettings(**saved.spec["ppo"])
+    # 재개 조건을 통과한 뒤, 대용량 입력을 읽기 전에 장치를 확인한다.
+    report(stage="학습 장치 확인")
+    device = resolve_device(request.device)
+    report(device_label=device_label(device))
     _prepare(drive, request, report, region, inputs, store)
     layout = store.layout
     process = psutil.Process()
@@ -280,6 +307,7 @@ def _train(drive, request, report, stop, store):
                 on_update=update,
                 checkpoint=checkpoint,
                 resume=bool(request.completed),
+                device=device,
             )
     finally:
         torch.set_num_threads(original)

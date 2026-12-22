@@ -1,0 +1,79 @@
+"""강화학습과 하루 검증에서 같은 입력 단위와 기본값을 사용한다."""
+
+from dataclasses import asdict
+
+from nicegui import ui
+
+from ai_backend.rebalancing.experiment_settings import Experiment
+
+LABELS = {
+    "trucks_per_center": "센터별 트럭 수",
+    "speed_kmh": "운행 속도 (km/h)",
+    "service_seconds": "대당 상하차 (초)",
+    "failures": "이용 실패 (건)",
+    "imbalance_minutes": "재고 이탈 (분)",
+    "approved_points": "지급액 (P)",
+    "distance_km": "차량 거리 (km)",
+    "detour_minutes": "시민 우회 (분)",
+}
+
+
+def response_field():
+    return ui.select(
+        {-2.5: "낮음 (−2.5)", -1.5: "기본 (−1.5)", -0.5: "높음 (−0.5)"},
+        value=-1.5,
+        label="시민 반응 강도",
+    ).classes("w-40")
+
+
+def describe(experiment, intercept):
+    return (
+        f"시민 반응 {intercept:g} · 센터별 트럭 {experiment.trucks_per_center}대 · "
+        f"{experiment.speed_kmh:g}km/h · 대당 {experiment.service_seconds}초"
+    )
+
+
+class ExperimentPanel:
+    defaults = asdict(Experiment())
+
+    def __init__(self):
+        self.controls = {}
+        with ui.expansion("트럭 조건과 보상 가중치", icon="tune").classes("w-full"):
+            for title, keys in (
+                ("모의 트럭 · 적재 한도 15대", tuple(self.defaults)[:3]),
+                (
+                    "단위당 감점 · 값이 클수록 해당 비용을 줄이는 데 집중합니다.",
+                    tuple(self.defaults)[3:],
+                ),
+            ):
+                ui.label(title).classes("subtle")
+                with ui.row().classes("w-full"):
+                    for key in keys:
+                        integer = key in {"trucks_per_center", "service_seconds"}
+                        self.controls[key] = ui.number(
+                            LABELS[key],
+                            value=self.defaults[key],
+                            min=1 if integer else 0,
+                            step=1 if integer else 0.001,
+                        ).classes("w-36")
+            ui.button("트럭·가중치 기본값 복원", on_click=self.reset).props(
+                "flat dense"
+            )
+
+    def reset(self):
+        for key, field in self.controls.items():
+            if field.enabled:
+                field.set_value(self.defaults[key])
+
+    def read(self):
+        values = {}
+        for key, field in self.controls.items():
+            value = field.value
+            if value is None:
+                raise ValueError(f"{LABELS[key]}을 입력하세요.")
+            if key in {"trucks_per_center", "service_seconds"}:
+                if not float(value).is_integer():
+                    raise ValueError(f"{LABELS[key]}은 정수로 입력하세요.")
+                value = int(value)
+            values[key] = value
+        return Experiment(**values)

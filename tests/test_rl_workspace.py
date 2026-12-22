@@ -1,0 +1,358 @@
+"""서울 E/F 관리의 입력 제한, 실행 슬롯, 진행률과 체크포인트 재개를 검사한다."""
+
+import asyncio
+from dataclasses import replace
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from threading import Event
+
+import pytest
+from nicegui import ui
+from nicegui.testing import user_simulation
+
+from ai_backend.ui import rl_training, rl_workspace
+from ai_backend.ui.rl_runs import RunRequest, list_runs
+from ai_backend.ui.training_job import TrainingJob
+
+DAY = date(2025, 2, 12)
+
+
+def test_period_and_resume_validation():
+    request = RunRequest("trial", "E", DAY, DAY + timedelta(days=1), 42, 288)
+    assert request.days == (DAY, DAY + timedelta(days=1))
+    for change in (
+        {"policy": "G"},
+        {"device": "other"},
+        {"seed": -1},
+        {"steps": 2.5},
+        {"budget": -1},
+        {"budget": 1.1},
+        {"completed": 288},
+        {"last": DAY - timedelta(days=1)},
+    ):
+        with pytest.raises(ValueError):
+            replace(request, **change)
+
+
+def test_dashboard_without_rl_group(tmp_path, monkeypatch):
+    from ai_backend.ui.dashboard import dashboard
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_workspace, "available", lambda: False)
+
+    def page():
+        dashboard(None, tmp_path / "datasets", tmp_path / "models")
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.tab, content="강화학습").click()
+            await user.should_see("이 PC에 저장된 정책이 없습니다.")
+            [start] = user.find(kind=ui.button, content="새 정책 학습").elements
+            assert not start.enabled
+            user.find(kind=ui.tab, content="시뮬레이션").click()
+            await user.should_see("하루 불러오기")
+
+    asyncio.run(check())
+
+
+def test_job_guard_failure_and_retry(monkeypatch, tmp_path):
+    slot = TrainingJob()
+    request = RunRequest("trial", "F", DAY, DAY, 42, 288)
+    gate = Event()
+
+    def train(root, config, report, stop):
+        assert root == tmp_path and config == request
+        gate.wait(timeout=5)
+        if not stop.is_set():
+            raise ValueError("서울 자료 누락")
+        report(saved=100)
+        raise rl_training._Paused
+
+    monkeypatch.setattr(rl_training, "train_region", train)
+
+    async def check():
+        async with user_simulation(lambda: ui.label("test")) as user:
+            await user.open("/")
+            task = slot.policy.start(slot, tmp_path, request)
+            assert slot.occupied and slot.policy.status.running
+            assert slot.policy.start(slot, tmp_path, request) is None
+            assert slot.start_task("other", lambda: asyncio.sleep(0)) is None
+            first = slot.policy.status.attempt_id
+            gate.set()
+            await task
+            assert "서울 자료 누락" in slot.policy.status.stage
+            retry = slot.policy.start(slot, tmp_path, request)
+            current = slot.policy.status.attempt_id
+            assert first != current
+            assert not slot.policy.request_stop(first)
+            assert not slot.policy.status.stopping
+            assert slot.policy.request_stop(current)
+            assert not slot.policy.request_stop(current)
+            await retry
+            assert slot.policy.status.saved == 100 and not slot.policy.status.running
+
+    asyncio.run(check())
+
+
+def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
+    slot = TrainingJob()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_workspace, "available", lambda: True)
+
+    def train(drive, request, report, stop):
+        report(
+            stage="행동 수집",
+            stations=100,
+            active=70,
+            missing=28,
+            reward=-1.25,
+            device_label="GPU · 테스트 장치",
+        )
+        if not stop.wait(timeout=10):
+            raise RuntimeError("중단 요청 누락")
+        raise rl_training._Paused
+
+    monkeypatch.setattr(rl_training, "train_region", train)
+
+    def page():
+        rl_workspace.rl_workspace(slot, lambda: tmp_path, lambda: True)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [policy] = user.find(kind=ui.toggle).elements
+            [device] = user.find(kind=ui.select, content="학습 장치").elements
+            assert device.value == "auto"
+            with user:
+                policy.set_value("F")
+                device.set_value("cuda")
+            start = user.find(kind=ui.button, content="새 정책 학습")
+            start.click()
+            await user.should_see("70 / 100곳", retries=50)
+            await user.should_see("28.0%")
+            await user.should_see("-1.25")
+            assert slot.policy.status.request.policy == "F"
+            assert slot.policy.status.request.device == "cuda" and not device.enabled
+            await user.should_see("학습 장치 · GPU · 테스트 장치")
+            assert slot.policy.status.request.budget == 30_000
+            assert not next(iter(start.elements)).enabled
+            user.find(kind=ui.button, content="저장 후 중단").click()
+            for _ in range(50):
+                if not slot.occupied:
+                    break
+                await asyncio.sleep(0.05)
+            assert slot.policy.status.stage == "저장 후 중단"
+
+    asyncio.run(check())
+
+
+def test_daejeon_job_remains_stoppable_after_drive_disconnect(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_workspace, "available", lambda: True)
+    slot = TrainingJob()
+    drive, region = tmp_path, "daejeon"
+
+    def train(root, request, report, stop):
+        report(stage="대전 자료 준비 완료", stations=20, active=17)
+        if not stop.wait(timeout=15):
+            raise RuntimeError("중단 요청 누락")
+        raise rl_training._Paused
+
+    monkeypatch.setattr(rl_training, "train_region", train)
+
+    def page():
+        refresh = rl_workspace.rl_workspace(
+            slot, lambda: drive, lambda: True, get_region_id=lambda: region
+        )
+        ui.button("목록 확인", on_click=refresh)
+
+    async def check():
+        nonlocal drive, region
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="목록 확인").click()
+            await user.should_see("대전 전역")
+            user.find(kind=ui.button, content="새 정책 학습").click()
+            await user.should_see("17 / 20곳", retries=40)
+            drive, region = None, "seoul"
+            await user.should_see("서울 전역", retries=40)
+            await user.should_not_see("17 / 20곳")
+            await user.should_see("이 PC에서 학습 중 · 대전 · E")
+            [start] = user.find(kind=ui.button, content="새 정책 학습").elements
+            assert not start.enabled
+            user.find(kind=ui.button, content="저장 후 중단").click()
+            for _ in range(60):
+                if not slot.occupied:
+                    break
+                await asyncio.sleep(0.05)
+            assert not slot.occupied
+            assert slot.policy.status.stage == "저장 후 중단"
+
+    asyncio.run(check())
+
+
+def test_region_change_clears_last_policy_metrics(tmp_path, monkeypatch):
+    from ai_backend.rebalancing import regions
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(
+        regions._REGIONS,
+        "daejeon",
+        regions.Region("daejeon", "대전", "test", 1, lambda: None),
+    )
+    slot = TrainingJob()
+    slot.policy._status = rl_training.Status(
+        RunRequest("trial", "E", DAY, DAY, 42, 288),
+        running=False,
+        stations=20,
+        active=17,
+        device_label="CPU",
+    )
+    area = "seoul"
+
+    def page():
+        refresh = rl_workspace.rl_workspace(
+            slot, lambda: tmp_path, lambda: True, get_region_id=lambda: area
+        )
+        ui.button("목록 확인", on_click=refresh)
+
+    async def check():
+        nonlocal area
+        async with user_simulation(page) as user:
+            await user.open("/")
+            user.find(kind=ui.button, content="목록 확인").click()
+            await user.should_see("서울 전역")
+            await user.should_see("17 / 20곳")
+            await user.should_see("학습 장치 · CPU")
+            [device] = user.find(kind=ui.select, content="학습 장치").elements
+            with user:
+                device.set_value("cpu")
+            area = "daejeon"
+            await user.should_see("대전 전역", retries=40)
+            await user.should_not_see("17 / 20곳")
+            await user.should_see("실행 대기")
+            await user.should_not_see("학습 장치 · CPU")
+            assert device.value == "auto"
+            area = "seoul"
+            await user.should_see("서울 전역", retries=40)
+            assert device.value == "cpu"
+
+    asyncio.run(check())
+
+
+def test_cuda_failure_precedes_drive_access(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        rl_training, "_prepare", lambda *args: pytest.fail("입력을 읽음")
+    )
+    request = RunRequest("trial", "E", DAY, DAY, 42, 2, device="cuda")
+    with pytest.raises(RuntimeError, match="rl-cuda"):
+        rl_training.train_region(tmp_path, request, lambda **kw: None, Event())
+
+
+def _tiny_inputs(drive, days, report, region, inputs, store):
+    from ai_backend.rebalancing.adapters.seoul import SeoulDay
+    from ai_backend.rebalancing.contracts import (
+        CenterState,
+        Demand,
+        NetworkSnapshot,
+        StationForecast,
+        StationState,
+        Usage,
+    )
+    from ai_backend.rebalancing.evaluation.dispatch import TRUCK_CAPACITY
+    from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+    start = datetime.combine(DAY, datetime.min.time(), timezone(timedelta(hours=9)))
+    station = StationState(
+        "A",
+        "C",
+        20,
+        5,
+        True,
+        pending_delivery=0,
+        pending_pickup=0,
+        usage_history=(Usage(0, 0),) * 6,
+    )
+    snapshot = NetworkSnapshot(
+        start,
+        (station, replace(station, station_no="B", inventory=None)),
+        (CenterState("C", 1, 0, 0, TRUCK_CAPACITY, 0, 0),),
+    )
+    data = SeoulDay(
+        "2025-02",
+        snapshot,
+        {"A": (37.5, 127.0), "B": (37.501, 127.0)},
+        (),
+        (),
+        frozenset(),
+        {},
+        {},
+        0,
+        (),
+    )
+    zero = Demand(0, 0)
+    store.add(DAY, data, FixedDemandPredictor(StationForecast(zero, zero, zero)))
+
+
+@pytest.mark.parametrize("policy", ["E", "F"])
+def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing import mileage_training
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_training, "_inputs", _tiny_inputs)
+    settings = mileage_training.PPOSettings(rollout_steps=2, batch_size=2, epochs=1)
+    monkeypatch.setattr(mileage_training, "PPOSettings", lambda **kwargs: settings)
+    budget = 0 if policy == "E" else 150
+    from ai_backend.rebalancing.experiment_settings import Experiment
+
+    exp = Experiment(trucks_per_center=2, speed_kmh=17, service_seconds=40, failures=7)
+    request = RunRequest(
+        "trial", policy, DAY, DAY, 42, 4, budget=budget, intercept=-0.5, experiment=exp
+    )
+    log = []
+
+    def report(**row):
+        log.append(row)
+
+    stop = Event()
+    stop.set()
+    with pytest.raises(rl_training._Paused):
+        rl_training.train_region(tmp_path, request, report, stop)
+    [saved], errors = list_runs()
+    assert saved.steps == 2 and not errors
+    assert any(row.get("device_label") == saved.device_label for row in log)
+    assert saved.request(4, device="cuda").device == "cuda"
+    assert saved.request(4).experiment == exp and saved.request(4).intercept == -0.5
+    assert saved.spec["rewards"]["failures"] == 7
+    assert saved.budget == saved.request(4).budget == budget
+    assert log[-2]["remaining"] == budget
+    assert saved.spec["inputs"]["days"][str(DAY)]["limits"]["show_available"]
+    with pytest.raises(ValueError, match="저장 단계"):
+        rl_training.train_region(
+            tmp_path, replace(saved.request(4), budget=300), report, stop
+        )
+    assert saved.policy == policy and saved.days == [str(DAY)]
+    assert log[-1]["mean_reward"] == pytest.approx(saved.reward(saved.updates[-1]))
+    assert log[-2]["stations"] == 2 and log[-2]["missing"] == 1
+    assert log[-2]["active"] == 1
+    assert log[-1]["saved"] == 2
+    stop.clear()
+    log.clear()
+    rl_training.train_region(tmp_path, saved.request(4, device="cpu"), report, stop)
+    assert any(row.get("device_label") == "CPU" for row in log)
+    assert [x["collected"] for x in log if "collected" in x] == [2, 2, 3, 4]
+    assert log[-1]["saved"] == 4
+    with pytest.raises(ValueError, match="목록"):
+        rl_training.train_region(tmp_path, saved.request(4), report, stop)
+    root = Path("data/rebalancing_runs/trial")
+    (root / ".pending-x").mkdir()
+    [latest], errors = list_runs()
+    assert latest.steps == 4 and len(latest.updates) == 2 and not errors
+    (root / "step-000000004/manifest.json").write_bytes(b"broken")
+    assert list_runs()[0] == [] and "체크섬" in list_runs()[1][0]

@@ -1,0 +1,9 @@
+**
+!pyproject.toml
+!uv.lock
+!src/
+!src/ai_backend/
+!src/ai_backend/**/*.py
+!src/ai_backend/**/*.toml
+!src/ai_backend/**/*.json
+!src/ai_backend/**/*.csv

@@ -28,7 +28,13 @@ from ai_backend.features.drive_catalog import read_catalog, read_definitions
 from ai_backend.features.local_data import LOCAL_NOTICE, local_profile
 from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
 from ai_backend.features.monthly_quality import read_quality, read_report
-from ai_backend.features.regions import DAEJEON, SEOUL, region_options, regional_output
+from ai_backend.features.regions import (
+    DAEJEON,
+    SEOUL,
+    platform_region_options,
+    region_options,
+    regional_output,
+)
 from ai_backend.features.registry import (
     DAEJEON_PROFILE_BASIS,
     DAEJEON_PROFILE_WINDOWS,
@@ -962,7 +968,9 @@ def dataset_workspace(
                 wanted = running_region
             elif state:
                 wanted = state.string("region", wanted)
-        if wanted != selected_region:
+        options = platform_region_options()
+        target = wanted if wanted in options else SEOUL
+        if target != selected_region:
             entries = []
             table.clear()
             input_box.clear()
@@ -971,7 +979,7 @@ def dataset_workspace(
             build_status.set_visibility(False)
             # 첫 조회 전의 None은 기존 Drive가 해제됐다는 뜻이 아니다.
             if ready:
-                on_source_changed(connected_root, wanted, None)
+                on_source_changed(connected_root, target, None)
         value = (drive_field.value or "").strip().strip('"')
         refresh.disable()
         region_field.disable()
@@ -983,8 +991,12 @@ def dataset_workspace(
         try:
             try:
                 candidate = await run.io_bound(Path(value).expanduser().resolve) if value else None
-                options = await run.io_bound(region_options, candidate)
-                target = wanted if wanted in options else SEOUL
+                if candidate is not None and target not in await run.io_bound(
+                    region_options, candidate
+                ):
+                    raise ValueError(
+                        f"Drive에서 {options[target]} 지역 폴더를 확인할 수 없습니다. 로컬 기록만 표시합니다."
+                    )
                 definitions = await run.io_bound(read_definitions, candidate, target)
                 scanned = await run.io_bound(
                     list_datasets,
@@ -1016,7 +1028,7 @@ def dataset_workspace(
                     return
                 logger.warning("Drive 목록 조회 실패 (%s)", type(exc).__name__)
                 scanned = await run.io_bound(
-                    list_datasets, None, output_dir, **horizon_args()
+                    list_datasets, None, output_dir, region=target, **horizon_args()
                 )
                 if request != reload_request:
                     return
@@ -1024,9 +1036,7 @@ def dataset_workspace(
                 rental_counts = None
                 recipes = {}
                 recipe_paths = {}
-                catalog = read_catalog(None, SEOUL)
-                options = region_options(None)
-                target = SEOUL
+                catalog = read_catalog(None, target)
                 connection_text.set_text(str(exc))
             else:
                 if request != reload_request:
@@ -1401,8 +1411,10 @@ def dataset_workspace(
     def snapshot():
         if not ready or not refresh.enabled:
             return None
-        if path_unknown or (not connected_root and drive_field.value):
-            return {}  # 조회 실패 후에도 Drive 외의 입력은 저장한다.
-        return {"region": selected_region, "month": month_field.value, "drive": str(connected_root or "")}
+        # 조회에 실패하면 마지막으로 확인한 Drive 경로만 보존한다.
+        values = {"region": selected_region, "month": month_field.value}
+        if not path_unknown and (connected_root or not drive_field.value):
+            values["drive"] = str(connected_root or "")
+        return values
 
     return snapshot
