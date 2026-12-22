@@ -146,6 +146,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         at = engine.snapshot.at
         if at.date() != day or at.hour or at.minute:
             raise ValueError("선택한 날짜의 한국 시간 자정부터 시작해야 합니다.")
+        self.dispatch_history = engine.track_dispatch()
         city = self._observe(engine)
         self._engine, self._city = engine, city
         self._day, self._episode_seed = day, episode_seed

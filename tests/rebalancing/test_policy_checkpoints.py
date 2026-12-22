@@ -57,6 +57,7 @@ def environment(
     holidays=(DAY,),
     rider=None,
     history=None,
+    routed=False,
 ):
     def build(day, seed):
         at = datetime.combine(day, datetime.min.time(), timezone(timedelta(hours=9)))
@@ -74,10 +75,32 @@ def environment(
         snapshot = NetworkSnapshot(
             at, (station, other), tuple(CenterState(i, 0, 0, 0, 0) for i in ("C", "D"))
         )
+        fleet = None
+        if routed:
+            from ai_backend.rebalancing.fieldops.routing import RoutingSettings, Truck
+            from ai_backend.rebalancing.fieldops.vehicles import VehicleFleet
+
+            base = (37.55, 127.0)
+            snapshot = replace(
+                snapshot,
+                centers=(
+                    CenterState("C", 1, 8, 0, 7, 0, 0),
+                    CenterState("D", 0, 0, 0, 0, 0, 0),
+                ),
+            )
+            fleet = VehicleFleet(
+                [Truck("T", "C", base, 8)],
+                {"C": base, "D": base},
+                {"A": base, "B": base},
+                RoutingSettings(
+                    split=1, service_seconds=360, full_ms=1500, partial_ms=1500
+                ),
+            )
         zero = Demand(0, 0)
         return SimulationEngine(
             snapshot,
             [Trip("t", at, at + timedelta(minutes=5), "A", "B")],
+            vehicles=fleet,
             mileage_seed=seed,
             rider_ids={"t": rider} if rider is not None else None,
             predictor=FixedDemandPredictor(StationForecast(zero, zero, zero)),
@@ -334,3 +357,59 @@ def test_restored_policy_ignores_new_station_without_removing_it_from_evaluation
                 snapshot=replace(obs.snapshot, centers=(*obs.snapshot.centers, extra)),
             )
         )
+
+
+def test_checkpoint_replays_saved_vehicle_decisions_even_if_solver_times_out(
+    run, monkeypatch
+):
+    from ai_backend.rebalancing.fieldops import vehicles
+
+    def routed():
+        return environment(routed=True, limit=6)
+
+    args = {"settings": SETTINGS, "seed": 17, "checkpoint": run}
+    first = routed()
+    train_mileage(first, steps=3, **args)
+    history = first.dispatch_history.records
+    assert any(row["routes"].get("T") for row in history)
+    calls = []
+
+    def timeout(*args):
+        calls.append(args[6])
+        raise TimeoutError
+
+    monkeypatch.setattr(vehicles, "solve", timeout)
+    restored = routed()
+    train_mileage(restored, steps=3, resume=True, **args)
+    assert not calls
+    assert restored.dispatch_history.records == history
+    np.testing.assert_array_equal(first.current.joined(), restored.current.joined())
+
+    # 복원한 구간을 지나면 새 배차를 계산하며, 대체 경로도 다음 체크포인트에 남긴다.
+    continued = routed()
+    train_mileage(continued, steps=4, resume=True, **args)
+    assert len(calls) == 1 and calls[0].minute == 30
+    assert any(row["status"] == "timeout" for row in continued.dispatch_history.records)
+    calls.clear()
+    again = routed()
+    train_mileage(again, steps=4, resume=True, **args)
+    assert (
+        not calls
+        and continued.dispatch_history.records == again.dispatch_history.records
+    )
+
+
+def test_dispatch_replay_rejects_incomplete_or_mismatched_history():
+    from ai_backend.rebalancing.engine.dispatch_history import DispatchHistory
+
+    env = environment(routed=True)
+    env.reset(seed=12)
+    at = env.current.at
+    trace = DispatchHistory()
+    with pytest.raises(ValueError, match="부족"), trace.replay([]):
+        trace.next_saved(at, "C", True)
+    row = {"at": at.isoformat(), "center": "C", "full": True}
+    with pytest.raises(ValueError, match="센터"), trace.replay([row]):
+        trace.next_saved(at, "D", True)
+    with pytest.raises(ValueError, match="남았"), trace.replay([row]):
+        pass

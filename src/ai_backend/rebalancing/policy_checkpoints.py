@@ -198,6 +198,7 @@ class CheckpointRun:
                     "optimizer": optimizer.state_dict(),
                     "rng": rng.get_state(),
                     "actions": torch.from_numpy(np.asarray(prefix, dtype=np.uint8)),
+                    "dispatch": env.dispatch_history.records if prefix else [],
                 },
                 stage / "resume.pt",
             )
@@ -240,10 +241,13 @@ class CheckpointRun:
         env.np_random.bit_generator.state = manifest["episode_rng"]
         if steps > manifest["steps"] or prefix:
             env.reset()
-        for action in prefix:
-            _, _, done, truncated, info = env.step(action.astype(np.int64))
-            if done or truncated or info["blocked_actions"]:
-                raise ValueError("재개 시 기존 행동을 재현할 수 없습니다.")
+        if prefix:
+            # 시드로 복원되지 않는 시간 제한 배차는 저장한 결정으로만 재생한다.
+            with env.dispatch_history.replay(saved.get("dispatch", [])):
+                for action in prefix:
+                    _, _, done, truncated, info = env.step(action.astype(np.int64))
+                    if done or truncated or info["blocked_actions"]:
+                        raise ValueError("재개 시 기존 행동을 재현할 수 없습니다.")
         if prefix and _observation(env) != manifest["observation_sha256"]:
             raise ValueError("재개 시 관측 또는 행동 마스크가 달라졌습니다.")
         return prefix, manifest["updates"]

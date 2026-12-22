@@ -8,6 +8,7 @@ from time import perf_counter
 from ..contracts import PolicyDecision, TruckTask
 from ..contracts.state import PendingWork
 from ..engine import EventResult, Outcome, TruckCompletion
+from ..engine.dispatch_history import DispatchHistory
 from ..engine.events import EventQueue
 from ..engine.network import Interval
 from .goals import TruckGoal
@@ -54,6 +55,26 @@ def _task(truck: Truck, visit: Visit) -> TruckTask:
     )
 
 
+def _replay_routes(saved, available, previous, pending):
+    """수량과 센터는 이번 입력에서 재계산한 방문을 사용하고 배정 순서만 복원한다."""
+    if saved.keys() != previous.keys():
+        raise ValueError("재개 시 배차 차량 목록이 달라졌습니다.")
+    candidates_by_id = {v.visit_id: v for v in pending}
+    for visits in previous.values():
+        candidates_by_id.update((v.visit_id, v) for v in visits)
+    routes = {}
+    for truck in available:
+        key = truck.truck_id
+        try:
+            route = tuple(candidates_by_id.pop(visit_id) for visit_id in saved[key])
+        except KeyError as exc:
+            raise ValueError("저장된 배차 방문이 누락되거나 중복됐습니다.") from exc
+        if route != feasible_prefix(truck, route):
+            raise ValueError("저장된 방문과 현재 차량 적재량이 맞지 않습니다.")
+        routes[key] = route
+    return routes
+
+
 class VehicleFleet:
     """실행 하나에만 연결한다. 차량별 이전 노선과 미완료 작업을 다음 결정까지 유지한다."""
 
@@ -94,6 +115,7 @@ class VehicleFleet:
             damaged_collected=0,
             damaged_unloaded=0,
         )
+        self.dispatch_history: DispatchHistory | None = None
         self.reports: list[CenterReport] = []
         self.events: list[VehicleEvent] = []
         self._unloads = []
@@ -231,8 +253,13 @@ class VehicleFleet:
         required = sum(units(v) for v in retained.values()) + sum(
             i.add_delivery + i.add_pickup + i.add_damaged for i in items
         )
+        history = self.dispatch_history
+        saved = history.next_saved(at, center, full) if history is not None else None
         status = "ok"
-        if not available:
+        if saved is not None:
+            routes = _replay_routes(saved["routes"], available, previous, pending)
+            status = saved["status"]
+        elif not available:
             routes = {}
             status = "no_vehicle" if required else "idle"
         else:
@@ -264,6 +291,9 @@ class VehicleFleet:
                     for t in available
                 }
 
+        if history is not None and saved is None:
+            # 타임아웃 시 채택한 기존 경로도 실제로 사용한 결정이다.
+            history.record(at, center, full, status, routes)
         changed = 0
         assigned = 0
         preserved = False
