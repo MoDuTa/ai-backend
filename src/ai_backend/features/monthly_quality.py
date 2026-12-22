@@ -140,6 +140,33 @@ def inspect_quality(
     }
 
 
+def feature_coverage(db, path, schema):
+    """행 누락과 개별 값 누락을 구별한다. 묶음 건수는 값이 하나라도 있는 행이다."""
+    from ai_backend.features.unified import digest
+
+    groups = {k: v for k, v in schema["groups"].items() if k != "stations"}
+    columns = [name for names in groups.values() for name in names]
+    counts = [f"count({quote_column(name)})" for name in columns]
+    for names in groups.values():
+        condition = " OR ".join(f"{quote_column(n)} IS NOT NULL" for n in names)
+        counts.append(f"count(*) FILTER (WHERE {condition})")
+    days = db.execute(
+        f"SELECT prediction_at_kst::DATE, count(*), {', '.join(counts)} "
+        "FROM read_parquet(?) GROUP BY 1 ORDER BY 1", [str(path)]
+    ).fetchall()
+    def summarize(i):
+        return {
+            "valid": sum(row[i] for row in days),
+            "missing_days": [row[0].isoformat() for row in days if not row[i]],
+            "partial_days": [row[0].isoformat() for row in days if 0 < row[i] < row[1]],
+        }
+    return {
+        "schema_id": digest(schema),
+        "column_coverage": {n: summarize(i) for i, n in enumerate(columns, 2)},
+        "group_coverage": {k: summarize(i) for i, k in enumerate(groups, 2 + len(columns))},
+    }
+
+
 def read_report_strict(path: Path | CheckedFile) -> dict:
     """유효한 빈 객체와 읽기·파싱 실패를 구분해야 하는 호출에 사용한다."""
     report = json.loads(path.read_text(encoding="utf-8"))

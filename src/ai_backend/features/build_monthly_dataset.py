@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 
 from ai_backend.core import settings as storage_settings
 from ai_backend.duckdb_config import monthly_config
-from ai_backend.features import daejeon_monthly, local_data
+from ai_backend.features import daejeon_monthly, local_data, unified
 from ai_backend.features.custom_features import stage_custom_feature
 from ai_backend.features.daejeon_periods import split
 from ai_backend.features.data_versions import (
@@ -313,7 +313,7 @@ def write_features(
     bound_pairs = 1 + len(neighbors) + len(nd_groups) + int(use_t4 and not nd_groups)
     try:
         write_station_batches(
-            db, output, stations, query,
+            db, output, stations, unified.project(query, inputs.unified_schema, selected),
             lambda lo, hi: query_params + [lo, hi] * bound_pairs,
             batch_progress=batch_progress,
         )
@@ -339,6 +339,7 @@ def build_monthly_dataset(
     region: str = SEOUL,
     target_policy: str | None = None,
     expected_catalog: str | None = None,
+    unified_revision: int | None = None,
     expected_station_identity: bool | None = None,
     target_mode: str | None = None,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
@@ -359,12 +360,13 @@ def build_monthly_dataset(
     policy = target_policy or "A"
     if daejeon and include_estimated_zeros:
         raise ValueError("대전의 기본값은 기록 기반 정답입니다. 추정 0건은 --target-policy B 또는 C로 선택하세요.")
-    legacy = features is None and not daejeon
+    common = unified_revision is not None
+    legacy = features is None and not daejeon and not common
     requested = DEFAULT_FEATURES if legacy else (features or ())
     inputs = find_month_inputs(
         drive,
         month,
-        custom_keys=requested,
+        custom_keys=None if common else requested, strict=common,
         region=region,
         check_status=include_estimated_zeros,
         horizon=horizon,
@@ -375,12 +377,19 @@ def build_monthly_dataset(
     ):
         raise ValueError("대전 내부 ID 적용 여부가 실행 계획과 다릅니다.")
     output_dir = horizon.dataset_root(output_dir)
-    selected = inputs.select_features(requested, legacy=legacy)
+    if common:
+        requested = unified.groups_for(region, inputs.custom)
+        if features is not None and tuple(features) != requested:
+            raise ValueError("공통 학습셋의 피처 정의가 변경됐습니다. 다시 확인하세요.")
+        schema = unified.schema_for(region, inputs.custom, "station_identity" in inputs.files,
+                                    policy, include_estimated_zeros, horizon.max_minutes)
+        inputs = replace(inputs, unified_schema=schema)
+    selected = inputs.select_features(requested, legacy=legacy, unified=common)
     parent = regional_output(output_dir, region)
     # 기본 호출도 같은 기상 정책 경로에 쓴다. 강수형태 자료가 없는 달에도
     # 기본 스키마는 NULL 열을 포함하므로 명시적으로 강수형태를 뺀 조합과 구분한다.
-    groups = DEFAULT_FEATURES if legacy else selected
-    parent /= feature_profile(
+    groups = requested if common else DEFAULT_FEATURES if legacy else selected
+    parent /= unified.profile_name(schema, unified_revision) if common else feature_profile(
         groups, include_estimated_zeros=include_estimated_zeros,
         region=region, station_identity=daejeon and "station_identity" in inputs.files,
         target_policy=policy,
@@ -442,6 +451,8 @@ def build_monthly_dataset(
         for key in selected
         if key == "srtm_elevation" or key in inputs.custom
     )
+    if common:
+        local_only = local_only or srtm_local_only(used)
     source_hashes = {s["path"]: s["sha256"] for s in sources}
     comparable = comparable_sources(source_hashes)
     validate_status_sources(status_files, source_hashes)
@@ -475,6 +486,22 @@ def build_monthly_dataset(
         sdot_pending.exists() or file_versions(sdot) != sdot_versions
     ):
         raise ValueError("S-DoT 입력 확인 중 파일이 변경됐습니다. 다시 실행하세요.")
+
+    def check_inputs():
+        if file_versions(used) != initial_versions or (
+            sdot_pending is not None and sdot_pending.exists()
+        ):
+            raise ValueError(
+                "학습셋 생성 중 입력 파일이 변경됐습니다. 다시 실행하세요."
+            )
+
+    if common and unified_revision > 1:
+        check_inputs()
+        reused = unified.reuse_previous(destination, schema, unified_revision, sources,
+            [key for key in groups if key not in selected], catalog.digest, local_only, check_inputs)
+        if reused:
+            report(BuildStage.SAVE)
+            return reused
     report(BuildStage.FEATURES)
     with TemporaryDirectory(prefix="moduta-month-", dir=scratch_root()) as temp:
         scratch = Path(temp)
@@ -554,6 +581,10 @@ def build_monthly_dataset(
             quality = inspect_quality(
                 db, feature_path, targets, inputs.start, inputs.end, horizon=horizon
             )
+            if common:
+                unified.validate_fields(feature_path, schema)
+                from ai_backend.features.monthly_quality import feature_coverage
+                quality.update(feature_coverage(db, feature_path, schema))
             neighbors = tuple(key for key in selected if key in NEIGHBOR_GROUPS)
             if neighbors:
                 quality["neighbor_coverage"] = neighbor_coverage(db, neighbors)
@@ -563,7 +594,7 @@ def build_monthly_dataset(
                     nd_coverage(db, feature_path, nd_groups)
                 )
             for key in selected:
-                if (recipe := inputs.custom.get(key)) and all(
+                if not common and (recipe := inputs.custom.get(key)) and all(
                     quality["feature_missing"][column]["count"] == feature_count
                     for column in recipe.output_columns
                 ):
@@ -587,12 +618,7 @@ def build_monthly_dataset(
                 raise ValueError(
                     "10분 집계 또는 운영·수집 근거가 바뀌었습니다. 직전 이용량을 다시 정제하세요."
                 )
-        if file_versions(used) != initial_versions or (
-            sdot_pending is not None and sdot_pending.exists()
-        ):
-            raise ValueError(
-                "학습셋 생성 중 입력 파일이 변경됐습니다. 다시 실행하세요."
-            )
+        check_inputs()
         dataset_id = dataset_checksum((feature_path, targets))
         report(BuildStage.SAVE)
         metadata = {
@@ -635,10 +661,13 @@ def build_monthly_dataset(
                     **json.loads(recipe.content),
                     "output_columns": recipe.output_columns,
                 }
-                for key in selected
+                for key in groups
                 if (recipe := inputs.custom.get(key))
             },
         }
+        if common:
+            metadata.update(region=region, unified_schema=schema, schema_id=unified.digest(schema),
+                            revision=unified_revision)
         if not daejeon:
             metadata.update(seoul_source_metadata(source_hashes))
         if weather_info:
@@ -675,6 +704,8 @@ def build_monthly_dataset(
         quality_path.write_text(
             json.dumps(quality, ensure_ascii=False, indent=2), encoding="utf-8"
         )
+        if common:
+            metadata["quality_sha256"] = checksum(quality_path)
         manifest = scratch / "manifest.json"
         manifest.write_text(
             json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -694,6 +725,7 @@ def main() -> None:
     parser.add_argument("--drive-root", required=True, type=Path)
     parser.add_argument("--output-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument("--month", required=True)
+    parser.add_argument("--unified-revision", type=int, help="월별 공통 학습셋 판본 번호")
     parser.add_argument(
         "--max-minutes",
         type=int,
@@ -711,6 +743,8 @@ def main() -> None:
         "--features", nargs="*", help="기본 피처 이름 또는 등록된 custom_ ID"
     )
     args = parser.parse_args()
+    if args.unified_revision is not None and args.features is not None:
+        parser.error("공통 학습셋 모드에서 --features를 함께 지정할 수 없습니다.")
     selected = tuple(args.features) if args.features is not None else None
     try:
         features, targets = build_monthly_dataset(
@@ -718,6 +752,7 @@ def main() -> None:
             args.output_dir,
             args.month,
             selected,
+            unified_revision=args.unified_revision,
             include_estimated_zeros=args.include_estimated_zeros,
             target_policy=args.target_policy,
             region=args.region,

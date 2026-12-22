@@ -6,8 +6,9 @@ from pathlib import Path, PurePosixPath
 
 import pyarrow.parquet as pq
 
-from ai_backend.features import local_data
+from ai_backend.features import local_data, unified
 from ai_backend.features.build_monthly_dataset import BuildStage, build_monthly_dataset
+from ai_backend.features.custom_features import load_custom_features
 from ai_backend.features.daejeon_monthly import (
     source_path,
     target_path,
@@ -75,6 +76,9 @@ def _receipt_extended(inputs: MonthInputs, paths: tuple[Path, ...], prior: objec
 def verified_dataset_id(folder: Path, manifest: dict) -> str:
     """정책 검사를 마친 월과 구버전 게시 재시도에서 동일하게 파일 무결성을 확인한다."""
     month = folder.name
+    if manifest.get("unified_schema") or folder.parent.name.startswith(unified.PREFIX):
+        unified.read_coverage(folder, manifest)
+        unified.validate_fields(folder / "features.parquet", manifest["unified_schema"])
     quality = read_quality(folder / "quality.json", preserve_io=True)
     files = (folder / "features.parquet", folder / "targets.parquet")
     if not quality or not all(path.is_file() for path in files):
@@ -109,6 +113,7 @@ class MonthlyPipeline:
     target_policy: str | None = None
     station_identity: bool | None = None
     horizon: PredictionHorizon = DEFAULT_HORIZON
+    unified_revision: int | None = None
 
     def __post_init__(self) -> None:
         if self.region not in (SEOUL, DAEJEON):
@@ -135,8 +140,20 @@ class MonthlyPipeline:
                     "대전은 정제된 입력이 필요합니다. 자동 정제를 해제하세요."
                 )
 
+        if self.unified_revision is not None:
+            custom = load_custom_features(self.drive, strict_io=True) if self.region == SEOUL else {}
+            groups = unified.groups_for(self.region, custom)
+            if self.features and self.features != groups:
+                raise ValueError("공통 피처 정의가 달라졌습니다. 다시 확인하세요.")
+            object.__setattr__(self, "features", groups)
+            schema = unified.schema_for(self.region, custom, self.station_identity,
+                self.target_policy or "A", self.include_estimated_zeros, self.horizon.max_minutes)
+            object.__setattr__(self, "_profile", unified.profile_name(schema, self.unified_revision))
+
     @property
     def profile(self) -> str:
+        if self.unified_revision is not None:
+            return self._profile
         return feature_profile(
             self.features,
             region=self.region,
@@ -187,12 +204,12 @@ class MonthlyPipeline:
             self.drive,
             month,
             horizon=self.horizon,
-            custom_keys=self.features,
+            custom_keys=self.features, strict=self.unified_revision is not None,
             region=self.region,
             check_status=self.include_estimated_zeros,
             target_mode=self._target_mode(month, manifest),
         )
-        inputs.select_features(self.features)
+        inputs.select_features(self.features, unified=self.unified_revision is not None)
         if self.region == DAEJEON:
             if self.station_identity != ("station_identity" in inputs.files):
                 raise ValueError(
@@ -209,9 +226,15 @@ class MonthlyPipeline:
     def prepare(self, month: str) -> list[str]:
         """지역별로 필요한 전처리만 수행한 뒤 생성에 쓸 입력을 확인한다."""
         created = []
-        if self.region == SEOUL:
+        if self.region == SEOUL and (self.unified_revision is None or (self.prepare_missing and not self.folder(month).exists())):
+            features = self.features
+            if self.unified_revision is not None:
+                from ai_backend.flows.monthly_selection import Period, inspect_month
+                period = Period(self.drive, self.region, self.horizon, (month,), (), True,
+                                self.include_estimated_zeros, None)
+                features = tuple(inspect_month(period, month).automatic - {"rentals"})
             created = prepare_seoul_inputs(
-                self.drive, month, self.features, prepare_missing=self.prepare_missing
+                self.drive, month, features, prepare_missing=self.prepare_missing
             )
         inputs = self._inputs(month)
         if self.region == DAEJEON and self.target_policy in ("B", "C"):
@@ -236,9 +259,13 @@ class MonthlyPipeline:
             manifest.get("feature_groups", ())
         ) != set(self.features):
             raise ValueError(f"{month} 기존 학습셋의 월 또는 피처 조합이 다릅니다.")
+        unified.validate_manifest(manifest, self.profile)
+        active = set(self.features)
+        if self.unified_revision is not None:
+            active.difference_update(manifest["missing_optional_groups"])
         if self.region == DAEJEON:
             basis = daejeon_policy.BASES[self.target_policy or "A"]
-            if not set(DAEJEON_PROFILE).isdisjoint(self.features):
+            if not set(DAEJEON_PROFILE).isdisjoint(active):
                 profile = manifest.get("rental_profile")
                 if not isinstance(profile, dict) or profile.get("basis") != DAEJEON_PROFILE_BASIS:
                     raise ValueError(f"{month} 기존 대전 학습셋의 평소 이용량 B 기준이 다릅니다.")
@@ -260,20 +287,20 @@ class MonthlyPipeline:
                 f"{month} 기존 학습셋의 추정 0건 포함 여부가 요청과 다릅니다."
             )
         release = DAEJEON_PRESSURE_RELEASE if self.region == DAEJEON else PRESSURE_RELEASE
-        if self.region == SEOUL and set(GRID_GROUPS).intersection(self.features):
+        if self.region == SEOUL and set(GRID_GROUPS).intersection(active):
             fallback = manifest.get("weather_fallback")
             if not isinstance(fallback, dict) or fallback.get("policy") != WEATHER_POLICY:
                 raise ValueError(f"{month} 기존 학습셋의 인접 격자 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
         if (
             self.region == DAEJEON
-            and {"weather", "precipitation"}.intersection(self.features)
+            and {"weather", "precipitation"}.intersection(active)
             and (
                 manifest.get("weather_version") != DAEJEON_WEATHER_VERSION
                 or manifest.get("weather_lag_minutes") != WEATHER_LAG_MINUTES
             )
         ):
             raise ValueError(f"{month} 기존 대전 학습셋의 실황 보완본 또는 공개 시차가 다릅니다.")
-        if "pressure" in self.features and manifest.get("pressure_release") != release:
+        if "pressure" in active and manifest.get("pressure_release") != release:
             raise ValueError(
                 f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요."
             )
@@ -283,16 +310,19 @@ class MonthlyPipeline:
         self._check_manifest(month, manifest)
         drive = self.drive
         inputs = self._inputs(month, manifest)
+        selected = inputs.select_features(self.features, unified=self.unified_revision is not None)
+        if self.unified_revision is not None and set(self.features) - set(selected) != set(manifest["missing_optional_groups"]):
+            raise ValueError(f"{month} 선택 입력이 변경됐습니다. 새 판본을 생성하세요.")
         if self.region == SEOUL:
-            nd = nd_metadata(self.features, inputs.files)
+            nd = nd_metadata(selected, inputs.files)
             if nd and manifest.get("neighbor_nd") != nd:
                 raise ValueError(f"{month} 기존 학습셋의 N-D 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
-            if "usual_pf" in self.features and manifest.get("usual_pf") != pf_metadata(
+            if "usual_pf" in selected and manifest.get("usual_pf") != pf_metadata(
                 inputs.files["usual_pf"], inputs.start
             ):
                 raise ValueError(f"{month} 기존 학습셋의 P-F 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
         paths = inputs.dataset_source_paths(
-            self.features, include_estimated_zeros=self.include_estimated_zeros
+            selected, include_estimated_zeros=self.include_estimated_zeros
         )
         extra = ()
         if self.region == DAEJEON and ((inputs.extended_targets and self.horizon.max_minutes == 120) or self.target_policy in ("B", "C")):
@@ -373,7 +403,7 @@ class MonthlyPipeline:
             target_policy=self.target_policy,
             progress=progress,
             batch_progress=batch_progress,
-            expected_catalog=expected_catalog,
+            expected_catalog=expected_catalog, unified_revision=self.unified_revision,
             expected_station_identity=self.station_identity,
             target_mode=(
                 self._target_mode(month, repair_manifest)
