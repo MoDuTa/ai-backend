@@ -401,7 +401,7 @@ uv run --locked pytest -q tests/test_workflow_queue.py tests/test_workflow_runne
 
 ## 검증과 인계
 
-- 코드 변경 시 관련 테스트를 실행합니다. 저장소 CI는 `uv run --no-sync ruff check .`, `uv build`, `uv run --no-sync pytest`를 사용합니다. 생성이나 학습 흐름을 검증할 때는 작은 기간이나 임시 데이터를 먼저 사용해 파일·행 수·지표를 확인합니다.
+- 코드 변경 시 관련 테스트를 실행합니다. 저장소 CI는 `uv run --no-sync ruff check .`, `uv build`, `uv run --no-sync pytest`를 사용합니다. [CI 설정](.github/workflows/ci.yml)에서 화면(ui)과 워크플로우(workflow) 테스트 파일을 분리하고 나머지는 기본 탐색(core)으로 실행합니다. 세 그룹이 모두 통과해야 `CI / quality`가 성공합니다. 지연은 각 그룹의 테스트 이름, 180초 경과 시 출력되는 호출 스택과 종료 시 소요 시간 목록에서 확인합니다. 생성이나 학습 흐름을 검증할 때는 작은 기간이나 임시 데이터를 먼저 사용해 파일·행 수·지표를 확인합니다.
 - 작업을 넘길 때 처리한 기간, 원본과 산출물 위치, 실행한 명령, 검증 결과, 누락 자료나 오류를 기록합니다. 일부 구간만 처리했다면 실제 완료 기간을 적습니다.
 - GitHub 이슈와 PR은 [모두타 협업 규칙](https://github.com/MoDuTa/.github/blob/main/CONTRIBUTING.md)에 맞춥니다. 작업 PR 대상은 `develop`이고, 제목은 Conventional Commits 형식을 사용합니다.
 
