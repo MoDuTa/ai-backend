@@ -15,6 +15,7 @@ from ai_backend.features.regions import (
     regional_output,
     training_region,
 )
+from ai_backend.flows.queue_stop import queue_database
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
@@ -53,14 +54,11 @@ _claim: ContextVar[tuple[WorkflowRecord, int] | None] = ContextVar(
 )
 
 
-def check_execution_order(job: WorkflowRecord, region: str) -> None:
+def check_execution_order(job: WorkflowRecord, region: str) -> int | None:
     """등록 잠금 안에서 대기열의 현재 실행권을 확인한다. 단독 실행은 DB를 만들지 않는다."""
-    root = job.root.parent.parent if training_region(region) == DAEJEON else job.root
-    if regional_output(root, region) != job.root:
-        raise ValueError("워크플로우 경로와 실행 지역이 다릅니다.")
-    database = artifact_path(root, "queue.sqlite3")
+    database = queue_database(job.root, region)
     if not database.exists():
-        return
+        return None
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
             active = db.execute(
@@ -71,13 +69,14 @@ def check_execution_order(job: WorkflowRecord, region: str) -> None:
     except sqlite3.Error as exc:
         raise ValueError("대기열 상태를 확인할 수 없어 실행을 중단했습니다.") from exc
     if active is None:
-        return
+        return None
     claim = _claim.get()
     if claim is None or claim[0] is not job or active != (claim[1], "running"):
         raise ValueError(
             "대기열에 등록된 워크플로우입니다. 대기열 실행을 사용하세요. "
             "직접 재개하려면 먼저 해당 대기 건을 취소하세요."
         )
+    return active[0]
 
 
 class InvalidQueueEntry(ValueError):
@@ -176,6 +175,8 @@ class WorkflowQueue:
             # 기존 미처리 실패를 보존한다. 정지 요청 후 실패한 건은 두 조건에 모두 해당한다.
             db.execute("CREATE TABLE IF NOT EXISTS recovered_failures (id INTEGER PRIMARY KEY)")
             db.execute("CREATE TABLE IF NOT EXISTS recovered_stops (id INTEGER PRIMARY KEY)")
+            # 실행 중인 정지 요청은 아직 사용자에게 전달할 종료 결과가 아니다.
+            db.execute("CREATE TABLE IF NOT EXISTS stop_requests (id INTEGER PRIMARY KEY)")
             # 실행 중 프로세스가 사라져도 당시의 첫 실패 중단 설정을 유지한다.
             db.execute("CREATE TABLE IF NOT EXISTS fail_fast (id INTEGER PRIMARY KEY)")
 
@@ -377,18 +378,8 @@ class WorkflowQueue:
         entry = QueueEntry(**row)
         job = self._job(entry.region, entry.workflow_id)
 
-        def still_current() -> bool:
-            # 시작 전에 끊긴 작업은 재등록해도 같은 차수를 쓸 수 있다.
-            # 상태 잠금을 얻은 뒤 최초로 조회한 등록 건이 맞는지 다시 확인한다.
-            with self._transaction(write=False) as db:
-                return db.execute(
-                    "SELECT 1 FROM queue WHERE id=? AND status='running' "
-                    "AND workflow_id=? AND region=? AND queued_attempt=?",
-                    (entry.id, entry.workflow_id, entry.region, entry.queued_attempt),
-                ).fetchone() is not None
-
         return job.request_stop(
-            attempt=entry.queued_attempt + 1, still_current=still_current
+            attempt=entry.queued_attempt + 1, expected_entry_id=entry.id
         )
 
     def _finish(

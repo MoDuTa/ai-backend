@@ -157,6 +157,35 @@ def test_safe_stop_does_not_advance_or_retry_without_request(queue, monkeypatch)
     assert first.read()["attempt"] == 2
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("source", ["web", "cli"])
+def test_stop_is_durable_before_json_update(queue, monkeypatch, region, source):
+    job = make_job(queue, region)
+    entry = queue.enqueue(job)
+    write = WorkflowRecord.write
+
+    def check_before_write(record, data):
+        if data["status"] == "stopping":
+            assert record.read()["status"] == "running"
+            with queue._transaction(write=False) as db:
+                assert db.execute("SELECT id FROM stop_requests").fetchone()[0] == entry.id
+            assert queue.pending_outcome() is None
+        write(record, data)
+
+    def flow(root, job_id):
+        assert job.read()["queue_entry_id"] == entry.id
+        if source == "cli":
+            assert queue.request_stop()
+        else:
+            assert WorkflowRecord(Path(root), job_id).request_stop(attempt=1)
+        job.boundary()
+
+    monkeypatch.setattr(WorkflowRecord, "write", check_before_write)
+    monkeypatch.setattr(training_pipeline, "training_workflow", flow)
+    result = run_queue(queue)
+    assert result.stop_confirmed and result.pending == (entry.id,)
+
+
 def test_busy_pc_rejects_before_claim(queue):
     row = queue.enqueue(make_job(queue))
     with local_job(), ThreadPoolExecutor() as pool, pytest.raises(FileExistsError):

@@ -981,7 +981,7 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
         stack.enter_context(output_lock(job.root / ".workflow.lock"))
         with registration_lock(job.root), job.state_lock():
             data = job.read()
-            check_execution_order(job, data["request"].get("region", SEOUL))
+            entry_id = check_execution_order(job, data["request"].get("region", SEOUL))
             if data["status"] == "completed":
                 return data["output"]
             stack.enter_context(job.execution_lock())
@@ -991,6 +991,7 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
                     "status": "running",
                     "attempt": data["attempt"] + 1,
                     "stop_requested": False,
+                    "queue_entry_id": entry_id,
                     "publishing": False,
                     "error": "",
                 }

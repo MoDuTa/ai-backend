@@ -3,7 +3,6 @@
 import json
 import os
 import re
-from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -20,6 +19,7 @@ from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.features.regions import DAEJEON, SEOUL, regional_output, training_region
 from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
 from ai_backend.flows.monthly_pipeline import MonthlyPipeline
+from ai_backend.flows.queue_stop import record_stop, stop_pending
 from ai_backend.local_job import WorkflowStopped
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.evaluation_context import FLOW_SCORING_VERSION
@@ -357,7 +357,7 @@ class WorkflowRecord:
     def complete(self, output: str | None) -> bool:
         with self.state_lock():
             data = self.read()
-            if data["status"] == "stopping":
+            if stop_pending(self.root, data):
                 return False
             self.write(
                 {**data, "status": "completed", "publishing": False, "output": output}
@@ -368,7 +368,7 @@ class WorkflowRecord:
         self,
         attempt: int | None = None,
         *,
-        still_current: Callable[[], bool] | None = None,
+        expected_entry_id: int | None = None,
     ) -> bool:
         with self.state_lock():
             data = self.read()
@@ -377,7 +377,7 @@ class WorkflowRecord:
                 or data.get("publishing")
                 or (attempt is not None and data["attempt"] != attempt)
                 or not self.active()
-                or (still_current is not None and not still_current())
+                or not record_stop(self.root, data, expected_entry_id)
             ):
                 return False
             self.write({**data, "status": "stopping"})
@@ -386,12 +386,12 @@ class WorkflowRecord:
     def begin_publish(self) -> None:
         with self.state_lock():
             data = self.read()
-            if data["status"] == "stopping":
+            if stop_pending(self.root, data):
                 raise WorkflowStopped("안전 정지 요청")
             self.write({**data, "publishing": True})
 
     def stopping(self) -> bool:
-        return self.read()["status"] == "stopping"
+        return stop_pending(self.root, self.read())
 
     def boundary(self) -> None:
         if self.stopping():
