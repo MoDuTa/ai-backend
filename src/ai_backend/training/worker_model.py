@@ -91,6 +91,8 @@ def publish(
     model = read_model_run(folder, "Worker")
     if (
         not spec
+        # 원격 요청은 전체 열 학습만 지원하므로 다른 작업의 선택 모델을 게시하지 않는다.
+        or model.training_features is not None
         or model.algorithm != spec.algorithm
         or model.horizon.max_minutes != spec.max_minutes
         or model.profile != spec.profile

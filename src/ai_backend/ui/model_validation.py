@@ -131,6 +131,12 @@ def validation_workspace(
                 .props("outlined dense")
                 .classes("w-full")
             )
+            group_filter = (
+                ui.select({"*": "전체 실험 그룹"}, value="*", label="실험 그룹")
+                .mark("validation-experiment-group")
+                .props("outlined dense use-input")
+                .classes("w-full")
+            )
             model_list = ui.column().classes("w-full gap-0 catalog-list")
         with ui.column().classes("w-full min-w-0 gap-4"):
             with ui.element("section").classes("w-full dashboard-card"):
@@ -144,10 +150,22 @@ def validation_workspace(
         nonlocal comparison_metric
         comparison_metric = value
 
+    def in_group(item: ModelRun) -> bool:
+        link = item.manifest.get("workflow_experiment")
+        return group_filter.value == "*" or bool(
+            link and link["group_id"] == group_filter.value
+        )
+
     def draw_results(preferred: str | None = None) -> None:
         all_reports = new_reports | stored
         results.clear()
-        by_identity = {model.identity: model for model in models}
+        by_identity = {model.identity: model for model in models if in_group(model)}
+        if group_filter.value != "*":
+            all_reports = {
+                key: report
+                for key, report in all_reports.items()
+                if ":" in key and key.split(":")[1] in by_identity
+            }
         with results:
             comparison_panel(
                 {key: report for key, (_, report) in all_reports.items()},
@@ -173,8 +191,7 @@ def validation_workspace(
         visible = [
             item
             for item in models
-            if operator_filter.value == "all"
-            or operator_key(item) == operator_filter.value
+            if in_group(item) and operator_filter.value in ("all", operator_key(item))
         ]
         model_list.clear()
         with model_list:
@@ -199,10 +216,18 @@ def validation_workspace(
         if (
             not (busy or scanning)
             and selected
-            and operator_filter.value not in {"all", operator_key(selected)}
+            and (
+                operator_filter.value not in {"all", operator_key(selected)}
+                or not in_group(selected)
+            )
         ):
             selected = None
             draw_detail()
+
+    def change_group() -> None:
+        change_operator()
+        if not scanning:
+            draw_results(saved_key(selected) if selected else None)
 
     def draw_detail() -> None:
         nonlocal update_submit
@@ -227,6 +252,17 @@ def validation_workspace(
                 f"{ALGORITHMS[item.algorithm]} · {item.source} · "
                 f"{profile_label(item.profile, labels, region=item.region)}"
             )
+            if link := item.manifest.get("workflow_experiment"):
+                ui.label(
+                    f"실험 그룹 · {link['group_id']} · {link['experiment_id']}"
+                ).classes("subtle break-all")
+            if item.training_features is not None:
+                selected_labels = ", ".join(
+                    labels.get(key, key) for key in item.training_features
+                )
+                ui.label(f"학습 피처 · {selected_labels or '필수 입력만'}").classes(
+                    "subtle break-all"
+                )
             if created := item.manifest.get("created_at_kst"):
                 ui.label(f"생성 시각 · {created}").classes("subtle")
             with ui.expansion("실행 ID와 저장 위치", icon="folder").classes("w-full"):
@@ -504,6 +540,7 @@ def validation_workspace(
             for element in (
                 refresh,
                 operator_filter,
+                group_filter,
                 kind,
                 metric,
                 location,
@@ -552,6 +589,7 @@ def validation_workspace(
                     for element in (
                         refresh,
                         operator_filter,
+                        group_filter,
                         kind,
                         metric,
                         location,
@@ -574,6 +612,7 @@ def validation_workspace(
         busy = active
         refresh.set_enabled(not active)
         operator_filter.set_enabled(not active)
+        group_filter.set_enabled(not active)
         if update_submit is not None:
             update_submit()
 
@@ -586,6 +625,7 @@ def validation_workspace(
             update_submit()
         refresh.disable()
         operator_filter.disable()
+        group_filter.disable()
         drive = get_drive()
         summary.set_text("모델 목록 확인 중…")
         try:
@@ -606,6 +646,7 @@ def validation_workspace(
             scanning = False
             refresh.enable()
             operator_filter.enable()
+            group_filter.enable()
             if update_submit is not None:
                 update_submit()
         if selected:
@@ -624,6 +665,15 @@ def validation_workspace(
         options = {"all": "전체 실행자"}
         for item in models:
             options.setdefault(operator_key(item), item.operator.label)
+        groups = {"*": "전체 실험 그룹"}
+        for item in models:
+            if link := item.manifest.get("workflow_experiment"):
+                groups.setdefault(link["group_id"], link["group_id"])
+        group_filter.set_options(
+            groups, value=group_filter.value if group_filter.value in groups else "*"
+        )
+        if selected and not in_group(selected):
+            selected = None
         current_filter = operator_filter.value
         operator_filter.set_options(
             options, value=current_filter if current_filter in options else "all"
@@ -658,6 +708,7 @@ def validation_workspace(
     ui.timer(0.2, sync_evaluation)
     refresh.on_click(reload)
     operator_filter.on_value_change(change_operator)
+    group_filter.on_value_change(change_group)
     summary.set_text("공유 Drive와 설정 모델 폴더에서 학습 실행을 조회합니다.")
     draw_detail()
     draw_results()

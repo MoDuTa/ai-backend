@@ -93,6 +93,12 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
             and (key in saved or has_trials)
             and (key not in saved or saved[key] != value)
         ]
+        # 선택 피처를 생략한 재개도 전체 열로 바뀌므로 역방향 차이를 검사한다.
+        changed.extend(
+            key
+            for key in ("training_features", "feature_columns", "workflow_experiment")
+            if key in saved and key not in metadata
+        )
         if changed:
             raise ValueError(
                 "저장된 Study와 실행 조건이 다릅니다. " + ", ".join(changed)

@@ -24,6 +24,8 @@ from ai_backend.training.evaluation_context import (
     FLOW_SCORING_VERSION,
     comparison_context_from_references,
 )
+from ai_backend.training.experiment_metadata import experiment_metadata
+from ai_backend.training.feature_selection import training_columns, training_groups
 from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
 from ai_backend.training.model_c_data import parse_months, read_target_basis
 from ai_backend.training.model_c_metrics import (
@@ -34,7 +36,7 @@ from ai_backend.training.prediction_horizons import (
     SUPPORTED_HORIZONS,
     PredictionHorizon,
 )
-from ai_backend.training.run_history import Operator
+from ai_backend.training.run_history import SELECTED_FEATURE_MODELS, Operator
 from ai_backend.training.training_settings import ALGORITHM_LABELS as ALGORITHMS
 from ai_backend.training.tuning_comparison import comparison_model
 from ai_backend.training.tuning_origin import tuning_validation_periods
@@ -70,6 +72,15 @@ def _record_time(value: object, identifier: str) -> datetime | None:
         return None
 
 
+def _saved_groups(manifest: dict) -> tuple[str, ...] | None:
+    if "training_features" not in manifest:
+        return None
+    groups = manifest["training_features"]
+    if not isinstance(groups, list):
+        raise TypeError("저장 모델의 학습 피처 목록을 확인하세요.")
+    return training_groups(groups, artifact_region(manifest))
+
+
 @dataclass(frozen=True)
 class ModelRun:
     folder: Path
@@ -96,6 +107,33 @@ class ModelRun:
     @property
     def version(self) -> str:
         return self.folder.name
+
+    @cached_property
+    def training_features(self) -> tuple[str, ...] | None:
+        """선택 기록이 없는 전체 입력과 기본 열만 쓰는 빈 목록을 구분한다."""
+        return _saved_groups(self.manifest)
+
+    @property
+    def feature_metadata(self) -> dict:
+        groups = self.training_features
+        link = experiment_metadata(self.manifest.get("workflow_experiment"))
+        if groups is None:
+            return link
+        return {
+            **link,
+            "training_features": list(groups),
+            "feature_columns": list(self.columns),
+        }
+
+    def check_features(self, available: tuple[str, ...], month: str, info: dict) -> None:
+        """월별 묶음을 다시 해석한다. 실제 예측 열 순서는 항상 모델의 columns를 쓴다."""
+        groups = self.training_features
+        if groups is not None:
+            if artifact_region(info) != self.region or info.get("month", month) != month:
+                raise ValueError(f"{month} 평가 피처의 지역 또는 월이 저장 모델과 다릅니다.")
+            available = training_columns(available, info, groups, month)
+        if set(available) != set(self.columns):
+            raise ValueError(f"{month} 선택한 학습셋의 피처 컬럼이 저장된 모델과 다릅니다.")
 
     @property
     def tuning_validation_months(self) -> tuple[str, ...]:
@@ -138,6 +176,9 @@ class ModelRun:
                 "category_missing_token",
             )
         }
+        # 명시적 선택만 식별자에 추가해 기존 전체 입력 모델의 평가 이력을 유지한다.
+        if self.training_features is not None:
+            metadata["training_features"] = self.training_features
         if "category_encoding" in self.manifest:
             metadata["category_encoding"] = self.manifest["category_encoding"]
         # 서울 모델의 기존 식별자는 유지해 과거 재검증 기록과의 연결을 보존한다.
@@ -292,6 +333,9 @@ def read_model_run(folder: Path, source: str) -> ModelRun:
     algorithm = manifest.get("algorithm", expected)
     if not isinstance(algorithm, str) or algorithm.lower() != expected:
         raise ValueError("모델 알고리즘과 파일 형식이 일치하지 않습니다.")
+    # 잘못된 선택 기록을 전체 열 모델로 취급해 목록에 노출하지 않는다.
+    _saved_groups(manifest)
+    experiment_metadata(manifest.get("workflow_experiment"))
     return ModelRun(
         folder,
         source,
@@ -322,7 +366,16 @@ def list_model_runs(
     seen: set[Path] = set()
     unavailable = 0
     for root, source, minutes in roots:
-        for parent in (root, *(root / key for key in ALGORITHMS), root / "model_c"):
+        parents = [root, *(root / key for key in ALGORITHMS), root / "model_c"]
+        if minutes is not None:
+            # 공유 모델만 새 경로를 사용한다. 기존 경로와 평가 이력은 그대로 읽는다.
+            try:
+                selected = artifact_path(root, SELECTED_FEATURE_MODELS)
+                if selected.is_dir():
+                    parents.extend(selected / key for key in ALGORITHMS)
+            except (OSError, ValueError):
+                unavailable += 1
+        for parent in parents:
             for folder in parent.glob("run-*"):
                 if not folder.is_dir():
                     continue
@@ -393,7 +446,9 @@ def saved_report(run: ModelRun) -> dict | None:
     return None
 
 
-def read_report(path: Path, profile: str, *, region: str = SEOUL) -> dict | None:
+def read_report(
+    path: Path, profile: str, *, region: str = SEOUL, expected_run_id: str | None = None
+) -> dict | None:
     def metric_row(row: dict) -> dict:
         # 이전 120분 기록은 마지막 한 시간의 두 점수를 단일 모델 점수로 환산할 수 없다.
         if horizon.max_minutes == 120 and not set(horizon.targets).issubset(row):
@@ -429,6 +484,13 @@ def read_report(path: Path, profile: str, *, region: str = SEOUL) -> dict | None
         report = read_json(path)
         # 지역 정보가 없는 기존 지표는 같은 폴더의 manifest를 따른다.
         manifest = read_json(manifest_path) if manifest_path.is_file() else {}
+        if manifest.get("workflow_experiment") != report.get("workflow_experiment"):
+            return None
+        if expected_run_id is not None and any(
+            item.get("run_id") != expected_run_id or item.get("profile") != profile
+            for item in (report, manifest)
+        ):
+            return None
         if artifact_region(manifest) != region or (
             "region" in report and artifact_region(report) != region
         ):
@@ -446,6 +508,22 @@ def read_report(path: Path, profile: str, *, region: str = SEOUL) -> dict | None
                 if MONTH_PATTERN.fullmatch(month)
             },
         }
+        # 선택 기능 초기 모델은 manifest에만 피처를 기록했다.
+        groups = _saved_groups(manifest)
+        if groups is not None:
+            columns = manifest["feature_columns"]
+            if (
+                not isinstance(columns, list)
+                or not columns
+                or not all(isinstance(c, str) and c for c in columns)
+                or len(columns) != len(set(columns))
+                or report.get("training_features", list(groups)) != list(groups)
+                or report.get("feature_columns", columns) != columns
+            ):
+                return None
+            result.update(training_features=list(groups), feature_columns=columns)
+        elif "training_features" in report:
+            return None
     except (OSError, AttributeError, KeyError, TypeError, ValueError):
         return None
     if isinstance(report.get("training_diagnostics"), dict):

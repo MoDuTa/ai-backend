@@ -48,7 +48,10 @@ def test_copy_settings_is_editable_but_retains_excluded_periods(algorithm):
     state.load_model(item)
     assert state.mode == "custom"
     assert state.resolved() == item.manifest["training_settings"]
-    assert state.copied_model == ("run-A", ("2025-01", "2025-02"), True)
+    assert state.copied_model.version == "run-A"
+    assert state.copied_model.validation_months == ("2025-01", "2025-02")
+    assert state.copied_model.local_only is True
+    assert state.copied_model.training_features is None
     assert state.tab_snapshot()["reload_model"]
     assert state.tab_snapshot()["mode"] == "default"
     state.set_value("rounds", 7)

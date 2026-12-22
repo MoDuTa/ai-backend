@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from ai_backend.features.publish_directory import publish_directory
 from ai_backend.features.regions import SEOUL, shared_artifact_dir, training_region
 from ai_backend.features.sharing_policy import NOTICE, restricted
+from ai_backend.training.experiment_metadata import study_inputs
 from ai_backend.training.model_c_data import validation_months
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
@@ -40,6 +41,7 @@ def _json_bytes(value: object) -> bytes:
 
 def _validate(report: dict) -> None:
     """Refuse incomplete or inconsistent recommendations before another PC can use them."""
+    study_inputs(report)
     if report["status"] != "COMPLETE" or report["remaining_trials"] != 0:
         raise ValueError("완료한 Study만 공유할 수 있습니다.")
     local_study_database(Path("."), report["study_id"])
@@ -162,6 +164,7 @@ def _portable_report(report: dict) -> dict:
             "trial_counts",
         )
         metadata = {k: report[k] for k in fields if k in report}
+        metadata.update(study_inputs(report))
         public_trials = []
         for t in report["trials"]:
             item = {

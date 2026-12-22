@@ -29,7 +29,12 @@ from ai_backend.training.inventory_benchmarks import (
     compare_methods,
     load_history,
 )
-from ai_backend.training.model_c_data import BATCH_ROWS, TARGETS, month_end
+from ai_backend.training.model_c_data import (
+    BATCH_ROWS,
+    TARGETS,
+    feature_batch_rows,
+    month_end,
+)
 from ai_backend.training.monthly_checkpoint import (
     InventorySnapshot,
     MonthlyCheckpoint,
@@ -59,10 +64,15 @@ class ScoringFeatures:
     predict: Callable[[pa.RecordBatch], dict[str, np.ndarray]]
 
 
+def fill_feature_batch(batch: pa.RecordBatch, matrix: np.ndarray) -> None:
+    """이미 할당된 float32 행렬에 Arrow 열을 직접 기록한다."""
+    for index in range(matrix.shape[1]):
+        matrix[:, index] = batch.column(index).to_numpy(zero_copy_only=False)
+
+
 def feature_batch(batch: pa.RecordBatch, feature_count: int) -> np.ndarray:
     matrix = np.empty((batch.num_rows, feature_count), dtype=np.float32)
-    for index in range(feature_count):
-        matrix[:, index] = batch.column(index).to_numpy(zero_copy_only=False)
+    fill_feature_batch(batch, matrix)
     return matrix
 
 
@@ -167,7 +177,7 @@ def score_flows(
         f"SELECT {features.fields}, {labels} FROM read_parquet(?) x {features.joins}",
         params=[source],
     )
-    for batch in batches.to_arrow_reader(BATCH_ROWS):
+    for batch in batches.to_arrow_reader(feature_batch_rows(features.count)):
         estimates = nonnegative_estimates(features, batch)
         actuals = {
             key: np.asarray(
@@ -326,7 +336,7 @@ def score_inventory(
                 hi,
             ],
         )
-        for batch in batches.to_arrow_reader(BATCH_ROWS):
+        for batch in batches.to_arrow_reader(feature_batch_rows(features.count)):
             estimates = nonnegative_estimates(features, batch)
             current = batch.column(features.count).to_numpy(zero_copy_only=False)
             actual = batch.column(features.count + 1).to_numpy(zero_copy_only=False)
@@ -371,7 +381,9 @@ def cache_predictions(
             ).write_parquet(str(source))
         with pq.ParquetFile(source) as parquet, (folder / target).open("wb") as output:
             columns = parquet.schema_arrow.names[len(keys) :]
-            for batch in parquet.iter_batches(batch_size=BATCH_ROWS, columns=columns):
+            for batch in parquet.iter_batches(
+                batch_size=feature_batch_rows(scoring.count), columns=columns
+            ):
                 nonnegative_estimates(scoring, batch)[target].tofile(output)
         del scoring
 

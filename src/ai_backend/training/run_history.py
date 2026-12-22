@@ -38,10 +38,13 @@ from ai_backend.features.sharing_policy import (
 from ai_backend.local_job import WorkflowStopped
 from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.storage.filesystem import FileStore
+from ai_backend.training.experiment_metadata import experiment_tags
 from ai_backend.training.inventory_benchmarks import METHODS
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.training_settings import MODEL_ALGORITHMS
 
+# 이전 평가기는 입력 열이 정확히 일치해야 한다. 선택 학습은 구버전 검색 경로와 분리한다.
+SELECTED_FEATURE_MODELS = "v3"
 EXPERIMENT = "moduta-model-c"
 RUN_TAG = "moduta.run_id"
 RUN_TITLE_TAG = "moduta.run_title"
@@ -59,6 +62,17 @@ USER_HOME = re.compile(
     r"(?i)(?:[a-z]:[\\/]+(?:Users|Documents and Settings)[\\/]+|/(?:home|Users)/)"
     r'[^\\/\'":\[\]\r\n]+'
 )
+
+
+def validate_run_description(run_description: str | None) -> str:
+    description = (
+        (run_description or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    )
+    if len(description) > RUN_DESCRIPTION_LIMIT:
+        raise ValueError(f"실행 설명은 {RUN_DESCRIPTION_LIMIT}자 이내로 입력하세요.")
+    if "\x00" in description:
+        raise ValueError("실행 설명에 널 문자를 사용할 수 없습니다.")
+    return description
 
 
 def redact_user_home(message: str) -> str:
@@ -336,11 +350,13 @@ def tracked_run(
     model_identity: str | None = None,
     run_title: str | None = None,
     run_description: str | None = None,
+    experiment: dict | None = None,
 ) -> Iterator[TrackedRun]:
     client = tracking_client(directory)
     tags = {
         RUN_TAG: run_id,
         RUN_KIND_TAG: "evaluation" if model_run_id else "training",
+        **experiment_tags(experiment or {}),
     }
     if model_run_id:
         tags["moduta.model_run_id"] = model_run_id
@@ -488,6 +504,26 @@ def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
     return _publication_bundle(folder, is_evaluation)[1]
 
 
+def _verify_experiment(metadata: dict, record: dict, metrics_path: Path) -> None:
+    # 기존 V2 및 V3 초기 모델은 그룹 태그가 없다.
+    tags = record["tags"]
+    if "workflow_experiment" not in metadata and "moduta.group_id" not in tags:
+        return
+    expected = experiment_tags(metadata)
+    metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+    if (
+        not expected.get("moduta.group_id")
+        or any(tags.get(k) != v for k, v in expected.items())
+        or metrics.get("workflow_experiment") != metadata.get("workflow_experiment")
+        or metrics.get("training_features") != metadata.get("training_features")
+        or (
+            "training_features" in metadata
+            and metrics.get("feature_columns") != metadata.get("feature_columns")
+        )
+    ):
+        raise ValueError("MLflow와 산출물의 실험 그룹 또는 학습 피처가 다릅니다.")
+
+
 def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) -> Path:
     """Copy the completed run to Drive, with its artifacts in one importable folder."""
     if not drive.is_dir():
@@ -502,6 +538,9 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
         raise ValueError("지원하지 않는 모델 알고리즘입니다.")
     is_evaluation = record["tags"].get("moduta.run_kind") == "evaluation"
     metadata, files = _publication_bundle(folder, is_evaluation)
+    _verify_experiment(
+        metadata, record, next(p for p in files if p.name == "metrics.json")
+    )
     region = artifact_region(metadata)
     if record["params"].get("region", region) != region:
         raise ValueError("실행 기록과 산출물의 지역이 다릅니다.")
@@ -523,6 +562,9 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
                 raise ValueError("재검증 대상 모델 식별자가 올바르지 않습니다.")
             model_version = identity
         parent = evaluation_dir(models, model_version)
+    elif "training_features" in metadata:
+        # 명시적으로 필수 입력만 선택한 빈 목록도 포함한다.
+        parent = artifact_path(models, SELECTED_FEATURE_MODELS, algorithm)
     else:
         parent = artifact_path(models, algorithm)
     # 원본 Study와 모델은 공유 폴더를 만들기 전에 검사한다. 수동 재게시에도 적용한다.
@@ -628,7 +670,8 @@ def import_run(folder: Path, directory: Path) -> str:
     if not artifacts.is_dir():
         raise ValueError("공유 실행의 artifacts 폴더가 누락됐습니다.")
     is_evaluation = original_id.startswith("eval-")
-    _, files = _publication_bundle(folder, is_evaluation)
+    metadata, files = _publication_bundle(folder, is_evaluation)
+    _verify_experiment(metadata, data, artifacts / "metrics.json")
     versions = file_versions(files)
     required_sizes = {path.name: path.stat().st_size for path in files}
     if not all(required_sizes.values()):

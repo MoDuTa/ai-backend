@@ -13,7 +13,7 @@ from mlflow.entities import DatasetInput
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import local_data
 from ai_backend.features.daejeon_periods import check_training_periods, split
-from ai_backend.features.data_versions import file_versions
+from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.features.monthly_quality import read_report
 from ai_backend.features.regions import (
     DAEJEON,
@@ -25,6 +25,7 @@ from ai_backend.features.regions import (
 from ai_backend.features.sharing_policy import input_local_only, restricted
 from ai_backend.scratch import scratch_root
 from ai_backend.training.daejeon_policy import BASES, LABELS
+from ai_backend.training.feature_selection import training_columns, training_groups
 from ai_backend.training.model_c_data import (
     CATEGORICAL_NUMBERS,
     feature_columns,
@@ -38,6 +39,7 @@ from ai_backend.training.model_c_data import (
     validation_months,
 )
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
+from ai_backend.training.queue_staging import staging_for
 from ai_backend.training.run_history import dataset_reference, dataset_version
 from ai_backend.training.target_data import TargetData
 
@@ -91,7 +93,7 @@ def check_month_manifest(
     basis: str,
     dataset_id: str,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
-) -> None:
+) -> dict:
     """목록 조회 이후 교체된 파일도 실제 결합할 시점에 다시 확인한다."""
     info = read_report(path, preserve_io=True)
     if artifact_region(info) != region or info.get("month", month) != month:
@@ -119,6 +121,7 @@ def check_month_manifest(
             or info.get("gap_policy", "within_split") != "within_split"
         ):
             raise ValueError(f"{month} 대전 분할과 정답 정책을 확인하세요. 기록 기반 A 또는 V4 기반 B·C가 필요합니다.")
+    return info
 
 
 @contextmanager
@@ -135,6 +138,7 @@ def prepare_model_c_data(
     horizon: PredictionHorizon = DEFAULT_HORIZON,
     progress: Callable[[str], None] | None = None,
     expected_datasets: dict[str, str] | None = None,
+    training_features: tuple[str, ...] | None = None,
 ) -> Iterator[PreparedModelCData]:
     """Join the selected split once; keep all validation features for inventory scoring."""
     if not validation or validation != validation_months(
@@ -142,18 +146,28 @@ def prepare_model_c_data(
     ):
         raise ValueError("검증 월은 학습 기간 이후의 연속된 월이어야 합니다.")
     training_region(region)
+    groups = training_groups(training_features, region)
     months = (*training, *validation)
     if region == DAEJEON:
         check_training_periods(training, validation)
     # 학습 마지막 월과 검증 첫 월이 연속이어도 두 기간은 이어 붙이지 않는다.
     cutoffs = period_cutoffs(training) | period_cutoffs(validation)
-    with TemporaryDirectory(prefix="moduta-fit-", dir=scratch_root()) as tmp:
+    # 분할 경계가 달라지면 같은 월의 정답도 달라진다. 기존 결합 파일을 먼저 비운다.
+    split_key = (
+        dataset_dir.resolve(), region, profile, horizon, tuple(training), tuple(validation)
+    )
+    with (
+        staging_for(split_key) as cache,
+        TemporaryDirectory(prefix="moduta-fit-", dir=scratch_root()) as tmp,
+    ):
         scratch = Path(tmp)
         snapshots = snapshot_validation_sources(sources, validation, scratch)
         local_sources = sources | snapshots
         target_basis = validate_target_basis(local_sources, months)
-        columns = feature_columns([local_sources[month][0] for month in months])
-        if ("elevation_m" in columns) != local_data.local_profile(profile):
+        available_columns = feature_columns([local_sources[month][0] for month in months])
+        # 사용하지 않는 열도 학습셋 전체의 공유 제한 및 원본 검사를 유지한다.
+        columns = available_columns
+        if ("elevation_m" in available_columns) != local_data.local_profile(profile):
             raise ValueError(
                 "대여소 고도 열과 로컬 전용 피처 조합이 일치하지 않습니다."
             )
@@ -188,22 +202,53 @@ def prepare_model_c_data(
                 dataset_id = dataset_reference(version)["sha256"]
                 if expected_datasets is not None and expected_datasets.get(month) != dataset_id:
                     raise ValueError(f"품질 확인 이후 {month} 학습셋이 변경됐습니다.")
-                check_month_manifest(files[-1], month, region, target_basis, dataset_id, horizon)
-                inputs.append(version)
-                counts[month] = stage_month(
-                    db,
-                    source,
-                    staged[month],
-                    month,
-                    cutoffs[month],
-                    columns,
-                    region=region,
-
-                    horizon=horizon,
+                info = check_month_manifest(
+                    files[-1], month, region, target_basis, dataset_id, horizon
                 )
+                if groups is not None:
+                    selected = training_columns(available_columns, info, groups, month)
+                    if inputs and selected != columns:
+                        raise ValueError(f"{month} 월별 학습 피처 구성이 다릅니다.")
+                    columns = selected
+                inputs.append(version)
+                # 원본과 검증용 사본은 매번 새로 확인한다. 재사용 대상은 결합 결과뿐이다.
+                key = None
+                cached = None
+                staged_columns = columns
+                if cache is not None:
+                    if local_only:
+                        cache.discard(month)
+                    else:
+                        key = (
+                            dataset_id, checksum(files[-1]), available_columns,
+                            target_basis, cutoffs[month],
+                        )
+                        cached = cache.lookup(month, key, columns)
+                        if cached is None:
+                            # 뒤 실험의 열은 임시 Parquet에만 둔다. 행렬과 인코딩은
+                            # 현재 실험의 columns로 한정한다.
+                            staged_columns = cache.projection(month, info, available_columns, columns)
+                if cached is not None:
+                    staged[month] = cache.path(month)
+                    counts[month] = cached
+                else:
+                    counts[month] = stage_month(
+                        db,
+                        source,
+                        staged[month],
+                        month,
+                        cutoffs[month],
+                        staged_columns,
+                        region=region,
+                        horizon=horizon,
+                    )
                 if file_versions(files) != versions:
                     raise ValueError(
                         f"학습 준비 중 {month} 입력 파일이 변경됐습니다. 다시 실행하세요."
+                    )
+                if cache is not None and key is not None and cached is None:
+                    staged[month] = cache.remember(
+                        month, key, staged[month], counts[month], staged_columns
                     )
 
             train_files = [str(staged[month]) for month in training]
