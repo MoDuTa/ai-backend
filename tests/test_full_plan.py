@@ -244,6 +244,80 @@ def test_seoul_loader_requires_explicit_validated_scope(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    "trained, selected, accepted",
+    [
+        ("model-c:model-1", "average", False),
+        ("model-c:model-1", "model-2", False),
+        ("model-c:model-1", "model-1", True),
+        ("past-avg-v2", "average", True),
+        ("past-avg-v1", "average", False),
+        ("past-avg-v2", "model-1", False),
+        (None, "model-1", False),
+    ],
+)
+def test_seoul_app_matches_policy_to_loaded_predictor(
+    tmp_path, monkeypatch, trained, selected, accepted
+):
+    from types import SimpleNamespace
+
+    import pandas as pd
+
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.api import seoul
+    from ai_backend.rebalancing import policy_checkpoints
+    from ai_backend.rebalancing.adapters import seoul as adapter
+    from ai_backend.rebalancing.adapters import seoul_average
+    from ai_backend.rebalancing.evaluation import supervised
+
+    # 같은 경로에 다른 모델이 있어도 로드한 실물의 식별자를 비교한다.
+    forecast = SimpleNamespace(
+        metadata={"model": selected, "sha256": "features"}, profiles_sha256="profile"
+    )
+    monkeypatch.setattr(
+        supervised, "ModelCSource", lambda *args: lambda *a, **kw: forecast
+    )
+    monkeypatch.setattr(seoul_average, "load_seoul_average", lambda *args: forecast)
+    monkeypatch.setattr("torch.set_num_threads", lambda count: None)
+    model = SimpleNamespace(
+        layout=SimpleNamespace(station_ids=["101"], center_ids=["C01"])
+    )
+    spec = {"policy": {"policy": "F"}, "inputs": {"days": {"2025-01-01": {}}}}
+    if trained is not None:
+        spec["predictor_version"] = trained
+    record = {"spec": spec, "steps": 10, "sha256": {"policy.pt": "policy"}}
+    monkeypatch.setattr(
+        policy_checkpoints, "load_recorded_policy", lambda run: (model, record)
+    )
+    points = pd.DataFrame({"latitude": [37.5], "longitude": [127.0]}, index=["101"])
+    monkeypatch.setattr(adapter, "_basis", lambda *args: ("2025-07", points))
+    monkeypatch.setattr(seoul, "PredictionService", lambda tenants: tenants["001"])
+    monkeypatch.setattr(seoul, "create_app", lambda models: models)
+    config = {
+        "drive": tmp_path,
+        "day": date(2025, 7, 2),
+        "tenant_id": "001",
+        "policy_f": "trial",
+        "validated_centers": {"101": "C01"},
+    }
+    if selected == "average":
+        config["predictor"] = "average"
+    else:
+        config["model_c"] = tmp_path / "same-path"
+    if not accepted:
+        with pytest.raises(ValueError, match="정책 F 학습"):
+            seoul_app(**config)
+        return
+    loaded = seoul_app(**config)
+    assert loaded.joint is not None
+    assert loaded.forecast_version == (
+        "past-avg-v2/2025-07-02/profile"
+        if selected == "average"
+        else "model-1/features"
+    )
+
+
 def test_targets_match_spec_with_only_two_periods_and_restore_pending_work():
     pair = EXAMPLES["targets"]
     data = deepcopy(pair["request"])

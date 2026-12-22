@@ -11,7 +11,7 @@ from .full_plan import JointPolicy, PredictionService, TenantModels
 from .main import create_app
 
 
-def _load_joint(drive, day, run_id, validated):
+def _load_joint(drive, day, run_id, validated, predictor_version):
     import torch
 
     from ai_backend.rebalancing.adapters.seoul import _basis, return_options
@@ -22,6 +22,12 @@ def _load_joint(drive, day, run_id, validated):
     spec = record["spec"]
     if spec["policy"]["policy"] != "F":
         raise ValueError("마일리지와 트럭 행동을 모두 제공하는 모델 F가 필요합니다.")
+    # API 응답의 날짜·피처 체크섬과 학습 당시의 예측기 식별자는 범위가 다르다.
+    trained = spec.get("predictor_version")
+    if trained != predictor_version:
+        raise ValueError(
+            "정책 F 학습에 사용한 동일한 모델 C 또는 과거 평균 예측기 판본을 선택하세요."
+        )
     if max(spec["inputs"]["days"]) >= day.isoformat():
         raise ValueError("정책 학습일 이후의 검증일을 지정하세요.")
     if (
@@ -66,7 +72,11 @@ def _load_forecast(drive, day, predictor, model_c):
         )
 
         average = load_seoul_average(drive, day)
-        return average, f"{AVERAGE_VERSION}/{day}/{average.profiles_sha256}"
+        return (
+            average,
+            f"{AVERAGE_VERSION}/{day}/{average.profiles_sha256}",
+            AVERAGE_VERSION,
+        )
     if predictor not in (None, "model-c"):
         raise ValueError("예측기는 average 또는 model-c를 선택하세요.")
     if model_c is None:
@@ -79,7 +89,7 @@ def _load_forecast(drive, day, predictor, model_c):
         source = ModelCSource(model_c, drive / "training_sets", Path(scratch), (day,))
         forecast = source(day, allow_recovery=True)
     meta = forecast.metadata
-    return forecast, f"{meta['model']}/{meta['sha256']}"
+    return forecast, f"{meta['model']}/{meta['sha256']}", f"model-c:{meta['model']}"
 
 
 def seoul_app(
@@ -97,9 +107,11 @@ def seoul_app(
         raise ValueError("서울 지자체 ID가 필요합니다.")
     if (policy_f is None) != (validated_centers is None):
         raise ValueError("모델 F 실행 ID와 검증된 센터 매핑을 함께 지정하세요.")
-    forecast, version = _load_forecast(drive, day, predictor, model_c)
+    forecast, version, predictor_version = _load_forecast(
+        drive, day, predictor, model_c
+    )
     joint = (
-        _load_joint(drive, day, policy_f, validated_centers)
+        _load_joint(drive, day, policy_f, validated_centers, predictor_version)
         if policy_f is not None
         else None
     )
