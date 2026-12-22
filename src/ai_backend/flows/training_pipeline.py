@@ -485,6 +485,11 @@ def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | No
     return job.read()["steps"]["tune"].get("tuning_origin")
 
 
+def _can_share_study(origin: dict | None) -> bool:
+    # 완료된 로컬 Study도 재개 시 동일성을 확인할 share_digest를 보관한다.
+    return bool(origin and origin.get("share_digest") and not origin.get("local_only"))
+
+
 @task(name="모델 C 학습", cache_policy=NO_CACHE, persist_result=False)
 def train_workflow_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
@@ -511,7 +516,7 @@ def train_workflow_model(
             TuningContext(request.region).shared(
                 drive, origin["study_uuid"], origin["share_digest"]
             )
-            if origin and origin.get("share_digest")
+            if _can_share_study(origin)
             else None
         )
         spec = job.experiment()
@@ -780,7 +785,7 @@ def tune_workflow_settings(
                 # A pre-provenance bundle can finish its original interrupted publish.
                 return True, f"{study_name} · Trial {number} 기존 모델 게시 재개"
             report = None
-            if pinned and pinned.get("share_digest"):
+            if _can_share_study(pinned):
                 try:
                     report = context.shared(
                         drive, pinned["study_uuid"], pinned["share_digest"]
@@ -864,7 +869,7 @@ def tune_workflow_settings(
             tuning_origin=origin,
         )
         job.boundary()
-        if "share_digest" in origin and not report.get("share_digest"):
+        if _can_share_study(origin) and not report.get("share_digest"):
             publish_study(drive, report)
         return (
             reused,

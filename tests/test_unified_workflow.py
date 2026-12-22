@@ -121,7 +121,8 @@ def test_first_workflow_pins_after_quality(monthly, tmp_path):
         replace(stored, pinned_datasets={"2025-06": "다른 ID"}).coverage()
 
 
-def test_private_month_keeps_workflow_and_model_local(monthly, tmp_path, monkeypatch):
+@pytest.mark.parametrize("tune", [False, True], ids=["fit", "resume"])
+def test_private_month(monthly, tmp_path, monkeypatch, tune):
     import json
 
     from ai_backend.flows import training_pipeline
@@ -134,19 +135,45 @@ def test_private_month_keeps_workflow_and_model_local(monthly, tmp_path, monkeyp
     request = replace(
         request_for(tmp_path), unified_revision=1, training_features=("month",)
     )
+    if tune:
+        request = replace(
+            request, rounds=None, settings=None, tuning_trials=1,
+            tuning_space={
+                "ranges": {"rounds": [1, 2]},
+                "fixed_settings": {"num_threads": 1},
+            },
+        )
     job = create_workflow(tmp_path / "jobs", request)
 
-    def unexpected_publish(*args, **kwargs):
-        raise AssertionError("로컬 전용 모델 게시 시도")
+    def unexpected_share(*args, **kwargs):
+        raise AssertionError("로컬 전용 모델 또는 Study 공유 시도")
 
-    monkeypatch.setattr(training_pipeline, "publish_run", unexpected_publish)
+    monkeypatch.setattr(training_pipeline, "publish_run", unexpected_share)
+    monkeypatch.setattr(training_pipeline, "publish_study", unexpected_share)
+    monkeypatch.setattr(TuningContext, "shared", unexpected_share)
     with prefect_test_harness():
+        if tune:
+            def interrupt(*args, **kwargs):
+                raise ValueError("Trial 선택 후 중단")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(training_pipeline, "train_model_c", interrupt)
+                with pytest.raises(RuntimeError, match="Trial 선택 후 중단"):
+                    execute_workflow(job)
+            pinned = job.read()["steps"]["tune"]["tuning_origin"]
+            assert pinned["local_only"] and pinned["share_digest"]
         result = Path(execute_workflow(job))
     steps = job.read()["steps"]
     assert "로컬 전용" in steps["share:2025-06"]["message"]
     assert "로컬 전용" not in steps["share:2025-07"]["message"]
     assert result == request.model_root / job.model_id
-    assert read_model_run(result, "로컬").manifest["local_only"] is True
+    manifest = read_model_run(result, "로컬").manifest
+    assert manifest["local_only"] is True
+    if tune:
+        assert manifest["tuning_origin"] == pinned
+        assert steps["tune"]["status"] == "reused"
+        study = TuningContext(plan.region).local(job.path.parent / "studies", pinned["study_id"])
+        assert len(study.trials) == 1
 
 
 def test_repair_keeps_recorded_bundle_when_estimates_become_available(tmp_path):
