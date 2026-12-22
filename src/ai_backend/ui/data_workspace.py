@@ -30,6 +30,7 @@ from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
 from ai_backend.features.monthly_quality import (
     read_quality,
     read_report,
+    read_report_strict,
     validated_quality,
 )
 from ai_backend.features.regions import (
@@ -1349,16 +1350,23 @@ def dataset_workspace(
                 if monthly.region == DAEJEON and quality and (summary := long_target_summary(quality)):
                     details += f" · {summary}"
             if monthly.unified_revision:
-                meta = await run.io_bound(read_report, saved / "manifest.json")
-                details += " · 정답 " + " / ".join(meta["available_policies"])
-                if await run.io_bound(dataset_local_only, saved, meta):
+                try:
+                    meta = await run.io_bound(read_report_strict, saved / "manifest.json")
+                    details += " · 정답 " + " / ".join(meta["available_policies"])
+                    private = await run.io_bound(dataset_local_only, saved, meta)
+                    for item in meta["target_files"].values():
+                        if not item["ready"]:
+                            details += f" · {month} {item['reason']}"
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    build_text.set_text(f"{prefix}{month} 공유 전 검사 실패")
+                    build_detail.set_text(f"로컬 저장 위치 · {saved} · {exc}")
+                    paint_bars(failed=True)
+                    return False
+                if private:
                     notice = f"{month} 로컬 전용 · Drive 공유 제외"
                     build_detail.set_text(f"{details} · {notice}")
                     ui.notify(notice)
                     return True
-                for item in meta["target_files"].values():
-                    if not item["ready"]:
-                        details += f" · {month} {item['reason']}"
             if monthly.region == DAEJEON and monthly.unified_revision is None:
                 build_detail.set_text(f"정답 정책 {monthly.target_policy} · {details}")
             else:

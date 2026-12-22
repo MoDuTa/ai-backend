@@ -90,13 +90,17 @@ def test_dashboard_common(city, monthly, tmp_path):
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("city", ["seoul", "daejeon"])
-def test_range_build_and_publish(tmp_path, city, request):
+@pytest.mark.parametrize(
+    "city,failure",
+    [("seoul", None), ("daejeon", None), ("seoul", "manifest"), ("seoul", "policy")],
+)
+def test_range_build_and_publish(tmp_path, city, request, monkeypatch, failure):
     import json
 
     from ai_backend.features.daejeon_monthly import source_path
     from ai_backend.features.dataset_catalog import shared_training_dir
     from ai_backend.features.regions import regional_output
+    from ai_backend.ui import data_workspace
     from ai_backend.ui.data_workspace import dataset_workspace
 
     drive = tmp_path / "drive"
@@ -112,6 +116,25 @@ def test_range_build_and_publish(tmp_path, city, request):
         write_rentals(drive, last)
     output = tmp_path / "sets"
     finished = []
+    if failure == "manifest":
+        generate = MonthlyPipeline.generate
+
+        def damage(plan, month, **kwargs):
+            result = generate(plan, month, **kwargs)
+            if month == last:
+                (plan.folder(month) / "manifest.json").write_bytes(b"{")
+            return result
+
+        monkeypatch.setattr(MonthlyPipeline, "generate", damage)
+    elif failure == "policy":
+        check = data_workspace.dataset_local_only
+
+        def inaccessible(folder, info):
+            if folder.name == last:
+                raise OSError("Parquet 읽기 실패")
+            return check(folder, info)
+
+        monkeypatch.setattr(data_workspace, "dataset_local_only", inaccessible)
 
     def page():
         region = ui.select({"seoul": "서울", "daejeon": "대전"}, value=city)
@@ -136,7 +159,9 @@ def test_range_build_and_publish(tmp_path, city, request):
             user.find(marker="dataset-check").click()
             await user.should_see("월별 입력 준비 상태", retries=150)
             user.find(kind=ui.button, content="선택 기간 데이터셋 생성").click()
-            await user.should_see("기간 생성 완료", retries=300)
+            await user.should_see(
+                "공유 전 검사 실패" if failure else "기간 생성 완료", retries=300
+            )
             for _ in range(200):
                 if finished:
                     break
@@ -148,6 +173,11 @@ def test_range_build_and_publish(tmp_path, city, request):
                 assert (
                     regional_output(output, city) / profile / month / "quality.json"
                 ).is_file()
+            if failure:
+                assert (shared / first / "quality.json").is_file()
+                assert not (shared / last).exists()
+                await user.should_not_see("기간 생성 완료")
+                return
             assert (shared / last / "quality.json").is_file()
             if city == "daejeon":
                 assert not (shared / first).exists()
