@@ -31,8 +31,8 @@ def panel(sources, updates):
         sources,
         draft=MonthDraft(),
         on_selection=updates.append,
-        profiles={"features-base": "기본"},
-        active_profile="features-base",
+        profiles={"features-base": "기본"} if sources else {},
+        active_profile="features-base" if sources else None,
         on_profile_change=lambda _: None,
         locations={"local": "로컬"},
         active_location="local",
@@ -122,6 +122,7 @@ def test_empty_catalog_clears_selection_and_shows_no_months():
         async with user_simulation(panel({}, updates)) as user:
             await user.open("/")
             await user.should_see("선택할 학습셋이 없습니다.")
+            await user.should_not_see(kind=ui.select, content="피처 조합")
             await user.should_not_see(kind=ui.checkbox)
             await user.should_not_see(kind=ui.button, content="연도 전체 선택")
             assert updates and updates[-1] is None
