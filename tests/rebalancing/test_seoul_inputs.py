@@ -95,6 +95,7 @@ def drive(tmp_path):
 
 @pytest.mark.parametrize("regional", [False, True])
 def test_benchmark_cli_report_and_cache(drive, monkeypatch, regional):
+    monkeypatch.chdir(drive)
     path = drive / RENTAL_PROFILE.format(month="2025-01")
     path.parent.mkdir(parents=True, exist_ok=True)
     profile = pa.table(
@@ -272,3 +273,35 @@ def test_alternatives_ordered_by_distance_then_id():
     assert [o.station_no for o in options["1"]] == ["2", "3"]
     assert options["1"][0].delay == timedelta(seconds=1)
     assert not return_options(locations, 0)
+
+
+@pytest.mark.parametrize(
+    "flag", ["", "--ortools", "--compare-return-limits", "--compare-policies"]
+)
+def test_benchmark_protects_final_dates_before_read(tmp_path, monkeypatch, flag):
+    from ai_backend.rebalancing.evaluation import holdout
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["benchmark", "--drive-root", str(tmp_path), "--date", str(DAY)]
+        + ([flag] if flag else []),
+    )
+    claims = holdout._claims()
+    claims.mkdir(parents=True)
+    lock = claims / f"{DAY}.lock"
+    lock.touch()
+    with pytest.raises(ValueError, match="최종 시험"):
+        main()
+    assert not (claims / "usage.json").exists()
+
+    lock.unlink()
+
+    def stop(*args, **kwargs):
+        assert str(DAY) in holdout._usage(claims)
+        raise RuntimeError("loader called")
+
+    monkeypatch.setattr("ai_backend.rebalancing.adapters.seoul.load_seoul_day", stop)
+    with pytest.raises(RuntimeError, match="loader called"):
+        main()

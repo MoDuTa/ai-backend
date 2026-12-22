@@ -18,6 +18,7 @@ from .evaluation.dispatch import (
     MockDispatcher,
     mock_network,
 )
+from .evaluation.holdout import record_usage
 from .regions import SEOUL, get_region
 
 
@@ -56,6 +57,7 @@ def benchmark(
         mock_centers = area.centers
     if mock_centers < 1:
         raise ValueError("모의 센터가 한 곳 이상 필요합니다.")
+    record_usage([day], "benchmark", area.id)
     begin = perf_counter()
     empty = not cache.exists() or not any(cache.iterdir())
     _log(f"{day} {area.label} 하루 입력 로드 중")
@@ -142,10 +144,8 @@ def compare_return_limits(
     drive: Path, day: date, cache: Path, *, region: str = SEOUL
 ) -> dict:
     """모든 조건에 같은 자정 재고와 운행을 쓰고 시민 반납 상한만 바꾼다."""
-    from .evaluation.holdout import check_unused
-
-    check_unused([day], region)
     area = get_region(region)
+    record_usage([day], "compare-return-limits", area.id)
     data = area.inputs().load_day(drive, day, cache)
     scenarios = {}
     for limit in ReturnLimit:
@@ -215,6 +215,7 @@ def main() -> None:
         from .evaluation.fleet import compare_policies
 
         adapter = area.inputs()
+        record_usage([args.date], "compare-policies", area.id)
         report = compare_policies(
             adapter.load_day(args.drive_root, args.date, cache),
             adapter.load_average(args.drive_root, args.date),
