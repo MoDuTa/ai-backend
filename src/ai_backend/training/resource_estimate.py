@@ -9,6 +9,7 @@ from shutil import disk_usage
 import psutil
 import pyarrow.parquet as pq
 
+from ai_backend.features import target_bundle
 from ai_backend.features.monthly_quality import read_quality, read_report
 from ai_backend.scratch import scratch_root
 from ai_backend.training.daejeon_policy import WEIGHTED
@@ -33,6 +34,7 @@ class EstimateInput:
     horizon: PredictionHorizon
     algorithm: str
     variants: tuple[tuple[str, ...] | None, ...]
+    policy: str | None = None
 
 
 @dataclass(frozen=True)
@@ -85,10 +87,18 @@ def _local_path(folder: Path) -> Path:
     return folder
 
 
-def _month(folder: Path, horizon: PredictionHorizon):
+def _month(folder: Path, horizon: PredictionHorizon, policy=None):
     """품질표는 이미 대여소·시각으로 결합한 개수다. 구버전은 파일 하단 메타데이터만 읽는다."""
     manifest = read_report(folder / "manifest.json")
     quality = read_quality(folder / "quality.json")
+    if target_bundle.is_bundle(manifest):
+        from ai_backend.features.unified import read_coverage
+        quality = read_coverage(folder, manifest)
+        manifest = target_bundle.choose(manifest, policy)
+        quality = {**quality, **quality["target_files"][manifest["target_file"]],
+                   "dataset_id": manifest["dataset_id"]}
+    elif policy is not None:
+        raise ValueError("단일 정답 학습셋의 정책은 변경할 수 없습니다.")
     if quality and quality["dataset_id"] == manifest.get("dataset_id"):
         columns = set(quality["feature_missing"]) - {"snapshot_month"}
         if not columns:
@@ -130,9 +140,12 @@ def estimate(inputs: EstimateInput) -> Estimate:
     root = _local_path(inputs.folder)
     for month in inputs.training:
         folder = root / month
-        for name in ("features.parquet", "targets.parquet"):
-            (folder / name).stat()
-        manifest, columns, counts, fallback = _month(folder, inputs.horizon)
+        (folder / "features.parquet").stat()
+        if not inputs.folder.name.startswith(target_bundle.PREFIX):
+            (folder / target_bundle.LEGACY).stat()
+        manifest, columns, counts, fallback = _month(folder, inputs.horizon, inputs.policy)
+        if target_bundle.is_bundle(manifest):
+            (folder / manifest["target_file"]).stat()
         basis = manifest.get("target_basis")
         available = tuple(sorted(columns))
         selected = tuple(
@@ -161,11 +174,16 @@ def estimate(inputs: EstimateInput) -> Estimate:
         + (8 if inputs.algorithm == "random_forest" else 4)
         + (4 if basis == WEIGHTED else 0)
     )
-    copied = sum(
-        (root / month / filename).stat().st_size
-        for month in inputs.validation
-        for filename in ("features.parquet", "targets.parquet")
-    )
+    copied = 0
+    for month in inputs.validation:
+        folder = root / month
+        target = target_bundle.LEGACY
+        if inputs.folder.name.startswith(target_bundle.PREFIX):
+            info, _, _, _ = _month(folder, inputs.horizon, inputs.policy)
+            if info["target_basis"] != basis:
+                raise ValueError("검증 월의 정답 기준이 다릅니다.")
+            target = info["target_file"]
+        copied += sum((folder / name).stat().st_size for name in ("features.parquet", target))
     scratch = copied + (
         matrix if inputs.algorithm in ("lightgbm", "random_forest") else 0
     )

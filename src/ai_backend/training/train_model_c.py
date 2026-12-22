@@ -121,6 +121,7 @@ class Selection:
     validation_start: str
     validation_end: str
     max_minutes: int = 60
+    policy: str | None = None
 
 
 @dataclass(frozen=True)
@@ -593,7 +594,7 @@ def train_model_c(
             validation,
             threads=threads,
             region=region,
-            expected_datasets=expected_datasets,
+            expected_datasets=expected_datasets, policy=selection.policy,
             training_features=groups,
             horizon=horizon,
             progress=lambda month: report(
@@ -604,6 +605,8 @@ def train_model_c(
             policy = (
                 daejeon_policy.metadata(data.target_basis) if region == DAEJEON else {}
             )
+            if region == SEOUL and references and "selected_policy" in references[0]:
+                policy = {k: references[0][k] for k in ("selected_policy", "target_policy_version")}
             if tuning_origin is not None:
                 # Compare actual staged inputs, including the roles and hashes of every month.
                 context = {
@@ -911,11 +914,17 @@ def load_refit_config(
     path: Path, *, region: str = SEOUL
 ) -> tuple[dict, tuple[str, ...], bool, tuple[str, ...] | None]:
     """복사한 추천 설정의 피처와 튜닝 검증 기간을 함께 읽는다."""
-    payload = load_training_settings(path)
+    return _parse_refit_config(load_training_settings(path), region)
+
+
+def _parse_refit_config(payload: dict, region: str):
     if "training_settings" not in payload and "tuning_validation_months" not in payload:
         return payload, (), False, None
     if payload.pop("region", SEOUL) != region:
         raise ValueError("추천 설정과 학습 지역이 다릅니다.")
+    from ai_backend.features.target_bundle import policies
+    if "target_choice" in payload and payload.pop("target_choice") not in policies(region):
+        raise ValueError("추천 설정의 정답 정책과 지역이 다릅니다.")
     groups = training_groups(payload.pop("training_features", None), region)
     local_only = payload.pop("local_only", False)
     if type(local_only) is not bool:
@@ -938,6 +947,8 @@ def main() -> None:
     parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
     parser.add_argument("--dataset-dir", type=Path, default=storage_settings.TRAINING_SETS)
     parser.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
+    parser.add_argument("--target-policy", choices=("T01", "T02", "A", "B", "C"))
+    parser.add_argument("--training-features", nargs="*", help="피처 묶음 ID, 값 없이 지정하면 필수 열만 사용")
     parser.add_argument("--profile", required=True)
     parser.add_argument("--train-months", nargs="+", required=True)
     parser.add_argument("--validation-start", required=True)
@@ -983,15 +994,27 @@ def main() -> None:
         args.profile,
         tuple(args.train_months),
         args.validation_start,
-        args.validation_end,
+        args.validation_end, args.max_minutes, args.target_policy,
     )
     drive_root = storage_settings.drive_root(args.drive_root)
     try:
+        # 추천 피처와 정책은 같은 설정 파일 사본에서 복원한다.
+        payload = load_training_settings(args.settings) if args.settings else None
+        choice = payload.get("target_choice") if payload is not None else None
         settings, study_months, tuning_local_only, groups = (
-            load_refit_config(args.settings, region=args.region)
-            if args.settings
+            _parse_refit_config(payload, args.region)
+            if payload is not None
             else (None, (), False, None)
         )
+        if args.training_features is not None:
+            requested = training_groups(args.training_features, args.region)
+            if groups is not None and requested != groups:
+                raise ValueError("추천 설정과 선택한 학습 피처가 다릅니다.")
+            groups = requested
+        if choice is not None:
+            if args.target_policy is not None and args.target_policy != choice:
+                raise ValueError("추천 설정과 선택한 정답 정책이 다릅니다.")
+            selection = replace(selection, policy=choice)
         output = train_model_c(
             args.dataset_dir,
             args.models_dir,

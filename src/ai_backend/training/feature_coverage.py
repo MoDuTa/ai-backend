@@ -59,7 +59,9 @@ class PeriodReport:
             raise ValueError("학습 불가 · 유효값 없음 · " + ", ".join(sorted(blocked)))
 
 
-def period_report(folder, training, validation):
+def period_report(folder, training, validation, policy=None):
+    from ai_backend.features import target_bundle
+    bases = set()
     reports, datasets = {}, {}
     if not training or not validation:
         raise ValueError("학습·검증 기간을 선택하세요.")
@@ -70,11 +72,18 @@ def period_report(folder, training, validation):
             quality = read_coverage(path, info)
             schema = info["unified_schema"]
             reports[month] = quality
-            datasets[month] = info["dataset_id"]
+            selected = target_bundle.choose(info, policy)
+            if target_bundle.is_bundle(info):
+                (path / selected["target_file"]).stat()
+                bases.add(selected["target_basis"])
+            datasets[month] = selected["dataset_id"]
         except (ValueError, TypeError, KeyError, OSError) as exc:
             raise ValueError(
                 f"{month} 품질 미확인 · 월별 학습셋을 다시 검사하세요. {exc}"
             ) from exc
+
+    if len(bases) > 1:
+        raise ValueError("정답 기준이 다른 월은 함께 실행할 수 없습니다.")
 
     def rate(months, field, name):
         items = [reports[m][field][name] for m in months]

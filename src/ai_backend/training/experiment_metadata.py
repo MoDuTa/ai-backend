@@ -49,7 +49,11 @@ def experiment_tags(metadata: dict) -> dict[str, str]:
 
 def study_inputs(report: dict) -> dict:
     """전체 열을 사용했던 기존 Study의 공유 체크섬을 그대로 유지한다."""
+    from ai_backend.features.target_bundle import policy_for
     result = experiment_metadata(report.get("workflow_experiment"))
+    if policy_for(report):
+        result.update({k: report[k] for k in ("selected_policy", "target_policy",
+            "target_policy_version", "zero_rule", "estimated_weight") if k in report})
     if "training_features" in report:
         groups = _selected_groups(report)
         columns = report.get("feature_columns")

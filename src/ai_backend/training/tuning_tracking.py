@@ -125,7 +125,7 @@ class TuningTracking:
         ]
         self.policy = {
             key: str(attrs[key])
-            for key in ("target_basis", "target_policy", "target_policy_version", "zero_rule", "estimated_weight")
+            for key in ("target_basis", "selected_policy", "target_policy", "target_policy_version", "zero_rule", "estimated_weight")
             if key in attrs
         }
         self.client.log_batch(
@@ -151,6 +151,9 @@ class TuningTracking:
                     [
                         InputTag(CONTEXT_TAG, ref["context"]),
                         InputTag("moduta.dataset_sha256", ref["sha256"]),
+                        *(InputTag("moduta." + k, ref[k]) for k in
+                          ("feature_id", "target_sha256", "selected_policy", "target_policy_version", "target_basis")
+                          if k in ref),
                     ],
                 )
                 for ref in attrs["datasets"]

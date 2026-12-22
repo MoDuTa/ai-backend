@@ -207,9 +207,25 @@ def dataset_version(
     purpose: str,
     *,
     content_paths: tuple[Path, Path] | None = None,
+    policy: str | None = None,
 ) -> DatasetInput:
     # 로컬 스냅샷으로 평가해도 MLflow의 원본 위치는 팀원이 찾을 수 있는 경로를 기록합니다.
-    identifier = dataset_checksum(content_paths if content_paths is not None else paths)
+    from ai_backend.features import target_bundle
+    from ai_backend.features.data_versions import checksum, dataset_id_from_hashes
+
+    actual = content_paths or paths
+    extra = []
+    if profile.startswith(target_bundle.PREFIX):
+        info = target_bundle.choose(json.loads(actual[0].with_name("manifest.json").read_bytes()), policy)
+        feature_id, target_id = map(checksum, actual)
+        if (info["feature_id"] != feature_id or info["target_sha256"] != target_id
+                or actual[1].name != info["target_file"]):
+            raise ValueError(f"{month} 공통 피처 또는 선택 정답 체크섬이 다릅니다.")
+        identifier = dataset_id_from_hashes(feature_id, target_id)
+        extra = [InputTag("moduta." + key, info[key]) for key in
+                 ("feature_id", "target_sha256", "selected_policy", "target_policy_version", "target_basis")]
+    else:
+        identifier = dataset_checksum(actual)
     return DatasetInput(
         Dataset(
             name=f"{profile}/{month}",
@@ -217,7 +233,7 @@ def dataset_version(
             source_type="local",
             source=json.dumps({"uri": paths[0].parent.relative_to(root).as_posix()}),
         ),
-        [InputTag(CONTEXT_TAG, purpose), InputTag("moduta.dataset_sha256", identifier)],
+        [InputTag(CONTEXT_TAG, purpose), InputTag("moduta.dataset_sha256", identifier), *extra],
     )
 
 
@@ -227,6 +243,7 @@ def dataset_reference(item: DatasetInput) -> dict[str, str]:
         "name": item.dataset.name,
         "context": tags[CONTEXT_TAG],
         "sha256": tags["moduta.dataset_sha256"],
+        **{k.removeprefix("moduta."): v for k, v in tags.items() if k.startswith("moduta.") and k != "moduta.dataset_sha256"},
     }
 
 

@@ -1,0 +1,453 @@
+"""공통 피처와 분리한 월별 정답 저장·선택·판본 검증."""
+
+import json
+from dataclasses import replace
+from datetime import date
+
+import duckdb
+import pandas as pd
+import pytest
+from test_daejeon_training import monthly as monthly  # noqa: PLC0414
+from test_rental_status import END, STEP, event, fixture, save
+from test_unified import identity_inputs
+
+from ai_backend.features import target_bundle as bundle
+from ai_backend.features.data_versions import checksum
+from ai_backend.features.dataset_catalog import output_profiles
+from ai_backend.features.registry import RENTAL_COUNTS
+from ai_backend.flows.monthly_pipeline import MonthlyPipeline
+from ai_backend.preprocessing.rental_status import build_rental_status
+from ai_backend.training import daejeon_policy
+from ai_backend.training.daejeon_targets import merge_windows
+from ai_backend.training.evaluate_model_c import evaluate_saved_model
+from ai_backend.training.feature_coverage import period_report
+from ai_backend.training.model_c_data import stage_month
+from ai_backend.training.model_catalog import read_model_run
+from ai_backend.training.prediction_horizons import DEFAULT_HORIZON
+from ai_backend.training.resource_estimate import EstimateInput, estimate
+from ai_backend.training.train_model_c import Selection, train_model_c
+from ai_backend.ui.training_months import study_dataset_location
+
+
+def fixed_files(roots):
+    return {
+        p: (checksum(p), p.stat().st_mtime_ns)
+        for root in roots
+        for p in (root / "features.parquet", root / bundle.RECORDED)
+    }
+
+
+def append_and_check(plan, month, extra, prepare):
+    plan.generate(month)
+    before = plan.verify(month)
+    roots = (plan.folder(month), plan.publish(month, before))
+    pinned = fixed_files(roots)
+    assert all(not (p / bundle.ESTIMATED).exists() for p in roots)
+    with pytest.raises(ValueError, match=month):
+        extra.verify(month)
+    prepare()
+    extra.generate(month)
+    extra.publish(month, extra.verify(month))
+    assert fixed_files(roots) == pinned
+    assert before == plan.verify(month)
+    for p in roots:
+        assert len(list(p.glob("*.parquet"))) == 3
+        assert (p / bundle.ESTIMATED).is_file()
+
+
+def seoul_plan(tmp_path):
+    drive = tmp_path / "drive"
+    fixture(drive)
+    save(
+        drive / RENTAL_COUNTS / "2024-02.parquet",
+        [event(END + i * STEP, "202") for i in range(18)],
+    )
+    return MonthlyPipeline(drive, tmp_path / "sets", (), "seoul", unified_revision=1)
+
+
+def test_seoul_append(tmp_path):
+    plan = seoul_plan(tmp_path)
+    extra = replace(plan, include_estimated_zeros=True)
+    assert extra.profile == plan.profile
+    append_and_check(
+        plan,
+        "2024-01",
+        extra,
+        lambda: [build_rental_status(plan.drive, m) for m in ("2024-01", "2024-02")],
+    )
+    info = json.loads((plan.folder("2024-01") / "manifest.json").read_bytes())
+    assert info["available_policies"] == ["T01", "T02"]
+    assert bundle.choose(info, "T02")["target_policy_version"] == "v2"
+    assert extra.verify("2024-01") != plan.verify("2024-01")
+
+
+def test_daejeon_append(monthly):
+    trips = identity_inputs(monthly)
+    prior = trips / "2025-05.parquet"
+    payload = prior.read_bytes()
+    prior.unlink()
+    plan = replace(monthly, station_identity=True, unified_revision=1)
+    extra = replace(plan, target_policy="C")
+    append_and_check(plan, "2025-06", extra, lambda: prior.write_bytes(payload))
+    assert extra.verify("2025-06") == replace(plan, target_policy="B").verify("2025-06")
+
+
+def test_missing_validation_and_corruption(tmp_path):
+    plan = seoul_plan(tmp_path)
+    plan.generate("2024-02")
+    for m in ("2024-01", "2024-02"):
+        build_rental_status(plan.drive, m)
+    plan.generate("2024-01")
+    root = plan.output / plan.profile
+    with pytest.raises(ValueError, match="2024-02.*판정표"):
+        period_report(root, ("2024-01",), ("2024-02",), "T02")
+    assert period_report(root, ("2024-01",), ("2024-02",), "T01")
+    (plan.folder("2024-02") / "features.parquet").write_bytes(b"broken")
+    with pytest.raises((ValueError, OSError), match="피처|Parquet"):
+        plan.generate("2024-02")
+    assert not (plan.folder("2024-02") / bundle.ESTIMATED).exists()
+
+
+def test_dynamic_weights(tmp_path):
+    start, end = date(2025, 6, 1), date(2025, 7, 1)
+    feature = tmp_path / "features.parquet"
+    recorded, estimated = tmp_path / bundle.RECORDED, tmp_path / bundle.ESTIMATED
+    with duckdb.connect() as db:
+        db.execute("""CREATE TEMP TABLE eligible_slots AS
+            SELECT 'ST0003' AS station_no, DATE '2025-06-01' + i*INTERVAL '10 minutes' AS t,
+                   r AS rentals, r AS returns, r=0 AS estimated
+            FROM (VALUES (0,1),(1,0),(2,2),(3,0),(4,0),(5,1),(6,1),(7,1)) v(i,r)""")
+        db.sql(
+            "SELECT station_no, t AS prediction_at_kst FROM eligible_slots"
+        ).write_parquet(str(feature))
+        db.sql("""SELECT station_no, t AS prediction_at_kst, 3 AS target_rental_0_30,
+                 3 AS target_return_0_30, NULL::BIGINT AS target_rental_30_60,
+                 NULL::BIGINT AS target_return_30_60 FROM eligible_slots WHERE minute(t)=50""").write_parquet(
+            str(recorded)
+        )
+        temp = tmp_path / "v3.parquet"
+        merge_windows(db, recorded, temp, start, end, "B", horizon=DEFAULT_HORIZON)
+        db.sql(
+            "SELECT * EXCLUDE(weight_0_30, weight_30_60) FROM read_parquet(?)",
+            params=[str(temp)],
+        ).write_parquet(str(estimated))
+        meta = {
+            "region": "daejeon",
+            "month": "2025-06",
+            "unified_schema": {"version": 2},
+            "feature_id": checksum(feature),
+            "station_identity": {"version": "station_rekey_v1"},
+        }
+        meta["target_files"] = {
+            bundle.ESTIMATED: {
+                "ready": True,
+                "sha256": checksum(estimated),
+                "target_rows": len(pd.read_parquet(estimated)),
+                "rules": {p: bundle.rule(meta, p) for p in ("B", "C")},
+            }
+        }
+        (tmp_path / "manifest.json").write_text(json.dumps(meta))
+        for policy, weight in (("B", 1), ("C", 0.5)):
+            output = tmp_path / f"{policy}.parquet"
+            stage_month(
+                db,
+                (feature, estimated),
+                output,
+                "2025-06",
+                end,
+                ("station_no",),
+                region="daejeon",
+                policy=policy,
+            )
+            rows = pd.read_parquet(output).set_index("prediction_at_kst")
+            first = rows.loc["2025-06-01 00:00"]
+            assert first.target_rental_0_30 == 3
+            assert first.estimated_slots_0_30 == 1 and first.estimated_slots_30_60 == 2
+            assert first.weight_0_30 == first.weight_30_60 == weight
+            assert rows.loc["2025-06-01 00:50"].weight_0_30 == 1
+            assert pd.isna(rows.loc["2025-06-01 00:50"].weight_30_60)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_policy_models(tmp_path, region, request, monkeypatch):
+    monkeypatch.setenv("MODUTA_MLFLOW_DIR", str(tmp_path / "tracking"))
+    if region == "seoul":
+        plan = seoul_plan(tmp_path)
+        train, valid = "2024-01", "2024-02"
+        for month in (train, valid):
+            build_rental_status(plan.drive, month)
+    else:
+        plan = request.getfixturevalue("monthly")
+        identity_inputs(plan)
+        plan = replace(plan, station_identity=True, unified_revision=1)
+        train, valid = "2025-06", "2025-07"
+    for m in (train, valid):
+        plan.generate(m)
+    sources = output_profiles(plan.output, region=region)[plan.profile]
+    estimates, datasets = {}, {}
+    for policy in bundle.policies(region):
+        selected = Selection(plan.profile, (train,), valid, valid, policy=policy)
+        report = period_report(plan.output / plan.profile, (train,), (valid,), policy)
+        estimates[policy] = estimate(
+            EstimateInput(
+                plan.output / plan.profile,
+                tmp_path,
+                (train,),
+                (valid,),
+                DEFAULT_HORIZON,
+                "lightgbm",
+                ((),),
+                policy,
+            )
+        )
+        folder = train_model_c(
+            plan.datasets,
+            tmp_path / "models",
+            selected,
+            region=region,
+            settings={"rounds": 2, "num_threads": 1},
+            training_features=(),
+            expected_datasets=report.datasets,
+        )
+        run = read_model_run(folder, "로컬")
+        assert bundle.policy_for(run.manifest) == policy
+        assert study_dataset_location(run.manifest, {"local": sources}) == "local"
+        datasets[policy] = run.manifest["datasets"]
+        assert {row["selected_policy"] for row in datasets[policy]} == {policy}
+        assert not any(
+            name.startswith(("last_estimate_", "weight_", "estimated_slots_"))
+            for name in run.columns
+        )
+        assert (
+            evaluate_saved_model(run, plan.datasets, valid, valid)["target_basis"]
+            == run.manifest["target_basis"]
+        )
+        if region == "daejeon":
+            assert run.manifest["target_basis"] == daejeon_policy.BASES[policy]
+    assert len({refs[0]["feature_id"] for refs in datasets.values()}) == 1
+    if region == "daejeon":
+        assert datasets["B"][0]["target_sha256"] == datasets["C"][0]["target_sha256"]
+        assert estimates["C"].matrix > estimates["B"].matrix
+
+
+def test_prebuilt_120_append(monthly):
+    from test_daejeon_training import metadata
+
+    from ai_backend.features.daejeon_monthly import source_path, target_path
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    month = "2025-06"
+    trips = identity_inputs(monthly)
+    plan = replace(
+        monthly,
+        station_identity=True,
+        unified_revision=1,
+        horizon=PredictionHorizon(120),
+    )
+    baseline = replace(plan, datasets=monthly.datasets.parent / "baseline")
+    baseline.generate(month)
+    path = target_path(monthly.drive, month, plan.horizon)
+    path.parent.mkdir(parents=True)
+    path.write_bytes((baseline.folder(month) / bundle.RECORDED).read_bytes())
+    metadata(
+        path.with_name("manifest.json"),
+        month=month,
+        target_basis=daejeon_policy.BASES["A"],
+        max_minutes=120,
+        gap_policy="within_split",
+        sha256=checksum(path),
+    )
+    metadata(
+        path.parents[1] / "manifest.json",
+        outputs={month: {"sha256": checksum(path)}},
+        identity_sha256=checksum(source_path(monthly.drive, "station_identity", month)),
+    )
+    current = trips / f"{month}.parquet"
+    payload = current.read_bytes()
+    current.unlink()
+    append_and_check(
+        plan,
+        month,
+        replace(plan, target_policy="B"),
+        lambda: current.write_bytes(payload),
+    )
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_switch_cache_and_fit_identity(monthly, region, tmp_path, monkeypatch):
+    from ai_backend.training import model_c_preparation as preparation
+    from ai_backend.training.model_artifacts import fit_identity
+    from ai_backend.training.queue_staging import queue_staging
+    from ai_backend.training.run_history import dataset_reference
+
+    if region == "daejeon":
+        identity_inputs(monthly)
+        plan = replace(monthly, station_identity=True, unified_revision=1)
+        train, valid = "2025-06", "2025-07"
+        first, second = "B", "C"
+    else:
+        plan = seoul_plan(tmp_path)
+        train, valid = "2024-01", "2024-02"
+        for m in (train, valid):
+            build_rental_status(plan.drive, m)
+        first, second = "T01", "T02"
+    for m in (train, valid):
+        plan.generate(m)
+    sources = output_profiles(plan.output, region=region)[plan.profile]
+    staged, identities = [], []
+    original = preparation.stage_month
+
+    def trace(*args, **kwargs):
+        staged.append(kwargs["policy"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(preparation, "stage_month", trace)
+    with queue_staging():
+        for policy in (first, first, second, first):
+            with preparation.prepare_model_c_data(
+                plan.output,
+                plan.profile,
+                sources,
+                (train,),
+                (valid,),
+                threads=1,
+                region=region,
+                training_features=(),
+                policy=policy,
+            ) as data:
+                identities.append(
+                    fit_identity(
+                        {
+                            "datasets": [
+                                dataset_reference(item) for item in data.inputs
+                            ],
+                            "target_basis": data.target_basis,
+                        }
+                    )
+                )
+    assert staged == [first, first, second, second, first, first]
+    assert identities[0] == identities[1] == identities[3] != identities[2]
+
+
+@pytest.mark.parametrize(("region", "policy"), [("seoul", "T02"), ("daejeon", "C")])
+def test_cli_selection(tmp_path, monkeypatch, region, policy):
+    import sys
+
+    from ai_backend.flows import tuning_pipeline
+    from ai_backend.training import train_model_c as training
+    from ai_backend.training import tune_model_c as tuning
+
+    seen = []
+
+    def capture(root, selection, **options):
+        seen.append((selection.policy, tuple(options["training_features"])))
+        return {}
+
+    monkeypatch.setattr(
+        training,
+        "train_model_c",
+        lambda root, models, selection, **opts: capture(root, selection, **opts),
+    )
+    monkeypatch.setattr(
+        tuning_pipeline,
+        "run_tuning_flow",
+        lambda root, selection, space, **opts: capture(root, selection, **opts),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "cli",
+            "--region",
+            region,
+            "--profile",
+            "features-unified2-example",
+            "--train-months",
+            "2025-06",
+            "--validation-start",
+            "2025-07",
+            "--validation-end",
+            "2025-07",
+            "--target-policy",
+            policy,
+            "--training-features",
+            "month",
+        ],
+    )
+    training.main()
+    tuning.main()
+    assert seen == [(policy, ("month",))] * 2
+    config = tmp_path / "trial.json"
+    config.write_text(
+        json.dumps(
+            {
+                "region": region,
+                "training_settings": {"rounds": 2},
+                "tuning_validation_months": ["2025-07"],
+                "training_features": ["month"],
+                "target_choice": policy,
+            }
+        )
+    )
+    monkeypatch.setattr(sys, "argv", sys.argv[:-4] + ["--settings", str(config)])
+    training.main()
+    assert seen == [(policy, ("month",))] * 3
+    sys.argv.extend(["--target-policy", "B" if region == "daejeon" else "T01"])
+    with pytest.raises(SystemExit) as error:
+        training.main()
+    assert error.value.code == 1 and len(seen) == 3
+
+
+def test_interrupted_append_keeps_recorded_month(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    plan = seoul_plan(tmp_path)
+    month = "2024-01"
+    plan.generate(month)
+    folder = plan.folder(month)
+    first = plan.verify(month)
+    originals = {path: checksum(path) for path in folder.iterdir()}
+    for m in (month, "2024-02"):
+        build_rental_status(plan.drive, m)
+    original_replace = Path.replace
+
+    def interrupt(source, destination):
+        if destination == folder / "manifest.json":
+            raise PermissionError("명세 쓰기 중단")
+        return original_replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(PermissionError, match="명세 쓰기 중단"):
+            plan.generate(month)
+    assert {p: checksum(p) for p in folder.iterdir()} == originals
+    assert plan.verify(month) == first
+    plan.generate(month)
+    assert plan.verify(month) == first
+
+
+def test_rules_cannot_swap_weight_or_region(monthly):
+    identity_inputs(monthly)
+    plan = replace(monthly, station_identity=True, unified_revision=1)
+    month = "2025-06"
+    plan.generate(month)
+    folder = plan.folder(month)
+    manifest = folder / "manifest.json"
+    info = json.loads(manifest.read_bytes())
+    with pytest.raises(ValueError, match="지역"):
+        bundle.choose(info, "T02")
+    info["target_files"][bundle.ESTIMATED]["rules"]["C"]["estimated_weight"] = 1
+    manifest.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="판본"):
+        replace(plan, target_policy="C").verify(month)
+    with pytest.raises(ValueError, match="단일 정답"):
+        bundle.choose({"target_basis": daejeon_policy.BASES["A"]}, "B")
+
+
+def test_status_corruption_is_not_missing(tmp_path):
+    plan = seoul_plan(tmp_path)
+    table = build_rental_status(plan.drive, "2024-01")
+    table.write_bytes(b"broken")
+    with pytest.raises(ValueError, match="판정표 읽기"):
+        plan.generate("2024-01")
+    assert not plan.folder("2024-01").exists()

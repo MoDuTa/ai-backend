@@ -11,7 +11,7 @@ import duckdb
 from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
-from ai_backend.features import local_data, unified
+from ai_backend.features import local_data, target_bundle, unified
 from ai_backend.features.daejeon_periods import check_training_periods, split
 from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.features.monthly_quality import read_report
@@ -94,9 +94,10 @@ def check_month_manifest(
     basis: str,
     dataset_id: str,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
+    policy=None,
 ) -> dict:
     """목록 조회 이후 교체된 파일도 실제 결합할 시점에 다시 확인한다."""
-    info = read_report(path, preserve_io=True)
+    info = target_bundle.choose(read_report(path, preserve_io=True), policy)
     if artifact_region(info) != region or info.get("month", month) != month:
         raise ValueError(f"{month} 학습셋의 지역 또는 월이 요청과 다릅니다.")
     if manifest_target_basis(info) != basis:
@@ -140,6 +141,7 @@ def prepare_model_c_data(
     progress: Callable[[str], None] | None = None,
     expected_datasets: dict[str, str] | None = None,
     training_features: tuple[str, ...] | None = None,
+    policy: str | None = None,
 ) -> Iterator[PreparedModelCData]:
     """Join the selected split once; keep all validation features for inventory scoring."""
     if not validation or validation != validation_months(
@@ -151,9 +153,10 @@ def prepare_model_c_data(
     months = (*training, *validation)
     if region == DAEJEON:
         check_training_periods(training, validation)
+    sources = target_bundle.select_sources(sources, months, policy)
     coverage = None
     if profile.startswith(unified.PREFIX):
-        coverage = period_report(dataset_dir / profile, training, validation)
+        coverage = period_report(dataset_dir / profile, training, validation, policy)
         if groups is None:
             groups = tuple(coverage.groups)
         coverage.check(groups)
@@ -170,7 +173,7 @@ def prepare_model_c_data(
         scratch = Path(tmp)
         snapshots = snapshot_validation_sources(sources, validation, scratch)
         local_sources = sources | snapshots
-        target_basis = validate_target_basis(local_sources, months)
+        target_basis = validate_target_basis(local_sources, months, policy)
         available_columns = feature_columns([local_sources[month][0] for month in months])
         # 사용하지 않는 열도 학습셋 전체의 공유 제한 및 원본 검사를 유지한다.
         columns = available_columns
@@ -204,13 +207,13 @@ def prepare_model_c_data(
                     sources[month],
                     dataset_dir,
                     "training" if month in training else "validation",
-                    content_paths=snapshots.get(month),
+                    content_paths=snapshots.get(month), policy=policy,
                 )
                 dataset_id = dataset_reference(version)["sha256"]
                 if expected_datasets is not None and expected_datasets.get(month) != dataset_id:
                     raise ValueError(f"품질 확인 이후 {month} 학습셋이 변경됐습니다.")
                 info = check_month_manifest(
-                    files[-1], month, region, target_basis, dataset_id, horizon
+                    files[-1], month, region, target_basis, dataset_id, horizon, policy
                 )
                 unified.validate_manifest(info, profile)
                 if coverage:
@@ -252,7 +255,7 @@ def prepare_model_c_data(
                         cutoffs[month],
                         staged_columns,
                         region=region,
-                        horizon=horizon,
+                        horizon=horizon, policy=policy,
                     )
                 if file_versions(files) != versions:
                     raise ValueError(

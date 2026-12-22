@@ -152,7 +152,7 @@ def tune_model_c(
         region=region,
         threads=space.fixed_settings[schema.thread_key],
         progress=lambda month: notify(f"{month} 입력 준비"),
-        expected_datasets=expected_datasets,
+        expected_datasets=expected_datasets, policy=selection.policy,
         training_features=groups,
         horizon=horizon,
     ) as data:
@@ -206,6 +206,10 @@ def tune_model_c(
             "optuna_version": optuna.__version__,
             "code_version": code_version(),
         }
+
+        if region == SEOUL and "selected_policy" in metadata["datasets"][0]:
+            ref = metadata["datasets"][0]
+            metadata.update(selected_policy=ref["selected_policy"], target_policy_version=ref["target_policy_version"])
 
         def objective(trial: optuna.Trial) -> float:
             try:
@@ -334,6 +338,8 @@ def main() -> None:
         help="학습 피처 묶음 ID. 값 없이 지정하면 기본 열만 사용",
     )
     parser.add_argument("--dataset-dir", type=Path, default=storage_settings.TRAINING_SETS)
+    from ai_backend.features.target_bundle import policy_for
+    parser.add_argument("--target-policy", choices=("T01", "T02", "A", "B", "C"))
     parser.add_argument("--profile")
     parser.add_argument("--train-months", nargs="+")
     parser.add_argument("--validation-start")
@@ -384,6 +390,7 @@ def main() -> None:
             args.validation_start or validation[0],
             args.validation_end or validation[-1],
             args.max_minutes or saved.get("max_minutes", 60),
+            args.target_policy or policy_for(saved),
         )
         if not all(
             (
