@@ -21,8 +21,17 @@ def _number(value):
 
 
 def _inventory(report, minutes):
-    score = report.get("overall", {}).get(f"inventory_{minutes}", {})
-    return _number(score.get("mae") if score.get("samples") else None)
+    key = f"inventory_{minutes}"
+    score = report.get("overall", {}).get(key, {})
+    if not score.get("samples"):
+        return "—"
+    value = _number(score.get("mae"))
+    monthly = report.get("monthly", {})
+    months = report.get("evaluation_months") or monthly
+    counts = [monthly.get(m, {}).get(key, {}).get("samples", 0) for m in months]
+    if report.get("period_issue") or not all(counts) or sum(counts) != score["samples"]:
+        return f"{value} (부분)"
+    return value
 
 
 def comparison_rows(results: tuple[ExperimentResult, ...], metric: str, baseline: str):
@@ -55,7 +64,9 @@ def comparison_rows(results: tuple[ExperimentResult, ...], metric: str, baseline
         entry = result.entry
         key = entry.workflow_id
         report = result.report or {}
-        overall = report.get("overall", {})
+        overall = (
+            {} if report.get("selection_unavailable_reason") else report.get("overall", {})
+        )
         value = target_average(
             overall, metric, PredictionHorizon(report.get("max_minutes", 60))
         )

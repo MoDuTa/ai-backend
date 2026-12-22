@@ -644,6 +644,7 @@ def validate_and_publish(
             if (
                 stored.get("overall") != report["overall"]
                 or stored.get("monthly") != report["monthly"]
+                or stored.get("pooled_flows") != report.get("pooled_flows")
                 or stored.get("target_averages") != report["target_averages"]
                 or "selection_score" not in stored
                 or stored["selection_score"] != report["selection_score"]
@@ -659,6 +660,8 @@ def validate_and_publish(
                 for target, row in scores.items():
                     for metric, value in row.items():
                         verify_point(f"{prefix}{target}/{metric}", value, step=step)
+            for metric, value in report.get("pooled_flows", {}).items():
+                verify_point(f"pooled_flows/{metric}", value)
             verify_point("score", report["selection_score"])
             for prefix, step, row in (
                 ("", 0, report["target_averages"]["overall"]),

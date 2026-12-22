@@ -27,7 +27,7 @@ from ai_backend.training.evaluation_context import (
 from ai_backend.training.experiment_metadata import experiment_metadata
 from ai_backend.training.feature_selection import training_columns, training_groups
 from ai_backend.training.inventory_benchmarks import METHODS, PERIODS
-from ai_backend.training.model_c_data import parse_months, read_target_basis
+from ai_backend.training.model_c_data import manifest_target_basis, parse_months
 from ai_backend.training.model_c_metrics import (
     SELECTION_METRICS,
     target_average,
@@ -446,37 +446,73 @@ def saved_report(run: ModelRun) -> dict | None:
     return None
 
 
+def flow_counts_match(report: dict) -> bool:
+    """Compare only known counts. Older reports may omit candidate counts."""
+    horizon = PredictionHorizon(report.get("max_minutes", 60))
+    for target in horizon.flow_metrics:
+        overall = report["overall"].get(target, {})
+        for key in ("samples", "candidate_samples"):
+            total = overall.get(key)
+            if total is None:
+                continue
+            counts = [row.get(target, {}).get(key) for row in report["monthly"].values()]
+            if None not in counts and sum(counts) != total:
+                return False
+    return True
+
+
 def read_report(
-    path: Path, profile: str, *, region: str = SEOUL, expected_run_id: str | None = None
+    path: Path,
+    profile: str,
+    *,
+    region: str = SEOUL,
+    expected_run_id: str | None = None,
+    legacy_model_run_id: str | None = None,
 ) -> dict | None:
+    def read_metric(metric: dict, key: str) -> dict:
+        samples = metric.get("samples", 0)
+        if type(samples) is not int or samples < 0:
+            raise ValueError(f"검증 행 수가 올바르지 않습니다. {key}")
+        values = {"samples": samples}
+        if metric.get("candidate_samples") is not None:
+            candidates = metric["candidate_samples"]
+            if type(candidates) is not int or candidates < samples:
+                raise ValueError("이용량 후보 표본 수가 올바르지 않습니다.")
+            values["candidate_samples"] = candidates
+        for metric_name in (
+            "mae",
+            "mse",
+            "rmse",
+            "bias",
+            "wape",
+            "r2",
+            "within_1_pct",
+            "within_2_pct",
+        ):
+            if metric_name != "mae" and metric_name not in metric:
+                continue
+            value = finite_value(metric.get(metric_name))
+            if value is not None and (
+                (metric_name not in ("bias", "r2") and value < 0)
+                or (metric_name == "r2" and (value > 1 or samples < 2))
+                or (metric_name in ("bias", "wape") and not samples)
+            ):
+                raise ValueError(f"검증 지표 값이 올바르지 않습니다. {key}")
+            values[metric_name] = value
+        return values
+
     def metric_row(row: dict) -> dict:
         # 이전 120분 기록은 마지막 한 시간의 두 점수를 단일 모델 점수로 환산할 수 없다.
         if horizon.max_minutes == 120 and not set(horizon.targets).issubset(row):
             raise ValueError("120분 평가에 필요한 구간별 지표가 없습니다.")
         metrics = {}
         for key in horizon.metric_keys:
-            if region != SEOUL and key.startswith("inventory_"):
+            if (
+                region != SEOUL or report.get("inventory_included") is False
+            ) and key.startswith("inventory_"):
                 continue
             metric = row.get(key, {})
-            samples = metric.get("samples", 0)
-            if type(samples) is not int or samples < 0:
-                raise ValueError(f"검증 행 수가 올바르지 않습니다. {key}")
-            values = {"samples": samples}
-            for metric_name in (
-                "mae",
-                "mse",
-                "rmse",
-                "bias",
-                "within_1_pct",
-                "within_2_pct",
-            ):
-                if metric_name != "mae" and metric_name not in metric:
-                    continue
-                value = finite_value(metric.get(metric_name))
-                if metric_name != "bias" and value is not None and value < 0:
-                    raise ValueError(f"검증 지표 값이 올바르지 않습니다. {key}")
-                values[metric_name] = value
-            metrics[key] = values
+            metrics[key] = read_metric(metric, key)
         return metrics
 
     manifest_path = path.with_name("manifest.json")
@@ -485,6 +521,31 @@ def read_report(
         # 지역 정보가 없는 기존 지표는 같은 폴더의 manifest를 따른다.
         manifest = read_json(manifest_path) if manifest_path.is_file() else {}
         if manifest.get("workflow_experiment") != report.get("workflow_experiment"):
+            return None
+        # 이전 모델 실행 ID 경로에 복사된 평가는 원래 평가 ID가 남을 수 있다.
+        # 카탈로그에서 모델을 하나로 확정한 경우에만 개별 점수 조회를 허용한다.
+        evaluation_id = report.get("evaluation_id", manifest.get("run_id"))
+        legacy_copy = (
+            manifest.get("run_id") is not None and evaluation_id != manifest["run_id"]
+        )
+        if legacy_copy and not (
+            legacy_model_run_id
+            and "model_identity" not in manifest
+            and manifest.get("model_run_id") == legacy_model_run_id
+            and report.get("run_id") == legacy_model_run_id
+            and isinstance(evaluation_id, str)
+            and evaluation_id.startswith("eval-")
+        ):
+            return None
+        identity = {
+            "run_id": manifest.get("model_run_id", manifest.get("run_id")),
+            "profile": profile,
+            **{k: manifest[k] for k in ("max_minutes", "target_basis") if k in manifest},
+        }
+        if manifest.get("profile", profile) != profile or any(
+            value is not None and key in report and report[key] != value
+            for key, value in identity.items()
+        ):
             return None
         if expected_run_id is not None and any(
             item.get("run_id") != expected_run_id or item.get("profile") != profile
@@ -500,7 +561,7 @@ def read_report(
             "max_minutes": horizon.max_minutes,
             "region": region,
             "profile": profile,
-            "target_basis": read_target_basis(manifest_path),
+            "target_basis": manifest_target_basis(manifest),
             "overall": metric_row(report["overall"]),
             "monthly": {
                 month: metric_row(row)
@@ -508,6 +569,17 @@ def read_report(
                 if MONTH_PATTERN.fullmatch(month)
             },
         }
+        if "pooled_flows" in report:
+            pooled = read_metric(report["pooled_flows"], "pooled_flows")
+            if pooled["samples"] != sum(
+                result["overall"][t]["samples"] for t in horizon.targets
+            ) or pooled.get("candidate_samples") != sum(
+                result["overall"][t]["candidate_samples"] for t in horizon.targets
+            ):
+                raise ValueError("구간별 표본 수와 통합 표본 수가 다릅니다.")
+            result["pooled_flows"] = pooled
+        if region == SEOUL and type(report.get("inventory_included")) is bool:
+            result["inventory_included"] = report["inventory_included"]
         # 선택 기능 초기 모델은 manifest에만 피처를 기록했다.
         groups = _saved_groups(manifest)
         if groups is not None:
@@ -528,17 +600,42 @@ def read_report(
         return None
     if isinstance(report.get("training_diagnostics"), dict):
         result["training_diagnostics"] = report["training_diagnostics"]
-    if region == SEOUL:
+    if region == SEOUL and result.get("inventory_included") is not False:
         if isinstance(report.get("inventory_breakdown"), dict):
             result["inventory_breakdown"] = report["inventory_breakdown"]
         result["inventory_notes"] = report.get("inventory_notes", [])
         if comparison := read_inventory_comparison(report.get("inventory_comparison")):
             result["inventory_comparison"] = comparison
-        if comparison := read_inventory_comparison(report.get("inventory_comparison_120")):
+        if comparison := read_inventory_comparison(
+            report.get("inventory_comparison_120")
+        ):
             result["inventory_comparison_120"] = comparison
+    try:
+        requested = parse_months(
+            manifest.get("evaluation_months", manifest.get("validation_months", []))
+        )
+        recorded = parse_months(report.get("evaluation_months", []))
+        if requested or recorded:
+            result["evaluation_months"] = list(requested or recorded)
+        if (requested and recorded and requested != recorded) or (
+            (requested or recorded)
+            and set(requested or recorded) != set(result["monthly"])
+        ):
+            result["period_issue"] = "요청 월과 평가 기록이 다릅니다."
+            if requested and recorded and requested != recorded:
+                result["period_issue"] += f" 결과 파일 요청 월 {', '.join(recorded)}"
+    except ValueError:
+        result["period_issue"] = "평가 요청 기간을 확인할 수 없습니다."
     reason = report.get("selection_unavailable_reason")
+    if legacy_copy:
+        reason = "이전 기록의 평가 ID가 달라 개별 점수만 표시합니다."
+    elif result.get("period_issue"):
+        reason = result["period_issue"] + " 부분 결과는 순위에서 제외합니다."
+    elif not flow_counts_match(result):
+        reason = "월별·전체 표본 수가 일치하지 않아 순위에서 제외합니다."
     if isinstance(reason, str) and reason:
         result["selection_unavailable_reason"] = reason
+        result.pop("pooled_flows", None)
     if (metric := report.get("selection_metric")) in SELECTION_METRICS:
 
         def averages(row: dict) -> dict:
@@ -560,7 +657,6 @@ def read_report(
     if (kind := report.get("evaluation_kind")) in tuple(EVALUATION_LABELS):
         result["evaluation_kind"] = kind
     for key in (
-        "evaluation_months",
         "model_training_months",
         "model_validation_months",
     ):
@@ -570,7 +666,7 @@ def read_report(
             except ValueError:
                 pass
     context = report.get("comparison_context")
-    if isinstance(context, dict):
+    if isinstance(context, dict) and not legacy_copy:
         # A copied or partially synced metrics file must match its manifest before ranking.
         try:
             expected = comparison_context_from_references(
@@ -651,10 +747,10 @@ def read_inventory_comparison(report: object) -> dict | None:
             },
         }
         if stock_coverage:
-            raw_count = row["candidate_samples"]
+            raw_count = row.get("candidate_samples")
             candidates = None if raw_count is None else sample_count(raw_count)
             observed = sample_count(row["observed_samples"])
-            if candidates is None and row["observation_coverage_pct"] is not None:
+            if candidates is None and row.get("observation_coverage_pct") is not None:
                 raise ValueError(
                     "재고 후보 수가 불명확한 경우 확보율을 계산할 수 없습니다."
                 )
@@ -663,15 +759,22 @@ def read_inventory_comparison(report: object) -> dict | None:
             result.update(
                 candidate_samples=candidates,
                 observed_samples=observed,
-                observation_coverage_pct=finite_value(row["observation_coverage_pct"]),
+                observation_coverage_pct=finite_value(row.get("observation_coverage_pct")),
             )
         return result
 
     if not isinstance(report, dict):
         return None
     try:
+        failures = report.get("failures", {})
+        if any(
+            month not in report["monthly"] or reason not in ("history", "stock")
+            for month, reason in failures.items()
+        ):
+            return None
         return {
             "history_days": sample_count(report["history_days"]),
+            **({"failures": failures} if failures else {}),
             "overall": score(report["overall"], stock_coverage=True),
             "monthly": {
                 month: score(row, stock_coverage=True)
@@ -752,7 +855,12 @@ def evaluation_reports(
                     continue
             except (OSError, TypeError, ValueError):
                 continue
-            report = read_report(artifacts / "metrics.json", run.profile, region=run.region)
+            report = read_report(
+                artifacts / "metrics.json",
+                run.profile,
+                region=run.region,
+                legacy_model_run_id=run.version if folder in legacy_folders else None,
+            )
             if report and report.get("max_minutes", 60) == run.horizon.max_minutes:
                 # Reloaded evaluations must still belong to the baseline/Trial used to score them.
                 if "comparison_model" in report and report[

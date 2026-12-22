@@ -100,10 +100,22 @@ def test_month_and_target_metrics_share_rows_and_pool_errors_before_taking_roots
         "mae": None,
         "mse": None,
         "rmse": None,
+        "candidate_samples": 1,
+        "bias": None,
+        "r2": None,
+        "wape": None,
     }
     assert report["monthly"]["2024-02"][TARGETS[0]]["rmse"] == pytest.approx(
         math.sqrt(56 / 3)
     )
+    assert overall[TARGETS[0]]["r2"] == pytest.approx(1 - 56 / 20)
+    assert overall[TARGETS[0]]["bias"] == -3
+    assert overall[TARGETS[0]]["wape"] == 100
+    assert overall[TARGETS[1]]["r2"] is None
+    assert overall[TARGETS[2]]["r2"] is None
+    assert overall[TARGETS[2]]["candidate_samples"] == 4
+    assert report["pooled_flows"]["samples"] == 11
+    assert report["pooled_flows"]["mae"] == pytest.approx(23 / 11)
     averages = report["target_averages"]
     assert averages["overall"] == pytest.approx(
         {"mae": 2.25, "mse": 7.75, "rmse": (math.sqrt(14) + 7) / 4}
@@ -239,6 +251,21 @@ def test_resume_monthly_validation_and_recover_partial(tmp_path, monkeypatch):
         calls.clear()
         assert run(checkpoint) == expected and not calls
         first = root / "2024-01.json"
+        # Even with a valid checksum, a pre-extension checkpoint must be rescored.
+        import json
+
+        from ai_backend.training.monthly_checkpoint import digest
+
+        for legacy in (True, False):
+            record = json.loads(first.read_bytes())
+            payload = record["payload"]
+            if legacy:
+                del payload["identity"]["flow_statistics"]
+            del payload["flows"][TARGETS[0]]["actual_m2"]
+            record["sha256"] = digest(payload)
+            first.write_text(json.dumps(record), encoding="utf8")
+            assert run(checkpoint) == expected and calls == [1]
+            calls.clear()
         first.write_bytes(b"broken")
         assert run(checkpoint) == expected and calls == [1]
         prior = first.read_bytes()
@@ -249,6 +276,8 @@ def test_resume_monthly_validation_and_recover_partial(tmp_path, monkeypatch):
 
         with monkeypatch.context() as scoped:
             scoped.setattr(metrics, "score_inventory", fail)
+            with pytest.raises(MemoryError, match="2024-01 평가 중 메모리 부족"):
+                run(None)
             with pytest.raises(RuntimeError, match="재고 검증 실패"):
                 run(changed)
         assert (root / "2024-01.partial.json").exists()
@@ -271,7 +300,7 @@ def test_resume_monthly_validation_and_recover_partial(tmp_path, monkeypatch):
 
 
 def test_inventory_checkpoint_preserves_periods_and_tracks_inputs(tmp_path):
-    from ai_backend.training.inventory_benchmarks import StockErrors
+    from ai_backend.training.flow_errors import FlowErrors
     from ai_backend.training.monthly_checkpoint import (
         MonthlyCheckpoint,
         inventory_inputs,
@@ -313,7 +342,21 @@ def test_inventory_checkpoint_preserves_periods_and_tracks_inputs(tmp_path):
     cp.save(month, {**identity(), "version": 2}, {}, {})
     assert cp.load(month, identity()) is None
     cp.save(
-        month, identity(), {"test": StockErrors(2, 3, 5, -1)}, {60: scores, 120: scores}
+        month,
+        identity(),
+        {
+            "test": FlowErrors(
+                2,
+                3,
+                5,
+                -1,
+                candidates=2,
+                actual_absolute=3,
+                actual_mean=1.5,
+                actual_m2=0.5,
+            )
+        },
+        {60: scores, 120: scores},
     )
     flows, restored = cp.load(month, identity())
     assert flows["test"].signed == -1
@@ -1647,3 +1690,129 @@ def test_interrupted_listing_preserves_next_month_regardless_of_scan_order(
         )
         assert resumed["monthly"]["2024-03"]["inventory_60"]["samples"] == 0
         assert resumed["monthly"]["2024-04"]["inventory_60"]["samples"] == 1
+
+
+@pytest.mark.parametrize("minutes", [30, 60, 120])
+def test_paired_flow_statistics_by_horizon(tmp_path, minutes):
+    from ai_backend.training.prediction_horizons import PredictionHorizon
+
+    horizon = PredictionHorizon(minutes)
+    columns = {"feature": [0, 1, 2, 3]}
+    for key in horizon.targets:
+        columns[f"target_{key}"] = (
+            [1, 3, None, None] if key.startswith("rental_0") else [0, 0, 0, None]
+        )
+    source = tmp_path / "batch.parquet"
+    pq.write_table(pa.table(columns), source)
+
+    def predict(batch):
+        index = batch.column(0).to_numpy()
+        return {
+            key: np.array([0, 2, 100, 100])[index]
+            if key == "rental_0_30"
+            else np.ones(len(index))
+            for key in horizon.targets
+        }
+
+    with duckdb.connect() as db:
+        files = {"2024-01": source}
+        result = evaluate_months(
+            db,
+            files,
+            files,
+            tuple(files),
+            ScoringFeatures("x.feature", "", 1, predict),
+            None,
+            horizon=horizon,
+            include_inventory=False,
+        )
+    scores = result["overall"]
+    assert set(scores) == set(horizon.flow_metrics)
+    assert scores["rental_0_30"] == {
+        "samples": 2,
+        "candidate_samples": 3,
+        "mae": 1,
+        "mse": 1,
+        "rmse": 1,
+        "bias": -1,
+        "wape": 50,
+        "r2": 0,
+    }
+    assert scores["return_0_30"]["bias"] == 1
+    assert scores["return_0_30"]["wape"] is None
+    assert scores["return_0_30"]["r2"] is None
+    if minutes >= 60:
+        assert scores["rental_0_60"]["r2"] == 1
+        assert scores["rental_0_60"]["wape"] == 0
+        assert scores["rental_0_60"]["samples"] == 2
+    if minutes == 120:
+        assert scores["rental_0_120"]["bias"] == 1
+        assert scores["rental_0_120"]["wape"] == 50
+        assert scores["return_0_120"]["bias"] == 3
+
+
+def test_flow_batches_match_direct_and_keep_invalid_prediction_error():
+    from ai_backend.training.flow_errors import FlowErrors
+
+    actual = np.array([0.0, 0.0, 5.0, np.inf, 12.0, np.nan])
+    predicted = np.array([1.0, 8.0, 2.0, 40.0, 14.0, 16.0])
+    total = FlowErrors()
+    for subset in (slice(0, 2), slice(2, 6)):
+        total.add_pairs(actual[subset], predicted[subset], len(actual[subset]))
+    assert total.report() == pytest.approx(
+        {
+            "samples": 4,
+            "candidate_samples": 6,
+            "mae": 3.5,
+            "mse": 19.5,
+            "rmse": math.sqrt(19.5),
+            "bias": 2,
+            "wape": 1400 / 17,
+            "r2": 1 - 78 / 96.75,
+        }
+    )
+    predicted[-1] = np.nan
+    with pytest.raises(ValueError, match="예측값"):
+        total.add_pairs(actual, predicted, 6)
+
+
+def test_stock_failure_is_distinct_from_missing_observations(tmp_path, monkeypatch):
+    import json
+
+    from ai_backend.training import model_c_metrics
+    from ai_backend.training.model_catalog import read_report
+    from ai_backend.ui.model_c_results import inventory_status
+
+    files = {m: write_month(tmp_path, m, [[1]] * 4) for m in ("2024-01", "2024-02")}
+    scoring = ScoringFeatures(
+        "x.feature", "", 1, lambda b: {k: np.ones(b.num_rows) for k in TARGETS}
+    )
+    original = model_c_metrics.score_inventory
+
+    def fail_second(db, folder, path, month, *args, **kwargs):
+        if month == "2024-02":
+            raise OSError("offline")
+        return original(db, folder, path, month, *args, **kwargs)
+
+    monkeypatch.setattr(model_c_metrics, "score_inventory", fail_second)
+    with duckdb.connect() as db:
+        result = evaluate_months(db, files, files, tuple(files), scoring, None)
+    path = tmp_path / "metrics.json"
+    path.write_text(json.dumps(result), encoding="utf8")
+    saved = read_report(path, "features-base")
+    assert saved["pooled_flows"] == result["pooled_flows"]
+    status = inventory_status(saved, 60)
+    assert "미완료" in status
+    assert "2024-01 실측 부족" in status
+    assert "2024-02 실측 조회 실패" in status
+    assert saved["inventory_comparison"]["overall"]["candidate_samples"] is None
+
+
+def test_constant_fractional_observations_have_no_r2_across_batches():
+    from ai_backend.training.flow_errors import FlowErrors
+
+    total = FlowErrors()
+    for size in (3, 2):
+        total.add_pairs(np.full(size, 0.1), np.ones(size), size)
+    assert total.report()["r2"] is None
+    assert total.report()["bias"] == pytest.approx(0.9)

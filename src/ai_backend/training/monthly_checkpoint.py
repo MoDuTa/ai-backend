@@ -14,6 +14,7 @@ from tempfile import NamedTemporaryFile
 from ai_backend.checkpoint_files import direct_path, windows_access
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.registry import TARGET_EVIDENCE_FILES
+from ai_backend.training.flow_errors import FlowErrors
 from ai_backend.training.inventory_benchmarks import (
     HISTORY_DAYS,
     InventoryScores,
@@ -199,6 +200,7 @@ class MonthlyCheckpoint:
         return {
             # v4부터 검증된 사본으로 재고 통계를 계산한다.
             "version": 4 if "stock" in inputs else 2,
+            "flow_statistics": 2,
             "model": self.model,
             "month": month,
             "months": list(months),
@@ -372,7 +374,11 @@ class MonthlyCheckpoint:
                             ):
                                 del previous["inputs"][name]
                     if digest(previous) == digest(identity):
-                        return errors(payload["flows"]), {
+                        flows = {
+                            k: FlowErrors.restore(v)
+                            for k, v in payload["flows"].items()
+                        }
+                        return flows, {
                             int(key): restore_stock(row)
                             for key, row in payload["stocks"].items()
                         }

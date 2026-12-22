@@ -43,7 +43,11 @@ from ai_backend.training.model_catalog import (
 from ai_backend.training.run_history import HISTORY_ERRORS, Operator
 from ai_backend.training.tuning_comparison import has_trial_reference
 from ai_backend.ui.data_workspace import COLUMN_MEANINGS
-from ai_backend.ui.model_c_results import EVALUATION_METRICS, comparison_panel
+from ai_backend.ui.model_c_results import (
+    EVALUATION_METRICS,
+    comparison_panel,
+    evaluation_summary,
+)
 from ai_backend.ui.model_diagnostics import settings_panel, training_panel
 from ai_backend.ui.q04 import q04_panel
 from ai_backend.ui.training_job import EvaluationJob
@@ -566,12 +570,16 @@ def validation_workspace(
                     evaluation_id,
                 )
                 new_reports[key] = (label, report)
-                message = f"{phase} 완료 · {first} ~ {last}"
+                message = f"{phase} {evaluation_summary(report)} · 요청 {first} ~ {last}"
                 if warning := report.get("record_warning"):
                     message += f" · 로컬 결과 저장됨 · {warning}"
                 status.set_text(message)
                 remember_metric(metric.value)
                 draw_results(key)
+            except MemoryError as exc:
+                if not client.is_deleted:
+                    reason = str(exc) or "메모리 부족"
+                    status.set_text(f"검증 실패 · 요청 {first} ~ {last} · {reason}")
             except (
                 *HISTORY_ERRORS,
                 ImportError,

@@ -278,6 +278,12 @@ class TrackedRun:
                 for key, value in row.items()
                 if value is not None
             )
+        if pooled := report.get("pooled_flows"):
+            points.extend(
+                Metric(f"{split}/pooled_flows/{key}", value, finished, 0)
+                for key, value in pooled.items()
+                if value is not None
+            )
         if (score := report.get("selection_score")) is not None:
             points.append(Metric(f"{split}/score", score, finished, 0))
         if averages := report.get("target_averages"):

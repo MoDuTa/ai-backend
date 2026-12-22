@@ -90,6 +90,7 @@ def test_gains_select_metric_keep_negative_and_handle_zero_or_missing_baseline()
         "feature_columns",
         "holdout_digest",
         "samples",
+        "candidate_samples",
         "kind",
         "target_basis",
         "split",
@@ -108,6 +109,10 @@ def test_incompatible_models_or_samples_do_not_show_an_improvement(change):
         candidate["comparison_context"]["datasets"]["2024-03"] = "b" * 64
     elif change == "samples":
         candidate["monthly"]["2024-03"][TARGETS[0]]["samples"] += 1
+    elif change == "candidate_samples":
+        for scores, count in ((baseline, 4), (candidate, 6)):
+            for row in (scores["overall"], scores["monthly"]["2024-03"]):
+                row[TARGETS[0]]["candidate_samples"] = count
     elif change == "kind":
         candidate["evaluation_kind"] = "revalidation"
     elif change == "split":

@@ -22,10 +22,10 @@ from ai_backend.features.registry import (
 )
 from ai_backend.scratch import scratch_root
 from ai_backend.storage.inputs import input_path
+from ai_backend.training.flow_errors import FlowErrors
 from ai_backend.training.inventory_benchmarks import (
     HISTORY_DAYS,
     InventoryScores,
-    StockErrors,
     compare_methods,
     load_history,
 )
@@ -126,11 +126,6 @@ def rank_reports[RunId: (int, str)](
     return sorted(scored, key=lambda item: (item[1], item[0]))
 
 
-def add_errors(errors: StockErrors, actual: np.ndarray, predicted: np.ndarray) -> None:
-    usable = np.isfinite(actual)
-    errors.add(predicted[usable] - actual[usable])
-
-
 def lightgbm_scoring(
     fields: str,
     joins: str,
@@ -170,8 +165,8 @@ def score_flows(
     source: str,
     features: ScoringFeatures,
     horizon=DEFAULT_HORIZON,
-) -> dict[str, StockErrors]:
-    scores = {key: StockErrors() for key in horizon.flow_metrics}
+) -> dict[str, FlowErrors]:
+    scores = {key: FlowErrors() for key in horizon.flow_metrics}
     labels = ", ".join(f"x.target_{target}" for target in horizon.targets)
     batches = db.sql(
         f"SELECT {features.fields}, {labels} FROM read_parquet(?) x {features.joins}",
@@ -186,8 +181,13 @@ def score_flows(
             )
             for index, key in enumerate(horizon.targets)
         }
+        # 캐시의 LEFT JOIN이 추가한 전체 정답 결측 행은 후보에 포함하지 않는다.
+        eligible = np.zeros(batch.num_rows, dtype=bool)
+        for values in actuals.values():
+            eligible |= np.isfinite(values)
+        candidates = int(eligible.sum())
         for key in horizon.targets:
-            add_errors(scores[key], actuals[key], estimates[key])
+            scores[key].add_pairs(actuals[key], estimates[key], candidates)
         for mode in ("rental", "return"):
             # 행별로 합산한 관측값과 예측값 간 오차를 계산한다. 결측은 뒤 누적 구간에도 유지된다.
             actual = actuals[f"{mode}_0_30"]
@@ -196,7 +196,7 @@ def score_flows(
                 key = f"{mode}_{start}_{end}"
                 actual = actual + actuals[key]
                 prediction = prediction + estimates[key]
-                add_errors(scores[f"{mode}_0_{end}"], actual, prediction)
+                scores[f"{mode}_0_{end}"].add_pairs(actual, prediction, candidates)
     return scores
 
 
@@ -444,8 +444,9 @@ def evaluate_months(
     """Score flows for every run; tuning trials can skip inventory and its historical baselines."""
     selection_metric = normalize_selection_metric(selection_metric)
     monthly, inventory_notes = {}, []
-    totals = {key: StockErrors() for key in horizon.flow_metrics}
+    totals = {key: FlowErrors() for key in horizon.flow_metrics}
     durations = horizon.inventory_minutes if include_inventory else ()
+    failures = {m: {} for m in durations}
     comparisons = {m: {} for m in durations}
     stock_totals = {m: InventoryScores() for m in durations}
     if include_inventory and drive_root is not None:
@@ -560,7 +561,7 @@ def evaluate_months(
             scores = score_flows(db, str(flow_file), month_features, horizon)
             stocks = {}
             for minutes in durations:
-                inventory = InventoryScores()
+                inventory = InventoryScores(candidates=None)
                 use_history = False
                 try:
                     if stock_dir is not None and (
@@ -583,6 +584,7 @@ def evaluate_months(
                         ) from exc
                     if isinstance(exc, MemoryError):
                         raise
+                    failures[minutes][month] = "history"
                     inventory_notes.append(
                         f"{month} 과거 대여·반납 집계를 읽지 못했습니다. {exc}"
                     )
@@ -608,6 +610,7 @@ def evaluate_months(
                         ) from exc
                     if isinstance(exc, (MemoryError, ValueError)):
                         raise
+                    failures[minutes][month] = "stock"
                     inventory_notes.append(
                         f"{month} 실측 재고를 읽지 못했습니다. {exc}"
                     )
@@ -667,11 +670,18 @@ def evaluate_months(
                 else None
             )
             cached = checkpoint.load(month, identity, present=present)
+        if cached is not None and (
+            cached[0].keys() != totals.keys() or cached[1].keys() != stock_totals.keys()
+        ):
+            cached = None
         if cached is None:
             if snapshot is not None:
                 # Preserve the selected inputs even if prediction or final verification fails.
                 checkpoint.save(month, identity, {}, {}, partial=True)
-            scores, stocks = compute(month, identity, evidence)
+            try:
+                scores, stocks = compute(month, identity, evidence)
+            except MemoryError as exc:
+                raise MemoryError(f"{month} 평가 중 메모리 부족") from exc
             if checkpoint:
                 if durations:
                     current_dirs, current_evidence, current_files = selection()
@@ -694,7 +704,7 @@ def evaluate_months(
                 checkpoint.save(month, identity, scores, stocks)
         else:
             scores, stocks = cached
-        monthly[month] = summarize(scores)
+        monthly[month] = {key: errors.report() for key, errors in scores.items()}
         for key, errors in scores.items():
             totals[key].merge(errors)
         for minutes, inventory in stocks.items():
@@ -704,7 +714,10 @@ def evaluate_months(
     if snapshot is not None:
         _, final_evidence, final_files = selection()
         snapshot.verify(final_evidence, final_files)
-    overall = summarize(totals)
+    overall = {key: errors.report() for key, errors in totals.items()}
+    pooled = FlowErrors()
+    for target in horizon.targets:
+        pooled.merge(totals[target])
     for minutes, total in stock_totals.items():
         overall[f"inventory_{minutes}"] = total.model.report()
     target_averages = {
@@ -722,6 +735,9 @@ def evaluate_months(
     }
     report = {
         "monthly": monthly,
+        "evaluation_months": list(dict.fromkeys(months)),
+        "pooled_flows": pooled.report(),
+        "inventory_included": include_inventory,
         "overall": overall,
         "max_minutes": horizon.max_minutes,
         "target_averages": target_averages,
@@ -741,6 +757,7 @@ def evaluate_months(
         report[
             "inventory_comparison" if minutes == 60 else "inventory_comparison_120"
         ] = {
+            **({"failures": failures[minutes]} if failures[minutes] else {}),
             "history_days": HISTORY_DAYS,
             "monthly": comparisons[minutes],
             "overall": inventory_total.comparison(),
@@ -750,16 +767,3 @@ def evaluate_months(
             },
         }
     return report
-
-
-def summarize(scores: dict[str, StockErrors]) -> dict[str, dict]:
-    result = {}
-    for key, errors in scores.items():
-        stats = errors.report()
-        result[key] = {
-            "samples": errors.samples,
-            "mae": stats["mae"],
-            "mse": errors.squared / errors.samples if errors.samples else None,
-            "rmse": stats["rmse"],
-        }
-    return result

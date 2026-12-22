@@ -114,6 +114,24 @@ def group(root, region="seoul", name="calendar", scores=(2.0, 1.0, 1.0)):
     return queue, jobs
 
 
+def test_legacy_baseline_does_not_mask_different_candidate_counts(tmp_path):
+    queue, jobs = group(tmp_path)
+    results = group_results(queue, tmp_path / "models", "seoul", "calendar")
+    for result, count in zip(results[1:], (6, 8), strict=True):
+        report = result.report
+        for row in (report["overall"], report["monthly"]["2025-07"]):
+            row["return_60_120"]["candidate_samples"] = count
+
+    rows, note = comparison_rows(results, "mae", jobs[0].id)
+    assert "후보 표본 수" in note
+    assert all(row["rank"] == row["gain"] == "—" for row in rows)
+    assert sorted(row["score"] for row in rows) == ["1.0000", "1.0000", "2.0000"]
+
+    rows, note = comparison_rows(results[:2], "mae", jobs[0].id)
+    assert not note
+    assert rows[0]["rank"] == 1 and rows[0]["gain"] == "+50.00%"
+
+
 def test_ranking_ties_versions_and_unavailable_reference(tmp_path):
     queue, jobs = group(tmp_path)
     results = group_results(queue, tmp_path / "models", "seoul", "calendar")
@@ -123,6 +141,10 @@ def test_ranking_ties_versions_and_unavailable_reference(tmp_path):
     assert [r["gain"] for r in rows] == ["+50.00%", "+50.00%", "기준"]
     assert rows[0]["features"] == 2 and rows[0]["duration"] == "12.34"
     assert rows[0]["stock120"] == "2.7500"
+    results[1].report["monthly"]["2025-07"]["inventory_120"]["samples"] = 0
+    partial, note = comparison_rows(results, "mae", jobs[0].id)
+    assert not note and partial[0]["stock120"] == "2.7500 (부분)"
+    assert partial[0]["rank"] == 1
     rows, note = comparison_rows(results, "mae", jobs[1].id)
     assert rows[-1]["gain"] == "-100.00%"
     for field in ("versions", "samples"):
@@ -223,3 +245,14 @@ def test_nicegui_comparison_uses_only_current_region_and_switches_metric(
             assert rows[0]["demand"] == "2.0000"
 
     asyncio.run(check())
+
+
+def test_partial_report_cannot_recreate_withheld_aggregate(tmp_path):
+    queue, jobs = group(tmp_path)
+    results = group_results(queue, tmp_path / "models", "seoul", "calendar")
+    results[0].report["selection_unavailable_reason"] = "평가 기간 불일치"
+    rows, note = comparison_rows(results, "mae", jobs[0].id)
+    assert "평가 기간 불일치" in note
+    assert rows[0]["score"] == rows[0]["demand"] == "—"
+    assert rows[1]["score"] != "—"
+    assert all(row["rank"] == row["gain"] == "—" for row in rows)

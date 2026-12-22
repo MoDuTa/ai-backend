@@ -115,6 +115,8 @@ def _result(root: Path, models: Path, entry: QueueEntry) -> ExperimentResult:
         fields = (
             "max_minutes",
             "evaluation_kind",
+            "evaluation_months",
+            "period_issue",
             "profile",
             "target_basis",
             "overall",
