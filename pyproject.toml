@@ -20,6 +20,7 @@ dependencies = [
     "oauthlib>=4.0.1",
     "openpyxl>=3.1.5",
     "optuna>=5.1.0",
+    "ortools>=9.15.6755",
     "pandas>=3.1.1",
     "prefect==3.8.8",
     "psutil>=7.2.2",

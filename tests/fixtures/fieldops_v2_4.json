@@ -1,0 +1,202 @@
+{
+  "version": "FieldOps-v2.4",
+  "stationId": "101",
+  "centerId": "C01",
+  "capacity": 25,
+  "truckCapacity": 15,
+  "minInventory": 5,
+  "targetInventory": 10,
+  "maxInventory": 15,
+  "cases": [
+    {
+      "id": "T01-delivery",
+      "stock": 2,
+      "truckAction": "DELIVERY",
+      "truckTargetInventory": 6,
+      "normalLoad": 8,
+      "pendingDeliveryQty": 0,
+      "pendingPickupQty": 0,
+      "inProgress": false,
+      "expected": {
+        "delivery": 4,
+        "pickup": 0,
+        "addDelivery": 4,
+        "addPickup": 0,
+        "retained": 0,
+        "assigned": 4,
+        "unassigned": 0
+      }
+    },
+    {
+      "id": "T01-none",
+      "stock": 2,
+      "truckAction": "NONE",
+      "truckTargetInventory": null,
+      "normalLoad": 8,
+      "pendingDeliveryQty": 0,
+      "pendingPickupQty": 0,
+      "inProgress": false,
+      "expected": {
+        "delivery": 0,
+        "pickup": 0,
+        "addDelivery": 0,
+        "addPickup": 0,
+        "retained": 0,
+        "assigned": 0,
+        "unassigned": 0
+      }
+    },
+    {
+      "id": "T01-missing",
+      "stock": 2,
+      "truckAction": null,
+      "truckTargetInventory": null,
+      "normalLoad": 8,
+      "pendingDeliveryQty": 0,
+      "pendingPickupQty": 0,
+      "inProgress": false,
+      "expected": {
+        "delivery": 8,
+        "pickup": 0,
+        "addDelivery": 8,
+        "addPickup": 0,
+        "retained": 0,
+        "assigned": 8,
+        "unassigned": 0
+      }
+    },
+    {
+      "id": "T02",
+      "stock": 20,
+      "truckAction": "PICKUP",
+      "truckTargetInventory": 15,
+      "normalLoad": 8,
+      "pendingDeliveryQty": 0,
+      "pendingPickupQty": 2,
+      "inProgress": false,
+      "expected": {
+        "delivery": 0,
+        "pickup": 5,
+        "addDelivery": 0,
+        "addPickup": 3,
+        "retained": 2,
+        "assigned": 5,
+        "unassigned": 0
+      }
+    },
+    {
+      "id": "T03",
+      "stock": 2,
+      "truckAction": "NONE",
+      "truckTargetInventory": null,
+      "normalLoad": 8,
+      "pendingDeliveryQty": 4,
+      "pendingPickupQty": 0,
+      "inProgress": true,
+      "expected": {
+        "delivery": 0,
+        "pickup": 0,
+        "addDelivery": 0,
+        "addPickup": 0,
+        "retained": 4,
+        "assigned": 4,
+        "unassigned": 0
+      }
+    },
+    {
+      "id": "T04",
+      "stock": 2,
+      "truckAction": "DELIVERY",
+      "truckTargetInventory": 6,
+      "normalLoad": 0,
+      "pendingDeliveryQty": 0,
+      "pendingPickupQty": 0,
+      "inProgress": false,
+      "expected": {
+        "delivery": 4,
+        "pickup": 0,
+        "addDelivery": 4,
+        "addPickup": 0,
+        "retained": 0,
+        "assigned": 0,
+        "unassigned": 4
+      }
+    },
+    {
+      "id": "T05-empty",
+      "stock": 0,
+      "truckAction": "NONE",
+      "truckTargetInventory": null,
+      "normalLoad": 8,
+      "pendingDeliveryQty": 0,
+      "pendingPickupQty": 0,
+      "inProgress": false,
+      "expected": {
+        "delivery": 10,
+        "pickup": 0,
+        "addDelivery": 10,
+        "addPickup": 0,
+        "retained": 0,
+        "assigned": 8,
+        "unassigned": 2
+      }
+    },
+    {
+      "id": "T05-full",
+      "stock": 25,
+      "truckAction": "NONE",
+      "truckTargetInventory": null,
+      "normalLoad": 14,
+      "pendingDeliveryQty": 0,
+      "pendingPickupQty": 0,
+      "inProgress": false,
+      "expected": {
+        "delivery": 0,
+        "pickup": 15,
+        "addDelivery": 0,
+        "addPickup": 15,
+        "retained": 0,
+        "assigned": 1,
+        "unassigned": 14
+      }
+    },
+    {
+      "id": "T06-before",
+      "stock": 4,
+      "truckAction": "DELIVERY",
+      "truckTargetInventory": 7,
+      "normalLoad": 8,
+      "pendingDeliveryQty": 4,
+      "pendingPickupQty": 0,
+      "inProgress": false,
+      "expected": {
+        "delivery": 3,
+        "pickup": 0,
+        "addDelivery": 0,
+        "addPickup": 0,
+        "retained": 3,
+        "assigned": 3,
+        "unassigned": 0
+      }
+    },
+    {
+      "id": "T06-started",
+      "stock": 4,
+      "truckAction": "DELIVERY",
+      "truckTargetInventory": 7,
+      "normalLoad": 8,
+      "pendingDeliveryQty": 4,
+      "pendingPickupQty": 0,
+      "inProgress": true,
+      "expected": {
+        "delivery": 3,
+        "pickup": 0,
+        "addDelivery": 0,
+        "addPickup": 0,
+        "retained": 4,
+        "assigned": 4,
+        "unassigned": 0
+      }
+    }
+  ]
+}
