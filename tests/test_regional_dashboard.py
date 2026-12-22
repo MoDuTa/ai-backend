@@ -107,6 +107,76 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
     asyncio.run(switch())
 
 
+@pytest.mark.parametrize("disconnected", ["empty", "missing"])
+def test_reopen_daejeon_replay_after_drive_disconnect(tmp_path, monkeypatch, disconnected):
+    from ai_backend.ui import scenario_workspace, simulation_workspace
+
+    monkeypatch.chdir(tmp_path)
+    drive = tmp_path / "drive"
+    (drive / "regions/daejeon").mkdir(parents=True)
+    page = partial(dashboard, drive, tmp_path / "datasets", tmp_path / "models")
+    reads = []
+
+    def saved(region):
+        return ({"local": "타슈 로컬 기록"} if region == "daejeon" else {}), 0
+
+    def replay(key, region):
+        reads.append((key, region))
+        return {"region": region, "offers": [], "caption": "타슈 저장 기록 재생 완료"}
+
+    async def initialized(_map):
+        pass
+
+    original = ui.run_javascript
+
+    def javascript(code, **kwargs):
+        if kwargs.get("timeout") == 60 and "modutaReplay" in code:
+            return asyncio.sleep(0, result=True)
+        return original(code, **kwargs)
+
+    monkeypatch.setattr(scenario_workspace, "saved_options", saved)
+    monkeypatch.setattr(simulation_workspace, "replay_validation", replay)
+    monkeypatch.setattr(ui.leaflet, "initialized", initialized)
+    monkeypatch.setattr(ui, "run_javascript", javascript)
+
+    async def check():
+        async with user_simulation(page) as user:
+            region = await select_daejeon(user)
+            user.find(kind=ui.tab, content="시뮬레이션").click()
+            await user.should_see(marker="map-daejeon")
+            user.find(kind=ui.tab, content="데이터 목록·생성").click()
+            [path] = user.find(kind=ui.input, content="공유 Drive의 bike-ai 폴더").elements
+            with user:
+                path.set_value("" if disconnected == "empty" else str(tmp_path / "missing"))
+            user.find(kind=ui.button, content="목록 새로고침").click()
+            await user.should_see(
+                "Drive 폴더를 입력하면" if disconnected == "empty" else "로컬 기록만 표시합니다.",
+                retries=100,
+            )
+            assert region.value == "daejeon"
+            assert set(region.options) == {"seoul", "daejeon"}
+            with user:
+                region.set_value("seoul")
+            await user.should_not_see("대전은 NASA", retries=100)
+            with user:
+                region.set_value("daejeon")
+            await user.should_see("대전은 NASA", retries=100)
+            user.find(kind=ui.tab, content="시뮬레이션").click()
+            await user.should_see(marker="map-daejeon")
+            user.find(kind=ui.button, content="하루 불러오기").click()
+            await user.should_see("데이터 목록·생성 탭에서 공유 Drive를 연결하세요.")
+            [mode] = [
+                t for t in user.find(kind=ui.toggle).elements if "마일리지 검증" in t.options
+            ]
+            with user:
+                mode.set_value("마일리지 검증")
+            user.find(kind=ui.button, content="저장 결과 재생").click()
+            await user.should_see("타슈 저장 기록 재생 완료", retries=60)
+            assert reads == [("local", "daejeon")]
+
+    asyncio.run(check())
+
+
 async def select_training_month(user):
     # 대전도 처음에는 120분을 표시하고 기존 60분 학습셋으로 전환할 수 있다.
     [choice] = user.find(marker="training-horizon").elements

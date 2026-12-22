@@ -21,7 +21,13 @@ from ai_backend.features.dataset_catalog import (
     shared_training_dir,
 )
 from ai_backend.features.drive_catalog import read_catalog
-from ai_backend.features.regions import DAEJEON, REGION_LABELS, SEOUL, regional_output
+from ai_backend.features.regions import (
+    DAEJEON,
+    REGION_LABELS,
+    SEOUL,
+    platform_region_options,
+    regional_output,
+)
 from ai_backend.features.registry import DAEJEON_LABELS
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR, month_range
 from ai_backend.rebalancing.regions import supported as rl_supported
@@ -423,7 +429,7 @@ def dashboard(
             )
             region_field = (
                 ui.select(
-                    {key: REGION_LABELS[key] for key in (SEOUL, initial_region)},
+                    platform_region_options(),
                     value=initial_region,
                     label="지역",
                 )
