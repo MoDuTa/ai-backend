@@ -11,6 +11,10 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root "$drive" --output-dir data/example-sets --region daejeon --month 2025-06 --max-minutes 60 --target-policy A --unified-revision 1
 ~~~
 
+**공통 학습셋 v2**는 월마다 피처를 한 번 저장합니다. 학습·검증 월을 정한 뒤 서울은 **정답에 추정 0건 포함**을 켜면 T01에서 T02로 바뀝니다. 대전은 A가 기본입니다. B와 C는 같은 V4 정답을 읽고 C는 추정 칸이 있는 학습 구간에 가중치 0.5를 적용합니다. 정답을 고른 뒤 피처를 선택하세요. 근거가 부족한 월은 표시된 정제를 완료하고 같은 판본으로 기간 생성을 다시 실행하면 추정 정답만 추가됩니다.
+
+일반 학습과 Optuna CLI의 공통 프로필에서는 서울은 `--target-policy T01` 또는 `--target-policy T02`, 대전은 `--target-policy A`, `B`, `C` 중 하나를 지정합니다. 워크플로우 CLI에서는 서울 T02에 `--include-estimated-zeros`, 대전은 `--target-policy B` 또는 `--target-policy C`를 사용합니다. 단일 정답 폴더는 저장된 기준으로만 읽습니다. 서로 다른 서울 정답의 모델은 Q04 공통 실측 표본으로 평가합니다.
+
 기존 명시적 생성은 그대로 사용할 수 있습니다. 공통 생성 시 `--features`는 생략합니다. 워크플로우 CLI에서도 `--unified-revision`으로 판본을 정하고 `--training-features`로 이번 학습 범위를 정합니다. [판본 관리와 검증 예시](docs/unified-training-dataset.md)를 참고하세요.
 
 팀원과 코딩 에이전트가 수집·정제·학습 작업을 이어갈 때는 [작업 가이드](AGENTS.md)를 참고하세요.
