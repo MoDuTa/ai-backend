@@ -15,7 +15,7 @@ docker build -f Dockerfile.api --target average -t moduta-prediction:average .
 docker run --rm -p 127.0.0.1:18222:8000 --mount "type=bind,src=$inputs,dst=/inputs,readonly" moduta-prediction:average --drive-root /inputs --tenant-id 001 --day 2025-07-02
 ```
 
-두 번째 PowerShell에서도 `$drive`를 설정한다. 측정에는 같은 날짜의 대여소 기준판·좌표·수용량, 정각 재고, 직전 60분의 10분 실적이 필요하다. 08시부터 10분 간격으로 26회 요청한다. 실제 10분을 기다리지 않는다. 출력은 새 파일만 허용한다.
+두 번째 PowerShell에서도 `$drive`를 설정한다. 서울 API 벤치마크는 첫 자료 조회 전에 측정일을 사용 이력에 등록한다. 최종 시험에 개봉한 날짜는 측정할 수 없으며 측정 도중 실패해도 해당 날짜를 최종 시험에 사용할 수 없다. 측정에는 같은 날짜의 대여소 기준판·좌표·수용량, 정각 재고, 직전 60분의 10분 실적이 필요하다. 08시부터 10분 간격으로 26회 요청한다. 실제 10분을 기다리지 않는다. 출력은 새 파일만 허용한다.
 
 ```powershell
 uv run --locked python -m ai_backend.api.benchmark --drive-root "$drive" --day 2025-07-02 --tenant-id 001 --hour 8 --rounds 26 --port 18222 --output data/api22.json

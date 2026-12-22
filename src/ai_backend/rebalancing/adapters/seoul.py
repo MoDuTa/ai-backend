@@ -124,9 +124,14 @@ def load_hourly_inventory(drive: Path, day: date) -> dict[datetime, dict[str, in
 
 def _recent(drive: Path, start: datetime) -> dict[str, dict[int, Usage]]:
     previous = start - timedelta(hours=1)
-    path = input_path(drive, RENTAL_COUNTS) / f"{previous:%Y-%m}.parquet"
+    root = input_path(drive, RENTAL_COUNTS)
     buckets = defaultdict(dict)
-    if path.is_file():
+    # 자정 정각에는 전월만, 00:10~00:50에는 양쪽 월의 실적을 읽는다.
+    last = start - timedelta(microseconds=1)
+    for month in sorted({previous.strftime("%Y-%m"), last.strftime("%Y-%m")}):
+        path = root / f"{month}.parquet"
+        if not path.is_file():
+            continue
         frame = pq.read_table(
             path,
             columns=["station_no", "bucket_start_kst", "rental_count", "return_count"],

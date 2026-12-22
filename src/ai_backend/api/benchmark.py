@@ -19,8 +19,10 @@ from pydantic import TypeAdapter
 from ai_backend.rebalancing.adapters.seoul import KST, _basis, _midnight, _recent
 from ai_backend.rebalancing.contracts import NetworkSnapshot, StationState, Usage
 from ai_backend.rebalancing.evaluation.dispatch import mock_network
+from ai_backend.rebalancing.evaluation.holdout import record_usage
 from ai_backend.rebalancing.fieldops.routing import Truck, feasible_prefix, units
 from ai_backend.rebalancing.fieldops.vehicles import VehicleFleet
+from ai_backend.rebalancing.regions import SEOUL
 
 from .prediction_input import PredictRequest
 from .probe import PERIOD, TIMEOUT_SECONDS, PredictionProbe
@@ -195,6 +197,11 @@ def summarize(rows):
 
 
 async def measure(client, drive, tenant, start, rounds):
+    if start.tzinfo is None or start.utcoffset() != KST.utcoffset(None):
+        raise ValueError("측정 시작 시각은 한국 시간이어야 합니다.")
+    if rounds < 1 or (start + PERIOD * (rounds - 1)).date() != start.date():
+        raise ValueError("측정은 같은 날짜 안에서 한 회 이상 실행해야 합니다.")
+    record_usage([start.date()], "api-benchmark", SEOUL)
     city, locations, depots = _network(drive, start)
     probe = PredictionProbe(tenant)
     rows = []
