@@ -27,7 +27,11 @@ from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.features.drive_catalog import read_catalog, read_definitions
 from ai_backend.features.local_data import LOCAL_NOTICE, local_profile
 from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
-from ai_backend.features.monthly_quality import read_quality, read_report
+from ai_backend.features.monthly_quality import (
+    read_quality,
+    read_report,
+    validated_quality,
+)
 from ai_backend.features.regions import (
     DAEJEON,
     SEOUL,
@@ -634,36 +638,33 @@ def dataset_workspace(
         selected_file.on_value_change(load_row)
         await load_row()
         if entry.kind == "학습" and not quality_box.is_deleted:
-            report = await run.io_bound(
-                read_quality, entry.files[0].with_name("quality.json")
-            )
-            if entry.files[0].parent.parent.name.startswith("features-unified"):
+            folder = entry.files[0].parent
+            manifest = await run.io_bound(read_report, folder / "manifest.json")
+            if folder.parent.name.startswith("features-unified"):
                 from ai_backend.features.unified import read_coverage
-                folder = entry.files[0].parent
+
                 try:
-                    manifest = await run.io_bound(read_report, folder / "manifest.json")
-                    if not report or report != await run.io_bound(read_coverage, folder, manifest):
+                    report = validated_quality(await run.io_bound(read_coverage, folder, manifest))
+                    if not report:
                         raise ValueError("월별 품질표 판본을 다시 확인하세요.")
                 except (OSError, ValueError) as exc:
                     if not quality_box.is_deleted:
                         with quality_box:
                             ui.label(f"품질 미확인 · {exc}").classes("text-negative")
                     return
-            if report:
-                manifest = await run.io_bound(
-                    read_report, entry.files[0].with_name("manifest.json")
-                )
-                if not quality_box.is_deleted:
-                    with quality_box:
-                        if "target_files" in report:
-                            ui.label("사용 가능 정답 · " + " / ".join(manifest["available_policies"]))
-                            for name, stats in report["target_files"].items():
-                                if stats["ready"]:
-                                    counts = ", ".join(f"{k} {v['count']:,}" for k, v in stats["target_coverage"].items())
-                                    ui.label(f"{name} · {counts}").classes("text-sm")
-                                else:
-                                    ui.label(f"{folder.name} · {stats['reason']}").classes("text-warning")
-                        quality_view(report, manifest)
+            else:
+                report = await run.io_bound(read_quality, folder / "quality.json")
+            if report and not quality_box.is_deleted:
+                with quality_box:
+                    if "target_files" in report:
+                        ui.label("사용 가능 정답 · " + " / ".join(manifest["available_policies"]))
+                        for name, stats in report["target_files"].items():
+                            if stats["ready"]:
+                                counts = ", ".join(f"{k} {v['count']:,}" for k, v in stats["target_coverage"].items())
+                                ui.label(f"{name} · {counts}").classes("text-sm")
+                            else:
+                                ui.label(f"{folder.name} · {stats['reason']}").classes("text-warning")
+                    quality_view(report, manifest)
 
     def show_entries() -> None:
         table.clear()

@@ -205,7 +205,10 @@ def read_report(path: Path | CheckedFile, *, preserve_io: bool = False) -> dict:
 
 
 def read_quality(path: Path, *, preserve_io: bool = False) -> dict | None:
-    report = read_report(path, preserve_io=preserve_io)
+    return validated_quality(read_report(path, preserve_io=preserve_io))
+
+
+def validated_quality(report: dict) -> dict | None:
     if report.get("key_check") != "passed":
         return None
     if not (

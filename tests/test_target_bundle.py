@@ -268,11 +268,18 @@ def test_prebuilt_120_append(monthly, private_base):
     current.unlink()
     if private_base:
         plan.generate(month)
+        direct = replace(plan, datasets=monthly.drive / "direct")
+        direct.generate(month)
+        original = fixed_files([direct.folder(month)])
         current.write_bytes(payload)
         receipt = source_path(monthly.drive, "targets", month).with_name(
             "manifest.json"
         )
         metadata(receipt, **json.loads(receipt.read_bytes()), local_only=True)
+        with pytest.raises(ValueError, match="로컬 전용"):
+            replace(direct, target_policy="B").generate(month)
+        assert fixed_files([direct.folder(month)]) == original
+        assert not (direct.folder(month) / bundle.ESTIMATED).exists()
         extra = replace(plan, target_policy="B")
         extra.generate(month)
         info = json.loads((extra.folder(month) / "manifest.json").read_bytes())
@@ -516,6 +523,65 @@ def test_drive_append_recovers_same_version_only(tmp_path, quality_installed):
     for name in ("quality.json", "manifest.json", bundle.ESTIMATED):
         assert checksum(shared / name) == checksum(local / name)
     assert extra.publish(month, proof) == shared
+
+
+def test_drive_interruption_keeps_recorded_period_readable(tmp_path, monkeypatch):
+    from pathlib import Path
+    from shutil import copytree
+
+    from ai_backend.features.dataset_sharing import publish_monthly_dataset
+    from ai_backend.flows.monthly_pipeline import verified_dataset_id
+
+    plan = seoul_plan(tmp_path)
+    month, validation = "2024-01", "2024-02"
+    plan.generate(validation)
+    plan.publish(validation, plan.verify(validation))
+    plan.generate(month)
+    recorded = plan.verify(month)
+    shared = plan.publish(month, recorded)
+    for key in (month, validation):
+        build_rental_status(plan.drive, key)
+    extra = replace(plan, include_estimated_zeros=True)
+    extra.generate(month)
+    estimated = extra.verify(month)
+    second_drive = tmp_path / "second"
+    interrupted = second_drive / shared.relative_to(plan.drive)
+    original_replace = Path.replace
+
+    def snapshot(source, destination):
+        if destination == shared / "manifest.json":
+            copytree(shared.parent, interrupted.parent)
+        return original_replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", snapshot)
+        extra.publish(month, estimated)
+    assert not list(shared.glob(".share-*.bak"))
+    (backup,) = interrupted.glob(".share-*.bak")
+    manifest = json.loads((interrupted / "manifest.json").read_bytes())
+    fixed = fixed_files([interrupted])
+    before = {p: checksum(p) for p in interrupted.iterdir() if p.is_file()}
+    assert verified_dataset_id(interrupted, manifest, "T01") == recorded
+    report = period_report(interrupted.parent, (month,), (validation,), "T01")
+    assert report.datasets[month] == recorded
+    with pytest.raises(ValueError, match=month):
+        verified_dataset_id(interrupted, manifest, "T02")
+    assert before == {p: checksum(p) for p in interrupted.iterdir() if p.is_file()}
+
+    original = backup.read_bytes()
+    backup.write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="품질표"):
+        verified_dataset_id(interrupted, manifest, "T01")
+    backup.write_bytes(original)
+    assert publish_monthly_dataset(
+        plan.folder(month), plan.datasets, second_drive,
+        expected_id=estimated, selected_policy="T02",
+    ) == interrupted
+    assert not backup.exists()
+    assert fixed_files([interrupted]) == fixed
+    complete = json.loads((interrupted / "manifest.json").read_bytes())
+    assert verified_dataset_id(interrupted, complete, "T02") == estimated
+    assert verified_dataset_id(interrupted, complete, "T01") == recorded
 
 
 def test_local_append_recovers_after_process_exit(tmp_path, monkeypatch):

@@ -403,7 +403,10 @@ def test_common_cli_blocks_private_custom_output_on_drive(tmp_path, monkeypatch,
     import pyarrow as pa
 
     from ai_backend.features.build_monthly_dataset import main
-    from ai_backend.features.custom_features import CustomFeature, register_custom_feature
+    from ai_backend.features.custom_features import (
+        CustomFeature,
+        register_custom_feature,
+    )
 
     drive = tmp_path / "drive"
     write_fixture(drive)

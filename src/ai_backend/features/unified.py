@@ -147,16 +147,43 @@ def validate_manifest(info, profile):
             raise ValueError("공통 학습셋 사용자 피처 정의 또는 출력 열이 다릅니다.")
 
 
+def quality_backup(folder, manifest_bytes, next_hash, *, local):
+    """중단된 보완 작업의 명세와 새 품질표가 모두 일치해야 이전 품질표를 찾는다."""
+    from ai_backend.storage.filesystem import FileStore
+
+    key = sha256(manifest_bytes + next_hash.encode("ascii")).hexdigest()
+    # 로컬 복구는 공유 사본을 교체하지 않는다. 파일명만 줄이고 내용은 전체 해시로 검사한다.
+    prefix = ".append" if local else ".share"
+    return FileStore(folder.parent).checked(folder / f"{prefix}-{key[:20]}.bak")
+
+
+def _quality_bytes(folder, info):
+    from ai_backend.features.target_bundle import ESTIMATED, is_bundle
+
+    payload = (folder / "quality.json").read_bytes()
+    current = sha256(payload).hexdigest()
+    if current == info["quality_sha256"]:
+        return payload
+    # Drive 게시 도중 명세가 아직 기록본이면 해당 명세의 품질표만 읽는다.
+    if is_bundle(info) and not info["target_files"][ESTIMATED]["ready"]:
+        original = (folder / "manifest.json").read_bytes()
+        if json.loads(original) == info:
+            backup = quality_backup(folder, original, current, local=False)
+            if backup.is_file():
+                previous = backup.read_bytes()
+                if sha256(previous).hexdigest() == info["quality_sha256"]:
+                    return previous
+    raise ValueError("품질표 해시가 명세와 다릅니다.")
+
+
 def read_coverage(folder, info):
     """공유·목록·기간 집계가 같은 파일과 같은 월의 품질 기록을 사용하도록 한다."""
     validate_manifest(info, folder.parent.name)
     try:
-        payload = (folder / "quality.json").read_bytes()
-        quality = json.loads(payload)
+        quality = json.loads(_quality_bytes(folder, info))
         rows = info["feature_rows"]
         if (
             info["month"] != folder.name
-            or sha256(payload).hexdigest() != info["quality_sha256"]
             or quality["key_check"] != "passed"
             or quality["schema_id"] != info["schema_id"]
             or quality["dataset_id"] != info["dataset_id"]
