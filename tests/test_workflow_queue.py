@@ -201,11 +201,13 @@ def test_direct_claim_cannot_skip_stop_behind_nonblocking_failure(root, make_job
         job.update(status="failed", attempt=1)
     with queue.claim_next() as job:
         job.update(status="stopped", attempt=1)
-    assert queue.pending_outcome().entry_id == failed.id
+    assert queue.pending_outcome().entry_id == stopped.id
     with pytest.raises(RecoveredOutcome) as held, queue.claim_next(after=following.id):
         pytest.fail("정지를 건너뛰었습니다.")
     assert held.value.entry_id == stopped.id
     assert queue.entries(status="queued") == [following]
+    queue.acknowledge((stopped.id,))
+    assert queue.pending_outcome().entry_id == failed.id
 
 
 def test_recover_does_not_interrupt_an_active_workflow(root, make_job):

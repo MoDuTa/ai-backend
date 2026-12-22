@@ -437,7 +437,10 @@ class WorkflowQueue:
                 or (status == "failed" and data.get("stop_requested") is True),
             )
         elif error:
-            self._finish(entry, "failed", error)
+            # finish_stop 저장에 실패하면 디스크에는 아직 stopping이 남아 있다.
+            self._finish(
+                entry, "failed", error, stop_requested=started and status == "stopping"
+            )
         else:
             self._finish(
                 entry,
@@ -456,17 +459,16 @@ class WorkflowQueue:
     def pending_outcome(
         self, after: int = 0, *, blocking_only: bool = False
     ) -> RecoveredOutcome | None:
-        """일반 실패만 건너뛸 수 있다. 정지와 첫 실패 중단은 확인 전까지 유지한다."""
+        """정지를 먼저 보고한다. 정지 확인 뒤에도 앞선 미확인 실패는 별도로 남긴다."""
         with self._transaction(write=False) as db:
             row = db.execute(
                 """SELECT id, workflow_id, status, message,
                           id IN (SELECT id FROM recovered_stops) AS stop_requested,
                           id IN (SELECT id FROM fail_fast) AS fail_fast
-                   FROM queue WHERE id=(
-                       SELECT id FROM recovered_failures
-                       WHERE (id>? AND ?) OR id IN (SELECT id FROM fail_fast)
-                       UNION ALL SELECT id FROM recovered_stops
-                       ORDER BY id LIMIT 1
+                   FROM queue WHERE id=COALESCE(
+                       (SELECT MIN(id) FROM recovered_stops),
+                       (SELECT MIN(id) FROM recovered_failures
+                        WHERE (id>? AND ?) OR id IN (SELECT id FROM fail_fast))
                    )""", (after, not blocking_only)
             ).fetchone()
         return RecoveredOutcome(row) if row else None

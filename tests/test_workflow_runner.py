@@ -241,6 +241,69 @@ def test_second_crash_preserves_recovery_until_reported(queue, status):
     assert run_queue(WorkflowQueue(queue.root), stop_on_error=True) == QueueResult(1, 0, False)
 
 
+@pytest.mark.parametrize("status", ["stopping", "stopped"])
+def test_cli_reports_stop_before_earlier_failure(queue, monkeypatch, capsys, status):
+    failed, stopped, following = queue.enqueue_many([make_job(queue) for _ in range(3)])
+    with queue.claim_next() as job:
+        job.update(status="failed", attempt=1, error="이전 오류")
+    with pytest.raises(SystemExit), queue.claim_next() as job:
+        job.update(status=status, attempt=1)
+        raise SystemExit
+
+    args = ["runner", "--workflow-dir", str(queue.root), "--stop-on-error"]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as result:
+        workflow_runner.main()
+    assert result.value.code == 3
+    report = capsys.readouterr().out
+    assert ("정지 완료" if status == "stopped" else "종료 미확인") in report
+    assert f"--acknowledge {stopped.id}" in report
+    assert queue.entries(status="queued") == [following]
+
+    # 정지 한 건을 확인해도 그 전에 발생한 일반 실패를 지우지 않는다.
+    monkeypatch.setattr(sys, "argv", [*args, "--acknowledge", str(stopped.id)])
+    with pytest.raises(SystemExit) as result:
+        workflow_runner.main()
+    assert result.value.code == 1
+    assert f"--acknowledge {failed.id}" in capsys.readouterr().out
+    assert queue.entries(status="queued") == [following]
+    monkeypatch.setattr(sys, "argv", [*args, "--acknowledge", str(failed.id)])
+    workflow_runner.main()
+    assert queue.entries()[-1].status == "completed"
+
+
+@pytest.mark.parametrize("boundary", [True, False])
+def test_failed_stop_write_preserves_hold_on_restart(queue, monkeypatch, boundary):
+    first, second = make_job(queue), make_job(queue)
+    stopped, following = queue.enqueue_many([first, second])
+
+    def stop(root, job_id):
+        assert queue.request_stop()
+        if boundary:
+            first.boundary()
+        return job_id
+
+    def fail_write(self):
+        raise OSError("정지 저장 오류")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(training_pipeline, "training_workflow", stop)
+        patch.setattr(WorkflowRecord, "finish_stop", fail_write)
+        with pytest.raises(OSError, match="정지 저장 오류"):
+            run_queue(queue)
+
+    assert first.read()["status"] == "stopping"
+    assert queue.entries()[0].message == "정지 저장 오류"
+    for _ in range(2):
+        result = run_queue(WorkflowQueue(queue.root))
+        assert result == QueueResult(0, 1, True)
+        assert result.halted and not result.stop_confirmed
+        assert result.pending == (stopped.id,)
+        assert queue.entries(status="queued") == [following]
+    queue.acknowledge(result.pending)
+    assert run_queue(queue) == QueueResult(1, 0, False)
+
+
 def test_cli_stops_after_recovering_an_accepted_stop(queue, monkeypatch, capsys):
     queue.enqueue_many([make_job(queue), make_job(queue)])
     with pytest.raises(SystemExit), queue.claim_next() as job:
