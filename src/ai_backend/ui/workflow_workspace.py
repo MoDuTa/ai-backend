@@ -144,7 +144,7 @@ def workflow_workspace(
                 lambda: PredictionHorizon(minutes.value),
                 estimated,
                 policy,
-                prepare,
+                prepare, datasets=output_dir,
             )
             minutes.on_value_change(picker.invalidate)
             ui.separator()
@@ -553,6 +553,8 @@ def workflow_workspace(
             region=region,
             station_identity=picker.identity if daejeon else None,
             training_features=experiments.selected(),
+            unified_revision=period.unified_revision,
+            pinned_datasets=picker.coverage.datasets if picker.coverage else None,
             rounds=None if tune.value else int(rounds.value or 0),
             operator_id=operator.id,
             operator_name=operator.name,

@@ -107,10 +107,22 @@ class WorkflowRequest:
     station_identity: bool | None = None
     # features는 월별 파일의 구성, training_features는 이 실행에만 적용할 부분집합.
     training_features: tuple[str, ...] | None = None
+    unified_revision: int | None = None
+    pinned_datasets: dict[str, str] | None = None
+    unified_profile: str | None = None
 
     def __post_init__(self):
         PredictionHorizon(self.max_minutes)
         training_region(self.region)
+        if self.unified_revision is not None:
+            if self.unified_profile is None:
+                plan = self.monthly
+                object.__setattr__(self, "features", plan.features)
+                object.__setattr__(self, "unified_profile", plan.profile)
+                if self.region == DAEJEON:
+                    object.__setattr__(self, "station_identity", plan.station_identity)
+        elif self.pinned_datasets is not None or self.unified_profile is not None:
+            raise ValueError("공통 판본을 확인하세요.")
         groups = training_groups(self.training_features, self.region, self.features)
         object.__setattr__(self, "training_features", groups)
         if self.region == DAEJEON:
@@ -119,7 +131,8 @@ class WorkflowRequest:
             # 새 요청과 재개 요청 모두 정제 방식과 정답 기준을 확인한다.
             if self.target_policy is None:
                 object.__setattr__(self, "target_policy", "A")
-            object.__setattr__(self, "station_identity", self.monthly.station_identity)
+            if self.unified_revision is None:
+                object.__setattr__(self, "station_identity", self.monthly.station_identity)
         elif self.target_policy is not None or self.station_identity:
             raise ValueError("대전 정답 정책은 대전 지역에서만 사용할 수 있습니다.")
 
@@ -138,6 +151,9 @@ class WorkflowRequest:
     def to_record(self) -> dict:
         """서울 요청은 지역 구분 이전의 실행기도 읽을 수 있는 형식으로 저장한다."""
         record = asdict(self)
+        for key in ("unified_revision", "pinned_datasets", "unified_profile"):
+            if record[key] is None:
+                del record[key]
         if self.training_features is None:
             del record["training_features"]
         else:
@@ -163,7 +179,7 @@ class WorkflowRequest:
 
     @property
     def monthly(self) -> MonthlyPipeline:
-        return MonthlyPipeline(
+        plan = MonthlyPipeline(
             horizon=self.horizon,
             drive=Path(self.drive),
             datasets=Path(self.datasets),
@@ -173,11 +189,16 @@ class WorkflowRequest:
             include_estimated_zeros=self.include_estimated_zeros,
             target_policy=self.target_policy,
             station_identity=self.station_identity,
+            unified_revision=self.unified_revision,
         )
+
+        if self.unified_profile is not None and self.unified_profile != plan.profile:
+            raise ValueError("저장된 공통 피처 정의 또는 판본이 달라졌습니다.")
+        return plan
 
     @property
     def profile(self) -> str:
-        return self.monthly.profile
+        return self.unified_profile or self.monthly.profile
 
     @property
     def operator(self) -> Operator:
@@ -194,6 +215,13 @@ class WorkflowRequest:
             self.algorithm,
             variants or (self.training_features,),
         )
+
+    def coverage(self):
+        from ai_backend.training.feature_coverage import period_report
+        report = period_report(self.monthly.output / self.profile, *self.months())
+        if self.pinned_datasets is not None and self.pinned_datasets != report.datasets:
+            raise ValueError("공통 학습셋 판본이 변경됐습니다. 실험을 다시 확인하세요.")
+        return report
 
     def months(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         return workflow_months(self.training, self.start, self.end, self.region)
@@ -436,7 +464,14 @@ def prepare_workflow_request(request: WorkflowRequest) -> WorkflowRequest:
         request = replace(request, tuning_space=space.to_dict())
     elif request.tuning_space is not None:
         raise ValueError("탐색 공간을 사용하려면 튜닝 Trial 횟수를 지정하세요.")
-    training, _ = request.months()
+    training, validation = request.months()
+    if request.unified_revision is not None:
+        plan = request.monthly
+        if request.pinned_datasets is not None or all(plan.folder(m).exists() for m in (*training, *validation)):
+            report = request.coverage()
+            selected = report.automatic if request.training_features is None else request.training_features
+            report.check(selected)
+            request = replace(request, training_features=selected, pinned_datasets=report.datasets)
     return replace(
         request.with_resolved_settings(),
         training=training,

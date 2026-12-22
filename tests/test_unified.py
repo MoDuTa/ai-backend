@@ -1,18 +1,99 @@
+import gzip
 import json
 from dataclasses import replace
+from time import perf_counter
+import duckdb
 import pandas as pd
+import psutil
 import pyarrow.parquet as pq
 import pytest
 from test_daejeon_context import annual
 from test_daejeon_training import metadata
 from test_daejeon_training import monthly as monthly  # noqa: PLC0414
 from test_monthly_feature_selection import write_fixture, write_rentals
+from test_regional_workflow import request_for
 from ai_backend.features.daejeon_monthly import source_path
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import output_profiles, profile_groups
 from ai_backend.features.registry import HOLIDAY_FILES, WEATHER_FILES
+from ai_backend.flows.feature_experiments import plan_feature_experiments
 from ai_backend.flows.monthly_pipeline import MonthlyPipeline
+from ai_backend.flows.workflow_state import WorkflowRequest, prepare_workflow_request
 from ai_backend.training.feature_coverage import period_report
+
+
+def build(plan, months):
+    sources = {}
+    seconds = 0
+    for month in months:
+        plan.prepare(month)
+        before = perf_counter()
+        plan.generate(month)
+        seconds += perf_counter() - before
+        folder = plan.folder(month)
+        sources[month] = folder / "features.parquet", folder / "targets.parquet"
+        assert plan.verify(month)
+        plan.publish(month, plan.verify(month))
+        assert duckdb.sql(
+            "select count(*), count(distinct (station_no,prediction_at_kst)) from read_parquet(?)",
+            params=[str(sources[month][0])],
+        ).fetchall()[0] == (
+            plan_rows := pq.read_metadata(sources[month][0]).num_rows,
+            plan_rows,
+        )
+        assert plan.generate(month) is None
+    assert profile_groups(plan.profile, sources) == plan.features
+    assert len({str(pq.read_schema(f)) for f, _ in sources.values()}) == 1
+    before = perf_counter()
+    assert output_profiles(plan.output, region=plan.region)[plan.profile] == sources
+    listing = perf_counter() - before
+    before = perf_counter()
+    data = period_report(plan.output / plan.profile, months[:2], months[2:])
+    elapsed = perf_counter() - before
+    print(
+        plan.region,
+        seconds,
+        listing,
+        elapsed,
+        getattr(psutil.Process().memory_info(), "peak_wset", 0) / 2**20,
+        data.groups["weather"].training.label,
+        data.groups["weather"].validation.label,
+    )
+    return sources
+
+
+def check_periods(plan, months, monkeypatch):
+    folder = plan.output / plan.profile
+    stamps = {p: p.stat().st_mtime_ns for p in folder.glob("*/*")}
+
+    def unexpected(*args):
+        pytest.fail("기간 집계가 Parquet을 읽었습니다.")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pq, "read_schema", unexpected)
+        patch.setattr(pq, "read_metadata", unexpected)
+        a, b, c = months
+        both = period_report(folder, (a, b), (c,))
+        second = period_report(folder, (b,), (c,))
+        first = period_report(folder, (a,), (c,))
+        absent = period_report(folder, (b,), (a,))
+    assert first.groups["weather"].status == "학습 불가"
+    assert both.groups["weather"].training.missing_months == (a,)
+    assert "weather" not in first.selectable
+    assert absent.groups["weather"].status == "검증 자료 없음"
+    assert "weather" in absent.selectable and "weather" not in absent.automatic
+    assert both.groups["weather"].status == "일부 결측"
+    assert set(second.datasets.items()) <= set(both.datasets.items())
+    x, y = [
+        r.groups["weather"].columns["precipitation_1h_mm"][0] for r in (both, second)
+    ]
+    assert x.valid == y.valid > 0 and x.rows > y.rows
+    assert x.rows == first.groups["weather"].training.rows + y.rows
+    assert (
+        second.groups["weather"].validation.valid
+        == second.groups["weather"].validation.rows
+    )
+    assert stamps == {p: p.stat().st_mtime_ns for p in folder.glob("*/*")}
 
 
 def hours(year):
@@ -22,6 +103,58 @@ def hours(year):
             *pd.date_range(f"{year}-06-30 23:00", f"{year}-07-31 22:00", freq="h"),
         ]
     )
+
+
+def test_seoul(tmp_path, monkeypatch):
+    drive = tmp_path / "drive"
+    write_fixture(drive)
+    write_rentals(drive, "2024-06")
+    write_rentals(drive, "2024-07")
+    with gzip.open(drive / WEATHER_FILES.format(year=2024), "wt") as f:
+        print(
+            "observed_at_kst,nx,ny,temperature_c,precipitation_1h_mm,relative_humidity_pct,wind_speed_ms",
+            file=f,
+        )
+        for t in hours(2024):
+            print(f"{t},60,127,8.5,0,62,1.2", file=f)
+    plan = MonthlyPipeline(drive, tmp_path / "sets", (), "seoul", unified_revision=1)
+    sources = build(plan, ("2024-05", "2024-06", "2024-07"))
+    check_periods(plan, tuple(sources), monkeypatch)
+    assert duckdb.sql(
+        "select count(bus_avg_boardings) from read_parquet(?)",
+        params=[str(sources["2024-05"][0])],
+    ).fetchall() == [(0,)]
+
+    updated = replace(plan, unified_revision=2)
+    updated.generate("2024-06")
+    assert updated.verify("2024-06") == plan.verify("2024-06")
+    assert (
+        json.loads((updated.folder("2024-06") / "manifest.json").read_bytes())[
+            "reused_revision"
+        ]
+        == 1
+    )
+    quality = plan.folder("2024-05") / "quality.json"
+    manifest = quality.with_name("manifest.json")
+    original = manifest.read_bytes()
+    wrong = json.loads(quality.read_bytes())
+    wrong["dataset_id"] = "another"
+    quality.write_text(json.dumps(wrong))
+    manifest.write_text(
+        json.dumps({**json.loads(original), "quality_sha256": checksum(quality)})
+    )
+    with pytest.raises(ValueError, match="품질표"):
+        plan.verify("2024-05")
+    manifest.write_bytes(original)
+    quality.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="미확인"):
+        period_report(plan.output / plan.profile, ("2024-05",), ("2024-06",))
+    with pytest.raises(ValueError, match="품질표"):
+        plan.publish("2024-05", "bad")
+    (drive / WEATHER_FILES.format(year=2024)).write_bytes(b"broken")
+    with pytest.raises((ValueError, duckdb.Error)):
+        replace(plan, unified_revision=2).generate("2024-05")
+    assert not replace(plan, unified_revision=2).folder("2024-05").exists()
 
 
 def with_weather(monthly):
@@ -48,6 +181,52 @@ def with_weather(monthly):
         json.dumps({"response": {"body": {"items": {"item": item}}}}), encoding="utf8"
     )
     return replace(monthly, unified_revision=1)
+
+
+def test_daejeon(monthly, tmp_path, monkeypatch):
+    plan = with_weather(monthly)
+    stations = source_path(plan.drive, "monthly_stations", "2025-05")
+    table = pd.read_parquet(stations)
+    extra = table[table.snapshot_month == "2025-05"].copy()
+    extra.snapshot_month = "2025-04"
+    extra.month_end_exclusive_kst = pd.Timestamp("2025-05-01")
+    pd.concat([extra, table]).to_parquet(stations, index=False)
+    metadata(
+        stations.parent.parent / "manifest.json",
+        trip_checksums={"2025-04": "apr", "2025-05": "may", "2025-06": "june"},
+        outputs={"monthly/monthly.parquet": {"sha256": checksum(stations), "rows": 8}},
+    )
+    target = source_path(plan.drive, "targets", "2025-05")
+    target.parent.mkdir(parents=True)
+    june = source_path(plan.drive, "targets", "2025-06")
+    rows = pd.read_parquet(june)
+    rows.prediction_at_kst -= pd.Timedelta(days=31)
+    rows.to_parquet(target, index=False)
+    info = json.loads(june.with_name("manifest.json").read_bytes())
+    info.update(month="2025-05", sha256=checksum(target))
+    target.with_name("manifest.json").write_text(json.dumps(info))
+    months = ("2025-05", "2025-06", "2025-07")
+    build(plan, months)
+    check_periods(plan, months, monkeypatch)
+    request = replace(request_for(tmp_path), unified_revision=1, training=months[:2])
+    pinned = prepare_workflow_request(request)
+    assert (
+        "weather" not in pinned.training_features
+        and "holidays" in pinned.training_features
+    )
+    assert WorkflowRequest(**pinned.to_record()) == pinned
+    plans = plan_feature_experiments(
+        tmp_path / "jobs", request, mode="all", vary=("month",)
+    )
+    assert len(plans) == 2 and all(
+        p.spec.request.pinned_datasets == pinned.pinned_datasets for p in plans
+    )
+    with pytest.raises(ValueError, match="자동 조합"):
+        plan_feature_experiments(
+            tmp_path / "jobs",
+            replace(request, training_features=("weather",)),
+            mode="all",
+        )
 
 
 @pytest.mark.parametrize("minutes", [30, 60, 120])

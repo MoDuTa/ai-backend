@@ -966,10 +966,20 @@ def run_workflow_steps(job: WorkflowRecord) -> str:
         generate_month(job, request, month)
         job.boundary()
         datasets[month] = verify_month(job, request, month)
+        if request.pinned_datasets is not None and request.pinned_datasets.get(month) != datasets[month]:
+            raise ValueError(f"{month} 공통 학습셋 판본이 변경됐습니다.")
         job.boundary()
         share_month(job, request, month, datasets[month])
     # 처음 생성한 월도 실제 학습 직전에는 품질표가 있다. 대기 중 달라진 여유량도 갱신한다.
     job.boundary()
+    if request.unified_revision is not None:
+        report = request.coverage()
+        groups = report.automatic if request.training_features is None else request.training_features
+        report.check(groups)
+        if report.datasets != datasets:
+            raise ValueError("품질 확인 이후 공통 학습셋이 변경됐습니다.")
+        request = replace(request, training_features=groups, pinned_datasets=datasets)
+        job.update(request=request.to_record())
     job.update(resource_summary=resource_summary(request.estimate_input()))
     if request.tuning_trials is not None:
         request = tune_workflow_settings(job, request, datasets)
@@ -1077,6 +1087,7 @@ def main() -> None:
     parser.add_argument("--dataset-dir", type=Path)
     parser.add_argument("--models-dir", type=Path)
     parser.add_argument("--train-months", nargs="+")
+    parser.add_argument("--unified-revision", type=int, help="월별 공통 학습셋 판본 번호")
     parser.add_argument("--validation-start")
     parser.add_argument("--validation-end")
     parser.add_argument(
@@ -1118,6 +1129,8 @@ def main() -> None:
     )
     parser.add_argument("--max-minutes", type=int, choices=SUPPORTED_HORIZONS)
     args = parser.parse_args()
+    if args.unified_revision is not None and args.features is not None:
+        parser.error("공통 학습셋에서는 --features 대신 --training-features로 학습 범위를 지정하세요.")
     if args.vary_features and not args.feature_mode:
         parser.error("--vary-features는 --feature-mode와 함께 지정하세요.")
     try:
@@ -1137,6 +1150,7 @@ def main() -> None:
                         args.validation_start,
                         args.validation_end,
                         args.features,
+                        args.unified_revision,
                         args.training_features,
                         args.feature_mode,
                         args.tune_trials,
@@ -1185,6 +1199,7 @@ def main() -> None:
                 operator.name,
                 region=args.region,
                 training_features=args.training_features,
+                unified_revision=args.unified_revision,
                 include_estimated_zeros=args.include_estimated_zeros,
                 target_policy=args.target_policy,
                 max_minutes=args.max_minutes or 60,
