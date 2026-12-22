@@ -197,3 +197,13 @@ def test_required_inputs(tmp_path):
     inputs = find_month_inputs(tmp_path, "2024-05", strict=True)
     with pytest.raises(ValueError, match="필수 입력"):
         inputs.select_features(("weather",), unified=True)
+
+
+def test_shared_quality_guard(monthly):
+    plan = replace(monthly, unified_revision=1)
+    month = "2025-06"
+    plan.generate(month)
+    dataset = plan.verify(month)
+    (plan.folder(month) / "quality.json").write_text("{}")
+    with pytest.raises(ValueError, match="품질표"):
+        plan.publish(month, dataset)

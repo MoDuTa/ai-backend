@@ -80,6 +80,11 @@ def publish_monthly_dataset(
         horizon.target_columns
     ):
         raise ValueError("120분 학습셋의 60~120분 정답 열을 확인하세요.")
+    from ai_backend.features import unified
+
+    if manifest.get("unified_schema") or folder.parent.name.startswith(unified.PREFIX):
+        unified.read_coverage(folder, manifest)
+        unified.validate_fields(folder / "features.parquet", manifest["unified_schema"])
     check_dataset(folder, manifest)
     names = DATASET_FILES
     if manifest.get("quality_file") or (folder / QUALITY_FILE).is_file():
@@ -90,6 +95,10 @@ def publish_monthly_dataset(
         else checksum(folder / name)
         for name in names
     }
+    if manifest.get("unified_schema") and (
+        not hashes.get(QUALITY_FILE) or hashes[QUALITY_FILE] != manifest.get("quality_sha256")
+    ):
+        raise ValueError("공통 학습셋 품질표 판본이 다릅니다.")
     dataset_id = dataset_id_from_hashes(
         hashes["features.parquet"], hashes["targets.parquet"]
     )
