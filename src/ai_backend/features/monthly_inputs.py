@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 from ai_backend.duckdb_config import monthly_input_connection
 from ai_backend.features.custom_features import (
     CustomFeature,
+    check_schema,
     has_values,
     load_custom_features,
 )
@@ -171,6 +172,7 @@ class MonthInputs:
     dependencies: dict[str, tuple[Path, ...]] = field(default_factory=dict)
     region: str = SEOUL
     extended_targets: bool = False
+    unified_schema: dict | None = None
 
     @property
     def can_estimate_targets(self) -> bool:
@@ -191,7 +193,7 @@ class MonthInputs:
         return tuple(key for key in self.required_labels if key not in self.files)
 
     def select_features(
-        self, requested: tuple[str, ...], *, legacy: bool = False
+        self, requested: tuple[str, ...], *, legacy: bool = False, unified: bool = False
     ) -> tuple[str, ...]:
         """화면과 워크플로우가 같은 지역의 필수 입력과 피처 순서를 사용한다."""
         labels = self.feature_labels
@@ -206,7 +208,7 @@ class MonthInputs:
             key for key in requested if key not in self.files
             and not (legacy and key == "precipitation")
         ]
-        if missing_features:
+        if missing_features and not unified:
             missing = ", ".join(self._missing_label(key, labels) for key in missing_features)
             raise ValueError(f"선택한 월에서 사용할 수 없는 피처입니다. {missing}")
         return tuple(key for key in labels if key in requested and key in self.files)
@@ -236,7 +238,7 @@ def matching_rows(
     db: duckdb.DuckDBPyConnection,
     files: tuple[Path, ...],
     query: str,
-    *params: object,
+    *params: object, strict: bool = False,
 ) -> bool:
     if not files:
         return False
@@ -246,6 +248,8 @@ def matching_rows(
             is not None
         )
     except duckdb.Error:
+        if strict:
+            raise
         return False
 
 
@@ -264,7 +268,7 @@ def read_sdot_manifest(path: Path, start: date) -> dict | None:
 
 
 def neighbor_maps(
-    db: duckdb.DuckDBPyConnection, root: Path, stations: Path, start: date, end: date, key: str
+    db: duckdb.DuckDBPyConnection, root: Path, stations: Path, start: date, end: date, key: str, *, strict=False
 ) -> tuple[Path, ...]:
     """SD는 월중 교체되는 기준판도 포함한다. OD·DC는 적용 월을 고정한다."""
     pattern = SOURCES[f"station_neighbors_{key}"].pattern
@@ -278,6 +282,10 @@ def neighbor_maps(
     else:
         path = input_path(root, pattern.format(month=start.strftime("%Y-%m")))
         paths = (path, path.with_name("manifest.json")) if key == "dc" else (path,)
+    if strict and key == "dc" and path.is_file() and not paths[-1].is_file():
+        raise ValueError("서울 DC 매핑의 발행 기록이 없습니다.")
+    if strict and key == "sd":
+        return tuple(p for p in paths if p.is_file())
     return paths if all(p.is_file() for p in paths) else ()
 
 
@@ -290,7 +298,12 @@ def _check_sources(root, digests, info, paths):
         raise ValueError("입력 버전 불일치")
 
 
-def _existing(root: Path, *paths: str) -> tuple[Path, ...]:
+def _existing(root: Path, *paths: str, strict=False) -> tuple[Path, ...]:
+    if strict:
+        for name in paths:
+            path = input_path(root, name)
+            if path.is_file() and (path.parent / PENDING).exists():
+                raise ValueError(f"입력 게시 중 · {name}")
     return tuple(
         path
         for name in paths
@@ -321,21 +334,24 @@ def find_seoul_targets(
     *,
     horizon: PredictionHorizon,
     check_status: bool,
-    allow_evidence: bool = True,
+    allow_evidence: bool = True, strict: bool = False,
     digests: dict | None = None,
 ) -> MonthInputs:
     """정답을 다시 만들 때는 대여소 기준판·날씨 등 피처 입력을 조회하지 않는다."""
     month = start.strftime("%Y-%m")
-    existing = partial(_existing, root)
+    existing = partial(_existing, root, strict=strict)
     files, dependencies, custom_errors = {}, {}, {}
     if digests is None:
         digests = {}
+    matches = partial(matching_rows, strict=strict)
     rentals = existing(f"{RENTAL_COUNTS}/{month}.parquet")
     evidence = existing(*TARGET_EVIDENCE_FILES) if allow_evidence else ()
     use_evidence = len(evidence) == len(TARGET_EVIDENCE_FILES)
+    if strict and evidence and not use_evidence:
+        raise ValueError("서울 운영·수집 근거 두 파일 중 일부가 누락됐습니다.")
     if use_evidence:
         files["target_evidence"] = evidence
-    if matching_rows(
+    if matches(
         db,
         rentals,
         RENTAL_AVAILABILITY_SQL,
@@ -345,7 +361,7 @@ def find_seoul_targets(
     ):
         # 근거가 있으면 다음 달에 필요한 시간대에 거래 행이 없어도 읽습니다.
         following = existing(f"{RENTAL_COUNTS}/{end.isoformat()[:7]}.parquet")
-        if matching_rows(
+        if matches(
             db,
             following,
             RENTAL_AVAILABILITY_SQL,
@@ -401,7 +417,7 @@ def find_month_inputs(
     root: Path, month: str, *, custom_keys: tuple[str, ...] | None = None, region: str = SEOUL,
     check_status: bool = True,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
-    target_mode: str | None = None,
+    target_mode: str | None = None, strict: bool = False,
 ) -> MonthInputs:
     if not MONTH_PATTERN.fullmatch(month):
         raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
@@ -411,7 +427,7 @@ def find_month_inputs(
         from ai_backend.features.daejeon_monthly import discover
 
         files, errors, extended = discover(
-            root, start, custom_keys, horizon=horizon, target_mode=target_mode
+            root, start, custom_keys, horizon=horizon, target_mode=target_mode, strict=strict
         )
         inputs = MonthInputs(
             start, end, files, custom_errors=errors, region=region, extended_targets=extended
@@ -430,10 +446,11 @@ def find_month_inputs(
         return inputs
     if region != SEOUL:
         raise ValueError("이 지역은 월별 학습셋 생성을 지원하지 않습니다.")
+    matches = partial(matching_rows, strict=strict)
     previous_day = start - timedelta(days=1)
     history_start = start - timedelta(days=TRANSIT_HISTORY_DAYS)
     files = {}
-    custom = load_custom_features(root, custom_keys)
+    custom = load_custom_features(root, custom_keys, strict_io=strict)
     custom_errors = {}
     dependencies = {}
     digests = {}
@@ -443,10 +460,15 @@ def find_month_inputs(
         reports = (table.with_name("manifest.json"), input_path(root, SRTM_RAW) / "manifest.json")
         return tuple(path for path in reports if path.is_file())
 
-    existing = partial(_existing, root)
+    existing = partial(_existing, root, strict=strict)
     stations = existing(STATION_SNAPSHOTS)
     capacity = existing(STATION_CAPACITY)
     holidays = existing(HOLIDAY_FILES.format(year=start.year))
+    if strict and any(
+        pending_publication(input_path(root, NEARBY_TRANSIT).parent, year).exists()
+        for year in {history_start.year, previous_day.year}
+    ):
+        raise ValueError("대여소 주변 승하차 자료 게시 중입니다.")
     transit = existing(
         *(
             f"{NEARBY_TRANSIT}/{year}.parquet"
@@ -459,7 +481,7 @@ def find_month_inputs(
     venues = existing(f"{event_dir}/station_event_venues.parquet")
     sdot = existing(SDOT_FEATURE_FILE.format(month=month))
     with monthly_input_connection() as db:
-        if matching_rows(
+        if matches(
             db,
             stations,
             STATION_SNAPSHOTS_SQL
@@ -473,7 +495,7 @@ def find_month_inputs(
             files["stations"] = stations
             # 달력 피처는 월별로 생성하는 KST 시각에서 계산하므로 별도 원본이 없습니다.
             files.update(month=(), season=(), weekend=())
-            if capacity and matching_rows(
+            if capacity and matches(
                 db,
                 stations,
                 ACTIVE_STATIONS
@@ -486,7 +508,7 @@ def find_month_inputs(
                 files["capacity"] = capacity
             if custom_keys is None or "srtm_elevation" in custom_keys:
                 srtm = existing(SOURCES["station_srtm"].pattern)
-                if srtm and matching_rows(
+                if srtm and matches(
                     db,
                     stations,
                     active_stations_query(coordinates=True) + SRTM_JOIN + " WHERE srtm.elevation_m IS NOT NULL LIMIT 1",
@@ -503,12 +525,13 @@ def find_month_inputs(
             end,
             horizon=horizon,
             check_status=check_status,
-            digests=digests,
+            digests=digests, strict=strict,
         )
         files.update(target_inputs.files)
         dependencies.update(target_inputs.dependencies)
         custom_errors.update(target_inputs.custom_errors)
         use_evidence = "target_evidence" in files
+        recent = profile = ()
         if "rentals" in files:
             previous = existing(f"{RENTAL_COUNTS}/{previous_day:%Y-%m}.parquet")
             # T4는 전월·당월의 실제 거래만 쓴다. 다음 달 거래는 정답 전용이다.
@@ -519,7 +542,7 @@ def find_month_inputs(
                 except FileNotFoundError as exc:
                     custom_errors["usual_pf"] = str(exc)
                 else:
-                    if matching_rows(
+                    if matches(
                         db,
                         tuple(history),
                         """SELECT station_no FROM read_parquet(?)
@@ -543,7 +566,7 @@ def find_month_inputs(
                 }
                 if not requested or "stations" not in files:
                     continue
-                maps = neighbor_maps(db, root, stations[0], start, end, key)
+                maps = neighbor_maps(db, root, stations[0], start, end, key, strict=strict)
                 for name, sources in requested.items():
                     if maps:
                         files[name] = (*sources, *maps)
@@ -572,10 +595,17 @@ def find_month_inputs(
                     dependencies.update(dict.fromkeys(RENTAL_PROFILE_GROUPS, deps))
         if holidays:
             try:
-                if holiday_items(holidays[0]):
+                items = holiday_items(holidays[0])
+                if strict and (not items or not all(
+                    item.get("dateName") and item.get("isHoliday") in ("Y","N")
+                    and date.fromisoformat(str(item["locdate"])).year == start.year
+                    for item in items)):
+                    raise ValueError("서울 공휴일의 연도·이름·휴일 여부를 확인하세요.")
+                if items:
                     files["holidays"] = holidays
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                pass
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                if strict:
+                    raise ValueError(f"서울 공휴일 입력 확인 실패 · {exc}") from exc
         for key, pattern, columns in (
             (
                 "weather",
@@ -593,7 +623,7 @@ def find_month_inputs(
             usable = tuple(
                 path
                 for path in candidates
-                if matching_rows(
+                if matches(
                     db,
                     (path,),
                     f"""
@@ -613,15 +643,25 @@ def find_month_inputs(
                 *(PRESSURE_FILES.format(year=y) for y in sorted({previous_day.year, start.year}))
             )
             pressure = tuple(
-                path for path in candidates if matching_rows(db, (path,), PRESSURE_SQL, start, end)
+                path for path in candidates if matches(db, (path,), PRESSURE_SQL, start, end)
             )
             if pressure:
                 files["pressure"] = pressure
+        if strict and matches(
+            db, transit,
+            """
+            SELECT ltrim(trim(station_no::VARCHAR), '0'), transit_type, hour_start_kst
+            FROM read_parquet(?)
+            WHERE transit_type IN ('bus','subway') AND hour_start_kst >= ? AND hour_start_kst < ?
+            GROUP BY ALL HAVING count(*) > 1 LIMIT 1
+            """, history_start, start,
+        ):
+            raise ValueError("대여소 주변 시간 승하차의 대여소·교통수단·시각 키가 중복됩니다.")
         for mode in ("bus", "subway"):
             usable = tuple(
                 path
                 for path in transit
-                if matching_rows(
+                if matches(
                     db,
                     (path,),
                     """
@@ -636,7 +676,7 @@ def find_month_inputs(
             )
             if usable:
                 files[mode] = usable
-        if matching_rows(
+        if matches(
             db,
             schedule,
             """
@@ -645,7 +685,7 @@ def find_month_inputs(
         """,
             start,
             end,
-        ) and matching_rows(
+        ) and matches(
             db,
             venues,
             """
@@ -656,7 +696,7 @@ def find_month_inputs(
             files["events"] = (*schedule, *venues)
         if sdot and not (sdot[0].parent / SDOT_PENDING).exists():
             metadata = sdot[0].parent / "manifest.json"
-            if read_sdot_manifest(metadata, start) is not None and matching_rows(
+            if read_sdot_manifest(metadata, start) is not None and matches(
                 db,
                 sdot,
                 """
@@ -672,7 +712,11 @@ def find_month_inputs(
         resolved_srtm = srtm_table.resolve() if custom and srtm_table.is_file() else None
         for key, recipe in custom.items():
             try:
-                paths = recipe.source_paths(root)
+                paths = recipe.source_paths(root, allow_missing=strict)
+                if strict:
+                    if not paths:
+                        continue
+                    check_schema(recipe, paths)
                 if has_values(db, recipe, paths, (start, end)):
                     files[key] = (*paths, recipe.definition(root))
                     if srtm_table in paths or (
@@ -682,5 +726,16 @@ def find_month_inputs(
                 else:
                     custom_errors[key] = "이 월에 적용할 시각·키·수치 값이 없습니다."
             except (OSError, ValueError, duckdb.Error) as exc:
+                if strict:
+                    raise
                 custom_errors[key] = str(exc)
+    if strict:
+        if recent and RECENT_GROUPS[0] not in files:
+            raise ValueError("직전 이용량 파일 또는 판본을 확인하세요.")
+        if profile and RENTAL_PROFILE_GROUPS[0] not in files:
+            raise ValueError("평소 이용량 파일 또는 판본을 확인하세요.")
+        if sdot and (sdot[0].parent / SDOT_PENDING).exists():
+            raise ValueError("S-DoT 게시 중입니다.")
+        if sdot and read_sdot_manifest(sdot[0].parent / "manifest.json", start) is None:
+            raise ValueError("S-DoT 검증 기록을 확인하세요.")
     return MonthInputs(start, end, files, custom, custom_errors, dependencies)
