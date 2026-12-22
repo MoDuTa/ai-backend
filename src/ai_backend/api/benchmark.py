@@ -168,6 +168,7 @@ def summarize(rows):
     for kind in ("FULL_PLAN", "TRUCK_TARGETS"):
         group = [r for r in rows if r["plan"] == kind]
         if not group:
+            report[kind] = {"requests": 0, "within_limits": None}
             continue
         normal = [r for r in group if r["published"] and len(r["attempts"]) == 1]
         centers = [c for r in group for c in r["centers"]]
@@ -251,7 +252,22 @@ async def measure(client, drive, tenant, start, rounds):
                 "centers": reports,
             }
         )
-    return {"mode": "local-mock", "summary": summarize(rows), "rounds": rows}
+    return _report(rows)
+
+
+def _report(rows):
+    summary = summarize(rows)
+    # 첫 요청에는 갱신할 계획이 없다. 1회 점검 성공과 두 유형의 검증 성공을 구분한다.
+    combined = all(item["within_limits"] is True for item in summary.values())
+    return {
+        "mode": "local-mock",
+        "summary": summary,
+        "rounds": rows,
+        "combined_passed": combined,
+        "passed": summary["FULL_PLAN"]["within_limits"] is True
+        if len(rows) == 1
+        else combined,
+    }
 
 
 def main():
@@ -286,7 +302,7 @@ def main():
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(result, stream, ensure_ascii=False, indent=2, allow_nan=False)
     print(json.dumps(result["summary"], ensure_ascii=False, indent=2))
-    if not all(r["within_limits"] for r in result["summary"].values()):
+    if not result["passed"]:
         raise SystemExit(1)
 
 

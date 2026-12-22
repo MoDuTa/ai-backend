@@ -73,6 +73,9 @@ def test_full_plan_matches_design_quantities_and_replays():
     assert result["policyUntil"] == "2027-01-09T08:10:00+09:00"
     assert center["validUntil"] == "2027-01-09T10:00:00+09:00"
     assert len(policy.seen) == 1
+    # 현 API 계약에서 잔액은 미확인 상태이며 제안과 실제 지급은 구분한다.
+    assert policy.seen[0].budget is None
+    assert result["stations"][0]["mileage"]["returnMileage"] == 100
     assert send(pair["request"], config) == result
     changed = send(pair["request"], models(policy, version="forecast-2"))
     assert changed["policyId"] != result["policyId"]

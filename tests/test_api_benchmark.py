@@ -58,3 +58,26 @@ def test_recent_uses_half_open_hour_across_months(tmp_path, month, minute):
         i * 600: 7 - i for i in range(1, 7)
     }
     assert all(u.returns == 0 for u in slots.values())
+
+
+def test_single_probe_does_not_count_as_combined_verification():
+    full = {
+        "plan": "FULL_PLAN",
+        "published": True,
+        "predictions": 1,
+        "attempts": [{"seconds": 0.4, "response_bytes": 90}],
+        "total_seconds": 2,
+        "centers": [{"status": "ok", "seconds": 0.1, "over_budget": False}],
+    }
+    one = benchmark._report([full])
+    assert one["passed"] and not one["combined_passed"]
+    # 센터 계획이 빠져 계속 전체 계획을 요청한 경우
+    missing = benchmark._report([full] * 6)
+    assert missing["summary"]["TRUCK_TARGETS"] == {"requests": 0, "within_limits": None}
+    assert not missing["passed"] and not missing["combined_passed"]
+    targets = {**full, "plan": "TRUCK_TARGETS"}
+    failed = benchmark._report([full, {**targets, "published": False}])
+    assert failed["summary"]["TRUCK_TARGETS"]["within_limits"] is False
+    assert not failed["passed"]
+    ok = benchmark._report([full, targets])
+    assert ok["passed"] and ok["combined_passed"]
