@@ -180,6 +180,9 @@ def test_resume_only_intact_matching_targets(tmp_path, monkeypatch):
         {"local_only": False},
         {"datasets": []},
         {"training_settings": {"rounds": 1}},
+        {"training_features": []},
+        {"training_features": ["month"]},
+        {"feature_columns": ["station_no", "season"]},
         {"region": "daejeon"},
     ):
         new = attempt(**changed)

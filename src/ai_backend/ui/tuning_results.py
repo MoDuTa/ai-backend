@@ -254,6 +254,17 @@ class TuningResults:
             self.split.set_text(
                 f"{summary['profile']} · 학습 {', '.join(months)} · 검증 {validation[0]} ~ {validation[-1]}"
                 + policy
+                + (
+                    " · 학습 피처 "
+                    + (", ".join(summary["training_features"]) or "필수 입력만")
+                    if "training_features" in summary
+                    else ""
+                )
+                + (
+                    " · 그룹 " + summary["workflow_experiment"]["group_id"]
+                    if summary.get("workflow_experiment")
+                    else ""
+                )
             )
         self.split.set_visibility(bool(months and validation))
         total = summary["n_trials"]
@@ -451,6 +462,8 @@ class TuningResults:
                 "training_settings": trial["training_settings"],
                 "tuning_validation_months": months,
             }
+            if "training_features" in self.report:
+                payload["training_features"] = self.report["training_features"]
             if "region" in self.report:
                 payload["region"] = self.report["region"]
             if self.report.get("local_only"):

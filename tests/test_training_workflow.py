@@ -47,6 +47,48 @@ from ai_backend.training.tuning_storage import load_local_study
 from ai_backend.ui import workflow_workspace as workflow_ui
 
 
+@pytest.mark.parametrize("legacy", [True, False])
+def test_resume_unranked_study_keeps_original_experiment_condition(tmp_path, monkeypatch, legacy):
+    import optuna
+
+    from ai_backend.training.tuning_storage import _configure
+
+    (tmp_path / "drive").mkdir()
+    request = WorkflowRequest(
+        str(tmp_path / "drive"), str(tmp_path / "sets"), str(tmp_path / "models"),
+        str(tmp_path / "tracking"), ("2024-05",), "2024-06", "2024-06", (), True,
+        tuning_trials=2, tuning_space={"ranges": {"rounds": [2, 3]}},
+    )
+    job = create_workflow(tmp_path / "jobs", request)
+    if legacy:
+        record = job.read()
+        del record["experiment"]
+        job.path.write_text(json.dumps(record), encoding="utf-8")
+    study = optuna.create_study()
+    _configure(study, {"n_trials": 2}, resume=False)
+    study.tell(study.ask(), 1.0)
+    monkeypatch.setattr(training_pipeline.TuningContext, "local", lambda *args: study)
+    monkeypatch.setattr(training_pipeline, "run_stage", lambda job, key, action: action())
+
+    def resume(*args, **kwargs):
+        assert kwargs["resume"]
+        metadata = {"n_trials": 2}
+        if kwargs["workflow_experiment"] is not None:
+            metadata["workflow_experiment"] = kwargs["workflow_experiment"]
+        _configure(study, metadata, resume=True)
+        raise RuntimeError("resumed")
+
+    monkeypatch.setattr("ai_backend.flows.tuning_pipeline.run_tuning_flow", resume)
+    if legacy:
+        with pytest.raises(RuntimeError, match="resumed"):
+            training_pipeline.tune_workflow_settings(job, request, {})
+    else:
+        with pytest.raises(ValueError, match="workflow_experiment"):
+            training_pipeline.tune_workflow_settings(job, request, {})
+    assert "workflow_experiment" not in study.user_attrs
+    assert study.best_value == 1.0
+
+
 def write_workflow_inputs(drive: Path) -> None:
     stations = drive / STATION_SNAPSHOTS
     stations.parent.mkdir(parents=True)
@@ -406,6 +448,8 @@ def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
             algorithm=algorithm,
             settings={thread_key: 1},
         ),
+        title="월별 비교",
+        description="검증 기간 고정",
     )
     request = WorkflowRequest(**job.read()["request"])
     datasets = {}
@@ -472,6 +516,8 @@ def test_workflow_reuses_valid_bundle_and_publishes_to_drive(
         == published_dir
     )
     shared = read_model_run(published_dir, "공유 Drive")
+    assert shared.manifest["run_title"] == "월별 비교"
+    assert shared.manifest["run_description"] == "검증 기간 고정"
     assert shared.algorithm == algorithm
     assert shared.manifest["training_settings"] == request.settings
     feature_file = (
@@ -777,7 +823,10 @@ def test_workflow_rejects_non_ascii_run_id(tmp_path: Path) -> None:
 @pytest.mark.parametrize("tune", [False, True])
 def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
     drive = tmp_path / "drive"
-    drive.mkdir()
+    write_workflow_inputs(drive)
+    # 4월에도 공개된 기준판이 있어야 두 학습 월 모두에 같은 피처를 만들 수 있다.
+    with (drive / STATION_SNAPSHOTS).open("a", encoding="utf-8") as stream:
+        stream.write("2024-03,2024-03-31,1,60,127\n")
     executions = []
 
     def execute(job):
@@ -801,14 +850,20 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
         async with user_simulation(page) as user:
             await user.open("/")
             for label, month in (
-                ("학습 월", "2024-05"),
+                ("학습 시작 월", "2024-04"),
+                ("학습 종료 월", "2024-05"),
                 ("검증 시작 월", "2024-06"),
                 ("검증 종료 월", "2024-06"),
             ):
                 user.find(kind=ui.input, content=label).type(month)
+            user.find(marker="workflow-check").click()
+            await user.should_see("학습 2개월 · 검증 1개월", retries=100)
+            user.find(marker="workflow-feature-month").click()
             [algorithm] = user.find(marker="workflow-algorithm").elements
             [rounds] = user.find(marker="workflow-rounds").elements
             with user:
+                user.find(marker="workflow-title").elements.pop().set_value("봄 비교")
+                user.find(marker="workflow-description").elements.pop().set_value("월 피처만")
                 algorithm.set_value("random_forest")
                 assert rounds.value == 100
                 rounds.set_value(7)
@@ -830,7 +885,11 @@ def test_workflow_screen_submits_random_forest(tmp_path, monkeypatch, tune):
 
     asyncio.run(submit())
     [job] = executions
+    assert job.experiment().title == "봄 비교"
+    assert job.experiment().description == "월 피처만"
     request = job.read()["request"]
+    assert request["training"] == ["2024-04", "2024-05"]
+    assert request["features"] == ["month"]
     assert request["datasets"] == str((tmp_path / "sets").resolve())
     assert request["models"] == str((tmp_path / "models").resolve())
     assert request["max_minutes"] == 120
@@ -893,6 +952,8 @@ def test_delayed_stop_after_new_attempt_and_read_error(
                 reread.set()
             return activity
 
+        io_bound = workflow_ui.run.io_bound
+
         async def worker(fn, *args, **kwargs):
             nonlocal offline
             if fn is workflow_ui.execute_workflow_result:
@@ -906,6 +967,8 @@ def test_delayed_stop_after_new_attempt_and_read_error(
                 await finish_run.wait()
                 job.finish_stop()
                 return training_pipeline.WorkflowOutcome(None, 2)
+            if "attempt" not in kwargs:
+                return await io_bound(fn, *args, **kwargs)
             attempt = kwargs["attempt"]
             if attempt == 2:
                 return fn(attempt=attempt)
@@ -1153,7 +1216,11 @@ def test_workflow_screen_disables_resume_for_incomplete_records(
                 )
                 attempts = []
 
-                async def delayed_stop(fn, *, attempt):
+                io_bound = workflow_ui.run.io_bound
+
+                async def delayed_stop(fn, *args, attempt=None, **kwargs):
+                    if attempt is None:
+                        return await io_bound(fn, *args, **kwargs)
                     attempts.append(attempt)
                     started.set()
                     await release.wait()

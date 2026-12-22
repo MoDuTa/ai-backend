@@ -98,7 +98,7 @@ def settings_panel(item, load_settings) -> None:
             ui.label(f"{label}  {key} = {val}").classes("text-sm break-all")
         if load_settings:
             ui.label(
-                "알고리즘과 설정만 복사합니다. 학습할 월·피처와 실행 제목을 확인한 뒤 직접 시작하세요."
+                "알고리즘과 학습 설정, 피처 선택을 복사합니다. 학습셋·기간과 예측 시간을 확인한 뒤 직접 시작하세요."
             ).classes("subtle")
             ui.button(
                 "이 모델 설정으로 새 학습",

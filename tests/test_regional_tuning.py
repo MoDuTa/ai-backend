@@ -70,6 +70,39 @@ def test_regional_cli_resume_and_show(monthly, tmp_path, monkeypatch, capsys):
         context.check({**report, "validation_months": ["2026-01"]})
 
 
+def test_daejeon_study_resume_requires_same_groups_and_experiment(monthly, tmp_path):
+    space = tuning_space_from_config(
+        "lightgbm", {"ranges": {"rounds": [1, 2]}, "fixed_settings": {"num_threads": 1}}
+    )
+    link = {"experiment_id": "experiment-1", "group_id": "compare"}
+
+    def search(**options):
+        return tune_model_c.tune_model_c(
+            monthly.datasets,
+            Selection("features-base", ("2025-06",), "2025-07", "2025-07"),
+            space,
+            region="daejeon",
+            n_trials=1,
+            storage_dir=tmp_path / "optuna",
+            study_name="selection",
+            **options,
+        )
+
+    study = search(training_features=(), workflow_experiment=link)
+    assert study.user_attrs["training_features"] == []
+    with pytest.raises(ValueError, match="training_features"):
+        search(resume=True, workflow_experiment=link)
+    with pytest.raises(ValueError, match="workflow_experiment"):
+        search(
+            resume=True,
+            training_features=(),
+            workflow_experiment={**link, "group_id": "other"},
+        )
+    resumed = search(resume=True, training_features=(), workflow_experiment=link)
+    assert resumed.user_attrs["study_uuid"] == study.user_attrs["study_uuid"]
+    assert len(resumed.trials) == 1
+
+
 def test_copy_keeps_region_and_excluded_months(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text(

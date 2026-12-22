@@ -10,10 +10,14 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
-  quality:
-    name: CI / quality
+  tests:
+    name: Tests / ${{ matrix.group }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [core, ui, workflow]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -23,17 +27,43 @@ jobs:
           enable-cache: true
       - run: uv python install 3.13
       - run: uv sync --locked --python 3.13
-      - run: uv run --no-sync ruff check .
-      - run: uv build
+      - if: matrix.group == 'core'
+        run: uv run --no-sync ruff check .
+      - if: matrix.group == 'core'
+        run: uv build
       - name: Run collected tests
         shell: bash
+        env:
+          GROUP: ${{ matrix.group }}
         run: |
-          set +e
-          uv run --no-sync pytest --durations=30 --durations-min=2
-          status=$?
-          set -e
-          if [ "$status" -eq 5 ]; then
-            echo "::notice::수집된 테스트가 없습니다. lint·패키지 빌드만 검증합니다."
-          else
-            exit "$status"
+          # Keep default pytest discovery for core, including new test directories.
+          args=()
+          for file in tests/test_*.py; do
+            case "$file" in
+              tests/test_*_ui.py|tests/test_ui_*.py|tests/test_*dashboard*.py) group=ui ;;
+              tests/test_*workflow*.py|tests/test_*tuning*.py|tests/test_feature_experiments.py|tests/test_training_platform_v3.py) group=workflow ;;
+              *) continue ;;
+            esac
+            if [[ "$GROUP" == core ]]; then
+              args+=("--ignore=$file")
+            elif [[ "$GROUP" == "$group" ]]; then
+              args+=("$file")
+            fi
+          done
+          if (( ${#args[@]} == 0 )); then
+            echo "::error::No test selection for $GROUP"
+            exit 1
           fi
+          uv run --no-sync pytest -v -o faulthandler_timeout=180 --durations=30 --durations-min=2 "${args[@]}"
+
+  quality:
+    name: CI / quality
+    needs: tests
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all test groups
+        env:
+          RESULT: ${{ needs.tests.result }}
+        run: test "$RESULT" = success

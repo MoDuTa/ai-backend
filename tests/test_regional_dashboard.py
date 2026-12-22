@@ -103,6 +103,7 @@ def test_daejeon_training_tab(monthly, tmp_path):
 
 
 def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
+    from ai_backend.flows.monthly_selection import MonthOptions
     from ai_backend.flows.training_pipeline import WorkflowOutcome
     from ai_backend.ui import workflow_workspace
 
@@ -113,6 +114,13 @@ def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
         return WorkflowOutcome(record.id)
 
     monkeypatch.setattr(workflow_workspace, "execute_workflow_result", execute)
+    # 이 화면 테스트의 60분 A 자료 대신 120분 C 입력이 준비된 상태를 재현한다.
+    def inspect(period, month):
+        assert period.region == "daejeon" and period.policy == "C"
+        assert period.horizon.max_minutes == 120
+        return MonthOptions(frozenset(), frozenset(), True)
+
+    monkeypatch.setattr("ai_backend.ui.monthly_selection.inspect_month", inspect)
     jobs = tmp_path / "jobs"
     page = partial(
         dashboard, monthly.drive, monthly.datasets, tmp_path / "models", jobs
@@ -130,11 +138,14 @@ def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
                 policy.set_value("C")
             await user.should_not_see("누락된 10분 집계")
             for label, month in (
-                ("학습 월", "2025-06"),
+                ("학습 시작 월", "2025-06"),
+                ("학습 종료 월", "2025-06"),
                 ("검증 시작 월", "2025-07"),
                 ("검증 종료 월", "2025-07"),
             ):
                 user.find(kind=ui.input, content=label).type(month)
+            user.find(marker="workflow-check").click()
+            await user.should_see("학습 1개월 · 검증 1개월", retries=100)
             [algorithm] = user.find(marker="workflow-algorithm").elements
             with user:
                 algorithm.set_value("random_forest")
@@ -150,6 +161,7 @@ def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
             assert job.root == jobs / "regions/daejeon"
             request = job.read()["request"]
             assert request["target_policy"] == "C"
+            assert request["station_identity"] is True
             assert request["max_minutes"] == 120
             await user.should_see("정답 정책 C · 추정 구간 학습 가중치 0.5")
             assert request["region"] == "daejeon" and not request["prepare_missing"]

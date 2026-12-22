@@ -11,6 +11,7 @@ from mlflow.entities import Dataset, DatasetInput, InputTag, Metric, Param, RunT
 from optuna import Study
 from optuna.trial import FrozenTrial, TrialState
 
+from ai_backend.training.experiment_metadata import experiment_tags
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import (
     CONTEXT_TAG,
@@ -66,17 +67,26 @@ class TuningTracking:
                 self.progress(message)
 
     def _open(self, study: Study):
-        if self.parent and self.tags[STUDY_UUID] == study.user_attrs["study_uuid"]:
+        attrs = study.user_attrs
+        current = experiment_tags(attrs)
+        if (
+            self.parent
+            and self.tags[STUDY_UUID] == attrs["study_uuid"]
+            and all(self.tags.get(key) == value for key, value in current.items())
+        ):
             return
         self.parent = ""
         self.client = tracking_client(self.directory)
         self.experiment = experiment_id(self.client, self.directory)
-        attrs = study.user_attrs
         self.orphaned = set(attrs.get("interrupted_trial_numbers", ()))
         identity = attrs["study_uuid"]
         query = f"tags.`{STUDY_UUID}` = '{identity}' AND tags.`{RUN_KIND_TAG}` = 'tuning_study'"
         existing = self.client.search_runs([self.experiment], query, max_results=1)
-        tags = {STUDY_ID: study.study_name, STUDY_UUID: identity}
+        tags = {
+            STUDY_ID: study.study_name,
+            STUDY_UUID: identity,
+            **current,
+        }
         if self.operator.id:
             tags.update(
                 {OPERATOR_TAG: self.operator.id, "mlflow.user": self.operator.id}
@@ -94,6 +104,11 @@ class TuningTracking:
             )
         )
         parent = run.info.run_id
+        # 첫 Trial 전에 피처를 다시 고를 수 있다. 기존 실행자와 실행 ID는 유지한다.
+        if existing:
+            for key, value in current.items():
+                if run.data.tags.get(key) != value:
+                    self.client.set_tag(parent, key, value, synchronous=True)
         if run.info.status != "RUNNING":
             self.client.update_run(parent, status="RUNNING")
         self.client.set_tag(parent, STUDY_STATUS, "RUNNING", synchronous=True)

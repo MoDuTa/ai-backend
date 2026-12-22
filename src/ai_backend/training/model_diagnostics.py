@@ -6,20 +6,24 @@ import duckdb
 import numpy as np
 import pyarrow as pa
 
+from ai_backend.training.model_c_data import KEYS, identifier
 from ai_backend.training.model_c_metrics import nonnegative_estimates
 
 SAMPLE_ROWS = 4096
 
 
-def sample_split(db: duckdb.DuckDBPyConnection, files: list[str]) -> pa.Table:
+def sample_split(
+    db: duckdb.DuckDBPyConnection, files: list[str], columns: tuple[str, ...] = KEYS
+) -> pa.Table:
     """이미 경계 검사를 마친 월에서 같은 수까지 뽑아 특정 월로 쏠리지 않게 한다."""
+    projection = ", ".join(identifier(name) for name in columns)
     limit = max(1, SAMPLE_ROWS // len(files))
     parts = []
     for path in files:
         # 시각과 대여소를 해시해 물리적 행 순서·셔플과 무관한 고정 표본을 얻는다.
         rows = db.sql(
-            """
-            SELECT * FROM read_parquet(?)
+            f"""
+            SELECT {projection} FROM read_parquet(?)
             ORDER BY hash(station_no, prediction_at_kst), station_no, prediction_at_kst
             LIMIT ?
             """,
@@ -86,10 +90,13 @@ class TrainingDiagnostics:
         self.targets[target] = row
         db = self.data.db
         if not self.samples:
+            # 정렬 키는 DuckDB 안에서만 쓴다. 다른 실험의 피처나 가중치를
+            # Arrow로 옮기지 않고 현재 실험의 모든 타깃이 같은 표본을 공유한다.
+            columns = (*self.data.columns, *self.data.horizon.target_columns)
             self.samples = {
-                "train": sample_split(db, self.data.train_files),
+                "train": sample_split(db, self.data.train_files, columns),
                 "validation": sample_split(
-                    db, [self.data.staged[m] for m in self.data.validation_features]
+                    db, [self.data.staged[m] for m in self.data.validation_features], columns
                 ),
             }
         # 각 반복 지점에 같은 키·정답과 실제 서비스의 범주 변환을 적용한다.

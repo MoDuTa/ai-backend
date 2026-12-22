@@ -2,6 +2,7 @@
 
 import argparse
 import errno
+import sqlite3
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -38,13 +39,25 @@ from ai_backend.features.regions import (
     regional_output,
 )
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
+from ai_backend.flows.feature_experiments import (
+    FEATURE_MODES,
+    enqueue_feature_experiments,
+    plan_feature_experiments,
+    plan_summary,
+)
 from ai_backend.flows.monthly_pipeline import verified_dataset_id
+from ai_backend.flows.workflow_queue import (
+    WorkflowQueue,
+    check_execution_order,
+    queue_error_message,
+)
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
     WorkflowRequest,
     create_workflow,
     now,
+    registration_lock,
 )
 from ai_backend.local_job import WorkflowStopped, local_job
 from ai_backend.preprocessing.output_lock import output_lock
@@ -62,6 +75,7 @@ from ai_backend.training.model_c_data import manifest_target_basis
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
 from ai_backend.training.model_catalog import read_model_run, saved_report
 from ai_backend.training.prediction_horizons import SUPPORTED_HORIZONS
+from ai_backend.training.resource_estimate import resource_summary
 from ai_backend.training.run_history import (
     Operator,
     local_tracking_dir,
@@ -433,6 +447,12 @@ def checked_model(
         or request.selection_metric != run.manifest.get("selection_metric", "mae")
         or run.manifest.get("max_minutes", 60) != request.max_minutes
         or run.profile != request.profile
+        or run.manifest.get("training_features")
+        != request.to_record().get("training_features")
+        or (
+            "workflow_experiment" in run.manifest
+            and run.manifest["workflow_experiment"] != job.experiment_link
+        )
         or run.training_months != training
         or run.validation_months != validation
         or run.manifest.get("run_id") != job.model_id
@@ -480,6 +500,7 @@ def train_workflow_model(
             if origin and origin.get("share_digest")
             else None
         )
+        spec = job.experiment()
         saved = train_model_c(
             request.dataset_root,
             Path(request.models),
@@ -505,10 +526,14 @@ def train_workflow_model(
             operator=request.operator,
             tracking_dir=Path(request.tracking),
             run_id=job.model_id,
+            run_title=spec.title,
+            run_description=spec.description,
             resume=True,
             boundary=job.boundary,
             validation_dir=job.path.parent / "validation",
             expected_datasets=datasets,
+            training_features=request.training_features,
+            workflow_experiment=job.experiment_link,
             require_tracking=True,
             tuning_origin=origin,
             source_study=source_study,
@@ -721,7 +746,8 @@ def tune_workflow_settings(
     study_name = job.id.replace("workflow-", "study-", 1)
     storage = job.path.parent / "studies"
     training, _ = request.months()
-    saved = job.read()["steps"]["tune"]
+    record = job.read()
+    saved = record["steps"]["tune"]
 
     def explore() -> tuple[bool, str]:
         drive = Path(request.drive)
@@ -756,12 +782,20 @@ def tune_workflow_settings(
             ):
                 raise ValueError("선택해 둔 원본 Study·Trial이 변경되었습니다.")
         else:
+            experiment_link = job.experiment_link
             try:
-                context.local(storage, study_name)
+                previous = context.local(storage, study_name)
             except FileNotFoundError:
                 resume = False
             else:
                 resume = True
+                # V3 이전 실험의 조회용 ID를 기존 Study의 새 실행 조건으로 주입하지 않는다.
+                if (
+                    "experiment" not in record
+                    and request.training_features is None
+                    and "workflow_experiment" not in previous.user_attrs
+                ):
+                    experiment_link = None
             report = run_tuning_flow(
                 request.dataset_root,
                 Selection(
@@ -777,6 +811,8 @@ def tune_workflow_settings(
                 study_name=study_name,
                 resume=resume,
                 workflow_job=job,
+                training_features=request.training_features,
+                workflow_experiment=experiment_link,
                 n_trials=request.tuning_trials,
                 selection_metric=request.selection_metric,
                 tracking_dir=Path(request.tracking),
@@ -788,6 +824,15 @@ def tune_workflow_settings(
             origin = trial_origin(report, number)
 
         context.check(report)
+        if (
+            report.get("training_features")
+            != request.to_record().get("training_features")
+            or report.get("workflow_experiment", job.experiment_link)
+            != job.experiment_link
+        ):
+            raise ValueError(
+                "추천 Study와 워크플로우의 학습 피처 또는 실험 그룹이 다릅니다."
+            )
         # Persist selection *before* Drive I/O; retrying a publish never reruns Optuna.
         job.update_step(
             "tune",
@@ -898,7 +943,7 @@ def training_workflow(root: str, job_id: str) -> str | None:
 def run_workflow_steps(job: WorkflowRecord) -> str:
     data = job.read()
     job.update(prefect_runs=[*data["prefect_runs"], str(flow_run.id)])
-    request = WorkflowRequest(**data["request"])
+    request = job.experiment(data).request
     pending = _pending_publication(job, request, data)
     if pending is not None:
         return validate_and_publish(job, *pending)
@@ -920,6 +965,9 @@ def run_workflow_steps(job: WorkflowRecord) -> str:
         datasets[month] = verify_month(job, request, month)
         job.boundary()
         share_month(job, request, month, datasets[month])
+    # 처음 생성한 월도 실제 학습 직전에는 품질표가 있다. 대기 중 달라진 여유량도 갱신한다.
+    job.boundary()
+    job.update(resource_summary=resource_summary(request.estimate_input()))
     if request.tuning_trials is not None:
         request = tune_workflow_settings(job, request, datasets)
     job.boundary()
@@ -934,6 +982,14 @@ class WorkflowOutcome:
     stopped_attempt: int | None = None
 
 
+class WorkflowFailed(RuntimeError):
+    """워크플로우 실패 기록과 함께 이미 수락한 정지 요청도 실행기에 전달한다."""
+
+    def __init__(self, message: str, *, stop_requested: bool):
+        super().__init__(message)
+        self.stop_requested = stop_requested
+
+
 def execute_workflow(job: WorkflowRecord) -> str | None:
     return execute_workflow_result(job).output
 
@@ -942,8 +998,9 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
 def execute_workflow_result(job: WorkflowRecord) -> WorkflowOutcome:
     with ExitStack() as stack:
         stack.enter_context(output_lock(job.root / ".workflow.lock"))
-        with job.state_lock():
+        with registration_lock(job.root), job.state_lock():
             data = job.read()
+            entry_id = check_execution_order(job, data["request"].get("region", SEOUL))
             if data["status"] == "completed":
                 return WorkflowOutcome(data["output"])
             stack.enter_context(job.execution_lock())
@@ -953,6 +1010,8 @@ def execute_workflow_result(job: WorkflowRecord) -> WorkflowOutcome:
                     **data,
                     "status": "running",
                     "attempt": attempt,
+                    "stop_requested": False,
+                    "queue_entry_id": entry_id,
                     "publishing": False,
                     "error": "",
                 }
@@ -969,10 +1028,16 @@ def execute_workflow_result(job: WorkflowRecord) -> WorkflowOutcome:
             job.finish_stop()
             return WorkflowOutcome(None, attempt)
         except Exception as exc:
-            job.update(
-                status="failed", publishing=False, error=redact_user_home(str(exc))
-            )
-            raise RuntimeError(str(exc)) from exc
+            # 정지를 수락한 직후 복구 불가능한 오류가 나도 다음 실험을 시작하면 안 된다.
+            with job.state_lock():
+                state = job.read()
+                stop_requested = state["status"] == "stopping"
+                state.update(
+                    status="failed", publishing=False, error=redact_user_home(str(exc)),
+                    stop_requested=stop_requested,
+                )
+                job.write(state)
+            raise WorkflowFailed(str(exc), stop_requested=stop_requested) from exc
         if not job.complete(output):
             job.finish_stop()
             return WorkflowOutcome(None, attempt)
@@ -998,6 +1063,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workflow-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
     parser.add_argument("--resume")
+    parser.add_argument(
+        "--enqueue", action="store_true", help="지금 실행하지 않고 로컬 대기열에 등록"
+    )
+    parser.add_argument("--run-title", help="실험 제목 (기본값은 생성일)")
+    parser.add_argument("--run-description", help="실험 설명")
+    parser.add_argument("--group-id", help="함께 비교할 실험의 그룹 ID")
     parser.add_argument("--region", choices=(SEOUL, DAEJEON), default=SEOUL)
     parser.add_argument("--drive-root", type=Path)
     parser.add_argument("--dataset-dir", type=Path)
@@ -1008,7 +1079,22 @@ def main() -> None:
     parser.add_argument(
         "--features",
         nargs="*",
-        help="기본 피처 이름 또는 등록된 custom_ ID",
+        help="월별 학습셋에 넣을 피처 묶음 또는 등록된 custom_ ID",
+    )
+    parser.add_argument(
+        "--training-features",
+        nargs="*",
+        help="--features 중 학습할 묶음 (생략하면 전체, 값 없이 지정하면 기본 열만)",
+    )
+    parser.add_argument(
+        "--feature-mode",
+        choices=FEATURE_MODES,
+        help="피처를 하나씩 제외(drop-one), 추가(add-one), 전체 조합(all). --enqueue 없이 미리보기",
+    )
+    parser.add_argument(
+        "--vary-features",
+        nargs="+",
+        help="조합에서 바꿀 피처. 나머지 학습 피처는 고정 (기본값은 학습 피처 전체)",
     )
     parser.add_argument("--prepare-missing", action="store_true")
     parser.add_argument("--include-estimated-zeros", action="store_true")
@@ -1029,6 +1115,8 @@ def main() -> None:
     )
     parser.add_argument("--max-minutes", type=int, choices=SUPPORTED_HORIZONS)
     args = parser.parse_args()
+    if args.vary_features and not args.feature_mode:
+        parser.error("--vary-features는 --feature-mode와 함께 지정하세요.")
     try:
         if args.resume:
             if (
@@ -1046,8 +1134,13 @@ def main() -> None:
                         args.validation_start,
                         args.validation_end,
                         args.features,
+                        args.training_features,
+                        args.feature_mode,
                         args.tune_trials,
                         args.tune_space,
+                        args.run_title,
+                        args.run_description,
+                        args.group_id,
                     )
                 )
                 or args.prepare_missing
@@ -1074,44 +1167,77 @@ def main() -> None:
             ):
                 parser.error("Drive 경로, 학습 월과 검증 기간을 입력하세요.")
             operator = Operator.configured()
-            job = create_workflow(
-                args.workflow_dir,
-                WorkflowRequest(
-                    str(args.drive_root.resolve()),
-                    str((args.dataset_dir or storage_settings.TRAINING_SETS).resolve()),
-                    str((args.models_dir or DEFAULT_MODELS_DIR).resolve()),
-                    str(local_tracking_dir().resolve()),
-                    tuple(args.train_months),
-                    args.validation_start,
-                    args.validation_end,
-                    tuple(args.features or ()),
-                    args.prepare_missing,
-                    args.rounds,
-                    operator.id,
-                    operator.name,
-                    region=args.region,
-                    include_estimated_zeros=args.include_estimated_zeros,
-                    target_policy=args.target_policy,
-                    max_minutes=args.max_minutes or 60,
-                    tuning_trials=args.tune_trials,
-                    tuning_space=load_training_settings(args.tune_space)
-                    if args.tune_space
-                    else None,
-                    algorithm=args.algorithm or "lightgbm",
-                    selection_metric=args.selection_metric or "mae",
-                    settings=load_training_settings(args.settings)
-                    if args.settings
-                    else None,
-                ),
+            request = WorkflowRequest(
+                str(args.drive_root.resolve()),
+                str((args.dataset_dir or storage_settings.TRAINING_SETS).resolve()),
+                str((args.models_dir or DEFAULT_MODELS_DIR).resolve()),
+                str(local_tracking_dir().resolve()),
+                tuple(args.train_months),
+                args.validation_start,
+                args.validation_end,
+                tuple(args.features or ()),
+                args.prepare_missing,
+                args.rounds,
+                operator.id,
+                operator.name,
+                region=args.region,
+                training_features=args.training_features,
+                include_estimated_zeros=args.include_estimated_zeros,
+                target_policy=args.target_policy,
+                max_minutes=args.max_minutes or 60,
+                tuning_trials=args.tune_trials,
+                tuning_space=load_training_settings(args.tune_space)
+                if args.tune_space
+                else None,
+                algorithm=args.algorithm or "lightgbm",
+                selection_metric=args.selection_metric or "mae",
+                settings=load_training_settings(args.settings)
+                if args.settings
+                else None,
             )
+            metadata = {
+                "title": args.run_title or "",
+                "description": args.run_description or "",
+                "group_id": args.group_id,
+            }
+            if args.feature_mode:
+                plans = plan_feature_experiments(
+                    args.workflow_dir,
+                    request,
+                    mode=args.feature_mode,
+                    vary=tuple(args.vary_features) if args.vary_features else None,
+                    **metadata,
+                )
+                print(plan_summary(request, len(plans)))
+                for plan in plans:
+                    keys = ", ".join(plan.spec.request.training_features or ())
+                    print(f"{plan.spec.title} · {keys or '기본 열만'}")
+                if args.enqueue:
+                    entries = enqueue_feature_experiments(
+                        WorkflowQueue(args.workflow_dir), plans
+                    )
+                    print(f"대기열 등록 · 그룹 {entries[0].group_id}")
+                    for entry in entries:
+                        print(f"{entry.id} · {entry.workflow_id} · {entry.title}")
+                else:
+                    print(
+                        "미리보기만 완료했습니다. 대기열에 등록하려면 --enqueue를 추가하세요."
+                    )
+                return
+            job = create_workflow(args.workflow_dir, request, **metadata)
         print(f"워크플로우 ID · {job.id}", flush=True)
+        if args.enqueue:
+            entry = WorkflowQueue(args.workflow_dir).enqueue(job)
+            print(f"대기열 등록 · {entry.id} · {entry.title}")
+            return
         output = execute_workflow(job)
         if output is None:
             print("안전 정지 완료")
             raise SystemExit(3)
         print(output)
-    except (OSError, ValueError, RuntimeError) as exc:
-        parser.exit(1, f"워크플로우 오류 · {exc}\n")
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        message = queue_error_message(exc) if args.enqueue else str(exc)
+        parser.exit(1, f"워크플로우 오류 · {message}\n")
 
 
 if __name__ == "__main__":
