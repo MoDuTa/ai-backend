@@ -1,0 +1,26 @@
+name: moduta-api-check
+services:
+  prediction:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+      target: ${MODUTA_API_TARGET:-average}
+    # 이미지 자체는 루프백만 사용한다. 전용 브리지에서만 포트 전달을 허용한다.
+    command: ["--host", "0.0.0.0", "--drive-root", "/inputs", "--tenant-id", "${MODUTA_API_TENANT:-001}", "--day", "${MODUTA_API_DAY:-2025-07-02}"]
+    ports:
+      - "127.0.0.1:${MODUTA_API_PORT:-18222}:8000"
+    volumes:
+      - type: bind
+        source: ${MODUTA_API_INPUT:-./data/api-average-input}
+        target: /inputs
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [validation]
+
+networks:
+  validation:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
+      com.docker.network.bridge.host_binding_ipv4: "127.0.0.1"

@@ -1,0 +1,543 @@
+"""지역별 정책 학습과 로컬 체크포인트 조회. 지도 재생과 독립적으로 동작한다."""
+
+from datetime import date, datetime
+from pathlib import Path
+from uuid import uuid4
+
+from nicegui import run, ui
+
+from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
+from ai_backend.rebalancing.regions import SEOUL, get_region, supported
+
+from .experiment_settings import LABELS, ExperimentPanel, describe, response_field
+from .rl_runs import RunRequest, SavedRun, list_runs, prediction_models
+from .rl_training import INSTALL, available
+from .training_job import JOB_BUSY_MESSAGE
+
+POLICIES = {"E": "E · 마일리지", "F": "F · 마일리지 + 트럭 개입률"}
+DEVICE_OPTIONS = {"auto": "자동 감지", "cpu": "CPU", "cuda": "GPU (NVIDIA CUDA)"}
+
+
+def _integer(value):
+    if value is None or not float(value).is_integer():
+        raise ValueError("시드, 목표 단계와 예산은 정수로 입력하세요.")
+    return int(value)
+
+
+def _metric(label, value="—"):
+    with ui.column().classes("gap-1"):
+        ui.label(label).classes("subtle")
+        return ui.label(value).classes("text-lg font-bold text-primary tabular-nums")
+
+
+def _details(saved: SavedRun):
+    spec = saved.spec
+    last = saved.updates[-1]
+    with ui.element("div").classes("training-target-grid w-full"):
+        _metric("대여소 합집합", f"{len(spec['policy']['station_ids']):,}곳")
+        _metric("누적 단계", f"{saved.steps:,}")
+        _metric("마지막 평균 보상", f"{saved.reward(last):,.2f}")
+        _metric("정책 손실", f"{last['policy_loss']:.6f}")
+        _metric("가치 손실", f"{last['value_loss']:.4f}")
+    if len(saved.updates) > 1:
+        ui.label("갱신별 10분 평균 보상").classes("text-sm font-semibold")
+        ui.echart(
+            {
+                "grid": {"left": 72, "right": 20, "top": 16, "bottom": 30},
+                "tooltip": {"trigger": "axis"},
+                "xAxis": {
+                    "type": "category",
+                    "data": [f"{i + 1}회" for i in range(len(saved.updates))],
+                },
+                "yAxis": {"type": "value", "scale": True},
+                "series": [
+                    {
+                        "type": "line",
+                        "data": [round(saved.reward(u), 3) for u in saved.updates],
+                        "symbolSize": 8,
+                        "color": "#087765",
+                        "areaStyle": {"opacity": 0.08},
+                    }
+                ],
+            }
+        ).classes("w-full h-40")
+    ui.label(
+        f"시드 {spec['seed']}  ·  수집 {spec['ppo']['rollout_steps']}단계  ·  "
+        f"학습률 {spec['ppo']['learning_rate']}  ·  예측기 {spec['predictor_version']}  ·  센터 {spec['mapping_version']}"
+    ).classes("subtle")
+    ui.label(f"마지막 학습 장치 · {saved.device_label}").classes("subtle")
+    ui.label(saved.budget_label).classes("subtle")
+    ui.label(describe(saved.experiment, saved.intercept)).classes("subtle")
+    ui.label(
+        "감점 · " + " · ".join(f"{LABELS[k]} {v:g}" for k, v in spec["rewards"].items())
+    ).classes("subtle")
+    if spec.get("assumptions"):
+        ui.label(spec["assumptions"]).classes("subtle")
+    with ui.expansion("실행 ID와 판본 확인", icon="fingerprint").classes("w-full"):
+        for key, value in (
+            ("실행", saved.run_id),
+            ("입력", spec["input_version"]),
+            ("코드 SHA-256", spec["code_sha256"]),
+            ("정책 SHA-256", saved.checksum),
+        ):
+            ui.label(f"{key} · {value}").classes("text-xs break-all")
+
+
+def rl_workspace(
+    slot,
+    get_drive,
+    visible,
+    *,
+    get_region_id=lambda: SEOUL,
+    models_dir=Path("data/models"),
+):
+    job = slot.policy
+    ready = available()
+    runs = {}
+    last_status = None
+    last_saved = None
+    displayed_region = None
+    drafts = {}
+    revision = 0
+
+    def local_status():
+        status = job.status
+        return status if status and status.request.region == get_region_id() else None
+
+    async def load_predictors():
+        drive, region, current = get_drive(), get_region_id(), revision
+        if not drive:
+            ui.notify("공유 Drive를 먼저 연결하세요.", type="warning")
+            return
+        try:
+            labels, _ = await run.io_bound(prediction_models, models_dir, drive, region)
+            if current != revision or region != get_region_id() or drive != get_drive():
+                return
+            old = predictor.value
+            predictor.set_options(
+                {"average": "과거 평균", **labels},
+                value=old if old in labels or old == "average" else None,
+            )
+            ui.notify(f"사용 가능한 120분 모델 C {len(labels)}개")
+        except (OSError, ValueError, TypeError) as exc:
+            ui.notify(str(exc), type="warning")
+
+    def begin(resuming=False):
+        region = get_region_id()
+        drive = get_drive()
+        if not supported(region) or not ready or not drive or not visible():
+            ui.notify(
+                "지원 지역과 공유 Drive, 강화학습 환경을 확인하세요.", type="warning"
+            )
+            return
+        try:
+            if resuming:
+                saved = runs.get(picker.value)
+                if not saved or saved.spec.get("region", SEOUL) != region:
+                    raise ValueError("저장한 모델을 선택하세요.")
+                request = saved.request(
+                    _integer(target.value), models_dir=models_dir, device=device.value
+                )
+            else:
+                run_id = f"{region}-{policy.value}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+                if not predictor.value:
+                    raise ValueError("예측기를 선택하세요.")
+                request = RunRequest(
+                    run_id,
+                    policy.value,
+                    date.fromisoformat(first.value or ""),
+                    date.fromisoformat(last.value or ""),
+                    _integer(seed.value),
+                    _integer(steps.value),
+                    region=region,
+                    budget=_integer(budget.value),
+                    model_id=None if predictor.value == "average" else predictor.value,
+                    models_dir=models_dir,
+                    intercept=response.value,
+                    experiment=panel.read(),
+                    device=device.value,
+                )
+        except (ValueError, TypeError) as exc:
+            ui.notify(str(exc), type="warning")
+            return
+        if job.start(slot, drive, request) is None:
+            ui.notify(JOB_BUSY_MESSAGE, type="warning")
+        controls()
+
+    def pause(attempt_id):
+        if visible():
+            if not job.request_stop(attempt_id):
+                ui.notify(
+                    "실행 상태가 바뀌었습니다. 현재 작업을 확인하세요.", type="warning"
+                )
+            controls()
+
+    def show_job(status):
+        # 실행 슬롯은 PC 공통이다. 지역별 폼·저장 목록과 분리해 연결 해제 후에도 중단할 수 있다.
+        nonlocal shown_attempt
+        key = (
+            (status.attempt_id, status.stopping) if status and status.running else None
+        )
+        if key == shown_attempt:
+            return
+        shown_attempt = key
+        job_panel.clear()
+        job_panel.set_visibility(key is not None)
+        if key is None:
+            return
+        request = status.request
+        with job_panel:
+            ui.label(
+                f"이 PC에서 학습 중 · {get_region(request.region).label} · {request.policy} · {request.run_id}"
+            ).classes("text-sm font-semibold break-all")
+            if status.stopping:
+                ui.label("중단 요청을 받았습니다. 이번 갱신을 저장한 뒤 멈춥니다.")
+            else:
+                ui.button(
+                    "저장 후 중단",
+                    icon="pause",
+                    on_click=lambda: pause(status.attempt_id),
+                ).props("outline")
+
+    def controls():
+        show_job(job.status)
+        status = local_status()
+        running = bool(status and status.running)
+        enabled = (
+            ready
+            and supported(get_region_id())
+            and bool(get_drive())
+            and not slot.occupied
+        )
+        for field in fields:
+            field.set_enabled(not running)
+        predictor.set_enabled(not running)
+        load_models.set_enabled(not running)
+        start.set_enabled(enabled)
+        resume.set_enabled(
+            enabled and picker.value in runs and runs[picker.value].budget is not None
+        )
+        if not ready:
+            message = f"강화학습 환경으로 다시 실행하세요. {INSTALL}"
+        elif not get_drive():
+            message = "데이터 목록·생성에서 공유 Drive를 연결하세요."
+        elif running:
+            message = "탭을 닫아도 서버가 실행 중이면 학습이 계속됩니다."
+        else:
+            message = (
+                JOB_BUSY_MESSAGE
+                if slot.occupied
+                else "시작일과 종료일을 포함한 날짜 중 하루씩 추출합니다. 긴 기간은 준비 시간과 메모리가 늘어납니다."
+            )
+        hint.set_text(message)
+
+    def select_run():
+        saved = runs.get(picker.value)
+        detail.clear()
+        resume_row.set_visibility(bool(saved))
+        if saved:
+            status = local_status()
+            goal = saved.steps + saved.spec["ppo"]["rollout_steps"]
+            if (
+                status
+                and status.request.run_id == saved.run_id
+                and status.request.steps > saved.steps
+            ):
+                goal = status.request.steps
+            target.set_value(goal)
+            with detail:
+                _details(saved)
+        controls()
+
+    async def refresh():
+        nonlocal revision, displayed_region, last_status, last_saved
+        revision += 1
+        current = revision
+        region = get_region_id()
+        if not supported(region):
+            return
+        area = get_region(region)
+        if displayed_region != region:
+            if displayed_region is not None:
+                drafts[displayed_region] = tuple(field.value for field in fields)
+            displayed_region = region
+            predictor.set_options({"average": "과거 평균"}, value="average")
+            day = "2026-05-04" if area.mileage_only else "2025-02-12"
+            values = drafts.get(
+                region,
+                (
+                    "E",
+                    day,
+                    day,
+                    42,
+                    288,
+                    DEFAULT_DAILY_BUDGET,
+                    -1.5,
+                    "auto",
+                    *panel.defaults.values(),
+                ),
+            )
+            policy.set_options(
+                {"E": POLICIES["E"]} if area.mileage_only else POLICIES, value=values[0]
+            )
+            for field, value in zip(fields[1:], values[1:], strict=True):
+                field.set_value(value)
+            policy_hint.set_text(
+                "대전은 E로 마일리지를 결정하고 10분마다 규칙으로 배차합니다."
+                if area.mileage_only
+                else "E는 마일리지를 결정하고 트럭 배차를 규칙에 맡깁니다. F는 트럭 개입률도 결정합니다."
+            )
+            assumptions.set_text(area.assumptions)
+            assumptions.set_visibility(bool(area.assumptions))
+            forecast_hint.set_text(
+                f"모의 센터 {area.centers}곳 · 정책 관측에 공휴일 미반영"
+            )
+            last_status = last_saved = None
+            runs.clear()
+            picker.set_options({}, value=None)
+            picker.set_visibility(False)
+            warning.set_visibility(False)
+            select_run()
+            caption.set_text("모델과 학습 기간을 선택하세요.")
+            phase.set_text("실행 대기")
+            hardware.set_text("")
+            progress.set_value(0)
+            count.set_text("수집한 단계 없음")
+            timestamp.set_text("관측 대기")
+            resources.set_text("")
+            for field in (active, missing, reward, mean):
+                field.set_text("—")
+        badge.set_text(f"{area.label} 전역")
+        try:
+            result = await run.io_bound(list_runs, region)
+            if result is None:
+                return
+            saved, errors = result
+        except (ValueError, OSError) as exc:
+            saved, errors = [], [str(exc)]
+        if current != revision or region != get_region_id():
+            return
+        runs.clear()
+        runs.update((s.run_id, s) for s in saved)
+        options = {
+            s.run_id: f"{s.policy}  ·  {s.days[0]} ~ {s.days[-1]}  ·  {s.steps:,}단계  ·  {s.run_id}"
+            for s in saved
+        }
+        status = local_status()
+        preferred = (
+            status.request.run_id
+            if status and status.request.run_id in runs
+            else picker.value
+        )
+        picker.set_options(
+            options, value=preferred if preferred in runs else next(iter(options), None)
+        )
+        picker.set_visibility(bool(saved))
+        empty.set_visibility(not saved)
+        warning.set_text(" / ".join(errors))
+        warning.set_visibility(bool(errors))
+        select_run()
+
+    async def sync():
+        nonlocal last_status, last_saved
+        if not visible():
+            return
+        if displayed_region is not None and displayed_region != get_region_id():
+            await refresh()
+            return
+        status = local_status()
+        if status is None or status is last_status:
+            controls()
+            return
+        last_status = status
+        controls()
+        request = status.request
+        phase.set_text(status.stage)
+        hardware.set_text(
+            f"학습 장치 · {status.device_label}"
+            if status.device_label
+            else f"선택한 장치 · {DEVICE_OPTIONS[request.device]}"
+        )
+        caption.set_text(
+            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  시드 {request.seed}  ·  일 예산 {request.budget:,}P"
+        )
+        progress.set_value(status.collected / request.steps)
+        count.set_text(
+            f"{status.collected:,} / {request.steps:,}단계  ·  저장 {status.saved:,}단계"
+        )
+        resources.set_text(
+            f"프로세스 메모리 {status.rss_bytes / 2**20:,.0f} MiB · 임시 캐시 {status.cache_bytes / 2**20:,.0f} MiB · 학습 {status.steps_per_second:.2f}단계/초"
+            if status.rss_bytes
+            else ""
+        )
+        timestamp.set_text(
+            f"{status.at} KST"
+            + (
+                f" 구간 종료 잔액 {status.remaining:,}P"
+                if status.remaining is not None
+                else ""
+            )
+            if status.at
+            else "지역 입력 확인 중"
+            if status.running
+            else "관측 없음"
+        )
+        active.set_text(
+            f"{status.active:,} / {status.stations:,}곳" if status.stations else "—"
+        )
+        missing.set_text(
+            f"{status.missing / status.stations:.1%}" if status.stations else "—"
+        )
+        reward.set_text(f"{status.reward:,.2f}" if status.reward is not None else "—")
+        mean.set_text(
+            f"{status.mean_reward:,.2f}" if status.mean_reward is not None else "—"
+        )
+        key = (request.region, request.run_id, status.saved)
+        if status.saved and key != last_saved:
+            last_saved = key
+            await refresh()
+
+    with ui.element("main").classes("catalog-layout training-layout").mark("rl-panel"):
+        with ui.column().classes("w-full gap-5 min-w-0"):
+            with ui.element("section").classes("dashboard-card w-full"):
+                with ui.row().classes("panel-heading w-full items-center"):
+                    ui.html("<h2>재배치 정책 학습</h2>")
+                    badge = ui.badge("지역 확인 중", color="primary").props("outline")
+                policy = (
+                    ui.toggle(POLICIES, value="E")
+                    .props("no-caps unelevated")
+                    .classes("w-full")
+                )
+                policy_hint = ui.label().classes("subtle")
+                assumptions = ui.label().classes("text-amber-900 font-semibold")
+                with ui.element("div").classes("period-form"):
+                    first = ui.input("학습 시작일", value="2025-02-12").props(
+                        "type=date outlined dense"
+                    )
+                    last = ui.input("학습 종료일", value="2025-02-12").props(
+                        "type=date outlined dense"
+                    )
+                    seed = ui.number("난수 시드", value=42, min=0, step=1).props(
+                        "outlined dense"
+                    )
+                    steps = ui.number("목표 단계", value=288, min=1, step=1).props(
+                        "outlined dense"
+                    )
+                    budget = ui.number(
+                        "도시 일 예산 (P)", value=DEFAULT_DAILY_BUDGET, min=0, step=1
+                    ).props("outlined dense")
+                    response = response_field()
+                device = (
+                    ui.select(DEVICE_OPTIONS, label="학습 장치", value="auto")
+                    .props("outlined dense")
+                    .classes("w-full")
+                    .mark("rl-device")
+                )
+                ui.label(
+                    "새 학습과 이어서 학습에 적용합니다. 자동 감지는 CUDA를 사용할 수 있으면 GPU를, 그 외에는 CPU를 선택합니다."
+                ).classes("subtle")
+                with ui.expansion("GPU 실행 방법", icon="memory").classes("w-full"):
+                    ui.label(
+                        "NVIDIA 드라이버가 설치된 PC에서 아래 명령으로 대시보드를 실행하세요. 시뮬레이션은 CPU에서 처리합니다."
+                    ).classes("subtle")
+                    ui.code(
+                        "uv run --locked --group rl-cuda python -m ai_backend.ui.dashboard",
+                        language="powershell",
+                    ).classes("w-full")
+                panel = ExperimentPanel()
+                fields = (
+                    policy,
+                    first,
+                    last,
+                    seed,
+                    steps,
+                    budget,
+                    response,
+                    device,
+                    *panel.controls.values(),
+                )
+                ui.label(
+                    "모든 센터가 일 예산을 공유합니다. 잔액이 100P 미만이면 새 지급 제안을 멈춥니다. "
+                    "기본 30,000P는 100P씩 300건을 지급할 수 있는 실험값입니다."
+                ).classes("subtle")
+                ui.label(
+                    "10분마다 결정 · 하루 144단계 · 288단계마다 저장 · 마지막 구간도 저장"
+                ).classes("text-sm font-medium")
+                predictor = ui.select(
+                    {"average": "과거 평균"},
+                    value="average",
+                    label="학습용 수요 예측기",
+                ).classes("w-full")
+                load_models = ui.button(
+                    "120분 모델 C 불러오기", on_click=load_predictors
+                ).props("outline")
+                ui.label(
+                    "고정 피처로 30·60·120분 수요를 예측합니다. 모델 학습·검증·튜닝의 마지막 달 이후부터 사용하세요."
+                ).classes("subtle")
+                forecast_hint = ui.label().classes("subtle")
+                start = ui.button(
+                    "새 정책 학습", icon="play_arrow", on_click=lambda: begin()
+                ).props("unelevated no-caps")
+                hint = ui.label().classes("subtle break-all")
+            with ui.element("section").classes("dashboard-card w-full"):
+                with ui.row().classes("panel-heading w-full items-center"):
+                    ui.html("<h2>저장 모델</h2>")
+                    ui.button("새로고침", icon="refresh", on_click=refresh).props(
+                        "flat dense"
+                    )
+                empty = ui.label("이 PC에 저장된 정책이 없습니다.").classes("subtle")
+                warning = ui.label().classes("text-orange-900 break-all text-sm")
+                picker = (
+                    ui.select(
+                        {},
+                        label="로컬 실행 · 최신 저장 단계",
+                        on_change=lambda: select_run(),
+                    )
+                    .props("outlined dense")
+                    .classes("w-full")
+                )
+                detail = ui.column().classes("w-full gap-3")
+                with ui.row().classes("w-full items-center") as resume_row:
+                    target = (
+                        ui.number("재개 후 누적 목표", min=1, step=1)
+                        .props("outlined dense")
+                        .classes("flex-1")
+                    )
+                    resume = ui.button(
+                        "이어서 학습", icon="resume", on_click=lambda: begin(True)
+                    ).props("outline")
+                for element in (picker, warning, resume_row):
+                    element.set_visibility(False)
+                ui.label(
+                    "이 PC에만 저장됩니다. 재개 시 저장된 설정을 사용하고 입력 판본과 체크섬을 검사합니다."
+                ).classes("subtle")
+        with ui.element("aside").classes("dashboard-card training-aside"):
+            with ui.row().classes("panel-heading items-center"):
+                ui.html("<h2>학습 현황</h2>")
+                ui.icon("monitor_heart", size="sm", color="primary")
+            caption = ui.label("모델과 학습 기간을 선택하세요.").classes("subtle")
+            hardware = ui.label().classes("text-sm font-semibold text-primary")
+            with ui.column().classes("training-state w-full gap-2"):
+                phase = ui.label("실행 대기").classes("font-bold break-all")
+                progress = (
+                    ui.linear_progress(value=0)
+                    .props("rounded size=8px")
+                    .classes("w-full")
+                )
+                count = ui.label("수집한 단계 없음").classes("subtle")
+            timestamp = ui.label("관측 대기").classes("text-sm font-semibold")
+            resources = ui.label().classes("subtle")
+            with ui.element("div").classes("period-form"):
+                active = _metric("적용 / 당일 대여소")
+                missing = _metric("입력 결측률")
+                reward = _metric("현재 10분 보상")
+                mean = _metric("최근 갱신 평균 보상")
+            ui.label(
+                "결측률은 당일 대여소 중 재고·수요 예측 등 필수 입력이 없는 비율입니다. 미운영은 제외 사유로 따로 처리합니다."
+            ).classes("subtle")
+            shown_attempt = None
+            job_panel = ui.column().classes("w-full gap-2")
+            job_panel.set_visibility(False)
+    controls()
+    ui.timer(0.6, sync)
+    return refresh

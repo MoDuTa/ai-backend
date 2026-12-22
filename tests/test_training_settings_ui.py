@@ -519,6 +519,13 @@ def test_study_preflight_preserves_another_tabs_training_progress(
                     await poll()
                 assert user.notify.contains(error)
                 assert calls == ["train"]
+                if preflight == "location_changed":
+                    # 오프라인 대전 화면에는 서울 작업을 섞지 않는다. 서울로 돌아가면 진행률을 다시 본다.
+                    assert region.value == "daejeon"
+                    await user.should_not_see("다른 탭에서 모델 학습 중")
+                    await other.should_see("다른 탭에서 모델 학습 중")
+                    with user:
+                        region.set_value("seoul")
                 await user.should_see("다른 탭에서 모델 학습 중")
                 await other.should_see("다른 탭에서 모델 학습 중")
             finally:

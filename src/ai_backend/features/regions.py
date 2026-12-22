@@ -76,8 +76,13 @@ def evaluation_dir(models: Path, identity: str) -> Path:
     return artifact_path(models, "evaluations", identity)
 
 
+def platform_region_options() -> dict[str, str]:
+    """로컬 학습셋과 저장한 재생 기록은 Drive 없이도 두 지역에서 조회한다."""
+    return {key: REGION_LABELS[key] for key in (SEOUL, DAEJEON)}
+
+
 def region_options(root: Path | None) -> dict[str, str]:
-    """화면은 서울과 대전만 제공한다. 다른 지역명은 원본 분류에 계속 사용한다."""
+    """Drive 자료 조회가 가능한 지역만 반환한다. 서울은 기존 루트 구조를 지원한다."""
     options = {SEOUL: REGION_LABELS[SEOUL]}
     if root is not None:
         path = root / REGIONS / DAEJEON
