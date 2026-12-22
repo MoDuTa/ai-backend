@@ -24,6 +24,7 @@ from ai_backend.features.target_bundle import (
     policies,
     rule,
 )
+from ai_backend.local_job import local_job
 from ai_backend.scratch import scratch_root
 from ai_backend.storage.filesystem import FileStore
 from ai_backend.training.build_targets import write_targets
@@ -158,6 +159,7 @@ def _quality_backup(folder, manifest_bytes, next_hash):
     return FileStore(folder.parent).checked(folder / f".append-{key[:20]}.bak")
 
 
+@local_job()
 def recover_local_quality(folder, info):
     """명세 교체 전 강제 종료된 로컬 월만 기록본으로 되돌린다."""
     if info["target_files"][ESTIMATED]["ready"]:

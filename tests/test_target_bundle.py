@@ -519,8 +519,11 @@ def test_drive_append_recovers_same_version_only(tmp_path, quality_installed):
 
 
 def test_local_append_recovers_after_process_exit(tmp_path, monkeypatch):
+    from contextvars import Context
     from pathlib import Path
     from shutil import copytree
+
+    from ai_backend.local_job import local_job
 
     plan = seoul_plan(tmp_path)
     month = "2024-01"
@@ -550,6 +553,10 @@ def test_local_append_recovers_after_process_exit(tmp_path, monkeypatch):
         retry.generate(month)
     assert quality.read_bytes() == b"unrelated damage"
     quality.write_bytes(expected)
+    # 다른 세션이 명세 교체 직전이면 복구가 진행 중인 품질표를 되돌리면 안 된다.
+    with local_job(), pytest.raises(FileExistsError, match="작업"):
+        Context().run(retry.generate, month)
+    assert quality.read_bytes() == expected
     retry.generate(month)
     assert retry.verify(month) == recorded
     assert replace(retry, include_estimated_zeros=True).verify(month) == replace(
