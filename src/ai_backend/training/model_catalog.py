@@ -127,6 +127,8 @@ class ModelRun:
 
     def check_features(self, available: tuple[str, ...], month: str, info: dict) -> None:
         """월별 묶음을 다시 해석한다. 실제 예측 열 순서는 항상 모델의 columns를 쓴다."""
+        from ai_backend.features.unified import validate_manifest
+        validate_manifest(info, self.profile)
         groups = self.training_features
         if groups is not None:
             if artifact_region(info) != self.region or info.get("month", month) != month:

@@ -9,8 +9,10 @@ from test_daejeon_training import monthly as monthly  # noqa: PLC0414
 from test_monthly_feature_selection import write_fixture, write_rentals
 from ai_backend.features.daejeon_monthly import source_path
 from ai_backend.features.data_versions import checksum
+from ai_backend.features.dataset_catalog import output_profiles, profile_groups
 from ai_backend.features.registry import HOLIDAY_FILES, WEATHER_FILES
 from ai_backend.flows.monthly_pipeline import MonthlyPipeline
+from ai_backend.training.feature_coverage import period_report
 
 
 def hours(year):
@@ -82,6 +84,101 @@ def test_seoul_preserves_targets_and_requires_evidence(tmp_path, minutes):
         replace(common, include_estimated_zeros=True).generate("2024-05")
     with pytest.raises(ValueError, match="필수 입력"):
         common.generate("2024-06")
+
+
+def test_custom_columns_partial_files_and_private(tmp_path):
+    from ai_backend.features.custom_features import (
+        CustomFeature,
+        register_custom_feature,
+    )
+    from ai_backend.features.unified import digest, schema_for
+
+    drive = tmp_path / "drive"
+    write_fixture(drive)
+    write_rentals(drive, "2024-06")
+    files = ("raw/visitors/may.csv", "raw/visitors/june.csv")
+    (drive / files[0]).parent.mkdir(parents=True)
+    for index, path in enumerate(files, 5):
+        (drive / path).write_text(
+            f"id,at,x,y\n1,2024-{index:02d}-06 07:00,0,\n", encoding="utf8"
+        )
+    recipe = CustomFeature("방문자", files, "station", ("id",), "at", ("x", "y"), 10)
+    key = register_custom_feature(drive, recipe)
+
+    def schema(r):
+        return schema_for("seoul", {r.key: r}, False, "A", False, 60)
+
+    assert digest(schema(recipe)) != digest(schema(replace(recipe, max_age_minutes=30)))
+    (drive / files[1]).unlink()
+    plan = MonthlyPipeline(drive, tmp_path / "sets", (), "seoul", unified_revision=1)
+    for month in ("2024-05", "2024-06"):
+        plan.generate(month)
+    report = period_report(plan.output / plan.profile, ("2024-05",), ("2024-06",))
+    group = report.groups[key]
+    assert group.status == "검증 자료 없음"
+    x, y = recipe.output_columns
+    assert group.columns[x][0].valid == 2 and group.columns[y][0].valid == 0
+    assert pq.read_schema(plan.folder("2024-06") / "features.parquet").names[-2:] == [
+        x,
+        y,
+    ]
+    file = plan.folder("2024-05") / "manifest.json"
+    info = json.loads(file.read_bytes())
+    info["custom_features"][key]["max_age_minutes"] = 11
+    file.write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="사용자 피처"):
+        period_report(plan.output / plan.profile, ("2024-05",), ("2024-06",))
+    info["custom_features"][key]["max_age_minutes"] = 10
+    info["local_only"] = True
+    file.write_text(json.dumps(info))
+    with pytest.raises(ValueError):
+        plan.publish("2024-05", plan.verify("2024-05"))
+    (drive / files[0]).write_text(
+        "id,at,x,y\n1,2024-05-06 07:00,0,\n1,2024-05-06 07:00,0,\n"
+    )
+    with pytest.raises(ValueError, match="중복"):
+        replace(plan, unified_revision=2).generate("2024-05")
+    recipe.definition(drive).write_text("{", encoding="utf8")
+    with pytest.raises(ValueError, match="정의 파일"):
+        replace(plan, unified_revision=2)
+
+
+def test_target_precheck_and_base_only(monthly):
+    from ai_backend.training.model_c_preparation import prepare_model_c_data
+
+    plan = with_weather(monthly)
+    months = ("2025-06", "2025-07")
+    # 유효값이 6월 2일에만 있으면 품질표에는 값이 있지만 학습 정답과 연결되지 않는다.
+    path = source_path(monthly.drive, "weather_filled", "2025-06").with_name(
+        "2025.parquet"
+    )
+    df = pd.read_parquet(path)
+    df.loc[0, "observed_at_kst"] = pd.Timestamp("2025-06-02 00:00")
+    annual(monthly.drive, "weather_filled", df)
+    for m in months:
+        plan.generate(m)
+    sources = output_profiles(plan.output, region="daejeon")[plan.profile]
+
+    def prepare(groups):
+        return prepare_model_c_data(
+            plan.output,
+            plan.profile,
+            sources,
+            months[:1],
+            months[1:],
+            threads=1,
+            region=plan.region,
+            training_features=groups,
+        )
+
+    with (
+        pytest.raises(ValueError, match="target_rental_0_30 · weather"),
+        prepare(("weather",)),
+    ):
+        pass
+    with prepare(()) as base:
+        assert "temperature_c" not in base.columns
+        assert base.training_rows["rental_0_30"] == 290
 
 
 @pytest.mark.parametrize("policy", ["A", "B", "C"])

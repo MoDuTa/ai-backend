@@ -11,7 +11,7 @@ import duckdb
 from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
-from ai_backend.features import local_data
+from ai_backend.features import local_data, unified
 from ai_backend.features.daejeon_periods import check_training_periods, split
 from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.features.monthly_quality import read_report
@@ -25,6 +25,7 @@ from ai_backend.features.regions import (
 from ai_backend.features.sharing_policy import input_local_only, restricted
 from ai_backend.scratch import scratch_root
 from ai_backend.training.daejeon_policy import BASES, LABELS
+from ai_backend.training.feature_coverage import check_target_samples, period_report
 from ai_backend.training.feature_selection import training_columns, training_groups
 from ai_backend.training.model_c_data import (
     CATEGORICAL_NUMBERS,
@@ -150,6 +151,12 @@ def prepare_model_c_data(
     months = (*training, *validation)
     if region == DAEJEON:
         check_training_periods(training, validation)
+    coverage = None
+    if profile.startswith(unified.PREFIX):
+        coverage = period_report(dataset_dir / profile, training, validation)
+        if groups is None:
+            groups = tuple(coverage.groups)
+        coverage.check(groups)
     # 학습 마지막 월과 검증 첫 월이 연속이어도 두 기간은 이어 붙이지 않는다.
     cutoffs = period_cutoffs(training) | period_cutoffs(validation)
     # 분할 경계가 달라지면 같은 월의 정답도 달라진다. 기존 결합 파일을 먼저 비운다.
@@ -205,6 +212,11 @@ def prepare_model_c_data(
                 info = check_month_manifest(
                     files[-1], month, region, target_basis, dataset_id, horizon
                 )
+                unified.validate_manifest(info, profile)
+                if coverage:
+                    unified.validate_fields(source[0], info["unified_schema"])
+                if coverage and (dataset_id != coverage.datasets[month] or info["max_minutes"] != horizon.max_minutes):
+                    raise ValueError(f"{month} 공통 학습셋 또는 예측 시간 판본이 변경됐습니다.")
                 if groups is not None:
                     selected = training_columns(available_columns, info, groups, month)
                     if inputs and selected != columns:
@@ -252,6 +264,8 @@ def prepare_model_c_data(
                     )
 
             train_files = [str(staged[month]) for month in training]
+            if coverage:
+                check_target_samples(db, train_files, horizon.target_columns, groups, info["unified_schema"])
             encoding = load_encoding(db, train_files, columns)
 
             def total_rows(selected: tuple[str, ...]) -> dict[str, int]:

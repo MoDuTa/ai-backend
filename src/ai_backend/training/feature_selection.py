@@ -47,7 +47,7 @@ def training_columns(
     # station_no는 대전 장소 ID 사용 시 이미 모델 입력에서 제외되어 있다.
     keep = set(GROUP_OUTPUT_COLUMNS["stations"]) | {"model_station_id"}
     for key in groups:
-        if key not in available or key in missing:
+        if key not in available or (key in missing and not manifest.get("unified_schema")):
             raise ValueError(f"{month} 학습셋에서 사용할 수 없는 피처입니다. {key}")
         if CUSTOM_KEY.fullmatch(key):
             # 현재 Drive 설정이 바뀌어도 생성 당시 묶음에 속한 열만 허용한다.
