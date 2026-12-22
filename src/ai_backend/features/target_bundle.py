@@ -207,9 +207,36 @@ def check_bundle(info, quality, folder: Path | None = None):
             choose(info, key)
 
 
+def is_estimate_append(old, new):
+    """추정 정답만 보완한 같은 판본인지 게시와 조회에서 동일하게 확인한다."""
+    return (
+        is_bundle(old)
+        and is_bundle(new)
+        and not old["target_files"][ESTIMATED]["ready"]
+        and new["target_files"][ESTIMATED]["ready"]
+        and all(
+            old.get(key) == new.get(key)
+            for key in (
+                "month",
+                "region",
+                "schema_id",
+                "revision",
+                "feature_id",
+                "dataset_id",
+                "source_versions",
+                "regional_catalog_sha256",
+                "target_basis",
+                "station_identity",
+            )
+        )
+        and old["target_files"][RECORDED] == new["target_files"][RECORDED]
+        and not (old.get("local_only") and not new.get("local_only"))
+    )
+
+
 def period_summary(folder, training, validation, policy):
     """작은 품질표만 합산한다. 실제 학습에서는 구간 종료·추정 근거 경계를 추가 검사한다."""
-    from ai_backend.features.unified import read_coverage
+    from ai_backend.features.unified import read_coverage_snapshot
 
     labels, missing = [], []
     for label, months in (("학습", training), ("검증", validation)):
@@ -217,7 +244,7 @@ def period_summary(folder, training, validation, policy):
         for month in months:
             path = folder / month
             info = json.loads((path / "manifest.json").read_bytes())
-            quality = read_coverage(path, info)
+            info, quality = read_coverage_snapshot(path, info)
             extra = info["target_files"][ESTIMATED]
             if not extra["ready"]:
                 missing.append(f"{month} · {extra['reason']}")

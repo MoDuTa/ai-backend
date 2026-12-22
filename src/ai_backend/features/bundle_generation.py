@@ -21,6 +21,7 @@ from ai_backend.features.target_bundle import (
     ESTIMATED,
     RECORDED,
     check_bundle,
+    is_estimate_append,
     policies,
     rule,
 )
@@ -205,27 +206,7 @@ def _append_files(folder, staged, *, local):
         # 잠금을 얻기 전에 같은 완료본이 게시된 경우에도 모든 파일을 검증한다.
         check_bundle(old, unified.read_coverage(folder, old), folder)
         return
-    if (
-        old["target_files"][ESTIMATED]["ready"]
-        or not new["target_files"][ESTIMATED]["ready"]
-        or any(
-            old.get(k) != new.get(k)
-            for k in (
-                "month",
-                "region",
-                "schema_id",
-                "revision",
-                "feature_id",
-                "dataset_id",
-                "source_versions",
-                "regional_catalog_sha256",
-                "target_basis",
-                "station_identity",
-            )
-        )
-        or old["target_files"][RECORDED] != new["target_files"][RECORDED]
-        or (old.get("local_only") and not new.get("local_only"))
-    ):
+    if not is_estimate_append(old, new):
         raise ValueError("공통 피처 또는 기록 정답의 판본이 달라 추가할 수 없습니다.")
     target = folder / ESTIMATED
     expected = new["target_files"][ESTIMATED]["sha256"]

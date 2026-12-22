@@ -90,15 +90,17 @@ def _local_path(folder: Path) -> Path:
 def _month(folder: Path, horizon: PredictionHorizon, policy=None):
     """품질표는 이미 대여소·시각으로 결합한 개수다. 구버전은 파일 하단 메타데이터만 읽는다."""
     manifest = read_report(folder / "manifest.json")
-    quality = read_quality(folder / "quality.json")
     if target_bundle.is_bundle(manifest):
-        from ai_backend.features.unified import read_coverage
-        quality = read_coverage(folder, manifest)
+        from ai_backend.features.unified import read_coverage_snapshot
+
+        manifest, quality = read_coverage_snapshot(folder, manifest)
         manifest = target_bundle.choose(manifest, policy)
         quality = {**quality, **quality["target_files"][manifest["target_file"]],
                    "dataset_id": manifest["dataset_id"]}
     elif policy is not None:
         raise ValueError("단일 정답 학습셋의 정책은 변경할 수 없습니다.")
+    else:
+        quality = read_quality(folder / "quality.json")
     if quality and quality["dataset_id"] == manifest.get("dataset_id"):
         columns = set(quality["feature_missing"]) - {"snapshot_month"}
         if not columns:

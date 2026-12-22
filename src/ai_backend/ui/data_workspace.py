@@ -641,10 +641,11 @@ def dataset_workspace(
             folder = entry.files[0].parent
             manifest = await run.io_bound(read_report, folder / "manifest.json")
             if folder.parent.name.startswith("features-unified"):
-                from ai_backend.features.unified import read_coverage
+                from ai_backend.features.unified import read_coverage_snapshot
 
                 try:
-                    report = validated_quality(await run.io_bound(read_coverage, folder, manifest))
+                    manifest, quality = await run.io_bound(read_coverage_snapshot, folder, manifest)
+                    report = validated_quality(quality)
                     if not report:
                         raise ValueError("월별 품질표 판본을 다시 확인하세요.")
                 except (OSError, ValueError) as exc:

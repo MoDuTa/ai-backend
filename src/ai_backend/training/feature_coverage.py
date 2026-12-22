@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from ai_backend.features.monthly_quality import read_report
-from ai_backend.features.unified import read_coverage
+from ai_backend.features.unified import read_coverage_snapshot
 
 
 @dataclass(frozen=True)
@@ -69,7 +69,7 @@ def period_report(folder, training, validation, policy=None):
         path = folder / month
         try:
             info = read_report(path / "manifest.json", preserve_io=True)
-            quality = read_coverage(path, info)
+            info, quality = read_coverage_snapshot(path, info)
             schema = info["unified_schema"]
             reports[month] = quality
             selected = target_bundle.choose(info, policy)

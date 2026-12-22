@@ -157,6 +157,10 @@ def quality_backup(folder, manifest_bytes, next_hash, *, local):
     return FileStore(folder.parent).checked(folder / f"{prefix}-{key[:20]}.bak")
 
 
+class _QualityChanged(ValueError):
+    """명세와 일치하는 품질표를 찾지 못했다."""
+
+
 def _quality_bytes(folder, info):
     from ai_backend.features.target_bundle import ESTIMATED, is_bundle
 
@@ -169,18 +173,40 @@ def _quality_bytes(folder, info):
         original = (folder / "manifest.json").read_bytes()
         if json.loads(original) == info:
             backup = quality_backup(folder, original, current, local=False)
-            if backup.is_file():
+            try:
                 previous = backup.read_bytes()
+            except FileNotFoundError:
+                pass  # 명세 교체와 동시에 게시자가 백업을 정리할 수 있다.
+            else:
                 if sha256(previous).hexdigest() == info["quality_sha256"]:
                     return previous
-    raise ValueError("품질표 해시가 명세와 다릅니다.")
+    raise _QualityChanged("품질표 해시가 명세와 다릅니다.")
 
 
 def read_coverage(folder, info):
-    """공유·목록·기간 집계가 같은 파일과 같은 월의 품질 기록을 사용하도록 한다."""
+    """게시·재사용 검사는 호출자가 고정한 명세와 일치하는 품질표만 허용한다."""
+    return read_coverage_snapshot(folder, info, refresh=False)[1]
+
+
+def read_coverage_snapshot(folder, info, *, refresh=True):
+    """조회 중 추정 정답 게시가 끝났을 때만 명세와 품질표를 한 번 함께 갱신한다."""
+    from ai_backend.features.monthly_quality import read_report_strict
+    from ai_backend.features.target_bundle import check_bundle, is_estimate_append
+
     validate_manifest(info, folder.parent.name)
     try:
-        quality = json.loads(_quality_bytes(folder, info))
+        try:
+            payload = _quality_bytes(folder, info)
+        except _QualityChanged:
+            if not refresh:
+                raise
+            latest = read_report_strict(folder / "manifest.json")
+            if not is_estimate_append(info, latest):
+                raise
+            validate_manifest(latest, folder.parent.name)
+            info = latest
+            payload = _quality_bytes(folder, info)
+        quality = json.loads(payload)
         rows = info["feature_rows"]
         if (
             info["month"] != folder.name
@@ -213,9 +239,8 @@ def read_coverage(folder, info):
                     )
                 ):
                     raise ValueError(f"{name}의 집계 또는 결측일을 확인하세요.")
-        from ai_backend.features.target_bundle import check_bundle
         check_bundle(info, quality)
-        return quality
+        return info, quality
     except (KeyError, TypeError, ValueError, OSError) as exc:
         raise ValueError(f"{folder.name} 공통 학습셋 품질표 판본 오류 · {exc}") from exc
 

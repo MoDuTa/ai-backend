@@ -92,6 +92,40 @@ def test_daejeon_append(monthly):
     assert extra.verify("2025-06") == replace(plan, target_policy="B").verify("2025-06")
 
 
+def test_period_refreshes_only_the_same_recorded_bundle(tmp_path, monkeypatch):
+    from ai_backend.features.unified import read_coverage, read_coverage_snapshot
+    from ai_backend.training import feature_coverage
+
+    plan = seoul_plan(tmp_path)
+    training, validation = "2024-01", "2024-02"
+    plan.generate(training)
+    folder = plan.folder(training)
+    old = json.loads((folder / "manifest.json").read_bytes())
+    extra = replace(plan, include_estimated_zeros=True)
+    for month in (training, validation):
+        build_rental_status(plan.drive, month)
+    for month in (training, validation):
+        extra.generate(month)
+    # 목록이 명세를 읽은 직후 게시자가 품질표와 명세 교체를 완료한 경우다.
+    read = feature_coverage.read_report
+
+    def stale_once(path, **kwargs):
+        if path == folder / "manifest.json":
+            return old
+        return read(path, **kwargs)
+
+    monkeypatch.setattr(feature_coverage, "read_report", stale_once)
+    report = period_report(folder.parent, (training,), (validation,), "T02")
+    assert report.datasets[training] == extra.verify(training)
+    assert old["available_policies"] == ["T01"]
+    with pytest.raises(ValueError, match="품질표"):
+        read_coverage(folder, old)
+    with pytest.raises(ValueError, match="품질표"):
+        read_coverage_snapshot(folder, {**old, "feature_id": "0" * 64})
+    with pytest.raises(ValueError, match="품질표"):
+        read_coverage_snapshot(folder, {**old, "local_only": True})
+
+
 def test_missing_validation_and_corruption(tmp_path):
     plan = seoul_plan(tmp_path)
     plan.generate("2024-02")
