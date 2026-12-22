@@ -11,11 +11,11 @@ RUN uv sync --locked --no-dev --group rl --no-install-project
 COPY src/ai_backend ./src/ai_backend
 USER 10001:10001
 EXPOSE 8000
-ENTRYPOINT ["python", "-m", "ai_backend.api.seoul", "--host", "0.0.0.0"]
+ENTRYPOINT ["python", "-m", "ai_backend.api.seoul"]
 
 FROM base AS average
 RUN uv sync --locked --only-group inference --no-install-project
 COPY src/ai_backend ./src/ai_backend
 USER 10001:10001
 EXPOSE 8000
-ENTRYPOINT ["python", "-m", "ai_backend.api.seoul", "--host", "0.0.0.0", "--predictor", "average"]
+ENTRYPOINT ["python", "-m", "ai_backend.api.seoul", "--predictor", "average"]

@@ -2,6 +2,14 @@
 
 FastAPI는 수요와 재고 기준, 지원하는 지점의 정책을 계산한다. [Prediction 대역](../../src/ai_backend/api/probe.py)은 응답을 검증한 뒤 메모리에 발행하고, [측정 도구](../../src/ai_backend/api/benchmark.py)는 Python FieldOps에 전달한다. 실제 메시지 발행, 마일리지 지급, 현장 배차는 발생하지 않는다.
 
+## 검증 환경의 접근 범위
+
+호출자 인증이 없는 로컬 검증 API다. 지자체 ID는 데이터 구분에 쓰인다. 공유 서버나 운영망에 공개하지 않는다. Docker Engine 28 이상과 Docker Compose를 사용한다. 구버전의 로컬 포트 공개 제약은 [Docker 포트 공개 안내](https://docs.docker.com/engine/network/port-publishing/)에서 확인한다.
+
+- `average`와 `models` 이미지를 단독 실행하면 컨테이너 내부의 루프백 주소에서만 수신한다. 호스트에서 측정할 때는 [검증용 Compose](../../compose.api.yaml)를 사용한다.
+- Compose는 전용 [브리지 네트워크](https://docs.docker.com/engine/network/drivers/bridge/)에서 컨테이너 간 통신을 끄고 호스트의 `127.0.0.1`에만 포트를 공개한다. 컨테이너 내부에서는 포트 전달을 위해 모든 인터페이스에서 수신한다. 다른 네트워크를 추가로 연결하거나 호스트 네트워크 모드를 사용하지 않는다.
+- 같은 호스트의 로컬 프로세스는 공개 포트에 접근할 수 있다. 신뢰할 수 있는 검증 PC에서 필요한 입력만 읽기 전용으로 연결한다. 외부 서비스에 연결하려면 먼저 인증과 접근 권한 검사를 별도로 설계한다.
+
 ## 과거 평균 이미지로 재현하기
 
 저장소 루트에서 Docker Desktop을 시작한다. 첫 번째 PowerShell에서 `$drive`를 서울 자료가 있는 `bike-ai`로 설정한다. 컨테이너에는 필요한 프로필만 복사해 읽기 전용으로 전달한다. 아래 예시는 기존에 없는 입력 폴더를 만든다.
@@ -11,21 +19,36 @@ $inputs = Join-Path (Get-Location) 'data/api-average-input'
 $profile = 'processed/bike/seoul/features/rental_profile/2025-07.parquet'
 New-Item -ItemType Directory -Path (Split-Path (Join-Path $inputs $profile)) -ErrorAction Stop
 Copy-Item -LiteralPath (Join-Path $drive $profile) -Destination (Join-Path $inputs $profile) -ErrorAction Stop
-docker build -f Dockerfile.api --target average -t moduta-prediction:average .
-docker run --rm -p 127.0.0.1:18222:8000 --mount "type=bind,src=$inputs,dst=/inputs,readonly" moduta-prediction:average --drive-root /inputs --tenant-id 001 --day 2025-07-02
+$env:MODUTA_API_INPUT = $inputs
+$env:MODUTA_API_TARGET = 'average'
+$env:MODUTA_API_DAY = '2025-07-02'
+$env:MODUTA_API_TENANT = '001'
+$env:MODUTA_API_PORT = '18222'
+docker compose -f compose.api.yaml up --build -d prediction
+docker compose -f compose.api.yaml port prediction 8000
+docker compose -f compose.api.yaml logs prediction
 ```
 
-두 번째 PowerShell에서도 `$drive`를 설정한다. 서울 API 벤치마크는 첫 자료 조회 전에 측정일을 사용 이력에 등록한다. 최종 시험에 개봉한 날짜는 측정할 수 없으며 측정 도중 실패해도 해당 날짜를 최종 시험에 사용할 수 없다. 측정에는 같은 날짜의 대여소 기준판·좌표·수용량, 정각 재고, 직전 60분의 10분 실적이 필요하다. 08시부터 10분 간격으로 26회 요청한다. 실제 10분을 기다리지 않는다. 출력은 새 파일만 허용한다.
+포트가 `127.0.0.1:18222`로 표시되고 로그에 기동 완료가 기록된 뒤 진행한다. 두 번째 PowerShell에서도 `$drive`를 설정한다. 서울 API 벤치마크는 첫 자료 조회 전에 측정일을 사용 이력에 등록한다. 최종 시험에 개봉한 날짜는 측정할 수 없으며 측정 도중 실패해도 해당 날짜를 최종 시험에 사용할 수 없다. 측정에는 같은 날짜의 대여소 기준판·좌표·수용량, 정각 재고, 직전 60분의 10분 실적이 필요하다. 08시부터 10분 간격으로 26회 요청한다. 실제 10분을 기다리지 않는다. 출력은 새 파일만 허용한다.
 
 ```powershell
 uv run --locked python -m ai_backend.api.benchmark --drive-root "$drive" --day 2025-07-02 --tenant-id 001 --hour 8 --rounds 26 --port 18222 --output data/api22.json
 ```
 
-첫 터미널에서 Ctrl+C로 종료한다. Docker 없이 [서울 앱](../../README.md#서울-full_plan-로컬-검증)을 직접 실행해도 같은 도구로 측정할 수 있다. 포트와 지자체, 날짜를 맞춘다. 호출 인증이 없어 공개 주소로 열지 않는다.
+첫 터미널에서 `docker compose -f compose.api.yaml down`으로 검증 컨테이너와 전용 네트워크를 정리한다. Docker 없이 [서울 앱](../../README.md#서울-full_plan-로컬-검증)을 직접 실행해도 같은 도구로 측정할 수 있다. 포트와 지자체, 날짜를 맞춘다. 호출 인증이 없어 공개 주소로 열지 않는다.
 
 정책 F를 지정하면 API 시작 시 학습 체크포인트의 `predictor_version`과 실제 예측기를 대조한다. 모델 C는 학습에 사용한 모델 ID, 과거 평균은 알고리즘 판본이 일치해야 한다. 불일치하거나 기록이 없으면 시작을 중단한다. 검증 날짜별 피처와 프로필 체크섬은 응답용 판본에만 포함한다.
 
-모델 C 또는 F가 필요하면 별도 `--target models` 이미지에 [앱 실행 인자](../../README.md#서울-full_plan-로컬-검증)를 전달한다. 기본 학습 라이브러리와 CPU용 강화학습 패키지, Docker 빌드 캐시와 가상 디스크까지 포함해 여유 공간을 먼저 확인한다. 지정한 모델과 해당 월 입력, 검증 매핑 등 필요한 자료만 컨테이너에 읽기 전용으로 연결하고 내부 경로를 사용한다. F 실행 기록은 컨테이너의 `/app/data/rebalancing_runs/` 아래에서 찾는다. 모델이 준비되지 않았을 때는 `average` 이미지만 사용한다.
+모델 C를 검증할 때는 위 컨테이너를 종료하고 같은 Compose 파일에서 빌드 대상을 바꾼다. `MODUTA_API_INPUT`은 `training_sets/`와 선택한 모델 폴더 `selected-model/`만 준비한 검증용 경로로 지정한다. 아래 명령은 Compose의 기본 실행 인자를 덮어쓰므로 포트 전달과 실행 인자를 명시한다.
+
+```powershell
+$env:MODUTA_API_TARGET = 'models'
+$env:MODUTA_API_INPUT = (Resolve-Path './data/api-model-input').Path
+docker compose -f compose.api.yaml build prediction
+docker compose -f compose.api.yaml run --rm --service-ports prediction --host 0.0.0.0 --drive-root /inputs --tenant-id 001 --day 2025-07-02 --model-c /inputs/selected-model
+```
+
+측정이 끝나면 Ctrl+C로 종료하고 위의 `down` 명령을 실행한다. F를 함께 검증할 때는 [앱 실행 인자](../../README.md#서울-full_plan-로컬-검증)를 확인한다. 기본 학습 라이브러리와 CPU용 강화학습 패키지, Docker 빌드 캐시와 가상 디스크까지 포함해 여유 공간을 먼저 확인한다. 지정한 모델과 해당 월 입력, 검증 매핑 등 필요한 자료만 컨테이너에 읽기 전용으로 연결하고 내부 경로를 사용한다. F 실행 기록은 컨테이너의 `/app/data/rebalancing_runs/` 아래에서 찾는다. 모델이 준비되지 않았을 때는 `average` 이미지만 사용한다.
 
 ## 결과 읽기
 

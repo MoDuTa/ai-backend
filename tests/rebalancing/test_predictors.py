@@ -319,6 +319,8 @@ def test_seoul_cli_forwards_prediction_choice(tmp_path, monkeypatch, args, expec
         ],
     )
     monkeypatch.setattr(seoul, "seoul_app", lambda **kwargs: selected.update(kwargs))
-    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: None)
+    server = {}
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: server.update(kwargs))
     seoul.main()
+    assert server["host"] == "127.0.0.1"
     assert (selected["predictor"], selected["model_c"]) == expected
