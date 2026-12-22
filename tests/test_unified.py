@@ -487,6 +487,9 @@ def test_target_precheck_and_base_only(monthly):
         prepare(("weather",)),
     ):
         pass
+    with prepare(None) as full:
+        assert "temperature_c" in full.columns
+        assert full.training_rows["rental_0_30"] == 290
     with prepare(()) as base:
         assert "temperature_c" not in base.columns
         assert base.training_rows["rental_0_30"] == 290

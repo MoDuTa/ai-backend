@@ -491,6 +491,7 @@ def dashboard(
             (path, groups) for path, (_, groups) in locations.items()
         )
         restored_features = None
+        missing_profile = False
         if state and restore_region == region and profile is None:
             restore_region = None
             path, key = state.string("location"), state.string("profile")
@@ -498,12 +499,17 @@ def dashboard(
                 location, profile = path, key
                 restored_months = saved_months(state)
                 restored_features = state.values.get("training_features")
+            elif key and state.string("target_choice") and not pending_shared:
+                missing_profile = True
+                location = path
         if shared is not None and pending_shared:
             if saved := shared_selection():
                 path, key, draft, features = saved
                 if path == shared and key in dataset_sources.get(str(shared), {}):
                     location, profile, restored_months = str(shared), key, draft
                     restored_features = features
+                elif path == shared and draft.policy:
+                    missing_profile = True
             pending_shared = None
         if location is None and local_data.local_profile(profile):
             # 직전에 공유본을 보던 중이어도 새 고도 학습셋은 로컬 목록에서 선택한다.
@@ -513,11 +519,15 @@ def dashboard(
             location = next(iter(locations), None)
         _, profiles = locations[location] if location else ("", {})
         profile = profile or selected_profile
-        if profile not in profiles:
-            if restored_months is not None and restored_months.policy:
-                # 설정을 불러오는 도중 파일이 사라져도 다른 판본으로 실행하지 않는다.
-                restored_months = MonthDraft()
-                ui.notify("저장된 공통 학습셋이 사라졌습니다. 기간과 정책을 다시 선택하세요.", type="warning")
+        if missing_profile or (
+            profile not in profiles and restored_months is not None and restored_months.policy
+        ):
+            # 다른 판본을 자동 선택하지 않고 위치와 조합부터 다시 고르게 한다.
+            profile = None
+            restored_months = MonthDraft()
+            restored_features = None
+            ui.notify("저장된 공통 학습셋이 사라졌습니다. 학습셋과 기간을 다시 선택하세요.", type="warning")
+        elif profile not in profiles:
             profile = next(iter(profiles), None)
         root = Path(location) if location else local
         if restored_months is not None:

@@ -470,3 +470,73 @@ def test_refit_pins_drive_versions_after_automatic_switch(tmp_path, monkeypatch)
             assert submitted == [(shared.parent, expected, ("month",))]
 
     asyncio.run(exercise())
+
+
+def test_restore_automatic_features_and_missing_profile(tmp_path, monkeypatch):
+    from test_target_bundle import seoul_plan
+
+    from ai_backend.ui.tab_state import TabState
+
+    plan = seoul_plan(tmp_path)
+    for month in ("2024-01", "2024-02"):
+        plan.generate(month)
+    snapshots = []
+    monkeypatch.setattr(
+        TabState, "track", lambda self, callback: snapshots.append(callback)
+    )
+    saved = {
+        "configured": str(plan.drive),
+        "drive": str(plan.drive),
+        "region": "seoul",
+        "location": str(plan.output),
+        "profile": plan.profile,
+        "max_minutes": 60,
+        "tab": "training",
+        "checked": ["2024-01"],
+        "start": "2024-02",
+        "end": "2024-02",
+        "target_choice": "T01",
+    }
+    page = partial(
+        dashboard, plan.drive, plan.datasets, tmp_path / "models", tmp_path / "jobs"
+    )
+
+    async def exercise():
+        state = TabState("initial", saved)
+        async with user_simulation(partial(page, state=state)) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=100)
+            await user.should_see("피처 보유율 · 피처 행 기준", retries=100)
+            draft = snapshots[-1]()
+            assert draft["training_features"] is None
+        async with user_simulation(
+            partial(page, state=TabState("again", draft))
+        ) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=100)
+            await user.should_see("피처 보유율 · 피처 행 기준", retries=100)
+            [mode] = user.find(marker="training-feature-mode").elements
+            assert mode.value == "all"
+            with user:
+                mode.set_value("subset")
+            [groups] = user.find(marker="training-features").elements
+            with user:
+                groups.set_value(["month"])
+            assert snapshots[-1]()["training_features"] == ("month",)
+        missing = TabState("missing", {**draft, "profile": plan.profile + "9"})
+        async with user_simulation(partial(page, state=missing)) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=100)
+            await user.should_see("학습할 피처 조합을 선택하세요.", retries=100)
+            assert user.notify.contains(
+                "저장된 공통 학습셋이 사라졌습니다. 학습셋과 기간을 다시 선택하세요."
+            )
+            [profiles] = user.find(kind=ui.select, content="피처 조합").elements
+            assert profiles.value is None
+            assert not snapshots[-1]()["checked"]
+            with user:
+                profiles.set_value(plan.profile)
+            await user.should_see(kind=ui.checkbox, content="2024-01")
+            assert not snapshots[-1]()["checked"]
+
+    asyncio.run(exercise())

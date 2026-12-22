@@ -157,9 +157,9 @@ def prepare_model_c_data(
     coverage = None
     if profile.startswith(unified.PREFIX):
         coverage = period_report(dataset_dir / profile, training, validation, policy)
-        if groups is None:
-            groups = tuple(coverage.groups)
-        coverage.check(groups)
+        # 생략한 전체 열 모드는 NULL 열도 보존한다. 명시적으로 선택한 묶음만 검사한다.
+        if groups is not None:
+            coverage.check(groups)
     # 학습 마지막 월과 검증 첫 월이 연속이어도 두 기간은 이어 붙이지 않는다.
     cutoffs = period_cutoffs(training) | period_cutoffs(validation)
     # 분할 경계가 달라지면 같은 월의 정답도 달라진다. 기존 결합 파일을 먼저 비운다.
@@ -267,7 +267,7 @@ def prepare_model_c_data(
                     )
 
             train_files = [str(staged[month]) for month in training]
-            if coverage:
+            if coverage and groups is not None:
                 check_target_samples(db, train_files, horizon.target_columns, groups, info["unified_schema"])
             encoding = load_encoding(db, train_files, columns)
 

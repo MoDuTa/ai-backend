@@ -162,9 +162,7 @@ class TrainingFeaturePicker:
 
     @property
     def draft(self) -> tuple[str, ...] | None:
-        # None은 전체 열, 빈 튜플은 필수 열만 학습한다.
-        if self.coverage and self.mode.value == "all":
-            return tuple(sorted(self.coverage.automatic))
+        # 초안의 None은 기본 모드다. 공통 판본은 기간이 바뀔 때 자동 목록을 다시 계산한다.
         if self.mode.value == "all" or (not self.coverage and not self.groups.options):
             return None
         return tuple(sorted(self.groups.value or []))
@@ -172,6 +170,8 @@ class TrainingFeaturePicker:
     def selected(self, settings: TrainingSettingsState) -> tuple[str, ...] | None:
         if settings.recommendation or settings.copied_model:
             return settings.training_features
+        if self.coverage and self.mode.value == "all":
+            return tuple(sorted(self.coverage.automatic))
         return self.draft
 
     def allowed(self, settings):
@@ -179,9 +179,7 @@ class TrainingFeaturePicker:
             return False
         if self.coverage:
             groups = self.selected(settings)
-            return set(self.coverage.groups if groups is None else groups) <= set(
-                self.coverage.selectable
-            )
+            return groups is None or set(groups) <= set(self.coverage.selectable)
         return True
 
     def summarize(self, settings: TrainingSettingsState) -> str | None:

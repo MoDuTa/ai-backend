@@ -87,7 +87,7 @@ def dataset_panel(
             ui.label("대전 타슈 · 학습은 2025년 6월까지, 검증은 2025년 7~12월입니다.").classes("subtle")
             if sources and (not months or not validation):
                 ui.label("이 조합에 학습 월과 검증 월이 모두 필요합니다. 다른 조합이나 위치를 선택하세요.")
-        if not sources:
+        if not sources and not profiles:
             ui.label(
                 "선택할 학습셋이 없습니다. 데이터 목록·생성 탭에서 월별 학습셋을 생성하거나 공유 Drive를 연결하세요."
             ).classes("subtle")
@@ -111,6 +111,11 @@ def dataset_panel(
                 .props("outlined dense options-dense")
                 .classes("period-field")
             )
+
+        if not sources:
+            ui.label("학습할 피처 조합을 선택하세요.").classes("subtle")
+            on_selection(None)
+            return profile_picker
 
         ui.label("학습 월").classes("font-semibold")
         year_bar = ui.row().classes("items-center gap-2")
