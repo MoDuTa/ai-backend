@@ -105,7 +105,7 @@ class BatchedPolicy:
 
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
         city = encode_observation(
-            observation, layout=self.layout, holidays=self.holidays
+            observation, layout=self.layout, holidays=self.holidays, inference=True
         )
         features = city.joined()
         n = len(city.active)

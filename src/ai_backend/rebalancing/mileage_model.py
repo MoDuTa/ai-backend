@@ -121,7 +121,7 @@ class StationPolicy(nn.Module):
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
         """표본 추출 없이 학습과 동일한 행동 제한으로 지점별 결정을 확정한다."""
         city = encode_observation(
-            observation, layout=self.layout, holidays=self.holidays
+            observation, layout=self.layout, holidays=self.holidays, inference=True
         )
         return self.space.decode(city, self.predict(city))
 

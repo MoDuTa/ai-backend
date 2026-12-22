@@ -299,3 +299,38 @@ def test_failed_write_preserves_previous_and_rejects_escape(run, monkeypatch):
         )
     assert list(ROOT.iterdir()) == [ROOT / "step-000000003"]
     assert not load_policy(run.run_id).training
+
+
+@pytest.mark.parametrize(
+    "space,train",
+    [(ActionSpace.MILEAGE, train_mileage), (ActionSpace.JOINT, train_joint)],
+)
+def test_restored_policy_ignores_new_station_without_removing_it_from_evaluation(
+    run, space, train
+):
+    env = environment(space)
+    train(env, steps=3, settings=SETTINGS, checkpoint=run)
+    policy = load_policy(run.run_id)
+    obs = env._make_engine(DAY, 0).observe()
+    expected = policy.decide(obs)
+    assert set(expected) == {"A", "B"}
+    for operating in (False, True):
+        new = replace(
+            obs.snapshot.stations[0],
+            station_no="new",
+            operating=operating,
+            capacity=20 if operating else 0,
+            inventory=2 if operating else None,
+        )
+        expanded = replace(obs.snapshot, stations=(new, *obs.snapshot.stations))
+        inputs = replace(obs, snapshot=expanded)
+        assert policy.decide(inputs) == expected
+        assert set(inputs.snapshot.by_station) == {"A", "B", "new"}
+    extra = CenterState("unknown", 0, 0, 0, 0)
+    with pytest.raises(ValueError, match="센터"):
+        policy.decide(
+            replace(
+                obs,
+                snapshot=replace(obs.snapshot, centers=(*obs.snapshot.centers, extra)),
+            )
+        )

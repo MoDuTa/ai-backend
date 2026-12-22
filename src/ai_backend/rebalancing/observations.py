@@ -206,6 +206,7 @@ def encode_observation(
     observation: PolicyInput,
     *,
     layout: SlotLayout | None = None,
+    inference: bool = False,
     holidays: Collection[date] = (),
 ) -> CityObservation:
     """모든 지점은 한 스냅샷을 사용한다. 학습 묶음에서는 날짜 합집합을 layout으로 넘긴다."""
@@ -213,7 +214,9 @@ def encode_observation(
     at = snapshot.at
     layout = layout or SlotLayout.union([snapshot])
     index = {key: i for i, key in enumerate(layout.center_ids)}
-    if snapshot.by_station.keys() - set(layout.station_ids) or any(
+    # 추론은 학습 슬롯만 순회해 신규 대여소에는 행동을 내지 않는다.
+    # 전체 스냅샷은 그대로 두어 이용 실적과 기본 FieldOps 배차에 같은 지점을 포함한다.
+    if (not inference and snapshot.by_station.keys() - set(layout.station_ids)) or any(
         c.center_id not in index for c in snapshot.centers
     ):
         raise ValueError(
