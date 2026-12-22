@@ -151,7 +151,40 @@ def build_estimated(scratch, features, info, quality, inputs, paths, sources, ho
         info["local_only"] = True
 
 
-def append_files(folder, staged):
+def _quality_backup(folder, manifest_bytes, next_hash):
+    # 다른 명세 또는 다른 품질표의 손상은 보완 작업 중단으로 간주하지 않는다.
+    key = sha256(manifest_bytes + next_hash.encode("ascii")).hexdigest()
+    # Windows의 긴 지역별 경로를 위해 파일명만 줄인다. 복원할 때는 원본 전체 해시를 검사한다.
+    return FileStore(folder.parent).checked(folder / f".append-{key[:20]}.bak")
+
+
+def recover_local_quality(folder, info):
+    """명세 교체 전 강제 종료된 로컬 월만 기록본으로 되돌린다."""
+    if info["target_files"][ESTIMATED]["ready"]:
+        return
+    store = FileStore(folder.parent)
+    manifest = store.checked(folder / "manifest.json")
+    quality = store.checked(folder / "quality.json")
+    if not quality.is_file():
+        return
+    current = checksum(quality)
+    if current == info["quality_sha256"]:
+        return
+    original = manifest.read_bytes()
+    backup = _quality_backup(folder, original, current)
+    if not backup.is_file():
+        return
+    if (
+        json.loads(original) != info
+        or checksum(backup) != info["quality_sha256"]
+        or manifest.read_bytes() != original
+        or checksum(quality) != current
+    ):
+        raise ValueError("추정 정답 복구 중 월별 명세 또는 품질표가 변경됐습니다.")
+    backup.replace(quality)
+
+
+def append_files(folder, staged, *, local=False):
     """체크섬이 일치하는 기록본에만 추가한다. 게시 도중에는 품질 해시 검사가 읽기를 차단한다."""
     store = FileStore(folder.parent)
     manifest = store.checked(folder / "manifest.json")
@@ -209,6 +242,7 @@ def append_files(folder, staged):
         ):
             raise ValueError("추정 정답 게시 중 파일이 변경됐습니다.")
         # 완성된 파일만 배타적으로 공개한다. 이전 시도의 사본은 해시가 같을 때만 재사용한다.
+        backup = None
         created = replacing_quality = False
         try:
             if not reuse_target:
@@ -222,6 +256,10 @@ def append_files(folder, staged):
             if manifest.read_bytes() != old_bytes or quality.read_bytes() != original:
                 raise ValueError("추정 정답을 추가하는 동안 월별 기록이 변경됐습니다.")
             if not resume_quality:
+                if local:
+                    backup = _quality_backup(folder, old_bytes, new["quality_sha256"])
+                    (stage / "backup").write_bytes(original)
+                    (stage / "backup").replace(backup)
                 replacing_quality = True
                 (stage / "quality.json").replace(quality)
             (stage / "manifest.json").replace(manifest)
@@ -238,12 +276,18 @@ def append_files(folder, staged):
                 ):
                     target.unlink()
             raise
+        finally:
+            if backup is not None and (
+                manifest.read_bytes() != old_bytes or quality.read_bytes() == original
+            ):
+                backup.unlink(missing_ok=True)
 
 
 def add_estimates(
     folder, inputs, paths, sources, horizon, base_sources, catalog, check_inputs
 ):
     info = json.loads((folder / "manifest.json").read_bytes())
+    recover_local_quality(folder, info)
     quality = unified.read_coverage(folder, info)
     if (
         info["source_versions"] != base_sources
@@ -270,5 +314,5 @@ def add_estimates(
         check_inputs()
         if versions != file_versions(paths):
             raise ValueError("추정 정답 생성 중 입력이 변경됐습니다.")
-        append_files(folder, stage)
+        append_files(folder, stage, local=True)
     return info["feature_rows"], info["target_rows"]

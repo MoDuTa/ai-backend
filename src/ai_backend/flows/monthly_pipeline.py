@@ -405,6 +405,12 @@ class MonthlyPipeline:
                 raise ValueError(f"{month} 학습셋 재사용 불가 · 누락 파일: manifest.json")
             manifest = read_report(folder / "manifest.json", preserve_io=True)
             if self.unified_revision:
+                if target_bundle.is_bundle(manifest):
+                    from ai_backend.features.bundle_generation import (
+                        recover_local_quality,
+                    )
+
+                    recover_local_quality(folder, manifest)
                 unified.read_coverage(folder, manifest)
             if self.unified_revision and target_bundle.is_bundle(manifest) and not manifest["target_files"][target_bundle.ESTIMATED]["ready"]:
                 from ai_backend.features.bundle_generation import estimate_inputs

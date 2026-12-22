@@ -516,3 +516,44 @@ def test_drive_append_recovers_same_version_only(tmp_path, quality_installed):
     for name in ("quality.json", "manifest.json", bundle.ESTIMATED):
         assert checksum(shared / name) == checksum(local / name)
     assert extra.publish(month, proof) == shared
+
+
+def test_local_append_recovers_after_process_exit(tmp_path, monkeypatch):
+    from pathlib import Path
+    from shutil import copytree
+
+    plan = seoul_plan(tmp_path)
+    month = "2024-01"
+    plan.generate(month)
+    folder = plan.folder(month)
+    recorded = plan.verify(month)
+    for m in (month, "2024-02"):
+        build_rental_status(plan.drive, m)
+    retry = replace(plan, datasets=tmp_path / "restart")
+    interrupted = retry.folder(month)
+    original_replace = Path.replace
+
+    def snapshot(source, destination):
+        if destination == folder / "manifest.json":
+            # 별도 사본에는 롤백이나 finally가 실행되지 않은 강제 종료 시점이 남는다.
+            copytree(folder, interrupted)
+        return original_replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", snapshot)
+        plan.generate(month)
+    fixed = fixed_files([interrupted])
+    quality = interrupted / "quality.json"
+    expected = quality.read_bytes()
+    quality.write_bytes(b"unrelated damage")
+    with pytest.raises(ValueError, match="품질표"):
+        retry.generate(month)
+    assert quality.read_bytes() == b"unrelated damage"
+    quality.write_bytes(expected)
+    retry.generate(month)
+    assert retry.verify(month) == recorded
+    assert replace(retry, include_estimated_zeros=True).verify(month) == replace(
+        plan, include_estimated_zeros=True
+    ).verify(month)
+    assert fixed_files([interrupted]) == fixed
+    assert not list(interrupted.glob(".append-*.bak"))
