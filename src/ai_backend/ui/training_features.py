@@ -11,13 +11,46 @@ from ai_backend.training.feature_selection import training_groups
 from ai_backend.ui.training_settings_state import TrainingSettingsState
 
 
+def render_coverage(report, labels):
+    ui.label("피처 보유율 · 피처 행 기준, 묶음 중 하나라도 유효한 행").classes(
+        "font-semibold"
+    )
+    ui.label(
+        "학습·검증 모두 완전한 묶음을 기본 선택합니다. 일부 결측과 검증 자료 없음은 직접 선택하세요."
+    ).classes("subtle")
+    for key, stats in report.groups.items():
+        title = f"{labels.get(key, key)} · {stats.status} · 학습 {stats.training.label} · 검증 {stats.validation.label}"
+        with ui.expansion(title).classes("w-full").props("dense"):
+            if not stats.training.valid:
+                ui.label("학습 기간에 이 묶음의 유효값이 없습니다.").classes("subtle")
+            for name, pair in stats.columns.items():
+                ui.label(
+                    f"{name} · 학습 {pair[0].label} · 검증 {pair[1].label}"
+                ).classes("break-all")
+                for role, rate in zip(("학습", "검증"), pair, strict=True):
+                    missing = tuple(
+                        d for d in rate.missing if d[:7] not in rate.missing_months
+                    )
+                    for kind, days in (
+                        ("전체 결측 월", rate.missing_months),
+                        ("전체 결측일", missing),
+                        ("일부 결측", rate.partial),
+                    ):
+                        if days:
+                            ui.label(f"{role} {kind} · {', '.join(days)}").classes(
+                                "subtle break-words"
+                            )
+
+
 class TrainingFeaturePicker:
     def __init__(self, on_change: Callable[[], None]):
         self._scope = None
+        self.coverage = None
+        self.error = ""
         self._updating = False
         self._labels = {}
         with ui.element("section").classes("dashboard-card") as self.card:
-            with ui.row().classes("w-full items-center justify-between"):
+            with ui.row().classes("panel-heading w-full items-center justify-between"):
                 ui.html("<h2>학습 피처</h2>")
                 self.mode = (
                     ui.toggle({"all": "전체 피처", "subset": "직접 선택"}, value="all")
@@ -31,6 +64,9 @@ class TrainingFeaturePicker:
                 .classes("w-full")
                 .mark("training-features")
             )
+
+        with self.card:
+            self.details = ui.column().classes("w-full gap-1 max-h-96 overflow-auto")
 
         def changed():
             if not self._updating:
@@ -48,22 +84,51 @@ class TrainingFeaturePicker:
         available: tuple[str, ...],
         labels: dict[str, str],
         restored: object = None,
+        coverage=None,
+        error="",
     ) -> None:
         scope = (region, root, profile)
+        self.details.clear()
+        self.coverage, self.error = coverage, error
+        with self.details:
+            if error:
+                ui.label(error).classes(
+                    "subtle" if error.startswith("학습·검증 기간") else "text-negative"
+                )
+            elif coverage:
+                render_coverage(
+                    coverage,
+                    (DAEJEON_LABELS if region == DAEJEON else FEATURE_LABELS) | labels,
+                )
+        self.mode.set_enabled(not error)
+        self.groups.set_enabled(not error)
+        if error and scope == self._scope:
+            return
+        if coverage:
+            available = coverage.selectable
         try:
             training_groups(available, region)
         except ValueError:
             # 이전 형식의 알 수 없는 조합은 기존 전체 열 학습만 제공한다.
             available = ()
         changed = self._scope != scope or tuple(self.groups.options) != available
-        if changed and self._scope == scope and restored is None and self.draft is not None:
+        if (
+            changed
+            and self._scope == scope
+            and restored is None
+            and self.mode.value == "subset"
+            and self.draft is not None
+        ):
             restored = tuple(key for key in self.draft if key in available)
             if restored != self.draft:
                 ui.notify("선택한 월에 없는 피처를 제외했습니다.", type="warning")
         self._scope = scope
         self._updating = True
         try:
-            if changed:
+            self.mode.set_options(
+                {"all": "자동 선택" if coverage else "전체 피처", "subset": "직접 선택"}
+            )
+            if changed or restored is not None:
                 try:
                     selected = training_groups(restored, region, available)
                 except ValueError:
@@ -73,7 +138,13 @@ class TrainingFeaturePicker:
                         type="warning",
                     )
                 self.mode.set_value("all" if selected is None else "subset")
-                values = list(available if selected is None else selected)
+                values = list(
+                    (coverage.automatic if coverage else available)
+                    if selected is None
+                    else selected
+                )
+            elif coverage and self.mode.value == "all":
+                values = list(coverage.automatic)
             else:
                 values = list(self.groups.value or [])
             self._labels = DAEJEON_LABELS if region == DAEJEON else FEATURE_LABELS
@@ -92,7 +163,9 @@ class TrainingFeaturePicker:
     @property
     def draft(self) -> tuple[str, ...] | None:
         # None은 전체 열, 빈 튜플은 필수 열만 학습한다.
-        if self.mode.value == "all" or not self.groups.options:
+        if self.coverage and self.mode.value == "all":
+            return tuple(sorted(self.coverage.automatic))
+        if self.mode.value == "all" or (not self.coverage and not self.groups.options):
             return None
         return tuple(sorted(self.groups.value or []))
 
@@ -101,12 +174,24 @@ class TrainingFeaturePicker:
             return settings.training_features
         return self.draft
 
+    def allowed(self, settings):
+        if self.error:
+            return False
+        if self.coverage:
+            groups = self.selected(settings)
+            return set(self.coverage.groups if groups is None else groups) <= set(
+                self.coverage.selectable
+            )
+        return True
+
     def summarize(self, settings: TrainingSettingsState) -> str | None:
         locked = bool(settings.recommendation or settings.copied_model)
         groups = self.selected(settings)
-        self.card.set_visibility(bool(self.groups.options))
+        self.card.set_visibility(
+            bool(self.groups.options or self.error or self.coverage)
+        )
         self.mode.set_visibility(not locked)
-        self.groups.set_visibility(not locked and groups is not None)
+        self.groups.set_visibility(not locked and self.mode.value == "subset")
         summary = None
         if groups is not None:
             names = " + ".join(self._labels.get(key, key) for key in groups)
@@ -119,5 +204,20 @@ class TrainingFeaturePicker:
             hint = "선택한 월별 학습셋의 모든 입력을 사용합니다. 다시 생성하지 않고 일부만 선택할 수 있습니다."
         else:
             hint = "대여소 식별자 등 필수 입력은 유지됩니다. 선택을 모두 지우면 필수 입력만 학습합니다."
+        if self.error:
+            hint = ""
+        elif self.coverage and not self.allowed(settings):
+            hint = "저장된 피처에 학습 불가 항목이 있습니다. 기간을 확인하세요."
+        elif self.coverage and not locked and self.mode.value == "all":
+            hint = "학습·검증 모두 사용 가능한 묶음만 자동 선택합니다."
+        if self.coverage and groups:
+            warned = [
+                self._labels.get(k, k)
+                for k in groups
+                if k in self.coverage.groups
+                and not self.coverage.groups[k].validation.valid
+            ]
+            if warned:
+                hint += " 검증 자료 없음 · " + ", ".join(warned)
         self.hint.set_text(hint)
         return summary

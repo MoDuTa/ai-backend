@@ -380,6 +380,7 @@ class TuningWorkspace:
         *,
         saved: dict | None = None,
         training_features: tuple[str, ...] | None = None,
+        expected_datasets: dict[str, str] | None = None,
     ) -> None:
         name = saved["study_id"] if saved else f"study-{uuid4().hex}"
         self.request += 1
@@ -422,6 +423,7 @@ class TuningWorkspace:
                 tracking_dir=tracking_dir,
                 operator=operator,
                 training_features=training_features,
+                expected_datasets=expected_datasets,
                 **resume_options,
             )
         except NoRankedTrials as exc:

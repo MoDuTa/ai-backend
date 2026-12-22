@@ -516,13 +516,28 @@ def dashboard(
                 for key in missing.get(sources[month][0], ())
             }
             available = tuple(key for key in groups if key not in excluded)
-            if previous_groups != available:
+            coverage, error = None, ""
+            from ai_backend.features.unified import PREFIX
+            from ai_backend.training.feature_coverage import period_report
+            if profile and profile.startswith(PREFIX):
+                available = ()
+                if value:
+                    try:
+                        coverage = period_report(root / profile, value.training,
+                            month_range(value.validation_start, value.validation_end, "검증"))
+                        available = coverage.selectable
+                    except ValueError as exc:
+                        error = str(exc)
+                else:
+                    error = "학습·검증 기간을 선택하면 피처 보유율을 확인할 수 있습니다."
+            if previous_groups != available or coverage or error or feature_picker.error or feature_picker.coverage:
                 previous_groups = available
                 group_count = 1 + len(available)
-                feature_picker.configure(region, root, profile, available, labels, restored_features)
-                restored_features = None
+                feature_picker.configure(region, root, profile, available, labels, restored_features, coverage, error)
+                if not error:
+                    restored_features = None
                 display_profile = profile_names.get(profile, "미선택")
-                if available != groups:
+                if available != groups and not (coverage or error):
                     display_profile = " + ".join(
                         feature_picker.groups.options.get(key, key) for key in available
                     ) or "기본 피처"
@@ -786,6 +801,7 @@ def dashboard(
             bool(
                 selection
                 and effective
+                and feature_picker.allowed(settings)
                 and not busy
                 and not displayed_job_busy
                 and region_field.value == active_region
@@ -852,6 +868,7 @@ def dashboard(
                     operator,
                     tracking_dir,
                     training_features=feature_picker.selected(settings),
+                    expected_datasets=feature_picker.coverage.datasets if feature_picker.coverage else None,
                 )
             else:
                 await execute_manual(selection, settings.resolved(), restore_models)
@@ -885,6 +902,7 @@ def dashboard(
         drive_at_start = source_root
         algorithm = settings.algorithm
         selected_groups = feature_picker.selected(settings)
+        pinned = feature_picker.coverage.datasets if feature_picker.coverage else None
         metric = selection_metric.value
         origin = None
         copied = settings.copied_model
@@ -936,6 +954,7 @@ def dashboard(
             run_description=description,
             resume=restore_models,
             training_features=selected_groups,
+            expected_datasets=pinned,
             tuning_origin=origin,
             tuning_validation_months=study_months,
             tuning_local_only=bool(
