@@ -274,3 +274,70 @@ def test_restore_policy_requires_saved_profile(tmp_path, monkeypatch):
             assert picker.value
 
     asyncio.run(exercise())
+
+
+def test_offline_policy_draft_and_region_switch(monthly, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from test_target_bundle import seoul_plan
+    from test_unified import identity_inputs
+
+    from ai_backend.ui.tab_state import TabState
+
+    monkeypatch.chdir(tmp_path)
+    identity_inputs(monthly)
+    plan = replace(monthly, station_identity=True, unified_revision=1)
+    for month in ("2025-06", "2025-07"):
+        plan.generate(month)
+    seoul = seoul_plan(tmp_path)
+    seoul.generate("2024-01")
+    offline = tmp_path / "unavailable"
+    state = TabState(
+        "test",
+        {
+            "configured": str(offline),
+            "drive": str(offline),
+            "region": "daejeon",
+            "max_minutes": 60,
+            "location": str(plan.output.resolve()),
+            "profile": plan.profile,
+            "checked": ["2025-06"],
+            "start": "2025-07",
+            "end": "2025-07",
+            "target_choice": "C",
+            "tab": "training",
+        },
+    )
+    snapshots = []
+    monkeypatch.setattr(
+        TabState, "track", lambda self, callback: snapshots.append(callback)
+    )
+    page = partial(
+        dashboard,
+        offline,
+        plan.datasets,
+        tmp_path / "models",
+        tmp_path / "jobs",
+        state=state,
+    )
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("C · 기간 경계 제외 전", retries=100)
+            [region] = user.find(kind=ui.select, content="지역").elements
+            assert region.value == "daejeon"
+            for tab in ("강화학습", "시뮬레이션", "학습"):
+                user.find(kind=ui.tab, content=tab).click()
+                await asyncio.sleep(0)
+            await user.should_see("C · 기간 경계 제외 전")
+            assert snapshots[-1]()["target_choice"] == "C"
+            with user:
+                region.set_value("seoul")
+            await user.should_see(marker="training-estimated", retries=100)
+            [picker] = user.find(marker="training-estimated").elements
+            assert not picker.value
+            assert snapshots[-1]()["target_choice"] == "T01"
+            await user.should_not_see(marker="training-target-policy")
+
+    asyncio.run(exercise())
