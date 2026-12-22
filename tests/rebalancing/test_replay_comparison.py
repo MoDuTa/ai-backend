@@ -171,7 +171,7 @@ def test_claim_and_regular_use_share_one_gate(candidate):
     _, save = candidate
     trial = holdout.Trial(save())
     claims = holdout._claims()
-    claims.mkdir()
+    claims.mkdir(parents=True)
     with holdout.output_lock(claims / ".access"):
         with pytest.raises(FileExistsError):
             _claim(trial)
@@ -399,3 +399,49 @@ def test_old_candidate_needs_fresh_validation(candidate):
     del entry["input_versions"]
     with pytest.raises(ValueError, match="입력 판본"):
         holdout.Trial(save())
+
+
+def test_usage_in_another_worktree_blocks_final_claim(candidate, tmp_path, monkeypatch):
+    _, save = candidate
+    trial = holdout.Trial(save())
+    other = tmp_path / "other"
+    other.mkdir()
+    with monkeypatch.context() as patch:
+        patch.chdir(other)
+        holdout.record_usage(trial.days[:1], "benchmark")
+    with pytest.raises(ValueError, match="이미 사용"):
+        _claim(trial)
+
+
+def test_default_claim_applies_across_worktrees_and_is_region_scoped(
+    candidate, tmp_path, monkeypatch
+):
+    monkeypatch.delenv("MODUTA_RL_STATE_DIR")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    _, save = candidate
+    trial = holdout.Trial(save())
+    _claim(trial)
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    with pytest.raises(ValueError, match="최종 시험"):
+        holdout.record_usage(trial.days, "training")
+    holdout.record_usage(trial.days, "training", "daejeon")
+    monkeypatch.setenv("MODUTA_RL_STATE_DIR", "relative")
+    with pytest.raises(ValueError, match="절대 경로"):
+        holdout.check_unused(trial.days)
+
+
+def test_legacy_trial_and_usage_are_still_protected(candidate):
+    entry, save = candidate
+    key = save()
+    legacy = holdout.get_region("seoul").directory("trials")
+    legacy.mkdir(parents=True)
+    (legacy / "usage.json").write_text(
+        json.dumps({entry["reserved_test_dates"][0]: ["benchmark"]}), encoding="utf8"
+    )
+    with pytest.raises(ValueError, match="이미 사용"):
+        holdout.Trial(key)
+    (legacy / key).mkdir()
+    with pytest.raises(ValueError, match="이미 최종 시험"):
+        holdout.Trial(key)

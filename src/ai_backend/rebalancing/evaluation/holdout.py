@@ -22,18 +22,38 @@ def batches(region=SEOUL):
 
 
 def _claims(region=SEOUL):
-    return get_region(region).directory("trials")
+    """작업 폴더가 달라도 같은 계정은 같은 원장을 쓴다. 공용 위치는 절대 경로만 허용한다."""
+    override = os.getenv("MODUTA_RL_STATE_DIR")
+    root = Path(override) if override else Path.home() / ".moduta"
+    if not root.is_absolute():
+        raise ValueError("MODUTA_RL_STATE_DIR에는 절대 경로가 필요합니다.")
+    root = root.resolve()
+    claims = root / "rebalancing_trials" / get_region(region).id
+    if claims.resolve() != claims:
+        raise ValueError("시험 기록이 외부 폴더에 연결되어 있습니다.")
+    return claims
+
+
+def _ledgers(region):
+    # 이전 버전이 작업 폴더에 기록한 날짜와 후보도 보존한다. 새 쓰기·잠금은 공통 위치만 쓴다.
+    return _claims(region), get_region(region).directory("trials")
+
+
+def _opened(region, key):
+    return any((root / key).exists() for root in _ledgers(region))
 
 
 def check_unused(days, region=SEOUL):
     """빠른 사전 검사. 실제 접근 권한은 반드시 같은 지역 잠금 아래에서 확정한다."""
-    claims = _claims(region)
-    if not claims.exists():
-        return
-    # 이전 버전의 루트 날짜 잠금과 새로 한 번에 게시한 후보별 잠금을 모두 읽는다.
-    folders = [claims] + [
-        path for path in claims.iterdir() if re.fullmatch("[a-f0-9]{32}", path.name)
-    ]
+    folders = []
+    for claims in _ledgers(region):
+        if claims.exists():
+            folders.append(claims)
+            folders.extend(
+                path
+                for path in claims.iterdir()
+                if re.fullmatch("[a-f0-9]{32}", path.name)
+            )
     for day in days:
         if any((folder / f"{day.isoformat()}.lock").exists() for folder in folders):
             raise ValueError(f"{day}은 이미 최종 시험에 사용한 날짜입니다.")
@@ -133,7 +153,7 @@ def blockers(entry):
         reasons.append("월별 입력 판본이 없는 이전 검증")
     if entry["schema"] != 2:
         reasons.append("체크섬이 없는 이전 검증")
-    if (_claims(entry.get("region", SEOUL)) / entry["run_id"]).exists():
+    if _opened(entry.get("region", SEOUL), entry["run_id"]):
         reasons.append("이미 최종 시험에 사용한 후보")
     if len(set(entry["validation_dates"])) < 3:
         reasons.append("검증일 3일 미만")
@@ -157,7 +177,8 @@ def _check_dates(entry, excluded):
             "읽을 수 없는 일괄 기록이 있어 미사용 여부를 확인할 수 없습니다."
         )
     used = {d.isoformat() for d in excluded}
-    used.update(_usage(_claims(region)))
+    for ledger in _ledgers(region):
+        used.update(_usage(ledger))
     for r in records:
         used.update(r["validation_dates"])
         used.update(r.get("test_dates", []))
@@ -263,7 +284,7 @@ class Trial:
                     self.key, encoding="ascii"
                 )
             with output_lock(claims / ".access"):
-                if folder.exists():
+                if _opened(self.region, self.key):
                     raise ValueError("이미 개봉한 최종 시험입니다.")
                 _check_dates(entry, self.excluded)
                 # 입력을 읽기 직전 이 한 번의 이름 변경으로 후보와 모든 날짜를 함께 소진한다.
