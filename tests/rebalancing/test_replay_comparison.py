@@ -3,6 +3,7 @@
 import json
 from datetime import date
 from hashlib import sha256
+from pathlib import Path
 
 import pytest
 
@@ -78,7 +79,7 @@ def test_legacy_replay_has_a_hard_rack_limit(monkeypatch):
 
 
 @pytest.fixture
-def candidate(tmp_path, monkeypatch):
+def candidate(tmp_path, monkeypatch, monthly_inputs):
     monkeypatch.chdir(tmp_path)
     key = "a" * 32
     folder = holdout.batches() / key
@@ -122,6 +123,13 @@ def candidate(tmp_path, monkeypatch):
         "average_version": AVERAGE_VERSION,
         "files": {},
     }
+    entry["input_versions"] = monthly_inputs(
+        tmp_path,
+        [
+            date.fromisoformat(d)
+            for d in entry["validation_dates"] + entry["reserved_test_dates"]
+        ],
+    )
     for d in entry["validation_dates"]:
         name = f"{d}_7_42.json"
         (folder / name).write_bytes(b"{}")
@@ -288,8 +296,12 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
     class Source:
         metadata = entry["model_c"]
 
-        def __init__(self):
-            self.months = {}
+        def __init__(self, datasets):
+            assert str(datasets) == entry["input_versions"]["datasets"]
+            self.source = datasets / "features-test"
+            self.months = {
+                "2025-04": entry["input_versions"]["months"]["2025-04"]["features"]
+            }
 
         def __call__(self, day):
             executed.append(day.isoformat())
@@ -329,7 +341,9 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
 
     monkeypatch.setattr(experiments, "_policies", restore)
     monkeypatch.setattr(policy_checkpoints, "_code_hash", lambda: "v1")
-    monkeypatch.setattr(experiments, "ModelCSource", lambda *args, **kwargs: Source())
+    monkeypatch.setattr(
+        experiments, "ModelCSource", lambda *args, **kwargs: Source(args[1])
+    )
     monkeypatch.setattr(
         "ai_backend.rebalancing.adapters.seoul.load_seoul_day",
         lambda root, day, cache: day,
@@ -340,13 +354,36 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
     )
     monkeypatch.setattr(experiments, "run_cases", simulate)
     monkeypatch.setattr(experiments, "summarize_case", summarize)
+    from ai_backend.rebalancing.adapters.seoul_average import profile_path
+
+    drive = Path.cwd()
+    datasets = Path(entry["input_versions"]["datasets"])
+    with pytest.raises(ValueError, match="경로"):
+        trial.run(drive, None, datasets=drive)
+    folder = datasets / "features-test"
+    for path in (
+        folder / "2025-03" / "features.parquet",
+        folder / "2025-04" / "features.parquet",
+        profile_path(drive, "2025-04"),
+        folder / "2025-04" / "manifest.json",
+    ):
+        previous = path.read_bytes()
+        if path.suffix == ".json":
+            path.write_bytes(previous.replace(b"id-", b"new-"))
+        else:
+            path.write_bytes(previous + b"changed")
+        with pytest.raises(ValueError, match="판본"):
+            trial.run(drive, None)
+        assert not executed and not (holdout._claims() / trial.key).exists()
+        path.write_bytes(previous)
+
     if broken:
         with pytest.raises(RuntimeError, match="중단"):
-            trial.run(holdout.batches(), None)
+            trial.run(drive, None)
         assert (holdout._claims() / trial.key / "FAILED").exists()
         assert not (holdout.batches() / trial.output).exists()
     else:
-        trial.run(holdout.batches(), None)
+        trial.run(drive, None)
         saved = holdout.summary(trial.output)
         assert saved["phase"] == "final" and saved["candidate"] == trial.key
         assert saved["test_dates"] == executed == entry["reserved_test_dates"]
@@ -355,3 +392,10 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
         assert holdout.blockers(saved)
     with pytest.raises(ValueError, match="최종 시험"):
         holdout.Trial(trial.key)
+
+
+def test_old_candidate_needs_fresh_validation(candidate):
+    entry, save = candidate
+    del entry["input_versions"]
+    with pytest.raises(ValueError, match="입력 판본"):
+        holdout.Trial(save())

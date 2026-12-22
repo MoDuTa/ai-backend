@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from .engine.mileage import experiment_limits
 from .evaluation.comparison import compare, summarize_case
+from .evaluation.input_versions import checked_predictions, freeze_inputs
 from .evaluation.periods import check_model_period
 from .evaluation.scenarios import run_cases
 from .evaluation.supervised import ModelCSource, digest
@@ -150,10 +151,8 @@ def run_batch(
     with TemporaryDirectory(dir=root, prefix=".pending-") as tmp:
         stage = Path(tmp) / "result"
         stage.mkdir()
-        regional_sets = inputs.datasets(drive)
-        source = ModelCSource(
-            model_c, datasets or regional_sets, Path(tmp), days, region=area.id
-        )
+        datasets = datasets or inputs.datasets(drive)
+        source = ModelCSource(model_c, datasets, Path(tmp), days, region=area.id)
         for pair in records.values():
             trained = pair["E"]["spec"].get("predictor_version", "")
             if (
@@ -181,13 +180,23 @@ def run_batch(
                 source.metadata, date.fromisoformat(training_start), "정책 학습"
             )
         if _trial:
+            validation = [
+                date.fromisoformat(d) for d in _trial.entry["validation_dates"]
+            ]
+            versions = freeze_inputs(drive, datasets, source, [*validation, *days])
+            if versions != _trial.entry["input_versions"]:
+                raise ValueError(
+                    "검증 때 고정한 입력 경로 또는 월별 피처·평소 이용량 판본이 다릅니다."
+                )
             _trial.claim(days, seeds, budget, records, source.metadata, code_hash)
         else:
             record_usage(days, "batch", region)
+            versions = freeze_inputs(drive, datasets, source, [*days, *test_days])
         for day in sorted(days):
             data = inputs.load_day(drive, day, area.directory("cache"))
-            average = inputs.load_average(drive, day)
-            predictions = source(day)
+            average, predictions = checked_predictions(
+                inputs, drive, day, source, versions
+            )
             for training_seed, (e, f) in pairs.items():
                 for seed in seeds:
                     case = run_cases(
@@ -228,6 +237,7 @@ def run_batch(
             daily_budget=budget,
             model_c=source.metadata,
             features=source.months,
+            input_versions=versions,
             files=files,
         )
         if _trial:

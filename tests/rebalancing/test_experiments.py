@@ -267,20 +267,24 @@ def test_reserve_final_dates_and_require_matched_policies():
         experiments._check_pair(e, f, [AT.date()])
 
 
-def test_batch_publishes_only_complete_results(tmp_path, monkeypatch):
+def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_inputs):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     monkeypatch.chdir(tmp_path)
     data = city()
+    versions = monthly_inputs(tmp_path, [AT.date()])
+    datasets = tmp_path / "custom"
 
     class Source:
+        source = datasets / "features-test"
+
         def __init__(self):
             self.metadata = {
                 "training_months": ["2025-01"],
                 "validation_months": ["2025-03"],
                 "tuning_months": [],
             }
-            self.months = {}
+            self.months = {"2025-07": versions["months"]["2025-07"]["features"]}
 
         def __call__(self, day):
             return quiet()
@@ -314,8 +318,9 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="튜닝"):
         experiments.run_batch(*args)
     fake.metadata["tuning_months"] = []
-    output, summary = experiments.run_batch(*args)
+    output, summary = experiments.run_batch(*args, datasets=datasets)
     saved = json.loads((output / "summary.json").read_bytes())
+    assert saved["input_versions"] == versions
     assert saved["local_only"] and len(saved["files"]) == 2
     assert all(
         experiments.digest(output / name) == sha
@@ -339,3 +344,28 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch):
     fake.metadata["training_months"] = ["2025-02"]
     with pytest.raises(ValueError, match="정책 학습"):
         experiments.run_batch(*args)
+
+
+def test_same_month_detects_replaced_inputs_after_preflight(tmp_path, monthly_inputs):
+    from ai_backend.rebalancing.adapters.seoul_average import profile_path
+    from ai_backend.rebalancing.evaluation.input_versions import checked_predictions
+
+    day = AT.date()
+    reserved = day + timedelta(days=1)
+    versions = monthly_inputs(tmp_path, [day, reserved])
+    assert list(versions["months"]) == ["2025-07"]
+    expected = versions["months"]["2025-07"]["features"]
+    inputs = SimpleNamespace(load_average=lambda *_: quiet())
+
+    class Source:
+        def __init__(self):
+            self.months = {"2025-07": {**expected, "sha256": "replaced"}}
+
+        def __call__(self, day):
+            return quiet()
+
+    with pytest.raises(ValueError, match="피처 판본"):
+        checked_predictions(inputs, tmp_path, reserved, Source(), versions)
+    profile_path(tmp_path, "2025-07").write_bytes(b"replaced")
+    with pytest.raises(ValueError, match="이용량 판본"):
+        checked_predictions(inputs, tmp_path, reserved, Source(), versions)

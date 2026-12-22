@@ -129,6 +129,8 @@ def blockers(entry):
         or decision["worsened_station_cases"]
     ):
         reasons.append(f"F 검증 {decision['verdict']}")
+    if not entry.get("input_versions", {}).get("datasets"):
+        reasons.append("월별 입력 판본이 없는 이전 검증")
     if entry["schema"] != 2:
         reasons.append("체크섬이 없는 이전 검증")
     if (_claims(entry.get("region", SEOUL)) / entry["run_id"]).exists():
@@ -268,9 +270,15 @@ class Trial:
                 stage.rename(folder)
                 self._claimed = True
 
-    def run(self, drive, model_c):
+    def run(self, drive, model_c, *, datasets=None):
         from ..experiments import run_batch
 
+        frozen = self.entry["input_versions"]
+        expected = Path(frozen["datasets"])
+        if str(drive.resolve()) != frozen["drive"] or (
+            datasets is not None and datasets.resolve() != expected
+        ):
+            raise ValueError("검증 당시의 Drive 및 학습셋 경로를 사용하세요.")
         pairs = list(self.entry["policies"].values())
         if getattr(self, "_claimed", False):
             raise ValueError("이미 실행한 시험입니다.")
@@ -283,6 +291,7 @@ class Trial:
                 [p["E"]["run_id"] for p in pairs],
                 [p["F"]["run_id"] for p in pairs],
                 self.entry["daily_budget"],
+                datasets=expected,
                 _trial=self,
                 region=self.region,
             )
@@ -303,6 +312,9 @@ def main():
     )
     parser.add_argument("--model-c", type=Path, required=True)
     parser.add_argument(
+        "--datasets", type=Path, help="생략 시 검증에 사용한 학습셋 경로 재사용"
+    )
+    parser.add_argument(
         "--exclude-dates", nargs="*", type=date.fromisoformat, default=[]
     )
     args = parser.parse_args()
@@ -313,7 +325,9 @@ def main():
         import torch
 
         torch.set_num_threads(2)
-        path, result = candidate.run(args.drive_root, args.model_c)
+        path, result = candidate.run(
+            args.drive_root, args.model_c, datasets=args.datasets
+        )
     except (OSError, ValueError, KeyError, ImportError) as exc:
         parser.error(str(exc))
     print(result["decision"]["verdict"], path / "summary.json")

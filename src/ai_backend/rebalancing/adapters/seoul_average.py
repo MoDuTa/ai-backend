@@ -15,9 +15,13 @@ from .seoul import _station_key
 AVERAGE_VERSION = "past-avg-v2"
 
 
+def profile_path(drive: Path, month: str) -> Path:
+    return input_path(drive, RENTAL_PROFILE.format(month=month))
+
+
 def load_seoul_average(drive: Path, day: date) -> HistoricalAveragePredictor:
     """월 시작 전 최대 56일을 집계한 프로필만 허용하고 한 번 읽은 값을 재사용한다."""
-    path = input_path(drive, RENTAL_PROFILE.format(month=day.strftime("%Y-%m")))
+    path = profile_path(drive, day.strftime("%Y-%m"))
     if not path.is_file():
         raise FileNotFoundError(f"서울 평소 이용량 파일이 없습니다: {path.name}")
     versions = file_versions((path,))
