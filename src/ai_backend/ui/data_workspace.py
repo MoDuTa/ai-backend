@@ -271,6 +271,13 @@ def quality_view(report: dict, manifest: dict) -> None:
     ).classes("text-sm")
     ui.label(f"데이터셋 ID · {report['dataset_id']}").classes("subtle break-all")
     with ui.expansion("학습셋 품질", icon="rule").classes("w-full"):
+        if "column_coverage" in report:
+            ui.label(f"공통 판본 {manifest.get('revision')} · 스키마 {report['schema_id'][:12]}")
+            for group, stats in report["group_coverage"].items():
+                with ui.expansion(f"{group} · 유효 {stats['valid']:,}행").classes("w-full"):
+                    for name in manifest["unified_schema"]["groups"][group]:
+                        counts = report["column_coverage"][name]
+                        ui.label(f"{name} · 유효 {counts['valid']:,}행 · 전체 결측일 {', '.join(counts['missing_days']) or '없음'} · 일부 결측일 {', '.join(counts['partial_days']) or '없음'}")
         for label, field in (
             ("피처 없는 날짜", "missing_feature_days"),
             ("유효 정답 없는 날짜", "missing_target_days"),
@@ -623,6 +630,18 @@ def dataset_workspace(
             report = await run.io_bound(
                 read_quality, entry.files[0].with_name("quality.json")
             )
+            if entry.files[0].parent.parent.name.startswith("features-unified1-"):
+                from ai_backend.features.unified import read_coverage
+                folder = entry.files[0].parent
+                try:
+                    manifest = await run.io_bound(read_report, folder / "manifest.json")
+                    if not report or report != await run.io_bound(read_coverage, folder, manifest):
+                        raise ValueError("월별 품질표 판본을 다시 확인하세요.")
+                except (OSError, ValueError) as exc:
+                    if not quality_box.is_deleted:
+                        with quality_box:
+                            ui.label(f"품질 미확인 · {exc}").classes("text-negative")
+                    return
             if report:
                 manifest = await run.io_bound(
                     read_report, entry.files[0].with_name("manifest.json")
@@ -1175,10 +1194,15 @@ def dataset_workspace(
             identity = "station_identity" in month_inputs.files
             if chosen_policy in ("B", "C") and not month_inputs.can_estimate_targets:
                 return
-        monthly = MonthlyPipeline(
-            root, output_dir, selected, selected_region, include_estimated_zeros=include_zeros,
-            target_policy=chosen_policy, station_identity=identity, horizon=horizon(),
-        )
+        try:
+            monthly = MonthlyPipeline(
+                root, output_dir, selected, selected_region, include_estimated_zeros=include_zeros,
+                target_policy=chosen_policy, station_identity=identity, horizon=horizon(),
+                unified_revision=period.unified_revision if multiple else None,
+            )
+        except (OSError, ValueError) as exc:
+            ui.notify(str(exc), type="warning")
+            return
         if not multiple and (monthly.profile, months[0]) in completed:
             return
         busy = True

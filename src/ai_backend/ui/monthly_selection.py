@@ -8,9 +8,12 @@ from nicegui import run, ui
 
 from ai_backend.features.regions import DAEJEON
 from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
+from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.flows.monthly_selection import Period, inspect_month
 from ai_backend.flows.workflow_state import month_range, workflow_months
+from ai_backend.training.feature_coverage import period_report
 from ai_backend.training.prediction_horizons import PredictionHorizon
+from ai_backend.ui.training_features import render_coverage
 
 
 class MonthlySelection:
@@ -23,8 +26,17 @@ class MonthlySelection:
         estimated: ui.checkbox,
         policy: ui.radio | None,
         prepare: ui.checkbox | None = None,
+        datasets: Path | None = None,
     ):
         self.prefix = prefix
+        self.datasets = datasets
+        self.coverage = None
+        self.common_groups = ()
+        self.common = ui.checkbox("월별 공통 학습셋").mark(f"{prefix}-unified")
+        self.version = ui.number(
+            "공통 학습셋 판본", value=1, min=1, max=999999, precision=0
+        ).props("outlined dense")
+        self.version.bind_visibility_from(self.common, "value")
         self.drive, self.region, self.horizon = drive, region, horizon
         self.estimated, self.policy, self.prepare = estimated, policy, prepare
         self.checked: Period | None = None
@@ -59,6 +71,8 @@ class MonthlySelection:
         self.fields = [
             f
             for f in (
+                self.common,
+                self.version,
                 self.first,
                 self.last,
                 self.start,
@@ -92,6 +106,8 @@ class MonthlySelection:
             training, validation = workflow_months(
                 training, self.start.value or "", self.end.value or "", region
             )
+        if self.common.value and not self.version.value:
+            raise ValueError("공통 학습셋 판본을 입력하세요.")
         return Period(
             root,
             region,
@@ -101,6 +117,7 @@ class MonthlySelection:
             bool(self.prepare is not None and self.prepare.value),
             self.estimated.value,
             self.policy.value if region == DAEJEON else None,
+            int(self.version.value) if self.common.value else None,
         )
 
     def invalidate(self):
@@ -113,6 +130,8 @@ class MonthlySelection:
             self.last.set_label(f"{name} 종료 월")
         self.options.clear()
         self.boxes.clear()
+        self.common_groups = ()
+        self.coverage = None
         self.check.set_enabled(self.enabled)
         self.note.set_text("시작·종료 월을 포함한 모든 달의 입력을 확인합니다.")
         self.on_change()
@@ -131,7 +150,30 @@ class MonthlySelection:
     def selection(self):
         if not self.ready():
             raise ValueError("현재 기간의 공통 피처를 먼저 확인하세요.")
-        return self.checked, tuple(key for key, box in self.boxes.items() if box.value)
+        return self.checked, self.common_groups or tuple(
+            key for key, box in self.boxes.items() if box.value
+        )
+
+    def _plan(self, period, identity=None):
+        return MonthlyPipeline(
+            period.drive,
+            self.datasets or Path("."),
+            (),
+            period.region,
+            station_identity=identity,
+            target_policy=period.policy,
+            horizon=period.horizon,
+            include_estimated_zeros=period.estimated,
+            unified_revision=period.unified_revision,
+        )
+
+    def _existing(self, period):
+        plan = self._plan(period)
+        if all(plan.folder(m).is_dir() for m in period.months):
+            return plan, period_report(
+                plan.output / plan.profile, period.training, period.validation
+            )
+        return None
 
     async def scan(self):
         if not self.enabled or not self.check.enabled:
@@ -144,6 +186,32 @@ class MonthlySelection:
             period = self.period()
             results = {}
             months = period.months
+            names = DAEJEON_LABELS if period.region == DAEJEON else FEATURE_LABELS
+            names = names | {
+                k: self.labels[k]
+                for k in self.labels
+                if k in names or k.startswith("custom_")
+            }
+            if period.unified_revision and self.datasets is not None:
+                saved = await run.io_bound(self._existing, period)
+                if (
+                    self.note.is_deleted
+                    or self.revision != revision
+                    or self.period() != period
+                ):
+                    return
+                if saved:
+                    plan, self.coverage = saved
+                    self.common_groups = plan.features
+                    self.identity = bool(plan.station_identity)
+                    self.note.set_text(
+                        f"공통 학습셋 판본 {period.unified_revision} · 학습 {len(period.training)}개월 · 검증 {len(period.validation)}개월"
+                    )
+                    with self.options:
+                        render_coverage(self.coverage, names)
+                    self.checked = period
+                    self.on_change()
+                    return
             for index, month in enumerate(months, 1):
                 self.note.set_text(f"입력 확인 중 · {index} / {len(months)} · {month}")
                 result = await run.io_bound(inspect_month, period, month)
@@ -162,17 +230,49 @@ class MonthlySelection:
             self.identity = results[months[0]].identity
             common = set.intersection(*(set(r.available) for r in results.values()))
             auto = set().union(*(r.automatic for r in results.values()))
-            names = DAEJEON_LABELS if period.region == DAEJEON else FEATURE_LABELS
-            names = names | {
-                k: self.labels[k]
-                for k in self.labels
-                if k in names or k.startswith("custom_")
-            }
             duration = (
                 f"학습 {len(period.training)}개월 · 검증 {len(period.validation)}개월"
                 if period.validation
                 else f"생성 {len(months)}개월"
             )
+            if period.unified_revision:
+                plan = self._plan(period, self.identity)
+                self.common_groups = plan.features
+                self.note.set_text(
+                    f"{duration} · 공통 학습셋 {len(plan.features)}개 묶음 · 판본 {period.unified_revision}"
+                )
+                with self.options:
+                    ui.label(
+                        "모든 지원 열을 저장합니다. 없는 선택 입력은 NULL로 유지합니다."
+                    )
+                    with ui.expansion("월별 입력 준비 상태").classes("w-full"):
+                        for key in plan.features:
+                            absent = [
+                                m for m, r in results.items() if key not in r.available
+                            ]
+                            automatic = [
+                                m for m, r in results.items() if key in r.automatic
+                            ]
+                            ui.label(
+                                names.get(key, key)
+                                + (
+                                    " · 입력 없음 " + ", ".join(absent)
+                                    if absent
+                                    else " · 준비"
+                                )
+                                + (
+                                    " · 자동 정제 " + ", ".join(automatic)
+                                    if automatic
+                                    else ""
+                                )
+                            )
+                    if self.datasets is not None:
+                        ui.label(
+                            "생성 후 실제 보유율로 자동 선택합니다. 직접 선택과 조합 비교는 데이터 목록·생성에서 먼저 생성하세요."
+                        )
+                self.checked = period
+                self.on_change()
+                return
             self.note.set_text(
                 f"{duration} · 공통 피처 {len(common.intersection(names))}개"
             )
