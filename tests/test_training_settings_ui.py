@@ -243,15 +243,17 @@ def test_dashboard_shares_execution_limit_with_new_and_resumed_workflows(
         progress(Progress("done", "수동 실행 종료"))
 
     def execute_workflow(record):
+        from ai_backend.flows.training_pipeline import WorkflowOutcome
+
         wait_in_worker(
             "resumed_workflow" if record.id == existing.id else "new_workflow"
         )
         if first == "resumed_workflow":
             raise RuntimeError("워크플로우 재개 실패")
-        return record.id
+        return WorkflowOutcome(record.id)
 
     monkeypatch.setattr(dashboard_ui, "train_model_c", train)
-    monkeypatch.setattr(workflow_ui, "execute_workflow", execute_workflow)
+    monkeypatch.setattr(workflow_ui, "execute_workflow_result", execute_workflow)
 
     from ai_backend.flows.monthly_selection import MonthOptions
 

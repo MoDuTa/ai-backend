@@ -278,7 +278,8 @@ class MonthlyPipeline:
                 f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요."
             )
 
-    def matching_sources(self, month: str, manifest: dict) -> None:
+    def matching_sources(self, month: str, manifest: dict) -> dict[str, str]:
+        """기존 월과 호환되는 현재 입력의 해시를 반환해 복구 시에도 고정한다."""
         self._check_manifest(month, manifest)
         drive = self.drive
         inputs = self._inputs(month, manifest)
@@ -331,7 +332,7 @@ class MonthlyPipeline:
                     if receipt in recorded and current == {**recorded, receipt: current[receipt]}:
                         matches = _receipt_extended(inputs, receipts, manifest.get("target_receipt_scope"))
                 if matches and file_versions(paths) == versions:
-                    return
+                    return current
         raise ValueError(
             f"{month} 기존 학습셋의 입력 버전을 확인할 수 없습니다. "
             "해당 산출물을 확인하거나 새 학습셋 폴더에서 실행하세요."
@@ -342,6 +343,7 @@ class MonthlyPipeline:
         month: str,
         *,
         reuse: bool = True,
+        repair_manifest: dict | None = None,
         progress: Callable[[BuildStage], None] | None = None,
         batch_progress: BatchCallback | None = None,
         expected_catalog: str | None = None,
@@ -373,6 +375,11 @@ class MonthlyPipeline:
             batch_progress=batch_progress,
             expected_catalog=expected_catalog,
             expected_station_identity=self.station_identity,
+            target_mode=(
+                self._target_mode(month, repair_manifest)
+                if repair_manifest is not None
+                else None
+            ),
         )
 
     def verify(self, month: str) -> str:

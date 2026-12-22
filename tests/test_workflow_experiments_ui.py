@@ -228,9 +228,16 @@ def test_queue_completion_refreshes_datasets_after_region_switch(tmp_path, monke
 
 
 def test_subset_single_and_input_invalidation(tmp_path, monkeypatch):
+    from ai_backend.flows.training_pipeline import WorkflowOutcome
+
     page, _ = page_for(tmp_path, monkeypatch)
     calls = []
-    monkeypatch.setattr(workspace, "execute_workflow", calls.append)
+
+    def execute(job):
+        calls.append(job)
+        return WorkflowOutcome(job.id)
+
+    monkeypatch.setattr(workspace, "execute_workflow_result", execute)
 
     async def check():
         async with user_simulation(page) as user:

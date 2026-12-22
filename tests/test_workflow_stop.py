@@ -61,13 +61,15 @@ def test_stop_during_unit_and_resume(tmp_path, monkeypatch):
         return job_id
 
     monkeypatch.setattr(flow, "training_workflow", second_attempt)
-    assert flow.execute_workflow(job) is None
+    assert flow.execute_workflow_result(job) == flow.WorkflowOutcome(None, 2)
     assert job.read()["attempt"] == 2
     assert job.read()["status"] == "stopped"
 
     monkeypatch.setattr(flow, "training_workflow", lambda root, job_id: job_id)
     assert flow.execute_workflow(job) == job.id
     assert job.read()["attempt"] == 3
+    job.update(status="completed", output=None)
+    assert flow.execute_workflow_result(job) == flow.WorkflowOutcome(None)
 
 
 def test_cli_exit_codes_for_completed_and_stopped(tmp_path, monkeypatch, capsys):
@@ -538,6 +540,8 @@ def test_repair_rejects_source_version_drift_during_rebuild(tmp_path, monkeypatc
     assert flow._recorded_source_versions(legacy) == flow._recorded_source_versions(
         migrated
     )
+    current = {legacy["source_versions"][0]["path"]: "abc"}
+    assert flow._recorded_source_versions(legacy, current=current) == current
 
 
 def test_publish_boundary_and_stop_request_are_atomic(tmp_path, monkeypatch):

@@ -340,6 +340,7 @@ def build_monthly_dataset(
     target_policy: str | None = None,
     expected_catalog: str | None = None,
     expected_station_identity: bool | None = None,
+    target_mode: str | None = None,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
 ) -> tuple[int, int]:
     """각 피처 조합의 월별 결과를 덮어쓰기 없이 저장합니다."""
@@ -367,6 +368,7 @@ def build_monthly_dataset(
         region=region,
         check_status=include_estimated_zeros,
         horizon=horizon,
+        target_mode=target_mode,
     )
     if daejeon and expected_station_identity is not None and (
         expected_station_identity != ("station_identity" in inputs.files)

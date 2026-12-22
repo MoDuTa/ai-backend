@@ -104,10 +104,16 @@ def test_daejeon_training_tab(monthly, tmp_path):
 
 def test_daejeon_workflow_tab(monthly, tmp_path, monkeypatch):
     from ai_backend.flows.monthly_selection import MonthOptions
+    from ai_backend.flows.training_pipeline import WorkflowOutcome
     from ai_backend.ui import workflow_workspace
 
     calls = []
-    monkeypatch.setattr(workflow_workspace, "execute_workflow", calls.append)
+
+    def execute(record):
+        calls.append(record)
+        return WorkflowOutcome(record.id)
+
+    monkeypatch.setattr(workflow_workspace, "execute_workflow_result", execute)
     # 이 화면 테스트의 60분 A 자료 대신 120분 C 입력이 준비된 상태를 재현한다.
     def inspect(period, month):
         assert period.region == "daejeon" and period.policy == "C"

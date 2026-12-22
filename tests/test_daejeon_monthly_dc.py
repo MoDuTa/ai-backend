@@ -29,6 +29,40 @@ from ai_backend.ui.data_workspace import dataset_workspace
 MONTH = "2025-04"
 
 
+def workflow_month(plan, tmp_path):
+    from ai_backend.flows import training_pipeline as flow
+    from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
+
+    request = WorkflowRequest(
+        str(plan.drive),
+        str(tmp_path / "repair"),
+        str(tmp_path / "models"),
+        str(tmp_path / "tracking"),
+        (MONTH,),
+        "2025-07",
+        "2025-07",
+        (),
+        False,
+        region="daejeon",
+        max_minutes=120,
+        target_policy=plan.target_policy,
+    )
+    job = create_workflow(tmp_path / "jobs", request)
+    flow.generate_month.fn(job, request, MONTH)
+    folder = request.monthly.folder(MONTH)
+    original = (folder / "manifest.json").read_bytes()
+    quality = folder / "quality.json"
+    quality.unlink()
+
+    def repair():
+        result = flow.verify_month.fn(job, request, MONTH)
+        assert quality.is_file()
+        assert (folder / "manifest.json").read_bytes() == original
+        return result
+
+    return repair
+
+
 def meta(path, **info):
     path.write_text(json.dumps({"region": "daejeon", **info}), encoding="utf8")
 
@@ -852,6 +886,7 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     assert plan.verify(MONTH) == record["dataset_id"]
 
     # 내부 ID가 있는 사전 생성본도 새 월을 추가하면 기존 월을 다시 사용할 수 있다.
+    repair = workflow_month(plan, tmp_path)
     base = json.loads(release.read_text("utf8"))
     extended = {**base, "range": [MONTH, "2025-05"],
                 "outputs": {**base["outputs"], "2025-05": {"sha256": "new"}}}
@@ -866,6 +901,9 @@ def test_identity_rekey_and_encoding(drive, tmp_path, monkeypatch):
     # 게시 전 60분 기준 정답이 복원되어도 이미 만든 월은 사전 생성본으로 검증한다.
     new.to_parquet(replacement, index=False)
     assert find_month_inputs(drive, MONTH, region="daejeon", horizon=horizon).extended_targets
+    meta(release, **extended)
+    assert repair() == record["dataset_id"]
+    meta(release, **base)
     assert plan.prepare(MONTH) == []
     assert plan.generate(MONTH) is None
     del record["target_mode"]
@@ -943,6 +981,7 @@ def test_extended_receipt_only_reuses_unchanged_months(drive, tmp_path, policy, 
                            horizon=PredictionHorizon(120))
     plan.generate(MONTH)
     dataset_id = plan.verify(MONTH)
+    repair = workflow_month(plan, tmp_path)
     if policy == "A" and last == MONTH:
         with (
             linked_rental_manifest(monkeypatch, receipt),
@@ -956,7 +995,10 @@ def test_extended_receipt_only_reuses_unchanged_months(drive, tmp_path, policy, 
         # 5월이 추가되면 4월 말의 다음 달 실적 범위가 달라진다.
         with pytest.raises(ValueError, match="입력 버전"):
             plan.generate(MONTH)
+        with pytest.raises(ValueError, match="입력 버전"):
+            repair()
         return
+    assert repair() == dataset_id
     assert plan.prepare(MONTH) == []
     assert plan.generate(MONTH) is None
     assert plan.verify(MONTH) == dataset_id
