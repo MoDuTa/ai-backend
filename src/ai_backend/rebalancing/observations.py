@@ -178,10 +178,10 @@ def inactive_reason(
 ) -> str | None:
     """학습과 API에 공통으로 적용할 지점별 공동 정책 제외 사유."""
     key = station.station_no
-    if not station.capacity:
-        raise ValueError(f"{key}의 관측 수용량은 양수여야 합니다.")
     if not station.operating:
         return "closed"
+    if not station.capacity:
+        raise ValueError(f"{key}의 관측 수용량은 양수여야 합니다.")
     if station.inventory is None:
         return "missing_inventory"
     if station.center_id not in ready:

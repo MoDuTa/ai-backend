@@ -60,6 +60,18 @@ def observe(snapshot=CITY, **kwargs):
     ).observe()
 
 
+def test_closed_zero_capacity_is_masked_in_observation_and_diagnostics():
+    from ai_backend.rebalancing.evaluation.diagnostics import PolicyDiagnostics
+
+    closed = replace(A, operating=False, capacity=0, inventory=None)
+    engine = SimulationEngine(replace(CITY, stations=(closed, B)), [])
+    assert encode_observation(engine.observe()).inactive_reason[0] == "closed"
+    diagnostics = PolicyDiagnostics()
+    diagnostics.collect(engine.step())
+    assert diagnostics.total["closed"] == 1
+    assert diagnostics.total.total() == 2
+
+
 def test_columns_ratios_and_center_mapping_are_by_id():
     a = replace(
         A,
