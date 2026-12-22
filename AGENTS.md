@@ -79,7 +79,7 @@
 | 지역 추가 | `features/regions.py`, `registry.py`, `ui/data_workspace.py` | 지역 전환 시 다른 지역의 파일·선택값이 섞이지 않는지 확인. `test_monthly_feature_selection.py`를 참고해 지역별 사례 추가 |
 | 피처·정답 | `features/monthly_inputs.py`, `features/build_monthly_dataset.py`, `training/build_targets.py` | 화면에서 선택한 열이 실제 출력에 있는지, 시각 경계·결측·중복 처리가 맞는지 확인. `test_monthly_feature_selection.py` |
 | 알고리즘·튜닝 | `training/training_settings.py`, `train_model_c.py`, `tuning_space.py`, `model_catalog.py`, `evaluate_model_c.py` | 작은 데이터로 구간별 모델을 저장하고 다시 읽어 예측과 설정을 대조. `test_model_c_training.py`, `test_tuning_space.py` |
-| 평가지표·모델 비교 | `training/model_c_metrics.py`, `inventory_benchmarks.py`, `ui/model_c_results.py` | 지표의 대상·단위·표본 수, 이전 결과 호환, 독립 테스트 월 분리. `test_model_c_metrics.py`, `test_evaluation_periods.py`, `test_model_evaluation_ui.py` |
+| 평가지표·모델 비교 | `training/model_c_metrics.py`, `flow_errors.py`, `inventory_benchmarks.py`, `ui/model_c_results.py` | 지표의 대상·단위·표본 수, 이전 결과 호환, 독립 테스트 월 분리. `test_model_c_metrics.py`, `test_evaluation_periods.py`, `test_model_evaluation_ui.py` |
 | 서울 Q04 고정 표본 | `training/q04.py`, `training/q04_scoring.py`, `training/q04_sharing.py`, `ui/q04.py` | 정각 재고와 T01 실측 키의 독립성, 월 경계, 기준판 교체, 파일 변조, 모델별 예측률과 공통 점수, Drive 왕복·공유 제한·기존 결과 보존. `test_q04.py` |
 | 실행 이력·공유·재시도 | `flows/training_pipeline.py`, `flows/workflow_state.py`, `training/run_history.py`, `features/dataset_sharing.py` | 실패한 단계부터 재개하고 기존 결과를 보존하는지 확인. `test_training_workflow.py`, `test_dataset_sharing.py`, `test_study_sharing.py` |
 | 화면·탭 추가 | `ui/dashboard.py`에서 탭을 연결하고 해당 화면의 상태와 이벤트는 `ui/`의 개별 모듈에 둡니다. | 빈 목록, 실행 중 중복 클릭, 실패 후 재시도, 새로고침을 확인. `test_training_settings_ui.py`, `test_simulation_workspace.py` 참고 |
@@ -341,7 +341,7 @@ Drive에만 있는 보정본과 보완본은 `--immutable`로 게시한 경로�
 - 기준별 60분 재고 MAE·RMSE·편향과 개선율은 `metrics.json`과 MLflow에 기록합니다. 개선율은 `100 × (기준 MAE − 모델 MAE) / 기준 MAE`이며 기준 MAE가 0이면 산출 불가입니다. 평가 대상 정각·대여소 수, 양쪽 실측 확보 수와 확보율, 비교에 사용한 공통 표본 수를 기록합니다. 시간대별 MAE와 표본 수는 전체 비교 결과와 함께 보관합니다.
 - 모델과 설정 선택에 쓴 과거 검증 기간, 선택 후 성능을 확인하는 이후 과거 테스트 기간, 실시간 평가를 구분합니다. 실시간 평가에서는 예측값과 생성 시각을 먼저 저장한 뒤 실측을 결합합니다. 정각 재고로는 60분 뒤 정각 상태를 평가합니다. 30분 실측 오차와 구간 중 고갈·포화 평가는 해당 시점의 관측이 확보된 기간에 적용합니다.
 - 부족·포화 기준을 확정하면 판정 기준 버전, 5단계 Macro-F1, 매우 부족·매우 포화 각각의 정밀도·재현율·표본 수를 함께 기록합니다. 마일리지 효과는 후보 선정·제안·참여·재고 변화와 비교 대상을 관측한 운영 평가에서 다룹니다.
-- 워크플로우 상태 변경은 `WorkflowRecord`의 잠금 안에서 갱신하고, 정지 요청은 처리 경계에서 확인합니다. `stopping`은 실행 중인 상태입니다. 실제 종료 처리는 `execute_workflow`에서 수행합니다. 평가 방식을 변경하면 `MonthlyCheckpoint.identity`의 버전과 입력 범위를 확인하고 `tests/test_workflow_stop.py`, `tests/test_model_c_metrics.py`에서 재개 결과를 검증합니다.
+- 워크플로우 상태 변경은 `WorkflowRecord`의 잠금 안에서 갱신하고, 정지 요청은 처리 경계에서 확인합니다. `stopping`은 실행 중인 상태입니다. 실제 종료 처리는 `execute_workflow`에서 수행합니다. 대여·반납 누적 통계 구조가 달라지면 `MonthlyCheckpoint.identity`의 `flow_statistics` 판본을 변경합니다. 순위용 `SELECTION_METRICS`와 표시용 `REPORT_METRICS`를 구분합니다. 평가 방식을 변경하면 버전과 입력 범위를 확인하고 `tests/test_workflow_stop.py`, `tests/test_model_c_metrics.py`에서 재개 결과를 검증합니다.
 
 - 이어 실행의 이전 체크포인트는 로컬 모델과 지표의 검증·게시가 성공한 뒤에만 정리합니다. 모델은 실행 ID와 `fit_identity`, 검증 파일은 실행 ID와 대상 월을 확인합니다. 링크·Junction·다른 실행의 파일은 건드리지 않으며 정리 실패는 경고로 남깁니다. Drive 게시 재시도에는 완성된 로컬 모델을 사용합니다.
 - 통합 워크플로우의 기록은 로컬 `data/workflows/`에 저장합니다. 정제·학습셋 생성·품질 확인은 월 단위로 실행하고 여러 학습 월을 한 모델 실행으로 묶습니다. 다시 실행할 때 입력과 출력 체크섬, 품질 기록, 모델에 기록된 데이터 ID를 확인합니다. 게시 실패는 동일 모델 ID로 재시도하며 완성된 공유 실행의 파일도 대조합니다.

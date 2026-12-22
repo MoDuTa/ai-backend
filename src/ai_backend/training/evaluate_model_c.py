@@ -493,6 +493,7 @@ def evaluate_saved_model(
                 "평가 월의 정답 기준이 다르거나 확인되지 않아 전체 타깃 종합 점수를 계산할 수 없습니다."
             )
             scores["selection_score"] = None
+            scores.pop("pooled_flows", None)
             for row in (
                 scores["target_averages"]["overall"],
                 *scores["target_averages"]["monthly"].values(),

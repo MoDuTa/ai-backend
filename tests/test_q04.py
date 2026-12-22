@@ -127,7 +127,10 @@ def saved_run(tmp_path, profile, partial):
         num_boost_round=1,
     )
     for name in files.values():
-        model.save_model(str(folder / name))
+        # Windows 한글 경로에서도 실제 모델 저장과 같은 UTF-8 형식을 사용한다.
+        (folder / name).write_text(
+            model.model_to_string(), encoding="utf-8", newline="\n"
+        )
     dump(
         folder / "manifest.json",
         {

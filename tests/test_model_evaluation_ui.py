@@ -140,6 +140,7 @@ def test_daejeon_policy_labels_and_comparison_notice():
             with user:
                 records.set_value(["B", "C"])
             await user.should_see("학습 가중치가 다릅니다")
+            await user.should_not_see("실측 재고")
             await user.should_not_see("평가 표본이 다를 수 있습니다")
 
     asyncio.run(interact())
@@ -172,6 +173,12 @@ def test_changing_comparison_metric_updates_scores_units_and_rank():
             ]
             await user.should_see("월별 MSE · 건²")
             assert table.rows[0][TARGETS[0]] == "4.000 · 3행"
+            assert set(choice.options) == {"mae", "mse", "rmse"}
+            for details in user.find(marker="flow-report").elements:
+                names = {col["name"] for col in details.columns}
+                assert {"mae", "mse", "rmse", "wape", "r2", "bias"} <= names
+                assert details.rows[1]["wape"] == "미계산"
+                assert details.rows[1]["candidates"] == "미기록"
 
     asyncio.run(interact())
 
@@ -225,7 +232,10 @@ def test_independent_evaluation_filters_months_and_runs_selected_metric(
         captured.append(
             (start, end, kwargs["evaluation_kind"], kwargs["selection_metric"])
         )
-        return {**report(1, 3), "evaluation_id": "eval-test"}
+        result = report(1, 3)
+        result["monthly"] = {start: result["overall"]}
+        result["evaluation_months"] = [start]
+        return {**result, "evaluation_id": "eval-test"}
 
     monkeypatch.setattr(model_validation, "evaluate_saved_model", evaluate)
 
@@ -383,3 +393,156 @@ def test_horizon_comparison_keeps_legacy_runs_out_of_extended_rankings():
             assert table.rows[1]["return_60_120"] == "—"
 
     asyncio.run(interact())
+
+
+def test_extended_report_round_trip_and_incomplete_period(tmp_path):
+    from ai_backend.ui.model_c_results import flow_rows
+
+    scores = report(2, 5)
+    path = tmp_path / "metrics.json"
+    for row in (scores["overall"], scores["monthly"]["2024-03"]):
+        row[TARGETS[0]].update(wape=150, r2=-2, bias=-1, candidate_samples=4)
+    scores.update(evaluation_months=["2024-03", "2024-04"], inventory_included=False)
+    path.write_text(json.dumps(scores), encoding="utf8")
+    saved = read_report(path, scores["profile"])
+    assert "inventory_60" not in saved["overall"]
+    assert saved["selection_score"] is None
+    assert "부분 결과" in saved["selection_unavailable_reason"]
+    assert not comparable_flow_scores({"A": saved, "B": scores}, "mae")[0]
+    for month in (None, "2024-03"):
+        first = flow_rows(saved, month)[0]
+        assert first["wape"] == "150.0000"
+        assert first["bias"] == "-1.0000"
+        assert first["r2"] == "-2.0000"
+        assert first["coverage"] == "75.0%"
+    for key, invalid in (
+        ("r2", 1.1),
+        ("bias", float("inf")),
+        ("wape", -1),
+        ("candidate_samples", 2),
+    ):
+        bad = deepcopy(scores)
+        bad["overall"][TARGETS[0]][key] = invalid
+        path.write_text(json.dumps(bad), encoding="utf8")
+        assert read_report(path, scores["profile"]) is None
+
+
+def test_inventory_completion_is_specific_to_duration_and_month():
+    from ai_backend.ui.model_c_results import evaluation_summary, inventory_status
+
+    scores = report(1, 2)
+    scores.update(evaluation_months=["2024-03"], inventory_included=True)
+    assert "재고 실측 부족" in evaluation_summary(scores)
+    assert evaluation_summary(dict(scores, inventory_notes=["offline"])) == "부분 평가"
+    scores.update(
+        evaluation_months=["2024-03", "2024-04", "2024-05"],
+        inventory_comparison={
+            "monthly": {
+                "2024-03": {"candidate_samples": 4, "observed_samples": 3},
+                "2024-04": {"candidate_samples": 6, "observed_samples": 0},
+            },
+            "failures": {"2024-04": "stock"},
+        },
+    )
+    status = inventory_status(scores, 60)
+    assert "부분 평가" in status and "실측 평가 월 2024-03" in status
+    assert "2024-04 실측 조회 실패" in status and "2024-05 기록 누락" in status
+    assert "미기록" in inventory_status(scores, 120)
+    assert "제외" in inventory_status(dict(scores, inventory_included=False), 60)
+
+
+def test_mismatched_saved_period_and_totals_cannot_look_complete(tmp_path):
+    from ai_backend.ui.model_c_results import flow_status
+
+    path = tmp_path / "metrics.json"
+    path.with_name("manifest.json").write_text(
+        json.dumps({"evaluation_months": ["2024-03"]}), encoding="utf8"
+    )
+    scores = report(1, 2)
+    scores["evaluation_months"] = ["2024-03", "2024-04"]
+    path.write_text(json.dumps(scores), encoding="utf8")
+    saved = read_report(path, scores["profile"])
+    status, detail = flow_status(saved)
+    assert status == "부분 평가" and "2024-04" in detail
+    assert saved["selection_score"] is None
+
+    scores["evaluation_months"] = ["2024-03"]
+    for key in ("samples", "candidate_samples"):
+        scores["overall"][TARGETS[0]][key] = 4
+        scores["monthly"]["2024-03"][TARGETS[0]][key] = 3
+        path.write_text(json.dumps(scores), encoding="utf8")
+        saved = read_report(path, scores["profile"])
+        assert saved["selection_score"] is None
+        assert flow_status(saved)[0] == "부분 평가"
+        scores["overall"][TARGETS[0]][key] = 3
+
+
+def test_report_identity_checks_allow_legacy_and_distinguish_evaluation_id(tmp_path):
+    path = tmp_path / "metrics.json"
+    scores = report(1, 2)
+    manifest = {
+        "run_id": "eval-1",
+        "model_run_id": "run-1",
+        "profile": scores["profile"],
+        "target_basis": scores["target_basis"],
+        "max_minutes": 60,
+    }
+    path.with_name("manifest.json").write_text(json.dumps(manifest), encoding="utf8")
+    path.write_text(json.dumps(scores), encoding="utf8")
+    assert read_report(path, scores["profile"])
+    scores.update(run_id="run-1", evaluation_id="eval-1")
+    path.write_text(json.dumps(scores), encoding="utf8")
+    assert read_report(path, scores["profile"])
+    for key, wrong in (
+        ("run_id", "run-2"),
+        ("evaluation_id", "eval-2"),
+        ("profile", "another"),
+        ("target_basis", "another"),
+        ("max_minutes", 30),
+    ):
+        path.write_text(json.dumps({**scores, key: wrong}), encoding="utf8")
+        assert read_report(path, scores["profile"]) is None
+
+
+def test_unknown_candidates_do_not_erase_observed_stock_month():
+    from ai_backend.ui.model_c_results import inventory_status
+
+    scores = report(1, 2)
+    scores["evaluation_months"] = ["2024-03"]
+    scores["monthly"]["2024-03"]["inventory_60"] = {"samples": 3}
+    scores["inventory_comparison"] = {
+        "monthly": {"2024-03": {"candidate_samples": None, "observed_samples": 3}}
+    }
+    status = inventory_status(scores, 60)
+    assert "실측 평가 월 2024-03" in status and "후보 집계 미완료" in status
+
+
+def test_stock_months_must_match_aggregate_and_legacy_candidates_stay_unknown():
+    from ai_backend.training.inventory_benchmarks import InventoryScores
+    from ai_backend.training.model_catalog import read_inventory_comparison
+    from ai_backend.ui.model_c_results import inventory_status
+
+    stock = InventoryScores(candidates=4)
+    stock.model.samples = 3
+    row = stock.comparison()
+    old = deepcopy(row)
+    del old["candidate_samples"], old["observation_coverage_pct"]
+    comparison = read_inventory_comparison(
+        {
+            "history_days": 28,
+            "monthly": {"2024-03": old},
+            "overall": old,
+            "periods": dict.fromkeys(stock.periods, row),
+        }
+    )
+    assert comparison["overall"]["candidate_samples"] is None
+    assert comparison["overall"]["observation_coverage_pct"] is None
+    scores = report(1, 2)
+    scores.update(evaluation_months=["2024-03"], inventory_comparison=comparison)
+    for metrics in (scores["overall"], scores["monthly"]["2024-03"]):
+        metrics["inventory_60"] = {"samples": 3}
+    assert "후보 집계 미완료" in inventory_status(scores, 60)
+    comparison.update(overall=row, monthly={"2024-03": row})
+    assert inventory_status(scores, 60).startswith("완료")
+    scores["overall"]["inventory_60"]["samples"] = 4
+    assert "월별·전체 재고 표본 수 불일치" in inventory_status(scores, 60)

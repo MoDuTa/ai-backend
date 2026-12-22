@@ -18,7 +18,7 @@ from ai_backend.training.model_c_metrics import (
     rank_reports,
     target_average,
 )
-from ai_backend.training.model_catalog import EVALUATION_LABELS
+from ai_backend.training.model_catalog import EVALUATION_LABELS, flow_counts_match
 from ai_backend.training.prediction_horizons import (
     SUPPORTED_HORIZONS,
     PredictionHorizon,
@@ -181,6 +181,15 @@ def inventory_details(comparison: dict) -> None:
     ui.label(f"양쪽 정각 실측 {overall['observed_samples']:,}행 · {detail}").classes(
         "text-sm"
     )
+    with ui.expansion("월별 재고 실측과 공통 표본").classes("w-full"):
+        for month, row in sorted(comparison["monthly"].items()):
+            count = row["candidate_samples"]
+            candidates_text = "미확정" if count is None else f"{count:,}행"
+            coverage_text = formatted(row["observation_coverage_pct"], "%")
+            ui.label(
+                f"{month} · 실측 {row['observed_samples']:,}행 · 후보 {candidates_text}"
+                f" · 확보율 {coverage_text} · 공통 {row['samples']:,}행"
+            ).classes("text-sm")
     if not overall["samples"]:
         ui.label(
             "양쪽 정각 실측과 평소 이용량이 모두 있는 공통 표본이 없습니다."
@@ -294,6 +303,11 @@ def comparable_flow_scores(
         if (
             not isinstance(context.get("region"), str)
             or not REGION_ID.fullmatch(context["region"])
+            or report.get("region", context["region"]) != context["region"]
+            or (
+                report.get("evaluation_months")
+                and set(report["evaluation_months"]) != monthly.keys()
+            )
             or context.get("profile") != report.get("profile")
             or not report.get("profile")
             or report.get("target_basis") not in TARGET_BASIS_LABELS
@@ -317,10 +331,7 @@ def comparable_flow_scores(
             tuple(monthly[month][target]["samples"] for target in targets)
             for month in sorted(monthly)
         )
-        if any(
-            sum(row[index] for row in counts) != report["overall"][target]["samples"]
-            for index, target in enumerate(targets)
-        ):
+        if not flow_counts_match(report):
             return (
                 [],
                 "월별·전체 표본 수가 일치하지 않는 기록이 있어 개별 점수만 표시합니다.",
@@ -438,6 +449,216 @@ def tuning_improvement_panel(selected: dict[str, dict], metric: str) -> None:
             )
     if reason:
         ui.label(reason).classes("subtle")
+
+
+REPORT_METRICS = {
+    "mae": "MAE (건)",
+    "mse": "MSE (건²)",
+    "rmse": "RMSE (건)",
+    "wape": "WAPE (%)",
+    "r2": "R²",
+    "bias": "Bias (건)",
+}
+
+
+def flow_rows(report: dict, month: str | None = None) -> list[dict]:
+    horizon = PredictionHorizon(report.get("max_minutes", 60))
+    scores = report["monthly"][month] if month else report["overall"]
+    labels = horizon.model_labels
+    for _, minutes in horizon.intervals[1:]:
+        for mode, name in (("rental", "대여"), ("return", "반납")):
+            labels[f"{mode}_0_{minutes}"] = f"0~{minutes}분 누적 {name}"
+    if not month and not report.get("selection_unavailable_reason"):
+        labels = {"pooled_flows": "구간 전체 표본", **labels}
+    rows = []
+    for key, label in labels.items():
+        row = report.get(key, {}) if key == "pooled_flows" else scores.get(key, {})
+        count, candidates = row.get("samples"), row.get("candidate_samples")
+        rows.append(
+            {
+                "id": f"{month}-{key}",
+                "target": f"{month} · {label}" if month else label,
+                "samples": f"{count:,}" if count is not None else "미기록",
+                "candidates": f"{candidates:,}" if candidates is not None else "미기록",
+                "coverage": f"{100 * count / candidates:.1f}%" if candidates else "—",
+                **{
+                    name: f"{row[name]:.4f}"
+                    if row.get(name) is not None
+                    else "산출 불가"
+                    if name in row
+                    else "미계산"
+                    for name in REPORT_METRICS
+                },
+            }
+        )
+    return rows
+
+
+def inventory_status(report: dict, minutes: int) -> str:
+    if report.get("inventory_included") is False:
+        return "설정으로 제외"
+    comparison = report.get(
+        "inventory_comparison" if minutes == 60 else "inventory_comparison_120"
+    )
+    if not comparison:
+        return "완료 여부 미기록"
+    months = report.get("evaluation_months") or sorted(report["monthly"])
+    failures = comparison.get("failures", {})
+    complete, issues = [], []
+    for month in months:
+        row = comparison["monthly"].get(month)
+        if failures.get(month) == "stock":
+            issues.append(f"{month} 실측 조회 실패")
+        elif not row:
+            issues.append(f"{month} 기록 누락")
+        else:
+            if row["observed_samples"]:
+                complete.append(month)
+            elif row["candidate_samples"] == 0:
+                issues.append(f"{month} 후보 없음")
+            else:
+                issues.append(f"{month} 실측 부족")
+            if row["candidate_samples"] is None:
+                issues.append(f"{month} 후보 집계 미완료")
+            observed = report["monthly"].get(month, {}).get(f"inventory_{minutes}", {})
+            if observed.get("samples") != row["observed_samples"]:
+                issues.append(f"{month} 실측 표본 수 확인 필요")
+        if failures.get(month) == "history":
+            issues.append(f"{month} 과거 이용량 조회 실패")
+    if total := comparison.get("overall"):
+        rows = comparison["monthly"].values()
+        observed = report["overall"].get(f"inventory_{minutes}", {}).get("samples")
+        if (
+            total["observed_samples"] != observed
+            or sum(r["observed_samples"] for r in rows) != observed
+            or sum(r["samples"] for r in rows) != total["samples"]
+        ):
+            issues.append("월별·전체 재고 표본 수 불일치")
+        if total["candidate_samples"] is not None and (
+            any(r["candidate_samples"] is None for r in rows)
+            or sum(r["candidate_samples"] for r in rows) != total["candidate_samples"]
+        ):
+            issues.append("월별·전체 재고 후보 수 불일치")
+    if report.get("period_issue"):
+        issues.append(report["period_issue"])
+    if set(comparison["monthly"]) - set(months):
+        issues.append("요청 외 월 포함")
+    if (
+        report.get("inventory_notes")
+        and "failures" not in comparison
+        and "inventory_included" not in report
+    ):
+        issues.append("평가 입력 오류 기록 확인 필요")
+    if not months or not report.get("evaluation_months"):
+        issues.append("요청 기간 미기록")
+    if not issues:
+        status = "완료"
+    elif complete:
+        status = "부분 평가"
+    else:
+        status = "미완료"
+    return " · ".join(
+        [status, "실측 평가 월 " + (", ".join(complete) or "없음"), *issues]
+    )
+
+
+def flow_status(report: dict) -> tuple[str, str]:
+    requested = report.get("evaluation_months", [])
+    monthly = report["monthly"]
+    horizon = PredictionHorizon(report.get("max_minutes", 60))
+    missing = sorted(set(requested) - monthly.keys())
+    incomplete = [
+        month
+        for month, row in sorted(monthly.items())
+        if any(not row.get(t, {}).get("samples") for t in horizon.targets)
+    ]
+    status = "완료" if requested else "완료 여부 미확인"
+    inconsistent = not flow_counts_match(report)
+    if (
+        report.get("period_issue")
+        or missing
+        or incomplete
+        or inconsistent
+        or (requested and set(requested) != monthly.keys())
+    ):
+        status = "부분 평가"
+    return status, (
+        f"요청 월 {', '.join(requested) or '미기록'}"
+        f" · 처리 월 {', '.join(sorted(monthly)) or '없음'}"
+        + (f" · {report['period_issue']}" if report.get("period_issue") else "")
+        + (" · 월별·전체 표본 수 불일치" if inconsistent else "")
+        + (f" · 누락 {', '.join(missing)}" if missing else "")
+        + (f" · 구간별 유효 표본 부족 {', '.join(incomplete)}" if incomplete else "")
+    )
+
+
+def evaluation_summary(report: dict) -> str:
+    """Do not announce full completion when only some months have stock scores."""
+    status, _ = flow_status(report)
+    if status != "완료":
+        return status
+    if report.get("inventory_notes"):
+        return "부분 평가"
+    if report.get("inventory_included"):
+        horizon = PredictionHorizon(report.get("max_minutes", 60))
+        for minutes in horizon.inventory_minutes:
+            if any(
+                not row.get(f"inventory_{minutes}", {}).get("samples")
+                for row in report["monthly"].values()
+            ):
+                return "대여·반납 완료 · 재고 실측 부족"
+    return status
+
+
+def flow_details(report: dict, label: str) -> None:
+    monthly = report["monthly"]
+    horizon = PredictionHorizon(report.get("max_minutes", 60))
+    status, detail = flow_status(report)
+    kind = EVALUATION_LABELS.get(report.get("evaluation_kind"), "평가 구분 미기록")
+    selection = EVALUATION_METRICS.get(report.get("selection_metric"), "미기록")
+    ui.label(
+        f"{label} · {kind} · {horizon.max_minutes}분 · 저장된 선택 지표 {selection}"
+    ).classes("font-semibold break-all")
+    ui.label(f"대여·반납 {status} · {detail}").classes("text-sm")
+    if report.get("region") != DAEJEON:
+        if not horizon.inventory_minutes:
+            ui.label("30분 예측은 실측 재고 평가를 지원하지 않습니다.").classes(
+                "subtle"
+            )
+        for minutes in horizon.inventory_minutes:
+            ui.label(
+                f"실측 재고 {minutes}분 · {inventory_status(report, minutes)}"
+            ).classes("text-sm")
+    columns = {
+        "target": "평가 대상",
+        **REPORT_METRICS,
+        "samples": "유효",
+        "candidates": "후보",
+        "coverage": "확보율",
+    }
+
+    def table(rows, marker):
+        ui.table(
+            columns=[
+                {
+                    "name": k,
+                    "label": v,
+                    "field": k,
+                    "align": "left" if k == "target" else "right",
+                }
+                for k, v in columns.items()
+            ],
+            rows=rows,
+            row_key="id",
+            pagination=len(horizon.flow_metrics) + int(marker == "flow-report"),
+        ).props("flat bordered dense").classes("w-full").mark(marker)
+
+    table(flow_rows(report), "flow-report")
+    with ui.expansion("월별 대여·반납 지표와 표본").classes("w-full"):
+        table(
+            [row for month in sorted(monthly) for row in flow_rows(report, month)],
+            "monthly-flow-report",
+        )
 
 
 def flow_score_table(
@@ -577,7 +798,13 @@ def comparison_panel(
         )
         with ui.row().classes("w-full items-center justify-between gap-2"):
             choices = {"rental": "대여량", "return": "반납량"}
-            if all(report.get("region") != DAEJEON for report in reports.values()):
+            if (
+                maximum >= 60
+                and all(report.get("region") != DAEJEON for report in reports.values())
+                and any(
+                    r.get("inventory_included") is not False for r in reports.values()
+                )
+            ):
                 choices["inventory"] = "실측 재고"
             metric = ui.toggle(
                 choices,
@@ -610,6 +837,19 @@ def comparison_panel(
             with score_table:
                 comparisons = {key: reports[key] for key in selected}
                 flow_score_table(comparisons, labels, score_metric.value)
+                if comparisons:
+                    ui.label("대여·반납 전체 지표").classes("font-semibold")
+                    ui.label(
+                        "학습 목적함수는 모델 설정을 따릅니다. 모델과 Optuna는 선택 지표로 평가하며, "
+                        "화면의 비교 지표는 순위와 차트에 적용됩니다. "
+                        "R²는 높을수록, Bias는 0에 가까울수록 좋습니다(양수 과대·음수 과소). 나머지는 낮을수록 좋습니다."
+                    ).classes("subtle")
+                    ui.label(
+                        "후보는 구간 정답이 하나 이상 유효한 행입니다. 구간 전체 표본은 행과 타깃의 쌍을 합산하며 누적 구간은 제외합니다. "
+                        "미계산 지표는 저장 모델을 재평가하세요."
+                    ).classes("subtle")
+                    for run, report in comparisons.items():
+                        flow_details(report, labels[run])
                 tuning_improvement_panel(comparisons, score_metric.value)
                 parameter_panel(comparisons, labels, models)
                 for run, report in comparisons.items():
@@ -678,6 +918,14 @@ def comparison_panel(
             with overall:
                 for run in selected:
                     report = reports[run]
+                    if (
+                        mode == "inventory"
+                        and report.get("inventory_included") is False
+                    ):
+                        ui.label(f"{labels[run]} · 재고 평가 설정으로 제외").classes(
+                            "subtle"
+                        )
+                        continue
                     if key not in report["overall"]:
                         ui.label(f"{labels[run]} · {minutes}분 평가 기록 없음").classes(
                             "subtle"
@@ -699,8 +947,10 @@ def comparison_panel(
                             else "평가 가능한 관측 없음"
                         )
                     )
-                    if mode == "inventory" and value is not None:
-                        text = f"전체 실측 표본 MAE {text}"
+                    if mode == "inventory":
+                        if value is not None:
+                            text = f"실측 표본 MAE {text}"
+                        text = f"{text} · {inventory_status(report, minutes)}"
                     ui.label(f"{labels[run]} · {text}").classes(
                         "font-semibold break-words"
                     )

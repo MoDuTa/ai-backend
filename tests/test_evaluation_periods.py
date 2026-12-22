@@ -190,7 +190,9 @@ def test_independent_test_records_only_future_data_as_test_input(
     assert export["params"]["model_validation_months"] == "2024-02"
     assert export["params"]["selection_metric"] == "rmse"
     assert "validation_months" not in export["params"]
-    assert "test/rental_0_30/mae" in export["metrics"]
+    for key in ("mae", "wape", "r2", "bias", "candidate_samples"):
+        assert f"test/rental_0_30/{key}" in export["metrics"]
+        assert f"test/pooled_flows/{key}" in export["metrics"]
     assert "validation/rental_0_30/mae" not in export["metrics"]
 
     # A changed tuning history must not allow the selected model to test on a reused month.
@@ -251,6 +253,7 @@ def test_independent_test_requires_one_known_matching_target_basis(
         assert report["overall"]["rental_0_30"]["mae"] is not None
         assert report["selection_score"] is None
         assert report["selection_unavailable_reason"]
+        assert "pooled_flows" not in report
         assert set(report["target_averages"]["overall"].values()) == {None}
 
     assert model.manifest["target_basis"] == RECORDED_TARGET_BASIS
