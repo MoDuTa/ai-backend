@@ -121,6 +121,34 @@ def test_first_workflow_pins_after_quality(monthly, tmp_path):
         replace(stored, pinned_datasets={"2025-06": "다른 ID"}).coverage()
 
 
+def test_private_month_keeps_workflow_and_model_local(monthly, tmp_path, monkeypatch):
+    import json
+
+    from ai_backend.flows import training_pipeline
+
+    plan = with_weather(monthly)
+    plan.generate("2025-06")
+    path = plan.folder("2025-06") / "manifest.json"
+    info = json.loads(path.read_bytes())
+    path.write_text(json.dumps({**info, "local_only": True}), encoding="utf8")
+    request = replace(
+        request_for(tmp_path), unified_revision=1, training_features=("month",)
+    )
+    job = create_workflow(tmp_path / "jobs", request)
+
+    def unexpected_publish(*args, **kwargs):
+        raise AssertionError("로컬 전용 모델 게시 시도")
+
+    monkeypatch.setattr(training_pipeline, "publish_run", unexpected_publish)
+    with prefect_test_harness():
+        result = Path(execute_workflow(job))
+    steps = job.read()["steps"]
+    assert "로컬 전용" in steps["share:2025-06"]["message"]
+    assert "로컬 전용" not in steps["share:2025-07"]["message"]
+    assert result == request.model_root / job.model_id
+    assert read_model_run(result, "로컬").manifest["local_only"] is True
+
+
 def test_repair_keeps_recorded_bundle_when_estimates_become_available(tmp_path):
     from test_target_bundle import fixed_files, seoul_plan
 

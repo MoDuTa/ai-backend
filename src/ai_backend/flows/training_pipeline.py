@@ -40,6 +40,7 @@ from ai_backend.features.regions import (
     regional_output,
 )
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
+from ai_backend.features.sharing_policy import dataset_local_only, run_local_only
 from ai_backend.flows.feature_experiments import (
     FEATURE_MODES,
     enqueue_feature_experiments,
@@ -346,6 +347,11 @@ def share_month(
     def work() -> tuple[bool, str]:
         if "elevation" in request.features:
             return False, "대여소 고도 포함 · 로컬 전용"
+        if request.unified_revision is not None:
+            folder = month_folder(request, month)
+            manifest = read_report(folder / "manifest.json", preserve_io=True)
+            if dataset_local_only(folder, manifest):
+                return False, "공통 학습셋 로컬 전용 · Drive 공유 제외"
         return False, str(request.monthly.publish(month, dataset_id))
 
     run_stage(job, f"share:{month}", work)
@@ -735,7 +741,7 @@ def validate_and_publish(
                         raise ValueError(
                             f"MLflow에 기록된 검증 지표가 저장된 결과에 없습니다. {metric_name}"
                         )
-        if "elevation" in request.features:
+        if "elevation" in request.features or run_local_only(run.manifest):
             return False, str(folder)
         job.begin_publish()
         return False, str(publish_run(folder, Path(request.drive)))
