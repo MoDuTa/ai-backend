@@ -18,7 +18,7 @@ from ai_backend.features.regions import (
     regional_output,
     training_region,
 )
-from ai_backend.flows.queue_stop import queue_database
+from ai_backend.flows.queue_stop import queue_database, queue_table
 from ai_backend.flows.workflow_state import (
     DEFAULT_WORKFLOWS_DIR,
     WorkflowRecord,
@@ -29,7 +29,7 @@ from ai_backend.preprocessing.output_lock import output_lock
 from ai_backend.training.run_history import redact_user_home
 
 _SCHEMA = """
-CREATE TABLE queue (
+CREATE TABLE queue_entries (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     region TEXT NOT NULL,
     workflow_id TEXT NOT NULL,
@@ -76,6 +76,7 @@ def check_execution_order(job: WorkflowRecord, region: str) -> int | None:
         return None
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("BEGIN")
             # 기존 DB로 단독 실행할 때는 아직 등록 기록 테이블이 없을 수 있다.
             if db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_groups'"
@@ -86,7 +87,7 @@ def check_execution_order(job: WorkflowRecord, region: str) -> int | None:
                 if pending and job.id in json.loads(pending[0]):
                     raise ValueError("실험 그룹 등록이 중단됐습니다. 대기열을 다시 여세요.")
             active = db.execute(
-                "SELECT id, status FROM queue WHERE experiment_id=? "
+                f"SELECT id, status FROM {queue_table(db)} WHERE experiment_id=? "
                 "AND status IN ('queued', 'running')",
                 (job.experiment_id,),
             ).fetchone()
@@ -180,21 +181,32 @@ class WorkflowQueue:
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = artifact_path(self.root, "queue.sqlite3")
         self._lock = artifact_path(self.root, ".queue.lock")
-        with self._transaction() as db:
+        with ExitStack() as migration, self._transaction() as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
                 db.execute(_SCHEMA)
                 db.execute(
-                    "CREATE UNIQUE INDEX active_experiment ON queue(experiment_id) "
+                    "CREATE UNIQUE INDEX active_experiment ON queue_entries(experiment_id) "
                     "WHERE status IN ('queued', 'running')"
                 )
                 db.execute(
-                    "CREATE UNIQUE INDEX single_runner ON queue(status) WHERE status='running'"
+                    "CREATE UNIQUE INDEX single_runner ON queue_entries(status) WHERE status='running'"
                 )
-                db.execute("CREATE INDEX fifo ON queue(status, id)")
-                db.execute("PRAGMA user_version = 1")
-            elif version != 1:
+                db.execute("CREATE INDEX fifo ON queue_entries(status, id)")
+            elif version == 1:
+                # 구버전의 단독 실행은 user_version을 보지 않고 queue를 직접 읽는다.
+                # 테이블도 함께 전환해야 미등록 회차를 단독 실행으로 오인하지 않는다.
+                try:
+                    migration.enter_context(output_lock(self._lock))
+                except FileExistsError as exc:
+                    raise BlockingIOError(
+                        "기존 대기열 실행을 마친 뒤 새 버전으로 다시 여세요."
+                    ) from exc
+                db.execute("ALTER TABLE queue RENAME TO queue_entries")
+            elif version != 2:
                 raise ValueError(f"지원하지 않는 대기열 DB 버전입니다. {version}")
+            if version != 2:
+                db.execute("PRAGMA user_version = 2")
 
             # 기존 미처리 실패를 보존한다. 정지 요청 후 실패한 건은 두 조건에 모두 해당한다.
             db.execute("CREATE TABLE IF NOT EXISTS recovered_failures (id INTEGER PRIMARY KEY)")
@@ -231,7 +243,7 @@ class WorkflowQueue:
             training_region(region)
         with self._transaction(write=False) as db:
             rows = db.execute(
-                "SELECT * FROM queue WHERE (? IS NULL OR region=?) "
+                "SELECT * FROM queue_entries WHERE (? IS NULL OR region=?) "
                 "AND (? IS NULL OR group_id=?) AND (? IS NULL OR status=?) ORDER BY id",
                 (region, region, group_id, group_id, status, status),
             )
@@ -244,10 +256,10 @@ class WorkflowQueue:
                 """WITH groups AS (
                     SELECT group_id, COUNT(DISTINCT workflow_id) AS total,
                            MIN(id) AS first_id, MAX(id) AS last_id
-                    FROM queue WHERE region=? GROUP BY group_id
+                    FROM queue_entries WHERE region=? GROUP BY group_id
                     HAVING COUNT(DISTINCT workflow_id)>1
                 )
-                SELECT groups.*, queue.title FROM groups JOIN queue ON queue.id=first_id
+                SELECT groups.*, queue_entries.title FROM groups JOIN queue_entries ON queue_entries.id=first_id
                 ORDER BY last_id DESC""",
                 (training_region(region),),
             )
@@ -260,9 +272,9 @@ class WorkflowQueue:
         """모든 대기·실행 건과 최근 종료 8건만 가벼운 화면 목록으로 읽는다."""
         with self._transaction(write=False) as db:
             rows = db.execute(
-                """SELECT * FROM queue
+                """SELECT * FROM queue_entries
                 WHERE status IN ('queued','running') OR id IN (
-                    SELECT id FROM queue WHERE status NOT IN ('queued','running')
+                    SELECT id FROM queue_entries WHERE status NOT IN ('queued','running')
                     ORDER BY finished_at DESC, id DESC LIMIT 8
                 )
                 ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
@@ -276,7 +288,7 @@ class WorkflowQueue:
         # 다음 실험의 Drive 입력 검증과 실패 처리는 실제 실행 차례에 맡긴다.
         with self._transaction(write=False) as db:
             rows = db.execute(
-                "SELECT region, workflow_id, input_digest, status FROM queue "
+                "SELECT region, workflow_id, input_digest, status FROM queue_entries "
                 "WHERE status IN ('running', 'queued') ORDER BY id LIMIT 64"
             ).fetchall()
         if not rows or rows[0]["status"] != "running":
@@ -498,7 +510,7 @@ class WorkflowQueue:
         with self._transaction() as db:
             for fields in values:
                 row = db.execute(
-                    "INSERT INTO queue (region,workflow_id,experiment_id,group_id,title,"
+                    "INSERT INTO queue_entries (region,workflow_id,experiment_id,group_id,title,"
                     "operator_id,algorithm,input_digest,queued_attempt,status,queued_at) "
                     "VALUES (?,?,?,?,?,?,?,?,?,'queued',?) ON CONFLICT DO NOTHING RETURNING *",
                     (*fields, now().isoformat()),
@@ -524,7 +536,7 @@ class WorkflowQueue:
         with self._transaction() as db:
             return (
                 db.execute(
-                    "UPDATE queue SET status='cancelled', finished_at=? "
+                    "UPDATE queue_entries SET status='cancelled', finished_at=? "
                     "WHERE id=? AND status='queued'",
                     (now().isoformat(), entry_id),
                 ).rowcount
@@ -534,7 +546,7 @@ class WorkflowQueue:
     def request_stop(self) -> bool:
         """현재 대기열이 시작한 차수에만 기존 워크플로우의 안전 정지를 요청한다."""
         with self._transaction(write=False) as db:
-            row = db.execute("SELECT * FROM queue WHERE status='running'").fetchone()
+            row = db.execute("SELECT * FROM queue_entries WHERE status='running'").fetchone()
         if row is None:
             return False
         entry = QueueEntry(**row)
@@ -550,7 +562,7 @@ class WorkflowQueue:
     ) -> None:
         with self._transaction() as db:
             db.execute(
-                "UPDATE queue SET status=?, finished_at=?, message=? "
+                "UPDATE queue_entries SET status=?, finished_at=?, message=? "
                 "WHERE id=? AND status='running'",
                 (
                     status,
@@ -610,7 +622,7 @@ class WorkflowQueue:
     def _recover_running(self) -> None:
         # 실행 중인 행은 최대 하나다. 매번 누적 이력 전체를 조회하지 않는다.
         with self._transaction(write=False) as db:
-            row = db.execute("SELECT * FROM queue WHERE status='running'").fetchone()
+            row = db.execute("SELECT * FROM queue_entries WHERE status='running'").fetchone()
         if row:
             self._reconcile(QueueEntry(**row))
 
@@ -623,7 +635,7 @@ class WorkflowQueue:
                 """SELECT id, workflow_id, status, message,
                           id IN (SELECT id FROM recovered_stops) AS stop_requested,
                           id IN (SELECT id FROM fail_fast) AS fail_fast
-                   FROM queue WHERE id=COALESCE(
+                   FROM queue_entries WHERE id=COALESCE(
                        (SELECT MIN(id) FROM recovered_stops),
                        (SELECT MIN(id) FROM recovered_failures
                         WHERE (id>? AND ?) OR id IN (SELECT id FROM fail_fast))
@@ -650,8 +662,8 @@ class WorkflowQueue:
     def _take(self, stop_on_error: bool) -> QueueEntry | None:
         with self._transaction() as db:
             row = db.execute(
-                "UPDATE queue SET status='running', started_at=? WHERE id="
-                "(SELECT id FROM queue WHERE status='queued' ORDER BY id LIMIT 1) "
+                "UPDATE queue_entries SET status='running', started_at=? WHERE id="
+                "(SELECT id FROM queue_entries WHERE status='queued' ORDER BY id LIMIT 1) "
                 "RETURNING *",
                 (now().isoformat(),),
             ).fetchone()

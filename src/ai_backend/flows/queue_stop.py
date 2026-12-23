@@ -20,6 +20,16 @@ def queue_database(root: Path, region: str) -> Path:
     return artifact_path(base, "queue.sqlite3")
 
 
+def queue_table(db: sqlite3.Connection) -> str:
+    """대기열을 열기 전 단독 실행과 정지 요청은 기존 DB를 변경하지 않는다."""
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == 1:
+        return "queue"
+    if version == 2:
+        return "queue_entries"
+    raise ValueError(f"지원하지 않는 대기열 DB 버전입니다. {version}")
+
+
 def record_stop(root: Path, data: dict, expected_id: int | None) -> bool:
     """상태 잠금 안에서 실행 차수와 등록 번호를 확인하고 JSON보다 먼저 커밋한다."""
     entry_id = data.get("queue_entry_id")
@@ -38,7 +48,7 @@ def record_stop(root: Path, data: dict, expected_id: int | None) -> bool:
         with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True)) as db, db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT id, queued_attempt FROM queue "
+                f"SELECT id, queued_attempt FROM {queue_table(db)} "
                 "WHERE workflow_id=? AND region=? AND status='running'",
                 (data["id"], region),
             ).fetchone()

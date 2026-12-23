@@ -87,8 +87,10 @@ def test_policy_and_missing_features(common, tmp_path):
 
 @pytest.mark.parametrize(("region", "moved"), [("seoul", 1), ("daejeon", 3)])
 def test_group_recovers_after_process_exit(common, tmp_path, region, moved):
+    import sqlite3
     import subprocess
     import sys
+    from contextlib import closing
 
     from ai_backend.flows.workflow_queue import check_execution_order
 
@@ -134,6 +136,16 @@ queue.enqueue_many(jobs, staging=stage)
     assert not queue.entries()
     with pytest.raises(ValueError, match="등록이 중단"):
         check_execution_order(jobs[0], region)
+    # 구버전은 버전 검사 없이 이 쿼리를 실행한다. 빈 결과를 주면 단독 실행된다.
+    with (
+        closing(sqlite3.connect(queue.path.as_uri() + "?mode=ro", uri=True)) as db,
+        pytest.raises(sqlite3.OperationalError, match="no such table"),
+    ):
+        db.execute(
+            "SELECT id, status FROM queue WHERE experiment_id=? "
+            "AND status IN ('queued', 'running')", (jobs[0].experiment_id,)
+        )
+    assert jobs[0].read()["attempt"] == 0
     original = jobs[0].path.read_bytes()
     jobs[0].path.write_bytes(original + b" ")
     with pytest.raises(ValueError, match="명세가 변경"):
