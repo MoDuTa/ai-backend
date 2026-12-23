@@ -7,7 +7,7 @@ from datetime import datetime
 from hashlib import blake2b, sha256
 from types import MappingProxyType
 
-from ..contracts import CityBudget, Mileage, StationAction
+from ..contracts import CityBudget, StationAction
 from ..contracts.state import _count, _identifier
 from .events import EventKind, EventResult, Outcome, _check_time
 
@@ -17,10 +17,10 @@ DEFAULT_DAILY_BUDGET = 30_000  # 서울 학습·검증 실험 가정(P)
 def policy_points(action: StationAction | None, kind: EventKind) -> int:
     if action is None:
         return 0
-    if kind is EventKind.RENTAL and action.mileage is Mileage.RENTAL_100:
-        return 100
-    if kind is EventKind.RETURN and action.mileage is Mileage.RETURN_100:
-        return 100
+    if kind is EventKind.RENTAL:
+        return action.mileage.rental_points
+    if kind is EventKind.RETURN:
+        return action.mileage.return_points
     return 0
 
 

@@ -139,7 +139,7 @@ class MileageModel(StationPolicy):
 
 
 class JointModel(StationPolicy):
-    """모델 F는 지급 3종과 트럭 개입률 3종의 조합을 학습한다."""
+    """모델 F는 지급 5종과 트럭 개입률 3종의 조합을 학습한다."""
 
     space = ActionSpace.JOINT
 

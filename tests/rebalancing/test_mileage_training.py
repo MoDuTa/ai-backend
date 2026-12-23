@@ -132,6 +132,7 @@ def test_train_updates_actor_and_value_replays_seed_and_hands_off_trucks():
     assert torch.equal(state, torch.random.get_rng_state())
     assert logs == reports and [r.steps for r in reports] == [6, 4]
     assert sum(sum(r.actions) for r in reports) == 30
+    assert all(len(r.actions) == 5 for r in reports)
     assert all(0 <= r.clip_fraction <= 1 for r in reports)
     assert all(
         np.isfinite(
@@ -240,7 +241,7 @@ def test_f_trains_all_actions_independently_of_e_and_repeats_seed():
     assert isinstance(model, JointModel) and not model.training
     assert not torch.equal(initial.actor[-1].weight, model.actor[-1].weight)
     assert not torch.equal(initial.critic[-1].weight, model.critic[-1].weight)
-    assert all(len(r.actions) == 9 and sum(r.actions) == r.steps * 3 for r in reports)
+    assert all(len(r.actions) == 15 and sum(r.actions) == r.steps * 3 for r in reports)
     assert all(
         np.isfinite(
             [r.policy_loss, r.value_loss, r.joint_log_ratio_min, r.joint_log_ratio_max]
@@ -282,7 +283,7 @@ def test_f_critic_pools_each_active_center_once_and_ignores_padding():
     assert torch.isfinite(model.value(rows.features[:0], rows.centers[:0]))
 
 
-@pytest.mark.parametrize("choice", range(9))
+@pytest.mark.parametrize("choice", range(15))
 def test_f_uses_same_target_mask_for_sampling_and_inference(choice):
     snapshot = replace(CITY, stations=(A, B, replace(C, inventory=10)))
     env = environment(
@@ -305,6 +306,13 @@ def test_f_uses_same_target_mask_for_sampling_and_inference(choice):
     assert sample.actions[:2].tolist() == [choice, choice]
     assert sample.actions[2] % 3 == 0
     assert torch.isfinite(sample.old_log_probs).all()
+    with torch.no_grad():
+        current = (
+            model.log_probs(sample.rows).gather(1, sample.actions[:, None]).squeeze(1)
+        )
+    torch.testing.assert_close(
+        (current - sample.old_log_probs).exp(), torch.ones_like(current)
+    )
     if choice == 7:
         assert sample.truck_work.requested_delivery == 4
         assert sample.truck_work.requested_pickup == 4

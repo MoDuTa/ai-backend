@@ -44,7 +44,7 @@ class PPOSettings:
 @dataclass(frozen=True)
 class Update:
     steps: int
-    # 활성 지점의 행동 번호별 횟수. E는 3개, F는 9개다.
+    # 활성 지점의 행동 번호별 횟수. E는 5개, F는 15개다.
     actions: tuple[int, ...]
     seoul: RewardTerms
     policy_loss: float

@@ -85,6 +85,10 @@ def compare_replays(left, right, region=SEOUL):
     }
     if len(versions) > 1:
         raise ValueError("정책의 관측 판본이 다릅니다.")
+    if first.get("execution", {}).get("environment_version") != second.get(
+        "execution", {}
+    ).get("environment_version"):
+        raise ValueError("정책의 환경·행동 판본이 다릅니다.")
     from ..experiment_settings import Experiment
 
     if Experiment(**first.get("experiment", {})) != Experiment(

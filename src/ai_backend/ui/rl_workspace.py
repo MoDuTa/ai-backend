@@ -304,9 +304,9 @@ def rl_workspace(
             for field, value in zip(fields[1:], values[1:], strict=True):
                 field.set_value(value)
             policy_hint.set_text(
-                "대전은 E로 마일리지를 결정하고 10분마다 규칙으로 배차합니다."
+                "대전 비교용 E는 미지급, 대여 100·200P, 반납 100·200P 중 하나를 고르고 규칙으로 배차합니다."
                 if area.mileage_only
-                else "E는 마일리지를 결정하고 트럭 배차를 규칙에 맡깁니다. F는 트럭 개입률도 결정합니다."
+                else "E는 미지급, 대여 100·200P, 반납 100·200P 중 하나를 고르고 배차를 위임합니다. F는 트럭 개입률 0·50·100%를 조합한 15개 행동 중 하나를 고릅니다."
             )
             assumptions.set_text(area.assumptions)
             assumptions.set_visibility(bool(area.assumptions))
@@ -480,8 +480,8 @@ def rl_workspace(
                     *panel.controls.values(),
                 )
                 ui.label(
-                    "모든 센터가 일 예산을 공유합니다. 잔액이 100P 미만이면 새 지급 제안을 멈춥니다. "
-                    "기본 30,000P는 100P씩 300건을 지급할 수 있는 실험값입니다."
+                    "모든 센터가 일 예산을 공유합니다. 잔액이 100~199P이면 100P만 제안할 수 있고 "
+                    "100P 미만이면 지급 제안을 멈춥니다. 기본 30,000P는 실험값입니다."
                 ).classes("subtle")
                 ui.label(
                     "10분마다 결정 · 하루 144단계 · 288단계마다 저장 · 마지막 구간도 저장"

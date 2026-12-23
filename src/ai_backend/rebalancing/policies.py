@@ -46,6 +46,23 @@ def remaining_limits(observation: PolicyInput, key: str) -> tuple[int, int] | No
     return (lower, upper) if lower <= upper else None
 
 
+def rule_offer(
+    stock: float, lower: int, upper: int, capacity: int, max_offer: int
+) -> Mileage:
+    """P11 초기 심각도 기준. 30분 순재고 0대와 거치대 수를 양쪽 경계로 둔다."""
+    if max_offer < 100:
+        return Mileage.NONE
+    if stock <= 0:
+        return Mileage.RETURN_200 if max_offer >= 200 else Mileage.RETURN_100
+    if stock >= capacity:
+        return Mileage.RENTAL_200 if max_offer >= 200 else Mileage.RENTAL_100
+    if stock < lower:
+        return Mileage.RETURN_100
+    if stock > upper:
+        return Mileage.RENTAL_100
+    return Mileage.NONE
+
+
 class ForecastMileage:
     """현재 기준은 적용 가능 여부에만 쓰고 30분 뒤 위험을 독립적으로 판정한다."""
 
@@ -57,14 +74,27 @@ class ForecastMileage:
 
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
         actions = {}
-        for key, projection in observation.projections.items():
-            station = observation.snapshot.by_station[key]
+        max_offer = (
+            observation.budget.max_offer if observation.budget is not None else 200
+        )
+        for station in observation.snapshot.stations:
+            key = station.station_no
+            projection = observation.projections.get(key)
             if (
-                key not in observation.ranges
-                or not station.operating
+                not station.operating
                 or station.inventory is None
                 or not station.capacity
             ):
+                if self.audit is not None:
+                    self.audit["unavailable_station"] += 1
+                continue
+            if key not in observation.ranges or projection is None:
+                if self.audit is not None:
+                    self.audit[
+                        "missing_range"
+                        if key not in observation.ranges
+                        else "missing_projection"
+                    ] += 1
                 continue
             if self.audit is not None:
                 self.audit["eligible"] += 1
@@ -82,15 +112,9 @@ class ForecastMileage:
                 observation.safety_stock,
                 station.capacity - observation.spare_capacity,
             )
-            stock = projection.after_30m
-            if observation.budget is not None and not observation.budget.can_offer:
-                mileage = Mileage.NONE
-            elif stock <= 0 or stock < lower:
-                mileage = Mileage.RETURN_100
-            elif stock > upper:
-                mileage = Mileage.RENTAL_100
-            else:
-                mileage = Mileage.NONE
+            mileage = rule_offer(
+                projection.after_30m, lower, upper, station.capacity, max_offer
+            )
             actions[key] = StationAction(mileage)
             if self.audit is not None:
                 self.audit[mileage.value] += 1

@@ -112,7 +112,7 @@ class CitizenResponse:
             else self.quote(trip_id, kind, station, at, nominal)
         )
         if type(points) is not int or not 0 <= points <= nominal:
-            raise ValueError("표시 가능액은 0~100의 정수여야 합니다.")
+            raise ValueError(f"표시 가능액은 0~{nominal}의 정수여야 합니다.")
         return points
 
     def choose(

@@ -69,7 +69,7 @@ uv run --locked python -m ai_backend.rebalancing.benchmark `
 
 CLI는 A~C를 실행합니다. [비교 함수](../../src/ai_backend/rebalancing/evaluation/fleet.py)의 `compare_policies(day, average, supervised=predictor, centers=6, seed=42)`에 `DemandPredictor` 구현체를 주면 D도 실행합니다. 같은 초기 재고·운행·합성 권역을 쓰며 각 실행의 지급 원장과 차량은 독립적입니다. 예측기는 호출 간 이전 시나리오의 상태를 유지하지 않아야 합니다.
 
-[규칙 지급](../../src/ai_backend/rebalancing/policies.py)은 [안전 기준](../reinforcement/inventory-policy.md)에 따라 30분 예상 재고가 0 이하이거나 안전 재고 미만이면 반납 100P, 거치대 수에서 여유 공간을 뺀 값보다 크면 대여 100P입니다. 그 외에는 미지급입니다. 전망이나 기준이 없으면 해당 지점에 지급 정책을 발행하지 않습니다. 차량은 기존 FieldOps 규칙에 맡깁니다.
+[규칙 지급](../../src/ai_backend/rebalancing/policies.py)은 [안전 기준](../reinforcement/inventory-policy.md)에 따라 30분 예상 재고가 0 이하이면 반납 200P, 거치대 수 이상이면 대여 200P를 제안합니다. 그 사이에서는 안전 재고 미만이면 반납 100P, 거치대 수에서 여유 공간을 뺀 값보다 크면 대여 100P, 나머지는 미지급입니다. 전망이나 기준이 없으면 해당 지점에 지급 정책을 발행하지 않습니다. 차량은 기존 FieldOps 규칙에 맡깁니다.
 
 `engine.step().reward`의 `seoul`과 `by_center`에서 10분 단위 원지표를 얻고 `.score()`로 보상을 계산합니다. 하루 JSON은 `scenarios.C.reward.seoul` 같은 경로에 누적 원지표와 점수를 기록합니다. 점수는 0에 가까울수록 좋습니다.
 
@@ -97,7 +97,7 @@ CLI는 A~C를 실행합니다. [비교 함수](../../src/ai_backend/rebalancing/
 
 재고·기준·예측은 거치대 수로 나누고 최근 실적과 작업 잔량은 대수로 둡니다. 이웃 정보가 없으면 해당 지점의 값을 사용합니다. 차량 관측은 직전 확정 경로를 사용하며, 전체 경로를 확인한 경우에만 미기재 잔량을 0으로 봅니다. 공휴일은 `holidays`에 KST 날짜 목록으로 전달합니다. 기본값은 빈 목록입니다. 모든 센터의 `budget_remaining`은 도시 잔액을 일 예산으로 나눈 비율입니다. `budget_known`은 예산이 주어졌을 때 1입니다. 0P 또는 소진은 (0, 1), 예산 미제공은 (0, 0)입니다. 미래 반납이나 시민 성향·실제 수락 결과는 입력에 포함하지 않습니다.
 
-[행동](../../src/ai_backend/rebalancing/joint_policy.py)은 지점당 정수 한 개입니다. E는 미지급·대여 100P·반납 100P를 0·1·2로 선택하고 차량은 FieldOps에 맡깁니다. F는 `3 × 마일리지 번호 + 차량 번호`로 0~8 중 하나를 선택합니다. 차량 번호 0·1·2는 각각 개입률 0·50·100%입니다. 적정 재고와 같으면 0·3·6만 허용합니다. 개입 수량은 목표까지 차이에 비율을 곱해 올림하고, 배치 목표는 하한~적정, 수거 목표는 적정~상한으로 제한합니다.
+[행동](../../src/ai_backend/rebalancing/joint_policy.py)은 지점당 정수 한 개입니다. E는 미지급·대여 100P·대여 200P·반납 100P·반납 200P를 0~4로 선택하고 차량은 FieldOps에 맡깁니다. F는 `3 × 마일리지 번호 + 차량 번호`로 0~14 중 하나를 선택합니다. 차량 번호 0·1·2는 각각 개입률 0·50·100%입니다. 적정 재고와 같으면 0·3·6·9·12만 허용합니다. 개입 수량은 목표까지 차이에 비율을 곱해 올림하고, 배치 목표는 하한~적정, 수거 목표는 적정~상한으로 제한합니다.
 
 그날 없는 지점, 운영 중지, 필수 정보 누락은 `active=False`로 보존하며 `inactive_reason`으로 구분합니다. 이때 0만 허용하고 정책 결과에서 빼므로 별도의 차량 개입 지시를 보내지 않습니다. 수용량 0은 오류입니다. 다음 예시는 이미 생성한 엔진에서 허용된 행동과 ID 연결을 확인합니다.
 
@@ -109,11 +109,11 @@ from ai_backend.rebalancing.joint_policy import ActionSpace, BatchedPolicy
 obs = engine.observe()
 city = encode_observation(obs)
 space = ActionSpace.JOINT
-mask = space.masks(city)  # F는 9N, E는 3N
+mask = space.masks(city)  # F는 15N, E는 5N
 actions = space.decode(city, np.zeros(len(city.active), dtype=np.int64))
 
 # 예시 점수는 모두 동점이므로 각 지점의 가장 작은 허용 행동을 선택한다.
-policy = BatchedPolicy(lambda x: np.zeros((len(x), 9)), space=space, batch_size=128)
+policy = BatchedPolicy(lambda x: np.zeros((len(x), space.width)), space=space, batch_size=128)
 assert policy.decide(obs) == actions
 result = engine.step(actions)
 ```
@@ -184,7 +184,7 @@ env.close()
 
 [대시보드 실행 명령](../../AGENTS.md#강화학습-장치-선택)에서 CPU용 `rl` 또는 CUDA용 `rl-cuda`를 선택합니다. `train_mileage`, `train_joint`, `load_policy`, `load_recorded_policy`에는 `device="auto"`, `"cpu"`, `"cuda"`를 전달할 수 있습니다. Python 함수 기본값은 기존 실험을 위해 CPU로 유지하며, 화면에서 학습을 시작할 때는 자동 감지가 기본입니다.
 
-신경망과 PPO 손실은 선택한 장치에서 계산합니다. 환경과 행동 추첨·셔플은 CPU에 유지합니다. 저장한 단계의 `manifest.json`에서 `device`, `device_label`, `spec.torch`를 확인하세요. 기존 코드·입력·설정·스레드 수 검사를 통과하고 PyTorch 버전이 같으면 CPU와 CUDA 빌드를 바꿔 재개할 수 있습니다. 장치가 달라지면 수치 차이가 발생할 수 있습니다. 코드 버전이 바뀐 이전 실행은 정책을 읽어 평가할 수 있지만 학습은 새로 시작해야 합니다.
+신경망과 PPO 손실은 선택한 장치에서 계산합니다. 환경과 행동 추첨·셔플은 CPU에 유지합니다. 저장한 단계의 `manifest.json`에서 `device`, `device_label`, `spec.torch`를 확인하세요. 기존 코드·입력·설정·스레드 수 검사를 통과하고 PyTorch 버전이 같으면 CPU와 CUDA 빌드를 바꿔 재개할 수 있습니다. 장치가 달라지면 수치 차이가 발생할 수 있습니다. 코드가 바뀌었더라도 저장된 계약이 호환되면 평가할 수 있습니다. 구판 E 3개·F 9개 정책은 재개·추론할 수 없으며, 판본을 확인한 사건 기록만 재생합니다.
 
 ## 모델 E 학습
 
@@ -215,7 +215,7 @@ for _ in range(144):
 print(reports[-1].actions, engine.balance.total)
 ```
 
-- 매 10분마다 활성 지점의 38개 입력을 공통 정책망으로 처리합니다. 해당 지점과 같은 센터에 속한 활성 지점들의 평균 표현을 함께 사용합니다. 행동은 미지급·대여 100P·반납 100P 순서입니다. 학습 중에는 확률에 따라 표본을 뽑고 `model.decide()`는 허용 점수가 가장 높은 행동을 선택합니다.
+- 매 10분마다 활성 지점의 44개 입력을 공통 정책망으로 처리합니다. 해당 지점과 같은 센터에 속한 활성 지점들의 평균 표현을 함께 사용합니다. 행동은 미지급·대여 100P·대여 200P·반납 100P·반납 200P 순서입니다. 학습 중에는 확률에 따라 표본을 뽑고 `model.decide()`는 허용 점수가 가장 높은 행동을 선택합니다.
 - 학습 단위는 전역 10분입니다. 서울 전체의 이점 추정값을 사용하고 정책 손실은 지점별 확률비에 PPO 제한을 적용한 뒤 시각별로 평균합니다. 비활성 지점은 정책 손실에서 제외합니다. 행동이 없는 시각도 할인 보상과 가치 학습에 포함합니다.
 - `PPOSettings` 기본값은 288단계 수집, 묶음당 48시각, 5회 반복, 학습률 0.0003, 할인율 0.99, GAE 계수 0.95, 확률비 제한 폭 0.2입니다. `steps`가 수집 크기의 배수가 아니면 마지막 묶음은 남은 단계만 사용합니다.
 - `Update.actions`는 활성 지점의 선택 건수입니다. 실제 승인액과 첫 실패 등은 `Update.seoul`에서 확인합니다. `clip_fraction`은 지점별 확률비가 제한 범위를 벗어난 비율입니다. 전역 변화는 공동 로그 확률비의 최솟값과 최댓값으로 기록합니다.
@@ -246,7 +246,7 @@ work = TruckWork.total(TruckWork.from_result(engine.step()) for _ in range(144))
 print(work)
 ```
 
-행동 번호는 [공동 행동 계약](#가변-대여소-관측과-공동-행동)의 0~8입니다. 학습 중 허용된 행동을 표본 추출하고 추론 시 허용 점수 최댓값을 선택합니다. 정책망은 같은 센터의 활성 지점 정보를 공유합니다. 가치망은 활성 지점이 있는 센터마다 평균 관측을 입력받고 각 센터의 출력을 동일 가중치로 평균해 서울의 할인 보상을 추정합니다.
+행동 번호는 [공동 행동 계약](#가변-대여소-관측과-공동-행동)의 0~14입니다. 학습 중 허용된 행동을 표본 추출하고 추론 시 허용 점수 최댓값을 선택합니다. 정책망은 같은 센터의 활성 지점 정보를 공유합니다. 가치망은 활성 지점이 있는 센터마다 평균 관측을 입력받고 각 센터의 출력을 동일 가중치로 평균해 서울의 할인 보상을 추정합니다.
 
 `info["truck_work"]`는 한 시각, `Update.truck_work`는 한 번의 학습 수집 구간을 집계합니다. 정상 자전거의 배치와 수거를 대수로 구분합니다.
 

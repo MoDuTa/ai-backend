@@ -9,7 +9,7 @@ import numpy as np
 from .contracts import Mileage, PolicyInput, StationAction, TruckIntervention
 from .observations import CityObservation, SlotLayout, encode_observation
 
-MILEAGE = (Mileage.NONE, Mileage.RENTAL_100, Mileage.RETURN_100)
+MILEAGE = tuple(Mileage)
 INTERVENTIONS = (TruckIntervention.NONE, TruckIntervention.HALF, TruckIntervention.FULL)
 
 
@@ -28,15 +28,19 @@ class ActionSpace(StrEnum):
         return len(MILEAGE) * (len(INTERVENTIONS) if self is ActionSpace.JOINT else 1)
 
     def masks(self, city: CityObservation) -> np.ndarray:
-        """대여소 순서로 이어 붙인 3N 또는 9N개의 bool. 모든 행에서 0은 허용한다."""
+        """대여소 순서로 이어 붙인 5N 또는 15N개의 bool. 비활성의 0은 자리표시다."""
         mask = np.repeat(city.active[:, None], self.width, axis=1)
         if self is ActionSpace.JOINT:
-            mask[city.at_target] = np.arange(9) % 3 == 0
-        if not city.mileage_available:
-            # F의 0~2는 미지급과 트럭 개입률 세 가지의 조합이다.
-            mask[:, 3 if self is ActionSpace.JOINT else 1 :] = False
+            mask[city.at_target] &= np.arange(self.width) % len(INTERVENTIONS) == 0
+        if city.max_mileage < 200:
+            # 지급 방향만 제한한다. 같은 지급액에 속하는 트럭 선택은 함께 처리한다.
+            mask &= np.array([a.mileage.points <= city.max_mileage for a in self.table])
         mask[:, 0] = True
         return mask.ravel()
+
+    def action_id(self, action: StationAction) -> int:
+        """E의 배차 위임과 F의 명시적 0%를 서로 다른 계약으로 검사한다."""
+        return self.table.index(action)
 
     def decode(
         self, city: CityObservation, actions: Sequence[int] | np.ndarray

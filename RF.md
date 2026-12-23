@@ -1,5 +1,7 @@
 # 모두타 서울 재배치 강화학습 작업 기록
 
+**환경 개편 08** · [지급 5종과 공동 행동 15개](docs/reinforcement/inventory-policy.md#환경-개편-08)는 방향별 100·200P를 지원한다. E 2번과 F 6~8번의 의미가 변경되어 구판 정책은 새로 학습해야 한다.
+
 **환경 개편 07** · [재고 범위와 규칙 지급](docs/reinforcement/inventory-policy.md)에서 P11의 수요 중복, P12의 단축·만료와 P13의 거치율 경계를 검사했다. 기존 지급액 비교는 이전 규칙의 결과다.
 
 **환경 개편 06** · [모델 C 동적 추론과 P07 결과](docs/reinforcement/dynamic-inference.md)에 실적 갱신, 이웃 매핑 대조, 처리시간과 남은 검증을 기록했다.

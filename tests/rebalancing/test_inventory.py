@@ -99,7 +99,7 @@ def test_safety_thresholds_follow_engine_but_zero_stock_still_counts():
     ).observe()
     actions = ForecastMileage().decide(obs)
     assert actions["A"].mileage == Mileage.NONE
-    assert actions["B"].mileage == Mileage.RETURN_100
+    assert actions["B"].mileage == Mileage.RETURN_200
 
 
 def test_shortening_uses_same_forecast_and_refreshes_only_expired_station():

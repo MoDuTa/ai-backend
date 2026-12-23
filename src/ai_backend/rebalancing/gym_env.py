@@ -27,7 +27,7 @@ DAY_STEPS = timedelta(days=1) // STEP
 def policy_spec(layout: SlotLayout, space: ActionSpace) -> dict:
     """저장 시점과 추론 시점에 같은 입출력 계약을 사용한다."""
     return {
-        "version": 1,
+        "version": 2,
         "policy": space.value,
         "actions_per_station": space.width,
         "station_ids": list(layout.station_ids),
@@ -103,7 +103,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         return self._city
 
     def action_masks(self) -> np.ndarray:
-        """현재 관측과 같은 순서로 펼친 3N 또는 9N개의 허용 여부."""
+        """현재 관측과 같은 순서로 펼친 5N 또는 15N개의 허용 여부."""
         return self.space.masks(self.current)
 
     def _observe(self, engine: SimulationEngine) -> CityObservation:

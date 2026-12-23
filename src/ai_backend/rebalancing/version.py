@@ -10,10 +10,10 @@ DEVELOPMENT = "development"
 PURPOSES = (DEVELOPMENT, "main")
 
 # 같은 크기의 텐서라도 의미가 바뀌면 해당 판본을 올린다. 코드 전체의 해시는 재개 시 별도 검사한다.
-ENVIRONMENT_VERSION = "city-day-v2"
+ENVIRONMENT_VERSION = "city-day-v3"
 OBSERVATION_VERSION = "station-center-v2"
-ACTION_VERSION = "mileage-100-v1"
-MASK_VERSION = "active-target-budget-v1"
+ACTION_VERSION = "mileage-100-200-v2"
+MASK_VERSION = "active-target-budget-v2"
 REWARD_VERSION = "city-interval-v1"
 NORMALIZATION_VERSION = "training-calibration-v2"
 
@@ -51,7 +51,7 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
         "reward_version": REWARD_VERSION,
     }
     if kind == "rule":
-        return {**result, "policy_version": "forecast-safety-v2"}
+        return {**result, "policy_version": "forecast-five-level-v3"}
     if kind == "none":
         return {**result, "policy_version": "baseline-v1"}
     from .joint_policy import ActionSpace
@@ -59,18 +59,23 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
     space = ActionSpace(kind)
     # E의 null은 규칙 배차 위임이다. F의 0%와 섞지 않는다.
     table = [
-        [a.mileage.value, a.intervention.value if a.intervention is not None else None]
+        [
+            a.mileage.value,
+            a.mileage.rental_points,
+            a.mileage.return_points,
+            a.intervention.value if a.intervention is not None else None,
+        ]
         for a in space.table
     ]
     return {
         **result,
-        "policy_version": "shared-mlp-v1",
+        "policy_version": "shared-mlp-v2",
         "observation_schema_version": OBSERVATION_VERSION,
         "action_schema_version": ACTION_VERSION,
         "mask_version": MASK_VERSION,
         "normalization_version": NORMALIZATION_VERSION,
-        "mileage_amount_options": list(dict.fromkeys(m for m, _ in table)),
-        "truck_intervention_options": list(dict.fromkeys(t for _, t in table)),
+        "mileage_amount_options": list(dict.fromkeys(row[0] for row in table)),
+        "truck_intervention_options": list(dict.fromkeys(row[-1] for row in table)),
         "action_table_sha256": sha256(
             json.dumps(table, separators=(",", ":")).encode()
         ).hexdigest(),

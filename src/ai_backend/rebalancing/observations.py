@@ -96,7 +96,11 @@ class CityObservation:
     at_target: np.ndarray
     # 고정 슬롯의 결측과 실제 0대를 구분한다. 비활성 행은 배차에도 전달하지 않는다.
     inactive_reason: tuple[str | None, ...]
-    mileage_available: bool = True
+    max_mileage: int = 200
+
+    @property
+    def mileage_available(self) -> bool:
+        return self.max_mileage > 0
 
     def joined(self) -> np.ndarray:
         """센터가 없는 -1 인덱스로 마지막 센터를 잘못 읽지 않는다."""
@@ -278,5 +282,5 @@ def encode_observation(
         active,
         at_target,
         tuple(reasons),
-        mileage_available=budget is None or budget.can_offer,
+        max_mileage=budget.max_offer if budget is not None else 200,
     )

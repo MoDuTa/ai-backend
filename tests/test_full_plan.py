@@ -59,6 +59,26 @@ def send(body, config):
     return response.json()
 
 
+@pytest.mark.parametrize(
+    "offer,rental,returned",
+    [
+        (Mileage.NONE, 0, 0),
+        (Mileage.RENTAL_100, 100, 0),
+        (Mileage.RENTAL_200, 200, 0),
+        (Mileage.RETURN_100, 0, 100),
+        (Mileage.RETURN_200, 0, 200),
+    ],
+)
+def test_full_plan_preserves_direction_and_amount(offer, rental, returned):
+    result = send(EXAMPLES["full"]["request"], models(Joint(mileage=offer)))
+    assert result["stations"][0]["mileage"] == {
+        "rentalMileageEnabled": rental > 0,
+        "rentalMileage": rental,
+        "returnMileageEnabled": returned > 0,
+        "returnMileage": returned,
+    }
+
+
 def test_full_plan_matches_design_quantities_and_replays():
     pair = EXAMPLES["full"]
     policy = Joint()

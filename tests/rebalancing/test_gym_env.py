@@ -144,7 +144,7 @@ def test_dates_share_slots_holidays_and_masks_without_mutating_the_caller():
     obs, info = env.reset(options={"day": FIRST})
     assert info["active"] == 2 and info["inactive"] == {"absent": 1}
     assert not obs[2].any() and obs[0, -9] == 0
-    assert env.action_masks().reshape(3, 9).sum(axis=1).tolist() == [9, 3, 1]
+    assert env.action_masks().reshape(3, 15).sum(axis=1).tolist() == [15, 5, 1]
     obs.fill(999)
     env.action_masks().fill(True)
     raw = np.array([0, 8, 1])
@@ -158,7 +158,7 @@ def test_dates_share_slots_holidays_and_masks_without_mutating_the_caller():
     obs, info = env.reset(options={"day": SECOND})
     assert info["total_blocked_actions"] == 0 and info["bike_total"] == 3
     assert not obs[:2].any() and obs[2, -9] == 1
-    assert env.action_masks().reshape(3, 9).sum(axis=1).tolist() == [1, 1, 9]
+    assert env.action_masks().reshape(3, 15).sum(axis=1).tolist() == [1, 1, 15]
 
 
 @pytest.mark.parametrize(
@@ -219,7 +219,7 @@ def test_invalid_actions_do_not_advance_and_engine_errors_propagate(monkeypatch)
     engine = build(FIRST, 1)
     env = RebalancingEnv([FIRST], LAYOUT, lambda *_: engine)
     env.reset()
-    for invalid in ([0, 0], [True, 0, 0], [0, 9, 0], [1.0, 0.0, 0.0], [-1, 0, 0]):
+    for invalid in ([0, 0], [True, 0, 0], [0, 15, 0], [1.0, 0.0, 0.0], [-1, 0, 0]):
         with pytest.raises(ValueError):
             env.step(invalid)
     assert engine.snapshot.at == AT

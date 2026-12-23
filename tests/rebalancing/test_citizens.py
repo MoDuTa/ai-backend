@@ -72,6 +72,34 @@ def test_probability_and_common_random_numbers(a, expected):
     assert value != CitizenResponse(seed=43).draw(AT, "ride", EventKind.RENTAL)
 
 
+@pytest.mark.parametrize(
+    "kind,origin,neighbor,original,offer",
+    [
+        (EventKind.RENTAL, "A", "C", RENT, Mileage.RENTAL_200),
+        (EventKind.RETURN, "B", "D", RETURN, Mileage.RETURN_200),
+    ],
+)
+def test_directional_increase_is_visible_and_paid_once(
+    kind, origin, neighbor, original, offer
+):
+    # 유인액은 제안액 200P에서 원래 100P를 뺀 값이다. 추첨은 이 수치와 별도로 고정한다.
+    response = CitizenResponse(seed=42, intercept=3)
+    result = engine(response=response).step(
+        {origin: original, neighbor: StationAction(offer)}
+    )
+    (choice,) = result.choices
+    assert (
+        choice.accepted
+        and choice.original_points == 100
+        and choice.offered_points == 200
+    )
+    assert choice.probability == response.probability(100, 100)
+    (payment,) = result.payments
+    assert payment.kind == kind and payment.station_no == neighbor
+    assert payment.requested == payment.approved == result.approved_points == 200
+    assert result.reward.seoul.approved_points == 200
+
+
 def test_limit_applies_to_mileage_candidates_and_free_retry():
     sim = SimulationEngine(
         city(D=3),

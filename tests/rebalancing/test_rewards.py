@@ -8,6 +8,7 @@ import pytest
 from ai_backend.rebalancing.adapters.seoul import SeoulDay
 from ai_backend.rebalancing.contracts import (
     CenterState,
+    CityBudget,
     Demand,
     InventoryRange,
     Mileage,
@@ -92,10 +93,13 @@ def test_reward_example_and_sensitivity():
 @pytest.mark.parametrize(
     ("stock", "expected"),
     [
+        (0, Mileage.RETURN_200),
         (1.9, Mileage.RETURN_100),
         (2, Mileage.NONE),
         (18, Mileage.NONE),
         (18.1, Mileage.RENTAL_100),
+        (20, Mileage.RENTAL_200),
+        (40, Mileage.RENTAL_200),
     ],
 )
 def test_rule_uses_30m_only_and_excludes_unavailable(stock, expected):
@@ -116,6 +120,21 @@ def test_rule_uses_30m_only_and_excludes_unavailable(stock, expected):
     }
     missing = SimulationEngine(CITY, [], operating_ranges=lambda _: {"A": BOUNDS})
     assert not ForecastMileage().decide(missing.observe())
+
+
+@pytest.mark.parametrize(
+    "remaining,expected",
+    [(99, Mileage.NONE), (150, Mileage.RETURN_100), (200, Mileage.RETURN_200)],
+)
+def test_rule_uses_affordable_offer_for_depletion(remaining, expected):
+    obs = SimulationEngine(
+        CITY,
+        [],
+        predictor=FixedDemandPredictor(StationForecast(Demand(5, 0), ZERO, ZERO)),
+    ).observe()
+    assert obs.projections["A"].after_30m == -4
+    limited = replace(obs, budget=CityBudget(200, remaining))
+    assert ForecastMileage().decide(limited)["A"] == StationAction(expected)
 
 
 def test_cross_center_charges_each_station_until_actual_event_time():

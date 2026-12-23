@@ -106,8 +106,14 @@ class CityBudget:
 
     @property
     def can_offer(self) -> bool:
-        # 현재 정책의 유일한 양수 행동은 100P다.
-        return self.remaining >= (1 if self.partial else 100)
+        return self.max_offer > 0
+
+    @property
+    def max_offer(self) -> int:
+        """일 예산 실험에서 제안 가능한 최대 액면가. 실제 지급액은 원장이 정한다."""
+        if self.partial and self.remaining > 0:
+            return 200
+        return 200 if self.remaining >= 200 else 100 if self.remaining >= 100 else 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,9 +160,24 @@ class PolicyInput:
 
 
 class Mileage(Enum):
-    NONE = "none"
-    RENTAL_100 = "rental_100"
-    RETURN_100 = "return_100"
+    """행동표 순서대로 정의한다. 저장 문자열과 방향별 제안액을 함께 관리한다."""
+
+    NONE = "none", 0, 0
+    RENTAL_100 = "rental_100", 100, 0
+    RENTAL_200 = "rental_200", 200, 0
+    RETURN_100 = "return_100", 0, 100
+    RETURN_200 = "return_200", 0, 200
+
+    def __new__(cls, code: str, rental: int, returned: int):
+        member = object.__new__(cls)
+        member._value_ = code
+        member.rental_points = rental
+        member.return_points = returned
+        return member
+
+    @property
+    def points(self) -> int:
+        return self.rental_points + self.return_points
 
 
 class TruckIntervention(Enum):

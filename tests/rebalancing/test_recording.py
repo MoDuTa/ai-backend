@@ -105,7 +105,25 @@ def test_previous_policy_observation_is_replay_only(sample):
         (folder / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
         return key
 
+    old_table = [["none", None], ["rental_100", None], ["return_100", None]]
+    old = {
+        "environment_version": "city-day-v2",
+        "policy_version": "shared-mlp-v1",
+        "action_schema_version": "mileage-100-v1",
+        "mask_version": "active-target-budget-v1",
+        "mileage_amount_options": [m for m, _ in old_table],
+        "action_table_sha256": sha256(
+            json.dumps(old_table, separators=(",", ":")).encode()
+        ).hexdigest(),
+    }
+    previous_action = policy_record(**old)
+    assert "구판 사건 재생 전용" in recording.replay(previous_action)["caption"]
+    with pytest.raises(ValueError, match="행동 판본"):
+        compare_replays(previous_action, policy_record())
+    with pytest.raises(ValueError, match="재생 판본"):
+        recording.read_manifest(policy_record(**{**old, "action_table_sha256": "bad"}))
     previous = policy_record(
+        **{**old, "environment_version": "city-day-v1"},
         observation_schema_version="station-center-v1",
         normalization_version="training-calibration-v1",
     )

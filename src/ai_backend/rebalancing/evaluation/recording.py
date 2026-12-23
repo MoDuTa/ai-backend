@@ -10,7 +10,7 @@ from ai_backend.features.publish_directory import publish_directory
 
 from ..engine import EventKind, Outcome
 from ..regions import SEOUL, get_region
-from ..version import execution_version
+from ..version import ENVIRONMENT_VERSION, execution_version
 
 FILES = ("timeline.jsonl.gz", "report.json")
 
@@ -35,6 +35,42 @@ def publish(stage, manifest, report):
     (stage / "manifest.json").write_bytes(raw)
     (stage / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
     publish_directory(stage, root(manifest.get("region", SEOUL)) / manifest["id"])
+
+
+def _event_version(current, recorded):
+    """구판의 이미 끝난 사건만 확인한다. 체크포인트의 실행 계약은 완화하지 않는다."""
+    if not isinstance(recorded, dict):
+        return current
+    environment = recorded.get("environment_version")
+    if environment not in ("city-day-v1", "city-day-v2"):
+        return current
+    legacy = {**current, "environment_version": environment}
+    kind = current["policy"]
+    if kind == "rule":
+        legacy["policy_version"] = (
+            "baseline-v1" if environment == "city-day-v1" else "forecast-safety-v2"
+        )
+    elif kind in ("E", "F"):
+        offers = ["none", "rental_100", "return_100"]
+        trucks = [None] if kind == "E" else [0, 50, 100]
+        table = [[m, t] for m in offers for t in trucks]
+        legacy.update(
+            policy_version="shared-mlp-v1",
+            action_schema_version="mileage-100-v1",
+            mask_version="active-target-budget-v1",
+            mileage_amount_options=offers,
+            truck_intervention_options=trucks,
+            action_table_sha256=sha256(encode(table).encode()).hexdigest(),
+        )
+        if (
+            environment == "city-day-v1"
+            and recorded.get("observation_schema_version") == "station-center-v1"
+        ):
+            legacy.update(
+                observation_schema_version="station-center-v1",
+                normalization_version="training-calibration-v1",
+            )
+    return legacy
 
 
 def read_manifest(key, region=SEOUL):
@@ -75,17 +111,7 @@ def read_manifest(key, region=SEOUL):
         f"model-c:{forecast['model']}" if "model" in forecast else forecast["version"],
         kind,
     )
-    # 관측 38열로 계산을 끝낸 E/F 기록은 사건 재생만 허용한다. 정책 복원은 별도 검사한다.
-    if (
-        kind in ("E", "F")
-        and isinstance(meta.get("execution"), dict)
-        and meta["execution"].get("observation_schema_version") == "station-center-v1"
-    ):
-        expected = {
-            **expected,
-            "observation_schema_version": "station-center-v1",
-            "normalization_version": "training-calibration-v1",
-        }
+    expected = _event_version(expected, meta.get("execution"))
     if (
         meta.get("region") != region
         or meta.get("execution") != expected
@@ -113,7 +139,10 @@ def _return_label(meta):
 def _purpose_label(meta):
     if meta["schema"] == 1:
         return "구판 사건 재생 전용"
-    return "본 실험" if meta["purpose"] == "main" else "개발"
+    label = "본 실험" if meta["purpose"] == "main" else "개발"
+    if meta["execution"]["environment_version"] != ENVIRONMENT_VERSION:
+        return f"{label} · 구판 사건 재생 전용"
+    return label
 
 
 def saved_options(region=SEOUL):
