@@ -267,6 +267,7 @@ class CityObservation:
     # 고정 슬롯의 결측과 실제 0대를 구분한다. 비활성 행은 배차에도 전달하지 않는다.
     inactive_reason: tuple[str | None, ...]
 
+    city_stats: np.ndarray
     training_rows: np.ndarray | None = None
 
     @property
@@ -402,9 +403,8 @@ def inactive_reason(
 
 
 def _training_rows(
-    observation, layout, stations, centers, center_index, active, recent, windows
+    nearby, supply, stations, centers, center_index, active, recent, windows
 ):
-    nearby, supply = aggregate(observation, layout.station_ids, layout.center_ids)
     counts = np.where(windows.repeat(2, axis=1), recent, 0)
     net = (counts[:, 3] - counts[:, 2]) / np.maximum(stations[:, 3], 1)
     center_rows = np.column_stack((centers[:, :7], supply, centers[:, 7:]))
@@ -513,6 +513,15 @@ def encode_observation(
         windows,
     ):
         array.setflags(write=False)
+    stats, nearby, supply = aggregate(
+        observation,
+        layout.station_ids,
+        layout.center_ids,
+        active=active,
+        dispatch_open=operating,
+        reported_centers=ready,
+        include_neighbors=state_width == 77,
+    )
     return CityObservation(
         at,
         layout,
@@ -526,9 +535,10 @@ def encode_observation(
         valid,
         windows,
         tuple(reasons),
+        stats,
         _training_rows(
-            observation,
-            layout,
+            nearby,
+            supply,
             stations,
             centers,
             center_index,

@@ -74,7 +74,7 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
     ]
     return {
         **result,
-        "policy_version": "shared-mlp-v2",
+        "policy_version": "shared-mlp-city-v3",
         "observation_schema_version": "station-center-77-v1"
         if purpose == "main"
         else OBSERVATION_VERSION,

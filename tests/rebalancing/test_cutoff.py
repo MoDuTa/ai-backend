@@ -161,6 +161,7 @@ def test_hidden_events_do_not_change_masks_center_neighbor_forecast_or_budget():
     assert right.observe().snapshot.centers[0].bikes_on_trucks == 0
     a, b = (encode_observation(e.observe()) for e in (left, right))
     np.testing.assert_array_equal(a.joined(), b.joined())
+    np.testing.assert_array_equal(a.city_stats, b.city_stats)
     np.testing.assert_array_equal(
         ActionSpace.JOINT.masks(a), ActionSpace.JOINT.masks(b)
     )

@@ -123,19 +123,15 @@ def advanced(args, data, mode, meter, factory, stack):
             if not hasattr(args, "calibration"):
                 start = clock()
                 _calibrate(env, model, args.seed)
-                args.calibration = tuple(
-                    x.clone() for x in (model.mean, model.scale, model.reward_scale)
-                )
+                args.calibration = {
+                    k: v.clone() for k, v in model.normalization_buffers().items()
+                }
                 args.calibration_seconds = clock() - start
                 meter.times.clear()
                 meter.calls.clear()
                 meter.totals.clear()
-            for dest, src in zip(
-                (model.mean, model.scale, model.reward_scale),
-                args.calibration,
-                strict=True,
-            ):
-                dest.copy_(src)
+            for name, dest in model.normalization_buffers().items():
+                dest.copy_(args.calibration[name])
             meter.totals["calibration_seconds_once"] = args.calibration_seconds
         meter.wrap(stack, JointModel, "log_probs", "actor")
         meter.wrap(stack, JointModel, "value", "critic")
@@ -168,7 +164,7 @@ def advanced(args, data, mode, meter, factory, stack):
         if next_value is None:
             with torch.no_grad():
                 rows = model.active_rows(env.current)
-                next_value = model.value(rows.features, rows.centers).item()
+                next_value = model.value(rows).item()
         # 업데이트 재호출 중의 actor·critic 시간까지 B17에 합산한다.
         before = dict(meter.times)
         with meter.section("B17"):

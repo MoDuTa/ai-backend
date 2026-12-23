@@ -316,10 +316,29 @@ def test_main_state_checkpoint_preserves_input_statistics_and_actions(
     spec = record["spec"]
     assert spec["policy"]["columns"] == list(MAIN_COLUMNS)
     assert spec["execution"]["observation_schema_version"] == "station-center-77-v1"
-    for key in ("mean", "scale", "valid_count"):
+    assert spec["policy"]["critic"] == env.policy_spec()["critic"]
+    for key in (
+        "mean",
+        "scale",
+        "valid_count",
+        "city_mean",
+        "city_scale",
+        "city_count",
+    ):
         assert torch.equal(getattr(model, key), getattr(restored, key))
     obs = env._make_engine(DAY, 0).observe()
     assert model.decide(obs) == restored.decide(obs)
+    env.reset(seed=13)
+    rows = model.active_rows(env.current)
+    torch.testing.assert_close(model.value(rows), restored.value(rows))
+    old = {**spec["execution"], "policy_version": "shared-mlp-v2"}
+    assert _event_version(spec["execution"], old) == old
+    from ai_backend.rebalancing.version import check_checkpoint
+
+    with pytest.raises(ValueError, match="실행 판본"):
+        check_checkpoint(
+            {**record, "spec": {**spec, "execution": old}}, spec["region"], "main"
+        )
     with pytest.raises(ValueError, match="관측 열"):
         load_policy(run.run_id, purpose="main", env=environment(space))
     legacy = dict(

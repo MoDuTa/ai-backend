@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pytest
 
+from ai_backend.rebalancing.city_value import CITY_COLUMNS
 from ai_backend.rebalancing.contracts import (
     CenterState,
     Demand,
@@ -122,6 +123,81 @@ def test_directional_edges_availability_and_center_denominators(region, returns)
     assert city.active[6]
     assert state_schema(77)[0] == MAIN_COLUMNS
     assert len(set(MAIN_COLUMNS)) == 77
+
+
+def city_values(obs, width=77):
+    city = encode_observation(obs, state_width=width)
+    return dict(zip(CITY_COLUMNS, city.city_stats, strict=True))
+
+
+@pytest.mark.parametrize(
+    ("region", "time"), [("seoul", (0, 0, 144)), ("daejeon", (1, 144, 144))]
+)
+def test_city_physical_counts_include_known_but_inactive_stations(region, time):
+    obs = engine(region).observe()
+    values = city_values(obs)
+    assert city_values(obs, 56) == values
+    # A·D는 고갈, D는 배치 현황 누락으로 행동 보류. C 재고 미확인, G 미운영.
+    assert values == pytest.approx(
+        {
+            "active_count": 4,
+            "operating_count": 6,
+            "known_count": 5,
+            "inventory_coverage": 5 / 6,
+            "empty_ratio": 2 / 5,
+            "range_count": 5,
+            "range_coverage": 5 / 6,
+            "shortage": 4,
+            "surplus": 7,
+            "forecast_count": 5,
+            "empty_rental_demand": 12,
+            "alternative_checked": 2,
+            "no_alternative": 1,
+            "alternative_unknown": 0,
+            "bounded_centers": 2,
+            "center_shortage_std": 2,
+            "reported_centers": 2,
+            "active_trucks": 0,
+            "delivery_known": 5,
+            "pending_delivery": 0,
+            "pickup_known": 6,
+            "pending_pickup": 0,
+            "dispatch_open": time[0],
+            "dispatch_steps_left": time[1],
+            "episode_steps_left": time[2],
+        }
+    )
+    # A의 유일한 이웃 재고가 미확인이면 '대체 불가'에 넣지 않는다.
+    network = replace(
+        obs.offer_network, options={"A": (ReturnOption.from_meters("C", 100),)}
+    )
+    uncertain = city_values(replace(obs, offer_network=network))
+    assert uncertain["alternative_unknown"] == 1 and uncertain["no_alternative"] == 1
+    assert uncertain["alternative_checked"] == 1
+    no_centers = replace(
+        obs,
+        snapshot=replace(
+            obs.snapshot,
+            centers=tuple(CenterState(c.center_id) for c in obs.snapshot.centers),
+        ),
+    )
+    missing = city_values(no_centers)
+    assert missing["active_count"] == missing["reported_centers"] == 0
+    assert missing["shortage"] == 4 and missing["known_count"] == 5
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "steps"), [(7, 0, 90), (21, 50, 1), (22, 0, 0)]
+)
+def test_city_uses_remaining_kst_steps(hour, minute, steps):
+    obs = engine().observe()
+    city = city_values(
+        replace(
+            obs, snapshot=replace(obs.snapshot, at=AT.replace(hour=hour, minute=minute))
+        )
+    )
+    assert city["dispatch_steps_left"] == steps
+    assert city["episode_steps_left"] == 144 - hour * 6 - minute // 10
 
 
 def test_graph_refresh_expiry_and_no_neighbor_fallback():

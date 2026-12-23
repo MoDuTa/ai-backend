@@ -44,6 +44,12 @@ def _event_version(current, recorded):
         return current
     environment = recorded.get("environment_version")
     if (
+        current["policy"] in ("E", "F")
+        and recorded.get("policy_version") == "shared-mlp-v2"
+    ):
+        # 구 가치망으로 끝낸 사건은 재생만 허용한다.
+        current = {**current, "policy_version": "shared-mlp-v2"}
+    if (
         environment == "city-day-v10"
         and current.get("purpose") == "main"
         and current["policy"] in ("E", "F")

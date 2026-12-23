@@ -8,6 +8,7 @@ from datetime import date, timedelta
 import gymnasium as gym
 import numpy as np
 
+from .city_value import CITY_COLUMNS, CITY_MASKS, CITY_TRANSFORMS, CITY_VALID_IF
 from .engine import SimulationEngine
 from .engine.core import STEP
 from .experiment_settings import DEFAULT_EXPERIMENT, Experiment
@@ -30,6 +31,13 @@ def policy_spec(layout: SlotLayout, space: ActionSpace, state_width: int = 56) -
     columns, transforms, validity = state_schema(state_width)
     return {
         "version": 3 if state_width == 56 else 4,
+        "critic": {
+            "pool": "active_station_mean",
+            "columns": list(CITY_COLUMNS),
+            "transforms": list(CITY_TRANSFORMS),
+            "valid_if": dict(CITY_VALID_IF),
+            "masks": list(CITY_MASKS),
+        },
         "transforms": list(transforms),
         "valid_if": list(validity),
         "policy": space.value,
@@ -72,6 +80,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self._max_steps = max_steps
         self.experiment = experiment
         self._city: CityObservation | None = None
+        self._truncated_city: CityObservation | None = None
         self._engine: SimulationEngine | None = None
         self.last_monthly_remaining: int | None = None
         n = len(layout.station_ids)
@@ -110,6 +119,13 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         if self._city is None:
             raise gym.error.ResetNeeded("먼저 reset()으로 하루를 시작하세요.")
         return self._city
+
+    @property
+    def truncated_city(self) -> CityObservation:
+        """조기 중단 직후의 가치 계산에만 쓴다. 다음 행동은 reset 이후에 허용한다."""
+        if self._truncated_city is None:
+            raise gym.error.ResetNeeded("조기 중단 관측이 없습니다.")
+        return self._truncated_city
 
     def action_masks(self) -> np.ndarray:
         """현재 관측과 같은 순서로 펼친 5N 또는 15N개의 허용 여부."""
@@ -216,7 +232,9 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         info["by_center"] = {
             key: asdict(terms) for key, terms in reward.by_center.items()
         }
-        if not truncated:
+        if truncated:
+            self._truncated_city = city
+        else:
             self._city = city
         return (
             observation,
@@ -227,5 +245,5 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         )
 
     def close(self) -> None:
-        self._engine = self._city = None
+        self._engine = self._city = self._truncated_city = None
         self.last_monthly_remaining = None

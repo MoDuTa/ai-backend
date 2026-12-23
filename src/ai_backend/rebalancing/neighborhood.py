@@ -5,8 +5,12 @@ from functools import lru_cache
 
 import numpy as np
 
+from .city_value import city_statistics
 from .contracts import PolicyInput
 from .engine.citizens import MAX_OPTIONS, RADIUS_M, OfferNetwork
+from .engine.network import ReturnLimit
+
+_NO_OPTIONS = OfferNetwork({}, ReturnLimit.RACKS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,23 +60,36 @@ def valid_range(obs: PolicyInput, key: str) -> bool:
     )
 
 
-def aggregate(obs: PolicyInput, station_ids, center_ids):
+def aggregate(
+    obs: PolicyInput,
+    station_ids,
+    center_ids,
+    *,
+    active,
+    dispatch_open,
+    reported_centers,
+    include_neighbors,
+):
     """정책 적용 여부와 독립적으로 마감 시점에 확인된 값만 집계한다."""
     network = obs.offer_network
-    if network is None:
+    if include_neighbors and network is None:
         raise ValueError("77열 관측에는 시민 제안 기준판과 반납 조건이 필요합니다.")
     operating = sorted(
         (s for s in obs.snapshot.stations if s.operating and s.capacity > 0),
         key=lambda s: s.station_no,
     )
     keys = tuple(s.station_no for s in operating)
-    if network.missing_locations and (
-        missing := network.missing_locations.intersection(keys)
+    if (
+        include_neighbors
+        and network.missing_locations
+        and (missing := network.missing_locations.intersection(keys))
     ):
         raise ValueError(
             f"77열 공간 기준판에 운영 지점 {len(missing)}곳의 좌표가 없습니다: {min(missing)}"
         )
-    edges = _edges(network, keys)
+    # 56열 연결 시험은 공간 자료 없이도 가능하다. 대체 가능 여부는 미확인으로 남긴다.
+    spatial = network is not None and not network.missing_locations.intersection(keys)
+    edges = _edges(network if spatial else _NO_OPTIONS, keys)
     centers = {key: i for i, key in enumerate(center_ids)}
     n, c = len(keys), len(centers)
     group = np.empty(n, dtype=np.intp)
@@ -84,7 +101,7 @@ def aggregate(obs: PolicyInput, station_ids, center_ids):
         if stock is not None:
             data[i, :5] = (
                 stock > 0,
-                network.limit.allows(stock, s.capacity),
+                network.limit.allows(stock, s.capacity) if network else False,
                 stock / s.capacity,
                 stock == 0,
                 1,
@@ -114,6 +131,28 @@ def aggregate(obs: PolicyInput, station_ids, center_ids):
         returns,
         predicted,
     ) = data[edges.forward].sum(axis=1).T
+    bounded_centers = np.bincount(group, weights=data[:n, 7], minlength=c + 1)[:c] > 0
+    by_center = np.bincount(group, weights=data[:n, 5], minlength=c + 1)[:c]
+    city = city_statistics(
+        obs,
+        active=active,
+        dispatch_open=dispatch_open,
+        operating=operating,
+        reported_centers=reported_centers,
+        known=data[:n, 4],
+        empty=data[:n, 3],
+        bounded=data[:n, 7],
+        shortage=data[:n, 5],
+        surplus=data[:n, 6],
+        predicted=data[:n, 10],
+        rentals=data[:n, 8],
+        center_shortage=by_center[bounded_centers],
+        has_alternative=rent > 0,
+        alternatives_known=spatial & (known == np.minimum(edges.count, MAX_OPTIONS)),
+    )
+    if not include_neighbors:
+        return city, None, None
+
     incoming = np.column_stack(
         [
             np.bincount(edges.destination, weights=data[edges.source, col], minlength=n)
@@ -143,13 +182,14 @@ def aggregate(obs: PolicyInput, station_ids, center_ids):
     # 센터 수급은 실제 유효 범위 기준이다. 정책망의 활성 지점 평균과 구분한다.
     totals = np.bincount(group, minlength=c + 1)[:c]
     supply = np.column_stack(
-        [
-            np.bincount(group, weights=data[:n, col], minlength=c + 1)[:c]
-            for col in (5, 6, 4)
-        ]
+        (
+            by_center,
+            np.bincount(group, weights=data[:n, 6], minlength=c + 1)[:c],
+            np.bincount(group, weights=data[:n, 4], minlength=c + 1)[:c],
+        )
     )
     supply[:, 2] /= np.maximum(totals, 1)
     slots = {key: i for i, key in enumerate(station_ids)}
     ordered = np.zeros((len(slots) + 1, nearby.shape[1]))
     ordered[[slots.get(key, len(slots)) for key in keys]] = nearby
-    return ordered[:-1], supply
+    return city, ordered[:-1], supply

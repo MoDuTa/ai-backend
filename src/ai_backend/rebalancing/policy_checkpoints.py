@@ -46,14 +46,14 @@ def _latest(root: Path) -> int:
 
 def _stats(model: StationPolicy) -> dict:
     return {
-        name: getattr(model, name).tolist()
-        for name in ("mean", "scale", "reward_scale", "valid_count")
+        name: value.tolist() for name, value in model.normalization_buffers().items()
     }
 
 
 def _observation(env: RebalancingEnv) -> str:
     h = sha256(env.current.joined().tobytes())
     h.update(env.current.center_index.tobytes())
+    h.update(env.current.city_stats.tobytes())
     h.update(env.action_masks().tobytes())
     return h.hexdigest()
 
@@ -104,6 +104,8 @@ def _restore_policy(model: StationPolicy, manifest: dict, state: dict) -> None:
     if (
         (model.scale <= 0).any()
         or (model.valid_count < 0).any()
+        or (model.city_scale <= 0).any()
+        or (model.city_count < 0).any()
         or _stats(model) != manifest["normalization"]
         or not all(torch.isfinite(value).all() for value in model.state_dict().values())
     ):

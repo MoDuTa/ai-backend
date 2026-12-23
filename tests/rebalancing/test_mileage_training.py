@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import pytest
 
+from ai_backend.rebalancing.city_value import CITY_COLUMNS, CITY_MASKS
 from ai_backend.rebalancing.contracts import (
     CenterState,
     Demand,
@@ -128,6 +129,119 @@ def test_calibration_transforms_only_valid_quantities_and_preserves_masks(model_
     assert normalized[:, COLUMNS.index("forecast_valid_120")].tolist() == [1, 0, 0, 0]
     assert not normalized[2:].any()
     assert torch.isfinite(normalized).all()
+
+
+@pytest.mark.parametrize("width", [56, 77])
+def test_value_inputs_match_between_independent_e_f_and_preserve_forced_context(width):
+    raw = build(AT.date(), 0).observe()
+    inputs = []
+    for kind in (MileageModel, JointModel):
+        model = kind(LAYOUT, state_width=width)
+        city = encode_observation(raw, layout=LAYOUT, state_width=width)
+        rows = model.active_rows(city)
+        assert model.critic[0].in_features == width + len(CITY_COLUMNS) + len(
+            CITY_MASKS
+        )
+        forced = rows.allowed.clone()
+        forced[0] = False
+        forced[0, 2] = True
+        fixed = replace(rows, allowed=forced)
+        assert model.log_probs(fixed)[0, 2].item() == 0
+        torch.testing.assert_close(
+            model.log_probs(rows)[1:], model.log_probs(fixed)[1:]
+        )
+        torch.testing.assert_close(model.value(rows), model.value(fixed))
+        inputs.append(model.value_input(fixed))
+        forced[0, 2] = False
+        with pytest.raises(ValueError, match="허용된 행동"):
+            model.log_probs(fixed)
+        # 센터·지점 순서와 패딩 수만 바뀌면 ID별 행동 분포와 도시 가치는 같다.
+        other_layout = SlotLayout(("C", "B", "A"), ("empty", "D", "C"))
+        other = kind(other_layout, state_width=width)
+        other.load_state_dict(model.state_dict())
+        reordered = other.active_rows(
+            encode_observation(raw, layout=other_layout, state_width=width)
+        )
+        torch.testing.assert_close(model.value(rows), other.value(reordered))
+        torch.testing.assert_close(
+            model.log_probs(rows), other.log_probs(reordered).flip(0)
+        )
+    torch.testing.assert_close(*inputs)
+    e, f = MileageModel(LAYOUT), JointModel(LAYOUT)
+    assert e.critic[0].weight.data_ptr() != f.critic[0].weight.data_ptr()
+
+
+def test_city_calibration_counts_each_time_once_and_handles_unobserved_values():
+    env = environment()
+    model = MileageModel(LAYOUT)
+    _calibrate(env, model, 42)
+    assert model.valid_count[0] == 12
+    assert model.city_count[CITY_COLUMNS.index("known_count")] == 4
+    assert model.city_mean[CITY_COLUMNS.index("episode_steps_left")] == pytest.approx(
+        142.5
+    )
+    before = model.city_mean.clone()
+    raw = build(AT.date(), 0).observe()
+    # 센터와 재고가 모두 누락되어도 시각과 도시 통계는 남는다.
+    missing = replace(
+        raw,
+        snapshot=replace(
+            raw.snapshot,
+            centers=(),
+            stations=tuple(
+                replace(s, inventory=None, center_id=None)
+                for s in raw.snapshot.stations
+            ),
+        ),
+    )
+    rows = model.active_rows(encode_observation(missing, layout=LAYOUT))
+    assert not len(rows.features)
+    x = model.value_input(rows)
+    assert torch.isfinite(model.value(rows))
+    assert not x[: model.width].any()
+    assert x[model.width + CITY_COLUMNS.index("empty_ratio")] == 0
+    assert x[model.width + CITY_COLUMNS.index("shortage")] == 0
+    assert (
+        x[model.width + len(CITY_COLUMNS) + CITY_MASKS.index("reported_centers")] == 0
+    )
+    torch.testing.assert_close(model.city_mean, before)
+
+
+def test_city_inputs_split_stock_distributions_and_keep_actor_independent():
+    model = MileageModel(LAYOUT)
+
+    def collect(stock):
+        snap = replace(
+            CITY,
+            stations=tuple(
+                replace(s, inventory=v)
+                for s, v in zip(CITY.stations, stock, strict=True)
+            ),
+        )
+        obs = build(AT.date(), 0, initial=snap).observe()
+        return model.active_rows(encode_observation(obs, layout=LAYOUT))
+
+    balanced = collect([10, 10, 10])
+    spread = collect([0, 10, 20])
+    ratio = CITY_COLUMNS.index("empty_ratio")
+    assert balanced.city_stats[ratio] == 0 and spread.city_stats[
+        ratio
+    ].item() == pytest.approx(1 / 3)
+    changed = replace(balanced, city_stats=spread.city_stats)
+    torch.testing.assert_close(model.log_probs(changed), model.log_probs(balanced))
+    assert not torch.equal(model.value_input(changed), model.value_input(balanced))
+
+
+def test_truncated_bootstrap_reads_next_city_statistics():
+    env = RebalancingEnv(
+        [AT.date()], LAYOUT, build, max_steps=1, space=ActionSpace.MILEAGE
+    )
+    env.reset(seed=42)
+    model = MileageModel(LAYOUT)
+    step = _collect(env, model, torch.Generator().manual_seed(42))
+    following = model.active_rows(env.truncated_city)
+    assert following.city_stats[-1] == 143 and step.rows.city_stats[-1] == 144
+    assert step.boundary_value == pytest.approx(model.value(following).item())
 
 
 def test_train_updates_actor_and_value_replays_seed_and_hands_off_trucks():
@@ -283,15 +397,26 @@ def test_f_trains_all_actions_independently_of_e_and_repeats_seed():
     )
 
 
-def test_f_critic_pools_each_active_center_once_and_ignores_padding():
-    model = JointModel(SlotLayout(LAYOUT.station_ids, ("C", "D", "empty")))
+@pytest.mark.parametrize("model_type", [MileageModel, JointModel])
+def test_city_critic_uses_station_mean_not_center_mean_and_ignores_padding(model_type):
+    model = model_type(SlotLayout(LAYOUT.station_ids, ("C", "D", "empty")))
     obs = encode_observation(build(AT.date(), 42).observe(), layout=model.layout)
     rows = ActiveRows.from_city(obs, model.space)
-    actual = model.value(rows.features, rows.centers)
+    pooled = model.value_input(rows)
     x = model.normalize(rows.features)
-    expected = model.critic(torch.stack([x[:2].mean(0), x[2]])).mean()
-    torch.testing.assert_close(actual, expected)
-    assert torch.isfinite(model.value(rows.features[:0], rows.centers[:0]))
+    torch.testing.assert_close(pooled[: model.width], x.mean(0))
+    assert not torch.allclose(
+        pooled[: model.width], torch.stack([x[:2].mean(0), x[2]]).mean(0)
+    )
+    assert model.value(rows).shape == ()
+    torch.testing.assert_close(model.value(rows), model.critic(pooled).squeeze(-1))
+    empty = replace(
+        rows,
+        features=rows.features[:0],
+        centers=rows.centers[:0],
+        allowed=rows.allowed[:0],
+    )
+    assert torch.isfinite(model.value(empty))
 
 
 @pytest.mark.parametrize("choice", range(15))

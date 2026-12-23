@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from .city_value import CITY_COLUMNS, CITY_TRANSFORMS
 from .engine import RewardTerms
 from .fieldops.workload import TruckWork
 from .gym_env import RebalancingEnv
@@ -74,6 +75,9 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
     squares = np.zeros_like(sums)
     count = np.zeros(model.width, dtype=np.int64)
     steps = 0
+    city_sums = np.zeros(len(CITY_COLUMNS), dtype=np.float64)
+    city_squares = np.zeros_like(city_sums)
+    city_count = np.zeros(len(CITY_COLUMNS), dtype=np.int64)
     reward_squares = 0.0
     zeros = np.zeros(len(env.layout.station_ids), dtype=np.int64)
     for i, day in enumerate(env.days):
@@ -85,6 +89,17 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
             x = values.masked_fill(~valid, 0.0).cpu().numpy().astype(np.float64)
             sums += x.sum(axis=0)
             squares += np.square(x).sum(axis=0)
+            # 도시의 통계 표본 수는 대여소 수가 아니라 결정 시각 수다.
+            stats = env.current.city_stats
+            valid_city = (
+                model.city_valid(torch.tensor(stats, device=model.mean.device))
+                .cpu()
+                .numpy()
+            )
+            values_city = np.where(valid_city, stats, 0).astype(np.float64)
+            city_count += valid_city
+            city_sums += values_city
+            city_squares += np.square(values_city)
             obs, reward, done, truncated, _ = env.step(zeros)
             reward_squares += reward**2
             steps += 1
@@ -92,15 +107,38 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
                 break
     if not count[0]:
         raise ValueError("학습일에 정책을 적용할 수 있는 지점이 없습니다.")
-    denominator = np.maximum(count, 1)
-    mean = sums / denominator
-    std = np.sqrt(np.maximum(squares / denominator - mean**2, 0))
-    raw = np.array([t == "raw" for t in model.transforms])
-    mean[raw] = 0
-    std[raw] = 1
-    model.valid_count.copy_(torch.from_numpy(count))
-    model.mean.copy_(torch.from_numpy(mean))
-    model.scale.copy_(torch.from_numpy(np.where(std < 1e-6, 1, std)))
+
+    def freeze(
+        total, square, counts, transforms, mean_buffer, scale_buffer, count_buffer
+    ):
+        denominator = np.maximum(counts, 1)
+        mean = total / denominator
+        std = np.sqrt(np.maximum(square / denominator - mean**2, 0))
+        raw = np.array([t == "raw" for t in transforms])
+        mean[raw] = 0
+        std[raw] = 1
+        count_buffer.copy_(torch.from_numpy(counts))
+        mean_buffer.copy_(torch.from_numpy(mean))
+        scale_buffer.copy_(torch.from_numpy(np.where(std < 1e-6, 1, std)))
+
+    freeze(
+        sums,
+        squares,
+        count,
+        model.transforms,
+        model.mean,
+        model.scale,
+        model.valid_count,
+    )
+    freeze(
+        city_sums,
+        city_squares,
+        city_count,
+        CITY_TRANSFORMS,
+        model.city_mean,
+        model.city_scale,
+        model.city_count,
+    )
     model.reward_scale.fill_(max(1.0, sqrt(reward_squares / steps)))
 
 
@@ -124,8 +162,8 @@ def _collect(
     else:
         actions = rows.centers.new_empty(0)
         chosen = rows.features.new_empty(0)
-    value = model.value(rows.features, rows.centers).item()
-    obs, reward, done, truncated, info = env.step(vector)
+    value = model.value(rows).item()
+    _, reward, done, truncated, info = env.step(vector)
     if info["blocked_actions"]:
         raise RuntimeError("모델이 허용되지 않은 행동을 선택했습니다.")
     if prefix is not None:
@@ -135,14 +173,8 @@ def _collect(
             prefix.append(vector.astype(np.uint8))
     boundary = 0.0 if done else None
     if truncated:
-        # 조기 중단 직후 환경은 초기화를 요구한다. 반환된 관측에서 운영 행만 읽는다.
-        # 두 판본 모두 활성 행만 양수 거치대 수를 갖는다. 77열의 첫 열은 재고다.
-        active = obs[:, model.columns.index("capacity")] > 0
-        # 같은 날짜 안에서는 담당 센터가 고정된다. 다음 관측의 활성 지점만 남긴다.
-        boundary = model.value(
-            torch.from_numpy(obs[active]).to(rows.features.device),
-            rows.centers.new_tensor(city.center_index[active]),
-        ).item()
+        # 다음 시각의 센터 연결과 도시 통계까지 함께 복원한다.
+        boundary = model.value(model.active_rows(env.truncated_city)).item()
     return _Step(
         rows,
         actions,
@@ -211,11 +243,7 @@ def _update(
             actor, critic = [], []
             for i in order[start : start + settings.batch_size]:
                 step = steps[i]
-                critic.append(
-                    (
-                        model.value(step.rows.features, step.rows.centers) - targets[i]
-                    ).square()
-                )
+                critic.append((model.value(step.rows) - targets[i]).square())
                 if not len(step.actions):
                     continue
                 logs = model.log_probs(step.rows)
@@ -350,7 +378,7 @@ def _train[T: StationPolicy](
         if next_value is None:
             with torch.no_grad():
                 current = model.active_rows(env.current)
-                next_value = model.value(current.features, current.centers).item()
+                next_value = model.value(current).item()
         report = _update(model, optimizer, samples, next_value, settings, rng)
         reports.append(report)
         # 타슈의 자정 직후처럼 직전 실적이 부족하면 첫 행동이 나올 때까지 저장을 미룬다.
