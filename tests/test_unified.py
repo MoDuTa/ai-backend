@@ -87,6 +87,10 @@ def check_periods(plan, months, monkeypatch):
         second = period_report(folder, (b,), (c,))
         first = period_report(folder, (a,), (c,))
         absent = period_report(folder, (b,), (a,))
+    assert [m.month for m in both.monthly] == [a, b, c]
+    assert [m.role for m in both.monthly] == ["학습", "학습", "검증"]
+    assert both.monthly[0].groups["weather"] == 0
+    assert all(m.targets for m in both.monthly)
     assert first.groups["weather"].status == "학습 불가"
     assert both.groups["weather"].training.missing_months == (a,)
     assert "weather" not in first.selectable

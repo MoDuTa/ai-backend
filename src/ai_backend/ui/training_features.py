@@ -13,6 +13,10 @@ from ai_backend.ui.training_settings_state import TrainingSettingsState
 
 
 def render_coverage(report, labels):
+    if report.monthly:
+        from ai_backend.ui.quality_matrix import quality_matrix
+
+        quality_matrix(report.monthly, labels)
     ui.label("피처 보유율 · 피처 행 기준, 묶음 중 하나라도 유효한 행").classes(
         "font-semibold"
     )
