@@ -23,6 +23,8 @@ uv run --locked python -m ai_backend.features.build_monthly_dataset --drive-root
 
 대전 타슈 모델 C를 인계받았다면 [대전 학습 인계 요약](docs/daejeon/QUICKSTART.md)부터 읽으세요. [환경 준비](docs/daejeon/README.md), [월별 생성](docs/daejeon/04-dataset.md), [첫 학습](docs/daejeon/05-training.md)을 따라 실행하고 [실험 진행표](docs/daejeon/08-experiments.md)에 결과를 기록하세요.
 
+강화학습과 재배치 시뮬레이터는 [설계 요약과 작업 순서](docs/reinforcement/README.md)에서 시작하세요. [구현 계획](docs/reinforcement/implementation-plan.md)에는 기존 코드의 재사용 범위와 커밋별 완료 기준이 있습니다. 현재 화면에서 실행할 수 있는 기능은 [지역별 실행 안내](#재배치-실험의-지역-선택)를 참고하세요.
+
 피처 조합의 폴더명이 추정 0건 접미사를 포함해 255바이트를 초과하면 정렬한 조합명에서 SHA-256 앞 32자리를 구해 `features-set_<ID>`로 줄입니다. 추정 0건 접미사는 유지합니다. 로컬 목록은 월별 `manifest.json`의 `feature_groups`로 조합을 확인하며 원격 화면에는 ID가 표시됩니다.
 
 서울에서 피처를 선택해 생성하면 기상·강수형태에는 `-wx2`, 해면기압에는 `-pa1`을 조합명에 추가합니다. 두 정책을 함께 쓰면 `-wx2-pa1`이고 추정 0건 표시는 마지막에 붙습니다. 로컬과 Drive에서 같은 이름을 사용합니다. 이전 경로도 조회할 수 있으며 새 정책으로 실험하려면 새 조합으로 대상 월을 모두 생성하세요. 같은 버전의 다른 산출물은 자동 교체하지 않습니다.
@@ -1794,6 +1796,8 @@ uv run --locked --group rl python -m ai_backend.api.seoul --drive-root "$drive" 
 ## 재배치 실험의 지역 선택
 
 **강화학습**과 **시뮬레이션** 탭은 서울과 대전에서 모두 사용할 수 있습니다. 서울은 정책 E·F, 대전은 마일리지 정책 E를 지원합니다. 지역을 바꾸면 해당 지역의 날짜와 저장 기록을 불러옵니다.
+
+> 아래 설정과 예시는 기존 구현 기준입니다. [①~⑭ 설계](docs/reinforcement/design.md)의 동적 예측, E 5개·F 15개 행동, 반납 후 합산 승인과 대전 F는 다음 판본에서 구현·검증할 항목입니다. 기존 모델을 새 행동표로 해석하지 마세요.
 
 일괄 실험과 최종 시험 CLI에서 `--region seoul`을 생략하면 서울을 사용합니다. 등록되지 않은 지역을 지정하면 실행을 중단합니다. `--drive-root`에는 항상 공유 루트 `bike-ai`를 전달합니다. 서울의 대여소·재고·운행·평소 이용량과 공유 학습셋은 지도학습과 같은 저장 경로 규칙으로 찾습니다.
 
