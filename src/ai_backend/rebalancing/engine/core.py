@@ -19,9 +19,10 @@ from ..contracts import (
     StationAction,
     TruckTask,
 )
-from ..contracts.state import PendingWork
+from ..contracts.state import PendingWork, check_lead
 from .balance import BikeBalance, ConservationError, Fleet
 from .citizens import CitizenChoice, CitizenResponse, ReturnOption
+from .cutoff import LEAD, CutoffWindow, Opening
 from .dispatch_history import DispatchHistory
 from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider
@@ -42,6 +43,10 @@ class VehicleOperations(Protocol):
     def input_signature(self) -> dict: ...
 
     def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
+
+    def dispatch_at(
+        self, decision: PolicyDecision, actual: NetworkSnapshot
+    ) -> Mapping[str, tuple[TruckTask, ...]]: ...
 
     def dispatch(
         self, decision: PolicyDecision, *, checked_at: datetime | None = None
@@ -115,7 +120,19 @@ class SimulationEngine:
         mileage_seed: int = 0,
         midpoint_dispatch: bool = False,
         return_limit: ReturnLimit = ReturnLimit.RACKS,
+        lead_minutes: int = 0,
+        opening: Opening | None = None,
     ) -> None:
+        check_lead(lead_minutes)
+        if initial.lead_minutes:
+            raise ValueError("선행 관측을 환경 초기 재고로 사용할 수 없습니다.")
+        if opening is not None and not lead_minutes:
+            raise ValueError("이전 관측은 2분 선행 모드에서만 사용합니다.")
+        self.lead_minutes = lead_minutes
+        self._opening = opening or Opening()
+        self._window = CutoffWindow(initial, self._opening) if lead_minutes else None
+        self._first = initial.at
+        self._recover = False
         self._return_limit = ReturnLimit(return_limit)
         if midpoint_dispatch and vehicles is None:
             raise ValueError("5분 점검에는 실제 차량 배차 모듈이 필요합니다.")
@@ -225,6 +242,10 @@ class SimulationEngine:
     def snapshot(self) -> NetworkSnapshot:
         return self._snapshot
 
+    @property
+    def observation_cutoff(self) -> datetime:
+        return self.snapshot.at - timedelta(minutes=self.lead_minutes)
+
     def input_signature(self) -> dict:
         """학습 재개 전 초기 상태와 실제 운행·배차 입력을 대조한다. 원본 행은 남기지 않는다."""
         from hashlib import sha256
@@ -239,6 +260,20 @@ class SimulationEngine:
         observation = self.observe()
         fleet = self._vehicles
         return {
+            "lead_minutes": self.lead_minutes,
+            "opening_sha256": digest(
+                (
+                    self._opening.observed_at,
+                    self._opening.received_at,
+                    self._opening.assumed_receipt,
+                    sorted(self._opening.covered),
+                    *self._opening.stations,
+                    *self._opening.centers,
+                    *self._opening.trades,
+                )
+            )
+            if self._window
+            else None,
             "center_mapping_sha256": digest(
                 sorted((s.station_no, s.center_id) for s in snapshot.stations)
             ),
@@ -295,24 +330,37 @@ class SimulationEngine:
         """아직 대안 지점에 도착하지 않은 이동. 정책 관측과 분리한다."""
         return MappingProxyType(self._fleet.pending)
 
+    @property
+    def full_plan(self) -> bool:
+        at = self.snapshot.at
+        if at == planning_period(at):
+            return True
+        # 첫 계획의 예측·재고가 전부 빠지면 02시까지 기다리지 않고 한 번 복구한다.
+        return bool(self._window and at == self._first + STEP and self._recover)
+
     def observe(self) -> PolicyInput:
         """현재 구간의 사건을 처리하기 전에 전역 상태를 한 번만 예측한다."""
         self._ensure_usable()
         if self._observation is None:
             at = self.snapshot.at
-            full_plan = at == planning_period(at)
+            window = self._window
+            visible = window.snapshot if window else self.snapshot
+            full_plan = self.full_plan
             forecasts = (
-                self._predictor.predict(self.snapshot, full_plan=full_plan)
+                self._predictor.predict(visible, full_plan=full_plan)
                 if self._predictor is not None
                 else {}
             )
             self._observation = self._planner.observe(
-                self.snapshot,
+                visible,
                 forecasts,
                 full_plan=full_plan,
-                complete_routes=self._vehicles is not None,
-                budget=self.budget,
+                complete_routes=self._vehicles is not None
+                and (not window or at != self._first),
+                budget=window.budget if window else self.budget,
             )
+            if window and at == self._first:
+                self._recover = full_plan and not self._observation.projections
         return self._observation
 
     def plan(self, actions: Mapping[str, StationAction] | None = None) -> StepPlan:
@@ -340,7 +388,10 @@ class SimulationEngine:
     def _dispatch(self, decision: PolicyDecision) -> StepPlan:
         plans = {}
         if self._vehicles is not None:
-            plans.update(self._vehicles.dispatch(decision))
+            if self._window:
+                plans.update(self._vehicles.dispatch_at(decision, self.snapshot))
+            else:
+                plans.update(self._vehicles.dispatch(decision))
         elif self._dispatcher is not None:
             for center_id in sorted(c.center_id for c in self.snapshot.centers):
                 tasks = tuple(self._dispatcher.plan(center_id, decision))
@@ -422,7 +473,10 @@ class SimulationEngine:
             (*ongoing, *choices),
             distance,
             midnight_pending=midnight_pending,
+            actual=self.snapshot,
         )
+        if self._window:
+            self._window.close(interval)
         updated = interval.finish(stop)
         self._balance = self._fleet.measure(updated)
         # 23:50 구간의 승인 결과는 다음 날 일 한도 초기화 전에 고정한다.
@@ -448,17 +502,28 @@ class SimulationEngine:
     def _interval_events(self, plans, interval, stop, distance):
         """G는 같은 지급 행동을 유지한다. 중간 점검에는 5분 경계 직전까지의 사건만 보인다."""
         vehicles = self._vehicles
+        cutoff = stop - LEAD
         if vehicles is None:
+            if self._window:
+                yield from self._queue.before(cutoff)
+                self._window.capture(interval, stop, self.budget)
             yield from self._queue.before(stop)
             return
         start = self.snapshot.at
-        ends = (start + STEP / 2, stop) if self._midpoint_dispatch else (stop,)
+        ends = []
+        if self._midpoint_dispatch:
+            ends.append(start + STEP / 2)
+        if self._window:
+            ends.append(cutoff)
+        ends.append(stop)
         for end in ends:
             vehicles.start(self._queue, start, end)
             yield from self._queue.before(end)
             vehicles.finish(interval)
             distance.update(vehicles.step_distance_m)
-            if end != stop:
+            if end == cutoff:
+                self._window.capture(interval, stop, self.budget)
+            elif end != stop:
                 observation = PolicyInput(
                     interval.dispatch_state(),
                     {},
@@ -475,4 +540,4 @@ class SimulationEngine:
                         vehicles.new_assignments,
                     )
                 )
-                start = end
+            start = end

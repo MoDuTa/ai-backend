@@ -118,6 +118,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             "episode_seed": self._episode_seed,
             "step": self._steps,
             "at": self._engine.snapshot.at.isoformat(),
+            "observation_cutoff": self._engine.observation_cutoff.isoformat(),
             "bike_total": self._engine.balance.total,
             "active": int(city.active.sum()) if city is not None else 0,
             "inactive": dict(Counter(r for r in city.inactive_reason if r))

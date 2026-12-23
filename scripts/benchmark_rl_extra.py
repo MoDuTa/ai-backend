@@ -72,13 +72,19 @@ def route_probe(engine, meter, stack):
 def advanced(args, data, mode, meter, factory, stack):
     if mode == "or":
         return route_probe(factory(args.day, args.seed), meter, stack)
+    from ai_backend.rebalancing.experiment_settings import Experiment
     from ai_backend.rebalancing.gym_env import RebalancingEnv
     from ai_backend.rebalancing.joint_policy import ActionSpace
     from ai_backend.rebalancing.observations import SlotLayout
 
     # Gym은 reset seed에서 별도 시민 시드를 뽑는다. 타 모드와 같은 시민 시드를 명시한다.
     layout = SlotLayout.union([data.initial])
-    env = RebalancingEnv([args.day], layout, lambda day, _: factory(day, args.seed))
+    env = RebalancingEnv(
+        [args.day],
+        layout,
+        lambda day, _: factory(day, args.seed),
+        experiment=Experiment(lead_minutes=args.lead_minutes),
+    )
     stack.callback(env.close)
     meter.wrap(stack, RebalancingEnv, "_observe", "B09")
     if mode == "08":

@@ -163,7 +163,12 @@ def run_batch(
     with (
         TemporaryDirectory(dir=root, prefix=".pending-") as tmp,
         Preflight(
-            area, days, "test" if _trial else "batch", purpose, output.name
+            area,
+            days,
+            "test" if _trial else "batch",
+            purpose,
+            output.name,
+            lead_minutes=experiment.lead_minutes,
         ) as audit,
     ):
         stage = Path(tmp) / "result"
@@ -171,7 +176,14 @@ def run_batch(
         audit.report["training_seeds"] = list(pairs)
         stage.mkdir()
         datasets = datasets or inputs.datasets(drive)
-        source = ModelCSource(model_c, datasets, Path(tmp), days, region=area.id)
+        source = ModelCSource(
+            model_c,
+            datasets,
+            Path(tmp),
+            days,
+            region=area.id,
+            lead_minutes=experiment.lead_minutes,
+        )
         for pair in records.values():
             trained = pair["E"]["spec"].get("predictor_version", "")
             if trained and trained != "model-c:" + source.metadata["model"]:
@@ -188,14 +200,21 @@ def run_batch(
         )
         if test_days:
             check_model_period(
-                source.metadata, min(test_days), "최종 시험", independent=True
+                source.metadata,
+                min(test_days),
+                "최종 시험",
+                independent=True,
+                lead_minutes=experiment.lead_minutes,
             )
         if any(
             pair["E"]["spec"].get("predictor_version", "").startswith("model-c:")
             for pair in records.values()
         ):
             check_model_period(
-                source.metadata, date.fromisoformat(training_start), "정책 학습"
+                source.metadata,
+                date.fromisoformat(training_start),
+                "정책 학습",
+                lead_minutes=experiment.lead_minutes,
             )
         if _trial:
             validation = [
@@ -212,7 +231,7 @@ def run_batch(
             versions = freeze_inputs(drive, datasets, source, [*days, *test_days])
         for day in sorted(days):
             audit.begin(day)
-            data = inputs.load_day(drive, day, area.directory("cache"))
+            data = audit.load_day(inputs, drive, day, area.directory("cache"))
             average, predictions = checked_predictions(
                 inputs, drive, day, source, versions
             )

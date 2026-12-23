@@ -87,6 +87,10 @@ class DailyForecast:
 
     def predict(self, snapshot, *, full_plan):
         at = snapshot.at
+        if snapshot.lead_minutes > self.metadata.get("feature_period", {}).get(
+            "lead_minutes", 0
+        ):
+            raise PeriodConflict("저장 예측의 피처 확인 시각이 관측 마감보다 늦습니다.")
         if at.date() != self.day:
             raise ValueError("저장 예측과 실행 날짜가 다릅니다.")
         return self.slots[at.hour * 6 + at.minute // 10]
@@ -145,7 +149,9 @@ class ModelCSource:
         days: tuple[date, ...],
         *,
         region: str = SEOUL,
+        lead_minutes: int = 0,
     ):
+        self.lead_minutes = lead_minutes
         self.region = get_region(region)
         selected = read_model_run(folder, "local")
         self.region.check(selected.manifest)
@@ -209,7 +215,9 @@ class ModelCSource:
                 raise ValueError("실험 중 피처 판본이 교체됐습니다.")
             self.manifest = manifest
             self.month = month
-        period = feature_period(self.manifest, day, self.columns)
+        period = feature_period(
+            self.manifest, day, self.columns, lead_minutes=self.lead_minutes
+        )
         model = self.model
         with duckdb.connect(config={"threads": 2}) as db:
             if model.algorithm == "lightgbm":
@@ -226,7 +234,7 @@ class ModelCSource:
                 day,
                 scorer,
                 model.horizon.targets,
-                allow_recovery=allow_recovery,
+                allow_recovery=allow_recovery or self.lead_minutes == 2,
                 region=self.region.id,
             )
         return DailyForecast(

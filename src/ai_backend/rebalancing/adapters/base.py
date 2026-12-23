@@ -7,7 +7,7 @@ import numpy as np
 from sklearn.neighbors import BallTree
 
 from ..contracts import NetworkSnapshot
-from ..engine import ReturnLimit, ReturnOption, SimulationEngine, Trip
+from ..engine import Opening, ReturnLimit, ReturnOption, SimulationEngine, Trip
 from ..engine.citizens import RADIUS_M
 
 EARTH_RADIUS_M = 6_371_000
@@ -30,6 +30,7 @@ class CityDay:
     # 제외 집계에는 이월·외부 운행도 들어가므로 당일 지역 내 매핑 누락을 따로 둔다.
     unmapped_local_trips: int = 0
     recent_quality: dict = field(default_factory=dict)
+    opening: Opening | None = None
 
     def engine(
         self, *, radius_m: float = 300, neighbor_radius_m: float = 300, **components
@@ -60,6 +61,7 @@ class CityDay:
         return SimulationEngine(
             replace(self.initial, stations=stations),
             self.trips,
+            opening=self.opening,
             carry_in=self.carry_in,
             external_stations=self.external,
             return_limit=self.return_limit,

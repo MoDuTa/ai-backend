@@ -20,6 +20,7 @@ from unittest.mock import patch
 import numpy as np
 
 from ai_backend.rebalancing.adapters import seoul
+from ai_backend.rebalancing.adapters.opening import with_opening
 from ai_backend.rebalancing.benchmark import _peak_bytes
 from ai_backend.rebalancing.contracts import Demand, StationForecast
 from ai_backend.rebalancing.engine import CitizenResponse, core
@@ -33,6 +34,7 @@ from ai_backend.rebalancing.engine.mileage import (
 from ai_backend.rebalancing.evaluation.dispatch import mock_network
 from ai_backend.rebalancing.evaluation.holdout import record_usage
 from ai_backend.rebalancing.evaluation.scenarios import scenario_engine
+from ai_backend.rebalancing.experiment_settings import Experiment
 from ai_backend.rebalancing.fieldops import vehicles
 from ai_backend.rebalancing.observations import RECENT_COLUMNS, RECENT_VALID
 from ai_backend.rebalancing.policies import ForecastMileage, NoMileage
@@ -171,6 +173,9 @@ def load(args):
             seoul, "daily_trips", read_cached if args.cache_id else original
         ):
             data = adapter.load_day(args.drive, day, args.cache)
+            data = with_opening(
+                data, args.drive, args.cache, "seoul", args.lead_minutes
+            )
         timings.append(clock() - start)
         if len(timings) == 1:
             summary = data.summary()
@@ -198,7 +203,11 @@ def forecast(args, meta):
 
     with TemporaryDirectory(dir=args.out) as tmp:
         source = supervised.ModelCSource(
-            args.model, args.datasets, Path(tmp), (args.day,)
+            args.model,
+            args.datasets,
+            Path(tmp),
+            (args.day,),
+            lead_minutes=args.lead_minutes,
         )
         with patch.object(supervised, "nonnegative_estimates", measure):
             day = source(args.day)
@@ -226,6 +235,7 @@ def run(args, data, mode, predictor, meter):
             10 if routed else 0,
             CitizenResponse(seed=seed),
             experiment_limits(DEFAULT_DAILY_BUDGET),
+            experiment=Experiment(lead_minutes=args.lead_minutes),
         )[0]
 
     with ExitStack() as stack:
@@ -347,6 +357,7 @@ def main():
     )
     parser.add_argument("--day", type=date.fromisoformat, default=date(2025, 7, 2))
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--lead-minutes", type=int, choices=(0, 2), default=0)
     parser.add_argument(
         "--device", choices=["cpu", "cuda"], default="cpu", help="08 PPO 장치"
     )
@@ -381,6 +392,10 @@ def main():
 
     meta = {
         "day": str(args.day),
+        "lead_minutes": args.lead_minutes,
+        "observation_mode": "development_assumed_receipt"
+        if args.lead_minutes
+        else "development_zero_lead",
         "seed": args.seed,
         "steps": args.steps,
         "cache_id": args.cache_id,

@@ -186,7 +186,7 @@ class Interval:
             tuple(self._centers.values()),
         )
 
-    def finish(self, stop: datetime) -> NetworkSnapshot:
+    def finish(self, stop: datetime, *, previous=None, prefix=None) -> NetworkSnapshot:
         def advance(station: StationState) -> StationState:
             number = station.station_no
             observed = station.operating and station.inventory is not None
@@ -198,7 +198,10 @@ class Interval:
             # 성공한 시민 사건만 포함한다. 차량 상하차는 재고에만 반영한다.
             # 합계로 주어진 직전 30·60분을 임의로 나누지 않는다. 없는 과거 칸은
             # 미확인으로 밀어 넣고 매 회차 가장 오래된 한 칸만 교체한다.
-            history = station.usage_history or (station.recent_10m,)
+            prior = previous.by_station[number] if previous is not None else station
+            if prefix is not None:
+                usage = Usage.total((prefix[number], usage))
+            history = prior.usage_history or (prior.recent_10m,)
             if len(history) < 5:
                 history = (Usage(),) * (5 - len(history)) + history
             changes = {
@@ -214,4 +217,5 @@ class Interval:
             stop,
             tuple(advance(s) for s in self._start.stations),
             tuple(self._centers.values()),
+            lead_minutes=previous.lead_minutes if previous is not None else 0,
         )

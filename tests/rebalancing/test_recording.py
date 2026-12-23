@@ -118,12 +118,34 @@ def test_previous_policy_observation_is_replay_only(sample):
         )
 
 
-def test_versioned_replay_and_legacy_events_stay_separate(sample):
+def test_versioned_replay_and_legacy_events_stay_separate(sample, monkeypatch):
+    from ai_backend.rebalancing.engine import Opening
     from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
+    from ai_backend.rebalancing.experiment_settings import Experiment
 
     settings = Settings("A", DAY, "average", 0)
     key = validation.validate_day(sample, settings)
-    other = validation.validate_day(sample, replace(settings, purpose="main"))
+    with pytest.raises(ValueError, match="개발 전용"):
+        validation.validate_day(sample, replace(settings, purpose="main"))
+
+    def observed(data, *_):
+        at = START - timedelta(minutes=2)
+        return replace(
+            data,
+            opening=Opening(
+                observed_at=at,
+                received_at=at,
+                stations=(StationState("A", "mock-1", 20, 3, True),),
+                covered=frozenset({"A"}),
+            ),
+        )
+
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.opening.with_opening", observed
+    )
+    other = validation.validate_day(
+        sample, replace(settings, purpose="main", experiment=Experiment(lead_minutes=2))
+    )
     with pytest.raises(ValueError, match="실행 용도"):
         compare_replays(key, other)
     folder = recording.root() / key

@@ -17,6 +17,7 @@ def purpose_field():
 
 
 LABELS = {
+    "lead_minutes": "관측 마감",
     "trucks_per_center": "센터별 트럭 수",
     "speed_kmh": "운행 속도 (km/h)",
     "service_seconds": "대당 상하차 (초)",
@@ -40,6 +41,7 @@ def describe(experiment, intercept):
     return (
         f"시민 반응 {intercept:g} · 센터별 트럭 {experiment.trucks_per_center}대 · "
         f"{experiment.speed_kmh:g}km/h · 대당 {experiment.service_seconds}초"
+        f" · 관측 {experiment.lead_minutes}분 전"
     )
 
 
@@ -48,12 +50,17 @@ class ExperimentPanel:
 
     def __init__(self):
         self.controls = {}
+        self.controls["lead_minutes"] = ui.select(
+            {0: "적용 직전 (개발용)", 2: "2분 전 (과거 수신 시각 가정)"},
+            label=LABELS["lead_minutes"],
+            value=0,
+        ).classes("w-full")
         with ui.expansion("트럭 조건과 보상 가중치", icon="tune").classes("w-full"):
             for title, keys in (
                 ("모의 트럭 · 적재 한도 15대", tuple(self.defaults)[:3]),
                 (
                     "단위당 감점 · 값이 클수록 해당 비용을 줄이는 데 집중합니다.",
-                    tuple(self.defaults)[3:],
+                    tuple(Experiment().weights),
                 ),
             ):
                 ui.label(title).classes("subtle")

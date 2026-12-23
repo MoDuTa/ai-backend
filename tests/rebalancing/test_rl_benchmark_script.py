@@ -167,7 +167,9 @@ def test_two_steps_on_small_network(bench, tmp_path, mode):
     locations = {str(i): (37.5, 127 + i / 1000) for i in range(1, 4)}
     city = mock_network(NetworkSnapshot(at, stations), locations, 1)
     data = CityDay("2025-06", city, locations, (), (), frozenset(), {}, {}, 0, ())
-    args = Namespace(day=at.date(), steps=2, seed=42, out=tmp_path, device="cpu")
+    args = Namespace(
+        day=at.date(), steps=2, seed=42, out=tmp_path, device="cpu", lead_minutes=0
+    )
     predictor = FixedDemandPredictor(
         StationForecast(Demand(1, 1), Demand(1, 1), Demand(2, 2))
     )

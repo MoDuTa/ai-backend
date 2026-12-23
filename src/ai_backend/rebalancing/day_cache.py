@@ -12,7 +12,12 @@ class _DayWriter(Pickler):
     def reducer_override(self, value):
         if isinstance(value, NetworkSnapshot):
             # 읽기 전용 인덱스는 초기 상태를 복원할 때 다시 만든다.
-            return NetworkSnapshot, (value.at, value.stations, value.centers)
+            return NetworkSnapshot, (
+                value.at,
+                value.stations,
+                value.centers,
+                value.lead_minutes,
+            )
         return NotImplemented
 
 

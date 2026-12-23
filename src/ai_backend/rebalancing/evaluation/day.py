@@ -16,7 +16,7 @@ from ..engine import (
     SimulationEngine,
     StepReward,
 )
-from ..engine.core import STEP, planning_period
+from ..engine.core import STEP
 from ..engine.inventory import cumulative_net
 from ..engine.rewards import REWARD_WEIGHTS
 from .dispatch import schedule_visits
@@ -118,6 +118,9 @@ def run_day(
     begin = perf_counter()
     for index in range(STEPS):
         before = perf_counter()
+        actual = engine.snapshot
+        full_plan = engine.full_plan
+        budget = engine.budget
         plan = engine.plan()
         if mock:
             controls["visits"] += schedule_visits(engine)
@@ -140,7 +143,7 @@ def run_day(
         execution += perf_counter() - planned
         observation = plan.decision.observation
         # 매 구간 시작 시각의 관측치다. 성공한 초과 반납 건수와 지속시간 표본을 구분한다.
-        for station in observation.snapshot.stations:
+        for station in actual.stations:
             if (
                 station.operating
                 and station.capacity > 0
@@ -153,14 +156,13 @@ def run_day(
         controls["with_range"] += len(
             observation.projections.keys() & observation.ranges.keys()
         )
-        if observation.snapshot.at == planning_period(observation.snapshot.at):
+        if full_plan:
             ranges.update(observation.range_status.values())
             controls["plans"] += 1
             controls["long"] += sum(
                 p.after_120m is not None for p in observation.projections.values()
             )
 
-        budget = observation.budget
         for payment in result.payments:
             if budget and payment.approved and stopped_at is None:
                 budget = replace(budget, remaining=budget.remaining - payment.approved)
@@ -271,6 +273,7 @@ def run_day(
         }
     return {
         "scenario": "mock_dispatch" if mock else "no_truck",
+        "lead_minutes": engine.lead_minutes,
         **({"station_attempts": attempts} if include_stations else {}),
         "steps": STEPS,
         "reward": _reward_report(reward_steps, station_failures, mock, weights),

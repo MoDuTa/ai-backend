@@ -43,7 +43,12 @@ def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **component
         speed_kmh=experiment.speed_kmh, service_seconds=experiment.service_seconds
     )
     fleet = VehicleFleet(trucks, depots, data.locations, settings)
-    engine = data.engine(predictor=predictor, vehicles=fleet, **components)
+    engine = data.engine(
+        predictor=predictor,
+        vehicles=fleet,
+        lead_minutes=experiment.lead_minutes,
+        **components,
+    )
     return engine, fleet
 
 

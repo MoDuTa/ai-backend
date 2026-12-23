@@ -124,18 +124,22 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
             [policy] = user.find(kind=ui.toggle).elements
             [device] = user.find(kind=ui.select, content="학습 장치").elements
             [purpose] = user.find(kind=ui.select, content="실행 용도").elements
+            [lead] = user.find(kind=ui.select, content="관측 마감").elements
+            assert lead.value == 0
             assert purpose.value == "development"
             assert device.value == "auto"
             with user:
                 policy.set_value("F")
                 device.set_value("cuda")
                 purpose.set_value("main")
+                lead.set_value(2)
             start = user.find(kind=ui.button, content="새 정책 학습")
             start.click()
             await user.should_see("70 / 100곳", retries=50)
             await user.should_see("28.0%")
             await user.should_see("-1.25")
             assert slot.policy.status.request.policy == "F"
+            assert slot.policy.status.request.experiment.lead_minutes == 2
             assert slot.policy.status.request.purpose == "main" and not purpose.enabled
             assert slot.policy.status.request.device == "cuda" and not device.enabled
             await user.should_see("학습 장치 · GPU · 테스트 장치")

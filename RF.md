@@ -1,5 +1,7 @@
 # 모두타 서울 재배치 강화학습 작업 기록
 
+**환경 개편 05** · [2분 선행 관측과 미래 정보 유출 방지](docs/reinforcement/observation-cutoff.md)에 서울 하루 검증, 자정 미확인 처리와 본 실험 준비 조건을 기록했다.
+
 **환경 개편 04** · [자정 초기화와 최근 실적](docs/reinforcement/recent-history.md)에서 방향별 유효성, 기존 모델 호환 범위와 P31 재측정 결과를 확인한다.
 
 **환경 개편 03** · [기간 충돌과 입력 확보율 사전 검사](docs/reinforcement/preflight.md)에서 P65~67의 지역별 기록 위치, 자정 정답 경계, 근거 누락과 기간 위반의 차이를 확인한다.

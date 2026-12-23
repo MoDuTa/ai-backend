@@ -295,7 +295,7 @@ def rl_workspace(
                     DEFAULT_DAILY_BUDGET,
                     -1.5,
                     "auto",
-                    *panel.defaults.values(),
+                    *(panel.defaults[key] for key in panel.controls),
                 ),
             )
             policy.set_options(

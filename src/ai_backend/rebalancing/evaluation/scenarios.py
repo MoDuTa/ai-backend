@@ -46,7 +46,9 @@ def scenario_engine(
             replace(c, active_trucks=0, free_slots=0) for c in data.initial.centers
         )
         baseline = replace(data, initial=replace(data.initial, centers=empty))
-        return baseline.engine(predictor=predictor, **common), None
+        return baseline.engine(
+            predictor=predictor, lead_minutes=experiment.lead_minutes, **common
+        ), None
     return routed_engine(
         data, predictor, midpoint_dispatch=minutes == 5, experiment=experiment, **common
     )

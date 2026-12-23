@@ -1,10 +1,11 @@
 """P65~67. 정책을 적용하기 전, 이미 읽은 하루 입력만으로 지역별 검사 기록을 남긴다."""
 
 import json
-from datetime import time
+from datetime import time, timedelta
 from uuid import uuid4
 
-from ..predictors import HistoricalAveragePredictor
+from ..contracts.state import check_lead
+from ..predictors import FixedDemandPredictor, HistoricalAveragePredictor
 from ..regions import DAEJEON
 from .periods import KST, InsufficientInput, PeriodConflict, check_model_period
 
@@ -57,19 +58,24 @@ def coverage(data, region):
     }
 
 
-def forecast_coverage(data, predictor):
+def forecast_coverage(data, predictor, *, lead_minutes=0):
     ready = {
         s.station_no
         for s in data.initial.stations
         if s.operating and s.inventory is not None and s.capacity > 0
     }
-    if isinstance(predictor, HistoricalAveragePredictor):
+    if isinstance(predictor, (FixedDemandPredictor, HistoricalAveragePredictor)):
         short, full = predictor.covered_slots(ready)
     else:
         slots = getattr(predictor, "slots", None)
         if slots is None:
-            # 고정 가상 수요는 매 회차 같은 예측을 반환한다.
-            slots = [predictor.predict(data.initial, full_plan=True)] * 144
+            # 별도 슬롯 정보가 없는 대역도 정책과 동일한 마감을 지킨다.
+            visible = data.initial
+            if lead_minutes:
+                from ..engine.cutoff import CutoffWindow, Opening
+
+                visible = CutoffWindow(visible, data.opening or Opening()).snapshot
+            slots = [predictor.predict(visible, full_plan=True)] * 144
         short = sum(len(ready.intersection(slot)) for slot in slots)
         full = sum(
             slot[k].last_60m is not None
@@ -86,11 +92,14 @@ def forecast_coverage(data, predictor):
 class Preflight:
     """실패한 준비도 기록한다. 후보일을 자동 교체하거나 미검사일을 통과로 세지 않는다."""
 
-    def __init__(self, area, days, phase, purpose, run_id):
+    def __init__(self, area, days, phase, purpose, run_id, *, lead_minutes=0):
+        check_lead(lead_minutes)
+        self.lead_minutes = lead_minutes
         self.path = area.directory("preflight") / f"{uuid4().hex}.json"
         self.report = {
             "region": area.id,
             "phase": phase,
+            "lead_minutes": lead_minutes,
             "purpose": purpose,
             "run_id": run_id,
             "months": {},
@@ -116,7 +125,11 @@ class Preflight:
     def model(self, metadata, first_day, label, *, independent=False):
         self.report["model_c"] = metadata
         missing = check_model_period(
-            metadata, first_day, label, independent=independent
+            metadata,
+            first_day,
+            label,
+            independent=independent,
+            lead_minutes=self.lead_minutes,
         )
         self.report["model_missing"] = missing
         if missing and self.report["purpose"] == "main":
@@ -128,21 +141,66 @@ class Preflight:
         self.current["status"] = "checking"
         self.current["day"] = key
 
+    def load_day(self, inputs, drive, day, cache):
+        from ..adapters.opening import with_opening
+
+        return with_opening(
+            inputs.load_day(drive, day, cache),
+            drive,
+            cache,
+            self.report["region"],
+            self.lead_minutes,
+        )
+
     def inspect(self, data, **predictors):
         row = self.current
         at = data.initial.at.astimezone(KST)
         if at.date().isoformat() != row["day"] or at.time() != time():
             raise PeriodConflict("초기 재고의 자정 기준일이 다릅니다.")
         row.update(coverage(data, self.report["region"]))
+        opening = data.opening
+        cutoff = at - timedelta(minutes=self.lead_minutes)
+        row["observation"] = {
+            "first_cutoff": cutoff.isoformat(),
+            "first_window_start": (cutoff - timedelta(hours=1)).isoformat(),
+            "mode": "development_zero_lead"
+            if not self.lead_minutes
+            else (
+                "development_assumed_receipt"
+                if not opening or opening.assumed_receipt
+                else "timestamped"
+            ),
+            "first_stock_count": sum(s.inventory is not None for s in opening.stations)
+            if opening
+            else 0,
+            "observed_at": opening.observed_at.isoformat()
+            if opening and opening.observed_at
+            else None,
+            "received_at": opening.received_at.isoformat()
+            if opening and opening.received_at
+            else None,
+        }
         row["forecasts"] = {}
         missing = []
+        if not self.lead_minutes and self.report["purpose"] == "main":
+            missing.append(
+                "적용 직전 관측은 개발 전용입니다. 본 실험은 2분 선행 관측이 필요합니다."
+            )
+        if self.lead_minutes and (not opening or opening.assumed_receipt):
+            missing.append("전날 거래 수신 시각 미확인")
+        if self.lead_minutes and not row["observation"]["first_stock_count"]:
+            missing.append("전날 23:58 재고 미확인")
         for name, predictor in predictors.items():
             if getattr(predictor, "day", at.date()) != at.date():
                 raise PeriodConflict("예측 자료의 기준일이 다릅니다.")
-            forecast = forecast_coverage(data, predictor)
+            forecast = forecast_coverage(
+                data, predictor, lead_minutes=self.lead_minutes
+            )
             row["forecasts"][name] = forecast
             meta = getattr(predictor, "metadata", {})
             if "feature_period" in meta:
+                if meta["feature_period"].get("lead_minutes", 0) != self.lead_minutes:
+                    raise PeriodConflict("예측 피처와 정책의 관측 마감이 다릅니다.")
                 forecast["period"] = meta["feature_period"]
                 forecast["dataset_id"] = meta["dataset_id"]
                 missing.extend(meta["feature_period"]["missing"])

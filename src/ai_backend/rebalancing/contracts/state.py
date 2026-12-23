@@ -165,12 +165,19 @@ class NetworkSnapshot:
     at: datetime
     stations: tuple[StationState, ...]
     centers: tuple[CenterState, ...] = ()
+    # at은 정책 적용·예측 구간의 시작이다. 마감 이전의 사건만 이 스냅샷에 포함된다.
+    lead_minutes: int = 0
     by_station: Mapping[str, StationState] = field(
         init=False, repr=False, compare=False
     )
     neighbor_10m: Mapping[str, Usage] = field(init=False, repr=False, compare=False)
 
+    @property
+    def observation_cutoff(self) -> datetime:
+        return self.at - timedelta(minutes=self.lead_minutes)
+
     def __post_init__(self) -> None:
+        check_lead(self.lead_minutes)
         if (
             self.at.utcoffset() != timedelta(hours=9)
             or self.at.minute % 10
@@ -208,3 +215,8 @@ class NetworkSnapshot:
         object.__setattr__(self, "centers", centers)
         object.__setattr__(self, "by_station", MappingProxyType(index))
         object.__setattr__(self, "neighbor_10m", MappingProxyType(nearby))
+
+
+def check_lead(minutes: int) -> None:
+    if type(minutes) is not int or minutes not in (0, 2):
+        raise ValueError("관측 선행 시간은 0분 또는 2분이어야 합니다.")

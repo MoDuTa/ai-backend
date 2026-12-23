@@ -1,0 +1,156 @@
+"""정책용 시계. 실제 환경의 10분 경계와 2분 먼저 닫는 사건 창을 분리한다."""
+
+from collections import Counter
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+
+from ..contracts import CenterState, NetworkSnapshot, StationState, Usage
+from .events import EventKind
+
+LEAD = timedelta(minutes=2)
+WINDOW = timedelta(minutes=10)
+
+
+@dataclass(frozen=True, slots=True)
+class PriorTrade:
+    """전날 성공한 거래 한쪽만 전달한다. 대여 시점에는 미래 반납을 알 수 없다."""
+
+    station_no: str
+    kind: EventKind
+    at: datetime
+    received_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Opening:
+    """첫 관측용 원자료. 자정 환경의 재고와 10분 집계에서 역산하지 않는다."""
+
+    trades: tuple[PriorTrade, ...] = ()
+    # 해당 기간 수집이 확인된 지점만 사건 없음 = 0건으로 해석한다.
+    covered: frozenset[str] = frozenset()
+    observed_at: datetime | None = None
+    received_at: datetime | None = None
+    stations: tuple[StationState, ...] = ()
+    centers: tuple[CenterState, ...] = ()
+    assumed_receipt: bool = False
+
+
+class CutoffWindow:
+    """[이전 마감, T) 꼬리와 [T, 다음 마감) 성공 실적을 합쳐 한 칸씩 전진한다."""
+
+    def __init__(self, initial: NetworkSnapshot, opening: Opening):
+        boundary = initial.at - LEAD
+        if (opening.stations or opening.centers) and (
+            opening.observed_at != boundary or opening.received_at != boundary
+        ):
+            raise ValueError("첫 관측 시각과 수신 시각은 첫 마감과 일치해야 합니다.")
+        stations = {s.station_no: s for s in opening.stations}
+        centers = {c.center_id: c for c in opening.centers}
+        if (
+            len(stations) != len(opening.stations)
+            or len(centers) != len(opening.centers)
+            or stations.keys() - initial.by_station.keys()
+            or centers.keys() - {c.center_id for c in initial.centers}
+        ):
+            raise ValueError("첫 관측에 중복되거나 미등록인 대여소·센터가 있습니다.")
+
+        # 0~5는 [22:58,23:58), 6은 [23:58,00:00). 마지막 칸은 다음 결정에서만 쓴다.
+        start = boundary - 6 * WINDOW
+        counts = Counter()
+        self._late = []
+        for trade in opening.trades:
+            if trade.kind not in (EventKind.RENTAL, EventKind.RETURN):
+                raise ValueError("시민 대여·반납만 이전 실적에 사용할 수 있습니다.")
+            if trade.received_at < trade.at:
+                raise ValueError("거래 발생 전에 수신할 수 없습니다.")
+            if not start <= trade.at < initial.at:
+                continue
+            index = (trade.at - start) // WINDOW
+            if trade.received_at <= (boundary if index < 6 else boundary + WINDOW):
+                counts[trade.station_no, index, trade.kind] += 1
+            else:
+                self._late.append(trade)
+
+        def usage(key, index):
+            rentals = counts[key, index, EventKind.RENTAL]
+            returns = counts[key, index, EventKind.RETURN]
+            if rentals or returns or key in opening.covered:
+                return Usage(rentals, returns)
+            return Usage()
+
+        def first(s):
+            key = s.station_no
+            # 정적 기준판만 재사용한다. 자정 재고, 차량 잔량과 최근 합계는 복사하지 않는다.
+            row = stations.get(key)
+            if row is None:
+                row = StationState(key, s.center_id, s.capacity, None, s.operating)
+            elif row.center_id != s.center_id:
+                raise ValueError("첫 관측의 담당 센터가 다릅니다.")
+            return replace(
+                row,
+                neighbor_ids=s.neighbor_ids,
+                usage_history=tuple(usage(key, i) for i in range(6)),
+            )
+
+        self.snapshot = NetworkSnapshot(
+            initial.at,
+            tuple(first(s) for s in initial.stations),
+            tuple(
+                centers.get(c.center_id, CenterState(c.center_id))
+                for c in initial.centers
+            ),
+            lead_minutes=2,
+        )
+        self.tail = {key: usage(key, 6) for key in initial.by_station}
+        self.budget = None
+
+    def capture(self, interval, stop, budget):
+        """큐가 stop−2분을 넘기 전에 재고·센터·실적·예산을 함께 고정한다."""
+        self.snapshot = interval.finish(stop, previous=self.snapshot, prefix=self.tail)
+        if self._late:
+            self._apply_received(stop - LEAD)
+        self.budget = budget
+        self._rentals = interval.rentals.copy()
+        self._returns = interval.returns.copy()
+
+    def _apply_received(self, cutoff):
+        # 늦게 들어온 거래는 수신 후에도 원래 발생한 칸에만 넣는다. 이전 관측은 불변이다.
+        start = cutoff - 6 * WINDOW
+        waiting = []
+        updates = {}
+        for trade in self._late:
+            if trade.at < start or trade.station_no not in self.snapshot.by_station:
+                continue
+            if trade.received_at > cutoff:
+                waiting.append(trade)
+                continue
+            row = self.snapshot.by_station[trade.station_no]
+            history = updates.setdefault(trade.station_no, list(row.usage_history))
+            index = (trade.at - start) // WINDOW
+            previous = history[index]
+            history[index] = Usage(
+                (previous.rentals or 0) + int(trade.kind == EventKind.RENTAL),
+                (previous.returns or 0) + int(trade.kind == EventKind.RETURN),
+            )
+        self._late = waiting
+        if updates:
+            self.snapshot = replace(
+                self.snapshot,
+                stations=tuple(
+                    replace(s, usage_history=tuple(updates[s.station_no]))
+                    if s.station_no in updates
+                    else s
+                    for s in self.snapshot.stations
+                ),
+            )
+
+    def close(self, interval):
+        self.tail = {
+            s.station_no: Usage(
+                interval.rentals[s.station_no] - self._rentals[s.station_no],
+                interval.returns[s.station_no] - self._returns[s.station_no],
+            )
+            if s.operating and s.inventory is not None
+            else Usage()
+            for s in self.snapshot.stations
+        }
