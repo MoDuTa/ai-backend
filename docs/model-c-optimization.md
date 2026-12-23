@@ -50,11 +50,32 @@
 
 **정확성.** 8회 모두 완료했다. 실제 입력 열·데이터 판본·설정, 두 모델의 파일 해시, 유효 키 순으로 정렬한 정답과 복원 예측값의 해시가 일치했다. 구간별·통합 후보와 유효 표본은 각각 46,016건·92,032건이다. 월별·전체 수요 지표의 최대 절대 차이는 반납 MSE 8.89×10⁻¹⁶ 미만이었다. 배치 구성과 합산 순서에 따른 부동소수점 반올림 범위이며 검증 허용오차 10⁻¹⁰ 이내다. 통합 MAE 1.660539, MSE 4.005395, RMSE 2.001348, WAPE 22.140322%, R² 0.359139, Bias −0.000105다. Trial별 설정과 평가 결과는 같았으며 점수는 1.657762 / 7.500065다.
 
-**해석.** 검증 시간은 약 35%, scratch 피크는 약 60% 감소했다. 전체 시간 범위는 17.42~18.78초와 15.22~18.56초, Study는 3.71~3.96초와 3.43~3.81초로 겹친다. 전체 학습 및 탐색 속도 개선은 확정할 수 없다. 합산 RSS 차이도 작다. 프로세스 공유 페이지 중복, 관측 사이의 순간 피크와 외부 부하 영향이 있다. scratch 집계는 모델·MLflow·Study 저장소를 제외했다. 서울 30분은 실측 재고 평가가 없다. 대규모 실행과 최신 60·120분 재고 평가의 전후 비용은 미측정이다.
+**해석.** 검증 시간은 약 35%, scratch 피크는 약 60% 감소했다. 전체 시간 범위는 17.42~18.78초와 15.22~18.56초, Study는 3.71~3.96초와 3.43~3.81초로 겹친다. 전체 학습 및 탐색 속도 개선은 확정할 수 없다. 합산 RSS 차이도 작다. 프로세스 공유 페이지 중복, 관측 사이의 순간 피크와 외부 부하 영향이 있다. scratch 집계는 모델·MLflow·Study 저장소를 제외했다. 서울 30분은 실측 재고 평가가 없다. 대규모 실행과 120분 재고 평가의 전후 비용은 미측정이다.
+
+### 서울 60분 재고 포함 추가 비교
+
+같은 [측정 스크립트](../scripts/benchmark_random_forest.py)(`4811311b`)로 위 A와 B의 학습 코드를 각각 한 번 실행했다. [테스트 입력](../tests/test_random_forest_memory.py)의 `test_benchmark_round_trip_is_isolated`와 같은 서울 기록 기반 단일 정답 합성 자료를 사용했다. 2024.01 학습 → 02 검증, `features-base` 전체 열, XGBoost 제곱오차, 2회, 시드 42, `nthread=4`, DuckDB 2GB 조건이다.
+
+- 두 실행에서 입력 해시, 설정, 복원 후 수요·재고 지표와 표본 수가 일치했다. 60분 누적 대여는 후보 301건 중 250건, 재고는 후보 50건 중 1건을 채점했다. 재고 MAE는 모델 C 1.7981대, 직전 재고 유지 1대, 과거 평균 5대였다. 월별·시간대별 비교와 개선율도 같았다.
+- A → B 순서로 재고 입력 복사를 포함한 학습·검증·저장은 12.44 → 12.10초, 복원·재검증은 0.14 → 0.13초, 부모·자식 동시 합산 RSS의 관측 최대는 572.6 → 569.5 MiB였다. 임시 디스크 피크는 미측정이다. 단일 실행과 재고 관측 한 쌍으로 계산 동등성만 확인했다.
 
 ### 통합 회귀 검증
 
 Python 3.13.18과 `uv sync --locked --python 3.13`으로 준비한 환경에서 학습·평가 229개, 공통 학습셋 76개, 튜닝·워크플로우 등 177개를 검사했다. 28개 파일의 고유 테스트 482개 중 첫 실행에서 476개가 통과했다. 나머지 6개는 Windows의 긴 임시 경로에서 평가·Study 파일을 찾지 못하거나 SQLite 생성에 실패했다. 같은 코드로 짧은 경로에서 다시 실행해 6개 모두 통과했다. 긴 경로 자체의 호환성은 별도 확인이 필요하다.
+
+다음은 로컬 통과 기록에서 대조한 대표 사례다. 파일은 `tests/` 기준이며 모든 알고리즘과 지역·예측 시간의 조합을 전수 실행한 것은 아니다.
+
+| 이슈 #73 확인 항목 | 테스트 파일 | 통과한 테스트 |
+|---|---|---|
+| LightGBM 설정·저장 기록, Random Forest 복원 | `test_model_c_training.py` | `test_cli_settings_match_boosters_manifest_and_mlflow`, `test_random_forest_shared_bundle_revalidates_and_imports_mlflow` |
+| XGBoost·CatBoost 복원과 예측 | `test_model_c_training.py` | `test_xgboost_bundle_preserves_predictions_with_unseen_categories`, `test_catboost_shared_bundle_restores_categories_and_predictions` |
+| 30·60·120분별 2·4·6개 모델 | `test_prediction_horizons.py` | `test_prepare_and_fit_only_selected_intervals` |
+| 서울·대전 정답 정책, 대전 가중 학습 | `test_target_bundle.py`, `test_daejeon_target_policies.py` | `test_policy_models`, `test_six_weighted_models_round_trip` |
+| V3 선택 피처와 재개 조건 | `test_training_feature_selection.py` | `test_cli_records_subset_and_resume_cannot_override_it` |
+| Study 재개, 월별 재고 체크포인트 | `test_regional_tuning.py`, `test_model_c_metrics.py` | `test_daejeon_study_resume_requires_same_groups_and_experiment`, `test_resume_real_inventory_and_history` |
+| 로컬 전용 학습·평가와 캐시 제한 | `test_model_c_training.py`, `test_queue_staging.py` | `test_elevation_training_and_evaluation_stay_local`, `test_local_only_and_non_queue_inputs_are_not_retained` |
+| 통합 워크플로우 검증 재개와 지역별 대기열 | `test_training_workflow.py`, `test_training_platform_v3.py` | `test_prefect_resumes_validation_using_checked_artifacts`, `test_two_regions_share_queue_but_not_models_or_rankings` |
+| 리뷰 후 재고 입력 고정과 60·120분 지표 변화 감지 | `test_random_forest_memory.py` | `test_benchmark_round_trip_is_isolated`, `test_benchmark_checks_nested_inventory_scores` |
 
 Windows에서는 각 pytest 실행에 Worktree 안의 짧고 새로 만든 전용 경로를 사용한다. 예를 들어 아래 명령은 기존 자료가 있는 폴더를 재사용하지 않는다. pytest는 지정한 `--basetemp`의 기존 내용을 지울 수 있다.
 
