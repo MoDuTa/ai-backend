@@ -14,18 +14,77 @@ import psutil
 
 from ai_backend.duckdb_config import duckdb_memory_limit
 from ai_backend.features import target_bundle
+from ai_backend.features.registry import TARGET_EVIDENCE_FILES
 from ai_backend.local_job import local_job
 from ai_backend.scratch import scratch_root
 from ai_backend.training.evaluate_model_c import evaluate_saved_model
 from ai_backend.training.feature_selection import training_groups
+from ai_backend.training.model_c_data import month_end
 from ai_backend.training.model_catalog import read_model_run, saved_report
-from ai_backend.training.prediction_horizons import SUPPORTED_HORIZONS
+from ai_backend.training.monthly_checkpoint import (
+    InventorySnapshot,
+    inventory_inputs,
+    stage_inventory_inputs,
+)
+from ai_backend.training.prediction_horizons import (
+    SUPPORTED_HORIZONS,
+    PredictionHorizon,
+)
+from ai_backend.training.q04 import months_between
 from ai_backend.training.train_model_c import Selection, train_model_c
 from ai_backend.training.training_settings import (
     TRAINING_ALGORITHMS,
     load_training_settings,
     resolve_training_settings,
 )
+
+
+def _snapshot_inventory(
+    root: Path, selection: Selection, inventory_dir: Path, rental_dir: Path | None
+) -> dict:
+    """두 평가에서 같은 검증 월·이력·수집 근거 사본을 읽는다."""
+    evidence = None
+    if rental_dir is not None:
+        folder = rental_dir.resolve().parent / "features"
+        paths = tuple(folder / Path(name).name for name in TARGET_EVIDENCE_FILES)
+        if all(path.is_file() for path in paths):
+            evidence = paths
+
+    snapshot = InventorySnapshot()
+    versions = {}
+    cutoff = month_end(selection.validation_end)
+    for month in months_between(selection.validation_start, selection.validation_end):
+        inputs = inventory_inputs(
+            month, cutoff, inventory_dir, rental_dir, evidence, snapshot=snapshot
+        )
+        versions[month] = inputs
+        if inputs.get("stock"):
+            stage_inventory_inputs(root, month, inventory_dir, rental_dir, evidence, inputs)
+
+    # 일반 검증은 대여 집계의 형제 폴더인 features에서 수집 근거를 찾는다.
+    if (root / "evidence").is_dir():
+        (root / "evidence").rename(root / "features")
+    return versions
+
+
+def _verify_inventory(path: str, before, after) -> None:
+    """방법·월·시간대별로 항목 누락과 표본 변화는 정확히, 실수는 허용오차로 비교한다."""
+    if isinstance(before, dict) and isinstance(after, dict):
+        if before.keys() != after.keys():
+            raise ValueError(f"{path} 재검증 재고 항목이 다릅니다.")
+        for key, value in before.items():
+            _verify_inventory(f"{path}.{key}", value, after[key])
+        return
+    key = path.rsplit(".", 1)[-1]
+    if key.endswith("samples") or key == "history_days":
+        equal = before == after
+    elif isinstance(before, (int, float)) and isinstance(after, (int, float)):
+        equal = math.isclose(before, after, rel_tol=1e-10, abs_tol=1e-10)
+    else:
+        # 미산출(None)과 실패 월별 사유는 그대로 일치해야 한다.
+        equal = before == after
+    if not equal:
+        raise ValueError(f"{path} 재검증 재고 결과가 다릅니다.")
 
 
 def _verify_revalidation(report: dict, checked: dict, targets) -> None:
@@ -41,18 +100,16 @@ def _verify_revalidation(report: dict, checked: dict, targets) -> None:
             raise ValueError(f"재검증 피처 또는 검증 월이 다릅니다. {key}")
     if report.get("inventory_notes", []) != checked.get("inventory_notes", []):
         raise ValueError("재검증 재고 평가 경고가 다릅니다.")
-    for key in ("inventory_comparison", "inventory_comparison_120"):
-        saved = report.get(key, {})
-        restored = checked.get(key, {})
-        if saved.get("failures", {}) != restored.get("failures", {}):
-            raise ValueError(f"{key} 재검증 실패 월이 다릅니다.")
-        before = saved.get("overall", {})
-        after = restored.get("overall", {})
-        if any(
-            before.get(name) != after.get(name)
-            for name in ("candidate_samples", "observed_samples", "samples")
-        ):
-            raise ValueError(f"{key} 재검증 재고 표본이 다릅니다.")
+    for key in ("inventory_comparison", "inventory_comparison_120", "inventory_breakdown"):
+        _verify_inventory(key, report.get(key), checked.get(key))
+
+    if "monthly" not in report or "monthly" not in checked:
+        raise ValueError("재검증 월별 지표가 없습니다.")
+    if report["monthly"].keys() != checked["monthly"].keys():
+        raise ValueError("재검증 월별 지표의 평가 월이 다릅니다.")
+    for month, scores in report["monthly"].items():
+        # 여러 달을 함께 평가하면 개별 월에는 유효한 정답이 없는 타깃도 있다.
+        _verify_scores(scores, checked["monthly"][month], ())
 
     if "pooled_flows" not in report or "pooled_flows" not in checked:
         raise ValueError("재검증 통합 지표 또는 월별 평가 완료 상태를 확인하세요.")
@@ -152,6 +209,17 @@ def benchmark(
         # 실험용 모델과 MLflow DB를 격리한다. 사용자 Drive와 학습 이력에 쓰지 않는다.
         with TemporaryDirectory(prefix="rf-check-", dir=scratch_root()) as tmp:
             root = Path(tmp)
+            inventory_versions = {}
+            if (
+                region == "seoul"
+                and inventory_dir is not None
+                and PredictionHorizon(selection.max_minutes).inventory_minutes
+            ):
+                change_stage("inventory_snapshot", monotonic())
+                inventory_versions = _snapshot_inventory(root, selection, inventory_dir, rental_dir)
+                inventory_dir = root / "stock"
+                rental_dir = root / "history" if rental_dir is not None else None
+                change_stage("prepare", monotonic())
             folder = train_model_c(
                 dataset_dir,
                 root / "models",
@@ -207,6 +275,12 @@ def benchmark(
                 "stage_seconds": elapsed,
                 "overall": checked["overall"],
                 "inventory_notes": checked.get("inventory_notes", []),
+                "inventory_inputs": inventory_versions,
+                **{
+                    key: checked[key]
+                    for key in ("inventory_comparison", "inventory_comparison_120")
+                    if key in checked
+                },
                 "validation_months": run.validation_months,
                 "settings": run.manifest["training_settings"],
                 "features": len(run.columns),

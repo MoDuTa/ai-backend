@@ -921,7 +921,9 @@ uv run --locked python scripts/benchmark_random_forest.py --dataset-dir data/tra
 
 결과 JSON에서 `target_basis`, `target_policy`, `target_policy_version`, `training_features`, `feature_columns`, `validation_datasets`를 대조합니다. 대전 B와 C는 정답 파일이 같을 수 있습니다. `pooled_flows`는 모든 구간의 유효 표본을 합친 지표입니다. Optuna의 타깃별 동일 가중 평균과 구분합니다.
 
-`stage_seconds`는 진행 이벤트 사이의 경과 시간(초)입니다. 초기화와 검증 사본 준비(prepare), 월별 결합·인코딩(data), 워커 실행과 타깃 저장(fit), 검증·진단(score), 결과 저장(save), 모델 복원·재검증(reload)을 포함합니다. 순수 추론 시간은 별도로 측정합니다. [전후 측정과 실제 실험 계획](docs/model-c-optimization.md)에서 비교 조건과 표본 기준을 확인하세요.
+서울 60·120분 측정에서 `--inventory-dir`을 지정하면 검증에 필요한 재고 파일과 사용 가능한 대여 이력·수집 근거를 임시 폴더에 복사하고 체크섬을 확인합니다. 두 평가가 같은 사본을 사용하므로 사본을 저장할 디스크 공간이 필요합니다. 결과 JSON의 `inventory_inputs`에서 월별 입력 해시를 확인할 수 있습니다. `inventory_comparison`(60분)과 `inventory_comparison_120`(120분)에서는 모델 C·직전 재고 유지·과거 평균의 전체·월별·시간대별 점수, 개선율과 표본 확보율을 대조합니다. 표본 수는 정확히 일치해야 합니다.
+
+`stage_seconds`는 진행 이벤트 사이의 경과 시간(초)입니다. 재고 입력 사본을 만들 때는 해당 비용(`inventory_snapshot`)을 따로 표시하며 학습·검증·저장 시간에 포함합니다. 초기화와 검증 사본 준비(prepare), 월별 결합·인코딩(data), 워커 실행과 타깃 저장(fit), 검증·진단(score), 결과 저장(save), 모델 복원·재검증(reload)을 포함합니다. 순수 추론 시간은 별도로 측정합니다. [전후 측정과 실제 실험 계획](docs/model-c-optimization.md)에서 비교 조건과 표본 기준을 확인하세요.
 
 측정 JSON에서 `sampled_peak_rss_bytes`는 부모, `sampled_worker_peak_rss_bytes`는 하위 프로세스 전체, `sampled_combined_peak_rss_bytes`는 같은 시점의 부모와 하위 프로세스 RSS 합계 중 단계별 최댓값입니다. 여러 프로세스가 공유하는 메모리는 중복 집계될 수 있습니다. Windows의 `windows_peak_working_set_bytes`는 부모만 포함합니다.
 
