@@ -7,6 +7,7 @@ import re
 import shutil
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 OCI = "application/vnd.oci.image."
@@ -145,9 +146,10 @@ def export_image(archive, root, name, sha, image_id):
 
 def seal(root, descriptors, binding="local"):
     (root / "oci-layout").write_bytes(encode({"imageLayoutVersion": "1.0.0"}))
-    index = encode(
-        {"schemaVersion": 2, "manifests": descriptors, "annotations": {"io.moduta.binding": binding}}
-    )
+    annotations = {"io.moduta.binding": binding}
+    if binding != "local":
+        annotations["io.moduta.created"] = str(int(time.time()))
+    index = encode({"schemaVersion": 2, "manifests": descriptors, "annotations": annotations})
     (root / "index.json").write_bytes(index)
     return digest(index)
 
@@ -160,7 +162,12 @@ def verify(root, expected, targets, sha, binding="local"):
         json.loads((root / "oci-layout").read_bytes()) == {"imageLayoutVersion": "1.0.0"},
         "not an OCI layout",
     )
-    require(json.loads(index)["annotations"]["io.moduta.binding"] == binding, "run or approvals changed")
+    metadata = json.loads(index)
+    annotations = metadata["annotations"]
+    require(annotations["io.moduta.binding"] == binding, "run or approvals changed")
+    if binding != "local":
+        age = time.time() - int(annotations["io.moduta.created"])
+        require(0 <= age < 7 * 86400, "expired or future OCI bundle")
     seen = set()
 
     def checked(desc, kind):
@@ -179,7 +186,7 @@ def verify(root, expected, targets, sha, binding="local"):
         return path
 
     result = {}
-    for desc in json.loads(index)["manifests"]:
+    for desc in metadata["manifests"]:
         name = desc["annotations"][REF]
         require(name in targets and name not in result, "unexpected artifact target")
         manifest = json.loads(checked(desc, "manifest.v1+json").read_bytes())

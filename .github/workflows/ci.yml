@@ -77,7 +77,11 @@ jobs:
     if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      producer: ${{ steps.origin.outputs.attempt }}
       index: ${{ steps.images.outputs.index }}
       artifact: ${{ steps.archive.outputs.artifact-id }}
     steps:
@@ -86,9 +90,19 @@ jobs:
           persist-credentials: false
       - name: Test image policy and workflow without credentials
         run: python3 -B ci/checks.py
+      - name: Require the original OCI producer
+        id: origin
+        if: >-
+          github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          github.ref_protected && github.event.deleted == false &&
+          github.event.repository.fork == false && vars.ECR_PUBLISH_ENABLED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B ci/recovery.py
       - name: Build and smoke-test average and models without a network
         id: images
         env:
+          PRODUCER_ATTEMPT: ${{ steps.origin.outputs.attempt }}
           ECR_PUBLISH_ENABLED: ${{ vars.ECR_PUBLISH_ENABLED }}
           ECR_ACCOUNT_ID: ${{ vars.ECR_ACCOUNT_ID }}
           ECR_ROLE_ARN: ${{ vars.ECR_ROLE_ARN }}
@@ -105,10 +119,10 @@ jobs:
         id: archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: verified-${{ github.sha }}-${{ github.run_attempt }}
+          name: verified-${{ github.sha }}-${{ github.run_id }}
           path: ${{ runner.temp }}/verified-oci
           compression-level: 0
-          retention-days: 1
+          retention-days: 7
           if-no-files-found: error
 
   publish:
@@ -117,6 +131,7 @@ jobs:
     if: >-
       success() && !cancelled() &&
       needs.quality.result == 'success' && needs.docker.result == 'success' &&
+      needs.docker.outputs.producer != '' &&
       needs.docker.outputs.index != '' && needs.docker.outputs.artifact != '' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       github.ref_protected && github.event.deleted == false && github.event.after == github.sha &&
@@ -133,10 +148,13 @@ jobs:
       ECR_ACCOUNT_ID: ${{ vars.ECR_ACCOUNT_ID }}
       ECR_ROLE_ARN: ${{ vars.ECR_ROLE_ARN }}
       ECR_PUBLISH_TARGETS: ${{ vars.ECR_PUBLISH_TARGETS }}
+      PRODUCER_ATTEMPT: ${{ needs.docker.outputs.producer }}
       INDEX_DIGEST: ${{ needs.docker.outputs.index }}
       AWS_EC2_METADATA_DISABLED: 'true'
       AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: 'true'
     steps:
+      - name: Start publication budget before fetching the bundle
+        run: echo "PUBLISH_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

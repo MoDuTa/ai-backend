@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,7 +45,17 @@ class Plan:
     def binding(self):
         return oci.digest(
             oci.encode(
-                [REPOSITORY, os.environ["GITHUB_RUN_ID"], self.sha, self.account, self.role, self.targets]
+                [
+                    REPOSITORY,
+                    REPOSITORY_ID,
+                    OWNER,
+                    os.environ["GITHUB_RUN_ID"],
+                    os.environ["PRODUCER_ATTEMPT"],
+                    self.sha,
+                    self.account,
+                    self.role,
+                    self.targets,
+                ]
             )
         )
 
@@ -58,6 +69,10 @@ def plan():
     require(
         env["GITHUB_SERVER_URL"] == "https://github.com"
         and env["GITHUB_EVENT_NAME"] == "push"
+        and re.fullmatch("[1-9][0-9]*", env["GITHUB_RUN_ID"])
+        and re.fullmatch("[1-9][0-9]*", env["PRODUCER_ATTEMPT"])
+        and re.fullmatch("[1-9][0-9]*", env["GITHUB_RUN_ATTEMPT"])
+        and int(env["PRODUCER_ATTEMPT"]) <= int(env["GITHUB_RUN_ATTEMPT"])
         and event["deleted"] is False
         and env["GITHUB_REF"] == event["ref"] == MAIN
         and env["GITHUB_REF_PROTECTED"] == "true"
@@ -106,8 +121,29 @@ def plan():
     return Plan(sha, account, role, {n: mapping[n] for n in requested})
 
 
+# Keep two minutes of the 30 minute Job for cleanup, reporting and runner overhead.
+QUERY_SECONDS = 30
+COPY_SECONDS = 600
+WORK_SECONDS = 28 * 60
+
+
+class BudgetExhausted(Exception):
+    pass
+
+
+def timeout(limit, reserve=0):
+    elapsed = time.time() - int(os.environ["PUBLISH_STARTED"])
+    if elapsed < 0 or WORK_SECONDS - elapsed - reserve < 1:
+        raise BudgetExhausted
+    return min(limit, WORK_SECONDS - elapsed - reserve)
+
+
 def aws(*args):
-    return subprocess.check_output(["aws", "--region", REGION, "--output", "json", *args])
+    return subprocess.check_output(
+        ["aws", "--region", REGION, "--output", "json", *args],
+        timeout=timeout(QUERY_SECONDS),
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def lookup(job, repository):
@@ -128,7 +164,10 @@ def lookup(job, repository):
     if len(failures) == 1 and not images:
         failure = failures[0]
         require(
-            failure["failureCode"] == "ImageNotFound" and failure["imageId"] == {"imageTag": job.sha},
+            failure["failureCode"] == "ImageNotFound"
+            and failure["imageId"] == {"imageTag": job.sha}
+            and failure.get("registryId", job.account) == job.account
+            and failure.get("repositoryName", repository) == repository,
             "lookup failed",
         )
         return None
@@ -162,20 +201,30 @@ def copy_image(job, root, name, reference):
                 job.registry,
             ],
             input=password,
+            timeout=timeout(QUERY_SECONDS),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             check=True,
         )
-        return subprocess.run(
-            [
-                "skopeo",
-                "copy",
-                "--preserve-digests",
-                "--dest-authfile",
-                auth,
-                f"oci:{root}:{name}",
-                f"docker://{reference}",
-            ],
-            check=False,
-        ).returncode
+        try:
+            return subprocess.run(
+                [
+                    "skopeo",
+                    "copy",
+                    "--preserve-digests",
+                    "--dest-authfile",
+                    auth,
+                    f"oci:{root}:{name}",
+                    f"docker://{reference}",
+                ],
+                timeout=timeout(COPY_SECONDS, reserve=QUERY_SECONDS),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+        except subprocess.TimeoutExpired:
+            # The registry may have committed the manifest before the client timed out.
+            return None
 
 
 def publish_one(job, root, name, expected):
@@ -188,20 +237,36 @@ def publish_one(job, root, name, expected):
     status = copy_image(job, root, name, reference)
     # A concurrent immutable push may win. Never assume success from an exit code.
     require(lookup(job, repository) == expected, "missing or different manifest after copy")
+    if status is None:
+        return "confirmed after timeout"
     return "published" if status == 0 else "concurrent match"
 
 
 def publish(job, root, manifests):
-    require(parse(aws("sts", "get-caller-identity"))["Account"] == job.account, "caller account mismatch")
+    try:
+        account = parse(aws("sts", "get-caller-identity"))["Account"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError, BudgetExhausted):
+        raise ValueError("caller account not verified") from None
+    require(account == job.account, "caller account mismatch")
     failed = []
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as report:
         for name, expected in manifests.items():
             status = "failed"
             try:
+                timeout(QUERY_SECONDS)
+                status = "unconfirmed"
                 status = publish_one(job, root, name, expected)
-            except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as exc:
+            except BudgetExhausted:
+                status = "not attempted (deadline)" if status == "failed" else "unconfirmed (deadline)"
                 failed.append(name)
-                print(f"::error::{name} publication failed ({type(exc).__name__})")
+            except subprocess.TimeoutExpired:
+                status = "unconfirmed (timeout)"
+                failed.append(name)
+            except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError):
+                status = "failed"
+                failed.append(name)
+            if name in failed:
+                print(f"::error::{name} publication {status}")
             print(
                 f"- {name} {job.registry}/moduta/demo/{job.targets[name]}:{job.sha} "
                 f"{oci.PLATFORM} {expected} — {status}",

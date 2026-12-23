@@ -56,6 +56,14 @@ def smoke(name, image, cfg):
             "API CLI failed",
         )
     print(f"{name} --help passed (network none, no published ports)")
+    probe = Path(__file__).with_name("probe_bind.py").read_text(encoding="utf-8")
+    with container(image, "--entrypoint", "python", command=("-c", probe, *entry[3:])) as cid:
+        docker("start", "-a", cid)
+        require(
+            docker("inspect", "--format", "{{.State.ExitCode}}", cid) == "0",
+            "the API must default to 127.0.0.1:8000",
+        )
+    print(f"{name} default bind 127.0.0.1:8000 passed (network none, no published ports)")
 
 
 def build(name, sha, layout):
@@ -103,6 +111,10 @@ def main():
         from ecr import plan
 
         job = plan()
+        require(
+            os.environ["PRODUCER_ATTEMPT"] == os.environ["GITHUB_RUN_ATTEMPT"],
+            "producer did not validate this attempt",
+        )
         selected = job.targets
         bundle = Path(os.environ["RUNNER_TEMP"], "verified-oci")
         bundle.mkdir()
