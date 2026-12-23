@@ -1,5 +1,9 @@
 # 강화학습 개발 이력
 
+## 원본 요청별 정책 비교
+
+환경 개편 15 · [공통 표본과 사전 판정](../rebalancing/README.md#공통-표본과-사전-판정). 시민의 우회 전 운행 ID와 방향을 기준으로 첫 실패와 재시도 후 포기를 구분한다. 서울 E·F·G의 D 대비 두 성공 경로를 기존 F 대 E 판정과 별도로 저장한다. 대전은 단일 검증 집계까지 적용했다. 지역별 일괄 비교 확대와 날짜 단위 통계는 후속 작업이다.
+
 ## 독립일 종료와 미결 처리
 
 환경 개편 14 · [엔진 마감](../../src/ai_backend/rebalancing/engine/core.py)과 [정산 내역](../../src/ai_backend/rebalancing/engine/settlement.py)을 추가했다. 하루 평가와 Gymnasium 모두 D-64·73의 자정 경계를 사용한다. `city-day-v9`·`city-interval-v4`는 정산 시간을 입력 명세에 남긴다. 이전 실행은 오프라인 재생만 허용한다.

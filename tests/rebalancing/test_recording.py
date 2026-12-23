@@ -61,6 +61,43 @@ def sample(tmp_path, monkeypatch):
     return tmp_path
 
 
+def test_p68_reads_only_intact_d_validation_reports(sample, monkeypatch):
+    from ai_backend.rebalancing.evaluation import p68, supervised
+
+    identity = "model-" + "a" * 64
+
+    class Source:
+        def __init__(self):
+            self.metadata = {
+                "model": identity,
+                "training_months": ["2025-01"],
+                "validation_months": ["2025-03"],
+                "tuning_months": [],
+            }
+
+        def __call__(self, day):
+            predictor = FixedDemandPredictor(StationForecast(*[Demand(0, 0)] * 3))
+            predictor.metadata = self.metadata
+            return predictor
+
+    monkeypatch.setattr(supervised, "ModelCSource", lambda *args, **kwargs: Source())
+    ids = [
+        validation.validate_day(
+            sample,
+            Settings("D", DAY, "model-c", 10, seed=seed),
+            model=(sample, identity),
+        )
+        for seed in [101, 202]
+    ]
+    reference = p68.baseline(ids)
+    assert reference["conditions"]["model"] == identity
+    assert [r["seed"] for r in reference["rows"]] == [101, 202]
+    path = recording.root() / ids[1] / "report.json"
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="체크섬"):
+        p68.baseline(ids)
+
+
 def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     first = validation.validate_day(sample, Settings("A", DAY, "average", 0))
     folder = recording.root() / first

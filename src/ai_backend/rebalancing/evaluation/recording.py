@@ -148,13 +148,17 @@ def read_manifest(key, region=SEOUL):
     return meta
 
 
-def read_diagnostics(key, region=SEOUL):
+def read_report(key, region=SEOUL):
     """지도 전체를 풀지 않고 검증 당시의 집계만 읽는다."""
     meta = read_manifest(key, region)
     raw = (root(region) / key / "report.json").read_bytes()
     if sha256(raw).hexdigest() != meta["files"]["report.json"]:
         raise ValueError("진단 보고서의 체크섬이 다릅니다.")
-    report = json.loads(raw)
+    return meta, json.loads(raw)
+
+
+def read_diagnostics(key, region=SEOUL):
+    _, report = read_report(key, region)
     return report.get("policy_diagnostics"), report["mileage"]["budget"]
 
 

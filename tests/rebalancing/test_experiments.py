@@ -99,6 +99,11 @@ def test_seven_cases_share_state_and_reuse_e():
     assert row["return_limit"] == "100%"
     assert row["totals"]["A"]["accepted_above_racks"] == 0
     assert row["totals"]["A"]["rental"] == 1
+    report = compare([row], budget=110)
+    assert report["metrics"]["D"]["requests"]["return"]["coverage"] == 1
+    assert report["matched"]["F-D"]["rental"]["count"] == 1
+    assert report["matched"]["F-D"]["by_center"]["mock-2"]["return"]["count"] == 1
+    assert report["p68"]["F-D"]["verdict"] == "보류"
     assert runs["A"]["station_attempts"]["A"]["return_failure_rate"] is None
     assert runs["A"]["by_district"]["동"]["rental_failure_rate"] == 0
     assert runs["A"]["by_center"]["mock-2"]["return_failure_rate"] == 0
@@ -346,6 +351,8 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_in
     assert audit["status"] == "warning"
     assert audit["forecasts"]["model_c"]["full_120m"]["count"] == 24
     assert saved["local_only"] and len(saved["files"]) == 2
+    assert saved["matched"]["E-D"]["rental"]["count"] == 2
+    assert saved["p68_registration"] is None
     assert all(
         experiments.digest(output / name) == sha
         for name, sha in summary["files"].items()
