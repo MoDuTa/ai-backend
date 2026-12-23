@@ -1,5 +1,6 @@
 """실제 학습 1회의 단계별 자원 사용을 표본으로 기록한다."""
 
+from contextlib import contextmanager
 from shutil import disk_usage
 from threading import Event, Lock, Thread
 from time import monotonic
@@ -34,6 +35,7 @@ class TrainingTelemetry:
         self.lock = Lock()
         self.thread = Thread(target=self._watch, daemon=True, name="training-resources")
         self.rows = []
+        self.current = None
 
     def __enter__(self):
         self.stage("prepare")
@@ -50,7 +52,7 @@ class TrainingTelemetry:
 
     def _observe(self):
         rss, free = _sample(self.folder)
-        row = self.rows[-1]
+        row = self.current
         if rss is not None:
             row["peak_rss_bytes"] = max(row["peak_rss_bytes"] or 0, rss)
         if free is not None:
@@ -72,22 +74,39 @@ class TrainingTelemetry:
             if self.rows:
                 self._close_stage()
             self.started = monotonic()
-            self.rows.append(
-                {
+            # 여러 체크포인트에서 같은 타깃을 시도해도 기존 시간과 최고 사용량을 보존한다.
+            self.current = next((r for r in self.rows if r["stage"] == name), None)
+            if self.current is None:
+                self.current = {
                     "stage": name,
+                    "seconds": 0.0,
                     "samples": 0,
                     "peak_rss_bytes": None,
                     "min_free_bytes": None,
                 }
-            )
+                self.rows.append(self.current)
             self._observe()
 
     def _close_stage(self):
         self._observe()
-        self.rows[-1]["seconds"] = round(monotonic() - self.started, 3)
+        self.current["seconds"] += monotonic() - self.started
 
-    def finish(self):
+    @contextmanager
+    def restoring(self, target):
+        self.stage(target)
+        try:
+            yield
+        finally:
+            self.stage("prepare")
+
+    def finish(self, targets=()):
         self.stop.set()
         with self.lock:
             self._close_stage()
+            # 복원 순서와 학습 순서가 달라도 기존 화면의 타깃 순서를 유지한다.
+            if targets:
+                order = ("prepare", *targets, "score", "verify")
+                self.rows.sort(key=lambda row: order.index(row["stage"]))
+            for row in self.rows:
+                row["seconds"] = round(row["seconds"], 3)
             return {"version": 1, "stages": self.rows}

@@ -251,8 +251,6 @@ def _fit_targets(
     labels = data.horizon.model_labels
     model_count = len(labels)
     for index, (target, title) in enumerate(labels.items()):
-        if telemetry is not None:
-            telemetry.stage(target)
         if boundary:
             boundary()
         if artifacts is not None and target in artifacts.completed:
@@ -266,6 +264,8 @@ def _fit_targets(
                 )
             )
             continue
+        if telemetry is not None:
+            telemetry.stage(target)
         if (
             checkpoints is not None
             and (restored := checkpoints.restore(target)) is not None
@@ -761,7 +761,7 @@ def train_model_c(
             }
             artifacts = ModelArtifacts(models_dir, manifest, data.horizon)
             if resume:
-                artifacts.resume(threads, boundary=boundary)
+                artifacts.resume(threads, boundary=boundary, telemetry=telemetry)
             restored_targets = _fit_targets(
                 data,
                 telemetry=telemetry,
@@ -846,7 +846,7 @@ def train_model_c(
             ),
         }
         # 완료 결과에만 붙인다. 재개 판정과 검증 체크포인트 키에는 측정값을 넣지 않는다.
-        manifest["training_telemetry"] = telemetry.finish()
+        manifest["training_telemetry"] = telemetry.finish(horizon.targets)
         for name, content in (("manifest", manifest), ("metrics", metrics)):
             (saved / f"{name}.json").write_text(
                 json.dumps(content, ensure_ascii=False, indent=2, allow_nan=False),

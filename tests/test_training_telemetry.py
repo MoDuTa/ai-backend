@@ -37,6 +37,46 @@ def test_stage_peaks_and_restoration(tmp_path, monkeypatch):
     assert telemetry_rows(item) == []
 
 
+def test_resume_measures_actual_target_reads_instead_of_skip(tmp_path, monkeypatch):
+    from ai_backend.training import model_artifacts
+    from ai_backend.training.train_model_c import _fit_targets
+
+    horizon = PredictionHorizon(30)
+    info = {"algorithm": "lightgbm", "run_id": "retry"}
+    clock = 0
+    for key in horizon.targets:
+        old = model_artifacts.ModelArtifacts(tmp_path, info, horizon)
+        with old.stage(key) as path:
+            path.write_bytes(b"model")
+    retry = model_artifacts.ModelArtifacts(tmp_path, info, horizon)
+    times = dict(zip(horizon.targets, (4, 7), strict=True))
+
+    def read_model(path, target, manifest, threads):
+        nonlocal clock
+        clock += times[target]
+        return object()
+
+    monkeypatch.setattr(model_artifacts, "read_model", read_model)
+    monkeypatch.setattr(telemetry, "monotonic", lambda: clock)
+    monkeypatch.setattr(telemetry, "_sample", lambda _: (clock, 200 - clock))
+    monkeypatch.setattr(telemetry.TrainingTelemetry, "_watch", lambda self: None)
+    with telemetry.TrainingTelemetry(tmp_path) as recorder:
+        clock += 2
+        retry.resume(1, telemetry=recorder)
+        restored = _fit_targets(
+            SimpleNamespace(horizon=horizon), algorithm="lightgbm", settings=None,
+            report=lambda _: None, sink=retry, telemetry=recorder,
+        )
+        recorder.stage("score")
+        recorder.stage("verify")
+        stages = recorder.finish(horizon.targets)["stages"]
+    assert restored == list(horizon.targets)
+    assert [row["stage"] for row in stages] == ["prepare", *horizon.targets, "score", "verify"]
+    assert [row["seconds"] for row in stages] == [2, 4, 7, 0, 0]
+    assert max(row["peak_rss_bytes"] for row in stages[1:3]) == 13
+    assert min(row["min_free_bytes"] for row in stages[1:3]) == 187
+
+
 def test_inaccessible_resources_do_not_mask_training_error(tmp_path, monkeypatch):
     def denied():
         raise psutil.AccessDenied()
