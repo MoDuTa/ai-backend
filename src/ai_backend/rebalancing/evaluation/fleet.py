@@ -11,6 +11,7 @@ from ..contracts import DemandPredictor
 from ..engine import CitizenResponse, MileageLimits
 from ..experiment_settings import DEFAULT_EXPERIMENT
 from ..fieldops.routing import CAPACITY, RoutingSettings, Truck, units
+from ..fieldops.shifts import REGIONAL_SHIFTS
 from ..fieldops.vehicles import VehicleFleet
 from ..policies import ForecastMileage, NoMileage, RiskRule
 from .day import STEPS, ratio, run_day
@@ -42,7 +43,9 @@ def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **component
     settings = RoutingSettings(
         speed_kmh=experiment.speed_kmh, service_seconds=experiment.service_seconds
     )
-    fleet = VehicleFleet(trucks, depots, data.locations, settings)
+    fleet = VehicleFleet(
+        trucks, depots, data.locations, settings, schedule=REGIONAL_SHIFTS[data.region]
+    )
     engine = data.engine(
         predictor=predictor,
         vehicles=fleet,
@@ -78,6 +81,7 @@ def routed_day(data, predictor, log, *, experiment=DEFAULT_EXPERIMENT, **compone
         "synthetic_depot": "mean_station_coordinates",
         "ortools_version": ortools.__version__,
         "settings": asdict(fleet.settings),
+        "shifts": fleet.shift_report(),
         "travel_and_handling": dict(fleet.metrics),
         "center_status": dict(Counter(r.status for r in fleet.reports)),
         "over_budget_count": sum(r.over_budget for r in fleet.reports),

@@ -516,6 +516,8 @@ for center, stations in work.by_center.items():
 
 ## OR-Tools 차량 배차와 사건
 
+[근무표와 배차 경계](../reinforcement/fieldops.md#환경-개편-11)는 지역에 따라 적용합니다. 서울은 07~16시와 13~22시 두 근무조를 가정합니다. 대전은 24시간 모의 배차입니다. 하루 검증과 차량 벤치마크의 `shifts`, 일괄 비교의 `operations.shifts`에서 근무표, 10분 활성·비활성 회차, 5분 추가 점검, 인수인계 횟수, 복귀 거리(m)와 초과근무(분)를 확인합니다. 배차 가능 회차와 실제 출동 건수는 다릅니다.
+
 ```powershell
 uv sync --locked --python 3.13
 uv run --locked python -m ai_backend.rebalancing.benchmark `

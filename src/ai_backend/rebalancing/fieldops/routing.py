@@ -75,6 +75,9 @@ class Truck:
     skipped_until: dict[str, datetime] = field(default_factory=dict)
     leg_m: int = 0
     returning: bool = False
+    duty_end: datetime | None = (
+        None  # 보호 작업·복귀 중에는 이전 기사의 마감을 유지한다.
+    )
 
     def __post_init__(self):
         _identifier(self.truck_id)
@@ -100,6 +103,41 @@ def feasible_prefix(truck: Truck, visits: tuple[Visit, ...]) -> tuple[Visit, ...
             return visits[:index]
         normal += visit.pickup - visit.delivery
         space += visit.delivery - visit.pickup - visit.damaged
+    return visits
+
+
+def protected_head(truck: Truck) -> tuple[Visit, ...]:
+    if truck.route and (truck.route[0].started or truck.route[0].imminent):
+        return truck.route[:1]
+    return ()
+
+
+def within_shift(
+    truck: Truck,
+    visits: tuple[Visit, ...],
+    at: datetime,
+    locations: dict[str, Point],
+    depot: Point,
+    settings: RoutingSettings,
+) -> tuple[Visit, ...]:
+    """부분 계획의 꼬리와 탐색 실패 시 이전 노선에도 센터 복귀 조건을 적용한다."""
+    if truck.duty_end is None:
+        return visits
+    position = truck.position
+    seconds = 0
+    left = (truck.duty_end - at).total_seconds()
+    for i, visit in enumerate(visits):
+        destination = locations[visit.station_no]
+        seconds += settings.travel(settings.distance(position, destination))
+        seconds += (
+            truck.service_left
+            if i == 0 and truck.service_left is not None
+            else units(visit) * settings.service_seconds
+        )
+        home = settings.travel(settings.distance(destination, depot))
+        if seconds + home > left:
+            return visits[:i]
+        position = destination
     return visits
 
 
@@ -237,11 +275,20 @@ def solve(
         for k, load in enumerate(loads):
             dim.CumulVar(model.Start(k)).SetValue(load)
     services = [units(v) * settings.service_seconds for v in nodes] + padding
+    for k, visit in locked.items():
+        if trucks[k].service_left is not None:
+            services[nodes.index(visit)] = trucks[k].service_left
     durations = [
         [settings.travel(d) + services[i] for d in row]
         for i, row in enumerate(distance)
     ]
     model.AddDimension(model.RegisterTransitMatrix(durations), 0, 7200, True, "seconds")
+    # 종점은 소속 센터다. 같은 센터 안에서도 기사마다 복귀 시한이 다르다.
+    seconds = model.GetDimensionOrDie("seconds")
+    for k, truck in enumerate(trucks):
+        if truck.duty_end is not None:
+            remaining = int((truck.duty_end - at).total_seconds())
+            seconds.CumulVar(model.End(k)).SetMax(max(0, remaining))
     model.AddConstantDimension(
         1, len(nodes) + 1 if full else settings.next_visits + 1, True, "legs"
     )

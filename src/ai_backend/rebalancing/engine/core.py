@@ -42,6 +42,10 @@ class VehicleOperations(Protocol):
 
     def input_signature(self) -> dict: ...
 
+    def opening_shift(self, at: datetime) -> bool: ...
+
+    def dispatch_open(self, at: datetime) -> bool: ...
+
     def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
 
     def dispatch_at(
@@ -130,6 +134,7 @@ class SimulationEngine:
         self._window = CutoffWindow(initial, self._opening) if lead_minutes else None
         self._first = initial.at
         self._recover = False
+        self._observed_full = False
         self._return_limit = ReturnLimit(return_limit)
         if midpoint_dispatch and vehicles is None:
             raise ValueError("5분 점검에는 실제 차량 배차 모듈이 필요합니다.")
@@ -350,7 +355,16 @@ class SimulationEngine:
     @property
     def full_plan(self) -> bool:
         at = self.snapshot.at
+        if self._observation is not None:
+            return self._observed_full
         if at == planning_period(at):
+            return True
+        if (
+            self._vehicles
+            and self._vehicles.opening_shift(at)
+            and not self._planner.has_plan(at)
+        ):
+            # 첫 근무에는 유효한 직전 계획을 재사용한다. 전부 없으면 이번 회차만 복구한다.
             return True
         # 첫 계획의 예측·재고가 전부 빠지면 02시까지 기다리지 않고 한 번 복구한다.
         return bool(self._window and at == self._first + STEP and self._recover)
@@ -363,6 +377,7 @@ class SimulationEngine:
             window = self._window
             visible = window.snapshot if window else self.snapshot
             full_plan = self.full_plan
+            self._observed_full = full_plan
             forecasts = (
                 self._predictor.predict(
                     visible, full_plan=full_plan or self._planner.needs_refresh(at)
@@ -536,7 +551,7 @@ class SimulationEngine:
             return
         start = self.snapshot.at
         ends = []
-        if self._midpoint_dispatch:
+        if self._midpoint_dispatch and vehicles.dispatch_open(start + STEP / 2):
             ends.append(start + STEP / 2)
         if self._window:
             ends.append(cutoff)

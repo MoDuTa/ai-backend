@@ -257,6 +257,7 @@ def validate_day(
             )
         report["policy_diagnostics"] = diagnostics.report()
         report["scenario"] = settings.label
+        report["shifts"] = fleet.shift_report() if fleet else None
         report["issues"] = {
             k: v for k, v in data.issues.items() if k != "missing_center"
         }

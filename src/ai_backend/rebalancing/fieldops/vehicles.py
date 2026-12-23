@@ -20,9 +20,12 @@ from .routing import (
     Truck,
     candidates,
     feasible_prefix,
+    protected_head,
     solve,
     units,
+    within_shift,
 )
+from .shifts import Schedule
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,8 +87,13 @@ class VehicleFleet:
         depots: dict[str, Point],
         locations: dict[str, Point],
         settings: RoutingSettings | None = None,
+        *,
+        schedule: Schedule | None = None,
     ):
         self.settings = settings or RoutingSettings()
+        self.schedule = schedule
+        self._held: dict[str, tuple[Visit, ...]] = {}
+        self.shift_counts = Counter()
         self.depots = dict(depots)
         self.locations = dict(locations)
         self.trucks = {t.truck_id: t for t in trucks}
@@ -126,6 +134,7 @@ class VehicleFleet:
 
         return {
             "routing": asdict(self.settings),
+            "schedule": self.shift_settings,
             "network_sha256": sha256(
                 repr(
                     (
@@ -136,6 +145,73 @@ class VehicleFleet:
                 ).encode()
             ).hexdigest(),
         }
+
+    @property
+    def shift_settings(self):
+        return (
+            asdict(self.schedule)
+            if self.schedule
+            else {"name": "continuous-synthetic-v1"}
+        )
+
+    def shift_report(self):
+        return {
+            "schedule": self.shift_settings,
+            "active_steps": self.shift_counts["active"],
+            "inactive_steps": self.shift_counts["inactive"],
+            "midpoint_checks": self.shift_counts["midpoint"],
+            "handoffs": self.metrics["handoffs"],
+            "return_m": self.metrics["return_m"],
+            "overtime_minutes": self.metrics["overtime_seconds"] / 60,
+        }
+
+    def opening_shift(self, at: datetime) -> bool:
+        return self.schedule is not None and self.schedule.opens(at)
+
+    def dispatch_open(self, at: datetime) -> bool:
+        if not self.schedule:
+            return True
+        return any(
+            shift.capacity(at, 1)
+            for shift in (self.schedule.morning, self.schedule.afternoon)
+        )
+
+    def _staff(self, at: datetime):
+        """보유 차량·적재 합계는 그대로 두고 신규 작업을 받을 기사만 고른다."""
+        self._held.clear()
+        if self.schedule is None:
+            return
+        for group in self.groups.values():
+            roster = self.schedule.roster(at, [t.truck_id for t in group])
+            for t in group:
+                end = roster.get(t.truck_id)
+                expired = t.duty_end is not None and t.duty_end <= at
+                away = (
+                    t.returning or t.position != self.depots[t.center_id] or t.damaged
+                )
+                depot = self.depots[t.center_id]
+                protected = protected_head(t)
+                if end is None or (expired and (away or t.route)):
+                    # 타 조의 신규 작업과 분리한다. 직전 방문이 보호 대상이면 완료 후 복귀한다.
+                    self._held[t.truck_id] = protected
+                    continue
+                if expired and t.duty_end.date() == at.date():
+                    self.metrics["handoffs"] += 1
+                    self._record(t, at, "handoff", None, 0)
+                t.duty_end = end
+                # 이미 복귀 시한을 넘길 차량은 따로 마무리한다. 한 차량의 불가피한
+                # 초과근무 때문에 같은 센터의 다른 차량까지 탐색 실패하면 안 된다.
+                home = self.settings.travel(self.settings.distance(t.position, depot))
+                if home > (end - at).total_seconds() or (
+                    protected
+                    and not within_shift(
+                        t, protected, at, self.locations, depot, self.settings
+                    )
+                ):
+                    self._held[t.truck_id] = protected
+                elif t.route and self.schedule.overlaps(at):
+                    # 증차 회차에는 기존 방문을 다른 차량으로 옮기지 않는다.
+                    self._held[t.truck_id] = t.route
 
     def skip(self, truck_id: str, station_no: str, at: datetime) -> None:
         """다음 결정 전에 호출한다. 건너뛴 차량에만 재할당 유예를 적용한다."""
@@ -192,6 +268,7 @@ class VehicleFleet:
             raise ValueError("이미 처리한 배차 시각입니다.")
         visits = []
         for truck in self.trucks.values():
+            route = []
             for i, visit in enumerate(truck.route):
                 if visit.center_id != truck.center_id:
                     raise ValueError("소속 센터 밖의 차량 방문입니다.")
@@ -202,21 +279,47 @@ class VehicleFleet:
                     )
                     <= self.settings.protect_m
                 )
-                visits.append(replace(visit, imminent=near))
+                route.append(replace(visit, imminent=near))
+            truck.route = tuple(route)
+            visits.extend(route)
+        self._staff(at)
+        self._last_at = at
+        opened = self.dispatch_open(at)
+        if at.minute % 10 == 0:
+            self.shift_counts["active" if opened else "inactive"] += 1
+        elif opened:
+            self.shift_counts["midpoint"] += 1
+        if not opened:
+            self.new_assignments = ()
+            for truck in self.trucks.values():
+                self._set_route(truck, self._held[truck.truck_id], at)
+            return {
+                key: tuple(_task(t, v) for t in group for v in t.route)
+                for key, group in self.groups.items()
+            }
+        held_ids = {v.visit_id for route in self._held.values() for v in route}
+        # 계획 계산에서만 보호 방문의 수량을 고정한다. 실제 첫 작업 시각은 바꾸지 않는다.
+        reserved = [
+            replace(v, started=True) if v.visit_id in held_ids else v for v in visits
+        ]
         work = plan_work(
             decision,
-            visits,
+            reserved,
             damaged={s.station_no: s.damaged for s in snapshot.stations if s.damaged},
             goals=goals,
             checked_at=at,
         )
-        self._last_at = at
         result = {}
         previous_ids = {visit.visit_id for visit in visits}
         assigned = []
         for center, items in work.by_center.items():
             self._plan_center(
-                center, items, at, work.full_plan if full_plan is None else full_plan
+                center,
+                items,
+                at,
+                (work.full_plan or self.opening_shift(at))
+                if full_plan is None
+                else full_plan,
             )
             tasks = []
             for truck in self.groups[center]:
@@ -230,6 +333,14 @@ class VehicleFleet:
         self.new_assignments = tuple(assigned)
         return result
 
+    def _set_route(self, t, route, at):
+        if t.route and (not route or route[0].visit_id != t.route[0].visit_id):
+            self.metrics["cancelled_m"] += t.leg_m
+            self._record(t, at, "cancel", t.route[0].station_no, t.leg_m)
+            t.leg_m = 0
+            t.service_left = None
+        t.route = route
+
     def _plan_center(
         self, center: str, items: tuple[StationWork, ...], at: datetime, full: bool
     ):
@@ -239,6 +350,12 @@ class VehicleFleet:
         available = []
         for t in self.groups[center]:
             # 이미 돌아가는 차량은 소속 센터에서 고장을 하차한 뒤에만 다시 배정한다.
+            if t.truck_id in self._held:
+                held = self._held[t.truck_id]
+                for visit in held:
+                    retained.pop(visit.visit_id, None)
+                self._set_route(t, held, at)
+                continue
             if t.returning:
                 continue
             available.append(t)
@@ -297,22 +414,25 @@ class VehicleFleet:
                     for t in available
                 }
 
+        for t in available:
+            key = t.truck_id
+            checked = within_shift(
+                t, routes[key], at, self.locations, self.depots[center], self.settings
+            )
+            if checked != routes[key] and saved is not None:
+                raise ValueError("저장한 배차 경로가 복귀 시한을 초과합니다.")
+            routes[key] = checked
         if history is not None and saved is None:
             # 타임아웃 시 채택한 기존 경로도 실제로 사용한 결정이다.
             history.record(at, center, full, status, routes)
         changed = 0
         assigned = 0
-        preserved = False
+        preserved = any(self._held.get(t.truck_id) for t in self.groups[center])
         for t in available:
             route = routes[t.truck_id]
             if route != t.route:
                 changed += 1
-            if t.route and (not route or route[0].visit_id != t.route[0].visit_id):
-                self.metrics["cancelled_m"] += t.leg_m
-                self._record(t, at, "cancel", t.route[0].station_no, t.leg_m)
-                t.leg_m = 0
-                t.service_left = None
-            t.route = route
+            self._set_route(t, route, at)
             assigned += sum(units(v) for v in route)
             preserved |= any(v.visit_id in kept_ids for v in route)
         elapsed = perf_counter() - begin
@@ -372,6 +492,16 @@ class VehicleFleet:
             self.metrics["empty_m"] += moved
         if t.returning:
             self.metrics["return_m"] += moved
+        # 휴게·대기 시간은 빼고 마감 이후 실제 이동·작업 시간만 누적한다.
+        if t.duty_end and at >= t.duty_end:
+            service = 0
+            if visit:
+                service = (
+                    t.service_left
+                    if t.service_left is not None
+                    else self.settings.service_seconds * units(visit)
+                )
+            self.metrics["overtime_seconds"] += min(remaining, travel + service)
         if travel > remaining:
             t.position = tuple(
                 a + (b - a) * remaining / travel

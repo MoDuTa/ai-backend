@@ -71,7 +71,21 @@ class InventoryPlanner:
         self._plans: dict[str, RangePlan] = {}
         self._refresh: dict[str, datetime] = {}
         self._period_end: datetime | None = None
+        self._supplied = False
         self.stats: Counter[str] = Counter()
+
+    def has_plan(self, at: datetime) -> bool:
+        """근무 시작 시 정규 계획 전체가 없거나 만료된 경우만 복구한다."""
+        return (
+            self._period_end is not None
+            and at < self._period_end
+            and (
+                self._supplied
+                or any(
+                    self._refresh.get(k, self._period_end) > at for k in self._ranges
+                )
+            )
+        )
 
     def needs_refresh(self, at: datetime) -> bool:
         return any(end <= at for end in self._refresh.values())
@@ -202,6 +216,7 @@ class InventoryPlanner:
                 if key in self._ranges:
                     ranges[key] = self._ranges[key]
                 status[key] = self._status.get(key, RangeStatus.WAITING_FOR_PLAN)
+        self._supplied = RangeStatus.OPERATING in status.values()
         return PolicyInput(
             snapshot,
             visible,

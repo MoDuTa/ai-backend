@@ -107,6 +107,7 @@ def run_cases(
         metrics = fleet.metrics if fleet else Counter()
         result["operations"] = {
             "dispatch_checks": len({r.at for r in reports}),
+            "shifts": fleet.shift_report() if fleet else None,
             "center_status": dict(Counter(r.status for r in reports)),
             "over_time_limit": sum(r.over_budget for r in reports),
             "unassigned_units": sum(r.unassigned for r in reports),

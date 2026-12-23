@@ -124,6 +124,8 @@ def test_experiment_reaches_vehicles_rewards_and_saved_comparison(city, tmp_path
     key = run(exp)
     meta, report, _, _ = recording.read_replay(key, CITY)
     assert meta["signature"]["routes"]["routing"]["speed_kmh"] == 18
+    assert report["shifts"]["active_steps"] == 144
+    assert report["shifts"]["schedule"]["name"] == "continuous-synthetic-v1"
     assert meta["experiment"]["service_seconds"] == 45
     assert report["trucks"] == 2
     with pytest.raises(ValueError, match="보상 가중치"):

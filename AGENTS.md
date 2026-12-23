@@ -145,6 +145,8 @@
 
 ### 재배치 강화학습 지역 추가
 
+지역별 트럭 운영시간은 [REGIONAL_SHIFTS](src/ai_backend/rebalancing/fieldops/shifts.py)에 등록합니다. `None`은 기존 24시간 모의 배차입니다. 서울의 두 근무조와 대전의 모의 조건을 구분합니다. [교대·복귀 검사](tests/rebalancing/test_shifts.py)와 `test_experiments.py`, `test_regional_rl.py`에서 정규 재고 계획·마일리지 판단과 신규 차량 배정 횟수를 따로 확인합니다.
+
 환경 개편 09까지는 도시 일 예산을 정책에도 전달했습니다. 10부터는 [반납 후 합산 승인과 월 원장](docs/reinforcement/monthly-ledger.md)을 사용합니다. `experiment_limits`에는 지자체 월 배정액을 전달하고 지역 내 센터는 하나의 원장을 공유합니다. 잔액을 바꿔도 정책 입력과 허용 행동이 같고 시민 표시와 실제 승인액만 달라지는지 확인합니다.
 
 **지급 심사** · [⑧ 마일리지 설계](docs/reinforcement/design.md#마일리지-지급-조건과-승인-정책)에 따라 개인 누계와 지자체 월 예산은 지급 원장에서 관리하고 규칙 정책·신경망 입력·행동 마스크에 노출하지 않습니다.
