@@ -562,6 +562,31 @@ class VehicleFleet:
             )
         )
 
+    def closing_work(self) -> dict[str, dict]:
+        """개별 차량의 마감 위치·잔량을 복사한다. 진행분과 미착수 방문을 구별한다."""
+        return {
+            t.truck_id: {
+                "position": t.position,
+                "normal": t.normal,
+                "damaged": t.damaged,
+                "returning": t.returning,
+                "remaining_m_to_depot": self.settings.distance(
+                    t.position, self.depots[t.center_id]
+                ),
+                "service_left_seconds": t.service_left,
+                "visits": tuple(
+                    (v.visit_id, v.completed_units, units(v)) for v in t.route
+                ),
+            }
+            for t in self.trucks.values()
+        }
+
+    def start_settlement(self, queue: EventQueue, at: datetime, stop: datetime) -> None:
+        # 이동·작업 중인 첫 방문만 끝내고 차고지로 돌아간다. 뒤 방문은 새로 착수하지 않는다.
+        for t in self.trucks.values():
+            t.route = t.route[:1]
+        self.start(queue, at, stop)
+
     def start(self, queue: EventQueue, at: datetime, stop: datetime):
         self.step_distance_m.clear()
         self.step_handling_seconds.clear()

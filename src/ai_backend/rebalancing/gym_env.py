@@ -179,16 +179,32 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             result.closing_budget.remaining if result.closing_budget else None
         )
         info["decision_active"] = int(current.active.sum())
-        info["seoul"] = asdict(result.reward.seoul)
-        info["truck_work"] = asdict(TruckWork.from_result(result))
+        reward = result.reward
+        work = TruckWork.from_result(result)
+        if terminated:
+            # 144번째 전이에만 추가한다. 중단·Rollout 경계에는 원장과 차량을 그대로 둔다.
+            settlement = self._engine.settle_day()
+            reward = reward.with_settlement(settlement.reward)
+            info["settlement"] = settlement.summary(self.experiment.weights)
+            work = TruckWork.total(
+                (
+                    work,
+                    TruckWork(
+                        completed_delivery=info["settlement"]["completed_delivery"],
+                        completed_pickup=info["settlement"]["completed_pickup"],
+                    ),
+                )
+            )
+        info["seoul"] = asdict(reward.seoul)
+        info["truck_work"] = asdict(work)
         info["by_center"] = {
-            key: asdict(terms) for key, terms in result.reward.by_center.items()
+            key: asdict(terms) for key, terms in reward.by_center.items()
         }
         if not truncated:
             self._city = city
         return (
             observation,
-            result.reward.seoul.score(weights=self.experiment.weights),
+            reward.seoul.score(weights=self.experiment.weights),
             terminated,
             truncated,
             info,

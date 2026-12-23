@@ -166,6 +166,7 @@ def test_reward_matches_direct_engine_and_early_truncation_keeps_next_state(
     _, start = env.reset(seed=7, options={"day": FIRST})
     obs, reward, terminated, truncated, info = env.step([action, 0, 0])
     assert truncated and not terminated and info["step"] == 1
+    assert "settlement" not in info
     assert obs[0, 2] == 0 and obs[1, 2] == pytest.approx(11 / 20)
     assert info["seoul"]["approved_points"] == 100
     assert reward == pytest.approx(-0.036)
@@ -176,6 +177,43 @@ def test_reward_matches_direct_engine_and_early_truncation_keeps_next_state(
     np.testing.assert_array_equal(
         obs, encode_observation(direct.observe(), layout=LAYOUT).joined()
     )
+    with pytest.raises(gym.error.ResetNeeded):
+        env.step([0, 0, 0])
+
+
+def test_last_action_pays_after_midnight_once_without_extending_episode():
+    def late(day, seed):
+        end = AT + timedelta(days=1)
+        return SimulationEngine(
+            DAYS[day],
+            [
+                Trip(
+                    "late",
+                    end - timedelta(minutes=5),
+                    end + timedelta(minutes=20),
+                    "A",
+                    "B",
+                )
+            ],
+            predictor=PREDICTOR,
+            operating_ranges=lambda s: dict.fromkeys(
+                s.by_station, InventoryRange(5, 10, 15)
+            ),
+            mileage_opening=MileageState(AT, {}),
+        )
+
+    env = RebalancingEnv([FIRST], LAYOUT, late, space=ActionSpace.MILEAGE)
+    env.reset(seed=42)
+    for _ in range(143):
+        _, _, _, _, info = env.step([0, 0, 0])
+        assert "settlement" not in info
+    _, score, terminated, truncated, info = env.step([2, 0, 0])
+    assert terminated and not truncated and info["step"] == 144
+    assert info["at"] == (AT + timedelta(days=1)).isoformat()
+    assert info["settlement"]["reward"]["score"] == pytest.approx(-0.04)
+    assert info["seoul"] == info["by_center"]["west"]
+    assert info["seoul"]["approved_points"] == 200
+    assert score == pytest.approx(-0.04 - 5 * 0.002)
     with pytest.raises(gym.error.ResetNeeded):
         env.step([0, 0, 0])
 

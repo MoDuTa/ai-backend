@@ -333,7 +333,7 @@ def test_midnight_counts_same_first_request_once_even_with_free_retry(offer):
     sim = SimulationEngine(
         city(A=int(offer)), [ride], return_options=NEAR, response=YES, policy=Policy()
     )
-    report = run_day(sim, mock=False, include_stations=True)
+    report = run_day(sim, mock=False, include_stations=True, terminal=False)
     first = report["first_rental"]
     failed = int(not offer)
     assert first["attempts"] == first["failures"] == failed
@@ -376,7 +376,7 @@ def test_carried_over_rental_failing_on_arrival_is_not_penalized_twice():
     sim = SimulationEngine(
         city(), [walk, other], return_options=NEAR, response=YES, policy=Policy()
     )
-    assert run_day(sim, mock=False)["first_rental"]["failures"] == 0
+    assert run_day(sim, mock=False, terminal=False)["first_rental"]["failures"] == 0
     arrival = sim.step()
     assert arrival.events[1].carried_over
     assert arrival.events[1].outcome is Outcome.EMPTY

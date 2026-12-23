@@ -43,6 +43,12 @@ def _event_version(current, recorded):
     if not isinstance(recorded, dict):
         return current
     environment = recorded.get("environment_version")
+    if environment == "city-day-v8":
+        return {
+            **current,
+            "environment_version": environment,
+            "reward_version": "city-interval-v3",
+        }
     if environment in ("city-day-v5", "city-day-v6", "city-day-v7"):
         return {
             **current,
@@ -451,6 +457,15 @@ def read_replay(key, region=SEOUL):
             budget_label += (
                 f" · 지급 가능액 부족 {budget['offer_unavailable_at'][11:19]}"
             )
+    if extra := report.get("settlement"):
+        late_points = extra["reward"]["approved_points"]
+        if (
+            extra["minutes"] != meta["signature"].get("settlement_minutes")
+            or points + late_points != report["mileage"]["episode_approved_points"]
+            or points + late_points != report["reward"]["seoul"]["approved_points"]
+        ):
+            raise ValueError("정산 시한 또는 지급 합계가 일치하지 않습니다.")
+        budget_label += f" · 자정 후 정산 {late_points:,}P"
     capacity = meta.get("assumptions") or _return_label(meta)
     if "return_capacity" in report:
         capacity += f" · 거치대 초과 반납 {report['return_capacity']['accepted_above_racks']:,}건"

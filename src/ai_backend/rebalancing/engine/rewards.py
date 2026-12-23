@@ -81,6 +81,15 @@ class StepReward:
     seoul: RewardTerms
     by_center: Mapping[str | None, RewardTerms]
 
+    def with_settlement(self, extra: "StepReward") -> "StepReward":
+        if self.by_center.keys() != extra.by_center.keys():
+            raise ValueError("정산 전후 센터가 다릅니다.")
+        rows = {
+            key: RewardTerms.total((terms, extra.by_center[key]))
+            for key, terms in self.by_center.items()
+        }
+        return StepReward(RewardTerms.total(rows.values()), MappingProxyType(rows))
+
 
 @dataclass(slots=True)
 class RewardState:
@@ -149,7 +158,7 @@ def _citizen_terms(events, moves, state, start, stop, stations, totals):
 
 
 def score_interval(
-    observation: PolicyInput,
+    observation: PolicyInput | None,
     stop: datetime,
     events: Iterable[EventResult],
     payments: Iterable[Payment],
@@ -162,6 +171,9 @@ def score_interval(
     actual=None,
 ) -> StepReward:
     """정책의 관측 마감 시각과 구분해 실제 적용 시점부터 사건 사이 재고를 적분한다."""
+    # 종료 정산은 새 정책 관측을 만들지 않으며 재고 노출 시간을 연장하지 않는다.
+    if observation is None and actual is None:
+        raise ValueError("정산에는 자정 실측 상태가 필요합니다.")
     snapshot = actual if actual is not None else observation.snapshot
     stations, start = snapshot.by_station, snapshot.at
     duration = (stop - start).total_seconds() / 60
@@ -183,7 +195,7 @@ def score_interval(
         if center not in totals:
             totals[center] = Counter()
         stock = station.inventory
-        if not station.operating or stock is None:
+        if observation is None or not station.operating or stock is None:
             continue
         row = totals[center]
         row["empty_coverage_minutes"] += duration

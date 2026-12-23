@@ -77,6 +77,7 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     assert [e["kind"] for e in rows[0]["events"]] == ["RETURN", "RENTAL", "RETURN"]
     restored = recording.replay(first)
     assert "반납 상한 100%" in restored["caption"]
+    assert "자정 후 정산 0P" in restored["caption"]
     assert "거치대 초과 반납" in restored["caption"]
     assert restored["stations"][-1][4] is None and len(header["stations"]) == 7
     assert restored["changes"][0] == [[120, 6, "RETURN"], [120, 5, "RENTAL"]]
@@ -86,14 +87,18 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     assert list(recording.saved_options()[0]) == [first]
 
 
-def test_previous_reward_version_is_only_for_replay():
+@pytest.mark.parametrize(
+    ("environment", "reward"),
+    [("city-day-v7", "city-interval-v2"), ("city-day-v8", "city-interval-v3")],
+)
+def test_previous_reward_version_is_only_for_replay(environment, reward):
     from ai_backend.rebalancing.version import REWARD_VERSION, execution_version
 
     current = execution_version("seoul", "development", "average", "E")
     old = {
         **current,
-        "environment_version": "city-day-v7",
-        "reward_version": "city-interval-v2",
+        "environment_version": environment,
+        "reward_version": reward,
     }
     assert recording._event_version(current, old) == old
     assert current["reward_version"] == REWARD_VERSION != old["reward_version"]

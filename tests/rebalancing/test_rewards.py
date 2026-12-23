@@ -63,7 +63,9 @@ def test_midnight_return_is_scored_only_when_attempted(seconds):
         return_options={"B": [ReturnOption.from_meters("A", 100)]},
     )
     steps = []
-    report = run_day(engine, mock=False, on_step=steps.append, include_stations=True)
+    report = run_day(
+        engine, mock=False, on_step=steps.append, include_stations=True, terminal=False
+    )
     pending = int(seconds == 24)  # 100m 주행에 24초. 자정 도착은 다음 날 처리한다.
     assert report["first_return"]["attempts"] == 1 - pending
     assert report["first_return"]["pending"] == pending

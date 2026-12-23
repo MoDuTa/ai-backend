@@ -46,11 +46,18 @@ def _totals(result):
         counts[key] = result["return_capacity"][key]
     for key in ("unassigned_units", "cancellations", "cancelled_m", "distance_m"):
         counts[key] = result["operations"][key]
+    # 정산 중 반납은 실패율 분모에 넣지 않는다. 보상에는 실제 실패와 승인 비용이 남는다.
+    extra = (result.get("settlement") or {}).get("reward", {})
     if (
-        counts["failures"] != sum(counts[k + "_failed"] for k in DIRECTIONS)
-        or counts["approved_points"] != result["mileage"]["approved_points"]
+        counts["failures"] - extra.get("failures", 0)
+        != sum(counts[k + "_failed"] for k in DIRECTIONS)
+        or counts["approved_points"] - extra.get("approved_points", 0)
+        != result["mileage"]["approved_points"]
     ):
         raise ValueError("서울 보상과 첫 실패 또는 승인액 집계가 다릅니다.")
+    # 성공 판정의 실패 건수는 당일 서비스 분모와 맞춘다.
+    counts["settlement_failures"] = extra.get("failures", 0)
+    counts["failures"] -= counts["settlement_failures"]
     return counts
 
 

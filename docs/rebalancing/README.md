@@ -86,11 +86,20 @@ CLI는 A~C를 실행합니다. [비교 함수](../../src/ai_backend/rebalancing/
 
 센터가 없는 지점은 `by_center`에서 `center_id: null`로 집계합니다. `most_first_failures`는 첫 실패 건수가 많은 대여소 최대 10곳입니다. 기존 모의 배차는 주행거리 측정이 없어 `distance_measured`가 거짓입니다. 시민 실적의 `citizens` 우회 시간은 무상 재탐색도 포함하므로 보상 항목과 차이가 있습니다.
 
-[보상 판본](../../src/ai_backend/rebalancing/version.py) `city-interval-v3`은 위 여덟 항목에 가중치를 곱한 합계의 음수입니다. `reward.weights`와 `reward.losses`에서 계수와 항목별 손실을 확인합니다. `without_imbalance`는 고갈·과잉을 제외합니다. `half_cost`와 `double_cost`는 지급·주행·작업 계수만 바꿉니다. 가중치는 실험 가정입니다.
+[보상 판본](../../src/ai_backend/rebalancing/version.py) `city-interval-v4`는 위 여덟 항목에 가중치를 곱한 합계의 음수입니다. `reward.weights`와 `reward.losses`에서 계수와 항목별 손실을 확인합니다. `without_imbalance`는 고갈·과잉을 제외합니다. `half_cost`와 `double_cost`는 지급·주행·작업 계수만 바꿉니다. 가중치는 실험 가정입니다.
 
 - 최초 실패 후 재탐색에 성공하면 1점, 최종 대여 포기까지 확정되면 2점을 차감합니다. 반납 보류(`held_returns`)는 포기에서 제외합니다. 미확인 재고(`unknown_attempts`)와 자정 첫 시도 미결(`pending`)은 성공·실패와 실패율 분모에서 뺍니다. 연속 실행에서는 실제 도착 때 판정합니다.
 - 고갈은 재고가 있어야, 과잉은 거치대 수도 양수여야 판정합니다. `empty_coverage_minutes`와 `excess_coverage_minutes`를 따로 기록합니다. 권장 범위 이탈(`imbalance_minutes`)과 무상 재탐색 이동(`retry_minutes`)은 진단에만 사용합니다.
 - 차량 작업은 실제 성공한 한 대씩 시간을 반영하고 10분 경계의 진행분은 이미 쓴 시간만 반영합니다. 다음 구간에서 취소돼도 지난 구간의 진행분을 되돌리지 않습니다. 고정 5분 모의 방문과 시간 정보가 없는 수동 완료에는 작업분을 추정하지 않습니다.
+
+### 자정 이후 정산
+
+[하루 평가](../../src/ai_backend/rebalancing/evaluation/day.py)와 [Gymnasium](../../src/ai_backend/rebalancing/gym_env.py)은 144회 결정 후 `engine.settle_day()`를 호출합니다. 자정 이전에 대여한 운행의 반납과 심사, 진행 중인 차량의 첫 방문과 복귀, 이미 확정된 수동 완료 사건을 처리합니다. 새 대여·외부 유입·정책·배차는 시작하지 않습니다. 대여 전 이동과 후속 미착수 방문은 별도 집계합니다. 추가 반납 제안은 0P로 두며 무상 재탐색은 유지합니다.
+
+- 기본 정산 범위는 00:00 이상 02:00 미만입니다. `SimulationEngine(..., settlement_minutes=120)`에서 10분 단위로 변경합니다. 시한은 P46 실자료 검증 전 가정입니다. 기한에 남은 운행·보류 자전거·미승인 명목액·작업 잔량과 복귀 거리를 보존합니다.
+- `final`과 `mileage.approved_points`는 자정 마감 기준입니다. `settlement.midnight`와 `settlement.final`은 정산 전후 집계입니다. `settlement.reward`는 추가분이며 마지막 전이와 하루 보상에 이미 포함됩니다. `mileage.episode_approved_points`는 정산 포함 승인액입니다. 정산 중 발생한 실패는 보상에 반영하되 당일 서비스 실패율과 재고 노출 시간은 자정에서 끊습니다.
+- 하루 재생과 `on_step`은 당일 사건만 사용합니다. 개인 원장과 미결 ID는 메모리에서만 보관합니다. 정산을 재호출하면 같은 결과를 반환하고 실행을 재개할 수 없습니다. 연속 검증의 중간 날짜는 `run_day(engine, mock=False, terminal=False)`로 마감만 합니다. 조기 중단 시에도 정산하지 않습니다.
+- 정산 비용을 마지막 전이에 모으므로 실제 지연에 따른 추가 할인과 다음 날 출근 효과는 반영되지 않습니다. 이전 체크포인트로 이어 학습할 수 없으며 이전 재생 기록은 보존합니다.
 
 ## 가변 대여소 관측과 공동 행동
 

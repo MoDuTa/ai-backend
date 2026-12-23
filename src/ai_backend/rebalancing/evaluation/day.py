@@ -135,8 +135,9 @@ def run_day(
     include_stations: bool = False,
     on_step: Callable | None = None,
     weights=REWARD_WEIGHTS,
+    terminal: bool = True,
 ) -> dict:
-    """실제 시도 시각에 평가한다. 판정 불가·자정 미결은 실패율 분모에서 제외한다."""
+    """on_step은 당일 재생 전용이다. 연속 실행은 마지막 날에만 terminal을 켠다."""
     start = engine.snapshot
     if start.at.hour or start.at.minute:
         raise ValueError("하루 실행은 한국 시간 자정부터 시작합니다.")
@@ -306,7 +307,6 @@ def run_day(
         if progress and (index + 1) % 36 == 0:
             progress(index + 1)
 
-    elapsed = perf_counter() - begin
     if engine.snapshot.at != start.at + timedelta(days=1):
         raise RuntimeError("다음 날 자정까지 실행하지 못했습니다.")
     if mock and trucks.total() != controls["visits"]:
@@ -343,7 +343,22 @@ def run_day(
             "utilization": ratio(closing.limit - closing.remaining, closing.limit),
             "offer_unavailable_at": stopped_at.isoformat() if stopped_at else None,
         }
+    # 자정 상태와 당일 원장은 실제 시각 기준으로 동결한다. 정산분은 마지막 보상에만 합친다.
+    counts_at_midnight = engine.mileage_counts
+    balance = engine.balance
+    pending = Counter(c.kind for c in engine.pending_choices.values())
+    settlement = None
+    extra_points = 0
+    if terminal:
+        before = perf_counter()
+        closing_day = engine.settle_day()
+        settlement = closing_day.summary(weights)
+        reward_steps[-1] = reward_steps[-1].with_settlement(closing_day.reward)
+        extra_points = closing_day.reward.seoul.approved_points
+        execution += perf_counter() - before
+    elapsed = perf_counter() - begin
     return {
+        "settlement": settlement,
         "scenario": "mock_dispatch" if mock else "no_truck",
         "lead_minutes": engine.lead_minutes,
         **({"station_attempts": attempts} if include_stations else {}),
@@ -384,7 +399,8 @@ def run_day(
         "retry": _attempts(retry),
         "mileage": {
             "assumptions": engine.mileage_assumptions,
-            "counts": engine.mileage_counts,
+            "counts": counts_at_midnight,
+            "episode_approved_points": approved_points + extra_points,
             "approved_points": approved_points,
             "potential_points": sum(c["potential_points"] for c in mileage.values()),
             "budget": budget_report,
@@ -407,16 +423,16 @@ def run_day(
         "citizens": {
             kind.name.lower(): {
                 **_citizen_stats(counts),
-                "pending": sum(c.kind is kind for c in engine.pending_choices.values()),
+                "pending": pending[kind],
             }
             for kind, counts in responses.items()
         },
         "dispatch": dispatch,
         "initial": _balance(initial),
-        "final": _balance(engine.balance),
-        "balance_error": engine.balance.total
+        "final": _balance(balance),
+        "balance_error": balance.total
         - initial.total
-        - engine.balance.net_inflow
+        - balance.net_inflow
         + initial.net_inflow,
     }
 

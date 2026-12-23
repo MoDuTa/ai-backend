@@ -4,7 +4,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import IntEnum, StrEnum
-from heapq import heappop, heappush
+from heapq import heapify, heappop, heappush
 
 from ..contracts import TruckTask
 from ..contracts.state import _identifier
@@ -124,6 +124,24 @@ class EventQueue:
 
     def schedule_rental(self, trip: Trip) -> None:
         heappush(self._pending, (trip.start, EventKind.RENTAL, trip.trip_id, trip))
+
+    def close_requests(self, riding: set[str]) -> None:
+        """독립일 마감 후에는 대여 전 이동과 다음 날 외부 유입도 실행하지 않는다."""
+        self._cursor = len(self.trips)
+        self._pending = [
+            item
+            for item in self._pending
+            if item[1] is EventKind.TRUCK
+            or (item[1] is EventKind.RETURN and item[2] in riding)
+        ]
+        heapify(self._pending)
+
+    def pending_trucks(self) -> tuple[TruckCompletion, ...]:
+        return tuple(
+            event
+            for _, _, _, event in self._pending
+            if isinstance(event, TruckCompletion)
+        )
 
     def before(
         self, stop: datetime
