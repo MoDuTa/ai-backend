@@ -1258,10 +1258,11 @@ def dataset_workspace(
         paused_key = None
         period_status.set_visibility(multiple)
         resume.set_visibility(False)
-        if not continuing:
-            progress_state = GenerationProgress(tuple(months))
-            history.clear()
-        progress_state.stopping = False
+        # 중단 중 원본·로컬 파일·공유본이 달라질 수 있다. 기존 월도 일반 재사용
+        # 경로로 검증하고 필요한 경우 다시 게시한 뒤 이번 실행에 한 번만 집계한다.
+        previous = progress_state.done if continuing else 0
+        progress_state = GenerationProgress(tuple(months))
+        history.clear()
         pause.set_text("현재 월 완료 후 중단")
         pause.set_visibility(multiple)
         pause.enable()
@@ -1279,10 +1280,12 @@ def dataset_workspace(
         for control in (*controls, *feature_boxes):
             control.disable()
         update_generate()
-        done = progress_state.done
+        done = 0
         try:
-            for number, month in enumerate(months[done:], done + 1):
+            for number, month in enumerate(months, 1):
                 prefix = f"[{number}/{len(months)}] " if multiple else ""
+                if number <= previous:
+                    prefix += "완료 월 재확인 · "
                 started = monotonic()
                 outcome = await build_one(monthly, month, prefix, reuse=multiple)
                 if not outcome:

@@ -120,6 +120,19 @@ def test_dataset_range_checks_both_periods_and_reuses_existing_month(tmp_path, m
                     await user.should_see("중단 완료 · 다음 월 2024-06", retries=150)
                     await user.should_see("전체 1/2개월")
                     assert len(finished) == 1
+                    # 먼저 로컬 누락을 감지하고, 복원 후에는 사라진 공유본만 다시 게시한다.
+                    may = output / finished[0] / "2024-05"
+                    shared = drive / "training_sets" / finished[0] / "2024-05"
+                    shared.rename(tmp_path / "previous-share")
+                    quality = may / "quality.json"
+                    saved = quality.rename(tmp_path / "saved-quality")
+                    stamp = (may / "features.parquet").stat().st_mtime_ns
+                    user.find(marker="dataset-resume").click()
+                    await user.should_see("실패", retries=100)
+                    await user.should_see(marker="dataset-resume", retries=100)
+                    assert not (may.parent / "2024-06").exists()
+                    assert not shared.exists()
+                    saved.rename(quality)
                     user.find(marker="dataset-resume").click()
                 for _ in range(200):
                     if len(finished) == expected:
@@ -137,6 +150,8 @@ def test_dataset_range_checks_both_periods_and_reuses_existing_month(tmp_path, m
                     for p in paths
                 )
                 if expected == 2:
+                    assert (may / "features.parquet").stat().st_mtime_ns == stamp
+                    await user.should_see("신규 1 · 재사용 1")
                     stamps = [p.stat().st_mtime_ns for p in paths]
                 else:
                     assert stamps == [p.stat().st_mtime_ns for p in paths]
