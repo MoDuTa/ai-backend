@@ -9,7 +9,7 @@
 | 역할 | 담당 범위 | 주요 결과물 |
 | --- | --- | --- |
 | 파트장 | 서울 따릉이의 데이터 정제·피처 설계부터 지도학습과 강화학습, 시뮬레이션 검증까지 | 서울 수요예측 모델·재고 평가표, 마일리지 단독 정책 E와 트럭 개입률을 포함한 공동 정책 F의 효과·비용 비교 |
-| 파트원 | 대전 타슈의 데이터 정제·피처 설계부터 지도학습과 강화학습, 시뮬레이션 검증까지 | 대전 수요예측 모델·평가표, 마일리지 미지급·규칙 지급·강화학습 정책의 효과·비용 비교 |
+| 파트원 | 대전 타슈의 데이터 정제·피처 설계부터 지도학습과 강화학습, 시뮬레이션 검증까지 | 대전 수요예측 모델·평가표, C·E 지급 효과·비용 비교와 지역 전용 F 운영 검증 |
 | AI | 두 사람이 수시로 협의해 나누는 공통 플랫폼 개선 | 학습·튜닝·이력 공유, 공통 시뮬레이션 엔진, 평가 기준, 추론 API와 두 지역 회귀 검증 |
 
 - **지역별 작업**은 해당 지역 담당자가 맡습니다. 입력 자료, 대여소 식별 기준, 피처·정답, 모델과 정책 설정, 실행 결과는 지역별로 구분합니다. 서울의 실측 재고 평가나 지급 규칙을 대전에 그대로 적용하지 않습니다.
@@ -74,7 +74,7 @@
 1. `git status -sb`, `git log -1 --oneline`으로 브랜치와 기존 변경을 확인합니다. 파일이 로컬에만 있는지 확인할 때는 `git ls-files -- <경로>`를 사용합니다. 개인 PC의 미커밋 파일이나 열린 PR의 기능을 팀원 환경에 이미 배포된 것으로 가정하지 않습니다.
 2. [README의 폴더 구조](README.md#폴더-구조)에서 담당 모듈을 찾고, 아래 표에서 해당 기능의 코드와 테스트를 함께 읽습니다. 학습 화면을 바꿀 때는 [Design.md](Design.md)의 화면 전환과 검수 시나리오도 확인합니다. 시안의 수치와 지원 범위는 예시입니다.
 3. 서울은 [seoul.md](seoul.md), 대전은 [daejeon.md](daejeon.md)에서 데이터 기간과 누락을 확인합니다. 강화학습·정책 실험은 해당 브랜치의 `RF.md`에서 가정과 미해결 문제를 확인합니다. 과거의 대전 보류 기록은 당시 구현 상태입니다. **두 지역 모두 지도학습·강화학습 대상**이며, 실제 지원 여부는 현재 브랜치의 화면·코드·테스트와 실자료 실행 기록으로 확인합니다. 기록이 없으면 지역별 등록 설정, 파일 스키마와 생성 당시 `manifest.json`을 대조합니다.
-   재배치·강화학습 결정·구현·검증 결과가 바뀌면 [RF.md](RF.md)의 해당 절과 변경 이력을 함께 갱신합니다.
+   강화학습 작업은 [설계 요약](docs/reinforcement/README.md)에서 담당 단계와 [커밋별 선행 작업·완료 기준](docs/reinforcement/implementation-plan.md)을 확인합니다. 설계 변경은 [결정표](docs/reinforcement/design.md#설계-결정표), 실험 조건·측정값은 [실험 기록](docs/reinforcement/experiments.md), 변경 내역과 남은 문제는 [개발 이력](docs/reinforcement/RF.md)과 [RF.md](RF.md)의 관련 절·이력에 남깁니다. 계획 번호와 기존 개발 단계 번호를 구분하고, 구현 및 실자료 검증 상태를 따로 표기합니다.
 4. 기능을 넘길 때는 **현재 동작, 변경한 동작, 아직 지원하지 않는 범위**를 구분합니다. 실행법이나 설정은 README, 학습 화면의 주요 조작은 Design.md, 팀 공통 규칙과 확장 지점은 이 문서에 반영합니다.
 
 ## 플랫폼 구조와 실행 흐름
@@ -92,7 +92,7 @@
 ### 예측·정책·시뮬레이션의 경계
 
 - **지도학습**은 지역 내 여러 대여소를 함께 학습합니다. 과거 56일 평균 기준선과 같은 표본에서 예측 오차와 표본 확보율을 비교합니다. 정책 학습에는 각 시점에 알 수 있는 예측만 사용하고, 과거 평균 예측기를 사용한 실험은 실제 모델을 연결한 실험과 구분해 기록합니다.
-- **강화학습**은 마일리지 지급을 결정하고, 서울 공동 정책 F는 트럭 개입률도 결정합니다. 차량별 수거·배치량, 방문 순서와 경로는 FieldOps 배차 규칙이 정합니다.
+- **강화학습**은 마일리지 지급을 결정하고, 양 지역 운영 목표인 공동 정책 F는 트럭 개입률도 결정합니다. 차량별 수거·배치량, 방문 순서와 경로는 FieldOps 배차 규칙이 정합니다.
 - **학습·검증·시연**은 같은 재고·시민 반응·지급·배차 계산을 사용합니다. 학습 반복 중에는 지도 렌더링, 운영 DB 변경, 외부 API 호출을 제외합니다. 지도는 별도 검증 실행에서 저장한 사건과 이동 경로를 재생합니다.
 - **정책 비교**는 같은 지역 안에서 평가 기간, 초기 재고, 이용 요청과 난수 시드를 맞추고 비교할 요소만 바꿉니다. 최종 평가는 예측기와 정책의 학습·튜닝·선정에 쓰지 않은 기간에 수행합니다. 대여·반납 실패율, 고갈·과잉 시간, 지급액과 차량 운행 비용을 함께 봅니다. 추정한 재고·트럭 개입량과 모의 효과는 실측과 구분합니다. 데이터·예측기·정책 버전, 예산, 시드와 결과 위치를 남겨 다른 PC에서도 재현할 수 있게 합니다.
 
@@ -132,7 +132,7 @@
 | [가변 관측·공동 행동](docs/rebalancing/README.md#가변-대여소-관측과-공동-행동) | `rebalancing/observations.py`, `joint_policy.py`, `fieldops/vehicles.py` | 정책에 결정 시각 이후의 사건을 노출하지 않습니다. 점수 계산만 나누고 전역 행동을 한 번에 확정합니다. `tests/rebalancing/test_joint_policy.py`로 비활성·신규 지점, 센터 연결, 입력 순서·묶음 크기 변경, 행동 제한과 확정 경로 잔량을 대조합니다. |
 | [Gymnasium 환경](docs/rebalancing/README.md#gymnasium-환경) | `rebalancing/gym_env.py`, `evaluation/fleet.py` | 강화학습 의존성은 uv의 선택 그룹 `rl`에서 관리합니다. 엔진이나 기본 화면이 Gymnasium을 직접 가져오지 않도록 합니다. `uv run --locked --group rl pytest -q tests/rebalancing/test_gym_env.py`로 E/F 환경 검사, 초기화, 마스크, 144단계 종료와 조기 중단을 확인합니다. |
 | [마일리지 모델 E](docs/rebalancing/README.md#모델-e-학습) | `rebalancing/mileage_model.py`, `mileage_training.py` | 학습일만 표준화에 사용합니다. 서울 보상은 한 시각에 한 번 계산하고 PPO 확률비는 활성 지점별로 제한합니다. `uv run --locked --group rl pytest -q tests/rebalancing/test_mileage_training.py`로 가중치 변화, 동일 시드, 종료 경계, 마스크와 차량 위임(`intervention=None`)을 확인합니다. |
-| [공동 모델 F](docs/rebalancing/README.md#모델-f-학습) | `rebalancing/mileage_model.py`, `mileage_training.py`, `fieldops/workload.py` | `train_joint`는 9개 행동의 마스크를 수집·학습·추론에서 공유합니다. `test_mileage_training.py`로 적정 재고와 센터별 집계를, `test_vehicle_routing.py`로 긴급 작업, 이전 방문 유지와 부분 완료를 검사합니다. 정책 요청량, 신규 배정량, 성공한 상하차량을 구분하고 [RF.md](RF.md)에 결정사항과 미해결 문제를 갱신합니다. |
+| [공동 모델 F](docs/rebalancing/README.md#모델-f-학습) | `rebalancing/mileage_model.py`, `mileage_training.py`, `fieldops/workload.py` | 현재 `train_joint`는 9개 행동의 마스크를 수집·학습·추론에서 공유합니다. [신규 행동표](docs/reinforcement/action.md)의 15개 출력은 판본을 분리합니다. `test_mileage_training.py`로 적정 재고와 센터별 집계를, `test_vehicle_routing.py`로 긴급 작업, 이전 방문 유지와 부분 완료를 검사합니다. 정책 요청량, 신규 배정량, 성공한 상하차량을 구분하고 [RF.md](RF.md)에 결정사항과 미해결 문제를 갱신합니다. |
 | [정책 저장과 재개](docs/rebalancing/README.md#정책-저장과-재개) | `rebalancing/policy_checkpoints.py`, `mileage_training.py`, `gym_env.py` | 관측·행동이나 보상 규칙을 변경하면 저장 명세와 입력 검사를 함께 확인합니다. `test_policy_checkpoints.py`에서 날짜 경계 및 도중 재개, 연속 실행과의 일치, 손상·판본 변경 거부, 동일 추론을 검사합니다. `data/rebalancing_runs/`는 로컬 전용입니다. |
 | [강화학습 관리 화면](README.md#서울-강화학습-관리) | `ui/rl_workspace.py`, `rl_training.py`, `rl_runs.py`, `training_job.py` | 학습 실행은 기존 `TrainingJob`과 공유하고 `rl` 의존성은 작업 중에만 읽습니다. `tests/test_rl_workspace.py`로 중복 실행, 적용 지점·결측률, 저장 후 중단과 재개를 확인합니다. 화면 변경은 `Design.md`, 실험과 가정은 `RF.md`에 남깁니다. |
 | [서울 A~G 검증](docs/rebalancing/README.md#서울-ag-일괄-검증) | `rebalancing/experiments.py`, `evaluation/scenarios.py`, `supervised.py`, `comparison.py` | `tests/rebalancing/test_experiments.py`로 E·F 입력과 날짜 분리, G의 5분 중간 점검, 첫 실패와 재탐색 분리, 0분모, 일 예산과 지점 피해를 확인합니다. 정책 선정은 검증일만 사용하고 시험일은 남겨 둡니다. |
@@ -145,7 +145,9 @@
 
 ### 재배치 강화학습 지역 추가
 
-도시 일 예산은 `engine/mileage.py`의 `experiment_limits`를 통해 학습과 검증에 적용합니다. `PolicyInput.budget`은 결정 직전 시점의 공통 잔액이며 센터별 분할액이 아닙니다. 새 지역에 적용할 예산을 별도 검토하고 잔액 부족 시 E·F의 마일리지 행동만 제한되는지, KST 자정에 새 일 예산이 복원되는지 확인합니다.
+**기존 일 예산 실험** · 도시 일 예산은 `engine/mileage.py`의 `experiment_limits`를 통해 학습과 검증에 적용합니다. `PolicyInput.budget`은 결정 직전 시점의 공통 잔액이며 센터별 분할액이 아닙니다. 새 지역에 적용할 예산을 별도 검토하고 잔액 부족 시 E·F의 마일리지 행동만 제한되는지, KST 자정에 새 일 예산이 복원되는지 확인합니다.
+
+**다음 판본의 지급 심사** · [⑧ 마일리지 설계](docs/reinforcement/design.md#마일리지-지급-조건과-승인-정책)를 따릅니다. 개인 누계와 지자체 월 예산은 지급 원장에서 관리하고 규칙 정책·신경망 입력·행동 마스크에 노출하지 않습니다. 기존 일 예산 실험과 구분해 기록합니다.
 
 시민 반납 상한은 `CityDay.return_limit`에서 정합니다. 서울은 상한 없음, 공통 엔진은 거치대 수의 100%가 기본입니다. 대여소의 `capacity`를 수정하면 트럭 하차와 적정 재고 판단도 바뀌므로 두 설정을 분리합니다. 상한 변경 시 최초 반납, 시민 우회·재탐색, 트럭 하차, 수량 보존과 이전 재생 기록의 비교 검사를 함께 실행하세요.
 
@@ -169,7 +171,7 @@
 
 **지역별 화면 연결**은 `ui/dashboard.py`의 `update_policy_tabs`에서 관리합니다. 지도는 `ui/regional_map.py`의 `MAPS`, 강화학습과 검증은 `rebalancing/regions.py`에서 지원 지역을 확인합니다. 두 지역 모두 운행 재생과 정책 검증을 지원합니다. 대전은 `simulation/daejeon.py`에서 전월 기준판과 건별 ZIP을 읽습니다. `rebalancing/adapters/daejeon.py`의 `audit_day`로 10분 실적을 대조하고, 공통 엔진에 넘길 때는 자정 상태와 반납 규칙을 명시합니다. 타슈 입력 변경 시 `tests/test_tashu_replay.py`를 실행합니다.
 
-**대전 정책 E**는 `load_experiment_day`에서 대여소별 모의 재고 5대·거치대 10개를 지정합니다. 모의 센터 1곳, 같은 예측기(과거 평균 B v2 또는 대전 120분 모델 C), 10분 규칙 배차를 공통으로 두고 B·C·E를 비교합니다. 서울 공동 정책 F와 실측 재고 평가는 대전에 적용하지 않습니다. 초기 조건·예측 방식 변경 시 입력·예측기 버전을 갱신하고 `tests/rebalancing/test_regional_rl.py`, `tests/test_regional_dashboard.py`, `tests/test_regional_replay.py`로 두 지역의 정책 선택과 기록 분리를 검증합니다.
+**대전 정책 E**는 `load_experiment_day`에서 대여소별 모의 재고 5대·거치대 10개를 지정합니다. 모의 센터 1곳, 같은 예측기(과거 평균 B v2 또는 대전 120분 모델 C), 10분 규칙 배차를 공통으로 두고 B·C·E를 비교합니다. 이는 기존 연결 검증입니다. [⑭ 대전 설계](docs/reinforcement/daejeon/README.md)의 본 비교는 C·E입니다. 운영 목표 F는 대전 모델·근무표·API로 별도 검증하며 서울의 가중치와 실측 재고 판정을 이식하지 않습니다. 초기 조건·예측 방식 변경 시 입력·예측기 버전을 갱신하고 `tests/rebalancing/test_regional_rl.py`, `tests/test_regional_dashboard.py`, `tests/test_regional_replay.py`로 두 지역의 정책 선택과 기록 분리를 검증합니다.
 
 두 지역의 정책 학습·검증에는 `rebalancing/experiment_settings.py`의 동일한 운영 조건과 보상 정의를 사용합니다. 모델 C는 당일 시민 반응과 무관한 피처로 한정하고 모델을 선정한 마지막 달 이후에 정책을 학습합니다. 예측기와 저장 형식을 바꾸면 `uv run --locked --group rl pytest -q tests/test_rl_model_bridge.py tests/test_regional_replay.py tests/rebalancing`으로 6개 회귀 모델 연결, 정책 재개, 하루 진단과 과거 기록 호환을 확인합니다.
 

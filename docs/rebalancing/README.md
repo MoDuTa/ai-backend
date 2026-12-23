@@ -1,6 +1,8 @@
 # 서울·대전 재배치 시뮬레이션
 
-강화학습 정책 E/F와 A~G 비교 실험, 검증 결과 및 다음 작업은 [강화학습 작업 기록](../../RF.md)에서 관리합니다.
+강화학습 정책 E/F와 A~G 비교 실험, 검증 결과 및 다음 작업은 [강화학습 작업 기록](../../RF.md)에서 관리합니다. [⑭ 기간 및 운영 조건](../reinforcement/design.md#기간과-관측-경계)은 다음 판본의 기준입니다. 아래 실행 예시의 A~G와 대전 B·C·E는 기존 기능 확인용입니다. 본 비교는 서울 C~G·대전 C·E이며 대전 운영 목표 F는 별도 연결 검증이 필요합니다.
+
+> **실행 판본과 다음 설계** · 이 문서의 100P 규칙, E 3개·F 9개, 일 예산과 즉시 승인은 기존 실행 기준입니다. [⑪ 행동 명세](../reinforcement/action.md)에서 E 5개·F 15개와 반납 후 적립, [서비스별 협의](../reinforcement/fieldops.md#행동-연동-협의)에서 적용 전 확인 사항을 관리합니다.
 
 [공통 엔진](../../src/ai_backend/rebalancing/engine/)은 [공통 자료형](../../src/ai_backend/rebalancing/contracts/)으로 받은 초기 상태와 운행 요청을 10분씩 실행합니다. 서울 자료는 [입력 모듈](../../src/ai_backend/rebalancing/adapters/seoul.py)에서 읽어 [CityDay](../../src/ai_backend/rebalancing/adapters/base.py)로 변환합니다. [대시보드](../../README.md#서울대전-정책-학습과-검증-설정)에서 서울은 E·F, 대전은 E를 학습합니다. 두 지역 모두 과거 평균 또는 고정 피처 기반 120분 모델 C를 선택할 수 있습니다. 기존 대여·반납 이력 재생은 계속 `simulation/`을 사용합니다.
 
