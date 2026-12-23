@@ -24,6 +24,7 @@ from prefect.settings import (
 
 from ai_backend.checkpoint_files import direct_path
 from ai_backend.core import settings as storage_settings
+from ai_backend.features import target_bundle
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.dataset_catalog import unversioned_feature_profile
 from ai_backend.features.monthly_quality import read_report
@@ -39,6 +40,7 @@ from ai_backend.features.regions import (
     regional_output,
 )
 from ai_backend.features.registry import INVENTORY_COUNTS, RENTAL_COUNTS
+from ai_backend.features.sharing_policy import dataset_local_only, run_local_only
 from ai_backend.flows.feature_experiments import (
     FEATURE_MODES,
     enqueue_feature_experiments,
@@ -180,7 +182,7 @@ def month_folder(request: WorkflowRequest, month: str) -> Path:
         for name in (
             "manifest.json",
             "features.parquet",
-            "targets.parquet",
+            *((target_bundle.RECORDED, target_bundle.ESTIMATED) if request.unified_revision else (target_bundle.LEGACY,)),
             "quality.json",
         )
     ):
@@ -238,7 +240,7 @@ def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) ->
     def work() -> tuple[bool, str]:
         folder = month_folder(request, month)
         try:
-            result = request.monthly.generate(month)
+            result = request.monthly.generate(month, complete_optional_estimates=False)
         except ValueError:
             if not folder.exists() or not (
                 repairable := _repairable_month_manifest(job, request, month, folder)
@@ -247,7 +249,7 @@ def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) ->
             _, manifest = repairable
             if all(
                 (folder / name).is_file()
-                for name in ("features.parquet", "targets.parquet", "quality.json")
+                for name in ("features.parquet", *target_bundle.names(read_report(manifest)), "quality.json")
             ):
                 raise
             matching_sources(request, month, read_report(manifest, preserve_io=True))
@@ -309,7 +311,12 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
                     rebuilt, request.region, current=pinned_sources
                 )
                 if (
-                    staged.monthly.verify(month) != original["dataset_id"]
+                    staged.monthly.verify(month) != target_bundle.choose(original, request.monthly.selected_policy)["dataset_id"]
+                    # 선택하지 않은 정답까지 같은 판본일 때만 원래 명세로 복구할 수 있다.
+                    or (target_bundle.is_bundle(original) and any(
+                        rebuilt.get(field) != original.get(field)
+                        for field in ("feature_id", "target_files", "quality_sha256")
+                    ))
                     or rebuilt.get("local_only") != original.get("local_only")
                     or not rebuilt_sources
                     or rebuilt_sources != pinned_sources
@@ -319,7 +326,7 @@ def verify_month(job: WorkflowRecord, request: WorkflowRequest, month: str) -> s
                     or checksum(manifest) != pin
                 ):
                     raise ValueError(f"{month} 복구 결과가 원래 학습셋과 다릅니다.")
-                for name in ("features.parquet", "targets.parquet", "quality.json"):
+                for name in ("features.parquet", *target_bundle.names(original), "quality.json"):
                     target = folder / name
                     if not target.exists() or checksum(target) != checksum(
                         ready / name
@@ -340,6 +347,11 @@ def share_month(
     def work() -> tuple[bool, str]:
         if "elevation" in request.features:
             return False, "대여소 고도 포함 · 로컬 전용"
+        if request.unified_revision is not None:
+            folder = month_folder(request, month)
+            manifest = read_report(folder / "manifest.json", preserve_io=True)
+            if dataset_local_only(folder, manifest):
+                return False, "공통 학습셋 로컬 전용 · Drive 공유 제외"
         return False, str(request.monthly.publish(month, dataset_id))
 
     run_stage(job, f"share:{month}", work)
@@ -411,6 +423,8 @@ def checked_model(
     # a bundle that records its complete settings before it can reuse or publish it.
     if run.region != request.region:
         raise ValueError("저장 모델과 워크플로우의 지역이 다릅니다.")
+    if request.unified_revision and target_bundle.policy_for(run.manifest) != request.monthly.selected_policy:
+        raise ValueError("저장 모델과 워크플로우의 공통 정답 정책이 다릅니다.")
     if request.region == DAEJEON and (
         manifest_target_basis(run.manifest)
         != daejeon_policy.BASES[request.target_policy]
@@ -471,6 +485,11 @@ def _workflow_origin(job: WorkflowRecord, request: WorkflowRequest) -> dict | No
     return job.read()["steps"]["tune"].get("tuning_origin")
 
 
+def _can_share_study(origin: dict | None) -> bool:
+    # 완료된 로컬 Study도 재개 시 동일성을 확인할 share_digest를 보관한다.
+    return bool(origin and origin.get("share_digest") and not origin.get("local_only"))
+
+
 @task(name="모델 C 학습", cache_policy=NO_CACHE, persist_result=False)
 def train_workflow_model(
     job: WorkflowRecord, request: WorkflowRequest, datasets: dict[str, str]
@@ -497,7 +516,7 @@ def train_workflow_model(
             TuningContext(request.region).shared(
                 drive, origin["study_uuid"], origin["share_digest"]
             )
-            if origin and origin.get("share_digest")
+            if _can_share_study(origin)
             else None
         )
         spec = job.experiment()
@@ -509,7 +528,7 @@ def train_workflow_model(
                 training,
                 request.start,
                 request.end,
-                request.max_minutes,
+                request.max_minutes, request.monthly.selected_policy,
             ),
             region=request.region,
             inventory_dir=input_path(drive, INVENTORY_COUNTS)
@@ -727,7 +746,7 @@ def validate_and_publish(
                         raise ValueError(
                             f"MLflow에 기록된 검증 지표가 저장된 결과에 없습니다. {metric_name}"
                         )
-        if "elevation" in request.features:
+        if "elevation" in request.features or run_local_only(run.manifest):
             return False, str(folder)
         job.begin_publish()
         return False, str(publish_run(folder, Path(request.drive)))
@@ -766,7 +785,7 @@ def tune_workflow_settings(
                 # A pre-provenance bundle can finish its original interrupted publish.
                 return True, f"{study_name} · Trial {number} 기존 모델 게시 재개"
             report = None
-            if pinned and pinned.get("share_digest"):
+            if _can_share_study(pinned):
                 try:
                     report = context.shared(
                         drive, pinned["study_uuid"], pinned["share_digest"]
@@ -806,7 +825,7 @@ def tune_workflow_settings(
                     training,
                     request.start,
                     request.end,
-                    request.max_minutes,
+                    request.max_minutes, request.monthly.selected_policy,
                 ),
                 tuning_space_from_config(request.algorithm, request.tuning_space),
                 region=request.region,
@@ -827,6 +846,8 @@ def tune_workflow_settings(
             origin = trial_origin(report, number)
 
         context.check(report)
+        if request.unified_revision and target_bundle.policy_for(report) != request.monthly.selected_policy:
+            raise ValueError("추천 Study와 워크플로우의 정답 정책이 다릅니다.")
         if (
             report.get("training_features")
             != request.to_record().get("training_features")
@@ -848,7 +869,7 @@ def tune_workflow_settings(
             tuning_origin=origin,
         )
         job.boundary()
-        if "share_digest" in origin and not report.get("share_digest"):
+        if _can_share_study(origin) and not report.get("share_digest"):
             publish_study(drive, report)
         return (
             reused,
@@ -966,10 +987,20 @@ def run_workflow_steps(job: WorkflowRecord) -> str:
         generate_month(job, request, month)
         job.boundary()
         datasets[month] = verify_month(job, request, month)
+        if request.pinned_datasets is not None and request.pinned_datasets.get(month) != datasets[month]:
+            raise ValueError(f"{month} 공통 학습셋 판본이 변경됐습니다.")
         job.boundary()
         share_month(job, request, month, datasets[month])
     # 처음 생성한 월도 실제 학습 직전에는 품질표가 있다. 대기 중 달라진 여유량도 갱신한다.
     job.boundary()
+    if request.unified_revision is not None:
+        report = request.coverage()
+        groups = report.automatic if request.training_features is None else request.training_features
+        report.check(groups)
+        if report.datasets != datasets:
+            raise ValueError("품질 확인 이후 공통 학습셋이 변경됐습니다.")
+        request = replace(request, training_features=groups, pinned_datasets=datasets)
+        job.update(request=request.to_record())
     job.update(resource_summary=resource_summary(request.estimate_input()))
     if request.tuning_trials is not None:
         request = tune_workflow_settings(job, request, datasets)
@@ -1077,6 +1108,7 @@ def main() -> None:
     parser.add_argument("--dataset-dir", type=Path)
     parser.add_argument("--models-dir", type=Path)
     parser.add_argument("--train-months", nargs="+")
+    parser.add_argument("--unified-revision", type=int, help="월별 공통 학습셋 판본 번호")
     parser.add_argument("--validation-start")
     parser.add_argument("--validation-end")
     parser.add_argument(
@@ -1118,6 +1150,8 @@ def main() -> None:
     )
     parser.add_argument("--max-minutes", type=int, choices=SUPPORTED_HORIZONS)
     args = parser.parse_args()
+    if args.unified_revision is not None and args.features is not None:
+        parser.error("공통 학습셋에서는 --features 대신 --training-features로 학습 범위를 지정하세요.")
     if args.vary_features and not args.feature_mode:
         parser.error("--vary-features는 --feature-mode와 함께 지정하세요.")
     try:
@@ -1137,6 +1171,7 @@ def main() -> None:
                         args.validation_start,
                         args.validation_end,
                         args.features,
+                        args.unified_revision,
                         args.training_features,
                         args.feature_mode,
                         args.tune_trials,
@@ -1185,6 +1220,7 @@ def main() -> None:
                 operator.name,
                 region=args.region,
                 training_features=args.training_features,
+                unified_revision=args.unified_revision,
                 include_estimated_zeros=args.include_estimated_zeros,
                 target_policy=args.target_policy,
                 max_minutes=args.max_minutes or 60,

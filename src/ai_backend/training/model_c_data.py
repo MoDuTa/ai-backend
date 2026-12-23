@@ -10,6 +10,7 @@ import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ai_backend.features import target_bundle
 from ai_backend.features.data_versions import file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN
 from ai_backend.features.regions import DAEJEON, SEOUL
@@ -92,12 +93,12 @@ def validation_months(
     return tuple(months)
 
 
-def read_target_basis(manifest_path: Path) -> str | None:
+def read_target_basis(manifest_path: Path, policy=None) -> str | None:
     try:
         metadata = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         return None
-    return manifest_target_basis(metadata)
+    return manifest_target_basis(target_bundle.choose(metadata, policy) if isinstance(metadata, dict) else metadata)
 
 
 def manifest_target_basis(metadata: object) -> str | None:
@@ -121,13 +122,13 @@ def manifest_target_basis(metadata: object) -> str | None:
 
 
 def validate_target_basis(
-    sources: dict[str, tuple[Path, Path]], months: tuple[str, ...]
+    sources: dict[str, tuple[Path, Path]], months: tuple[str, ...], policy=None
 ) -> str:
     """학습·검증에 선택한 월이 같은 정답 기준으로 생성됐는지 확인합니다."""
     by_basis: dict[str, list[str]] = defaultdict(list)
     unknown = []
     for month in months:
-        if basis := read_target_basis(sources[month][1].with_name("manifest.json")):
+        if basis := read_target_basis(sources[month][1].with_name("manifest.json"), policy):
             by_basis[basis].append(month)
         else:
             unknown.append(month)
@@ -219,6 +220,7 @@ def stage_month(
     *,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
     region: str = SEOUL,
+    policy: str | None = None,
 ) -> dict[str, int]:
     features, targets = source
     target_cols = horizon.target_columns
@@ -236,18 +238,22 @@ def stage_month(
             if not (pa.types.is_string(dtype) or pa.types.is_large_string(dtype)):
                 raise ValueError(f"타슈 대여소 번호는 ST로 시작하는 문자열이어야 합니다. {month}")
     windows = {f"{lo}_{hi}": (hi-lo)//10 for lo, hi in horizon.intervals}
-    basis = read_target_basis(targets.with_name("manifest.json"))
+    basis = read_target_basis(targets.with_name("manifest.json"), policy)
     markers = {
         f"{kind}_{half}"
         for half in windows
         for kind in ("estimated_slots", "weight")
     }
-    if basis in daejeon_policy.LABELS:
+    dynamic = targets.name == target_bundle.ESTIMATED and region == DAEJEON
+    if dynamic:
+        if policy not in ("B", "C") or markers & existing != {f"estimated_slots_{w}" for w in windows}:
+            raise ValueError(f"{month} 대전 추정 정답 열 또는 정책이 다릅니다.")
+    elif basis in daejeon_policy.LABELS:
         if not markers <= existing:
             raise ValueError(f"{month} 대전 추정 칸 수·가중치가 없습니다.")
     elif markers & existing:
         raise ValueError(f"{month} 대전 정답 정책과 가중치 열이 일치하지 않습니다.")
-    values = [*target_cols, *sorted(markers & existing)]
+    values = [*target_cols, *sorted(markers if dynamic else markers & existing)]
     seoul_markers = {f"last_estimate_{lo}_{hi}" for lo, hi in horizon.intervals}
     guarded = basis == ESTIMATED_TARGET_BASIS
     if basis == LEGACY_ESTIMATED_TARGET_BASIS or (guarded and not seoul_markers <= existing):
@@ -270,7 +276,12 @@ def stage_month(
             marker = "y.last_estimate_" + name.split("_", 2)[2]
             condition += f" AND ({marker} IS NULL OR {marker} < ?::TIMESTAMP)"
             params.append(boundary - timedelta(weeks=4))
-        expressions.append(f"CASE WHEN {condition} THEN y.{name} END AS {name}")
+        value = f"y.{name}"
+        if dynamic and name.startswith("weight_"):
+            slots = "y.estimated_slots_" + name.removeprefix("weight_")
+            factor = daejeon_policy.WEIGHT if policy == "C" else 1.0
+            value = f"(CASE WHEN {slots} > 0 THEN {factor} WHEN {slots} = 0 THEN 1 END)::FLOAT"
+        expressions.append(f"CASE WHEN {condition} THEN {value} END AS {name}")
     observations = ", ".join(expressions)
     has_label = " OR ".join(f"{name} IS NOT NULL" for name in target_cols)
     db.sql(

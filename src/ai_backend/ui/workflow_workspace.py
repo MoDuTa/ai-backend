@@ -144,7 +144,7 @@ def workflow_workspace(
                 lambda: PredictionHorizon(minutes.value),
                 estimated,
                 policy,
-                prepare,
+                prepare, datasets=output_dir,
             )
             minutes.on_value_change(picker.invalidate)
             ui.separator()
@@ -327,6 +327,8 @@ def workflow_workspace(
             + f"{profile_label(request.profile, labels, region=request.region)} · 학습 {', '.join(request.training)} · "
             f"검증 {request.start} ~ {request.end}"
         )
+        if request.unified_revision and not daejeon:
+            details += " · 정답 " + ("T02" if request.include_estimated_zeros else "T01")
         if request.training_features is not None:
             details += f" · 학습 피처 {experiments.labels(request.training_features)}"
         if spec.group_id != spec.experiment_id or request.training_features is not None:
@@ -553,6 +555,8 @@ def workflow_workspace(
             region=region,
             station_identity=picker.identity if daejeon else None,
             training_features=experiments.selected(),
+            unified_revision=period.unified_revision,
+            pinned_datasets=picker.coverage.datasets if picker.coverage else None,
             rounds=None if tune.value else int(rounds.value or 0),
             operator_id=operator.id,
             operator_name=operator.name,

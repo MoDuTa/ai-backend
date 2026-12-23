@@ -878,7 +878,7 @@ def comparison_panel(
             elif len(bases - {None}) > 1:
                 notice = (
                     "선택한 실행의 정답 기준이 달라 대여·반납 지표의 평가 표본이 다를 수 있습니다. "
-                    "수치를 직접 비교할 때 주의하세요."
+                    "서울 T01·T02는 Q04 공통 실측 표본으로 비교하세요."
                 )
             elif len(selected) > 1 and None in bases:
                 notice = "정답 기준이 미기록인 실행이 있어 평가 표본의 기준을 확인할 수 없습니다."

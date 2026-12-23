@@ -38,6 +38,12 @@ def _variants(request: WorkflowRequest, mode: str, vary: tuple[str, ...] | None)
         raise ValueError("피처 조합 방식을 확인하세요.")
     available = training_groups(request.features, request.region)
     pool = available if request.training_features is None else request.training_features
+    if request.unified_revision is not None:
+        report = request.coverage()
+        if request.training_features is None:
+            pool = tuple(sorted(report.automatic))
+        elif set(pool) - set(report.automatic):
+            raise ValueError("자동 조합은 학습·검증 모두 사용 가능한 피처만 지원합니다.")
     candidates = pool if vary is None else training_groups(vary, request.region, pool)
     if not candidates:
         raise ValueError("비교할 피처를 한 개 이상 선택하세요.")

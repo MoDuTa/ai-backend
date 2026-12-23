@@ -391,10 +391,11 @@ def output_months(
     output_dir: Path, *, shared: bool = False, region: str = SEOUL,
     missing_groups: dict[Path, frozenset[str]] | None = None,
 ) -> dict[str, tuple[Path, Path]]:
+    from ai_backend.features import target_bundle
     months = {}
     for folder in sorted(output_dir.glob("20??-??")):
         features = folder / "features.parquet"
-        targets = folder / "targets.parquet"
+        targets = folder / (target_bundle.RECORDED if output_dir.name.startswith(target_bundle.PREFIX) else "targets.parquet")
         if (
             MONTH_PATTERN.fullmatch(folder.name)
             and features.is_file()
@@ -478,6 +479,16 @@ def _profile_with_suffix(features: tuple[str, ...], suffix: str) -> str:
 def profile_groups(profile: str, months: dict | None = None) -> tuple[str, ...]:
     """축약 경로는 해시가 일치하는 월별 명세에서만 피처 이름을 복원한다."""
     key = profile.removesuffix(ESTIMATED_SUFFIX).removesuffix(LEGACY_ESTIMATED_SUFFIX)
+    if key.startswith("features-unified"):
+        from ai_backend.features.unified import validate_manifest
+        for features, _ in (months or {}).values():
+            info = read_report(features.with_name("manifest.json"))
+            try:
+                validate_manifest(info, profile)
+            except ValueError:
+                continue
+            return tuple(info["feature_groups"])
+        return ()
     if key.startswith("features-set_"):
         for features, _ in (months or {}).values():
             groups = read_report(features.with_name("manifest.json")).get("feature_groups")
@@ -507,6 +518,21 @@ def profile_keys(profile: str) -> list[str]:
 def profile_label(
     profile: str, labels: dict[str, str] | None = None, *, region: str = SEOUL, months: dict | None = None
 ) -> str:
+    if profile.startswith("features-unified"):
+        parts = profile.split("-")
+        if len(parts) != 4 or not parts[2] or not parts[3]:
+            return f"공통 학습셋 · 판본 확인 필요 · {profile}"
+        first = next(iter((months or {}).values()), None)
+        schema = read_report(first[0].with_name("manifest.json")).get("unified_schema") if first else None
+        schema = schema if isinstance(schema, dict) else {}
+        policy = schema.get("policy", "")
+        if not isinstance(policy, str):
+            policy = "정책 확인 필요"
+        policy = {"standard":"기록·확인 기준", "estimated":"추정 0건 포함"}.get(policy, f"정답 {policy}" if policy else "")
+        if schema.get("version") == 2:
+            policy = "학습 시 정답 선택"
+        identity = " · 내부 ID" if schema.get("identity") else ""
+        return f"공통 학습셋 · {parts[2][:8]} · {parts[3]} · {policy}{identity}".rstrip(" ·")
     basis = ""
     if region == DAEJEON:
         labels = DAEJEON_LABELS | (labels or {})
@@ -797,14 +823,21 @@ def training_entries(
     output_dir: Path, *, shared: bool = False, labels: dict[str, str] | None = None,
     region: str = SEOUL,
 ) -> list[CatalogEntry]:
+    from ai_backend.features.target_bundle import ESTIMATED
+
     entries = []
     for profile, months in output_profiles(output_dir, shared=shared, region=region).items():
         title = profile_label(profile, labels, region=region, months=months)
         for month, (features, targets) in months.items():
             first, last = file_period(Path(f"{month}.parquet"))
             periods = "두 30분 구간"
-            if region == DAEJEON:
+            target_files = (targets,)
+            if region == DAEJEON or profile.startswith("features-unified2-"):
                 info = read_report(targets.with_name("manifest.json"))
+                files = info.get("target_files")
+                estimated = files.get(ESTIMATED) if isinstance(files, dict) else None
+                if isinstance(estimated, dict) and estimated.get("ready") is True:
+                    target_files += (targets.with_name(ESTIMATED),)
                 if info.get("max_minutes") == 30:
                     periods = "0~30분 한 구간"
                 elif info.get("max_minutes", info.get("target_horizon_minutes")) == 120:
@@ -825,11 +858,12 @@ def training_entries(
                     CatalogEntry(
                         f"{month} 학습 정답{suffix}",
                         "학습",
+                        f"{periods}의 기록·추정 정답을 같은 피처에 연결합니다." if len(target_files) == 2 else
                         f"{periods}의 대여·반납량에 추정 0건을 포함합니다."
                         if profile.endswith((ESTIMATED_SUFFIX, LEGACY_ESTIMATED_SUFFIX, "-daejeon_b_v1", "-daejeon_c_v1"))
                         else f"{periods}의 기록 기반 대여·반납량입니다. 피처 키로 붙입니다.",
                         f"{first} ~ {last}",
-                        (targets,),
+                        target_files,
                         selection_key=f"training:{targets}",
                     ),
                 )

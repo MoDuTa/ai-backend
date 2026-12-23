@@ -27,7 +27,12 @@ from ai_backend.features.dataset_sharing import publish_monthly_dataset
 from ai_backend.features.drive_catalog import read_catalog, read_definitions
 from ai_backend.features.local_data import LOCAL_NOTICE, local_profile
 from ai_backend.features.monthly_inputs import MonthInputs, find_month_inputs
-from ai_backend.features.monthly_quality import read_quality, read_report
+from ai_backend.features.monthly_quality import (
+    read_quality,
+    read_report,
+    read_report_strict,
+    validated_quality,
+)
 from ai_backend.features.regions import (
     DAEJEON,
     SEOUL,
@@ -45,6 +50,7 @@ from ai_backend.features.registry import (
     RECENT_GROUPS,
     RENTAL_COUNTS,
 )
+from ai_backend.features.sharing_policy import dataset_local_only
 from ai_backend.features.station_batches import BatchProgress
 from ai_backend.flows.monthly_pipeline import MonthlyPipeline
 from ai_backend.preprocessing.asos_pressure import STATIONS as PRESSURE_STATIONS
@@ -277,6 +283,13 @@ def quality_view(report: dict, manifest: dict) -> None:
     ).classes("text-sm")
     ui.label(f"데이터셋 ID · {report['dataset_id']}").classes("subtle break-all")
     with ui.expansion("학습셋 품질", icon="rule").classes("w-full"):
+        if "column_coverage" in report:
+            ui.label(f"공통 판본 {manifest.get('revision')} · 스키마 {report['schema_id'][:12]}")
+            for group, stats in report["group_coverage"].items():
+                with ui.expansion(f"{group} · 유효 {stats['valid']:,}행").classes("w-full"):
+                    for name in manifest["unified_schema"]["groups"][group]:
+                        counts = report["column_coverage"][name]
+                        ui.label(f"{name} · 유효 {counts['valid']:,}행 · 전체 결측일 {', '.join(counts['missing_days']) or '없음'} · 일부 결측일 {', '.join(counts['partial_days']) or '없음'}")
         for label, field in (
             ("피처 없는 날짜", "missing_feature_days"),
             ("유효 정답 없는 날짜", "missing_target_days"),
@@ -626,16 +639,34 @@ def dataset_workspace(
         selected_file.on_value_change(load_row)
         await load_row()
         if entry.kind == "학습" and not quality_box.is_deleted:
-            report = await run.io_bound(
-                read_quality, entry.files[0].with_name("quality.json")
-            )
-            if report:
-                manifest = await run.io_bound(
-                    read_report, entry.files[0].with_name("manifest.json")
-                )
-                if not quality_box.is_deleted:
-                    with quality_box:
-                        quality_view(report, manifest)
+            folder = entry.files[0].parent
+            manifest = await run.io_bound(read_report, folder / "manifest.json")
+            if folder.parent.name.startswith("features-unified"):
+                from ai_backend.features.unified import read_coverage_snapshot
+
+                try:
+                    manifest, quality = await run.io_bound(read_coverage_snapshot, folder, manifest)
+                    report = validated_quality(quality)
+                    if not report:
+                        raise ValueError("월별 품질표 판본을 다시 확인하세요.")
+                except (OSError, ValueError) as exc:
+                    if not quality_box.is_deleted:
+                        with quality_box:
+                            ui.label(f"품질 미확인 · {exc}").classes("text-negative")
+                    return
+            else:
+                report = await run.io_bound(read_quality, folder / "quality.json")
+            if report and not quality_box.is_deleted:
+                with quality_box:
+                    if "target_files" in report:
+                        ui.label("사용 가능 정답 · " + " / ".join(manifest["available_policies"]))
+                        for name, stats in report["target_files"].items():
+                            if stats["ready"]:
+                                counts = ", ".join(f"{k} {v['count']:,}" for k, v in stats["target_coverage"].items())
+                                ui.label(f"{name} · {counts}").classes("text-sm")
+                            else:
+                                ui.label(f"{folder.name} · {stats['reason']}").classes("text-warning")
+                    quality_view(report, manifest)
 
     def show_entries() -> None:
         table.clear()
@@ -1185,10 +1216,15 @@ def dataset_workspace(
             identity = "station_identity" in month_inputs.files
             if chosen_policy in ("B", "C") and not month_inputs.can_estimate_targets:
                 return
-        monthly = MonthlyPipeline(
-            root, output_dir, selected, selected_region, include_estimated_zeros=include_zeros,
-            target_policy=chosen_policy, station_identity=identity, horizon=horizon(),
-        )
+        try:
+            monthly = MonthlyPipeline(
+                root, output_dir, selected, selected_region, include_estimated_zeros=include_zeros,
+                target_policy=chosen_policy, station_identity=identity, horizon=horizon(),
+                unified_revision=period.unified_revision if multiple else None,
+            )
+        except (OSError, ValueError) as exc:
+            ui.notify(str(exc), type="warning")
+            return
         if not multiple and (monthly.profile, months[0]) in completed:
             return
         busy = True
@@ -1313,13 +1349,31 @@ def dataset_workspace(
                     details += f" · 중복 키 검사 통과 · 유효 정답 없는 날 {len(quality['missing_target_days'])}일"
                 if monthly.region == DAEJEON and quality and (summary := long_target_summary(quality)):
                     details += f" · {summary}"
-            if monthly.region == DAEJEON:
+            if monthly.unified_revision:
+                try:
+                    meta = await run.io_bound(read_report_strict, saved / "manifest.json")
+                    details += " · 정답 " + " / ".join(meta["available_policies"])
+                    private = await run.io_bound(dataset_local_only, saved, meta)
+                    for item in meta["target_files"].values():
+                        if not item["ready"]:
+                            details += f" · {month} {item['reason']}"
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    build_text.set_text(f"{prefix}{month} 공유 전 검사 실패")
+                    build_detail.set_text(f"로컬 저장 위치 · {saved} · {exc}")
+                    paint_bars(failed=True)
+                    return False
+                if private:
+                    notice = f"{month} 로컬 전용 · Drive 공유 제외"
+                    build_detail.set_text(f"{details} · {notice}")
+                    ui.notify(notice)
+                    return True
+            if monthly.region == DAEJEON and monthly.unified_revision is None:
                 build_detail.set_text(f"정답 정책 {monthly.target_policy} · {details}")
             else:
                 build_detail.set_text(f"{details} · 공유 Drive에 복사 중…")
                 try:
                     published = await run.io_bound(
-                        publish_monthly_dataset, saved, output_dir, monthly.drive
+                        publish_monthly_dataset, saved, output_dir, monthly.drive, region=monthly.region
                     )
                 except (OSError, ValueError) as exc:
                     build_detail.set_text(f"{details} · Drive 공유 실패 · {exc}")

@@ -462,6 +462,9 @@ class TuningResults:
                 "training_settings": trial["training_settings"],
                 "tuning_validation_months": months,
             }
+            from ai_backend.features.target_bundle import policy_for
+            if choice := policy_for(self.report):
+                payload["target_choice"] = choice
             if "training_features" in self.report:
                 payload["training_features"] = self.report["training_features"]
             if "region" in self.report:

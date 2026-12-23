@@ -89,7 +89,17 @@ def dataset_local_only(folder: Path, manifest: dict) -> bool:
         )
     ):
         return True
-    for name in ("features.parquet", "targets.parquet"):
+    from ai_backend.features import target_bundle
+    targets = target_bundle.names(manifest)
+    if target_bundle.is_bundle(manifest):
+        if any(restricted_file(PurePath(item["path"])) for name in targets
+               for item in manifest["target_files"][name]["sources"]):
+            return True
+        # 검증용 사본에는 선택한 정답만 있다.
+        targets = tuple(n for n in targets if (folder / n).is_file())
+        if not targets:
+            raise ValueError("공통 정답 파일이 없습니다.")
+    for name in ("features.parquet", *targets):
         schema = pq.read_schema(folder / name)
         metadata = schema.metadata or {}
         if metadata.get(b"local_only", b"").lower() in (b"true", b"1"):

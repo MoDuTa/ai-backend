@@ -332,6 +332,9 @@ def evaluate_saved_model(
         )
     sources = output_profiles(dataset_dir, region=run.region).get(run.profile, {})
     months = evaluation_months(run, start, end, set(sources), evaluation_kind)
+    from ai_backend.features import target_bundle
+    choice = target_bundle.policy_for(run.manifest)
+    sources = target_bundle.select_sources(sources, months, choice)
     metric = normalize_selection_metric(
         run.manifest.get("selection_metric", "mae")
         if selection_metric is None
@@ -356,6 +359,8 @@ def evaluate_saved_model(
         daejeon_policy.metadata(run.manifest.get("target_basis"))
         if run.region == DAEJEON else {}
     )
+    if choice and run.region == SEOUL:
+        policy = {"selected_policy": choice, "target_policy_version": run.manifest["target_policy_version"]}
     tracking_context = (
         tracked_run(
             tracking_dir or local_tracking_dir(),
@@ -404,15 +409,15 @@ def evaluate_saved_model(
             for month, paths in validation_sources.items()
         )
         if run.region == DAEJEON:
-            target_basis = validate_target_basis(validation_sources, months)
+            target_basis = validate_target_basis(validation_sources, months, choice)
             if (
                 read_target_basis(model.folder / "manifest.json") != target_basis
             ):
                 raise ValueError(
                     "대전 모델과 평가 월의 정답 기준이 다릅니다. 같은 정책과 버전을 선택하세요."
                 )
-        elif evaluation_kind == "independent_test":
-            target_basis = validate_target_basis(validation_sources, months)
+        elif evaluation_kind == "independent_test" or choice is not None:
+            target_basis = validate_target_basis(validation_sources, months, choice)
             model_basis = model.manifest.get("target_basis")
             if model_basis is not None and model_basis != target_basis:
                 raise ValueError(
@@ -444,7 +449,7 @@ def evaluate_saved_model(
                     sources[month],
                     dataset_dir,
                     "test" if evaluation_kind == "independent_test" else "validation",
-                    content_paths=source,
+                    content_paths=source, policy=choice,
                 )
             )
             info = {}
@@ -455,7 +460,7 @@ def evaluate_saved_model(
                     run.region,
                     target_basis,
                     dataset_reference(inputs[-1])["sha256"],
-                    model.horizon,
+                    model.horizon, choice,
                 )
             else:
                 # 서울의 구형 전체 입력은 월별 명세가 없어도 허용한다.
@@ -466,7 +471,7 @@ def evaluate_saved_model(
                     raise ValueError(f"{month} 학습셋의 지역이 저장 모델과 다릅니다.")
             model.check_features(available, month, info)
             counts = stage_month(
-                db, source, path, month, cutoff, model.columns, region=run.region, horizon=model.horizon
+                db, source, path, month, cutoff, model.columns, region=run.region, horizon=model.horizon, policy=choice
             )
             observed += sum(counts.values())
         if not observed:

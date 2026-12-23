@@ -79,7 +79,7 @@ class ExperimentForm:
         self.mode.on_value_change(self.mode_changed)
         self.pool.on_value_change(self.pool_changed)
         self.vary.on_value_change(self.invalidate)
-        tune.on_value_change(self.mode_changed)
+        tune.on_value_change(lambda: self.mode_changed(refresh=False))
         self.resources = ResourcePreview("workflow-memory-estimate")
         self.preview = (
             ui.button("실험 미리보기", icon="preview", on_click=self.build)
@@ -105,7 +105,9 @@ class ExperimentForm:
 
     def selected(self):
         if self.mode.value == "single":
-            return None
+            return self.picker.coverage.automatic if self.picker.coverage else None
+        if self.picker.common_groups and not self.picker.coverage:
+            raise ValueError("직접 선택과 자동 조합은 공통 학습셋 생성 후 가능합니다.")
         return tuple(self.pool.value or ())
 
     def labels(self, groups):
@@ -116,6 +118,13 @@ class ExperimentForm:
         # 공통 피처 확인 때마다 체크박스가 새로 만들어진다.
         for box in self.picker.boxes.values():
             box.on_value_change(self.dataset_changed)
+        modes = dict(MODES)
+        if self.picker.common_groups:
+            modes["single"] = "단일 실험 · 자동 선택"
+            if not self.picker.coverage:
+                modes = {"single": modes["single"]}
+        self.mode.set_options(modes, value=self.mode.value if self.mode.value in modes else "single")
+        self.mode_changed()
         self.dataset_changed()
 
     def dataset_changed(self):
@@ -123,7 +132,12 @@ class ExperimentForm:
         self.names = {
             k: names.get(k, k) for k, box in self.picker.boxes.items() if box.value
         }
-        self.pool.set_options(self.names, value=list(self.names))
+        selected = list(self.names)
+        if report := self.picker.coverage:
+            choices = report.automatic if self.comparing else report.selectable
+            self.names = {k: names.get(k,k) for k in choices}
+            selected = list(report.automatic)
+        self.pool.set_options(self.names, value=selected)
         self.pool_changed()
 
     def pool_changed(self):
@@ -131,13 +145,18 @@ class ExperimentForm:
         self.vary.set_options(options, value=list(options))
         self.invalidate()
 
-    def mode_changed(self):
+    def mode_changed(self, *, refresh=True):
+        if refresh and self.picker.coverage:
+            self.dataset_changed()
         notice = (
             " 조합마다 별도 Study로 탐색하고 추천 설정으로 다시 학습합니다."
             if self.tune.value and self.comparing
             else ""
         )
-        self.hint.set_text(HINTS[self.mode.value] + notice)
+        hint = HINTS[self.mode.value]
+        if self.picker.common_groups and self.mode.value == "single":
+            hint = "학습·검증 모두 사용 가능한 묶음만 자동 선택합니다."
+        self.hint.set_text(hint + notice)
         self.pool.set_visibility(self.mode.value != "single")
         self.vary.set_visibility(self.comparing)
         self.fixed.set_visibility(self.comparing)
@@ -151,6 +170,11 @@ class ExperimentForm:
         varied = set(self.vary.value or ())
         fixed = [k for k in self.pool.value or () if k not in varied]
         self.fixed.set_text("고정 피처 · " + self.labels(fixed))
+        if self.mode.value == "subset" and (report := self.picker.coverage):
+            absent = [key for key in self.pool.value or () if key in report.groups
+                      and not report.groups[key].validation.valid]
+            if absent:
+                self.message.set_text("검증 자료 없음 · " + self.labels(absent))
         inputs = None
         if self.picker.ready() and not self.comparing and self.is_current():
             try:
@@ -211,7 +235,10 @@ class ExperimentForm:
             self.snapshot = form
             variants = tuple(p.spec.request.training_features for p in plans)
             self.resources.select(form[0].estimate_input(variants))
-            self.summary.set_text(plan_summary(form[0], len(plans)))
+            summary = plan_summary(form[0], len(plans))
+            if form[0].unified_revision:
+                summary += f" · 정답 {form[0].monthly.selected_policy}"
+            self.summary.set_text(summary)
             self.rows.clear()
             with self.rows:
                 for plan in plans:

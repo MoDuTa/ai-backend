@@ -8,6 +8,7 @@ from shutil import copyfile
 
 import duckdb
 
+from ai_backend.features import target_bundle, unified
 from ai_backend.training.evaluate_model_c import (
     restore_catboost,
     restore_lightgbm,
@@ -15,6 +16,7 @@ from ai_backend.training.evaluate_model_c import (
     restore_xgboost,
     snapshot_model,
 )
+from ai_backend.training.model_c_data import feature_columns
 from ai_backend.training.model_c_metrics import nonnegative_estimates
 from ai_backend.training.model_catalog import read_model_run
 
@@ -181,13 +183,21 @@ class ModelCSource:
             self.region.check(manifest)
             if manifest["month"] != month or manifest.get("max_minutes") != 120:
                 raise ValueError("120분 피처의 기준월 또는 예측 구간이 다릅니다.")
+            # 교체 중 검사가 실패하면 이전 월도 다음 호출에서 다시 복사한다.
+            self.month = None
             copyfile(source / "features.parquet", self.features)
             if manifest != json.loads(metadata.read_bytes()):
                 raise ValueError("복사 중 월별 피처의 명세가 변경되었습니다.")
-            identity = {
-                "dataset_id": manifest["dataset_id"],
-                "sha256": digest(self.features),
-            }
+            feature_hash = digest(self.features)
+            if self.source.name.startswith(target_bundle.PREFIX):
+                # 추론에는 정답이 필요 없다. 공통 피처 사본과 모델이 선택한 열만 대조한다.
+                if manifest.get("feature_id") != feature_hash:
+                    raise ValueError(f"{month} 공통 피처 체크섬이 다릅니다.")
+                self.model.check_features(
+                    feature_columns([self.features]), month, manifest
+                )
+                unified.validate_fields(self.features, manifest["unified_schema"])
+            identity = {"dataset_id": manifest["dataset_id"], "sha256": feature_hash}
             if self.months.setdefault(month, identity) != identity:
                 raise ValueError("실험 중 피처 판본이 교체됐습니다.")
             self.month = month

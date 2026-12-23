@@ -5,7 +5,11 @@ from datetime import timedelta
 
 import duckdb
 
-from ai_backend.features.daejeon_context import discover_context, stage_context
+from ai_backend.features.daejeon_context import (
+    EmptyMonth,
+    discover_context,
+    stage_context,
+)
 from ai_backend.features.daejeon_periods import split
 from ai_backend.features.data_versions import checksum
 from ai_backend.features.monthly_context import write_station_batches
@@ -208,7 +212,7 @@ def augmentation_available(root, month, base, *, boundary=None):
 
 def discover(
     root, start, requested=None, *, horizon: PredictionHorizon = DEFAULT_HORIZON,
-    target_mode: str | None = None,
+    target_mode: str | None = None, strict=False,
 ):
     month = start.strftime("%Y-%m")
     prior = (start - timedelta(days=1)).strftime("%Y-%m")
@@ -266,7 +270,7 @@ def discover(
         except (OSError, ValueError) as exc:
             errors["rentals"] = str(exc)
     discover_context(root, start, requested, files, errors, station_info,
-                     source_path(root, DAEJEON_PROFILE_SOURCE, month))
+                     source_path(root, DAEJEON_PROFILE_SOURCE, month), strict=strict)
     # 고도는 이웃의 최근 이용량 파일이 없는 월에도 독립적으로 사용할 수 있다.
     if "stations" in files and (requested is None or "srtm_elevation" in requested):
         table, tile = (
@@ -282,6 +286,8 @@ def discover(
             with duckdb.connect() as db:
                 stage_elevation(db, files["stations"], paths, start)
         except (OSError, ValueError, duckdb.Error) as exc:
+            if strict and table.is_file() and not isinstance(exc, EmptyMonth):
+                raise
             errors["srtm_elevation"] = str(exc)
         else:
             files["srtm_elevation"] = paths
@@ -307,6 +313,8 @@ def discover(
                 target_info,
             )
     except (OSError, ValueError, duckdb.Error) as exc:
+        if strict and recent.is_file():
+            raise
         errors.update(dict.fromkeys(groups, str(exc)))
         if want_recent:
             errors["recent_usage"] = str(exc)
@@ -328,6 +336,8 @@ def discover(
                 )
                 stage_map(db, paths, key, start, usage, station_info)
         except (OSError, ValueError, duckdb.Error) as exc:
+            if strict and edges.is_file():
+                raise
             errors[key] = str(exc)
         else:
             files[key] = paths
@@ -391,7 +401,7 @@ def stage_elevation(db, station_paths, paths, start):
     if count != unique:
         raise ValueError("전월 대여소별 고도 키가 중복됩니다.")
     if not valid:
-        raise ValueError("전월 대여소 기준판에 적용할 수 있는 NASA 고도가 없습니다.")
+        raise EmptyMonth("전월 대여소 기준판에 적용할 수 있는 NASA 고도가 없습니다.")
 
 
 def validate_recent(paths, start):
@@ -738,6 +748,10 @@ def write_features(db, inputs, selected, path, *, station_hashes):
         FROM stations s CROSS JOIN slots t {join} WHERE true
     """
     numbers = db.execute("SELECT station_no FROM stations ORDER BY 1").fetchall()
-    write_station_batches(db, path, numbers, query, [start, end], neighbors,
-                          " ORDER BY s.station_no,t.prediction_at_kst")
+    order = " ORDER BY s.station_no,t.prediction_at_kst"
+    if inputs.unified_schema:
+        from ai_backend.features.unified import project
+        query = f"SELECT * FROM ({project(query, inputs.unified_schema, selected)}) s WHERE true"
+        order = " ORDER BY s.station_no,s.prediction_at_kst"
+    write_station_batches(db, path, numbers, query, [start, end], neighbors, order)
     return profile, usage

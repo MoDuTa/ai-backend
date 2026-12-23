@@ -34,6 +34,7 @@ class Period:
     prepare: bool
     estimated: bool
     policy: str | None
+    unified_revision: int | None = None
 
     @property
     def months(self):
@@ -73,7 +74,8 @@ def inspect_month(period: Period, month: str) -> MonthOptions:
         month,
         region=period.region,
         horizon=period.horizon,
-        check_status=period.estimated,
+        check_status=period.estimated or period.unified_revision is not None,
+        strict=period.unified_revision is not None,
     )
     available = set(inputs.feature_labels).intersection(inputs.files)
     automatic = set()

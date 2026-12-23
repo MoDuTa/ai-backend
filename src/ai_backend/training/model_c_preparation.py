@@ -11,7 +11,7 @@ import duckdb
 from mlflow.entities import DatasetInput
 
 from ai_backend.duckdb_config import duckdb_memory_limit
-from ai_backend.features import local_data
+from ai_backend.features import local_data, target_bundle, unified
 from ai_backend.features.daejeon_periods import check_training_periods, split
 from ai_backend.features.data_versions import checksum, file_versions
 from ai_backend.features.monthly_quality import read_report
@@ -25,6 +25,7 @@ from ai_backend.features.regions import (
 from ai_backend.features.sharing_policy import input_local_only, restricted
 from ai_backend.scratch import scratch_root
 from ai_backend.training.daejeon_policy import BASES, LABELS
+from ai_backend.training.feature_coverage import check_target_samples, period_report
 from ai_backend.training.feature_selection import training_columns, training_groups
 from ai_backend.training.model_c_data import (
     CATEGORICAL_NUMBERS,
@@ -93,9 +94,10 @@ def check_month_manifest(
     basis: str,
     dataset_id: str,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
+    policy=None,
 ) -> dict:
     """목록 조회 이후 교체된 파일도 실제 결합할 시점에 다시 확인한다."""
-    info = read_report(path, preserve_io=True)
+    info = target_bundle.choose(read_report(path, preserve_io=True), policy)
     if artifact_region(info) != region or info.get("month", month) != month:
         raise ValueError(f"{month} 학습셋의 지역 또는 월이 요청과 다릅니다.")
     if manifest_target_basis(info) != basis:
@@ -139,6 +141,7 @@ def prepare_model_c_data(
     progress: Callable[[str], None] | None = None,
     expected_datasets: dict[str, str] | None = None,
     training_features: tuple[str, ...] | None = None,
+    policy: str | None = None,
 ) -> Iterator[PreparedModelCData]:
     """Join the selected split once; keep all validation features for inventory scoring."""
     if not validation or validation != validation_months(
@@ -150,6 +153,13 @@ def prepare_model_c_data(
     months = (*training, *validation)
     if region == DAEJEON:
         check_training_periods(training, validation)
+    sources = target_bundle.select_sources(sources, months, policy)
+    coverage = None
+    if profile.startswith(unified.PREFIX):
+        coverage = period_report(dataset_dir / profile, training, validation, policy)
+        # 생략한 전체 열 모드는 NULL 열도 보존한다. 명시적으로 선택한 묶음만 검사한다.
+        if groups is not None:
+            coverage.check(groups)
     # 학습 마지막 월과 검증 첫 월이 연속이어도 두 기간은 이어 붙이지 않는다.
     cutoffs = period_cutoffs(training) | period_cutoffs(validation)
     # 분할 경계가 달라지면 같은 월의 정답도 달라진다. 기존 결합 파일을 먼저 비운다.
@@ -163,7 +173,7 @@ def prepare_model_c_data(
         scratch = Path(tmp)
         snapshots = snapshot_validation_sources(sources, validation, scratch)
         local_sources = sources | snapshots
-        target_basis = validate_target_basis(local_sources, months)
+        target_basis = validate_target_basis(local_sources, months, policy)
         available_columns = feature_columns([local_sources[month][0] for month in months])
         # 사용하지 않는 열도 학습셋 전체의 공유 제한 및 원본 검사를 유지한다.
         columns = available_columns
@@ -197,14 +207,19 @@ def prepare_model_c_data(
                     sources[month],
                     dataset_dir,
                     "training" if month in training else "validation",
-                    content_paths=snapshots.get(month),
+                    content_paths=snapshots.get(month), policy=policy,
                 )
                 dataset_id = dataset_reference(version)["sha256"]
                 if expected_datasets is not None and expected_datasets.get(month) != dataset_id:
                     raise ValueError(f"품질 확인 이후 {month} 학습셋이 변경됐습니다.")
                 info = check_month_manifest(
-                    files[-1], month, region, target_basis, dataset_id, horizon
+                    files[-1], month, region, target_basis, dataset_id, horizon, policy
                 )
+                unified.validate_manifest(info, profile)
+                if coverage:
+                    unified.validate_fields(source[0], info["unified_schema"])
+                if coverage and (dataset_id != coverage.datasets[month] or info["max_minutes"] != horizon.max_minutes):
+                    raise ValueError(f"{month} 공통 학습셋 또는 예측 시간 판본이 변경됐습니다.")
                 if groups is not None:
                     selected = training_columns(available_columns, info, groups, month)
                     if inputs and selected != columns:
@@ -240,7 +255,7 @@ def prepare_model_c_data(
                         cutoffs[month],
                         staged_columns,
                         region=region,
-                        horizon=horizon,
+                        horizon=horizon, policy=policy,
                     )
                 if file_versions(files) != versions:
                     raise ValueError(
@@ -252,6 +267,8 @@ def prepare_model_c_data(
                     )
 
             train_files = [str(staged[month]) for month in training]
+            if coverage and groups is not None:
+                check_target_samples(db, train_files, horizon.target_columns, groups, info["unified_schema"])
             encoding = load_encoding(db, train_files, columns)
 
             def total_rows(selected: tuple[str, ...]) -> dict[str, int]:

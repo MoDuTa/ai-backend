@@ -6,6 +6,7 @@ from pathlib import Path
 
 from nicegui import ui
 
+from ai_backend.features import target_bundle
 from ai_backend.features.daejeon_periods import check_training_periods, split
 from ai_backend.features.data_versions import dataset_checksum
 from ai_backend.features.regions import DAEJEON, SEOUL
@@ -22,6 +23,7 @@ class MonthDraft:
     year: str | None = None
     start: str | None = None
     end: str | None = None
+    policy: str | None = None
 
 
 def study_dataset_location(
@@ -40,11 +42,12 @@ def study_dataset_location(
         if not expected.keys() <= months.keys():
             continue
         try:
+            selected = target_bundle.select_sources(months, expected, target_bundle.policy_for(study))
             if all(
-                dataset_checksum(months[m]) == digest for m, digest in expected.items()
+                dataset_checksum(selected[m]) == digest for m, digest in expected.items()
             ):
                 return location
-        except OSError:
+        except (OSError, ValueError):
             # A Drive file can disappear between listing the catalog and reading it.
             continue
     return None
@@ -84,7 +87,7 @@ def dataset_panel(
             ui.label("대전 타슈 · 학습은 2025년 6월까지, 검증은 2025년 7~12월입니다.").classes("subtle")
             if sources and (not months or not validation):
                 ui.label("이 조합에 학습 월과 검증 월이 모두 필요합니다. 다른 조합이나 위치를 선택하세요.")
-        if not sources:
+        if not sources and not profiles:
             ui.label(
                 "선택할 학습셋이 없습니다. 데이터 목록·생성 탭에서 월별 학습셋을 생성하거나 공유 Drive를 연결하세요."
             ).classes("subtle")
@@ -109,6 +112,11 @@ def dataset_panel(
                 .classes("period-field")
             )
 
+        if not sources:
+            ui.label("학습할 피처 조합을 선택하세요.").classes("subtle")
+            on_selection(None)
+            return profile_picker
+
         ui.label("학습 월").classes("font-semibold")
         year_bar = ui.row().classes("items-center gap-2")
         month_box = ui.element("div").classes("training-month-grid")
@@ -130,10 +138,25 @@ def dataset_panel(
                 .props("outlined dense options-dense")
                 .classes("period-field")
             )
+        split_targets = (active_profile or "").startswith(target_bundle.PREFIX)
+        picker = None
+        if split_targets:
+            if draft.policy not in target_bundle.policies(region):
+                draft.policy = target_bundle.policies(region)[0]
+            if region == DAEJEON:
+                picker = ui.radio(daejeon_policy.TITLES, value=draft.policy).props("dense").mark("training-target-policy")
+            else:
+                picker = ui.checkbox("정답에 추정 0건 포함", value=draft.policy == "T02").mark("training-estimated")
+            detail = ui.label().classes("subtle").mark("training-target-samples")
+            warning = ui.label().classes("text-warning")
         summary = ui.label().classes("subtle").props('aria-live="polite"')
 
     def summarize() -> None:
         draft.start, draft.end = start.value, end.value
+        if picker is not None:
+            draft.policy = picker.value if region == DAEJEON else ("T02" if picker.value else "T01")
+            detail.set_text("")
+            warning.set_text("")
         chosen = tuple(sorted(draft.checked))
         selection = None
         if not chosen:
@@ -145,10 +168,25 @@ def dataset_panel(
                 valid = validation_months(chosen, draft.start, draft.end, set(sources))
                 if region == DAEJEON:
                     check_training_periods(chosen, valid)
-                basis = validate_target_basis(sources, (*chosen, *valid))
+                policy = draft.policy if split_targets else None
+                if split_targets:
+                    text, unavailable = target_bundle.period_summary(sources[chosen[0]][0].parent.parent, chosen, valid, policy)
+                    detail.set_text(text)
+                    if unavailable:
+                        warning.set_text(("B·C" if region == DAEJEON else "T02") + " 준비 불가 · " + unavailable)
+                    if region == DAEJEON:
+                        options = {k: v for k, v in daejeon_policy.TITLES.items()
+                                   if not unavailable or k in ("A", policy)}
+                        if options != picker.options:
+                            picker.set_options(options)
+                    else:
+                        picker.set_enabled(not unavailable or policy == "T02")
+                    if unavailable and policy in ("B", "C", "T02"):
+                        raise ValueError("선택한 정답이 모든 월에 준비되어야 합니다.")
+                basis = validate_target_basis(sources, (*chosen, *valid), policy)
                 if region == DAEJEON:
                     daejeon_policy.metadata(basis)
-            except ValueError as exc:
+            except (ValueError, OSError, KeyError) as exc:
                 message = str(exc)
             else:
                 message = f"학습 {len(chosen)}개월 · 검증 {len(valid)}개월"
@@ -156,7 +194,7 @@ def dataset_panel(
                     message += f" · 정답 정책 {daejeon_policy.label(basis)}"
                 if active_profile:
                     selection = Selection(
-                        active_profile, chosen, draft.start, draft.end
+                        active_profile, chosen, draft.start, draft.end, policy=policy
                     )
         summary.set_text(message)
         on_selection(selection)
@@ -217,6 +255,8 @@ def dataset_panel(
         summarize()
         render_grid()
 
+    if picker is not None:
+        picker.on_value_change(summarize)
     start.on_value_change(change_period)
     end.on_value_change(change_period)
     render_years()

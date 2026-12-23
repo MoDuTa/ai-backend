@@ -6,8 +6,9 @@ from pathlib import Path, PurePosixPath
 
 import pyarrow.parquet as pq
 
-from ai_backend.features import local_data
+from ai_backend.features import local_data, target_bundle, unified
 from ai_backend.features.build_monthly_dataset import BuildStage, build_monthly_dataset
+from ai_backend.features.custom_features import load_custom_features
 from ai_backend.features.daejeon_monthly import (
     source_path,
     target_path,
@@ -16,7 +17,6 @@ from ai_backend.features.daejeon_monthly import (
 from ai_backend.features.data_versions import checksum, dataset_checksum, file_versions
 from ai_backend.features.dataset_catalog import MONTH_PATTERN, feature_profile
 from ai_backend.features.dataset_sharing import (
-    DATASET_FILES,
     QUALITY_FILE,
     publish_monthly_dataset,
 )
@@ -72,9 +72,22 @@ def _receipt_extended(inputs: MonthInputs, paths: tuple[Path, ...], prior: objec
     return scope is not None and last < scope["last_month"] and prior.get("sha256") == scope["sha256"]
 
 
-def verified_dataset_id(folder: Path, manifest: dict) -> str:
+def _verification_snapshot(folder: Path, manifest: dict, policy: str | None):
+    # 기록 정책은 조회 도중 추정 정답만 추가돼도 같은 학습 입력을 사용한다.
+    recorded = policy is None or policy == target_bundle.policies(manifest.get("region"))[0]
+    return unified.read_coverage_snapshot(folder, manifest, refresh=recorded)
+
+
+def verified_dataset_id(folder: Path, manifest: dict, policy=None) -> str:
     """정책 검사를 마친 월과 구버전 게시 재시도에서 동일하게 파일 무결성을 확인한다."""
     month = folder.name
+    if manifest.get("unified_schema") or folder.parent.name.startswith(unified.PREFIX):
+        manifest, coverage = _verification_snapshot(folder, manifest, policy)
+        if target_bundle.is_bundle(manifest):
+            target_bundle.check_bundle(manifest, coverage, folder)
+            unified.validate_fields(folder / "features.parquet", manifest["unified_schema"])
+            return target_bundle.choose(manifest, policy)["dataset_id"]
+        unified.validate_fields(folder / "features.parquet", manifest["unified_schema"])
     quality = read_quality(folder / "quality.json", preserve_io=True)
     files = (folder / "features.parquet", folder / "targets.parquet")
     if not quality or not all(path.is_file() for path in files):
@@ -109,6 +122,7 @@ class MonthlyPipeline:
     target_policy: str | None = None
     station_identity: bool | None = None
     horizon: PredictionHorizon = DEFAULT_HORIZON
+    unified_revision: int | None = None
 
     def __post_init__(self) -> None:
         if self.region not in (SEOUL, DAEJEON):
@@ -135,8 +149,20 @@ class MonthlyPipeline:
                     "대전은 정제된 입력이 필요합니다. 자동 정제를 해제하세요."
                 )
 
+        if self.unified_revision is not None:
+            custom = load_custom_features(self.drive, strict_io=True) if self.region == SEOUL else {}
+            groups = unified.groups_for(self.region, custom)
+            if self.features and self.features != groups:
+                raise ValueError("공통 피처 정의가 달라졌습니다. 다시 확인하세요.")
+            object.__setattr__(self, "features", groups)
+            schema = unified.schema_for(self.region, custom, self.station_identity,
+                self.target_policy or "A", self.include_estimated_zeros, self.horizon.max_minutes)
+            object.__setattr__(self, "_profile", unified.profile_name(schema, self.unified_revision))
+
     @property
     def profile(self) -> str:
+        if self.unified_revision is not None:
+            return self._profile
         return feature_profile(
             self.features,
             region=self.region,
@@ -154,9 +180,21 @@ class MonthlyPipeline:
             raise ValueError("월은 YYYY-MM 형식이어야 합니다.")
         return self.output / self.profile / month
 
+    @property
+    def selected_policy(self):
+        if self.unified_revision is None:
+            return None
+        if self.region == DAEJEON:
+            return self.target_policy or "A"
+        return "T02" if self.include_estimated_zeros else "T01"
+
+    @property
+    def _requires_estimates(self) -> bool:
+        return self.selected_policy in ("T02", "B", "C")
+
     def _target_mode(self, month: str, manifest: dict | None) -> str | None:
         """신규 월은 자동 선택하고 재개 시에는 기존 월의 정답 출처를 유지한다."""
-        if self.region != DAEJEON or self.horizon.max_minutes != 120 or self.target_policy not in (None, "A"):
+        if self.region != DAEJEON or self.horizon.max_minutes != 120 or (self.unified_revision is None and self.target_policy not in (None, "A")):
             return None
         if manifest is None:
             path = self.folder(month) / "manifest.json"
@@ -187,12 +225,12 @@ class MonthlyPipeline:
             self.drive,
             month,
             horizon=self.horizon,
-            custom_keys=self.features,
+            custom_keys=self.features, strict=self.unified_revision is not None,
             region=self.region,
-            check_status=self.include_estimated_zeros,
+            check_status=self.include_estimated_zeros or self.unified_revision is not None,
             target_mode=self._target_mode(month, manifest),
         )
-        inputs.select_features(self.features)
+        inputs.select_features(self.features, unified=self.unified_revision is not None)
         if self.region == DAEJEON:
             if self.station_identity != ("station_identity" in inputs.files):
                 raise ValueError(
@@ -209,9 +247,15 @@ class MonthlyPipeline:
     def prepare(self, month: str) -> list[str]:
         """지역별로 필요한 전처리만 수행한 뒤 생성에 쓸 입력을 확인한다."""
         created = []
-        if self.region == SEOUL:
+        if self.region == SEOUL and (self.unified_revision is None or (self.prepare_missing and not self.folder(month).exists())):
+            features = self.features
+            if self.unified_revision is not None:
+                from ai_backend.flows.monthly_selection import Period, inspect_month
+                period = Period(self.drive, self.region, self.horizon, (month,), (), True,
+                                self.include_estimated_zeros, None)
+                features = tuple(inspect_month(period, month).automatic - {"rentals"})
             created = prepare_seoul_inputs(
-                self.drive, month, self.features, prepare_missing=self.prepare_missing
+                self.drive, month, features, prepare_missing=self.prepare_missing
             )
         inputs = self._inputs(month)
         if self.region == DAEJEON and self.target_policy in ("B", "C"):
@@ -221,7 +265,7 @@ class MonthlyPipeline:
             missing = [path.stem for path in paths[1:] if not path.is_file()]
             if missing:
                 raise ValueError(f"대전 B·C 10분 실적 누락 월: {', '.join(missing)}")
-            if not inputs.extended_targets:
+            if not inputs.extended_targets and "estimate_base" not in inputs.files:
                 raise ValueError(f"{month} 대전 B·C에는 60분 기준 정답과 10분 실적이 필요합니다.")
         return created
 
@@ -232,13 +276,18 @@ class MonthlyPipeline:
             raise ValueError("월별 정답과 요청한 예측 시간이 다릅니다.")
         if manifest.get("region", SEOUL) != self.region:
             raise ValueError(f"{month} 기존 학습셋의 지역이 다릅니다.")
+        unified.validate_manifest(manifest, self.profile)
         if manifest.get("month") != month or set(
             manifest.get("feature_groups", ())
         ) != set(self.features):
             raise ValueError(f"{month} 기존 학습셋의 월 또는 피처 조합이 다릅니다.")
+        manifest = target_bundle.choose(manifest, self.selected_policy)
+        active = set(self.features)
+        if self.unified_revision is not None:
+            active.difference_update(manifest["missing_optional_groups"])
         if self.region == DAEJEON:
             basis = daejeon_policy.BASES[self.target_policy or "A"]
-            if not set(DAEJEON_PROFILE).isdisjoint(self.features):
+            if not set(DAEJEON_PROFILE).isdisjoint(active):
                 profile = manifest.get("rental_profile")
                 if not isinstance(profile, dict) or profile.get("basis") != DAEJEON_PROFILE_BASIS:
                     raise ValueError(f"{month} 기존 대전 학습셋의 평소 이용량 B 기준이 다릅니다.")
@@ -260,20 +309,20 @@ class MonthlyPipeline:
                 f"{month} 기존 학습셋의 추정 0건 포함 여부가 요청과 다릅니다."
             )
         release = DAEJEON_PRESSURE_RELEASE if self.region == DAEJEON else PRESSURE_RELEASE
-        if self.region == SEOUL and set(GRID_GROUPS).intersection(self.features):
+        if self.region == SEOUL and set(GRID_GROUPS).intersection(active):
             fallback = manifest.get("weather_fallback")
             if not isinstance(fallback, dict) or fallback.get("policy") != WEATHER_POLICY:
                 raise ValueError(f"{month} 기존 학습셋의 인접 격자 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
         if (
             self.region == DAEJEON
-            and {"weather", "precipitation"}.intersection(self.features)
+            and {"weather", "precipitation"}.intersection(active)
             and (
                 manifest.get("weather_version") != DAEJEON_WEATHER_VERSION
                 or manifest.get("weather_lag_minutes") != WEATHER_LAG_MINUTES
             )
         ):
             raise ValueError(f"{month} 기존 대전 학습셋의 실황 보완본 또는 공개 시차가 다릅니다.")
-        if "pressure" in self.features and manifest.get("pressure_release") != release:
+        if "pressure" in active and manifest.get("pressure_release") != release:
             raise ValueError(
                 f"{month} 기존 학습셋의 해면기압 기준이 다릅니다. 새 폴더에서 다시 생성하세요."
             )
@@ -283,25 +332,36 @@ class MonthlyPipeline:
         self._check_manifest(month, manifest)
         drive = self.drive
         inputs = self._inputs(month, manifest)
+        selected = inputs.select_features(self.features, unified=self.unified_revision is not None)
+        if self.unified_revision is not None and set(self.features) - set(selected) != set(manifest["missing_optional_groups"]):
+            raise ValueError(f"{month} 선택 입력이 변경됐습니다. 새 판본을 생성하세요.")
         if self.region == SEOUL:
-            nd = nd_metadata(self.features, inputs.files)
+            nd = nd_metadata(selected, inputs.files)
             if nd and manifest.get("neighbor_nd") != nd:
                 raise ValueError(f"{month} 기존 학습셋의 N-D 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
-            if "usual_pf" in self.features and manifest.get("usual_pf") != pf_metadata(
+            if "usual_pf" in selected and manifest.get("usual_pf") != pf_metadata(
                 inputs.files["usual_pf"], inputs.start
             ):
                 raise ValueError(f"{month} 기존 학습셋의 P-F 계산 기준이 다릅니다. 새 폴더에서 다시 생성하세요.")
         paths = inputs.dataset_source_paths(
-            self.features, include_estimated_zeros=self.include_estimated_zeros
+            selected, include_estimated_zeros=self.include_estimated_zeros and self.unified_revision is None
         )
         extra = ()
-        if self.region == DAEJEON and ((inputs.extended_targets and self.horizon.max_minutes == 120) or self.target_policy in ("B", "C")):
+        if self.region == DAEJEON and ((inputs.extended_targets and self.horizon.max_minutes == 120) or (self.unified_revision is None and self.target_policy in ("B", "C"))):
             from ai_backend.training.daejeon_targets import policy_inputs
 
             if manifest.get("target_horizon_minutes") != self.horizon.max_minutes:
                 raise ValueError(f"{month} 기존 학습셋에는 120분 정답이 없습니다. 새 경로에 생성하세요.")
-            extra = policy_inputs(drive, inputs, self.target_policy or "A")
+            extra = policy_inputs(drive, inputs, "A" if self.unified_revision else self.target_policy or "A")
             paths = (*paths, *extra)
+        if self._requires_estimates:
+            from ai_backend.features.bundle_generation import (
+                estimate_inputs,
+                source_records,
+            )
+            estimates, reason = estimate_inputs(drive, inputs)
+            if not estimates or source_records(drive, estimates) != manifest["target_files"][target_bundle.ESTIMATED]["sources"]:
+                raise ValueError(f"{month} 추정 정답 판본이 다릅니다. {reason}")
         versions = file_versions(paths)
         current = {
             local_data.source_name(path, drive): checksum(path) for path in paths
@@ -343,18 +403,46 @@ class MonthlyPipeline:
         month: str,
         *,
         reuse: bool = True,
+        complete_optional_estimates: bool = True,
         repair_manifest: dict | None = None,
         progress: Callable[[BuildStage], None] | None = None,
         batch_progress: BatchCallback | None = None,
         expected_catalog: str | None = None,
     ) -> tuple[int, int] | None:
-        """입력 버전이 같은 기존 월은 재사용하고, 새 월은 피처·정답 행 수를 반환한다."""
+        """입력 버전이 같은 기존 월은 재사용하고, 새 월은 피처·정답 행 수를 반환한다.
+
+        기존 월의 선택적 추정 정답은 기간 생성에서만 보완한다. 추정 정책은 항상 보완을 시도한다.
+        """
         folder = self.folder(month)
         if reuse and folder.exists():
-            missing = [name for name in (*DATASET_FILES, QUALITY_FILE) if not (folder / name).is_file()]
+            if not (folder / "manifest.json").is_file():
+                raise ValueError(f"{month} 학습셋 재사용 불가 · 누락 파일: manifest.json")
+            manifest = read_report(folder / "manifest.json", preserve_io=True)
+            if self.unified_revision:
+                if target_bundle.is_bundle(manifest):
+                    from ai_backend.features.bundle_generation import (
+                        recover_local_quality,
+                    )
+
+                    recover_local_quality(folder, manifest)
+                manifest, _ = _verification_snapshot(folder, manifest, self.selected_policy)
+            if (
+                self.unified_revision
+                and (complete_optional_estimates or self._requires_estimates)
+                and target_bundle.is_bundle(manifest)
+                and not manifest["target_files"][target_bundle.ESTIMATED]["ready"]
+            ):
+                from ai_backend.features.bundle_generation import estimate_inputs
+                paths, reason = estimate_inputs(self.drive, self._inputs(month, manifest))
+                if paths:
+                    self.generate(month, reuse=False, repair_manifest=manifest, expected_catalog=expected_catalog)
+                    manifest = read_report(folder / "manifest.json", preserve_io=True)
+                elif self._requires_estimates:
+                    raise ValueError(f"{month} · {reason}")
+            required = ("features.parquet", "manifest.json", *target_bundle.names(manifest))
+            missing = [name for name in (*required, QUALITY_FILE) if not (folder / name).is_file()]
             if missing:
                 raise ValueError(f"{month} 학습셋 재사용 불가 · 누락 파일: {', '.join(missing)}")
-            manifest = read_report(folder / "manifest.json", preserve_io=True)
             if expected_catalog is not None and (
                 manifest.get("regional_catalog_sha256") != expected_catalog
                 or read_catalog(self.drive, self.region).digest != expected_catalog
@@ -373,7 +461,7 @@ class MonthlyPipeline:
             target_policy=self.target_policy,
             progress=progress,
             batch_progress=batch_progress,
-            expected_catalog=expected_catalog,
+            expected_catalog=expected_catalog, unified_revision=self.unified_revision,
             expected_station_identity=self.station_identity,
             target_mode=(
                 self._target_mode(month, repair_manifest)
@@ -386,7 +474,7 @@ class MonthlyPipeline:
         folder = self.folder(month)
         manifest = read_report(folder / "manifest.json", preserve_io=True)
         self._check_manifest(month, manifest)
-        return verified_dataset_id(folder, manifest)
+        return verified_dataset_id(folder, manifest, self.selected_policy)
 
     def publish(self, month: str, dataset_id: str) -> Path:
         return publish_monthly_dataset(
@@ -395,5 +483,6 @@ class MonthlyPipeline:
             self.drive,
             expected_id=dataset_id,
             region=self.region,
+            selected_policy=self.selected_policy,
             expected_policy=self.target_policy or "A" if self.region == DAEJEON else None,
         )

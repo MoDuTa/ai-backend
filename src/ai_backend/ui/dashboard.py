@@ -29,6 +29,7 @@ from ai_backend.features.regions import (
     regional_output,
 )
 from ai_backend.features.registry import DAEJEON_LABELS
+from ai_backend.features.target_bundle import policy_for
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR, month_range
 from ai_backend.rebalancing.regions import supported as rl_supported
 from ai_backend.scratch import scratch_status
@@ -257,7 +258,7 @@ def dashboard(
             set(tab.months("checked")),
             tab.string("year"),
             tab.string("start"),
-            tab.string("end"),
+            tab.string("end"), tab.string("target_choice"),
         )
 
     def shared_selection():
@@ -449,22 +450,7 @@ def dashboard(
         rl_tab = ui.tab("rl", label="강화학습", icon="psychology")
         simulation_tab = ui.tab("simulation", label="시뮬레이션", icon="map")
 
-    @ui.refreshable
-    def training_datasets(
-        profile: str | None = None,
-        location: str | None = None,
-        restored_months: MonthDraft | None = None,
-    ) -> None:
-        nonlocal \
-            selected_dataset_root, \
-            selected_profile, \
-            display_profile, \
-            month_draft, \
-            group_count
-        nonlocal profile_picker, label_request, pending_shared, restore_region
-        label_request += 1
-        region = active_region
-        horizon = PredictionHorizon(minutes.value)
+    def training_locations(region, horizon):
         local = regional_output(horizon.dataset_root(output_dir.resolve()), region)
         shared = (
             horizon.dataset_root(shared_training_dir(source_root,region).resolve())
@@ -481,11 +467,31 @@ def dashboard(
             shared, shared=True, region=region, missing_groups=missing
         )):
             locations[str(shared)] = ("공유 Drive 학습셋", shared_profiles)
+        return local, shared, locations, missing
+
+    @ui.refreshable
+    def training_datasets(
+        profile: str | None = None,
+        location: str | None = None,
+        restored_months: MonthDraft | None = None,
+    ) -> None:
+        nonlocal \
+            selected_dataset_root, \
+            selected_profile, \
+            display_profile, \
+            month_draft, \
+            group_count
+        nonlocal profile_picker, label_request, pending_shared, restore_region
+        label_request += 1
+        region = active_region
+        horizon = PredictionHorizon(minutes.value)
+        local, shared, locations, missing = training_locations(region, horizon)
         dataset_sources.clear()
         dataset_sources.update(
             (path, groups) for path, (_, groups) in locations.items()
         )
         restored_features = None
+        missing_profile = False
         if state and restore_region == region and profile is None:
             restore_region = None
             path, key = state.string("location"), state.string("profile")
@@ -493,12 +499,17 @@ def dashboard(
                 location, profile = path, key
                 restored_months = saved_months(state)
                 restored_features = state.values.get("training_features")
+            elif key and state.string("target_choice") and not pending_shared:
+                missing_profile = True
+                location = path
         if shared is not None and pending_shared:
             if saved := shared_selection():
                 path, key, draft, features = saved
                 if path == shared and key in dataset_sources.get(str(shared), {}):
                     location, profile, restored_months = str(shared), key, draft
                     restored_features = features
+                elif path == shared and draft.policy:
+                    missing_profile = True
             pending_shared = None
         if location is None and local_data.local_profile(profile):
             # 직전에 공유본을 보던 중이어도 새 고도 학습셋은 로컬 목록에서 선택한다.
@@ -508,7 +519,15 @@ def dashboard(
             location = next(iter(locations), None)
         _, profiles = locations[location] if location else ("", {})
         profile = profile or selected_profile
-        if profile not in profiles:
+        if missing_profile or (
+            profile not in profiles and restored_months is not None and restored_months.policy
+        ):
+            # 다른 판본을 자동 선택하지 않고 위치와 조합부터 다시 고르게 한다.
+            profile = None
+            restored_months = MonthDraft()
+            restored_features = None
+            ui.notify("저장된 공통 학습셋이 사라졌습니다. 학습셋과 기간을 다시 선택하세요.", type="warning")
+        elif profile not in profiles:
             profile = next(iter(profiles), None)
         root = Path(location) if location else local
         if restored_months is not None:
@@ -539,13 +558,28 @@ def dashboard(
                 for key in missing.get(sources[month][0], ())
             }
             available = tuple(key for key in groups if key not in excluded)
-            if previous_groups != available:
+            coverage, error = None, ""
+            from ai_backend.features.unified import PREFIX
+            from ai_backend.training.feature_coverage import period_report
+            if profile and profile.startswith(PREFIX):
+                available = ()
+                if value:
+                    try:
+                        coverage = period_report(root / profile, value.training,
+                            month_range(value.validation_start, value.validation_end, "검증"), value.policy)
+                        available = coverage.selectable
+                    except ValueError as exc:
+                        error = str(exc)
+                else:
+                    error = "학습·검증 기간을 선택하면 피처 보유율을 확인할 수 있습니다."
+            if previous_groups != available or coverage or error or feature_picker.error or feature_picker.coverage:
                 previous_groups = available
                 group_count = 1 + len(available)
-                feature_picker.configure(region, root, profile, available, labels, restored_features)
-                restored_features = None
+                feature_picker.configure(region, root, profile, available, labels, restored_features, coverage, error)
+                if not error:
+                    restored_features = None
                 display_profile = profile_names.get(profile, "미선택")
-                if available != groups:
+                if available != groups and not (coverage or error):
                     display_profile = " + ".join(
                         feature_picker.groups.options.get(key, key) for key in available
                     ) or "기본 피처"
@@ -566,6 +600,22 @@ def dashboard(
             on_selection=choose_months,
         )
 
+    def restore_policy_inputs(info: dict, choice: str) -> bool:
+        """저장된 공통 판본이 없는 경우 목록 첫 번째 학습셋으로 대체하지 않는다."""
+        horizon = PredictionHorizon(info.get("max_minutes", 60))
+        profile = info["profile"]
+        # 예측 시간 변경 후 화면 갱신은 비동기이므로 바꾸기 전에 해당 시간의 목록을 읽는다.
+        _, _, locations, _ = training_locations(active_region, horizon)
+        preferred = str(selected_dataset_root)
+        for location in sorted(locations, key=lambda path: path != preferred):
+            if profile in locations[location][1]:
+                draft = replace(month_draft, checked=month_draft.checked.copy(), policy=choice)
+                minutes.set_value(horizon.max_minutes)
+                training_datasets.refresh(profile, location, draft)
+                return True
+        ui.notify("저장된 정답 정책의 공통 학습셋을 찾을 수 없습니다. 학습셋을 새로고침하세요.", type="warning")
+        return False
+
     def apply_model_settings(item) -> None:
         if busy or training_job.occupied:
             ui.notify("진행 중인 작업이 끝난 뒤 설정을 불러오세요.", type="warning")
@@ -575,6 +625,9 @@ def dashboard(
             ui.notify("현재 선택한 지역의 모델만 불러올 수 있습니다.", type="warning")
             return
         try:
+            choice = policy_for(item.manifest)
+            if choice and not restore_policy_inputs(item.manifest, choice):
+                return
             settings.load_model(item)
         except (KeyError, TypeError, ValueError):
             ui.notify(
@@ -590,6 +643,9 @@ def dashboard(
             return
         try:
             tuning_view.context.check(report)
+            choice = policy_for(report)
+            if choice and not restore_policy_inputs(report, choice):
+                return
             settings.load_trial(
                 report["algorithm"], trial["training_settings"], source=(report, trial)
             )
@@ -631,6 +687,7 @@ def dashboard(
             and selection.max_minutes == study.get("max_minutes", 60)
             and region_field.value == study["region"]
             and selection.profile == study["profile"]
+            and selection.policy == policy_for(study)
             and list(selection.training) == study["training_months"]
             and selection.validation_start == study["validation_months"][0]
             and selection.validation_end == study["validation_months"][-1]
@@ -650,7 +707,7 @@ def dashboard(
     async def select_study_inputs(study: dict, path: str) -> None:
         training, validation = study["training_months"], study["validation_months"]
         draft = MonthDraft(
-            set(training), training[0][:4], validation[0], validation[-1]
+            set(training), training[0][:4], validation[0], validation[-1], policy_for(study)
         )
         selection_metric.set_value(study["selection_metric"])
         # 자동 전환이 목록 번호를 갱신한 뒤부터 사용자 변경을 감지한다.
@@ -791,7 +848,7 @@ def dashboard(
                 month_range(selection.validation_start, selection.validation_end, "검증"),
                 PredictionHorizon(selection.max_minutes),
                 settings.algorithm,
-                (selected_groups,),
+                (selected_groups,), selection.policy,
             )
         resources.select(estimate)
         if selected_groups is not None and (recommendation or copied):
@@ -809,6 +866,7 @@ def dashboard(
             bool(
                 selection
                 and effective
+                and feature_picker.allowed(settings)
                 and not busy
                 and not displayed_job_busy
                 and region_field.value == active_region
@@ -875,6 +933,7 @@ def dashboard(
                     operator,
                     tracking_dir,
                     training_features=feature_picker.selected(settings),
+                    expected_datasets=feature_picker.coverage.datasets if feature_picker.coverage else None,
                 )
             else:
                 await execute_manual(selection, settings.resolved(), restore_models)
@@ -938,6 +997,12 @@ def dashboard(
                     return
                 if path != str(selected_dataset_root):
                     await select_study_inputs(study, path)
+                    if (
+                        str(selected_dataset_root) != path
+                        or not matches_study_selection(study)
+                        or not feature_picker.allowed(settings)
+                    ):
+                        raise ValueError("Study 학습셋 전환 후 기간과 피처를 다시 확인하세요.")
                 dataset_root = Path(path)
                 revision = label_request
                 origin = await run.io_bound(trial_origin, study, trial["number"])
@@ -947,6 +1012,8 @@ def dashboard(
                         type="warning",
                     )
                     return
+        # Study가 다른 위치의 사본을 선택하면 해당 위치에서 다시 집계한 판본을 고정한다.
+        pinned = feature_picker.coverage.datasets if feature_picker.coverage else None
         train = partial(
             train_model_c,
             dataset_root,
@@ -963,6 +1030,7 @@ def dashboard(
             run_description=description,
             resume=restore_models,
             training_features=selected_groups,
+            expected_datasets=pinned,
             tuning_origin=origin,
             tuning_validation_months=study_months,
             tuning_local_only=bool(
@@ -1338,7 +1406,7 @@ def dashboard(
                 location=str(path),
                 profile=profile,
                 training_features=features,
-                checked=sorted(months.checked),
+                checked=sorted(months.checked), target_choice=months.policy,
                 start=months.start,
                 end=months.end,
                 year=months.year,

@@ -350,6 +350,7 @@ class TuningWorkspace:
         self, report: dict, dataset_dir: Path, operator: Operator, tracking_dir: Path
     ) -> None:
         self.context.check(report)
+        from ai_backend.features.target_bundle import policy_for
         validation = report["validation_months"]
         await self.start(
             dataset_dir,
@@ -358,7 +359,7 @@ class TuningWorkspace:
                 tuple(report["training_months"]),
                 validation[0],
                 validation[-1],
-                report.get("max_minutes", 60),
+                report.get("max_minutes", 60), policy_for(report),
             ),
             tuning_space_from_config(report["algorithm"], report["search_space"]),
             report["n_trials"],
@@ -380,6 +381,7 @@ class TuningWorkspace:
         *,
         saved: dict | None = None,
         training_features: tuple[str, ...] | None = None,
+        expected_datasets: dict[str, str] | None = None,
     ) -> None:
         name = saved["study_id"] if saved else f"study-{uuid4().hex}"
         self.request += 1
@@ -422,6 +424,7 @@ class TuningWorkspace:
                 tracking_dir=tracking_dir,
                 operator=operator,
                 training_features=training_features,
+                expected_datasets=expected_datasets,
                 **resume_options,
             )
         except NoRankedTrials as exc:
