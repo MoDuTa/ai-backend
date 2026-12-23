@@ -276,7 +276,7 @@ def run_batch(
             code_sha256=code_hash,
             rewards=experiment.weights,
             citizen_intercept=intercept,
-            daily_budget=budget,
+            monthly_budget=budget,
             model_c=source.metadata,
             features=source.months,
             input_versions=versions,

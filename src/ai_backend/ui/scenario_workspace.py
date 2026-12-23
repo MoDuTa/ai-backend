@@ -6,7 +6,7 @@ from threading import Lock
 
 from nicegui import run, ui
 
-from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
+from ai_backend.rebalancing.engine.mileage import DEFAULT_MONTHLY_BUDGET
 from ai_backend.rebalancing.evaluation.recording import read_diagnostics, saved_options
 from ai_backend.rebalancing.evaluation.scenarios import regional_presets
 from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
@@ -265,7 +265,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             ).classes("w-36")
             response = response_field()
             budget = ui.number(
-                "하루 예산 (P)", value=DEFAULT_DAILY_BUDGET, min=0, precision=0
+                "월 예산 (P)", value=DEFAULT_MONTHLY_BUDGET, min=0, precision=0
             ).classes("w-36")
         panel = ExperimentPanel()
         model = ui.select({}, label="120분 모델 C · 동적 추론").classes("w-full")

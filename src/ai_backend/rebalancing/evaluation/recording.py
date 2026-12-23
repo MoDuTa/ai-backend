@@ -43,12 +43,24 @@ def _event_version(current, recorded):
     if not isinstance(recorded, dict):
         return current
     environment = recorded.get("environment_version")
-    if environment == "city-day-v3":
-        return {**current, "environment_version": environment}
-    if environment not in ("city-day-v1", "city-day-v2"):
+    if environment not in ("city-day-v1", "city-day-v2", "city-day-v3", "city-day-v4"):
         return current
-    legacy = {**current, "environment_version": environment}
+    legacy = {
+        **current,
+        "environment_version": environment,
+        "reward_version": "city-interval-v1",
+    }
     kind = current["policy"]
+    if kind in ("E", "F"):
+        legacy.update(
+            observation_schema_version="station-center-v2",
+            normalization_version="training-calibration-v2",
+            mask_version="active-target-budget-v2",
+        )
+    if environment in ("city-day-v3", "city-day-v4"):
+        if kind == "rule":
+            legacy["policy_version"] = "forecast-five-level-v3"
+        return legacy
     if kind == "rule":
         legacy["policy_version"] = (
             "baseline-v1" if environment == "city-day-v1" else "forecast-safety-v2"
@@ -285,6 +297,10 @@ class Recorder:
                         "kind": p.kind.name,
                         "station": p.station_no,
                         "requested": p.requested,
+                        "potential": p.potential,
+                        "transaction_at": p.transaction_at.isoformat(),
+                        "returned_at": p.returned_at.isoformat(),
+                        "route": p.route,
                         "approved": p.approved,
                         "reason": p.reason,
                     }
@@ -413,6 +429,8 @@ def read_replay(key, region=SEOUL):
     dispatch = f"{meta['minutes']}분 배차" if meta["minutes"] else "트럭 없음"
     budget = report["mileage"].get("budget")
     budget_label = f"승인 {points:,}/{meta['budget']:,}P"
+    if budget and budget.get("period") == "monthly":
+        budget_label = f"당일 승인 {points:,}P · 월 예산 {meta['budget']:,}P"
     if budget:
         budget_label += f" · 잔액 {budget['closing_remaining']:,}P"
         if budget["offer_unavailable_at"]:

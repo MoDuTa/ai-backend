@@ -88,32 +88,20 @@ class RangePlan:
 
 @dataclass(frozen=True, slots=True)
 class CityBudget:
-    """결정 직전까지 승인한 금액만 차감한 도시 공통 잔액(P). 개인 원장은 노출하지 않는다."""
+    """지급 원장과 결과 보고에만 쓰는 지자체 월 예산(P)."""
 
     limit: int
     remaining: int
-    partial: bool = False
 
     def __post_init__(self):
         _count(self.limit)
         _count(self.remaining)
-        if self.remaining > self.limit or type(self.partial) is not bool:
-            raise ValueError("도시 일 예산의 잔액과 부분 승인 설정을 확인하세요.")
-
-    @property
-    def fraction(self) -> float:
-        return self.remaining / self.limit if self.limit else 0.0
+        if self.remaining > self.limit:
+            raise ValueError("월 예산보다 잔액이 많습니다.")
 
     @property
     def can_offer(self) -> bool:
-        return self.max_offer > 0
-
-    @property
-    def max_offer(self) -> int:
-        """일 예산 실험에서 제안 가능한 최대 액면가. 실제 지급액은 원장이 정한다."""
-        if self.partial and self.remaining > 0:
-            return 200
-        return 200 if self.remaining >= 200 else 100 if self.remaining >= 100 else 0
+        return self.remaining >= 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +115,6 @@ class PolicyInput:
     range_status: Mapping[str, RangeStatus] = field(default_factory=dict)
     # 전체 차량 경로를 확인했을 때에만 방문이 없는 지점의 미기재 잔량을 0으로 읽는다.
     complete_routes: bool = False
-    budget: CityBudget | None = None
     range_plans: Mapping[str, RangePlan] = field(default_factory=dict)
     safety_stock: int = 2
     spare_capacity: int = 2
@@ -135,8 +122,6 @@ class PolicyInput:
     def __post_init__(self) -> None:
         _count(self.safety_stock)
         _count(self.spare_capacity)
-        if self.budget is not None and not isinstance(self.budget, CityBudget):
-            raise TypeError("도시 일 예산은 CityBudget으로 지정하세요.")
         if type(self.complete_routes) is not bool:
             raise ValueError("차량 경로 확인 여부는 bool이어야 합니다.")
         for name, expected in (

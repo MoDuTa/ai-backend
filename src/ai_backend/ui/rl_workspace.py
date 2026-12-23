@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from nicegui import run, ui
 
-from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
+from ai_backend.rebalancing.engine.mileage import DEFAULT_MONTHLY_BUDGET
 from ai_backend.rebalancing.regions import SEOUL, get_region, supported
 
 from .experiment_settings import (
@@ -293,7 +293,7 @@ def rl_workspace(
                     day,
                     42,
                     288,
-                    DEFAULT_DAILY_BUDGET,
+                    DEFAULT_MONTHLY_BUDGET,
                     "R2",
                     "auto",
                     *(panel.defaults[key] for key in panel.controls),
@@ -381,7 +381,7 @@ def rl_workspace(
             else f"선택한 장치 · {DEVICE_OPTIONS[request.device]}"
         )
         caption.set_text(
-            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  시드 {request.seed}  ·  일 예산 {request.budget:,}P"
+            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  시드 {request.seed}  ·  월 예산 {request.budget:,}P"
         )
         progress.set_value(status.collected / request.steps)
         count.set_text(
@@ -447,7 +447,7 @@ def rl_workspace(
                         "outlined dense"
                     )
                     budget = ui.number(
-                        "도시 일 예산 (P)", value=DEFAULT_DAILY_BUDGET, min=0, step=1
+                        "도시 월 예산 (P)", value=DEFAULT_MONTHLY_BUDGET, min=0, step=1
                     ).props("outlined dense")
                     response = response_field()
                 device = (
@@ -481,8 +481,8 @@ def rl_workspace(
                     *panel.controls.values(),
                 )
                 ui.label(
-                    "모든 센터가 일 예산을 공유합니다. 잔액이 100~199P이면 100P만 제안할 수 있고 "
-                    "100P 미만이면 지급 제안을 멈춥니다. 기본 30,000P는 실험값입니다."
+                    "모든 센터가 월 예산을 공유합니다. 기본 900,000P는 실험값이며 경과일에 비례해 기초 집행액을 가정합니다. "
+                    "잔액은 AI에 제공하지 않고 반납 후 대여부터 심사합니다."
                 ).classes("subtle")
                 ui.label(
                     "10분마다 결정 · 하루 144단계 · 288단계마다 저장 · 마지막 구간도 저장"

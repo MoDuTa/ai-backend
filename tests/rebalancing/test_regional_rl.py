@@ -154,7 +154,7 @@ def test_local_day_and_replay_are_scoped(city, tmp_path):
     assert summary["slots"] == 2 * 144
     assert sum(r["active"] for r in summary["by_center"].values()) == summary["active"]
     assert summary["slots"] == summary["active"] + sum(summary["inactive"].values())
-    assert budget["closing_remaining"] == budget["limit"]
+    assert budget["closing_remaining"] == budget["opening_remaining"] <= budget["limit"]
     assert summary["intervals"][-1]["at"] == "23:50"
     payload = recording.replay(key, CITY)
     assert payload["region"] == CITY and len(payload["stations"]) == 2

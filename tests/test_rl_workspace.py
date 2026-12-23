@@ -149,7 +149,7 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
             assert slot.policy.status.request.purpose == "main" and not purpose.enabled
             assert slot.policy.status.request.device == "cuda" and not device.enabled
             await user.should_see("학습 장치 · GPU · 테스트 장치")
-            assert slot.policy.status.request.budget == 30_000
+            assert slot.policy.status.request.budget == 900_000
             assert not next(iter(start.elements)).enabled
             user.find(kind=ui.button, content="저장 후 중단").click()
             for _ in range(50):
@@ -345,8 +345,8 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     assert saved.request(4).experiment == exp and saved.request(4).intercept == -0.5
     assert saved.spec["rewards"]["failures"] == 7
     assert saved.budget == saved.request(4).budget == budget
-    assert log[-2]["remaining"] == budget
-    assert saved.spec["inputs"]["days"][str(DAY)]["limits"]["show_available"]
+    assert log[-2]["remaining"] == budget - budget * (DAY.day - 1) // 28
+    assert not saved.spec["inputs"]["days"][str(DAY)]["limits"]["show_available"]
     with pytest.raises(ValueError, match="저장 단계"):
         rl_training.train_region(
             tmp_path, replace(saved.request(4), budget=300), report, stop

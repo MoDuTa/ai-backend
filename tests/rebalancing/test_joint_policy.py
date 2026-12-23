@@ -8,7 +8,6 @@ import pytest
 
 from ai_backend.rebalancing.contracts import (
     CenterState,
-    CityBudget,
     Demand,
     InventoryRange,
     Mileage,
@@ -90,8 +89,8 @@ def test_columns_ratios_and_center_mapping_are_by_id():
     assert obs.layout.center_ids == ("east", "west")
     assert obs.center_index.tolist() == [1, 0]
     assert obs.stations.shape == (2, len(STATION_COLUMNS)) == (2, 32)
-    assert obs.centers.shape == (2, len(CENTER_COLUMNS)) == (2, 12)
-    assert obs.joined().shape == (2, 44) and obs.joined().dtype == np.float32
+    assert obs.centers.shape == (2, len(CENTER_COLUMNS)) == (2, 10)
+    assert obs.joined().shape == (2, 42) and obs.joined().dtype == np.float32
     np.testing.assert_allclose(
         obs.stations[0],
         [
@@ -127,7 +126,7 @@ def test_columns_ratios_and_center_mapping_are_by_id():
     angle = 2 * np.pi * 510 / 1440
     np.testing.assert_allclose(
         obs.joined()[0, len(STATION_COLUMNS) :],
-        [np.sin(angle), np.cos(angle), 1, 1, 1 - 510 / 1440, 0.25, 1, 4, 1, 10, 0, 0],
+        [np.sin(angle), np.cos(angle), 1, 1, 1 - 510 / 1440, 0.25, 1, 4, 1, 10],
     )
     assert obs.joined()[1, len(STATION_COLUMNS) + 6] == 0
     assert obs.stations[1, 22:24].tolist() == [0, 0]
@@ -263,21 +262,13 @@ def test_missing_inputs_do_not_leak_or_look_like_observed_zeroes():
         encode_observation(observe(replace(CITY, stations=(replace(A, capacity=0),))))
 
 
-@pytest.mark.parametrize(
-    "remaining,partial,ids",
-    [
-        (0, True, [0]),
-        (99, False, [0]),
-        (100, False, [0, 1, 3]),
-        (199, False, [0, 1, 3]),
-        (200, False, [0, 1, 2, 3, 4]),
-        (50, True, [0, 1, 2, 3, 4]),
-    ],
-)
-def test_daily_offer_limit_preserves_truck_choices(remaining, partial, ids):
-    city = encode_observation(
-        replace(observe(), budget=CityBudget(200, remaining, partial))
+def test_all_five_amounts_preserve_truck_choices():
+    assert (
+        "budget_remaining" not in CENTER_COLUMNS
+        and "budget_known" not in CENTER_COLUMNS
     )
+    city = encode_observation(observe())
+    ids = list(range(5))
     assert np.flatnonzero(E.masks(city).reshape(2, 5)[0]).tolist() == ids
     allowed = F.masks(city).reshape(2, 15)
     assert np.flatnonzero(allowed[0]).tolist() == [
@@ -445,7 +436,7 @@ def test_same_second_return_precedes_rental_and_repeated_message_is_idempotent()
 def test_inactive_only_skips_scorer_and_center_index_never_wraps():
     raw = observe(NetworkSnapshot(AT, (replace(A, center_id=None),)))
     city = encode_observation(raw)
-    assert city.centers.shape == (0, 12) and not city.joined().any()
+    assert city.centers.shape == (0, 10) and not city.joined().any()
     assert BatchedPolicy(lambda _: pytest.fail("비활성 입력")).decide(raw) == {}
 
 

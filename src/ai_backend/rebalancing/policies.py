@@ -46,16 +46,12 @@ def remaining_limits(observation: PolicyInput, key: str) -> tuple[int, int] | No
     return (lower, upper) if lower <= upper else None
 
 
-def rule_offer(
-    stock: float, lower: int, upper: int, capacity: int, max_offer: int
-) -> Mileage:
+def rule_offer(stock: float, lower: int, upper: int, capacity: int) -> Mileage:
     """P11 초기 심각도 기준. 30분 순재고 0대와 거치대 수를 양쪽 경계로 둔다."""
-    if max_offer < 100:
-        return Mileage.NONE
     if stock <= 0:
-        return Mileage.RETURN_200 if max_offer >= 200 else Mileage.RETURN_100
+        return Mileage.RETURN_200
     if stock >= capacity:
-        return Mileage.RENTAL_200 if max_offer >= 200 else Mileage.RENTAL_100
+        return Mileage.RENTAL_200
     if stock < lower:
         return Mileage.RETURN_100
     if stock > upper:
@@ -74,9 +70,6 @@ class ForecastMileage:
 
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
         actions = {}
-        max_offer = (
-            observation.budget.max_offer if observation.budget is not None else 200
-        )
         for station in observation.snapshot.stations:
             key = station.station_no
             projection = observation.projections.get(key)
@@ -112,9 +105,7 @@ class ForecastMileage:
                 observation.safety_stock,
                 station.capacity - observation.spare_capacity,
             )
-            mileage = rule_offer(
-                projection.after_30m, lower, upper, station.capacity, max_offer
-            )
+            mileage = rule_offer(projection.after_30m, lower, upper, station.capacity)
             actions[key] = StationAction(mileage)
             if self.audit is not None:
                 self.audit[mileage.value] += 1

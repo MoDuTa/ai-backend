@@ -27,7 +27,7 @@ from ai_backend.rebalancing.engine import CitizenResponse, core
 from ai_backend.rebalancing.engine.balance import Fleet
 from ai_backend.rebalancing.engine.inventory import InventoryPlanner
 from ai_backend.rebalancing.engine.mileage import (
-    DEFAULT_DAILY_BUDGET,
+    DEFAULT_MONTHLY_BUDGET,
     MileageLedger,
     experiment_limits,
 )
@@ -247,7 +247,7 @@ def run(args, data, mode, predictor, meter):
             NoMileage() if mode == "01" else ForecastMileage(),
             10 if routed else 0,
             CitizenResponse(seed=seed),
-            experiment_limits(DEFAULT_DAILY_BUDGET),
+            experiment_limits(DEFAULT_MONTHLY_BUDGET),
             experiment=Experiment(lead_minutes=args.lead_minutes),
         )[0]
 

@@ -122,7 +122,7 @@ def test_hidden_events_do_not_change_masks_center_neighbor_forecast_or_budget():
             [trip] if change else [],
             lead_minutes=2,
             predictor=probe,
-            mileage_limits=MileageLimits(city_daily=100),
+            mileage_limits=MileageLimits(city_monthly=100),
             operating_ranges=lambda s: dict.fromkeys(
                 s.by_station, InventoryRange(5, 5, 6)
             ),
@@ -176,17 +176,19 @@ def test_actual_trade_and_budget_after_cutoff():
         [Trip(str(i), T + i * M, T + 50 * M, "a", "a") for i in (19, 20)],
         lead_minutes=2,
         predictor=FixedDemandPredictor(ZERO),
-        mileage_limits=MileageLimits(city_daily=100),
+        mileage_limits=MileageLimits(city_monthly=100),
     )
     assert engine.observe().snapshot.stations[0].inventory is None
     assert not encode_observation(engine.observe()).active.any()
     engine.step()
     assert encode_observation(engine.observe()).active.all()
-    assert engine.step({"a": StationAction(Mileage.RENTAL_100)}).approved_points == 100
-    assert engine.observe().budget.remaining == 100 and engine.budget.remaining == 0
+    assert engine.step({"a": StationAction(Mileage.RENTAL_100)}).approved_points == 0
+    assert (
+        not hasattr(engine.observe(), "budget") and "19" in engine.mileage_state.pending
+    )
     assert engine.observe().snapshot.stations[0].inventory == 1
     assert engine.step().events[0].outcome is Outcome.EMPTY
-    assert engine.observe().budget.remaining == 0
+    assert not hasattr(engine.observe(), "budget")
     assert engine.observe().snapshot.stations[0].recent_10m == Usage(1, 0)
 
 

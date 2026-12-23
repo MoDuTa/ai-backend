@@ -215,9 +215,9 @@ def run_day(
             counts["carry_in"] += int(opportunity.carry_in)
             counts["aware"] += int(opportunity.aware)
             counts["candidates"] += int(opportunity.candidate)
-        approved = {}
         for payment in result.payments:
-            approved[payment.trip_id, payment.kind] = payment.approved
+            responses[payment.kind][payment.route + "_paid"] += payment.approved
+            mileage[payment.kind]["potential_points"] += payment.potential
             if budget and payment.approved and stopped_at is None:
                 budget = replace(budget, remaining=budget.remaining - payment.approved)
                 if not budget.can_offer:
@@ -257,14 +257,6 @@ def run_day(
             # 우회 완료는 실제 거래일에 기록한다. 이월된 첫 시도와 실패는 전날 마감했다.
             if event.kind is not EventKind.TRUCK:
                 counts = responses[event.kind]
-                route = (
-                    "retry"
-                    if event.retry
-                    else "diverted"
-                    if event.diverted
-                    else "original"
-                )
-                counts[route + "_paid"] += approved.get((event.event_id, event.kind), 0)
                 if event.diverted:
                     if event.outcome is Outcome.APPLIED:
                         counts["completed"] += 1
@@ -338,8 +330,9 @@ def run_day(
             not closing
             or opening_budget.remaining - closing.remaining != approved_points
         ):
-            raise RuntimeError("일 예산 잔액과 마일리지 승인 합계가 일치하지 않습니다.")
+            raise RuntimeError("월 예산 잔액과 마일리지 승인 합계가 일치하지 않습니다.")
         budget_report = {
+            "period": "monthly",
             "limit": opening_budget.limit,
             "opening_remaining": opening_budget.remaining,
             "closing_remaining": closing.remaining,
@@ -386,7 +379,9 @@ def run_day(
         "retry": _attempts(retry),
         "mileage": {
             "assumptions": engine.mileage_assumptions,
+            "counts": engine.mileage_counts,
             "approved_points": approved_points,
+            "potential_points": sum(c["potential_points"] for c in mileage.values()),
             "budget": budget_report,
             "limited_by": dict(limited_by),
             **{
@@ -394,6 +389,7 @@ def run_day(
                     key: counts[key]
                     for key in (
                         "requested_points",
+                        "potential_points",
                         "approved_points",
                         "approved",
                         "partial",

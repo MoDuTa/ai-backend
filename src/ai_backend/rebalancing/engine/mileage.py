@@ -1,17 +1,20 @@
-"""시뮬레이션 한 회의 서울 공통 지급 원장. 제안에는 잔액을 예약하지 않는다."""
+"""공통 월 원장. 대여 시 조건만 기록하고 정상 반납 후 대여부터 한 번 심사한다."""
 
+from calendar import monthrange
 from collections import Counter
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timedelta
 from hashlib import blake2b, sha256
-from types import MappingProxyType
+from math import isfinite
 
 from ..contracts import CityBudget, StationAction
 from ..contracts.state import _count, _identifier
 from .events import EventKind, EventResult, Outcome, _check_time
 
-DEFAULT_DAILY_BUDGET = 30_000  # 서울 학습·검증 실험 가정(P)
+DEFAULT_MONTHLY_BUDGET = 900_000  # 실험용 고정 월액. 이전 30,000P × 30일
+MIN_POINTS = 10
+RETURN_STATUSES = ("normal", "late", "withdrawn", "admin", "theft")
 
 
 def policy_points(action: StationAction | None, kind: EventKind) -> int:
@@ -30,29 +33,59 @@ class MileageLimits:
     per_trip: int = 300
     daily: int = 600
     monthly: int = 6000
-    city_daily: int | None = None
-    partial: bool = False
+    # None은 예산 제약을 두지 않는 단위 시험용. 0은 무배정, 미저장은 별도 상태다.
+    city_monthly: int | None = None
     show_available: bool = False
+    allocation_pending: bool = False
 
     def __post_init__(self):
         for value in (self.per_event, self.per_trip, self.daily, self.monthly):
             _count(value)
-        if self.city_daily is not None:
-            _count(self.city_daily)
-        if type(self.partial) is not bool or type(self.show_available) is not bool:
-            raise ValueError("부분 승인과 잔액 표시 여부는 bool로 지정하세요.")
+        if self.city_monthly is not None:
+            _count(self.city_monthly)
+        if (
+            type(self.allocation_pending) is not bool
+            or type(self.show_available) is not bool
+        ):
+            raise ValueError("배정 대기와 개인 잔액 반영 여부를 확인하세요.")
+
+    def safe(self, points: float | None) -> int:
+        if points is None:
+            return 0
+        if type(points) not in (int, float) or not isfinite(points):
+            raise ValueError("제안액을 확인하세요.")
+        return min(int(points), self.per_event) if points >= MIN_POINTS else 0
 
 
 def experiment_limits(budget: int) -> MileageLimits:
-    """학습과 검증은 같은 전액 승인·잔액 표시 규칙을 사용한다."""
     if budget is None:
-        raise ValueError("지역 일 예산을 지정하세요.")
-    return MileageLimits(city_daily=budget, show_available=True)
+        raise ValueError("지역 월 예산을 지정하세요.")
+    return MileageLimits(city_monthly=budget)
+
+
+@dataclass(frozen=True, slots=True)
+class Terms:
+    """실제 거래 당시의 정책. 운영 이력이 없으면 0P로 확정하지 않는다."""
+
+    at: datetime
+    station_no: str
+    points: int
+    operating: bool | None = True
+    route: str = "original"
+
+    def __post_init__(self):
+        _check_time(self.at)
+        _identifier(self.station_no)
+        _count(self.points)
+        if self.operating is not None and type(self.operating) is not bool:
+            raise ValueError("운영 여부를 확인하세요.")
+        if self.route not in ("original", "diverted", "retry"):
+            raise ValueError("거래 경로를 확인하세요.")
 
 
 @dataclass(frozen=True, slots=True)
 class Payment:
-    at: datetime
+    at: datetime  # 승인 처리 시각
     trip_id: str
     kind: EventKind
     station_no: str
@@ -60,42 +93,91 @@ class Payment:
     requested: int
     approved: int
     reason: str
+    potential: int
+    transaction_at: datetime
+    returned_at: datetime
+    route: str
+
+
+@dataclass(frozen=True, slots=True)
+class Claim:
+    rider: str
+    rental: Terms
+    returned: Terms | None = None
+    status: str = "normal"
 
 
 @dataclass(frozen=True, slots=True)
 class MileageState:
-    """at 직전 누적액. 월액은 당일분을 포함하며, 거래 키는 자정에도 유지한다."""
+    """개인별 원장 복원 전용. 진행 중인 운행과 0P로 끝난 운행도 구분한다."""
 
     at: datetime
     monthly: Mapping[str, int]
     daily: Mapping[str, int] = field(default_factory=dict)
     paid: Mapping[tuple[str, EventKind], tuple[str, int]] = field(default_factory=dict)
     synthetic_riders: tuple[int, int] | None = None
+    city_spent: int = 0
+    city_potential: int = 0
+    pending: Mapping[str, Claim] = field(default_factory=dict)
+    finished: frozenset[str] = frozenset()
+    # 날짜가 바뀐 후 처리할 때는 반납일과 반납월의 개인 누적액을 사용한다.
+    history: Mapping[str, dict[str, int]] = field(default_factory=dict)
+    region: str | None = None
+    limits: MileageLimits | None = None
 
     def to_dict(self) -> dict:
-        """개인별 복원 전용이다. 익명 집계 보고서에는 이 내용을 넣지 않는다."""
         return {
-            "version": 1,
+            "version": 2,
             "at": self.at.isoformat(),
             "monthly": dict(self.monthly),
             "daily": dict(self.daily),
             "paid": [
-                [trip, kind.name, rider, points]
-                for (trip, kind), (rider, points) in self.paid.items()
+                [key, kind.name, rider, points]
+                for (key, kind), (rider, points) in self.paid.items()
             ],
             "synthetic_riders": self.synthetic_riders,
+            "city_spent": self.city_spent,
+            "city_potential": self.city_potential,
+            "pending": {
+                key: {
+                    "rider": c.rider,
+                    "status": c.status,
+                    "rental": {**asdict(c.rental), "at": c.rental.at.isoformat()},
+                    "returned": {**asdict(c.returned), "at": c.returned.at.isoformat()}
+                    if c.returned
+                    else None,
+                }
+                for key, c in self.pending.items()
+            },
+            "finished": sorted(self.finished),
+            "history": dict(self.history),
+            "region": self.region,
+            "limits": asdict(self.limits) if self.limits else None,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "MileageState":
-        if data["version"] != 1:
-            raise ValueError("지원하지 않는 지급 이력 버전입니다.")
+        if data["version"] != 2:
+            raise ValueError("즉시 지급 원장은 월 원장으로 복원할 수 없습니다.")
         paid = {}
         for trip, direction, rider, points in data["paid"]:
             key = (trip, EventKind[direction])
             if key in paid:
                 raise ValueError("지급 이력에 같은 이용·방향이 중복됩니다.")
             paid[key] = rider, points
+
+        def terms(row):
+            return Terms(**{**row, "at": datetime.fromisoformat(row["at"])})
+
+        pending = {
+            key: Claim(
+                c["rider"],
+                terms(c["rental"]),
+                terms(c["returned"]) if c["returned"] else None,
+                c["status"],
+            )
+            for key, c in data["pending"].items()
+        }
         synthetic = data["synthetic_riders"]
         return cls(
             datetime.fromisoformat(data["at"]),
@@ -103,6 +185,13 @@ class MileageState:
             data["daily"],
             paid,
             tuple(synthetic) if synthetic is not None else None,
+            data["city_spent"],
+            data["city_potential"],
+            pending,
+            frozenset(data["finished"]),
+            data["history"],
+            data["region"],
+            MileageLimits(**data["limits"]) if data["limits"] else None,
         )
 
 
@@ -111,7 +200,7 @@ def _bucket(key: str, size: int) -> int:
 
 
 class MileageLedger:
-    """모든 센터가 하나의 원장을 사건 순서대로 사용한다. 정책에는 개인 이력을 전달하지 않는다."""
+    """모든 센터가 같은 지역 월 예산을 공유한다. 정책에는 원장 정보를 전달하지 않는다."""
 
     def __init__(
         self,
@@ -123,17 +212,19 @@ class MileageLedger:
         opening: MileageState | None = None,
         seed: int = 0,
         pool_size: int = 50_000,
+        region: str = "seoul",
     ):
         _check_time(at)
         if type(seed) is not int or type(pool_size) is not int or pool_size < 1:
             raise ValueError("합성 이용자 시드와 인원 수를 확인하세요.")
         self.at = at
+        self.region = region
         self.limits = limits
         self._synthetic = (seed, pool_size) if rider_ids is None else None
         self._riders = {}
         for trip_id in trip_ids:
             if rider_ids is None:
-                rider = f"sim-{_bucket(f'{seed}/rider/{trip_id}', pool_size)}"
+                rider = f"sim-{_bucket(f'{seed}/{region}/rider/{trip_id}', pool_size)}"
             else:
                 if trip_id not in rider_ids:
                     raise ValueError(f"이용자 매핑 누락: {trip_id}")
@@ -141,41 +232,53 @@ class MileageLedger:
                 _identifier(rider)
             self._riders[trip_id] = rider
 
-        # 실측 이력이 없으면 월초부터 전날까지 받을 수 있었던 범위에서만 합성한다.
         upper = min((at.day - 1) * limits.daily, limits.monthly) // 100
+        synthetic = opening is None
         if opening is None:
-            self._monthly = Counter(
-                {
-                    rider: 100 * _bucket(f"{seed}/{at:%Y-%m}/{rider}", upper + 1)
-                    for rider in set(self._riders.values())
-                }
+            # 독립일은 전날까지의 월 집행액을 경과일에 비례해 가정한다.
+            spent = (
+                (limits.city_monthly or 0)
+                * (at.day - 1)
+                // monthrange(at.year, at.month)[1]
             )
-            self._daily = Counter()
-            self._paid = {}
-        else:
-            _check_time(opening.at)
-            if opening.at != at:
-                raise ValueError("지급 이력의 기준 시각이 실행 시작과 다릅니다.")
-            if (
-                opening.synthetic_riders is not None
-                and opening.synthetic_riders != self._synthetic
-            ):
-                raise ValueError("이전 실행과 합성 이용자 시드·인원 수가 다릅니다.")
-            self._monthly = Counter(opening.monthly)
-            self._daily = Counter(opening.daily)
-            self._paid = dict(opening.paid)
-            self._validate_opening()
-
-        self._city = self._daily.total()
-        if limits.city_daily is not None and self._city > limits.city_daily:
-            raise ValueError("초기 도시 지급액이 예산을 초과합니다.")
+            opening = MileageState(
+                at,
+                {
+                    rider: 100
+                    * _bucket(f"{seed}/{region}/{at:%Y-%m}/{rider}", upper + 1)
+                    for rider in set(self._riders.values())
+                },
+                city_spent=spent,
+            )
+        _check_time(opening.at)
+        if opening.at != at or opening.region not in (None, region):
+            raise ValueError("원장 지역 또는 기준 시각이 다릅니다.")
+        if opening.limits is not None and opening.limits != limits:
+            raise ValueError("지급 이력의 한도 설정이 다릅니다.")
+        if (
+            opening.synthetic_riders is not None
+            and opening.synthetic_riders != self._synthetic
+        ):
+            raise ValueError("이전 실행과 합성 이용자 시드·인원 수가 다릅니다.")
+        self._monthly = Counter(opening.monthly)
+        self._daily = Counter(opening.daily)
+        self._paid = dict(opening.paid)
+        self._city = opening.city_spent
+        self._potential = opening.city_potential
+        self._pending = dict(opening.pending)
+        self._finished = set(opening.finished)
+        self._history = {k: Counter(v) for k, v in opening.history.items()}
+        self._validate_opening()
+        self._missing_departures = 0
+        self._normal_returns = 0
         self.assumptions = {
             "limits": asdict(limits),
+            "region": region,
             "riders": "synthetic_hash" if rider_ids is None else "provided",
             "pool_size": pool_size if rider_ids is None else None,
-            "seed": seed if rider_ids is None or opening is None else None,
-            "history": "synthetic_uniform_100" if opening is None else "restored",
-            "synthetic_max": upper * 100 if opening is None else None,
+            "seed": seed if rider_ids is None or synthetic else None,
+            "history": "synthetic_uniform_100" if synthetic else "restored",
+            "synthetic_max": upper * 100 if synthetic else None,
             "opening_monthly_histogram": dict(
                 sorted(
                     Counter(
@@ -183,10 +286,19 @@ class MileageLedger:
                     ).items()
                 )
             ),
-            "opening_city_daily": self._city,
+            "opening_city_monthly": self._city,
+            "opening_city_source": "elapsed_days" if synthetic else "provided",
+            "eligibility": "normal_member_on_time_assumed",
         }
 
-    def _validate_opening(self) -> None:
+    def _validate_opening(self):
+        _count(self._city)
+        _count(self._potential)
+        if (
+            self.limits.city_monthly is not None
+            and self._city > self.limits.city_monthly
+        ):
+            raise ValueError("초기 월 집행액이 예산을 초과합니다.")
         for rider in self._monthly.keys() | self._daily.keys():
             _identifier(rider)
             _count(self._monthly[rider])
@@ -196,103 +308,301 @@ class MileageLedger:
                 or self._monthly[rider] > self.limits.monthly
             ):
                 raise ValueError("개인별 초기 누적액을 확인하세요.")
+        for period, counts in self._history.items():
+            for amount in counts.values():
+                _count(amount)
+                if amount > (
+                    self.limits.daily if len(period) == 10 else self.limits.monthly
+                ):
+                    raise ValueError("과거 개인별 누적액을 확인하세요.")
+        for key in self._finished:
+            _identifier(key)
         owners = dict(self._riders)
         totals = Counter()
-        for (trip_id, kind), (rider, amount) in self._paid.items():
-            _identifier(trip_id)
+        for (key, kind), (rider, amount) in self._paid.items():
+            _identifier(key)
             _identifier(rider)
             _count(amount)
-            totals[trip_id] += amount
+            totals[key] += amount
             if (
-                kind is not EventKind.RENTAL
-                and kind is not EventKind.RETURN
-                or owners.setdefault(trip_id, rider) != rider
+                kind not in (EventKind.RENTAL, EventKind.RETURN)
+                or owners.setdefault(key, rider) != rider
+                or key not in self._finished
                 or not 0 < amount <= self.limits.per_event
-                or totals[trip_id] > self.limits.per_trip
+                or totals[key] > self.limits.per_trip
             ):
                 raise ValueError("기존 거래의 이용자·방향·승인액을 확인하세요.")
+        for key, c in self._pending.items():
+            _identifier(key)
+            _identifier(c.rider)
+            if c.returned:
+                returned = c.returned.at.date().isoformat()
+                today = self.at.date().isoformat()
+                for width in (10, 7):
+                    if (
+                        returned[:width] != today[:width]
+                        and returned[:width] not in self._history
+                    ):
+                        raise ValueError(
+                            "이월 반납의 기존 개인 한도 이력이 누락됐습니다."
+                        )
+            if (
+                key in self._finished
+                or self._riders.setdefault(key, c.rider) != c.rider
+                or c.rental.at > self.at
+                or c.status not in RETURN_STATUSES
+                or (c.returned is None and c.status != "normal")
+                or c.returned
+                and not c.rental.at <= c.returned.at <= self.at
+                or any(
+                    t and self.limits.safe(t.points) != t.points
+                    for t in (c.rental, c.returned)
+                )
+            ):
+                raise ValueError("이월 중인 운행 정보를 확인하세요.")
 
     def advance(self, at: datetime) -> None:
         _check_time(at)
         if at < self.at:
             raise ValueError("지급 시각을 거꾸로 이동할 수 없습니다.")
         if at.date() != self.at.date():
-            self._daily.clear()
-            self._city = 0
+            # 미결 반납에 필요한 과거 한도만 보관한다. 대여만 한 운행은 반납일에 귀속된다.
+            needed = {
+                c.returned.at.date() for c in self._pending.values() if c.returned
+            }
+            if self.at.date() in needed:
+                self._history[self.at.date().isoformat()] = self._daily
+            self._daily = Counter()
             if (at.year, at.month) != (self.at.year, self.at.month):
-                self._monthly.clear()
+                if any(
+                    (d.year, d.month) == (self.at.year, self.at.month) for d in needed
+                ):
+                    self._history[self.at.strftime("%Y-%m")] = self._monthly
+                self._monthly = Counter()
+                self._city = self._potential = 0
         self.at = at
 
     @property
     def budget(self) -> CityBudget | None:
-        limit = self.limits.city_daily
+        limit = self.limits.city_monthly
         if limit is None:
             return None
-        return CityBudget(limit, limit - self._city, self.limits.partial)
+        return CityBudget(limit, limit - self._city)
+
+    @property
+    def counts(self) -> dict[str, int]:
+        """현재 실행에서 가정한 반납 건수와 마감 시점 미결 건수를 구분한다."""
+        return {
+            "normal_returns": self._normal_returns,
+            "missing_departure_terms": self._missing_departures,
+            "unsettled_trips": len(self._pending),
+        }
 
     def input_digest(self) -> str:
         """개인별 매핑과 시작 잔액은 파일에 쓰지 않고 재개 조건에만 포함한다."""
-        h = sha256(repr(self._synthetic).encode())
-        for table in (self._riders, self._daily, self._monthly, self._paid):
-            h.update(
-                repr(sorted(table.items(), key=lambda item: repr(item[0]))).encode()
-            )
+        import json
+
+        state = self.snapshot().to_dict()
+        state["paid"].sort()
+        h = sha256(json.dumps(state, sort_keys=True).encode())
+        h.update(repr(sorted(self._riders.items())).encode())
         return h.hexdigest()
 
     def snapshot(self) -> MileageState:
         return MileageState(
             self.at,
-            MappingProxyType(dict(self._monthly)),
-            MappingProxyType(dict(self._daily)),
-            MappingProxyType(self._paid.copy()),
+            dict(self._monthly),
+            dict(self._daily),
+            self._paid.copy(),
             self._synthetic,
+            self._city,
+            self._potential,
+            self._pending.copy(),
+            frozenset(self._finished),
+            {k: dict(v) for k, v in self._history.items()},
+            self.region,
+            self.limits,
         )
-
-    def _amount(self, trip_id: str, kind: EventKind, requested: int) -> tuple[int, str]:
-        if (trip_id, kind) in self._paid:
-            return 0, "duplicate"
-        rider = self._riders[trip_id]
-        other = EventKind.RETURN if kind is EventKind.RENTAL else EventKind.RENTAL
-        _, previous = self._paid.get((trip_id, other), (rider, 0))
-        limits = self.limits
-        remaining = {
-            "event": limits.per_event,
-            "trip": limits.per_trip - previous,
-            "daily": limits.daily - self._daily[rider],
-            "monthly": limits.monthly - self._monthly[rider],
-        }
-        if limits.city_daily is not None:
-            remaining["city_daily"] = limits.city_daily - self._city
-        reason = min(remaining, key=remaining.get)
-        if remaining[reason] >= requested:
-            return requested, "approved"
-        return (remaining[reason] if limits.partial else 0), reason
 
     def quote(
         self, trip_id: str, kind: EventKind, station: str, at: datetime, nominal: int
     ) -> int:
-        """표시 시점에는 한도를 차감하지 않는다."""
+        """표시에는 배정 및 잔액만 적용한다. 개인 한도 인지 비교는 따로 켠다."""
         self.advance(at)
-        return self._amount(trip_id, kind, nominal)[0]
-
-    def settle(self, event: EventResult, requested: int) -> Payment | None:
-        """실제 성공한 시민 거래에 대해서만 현재 정책 금액을 심사한다."""
-        _count(requested)
-        if (
-            not requested
-            or event.kind is EventKind.TRUCK
-            or event.outcome is not Outcome.APPLIED
-        ):
-            return None
-        self.advance(event.at)
-        key, kind = event.event_id, event.kind
-        rider = self._riders[key]
-        amount, reason = self._amount(key, kind, requested)
-        if amount:
-            self._paid[key, kind] = rider, amount
-            self._daily[rider] += amount
-            self._monthly[rider] += amount
-            self._city += amount
-        return Payment(
-            event.at, key, kind, event.station_no, rider, requested, amount, reason
+        amount = self.limits.safe(nominal)
+        if self.limits.allocation_pending or self._insufficient(amount):
+            return 0
+        if not self.limits.show_available:
+            return amount
+        rider = self._riders[trip_id]
+        start = self._pending.get(trip_id)
+        previous = (
+            start.rental.points
+            if start and start.rental.operating and kind is EventKind.RETURN
+            else 0
         )
+        return max(
+            0,
+            min(
+                amount,
+                self.limits.per_trip - previous,
+                self.limits.daily - self._daily[rider] - previous,
+                self.limits.monthly - self._monthly[rider] - previous,
+            ),
+        )
+
+    def _insufficient(self, amount):
+        budget = self.limits.city_monthly
+        return budget is not None and budget - self._city < amount
+
+    def settle(
+        self,
+        event: EventResult,
+        requested: float | None,
+        *,
+        start: datetime | None = None,
+        origin: str | None = None,
+        operating: bool | None = True,
+        status: str = "normal",
+        processed_at: datetime | None = None,
+    ) -> tuple[Payment, ...]:
+        """거래 성공 시점의 방향별 조건을 저장한다. 재시도 실패와 중복 종료는 무시한다."""
+        if event.kind is EventKind.TRUCK or event.outcome is not Outcome.APPLIED:
+            return ()
+        key = event.event_id
+        claim = self._pending.get(key)
+        if (
+            key in self._finished
+            or claim
+            and (event.kind is EventKind.RENTAL or claim.returned)
+        ):
+            return ()
+        if status not in RETURN_STATUSES:
+            raise ValueError("종료 사유를 확인하세요.")
+        route = "retry" if event.retry else "diverted" if event.diverted else "original"
+        terms = Terms(
+            event.at, event.station_no, self.limits.safe(requested), operating, route
+        )
+        if event.kind is EventKind.RENTAL:
+            self.advance(event.at)
+            self._pending[key] = Claim(self._riders[key], terms)
+            return ()
+        if not claim:
+            # 원장이 없는 이월·외부 유입은 출발 시각만 알려져 있다. 대여액을 소급하지 않는다.
+            if start is None or origin is None:
+                raise ValueError(
+                    "반납 심사에 대여 이력 또는 이월 출발 시각이 필요합니다."
+                )
+            claim = Claim(self._riders[key], Terms(start, origin, 0))
+        processed_at = processed_at or event.at
+        _check_time(processed_at)
+        if not claim.rental.at <= event.at <= processed_at:
+            raise ValueError("대여·반납·처리 시각을 확인하세요.")
+        self.advance(event.at)
+        self._missing_departures += int(key not in self._pending)
+        self._normal_returns += int(status == "normal")
+        self._pending[key] = replace(claim, returned=terms, status=status)
+        self.advance(processed_at)
+        return self._review(key)
+
+    def resolve(
+        self,
+        key: str,
+        at: datetime,
+        *,
+        operating: tuple[bool, bool] | None = None,
+        correct_theft: bool = False,
+    ) -> tuple[Payment, ...]:
+        """운영 이력 복구·월 배정 저장·도난 종료 정정 후 원 거래를 한 번만 재심사한다."""
+        claim = self._pending.get(key)
+        if not claim or not claim.returned:
+            return ()
+        self.advance(at)
+        if operating is not None:
+            rental, returned = claim.rental, claim.returned
+            if rental.operating is None:
+                rental = replace(rental, operating=operating[0])
+            if returned.operating is None:
+                returned = replace(returned, operating=operating[1])
+            claim = replace(claim, rental=rental, returned=returned)
+        if correct_theft and claim.status == "theft":
+            claim = replace(claim, status="normal")
+        self._pending[key] = claim
+        return self._review(key)
+
+    def allocate(self, at: datetime, points: int):
+        _count(points)
+        self.advance(at)
+        if not self.limits.allocation_pending or points < self._city:
+            raise ValueError("월 배정 대기 상태와 누적액을 확인하세요.")
+        self.limits = replace(
+            self.limits, city_monthly=points, allocation_pending=False
+        )
+
+    def _review(self, key):
+        claim = self._pending[key]
+        first, last = claim.rental, claim.returned
+        assert last is not None
+        if (
+            claim.status == "theft"
+            or self.limits.allocation_pending
+            or None in (first.operating, last.operating)
+        ):
+            return ()
+        reason = claim.status if claim.status != "normal" else None
+        if last.at - first.at < timedelta(minutes=5):
+            reason = "short_trip"
+        # 개인은 반납일 기준, 지자체는 처리월 기준이다.
+        date = last.at.date().isoformat()
+        today = self.at.date().isoformat()
+        daily = self._daily if date == today else self._history[date]
+        monthly = self._monthly if date[:7] == today[:7] else self._history[date[:7]]
+        rider = claim.rider
+        approved = potential = 0
+        payments = []
+        for kind, terms in ((EventKind.RENTAL, first), (EventKind.RETURN, last)):
+            amount = terms.points
+            if not amount:
+                continue
+            denied = reason or (None if terms.operating else "suspended")
+            eligible = 0 if denied else min(amount, self.limits.per_trip - potential)
+            potential += eligible
+            # 지자체는 감액 전 방향별 금액 전부를 감당해야 한다. 한도는 실제 적립분만 소진한다.
+            if denied or self._insufficient(amount):
+                award, why = 0, denied or "city_monthly"
+            else:
+                available = {
+                    "trip": self.limits.per_trip - approved,
+                    "daily": self.limits.daily - daily[rider],
+                    "monthly": self.limits.monthly - monthly[rider],
+                }
+                why = min(available, key=available.get)
+                award = min(amount, available[why])
+                if award == amount:
+                    why = "approved"
+            if award:
+                self._paid[key, kind] = rider, award
+                daily[rider] += award
+                monthly[rider] += award
+                self._city += award
+                approved += award
+            payments.append(
+                Payment(
+                    self.at,
+                    key,
+                    kind,
+                    terms.station_no,
+                    rider,
+                    amount,
+                    award,
+                    why,
+                    eligible,
+                    terms.at,
+                    last.at,
+                    terms.route,
+                )
+            )
+        self._potential += potential
+        self._finished.add(key)
+        del self._pending[key]
+        return tuple(payments)

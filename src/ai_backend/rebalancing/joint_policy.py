@@ -32,9 +32,6 @@ class ActionSpace(StrEnum):
         mask = np.repeat(city.active[:, None], self.width, axis=1)
         if self is ActionSpace.JOINT:
             mask[city.at_target] &= np.arange(self.width) % len(INTERVENTIONS) == 0
-        if city.max_mileage < 200:
-            # 지급 방향만 제한한다. 같은 지급액에 속하는 트럭 선택은 함께 처리한다.
-            mask &= np.array([a.mileage.points <= city.max_mileage for a in self.table])
         mask[:, 0] = True
         return mask.ravel()
 

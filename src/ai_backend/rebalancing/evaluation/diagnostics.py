@@ -42,7 +42,6 @@ class PolicyDiagnostics:
                 "remaining": step.closing_budget.remaining
                 if step.closing_budget
                 else None,
-                "can_offer": obs.budget.can_offer if obs.budget else None,
             }
         )
 

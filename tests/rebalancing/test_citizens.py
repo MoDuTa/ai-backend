@@ -353,7 +353,7 @@ def test_midnight_counts_same_first_request_once_even_with_free_retry(offer):
     assert following["citizens"]["rental"]["completed"] == int(offer)
     assert following["citizens"]["rental"]["walk_seconds"] == 15
     assert following["citizens"]["rental"]["opportunities"] == 0
-    assert following["mileage"]["approved_points"] == (100 if offer else 0)
+    assert following["mileage"]["approved_points"] == 0  # 실제 운행 1분으로 시간 미달
     assert following["rental_retry"]["attempts"] == int(not offer)
     assert following["first_return"]["attempts"] == 1
     assert following["reward"]["seoul"]["failures"] == 0

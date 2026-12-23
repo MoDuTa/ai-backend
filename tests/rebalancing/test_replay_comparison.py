@@ -97,7 +97,7 @@ def candidate(tmp_path, monkeypatch, monthly_inputs):
         "validation_dates": ["2025-03-01", "2025-03-02", "2025-03-03"],
         "reserved_test_dates": ["2025-04-01", "2025-04-02", "2025-04-03"],
         "by_citizen_seed": {"42": {}},
-        "daily_budget": 30000,
+        "monthly_budget": 30000,
         "policies": {"7": pair},
         "model_c": {
             "training_months": ["2025-01"],
@@ -112,7 +112,7 @@ def candidate(tmp_path, monkeypatch, monthly_inputs):
                     "rental_failure_rate",
                     "return_failure_rate",
                     "distance_m",
-                    "daily_budget",
+                    "monthly_budget",
                     "forecast_ready",
                 ),
                 True,
@@ -149,7 +149,7 @@ def _claim(trial):
     trial.claim(
         trial.days,
         trial.seeds,
-        entry["daily_budget"],
+        entry["monthly_budget"],
         entry["policies"],
         entry["model_c"],
         entry["code_sha256"],

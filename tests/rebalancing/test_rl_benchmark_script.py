@@ -63,7 +63,7 @@ def test_meter_preserves_boundary_order_bikes_and_payments(bench):
             initial,
             [
                 Trip("out", at, boundary, "A", "B"),
-                Trip("back", boundary, boundary + timedelta(minutes=1), "B", "A"),
+                Trip("back", boundary, boundary + timedelta(minutes=5), "B", "A"),
             ],
         )
         engine.schedule_completion(

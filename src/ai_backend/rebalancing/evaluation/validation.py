@@ -10,7 +10,7 @@ from uuid import uuid4
 import ortools
 
 from ..engine import CitizenResponse
-from ..engine.mileage import DEFAULT_DAILY_BUDGET, experiment_limits
+from ..engine.mileage import DEFAULT_MONTHLY_BUDGET, experiment_limits
 from ..experiment_settings import DEFAULT_EXPERIMENT, Experiment
 from ..policies import ForecastMileage, NoMileage
 from ..regions import SEOUL, get_region
@@ -33,7 +33,7 @@ class Settings:
     minutes: int
     seed: int = 42
     intercept: float | None = -1.5
-    budget: int = DEFAULT_DAILY_BUDGET
+    budget: int = DEFAULT_MONTHLY_BUDGET
     region: str = SEOUL
     experiment: Experiment = DEFAULT_EXPERIMENT
     purpose: str = DEVELOPMENT
@@ -64,7 +64,7 @@ class Settings:
             predictor,
             minutes,
             -1.5,
-            DEFAULT_DAILY_BUDGET,
+            DEFAULT_MONTHLY_BUDGET,
         )
         return (
             f"사용자 설정 ({self.preset} 기반)"

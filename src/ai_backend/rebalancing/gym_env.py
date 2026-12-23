@@ -66,6 +66,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self.experiment = experiment
         self._city: CityObservation | None = None
         self._engine: SimulationEngine | None = None
+        self.last_monthly_remaining: int | None = None
         n = len(layout.station_ids)
         width = len(STATION_COLUMNS) + len(CENTER_COLUMNS)
         # 재고 전망은 음수이거나 수용량을 초과할 수 있다. 관측기는 비유한 값을 거부한다.
@@ -173,7 +174,8 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             else city.joined()
         )
         info = self._info(city, blocked)
-        info["budget_remaining"] = (
+        # 월 잔액은 진행 화면에서만 읽는다. 정책에 전달되는 info에도 싣지 않는다.
+        self.last_monthly_remaining = (
             result.closing_budget.remaining if result.closing_budget else None
         )
         info["decision_active"] = int(current.active.sum())
@@ -194,3 +196,4 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def close(self) -> None:
         self._engine = self._city = None
+        self.last_monthly_remaining = None

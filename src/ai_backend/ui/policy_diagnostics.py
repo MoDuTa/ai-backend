@@ -33,7 +33,7 @@ def show_diagnostics(summary, budget):
             datetime.fromisoformat(at).strftime("%H:%M:%S") if at else "하루 동안 가능"
         )
         ui.label(
-            f"추가 지급 제안 중단 · {end}   |   일 예산 {budget['limit']:,}P · 마감 잔액 {budget['closing_remaining']:,}P"
+            f"시민 표시 중단 · {end}   |   {'월' if budget.get('period') == 'monthly' else '일'} 예산 {budget['limit']:,}P · 마감 잔액 {budget['closing_remaining']:,}P"
         )
     if not summary:
         ui.label("이전 검증에는 적용률 기록이 없습니다. 새 하루 검증에서 확인하세요.")

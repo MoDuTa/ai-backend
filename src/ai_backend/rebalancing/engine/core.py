@@ -165,6 +165,7 @@ class SimulationEngine:
         carry_in = tuple(carry_in)
         if mileage_limits is None:
             mileage_limits = MileageLimits()
+        response = response or CitizenResponse()
         self._ledger = MileageLedger(
             initial.at,
             (trip.trip_id for group in (self._queue.trips, carry_in) for trip in group),
@@ -172,9 +173,13 @@ class SimulationEngine:
             rider_ids=rider_ids,
             opening=mileage_opening,
             seed=mileage_seed,
+            region=response.region,
         )
-        response = response or CitizenResponse()
-        if mileage_limits.show_available:
+        if (
+            mileage_limits.show_available
+            or mileage_limits.city_monthly is not None
+            or mileage_limits.allocation_pending
+        ):
             if response.quote is not None:
                 raise ValueError(
                     "사용자 표시액 함수와 한도 반영 표시를 동시에 설정할 수 없습니다."
@@ -318,6 +323,10 @@ class SimulationEngine:
         return self._ledger.snapshot()
 
     @property
+    def mileage_counts(self) -> dict[str, int]:
+        return self._ledger.counts
+
+    @property
     def mileage_assumptions(self) -> dict:
         return self._ledger.assumptions.copy()
 
@@ -368,7 +377,6 @@ class SimulationEngine:
                 internal_120m=getattr(self._predictor, "internal_120m", False),
                 complete_routes=self._vehicles is not None
                 and (not window or at != self._first),
-                budget=window.budget if window else self.budget,
             )
             if window and at == self._first:
                 self._recover = full_plan and not self._observation.projections
@@ -456,12 +464,16 @@ class SimulationEngine:
             if result is None:
                 continue
             results.append(result)
-            # 원래 제안과 다른 시각·지점에서 성공해도 그때의 행동으로만 정산한다.
-            nominal = policy_points(plan.decision.actions.get(result.station_no), kind)
-            if nominal:
-                payment = self._ledger.settle(result, nominal)
-                if payment is not None:
-                    payments.append(payment)
+            if isinstance(event, Trip):
+                # 0P 거래도 기록해야 이후 반납 때 대여 조건을 확정할 수 있다.
+                nominal = policy_points(
+                    plan.decision.actions.get(result.station_no), kind
+                )
+                payments.extend(
+                    self._ledger.settle(
+                        result, nominal, start=event.start, origin=event.origin
+                    )
+                )
             if isinstance(event, TruckCompletion):
                 if result.outcome is Outcome.APPLIED:
                     completed.append(event.task)
@@ -519,7 +531,7 @@ class SimulationEngine:
         if vehicles is None:
             if self._window:
                 yield from self._queue.before(cutoff)
-                self._window.capture(interval, stop, self.budget)
+                self._window.capture(interval, stop)
             yield from self._queue.before(stop)
             return
         start = self.snapshot.at
@@ -535,14 +547,13 @@ class SimulationEngine:
             vehicles.finish(interval)
             distance.update(vehicles.step_distance_m)
             if end == cutoff:
-                self._window.capture(interval, stop, self.budget)
+                self._window.capture(interval, stop)
             elif end != stop:
                 observation = PolicyInput(
                     interval.dispatch_state(),
                     {},
                     plans[0].decision.observation.ranges,
                     complete_routes=True,
-                    budget=self.budget,
                 )
                 decision = PolicyDecision(observation, {})
                 by_center = vehicles.dispatch(decision, checked_at=end)

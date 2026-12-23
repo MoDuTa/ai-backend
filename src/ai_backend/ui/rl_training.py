@@ -282,7 +282,7 @@ def _train(drive, request, report, stop, store):
                     bool(r and r.startswith("missing_")) for r in city.inactive_reason
                 ),
                 reward=result[1] if collected > saved_steps else None,
-                remaining=result[4]["budget_remaining"],
+                remaining=self.last_monthly_remaining,
                 rss_bytes=process.memory_info().rss,
                 steps_per_second=(collected - request.completed)
                 / max(1e-6, perf_counter() - started)

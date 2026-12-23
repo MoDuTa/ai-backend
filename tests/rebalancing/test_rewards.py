@@ -8,7 +8,6 @@ import pytest
 from ai_backend.rebalancing.adapters.seoul import SeoulDay
 from ai_backend.rebalancing.contracts import (
     CenterState,
-    CityBudget,
     Demand,
     InventoryRange,
     Mileage,
@@ -21,6 +20,7 @@ from ai_backend.rebalancing.contracts import (
 )
 from ai_backend.rebalancing.engine import (
     CitizenResponse,
+    MileageLimits,
     MileageState,
     ReturnOption,
     RewardTerms,
@@ -122,32 +122,29 @@ def test_rule_uses_30m_only_and_excludes_unavailable(stock, expected):
     assert not ForecastMileage().decide(missing.observe())
 
 
-@pytest.mark.parametrize(
-    "remaining,expected",
-    [(99, Mileage.NONE), (150, Mileage.RETURN_100), (200, Mileage.RETURN_200)],
-)
-def test_rule_uses_affordable_offer_for_depletion(remaining, expected):
+@pytest.mark.parametrize("remaining", [0, 99, 150, 200])
+def test_rule_depletion_ignores_private_balance(remaining):
     obs = SimulationEngine(
         CITY,
         [],
+        mileage_limits=MileageLimits(city_monthly=remaining),
         predictor=FixedDemandPredictor(StationForecast(Demand(5, 0), ZERO, ZERO)),
     ).observe()
     assert obs.projections["A"].after_30m == -4
-    limited = replace(obs, budget=CityBudget(200, remaining))
-    assert ForecastMileage().decide(limited)["A"] == StationAction(expected)
+    assert ForecastMileage().decide(obs)["A"] == StationAction(Mileage.RETURN_200)
 
 
 def test_cross_center_charges_each_station_until_actual_event_time():
     engine = SimulationEngine(
         CITY,
-        [RIDE],
+        [replace(RIDE, end=AT + 7 * M)],
         operating_ranges=lambda _: {"A": BOUNDS, "B": BOUNDS},
         mileage_opening=MileageState(AT, {}),
     )
     reward = engine.step({"A": RENT, "B": RETURN}).reward
     assert reward.by_center["west"] == RewardTerms(0, 8, 100, 0, 0, 10)
-    assert reward.by_center["east"] == RewardTerms(0, 6, 100, 0, 0, 10)
-    assert reward.seoul == RewardTerms(0, 14, 200, 0, 0, 20)
+    assert reward.by_center["east"] == RewardTerms(0, 7, 100, 0, 0, 10)
+    assert reward.seoul == RewardTerms(0, 15, 200, 0, 0, 20)
     assert sum(t.score() for t in reward.by_center.values()) == pytest.approx(
         reward.seoul.score()
     )
@@ -199,7 +196,7 @@ def test_fixed_joint_action_protects_work_and_charges_only_completed_events():
     )
     engine = SimulationEngine(
         city,
-        [replace(RIDE, origin="B", destination="A")],
+        [replace(RIDE, origin="B", destination="A", end=AT + 7 * M)],
         operating_ranges=lambda _: {"A": InventoryRange(5, 10, 15)},
         mileage_opening=MileageState(AT, {}),
     )
@@ -246,7 +243,7 @@ def test_a_to_d_reuse_inputs_with_injected_predictor(first, points):
         "2024-12",
         NetworkSnapshot(AT, stations),
         {"A": (37.5, 127), "B": (37.6, 127)},
-        (RIDE,),
+        (replace(RIDE, end=AT + 7 * M),),
         (),
         frozenset(),
         {},

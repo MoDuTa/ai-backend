@@ -102,14 +102,12 @@ class CutoffWindow:
             lead_minutes=2,
         )
         self.tail = {key: usage(key, 6) for key in initial.by_station}
-        self.budget = None
 
-    def capture(self, interval, stop, budget):
-        """큐가 stop−2분을 넘기 전에 재고·센터·실적·예산을 함께 고정한다."""
+    def capture(self, interval, stop):
+        """큐가 stop−2분을 넘기 전에 재고·센터·실적을 함께 고정한다."""
         self.snapshot = interval.finish(stop, previous=self.snapshot, prefix=self.tail)
         if self._late:
             self._apply_received(stop - LEAD)
-        self.budget = budget
         self._rentals = interval.rentals.copy()
         self._returns = interval.returns.copy()
 
