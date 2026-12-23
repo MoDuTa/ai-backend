@@ -8,9 +8,9 @@ from datetime import date
 from pathlib import Path
 from statistics import mean
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import duckdb
-import lightgbm as lgb
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -44,6 +44,9 @@ from ai_backend.training.monthly_checkpoint import (
     stage_inventory_inputs,
 )
 from ai_backend.training.prediction_horizons import DEFAULT_HORIZON, PredictionHorizon
+
+if TYPE_CHECKING:
+    import lightgbm as lgb
 
 FLOW_TARGETS = (*TARGETS, "rental_0_60", "return_0_60")
 METRICS = (*FLOW_TARGETS, "inventory_60")
@@ -130,7 +133,7 @@ def lightgbm_scoring(
     fields: str,
     joins: str,
     count: int,
-    models: dict[str, lgb.Booster],
+    models: dict[str, "lgb.Booster"],
     threads: int,
     *,
     tree_limit: int = 0,
@@ -354,7 +357,7 @@ def score_inventory(
 
 
 def cache_predictions(
-    db, folder: Path, original: Path, staged: Path | None, load, targets
+    db, folder: Path, original: Path, staged: Path | None, load, targets, *, flow_only=False
 ):
     """한 달의 키·정답·변환된 피처를 고정해 모델별 결과를 같은 행 순서로 합친다."""
     source = folder / "input.parquet"
@@ -365,16 +368,20 @@ def cache_predictions(
     for index, target in enumerate(targets):
         scoring = load(target)
         if not index:
-            projection = "".join(f"y.{key}, " for key in labels)
+            # 재고는 정답이 없는 정각도 필요하다. 수요만 채점할 때는 기간 경계를
+            # 적용한 결합본에 피처와 유효한 정답이 이미 함께 들어 있다.
+            inputs = staged if flow_only and staged is not None else original
+            alias = "x" if flow_only else "y"
+            projection = "".join(f"{alias}.{key}, " for key in labels)
             join = ""
-            params = [str(original)]
-            if staged is not None:
+            params = [str(inputs)]
+            if staged is not None and not flow_only:
                 join = "LEFT JOIN read_parquet(?) y ON x.station_no=y.station_no AND x.prediction_at_kst=y.prediction_at_kst"
                 params.append(str(staged))
             db.sql(
                 f"""
                 SELECT x.station_no AS _station, x.prediction_at_kst AS _time,
-                       {projection}{_rack_count(original)} AS _capacity, {scoring.fields}
+                       {projection}{_rack_count(inputs)} AS _capacity, {scoring.fields}
                 FROM read_parquet(?) x {join} {scoring.joins}
                 """,
                 params=params,
@@ -385,6 +392,7 @@ def cache_predictions(
                 batch_size=feature_batch_rows(scoring.count), columns=columns
             ):
                 nonnegative_estimates(scoring, batch)[target].tofile(output)
+                del batch
         del scoring
 
     with ExitStack() as stack:
@@ -416,6 +424,8 @@ def cache_predictions(
     # 각 타깃의 원시 배열을 바로 해제해 다음 모델과 디스크를 중복 사용하지 않는다.
     for target in targets:
         (folder / target).unlink()
+    if staged is not None:
+        source.unlink()
 
     def cached(batch):
         return {target: batch.column(i).to_numpy() for i, target in enumerate(targets)}
@@ -555,7 +565,8 @@ def evaluate_months(
             if callable(features):
                 folder = cache.enter_context(TemporaryDirectory(dir=scratch_root()))
                 flow_file, month_features = cache_predictions(
-                    db, Path(folder), stock_file, flow_file, features, horizon.targets
+                    db, Path(folder), stock_file, flow_file, features, horizon.targets,
+                    flow_only=not durations,
                 )
                 stock_file = flow_file
             scores = score_flows(db, str(flow_file), month_features, horizon)
