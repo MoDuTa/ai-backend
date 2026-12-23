@@ -72,11 +72,17 @@ def _receipt_extended(inputs: MonthInputs, paths: tuple[Path, ...], prior: objec
     return scope is not None and last < scope["last_month"] and prior.get("sha256") == scope["sha256"]
 
 
+def _verification_snapshot(folder: Path, manifest: dict, policy: str | None):
+    # 기록 정책은 조회 도중 추정 정답만 추가돼도 같은 학습 입력을 사용한다.
+    recorded = policy is None or policy == target_bundle.policies(manifest.get("region"))[0]
+    return unified.read_coverage_snapshot(folder, manifest, refresh=recorded)
+
+
 def verified_dataset_id(folder: Path, manifest: dict, policy=None) -> str:
     """정책 검사를 마친 월과 구버전 게시 재시도에서 동일하게 파일 무결성을 확인한다."""
     month = folder.name
     if manifest.get("unified_schema") or folder.parent.name.startswith(unified.PREFIX):
-        coverage = unified.read_coverage(folder, manifest)
+        manifest, coverage = _verification_snapshot(folder, manifest, policy)
         if target_bundle.is_bundle(manifest):
             target_bundle.check_bundle(manifest, coverage, folder)
             unified.validate_fields(folder / "features.parquet", manifest["unified_schema"])
@@ -411,7 +417,7 @@ class MonthlyPipeline:
                     )
 
                     recover_local_quality(folder, manifest)
-                unified.read_coverage(folder, manifest)
+                manifest, _ = _verification_snapshot(folder, manifest, self.selected_policy)
             if self.unified_revision and target_bundle.is_bundle(manifest) and not manifest["target_files"][target_bundle.ESTIMATED]["ready"]:
                 from ai_backend.features.bundle_generation import estimate_inputs
                 paths, reason = estimate_inputs(self.drive, self._inputs(month, manifest))

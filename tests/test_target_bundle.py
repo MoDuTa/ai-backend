@@ -40,10 +40,13 @@ def fixed_files(roots):
 def append_and_check(plan, month, extra, prepare):
     from shutil import copytree
 
+    from ai_backend.flows.monthly_pipeline import verified_dataset_id
+
     plan.generate(month)
     before = plan.verify(month)
     roots = (plan.folder(month), plan.publish(month, before))
     pinned = fixed_files(roots)
+    old = json.loads((roots[1] / "manifest.json").read_bytes())
     recorded_pc = replace(plan, datasets=plan.datasets.parent / "recorded")
     copytree(roots[0], recorded_pc.folder(month))
     assert all(not (p / bundle.ESTIMATED).exists() for p in roots)
@@ -58,6 +61,11 @@ def append_and_check(plan, month, extra, prepare):
     assert recorded_pc.publish(month, recorded_pc.verify(month)) == shared
     assert snapshot == {p: (checksum(p), p.stat().st_mtime_ns) for p in shared.iterdir()}
     assert not (recorded_pc.folder(month) / bundle.ESTIMATED).exists()
+    # 검증이 명세를 읽은 직후 다른 PC에서 보완을 완료하고 백업을 정리했다.
+    assert verified_dataset_id(shared, old, plan.selected_policy) == before
+    with pytest.raises(ValueError, match="품질표"):
+        verified_dataset_id(shared, old, extra.selected_policy)
+    assert not old["target_files"][bundle.ESTIMATED]["ready"]
     assert fixed_files(roots) == pinned
     assert before == plan.verify(month)
     for p in roots:
@@ -107,6 +115,7 @@ def test_daejeon_append(monthly):
 
 def test_period_refreshes_only_the_same_recorded_bundle(tmp_path, monkeypatch):
     from ai_backend.features.unified import read_coverage, read_coverage_snapshot
+    from ai_backend.flows import monthly_pipeline
     from ai_backend.training import feature_coverage
 
     plan = seoul_plan(tmp_path)
@@ -130,6 +139,12 @@ def test_period_refreshes_only_the_same_recorded_bundle(tmp_path, monkeypatch):
     monkeypatch.setattr(feature_coverage, "read_report", stale_once)
     report = period_report(folder.parent, (training,), (validation,), "T02")
     assert report.datasets[training] == extra.verify(training)
+    monkeypatch.setattr(monthly_pipeline, "read_report", stale_once)
+    assert plan.verify(training) == old["dataset_id"]
+    assert plan.generate(training, reuse=True) is None
+    for changes in ({"feature_id": "0" * 64}, {"local_only": True}):
+        with pytest.raises(ValueError, match="품질표"):
+            monthly_pipeline.verified_dataset_id(folder, {**old, **changes}, "T01")
     assert old["available_policies"] == ["T01"]
     with pytest.raises(ValueError, match="품질표"):
         read_coverage(folder, old)
