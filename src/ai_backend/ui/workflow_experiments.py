@@ -8,6 +8,7 @@ from nicegui import run, ui
 
 from ai_backend.features.regions import DAEJEON
 from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
+from ai_backend.ui.rl_compatibility import preview
 from ai_backend.flows.feature_experiments import (
     enqueue_feature_experiments,
     plan_feature_experiments,
@@ -250,6 +251,12 @@ class ExperimentForm:
                         ui.label(
                             self.labels(form[0].features if groups is None else groups)
                         ).classes("subtle break-all")
+                        request = plan.spec.request
+                        ui.label(preview(
+                            request.region, request.max_minutes,
+                            request.features if groups is None else groups,
+                            request.end, self.defaults | self.picker.labels,
+                        )).classes("subtle break-words")
             self.panel.set_visibility(True)
         except (ValueError, OSError, RuntimeError) as exc:
             if revision == self.revision and not self.message.is_deleted:
