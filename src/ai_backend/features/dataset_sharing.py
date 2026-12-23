@@ -20,8 +20,10 @@ DATASET_FILES = ("features.parquet", "targets.parquet", "manifest.json")
 QUALITY_FILE = "quality.json"
 
 
-def _recorded_copy_matches(destination: Path, manifest: dict, quality: dict) -> bool:
-    """다른 PC에서 추정 정답을 보완했어도 같은 기록본은 다시 쓰지 않는다."""
+def _recorded_copy_matches(
+    destination: Path, manifest: dict, quality: dict, *, recorded_policy: bool
+) -> bool:
+    """기록 정책은 추정 정답의 준비 상태와 누락 사유에 관계없이 같은 기록본을 읽는다."""
     store = FileStore(destination.parent)
     path = store.checked(destination / "manifest.json")
     for name in ("features.parquet", target_bundle.RECORDED, target_bundle.ESTIMATED, QUALITY_FILE):
@@ -30,12 +32,14 @@ def _recorded_copy_matches(destination: Path, manifest: dict, quality: dict) -> 
     if not isinstance(existing, dict) or existing.get("month") != destination.name:
         raise ValueError("공유 학습셋 명세 형식이 잘못됐습니다.")
     current, report = unified.read_coverage_snapshot(destination, existing)
-    if current != manifest and not (
-        target_bundle.same_recorded_version(manifest, current)
-        and target_bundle.ESTIMATED in target_bundle.names(current)
+    if recorded_policy:
+        matches = target_bundle.same_recorded_version(manifest, current)
+    else:
+        # 기록본만 수동 게시할 때는 같은 명세 또는 추정 정답만 추가된 공유본을 허용한다.
+        matches = current == manifest or target_bundle.is_estimate_append(manifest, current)
+    if not matches or (
+        target_bundle.recorded_quality(report) != target_bundle.recorded_quality(quality)
     ):
-        return False
-    if target_bundle.recorded_quality(report) != target_bundle.recorded_quality(quality):
         return False
     target_bundle.check_bundle(current, report, destination)
     check_dataset(destination, current)
@@ -143,13 +147,13 @@ def publish_monthly_dataset(
     if destination == folder.resolve():
         return destination
 
+    recorded_policy = policy is not None and selected["target_file"] == target_bundle.RECORDED
+
     def check_existing() -> None:
-        # 정책을 지정하지 않은 전체 게시에서는 로컬의 추정 정답도 일치해야 한다.
-        if bundle and (
-            target_bundle.ESTIMATED not in targets
-            or (policy is not None and selected["target_file"] == target_bundle.RECORDED)
-        ):
-            if _recorded_copy_matches(destination, manifest, quality):
+        if bundle and (recorded_policy or target_bundle.ESTIMATED not in targets):
+            if _recorded_copy_matches(
+                destination, manifest, quality, recorded_policy=recorded_policy
+            ):
                 return
         elif all(
             (destination / name).is_file() and checksum(destination / name) == digest

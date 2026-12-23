@@ -176,6 +176,71 @@ def test_private_month(monthly, tmp_path, monkeypatch, tune):
         assert len(study.trials) == 1
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_recorded_workflow_ignores_estimate_missing_reason(tmp_path, region, request):
+    import json
+
+    from test_target_bundle import seoul_plan
+    from test_unified import identity_inputs
+
+    import ai_backend.flows.training_pipeline as pipeline
+    from ai_backend.features.data_versions import checksum
+    from ai_backend.features.dataset_sharing import publish_monthly_dataset
+    from ai_backend.features.target_bundle import ESTIMATED
+    from ai_backend.preprocessing.rental_status import build_rental_status
+
+    if region == "seoul":
+        plan = seoul_plan(tmp_path)
+        month, valid = "2024-01", "2024-02"
+    else:
+        monthly_plan = request.getfixturevalue("monthly")
+        trips = identity_inputs(monthly_plan)
+        month, valid = "2025-06", "2025-07"
+        current = trips / f"{month}.parquet"
+        payload = current.read_bytes()
+        current.unlink()
+        (trips / "2025-05.parquet").unlink()
+        plan = replace(monthly_plan, station_identity=True, unified_revision=1)
+
+    plan.generate(month)
+    recorded = plan.verify(month)
+    shared = plan.publish(month, recorded)
+    before = {p: checksum(p) for p in shared.iterdir()}
+
+    # 일부 근거를 추가해도 여전히 추정 정답을 만들 수 없는 두 번째 PC다.
+    if region == "seoul":
+        build_rental_status(plan.drive, month)
+    else:
+        current.write_bytes(payload)
+    peer = replace(plan, datasets=tmp_path / "peer")
+    config = replace(
+        request_for(tmp_path),
+        region=region,
+        datasets=str(peer.datasets),
+        training=(month,),
+        start=valid,
+        end=valid,
+        unified_revision=1,
+        target_policy=peer.target_policy,
+        station_identity=peer.station_identity,
+    )
+    job = create_workflow(tmp_path / "jobs", config)
+    pipeline.generate_month.fn(job, config, month)
+    assert pipeline.verify_month.fn(job, config, month) == recorded
+
+    def reason(folder):
+        manifest = json.loads((folder / "manifest.json").read_bytes())
+        return manifest["target_files"][ESTIMATED]["reason"]
+
+    assert reason(shared) != reason(peer.folder(month))
+    pipeline.share_month.fn(job, config, month, recorded)
+    assert job.read()["steps"][f"share:{month}"]["status"] == "completed"
+    # 정책을 지정하지 않은 수동 게시는 전체 판본을 비교한다.
+    with pytest.raises(FileExistsError):
+        publish_monthly_dataset(peer.folder(month), peer.datasets, peer.drive, region=region)
+    assert {p: checksum(p) for p in shared.iterdir()} == before
+
+
 def test_repair_keeps_recorded_bundle_when_estimates_become_available(tmp_path):
     from test_target_bundle import fixed_files, seoul_plan
 
