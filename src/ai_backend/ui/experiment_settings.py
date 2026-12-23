@@ -22,8 +22,11 @@ LABELS = {
     "trucks_per_center": "센터별 트럭 수",
     "speed_kmh": "운행 속도 (km/h)",
     "service_seconds": "대당 상하차 (초)",
-    "failures": "이용 실패 (건)",
-    "imbalance_minutes": "재고 이탈 (분)",
+    "failures": "첫 실패 (건)",
+    "abandonments": "최종 포기 (건)",
+    "empty_minutes": "고갈 (개소·분)",
+    "excess_minutes": "과잉 (개소·분)",
+    "handling_minutes": "차량 상하차 (분)",
     "approved_points": "지급액 (P)",
     "distance_km": "차량 거리 (km)",
     "detour_minutes": "시민 우회 (분)",
@@ -81,7 +84,7 @@ class ExperimentPanel:
                             LABELS[key],
                             value=self.defaults[key],
                             min=1 if integer else 0,
-                            step=1 if integer else 0.001,
+                            step=1 if integer else 0.0001,
                         ).classes("w-36")
             ui.button("트럭·가중치 기본값 복원", on_click=self.reset).props(
                 "flat dense"

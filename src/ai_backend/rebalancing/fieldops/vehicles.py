@@ -123,6 +123,9 @@ class VehicleFleet:
             if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 raise ValueError("위도·경도 범위를 확인하세요.")
         self.step_distance_m: Counter[str] = Counter()
+        self.step_handling_seconds: Counter[str] = Counter()
+        # 5분 배차·2분 선행 관측은 보상 구간을 끊지 않는다.
+        self._partial_service: Counter[str] = Counter()
         self.new_assignments: tuple[TruckTask, ...] = ()
         self.dispatch_checks: tuple[DispatchCheck, ...] = ()
         self.metrics = Counter(
@@ -420,6 +423,7 @@ class VehicleFleet:
             self._record(t, at, "cancel", t.route[0].station_no, t.leg_m, t.route[0])
             t.leg_m = 0
             t.service_left = None
+            self._partial_service.pop(t.truck_id, None)
         t.route = route
 
     def _plan_center(
@@ -560,6 +564,7 @@ class VehicleFleet:
 
     def start(self, queue: EventQueue, at: datetime, stop: datetime):
         self.step_distance_m.clear()
+        self.step_handling_seconds.clear()
         self._queue = queue
         self._stop = stop
         for t in self.trucks.values():
@@ -619,6 +624,14 @@ class VehicleFleet:
             t.service_left = self.settings.service_seconds
         finish = arrival + timedelta(seconds=t.service_left)
         if finish >= self._stop:
+            # 진행분은 성공 또는 실제 10분 경계에서 한 번만 반영한다.
+            self._partial_service[t.truck_id] += int(
+                (self._stop - arrival).total_seconds()
+            )
+            if self._stop.minute % 10 == 0:
+                self.step_handling_seconds[t.center_id] += self._partial_service.pop(
+                    t.truck_id
+                )
             t.service_left = int((finish - self._stop).total_seconds())
             return
         self._queue.schedule(
@@ -643,7 +656,9 @@ class VehicleFleet:
             "delivery" if task.delivery else "pickup" if task.pickup else "damaged"
         )
         t.route = t.route[1:]
+        elapsed = self._partial_service.pop(t.truck_id, 0) + t.service_left
         if result.outcome is Outcome.APPLIED:
+            self.step_handling_seconds[t.center_id] += elapsed
             t.normal += task.pickup - task.delivery
             t.damaged += task.damaged
             self.metrics["damaged_collected"] += task.damaged
@@ -683,6 +698,7 @@ class VehicleFleet:
             t.leg_m = 0
             t.returning = False
         self._unloads.clear()
+        self.metrics["handling_seconds"] += self.step_handling_seconds.total()
         interval.pending = self.pending_work(self._stop)
 
     def pending_work(self, at: datetime) -> dict[str, PendingWork]:

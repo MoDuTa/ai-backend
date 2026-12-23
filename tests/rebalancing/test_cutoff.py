@@ -213,6 +213,7 @@ def test_routed_work_at_ninth_minute_is_still_pending_at_cutoff(midpoint):
     engine.step()
     result = engine.step()
     assert result.events[4].at == T + 19 * M
+    assert result.reward.seoul.handling_minutes == 9
     assert engine.snapshot.stations[0].inventory == 5
     seen = engine.observe().snapshot
     assert seen.stations[0].inventory == 6 and seen.stations[0].pending_pickup == 1

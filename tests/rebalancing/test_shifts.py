@@ -265,6 +265,8 @@ def test_overtime_on_one_vehicle_does_not_block_the_rest_of_the_center():
     after = engine.step()
     assert not after.new_assignments
     assert after.snapshot.by_station["A"].inventory == 15
+    assert before.reward.seoul.handling_minutes == 13
+    assert after.reward.seoul.handling_minutes == 1
     assert fleet.metrics["overtime_seconds"] == 60 and fleet.reports[0].kept_previous
 
 

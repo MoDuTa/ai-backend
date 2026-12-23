@@ -187,7 +187,8 @@ def test_resume_and_inference_match_uninterrupted(run, space, train, limit):
     assert manifest["local_only"] and manifest["spec"]["seed"] == 17
     assert manifest["normalization"]["mean"] == actual.mean.tolist()
     assert manifest["spec"]["inputs"]["days"][str(DAY)]["center_mapping_sha256"]
-    assert manifest["spec"]["rewards"]["failures"] == 5
+    assert manifest["spec"]["rewards"] == env.experiment.weights
+    assert manifest["spec"]["rewards"]["failures"] == 1
 
 
 def test_auto_falls_back_and_explicit_cuda_stops_before_collection(run, monkeypatch):

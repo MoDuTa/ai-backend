@@ -148,7 +148,7 @@ def test_dates_share_slots_holidays_and_masks_without_mutating_the_caller():
     assert info["blocked_actions"] == info["total_blocked_actions"] == 2
     assert info["seoul"]["approved_points"] == 0
     assert info["seoul"] == info["by_center"]["west"]
-    assert reward == -1 and info["bike_total"] == 11
+    assert reward == pytest.approx(-0.016) and info["bike_total"] == 11
     # 새 날짜에는 첫날의 차량·거래·정책 상태가 남지 않는다.
     obs, info = env.reset(options={"day": SECOND})
     assert info["total_blocked_actions"] == 0 and info["bike_total"] == 3
@@ -168,7 +168,7 @@ def test_reward_matches_direct_engine_and_early_truncation_keeps_next_state(
     assert truncated and not terminated and info["step"] == 1
     assert obs[0, 2] == 0 and obs[1, 2] == pytest.approx(11 / 20)
     assert info["seoul"]["approved_points"] == 100
-    assert reward == pytest.approx(-1.1)
+    assert reward == pytest.approx(-0.036)
     direct = build(FIRST, start["episode_seed"])
     city = encode_observation(direct.observe(), layout=LAYOUT)
     step = direct.step(space.decode(city, [action, 0, 0]))

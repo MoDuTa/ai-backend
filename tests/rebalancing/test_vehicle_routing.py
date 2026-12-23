@@ -96,12 +96,12 @@ def test_routed_day_scores_same_failure_with_selected_weights():
         missing_history_months=(),
     )
     for settings, expected in [
-        ({}, -5),
-        ({"experiment": Experiment(failures=10)}, -10),
+        ({}, -4.88),
+        ({"experiment": Experiment(failures=10)}, -13.88),
     ]:
         reward = routed_day(data, None, lambda _: None, **settings)["reward"]
         assert reward["seoul"]["failures"] == 1
-        assert reward["seoul"]["score"] == expected
+        assert reward["seoul"]["score"] == pytest.approx(expected)
 
 
 def test_midpoint_pickup_is_reported_in_step_and_day_totals():
@@ -356,11 +356,14 @@ def test_two_km_service_crosses_step_only_completed_units_change_stock():
     fleet.settings = Road()
     first = engine.step()
     assert len(first.completed_tasks) == 2 and truck.service_left == 48
+    assert first.reward.by_center["C01"].handling_minutes == pytest.approx(2.2)
     assert first.snapshot.by_station["101"].pending_delivery == 3
     second = engine.step({"101": NONE})
     assert "started" in second.dispatch_checks[0].override_reason
     assert len(second.completed_tasks) == 3 and not second.new_assignments
     assert second.events[-1].at == AT + timedelta(seconds=768)
+    assert second.reward.seoul.handling_minutes == pytest.approx(2.8)
+    assert fleet.metrics["handling_seconds"] == 300
     assert first.balance.total == second.balance.total == 7
 
 
@@ -461,6 +464,7 @@ def test_failed_pickup_cannot_use_other_trucks_load():
     assert result.events[5].outcome == Outcome.INSUFFICIENT_STOCK
     work = TruckWork.from_result(result)
     assert work.assigned_pickup == 5 and work.completed_pickup == 4
+    assert result.reward.seoul.handling_minutes == 4
     assert result.snapshot.by_station["101"].inventory == 2 and t.normal == 4
     assert fleet.metrics["blocked_units"] > 0 and result.balance.total == 7
 

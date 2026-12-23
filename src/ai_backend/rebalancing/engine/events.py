@@ -85,7 +85,7 @@ class EventResult:
     outcome: Outcome
     retry: bool = False
     diverted: bool = False  # 마일리지 제안을 수락하고 이동한 뒤의 첫 거래
-    carried_over: bool = False  # 전날 미완료로 이미 평가한 최초 우회 요청의 실제 도착
+    carried_over: bool = False  # 전날 미결 상태였던 첫 우회 요청의 실제 도착
     post_walk_m: float = 0.0  # 반납 완료 후 보행은 재고와 운행시간에 더하지 않는다.
 
 

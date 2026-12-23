@@ -317,8 +317,9 @@ def test_midnight_unfinished_walk_has_no_completed_transaction():
     assert rental["pending"] == rental["accepted"] == 1
     assert rental["completed"] == 0 and rental["detour_minutes"] == 1
     assert report["balance_error"] == 0 and not sim.in_transit
-    assert report["first_rental"]["outcomes"] == {"midnight_pending": 1}
-    assert report["reward"]["seoul"]["score"] == pytest.approx(-5.05)
+    assert report["first_rental"]["outcomes"] == {}
+    assert report["first_rental"]["pending"] == 1
+    assert report["reward"]["seoul"]["score"] == pytest.approx(-5.77)
 
 
 @pytest.mark.parametrize("offer", [False, True])
@@ -334,22 +335,25 @@ def test_midnight_counts_same_first_request_once_even_with_free_retry(offer):
     )
     report = run_day(sim, mock=False, include_stations=True)
     first = report["first_rental"]
-    assert first["attempts"] == first["failures"] == first["failure_rate"] == 1
-    assert first["outcomes"] == {("midnight_pending" if offer else "empty"): 1}
+    failed = int(not offer)
+    assert first["attempts"] == first["failures"] == failed
+    assert first["failure_rate"] == (None if offer else 1)
+    assert first["outcomes"] == ({} if offer else {"empty": 1})
     assert report["citizens"]["rental"]["pending"] == 1
     assert report["citizens"]["rental"]["completed"] == 0
-    assert report["reward"]["seoul"]["failures"] == 1
-    assert report["station_attempts"]["A"]["rental"] == 1
-    assert report["station_attempts"]["A"]["rental_failed"] == 1
-    assert report["reward"]["most_first_failures"] == [
-        {"station_no": "A", "failures": 1}
-    ]
+    assert report["reward"]["seoul"]["failures"] == failed
+    assert report["reward"]["seoul"]["abandonments"] == 0
+    assert report["station_attempts"]["A"].get("rental", 0) == failed
+    assert report["station_attempts"]["A"].get("rental_failed", 0) == failed
+    assert report["reward"]["most_first_failures"] == (
+        [] if offer else [{"station_no": "A", "failures": 1}]
+    )
     assert report["mileage"]["approved_points"] == 0
     assert report["balance_error"] == 0
 
-    # 다음 날 도착분의 거래와 반납은 처리하되 전날의 첫 대여는 다시 세지 않는다.
+    # 첫 시도와 무상 재시도를 실제 도착한 날에 구분한다.
     following = run_day(sim, mock=False)
-    assert following["first_rental"]["attempts"] == 0
+    assert following["first_rental"]["attempts"] == int(offer)
     assert following["citizens"]["rental"]["completed"] == int(offer)
     assert following["citizens"]["rental"]["walk_seconds"] == 15
     assert following["citizens"]["rental"]["opportunities"] == 0
@@ -372,11 +376,11 @@ def test_carried_over_rental_failing_on_arrival_is_not_penalized_twice():
     sim = SimulationEngine(
         city(), [walk, other], return_options=NEAR, response=YES, policy=Policy()
     )
-    assert run_day(sim, mock=False)["first_rental"]["failures"] == 1
+    assert run_day(sim, mock=False)["first_rental"]["failures"] == 0
     arrival = sim.step()
     assert arrival.events[1].carried_over
     assert arrival.events[1].outcome is Outcome.EMPTY
-    assert arrival.reward.seoul.failures == 0
+    assert arrival.reward.seoul.failures == arrival.reward.seoul.abandonments == 1
 
 
 @pytest.mark.parametrize(

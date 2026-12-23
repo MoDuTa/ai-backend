@@ -86,6 +86,20 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     assert list(recording.saved_options()[0]) == [first]
 
 
+def test_previous_reward_version_is_only_for_replay():
+    from ai_backend.rebalancing.version import REWARD_VERSION, execution_version
+
+    current = execution_version("seoul", "development", "average", "E")
+    old = {
+        **current,
+        "environment_version": "city-day-v7",
+        "reward_version": "city-interval-v2",
+    }
+    assert recording._event_version(current, old) == old
+    assert current["reward_version"] == REWARD_VERSION != old["reward_version"]
+    assert recording._event_version(current, current) == current
+
+
 def test_previous_policy_observation_is_replay_only(sample):
     from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
     from ai_backend.rebalancing.version import execution_version

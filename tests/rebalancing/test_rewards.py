@@ -48,7 +48,7 @@ RETURN = StationAction(Mileage.RETURN_100)
 
 
 @pytest.mark.parametrize("seconds", [24, 25])
-def test_return_at_midnight_is_charged_to_original_center_once(seconds):
+def test_midnight_return_is_scored_only_when_attempted(seconds):
     class Policy:
         def decide(self, observation):
             return {"A": RETURN}
@@ -65,17 +65,18 @@ def test_return_at_midnight_is_charged_to_original_center_once(seconds):
     steps = []
     report = run_day(engine, mock=False, on_step=steps.append, include_stations=True)
     pending = int(seconds == 24)  # 100m 주행에 24초. 자정 도착은 다음 날 처리한다.
-    assert report["first_return"]["attempts"] == 1
-    assert report["first_return"]["failures"] == pending
+    assert report["first_return"]["attempts"] == 1 - pending
+    assert report["first_return"]["pending"] == pending
+    assert report["first_return"]["failures"] == 0
     assert report["citizens"]["return"]["pending"] == pending
     assert report["citizens"]["return"]["completed"] == 1 - pending
-    assert report["station_attempts"]["B"]["return_failed"] == pending
-    assert steps[-1].reward.by_center["east"].failures == pending
+    assert report["station_attempts"]["B"].get("return_failed", 0) == 0
+    assert steps[-1].reward.by_center["east"].failures == 0
     assert steps[-1].reward.by_center["west"].failures == 0
-    assert steps[-1].reward.seoul.failures == pending
+    assert steps[-1].reward.seoul.failures == 0
     assert report["balance_error"] == 0
     following = run_day(engine, mock=False)
-    assert following["first_return"]["attempts"] == 0
+    assert following["first_return"]["attempts"] == pending
     assert following["citizens"]["return"]["completed"] == pending
     assert following["mileage"]["approved_points"] == 100 * pending
     assert following["reward"]["seoul"]["failures"] == 0
@@ -83,11 +84,25 @@ def test_return_at_midnight_is_charged_to_original_center_once(seconds):
 
 
 def test_reward_example_and_sensitivity():
-    terms = RewardTerms(1, 10, 200, 2, 4)
-    assert terms.score() == pytest.approx(-6.8)
-    assert terms.score(include_imbalance=False) == pytest.approx(-5.8)
-    assert terms.score(cost_scale=0.5) == pytest.approx(-6.4)
-    assert terms.score(cost_scale=2) == pytest.approx(-7.6)
+    terms = RewardTerms(
+        failures=120,
+        abandonments=30,
+        empty_minutes=1000,
+        excess_minutes=500,
+        approved_points=30000,
+        distance_km=40,
+        handling_minutes=120,
+        detour_minutes=400,
+    )
+    assert terms.score() == pytest.approx(-164.45)
+    assert terms.score(include_imbalance=False) == pytest.approx(-162.2)
+    assert terms.score(cost_scale=0.5) == pytest.approx(-160.35)
+    assert terms.score(cost_scale=2) == pytest.approx(-172.65)
+    assert RewardTerms(distance_km=5, handling_minutes=10).score() == -0.25
+    assert RewardTerms(
+        approved_points=1000, detour_minutes=10
+    ).score() == pytest.approx(-0.30)
+    assert RewardTerms(failures=1).score() == RewardTerms(approved_points=5000).score()
 
 
 @pytest.mark.parametrize(
@@ -142,9 +157,17 @@ def test_cross_center_charges_each_station_until_actual_event_time():
         mileage_opening=MileageState(AT, {}),
     )
     reward = engine.step({"A": RENT, "B": RETURN}).reward
-    assert reward.by_center["west"] == RewardTerms(0, 8, 100, 0, 0, 10)
-    assert reward.by_center["east"] == RewardTerms(0, 7, 100, 0, 0, 10)
-    assert reward.seoul == RewardTerms(0, 15, 200, 0, 0, 20)
+    for center, minutes in [("west", 8), ("east", 7)]:
+        assert reward.by_center[center] == RewardTerms(
+            empty_minutes=minutes,
+            approved_points=100,
+            empty_coverage_minutes=10,
+            excess_coverage_minutes=10,
+            imbalance_minutes=minutes,
+            covered_station_minutes=10,
+        )
+    assert reward.seoul == RewardTerms.total(reward.by_center.values())
+    assert reward.seoul.score() == pytest.approx(-0.07)
     assert sum(t.score() for t in reward.by_center.values()) == pytest.approx(
         reward.seoul.score()
     )
@@ -183,7 +206,12 @@ def test_failed_free_retry_and_failed_truck_do_not_add_failures_or_paid_walk():
     )
     result = engine.step()
     assert any(e.retry for e in result.events)
-    assert result.reward.seoul == RewardTerms(failures=1)
+    assert result.reward.seoul.failures == result.reward.seoul.abandonments == 1
+    assert result.reward.by_center["east"].abandonments == 1
+    assert result.reward.seoul.retry_minutes == 1.25
+    assert (
+        result.reward.seoul.detour_minutes == result.reward.seoul.handling_minutes == 0
+    )
     assert result.reward.by_center["east"].failures == 1
 
 
@@ -220,8 +248,132 @@ def test_fixed_joint_action_protects_work_and_charges_only_completed_events():
         )
     step = engine.step()
     assert step.snapshot.by_station["A"].inventory == 8
-    assert step.reward.seoul == RewardTerms(0, 3, 100, 0, 0, 10)
-    assert step.reward.seoul.score() == pytest.approx(-0.4)
+    assert step.reward.seoul.imbalance_minutes == 3
+    assert step.reward.seoul.approved_points == 100
+    # 주행·작업 시간이 없는 외부 완료 사건에는 소요시간을 가정하지 않는다.
+    assert step.reward.seoul.score() == pytest.approx(-0.02)
+
+
+def test_unknown_inventory_and_unresolved_return_are_not_abandonments():
+    unknown = replace(B, inventory=None)
+    sim = SimulationEngine(
+        replace(CITY, stations=(A, unknown)),
+        [replace(RIDE, trip_id="no-data", origin="B"), RIDE],
+    )
+    report = run_day(sim, mock=False, include_stations=True)
+    assert report["first_rental"]["attempts"] == 1
+    assert report["first_rental"]["unknown_rate"] == 0.5
+    assert report["first_return"]["attempts"] == 0
+    assert report["first_return"]["failure_rate"] is None
+    assert not report["station_attempts"]["B"]
+    terms = report["reward"]["seoul"]
+    assert terms["unknown_attempts"] == 2 and terms["held_returns"] == 1
+    assert terms["failures"] == terms["abandonments"] == 0
+    assert terms["empty_coverage_minutes"] == 1440
+    assert report["balance_error"] == 0
+
+    full = replace(B, inventory=B.capacity)
+    result = SimulationEngine(replace(CITY, stations=(A, full)), [RIDE]).step()
+    assert result.reward.seoul.failures == result.reward.seoul.held_returns == 1
+    assert not result.reward.seoul.abandonments
+
+
+@pytest.mark.parametrize(
+    ("region", "stock", "expected"),
+    [
+        ("seoul", 39, 0),
+        ("seoul", 40, 10),
+        ("seoul", 50, 10),
+        ("daejeon", 10, 0),
+        ("daejeon", 20, 10),
+    ],
+)
+def test_actual_exposure_does_not_require_forecasts(region, stock, expected):
+    city = replace(
+        CITY,
+        stations=(
+            replace(A, inventory=stock),
+            B,
+            replace(B, station_no="no-racks", capacity=0),
+            replace(B, station_no="closed", operating=False),
+        ),
+    )
+    sim = SimulationEngine(city, [], response=CitizenResponse(region=region))
+    terms = sim.step().reward.seoul
+    assert terms.empty_minutes == 20 and terms.excess_minutes == expected
+    assert terms.empty_coverage_minutes == 30 and terms.excess_coverage_minutes == 20
+    assert terms.covered_station_minutes == 0
+    assert terms.score() == pytest.approx(-0.04 - 0.0005 * expected)
+
+
+def test_nine_minutes_empty_and_extra_return_walk_spans_steps():
+    ride = replace(RIDE, start=AT - M, end=AT + 9 * M)
+    assert (
+        SimulationEngine(CITY, [], carry_in=[ride]).step().reward.seoul.empty_minutes
+        == 9
+    )
+    sim = SimulationEngine(
+        CITY,
+        [],
+        carry_in=[ride],
+        response=CitizenResponse(intercept=100, awareness=1),
+        return_options={"B": [ReturnOption.from_meters("A", 100)]},
+    )
+    first = sim.step({"A": RETURN}).reward
+    second = sim.step().reward
+    # 24초 추가 주행과 75초 보행을 원래 반납 지점에 귀속한다.
+    assert first.by_center["east"].detour_minutes == 1
+    assert second.by_center["east"].detour_minutes == pytest.approx(0.65)
+    assert (
+        first.by_center["west"].detour_minutes
+        == second.by_center["west"].detour_minutes
+        == 0
+    )
+    assert sim.step().reward.seoul.detour_minutes == 0
+
+
+@pytest.mark.parametrize("succeeds", [False, True])
+def test_retry_resolution_in_later_interval_only_charges_confirmed_abandonment(
+    succeeds,
+):
+    ride = replace(RIDE, origin="B", start=AT + 9 * M, end=AT + 17 * M)
+    trips = [ride]
+    if not succeeds:
+        trips.append(replace(RIDE, trip_id="last", start=AT + 10 * M, end=AT + 19 * M))
+    sim = SimulationEngine(
+        CITY, trips, return_options={"B": [ReturnOption.from_meters("A", 100)]}
+    )
+    first = sim.step().reward
+    second = sim.step().reward
+    assert first.seoul.failures == 1 and not first.seoul.abandonments
+    assert not second.seoul.failures
+    assert second.by_center["east"].abandonments == int(not succeeds)
+    assert first.seoul.retry_minutes == 1 and second.seoul.retry_minutes == 0.25
+    assert not second.seoul.detour_minutes
+
+
+def test_paid_diversion_failure_and_abandonment_have_different_centers():
+    # A에서 B로 유도된 사이 B의 마지막 한 대가 소진된다.
+    city = replace(CITY, stations=(A, replace(B, inventory=1)))
+    other = Trip("other", AT + 3 * M, AT + 12 * M, "B", "A")
+    sim = SimulationEngine(
+        city,
+        [RIDE, other],
+        return_options={"A": [ReturnOption.from_meters("B", 100)]},
+        response=CitizenResponse(intercept=100, awareness=1),
+    )
+    reward = sim.step({"B": RENT}).reward
+    assert (
+        reward.by_center["east"].failures == 1
+        and reward.by_center["east"].abandonments == 0
+    )
+    assert (
+        reward.by_center["west"].failures == 0
+        and reward.by_center["west"].abandonments == 1
+    )
+    assert reward.by_center["west"].detour_minutes == 1.25
+    assert reward.seoul.failures == reward.seoul.abandonments == 1
+    assert reward.seoul == RewardTerms.total(reward.by_center.values())
 
 
 def test_day_preserves_unassigned_and_worst_station():

@@ -31,7 +31,7 @@ from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider, planning_period
 from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
 from .network import EMPTY_WORK, Interval, ReturnLimit, with_work
-from .rewards import StepReward, score_interval
+from .rewards import EXCESS_PERCENT, RewardState, StepReward, score_interval
 
 STEP = timedelta(minutes=10)
 
@@ -41,6 +41,7 @@ class VehicleOperations(Protocol):
 
     dispatch_history: DispatchHistory | None
     step_distance_m: Mapping[str, int]
+    step_handling_seconds: Mapping[str, int]
     new_assignments: tuple[TruckTask, ...]
     dispatch_checks: tuple["DispatchCheck", ...]
 
@@ -182,6 +183,8 @@ class SimulationEngine:
         if mileage_limits is None:
             mileage_limits = MileageLimits()
         response = response or CitizenResponse()
+        self._reward_state = RewardState()
+        self._excess_percent = EXCESS_PERCENT[response.region]
         self._ledger = MileageLedger(
             initial.at,
             (trip.trip_id for group in (self._queue.trips, carry_in) for trip in group),
@@ -258,6 +261,10 @@ class SimulationEngine:
         return history
 
     @property
+    def excess_percent(self) -> int:
+        return self._excess_percent
+
+    @property
     def return_limit(self) -> ReturnLimit:
         return self._return_limit
 
@@ -284,6 +291,7 @@ class SimulationEngine:
         fleet = self._vehicles
         return {
             "lead_minutes": self.lead_minutes,
+            "excess_percent": self.excess_percent,
             "opening_sha256": digest(
                 (
                     self._opening.observed_at,
@@ -487,8 +495,11 @@ class SimulationEngine:
         # 이번 구간 도중 도착하면 pending에서 제거되므로 시작 시점의 이동을 기억한다.
         ongoing = tuple(self._fleet.pending.values())
         distance = Counter()
+        handling = Counter()
         plans = [plan]
-        for kind, event in self._interval_events(plans, interval, stop, distance):
+        for kind, event in self._interval_events(
+            plans, interval, stop, distance, handling
+        ):
             result = self._fleet.apply(
                 interval, kind, event, plan.decision.actions, choices, opportunities
             )
@@ -511,8 +522,7 @@ class SimulationEngine:
                 if self._vehicles is not None:
                     self._vehicles.complete(event, result)
 
-        # [당일 00:00, 다음 날 00:00) 안에 도착하지 못한 첫 우회만 마감한다.
-        # 재탐색은 최초 실패가 이미 기록됐다. 실제 도착 예약과 재고는 그대로 둔다.
+        # 아직 시도하지 못한 우회는 미결로 남긴다. 실제 도착 때에만 결과를 판정한다.
         midnight_pending = ()
         if stop.date() != self.snapshot.at.date():
             midnight_pending = tuple(
@@ -527,8 +537,10 @@ class SimulationEngine:
             payments,
             (*ongoing, *choices),
             distance,
-            midnight_pending=midnight_pending,
             actual=self.snapshot,
+            state=self._reward_state,
+            handling_seconds=handling,
+            excess_percent=self.excess_percent,
         )
         if self._window:
             self._window.close(interval)
@@ -555,7 +567,7 @@ class SimulationEngine:
             opportunities=tuple(opportunities),
         )
 
-    def _interval_events(self, plans, interval, stop, distance):
+    def _interval_events(self, plans, interval, stop, distance, handling):
         """G는 같은 지급 행동을 유지한다. 중간 점검에는 5분 경계 직전까지의 사건만 보인다."""
         vehicles = self._vehicles
         cutoff = stop - LEAD
@@ -577,6 +589,7 @@ class SimulationEngine:
             yield from self._queue.before(end)
             vehicles.finish(interval)
             distance.update(vehicles.step_distance_m)
+            handling.update(vehicles.step_handling_seconds)
             if end == cutoff:
                 self._window.capture(interval, stop)
             elif end != stop:

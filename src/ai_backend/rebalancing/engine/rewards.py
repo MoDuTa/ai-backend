@@ -1,37 +1,55 @@
-"""한 구간의 실제 사건을 서울 공통 보상과 센터별 기여분으로 분해한다."""
+"""실제 사건으로 계산하는 10분 도시 보상과 센터별 원항목."""
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field, fields
+from datetime import datetime, timedelta
 from math import fsum
 from types import MappingProxyType
 
 from ..contracts import PolicyInput
-from .citizens import CitizenChoice
+from .citizens import SECONDS_PER_METER, CitizenChoice
 from .events import EventKind, EventResult, Outcome
 from .mileage import Payment
 
 REWARD_WEIGHTS = MappingProxyType(
     {
-        "failures": 5,
-        "imbalance_minutes": 0.1,
-        "approved_points": 0.001,
-        "distance_km": 0.2,
-        "detour_minutes": 0.05,
+        "failures": 1.0,
+        "abandonments": 1.0,
+        "empty_minutes": 0.002,
+        "excess_minutes": 0.0005,
+        "approved_points": 0.0002,
+        "distance_km": 0.04,
+        "handling_minutes": 0.005,
+        "detour_minutes": 0.01,
     }
 )
+
+# 시민 반납 상한과 트럭 긴급 수거선은 다른 설정이다.
+EXCESS_PERCENT = MappingProxyType({"seoul": 200, "daejeon": 100})
 
 
 @dataclass(frozen=True, slots=True)
 class RewardTerms:
     failures: int = 0
-    imbalance_minutes: float = 0
+    abandonments: int = 0
+    empty_minutes: float = 0
+    excess_minutes: float = 0
     approved_points: int = 0
     distance_km: float = 0
+    handling_minutes: float = 0
     detour_minutes: float = 0
-    # 기준이 없는 지점을 정상으로 해석하지 않도록 B의 관측 범위도 함께 기록한다.
+    # 아래는 점검용이다. 미판정·보류·무상 우회·권장 범위 이탈은 직접 감점하지 않는다.
+    unknown_attempts: int = 0
+    held_returns: int = 0
+    retry_minutes: float = 0
+    empty_coverage_minutes: float = 0
+    excess_coverage_minutes: float = 0
+    imbalance_minutes: float = 0
     covered_station_minutes: float = 0
+
+    def losses(self, *, weights=REWARD_WEIGHTS) -> dict[str, float]:
+        return {key: weights[key] * getattr(self, key) for key in REWARD_WEIGHTS}
 
     def score(
         self,
@@ -40,35 +58,94 @@ class RewardTerms:
         cost_scale: float = 1.0,
         weights=REWARD_WEIGHTS,
     ) -> float:
-        cost = (
-            weights["approved_points"] * self.approved_points
-            + weights["distance_km"] * self.distance_km
-            + weights["detour_minutes"] * self.detour_minutes
-        )
-        imbalance = (
-            weights["imbalance_minutes"] * self.imbalance_minutes
-            if include_imbalance
-            else 0
-        )
-        return -(weights["failures"] * self.failures + imbalance + cost_scale * cost)
+        losses = self.losses(weights=weights)
+        if not include_imbalance:
+            losses["empty_minutes"] = losses["excess_minutes"] = 0
+        # 운영비 민감도에서는 시민 부담과 실패 계수를 바꾸지 않는다.
+        for key in ("approved_points", "distance_km", "handling_minutes"):
+            losses[key] *= cost_scale
+        return -fsum(losses.values())
 
     @classmethod
     def total(cls, rows: Iterable["RewardTerms"]) -> "RewardTerms":
         rows = tuple(rows)
-        return cls(
-            sum(r.failures for r in rows),
-            fsum(r.imbalance_minutes for r in rows),
-            sum(r.approved_points for r in rows),
-            fsum(r.distance_km for r in rows),
-            fsum(r.detour_minutes for r in rows),
-            fsum(r.covered_station_minutes for r in rows),
-        )
+        totals = {}
+        for f in fields(cls):
+            aggregate = sum if f.type is int else fsum
+            totals[f.name] = aggregate(getattr(row, f.name) for row in rows)
+        return cls(**totals)
 
 
 @dataclass(frozen=True, slots=True)
 class StepReward:
     seoul: RewardTerms
     by_center: Mapping[str | None, RewardTerms]
+
+
+@dataclass(slots=True)
+class RewardState:
+    """직전 구간에서 아직 결과가 나지 않은 재탐색과 반납 후 보행만 유지한다."""
+
+    retries: dict[tuple[EventKind, str], tuple[str, bool]] = field(default_factory=dict)
+    walks: list[tuple[str, datetime, bool]] = field(default_factory=list)
+
+
+def _citizen_terms(events, moves, state, start, stop, stations, totals):
+    # 유도 후 실패하면 무료 재탐색의 출발지와 원요청 지점이 다를 수 있다.
+    origins = {}
+    retries = set()
+    for move in moves:
+        if not move.accepted:
+            continue
+        key = (move.kind, move.trip_id)
+        if move.retry:
+            retries.add(key)
+        else:
+            origins[key] = move.original
+        end = min(stop, move.at + move.alternative.delay)
+        seconds = max(0, (end - max(start, move.at)).total_seconds())
+        origin = origins.get(key, state.retries.get(key, (move.original, True))[0])
+        row = totals[stations[origin].center_id]
+        row["retry_minutes" if move.retry else "detour_minutes"] += seconds / 60
+
+    def walk(origin, at, end, retry):
+        row = totals[stations[origin].center_id]
+        row["retry_minutes" if retry else "detour_minutes"] += (
+            min(stop, end) - at
+        ).total_seconds() / 60
+        if end > stop:
+            state.walks.append((origin, end, retry))
+
+    ongoing, state.walks = state.walks, []
+    for origin, end, retry in ongoing:
+        walk(origin, start, end, retry)
+
+    for event in events:
+        if event.kind is EventKind.TRUCK:
+            continue
+        key = (event.kind, event.event_id)
+        row = totals[stations[event.station_no].center_id]
+        known = event.outcome is not Outcome.UNKNOWN_INVENTORY
+        origin = origins.get(key, event.station_no)
+        if event.retry:
+            origin, first_known = state.retries.pop(key)
+            known = known and first_known
+        if event.post_walk_m:
+            end = event.at + timedelta(seconds=event.post_walk_m * SECONDS_PER_METER)
+            walk(origin, event.at, end, event.retry)
+        if event.outcome is Outcome.APPLIED:
+            continue
+        if event.outcome is Outcome.UNKNOWN_INVENTORY:
+            row["unknown_attempts"] += 1
+        elif not event.retry:
+            row["failures"] += 1
+        if not event.retry and key in retries:
+            state.retries[key] = (origin, known)
+        elif event.kind is EventKind.RETURN:
+            # 반납 미해결 자전거는 엔진의 보류 수량에 남는다.
+            row["held_returns"] += 1
+        elif known:
+            totals[stations[origin].center_id]["abandonments"] += 1
 
 
 def score_interval(
@@ -79,77 +156,70 @@ def score_interval(
     moves: Iterable[CitizenChoice],
     distance_m: Mapping[str, int],
     *,
-    midnight_pending: Iterable[CitizenChoice] = (),
+    handling_seconds: Mapping[str, int] | None = None,
+    excess_percent: int = 200,
+    state: RewardState | None = None,
     actual=None,
 ) -> StepReward:
-    """자정 미완료는 최초 요청 센터에 실패 1건으로 귀속하고 이월 도착은 재평가하지 않는다."""
-    # 보상은 관측 마감이 아닌 실제 적용 시점 재고에서 적분한다.
+    """정책의 관측 마감 시각과 구분해 실제 적용 시점부터 사건 사이 재고를 적분한다."""
     snapshot = actual if actual is not None else observation.snapshot
-    stations = snapshot.by_station
-    start = snapshot.at
-    duration = (stop - start).total_seconds()
-    failures = Counter(stations[move.original].center_id for move in midnight_pending)
-    points = Counter()
-    walking = Counter()
-    covered = Counter()
-    outside = Counter()
-    centers = {c.center_id for c in snapshot.centers}
-    if not centers.issuperset(distance_m):
-        raise ValueError("미등록 센터의 차량 주행거리입니다.")
-    # 마지막 재고 변경 시각부터 다음 변경까지 구간을 나눠 적분한다.
+    stations, start = snapshot.by_station, snapshot.at
+    duration = (stop - start).total_seconds() / 60
+    handling_seconds = handling_seconds or {}
+    totals = {c.center_id: Counter() for c in snapshot.centers}
+    if (distance_m.keys() | handling_seconds.keys()) - totals.keys():
+        raise ValueError("미등록 센터의 차량 주행거리 또는 작업시간입니다.")
+    for center, row in totals.items():
+        row["distance_km"] = distance_m.get(center, 0) / 1000
+        row["handling_minutes"] = handling_seconds.get(center, 0) / 60
     changes = defaultdict(list)
+    events = tuple(events)
     for event in events:
-        if event.outcome is Outcome.APPLIED:
-            if event.before != event.after:
-                changes[event.station_no].append(event)
-        elif (
-            event.kind is not EventKind.TRUCK
-            and not event.retry
-            and not event.carried_over
-        ):
-            failures[stations[event.station_no].center_id] += 1
+        if event.outcome is Outcome.APPLIED and event.before != event.after:
+            changes[event.station_no].append(event)
 
     for number, station in stations.items():
         center = station.center_id
-        centers.add(center)
-        bounds = observation.ranges.get(number)
+        if center not in totals:
+            totals[center] = Counter()
         stock = station.inventory
-        if (
-            bounds is None
-            or not station.operating
-            or stock is None
-            or station.capacity == 0
-        ):
+        if not station.operating or stock is None:
             continue
-        covered[center] += duration
+        row = totals[center]
+        row["empty_coverage_minutes"] += duration
+        capacity = station.capacity
+        bounds = observation.ranges.get(number)
+        if capacity:
+            row["excess_coverage_minutes"] += duration
+            if bounds is not None:
+                row["covered_station_minutes"] += duration
         since = start
-        for event in changes.get(number, ()):
-            if not bounds.minimum <= stock <= bounds.maximum:
-                outside[center] += (event.at - since).total_seconds()
-            since, stock = event.at, event.after
-        if not bounds.minimum <= stock <= bounds.maximum:
-            outside[center] += (stop - since).total_seconds()
+        for event in (*changes.get(number, ()), None):
+            until = event.at if event else stop
+            minutes = (until - since).total_seconds() / 60
+            if stock == 0:
+                row["empty_minutes"] += minutes
+            if capacity and stock * 100 >= capacity * excess_percent:
+                row["excess_minutes"] += minutes
+            if capacity and bounds and not bounds.minimum <= stock <= bounds.maximum:
+                row["imbalance_minutes"] += minutes
+            if event:
+                since, stock = until, event.after
 
+    _citizen_terms(
+        events,
+        moves,
+        state if state is not None else RewardState(),
+        start,
+        stop,
+        stations,
+        totals,
+    )
     for payment in payments:
-        points[stations[payment.station_no].center_id] += payment.approved
-    for move in moves:
-        if move.retry or not move.accepted:
-            continue
-        # 10분 경계를 넘은 이동은 이번 구간과 겹친 시간만 원래 지점에 귀속한다.
-        end = min(stop, move.at + move.alternative.delay)
-        walking[stations[move.original].center_id] += (
-            end - max(start, move.at)
-        ).total_seconds()
-
-    rows = {
-        key: RewardTerms(
-            failures[key],
-            outside[key] / 60,
-            points[key],
-            distance_m.get(key, 0) / 1000,
-            walking[key] / 60,
-            covered[key] / 60,
+        totals[stations[payment.station_no].center_id]["approved_points"] += (
+            payment.approved
         )
-        for key in sorted(centers, key=lambda k: k or "")
+    rows = {
+        key: RewardTerms(**totals[key]) for key in sorted(totals, key=lambda k: k or "")
     }
     return StepReward(RewardTerms.total(rows.values()), MappingProxyType(rows))

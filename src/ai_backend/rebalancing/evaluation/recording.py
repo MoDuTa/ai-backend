@@ -43,8 +43,12 @@ def _event_version(current, recorded):
     if not isinstance(recorded, dict):
         return current
     environment = recorded.get("environment_version")
-    if environment in ("city-day-v5", "city-day-v6"):
-        return {**current, "environment_version": environment}
+    if environment in ("city-day-v5", "city-day-v6", "city-day-v7"):
+        return {
+            **current,
+            "environment_version": environment,
+            "reward_version": "city-interval-v2",
+        }
     if environment not in ("city-day-v1", "city-day-v2", "city-day-v3", "city-day-v4"):
         return current
     legacy = {
