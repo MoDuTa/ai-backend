@@ -112,3 +112,5 @@ uv run --locked --env-file .env python -m ai_backend.ui.dashboard
 - **공유 주의** · 연결된 Drive에 공유 가능한 학습셋과 모델이 자동 게시될 수 있습니다. 첫 연습도 제목에 ‘실습’을 넣고, 다른 사람의 결과를 삭제하거나 교체하지 않습니다.
 
 코드 업데이트로 웹에서 데이터 조회, 월별 생성, 학습, 튜닝, 저장 모델 조회와 재검증을 할 수 있습니다. 해당 월의 원본·정제 파일과 권한은 따로 필요합니다. [Q04 공통 평가](06-evaluation.md)는 성능 검증 탭에서 따로 실행합니다. 누락된 원본 수집과 정제는 먼저 마쳐야 합니다.
+
+**상세 참고** · [원본 정제 명령](preprocessing-cli.md) · [피처 계산](feature-reference.md) · [공통 학습 가이드](../training/README.md)

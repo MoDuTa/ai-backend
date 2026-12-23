@@ -58,7 +58,7 @@ docker compose -f compose.api.yaml logs prediction
 uv run --locked python -m ai_backend.api.benchmark --drive-root "$drive" --day 2025-07-02 --tenant-id 001 --hour 8 --rounds 26 --port 18222 --output data/api22.json
 ```
 
-첫 터미널에서 `docker compose -f compose.api.yaml down`으로 검증 컨테이너와 전용 네트워크를 정리한다. Docker 없이 [서울 앱](../../README.md#서울-full_plan-로컬-검증)을 직접 실행해도 같은 도구로 측정할 수 있다. 포트와 지자체, 날짜를 맞춘다. 호출 인증이 없어 공개 주소로 열지 않는다.
+첫 터미널에서 `docker compose -f compose.api.yaml down`으로 검증 컨테이너와 전용 네트워크를 정리한다. Docker 없이 [서울 앱](../deployment.md#서울-full_plan-로컬-검증)을 직접 실행해도 같은 도구로 측정할 수 있다. 포트와 지자체, 날짜를 맞춘다. 호출 인증이 없어 공개 주소로 열지 않는다.
 
 정책 F를 지정하면 API 시작 시 학습 체크포인트의 `predictor_version`과 실제 예측기를 대조한다. 모델 C는 학습에 사용한 모델 ID, 과거 평균은 알고리즘 판본이 일치해야 한다. 불일치하거나 기록이 없으면 시작을 중단한다. 검증 날짜별 피처와 프로필 체크섬은 응답용 판본에만 포함한다.
 
@@ -71,7 +71,7 @@ docker compose -f compose.api.yaml build prediction
 docker compose -f compose.api.yaml run --rm --service-ports prediction --host 0.0.0.0 --drive-root /inputs --tenant-id 001 --day 2025-07-02 --model-c /inputs/selected-model
 ```
 
-측정이 끝나면 Ctrl+C로 종료하고 위의 `down` 명령을 실행한다. F를 함께 검증할 때는 [앱 실행 인자](../../README.md#서울-full_plan-로컬-검증)를 확인한다. 기본 학습 라이브러리와 CPU용 강화학습 패키지, Docker 빌드 캐시와 가상 디스크까지 포함해 여유 공간을 먼저 확인한다. 지정한 모델과 해당 월 입력, 검증 매핑 등 필요한 자료만 컨테이너에 읽기 전용으로 연결하고 내부 경로를 사용한다. F 실행 기록은 컨테이너의 `/app/data/rebalancing_runs/` 아래에서 찾는다. 모델이 준비되지 않았을 때는 `average` 이미지만 사용한다.
+측정이 끝나면 Ctrl+C로 종료하고 위의 `down` 명령을 실행한다. F를 함께 검증할 때는 [앱 실행 인자](../deployment.md#서울-full_plan-로컬-검증)를 확인한다. 기본 학습 라이브러리와 CPU용 강화학습 패키지, Docker 빌드 캐시와 가상 디스크까지 포함해 여유 공간을 먼저 확인한다. 지정한 모델과 해당 월 입력, 검증 매핑 등 필요한 자료만 컨테이너에 읽기 전용으로 연결하고 내부 경로를 사용한다. F 실행 기록은 컨테이너의 `/app/data/rebalancing_runs/` 아래에서 찾는다. 모델이 준비되지 않았을 때는 `average` 이미지만 사용한다.
 
 ## 결과 읽기
 
