@@ -65,13 +65,16 @@ class _TrainingBatches(xgb.DataIter):
     def reset(self) -> None:
         if self.reader is not None:
             self.reader.close()
-        self.reader = self.data.db.sql(
-            f"SELECT {self.fields}, x.target_{self.target}{self.weight} FROM read_parquet(?) x "
-            f"WHERE x.target_{self.target} IS NOT NULL",
-            params=[self.data.train_files],
-        ).to_arrow_reader(BATCH_ROWS)
+            self.reader = None
 
     def next(self, input_data: Callable) -> bool:
+        # QuantileDMatrix는 마지막 순회 뒤에도 reset한다. 실제 요청이 있을 때만 읽는다.
+        if self.reader is None:
+            self.reader = self.data.db.sql(
+                f"SELECT {self.fields}, x.target_{self.target}{self.weight} FROM read_parquet(?) x "
+                f"WHERE x.target_{self.target} IS NOT NULL",
+                params=[self.data.train_files],
+            ).to_arrow_reader(BATCH_ROWS)
         batch = next(self.reader, None)
         if batch is None:
             return False
@@ -106,8 +109,7 @@ def fit_xgboost_regressor(
             max_bin=engine_params["max_bin"],
         )
     finally:
-        if batches.reader is not None:
-            batches.reader.close()
+        batches.reset()
 
     class ProgressCallback(xgb.callback.TrainingCallback):
         def after_iteration(self, model, epoch, evals_log):

@@ -901,7 +901,7 @@ uv run --locked python -m ai_backend.training.train_model_c --algorithm random_f
 
 ##### 메모리와 저장 모델 재검증
 
-[측정 스크립트](scripts/benchmark_random_forest.py)는 학습셋을 읽어 임시 폴더에서 학습·검증·저장 후 모델을 다시 불러옵니다. 네 타깃 모두 검증 표본 수와 MAE·MSE·RMSE가 일치해야 결과 JSON을 출력합니다. 진행 상황은 표준 오류로 출력합니다. 측정용 모델과 MLflow 기록은 종료할 때 정리하며 Drive에 게시하지 않습니다.
+[측정 스크립트](scripts/benchmark_random_forest.py)는 임시 폴더에서 학습·검증·저장 후 모델을 다시 불러옵니다. 기본값은 서울·Random Forest·60분입니다. `--algorithm`으로 lightgbm, xgboost, catboost, random_forest를 선택하고 `--region`과 `--max-minutes`로 지역과 예측 시간을 지정합니다. 복원 전후의 검증 월과 판본, 선택한 피처, 구간별·누적·통합 수요 지표와 후보·유효 표본 수, 재고 지표·확보 표본·실패 월·경고를 대조합니다. 정답 합이 0인 WAPE와 정답 분산이 0이거나 표본이 한 개인 R²는 양쪽에서 모두 미산출이면 일치로 봅니다. 두 번 모두 실측 자료가 없으면 재고 표본은 0입니다. 결과 JSON의 `inventory_notes`와 `local_only`를 확인합니다. 진행 상황은 표준 오류로 출력합니다. 측정용 모델과 MLflow 기록은 종료할 때 정리하며 Drive에 게시하지 않습니다.
 
 ```powershell
 $env:MODUTA_DUCKDB_MEMORY_LIMIT = '1GB'
@@ -910,6 +910,18 @@ uv run --locked python scripts/benchmark_random_forest.py --profile $profileId -
 $months = 1..12 | ForEach-Object { '2022-{0:D2}' -f $_ }
 uv run --locked python scripts/benchmark_random_forest.py --profile $profileId --train-months $months --validation-month 2023-01 --rounds 4
 ```
+
+예를 들어 30분 월별 학습셋이 있는 폴더를 `--dataset-dir`로 지정하고 위 명령에 `--algorithm xgboost --max-minutes 30`을 추가하면 두 모델을 검사합니다. 서울 60·120분의 실측 재고와 과거 이용량 비교에는 `--inventory-dir`과 `--rental-dir`로 해당 정제 폴더를 지정하고 `overall`의 재고 표본 수와 `inventory_notes`를 확인합니다. 대전은 `--region daejeon`과 해당 지역의 기간·프로필을 사용합니다.
+
+공통 학습셋 v2에서는 일반 학습과 같은 `--target-policy`와 `--training-features`를 사용합니다. 서울은 T01·T02, 대전은 A·B·C 중 해당 월에 준비된 정책을 지정합니다. 단일 정답 학습셋에서는 정책 옵션을 생략합니다. 피처 옵션을 생략하면 전체 열, 값 없이 지정하면 필수 열만 사용합니다. 다음 예시는 서울 30분 공통 프로필과 월별 파일이 있는 폴더를 사용합니다.
+
+```powershell
+uv run --locked python scripts/benchmark_random_forest.py --dataset-dir data/training_sets/horizon-30m --profile $commonProfileId --algorithm xgboost --max-minutes 30 --target-policy T01 --training-features month season weekend --train-months 2024-01 --validation-month 2024-02 --rounds 5
+```
+
+결과 JSON에서 `target_basis`, `target_policy`, `target_policy_version`, `training_features`, `feature_columns`, `validation_datasets`를 대조합니다. 대전 B와 C는 정답 파일이 같을 수 있습니다. `pooled_flows`는 모든 구간의 유효 표본을 합친 지표입니다. Optuna의 타깃별 동일 가중 평균과 구분합니다.
+
+`stage_seconds`는 진행 이벤트 사이의 경과 시간(초)입니다. 초기화와 검증 사본 준비(prepare), 월별 결합·인코딩(data), 워커 실행과 타깃 저장(fit), 검증·진단(score), 결과 저장(save), 모델 복원·재검증(reload)을 포함합니다. 순수 추론 시간은 별도로 측정합니다. [전후 측정과 실제 실험 계획](docs/model-c-optimization.md)에서 비교 조건과 표본 기준을 확인하세요.
 
 측정 JSON에서 `sampled_peak_rss_bytes`는 부모, `sampled_worker_peak_rss_bytes`는 하위 프로세스 전체, `sampled_combined_peak_rss_bytes`는 같은 시점의 부모와 하위 프로세스 RSS 합계 중 단계별 최댓값입니다. 여러 프로세스가 공유하는 메모리는 중복 집계될 수 있습니다. Windows의 `windows_peak_working_set_bytes`는 부모만 포함합니다.
 

@@ -1,4 +1,4 @@
-"""Measure a real Model C Random Forest run without publishing to shared storage."""
+"""Measure a local Model C run without publishing to shared storage."""
 
 import argparse
 import json
@@ -13,24 +13,102 @@ from time import monotonic
 import psutil
 
 from ai_backend.duckdb_config import duckdb_memory_limit
+from ai_backend.features import target_bundle
 from ai_backend.local_job import local_job
 from ai_backend.scratch import scratch_root
 from ai_backend.training.evaluate_model_c import evaluate_saved_model
-from ai_backend.training.model_c_data import TARGETS
+from ai_backend.training.feature_selection import training_groups
 from ai_backend.training.model_catalog import read_model_run, saved_report
+from ai_backend.training.prediction_horizons import SUPPORTED_HORIZONS
 from ai_backend.training.train_model_c import Selection, train_model_c
 from ai_backend.training.training_settings import (
+    TRAINING_ALGORITHMS,
     load_training_settings,
     resolve_training_settings,
 )
 
 
+def _verify_revalidation(report: dict, checked: dict, targets) -> None:
+    # 학습 검증과 저장 모델 재검증은 evaluation_kind만 다르다.
+    context = report.get("comparison_context")
+    if not context or any(
+        context[key] != checked["comparison_context"][key]
+        for key in ("region", "profile", "target_basis", "datasets", "scoring_version")
+    ):
+        raise ValueError("재검증 데이터 판본이나 평가 조건이 다릅니다.")
+    for key in ("training_features", "feature_columns", "evaluation_months"):
+        if report.get(key) != checked.get(key):
+            raise ValueError(f"재검증 피처 또는 검증 월이 다릅니다. {key}")
+    if report.get("inventory_notes", []) != checked.get("inventory_notes", []):
+        raise ValueError("재검증 재고 평가 경고가 다릅니다.")
+    for key in ("inventory_comparison", "inventory_comparison_120"):
+        saved = report.get(key, {})
+        restored = checked.get(key, {})
+        if saved.get("failures", {}) != restored.get("failures", {}):
+            raise ValueError(f"{key} 재검증 실패 월이 다릅니다.")
+        before = saved.get("overall", {})
+        after = restored.get("overall", {})
+        if any(
+            before.get(name) != after.get(name)
+            for name in ("candidate_samples", "observed_samples", "samples")
+        ):
+            raise ValueError(f"{key} 재검증 재고 표본이 다릅니다.")
+
+    if "pooled_flows" not in report or "pooled_flows" not in checked:
+        raise ValueError("재검증 통합 지표 또는 월별 평가 완료 상태를 확인하세요.")
+    _verify_scores(
+        {**report["overall"], "pooled_flows": report["pooled_flows"]},
+        {**checked["overall"], "pooled_flows": checked["pooled_flows"]},
+        targets,
+    )
+
+
+def _verify_scores(saved: dict, restored: dict, targets) -> None:
+    if saved.keys() != restored.keys():
+        raise ValueError("재검증 평가 항목이 다릅니다.")
+    for target, before in saved.items():
+        after = restored[target]
+        if before.keys() != after.keys():
+            raise ValueError(f"{target} 재검증 지표 구성이 다릅니다.")
+        if (
+            before["samples"] != after["samples"]
+            or before.get("candidate_samples") != after.get("candidate_samples")
+            or (target in targets and not before["samples"])
+        ):
+            raise ValueError(f"{target} 검증 표본을 확인하세요.")
+        for metric, value in before.items():
+            if metric in ("samples", "candidate_samples"):
+                continue
+            actual = after[metric]
+            # 표본이 있어도 정답 절댓값 합이 0이면 WAPE, 분산이 0이면 R²가 없다.
+            if value is None and actual is None and (
+                not before["samples"] or metric in ("wape", "r2")
+            ):
+                continue
+            if value is None or actual is None or not math.isclose(
+                value, actual, rel_tol=1e-10, abs_tol=1e-10
+            ):
+                raise ValueError(f"{target} 재검증 결과가 다릅니다. {metric}")
+
+
 @local_job()
-def benchmark(dataset_dir: Path, selection: Selection, settings: dict) -> dict:
+def benchmark(
+    dataset_dir: Path,
+    selection: Selection,
+    settings: dict,
+    *,
+    algorithm: str = "random_forest",
+    region: str = "seoul",
+    training_features: tuple[str, ...] | None = None,
+    inventory_dir: Path | None = None,
+    rental_dir: Path | None = None,
+) -> dict:
     """Sample parent and worker RSS at the same instant, including mapped pages."""
     process = psutil.Process()
     start = monotonic()
     stage = "prepare"
+    stage_start = start
+    elapsed = {}
     initial = process.memory_info().rss
     peaks = {stage: initial}
     worker_peaks = {}
@@ -56,9 +134,14 @@ def benchmark(dataset_dir: Path, selection: Selection, settings: dict) -> dict:
             )
             done.wait(0.1)
 
+    def change_stage(name, now):
+        nonlocal stage, stage_start
+        elapsed[stage] = elapsed.get(stage, 0.0) + now - stage_start
+        stage, stage_start = name, now
+
     def progress(event):
-        nonlocal stage
-        stage = event.stage
+        if event.stage != stage and event.stage != "done":
+            change_stage(event.stage, monotonic())
         print(
             f"{monotonic() - start:.1f}s {event.message}", file=sys.stderr, flush=True
         )
@@ -73,53 +156,74 @@ def benchmark(dataset_dir: Path, selection: Selection, settings: dict) -> dict:
                 dataset_dir,
                 root / "models",
                 selection,
-                algorithm="random_forest",
+                algorithm=algorithm,
+                region=region,
+                training_features=training_features,
+                inventory_dir=inventory_dir,
+                rental_dir=rental_dir,
                 settings=settings,
                 tracking_dir=root / "tracking",
                 require_tracking=True,
                 progress=progress,
             )
-            train_seconds = monotonic() - start
-            stage = "reload"
+            trained = monotonic()
+            change_stage("reload", trained)
             run = read_model_run(folder, "로컬 점검")
+            policy = target_bundle.policy_for(run.manifest)
+            if selection.policy is not None and policy != selection.policy:
+                raise ValueError("요청한 정답 정책과 저장된 정답 정책이 다릅니다.")
+            if run.training_features != training_groups(training_features, region):
+                raise ValueError("요청한 피처와 저장된 학습 피처가 다릅니다.")
             report = saved_report(run)
             if report is None:
                 raise ValueError("저장된 검증 지표가 없습니다.")
             checked = evaluate_saved_model(
-                run, dataset_dir, selection.validation_start, selection.validation_end
+                run,
+                dataset_dir,
+                selection.validation_start,
+                selection.validation_end,
+                inventory_dir=inventory_dir,
+                rental_dir=rental_dir,
             )
-            for target in TARGETS:
-                before = report["overall"][target]
-                after = checked["overall"][target]
-                if before["samples"] != after["samples"] or not before["samples"]:
-                    raise ValueError(f"{target} 검증 표본을 확인하세요.")
-                for metric in ("mae", "mse", "rmse"):
-                    if not math.isclose(
-                        before[metric], after[metric], rel_tol=1e-10, abs_tol=1e-10
-                    ):
-                        raise ValueError(f"{target} 재검증 결과가 다릅니다. {metric}")
+            finished = monotonic()
+            change_stage("cleanup", finished)
+            _verify_revalidation(report, checked, run.horizon.targets)
             result = {
                 "profile": selection.profile,
                 "training_months": run.training_months,
                 "duckdb_memory_limit": duckdb_memory_limit(),
-                "sklearn_version": run.manifest["random_forest_version"],
+                "algorithm": algorithm,
+                "algorithm_version": run.manifest[f"{algorithm}_version"],
+                "region": run.region,
+                "local_only": run.manifest["local_only"],
+                "max_minutes": run.horizon.max_minutes,
+                "target_basis": run.manifest["target_basis"],
+                "target_policy": policy or run.manifest.get("target_policy"),
+                "target_policy_version": run.manifest.get("target_policy_version"),
+                "training_features": run.training_features,
+                "feature_columns": run.columns,
+                "validation_datasets": checked["comparison_context"]["datasets"],
+                "pooled_flows": checked["pooled_flows"],
+                "stage_seconds": elapsed,
+                "overall": checked["overall"],
+                "inventory_notes": checked.get("inventory_notes", []),
                 "validation_months": run.validation_months,
                 "settings": run.manifest["training_settings"],
                 "features": len(run.columns),
                 "training_rows": run.manifest["training_rows"],
                 "validation_rows": {
-                    key: checked["overall"][key]["samples"] for key in TARGETS
+                    key: checked["overall"][key]["samples"] for key in run.horizon.targets
                 },
                 "model_bytes": sum(p.stat().st_size for p in run.files.values()),
-                "train_validate_save_seconds": round(train_seconds, 2),
-                "reload_validate_seconds": round(
-                    monotonic() - start - train_seconds, 2
-                ),
+                "train_validate_save_seconds": round(trained - start, 2),
+                "reload_validate_seconds": round(finished - trained, 2),
                 "initial_rss_bytes": initial,
                 "windows_peak_working_set_bytes": getattr(
                     process.memory_info(), "peak_wset", None
                 ),
             }
+            if algorithm == "random_forest":
+                result["sklearn_version"] = result["algorithm_version"]
     finally:
         done.set()
         worker.join()
@@ -139,6 +243,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset-dir", type=Path, default=Path("data/training_sets"))
     parser.add_argument("--profile", required=True)
+    parser.add_argument("--algorithm", choices=TRAINING_ALGORITHMS, default="random_forest")
+    parser.add_argument("--region", choices=("seoul", "daejeon"), default="seoul")
+    parser.add_argument("--max-minutes", type=int, choices=SUPPORTED_HORIZONS, default=60)
+    parser.add_argument("--target-policy", choices=("T01", "T02", "A", "B", "C"))
+    parser.add_argument(
+        "--training-features", nargs="*", help="피처 묶음 ID, 값 없이 지정하면 필수 열만 사용"
+    )
+    parser.add_argument("--inventory-dir", type=Path)
+    parser.add_argument("--rental-dir", type=Path)
     parser.add_argument("--train-months", nargs="+", required=True)
     parser.add_argument("--validation-month", required=True)
     parser.add_argument("--settings", type=Path)
@@ -149,10 +262,22 @@ def main() -> None:
         tuple(args.train_months),
         args.validation_month,
         args.validation_month,
+        max_minutes=args.max_minutes,
+        policy=args.target_policy,
     )
     settings = load_training_settings(args.settings) if args.settings else {}
-    settings = resolve_training_settings("random_forest", settings, rounds=args.rounds)
-    print(json.dumps(benchmark(args.dataset_dir, selection, settings), indent=2))
+    settings = resolve_training_settings(args.algorithm, settings, rounds=args.rounds)
+    report = benchmark(
+        args.dataset_dir,
+        selection,
+        settings,
+        algorithm=args.algorithm,
+        region=args.region,
+        training_features=training_groups(args.training_features, args.region),
+        inventory_dir=args.inventory_dir,
+        rental_dir=args.rental_dir,
+    )
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
