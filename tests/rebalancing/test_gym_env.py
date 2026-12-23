@@ -94,7 +94,7 @@ def test_gymnasium_checker_and_reproducible_reset(space):
     again, other = env.reset(seed=12)
     np.testing.assert_array_equal(first, again)
     assert info == other
-    assert first.dtype == np.float32 and first.shape == (3, 38)
+    assert first.dtype == np.float32 and first.shape == (3, 44)
     assert env.action_space.nvec.tolist() == [space.width] * 3
 
 
@@ -143,7 +143,7 @@ def test_dates_share_slots_holidays_and_masks_without_mutating_the_caller():
     env = environment()
     obs, info = env.reset(options={"day": FIRST})
     assert info["active"] == 2 and info["inactive"] == {"absent": 1}
-    assert not obs[2].any() and obs[0, 29] == 0
+    assert not obs[2].any() and obs[0, -9] == 0
     assert env.action_masks().reshape(3, 9).sum(axis=1).tolist() == [9, 3, 1]
     obs.fill(999)
     env.action_masks().fill(True)
@@ -157,7 +157,7 @@ def test_dates_share_slots_holidays_and_masks_without_mutating_the_caller():
     # 새 날짜에는 첫날의 차량·거래·정책 상태가 남지 않는다.
     obs, info = env.reset(options={"day": SECOND})
     assert info["total_blocked_actions"] == 0 and info["bike_total"] == 3
-    assert not obs[:2].any() and obs[2, 29] == 1
+    assert not obs[:2].any() and obs[2, -9] == 1
     assert env.action_masks().reshape(3, 9).sum(axis=1).tolist() == [1, 1, 9]
 
 

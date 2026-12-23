@@ -46,6 +46,7 @@ def coverage(data, region):
         "boundary": boundary,
         "excluded_trips": data.excluded,
         "missing_history_months": data.missing_history_months,
+        "recent_quality": data.recent_quality,
         "previous_hour": _ratio(
             sum(
                 s.recent_60m.rentals is not None and s.recent_60m.returns is not None

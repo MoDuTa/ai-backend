@@ -86,9 +86,9 @@ def test_columns_ratios_and_center_mapping_are_by_id():
     assert obs.at == AT and obs.layout.station_ids == ("001", "002")
     assert obs.layout.center_ids == ("east", "west")
     assert obs.center_index.tolist() == [1, 0]
-    assert obs.stations.shape == (2, len(STATION_COLUMNS)) == (2, 26)
+    assert obs.stations.shape == (2, len(STATION_COLUMNS)) == (2, 32)
     assert obs.centers.shape == (2, len(CENTER_COLUMNS)) == (2, 12)
-    assert obs.joined().shape == (2, 38) and obs.joined().dtype == np.float32
+    assert obs.joined().shape == (2, 44) and obs.joined().dtype == np.float32
     np.testing.assert_allclose(
         obs.stations[0],
         [
@@ -118,16 +118,17 @@ def test_columns_ratios_and_center_mapping_are_by_id():
             1,
             0.5,
             0.25,
+            *([1] * 6),
         ],
     )
     angle = 2 * np.pi * 510 / 1440
     np.testing.assert_allclose(
-        obs.joined()[0, 26:],
+        obs.joined()[0, len(STATION_COLUMNS) :],
         [np.sin(angle), np.cos(angle), 1, 1, 1 - 510 / 1440, 0.25, 1, 4, 1, 10, 0, 0],
     )
-    assert obs.joined()[1, 32] == 0
+    assert obs.joined()[1, len(STATION_COLUMNS) + 6] == 0
     assert obs.stations[1, 22:24].tolist() == [0, 0]
-    assert obs.stations[1, 24:].tolist() == [0.5, 0.25]
+    assert obs.stations[1, 24:26].tolist() == [0.5, 0.25]
     with pytest.raises(ValueError):
         obs.stations[0, 0] = 8
 
@@ -139,7 +140,7 @@ def test_neighbors_are_nearest_three_operating_in_distance_order():
     ]
     a = replace(A, neighbor_ids=tuple(s.station_no for s in rows))
     encoded = encode_observation(observe(replace(CITY, stations=(a, *reversed(rows)))))
-    np.testing.assert_allclose(encoded.stations[0, 24:], [0.15, -0.1])
+    np.testing.assert_allclose(encoded.stations[0, 24:26], [0.15, -0.1])
 
 
 def test_masks_and_decoding_separate_explicit_none_from_delegation():
@@ -221,7 +222,7 @@ def test_union_keeps_empty_missing_and_new_station_slots_separate():
 def test_missing_inputs_do_not_leak_or_look_like_observed_zeroes():
     variants = [
         (replace(A, center_id=None), "missing_center"),
-        (replace(A, recent_60m=Usage(None, 0)), "missing_usage"),
+        (replace(A, inventory=None), "missing_inventory"),
         (replace(A, pending_pickup=None), "missing_work"),
     ]
     for station, reason in variants:

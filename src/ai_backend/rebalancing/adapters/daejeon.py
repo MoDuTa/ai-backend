@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -13,10 +14,11 @@ from ai_backend.core.settings import SIMULATION_CACHE
 from ai_backend.features.regions import regional_output
 from ai_backend.simulation import DAY, EPOCH, daejeon
 
-from ..contracts import NetworkSnapshot, StationState, Usage
+from ..contracts import NetworkSnapshot, StationState
 from ..engine import ReturnLimit, Trip
 from ..regions import TASHU_RACKS, TASHU_STOCK
 from .base import CityDay
+from .recent import RecentHour
 
 KST = timezone(timedelta(hours=9))
 
@@ -40,27 +42,21 @@ def _rides(frame, linked, day):
     return tuple(trips), tuple(carry), int((~linked).sum())
 
 
-def _previous_hour(
-    drive: Path, day: date, publication: dict
-) -> dict[str, tuple[Usage, ...]]:
+def _previous_hour(drive: Path, day: date, publication: dict) -> RecentHour:
     """자정 이전 6칸만 사용한다. 기록이 없는 칸은 관측 0건으로 채우지 않는다."""
-    table = daejeon.monthly_counts(
-        drive, day - timedelta(days=1), publication=publication
-    )
     end = pd.Timestamp(day)
+    hour = RecentHour(end)
+    previous = day - timedelta(days=1)
+    month = previous.strftime("%Y-%m")
+    if month not in publication["outputs"]:
+        hour.missing_months.append(month)
+        return hour
+    # 게시가 확인된 파일의 누락·체크섬 오류는 단순한 실적 공백으로 숨기지 않는다.
+    table = daejeon.monthly_counts(drive, previous, publication=publication)
     start = end - pd.Timedelta(hours=1)
     rows = table.loc[table.bucket_start_kst.between(start, end, inclusive="left")]
-    slots = {}
-    for row in rows.itertuples(index=False):
-        at = row.bucket_start_kst
-        if at != at.floor("10min"):
-            raise ValueError("타슈 직전 실적의 10분 경계를 확인하세요.")
-        index = int((at - start).total_seconds() // 600)
-        history = slots.setdefault(row.station_no, [Usage()] * 6)
-        if history[index].rentals is not None:
-            raise ValueError("타슈 직전 실적에 중복된 구간이 있습니다.")
-        history[index] = Usage(int(row.rental_count), int(row.return_count))
-    return {key: tuple(values) for key, values in slots.items()}
+    hour.add(rows, str)
+    return hour
 
 
 def load_experiment_day(drive: Path, day: date, cache: Path) -> CityDay:
@@ -77,12 +73,12 @@ def load_experiment_day(drive: Path, day: date, cache: Path) -> CityDay:
                     TASHU_RACKS,
                     TASHU_STOCK,
                     True,
-                    usage_history=recent.get(key, (Usage(),) * 6),
+                    usage_history=recent.history(key),
                 )
                 for key in sorted(points.index)
             ),
         )
-        return _build_day(
+        data = _build_day(
             drive,
             day,
             cache,
@@ -92,6 +88,7 @@ def load_experiment_day(drive: Path, day: date, cache: Path) -> CityDay:
             points,
             publication=publication,
         )
+        return replace(data, recent_quality=recent.summary(points.index))
 
 
 def load_daejeon_day(

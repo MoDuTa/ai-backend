@@ -78,6 +78,13 @@ def compare_replays(left, right, region=SEOUL):
         "purpose"
     ) != second.get("purpose"):
         raise ValueError("같은 재생 판본과 실행 용도의 기록만 비교할 수 있습니다.")
+    versions = {
+        meta["execution"]["observation_schema_version"]
+        for meta in (first, second)
+        if "observation_schema_version" in meta.get("execution", {})
+    }
+    if len(versions) > 1:
+        raise ValueError("정책의 관측 판본이 다릅니다.")
     from ..experiment_settings import Experiment
 
     if Experiment(**first.get("experiment", {})) != Experiment(

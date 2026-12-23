@@ -11,11 +11,11 @@ PURPOSES = (DEVELOPMENT, "main")
 
 # 같은 크기의 텐서라도 의미가 바뀌면 해당 판본을 올린다. 코드 전체의 해시는 재개 시 별도 검사한다.
 ENVIRONMENT_VERSION = "city-day-v1"
-OBSERVATION_VERSION = "station-center-v1"
+OBSERVATION_VERSION = "station-center-v2"
 ACTION_VERSION = "mileage-100-v1"
 MASK_VERSION = "active-target-budget-v1"
 REWARD_VERSION = "city-interval-v1"
-NORMALIZATION_VERSION = "training-calibration-v1"
+NORMALIZATION_VERSION = "training-calibration-v2"
 
 
 def check_purpose(purpose: str) -> None:

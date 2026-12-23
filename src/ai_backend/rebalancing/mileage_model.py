@@ -12,6 +12,8 @@ from .contracts import PolicyInput, StationAction
 from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
+    RECENT_VALID,
+    RECENT_VALUES,
     STATION_COLUMNS,
     CityObservation,
     SlotLayout,
@@ -77,7 +79,11 @@ class StationPolicy(nn.Module):
         return ActiveRows.from_city(city, self.space, device=self.mean.device)
 
     def normalize(self, features: Tensor) -> Tensor:
-        return ((features - self.mean) / self.scale).clamp(-10, 10)
+        normalized = ((features - self.mean) / self.scale).clamp(-10, 10)
+        # 평균이 양수여도 미관측은 중립값, 명시적 0건은 실적 분포에 따른 값이다.
+        normalized[..., RECENT_VALUES] *= features[..., RECENT_VALID]
+        normalized[..., RECENT_VALID] = features[..., RECENT_VALID]
+        return normalized
 
     def _center_means(self, encoded: Tensor, centers: Tensor) -> tuple[Tensor, Tensor]:
         count = len(self.layout.center_ids)

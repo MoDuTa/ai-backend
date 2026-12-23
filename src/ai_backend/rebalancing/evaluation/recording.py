@@ -75,6 +75,17 @@ def read_manifest(key, region=SEOUL):
         f"model-c:{forecast['model']}" if "model" in forecast else forecast["version"],
         kind,
     )
+    # 관측 38열로 계산을 끝낸 E/F 기록은 사건 재생만 허용한다. 정책 복원은 별도 검사한다.
+    if (
+        kind in ("E", "F")
+        and isinstance(meta.get("execution"), dict)
+        and meta["execution"].get("observation_schema_version") == "station-center-v1"
+    ):
+        expected = {
+            **expected,
+            "observation_schema_version": "station-center-v1",
+            "normalization_version": "training-calibration-v1",
+        }
     if (
         meta.get("region") != region
         or meta.get("execution") != expected

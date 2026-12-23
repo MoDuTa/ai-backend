@@ -59,6 +59,7 @@ def environment(
     rider=None,
     history=None,
     routed=False,
+    predictor=None,
 ):
     def build(day, seed):
         at = datetime.combine(day, datetime.min.time(), timezone(timedelta(hours=9)))
@@ -104,7 +105,8 @@ def environment(
             vehicles=fleet,
             mileage_seed=seed,
             rider_ids={"t": rider} if rider is not None else None,
-            predictor=FixedDemandPredictor(StationForecast(zero, zero, zero)),
+            predictor=predictor
+            or FixedDemandPredictor(StationForecast(zero, zero, zero)),
             operating_ranges=lambda s: dict.fromkeys(
                 s.by_station, InventoryRange(5, 10, 15)
             ),
@@ -121,8 +123,16 @@ def environment(
 
 
 def test_waits_for_first_active_station_before_saving(run):
+    class DelayedForecast(FixedDemandPredictor):
+        def predict(self, snapshot, *, full_plan):
+            if snapshot.at.hour == 0:
+                return {}
+            return super().predict(snapshot, full_plan=full_plan)
+
     def sparse():
-        return environment(limit=10, history=(Usage(),) * 6)
+        # 최근 실적 공백은 더 이상 비활성 사유가 아니다. 필수 예측을 01시부터 제공한다.
+        delayed = DelayedForecast(StationForecast(*[Demand(0, 0)] * 3))
+        return environment(limit=10, history=(Usage(),) * 6, predictor=delayed)
 
     updates = []
     args = {"settings": SETTINGS, "checkpoint": run, "on_update": updates.append}

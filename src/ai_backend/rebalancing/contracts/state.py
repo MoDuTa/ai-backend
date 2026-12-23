@@ -79,6 +79,18 @@ class StationState:
     arrival_protected: bool = False
     next_eta: datetime | None = None
 
+    @property
+    def recent_counts(self) -> tuple[int | None, ...]:
+        """10·30·60분 순으로 대여와 반납을 분리한다."""
+        return (
+            self.recent_10m.rentals,
+            self.recent_10m.returns,
+            self.recent_30m.rentals,
+            self.recent_30m.returns,
+            self.recent_60m.rentals,
+            self.recent_60m.returns,
+        )
+
     def __post_init__(self) -> None:
         _identifier(self.station_no)
         if (

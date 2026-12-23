@@ -34,6 +34,7 @@ from ai_backend.rebalancing.evaluation.dispatch import mock_network
 from ai_backend.rebalancing.evaluation.holdout import record_usage
 from ai_backend.rebalancing.evaluation.scenarios import scenario_engine
 from ai_backend.rebalancing.fieldops import vehicles
+from ai_backend.rebalancing.observations import RECENT_COLUMNS, RECENT_VALID
 from ai_backend.rebalancing.policies import ForecastMileage, NoMileage
 from ai_backend.rebalancing.predictors import FixedDemandPredictor
 from ai_backend.rebalancing.regions import get_region
@@ -51,11 +52,16 @@ class Meter:
 
     def decision(self, city):
         # step 이후의 info는 다음 관측이다. 행동을 고르기 직전의 행만 분모에 넣는다.
+        valid = city.stations[city.active, RECENT_VALID].astype(bool)
         self.coverage.append(
             {
                 "at": city.at.isoformat(),
                 "registered": len(city.active),
                 "active": int(city.active.sum()),
+                "complete_recent": int(valid.all(axis=1).sum()),
+                "valid_recent": dict(
+                    zip(RECENT_COLUMNS, valid.sum(axis=0).tolist(), strict=True)
+                ),
                 "inactive": dict(
                     Counter(reason for reason in city.inactive_reason if reason)
                 ),
@@ -255,12 +261,17 @@ def regression_summary(row):
     active = registered = 0
     inactive = Counter()
     checkpoints = {}
+    recent = Counter()
+    complete = 0
     for item in coverage:
         if item["active"] + sum(item["inactive"].values()) != item["registered"]:
             raise ValueError(f"{item['at']} 정책 적용·제외 건수 불일치")
         active += item["active"]
         registered += item["registered"]
         inactive.update(item["inactive"])
+        if "valid_recent" in item:
+            recent.update(item["valid_recent"])
+            complete += item["complete_recent"]
         slot = item["at"][11:16]
         if slot in {"00:00", "00:10", "00:30", "01:00"}:
             checkpoints[slot] = item
@@ -271,6 +282,15 @@ def regression_summary(row):
         "active_pct": 100 * active / registered if registered else None,
         "inactive": inactive,
         "checkpoints": checkpoints,
+        "recent": {
+            "complete": complete,
+            "valid": recent,
+            "valid_pct": {
+                name: 100 * n / active if active else None for name, n in recent.items()
+            },
+        }
+        if recent
+        else None,
         "routing_calls": sum(row["calls"].get(k, 0) for k in ("B12", "B13")),
         "totals": totals,
     }

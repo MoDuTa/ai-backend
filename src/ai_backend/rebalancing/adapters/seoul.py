@@ -25,6 +25,7 @@ from ai_backend.storage.inputs import input_path
 
 from .base import CityDay as SeoulDay
 from .base import return_options as return_options  # noqa: PLC0414 - 기존 서울 API 호환
+from .recent import RecentHour
 
 KST = timezone(timedelta(hours=9))
 
@@ -123,33 +124,33 @@ def load_hourly_inventory(drive: Path, day: date) -> dict[datetime, dict[str, in
 
 
 def _recent(drive: Path, start: datetime) -> dict[str, dict[int, Usage]]:
+    return _recent_hour(drive, start).slots
+
+
+def _recent_hour(drive: Path, start: datetime) -> RecentHour:
     previous = start - timedelta(hours=1)
     root = input_path(drive, RENTAL_COUNTS)
-    buckets = defaultdict(dict)
+    hour = RecentHour(start)
     # 자정 정각에는 전월만, 00:10~00:50에는 양쪽 월의 실적을 읽는다.
     last = start - timedelta(microseconds=1)
     for month in sorted({previous.strftime("%Y-%m"), last.strftime("%Y-%m")}):
         path = root / f"{month}.parquet"
         if not path.is_file():
+            hour.missing_months.append(month)
             continue
+        columns = ["station_no", "bucket_start_kst", "rental_count", "return_count"]
+        if "usage_status" in pq.read_schema(path).names:
+            columns.append("usage_status")
         frame = pq.read_table(
             path,
-            columns=["station_no", "bucket_start_kst", "rental_count", "return_count"],
+            columns=columns,
             filters=[
                 ("bucket_start_kst", ">=", previous),
                 ("bucket_start_kst", "<", start),
             ],
         ).to_pandas()
-        for number, at, rentals, returns in frame.itertuples(index=False, name=None):
-            slots = buckets[_station_key(number)]
-            seconds = (start - at).total_seconds()
-            if seconds % 600 or seconds in slots:
-                raise ValueError(f"직전 실적의 10분 경계 또는 중복 오류: {number} {at}")
-            slots[seconds] = Usage(
-                int(rentals) if pd.notna(rentals) else None,
-                int(returns) if pd.notna(returns) else None,
-            )
-    return buckets
+        hour.add(frame, _station_key)
+    return hour
 
 
 def _rides(
@@ -228,7 +229,7 @@ def load_seoul_day(
     month, points = _basis(drive, day)
     start = datetime.combine(day, time())
     stocks = _midnight(drive, start)
-    recent = _recent(drive, start)
+    recent = _recent_hour(drive, start)
     external = frozenset(map(_station_key, external_stations))
     closed = set(map(_station_key, closed_stations))
     assigned = {_station_key(k): v for k, v in (assignments or {}).items()}
@@ -257,10 +258,8 @@ def load_seoul_day(
             locations[number] = (float(row.latitude), float(row.longitude))
         else:
             issues["missing_coordinates"].append(number)
-        slots = recent.get(number, {})
-        if len(slots) < 6 or any(
-            v.rentals is None or v.returns is None for v in slots.values()
-        ):
+        history = recent.history(number)
+        if any(v.rentals is None or v.returns is None for v in history):
             issues["incomplete_history"].append(number)
         stations.append(
             StationState(
@@ -269,10 +268,7 @@ def load_seoul_day(
                 capacity,
                 inventory,
                 bool(valid and number not in closed),
-                usage_history=tuple(
-                    slots[sec] if sec in slots else Usage()
-                    for sec in range(3600, 0, -600)
-                ),
+                usage_history=history,
             )
         )
     initial = NetworkSnapshot(
@@ -296,4 +292,5 @@ def load_seoul_day(
         # 서울의 자정 실측에도 거치대 수 초과 재고가 있다. 물리적 반납 상한은 미확인이다.
         return_limit=ReturnLimit.UNLIMITED,
         unmapped_local_trips=unmapped,
+        recent_quality=recent.summary(points.index),
     )

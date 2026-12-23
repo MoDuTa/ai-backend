@@ -86,6 +86,38 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     assert list(recording.saved_options()[0]) == [first]
 
 
+def test_previous_policy_observation_is_replay_only(sample):
+    from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
+    from ai_backend.rebalancing.version import execution_version
+
+    def policy_record(**overrides):
+        key = validation.validate_day(sample, Settings("A", DAY, "average", 0))
+        folder = recording.root() / key
+        meta = recording.read_manifest(key)
+        version = execution_version(
+            "seoul", meta["purpose"], meta["forecast"]["version"], "E"
+        )
+        version.update(overrides)
+        meta["execution"] = version
+        meta["policy"].update(kind="E", execution=version)
+        raw = json.dumps(meta).encode()
+        (folder / "manifest.json").write_bytes(raw)
+        (folder / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
+        return key
+
+    previous = policy_record(
+        observation_schema_version="station-center-v1",
+        normalization_version="training-calibration-v1",
+    )
+    assert recording.read_manifest(previous)["policy"]["kind"] == "E"
+    with pytest.raises(ValueError, match="관측 판본"):
+        compare_replays(previous, policy_record())
+    with pytest.raises(ValueError, match="재생 판본"):
+        recording.read_manifest(
+            policy_record(observation_schema_version="station-center-v1")
+        )
+
+
 def test_versioned_replay_and_legacy_events_stay_separate(sample):
     from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
 

@@ -183,6 +183,8 @@ def test_two_steps_on_small_network(bench, tmp_path, mode):
             (at + timedelta(minutes=10)).isoformat(),
         ]
         assert [item["active"] for item in meter.coverage] == [3, 3]
+        assert [item["complete_recent"] for item in meter.coverage] == [3, 3]
+        assert all(len(item["valid_recent"]) == 6 for item in meter.coverage)
         if mode == "08":
             assert meter.totals["trained_actions"] == 6
     assert [station.inventory for station in city.stations] == [0, 6, 12]

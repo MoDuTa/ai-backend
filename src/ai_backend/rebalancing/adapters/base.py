@@ -29,6 +29,7 @@ class CityDay:
     return_limit: ReturnLimit = ReturnLimit.RACKS
     # 제외 집계에는 이월·외부 운행도 들어가므로 당일 지역 내 매핑 누락을 따로 둔다.
     unmapped_local_trips: int = 0
+    recent_quality: dict = field(default_factory=dict)
 
     def engine(
         self, *, radius_m: float = 300, neighbor_radius_m: float = 300, **components
@@ -83,6 +84,7 @@ class CityDay:
             "excluded": self.excluded,
             "affected_trips": self.affected_trips,
             "missing_history_months": self.missing_history_months,
+            "recent_quality": self.recent_quality,
             "issues": {name: len(ids) for name, ids in self.issues.items()},
         }
 

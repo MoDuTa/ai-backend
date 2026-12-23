@@ -159,9 +159,11 @@ def test_mixed_center_and_usage_gaps_do_not_disable_other_stations():
     policy = Joint(mileage=Mileage.RENTAL_100)
     scope = {s["stationId"]: s["centerId"] for s in data["stations"]}
     result = send(data, models(policy, scope=scope))
-    assert list(policy.seen[0].ranges) == ["101"]
+    # 최근 대여량 일부만 누락된 103은 유효하다. 센터·작업 미수신은 계속 제외한다.
+    assert list(policy.seen[0].ranges) == ["101", "103"]
     assert result["stations"][0]["mileage"]["rentalMileage"] == 100
-    assert [s["rlAvailable"] for s in result["stations"]] == [True, False, False, False]
+    assert result["stations"][2]["mileage"]["rentalMileage"] == 100
+    assert [s["rlAvailable"] for s in result["stations"]] == [True, False, True, False]
     assert all(s["predictionAvailable"] for s in result["stations"])
     assert sum(len(c["stations"]) for c in result["centers"]) == 4
 

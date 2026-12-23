@@ -30,6 +30,7 @@ from ai_backend.rebalancing.mileage_model import ActiveRows, JointModel, Mileage
 from ai_backend.rebalancing.mileage_training import (
     PPOSettings,
     _advantages,
+    _calibrate,
     _collect,
     _surrogate,
     train_joint,
@@ -81,6 +82,42 @@ def build(day, seed, *, initial=CITY, policy=None):
 
 def environment(space=ActionSpace.MILEAGE, factory=build):
     return RebalancingEnv([AT.date()], LAYOUT, factory, space=space, max_steps=4)
+
+
+@pytest.mark.parametrize("model_type", [MileageModel, JointModel])
+def test_calibration_excludes_missing_direction_but_keeps_measured_zero(model_type):
+    from ai_backend.rebalancing.observations import RECENT_VALID, RECENT_VALUES
+
+    def factory(day, seed):
+        stations = tuple(
+            replace(s, usage_history=(usage,) * 6)
+            for s, usage in zip(
+                (A, B, C), (Usage(0, None), Usage(4, None), Usage()), strict=True
+            )
+        )
+        return SimulationEngine(
+            replace(CITY, stations=stations),
+            [],
+            predictor=FixedDemandPredictor(StationForecast(ZERO, ZERO, ZERO)),
+            operating_ranges=lambda s: dict.fromkeys(
+                s.by_station, InventoryRange(5, 10, 15)
+            ),
+        )
+
+    model = model_type(LAYOUT)
+    env = RebalancingEnv([AT.date()], LAYOUT, factory, space=model.space, max_steps=1)
+    _calibrate(env, model, 42)
+    # 대여 평균은 0과 4만 사용하고, 한 번도 관측되지 않은 반납은 기본 0·1이다.
+    assert model.mean[RECENT_VALUES].tolist() == [2, 0, 6, 0, 12, 0]
+    assert model.scale[RECENT_VALUES].tolist() == [2, 1, 6, 1, 12, 1]
+    rows, _ = env.reset(seed=42)
+    assert env.current.active.tolist() == [True, True, True, False]
+    normalized = model.normalize(torch.from_numpy(rows.copy()))
+    assert normalized[0, RECENT_VALUES].tolist() == [-1, 0, -1, 0, -1, 0]
+    assert normalized[0, RECENT_VALID].tolist() == [1, 0, 1, 0, 1, 0]
+    assert (
+        not normalized[2, RECENT_VALUES].any() and not normalized[2, RECENT_VALID].any()
+    )
 
 
 def test_train_updates_actor_and_value_replays_seed_and_hands_off_trucks():
