@@ -1,6 +1,11 @@
-"""서울 전역 기준 정책. 두 정책 모두 트럭 개입률은 FieldOps 규칙에 맡긴다."""
+"""지역 공통 기준 정책. 두 정책 모두 트럭 개입률은 FieldOps 규칙에 맡긴다."""
+
+from collections import Counter
+from datetime import timedelta
+from enum import StrEnum
 
 from .contracts import Mileage, PolicyInput, StationAction
+from .engine.inventory import net_changes, stock_limits
 
 
 class NoMileage:
@@ -12,28 +17,81 @@ class NoMileage:
         }
 
 
+class RiskRule(StrEnum):
+    SAFETY = "safety"
+    REMAINING = "remaining"
+    REMAINING_OR_SAFETY = "remaining_or_safety"
+
+
+def remaining_limits(observation: PolicyInput, key: str) -> tuple[int, int] | None:
+    """B안. 30분 이후부터 기존 계획 만료까지 정확히 분리되는 구간만 사용한다."""
+    plan = observation.range_plans.get(key)
+    forecast = observation.forecasts.get(key)
+    if plan is None or plan.expires_at is None or forecast is None:
+        return None
+    left = plan.expires_at - observation.snapshot.at
+    if left == timedelta(minutes=60):
+        tail = None
+    elif left == timedelta(minutes=120) and forecast.last_60m is not None:
+        tail = forecast.last_60m
+    else:
+        # 08:10의 10:00 만료처럼 구간을 잘라야 하거나 30분 뒤 이미 만료한다.
+        return None
+    lower, upper = stock_limits(
+        observation.snapshot.by_station[key].capacity,
+        observation.safety_stock,
+        observation.spare_capacity,
+        net_changes(forecast.next_30m, tail),
+    )
+    return (lower, upper) if lower <= upper else None
+
+
 class ForecastMileage:
-    """유효한 30분 전망과 재고 기준이 모두 있을 때만 정책을 발행한다."""
+    """현재 기준은 적용 가능 여부에만 쓰고 30분 뒤 위험을 독립적으로 판정한다."""
+
+    def __init__(
+        self, rule: RiskRule = RiskRule.SAFETY, *, audit: Counter[str] | None = None
+    ):
+        self.rule = RiskRule(rule)
+        self.audit = audit
 
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
         actions = {}
         for key, projection in observation.projections.items():
             station = observation.snapshot.by_station[key]
-            bounds = observation.ranges.get(key)
             if (
-                bounds is None
+                key not in observation.ranges
                 or not station.operating
                 or station.inventory is None
                 or not station.capacity
             ):
                 continue
+            if self.audit is not None:
+                self.audit["eligible"] += 1
+            limits = None
+            if self.rule != RiskRule.SAFETY:
+                limits = remaining_limits(observation, key)
+                if self.audit is not None and limits is None:
+                    self.audit[
+                        "deferred" if self.rule == RiskRule.REMAINING else "fallback"
+                    ] += 1
+                if limits is None and self.rule == RiskRule.REMAINING:
+                    continue
+            # A안의 경계에는 예측 수요를 다시 넣지 않는다.
+            lower, upper = limits or (
+                observation.safety_stock,
+                station.capacity - observation.spare_capacity,
+            )
+            stock = projection.after_30m
             if observation.budget is not None and not observation.budget.can_offer:
                 mileage = Mileage.NONE
-            elif projection.after_30m < bounds.minimum:
+            elif stock <= 0 or stock < lower:
                 mileage = Mileage.RETURN_100
-            elif projection.after_30m > bounds.maximum:
+            elif stock > upper:
                 mileage = Mileage.RENTAL_100
             else:
                 mileage = Mileage.NONE
             actions[key] = StationAction(mileage)
+            if self.audit is not None:
+                self.audit[mileage.value] += 1
         return actions

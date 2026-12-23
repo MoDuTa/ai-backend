@@ -12,8 +12,8 @@ from ..engine import CitizenResponse, MileageLimits
 from ..experiment_settings import DEFAULT_EXPERIMENT
 from ..fieldops.routing import CAPACITY, RoutingSettings, Truck, units
 from ..fieldops.vehicles import VehicleFleet
-from ..policies import ForecastMileage, NoMileage
-from .day import STEPS, run_day
+from ..policies import ForecastMileage, NoMileage, RiskRule
+from .day import STEPS, ratio, run_day
 from .dispatch import mock_network
 
 
@@ -105,6 +105,8 @@ def compare_policies(
     average: DemandPredictor,
     *,
     supervised: DemandPredictor | None = None,
+    risk_rule: RiskRule = RiskRule.SAFETY,
+    shorten_ranges: bool = True,
     centers: int = 6,
     seed: int = 42,
     limits: MileageLimits | None = None,
@@ -117,6 +119,7 @@ def compare_policies(
     empty = tuple(replace(c, active_trucks=0, free_slots=0) for c in network.centers)
     baseline = replace(data, initial=replace(network, centers=empty))
     common = {
+        "shorten_ranges": shorten_ranges,
         "response": CitizenResponse(seed=seed),
         "mileage_limits": limits,
         "mileage_seed": seed,
@@ -125,20 +128,30 @@ def compare_policies(
     engine = baseline.engine(predictor=average, policy=NoMileage(), **common)
     scenarios = {"A": run_day(engine, mock=False)}
     del engine
-    for name, predictor, policy in (
-        ("B", average, NoMileage()),
-        ("C", average, ForecastMileage()),
-        ("D", supervised, ForecastMileage()),
+    for name, predictor in (
+        ("B", average),
+        ("C", average),
+        ("D", supervised),
     ):
         if predictor is None:
             continue
+        audit = Counter()
+        policy = NoMileage() if name == "B" else ForecastMileage(risk_rule, audit=audit)
         log(f"{name} {type(policy).__name__} · {type(predictor).__name__}")
         scenarios[name] = routed_day(routed, predictor, log, policy=policy, **common)
+        if name != "B":
+            scenarios[name]["rule_decisions"] = {
+                **audit,
+                "fallback_rate": ratio(audit["fallback"], audit["eligible"]),
+                "deferred_rate": ratio(audit["deferred"], audit["eligible"]),
+            }
     return {
         "inputs": data.summary(),
         "seed": seed,
         "synthetic_centers": centers,
         "average_predictor": type(average).__name__,
+        "risk_rule": RiskRule(risk_rule).value,
+        "shorten_ranges": shorten_ranges,
         "supervised_predictor": type(supervised).__name__
         if supervised is not None
         else None,

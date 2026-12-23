@@ -10,7 +10,7 @@ DEVELOPMENT = "development"
 PURPOSES = (DEVELOPMENT, "main")
 
 # 같은 크기의 텐서라도 의미가 바뀌면 해당 판본을 올린다. 코드 전체의 해시는 재개 시 별도 검사한다.
-ENVIRONMENT_VERSION = "city-day-v1"
+ENVIRONMENT_VERSION = "city-day-v2"
 OBSERVATION_VERSION = "station-center-v2"
 ACTION_VERSION = "mileage-100-v1"
 MASK_VERSION = "active-target-budget-v1"
@@ -50,7 +50,9 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
         "environment_version": ENVIRONMENT_VERSION,
         "reward_version": REWARD_VERSION,
     }
-    if kind in ("none", "rule"):
+    if kind == "rule":
+        return {**result, "policy_version": "forecast-safety-v2"}
+    if kind == "none":
         return {**result, "policy_version": "baseline-v1"}
     from .joint_policy import ActionSpace
 

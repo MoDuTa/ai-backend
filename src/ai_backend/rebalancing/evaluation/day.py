@@ -295,6 +295,7 @@ def run_day(
             "forecast_120m": controls["long"],
             "forecast_120m_rate": ratio(controls["long"], ready * controls["plans"]),
             "range_status_all_stations": dict(ranges),
+            "range_calculations": engine.range_statistics,
         },
         "first_rental": _attempts(rentals),
         "first_return": _attempts(returns),

@@ -25,7 +25,7 @@ from .citizens import CitizenChoice, CitizenResponse, ReturnOption
 from .cutoff import LEAD, CutoffWindow, Opening
 from .dispatch_history import DispatchHistory
 from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
-from .inventory import InventoryPlanner, RangeProvider
+from .inventory import InventoryPlanner, RangeProvider, planning_period
 from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
 from .network import EMPTY_WORK, Interval, ReturnLimit, with_work
 from .rewards import StepReward, score_interval
@@ -54,11 +54,6 @@ class VehicleOperations(Protocol):
     def start(self, queue: EventQueue, at: datetime, stop: datetime) -> None: ...
     def complete(self, event: TruckCompletion, result: EventResult) -> None: ...
     def finish(self, interval: Interval) -> None: ...
-
-
-def planning_period(at: datetime) -> datetime:
-    """서울 재고 기준을 새로 산출하는 2시간 구간의 시작."""
-    return at.replace(hour=at.hour // 2 * 2, minute=0, second=0, microsecond=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +100,7 @@ class SimulationEngine:
         predictor: DemandPredictor | None = None,
         safety_stock: int = 2,
         spare_capacity: int = 2,
+        shorten_ranges: bool = True,
         operating_ranges: RangeProvider | None = None,
         policy: MileagePolicy | None = None,
         dispatcher: DispatchPolicy | None = None,
@@ -195,7 +191,12 @@ class SimulationEngine:
         self._balance = self._fleet.measure(initial)
         self._snapshot = initial
         self._predictor = predictor
-        self._planner = InventoryPlanner(safety_stock, spare_capacity, operating_ranges)
+        self._planner = InventoryPlanner(
+            safety_stock,
+            spare_capacity,
+            operating_ranges,
+            shorten_ranges=shorten_ranges,
+        )
         self._policy = policy
         if dispatcher is not None and vehicles is not None:
             raise ValueError("모의 배차와 차량 배차는 동시에 사용할 수 없습니다.")
@@ -289,6 +290,7 @@ class SimulationEngine:
             "initial_forecast_sha256": digest(sorted(observation.forecasts.items())),
             "initial_ranges_sha256": digest(sorted(observation.ranges.items())),
             "inventory": [self._planner.safety_stock, self._planner.spare_capacity],
+            "shorten_ranges": self._planner.shorten_ranges,
             "return_limit": self.return_limit.value,
             "citizen_intercept": self._fleet.response.intercept,
             "citizen_seed": self._fleet.response.seed,
@@ -331,6 +333,10 @@ class SimulationEngine:
         return MappingProxyType(self._fleet.pending)
 
     @property
+    def range_statistics(self) -> dict[str, int]:
+        return dict(self._planner.stats)
+
+    @property
     def full_plan(self) -> bool:
         at = self.snapshot.at
         if at == planning_period(at):
@@ -347,7 +353,9 @@ class SimulationEngine:
             visible = window.snapshot if window else self.snapshot
             full_plan = self.full_plan
             forecasts = (
-                self._predictor.predict(visible, full_plan=full_plan)
+                self._predictor.predict(
+                    visible, full_plan=full_plan or self._planner.needs_refresh(at)
+                )
                 if self._predictor is not None
                 else {}
             )

@@ -69,7 +69,7 @@ uv run --locked python -m ai_backend.rebalancing.benchmark `
 
 CLI는 A~C를 실행합니다. [비교 함수](../../src/ai_backend/rebalancing/evaluation/fleet.py)의 `compare_policies(day, average, supervised=predictor, centers=6, seed=42)`에 `DemandPredictor` 구현체를 주면 D도 실행합니다. 같은 초기 재고·운행·합성 권역을 쓰며 각 실행의 지급 원장과 차량은 독립적입니다. 예측기는 호출 간 이전 시나리오의 상태를 유지하지 않아야 합니다.
 
-[규칙 지급](../../src/ai_backend/rebalancing/policies.py)은 30분 예상 재고가 하한 미만이면 반납 100P, 상한 초과면 대여 100P입니다. 양쪽 경계와 범위 안은 명시적 미지급입니다. 전망이나 기준이 없으면 해당 지점에 지급 정책을 발행하지 않습니다. 차량은 기존 FieldOps 규칙에 맡깁니다.
+[규칙 지급](../../src/ai_backend/rebalancing/policies.py)은 [안전 기준](../reinforcement/inventory-policy.md)에 따라 30분 예상 재고가 0 이하이거나 안전 재고 미만이면 반납 100P, 거치대 수에서 여유 공간을 뺀 값보다 크면 대여 100P입니다. 그 외에는 미지급입니다. 전망이나 기준이 없으면 해당 지점에 지급 정책을 발행하지 않습니다. 차량은 기존 FieldOps 규칙에 맡깁니다.
 
 `engine.step().reward`의 `seoul`과 `by_center`에서 10분 단위 원지표를 얻고 `.score()`로 보상을 계산합니다. 하루 JSON은 `scenarios.C.reward.seoul` 같은 경로에 누적 원지표와 점수를 기록합니다. 점수는 0에 가까울수록 좋습니다.
 
@@ -417,8 +417,8 @@ assert engine.observe().projections["102"].after_120m is None
 ```
 
 - **전망** — 현재 재고에 각 시점까지의 누적 반납량을 더하고 누적 대여량을 뺍니다. 예측한 이용 건수의 음수는 0으로 제한합니다. 소수와 예상 재고의 부호는 그대로 유지합니다. 차량 배정량은 예상 재고에 미리 넣지 않습니다.
-- **기준** — `safety_stock`과 `spare_capacity`의 기본값은 각각 2대입니다. [재고 산식](../../RF.md#적정-재고와-배차)으로 산출한 값은 다음 전체 계획 때 교체합니다. `operating_ranges(snapshot)`을 주입하면 매 단계 유효한 운영 기준을 `{대여소 번호: InventoryRange}`로 제공할 수 있습니다. 거치대 수를 넘는 기준은 사용하지 않습니다.
-- **산출 상태** — `obs.range_status`는 운영 기준 적용(`operating`), 모의 기준 적용(`computed`), 초기화 불가(`unavailable`), 전체 계획 대기(`waiting_for_plan`), 전체 계획 시 예측 부재(`missing_forecast`), 120분 전망 누락(`missing_120m`), 최소가 최대보다 큰 경우(`infeasible`)를 구분합니다. 기준이 없으면 `ranges`에서 해당 키를 생략합니다. 현재 전망은 `projections`에서 별도로 확인합니다.
+- **기준** — `safety_stock`과 `spare_capacity`의 기본값은 각각 2대입니다. [재고 산식](../../RF.md#적정-재고와-배차)으로 산출한 값은 다음 전체 계획 때 교체합니다. 120분 범위가 역전되면 기본적으로 60분, 30분 순으로 단축하고 해당 지점만 만료 시 다시 평가합니다. `shorten_ranges=False`로 단축을 끌 수 있습니다. `operating_ranges(snapshot)`을 주입하면 매 단계 유효한 운영 기준을 `{대여소 번호: InventoryRange}`로 제공할 수 있습니다. 거치대 수를 넘는 기준은 사용하지 않습니다.
+- **산출 상태** — `obs.range_status`는 운영 기준 적용(`operating`), 모의 120분 기준 적용(`computed`), 단축 적용(`shortened`), 초기화 불가(`unavailable`), 전체 계획 대기(`waiting_for_plan`), 전체 계획 시 예측 부재(`missing_forecast`), 120분 전망 누락(`missing_120m`), 허용한 구간 모두 최소가 최대보다 큰 경우(`infeasible`)를 구분합니다. 기준이 없으면 `ranges`에서 해당 키를 생략합니다. 현재 전망은 `projections`에서 별도로 확인합니다.
 - **시민 실적** — 직전 10·30·60분은 결정 시각 직전까지 성공한 대여·반납만 집계합니다. 전날의 10분 실적부터 시작해 최대 여섯 칸을 유지하며 누락된 방향은 미확인으로 남깁니다. `snapshot.neighbor_10m`은 주변 운영 지점의 직전 10분 합계입니다. 서울의 `neighbor_radius_m` 기본값은 300m이며 반납 재탐색 반경과 독립적으로 바꿀 수 있습니다. 자기 자신을 제외하고, 이웃이 없으면 키를 생략합니다.
 
 ## 시민 대여·반납 선택과 마일리지 반응

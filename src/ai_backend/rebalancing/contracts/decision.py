@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum, StrEnum
 from math import isfinite
 from types import MappingProxyType
@@ -67,11 +68,22 @@ class InventoryProjection:
 class RangeStatus(StrEnum):
     OPERATING = "operating"
     COMPUTED = "computed"
+    SHORTENED = "shortened"
     UNAVAILABLE = "unavailable"
     WAITING_FOR_PLAN = "waiting_for_plan"
     MISSING_FORECAST = "missing_forecast"
     MISSING_120M = "missing_120m"
     INFEASIBLE = "infeasible"
+
+
+@dataclass(frozen=True, slots=True)
+class RangePlan:
+    """모의 기준의 유효 구간과 단축 전 120분 하한·상한의 충돌 크기(대)."""
+
+    calculated_at: datetime
+    expires_at: datetime | None
+    horizon_minutes: int | None
+    conflict: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,8 +122,13 @@ class PolicyInput:
     # 전체 차량 경로를 확인했을 때에만 방문이 없는 지점의 미기재 잔량을 0으로 읽는다.
     complete_routes: bool = False
     budget: CityBudget | None = None
+    range_plans: Mapping[str, RangePlan] = field(default_factory=dict)
+    safety_stock: int = 2
+    spare_capacity: int = 2
 
     def __post_init__(self) -> None:
+        _count(self.safety_stock)
+        _count(self.spare_capacity)
         if self.budget is not None and not isinstance(self.budget, CityBudget):
             raise TypeError("도시 일 예산은 CityBudget으로 지정하세요.")
         if type(self.complete_routes) is not bool:
@@ -121,6 +138,7 @@ class PolicyInput:
             ("ranges", InventoryRange),
             ("projections", InventoryProjection),
             ("range_status", RangeStatus),
+            ("range_plans", RangePlan),
         ):
             values = dict(getattr(self, name))
             for station_no, value in values.items():

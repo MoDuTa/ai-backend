@@ -92,10 +92,10 @@ def test_reward_example_and_sensitivity():
 @pytest.mark.parametrize(
     ("stock", "expected"),
     [
-        (0.9, Mileage.RETURN_100),
-        (1, Mileage.NONE),
-        (3, Mileage.NONE),
-        (3.1, Mileage.RENTAL_100),
+        (1.9, Mileage.RETURN_100),
+        (2, Mileage.NONE),
+        (18, Mileage.NONE),
+        (18.1, Mileage.RENTAL_100),
     ],
 )
 def test_rule_uses_30m_only_and_excludes_unavailable(stock, expected):
@@ -220,7 +220,8 @@ def test_day_preserves_unassigned_and_worst_station():
     assert report["most_first_failures"] == [{"station_no": "B", "failures": 1}]
 
 
-def test_a_to_d_reuse_inputs_with_injected_predictor():
+@pytest.mark.parametrize(("first", "points"), [(Demand(0, 10), 0), (Demand(1, 0), 100)])
+def test_a_to_d_reuse_inputs_with_injected_predictor(first, points):
     stations = tuple(replace(s, center_id=None, inventory=2) for s in (A, B))
     data = SeoulDay(
         "2024-12",
@@ -236,7 +237,7 @@ def test_a_to_d_reuse_inputs_with_injected_predictor():
     )
     quiet = FixedDemandPredictor(StationForecast(ZERO, ZERO, ZERO))
     # 지도학습 예측기 연결 지점에는 손계산용 고정 출력을 주입한다.
-    busy = FixedDemandPredictor(StationForecast(Demand(0, 10), ZERO, ZERO))
+    busy = FixedDemandPredictor(StationForecast(first, ZERO, ZERO))
     runs = compare_policies(
         data, quiet, supervised=busy, centers=2, log=lambda _: None
     )["scenarios"]
@@ -248,4 +249,7 @@ def test_a_to_d_reuse_inputs_with_injected_predictor():
     assert all(r["steps"] == 144 for r in runs.values())
     assert runs["A"]["reward"]["seoul"] == runs["B"]["reward"]["seoul"]
     assert runs["C"]["reward"]["seoul"]["approved_points"] == 0
-    assert runs["D"]["reward"]["seoul"]["approved_points"] == 100
+    assert runs["D"]["reward"]["seoul"]["approved_points"] == points
+    assert runs["D"]["rule_decisions"]["eligible"] == 2 * 144
+    assert runs["D"]["rule_decisions"]["fallback_rate"] == 0
+    assert runs["D"]["coverage"]["range_calculations"]["selected_120m"] == 2 * 12

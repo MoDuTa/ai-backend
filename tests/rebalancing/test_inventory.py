@@ -1,5 +1,6 @@
 """2시간 재고 기준의 수명과 10분마다 이동하는 시민 이용량 구간."""
 
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
@@ -10,6 +11,7 @@ from ai_backend.rebalancing.contracts import (
     Demand,
     InventoryProjection,
     InventoryRange,
+    Mileage,
     NetworkSnapshot,
     RangeStatus,
     StationForecast,
@@ -17,8 +19,15 @@ from ai_backend.rebalancing.contracts import (
     TruckTask,
     Usage,
 )
-from ai_backend.rebalancing.engine import SimulationEngine, Trip, TruckCompletion
+from ai_backend.rebalancing.engine import (
+    ReturnLimit,
+    SimulationEngine,
+    Trip,
+    TruckCompletion,
+)
 from ai_backend.rebalancing.engine.inventory import cumulative_net
+from ai_backend.rebalancing.fieldops.goals import emergency_pickup
+from ai_backend.rebalancing.policies import ForecastMileage, RiskRule, remaining_limits
 from ai_backend.rebalancing.predictors import FixedDemandPredictor
 
 AT = datetime(2025, 2, 12, 8, tzinfo=timezone(timedelta(hours=9)))
@@ -29,6 +38,144 @@ CENTERS = (CenterState("east", 1, 2, 0, 4), CenterState("west"))
 CITY = NetworkSnapshot(AT, (A, B), CENTERS)
 ZERO = Demand(0, 0)
 BASE = StationForecast(Demand(3, 0), Demand(0, 2), Demand(0, 4))
+
+
+@pytest.mark.parametrize("outflow", [True, False])
+def test_rule_does_not_count_first_half_hour_twice(outflow):
+    # P11: 누적 변화 0, -6, -8, -4와 그 반대 방향.
+    forecast = (
+        StationForecast(Demand(6, 0), Demand(2, 0), Demand(0, 4))
+        if outflow
+        else StationForecast(Demand(0, 6), Demand(0, 2), Demand(4, 0))
+    )
+    city = replace(CITY, stations=(replace(A, inventory=12 if outflow else 8), B))
+    obs = SimulationEngine(city, [], predictor=FixedDemandPredictor(forecast)).observe()
+    assert obs.ranges["A"] == (
+        InventoryRange(10, 14, 18) if outflow else InventoryRange(2, 6, 10)
+    )
+    assert obs.projections["A"].after_30m == (6 if outflow else 14)
+    assert ForecastMileage().decide(obs)["A"].mileage == Mileage.NONE
+    assert remaining_limits(obs, "A") == (4, 16)
+    assert ForecastMileage(RiskRule.REMAINING).decide(obs)["A"].mileage == Mileage.NONE
+
+
+def test_remaining_demand_and_midperiod_fallback_use_latest_stock():
+    base = StationForecast(Demand(6, 0), Demand(2, 0), Demand(0, 4))
+    city = replace(CITY, stations=(replace(A, inventory=9), B))
+    engine = SimulationEngine(
+        city, [Trip("ride", AT, AT + M, "A", "B")], predictor=FixedDemandPredictor(base)
+    )
+    engine.schedule_completion(
+        TruckCompletion("t", AT + 2 * M, TruckTask("truck", "A", delivery=2))
+    )
+    obs = engine.step().plan.decision.observation
+    rule_b = ForecastMileage(RiskRule.REMAINING)
+    # 3대는 안전 재고 이상이지만 남은 수요까지 고려하면 하한 4대에 미달한다.
+    assert ForecastMileage().decide(obs)["A"].mileage == Mileage.NONE
+    assert rule_b.decide(obs)["A"].mileage == Mileage.RETURN_100
+    now = engine.observe()
+    assert now.snapshot.by_station["A"].inventory == 10
+    assert now.projections["A"].after_30m == 4
+    assert now.ranges == obs.ranges
+    assert remaining_limits(now, "A") is None
+    assert "A" not in rule_b.decide(now)
+    audit = Counter()
+    fallback = ForecastMileage(RiskRule.REMAINING_OR_SAFETY, audit=audit)
+    assert fallback.decide(now)["A"].mileage == Mileage.NONE
+    assert audit["eligible"] == audit["fallback"] == 2
+    for _ in range(5):
+        engine.step()
+    assert remaining_limits(engine.observe(), "A") == (4, 18)
+
+
+def test_safety_thresholds_follow_engine_but_zero_stock_still_counts():
+    city = replace(CITY, stations=(replace(A, inventory=19), B))
+    obs = SimulationEngine(
+        city,
+        [],
+        predictor=FixedDemandPredictor(StationForecast(ZERO, ZERO, ZERO)),
+        safety_stock=0,
+        spare_capacity=1,
+    ).observe()
+    actions = ForecastMileage().decide(obs)
+    assert actions["A"].mileage == Mileage.NONE
+    assert actions["B"].mileage == Mileage.RETURN_100
+
+
+def test_shortening_uses_same_forecast_and_refreshes_only_expired_station():
+    calls = []
+
+    class Predictor:
+        def predict(self, snapshot, *, full_plan):
+            minute = (snapshot.at - AT) // M
+            if full_plan:
+                calls.append(minute)
+            first = StationForecast(ZERO, ZERO, Demand(20, 0))
+            second = StationForecast(Demand(3, 0), Demand(17, 0), ZERO)
+            return {
+                "A": first if minute in (0, 90) else second,
+                "B": BASE if minute == 0 else first,
+            }
+
+    engine = SimulationEngine(CITY, [], predictor=Predictor())
+    views = {
+        minute: engine.step().plan.decision.observation for minute in range(0, 131, 10)
+    }
+    assert calls == [0, 60, 90, 120]
+    first = views[0].range_plans["A"]
+    assert first.conflict == 4 and first.horizon_minutes == 60
+    assert views[50].range_plans["A"] == first
+    assert views[50].ranges["A"] == InventoryRange(2, 10, 18)
+    assert views[60].range_status["A"] == RangeStatus.SHORTENED
+    assert views[60].range_plans["A"].horizon_minutes == 30
+    assert views[60].ranges["A"] == InventoryRange(5, 11, 18)
+    assert views[60].projections["A"].after_120m is None
+    assert views[90].range_plans["A"].expires_at == AT + 120 * M
+    assert views[110].range_plans["B"] == views[0].range_plans["B"]
+    assert views[120].range_plans["B"].calculated_at == AT + 120 * M
+    assert views[130].range_plans == views[120].range_plans
+    assert engine.range_statistics["exception_refreshes"] == 2
+
+
+def test_expired_range_is_not_extended_when_long_forecast_is_missing():
+    class Predictor:
+        def predict(self, snapshot, *, full_plan):
+            if snapshot.at == AT:
+                return {"A": StationForecast(ZERO, Demand(20, 0), ZERO)}
+            return {"A": StationForecast(ZERO, ZERO)}
+
+    held = SimulationEngine(
+        CITY, [], predictor=Predictor(), shorten_ranges=False
+    ).observe()
+    assert held.range_status["A"] == RangeStatus.INFEASIBLE
+    assert held.range_plans["A"].conflict == 4
+    assert not held.ranges
+    engine = SimulationEngine(CITY, [], predictor=Predictor())
+    for _ in range(3):
+        assert "A" in engine.step().plan.decision.observation.ranges
+    obs = engine.observe()
+    assert obs.range_status["A"] == RangeStatus.MISSING_120M
+    assert not obs.ranges and not obs.range_plans and not ForecastMileage().decide(obs)
+
+
+def test_seoul_emergency_pickup_does_not_cap_returns_or_change_forecast_threshold():
+    for n in (0, 19, 20, 21, 29, 30, 40, 49, 50, 51):
+        assert emergency_pickup(replace(B, inventory=n), percent=250) == (n >= 50)
+    for n in (17, 18):
+        assert emergency_pickup(replace(B, capacity=7, inventory=n), percent=250) == (
+            n >= 18
+        )
+    assert not emergency_pickup(replace(B, capacity=0), percent=250)
+    assert not emergency_pickup(replace(B, inventory=None), percent=250)
+    city = replace(CITY, stations=(A, replace(B, inventory=50)))
+    engine = SimulationEngine(
+        city,
+        [Trip("ride", AT, AT + M, "A", "B")],
+        predictor=FixedDemandPredictor(StationForecast(ZERO, ZERO, ZERO)),
+        return_limit=ReturnLimit.UNLIMITED,
+    )
+    assert engine.observe().ranges["B"].maximum == 18
+    assert engine.step().snapshot.by_station["B"].inventory == 51
 
 
 def test_rf_example_reaches_policy_and_never_changes_physical_inventory():

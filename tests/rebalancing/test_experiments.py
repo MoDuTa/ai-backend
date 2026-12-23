@@ -62,7 +62,8 @@ class Policy(NoMileage):
 
 def test_seven_cases_share_state_and_reuse_e():
     e, f = Policy(), Policy()
-    busy = FixedDemandPredictor(StationForecast(Demand(0, 10), ZERO, ZERO))
+    # 2대에서 1대가 남는 전망. 도착지의 반납에 100P를 지급한다.
+    busy = FixedDemandPredictor(StationForecast(Demand(1, 0), ZERO, ZERO))
     case = run_cases(
         city(),
         quiet(),
