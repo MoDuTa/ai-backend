@@ -71,9 +71,61 @@ def append_and_check(plan, month, extra, prepare):
     for p in roots:
         assert len(list(p.glob("*.parquet"))) == 3
         assert (p / bundle.ESTIMATED).is_file()
+    check_estimate_conflict(plan, month, shared, before)
     (shared / bundle.ESTIMATED).write_bytes(b"broken")
-    with pytest.raises((ValueError, OSError)):
-        recorded_pc.publish(month, before)
+    for pc in (recorded_pc, plan):
+        with pytest.raises((ValueError, OSError)):
+            pc.publish(month, before)
+
+
+def check_estimate_conflict(plan, month, shared, recorded_id):
+    import pyarrow.parquet as pq
+
+    from ai_backend.features.dataset_sharing import publish_monthly_dataset
+    from ai_backend.flows.monthly_pipeline import verified_dataset_id
+
+    # 두 PC가 모두 추정 정답을 갖지만 추정 근거의 판본만 다른 경우다.
+    path = shared / "manifest.json"
+    info = json.loads(path.read_bytes())
+    source = info["target_files"][bundle.ESTIMATED]["sources"][0]
+    source["sha256"] = "0" * 64
+    path.write_text(json.dumps(info), encoding="utf8")
+    snapshot = {p: (checksum(p), p.stat().st_mtime_ns) for p in shared.iterdir()}
+    assert plan.publish(month, recorded_id) == shared
+    for policy in bundle.policies(plan.region)[1:]:
+        with pytest.raises(FileExistsError):
+            publish_monthly_dataset(
+                plan.folder(month), plan.datasets, plan.drive,
+                region=plan.region, selected_policy=policy,
+            )
+    with pytest.raises(FileExistsError):
+        publish_monthly_dataset(plan.folder(month), plan.datasets, plan.drive, region=plan.region)
+    assert snapshot == {p: (checksum(p), p.stat().st_mtime_ns) for p in shared.iterdir()}
+
+    # 추정 파일 자체의 해시가 다른 정상 판본도 기록본만 재사용한다.
+    estimated = shared / bundle.ESTIMATED
+    pq.write_table(pq.read_table(estimated), estimated, compression="gzip")
+    digest = checksum(estimated)
+    assert digest != info["target_files"][bundle.ESTIMATED]["sha256"]
+    quality = shared / "quality.json"
+    report = json.loads(quality.read_bytes())
+    for data in (info, report):
+        data["target_files"][bundle.ESTIMATED]["sha256"] = digest
+    quality.write_text(json.dumps(report), encoding="utf8")
+    info["quality_sha256"] = checksum(quality)
+    path.write_text(json.dumps(info), encoding="utf8")
+    assert verified_dataset_id(shared, info, plan.selected_policy) == recorded_id
+    assert plan.publish(month, recorded_id) == shared
+    assert checksum(estimated) == digest
+
+    path.write_text(json.dumps({**info, "local_only": True}), encoding="utf8")
+    with pytest.raises(ValueError, match="로컬 전용"):
+        plan.publish(month, recorded_id)
+    # 기록본의 입력 판본까지 다르면 기록 정책에서도 재사용할 수 없다.
+    path.write_text(json.dumps({**info, "source_versions": []}), encoding="utf8")
+    with pytest.raises(FileExistsError):
+        plan.publish(month, recorded_id)
+    path.write_text(json.dumps(info), encoding="utf8")
 
 
 def seoul_plan(tmp_path):

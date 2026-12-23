@@ -265,13 +265,11 @@ def recorded_quality(report):
     )
 
 
-def is_estimate_append(old, new):
-    """추정 정답만 보완한 같은 판본인지 게시와 조회에서 동일하게 확인한다."""
+def same_recorded_version(old, new):
+    """추정 정답의 유무나 판본과 무관하게 공통 피처·기록 정답의 판본을 대조한다."""
     return (
         is_bundle(old)
         and is_bundle(new)
-        and ESTIMATED not in names(old)
-        and ESTIMATED in names(new)
         and all(
             old.get(key) == new.get(key)
             for key in (
@@ -291,7 +289,16 @@ def is_estimate_append(old, new):
                 "station_identity",
             )
         )
-        and old["target_files"][RECORDED] == new["target_files"][RECORDED]
+        and _target_entry(old, RECORDED) == _target_entry(new, RECORDED)
+    )
+
+
+def is_estimate_append(old, new):
+    """조회 중 명세 갱신은 기록본에 추정 정답만 새로 추가된 경우로 한정한다."""
+    return (
+        same_recorded_version(old, new)
+        and ESTIMATED not in names(old)
+        and ESTIMATED in names(new)
         and not (old.get("local_only") and not new.get("local_only"))
     )
 

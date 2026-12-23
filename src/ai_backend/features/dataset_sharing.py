@@ -30,7 +30,10 @@ def _recorded_copy_matches(destination: Path, manifest: dict, quality: dict) -> 
     if not isinstance(existing, dict) or existing.get("month") != destination.name:
         raise ValueError("공유 학습셋 명세 형식이 잘못됐습니다.")
     current, report = unified.read_coverage_snapshot(destination, existing)
-    if current != manifest and not target_bundle.is_estimate_append(manifest, current):
+    if current != manifest and not (
+        target_bundle.same_recorded_version(manifest, current)
+        and target_bundle.ESTIMATED in target_bundle.names(current)
+    ):
         return False
     if target_bundle.recorded_quality(report) != target_bundle.recorded_quality(quality):
         return False
@@ -89,7 +92,8 @@ def publish_monthly_dataset(
         quality = unified.read_coverage(folder, manifest)
         target_bundle.check_bundle(manifest, quality, folder)
         unified.validate_fields(folder / "features.parquet", manifest["unified_schema"])
-    selected = target_bundle.choose(manifest, (selected_policy or expected_policy) if bundle else None)
+    policy = (selected_policy or expected_policy) if bundle else None
+    selected = target_bundle.choose(manifest, policy)
     if region == DAEJEON:
         from ai_backend.training import daejeon_policy
         from ai_backend.training.model_c_data import manifest_target_basis
@@ -140,7 +144,11 @@ def publish_monthly_dataset(
         return destination
 
     def check_existing() -> None:
-        if bundle and target_bundle.ESTIMATED not in names:
+        # 정책을 지정하지 않은 전체 게시에서는 로컬의 추정 정답도 일치해야 한다.
+        if bundle and (
+            target_bundle.ESTIMATED not in targets
+            or (policy is not None and selected["target_file"] == target_bundle.RECORDED)
+        ):
             if _recorded_copy_matches(destination, manifest, quality):
                 return
         elif all(
