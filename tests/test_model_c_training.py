@@ -762,6 +762,9 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         manifest = json.loads((result / "manifest.json").read_text(encoding="utf-8"))
         assert manifest["target_basis"] == RECORDED_TARGET_BASIS
         assert manifest["training_rows"]["rental_0_30"] == 301
+        stages = manifest["training_telemetry"]["stages"]
+        assert [s["stage"] for s in stages] == ["prepare", *TARGETS, "score", "verify"]
+        assert all(s["seconds"] >= 0 and s["samples"] >= 2 for s in stages)
         assert manifest["training_rows"]["rental_30_60"] == 250
         assert manifest["category_values"]["station_no"] == ["1", "2"]
         for key in TARGETS:

@@ -141,6 +141,13 @@ def test_segments_keep_all_observations_without_historical_baseline():
 
 def test_diagnostics_in_model_detail_and_compare():
     first, second = model(), model(rounds=7)
+    first.manifest["training_telemetry"] = {
+        "version": 1,
+        "stages": [
+            {"stage": key, "seconds": 1.25, "peak_rss_bytes": 2**30}
+            for key in ("prepare", *first.horizon.targets, "score", "verify")
+        ],
+    }
     points = [
         {"round": 1, "train": 2, "validation": 2},
         {"round": 5, "train": 1, "validation": 3},
@@ -178,6 +185,7 @@ def test_diagnostics_in_model_detail_and_compare():
             await user.open("/")
             for title in (
                 "저장된 학습 설정",
+                "학습 시간과 자원 사용량",
                 "학습·검증 오차와 피처 중요도",
                 "모델별 파라미터 비교",
                 "시간대·대여소 규모별 재고 오차",
@@ -191,7 +199,8 @@ def test_diagnostics_in_model_detail_and_compare():
             rows = [
                 r for table in user.find(kind=ui.table).elements for r in table.rows
             ]
-            assert any(r["name"] == "07시" for r in rows)
+            assert any(r.get("name") == "07시" for r in rows)
+            assert any(r.get("관측 최대 RSS") == "1.00 GiB" for r in rows)
             assert {"name": "● 반복", "run1": "5", "run2": "7"} in rows
 
     asyncio.run(interact())
