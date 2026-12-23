@@ -147,10 +147,12 @@ def publish_monthly_dataset(
     if destination == folder.resolve():
         return destination
 
+    # 최초 게시는 전체 파일을 보낸다. 기존 월의 T01·A 실행은 추정 정답 게시에 참여하지 않는다.
     recorded_policy = policy is not None and selected["target_file"] == target_bundle.RECORDED
+    publish_estimate = bundle and not recorded_policy and target_bundle.ESTIMATED in targets
 
     def check_existing() -> None:
-        if bundle and (recorded_policy or target_bundle.ESTIMATED not in targets):
+        if bundle and not publish_estimate:
             if _recorded_copy_matches(
                 destination, manifest, quality, recorded_policy=recorded_policy
             ):
@@ -166,7 +168,7 @@ def publish_monthly_dataset(
 
     append = False
     if destination.exists():
-        if bundle and target_bundle.ESTIMATED in names:
+        if publish_estimate:
             path = FileStore(drive_root).checked(destination / "manifest.json")
             previous = json.loads(path.read_bytes())
             append = (

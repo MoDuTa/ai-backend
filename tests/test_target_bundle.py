@@ -54,6 +54,9 @@ def append_and_check(plan, month, extra, prepare):
         extra.verify(month)
     prepare()
     extra.generate(month)
+    # 기록 정책은 기존 공유 월의 보완을 시작하지 않는다.
+    assert plan.publish(month, before) == roots[1]
+    assert not (roots[1] / bundle.ESTIMATED).exists()
     extra.publish(month, extra.verify(month))
     # 추정 근거가 없는 PC가 공유할 때 기존 완료본을 내려쓰지 않는다.
     shared = roots[1]
@@ -78,9 +81,26 @@ def append_and_check(plan, month, extra, prepare):
             pc.publish(month, before)
 
 
-def check_estimate_conflict(plan, month, shared, recorded_id):
+def reencode_estimate(shared):
     import pyarrow.parquet as pq
 
+    path = shared / "manifest.json"
+    info = json.loads(path.read_bytes())
+    estimated = shared / bundle.ESTIMATED
+    pq.write_table(pq.read_table(estimated), estimated, compression="gzip")
+    digest = checksum(estimated)
+    assert digest != info["target_files"][bundle.ESTIMATED]["sha256"]
+    quality = shared / "quality.json"
+    report = json.loads(quality.read_bytes())
+    for data in (info, report):
+        data["target_files"][bundle.ESTIMATED]["sha256"] = digest
+    quality.write_text(json.dumps(report), encoding="utf8")
+    info["quality_sha256"] = checksum(quality)
+    path.write_text(json.dumps(info), encoding="utf8")
+    return digest
+
+
+def check_estimate_conflict(plan, month, shared, recorded_id):
     from ai_backend.features.dataset_sharing import publish_monthly_dataset
     from ai_backend.flows.monthly_pipeline import verified_dataset_id
 
@@ -103,17 +123,9 @@ def check_estimate_conflict(plan, month, shared, recorded_id):
     assert snapshot == {p: (checksum(p), p.stat().st_mtime_ns) for p in shared.iterdir()}
 
     # 추정 파일 자체의 해시가 다른 정상 판본도 기록본만 재사용한다.
+    digest = reencode_estimate(shared)
+    info = json.loads(path.read_bytes())
     estimated = shared / bundle.ESTIMATED
-    pq.write_table(pq.read_table(estimated), estimated, compression="gzip")
-    digest = checksum(estimated)
-    assert digest != info["target_files"][bundle.ESTIMATED]["sha256"]
-    quality = shared / "quality.json"
-    report = json.loads(quality.read_bytes())
-    for data in (info, report):
-        data["target_files"][bundle.ESTIMATED]["sha256"] = digest
-    quality.write_text(json.dumps(report), encoding="utf8")
-    info["quality_sha256"] = checksum(quality)
-    path.write_text(json.dumps(info), encoding="utf8")
     assert verified_dataset_id(shared, info, plan.selected_policy) == recorded_id
     assert plan.publish(month, recorded_id) == shared
     assert checksum(estimated) == digest
@@ -658,6 +670,86 @@ def test_status_corruption_is_not_missing(tmp_path):
     assert not plan.folder("2024-01").exists()
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("stage", ["target", "quality", "completed"])
+def test_recorded_share_during_estimate_append(tmp_path, monkeypatch, request, region, stage):
+    from pathlib import Path
+    from shutil import copytree
+
+    from ai_backend.features.dataset_sharing import publish_monthly_dataset
+
+    if region == "seoul":
+        plan = seoul_plan(tmp_path)
+        month = "2024-01"
+        writer = replace(plan, include_estimated_zeros=True)
+    else:
+        monthly_plan = request.getfixturevalue("monthly")
+        prior = identity_inputs(monthly_plan) / "2025-05.parquet"
+        payload = prior.read_bytes()
+        prior.unlink()
+        month = "2025-06"
+        plan = replace(monthly_plan, station_identity=True, unified_revision=1)
+        writer = replace(plan, target_policy="B")
+
+    plan.generate(month)
+    recorded = plan.verify(month)
+    shared = plan.publish(month, recorded)
+    if region == "seoul":
+        for key in (month, "2024-02"):
+            build_rental_status(plan.drive, key)
+    else:
+        prior.write_bytes(payload)
+    writer.generate(month)
+    proof = writer.verify(month)
+    peer = replace(plan, datasets=tmp_path / "peer")
+    copytree(plan.folder(month), peer.folder(month))
+    reencode_estimate(peer.folder(month))
+    assert peer.verify(month) == recorded
+
+    def snapshot():
+        return {p: (checksum(p), p.stat().st_mtime_ns) for p in shared.iterdir()}
+
+    if stage == "completed":
+        # 기존 명세를 읽은 직후 다른 PC가 추정 정답 게시를 완료한다.
+        read = Path.read_bytes
+        before = {}
+
+        def finish_after_read(path):
+            data = read(path)
+            if path == shared / "manifest.json":
+                patch.setattr(Path, "read_bytes", read)
+                writer.publish(month, proof)
+                before.update(snapshot())
+            return data
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_bytes", finish_after_read)
+            assert peer.publish(month, recorded) == shared
+        assert before and snapshot() == before
+        return
+
+    original_replace = Path.replace
+    stop_before = shared / ("quality.json" if stage == "target" else "manifest.json")
+
+    def interrupt(source, destination):
+        if destination == stop_before:
+            raise KeyboardInterrupt
+        return original_replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            writer.publish(month, proof)
+    before = snapshot()
+    assert shared / bundle.ESTIMATED in before
+    assert peer.publish(month, recorded) == shared
+    with pytest.raises((ValueError, FileExistsError), match="판본"):
+        publish_monthly_dataset(peer.folder(month), peer.datasets, peer.drive, region=region)
+    assert snapshot() == before
+    assert writer.publish(month, proof) == shared
+    assert peer.publish(month, recorded) == shared
+
+
 @pytest.mark.parametrize("quality_installed", [False, True])
 def test_drive_append_recovers_same_version_only(tmp_path, quality_installed):
     from shutil import copyfile
@@ -685,6 +777,8 @@ def test_drive_append_recovers_same_version_only(tmp_path, quality_installed):
             json.dumps({**json.loads(original), "quality_sha256": checksum(report)}),
             encoding="utf8",
         )
+        with pytest.raises(FileExistsError):
+            plan.publish(month, plan.verify(month))
         with pytest.raises(ValueError, match="품질"):
             extra.publish(month, proof)
         assert not (shared / bundle.ESTIMATED).exists()
@@ -838,6 +932,11 @@ def test_drive_interruption_keeps_recorded_period_readable(tmp_path, monkeypatch
 
     original = backup.read_bytes()
     backup.write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="품질표"):
+        publish_monthly_dataset(
+            plan.folder(month), plan.datasets, second_drive,
+            expected_id=recorded, selected_policy="T01",
+        )
     with pytest.raises(ValueError, match="품질표"):
         verified_dataset_id(interrupted, manifest, "T01")
     backup.write_bytes(original)
