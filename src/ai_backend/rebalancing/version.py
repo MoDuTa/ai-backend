@@ -10,12 +10,12 @@ DEVELOPMENT = "development"
 PURPOSES = (DEVELOPMENT, "main")
 
 # 같은 크기의 텐서라도 의미가 바뀌면 해당 판본을 올린다. 코드 전체의 해시는 재개 시 별도 검사한다.
-ENVIRONMENT_VERSION = "city-day-v9"
-OBSERVATION_VERSION = "station-center-v3"
+ENVIRONMENT_VERSION = "city-day-v10"
+OBSERVATION_VERSION = "station-center-56-v4"
 ACTION_VERSION = "mileage-100-200-v2"
-MASK_VERSION = "active-target-v3"
+MASK_VERSION = "active-target-shift-v4"
 REWARD_VERSION = "city-interval-v4"
-NORMALIZATION_VERSION = "training-calibration-v3"
+NORMALIZATION_VERSION = "training-log-valid-v4"
 
 
 def check_purpose(purpose: str) -> None:

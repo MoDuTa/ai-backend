@@ -118,6 +118,9 @@ class PolicyInput:
     range_plans: Mapping[str, RangePlan] = field(default_factory=dict)
     safety_stock: int = 2
     spare_capacity: int = 2
+    region: str = "seoul"
+    # 실제 모의 배차기가 있으면 해당 근무표를 우선한다. 그 외는 지역 공통표를 적용한다.
+    dispatch_open: bool | None = None
 
     def __post_init__(self) -> None:
         _count(self.safety_stock)

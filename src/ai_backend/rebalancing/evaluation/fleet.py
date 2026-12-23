@@ -11,10 +11,9 @@ from ..contracts import DemandPredictor
 from ..engine import CitizenResponse, MileageLimits
 from ..experiment_settings import DEFAULT_EXPERIMENT
 from ..fieldops.routing import CAPACITY, RoutingSettings, Truck, units
-from ..fieldops.shifts import REGIONAL_SHIFTS
+from ..fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
 from ..fieldops.vehicles import VehicleFleet
 from ..policies import ForecastMileage, NoMileage, RiskRule
-from ..regions import DAEJEON, SEOUL
 from .day import STEPS, ratio, run_day
 from .dispatch import mock_network
 
@@ -44,7 +43,7 @@ def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **component
     settings = RoutingSettings(
         speed_kmh=experiment.speed_kmh,
         service_seconds=experiment.service_seconds,
-        emergency_percent={SEOUL: 250, DAEJEON: 100}[data.region],
+        emergency_percent=EMERGENCY_PERCENT[data.region],
     )
     fleet = VehicleFleet(
         trucks, depots, data.locations, settings, schedule=REGIONAL_SHIFTS[data.region]

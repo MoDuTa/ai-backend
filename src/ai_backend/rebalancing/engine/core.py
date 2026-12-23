@@ -200,6 +200,7 @@ class SimulationEngine:
             mileage_limits = MileageLimits()
         response = response or CitizenResponse()
         self._reward_state = RewardState()
+        self._region = response.region
         self._excess_percent = EXCESS_PERCENT[response.region]
         self._ledger = MileageLedger(
             initial.at,
@@ -416,9 +417,13 @@ class SimulationEngine:
             visible = window.snapshot if window else self.snapshot
             full_plan = self.full_plan
             self._observed_full = full_plan
+            internal_120m = getattr(self._predictor, "internal_120m", False)
             forecasts = (
                 self._predictor.predict(
-                    visible, full_plan=full_plan or self._planner.needs_refresh(at)
+                    visible,
+                    full_plan=full_plan
+                    or internal_120m
+                    or self._planner.needs_refresh(at),
                 )
                 if self._predictor is not None
                 else {}
@@ -427,7 +432,11 @@ class SimulationEngine:
                 visible,
                 forecasts,
                 full_plan=full_plan,
-                internal_120m=getattr(self._predictor, "internal_120m", False),
+                region=self._region,
+                dispatch_open=self._vehicles.dispatch_open(at)
+                if self._vehicles
+                else None,
+                internal_120m=internal_120m,
                 complete_routes=self._vehicles is not None
                 and (not window or at != self._first),
             )

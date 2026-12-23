@@ -17,8 +17,6 @@ from ai_backend.rebalancing.contracts import (
 )
 from ai_backend.rebalancing.engine import SimulationEngine, Trip
 from ai_backend.rebalancing.observations import (
-    RECENT_VALID,
-    RECENT_VALUES,
     encode_observation,
 )
 from ai_backend.rebalancing.predictors import FixedDemandPredictor
@@ -122,8 +120,11 @@ def test_midnight_carry_and_new_departure_do_not_replay_previous_rental():
                 3: ([0, 0, 1, 2, 0, 0], [1, 1, 1, 1, 0, 0]),
                 6: ([0, 0, 0, 0, 1, 2], [1, 1, 1, 1, 1, 1]),
             }[step]
-            assert obs.stations[0, RECENT_VALUES].tolist() == expected[0]
-            assert obs.stations[0, RECENT_VALID].tolist() == expected[1]
+            assert obs.recent_counts[0].tolist() == expected[0]
+            assert obs.recent_valid[0].tolist() == expected[1]
+            assert obs.window_valid[0].tolist() == [
+                all(expected[1][i : i + 2]) for i in (0, 2, 4)
+            ]
         assert engine.balance.total == 1
         if step < 6:
             engine.step()

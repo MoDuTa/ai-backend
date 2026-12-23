@@ -17,7 +17,7 @@ from ai_backend.rebalancing.contracts import (
     StationState,
     Usage,
 )
-from ai_backend.rebalancing.engine import SimulationEngine, Trip
+from ai_backend.rebalancing.engine import CitizenResponse, SimulationEngine, Trip
 from ai_backend.rebalancing.fieldops.goals import policy_goals
 from ai_backend.rebalancing.joint_policy import ActionSpace
 from ai_backend.rebalancing.observations import SlotLayout, encode_observation
@@ -72,6 +72,8 @@ def build(day, seed, *, initial=CITY, policy=None):
         initial,
         [Trip("t", AT, AT + timedelta(minutes=4), "A", "B")],
         policy=policy,
+        # 야간에도 전체 행동을 검증하기 위해 24시간 모의 근무표를 사용한다.
+        response=CitizenResponse(region="daejeon"),
         mileage_seed=seed,
         predictor=FixedDemandPredictor(StationForecast(ZERO, ZERO, ZERO)),
         operating_ranges=lambda s: dict.fromkeys(
@@ -85,20 +87,20 @@ def environment(space=ActionSpace.MILEAGE, factory=build):
 
 
 @pytest.mark.parametrize("model_type", [MileageModel, JointModel])
-def test_calibration_excludes_missing_direction_but_keeps_measured_zero(model_type):
-    from ai_backend.rebalancing.observations import RECENT_VALID, RECENT_VALUES
+def test_calibration_transforms_only_valid_quantities_and_preserves_masks(model_type):
+    from ai_backend.rebalancing.observations import COLUMNS
 
     def factory(day, seed):
-        stations = tuple(
-            replace(s, usage_history=(usage,) * 6)
-            for s, usage in zip(
-                (A, B, C), (Usage(0, None), Usage(4, None), Usage()), strict=True
-            )
+        a = replace(A, inventory=0, next_eta=AT + timedelta(minutes=30))
+        b = replace(B, inventory=3)
+        predictor = FixedDemandPredictor(
+            StationForecast(ZERO, ZERO),
+            by_station={"A": StationForecast(ZERO, ZERO, Demand(4, 0))},
         )
         return SimulationEngine(
-            replace(CITY, stations=stations),
+            replace(CITY, stations=(a, b)),
             [],
-            predictor=FixedDemandPredictor(StationForecast(ZERO, ZERO, ZERO)),
+            predictor=predictor,
             operating_ranges=lambda s: dict.fromkeys(
                 s.by_station, InventoryRange(5, 10, 15)
             ),
@@ -107,17 +109,25 @@ def test_calibration_excludes_missing_direction_but_keeps_measured_zero(model_ty
     model = model_type(LAYOUT)
     env = RebalancingEnv([AT.date()], LAYOUT, factory, space=model.space, max_steps=1)
     _calibrate(env, model, 42)
-    # 대여 평균은 0과 4만 사용하고, 한 번도 관측되지 않은 반납은 기본 0·1이다.
-    assert model.mean[RECENT_VALUES].tolist() == [2, 0, 6, 0, 12, 0]
-    assert model.scale[RECENT_VALUES].tolist() == [2, 1, 6, 1, 12, 1]
-    rows, _ = env.reset(seed=42)
-    assert env.current.active.tolist() == [True, True, True, False]
+    rows, info = env.reset(seed=42)
     normalized = model.normalize(torch.from_numpy(rows.copy()))
-    assert normalized[0, RECENT_VALUES].tolist() == [-1, 0, -1, 0, -1, 0]
-    assert normalized[0, RECENT_VALID].tolist() == [1, 0, 1, 0, 1, 0]
-    assert (
-        not normalized[2, RECENT_VALUES].any() and not normalized[2, RECENT_VALID].any()
+    assert info["active"] == 2
+    assert model.valid_count[COLUMNS.index("eta_minutes")] == 1
+    assert model.valid_count[COLUMNS.index("expected_inventory_120")] == 1
+    assert model.valid_count[COLUMNS.index("normal_load_ratio")] == 0
+    assert model.mean[COLUMNS.index("eta_minutes")] == 0.25
+    assert model.mean[COLUMNS.index("inventory")].item() == pytest.approx(
+        np.log1p(3) / 2
     )
+    assert model.mean[COLUMNS.index("predicted_rental_60_120")].item() == pytest.approx(
+        np.log1p(4)
+    )
+    assert normalized[0, COLUMNS.index("inventory")].item() == pytest.approx(-1)
+    assert normalized[1, COLUMNS.index("eta_minutes")] == 0
+    assert normalized[1, COLUMNS.index("predicted_rental_60_120")] == 0
+    assert normalized[:, COLUMNS.index("forecast_valid_120")].tolist() == [1, 0, 0, 0]
+    assert not normalized[2:].any()
+    assert torch.isfinite(normalized).all()
 
 
 def test_train_updates_actor_and_value_replays_seed_and_hands_off_trucks():
@@ -142,7 +152,9 @@ def test_train_updates_actor_and_value_replays_seed_and_hands_off_trucks():
     )
     assert not torch.equal(initial.actor[-1].weight, model.actor[-1].weight)
     assert not torch.equal(initial.critic[-1].weight, model.critic[-1].weight)
-    assert model.mean[1].item() == 20  # 없는 슬롯은 표준화에서 제외한다.
+    assert model.mean[3].item() == pytest.approx(
+        np.log1p(20)
+    )  # 없는 슬롯은 표준화에서 제외한다.
     again, same = train_mileage(environment(), steps=10, settings=QUICK)
     assert same == reports and not model.training
     for key, value in model.state_dict().items():
@@ -276,8 +288,7 @@ def test_f_critic_pools_each_active_center_once_and_ignores_padding():
     obs = encode_observation(build(AT.date(), 42).observe(), layout=model.layout)
     rows = ActiveRows.from_city(obs, model.space)
     actual = model.value(rows.features, rows.centers)
-    # 처음에는 평균 0, 척도 1이다. 수용량 20은 표준화 후 상한 10으로 제한된다.
-    x = rows.features.clamp(-10, 10)
+    x = model.normalize(rows.features)
     expected = model.critic(torch.stack([x[:2].mean(0), x[2]])).mean()
     torch.testing.assert_close(actual, expected)
     assert torch.isfinite(model.value(rows.features[:0], rows.centers[:0]))

@@ -12,9 +12,10 @@ from .contracts import PolicyInput, StationAction
 from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
-    RECENT_VALID,
-    RECENT_VALUES,
+    COLUMNS,
     STATION_COLUMNS,
+    TRANSFORMS,
+    VALIDITY,
     CityObservation,
     SlotLayout,
     encode_observation,
@@ -63,6 +64,19 @@ class StationPolicy(nn.Module):
         self.register_buffer("mean", torch.zeros(WIDTH))
         self.register_buffer("scale", torch.ones(WIDTH))
         self.register_buffer("reward_scale", torch.ones(()))
+        self.register_buffer("valid_count", torch.zeros(WIDTH, dtype=torch.long))
+        # 열 계약에서 다시 만드는 색인이다. 체크포인트의 가중치로 덮어쓰지 않는다.
+        self.register_buffer(
+            "_valid_index",
+            torch.tensor([COLUMNS.index(c) for c in VALIDITY]),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_log", torch.tensor([t == "log1p_z" for t in TRANSFORMS]), persistent=False
+        )
+        self.register_buffer(
+            "_raw", torch.tensor([t == "raw" for t in TRANSFORMS]), persistent=False
+        )
         self.encoder = nn.Sequential(nn.Linear(WIDTH, 128), nn.Tanh())
         self.actor = nn.Sequential(
             nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, self.space.width)
@@ -78,12 +92,17 @@ class StationPolicy(nn.Module):
     def active_rows(self, city: CityObservation) -> ActiveRows:
         return ActiveRows.from_city(city, self.space, device=self.mean.device)
 
+    def transform(self, features: Tensor) -> tuple[Tensor, Tensor]:
+        """통계 산출과 추론에서 같은 열 순서로 Q 변환 및 유효성 판정을 수행한다."""
+        valid = features.index_select(-1, self._valid_index).bool()
+        # 부호가 있는 순재고에는 log1p를 적용하지 않는다.
+        quantities = torch.where(self._log, features, 0.0)
+        return torch.where(self._log, quantities.log1p(), features), valid
+
     def normalize(self, features: Tensor) -> Tensor:
-        normalized = ((features - self.mean) / self.scale).clamp(-10, 10)
-        # 평균이 양수여도 미관측은 중립값, 명시적 0건은 실적 분포에 따른 값이다.
-        normalized[..., RECENT_VALUES] *= features[..., RECENT_VALID]
-        normalized[..., RECENT_VALID] = features[..., RECENT_VALID]
-        return normalized
+        values, valid = self.transform(features)
+        normalized = torch.where(self._raw, values, (values - self.mean) / self.scale)
+        return normalized.masked_fill(~valid, 0.0)
 
     def _center_means(self, encoded: Tensor, centers: Tensor) -> tuple[Tensor, Tensor]:
         count = len(self.layout.center_ids)

@@ -83,12 +83,14 @@ def _policy_view(obs: PolicyInput, policy: JointPolicy) -> PolicyInput:
         for s in stations
         if inactive_reason(s, obs, ready) is None
     }
-    return PolicyInput(
-        subset,
-        select(obs.forecasts),
-        eligible,
-        select(obs.projections),
-        select(obs.range_status),
+    return replace(
+        obs,
+        snapshot=subset,
+        range_plans=select(obs.range_plans),
+        forecasts=select(obs.forecasts),
+        ranges=eligible,
+        projections=select(obs.projections),
+        range_status=select(obs.range_status),
     )
 
 
@@ -107,7 +109,7 @@ def _joint_decision(obs, policy):
     return decision
 
 
-def _predictions(obs, key):
+def _predictions(obs, key, *, full):
     forecast = obs.forecasts[key]
     projection = obs.projections[key]
     rentals, returns = [], []
@@ -117,7 +119,9 @@ def _predictions(obs, key):
         ("60", forecast.next_30m, projection.after_60m),
         ("120", forecast.last_60m, projection.after_120m),
     ):
-        if demand is None:  # 갱신 회차에는 60~120분 구간을 노출하지 않는다.
+        if demand is None or (
+            minutes == "120" and not full
+        ):  # 갱신 회차에는 60~120분 구간을 노출하지 않는다.
             break
         rentals.append(demand.rentals)
         returns.append(demand.returns)
@@ -154,7 +158,8 @@ def _identifier(prefix, *values):
 def _infer(request: PredictRequest, models: TenantModels):
     snapshot = request.snapshot()
     full = isinstance(request, FullRequest)
-    raw = models.predictor.predict(snapshot, full_plan=full)
+    internal_120m = getattr(models.predictor, "internal_120m", False)
+    raw = models.predictor.predict(snapshot, full_plan=full or internal_120m)
     forecasts = {
         s.station_no: raw[s.station_no]
         for s in snapshot.stations
@@ -166,7 +171,13 @@ def _infer(request: PredictRequest, models: TenantModels):
     # 전체 계획과 복구는 새 기준을 만들고 갱신은 요청의 기준만 사용한다.
     provider = request.current_ranges if isinstance(request, TargetsRequest) else None
     planner = InventoryPlanner(2, 2, provider)
-    obs = planner.observe(snapshot, forecasts, full_plan=full)
+    obs = planner.observe(
+        snapshot,
+        forecasts,
+        full_plan=full,
+        region=models.region,
+        internal_120m=internal_120m,
+    )
     decision = _joint_decision(obs, models.joint)
     stations = []
     for s in snapshot.stations:
@@ -179,7 +190,7 @@ def _infer(request: PredictRequest, models: TenantModels):
                 "centerId": s.center_id,
                 "predictionAvailable": available,
                 "rlAvailable": action is not None,
-                "predictions": _predictions(obs, key) if available else None,
+                "predictions": _predictions(obs, key, full=full) if available else None,
                 "mileage": _mileage(action) if action else None,
             }
         )

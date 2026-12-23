@@ -63,6 +63,9 @@ class Schedule:
             **dict.fromkeys(ids[:am], self.morning.deadline(at)),
         }
 
+    def operating(self, at: datetime) -> bool:
+        return any(shift.capacity(at, 1) for shift in (self.morning, self.afternoon))
+
     def opens(self, at: datetime) -> bool:
         return at.hour == self.morning.start and at.minute == 0
 
@@ -75,6 +78,7 @@ class Schedule:
 
 
 # 대전 근무표 미확인. None은 기존 24시간 모의 배차를 명시적으로 유지한다.
+EMERGENCY_PERCENT = {SEOUL: 250, DAEJEON: 100}
 REGIONAL_SHIFTS = {
     SEOUL: Schedule("seoul-synthetic-v1", Shift(7, 16), Shift(13, 22)),
     DAEJEON: None,

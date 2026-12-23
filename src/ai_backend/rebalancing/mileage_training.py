@@ -12,7 +12,7 @@ from .engine import RewardTerms
 from .fieldops.workload import TruckWork
 from .gym_env import RebalancingEnv
 from .mileage_model import WIDTH, ActiveRows, JointModel, MileageModel, StationPolicy
-from .observations import RECENT_VALID, RECENT_VALUES
+from .observations import TRANSFORMS
 from .policy_checkpoints import CheckpointRun
 from .training_device import resolve_device
 
@@ -80,12 +80,10 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
     for i, day in enumerate(env.days):
         obs, _ = env.reset(seed=seed + i, options={"day": day})
         while True:
-            x = obs[env.current.active].astype(np.float64)
-            count += len(x)
-            # 결측 대체값은 합계에서 0이며, 해당 방향의 표본 수에서도 뺀다.
-            count[RECENT_VALUES] -= len(x) - x[:, RECENT_VALID].sum(
-                axis=0, dtype=np.int64
-            )
+            features = torch.from_numpy(obs[env.current.active]).to(model.mean.device)
+            values, valid = model.transform(features)
+            count += valid.sum(dim=0).cpu().numpy()
+            x = values.masked_fill(~valid, 0.0).cpu().numpy().astype(np.float64)
             sums += x.sum(axis=0)
             squares += np.square(x).sum(axis=0)
             obs, reward, done, truncated, _ = env.step(zeros)
@@ -98,8 +96,10 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
     denominator = np.maximum(count, 1)
     mean = sums / denominator
     std = np.sqrt(np.maximum(squares / denominator - mean**2, 0))
-    mean[RECENT_VALID] = 0
-    std[RECENT_VALID] = 1
+    raw = np.array([t == "raw" for t in TRANSFORMS])
+    mean[raw] = 0
+    std[raw] = 1
+    model.valid_count.copy_(torch.from_numpy(count))
     model.mean.copy_(torch.from_numpy(mean))
     model.scale.copy_(torch.from_numpy(np.where(std < 1e-6, 1, std)))
     model.reward_scale.fill_(max(1.0, sqrt(reward_squares / steps)))

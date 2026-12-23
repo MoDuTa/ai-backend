@@ -36,7 +36,7 @@ from ai_backend.rebalancing.evaluation.holdout import record_usage
 from ai_backend.rebalancing.evaluation.scenarios import scenario_engine
 from ai_backend.rebalancing.experiment_settings import Experiment
 from ai_backend.rebalancing.fieldops import vehicles
-from ai_backend.rebalancing.observations import RECENT_COLUMNS, RECENT_VALID
+from ai_backend.rebalancing.observations import RECENT_COLUMNS
 from ai_backend.rebalancing.policies import ForecastMileage, NoMileage
 from ai_backend.rebalancing.predictors import FixedDemandPredictor
 from ai_backend.rebalancing.regions import get_region
@@ -55,7 +55,7 @@ class Meter:
 
     def decision(self, city):
         # step 이후의 info는 다음 관측이다. 행동을 고르기 직전의 행만 분모에 넣는다.
-        valid = city.stations[city.active, RECENT_VALID].astype(bool)
+        valid = city.recent_valid[city.active]
         self.coverage.append(
             {
                 "at": city.at.isoformat(),

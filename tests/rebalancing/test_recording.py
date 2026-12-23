@@ -136,6 +136,9 @@ def test_previous_reward_version_is_only_for_replay(environment, reward):
         **current,
         "environment_version": environment,
         "reward_version": reward,
+        "observation_schema_version": "station-center-v3",
+        "normalization_version": "training-calibration-v3",
+        "mask_version": "active-target-v3",
     }
     assert recording._event_version(current, old) == old
     assert current["reward_version"] == REWARD_VERSION != old["reward_version"]
@@ -179,6 +182,14 @@ def test_previous_policy_observation_is_replay_only(sample):
             json.dumps(old_table, separators=(",", ":")).encode()
         ).hexdigest(),
     }
+    previous_input = policy_record(
+        environment_version="city-day-v9",
+        reward_version="city-interval-v4",
+        observation_schema_version="station-center-v3",
+        normalization_version="training-calibration-v3",
+        mask_version="active-target-v3",
+    )
+    assert "구판 사건 재생 전용" in recording.replay(previous_input)["caption"]
     previous_response = policy_record(environment_version="city-day-v3")
     assert "구판 사건 재생 전용" in recording.replay(previous_response)["caption"]
     previous_action = policy_record(**old)

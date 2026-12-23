@@ -43,18 +43,28 @@ def _event_version(current, recorded):
     if not isinstance(recorded, dict):
         return current
     environment = recorded.get("environment_version")
-    if environment == "city-day-v8":
-        return {
-            **current,
-            "environment_version": environment,
-            "reward_version": "city-interval-v3",
-        }
-    if environment in ("city-day-v5", "city-day-v6", "city-day-v7"):
-        return {
-            **current,
-            "environment_version": environment,
-            "reward_version": "city-interval-v2",
-        }
+    if environment in (
+        "city-day-v5",
+        "city-day-v6",
+        "city-day-v7",
+        "city-day-v8",
+        "city-day-v9",
+    ):
+        # 42열로 계산한 완료 사건만 허용한다. 56열 체크포인트로 복구하지 않는다.
+        previous = {**current, "environment_version": environment}
+        if current["policy"] in ("E", "F"):
+            previous.update(
+                observation_schema_version="station-center-v3",
+                normalization_version="training-calibration-v3",
+                mask_version="active-target-v3",
+            )
+        if environment != "city-day-v9":
+            previous["reward_version"] = (
+                "city-interval-v3"
+                if environment == "city-day-v8"
+                else "city-interval-v2"
+            )
+        return previous
     if environment not in ("city-day-v1", "city-day-v2", "city-day-v3", "city-day-v4"):
         return current
     legacy = {

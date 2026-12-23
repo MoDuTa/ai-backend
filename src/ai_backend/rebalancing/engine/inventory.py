@@ -138,6 +138,8 @@ class InventoryPlanner:
         full_plan: bool,
         complete_routes: bool = False,
         internal_120m: bool = False,
+        region: str = "seoul",
+        dispatch_open: bool | None = None,
     ) -> PolicyInput:
         operating = (
             self.operating_ranges(snapshot) if self.operating_ranges is not None else {}
@@ -224,6 +226,8 @@ class InventoryPlanner:
             projections,
             status,
             complete_routes=complete_routes,
+            region=region,
+            dispatch_open=dispatch_open,
             range_plans=plans,
             safety_stock=self.safety_stock,
             spare_capacity=self.spare_capacity,

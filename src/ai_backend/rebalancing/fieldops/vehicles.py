@@ -184,12 +184,7 @@ class VehicleFleet:
         return self.schedule is not None and self.schedule.opens(at)
 
     def dispatch_open(self, at: datetime) -> bool:
-        if not self.schedule:
-            return True
-        return any(
-            shift.capacity(at, 1)
-            for shift in (self.schedule.morning, self.schedule.afternoon)
-        )
+        return self.schedule is None or self.schedule.operating(at)
 
     def _staff(self, at: datetime):
         """보유 차량·적재 합계는 그대로 두고 신규 작업을 받을 기사만 고른다."""

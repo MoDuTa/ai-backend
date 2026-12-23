@@ -46,7 +46,7 @@ def _latest(root: Path) -> int:
 def _stats(model: StationPolicy) -> dict:
     return {
         name: getattr(model, name).tolist()
-        for name in ("mean", "scale", "reward_scale")
+        for name in ("mean", "scale", "reward_scale", "valid_count")
     }
 
 
@@ -99,8 +99,11 @@ def _read(
 
 def _restore_policy(model: StationPolicy, manifest: dict, state: dict) -> None:
     model.load_state_dict(state, strict=True)
-    if _stats(model) != manifest["normalization"] or not all(
-        torch.isfinite(value).all() for value in model.state_dict().values()
+    if (
+        (model.scale <= 0).any()
+        or (model.valid_count < 0).any()
+        or _stats(model) != manifest["normalization"]
+        or not all(torch.isfinite(value).all() for value in model.state_dict().values())
     ):
         raise ValueError("정책의 표준화 통계 또는 가중치가 잘못되었습니다.")
 

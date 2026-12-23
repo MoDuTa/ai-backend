@@ -16,6 +16,8 @@ from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
     STATION_COLUMNS,
+    TRANSFORMS,
+    VALIDITY,
     CityObservation,
     SlotLayout,
     encode_observation,
@@ -27,7 +29,9 @@ DAY_STEPS = timedelta(days=1) // STEP
 def policy_spec(layout: SlotLayout, space: ActionSpace) -> dict:
     """저장 시점과 추론 시점에 같은 입출력 계약을 사용한다."""
     return {
-        "version": 2,
+        "version": 3,
+        "transforms": list(TRANSFORMS),
+        "valid_if": list(VALIDITY),
         "policy": space.value,
         "actions_per_station": space.width,
         "station_ids": list(layout.station_ids),
@@ -125,6 +129,11 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             "inactive": dict(Counter(r for r in city.inactive_reason if r))
             if city is not None
             else {},
+            "recent_window_counts": (
+                city.window_valid[city.active].sum(axis=0).tolist()
+                if city is not None
+                else [0, 0, 0]
+            ),
             "blocked_actions": blocked,
             "total_blocked_actions": self._blocked,
         }
