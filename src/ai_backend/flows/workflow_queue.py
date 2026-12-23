@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ai_backend.features.regions import (
     DAEJEON,
+    SEOUL,
     artifact_path,
     regional_output,
     training_region,
@@ -73,6 +74,15 @@ def check_execution_order(job: WorkflowRecord, region: str) -> int | None:
         return None
     try:
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+            # 기존 DB로 단독 실행할 때는 아직 등록 기록 테이블이 없을 수 있다.
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_groups'"
+            ).fetchone():
+                pending = db.execute(
+                    "SELECT members FROM pending_groups WHERE region=?", (region,)
+                ).fetchone()
+                if pending and job.id in json.loads(pending[0]):
+                    raise ValueError("실험 그룹 등록이 중단됐습니다. 대기열을 다시 여세요.")
             active = db.execute(
                 "SELECT id, status FROM queue WHERE experiment_id=? "
                 "AND status IN ('queued', 'running')",
@@ -191,6 +201,12 @@ class WorkflowQueue:
             db.execute("CREATE TABLE IF NOT EXISTS stop_requests (id INTEGER PRIMARY KEY)")
             # 실행 중 프로세스가 사라져도 당시의 첫 실패 중단 설정을 유지한다.
             db.execute("CREATE TABLE IF NOT EXISTS fail_fast (id INTEGER PRIMARY KEY)")
+            # 지역별 등록 잠금 안에서는 한 그룹만 폴더를 공개할 수 있다.
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS pending_groups ("
+                "region TEXT PRIMARY KEY, staging TEXT NOT NULL, members TEXT NOT NULL)"
+            )
+        self._recover_groups()
 
     @contextmanager
     def _transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
@@ -303,6 +319,56 @@ class WorkflowQueue:
         artifact_path(job.root, job.id, "workflow.json")
         return job
 
+    def _recover_groups(self):
+        # SQLite 연결을 닫고 등록 잠금을 얻은 뒤 다시 읽어 정상 등록과 경합하지 않는다.
+        with self._transaction(write=False) as db:
+            regions = [r[0] for r in db.execute("SELECT region FROM pending_groups ORDER BY rowid")]
+        for region in regions:
+            root = regional_output(self.root, region)
+            with registration_lock(root):
+                self._recover_group(region, root)
+
+    def _recover_group(self, region, root):
+        with self._transaction(write=False) as db:
+            row = db.execute(
+                "SELECT staging, members FROM pending_groups WHERE region=?", (region,)
+            ).fetchone()
+        if row is None:
+            return
+        if not row["staging"].startswith(".group-"):
+            raise ValueError("실험 그룹 임시 경로를 확인하세요.")
+        staging = artifact_path(root, row["staging"])
+        members = json.loads(row["members"])
+        if not isinstance(members, dict) or not members:
+            raise ValueError("복구할 실험 그룹의 등록 목록을 확인하세요.")
+        # 전체 명세를 먼저 검사한다. 일부 폴더만 이동한 상태에서도 재시도할 수 있다.
+        jobs, moves = [], []
+        for key, digest in members.items():
+            job = self._job(region, key)
+            source = artifact_path(staging, key)
+            target = job.path.parent
+            staged = source.exists()
+            if staged == target.exists():
+                raise ValueError(f"실험 그룹 복구 중 폴더 누락 또는 중복 · {key}")
+            if staged:
+                moves.append((source, target))
+            path = artifact_path(source if staged else target, "workflow.json")
+            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                raise ValueError(f"등록 중 실험 명세가 변경되었습니다. {key}")
+            jobs.append(job)
+        for source, target in moves:
+            source.rename(target)
+        self._register(tuple(jobs))
+        # 빈 임시 폴더만 정리한다. 등록이 끝났으므로 정리 실패로 재등록하지 않는다.
+        try:
+            staging.rmdir()
+        except OSError:
+            pass
+
+    def _forget_group(self, region):
+        with self._transaction() as db:
+            db.execute("DELETE FROM pending_groups WHERE region=?", (region,))
+
     def enqueue(self, job: WorkflowRecord) -> QueueEntry:
         return self.enqueue_many([job])[0]
 
@@ -320,7 +386,32 @@ class WorkflowQueue:
         with ExitStack() as locks, ExitStack() as rollback:
             for root in sorted(roots):
                 locks.enter_context(registration_lock(root))
+            for root in roots:
+                region = SEOUL if root == self.root else DAEJEON
+                self._recover_group(region, root)
             if staging is not None:
+                if not staging.name.startswith(".group-") or not batch:
+                    raise ValueError("등록할 실험 그룹과 임시 경로를 확인하세요.")
+                root = batch[0].root
+                region = SEOUL if root == self.root else DAEJEON
+                artifact_path(root, staging.name)
+                # JSON 객체의 삽입 순서를 회차 순서로 보존한다.
+                members = {
+                    job.id: hashlib.sha256(
+                        artifact_path(staging, job.id, "workflow.json").read_bytes()
+                    ).hexdigest()
+                    for job in batch
+                }
+                if len(members) != len(batch) or any(
+                    artifact_path(root, key).exists() for key in members
+                ):
+                    raise FileExistsError("이미 저장한 실험이 있습니다.")
+                with self._transaction() as db:
+                    db.execute(
+                        "INSERT INTO pending_groups VALUES (?, ?, ?)",
+                        (region, staging.name, json.dumps(members)),
+                    )
+                rollback.callback(self._forget_group, region)
                 for job in batch:
                     source = artifact_path(staging, job.id)
                     target = artifact_path(job.root, job.id)
@@ -367,6 +458,17 @@ class WorkflowQueue:
                 if row is None:
                     raise ValueError("이미 대기 중이거나 실행 중인 실험입니다.")
                 entries.append(QueueEntry(**row))
+            # 그룹 전체의 등록과 복구 기록 제거는 같은 SQLite 커밋으로 확정한다.
+            if entries:
+                region = entries[0].region
+                pending = db.execute(
+                    "SELECT members FROM pending_groups WHERE region=?", (region,)
+                ).fetchone()
+                if pending:
+                    members = json.loads(pending[0])
+                    if list(members) != [entry.workflow_id for entry in entries]:
+                        raise ValueError("복구할 실험 그룹과 대기열 등록 순서가 다릅니다.")
+                    db.execute("DELETE FROM pending_groups WHERE region=?", (region,))
         return entries
 
     def cancel(self, entry_id: int) -> bool:
@@ -493,6 +595,7 @@ class WorkflowQueue:
 
     def recover(self) -> None:
         """재시작 시 이전 소비자가 종료된 경우만 복구한다. 자동 재학습하지 않는다."""
+        self._recover_groups()
         with output_lock(self._lock):
             self._recover_running()
 
@@ -513,6 +616,7 @@ class WorkflowQueue:
         self, *, raise_on_invalid: bool = False, after: int = 0, stop_on_error: bool = False
     ) -> Iterator[WorkflowRecord | None]:
         """다음 한 건의 실행권을 빌린다. 학습 중에도 다른 요청 등록·취소가 가능하다."""
+        self._recover_groups()
         with output_lock(self._lock):
             self._recover_running()
             while True:

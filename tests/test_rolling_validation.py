@@ -85,6 +85,73 @@ def test_policy_and_missing_features(common, tmp_path):
         plan_rolling(tmp_path, daejeon, 4)
 
 
+@pytest.mark.parametrize(("region", "moved"), [("seoul", 1), ("daejeon", 3)])
+def test_group_recovers_after_process_exit(common, tmp_path, region, moved):
+    import subprocess
+    import sys
+
+    from ai_backend.flows.workflow_queue import check_execution_order
+
+    request, _ = common
+    if region == "daejeon":
+        request = replace(
+            request, region=region, features=(), unified_profile=None, pinned_policy=None,
+            training=("2025-06",), start="2025-07", end="2025-08",
+        )
+    queue = WorkflowQueue(tmp_path / "jobs")
+    plans = plan_rolling(queue.root, request, 3)
+    jobs = [plan.job for plan in plans]
+    staging = jobs[0].root / ".group-test"
+    for plan in plans:
+        replace(plan, job=replace(plan.job, root=staging)).save()
+
+    # 자식 프로세스만 종료해 ExitStack의 정상 예외 롤백을 거치지 않는다.
+    child = """
+import os
+import sys
+from pathlib import Path
+from ai_backend.flows.workflow_queue import WorkflowQueue
+from ai_backend.flows.workflow_state import WorkflowRecord
+queue = WorkflowQueue(Path(sys.argv[1]))
+stage = Path(sys.argv[2])
+jobs = [WorkflowRecord(stage.parent, key) for key in sys.argv[4:]]
+rename = Path.rename
+def interrupt(source, target):
+    result = rename(source, target)
+    if source.name == jobs[int(sys.argv[3])-1].id:
+        os._exit(82)
+    return result
+Path.rename = interrupt
+queue.enqueue_many(jobs, staging=stage)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(queue.root), str(staging), str(moved),
+         *(job.id for job in jobs)],
+        timeout=90, check=False,
+    )
+    assert result.returncode == 82
+    assert sum(j.path.exists() for j in jobs) == moved
+    assert not queue.entries()
+    with pytest.raises(ValueError, match="등록이 중단"):
+        check_execution_order(jobs[0], region)
+    original = jobs[0].path.read_bytes()
+    jobs[0].path.write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="명세가 변경"):
+        queue.recover()
+    assert not queue.entries()
+    jobs[0].path.write_bytes(original)
+    restarted = WorkflowQueue(queue.root)
+    restarted.recover()
+    entries = restarted.entries()
+    assert [e.workflow_id for e in entries] == [j.id for j in jobs]
+    assert all(e.group_id == plans[0].spec.group_id and e.status == "queued" for e in entries)
+    assert all(j.path.is_file() for j in jobs)
+    assert not staging.exists()
+    with pytest.raises(FileExistsError):
+        enqueue_rolling(restarted, plans)
+    assert WorkflowQueue(queue.root).entries() == entries
+
+
 def test_fold_mean_requires_complete_group(tmp_path):
     name = "cv03-" + "a" * 32
     queue, jobs = group(tmp_path, name=name)
