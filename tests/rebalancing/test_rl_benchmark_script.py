@@ -189,5 +189,10 @@ def test_two_steps_on_small_network(bench, tmp_path, mode):
         assert all(len(item["valid_recent"]) == 6 for item in meter.coverage)
         if mode == "08":
             assert meter.totals["trained_actions"] == 6
+            assert meter.totals["forced_actions"] == 0
+            assert meter.totals["actor_steps"] == 2
+            assert meter.totals["terminated"] == meter.totals["truncated"] == 0
+            assert meter.totals["final_kl"] >= 0
+            assert 0 <= meter.totals["mean_entropy"] <= 1.000001
     assert [station.inventory for station in city.stations] == [0, 6, 12]
     assert not list(tmp_path.iterdir())

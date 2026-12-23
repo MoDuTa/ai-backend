@@ -179,7 +179,14 @@ def advanced(args, data, mode, meter, factory, stack):
         for key in ("actor", "critic"):
             meter.times["B17"] += meter.times[key] - before[key]
             meter.times[key] = before[key]
-        meter.totals["trained_actions"] = sum(map(int, report.actions))
+        meter.totals["trained_actions"] = sum(report.actions) - report.forced_actions
+        meter.totals["forced_actions"] = report.forced_actions
+        meter.totals["actor_steps"] = report.advantages.times
+        meter.totals["terminated"] = report.terminated
+        meter.totals["truncated"] = report.truncated
+        if report.policy_epochs:
+            meter.totals["final_kl"] = report.policy_epochs[-1].mean
+            meter.totals["mean_entropy"] = report.entropy
         from pathlib import Path
         from tempfile import TemporaryDirectory
 

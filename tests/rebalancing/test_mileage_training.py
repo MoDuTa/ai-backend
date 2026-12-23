@@ -33,9 +33,15 @@ from ai_backend.rebalancing.mileage_training import (
     _advantages,
     _calibrate,
     _collect,
-    _surrogate,
+    _update,
     train_joint,
     train_mileage,
+)
+from ai_backend.rebalancing.ppo_objective import (
+    exact_kl,
+    normalize_advantages,
+    normalized_entropy,
+    surrogate,
 )
 
 AT = datetime(2025, 2, 12, tzinfo=timezone(timedelta(hours=9)))
@@ -323,23 +329,262 @@ def test_gae_bootstraps_at_truncation_but_never_carries_new_day_rewards_back():
     env.reset()
     base = _collect(env, MileageModel(LAYOUT), torch.Generator().manual_seed(42))
     steps = [
-        replace(base, reward=1, value=0, boundary_value=v) for v in (None, 4, 0, None)
+        replace(
+            base,
+            reward=1,
+            value=0,
+            boundary_value=v,
+            terminated=v == 0,
+            truncated=v == 4,
+        )
+        for v in (None, 4, 0, None)
     ]
-    _, targets = _advantages(steps, 8, replace(QUICK, gamma=0.5, gae_lambda=1))
+    _, targets, _ = _advantages(
+        steps,
+        8,
+        replace(QUICK, gamma=0.5, gae_lambda=1),
+        torch.ones(4, dtype=torch.bool),
+    )
     torch.testing.assert_close(targets, torch.tensor([2.5, 3.0, 1.0, 5.0]))
+
+
+def test_ppo_hand_calculation_and_station_then_time_reduction():
+    ratio = torch.tensor([1.5]).log()
+    positive = surrogate(ratio, torch.tensor(2.0), 0.2)
+    negative = surrogate(ratio, torch.tensor(-2.0), 0.2)
+    assert positive.loss.item() == pytest.approx(-2.4)
+    assert negative.loss.item() == pytest.approx(3)
+    assert positive.outside == negative.outside == 1
+    assert (positive.limited, negative.limited) == (1, 0)
+    terms = [
+        surrogate(torch.zeros(n), torch.tensor(a), 0.2).loss
+        for n, a in [(2700, -1.0), (900, -3.0)]
+    ]
+    assert torch.stack(terms).mean().item() == 2
+
+
+def test_gae_terminal_truncation_rollout_and_normalization():
+    env = environment()
+    env.reset()
+    first = replace(
+        _collect(env, MileageModel(LAYOUT), torch.Generator()), value=0.5, reward=1
+    )
+    last = replace(first, value=1.0, reward=2, terminated=True, boundary_value=0.0)
+    both = torch.ones(2, dtype=torch.bool)
+    a, targets, stats = _advantages([first, last], 99, QUICK, both)
+    torch.testing.assert_close(targets, torch.tensor([2.9305, 2.0]))
+    torch.testing.assert_close(a, torch.tensor([1.0, -1.0]))
+    assert stats.mean == pytest.approx((2.4305 + 1) / 2)
+    assert stats.normalized_std == pytest.approx(1)
+    assert stats.warning is None
+    truncated = replace(last, terminated=False, truncated=True, boundary_value=3.0)
+    a, targets, stats = _advantages(
+        [truncated, first], 3, QUICK, torch.tensor([True, False])
+    )
+    assert a.tolist() == pytest.approx([3.97, 0])
+    assert targets.tolist() == pytest.approx([4.97, 3.97])
+    assert stats.warning == "single_time"
+    a, stats = normalize_advantages(torch.tensor([2.0, 2.0]), both)
+    assert stats.warning == "constant_advantage"
+    assert a.tolist() == [2, 2]
+    with pytest.raises(ValueError, match="잔여 가치"):
+        _advantages([replace(truncated, boundary_value=None)], 3, QUICK, both[:1])
+    with pytest.raises(FloatingPointError):
+        _advantages([first], float("nan"), QUICK, both[:1])
+
+
+@pytest.mark.parametrize("width", [5, 15])
+def test_masked_full_kl_and_entropy_ignore_forbidden_columns(width):
+    uniform = torch.zeros((2, width), requires_grad=True)
+    mask = torch.ones_like(uniform, dtype=torch.bool)
+    mask[1, 2:] = False
+    old = uniform.masked_fill(~mask, -torch.inf).log_softmax(1)
+    new = old.detach().clone()
+    new[1, :2] = torch.tensor([0.25, 0.75]).log()
+    expected = 0.5 * np.log(2) + 0.5 * np.log(2 / 3)
+    assert exact_kl(old, new, mask).tolist() == pytest.approx([0, expected])
+    h = normalized_entropy(old, mask)
+    assert h.tolist() == pytest.approx([1, 1])
+    h.mean().backward()
+    assert torch.isfinite(uniform.grad).all()
+    assert not uniform.grad[~mask].any()
+    with pytest.raises(ValueError, match="마스크"):
+        exact_kl(old, new, torch.zeros_like(mask))
+
+
+@pytest.mark.parametrize("model_type", [MileageModel, JointModel])
+def test_frozen_masks_and_corrupt_samples_fail_before_update(model_type):
+    def seoul(day, seed):
+        return SimulationEngine(
+            CITY,
+            [],
+            response=CitizenResponse(region="seoul"),
+            predictor=FixedDemandPredictor(StationForecast(ZERO, ZERO, ZERO)),
+            operating_ranges=lambda s: dict.fromkeys(
+                s.by_station, InventoryRange(5, 10, 15)
+            ),
+        )
+
+    env = environment(model_type.space, seoul)
+    env.reset()
+    model = model_type(LAYOUT)
+    with torch.no_grad():
+        model.actor[-1].weight.zero_()
+        model.actor[-1].bias.zero_()
+    rng = torch.Generator()
+    step = _collect(env, model, rng)
+    assert [step.layout.station_ids[i] for i in step.active_slots] == ["A", "B", "C"]
+    assert step.rows.centers.tolist() == [0, 0, 1]
+    assert not step.truck_operating
+    expected = [0, 3, 6, 9, 12] if model_type is JointModel else list(range(5))
+    assert step.rows.allowed[0].nonzero().flatten().tolist() == expected
+    new = model.log_probs(step.rows)
+    assert torch.equal(new, step.old_distribution)
+    assert not new.exp()[~step.rows.allowed].any()
+    assert not exact_kl(step.old_distribution, new, step.rows.allowed).any()
+    assert (
+        new.gather(1, step.actions[:, None]).flatten() - step.old_log_probs
+    ).exp().tolist() == [1] * 3
+    wrong = step.rows.allowed.clone()
+    if model_type is JointModel:
+        wrong.fill_(True)
+        naive = model.log_probs(replace(step.rows, allowed=wrong))
+        assert (naive[0, 0] - new[0, 0]).exp().item() == pytest.approx(1 / 3)
+    else:
+        wrong[0] = False
+    optimizer = torch.optim.Adam(model.parameters())
+    for broken in (
+        replace(step, rows=replace(step.rows, allowed=wrong)),
+        replace(step, active_slots=step.active_slots[::-1]),
+        replace(step, old_log_probs=step.old_log_probs + 1),
+    ):
+        with pytest.raises(ValueError):
+            _update(model, optimizer, [broken], 0, QUICK, rng)
+    model.mean.add_(0.1)
+    with pytest.raises(ValueError, match="정규화"):
+        _update(model, optimizer, [step], 0, QUICK, rng)
+    assert not optimizer.state
+
+
+def test_forced_stations_are_context_only_and_adam_cannot_move_actor(monkeypatch):
+    original = ActionSpace.masks
+    forced = 2
+
+    def masks(space, city):
+        mask = original(space, city).reshape(-1, space.width)
+        mask[:forced, 1:] = False
+        return mask.ravel()
+
+    monkeypatch.setattr(ActionSpace, "masks", masks)
+    model = MileageModel(LAYOUT)
+    env = environment()
+    env.reset()
+    rng = torch.Generator()
+    opt = torch.optim.Adam(model.parameters(), lr=0.001)
+    mixed = replace(_collect(env, model, rng), reward=2, value=0)
+    assert mixed.actions[:2].tolist() == [0, 0]
+    forced = 3
+    only = replace(_collect(env, model, rng), reward=7, value=0)
+    report = _update(
+        model,
+        opt,
+        [mixed, only],
+        0,
+        replace(QUICK, epochs=1, gamma=0, entropy_coef=0.01),
+        rng,
+    )
+    assert report.advantages.times == 1
+    assert report.forced_actions == 5 and sum(report.actions) == 6
+    assert report.policy_loss == pytest.approx(-2)
+    assert report.entropy == pytest.approx(
+        normalized_entropy(mixed.old_distribution[2:], mixed.rows.allowed[2:]).item()
+    )
+    assert report.policy_epochs[0].by_center.keys() == {"D"}
+    assert report.policy_epochs[0].truck_off is None
+    assert report.clip_fraction == report.effective_clip_fraction == 0
+    before = {k: v.clone() for k, v in model.named_parameters()}
+    only = replace(_collect(env, model, rng), reward=7)
+    report = _update(model, opt, [only], 0, QUICK, rng)
+    assert report.advantages.warning == "no_choice"
+    assert report.entropy is None and report.policy_epochs == ()
+    assert report.policy_loss == report.clip_fraction == 0
+    changed = {k for k, v in model.named_parameters() if not torch.equal(v, before[k])}
+    assert changed and all(k.startswith("critic.") for k in changed)
+
+
+def test_kl_stop_freezes_encoder_and_actor_but_keeps_training_critic():
+    from copy import deepcopy
+
+    model = JointModel(LAYOUT)
+    # 두 실행 모두 같은 한 시각, 같은 초기 파라미터에서 시작한다.
+    env = environment(ActionSpace.JOINT)
+    env.reset()
+    step = replace(_collect(env, model, torch.Generator()), reward=10, value=0)
+    once = deepcopy(model)
+
+    def run(policy, epochs):
+        return _update(
+            policy,
+            torch.optim.Adam(policy.parameters(), lr=0.02),
+            [step],
+            0,
+            replace(QUICK, epochs=epochs, target_kl=0.000001),
+            torch.Generator(),
+        )
+
+    run(once, 1)
+    result = run(model, 3)
+    assert len(result.policy_epochs) == 1
+    epoch = result.policy_epochs[0]
+    assert epoch.maximum >= epoch.p95 > 0
+    assert epoch.truck_on == pytest.approx(epoch.mean)
+    assert epoch.mean > 0.000001
+    diff = {
+        k
+        for k, v in model.state_dict().items()
+        if not torch.equal(v, once.state_dict()[k])
+    }
+    assert diff and all(k.startswith("critic.") for k in diff)
+
+
+def test_full_day_collection_and_partial_rollout_keep_distinct_boundaries():
+    env = RebalancingEnv([AT.date()], LAYOUT, build, space=ActionSpace.MILEAGE)
+    env.reset()
+    model = MileageModel(LAYOUT)
+    rng = torch.Generator()
+    prefix = []
+    first = _collect(env, model, rng, prefix)
+    assert first.boundary_value is None and len(prefix) == 1
+    assert env.current.at == AT + timedelta(minutes=10)
+    for _ in range(142):
+        assert _collect(env, model, rng, prefix).boundary_value is None
+    last = _collect(env, model, rng, prefix)
+    assert last.terminated and not last.truncated
+    assert last.boundary_value == 0 and not prefix
+    _, target, _ = _advantages([last], 999, QUICK, torch.tensor([True]))
+    assert target.item() == pytest.approx(last.reward, abs=1e-6)
+    limited = environment()
+    limited.reset()
+    for _ in range(4):
+        cut = _collect(limited, model, rng, prefix)
+    assert cut.truncated and not cut.terminated and not prefix
+    assert (
+        cut.boundary_value
+        == model.value(model.active_rows(limited.truncated_city)).item()
+    )
 
 
 def test_per_station_clipping_stays_finite_when_joint_ratio_overflows():
     ratios = torch.tensor([2.0, 0.5] * 1500)
     delta = ratios.log()
     assert torch.isinf(delta[::2].sum().exp())
-    positive, count = _surrogate(delta, torch.tensor(1.0), 0.2)
-    negative, _ = _surrogate(delta, torch.tensor(-1.0), 0.2)
-    assert count == 3000
-    assert positive.item() == pytest.approx(-0.85)
-    assert negative.item() == pytest.approx(1.4)
+    positive = surrogate(delta, torch.tensor(1.0), 0.2)
+    negative = surrogate(delta, torch.tensor(-1.0), 0.2)
+    assert positive.outside == 3000
+    assert positive.loss.item() == pytest.approx(-0.85)
+    assert negative.loss.item() == pytest.approx(1.4)
     with pytest.raises(FloatingPointError):
-        _surrogate(torch.tensor([float("nan")]), torch.tensor(1.0), 0.2)
+        surrogate(torch.tensor([float("nan")]), torch.tensor(1.0), 0.2)
 
 
 def test_rejects_wrong_policy_and_no_usable_training_samples():
