@@ -22,6 +22,7 @@ from ai_backend.training.model_catalog import read_model_run
 
 from ..contracts import Demand, StationForecast
 from ..regions import DAEJEON, SEOUL, get_region
+from .periods import InsufficientInput, PeriodConflict, feature_period
 
 # 실제 당일 이용량 등 정책에 따라 달라질 수 있는 입력은 고정 재생하지 않는다.
 FIXED = frozenset(
@@ -129,7 +130,7 @@ def fixed_forecasts(
                 else None,
             )
     if not any(slots):
-        raise ValueError(f"{day} 모델 C 입력이 없습니다.")
+        raise InsufficientInput(f"{day} 모델 C 입력이 없습니다.")
     return slots
 
 
@@ -152,14 +153,15 @@ class ModelCSource:
             region
         ):
             raise ValueError("고정해도 되는 피처로 학습한 120분 모델 C가 필요합니다.")
-        if not selected.training_months or min(days).strftime("%Y-%m") <= max(
-            selected.training_months
-        ):
-            raise ValueError("지도학습에 사용한 월 이후의 검증일을 지정하세요.")
+        if not selected.training_months:
+            raise InsufficientInput("모델 C 학습 월 기록이 없습니다.")
+        if min(days).strftime("%Y-%m") <= max(selected.training_months):
+            raise PeriodConflict("지도학습에 사용한 월 이후의 검증일을 지정하세요.")
         profile = selected.profile
         if Path(profile).name != profile or not profile.startswith("features-"):
             raise ValueError("모델의 피처 조합 경로를 확인하세요.")
         self.model = snapshot_model(selected, scratch / "model")
+        self.columns = selected.columns
         self.source = selected.horizon.dataset_root(datasets) / selected.profile
         self.month = None
         self.features = scratch / "features.parquet"
@@ -171,6 +173,11 @@ class ModelCSource:
             "training_months": selected.training_months,
             "validation_months": selected.validation_months,
             "tuning_months": selected.tuning_validation_months,
+            **{
+                k: selected.manifest[k]
+                for k in ("refit_months", "feature_selection_months", "period_evidence")
+                if k in selected.manifest
+            },
         }
         self.months = {}
 
@@ -200,7 +207,9 @@ class ModelCSource:
             identity = {"dataset_id": manifest["dataset_id"], "sha256": feature_hash}
             if self.months.setdefault(month, identity) != identity:
                 raise ValueError("실험 중 피처 판본이 교체됐습니다.")
+            self.manifest = manifest
             self.month = month
+        period = feature_period(self.manifest, day, self.columns)
         model = self.model
         with duckdb.connect(config={"threads": 2}) as db:
             if model.algorithm == "lightgbm":
@@ -220,4 +229,8 @@ class ModelCSource:
                 allow_recovery=allow_recovery,
                 region=self.region.id,
             )
-        return DailyForecast(day, slots, {**self.metadata, **self.months[month]})
+        return DailyForecast(
+            day,
+            slots,
+            {**self.metadata, **self.months[month], "feature_period": period},
+        )

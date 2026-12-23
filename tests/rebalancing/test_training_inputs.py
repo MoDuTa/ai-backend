@@ -1,5 +1,6 @@
 """지도학습 모델 선택과 정책 학습 입력의 판본·기간 검증."""
 
+import json
 from datetime import date
 from types import SimpleNamespace
 
@@ -7,6 +8,7 @@ import pytest
 
 from ai_backend.rebalancing import regions
 from ai_backend.rebalancing.evaluation import supervised
+from ai_backend.rebalancing.evaluation.preflight import Preflight
 from ai_backend.ui import rl_training
 from ai_backend.ui.rl_runs import RunRequest
 
@@ -40,20 +42,25 @@ def test_model_c_pinned_before_policy_training(region, tmp_path, monkeypatch):
     monkeypatch.setattr(
         rl_training,
         "_inputs",
-        lambda drive, days, report, region, inputs, store: inputs.load_average(
+        lambda drive, days, report, region, inputs, store, audit: inputs.load_average(
             drive, days[0]
         ),
     )
 
     def prepare():
-        return rl_training._prepare(
-            tmp_path, req, lambda **kw: None, area, area.inputs(), None
-        )
+        with Preflight(area, req.days, "training", req.purpose, req.run_id) as audit:
+            return rl_training._prepare(
+                tmp_path, req, lambda **kw: None, area, area.inputs(), None, audit
+            )
 
     assert prepare() == "pinned"
     info["tuning_months"] = ["2025-08"]
     with pytest.raises(ValueError, match="튜닝"):
         prepare()
+    reports = [
+        json.loads(p.read_bytes()) for p in area.directory("preflight").glob("*.json")
+    ]
+    assert any(r.get("failure", {}).get("status") == "conflict" for r in reports)
     info["model"] = "another"
     with pytest.raises(ValueError, match="변경"):
         prepare()

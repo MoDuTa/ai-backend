@@ -20,6 +20,7 @@ from .diagnostics import PolicyDiagnostics
 from .dispatch import mock_network
 from .holdout import check_unused, record_usage
 from .periods import check_model_period
+from .preflight import Preflight
 from .recording import Recorder, publish, root
 from .scenarios import regional_presets, scenario_engine
 
@@ -136,7 +137,12 @@ def validate_day(
     ):
         raise ValueError("정책 학습에 사용한 동일한 모델 C를 선택하세요.")
     day = settings.day
-    with TemporaryDirectory(dir=base, prefix=".pending-") as tmp:
+    with (
+        TemporaryDirectory(dir=base, prefix=".pending-") as tmp,
+        Preflight(area, [day], "validation", settings.purpose, key) as audit,
+    ):
+        audit.begin(day)
+        audit.policy(version.get("training_days", ()), [settings.seed])
         if settings.predictor == "average":
             record_usage([day], "validation", area.id)
             predictor = inputs.load_average(drive, day)
@@ -154,7 +160,7 @@ def validate_day(
             )
             if source.metadata["model"] != model[1]:
                 raise ValueError("모델 판본이 바뀌었습니다. 목록을 새로고침하세요.")
-            check_model_period(source.metadata, day, "정책 검증")
+            audit.model(source.metadata, day, "정책 검증")
             if "training_days" in version:
                 check_model_period(
                     source.metadata,
@@ -166,6 +172,7 @@ def validate_day(
             forecast = predictor.metadata
         progress(f"{area.label} 전체 재고와 운행 이력 준비")
         data = inputs.load_day(drive, day, area.directory("cache"))
+        inspection = audit.inspect(data, selected=predictor)
         network = mock_network(data.initial, data.locations, area.centers)
         data = replace(data, initial=network)
         engine, fleet = scenario_engine(
@@ -201,6 +208,7 @@ def validate_day(
             "code_sha256": code_hash(),
             "ortools": ortools.__version__,
             "inputs": data.summary(),
+            "preflight": inspection,
             "input_version": area.input_version,
             "assumptions": area.assumptions,
             "mapping_version": area.mapping_version,

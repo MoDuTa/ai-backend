@@ -326,6 +326,9 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_in
     output, summary = experiments.run_batch(*args, datasets=datasets)
     saved = json.loads((output / "summary.json").read_bytes())
     assert saved["input_versions"] == versions
+    audit = saved["preflight"]["2025-07"]["2025-07-02"]
+    assert audit["status"] == "warning"
+    assert audit["forecasts"]["model_c"]["full_120m"]["count"] == 24
     assert saved["local_only"] and len(saved["files"]) == 2
     assert all(
         experiments.digest(output / name) == sha

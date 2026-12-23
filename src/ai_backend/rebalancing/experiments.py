@@ -13,7 +13,8 @@ from ai_backend.features.publish_directory import publish_directory
 from .engine.mileage import experiment_limits
 from .evaluation.comparison import compare, summarize_case
 from .evaluation.input_versions import checked_predictions, freeze_inputs
-from .evaluation.periods import check_model_period
+from .evaluation.periods import PeriodConflict, check_model_period
+from .evaluation.preflight import Preflight
 from .evaluation.scenarios import run_cases
 from .evaluation.supervised import ModelCSource, digest
 from .experiment_settings import Experiment
@@ -159,8 +160,15 @@ def run_batch(
     output = root / (_trial.output if _trial else uuid4().hex)
     rows = []
     files = {}
-    with TemporaryDirectory(dir=root, prefix=".pending-") as tmp:
+    with (
+        TemporaryDirectory(dir=root, prefix=".pending-") as tmp,
+        Preflight(
+            area, days, "test" if _trial else "batch", purpose, output.name
+        ) as audit,
+    ):
         stage = Path(tmp) / "result"
+        audit.policy(training, seeds)
+        audit.report["training_seeds"] = list(pairs)
         stage.mkdir()
         datasets = datasets or inputs.datasets(drive)
         source = ModelCSource(model_c, datasets, Path(tmp), days, region=area.id)
@@ -169,8 +177,10 @@ def run_batch(
             if trained and trained != "model-c:" + source.metadata["model"]:
                 raise ValueError("정책 학습에 사용한 동일한 모델 C를 선택하세요.")
         if max(source.metadata["training_months"]) >= training_start[:7]:
-            raise ValueError("모델 C는 정책 학습 첫날 이전 월까지만 학습해야 합니다.")
-        check_model_period(
+            raise PeriodConflict(
+                "모델 C는 정책 학습 첫날 이전 월까지만 학습해야 합니다."
+            )
+        audit.model(
             source.metadata,
             min(days),
             "최종 시험" if _trial else "정책 검증",
@@ -201,10 +211,12 @@ def run_batch(
             record_usage(days, "batch", region)
             versions = freeze_inputs(drive, datasets, source, [*days, *test_days])
         for day in sorted(days):
+            audit.begin(day)
             data = inputs.load_day(drive, day, area.directory("cache"))
             average, predictions = checked_predictions(
                 inputs, drive, day, source, versions
             )
+            audit.inspect(data, average=average, model_c=predictions)
             for training_seed, (e, f) in pairs.items():
                 for seed in seeds:
                     case = run_cases(
@@ -247,6 +259,7 @@ def run_batch(
             model_c=source.metadata,
             features=source.months,
             input_versions=versions,
+            preflight=audit.report["months"],
             files=files,
         )
         if _trial:

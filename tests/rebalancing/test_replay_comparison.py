@@ -319,6 +319,15 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
     def simulate(day, *args, **kwargs):
         return {"date": day.isoformat(), "citizen_seed": kwargs["seed"]}
 
+    def inspect(audit, day, **predictors):
+        # 이 잠금 검사에서는 입력과 예측기를 날짜·빈 객체로 대체했다.
+        assert audit.current["day"] == executed[-1] == day.isoformat()
+        assert set(predictors) == {"average", "model_c"}
+        audit.current["status"] = "ready"
+        audit.current = None
+
+    monkeypatch.setattr(experiments.Preflight, "inspect", inspect)
+
     def summarize(case, seed):
         row = Counter(
             {

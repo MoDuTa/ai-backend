@@ -13,7 +13,7 @@ from uuid import uuid4
 from ai_backend.preprocessing.output_lock import output_lock
 
 from ..regions import SEOUL, get_region
-from .periods import check_model_period
+from .periods import PeriodConflict, check_model_period
 from .recording import checksum, read_manifest, root
 
 
@@ -56,7 +56,7 @@ def check_unused(days, region=SEOUL):
             )
     for day in days:
         if any((folder / f"{day.isoformat()}.lock").exists() for folder in folders):
-            raise ValueError(f"{day}은 이미 최종 시험에 사용한 날짜입니다.")
+            raise PeriodConflict(f"{day}은 이미 최종 시험에 사용한 날짜입니다.")
 
 
 def _usage(claims):
@@ -168,34 +168,49 @@ def blockers(entry):
     return reasons
 
 
-def _check_dates(entry, excluded):
-    days = entry["reserved_test_dates"]
-    region = entry.get("region", SEOUL)
+def exclusion_reasons(region, excluded):
+    """독립 시험을 열지 않고 팀이 전달한 제외일과 이 PC의 사용 목적을 합친다."""
+    from collections import defaultdict
+
+    used = defaultdict(set)
+    for day in excluded:
+        used[day.isoformat()].add("팀 제외일")
     records, errors = history(region)
     if errors:
         raise ValueError(
             "읽을 수 없는 일괄 기록이 있어 미사용 여부를 확인할 수 없습니다."
         )
-    used = {d.isoformat() for d in excluded}
     for ledger in _ledgers(region):
-        used.update(_usage(ledger))
+        for day, purposes in _usage(ledger).items():
+            used[day].update(purposes or ["사용 이력"])
     for r in records:
-        used.update(r["validation_dates"])
-        used.update(r.get("test_dates", []))
+        for day in r["validation_dates"]:
+            used[day].add("일괄 검증")
+        for day in r.get("test_dates", []):
+            used[day].add("시험")
         for pair in r["policies"].values():
             for record in pair.values():
-                used.update(record["spec"]["inputs"]["days"])
+                for day in record["spec"]["inputs"]["days"]:
+                    used[day].add("정책 학습")
     # 일괄 검증에 올리지 않은 로컬 정책 학습일도 미사용 시험에서 제외한다.
     for path in get_region(region).directory("runs").glob("*/step-*/manifest.json"):
         if path.resolve() != path:
             raise ValueError("정책 기록의 경로를 확인하세요.")
         spec = json.loads(path.read_bytes())["spec"]
         get_region(region).check(spec)
-        used.update(spec["inputs"]["days"])
+        for day in spec["inputs"]["days"]:
+            used[day].add("로컬 학습")
     if root(region).exists():
         for p in root(region).iterdir():
             if not p.name.startswith("."):
-                used.add(read_manifest(p.name, region)["day"])
+                used[read_manifest(p.name, region)["day"]].add("재생")
+    return {day: sorted(reasons) for day, reasons in used.items()}
+
+
+def _check_dates(entry, excluded):
+    days = entry["reserved_test_dates"]
+    region = entry.get("region", SEOUL)
+    used = exclusion_reasons(region, excluded)
     parsed = tuple(date.fromisoformat(d) for d in days)
     check_model_period(entry["model_c"], min(parsed), "최종 시험", independent=True)
     check_model_period(
@@ -203,12 +218,13 @@ def _check_dates(entry, excluded):
         date.fromisoformat(min(entry["validation_dates"])),
         "정책 검증",
     )
-    if (
-        len(days) != len(set(days))
-        or min(days) <= max(entry["validation_dates"])
-        or used.intersection(days)
-    ):
-        raise ValueError("이미 사용한 날짜 또는 모델 선택 월이 포함됐습니다.")
+    if len(days) != len(set(days)) or min(days) <= max(entry["validation_dates"]):
+        raise PeriodConflict(
+            "이미 사용한 날짜 또는 검증 종료 이전 날짜가 포함됐습니다."
+        )
+    conflicts = [f"{day} ({', '.join(used[day])})" for day in days if day in used]
+    if conflicts:
+        raise PeriodConflict("이미 사용한 날짜 · " + " / ".join(conflicts))
     check_unused(parsed, region)
     return parsed
 

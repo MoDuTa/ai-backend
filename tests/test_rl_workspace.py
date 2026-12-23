@@ -257,7 +257,7 @@ def test_cuda_failure_precedes_drive_access(tmp_path, monkeypatch):
         rl_training.train_region(tmp_path, request, lambda **kw: None, Event())
 
 
-def _tiny_inputs(drive, days, report, region, inputs, store):
+def _tiny_inputs(drive, days, report, region, inputs, store, audit):
     from ai_backend.rebalancing.adapters.seoul import SeoulDay
     from ai_backend.rebalancing.contracts import (
         CenterState,
