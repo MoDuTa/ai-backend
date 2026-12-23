@@ -8,6 +8,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+from ai_backend.features.publish_directory import publish_directory
+
 from .engine.mileage import experiment_limits
 from .evaluation.comparison import compare, summarize_case
 from .evaluation.input_versions import checked_predictions, freeze_inputs
@@ -16,10 +18,13 @@ from .evaluation.scenarios import run_cases
 from .evaluation.supervised import ModelCSource, digest
 from .experiment_settings import Experiment
 from .regions import SEOUL, get_region
+from .version import DEVELOPMENT, PURPOSES, check_purpose
 
 
 def _check_pair(e, f, days):
     left, right = e["spec"], f["spec"]
+    if left.get("purpose") != right.get("purpose"):
+        raise ValueError("E·F 실행 용도가 다릅니다.")
     if Experiment(**left.get("experiment", {})) != Experiment(
         **right.get("experiment", {})
     ):
@@ -47,7 +52,7 @@ def _check_pair(e, f, days):
         raise ValueError("E·F 학습 단계 또는 대여소·센터 구성이 다릅니다.")
 
 
-def _policies(ids_e, ids_f, days, *, region, frozen=None):
+def _policies(ids_e, ids_f, days, *, region, purpose, frozen=None):
     from .policy_checkpoints import load_recorded_policy
 
     if not ids_e or len(ids_e) != len(ids_f):
@@ -57,10 +62,10 @@ def _policies(ids_e, ids_f, days, *, region, frozen=None):
     reference = None
     for a, b in zip(ids_e, ids_f, strict=True):
         e, left = load_recorded_policy(
-            a, step=frozen[a] if frozen else None, region=region
+            a, step=frozen[a] if frozen else None, region=region, purpose=purpose
         )
         f, right = load_recorded_policy(
-            b, step=frozen[b] if frozen else None, region=region
+            b, step=frozen[b] if frozen else None, region=region, purpose=purpose
         )
         _check_pair(left, right, days)
         spec = left["spec"]
@@ -108,6 +113,7 @@ def run_batch(
     log=print,
     _trial=None,
     region=SEOUL,
+    purpose=DEVELOPMENT,
 ):
     """날짜별로 한 번 준비하고 모든 시드에 재사용한다. 중단된 실행은 게시하지 않는다."""
     if (
@@ -131,7 +137,12 @@ def run_batch(
 
     check_unused(days, region)
     pinned = {} if _trial is None else {"frozen": _trial.steps}
-    pairs, records = _policies(ids_e, ids_f, days, region=region, **pinned)
+    if _trial:
+        purpose = _trial.entry.get("purpose", DEVELOPMENT)
+    check_purpose(purpose)
+    pairs, records = _policies(
+        ids_e, ids_f, days, region=region, purpose=purpose, **pinned
+    )
     spec = next(iter(records.values()))["E"]["spec"]
     experiment = Experiment(**spec.get("experiment", {}))
     training = spec["inputs"]["days"]
@@ -155,10 +166,7 @@ def run_batch(
         source = ModelCSource(model_c, datasets, Path(tmp), days, region=area.id)
         for pair in records.values():
             trained = pair["E"]["spec"].get("predictor_version", "")
-            if (
-                trained.startswith("model-c:")
-                and trained != "model-c:" + source.metadata["model"]
-            ):
+            if trained and trained != "model-c:" + source.metadata["model"]:
                 raise ValueError("정책 학습에 사용한 동일한 모델 C를 선택하세요.")
         if max(source.metadata["training_months"]) >= training_start[:7]:
             raise ValueError("모델 C는 정책 학습 첫날 이전 월까지만 학습해야 합니다.")
@@ -222,6 +230,7 @@ def run_batch(
         summary.update(
             schema=2,
             region=region,
+            purpose=purpose,
             local_only=True,
             run_id=output.name,
             phase="final" if _trial else "validation",
@@ -246,7 +255,7 @@ def run_batch(
             )
         checksum = _save(stage / "summary.json", summary)
         (stage / "COMPLETE").write_text(checksum, encoding="ascii")
-        stage.rename(output)
+        publish_directory(stage, output)
     return output, summary
 
 
@@ -256,6 +265,7 @@ def main():
         "--drive-root", type=Path, default=os.getenv("MODUTA_DRIVE_ROOT")
     )
     parser.add_argument("--region", default=SEOUL)
+    parser.add_argument("--purpose", choices=PURPOSES, default=DEVELOPMENT)
     parser.add_argument("--model-c", type=Path, required=True)
     parser.add_argument("--datasets", type=Path)
     parser.add_argument("--dates", type=date.fromisoformat, nargs="+", required=True)
@@ -282,6 +292,7 @@ def main():
             test_days=args.test_days,
             datasets=args.datasets,
             region=args.region,
+            purpose=args.purpose,
         )
     except ImportError as exc:
         parser.error(f"rl 선택 그룹을 설치하세요. {exc}")

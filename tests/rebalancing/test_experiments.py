@@ -259,6 +259,11 @@ def test_reserve_final_dates_and_require_matched_policies():
         }
 
     e, f = manifest("E"), manifest("F")
+    e["spec"]["purpose"] = "development"
+    f["spec"]["purpose"] = "main"
+    with pytest.raises(ValueError, match="용도"):
+        experiments._check_pair(e, f, [AT.date()])
+    f["spec"]["purpose"] = "development"
     experiments._check_pair(e, f, [AT.date()])
     with pytest.raises(ValueError, match="학습 마지막"):
         experiments._check_pair(e, f, [date(2025, 2, 12)])
@@ -302,7 +307,7 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_in
     monkeypatch.setattr(
         experiments,
         "_policies",
-        lambda *args, region: ({42: (Policy(), Policy())}, records),
+        lambda *args, region, purpose: ({42: (Policy(), Policy())}, records),
     )
     run = experiments.run_cases
 

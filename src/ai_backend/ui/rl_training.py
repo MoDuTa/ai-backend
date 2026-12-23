@@ -190,6 +190,7 @@ def _train(drive, request, report, stop, store):
         f"model-c:{request.model_id}" if request.model_id else inputs.average_version,
         region.mapping_version,
         region.id,
+        purpose=request.purpose,
     )
     settings = PPOSettings()
     if request.completed:

@@ -6,8 +6,11 @@ import re
 from collections import defaultdict
 from hashlib import file_digest, sha256
 
+from ai_backend.features.publish_directory import publish_directory
+
 from ..engine import EventKind, Outcome
 from ..regions import SEOUL, get_region
+from ..version import execution_version
 
 FILES = ("timeline.jsonl.gz", "report.json")
 
@@ -31,7 +34,7 @@ def publish(stage, manifest, report):
     raw = encode(manifest).encode()
     (stage / "manifest.json").write_bytes(raw)
     (stage / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
-    stage.rename(root(manifest.get("region", SEOUL)) / manifest["id"])
+    publish_directory(stage, root(manifest.get("region", SEOUL)) / manifest["id"])
 
 
 def read_manifest(key, region=SEOUL):
@@ -48,12 +51,36 @@ def read_manifest(key, region=SEOUL):
     meta = json.loads(raw)
     get_region(region).check(meta)
     if (
-        meta["schema"] != 1
+        type(meta.get("schema")) is not int
+        or meta["schema"] not in (1, 2)
         or meta["local_only"] is not True
         or meta["id"] != key
         or set(meta["files"]) != set(FILES)
     ):
         raise ValueError("재생 형식 또는 실행 ID가 다릅니다.")
+    # v1은 이미 계산된 사건과 승인액만 읽는다. 행동 ID를 현행 정책으로 다시 해석하지 않는다.
+    if meta["schema"] == 1:
+        if (
+            "execution" in meta
+            or "purpose" in meta
+            or "execution" in meta.get("policy", {})
+        ):
+            raise ValueError("구판과 현재 재생 명세가 섞였습니다.")
+        return meta
+    forecast = meta["forecast"]
+    kind = meta["policy"]["kind"]
+    expected = execution_version(
+        region,
+        meta.get("purpose"),
+        f"model-c:{forecast['model']}" if "model" in forecast else forecast["version"],
+        kind,
+    )
+    if (
+        meta.get("region") != region
+        or meta.get("execution") != expected
+        or (kind in ("E", "F") and meta["policy"].get("execution") != expected)
+    ):
+        raise ValueError("확인되지 않은 재생 판본입니다.")
     return meta
 
 
@@ -72,6 +99,12 @@ def _return_label(meta):
     return "반납 상한 없음" if limit == "unlimited" else f"반납 상한 {limit}"
 
 
+def _purpose_label(meta):
+    if meta["schema"] == 1:
+        return "구판 사건 재생 전용"
+    return "본 실험" if meta["purpose"] == "main" else "개발"
+
+
 def saved_options(region=SEOUL):
     folder = root(region)
     options = {}
@@ -83,7 +116,7 @@ def saved_options(region=SEOUL):
             try:
                 meta = read_manifest(entry.name, region)
                 options[entry.name] = (
-                    f"{meta['created']} · {meta['scenario']} · {meta['day']} · {_return_label(meta)} · 시드 {meta['seed']} · {entry.name[:8]}"
+                    f"{_purpose_label(meta)} · {meta['created']} · {meta['scenario']} · {meta['day']} · {_return_label(meta)} · 시드 {meta['seed']} · {entry.name[:8]}"
                 )
             except (ValueError, OSError, TypeError, KeyError):
                 errors += 1
@@ -308,6 +341,7 @@ def read_replay(key, region=SEOUL):
     policy_label = (
         f" · {policy['run_id']} ({policy['steps']}단계)" if "run_id" in policy else ""
     )
+    policy_label += f" · {_purpose_label(meta)}"
     dispatch = f"{meta['minutes']}분 배차" if meta["minutes"] else "트럭 없음"
     budget = report["mileage"].get("budget")
     budget_label = f"승인 {points:,}/{meta['budget']:,}P"

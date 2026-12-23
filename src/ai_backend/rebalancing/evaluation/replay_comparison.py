@@ -74,6 +74,10 @@ def compare_replays(left, right, region=SEOUL):
         raise ValueError("서로 다른 두 기록을 선택하세요.")
     a, b = read_replay(left, region), read_replay(right, region)
     first, second = a[0], b[0]
+    if first.get("schema") != second.get("schema") or first.get(
+        "purpose"
+    ) != second.get("purpose"):
+        raise ValueError("같은 재생 판본과 실행 용도의 기록만 비교할 수 있습니다.")
     from ..experiment_settings import Experiment
 
     if Experiment(**first.get("experiment", {})) != Experiment(

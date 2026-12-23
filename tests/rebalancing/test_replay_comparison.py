@@ -310,7 +310,8 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
                 raise RuntimeError("중단")
             return object()
 
-    def restore(e, f, days, *, region, frozen):
+    def restore(e, f, days, *, region, frozen, purpose):
+        assert purpose == "development"
         assert region == "seoul"
         assert (e, f, frozen) == (["E"], ["F"], {"E": 1440, "F": 1440})
         return {7: (None, None)}, {7: entry["policies"]["7"]}

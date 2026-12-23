@@ -4,6 +4,7 @@ import gzip
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta
+from hashlib import sha256
 
 import pytest
 
@@ -83,6 +84,40 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     assert not restored["trucks"]
     assert restored == recording.replay(first)
     assert list(recording.saved_options()[0]) == [first]
+
+
+def test_versioned_replay_and_legacy_events_stay_separate(sample):
+    from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
+
+    settings = Settings("A", DAY, "average", 0)
+    key = validation.validate_day(sample, settings)
+    other = validation.validate_day(sample, replace(settings, purpose="main"))
+    with pytest.raises(ValueError, match="실행 용도"):
+        compare_replays(key, other)
+    folder = recording.root() / key
+    meta = recording.read_manifest(key)
+    assert meta["execution"]["purpose"] == "development"
+
+    def rewrite():
+        raw = json.dumps(meta).encode()
+        (folder / "manifest.json").write_bytes(raw)
+        (folder / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
+
+    meta["execution"]["environment_version"] = "unknown"
+    rewrite()
+    with pytest.raises(ValueError, match="판본"):
+        recording.replay(key)
+    meta["schema"] = 1
+    rewrite()
+    with pytest.raises(ValueError, match="구판"):
+        recording.replay(key)
+    del meta["purpose"], meta["execution"]
+    rewrite()
+    assert "구판 사건 재생 전용" in recording.replay(key)["caption"]
+    meta["schema"] = 999
+    rewrite()
+    with pytest.raises(ValueError, match="재생 형식"):
+        recording.replay(key)
 
 
 def test_vehicle_positions_payments_and_distinct_runs(sample, monkeypatch):

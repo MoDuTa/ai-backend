@@ -14,7 +14,7 @@ from ..engine.mileage import DEFAULT_DAILY_BUDGET, experiment_limits
 from ..experiment_settings import DEFAULT_EXPERIMENT, Experiment
 from ..policies import ForecastMileage, NoMileage
 from ..regions import SEOUL, get_region
-from ..version import code_hash
+from ..version import DEVELOPMENT, check_purpose, code_hash, execution_version
 from .day import run_day
 from .diagnostics import PolicyDiagnostics
 from .dispatch import mock_network
@@ -35,8 +35,10 @@ class Settings:
     budget: int = DEFAULT_DAILY_BUDGET
     region: str = SEOUL
     experiment: Experiment = DEFAULT_EXPERIMENT
+    purpose: str = DEVELOPMENT
 
     def __post_init__(self):
+        check_purpose(self.purpose)
         area = get_region(self.region)
         presets = regional_presets(area)
         if self.preset not in presets or self.predictor not in ("average", "model-c"):
@@ -79,12 +81,14 @@ def _policy(settings, checkpoint):
     from ..policy_checkpoints import load_recorded_policy
 
     run_id, step, checksum = checkpoint
-    model, record = load_recorded_policy(run_id, step=step, region=settings.region)
+    model, record = load_recorded_policy(
+        run_id, step=step, region=settings.region, purpose=settings.purpose
+    )
     spec = record["spec"]
     if spec["policy"]["policy"] != kind or record["sha256"]["policy.pt"] != checksum:
         raise ValueError("선택한 정책의 종류 또는 저장 판본이 다릅니다.")
     area = get_region(settings.region)
-    if area.mileage_only and (
+    if (
         spec.get("input_version") != area.input_version
         or spec.get("mapping_version") != area.mapping_version
         or (
@@ -98,6 +102,7 @@ def _policy(settings, checkpoint):
         raise ValueError("정책 학습일 이후의 날짜를 선택하세요.")
     return model, {
         "kind": kind,
+        "execution": spec["execution"],
         "run_id": run_id,
         "steps": step,
         "sha256": checksum,
@@ -120,6 +125,12 @@ def validate_day(
     progress("정책과 수요 예측 자료 확인")
     policy, version = _policy(settings, checkpoint)
     trained = version.get("predictor_version", "")
+    if (
+        trained
+        and not trained.startswith("model-c:")
+        and settings.predictor != "average"
+    ):
+        raise ValueError("정책 학습에 사용한 동일한 과거 평균 예측기를 선택하세요.")
     if trained.startswith("model-c:") and (
         settings.predictor != "model-c" or not model or trained != f"model-c:{model[1]}"
     ):
@@ -176,7 +187,15 @@ def validate_day(
             ),
             "local_only": True,
             "phase": "validation",
-            "schema": 1,
+            "schema": 2,
+            "execution": execution_version(
+                area.id,
+                settings.purpose,
+                f"model-c:{forecast['model']}"
+                if "model" in forecast
+                else forecast["version"],
+                version["kind"],
+            ),
             "policy": version,
             "forecast": forecast,
             "code_sha256": code_hash(),

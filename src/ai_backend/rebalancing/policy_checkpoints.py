@@ -12,12 +12,21 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
+from ai_backend.features.publish_directory import publish_directory
+
 from .gym_env import RebalancingEnv, policy_spec
 from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy
 from .observations import SlotLayout
 from .regions import SEOUL, get_region
 from .training_device import device_label, resolve_device
+from .version import (
+    CHECKPOINT_SCHEMA,
+    DEVELOPMENT,
+    check_checkpoint,
+    check_purpose,
+    execution_version,
+)
 from .version import code_hash as _code_hash
 
 
@@ -58,7 +67,7 @@ def _verified(path: Path, expected: str) -> bytes:
 
 
 def _read(
-    root: Path, step: int | None, *, resume: bool, region: str
+    root: Path, step: int | None, *, resume: bool, region: str, purpose: str
 ) -> tuple[dict, dict, dict]:
     if step is None:
         step = _latest(root)
@@ -71,10 +80,10 @@ def _read(
     manifest = json.loads(
         _verified(folder / "manifest.json", marker.read_text(encoding="ascii"))
     )
-    get_region(region).check(manifest["spec"])
+    check_purpose(purpose)
+    check_checkpoint(manifest, region, purpose)
     if (
-        manifest["schema"] != 1
-        or manifest["local_only"] is not True
+        manifest["local_only"] is not True
         or manifest["run_id"] != root.name
         or manifest["steps"] != step
         or sum(r["steps"] for r in manifest["updates"]) != step
@@ -103,10 +112,11 @@ def load_policy(
     env: RebalancingEnv | None = None,
     region: str = SEOUL,
     device: str = "cpu",
+    purpose: str = DEVELOPMENT,
 ) -> StationPolicy:
     """평가 날짜는 달라도 된다. 재개용 Adam과 난수 상태는 읽지 않는다."""
     return load_recorded_policy(
-        run_id, step=step, env=env, region=region, device=device
+        run_id, step=step, env=env, region=region, device=device, purpose=purpose
     )[0]
 
 
@@ -117,10 +127,15 @@ def load_recorded_policy(
     env: RebalancingEnv | None = None,
     region: str = SEOUL,
     device: str = "cpu",
+    purpose: str = DEVELOPMENT,
 ) -> tuple[StationPolicy, dict]:
     """실험 도중 최신 단계가 바뀌어도 실제로 읽은 정책과 같은 명세를 반환한다."""
     manifest, state, _ = _read(
-        get_region(region).run_path(run_id), step, resume=False, region=region
+        get_region(region).run_path(run_id),
+        step,
+        resume=False,
+        region=region,
+        purpose=purpose,
     )
     spec = manifest["spec"]
     policy = spec["policy"]
@@ -144,8 +159,10 @@ class CheckpointRun:
     predictor_version: str
     mapping_version: str
     region: str = SEOUL
+    purpose: str = DEVELOPMENT
 
     def __post_init__(self):
+        check_purpose(self.purpose)
         get_region(self.region).run_path(self.run_id)
         if not all(isinstance(v, str) and v.strip() for v in asdict(self).values()):
             raise ValueError("입력·예측기·센터 매핑 판본이 필요합니다.")
@@ -154,8 +171,11 @@ class CheckpointRun:
         if not resume and _latest(get_region(self.region).run_path(self.run_id)):
             raise FileExistsError("기존 실행입니다. 재개하거나 새 ID를 사용하세요.")
         assumptions = get_region(self.region).assumptions
-        return {
+        spec = {
             **asdict(self),
+            "execution": execution_version(
+                self.region, self.purpose, self.predictor_version, env.space.value
+            ),
             **({"assumptions": assumptions} if assumptions else {}),
             "code_sha256": _code_hash(),
             "torch": str(torch.__version__),
@@ -168,6 +188,10 @@ class CheckpointRun:
             "holidays": sorted(d.isoformat() for d in env.holidays),
             "inputs": env.training_inputs(),
         }
+        check_checkpoint(
+            {"schema": CHECKPOINT_SCHEMA, "spec": spec}, self.region, self.purpose
+        )
+        return spec
 
     def save(self, spec, env, model, optimizer, rng, prefix, reports):
         root = get_region(self.region).run_path(self.run_id)
@@ -175,7 +199,7 @@ class CheckpointRun:
         steps = sum(r.steps for r in reports)
         # 하루가 끝났으면 다음 날짜 추첨 직전, 아니면 진행 중인 날짜 추첨 직전으로 돌아간다.
         manifest = {
-            "schema": 1,
+            "schema": CHECKPOINT_SCHEMA,
             "local_only": True,
             "run_id": self.run_id,
             "steps": steps,
@@ -210,7 +234,7 @@ class CheckpointRun:
             ).encode()
             (stage / "manifest.json").write_bytes(data)
             (stage / "COMPLETE").write_text(sha256(data).hexdigest(), encoding="ascii")
-            stage.rename(root / f"step-{steps:09d}")
+            publish_directory(stage, root / f"step-{steps:09d}")
 
     def restore(self, spec, env, model, optimizer, rng, steps):
         manifest, state, saved = _read(
@@ -218,6 +242,7 @@ class CheckpointRun:
             None,
             resume=True,
             region=self.region,
+            purpose=self.purpose,
         )
         # +cpu와 +cu132 같은 빌드 표기만 허용한다. 코드·학습 조건·PyTorch 버전은 그대로 검증한다.
         previous = manifest["spec"].copy()
