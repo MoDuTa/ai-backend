@@ -102,6 +102,8 @@ def test_target_has_direction_and_never_reverses_after_citizen_use():
     assert result.retained == (pending,)
     assert work(decide(14), [pending], goals=goal).cancelled == ("1",)
     assert work(decide(14), goals=goal).add_delivery == 0
+    conflict = work(decide(0), goals=goal)
+    assert conflict.need.source == "opposite_emergency" and not conflict.add_delivery
     assert work(decide(15, HALF)).add_pickup == 3
     assert work(decide(4, HALF)).add_delivery == 3
 
@@ -139,8 +141,24 @@ def test_policy_none_differs_from_no_policy_or_expired_policy():
 def test_emergencies_override_none_and_allow_less_than_three():
     bounds = InventoryRange(1, 10, 19)
     assert work(decide(0, NONE, bounds=bounds)).add_delivery == 10
-    assert work(decide(20, NONE, bounds=bounds)).add_pickup == 10
-    assert work(decide(24, NONE, bounds=bounds)).add_pickup == 14
+    assert work(decide(20, NONE, bounds=bounds)).add_pickup == 0
+    assert work(decide(49, NONE, bounds=bounds)).add_pickup == 0
+    assert work(decide(50, NONE, bounds=bounds)).add_pickup == 40
+    assert work(decide(0, HALF, bounds=bounds)).add_delivery == 5
+    assert work(decide(50, HALF, bounds=bounds)).add_pickup == 31
+
+
+@pytest.mark.parametrize(("stock", "pickup"), [(17, 0), (18, 14)])
+def test_emergency_uses_exact_rack_ratio(stock, pickup):
+    result = work(decide(stock, NONE, capacity=7, bounds=InventoryRange(2, 4, 6)))
+    assert result.add_pickup == pickup
+
+
+def test_missing_plan_preserves_previous_and_only_adds_repairs():
+    old = Visit("prev", "west", "A", delivery=2)
+    result = work(decide(0, NONE, bounds=None), [old], damaged={"A": 1})
+    assert result.retained == (old,) and not result.cancelled
+    assert not result.add_delivery and result.add_damaged == 1
 
 
 def test_direction_change_preserves_started_and_damaged_but_cancels_other_work():

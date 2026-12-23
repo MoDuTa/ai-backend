@@ -197,7 +197,10 @@ def test_routed_work_at_ninth_minute_is_still_pending_at_cutoff(midpoint):
     place = (37.5, 127.0)
     truck = Truck("t", "c", place)
     fleet = VehicleFleet(
-        [truck], {"c": place}, {"a": place}, RoutingSettings(service_seconds=108)
+        [truck],
+        {"c": place},
+        {"a": place},
+        RoutingSettings(service_seconds=108, emergency_percent=100),
     )
     engine = SimulationEngine(
         NetworkSnapshot(T, (replace(A, inventory=10),), (C,)),
@@ -209,11 +212,11 @@ def test_routed_work_at_ninth_minute_is_still_pending_at_cutoff(midpoint):
     )
     engine.step()
     result = engine.step()
-    assert result.events[0].at == T + 19 * M
+    assert result.events[4].at == T + 19 * M
     assert engine.snapshot.stations[0].inventory == 5
     seen = engine.observe().snapshot
-    assert seen.stations[0].inventory == 10 and seen.stations[0].pending_pickup == 5
-    assert seen.stations[0].in_progress and seen.centers[0].bikes_on_trucks == 0
+    assert seen.stations[0].inventory == 6 and seen.stations[0].pending_pickup == 1
+    assert seen.stations[0].in_progress and seen.centers[0].bikes_on_trucks == 4
     engine.step()
     assert engine.observe().snapshot.stations[0].pending_pickup == 0
     assert engine.balance.total == 10

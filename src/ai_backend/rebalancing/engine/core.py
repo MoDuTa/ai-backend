@@ -6,7 +6,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from ..fieldops.workload import DispatchCheck
 
 from ..contracts import (
     CityBudget,
@@ -39,6 +42,7 @@ class VehicleOperations(Protocol):
     dispatch_history: DispatchHistory | None
     step_distance_m: Mapping[str, int]
     new_assignments: tuple[TruckTask, ...]
+    dispatch_checks: tuple["DispatchCheck", ...]
 
     def input_signature(self) -> dict: ...
 
@@ -65,6 +69,7 @@ class StepPlan:
     decision: PolicyDecision
     by_center: Mapping[str, tuple[TruckTask, ...]]
     new_assignments: tuple[TruckTask, ...] = ()
+    dispatch_checks: tuple["DispatchCheck", ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +93,12 @@ class StepResult:
         if self.midpoint_plan is None:
             return self.plan.new_assignments
         return self.plan.new_assignments + self.midpoint_plan.new_assignments
+
+    @property
+    def dispatch_checks(self) -> tuple["DispatchCheck", ...]:
+        if self.midpoint_plan is None:
+            return self.plan.dispatch_checks
+        return self.plan.dispatch_checks + self.midpoint_plan.dispatch_checks
 
     @property
     def approved_points(self) -> int:
@@ -441,7 +452,12 @@ class SimulationEngine:
             if self._vehicles is not None
             else tuple(task for tasks in plans.values() for task in tasks)
         )
-        self._plan = StepPlan(decision, MappingProxyType(plans), assigned)
+        self._plan = StepPlan(
+            decision,
+            MappingProxyType(plans),
+            assigned,
+            self._vehicles.dispatch_checks if self._vehicles else (),
+        )
         return self._plan
 
     def schedule_completion(self, event: TruckCompletion) -> None:
@@ -577,6 +593,7 @@ class SimulationEngine:
                         decision,
                         MappingProxyType(dict(by_center)),
                         vehicles.new_assignments,
+                        vehicles.dispatch_checks,
                     )
                 )
             start = end

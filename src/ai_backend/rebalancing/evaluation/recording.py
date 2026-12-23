@@ -43,7 +43,7 @@ def _event_version(current, recorded):
     if not isinstance(recorded, dict):
         return current
     environment = recorded.get("environment_version")
-    if environment == "city-day-v5":
+    if environment in ("city-day-v5", "city-day-v6"):
         return {**current, "environment_version": environment}
     if environment not in ("city-day-v1", "city-day-v2", "city-day-v3", "city-day-v4"):
         return current
@@ -276,6 +276,13 @@ class Recorder:
                     {
                         "at": self.seconds(v.at),
                         "truck": v.truck_id,
+                        "visit_id": v.visit_id,
+                        "revision": v.revision,
+                        "sequence": v.sequence,
+                        "operation": v.operation,
+                        "completed_quantity": int(
+                            v.kind == Outcome.APPLIED and v.operation is not None
+                        ),
                         "kind": v.kind,
                         "station": v.station_no,
                         "position": v.position,
@@ -291,6 +298,7 @@ class Recorder:
                 "events": events,
                 "rides": rides,
                 "vehicles": vehicles,
+                "truck_decisions": [check.record() for check in step.dispatch_checks],
                 "trucks": self.positions(),
                 "payments": [
                     {

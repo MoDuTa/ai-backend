@@ -150,6 +150,7 @@ def run_day(
         _travel(responses[choice.kind], choice, start.at, midnight)
     ranges = Counter()
     controls = Counter()
+    fieldops = Counter()
     reward_steps = []
     station_failures = Counter()
     overflow_returns = Counter()
@@ -179,6 +180,17 @@ def run_day(
                 len(tasks) for tasks in result.midpoint_plan.by_center.values()
             )
         if not mock:
+            # Q·잔량·미배정은 매 점검의 표본 합계다. 실제 작업 실적과 합치지 않는다.
+            for check in result.dispatch_checks:
+                if check.requested_quantity:
+                    fieldops[f"requested_{check.direction}"] += check.requested_quantity
+                fieldops["retained"] += check.retained_quantity
+                fieldops["cancelled"] += check.cancelled_quantity
+                fieldops["unassigned"] += check.unassigned_quantity
+                fieldops["emergency"] += int("emergency" in check.override_reason)
+                fieldops["waiting"] += int(
+                    "wait_for_completion" in check.override_reason
+                )
             for task in result.new_assignments:
                 controls["assigned_pickup"] += task.pickup
                 controls["assigned_delivery"] += task.delivery
@@ -319,6 +331,7 @@ def run_day(
         dispatch.update(
             planned_at_5min=controls["midpoint_visits"],
             planned_total=controls["visits"] + controls["midpoint_visits"],
+            fieldops_checks=dict(fieldops),
             assigned_pickup=controls["assigned_pickup"],
             assigned_delivery=controls["assigned_delivery"],
         )

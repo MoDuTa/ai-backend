@@ -357,7 +357,7 @@ def test_previous_route_eta_includes_work_remaining_and_damaged_stops():
     assert work["001"].in_progress and work["001"].arrival_protected
     assert work["001"].next_eta is None
     assert work["002"].delivery == 2 and work["002"].pickup == 0
-    assert work["002"].next_eta == AT + timedelta(seconds=105)
+    assert work["002"].next_eta == AT + timedelta(seconds=165)
 
 
 def test_omitted_counts_mean_zero_only_when_routes_are_confirmed():
@@ -402,10 +402,10 @@ def test_partial_completion_unassigned_and_pending_in_next_observation():
     assert encode_observation(sim.observe()).stations[0, 18:24].tolist() == [
         1,
         0,
-        1,
+        0,
         1,
         0,
-        0,
+        1,
     ]
     sim.step({"001": StationAction(Mileage.NONE, TruckIntervention.NONE)})
     assert sim.snapshot.by_station["001"].pending_delivery == 0

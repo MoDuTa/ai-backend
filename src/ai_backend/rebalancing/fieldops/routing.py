@@ -21,13 +21,15 @@ class RoutingSettings:
     cooldown_minutes: int = 30
     next_visits: int = 3
     speed_kmh: float = 20
-    service_seconds: int = 30  # 한 대당 상하차 시간
+    service_seconds: int = 60  # 한 대당 상하차 시간
     candidate_limit: int = 36
     full_ms: int = 100
     partial_ms: int = 50
+    emergency_percent: int = 250
 
     def __post_init__(self):
         for n in (
+            self.emergency_percent,
             self.split,
             self.service_seconds,
             self.candidate_limit,
@@ -46,14 +48,22 @@ class RoutingSettings:
         ):
             raise ValueError("속도와 거리 보정값을 확인하세요.")
 
-    def distance(self, a: Point, b: Point) -> int:
+    def straight_distance(self, a: Point, b: Point) -> float:
         lat, lon = map(radians, a)
         other, other_lon = map(radians, b)
         h = (
             sin((lat - other) / 2) ** 2
             + cos(lat) * cos(other) * sin((lon - other_lon) / 2) ** 2
         )
-        return round(12_742_000 * asin(min(1, sqrt(h))) * self.distance_factor)
+        return 12_742_000 * asin(min(1, sqrt(h)))
+
+    def distance(self, a: Point, b: Point) -> int:
+        return round(self.straight_distance(a, b) * self.distance_factor)
+
+    def service_time(self, visit: Visit, first_left: int | None = None) -> int:
+        # 경계에서 이월되는 것은 다음 한 대의 작업시간뿐이다.
+        first = self.service_seconds if first_left is None else first_left
+        return first + (units(visit) - 1) * self.service_seconds
 
     def travel(self, meters: int) -> int:
         return ceil(3.6 * meters / self.speed_kmh)
@@ -129,11 +139,12 @@ def within_shift(
     for i, visit in enumerate(visits):
         destination = locations[visit.station_no]
         seconds += settings.travel(settings.distance(position, destination))
-        seconds += (
+        left_on_first = (
             truck.service_left
-            if i == 0 and truck.service_left is not None
-            else units(visit) * settings.service_seconds
+            if i == 0 and truck.route and visit.visit_id == truck.route[0].visit_id
+            else None
         )
+        seconds += settings.service_time(visit, left_on_first)
         home = settings.travel(settings.distance(destination, depot))
         if seconds + home > left:
             return visits[:i]
@@ -277,7 +288,9 @@ def solve(
     services = [units(v) * settings.service_seconds for v in nodes] + padding
     for k, visit in locked.items():
         if trucks[k].service_left is not None:
-            services[nodes.index(visit)] = trucks[k].service_left
+            services[nodes.index(visit)] = settings.service_time(
+                visit, trucks[k].service_left
+            )
     durations = [
         [settings.travel(d) + services[i] for d in row]
         for i, row in enumerate(distance)

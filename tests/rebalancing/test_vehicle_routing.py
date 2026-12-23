@@ -114,7 +114,12 @@ def test_midpoint_pickup_is_reported_in_step_and_day_totals():
         Trip(str(i), at - timedelta(minutes=1), at + timedelta(minutes=1), "101", "101")
         for i in range(3)
     ]
-    fleet = VehicleFleet([Truck("T", "C01", BASE)], {"C01": BASE}, {"101": BASE})
+    fleet = VehicleFleet(
+        [Truck("T", "C01", BASE)],
+        {"C01": BASE},
+        {"101": BASE},
+        RoutingSettings(service_seconds=30),
+    )
     engine = SimulationEngine(
         initial,
         [],
@@ -137,6 +142,8 @@ def test_midpoint_pickup_is_reported_in_step_and_day_totals():
     assert dispatch["planned"] == 0
     assert dispatch["planned_at_5min"] == dispatch["planned_total"] == 2
     assert dispatch["assigned_pickup"] == dispatch["picked_up"] == 8
+    assert dispatch["fieldops_checks"]["requested_pickup"] == 8
+    assert first.midpoint_plan.dispatch_checks[0].at == at + timedelta(minutes=5)
 
 
 @pytest.mark.parametrize("fail_at_midpoint", [False, True])
@@ -234,13 +241,13 @@ def test_t03_started_work_survives_none_replay_and_stale_goal():
     engine, fleet, t = setup(service_seconds=200)
     first = engine.plan({"101": HALF})
     assert first is engine.plan({"101": HALF})
-    assert not engine.step().events
-    assert t.route[0].started and t.service_left == 200
+    assert len(engine.step().events) == 2
+    assert t.route[0].started and t.service_left == 0
     with pytest.raises(ValueError, match="건너"):
         fleet.skip("T", "101", engine.snapshot.at)
     second = engine.plan({"101": NONE})
     assert len(second.by_center["C01"]) == 1
-    assert len(engine.step().events) == 1
+    assert len(engine.step().events) == 2
     assert t.normal == 4 and engine.balance.total == 10
     for at, period in [(AT - timedelta(minutes=10), AT), (AT, AT - timedelta(hours=2))]:
         stale = TruckGoal(at, period, Direction.NONE, None)
@@ -254,13 +261,13 @@ def test_t03_started_work_survives_none_replay_and_stale_goal():
 
 def test_work_separates_policy_request_new_assignments_and_late_completion():
     engine, _, _ = setup(
-        normal=2, split=1, service_seconds=360, full_ms=1500, partial_ms=1500
+        normal=2, split=2, service_seconds=360, full_ms=1500, partial_ms=1500
     )
     first = TruckWork.from_result(engine.step({"101": HALF}))
     assert first == TruckWork(
         requested_delivery=4, assigned_delivery=2, completed_delivery=1
     )
-    # 이미 시작한 두 번째 작업은 다음 구간에 취소 요청이 와도 완료한다.
+    # 첫 QR을 마친 방문의 잔량은 다음 구간에 취소 요청이 와도 완료한다.
     second = TruckWork.from_result(engine.step({"101": NONE}))
     assert second == TruckWork(completed_delivery=1)
     assert TruckWork.total([first, second]) == TruckWork(
@@ -269,9 +276,126 @@ def test_work_separates_policy_request_new_assignments_and_late_completion():
 
 
 def test_zero_intervention_still_counts_emergency_pickup():
-    engine, _, _ = setup((replace(A, inventory=25),), normal=14)
+    engine, _, _ = setup((replace(A, inventory=63),), normal=14)
     work = TruckWork.from_result(engine.step({"101": NONE}))
     assert work == TruckWork(assigned_pickup=1, completed_pickup=1)
+
+
+def test_four_half_interventions_close_gap_with_no_double_counting():
+    engine, fleet, truck = setup()
+    results = [engine.step({"101": HALF}) for _ in range(4)]
+    assert [r.snapshot.by_station["101"].inventory for r in results] == [6, 8, 9, 10]
+    assert [r.dispatch_checks[0].requested_quantity for r in results] == [4, 2, 1, 1]
+    assert TruckWork.total(map(TruckWork.from_result, results)) == TruckWork(
+        requested_delivery=8, assigned_delivery=8, completed_delivery=8
+    )
+    assert fleet.metrics["completed_visits"] == 4
+    assert truck.normal == 0 and {r.balance.total for r in results} == {10}
+    events = [e for e in fleet.events if e.operation == "delivery"]
+    assert len({(e.visit_id, e.sequence) for e in events}) == len(events) == 8
+    assert [e.sequence for e in events[:4]] == [1, 2, 3, 4]
+
+
+def test_same_target_carries_visit_and_none_cancels_before_first_qr():
+    engine, fleet, truck = setup(service_seconds=1300)
+    first = engine.step({"101": HALF})
+    visit = truck.route[0]
+    assert truck.service_left == 700 and not visit.started
+    second = engine.step({"101": HALF})
+    check = second.dispatch_checks[0]
+    assert check.requested_quantity == check.retained_quantity == 4
+    assert check.assigned_quantity == check.unassigned_quantity == 0
+    assert truck.route[0].visit_id == visit.visit_id and truck.service_left == 100
+    last = engine.step({"101": NONE})
+    row = last.dispatch_checks[0].record()
+    assert row["before"][0]["visit_id"] == visit.visit_id and not row["after"]
+    assert row["cancelled_quantity"] == 4 and "imminent" in row["override_reason"]
+    assert not truck.route and truck.service_left is None
+    assert first.balance == second.balance == last.balance
+    assert not any(e.operation for e in fleet.events)
+
+
+def test_request_and_emergency_assignment_are_separate_from_completion():
+    engine, fleet, _ = setup((replace(A, inventory=63),), normal=14)
+    result = engine.step({"101": NONE})
+    check = result.dispatch_checks[0].record()
+    assert check["selected_action"] == 0 and check["truck_target"] is None
+    assert check["effective_target"] == 10 and check["inventory"] == 63
+    assert check["direction"] == "pickup" and check["requested_quantity"] == 53
+    assert check["assigned_quantity"] == 1 and check["unassigned_quantity"] == 52
+    assert check["override_reason"] == ("emergency", "unassigned")
+    assert fleet.events[0].visit_id == check["after"][0]["visit_id"]
+    assert fleet.events[0].operation == "pickup" and result.balance.total == 77
+
+
+@pytest.mark.parametrize(
+    ("meters", "protected"), [(400, True), (499, True), (500, True), (501, False)]
+)
+def test_arrival_protection_uses_gps_radius_not_road_distance(meters, protected):
+    class Road(RoutingSettings):
+        def straight_distance(self, a, b):
+            return meters if a != b else 0
+
+    dest = (37.5, 127.01)
+    engine, fleet, truck = setup(locations={"101": dest})
+    fleet.settings = Road()
+    truck.route = (Visit("old", "C01", "101", delivery=4),)
+    assert fleet.settings.distance(BASE, dest) == round(1.3 * meters)
+    assert fleet.pending_work(AT)["101"].arrival_protected is protected
+    check = engine.plan({"101": HALF}).dispatch_checks[0]
+    assert ("imminent" in check.override_reason) is protected
+    assert check.retained_quantity == 4 and check.assigned_quantity == 0
+
+
+def test_two_km_service_crosses_step_only_completed_units_change_stock():
+    class Road(RoutingSettings):
+        def straight_distance(self, a, b):
+            return 2000 if a != b else 0
+
+    engine, fleet, truck = setup(normal=5, locations={"101": (37.5, 127.01)})
+    fleet.settings = Road()
+    first = engine.step()
+    assert len(first.completed_tasks) == 2 and truck.service_left == 48
+    assert first.snapshot.by_station["101"].pending_delivery == 3
+    second = engine.step({"101": NONE})
+    assert "started" in second.dispatch_checks[0].override_reason
+    assert len(second.completed_tasks) == 3 and not second.new_assignments
+    assert second.events[-1].at == AT + timedelta(seconds=768)
+    assert first.balance.total == second.balance.total == 7
+
+
+def test_reduced_visit_tracks_revision_and_corresponding_qr_in_recording():
+    import json
+    from io import StringIO
+    from types import SimpleNamespace
+
+    from ai_backend.rebalancing.evaluation.recording import Recorder
+
+    engine, fleet, truck = setup()
+    truck.route = (Visit("old", "C01", "101", delivery=5),)
+    stream = StringIO()
+    data = SimpleNamespace(
+        initial=engine.snapshot,
+        trips=(),
+        locations={"101": BASE},
+        districts={},
+        carry_in=(),
+    )
+    record = Recorder(stream, data, fleet)
+    result = engine.step({"101": HALF})
+    record(result)
+    row = json.loads(stream.getvalue().splitlines()[1])
+    (check,) = row["truck_decisions"]
+    assert check["before"][0]["delivery"] == 5 and check["after"][0]["delivery"] == 4
+    assert check["assigned_quantity"] == 0 and check["cancelled_quantity"] == 1
+    assert check["after"][0]["revision"] == 1 and "reduced" in check["override_reason"]
+    assert (
+        fleet.metrics["cancelled_visits"] == 0 and fleet.metrics["revised_visits"] == 1
+    )
+    assert [
+        (x["visit_id"], x["revision"], x["sequence"], x["completed_quantity"])
+        for x in row["vehicles"]
+    ] == [("old", 1, i, 1) for i in range(1, 5)]
 
 
 def test_t04_empty_truck_cannot_deliver_or_use_damaged():
@@ -283,7 +407,7 @@ def test_t04_empty_truck_cannot_deliver_or_use_damaged():
         assert t.normal == t.damaged == 0
 
 
-@pytest.mark.parametrize(("stock", "initial", "change"), [(25, 14, -1), (0, 8, 8)])
+@pytest.mark.parametrize(("stock", "initial", "change"), [(63, 14, -1), (0, 8, 8)])
 def test_t05_emergency_and_capacity(stock, initial, change):
     engine, _, t = setup((replace(A, inventory=stock),), normal=initial)
     engine.step({"101": NONE})
@@ -330,14 +454,14 @@ def test_failed_pickup_cannot_use_other_trucks_load():
         (A, origin),
         normal=0,
         trips=trips,
-        ranges={"102": InventoryRange(0, 0, 4), "101": BOUNDS},
+        ranges={"102": InventoryRange(0, 0, 2), "101": BOUNDS},
     )
     assert engine.plan().by_center["C01"][0].pickup == 5
     result = engine.step()
-    assert result.events[1].outcome == Outcome.INSUFFICIENT_STOCK
+    assert result.events[5].outcome == Outcome.INSUFFICIENT_STOCK
     work = TruckWork.from_result(result)
-    assert work.assigned_pickup == 5 and work.completed_pickup == 0
-    assert result.snapshot.by_station["101"].inventory == 2 and t.normal == 0
+    assert work.assigned_pickup == 5 and work.completed_pickup == 4
+    assert result.snapshot.by_station["101"].inventory == 2 and t.normal == 4
     assert fleet.metrics["blocked_units"] > 0 and result.balance.total == 7
 
 
@@ -402,8 +526,8 @@ def test_skip_only_blocks_one_driver():
 
 def test_service_at_boundary_only_changes_stock_next_step():
     engine, _, truck = setup(service_seconds=150)
-    assert engine.step({"101": HALF}).events == ()
-    assert engine.snapshot.by_station["101"].pending_delivery == 4 and truck.normal == 8
+    assert len(engine.step({"101": HALF}).events) == 3
+    assert engine.snapshot.by_station["101"].pending_delivery == 1 and truck.normal == 5
     result = engine.step({"101": NONE})
     assert result.events[0].at == AT + timedelta(minutes=10)
     assert truck.normal == 4 and engine.balance.total == 10
@@ -432,6 +556,7 @@ def test_driver_returns_with_damaged_bikes_across_steps():
         normal=0,
         locations={"101": (37.5, 127.02)},
         speed_kmh=18,
+        service_seconds=30,
     )
     first = engine.step()
     assert t.returning and t.damaged == 3 and first.balance.depots == 0

@@ -24,11 +24,19 @@ class Visit:
     damaged: int = 0
     started: bool = False
     imminent: bool = False
+    completed_units: int = 0
+    revision: int = 0
 
     def __post_init__(self) -> None:
         for key in (self.visit_id, self.center_id, self.station_no):
             _identifier(key)
-        for count in (self.delivery, self.pickup, self.damaged):
+        for count in (
+            self.delivery,
+            self.pickup,
+            self.damaged,
+            self.completed_units,
+            self.revision,
+        ):
             _count(count)
         if self.delivery and self.pickup:
             raise ValueError(
@@ -75,7 +83,7 @@ def _adjust(
         return StationWork(key, need, (), tuple(v.visit_id for v in visits))
     # 재고 조회 실패 시 기존의 유효한 방문은 보존한다. 독립적인 고장 회수는 계속한다.
     add_damaged = max(0, damaged - sum(v.damaged for v in visits))
-    if need.source == "unknown_inventory":
+    if need.source in ("unknown_inventory", "missing_range"):
         return StationWork(key, need, tuple(visits), (), add_damaged=add_damaged)
 
     delivery, pickup = need.delivery, need.pickup
@@ -118,6 +126,7 @@ def plan_work(
     damaged: Mapping[str, int] | None = None,
     goals: Mapping[str, TruckGoal] | None = None,
     checked_at: datetime | None = None,
+    emergency_percent: int = 250,
 ) -> WorkPlan:
     """전역 결정 한 건에서 모든 센터의 유지·취소·추가분을 산출한다.
 
@@ -169,6 +178,7 @@ def plan_work(
             at,
             pending_delivery=delivery,
             pending_pickup=pickup,
+            emergency_percent=emergency_percent,
         )
         centers[station.center_id].append(
             _adjust(station, existing, need, damaged.get(key, 0))

@@ -31,6 +31,9 @@ ZERO = Demand(0, 0)
 class Road(RoutingSettings):
     """경도 0.001 차이를 1m로 보고 1초에 1m를 이동한다."""
 
+    def straight_distance(self, a, b):
+        return self.distance(a, b)
+
     def distance(self, a, b):
         return round(abs(a[1] - b[1]) * 1000)
 
@@ -104,7 +107,7 @@ def test_opening_reuses_06_plan_or_recovers_once_and_keeps_08(missing):
     engine, fleet = build(
         DAY.replace(hour=6),
         predictor=Forecast(StationForecast(ZERO, ZERO, ZERO)),
-        stock=25,
+        stock=63,
     )
     history = engine.track_dispatch()
     for _ in range(6):
@@ -164,11 +167,18 @@ def test_protected_visit_finishes_then_returns_with_load_and_overtime(hour, star
     )
     engine, fleet = build(at, truck=truck, distance=120, midpoint=hour == 22)
     result = engine.step()
-    assert not result.new_assignments and len(result.completed_tasks) == 1
+    assert not result.new_assignments and len(result.completed_tasks) == 2
     assert truck.position == HOME and truck.normal == 5 and not truck.route
+    if hour == 22:
+        (check,) = result.dispatch_checks
+        assert check.retained_quantity == 2 and check.cancelled_quantity == 3
+        assert (
+            "off_shift" in check.override_reason
+            and "shift_hold" in check.override_reason
+        )
     assert engine.snapshot.by_station["A"].inventory == 18
     assert fleet.metrics["return_m"] == 120
-    assert fleet.metrics["overtime_seconds"] == (150 if started else 280)
+    assert fleet.metrics["overtime_seconds"] == (210 if started else 280)
     assert result.reward.seoul.distance_km == pytest.approx(
         (120 if started else 160) / 1000
     )
@@ -185,7 +195,7 @@ def test_afternoon_driver_waits_for_return_then_can_take_next_midpoint():
     assert not step.plan.new_assignments
     assert step.midpoint_plan.new_assignments[0].pickup == 3
     assert truck.duty_end.hour == 22
-    assert fleet.metrics["overtime_seconds"] == 150
+    assert fleet.metrics["overtime_seconds"] == 210
     assert [e.at for e in fleet.events if e.kind == "handoff"] == [at + 5 * MIN]
 
 
@@ -237,7 +247,7 @@ def test_overtime_on_one_vehicle_does_not_block_the_rest_of_the_center():
     at = DAY.replace(hour=21, minute=50)
     visit = Visit("protected", "C", "A", pickup=2, started=True)
     trucks = [
-        Truck("1", "C", HOME, route=(visit,), service_left=660),
+        Truck("1", "C", HOME, route=(visit,), service_left=600),
         Truck("2", "C", HOME),
     ]
     fleet = VehicleFleet(trucks, {"C": HOME}, {"A": HOME}, schedule=SEOUL)

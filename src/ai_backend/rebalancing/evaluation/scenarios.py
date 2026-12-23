@@ -111,9 +111,7 @@ def run_cases(
             "center_status": dict(Counter(r.status for r in reports)),
             "over_time_limit": sum(r.over_budget for r in reports),
             "unassigned_units": sum(r.unassigned for r in reports),
-            "cancellations": sum(e.kind == "cancel" for e in fleet.events)
-            if fleet
-            else 0,
+            "cancellations": metrics["cancelled_visits"],
             "cancelled_m": metrics["cancelled_m"],
             "distance_m": metrics["distance_m"],
             "vehicle_totals": dict(metrics),
