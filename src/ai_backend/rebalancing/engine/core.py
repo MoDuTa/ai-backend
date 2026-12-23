@@ -21,7 +21,7 @@ from ..contracts import (
 )
 from ..contracts.state import PendingWork, check_lead
 from .balance import BikeBalance, ConservationError, Fleet
-from .citizens import CitizenChoice, CitizenResponse, ReturnOption
+from .citizens import CitizenChoice, CitizenResponse, Opportunity, ReturnOption
 from .cutoff import LEAD, CutoffWindow, Opening
 from .dispatch_history import DispatchHistory
 from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
@@ -76,6 +76,7 @@ class StepResult:
     closing_budget: CityBudget | None = None
     midpoint_plan: StepPlan | None = None
     midnight_pending: tuple[CitizenChoice, ...] = ()
+    opportunities: tuple[Opportunity, ...] = ()
 
     @property
     def new_assignments(self) -> tuple[TruckTask, ...]:
@@ -293,6 +294,7 @@ class SimulationEngine:
             "shorten_ranges": self._planner.shorten_ranges,
             "return_limit": self.return_limit.value,
             "citizen_intercept": self._fleet.response.intercept,
+            "citizen_response": self._fleet.response.settings(),
             "citizen_seed": self._fleet.response.seed,
             "ledger_sha256": self._ledger.input_digest(),
             "limits": self.mileage_assumptions["limits"],
@@ -440,6 +442,7 @@ class SimulationEngine:
         interval = Interval(self.snapshot, self.return_limit)
         results = []
         choices = []
+        opportunities = []
         payments = []
         completed = []
         # 이번 구간 도중 도착하면 pending에서 제거되므로 시작 시점의 이동을 기억한다.
@@ -448,7 +451,7 @@ class SimulationEngine:
         plans = [plan]
         for kind, event in self._interval_events(plans, interval, stop, distance):
             result = self._fleet.apply(
-                interval, kind, event, plan.decision.actions, choices
+                interval, kind, event, plan.decision.actions, choices, opportunities
             )
             if result is None:
                 continue
@@ -506,6 +509,7 @@ class SimulationEngine:
             closing_budget,
             midpoint_plan=plans[1] if len(plans) > 1 else None,
             midnight_pending=midnight_pending,
+            opportunities=tuple(opportunities),
         )
 
     def _interval_events(self, plans, interval, stop, distance):

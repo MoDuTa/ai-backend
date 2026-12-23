@@ -4,6 +4,7 @@ from dataclasses import asdict
 
 from nicegui import ui
 
+from ai_backend.rebalancing.engine.citizens import PROFILES
 from ai_backend.rebalancing.experiment_settings import Experiment
 from ai_backend.rebalancing.version import DEVELOPMENT
 
@@ -29,17 +30,26 @@ LABELS = {
 }
 
 
+RESPONSE_INTERCEPT = {name: value for value, (name, _) in PROFILES.items()}
+
+
 def response_field():
     return ui.select(
-        {-2.5: "낮음 (−2.5)", -1.5: "기본 (−1.5)", -0.5: "높음 (−0.5)"},
-        value=-1.5,
-        label="시민 반응 강도",
-    ).classes("w-40")
+        {
+            "R0": "R0 · 인지 없음 (지급 유지)",
+            "R1": "R1 · 10% / −2.5",
+            "R2": "R2 기본 · 30% / −1.5",
+            "R3": "R3 · 50% / −0.5",
+        },
+        value="R2",
+        label="시민 반응 (인지율 / 절편)",
+    ).classes("w-56")
 
 
 def describe(experiment, intercept):
+    profile = PROFILES[intercept][0] if intercept in PROFILES else f"절편 {intercept:g}"
     return (
-        f"시민 반응 {intercept:g} · 센터별 트럭 {experiment.trucks_per_center}대 · "
+        f"시민 반응 {profile} · 센터별 트럭 {experiment.trucks_per_center}대 · "
         f"{experiment.speed_kmh:g}km/h · 대당 {experiment.service_seconds}초"
         f" · 관측 {experiment.lead_minutes}분 전"
     )

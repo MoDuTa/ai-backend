@@ -152,7 +152,7 @@ def test_same_requests_with_mileage_change_next_forecast(tmp_path):
             initial,
             [Trip("same", AT + M, AT + 20 * M, "1", "2")],
             predictor=model,
-            response=CitizenResponse(intercept=100),
+            response=CitizenResponse(intercept=100, awareness=1),
             return_options={"1": [ReturnOption.from_meters("2", 100)]},
         )
         before = engine.observe()

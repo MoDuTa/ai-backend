@@ -32,7 +32,7 @@ class Settings:
     predictor: str
     minutes: int
     seed: int = 42
-    intercept: float = -1.5
+    intercept: float | None = -1.5
     budget: int = DEFAULT_DAILY_BUDGET
     region: str = SEOUL
     experiment: Experiment = DEFAULT_EXPERIMENT

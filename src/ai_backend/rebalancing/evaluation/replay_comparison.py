@@ -103,6 +103,8 @@ def compare_replays(left, right, region=SEOUL):
     ):
         raise ValueError("타슈 초기 조건 또는 수요 예측 입력이 다릅니다.")
     sig1, sig2 = first["signature"], second["signature"]
+    if sig1.get("citizen_response") != sig2.get("citizen_response"):
+        raise ValueError("시민 반응 모형이 다른 재생 기록입니다.")
     if sig1.get("opening_sha256") != sig2.get("opening_sha256"):
         raise ValueError("첫 관측의 기준 재고 또는 전날 거래가 다릅니다.")
     # 반납 상한이 기록되지 않은 이전 실행은 거치대 100%에서 반납을 막았다.

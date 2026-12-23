@@ -14,6 +14,7 @@ from ai_backend.rebalancing.regions import get_region
 
 from . import rl_runs, rl_training
 from .experiment_settings import (
+    RESPONSE_INTERCEPT,
     ExperimentPanel,
     describe,
     purpose_field,
@@ -72,7 +73,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             predictor.value,
             interval.value,
             int(seed.value),
-            response.value,
+            RESPONSE_INTERCEPT[response.value],
             int(budget.value),
             region=region,
             experiment=panel.read(),

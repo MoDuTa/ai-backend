@@ -9,6 +9,7 @@ from hashlib import file_digest, sha256
 from ai_backend.features.publish_directory import publish_directory
 
 from ..engine import EventKind, Outcome
+from ..engine.citizens import PROFILES
 from ..regions import SEOUL, get_region
 from ..version import ENVIRONMENT_VERSION, execution_version
 
@@ -42,6 +43,8 @@ def _event_version(current, recorded):
     if not isinstance(recorded, dict):
         return current
     environment = recorded.get("environment_version")
+    if environment == "city-day-v3":
+        return {**current, "environment_version": environment}
     if environment not in ("city-day-v1", "city-day-v2"):
         return current
     legacy = {**current, "environment_version": environment}
@@ -129,6 +132,13 @@ def read_diagnostics(key, region=SEOUL):
         raise ValueError("진단 보고서의 체크섬이 다릅니다.")
     report = json.loads(raw)
     return report.get("policy_diagnostics"), report["mileage"]["budget"]
+
+
+def _response_label(meta):
+    intercept = meta["intercept"]
+    if "citizen_response" in meta["signature"] and intercept in PROFILES:
+        return PROFILES[intercept][0]
+    return str(intercept)
 
 
 def _return_label(meta):
@@ -229,6 +239,7 @@ class Recorder:
                     "outcome": e.outcome,
                     "retry": e.retry,
                     "diverted": e.diverted,
+                    "post_walk_m": e.post_walk_m,
                 }
             )
             if e.kind is EventKind.RENTAL and e.outcome is Outcome.APPLIED:
@@ -279,6 +290,17 @@ class Recorder:
                     }
                     for p in step.payments
                 ],
+                "opportunities": [
+                    {
+                        "id": o.trip_id,
+                        "kind": o.kind.name,
+                        "awareness_draw": o.awareness_draw,
+                        "aware": o.aware,
+                        "candidate": o.candidate,
+                        "carry_in": o.carry_in,
+                    }
+                    for o in step.opportunities
+                ],
                 "choices": [
                     {
                         "at": self.seconds(c.at),
@@ -287,6 +309,12 @@ class Recorder:
                         "origin": c.original,
                         "destination": c.alternative.station_no,
                         "seconds": c.alternative.delay.total_seconds(),
+                        "meters": c.alternative.meters,
+                        "original_nominal": c.original_nominal,
+                        "offered_nominal": c.offered_nominal,
+                        "original_points": c.original_points,
+                        "incremental_points": c.incremental_points,
+                        "acceptance_draw": c.draw,
                         "accepted": c.accepted,
                         "retry": c.retry,
                         "probability": c.probability,
@@ -407,6 +435,6 @@ def read_replay(key, region=SEOUL):
             "offers": [],
             "caption": f"모의 결과 · {meta['day']} · {meta['scenario']} · {dispatch} · {capacity} · 지도 {len(stations):,}/{report['stations']:,}곳 · "
             f"초기화 {report['coverage']['initialized']:,}곳 · {budget_label} · "
-            f"차량 {report['reward']['seoul']['distance_km']:,.1f}km · 시드 {meta['seed']} · 반응 {meta['intercept']} · {model}{policy_label} · {key[:8]}",
+            f"차량 {report['reward']['seoul']['distance_km']:,.1f}km · 시드 {meta['seed']} · 반응 {_response_label(meta)} · {model}{policy_label} · {key[:8]}",
         },
     )

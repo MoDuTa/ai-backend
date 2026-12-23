@@ -8,7 +8,7 @@ from sklearn.neighbors import BallTree
 
 from ..contracts import NetworkSnapshot
 from ..engine import Opening, ReturnLimit, ReturnOption, SimulationEngine, Trip
-from ..engine.citizens import RADIUS_M
+from ..engine.citizens import RADIUS_M, CitizenResponse
 
 EARTH_RADIUS_M = 6_371_000
 
@@ -31,6 +31,7 @@ class CityDay:
     unmapped_local_trips: int = 0
     recent_quality: dict = field(default_factory=dict)
     opening: Opening | None = None
+    region: str = "seoul"
 
     def engine(
         self, *, radius_m: float = 300, neighbor_radius_m: float = 300, **components
@@ -58,6 +59,7 @@ class CityDay:
             )
             for station in self.initial.stations
         )
+        response = components.pop("response", None) or CitizenResponse()
         return SimulationEngine(
             replace(self.initial, stations=stations),
             self.trips,
@@ -67,6 +69,7 @@ class CityDay:
             return_limit=self.return_limit,
             return_options=options,
             offer_options=offers,
+            response=replace(response, region=self.region),
             **components,
         )
 

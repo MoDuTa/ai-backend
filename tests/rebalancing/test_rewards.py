@@ -47,7 +47,7 @@ RENT = StationAction(Mileage.RENTAL_100)
 RETURN = StationAction(Mileage.RETURN_100)
 
 
-@pytest.mark.parametrize("seconds", [75, 76])
+@pytest.mark.parametrize("seconds", [24, 25])
 def test_return_at_midnight_is_charged_to_original_center_once(seconds):
     class Policy:
         def decide(self, observation):
@@ -59,12 +59,12 @@ def test_return_at_midnight_is_charged_to_original_center_once(seconds):
         CITY,
         [ride],
         policy=Policy(),
-        response=CitizenResponse(intercept=100),
+        response=CitizenResponse(intercept=100, awareness=1),
         return_options={"B": [ReturnOption.from_meters("A", 100)]},
     )
     steps = []
     report = run_day(engine, mock=False, on_step=steps.append, include_stations=True)
-    pending = int(seconds == 75)  # 100m 이동에 75초. 자정 도착은 다음 날 처리한다.
+    pending = int(seconds == 24)  # 100m 주행에 24초. 자정 도착은 다음 날 처리한다.
     assert report["first_return"]["attempts"] == 1
     assert report["first_return"]["failures"] == pending
     assert report["citizens"]["return"]["pending"] == pending
@@ -156,10 +156,10 @@ def test_cross_center_charges_each_station_until_actual_event_time():
 def test_accepted_walk_is_split_between_steps_and_charged_at_original_center():
     ride = replace(RIDE, start=AT + 9 * M, end=AT + 15 * M, origin="B", destination="A")
     engine = SimulationEngine(
-        CITY,
+        replace(CITY, stations=(A, replace(B, inventory=1))),
         [ride],
         return_options={"B": [ReturnOption.from_meters("A", 100)]},
-        response=CitizenResponse(intercept=100),
+        response=CitizenResponse(intercept=100, awareness=1),
         mileage_opening=MileageState(AT, {}),
     )
     first = engine.step({"A": RENT})

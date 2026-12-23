@@ -124,6 +124,7 @@ def _build_day(
     if not trips:
         raise ValueError("기준판과 연결되는 당일 타슈 운행이 없습니다.")
     return CityDay(
+        region=DAEJEON,
         basis_month=snapshot.basis_date.strftime("%Y-%m"),
         initial=initial,
         locations={

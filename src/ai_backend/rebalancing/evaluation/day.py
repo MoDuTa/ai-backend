@@ -16,6 +16,7 @@ from ..engine import (
     SimulationEngine,
     StepReward,
 )
+from ..engine.citizens import SECONDS_PER_METER
 from ..engine.core import STEP
 from ..engine.inventory import cumulative_net
 from ..engine.rewards import REWARD_WEIGHTS
@@ -26,6 +27,49 @@ STEPS = timedelta(days=1) // STEP
 
 def ratio(numerator: int, denominator: int) -> float | None:
     return numerator / denominator if denominator else None
+
+
+def _travel(counts, choice, start, stop):
+    # 자정 경계에 걸친 이동은 요청 수를 다시 늘리지 않고 당일 구간만 적산한다.
+    option = choice.alternative
+    duration = min(choice.at + option.delay, stop) - max(start, choice.at)
+    mode = "walk" if choice.kind is EventKind.RENTAL else "ride"
+    counts[mode + "_seconds"] += duration.total_seconds()
+    counts[mode + "_m"] += option.meters * (duration / option.delay)
+
+
+def _citizen_stats(counts: Counter) -> dict:
+    n = counts["opportunities"]
+    return {
+        **{
+            key: counts[key]
+            for key in (
+                "opportunities",
+                "carry_in",
+                "aware",
+                "candidates",
+                "offers",
+                "accepted",
+                "completed",
+                "failed",
+                "unknown",
+                "free_moves",
+                "walk_m",
+                "ride_m",
+                "walk_seconds",
+                "ride_seconds",
+                "original_paid",
+                "diverted_paid",
+                "retry_paid",
+            )
+        },
+        "awareness_rate": ratio(counts["aware"], n),
+        "candidate_rate": ratio(counts["candidates"], n),
+        "offer_rate": ratio(counts["offers"], n),
+        "acceptance_rate": ratio(counts["accepted"], counts["offers"]),
+        "failure_rate": ratio(counts["failed"], counts["completed"] + counts["failed"]),
+        "detour_minutes": (counts["walk_seconds"] + counts["ride_seconds"]) / 60,
+    }
 
 
 def _balance(balance: BikeBalance) -> dict:
@@ -102,6 +146,8 @@ def run_day(
     opening_budget = engine.budget
     stopped_at = start.at if opening_budget and not opening_budget.can_offer else None
     midnight = start.at + timedelta(days=1)
+    for choice in engine.pending_choices.values():
+        _travel(responses[choice.kind], choice, start.at, midnight)
     ranges = Counter()
     controls = Counter()
     reward_steps = []
@@ -163,7 +209,15 @@ def run_day(
                 p.after_120m is not None for p in observation.projections.values()
             )
 
+        for opportunity in result.opportunities:
+            counts = responses[opportunity.kind]
+            counts["opportunities"] += 1
+            counts["carry_in"] += int(opportunity.carry_in)
+            counts["aware"] += int(opportunity.aware)
+            counts["candidates"] += int(opportunity.candidate)
+        approved = {}
         for payment in result.payments:
+            approved[payment.trip_id, payment.kind] = payment.approved
             if budget and payment.approved and stopped_at is None:
                 budget = replace(budget, remaining=budget.remaining - payment.approved)
                 if not budget.can_offer:
@@ -184,9 +238,7 @@ def run_day(
                 counts["offers"] += 1
                 counts["accepted"] += int(choice.accepted)
             if choice.accepted:
-                # 자정 이후의 이동 비용은 당일 실적에 포함하지 않는다.
-                duration = min(choice.alternative.delay, midnight - choice.at)
-                counts["detour_seconds"] += duration.total_seconds()
+                _travel(counts, choice, start.at, midnight)
         for move in result.midnight_pending:
             first = rentals if move.kind is EventKind.RENTAL else returns
             first["midnight_pending"] += 1
@@ -203,8 +255,31 @@ def run_day(
             ):
                 overflow_returns["retry" if event.retry else "first"] += 1
             # 우회 완료는 실제 거래일에 기록한다. 이월된 첫 시도와 실패는 전날 마감했다.
-            if event.diverted and event.outcome is Outcome.APPLIED:
-                responses[event.kind]["completed"] += 1
+            if event.kind is not EventKind.TRUCK:
+                counts = responses[event.kind]
+                route = (
+                    "retry"
+                    if event.retry
+                    else "diverted"
+                    if event.diverted
+                    else "original"
+                )
+                counts[route + "_paid"] += approved.get((event.event_id, event.kind), 0)
+                if event.diverted:
+                    if event.outcome is Outcome.APPLIED:
+                        counts["completed"] += 1
+                    elif event.outcome is Outcome.UNKNOWN_INVENTORY:
+                        counts["unknown"] += 1
+                    else:
+                        counts["failed"] += 1
+                if event.post_walk_m:
+                    # 반납 후 보행은 시민 부담만 증가시킨다. 재고·보상 시계는 바꾸지 않는다.
+                    seconds = min(
+                        event.post_walk_m * SECONDS_PER_METER,
+                        (midnight - event.at).total_seconds(),
+                    )
+                    counts["walk_seconds"] += seconds
+                    counts["walk_m"] += seconds / SECONDS_PER_METER
             if event.carried_over:
                 continue
             if include_stations and event.kind is not EventKind.TRUCK:
@@ -330,12 +405,7 @@ def run_day(
         },
         "citizens": {
             kind.name.lower(): {
-                "offers": counts["offers"],
-                "accepted": counts["accepted"],
-                "acceptance_rate": ratio(counts["accepted"], counts["offers"]),
-                "completed": counts["completed"],
-                "free_moves": counts["free_moves"],
-                "detour_minutes": counts["detour_seconds"] / 60,
+                **_citizen_stats(counts),
                 "pending": sum(c.kind is kind for c in engine.pending_choices.values()),
             }
             for kind, counts in responses.items()

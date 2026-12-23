@@ -31,7 +31,7 @@ class RunRequest:
     budget: int = DEFAULT_DAILY_BUDGET
     model_id: str | None = None
     models_dir: Path = Path("data/models")
-    intercept: float = -1.5
+    intercept: float | None = -1.5
     experiment: Experiment = DEFAULT_EXPERIMENT
     device: str = "auto"
     purpose: str = DEVELOPMENT

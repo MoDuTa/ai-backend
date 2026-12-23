@@ -90,6 +90,7 @@ def city(tmp_path, monkeypatch):
             0,
             (),
             {"ST001": "중구", "ST002": "서구"},
+            region=CITY,
         )
 
     def load_average(drive, day):
@@ -139,8 +140,11 @@ def test_experiment_reaches_vehicles_rewards_and_saved_comparison(city, tmp_path
 
 def test_local_day_and_replay_are_scoped(city, tmp_path):
     key = validation.validate_day(
-        tmp_path, validation.Settings("A", DAY, "average", 0, region=CITY)
+        tmp_path,
+        validation.Settings("A", DAY, "average", 0, region=CITY, intercept=None),
     )
+    response = recording.read_manifest(key, CITY)["signature"]["citizen_response"]
+    assert response["awareness"] == 0 and response["region"] == CITY
     assert not recording.saved_options()[0]
     assert list(recording.saved_options(CITY)[0]) == [key]
     meta = recording.read_manifest(key, CITY)

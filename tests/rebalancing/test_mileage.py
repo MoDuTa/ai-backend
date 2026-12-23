@@ -76,7 +76,7 @@ def test_walk_across_boundary_rechecks_actual_station_and_policy():
     sim = engine(
         trips=(trip,),
         return_options={"A": [ReturnOption.from_meters("C", 100)]},
-        response=CitizenResponse(intercept=100),
+        response=CitizenResponse(intercept=100, awareness=1),
     )
     first = sim.step({"C": RENT})
     assert first.choices[0].accepted and not first.payments
@@ -118,7 +118,7 @@ def test_quote_uses_available_points_without_reserving_them():
             monthly=5950,
             limits=limits,
             return_options=options,
-            response=CitizenResponse(intercept=100),
+            response=CitizenResponse(intercept=100, awareness=1),
         )
         return sim.step({"C": RENT})
 
@@ -150,7 +150,7 @@ def test_same_interval_stops_offers_and_preserves_first_observation():
     sim = engine(
         trips=(RIDE, later),
         limits=experiment_limits(150),
-        response=CitizenResponse(intercept=100),
+        response=CitizenResponse(intercept=100, awareness=1),
         return_options={"B": [ReturnOption.from_meters("C", 100)]},
     )
     opening = sim.observe()
@@ -301,7 +301,7 @@ def test_shared_budget_can_be_exhausted_during_accepted_walk():
         mileage_limits=MileageLimits(city_daily=100, show_available=True),
         mileage_opening=MileageState(AT, {}),
         return_options={"A": [ReturnOption.from_meters("C", 100)]},
-        response=CitizenResponse(intercept=100),
+        response=CitizenResponse(intercept=100, awareness=1),
     )
     result = sim.step({"B": RENT, "C": RENT})
     assert result.choices[0].accepted

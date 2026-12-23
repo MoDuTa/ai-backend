@@ -116,6 +116,8 @@ def test_previous_policy_observation_is_replay_only(sample):
             json.dumps(old_table, separators=(",", ":")).encode()
         ).hexdigest(),
     }
+    previous_response = policy_record(environment_version="city-day-v3")
+    assert "구판 사건 재생 전용" in recording.replay(previous_response)["caption"]
     previous_action = policy_record(**old)
     assert "구판 사건 재생 전용" in recording.replay(previous_action)["caption"]
     with pytest.raises(ValueError, match="행동 판본"):

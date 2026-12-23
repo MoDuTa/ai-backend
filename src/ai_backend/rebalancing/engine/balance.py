@@ -5,7 +5,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 
 from ..contracts import NetworkSnapshot, StationAction
-from .citizens import CitizenChoice, CitizenResponse, ReturnOption
+from .citizens import CitizenChoice, CitizenResponse, Opportunity, ReturnOption
 from .events import EventKind, EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .network import Interval
 
@@ -163,6 +163,7 @@ class Fleet:
                 replace(
                     trip,
                     origin=option.station_no,
+                    requested_at=trip.requested_at or trip.start,
                     start=trip.start + option.delay,
                     end=trip.end + option.delay,
                 )
@@ -181,6 +182,7 @@ class Fleet:
         event: Trip | TruckCompletion,
         actions: Mapping[str, StationAction],
         choices: list[CitizenChoice],
+        opportunities: list[Opportunity],
     ) -> EventResult | None:
         before = self._moving_net() + interval.truck_change
         arrival = None
@@ -196,7 +198,12 @@ class Fleet:
                 self.incoming += 1
             if arrival is None:
                 choice = self.response.choose(
-                    event, kind, interval, self.offer_options, actions
+                    event,
+                    kind,
+                    interval,
+                    self.offer_options,
+                    actions,
+                    opportunities=opportunities,
                 )
                 if choice is not None:
                     choices.append(choice)
@@ -216,6 +223,9 @@ class Fleet:
                     result,
                     retry=arrival.retry,
                     diverted=not arrival.retry,
+                    post_walk_m=arrival.alternative.meters
+                    if kind is EventKind.RETURN and result.outcome is Outcome.APPLIED
+                    else 0.0,
                     carried_over=not arrival.retry
                     and arrival.at.date() < result.at.date(),
                 )
