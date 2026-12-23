@@ -127,6 +127,10 @@ def enqueue_feature_experiments(
         if artifact_path(root, plan.job.id).exists():
             raise FileExistsError(f"이미 저장한 실험입니다. {plan.job.id}")
 
+    return enqueue_group(queue, plans, root)
+
+
+def enqueue_group(queue, plans, root):
     # 중간에 파일 쓰기가 실패해도 미완성 그룹이 재개 목록에 나타나지 않게 한다.
     root.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=root, prefix=".group-") as folder:

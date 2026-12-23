@@ -8,11 +8,15 @@ from nicegui import run, ui
 
 from ai_backend.features.regions import DAEJEON
 from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
-from ai_backend.ui.rl_compatibility import preview
 from ai_backend.flows.feature_experiments import (
     enqueue_feature_experiments,
     plan_feature_experiments,
     plan_summary,
+)
+from ai_backend.flows.rolling_validation import (
+    enqueue_rolling,
+    fold_count,
+    plan_rolling,
 )
 from ai_backend.flows.workflow_queue import WorkflowQueue, queue_error_message
 from ai_backend.flows.workflow_state import (
@@ -23,15 +27,18 @@ from ai_backend.flows.workflow_state import (
 from ai_backend.training.run_history import redact_user_home
 from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.resource_preview import ResourcePreview
+from ai_backend.ui.rl_compatibility import preview
 
 MODES = {
     "single": "단일 실험 · 전체 피처",
+    "rolling": "시계열 교차검증",
     "subset": "단일 실험 · 선택 피처",
     "drop-one": "비교 · 하나씩 제외",
     "add-one": "비교 · 하나씩 추가",
     "all": "비교 · 모든 조합",
 }
 HINTS = {
+    "rolling": "첫 검증 기간 길이만큼 이동합니다. 서울은 학습 기간도 이동하고 대전은 학습 기간을 고정합니다. 튜닝을 끄고 미리보기에서 마지막 검증 월을 확인하세요. 독립 시험 월은 포함하지 마세요.",
     "single": "월별 학습셋의 모든 피처로 학습합니다.",
     "subset": "목록을 비우면 필수 입력만 사용합니다.",
     "drop-one": "전체 학습 피처로 시작해 비교 대상만 하나씩 뺍니다.",
@@ -58,7 +65,7 @@ class ExperimentForm:
         self.names = {}
         self.defaults = DAEJEON_LABELS if picker.region() == DAEJEON else FEATURE_LABELS
         self.mode = (
-            ui.select(MODES, value="single", label="실험 방식")
+            ui.select({k: v for k, v in MODES.items() if k != "rolling"}, value="single", label="실험 방식")
             .props("outlined dense")
             .classes("w-full")
             .mark("workflow-feature-mode")
@@ -77,6 +84,8 @@ class ExperimentForm:
             .mark("workflow-vary-features")
         )
         self.fixed = ui.label().classes("subtle break-words")
+        self.folds = ui.number("검증 횟수", value=3, min=2, max=12, step=1).mark("workflow-folds")
+        self.folds.on_value_change(self.invalidate)
         self.mode.on_value_change(self.mode_changed)
         self.pool.on_value_change(self.pool_changed)
         self.vary.on_value_change(self.invalidate)
@@ -120,6 +129,8 @@ class ExperimentForm:
         for box in self.picker.boxes.values():
             box.on_value_change(self.dataset_changed)
         modes = dict(MODES)
+        if not self.picker.coverage:
+            modes.pop("rolling")
         if self.picker.common_groups:
             modes["single"] = "단일 실험 · 자동 선택"
             if not self.picker.coverage:
@@ -151,7 +162,7 @@ class ExperimentForm:
             self.dataset_changed()
         notice = (
             " 조합마다 별도 Study로 탐색하고 추천 설정으로 다시 학습합니다."
-            if self.tune.value and self.comparing
+            if self.tune.value and self.comparing and self.mode.value != "rolling"
             else ""
         )
         hint = HINTS[self.mode.value]
@@ -159,8 +170,10 @@ class ExperimentForm:
             hint = "학습·검증 모두 사용 가능한 묶음만 자동 선택합니다."
         self.hint.set_text(hint + notice)
         self.pool.set_visibility(self.mode.value != "single")
-        self.vary.set_visibility(self.comparing)
-        self.fixed.set_visibility(self.comparing)
+        rolling = self.mode.value == "rolling"
+        self.folds.set_visibility(rolling)
+        self.vary.set_visibility(self.comparing and not rolling)
+        self.fixed.set_visibility(self.comparing and not rolling)
         self.invalidate()
 
     def invalidate(self):
@@ -192,8 +205,12 @@ class ExperimentForm:
         if self.plans and not ready:
             self.invalidate()
 
-    def plan(self, form, mode, vary):
+    def plan(self, form, mode, vary, count=None):
         request, title, description = form
+        if mode == "rolling":
+            if not isinstance(count, (float, int)) or not 2 <= count <= 12 or int(count) != count:
+                raise ValueError("검증 횟수는 2~12 사이의 정수여야 합니다.")
+            return plan_rolling(self.root, request, int(count), title, description)
         if mode in ("single", "subset"):
             return (
                 WorkflowPlan.from_prepared(
@@ -222,7 +239,7 @@ class ExperimentForm:
         try:
             form = self.get_form()
             plans = await run.io_bound(
-                self.plan, form, self.mode.value, tuple(self.vary.value or ())
+                self.plan, form, self.mode.value, tuple(self.vary.value or ()), self.folds.value
             )
             if (
                 not plans
@@ -237,6 +254,8 @@ class ExperimentForm:
             variants = tuple(p.spec.request.training_features for p in plans)
             self.resources.select(form[0].estimate_input(variants))
             summary = plan_summary(form[0], len(plans))
+            if self.mode.value == "rolling":
+                summary += " · 메모리 예상은 첫 회차 기준"
             if form[0].unified_revision:
                 summary += f" · 정답 {form[0].monthly.selected_policy}"
             self.summary.set_text(summary)
@@ -270,6 +289,8 @@ class ExperimentForm:
         queue = WorkflowQueue(self.root)
         if len(plans) == 1:
             return [queue.enqueue(plans[0].save())]
+        if fold_count(plans[0].spec.group_id):
+            return enqueue_rolling(queue, plans)
         return enqueue_feature_experiments(queue, plans)
 
     async def register(self):
