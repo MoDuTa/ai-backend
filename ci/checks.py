@@ -569,6 +569,27 @@ class Publisher(unittest.TestCase):
                     recovery.first_producer()
         self.assertEqual(self.commands, [])
 
+    def test_upload_failure_cannot_prove_the_bundle_was_not_saved(self):
+        # The artifact service may have sealed the upload before the response was lost.
+        job = {
+            "run_id": 100,
+            "run_attempt": 1,
+            "head_branch": "main",
+            "head_sha": SHA,
+            "name": recovery.PRODUCER,
+            "status": "completed",
+            "conclusion": "failure",
+            "steps": [{"name": recovery.ARCHIVE, "conclusion": "failure"}],
+        }
+        page = {"total_count": 1, "jobs": [job]}
+        with (
+            patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2"),
+            patch.object(recovery, "attempt_jobs", return_value=page),
+            self.assertRaisesRegex(ValueError, "preserve the original bundle"),
+        ):
+            recovery.first_producer()
+        self.assertEqual(self.commands, [])
+
     def test_expiry_and_provenance_before_authentication(self):
         now = int(time.time())
         with patch.object(time, "time", return_value=now):

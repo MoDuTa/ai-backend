@@ -44,9 +44,10 @@ def first_producer():
             and job["conclusion"] in ("failure", "cancelled"),
             "do not rebuild a successful producer; retry only ECR / Publish",
         )
+        # A failed upload can still exist on the server if the final response was lost.
         uploads = [s for s in job["steps"] if s["name"] == ARCHIVE]
         require(
-            len(uploads) == 1 and uploads[0]["conclusion"] in ("skipped", "failure"),
+            len(uploads) == 1 and uploads[0]["conclusion"] == "skipped",
             "missing or ambiguous upload history; preserve the original bundle",
         )
     return attempt
