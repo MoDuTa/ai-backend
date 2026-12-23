@@ -5,7 +5,7 @@ from datetime import date
 from pathlib import Path
 
 from ..adapters.seoul_average import profile_path
-from .supervised import digest
+from .supervised import digest, monthly_identity
 
 
 def freeze_inputs(drive: Path, datasets: Path, source, days) -> dict:
@@ -17,10 +17,7 @@ def freeze_inputs(drive: Path, datasets: Path, source, days) -> dict:
         if manifest["month"] != month or manifest.get("max_minutes") != 120:
             raise ValueError(f"{month}의 120분 피처 명세를 확인하세요.")
         versions[month] = {
-            "features": {
-                "dataset_id": manifest["dataset_id"],
-                "sha256": digest(folder / "features.parquet"),
-            },
+            "features": monthly_identity(manifest, folder / "features.parquet"),
             "average_sha256": digest(profile_path(drive, month)),
         }
     # 경로는 로컬 전용 일괄 실험 기록에만 보관한다.

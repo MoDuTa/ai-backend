@@ -183,6 +183,8 @@ def run_batch(
             days,
             region=area.id,
             lead_minutes=experiment.lead_minutes,
+            dynamic=True,
+            drive=drive,
         )
         for pair in records.values():
             trained = pair["E"]["spec"].get("predictor_version", "")

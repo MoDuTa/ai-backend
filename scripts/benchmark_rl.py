@@ -51,6 +51,7 @@ class Meter:
         self.stack = []
         self.totals = Counter()
         self.coverage = []
+        self.inference_ms = {"features": [], "models": [], "total": []}
 
     def decision(self, city):
         # step 이후의 info는 다음 관측이다. 행동을 고르기 직전의 행만 분모에 넣는다.
@@ -78,6 +79,8 @@ class Meter:
             yield
         finally:
             elapsed = clock() - start
+            if key in self.inference_ms:
+                self.inference_ms[key].append(1000 * elapsed)
             self.times[key] += elapsed - self.stack.pop()
             self.calls[key] += 1
             if self.stack:
@@ -142,7 +145,11 @@ class Meter:
             (vehicles, "solve", lambda *a: "B12" if a[7] else "B13"),
         ]:
             self.wrap(stack, obj, name, key)
-        if predictor:
+        if getattr(predictor, "internal_120m", False):
+            self.wrap(stack, type(predictor), "predict", "total")
+            self.wrap(stack, type(predictor), "batch", "features")
+            self.wrap(stack, type(predictor), "score", "models")
+        elif predictor:
             self.wrap(stack, type(predictor), "predict", label)
 
 
@@ -186,7 +193,7 @@ def load(args):
     return replace(data, initial=mock_network(data.initial, data.locations, 6)), timings
 
 
-def forecast(args, meta):
+def forecast(args, meta, *, dynamic=False):
     """저장 피처를 이용하는 기존 모델 C 경로. 실제 추론 비용과 하루 캐시 비용을 분리한다."""
     from ai_backend.rebalancing.evaluation import supervised
 
@@ -208,7 +215,13 @@ def forecast(args, meta):
             Path(tmp),
             (args.day,),
             lead_minutes=args.lead_minutes,
+            dynamic=dynamic,
+            drive=args.drive,
         )
+        if dynamic:
+            day = source(args.day)
+            meta["inference"] = day.metadata
+            return day
         with patch.object(supervised, "nonnegative_estimates", measure):
             day = source(args.day)
         meta[f"batch{args.batch_rows}_s"] = probe
@@ -374,15 +387,15 @@ def main():
     parser.add_argument(
         "--modes",
         nargs="+",
-        choices=["01", "02", "03", "04", "06", "07", "08", "or"],
+        choices=["01", "02", "03", "04", "05", "06", "07", "08", "or"],
         default=["01", "02", "03"],
     )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.cache_id and not re.fullmatch("[0-9a-f]{20}", args.cache_id):
         parser.error("cache-id는 trips-v2 파일명의 20자리 해시입니다.")
-    if "04" in args.modes and not args.model:
-        parser.error("04에는 --model이 필요합니다.")
+    if {"04", "05"}.intersection(args.modes) and not args.model:
+        parser.error("04·05에는 --model이 필요합니다.")
     if args.repeats < 1:
         parser.error("반복 횟수는 양수여야 합니다.")
     args.out.mkdir(parents=True, exist_ok=False)
@@ -413,8 +426,8 @@ def main():
         predictor = None
         if mode == "03":
             predictor = get_region("seoul").inputs().load_average(args.drive, args.day)
-        elif mode in ("04", "06", "07", "08") and args.model:
-            predictor = forecast(args, mode_meta)
+        elif mode in ("04", "05", "06", "07", "08") and args.model:
+            predictor = forecast(args, mode_meta, dynamic=mode == "05")
         elif mode != "01":
             predictor = FixedDemandPredictor(
                 StationForecast(Demand(1, 1), Demand(1, 1), Demand(2, 2))
@@ -446,6 +459,7 @@ def main():
                 calls=meter.calls,
                 totals=meter.totals,
                 decision_coverage=meter.coverage,
+                inference_ms=meter.inference_ms,
             )
             with (
                 meter.section("log_io"),

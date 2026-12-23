@@ -267,7 +267,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 "하루 예산 (P)", value=DEFAULT_DAILY_BUDGET, min=0, precision=0
             ).classes("w-36")
         panel = ExperimentPanel()
-        model = ui.select({}, label="120분 모델 C · 고정 피처").classes("w-full")
+        model = ui.select({}, label="120분 모델 C · 동적 추론").classes("w-full")
         policy = ui.select({}, label="저장 정책 · 로컬 체크포인트").classes("w-full")
         purpose.on_value_change(update_policies)
         with ui.row().classes("w-full items-center"):

@@ -67,6 +67,7 @@ class InventoryPlanner:
         *,
         full_plan: bool,
         complete_routes: bool = False,
+        internal_120m: bool = False,
         budget: CityBudget | None = None,
     ) -> PolicyInput:
         operating = (
@@ -80,7 +81,7 @@ class InventoryPlanner:
         for key, value in forecasts.items():
             if not isinstance(value, StationForecast):
                 raise TypeError(f"{key}의 StationForecast 입력을 확인하세요.")
-            if not full_plan and value.last_60m is not None:
+            if not full_plan and not internal_120m and value.last_60m is not None:
                 # 외부 예측기가 항상 세 구간을 반환해도 부분 계획에는 앞 두 구간만 노출한다.
                 value = StationForecast(value.first_30m, value.next_30m)
             visible[key] = value
@@ -109,7 +110,7 @@ class InventoryPlanner:
                 projections[key] = InventoryProjection(
                     stock + net[1],
                     stock + net[2],
-                    stock + net[3] if full_plan and len(net) == 4 else None,
+                    stock + net[3] if len(net) == 4 else None,
                 )
 
             # 운영 기준이 도중에 만료되면 같은 계획 구간의 모의 기준으로 돌아간다.

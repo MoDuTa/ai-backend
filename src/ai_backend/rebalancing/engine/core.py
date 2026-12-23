@@ -355,6 +355,7 @@ class SimulationEngine:
                 visible,
                 forecasts,
                 full_plan=full_plan,
+                internal_120m=getattr(self._predictor, "internal_120m", False),
                 complete_routes=self._vehicles is not None
                 and (not window or at != self._first),
                 budget=window.budget if window else self.budget,

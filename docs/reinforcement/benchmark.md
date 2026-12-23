@@ -1,5 +1,7 @@
 # 서울 시뮬레이터 처리시간과 학습 가능 범위
 
+**환경 개편 06 · BM05 후속 측정** · [서울 144회 동적 추론과 T4·N-D 대조](dynamic-inference.md). 아래 최초 측정의 미구현 표시는 당시 기준이다.
+
 **P30-SEOUL-20261222-01 · 개발용 측정** | [P07·P08·P22~31](experiments.md) · [⑩ 검토안](state.md) · [측정 당시 도구와 명령](#재현)
 
 기준은 `develop`의 `e577c0a3`과 분기한 `feat/rl-environment-simulator`다. 2026-12-22 KST, Windows 노트북 i5-1240P(논리 16개), RAM 16GB, Python 3.13.18, PyTorch CPU, OR-Tools 9.15.6755에서 실행했다. **7500F·32GB·RTX 4070은 재측정 대상**이다. 아래 수치는 정책 성능이나 학습 수렴을 평가하지 않는다.

@@ -5,7 +5,6 @@ from datetime import time, timedelta
 from uuid import uuid4
 
 from ..contracts.state import check_lead
-from ..predictors import FixedDemandPredictor, HistoricalAveragePredictor
 from ..regions import DAEJEON
 from .periods import KST, InsufficientInput, PeriodConflict, check_model_period
 
@@ -64,7 +63,7 @@ def forecast_coverage(data, predictor, *, lead_minutes=0):
         for s in data.initial.stations
         if s.operating and s.inventory is not None and s.capacity > 0
     }
-    if isinstance(predictor, (FixedDemandPredictor, HistoricalAveragePredictor)):
+    if hasattr(predictor, "covered_slots"):
         short, full = predictor.covered_slots(ready)
     else:
         slots = getattr(predictor, "slots", None)
@@ -198,6 +197,12 @@ class Preflight:
             )
             row["forecasts"][name] = forecast
             meta = getattr(predictor, "metadata", {})
+            if "inference" in meta:
+                forecast.update(
+                    inference=meta["inference"],
+                    dynamic_columns=meta["dynamic_columns"],
+                    relation_versions=meta["relation_versions"],
+                )
             if "feature_period" in meta:
                 if meta["feature_period"].get("lead_minutes", 0) != self.lead_minutes:
                     raise PeriodConflict("예측 피처와 정책의 관측 마감이 다릅니다.")

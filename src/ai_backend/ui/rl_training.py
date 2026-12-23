@@ -152,6 +152,8 @@ def _prepare(drive, request, report, region, inputs, store, audit):
             request.days,
             region=region.id,
             lead_minutes=audit.lead_minutes,
+            dynamic=True,
+            drive=drive,
         )
         if source.metadata["model"] != request.model_id:
             raise ValueError("선택 후 모델 C가 변경되었습니다.")

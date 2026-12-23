@@ -1,5 +1,7 @@
 # 모두타 서울 재배치 강화학습 작업 기록
 
+**환경 개편 06** · [모델 C 동적 추론과 P07 결과](docs/reinforcement/dynamic-inference.md)에 실적 갱신, 이웃 매핑 대조, 처리시간과 남은 검증을 기록했다.
+
 **환경 개편 05** · [2분 선행 관측과 미래 정보 유출 방지](docs/reinforcement/observation-cutoff.md)에 서울 하루 검증, 자정 미확인 처리와 본 실험 준비 조건을 기록했다.
 
 **환경 개편 04** · [자정 초기화와 최근 실적](docs/reinforcement/recent-history.md)에서 방향별 유효성, 기존 모델 호환 범위와 P31 재측정 결과를 확인한다.

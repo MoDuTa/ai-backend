@@ -29,7 +29,9 @@ class Demand:
 class StationForecast:
     first_30m: Demand
     next_30m: Demand
-    last_60m: Demand | None = None  # 전체 계획에서만 사용하는 60~120분 구간
+    last_60m: Demand | None = (
+        None  # 60~120분. 동적 추론은 매 회차, 외부 응답은 전체 계획만
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.first_30m, Demand) or not isinstance(

@@ -495,7 +495,7 @@ def rl_workspace(
                     "120분 모델 C 불러오기", on_click=load_predictors
                 ).props("outline")
                 ui.label(
-                    "고정 피처로 30·60·120분 수요를 예측합니다. 모델 학습·검증·튜닝의 마지막 달 이후부터 사용하세요."
+                    "모델은 고정하고 최근 실적과 이웃 이용량은 모의 거래로 갱신합니다. 학습·검증·튜닝 마지막 달 이후부터 사용하세요."
                 ).classes("subtle")
                 forecast_hint = ui.label().classes("subtle")
                 start = ui.button(

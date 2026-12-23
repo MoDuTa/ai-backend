@@ -174,6 +174,8 @@ def validate_day(
                 (day,),
                 region=area.id,
                 lead_minutes=audit.lead_minutes,
+                dynamic=True,
+                drive=drive,
             )
             if source.metadata["model"] != model[1]:
                 raise ValueError("모델 판본이 바뀌었습니다. 목록을 새로고침하세요.")
