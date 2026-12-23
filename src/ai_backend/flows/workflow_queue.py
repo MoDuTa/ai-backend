@@ -173,10 +173,36 @@ def _inactive_record(job: WorkflowRecord) -> dict:
     return data
 
 
+def _queue_job(root: Path, region: str, workflow_id: str) -> WorkflowRecord:
+    job = WorkflowRecord(regional_output(root, region), workflow_id)
+    artifact_path(job.root, job.id, "workflow.json")
+    return job
+
+
+def request_current_stop(root: Path) -> bool:
+    """대기열 초기화·버전 전환·그룹 복구 없이 현재 실행 차수에만 정지를 요청한다."""
+    root = root.resolve()
+    database = artifact_path(root, "queue.sqlite3")
+    if not database.exists():
+        return False
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        row = db.execute(
+            f"SELECT * FROM {queue_table(db)} WHERE status='running'"
+        ).fetchone()
+    if row is None:
+        return False
+    entry = QueueEntry(**row)
+    job = _queue_job(root, entry.region, entry.workflow_id)
+    # 조회 후 실행이 바뀌어도 상태 잠금 안에서 등록 번호와 차수를 다시 검사한다.
+    return job.request_stop(attempt=entry.queued_attempt + 1, expected_entry_id=entry.id)
+
+
 class WorkflowQueue:
     """SQLite 쓰기 잠금은 상태 변경 동안만, 실행권은 OS 파일 잠금으로 유지한다."""
 
-    def __init__(self, root: Path = DEFAULT_WORKFLOWS_DIR):
+    def __init__(self, root: Path = DEFAULT_WORKFLOWS_DIR, *, recover_groups: bool = True):
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = artifact_path(self.root, "queue.sqlite3")
@@ -220,7 +246,8 @@ class WorkflowQueue:
                 "CREATE TABLE IF NOT EXISTS pending_groups ("
                 "region TEXT PRIMARY KEY, staging TEXT NOT NULL, members TEXT NOT NULL)"
             )
-        self._recover_groups()
+        if recover_groups:
+            self._recover_groups()
 
     @contextmanager
     def _transaction(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
@@ -269,7 +296,8 @@ class WorkflowQueue:
             }
 
     def dashboard_entries(self) -> tuple[QueueEntry, ...]:
-        """모든 대기·실행 건과 최근 종료 8건만 가벼운 화면 목록으로 읽는다."""
+        """캐시된 화면에서도 중단된 등록을 먼저 확인한다. 진행 중인 등록은 기다리지 않는다."""
+        self._recover_groups(wait=False)
         with self._transaction(write=False) as db:
             rows = db.execute(
                 """SELECT * FROM queue_entries
@@ -329,9 +357,7 @@ class WorkflowQueue:
         return tuple(sorted(groups))
 
     def _job(self, region: str, workflow_id: str) -> WorkflowRecord:
-        job = WorkflowRecord(regional_output(self.root, region), workflow_id)
-        artifact_path(job.root, job.id, "workflow.json")
-        return job
+        return _queue_job(self.root, region, workflow_id)
 
     @contextmanager
     def stage_group(self, root: Path) -> Iterator[Path]:
@@ -359,13 +385,20 @@ class WorkflowQueue:
         except OSError:
             pass
 
-    def _recover_groups(self):
+    def _recover_groups(self, *, wait: bool = True):
         # SQLite 연결을 닫고 등록 잠금을 얻은 뒤 다시 읽어 정상 등록과 경합하지 않는다.
         with self._transaction(write=False) as db:
             regions = [r[0] for r in db.execute("SELECT region FROM pending_groups ORDER BY rowid")]
         for region in regions:
             root = regional_output(self.root, region)
-            with registration_lock(root):
+            with ExitStack() as locks:
+                try:
+                    locks.enter_context(registration_lock(root, wait=wait))
+                except FileExistsError:
+                    if wait:
+                        raise
+                    # 등록 중인 지역은 다음 화면 갱신 때 확인한다.
+                    continue
                 self._recover_group(region, root)
 
     def _recover_group(self, region, root):
@@ -545,16 +578,7 @@ class WorkflowQueue:
 
     def request_stop(self) -> bool:
         """현재 대기열이 시작한 차수에만 기존 워크플로우의 안전 정지를 요청한다."""
-        with self._transaction(write=False) as db:
-            row = db.execute("SELECT * FROM queue_entries WHERE status='running'").fetchone()
-        if row is None:
-            return False
-        entry = QueueEntry(**row)
-        job = self._job(entry.region, entry.workflow_id)
-
-        return job.request_stop(
-            attempt=entry.queued_attempt + 1, expected_entry_id=entry.id
-        )
+        return request_current_stop(self.root)
 
     def _finish(
         self, entry: QueueEntry, status: str, message: str = "", *,
@@ -656,6 +680,10 @@ class WorkflowQueue:
     def recover(self) -> None:
         """재시작 시 이전 소비자가 종료된 경우만 복구한다. 자동 재학습하지 않는다."""
         self._recover_groups()
+        self.recover_running()
+
+    def recover_running(self) -> None:
+        """소비자가 종료된 경우에만 실행 중이던 한 건의 상태를 대조한다."""
         with output_lock(self._lock):
             self._recover_running()
 
@@ -676,7 +704,6 @@ class WorkflowQueue:
         self, *, raise_on_invalid: bool = False, after: int = 0, stop_on_error: bool = False
     ) -> Iterator[WorkflowRecord | None]:
         """다음 한 건의 실행권을 빌린다. 학습 중에도 다른 요청 등록·취소가 가능하다."""
-        self._recover_groups()
         with output_lock(self._lock):
             self._recover_running()
             while True:
@@ -693,6 +720,8 @@ class WorkflowQueue:
                                 "FROM recovered_failures WHERE id=?", (outcome.entry_id,)
                             )
                     raise outcome
+                # 다른 그룹의 손상 때문에 방금 확정된 정지 결과가 가려지지 않게 한다.
+                self._recover_groups()
                 entry = self._take(stop_on_error)
                 if entry is None:
                     yield None

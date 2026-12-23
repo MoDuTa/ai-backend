@@ -659,3 +659,30 @@ def test_failure_after_accepted_stop_keeps_error_without_advancing(queue, monkey
     assert first.read()["error"] == "게시 권한 없음"
     assert [entry.status for entry in queue.entries()] == ["failed", "queued"]
     assert second.read()["attempt"] == 0
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_cli_stop_ignores_damaged_unrelated_group(queue, monkeypatch, region):
+    job = make_job(queue, region)
+    entry = queue.enqueue(job)
+    other = "daejeon" if region == "seoul" else "seoul"
+    make_job(queue, other)  # 다른 지역의 등록 잠금 경로도 실제로 존재한다.
+
+    def flow(root, job_id):
+        with queue._transaction() as db:
+            db.execute("INSERT INTO pending_groups VALUES (?, '.group-broken', '{}')", (other,))
+        with pytest.raises(ValueError, match="등록 목록"):
+            WorkflowQueue(queue.root)
+        monkeypatch.setattr(
+            sys, "argv", ["runner", "--workflow-dir", str(queue.root), "--stop-current"]
+        )
+        workflow_runner.main()
+        job.boundary()
+
+    monkeypatch.setattr(training_pipeline, "training_workflow", flow)
+    result = run_queue(queue)
+    assert result.stop_confirmed and result.pending == (entry.id,)
+    assert queue.entries()[0].status == "stopped"
+    assert queue.pending_outcome().entry_id == entry.id
+    with queue._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == other

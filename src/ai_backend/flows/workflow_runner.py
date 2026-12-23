@@ -12,6 +12,7 @@ from ai_backend.flows.workflow_queue import (
     RecoveredOutcome,
     WorkflowQueue,
     queue_error_message,
+    request_current_stop,
 )
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.local_job import local_job
@@ -126,14 +127,14 @@ def main() -> None:
         parser.error("정지 요청과 결과 확인은 함께 사용할 수 없습니다.")
 
     try:
-        queue = WorkflowQueue(args.workflow_dir)
         if args.stop_current:
-            if not queue.request_stop():
+            if not request_current_stop(args.workflow_dir):
                 parser.exit(
                     1, "현재 안전 정지를 요청할 수 있는 대기열 실험이 없습니다.\n"
                 )
             print("안전 정지 요청 완료 · 현재 작업 경계에서 멈춥니다.")
             return
+        queue = WorkflowQueue(args.workflow_dir)
         result = run_queue(
             queue,
             stop_on_error=args.stop_on_error,

@@ -173,3 +173,33 @@ def test_fold_mean_requires_complete_group(tmp_path):
     assert all(r["rank"] == r["gain"] == "—" for r in rows)
     results[-1].report["period_issue"] = "incomplete"
     assert "2/3" in comparison_rows(results, "mae", jobs[0].id)[1]
+
+
+def test_cached_panel_refresh_recovers_interrupted_group_without_running_row(
+    common, tmp_path, monkeypatch
+):
+    from ai_backend.flows import workflow_state
+    from ai_backend.ui.workflow_queue_panel import QueuePanel
+
+    queue = WorkflowQueue(tmp_path / "jobs")
+    panel = SimpleNamespace(root=queue.root, store=queue, job=SimpleNamespace(occupied=False))
+    assert QueuePanel.read(panel) == ((), False)
+    plans = plan_rolling(queue.root, common[0], 3)
+
+    def interrupt(jobs):
+        # 등록 잠금을 가진 CLI가 살아 있는 동안 화면은 대기하거나 개입하지 않는다.
+        assert QueuePanel.read(panel) == ((), False)
+        raise SystemExit
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workflow_state, "sleep", lambda _: pytest.fail("등록 잠금 대기"))
+        patch.setattr(queue, "_register", interrupt)
+        with pytest.raises(SystemExit):
+            enqueue_rolling(queue, plans)
+
+    assert not queue.entries()
+    rows, pending = QueuePanel.read(panel)
+    assert not pending
+    assert [row.workflow_id for row in rows] == [plan.job.id for plan in plans]
+    assert QueuePanel.read(panel) == (rows, False)
+    assert not list(queue.root.glob(".group-*"))
