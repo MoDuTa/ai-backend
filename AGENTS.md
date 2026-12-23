@@ -72,10 +72,10 @@
 ## 작업을 시작하기 전에
 
 1. `git status -sb`, `git log -1 --oneline`으로 브랜치와 기존 변경을 확인합니다. 파일이 로컬에만 있는지 확인할 때는 `git ls-files -- <경로>`를 사용합니다. 개인 PC의 미커밋 파일이나 열린 PR의 기능을 팀원 환경에 이미 배포된 것으로 가정하지 않습니다.
-2. [README의 폴더 구조](README.md#폴더-구조)에서 담당 모듈을 찾고, 아래 표에서 해당 기능의 코드와 테스트를 함께 읽습니다. 학습 화면을 바꿀 때는 [Design.md](Design.md)의 화면 전환과 검수 시나리오도 확인합니다. 시안의 수치와 지원 범위는 예시입니다.
+2. [폴더 구조](docs/structure.md#폴더-구조)에서 담당 모듈을 찾고, 아래 표에서 해당 기능의 코드와 테스트를 함께 읽습니다. 학습 화면을 바꿀 때는 [Design.md](Design.md)의 화면 전환과 검수 시나리오도 확인합니다. 시안의 수치와 지원 범위는 예시입니다.
 3. 서울은 [seoul.md](seoul.md), 대전은 [daejeon.md](daejeon.md)에서 데이터 기간과 누락을 확인합니다. 강화학습·정책 실험은 해당 브랜치의 `RF.md`에서 가정과 미해결 문제를 확인합니다. 과거의 대전 보류 기록은 당시 구현 상태입니다. **두 지역 모두 지도학습·강화학습 대상**이며, 실제 지원 여부는 현재 브랜치의 화면·코드·테스트와 실자료 실행 기록으로 확인합니다. 기록이 없으면 지역별 등록 설정, 파일 스키마와 생성 당시 `manifest.json`을 대조합니다.
    강화학습 작업은 [설계 요약](docs/reinforcement/README.md)에서 담당 단계와 [커밋별 선행 작업·완료 기준](docs/reinforcement/implementation-plan.md)을 확인합니다. 설계 변경은 [결정표](docs/reinforcement/design.md#설계-결정표), 실험 조건·측정값은 [실험 기록](docs/reinforcement/experiments.md), 변경 내역과 남은 문제는 [개발 이력](docs/reinforcement/RF.md)과 [RF.md](RF.md)의 관련 절·이력에 남깁니다. 계획 번호와 기존 개발 단계 번호를 구분하고, 구현 및 실자료 검증 상태를 따로 표기합니다.
-4. 기능을 넘길 때는 **현재 동작, 변경한 동작, 아직 지원하지 않는 범위**를 구분합니다. 실행법이나 설정은 README, 학습 화면의 주요 조작은 Design.md, 팀 공통 규칙과 확장 지점은 이 문서에 반영합니다.
+4. 기능을 넘길 때는 **현재 동작, 변경한 동작, 아직 지원하지 않는 범위**를 구분합니다. 저장소 소개와 빠른 시작은 README, 실행법과 설정은 [실행 명령](docs/cli.md)에서 연결한 주제별 문서, 학습 화면의 주요 조작은 Design.md, 팀 공통 규칙과 확장 지점은 이 문서에 반영합니다.
 
 ## 플랫폼 구조와 실행 흐름
 
@@ -120,8 +120,8 @@
 | 실행 이력·공유·재시도 | `flows/training_pipeline.py`, `flows/workflow_state.py`, `training/run_history.py`, `features/dataset_sharing.py` | 실패한 단계부터 재개하고 기존 결과를 보존하는지 확인. `test_training_workflow.py`, `test_dataset_sharing.py`, `test_study_sharing.py` |
 | 화면·탭 추가 | `ui/dashboard.py`에서 탭을 연결하고 해당 화면의 상태와 이벤트는 `ui/`의 개별 모듈에 둡니다. | 빈 목록, 실행 중 중복 클릭, 실패 후 재시도, 새로고침을 확인. `test_training_settings_ui.py`, `test_simulation_workspace.py` 참고 |
 | 지도·정책 시뮬레이션 | `simulation/seoul.py`, `simulation/policies.py`, `ui/simulation_workspace.py` | 같은 날짜·수요로 정책을 비교하고 동시 반납과 재대여 순서를 확인. `test_seoul_simulation.py` |
-| [A~G 검증과 재생](README.md#ag-하루-검증과-저장-결과-재생) | `rebalancing/evaluation/scenarios.py`, `validation.py`, `recording.py`, `ui/scenario_workspace.py`, `ui/replay_map.js` | 일괄 실험과 `PRESETS`를 공유하고 기록은 검증에만 연결합니다. `rebalancing/test_recording.py`, `test_simulation_workspace.py`에서 시간순 복원·중단·변조·오프라인 재생을 확인합니다. |
-| [비교·판정](README.md#두-지도-비교와-시연-판정) | `rebalancing/evaluation/replay_comparison.py`, `comparison.py`, `holdout.py`, `rebalancing/experiments.py`, `ui/replay_compare.py` | 두 지도는 같은 조건의 하루 기록을 사용하고 판정은 일괄 결과에서 읽습니다. `rebalancing/test_replay_comparison.py`에서 분모와 재시도, 판본 불일치, 최종 시험 중단·재사용 차단을 임시 폴더로 검증합니다. 실제 시험일은 검수에 사용하지 않습니다. |
+| [A~G 검증과 재생](docs/rebalancing/dashboard.md#ag-하루-검증과-저장-결과-재생) | `rebalancing/evaluation/scenarios.py`, `validation.py`, `recording.py`, `ui/scenario_workspace.py`, `ui/replay_map.js` | 일괄 실험과 `PRESETS`를 공유하고 기록은 검증에만 연결합니다. `rebalancing/test_recording.py`, `test_simulation_workspace.py`에서 시간순 복원·중단·변조·오프라인 재생을 확인합니다. |
+| [비교·판정](docs/rebalancing/dashboard.md#두-지도-비교와-시연-판정) | `rebalancing/evaluation/replay_comparison.py`, `comparison.py`, `holdout.py`, `rebalancing/experiments.py`, `ui/replay_compare.py` | 두 지도는 같은 조건의 하루 기록을 사용하고 판정은 일괄 결과에서 읽습니다. `rebalancing/test_replay_comparison.py`에서 분모와 재시도, 판본 불일치, 최종 시험 중단·재사용 차단을 임시 폴더로 검증합니다. 실제 시험일은 검수에 사용하지 않습니다. |
 | [서울 전역 재배치 실험](docs/rebalancing/README.md) | `rebalancing/contracts/`, `rebalancing/engine/`, `rebalancing/adapters/seoul.py` | 엔진은 표준 라이브러리로만 실행합니다. 미등록 지점과 실제 외부 유출입을 구분하고 이동·보류·센터·트럭 수량까지 검사합니다. `tests/rebalancing/`의 계약·엔진·서울 입력·보존 테스트를 함께 실행합니다. |
 | [서울 하루 성능 측정](docs/rebalancing/README.md#하루-실행과-성능-측정) | `rebalancing/benchmark.py`, `rebalancing/evaluation/` | 같은 입력으로 두 시나리오를 실행합니다. 합성 권역과 배차 가정을 명시하고 정각 실측 평가는 별도로 계산합니다. `tests/rebalancing/test_benchmark.py`, `test_seoul_inputs.py`로 확인합니다. |
 | [FieldOps 작업량 계획](docs/rebalancing/README.md#fieldops-전체-계획과-부분-갱신) | `rebalancing/fieldops/goals.py`, `planning.py` | 2시간 기준과 10분 목표의 유효 시각, 기배정 잔량, 작업 중·도착 임박 보호와 고장 회수를 `tests/rebalancing/test_fieldops.py`에서 확인합니다. 확정 작업은 완료 시점에만 재고에 반영합니다. |
@@ -134,11 +134,11 @@
 | [마일리지 모델 E](docs/rebalancing/README.md#모델-e-학습) | `rebalancing/mileage_model.py`, `mileage_training.py` | 학습일만 표준화에 사용합니다. 서울 보상은 한 시각에 한 번 계산하고 PPO 확률비는 활성 지점별로 제한합니다. `uv run --locked --group rl pytest -q tests/rebalancing/test_mileage_training.py`로 가중치 변화, 동일 시드, 종료 경계, 마스크와 차량 위임(`intervention=None`)을 확인합니다. |
 | [공동 모델 F](docs/rebalancing/README.md#모델-f-학습) | `rebalancing/mileage_model.py`, `mileage_training.py`, `fieldops/workload.py` | 현재 `train_joint`는 9개 행동의 마스크를 수집·학습·추론에서 공유합니다. [신규 행동표](docs/reinforcement/action.md)의 15개 출력은 판본을 분리합니다. `test_mileage_training.py`로 적정 재고와 센터별 집계를, `test_vehicle_routing.py`로 긴급 작업, 이전 방문 유지와 부분 완료를 검사합니다. 정책 요청량, 신규 배정량, 성공한 상하차량을 구분하고 [RF.md](RF.md)에 결정사항과 미해결 문제를 갱신합니다. |
 | [정책 저장과 재개](docs/rebalancing/README.md#정책-저장과-재개) | `rebalancing/policy_checkpoints.py`, `mileage_training.py`, `gym_env.py` | 관측·행동이나 보상 규칙을 변경하면 저장 명세와 입력 검사를 함께 확인합니다. `test_policy_checkpoints.py`에서 날짜 경계 및 도중 재개, 연속 실행과의 일치, 손상·판본 변경 거부, 동일 추론을 검사합니다. `data/rebalancing_runs/`는 로컬 전용입니다. |
-| [강화학습 관리 화면](README.md#서울-강화학습-관리) | `ui/rl_workspace.py`, `rl_training.py`, `rl_runs.py`, `training_job.py` | 학습 실행은 기존 `TrainingJob`과 공유하고 `rl` 의존성은 작업 중에만 읽습니다. `tests/test_rl_workspace.py`로 중복 실행, 적용 지점·결측률, 저장 후 중단과 재개를 확인합니다. 화면 변경은 `Design.md`, 실험과 가정은 `RF.md`에 남깁니다. |
+| [강화학습 관리 화면](docs/rebalancing/dashboard.md#서울-강화학습-관리) | `ui/rl_workspace.py`, `rl_training.py`, `rl_runs.py`, `training_job.py` | 학습 실행은 기존 `TrainingJob`과 공유하고 `rl` 의존성은 작업 중에만 읽습니다. `tests/test_rl_workspace.py`로 중복 실행, 적용 지점·결측률, 저장 후 중단과 재개를 확인합니다. 화면 변경은 `Design.md`, 실험과 가정은 `RF.md`에 남깁니다. |
 | [서울 A~G 검증](docs/rebalancing/README.md#서울-ag-일괄-검증) | `rebalancing/experiments.py`, `evaluation/scenarios.py`, `supervised.py`, `comparison.py` | `tests/rebalancing/test_experiments.py`로 E·F 입력과 날짜 분리, G의 5분 중간 점검, 첫 실패와 재탐색 분리, 0분모, 일 예산과 지점 피해를 확인합니다. 정책 선정은 검증일만 사용하고 시험일은 남겨 둡니다. |
 | [API 장애와 FieldOps 대조](docs/rebalancing/api-check.md) | `api/probe.py`, `api/benchmark.py`, `Dockerfile.api` | Prediction 대역의 재시도·미발행·만료는 `tests/test_prediction_probe.py`, 공통 입력의 필요량·배정량은 `tests/rebalancing/test_fieldops_contract.py`로 검사합니다. 로컬 배차 시간과 실제 Java 서비스 검증 결과는 구분합니다. |
-| [지자체 통합 API 계약](README.md#지자체-통합-api-계약) | `api/main.py`, `prediction_input.py`, `prediction_output.py` | ID를 문자열로 보존하고 배열 위치로 대여소를 결합하지 않습니다. `tests/test_prediction_api.py`에서 명세 예시, 두 계획 유형, 소속·순번·유효 기간과 0대·미수신·미지급을 구분합니다. 실제 추론은 `create_app`에 연결합니다. |
-| [서울 전체 계획](README.md#서울-full_plan-로컬-검증)과 [목표 갱신](README.md#truck_targets-요청) | `api/full_plan.py`, `api/prediction_input.py`, `api/seoul.py`, `rebalancing/evaluation/supervised.py` | 예측은 지자체·날짜별로 구분합니다. 공동 정책은 서울 검증 지점·센터 조합과 `observations.inactive_reason`을 확인합니다. 갱신은 `currentPlan`의 ID와 기준을 유지하고 모든 정책 지원 지점의 목표를 돌려줍니다. `tests/test_full_plan.py`로 복구·만료·현황 누락·차량 0대, `tests/rebalancing/test_experiments.py`로 A~G 기본 시각을 확인합니다. |
+| [지자체 통합 API 계약](docs/deployment.md#지자체-통합-api-계약) | `api/main.py`, `prediction_input.py`, `prediction_output.py` | ID를 문자열로 보존하고 배열 위치로 대여소를 결합하지 않습니다. `tests/test_prediction_api.py`에서 명세 예시, 두 계획 유형, 소속·순번·유효 기간과 0대·미수신·미지급을 구분합니다. 실제 추론은 `create_app`에 연결합니다. |
+| [서울 전체 계획](docs/deployment.md#서울-full_plan-로컬-검증)과 [목표 갱신](docs/deployment.md#truck_targets-요청) | `api/full_plan.py`, `api/prediction_input.py`, `api/seoul.py`, `rebalancing/evaluation/supervised.py` | 예측은 지자체·날짜별로 구분합니다. 공동 정책은 서울 검증 지점·센터 조합과 `observations.inactive_reason`을 확인합니다. 갱신은 `currentPlan`의 ID와 기준을 유지하고 모든 정책 지원 지점의 목표를 돌려줍니다. `tests/test_full_plan.py`로 복구·만료·현황 누락·차량 0대, `tests/rebalancing/test_experiments.py`로 A~G 기본 시각을 확인합니다. |
 | [서울 과거 평균](docs/rebalancing/README.md#예측기-선택) | `rebalancing/adapters/seoul_average.py`, `api/seoul.py`, `ui/rl_training.py` | 계산이 바뀌면 `AVERAGE_VERSION`을 갱신합니다. `tests/rebalancing/test_predictors.py`로 표본 가중치, 0건과 미관측, 월말과 예측기 선택을 검사합니다. 모형 로딩 실패 시 예측기를 임의로 바꾸지 않습니다. |
 | 시뮬레이션 수요 예측 | `rebalancing/predictors.py`, `rebalancing/adapters/seoul_average.py`, `preprocessing/rental_profile.py` | `DemandPredictor`에 맞춰 구간별 수요를 반환합니다. 적용 월 이전 자료만 사용하고 누락과 관측 0건을 구분합니다. `rebalancing/test_predictors.py`와 `test_monthly_feature_selection.py`의 평소 이용량 테스트를 확인합니다. |
 | 적정 재고와 실적 갱신 | `rebalancing/engine/inventory.py`, `rebalancing/engine/network.py`, `rebalancing/contracts/state.py` | 2시간 재고 기준과 10분 재고 전망을 구분합니다. 실제 모의 운행에 성공한 시민의 대여·반납만 최근 실적에 넣습니다. `rebalancing/test_inventory.py`, `rebalancing/test_seoul_inputs.py`에서 계획 만료·자정·결측을 검사합니다. |
@@ -349,7 +349,7 @@ Actions는 부분 보정본이나 품질 확인 전인 보정본이 있으면 �
 
 Drive에만 있는 보정본과 보완본은 `--immutable`로 게시한 경로를 판본으로 사용합니다. 같은 경로의 원본을 덮어쓰지 마세요. 로컬에 최초 보정본이 있으면 기존 파일 해시 기준을 유지합니다. 판본이 일치하고 재시도를 끝낸 실패만 같은 수집일에 복원합니다. 판본이 없는 구버전 실패 보고서만으로는 보완 횟수를 차감하지 않습니다.
 
-`collection/rental_history.py`는 대여 시간별로 반복 조회합니다. 뒤 페이지가 `INFO-200`이면 첫 페이지를 한 번 재조회해 총건수를 확인합니다. 이미 읽은 행 수 이하로 줄었을 때만 앞선 거래를 보존하고 총건수 변동으로 기록합니다. 해당 페이지가 여전히 유효하거나 확인 요청이 실패하면 기존 시간대별 오류 처리와 재시도를 적용합니다. `preprocessing/rental_history_month.py`로 중복을 제거하고 대여·반납 최초 수신 시각을 각각 확인합니다. 건별 원본과 지연 보고서는 기존 과거 대여이력과 분리합니다. `collection/rental_backfill.py`와 수집 워크플로우의 조회 목록·게시 확인 순서를 함께 유지합니다. 회차 간 반납 충돌은 대여만 보존하고 월별 보고서에 집계합니다. 수집기를 배포하거나 되돌릴 때 [변환기와 Pages 호환성](README.md#서울-대여이력-배포와-롤백-점검)을 확인합니다. 페이지 이동은 원본 수신 행 수, 월별 검증은 중복을 제거한 저장 건수를 기준으로 합니다. 같은 페이지의 단순 중복은 합치고, 앞 페이지에도 있던 거래는 새 페이지마다 한 번씩 `quality.cross_page_duplicates`로 집계합니다. 전체 건수가 같아도 페이지 간 중복은 누락 가능성이 있어 전날 보정본을 최대 두 번 보완합니다. 구버전의 전체 중복 건수만으로 페이지 간 중복을 추정하지 않습니다. 제외 사유는 고정 코드로만 집계하고 Pages에는 허용한 숫자 항목만 게시합니다. 수집 성공을 0건의 근거로 쓰지 않습니다. 반납 후에만 보이는 대여가 있을 수 있으므로 실시간 피처는 각 이벤트의 최초 수신 시각으로 제한하고 보정본의 정보를 과거로 소급하지 않습니다. 회차·월 경계와 중복 처리는 `tests/test_rental_history.py`, `tests/test_rental_history_month.py`에서 확인합니다.
+`collection/rental_history.py`는 대여 시간별로 반복 조회합니다. 뒤 페이지가 `INFO-200`이면 첫 페이지를 한 번 재조회해 총건수를 확인합니다. 이미 읽은 행 수 이하로 줄었을 때만 앞선 거래를 보존하고 총건수 변동으로 기록합니다. 해당 페이지가 여전히 유효하거나 확인 요청이 실패하면 기존 시간대별 오류 처리와 재시도를 적용합니다. `preprocessing/rental_history_month.py`로 중복을 제거하고 대여·반납 최초 수신 시각을 각각 확인합니다. 건별 원본과 지연 보고서는 기존 과거 대여이력과 분리합니다. `collection/rental_backfill.py`와 수집 워크플로우의 조회 목록·게시 확인 순서를 함께 유지합니다. 회차 간 반납 충돌은 대여만 보존하고 월별 보고서에 집계합니다. 수집기를 배포하거나 되돌릴 때 [변환기와 Pages 호환성](docs/collection.md#서울-대여이력-배포와-롤백-점검)을 확인합니다. 페이지 이동은 원본 수신 행 수, 월별 검증은 중복을 제거한 저장 건수를 기준으로 합니다. 같은 페이지의 단순 중복은 합치고, 앞 페이지에도 있던 거래는 새 페이지마다 한 번씩 `quality.cross_page_duplicates`로 집계합니다. 전체 건수가 같아도 페이지 간 중복은 누락 가능성이 있어 전날 보정본을 최대 두 번 보완합니다. 구버전의 전체 중복 건수만으로 페이지 간 중복을 추정하지 않습니다. 제외 사유는 고정 코드로만 집계하고 Pages에는 허용한 숫자 항목만 게시합니다. 수집 성공을 0건의 근거로 쓰지 않습니다. 반납 후에만 보이는 대여가 있을 수 있으므로 실시간 피처는 각 이벤트의 최초 수신 시각으로 제한하고 보정본의 정보를 과거로 소급하지 않습니다. 회차·월 경계와 중복 처리는 `tests/test_rental_history.py`, `tests/test_rental_history_month.py`에서 확인합니다.
 
 ## 학습셋 조합과 버전
 
@@ -357,10 +357,10 @@ Drive에만 있는 보정본과 보완본은 `--immutable`로 게시한 경로�
 
 ## 정제와 학습셋 생성
 
-1. [전처리 모듈](src/ai_backend/preprocessing/)의 입출력 형식과 [README의 정제 명령](README.md#데이터-정제-스크립트)을 확인합니다. 형식이 달라졌으면 샘플에서 컬럼명, 인코딩, 날짜, 대여소 키를 먼저 검증합니다. Drive에서 큰 ZIP을 직접 읽기 어렵다면 해당 파일을 로컬로 복사해 처리할 수 있습니다.
+1. [전처리 모듈](src/ai_backend/preprocessing/)의 입출력 형식과 [정제 명령](docs/preprocessing.md#데이터-정제-스크립트)을 확인합니다. 형식이 달라졌으면 샘플에서 컬럼명, 인코딩, 날짜, 대여소 키를 먼저 검증합니다. Drive에서 큰 ZIP을 직접 읽기 어렵다면 해당 파일을 로컬로 복사해 처리할 수 있습니다.
 2. 파일의 기간, 키 중복, 행 수와 NULL을 확인하고 검증한 정제 결과를 `processed/`에 보관합니다. 기존 파일을 다시 계산할 때는 입력 범위와 교체 대상을 기록합니다. 전년 12월 대여분의 다음 해 1월 반납은 `rental_10min --january`로 반영합니다.
 3. **데이터 목록·생성** 탭에서 월과 피처 조합을 선택합니다. 필수 입력은 대여소 기준판과 월별 10분 집계입니다. 입력 조회는 [`dataset_catalog.py`](src/ai_backend/features/dataset_catalog.py), 월별 입력 판정은 [`monthly_inputs.py`](src/ai_backend/features/monthly_inputs.py), 피처 생성은 [`build_monthly_dataset.py`](src/ai_backend/features/build_monthly_dataset.py), 정답 생성은 [`build_targets.py`](src/ai_backend/training/build_targets.py)를 확인합니다.
-4. 기존 등록 패턴에 속하지 않는 새 원본·정제 파일은 **보유 데이터**에 미등록으로 표시됩니다. 지역별 CSV·Parquet 표는 [사용자 피처 만들기](README.md#미등록-파일에서-사용자-피처-만들기)에서 파일, 결합 키, 실제 사용 가능 시각, 수치 열을 지정합니다. 정의는 공유 Drive의 `regions/<지역>/config/custom_features/`에 묶음별 JSON으로 저장합니다. 현재 서울 파이프라인은 서울 정의를 사용합니다. 공통 전처리가 필요한 기본 데이터는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)과 해당 처리 모듈을 사용합니다.
+4. 기존 등록 패턴에 속하지 않는 새 원본·정제 파일은 **보유 데이터**에 미등록으로 표시됩니다. 지역별 CSV·Parquet 표는 [사용자 피처 만들기](docs/training/datasets.md#미등록-파일에서-사용자-피처-만들기)에서 파일, 결합 키, 실제 사용 가능 시각, 수치 열을 지정합니다. 정의는 공유 Drive의 `regions/<지역>/config/custom_features/`에 묶음별 JSON으로 저장합니다. 현재 서울 파이프라인은 서울 정의를 사용합니다. 공통 전처리가 필요한 기본 데이터는 [데이터 등록 파일](src/ai_backend/config/datasets.toml)과 해당 처리 모듈을 사용합니다.
 
 - 월별 출력은 `data/training_sets/features-<조합>/YYYY-MM/`의 `features.parquet`, `targets.parquet`, `manifest.json`, `quality.json`입니다. 대시보드와 Prefect에서 생성·확인한 월 중 공유 가능한 결과만 `bike-ai/training_sets/features-<조합>/YYYY-MM/`에 게시합니다. 기존 로컬 결과는 데이터 상세에서 **Drive에 공유**를 누릅니다. 같은 월·조합에 다른 공유본이 있으면 기존 결과를 보존합니다. 팀원은 **학습** 탭에서 공유 Drive 학습셋을 선택할 수 있습니다.
 - 서울·대전 월별 정답은 [PredictionHorizon](src/ai_backend/training/prediction_horizons.py)으로 구간을 정합니다. 생성 CLI에서 `--max-minutes 120`을 지정하면 0~30·30~60·60~120분의 대여·반납 6개 열을 만들며, 각 구간은 독립적으로 관측 여부를 확인합니다. 60분 외의 결과는 `horizon-30m/ 또는 horizon-120m-v2/` 아래에 보관합니다. 대전은 같은 분할의 실적만 사용합니다. 기존 60분 학습·평가 및 자동 공유 경로와 섞지 않습니다. [구간별 생성 테스트](tests/test_target_horizons.py)를 함께 확인합니다.
@@ -368,7 +368,7 @@ Drive에만 있는 보정본과 보완본은 `--immutable`로 게시한 경로�
 - [기간 경계 처리](src/ai_backend/training/model_c_data.py)는 학습·검증·테스트별로 연속 선택한 월의 끝을 사용합니다. 각 정답의 종료 시각이 그 경계보다 늦을 때만 임시 결합 파일에서 해당 정답을 `NULL`로 바꿉니다. 경계가 바뀌면 [표본 수와 결측 테스트](tests/test_prediction_horizons.py), 이용량 평가 버전과 중단된 학습의 복구 키도 함께 점검합니다.
 - 피처와 정답은 `station_no`와 `prediction_at_kst`로 결합합니다. 시간은 KST이고 10분 구간은 시작 시각을 포함하고 종료 시각을 제외합니다. 수집이 확인된 0건과 관측이 없는 구간의 `NULL`을 구분합니다.
 - 학습 피처에는 예측 시각까지 이용 가능했던 값을 씁니다. 날씨 실황은 현재 1시간 시차를 두고, 교통은 선택 월 시작 직전 56일의 같은 요일·시간대 평균을 사용합니다. 행사 피처는 보관된 일정을 사용하므로, 당시 공개 시점을 확인할 수 없다는 제약을 검증 결과에 남깁니다.
-- S-DoT는 대상 월 전에 공개된 센서 위치 기준판과 이전 관측으로 월별 프로필을 만듭니다. 주간 공개 시차 가정, 센서 반경, 사용한 원본을 정제 manifest에 남깁니다. 명령과 입력 규칙은 [README의 S-DoT 항목](README.md#s-dot-유동인구-피처)을 참고합니다.
+- S-DoT는 대상 월 전에 공개된 센서 위치 기준판과 이전 관측으로 월별 프로필을 만듭니다. 주간 공개 시차 가정, 센서 반경, 사용한 원본을 정제 manifest에 남깁니다. 명령과 입력 규칙은 [S-DoT 정제 안내](docs/seoul/preprocessing-cli.md#s-dot-유동인구-피처)을 참고합니다.
 
 서울 월별 피처·정답의 대량 쿼리는 [대여소 배치 처리](src/ai_backend/features/station_batches.py)를 사용합니다. 대여소 정렬과 범위 필터는 같은 문자열 키를 사용하고, 월 경계 정답을 계산할 때는 다음 달의 필요한 10분 실적까지 유지합니다. 이웃 피처는 예측할 대여소만 범위로 나누고 참조할 이웃을 같은 범위로 잘라내지 않습니다. 새 결합은 배치 크기를 바꿔도 모든 열과 결측 위치가 같은지 검사합니다. [메모리 측정 스크립트](scripts/benchmark_monthly_dataset.py)의 결과는 로컬에만 둡니다.
 
@@ -397,14 +397,14 @@ Drive에만 있는 보정본과 보완본은 `--immutable`로 게시한 경로�
 - [모델별 저장 모듈](src/ai_backend/training/model_artifacts.py)은 타깃 하나를 저장한 후 `.partial/<시도>/progress.json`의 `completed`를 갱신합니다. 파일만 남아 있는 타깃을 완료로 간주하지 않습니다. 중간 폴더는 로컬에만 보관하고 최종 실행만 목록·공유에 사용합니다. 저장 방식을 변경할 때는 `tests/test_model_artifacts.py`에서 중단·파일 손상·동일 ID 재시도를 확인합니다.
 - 네 알고리즘의 로컬 학습 결과 기본 경로는 `data/models/model_c/run-*/`이고 `--models-dir`로 실행 폴더들의 상위 경로를 바꿀 수 있습니다. 팀 공용 모델과 평가 결과의 루트는 `PredictionHorizon.model_root(drive)`로 결정합니다. 60분은 기존 models 아래에, 30분과 120분은 각각 horizon-30m, horizon-120m-v2 하위에 저장합니다. 로컬에서 완성한 실행 폴더에 구간별 모델 전체, `manifest.json`, `metrics.json`이 있는지 확인한 뒤 함께 공유합니다.
 - [모델 진단](src/ai_backend/training/model_diagnostics.py)은 경계를 검사한 학습·검증 고정 표본과 실제 모델을 사용합니다. 새 알고리즘에는 트리 수를 제한한 예측과 중요도 계산을 추가합니다. [화면](src/ai_backend/ui/model_diagnostics.py)에서 불러온 설정은 원본 검증·튜닝 월과 로컬 전용 제한을 유지해야 합니다. `tests/test_model_diagnostics.py`와 `tests/test_model_c_training.py`로 설정 편집, 전체 검증 점수와 표본 점수의 구분, 표본이 동일한 경우 마지막 MAE 일치를 확인합니다.
-- **성능 검증** 탭은 설정 모델 폴더와 Drive의 알고리즘별 실행 폴더를 조회합니다. [저장 모델 검증 모듈](src/ai_backend/training/evaluate_model_c.py)에서 학습 때 저장한 범주 변환을 복원하고, 같은 피처 조합의 이후 월로 검증합니다. CatBoost·XGBoost·Random Forest 모델의 manifest에 필요한 값은 [README](README.md#학습-관리-화면)를 확인합니다.
+- **성능 검증** 탭은 설정 모델 폴더와 Drive의 알고리즘별 실행 폴더를 조회합니다. [저장 모델 검증 모듈](src/ai_backend/training/evaluate_model_c.py)에서 학습 때 저장한 범주 변환을 복원하고, 같은 피처 조합의 이후 월로 검증합니다. CatBoost·XGBoost·Random Forest 모델의 manifest에 필요한 값은 [알고리즘별 학습과 저장 형식](docs/training/models.md#xgboost로-학습하기)를 확인합니다.
 
-- Random Forest(`random_forest`)는 타깃별로 관측한 행만 디스크 메모리맵에 씁니다. 피처는 float32, 정답은 float64입니다. `max_samples`는 트리마다 추출할 비율이며 입력 행렬 전체의 크기는 그대로입니다. 대규모 학습 전 [측정 절차](README.md#메모리와-저장-모델-재검증)로 짧은 기간부터 확인하고 학습·검증 월, 트리 수, `n_jobs`, 피처 수와 프로세스 최대 메모리를 함께 기록합니다.
+- Random Forest(`random_forest`)는 타깃별로 관측한 행만 디스크 메모리맵에 씁니다. 피처는 float32, 정답은 float64입니다. `max_samples`는 트리마다 추출할 비율이며 입력 행렬 전체의 크기는 그대로입니다. 대규모 학습 전 [측정 절차](docs/training/models.md#메모리와-저장-모델-재검증)로 짧은 기간부터 확인하고 학습·검증 월, 트리 수, `n_jobs`, 피처 수와 프로세스 최대 메모리를 함께 기록합니다.
 - 공유 모델은 팀에서 저장한 `.skops` 파일 전체와 manifest를 사용합니다. 학습한 scikit-learn 버전, 실행 ID, 타깃, 피처 순서, 범주 코드가 일치해야 합니다. 설정이나 저장 형식을 바꿀 때 [메모리와 재검증 테스트](tests/test_random_forest_memory.py)에서 임시 파일 정리와 저장 전후 지표를 확인합니다.
 
 ## 학습 관리 기능을 확장할 때
 
-웹은 로컬과 Drive에서 모델과 지표를 읽습니다. 학습 및 재검증 이력은 [run_history.py](src/ai_backend/training/run_history.py)의 로컬 MLflow 추적과 Drive 게시를 사용합니다. 월별 통합 실행은 [Prefect 워크플로우](src/ai_backend/flows/training_pipeline.py)를 사용합니다. 설정과 실행 예시는 [README](README.md#prefect-워크플로우-실행)를 참고합니다.
+웹은 로컬과 Drive에서 모델과 지표를 읽습니다. 학습 및 재검증 이력은 [run_history.py](src/ai_backend/training/run_history.py)의 로컬 MLflow 추적과 Drive 게시를 사용합니다. 월별 통합 실행은 [Prefect 워크플로우](src/ai_backend/flows/training_pipeline.py)를 사용합니다. 설정과 실행 예시는 [워크플로우 안내](docs/training/workflows.md#prefect-워크플로우-실행)를 참고합니다.
 
 ### 데이터와 실행 기록
 
@@ -419,11 +419,11 @@ Drive에만 있는 보정본과 보완본은 `--immutable`로 게시한 경로�
 - **저장·재개·재평가** — 선택한 묶음 ID는 모델의 `manifest.json`에서 `training_features`로, 실제 입력 순서는 `feature_columns`로 확인합니다. `training_features`가 없으면 기존 전체 입력 모델이고 빈 목록은 기본 열만 선택한 모델입니다. 두 설정은 실제 열이 같아도 중간 저장을 공유하지 않습니다. 명시적 선택을 쓴 모델은 재검증·독립 테스트·서울 Q04에서 월별 명세의 피처 묶음과 실제 열을 대조한 뒤 저장 순서로 예측합니다. 선택하지 않은 열은 학습셋에 남아 있어도 됩니다. 기존 전체 입력 모델은 전체 열이 일치해야 합니다. Q04의 정답은 고정 평가셋만 사용합니다. 변경 시 `test_training_feature_selection.py`, `test_model_artifacts.py`, `test_q04.py`를 함께 확인합니다.
 - `WorkflowRequest.features`는 월별 생성·공유 경로를 결정합니다. `training_features`는 학습·검증 월 모두에 존재해야 하며, 실제 열과 순서는 모델의 `feature_columns`에 기록합니다. 일부 열을 빼도 원본의 공유 제한은 유지합니다. Optuna 탐색과 최종 학습은 같은 선택 묶음과 열 순서를 사용합니다. 추천 설정을 복사해도 선택 묶음과 튜닝 검증 월을 유지합니다. [선택 검증](tests/test_training_feature_selection.py)에서 동일한 입력 버전과 표본 수를 확인합니다.
 
-- Optuna 탐색은 [`tune_model_c`](src/ai_backend/training/tune_model_c.py)에서 월별 입력과 데이터 버전을 Study당 한 번 준비합니다. 한 Trial은 공통 설정으로 전체 타깃을 학습하고 검증 월의 대여·반납 지표만 계산합니다. 테스트 월은 탐색에 전달하지 않습니다. 탐색 범위나 조건을 변경하면 [`tuning_space`](src/ai_backend/training/tuning_space.py)가 기존 알고리즘 스키마로 검증하는지, 실제 학습 횟수와 추천 점수가 일치하는지 확인합니다. 실행 방법은 [Optuna CLI](README.md#optuna로-모델-c-공통-설정-탐색)를 참고합니다.
+- Optuna 탐색은 [`tune_model_c`](src/ai_backend/training/tune_model_c.py)에서 월별 입력과 데이터 버전을 Study당 한 번 준비합니다. 한 Trial은 공통 설정으로 전체 타깃을 학습하고 검증 월의 대여·반납 지표만 계산합니다. 테스트 월은 탐색에 전달하지 않습니다. 탐색 범위나 조건을 변경하면 [`tuning_space`](src/ai_backend/training/tuning_space.py)가 기존 알고리즘 스키마로 검증하는지, 실제 학습 횟수와 추천 점수가 일치하는지 확인합니다. 실행 방법은 [Optuna CLI](docs/training/workflows.md#optuna로-모델-c-공통-설정-탐색)를 참고합니다.
 - Optuna의 실행 중인 Study는 각 PC의 로컬 SQLite에 저장합니다. 재개 시 데이터 버전·평가 지표·탐색 범위를 대조하고, 완료한 Trial과 중단한 시도를 구분합니다. Prefect 재시도와 MLflow 이력 변경을 검증할 때 같은 Study ID의 완료 Trial 수와 부모·자식 실행 수를 함께 확인합니다. 월별 통합 요청의 `--tune-trials`는 1위 Trial의 설정을 후속 모델 학습에 전달합니다.
 - 학습 탭은 `run_tuning_flow`로 탐색을 시작하고 로컬 Study의 Trial 상태로 진행률과 추천 순위를 표시합니다. 추천 설정을 변경할 때는 선택한 Trial의 전체 적용값이 상세 화면, 복사본, 사용자 정의 폼, 최종 모델의 manifest에서 일치하는지 확인합니다.
 - 튜닝은 [TuningContext](src/ai_backend/training/tuning_context.py)를 거쳐 학습·검증 월, 입력 폴더와 원본 Study를 확인합니다. 재개와 추천 설정 적용 시점에도 같은 지역을 사용합니다. 대전은 2026년 독립 테스트 월을 탐색에 포함하지 않습니다. 변경 후 `tests/test_regional_tuning.py`, `tests/test_regional_dashboard.py`, `tests/test_regional_workflow.py`에서 CLI·화면·자동 재학습을 검증합니다.
-- 완료 Study는 서울의 경우 Drive 루트, 대전의 경우 `regions/daejeon/` 아래의 `tuning_studies/<study_uuid>/<share_digest>/`에서 읽습니다. 재학습 결과에 원본 Study·Trial과 데이터 버전을 연결하고 로컬 MLflow와 공유 모델에서도 같은 출처를 확인합니다. 자세한 팀원 작업 순서는 [두 PC에서 튜닝 결과 공유와 기본 설정 비교](README.md#두-pc에서-튜닝-결과-공유와-기본-설정-비교)를 참고합니다.
+- 완료 Study는 서울의 경우 Drive 루트, 대전의 경우 `regions/daejeon/` 아래의 `tuning_studies/<study_uuid>/<share_digest>/`에서 읽습니다. 재학습 결과에 원본 Study·Trial과 데이터 버전을 연결하고 로컬 MLflow와 공유 모델에서도 같은 출처를 확인합니다. 자세한 팀원 작업 순서는 [두 PC에서 튜닝 결과 공유와 기본 설정 비교](docs/training/workflows.md#두-pc에서-튜닝-결과-공유와-기본-설정-비교)를 참고합니다.
 - 기본 설정 대비 튜닝 개선율은 같은 알고리즘과 학습 데이터 조건에서 생성한 두 모델의 같은 독립 테스트 기록으로 계산합니다. 기본 실행 또는 원본 Trial 출처를 확인할 수 없는 경우, 평가 조건이 다른 경우와 기본 점수가 0인 경우를 구분합니다.
 - 손실함수와 모델 선택 지표를 독립적으로 지정합니다. 모델 C의 전체 타깃별 유효 행에서 같은 후처리로 오차를 계산한 뒤 타깃별 점수의 산술평균을 최소화합니다. 선택 지표는 MAE(기본)·MSE·RMSE이며, 타깃 하나라도 표본이 없으면 종합 점수는 `null`입니다.
 - 독립 테스트 월은 실제 학습·모델 선택에 쓰인 모든 월보다 뒤에 두고 새 평가로 기록합니다. 추천 Trial에서 가져온 설정은 최종 학습 조건을 바꿔도 원래 튜닝 검증 월(`tuning_validation_months`)을 최종 검증 월(`validation_months`)과 별도로 보관합니다. 독립 테스트 결과의 MLflow 지표·입력은 `test`로 구분합니다. 공정한 비교에는 월별 평가 데이터 체크섬, 정답·후처리 기준 및 타깃별 표본 수가 필요합니다.
@@ -508,4 +508,4 @@ uv run --locked pytest -q tests/test_workflow_queue.py tests/test_workflow_runne
 
 ## 지역별 공유 카탈로그 및 DEM
 
-공유 Drive의 `regions/<지역>/config/catalog.json`에서 팀 자료의 한글 이름·경로 패턴과 피처 묶음을 확인하고 기존 ID를 유지합니다. 편집 후 대시보드의 목록 새로고침으로 확인하세요. 국내 DEM 항목에는 이름·설명만 기록하고 원본·고도 파생값·샘플·입력 경로를 공유 설정이나 사용자 피처로 등록하지 않습니다. [초기 등록과 공유 범위](README.md#지역별-보유-데이터와-피처-목록-공유)를 참고하세요.
+공유 Drive의 `regions/<지역>/config/catalog.json`에서 팀 자료의 한글 이름·경로 패턴과 피처 묶음을 확인하고 기존 ID를 유지합니다. 편집 후 대시보드의 목록 새로고침으로 확인하세요. 국내 DEM 항목에는 이름·설명만 기록하고 원본·고도 파생값·샘플·입력 경로를 공유 설정이나 사용자 피처로 등록하지 않습니다. [초기 등록과 공유 범위](docs/storage.md#지역별-보유-데이터와-피처-목록-공유)를 참고하세요.

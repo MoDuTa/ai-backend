@@ -99,3 +99,5 @@ uv run --locked --env-file .env python -m ai_backend.ui.dashboard
 - 화면 예시는 격리된 로컬 실습용 자료를 사용했습니다. 보이는 모델과 파일 수가 팀 Drive의 현황을 뜻하지 않습니다.
 
 [인계 요약](QUICKSTART.md) · [01 데이터 목록으로 이동](01-data-catalog.md)
+
+**상세 참고** · [원본 정제 명령](preprocessing-cli.md) · [정답 정책과 학습](training-reference.md) · [공통 학습 가이드](../training/README.md)

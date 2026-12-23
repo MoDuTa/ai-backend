@@ -77,7 +77,7 @@
 
 ### 4단계 학습 피처 연결과 실데이터 확인
 
-- [대전 등록 설정](src/ai_backend/config/daejeon.toml)과 [월별 결합](src/ai_backend/features/daejeon_context.py)을 연결했다. [피처별 열과 선택 ID](README.md#대전-달력기상이용량-학습-피처-선택)는 월별 생성과 워크플로우에서 공통이다. 기본 5열과 선택 49열을 합쳐 모델 입력은 최대 54열이다. 내부 ID를 사용할 때 원본 번호·기준 시각·기준판 월은 결합과 검사에 쓴다.
+- [대전 등록 설정](src/ai_backend/config/daejeon.toml)과 [월별 결합](src/ai_backend/features/daejeon_context.py)을 연결했다. [피처별 열과 선택 ID](docs/daejeon/training-reference.md#대전-달력기상이용량-학습-피처-선택)는 월별 생성과 워크플로우에서 공통이다. 기본 5열과 선택 49열을 합쳐 모델 입력은 최대 54열이다. 내부 ID를 사용할 때 원본 번호·기준 시각·기준판 월은 결합과 검사에 쓴다.
 - 대전 지역 아래 `processed/weather/observation_hourly_filled_v1/`은 대여소의 nx·ny로 연결한다. `processed/weather/sea_level_pressure_hourly/`는 133번 관측소의 정상·무표시 자료 중 900~1100 hPa만 쓴다. 공휴일은 공통 `raw/calendar/holiday/`에서 읽는다. 1월에는 전년도 연간 기상 파일도 필요하다.
 - 4단계 최초 구현에서는 월 시작 전 최대 56일의 `processed/bike/features/rental_profile/`을 사용한다. 거래 판본을 검사하고 내부 ID 보정본이 있는 달은 해당 자료를 우선한다. 당시 평소·직전 이용량은 모두 기록 기준이었다. 12월 17일 평소 이용량만 아래 B 방식으로 변경했다. 최근 이용량과 SD·OD·DC는 개별 선택하며 초기 선택에서 제외한다.
 - 공유 자료의 로컬 사본으로 2022-09~2026-10의 50개월에서 15개 입력 묶음을 확인했다. 전월 기준판이 없는 2022-08은 제외했다. 입력 파일이 있어도 실제 관측이 없는 열은 결측으로 남는다. 2026-07 이후는 예비 기간이다.
@@ -129,7 +129,7 @@
 
 ### 2026-12-17 평소 이용량 B v2 재정제
 
-- **기간과 판본** — 2022-09~2026-10의 50개월을 `daejeon_profile_b_v2`로 만들었다. 2022-08은 선행 이력이 없어 적용 월에서 제외했다. [팀 Drive의 B v2](https://drive.google.com/drive/folders/1QQ0R8gG80lS1RoVVKtnRppf4gLwgqdiD) 경로는 `regions/daejeon/processed/bike/features/rental_profile_b_v2/`다. 재현 명령은 [README](README.md#대전-타슈-평소-대여반납량)의 `--include-120m` 옵션을 사용한다.
+- **기간과 판본** — 2022-09~2026-10의 50개월을 `daejeon_profile_b_v2`로 만들었다. 2022-08은 선행 이력이 없어 적용 월에서 제외했다. [팀 Drive의 B v2](https://drive.google.com/drive/folders/1QQ0R8gG80lS1RoVVKtnRppf4gLwgqdiD) 경로는 `regions/daejeon/processed/bike/features/rental_profile_b_v2/`다. 재현 명령은 [대전 정제 명령](docs/daejeon/preprocessing-cli.md#대전-타슈-평소-대여반납량)의 `--include-120m` 옵션을 사용한다.
 - **표본** — 적용 월 전 최대 56일 중 같은 대여소·요일·10분대의 과거 기준 시각을 사용한다. 각 이력 월 말에 확정한 V4와 적용 전월까지의 내부 ID를 사용했다. 기준 시각이 07:10이면 08:10 이상 09:10 미만의 6칸을 합친다. 6칸이 전부 기록 또는 V4 추정 0건이어야 한다. 미확인 칸, 알려진 전체 공백, 적용 월의 관측은 사용하지 않는다.
 - **추가한 5열** — `avg_rental_60_120`, `avg_return_60_120`, `avg_net_inflow_60_120`(반납 평균 − 대여 평균), `sample_count_60_120`, `estimated_zero_ratio_60_120`이다. 비율의 분모는 표본 수 × 6이다. 유효 표본이 없으면 수는 0이고 평균과 비율은 NULL이다.
 - **실행** — 10분 실적과 월말 V4 캐시의 입력 해시를 대조했다. 디스크 여유가 부족해 일부 월은 기존 열에 추가 5열을 결합했다. 2024-12~2026-10은 대여소별로 10분 칸을 정렬한 배열에서 같은 규칙으로 계산했다. 이 계산법과 기본 집계 함수의 2023-06·07 결과는 추가 5열 전체에서 일치했다.
@@ -171,11 +171,11 @@
 
 ### 2026-12-20 타슈 운행 재생
 
-[대전 하루 재생](README.md#대전-타슈-하루-재생)은 건별 출발·도착 시각을 지도에 표시한다. `audit_day`로 원본과 10분 집계를 별도로 대조했다. 전월의 위치를 사용하며 당월 내부 ID는 번호 충돌 검수에만 쓴다. 실제 2026년 5월 1일과 4일에 각각 28,199건과 31,493건이 연결됐다. 전날부터 이어진 운행을 포함한 수치다. 과거 자정 재고와 거치대 수가 없어 재고 복원이나 정책 성능의 근거로 사용하지 않는다.
+[대전 하루 재생](docs/rebalancing/dashboard.md#대전-타슈-하루-재생)은 건별 출발·도착 시각을 지도에 표시한다. `audit_day`로 원본과 10분 집계를 별도로 대조했다. 전월의 위치를 사용하며 당월 내부 ID는 번호 충돌 검수에만 쓴다. 실제 2026년 5월 1일과 4일에 각각 28,199건과 31,493건이 연결됐다. 전날부터 이어진 운행을 포함한 수치다. 과거 자정 재고와 거치대 수가 없어 재고 복원이나 정책 성능의 근거로 사용하지 않는다.
 
 ### 2026-12-20 타슈 마일리지 학습
 
-[강화학습과 하루 검증](README.md#대전-타슈-강화학습과-하루-검증)은 위 운행 기록에 전날 23시부터 자정 직전까지의 10분 실적과 적용 월 시작 전 최대 56일의 평소 이용량 B v2를 연결한다. 대여소별 재고 5대와 거치대 10개, 모의 센터 1곳은 실험값이다. 2026-05-04의 1,383곳에 둔 6,915대와 운행 중 91대를 합쳐 7,006대가 하루 동안 보존됐다. 5월 4일 정책 E의 저장·재개와 5월 6일의 미지급·규칙 지급·학습 정책 비교를 검증했다. 본 학습과 독립 성능 평가는 남아 있다.
+[강화학습과 하루 검증](docs/rebalancing/dashboard.md#대전-타슈-강화학습과-하루-검증)은 위 운행 기록에 전날 23시부터 자정 직전까지의 10분 실적과 적용 월 시작 전 최대 56일의 평소 이용량 B v2를 연결한다. 대여소별 재고 5대와 거치대 10개, 모의 센터 1곳은 실험값이다. 2026-05-04의 1,383곳에 둔 6,915대와 운행 중 91대를 합쳐 7,006대가 하루 동안 보존됐다. 5월 4일 정책 E의 저장·재개와 5월 6일의 미지급·규칙 지급·학습 정책 비교를 검증했다. 본 학습과 독립 성능 평가는 남아 있다.
 
 ## 1. 모델 목표와 평가 계획
 
@@ -235,7 +235,7 @@
 
 ## 3. 타슈 10분 집계 결과와 재현 방법
 
-[정제 코드](src/ai_backend/preprocessing/tashu_10min.py) · [테스트](tests/test_tashu_10min.py) · [실행 안내](README.md#대전-타슈-대여반납-10분-집계)
+[정제 코드](src/ai_backend/preprocessing/tashu_10min.py) · [테스트](tests/test_tashu_10min.py) · [실행 안내](docs/daejeon/preprocessing-cli.md#대전-타슈-대여반납-10분-집계)
 
 | 검증 항목 | 결과 |
 |---|---:|
@@ -352,7 +352,7 @@ uv run --no-sync ruff check src/ai_backend/preprocessing/tashu_10min.py tests/te
 
 ### 2026-12-10 시간별 정제 및 검증
 
-[정제 코드](src/ai_backend/preprocessing/daejeon_weather.py) · [실행 예시](README.md#대전-초단기실황-시간별-정제) · [테스트](tests/test_daejeon_weather.py)
+[정제 코드](src/ai_backend/preprocessing/daejeon_weather.py) · [실행 예시](docs/daejeon/preprocessing-cli.md#대전-초단기실황-시간별-정제) · [테스트](tests/test_daejeon_weather.py)
 
 - Drive 원본 42개와 로컬 복사본의 해시를 대조했다. 로컬 작업 루트는 `data/daejeon_weather_20261210/`이다. 이 경로에서 `python -m ai_backend.preprocessing.daejeon_weather raw --mapping weather_cell_mapping.csv --output-dir observation_hourly`로 재현한다. 기존 파일을 교체할 때만 `--overwrite`를 붙인다.
 - 산성동 기온 중복 8,760건을 일치 확인 후 한 번만 반영했다. 15개 관측 격자의 38,736시간에 걸친 결측 코드 1,500개를 NULL로 두었다. 타슈 이력 기간에 해당하는 42개 시각의 1,278개 결측은 이전 점검과 시각별 개수가 일치했다. 0mm와 −1°C는 유지했다.
@@ -361,7 +361,7 @@ uv run --no-sync ruff check src/ai_backend/preprocessing/tashu_10min.py tests/te
 
 ### 2026-12-10 대여소 기준정보 정제
 
-[정제 모듈](src/ai_backend/preprocessing/daejeon_stations.py) · [실행 명령](README.md#대전-타슈-대여소-기준정보) · [테스트](tests/test_daejeon_stations.py)
+[정제 모듈](src/ai_backend/preprocessing/daejeon_stations.py) · [실행 명령](docs/daejeon/preprocessing-cli.md#대전-타슈-대여소-기준정보) · [테스트](tests/test_daejeon_stations.py)
 
 - `processed/bike/station_basics/monthly/monthly.parquet`의 키는 `snapshot_month × station_no`다. 2022-08~2026-10의 51개월, 1,533개 ID, 63,175행이다. 전체 영업일이나 모든 대여소의 월별 조합을 생성하지 않았다. `has_location`과 `has_events`를 분리했다. 두 근거 모두 63,033행, 위치만 131행, 실적만 11행이다.
 - 위치만 있는 행은 내부 이동 제외 7개 ID 129행과 2023-08 ST1210, 2025-08 ST1429 각 1행이다. 실적만 있는 ST0002(티머니 임시대여소)는 대전 밖 좌표로 확인되어 11개월 대여 127건·반납 129건을 유지하고 좌표·격자는 NULL로 남겼다. 원래 10분 집계의 제외 정책은 바꾸지 않았다.
@@ -372,7 +372,7 @@ uv run --no-sync ruff check src/ai_backend/preprocessing/tashu_10min.py tests/te
 
 ### 2026-12-10 평소 대여·반납량 생성
 
-[정제 모듈](src/ai_backend/preprocessing/daejeon_rental_profile.py) · [재실행 명령 및 열 설명](README.md#대전-타슈-평소-대여반납량) · [테스트](tests/test_daejeon_rental_profile.py) · [공유 결과](https://drive.google.com/drive/folders/1NAz85jRusBbFW86cSkv78xaUVW_BeNsu)
+[정제 모듈](src/ai_backend/preprocessing/daejeon_rental_profile.py) · [재실행 명령 및 열 설명](docs/daejeon/preprocessing-cli.md#대전-타슈-평소-대여반납량) · [테스트](tests/test_daejeon_rental_profile.py) · [공유 결과](https://drive.google.com/drive/folders/1NAz85jRusBbFW86cSkv78xaUVW_BeNsu)
 
 - 로컬 실행은 `python -m ai_backend.preprocessing.daejeon_rental_profile --trips data/tashu_10min_20261209/published --output data/daejeon_profile_20261210/rental_profile`이다. 10분 실적 51개월의 SHA-256과 Drive의 입력 manifest를 대조했다. 최초 2022-08은 선행 이력이 없어 적용 파일이 없다. 2022-09는 31일, 이후는 월초 직전 56일을 사용했다. 적용 월 실적과 도시 전체 대여 공백 2개 구간을 제외했다.
 - 한 행은 적용 월별 대여소 ID × ISO 요일 × 10분 시작 칸이다. 10분 평균과 출퇴근 순유입량, 0~30·30~60·60~90분 각각의 평균 대여·반납·순유입량 및 표본 수를 저장했다. 30분은 해당 구간의 10분 세 칸이 전부 기록된 날의 합계를 평균한다. 각 구간의 표본은 서로 다를 수 있다. 월별 파일에 이력 범위·기준·입력 해시를 기록했다.
@@ -381,7 +381,7 @@ uv run --no-sync ruff check src/ai_backend/preprocessing/tashu_10min.py tests/te
 
 ### 2026-12-10 최근 대여·반납량 생성
 
-[정제 코드](src/ai_backend/preprocessing/daejeon_recent_usage.py) · [실행 방법](README.md#대전-타슈-최근-대여반납량) · [회귀 테스트](tests/test_daejeon_recent_usage.py) · [Drive 결과](https://drive.google.com/drive/folders/1efE2Zlyd-eCun6EJWZNFkpA0CSRmmnr0)
+[정제 코드](src/ai_backend/preprocessing/daejeon_recent_usage.py) · [실행 방법](docs/daejeon/preprocessing-cli.md#대전-타슈-최근-대여반납량) · [회귀 테스트](tests/test_daejeon_recent_usage.py) · [Drive 결과](https://drive.google.com/drive/folders/1efE2Zlyd-eCun6EJWZNFkpA0CSRmmnr0)
 
 - 로컬 실행은 `python -m ai_backend.preprocessing.daejeon_recent_usage --trips data/tashu_10min_20261209/published --output data/daejeon_recent_20261210/recent_usage`이다. 51개월의 원본 해시, 제외 기준, 10분 키와 건수를 확인했다. 월초에는 전월 마지막 한 시간을 포함하고 도시 전체 대여 공백 2구간의 실적은 제외했다.
 - `station_no × prediction_at_kst`별로 예측 직전 10·30·60분의 대여량과 반납량을 각각 집계했다. 시작 포함, 예측 시각 제외다. 표본 기준은 `recorded`다. 직전 10분 미관측은 행을 생략하고 30·60분 연속 3·6칸이 부족하면 해당 구간만 NULL로 유지했다.
@@ -395,7 +395,7 @@ uv run --no-sync ruff check src/ai_backend/preprocessing/tashu_10min.py tests/te
 - 51개월 9,357,246행 중 처음 30분의 대여·반납 정답은 각각 5,461,923행, 다음 30분은 각각 5,461,811행이다. 두 구간 모두 유효한 시각은 1,566,488행이다. 월별 manifest에는 각 타깃의 표본 수·0건 수·평균·입력 해시가 있다.
 - 학습 월의 첫 30분 유효 표본은 2,692,771개다. 분모는 각 월에 실적 또는 정답이 있는 대여소의 달력상 10분 칸 180,954,144개로, 전체 확보율은 1.49%다. 전월 달력 일수로 나눈 일평균 대여+반납이 10건 미만인 그룹은 0.09%, 10~50건 미만은 1.28%, 50건 이상은 9.85%다. 전월 기록이 없는 대여소는 별도 그룹이다. 예측 시각 00~06시 미만은 0.13%, 07~10시 미만은 1.29%다. 운영 시간은 별도로 확인되지 않았다.
 - 정답이 있는 30분은 대여와 반납을 합해 최소 3건이다. 한산한 구간이 적어 이 표본으로 얻은 성능은 전체 운영 시간으로 일반화하기 어렵다. 운영·수집 증거를 확보하면 확인된 무거래 구간을 포함하는 별도 버전을 만든다.
-- 로컬 출력은 `data/daejeon_targets_20261210/model_c_recorded_v1/`이다. 51개월 원본의 동일 대여소 행을 +10분·+20분으로 직접 결합해서 각 타깃의 키·값·결측을 전수 대조했다. 차이 0건. 공유 Drive 복사본 104개 해시가 일치했다. 관련 테스트 11건과 Ruff 검사 통과. [정제 코드](src/ai_backend/preprocessing/daejeon_targets.py) · [실행 방법](README.md#대전-타슈-모델-c-정답) · [테스트](tests/test_daejeon_targets.py)
+- 로컬 출력은 `data/daejeon_targets_20261210/model_c_recorded_v1/`이다. 51개월 원본의 동일 대여소 행을 +10분·+20분으로 직접 결합해서 각 타깃의 키·값·결측을 전수 대조했다. 차이 0건. 공유 Drive 복사본 104개 해시가 일치했다. 관련 테스트 11건과 Ruff 검사 통과. [정제 코드](src/ai_backend/preprocessing/daejeon_targets.py) · [실행 방법](docs/daejeon/preprocessing-cli.md#대전-타슈-모델-c-정답) · [테스트](tests/test_daejeon_targets.py)
 
 ## 6. 학습 입력과 구현 과제
 
@@ -418,7 +418,7 @@ uv run --no-sync ruff check src/ai_backend/preprocessing/tashu_10min.py tests/te
 - 요청 기간 2022-01-01 00시~2026-12-13 23시의 43,392개 정각 중 43,378행을 확인했다. 2026-12-13 09시까지 연속이며 중복 0건이다. 마지막 날 10~23시 14행이 없다.
 - 기압이 빈 12행은 모두 QC 9다. 해당 시각은 2022-05-06 09시, 2024-12-03 19시, 12-27 01~08시, 12-29 10시, 2026-11-04 12시다. 나머지 43,366행은 991.0~1,039.7 hPa이며 QC 칸이 비어 있다. 정제 시 QC 공란과 명시적 정상 코드 0을 구별한다.
 - 타슈 이력 기간 2022-08~2026-10의 37,272개 정각이 모두 존재하고 기압값은 37,262개다. 해당 기간 결측 10개는 모두 2024년 12월이다. 원본 CSV는 그대로 두었다.
-- 실행 명령은 `python -m ai_backend.preprocessing.daejeon_pressure data/daejeon_pressure_20261214/raw --output-dir data/daejeon_pressure_20261214/sea_level_pressure_hourly --through-date 2026-12-13`이다. 대전 지역의 `processed/weather/sea_level_pressure_hourly/`에 연도별 Parquet 5개와 manifest를 저장했다. [Drive 결과](https://drive.google.com/drive/folders/1DYZK2RW8CVPbauEpTafBxsfevlvh19WS) · [정제 코드](src/ai_backend/preprocessing/daejeon_pressure.py) · [재실행 방법](README.md#대전-asos-해면기압-정제)
+- 실행 명령은 `python -m ai_backend.preprocessing.daejeon_pressure data/daejeon_pressure_20261214/raw --output-dir data/daejeon_pressure_20261214/sea_level_pressure_hourly --through-date 2026-12-13`이다. 대전 지역의 `processed/weather/sea_level_pressure_hourly/`에 연도별 Parquet 5개와 manifest를 저장했다. [Drive 결과](https://drive.google.com/drive/folders/1DYZK2RW8CVPbauEpTafBxsfevlvh19WS) · [정제 코드](src/ai_backend/preprocessing/daejeon_pressure.py) · [재실행 방법](docs/daejeon/preprocessing-cli.md#대전-asos-해면기압-정제)
 - QC 공란의 43,366개 수치를 `unflagged`로 유지했다. QC 0과 공란에 적용하는 900~1,100 hPa 보조 범위는 프로젝트 기준이며 이번 자료에서 추가로 제외된 수치는 없다. QC 9는 보간 없이 NULL로 유지했다. 검증·테스트 기간과 시연 192시간의 기압 결측은 0개다. 향후 대전 공통 피처로 결합할 때 실제 공개 시차를 확인한다.
 - 지점·정각·기압·QC·정제 상태를 원본과 전수 대조해 불일치 0건을 확인했다. 원본 5개와 결과 6개의 Drive 해시 일치. 플랫폼에서 ‘대전 ASOS 시간별 해면기압 원본’과 ‘대전 시간별 해면기압’의 파일 수·기간·예시 행을 확인했다. 대전 등록 항목은 총 25개다. 관련 테스트 12건과 Ruff 검사 통과.
 
@@ -471,7 +471,7 @@ SD는 좌표가 있는 1,294곳 중 1,289곳에 이웃이 있었다. OD는 1,312
 
 #### 1단계 SD 검증 결과 (2026-12-14)
 
-- [정제 모듈](src/ai_backend/preprocessing/daejeon_sd.py) · [테스트](tests/test_daejeon_sd.py) · [실행 방법](README.md#대전-타슈-월별-거리-이웃-sd)
+- [정제 모듈](src/ai_backend/preprocessing/daejeon_sd.py) · [테스트](tests/test_daejeon_sd.py) · [실행 방법](docs/daejeon/preprocessing-cli.md#대전-타슈-월별-거리-이웃-sd)
 - 입력은 로컬 `data/daejeon_station_20261210/station_basics/monthly/monthly.parquet`이다. Drive의 `regions/daejeon/processed/bike/station_basics/monthly/monthly.parquet` 및 로컬 manifest와 SHA-256이 일치했다. 당시 공개 시각은 미확인이다. 전월에 없는 대여소의 좌표를 미래 판이나 오래된 판에서 가져오지 않았다.
 - 실행 명령은 `python -m ai_backend.preprocessing.daejeon_sd --stations data/daejeon_station_20261210/station_basics --output data/daejeon_sd_20261214/mappings/sd --from-month 2022-08 --to-month 2026-10`이다. 첫 달은 선행 판이 없어 건너뛰었다. 2022-09~2026-10 적용 월 50개 Parquet과 manifest를 로컬에 저장했다. 2025-04 단일 실행 결과와 전체 실행의 같은 월 파일 해시가 일치했다.
 - 후보 1,213,457행, 기본 591,637행이다. 내부용 제외 후 좌표가 있는 대여소·월 61,654건 중 61,593건에 2km 이내 후보가 있고 61,477건에 1km 이내 기본 이웃이 있다. 좌표 미확인 11건은 별도다. 실제 운영 여부를 나타내는 수치가 아니다.
@@ -479,7 +479,7 @@ SD는 좌표가 있는 1,294곳 중 1,289곳에 이웃이 있었다. OD는 1,312
 
 #### 2단계 OD 검증 결과 (2026-12-14)
 
-- [정제 모듈](src/ai_backend/preprocessing/daejeon_od.py) · [테스트](tests/test_daejeon_od.py) · [실행 방법](README.md#대전-타슈-월별-이동-이웃-od)
+- [정제 모듈](src/ai_backend/preprocessing/daejeon_od.py) · [테스트](tests/test_daejeon_od.py) · [실행 방법](docs/daejeon/preprocessing-cli.md#대전-타슈-월별-이동-이웃-od)
 - 실행 명령은 PowerShell에서 `python -m ai_backend.preprocessing.daejeon_od --folder "$HOME/Downloads" --trips data/tashu_10min_20261209/published --output data/daejeon_od_20261214/mappings/od --from-month 2022-08 --to-month 2026-10`이다. 원본 ZIP 3개의 SHA-256, 월별 CSV 판본, 행 수와 내부 제외 건수를 기존 10분 집계 manifest와 대조했다.
 - 2022-08~2026-09 출발 원본 23,712,818건에서 내부 이동 1,108,614건, 동일 대여소 이동 2,285,095건을 제외했다. 나머지 20,319,109건에서 적용 월별로 직전 최대 12개월 출발 건과 월초 전 반납 조건을 적용했다. 2026-10 적용 결과에는 2026-10 출발분과 마감 전 미반납 256건을 포함하지 않았다. 첫 적용 월 2022-08은 선행 이력이 없어 건너뛰었다.
 - 좌표나 직전 월 활동 여부로 상대를 제한하지 않았다. 과거 이동 연결이 현재 운영을 보장하지 않으며 당시 ZIP의 이용 가능성은 검증되지 않았다. 양방향 합계 동률 시 이웃 ID순이다. 비율의 분모는 상위 20곳 제한 전 전체 이동이다. 이동시간은 두 방향을 합친 건별 초 단위 중앙값을 분으로 환산했다.
@@ -522,7 +522,7 @@ SD는 좌표가 있는 1,294곳 중 1,289곳에 이웃이 있었다. OD는 1,312
 
 #### 3단계 차등 0건 추정 비교 (2026-12-15)
 
-- [실험 모듈](src/ai_backend/preprocessing/daejeon_rental_status.py) · [테스트](tests/test_daejeon_rental_status.py) · [사용법](README.md#대전-타슈-dc용-차등-0건-추정-실험)
+- [실험 모듈](src/ai_backend/preprocessing/daejeon_rental_status.py) · [테스트](tests/test_daejeon_rental_status.py) · [사용법](docs/daejeon/preprocessing-cli.md#대전-타슈-dc용-차등-0건-추정-실험)
 - 로컬 실행은 `python -m ai_backend.preprocessing.daejeon_rental_status --trips data/tashu_10min_20261209/published --output data/daejeon_status_20261215/rental_status_10min/v1 --from-month 2022-08 --to-month 2025-06`이다. 학습 월 35개 Parquet에 V3·V4의 상태와 대여·반납량을 함께 저장했다. `summary.csv`는 전체, `comparison.csv`는 월·등급별 V0~V4 비교다. 실험 로컬본이며 확정된 운영 자료가 아니다.
 - 매월 기록이 등장한 대여소의 달력상 10분 칸 180,954,144개 중 알려진 도시 공백 구간 2,935,914개는 미확인으로 유지했다. 실제 기록 17,258,398칸을 보존했다. 사전 분석과 달리 공백 일부가 포함된 날의 정상 시간은 판정 대상에 남겼다. 추정 비율은 나머지 빈 160,759,832칸을 분모로 계산했다.
 - 거래가 속한 월의 말일을 마감으로 고정했다. 대상일을 제외한 이후 최대 28일과 이전 날짜를 합쳐 56일을 선택했다. 부족분은 최대 84일 전까지 보충하며 장애가 걸친 날짜를 참조일에서 뺐다. 해당 대여소의 기록된 대여·반납 합계÷56으로 하루 단위 등급을 정했다. 운영일이 확인되지 않아 신규 대여소를 저이용으로 분류할 수 있다. 56일을 확보하지 못하면 차등 추정을 하지 않았다.
@@ -555,7 +555,7 @@ SD는 좌표가 있는 1,294곳 중 1,289곳에 이웃이 있었다. OD는 1,312
 - 3단계 학습 기간 35개월만 우선 사용한다. 거래 월별로 한 파일에 대여소 ID × KST 정각당 한 행을 보관하고 V0·V3·V4의 대여·반납 합계를 별도 열로 둔다. 같은 과거 월을 여러 적용 월에 중복 저장하지 않는다. 거래 월 말까지 판정한 결과는 다음 달부터 DC 이웃 선정에만 사용한다.
 - 08시 행에는 08:00 이상 09:00 미만의 10분 칸 6개를 사용한다. 중복·누락 키는 입력 오류로 검출한다. 정상적인 미확인은 행을 유지하고 해당 방식의 대여·반납 합계를 모두 NULL로 둔다. V0는 실기록 6칸, V3·V4는 각 방식에서 실기록과 추정 0건을 합쳐 6칸인 경우에만 합산한다.
 - 전부 추정 0건인 시간은 해당 방식에 0으로 보관하고 추정 칸 수 6으로 식별한다. 기록 칸 수와 방식별 추정·미확인 칸 수를 남겨 추후 제외 비교가 가능하게 한다. 대여·반납별 실제 활동은 각 방향의 실기록 양수 여부로 구분한다.
-- [정제 모듈](src/ai_backend/preprocessing/daejeon_demand_hourly.py) · [테스트](tests/test_daejeon_demand_hourly.py) · [실행 안내](README.md#대전-타슈-dc용-시간별-이용량)
+- [정제 모듈](src/ai_backend/preprocessing/daejeon_demand_hourly.py) · [테스트](tests/test_daejeon_demand_hourly.py) · [실행 안내](docs/daejeon/preprocessing-cli.md#대전-타슈-dc용-시간별-이용량)
 - 로컬 실행은 `python -m ai_backend.preprocessing.daejeon_demand_hourly --status data/daejeon_status_20261215/rental_status_10min/v1 --output data/daejeon_hourly_20261215/features/demand_hourly --from-month 2022-08 --to-month 2025-06`이다. 월별 Parquet 35개(57,263,655바이트)와 manifest를 저장했다. 10분 180,954,144칸을 30,159,024행 × 13열로 집계했다. 2025-04 단독 실행 파일은 전체 실행의 같은 월과 해시가 일치했다.
 
 | 방식 | 유효 대여소·시간 | 6칸 전부 추정 0건 | 유효 시간 중 전부 추정 비율 | 실기록이 1칸 이상인 유효 시간 |
@@ -579,7 +579,7 @@ SD는 좌표가 있는 1,294곳 중 1,289곳에 이웃이 있었다. OD는 1,312
 
 #### 5단계 DC 실험 결과 (2026-12-15)
 
-- [비교 코드](src/ai_backend/preprocessing/daejeon_dc.py) · [보고서 생성](src/ai_backend/preprocessing/daejeon_dc_report.py) · [테스트](tests/test_daejeon_dc.py) · [실행 안내](README.md#대전-타슈-dc-이웃-비교-실험)
+- [비교 코드](src/ai_backend/preprocessing/daejeon_dc.py) · [보고서 생성](src/ai_backend/preprocessing/daejeon_dc_report.py) · [테스트](tests/test_daejeon_dc.py) · [실행 안내](docs/daejeon/preprocessing-cli.md#대전-타슈-dc-이웃-비교-실험)
 - 2025-04 단독 실험은 전월 실기록 1,294곳에서 조건·방향별 연결 7,446행을 생성했다. 19번의 이웃 보유 대여소는 대여 25곳, 반납 60곳이다. 단독 실행의 연결 파일은 6개월 실행의 4월 파일과 SHA-256이 일치했다.
 - 전체 실행은 `python -m ai_backend.preprocessing.daejeon_dc --hourly data/daejeon_hourly_20261215/features/demand_hourly --trips data/tashu_10min_20261209/published --output data/daejeon_dc_experiment --from-month 2025-01 --to-month 2025-06`이다. 단독 실행은 두 월 인자를 모두 2025-04로, 출력을 `data/daejeon_dc_pilot_20261215`로 지정했다. 각 적용 월 직전 12개월만 사용했다. 전체 시간별 입력 범위는 2024-01~2025-05다.
 - 월별 대상은 1,279·1,274·1,274·1,294·1,289·1,284곳이다. 고유 ID는 총 1,312곳이고 같은 대여소가 여러 달 등장할 수 있어 전체 확보율 분모는 대여소·월 7,694건이다. 이용량 그룹은 직전 달의 실기록 대여+반납을 달력 일수로 나눴다. 도시 공백에 걸친 2025-02-26~03-04는 분자와 분모에서 제외했다. 운영일 수 기준은 아니다.
@@ -602,7 +602,7 @@ SD는 좌표가 있는 1,294곳 중 1,289곳에 이웃이 있었다. OD는 1,312
 
 #### 6단계 DC 11번과 19번 재검토 (2026-12-15)
 
-- [재실행 안내](README.md#대전-타슈-dc-11번과-19번-재검토) · [계산](src/ai_backend/preprocessing/daejeon_dc.py) · [비교 보고서](src/ai_backend/preprocessing/daejeon_dc_report.py) · [테스트](tests/test_daejeon_dc.py)
+- [재실행 안내](docs/daejeon/preprocessing-cli.md#대전-타슈-dc-11번과-19번-재검토) · [계산](src/ai_backend/preprocessing/daejeon_dc.py) · [비교 보고서](src/ai_backend/preprocessing/daejeon_dc_report.py) · [테스트](tests/test_daejeon_dc.py)
 - 로컬 실행은 `python -m ai_backend.preprocessing.daejeon_dc --review --hourly data/daejeon_hourly_20261215/features/demand_hourly --trips data/tashu_10min_20261209/published --output data/daejeon_dc_review --from-month 2022-09 --to-month 2025-06`이다. 2022-08은 최초 거래 월이라 선행 이력이 없고 2022-09는 두 방향 모두 이웃이 없었다. 계절과 월별 변화를 연속 비교하기 위해 2024년 전체를 포함했다.
 - 11번은 V3, 19번은 V3에 대여소별 최소 활동일을 요구하는 V4다. 각 월 직전 최대 12개월에서 두 곳 모두 여섯 칸 전체가 추정 0인 시간을 뺐다. 방향별 공통 168시간 이상, Pearson 0.5 이상, 자기 자신과 내부 ID 제외, 상위 10곳을 유지했다. 시간별 입력은 2022-08~2025-05이며 2025-07 이후 검증·테스트 기간은 사용하지 않았다.
 - 34개월 × 2조건 × 2방향으로 136개 결과를 생성했다. 대상은 고유 1,401곳, 월별 대상 수 합계 40,016건이다. 이웃 확보는 조건·방향별 하나 이상을 의미한다. 유사도는 전월 대비 이웃 Jaccard 점수다. 두 조건 모두 점수가 있는 대여소·월에 맞춘 표본은 대여 418건, 반납 1,311건이다. 개별 조건 전체의 유사도와 구분한다.
@@ -620,7 +620,7 @@ SD는 좌표가 있는 1,294곳 중 1,289곳에 이웃이 있었다. OD는 1,312
 
 #### 6단계 19번 기준 전체 DC 매핑 생성 (2026-12-15)
 
-- 사용자 지정 기준은 19번이다. [월별 매핑 코드](src/ai_backend/preprocessing/daejeon_dc_mapping.py) · [테스트](tests/test_daejeon_dc_mapping.py) · [입력 준비 및 재실행 명령](README.md#대전-타슈-19번-기준-월별-dc-매핑)
+- 사용자 지정 기준은 19번이다. [월별 매핑 코드](src/ai_backend/preprocessing/daejeon_dc_mapping.py) · [테스트](tests/test_daejeon_dc_mapping.py) · [입력 준비 및 재실행 명령](docs/daejeon/preprocessing-cli.md#대전-타슈-19번-기준-월별-dc-매핑)
 - `data/tashu_10min_20261209/published`에서 2025-07~2026-09 거래 월 15개의 10분 판정 89,318,304칸과 시간별 집계 14,886,384행을 생성했다. 로컬 `data/daejeon_dc_20261215/`의 `rental_status_10min/`과 `features/demand_hourly/`에 보관했다. 기존 `data/daejeon_hourly_20261215/features/demand_hourly/` 35개월은 유지했다.
 - 실행 명령은 `python -m ai_backend.preprocessing.daejeon_dc_mapping --hourly data/daejeon_hourly_20261215/features/demand_hourly data/daejeon_dc_20261215/features/demand_hourly --trips data/tashu_10min_20261209/published --output data/daejeon_dc_20261215/mappings/dc --from-month 2022-09 --to-month 2026-10`이다. 기준을 고정한 뒤 적용 월 직전 최대 12개월만 참조했다. 2026-10은 2025-10~2026-09 이력으로 만들었다. 월말까지의 거래 시각 기준이며 실제 공개·수신 시점은 미확인이다.
 - `data/daejeon_dc_20261215/mappings/dc/`에 월별 3개 파일과 상위 `summary.csv`·`manifest.json`을 저장했다. 총 152개 파일, 2,021,116바이트다. V4에서 두 곳 모두 전부 추정인 시간을 제외하고 공통 168시간 이상, Pearson 0.5 이상, 방향별 최대 10곳을 선택했다. 적용 월별 시간 자료를 중복 저장하지 않고 월별 manifest에 사용한 거래 월의 해시를 남겼다.
@@ -644,7 +644,7 @@ SD는 좌표가 있는 1,294곳 중 1,289곳에 이웃이 있었다. OD는 1,312
 
 - [공유 카탈로그](https://drive.google.com/file/d/1DjVp_f15waITtMuugpZiSZmSn7XhMvhH/view)와 [대전 등록 설정](src/ai_backend/config/daejeon.toml)에 `station_neighbors_dc`(타슈 DC 수요 상관관계 이웃 매핑)와 `dc`(DC 19번 · 타슈 이웃 대여·반납량)를 등록했다. Drive에는 목록과 설명을 공유하며, 팀원이 생성하려면 이번 월별 처리 코드와 화면이 포함된 버전이 필요하다.
 - 공유 Drive의 `regions/daejeon/processed/bike/` 아래 `mappings/dc/YYYY-MM/neighbors.parquet`와 `features/recent_usage/YYYY-MM.parquet`를 사용한다. 전월 말까지의 이력으로 정한 대여·반납 방향별 이웃의 직전 10·30·60분 이용량을 합산한다. 관측한 0건은 유지하고 관측한 이웃이 없으면 NULL로 둔다. 출력 열은 `dc_rental_sum_{10,30,60}m`과 `dc_return_sum_{10,30,60}m`이다.
-- [실행 절차](README.md#대전-고도-및-sdoddc-학습-피처-선택)에 따라 대시보드 또는 CLI에서 월과 DC 포함 여부를 선택한다. 로컬 `data/training_sets/regions/daejeon/` 아래 `features-dc/YYYY-MM/` 또는 `features-base/YYYY-MM/`에 생성한다. 기록 기반 정답을 그대로 복사하고 전월 기준판에 없는 대여소의 정답은 결합하지 않는다.
+- [실행 절차](docs/daejeon/training-reference.md#대전-고도-및-sdoddc-학습-피처-선택)에 따라 대시보드 또는 CLI에서 월과 DC 포함 여부를 선택한다. 로컬 `data/training_sets/regions/daejeon/` 아래 `features-dc/YYYY-MM/` 또는 `features-base/YYYY-MM/`에 생성한다. 기록 기반 정답을 그대로 복사하고 전월 기준판에 없는 대여소의 정답은 결합하지 않는다.
 - 2022-09~2026-10 공유 매핑 50개가 한 항목에 표시되고 50개월 모두 선택 가능했다. 실제 생성 검증은 두 달에 수행했다. 2025-04는 1,294곳 × 4,320시점으로 5,590,080행이며 정답 203,893행 중 203,839행이 연결됐다. 6개 열은 별도 집계와 일치했으며 전체 피처 행 기준 결측률이 97.32~99.62%다. 2022-09는 4,682,880행 중 DC 유효값이 없고 정답 99,178행 중 98,874행이 연결됐다.
 
 #### SD·OD·DC 개별 선택 및 조합 검증 (2026-12-15)
@@ -666,7 +666,7 @@ SD는 좌표가 있는 1,294곳 중 1,289곳에 이웃이 있었다. OD는 1,312
 - 서울과 같은 [SRTMGL1 V003](https://doi.org/10.5067/MEaSUREs/SRTM/SRTMGL1.003)을 사용하려면 [Earthdata Login](https://urs.earthdata.nasa.gov/)에 로그인해 [N36E127.SRTMGL1.hgt.zip](https://data.lpdaac.earthdatacloud.nasa.gov/lp-prod-protected/SRTMGL1.003/N36E127.SRTMGL1.hgt/N36E127.SRTMGL1.hgt.zip)을 한 번 받는다. NASA CMR 식별자는 `G2821124413-LPCLOUD`, 크기는 약 12.46MB다. 2000년 2월 관측 기반의 약 30m 간격 자료이며 연도별 지형 변화는 반영하지 않는다.
 - 2022-08~2026-10의 대전 `station_basics/monthly/monthly.parquet`에서 좌표가 있는 63,164행은 북위 36.254704~36.475878도, 동경 127.289221~127.482797도로 모두 이 타일에 포함된다.
 - NASA SRTM에 한해 서울과 같이 공유 Drive에 보관한다. `bike-ai/regions/daejeon/` 아래 [원본 폴더](https://drive.google.com/drive/folders/1ExJ97xN7OAa1AOhm1HJsRSnt8Nh2yZYC)는 `raw/terrain/srtm/SRTMGL1.003/`, [정제 폴더](https://drive.google.com/drive/folders/1OKc0TWdBjIdZvJtItf-eOroS3bz6AH83)는 `processed/bike/station_elevation/srtm/`이다. 원본 ZIP은 이동 전후 Drive 파일 ID와 SHA-256이 동일하다. 원본·정제 manifest와 Parquet도 동기화 후 해시를 대조했다.
-- [대전 정제 모듈](src/ai_backend/preprocessing/daejeon_srtm.py)은 타슈 월별 기준판의 `snapshot_month × station_no`와 `excluded_from_trips`를 보존한다. 기준월의 위치는 다음 달 1일부터 적용한다. 실제 공개 시점은 미확인이다. [실행법](README.md#대전-nasa-srtm-고도-정제)에 따라 51개월 1,533개 ID의 63,175행을 정제했다. 중복 키는 없으며 내부용 제외 대상도 원본 대조를 위해 표에 유지했다.
+- [대전 정제 모듈](src/ai_backend/preprocessing/daejeon_srtm.py)은 타슈 월별 기준판의 `snapshot_month × station_no`와 `excluded_from_trips`를 보존한다. 기준월의 위치는 다음 달 1일부터 적용한다. 실제 공개 시점은 미확인이다. [실행법](docs/daejeon/preprocessing-cli.md#대전-nasa-srtm-고도-정제)에 따라 51개월 1,533개 ID의 63,175행을 정제했다. 중복 키는 없으며 내부용 제외 대상도 원본 대조를 위해 표에 유지했다.
 - `elevation_m`이 유효한 63,164행은 30~141m다. 좌표가 없는 `ST0002`의 11개월은 `invalid_coordinate`로 표시하고 고도는 NULL로 뒀다. 정확히 반 칸인 경우 남쪽·동쪽 표본을 쓰도록 부동소수점 오차를 보정했다. `ST0250`의 5행을 포함해 Rasterio 전수 대조 불일치 0건이며 서울 정제본 29,833행도 기존과 동일하다. 대전 보유 목록의 두 항목과 미리보기를 확인했다.
 
 #### 타슈 NASA SRTM 고도 선택 피처 (2026-12-15)
