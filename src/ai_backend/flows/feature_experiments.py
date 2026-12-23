@@ -3,7 +3,6 @@
 from dataclasses import replace
 from itertools import combinations
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from ai_backend.features.regions import DAEJEON, artifact_path, regional_output
 from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
@@ -132,9 +131,7 @@ def enqueue_feature_experiments(
 
 def enqueue_group(queue, plans, root):
     # 중간에 파일 쓰기가 실패해도 미완성 그룹이 재개 목록에 나타나지 않게 한다.
-    root.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=root, prefix=".group-") as folder:
-        staging = Path(folder)
+    with queue.stage_group(root) as staging:
         for plan in plans:
             draft = replace(plan.job, root=staging)
             replace(plan, job=draft).save()

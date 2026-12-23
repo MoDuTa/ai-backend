@@ -2,12 +2,14 @@
 
 import hashlib
 import json
+import shutil
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import mkdtemp
 
 from ai_backend.features.regions import (
     DAEJEON,
@@ -319,6 +321,32 @@ class WorkflowQueue:
         artifact_path(job.root, job.id, "workflow.json")
         return job
 
+    @contextmanager
+    def stage_group(self, root: Path) -> Iterator[Path]:
+        """등록 기록이 남았거나 DB 상태를 확인할 수 없으면 복구용 파일을 보존한다."""
+        root.mkdir(parents=True, exist_ok=True)
+        staging = Path(mkdtemp(dir=root, prefix=".group-"))
+        try:
+            yield staging
+        except BaseException:
+            with self._transaction(write=False) as db:
+                pending = db.execute(
+                    "SELECT 1 FROM pending_groups WHERE staging=?", (staging.name,)
+                ).fetchone()
+            if not pending:
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
+        else:
+            self._remove_empty(staging)
+
+    @staticmethod
+    def _remove_empty(folder: Path) -> None:
+        # 등록이 끝난 뒤 정리 실패로 재등록하지 않는다.
+        try:
+            folder.rmdir()
+        except OSError:
+            pass
+
     def _recover_groups(self):
         # SQLite 연결을 닫고 등록 잠금을 얻은 뒤 다시 읽어 정상 등록과 경합하지 않는다.
         with self._transaction(write=False) as db:
@@ -356,14 +384,26 @@ class WorkflowQueue:
             if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
                 raise ValueError(f"등록 중 실험 명세가 변경되었습니다. {key}")
             jobs.append(job)
-        for source, target in moves:
-            source.rename(target)
-        self._register(tuple(jobs))
-        # 빈 임시 폴더만 정리한다. 등록이 끝났으므로 정리 실패로 재등록하지 않는다.
-        try:
-            staging.rmdir()
-        except OSError:
-            pass
+        rollback = artifact_path(staging, ".rollback")
+        if rollback.is_file():
+            # 거절된 요청을 재시작 때 등록하지 않는다. 반환이 끝나야 기록을 지운다.
+            for job in jobs:
+                if job.path.parent.exists():
+                    job.path.parent.replace(staging / job.id)
+            self._forget_group(region)
+            # 복구 시에는 확인한 명세 외의 파일을 재귀 삭제하지 않는다.
+            try:
+                for job in jobs:
+                    (staging / job.id / "workflow.json").unlink()
+                    self._remove_empty(staging / job.id)
+                rollback.unlink()
+            except OSError:
+                pass
+        else:
+            for source, target in moves:
+                source.rename(target)
+            self._register(tuple(jobs))
+        self._remove_empty(staging)
 
     def _forget_group(self, region):
         with self._transaction() as db:
@@ -383,7 +423,7 @@ class WorkflowQueue:
             allowed.add(regional_output(self.root, DAEJEON))
         if not roots <= allowed or (staging is not None and roots != {staging.parent}):
             raise ValueError("대기열 루트와 실험의 지역별 저장 경로가 다릅니다.")
-        with ExitStack() as locks, ExitStack() as rollback:
+        with ExitStack() as locks:
             for root in sorted(roots):
                 locks.enter_context(registration_lock(root))
             for root in roots:
@@ -411,17 +451,25 @@ class WorkflowQueue:
                         "INSERT INTO pending_groups VALUES (?, ?, ?)",
                         (region, staging.name, json.dumps(members)),
                     )
-                rollback.callback(self._forget_group, region)
-                for job in batch:
-                    source = artifact_path(staging, job.id)
-                    target = artifact_path(job.root, job.id)
-                    if target.exists():
-                        raise FileExistsError(f"이미 저장한 실험입니다. {job.id}")
-                    source.rename(target)
-                    rollback.callback(target.replace, source)
-            entries = self._register(batch)
-            rollback.pop_all()
-            return entries
+                moved = []
+                try:
+                    for job in batch:
+                        source = artifact_path(staging, job.id)
+                        target = artifact_path(job.root, job.id)
+                        if target.exists():
+                            raise FileExistsError(f"이미 저장한 실험입니다. {job.id}")
+                        source.rename(target)
+                        moved.append((source, target))
+                    return self._register(batch)
+                except Exception:
+                    # SQLite 잠금이 지속돼도 철회 의사를 먼저 남긴다. 폴더 반환이나
+                    # 기록 제거 중 다시 실패하면 다음 복구가 철회를 이어서 처리한다.
+                    artifact_path(staging, ".rollback").touch(exist_ok=False)
+                    for source, target in reversed(moved):
+                        target.replace(source)
+                    self._forget_group(region)
+                    raise
+            return self._register(batch)
 
     def _register(self, jobs: tuple[WorkflowRecord, ...]) -> list[QueueEntry]:
         values = []

@@ -388,3 +388,37 @@ def test_prefect_runs_generated_variants_on_one_dataset(
     metrics.write_text(json.dumps(wrong))
     with pytest.raises(ValueError, match="실험 그룹"):
         import_run(shared, tmp_path / "pc2")
+
+
+@pytest.mark.parametrize("failure", ["forget", "restore"])
+def test_failed_rollback_keeps_group_until_withdrawal(tmp_path, base, monkeypatch, failure):
+    queue = WorkflowQueue(tmp_path / "jobs")
+    plans = plan_feature_experiments(queue.root, base, mode="drop-one")
+
+    def locked(*_):
+        raise sqlite3.OperationalError("database is locked")
+
+    original = Path.replace
+
+    def restore(target, source):
+        if target == plans[0].job.path.parent:
+            raise PermissionError("반환 실패")
+        return original(target, source)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "_register", locked)
+        if failure == "forget":
+            patch.setattr(queue, "_forget_group", locked)
+        else:
+            patch.setattr(Path, "replace", restore)
+        with pytest.raises((sqlite3.OperationalError, PermissionError)):
+            enqueue_feature_experiments(queue, plans)
+
+    assert len(list(queue.root.rglob("workflow.json"))) == len(plans)
+    assert len(list(queue.root.glob(".group-*/.rollback"))) == 1
+    restarted = WorkflowQueue(queue.root)
+    restarted.recover()
+    assert not restarted.entries()
+    assert not list(queue.root.glob(".group-*"))
+    assert not list(queue.root.glob("workflow-*"))
+    assert len(enqueue_feature_experiments(restarted, plans)) == len(plans)
