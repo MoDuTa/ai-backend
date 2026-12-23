@@ -240,7 +240,7 @@ def generate_month(job: WorkflowRecord, request: WorkflowRequest, month: str) ->
     def work() -> tuple[bool, str]:
         folder = month_folder(request, month)
         try:
-            result = request.monthly.generate(month)
+            result = request.monthly.generate(month, complete_optional_estimates=False)
         except ValueError:
             if not folder.exists() or not (
                 repairable := _repairable_month_manifest(job, request, month, folder)

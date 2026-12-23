@@ -176,6 +176,21 @@ def test_private_month(monthly, tmp_path, monkeypatch, tune):
         assert len(study.trials) == 1
 
 
+def _monthly_request(tmp_path, plan, month, valid):
+    return replace(
+        request_for(tmp_path),
+        region=plan.region,
+        datasets=str(plan.datasets),
+        training=(month,),
+        start=valid,
+        end=valid,
+        unified_revision=plan.unified_revision,
+        target_policy=plan.target_policy,
+        station_identity=plan.station_identity,
+        include_estimated_zeros=plan.include_estimated_zeros,
+    )
+
+
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
 def test_recorded_workflow_ignores_estimate_missing_reason(tmp_path, region, request):
     import json
@@ -213,17 +228,7 @@ def test_recorded_workflow_ignores_estimate_missing_reason(tmp_path, region, req
     else:
         current.write_bytes(payload)
     peer = replace(plan, datasets=tmp_path / "peer")
-    config = replace(
-        request_for(tmp_path),
-        region=region,
-        datasets=str(peer.datasets),
-        training=(month,),
-        start=valid,
-        end=valid,
-        unified_revision=1,
-        target_policy=peer.target_policy,
-        station_identity=peer.station_identity,
-    )
+    config = _monthly_request(tmp_path, peer, month, valid)
     job = create_workflow(tmp_path / "jobs", config)
     pipeline.generate_month.fn(job, config, month)
     assert pipeline.verify_month.fn(job, config, month) == recorded
@@ -239,6 +244,102 @@ def test_recorded_workflow_ignores_estimate_missing_reason(tmp_path, region, req
     with pytest.raises(FileExistsError):
         publish_monthly_dataset(peer.folder(month), peer.datasets, peer.drive, region=region)
     assert {p: checksum(p) for p in shared.iterdir()} == before
+
+
+def _interrupt_local_append(plan, extra, month, stage):
+    from shutil import copyfile, copytree
+
+    from test_target_bundle import reencode_estimate
+
+    from ai_backend.features import target_bundle, unified
+    from ai_backend.features.data_versions import checksum
+
+    folder = plan.folder(month)
+    writer = replace(plan, datasets=plan.datasets.with_name("writer"))
+    source = writer.folder(month)
+    copytree(folder, source)
+    writer.generate(month)
+    reader = replace(extra, datasets=writer.datasets)
+    original_id = reader.verify(month)
+    digest = reencode_estimate(source)
+    assert reader.verify(month) != original_id
+    assert writer.verify(month) == plan.verify(month)
+
+    # 유효하지만 해시가 다른 추정본을 설치한 뒤 명세 교체 전에 종료된 상태다.
+    copyfile(source / target_bundle.ESTIMATED, folder / target_bundle.ESTIMATED)
+    if stage == "quality":
+        updated = source / "quality.json"
+        manifest = (folder / "manifest.json").read_bytes()
+        backup = unified.quality_backup(folder, manifest, checksum(updated), local=True)
+        copyfile(folder / "quality.json", backup)
+        copyfile(updated, folder / "quality.json")
+    return digest
+
+
+@pytest.mark.parametrize("policy", ["T02", "B", "C"])
+@pytest.mark.parametrize("stage", ["recorded", "target", "quality"])
+def test_recorded_workflow_reuses_local_month(tmp_path, policy, stage, request):
+    from test_target_bundle import fixed_files, seoul_plan
+    from test_unified import identity_inputs
+
+    import ai_backend.flows.training_pipeline as pipeline
+    from ai_backend.features import target_bundle
+    from ai_backend.features.data_versions import checksum
+    from ai_backend.preprocessing.rental_status import build_rental_status
+
+    if policy == "T02":
+        plan = seoul_plan(tmp_path)
+        extra = replace(plan, include_estimated_zeros=True)
+        month, valid = "2024-01", "2024-02"
+    else:
+        base = request.getfixturevalue("monthly")
+        prior = identity_inputs(base) / "2025-05.parquet"
+        payload = prior.read_bytes()
+        prior.unlink()
+        plan = replace(base, station_identity=True, unified_revision=1)
+        extra = replace(plan, target_policy=policy)
+        month, valid = "2025-06", "2025-07"
+
+    plan.generate(month)
+    recorded = plan.verify(month)
+    folder = plan.folder(month)
+    manifest = (folder / "manifest.json").read_bytes()
+    quality = folder / "quality.json"
+    original = quality.read_bytes()
+    fixed = fixed_files([folder])
+    if policy == "T02":
+        for key in (month, valid):
+            build_rental_status(plan.drive, key)
+    else:
+        prior.write_bytes(payload)
+
+    estimated = folder / target_bundle.ESTIMATED
+    if stage != "recorded":
+        digest = _interrupt_local_append(plan, extra, month, stage)
+
+    config = _monthly_request(tmp_path, plan, month, valid)
+    job = create_workflow(tmp_path / "jobs", config)
+    pipeline.generate_month.fn(job, config, month)
+    assert job.read()["steps"][f"dataset:{month}"]["status"] == "reused"
+    assert pipeline.verify_month.fn(job, config, month) == recorded
+    assert (folder / "manifest.json").read_bytes() == manifest
+    assert quality.read_bytes() == original
+    assert fixed_files([folder]) == fixed
+
+    # 추정 정책은 보완을 계속 수행하되 다른 판본을 덮어쓰지 않는다.
+    estimate_request = _monthly_request(tmp_path, extra, month, valid)
+    next_job = create_workflow(tmp_path / "estimate", estimate_request)
+    if stage == "recorded":
+        assert not estimated.exists()
+        pipeline.generate_month.fn(next_job, estimate_request, month)
+        assert pipeline.verify_month.fn(next_job, estimate_request, month) != recorded
+    else:
+        assert checksum(estimated) == digest
+        with pytest.raises(FileExistsError, match="다른 판본"):
+            pipeline.generate_month.fn(next_job, estimate_request, month)
+        assert checksum(estimated) == digest
+    assert plan.verify(month) == recorded
+    assert fixed_files([folder]) == fixed
 
 
 def test_repair_keeps_recorded_bundle_when_estimates_become_available(tmp_path):

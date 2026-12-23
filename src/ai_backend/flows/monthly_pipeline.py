@@ -188,6 +188,10 @@ class MonthlyPipeline:
             return self.target_policy or "A"
         return "T02" if self.include_estimated_zeros else "T01"
 
+    @property
+    def _requires_estimates(self) -> bool:
+        return self.selected_policy in ("T02", "B", "C")
+
     def _target_mode(self, month: str, manifest: dict | None) -> str | None:
         """신규 월은 자동 선택하고 재개 시에는 기존 월의 정답 출처를 유지한다."""
         if self.region != DAEJEON or self.horizon.max_minutes != 120 or (self.unified_revision is None and self.target_policy not in (None, "A")):
@@ -350,7 +354,7 @@ class MonthlyPipeline:
                 raise ValueError(f"{month} 기존 학습셋에는 120분 정답이 없습니다. 새 경로에 생성하세요.")
             extra = policy_inputs(drive, inputs, "A" if self.unified_revision else self.target_policy or "A")
             paths = (*paths, *extra)
-        if self.unified_revision and self.selected_policy in ("T02", "B", "C"):
+        if self._requires_estimates:
             from ai_backend.features.bundle_generation import (
                 estimate_inputs,
                 source_records,
@@ -399,12 +403,16 @@ class MonthlyPipeline:
         month: str,
         *,
         reuse: bool = True,
+        complete_optional_estimates: bool = True,
         repair_manifest: dict | None = None,
         progress: Callable[[BuildStage], None] | None = None,
         batch_progress: BatchCallback | None = None,
         expected_catalog: str | None = None,
     ) -> tuple[int, int] | None:
-        """입력 버전이 같은 기존 월은 재사용하고, 새 월은 피처·정답 행 수를 반환한다."""
+        """입력 버전이 같은 기존 월은 재사용하고, 새 월은 피처·정답 행 수를 반환한다.
+
+        기존 월의 선택적 추정 정답은 기간 생성에서만 보완한다. 추정 정책은 항상 보완을 시도한다.
+        """
         folder = self.folder(month)
         if reuse and folder.exists():
             if not (folder / "manifest.json").is_file():
@@ -418,13 +426,18 @@ class MonthlyPipeline:
 
                     recover_local_quality(folder, manifest)
                 manifest, _ = _verification_snapshot(folder, manifest, self.selected_policy)
-            if self.unified_revision and target_bundle.is_bundle(manifest) and not manifest["target_files"][target_bundle.ESTIMATED]["ready"]:
+            if (
+                self.unified_revision
+                and (complete_optional_estimates or self._requires_estimates)
+                and target_bundle.is_bundle(manifest)
+                and not manifest["target_files"][target_bundle.ESTIMATED]["ready"]
+            ):
                 from ai_backend.features.bundle_generation import estimate_inputs
                 paths, reason = estimate_inputs(self.drive, self._inputs(month, manifest))
                 if paths:
                     self.generate(month, reuse=False, repair_manifest=manifest, expected_catalog=expected_catalog)
                     manifest = read_report(folder / "manifest.json", preserve_io=True)
-                elif self.selected_policy in ("T02", "B", "C"):
+                elif self._requires_estimates:
                     raise ValueError(f"{month} · {reason}")
             required = ("features.parquet", "manifest.json", *target_bundle.names(manifest))
             missing = [name for name in (*required, QUALITY_FILE) if not (folder / name).is_file()]
