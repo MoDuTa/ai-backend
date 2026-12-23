@@ -129,6 +129,7 @@ def advanced(args, data, mode, meter, factory, stack):
     times = []
     utilization = []
     for _ in range(args.steps):
+        meter.decision(env.current)
         start = clock()
         if mode == "08":
             samples.append(_collect(env, model, rng))

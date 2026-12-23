@@ -2,6 +2,7 @@
 
 import argparse
 import gc
+import itertools
 import json
 import os
 import re
@@ -46,6 +47,20 @@ class Meter:
         self.calls = Counter()
         self.stack = []
         self.totals = Counter()
+        self.coverage = []
+
+    def decision(self, city):
+        # step 이후의 info는 다음 관측이다. 행동을 고르기 직전의 행만 분모에 넣는다.
+        self.coverage.append(
+            {
+                "at": city.at.isoformat(),
+                "registered": len(city.active),
+                "active": int(city.active.sum()),
+                "inactive": dict(
+                    Counter(reason for reason in city.inactive_reason if reason)
+                ),
+            }
+        )
 
     @contextmanager
     def section(self, key):
@@ -60,22 +75,45 @@ class Meter:
             if self.stack:
                 self.stack[-1] += elapsed
 
+    def record_step(self, before, result):
+        after = result.balance
+        if after.total - before.total != after.net_inflow - before.net_inflow:
+            raise RuntimeError("회차별 자전거 수량 보존 불일치")
+        if result.approved_points != result.reward.seoul.approved_points:
+            raise RuntimeError("승인 원장과 보상 지급액 불일치")
+        # 소요시간 0분 운행은 대여 직후 같은 시각에 반납할 수 있다.
+        # 동시 사건의 종류를 재정렬하지 않고 실제로 처리한 순서를 센다.
+        for left, right in itertools.pairwise(result.events):
+            if left.at > right.at:
+                raise RuntimeError("시뮬레이션 사건 시각 역전")
+            if left.at == right.at:
+                key = f"same_time_{left.kind.name}_{right.kind.name}"
+                self.totals[key] += 1
+        self.totals.update(asdict(result.reward.seoul))
+        self.totals.update(
+            balanced_steps=1,
+            events=len(result.events),
+            offers=len(result.choices),
+            payments=len(result.payments),
+            approved_payments=sum(p.approved > 0 for p in result.payments),
+            assigned=len(result.new_assignments),
+            completed=len(result.completed_tasks),
+            delivered=sum(t.delivery for t in result.completed_tasks),
+            picked_up=sum(t.pickup for t in result.completed_tasks),
+        )
+
     def wrap(self, stack, obj, name, key):
         original = getattr(obj, name)
 
         def measured(*args, **kwargs):
             label = key if isinstance(key, str) else key(*args, **kwargs)
+            if name == "_execute_step":
+                before = args[0].balance
             with self.section(label):
                 result = original(*args, **kwargs)
             if name == "_execute_step":
                 with self.section("B16"):
-                    self.totals.update(asdict(result.reward.seoul))
-                    self.totals.update(
-                        events=len(result.events),
-                        offers=len(result.choices),
-                        payments=len(result.payments),
-                        completed=len(result.completed_tasks),
-                    )
+                    self.record_step(before, result)
             return result
 
         stack.enter_context(patch.object(obj, name, measured))
@@ -208,6 +246,36 @@ def run(args, data, mode, predictor, meter):
         return times
 
 
+def regression_summary(row):
+    """Gym의 정책 적용률은 지점·회차 합계로 계산한다. 반복 간 차이는 평균으로 숨기지 않는다."""
+    coverage = row["decision_coverage"]
+    totals = row["totals"]
+    if len(coverage) != row["steps"] or totals["balanced_steps"] != row["steps"]:
+        raise ValueError("관측 또는 수량 보존 검사 회차 누락")
+    active = registered = 0
+    inactive = Counter()
+    checkpoints = {}
+    for item in coverage:
+        if item["active"] + sum(item["inactive"].values()) != item["registered"]:
+            raise ValueError(f"{item['at']} 정책 적용·제외 건수 불일치")
+        active += item["active"]
+        registered += item["registered"]
+        inactive.update(item["inactive"])
+        slot = item["at"][11:16]
+        if slot in {"00:00", "00:10", "00:30", "01:00"}:
+            checkpoints[slot] = item
+    return {
+        "repeat": row["repeat"],
+        "active": active,
+        "registered": registered,
+        "active_pct": 100 * active / registered if registered else None,
+        "inactive": inactive,
+        "checkpoints": checkpoints,
+        "routing_calls": sum(row["calls"].get(k, 0) for k in ("B12", "B13")),
+        "totals": totals,
+    }
+
+
 def summarize(out, mode):
     """워밍업을 제외한다. 분위수는 회차별 분위수의 평균이 아닌 전체 단계에서 계산한다."""
     rows = [
@@ -227,7 +295,7 @@ def summarize(out, mode):
     steps = np.concatenate([row["step_s"] for row in rows])
     wall = float(np.mean([row["wall_s"] for row in rows]))
     update = float(np.mean([row["seconds"].get("B17", 0) for row in rows]))
-    return {
+    summary = {
         "repeats": len(rows),
         "wall_mean_s": wall,
         "update_mean_s": update,
@@ -241,6 +309,12 @@ def summarize(out, mode):
         if rows[0]["steps"] == 144
         else None,
     }
+    # P30 원본에는 관측별 기록이 없다. 미측정과 적용률 0%를 구분한다.
+    if mode in ("07", "08") and any("decision_coverage" in row for row in rows):
+        if not all("decision_coverage" in row for row in rows):
+            raise ValueError("정책 적용률 계측 전후의 반복 결과가 섞였습니다.")
+        summary["regression"] = [regression_summary(row) for row in rows]
+    return summary
 
 
 def main():
@@ -336,6 +410,7 @@ def main():
                 seconds=meter.times,
                 calls=meter.calls,
                 totals=meter.totals,
+                decision_coverage=meter.coverage,
             )
             with (
                 meter.section("log_io"),
