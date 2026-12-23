@@ -25,6 +25,11 @@ def check_purpose(purpose: str) -> None:
         )
 
 
+def state_width_for(purpose: str) -> int:
+    check_purpose(purpose)
+    return 77 if purpose == "main" else 56
+
+
 def predictor_hash(predictor: str) -> str:
     """모델 C 식별자에는 예측 설정과 실제 타깃별 모델 체크섬이 이미 들어 있다."""
     if not isinstance(predictor, str) or not predictor.strip():
@@ -70,10 +75,14 @@ def execution_version(region: str, purpose: str, predictor: str, kind: str) -> d
     return {
         **result,
         "policy_version": "shared-mlp-v2",
-        "observation_schema_version": OBSERVATION_VERSION,
+        "observation_schema_version": "station-center-77-v1"
+        if purpose == "main"
+        else OBSERVATION_VERSION,
         "action_schema_version": ACTION_VERSION,
         "mask_version": MASK_VERSION,
-        "normalization_version": NORMALIZATION_VERSION,
+        "normalization_version": "training-log-valid-77-v1"
+        if purpose == "main"
+        else NORMALIZATION_VERSION,
         "mileage_amount_options": list(dict.fromkeys(row[0] for row in table)),
         "truck_intervention_options": list(dict.fromkeys(row[-1] for row in table)),
         "action_table_sha256": sha256(

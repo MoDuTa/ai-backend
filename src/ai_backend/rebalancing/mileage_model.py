@@ -12,13 +12,11 @@ from .contracts import PolicyInput, StationAction
 from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
-    COLUMNS,
     STATION_COLUMNS,
-    TRANSFORMS,
-    VALIDITY,
     CityObservation,
     SlotLayout,
     encode_observation,
+    state_schema,
 )
 
 WIDTH = len(STATION_COLUMNS) + len(CENTER_COLUMNS)
@@ -56,40 +54,70 @@ class StationPolicy(nn.Module):
 
     space: ActionSpace
 
-    def __init__(self, layout: SlotLayout, holidays: Collection[date] = ()):
+    def __init__(
+        self,
+        layout: SlotLayout,
+        holidays: Collection[date] = (),
+        *,
+        state_width: int = WIDTH,
+    ):
         super().__init__()
         self.layout = layout
+        self.width = state_width
+        self.columns, self.transforms, validity = state_schema(state_width)
         self.holidays = frozenset(holidays)
         # 학습일에서 얻은 통계를 추론 때도 같은 가중치와 함께 사용한다.
-        self.register_buffer("mean", torch.zeros(WIDTH))
-        self.register_buffer("scale", torch.ones(WIDTH))
+        self.register_buffer("mean", torch.zeros(self.width))
+        self.register_buffer("scale", torch.ones(self.width))
         self.register_buffer("reward_scale", torch.ones(()))
-        self.register_buffer("valid_count", torch.zeros(WIDTH, dtype=torch.long))
+        self.register_buffer("valid_count", torch.zeros(self.width, dtype=torch.long))
         # 열 계약에서 다시 만드는 색인이다. 체크포인트의 가중치로 덮어쓰지 않는다.
         self.register_buffer(
             "_valid_index",
-            torch.tensor([COLUMNS.index(c) for c in VALIDITY]),
+            torch.tensor([self.columns.index(c) for c in validity]),
             persistent=False,
         )
         self.register_buffer(
-            "_log", torch.tensor([t == "log1p_z" for t in TRANSFORMS]), persistent=False
+            "_log",
+            torch.tensor([t == "log1p_z" for t in self.transforms]),
+            persistent=False,
         )
         self.register_buffer(
-            "_raw", torch.tensor([t == "raw" for t in TRANSFORMS]), persistent=False
+            "_raw",
+            torch.tensor([t == "raw" for t in self.transforms]),
+            persistent=False,
         )
-        self.encoder = nn.Sequential(nn.Linear(WIDTH, 128), nn.Tanh())
+        self.encoder = nn.Sequential(nn.Linear(self.width, 128), nn.Tanh())
         self.actor = nn.Sequential(
             nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, self.space.width)
         )
         self.critic = nn.Sequential(
-            nn.Linear(WIDTH, 128),
+            nn.Linear(self.width, 128),
             nn.Tanh(),
             nn.Linear(128, 128),
             nn.Tanh(),
             nn.Linear(128, 1),
         )
 
+    def check_training_coverage(self) -> None:
+        """학습 표본이 없는 열을 임의 통계로 본 실험에 배포하지 않는다."""
+        if self.width == 77:
+            missing = [
+                name
+                for name, count in zip(
+                    self.columns, self.valid_count.tolist(), strict=True
+                )
+                if not count
+            ]
+            if missing:
+                raise ValueError(
+                    "77열 본 학습에서 유효 표본이 없는 열입니다. 입력 보완 또는 새 관측 판본이 필요합니다: "
+                    + ", ".join(missing)
+                )
+
     def active_rows(self, city: CityObservation) -> ActiveRows:
+        if city.width != self.width:
+            raise ValueError("관측 열과 정책 입력 판본이 다릅니다.")
         return ActiveRows.from_city(city, self.space, device=self.mean.device)
 
     def transform(self, features: Tensor) -> tuple[Tensor, Tensor]:
@@ -127,12 +155,14 @@ class StationPolicy(nn.Module):
         pooled = (
             self.normalize(features).mean(0)
             if len(features)
-            else self.mean.new_zeros(WIDTH)
+            else self.mean.new_zeros(self.width)
         )
         return self.critic(pooled).squeeze(-1)
 
     @torch.no_grad()
     def predict(self, city: CityObservation) -> np.ndarray:
+        if city.width != self.width:
+            raise ValueError("관측 열과 정책 입력 판본이 다릅니다.")
         if city.layout != self.layout:
             raise ValueError("모델의 대여소·센터 슬롯이 다릅니다.")
         actions = np.zeros(len(city.active), dtype=np.int64)
@@ -146,7 +176,11 @@ class StationPolicy(nn.Module):
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
         """표본 추출 없이 학습과 동일한 행동 제한으로 지점별 결정을 확정한다."""
         city = encode_observation(
-            observation, layout=self.layout, holidays=self.holidays, inference=True
+            observation,
+            layout=self.layout,
+            holidays=self.holidays,
+            inference=True,
+            state_width=self.width,
         )
         return self.space.decode(city, self.predict(city))
 

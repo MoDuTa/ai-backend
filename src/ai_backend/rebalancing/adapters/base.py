@@ -69,6 +69,7 @@ class CityDay:
             return_limit=self.return_limit,
             return_options=options,
             offer_options=offers,
+            missing_locations=self.initial.by_station.keys() - self.locations.keys(),
             response=replace(response, region=self.region),
             **components,
         )

@@ -3,6 +3,7 @@
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import cache
 from math import cos, sin, tau
 
 import numpy as np
@@ -10,6 +11,7 @@ import numpy as np
 from .contracts import NetworkSnapshot, PolicyInput, StationState
 from .contracts.state import _identifier
 from .fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
+from .neighborhood import aggregate, valid_range
 
 RECENT_COLUMNS = tuple(
     f"recent_{direction}_{minutes}m"
@@ -133,6 +135,97 @@ TRANSFORMS = tuple(
 VALIDITY = tuple(VALID_IF.get(c, "policy_supported") for c in COLUMNS)
 
 
+# state.md의 77열. 공통 열은 연결 검증과 같은 원값·변환을 사용한다.
+WINDOW_COLUMNS = (
+    "rental_10m",
+    "return_10m",
+    "rental_30m",
+    "return_30m",
+    "rental_60m",
+    "return_60m",
+    "recent_net_flow",
+    "recent_valid_10m",
+    "recent_valid_30m",
+    "recent_valid_60m",
+)
+NEIGHBOR_COLUMNS = (
+    "nearby_station_count",
+    "nearest_station_distance",
+    "nearby_rental_count",
+    "nearby_return_count",
+    "nearby_inventory_ratio",
+    "nearby_shortage",
+    "nearby_surplus",
+    "nearby_empty_count",
+    "nearby_predicted_rental",
+    "nearby_predicted_return",
+    "reverse_predicted_rental",
+    "reverse_predicted_return",
+    "nearby_known_count",
+    "nearby_range_count",
+    "nearby_forecast_count",
+    "reverse_forecast_count",
+    "nearby_distance_valid",
+)
+SUPPLY_COLUMNS = ("center_shortage", "center_surplus", "center_coverage")
+MAIN_COLUMNS = (
+    *STATION_COLUMNS[2:5],
+    *STATION_COLUMNS[7:15],
+    *STATION_COLUMNS[20:36],
+    *WINDOW_COLUMNS,
+    *NEIGHBOR_COLUMNS,
+    *STATION_COLUMNS[36:],
+    *CENTER_COLUMNS[:7],
+    *SUPPLY_COLUMNS,
+    *CENTER_COLUMNS[7:],
+)
+MAIN_LOG = (
+    *LOG_COLUMNS,
+    *WINDOW_COLUMNS[:6],
+    "nearby_station_count",
+    "nearby_shortage",
+    "nearby_surplus",
+    *NEIGHBOR_COLUMNS[8:12],
+    "reverse_forecast_count",
+    *SUPPLY_COLUMNS[:2],
+)
+MAIN_RAW = (*RAW_COLUMNS, *WINDOW_COLUMNS[-3:], "nearby_distance_valid")
+MAIN_VALID_IF = {
+    **VALID_IF,
+    **{name: WINDOW_COLUMNS[7 + i // 2] for i, name in enumerate(WINDOW_COLUMNS[:6])},
+    "recent_net_flow": "recent_valid_30m",
+    "nearest_station_distance": "nearby_distance_valid",
+    "nearby_inventory_ratio": "nearby_known_count",
+    "nearby_shortage": "nearby_range_count",
+    "nearby_surplus": "nearby_range_count",
+    "nearby_empty_count": "nearby_known_count",
+    "nearby_predicted_rental": "nearby_forecast_count",
+    "nearby_predicted_return": "nearby_forecast_count",
+    "reverse_predicted_rental": "reverse_forecast_count",
+    "reverse_predicted_return": "reverse_forecast_count",
+}
+
+
+@cache
+def state_schema(width: int):
+    if type(width) is not int:
+        raise ValueError("관측 열 수는 정수여야 합니다.")
+    if width == len(COLUMNS):
+        return COLUMNS, TRANSFORMS, VALIDITY
+    if width != len(MAIN_COLUMNS):
+        raise ValueError("관측은 연결용 56열 또는 본 학습용 77열이어야 합니다.")
+    transforms = tuple(
+        "log1p_z" if c in MAIN_LOG else "raw" if c in MAIN_RAW else "z"
+        for c in MAIN_COLUMNS
+    )
+    # 활성 행의 거치대 수는 항상 양수다. 첫 열인 재고가 0이어도 유효하다.
+    return (
+        MAIN_COLUMNS,
+        transforms,
+        tuple(MAIN_VALID_IF.get(c, "capacity") for c in MAIN_COLUMNS),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class SlotLayout:
     """공유 가중치의 출력 위치를 고정한다. ID 자체는 학습 열에 넣지 않는다."""
@@ -174,8 +267,18 @@ class CityObservation:
     # 고정 슬롯의 결측과 실제 0대를 구분한다. 비활성 행은 배차에도 전달하지 않는다.
     inactive_reason: tuple[str | None, ...]
 
+    training_rows: np.ndarray | None = None
+
+    @property
+    def width(self) -> int:
+        return (
+            len(COLUMNS) if self.training_rows is None else self.training_rows.shape[1]
+        )
+
     def joined(self) -> np.ndarray:
         """센터가 없는 -1 인덱스로 마지막 센터를 잘못 읽지 않는다."""
+        if self.training_rows is not None:
+            return self.training_rows.copy()
         rows = np.zeros(
             (len(self.stations), len(STATION_COLUMNS) + len(CENTER_COLUMNS)),
             dtype=np.float32,
@@ -289,14 +392,7 @@ def inactive_reason(
         return "missing_center"
     if key not in obs.forecasts or key not in obs.projections:
         return "missing_forecast"
-    plan = obs.range_plans.get(key)
-    if plan and (
-        plan.calculated_at > obs.snapshot.at
-        or plan.expires_at is not None
-        and plan.expires_at <= obs.snapshot.at
-    ):
-        return "missing_range"
-    if key not in obs.ranges:
+    if not valid_range(obs, key):
         return "missing_range"
     if not obs.complete_routes and (
         station.pending_delivery is None or station.pending_pickup is None
@@ -305,14 +401,43 @@ def inactive_reason(
     return None
 
 
+def _training_rows(
+    observation, layout, stations, centers, center_index, active, recent, windows
+):
+    nearby, supply = aggregate(observation, layout.station_ids, layout.center_ids)
+    counts = np.where(windows.repeat(2, axis=1), recent, 0)
+    net = (counts[:, 3] - counts[:, 2]) / np.maximum(stations[:, 3], 1)
+    center_rows = np.column_stack((centers[:, :7], supply, centers[:, 7:]))
+    rows = np.zeros((len(active), len(MAIN_COLUMNS)), dtype=np.float32)
+    rows[active, :61] = np.column_stack(
+        (
+            stations[:, 2:5],
+            stations[:, 7:15],
+            stations[:, 20:36],
+            counts,
+            net,
+            windows,
+            nearby,
+            stations[:, 36:],
+        )
+    )[active]
+    rows[active, 61:] = center_rows[center_index[active]]
+    if not np.isfinite(rows).all():
+        raise ValueError("본 학습 관측에 유한하지 않은 값이 있습니다.")
+    rows.setflags(write=False)
+    return rows
+
+
 def encode_observation(
     observation: PolicyInput,
     *,
     layout: SlotLayout | None = None,
     inference: bool = False,
+    state_width: int = 56,
     holidays: Collection[date] = (),
 ) -> CityObservation:
     """모든 지점은 한 스냅샷을 사용한다. 학습 묶음에서는 날짜 합집합을 layout으로 넘긴다."""
+    state_schema(state_width)
     snapshot = observation.snapshot
     at = snapshot.at
     layout = layout or SlotLayout.union([snapshot])
@@ -401,4 +526,16 @@ def encode_observation(
         valid,
         windows,
         tuple(reasons),
+        _training_rows(
+            observation,
+            layout,
+            stations,
+            centers,
+            center_index,
+            active,
+            recent,
+            windows,
+        )
+        if state_width == 77
+        else None,
     )

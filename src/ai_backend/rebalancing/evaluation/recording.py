@@ -43,6 +43,18 @@ def _event_version(current, recorded):
     if not isinstance(recorded, dict):
         return current
     environment = recorded.get("environment_version")
+    if (
+        environment == "city-day-v10"
+        and current.get("purpose") == "main"
+        and current["policy"] in ("E", "F")
+        and recorded.get("observation_schema_version") == "station-center-56-v4"
+    ):
+        # 개편 16에서 저장한 본 실험 사건도 그대로 재생한다. 학습·추론에는 사용하지 않는다.
+        return {
+            **current,
+            "observation_schema_version": "station-center-56-v4",
+            "normalization_version": "training-log-valid-v4",
+        }
     if environment in (
         "city-day-v5",
         "city-day-v6",

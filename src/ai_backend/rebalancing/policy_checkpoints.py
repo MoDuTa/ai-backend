@@ -26,6 +26,7 @@ from .version import (
     check_checkpoint,
     check_purpose,
     execution_version,
+    state_width_for,
 )
 from .version import code_hash as _code_hash
 
@@ -99,6 +100,7 @@ def _read(
 
 def _restore_policy(model: StationPolicy, manifest: dict, state: dict) -> None:
     model.load_state_dict(state, strict=True)
+    model.check_training_coverage()
     if (
         (model.scale <= 0).any()
         or (model.valid_count < 0).any()
@@ -146,11 +148,14 @@ def load_recorded_policy(
         env.check_policy(policy)
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     space = ActionSpace(policy["policy"])
-    if policy_spec(layout, space) != policy:
+    width = state_width_for(spec["purpose"])
+    if policy_spec(layout, space, width) != policy:
         raise ValueError("저장된 관측 열 또는 행동 형식이 현재 정책과 다릅니다.")
     model_type = MileageModel if space is ActionSpace.MILEAGE else JointModel
     with torch.random.fork_rng(devices=[]):
-        model = model_type(layout, [date.fromisoformat(d) for d in spec["holidays"]])
+        model = model_type(
+            layout, [date.fromisoformat(d) for d in spec["holidays"]], state_width=width
+        )
     _restore_policy(model, manifest, state)
     return model.to(resolve_device(device)).eval(), manifest
 
@@ -173,6 +178,10 @@ class CheckpointRun:
     def prepare(self, env: RebalancingEnv, settings, seed: int, resume: bool) -> dict:
         if not resume and _latest(get_region(self.region).run_path(self.run_id)):
             raise FileExistsError("기존 실행입니다. 재개하거나 새 ID를 사용하세요.")
+        if env.state_width != state_width_for(self.purpose):
+            raise ValueError(
+                "체크포인트 용도와 관측 열이 다릅니다. 개발은 56열, 본 학습은 77열입니다."
+            )
         assumptions = get_region(self.region).assumptions
         spec = {
             **asdict(self),

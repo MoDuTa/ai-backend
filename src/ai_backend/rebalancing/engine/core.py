@@ -24,7 +24,13 @@ from ..contracts import (
 )
 from ..contracts.state import PendingWork, check_lead
 from .balance import BikeBalance, ConservationError, Fleet
-from .citizens import CitizenChoice, CitizenResponse, Opportunity, ReturnOption
+from .citizens import (
+    CitizenChoice,
+    CitizenResponse,
+    OfferNetwork,
+    Opportunity,
+    ReturnOption,
+)
 from .cutoff import LEAD, CutoffWindow, Opening
 from .dispatch_history import DispatchHistory
 from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
@@ -132,6 +138,7 @@ class SimulationEngine:
         external_stations: Iterable[str] = (),
         return_options: Mapping[str, Iterable[ReturnOption]] | None = None,
         offer_options: Mapping[str, Iterable[ReturnOption]] | None = None,
+        missing_locations: Iterable[str] = (),
         response: CitizenResponse | None = None,
         mileage_limits: MileageLimits | None = None,
         mileage_opening: MileageState | None = None,
@@ -229,6 +236,9 @@ class SimulationEngine:
             return_options or {},
             response,
             offer_options,
+        )
+        self._offer_network = OfferNetwork(
+            self._fleet.offer_options, self.return_limit, frozenset(missing_locations)
         )
         self._balance = self._fleet.measure(initial)
         self._snapshot = initial
@@ -433,6 +443,7 @@ class SimulationEngine:
                 forecasts,
                 full_plan=full_plan,
                 region=self._region,
+                offer_network=self._offer_network,
                 dispatch_open=self._vehicles.dispatch_open(at)
                 if self._vehicles
                 else None,

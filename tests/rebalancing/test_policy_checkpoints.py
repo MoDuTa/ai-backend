@@ -18,7 +18,7 @@ from ai_backend.rebalancing.contracts import (
     StationState,
     Usage,
 )
-from ai_backend.rebalancing.engine import SimulationEngine, Trip
+from ai_backend.rebalancing.engine import ReturnOption, SimulationEngine, Trip
 from ai_backend.rebalancing.joint_policy import ActionSpace
 from ai_backend.rebalancing.observations import SlotLayout
 from ai_backend.rebalancing.predictors import FixedDemandPredictor
@@ -55,6 +55,7 @@ def environment(
     *,
     center="C",
     limit=4,
+    state_width=56,
     holidays=(DAY,),
     rider=None,
     history=None,
@@ -77,6 +78,20 @@ def environment(
         snapshot = NetworkSnapshot(
             at, (station, other), tuple(CenterState(i, 0, 0, 0, 0) for i in ("C", "D"))
         )
+        offers = None
+        if state_width == 77:
+            # 본 학습의 모든 선택 열에 적어도 하나의 관측 근거가 있어야 한다.
+            offers = {"A": (ReturnOption.from_meters("B", 100),)}
+            snapshot = replace(
+                snapshot,
+                stations=(
+                    replace(
+                        station, next_eta=at + timedelta(minutes=5), pending_delivery=1
+                    ),
+                    other,
+                ),
+                centers=(CenterState("C", 1, 1, 0, 2), CenterState("D", 0, 0, 0, 0)),
+            )
         fleet = None
         if routed:
             from ai_backend.rebalancing.fieldops.routing import RoutingSettings, Truck
@@ -103,6 +118,7 @@ def environment(
             snapshot,
             [Trip("t", at, at + timedelta(minutes=5), "A", "B")],
             vehicles=fleet,
+            offer_options=offers,
             mileage_seed=seed,
             rider_ids={"t": rider} if rider is not None else None,
             predictor=predictor
@@ -118,6 +134,7 @@ def environment(
         build,
         space=space,
         max_steps=limit,
+        state_width=state_width,
         holidays=holidays,
     )
 
@@ -281,11 +298,47 @@ def test_changed_training_inputs_rejected(run):
             train_mileage(environment(), resume=True, **{**args, **change})
 
 
+@pytest.mark.parametrize(
+    "space,train",
+    [(ActionSpace.MILEAGE, train_mileage), (ActionSpace.JOINT, train_joint)],
+)
+def test_main_state_checkpoint_preserves_input_statistics_and_actions(
+    run, space, train
+):
+    from ai_backend.rebalancing.evaluation.recording import _event_version
+    from ai_backend.rebalancing.observations import MAIN_COLUMNS
+    from ai_backend.rebalancing.policy_checkpoints import load_recorded_policy
+
+    main = replace(run, purpose="main")
+    env = environment(space, state_width=77)
+    model, _ = train(env, checkpoint=main, steps=3, settings=SETTINGS)
+    restored, record = load_recorded_policy(run.run_id, purpose="main", env=env)
+    spec = record["spec"]
+    assert spec["policy"]["columns"] == list(MAIN_COLUMNS)
+    assert spec["execution"]["observation_schema_version"] == "station-center-77-v1"
+    for key in ("mean", "scale", "valid_count"):
+        assert torch.equal(getattr(model, key), getattr(restored, key))
+    obs = env._make_engine(DAY, 0).observe()
+    assert model.decide(obs) == restored.decide(obs)
+    with pytest.raises(ValueError, match="관측 열"):
+        load_policy(run.run_id, purpose="main", env=environment(space))
+    legacy = dict(
+        spec["execution"],
+        observation_schema_version="station-center-56-v4",
+        normalization_version="training-log-valid-v4",
+    )
+    assert _event_version(spec["execution"], legacy) == legacy
+
+
 def test_purpose_is_explicit_for_inference_resume_and_catalog(run):
     from ai_backend.ui.rl_runs import read_latest
 
     main = replace(run, purpose="main")
-    train_mileage(environment(), checkpoint=main, steps=3, settings=SETTINGS)
+    with pytest.raises(ValueError, match="관측 열"):
+        train_mileage(environment(), checkpoint=main, steps=3, settings=SETTINGS)
+    train_mileage(
+        environment(state_width=77), checkpoint=main, steps=3, settings=SETTINGS
+    )
     assert read_latest(ROOT.resolve()).spec["purpose"] == "main"
     assert not load_policy(run.run_id, purpose="main").training
     with pytest.raises(ValueError, match="용도"):
@@ -295,7 +348,11 @@ def test_purpose_is_explicit_for_inference_resume_and_catalog(run):
             environment(), checkpoint=run, resume=True, steps=6, settings=SETTINGS
         )
     train_mileage(
-        environment(), checkpoint=main, resume=True, steps=6, settings=SETTINGS
+        environment(state_width=77),
+        checkpoint=main,
+        resume=True,
+        steps=6,
+        settings=SETTINGS,
     )
     with pytest.raises(ValueError, match="용도"):
         replace(run, purpose="unknown")

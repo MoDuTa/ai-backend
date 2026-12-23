@@ -6,6 +6,10 @@ from datetime import datetime
 from enum import Enum, StrEnum
 from math import isfinite
 from types import MappingProxyType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..engine.citizens import OfferNetwork
 
 from .state import NetworkSnapshot, _count, _identifier
 
@@ -121,6 +125,7 @@ class PolicyInput:
     region: str = "seoul"
     # 실제 모의 배차기가 있으면 해당 근무표를 우선한다. 그 외는 지역 공통표를 적용한다.
     dispatch_open: bool | None = None
+    offer_network: "OfferNetwork | None" = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         _count(self.safety_stock)

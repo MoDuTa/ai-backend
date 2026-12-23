@@ -371,7 +371,9 @@ def test_seoul_app_matches_policy_to_loaded_predictor(
         spec["predictor_version"] = trained
     record = {"spec": spec, "steps": 10, "sha256": {"policy.pt": "policy"}}
     monkeypatch.setattr(
-        policy_checkpoints, "load_recorded_policy", lambda run: (model, record)
+        policy_checkpoints,
+        "load_recorded_policy",
+        lambda run, *, purpose: (model, record),
     )
     points = pd.DataFrame({"latitude": [37.5], "longitude": [127.0]}, index=["101"])
     monkeypatch.setattr(adapter, "_basis", lambda *args: ("2025-07", points))

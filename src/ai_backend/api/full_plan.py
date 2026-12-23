@@ -16,6 +16,7 @@ from ai_backend.rebalancing.contracts import (
     PolicyInput,
 )
 from ai_backend.rebalancing.engine import EventKind
+from ai_backend.rebalancing.engine.citizens import OfferNetwork
 from ai_backend.rebalancing.engine.inventory import InventoryPlanner
 from ai_backend.rebalancing.engine.mileage import policy_points
 from ai_backend.rebalancing.fieldops.goals import policy_goals
@@ -32,6 +33,7 @@ class JointPolicy:
     # 검증된 대여소와 담당 센터의 쌍. 학습 슬롯만으로 운영 적용을 허용하지 않는다.
     validated_centers: Mapping[str, str]
     neighbors: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    offer_network: OfferNetwork | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,7 @@ def _policy_view(obs: PolicyInput, policy: JointPolicy) -> PolicyInput:
         snapshot.at,
         stations,
         tuple(c for c in snapshot.centers if c.center_id in centers),
+        lead_minutes=snapshot.lead_minutes,
     )
 
     def select(values):
@@ -86,6 +89,7 @@ def _policy_view(obs: PolicyInput, policy: JointPolicy) -> PolicyInput:
     return replace(
         obs,
         snapshot=subset,
+        offer_network=policy.offer_network,
         range_plans=select(obs.range_plans),
         forecasts=select(obs.forecasts),
         ranges=eligible,
@@ -101,7 +105,16 @@ def _joint_decision(obs, policy):
     if not view.ranges:
         return PolicyDecision(view, {})
     # 마일리지와 목표를 함께 제공한다. 현황이 미수신된 센터에는 NONE도 만들지 않는다.
-    actions = policy.model.decide(view)
+    # 본 학습 관측에는 배차 정보 누락으로 행동을 보류한 지점의 유효 재고 범위도 포함한다.
+    inputs = view
+    if getattr(policy.model, "width", None) == 77:
+        inputs = replace(
+            view,
+            ranges={
+                k: v for k, v in obs.ranges.items() if k in view.snapshot.by_station
+            },
+        )
+    actions = policy.model.decide(inputs)
     decision = PolicyDecision(view, actions)
     for key, action in decision.actions.items():
         if key not in view.ranges or action.intervention is None:

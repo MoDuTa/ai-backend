@@ -370,6 +370,13 @@ def main():
     )
     parser.add_argument("--day", type=date.fromisoformat, default=date(2025, 7, 2))
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--state-width",
+        type=int,
+        choices=(56, 77),
+        default=56,
+        help="07·08 정책 입력 열 수",
+    )
     parser.add_argument("--lead-minutes", type=int, choices=(0, 2), default=0)
     parser.add_argument(
         "--device", choices=["cpu", "cuda"], default="cpu", help="08 PPO 장치"
@@ -419,6 +426,7 @@ def main():
         "cpu": os.getenv("PROCESSOR_IDENTIFIER"),
         "cores": os.cpu_count(),
         "ppo_device": args.device,
+        "state_width": args.state_width,
     }
     for mode in args.modes:
         mode_meta = meta.copy()

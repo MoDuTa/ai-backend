@@ -11,8 +11,7 @@ from torch import Tensor
 from .engine import RewardTerms
 from .fieldops.workload import TruckWork
 from .gym_env import RebalancingEnv
-from .mileage_model import WIDTH, ActiveRows, JointModel, MileageModel, StationPolicy
-from .observations import TRANSFORMS
+from .mileage_model import ActiveRows, JointModel, MileageModel, StationPolicy
 from .policy_checkpoints import CheckpointRun
 from .training_device import resolve_device
 
@@ -71,9 +70,9 @@ class _Step:
 @torch.no_grad()
 def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
     """지급 없는 학습일만 한 번 돌며 통계를 고정한다. 비활성 슬롯과 평가일은 제외한다."""
-    sums = np.zeros(WIDTH, dtype=np.float64)
+    sums = np.zeros(model.width, dtype=np.float64)
     squares = np.zeros_like(sums)
-    count = np.zeros(WIDTH, dtype=np.int64)
+    count = np.zeros(model.width, dtype=np.int64)
     steps = 0
     reward_squares = 0.0
     zeros = np.zeros(len(env.layout.station_ids), dtype=np.int64)
@@ -96,7 +95,7 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
     denominator = np.maximum(count, 1)
     mean = sums / denominator
     std = np.sqrt(np.maximum(squares / denominator - mean**2, 0))
-    raw = np.array([t == "raw" for t in TRANSFORMS])
+    raw = np.array([t == "raw" for t in model.transforms])
     mean[raw] = 0
     std[raw] = 1
     model.valid_count.copy_(torch.from_numpy(count))
@@ -137,7 +136,8 @@ def _collect(
     boundary = 0.0 if done else None
     if truncated:
         # 조기 중단 직후 환경은 초기화를 요구한다. 반환된 관측에서 운영 행만 읽는다.
-        active = obs[:, 0] == 1
+        # 두 판본 모두 활성 행만 양수 거치대 수를 갖는다. 77열의 첫 열은 재고다.
+        active = obs[:, model.columns.index("capacity")] > 0
         # 같은 날짜 안에서는 담당 센터가 고정된다. 다음 관측의 활성 지점만 남긴다.
         boundary = model.value(
             torch.from_numpy(obs[active]).to(rows.features.device),
@@ -309,7 +309,9 @@ def _train[T: StationPolicy](
     rng = torch.Generator().manual_seed(seed)
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)
-        model = model_type(env.layout, env.holidays).to(device)
+        model = model_type(env.layout, env.holidays, state_width=env.state_width).to(
+            device
+        )
     optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate)
     reports: list[Update] = []
     prefix = [] if checkpoint else None
@@ -331,6 +333,7 @@ def _train[T: StationPolicy](
             )
     else:
         _calibrate(env, model, seed)
+        model.check_training_coverage()
         env.reset(seed=seed)
     remaining = steps - sum(report.steps for report in reports)
     has_actions = any(sum(row.actions) for row in reports)

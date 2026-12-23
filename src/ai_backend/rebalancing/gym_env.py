@@ -16,27 +16,29 @@ from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
     STATION_COLUMNS,
-    TRANSFORMS,
-    VALIDITY,
     CityObservation,
     SlotLayout,
     encode_observation,
+    state_schema,
 )
 
 DAY_STEPS = timedelta(days=1) // STEP
 
 
-def policy_spec(layout: SlotLayout, space: ActionSpace) -> dict:
+def policy_spec(layout: SlotLayout, space: ActionSpace, state_width: int = 56) -> dict:
     """저장 시점과 추론 시점에 같은 입출력 계약을 사용한다."""
+    columns, transforms, validity = state_schema(state_width)
     return {
-        "version": 3,
-        "transforms": list(TRANSFORMS),
-        "valid_if": list(VALIDITY),
+        "version": 3 if state_width == 56 else 4,
+        "transforms": list(transforms),
+        "valid_if": list(validity),
         "policy": space.value,
         "actions_per_station": space.width,
         "station_ids": list(layout.station_ids),
         "center_ids": list(layout.center_ids),
-        "columns": [*STATION_COLUMNS, *CENTER_COLUMNS],
+        "columns": [*STATION_COLUMNS, *CENTER_COLUMNS]
+        if state_width == 56
+        else list(columns),
     }
 
 
@@ -52,6 +54,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         space: ActionSpace = ActionSpace.JOINT,
         holidays: Collection[date] = (),
         max_steps: int = DAY_STEPS,
+        state_width: int = 56,
         experiment: Experiment = DEFAULT_EXPERIMENT,
     ):
         super().__init__()
@@ -72,17 +75,18 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self._engine: SimulationEngine | None = None
         self.last_monthly_remaining: int | None = None
         n = len(layout.station_ids)
-        width = len(STATION_COLUMNS) + len(CENTER_COLUMNS)
+        state_schema(state_width)
+        self.state_width = state_width
         # 재고 전망은 음수이거나 수용량을 초과할 수 있다. 관측기는 비유한 값을 거부한다.
         limit = np.finfo(np.float32).max
         self.observation_space = gym.spaces.Box(
-            -limit, limit, (n, width), dtype=np.float32
+            -limit, limit, (n, state_width), dtype=np.float32
         )
         self.action_space = gym.spaces.MultiDiscrete(np.full(n, self.space.width))
 
     def policy_spec(self) -> dict:
         """고정 크기 정책을 로드하기 전 비교할 JSON 호환 입출력 명세."""
-        return policy_spec(self.layout, self.space)
+        return policy_spec(self.layout, self.space, self.state_width)
 
     def training_inputs(self) -> dict:
         """날짜별 초기 상태를 같은 시드로 비교한다. 실제 학습용 난수는 소비하지 않는다."""
@@ -113,7 +117,10 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def _observe(self, engine: SimulationEngine) -> CityObservation:
         return encode_observation(
-            engine.observe(), layout=self.layout, holidays=self.holidays
+            engine.observe(),
+            layout=self.layout,
+            holidays=self.holidays,
+            state_width=self.state_width,
         )
 
     def _info(self, city: CityObservation | None, blocked: int) -> dict:

@@ -1,15 +1,16 @@
 """시민의 대여·반납 제안과 이동. 실제 지급은 거래가 성공한 시점에 따로 판단한다."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from hashlib import blake2b
 from math import exp, isfinite
+from types import MappingProxyType
 
 from ..contracts import StationAction
 from .events import EventKind, Trip
 from .mileage import policy_points
-from .network import Interval
+from .network import Interval, ReturnLimit
 
 SECONDS_PER_METER = 0.75  # 100m에 1.25분
 RADIUS_M = 300
@@ -17,6 +18,25 @@ MAX_OPTIONS = 3
 BIKE_SECONDS_PER_METER = 3.6 / 15
 # 화면과 저장 설정은 기존 절편 키를 유지한다. R0은 절편을 사용하지 않는다.
 PROFILES = {None: ("R0", 0.0), -2.5: ("R1", 0.1), -1.5: ("R2", 0.3), -0.5: ("R3", 0.5)}
+
+
+@dataclass(frozen=True, slots=True)
+class OfferNetwork:
+    """한 기준판의 시민 제안 후보를 정책에서도 공유한다. 재고와 운영 여부는 회차별로 읽는다."""
+
+    # 매 회차 전체 간선을 해싱하지 않는다. 캐시 적중 여부는 실제 후보와 거리까지 비교한다.
+    options: Mapping[str, tuple["ReturnOption", ...]] = field(hash=False)
+    limit: ReturnLimit
+    missing_locations: frozenset[str] = frozenset()
+
+    def __post_init__(self):
+        object.__setattr__(
+            self,
+            "options",
+            MappingProxyType({k: tuple(v) for k, v in self.options.items()}),
+        )
+        object.__setattr__(self, "missing_locations", frozenset(self.missing_locations))
+        object.__setattr__(self, "limit", ReturnLimit(self.limit))
 
 
 @dataclass(frozen=True, slots=True)

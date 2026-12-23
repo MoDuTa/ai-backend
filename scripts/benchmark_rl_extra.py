@@ -89,6 +89,7 @@ def advanced(args, data, mode, meter, factory, stack):
         layout,
         lambda day, _: factory(day, args.seed),
         experiment=Experiment(lead_minutes=args.lead_minutes),
+        state_width=getattr(args, "state_width", 56),
     )
     stack.callback(env.close)
     fixed_id = ActionSpace.JOINT.action_id(
@@ -108,7 +109,7 @@ def advanced(args, data, mode, meter, factory, stack):
         torch.set_num_threads(2)
         torch.manual_seed(args.seed)
         rng = torch.Generator().manual_seed(args.seed)
-        model = JointModel(layout).to(args.device)
+        model = JointModel(layout, state_width=env.state_width).to(args.device)
         cuda = args.device == "cuda"
         if cuda:
             torch.cuda.reset_peak_memory_stats()
