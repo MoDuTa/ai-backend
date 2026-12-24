@@ -180,20 +180,25 @@ class ModelCSource:
             },
         }
         self.months = {}
+        self.frozen_manifests: dict[str, bytes] | None = None
 
     def __call__(self, day, *, allow_recovery=False):
         month = day.strftime("%Y-%m")
         if month != self.month:
             source = self.source / month
             metadata = source / "manifest.json"
-            manifest = json.loads(metadata.read_bytes())
+            # 일괄 검증은 판본 대조에 사용한 명세를 그대로 사용한다.
+            frozen = self.frozen_manifests
+            manifest = json.loads(
+                frozen[month] if frozen is not None else metadata.read_bytes()
+            )
             self.region.check(manifest)
             if manifest["month"] != month or manifest.get("max_minutes") != 120:
                 raise ValueError("120분 피처의 기준월 또는 예측 구간이 다릅니다.")
             # 교체 중 검사가 실패하면 이전 월도 다음 호출에서 다시 복사한다.
             self.month = None
             copyfile(source / "features.parquet", self.features)
-            if manifest != json.loads(metadata.read_bytes()):
+            if frozen is None and manifest != json.loads(metadata.read_bytes()):
                 raise ValueError("복사 중 월별 피처의 명세가 변경되었습니다.")
             feature_hash = digest(self.features)
             if self.source.name.startswith(target_bundle.PREFIX):

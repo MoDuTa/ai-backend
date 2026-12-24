@@ -12,7 +12,11 @@ from ai_backend.features.publish_directory import publish_directory
 
 from .engine.mileage import experiment_limits
 from .evaluation.comparison import compare, summarize_case
-from .evaluation.input_versions import checked_predictions, freeze_inputs
+from .evaluation.input_versions import (
+    check_reserved_periods,
+    checked_predictions,
+    freeze_inputs,
+)
 from .evaluation.periods import PeriodConflict, check_model_period
 from .evaluation.preflight import Preflight
 from .evaluation.scenarios import run_cases
@@ -206,10 +210,16 @@ def run_batch(
                 raise ValueError(
                     "검증 때 고정한 입력 경로 또는 월별 피처·평소 이용량 판본이 다릅니다."
                 )
+            audit.report["reserved_missing"] = check_reserved_periods(
+                source, days, purpose
+            )
             _trial.claim(days, seeds, budget, records, source.metadata, code_hash)
         else:
             record_usage(days, "batch", region)
             versions = freeze_inputs(drive, datasets, source, [*days, *test_days])
+            audit.report["reserved_missing"] = check_reserved_periods(
+                source, test_days, purpose
+            )
         for day in sorted(days):
             audit.begin(day)
             data = inputs.load_day(drive, day, area.directory("cache"))

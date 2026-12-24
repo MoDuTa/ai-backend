@@ -295,6 +295,8 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
 
     class Source:
         metadata = entry["model_c"]
+        columns = ("station_no",)
+        region = holdout.get_region("seoul")
 
         def __init__(self, datasets):
             assert str(datasets) == entry["input_versions"]["datasets"]
@@ -469,3 +471,77 @@ def test_worse_filter_and_separate_denominators():
     assert len(rows) == 1 and rows[0]["key"] == "b" and rows[0]["gain"] == "산출 불가"
     assert not location_rows([before, after], "station", "return", True)
     assert location_rows([before, after], "city", "", False)[0]["gain"] == "-50.00%"
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_reserved_periods_checked_before_claim(candidate, monkeypatch, conflict):
+    from types import SimpleNamespace
+
+    from ai_backend.rebalancing import experiments, policy_checkpoints
+    from ai_backend.rebalancing.evaluation.input_versions import freeze_inputs
+    from ai_backend.rebalancing.evaluation.periods import (
+        InsufficientInput,
+        PeriodConflict,
+    )
+
+    entry, save = candidate
+    entry["purpose"] = "main"
+    entry["model_c"]["period_evidence"] = {
+        "available_at": "2025-03-01T00:00:00+09:00",
+        "targets": [
+            {
+                "prediction_at": d + "T22:00:00+09:00",
+                "minutes": 120,
+                "kind": "transactions",
+                "split_end": end + "T00:00:00+09:00",
+            }
+            for d, end in [("2025-01-31", "2025-02-01"), ("2025-02-28", "2025-03-01")]
+        ],
+    }
+    datasets = Path(entry["input_versions"]["datasets"])
+    source = SimpleNamespace(
+        source=datasets / "features-test",
+        metadata=entry["model_c"],
+        columns=("temperature_c",),
+        region=holdout.get_region("seoul"),
+    )
+    path = source.source / "2025-04" / "manifest.json"
+    original = path.read_bytes()
+    if conflict:
+        # 앞 날짜의 누락에 가려지지 않도록 마지막 예약일에만 미래 근거를 둔다.
+        manifest = json.loads(original)
+        manifest["period_evidence"] = {
+            "2025-04-03": [
+                {
+                    "source": "weather",
+                    "decision_at": "2025-04-03T00:00:00+09:00",
+                    "event_time": "2025-04-03T01:00:00+09:00",
+                }
+            ]
+        }
+        path.write_text(json.dumps(manifest), encoding="utf8")
+        dates = entry["validation_dates"] + entry["reserved_test_dates"]
+        entry["input_versions"] = freeze_inputs(
+            Path.cwd(), datasets, source, [date.fromisoformat(d) for d in dates]
+        )
+    trial = holdout.Trial(save())
+    monkeypatch.setattr(
+        experiments,
+        "_policies",
+        lambda *a, **kw: ({7: (None, None)}, {7: entry["policies"]["7"]}),
+    )
+    monkeypatch.setattr(policy_checkpoints, "_code_hash", lambda: "v1")
+    monkeypatch.setattr(experiments, "ModelCSource", lambda *a, **kw: source)
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.seoul.load_seoul_day",
+        lambda *a: pytest.fail("시험일 접근"),
+    )
+    with pytest.raises(PeriodConflict if conflict else InsufficientInput):
+        trial.run(Path.cwd(), None)
+    assert not (holdout._claims() / trial.key).exists()
+    holdout.check_unused(trial.days)
+    # 피처 파일과 dataset_id를 유지한 채 명세만 변경해도 개봉을 거부한다.
+    path.write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="판본"):
+        trial.run(Path.cwd(), None)
+    assert not (holdout._claims() / trial.key).exists()
