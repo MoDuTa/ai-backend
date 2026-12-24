@@ -1253,7 +1253,7 @@ def main() -> None:
                     print(f"{plan.spec.title} · {keys or '기본 열만'}")
                 if args.enqueue:
                     entries = enqueue_feature_experiments(
-                        WorkflowQueue(args.workflow_dir), plans
+                        WorkflowQueue(args.workflow_dir, recover_groups=False), plans
                     )
                     print(f"대기열 등록 · 그룹 {entries[0].group_id}")
                     for entry in entries:
@@ -1266,7 +1266,8 @@ def main() -> None:
             job = create_workflow(args.workflow_dir, request, **metadata)
         print(f"워크플로우 ID · {job.id}", flush=True)
         if args.enqueue:
-            entry = WorkflowQueue(args.workflow_dir).enqueue(job)
+            queue = WorkflowQueue(args.workflow_dir, recover_groups=False)
+            entry = queue.enqueue(job)
             print(f"대기열 등록 · {entry.id} · {entry.title}")
             return
         output = execute_workflow(job)

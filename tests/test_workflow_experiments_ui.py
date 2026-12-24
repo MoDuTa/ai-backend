@@ -265,6 +265,28 @@ def test_subset_single_and_input_invalidation(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
+@pytest.mark.parametrize("region, other", [("seoul", "daejeon"), ("daejeon", "seoul")])
+def test_web_registration_isolates_other_region(tmp_path, monkeypatch, region, other):
+    page, _ = page_for(tmp_path, monkeypatch, region)
+    queue = WorkflowQueue(tmp_path / "jobs")
+    (queue.root / "regions" / "daejeon").mkdir(parents=True)
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES (?, '.group-broken', '{}')", (other,))
+
+    async def check():
+        async with user_simulation(page) as user:
+            await configure(user)
+            user.find(marker="workflow-preview").click()
+            await user.should_see(marker="workflow-enqueue", retries=60)
+            user.find(marker="workflow-enqueue").click()
+            await user.should_see("실험 4개 등록 완료", retries=100)
+            assert len(queue.entries(region=region)) == 4
+            with queue._transaction(write=False) as db:
+                assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == other
+
+    asyncio.run(check())
+
+
 def test_single_subset_enqueues_only_the_reviewed_selection(tmp_path, monkeypatch):
     page, _ = page_for(tmp_path, monkeypatch)
 

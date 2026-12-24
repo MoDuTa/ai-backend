@@ -286,7 +286,8 @@ class ExperimentForm:
                 self.update()
 
     def _register(self, plans):
-        queue = WorkflowQueue(self.root)
+        # enqueue_many가 등록 잠금 아래 대상 지역의 미완료 그룹만 복구한다.
+        queue = WorkflowQueue(self.root, recover_groups=False)
         if len(plans) == 1:
             return [queue.enqueue(plans[0].save())]
         if fold_count(plans[0].spec.group_id):

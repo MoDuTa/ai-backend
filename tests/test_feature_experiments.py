@@ -189,6 +189,26 @@ def test_cli_preview_then_enqueue_without_running(tmp_path, monkeypatch, capsys)
             training_pipeline.main()
 
 
+@pytest.mark.parametrize("group", [False, True])
+def test_cli_registers_only_in_requested_region(tmp_path, monkeypatch, group):
+    queue = WorkflowQueue(tmp_path / "jobs")
+    (queue.root / "regions" / "daejeon").mkdir(parents=True)
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES ('daejeon', '.group-broken', '{}')")
+    args = [
+        "pipeline", "--workflow-dir", str(queue.root), "--drive-root", str(tmp_path),
+        "--train-months", "2025-06", "--validation-start", "2025-07",
+        "--validation-end", "2025-07", "--features", "month", "season", "--enqueue",
+    ]
+    if group:
+        args.extend(["--feature-mode", "all", "--vary-features", "season"])
+    monkeypatch.setattr(sys, "argv", args)
+    training_pipeline.main()
+    assert len(queue.entries(region="seoul")) == (2 if group else 1)
+    with queue._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == "daejeon"
+
+
 def test_failed_write_cannot_enqueue_partial_group(tmp_path, base, monkeypatch):
     queue = WorkflowQueue(tmp_path / "jobs")
     plans = plan_feature_experiments(queue.root, base, mode="drop-one")
