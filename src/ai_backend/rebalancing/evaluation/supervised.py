@@ -77,12 +77,13 @@ def digest(path):
 def checked_feature_digest(path: Path, source: "ModelCSource", manifest: dict) -> str:
     """시험일 개봉 전과 실제 추론 사본에서 같은 체크섬·스키마 검사를 수행한다."""
     checksum = digest(path)
-    if source.source.name.startswith(target_bundle.PREFIX):
-        month = manifest["month"]
-        if manifest.get("feature_id") != checksum:
-            raise ValueError(f"{month} 공통 피처 체크섬이 다릅니다.")
-        # 예약 월의 정답이나 피처 행은 조회하지 않고 Parquet 스키마만 대조한다.
-        source.model.check_features(feature_columns([path]), month, manifest)
+    month = manifest["month"]
+    bundle = source.source.name.startswith(target_bundle.PREFIX)
+    if bundle and manifest.get("feature_id") != checksum:
+        raise ValueError(f"{month} 공통 피처 체크섬이 다릅니다.")
+    # 모든 프로필에서 정답·피처 행을 조회하지 않고 키와 모델 선택 열을 확인한다.
+    source.model.check_features(feature_columns([path]), month, manifest)
+    if bundle:
         unified.validate_fields(path, manifest["unified_schema"])
     return checksum
 

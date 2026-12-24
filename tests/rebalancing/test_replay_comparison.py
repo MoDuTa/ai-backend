@@ -304,7 +304,7 @@ def test_failed_validation_short_history_and_tamper(candidate):
     "broken, audit_failure", [(True, False), (False, False), (False, True)]
 )
 def test_frozen_batch_uses_only_reserved_dates_once(
-    candidate, monkeypatch, broken, audit_failure, caplog
+    candidate, monkeypatch, broken, audit_failure, caplog, monthly_model
 ):
     from collections import Counter
 
@@ -316,7 +316,8 @@ def test_frozen_batch_uses_only_reserved_dates_once(
 
     class Source:
         metadata = entry["model_c"]
-        columns = ("station_no",)
+        model = monthly_model
+        columns = monthly_model.columns
         region = holdout.get_region("seoul")
 
         def __init__(self, datasets):
@@ -403,6 +404,12 @@ def test_frozen_batch_uses_only_reserved_dates_once(
         previous = path.read_bytes()
         if path.suffix == ".json":
             path.write_bytes(previous.replace(b"id-", b"new-"))
+        elif path.name == "features.parquet":
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            table = pq.read_table(path)
+            pq.write_table(table.set_column(0, "station_no", pa.array(["102"])), path)
         else:
             path.write_bytes(previous + b"changed")
         with pytest.raises(ValueError, match="판본"):
@@ -504,7 +511,9 @@ def test_worse_filter_and_separate_denominators():
 
 
 @pytest.mark.parametrize("conflict", [True, False])
-def test_reserved_periods_checked_before_claim(candidate, monkeypatch, conflict):
+def test_reserved_periods_checked_before_claim(
+    candidate, monkeypatch, conflict, monthly_model
+):
     from types import SimpleNamespace
 
     from ai_backend.rebalancing import experiments
@@ -518,6 +527,7 @@ def test_reserved_periods_checked_before_claim(candidate, monkeypatch, conflict)
     datasets = Path(entry["input_versions"]["datasets"])
     source = SimpleNamespace(
         source=datasets / "features-test",
+        model=monthly_model,
         metadata=entry["model_c"],
         columns=("temperature_c",),
         region=holdout.get_region("seoul"),
@@ -553,7 +563,24 @@ def test_reserved_periods_checked_before_claim(candidate, monkeypatch, conflict)
         "ai_backend.rebalancing.adapters.seoul.load_seoul_day",
         lambda *a: pytest.fail("시험일 접근"),
     )
-    with pytest.raises(PeriodConflict if conflict else InsufficientInput):
+    failure = PeriodConflict if conflict else InsufficientInput
+    # 일반 검증에서도 예약일 오류가 당일 운행 접근 전이면 검증일을 소진하지 않는다.
+    days = [date.fromisoformat(d) for d in entry["validation_dates"]]
+    with pytest.raises(failure):
+        experiments.run_batch(
+            Path.cwd(),
+            None,
+            days,
+            [42],
+            ["E"],
+            ["F"],
+            30000,
+            test_days=trial.days,
+            datasets=datasets,
+            purpose="main",
+        )
+    assert holdout._usage(holdout._claims()) == {}
+    with pytest.raises(failure):
         trial.run(Path.cwd(), None)
     assert not (holdout._claims() / trial.key).exists()
     holdout.check_unused(trial.days)
@@ -686,6 +713,63 @@ def test_unified_feature_mismatch_before_claim(candidate, monkeypatch, issue, me
     monkeypatch.setattr(trial, "claim", lambda *a: pytest.fail("시험일 개봉"))
     freeze_inputs(Path.cwd(), datasets, source, [date(2025, 3, 1)])
     with pytest.raises(ValueError, match=message):
+        trial.run(Path.cwd(), None)
+    assert not (holdout._claims() / trial.key).exists()
+    holdout.check_unused(trial.days)
+
+
+@pytest.mark.parametrize(
+    ("column", "error"),
+    [("prediction_at_kst", "대여소·시각 키"), ("month_of_year", "피처 열 누락")],
+)
+def test_legacy_feature_mismatch_before_claim(
+    candidate, monkeypatch, monthly_model, column, error
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ai_backend.rebalancing import experiments
+
+    entry, save = candidate
+    versions = entry["input_versions"]
+    folder = Path(versions["datasets"]) / monthly_model.profile
+    model = replace(
+        monthly_model,
+        columns=("station_no", "month_of_year"),
+        manifest={"region": "seoul", "training_features": ["month"]},
+    )
+    source = SimpleNamespace(
+        source=folder,
+        model=model,
+        metadata=entry["model_c"],
+        columns=model.columns,
+        region=holdout.get_region("seoul"),
+    )
+    for month, version in versions["months"].items():
+        path = folder / month / "features.parquet"
+        table = pq.read_table(path).append_column("month_of_year", pa.array([3]))
+        if month == "2025-04":
+            table = table.drop([column])
+        pq.write_table(table, path)
+        manifest = path.with_name("manifest.json")
+        info = json.loads(manifest.read_bytes())
+        info["feature_groups"] = ["month"]
+        manifest.write_text(json.dumps(info), encoding="utf8")
+        version["manifest_sha256"] = sha256(manifest.read_bytes()).hexdigest()
+        version["features"]["sha256"] = sha256(path.read_bytes()).hexdigest()
+
+    trial = holdout.Trial(save())
+    monkeypatch.setattr(
+        experiments,
+        "_policies",
+        lambda *a, **kw: ({7: (None, None)}, {7: entry["policies"]["7"]}),
+    )
+    monkeypatch.setattr(experiments, "ModelCSource", lambda *a, **kw: source)
+    monkeypatch.setattr(trial, "claim", lambda *a: pytest.fail("시험일 개봉"))
+    with pytest.raises(ValueError, match=error):
         trial.run(Path.cwd(), None)
     assert not (holdout._claims() / trial.key).exists()
     holdout.check_unused(trial.days)

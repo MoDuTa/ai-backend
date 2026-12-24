@@ -222,11 +222,12 @@ def run_batch(
             )
             _trial.claim(days, seeds, budget, records, source.metadata, code_digest)
         else:
-            record_usage(days, "batch", region)
             versions = freeze_inputs(drive, datasets, source, [*days, *test_days])
             audit.report["reserved_missing"] = check_reserved_periods(
                 source, test_days, purpose
             )
+            # 예약일 근거까지 통과한 뒤, 첫 관측을 읽기 직전에 잠금을 재확인하고 기록한다.
+            record_usage(days, "batch", region)
         for day in sorted(days):
             audit.begin(day)
             data = inputs.load_day(drive, day, area.directory("cache"))
