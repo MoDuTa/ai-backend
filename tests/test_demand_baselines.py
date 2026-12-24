@@ -9,6 +9,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from ai_backend.training.model_c_metrics import ScoringFeatures, evaluate_months
+from ai_backend.training.model_catalog import read_report
 from ai_backend.training.prediction_horizons import PredictionHorizon
 
 
@@ -107,7 +108,17 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
             horizon=horizon,
         )
 
-    baseline = report["demand_comparison"]["overall"]
+    path = tmp_path / "metrics.json"
+    path.with_name("manifest.json").write_text(
+        json.dumps({"region": region}), encoding="utf8"
+    )
+    path.write_text(json.dumps(report, allow_nan=False), encoding="utf8")
+    restored = read_report(path, "features-base", region=region)
+    assert (
+        restored["demand_comparison"]["monthly"][month]
+        == report["demand_comparison"]["monthly"][month]
+    )
+    baseline = restored["demand_comparison"]["overall"]
     assert report["overall"]["rental_0_30"]["samples"] == 2
     assert baseline["rental_0_30"]["methods"]["model"]["samples"] == 1
     assert baseline["rental_0_30"]["methods"]["model"]["candidate_samples"] == 2

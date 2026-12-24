@@ -517,6 +517,39 @@ def read_report(
             metrics[key] = read_metric(metric, key)
         return metrics
 
+    def demand_row(row: dict, flow: dict) -> dict:
+        comparisons = {}
+        for key in horizon.flow_metrics:
+            entry = row[key]
+            methods = {
+                method: read_metric(entry["methods"][method], key)
+                for method in ("model", "zero_demand", "historical_mean")
+            }
+            cohort = {
+                (score["samples"], score["candidate_samples"])
+                for score in methods.values()
+            }
+            if len(cohort) != 1:
+                raise ValueError("대여·반납 기준선의 공통 표본 수가 다릅니다.")
+            (samples, candidates), = cohort
+            if candidates != flow[key]["samples"] or (
+                samples and any(
+                    score.get("mae") is None or score.get("rmse") is None
+                    for score in methods.values()
+                )
+            ):
+                raise ValueError("대여·반납 기준선의 평가 지표가 불완전합니다.")
+            model_mae = methods["model"]["mae"]
+            comparisons[key] = {
+                "methods": methods,
+                "mae_improvement_pct": {
+                    name: finite_value((baseline["mae"] - model_mae) / baseline["mae"] * 100)
+                    if samples and baseline["mae"] else None
+                    for name, baseline in methods.items() if name != "model"
+                },
+            }
+        return comparisons
+
     manifest_path = path.with_name("manifest.json")
     try:
         report = read_json(path)
@@ -600,6 +633,19 @@ def read_report(
             return None
     except (OSError, AttributeError, KeyError, TypeError, ValueError):
         return None
+    if isinstance(comparison := report.get("demand_comparison"), dict):
+        try:
+            if comparison["monthly"].keys() == result["monthly"].keys():
+                result["demand_comparison"] = {
+                    "overall": demand_row(comparison["overall"], result["overall"]),
+                    "monthly": {
+                        month: demand_row(comparison["monthly"][month], row)
+                        for month, row in result["monthly"].items()
+                    },
+                }
+        except (AttributeError, KeyError, TypeError, ValueError):
+            # 손상된 추가 평가 기록은 기존 모델 지표의 조회를 막지 않는다.
+            pass
     if isinstance(report.get("training_diagnostics"), dict):
         result["training_diagnostics"] = report["training_diagnostics"]
     if region == SEOUL and result.get("inventory_included") is not False:
