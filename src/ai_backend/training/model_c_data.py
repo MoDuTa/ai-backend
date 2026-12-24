@@ -162,6 +162,12 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
                 f"{path.parent.name} prediction_at_kst 자료형은 TIMESTAMP여야 합니다. "
                 f"현재 자료형은 {time_type}입니다."
             )
+        # 월별 생성기의 KST 자정 경계가 DuckDB 세션 시간대에 따라 바뀌지 않게 한다.
+        if time_type.tz is not None:
+            raise ValueError(
+                f"{path.parent.name} prediction_at_kst를 KST로 변환한 뒤 "
+                "시간대 정보가 없는 TIMESTAMP로 저장하세요."
+            )
         features = {
             name: dtype
             for name, dtype in fields.items()

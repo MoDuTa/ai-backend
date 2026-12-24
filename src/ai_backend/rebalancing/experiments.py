@@ -13,7 +13,7 @@ from ai_backend.features.publish_directory import publish_directory
 from .engine.mileage import experiment_limits
 from .evaluation.comparison import compare, summarize_case
 from .evaluation.input_versions import (
-    check_reserved_periods,
+    check_feature_periods,
     checked_predictions,
     freeze_inputs,
 )
@@ -217,16 +217,19 @@ def run_batch(
                 raise ValueError(
                     "검증 때 고정한 입력 경로 또는 월별 피처·평소 이용량 판본이 다릅니다."
                 )
-            audit.report["reserved_missing"] = check_reserved_periods(
-                source, days, purpose
+            audit.report["reserved_missing"] = check_feature_periods(
+                source, days, purpose, label="예약일"
             )
             _trial.claim(days, seeds, budget, records, source.metadata, code_digest)
         else:
             versions = freeze_inputs(drive, datasets, source, [*days, *test_days])
-            audit.report["reserved_missing"] = check_reserved_periods(
-                source, test_days, purpose
+            audit.report["reserved_missing"] = check_feature_periods(
+                source, test_days, purpose, label="예약일"
             )
-            # 예약일 근거까지 통과한 뒤, 첫 관측을 읽기 직전에 잠금을 재확인하고 기록한다.
+            audit.report["validation_missing"] = check_feature_periods(
+                source, days, purpose, label="검증일"
+            )
+            # 검증일과 예약일 모두 통과한 뒤 첫 관측 직전에 잠금을 재확인한다.
             record_usage(days, "batch", region)
         for day in sorted(days):
             audit.begin(day)

@@ -22,6 +22,10 @@ class PeriodConflict(ValueError):
 class InsufficientInput(ValueError):
     """유출을 확인한 경우와 달리 표본 또는 시각 근거가 부족하다."""
 
+    def __init__(self, message, *, days=()):
+        super().__init__(message)
+        self.days = tuple(days)
+
 
 def _at(value, missing, label):
     """불완전한 시각은 기록하되, 같은 행의 다른 시각도 독립적으로 검사한다."""

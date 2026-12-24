@@ -1,7 +1,7 @@
 """같은 날짜·수요의 누적 지표와 미사용 시험의 단일 실행을 검사한다."""
 
 import json
-from datetime import date
+from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
 
@@ -510,48 +510,20 @@ def test_worse_filter_and_separate_denominators():
     assert location_rows([before, after], "city", "", False)[0]["gain"] == "-50.00%"
 
 
-@pytest.mark.parametrize("conflict", [True, False])
-def test_reserved_periods_checked_before_claim(
-    candidate, monkeypatch, conflict, monthly_model
-):
+@pytest.fixture
+def weather_source(candidate, monkeypatch, monthly_model):
     from types import SimpleNamespace
 
     from ai_backend.rebalancing import experiments
-    from ai_backend.rebalancing.evaluation.input_versions import freeze_inputs
-    from ai_backend.rebalancing.evaluation.periods import (
-        InsufficientInput,
-        PeriodConflict,
-    )
 
-    entry, save = candidate
-    datasets = Path(entry["input_versions"]["datasets"])
+    entry, _ = candidate
     source = SimpleNamespace(
-        source=datasets / "features-test",
+        source=Path(entry["input_versions"]["datasets"]) / monthly_model.profile,
         model=monthly_model,
         metadata=entry["model_c"],
         columns=("temperature_c",),
         region=holdout.get_region("seoul"),
     )
-    path = source.source / "2025-04" / "manifest.json"
-    original = path.read_bytes()
-    if conflict:
-        # 앞 날짜의 누락에 가려지지 않도록 마지막 예약일에만 미래 근거를 둔다.
-        manifest = json.loads(original)
-        manifest["period_evidence"] = {
-            "2025-04-03": [
-                {
-                    "source": "weather",
-                    "decision_at": "2025-04-03T00:00:00+09:00",
-                    "event_time": "2025-04-03T01:00:00+09:00",
-                }
-            ]
-        }
-        path.write_text(json.dumps(manifest), encoding="utf8")
-        dates = entry["validation_dates"] + entry["reserved_test_dates"]
-        entry["input_versions"] = freeze_inputs(
-            Path.cwd(), datasets, source, [date.fromisoformat(d) for d in dates]
-        )
-    trial = holdout.Trial(save())
     monkeypatch.setattr(
         experiments,
         "_policies",
@@ -561,8 +533,83 @@ def test_reserved_periods_checked_before_claim(
     monkeypatch.setattr(experiments, "ModelCSource", lambda *a, **kw: source)
     monkeypatch.setattr(
         "ai_backend.rebalancing.adapters.seoul.load_seoul_day",
-        lambda *a: pytest.fail("시험일 접근"),
+        lambda *a: pytest.fail("사전 검사 중 당일 관측 접근"),
     )
+    return source
+
+
+def _add_future_weather(path, day):
+    # 앞 날짜의 누락에 가려지지 않도록 마지막 날에만 미래 근거를 둔다.
+    manifest = json.loads(path.read_bytes())
+    manifest["period_evidence"] = {
+        str(day): [
+            {
+                "source": "weather",
+                "decision_at": f"{day}T00:00:00+09:00",
+                "event_time": f"{day}T01:00:00+09:00",
+            }
+        ]
+    }
+    path.write_text(json.dumps(manifest), encoding="utf8")
+
+
+@pytest.mark.parametrize(
+    ("purpose", "conflict"), [("main", False), ("main", True), ("development", True)]
+)
+def test_validation_periods_before_usage(candidate, weather_source, purpose, conflict):
+    from ai_backend.rebalancing import experiments
+    from ai_backend.rebalancing.evaluation.periods import (
+        InsufficientInput,
+        PeriodConflict,
+    )
+
+    entry, _ = candidate
+    days = [date.fromisoformat(d) for d in entry["validation_dates"]]
+    if conflict:
+        _add_future_weather(
+            weather_source.source / "2025-03" / "manifest.json", days[-1]
+        )
+    failure = PeriodConflict if conflict else InsufficientInput
+    with pytest.raises(failure, match="검증일"):
+        experiments.run_batch(
+            Path.cwd(),
+            None,
+            days,
+            [42],
+            ["E"],
+            ["F"],
+            30000,
+            datasets=weather_source.source.parent,
+            purpose=purpose,
+        )
+    assert holdout._usage(holdout._claims()) == {}
+    (report_path,) = weather_source.region.directory("preflight").glob("*.json")
+    report = json.loads(report_path.read_bytes())
+    excluded = report["dates"]["2025-03"]["excluded"]
+    assert set(excluded) == {str(d) for d in (days[-1:] if conflict else days)}
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_reserved_periods_checked_before_claim(candidate, weather_source, conflict):
+    from ai_backend.rebalancing import experiments
+    from ai_backend.rebalancing.evaluation.input_versions import freeze_inputs
+    from ai_backend.rebalancing.evaluation.periods import (
+        InsufficientInput,
+        PeriodConflict,
+    )
+
+    entry, save = candidate
+    source = weather_source
+    datasets = source.source.parent
+    path = source.source / "2025-04" / "manifest.json"
+    original = path.read_bytes()
+    if conflict:
+        _add_future_weather(path, entry["reserved_test_dates"][-1])
+        dates = entry["validation_dates"] + entry["reserved_test_dates"]
+        entry["input_versions"] = freeze_inputs(
+            Path.cwd(), datasets, source, [date.fromisoformat(d) for d in dates]
+        )
+    trial = holdout.Trial(save())
     failure = PeriodConflict if conflict else InsufficientInput
     # 일반 검증에서도 예약일 오류가 당일 운행 접근 전이면 검증일을 소진하지 않는다.
     days = [date.fromisoformat(d) for d in entry["validation_dates"]]
@@ -725,8 +772,18 @@ def test_unified_feature_mismatch_before_claim(candidate, monkeypatch, issue, me
         ("month_of_year", None, "피처 열 누락"),
         ("prediction_at_kst", "2025-04-01 00:00:00", "prediction_at_kst.*TIMESTAMP"),
         ("prediction_at_kst", 1743465600, "prediction_at_kst.*TIMESTAMP"),
+        (
+            "prediction_at_kst",
+            datetime.fromisoformat("2025-03-31T15:00:00+00:00"),
+            "prediction_at_kst.*KST",
+        ),
+        (
+            "prediction_at_kst",
+            datetime.fromisoformat("2025-04-01T00:00:00+09:00"),
+            "prediction_at_kst.*KST",
+        ),
     ],
-    ids=["missing-key", "missing-feature", "varchar-time", "bigint-time"],
+    ids=["missing-key", "missing-feature", "varchar-time", "bigint-time", "utc", "kst"],
 )
 def test_legacy_feature_mismatch_before_claim(
     candidate, monkeypatch, monthly_model, column, replacement, error
@@ -762,7 +819,9 @@ def test_legacy_feature_mismatch_before_claim(
                 table = table.drop([column])
             else:
                 table = table.set_column(
-                    table.schema.get_field_index(column), column, pa.array([replacement])
+                    table.schema.get_field_index(column),
+                    column,
+                    pa.array([replacement]),
                 )
         pq.write_table(table, path)
         manifest = path.with_name("manifest.json")

@@ -6,7 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from ..adapters.seoul_average import profile_path
-from .periods import InsufficientInput, feature_period
+from .periods import InsufficientInput, PeriodConflict, feature_period
 from .supervised import checked_feature_digest, digest
 
 
@@ -40,22 +40,28 @@ def freeze_inputs(drive: Path, datasets: Path, source, days) -> dict:
     }
 
 
-def check_reserved_periods(source, days, purpose):
-    """예약일 전체의 정적 근거를 확인한다. 당일 운행과 재고는 개봉 후에만 읽는다."""
+def check_feature_periods(source, days, purpose, *, label):
+    """사용 기록 전에 고정한 명세만 검사하고 당일 운행과 재고는 읽지 않는다."""
     manifests = {}
-    missing = []
+    missing = {}
     for day in sorted(days):
         month = day.strftime("%Y-%m")
         if month not in manifests:
             manifest = json.loads(source.frozen_manifests[month])
             source.region.check(manifest)
             manifests[month] = manifest
-        period = feature_period(manifests[month], day, source.columns)
+        try:
+            period = feature_period(manifests[month], day, source.columns)
+        except PeriodConflict as exc:
+            raise PeriodConflict(f"{label} {day} · {exc}", days=[day]) from exc
         if period["missing"]:
-            missing.append(f"{day} " + " · ".join(period["missing"]))
+            # 누락은 모아서 보고하되 뒤 날짜의 미래 정보 충돌을 먼저 차단한다.
+            missing[day] = f"{day} " + " · ".join(period["missing"])
     if missing and purpose == "main":
-        raise InsufficientInput("예약일 피처 근거 부족 · " + " / ".join(missing))
-    return missing
+        raise InsufficientInput(
+            f"{label} 피처 근거 부족 · " + " / ".join(missing.values()), days=missing
+        )
+    return list(missing.values())
 
 
 def checked_predictions(inputs, drive, day: date, source, versions):

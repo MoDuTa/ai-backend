@@ -284,6 +284,8 @@ def test_batch_publishes_only_complete_results(
     class Source:
         source = datasets / "features-test"
         model = monthly_model
+        region = experiments.get_region("seoul")
+        columns = monthly_model.columns
 
         def __init__(self):
             self.metadata = {
@@ -332,6 +334,8 @@ def test_batch_publishes_only_complete_results(
         raise OSError("입력 읽기 중단")
 
     with monkeypatch.context() as patch:
+        # 개발 실행에서는 시각 근거 누락만으로 입력 접근을 막지 않는다.
+        patch.setattr(fake, "columns", ("temperature_c",))
         patch.setattr("ai_backend.rebalancing.adapters.seoul.load_seoul_day", fail_read)
         with pytest.raises(OSError, match="입력 읽기 중단"):
             experiments.run_batch(*args, datasets=datasets)

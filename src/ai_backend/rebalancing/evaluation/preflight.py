@@ -183,7 +183,7 @@ class Preflight:
             self.report["failure"] = failure
             if self.current is not None:
                 self.current.update(failure)
-            if isinstance(exc, PeriodConflict):
+            if isinstance(exc, (PeriodConflict, InsufficientInput)):
                 for day in exc.days:
                     key = day.isoformat()
                     row = self.report["months"].get(key[:7], {}).get(key)
