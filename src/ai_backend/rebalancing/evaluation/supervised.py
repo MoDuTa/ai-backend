@@ -74,6 +74,17 @@ def digest(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
+def checked_feature_digest(path: Path, profile: Path, manifest: dict) -> str:
+    """판본 고정과 추론 사본 검사에 같은 공통 피처 기준을 적용한다."""
+    checksum = digest(path)
+    if (
+        profile.name.startswith(target_bundle.PREFIX)
+        and manifest.get("feature_id") != checksum
+    ):
+        raise ValueError(f"{manifest['month']} 공통 피처 체크섬이 다릅니다.")
+    return checksum
+
+
 class DailyForecast:
     def __init__(self, day, slots, metadata):
         self.day = day
@@ -200,11 +211,9 @@ class ModelCSource:
             copyfile(source / "features.parquet", self.features)
             if frozen is None and manifest != json.loads(metadata.read_bytes()):
                 raise ValueError("복사 중 월별 피처의 명세가 변경되었습니다.")
-            feature_hash = digest(self.features)
+            feature_hash = checked_feature_digest(self.features, self.source, manifest)
             if self.source.name.startswith(target_bundle.PREFIX):
                 # 추론에는 정답이 필요 없다. 공통 피처 사본과 모델이 선택한 열만 대조한다.
-                if manifest.get("feature_id") != feature_hash:
-                    raise ValueError(f"{month} 공통 피처 체크섬이 다릅니다.")
                 self.model.check_features(
                     feature_columns([self.features]), month, manifest
                 )

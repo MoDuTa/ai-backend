@@ -566,6 +566,62 @@ def test_reserved_periods_checked_before_claim(candidate, monkeypatch, conflict)
     assert not (holdout._claims() / trial.key).exists()
 
 
+@pytest.mark.parametrize("missing_id", [False, True])
+def test_unified_feature_mismatch_before_claim(candidate, monkeypatch, missing_id):
+    from types import SimpleNamespace
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ai_backend.features.target_bundle import PREFIX
+    from ai_backend.rebalancing import experiments
+    from ai_backend.rebalancing.evaluation.input_versions import freeze_inputs
+
+    entry, save = candidate
+    datasets = Path(entry["input_versions"]["datasets"])
+    source = SimpleNamespace(
+        source=datasets / (PREFIX + "test"),
+        metadata=entry["model_c"],
+        columns=("station_no",),
+        region=holdout.get_region("seoul"),
+    )
+    for month, version in entry["input_versions"]["months"].items():
+        folder = source.source / month
+        folder.mkdir(parents=True)
+        path = folder / "features.parquet"
+        pq.write_table(pa.table({"station_no": ["101"]}), path)
+        info = {
+            "month": month,
+            "max_minutes": 120,
+            "dataset_id": version["features"]["dataset_id"],
+            "feature_id": sha256(path.read_bytes()).hexdigest(),
+        }
+        if month == "2025-04":
+            if missing_id:
+                del info["feature_id"]
+            else:
+                pq.write_table(pa.table({"station_no": ["102"]}), path)
+        raw = json.dumps(info).encode()
+        (folder / "manifest.json").write_bytes(raw)
+        # 구판은 처음부터 맞지 않는 명세와 파일도 각각 고정할 수 있었다.
+        version["manifest_sha256"] = sha256(raw).hexdigest()
+        version["features"]["sha256"] = sha256(path.read_bytes()).hexdigest()
+
+    trial = holdout.Trial(save())
+    monkeypatch.setattr(
+        experiments,
+        "_policies",
+        lambda *a, **kw: ({7: (None, None)}, {7: entry["policies"]["7"]}),
+    )
+    monkeypatch.setattr(experiments, "ModelCSource", lambda *a, **kw: source)
+    monkeypatch.setattr(trial, "claim", lambda *a: pytest.fail("시험일 개봉"))
+    freeze_inputs(Path.cwd(), datasets, source, [date(2025, 3, 1)])
+    with pytest.raises(ValueError, match="2025-04 공통 피처 체크섬"):
+        trial.run(Path.cwd(), None)
+    assert not (holdout._claims() / trial.key).exists()
+    holdout.check_unused(trial.days)
+
+
 @pytest.mark.parametrize("purpose", ["development", None])
 def test_only_main_validation_can_open_final(candidate, purpose):
     entry, save = candidate

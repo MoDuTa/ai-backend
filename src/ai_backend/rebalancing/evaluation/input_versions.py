@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..adapters.seoul_average import profile_path
 from .periods import InsufficientInput, feature_period
-from .supervised import digest
+from .supervised import checked_feature_digest, digest
 
 
 def freeze_inputs(drive: Path, datasets: Path, source, days) -> dict:
@@ -25,7 +25,9 @@ def freeze_inputs(drive: Path, datasets: Path, source, days) -> dict:
             "manifest_sha256": sha256(raw).hexdigest(),
             "features": {
                 "dataset_id": manifest["dataset_id"],
-                "sha256": digest(folder / "features.parquet"),
+                "sha256": checked_feature_digest(
+                    folder / "features.parquet", source.source, manifest
+                ),
             },
             "average_sha256": digest(profile_path(drive, month)),
         }
