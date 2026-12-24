@@ -54,6 +54,7 @@ class TrainingFeaturePicker:
         self.error = ""
         self._updating = False
         self._labels = {}
+        self._unsupported = set()
         with ui.element("section").classes("dashboard-card") as self.card:
             with ui.row().classes("panel-heading w-full items-center justify-between"):
                 ui.html("<h2>학습 피처</h2>")
@@ -106,7 +107,9 @@ class TrainingFeaturePicker:
             return
         groups = self.selected(settings)
         if groups is None:
-            groups = tuple(self.coverage.groups if self.coverage else self.groups.options) or None
+            groups = tuple(self.coverage.groups if self.coverage else self.groups.options)
+            if not groups and (not self._scope or self._scope[2] != "features-base"):
+                groups = None
         self.rl_hint.set_text(preview(
             region, selection.max_minutes, groups,
             max((selection.validation_end, *prior_months)), self._labels,
@@ -153,6 +156,7 @@ class TrainingFeaturePicker:
         except ValueError:
             # 이전 형식의 알 수 없는 조합은 기존 전체 열 학습만 제공한다.
             available = ()
+        self._unsupported = set(incompatible(region, available))
         changed = self._scope != scope or tuple(self.groups.options) != available
         if (
             changed
@@ -198,7 +202,11 @@ class TrainingFeaturePicker:
         self._labels = self._labels | labels
         keys = self.groups.options if available is None else available
         self.groups.set_options(
-            {key: self._labels.get(key, key) for key in keys},
+            {
+                key: self._labels.get(key, key)
+                + (" · 강화학습 미지원" if key in self._unsupported else "")
+                for key in keys
+            },
             value=self.groups.value if values is None else values,
         )
 
@@ -228,9 +236,9 @@ class TrainingFeaturePicker:
         locked = bool(settings.recommendation or settings.copied_model)
         groups = self.selected(settings)
         self.card.set_visibility(
-            bool(self.groups.options or self.error or self.coverage)
+            bool(self.groups.options or self.error or self.coverage or (self._scope and self._scope[2]))
         )
-        self.mode.set_visibility(not locked)
+        self.mode.set_visibility(not locked and bool(self.groups.options or self.coverage))
         self.groups.set_visibility(not locked and self.mode.value == "subset")
         summary = None
         if groups is not None:
