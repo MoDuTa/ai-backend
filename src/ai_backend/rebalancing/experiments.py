@@ -23,7 +23,7 @@ from .evaluation.scenarios import run_cases
 from .evaluation.supervised import ModelCSource, digest
 from .experiment_settings import Experiment
 from .regions import SEOUL, get_region
-from .version import DEVELOPMENT, PURPOSES, check_purpose
+from .version import DEVELOPMENT, PURPOSES, check_purpose, code_hash
 
 
 def _check_pair(e, f, days):
@@ -139,7 +139,6 @@ def run_batch(
         raise ValueError("최종 시험 후보 지역이 다릅니다.")
     limits = experiment_limits(budget)
     from .evaluation.holdout import check_unused, record_usage
-    from .policy_checkpoints import _code_hash
 
     pinned = {} if _trial is None else {"frozen": _trial.steps}
     if _trial:
@@ -174,7 +173,7 @@ def run_batch(
             if isinstance(training, dict)
             else -1.5
         )
-        code_hash = _code_hash()
+        code_digest = code_hash()
         training_start = min(
             next(iter(records.values()))["E"]["spec"]["inputs"]["days"]
         )
@@ -221,7 +220,7 @@ def run_batch(
             audit.report["reserved_missing"] = check_reserved_periods(
                 source, days, purpose
             )
-            _trial.claim(days, seeds, budget, records, source.metadata, code_hash)
+            _trial.claim(days, seeds, budget, records, source.metadata, code_digest)
         else:
             record_usage(days, "batch", region)
             versions = freeze_inputs(drive, datasets, source, [*days, *test_days])
@@ -270,7 +269,7 @@ def run_batch(
             reserved_test_dates=sorted(d.isoformat() for d in test_days),
             policies=records,
             average_version=inputs.average_version,
-            code_sha256=code_hash,
+            code_sha256=code_digest,
             rewards=experiment.weights,
             citizen_intercept=intercept,
             daily_budget=budget,

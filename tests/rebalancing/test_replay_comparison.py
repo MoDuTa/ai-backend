@@ -306,11 +306,9 @@ def test_failed_validation_short_history_and_tamper(candidate):
 def test_frozen_batch_uses_only_reserved_dates_once(
     candidate, monkeypatch, broken, audit_failure, caplog
 ):
-    pytest.importorskip("torch")
-    pytest.importorskip("gymnasium")
     from collections import Counter
 
-    from ai_backend.rebalancing import experiments, policy_checkpoints
+    from ai_backend.rebalancing import experiments
 
     entry, save = candidate
     trial = holdout.Trial(save())
@@ -375,7 +373,7 @@ def test_frozen_batch_uses_only_reserved_dates_once(
         }
 
     monkeypatch.setattr(experiments, "_policies", restore)
-    monkeypatch.setattr(policy_checkpoints, "_code_hash", lambda: "v1")
+    monkeypatch.setattr(experiments, "code_hash", lambda: "v1")
     monkeypatch.setattr(
         experiments, "ModelCSource", lambda *args, **kwargs: Source(args[1])
     )
@@ -509,7 +507,7 @@ def test_worse_filter_and_separate_denominators():
 def test_reserved_periods_checked_before_claim(candidate, monkeypatch, conflict):
     from types import SimpleNamespace
 
-    from ai_backend.rebalancing import experiments, policy_checkpoints
+    from ai_backend.rebalancing import experiments
     from ai_backend.rebalancing.evaluation.input_versions import freeze_inputs
     from ai_backend.rebalancing.evaluation.periods import (
         InsufficientInput,
@@ -549,7 +547,7 @@ def test_reserved_periods_checked_before_claim(candidate, monkeypatch, conflict)
         "_policies",
         lambda *a, **kw: ({7: (None, None)}, {7: entry["policies"]["7"]}),
     )
-    monkeypatch.setattr(policy_checkpoints, "_code_hash", lambda: "v1")
+    monkeypatch.setattr(experiments, "code_hash", lambda: "v1")
     monkeypatch.setattr(experiments, "ModelCSource", lambda *a, **kw: source)
     monkeypatch.setattr(
         "ai_backend.rebalancing.adapters.seoul.load_seoul_day",

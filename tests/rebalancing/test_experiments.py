@@ -274,8 +274,6 @@ def test_reserve_final_dates_and_require_matched_policies(tmp_path, monkeypatch)
 
 
 def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_inputs):
-    pytest.importorskip("torch")
-    pytest.importorskip("gymnasium")
     monkeypatch.chdir(tmp_path)
     data = city()
     versions = monthly_inputs(tmp_path, [AT.date()])
