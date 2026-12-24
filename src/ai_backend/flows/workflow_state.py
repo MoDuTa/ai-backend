@@ -288,9 +288,9 @@ def _short_lock(path: Path, *, wait: bool = True):
         yield
 
 
-def registration_lock(root: Path):
+def registration_lock(root: Path, *, wait: bool = True):
     """폴더 공개·등록과 실행 시작을 직렬화한다. 학습 중에는 등록을 허용한다."""
-    return _short_lock(root / ".registration.lock")
+    return _short_lock(root / ".registration.lock", wait=wait)
 
 
 @dataclass(frozen=True)

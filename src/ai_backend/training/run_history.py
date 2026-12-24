@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -522,6 +523,25 @@ def _publication_bundle(
     return info, files
 
 
+def shared_manifest_bytes(path: Path, *, expected: dict | None = None) -> bytes:
+    """Worker와 게시기가 같은 바이트를 사용한다. 디스크 여유는 로컬 명세에만 둔다."""
+    raw = path.read_bytes()
+    info = json.loads(raw)
+    if expected is not None and info != expected:
+        raise ValueError("게시 중 실행 정보가 변경되었습니다.")
+    telemetry = info.get("training_telemetry")
+    if telemetry is None:
+        return raw
+    stages = telemetry.get("stages") if isinstance(telemetry, dict) else None
+    if not isinstance(stages, list) or not all(isinstance(row, dict) for row in stages):
+        raise ValueError("공유할 학습 자원 측정 기록의 형식을 확인하세요.")
+    if not any("min_free_bytes" in row for row in stages):
+        return raw
+    for row in stages:
+        row.pop("min_free_bytes", None)
+    return json.dumps(info, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+
+
 def artifacts_to_publish(folder: Path, is_evaluation: bool) -> tuple[Path, ...]:
     """Worker 체크섬 대상과 실제 게시 파일에 같은 검사를 적용한다."""
     return _publication_bundle(folder, is_evaluation)[1]
@@ -596,9 +616,9 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
     output = FileStore(drive).checked(artifact_path(parent, folder.name))
     parent.mkdir(parents=True, exist_ok=True)
 
-    def ensure_study(artifacts: Path) -> None:
+    def ensure_study(artifacts: Path, expected: dict) -> None:
         manifest = json.loads((artifacts / "manifest.json").read_text(encoding="utf-8"))
-        if manifest != metadata:
+        if manifest != expected:
             raise ValueError("게시 중 실행 정보가 변경되었습니다.")
         if is_evaluation:
             return
@@ -613,11 +633,12 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
             ensure_origin_study(drive, origin, source_study, local_run=folder)
 
     source_run = folder / "run.json"
+    manifest_path, *other_files = files
     source_paths = (source_run, *files)
     source_versions = file_versions(source_paths)
     expected_hashes = {
         "run.json": checksum(source_run),
-        **{file.name: checksum(file) for file in files},
+        **{file.name: checksum(file) for file in other_files},
     }
     if file_versions(source_paths) != source_versions:
         raise ValueError("게시 중 원본 산출물이 변경되었습니다.")
@@ -643,15 +664,21 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
                     "저장 모델 파일의 체크섬이 manifest와 일치하지 않습니다."
                 )
     if folder.resolve() == output.resolve():
-        ensure_study(output / "artifacts")
+        ensure_study(output / "artifacts", metadata)
         return output
+    # Drive의 임시 폴더에도 개인 PC의 디스크 측정값을 쓰지 않는다.
+    manifest_bytes = shared_manifest_bytes(manifest_path, expected=metadata)
+    expected_hashes["manifest.json"] = sha256(manifest_bytes).hexdigest()
     with TemporaryDirectory(dir=parent, prefix=".pub-") as temp:
         prepared = Path(temp)
         artifacts = prepared / "artifacts"
         artifacts.mkdir()
         shutil.copyfile(source_run, prepared / "run.json")
-        for file in files:
+        (artifacts / "manifest.json").write_bytes(manifest_bytes)
+        for file in other_files:
             shutil.copyfile(file, artifacts / file.name)
+        if file_versions(source_paths) != source_versions:
+            raise ValueError("게시 중 원본 산출물이 변경되었습니다.")
         if checksum(prepared / "run.json") != expected_hashes["run.json"] or any(
             checksum(artifacts / file.name) != expected_hashes[file.name]
             for file in files
@@ -659,7 +686,7 @@ def publish_run(folder: Path, drive: Path, *, source_study: dict | None = None) 
             raise ValueError("Drive 게시 복사본의 무결성 확인에 실패했습니다.")
         if read_run_export(prepared) != record:
             raise ValueError("게시 중 실행 기록이 변경되었습니다.")
-        ensure_study(artifacts)
+        ensure_study(artifacts, json.loads(manifest_bytes))
         try:
             publish_directory(prepared, output)
         except OSError:

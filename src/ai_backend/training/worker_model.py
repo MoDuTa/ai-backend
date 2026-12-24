@@ -1,6 +1,7 @@
 """동기화된 학습셋으로 모델 C를 학습하고 로컬 실행을 팀 Drive에 게시한다."""
 
 import json
+from hashlib import sha256
 from pathlib import Path
 from typing import get_args
 
@@ -18,6 +19,7 @@ from ai_backend.training.run_history import (
     Operator,
     artifacts_to_publish,
     publish_run,
+    shared_manifest_bytes,
 )
 from ai_backend.training.train_model_c import Selection, train_model_c
 
@@ -108,7 +110,12 @@ def publish(
     files = artifacts_to_publish(folder, False)
     expected = {"run.json": checksum(inside(folder, folder / "run.json"))}
     for file in files:
-        expected["artifacts/" + file.name] = checksum(inside(folder, file))
+        source = inside(folder, file)
+        expected["artifacts/" + file.name] = (
+            sha256(shared_manifest_bytes(source)).hexdigest()
+            if file.name == "manifest.json"
+            else checksum(source)
+        )
     for key in expected:
         inside(drive, remote / key)
     published = inside(drive, publish_run(folder, drive))

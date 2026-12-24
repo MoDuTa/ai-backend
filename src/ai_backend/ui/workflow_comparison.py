@@ -8,6 +8,7 @@ from pathlib import Path
 from nicegui import run, ui
 
 from ai_backend.features.regions import SEOUL
+from ai_backend.flows.rolling_validation import fold_count
 from ai_backend.flows.workflow_comparison import ExperimentResult, group_results
 from ai_backend.training.model_c_metrics import target_average
 from ai_backend.training.prediction_horizons import PredictionHorizon
@@ -38,7 +39,10 @@ def comparison_rows(results: tuple[ExperimentResult, ...], metric: str, baseline
     """실험 제목과 관계없이 실행 ID로 비교한다. 동점은 반올림 전 값으로 판정한다."""
     reports = {r.entry.workflow_id: r.report for r in results if r.report}
     scores, note = comparable_flow_scores(reports, metric)
-    if len({r.versions for r in results if r.report}) > 1:
+    folds = fold_count(results[0].entry.group_id) if results else None
+    if folds:
+        scores = []
+    elif len({r.versions for r in results if r.report}) > 1:
         scores, note = (
             [],
             "학습·검증 데이터 버전이나 기간이 달라 순위와 개선율을 표시하지 않습니다.",
@@ -60,6 +64,7 @@ def comparison_rows(results: tuple[ExperimentResult, ...], metric: str, baseline
         note = "기준 오차가 0이므로 개선율을 계산할 수 없습니다."
 
     rows = []
+    values = []
     for result in results:
         entry = result.entry
         key = entry.workflow_id
@@ -70,6 +75,8 @@ def comparison_rows(results: tuple[ExperimentResult, ...], metric: str, baseline
         value = target_average(
             overall, metric, PredictionHorizon(report.get("max_minutes", 60))
         )
+        if value is not None and math.isfinite(value) and not report.get("period_issue"):
+            values.append(value)
         gain = "—"
         if key in ranks and reference:
             change = (reference - value) / reference * 100
@@ -94,6 +101,13 @@ def comparison_rows(results: tuple[ExperimentResult, ...], metric: str, baseline
             }
         )
     rows.sort(key=lambda row: ranks.get(row["id"], len(results) + 1))
+    if folds:
+        note = f"기간별 검증 {len(values)}/{folds}회 · 모든 회차에 유효한 점수가 있어야 집계합니다."
+        if len(values) == len(results) == folds:
+            note = (
+                f"{folds}회 검증 · {metric.upper()} 회차별 단순 평균 {sum(values)/folds:.4f}"
+                f" · 최대 오차 점수 {max(values):.4f} · 기간별 점수는 순위에서 제외합니다."
+            )
     return rows, note
 
 

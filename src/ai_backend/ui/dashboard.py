@@ -836,6 +836,11 @@ def dashboard(
                 )
             )
         selected_groups = feature_picker.selected(settings)
+        prior_months = (
+            recommendation[0]["validation_months"] if recommendation
+            else copied.validation_months if copied else ()
+        )
+        feature_picker.show_compatibility(settings, selection, active_region, prior_months)
         estimate = None
         if selection and region_field.value == active_region:
             folder = selected_dataset_root

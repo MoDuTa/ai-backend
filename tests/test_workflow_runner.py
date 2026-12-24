@@ -5,6 +5,7 @@ import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -46,6 +47,201 @@ def make_job(queue, region="seoul"):
         region=region,
     )
     return create_workflow(queue.root, request)
+
+
+@pytest.mark.parametrize(("region", "attempt"), [("seoul", 0), ("daejeon", 1)])
+def test_registration_timeout_after_claim_preserves_fifo(queue, monkeypatch, region, attempt):
+    from ai_backend.flows import workflow_state
+
+    first, second = make_job(queue, region), make_job(queue, region)
+    if attempt:
+        first.update(status="failed", attempt=attempt, error="이전 실패")
+    original = queue.enqueue(first)
+    registered, release = Event(), Event()
+    register = queue._register
+
+    def hold_registration(jobs):
+        entries = register(jobs)
+        registered.set()
+        assert release.wait(10)
+        return entries
+
+    monkeypatch.setattr(queue, "_register", hold_registration)
+    monkeypatch.setattr(workflow_state, "sleep", lambda _: None)
+    def register_after_claim(_):
+        nonlocal future
+        assert queue.entries(status="running")[0].id == original.id
+        future = pool.submit(queue.enqueue, second)
+        assert registered.wait(5)
+
+    future = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with pytest.raises(FileExistsError):
+                run_queue(queue, stop_on_error=True, progress=register_after_claim)
+        finally:
+            release.set()
+        waiting = future.result()
+
+    assert queue.entries() == [original, waiting]
+    assert first.read()["attempt"] == attempt
+    assert queue.pending_outcome() is None
+    with queue._transaction(write=False) as db:
+        assert not db.execute("SELECT id FROM fail_fast").fetchall()
+    executed = []
+
+    def execute(root, job_id):
+        executed.append(job_id)
+        return job_id
+
+    monkeypatch.setattr(training_pipeline, "training_workflow", execute)
+    assert run_queue(queue) == QueueResult(2, 0, False)
+    assert executed == [first.id, second.id]
+    assert first.read()["attempt"] == attempt + 1
+
+
+def test_unrelated_file_exists_before_start_is_still_a_failure(queue):
+    queue.enqueue(make_job(queue))
+
+    def fail(_):
+        raise FileExistsError("다른 파일 오류")
+
+    with pytest.raises(FileExistsError, match="다른 파일 오류"):
+        run_queue(queue, progress=fail)
+    assert queue.entries()[0].status == "failed"
+    assert queue.pending_outcome().failed
+
+
+def test_registration_timeout_keeps_job_queued_with_warning_callback(queue, monkeypatch):
+    from ai_backend.flows import workflow_state
+
+    job = make_job(queue)
+    entry = queue.enqueue(job)
+    warnings = []
+    monkeypatch.setattr(workflow_state, "sleep", lambda _: None)
+    with workflow_state.registration_lock(queue.root):
+        with queue._transaction() as db:
+            db.execute("INSERT INTO pending_groups VALUES ('seoul', '.group-busy', '{}')")
+        assert queue.dashboard_entries(on_group_error=warnings.append) == (entry,)
+        with pytest.raises(FileExistsError):
+            run_queue(queue, on_group_error=warnings.append)
+    assert not warnings
+    assert queue.entries()[0].status == "queued"
+    assert job.read()["attempt"] == 0
+    assert queue.pending_outcome() is None
+    # 잠금이 풀린 뒤에는 손상된 명세만 경고하고 정상 대기 작업을 실행한다.
+    assert run_queue(queue, on_group_error=warnings.append).completed == 1
+    assert len(warnings) == 1 and "서울 실험 그룹 복구 보류" in warnings[0]
+
+
+@pytest.mark.parametrize("region, other", [("seoul", "daejeon"), ("daejeon", "seoul")])
+def test_cli_acknowledges_and_runs_while_other_registration_is_busy(
+    queue, monkeypatch, region, other
+):
+    from ai_backend.flows import workflow_state
+
+    stopped, waiting = make_job(queue, region), make_job(queue, region)
+    entry, _ = queue.enqueue_many([stopped, waiting])
+    with queue.claim_next() as job:
+        job.update(status="stopped", attempt=1)
+    busy = make_job(queue, other)
+    monkeypatch.setattr(workflow_state, "sleep", lambda _: pytest.fail("다른 지역 잠금 대기"))
+    with workflow_state.registration_lock(busy.root):
+        with queue._transaction() as db:
+            db.execute("INSERT INTO pending_groups VALUES (?, '.group-busy', '{}')", (other,))
+        monkeypatch.setattr(
+            sys, "argv", ["runner", "--workflow-dir", str(queue.root), "--acknowledge", str(entry.id)]
+        )
+        workflow_runner.main()
+    assert queue.pending_outcome() is None
+    assert [row.status for row in queue.entries()] == ["stopped", "completed"]
+    with queue._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == other
+
+
+def test_cancel_during_registration_wait_rechecks_next_region(queue, monkeypatch):
+    from ai_backend.flows import workflow_state
+
+    first, second = make_job(queue), make_job(queue, "daejeon")
+    entry, waiting = queue.enqueue_many([first, second])
+    original = workflow_queue.registration_lock
+    roots = []
+
+    def lock(root, *, wait=True):
+        roots.append(root)
+        if root == first.root:
+            assert queue.cancel(entry.id)
+        return original(root, wait=wait)
+
+    monkeypatch.setattr(workflow_queue, "registration_lock", lock)
+    monkeypatch.setattr(workflow_state, "sleep", lambda _: None)
+    with (
+        workflow_state.registration_lock(second.root),
+        pytest.raises(FileExistsError),
+        queue.claim_next(stop_on_error=True),
+    ):
+        pytest.fail("잠긴 지역의 작업 실행")
+    assert roots == [first.root, second.root]
+    assert queue.entries(status="queued") == [waiting]
+    assert second.read()["attempt"] == 0
+    with queue._transaction(write=False) as db:
+        assert not db.execute("SELECT id FROM fail_fast").fetchall()
+
+
+def test_registration_file_access_error_is_a_regional_warning(queue, monkeypatch):
+    entry = queue.enqueue(make_job(queue))
+    other = make_job(queue, "daejeon")
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES ('daejeon', '.group-denied', '{}')")
+    original = Path.open
+
+    def deny_registration(path, *args, **kwargs):
+        if path == other.root / ".registration.lock":
+            raise PermissionError("잠금 파일 접근 거부")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_registration)
+    warnings = []
+    assert queue.dashboard_entries(on_group_error=warnings.append) == (entry,)
+    assert len(warnings) == 1 and "대전 실험 그룹 복구 보류" in warnings[0]
+    assert "잠금 파일 접근 거부" in warnings[0]
+    with pytest.raises(PermissionError, match="잠금 파일 접근 거부"):
+        queue.recover()
+    warnings.clear()
+    assert run_queue(queue, on_group_error=warnings.append).completed == 1
+    assert len(warnings) == 1 and "대전 실험 그룹 복구 보류" in warnings[0]
+    assert queue.entries()[0].status == "completed"
+    with queue._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == "daejeon"
+
+
+@pytest.mark.parametrize("region, other", [("seoul", "daejeon"), ("daejeon", "seoul")])
+def test_default_queue_opens_for_local_operations_despite_other_damage(queue, region, other):
+    entry = queue.enqueue(make_job(queue, region))
+    damaged = make_job(queue, other)
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES (?, '.group-broken', '{}')", (other,))
+
+    client = WorkflowQueue(queue.root)
+    assert client.entries() == [entry]
+    assert client.cancel(entry.id)
+    new = client.enqueue(make_job(client, region))
+    assert client.entries(status="queued") == [new]
+    with pytest.raises(ValueError, match="등록 목록"):
+        client.enqueue(damaged)
+    with pytest.raises(ValueError, match="등록 목록"):
+        client.recover()
+    with client._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == other
+
+
+def test_missing_group_root_warns_without_blocking_other_region(queue):
+    queue.enqueue(make_job(queue))
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES ('daejeon', '.group-missing', '{}')")
+    warnings = []
+    assert run_queue(queue, on_group_error=warnings.append).completed == 1
+    assert len(warnings) == 1 and "대전 실험 그룹 복구 보류" in warnings[0]
 
 
 def test_fifo_includes_new_jobs_but_not_cancelled_jobs(queue, monkeypatch):
@@ -659,3 +855,62 @@ def test_failure_after_accepted_stop_keeps_error_without_advancing(queue, monkey
     assert first.read()["error"] == "게시 권한 없음"
     assert [entry.status for entry in queue.entries()] == ["failed", "queued"]
     assert second.read()["attempt"] == 0
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_cli_stop_ignores_damaged_unrelated_group(queue, monkeypatch, region):
+    job = make_job(queue, region)
+    entry = queue.enqueue(job)
+    other = "daejeon" if region == "seoul" else "seoul"
+    make_job(queue, other)  # 다른 지역의 등록 잠금 경로도 실제로 존재한다.
+
+    def flow(root, job_id):
+        with queue._transaction() as db:
+            db.execute("INSERT INTO pending_groups VALUES (?, '.group-broken', '{}')", (other,))
+        with pytest.raises(ValueError, match="등록 목록"):
+            WorkflowQueue(queue.root, recover_groups=True)
+        monkeypatch.setattr(
+            sys, "argv", ["runner", "--workflow-dir", str(queue.root), "--stop-current"]
+        )
+        workflow_runner.main()
+        job.boundary()
+
+    monkeypatch.setattr(training_pipeline, "training_workflow", flow)
+    result = run_queue(queue)
+    assert result.stop_confirmed and result.pending == (entry.id,)
+    assert queue.entries()[0].status == "stopped"
+    assert queue.pending_outcome().entry_id == entry.id
+    with queue._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == other
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_cli_reports_and_acknowledges_stop_despite_other_broken_group(
+    queue, monkeypatch, capsys, region
+):
+    first, next_job = make_job(queue, region), make_job(queue, region)
+    entry, _ = queue.enqueue_many([first, next_job])
+    with pytest.raises(SystemExit), queue.claim_next() as job:
+        job.update(status="stopped", attempt=1)
+        raise SystemExit
+    other = "daejeon" if region == "seoul" else "seoul"
+    make_job(queue, other)
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES (?, '.group-broken', '{}')", (other,))
+
+    args = ["runner", "--workflow-dir", str(queue.root)]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as stopped:
+        workflow_runner.main()
+    assert stopped.value.code == 3
+    assert f"--acknowledge {entry.id}" in capsys.readouterr().out
+    assert queue.pending_outcome().entry_id == entry.id
+    assert next_job.read()["attempt"] == 0
+
+    monkeypatch.setattr(sys, "argv", [*args, "--acknowledge", str(entry.id)])
+    workflow_runner.main()
+    assert capsys.readouterr().out.count("실험 그룹 복구 보류") == 1
+    assert queue.pending_outcome() is None
+    assert [row.status for row in queue.entries()] == ["stopped", "completed"]
+    with queue._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == other

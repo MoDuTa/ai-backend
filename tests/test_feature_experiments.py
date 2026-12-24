@@ -189,6 +189,26 @@ def test_cli_preview_then_enqueue_without_running(tmp_path, monkeypatch, capsys)
             training_pipeline.main()
 
 
+@pytest.mark.parametrize("group", [False, True])
+def test_cli_registers_only_in_requested_region(tmp_path, monkeypatch, group):
+    queue = WorkflowQueue(tmp_path / "jobs")
+    (queue.root / "regions" / "daejeon").mkdir(parents=True)
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES ('daejeon', '.group-broken', '{}')")
+    args = [
+        "pipeline", "--workflow-dir", str(queue.root), "--drive-root", str(tmp_path),
+        "--train-months", "2025-06", "--validation-start", "2025-07",
+        "--validation-end", "2025-07", "--features", "month", "season", "--enqueue",
+    ]
+    if group:
+        args.extend(["--feature-mode", "all", "--vary-features", "season"])
+    monkeypatch.setattr(sys, "argv", args)
+    training_pipeline.main()
+    assert len(queue.entries(region="seoul")) == (2 if group else 1)
+    with queue._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == "daejeon"
+
+
 def test_failed_write_cannot_enqueue_partial_group(tmp_path, base, monkeypatch):
     queue = WorkflowQueue(tmp_path / "jobs")
     plans = plan_feature_experiments(queue.root, base, mode="drop-one")
@@ -388,3 +408,75 @@ def test_prefect_runs_generated_variants_on_one_dataset(
     metrics.write_text(json.dumps(wrong))
     with pytest.raises(ValueError, match="실험 그룹"):
         import_run(shared, tmp_path / "pc2")
+
+
+@pytest.mark.parametrize("failure", ["forget", "restore"])
+def test_failed_rollback_keeps_group_until_withdrawal(tmp_path, base, monkeypatch, failure):
+    queue = WorkflowQueue(tmp_path / "jobs")
+    plans = plan_feature_experiments(queue.root, base, mode="drop-one")
+
+    def locked(*_):
+        raise sqlite3.OperationalError("database is locked")
+
+    original = Path.replace
+
+    def restore(target, source):
+        if target == plans[0].job.path.parent:
+            raise PermissionError("반환 실패")
+        return original(target, source)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "_register", locked)
+        if failure == "forget":
+            patch.setattr(queue, "_forget_group", locked)
+        else:
+            patch.setattr(Path, "replace", restore)
+        with pytest.raises((sqlite3.OperationalError, PermissionError)):
+            enqueue_feature_experiments(queue, plans)
+
+    assert len(list(queue.root.rglob("workflow.json"))) == len(plans)
+    assert len(list(queue.root.glob(".group-*/.rollback"))) == 1
+    restarted = WorkflowQueue(queue.root)
+    restarted.recover()
+    assert not restarted.entries()
+    assert not list(queue.root.glob(".group-*"))
+    assert not list(queue.root.glob("workflow-*"))
+    assert len(enqueue_feature_experiments(restarted, plans)) == len(plans)
+
+
+@pytest.mark.parametrize("interruption", ["none", "restore", "forget"])
+def test_rollback_marker_failure_does_not_revive_rejected_group(
+    tmp_path, base, monkeypatch, interruption
+):
+    queue = WorkflowQueue(tmp_path / "jobs")
+    plans = plan_feature_experiments(queue.root, base, mode="drop-one")
+    original = Path.replace
+
+    def fail_marker(target, source):
+        if source.name == ".rollback":
+            raise OSError("철회 표식 실패")
+        if interruption == "restore" and target == plans[0].job.path.parent:
+            raise PermissionError("반환 실패")
+        return original(target, source)
+
+    def reject(*_):
+        raise sqlite3.OperationalError("등록 실패")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "_register", reject)
+        patch.setattr(Path, "replace", fail_marker)
+        if interruption == "forget":
+            patch.setattr(queue, "_forget_group", reject)
+        with pytest.raises((sqlite3.OperationalError, PermissionError), match="등록 실패|반환 실패"):
+            enqueue_feature_experiments(queue, plans)
+
+    expected = 0 if interruption == "none" else len(plans)
+    assert len(list(queue.root.rglob("workflow.json"))) == expected
+    assert not queue.dashboard_entries()
+    reopened = WorkflowQueue(queue.root)
+    with reopened.claim_next() as selected:
+        assert selected is None
+    with reopened._transaction(write=False) as db:
+        assert not db.execute("SELECT * FROM group_withdrawals").fetchall()
+    assert not list(queue.root.glob(".group-*"))
+    assert len(enqueue_feature_experiments(reopened, plans)) == len(plans)

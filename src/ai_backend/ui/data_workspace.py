@@ -64,6 +64,7 @@ from ai_backend.training.prediction_horizons import (
 from ai_backend.ui.connection import logger
 from ai_backend.ui.custom_feature_form import custom_feature_button
 from ai_backend.ui.daejeon_policy import policy_picker
+from ai_backend.ui.generation_progress import GenerationProgress, duration, size_mb
 from ai_backend.ui.monthly_selection import MonthlySelection
 from ai_backend.ui.tab_state import TabState
 
@@ -421,6 +422,16 @@ def dataset_workspace(
                         "선택 기간 데이터셋 생성", icon="playlist_add"
                     ).props("unelevated no-caps").disable()
             with ui.column().classes("w-full gap-2") as build_status:
+                with ui.column().classes("w-full gap-1") as period_status:
+                    period_text = ui.label().mark("dataset-progress")
+                    period_bar = ui.linear_progress(value=0, show_value=False).props("rounded")
+                    ui.label("최근 신규 생성 최대 5개월의 중앙값 기준 · 재사용 월은 더 빨리 끝날 수 있습니다.").classes("subtle")
+                    with ui.row():
+                        pause = ui.button("현재 월 완료 후 중단", icon="pause").props("outline no-caps").mark("dataset-pause")
+                        resume = ui.button("이어 생성", icon="play_arrow").mark("dataset-resume")
+                    with ui.expansion("월별 소요 시간과 저장 결과").classes("w-full"):
+                        history = ui.column().classes("gap-1")
+                period_status.set_visibility(False)
                 build_text = (
                     ui.label()
                     .classes("font-semibold")
@@ -719,6 +730,8 @@ def dataset_workspace(
         )
 
     def update_generate() -> None:
+        if not busy:
+            resume.set_visibility(False)
         if range_mode.value == "range":
             estimated.set_enabled(not busy and selected_region == SEOUL)
             policy.set_enabled(not busy and selected_region == DAEJEON)
@@ -1183,8 +1196,19 @@ def dataset_workspace(
         picker.invalidate()
         await load_month_options()
 
-    async def generate_month() -> None:
-        nonlocal busy
+    progress_state = None
+    paused_key = None
+
+    def request_stop():
+        if busy and progress_state:
+            progress_state.stopping = True
+            pause.disable()
+            pause.set_text("중단 예약됨 · 현재 월 저장 후 중단")
+
+    pause.on_click(request_stop)
+
+    async def generate_month(*, continuing=False) -> None:
+        nonlocal busy, progress_state, paused_key
         root = connected_root
         if (
             busy or not refresh.enabled or region_field.value != selected_region
@@ -1227,6 +1251,27 @@ def dataset_workspace(
             return
         if not multiple and (monthly.profile, months[0]) in completed:
             return
+        key = (monthly, monthly.profile, tuple(months), catalog.digest)
+        if continuing and (paused_key != key or not progress_state or not multiple):
+            ui.notify("조건이 바뀌었습니다. 기간과 피처를 다시 확인하세요.", type="warning")
+            return
+        paused_key = None
+        period_status.set_visibility(multiple)
+        resume.set_visibility(False)
+        # 중단 중 원본·로컬 파일·공유본이 달라질 수 있다. 기존 월도 일반 재사용
+        # 경로로 검증하고 필요한 경우 다시 게시한 뒤 이번 실행에 한 번만 집계한다.
+        previous = progress_state.done if continuing else 0
+        progress_state = GenerationProgress(tuple(months))
+        history.clear()
+        pause.set_text("현재 월 완료 후 중단")
+        pause.set_visibility(multiple)
+        pause.enable()
+
+        def update_period():
+            period_text.set_text(progress_state.summary())
+            period_bar.set_value(progress_state.done / len(months))
+
+        update_period()
         busy = True
         controls = [refresh, region_field, range_mode, month_field, drive_field]
         if horizon_field is not None:
@@ -1239,26 +1284,52 @@ def dataset_workspace(
         try:
             for number, month in enumerate(months, 1):
                 prefix = f"[{number}/{len(months)}] " if multiple else ""
-                if not await build_one(monthly, month, prefix, reuse=multiple):
+                if number <= previous:
+                    prefix += "완료 월 재확인 · "
+                started = monotonic()
+                outcome = await build_one(monthly, month, prefix, reuse=multiple)
+                if not outcome:
+                    if multiple:
+                        paused_key = key
                     break
+                reused, delivery = outcome
+                seconds = monotonic() - started
+                size = await run.io_bound(size_mb, monthly.folder(month))
+                progress_state.finish(seconds, size, reused)
+                update_period()
+                with history:
+                    ui.label(f"{month} · {'재사용' if reused else '생성'} · {duration(seconds)} · {delivery}")
                 done += 1
+                if multiple and progress_state.stopping and done < len(months):
+                    paused_key = key
+                    build_text.set_text(f"중단 완료 · 다음 월 {months[done]}")
+                    break
             else:
                 if multiple:
                     build_text.set_text(f"기간 생성 완료 · 기존 결과 포함 {done}개월")
             if done or multiple:
-                await reload_entries()
+                if paused_key is None:
+                    await reload_entries()
+                # 일시 중단·실패 시 선택기는 보존하고 성공한 월은 학습 탭에 즉시 알린다.
                 if done:
                     on_generated(monthly.profile)
         finally:
             busy = False
+            pause.set_visibility(False)
             picker.set_enabled(True)
             # reload_entries가 새로 그린 현재 체크박스를 활성화한다.
             for control in (*controls, *feature_boxes):
                 if not control.is_deleted:
                     control.enable()
             update_generate()
+            resume.set_visibility(paused_key is not None)
 
-    async def build_one(monthly: MonthlyPipeline, month: str, prefix: str, *, reuse: bool) -> bool:
+    async def continue_months():
+        await generate_month(continuing=True)
+
+    resume.on_click(continue_months)
+
+    async def build_one(monthly: MonthlyPipeline, month: str, prefix: str, *, reuse: bool):
         """한 달의 입력과 결과를 검증한 뒤 다음 달로 진행한다."""
         updates: SimpleQueue[BuildStage | BatchProgress] = SimpleQueue()
         batch: BatchProgress | None = None
@@ -1295,6 +1366,8 @@ def dataset_workspace(
 
         def poll_stage() -> None:
             nonlocal active_stage, batch
+            if reuse:
+                period_text.set_text(progress_state.summary(monotonic() - started))
             previous = (active_stage, batch)
             try:
                 while True:
@@ -1366,9 +1439,10 @@ def dataset_workspace(
                     notice = f"{month} 로컬 전용 · Drive 공유 제외"
                     build_detail.set_text(f"{details} · {notice}")
                     ui.notify(notice)
-                    return True
+                    return result is None, "로컬 전용"
             if monthly.region == DAEJEON and monthly.unified_revision is None:
                 build_detail.set_text(f"정답 정책 {monthly.target_policy} · {details}")
+                return result is None, "로컬 저장"
             else:
                 build_detail.set_text(f"{details} · 공유 Drive에 복사 중…")
                 try:
@@ -1380,9 +1454,10 @@ def dataset_workspace(
                     if reuse:
                         build_text.set_text(f"{prefix}{month} 로컬 저장 완료 · 공유 중단")
                         return False
+                    return result is None, "로컬 저장 · 공유 실패"
                 else:
                     build_detail.set_text(f"{details} · Drive 공유 완료 · {published}")
-            return True
+            return result is None, "Drive 공유 완료"
         finally:
             timer.cancel()
 
