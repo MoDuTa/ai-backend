@@ -408,6 +408,7 @@ def score_model_c(
         drive_root=drive_root,
         selection_metric=selection_metric,
         include_inventory=include_inventory and data.region == SEOUL,
+        demand_region=data.region if include_inventory else None,
         checkpoint=checkpoint,
         horizon=data.horizon,
     )

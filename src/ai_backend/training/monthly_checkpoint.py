@@ -236,6 +236,13 @@ class MonthlyCheckpoint:
         curr_inputs = identity.get("inputs")
         if not isinstance(prev_inputs, dict) or not isinstance(curr_inputs, dict):
             return
+        previous_demand = previous.get("demand_baseline", {}).get("inputs", {})
+        current_demand = identity.get("demand_baseline", {}).get("inputs", {})
+        if "demand_baseline" in identity and (missing := previous_demand.keys() - current_demand.keys()):
+            raise OSError(
+                f"{month} 이전에 사용한 대여·반납 기준선 입력에 접근할 수 없습니다. "
+                + ", ".join(sorted(missing))
+            )
         # next는 검증 기간 안의 월 경계에서만 입력으로 선택된다.
         for key in ("stock", "next"):
             if prev_inputs.get(key) and "stock" in curr_inputs:

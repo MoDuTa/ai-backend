@@ -190,6 +190,39 @@ def test_daejeon_policy_labels_and_comparison_notice():
     asyncio.run(interact())
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_web_shows_demand_baselines_and_can_switch_month(region):
+    recorded = report(1, 1)
+    recorded["region"] = region
+    metrics = {"samples": 3, "candidate_samples": 5, "mae": 1., "rmse": 1., "wape": 10.}
+    comparison = {
+        "methods": {method: metrics for method in ("model", "zero_demand", "historical_mean")},
+        "mae_improvement_pct": {"zero_demand": 0., "historical_mean": 0.},
+    }
+    recorded["demand_comparison"] = {
+        "overall": {"rental_0_30": comparison},
+        "monthly": {"2024-03": {"return_0_30": comparison}},
+    }
+
+    def page():
+        comparison_panel({"current": recorded}, {"current": "실행"})
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("대여·반납량 기준선 비교")
+            [table] = user.find(marker="demand-comparison").elements
+            assert {row["method"] for row in table.rows} == {"모델 C", "0건", "56일 평균"}
+            assert all(row["samples"] == "3 / 5" for row in table.rows)
+            [period] = user.find(kind=ui.select, content="평가 월").elements
+            with user:
+                period.set_value("2024-03")
+            [table] = user.find(marker="demand-comparison").elements
+            assert all(row["target"] == "0~30분 반납" for row in table.rows)
+
+    asyncio.run(interact())
+
+
 def test_changing_comparison_metric_updates_scores_units_and_rank():
     first, second = report(1, 5), report(2, 4)
 

@@ -22,6 +22,7 @@ from ai_backend.features.registry import (
 )
 from ai_backend.scratch import scratch_root
 from ai_backend.storage.inputs import input_path
+from ai_backend.training import demand_baselines
 from ai_backend.training.flow_errors import FlowErrors
 from ai_backend.training.inventory_benchmarks import (
     HISTORY_DAYS,
@@ -168,11 +169,28 @@ def score_flows(
     source: str,
     features: ScoringFeatures,
     horizon=DEFAULT_HORIZON,
+    *,
+    baseline_scores: dict[str, FlowErrors] | None = None,
+    has_history: bool = False,
 ) -> dict[str, FlowErrors]:
     scores = {key: FlowErrors() for key in horizon.flow_metrics}
     labels = ", ".join(f"x.target_{target}" for target in horizon.targets)
+    joins = ""
+    projection = ""
+    if has_history:
+        offsets = {int(key.split("_")[1]) for key in horizon.flow_metrics}
+        for offset in sorted(offsets):
+            ref = f"(x.prediction_at_kst + INTERVAL '{offset} minutes')"
+            joins += f""" LEFT JOIN demand_history h{offset}
+                ON h{offset}.station_no=x.station_no
+                AND h{offset}.weekday=isodow({ref})
+                AND h{offset}.slot=hour({ref})*6+minute({ref})//10 """
+        for key in horizon.flow_metrics:
+            direction, start, end = key.split("_")
+            projection += f", h{start}.{direction}_{int(end)-int(start)}"
     batches = db.sql(
-        f"SELECT {features.fields}, {labels} FROM read_parquet(?) x {features.joins}",
+        f"""SELECT {features.fields}, {labels}{projection}
+             FROM read_parquet(?) x {features.joins} {joins}""",
         params=[source],
     )
     for batch in batches.to_arrow_reader(feature_batch_rows(features.count)):
@@ -189,8 +207,19 @@ def score_flows(
         for values in actuals.values():
             eligible |= np.isfinite(values)
         candidates = int(eligible.sum())
+        if baseline_scores is not None:
+            index = features.count + len(horizon.targets)
+            history = {
+                key: batch.column(index + i).to_numpy(zero_copy_only=False)
+                if has_history else np.full(batch.num_rows, np.nan)
+                for i, key in enumerate(horizon.flow_metrics)
+            }
         for key in horizon.targets:
             scores[key].add_pairs(actuals[key], estimates[key], candidates)
+            if baseline_scores is not None:
+                demand_baselines.add_comparison(
+                    baseline_scores, key, actuals[key], estimates[key], history[key]
+                )
         for mode in ("rental", "return"):
             # 행별로 합산한 관측값과 예측값 간 오차를 계산한다. 결측은 뒤 누적 구간에도 유지된다.
             actual = actuals[f"{mode}_0_30"]
@@ -199,7 +228,12 @@ def score_flows(
                 key = f"{mode}_{start}_{end}"
                 actual = actual + actuals[key]
                 prediction = prediction + estimates[key]
-                scores[f"{mode}_0_{end}"].add_pairs(actual, prediction, candidates)
+                cumulative = f"{mode}_0_{end}"
+                scores[cumulative].add_pairs(actual, prediction, candidates)
+                if baseline_scores is not None:
+                    demand_baselines.add_comparison(
+                        baseline_scores, cumulative, actual, prediction, history[cumulative]
+                    )
     return scores
 
 
@@ -450,11 +484,15 @@ def evaluate_months(
     include_inventory: bool = True,
     checkpoint: MonthlyCheckpoint | None = None,
     horizon: PredictionHorizon = DEFAULT_HORIZON,
+    demand_region: str | None = None,
 ) -> dict:
     """Score flows for every run; tuning trials can skip inventory and its historical baselines."""
     selection_metric = normalize_selection_metric(selection_metric)
     monthly, inventory_notes = {}, []
     totals = {key: FlowErrors() for key in horizon.flow_metrics}
+    demand_monthly, demand_sources = {}, {}
+    if demand_region is not None:
+        totals.update(demand_baselines.score_keys(horizon))
     durations = horizon.inventory_minutes if include_inventory else ()
     failures = {m: {} for m in durations}
     comparisons = {m: {} for m in durations}
@@ -544,7 +582,7 @@ def evaluate_months(
             evidence = selected_evidence()
         return directories, evidence, listings
 
-    def compute(month, identity, evidence):
+    def compute(month, identity, evidence, demand_files):
         # 체크포인트 검증은 모든 예측 구간에 같은 입력 목록을 사용한다.
         stock_dir = inventory_dir
         selected_files = None
@@ -569,7 +607,16 @@ def evaluate_months(
                     flow_only=not durations,
                 )
                 stock_file = flow_file
-            scores = score_flows(db, str(flow_file), month_features, horizon)
+            baseline_scores = (
+                demand_baselines.score_keys(horizon) if demand_region is not None else None
+            )
+            with demand_baselines.demand_history(db, demand_files, month, horizon) as has_history:
+                scores = score_flows(
+                    db, str(flow_file), month_features, horizon,
+                    baseline_scores=baseline_scores, has_history=has_history,
+                )
+            if baseline_scores is not None:
+                scores.update(baseline_scores)
             stocks = {}
             for minutes in durations:
                 inventory = InventoryScores(candidates=None)
@@ -666,8 +713,19 @@ def evaluate_months(
         directories, evidence, listings = (
             fixed_selection if fixed_selection is not None else selection(month)
         )
+        demand_files = (
+            demand_baselines.history_files(month, demand_region, drive_root, rental_dir)
+            if demand_region is not None else {}
+        )
+        if demand_region is not None:
+            demand_sources[month] = demand_baselines.history_versions(demand_files)
         if checkpoint:
             identity = month_identity(month, directories, evidence, listings)
+            if demand_region is not None:
+                identity["demand_baseline"] = {
+                    "version": demand_baselines.VERSION,
+                    "inputs": demand_sources[month],
+                }
             present = (
                 {
                     key
@@ -690,9 +748,11 @@ def evaluate_months(
                 # Preserve the selected inputs even if prediction or final verification fails.
                 checkpoint.save(month, identity, {}, {}, partial=True)
             try:
-                scores, stocks = compute(month, identity, evidence)
+                scores, stocks = compute(month, identity, evidence, demand_files)
             except MemoryError as exc:
                 raise MemoryError(f"{month} 평가 중 메모리 부족") from exc
+            if demand_files and demand_baselines.history_versions(demand_files) != demand_sources[month]:
+                raise ValueError(f"{month} 대여·반납 기준선 입력이 검증 중 변경되었습니다.")
             if checkpoint:
                 if durations:
                     current_dirs, current_evidence, current_files = selection()
@@ -715,7 +775,9 @@ def evaluate_months(
                 checkpoint.save(month, identity, scores, stocks)
         else:
             scores, stocks = cached
-        monthly[month] = {key: errors.report() for key, errors in scores.items()}
+        monthly[month] = {key: scores[key].report() for key in horizon.flow_metrics}
+        if demand_region is not None:
+            demand_monthly[month] = demand_baselines.comparison(scores, horizon)
         for key, errors in scores.items():
             totals[key].merge(errors)
         for minutes, inventory in stocks.items():
@@ -725,7 +787,7 @@ def evaluate_months(
     if snapshot is not None:
         _, final_evidence, final_files = selection()
         snapshot.verify(final_evidence, final_files)
-    overall = {key: errors.report() for key, errors in totals.items()}
+    overall = {key: totals[key].report() for key in horizon.flow_metrics}
     pooled = FlowErrors()
     for target in horizon.targets:
         pooled.merge(totals[target])
@@ -755,6 +817,14 @@ def evaluate_months(
         "selection_metric": selection_metric,
         "selection_score": target_averages["overall"][selection_metric],
     }
+    if demand_region is not None:
+        report["demand_comparison"] = {
+            "version": demand_baselines.VERSION,
+            "history_days": HISTORY_DAYS,
+            "inputs": demand_sources,
+            "overall": demand_baselines.comparison(totals, horizon),
+            "monthly": demand_monthly,
+        }
     if include_inventory:
         report["inventory_notes"] = inventory_notes
         report["inventory_breakdown"] = {
