@@ -181,3 +181,16 @@ def test_presets_policy_and_model_guards(sample):
     with pytest.raises(ValueError, match="120분"):
         validation.validate_day(sample, Settings("D", DAY, "model-c", 10))
     assert not list(recording.root().iterdir())
+
+
+def test_v2_replay_day_remains_excluded_after_archival(sample):
+    from ai_backend.rebalancing.evaluation import holdout
+
+    key = validation.validate_day(sample, Settings("A", DAY, "average", 0))
+    assert recording.read_manifest(key)["schema"] == 2
+    day = DAY.isoformat()
+    assert "재생" in holdout.exclusion_reasons("seoul", ())[day]
+    # 구판 조회 범위에서 v2를 격리하더라도 사용일은 별도 원장에 남아야 한다.
+    assert "validation" in holdout._usage(holdout._claims())[day]
+    (recording.root() / key).rename(sample / "archive-v2")
+    assert "validation" in holdout.exclusion_reasons("seoul", ())[day]

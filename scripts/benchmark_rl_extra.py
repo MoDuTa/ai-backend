@@ -153,7 +153,7 @@ def advanced(args, data, mode, meter, factory, stack):
                 rows = model.active_rows(env.current)
                 next_value = model.value(rows.features, rows.centers).item()
         # 업데이트 재호출 중의 actor·critic 시간까지 B17에 합산한다.
-        before = dict(meter.times)
+        before = meter.times.copy()
         with meter.section("B17"):
             report = _update(model, optimizer, samples, next_value, settings, rng)
             if cuda:

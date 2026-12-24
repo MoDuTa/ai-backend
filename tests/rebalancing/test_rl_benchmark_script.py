@@ -153,37 +153,45 @@ def test_regression_summary_keeps_repeats_separate_and_checks_counts(bench, tmp_
         bench.regression_summary(row)
 
 
-@pytest.mark.parametrize("mode", ["01", "02", "06", "07", "08"])
-def test_two_steps_on_small_network(bench, tmp_path, mode):
+@pytest.mark.parametrize(
+    "mode,active", [(m, True) for m in ("01", "02", "06", "07", "08")] + [("08", False)]
+)
+def test_steps_on_small_network(bench, tmp_path, mode, active):
     if mode in ("07", "08"):
         pytest.importorskip("gymnasium")
     if mode == "08":
         pytest.importorskip("torch")
     at = datetime(2025, 7, 2, tzinfo=timezone(timedelta(hours=9)))
+    usage = Usage(0, 0) if active else Usage()
+    steps = 2 if active else 1
     stations = tuple(
-        StationState(str(i), None, 10, count, True, usage_history=(Usage(0, 0),) * 6)
+        StationState(str(i), None, 10, count, True, usage_history=(usage,) * 6)
         for i, count in enumerate([0, 6, 12], 1)
     )
     locations = {str(i): (37.5, 127 + i / 1000) for i in range(1, 4)}
     city = mock_network(NetworkSnapshot(at, stations), locations, 1)
     data = CityDay("2025-06", city, locations, (), (), frozenset(), {}, {}, 0, ())
-    args = Namespace(day=at.date(), steps=2, seed=42, out=tmp_path, device="cpu")
+    args = Namespace(day=at.date(), steps=steps, seed=42, out=tmp_path, device="cpu")
     predictor = FixedDemandPredictor(
         StationForecast(Demand(1, 1), Demand(1, 1), Demand(2, 2))
     )
     meter = bench.Meter()
     times = bench.run(args, data, mode, None if mode == "01" else predictor, meter)
-    assert len(times) == 2
-    assert meter.calls["B15"] == 2
+    assert len(times) == steps
+    assert meter.calls["B15"] == steps
     assert meter.calls["B17"] == int(mode == "08")
-    assert meter.totals["balanced_steps"] == 2
+    assert meter.totals["balanced_steps"] == steps
     if mode in ("07", "08"):
         assert [item["at"] for item in meter.coverage] == [
-            at.isoformat(),
-            (at + timedelta(minutes=10)).isoformat(),
+            (at + timedelta(minutes=10 * i)).isoformat() for i in range(steps)
         ]
-        assert [item["active"] for item in meter.coverage] == [3, 3]
+        assert [item["active"] for item in meter.coverage] == [
+            3 if active else 0
+        ] * steps
         if mode == "08":
-            assert meter.totals["trained_actions"] == 6
+            assert meter.totals["trained_actions"] == (6 if active else 0)
+            if not active:
+                assert meter.times["actor"] == 0
+                assert meter.totals["checkpoint_bytes"] > 0
     assert [station.inventory for station in city.stations] == [0, 6, 12]
     assert not list(tmp_path.iterdir())
