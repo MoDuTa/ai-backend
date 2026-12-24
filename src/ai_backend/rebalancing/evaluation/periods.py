@@ -14,6 +14,10 @@ KST = timezone(timedelta(hours=9))
 class PeriodConflict(ValueError):
     """이미 사용한 기간 또는 실제 마감을 넘긴 근거."""
 
+    def __init__(self, message, *, days=()):
+        super().__init__(message)
+        self.days = tuple(days)
+
 
 class InsufficientInput(ValueError):
     """유출을 확인한 경우와 달리 표본 또는 시각 근거가 부족하다."""

@@ -236,7 +236,8 @@ def test_offline_model_c_timing_and_duplicate_keys(tmp_path):
             fixed_forecasts(db, features, AT.date(), scorer, targets)
 
 
-def test_reserve_final_dates_and_require_matched_policies():
+def test_reserve_final_dates_and_require_matched_policies(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="최종 시험"):
         experiments.run_batch(
             None, None, [AT.date()], [1], [], [], 0, test_days=[AT.date()]

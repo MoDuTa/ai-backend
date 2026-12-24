@@ -54,9 +54,16 @@ def check_unused(days, region=SEOUL):
                 for path in claims.iterdir()
                 if re.fullmatch("[a-f0-9]{32}", path.name)
             )
-    for day in days:
-        if any((folder / f"{day.isoformat()}.lock").exists() for folder in folders):
-            raise PeriodConflict(f"{day}은 이미 최종 시험에 사용한 날짜입니다.")
+    locked = [
+        day
+        for day in days
+        if any((folder / f"{day.isoformat()}.lock").exists() for folder in folders)
+    ]
+    if locked:
+        raise PeriodConflict(
+            f"{', '.join(map(str, locked))}은 이미 최종 시험에 사용한 날짜입니다.",
+            days=locked,
+        )
 
 
 def _usage(claims):
@@ -134,6 +141,12 @@ def blockers(entry):
     if entry["phase"] != "validation":
         return ["최종 시험은 재선정에 사용할 수 없습니다."]
     reasons = []
+    if entry.get("purpose") != "main" or any(
+        pair[kind]["spec"].get("purpose") != "main"
+        for pair in entry["policies"].values()
+        for kind in "EF"
+    ):
+        reasons.append("본 실험용 E·F 정책과 본 실험 검증 기록 필요")
     decision = entry["decision"]
     required = (
         "fewer_failures",

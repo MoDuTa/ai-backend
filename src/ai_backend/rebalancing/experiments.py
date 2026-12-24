@@ -50,7 +50,10 @@ def _check_pair(e, f, days):
             raise ValueError(f"E·F 학습 조건이 다릅니다. {key}")
     training = tuple(date.fromisoformat(d) for d in left["inputs"]["days"])
     if not training or max(training) >= min(days):
-        raise ValueError("정책 학습 마지막 날 이후의 검증일을 선택하세요.")
+        raise PeriodConflict(
+            "정책 학습 마지막 날 이후의 검증일을 선택하세요.",
+            days=[d for d in days if not training or d <= max(training)],
+        )
     if e["steps"] != f["steps"] or any(
         left["policy"][k] != right["policy"][k] for k in ("station_ids", "center_ids")
     ):
@@ -128,8 +131,6 @@ def run_batch(
         or len(set(seeds)) != len(seeds)
     ):
         raise ValueError("중복 없는 검증일과 시민 시드가 필요합니다.")
-    if test_days and max(days) >= min(test_days):
-        raise ValueError("최종 시험일은 검증일 이후로 분리하세요.")
     area = get_region(region)
     if area.mileage_only:
         raise ValueError("대전은 A~G 일괄 실험 대신 마일리지 하루 검증을 사용하세요.")
@@ -140,25 +141,10 @@ def run_batch(
     from .evaluation.holdout import check_unused, record_usage
     from .policy_checkpoints import _code_hash
 
-    check_unused(days, region)
     pinned = {} if _trial is None else {"frozen": _trial.steps}
     if _trial:
         purpose = _trial.entry.get("purpose", DEVELOPMENT)
     check_purpose(purpose)
-    pairs, records = _policies(
-        ids_e, ids_f, days, region=region, purpose=purpose, **pinned
-    )
-    spec = next(iter(records.values()))["E"]["spec"]
-    experiment = Experiment(**spec.get("experiment", {}))
-    training = spec["inputs"]["days"]
-    # 이전 일괄 기록은 학습 날짜 목록만 저장했고 시민 반응은 기본값이었다.
-    intercept = (
-        next(iter(training.values())).get("citizen_intercept", -1.5)
-        if isinstance(training, dict)
-        else -1.5
-    )
-    code_hash = _code_hash()
-    training_start = min(next(iter(records.values()))["E"]["spec"]["inputs"]["days"])
     root = area.directory("experiments")
     root.mkdir(parents=True, exist_ok=True)
     output = root / (_trial.output if _trial else uuid4().hex)
@@ -170,6 +156,28 @@ def run_batch(
             area, days, "test" if _trial else "batch", purpose, output.name
         ) as audit,
     ):
+        if test_days and max(days) >= min(test_days):
+            raise PeriodConflict(
+                "최종 시험일은 검증일 이후로 분리하세요.",
+                days=[d for d in days if d >= min(test_days)],
+            )
+        check_unused(days, region)
+        pairs, records = _policies(
+            ids_e, ids_f, days, region=region, purpose=purpose, **pinned
+        )
+        spec = next(iter(records.values()))["E"]["spec"]
+        experiment = Experiment(**spec.get("experiment", {}))
+        training = spec["inputs"]["days"]
+        # 이전 일괄 기록은 학습 날짜 목록만 저장했고 시민 반응은 기본값이었다.
+        intercept = (
+            next(iter(training.values())).get("citizen_intercept", -1.5)
+            if isinstance(training, dict)
+            else -1.5
+        )
+        code_hash = _code_hash()
+        training_start = min(
+            next(iter(records.values()))["E"]["spec"]["inputs"]["days"]
+        )
         stage = Path(tmp) / "result"
         audit.policy(training, seeds)
         audit.report["training_seeds"] = list(pairs)
@@ -279,6 +287,7 @@ def run_batch(
         checksum = _save(stage / "summary.json", summary)
         (stage / "COMPLETE").write_text(checksum, encoding="ascii")
         publish_directory(stage, output)
+        audit.published = True
     return output, summary
 
 

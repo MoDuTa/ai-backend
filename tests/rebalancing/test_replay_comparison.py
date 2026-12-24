@@ -86,7 +86,11 @@ def candidate(tmp_path, monkeypatch, monthly_inputs):
     folder.mkdir(parents=True)
     training = [f"2025-02-{d:02}" for d in range(1, 15)]
     pair = {
-        k: {"run_id": k, "steps": 1440, "spec": {"inputs": {"days": training}}}
+        k: {
+            "run_id": k,
+            "steps": 1440,
+            "spec": {"inputs": {"days": training}, "purpose": "main"},
+        }
         for k in "EF"
     }
     entry = {
@@ -122,6 +126,19 @@ def candidate(tmp_path, monkeypatch, monthly_inputs):
         "code_sha256": "v1",
         "average_version": AVERAGE_VERSION,
         "files": {},
+    }
+    entry["purpose"] = "main"
+    entry["model_c"]["period_evidence"] = {
+        "available_at": "2025-03-01T00:00:00+09:00",
+        "targets": [
+            {
+                "prediction_at": d + "T22:00:00+09:00",
+                "minutes": 120,
+                "kind": "transactions",
+                "split_end": end + "T00:00:00+09:00",
+            }
+            for d, end in [("2025-01-31", "2025-02-01"), ("2025-02-28", "2025-03-01")]
+        ],
     }
     entry["input_versions"] = monthly_inputs(
         tmp_path,
@@ -259,6 +276,8 @@ def test_reused_date_and_tuning_period_block_before_claim(candidate):
 @pytest.mark.parametrize("selection", [[], ["2025-03"], ["2025-06"]])
 def test_final_requires_selection_before_validation_and_trial(candidate, selection):
     entry, save = candidate
+    # 월 변경 시 기존 2월 정답 근거와의 불일치보다 선정 기간 자체를 검사한다.
+    entry["model_c"].pop("period_evidence")
     entry["model_c"]["validation_months"] = selection
     with pytest.raises(ValueError, match="검증"):
         holdout.Trial(save())
@@ -281,8 +300,12 @@ def test_failed_validation_short_history_and_tamper(candidate):
         holdout.summary("../outside")
 
 
-@pytest.mark.parametrize("broken", [True, False])
-def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, broken):
+@pytest.mark.parametrize(
+    "broken, audit_failure", [(True, False), (False, False), (False, True)]
+)
+def test_frozen_batch_uses_only_reserved_dates_once(
+    candidate, monkeypatch, broken, audit_failure, caplog
+):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from collections import Counter
@@ -313,7 +336,7 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
             return object()
 
     def restore(e, f, days, *, region, frozen, purpose):
-        assert purpose == "development"
+        assert purpose == "main"
         assert region == "seoul"
         assert (e, f, frozen) == (["E"], ["F"], {"E": 1440, "F": 1440})
         return {7: (None, None)}, {7: entry["policies"]["7"]}
@@ -389,6 +412,12 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
         assert not executed and not (holdout._claims() / trial.key).exists()
         path.write_bytes(previous)
 
+    if audit_failure:
+
+        def fail_write(self):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(experiments.Preflight, "_write_report", fail_write)
     if broken:
         with pytest.raises(RuntimeError, match="중단"):
             trial.run(drive, None)
@@ -396,6 +425,9 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
         assert not (holdout.batches() / trial.output).exists()
     else:
         trial.run(drive, None)
+        assert not (holdout._claims() / trial.key / "FAILED").exists()
+        if audit_failure:
+            assert trial.output in caplog.text and "disk full" in caplog.text
         saved = holdout.summary(trial.output)
         assert saved["phase"] == "final" and saved["candidate"] == trial.key
         assert saved["test_dates"] == executed == entry["reserved_test_dates"]
@@ -485,19 +517,6 @@ def test_reserved_periods_checked_before_claim(candidate, monkeypatch, conflict)
     )
 
     entry, save = candidate
-    entry["purpose"] = "main"
-    entry["model_c"]["period_evidence"] = {
-        "available_at": "2025-03-01T00:00:00+09:00",
-        "targets": [
-            {
-                "prediction_at": d + "T22:00:00+09:00",
-                "minutes": 120,
-                "kind": "transactions",
-                "split_end": end + "T00:00:00+09:00",
-            }
-            for d, end in [("2025-01-31", "2025-02-01"), ("2025-02-28", "2025-03-01")]
-        ],
-    }
     datasets = Path(entry["input_versions"]["datasets"])
     source = SimpleNamespace(
         source=datasets / "features-test",
@@ -545,3 +564,45 @@ def test_reserved_periods_checked_before_claim(candidate, monkeypatch, conflict)
     with pytest.raises(ValueError, match="판본"):
         trial.run(Path.cwd(), None)
     assert not (holdout._claims() / trial.key).exists()
+
+
+@pytest.mark.parametrize("purpose", ["development", None])
+def test_only_main_validation_can_open_final(candidate, purpose):
+    entry, save = candidate
+    if purpose:
+        entry["purpose"] = purpose
+    else:
+        del entry["purpose"]
+    with pytest.raises(ValueError, match="본 실험"):
+        holdout.Trial(save())
+    assert not (holdout._claims() / entry["run_id"]).exists()
+
+
+def test_locked_dates_are_audited_before_input_access(candidate):
+    from ai_backend.rebalancing import experiments
+    from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
+
+    _, save = candidate
+    trial = holdout.Trial(save())
+    _claim(trial)
+    first, second, last = trial.days
+    with pytest.raises(holdout.PeriodConflict, match="이미 최종 시험"):
+        experiments.run_batch(
+            Path.cwd(),
+            None,
+            [first, second, date(2025, 4, 4)],
+            [1],
+            ["E"],
+            ["F"],
+            30000,
+        )
+    with pytest.raises(holdout.PeriodConflict, match="이미 최종 시험"):
+        validate_day(Path.cwd(), Settings("C", last, "average", 10))
+    reports = {}
+    for path in holdout.get_region("seoul").directory("preflight").glob("*.json"):
+        report = json.loads(path.read_bytes())
+        assert report["failure"]["status"] == "conflict"
+        reports[report["phase"]] = report["dates"]["2025-04"]
+    assert set(reports["batch"]["excluded"]) == {str(first), str(second)}
+    assert reports["batch"]["pending"] == ["2025-04-04"]
+    assert list(reports["validation"]["excluded"]) == [str(last)]
