@@ -5,6 +5,7 @@ import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -46,6 +47,69 @@ def make_job(queue, region="seoul"):
         region=region,
     )
     return create_workflow(queue.root, request)
+
+
+@pytest.mark.parametrize(("region", "attempt"), [("seoul", 0), ("daejeon", 1)])
+def test_registration_timeout_after_claim_preserves_fifo(queue, monkeypatch, region, attempt):
+    from ai_backend.flows import workflow_state
+
+    first, second = make_job(queue, region), make_job(queue, region)
+    if attempt:
+        first.update(status="failed", attempt=attempt, error="이전 실패")
+    original = queue.enqueue(first)
+    registered, release = Event(), Event()
+    register = queue._register
+
+    def hold_registration(jobs):
+        entries = register(jobs)
+        registered.set()
+        assert release.wait(10)
+        return entries
+
+    monkeypatch.setattr(queue, "_register", hold_registration)
+    monkeypatch.setattr(workflow_state, "sleep", lambda _: None)
+    def register_after_claim(_):
+        nonlocal future
+        assert queue.entries(status="running")[0].id == original.id
+        future = pool.submit(queue.enqueue, second)
+        assert registered.wait(5)
+
+    future = None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with pytest.raises(FileExistsError):
+                run_queue(queue, stop_on_error=True, progress=register_after_claim)
+        finally:
+            release.set()
+        waiting = future.result()
+
+    assert queue.entries() == [original, waiting]
+    assert first.read()["attempt"] == attempt
+    assert queue.pending_outcome() is None
+    with queue._transaction(write=False) as db:
+        assert not db.execute("SELECT id FROM fail_fast").fetchall()
+    executed = []
+
+    def execute(root, job_id):
+        executed.append(job_id)
+        return job_id
+
+    monkeypatch.setattr(training_pipeline, "training_workflow", execute)
+    assert run_queue(queue) == QueueResult(2, 0, False)
+    assert executed == [first.id, second.id]
+    assert first.read()["attempt"] == attempt + 1
+
+
+def test_unrelated_file_exists_before_start_is_still_a_failure(queue):
+    queue.enqueue(make_job(queue))
+
+    def fail(_):
+        raise FileExistsError("다른 파일 오류")
+
+    with pytest.raises(FileExistsError, match="다른 파일 오류"):
+        run_queue(queue, progress=fail)
+    assert queue.entries()[0].status == "failed"
+    assert queue.pending_outcome().failed
 
 
 def test_registration_timeout_keeps_job_queued_with_warning_callback(queue, monkeypatch):

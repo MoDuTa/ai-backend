@@ -105,6 +105,10 @@ def check_execution_order(job: WorkflowRecord, region: str) -> int | None:
     return active[0]
 
 
+class StartRegistrationTimeout(FileExistsError):
+    """실행 차수를 기록하기 전 등록 잠금 대기 시간이 초과됐다."""
+
+
 class InvalidQueueEntry(ValueError):
     """실행 전에 명세가 사라졌거나 달라져 실패로 기록한 항목."""
 
@@ -673,7 +677,7 @@ class WorkflowQueue:
                 db.execute("INSERT INTO recovered_stops VALUES (?)", (entry.id,))
 
     def _reconcile(
-        self, entry: QueueEntry, *, error: str = ""
+        self, entry: QueueEntry, *, error: Exception | None = None
     ) -> None:
         # 프로세스가 모델 게시와 DB 갱신 사이에 종료됐을 수도 있다.
         try:
@@ -686,17 +690,32 @@ class WorkflowQueue:
             self._finish(entry, "failed", str(exc))
             return
         # 재시도 시작 전에 종료되면 이전 시도의 실패·정지 결과를 복사하지 않는다.
+        if (
+            isinstance(error, StartRegistrationTimeout)
+            and data["attempt"] == entry.queued_attempt
+            and status != "completed"
+        ):
+            # 실행을 시작하지 못했으므로 등록 순서와 이전 시도의 기록을 그대로 둔다.
+            with self._transaction() as db:
+                db.execute(
+                    "UPDATE queue_entries SET status='queued', started_at=NULL "
+                    "WHERE id=? AND status='running'",
+                    (entry.id,),
+                )
+                db.execute("DELETE FROM fail_fast WHERE id=?", (entry.id,))
+            return
+
         started = data["attempt"] > entry.queued_attempt
         if status == "completed" or (status in ("stopped", "failed") and started):
             self._finish(
-                entry, status, data.get("error") or error,
+                entry, status, data.get("error") or (str(error) if error is not None else ""),
                 stop_requested=status == "stopped"
                 or (status == "failed" and data.get("stop_requested") is True),
             )
-        elif error:
+        elif error is not None:
             # finish_stop 저장에 실패하면 디스크에는 아직 stopping이 남아 있다.
             self._finish(
-                entry, "failed", error, stop_requested=started and status == "stopping"
+                entry, "failed", str(error), stop_requested=started and status == "stopping"
             )
         else:
             self._finish(
@@ -831,7 +850,7 @@ class WorkflowQueue:
                 try:
                     yield job
                 except Exception as exc:
-                    self._reconcile(entry, error=str(exc))
+                    self._reconcile(entry, error=exc)
                     raise
                 else:
                     self._reconcile(entry)
