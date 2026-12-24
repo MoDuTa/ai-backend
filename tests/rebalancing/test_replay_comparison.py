@@ -719,11 +719,17 @@ def test_unified_feature_mismatch_before_claim(candidate, monkeypatch, issue, me
 
 
 @pytest.mark.parametrize(
-    ("column", "error"),
-    [("prediction_at_kst", "대여소·시각 키"), ("month_of_year", "피처 열 누락")],
+    ("column", "replacement", "error"),
+    [
+        ("prediction_at_kst", None, "대여소·시각 키"),
+        ("month_of_year", None, "피처 열 누락"),
+        ("prediction_at_kst", "2025-04-01 00:00:00", "prediction_at_kst.*TIMESTAMP"),
+        ("prediction_at_kst", 1743465600, "prediction_at_kst.*TIMESTAMP"),
+    ],
+    ids=["missing-key", "missing-feature", "varchar-time", "bigint-time"],
 )
 def test_legacy_feature_mismatch_before_claim(
-    candidate, monkeypatch, monthly_model, column, error
+    candidate, monkeypatch, monthly_model, column, replacement, error
 ):
     from dataclasses import replace
     from types import SimpleNamespace
@@ -752,7 +758,12 @@ def test_legacy_feature_mismatch_before_claim(
         path = folder / month / "features.parquet"
         table = pq.read_table(path).append_column("month_of_year", pa.array([3]))
         if month == "2025-04":
-            table = table.drop([column])
+            if replacement is None:
+                table = table.drop([column])
+            else:
+                table = table.set_column(
+                    table.schema.get_field_index(column), column, pa.array([replacement])
+                )
         pq.write_table(table, path)
         manifest = path.with_name("manifest.json")
         info = json.loads(manifest.read_bytes())
