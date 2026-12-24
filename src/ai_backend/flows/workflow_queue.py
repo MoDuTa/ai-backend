@@ -415,8 +415,8 @@ class WorkflowQueue:
                     if wait:
                         raise
                     continue
-                except (FileNotFoundError, ValueError) as exc:
-                    # 지역 폴더 자체가 사라진 경우도 해당 지역에만 경고한다.
+                except (OSError, ValueError) as exc:
+                    # 폴더 누락이나 잠금 파일 접근 오류는 해당 지역에만 경고한다.
                     report(region, exc)
                     continue
                 try:

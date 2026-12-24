@@ -70,6 +70,33 @@ def test_registration_timeout_keeps_job_queued_with_warning_callback(queue, monk
     assert len(warnings) == 1 and "서울 실험 그룹 복구 보류" in warnings[0]
 
 
+def test_registration_file_access_error_is_a_regional_warning(queue, monkeypatch):
+    entry = queue.enqueue(make_job(queue))
+    other = make_job(queue, "daejeon")
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES ('daejeon', '.group-denied', '{}')")
+    original = Path.open
+
+    def deny_registration(path, *args, **kwargs):
+        if path == other.root / ".registration.lock":
+            raise PermissionError("잠금 파일 접근 거부")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_registration)
+    warnings = []
+    assert queue.dashboard_entries(on_group_error=warnings.append) == (entry,)
+    assert len(warnings) == 1 and "대전 실험 그룹 복구 보류" in warnings[0]
+    assert "잠금 파일 접근 거부" in warnings[0]
+    with pytest.raises(PermissionError, match="잠금 파일 접근 거부"):
+        queue.recover()
+    warnings.clear()
+    assert run_queue(queue, on_group_error=warnings.append).completed == 1
+    assert len(warnings) == 1 and "대전 실험 그룹 복구 보류" in warnings[0]
+    assert queue.entries()[0].status == "completed"
+    with queue._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == "daejeon"
+
+
 def test_missing_group_root_warns_without_blocking_other_region(queue):
     queue.enqueue(make_job(queue))
     with queue._transaction() as db:
