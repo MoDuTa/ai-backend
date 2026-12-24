@@ -813,7 +813,15 @@ def test_trains_four_models_and_scores_held_out_rows(monkeypatch) -> None:
         assert saved_report(runs[0])["overall"] == report["overall"]
         assert saved_report(runs[0])["target_basis"] == RECORDED_TARGET_BASIS
         assert saved_report(runs[0])["inventory_comparison"] == comparison
+        local_manifest = (result / "manifest.json").read_bytes()
+        assert all("min_free_bytes" in stage for stage in stages)
         assert publish_run(result, drive) == folder
+        assert (result / "manifest.json").read_bytes() == local_manifest
+        shared = json.loads((folder / "artifacts/manifest.json").read_bytes())
+        expected = json.loads(local_manifest)
+        for stage in expected["training_telemetry"]["stages"]:
+            del stage["min_free_bytes"]
+        assert shared == expected
         recorded_client = tracking_client(root / "tracking")
         recorded = recorded_client.get_run(manifest["mlflow_run_id"])
         assert recorded.info.status == "FINISHED"
