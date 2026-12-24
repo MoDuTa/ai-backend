@@ -646,6 +646,12 @@ def demand_details(report: dict, horizon: PredictionHorizon) -> None:
             "improvement": "모델 C MAE 개선율 (%)",
         }
         months = {"전체": comparison["overall"], **comparison["monthly"]}
+        notes = comparison.get("notes", {})
+
+        def note_for(month):
+            if month != "전체":
+                return notes.get(month, "")
+            return "\n".join(f"{m} · {note}" for m, note in sorted(notes.items()))
 
         def rows_for(month):
             rows = []
@@ -664,11 +670,16 @@ def demand_details(report: dict, horizon: PredictionHorizon) -> None:
             return rows
 
         period = ui.select(list(months), value="전체", label="평가 월")
+        note = ui.label(note_for("전체")).classes("subtle whitespace-pre-line")
         table = ui.table(
             columns=[{"name": k, "label": v, "field": k} for k, v in columns.items()],
             rows=rows_for("전체"), row_key="id", pagination=15,
         ).props("flat bordered dense").classes("w-full").mark("demand-comparison")
-        period.on_value_change(lambda event: table.update_rows(rows_for(event.value)))
+        def change_month(event):
+            table.update_rows(rows_for(event.value))
+            note.set_text(note_for(event.value))
+
+        period.on_value_change(change_month)
 
 
 def flow_details(report: dict, label: str) -> None:

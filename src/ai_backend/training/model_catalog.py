@@ -532,6 +532,8 @@ def read_report(
             if len(cohort) != 1:
                 raise ValueError("대여·반납 기준선의 공통 표본 수가 다릅니다.")
             (samples, candidates), = cohort
+            if any(not {"rmse", "wape"}.issubset(score) for score in methods.values()):
+                raise ValueError("대여·반납 기준선의 필수 지표가 누락됐습니다.")
             if candidates != flow[key]["samples"] or (
                 samples and any(
                     score.get("mae") is None or score.get("rmse") is None
@@ -641,6 +643,10 @@ def read_report(
                     "monthly": {
                         month: demand_row(comparison["monthly"][month], row)
                         for month, row in result["monthly"].items()
+                    },
+                    "notes": {
+                        month: note for month, note in comparison.get("notes", {}).items()
+                        if month in result["monthly"] and isinstance(note, str) and note
                     },
                 }
         except (AttributeError, KeyError, TypeError, ValueError):

@@ -202,6 +202,7 @@ def test_web_shows_demand_baselines_and_can_switch_month(region):
     recorded["demand_comparison"] = {
         "overall": {"rental_0_30": comparison},
         "monthly": {"2024-03": {"return_0_30": comparison}},
+        "notes": {"2024-03": "일부 기준선 입력 확인 필요"},
     }
 
     def page():
@@ -218,9 +219,41 @@ def test_web_shows_demand_baselines_and_can_switch_month(region):
             with user:
                 period.set_value("2024-03")
             [table] = user.find(marker="demand-comparison").elements
-            assert all(row["target"] == "0~30분 반납" for row in table.rows)
+            assert {(row["target"], row["method"]) for row in table.rows} == {
+                ("0~30분 반납", method) for method in ("모델 C", "0건", "56일 평균")
+            }
+            await user.should_see("일부 기준선 입력 확인 필요")
 
     asyncio.run(interact())
+
+
+@pytest.mark.parametrize("missing", [None, "wape", "rmse"])
+def test_saved_demand_report_requires_displayed_keys_even_without_common_rows(tmp_path, missing):
+    recorded = report(1, 1)
+    flow = {
+        **recorded["overall"],
+        **{key: {"samples": 3, "mae": 1} for key in ("rental_0_60", "return_0_60")},
+    }
+    recorded["overall"] = flow
+    recorded["monthly"]["2024-03"] = flow
+    metrics = {
+        "samples": 0, "candidate_samples": 3, "mae": None, "rmse": None, "wape": None,
+    }
+    comparison = {
+        key: {"methods": {
+            method: dict(metrics) for method in ("model", "zero_demand", "historical_mean")
+        }} for key in flow
+    }
+    if missing:
+        del comparison["rental_0_30"]["methods"]["historical_mean"][missing]
+    recorded["demand_comparison"] = {
+        "overall": comparison, "monthly": {"2024-03": comparison},
+    }
+    path = tmp_path / "metrics.json"
+    path.write_text(json.dumps(recorded), encoding="utf8")
+    restored = read_report(path, "features-base")
+    assert restored["overall"]["rental_0_30"]["mae"] == 1
+    assert ("demand_comparison" in restored) is (missing is None)
 
 
 def test_changing_comparison_metric_updates_scores_units_and_rank():
