@@ -57,6 +57,7 @@ class QueuePanel:
         ui.label(
             "서울과 대전의 대기 작업을 등록 순서대로 실행합니다. 실행 중 추가한 작업도 포함됩니다."
         ).classes("subtle")
+        self.recovery_note = ui.label().classes("text-warning break-all").props('role="status"')
         self.rows = ui.column().classes("w-full gap-1 max-h-72 overflow-y-auto")
         self.fail_fast = ui.checkbox("첫 실패에서 대기열 멈추기").props("dense")
         with ui.row().classes("w-full items-center gap-2"):
@@ -76,14 +77,15 @@ class QueuePanel:
         ui.timer(2, self.poll, immediate=True)
 
     def read(self):
+        warnings = set()
         if not (self.root / "queue.sqlite3").is_file():
             self.store = None
-            return (), False
+            return (), False, ""
         # 초기화 시의 쓰기 잠금은 한 번만 잡는다. 조회마다 읽기 연결은 따로 연다.
         if self.store is None:
             self.store = WorkflowQueue(self.root, recover_groups=False)
         queue = self.store
-        rows = queue.dashboard_entries()
+        rows = queue.dashboard_entries(on_group_error=warnings.add)
         if any(row.status == "running" for row in rows) and not self.job.occupied:
             # 다른 프로세스가 실행권을 갖고 있으면 기록에 손대지 않는다.
             try:
@@ -91,8 +93,8 @@ class QueuePanel:
             except (FileExistsError, BlockingIOError):
                 pass
             else:
-                rows = queue.dashboard_entries()
-        return rows, queue.pending_outcome() is not None
+                rows = queue.dashboard_entries(on_group_error=warnings.add)
+        return rows, queue.pending_outcome() is not None, " / ".join(sorted(warnings))
 
     async def poll(self):
         if (
@@ -119,7 +121,8 @@ class QueuePanel:
             snapshot = await run.io_bound(self.read)
             if revision != self.revision or self.rows.is_deleted or snapshot is None:
                 return False
-            entries, self.unreported = snapshot
+            entries, self.unreported, warning = snapshot
+            self.recovery_note.set_text(warning)
             if not self.available or entries != self.entries:
                 self.available = True
                 self.entries = entries
@@ -185,7 +188,7 @@ class QueuePanel:
             return
         try:
             cancelled = await run.io_bound(
-                lambda: WorkflowQueue(self.root).cancel(entry_id)
+                lambda: WorkflowQueue(self.root, recover_groups=False).cancel(entry_id)
             )
             text = (
                 f"대기 {entry_id}번 취소 완료"
@@ -215,21 +218,27 @@ class QueuePanel:
         self.note.set_text("대기열을 순서대로 실행하고 있습니다.")
         fail_fast = self.fail_fast.value
         try:
+            warnings = set()
             result = await run.io_bound(
                 lambda: run_queue(
-                    WorkflowQueue(self.root), stop_on_error=fail_fast, defer_ack=True
+                    WorkflowQueue(self.root, recover_groups=False),
+                    stop_on_error=fail_fast, defer_ack=True, on_group_error=warnings.add,
                 )
             )
             if result is None:
                 return False
             text = f"{result.summary} · 완료 {result.completed}개 · 실패 {result.failed}개"
+            if warnings:
+                text += " · " + " / ".join(sorted(warnings))
             completed = result.completed > 0
             if self.note.is_deleted:
                 return completed
             self.note.set_text(text)
             refreshed = await self.refresh()
             if result.pending and refreshed and await self._shown(text):
-                await run.io_bound(lambda: WorkflowQueue(self.root).acknowledge(result.pending))
+                await run.io_bound(
+                    lambda: WorkflowQueue(self.root, recover_groups=False).acknowledge(result.pending)
+                )
                 await self.refresh()
             return completed
         except ERRORS as exc:

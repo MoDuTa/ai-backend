@@ -686,3 +686,35 @@ def test_cli_stop_ignores_damaged_unrelated_group(queue, monkeypatch, region):
     assert queue.pending_outcome().entry_id == entry.id
     with queue._transaction(write=False) as db:
         assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == other
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_cli_reports_and_acknowledges_stop_despite_other_broken_group(
+    queue, monkeypatch, capsys, region
+):
+    first, next_job = make_job(queue, region), make_job(queue, region)
+    entry, _ = queue.enqueue_many([first, next_job])
+    with pytest.raises(SystemExit), queue.claim_next() as job:
+        job.update(status="stopped", attempt=1)
+        raise SystemExit
+    other = "daejeon" if region == "seoul" else "seoul"
+    make_job(queue, other)
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES (?, '.group-broken', '{}')", (other,))
+
+    args = ["runner", "--workflow-dir", str(queue.root)]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as stopped:
+        workflow_runner.main()
+    assert stopped.value.code == 3
+    assert f"--acknowledge {entry.id}" in capsys.readouterr().out
+    assert queue.pending_outcome().entry_id == entry.id
+    assert next_job.read()["attempt"] == 0
+
+    monkeypatch.setattr(sys, "argv", [*args, "--acknowledge", str(entry.id)])
+    workflow_runner.main()
+    assert capsys.readouterr().out.count("실험 그룹 복구 보류") == 1
+    assert queue.pending_outcome() is None
+    assert [row.status for row in queue.entries()] == ["stopped", "completed"]
+    with queue._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == other

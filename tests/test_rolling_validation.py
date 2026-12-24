@@ -183,12 +183,12 @@ def test_cached_panel_refresh_recovers_interrupted_group_without_running_row(
 
     queue = WorkflowQueue(tmp_path / "jobs")
     panel = SimpleNamespace(root=queue.root, store=queue, job=SimpleNamespace(occupied=False))
-    assert QueuePanel.read(panel) == ((), False)
+    assert QueuePanel.read(panel) == ((), False, "")
     plans = plan_rolling(queue.root, common[0], 3)
 
     def interrupt(jobs):
         # 등록 잠금을 가진 CLI가 살아 있는 동안 화면은 대기하거나 개입하지 않는다.
-        assert QueuePanel.read(panel) == ((), False)
+        assert QueuePanel.read(panel) == ((), False, "")
         raise SystemExit
 
     with monkeypatch.context() as patch:
@@ -198,8 +198,9 @@ def test_cached_panel_refresh_recovers_interrupted_group_without_running_row(
             enqueue_rolling(queue, plans)
 
     assert not queue.entries()
-    rows, pending = QueuePanel.read(panel)
+    rows, pending, warning = QueuePanel.read(panel)
+    assert not warning
     assert not pending
     assert [row.workflow_id for row in rows] == [plan.job.id for plan in plans]
-    assert QueuePanel.read(panel) == (rows, False)
+    assert QueuePanel.read(panel) == (rows, False, "")
     assert not list(queue.root.glob(".group-*"))

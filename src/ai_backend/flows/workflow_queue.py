@@ -4,7 +4,7 @@ import hashlib
 import json
 import shutil
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -13,6 +13,7 @@ from tempfile import mkdtemp
 
 from ai_backend.features.regions import (
     DAEJEON,
+    REGION_LABELS,
     SEOUL,
     artifact_path,
     regional_output,
@@ -299,9 +300,11 @@ class WorkflowQueue:
                 for row in rows
             }
 
-    def dashboard_entries(self) -> tuple[QueueEntry, ...]:
+    def dashboard_entries(
+        self, *, on_group_error: Callable[[str], None] | None = None
+    ) -> tuple[QueueEntry, ...]:
         """캐시된 화면에서도 중단된 등록을 먼저 확인한다. 진행 중인 등록은 기다리지 않는다."""
-        self._recover_groups(wait=False)
+        self._recover_groups(wait=False, on_error=on_group_error)
         with self._transaction(write=False) as db:
             rows = db.execute(
                 """SELECT * FROM queue_entries
@@ -389,21 +392,30 @@ class WorkflowQueue:
         except OSError:
             pass
 
-    def _recover_groups(self, *, wait: bool = True):
+    def _recover_groups(
+        self, *, wait: bool = True, on_error: Callable[[str], None] | None = None
+    ) -> None:
         # SQLite 연결을 닫고 등록 잠금을 얻은 뒤 다시 읽어 정상 등록과 경합하지 않는다.
         with self._transaction(write=False) as db:
             regions = [r[0] for r in db.execute("SELECT region FROM pending_groups ORDER BY rowid")]
         for region in regions:
-            root = regional_output(self.root, region)
-            with ExitStack() as locks:
-                try:
-                    locks.enter_context(registration_lock(root, wait=wait))
-                except FileExistsError:
-                    if wait:
-                        raise
-                    # 등록 중인 지역은 다음 화면 갱신 때 확인한다.
-                    continue
-                self._recover_group(region, root)
+            try:
+                root = regional_output(self.root, region)
+                with ExitStack() as locks:
+                    try:
+                        locks.enter_context(registration_lock(root, wait=wait))
+                    except FileExistsError:
+                        if wait:
+                            raise
+                        # 등록 중인 지역은 다음 화면 갱신 때 확인한다.
+                        continue
+                    self._recover_group(region, root)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                # 명세 오류는 그 지역의 등록만 보류한다. 공용 DB 오류는 그대로 전달한다.
+                if on_error is None:
+                    raise
+                label = REGION_LABELS.get(region, region)
+                on_error(f"{label} 실험 그룹 복구 보류 · {queue_error_message(exc)}")
 
     def _recover_group(self, region, root):
         with self._transaction(write=False) as db:
@@ -414,7 +426,7 @@ class WorkflowQueue:
             ).fetchone()
         if row is None:
             return
-        if not row["staging"].startswith(".group-"):
+        if not isinstance(row["staging"], str) or not row["staging"].startswith(".group-"):
             raise ValueError("실험 그룹 임시 경로를 확인하세요.")
         staging = artifact_path(root, row["staging"])
         members = json.loads(row["members"])
@@ -741,7 +753,8 @@ class WorkflowQueue:
 
     @contextmanager
     def claim_next(
-        self, *, raise_on_invalid: bool = False, after: int = 0, stop_on_error: bool = False
+        self, *, raise_on_invalid: bool = False, after: int = 0, stop_on_error: bool = False,
+        on_group_error: Callable[[str], None] | None = None,
     ) -> Iterator[WorkflowRecord | None]:
         """다음 한 건의 실행권을 빌린다. 학습 중에도 다른 요청 등록·취소가 가능하다."""
         with output_lock(self._lock):
@@ -761,7 +774,7 @@ class WorkflowQueue:
                             )
                     raise outcome
                 # 다른 그룹의 손상 때문에 방금 확정된 정지 결과가 가려지지 않게 한다.
-                self._recover_groups()
+                self._recover_groups(on_error=on_group_error)
                 entry = self._take(stop_on_error)
                 if entry is None:
                     yield None
