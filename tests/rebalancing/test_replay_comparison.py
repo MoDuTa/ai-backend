@@ -564,41 +564,112 @@ def test_reserved_periods_checked_before_claim(candidate, monkeypatch, conflict)
     assert not (holdout._claims() / trial.key).exists()
 
 
-@pytest.mark.parametrize("missing_id", [False, True])
-def test_unified_feature_mismatch_before_claim(candidate, monkeypatch, missing_id):
+@pytest.mark.parametrize(
+    ("issue", "message"),
+    [
+        ("missing_id", "2025-04 공통 피처 체크섬"),
+        ("checksum", "2025-04 공통 피처 체크섬"),
+        ("missing_key", "대여소·시각 키"),
+        ("missing_selected", "피처 열 누락 · month"),
+        ("dtype", "피처 열 순서 또는 자료형"),
+        ("order", "피처 열 순서 또는 자료형"),
+    ],
+)
+def test_unified_feature_mismatch_before_claim(candidate, monkeypatch, issue, message):
     from types import SimpleNamespace
 
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    from ai_backend.features.target_bundle import PREFIX
+    from ai_backend.features import unified
     from ai_backend.rebalancing import experiments
     from ai_backend.rebalancing.evaluation.input_versions import freeze_inputs
+    from ai_backend.training.model_catalog import ModelRun
 
     entry, save = candidate
     datasets = Path(entry["input_versions"]["datasets"])
+    schema = {
+        "version": 2,
+        "region": "seoul",
+        "identity": False,
+        "max_minutes": 120,
+        "groups": {
+            "stations": ["station_no", "prediction_at_kst"],
+            "month": ["month_of_year"],
+            "season": ["season"],
+        },
+        "fields": [
+            ["station_no", "VARCHAR"],
+            ["prediction_at_kst", "TIMESTAMP"],
+            ["month_of_year", "UTINYINT"],
+            ["season", "UTINYINT"],
+        ],
+    }
+    # 월은 선택했지만 계절은 선택하지 않은 실제 모델의 열 검사 경로를 사용한다.
+    model = ModelRun(
+        folder=datasets,
+        source="local",
+        algorithm="lightgbm",
+        profile=unified.profile_name(schema, 1),
+        columns=("station_no", "month_of_year"),
+        training_months=("2025-01",),
+        validation_months=("2025-02",),
+        files={},
+        manifest={"region": "seoul", "training_features": ["month"]},
+    )
     source = SimpleNamespace(
-        source=datasets / (PREFIX + "test"),
+        source=datasets / model.profile,
+        model=model,
         metadata=entry["model_c"],
-        columns=("station_no",),
+        columns=model.columns,
         region=holdout.get_region("seoul"),
     )
     for month, version in entry["input_versions"]["months"].items():
         folder = source.source / month
         folder.mkdir(parents=True)
         path = folder / "features.parquet"
-        pq.write_table(pa.table({"station_no": ["101"]}), path)
+        table = pa.table(
+            {
+                "station_no": ["101"],
+                "prediction_at_kst": pa.array([0], type=pa.timestamp("us")),
+                "month_of_year": pa.array([3], type=pa.uint8()),
+                "season": pa.array([1], type=pa.uint8()),
+            }
+        )
+        # 스키마 오류도 실제 파일의 체크섬으로 등록해, 해시 검사만으로는 통과하게 한다.
+        if month == "2025-04":
+            if issue == "missing_key":
+                table = table.drop(["prediction_at_kst"])
+            elif issue == "missing_selected":
+                table = table.drop(["month_of_year"])
+            elif issue == "dtype":
+                table = table.set_column(
+                    2, "month_of_year", pa.array([4], type=pa.int32())
+                )
+            elif issue == "order":
+                table = table.select([0, 1, 3, 2])
+        pq.write_table(table, path)
         info = {
             "month": month,
             "max_minutes": 120,
+            "region": "seoul",
+            "revision": 1,
+            "schema_id": unified.digest(schema),
+            "unified_schema": schema,
+            "feature_groups": ["month", "season"],
+            "custom_features": {},
+            "missing_optional_groups": [],
+            "quality_sha256": "test",
             "dataset_id": version["features"]["dataset_id"],
             "feature_id": sha256(path.read_bytes()).hexdigest(),
         }
         if month == "2025-04":
-            if missing_id:
+            if issue == "missing_id":
                 del info["feature_id"]
-            else:
-                pq.write_table(pa.table({"station_no": ["102"]}), path)
+            elif issue == "checksum":
+                pq.write_table(
+                    table.set_column(0, "station_no", pa.array(["102"])), path
+                )
         raw = json.dumps(info).encode()
         (folder / "manifest.json").write_bytes(raw)
         # 구판은 처음부터 맞지 않는 명세와 파일도 각각 고정할 수 있었다.
@@ -614,7 +685,7 @@ def test_unified_feature_mismatch_before_claim(candidate, monkeypatch, missing_i
     monkeypatch.setattr(experiments, "ModelCSource", lambda *a, **kw: source)
     monkeypatch.setattr(trial, "claim", lambda *a: pytest.fail("시험일 개봉"))
     freeze_inputs(Path.cwd(), datasets, source, [date(2025, 3, 1)])
-    with pytest.raises(ValueError, match="2025-04 공통 피처 체크섬"):
+    with pytest.raises(ValueError, match=message):
         trial.run(Path.cwd(), None)
     assert not (holdout._claims() / trial.key).exists()
     holdout.check_unused(trial.days)

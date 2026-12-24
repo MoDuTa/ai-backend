@@ -26,7 +26,7 @@ def freeze_inputs(drive: Path, datasets: Path, source, days) -> dict:
             "features": {
                 "dataset_id": manifest["dataset_id"],
                 "sha256": checked_feature_digest(
-                    folder / "features.parquet", source.source, manifest
+                    folder / "features.parquet", source, manifest
                 ),
             },
             "average_sha256": digest(profile_path(drive, month)),
