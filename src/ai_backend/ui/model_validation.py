@@ -50,6 +50,7 @@ from ai_backend.ui.model_c_results import (
 )
 from ai_backend.ui.model_diagnostics import settings_panel, training_panel
 from ai_backend.ui.q04 import q04_panel
+from ai_backend.ui.rl_compatibility import model_period, saved_model
 from ai_backend.ui.training_job import EvaluationJob
 
 
@@ -141,6 +142,10 @@ def validation_workspace(
                 .props("outlined dense use-input")
                 .classes("w-full")
             )
+            compatible_only = (
+                ui.checkbox("강화학습 호환 모델만", value=False)
+                .mark("validation-rl-only")
+            )
             model_list = ui.column().classes("w-full gap-0 catalog-list")
         with ui.column().classes("w-full min-w-0 gap-4"):
             with ui.element("section").classes("w-full dashboard-card"):
@@ -190,12 +195,19 @@ def validation_workspace(
         draw_detail()
         draw_results(saved_key(item))
 
+    def matches_filters(item):
+        return (
+            in_group(item)
+            and operator_filter.value in ("all", operator_key(item))
+            and (not compatible_only.value or saved_model(item).compatible)
+        )
+
     def draw_list() -> None:
         names = model_labels(models)
         visible = [
             item
             for item in models
-            if in_group(item) and operator_filter.value in ("all", operator_key(item))
+            if matches_filters(item)
         ]
         model_list.clear()
         with model_list:
@@ -210,6 +222,8 @@ def validation_workspace(
                     ).props("flat no-caps align=left").classes(
                         "w-full text-left break-all"
                     ).mark(f"select-{item.identity}")
+                    check = saved_model(item)
+                    ui.badge(check.label, color="teal" if check.compatible else "grey-7").classes("mx-3")
                     ui.label(
                         f"{item.operator.label} · {item.source} · {profile_label(item.profile, labels, region=item.region)}"
                     ).classes("subtle px-3 pb-1")
@@ -220,10 +234,7 @@ def validation_workspace(
         if (
             not (busy or scanning)
             and selected
-            and (
-                operator_filter.value not in {"all", operator_key(selected)}
-                or not in_group(selected)
-            )
+            and not matches_filters(selected)
         ):
             selected = None
             draw_detail()
@@ -244,6 +255,14 @@ def validation_workspace(
                 ui.label("목록에서 검증할 모델을 선택하세요.").classes("subtle")
                 return
             ui.label(f"실행 제목 · {item.title}").classes("font-bold break-all")
+            check = saved_model(item)
+            ui.label(check.describe()).classes("text-sm break-all")
+            if check.compatible:
+                first = model_period(item)
+                ui.label(
+                    (f"기간상 첫 후보 {first}" if first else "사용 월 기록 확인 필요")
+                    + " · 월별 입력과 기간 근거는 실행 시 확인 · 운영 API 별도 검증"
+                ).classes("subtle")
             if item.region == DAEJEON:
                 ui.label(f"정답 정책 · {daejeon_policy.label(item.manifest.get('target_basis'))}")
             if item.description:
@@ -545,6 +564,7 @@ def validation_workspace(
                 refresh,
                 operator_filter,
                 group_filter,
+                compatible_only,
                 kind,
                 metric,
                 location,
@@ -598,6 +618,7 @@ def validation_workspace(
                         refresh,
                         operator_filter,
                         group_filter,
+                        compatible_only,
                         kind,
                         metric,
                         location,
@@ -621,6 +642,7 @@ def validation_workspace(
         refresh.set_enabled(not active)
         operator_filter.set_enabled(not active)
         group_filter.set_enabled(not active)
+        compatible_only.set_enabled(not active)
         if update_submit is not None:
             update_submit()
 
@@ -634,6 +656,7 @@ def validation_workspace(
         refresh.disable()
         operator_filter.disable()
         group_filter.disable()
+        compatible_only.disable()
         drive = get_drive()
         summary.set_text("모델 목록 확인 중…")
         try:
@@ -655,6 +678,7 @@ def validation_workspace(
             refresh.enable()
             operator_filter.enable()
             group_filter.enable()
+            compatible_only.enable()
             if update_submit is not None:
                 update_submit()
         if selected:
@@ -680,7 +704,7 @@ def validation_workspace(
         group_filter.set_options(
             groups, value=group_filter.value if group_filter.value in groups else "*"
         )
-        if selected and not in_group(selected):
+        if selected and not matches_filters(selected):
             selected = None
         current_filter = operator_filter.value
         operator_filter.set_options(
@@ -715,6 +739,7 @@ def validation_workspace(
 
     ui.timer(0.2, sync_evaluation)
     refresh.on_click(reload)
+    compatible_only.on_value_change(change_operator)
     operator_filter.on_value_change(change_operator)
     group_filter.on_value_change(change_group)
     summary.set_text("공유 Drive와 설정 모델 폴더에서 학습 실행을 조회합니다.")

@@ -271,11 +271,16 @@ class ExperimentForm:
                             self.labels(form[0].features if groups is None else groups)
                         ).classes("subtle break-all")
                         request = plan.spec.request
+                        # 생성 전에는 기간별 자동 선택 결과가 아직 없다.
+                        planned = (
+                            request.features
+                            if groups is None and request.unified_revision is None
+                            else groups
+                        )
                         ui.label(preview(
-                            request.region, request.max_minutes,
-                            request.features if groups is None else groups,
+                            request.region, request.max_minutes, planned,
                             request.end, self.defaults | self.picker.labels,
-                        )).classes("subtle break-words")
+                        )).classes("subtle break-words").mark("workflow-rl-status")
             self.panel.set_visibility(True)
         except (ValueError, OSError, RuntimeError) as exc:
             if revision == self.revision and not self.message.is_deleted:

@@ -27,7 +27,7 @@ def test_fixed_picker(tmp_path):
             picker.show_compatibility(state, period, "seoul", ("2025-12",))
 
         picker = TrainingFeaturePicker(change)
-        picker.configure("seoul", tmp_path, "profile", ("month", "recent_t4"), {})
+        picker.configure("seoul", tmp_path, "profile", ("month", "bus"), {})
         change()
 
     async def exercise():
