@@ -5,7 +5,7 @@ import json
 import shutil
 import sqlite3
 from collections.abc import Iterable, Iterator
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
@@ -246,6 +246,10 @@ class WorkflowQueue:
                 "CREATE TABLE IF NOT EXISTS pending_groups ("
                 "region TEXT PRIMARY KEY, staging TEXT NOT NULL, members TEXT NOT NULL)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS group_withdrawals ("
+                "region TEXT PRIMARY KEY, staging TEXT NOT NULL)"
+            )
         if recover_groups:
             self._recover_groups()
 
@@ -404,7 +408,9 @@ class WorkflowQueue:
     def _recover_group(self, region, root):
         with self._transaction(write=False) as db:
             row = db.execute(
-                "SELECT staging, members FROM pending_groups WHERE region=?", (region,)
+                "SELECT p.staging, p.members, w.region IS NOT NULL AS withdrawn "
+                "FROM pending_groups p LEFT JOIN group_withdrawals w USING(region, staging) "
+                "WHERE p.region=?", (region,)
             ).fetchone()
         if row is None:
             return
@@ -430,7 +436,7 @@ class WorkflowQueue:
                 raise ValueError(f"등록 중 실험 명세가 변경되었습니다. {key}")
             jobs.append(job)
         rollback = artifact_path(staging, ".rollback")
-        if rollback.is_file():
+        if row["withdrawn"] or rollback.is_file():
             # 거절된 요청을 재시작 때 등록하지 않는다. 반환이 끝나야 기록을 지운다.
             for job in jobs:
                 if job.path.parent.exists():
@@ -441,17 +447,53 @@ class WorkflowQueue:
                 for job in jobs:
                     (staging / job.id / "workflow.json").unlink()
                     self._remove_empty(staging / job.id)
-                rollback.unlink()
+                rollback.unlink(missing_ok=True)
             except OSError:
                 pass
         else:
             for source, target in moves:
                 source.rename(target)
             self._register(tuple(jobs))
+        self._clear_intent(staging)
         self._remove_empty(staging)
+
+    @staticmethod
+    def _clear_intent(staging: Path) -> None:
+        # 이미 DB에 확정된 등록을 임시 파일 정리 실패 때문에 철회하지 않는다.
+        with suppress(OSError):
+            (staging / ".registering").unlink(missing_ok=True)
+
+    def _withdraw_group(self, region, staging, moved):
+        # 파일을 새로 만들 수 없는 상황에 대비해 공개 전 확보한 파일의 이름만 바꾼다.
+        # 이름 변경도 거부되면 복구기가 같은 철회를 이어가도록 DB에 남긴다.
+        unconfirmed = False
+        try:
+            (staging / ".registering").replace(staging / ".rollback")
+        except OSError:
+            try:
+                with self._transaction() as db:
+                    db.execute(
+                        "INSERT INTO group_withdrawals VALUES (?, ?)", (region, staging.name)
+                    )
+            except sqlite3.Error:
+                unconfirmed = True
+
+        # 어느 표식도 쓸 수 없었더라도 반환과 기록 제거까지 시도한다.
+        try:
+            for source, target in reversed(moved):
+                target.replace(source)
+            self._forget_group(region)
+        except (OSError, sqlite3.Error) as exc:
+            if unconfirmed:
+                raise RuntimeError(
+                    "등록 철회를 확정하지 못했습니다. 자동 복구로 등록될 수 있으므로 "
+                    "대기열을 실행하거나 재등록하기 전에 복구 기록을 확인하세요."
+                ) from exc
+            raise
 
     def _forget_group(self, region):
         with self._transaction() as db:
+            db.execute("DELETE FROM group_withdrawals WHERE region=?", (region,))
             db.execute("DELETE FROM pending_groups WHERE region=?", (region,))
 
     def enqueue(self, job: WorkflowRecord) -> QueueEntry:
@@ -491,6 +533,7 @@ class WorkflowQueue:
                     artifact_path(root, key).exists() for key in members
                 ):
                     raise FileExistsError("이미 저장한 실험이 있습니다.")
+                artifact_path(staging, ".registering").touch(exist_ok=False)
                 with self._transaction() as db:
                     db.execute(
                         "INSERT INTO pending_groups VALUES (?, ?, ?)",
@@ -505,15 +548,12 @@ class WorkflowQueue:
                             raise FileExistsError(f"이미 저장한 실험입니다. {job.id}")
                         source.rename(target)
                         moved.append((source, target))
-                    return self._register(batch)
+                    entries = self._register(batch)
                 except Exception:
-                    # SQLite 잠금이 지속돼도 철회 의사를 먼저 남긴다. 폴더 반환이나
-                    # 기록 제거 중 다시 실패하면 다음 복구가 철회를 이어서 처리한다.
-                    artifact_path(staging, ".rollback").touch(exist_ok=False)
-                    for source, target in reversed(moved):
-                        target.replace(source)
-                    self._forget_group(region)
+                    self._withdraw_group(region, staging, moved)
                     raise
+                self._clear_intent(staging)
+                return entries
             return self._register(batch)
 
     def _register(self, jobs: tuple[WorkflowRecord, ...]) -> list[QueueEntry]:

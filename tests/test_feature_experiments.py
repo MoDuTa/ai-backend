@@ -422,3 +422,41 @@ def test_failed_rollback_keeps_group_until_withdrawal(tmp_path, base, monkeypatc
     assert not list(queue.root.glob(".group-*"))
     assert not list(queue.root.glob("workflow-*"))
     assert len(enqueue_feature_experiments(restarted, plans)) == len(plans)
+
+
+@pytest.mark.parametrize("interruption", ["none", "restore", "forget"])
+def test_rollback_marker_failure_does_not_revive_rejected_group(
+    tmp_path, base, monkeypatch, interruption
+):
+    queue = WorkflowQueue(tmp_path / "jobs")
+    plans = plan_feature_experiments(queue.root, base, mode="drop-one")
+    original = Path.replace
+
+    def fail_marker(target, source):
+        if source.name == ".rollback":
+            raise OSError("철회 표식 실패")
+        if interruption == "restore" and target == plans[0].job.path.parent:
+            raise PermissionError("반환 실패")
+        return original(target, source)
+
+    def reject(*_):
+        raise sqlite3.OperationalError("등록 실패")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(queue, "_register", reject)
+        patch.setattr(Path, "replace", fail_marker)
+        if interruption == "forget":
+            patch.setattr(queue, "_forget_group", reject)
+        with pytest.raises((sqlite3.OperationalError, PermissionError), match="등록 실패|반환 실패"):
+            enqueue_feature_experiments(queue, plans)
+
+    expected = 0 if interruption == "none" else len(plans)
+    assert len(list(queue.root.rglob("workflow.json"))) == expected
+    assert not queue.dashboard_entries()
+    reopened = WorkflowQueue(queue.root)
+    with reopened.claim_next() as selected:
+        assert selected is None
+    with reopened._transaction(write=False) as db:
+        assert not db.execute("SELECT * FROM group_withdrawals").fetchall()
+    assert not list(queue.root.glob(".group-*"))
+    assert len(enqueue_feature_experiments(reopened, plans)) == len(plans)
