@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 FLOW_TARGETS = (*TARGETS, "rental_0_60", "return_0_60")
 METRICS = (*FLOW_TARGETS, "inventory_60")
 SELECTION_METRICS = ("mae", "mse", "rmse")
+DEMAND_INPUT_ERRORS = (duckdb.Error, OSError, ValueError, KeyError, TypeError)
 INVENTORY_BATCH_STATIONS = 200
 INVENTORY_TIMES = """
     x.prediction_at_kst >= ?::DATE AND x.prediction_at_kst < ?::DATE
@@ -490,7 +491,7 @@ def evaluate_months(
     selection_metric = normalize_selection_metric(selection_metric)
     monthly, inventory_notes = {}, []
     totals = {key: FlowErrors() for key in horizon.flow_metrics}
-    demand_monthly, demand_sources = {}, {}
+    demand_monthly, demand_sources, demand_notes = {}, {}, {}
     if demand_region is not None:
         totals.update(demand_baselines.score_keys(horizon))
     durations = horizon.inventory_minutes if include_inventory else ()
@@ -611,13 +612,19 @@ def evaluate_months(
                 demand_baselines.score_keys(horizon) if demand_region is not None else None
             )
             identity_hash = demand_sources.get(month, {}).get("identity")
-            with demand_baselines.demand_history(
-                db, demand_files, month, horizon, identity_hash=identity_hash
-            ) as has_history:
-                scores = score_flows(
-                    db, str(flow_file), month_features, horizon,
-                    baseline_scores=baseline_scores, has_history=has_history,
+            try:
+                has_history = cache.enter_context(
+                    demand_baselines.demand_history(
+                        db, demand_files, month, horizon, identity_hash=identity_hash
+                    )
                 )
+            except DEMAND_INPUT_ERRORS:
+                has_history = False
+                demand_notes[month] = "기준선 이력 또는 대여소 식별표를 읽지 못했습니다."
+            scores = score_flows(
+                db, str(flow_file), month_features, horizon,
+                baseline_scores=baseline_scores, has_history=has_history,
+            )
             if baseline_scores is not None:
                 scores.update(baseline_scores)
             stocks = {}
@@ -716,23 +723,34 @@ def evaluate_months(
         directories, evidence, listings = (
             fixed_selection if fixed_selection is not None else selection(month)
         )
-        demand_files = (
-            demand_baselines.history_files(month, demand_region, drive_root, rental_dir)
-            if demand_region is not None else {}
-        )
+        demand_files, required_demand = {}, {}
         if demand_region is not None:
-            demand_sources[month] = demand_baselines.history_versions(demand_files)
-            if "identity" in demand_files and not demand_baselines.matches_station_identity(
-                inventory_features[month], demand_sources[month]["identity"]
-            ):
+            previous_demand = checkpoint.demand_inputs(month) if checkpoint else {}
+            demand_sources[month] = {}
+            try:
+                demand_files = demand_baselines.history_files(
+                    month, demand_region, drive_root, rental_dir
+                )
+                demand_sources[month] = demand_baselines.history_versions(demand_files)
+                if previous_demand.keys() - demand_files.keys():
+                    demand_notes[month] = "재개에 필요한 이전 기준선 이력 파일이 누락됐습니다."
+                elif "identity" in demand_files and not demand_baselines.matches_station_identity(
+                    inventory_features[month], demand_sources[month]["identity"]
+                ):
+                    demand_notes[month] = "평가셋과 대전 대여소 식별표의 판본을 확인할 수 없습니다."
+                elif not demand_files:
+                    demand_notes[month] = "기준선에 사용할 과거 이력 파일을 찾지 못했습니다."
+            except DEMAND_INPUT_ERRORS:
+                demand_notes[month] = "과거 이력 파일 목록 또는 판본을 확인하지 못했습니다."
+            required_demand = {**previous_demand, **demand_sources[month]}
+            if month in demand_notes:
                 demand_files = {}
-                demand_sources[month] = {}
         if checkpoint:
             identity = month_identity(month, directories, evidence, listings)
             if demand_region is not None:
                 identity["demand_baseline"] = {
                     "version": demand_baselines.VERSION,
-                    "inputs": demand_sources[month],
+                    "inputs": required_demand,
                 }
             present = (
                 {
@@ -748,19 +766,30 @@ def evaluate_months(
             )
             cached = checkpoint.load(month, identity, present=present)
         if cached is not None and (
-            cached[0].keys() != totals.keys() or cached[1].keys() != stock_totals.keys()
+            month in demand_notes
+            or cached[0].keys() != totals.keys()
+            or cached[1].keys() != stock_totals.keys()
         ):
             cached = None
         if cached is None:
-            if snapshot is not None:
+            if checkpoint and (snapshot is not None or required_demand):
                 # Preserve the selected inputs even if prediction or final verification fails.
                 checkpoint.save(month, identity, {}, {}, partial=True)
             try:
                 scores, stocks = compute(month, identity, evidence, demand_files)
             except MemoryError as exc:
                 raise MemoryError(f"{month} 평가 중 메모리 부족") from exc
-            if demand_files and demand_baselines.history_versions(demand_files) != demand_sources[month]:
-                raise ValueError(f"{month} 대여·반납 기준선 입력이 검증 중 변경되었습니다.")
+            if demand_files and month not in demand_notes:
+                try:
+                    if demand_baselines.history_versions(demand_files) != demand_sources[month]:
+                        raise ValueError("changed")
+                except DEMAND_INPUT_ERRORS:
+                    demand_notes[month] = "평가 중 기준선 이력 파일이 변경되었거나 사라졌습니다."
+                    blank = demand_baselines.score_keys(horizon)
+                    for key in horizon.flow_metrics:
+                        for method in demand_baselines.METHODS:
+                            blank[f"demand/{key}/{method}"].candidates = scores[key].samples
+                    scores.update(blank)
             if checkpoint:
                 if durations:
                     current_dirs, current_evidence, current_files = selection()
@@ -780,7 +809,11 @@ def evaluate_months(
                         raise ValueError(
                             f"{month} 검증 중 재고 또는 과거 이용량 자료가 변경되었습니다."
                         )
-                checkpoint.save(month, identity, scores, stocks)
+                if month in demand_notes and required_demand:
+                    # 실패한 기준선은 완료 통계로 캐시하지 않는다. 다음 재개에서 다시 시도한다.
+                    checkpoint.save(month, identity, {}, {}, partial=True)
+                else:
+                    checkpoint.save(month, identity, scores, stocks)
         else:
             scores, stocks = cached
         monthly[month] = {key: scores[key].report() for key in horizon.flow_metrics}
@@ -830,6 +863,7 @@ def evaluate_months(
             "version": demand_baselines.VERSION,
             "history_days": HISTORY_DAYS,
             "inputs": demand_sources,
+            "notes": demand_notes,
             "overall": demand_baselines.comparison(totals, horizon),
             "monthly": demand_monthly,
         }

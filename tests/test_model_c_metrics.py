@@ -126,6 +126,47 @@ def test_month_and_target_metrics_share_rows_and_pool_errors_before_taking_roots
     assert report["selection_score"] == averages["overall"]["rmse"]
 
 
+@pytest.mark.parametrize("missing", [False, True])
+def test_demand_input_failure_preserves_model_scores_and_required_history(tmp_path, missing):
+    from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+    from ai_backend.training.prediction_horizons import DEFAULT_HORIZON
+
+    month = "2024-03"
+    staged = write_month(tmp_path, month, [[3]] * len(TARGETS))
+    rentals = tmp_path / "rentals"
+    rentals.mkdir()
+    history = rentals / "2024-02.parquet"
+    if not missing:
+        history.write_bytes(b"invalid parquet")
+    checkpoint = MonthlyCheckpoint(tmp_path / "checkpoint", {"run_id": "run-1"}, lambda: None)
+    if missing:
+        identity = checkpoint.identity(month, (month,), DEFAULT_HORIZON, "mae", {})
+        identity["demand_baseline"] = {"inputs": {"2024-02": "known-history"}}
+        checkpoint.save(month, identity, {}, {}, partial=True)
+        # 새 재고가 나타나면 해시 계산 전에 부분 기록이 먼저 갱신된다.
+        before_hash = checkpoint.identity(
+            month, (month,), DEFAULT_HORIZON, "mae", {"stock": True}
+        )
+        checkpoint.remember_selection(month, before_hash)
+        assert checkpoint.demand_inputs(month) == {"2024-02": "known-history"}
+
+    scoring = ScoringFeatures(
+        "x.feature", "", 1, lambda batch: {k: np.zeros(batch.num_rows) for k in TARGETS}
+    )
+    files = {month: staged}
+    with duckdb.connect() as db:
+        report = evaluate_months(
+            db, files, files, (month,), scoring, None, rental_dir=rentals,
+            include_inventory=False, demand_region="seoul", checkpoint=checkpoint,
+        )
+    assert report["overall"]["rental_0_30"]["mae"] == 3
+    comparison = report["demand_comparison"]
+    assert ("누락" if missing else "읽지 못했") in comparison["notes"][month]
+    baseline = comparison["overall"]["rental_0_30"]["methods"]["historical_mean"]
+    assert (baseline["samples"], baseline["candidate_samples"], baseline["mae"]) == (0, 1, None)
+    assert "2024-02" in checkpoint.demand_inputs(month)
+
+
 def test_same_cohort_ranks_on_selected_metric_and_omits_incomplete_targets():
     typical = {key: {"samples": 10, "mae": 2, "mse": 4, "rmse": 2} for key in TARGETS}
     outliers = {key: {"samples": 10, "mae": 1, "mse": 9, "rmse": 3} for key in TARGETS}
