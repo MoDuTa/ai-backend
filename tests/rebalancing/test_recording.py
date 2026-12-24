@@ -114,6 +114,7 @@ def test_versioned_replay_and_legacy_events_stay_separate(sample):
     del meta["purpose"], meta["execution"]
     rewrite()
     assert "구판 사건 재생 전용" in recording.replay(key)["caption"]
+    assert recording.read_replay_day(key) == DAY.isoformat()
     meta["schema"] = 999
     rewrite()
     with pytest.raises(ValueError, match="재생 형식"):
@@ -181,6 +182,48 @@ def test_presets_policy_and_model_guards(sample):
     with pytest.raises(ValueError, match="120분"):
         validation.validate_day(sample, Settings("D", DAY, "model-c", 10))
     assert not list(recording.root().iterdir())
+
+
+def test_prior_execution_blocks_only_its_used_day(sample, monkeypatch):
+    from ai_backend.rebalancing import version
+    from ai_backend.rebalancing.evaluation import holdout
+
+    key = validation.validate_day(sample, Settings("A", DAY, "average", 0))
+    monkeypatch.setattr(version, "ENVIRONMENT_VERSION", "next-version")
+    with pytest.raises(ValueError, match="판본"):
+        recording.read_manifest(key)
+    # 실행 판본이 바뀌어도 기존 재생일을 버리거나 다른 날짜의 시험을 막지 않는다.
+    used = holdout.exclusion_reasons("seoul", ())
+    assert "재생" in used[DAY.isoformat()]
+    assert (DAY + timedelta(days=1)).isoformat() not in used
+    assert DAY.isoformat() not in holdout.exclusion_reasons("daejeon", ())
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("day", "2025-02-30"),
+        ("day", "20250702"),
+        ("schema", 999),
+        ("region", "daejeon"),
+        ("id", "invalid"),
+        ("local_only", False),
+    ],
+)
+def test_usage_scan_rejects_bad_replay_even_with_ledger(sample, field, value):
+    from ai_backend.rebalancing.evaluation import holdout
+
+    key = validation.validate_day(sample, Settings("A", DAY, "average", 0))
+    folder = recording.root() / key
+    meta = recording.read_manifest(key)
+    meta[field] = value
+    raw = json.dumps(meta).encode()
+    (folder / "manifest.json").write_bytes(raw)
+    with pytest.raises(ValueError, match="체크섬"):
+        holdout.exclusion_reasons("seoul", ())
+    (folder / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
+    with pytest.raises(ValueError):
+        holdout.exclusion_reasons("seoul", ())
 
 
 def test_v2_replay_day_remains_excluded_after_archival(sample):

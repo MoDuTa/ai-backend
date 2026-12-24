@@ -14,7 +14,7 @@ from ai_backend.preprocessing.output_lock import output_lock
 
 from ..regions import SEOUL, get_region
 from .periods import PeriodConflict, check_model_period
-from .recording import checksum, read_manifest, root
+from .recording import checksum, read_replay_day, root
 
 
 def batches(region=SEOUL):
@@ -216,7 +216,7 @@ def exclusion_reasons(region, excluded):
     if root(region).exists():
         for p in root(region).iterdir():
             if not p.name.startswith("."):
-                used[read_manifest(p.name, region)["day"]].add("재생")
+                used[read_replay_day(p.name, region)].add("재생")
     return {day: sorted(reasons) for day, reasons in used.items()}
 
 
