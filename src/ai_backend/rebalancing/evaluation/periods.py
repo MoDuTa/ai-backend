@@ -2,6 +2,12 @@
 
 from datetime import date, datetime, time, timedelta, timezone
 
+from ai_backend.features.registry import DAEJEON_PROFILE, GROUP_OUTPUT_COLUMNS
+
+PROFILE_COLUMNS = frozenset(
+    column for group in DAEJEON_PROFILE for column in GROUP_OUTPUT_COLUMNS[group]
+) | {"avg_rental_10min", "avg_return_10min", "commute_net_inflow"}
+
 KST = timezone(timedelta(hours=9))
 
 
@@ -13,13 +19,18 @@ class InsufficientInput(ValueError):
     """유출을 확인한 경우와 달리 표본 또는 시각 근거가 부족하다."""
 
 
-def _at(value):
-    if not isinstance(value, str) or len(value) <= 10:
-        raise InsufficientInput("시각과 시간대가 필요합니다.")
-    stamp = datetime.fromisoformat(value)
-    if stamp.tzinfo is None:
-        raise InsufficientInput("시간대가 없는 시각입니다.")
-    return stamp.astimezone(KST)
+def _at(value, missing, label):
+    """불완전한 시각은 기록하되, 같은 행의 다른 시각도 독립적으로 검사한다."""
+    if isinstance(value, str) and len(value) > 10:
+        try:
+            stamp = datetime.fromisoformat(value)
+        except ValueError:
+            pass
+        else:
+            if stamp.tzinfo is not None:
+                return stamp.astimezone(KST)
+    missing.append(label)
+    return None
 
 
 def check_target(
@@ -35,29 +46,29 @@ def check_target(
 
 def check_evidence(row, cutoff: datetime):
     """실적·발표·관계 생성 등 입력의 마지막 근거를 관측 마감과 대조한다."""
-    event = _at(row.get("event_time"))
+    missing = []
     source = row.get("source", "정답")
-    estimated = row.get("quality_flag") == "estimated_zero"
-    if event > cutoff:
+    event = _at(row.get("event_time"), missing, f"{source} 관측 시각")
+    available = _at(row.get("available_at"), missing, f"{source} 확인 가능 시각")
+    if event and event > cutoff:
         raise PeriodConflict(f"{source} 관측 시각이 {cutoff} 이후입니다.")
-    if row.get("quality_flag") == "missing":
-        raise InsufficientInput(f"{source} 결측")
-    # 28일 전체를 요구하는 방법에만 최소 대기일을 적용한다. 지연 발표도 반영한다.
+    if available and available > cutoff:
+        raise PeriodConflict(
+            f"{source} 확인 가능 시각 {available}이 {cutoff} 이후입니다."
+        )
     if (
-        estimated
+        event
+        and row.get("quality_flag") == "estimated_zero"
         and row.get("estimation_method") == "future_28d"
         and event + timedelta(days=28) > cutoff
     ):
         raise PeriodConflict(f"{source} 추정 0건 확인 가능 시각이 {cutoff} 이후입니다.")
-    if not row.get("available_at"):
-        raise InsufficientInput(f"{source} 확인 가능 시각 누락")
-    available = _at(row["available_at"])
-    if available < event:
+    if event and available and available < event:
         raise ValueError(f"{source} 확인 가능 시각이 관측보다 빠릅니다.")
-    if available > cutoff:
-        raise PeriodConflict(
-            f"{source} 확인 가능 시각 {available}이 {cutoff} 이후입니다."
-        )
+    if row.get("quality_flag") == "missing":
+        missing.append(f"{source} 결측")
+    if missing:
+        raise InsufficientInput(" · ".join(missing))
 
 
 def check_model_period(model, first_day: date, purpose: str, *, independent=False):
@@ -81,36 +92,40 @@ def check_model_period(model, first_day: date, purpose: str, *, independent=Fals
         )
     evidence = model.get("period_evidence") or {}
     cutoff = datetime.combine(first_day, time(), KST)
-    available = _at(evidence["available_at"]) if evidence.get("available_at") else None
+    missing = []
+    available = _at(evidence.get("available_at"), missing, "모델 사용 가능 시각")
     if available and available > cutoff:
         raise PeriodConflict(f"{purpose} 시작 후에 사용 가능한 모델 C입니다.")
-    missing = []
-    if not evidence.get("available_at"):
-        missing.append("모델 사용 가능 시각")
     # 각 분할·정답 종류별 마지막 학습 표본과 가장 늦게 확인된 추정 근거를 검사한다.
     checked = set()
-    for row in evidence.get("targets", []):
-        at = _at(row["prediction_at"])
-        boundary = _at(row["split_end"])
-        month = at.strftime("%Y-%m")
-        end_of_month = (at.replace(day=1) + timedelta(days=32)).replace(
-            day=1, hour=0, minute=0, second=0, microsecond=0
-        )
-        if boundary > cutoff or month not in months:
+    for index, row in enumerate(evidence.get("targets", [])):
+        at = _at(row.get("prediction_at"), missing, f"targets[{index}].prediction_at")
+        split = _at(row.get("split_end"), missing, f"targets[{index}].split_end")
+        if split and split > cutoff:
             raise PeriodConflict("모델 정답 기간이 기록된 사용 범위를 벗어났습니다.")
-        # 마지막 사용 월 뒤의 임의로 넓은 split_end로 경계 침범을 숨기지 않는다.
-        if any(
-            group and month == max(group)
-            for group in (training, validation, tuning, refit, selection)
-        ):
-            boundary = min(boundary, end_of_month)
-        if available:
-            boundary = min(boundary, available)
-        if row["kind"] not in ("inventory", "transactions"):
-            raise ValueError("잘못된 정답 종류입니다.")
-        check_target(at, boundary, row["minutes"], inventory=row["kind"] == "inventory")
-        if row["minutes"] == 120 and row["kind"] == "transactions":
-            checked.add(at.strftime("%Y-%m"))
+        # 증빙이 빠져도 알려진 가장 늦은 마감으로 확정 가능한 침범을 검사한다.
+        boundary = min(split or cutoff, available or cutoff)
+        if at:
+            month = at.strftime("%Y-%m")
+            if month not in months:
+                raise PeriodConflict(
+                    "모델 정답 기간이 기록된 사용 범위를 벗어났습니다."
+                )
+            if any(
+                group and month == max(group)
+                for group in (training, validation, tuning, refit, selection)
+            ):
+                next_month = (at.replace(day=1) + timedelta(days=32)).replace(
+                    day=1, hour=0, minute=0, second=0, microsecond=0
+                )
+                boundary = min(boundary, next_month)
+            if row["kind"] not in ("inventory", "transactions"):
+                raise ValueError("잘못된 정답 종류입니다.")
+            check_target(
+                at, boundary, row["minutes"], inventory=row["kind"] == "inventory"
+            )
+            if split and row["minutes"] == 120 and row["kind"] == "transactions":
+                checked.add(month)
         if row.get("include_estimated_zeros") and not row.get("estimated_zero"):
             missing.append("추정 0건 근거")
         if row.get("estimated_zero"):
@@ -123,7 +138,8 @@ def check_model_period(model, first_day: date, purpose: str, *, independent=Fals
                 missing.append(str(exc))
     for group, name in (
         (training, "학습"),
-        (selected, "선정"),
+        (validation, "검증"),
+        (tuning, "튜닝"),
         (refit, "재학습"),
         (selection, "피처 선정"),
     ):
@@ -146,7 +162,7 @@ def feature_period(manifest, day, columns, *, lead_minutes=0):
     for name, fields in (
         (
             "rental_profile",
-            {"avg_rental_10min", "avg_return_10min", "commute_net_inflow"},
+            PROFILE_COLUMNS,
         ),
         ("usual_pf", {"pf_avg_rental_10min", "pf_avg_return_10min"}),
     ):
@@ -186,17 +202,23 @@ def feature_period(manifest, day, columns, *, lead_minutes=0):
         source = row["source"]
         if source not in required:
             continue
-        at = _at(row["decision_at"]) if row.get("decision_at") else start
-        if at.date() != day or at.minute % 10 or at.second or at.microsecond:
+        static = "decision_at" not in row and source in ("sd", "od", "dc")
+        at = (
+            start
+            if static
+            else _at(row.get("decision_at"), missing, f"{source} decision_at")
+        )
+        if at and (at.date() != day or at.minute % 10 or at.second or at.microsecond):
             raise ValueError("입력 근거의 회차가 실행일과 다릅니다.")
         try:
-            check_evidence(row, at - lead)
+            # 회차가 불명확해도 하루 마지막 회차보다 늦은 정보는 확실한 유출이다.
+            check_evidence(row, (at or start.replace(hour=23, minute=50)) - lead)
         except InsufficientInput as exc:
             missing.append(str(exc))
             continue
-        if not row.get("decision_at") and source in ("sd", "od", "dc"):
+        if static:
             verified[source].update(range(144))
-        elif row.get("decision_at"):
+        elif at:
             verified[source].add(at.hour * 6 + at.minute // 10)
     for key, slots in sorted(verified.items()):
         checks[key] = len(slots)
