@@ -70,6 +70,60 @@ def test_registration_timeout_keeps_job_queued_with_warning_callback(queue, monk
     assert len(warnings) == 1 and "서울 실험 그룹 복구 보류" in warnings[0]
 
 
+@pytest.mark.parametrize("region, other", [("seoul", "daejeon"), ("daejeon", "seoul")])
+def test_cli_acknowledges_and_runs_while_other_registration_is_busy(
+    queue, monkeypatch, region, other
+):
+    from ai_backend.flows import workflow_state
+
+    stopped, waiting = make_job(queue, region), make_job(queue, region)
+    entry, _ = queue.enqueue_many([stopped, waiting])
+    with queue.claim_next() as job:
+        job.update(status="stopped", attempt=1)
+    busy = make_job(queue, other)
+    monkeypatch.setattr(workflow_state, "sleep", lambda _: pytest.fail("다른 지역 잠금 대기"))
+    with workflow_state.registration_lock(busy.root):
+        with queue._transaction() as db:
+            db.execute("INSERT INTO pending_groups VALUES (?, '.group-busy', '{}')", (other,))
+        monkeypatch.setattr(
+            sys, "argv", ["runner", "--workflow-dir", str(queue.root), "--acknowledge", str(entry.id)]
+        )
+        workflow_runner.main()
+    assert queue.pending_outcome() is None
+    assert [row.status for row in queue.entries()] == ["stopped", "completed"]
+    with queue._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == other
+
+
+def test_cancel_during_registration_wait_rechecks_next_region(queue, monkeypatch):
+    from ai_backend.flows import workflow_state
+
+    first, second = make_job(queue), make_job(queue, "daejeon")
+    entry, waiting = queue.enqueue_many([first, second])
+    original = workflow_queue.registration_lock
+    roots = []
+
+    def lock(root, *, wait=True):
+        roots.append(root)
+        if root == first.root:
+            assert queue.cancel(entry.id)
+        return original(root, wait=wait)
+
+    monkeypatch.setattr(workflow_queue, "registration_lock", lock)
+    monkeypatch.setattr(workflow_state, "sleep", lambda _: None)
+    with (
+        workflow_state.registration_lock(second.root),
+        pytest.raises(FileExistsError),
+        queue.claim_next(stop_on_error=True),
+    ):
+        pytest.fail("잠긴 지역의 작업 실행")
+    assert roots == [first.root, second.root]
+    assert queue.entries(status="queued") == [waiting]
+    assert second.read()["attempt"] == 0
+    with queue._transaction(write=False) as db:
+        assert not db.execute("SELECT id FROM fail_fast").fetchall()
+
+
 def test_registration_file_access_error_is_a_regional_warning(queue, monkeypatch):
     entry = queue.enqueue(make_job(queue))
     other = make_job(queue, "daejeon")

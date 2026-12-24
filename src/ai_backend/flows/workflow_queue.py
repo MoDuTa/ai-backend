@@ -748,16 +748,28 @@ class WorkflowQueue:
             self._recover_running()
 
     def _take(self, stop_on_error: bool) -> QueueEntry | None:
-        with self._transaction() as db:
-            row = db.execute(
-                "UPDATE queue_entries SET status='running', started_at=? WHERE id="
-                "(SELECT id FROM queue_entries WHERE status='queued' ORDER BY id LIMIT 1) "
-                "RETURNING *",
-                (now().isoformat(),),
-            ).fetchone()
-            if row and stop_on_error:
-                db.execute("INSERT INTO fail_fast VALUES (?)", (row["id"],))
-            return QueueEntry(**row) if row else None
+        while True:
+            # 복구 잠금은 다른 지역의 정상 작업을 막지 않는다. FIFO 첫 건만 잠금을 기다린다.
+            with self._transaction(write=False) as db:
+                first = db.execute(
+                    "SELECT id, region FROM queue_entries WHERE status='queued' ORDER BY id LIMIT 1"
+                ).fetchone()
+            if first is None:
+                return None
+            root = regional_output(self.root, first["region"])
+            # SQLite 쓰기 잠금을 잡고 파일 잠금을 기다리면 등록자와 교착될 수 있다.
+            with registration_lock(root), self._transaction() as db:
+                row = db.execute(
+                    "UPDATE queue_entries SET status='running', started_at=? "
+                    "WHERE id=? AND status='queued' RETURNING *",
+                    (now().isoformat(), first["id"]),
+                ).fetchone()
+                if row is None:
+                    # 잠금을 기다리는 동안 취소된 경우 다음 건의 지역부터 다시 확인한다.
+                    continue
+                if stop_on_error:
+                    db.execute("INSERT INTO fail_fast VALUES (?)", (row["id"],))
+                return QueueEntry(**row)
 
     @contextmanager
     def claim_next(
@@ -782,7 +794,7 @@ class WorkflowQueue:
                             )
                     raise outcome
                 # 다른 그룹의 손상 때문에 방금 확정된 정지 결과가 가려지지 않게 한다.
-                self._recover_groups(on_error=on_group_error)
+                self._recover_groups(wait=False, on_error=on_group_error)
                 entry = self._take(stop_on_error)
                 if entry is None:
                     yield None
