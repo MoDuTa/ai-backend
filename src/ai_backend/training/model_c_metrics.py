@@ -610,7 +610,10 @@ def evaluate_months(
             baseline_scores = (
                 demand_baselines.score_keys(horizon) if demand_region is not None else None
             )
-            with demand_baselines.demand_history(db, demand_files, month, horizon) as has_history:
+            identity_hash = demand_sources.get(month, {}).get("identity")
+            with demand_baselines.demand_history(
+                db, demand_files, month, horizon, identity_hash=identity_hash
+            ) as has_history:
                 scores = score_flows(
                     db, str(flow_file), month_features, horizon,
                     baseline_scores=baseline_scores, has_history=has_history,
@@ -719,6 +722,11 @@ def evaluate_months(
         )
         if demand_region is not None:
             demand_sources[month] = demand_baselines.history_versions(demand_files)
+            if "identity" in demand_files and not demand_baselines.matches_station_identity(
+                inventory_features[month], demand_sources[month]["identity"]
+            ):
+                demand_files = {}
+                demand_sources[month] = {}
         if checkpoint:
             identity = month_identity(month, directories, evidence, listings)
             if demand_region is not None:

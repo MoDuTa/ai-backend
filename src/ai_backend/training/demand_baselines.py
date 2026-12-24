@@ -1,5 +1,6 @@
 """Compare flow predictions against zero demand and preceding weeks' demand."""
 
+import json
 from contextlib import contextmanager
 from datetime import date, timedelta
 
@@ -15,7 +16,21 @@ from ai_backend.training.inventory_benchmarks import HISTORY_DAYS
 from ai_backend.training.monthly_checkpoint import history_months
 
 METHODS = ("model", "zero_demand", "historical_mean")
-VERSION = "recorded_56d_v1"
+VERSION = "recorded_56d_v2"
+
+
+def matches_station_identity(features, digest):
+    """데이터셋 생성 시 저장한 대여소 식별표 해시와 대조한다."""
+    try:
+        manifest = json.loads(features.with_name("manifest.json").read_bytes())
+        versions = {
+            source["sha256"]
+            for source in manifest["source_versions"]
+            if source["path"].endswith("/station_identity_v1/station_identity.parquet")
+        }
+        return bool(manifest.get("station_identity")) and versions == {digest}
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return False
 
 
 def history_files(month, region, drive, rental_dir):
@@ -49,7 +64,7 @@ def history_versions(files):
 
 
 @contextmanager
-def demand_history(db, files, month, horizon):
+def demand_history(db, files, month, horizon, *, identity_hash=None):
     """Create one profile keyed by station, weekday and 10-minute slot."""
     if not files:
         yield False
@@ -64,7 +79,7 @@ def demand_history(db, files, month, horizon):
     if identity is not None:
         from ai_backend.preprocessing.daejeon_rekey import aliases_at, identities
 
-        ids = identities(identity)
+        ids = identities(identity, expected_hash=identity_hash)
         current = aliases_at(ids, pd.Period(month, freq="M") - 1)
         rows = [
             (key, str(raw), str(alias))
