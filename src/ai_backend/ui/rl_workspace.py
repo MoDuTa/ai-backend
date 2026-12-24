@@ -104,6 +104,37 @@ def rl_workspace(
         status = job.status
         return status if status and status.request.region == get_region_id() else None
 
+    async def show_exclusions():
+        from .rl_compatibility import excluded_models
+
+        drive, region, current = get_drive(), get_region_id(), revision
+        if not drive:
+            ui.notify("공유 Drive를 먼저 연결하세요.", type="warning")
+            return
+        if not inspect_exclusions.enabled:
+            return
+        inspect_exclusions.disable()
+        exclusions.clear()
+        try:
+            reasons, skipped = await run.io_bound(excluded_models, models_dir, drive, region)
+        except (OSError, ValueError, TypeError) as exc:
+            ui.notify(str(exc), type="warning")
+            return
+        finally:
+            if not inspect_exclusions.is_deleted:
+                inspect_exclusions.enable()
+        if (exclusions.is_deleted or current != revision or region != get_region_id()
+                or drive != get_drive()):
+            return
+        exclusions.clear()
+        with exclusions:
+            ui.label(f"제외된 모델 {len(reasons)}개 · 읽기 실패 {skipped}개").classes("font-medium")
+            if skipped:
+                ui.label("읽기 실패한 모델은 파일과 실행 명세를 확인하세요.").classes("subtle")
+            for name, reason in reasons:
+                ui.label(name).classes("text-sm font-medium break-all")
+                ui.label(reason).classes("subtle break-all")
+
     async def load_predictors():
         drive, region, current = get_drive(), get_region_id(), revision
         if not drive:
@@ -113,6 +144,7 @@ def rl_workspace(
             labels, _ = await run.io_bound(prediction_models, models_dir, drive, region)
             if current != revision or region != get_region_id() or drive != get_drive():
                 return
+            exclusions.clear()
             old = predictor.value
             predictor.set_options(
                 {"average": "과거 평균", **labels},
@@ -261,6 +293,7 @@ def rl_workspace(
             if displayed_region is not None:
                 drafts[displayed_region] = tuple(field.value for field in fields)
             displayed_region = region
+            exclusions.clear()
             predictor.set_options({"average": "과거 평균"}, value="average")
             day = "2026-05-04" if area.mileage_only else "2025-02-12"
             values = drafts.get(
@@ -474,6 +507,10 @@ def rl_workspace(
                 ui.label(
                     "고정 피처로 30·60·120분 수요를 예측합니다. 모델 학습·검증·튜닝의 마지막 달 이후부터 사용하세요."
                 ).classes("subtle")
+                inspect_exclusions = ui.button(
+                    "제외 사유 확인", icon="info_outline", on_click=show_exclusions
+                ).props("flat dense no-caps").mark("rl-exclusions")
+                exclusions = ui.column().classes("w-full gap-1 max-h-64 overflow-y-auto")
                 forecast_hint = ui.label().classes("subtle")
                 start = ui.button(
                     "새 정책 학습", icon="play_arrow", on_click=lambda: begin()

@@ -91,6 +91,9 @@ def test_preview_enqueue_cancel_and_run_in_order(tmp_path, monkeypatch, region):
             await user.should_see("고정 피처 · 월")
             user.find(marker="workflow-preview").click()
             await user.should_see("실험 4개 · 모델 24개", retries=50)
+            checks = user.find(marker="workflow-rl-status").elements
+            assert len(checks) == 4
+            assert all("강화학습 피처 호환" in check.text for check in checks)
             assert not (tmp_path / "jobs").exists()
 
             with user:
