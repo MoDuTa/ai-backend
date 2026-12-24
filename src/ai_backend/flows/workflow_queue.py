@@ -398,24 +398,32 @@ class WorkflowQueue:
         # SQLite 연결을 닫고 등록 잠금을 얻은 뒤 다시 읽어 정상 등록과 경합하지 않는다.
         with self._transaction(write=False) as db:
             regions = [r[0] for r in db.execute("SELECT region FROM pending_groups ORDER BY rowid")]
+
+        def report(region, exc):
+            if on_error is None:
+                raise exc
+            label = REGION_LABELS.get(region, region)
+            on_error(f"{label} 실험 그룹 복구 보류 · {queue_error_message(exc)}")
+
         for region in regions:
-            try:
-                root = regional_output(self.root, region)
-                with ExitStack() as locks:
-                    try:
-                        locks.enter_context(registration_lock(root, wait=wait))
-                    except FileExistsError:
-                        if wait:
-                            raise
-                        # 등록 중인 지역은 다음 화면 갱신 때 확인한다.
-                        continue
+            with ExitStack() as locks:
+                try:
+                    root = regional_output(self.root, region)
+                    locks.enter_context(registration_lock(root, wait=wait))
+                except FileExistsError:
+                    # 실행기는 잠금 실패 시 대기 행을 가져오지 않는다.
+                    if wait:
+                        raise
+                    continue
+                except (FileNotFoundError, ValueError) as exc:
+                    # 지역 폴더 자체가 사라진 경우도 해당 지역에만 경고한다.
+                    report(region, exc)
+                    continue
+                try:
                     self._recover_group(region, root)
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                # 명세 오류는 그 지역의 등록만 보류한다. 공용 DB 오류는 그대로 전달한다.
-                if on_error is None:
-                    raise
-                label = REGION_LABELS.get(region, region)
-                on_error(f"{label} 실험 그룹 복구 보류 · {queue_error_message(exc)}")
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    # 명세 오류는 그 지역의 등록만 보류한다. 공용 DB 오류는 그대로 전달한다.
+                    report(region, exc)
 
     def _recover_group(self, region, root):
         with self._transaction(write=False) as db:

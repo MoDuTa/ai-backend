@@ -48,6 +48,37 @@ def make_job(queue, region="seoul"):
     return create_workflow(queue.root, request)
 
 
+def test_registration_timeout_keeps_job_queued_with_warning_callback(queue, monkeypatch):
+    from ai_backend.flows import workflow_state
+
+    job = make_job(queue)
+    entry = queue.enqueue(job)
+    warnings = []
+    monkeypatch.setattr(workflow_state, "sleep", lambda _: None)
+    with workflow_state.registration_lock(queue.root):
+        with queue._transaction() as db:
+            db.execute("INSERT INTO pending_groups VALUES ('seoul', '.group-busy', '{}')")
+        assert queue.dashboard_entries(on_group_error=warnings.append) == (entry,)
+        with pytest.raises(FileExistsError):
+            run_queue(queue, on_group_error=warnings.append)
+    assert not warnings
+    assert queue.entries()[0].status == "queued"
+    assert job.read()["attempt"] == 0
+    assert queue.pending_outcome() is None
+    # 잠금이 풀린 뒤에는 손상된 명세만 경고하고 정상 대기 작업을 실행한다.
+    assert run_queue(queue, on_group_error=warnings.append).completed == 1
+    assert len(warnings) == 1 and "서울 실험 그룹 복구 보류" in warnings[0]
+
+
+def test_missing_group_root_warns_without_blocking_other_region(queue):
+    queue.enqueue(make_job(queue))
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES ('daejeon', '.group-missing', '{}')")
+    warnings = []
+    assert run_queue(queue, on_group_error=warnings.append).completed == 1
+    assert len(warnings) == 1 and "대전 실험 그룹 복구 보류" in warnings[0]
+
+
 def test_fifo_includes_new_jobs_but_not_cancelled_jobs(queue, monkeypatch):
     first, second, late = make_job(queue), make_job(queue), make_job(queue, "daejeon")
     _, waiting = queue.enqueue_many([first, second])
