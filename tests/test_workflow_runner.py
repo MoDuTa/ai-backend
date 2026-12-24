@@ -151,6 +151,26 @@ def test_registration_file_access_error_is_a_regional_warning(queue, monkeypatch
         assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == "daejeon"
 
 
+@pytest.mark.parametrize("region, other", [("seoul", "daejeon"), ("daejeon", "seoul")])
+def test_default_queue_opens_for_local_operations_despite_other_damage(queue, region, other):
+    entry = queue.enqueue(make_job(queue, region))
+    damaged = make_job(queue, other)
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES (?, '.group-broken', '{}')", (other,))
+
+    client = WorkflowQueue(queue.root)
+    assert client.entries() == [entry]
+    assert client.cancel(entry.id)
+    new = client.enqueue(make_job(client, region))
+    assert client.entries(status="queued") == [new]
+    with pytest.raises(ValueError, match="등록 목록"):
+        client.enqueue(damaged)
+    with pytest.raises(ValueError, match="등록 목록"):
+        client.recover()
+    with client._transaction(write=False) as db:
+        assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == other
+
+
 def test_missing_group_root_warns_without_blocking_other_region(queue):
     queue.enqueue(make_job(queue))
     with queue._transaction() as db:
@@ -784,7 +804,7 @@ def test_cli_stop_ignores_damaged_unrelated_group(queue, monkeypatch, region):
         with queue._transaction() as db:
             db.execute("INSERT INTO pending_groups VALUES (?, '.group-broken', '{}')", (other,))
         with pytest.raises(ValueError, match="등록 목록"):
-            WorkflowQueue(queue.root)
+            WorkflowQueue(queue.root, recover_groups=True)
         monkeypatch.setattr(
             sys, "argv", ["runner", "--workflow-dir", str(queue.root), "--stop-current"]
         )

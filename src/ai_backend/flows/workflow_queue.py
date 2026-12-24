@@ -86,7 +86,7 @@ def check_execution_order(job: WorkflowRecord, region: str) -> int | None:
                     "SELECT members FROM pending_groups WHERE region=?", (region,)
                 ).fetchone()
                 if pending and job.id in json.loads(pending[0]):
-                    raise ValueError("실험 그룹 등록이 중단됐습니다. 대기열을 다시 여세요.")
+                    raise ValueError("실험 그룹 등록이 중단됐습니다. 대기열을 새로고침하거나 recover()를 실행하세요.")
             active = db.execute(
                 f"SELECT id, status FROM {queue_table(db)} WHERE experiment_id=? "
                 "AND status IN ('queued', 'running')",
@@ -201,9 +201,12 @@ def request_current_stop(root: Path) -> bool:
 
 
 class WorkflowQueue:
-    """SQLite 쓰기 잠금은 상태 변경 동안만, 실행권은 OS 파일 잠금으로 유지한다."""
+    """기본 생성은 DB만 준비한다. 모든 지역을 즉시 복구하려면 recover_groups=True를 쓴다.
 
-    def __init__(self, root: Path = DEFAULT_WORKFLOWS_DIR, *, recover_groups: bool = True):
+    SQLite 쓰기 잠금은 상태 변경 동안만, 실행권은 OS 파일 잠금으로 유지한다.
+    """
+
+    def __init__(self, root: Path = DEFAULT_WORKFLOWS_DIR, *, recover_groups: bool = False):
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = artifact_path(self.root, "queue.sqlite3")

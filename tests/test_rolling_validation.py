@@ -152,7 +152,9 @@ queue.enqueue_many(jobs, staging=stage)
         queue.recover()
     assert not queue.entries()
     jobs[0].path.write_bytes(original)
-    restarted = WorkflowQueue(queue.root)
+    # 단순 조회는 미완료 그룹을 공개하지 않고, 명시한 복구만 전체 그룹을 등록한다.
+    assert not WorkflowQueue(queue.root).entries()
+    restarted = WorkflowQueue(queue.root, recover_groups=True)
     restarted.recover()
     entries = restarted.entries()
     assert [e.workflow_id for e in entries] == [j.id for j in jobs]
