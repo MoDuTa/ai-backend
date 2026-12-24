@@ -190,6 +190,72 @@ def test_daejeon_policy_labels_and_comparison_notice():
     asyncio.run(interact())
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_web_shows_demand_baselines_and_can_switch_month(region):
+    recorded = report(1, 1)
+    recorded["region"] = region
+    metrics = {"samples": 3, "candidate_samples": 5, "mae": 1., "rmse": 1., "wape": 10.}
+    comparison = {
+        "methods": {method: metrics for method in ("model", "zero_demand", "historical_mean")},
+        "mae_improvement_pct": {"zero_demand": 0., "historical_mean": 0.},
+    }
+    recorded["demand_comparison"] = {
+        "overall": {"rental_0_30": comparison},
+        "monthly": {"2024-03": {"return_0_30": comparison}},
+        "notes": {"2024-03": "일부 기준선 입력 확인 필요"},
+    }
+
+    def page():
+        comparison_panel({"current": recorded}, {"current": "실행"})
+
+    async def interact():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("대여·반납량 기준선 비교")
+            [table] = user.find(marker="demand-comparison").elements
+            assert {row["method"] for row in table.rows} == {"모델 C", "0건", "56일 평균"}
+            assert all(row["samples"] == "3 / 5" for row in table.rows)
+            [period] = user.find(kind=ui.select, content="평가 월").elements
+            with user:
+                period.set_value("2024-03")
+            [table] = user.find(marker="demand-comparison").elements
+            assert {(row["target"], row["method"]) for row in table.rows} == {
+                ("0~30분 반납", method) for method in ("모델 C", "0건", "56일 평균")
+            }
+            await user.should_see("일부 기준선 입력 확인 필요")
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize("missing", [None, "wape", "rmse"])
+def test_saved_demand_report_requires_displayed_keys_even_without_common_rows(tmp_path, missing):
+    recorded = report(1, 1)
+    flow = {
+        **recorded["overall"],
+        **{key: {"samples": 3, "mae": 1} for key in ("rental_0_60", "return_0_60")},
+    }
+    recorded["overall"] = flow
+    recorded["monthly"]["2024-03"] = flow
+    metrics = {
+        "samples": 0, "candidate_samples": 3, "mae": None, "rmse": None, "wape": None,
+    }
+    comparison = {
+        key: {"methods": {
+            method: dict(metrics) for method in ("model", "zero_demand", "historical_mean")
+        }} for key in flow
+    }
+    if missing:
+        del comparison["rental_0_30"]["methods"]["historical_mean"][missing]
+    recorded["demand_comparison"] = {
+        "overall": comparison, "monthly": {"2024-03": comparison},
+    }
+    path = tmp_path / "metrics.json"
+    path.write_text(json.dumps(recorded), encoding="utf8")
+    restored = read_report(path, "features-base")
+    assert restored["overall"]["rental_0_30"]["mae"] == 1
+    assert ("demand_comparison" in restored) is (missing is None)
+
+
 def test_changing_comparison_metric_updates_scores_units_and_rank():
     first, second = report(1, 5), report(2, 4)
 

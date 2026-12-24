@@ -625,6 +625,63 @@ def evaluation_summary(report: dict) -> str:
     return status
 
 
+def demand_details(report: dict, horizon: PredictionHorizon) -> None:
+    with ui.expansion("대여·반납량 기준선 비교").classes("w-full"):
+        comparison = report.get("demand_comparison")
+        if not comparison:
+            ui.label("기준선 기록 없음 · 모델을 다시 검증하면 계산합니다.").classes("subtle")
+            return
+        ui.label(
+            "같은 대여소·요일·시간대의 직전 56일 관측 평균과 0건 예측을 비교합니다. "
+            "모든 점수는 세 방법의 공통 표본으로 계산합니다."
+        ).classes("text-sm")
+        names = {"model": "모델 C", "zero_demand": "0건", "historical_mean": "56일 평균"}
+        columns = {
+            "target": "예측 구간",
+            "method": "방법",
+            "samples": "공통 / 유효 정답",
+            "mae": "MAE (건)",
+            "rmse": "RMSE (건)",
+            "wape": "WAPE (%)",
+            "improvement": "모델 C MAE 개선율 (%)",
+        }
+        months = {"전체": comparison["overall"], **comparison["monthly"]}
+        notes = comparison.get("notes", {})
+
+        def note_for(month):
+            if month != "전체":
+                return notes.get(month, "")
+            return "\n".join(f"{m} · {note}" for m, note in sorted(notes.items()))
+
+        def rows_for(month):
+            rows = []
+            for target, result in months[month].items():
+                direction, _, end = target.split("_")
+                fallback = f"누적 {end}분 {'대여' if direction == 'rental' else '반납'}"
+                for method, score in result["methods"].items():
+                    rows.append({
+                        "id": f"{target}/{method}",
+                        "target": horizon.model_labels.get(target, fallback),
+                        "method": names[method],
+                        "samples": f"{score['samples']:,} / {score['candidate_samples']:,}",
+                        **{k: formatted(score[k]) for k in ("mae", "rmse", "wape")},
+                        "improvement": formatted(result["mae_improvement_pct"].get(method)),
+                    })
+            return rows
+
+        period = ui.select(list(months), value="전체", label="평가 월")
+        note = ui.label(note_for("전체")).classes("subtle whitespace-pre-line")
+        table = ui.table(
+            columns=[{"name": k, "label": v, "field": k} for k, v in columns.items()],
+            rows=rows_for("전체"), row_key="id", pagination=15,
+        ).props("flat bordered dense").classes("w-full").mark("demand-comparison")
+        def change_month(event):
+            table.update_rows(rows_for(event.value))
+            note.set_text(note_for(event.value))
+
+        period.on_value_change(change_month)
+
+
 def flow_details(report: dict, label: str) -> None:
     monthly = report["monthly"]
     horizon = PredictionHorizon(report.get("max_minutes", 60))
@@ -669,6 +726,7 @@ def flow_details(report: dict, label: str) -> None:
         ).props("flat bordered dense").classes("w-full").mark(marker)
 
     table(flow_rows(report), "flow-report")
+    demand_details(report, horizon)
     with ui.expansion("월별 대여·반납 지표와 표본").classes("w-full"):
         table(
             [row for month in sorted(monthly) for row in flow_rows(report, month)],
