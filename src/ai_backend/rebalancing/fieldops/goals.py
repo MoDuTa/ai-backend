@@ -81,6 +81,18 @@ class Need:
     pickup: int = 0
 
 
+def emergency_pickup(station: StationState, *, percent: int) -> bool:
+    """긴급 수거의 실재고 문턱. 시민 반납 상한과 권장 재고에는 적용하지 않는다."""
+    if type(percent) is not int or percent <= 0:
+        raise ValueError("긴급 수거 거치율은 양의 정수로 지정하세요.")
+    return (
+        station.operating
+        and station.capacity > 0
+        and station.inventory is not None
+        and station.inventory * 100 >= station.capacity * percent
+    )
+
+
 def normal_need(
     station: StationState,
     bounds: InventoryRange | None,
@@ -97,7 +109,7 @@ def normal_need(
         return Need("unknown_inventory")
     if bounds is None or bounds.maximum > station.capacity:
         return Need("missing_range")
-    if stock == 0 or stock >= station.capacity:
+    if stock == 0 or emergency_pickup(station, percent=100):
         # 고갈·포화는 명시적 0%도 무시하고 적정 재고까지 요청한다.
         source = "emergency"
     elif goal is not None and goal.valid_for(at, station.capacity):

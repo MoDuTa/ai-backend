@@ -1,4 +1,4 @@
-"""모델 C의 120분 예측을 한 번 계산해 D~G에 고정한다."""
+"""D~G에서 같은 모델 C를 사용한다. 사전 계산은 고정 피처 대조용이다."""
 
 import json
 from datetime import date, timedelta
@@ -16,12 +16,14 @@ from ai_backend.training.evaluate_model_c import (
     restore_xgboost,
     snapshot_model,
 )
-from ai_backend.training.model_c_data import feature_columns
+from ai_backend.training.model_c_data import feature_columns, install_encoding
 from ai_backend.training.model_c_metrics import nonnegative_estimates
 from ai_backend.training.model_catalog import read_model_run
 
 from ..contracts import Demand, StationForecast
 from ..regions import DAEJEON, SEOUL, get_region
+from .dynamic import DynamicForecast
+from .dynamic_features import dynamic_columns
 from .periods import InsufficientInput, PeriodConflict, feature_period
 
 # 실제 당일 이용량 등 정책에 따라 달라질 수 있는 입력은 고정 재생하지 않는다.
@@ -69,9 +71,24 @@ def fixed_columns(region):
     return FIXED
 
 
+def supported_columns(region):
+    return fixed_columns(region) | dynamic_columns(region)
+
+
 def digest(path):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
+
+
+def monthly_identity(manifest, features):
+    # 월별 파일이 같아도 이웃 매핑 판본이나 시점 근거가 바뀌면 재사용할 수 없다.
+    return {
+        "dataset_id": manifest["dataset_id"],
+        "sha256": digest(features),
+        "manifest_sha256": sha256(
+            json.dumps(manifest, sort_keys=True).encode()
+        ).hexdigest(),
+    }
 
 
 class DailyForecast:
@@ -87,6 +104,10 @@ class DailyForecast:
 
     def predict(self, snapshot, *, full_plan):
         at = snapshot.at
+        if snapshot.lead_minutes > self.metadata.get("feature_period", {}).get(
+            "lead_minutes", 0
+        ):
+            raise PeriodConflict("저장 예측의 피처 확인 시각이 관측 마감보다 늦습니다.")
         if at.date() != self.day:
             raise ValueError("저장 예측과 실행 날짜가 다릅니다.")
         return self.slots[at.hour * 6 + at.minute // 10]
@@ -145,14 +166,23 @@ class ModelCSource:
         days: tuple[date, ...],
         *,
         region: str = SEOUL,
+        lead_minutes: int = 0,
+        dynamic: bool = False,
+        drive: Path | None = None,
     ):
+        self.dynamic = dynamic
+        self.drive = drive
+        self.scorer = None
+        self.lead_minutes = lead_minutes
         self.region = get_region(region)
         selected = read_model_run(folder, "local")
         self.region.check(selected.manifest)
-        if selected.horizon.max_minutes != 120 or set(selected.columns) - fixed_columns(
-            region
-        ):
-            raise ValueError("고정해도 되는 피처로 학습한 120분 모델 C가 필요합니다.")
+        allowed = supported_columns(region) if dynamic else fixed_columns(region)
+        unsupported = set(selected.columns) - allowed
+        if selected.horizon.max_minutes != 120 or unsupported:
+            raise ValueError(
+                f"지원 피처로 학습한 120분 모델 C가 필요합니다. 미지원 열 {sorted(unsupported)}"
+            )
         if not selected.training_months:
             raise InsufficientInput("모델 C 학습 월 기록이 없습니다.")
         if min(days).strftime("%Y-%m") <= max(selected.training_months):
@@ -195,24 +225,29 @@ class ModelCSource:
             copyfile(source / "features.parquet", self.features)
             if manifest != json.loads(metadata.read_bytes()):
                 raise ValueError("복사 중 월별 피처의 명세가 변경되었습니다.")
-            feature_hash = digest(self.features)
+            identity = monthly_identity(manifest, self.features)
             if self.source.name.startswith(target_bundle.PREFIX):
                 # 추론에는 정답이 필요 없다. 공통 피처 사본과 모델이 선택한 열만 대조한다.
-                if manifest.get("feature_id") != feature_hash:
+                if manifest.get("feature_id") != identity["sha256"]:
                     raise ValueError(f"{month} 공통 피처 체크섬이 다릅니다.")
                 self.model.check_features(
                     feature_columns([self.features]), month, manifest
                 )
                 unified.validate_fields(self.features, manifest["unified_schema"])
-            identity = {"dataset_id": manifest["dataset_id"], "sha256": feature_hash}
             if self.months.setdefault(month, identity) != identity:
                 raise ValueError("실험 중 피처 판본이 교체됐습니다.")
             self.manifest = manifest
             self.month = month
-        period = feature_period(self.manifest, day, self.columns)
+        period = feature_period(
+            self.manifest, day, self.columns, lead_minutes=self.lead_minutes
+        )
         model = self.model
         with duckdb.connect(config={"threads": 2}) as db:
-            if model.algorithm == "lightgbm":
+            if self.scorer is not None:
+                scorer = self.scorer
+                if model.algorithm in {"lightgbm", "random_forest"}:
+                    install_encoding(db, model.manifest["category_values"])
+            elif model.algorithm == "lightgbm":
                 scorer = restore_lightgbm(db, model, 2)
             elif model.algorithm == "random_forest":
                 scorer = restore_random_forest(db, model, 2)
@@ -220,13 +255,26 @@ class ModelCSource:
                 scorer = restore_catboost(model, 2)
             else:
                 scorer = restore_xgboost(model, 2)
+            if self.dynamic:
+                self.scorer = scorer
+                return DynamicForecast(
+                    db,
+                    self.features,
+                    day,
+                    scorer,
+                    model.horizon.targets,
+                    self.columns,
+                    {**self.metadata, **self.months[month], "feature_period": period},
+                    self.drive,
+                    self.manifest,
+                )
             slots = fixed_forecasts(
                 db,
                 self.features,
                 day,
                 scorer,
                 model.horizon.targets,
-                allow_recovery=allow_recovery,
+                allow_recovery=allow_recovery or self.lead_minutes == 2,
                 region=self.region.id,
             )
         return DailyForecast(

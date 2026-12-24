@@ -135,12 +135,14 @@ def blockers(entry):
         return ["최종 시험은 재선정에 사용할 수 없습니다."]
     reasons = []
     decision = entry["decision"]
+    if "monthly_budget" not in entry:
+        reasons.append("월 원장 적용 전 검증입니다. 새로 검증하세요.")
     required = (
         "fewer_failures",
         "rental_failure_rate",
         "return_failure_rate",
         "distance_m",
-        "daily_budget",
+        "monthly_budget",
         "forecast_ready",
     )
     if (
@@ -272,7 +274,7 @@ class Trial:
             entry != summary(self.key, self.region)
             or tuple(days) != self.days
             or tuple(seeds) != self.seeds
-            or budget != entry["daily_budget"]
+            or budget != entry["monthly_budget"]
             or code != entry["code_sha256"]
             or get_region(self.region).inputs().average_version
             != entry["average_version"]
@@ -327,7 +329,7 @@ class Trial:
                 self.seeds,
                 [p["E"]["run_id"] for p in pairs],
                 [p["F"]["run_id"] for p in pairs],
-                self.entry["daily_budget"],
+                self.entry["monthly_budget"],
                 datasets=expected,
                 _trial=self,
                 region=self.region,

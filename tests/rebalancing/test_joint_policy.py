@@ -20,6 +20,8 @@ from ai_backend.rebalancing.contracts import (
     Usage,
 )
 from ai_backend.rebalancing.engine import SimulationEngine, Trip
+from ai_backend.rebalancing.engine.events import EventKind
+from ai_backend.rebalancing.engine.mileage import policy_points
 from ai_backend.rebalancing.fieldops import Visit
 from ai_backend.rebalancing.fieldops.goals import policy_goals
 from ai_backend.rebalancing.fieldops.routing import RoutingSettings, Truck
@@ -86,9 +88,9 @@ def test_columns_ratios_and_center_mapping_are_by_id():
     assert obs.at == AT and obs.layout.station_ids == ("001", "002")
     assert obs.layout.center_ids == ("east", "west")
     assert obs.center_index.tolist() == [1, 0]
-    assert obs.stations.shape == (2, len(STATION_COLUMNS)) == (2, 26)
-    assert obs.centers.shape == (2, len(CENTER_COLUMNS)) == (2, 12)
-    assert obs.joined().shape == (2, 38) and obs.joined().dtype == np.float32
+    assert obs.stations.shape == (2, len(STATION_COLUMNS)) == (2, 32)
+    assert obs.centers.shape == (2, len(CENTER_COLUMNS)) == (2, 10)
+    assert obs.joined().shape == (2, 42) and obs.joined().dtype == np.float32
     np.testing.assert_allclose(
         obs.stations[0],
         [
@@ -118,16 +120,17 @@ def test_columns_ratios_and_center_mapping_are_by_id():
             1,
             0.5,
             0.25,
+            *([1] * 6),
         ],
     )
     angle = 2 * np.pi * 510 / 1440
     np.testing.assert_allclose(
-        obs.joined()[0, 26:],
-        [np.sin(angle), np.cos(angle), 1, 1, 1 - 510 / 1440, 0.25, 1, 4, 1, 10, 0, 0],
+        obs.joined()[0, len(STATION_COLUMNS) :],
+        [np.sin(angle), np.cos(angle), 1, 1, 1 - 510 / 1440, 0.25, 1, 4, 1, 10],
     )
-    assert obs.joined()[1, 32] == 0
+    assert obs.joined()[1, len(STATION_COLUMNS) + 6] == 0
     assert obs.stations[1, 22:24].tolist() == [0, 0]
-    assert obs.stations[1, 24:].tolist() == [0.5, 0.25]
+    assert obs.stations[1, 24:26].tolist() == [0.5, 0.25]
     with pytest.raises(ValueError):
         obs.stations[0, 0] = 8
 
@@ -139,28 +142,41 @@ def test_neighbors_are_nearest_three_operating_in_distance_order():
     ]
     a = replace(A, neighbor_ids=tuple(s.station_no for s in rows))
     encoded = encode_observation(observe(replace(CITY, stations=(a, *reversed(rows)))))
-    np.testing.assert_allclose(encoded.stations[0, 24:], [0.15, -0.1])
+    np.testing.assert_allclose(encoded.stations[0, 24:26], [0.15, -0.1])
 
 
 def test_masks_and_decoding_separate_explicit_none_from_delegation():
     raw = observe()
     city = encode_observation(raw)
-    assert F.masks(city).shape == (18,)
-    assert F.masks(city).reshape(2, 9)[1].tolist() == [True, False, False] * 3
-    assert E.masks(city).shape == (6,) and E.masks(city).all()
-    assert E.decode(city, [2, 0])["001"] == StationAction(Mileage.RETURN_100)
+    assert F.masks(city).shape == (30,)
+    assert F.masks(city).reshape(2, 15)[1].tolist() == [True, False, False] * 5
+    assert E.masks(city).shape == (10,) and E.masks(city).all()
+    assert E.decode(city, [2, 0])["001"] == StationAction(Mileage.RENTAL_200)
     assert F.decode(city, [0, 0])["001"] == StationAction(
         Mileage.NONE, TruckIntervention.NONE
     )
-    for i in range(9):
-        action = F.decode(city, np.array([i, 0], dtype=np.int32))["001"]
-        assert action.mileage == list(Mileage)[i // 3]
-        assert action.intervention == list(TruckIntervention)[i % 3]
+    for index, pair in enumerate([(0, 0), (100, 0), (200, 0), (0, 100), (0, 200)]):
+        delegated = E.decode(city, [index, 0])["001"]
+        assert delegated.intervention is None and E.action_id(delegated) == index
+        assert (
+            policy_points(delegated, EventKind.RENTAL),
+            policy_points(delegated, EventKind.RETURN),
+        ) == pair
+        with pytest.raises(ValueError):
+            F.action_id(delegated)
+        for truck, percent in enumerate([0, 50, 100]):
+            i = index * 3 + truck
+            action = F.decode(city, np.array([i, 0], dtype=np.int32))["001"]
+            assert F.action_id(action) == i
+            assert action.mileage == delegated.mileage
+            assert action.intervention.value == percent
+            with pytest.raises(ValueError):
+                E.action_id(action)
     assert policy_goals(PolicyDecision(raw, F.decode(city, [7, 6])))["001"].target == 6
     for bad in (
         [1, 1],
         [1],
-        [0, 9],
+        [0, 15],
         [-1, 0],
         [0.0, 0.0],
         [True, False],
@@ -208,7 +224,7 @@ def test_union_keeps_empty_missing_and_new_station_slots_separate():
     assert second.inactive_reason == ("closed", "absent", None)
     assert second.center_index.tolist() == [1, -1, 0]
     assert not second.joined()[:2].any()
-    assert F.masks(second).reshape(3, 9).sum(axis=1).tolist() == [1, 1, 9]
+    assert F.masks(second).reshape(3, 15).sum(axis=1).tolist() == [1, 1, 15]
     assert list(F.decode(second, [0, 0, 0])) == ["new"]
     with pytest.raises(ValueError):
         F.decode(second, [0, 2, 0])
@@ -221,7 +237,7 @@ def test_union_keeps_empty_missing_and_new_station_slots_separate():
 def test_missing_inputs_do_not_leak_or_look_like_observed_zeroes():
     variants = [
         (replace(A, center_id=None), "missing_center"),
-        (replace(A, recent_60m=Usage(None, 0)), "missing_usage"),
+        (replace(A, inventory=None), "missing_inventory"),
         (replace(A, pending_pickup=None), "missing_work"),
     ]
     for station, reason in variants:
@@ -246,12 +262,27 @@ def test_missing_inputs_do_not_leak_or_look_like_observed_zeroes():
         encode_observation(observe(replace(CITY, stations=(replace(A, capacity=0),))))
 
 
+def test_all_five_amounts_preserve_truck_choices():
+    assert (
+        "budget_remaining" not in CENTER_COLUMNS
+        and "budget_known" not in CENTER_COLUMNS
+    )
+    city = encode_observation(observe())
+    ids = list(range(5))
+    assert np.flatnonzero(E.masks(city).reshape(2, 5)[0]).tolist() == ids
+    allowed = F.masks(city).reshape(2, 15)
+    assert np.flatnonzero(allowed[0]).tolist() == [
+        3 * m + t for m in ids for t in range(3)
+    ]
+    assert np.flatnonzero(allowed[1]).tolist() == [3 * m for m in ids]
+
+
 def score(rows):
-    # 재고율로 지점별 선호 행동을 다르게 하고 적정 재고일 때는 마스크로 7을 차단한다.
-    scores = np.zeros((len(rows), 9))
-    scores[:, 7] = 10
+    # 재고율로 지점별 선호 행동을 다르게 하고 적정 재고일 때는 마스크로 10을 차단한다.
+    scores = np.zeros((len(rows), F.width))
+    scores[:, 10] = 10
     scores[:, 4] = 11 * (rows[:, 2] > 0.5)
-    scores[:, 6] = 1
+    scores[:, 9] = 1
     return scores
 
 
@@ -292,7 +323,8 @@ def test_single_global_decision_is_stable_across_layout_order_and_batch_size():
 def test_incomplete_or_nonfinite_score_batch_rejected_before_commit():
     for bad in (
         lambda x: np.zeros((len(x), 3)),
-        lambda x: np.full((len(x), 9), np.nan),
+        lambda x: np.zeros((len(x), 9)),
+        lambda x: np.full((len(x), F.width), np.nan),
     ):
         sim = SimulationEngine(
             CITY,
@@ -404,7 +436,7 @@ def test_same_second_return_precedes_rental_and_repeated_message_is_idempotent()
 def test_inactive_only_skips_scorer_and_center_index_never_wraps():
     raw = observe(NetworkSnapshot(AT, (replace(A, center_id=None),)))
     city = encode_observation(raw)
-    assert city.centers.shape == (0, 12) and not city.joined().any()
+    assert city.centers.shape == (0, 10) and not city.joined().any()
     assert BatchedPolicy(lambda _: pytest.fail("비활성 입력")).decide(raw) == {}
 
 
@@ -412,7 +444,7 @@ def test_mileage_only_delegates_truck_and_time_features_reset_at_midnight():
     midnight = replace(CITY, at=AT.replace(hour=0, minute=0))
     raw = observe(midnight)
     policy = BatchedPolicy(
-        lambda rows: np.tile([0, 1, 2], (len(rows), 1)), space=E, batch_size=1
+        lambda rows: np.tile([0, 1, 2, 3, 3], (len(rows), 1)), space=E, batch_size=1
     )
     assert policy.decide(raw) == dict.fromkeys(
         ("001", "002"), StationAction(Mileage.RETURN_100)

@@ -86,12 +86,93 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     assert list(recording.saved_options()[0]) == [first]
 
 
-def test_versioned_replay_and_legacy_events_stay_separate(sample):
+def test_previous_policy_observation_is_replay_only(sample):
     from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
+    from ai_backend.rebalancing.version import execution_version
+
+    def policy_record(**overrides):
+        key = validation.validate_day(sample, Settings("A", DAY, "average", 0))
+        folder = recording.root() / key
+        meta = recording.read_manifest(key)
+        version = execution_version(
+            "seoul", meta["purpose"], meta["forecast"]["version"], "E"
+        )
+        if "environment_version" in overrides:
+            version.update(
+                reward_version="city-interval-v1",
+                observation_schema_version="station-center-v2",
+                normalization_version="training-calibration-v2",
+                mask_version="active-target-budget-v2",
+            )
+        version.update(overrides)
+        meta["execution"] = version
+        meta["policy"].update(kind="E", execution=version)
+        raw = json.dumps(meta).encode()
+        (folder / "manifest.json").write_bytes(raw)
+        (folder / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
+        return key
+
+    old_table = [["none", None], ["rental_100", None], ["return_100", None]]
+    old = {
+        "environment_version": "city-day-v2",
+        "policy_version": "shared-mlp-v1",
+        "action_schema_version": "mileage-100-v1",
+        "mask_version": "active-target-budget-v1",
+        "mileage_amount_options": [m for m, _ in old_table],
+        "action_table_sha256": sha256(
+            json.dumps(old_table, separators=(",", ":")).encode()
+        ).hexdigest(),
+    }
+    previous_response = policy_record(environment_version="city-day-v3")
+    assert "구판 사건 재생 전용" in recording.replay(previous_response)["caption"]
+    previous_action = policy_record(**old)
+    assert "구판 사건 재생 전용" in recording.replay(previous_action)["caption"]
+    with pytest.raises(ValueError, match="행동 판본"):
+        compare_replays(previous_action, previous_response)
+    with pytest.raises(ValueError, match="재생 판본"):
+        recording.read_manifest(policy_record(**{**old, "action_table_sha256": "bad"}))
+    previous = policy_record(
+        **{**old, "environment_version": "city-day-v1"},
+        observation_schema_version="station-center-v1",
+        normalization_version="training-calibration-v1",
+    )
+    assert recording.read_manifest(previous)["policy"]["kind"] == "E"
+    with pytest.raises(ValueError, match="관측 판본"):
+        compare_replays(previous, policy_record())
+    with pytest.raises(ValueError, match="재생 판본"):
+        recording.read_manifest(
+            policy_record(observation_schema_version="station-center-v1")
+        )
+
+
+def test_versioned_replay_and_legacy_events_stay_separate(sample, monkeypatch):
+    from ai_backend.rebalancing.engine import Opening
+    from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
+    from ai_backend.rebalancing.experiment_settings import Experiment
 
     settings = Settings("A", DAY, "average", 0)
     key = validation.validate_day(sample, settings)
-    other = validation.validate_day(sample, replace(settings, purpose="main"))
+    with pytest.raises(ValueError, match="개발 전용"):
+        validation.validate_day(sample, replace(settings, purpose="main"))
+
+    def observed(data, *_):
+        at = START - timedelta(minutes=2)
+        return replace(
+            data,
+            opening=Opening(
+                observed_at=at,
+                received_at=at,
+                stations=(StationState("A", "mock-1", 20, 3, True),),
+                covered=frozenset({"A"}),
+            ),
+        )
+
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.opening.with_opening", observed
+    )
+    other = validation.validate_day(
+        sample, replace(settings, purpose="main", experiment=Experiment(lead_minutes=2))
+    )
     with pytest.raises(ValueError, match="실행 용도"):
         compare_replays(key, other)
     folder = recording.root() / key
@@ -137,10 +218,10 @@ def test_vehicle_positions_payments_and_distinct_runs(sample, monkeypatch):
     for positions in restored["trucks"].values():
         assert positions[0][0] == 0 and positions[-1][0] == 86400
         assert positions == sorted(positions, key=lambda pos: pos[0])
-    assert "승인 100/" in restored["caption"]
-    assert "잔액 29,900P" in restored["caption"]
-    assert recording.read_manifest(first)["signature"]["limits"]["show_available"]
-    assert "승인 0/" in recording.replay(second)["caption"]
+    assert "당일 승인 100P" in restored["caption"]
+    assert "잔액 870,868P" in restored["caption"]
+    assert not recording.read_manifest(first)["signature"]["limits"]["show_available"]
+    assert "당일 승인 0P" in recording.replay(second)["caption"]
     with gzip.open(
         recording.root() / first / "timeline.jsonl.gz", "rt", encoding="utf8"
     ) as stream:

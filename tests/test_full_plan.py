@@ -59,6 +59,26 @@ def send(body, config):
     return response.json()
 
 
+@pytest.mark.parametrize(
+    "offer,rental,returned",
+    [
+        (Mileage.NONE, 0, 0),
+        (Mileage.RENTAL_100, 100, 0),
+        (Mileage.RENTAL_200, 200, 0),
+        (Mileage.RETURN_100, 0, 100),
+        (Mileage.RETURN_200, 0, 200),
+    ],
+)
+def test_full_plan_preserves_direction_and_amount(offer, rental, returned):
+    result = send(EXAMPLES["full"]["request"], models(Joint(mileage=offer)))
+    assert result["stations"][0]["mileage"] == {
+        "rentalMileageEnabled": rental > 0,
+        "rentalMileage": rental,
+        "returnMileageEnabled": returned > 0,
+        "returnMileage": returned,
+    }
+
+
 def test_full_plan_matches_design_quantities_and_replays():
     pair = EXAMPLES["full"]
     policy = Joint()
@@ -74,7 +94,7 @@ def test_full_plan_matches_design_quantities_and_replays():
     assert center["validUntil"] == "2027-01-09T10:00:00+09:00"
     assert len(policy.seen) == 1
     # 현 API 계약에서 잔액은 미확인 상태이며 제안과 실제 지급은 구분한다.
-    assert policy.seen[0].budget is None
+    assert not hasattr(policy.seen[0], "budget")
     assert result["stations"][0]["mileage"]["returnMileage"] == 100
     assert send(pair["request"], config) == result
     changed = send(pair["request"], models(policy, version="forecast-2"))
@@ -159,9 +179,11 @@ def test_mixed_center_and_usage_gaps_do_not_disable_other_stations():
     policy = Joint(mileage=Mileage.RENTAL_100)
     scope = {s["stationId"]: s["centerId"] for s in data["stations"]}
     result = send(data, models(policy, scope=scope))
-    assert list(policy.seen[0].ranges) == ["101"]
+    # 최근 대여량 일부만 누락된 103은 유효하다. 센터·작업 미수신은 계속 제외한다.
+    assert list(policy.seen[0].ranges) == ["101", "103"]
     assert result["stations"][0]["mileage"]["rentalMileage"] == 100
-    assert [s["rlAvailable"] for s in result["stations"]] == [True, False, False, False]
+    assert result["stations"][2]["mileage"]["rentalMileage"] == 100
+    assert [s["rlAvailable"] for s in result["stations"]] == [True, False, True, False]
     assert all(s["predictionAvailable"] for s in result["stations"])
     assert sum(len(c["stations"]) for c in result["centers"]) == 4
 

@@ -10,7 +10,7 @@ from uuid import uuid4
 import ortools
 
 from ..engine import CitizenResponse
-from ..engine.mileage import DEFAULT_DAILY_BUDGET, experiment_limits
+from ..engine.mileage import DEFAULT_MONTHLY_BUDGET, experiment_limits
 from ..experiment_settings import DEFAULT_EXPERIMENT, Experiment
 from ..policies import ForecastMileage, NoMileage
 from ..regions import SEOUL, get_region
@@ -32,8 +32,8 @@ class Settings:
     predictor: str
     minutes: int
     seed: int = 42
-    intercept: float = -1.5
-    budget: int = DEFAULT_DAILY_BUDGET
+    intercept: float | None = -1.5
+    budget: int = DEFAULT_MONTHLY_BUDGET
     region: str = SEOUL
     experiment: Experiment = DEFAULT_EXPERIMENT
     purpose: str = DEVELOPMENT
@@ -64,7 +64,7 @@ class Settings:
             predictor,
             minutes,
             -1.5,
-            DEFAULT_DAILY_BUDGET,
+            DEFAULT_MONTHLY_BUDGET,
         )
         return (
             f"사용자 설정 ({self.preset} 기반)"
@@ -86,6 +86,11 @@ def _policy(settings, checkpoint):
         run_id, step=step, region=settings.region, purpose=settings.purpose
     )
     spec = record["spec"]
+    if (
+        spec.get("experiment", {}).get("lead_minutes", 0)
+        != settings.experiment.lead_minutes
+    ):
+        raise ValueError("정책 학습과 검증의 관측 선행 시간이 다릅니다.")
     if spec["policy"]["policy"] != kind or record["sha256"]["policy.pt"] != checksum:
         raise ValueError("선택한 정책의 종류 또는 저장 판본이 다릅니다.")
     area = get_region(settings.region)
@@ -139,7 +144,14 @@ def validate_day(
     day = settings.day
     with (
         TemporaryDirectory(dir=base, prefix=".pending-") as tmp,
-        Preflight(area, [day], "validation", settings.purpose, key) as audit,
+        Preflight(
+            area,
+            [day],
+            "validation",
+            settings.purpose,
+            key,
+            lead_minutes=settings.experiment.lead_minutes,
+        ) as audit,
     ):
         audit.begin(day)
         audit.policy(version.get("training_days", ()), [settings.seed])
@@ -156,7 +168,14 @@ def validate_day(
             from .supervised import ModelCSource
 
             source = ModelCSource(
-                model[0], inputs.datasets(drive), Path(tmp), (day,), region=area.id
+                model[0],
+                inputs.datasets(drive),
+                Path(tmp),
+                (day,),
+                region=area.id,
+                lead_minutes=audit.lead_minutes,
+                dynamic=True,
+                drive=drive,
             )
             if source.metadata["model"] != model[1]:
                 raise ValueError("모델 판본이 바뀌었습니다. 목록을 새로고침하세요.")
@@ -166,12 +185,13 @@ def validate_day(
                     source.metadata,
                     date.fromisoformat(min(version["training_days"])),
                     "정책 학습",
+                    lead_minutes=audit.lead_minutes,
                 )
             record_usage([day], "validation", area.id)
             predictor = source(day)
             forecast = predictor.metadata
         progress(f"{area.label} 전체 재고와 운행 이력 준비")
-        data = inputs.load_day(drive, day, area.directory("cache"))
+        data = audit.load_day(inputs, drive, day, area.directory("cache"))
         inspection = audit.inspect(data, selected=predictor)
         network = mock_network(data.initial, data.locations, area.centers)
         data = replace(data, initial=network)

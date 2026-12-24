@@ -63,7 +63,7 @@ def test_meter_preserves_boundary_order_bikes_and_payments(bench):
             initial,
             [
                 Trip("out", at, boundary, "A", "B"),
-                Trip("back", boundary, boundary + timedelta(minutes=1), "B", "A"),
+                Trip("back", boundary, boundary + timedelta(minutes=5), "B", "A"),
             ],
         )
         engine.schedule_completion(
@@ -167,7 +167,9 @@ def test_two_steps_on_small_network(bench, tmp_path, mode):
     locations = {str(i): (37.5, 127 + i / 1000) for i in range(1, 4)}
     city = mock_network(NetworkSnapshot(at, stations), locations, 1)
     data = CityDay("2025-06", city, locations, (), (), frozenset(), {}, {}, 0, ())
-    args = Namespace(day=at.date(), steps=2, seed=42, out=tmp_path, device="cpu")
+    args = Namespace(
+        day=at.date(), steps=2, seed=42, out=tmp_path, device="cpu", lead_minutes=0
+    )
     predictor = FixedDemandPredictor(
         StationForecast(Demand(1, 1), Demand(1, 1), Demand(2, 2))
     )
@@ -183,6 +185,8 @@ def test_two_steps_on_small_network(bench, tmp_path, mode):
             (at + timedelta(minutes=10)).isoformat(),
         ]
         assert [item["active"] for item in meter.coverage] == [3, 3]
+        assert [item["complete_recent"] for item in meter.coverage] == [3, 3]
+        assert all(len(item["valid_recent"]) == 6 for item in meter.coverage)
         if mode == "08":
             assert meter.totals["trained_actions"] == 6
     assert [station.inventory for station in city.stations] == [0, 6, 12]

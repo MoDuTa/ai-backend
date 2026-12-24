@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from math import isfinite
 
+from .contracts.state import check_lead
 from .engine.rewards import REWARD_WEIGHTS
 
 
@@ -16,12 +17,14 @@ class Experiment:
     approved_points: float = REWARD_WEIGHTS["approved_points"]
     distance_km: float = REWARD_WEIGHTS["distance_km"]
     detour_minutes: float = REWARD_WEIGHTS["detour_minutes"]
+    lead_minutes: int = 0
 
     @property
     def weights(self):
         return {key: getattr(self, key) for key in REWARD_WEIGHTS}
 
     def __post_init__(self):
+        check_lead(self.lead_minutes)
         if (
             type(self.trucks_per_center) is not int
             or not 1 <= self.trucks_per_center <= 20

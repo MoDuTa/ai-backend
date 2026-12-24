@@ -32,7 +32,7 @@ ZERO = Demand(0, 0)
 
 def city():
     stations = tuple(StationState(k, None, 20, 2, True) for k in "AB")
-    trip = Trip("t", AT + timedelta(minutes=2), AT + timedelta(minutes=5), "A", "B")
+    trip = Trip("t", AT + timedelta(minutes=2), AT + timedelta(minutes=7), "A", "B")
     return SeoulDay(
         "2024-12",
         NetworkSnapshot(AT, stations),
@@ -62,7 +62,8 @@ class Policy(NoMileage):
 
 def test_seven_cases_share_state_and_reuse_e():
     e, f = Policy(), Policy()
-    busy = FixedDemandPredictor(StationForecast(Demand(0, 10), ZERO, ZERO))
+    # 2대에서 1대가 남는 전망. 도착지의 반납에 100P를 지급한다.
+    busy = FixedDemandPredictor(StationForecast(Demand(1, 0), ZERO, ZERO))
     case = run_cases(
         city(),
         quiet(),
@@ -70,7 +71,7 @@ def test_seven_cases_share_state_and_reuse_e():
         e,
         f,
         seed=12,
-        limits=MileageLimits(city_daily=100),
+        limits=MileageLimits(city_monthly=110),
         centers=2,
     )
     runs = case["scenarios"]
@@ -313,7 +314,9 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_in
 
     def simulate(*args, **kwargs):
         assert kwargs["centers"] == 6
-        assert kwargs["limits"].show_available and kwargs["limits"].city_daily == 0
+        assert (
+            not kwargs["limits"].show_available and kwargs["limits"].city_monthly == 0
+        )
         kwargs["centers"] = 2
         return run(*args, **kwargs)
 

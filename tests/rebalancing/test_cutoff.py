@@ -1,0 +1,289 @@
+"""2분 선행 시각의 상태·예측·마스크와 실제 사건·보상을 분리한다."""
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import pytest
+
+from ai_backend.rebalancing.contracts import (
+    CenterState,
+    Demand,
+    InventoryRange,
+    Mileage,
+    NetworkSnapshot,
+    StationAction,
+    StationForecast,
+    StationState,
+    TruckTask,
+    Usage,
+)
+from ai_backend.rebalancing.engine import (
+    EventKind,
+    MileageLimits,
+    Opening,
+    Outcome,
+    PriorTrade,
+    SimulationEngine,
+    Trip,
+    TruckCompletion,
+)
+from ai_backend.rebalancing.experiment_settings import Experiment
+from ai_backend.rebalancing.fieldops.routing import RoutingSettings, Truck
+from ai_backend.rebalancing.fieldops.vehicles import VehicleFleet
+from ai_backend.rebalancing.joint_policy import ActionSpace
+from ai_backend.rebalancing.observations import encode_observation
+from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+T = datetime(2025, 1, 1, tzinfo=timezone(timedelta(hours=9)))
+M = timedelta(minutes=1)
+C = CenterState("c", 1, 0, 0, 15)
+A = StationState("a", "c", 10, 5, True, pending_delivery=0, pending_pickup=0)
+ZERO = StationForecast(*[Demand(0, 0)] * 3)
+
+
+def prior(offset, kind=EventKind.RENTAL, late=0):
+    at = T + offset * M
+    return PriorTrade("a", kind, at, at + late * M)
+
+
+def test_first_cutoff_and_shifted_windows():
+    opening = Opening(
+        trades=(
+            prior(-63),
+            prior(-62),
+            prior(-32),
+            prior(-12),
+            prior(-3, late=2),
+            prior(-2, EventKind.RETURN),
+            prior(-1),
+            prior(0),
+        ),
+        covered=frozenset({"a"}),
+        observed_at=T - 2 * M,
+        received_at=T - 2 * M,
+        stations=(replace(A, inventory=8),),
+        centers=(C,),
+    )
+    initial = NetworkSnapshot(
+        T, (replace(A, usage_history=(Usage(99, 99),) * 6),), (C,)
+    )
+    engine = SimulationEngine(
+        initial,
+        [Trip("new", T, T + 8 * M, "a", "a")],
+        predictor=FixedDemandPredictor(ZERO),
+        lead_minutes=2,
+        opening=opening,
+    )
+    assert engine.observation_cutoff == T - 2 * M
+    first = engine.observe()
+    assert first.snapshot.at == T and first.snapshot.stations[0].inventory == 8
+    assert first.snapshot.stations[0].recent_counts == (1, 0, 2, 0, 3, 0)
+    assert first.projections["a"].after_30m == 8
+    assert engine.snapshot.stations[0].inventory == 5
+    engine.step()
+    row = engine.observe().snapshot.stations[0]
+    assert row.inventory == 4 and row.recent_10m == Usage(2, 1)
+    assert row.recent_30m == Usage(4, 1)
+    assert first.snapshot.stations[0].recent_30m == Usage(2, 0)
+    assert engine.snapshot.stations[0].inventory == 5
+    engine.step()
+    assert engine.observe().snapshot.stations[0].recent_10m == Usage(0, 1)
+    for _ in range(5):
+        engine.step()
+    assert engine.observe().snapshot.stations[0].recent_60m == Usage(0, 1)
+    with pytest.raises(ValueError, match="수신"):
+        SimulationEngine(
+            initial, (), lead_minutes=2, opening=replace(opening, received_at=T)
+        )
+
+
+def test_hidden_events_do_not_change_masks_center_neighbor_forecast_or_budget():
+    start = T + 500 * M  # 08:20
+
+    class Probe(FixedDemandPredictor):
+        def predict(self, snapshot, *, full_plan):
+            self.seen = snapshot
+            return super().predict(snapshot, full_plan=full_plan)
+
+    def run(change):
+        initial = NetworkSnapshot(
+            start,
+            (
+                replace(A, neighbor_ids=("b",)),
+                replace(A, station_no="b", neighbor_ids=("a",)),
+            ),
+            (C,),
+        )
+        probe = Probe(ZERO)
+        trip = Trip("t", start + 9 * M, start + 16 * M, "b", "a")
+        engine = SimulationEngine(
+            initial,
+            [trip] if change else [],
+            lead_minutes=2,
+            predictor=probe,
+            mileage_limits=MileageLimits(city_monthly=100),
+            operating_ranges=lambda s: dict.fromkeys(
+                s.by_station, InventoryRange(5, 5, 6)
+            ),
+        )
+        engine.step()
+        return engine, probe
+
+    # 첫 관측이 없는 시작점에서는 직접 행동을 주지 않는다.
+    def paired(change):
+        engine, probe = run(False)
+        if change:
+            engine.schedule_completion(
+                TruckCompletion(
+                    "truck", start + 19 * M, TruckTask("truck", "a", pickup=1)
+                )
+            )
+        return engine, probe
+
+    idle, p0 = run(False)
+    busy, p1 = run(True)
+    assert idle.observe() == busy.observe()
+    assert p0.seen == p1.seen and p1.seen.at == T + 510 * M
+    assert p1.seen.observation_cutoff == T + 508 * M
+    assert busy.snapshot.by_station["b"].inventory == 4
+    assert busy.observe().snapshot.by_station["b"].inventory == 5
+    assert busy.observe().snapshot.neighbor_10m["a"] == Usage()
+    assert busy.step().reward.seoul.imbalance_minutes == 10
+    assert busy.observe().snapshot.neighbor_10m["a"] == Usage(1, 0)
+    assert busy.observe().snapshot.by_station["a"].recent_10m == Usage(0, 1)
+
+    left, _ = paired(False)
+    right, _ = paired(True)
+    for engine in (left, right):
+        engine.step()
+    assert right.snapshot.centers[0].bikes_on_trucks == 1
+    assert right.observe().snapshot.centers[0].bikes_on_trucks == 0
+    a, b = (encode_observation(e.observe()) for e in (left, right))
+    np.testing.assert_array_equal(a.joined(), b.joined())
+    np.testing.assert_array_equal(
+        ActionSpace.JOINT.masks(a), ActionSpace.JOINT.masks(b)
+    )
+    right.step()
+    assert right.observe().snapshot.centers[0].bikes_on_trucks == 1
+    assert right.observe().snapshot.by_station["a"].recent_10m == Usage(0, 0)
+
+
+def test_actual_trade_and_budget_after_cutoff():
+    initial = NetworkSnapshot(T, (replace(A, inventory=1),), (C,))
+    engine = SimulationEngine(
+        initial,
+        [Trip(str(i), T + i * M, T + 50 * M, "a", "a") for i in (19, 20)],
+        lead_minutes=2,
+        predictor=FixedDemandPredictor(ZERO),
+        mileage_limits=MileageLimits(city_monthly=100),
+    )
+    assert engine.observe().snapshot.stations[0].inventory is None
+    assert not encode_observation(engine.observe()).active.any()
+    engine.step()
+    assert encode_observation(engine.observe()).active.all()
+    assert engine.step({"a": StationAction(Mileage.RENTAL_100)}).approved_points == 0
+    assert (
+        not hasattr(engine.observe(), "budget") and "19" in engine.mileage_state.pending
+    )
+    assert engine.observe().snapshot.stations[0].inventory == 1
+    assert engine.step().events[0].outcome is Outcome.EMPTY
+    assert not hasattr(engine.observe(), "budget")
+    assert engine.observe().snapshot.stations[0].recent_10m == Usage(1, 0)
+
+
+@pytest.mark.parametrize("midpoint", [False, True])
+def test_routed_work_at_ninth_minute_is_still_pending_at_cutoff(midpoint):
+    place = (37.5, 127.0)
+    truck = Truck("t", "c", place)
+    fleet = VehicleFleet(
+        [truck], {"c": place}, {"a": place}, RoutingSettings(service_seconds=108)
+    )
+    engine = SimulationEngine(
+        NetworkSnapshot(T, (replace(A, inventory=10),), (C,)),
+        [],
+        vehicles=fleet,
+        midpoint_dispatch=midpoint,
+        lead_minutes=2,
+        predictor=FixedDemandPredictor(ZERO),
+    )
+    engine.step()
+    result = engine.step()
+    assert result.events[0].at == T + 19 * M
+    assert engine.snapshot.stations[0].inventory == 5
+    seen = engine.observe().snapshot
+    assert seen.stations[0].inventory == 10 and seen.stations[0].pending_pickup == 5
+    assert seen.stations[0].in_progress and seen.centers[0].bikes_on_trucks == 0
+    engine.step()
+    assert engine.observe().snapshot.stations[0].pending_pickup == 0
+    assert engine.balance.total == 10
+
+
+def test_explicit_modes_and_signatures():
+    initial = NetworkSnapshot(T, (A,), (C,))
+    assert (
+        SimulationEngine(initial, []).input_signature()
+        != SimulationEngine(initial, [], lead_minutes=2).input_signature()
+    )
+    for invalid in (-2, True, 1, 2.0):
+        with pytest.raises(ValueError, match="선행"):
+            Experiment(lead_minutes=invalid)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_previous_day_events_do_not_import_future_returns(region, monkeypatch):
+    import pandas as pd
+
+    from ai_backend.rebalancing.adapters.base import CityDay
+    from ai_backend.rebalancing.adapters.opening import with_opening
+    from ai_backend.simulation import DAY, EPOCH
+
+    end = (T.date() - EPOCH).days * DAY
+
+    def previous(drive, day, cache, **kwargs):
+        assert day == (T - M).date()
+        return pd.DataFrame(
+            {
+                "origin": ["a", "a"],
+                "destination": ["a", "a"],
+                "start": [end - 3720, end - 60],
+                "end": [end - 120, end + 120],
+            }
+        )
+
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.seoul.daily_trips"
+        if region == "seoul"
+        else "ai_backend.simulation.daejeon.daily_events",
+        previous,
+    )
+    initial = NetworkSnapshot(T, (A,), (C,))
+    raw = CityDay("2024-12", initial, {}, (), (), frozenset(), {}, {}, 0, ())
+    opening = with_opening(raw, None, None, region, 2).opening
+    assert opening.assumed_receipt and len(opening.trades) == 3
+    engine = SimulationEngine(initial, [], lead_minutes=2, opening=opening)
+    first = engine.observe().snapshot.stations[0]
+    assert first.inventory is None and first.recent_60m == Usage()
+    assert first.usage_history[0] == Usage(1, 0)
+    engine.step()
+    assert engine.observe().snapshot.stations[0].recent_10m == Usage(1, 1)
+
+
+def test_model_and_saved_forecast_must_be_available_at_cutoff():
+    from ai_backend.rebalancing.evaluation.periods import (
+        PeriodConflict,
+        check_model_period,
+    )
+    from ai_backend.rebalancing.evaluation.supervised import DailyForecast
+
+    metadata = {
+        "training_months": ["2024-09"],
+        "validation_months": ["2024-10"],
+        "period_evidence": {"available_at": (T - M).isoformat()},
+    }
+    check_model_period(metadata, T.date(), "검증")
+    with pytest.raises(PeriodConflict, match="사용 가능"):
+        check_model_period(metadata, T.date(), "검증", lead_minutes=2)
+    saved = DailyForecast(T.date(), [{"a": ZERO}], {})
+    with pytest.raises(PeriodConflict, match="관측 마감"):
+        saved.predict(NetworkSnapshot(T, (A,), (C,), lead_minutes=2), full_plan=True)

@@ -60,211 +60,349 @@ def event(trip_id="ride", kind=EventKind.RENTAL, at=AT):
     return EventResult(at, kind, trip_id, "A", 1, 0, Outcome.APPLIED)
 
 
-def test_both_directions_pay_in_their_own_intervals_without_a_detour():
+def test_rental_waits_for_return_and_retains_its_own_terms():
     sim = engine()
-    sim.plan(ACTIONS)
-    assert not sim.mileage_state.paid
-    first, idle, last = sim.step(), sim.step(), sim.step(ACTIONS)
-    assert [step.approved_points for step in (first, idle, last)] == [100, 0, 100]
-    assert first.payments[0].at == RIDE.start and last.payments[0].at == RIDE.end
-    assert len(sim.mileage_state.paid) == 2
-    assert sim.mileage_state.monthly == sim.mileage_state.daily == {"r": 200}
+    first = sim.step(ACTIONS)
+    assert not first.payments and not sim.mileage_state.paid
+    assert sim.mileage_state.pending["ride"].rental.at == RIDE.start
+    assert not sim.step().payments
+    last = sim.step({"B": RETURN})
+    assert [p.approved for p in last.payments] == [100, 100]
+    assert [p.transaction_at for p in last.payments] == [RIDE.start, RIDE.end]
+    assert all(p.at == RIDE.end for p in last.payments)
+    assert sim.mileage_state.daily == sim.mileage_state.monthly == {"r": 200}
+    assert not sim.mileage_state.pending
+    expired = engine()
+    expired.step(ACTIONS)
+    expired.step()
+    (paid,) = expired.step().payments
+    assert paid.kind is EventKind.RENTAL and paid.approved == 100
 
 
-def test_walk_across_boundary_rechecks_actual_station_and_policy():
-    trip = replace(RIDE, start=AT + 9 * M)
+def test_actual_rental_after_walk_and_failed_rental_do_not_earn_original_offer():
     sim = engine(
-        trips=(trip,),
+        trips=(replace(RIDE, start=AT + 9 * M),),
         return_options={"A": [ReturnOption.from_meters("C", 100)]},
-        response=CitizenResponse(intercept=100),
+        response=CitizenResponse(intercept=100, awareness=1),
     )
-    first = sim.step({"C": RENT})
-    assert first.choices[0].accepted and not first.payments
-    second = sim.step({"A": RENT})
-    assert second.events[0].station_no == "C" and not second.payments
-    assert not sim.step({"B": RENT}).payments
+    assert sim.step({"C": RENT}).choices[0].accepted
+    assert sim.step(ACTIONS).events[0].station_no == "C"
+    assert not sim.step().payments
+    fail = engine(a=0)
+    assert not fail.step(ACTIONS).payments and not fail.mileage_state.pending
 
 
-def test_failed_rental_only_pays_the_successful_retry():
-    sim = engine(a=0, return_options={"A": [ReturnOption.from_meters("C", 100)]})
-    result = sim.step({"A": RENT, "C": RENT})
-    assert result.events[0].outcome is Outcome.EMPTY and result.events[1].retry
-    assert result.approved_points == 100
-    assert [p.station_no for p in result.payments] == ["C"]
-    assert not engine(a=0).step(ACTIONS).payments
+def test_free_retry_paid_on_return_and_reported_under_rental():
+    class Policy:
+        def decide(self, observation):
+            return {"A": RENT, "C": RENT}
 
-
-@pytest.mark.parametrize("partial,expected", [(False, 0), (True, 50)])
-@pytest.mark.parametrize(
-    "monthly,daily,reason", [(550, 550, "daily"), (5950, 0, "monthly")]
-)
-def test_full_or_partial_and_personal_limits(partial, expected, monthly, daily, reason):
-    sim = engine(monthly=monthly, daily=daily, limits=MileageLimits(partial=partial))
-    (payment,) = sim.step(ACTIONS).payments
-    assert (payment.requested, payment.approved, payment.reason) == (
-        100,
-        expected,
-        reason,
-    )
-    assert sim.mileage_state.monthly["r"] == monthly + expected
-    assert sim.mileage_state.daily["r"] == daily + expected
-
-
-def test_quote_uses_available_points_without_reserving_them():
-    options = {"A": [ReturnOption.from_meters("C", 100)]}
-
-    def decide(limits):
-        sim = engine(
-            monthly=5950,
-            limits=limits,
-            return_options=options,
-            response=CitizenResponse(intercept=100),
-        )
-        return sim.step({"C": RENT})
-
-    assert not decide(MileageLimits(show_available=True)).choices
-    raw = decide(MileageLimits())
-    assert raw.choices[0].offered_points == 100 and raw.approved_points == 0
-    partial = decide(MileageLimits(partial=True, show_available=True))
-    assert partial.choices[0].offered_points == partial.approved_points == 50
-
-
-def test_duplicate_attempts_and_per_event_and_trip_caps():
-    ledger = MileageLedger(
-        AT, ["ride"], limits=MileageLimits(partial=True), opening=MileageState(AT, {})
-    )
-    assert ledger.settle(event(), 200).approved == 200
-    duplicate = ledger.settle(event(), 200)
-    assert duplicate.reason == "duplicate" and duplicate.approved == 0
-    ret = ledger.settle(event(kind=EventKind.RETURN), 200)
-    assert (ret.approved, ret.reason) == (100, "trip")
-    assert sum(ledger.snapshot().daily.values()) == 300
-    assert ledger.settle(event(kind=EventKind.TRUCK), 100) is None
-    other = MileageLedger(AT, ["ride"], opening=MileageState(AT, {}))
-    assert other.settle(event(), 301).reason == "event"
-    assert not other.snapshot().paid
-
-
-def test_same_interval_stops_offers_and_preserves_first_observation():
-    later = replace(RIDE, trip_id="later", origin="B", start=RIDE.start + M)
     sim = engine(
-        trips=(RIDE, later),
-        limits=experiment_limits(150),
-        response=CitizenResponse(intercept=100),
-        return_options={"B": [ReturnOption.from_meters("C", 100)]},
+        a=0, return_options={"A": [ReturnOption.from_meters("C", 100)]}, policy=Policy()
     )
-    opening = sim.observe()
-    assert opening.budget.remaining == 150
-    result = sim.step({"A": RENT, "C": RENT})
-    assert not any(c for c in result.choices if not c.retry)
-    assert opening.budget.remaining == 150 and result.approved_points == 100
-    assert sim.observe().budget.remaining == result.closing_budget.remaining == 50
-    assert not sim.observe().budget.can_offer
+    report = run_day(sim, mock=False)
+    assert report["citizens"]["rental"]["retry_paid"] == 100
+    assert report["citizens"]["rental"]["original_paid"] == 0
+    assert report["mileage"]["potential_points"] == 100
 
 
-def test_daily_budget_report_and_kst_reset_with_restored_spending():
+def ledger(*, at=AT, limit=1000, monthly=0, daily=0, pending=False):
+    return MileageLedger(
+        at,
+        ["ride"],
+        rider_ids={"ride": "r"},
+        limits=MileageLimits(city_monthly=limit, allocation_pending=pending),
+        opening=MileageState(at, {"r": monthly}, {"r": daily}),
+    )
+
+
+def finish(book, rental, returned, seconds=300, **kwargs):
+    at = book.at
+    assert not book.settle(event(at=at), rental)
+    assert not book.snapshot().paid
+    return book.settle(
+        event(kind=EventKind.RETURN, at=at + timedelta(seconds=seconds)),
+        returned,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    "start,end,limit,monthly,daily,expected",
+    [
+        (0, 100, 500, 0, 0, (0, 100)),
+        (0, 200, 500, 0, 0, (0, 200)),
+        (100, 100, 500, 0, 0, (100, 100)),
+        (100, 200, 500, 0, 0, (100, 200)),
+        (200, 100, 500, 0, 0, (200, 100)),
+        (200, 200, 500, 0, 0, (200, 100)),
+        (200, 0, 500, 450, 450, (150, 0)),
+        (200, 0, 500, 5950, 0, (50, 0)),
+        (200, 0, 500, 6000, 0, (0, 0)),
+        (200, 0, 150, 0, 0, (0, 0)),
+        (100, 0, 150, 0, 0, (100, 0)),
+        (200, 0, 150, 5950, 0, (0, 0)),
+        (200, 200, 300, 0, 0, (200, 0)),
+        (180, 180, 500, 0, 0, (180, 120)),
+        (100, 0, 100, 550, 550, (50, 0)),
+        (100, 0, 50, 550, 550, (0, 0)),
+        (100, 100, 500, 5900, 0, (100, 0)),
+        (100, 100, 150, 0, 0, (100, 0)),
+        (200, 100, 150, 0, 0, (0, 100)),
+        (200, 200, 0, 0, 0, (0, 0)),
+    ],
+)
+def test_p19_rental_first_budget_before_personal(
+    start, end, limit, monthly, daily, expected
+):
+    book = ledger(limit=limit, monthly=monthly, daily=daily)
+    payments = finish(book, start, end)
+    actual = {p.kind: p.approved for p in payments}
+    assert (
+        tuple(actual.get(k, 0) for k in (EventKind.RENTAL, EventKind.RETURN))
+        == expected
+    )
+    state = book.snapshot()
+    assert (
+        state.city_potential
+        == sum(p.potential for p in payments)
+        == min(300, start + end)
+    )
+    assert state.city_spent == sum(expected)
+    assert state.daily["r"] == daily + sum(expected)
+    assert state.monthly["r"] == monthly + sum(expected)
+    assert book.budget.remaining == limit - sum(expected)
+
+
+@pytest.mark.parametrize(
+    "amount,expected", [(None, 0), (9.9, 0), (10.9, 10), (301, 300)]
+)
+def test_direction_safety_and_minimum(amount, expected):
+    book = ledger()
+    assert sum(p.approved for p in finish(book, amount, 0)) == expected
+
+
+@pytest.mark.parametrize(
+    "status,seconds",
+    [("normal", 299), ("admin", 300), ("withdrawn", 300), ("late", 300)],
+)
+def test_excluded_rides_pay_neither_direction(status, seconds):
+    book = ledger()
+    payments = finish(book, 200, 100, seconds, status=status)
+    assert len(payments) == 2 and not any(p.approved or p.potential for p in payments)
+    assert not book.snapshot().paid
+
+
+def test_only_actual_riding_time_includes_return_detour():
+    trip = replace(RIDE, start=AT, end=AT + timedelta(seconds=299))
+
+    def run(options, actions):
+        return engine(
+            trips=(trip,),
+            return_options=options,
+            response=CitizenResponse(intercept=100, awareness=1),
+        ).step(actions)
+
+    walk = run({"A": [ReturnOption.from_meters("C", 80)]}, {"C": RENT})
+    assert walk.payments[0].reason == "short_trip"
+    bike = run({"B": [ReturnOption.from_meters("C", 125)]}, {"C": RETURN})
+    assert bike.approved_points == 100 and bike.payments[0].at == trip.end + timedelta(
+        seconds=30
+    )
+
+
+@pytest.mark.parametrize("amount,enabled", [(109, False), (110, True)])
+def test_exhaustion_is_separate_from_direction_refusal(amount, enabled):
+    book = ledger(limit=amount)
+    finish(book, 100, 0)
+    assert book.budget.can_offer is enabled
+
+
+def test_zero_and_approved_claims_cannot_be_replayed_after_restore():
+    for budget in (50, 500):
+        book = ledger(limit=budget)
+        finish(book, 200, 200)
+        data = json.loads(json.dumps(book.snapshot().to_dict()))
+        state = MileageState.from_dict(data)
+        restored = MileageLedger(
+            state.at,
+            ["ride"],
+            rider_ids={"ride": "r"},
+            limits=book.limits,
+            opening=state,
+        )
+        assert restored.snapshot() == book.snapshot()
+        assert not restored.settle(event(kind=EventKind.RETURN, at=state.at), 200)
+        assert restored.snapshot() == state
+        if state.paid:
+            data["paid"] *= 2
+            with pytest.raises(ValueError, match="중복"):
+                MileageState.from_dict(data)
+
+
+def test_return_next_month_keeps_old_departure_and_uses_new_personal_limits():
+    late = AT.replace(month=1, day=31, hour=23, minute=55)
+    book = ledger(at=late, monthly=6000, daily=600)
+    book.settle(event(at=late), 200)
+    book.advance(late + 5 * M)
+    state = MileageState.from_dict(json.loads(json.dumps(book.snapshot().to_dict())))
+    assert not state.daily and not state.monthly
+    restored = MileageLedger(
+        state.at, ["ride"], rider_ids={"ride": "r"}, limits=book.limits, opening=state
+    )
+    payments = restored.settle(event(kind=EventKind.RETURN, at=state.at), 200)
+    assert [p.approved for p in payments] == [200, 100]
+    assert restored.snapshot().monthly == {"r": 300}
+
+
+def test_processing_after_midnight_uses_return_day_and_processing_month():
+    at = AT.replace(month=1, day=31, hour=23, minute=54)
+    book = ledger(at=at, monthly=5900, daily=550)
+    payments = finish(book, 200, 100, processed_at=at + 7 * M)
+    state = book.snapshot()
+    assert [p.approved for p in payments] == [50, 0]
+    assert not state.monthly and not state.daily
+    assert state.history["2025-01-31"]["r"] == 600
+    assert state.history["2025-01"]["r"] == 5950
+    assert state.city_spent == 50 and state.city_potential == 300
+
+
+def test_wait_for_allocation_and_history_and_correct_theft_once():
+    book = ledger(pending=True)
+    assert not finish(book, 200, 100, operating=None)
+    assert book.snapshot().city_potential == 0
+    book.allocate(book.at, 300)
+    assert not book.resolve("ride", book.at)
+    payments = book.resolve("ride", book.at, operating=(True, False))
+    assert [p.approved for p in payments] == [200, 0]
+    assert book.snapshot().city_potential == 200
+    assert not book.resolve("ride", book.at)
+    book = ledger()
+    assert not finish(book, 200, 100, status="theft")
+    assert not book.snapshot().city_potential
+    assert len(book.resolve("ride", book.at, correct_theft=True)) == 2
+    assert not book.resolve("ride", book.at, correct_theft=True)
+    assert book.snapshot().city_potential == book.snapshot().city_spent == 300
+
+
+def test_budget_hides_display_only_and_does_not_reserve():
+    low, high = ledger(limit=50), ledger(limit=500)
+    for book, shown in ((low, 0), (high, 100)):
+        assert book.quote("ride", EventKind.RETURN, "B", AT, 100) == shown
+        assert book.snapshot().city_spent == 0
+        (p,) = finish(book, 0, 100)
+        assert p.requested == p.potential == 100 and p.approved == shown
+
+
+def test_month_budget_report_opening_daily_reset_and_month_reset():
     class Always:
         def decide(self, observation):
             return ACTIONS
 
-    sim = engine(monthly=100, daily=100, limits=experiment_limits(250), policy=Always())
-    summary = run_day(sim, mock=False)["mileage"]
-    assert summary["approved_points"] == 100
-    assert summary["budget"] == {
-        "limit": 250,
-        "opening_remaining": 150,
-        "closing_remaining": 50,
-        "utilization": 0.8,
-        "offer_unavailable_at": RIDE.start.isoformat(),
-    }
-    assert sim.budget.remaining == 250
-    zero = run_day(engine(limits=experiment_limits(0), policy=Always()), mock=False)[
-        "mileage"
-    ]
-    assert zero["budget"]["utilization"] is None
-    assert zero["budget"]["offer_unavailable_at"] == AT.isoformat()
-    assert zero["approved_points"] == 0
-
-
-def test_city_budget_is_shared_and_does_not_pay_a_fraction_by_default():
-    trips = (replace(RIDE, trip_id="z", origin="C"), replace(RIDE, trip_id="a"))
     sim = SimulationEngine(
         city(),
-        trips,
-        rider_ids={"a": "one", "z": "two"},
-        mileage_opening=MileageState(AT, {}),
-        mileage_limits=MileageLimits(city_daily=150),
+        [RIDE],
+        policy=Always(),
+        rider_ids={"ride": "r"},
+        mileage_opening=MileageState(AT, {"r": 100}, city_spent=100),
+        mileage_limits=experiment_limits(205),
     )
-    result = sim.step({"A": RENT, "C": RENT})
-    assert [(p.trip_id, p.approved, p.reason) for p in result.payments] == [
-        ("a", 100, "approved"),
-        ("z", 0, "city_daily"),
-    ]
-    assert sim.mileage_state.daily == {"one": 100}
+    report = run_day(sim, mock=False)["mileage"]
+    assert report["approved_points"] == 100 and report["potential_points"] == 200
+    assert report["budget"]["opening_remaining"] == 105
+    assert report["budget"]["closing_remaining"] == 5
+    assert report["budget"]["offer_unavailable_at"] == RIDE.end.isoformat()
+    assert sim.budget.remaining == 5
+    assert sim.mileage_state.monthly == {"r": 200} and not sim.mileage_state.daily
+    book = ledger(limit=500)
+    finish(book, 100, 100)
+    book.advance(AT.replace(month=3, day=1))
+    assert book.budget.remaining == 500 and not book.snapshot().city_potential
 
 
-def test_restore_same_day_and_midnight_keeps_trip_keys_and_rolls_only_due_limits():
-    late = AT.replace(hour=23, minute=50)
-    ledger = MileageLedger(
-        late, ["ride"], rider_ids={"ride": "r"}, opening=MileageState(late, {"r": 5800})
-    )
-    assert ledger.settle(event(at=late), 100).approved == 100
-    saved = ledger.snapshot()
-    resumed = MileageLedger(late, ["ride"], rider_ids={"ride": "r"}, opening=saved)
-    assert resumed.settle(event(at=late), 100).reason == "duplicate"
-    resumed.advance(late + 10 * M)
-    day2 = resumed.snapshot()
-    assert day2.monthly == {"r": 5900} and not day2.daily
-    assert saved.daily == {"r": 100}
-    new = MileageLedger(day2.at, ["ride"], rider_ids={"ride": "r"}, opening=day2)
-    assert new.settle(event(kind=EventKind.RETURN, at=day2.at), 100).approved == 100
-    assert new.snapshot().monthly == {"r": 6000}
-    new.advance(AT.replace(month=3, day=1))
-    assert not new.snapshot().monthly and not new.snapshot().daily
-    assert new.settle(event(at=new.at), 100).reason == "duplicate"
-
-
-def test_month_change_cannot_clear_trip_cap_on_carry_in():
-    at = AT.replace(month=3, day=1)
-    carry = replace(RIDE, start=at - M, end=at + M)
-    opening = MileageState(at, {}, paid={("ride", EventKind.RENTAL): ("r", 250)})
-    sim = SimulationEngine(
-        city(at), [], carry_in=[carry], mileage_opening=opening, rider_ids={"ride": "r"}
-    )
-    (payment,) = sim.step(ACTIONS).payments
-    assert payment.reason == "trip" and not payment.approved
-
-
-def test_synthetic_accounts_and_month_to_date_are_reproducible_without_real_ids():
+def test_synthetic_accounts_and_city_opening_are_deterministic():
     ids = [str(i) for i in range(100)]
-    a = MileageLedger(AT, ids, seed=7)
-    b = MileageLedger(AT, reversed(ids), seed=7)
+    a = MileageLedger(AT, ids, limits=experiment_limits(2800), seed=7)
+    b = MileageLedger(AT, reversed(ids), limits=experiment_limits(2800), seed=7)
     assert a.snapshot() == b.snapshot() and a.assumptions == b.assumptions
-    assert a.snapshot() != MileageLedger(AT, ids, seed=8).snapshot()
-    assert a.assumptions["history"] == "synthetic_uniform_100"
-    assert a.assumptions["synthetic_max"] == 6000
+    assert a.budget.remaining == 1700
     assert len(a.assumptions["opening_monthly_histogram"]) > 1
+    with pytest.raises(ValueError, match="시드"):
+        MileageLedger(AT, ids, seed=8, limits=a.limits, opening=a.snapshot())
+    with pytest.raises(ValueError, match="지역"):
+        MileageLedger(
+            AT, ids, region="daejeon", seed=7, limits=a.limits, opening=a.snapshot()
+        )
     assert not any(MileageLedger(AT.replace(day=1), ids).snapshot().monthly.values())
 
 
-def test_daily_report_counts_payments_separately_from_accepted_offers():
-    class Policy:
-        def decide(self, observation):
-            return ACTIONS
+def test_later_departure_can_spend_shared_budget_before_earlier_trip_returns():
+    fast = Trip("fast", AT + 6 * M, AT + 11 * M, "C", "B")
+    sim = engine(trips=(RIDE, fast), limits=experiment_limits(100))
+    assert not sim.step({"A": RENT, "C": RENT}).payments
+    (first,) = sim.step().payments
+    (second,) = sim.step().payments
+    assert (first.trip_id, first.approved) == ("fast", 100)
+    assert (second.trip_id, second.approved, second.reason) == (
+        "ride",
+        0,
+        "city_monthly",
+    )
+    assert sim.mileage_state.city_potential == 200
+    assert sim.budget.remaining == 0
 
-    sim = engine(monthly=5850, limits=MileageLimits(partial=True), policy=Policy())
-    report = run_day(sim, mock=False)
-    mileage = report["mileage"]
-    assert mileage["approved_points"] == 150 and mileage["return"]["partial"] == 1
-    assert mileage["rental"]["approved"] == 1 and mileage["limited_by"] == {
-        "monthly": 1
-    }
-    assert mileage["assumptions"]["history"] == "restored"
-    assert not report["citizens"]["rental"]["offers"]
-    assert report["balance_error"] == 0 and sim.mileage_state.monthly["r"] == 6000
+
+def test_engine_carry_in_uses_restored_terms_only():
+    carry = replace(RIDE, start=AT - 6 * M, end=AT + M)
+    book = ledger(at=carry.start)
+    book.settle(event(at=carry.start), 200)
+    book.advance(AT)
+    for state, expected in ((book.snapshot(), [200, 100]), (None, [100])):
+        sim = SimulationEngine(
+            city(),
+            [],
+            carry_in=[carry],
+            rider_ids={"ride": "r"},
+            mileage_opening=state,
+            mileage_limits=book.limits,
+        )
+        payments = sim.step(ACTIONS).payments
+        assert [p.approved for p in payments] == expected
+        assert sim.mileage_counts == {
+            "normal_returns": 1,
+            "missing_departure_terms": int(state is None),
+            "unsettled_trips": 0,
+        }
 
 
-def test_invalid_limits_and_mismatched_history_are_refused():
+def test_held_claim_restores_previous_month_caps_or_rejects_missing_history():
+    at = AT.replace(month=1, day=31, hour=23, minute=54)
+    book = ledger(at=at, monthly=5950, daily=0)
+    assert not finish(book, 100, 100, operating=None)
+    book.advance(at + 7 * M)
+    state = MileageState.from_dict(json.loads(json.dumps(book.snapshot().to_dict())))
+    args = {"limits": book.limits, "rider_ids": {"ride": "r"}}
+    restored = MileageLedger(state.at, ["ride"], opening=state, **args)
+    payments = restored.resolve("ride", state.at, operating=(True, True))
+    assert [p.approved for p in payments] == [50, 0]
+    assert restored.snapshot().city_spent == 50
+    with pytest.raises(ValueError, match="기존 개인 한도"):
+        MileageLedger(state.at, ["ride"], opening=replace(state, history={}), **args)
+
+
+def test_excluded_trip_remains_ineligible_after_allocation_and_restore():
+    book = ledger(pending=True)
+    assert not finish(book, 100, 200, status="late")
+    state = MileageState.from_dict(json.loads(json.dumps(book.snapshot().to_dict())))
+    restored = MileageLedger(
+        state.at, ["ride"], rider_ids={"ride": "r"}, limits=book.limits, opening=state
+    )
+    restored.allocate(state.at, 500)
+    assert [p.reason for p in restored.resolve("ride", state.at)] == ["late", "late"]
+    assert restored.snapshot().city_potential == restored.snapshot().city_spent == 0
+
+
+def test_invalid_limits_and_history_are_refused():
     with pytest.raises(ValueError):
         MileageLimits(daily=-1)
     with pytest.raises(ValueError):
@@ -273,39 +411,3 @@ def test_invalid_limits_and_mismatched_history_are_refused():
         MileageLedger(AT, ["ride"], rider_ids={})
     with pytest.raises(ValueError):
         MileageLedger(AT, ["ride"], opening=MileageState(AT - M, {}))
-
-
-def test_local_json_roundtrip_keeps_identity_limits_and_duplicate_protection():
-    ledger = MileageLedger(AT, ["ride"], seed=7, opening=MileageState(AT, {}))
-    ledger.settle(event(), 100)
-    data = json.loads(json.dumps(ledger.snapshot().to_dict()))
-    opening = MileageState.from_dict(data)
-    restored = MileageLedger(AT, ["ride"], seed=7, opening=opening)
-    assert restored.snapshot() == ledger.snapshot()
-    assert restored.settle(event(), 100).reason == "duplicate"
-    with pytest.raises(ValueError, match="시드"):
-        MileageLedger(AT, ["another"], seed=42, opening=opening)
-    data["paid"] *= 2
-    with pytest.raises(ValueError, match="중복"):
-        MileageState.from_dict(data)
-
-
-def test_shared_budget_can_be_exhausted_during_accepted_walk():
-    other = replace(RIDE, trip_id="other", start=RIDE.start + M, origin="B")
-    initial = NetworkSnapshot(
-        AT, tuple(StationState(k, None, 5, 1, True) for k in "ABC")
-    )
-    sim = SimulationEngine(
-        initial,
-        [RIDE, other],
-        mileage_limits=MileageLimits(city_daily=100, show_available=True),
-        mileage_opening=MileageState(AT, {}),
-        return_options={"A": [ReturnOption.from_meters("C", 100)]},
-        response=CitizenResponse(intercept=100),
-    )
-    result = sim.step({"B": RENT, "C": RENT})
-    assert result.choices[0].accepted
-    assert [(p.trip_id, p.approved, p.reason) for p in result.payments] == [
-        ("other", 100, "approved"),
-        ("ride", 0, "city_daily"),
-    ]

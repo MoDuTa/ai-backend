@@ -9,8 +9,9 @@ from hashlib import file_digest, sha256
 from ai_backend.features.publish_directory import publish_directory
 
 from ..engine import EventKind, Outcome
+from ..engine.citizens import PROFILES
 from ..regions import SEOUL, get_region
-from ..version import execution_version
+from ..version import ENVIRONMENT_VERSION, execution_version
 
 FILES = ("timeline.jsonl.gz", "report.json")
 
@@ -35,6 +36,56 @@ def publish(stage, manifest, report):
     (stage / "manifest.json").write_bytes(raw)
     (stage / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
     publish_directory(stage, root(manifest.get("region", SEOUL)) / manifest["id"])
+
+
+def _event_version(current, recorded):
+    """구판의 이미 끝난 사건만 확인한다. 체크포인트의 실행 계약은 완화하지 않는다."""
+    if not isinstance(recorded, dict):
+        return current
+    environment = recorded.get("environment_version")
+    if environment not in ("city-day-v1", "city-day-v2", "city-day-v3", "city-day-v4"):
+        return current
+    legacy = {
+        **current,
+        "environment_version": environment,
+        "reward_version": "city-interval-v1",
+    }
+    kind = current["policy"]
+    if kind in ("E", "F"):
+        legacy.update(
+            observation_schema_version="station-center-v2",
+            normalization_version="training-calibration-v2",
+            mask_version="active-target-budget-v2",
+        )
+    if environment in ("city-day-v3", "city-day-v4"):
+        if kind == "rule":
+            legacy["policy_version"] = "forecast-five-level-v3"
+        return legacy
+    if kind == "rule":
+        legacy["policy_version"] = (
+            "baseline-v1" if environment == "city-day-v1" else "forecast-safety-v2"
+        )
+    elif kind in ("E", "F"):
+        offers = ["none", "rental_100", "return_100"]
+        trucks = [None] if kind == "E" else [0, 50, 100]
+        table = [[m, t] for m in offers for t in trucks]
+        legacy.update(
+            policy_version="shared-mlp-v1",
+            action_schema_version="mileage-100-v1",
+            mask_version="active-target-budget-v1",
+            mileage_amount_options=offers,
+            truck_intervention_options=trucks,
+            action_table_sha256=sha256(encode(table).encode()).hexdigest(),
+        )
+        if (
+            environment == "city-day-v1"
+            and recorded.get("observation_schema_version") == "station-center-v1"
+        ):
+            legacy.update(
+                observation_schema_version="station-center-v1",
+                normalization_version="training-calibration-v1",
+            )
+    return legacy
 
 
 def read_manifest(key, region=SEOUL):
@@ -75,6 +126,7 @@ def read_manifest(key, region=SEOUL):
         f"model-c:{forecast['model']}" if "model" in forecast else forecast["version"],
         kind,
     )
+    expected = _event_version(expected, meta.get("execution"))
     if (
         meta.get("region") != region
         or meta.get("execution") != expected
@@ -94,6 +146,13 @@ def read_diagnostics(key, region=SEOUL):
     return report.get("policy_diagnostics"), report["mileage"]["budget"]
 
 
+def _response_label(meta):
+    intercept = meta["intercept"]
+    if "citizen_response" in meta["signature"] and intercept in PROFILES:
+        return PROFILES[intercept][0]
+    return str(intercept)
+
+
 def _return_label(meta):
     limit = meta["signature"].get("return_limit", "100%")
     return "반납 상한 없음" if limit == "unlimited" else f"반납 상한 {limit}"
@@ -102,7 +161,10 @@ def _return_label(meta):
 def _purpose_label(meta):
     if meta["schema"] == 1:
         return "구판 사건 재생 전용"
-    return "본 실험" if meta["purpose"] == "main" else "개발"
+    label = "본 실험" if meta["purpose"] == "main" else "개발"
+    if meta["execution"]["environment_version"] != ENVIRONMENT_VERSION:
+        return f"{label} · 구판 사건 재생 전용"
+    return label
 
 
 def saved_options(region=SEOUL):
@@ -189,6 +251,7 @@ class Recorder:
                     "outcome": e.outcome,
                     "retry": e.retry,
                     "diverted": e.diverted,
+                    "post_walk_m": e.post_walk_m,
                 }
             )
             if e.kind is EventKind.RENTAL and e.outcome is Outcome.APPLIED:
@@ -234,10 +297,25 @@ class Recorder:
                         "kind": p.kind.name,
                         "station": p.station_no,
                         "requested": p.requested,
+                        "potential": p.potential,
+                        "transaction_at": p.transaction_at.isoformat(),
+                        "returned_at": p.returned_at.isoformat(),
+                        "route": p.route,
                         "approved": p.approved,
                         "reason": p.reason,
                     }
                     for p in step.payments
+                ],
+                "opportunities": [
+                    {
+                        "id": o.trip_id,
+                        "kind": o.kind.name,
+                        "awareness_draw": o.awareness_draw,
+                        "aware": o.aware,
+                        "candidate": o.candidate,
+                        "carry_in": o.carry_in,
+                    }
+                    for o in step.opportunities
                 ],
                 "choices": [
                     {
@@ -247,6 +325,12 @@ class Recorder:
                         "origin": c.original,
                         "destination": c.alternative.station_no,
                         "seconds": c.alternative.delay.total_seconds(),
+                        "meters": c.alternative.meters,
+                        "original_nominal": c.original_nominal,
+                        "offered_nominal": c.offered_nominal,
+                        "original_points": c.original_points,
+                        "incremental_points": c.incremental_points,
+                        "acceptance_draw": c.draw,
                         "accepted": c.accepted,
                         "retry": c.retry,
                         "probability": c.probability,
@@ -345,6 +429,8 @@ def read_replay(key, region=SEOUL):
     dispatch = f"{meta['minutes']}분 배차" if meta["minutes"] else "트럭 없음"
     budget = report["mileage"].get("budget")
     budget_label = f"승인 {points:,}/{meta['budget']:,}P"
+    if budget and budget.get("period") == "monthly":
+        budget_label = f"당일 승인 {points:,}P · 월 예산 {meta['budget']:,}P"
     if budget:
         budget_label += f" · 잔액 {budget['closing_remaining']:,}P"
         if budget["offer_unavailable_at"]:
@@ -367,6 +453,6 @@ def read_replay(key, region=SEOUL):
             "offers": [],
             "caption": f"모의 결과 · {meta['day']} · {meta['scenario']} · {dispatch} · {capacity} · 지도 {len(stations):,}/{report['stations']:,}곳 · "
             f"초기화 {report['coverage']['initialized']:,}곳 · {budget_label} · "
-            f"차량 {report['reward']['seoul']['distance_km']:,.1f}km · 시드 {meta['seed']} · 반응 {meta['intercept']} · {model}{policy_label} · {key[:8]}",
+            f"차량 {report['reward']['seoul']['distance_km']:,.1f}km · 시드 {meta['seed']} · 반응 {_response_label(meta)} · {model}{policy_label} · {key[:8]}",
         },
     )

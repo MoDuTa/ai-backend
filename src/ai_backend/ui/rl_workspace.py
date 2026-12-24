@@ -6,12 +6,13 @@ from uuid import uuid4
 
 from nicegui import run, ui
 
-from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
+from ai_backend.rebalancing.engine.mileage import DEFAULT_MONTHLY_BUDGET
 from ai_backend.rebalancing.regions import SEOUL, get_region, supported
 
 from .experiment_settings import (
     LABELS,
     PURPOSE_LABELS,
+    RESPONSE_INTERCEPT,
     ExperimentPanel,
     describe,
     purpose_field,
@@ -172,7 +173,7 @@ def rl_workspace(
                     budget=_integer(budget.value),
                     model_id=None if predictor.value == "average" else predictor.value,
                     models_dir=models_dir,
-                    intercept=response.value,
+                    intercept=RESPONSE_INTERCEPT[response.value],
                     experiment=panel.read(),
                     device=device.value,
                     purpose=purpose.value,
@@ -292,10 +293,10 @@ def rl_workspace(
                     day,
                     42,
                     288,
-                    DEFAULT_DAILY_BUDGET,
-                    -1.5,
+                    DEFAULT_MONTHLY_BUDGET,
+                    "R2",
                     "auto",
-                    *panel.defaults.values(),
+                    *(panel.defaults[key] for key in panel.controls),
                 ),
             )
             policy.set_options(
@@ -304,9 +305,9 @@ def rl_workspace(
             for field, value in zip(fields[1:], values[1:], strict=True):
                 field.set_value(value)
             policy_hint.set_text(
-                "대전은 E로 마일리지를 결정하고 10분마다 규칙으로 배차합니다."
+                "대전 비교용 E는 미지급, 대여 100·200P, 반납 100·200P 중 하나를 고르고 규칙으로 배차합니다."
                 if area.mileage_only
-                else "E는 마일리지를 결정하고 트럭 배차를 규칙에 맡깁니다. F는 트럭 개입률도 결정합니다."
+                else "E는 미지급, 대여 100·200P, 반납 100·200P 중 하나를 고르고 배차를 위임합니다. F는 트럭 개입률 0·50·100%를 조합한 15개 행동 중 하나를 고릅니다."
             )
             assumptions.set_text(area.assumptions)
             assumptions.set_visibility(bool(area.assumptions))
@@ -380,7 +381,7 @@ def rl_workspace(
             else f"선택한 장치 · {DEVICE_OPTIONS[request.device]}"
         )
         caption.set_text(
-            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  시드 {request.seed}  ·  일 예산 {request.budget:,}P"
+            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  시드 {request.seed}  ·  월 예산 {request.budget:,}P"
         )
         progress.set_value(status.collected / request.steps)
         count.set_text(
@@ -446,7 +447,7 @@ def rl_workspace(
                         "outlined dense"
                     )
                     budget = ui.number(
-                        "도시 일 예산 (P)", value=DEFAULT_DAILY_BUDGET, min=0, step=1
+                        "도시 월 예산 (P)", value=DEFAULT_MONTHLY_BUDGET, min=0, step=1
                     ).props("outlined dense")
                     response = response_field()
                 device = (
@@ -480,8 +481,8 @@ def rl_workspace(
                     *panel.controls.values(),
                 )
                 ui.label(
-                    "모든 센터가 일 예산을 공유합니다. 잔액이 100P 미만이면 새 지급 제안을 멈춥니다. "
-                    "기본 30,000P는 100P씩 300건을 지급할 수 있는 실험값입니다."
+                    "모든 센터가 월 예산을 공유합니다. 기본 900,000P는 실험값이며 경과일에 비례해 기초 집행액을 가정합니다. "
+                    "잔액은 AI에 제공하지 않고 반납 후 대여부터 심사합니다."
                 ).classes("subtle")
                 ui.label(
                     "10분마다 결정 · 하루 144단계 · 288단계마다 저장 · 마지막 구간도 저장"
@@ -495,7 +496,7 @@ def rl_workspace(
                     "120분 모델 C 불러오기", on_click=load_predictors
                 ).props("outline")
                 ui.label(
-                    "고정 피처로 30·60·120분 수요를 예측합니다. 모델 학습·검증·튜닝의 마지막 달 이후부터 사용하세요."
+                    "모델은 고정하고 최근 실적과 이웃 이용량은 모의 거래로 갱신합니다. 학습·검증·튜닝 마지막 달 이후부터 사용하세요."
                 ).classes("subtle")
                 forecast_hint = ui.label().classes("subtle")
                 start = ui.button(

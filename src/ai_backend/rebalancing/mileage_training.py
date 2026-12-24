@@ -12,6 +12,7 @@ from .engine import RewardTerms
 from .fieldops.workload import TruckWork
 from .gym_env import RebalancingEnv
 from .mileage_model import WIDTH, ActiveRows, JointModel, MileageModel, StationPolicy
+from .observations import RECENT_VALID, RECENT_VALUES
 from .policy_checkpoints import CheckpointRun
 from .training_device import resolve_device
 
@@ -43,7 +44,7 @@ class PPOSettings:
 @dataclass(frozen=True)
 class Update:
     steps: int
-    # 활성 지점의 행동 번호별 횟수. E는 3개, F는 9개다.
+    # 활성 지점의 행동 번호별 횟수. E는 5개, F는 15개다.
     actions: tuple[int, ...]
     seoul: RewardTerms
     policy_loss: float
@@ -72,7 +73,8 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
     """지급 없는 학습일만 한 번 돌며 통계를 고정한다. 비활성 슬롯과 평가일은 제외한다."""
     sums = np.zeros(WIDTH, dtype=np.float64)
     squares = np.zeros_like(sums)
-    count = steps = 0
+    count = np.zeros(WIDTH, dtype=np.int64)
+    steps = 0
     reward_squares = 0.0
     zeros = np.zeros(len(env.layout.station_ids), dtype=np.int64)
     for i, day in enumerate(env.days):
@@ -80,6 +82,10 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
         while True:
             x = obs[env.current.active].astype(np.float64)
             count += len(x)
+            # 결측 대체값은 합계에서 0이며, 해당 방향의 표본 수에서도 뺀다.
+            count[RECENT_VALUES] -= len(x) - x[:, RECENT_VALID].sum(
+                axis=0, dtype=np.int64
+            )
             sums += x.sum(axis=0)
             squares += np.square(x).sum(axis=0)
             obs, reward, done, truncated, _ = env.step(zeros)
@@ -87,10 +93,13 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
             steps += 1
             if done or truncated:
                 break
-    if not count:
+    if not count[0]:
         raise ValueError("학습일에 정책을 적용할 수 있는 지점이 없습니다.")
-    mean = sums / count
-    std = np.sqrt(np.maximum(squares / count - mean**2, 0))
+    denominator = np.maximum(count, 1)
+    mean = sums / denominator
+    std = np.sqrt(np.maximum(squares / denominator - mean**2, 0))
+    mean[RECENT_VALID] = 0
+    std[RECENT_VALID] = 1
     model.mean.copy_(torch.from_numpy(mean))
     model.scale.copy_(torch.from_numpy(np.where(std < 1e-6, 1, std)))
     model.reward_scale.fill_(max(1.0, sqrt(reward_squares / steps)))

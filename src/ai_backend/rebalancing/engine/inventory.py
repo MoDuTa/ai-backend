@@ -1,14 +1,17 @@
 """두 시간 재고 기준과 매 결정 시각의 재고 전망을 분리한다."""
 
+from collections import Counter
 from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta
 from math import ceil, floor, fsum
 
 from ..contracts import (
-    CityBudget,
+    Demand,
     InventoryProjection,
     InventoryRange,
     NetworkSnapshot,
     PolicyInput,
+    RangePlan,
     RangeStatus,
     StationForecast,
 )
@@ -18,11 +21,27 @@ from ..contracts.state import _count
 RangeProvider = Callable[[NetworkSnapshot], Mapping[str, InventoryRange]]
 
 
+def planning_period(at: datetime) -> datetime:
+    """정규 갱신은 자정부터 짝수 시각마다 진행한다."""
+    return at.replace(hour=at.hour // 2 * 2, minute=0, second=0, microsecond=0)
+
+
+def stock_limits(
+    capacity: int, safety: int, spare: int, net: tuple[float, ...]
+) -> tuple[int, int]:
+    """net의 원점이 되는 시각에 필요한 재고. 역전 시에도 두 경계를 보존한다."""
+    return ceil(safety - min(net)), floor(capacity - spare - max(net))
+
+
 def cumulative_net(forecast: StationForecast) -> tuple[float, ...]:
     """각 시점까지의 반납 − 대여. 시작점 0도 최소·최대 계산에 포함한다."""
+    return net_changes(forecast.first_30m, forecast.next_30m, forecast.last_60m)
+
+
+def net_changes(*segments: Demand | None) -> tuple[float, ...]:
     net = [0.0]
     changes = []
-    for demand in (forecast.first_30m, forecast.next_30m, forecast.last_60m):
+    for demand in segments:
         if demand is not None:
             changes.extend((demand.returns, -demand.rentals))
             net.append(fsum(changes))
@@ -37,28 +56,65 @@ class InventoryPlanner:
         safety_stock: int,
         spare_capacity: int,
         operating_ranges: RangeProvider | None,
+        *,
+        shorten_ranges: bool = False,
     ) -> None:
         _count(safety_stock)
         _count(spare_capacity)
         self.safety_stock = safety_stock
         self.spare_capacity = spare_capacity
         self.operating_ranges = operating_ranges
+        # 외부 API의 2시간 기준은 그대로 두고 모의 환경에서만 단축을 허용한다.
+        self.shorten_ranges = shorten_ranges
         self._ranges: dict[str, InventoryRange] = {}
         self._status: dict[str, RangeStatus] = {}
+        self._plans: dict[str, RangePlan] = {}
+        self._refresh: dict[str, datetime] = {}
+        self._period_end: datetime | None = None
+        self.stats: Counter[str] = Counter()
 
-    def _update(self, number: str, capacity: int, net: tuple[float, ...]) -> None:
+    def needs_refresh(self, at: datetime) -> bool:
+        return any(end <= at for end in self._refresh.values())
+
+    def _update(
+        self,
+        number: str,
+        capacity: int,
+        net: tuple[float, ...],
+        at: datetime,
+        end: datetime,
+    ) -> None:
         if len(net) < 4:
             self._status[number] = (
                 RangeStatus.MISSING_120M if net else RangeStatus.MISSING_FORECAST
             )
+            self.stats[self._status[number].value] += 1
             return
-        lower = ceil(self.safety_stock - min(net))
-        upper = floor(capacity - self.spare_capacity - max(net))
-        if lower > upper:
-            self._status[number] = RangeStatus.INFEASIBLE
+        conflict = 0
+        horizons = ((120, 4), (60, 3), (30, 2)) if self.shorten_ranges else ((120, 4),)
+        for minutes, size in horizons:
+            lower, upper = stock_limits(
+                capacity, self.safety_stock, self.spare_capacity, net[:size]
+            )
+            if lower > upper:
+                if minutes == 120:
+                    conflict = lower - upper
+                    self.stats["inverted_120m"] += 1
+                    self.stats["conflict_bikes"] += conflict
+                continue
+            expires = min(end, at + timedelta(minutes=minutes))
+            if expires < end:
+                self._refresh[number] = expires
+            self._plans[number] = RangePlan(at, expires, minutes, conflict)
+            self._ranges[number] = InventoryRange(lower, (lower + upper) // 2, upper)
+            self._status[number] = (
+                RangeStatus.SHORTENED if conflict else RangeStatus.COMPUTED
+            )
+            self.stats[f"selected_{minutes}m"] += 1
             return
-        self._ranges[number] = InventoryRange(lower, (lower + upper) // 2, upper)
-        self._status[number] = RangeStatus.COMPUTED
+        self._plans[number] = RangePlan(at, None, None, conflict)
+        self._status[number] = RangeStatus.INFEASIBLE
+        self.stats["infeasible"] += 1
 
     def observe(
         self,
@@ -67,7 +123,7 @@ class InventoryPlanner:
         *,
         full_plan: bool,
         complete_routes: bool = False,
-        budget: CityBudget | None = None,
+        internal_120m: bool = False,
     ) -> PolicyInput:
         operating = (
             self.operating_ranges(snapshot) if self.operating_ranges is not None else {}
@@ -80,18 +136,36 @@ class InventoryPlanner:
         for key, value in forecasts.items():
             if not isinstance(value, StationForecast):
                 raise TypeError(f"{key}의 StationForecast 입력을 확인하세요.")
-            if not full_plan and value.last_60m is not None:
+            if not full_plan and not internal_120m and value.last_60m is not None:
                 # 외부 예측기가 항상 세 구간을 반환해도 부분 계획에는 앞 두 구간만 노출한다.
                 value = StationForecast(value.first_30m, value.next_30m)
             visible[key] = value
-        if full_plan:
+        at = snapshot.at
+        end = planning_period(at) + timedelta(hours=2)
+        due = set()
+        if full_plan or self._period_end != end:
             # 새 구간의 예측이 누락돼도 이전 계획을 연장하지 않는다.
+            self._period_end = end
             self._ranges.clear()
             self._status.clear()
+            self._plans.clear()
+            self._refresh.clear()
+        else:
+            # 만료된 지점은 새 전망이나 재고가 없어도 기존 기준을 먼저 폐기한다.
+            due = {key for key, expiry in self._refresh.items() if expiry <= at}
+            self.stats["exception_refreshes"] += len(due)
+            for key in due:
+                del (
+                    self._ranges[key],
+                    self._status[key],
+                    self._plans[key],
+                    self._refresh[key],
+                )
 
         projections = {}
         ranges = {}
         status = {}
+        plans = {}
         for station in snapshot.stations:
             key = station.station_no
             if (
@@ -109,17 +183,22 @@ class InventoryPlanner:
                 projections[key] = InventoryProjection(
                     stock + net[1],
                     stock + net[2],
-                    stock + net[3] if full_plan and len(net) == 4 else None,
+                    stock + net[3] if len(net) == 4 else None,
                 )
 
             # 운영 기준이 도중에 만료되면 같은 계획 구간의 모의 기준으로 돌아간다.
-            if full_plan:
-                self._update(key, station.capacity, net)
+            if full_plan or key in due:
+                # 예외 회차의 세 번째 구간은 재산출에만 사용한다. 부분 응답은 그대로 둔다.
+                if key in due and forecast is not None and len(net) < 4:
+                    net = cumulative_net(forecasts[key])
+                self._update(key, station.capacity, net, at, end)
             supplied = operating.get(key)
             if supplied is not None and supplied.maximum <= station.capacity:
                 ranges[key] = supplied
                 status[key] = RangeStatus.OPERATING
             else:
+                if key in self._plans:
+                    plans[key] = self._plans[key]
                 if key in self._ranges:
                     ranges[key] = self._ranges[key]
                 status[key] = self._status.get(key, RangeStatus.WAITING_FOR_PLAN)
@@ -130,5 +209,7 @@ class InventoryPlanner:
             projections,
             status,
             complete_routes=complete_routes,
-            budget=budget,
+            range_plans=plans,
+            safety_stock=self.safety_stock,
+            spare_capacity=self.spare_capacity,
         )
