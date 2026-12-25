@@ -1,0 +1,104 @@
+from dataclasses import replace
+from datetime import date
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from ai_backend.rebalancing import date_split_sharing
+from ai_backend.rebalancing.date_split import DateRole, SplitDay, load_registered_split
+from ai_backend.ui import rl_training
+from ai_backend.ui.rl_runs import RunRequest, SavedRun
+
+
+@pytest.mark.parametrize(
+    ("region", "day", "role"),
+    [
+        ("seoul", date(2025, 1, 9), "excluded"),
+        ("seoul", date(2025, 3, 1), "validation"),
+        ("seoul", date(2025, 11, 1), "test"),
+        ("daejeon", date(2026, 2, 16), "validation"),
+        ("daejeon", date(2026, 9, 1), "test"),
+        ("daejeon", date(2026, 12, 10), "날짜표 범위 밖"),
+    ],
+)
+@pytest.mark.parametrize("resuming", [False, True])
+def test_managed_training_rejects_protected_dates_before_loading_inputs(
+    tmp_path, monkeypatch, region, day, role, resuming
+):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    date_split_sharing.publish_date_split(tmp_path, load_registered_split(region))
+    monkeypatch.setattr(
+        rl_training, "_prepare", lambda *args: pytest.fail("정책 학습 입력을 읽음")
+    )
+    if resuming:
+        monkeypatch.setattr(
+            rl_training, "read_latest", lambda *args, **kwargs: SimpleNamespace(steps=1)
+        )
+    request = RunRequest(
+        "protected", "E", day, day, 42, 2, completed=int(resuming), region=region
+    )
+    with pytest.raises(ValueError, match=role):
+        rl_training.train_region(tmp_path, request, lambda **kw: None, Event())
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("stale", ["other_version", "other_contents", "no_record"])
+def test_resume_rejects_a_different_or_missing_split_identity(
+    tmp_path, monkeypatch, region, stale
+):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    split = load_registered_split(region)
+    date_split_sharing.publish_date_split(tmp_path, split)
+    day = split.dates(DateRole.TRAIN)[0]
+    identity = split.identity()
+    if stale == "other_version":
+        identity["version"] = "v002"
+    elif stale == "other_contents":
+        changed = replace(
+            split,
+            days=(
+                *split.days[:-1],
+                SplitDay(split.last, DateRole.EXCLUDED, "품질 오류"),
+            ),
+        )
+        identity = changed.identity()
+    else:
+        identity = None
+    saved = SimpleNamespace(
+        steps=1, spec={"date_split": identity, "inputs": {"days": {str(day): {}}}}
+    )
+    monkeypatch.setattr(rl_training, "read_latest", lambda *args, **kwargs: saved)
+    monkeypatch.setattr(
+        rl_training, "_prepare", lambda *args: pytest.fail("정책 학습 입력을 읽음")
+    )
+    request = RunRequest("stale", "E", day, day, 42, 2, completed=1, region=region)
+    with pytest.raises(ValueError, match="체크포인트의 날짜표"):
+        rl_training.train_region(tmp_path, request, lambda **kw: None, Event())
+
+
+def test_resume_request_preserves_a_gap_for_the_validation_week():
+    first, last = date(2025, 2, 3), date(2025, 2, 11)
+    split = load_registered_split("seoul")
+    spec = {
+        "region": "seoul",
+        "policy": {"policy": "E"},
+        "purpose": "development",
+        "seed": 42,
+        "predictor_version": "average",
+        "date_split": split.identity(),
+        "inputs": {
+            "max_steps": 144,
+            "days": {
+                str(day): {"limits": {"city_monthly": 0}} for day in (first, last)
+            },
+        },
+    }
+    saved = SavedRun("gap", 2, spec, [], "checksum", 0)
+
+    request = saved.request(4)
+    assert request.days == (first, last)
+    assert request.split_version == split.version
+    split.require_training_days(request.days)

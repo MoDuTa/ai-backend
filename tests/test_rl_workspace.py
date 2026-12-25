@@ -317,8 +317,12 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from ai_backend.rebalancing import mileage_training
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
 
     monkeypatch.chdir(tmp_path)
+    split = load_registered_split("seoul")
+    publish_date_split(tmp_path, split)
     monkeypatch.setattr(rl_training, "_inputs", _tiny_inputs)
     settings = mileage_training.PPOSettings(rollout_steps=2, batch_size=2, epochs=1)
     monkeypatch.setattr(mileage_training, "PPOSettings", lambda **kwargs: settings)
@@ -340,6 +344,7 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
         rl_training.train_region(tmp_path, request, report, stop)
     [saved], errors = list_runs()
     assert saved.steps == 2 and not errors
+    assert saved.spec["date_split"] == split.identity()
     assert any(row.get("device_label") == saved.device_label for row in log)
     assert saved.request(4, device="cuda").device == "cuda"
     assert saved.request(4).experiment == exp and saved.request(4).intercept == -0.5
@@ -349,7 +354,15 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     assert not saved.spec["inputs"]["days"][str(DAY)]["limits"]["show_available"]
     with pytest.raises(ValueError, match="저장 단계"):
         rl_training.train_region(
-            tmp_path, replace(saved.request(4), budget=300), report, stop
+            tmp_path, replace(saved.request(4), budget=300), lambda **kw: None, stop
+        )
+    with pytest.raises(ValueError, match="체크포인트의 학습일"):
+        next_day = DAY + timedelta(days=1)
+        rl_training.train_region(
+            tmp_path,
+            replace(saved.request(4), last=next_day, selected_days=(DAY, next_day)),
+            lambda **kw: None,
+            stop,
         )
     assert saved.policy == policy and saved.days == [str(DAY)]
     assert log[-1]["mean_reward"] == pytest.approx(saved.reward(saved.updates[-1]))

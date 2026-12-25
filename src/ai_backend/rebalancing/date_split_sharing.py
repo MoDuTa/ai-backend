@@ -16,7 +16,6 @@ from ai_backend.features.publish_directory import publish_directory
 from ai_backend.storage.filesystem import FileStore
 
 from .date_split import (
-    DateRole,
     DateSplit,
     SplitDay,
     check_split_version,
@@ -46,32 +45,8 @@ def _directory(drive: Path, region: str, version: str) -> tuple[FileStore, Path]
     return store, store.child(ROOT / region / version)
 
 
-def _rows(split: DateSplit) -> list[dict]:
-    return [
-        {
-            "region": split.region,
-            "date": row.day,
-            "split": row.role.value,
-            "exclusion_reason": row.exclusion_reason,
-        }
-        for row in split.days
-    ]
-
-
 def _summary(split: DateSplit) -> dict:
-    base = {
-        "schema_version": DateSplit.SCHEMA_VERSION,
-        "region": split.region,
-        "version": split.version,
-        "first": split.first.isoformat(),
-        "last": split.last.isoformat(),
-        "counts": {role.value: len(split.dates(role)) for role in DateRole},
-    }
-    # 동일한 날짜와 역할은 Parquet 작성 환경에 관계없이 같은 식별자를 가진다.
-    contents = json.dumps(
-        {**base, "days": _rows(split)}, sort_keys=True, default=date.isoformat
-    ).encode("utf-8")
-    return {**base, "split_id": sha256(contents).hexdigest()}
+    return {**split.identity(), **split.coverage()}
 
 
 def _read(store: FileStore, folder: Path, region: str, version: str) -> DateSplit:
@@ -129,7 +104,7 @@ def publish_date_split(drive: Path, split: DateSplit) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent, prefix=".split-") as temporary:
         staged = store.checked(Path(temporary))
-        table = pa.Table.from_pylist(_rows(split), schema=SCHEMA)
+        table = pa.Table.from_pylist(split.records(), schema=SCHEMA)
         payload = BytesIO()
         pq.write_table(table, payload)
         content = payload.getvalue()
@@ -183,7 +158,7 @@ def main() -> None:
         parser.error(str(exc))
     report = _summary(split)
     if args.action == "show":
-        report["days"] = _rows(split)
+        report["days"] = split.records()
     print(json.dumps(report, ensure_ascii=True, indent=2, default=date.isoformat))
 
 

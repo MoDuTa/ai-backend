@@ -10,8 +10,10 @@ import pytest
 from test_prediction_horizons import make_month
 
 from ai_backend.features.dataset_catalog import shared_training_dir
+from ai_backend.rebalancing import date_split_sharing
 from ai_backend.rebalancing.adapters.base import CityDay
 from ai_backend.rebalancing.contracts import NetworkSnapshot, StationState, Usage
+from ai_backend.rebalancing.date_split import DateRole, DateSplit, SplitDay
 from ai_backend.rebalancing.evaluation.recording import read_diagnostics
 from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
 from ai_backend.rebalancing.experiment_settings import Experiment
@@ -105,6 +107,15 @@ def test_real_boosters_to_mileage_policy(tmp_path, monkeypatch):
         models_dir=models,
         experiment=experiment,
     )
+    split = DateSplit(
+        "seoul",
+        "v001",
+        request.first,
+        request.last,
+        tuple(SplitDay(day, DateRole.TRAIN) for day in request.days),
+    )
+    monkeypatch.setattr(date_split_sharing, "load_registered_split", lambda *_: split)
+    date_split_sharing.publish_date_split(drive, split)
 
     def run(req):
         train_region(drive, req, lambda **row: None, Event())

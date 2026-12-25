@@ -248,7 +248,7 @@ def rl_workspace(
             message = (
                 JOB_BUSY_MESSAGE
                 if slot.occupied
-                else "시작일과 종료일을 포함한 날짜 중 하루씩 추출합니다. 긴 기간은 준비 시간과 메모리가 늘어납니다."
+                else "시작일부터 종료일까지 공유 날짜표의 학습일만 선택할 수 있습니다."
             )
         hint.set_text(message)
 

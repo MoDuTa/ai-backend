@@ -234,15 +234,20 @@ def test_same_id_in_both_regions_does_not_mix_models(city, tmp_path, monkeypatch
     pytest.importorskip("gymnasium")
     from shutil import copytree
 
-    from ai_backend.rebalancing import mileage_training
+    from ai_backend.rebalancing import date_split_sharing, mileage_training
+    from ai_backend.rebalancing.date_split import DateRole, DateSplit, SplitDay
     from ai_backend.rebalancing.policy_checkpoints import load_policy
 
+    split = DateSplit(CITY, "v001", DAY, DAY, (SplitDay(DAY, DateRole.TRAIN),))
+    monkeypatch.setattr(date_split_sharing, "load_registered_split", lambda *_: split)
+    date_split_sharing.publish_date_split(tmp_path, split)
     settings = mileage_training.PPOSettings(rollout_steps=2, batch_size=2, epochs=1)
     monkeypatch.setattr(mileage_training, "PPOSettings", lambda **kwargs: settings)
     request = RunRequest("same", "E", DAY, DAY, 42, 2, region=CITY)
     rl_training.train_region(tmp_path, request, lambda **kw: None, Event())
     [saved], errors = list_runs(CITY)
     assert not errors and saved.request(4).region == CITY
+    assert saved.spec["date_split"] == split.identity()
     assert saved.spec["mapping_version"] == "mock-1-v1"
     assert set(load_policy("same", region=CITY).layout.station_ids) == {
         "ST001",

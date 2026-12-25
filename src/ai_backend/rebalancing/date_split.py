@@ -1,11 +1,13 @@
 """지역별 강화학습 날짜표. 날짜는 한국 시간의 달력일이다."""
 
+import json
 import re
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from datetime import date, timedelta
 from enum import StrEnum
+from hashlib import sha256
 from importlib.resources import files
 from typing import ClassVar
 
@@ -90,6 +92,58 @@ class DateSplit:
         """선택한 역할에 해당하는 날짜를 오름차순으로 반환한다."""
         role = DateRole(role)
         return tuple(row.day for row in self.days if row.role == role)
+
+    def require_training_days(self, days: Collection[date]) -> None:
+        if not days or any(type(day) is not date for day in days):
+            raise ValueError("학습 날짜가 필요합니다.")
+        if len(set(days)) != len(days):
+            raise ValueError("학습 날짜가 중복되었습니다.")
+        roles = {row.day: row.role for row in self.days}
+        for day in days:
+            role = roles.get(day)
+            if role != DateRole.TRAIN:
+                label = role.value if role is not None else "날짜표 범위 밖"
+                raise ValueError(f"{day}은 학습에 사용할 수 없습니다. ({label})")
+
+    def records(self) -> list[dict]:
+        return [
+            {
+                "region": self.region,
+                "date": row.day,
+                "split": row.role.value,
+                "exclusion_reason": row.exclusion_reason,
+            }
+            for row in self.days
+        ]
+
+    def identity(self) -> dict:
+        """저장 형식과 무관하게 공유 날짜표와 체크포인트가 대조할 값이다."""
+        identity = {
+            "schema_version": self.SCHEMA_VERSION,
+            "region": self.region,
+            "version": self.version,
+        }
+        contents = json.dumps(
+            {**identity, **self.coverage(), "days": self.records()},
+            sort_keys=True,
+            default=date.isoformat,
+        ).encode("utf-8")
+        return {**identity, "split_id": sha256(contents).hexdigest()}
+
+    def coverage(self) -> dict:
+        return {
+            "first": self.first.isoformat(),
+            "last": self.last.isoformat(),
+            "counts": {role.value: len(self.dates(role)) for role in DateRole},
+        }
+
+
+def check_resume_dates(spec: dict, identity: dict, days: Collection[date]) -> None:
+    """현재 판본과 저장 지점의 학습일이 모두 같아야 재개할 수 있다."""
+    if spec.get("date_split") != identity:
+        raise ValueError("체크포인트의 날짜표 판본 또는 내용이 현재 날짜표와 다릅니다.")
+    if sorted(spec["inputs"]["days"]) != sorted(day.isoformat() for day in days):
+        raise ValueError("체크포인트의 학습일과 재개할 학습일이 다릅니다.")
 
 
 def _calendar_days(first: date, last: date) -> Iterator[date]:

@@ -7,6 +7,7 @@ from datetime import date, timedelta
 from hashlib import sha256
 from pathlib import Path
 
+from ai_backend.rebalancing.date_split import check_split_version
 from ai_backend.rebalancing.engine import CitizenResponse
 from ai_backend.rebalancing.engine.mileage import (
     DEFAULT_MONTHLY_BUDGET,
@@ -35,9 +36,12 @@ class RunRequest:
     experiment: Experiment = DEFAULT_EXPERIMENT
     device: str = "auto"
     purpose: str = DEVELOPMENT
+    split_version: str = "v001"
+    selected_days: tuple[date, ...] | None = None
 
     def __post_init__(self):
         check_purpose(self.purpose)
+        check_split_version(self.split_version)
         if self.device not in DEVICES:
             raise ValueError("학습 장치를 확인하세요.")
         area = get_region(self.region)
@@ -50,8 +54,25 @@ class RunRequest:
             r"model-[0-9a-f]{64}", self.model_id
         ):
             raise ValueError("120분 모델 C의 식별자를 확인하세요.")
-        if self.policy not in ("E", "F") or self.first > self.last:
+        if (
+            self.policy not in ("E", "F")
+            or type(self.first) is not date
+            or type(self.last) is not date
+            or self.first > self.last
+        ):
             raise ValueError("모델과 학습 날짜 순서를 확인하세요.")
+        if self.selected_days is not None:
+            days = tuple(self.selected_days)
+            if (
+                not days
+                or any(
+                    type(day) is not date or not self.first <= day <= self.last
+                    for day in days
+                )
+                or len(set(days)) != len(days)
+            ):
+                raise ValueError("선택한 학습일의 범위와 중복 여부를 확인하세요.")
+            object.__setattr__(self, "selected_days", tuple(sorted(days)))
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
             raise ValueError("시드는 0~4,294,967,295 사이의 정수로 입력하세요.")
         if type(self.steps) is not int or self.steps <= self.completed:
@@ -61,6 +82,8 @@ class RunRequest:
 
     @property
     def days(self):
+        if self.selected_days is not None:
+            return self.selected_days
         return tuple(
             self.first + timedelta(days=i)
             for i in range((self.last - self.first).days + 1)
@@ -115,20 +138,29 @@ class SavedRun:
     def request(
         self, target: int, *, models_dir=Path("data/models"), device="auto"
     ) -> RunRequest:
-        if self.budget is None:
+        budget = self.budget
+        if budget is None:
             raise ValueError(
                 "도시 예산 없이 학습한 이전 기록입니다. 새 학습을 시작하세요."
             )
-        request = RunRequest(
+        split = self.spec.get("date_split")
+        if not isinstance(split, dict):
+            raise TypeError("날짜표 판본이 없는 이전 기록입니다. 새 학습을 시작하세요.")
+        if self.spec["inputs"]["max_steps"] != 144:
+            raise ValueError(
+                "하루 144단계로 저장한 실행만 화면에서 재개할 수 있습니다."
+            )
+        days = tuple(date.fromisoformat(day) for day in self.days)
+        return RunRequest(
             self.run_id,
             self.policy,
-            date.fromisoformat(self.days[0]),
-            date.fromisoformat(self.days[-1]),
+            days[0],
+            days[-1],
             self.spec["seed"],
             target,
             self.steps,
             self.spec.get("region", SEOUL),
-            self.budget,
+            budget,
             self.spec["predictor_version"].removeprefix("model-c:")
             if self.spec["predictor_version"].startswith("model-c:")
             else None,
@@ -137,15 +169,9 @@ class SavedRun:
             self.experiment,
             device=device,
             purpose=self.spec["purpose"],
+            split_version=split.get("version"),
+            selected_days=days,
         )
-        if (
-            self.days != [d.isoformat() for d in request.days]
-            or self.spec["inputs"]["max_steps"] != 144
-        ):
-            raise ValueError(
-                "하루 144단계와 연속된 학습일로 저장한 실행만 화면에서 재개할 수 있습니다."
-            )
-        return request
 
     def reward(self, update):
         # 모델을 만들 당시의 가중치를 사용한다. 표시 단위는 전역 10분당 평균이다.
