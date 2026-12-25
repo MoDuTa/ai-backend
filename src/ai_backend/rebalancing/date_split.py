@@ -1,9 +1,12 @@
 """지역별 강화학습 날짜표. 날짜는 한국 시간의 달력일이다."""
 
 import re
+import tomllib
+from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from enum import StrEnum
+from importlib.resources import files
 from typing import ClassVar
 
 from .regions import get_region
@@ -85,3 +88,44 @@ class DateSplit:
         """선택한 역할에 해당하는 날짜를 오름차순으로 반환한다."""
         role = DateRole(role)
         return tuple(row.day for row in self.days if row.role == role)
+
+
+def _calendar_days(first: date, last: date) -> Iterator[date]:
+    if type(first) is not date or type(last) is not date or first > last:
+        raise ValueError("시작일과 종료일이 유효한 날짜 범위를 지정하세요.")
+    return (first + timedelta(days=offset) for offset in range((last - first).days + 1))
+
+
+def load_registered_split(region: str, version: str = "v001") -> DateSplit:
+    """저장소에 등록된 과거 정책 실험 일정을 날짜별 역할로 읽는다."""
+    get_region(region)
+    path = files("ai_backend").joinpath("config", "rl_date_splits.toml")
+    with path.open("rb") as stream:
+        config = tomllib.load(stream)
+    if config.get("schema_version") != DateSplit.SCHEMA_VERSION:
+        raise ValueError("지원하지 않는 날짜 분할 스키마입니다.")
+
+    plan = config.get(region, {}).get(version)
+    if plan is None:
+        raise ValueError(f"등록된 날짜 분할이 없습니다. {region} {version}")
+    first, last = plan["first"], plan["last"]
+    assigned = [
+        SplitDay(day, DateRole.VALIDATION)
+        for start, end in plan["validation_weeks"]
+        for day in _calendar_days(start, end)
+    ]
+    assigned.extend(
+        SplitDay(row["day"], DateRole.EXCLUDED, row["reason"])
+        for row in plan["excluded"]
+    )
+    assigned.extend(
+        SplitDay(day, DateRole.TEST) for day in _calendar_days(plan["test_from"], last)
+    )
+    # 명시된 역할끼리 겹치면 행을 보존해 DateSplit에서 중복으로 검출한다.
+    assigned_dates = {row.day for row in assigned}
+    assigned.extend(
+        SplitDay(day, DateRole.TRAIN)
+        for day in _calendar_days(first, last)
+        if day not in assigned_dates
+    )
+    return DateSplit(region, version, first, last, tuple(assigned))
