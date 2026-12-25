@@ -685,7 +685,9 @@ def _replay_workspace(
                 .classes("w-full")
                 .bind_visibility_from(mode, "value", value="비교·판정")
             ):
-                pause_pair = comparison_workspace(mode, city, RENDERER, MAP_COLORS)
+                pause_pair = comparison_workspace(
+                    mode, city, RENDERER, MAP_COLORS, get_drive
+                )
             mode.on_value_change(pause_pair)
     ui.timer(0.6, tick)
 

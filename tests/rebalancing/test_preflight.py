@@ -160,3 +160,45 @@ def test_period_failure_before_loading_and_team_exclusions(tmp_path, monkeypatch
     assert holdout.exclusion_reasons("seoul", [DAY]) == {
         str(DAY): ["training", "팀 제외일"]
     }
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_registered_validation_can_precede_a_later_training_day(tmp_path, region):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
+
+    split = load_registered_split(region)
+    publish_date_split(tmp_path, split)
+    training = split.dates(DateRole.TRAIN)
+    validation = split.dates(DateRole.VALIDATION)
+    test = split.dates(DateRole.TEST)
+    days = (validation[0], validation[-1])
+    assert days[0].month != days[-1].month and days[0] < training[-1] < test[0]
+    spec = {"inputs": {"days": [str(training[-1])]}, "date_split": split.identity()}
+    assert (
+        check_policy_evaluation(
+            tmp_path, region, spec, validation_days=days, test_days=test[:1]
+        )
+        == split.identity()
+    )
+
+    audit = Preflight(get_region(region), days, "validation", "main", "dispersed")
+    audit.policy(spec["inputs"]["days"], [42])
+    with pytest.raises(PeriodConflict, match="겹칩니다"):
+        audit.policy([str(days[0])], [42])
+    with pytest.raises(PeriodConflict, match="겹칩니다"):
+        check_policy_evaluation(tmp_path, region, spec, validation_days=(training[-1],))
+    with pytest.raises(ValueError, match="검증에 사용할 수 없습니다"):
+        check_policy_evaluation(tmp_path, region, spec, validation_days=test[:1])
+    with pytest.raises(PeriodConflict, match="최종 시험일은 모든 학습일과 검증일 이후"):
+        check_policy_evaluation(
+            tmp_path, region, spec, validation_days=days, test_days=days[:1]
+        )
+    with pytest.raises(PeriodConflict, match="판본 또는 내용"):
+        check_policy_evaluation(
+            tmp_path,
+            region,
+            {**spec, "date_split": {**split.identity(), "split_id": "other"}},
+            validation_days=days,
+        )

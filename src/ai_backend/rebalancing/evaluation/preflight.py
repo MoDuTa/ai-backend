@@ -6,7 +6,13 @@ from uuid import uuid4
 
 from ..contracts.state import check_lead
 from ..regions import DAEJEON
-from .periods import KST, InsufficientInput, PeriodConflict, check_model_period
+from .periods import (
+    KST,
+    InsufficientInput,
+    PeriodConflict,
+    check_model_period,
+    check_policy_dates,
+)
 
 
 def _ratio(count, total):
@@ -104,7 +110,8 @@ class Preflight:
             "months": {},
         }
         self.current = None
-        for day in sorted(days):
+        self.days = tuple(sorted(days))
+        for day in self.days:
             key = day.isoformat()
             bucket = self.report["months"].setdefault(key[:7], {})
             bucket[key] = {"status": "pending"}
@@ -112,14 +119,14 @@ class Preflight:
     def __enter__(self):
         return self
 
-    def policy(self, training_days, seeds):
+    def policy(self, training_days, seeds, *, validation_days=()):
         """현재 PPO는 학습일 전체를 한 번씩 실행해 정규화 통계를 고정한다."""
         self.report["normalization_days"] = sorted(training_days)
         self.report["seeds"] = list(seeds)
-        if self.report["phase"] != "training" and training_days:
-            first_month = min(self.report["months"])
-            if max(training_days) >= min(self.report["months"][first_month]):
-                raise PeriodConflict("정책 학습·정규화 기간이 평가 기간에 걸립니다.")
+        if self.report["phase"] == "test":
+            check_policy_dates(training_days, validation_days, self.days)
+        elif self.report["phase"] != "training":
+            check_policy_dates(training_days, self.days)
 
     def model(self, metadata, first_day, label, *, independent=False):
         self.report["model_c"] = metadata

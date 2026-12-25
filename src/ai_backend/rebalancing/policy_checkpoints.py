@@ -14,6 +14,7 @@ import torch
 
 from ai_backend.features.publish_directory import publish_directory
 
+from .date_split import DateSplit, check_resume_dates, load_registered_split
 from .gym_env import DATE_SAMPLING, RebalancingEnv, policy_spec
 from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy
@@ -170,12 +171,16 @@ class CheckpointRun:
     mapping_version: str
     region: str = SEOUL
     purpose: str = DEVELOPMENT
+    date_split: DateSplit | None = None
 
     def __post_init__(self):
         check_purpose(self.purpose)
         get_region(self.region).run_path(self.run_id)
-        if not all(isinstance(v, str) and v.strip() for v in asdict(self).values()):
+        versions = (self.input_version, self.predictor_version, self.mapping_version)
+        if not all(isinstance(v, str) and v.strip() for v in versions):
             raise ValueError("입력·예측기·센터 매핑 판본이 필요합니다.")
+        if self.date_split is not None and self.date_split.region != self.region:
+            raise ValueError("학습 지역과 날짜표 지역이 다릅니다.")
 
     def prepare(self, env: RebalancingEnv, settings, seed: int, resume: bool) -> dict:
         if not resume and _latest(get_region(self.region).run_path(self.run_id)):
@@ -185,8 +190,16 @@ class CheckpointRun:
                 "체크포인트 용도와 관측 열이 다릅니다. 개발은 56열, 본 학습은 77열입니다."
             )
         assumptions = get_region(self.region).assumptions
+        split = self.date_split or load_registered_split(self.region)
+        split.require_training_days(env.days)
         spec = {
-            **asdict(self),
+            "run_id": self.run_id,
+            "input_version": self.input_version,
+            "predictor_version": self.predictor_version,
+            "mapping_version": self.mapping_version,
+            "region": self.region,
+            "purpose": self.purpose,
+            "date_split": split.identity(),
             "execution": execution_version(
                 self.region, self.purpose, self.predictor_version, env.space.value
             ),
@@ -257,6 +270,7 @@ class CheckpointRun:
             region=self.region,
             purpose=self.purpose,
         )
+        check_resume_dates(manifest["spec"], spec["date_split"], env.days)
         # +cpu와 +cu132 같은 빌드 표기만 허용한다. 코드·학습 조건·PyTorch 버전은 그대로 검증한다.
         previous = manifest["spec"].copy()
         if re.sub(r"\+(cpu|cu[0-9]+)$", "", previous["torch"]) == re.sub(

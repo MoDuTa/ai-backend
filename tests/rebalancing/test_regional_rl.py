@@ -229,20 +229,82 @@ def test_supervised_model_and_month_must_match_region(city, tmp_path, monkeypatc
         model(DAY)
 
 
+def test_daejeon_day_validation_accepts_an_earlier_registered_day(
+    city, tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    from ai_backend.rebalancing import date_split_sharing, policy_checkpoints
+    from ai_backend.rebalancing.date_split import DateRole, DateSplit, SplitDay
+    from ai_backend.rebalancing.policies import NoMileage
+    from ai_backend.rebalancing.version import execution_version
+
+    monkeypatch.setitem(regions._REGIONS, CITY, replace(city, mileage_only=True))
+    later = DAY + timedelta(days=1)
+    split = DateSplit(
+        CITY,
+        "v001",
+        DAY,
+        later,
+        (SplitDay(DAY, DateRole.VALIDATION), SplitDay(later, DateRole.TRAIN)),
+    )
+    monkeypatch.setattr(date_split_sharing, "load_registered_split", lambda *_: split)
+    date_split_sharing.publish_date_split(tmp_path, split)
+    forecast = city.inputs().average_version
+    spec = {
+        "policy": {"policy": "E"},
+        "input_version": city.input_version,
+        "mapping_version": city.mapping_version,
+        "predictor_version": forecast,
+        "execution": execution_version(CITY, "development", forecast, "E"),
+        "code_sha256": "code",
+        "date_split": split.identity(),
+        "inputs": {"days": {str(later): {}}},
+    }
+    monkeypatch.setattr(
+        policy_checkpoints,
+        "load_recorded_policy",
+        lambda *args, **kw: (NoMileage(), {"spec": spec, "sha256": {"policy.pt": "p"}}),
+    )
+    day = validation.Settings("E", DAY, "average", 10, region=CITY)
+    result = validation.validate_day(tmp_path, day, checkpoint=("example", 2, "p"))
+    meta = recording.read_manifest(result, CITY)
+    assert meta["policy"]["date_split"] == split.identity()
+    rule = validation.validate_day(
+        tmp_path, validation.Settings("C", DAY, "average", 10, region=CITY)
+    )
+    from ai_backend.rebalancing.evaluation.condition_comparison import replay_cases
+
+    cases, skipped = replay_cases([rule, result], CITY)
+    assert not skipped and cases[0]["date"] == DAY.isoformat()
+    assert cases[0]["baseline"]["rental"] == cases[0]["candidate"]["rental"]
+    with pytest.raises(ValueError, match="겹칩니다"):
+        validation.validate_day(
+            tmp_path,
+            validation.Settings("E", later, "average", 10, region=CITY),
+            checkpoint=("example", 2, "p"),
+        )
+
+
 def test_same_id_in_both_regions_does_not_mix_models(city, tmp_path, monkeypatch):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from shutil import copytree
 
-    from ai_backend.rebalancing import mileage_training
+    from ai_backend.rebalancing import date_split_sharing, mileage_training
+    from ai_backend.rebalancing.date_split import DateRole, DateSplit, SplitDay
     from ai_backend.rebalancing.policy_checkpoints import load_policy
 
+    split = DateSplit(CITY, "v001", DAY, DAY, (SplitDay(DAY, DateRole.TRAIN),))
+    monkeypatch.setattr(date_split_sharing, "load_registered_split", lambda *_: split)
+    date_split_sharing.publish_date_split(tmp_path, split)
     settings = mileage_training.PPOSettings(rollout_steps=2, batch_size=2, epochs=1)
     monkeypatch.setattr(mileage_training, "PPOSettings", lambda **kwargs: settings)
     request = RunRequest("same", "E", DAY, DAY, 42, 2, region=CITY)
     rl_training.train_region(tmp_path, request, lambda **kw: None, Event())
     [saved], errors = list_runs(CITY)
     assert not errors and saved.request(4).region == CITY
+    assert saved.spec["date_split"] == split.identity()
     assert saved.spec["mapping_version"] == "mock-1-v1"
     assert set(load_policy("same", region=CITY).layout.station_ids) == {
         "ST001",

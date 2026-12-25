@@ -10,8 +10,10 @@ import pytest
 from test_prediction_horizons import make_month
 
 from ai_backend.features.dataset_catalog import shared_training_dir
+from ai_backend.rebalancing import date_split_sharing
 from ai_backend.rebalancing.adapters.base import CityDay
 from ai_backend.rebalancing.contracts import NetworkSnapshot, StationState, Usage
+from ai_backend.rebalancing.date_split import DateRole, DateSplit, SplitDay
 from ai_backend.rebalancing.evaluation.recording import read_diagnostics
 from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
 from ai_backend.rebalancing.experiment_settings import Experiment
@@ -98,13 +100,28 @@ def test_real_boosters_to_mileage_policy(tmp_path, monkeypatch):
         "bridge",
         "E",
         date(2024, 3, 1),
-        date(2024, 3, 2),
+        date(2024, 3, 3),
         42,
         2,
         model_id=key,
         models_dir=models,
         experiment=experiment,
+        selected_days=(date(2024, 3, 1), date(2024, 3, 3)),
     )
+    day = date(2024, 3, 2)
+    split = DateSplit(
+        "seoul",
+        "v001",
+        request.first,
+        request.last,
+        (
+            SplitDay(request.first, DateRole.TRAIN),
+            SplitDay(day, DateRole.VALIDATION),
+            SplitDay(request.last, DateRole.TRAIN),
+        ),
+    )
+    monkeypatch.setattr(date_split_sharing, "load_registered_split", lambda *_: split)
+    date_split_sharing.publish_date_split(drive, split)
 
     def run(req):
         train_region(drive, req, lambda **row: None, Event())
@@ -116,7 +133,6 @@ def test_real_boosters_to_mileage_policy(tmp_path, monkeypatch):
     saved = run(saved.request(4, models_dir=models))
     assert saved.steps == 4
     checkpoint = (saved.run_id, 4, saved.checksum)
-    day = date(2024, 3, 3)
     with pytest.raises(ValueError, match="동일한 모델"):
         validate_day(drive, Settings("E", day, "average", 10), checkpoint=checkpoint)
     result = validate_day(

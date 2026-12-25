@@ -104,3 +104,39 @@
 - 선택 자료의 기본 폴더가 없으면 빈 결과를 허용한다. 접근 권한이나 동기화 오류가 있으면 다른 자료를 표시하고 다음 조회에서 다시 탐색한다.
 
 현재 범위는 로컬 대시보드의 조회와 표시다. 대전 원격 학습 활성화, 보관 대상 이동, 기존 실행 기록 일괄 변환, 두 경로에 중복 저장된 파일의 내용 대조와 실제 파일 이전은 별도 작업이다.
+
+## 강화학습 날짜 분할 공유
+
+공유 경로는 `bike-ai/experiments/reinforcement/<지역>/<판본>/`이다. 각 폴더에
+`date_split.parquet`과 `manifest.json`을 함께 저장한다. 날짜별 지역·역할·제외 사유를
+기록하고, 명세에 기간·역할별 일수·Parquet SHA-256·내용 식별자 `split_id`를 남긴다.
+
+Drive for desktop에 연결한 PC에서 `MODUTA_DRIVE_ROOT`를 설정하거나 명령에
+`--drive-root`로 `bike-ai` 경로를 지정한다. `.env`에 경로가 있다면 다음처럼 실행한다.
+
+```powershell
+uv run --locked --env-file .env python -m ai_backend.rebalancing.date_split_sharing publish --region seoul --version v001
+uv run --locked --env-file .env python -m ai_backend.rebalancing.date_split_sharing publish --region daejeon --version v001
+uv run --locked --env-file .env python -m ai_backend.rebalancing.date_split_sharing verify --region seoul --version v001
+uv run --locked --env-file .env python -m ai_backend.rebalancing.date_split_sharing verify --region daejeon --version v001
+```
+
+- 게시 담당자는 `publish`를 사용한다. 기존 판본과 내용이 같으면 재사용하고 날짜나 역할이 다르면 중단한다.
+- 팀원은 두 파일이 동기화된 뒤 `verify`를 사용한다. 체크섬과 로컬 등록 날짜를 대조하고 지역·판본과 일수, `split_id`를 출력한다. 두 PC의 `split_id`를 비교한다.
+- `show`는 Drive에서 유효성을 확인한 날짜표의 행을 출력한다. 손상되거나 파일이 하나만 동기화된 경우에는 읽기를 중단한다.
+
+서울·대전 강화학습 화면에서 시작 월과 종료 월을 선택하면 달력에 역할을 표시하고
+학습일만 실행에 전달한다. **건너뛴 날짜와 사유**에서 검증일·시험일·제외일과 일수를
+확인한다. 달력을 여러 달에 걸쳐 볼 때는 **달력 표시 월**을 바꾼다. Drive에서 날짜표를
+갱신했으면 **날짜표 새로고침**을 누른다. 실행 직전에도 화면에서 선택한 판본을 다시
+대조한다. Python의 `RunRequest.selected_days`에는 같은 범위 안의 학습일을 지정할 수 있다.
+체크포인트는 날짜표 판본·`split_id`와 실제 학습일을 저장한다. 이어서 학습하려면 모두
+일치해야 한다. 날짜표 기록이 없는 기존 정책은 조회와 추론에 사용할 수 있으며, 학습은 새
+실행으로 시작한다.
+
+날짜표가 기록된 정책의 중간 검증은 등록된 검증일을 사용한다. 여러 달에 흩어진
+검증일을 선택할 수 있고, 체크포인트의 실제 학습일과 하루라도 겹치면 중단한다.
+서울의 일괄 검증과 서울·대전의 하루 검증에 같은 규칙을 적용한다. 최종 시험은
+등록된 시험일에만 진행하며 실제 학습일과 검증일 모두보다 늦어야 한다.
+
+지역별 일정과 첫 학습부터 조건별 비교까지의 흐름은 [학습·평가 전략](training-strategy.md#8-실행-절차)에 둔다.

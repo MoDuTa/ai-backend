@@ -13,7 +13,7 @@ from uuid import uuid4
 from ai_backend.preprocessing.output_lock import output_lock
 
 from ..regions import SEOUL, get_region
-from .periods import PeriodConflict, check_model_period
+from .periods import PeriodConflict, check_model_period, check_policy_dates
 from .recording import checksum, read_manifest, root
 
 
@@ -212,18 +212,22 @@ def exclusion_reasons(region, excluded):
 def _check_dates(entry, excluded):
     days = entry["reserved_test_dates"]
     region = entry.get("region", SEOUL)
-    used = exclusion_reasons(region, excluded)
     parsed = tuple(date.fromisoformat(d) for d in days)
+    validation = tuple(date.fromisoformat(d) for d in entry["validation_dates"])
+    training = {
+        day
+        for pair in entry["policies"].values()
+        for record in pair.values()
+        for day in record["spec"]["inputs"]["days"]
+    }
+    check_policy_dates(training, validation, parsed)
+    used = exclusion_reasons(region, excluded)
     check_model_period(entry["model_c"], min(parsed), "최종 시험", independent=True)
     check_model_period(
         entry["model_c"],
-        date.fromisoformat(min(entry["validation_dates"])),
+        min(validation),
         "정책 검증",
     )
-    if len(days) != len(set(days)) or min(days) <= max(entry["validation_dates"]):
-        raise PeriodConflict(
-            "이미 사용한 날짜 또는 검증 종료 이전 날짜가 포함됐습니다."
-        )
     conflicts = [f"{day} ({', '.join(used[day])})" for day in days if day in used]
     if conflicts:
         raise PeriodConflict("이미 사용한 날짜 · " + " / ".join(conflicts))

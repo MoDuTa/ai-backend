@@ -96,9 +96,13 @@ def test_job_guard_failure_and_retry(monkeypatch, tmp_path):
 
 
 def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+
     slot = TrainingJob()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(rl_workspace, "available", lambda: True)
+    publish_date_split(tmp_path, load_registered_split("seoul"))
 
     def train(drive, request, report, stop):
         report(
@@ -132,6 +136,7 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
             assert lead.value == 0
             assert purpose.value == "development"
             assert device.value == "auto"
+            await user.should_see("학습 22일 · 건너뜀 9일", retries=40)
             with user:
                 policy.set_value("F")
                 device.set_value("cuda")
@@ -162,10 +167,14 @@ def test_policy_controls_and_live_coverage(tmp_path, monkeypatch):
 
 
 def test_daejeon_job_remains_stoppable_after_drive_disconnect(tmp_path, monkeypatch):
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(rl_workspace, "available", lambda: True)
     slot = TrainingJob()
     drive, region = tmp_path, "daejeon"
+    publish_date_split(tmp_path, load_registered_split(region))
 
     def train(root, request, report, stop):
         report(stage="대전 자료 준비 완료", stations=20, active=17)
@@ -187,6 +196,7 @@ def test_daejeon_job_remains_stoppable_after_drive_disconnect(tmp_path, monkeypa
             await user.open("/")
             user.find(kind=ui.button, content="목록 확인").click()
             await user.should_see("대전 전역")
+            await user.should_see("학습 24일 · 건너뜀 7일", retries=40)
             user.find(kind=ui.button, content="새 정책 학습").click()
             await user.should_see("17 / 20곳", retries=40)
             drive, region = None, "seoul"
@@ -255,6 +265,82 @@ def test_region_change_clears_last_policy_metrics(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
+def test_calendar_previews_roles_and_passes_only_training_days(tmp_path, monkeypatch):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+
+    slot = TrainingJob()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rl_workspace, "available", lambda: True)
+    seoul = load_registered_split("seoul")
+    daejeon = load_registered_split("daejeon")
+    for split in (seoul, daejeon):
+        publish_date_split(tmp_path, split)
+    region = "seoul"
+    captured = []
+
+    def train(drive, request, report, stop):
+        captured.append(request)
+
+    monkeypatch.setattr(rl_training, "train_region", train)
+
+    def page():
+        rl_workspace.rl_workspace(
+            slot, lambda: tmp_path, lambda: True, get_region_id=lambda: region
+        )
+
+    async def check():
+        nonlocal region
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("학습 22일 · 건너뜀 9일", retries=40)
+            await user.should_see(marker="rl-date-2025-01-09")
+            [skipped] = user.find(
+                kind=ui.expansion, content="건너뛴 날짜와 사유"
+            ).elements
+            [first] = user.find(kind=ui.select, marker="rl-first-month").elements
+            [last] = user.find(kind=ui.select, marker="rl-last-month").elements
+            with user:
+                skipped.open()
+                last.set_value("2025-02")
+            await user.should_see("2025-01-09 · 자정 재고 전체 누락")
+            await user.should_see("학습 43일 · 건너뜀 16일")
+            [preview] = user.find(kind=ui.select, marker="rl-preview-month").elements
+            with user:
+                preview.set_value("2025-02")
+            await user.should_see(marker="rl-date-2025-02-04")
+            await user.should_not_see(marker="rl-date-2025-01-09")
+            start = user.find(kind=ui.button, content="새 정책 학습")
+            start.click()
+            for _ in range(40):
+                if captured and not slot.occupied:
+                    break
+                await asyncio.sleep(0.05)
+            [request] = captured
+            assert request.days == tuple(
+                day for day in seoul.dates(DateRole.TRAIN) if day.month <= 2
+            )
+            assert request.split_id == seoul.identity()["split_id"]
+            assert request.first == date(2025, 1, 1) and request.last == date(
+                2025, 2, 28
+            )
+
+            with user:
+                first.set_value("2025-11")
+            await user.should_see("학습 0일 · 건너뜀 30일")
+            assert not next(iter(start.elements)).enabled
+            await user.should_see(marker="rl-date-2025-11-01")
+            region = "daejeon"
+            await user.should_see("학습 24일 · 건너뜀 7일", retries=40)
+            assert first.value == "2026-01"
+            await user.should_not_see(marker="rl-date-2025-11-01")
+            region = "seoul"
+            await user.should_see("학습 0일 · 건너뜀 30일", retries=40)
+            assert first.value == "2025-11"
+
+    asyncio.run(check())
+
+
 def test_cuda_failure_precedes_drive_access(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
@@ -317,8 +403,12 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")
     from ai_backend.rebalancing import mileage_training
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
 
     monkeypatch.chdir(tmp_path)
+    split = load_registered_split("seoul")
+    publish_date_split(tmp_path, split)
     monkeypatch.setattr(rl_training, "_inputs", _tiny_inputs)
     settings = mileage_training.PPOSettings(rollout_steps=2, batch_size=2, epochs=1)
     monkeypatch.setattr(mileage_training, "PPOSettings", lambda **kwargs: settings)
@@ -340,6 +430,7 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
         rl_training.train_region(tmp_path, request, report, stop)
     [saved], errors = list_runs()
     assert saved.steps == 2 and not errors
+    assert saved.spec["date_split"] == split.identity()
     assert any(row.get("device_label") == saved.device_label for row in log)
     assert saved.request(4, device="cuda").device == "cuda"
     assert saved.request(4).experiment == exp and saved.request(4).intercept == -0.5
@@ -349,7 +440,15 @@ def test_real_policy_pause_resume_and_catalog(policy, monkeypatch, tmp_path):
     assert not saved.spec["inputs"]["days"][str(DAY)]["limits"]["show_available"]
     with pytest.raises(ValueError, match="저장 단계"):
         rl_training.train_region(
-            tmp_path, replace(saved.request(4), budget=300), report, stop
+            tmp_path, replace(saved.request(4), budget=300), lambda **kw: None, stop
+        )
+    with pytest.raises(ValueError, match="체크포인트의 학습일"):
+        next_day = DAY + timedelta(days=1)
+        rl_training.train_region(
+            tmp_path,
+            replace(saved.request(4), last=next_day, selected_days=(DAY, next_day)),
+            lambda **kw: None,
+            stop,
         )
     assert saved.policy == policy and saved.days == [str(DAY)]
     assert log[-1]["mean_reward"] == pytest.approx(saved.reward(saved.updates[-1]))

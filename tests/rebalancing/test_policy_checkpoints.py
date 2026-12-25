@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 
@@ -351,6 +351,13 @@ def test_changed_training_inputs_rejected(run):
     ):
         with pytest.raises(ValueError):
             train_mileage(environment(), resume=True, **{**args, **change})
+
+
+def test_direct_checkpoint_training_cannot_use_a_validation_day(run):
+    protected = date(2025, 3, 1)
+    env = environment(days=(protected,))
+    with pytest.raises(ValueError, match="validation"):
+        train_mileage(env, checkpoint=run, steps=3, settings=SETTINGS)
 
 
 @pytest.mark.parametrize(

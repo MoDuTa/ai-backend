@@ -157,7 +157,7 @@ def _prepare(drive, request, report, region, inputs, store, audit):
         )
         if source.metadata["model"] != request.model_id:
             raise ValueError("선택 후 모델 C가 변경되었습니다.")
-        audit.model(source.metadata, request.first, "정책 학습")
+        audit.model(source.metadata, request.days[0], "정책 학습")
         selected = replace(inputs, load_average=lambda _, day: source(day))
         return _inputs(drive, request.days, report, region, selected, store, audit)
 
@@ -173,6 +173,8 @@ def train_region(drive, request, report, stop):
 def _train(drive, request, report, stop, store):
     import torch
 
+    from ai_backend.rebalancing.date_split import check_resume_dates
+    from ai_backend.rebalancing.date_split_sharing import verify_registered_split
     from ai_backend.rebalancing.engine import CitizenResponse
     from ai_backend.rebalancing.engine.mileage import experiment_limits
     from ai_backend.rebalancing.evaluation.fleet import routed_engine
@@ -189,8 +191,42 @@ def _train(drive, request, report, stop, store):
     from ai_backend.rebalancing.version import state_width_for
 
     region = get_region(request.region)
-    inputs = region.inputs()
     days = request.days
+    saved = None
+    settings = PPOSettings()
+    if request.completed:
+        saved = read_latest(region.run_path(request.run_id), region=region.id)
+        if not saved or saved.steps != request.completed:
+            raise ValueError("저장 단계가 바뀌었습니다. 목록을 새로고침하세요.")
+    report(stage="학습 장치 확인")
+    device = resolve_device(request.device)
+    report(device_label=device_label(device))
+    report(stage="공유 날짜표와 학습일 확인")
+    split = verify_registered_split(drive, region.id, request.split_version)
+    identity = split.identity()
+    if request.split_id is not None and request.split_id != identity["split_id"]:
+        raise ValueError("선택 후 공유 날짜표가 바뀌었습니다. 날짜표를 새로고침하세요.")
+    split.require_training_days(days)
+    if saved:
+        check_resume_dates(saved.spec, identity, days)
+        if saved.request(
+            request.steps, models_dir=request.models_dir, device=request.device
+        ) != replace(
+            request,
+            first=days[0],
+            last=days[-1],
+            selected_days=days,
+            split_id=identity["split_id"],
+        ):
+            raise ValueError(
+                "저장 단계의 학습 조건이 바뀌었습니다. 목록을 새로고침하세요."
+            )
+        if saved.spec["code_sha256"] != _code_hash():
+            raise ValueError(
+                "저장한 학습 코드와 현재 버전이 다릅니다. 새 실행을 시작하세요."
+            )
+        settings = PPOSettings(**saved.spec["ppo"])
+    inputs = region.inputs()
     checkpoint = CheckpointRun(
         request.run_id,
         region.input_version,
@@ -198,28 +234,8 @@ def _train(drive, request, report, stop, store):
         region.mapping_version,
         region.id,
         purpose=request.purpose,
+        date_split=split,
     )
-    settings = PPOSettings()
-    if request.completed:
-        saved = read_latest(region.run_path(request.run_id), region=region.id)
-        if (
-            not saved
-            or saved.steps != request.completed
-            or saved.request(
-                request.steps, models_dir=request.models_dir, device=request.device
-            )
-            != request
-        ):
-            raise ValueError("저장 단계가 바뀌었습니다. 목록을 새로고침하세요.")
-        if saved.spec["code_sha256"] != _code_hash():
-            raise ValueError(
-                "저장한 학습 코드와 현재 버전이 다릅니다. 새 실행을 시작하세요."
-            )
-        settings = PPOSettings(**saved.spec["ppo"])
-    # 재개 조건을 통과한 뒤, 대용량 입력을 읽기 전에 장치를 확인한다.
-    report(stage="학습 장치 확인")
-    device = resolve_device(request.device)
-    report(device_label=device_label(device))
     with Preflight(
         region,
         days,

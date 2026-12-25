@@ -9,6 +9,64 @@ from ai_backend.ui import simulation_workspace as workspace
 from ai_backend.ui.regional_map import regional_map
 
 
+@pytest.mark.parametrize(
+    ("region", "rule", "learned"), [("seoul", "D", "F"), ("daejeon", "C", "E")]
+)
+def test_condition_panel_shows_date_and_request_sample_counts(
+    region, rule, learned, monkeypatch
+):
+    from ai_backend.rebalancing.evaluation import condition_comparison
+    from ai_backend.ui import policy_condition_results as results
+
+    monkeypatch.setattr(results, "replay_options", lambda _: {"a": rule, "b": learned})
+    monkeypatch.setattr(
+        results,
+        "replay_cases",
+        lambda *_: (
+            [
+                {
+                    "date": "2025-03-01",
+                    "baseline": {"rental": 10, "rental_failed": 2},
+                    "candidate": {"rental": 8, "rental_failed": 1},
+                }
+            ],
+            [],
+        ),
+    )
+    monkeypatch.setattr(
+        condition_comparison,
+        "day_conditions",
+        lambda drive, region, days: {day: ("holiday", "wet") for day in days},
+    )
+
+    def page():
+        refresh = results.condition_workspace(region, lambda: None)
+        refresh({})
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [records] = user.find(
+                kind=ui.select, content=f"{rule}·{learned} 하루 기록"
+            ).elements
+            with user:
+                records.set_value(["a", "b"])
+            user.find(kind=ui.button, content="조건별 비교").click()
+            await user.should_see(
+                "하루 첫 시도 표본을 정책별로 집계했습니다.", retries=30
+            )
+            [table] = user.find(kind=ui.table).elements
+            row = next(item for item in table.rows if item["label"] == "공휴일")
+            assert (row["days"], row["pairs"]) == (1, 1)
+            assert row["baseline"] == "2 / 10 (20.00%)"
+            assert row["candidate"] == "1 / 8 (12.50%)"
+            assert row["difference"] == "-7.50%p"
+            empty = next(item for item in table.rows if item["label"] == "일반 평일")
+            assert empty["pairs"] == 0 and empty["points"] == empty["distance"] == "—"
+
+    asyncio.run(check())
+
+
 def test_regional_boundaries_and_backgrounds():
     seoul = regional_map("seoul")
     daejeon = regional_map("daejeon")

@@ -12,6 +12,8 @@ from ai_backend.rebalancing.evaluation.replay_comparison import (
 )
 from ai_backend.rebalancing.regions import get_region
 
+from .policy_condition_results import condition_workspace
+
 CHECKS = {
     "fewer_failures": "첫 실패 감소",
     "rental_failure_rate": "대여 실패율 유지·감소",
@@ -202,7 +204,7 @@ def _decision(entry):
     ui.label(f"일괄 실행 ID {entry['run_id']}").classes("subtle")
 
 
-def comparison_workspace(mode, city, renderer, colors):
+def comparison_workspace(mode, city, renderer, colors, get_drive=lambda: None):
     mileage_only = get_region(city.region).mileage_only
     playing = busy = False
     maps = []
@@ -268,11 +270,13 @@ def comparison_workspace(mode, city, renderer, colors):
                 )
             load.set_enabled(len(keys) > 1)
             if mileage_only:
+                refresh_conditions({})
                 status.set_text(f"하루 기록 {len(keys)}건 · 읽기 오류 {errors}건")
                 return
             entries, invalid = history(city.region)
             records.clear()
             records.update({e["run_id"]: e for e in entries})
+            refresh_conditions(records)
             labels = {
                 k: f"{'일괄 검증' if e['phase'] == 'validation' else '최종 시험'} · {e['decision']['verdict']} · {k[:8]}"
                 for k, e in records.items()
@@ -453,6 +457,7 @@ def comparison_workspace(mode, city, renderer, colors):
                 {}, label="일괄 검증 또는 최종 시험", on_change=show_decision
             ).classes("w-full")
             verdict = ui.column().classes("w-full gap-2")
+    refresh_conditions = condition_workspace(city.region, get_drive)
     mode.on_value_change(enter)
     ui.timer(0.6, tick)
     return pause
