@@ -22,6 +22,7 @@ from ai_backend.training.model_catalog import read_model_run
 
 from ..contracts import Demand, StationForecast
 from ..regions import DAEJEON, SEOUL, get_region
+from .periods import InsufficientInput, PeriodConflict, feature_period
 
 # 실제 당일 이용량 등 정책에 따라 달라질 수 있는 입력은 고정 재생하지 않는다.
 FIXED = frozenset(
@@ -71,6 +72,20 @@ def fixed_columns(region):
 def digest(path):
     with path.open("rb") as stream:
         return file_digest(stream, "sha256").hexdigest()
+
+
+def checked_feature_digest(path: Path, source: "ModelCSource", manifest: dict) -> str:
+    """시험일 개봉 전과 실제 추론 사본에서 같은 체크섬·스키마 검사를 수행한다."""
+    checksum = digest(path)
+    month = manifest["month"]
+    bundle = source.source.name.startswith(target_bundle.PREFIX)
+    if bundle and manifest.get("feature_id") != checksum:
+        raise ValueError(f"{month} 공통 피처 체크섬이 다릅니다.")
+    # 모든 프로필에서 정답·피처 행을 조회하지 않고 키와 모델 선택 열을 확인한다.
+    source.model.check_features(feature_columns([path]), month, manifest)
+    if bundle:
+        unified.validate_fields(path, manifest["unified_schema"])
+    return checksum
 
 
 class DailyForecast:
@@ -129,7 +144,7 @@ def fixed_forecasts(
                 else None,
             )
     if not any(slots):
-        raise ValueError(f"{day} 모델 C 입력이 없습니다.")
+        raise InsufficientInput(f"{day} 모델 C 입력이 없습니다.")
     return slots
 
 
@@ -152,14 +167,15 @@ class ModelCSource:
             region
         ):
             raise ValueError("고정해도 되는 피처로 학습한 120분 모델 C가 필요합니다.")
-        if not selected.training_months or min(days).strftime("%Y-%m") <= max(
-            selected.training_months
-        ):
-            raise ValueError("지도학습에 사용한 월 이후의 검증일을 지정하세요.")
+        if not selected.training_months:
+            raise InsufficientInput("모델 C 학습 월 기록이 없습니다.")
+        if min(days).strftime("%Y-%m") <= max(selected.training_months):
+            raise PeriodConflict("지도학습에 사용한 월 이후의 검증일을 지정하세요.")
         profile = selected.profile
         if Path(profile).name != profile or not profile.startswith("features-"):
             raise ValueError("모델의 피처 조합 경로를 확인하세요.")
         self.model = snapshot_model(selected, scratch / "model")
+        self.columns = selected.columns
         self.source = selected.horizon.dataset_root(datasets) / selected.profile
         self.month = None
         self.features = scratch / "features.parquet"
@@ -171,36 +187,44 @@ class ModelCSource:
             "training_months": selected.training_months,
             "validation_months": selected.validation_months,
             "tuning_months": selected.tuning_validation_months,
+            **{
+                k: selected.manifest[k]
+                for k in ("refit_months", "feature_selection_months", "period_evidence")
+                if k in selected.manifest
+            },
         }
         self.months = {}
+        self.frozen_manifests: dict[str, bytes] | None = None
 
-    def __call__(self, day, *, allow_recovery=False):
+    def __call__(self, day, *, allow_recovery=False, require_current_manifest=False):
         month = day.strftime("%Y-%m")
         if month != self.month:
             source = self.source / month
             metadata = source / "manifest.json"
-            manifest = json.loads(metadata.read_bytes())
+            # 사전 검사에서 고정한 명세를 실제 추론에도 사용한다.
+            frozen = self.frozen_manifests
+            manifest = json.loads(
+                frozen[month] if frozen is not None else metadata.read_bytes()
+            )
             self.region.check(manifest)
             if manifest["month"] != month or manifest.get("max_minutes") != 120:
                 raise ValueError("120분 피처의 기준월 또는 예측 구간이 다릅니다.")
             # 교체 중 검사가 실패하면 이전 월도 다음 호출에서 다시 복사한다.
             self.month = None
             copyfile(source / "features.parquet", self.features)
-            if manifest != json.loads(metadata.read_bytes()):
+            # 일괄 검증은 피처 파일 해시를 대조한다. 하루 검증과 학습은
+            # 고정한 명세와 복사한 피처의 판본이 어긋나지 않도록 재확인한다.
+            if (frozen is None or require_current_manifest) and manifest != json.loads(
+                metadata.read_bytes()
+            ):
                 raise ValueError("복사 중 월별 피처의 명세가 변경되었습니다.")
-            feature_hash = digest(self.features)
-            if self.source.name.startswith(target_bundle.PREFIX):
-                # 추론에는 정답이 필요 없다. 공통 피처 사본과 모델이 선택한 열만 대조한다.
-                if manifest.get("feature_id") != feature_hash:
-                    raise ValueError(f"{month} 공통 피처 체크섬이 다릅니다.")
-                self.model.check_features(
-                    feature_columns([self.features]), month, manifest
-                )
-                unified.validate_fields(self.features, manifest["unified_schema"])
+            feature_hash = checked_feature_digest(self.features, self, manifest)
             identity = {"dataset_id": manifest["dataset_id"], "sha256": feature_hash}
             if self.months.setdefault(month, identity) != identity:
                 raise ValueError("실험 중 피처 판본이 교체됐습니다.")
+            self.manifest = manifest
             self.month = month
+        period = feature_period(self.manifest, day, self.columns)
         model = self.model
         with duckdb.connect(config={"threads": 2}) as db:
             if model.algorithm == "lightgbm":
@@ -220,4 +244,8 @@ class ModelCSource:
                 allow_recovery=allow_recovery,
                 region=self.region.id,
             )
-        return DailyForecast(day, slots, {**self.metadata, **self.months[month]})
+        return DailyForecast(
+            day,
+            slots,
+            {**self.metadata, **self.months[month], "feature_period": period},
+        )

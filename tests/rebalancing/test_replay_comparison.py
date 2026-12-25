@@ -1,7 +1,7 @@
 """같은 날짜·수요의 누적 지표와 미사용 시험의 단일 실행을 검사한다."""
 
 import json
-from datetime import date
+from datetime import date, datetime
 from hashlib import sha256
 from pathlib import Path
 
@@ -86,7 +86,11 @@ def candidate(tmp_path, monkeypatch, monthly_inputs):
     folder.mkdir(parents=True)
     training = [f"2025-02-{d:02}" for d in range(1, 15)]
     pair = {
-        k: {"run_id": k, "steps": 1440, "spec": {"inputs": {"days": training}}}
+        k: {
+            "run_id": k,
+            "steps": 1440,
+            "spec": {"inputs": {"days": training}, "purpose": "main"},
+        }
         for k in "EF"
     }
     entry = {
@@ -122,6 +126,19 @@ def candidate(tmp_path, monkeypatch, monthly_inputs):
         "code_sha256": "v1",
         "average_version": AVERAGE_VERSION,
         "files": {},
+    }
+    entry["purpose"] = "main"
+    entry["model_c"]["period_evidence"] = {
+        "available_at": "2025-03-01T00:00:00+09:00",
+        "targets": [
+            {
+                "prediction_at": d + "T22:00:00+09:00",
+                "minutes": 120,
+                "kind": "transactions",
+                "split_end": end + "T00:00:00+09:00",
+            }
+            for d, end in [("2025-01-31", "2025-02-01"), ("2025-02-28", "2025-03-01")]
+        ],
     }
     entry["input_versions"] = monthly_inputs(
         tmp_path,
@@ -259,6 +276,8 @@ def test_reused_date_and_tuning_period_block_before_claim(candidate):
 @pytest.mark.parametrize("selection", [[], ["2025-03"], ["2025-06"]])
 def test_final_requires_selection_before_validation_and_trial(candidate, selection):
     entry, save = candidate
+    # 월 변경 시 기존 2월 정답 근거와의 불일치보다 선정 기간 자체를 검사한다.
+    entry["model_c"].pop("period_evidence")
     entry["model_c"]["validation_months"] = selection
     with pytest.raises(ValueError, match="검증"):
         holdout.Trial(save())
@@ -281,13 +300,15 @@ def test_failed_validation_short_history_and_tamper(candidate):
         holdout.summary("../outside")
 
 
-@pytest.mark.parametrize("broken", [True, False])
-def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, broken):
-    pytest.importorskip("torch")
-    pytest.importorskip("gymnasium")
+@pytest.mark.parametrize(
+    "broken, audit_failure", [(True, False), (False, False), (False, True)]
+)
+def test_frozen_batch_uses_only_reserved_dates_once(
+    candidate, monkeypatch, broken, audit_failure, caplog, monthly_model
+):
     from collections import Counter
 
-    from ai_backend.rebalancing import experiments, policy_checkpoints
+    from ai_backend.rebalancing import experiments
 
     entry, save = candidate
     trial = holdout.Trial(save())
@@ -295,6 +316,9 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
 
     class Source:
         metadata = entry["model_c"]
+        model = monthly_model
+        columns = monthly_model.columns
+        region = holdout.get_region("seoul")
 
         def __init__(self, datasets):
             assert str(datasets) == entry["input_versions"]["datasets"]
@@ -310,13 +334,23 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
                 raise RuntimeError("중단")
             return object()
 
-    def restore(e, f, days, *, region, frozen):
+    def restore(e, f, days, *, region, frozen, purpose):
+        assert purpose == "main"
         assert region == "seoul"
         assert (e, f, frozen) == (["E"], ["F"], {"E": 1440, "F": 1440})
         return {7: (None, None)}, {7: entry["policies"]["7"]}
 
     def simulate(day, *args, **kwargs):
         return {"date": day.isoformat(), "citizen_seed": kwargs["seed"]}
+
+    def inspect(audit, day, **predictors):
+        # 이 잠금 검사에서는 입력과 예측기를 날짜·빈 객체로 대체했다.
+        assert audit.current["day"] == executed[-1] == day.isoformat()
+        assert set(predictors) == {"average", "model_c"}
+        audit.current["status"] = "ready"
+        audit.current = None
+
+    monkeypatch.setattr(experiments.Preflight, "inspect", inspect)
 
     def summarize(case, seed):
         row = Counter(
@@ -340,7 +374,7 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
         }
 
     monkeypatch.setattr(experiments, "_policies", restore)
-    monkeypatch.setattr(policy_checkpoints, "_code_hash", lambda: "v1")
+    monkeypatch.setattr(experiments, "code_hash", lambda: "v1")
     monkeypatch.setattr(
         experiments, "ModelCSource", lambda *args, **kwargs: Source(args[1])
     )
@@ -370,6 +404,12 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
         previous = path.read_bytes()
         if path.suffix == ".json":
             path.write_bytes(previous.replace(b"id-", b"new-"))
+        elif path.name == "features.parquet":
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+
+            table = pq.read_table(path)
+            pq.write_table(table.set_column(0, "station_no", pa.array(["102"])), path)
         else:
             path.write_bytes(previous + b"changed")
         with pytest.raises(ValueError, match="판본"):
@@ -377,6 +417,12 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
         assert not executed and not (holdout._claims() / trial.key).exists()
         path.write_bytes(previous)
 
+    if audit_failure:
+
+        def fail_write(self):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(experiments.Preflight, "_write_report", fail_write)
     if broken:
         with pytest.raises(RuntimeError, match="중단"):
             trial.run(drive, None)
@@ -384,6 +430,9 @@ def test_frozen_batch_uses_only_reserved_dates_once(candidate, monkeypatch, brok
         assert not (holdout.batches() / trial.output).exists()
     else:
         trial.run(drive, None)
+        assert not (holdout._claims() / trial.key / "FAILED").exists()
+        if audit_failure:
+            assert trial.output in caplog.text and "disk full" in caplog.text
         saved = holdout.summary(trial.output)
         assert saved["phase"] == "final" and saved["candidate"] == trial.key
         assert saved["test_dates"] == executed == entry["reserved_test_dates"]
@@ -459,3 +508,380 @@ def test_worse_filter_and_separate_denominators():
     assert len(rows) == 1 and rows[0]["key"] == "b" and rows[0]["gain"] == "산출 불가"
     assert not location_rows([before, after], "station", "return", True)
     assert location_rows([before, after], "city", "", False)[0]["gain"] == "-50.00%"
+
+
+@pytest.fixture
+def weather_source(candidate, monkeypatch, monthly_model):
+    from types import SimpleNamespace
+
+    from ai_backend.rebalancing import experiments
+
+    entry, _ = candidate
+    source = SimpleNamespace(
+        source=Path(entry["input_versions"]["datasets"]) / monthly_model.profile,
+        model=monthly_model,
+        metadata=entry["model_c"],
+        columns=("temperature_c",),
+        region=holdout.get_region("seoul"),
+    )
+    monkeypatch.setattr(
+        experiments,
+        "_policies",
+        lambda *a, **kw: ({7: (None, None)}, {7: entry["policies"]["7"]}),
+    )
+    monkeypatch.setattr(experiments, "code_hash", lambda: "v1")
+    monkeypatch.setattr(experiments, "ModelCSource", lambda *a, **kw: source)
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.seoul.load_seoul_day",
+        lambda *a: pytest.fail("사전 검사 중 당일 관측 접근"),
+    )
+    return source
+
+
+def _add_future_weather(path, day):
+    # 앞 날짜의 누락에 가려지지 않도록 마지막 날에만 미래 근거를 둔다.
+    manifest = json.loads(path.read_bytes())
+    manifest["period_evidence"] = {
+        str(day): [
+            {
+                "source": "weather",
+                "decision_at": f"{day}T00:00:00+09:00",
+                "event_time": f"{day}T01:00:00+09:00",
+            }
+        ]
+    }
+    path.write_text(json.dumps(manifest), encoding="utf8")
+
+
+@pytest.mark.parametrize(
+    ("purpose", "conflict"), [("main", False), ("main", True), ("development", True)]
+)
+def test_validation_periods_before_usage(candidate, weather_source, purpose, conflict):
+    from ai_backend.rebalancing import experiments
+    from ai_backend.rebalancing.evaluation.periods import (
+        InsufficientInput,
+        PeriodConflict,
+    )
+
+    entry, _ = candidate
+    days = [date.fromisoformat(d) for d in entry["validation_dates"]]
+    if conflict:
+        _add_future_weather(
+            weather_source.source / "2025-03" / "manifest.json", days[-1]
+        )
+    failure = PeriodConflict if conflict else InsufficientInput
+    with pytest.raises(failure, match="검증일"):
+        experiments.run_batch(
+            Path.cwd(),
+            None,
+            days,
+            [42],
+            ["E"],
+            ["F"],
+            30000,
+            datasets=weather_source.source.parent,
+            purpose=purpose,
+        )
+    assert holdout._usage(holdout._claims()) == {}
+    (report_path,) = weather_source.region.directory("preflight").glob("*.json")
+    report = json.loads(report_path.read_bytes())
+    excluded = report["dates"]["2025-03"]["excluded"]
+    assert set(excluded) == {str(d) for d in (days[-1:] if conflict else days)}
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_reserved_periods_checked_before_claim(candidate, weather_source, conflict):
+    from ai_backend.rebalancing import experiments
+    from ai_backend.rebalancing.evaluation.input_versions import freeze_inputs
+    from ai_backend.rebalancing.evaluation.periods import (
+        InsufficientInput,
+        PeriodConflict,
+    )
+
+    entry, save = candidate
+    source = weather_source
+    datasets = source.source.parent
+    path = source.source / "2025-04" / "manifest.json"
+    original = path.read_bytes()
+    if conflict:
+        _add_future_weather(path, entry["reserved_test_dates"][-1])
+        dates = entry["validation_dates"] + entry["reserved_test_dates"]
+        entry["input_versions"] = freeze_inputs(
+            Path.cwd(), datasets, source, [date.fromisoformat(d) for d in dates]
+        )
+    trial = holdout.Trial(save())
+    failure = PeriodConflict if conflict else InsufficientInput
+    # 일반 검증에서도 예약일 오류가 당일 운행 접근 전이면 검증일을 소진하지 않는다.
+    days = [date.fromisoformat(d) for d in entry["validation_dates"]]
+    with pytest.raises(failure):
+        experiments.run_batch(
+            Path.cwd(),
+            None,
+            days,
+            [42],
+            ["E"],
+            ["F"],
+            30000,
+            test_days=trial.days,
+            datasets=datasets,
+            purpose="main",
+        )
+    assert holdout._usage(holdout._claims()) == {}
+    with pytest.raises(failure):
+        trial.run(Path.cwd(), None)
+    assert not (holdout._claims() / trial.key).exists()
+    holdout.check_unused(trial.days)
+    # 피처 파일과 dataset_id를 유지한 채 명세만 변경해도 개봉을 거부한다.
+    path.write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="판본"):
+        trial.run(Path.cwd(), None)
+    assert not (holdout._claims() / trial.key).exists()
+
+
+@pytest.mark.parametrize(
+    ("issue", "message"),
+    [
+        ("missing_id", "2025-04 공통 피처 체크섬"),
+        ("checksum", "2025-04 공통 피처 체크섬"),
+        ("missing_key", "대여소·시각 키"),
+        ("missing_selected", "피처 열 누락 · month"),
+        ("dtype", "피처 열 순서 또는 자료형"),
+        ("order", "피처 열 순서 또는 자료형"),
+    ],
+)
+def test_unified_feature_mismatch_before_claim(candidate, monkeypatch, issue, message):
+    from types import SimpleNamespace
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ai_backend.features import unified
+    from ai_backend.rebalancing import experiments
+    from ai_backend.rebalancing.evaluation.input_versions import freeze_inputs
+    from ai_backend.training.model_catalog import ModelRun
+
+    entry, save = candidate
+    datasets = Path(entry["input_versions"]["datasets"])
+    schema = {
+        "version": 2,
+        "region": "seoul",
+        "identity": False,
+        "max_minutes": 120,
+        "groups": {
+            "stations": ["station_no", "prediction_at_kst"],
+            "month": ["month_of_year"],
+            "season": ["season"],
+        },
+        "fields": [
+            ["station_no", "VARCHAR"],
+            ["prediction_at_kst", "TIMESTAMP"],
+            ["month_of_year", "UTINYINT"],
+            ["season", "UTINYINT"],
+        ],
+    }
+    # 월은 선택했지만 계절은 선택하지 않은 실제 모델의 열 검사 경로를 사용한다.
+    model = ModelRun(
+        folder=datasets,
+        source="local",
+        algorithm="lightgbm",
+        profile=unified.profile_name(schema, 1),
+        columns=("station_no", "month_of_year"),
+        training_months=("2025-01",),
+        validation_months=("2025-02",),
+        files={},
+        manifest={"region": "seoul", "training_features": ["month"]},
+    )
+    source = SimpleNamespace(
+        source=datasets / model.profile,
+        model=model,
+        metadata=entry["model_c"],
+        columns=model.columns,
+        region=holdout.get_region("seoul"),
+    )
+    for month, version in entry["input_versions"]["months"].items():
+        folder = source.source / month
+        folder.mkdir(parents=True)
+        path = folder / "features.parquet"
+        table = pa.table(
+            {
+                "station_no": ["101"],
+                "prediction_at_kst": pa.array([0], type=pa.timestamp("us")),
+                "month_of_year": pa.array([3], type=pa.uint8()),
+                "season": pa.array([1], type=pa.uint8()),
+            }
+        )
+        # 스키마 오류도 실제 파일의 체크섬으로 등록해, 해시 검사만으로는 통과하게 한다.
+        if month == "2025-04":
+            if issue == "missing_key":
+                table = table.drop(["prediction_at_kst"])
+            elif issue == "missing_selected":
+                table = table.drop(["month_of_year"])
+            elif issue == "dtype":
+                table = table.set_column(
+                    2, "month_of_year", pa.array([4], type=pa.int32())
+                )
+            elif issue == "order":
+                table = table.select([0, 1, 3, 2])
+        pq.write_table(table, path)
+        info = {
+            "month": month,
+            "max_minutes": 120,
+            "region": "seoul",
+            "revision": 1,
+            "schema_id": unified.digest(schema),
+            "unified_schema": schema,
+            "feature_groups": ["month", "season"],
+            "custom_features": {},
+            "missing_optional_groups": [],
+            "quality_sha256": "test",
+            "dataset_id": version["features"]["dataset_id"],
+            "feature_id": sha256(path.read_bytes()).hexdigest(),
+        }
+        if month == "2025-04":
+            if issue == "missing_id":
+                del info["feature_id"]
+            elif issue == "checksum":
+                pq.write_table(
+                    table.set_column(0, "station_no", pa.array(["102"])), path
+                )
+        raw = json.dumps(info).encode()
+        (folder / "manifest.json").write_bytes(raw)
+        # 구판은 처음부터 맞지 않는 명세와 파일도 각각 고정할 수 있었다.
+        version["manifest_sha256"] = sha256(raw).hexdigest()
+        version["features"]["sha256"] = sha256(path.read_bytes()).hexdigest()
+
+    trial = holdout.Trial(save())
+    monkeypatch.setattr(
+        experiments,
+        "_policies",
+        lambda *a, **kw: ({7: (None, None)}, {7: entry["policies"]["7"]}),
+    )
+    monkeypatch.setattr(experiments, "ModelCSource", lambda *a, **kw: source)
+    monkeypatch.setattr(trial, "claim", lambda *a: pytest.fail("시험일 개봉"))
+    freeze_inputs(Path.cwd(), datasets, source, [date(2025, 3, 1)])
+    with pytest.raises(ValueError, match=message):
+        trial.run(Path.cwd(), None)
+    assert not (holdout._claims() / trial.key).exists()
+    holdout.check_unused(trial.days)
+
+
+@pytest.mark.parametrize(
+    ("column", "replacement", "error"),
+    [
+        ("prediction_at_kst", None, "대여소·시각 키"),
+        ("month_of_year", None, "피처 열 누락"),
+        ("prediction_at_kst", "2025-04-01 00:00:00", "prediction_at_kst.*TIMESTAMP"),
+        ("prediction_at_kst", 1743465600, "prediction_at_kst.*TIMESTAMP"),
+        (
+            "prediction_at_kst",
+            datetime.fromisoformat("2025-03-31T15:00:00+00:00"),
+            "prediction_at_kst.*KST",
+        ),
+        (
+            "prediction_at_kst",
+            datetime.fromisoformat("2025-04-01T00:00:00+09:00"),
+            "prediction_at_kst.*KST",
+        ),
+    ],
+    ids=["missing-key", "missing-feature", "varchar-time", "bigint-time", "utc", "kst"],
+)
+def test_legacy_feature_mismatch_before_claim(
+    candidate, monkeypatch, monthly_model, column, replacement, error
+):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ai_backend.rebalancing import experiments
+
+    entry, save = candidate
+    versions = entry["input_versions"]
+    folder = Path(versions["datasets"]) / monthly_model.profile
+    model = replace(
+        monthly_model,
+        columns=("station_no", "month_of_year"),
+        manifest={"region": "seoul", "training_features": ["month"]},
+    )
+    source = SimpleNamespace(
+        source=folder,
+        model=model,
+        metadata=entry["model_c"],
+        columns=model.columns,
+        region=holdout.get_region("seoul"),
+    )
+    for month, version in versions["months"].items():
+        path = folder / month / "features.parquet"
+        table = pq.read_table(path).append_column("month_of_year", pa.array([3]))
+        if month == "2025-04":
+            if replacement is None:
+                table = table.drop([column])
+            else:
+                table = table.set_column(
+                    table.schema.get_field_index(column),
+                    column,
+                    pa.array([replacement]),
+                )
+        pq.write_table(table, path)
+        manifest = path.with_name("manifest.json")
+        info = json.loads(manifest.read_bytes())
+        info["feature_groups"] = ["month"]
+        manifest.write_text(json.dumps(info), encoding="utf8")
+        version["manifest_sha256"] = sha256(manifest.read_bytes()).hexdigest()
+        version["features"]["sha256"] = sha256(path.read_bytes()).hexdigest()
+
+    trial = holdout.Trial(save())
+    monkeypatch.setattr(
+        experiments,
+        "_policies",
+        lambda *a, **kw: ({7: (None, None)}, {7: entry["policies"]["7"]}),
+    )
+    monkeypatch.setattr(experiments, "ModelCSource", lambda *a, **kw: source)
+    monkeypatch.setattr(trial, "claim", lambda *a: pytest.fail("시험일 개봉"))
+    with pytest.raises(ValueError, match=error):
+        trial.run(Path.cwd(), None)
+    assert not (holdout._claims() / trial.key).exists()
+    holdout.check_unused(trial.days)
+
+
+@pytest.mark.parametrize("purpose", ["development", None])
+def test_only_main_validation_can_open_final(candidate, purpose):
+    entry, save = candidate
+    if purpose:
+        entry["purpose"] = purpose
+    else:
+        del entry["purpose"]
+    with pytest.raises(ValueError, match="본 실험"):
+        holdout.Trial(save())
+    assert not (holdout._claims() / entry["run_id"]).exists()
+
+
+def test_locked_dates_are_audited_before_input_access(candidate):
+    from ai_backend.rebalancing import experiments
+    from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
+
+    _, save = candidate
+    trial = holdout.Trial(save())
+    _claim(trial)
+    first, second, last = trial.days
+    with pytest.raises(holdout.PeriodConflict, match="이미 최종 시험"):
+        experiments.run_batch(
+            Path.cwd(),
+            None,
+            [first, second, date(2025, 4, 4)],
+            [1],
+            ["E"],
+            ["F"],
+            30000,
+        )
+    with pytest.raises(holdout.PeriodConflict, match="이미 최종 시험"):
+        validate_day(Path.cwd(), Settings("C", last, "average", 10))
+    reports = {}
+    for path in holdout.get_region("seoul").directory("preflight").glob("*.json"):
+        report = json.loads(path.read_bytes())
+        assert report["failure"]["status"] == "conflict"
+        reports[report["phase"]] = report["dates"]["2025-04"]
+    assert set(reports["batch"]["excluded"]) == {str(first), str(second)}
+    assert reports["batch"]["pending"] == ["2025-04-04"]
+    assert list(reports["validation"]["excluded"]) == [str(last)]

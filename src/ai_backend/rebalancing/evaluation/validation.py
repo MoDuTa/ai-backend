@@ -14,12 +14,13 @@ from ..engine.mileage import DEFAULT_DAILY_BUDGET, experiment_limits
 from ..experiment_settings import DEFAULT_EXPERIMENT, Experiment
 from ..policies import ForecastMileage, NoMileage
 from ..regions import SEOUL, get_region
-from ..version import code_hash
+from ..version import DEVELOPMENT, check_purpose, code_hash, execution_version
 from .day import run_day
 from .diagnostics import PolicyDiagnostics
 from .dispatch import mock_network
 from .holdout import check_unused, record_usage
-from .periods import check_model_period
+from .periods import PeriodConflict, check_model_period
+from .preflight import Preflight
 from .recording import Recorder, publish, root
 from .scenarios import regional_presets, scenario_engine
 
@@ -35,8 +36,10 @@ class Settings:
     budget: int = DEFAULT_DAILY_BUDGET
     region: str = SEOUL
     experiment: Experiment = DEFAULT_EXPERIMENT
+    purpose: str = DEVELOPMENT
 
     def __post_init__(self):
+        check_purpose(self.purpose)
         area = get_region(self.region)
         presets = regional_presets(area)
         if self.preset not in presets or self.predictor not in ("average", "model-c"):
@@ -79,12 +82,14 @@ def _policy(settings, checkpoint):
     from ..policy_checkpoints import load_recorded_policy
 
     run_id, step, checksum = checkpoint
-    model, record = load_recorded_policy(run_id, step=step, region=settings.region)
+    model, record = load_recorded_policy(
+        run_id, step=step, region=settings.region, purpose=settings.purpose
+    )
     spec = record["spec"]
     if spec["policy"]["policy"] != kind or record["sha256"]["policy.pt"] != checksum:
         raise ValueError("선택한 정책의 종류 또는 저장 판본이 다릅니다.")
     area = get_region(settings.region)
-    if area.mileage_only and (
+    if (
         spec.get("input_version") != area.input_version
         or spec.get("mapping_version") != area.mapping_version
         or (
@@ -95,9 +100,12 @@ def _policy(settings, checkpoint):
         raise ValueError("학습과 검증의 지역 입력 또는 예측기 판본이 다릅니다.")
     days = spec["inputs"]["days"]
     if max(days) >= settings.day.isoformat():
-        raise ValueError("정책 학습일 이후의 날짜를 선택하세요.")
+        raise PeriodConflict(
+            "정책 학습일 이후의 날짜를 선택하세요.", days=[settings.day]
+        )
     return model, {
         "kind": kind,
+        "execution": spec["execution"],
         "run_id": run_id,
         "steps": step,
         "sha256": checksum,
@@ -113,19 +121,32 @@ def validate_day(
     """model은 목록에서 확인한 (폴더, 모델 식별자), checkpoint는 (ID, 단계, 체크섬)이다."""
     area = get_region(settings.region)
     inputs = area.inputs()
-    check_unused([settings.day], area.id)
     base = root(area.id)
     base.mkdir(parents=True, exist_ok=True)
     key = uuid4().hex
-    progress("정책과 수요 예측 자료 확인")
-    policy, version = _policy(settings, checkpoint)
-    trained = version.get("predictor_version", "")
-    if trained.startswith("model-c:") and (
-        settings.predictor != "model-c" or not model or trained != f"model-c:{model[1]}"
-    ):
-        raise ValueError("정책 학습에 사용한 동일한 모델 C를 선택하세요.")
     day = settings.day
-    with TemporaryDirectory(dir=base, prefix=".pending-") as tmp:
+    with (
+        TemporaryDirectory(dir=base, prefix=".pending-") as tmp,
+        Preflight(area, [day], "validation", settings.purpose, key) as audit,
+    ):
+        audit.begin(day)
+        check_unused([day], area.id)
+        progress("정책과 수요 예측 자료 확인")
+        policy, version = _policy(settings, checkpoint)
+        trained = version.get("predictor_version", "")
+        if (
+            trained
+            and not trained.startswith("model-c:")
+            and settings.predictor != "average"
+        ):
+            raise ValueError("정책 학습에 사용한 동일한 과거 평균 예측기를 선택하세요.")
+        if trained.startswith("model-c:") and (
+            settings.predictor != "model-c"
+            or not model
+            or trained != f"model-c:{model[1]}"
+        ):
+            raise ValueError("정책 학습에 사용한 동일한 모델 C를 선택하세요.")
+        audit.policy(version.get("training_days", ()), [settings.seed])
         if settings.predictor == "average":
             record_usage([day], "validation", area.id)
             predictor = inputs.load_average(drive, day)
@@ -136,6 +157,7 @@ def validate_day(
         else:
             if not model:
                 raise ValueError("120분 모델 C를 선택하세요.")
+            from .input_versions import check_feature_periods
             from .supervised import ModelCSource
 
             source = ModelCSource(
@@ -143,18 +165,20 @@ def validate_day(
             )
             if source.metadata["model"] != model[1]:
                 raise ValueError("모델 판본이 바뀌었습니다. 목록을 새로고침하세요.")
-            check_model_period(source.metadata, day, "정책 검증")
+            audit.model(source.metadata, day, "정책 검증")
             if "training_days" in version:
                 check_model_period(
                     source.metadata,
                     date.fromisoformat(min(version["training_days"])),
                     "정책 학습",
                 )
+            check_feature_periods(source, [day], settings.purpose, label="검증일")
             record_usage([day], "validation", area.id)
-            predictor = source(day)
+            predictor = source(day, require_current_manifest=True)
             forecast = predictor.metadata
         progress(f"{area.label} 전체 재고와 운행 이력 준비")
         data = inputs.load_day(drive, day, area.directory("cache"))
+        inspection = audit.inspect(data, selected=predictor)
         network = mock_network(data.initial, data.locations, area.centers)
         data = replace(data, initial=network)
         engine, fleet = scenario_engine(
@@ -176,12 +200,21 @@ def validate_day(
             ),
             "local_only": True,
             "phase": "validation",
-            "schema": 1,
+            "schema": 2,
+            "execution": execution_version(
+                area.id,
+                settings.purpose,
+                f"model-c:{forecast['model']}"
+                if "model" in forecast
+                else forecast["version"],
+                version["kind"],
+            ),
             "policy": version,
             "forecast": forecast,
             "code_sha256": code_hash(),
             "ortools": ortools.__version__,
             "inputs": data.summary(),
+            "preflight": inspection,
             "input_version": area.input_version,
             "assumptions": area.assumptions,
             "mapping_version": area.mapping_version,
@@ -226,4 +259,5 @@ def validate_day(
         ):
             raise RuntimeError("하루 자전거 수량 또는 차량 거리 불일치")
         publish(stage, meta, report)
+        audit.published = True
     return key

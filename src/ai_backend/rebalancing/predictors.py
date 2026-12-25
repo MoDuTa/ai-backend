@@ -79,6 +79,19 @@ class HistoricalAveragePredictor:
                 )
             profile[slot] = demand
 
+    def covered_slots(self, stations: set[str]) -> tuple[int, int]:
+        """실제 예측을 144번 반복하지 않고 연속된 6칸과 전체 계획의 12칸을 센다."""
+        short = full = 0
+        for key in stations:
+            consecutive = 0
+            for end, value in enumerate(self._profiles.get(key, ()), 1):
+                consecutive = 0 if value is None else consecutive + 1
+                if consecutive >= 6 and end <= SLOTS_PER_DAY + 5:
+                    short += 1
+                if consecutive >= 12 and end % 12 == 0:
+                    full += 1
+        return short, full
+
     @property
     def profiles_sha256(self) -> str:
         """첫 관측에 보이지 않는 시간대의 과거 평균도 재개 전에 대조한다."""

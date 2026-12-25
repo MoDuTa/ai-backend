@@ -166,7 +166,14 @@ def _totals(groups, costs, city_label):
             ui.label(f"{label}  {x[key]:{fmt}} → {y[key]:{fmt}}{unit}")
 
 
+def _purpose_label(entry):
+    return {"main": "본 실험", "development": "개발용 · 참고 전용"}.get(
+        entry.get("purpose"), "용도 미기록 · 참고 전용"
+    )
+
+
 def _decision(entry):
+    ui.label(_purpose_label(entry)).classes("font-bold")
     decision = entry["decision"]
     delta = entry["differences"]["F-E"]
     if entry.get("return_limit") == "unlimited":
@@ -273,7 +280,7 @@ def comparison_workspace(mode, city, renderer, colors):
             records.clear()
             records.update({e["run_id"]: e for e in entries})
             labels = {
-                k: f"{'일괄 검증' if e['phase'] == 'validation' else '최종 시험'} · {e['decision']['verdict']} · {k[:8]}"
+                k: f"{_purpose_label(e)} · {'일괄 검증' if e['phase'] == 'validation' else '최종 시험'} · {e['decision']['verdict']} · {k[:8]}"
                 for k, e in records.items()
             }
             batch.set_options(labels, value=next(iter(labels), None))

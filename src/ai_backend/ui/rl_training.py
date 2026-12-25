@@ -110,17 +110,19 @@ class PolicyJob:
             self.report(stage="학습 완료", running=False)
 
 
-def _inputs(drive, days, report, region, inputs, store):
+def _inputs(drive, days, report, region, inputs, store, audit):
     from ai_backend.rebalancing.evaluation.dispatch import mock_network
     from ai_backend.rebalancing.evaluation.holdout import record_usage
 
     process = psutil.Process()
     cache = region.directory("cache")
-    record_usage(days, "training", region.id)
     for i, day in enumerate(days, 1):
+        audit.begin(day)
+        record_usage([day], "training", region.id)
         report(stage=f"{region.label} 자료 준비 · {day} ({i}/{len(days)})")
         forecast = inputs.load_average(drive, day)
         raw = inputs.load_day(drive, day, cache)
+        audit.inspect(raw, selected=forecast)
         data = replace(
             raw, initial=mock_network(raw.initial, raw.locations, region.centers)
         )
@@ -129,13 +131,14 @@ def _inputs(drive, days, report, region, inputs, store):
         report(cache_bytes=store.size, rss_bytes=process.memory_info().rss)
 
 
-def _prepare(drive, request, report, region, inputs, store):
+def _prepare(drive, request, report, region, inputs, store, audit):
     from ai_backend.rebalancing.evaluation.holdout import check_unused
 
     check_unused(request.days, region.id)
+    audit.policy([day.isoformat() for day in request.days], [request.seed])
     if request.model_id is None:
-        return _inputs(drive, request.days, report, region, inputs, store)
-    from ai_backend.rebalancing.evaluation.periods import check_model_period
+        return _inputs(drive, request.days, report, region, inputs, store, audit)
+    from ai_backend.rebalancing.evaluation.input_versions import check_feature_periods
     from ai_backend.rebalancing.evaluation.supervised import ModelCSource
 
     report(stage="모델 C와 월별 피처 판본 확인")
@@ -152,9 +155,13 @@ def _prepare(drive, request, report, region, inputs, store):
         )
         if source.metadata["model"] != request.model_id:
             raise ValueError("선택 후 모델 C가 변경되었습니다.")
-        check_model_period(source.metadata, request.first, "정책 학습")
-        selected = replace(inputs, load_average=lambda _, day: source(day))
-        return _inputs(drive, request.days, report, region, selected, store)
+        audit.model(source.metadata, request.first, "정책 학습")
+        check_feature_periods(source, request.days, request.purpose, label="학습일")
+        selected = replace(
+            inputs,
+            load_average=lambda _, day: source(day, require_current_manifest=True),
+        )
+        return _inputs(drive, request.days, report, region, selected, store, audit)
 
 
 def train_region(drive, request, report, stop):
@@ -171,6 +178,7 @@ def _train(drive, request, report, stop, store):
     from ai_backend.rebalancing.engine import CitizenResponse
     from ai_backend.rebalancing.engine.mileage import experiment_limits
     from ai_backend.rebalancing.evaluation.fleet import routed_engine
+    from ai_backend.rebalancing.evaluation.preflight import Preflight
     from ai_backend.rebalancing.gym_env import RebalancingEnv
     from ai_backend.rebalancing.joint_policy import ActionSpace
     from ai_backend.rebalancing.mileage_training import (
@@ -190,6 +198,7 @@ def _train(drive, request, report, stop, store):
         f"model-c:{request.model_id}" if request.model_id else inputs.average_version,
         region.mapping_version,
         region.id,
+        purpose=request.purpose,
     )
     settings = PPOSettings()
     if request.completed:
@@ -212,7 +221,8 @@ def _train(drive, request, report, stop, store):
     report(stage="학습 장치 확인")
     device = resolve_device(request.device)
     report(device_label=device_label(device))
-    _prepare(drive, request, report, region, inputs, store)
+    with Preflight(region, days, "training", request.purpose, request.run_id) as audit:
+        _prepare(drive, request, report, region, inputs, store, audit)
     layout = store.layout
     process = psutil.Process()
     started = None

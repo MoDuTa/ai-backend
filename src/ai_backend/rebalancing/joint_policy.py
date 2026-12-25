@@ -18,8 +18,14 @@ class ActionSpace(StrEnum):
     JOINT = "F"
 
     @property
+    def table(self) -> tuple[StationAction, ...]:
+        """복원 시 판본을 대조하는 번호표와 실제 행동 해독 순서를 공유한다."""
+        trucks = INTERVENTIONS if self is ActionSpace.JOINT else (None,)
+        return tuple(StationAction(m, t) for m in MILEAGE for t in trucks)
+
+    @property
     def width(self) -> int:
-        return 9 if self is ActionSpace.JOINT else 3
+        return len(MILEAGE) * (len(INTERVENTIONS) if self is ActionSpace.JOINT else 1)
 
     def masks(self, city: CityObservation) -> np.ndarray:
         """대여소 순서로 이어 붙인 3N 또는 9N개의 bool. 모든 행에서 0은 허용한다."""
@@ -72,14 +78,9 @@ class ActionSpace(StrEnum):
                 raise ValueError("선택할 수 없는 행동이 포함되어 있습니다.")
             values = np.where(blocked, 0, values)
         result = {}
+        table = self.table
         for i in np.flatnonzero(city.active):
-            value = int(values[i])
-            if self is ActionSpace.JOINT:
-                mileage, truck = divmod(value, 3)
-                action = StationAction(MILEAGE[mileage], INTERVENTIONS[truck])
-            else:
-                action = StationAction(MILEAGE[value])
-            result[city.layout.station_ids[i]] = action
+            result[city.layout.station_ids[i]] = table[int(values[i])]
         return result, count
 
 

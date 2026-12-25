@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
@@ -267,6 +268,110 @@ def test_changed_training_inputs_rejected(run):
     ):
         with pytest.raises(ValueError):
             train_mileage(environment(), resume=True, **{**args, **change})
+
+
+def test_purpose_is_explicit_for_inference_resume_and_catalog(run):
+    from ai_backend.ui.rl_runs import read_latest
+
+    main = replace(run, purpose="main")
+    train_mileage(environment(), checkpoint=main, steps=3, settings=SETTINGS)
+    assert read_latest(ROOT.resolve()).spec["purpose"] == "main"
+    assert not load_policy(run.run_id, purpose="main").training
+    with pytest.raises(ValueError, match="용도"):
+        load_policy(run.run_id)
+    with pytest.raises(ValueError, match="용도"):
+        train_mileage(
+            environment(), checkpoint=run, resume=True, steps=6, settings=SETTINGS
+        )
+    train_mileage(
+        environment(), checkpoint=main, resume=True, steps=6, settings=SETTINGS
+    )
+    with pytest.raises(ValueError, match="용도"):
+        replace(run, purpose="unknown")
+
+
+def test_same_width_reordered_actions_and_stale_versions_block_loading(
+    run, monkeypatch
+):
+    from ai_backend.rebalancing import joint_policy, version
+    from ai_backend.ui.rl_runs import read_latest
+
+    train_joint(
+        environment(ActionSpace.JOINT), checkpoint=run, steps=3, settings=SETTINGS
+    )
+    saved = read_latest(ROOT.resolve())
+    contract = saved.spec["execution"]
+    assert contract["truck_intervention_options"] == [0, 50, 100]
+    assert contract["mileage_amount_options"] == ["none", "rental_100", "return_100"]
+    assert len(contract["predictor_sha256"]) == 64
+    with monkeypatch.context() as patch:
+        pay = joint_policy.MILEAGE
+        patch.setattr(joint_policy, "MILEAGE", (pay[0], pay[2], pay[1]))
+        assert ActionSpace.JOINT.width == 9
+        with pytest.raises(ValueError, match="번호표"):
+            load_policy(run.run_id)
+        with pytest.raises(ValueError, match="번호표"):
+            read_latest(ROOT.resolve())
+        with pytest.raises(ValueError, match="번호표"):
+            train_joint(
+                environment(ActionSpace.JOINT),
+                checkpoint=run,
+                steps=6,
+                settings=SETTINGS,
+                resume=True,
+            )
+    for key in (
+        "ENVIRONMENT_VERSION",
+        "NORMALIZATION_VERSION",
+        "MASK_VERSION",
+        "OBSERVATION_VERSION",
+        "REWARD_VERSION",
+        "ACTION_VERSION",
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(version, key, "changed")
+            with pytest.raises(ValueError, match="판본"):
+                load_policy(run.run_id)
+
+
+def test_unversioned_checkpoint_is_rejected_before_tensor_load(run, monkeypatch):
+    from ai_backend.ui.rl_runs import read_latest
+
+    train_mileage(environment(), checkpoint=run, steps=3, settings=SETTINGS)
+    folder = ROOT / "step-000000003"
+    record = json.loads((folder / "manifest.json").read_bytes())
+    assert record["spec"]["execution"]["truck_intervention_options"] == [None]
+    record["schema"] = 1
+    del record["spec"]["execution"], record["spec"]["purpose"]
+    raw = json.dumps(record).encode()
+    (folder / "manifest.json").write_bytes(raw)
+    (folder / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")
+    monkeypatch.setattr(
+        torch, "load", lambda *a, **kw: pytest.fail("구판 텐서 역직렬화")
+    )
+    with pytest.raises(ValueError, match="판본"):
+        load_policy(run.run_id)
+    with pytest.raises(ValueError, match="판본"):
+        read_latest(ROOT.resolve())
+    with pytest.raises(ValueError, match="판본"):
+        train_mileage(
+            environment(), checkpoint=run, resume=True, steps=6, settings=SETTINGS
+        )
+
+
+def test_model_c_hash_must_match_every_training_day(run, monkeypatch):
+    env = environment()
+    inputs = env.training_inputs()
+    model = "model-" + "a" * 64
+    run = replace(run, predictor_version=f"model-c:{model}")
+    monkeypatch.setattr(env, "training_inputs", lambda: inputs)
+    for row in inputs["days"].values():
+        row["forecast_model"] = model
+    spec = run.prepare(env, SETTINGS, 42, False)
+    assert spec["execution"]["predictor_sha256"] == "a" * 64
+    inputs["days"][str(DAY)]["forecast_model"] = "model-" + "b" * 64
+    with pytest.raises(ValueError, match="예측기 해시"):
+        run.prepare(env, SETTINGS, 42, False)
 
 
 @pytest.mark.parametrize(
