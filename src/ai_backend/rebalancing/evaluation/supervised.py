@@ -196,12 +196,12 @@ class ModelCSource:
         self.months = {}
         self.frozen_manifests: dict[str, bytes] | None = None
 
-    def __call__(self, day, *, allow_recovery=False):
+    def __call__(self, day, *, allow_recovery=False, require_current_manifest=False):
         month = day.strftime("%Y-%m")
         if month != self.month:
             source = self.source / month
             metadata = source / "manifest.json"
-            # 일괄 검증은 판본 대조에 사용한 명세를 그대로 사용한다.
+            # 사전 검사에서 고정한 명세를 실제 추론에도 사용한다.
             frozen = self.frozen_manifests
             manifest = json.loads(
                 frozen[month] if frozen is not None else metadata.read_bytes()
@@ -212,7 +212,11 @@ class ModelCSource:
             # 교체 중 검사가 실패하면 이전 월도 다음 호출에서 다시 복사한다.
             self.month = None
             copyfile(source / "features.parquet", self.features)
-            if frozen is None and manifest != json.loads(metadata.read_bytes()):
+            # 일괄 검증은 피처 파일 해시를 대조한다. 하루 검증과 학습은
+            # 고정한 명세와 복사한 피처의 판본이 어긋나지 않도록 재확인한다.
+            if (frozen is None or require_current_manifest) and manifest != json.loads(
+                metadata.read_bytes()
+            ):
                 raise ValueError("복사 중 월별 피처의 명세가 변경되었습니다.")
             feature_hash = checked_feature_digest(self.features, self, manifest)
             identity = {"dataset_id": manifest["dataset_id"], "sha256": feature_hash}

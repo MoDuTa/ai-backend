@@ -41,14 +41,22 @@ def freeze_inputs(drive: Path, datasets: Path, source, days) -> dict:
 
 
 def check_feature_periods(source, days, purpose, *, label):
-    """사용 기록 전에 고정한 명세만 검사하고 당일 운행과 재고는 읽지 않는다."""
+    """고정한 월별 명세로 시각 근거를 확인한다. 예측값·운행·재고는 읽지 않는다."""
+    frozen = source.frozen_manifests
+    if frozen is None:
+        frozen = {
+            month: (source.source / month / "manifest.json").read_bytes()
+            for month in sorted({day.strftime("%Y-%m") for day in days})
+        }
     manifests = {}
     missing = {}
     for day in sorted(days):
         month = day.strftime("%Y-%m")
         if month not in manifests:
-            manifest = json.loads(source.frozen_manifests[month])
+            manifest = json.loads(frozen[month])
             source.region.check(manifest)
+            if manifest["month"] != month or manifest.get("max_minutes") != 120:
+                raise ValueError(f"{month}의 120분 피처 명세를 확인하세요.")
             manifests[month] = manifest
         try:
             period = feature_period(manifests[month], day, source.columns)
@@ -61,6 +69,7 @@ def check_feature_periods(source, days, purpose, *, label):
         raise InsufficientInput(
             f"{label} 피처 근거 부족 · " + " / ".join(missing.values()), days=missing
         )
+    source.frozen_manifests = frozen
     return list(missing.values())
 
 

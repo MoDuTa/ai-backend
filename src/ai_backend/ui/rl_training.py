@@ -138,6 +138,7 @@ def _prepare(drive, request, report, region, inputs, store, audit):
     audit.policy([day.isoformat() for day in request.days], [request.seed])
     if request.model_id is None:
         return _inputs(drive, request.days, report, region, inputs, store, audit)
+    from ai_backend.rebalancing.evaluation.input_versions import check_feature_periods
     from ai_backend.rebalancing.evaluation.supervised import ModelCSource
 
     report(stage="모델 C와 월별 피처 판본 확인")
@@ -155,7 +156,11 @@ def _prepare(drive, request, report, region, inputs, store, audit):
         if source.metadata["model"] != request.model_id:
             raise ValueError("선택 후 모델 C가 변경되었습니다.")
         audit.model(source.metadata, request.first, "정책 학습")
-        selected = replace(inputs, load_average=lambda _, day: source(day))
+        check_feature_periods(source, request.days, request.purpose, label="학습일")
+        selected = replace(
+            inputs,
+            load_average=lambda _, day: source(day, require_current_manifest=True),
+        )
         return _inputs(drive, request.days, report, region, selected, store, audit)
 
 
