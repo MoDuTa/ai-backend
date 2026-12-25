@@ -72,7 +72,9 @@ E·F는 과거 평균으로 2025-02-12 하루를 반복 학습한 1,440단계 �
 
 기준은 `develop`의 `e577c0a3`과 분기한 `feat/rl-environment-simulator`다. 2026-12-22 KST, Windows 노트북 i5-1240P(논리 16개), RAM 16GB, Python 3.13.18, PyTorch CPU, OR-Tools 9.15.6755에서 실행했다. **7500F·32GB·RTX 4070은 재측정 대상**이다. 아래 수치는 정책 성능이나 학습 수렴을 평가하지 않는다.
 
-**결론** · 실제 모델 C의 저장 예측을 사용한 F의 144단계 실행은 환경과 행동 선택 약 45.25초, PPO 갱신 약 13.27초로 합계 58.52초였다. 초기 5~10초 목표를 넘었다. 먼저 20,736단계에서 학습 추이와 적용률을 확인하고 10만 단계로 확대한다. 50만 단계는 조건당 한 번에도 2~3일이 걸릴 수 있다.
+**결론** · 실제 모델 C의 저장 예측을 사용한 F의 144단계 실행은 환경과 행동 선택 약 45.25초, PPO 갱신 약 13.27초로 합계 58.52초였다. 초기 5~10초 목표를 넘었다. 당시에는 20,736단계에서 학습 추이와 적용률을 확인한 뒤 10만 단계로 늘리는 방안을 제안했다. 50만 단계는 조건당 한 번에 2~3일로 추산했다.
+
+**현재 확대 기준** · [학습 가능성 판정](../plan.md#학습-가능성-판정)에 따라 288 → 1,440 → 5,184단계에서 점검한다. 5,184단계에서 마일리지 지급과 트럭 개입 양쪽의 행동 변화와 효과가 확인되고 실행 시간이 충분할 때만 누적 10,368 → 20,736단계로 늘린다. 신호가 없으면 확대를 중단하고 원인을 진단한다.
 
 ### 정각 재고와 긴급 후보
 
@@ -215,19 +217,47 @@ P24의 예비 측정이다. 첫 전체 계획의 6개 센터 중 후보가 가�
 
 ### 재현
 
-실행 순서는 P08 정각 분석 → BM01·02·03과 OR01~07 → BM04·06·07·08이다. BM05는 연결될 때까지 건너뛴다. 초기 실행과 반복을 분리한 `3d4ff9d0` 측정 도구를 사용한다. 토요일·강수일 등 다른 날짜를 측정할 때는 `--day`와 출력 폴더를 함께 바꾼다. 비교 전 `inputs`의 기준판·초기 대여소 수·운행 수·누락 월, `model_input_sha256`과 시드를 대조한다. 실행일이 다른 시나리오는 하나의 속도 비교로 묶지 않는다.
+실행 순서는 P08 정각 분석 → BM01·02·03과 OR01~07 → BM04·06·07·08이다. BM05는 연결될 때까지 건너뛴다. 토요일·강수일 등 다른 날짜를 측정할 때는 `--day`와 출력 폴더를 함께 바꾼다. 비교 전 `inputs`의 기준판·초기 대여소 수·운행 수·누락 월, `model_input_sha256`과 시드를 대조한다. 실행일이 다른 시나리오는 하나의 속도 비교로 묶지 않는다.
 
-프로젝트 루트 PowerShell에서 실행한다. `$drive`에는 서울 원본·정제 자료를 읽을 수 있는 bike-ai 루트, `$model`에는 해당 PC에 내려받은 120분 모델 폴더를 지정한다. 같은 조합의 월별 피처가 `data/training_sets`에 있어야 한다. 다른 위치는 `--datasets`로 지정한다. 월별 분석은 **해당 월 전체를 개발용으로 기록**한다. 독립 시험 예약일을 넣지 않는다.
+측정 당시 커밋은 `3d4ff9d0`이다. 현재 브랜치에는 측정 스크립트가 없다. 아래 절차는 원본 커밋이 로컬에 있으면 그 판본을 사용하고, 없으면 [GitHub에 올라온 판본](https://github.com/MoDuTa/ai-backend/commit/459ce4761908edf5da2ed94f20ef0f96669247e6)을 별도 작업 트리에 준비한다. 두 판본의 측정 스크립트 3개는 동일하지만 모델 C 입력 처리 코드가 다르다. `459ce476`으로 측정한 결과에는 해당 커밋을 기록하고 기존 수치와 구분한다.
+
+저장소 루트에서 PowerShell로 실행한다. 모델과 학습셋은 기존 폴더의 절대 경로를 사용한다. 새 작업 트리에는 Git에서 제외한 로컬 데이터가 복사되지 않는다.
 
 ```powershell
-$drive = Read-Host 'bike-ai 경로'
-$model = 'data/models/model_c/run-20261218-135932-cfbfb477'
+$original = '3d4ff9d080edc9837cbc8d717fdf7542704a816b'
+$published = '459ce4761908edf5da2ed94f20ef0f96669247e6'
+$bench = Join-Path (Split-Path -Parent $PWD.Path) 'ai-benchmark-seoul'
+if (Test-Path -LiteralPath $bench) { throw '새 작업 트리 경로를 지정하세요.' }
+$revision = $original
+git cat-file -e "$original^{commit}" 2>$null
+if ($LASTEXITCODE -ne 0) {
+    $revision = $published
+    git fetch --no-tags origin $revision
+    if ($LASTEXITCODE -ne 0) { throw '측정 판본을 가져오지 못했습니다.' }
+}
+git worktree add --detach "$bench" $revision
+if ($LASTEXITCODE -ne 0) { throw '측정용 작업 트리 생성 실패' }
+Set-Location -LiteralPath $bench -ErrorAction Stop
+git rev-parse HEAD
+foreach ($file in 'benchmark_rl.py', 'benchmark_rl_extra.py', 'benchmark_rl_stock.py') {
+    if (-not (Test-Path -LiteralPath "scripts/$file" -PathType Leaf)) {
+        throw "측정 도구 누락 $file"
+    }
+}
+```
+
+이어서 **같은 작업 트리**에서 실행한다. `$drive`는 서울 원본·정제 자료가 있는 bike-ai 루트, `$model`은 해당 PC에 저장한 120분 모델 폴더, `$datasets`는 같은 조합의 월별 피처가 있는 학습셋 루트다. 월별 분석은 **해당 월 전체를 개발용으로 기록**한다. 독립 시험 예약일을 넣지 않는다.
+
+```powershell
+$drive = (Resolve-Path -LiteralPath (Read-Host 'bike-ai 절대 경로') -ErrorAction Stop).Path
+$model = (Resolve-Path -LiteralPath (Read-Host '120분 모델 폴더 절대 경로') -ErrorAction Stop).Path
+$datasets = (Resolve-Path -LiteralPath (Read-Host '학습셋 루트 절대 경로') -ErrorAction Stop).Path
 $out = 'data/rl_bench_09/' + (Get-Date -Format 'yyyyMMdd-HHmmss')
 $env:OMP_NUM_THREADS = '2'
 $env:OPENBLAS_NUM_THREADS = '1'
 uv run --locked --group rl python scripts/benchmark_rl_stock.py --drive "$drive" --month 2025-07 --out "$out/stock"
 uv run --locked --group rl python scripts/benchmark_rl.py --drive "$drive" --day 2025-07-02 --modes 01 02 03 or --out "$out/base"
-uv run --locked --group rl python scripts/benchmark_rl.py --drive "$drive" --day 2025-07-02 --modes 04 06 07 08 --model "$model" --out "$out/model"
+uv run --locked --group rl python scripts/benchmark_rl.py --drive "$drive" --day 2025-07-02 --modes 04 06 07 08 --model "$model" --datasets "$datasets" --out "$out/model"
 ```
 
 - GPU 대조는 마지막 명령에서 `--group rl-cuda`, `--modes 08 --device cuda`와 새 출력 폴더를 사용한다. 두 의존성 그룹을 동시에 지정하지 않는다. CUDA 경로는 미검증이다. 장치 동기화와 사용률 표본 비용이 포함되며 GPU 메모리는 Torch 할당 최고치다. 장치 전체 사용률 조회가 지원되지 않으면 미측정으로 둔다. CUDA 개별 함수 시간에는 비동기 실행 오차가 있다.

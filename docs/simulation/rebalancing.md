@@ -868,7 +868,13 @@ print(report["citizens"], report["balance_error"])
 
 ### 마일리지 승인과 한도
 
-서울 학습과 하루 검증은 `experiment_limits`로 도시 일 예산 30,000P를 기본 적용합니다. 전액 승인으로 개인·도시 잔액을 제안 시점에도 확인합니다. `benchmark --compare-policies`는 `--budget`으로 변경할 수 있고, 일괄 검증에는 `--budget`을 반드시 전달합니다. 아래 표는 공통 엔진을 직접 생성할 때의 기본값입니다.
+서울의 도시 일 예산은 엔진을 생성할 때 전달한 `mileage_limits`에 따라 달라집니다.
+
+- [모델 E 학습 예제](../models/reinforcement.md#모델-e-학습)의 `build`는 한도를 전달하지 않아 `MileageLimits.city_daily=None`입니다. 이 예제에는 도시 일 예산 제한이 없습니다.
+- 학습 화면은 입력한 예산을 `experiment_limits(request.budget)`으로 적용합니다. `benchmark --compare-policies`의 기본값은 30,000P이며 `--budget`으로 바꿀 수 있습니다. 일괄 검증에는 `--budget`을 반드시 전달합니다.
+- 같은 30,000P 조건을 직접 구성하려면 학습과 검증 양쪽의 엔진 생성 시 `mileage_limits=experiment_limits(30_000)`을 전달합니다. 이 설정에서는 제안 시점에 개인·도시 잔액으로 전액을 지급할 수 있는지 확인합니다.
+
+아래 표는 공통 엔진을 직접 생성할 때의 기본값입니다.
 
 일 예산이 100P 미만으로 남으면 E는 미지급, F는 기존 제약 안에서 미지급과 트럭 개입률만 선택합니다. 원장에 예산을 주지 않으면 도시 한도는 적용하지 않습니다. 부분 승인 실험은 잔액이 1P 이상일 때 제안할 수 있습니다. 하루 보고서의 `mileage.budget`에서 시작·종료 잔액(P), 소진율, 최초로 도시 잔액이 부족해진 시각(KST)을 확인합니다. 0P일 때 소진율은 계산하지 않습니다. Gymnasium의 `info["budget_remaining"]`은 직전 구간 마감 잔액(P)입니다.
 
