@@ -203,12 +203,21 @@ def _train(drive, request, report, stop, store):
     report(device_label=device_label(device))
     report(stage="공유 날짜표와 학습일 확인")
     split = verify_registered_split(drive, region.id, request.split_version)
+    identity = split.identity()
+    if request.split_id is not None and request.split_id != identity["split_id"]:
+        raise ValueError("선택 후 공유 날짜표가 바뀌었습니다. 날짜표를 새로고침하세요.")
     split.require_training_days(days)
     if saved:
-        check_resume_dates(saved.spec, split.identity(), days)
+        check_resume_dates(saved.spec, identity, days)
         if saved.request(
             request.steps, models_dir=request.models_dir, device=request.device
-        ) != replace(request, first=days[0], last=days[-1], selected_days=days):
+        ) != replace(
+            request,
+            first=days[0],
+            last=days[-1],
+            selected_days=days,
+            split_id=identity["split_id"],
+        ):
             raise ValueError(
                 "저장 단계의 학습 조건이 바뀌었습니다. 목록을 새로고침하세요."
             )

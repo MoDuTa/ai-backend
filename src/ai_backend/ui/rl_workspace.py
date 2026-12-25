@@ -1,11 +1,12 @@
 """지역별 정책 학습과 로컬 체크포인트 조회. 지도 재생과 독립적으로 동작한다."""
 
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
 from nicegui import run, ui
 
+from ai_backend.rebalancing.date_split import DateRole
 from ai_backend.rebalancing.engine.mileage import DEFAULT_MONTHLY_BUDGET
 from ai_backend.rebalancing.regions import SEOUL, get_region, supported
 
@@ -18,6 +19,7 @@ from .experiment_settings import (
     purpose_field,
     response_field,
 )
+from .rl_calendar import LearningCalendar
 from .rl_runs import RunRequest, SavedRun, list_runs, prediction_models
 from .rl_training import INSTALL, available
 from .training_job import JOB_BUSY_MESSAGE
@@ -99,6 +101,13 @@ def _details(saved: SavedRun):
             ("정책 SHA-256", saved.checksum),
         ):
             ui.label(f"{key} · {value}").classes("text-xs break-all")
+        if split := spec.get("date_split"):
+            ui.label(
+                f"날짜표 {split['version']} · 실제 학습일 {len(saved.days):,}일"
+            ).classes("text-xs")
+            ui.label(f"날짜표 SHA-256 · {split['split_id']}").classes(
+                "text-xs break-all"
+            )
 
 
 def rl_workspace(
@@ -162,11 +171,12 @@ def rl_workspace(
                 run_id = f"{region}-{policy.value}-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
                 if not predictor.value:
                     raise ValueError("예측기를 선택하세요.")
+                split, rows = dates.selection()
                 request = RunRequest(
                     run_id,
                     policy.value,
-                    date.fromisoformat(first.value or ""),
-                    date.fromisoformat(last.value or ""),
+                    rows[0].day,
+                    rows[-1].day,
                     _integer(seed.value),
                     _integer(steps.value),
                     region=region,
@@ -177,6 +187,11 @@ def rl_workspace(
                     experiment=panel.read(),
                     device=device.value,
                     purpose=purpose.value,
+                    split_version=split.version,
+                    selected_days=tuple(
+                        row.day for row in rows if row.role == DateRole.TRAIN
+                    ),
+                    split_id=split.identity()["split_id"],
                 )
         except (ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
@@ -234,7 +249,8 @@ def rl_workspace(
             field.set_enabled(not running)
         predictor.set_enabled(not running)
         load_models.set_enabled(not running)
-        start.set_enabled(enabled)
+        dates.set_enabled(not running)
+        start.set_enabled(enabled and dates.can_train)
         resume.set_enabled(
             enabled and picker.value in runs and runs[picker.value].budget is not None
         )
@@ -248,7 +264,11 @@ def rl_workspace(
             message = (
                 JOB_BUSY_MESSAGE
                 if slot.occupied
-                else "시작일부터 종료일까지 공유 날짜표의 학습일만 선택할 수 있습니다."
+                else (
+                    "선택한 월에서 학습일만 사용합니다."
+                    if dates.can_train
+                    else "공유 날짜표에서 학습일이 있는 월을 선택하세요."
+                )
             )
         hint.set_text(message)
 
@@ -276,6 +296,8 @@ def rl_workspace(
         current = revision
         region = get_region_id()
         if not supported(region):
+            await dates.refresh()
+            controls()
             return
         area = get_region(region)
         if displayed_region != region:
@@ -283,14 +305,11 @@ def rl_workspace(
                 drafts[displayed_region] = tuple(field.value for field in fields)
             displayed_region = region
             predictor.set_options({"average": "과거 평균"}, value="average")
-            day = "2026-05-04" if area.mileage_only else "2025-02-12"
             values = drafts.get(
                 region,
                 (
                     "E",
                     "development",
-                    day,
-                    day,
                     42,
                     288,
                     DEFAULT_MONTHLY_BUDGET,
@@ -330,6 +349,7 @@ def rl_workspace(
             for field in (active, missing, reward, mean):
                 field.set_text("—")
         badge.set_text(f"{area.label} 전역")
+        await dates.refresh()
         try:
             result = await run.io_bound(list_runs, region)
             if result is None:
@@ -364,9 +384,10 @@ def rl_workspace(
         nonlocal last_status, last_saved
         if not visible():
             return
-        if displayed_region is not None and displayed_region != get_region_id():
+        if displayed_region != get_region_id():
             await refresh()
             return
+        await dates.refresh()
         status = local_status()
         if status is None or status is last_status:
             controls()
@@ -381,7 +402,7 @@ def rl_workspace(
             else f"선택한 장치 · {DEVICE_OPTIONS[request.device]}"
         )
         caption.set_text(
-            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  시드 {request.seed}  ·  월 예산 {request.budget:,}P"
+            f"{POLICIES[request.policy]}  ·  {request.first} ~ {request.last}  ·  학습 {len(request.days):,}일  ·  시드 {request.seed}  ·  월 예산 {request.budget:,}P"
         )
         progress.set_value(status.collected / request.steps)
         count.set_text(
@@ -433,13 +454,8 @@ def rl_workspace(
                 policy_hint = ui.label().classes("subtle")
                 assumptions = ui.label().classes("text-amber-900 font-semibold")
                 purpose = purpose_field().classes("w-full")
+                dates = LearningCalendar(get_drive, get_region_id)
                 with ui.element("div").classes("period-form"):
-                    first = ui.input("학습 시작일", value="2025-02-12").props(
-                        "type=date outlined dense"
-                    )
-                    last = ui.input("학습 종료일", value="2025-02-12").props(
-                        "type=date outlined dense"
-                    )
                     seed = ui.number("난수 시드", value=42, min=0, step=1).props(
                         "outlined dense"
                     )
@@ -471,8 +487,6 @@ def rl_workspace(
                 fields = (
                     policy,
                     purpose,
-                    first,
-                    last,
                     seed,
                     steps,
                     budget,
@@ -562,6 +576,7 @@ def rl_workspace(
             shown_attempt = None
             job_panel = ui.column().classes("w-full gap-2")
             job_panel.set_visibility(False)
+    dates.on_change = controls
     controls()
     ui.timer(0.6, sync)
     return refresh

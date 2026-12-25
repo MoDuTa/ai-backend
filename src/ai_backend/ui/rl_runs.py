@@ -38,10 +38,15 @@ class RunRequest:
     purpose: str = DEVELOPMENT
     split_version: str = "v001"
     selected_days: tuple[date, ...] | None = None
+    split_id: str | None = None
 
     def __post_init__(self):
         check_purpose(self.purpose)
         check_split_version(self.split_version)
+        if self.split_id is not None and not re.fullmatch(
+            r"[0-9a-f]{64}", self.split_id
+        ):
+            raise ValueError("날짜표 내용 식별자를 확인하세요.")
         if self.device not in DEVICES:
             raise ValueError("학습 장치를 확인하세요.")
         area = get_region(self.region)
@@ -171,6 +176,7 @@ class SavedRun:
             purpose=self.spec["purpose"],
             split_version=split.get("version"),
             selected_days=days,
+            split_id=split.get("split_id"),
         )
 
     def reward(self, update):

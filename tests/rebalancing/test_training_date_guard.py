@@ -102,3 +102,17 @@ def test_resume_request_preserves_a_gap_for_the_validation_week():
     assert request.days == (first, last)
     assert request.split_version == split.version
     split.require_training_days(request.days)
+
+
+def test_training_rejects_preview_from_a_different_split(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    split = load_registered_split("seoul")
+    date_split_sharing.publish_date_split(tmp_path, split)
+    day = split.dates(DateRole.TRAIN)[0]
+    request = RunRequest("preview", "E", day, day, 42, 2, split_id="0" * 64)
+    monkeypatch.setattr(
+        rl_training, "_prepare", lambda *args: pytest.fail("정책 학습 입력을 읽음")
+    )
+    with pytest.raises(ValueError, match="선택 후 공유 날짜표가 바뀌었습니다"):
+        rl_training.train_region(tmp_path, request, lambda **kw: None, Event())
