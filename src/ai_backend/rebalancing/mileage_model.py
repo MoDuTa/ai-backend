@@ -8,16 +8,16 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
+from .city_value import CITY_COLUMNS, CITY_MASKS, CITY_VALID_IF
 from .contracts import PolicyInput, StationAction
 from .joint_policy import ActionSpace
 from .observations import (
     CENTER_COLUMNS,
-    RECENT_VALID,
-    RECENT_VALUES,
     STATION_COLUMNS,
     CityObservation,
     SlotLayout,
     encode_observation,
+    state_schema,
 )
 
 WIDTH = len(STATION_COLUMNS) + len(CENTER_COLUMNS)
@@ -30,6 +30,7 @@ class ActiveRows:
     features: Tensor
     centers: Tensor
     allowed: Tensor
+    city_stats: Tensor
 
     @classmethod
     def from_city(
@@ -47,6 +48,7 @@ class ActiveRows:
                 device=device, dtype=torch.long
             ),
             torch.from_numpy(mask[active]).to(device),
+            torch.tensor(city.city_stats, device=device),
         )
 
 
@@ -55,35 +57,120 @@ class StationPolicy(nn.Module):
 
     space: ActionSpace
 
-    def __init__(self, layout: SlotLayout, holidays: Collection[date] = ()):
+    def __init__(
+        self,
+        layout: SlotLayout,
+        holidays: Collection[date] = (),
+        *,
+        state_width: int = WIDTH,
+    ):
         super().__init__()
         self.layout = layout
+        self.width = state_width
+        self.columns, self.transforms, validity = state_schema(state_width)
         self.holidays = frozenset(holidays)
         # 학습일에서 얻은 통계를 추론 때도 같은 가중치와 함께 사용한다.
-        self.register_buffer("mean", torch.zeros(WIDTH))
-        self.register_buffer("scale", torch.ones(WIDTH))
+        self.register_buffer("mean", torch.zeros(self.width))
+        self.register_buffer("scale", torch.ones(self.width))
         self.register_buffer("reward_scale", torch.ones(()))
-        self.encoder = nn.Sequential(nn.Linear(WIDTH, 128), nn.Tanh())
+        self.register_buffer("valid_count", torch.zeros(self.width, dtype=torch.long))
+        # 열 계약에서 다시 만드는 색인이다. 체크포인트의 가중치로 덮어쓰지 않는다.
+        self.register_buffer(
+            "_valid_index",
+            torch.tensor([self.columns.index(c) for c in validity]),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_log",
+            torch.tensor([t == "log1p_z" for t in self.transforms]),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_raw",
+            torch.tensor([t == "raw" for t in self.transforms]),
+            persistent=False,
+        )
+        self.encoder = nn.Sequential(nn.Linear(self.width, 128), nn.Tanh())
         self.actor = nn.Sequential(
             nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, self.space.width)
         )
+        # 도시 통계는 지점 수와 무관하게 시각당 한 번 정규화한다. Actor에는 연결하지 않는다.
+        size = len(CITY_COLUMNS)
+        self.register_buffer("city_mean", torch.zeros(size))
+        self.register_buffer("city_scale", torch.ones(size))
+        self.register_buffer("city_count", torch.zeros(size, dtype=torch.long))
+        self.register_buffer(
+            "_city_valid_index",
+            torch.tensor(
+                [
+                    CITY_COLUMNS.index(CITY_VALID_IF[name])
+                    if name in CITY_VALID_IF
+                    else size
+                    for name in CITY_COLUMNS
+                ]
+            ),
+            persistent=False,
+        )
+        self.register_buffer(
+            "_city_masks",
+            torch.tensor([CITY_COLUMNS.index(c) for c in CITY_MASKS]),
+            persistent=False,
+        )
         self.critic = nn.Sequential(
-            nn.Linear(WIDTH, 128),
+            nn.Linear(self.width + size + len(CITY_MASKS), 128),
             nn.Tanh(),
             nn.Linear(128, 128),
             nn.Tanh(),
             nn.Linear(128, 1),
         )
 
+    def normalization_buffers(self) -> dict[str, Tensor]:
+        """복원과 반복 측정에 똑같은 지점·도시·보상 통계를 사용한다."""
+        return {
+            name: getattr(self, name)
+            for name in (
+                "mean",
+                "scale",
+                "reward_scale",
+                "valid_count",
+                "city_mean",
+                "city_scale",
+                "city_count",
+            )
+        }
+
+    def check_training_coverage(self) -> None:
+        """학습 표본이 없는 열을 임의 통계로 본 실험에 배포하지 않는다."""
+        if self.width == 77:
+            missing = [
+                name
+                for name, count in zip(
+                    self.columns, self.valid_count.tolist(), strict=True
+                )
+                if not count
+            ]
+            if missing:
+                raise ValueError(
+                    "77열 본 학습에서 유효 표본이 없는 열입니다. 입력 보완 또는 새 관측 판본이 필요합니다: "
+                    + ", ".join(missing)
+                )
+
     def active_rows(self, city: CityObservation) -> ActiveRows:
+        if city.width != self.width:
+            raise ValueError("관측 열과 정책 입력 판본이 다릅니다.")
         return ActiveRows.from_city(city, self.space, device=self.mean.device)
 
+    def transform(self, features: Tensor) -> tuple[Tensor, Tensor]:
+        """통계 산출과 추론에서 같은 열 순서로 Q 변환 및 유효성 판정을 수행한다."""
+        valid = features.index_select(-1, self._valid_index).bool()
+        # 부호가 있는 순재고에는 log1p를 적용하지 않는다.
+        quantities = torch.where(self._log, features, 0.0)
+        return torch.where(self._log, quantities.log1p(), features), valid
+
     def normalize(self, features: Tensor) -> Tensor:
-        normalized = ((features - self.mean) / self.scale).clamp(-10, 10)
-        # 평균이 양수여도 미관측은 중립값, 명시적 0건은 실적 분포에 따른 값이다.
-        normalized[..., RECENT_VALUES] *= features[..., RECENT_VALID]
-        normalized[..., RECENT_VALID] = features[..., RECENT_VALID]
-        return normalized
+        values, valid = self.transform(features)
+        normalized = torch.where(self._raw, values, (values - self.mean) / self.scale)
+        return normalized.masked_fill(~valid, 0.0)
 
     def _center_means(self, encoded: Tensor, centers: Tensor) -> tuple[Tensor, Tensor]:
         count = len(self.layout.center_ids)
@@ -94,6 +181,8 @@ class StationPolicy(nn.Module):
         return sums / sizes.clamp_min(1)[:, None], sizes > 0
 
     def log_probs(self, rows: ActiveRows) -> Tensor:
+        if not rows.allowed.any(dim=1).all():
+            raise ValueError("활성 대여소에 허용된 행동이 없습니다.")
         encoded = self.encoder(self.normalize(rows.features))
         # 지점마다 자신의 표현과 소속 센터의 활성 지점 평균을 함께 본다.
         means, _ = self._center_means(encoded, rows.centers)
@@ -103,17 +192,32 @@ class StationPolicy(nn.Module):
             raise ValueError("모델과 행동 마스크의 크기가 다릅니다.")
         return logits.masked_fill(~rows.allowed, -torch.inf).log_softmax(dim=1)
 
-    def value(self, features: Tensor, centers: Tensor | None = None) -> Tensor:
-        # 결측 행을 평균에 넣으면 같은 도시 상태도 패딩 수에 따라 값이 달라진다.
+    def city_valid(self, stats: Tensor) -> Tensor:
+        # 조건 없는 열은 끝에 붙인 상수 1을 참조한다.
+        return torch.cat((stats, stats.new_ones(1)))[self._city_valid_index] > 0
+
+    def value_input(self, rows: ActiveRows) -> Tensor:
+        """E와 F 모두 같은 도시 집계와 활성 지점 평균을 사용한다. 강제 선택 행도 포함한다."""
         pooled = (
-            self.normalize(features).mean(0)
-            if len(features)
-            else self.mean.new_zeros(WIDTH)
+            self.normalize(rows.features).mean(0)
+            if len(rows.features)
+            else self.mean.new_zeros(self.width)
         )
-        return self.critic(pooled).squeeze(-1)
+        stats = rows.city_stats
+        valid = self.city_valid(stats)
+        # 보정 전 연결 시험을 제외하고 학습 때 관측하지 못한 선택 통계는 사용하지 않는다.
+        valid = valid & ((self.city_count > 0) | (self.city_count[0] == 0))
+        normalized = (stats - self.city_mean) / self.city_scale
+        masks = (stats[self._city_masks] > 0).to(stats.dtype)
+        return torch.cat((pooled, normalized.masked_fill(~valid, 0.0), masks))
+
+    def value(self, rows: ActiveRows) -> Tensor:
+        return self.critic(self.value_input(rows)).squeeze(-1)
 
     @torch.no_grad()
     def predict(self, city: CityObservation) -> np.ndarray:
+        if city.width != self.width:
+            raise ValueError("관측 열과 정책 입력 판본이 다릅니다.")
         if city.layout != self.layout:
             raise ValueError("모델의 대여소·센터 슬롯이 다릅니다.")
         actions = np.zeros(len(city.active), dtype=np.int64)
@@ -127,7 +231,11 @@ class StationPolicy(nn.Module):
     def decide(self, observation: PolicyInput) -> dict[str, StationAction]:
         """표본 추출 없이 학습과 동일한 행동 제한으로 지점별 결정을 확정한다."""
         city = encode_observation(
-            observation, layout=self.layout, holidays=self.holidays, inference=True
+            observation,
+            layout=self.layout,
+            holidays=self.holidays,
+            inference=True,
+            state_width=self.width,
         )
         return self.space.decode(city, self.predict(city))
 
@@ -142,12 +250,3 @@ class JointModel(StationPolicy):
     """모델 F는 지급 5종과 트럭 개입률 3종의 조합을 학습한다."""
 
     space = ActionSpace.JOINT
-
-    def value(self, features: Tensor, centers: Tensor | None = None) -> Tensor:
-        # 센터별 평균 관측에 같은 가치망을 적용한다. 활성 지점이 없는 센터는 제외한다.
-        if not len(features):
-            return super().value(features, centers)
-        if centers is None:
-            raise ValueError("모델 F는 담당 센터 인덱스가 필요합니다.")
-        means, present = self._center_means(self.normalize(features), centers)
-        return self.critic(means[present]).mean()

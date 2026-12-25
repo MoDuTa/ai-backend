@@ -14,7 +14,7 @@ import torch
 
 from ai_backend.features.publish_directory import publish_directory
 
-from .gym_env import RebalancingEnv, policy_spec
+from .gym_env import DATE_SAMPLING, RebalancingEnv, policy_spec
 from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy
 from .observations import SlotLayout
@@ -26,6 +26,7 @@ from .version import (
     check_checkpoint,
     check_purpose,
     execution_version,
+    state_width_for,
 )
 from .version import code_hash as _code_hash
 
@@ -45,14 +46,14 @@ def _latest(root: Path) -> int:
 
 def _stats(model: StationPolicy) -> dict:
     return {
-        name: getattr(model, name).tolist()
-        for name in ("mean", "scale", "reward_scale")
+        name: value.tolist() for name, value in model.normalization_buffers().items()
     }
 
 
 def _observation(env: RebalancingEnv) -> str:
     h = sha256(env.current.joined().tobytes())
     h.update(env.current.center_index.tobytes())
+    h.update(env.current.city_stats.tobytes())
     h.update(env.action_masks().tobytes())
     return h.hexdigest()
 
@@ -99,8 +100,14 @@ def _read(
 
 def _restore_policy(model: StationPolicy, manifest: dict, state: dict) -> None:
     model.load_state_dict(state, strict=True)
-    if _stats(model) != manifest["normalization"] or not all(
-        torch.isfinite(value).all() for value in model.state_dict().values()
+    model.check_training_coverage()
+    if (
+        (model.scale <= 0).any()
+        or (model.valid_count < 0).any()
+        or (model.city_scale <= 0).any()
+        or (model.city_count < 0).any()
+        or _stats(model) != manifest["normalization"]
+        or not all(torch.isfinite(value).all() for value in model.state_dict().values())
     ):
         raise ValueError("정책의 표준화 통계 또는 가중치가 잘못되었습니다.")
 
@@ -143,11 +150,14 @@ def load_recorded_policy(
         env.check_policy(policy)
     layout = SlotLayout(tuple(policy["station_ids"]), tuple(policy["center_ids"]))
     space = ActionSpace(policy["policy"])
-    if policy_spec(layout, space) != policy:
+    width = state_width_for(spec["purpose"])
+    if policy_spec(layout, space, width) != policy:
         raise ValueError("저장된 관측 열 또는 행동 형식이 현재 정책과 다릅니다.")
     model_type = MileageModel if space is ActionSpace.MILEAGE else JointModel
     with torch.random.fork_rng(devices=[]):
-        model = model_type(layout, [date.fromisoformat(d) for d in spec["holidays"]])
+        model = model_type(
+            layout, [date.fromisoformat(d) for d in spec["holidays"]], state_width=width
+        )
     _restore_policy(model, manifest, state)
     return model.to(resolve_device(device)).eval(), manifest
 
@@ -170,6 +180,10 @@ class CheckpointRun:
     def prepare(self, env: RebalancingEnv, settings, seed: int, resume: bool) -> dict:
         if not resume and _latest(get_region(self.region).run_path(self.run_id)):
             raise FileExistsError("기존 실행입니다. 재개하거나 새 ID를 사용하세요.")
+        if env.state_width != state_width_for(self.purpose):
+            raise ValueError(
+                "체크포인트 용도와 관측 열이 다릅니다. 개발은 56열, 본 학습은 77열입니다."
+            )
         assumptions = get_region(self.region).assumptions
         spec = {
             **asdict(self),
@@ -181,6 +195,7 @@ class CheckpointRun:
             "torch": str(torch.__version__),
             "threads": torch.get_num_threads(),
             "seed": seed,
+            "date_sampling": DATE_SAMPLING,
             "ppo": asdict(settings),
             "policy": env.policy_spec(),
             "rewards": env.experiment.weights,
@@ -197,7 +212,7 @@ class CheckpointRun:
         root = get_region(self.region).run_path(self.run_id)
         root.mkdir(parents=True, exist_ok=True)
         steps = sum(r.steps for r in reports)
-        # 하루가 끝났으면 다음 날짜 추첨 직전, 아니면 진행 중인 날짜 추첨 직전으로 돌아간다.
+        # 하루 경계에서는 다음 날짜를 선택하고, 진행 중이면 기존 날짜와 행동을 재현한다.
         manifest = {
             "schema": CHECKPOINT_SCHEMA,
             "local_only": True,
@@ -208,9 +223,7 @@ class CheckpointRun:
             "device_label": device_label(model.mean.device.type),
             "normalization": _stats(model),
             "updates": [asdict(r) for r in reports],
-            "episode_rng": env.episode_rng
-            if prefix
-            else env.np_random.bit_generator.state,
+            "date_schedule": env.episode_schedule if prefix else env.date_schedule(),
             "observation_sha256": _observation(env) if prefix else None,
         }
         with TemporaryDirectory(dir=root, prefix=".pending-") as tmp:
@@ -263,7 +276,7 @@ class CheckpointRun:
         optimizer.load_state_dict(saved["optimizer"])
         rng.set_state(saved["rng"])
         prefix = list(saved["actions"].numpy())
-        env.np_random.bit_generator.state = manifest["episode_rng"]
+        env.restore_date_schedule(manifest.get("date_schedule"))
         if steps > manifest["steps"] or prefix:
             env.reset()
         if prefix:

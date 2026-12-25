@@ -183,6 +183,8 @@ class Fleet:
         actions: Mapping[str, StationAction],
         choices: list[CitizenChoice],
         opportunities: list[Opportunity],
+        *,
+        closing: bool = False,
     ) -> EventResult | None:
         before = self._moving_net() + interval.truck_change
         arrival = None
@@ -196,7 +198,7 @@ class Fleet:
                 and arrival is None
             ):
                 self.incoming += 1
-            if arrival is None:
+            if arrival is None and not closing:
                 choice = self.response.choose(
                     event,
                     kind,

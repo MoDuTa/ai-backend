@@ -17,6 +17,7 @@ from ai_backend.rebalancing.contracts import (
 from ai_backend.rebalancing.fieldops import Direction, TruckGoal, Visit, plan_work
 from ai_backend.rebalancing.fieldops.routing import (
     CAPACITY,
+    RoutingSettings,
     Truck,
     feasible_prefix,
     units,
@@ -65,10 +66,15 @@ def test_fieldops_handoff(case):
                 "previous", center, key, delivery, pickup, started=case["inProgress"]
             ),
         )
-    item = plan_work(decision, visits, goals=goals).by_center[center][0]
+    # 기존 Java 대조표는 거치율 100% 기준이다.
+    item = plan_work(decision, visits, goals=goals, emergency_percent=100).by_center[
+        center
+    ][0]
     depot = (37.5, 127.0)
     truck = Truck("T", center, depot, load, route=visits)
-    fleet = VehicleFleet([truck], {center: depot}, {key: depot})
+    fleet = VehicleFleet(
+        [truck], {center: depot}, {key: depot}, RoutingSettings(emergency_percent=100)
+    )
     fleet.dispatch(decision, goals=goals)
     assert fleet.reports[0].status == "ok"
     assert feasible_prefix(truck, truck.route) == truck.route

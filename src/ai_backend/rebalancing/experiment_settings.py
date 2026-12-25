@@ -11,9 +11,12 @@ from .engine.rewards import REWARD_WEIGHTS
 class Experiment:
     trucks_per_center: int = 1
     speed_kmh: float = 20
-    service_seconds: int = 30
+    service_seconds: int = 60
     failures: float = REWARD_WEIGHTS["failures"]
-    imbalance_minutes: float = REWARD_WEIGHTS["imbalance_minutes"]
+    abandonments: float = REWARD_WEIGHTS["abandonments"]
+    empty_minutes: float = REWARD_WEIGHTS["empty_minutes"]
+    excess_minutes: float = REWARD_WEIGHTS["excess_minutes"]
+    handling_minutes: float = REWARD_WEIGHTS["handling_minutes"]
     approved_points: float = REWARD_WEIGHTS["approved_points"]
     distance_km: float = REWARD_WEIGHTS["distance_km"]
     detour_minutes: float = REWARD_WEIGHTS["detour_minutes"]

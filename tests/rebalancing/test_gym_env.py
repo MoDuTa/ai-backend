@@ -93,8 +93,45 @@ def test_gymnasium_checker_and_reproducible_reset(space):
     again, other = env.reset(seed=12)
     np.testing.assert_array_equal(first, again)
     assert info == other
-    assert first.dtype == np.float32 and first.shape == (3, 42)
+    assert first.dtype == np.float32 and first.shape == (3, 56)
     assert env.action_space.nvec.tolist() == [space.width] * 3
+
+
+def test_date_permutation_exhausts_dates_and_restores_before_reshuffle():
+    third = SECOND + timedelta(days=1)
+
+    def build_third(day, seed):
+        if day == third:
+            return SimulationEngine(
+                replace(DAYS[SECOND], at=AT + timedelta(days=2)), []
+            )
+        return build(day, seed)
+
+    days = [third, FIRST, SECOND, FIRST]
+    env = RebalancingEnv(days, LAYOUT, build_third)
+    _, first = env.reset(seed=17)
+    env.reset(options={"day": FIRST})
+    assert env.date_schedule()["position"] == 1
+    _, second = env.reset()
+    _, third_info = env.reset()
+    assert {info["day"] for info in (first, second, third_info)} == {
+        day.isoformat() for day in set(days)
+    }
+    state = json.loads(json.dumps(env.date_schedule()))
+    state["position"] = True
+    with pytest.raises(ValueError, match="읽기 위치"):
+        env.restore_date_schedule(state)
+    state["position"] = 3
+    other = RebalancingEnv(days, LAYOUT, build_third)
+    other.restore_date_schedule(state)
+    cycle = []
+    for _ in range(3):
+        obs, info = env.reset()
+        restored_obs, restored_info = other.reset()
+        np.testing.assert_array_equal(obs, restored_obs)
+        assert info == restored_info
+        cycle.append(info["day"])
+    assert set(cycle) == set(state["order"])
 
 
 @pytest.mark.parametrize(
@@ -138,8 +175,8 @@ def test_dates_share_slots_holidays_and_masks_without_mutating_the_caller():
     env = environment()
     obs, info = env.reset(options={"day": FIRST})
     assert info["active"] == 2 and info["inactive"] == {"absent": 1}
-    assert not obs[2].any() and obs[0, -7] == 0
-    assert env.action_masks().reshape(3, 15).sum(axis=1).tolist() == [15, 5, 1]
+    assert not obs[2].any() and obs[0, -2] == 0
+    assert env.action_masks().reshape(3, 15).sum(axis=1).tolist() == [5, 5, 1]
     obs.fill(999)
     env.action_masks().fill(True)
     raw = np.array([0, 8, 1])
@@ -148,12 +185,12 @@ def test_dates_share_slots_holidays_and_masks_without_mutating_the_caller():
     assert info["blocked_actions"] == info["total_blocked_actions"] == 2
     assert info["seoul"]["approved_points"] == 0
     assert info["seoul"] == info["by_center"]["west"]
-    assert reward == -1 and info["bike_total"] == 11
+    assert reward == pytest.approx(-0.016) and info["bike_total"] == 11
     # 새 날짜에는 첫날의 차량·거래·정책 상태가 남지 않는다.
     obs, info = env.reset(options={"day": SECOND})
     assert info["total_blocked_actions"] == 0 and info["bike_total"] == 3
-    assert not obs[:2].any() and obs[2, -7] == 1
-    assert env.action_masks().reshape(3, 15).sum(axis=1).tolist() == [1, 1, 15]
+    assert not obs[:2].any() and obs[2, -2] == 1
+    assert env.action_masks().reshape(3, 15).sum(axis=1).tolist() == [1, 1, 5]
 
 
 @pytest.mark.parametrize(
@@ -166,9 +203,10 @@ def test_reward_matches_direct_engine_and_early_truncation_keeps_next_state(
     _, start = env.reset(seed=7, options={"day": FIRST})
     obs, reward, terminated, truncated, info = env.step([action, 0, 0])
     assert truncated and not terminated and info["step"] == 1
-    assert obs[0, 2] == 0 and obs[1, 2] == pytest.approx(11 / 20)
+    assert "settlement" not in info
+    assert obs[0, 4] == 0 and obs[1, 4] == pytest.approx(11 / 20)
     assert info["seoul"]["approved_points"] == 100
-    assert reward == pytest.approx(-1.1)
+    assert reward == pytest.approx(-0.036)
     direct = build(FIRST, start["episode_seed"])
     city = encode_observation(direct.observe(), layout=LAYOUT)
     step = direct.step(space.decode(city, [action, 0, 0]))
@@ -176,6 +214,43 @@ def test_reward_matches_direct_engine_and_early_truncation_keeps_next_state(
     np.testing.assert_array_equal(
         obs, encode_observation(direct.observe(), layout=LAYOUT).joined()
     )
+    with pytest.raises(gym.error.ResetNeeded):
+        env.step([0, 0, 0])
+
+
+def test_last_action_pays_after_midnight_once_without_extending_episode():
+    def late(day, seed):
+        end = AT + timedelta(days=1)
+        return SimulationEngine(
+            DAYS[day],
+            [
+                Trip(
+                    "late",
+                    end - timedelta(minutes=5),
+                    end + timedelta(minutes=20),
+                    "A",
+                    "B",
+                )
+            ],
+            predictor=PREDICTOR,
+            operating_ranges=lambda s: dict.fromkeys(
+                s.by_station, InventoryRange(5, 10, 15)
+            ),
+            mileage_opening=MileageState(AT, {}),
+        )
+
+    env = RebalancingEnv([FIRST], LAYOUT, late, space=ActionSpace.MILEAGE)
+    env.reset(seed=42)
+    for _ in range(143):
+        _, _, _, _, info = env.step([0, 0, 0])
+        assert "settlement" not in info
+    _, score, terminated, truncated, info = env.step([2, 0, 0])
+    assert terminated and not truncated and info["step"] == 144
+    assert info["at"] == (AT + timedelta(days=1)).isoformat()
+    assert info["settlement"]["reward"]["score"] == pytest.approx(-0.04)
+    assert info["seoul"] == info["by_center"]["west"]
+    assert info["seoul"]["approved_points"] == 200
+    assert score == pytest.approx(-0.04 - 5 * 0.002)
     with pytest.raises(gym.error.ResetNeeded):
         env.step([0, 0, 0])
 

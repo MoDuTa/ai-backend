@@ -6,7 +6,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from types import MappingProxyType
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from ..fieldops.workload import DispatchCheck
 
 from ..contracts import (
     CityBudget,
@@ -21,14 +24,21 @@ from ..contracts import (
 )
 from ..contracts.state import PendingWork, check_lead
 from .balance import BikeBalance, ConservationError, Fleet
-from .citizens import CitizenChoice, CitizenResponse, Opportunity, ReturnOption
+from .citizens import (
+    CitizenChoice,
+    CitizenResponse,
+    OfferNetwork,
+    Opportunity,
+    ReturnOption,
+)
 from .cutoff import LEAD, CutoffWindow, Opening
 from .dispatch_history import DispatchHistory
 from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider, planning_period
 from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
 from .network import EMPTY_WORK, Interval, ReturnLimit, with_work
-from .rewards import StepReward, score_interval
+from .rewards import EXCESS_PERCENT, RewardState, StepReward, score_interval
+from .settlement import DEFAULT_SETTLEMENT_MINUTES, ClosingState, DaySettlement
 
 STEP = timedelta(minutes=10)
 
@@ -38,9 +48,15 @@ class VehicleOperations(Protocol):
 
     dispatch_history: DispatchHistory | None
     step_distance_m: Mapping[str, int]
+    step_handling_seconds: Mapping[str, int]
     new_assignments: tuple[TruckTask, ...]
+    dispatch_checks: tuple["DispatchCheck", ...]
 
     def input_signature(self) -> dict: ...
+
+    def opening_shift(self, at: datetime) -> bool: ...
+
+    def dispatch_open(self, at: datetime) -> bool: ...
 
     def pending_work(self, at: datetime) -> dict[str, PendingWork]: ...
 
@@ -51,6 +67,11 @@ class VehicleOperations(Protocol):
     def dispatch(
         self, decision: PolicyDecision, *, checked_at: datetime | None = None
     ) -> Mapping[str, tuple[TruckTask, ...]]: ...
+    def closing_work(self) -> dict[str, dict]: ...
+    def start_settlement(
+        self, queue: EventQueue, at: datetime, stop: datetime
+    ) -> None: ...
+
     def start(self, queue: EventQueue, at: datetime, stop: datetime) -> None: ...
     def complete(self, event: TruckCompletion, result: EventResult) -> None: ...
     def finish(self, interval: Interval) -> None: ...
@@ -61,6 +82,7 @@ class StepPlan:
     decision: PolicyDecision
     by_center: Mapping[str, tuple[TruckTask, ...]]
     new_assignments: tuple[TruckTask, ...] = ()
+    dispatch_checks: tuple["DispatchCheck", ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +106,12 @@ class StepResult:
         if self.midpoint_plan is None:
             return self.plan.new_assignments
         return self.plan.new_assignments + self.midpoint_plan.new_assignments
+
+    @property
+    def dispatch_checks(self) -> tuple["DispatchCheck", ...]:
+        if self.midpoint_plan is None:
+            return self.plan.dispatch_checks
+        return self.plan.dispatch_checks + self.midpoint_plan.dispatch_checks
 
     @property
     def approved_points(self) -> int:
@@ -110,6 +138,7 @@ class SimulationEngine:
         external_stations: Iterable[str] = (),
         return_options: Mapping[str, Iterable[ReturnOption]] | None = None,
         offer_options: Mapping[str, Iterable[ReturnOption]] | None = None,
+        missing_locations: Iterable[str] = (),
         response: CitizenResponse | None = None,
         mileage_limits: MileageLimits | None = None,
         mileage_opening: MileageState | None = None,
@@ -119,6 +148,7 @@ class SimulationEngine:
         return_limit: ReturnLimit = ReturnLimit.RACKS,
         lead_minutes: int = 0,
         opening: Opening | None = None,
+        settlement_minutes: int = DEFAULT_SETTLEMENT_MINUTES,
     ) -> None:
         check_lead(lead_minutes)
         if initial.lead_minutes:
@@ -129,7 +159,17 @@ class SimulationEngine:
         self._opening = opening or Opening()
         self._window = CutoffWindow(initial, self._opening) if lead_minutes else None
         self._first = initial.at
+        if (
+            type(settlement_minutes) is not int
+            or not 10 <= settlement_minutes < 1440
+            or settlement_minutes % 10
+        ):
+            raise ValueError("정산 시한은 하루 미만의 양수 10분 단위로 지정하세요.")
+        self._settlement_minutes = settlement_minutes
+        self._settlement: DaySettlement | None = None
+        self._midnight_ledger: MileageState | None = None
         self._recover = False
+        self._observed_full = False
         self._return_limit = ReturnLimit(return_limit)
         if midpoint_dispatch and vehicles is None:
             raise ValueError("5분 점검에는 실제 차량 배차 모듈이 필요합니다.")
@@ -166,6 +206,9 @@ class SimulationEngine:
         if mileage_limits is None:
             mileage_limits = MileageLimits()
         response = response or CitizenResponse()
+        self._reward_state = RewardState()
+        self._region = response.region
+        self._excess_percent = EXCESS_PERCENT[response.region]
         self._ledger = MileageLedger(
             initial.at,
             (trip.trip_id for group in (self._queue.trips, carry_in) for trip in group),
@@ -194,6 +237,9 @@ class SimulationEngine:
             response,
             offer_options,
         )
+        self._offer_network = OfferNetwork(
+            self._fleet.offer_options, self.return_limit, frozenset(missing_locations)
+        )
         self._balance = self._fleet.measure(initial)
         self._snapshot = initial
         self._predictor = predictor
@@ -218,6 +264,8 @@ class SimulationEngine:
         return self._failed or self._fleet.failed
 
     def _ensure_usable(self) -> None:
+        if self._settlement is not None:
+            raise RuntimeError("이미 정산한 독립 실행은 이어갈 수 없습니다.")
         if self._fleet.failed:
             raise ConservationError("수량 불일치로 중단한 실행입니다.")
         if self._failed:
@@ -240,6 +288,10 @@ class SimulationEngine:
         if self._vehicles is not None:
             self._vehicles.dispatch_history = history
         return history
+
+    @property
+    def excess_percent(self) -> int:
+        return self._excess_percent
 
     @property
     def return_limit(self) -> ReturnLimit:
@@ -268,6 +320,8 @@ class SimulationEngine:
         fleet = self._vehicles
         return {
             "lead_minutes": self.lead_minutes,
+            "settlement_minutes": self._settlement_minutes,
+            "excess_percent": self.excess_percent,
             "opening_sha256": digest(
                 (
                     self._opening.observed_at,
@@ -350,7 +404,16 @@ class SimulationEngine:
     @property
     def full_plan(self) -> bool:
         at = self.snapshot.at
+        if self._observation is not None:
+            return self._observed_full
         if at == planning_period(at):
+            return True
+        if (
+            self._vehicles
+            and self._vehicles.opening_shift(at)
+            and not self._planner.has_plan(at)
+        ):
+            # 첫 근무에는 유효한 직전 계획을 재사용한다. 전부 없으면 이번 회차만 복구한다.
             return True
         # 첫 계획의 예측·재고가 전부 빠지면 02시까지 기다리지 않고 한 번 복구한다.
         return bool(self._window and at == self._first + STEP and self._recover)
@@ -363,9 +426,14 @@ class SimulationEngine:
             window = self._window
             visible = window.snapshot if window else self.snapshot
             full_plan = self.full_plan
+            self._observed_full = full_plan
+            internal_120m = getattr(self._predictor, "internal_120m", False)
             forecasts = (
                 self._predictor.predict(
-                    visible, full_plan=full_plan or self._planner.needs_refresh(at)
+                    visible,
+                    full_plan=full_plan
+                    or internal_120m
+                    or self._planner.needs_refresh(at),
                 )
                 if self._predictor is not None
                 else {}
@@ -374,7 +442,12 @@ class SimulationEngine:
                 visible,
                 forecasts,
                 full_plan=full_plan,
-                internal_120m=getattr(self._predictor, "internal_120m", False),
+                region=self._region,
+                offer_network=self._offer_network,
+                dispatch_open=self._vehicles.dispatch_open(at)
+                if self._vehicles
+                else None,
+                internal_120m=internal_120m,
                 complete_routes=self._vehicles is not None
                 and (not window or at != self._first),
             )
@@ -426,7 +499,12 @@ class SimulationEngine:
             if self._vehicles is not None
             else tuple(task for tasks in plans.values() for task in tasks)
         )
-        self._plan = StepPlan(decision, MappingProxyType(plans), assigned)
+        self._plan = StepPlan(
+            decision,
+            MappingProxyType(plans),
+            assigned,
+            self._vehicles.dispatch_checks if self._vehicles else (),
+        )
         return self._plan
 
     def schedule_completion(self, event: TruckCompletion) -> None:
@@ -448,40 +526,15 @@ class SimulationEngine:
     def _execute_step(self, plan: StepPlan) -> StepResult:
         stop = self.snapshot.at + STEP
         interval = Interval(self.snapshot, self.return_limit)
-        results = []
-        choices = []
-        opportunities = []
-        payments = []
-        completed = []
-        # 이번 구간 도중 도착하면 pending에서 제거되므로 시작 시점의 이동을 기억한다.
-        ongoing = tuple(self._fleet.pending.values())
         distance = Counter()
+        handling = Counter()
         plans = [plan]
-        for kind, event in self._interval_events(plans, interval, stop, distance):
-            result = self._fleet.apply(
-                interval, kind, event, plan.decision.actions, choices, opportunities
-            )
-            if result is None:
-                continue
-            results.append(result)
-            if isinstance(event, Trip):
-                # 0P 거래도 기록해야 이후 반납 때 대여 조건을 확정할 수 있다.
-                nominal = policy_points(
-                    plan.decision.actions.get(result.station_no), kind
-                )
-                payments.extend(
-                    self._ledger.settle(
-                        result, nominal, start=event.start, origin=event.origin
-                    )
-                )
-            if isinstance(event, TruckCompletion):
-                if result.outcome is Outcome.APPLIED:
-                    completed.append(event.task)
-                if self._vehicles is not None:
-                    self._vehicles.complete(event, result)
+        events = self._interval_events(plans, interval, stop, distance, handling)
+        results, choices, opportunities, payments, completed, ongoing = (
+            self._apply_events(interval, events, plan.decision.actions)
+        )
 
-        # [당일 00:00, 다음 날 00:00) 안에 도착하지 못한 첫 우회만 마감한다.
-        # 재탐색은 최초 실패가 이미 기록됐다. 실제 도착 예약과 재고는 그대로 둔다.
+        # 아직 시도하지 못한 우회는 미결로 남긴다. 실제 도착 때에만 결과를 판정한다.
         midnight_pending = ()
         if stop.date() != self.snapshot.at.date():
             midnight_pending = tuple(
@@ -496,8 +549,10 @@ class SimulationEngine:
             payments,
             (*ongoing, *choices),
             distance,
-            midnight_pending=midnight_pending,
             actual=self.snapshot,
+            state=self._reward_state,
+            handling_seconds=handling,
+            excess_percent=self.excess_percent,
         )
         if self._window:
             self._window.close(interval)
@@ -505,6 +560,9 @@ class SimulationEngine:
         self._balance = self._fleet.measure(updated)
         # 23:50 구간의 승인 결과는 다음 날 일 한도 초기화 전에 고정한다.
         closing_budget = self.budget
+        self._midnight_ledger = (
+            self.mileage_state if stop.date() != self.snapshot.at.date() else None
+        )
         self._ledger.advance(stop)
         self._snapshot = updated
         self._observation = None
@@ -524,7 +582,97 @@ class SimulationEngine:
             opportunities=tuple(opportunities),
         )
 
-    def _interval_events(self, plans, interval, stop, distance):
+    def _apply_events(self, interval, events, actions, *, closing=False):
+        results, choices, opportunities, payments, completed = [], [], [], [], []
+        ongoing = tuple(self._fleet.pending.values())
+        if closing:
+            # 대여 전 이동은 자전거를 인수하지 않았으므로 미결로만 남긴다.
+            ongoing = tuple(m for m in ongoing if m.trip_id in self.in_transit)
+        for kind, event in events:
+            result = self._fleet.apply(
+                interval, kind, event, actions, choices, opportunities, closing=closing
+            )
+            if result is None:
+                continue
+            results.append(result)
+            if isinstance(event, Trip):
+                # 0P도 원장에 기록한다. 정산은 이전 대여 조건을 유지하고 새 반납 제안은 하지 않는다.
+                payments.extend(
+                    self._ledger.settle(
+                        result,
+                        policy_points(actions.get(result.station_no), kind),
+                        start=event.start,
+                        origin=event.origin,
+                    )
+                )
+            else:
+                if result.outcome is Outcome.APPLIED:
+                    completed.append(event.task)
+                if self._vehicles is not None:
+                    self._vehicles.complete(event, result)
+        return results, choices, opportunities, payments, completed, ongoing
+
+    def _closing_state(self, ledger: MileageState) -> ClosingState:
+        return ClosingState(
+            self.snapshot,
+            self.balance,
+            ledger,
+            tuple(self.in_transit.values()),
+            tuple(self.held.values()),
+            tuple(self.pending_choices.values()),
+            self._vehicles.closing_work() if self._vehicles is not None else {},
+            self._queue.pending_trucks(),
+        )
+
+    def settle_day(self) -> DaySettlement:
+        """마지막 자정에서만 호출한다. 재호출해도 지급·차량 사건을 재실행하지 않는다."""
+        if self._settlement is not None:
+            return self._settlement
+        self._ensure_usable()
+        if self._midnight_ledger is None or self._observation is not None:
+            raise ValueError("마지막 자정 도달 직후에만 종료 정산을 할 수 있습니다.")
+        with self._mutating():
+            midnight = self._closing_state(self._midnight_ledger)
+            start = self.snapshot.at
+            stop = start + timedelta(minutes=self._settlement_minutes)
+            interval = Interval(self.snapshot, self.return_limit)
+            self._queue.close_requests(set(self.in_transit))
+            vehicles = self._vehicles
+            if vehicles is not None:
+                vehicles.start_settlement(self._queue, start, stop)
+            results, choices, _, payments, completed, ongoing = self._apply_events(
+                interval, self._queue.before(stop), {}, closing=True
+            )
+            if vehicles is not None:
+                vehicles.finish(interval)
+
+            reward = score_interval(
+                None,
+                stop,
+                results,
+                payments,
+                (*ongoing, *choices),
+                vehicles.step_distance_m if vehicles is not None else {},
+                handling_seconds=vehicles.step_handling_seconds
+                if vehicles is not None
+                else {},
+                actual=self.snapshot,
+                state=self._reward_state,
+            )
+            self._snapshot = interval.finish(stop, closing=True)
+            self._balance = self._fleet.measure(self.snapshot)
+            self._ledger.advance(stop)
+            self._settlement = DaySettlement(
+                midnight,
+                self._closing_state(self.mileage_state),
+                reward,
+                tuple(results),
+                tuple(payments),
+                tuple(completed),
+            )
+            return self._settlement
+
+    def _interval_events(self, plans, interval, stop, distance, handling):
         """G는 같은 지급 행동을 유지한다. 중간 점검에는 5분 경계 직전까지의 사건만 보인다."""
         vehicles = self._vehicles
         cutoff = stop - LEAD
@@ -536,7 +684,7 @@ class SimulationEngine:
             return
         start = self.snapshot.at
         ends = []
-        if self._midpoint_dispatch:
+        if self._midpoint_dispatch and vehicles.dispatch_open(start + STEP / 2):
             ends.append(start + STEP / 2)
         if self._window:
             ends.append(cutoff)
@@ -546,6 +694,7 @@ class SimulationEngine:
             yield from self._queue.before(end)
             vehicles.finish(interval)
             distance.update(vehicles.step_distance_m)
+            handling.update(vehicles.step_handling_seconds)
             if end == cutoff:
                 self._window.capture(interval, stop)
             elif end != stop:
@@ -562,6 +711,7 @@ class SimulationEngine:
                         decision,
                         MappingProxyType(dict(by_center)),
                         vehicles.new_assignments,
+                        vehicles.dispatch_checks,
                     )
                 )
             start = end

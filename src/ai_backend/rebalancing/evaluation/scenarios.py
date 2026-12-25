@@ -11,6 +11,8 @@ from ..policies import ForecastMileage, NoMileage
 from .day import run_day
 from .dispatch import mock_network
 from .fleet import routed_engine
+from .preflight import coverage
+from .request_samples import PAIRS, RequestIndex, RequestSample, matched
 
 # 화면에서 불러오는 프리셋과 일괄 검증의 예측기·정책·배차 주기를 일치시킨다.
 PRESETS = {
@@ -83,6 +85,8 @@ def run_cases(
         "E": mileage,
         "F": joint,
     }
+    requests = RequestIndex(routed)
+    samples = {}
     results = {}
     signatures = {}
     for name, (predictor, policy, minutes) in PRESETS.items():
@@ -97,9 +101,15 @@ def run_cases(
             experiment,
         )
         signatures[name] = engine.input_signature()
+        sample = samples[name] = RequestSample(requests)
         result = run_day(
-            engine, mock=False, include_stations=True, weights=experiment.weights
+            engine,
+            mock=False,
+            include_stations=True,
+            weights=experiment.weights,
+            on_step=sample.collect,
         )
+        result["requests"] = sample.summary(result)
         result["scenario"] = name
         # 계획 수에는 10분 결정 시점에 남아 있던 방문만 들어간다.
         result["dispatch"]["planned_at_10min"] = result["dispatch"].pop("planned")
@@ -107,12 +117,11 @@ def run_cases(
         metrics = fleet.metrics if fleet else Counter()
         result["operations"] = {
             "dispatch_checks": len({r.at for r in reports}),
+            "shifts": fleet.shift_report() if fleet else None,
             "center_status": dict(Counter(r.status for r in reports)),
             "over_time_limit": sum(r.over_budget for r in reports),
             "unassigned_units": sum(r.unassigned for r in reports),
-            "cancellations": sum(e.kind == "cancel" for e in fleet.events)
-            if fleet
-            else 0,
+            "cancellations": metrics["cancelled_visits"],
             "cancelled_m": metrics["cancelled_m"],
             "distance_m": metrics["distance_m"],
             "vehicle_totals": dict(metrics),
@@ -127,7 +136,9 @@ def run_cases(
             )
         results[name] = result
         del engine, fleet
+    available = coverage(data, data.region)
     return {
+        "inventory_coverage": available["measured"] or available["synthetic"],
         "date": network.at.date().isoformat(),
         "citizen_seed": seed,
         "inputs": data.summary(),
@@ -137,4 +148,5 @@ def run_cases(
         "centers": {s.station_no: s.center_id for s in network.stations},
         "model_c": getattr(supervised, "metadata", {}),
         "scenarios": results,
+        "matched": {f"{a}-{b}": matched(samples[a], samples[b]) for a, b in PAIRS},
     }

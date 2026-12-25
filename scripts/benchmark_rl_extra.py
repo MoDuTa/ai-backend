@@ -89,6 +89,7 @@ def advanced(args, data, mode, meter, factory, stack):
         layout,
         lambda day, _: factory(day, args.seed),
         experiment=Experiment(lead_minutes=args.lead_minutes),
+        state_width=getattr(args, "state_width", 56),
     )
     stack.callback(env.close)
     fixed_id = ActionSpace.JOINT.action_id(
@@ -108,7 +109,7 @@ def advanced(args, data, mode, meter, factory, stack):
         torch.set_num_threads(2)
         torch.manual_seed(args.seed)
         rng = torch.Generator().manual_seed(args.seed)
-        model = JointModel(layout).to(args.device)
+        model = JointModel(layout, state_width=env.state_width).to(args.device)
         cuda = args.device == "cuda"
         if cuda:
             torch.cuda.reset_peak_memory_stats()
@@ -122,19 +123,15 @@ def advanced(args, data, mode, meter, factory, stack):
             if not hasattr(args, "calibration"):
                 start = clock()
                 _calibrate(env, model, args.seed)
-                args.calibration = tuple(
-                    x.clone() for x in (model.mean, model.scale, model.reward_scale)
-                )
+                args.calibration = {
+                    k: v.clone() for k, v in model.normalization_buffers().items()
+                }
                 args.calibration_seconds = clock() - start
                 meter.times.clear()
                 meter.calls.clear()
                 meter.totals.clear()
-            for dest, src in zip(
-                (model.mean, model.scale, model.reward_scale),
-                args.calibration,
-                strict=True,
-            ):
-                dest.copy_(src)
+            for name, dest in model.normalization_buffers().items():
+                dest.copy_(args.calibration[name])
             meter.totals["calibration_seconds_once"] = args.calibration_seconds
         meter.wrap(stack, JointModel, "log_probs", "actor")
         meter.wrap(stack, JointModel, "value", "critic")
@@ -167,7 +164,7 @@ def advanced(args, data, mode, meter, factory, stack):
         if next_value is None:
             with torch.no_grad():
                 rows = model.active_rows(env.current)
-                next_value = model.value(rows.features, rows.centers).item()
+                next_value = model.value(rows).item()
         # 업데이트 재호출 중의 actor·critic 시간까지 B17에 합산한다.
         before = dict(meter.times)
         with meter.section("B17"):
@@ -182,7 +179,14 @@ def advanced(args, data, mode, meter, factory, stack):
         for key in ("actor", "critic"):
             meter.times["B17"] += meter.times[key] - before[key]
             meter.times[key] = before[key]
-        meter.totals["trained_actions"] = sum(map(int, report.actions))
+        meter.totals["trained_actions"] = sum(report.actions) - report.forced_actions
+        meter.totals["forced_actions"] = report.forced_actions
+        meter.totals["actor_steps"] = report.advantages.times
+        meter.totals["terminated"] = report.terminated
+        meter.totals["truncated"] = report.truncated
+        if report.policy_epochs:
+            meter.totals["final_kl"] = report.policy_epochs[-1].mean
+            meter.totals["mean_entropy"] = report.entropy
         from pathlib import Path
         from tempfile import TemporaryDirectory
 

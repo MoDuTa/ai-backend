@@ -143,6 +143,9 @@ class CenterState:
     free_slots: int | None = None
     depot_bikes: int | None = None
     damaged_at_depot: int | None = None
+    operations_at: datetime | None = (
+        None  # 외부 현황 시각. 모의 현황은 관측 마감을 사용한다.
+    )
 
     def __post_init__(self) -> None:
         _identifier(self.center_id)

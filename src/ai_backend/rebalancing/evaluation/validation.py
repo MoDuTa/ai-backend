@@ -22,6 +22,7 @@ from .holdout import check_unused, record_usage
 from .periods import check_model_period
 from .preflight import Preflight
 from .recording import Recorder, publish, root
+from .request_samples import RequestIndex, RequestSample
 from .scenarios import regional_presets, scenario_engine
 
 
@@ -241,8 +242,10 @@ def validate_day(
         ) as stream:
             recorder = Recorder(stream, data, fleet)
             diagnostics = PolicyDiagnostics()
+            requests = RequestSample(RequestIndex(data))
 
             def collect(step):
+                requests.collect(step)
                 diagnostics.collect(step)
                 recorder(step)
 
@@ -255,8 +258,10 @@ def validate_day(
                 weights=settings.experiment.weights,
                 progress=lambda n: progress(f"{area.label} 전역 검증 {n}/144"),
             )
+        report["requests"] = requests.summary(report)
         report["policy_diagnostics"] = diagnostics.report()
         report["scenario"] = settings.label
+        report["shifts"] = fleet.shift_report() if fleet else None
         report["issues"] = {
             k: v for k, v in data.issues.items() if k != "missing_center"
         }

@@ -43,6 +43,46 @@ def _event_version(current, recorded):
     if not isinstance(recorded, dict):
         return current
     environment = recorded.get("environment_version")
+    if (
+        current["policy"] in ("E", "F")
+        and recorded.get("policy_version") == "shared-mlp-v2"
+    ):
+        # 구 가치망으로 끝낸 사건은 재생만 허용한다.
+        current = {**current, "policy_version": "shared-mlp-v2"}
+    if (
+        environment == "city-day-v10"
+        and current.get("purpose") == "main"
+        and current["policy"] in ("E", "F")
+        and recorded.get("observation_schema_version") == "station-center-56-v4"
+    ):
+        # 개편 16에서 저장한 본 실험 사건도 그대로 재생한다. 학습·추론에는 사용하지 않는다.
+        return {
+            **current,
+            "observation_schema_version": "station-center-56-v4",
+            "normalization_version": "training-log-valid-v4",
+        }
+    if environment in (
+        "city-day-v5",
+        "city-day-v6",
+        "city-day-v7",
+        "city-day-v8",
+        "city-day-v9",
+    ):
+        # 42열로 계산한 완료 사건만 허용한다. 56열 체크포인트로 복구하지 않는다.
+        previous = {**current, "environment_version": environment}
+        if current["policy"] in ("E", "F"):
+            previous.update(
+                observation_schema_version="station-center-v3",
+                normalization_version="training-calibration-v3",
+                mask_version="active-target-v3",
+            )
+        if environment != "city-day-v9":
+            previous["reward_version"] = (
+                "city-interval-v3"
+                if environment == "city-day-v8"
+                else "city-interval-v2"
+            )
+        return previous
     if environment not in ("city-day-v1", "city-day-v2", "city-day-v3", "city-day-v4"):
         return current
     legacy = {
@@ -136,13 +176,17 @@ def read_manifest(key, region=SEOUL):
     return meta
 
 
-def read_diagnostics(key, region=SEOUL):
+def read_report(key, region=SEOUL):
     """지도 전체를 풀지 않고 검증 당시의 집계만 읽는다."""
     meta = read_manifest(key, region)
     raw = (root(region) / key / "report.json").read_bytes()
     if sha256(raw).hexdigest() != meta["files"]["report.json"]:
         raise ValueError("진단 보고서의 체크섬이 다릅니다.")
-    report = json.loads(raw)
+    return meta, json.loads(raw)
+
+
+def read_diagnostics(key, region=SEOUL):
+    _, report = read_report(key, region)
     return report.get("policy_diagnostics"), report["mileage"]["budget"]
 
 
@@ -274,6 +318,13 @@ class Recorder:
                     {
                         "at": self.seconds(v.at),
                         "truck": v.truck_id,
+                        "visit_id": v.visit_id,
+                        "revision": v.revision,
+                        "sequence": v.sequence,
+                        "operation": v.operation,
+                        "completed_quantity": int(
+                            v.kind == Outcome.APPLIED and v.operation is not None
+                        ),
                         "kind": v.kind,
                         "station": v.station_no,
                         "position": v.position,
@@ -289,6 +340,7 @@ class Recorder:
                 "events": events,
                 "rides": rides,
                 "vehicles": vehicles,
+                "truck_decisions": [check.record() for check in step.dispatch_checks],
                 "trucks": self.positions(),
                 "payments": [
                     {
@@ -437,6 +489,15 @@ def read_replay(key, region=SEOUL):
             budget_label += (
                 f" · 지급 가능액 부족 {budget['offer_unavailable_at'][11:19]}"
             )
+    if extra := report.get("settlement"):
+        late_points = extra["reward"]["approved_points"]
+        if (
+            extra["minutes"] != meta["signature"].get("settlement_minutes")
+            or points + late_points != report["mileage"]["episode_approved_points"]
+            or points + late_points != report["reward"]["seoul"]["approved_points"]
+        ):
+            raise ValueError("정산 시한 또는 지급 합계가 일치하지 않습니다.")
+        budget_label += f" · 자정 후 정산 {late_points:,}P"
     capacity = meta.get("assumptions") or _return_label(meta)
     if "return_capacity" in report:
         capacity += f" · 거치대 초과 반납 {report['return_capacity']['accepted_above_racks']:,}건"

@@ -79,13 +79,17 @@ def test_seven_cases_share_state_and_reuse_e():
     assert e.decisions == 288 and f.decisions == 144
     assert [r["operations"]["dispatch_checks"] for r in runs.values()] == [
         0,
-        144,
-        144,
-        144,
-        144,
-        144,
-        288,
+        90,
+        90,
+        90,
+        90,
+        90,
+        180,
     ]
+    for name in "BCDEFG":
+        shifts = runs[name]["operations"]["shifts"]
+        assert shifts["active_steps"] == 90 and shifts["inactive_steps"] == 54
+        assert shifts["midpoint_checks"] == (90 if name == "G" else 0)
     assert all(r["balance_error"] == 0 for r in runs.values())
     assert len({s["trips_sha256"] for s in case["signatures"].values()}) == 1
     assert case["signatures"]["E"] == case["signatures"]["F"] == case["signatures"]["G"]
@@ -95,6 +99,11 @@ def test_seven_cases_share_state_and_reuse_e():
     assert row["return_limit"] == "100%"
     assert row["totals"]["A"]["accepted_above_racks"] == 0
     assert row["totals"]["A"]["rental"] == 1
+    report = compare([row], budget=110)
+    assert report["metrics"]["D"]["requests"]["return"]["coverage"] == 1
+    assert report["matched"]["F-D"]["rental"]["count"] == 1
+    assert report["matched"]["F-D"]["by_center"]["mock-2"]["return"]["count"] == 1
+    assert report["p68"]["F-D"]["verdict"] == "보류"
     assert runs["A"]["station_attempts"]["A"]["return_failure_rate"] is None
     assert runs["A"]["by_district"]["동"]["rental_failure_rate"] == 0
     assert runs["A"]["by_center"]["mock-2"]["return_failure_rate"] == 0
@@ -102,10 +111,19 @@ def test_seven_cases_share_state_and_reuse_e():
     json.dumps(case, allow_nan=False)
 
 
-def test_midpoint_sees_first_half_only_and_keeps_one_history_slot(monkeypatch):
+@pytest.mark.parametrize("hour", [0, 7])
+def test_midpoint_sees_first_half_only_and_keeps_one_history_slot(monkeypatch, hour):
     from dataclasses import replace
 
     data = city()
+    delta = timedelta(hours=hour)
+    data = replace(
+        data,
+        initial=replace(data.initial, at=AT + delta),
+        trips=tuple(
+            replace(t, start=t.start + delta, end=t.end + delta) for t in data.trips
+        ),
+    )
     routed = replace(data, initial=mock_network(data.initial, data.locations, 2))
     policy = Policy()
     engine, fleet = routed_engine(
@@ -122,7 +140,7 @@ def test_midpoint_sees_first_half_only_and_keeps_one_history_slot(monkeypatch):
 
     monkeypatch.setattr(fleet, "dispatch", check)
     engine.step()
-    assert observations == [[2, 2], [1, 2]]
+    assert observations == ([[2, 2], [1, 2]] if hour else [[2, 2]])
     assert [s.inventory for s in engine.snapshot.stations] == [1, 3]
     assert policy.decisions == 1
     assert [s.recent_10m.rentals for s in engine.snapshot.stations] == [1, 0]
@@ -333,6 +351,8 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_in
     assert audit["status"] == "warning"
     assert audit["forecasts"]["model_c"]["full_120m"]["count"] == 24
     assert saved["local_only"] and len(saved["files"]) == 2
+    assert saved["matched"]["E-D"]["rental"]["count"] == 2
+    assert saved["p68_registration"] is None
     assert all(
         experiments.digest(output / name) == sha
         for name, sha in summary["files"].items()

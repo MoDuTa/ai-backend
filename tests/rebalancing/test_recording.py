@@ -61,6 +61,43 @@ def sample(tmp_path, monkeypatch):
     return tmp_path
 
 
+def test_p68_reads_only_intact_d_validation_reports(sample, monkeypatch):
+    from ai_backend.rebalancing.evaluation import p68, supervised
+
+    identity = "model-" + "a" * 64
+
+    class Source:
+        def __init__(self):
+            self.metadata = {
+                "model": identity,
+                "training_months": ["2025-01"],
+                "validation_months": ["2025-03"],
+                "tuning_months": [],
+            }
+
+        def __call__(self, day):
+            predictor = FixedDemandPredictor(StationForecast(*[Demand(0, 0)] * 3))
+            predictor.metadata = self.metadata
+            return predictor
+
+    monkeypatch.setattr(supervised, "ModelCSource", lambda *args, **kwargs: Source())
+    ids = [
+        validation.validate_day(
+            sample,
+            Settings("D", DAY, "model-c", 10, seed=seed),
+            model=(sample, identity),
+        )
+        for seed in [101, 202]
+    ]
+    reference = p68.baseline(ids)
+    assert reference["conditions"]["model"] == identity
+    assert [r["seed"] for r in reference["rows"]] == [101, 202]
+    path = recording.root() / ids[1] / "report.json"
+    path.write_bytes(path.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="체크섬"):
+        p68.baseline(ids)
+
+
 def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     first = validation.validate_day(sample, Settings("A", DAY, "average", 0))
     folder = recording.root() / first
@@ -77,6 +114,7 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     assert [e["kind"] for e in rows[0]["events"]] == ["RETURN", "RENTAL", "RETURN"]
     restored = recording.replay(first)
     assert "반납 상한 100%" in restored["caption"]
+    assert "자정 후 정산 0P" in restored["caption"]
     assert "거치대 초과 반납" in restored["caption"]
     assert restored["stations"][-1][4] is None and len(header["stations"]) == 7
     assert restored["changes"][0] == [[120, 6, "RETURN"], [120, 5, "RENTAL"]]
@@ -84,6 +122,27 @@ def test_recorded_stock_order_and_offline_replay(sample, monkeypatch):
     assert not restored["trucks"]
     assert restored == recording.replay(first)
     assert list(recording.saved_options()[0]) == [first]
+
+
+@pytest.mark.parametrize(
+    ("environment", "reward"),
+    [("city-day-v7", "city-interval-v2"), ("city-day-v8", "city-interval-v3")],
+)
+def test_previous_reward_version_is_only_for_replay(environment, reward):
+    from ai_backend.rebalancing.version import REWARD_VERSION, execution_version
+
+    current = execution_version("seoul", "development", "average", "E")
+    old = {
+        **current,
+        "environment_version": environment,
+        "reward_version": reward,
+        "observation_schema_version": "station-center-v3",
+        "normalization_version": "training-calibration-v3",
+        "mask_version": "active-target-v3",
+    }
+    assert recording._event_version(current, old) == old
+    assert current["reward_version"] == REWARD_VERSION != old["reward_version"]
+    assert recording._event_version(current, current) == current
 
 
 def test_previous_policy_observation_is_replay_only(sample):
@@ -123,6 +182,14 @@ def test_previous_policy_observation_is_replay_only(sample):
             json.dumps(old_table, separators=(",", ":")).encode()
         ).hexdigest(),
     }
+    previous_input = policy_record(
+        environment_version="city-day-v9",
+        reward_version="city-interval-v4",
+        observation_schema_version="station-center-v3",
+        normalization_version="training-calibration-v3",
+        mask_version="active-target-v3",
+    )
+    assert "구판 사건 재생 전용" in recording.replay(previous_input)["caption"]
     previous_response = policy_record(environment_version="city-day-v3")
     assert "구판 사건 재생 전용" in recording.replay(previous_response)["caption"]
     previous_action = policy_record(**old)

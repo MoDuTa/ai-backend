@@ -11,6 +11,7 @@ from ..contracts import DemandPredictor
 from ..engine import CitizenResponse, MileageLimits
 from ..experiment_settings import DEFAULT_EXPERIMENT
 from ..fieldops.routing import CAPACITY, RoutingSettings, Truck, units
+from ..fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
 from ..fieldops.vehicles import VehicleFleet
 from ..policies import ForecastMileage, NoMileage, RiskRule
 from .day import STEPS, ratio, run_day
@@ -40,9 +41,13 @@ def routed_engine(data, predictor, *, experiment=DEFAULT_EXPERIMENT, **component
         for i in range(1, count + 1)
     ]
     settings = RoutingSettings(
-        speed_kmh=experiment.speed_kmh, service_seconds=experiment.service_seconds
+        speed_kmh=experiment.speed_kmh,
+        service_seconds=experiment.service_seconds,
+        emergency_percent=EMERGENCY_PERCENT[data.region],
     )
-    fleet = VehicleFleet(trucks, depots, data.locations, settings)
+    fleet = VehicleFleet(
+        trucks, depots, data.locations, settings, schedule=REGIONAL_SHIFTS[data.region]
+    )
     engine = data.engine(
         predictor=predictor,
         vehicles=fleet,
@@ -65,7 +70,7 @@ def routed_day(data, predictor, log, *, experiment=DEFAULT_EXPERIMENT, **compone
     # 같은 방문이 여러 회차에 남을 수 있어 계획 수와 실제 사건 수는 구분한다.
     dispatch = result["dispatch"]
     dispatch["planned_visit_slots"] = dispatch.pop("planned")
-    dispatch["completed_visits"] = dispatch["outcomes"].get("applied", 0)
+    dispatch["completed_visits"] = fleet.metrics["completed_visits"]
     if (
         round(result["reward"]["seoul"]["distance_km"] * 1000)
         != fleet.metrics["distance_m"]
@@ -78,6 +83,7 @@ def routed_day(data, predictor, log, *, experiment=DEFAULT_EXPERIMENT, **compone
         "synthetic_depot": "mean_station_coordinates",
         "ortools_version": ortools.__version__,
         "settings": asdict(fleet.settings),
+        "shifts": fleet.shift_report(),
         "travel_and_handling": dict(fleet.metrics),
         "center_status": dict(Counter(r.status for r in fleet.reports)),
         "over_budget_count": sum(r.over_budget for r in fleet.reports),

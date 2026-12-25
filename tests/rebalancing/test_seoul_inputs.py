@@ -152,7 +152,7 @@ def test_benchmark_cli_report_and_cache(drive, monkeypatch, regional):
     assert report["scenarios"]["no_truck"]["trucks"] == 0
     assert report["scenarios"]["mock_dispatch"]["trucks"] == 2
     routed = report["scenarios"]["ortools"]
-    assert routed["steps"] == 144 and len(routed["centers"]) == 288
+    assert routed["steps"] == 144 and len(routed["centers"]) == 180
     assert routed["balance_error"] == 0 and routed["trucks"] == 2
     assert routed["settings"]["distance_factor"] == 1.3
     assert report["hourly_60m"]["common_samples"] == 1

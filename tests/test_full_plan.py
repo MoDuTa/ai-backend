@@ -371,7 +371,9 @@ def test_seoul_app_matches_policy_to_loaded_predictor(
         spec["predictor_version"] = trained
     record = {"spec": spec, "steps": 10, "sha256": {"policy.pt": "policy"}}
     monkeypatch.setattr(
-        policy_checkpoints, "load_recorded_policy", lambda run: (model, record)
+        policy_checkpoints,
+        "load_recorded_policy",
+        lambda run, *, purpose: (model, record),
     )
     points = pd.DataFrame({"latitude": [37.5], "longitude": [127.0]}, index=["101"])
     monkeypatch.setattr(adapter, "_basis", lambda *args: ("2025-07", points))
@@ -466,6 +468,24 @@ def test_targets_keep_supplied_bands_and_all_unchanged_actions_by_center():
     latest = send(data, config)
     assert latest["centers"] == result["centers"]
     assert latest["policyId"] != result["policyId"]
+
+
+def test_targets_keep_current_internal_120_and_age_without_exposing_third_window():
+    from ai_backend.rebalancing.observations import encode_observation
+
+    data = deepcopy(EXAMPLES["targets"]["request"])
+    data["centers"][0]["snapshotAt"] = "2027-01-09T08:08:00+09:00"
+    predictor = FixedDemandPredictor(DEMAND)
+    predictor.internal_120m = True
+    policy = Joint()
+    result = send(data, models(policy, predictor))
+    city = encode_observation(policy.seen[0])
+    assert city.active.tolist() == [True]
+    row = city.joined()[0]
+    assert row[20:26].tolist() == [6, 3, 3, 5, 5, 9]
+    assert row[31:36].tolist() == [1, 1, 1, 0, 1]
+    assert row[48] == pytest.approx(0.2)
+    assert set(result["stations"][0]["predictions"]) == {"30", "60"}
 
 
 def test_targets_none_with_zero_trucks_is_distinct_from_missing_operations():

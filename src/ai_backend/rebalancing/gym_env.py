@@ -8,6 +8,7 @@ from datetime import date, timedelta
 import gymnasium as gym
 import numpy as np
 
+from .city_value import CITY_COLUMNS, CITY_MASKS, CITY_TRANSFORMS, CITY_VALID_IF
 from .engine import SimulationEngine
 from .engine.core import STEP
 from .experiment_settings import DEFAULT_EXPERIMENT, Experiment
@@ -19,20 +20,34 @@ from .observations import (
     CityObservation,
     SlotLayout,
     encode_observation,
+    state_schema,
 )
 
 DAY_STEPS = timedelta(days=1) // STEP
+DATE_SAMPLING = "shuffled-without-replacement-v1"
 
 
-def policy_spec(layout: SlotLayout, space: ActionSpace) -> dict:
+def policy_spec(layout: SlotLayout, space: ActionSpace, state_width: int = 56) -> dict:
     """저장 시점과 추론 시점에 같은 입출력 계약을 사용한다."""
+    columns, transforms, validity = state_schema(state_width)
     return {
-        "version": 2,
+        "version": 3 if state_width == 56 else 4,
+        "critic": {
+            "pool": "active_station_mean",
+            "columns": list(CITY_COLUMNS),
+            "transforms": list(CITY_TRANSFORMS),
+            "valid_if": dict(CITY_VALID_IF),
+            "masks": list(CITY_MASKS),
+        },
+        "transforms": list(transforms),
+        "valid_if": list(validity),
         "policy": space.value,
         "actions_per_station": space.width,
         "station_ids": list(layout.station_ids),
         "center_ids": list(layout.center_ids),
-        "columns": [*STATION_COLUMNS, *CENTER_COLUMNS],
+        "columns": [*STATION_COLUMNS, *CENTER_COLUMNS]
+        if state_width == 56
+        else list(columns),
     }
 
 
@@ -48,6 +63,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         space: ActionSpace = ActionSpace.JOINT,
         holidays: Collection[date] = (),
         max_steps: int = DAY_STEPS,
+        state_width: int = 56,
         experiment: Experiment = DEFAULT_EXPERIMENT,
     ):
         super().__init__()
@@ -58,6 +74,8 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         if type(max_steps) is not int or not 1 <= max_steps <= DAY_STEPS:
             raise ValueError(f"실행 제한은 1~{DAY_STEPS}단계여야 합니다.")
         self.days = tuple(sorted(set(days)))
+        self._date_order: tuple[date, ...] = ()
+        self._date_position = 0
         self.layout = layout
         self.space = ActionSpace(space)
         self._make_engine = make_engine
@@ -65,20 +83,22 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self._max_steps = max_steps
         self.experiment = experiment
         self._city: CityObservation | None = None
+        self._truncated_city: CityObservation | None = None
         self._engine: SimulationEngine | None = None
         self.last_monthly_remaining: int | None = None
         n = len(layout.station_ids)
-        width = len(STATION_COLUMNS) + len(CENTER_COLUMNS)
+        state_schema(state_width)
+        self.state_width = state_width
         # 재고 전망은 음수이거나 수용량을 초과할 수 있다. 관측기는 비유한 값을 거부한다.
         limit = np.finfo(np.float32).max
         self.observation_space = gym.spaces.Box(
-            -limit, limit, (n, width), dtype=np.float32
+            -limit, limit, (n, state_width), dtype=np.float32
         )
         self.action_space = gym.spaces.MultiDiscrete(np.full(n, self.space.width))
 
     def policy_spec(self) -> dict:
         """고정 크기 정책을 로드하기 전 비교할 JSON 호환 입출력 명세."""
-        return policy_spec(self.layout, self.space)
+        return policy_spec(self.layout, self.space, self.state_width)
 
     def training_inputs(self) -> dict:
         """날짜별 초기 상태를 같은 시드로 비교한다. 실제 학습용 난수는 소비하지 않는다."""
@@ -103,13 +123,23 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             raise gym.error.ResetNeeded("먼저 reset()으로 하루를 시작하세요.")
         return self._city
 
+    @property
+    def truncated_city(self) -> CityObservation:
+        """조기 중단 직후의 가치 계산에만 쓴다. 다음 행동은 reset 이후에 허용한다."""
+        if self._truncated_city is None:
+            raise gym.error.ResetNeeded("조기 중단 관측이 없습니다.")
+        return self._truncated_city
+
     def action_masks(self) -> np.ndarray:
         """현재 관측과 같은 순서로 펼친 5N 또는 15N개의 허용 여부."""
         return self.space.masks(self.current)
 
     def _observe(self, engine: SimulationEngine) -> CityObservation:
         return encode_observation(
-            engine.observe(), layout=self.layout, holidays=self.holidays
+            engine.observe(),
+            layout=self.layout,
+            holidays=self.holidays,
+            state_width=self.state_width,
         )
 
     def _info(self, city: CityObservation | None, blocked: int) -> dict:
@@ -125,24 +155,67 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             "inactive": dict(Counter(r for r in city.inactive_reason if r))
             if city is not None
             else {},
+            "recent_window_counts": (
+                city.window_valid[city.active].sum(axis=0).tolist()
+                if city is not None
+                else [0, 0, 0]
+            ),
             "blocked_actions": blocked,
             "total_blocked_actions": self._blocked,
         }
 
+    def date_schedule(self) -> dict:
+        """다음 날짜와 시민 시드를 재현하는 JSON 호환 상태."""
+        return {
+            "order": [day.isoformat() for day in self._date_order],
+            "position": self._date_position,
+            "rng": self.np_random.bit_generator.state,
+        }
+
+    def restore_date_schedule(self, state: object) -> None:
+        if not isinstance(state, dict) or state.keys() != {"order", "position", "rng"}:
+            raise ValueError("체크포인트의 날짜 순열이 잘못되었습니다.")
+        order = state["order"]
+        position = state["position"]
+        expected = sorted(day.isoformat() for day in self.days)
+        if (
+            not isinstance(order, list)
+            or not all(isinstance(day, str) for day in order)
+            or (order and sorted(order) != expected)
+            or type(position) is not int
+            or not 0 <= position <= len(order)
+        ):
+            raise ValueError("체크포인트의 날짜 순열 또는 읽기 위치가 잘못되었습니다.")
+        try:
+            self.np_random.bit_generator.state = state["rng"]
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("체크포인트의 날짜 난수 상태가 잘못되었습니다.") from exc
+        self._date_order = tuple(date.fromisoformat(day) for day in order)
+        self._date_position = position
+
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
         self.close()
-        # 학습 중에는 날짜를 뽑기 직전 상태부터 복원해 같은 시민·운행 시드를 재현한다.
-        self.episode_rng = self.np_random.bit_generator.state
+        if seed is not None:
+            self._date_order = ()
+            self._date_position = 0
         options = options or {}
         if options.keys() - {"day"}:
             raise ValueError("reset 옵션은 day만 지원합니다.")
+        # 진행 중인 하루는 날짜 선택 직전 상태부터 복원한다.
+        self.episode_schedule = self.date_schedule()
         if "day" in options:
             day = options["day"]
             if day not in self.days:
                 raise ValueError("실행 목록에 없는 날짜입니다.")
         else:
-            day = self.days[int(self.np_random.integers(len(self.days)))]
+            if self._date_position == len(self._date_order):
+                self._date_order = tuple(
+                    self.days[i] for i in self.np_random.permutation(len(self.days))
+                )
+                self._date_position = 0
+            day = self._date_order[self._date_position]
+            self._date_position += 1
         episode_seed = int(self.np_random.integers(2**32))
         engine = self._make_engine(day, episode_seed)
         at = engine.snapshot.at
@@ -179,21 +252,39 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             result.closing_budget.remaining if result.closing_budget else None
         )
         info["decision_active"] = int(current.active.sum())
-        info["seoul"] = asdict(result.reward.seoul)
-        info["truck_work"] = asdict(TruckWork.from_result(result))
+        reward = result.reward
+        work = TruckWork.from_result(result)
+        if terminated:
+            # 144번째 전이에만 추가한다. 중단·Rollout 경계에는 원장과 차량을 그대로 둔다.
+            settlement = self._engine.settle_day()
+            reward = reward.with_settlement(settlement.reward)
+            info["settlement"] = settlement.summary(self.experiment.weights)
+            work = TruckWork.total(
+                (
+                    work,
+                    TruckWork(
+                        completed_delivery=info["settlement"]["completed_delivery"],
+                        completed_pickup=info["settlement"]["completed_pickup"],
+                    ),
+                )
+            )
+        info["seoul"] = asdict(reward.seoul)
+        info["truck_work"] = asdict(work)
         info["by_center"] = {
-            key: asdict(terms) for key, terms in result.reward.by_center.items()
+            key: asdict(terms) for key, terms in reward.by_center.items()
         }
-        if not truncated:
+        if truncated:
+            self._truncated_city = city
+        else:
             self._city = city
         return (
             observation,
-            result.reward.seoul.score(weights=self.experiment.weights),
+            reward.seoul.score(weights=self.experiment.weights),
             terminated,
             truncated,
             info,
         )
 
     def close(self) -> None:
-        self._engine = self._city = None
+        self._engine = self._city = self._truncated_city = None
         self.last_monthly_remaining = None
