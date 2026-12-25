@@ -86,6 +86,11 @@ def _configure(study: optuna.Study, metadata: dict, resume: bool) -> None:
         saved = {"max_minutes": 60, **saved}
         # Only a study interrupted before its first trial can have partially written metadata.
         has_trials = bool(study.get_trials(deepcopy=False))
+        if has_trials and "target_boundaries" not in saved:
+            # 기존 Trial에 당시 저장하지 않은 근거를 소급해 붙이지 않는다.
+            metadata = {
+                key: value for key, value in metadata.items() if key != "target_boundaries"
+            }
         changed = [
             key
             for key, value in metadata.items()

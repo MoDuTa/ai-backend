@@ -282,6 +282,17 @@ def stage_month(
             factor = daejeon_policy.WEIGHT if policy == "C" else 1.0
             value = f"(CASE WHEN {slots} > 0 THEN {factor} WHEN {slots} = 0 THEN 1 END)::FLOAT"
         expressions.append(f"CASE WHEN {condition} THEN {value} END AS {name}")
+    if guarded and horizon.max_minutes == 120:
+        # 기간 마스킹에서 살아남은 추정 구간만 근거에 포함한다.
+        for lo, hi in horizon.intervals:
+            marker = f"last_estimate_{lo}_{hi}"
+            expressions.append(
+                f"CASE WHEN f.prediction_at_kst <= ?::TIMESTAMP "
+                f"AND y.{marker} < ?::TIMESTAMP THEN y.{marker} END AS {marker}"
+            )
+            params.extend(
+                (boundary - timedelta(minutes=hi), boundary - timedelta(weeks=4))
+            )
     observations = ", ".join(expressions)
     has_label = " OR ".join(f"{name} IS NOT NULL" for name in target_cols)
     db.sql(

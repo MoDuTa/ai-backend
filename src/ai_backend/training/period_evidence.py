@@ -1,0 +1,113 @@
+"""120분 모델 C에 사용한 거래 정답의 실제 시간 경계."""
+
+from datetime import datetime, time, timedelta, timezone
+
+from ai_backend.training.model_c_data import parse_months, period_cutoffs
+
+KST = timezone(timedelta(hours=9))
+SCHEMA_VERSION = 1
+
+
+def target_boundaries(db, staged, cutoffs, training, intervals, *, estimates):
+    """기간 필터가 적용된 Parquet의 정답 열만 읽어 월별 마지막 표본을 확인한다."""
+    columns = []
+    for lo, hi in intervals:
+        interval = f"{lo}_{hi}"
+        valid = (
+            f"target_rental_{interval} IS NOT NULL "
+            f"OR target_return_{interval} IS NOT NULL"
+        )
+        columns.append(f"max(prediction_at_kst) FILTER (WHERE {valid})")
+        if estimates == "seoul":
+            columns.append(
+                f"bool_or(last_estimate_{interval} IS NOT NULL) FILTER (WHERE {valid})"
+            )
+        elif estimates == "daejeon":
+            columns.append(
+                f"bool_or(estimated_slots_{interval} > 0) FILTER (WHERE {valid})"
+            )
+        else:
+            columns.append("false")
+    query = "SELECT " + ", ".join(columns) + " FROM read_parquet(?)"
+    rows = []
+    for month, path in staged.items():
+        boundary = datetime.combine(cutoffs[month], time.min, KST)
+        [observed] = db.execute(query, [str(path)]).fetchall()
+        for (_, minutes), (last, estimated) in zip(
+            intervals, zip(observed[::2], observed[1::2], strict=True), strict=True
+        ):
+            if last is None:
+                continue
+            start = (
+                last.replace(tzinfo=KST)
+                if last.tzinfo is None
+                else last.astimezone(KST)
+            )
+            rows.append(
+                {
+                    "partition": "training" if month in training else "validation",
+                    "kind": "transactions",
+                    "minutes": minutes,
+                    "prediction_at": start.isoformat(),
+                    "target_end": (start + timedelta(minutes=minutes)).isoformat(),
+                    "split_end": boundary.isoformat(),
+                    **({"include_estimated_zeros": True} if estimated else {}),
+                }
+            )
+    return rows
+
+
+def optuna_period_evidence(study):
+    """공유 Study 또는 복사한 설정에 실제로 남은 정답 근거만 전달한다."""
+    if study.get("max_minutes") == 120 and "target_boundaries" in study:
+        return {
+            "training_months": study["training_months"],
+            "targets": study["target_boundaries"],
+        }
+    return None
+
+
+def add_optuna_boundaries(boundaries, evidence, validation_months):
+    """원래 Study의 학습과 검증을 최종 모델의 분할과 구별한다."""
+    result = {"schema_version": SCHEMA_VERSION, "targets": list(boundaries)}
+    if evidence is None:
+        return result
+    try:
+        training = parse_months(evidence["training_months"])
+        if (
+            not training
+            or not validation_months
+            or max(training) >= min(validation_months)
+        ):
+            raise ValueError
+        splits = {"training": training, "validation": validation_months}
+        cutoffs = {role: period_cutoffs(months) for role, months in splits.items()}
+        intervals = (30, 60, 120)
+        seen = set()
+        for row in evidence["targets"]:
+            partition = row["partition"]
+            start, end, cutoff = (
+                datetime.fromisoformat(row[key])
+                for key in ("prediction_at", "target_end", "split_end")
+            )
+            minutes = row["minutes"]
+            if any(stamp.utcoffset() is None for stamp in (start, end, cutoff)):
+                raise ValueError
+            month = start.astimezone(KST).strftime("%Y-%m")
+            key = (partition, month, minutes)
+            if (
+                cutoff != datetime.combine(cutoffs[partition][month], time.min, KST)
+                or row["kind"] != "transactions"
+                or type(minutes) is not int
+                or minutes not in intervals
+                or end != start + timedelta(minutes=minutes)
+                or end > cutoff
+                or key in seen
+            ):
+                raise ValueError
+            seen.add(key)
+            result["targets"].append({**row, "partition": f"optuna_{partition}"})
+    except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as exc:
+        raise ValueError("추천 설정의 Optuna 정답 경계가 올바르지 않습니다.") from exc
+    result["optuna_training_months"] = list(training)
+    return result

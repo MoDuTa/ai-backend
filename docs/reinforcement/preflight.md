@@ -22,9 +22,10 @@
 
 [기간 검사](../../src/ai_backend/rebalancing/evaluation/periods.py)는 KST 기준이다. 모델 C의 학습·검증·튜닝·재학습(`refit_months`)·피처 선정(`feature_selection_months`) 마지막 월보다 나중에 정책 학습을 시작한다. 22시의 120분 거래는 다음 자정을 포함하지 않는다. 자정 재고 정답과 22시 10분의 120분 거래는 다음 분할을 침범한다.
 
-모델과 월별 피처의 `manifest.json`에 아래 근거를 읽을 수 있다. 시각에는 UTC 오프셋을 쓴다. 기존 파일에 없는 시각은 임의로 채우지 않는다. 이 단계는 명세를 검사하며 지도학습 생성기가 근거를 자동으로 발행하는 작업은 남아 있다.
+모델과 월별 피처의 `manifest.json`에서 아래 근거를 읽는다. 시각에는 UTC 오프셋을 쓴다. 서울·대전의 새 120분 모델 C는 학습과 검증이 끝날 때 실제 완료 시각 `period_evidence.artifact_available_at`과 시간 경계 필터를 통과한 마지막 거래 정답을 월·구간별로 저장한다. Optuna Study와 추천 설정에는 당시 사용한 학습·검증 경계가 이어진다. 기존 기록에 없던 값은 소급해 채우지 않는다.
 
-- **모델**의 `period_evidence.available_at`은 회고 실험에서 해당 모델을 사용할 수 있는 최초 시각이다. `period_evidence.targets`에는 사용 분할별 마지막 표본을 기록한다. 각 행은 `prediction_at`, `minutes`, `kind`(`transactions` 또는 `inventory`), `split_end`(배타적 마감)를 담는다. 학습·선정 마지막 월의 120분 거래 근거를 확인한다.
+- **모델**의 `period_evidence.available_at`은 회고 실험에서 해당 모델을 사용할 수 있었다는 별도 근거가 확인된 시각이다. 자동 기록한 실제 완료 시각이 관측 마감 이전이면 이를 가용성 근거로 쓴다. 과거 평가일보다 늦게 완료한 모델의 경우 실제 완료 기록만으로는 회고 본 실험을 통과하지 않는다.
+- **정답 경계**의 `period_evidence.targets`에는 `partition`, `prediction_at`, `target_end`, `minutes`, `kind`(`transactions` 또는 `inventory`), `split_end`(배타적 마감)를 기록한다. 본 학습, 검증, Optuna 학습과 검증의 마지막 사용 월은 각각 120분 거래 근거를 확인한다.
 - **추정 0건**을 쓴 분할에만 `include_estimated_zeros: true`와 가장 늦게 확인된 근거 `estimated_zero`를 담는다. `event_time`과 `available_at`을 확인하고 `estimation_method`가 `future_28d`인 경우에만 28일 대기를 검사한다. 날짜가 지났다는 사실만으로 증거가 확보됐다고 보지 않는다.
 - **월별 피처**는 선택 열에 따라 `rental_profile`·`usual_pf`의 `end_exclusive`를 검사한다. `period_evidence["YYYY-MM-DD"]`에는 자료별·회차별 가장 늦은 근거를 배열로 담는다. `source`는 `weather`, `pressure`, `sd`, `od`, `dc` 중 하나다. `decision_at`을 생략할 수 있는 것은 자정부터 유효한 정적 이웃 관계뿐이다. 날씨는 발표 시각을 `available_at`으로 기록한다. 예시는 한 회차이며 하루 검사는 144회차 기준이다.
 

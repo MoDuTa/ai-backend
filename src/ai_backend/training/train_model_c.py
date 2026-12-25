@@ -73,6 +73,10 @@ from ai_backend.training.model_c_preparation import (
 )
 from ai_backend.training.model_diagnostics import TrainingDiagnostics
 from ai_backend.training.monthly_checkpoint import MonthlyCheckpoint
+from ai_backend.training.period_evidence import (
+    add_optuna_boundaries,
+    optuna_period_evidence,
+)
 from ai_backend.training.prediction_horizons import (
     DEFAULT_HORIZON,
     SUPPORTED_HORIZONS,
@@ -447,6 +451,7 @@ def train_model_c(
     require_tracking: bool = False,
     tuning_origin: dict | None = None,
     tuning_validation_months: tuple[str, ...] = (),
+    copied_optuna_evidence: dict | None = None,
     tuning_local_only: bool = False,
     source_study: dict | None = None,
 ) -> Path:
@@ -602,6 +607,16 @@ def train_model_c(
             ),
         ) as data:
             references = [dataset_reference(item) for item in data.inputs]
+            period_evidence = None
+            if horizon.max_minutes == 120:
+                optuna_evidence = (
+                    optuna_period_evidence(tuning_origin)
+                    if tuning_origin is not None
+                    else copied_optuna_evidence
+                )
+                period_evidence = add_optuna_boundaries(
+                    data.target_boundaries, optuna_evidence, study_months
+                )
             policy = (
                 daejeon_policy.metadata(data.target_basis) if region == DAEJEON else {}
             )
@@ -811,6 +826,12 @@ def train_model_c(
         report(Progress("save", "저장 모델 확인 및 검증 결과 저장 중", count, 1))
         manifest = artifacts.verified_manifest()
         manifest["resumed_targets"] = restored_targets
+        if period_evidence is not None:
+            # 실제 완료 시각을 과거 재현용 available_at으로 소급하지 않는다.
+            manifest["period_evidence"] = {
+                **period_evidence,
+                "artifact_available_at": datetime.now(created_at.tzinfo).isoformat(),
+            }
         saved = artifacts.bundle
         if (
             source_study is not None
@@ -926,6 +947,7 @@ def _parse_refit_config(payload: dict, region: str):
     if "target_choice" in payload and payload.pop("target_choice") not in policies(region):
         raise ValueError("추천 설정의 정답 정책과 지역이 다릅니다.")
     groups = training_groups(payload.pop("training_features", None), region)
+    payload.pop("optuna_period_evidence", None)
     local_only = payload.pop("local_only", False)
     if type(local_only) is not bool:
         raise ValueError("추천 설정의 local_only는 불리언이어야 합니다.")
@@ -1001,6 +1023,7 @@ def main() -> None:
         # 추천 피처와 정책은 같은 설정 파일 사본에서 복원한다.
         payload = load_training_settings(args.settings) if args.settings else None
         choice = payload.get("target_choice") if payload is not None else None
+        optuna_evidence = payload.get("optuna_period_evidence") if payload else None
         settings, study_months, tuning_local_only, groups = (
             _parse_refit_config(payload, args.region)
             if payload is not None
@@ -1031,6 +1054,7 @@ def main() -> None:
             selection_metric=args.selection_metric,
             settings=settings,
             tuning_validation_months=study_months,
+            copied_optuna_evidence=optuna_evidence,
             training_features=groups,
             tuning_local_only=tuning_local_only,
             progress=lambda event: print(event.message, flush=True),

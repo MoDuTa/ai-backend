@@ -34,6 +34,7 @@ from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR, month_range
 from ai_backend.rebalancing.regions import supported as rl_supported
 from ai_backend.scratch import scratch_status
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
+from ai_backend.training.period_evidence import optuna_period_evidence
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.resource_estimate import EstimateInput
 from ai_backend.training.run_history import (
@@ -1033,6 +1034,11 @@ def dashboard(
             expected_datasets=pinned,
             tuning_origin=origin,
             tuning_validation_months=study_months,
+            copied_optuna_evidence=(
+                optuna_period_evidence(recommendation[0])
+                if recommendation is not None and origin is None
+                else None
+            ),
             tuning_local_only=bool(
                 (copied and copied.local_only)
                 or (recommendation and recommendation[0].get("local_only"))

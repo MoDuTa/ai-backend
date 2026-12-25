@@ -285,6 +285,7 @@ def snapshot_model(run: ModelRun, folder: Path) -> ModelRun:
         or snapshot.manifest.get("selection_metric")
         != run.manifest.get("selection_metric")
         or snapshot.manifest.get("tuning_origin") != run.manifest.get("tuning_origin")
+        or snapshot.manifest.get("period_evidence") != run.manifest.get("period_evidence")
         or comparison_model(snapshot.manifest) != comparison_model(run.manifest)
     ):
         raise ValueError(

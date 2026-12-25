@@ -147,6 +147,7 @@ def _portable_report(report: dict) -> dict:
             "datasets",
             "training_rows",
             "validation_rows",
+            "target_boundaries",
             "target_basis",
             "scoring_version",
             "selection_metric",

@@ -1,0 +1,172 @@
+"""서울·대전 실제 학습과 Optuna의 기간 근거가 같은 표본을 가리키는지 확인한다."""
+
+import json
+from contextlib import nullcontext
+from datetime import date, datetime, timedelta
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from test_prediction_horizons import EXPECTED, make_month
+
+from ai_backend.features.regions import DAEJEON, SEOUL
+from ai_backend.rebalancing.evaluation.periods import check_model_period
+from ai_backend.training import train_model_c as model_training
+from ai_backend.training.build_targets import (
+    ESTIMATED_TARGET_BASIS,
+    RECORDED_TARGET_BASIS,
+)
+from ai_backend.training.daejeon_policy import metadata
+from ai_backend.training.evaluate_model_c import snapshot_model
+from ai_backend.training.model_c_preparation import prepare_model_c_data
+from ai_backend.training.model_catalog import read_model_run
+from ai_backend.training.period_evidence import KST, optuna_period_evidence
+from ai_backend.training.prediction_horizons import PredictionHorizon
+from ai_backend.training.study_sharing import publish_study, read_shared_study
+from ai_backend.training.train_model_c import Selection, train_model_c
+from ai_backend.training.tune_model_c import study_summary, tune_model_c
+from ai_backend.training.tuning_origin import trial_origin
+from ai_backend.training.tuning_space import build_tuning_space
+
+HORIZON = PredictionHorizon(120)
+
+
+def make_inputs(root, region):
+    for day in (datetime(2025, 6, 30, 21), datetime(2025, 7, 31, 21)):
+        features, targets = make_month(root, day, EXPECTED)
+        if region == DAEJEON:
+            for path in features, targets:
+                table = pq.read_table(path).to_pydict()
+                table["station_no"] = ["ST0001"] * len(table["station_no"])
+                pq.write_table(pa.table(table), path)
+        info = {
+            "region": region,
+            "month": day.strftime("%Y-%m"),
+            "max_minutes": 120,
+            "target_basis": RECORDED_TARGET_BASIS,
+            "target_columns": list(HORIZON.target_columns),
+            "target_windows": ["0_30", "30_60", "60_120"],
+        }
+        if region == DAEJEON:
+            info.update(metadata(RECORDED_TARGET_BASIS))
+        targets.with_name("manifest.json").write_text(
+            json.dumps(info), encoding="utf-8"
+        )
+
+
+@pytest.mark.parametrize("region", [SEOUL, DAEJEON])
+def test_study_and_saved_model_record_actual_boundaries(tmp_path, monkeypatch, region):
+    monkeypatch.setattr(model_training, "tracked_run", lambda *a, **kw: nullcontext())
+    datasets = tmp_path / "sets"
+    make_inputs(datasets, region)
+    choice = Selection("features-base", ("2025-06",), "2025-07", "2025-07", 120)
+    space = build_tuning_space(
+        "lightgbm", ranges={}, fixed_settings={"rounds": 1, "num_threads": 1}
+    )
+    study = tune_model_c(datasets, choice, space, region=region, n_trials=1)
+    report = study_summary(study)
+    drive = tmp_path / "drive"
+    drive.mkdir()
+    digest = publish_study(drive, report)
+    shared = read_shared_study(drive, report["study_uuid"], digest, region=region)
+    origin = trial_origin(shared, shared["ranking"][0]["trial"])
+    assert origin["target_boundaries"] == report["target_boundaries"]
+    started = datetime.now(KST)
+    fitted = train_model_c(
+        datasets,
+        tmp_path / "models",
+        choice,
+        region=region,
+        tracking_dir=tmp_path / "tracking",
+        settings=origin["training_settings"],
+        **(
+            {"tuning_origin": origin, "source_study": shared}
+            if region == SEOUL
+            else {
+                "tuning_validation_months": ("2025-07",),
+                "copied_optuna_evidence": optuna_period_evidence(shared),
+            }
+        ),
+    )
+    manifest = json.loads((fitted / "manifest.json").read_bytes())
+    evidence = manifest["period_evidence"]
+    finished = datetime.fromisoformat(evidence["artifact_available_at"])
+    assert started <= finished <= datetime.now(KST)
+    assert "available_at" not in evidence
+    rows = {
+        row["partition"]: row for row in evidence["targets"] if row["minutes"] == 120
+    }
+    assert len(evidence["targets"]) == 12
+    for split in ("training", "optuna_training"):
+        assert rows[split]["prediction_at"] == "2025-06-30T22:00:00+09:00"
+        assert (
+            rows[split]["target_end"]
+            == rows[split]["split_end"]
+            == "2025-07-01T00:00:00+09:00"
+        )
+    for split in ("validation", "optuna_validation"):
+        assert rows[split]["prediction_at"] == "2025-07-31T22:00:00+09:00"
+        assert (
+            rows[split]["target_end"]
+            == rows[split]["split_end"]
+            == "2025-08-01T00:00:00+09:00"
+        )
+
+    record = {**manifest, "tuning_months": manifest["tuning_validation_months"]}
+    assert check_model_period(record, date(2025, 8, 2), "본 실험") == [
+        "모델 사용 가능 시각"
+    ]
+    future = max(finished.date(), date(2025, 8, 2)) + timedelta(days=2)
+    assert not check_model_period(record, future, "본 실험", lead_minutes=2)
+    selected = read_model_run(fitted, "local")
+    changed = {**evidence, "artifact_available_at": future.isoformat() + "T00:00:00+09:00"}
+    (fitted / "manifest.json").write_text(
+        json.dumps({**manifest, "period_evidence": changed}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="모델 파일이 변경됐습니다"):
+        snapshot_model(selected, tmp_path / "snapshot")
+    evidence["targets"].remove(rows["optuna_validation"])
+    assert check_model_period(record, future, "본 실험") == [
+        "120분 Optuna 검증 정답 경계"
+    ]
+    rows["optuna_training"]["target_end"] = "2025-07-01T00:10:00+09:00"
+    with pytest.raises(ValueError, match="정답 종료 시각"):
+        check_model_period(record, future, "본 실험")
+
+
+def test_seoul_attests_only_estimates_retained_after_masking(tmp_path):
+    sources = {
+        "2025-06": make_month(tmp_path, datetime(2025, 6, 30, 21), EXPECTED),
+        "2025-07": make_month(tmp_path, datetime(2025, 7, 1, 21), EXPECTED),
+    }
+    for month, (_, target) in sources.items():
+        target.with_name("manifest.json").write_text(
+            json.dumps({"target_basis": ESTIMATED_TARGET_BASIS}), encoding="utf-8"
+        )
+        data = pq.read_table(target).to_pydict()
+        for lo, hi in HORIZON.intervals:
+            data[f"last_estimate_{lo}_{hi}"] = pa.array(
+                [None] * 18, type=pa.timestamp("us")
+            )
+        # 직후 4주 내 근거가 확인될 수 없는 표본은 마스킹한다. 오래된 표식의
+        # 경우에도 데이터 파일에 없는 실제 공개 시각을 기록하지 않는다.
+        stamp = (
+            datetime(2025, 6, 30, 22)
+            if month == "2025-06"
+            else datetime(2025, 7, 1, 22)
+        )
+        data["last_estimate_60_120"] = [stamp, *([None] * 17)]
+        pq.write_table(pa.table(data), target)
+    with prepare_model_c_data(
+        tmp_path,
+        "features-base",
+        sources,
+        ("2025-06",),
+        ("2025-07",),
+        threads=1,
+        horizon=HORIZON,
+    ) as prepared:
+        rows = [row for row in prepared.target_boundaries if row["minutes"] == 120]
+    assert "include_estimated_zeros" not in rows[0]
+    assert rows[1]["include_estimated_zeros"]
+    assert "estimated_zero" not in rows[1]

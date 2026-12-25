@@ -133,7 +133,10 @@ def check_model_period(
         )
     refit = set(model.get("refit_months") or ())
     selection = set(model.get("feature_selection_months") or ())
-    months = set(training) | selected | refit | selection
+    evidence = model.get("period_evidence") or {}
+    generated = evidence.get("schema_version") == 1
+    optuna_training = set(evidence.get("optuna_training_months") or ())
+    months = set(training) | selected | refit | selection | optuna_training
     for month in months:
         if date.fromisoformat(f"{month}-01").isoformat()[:7] != month:
             raise ValueError("모델 C 월 기록은 YYYY-MM 형식이어야 합니다.")
@@ -141,30 +144,52 @@ def check_model_period(
         raise PeriodConflict(
             f"{purpose}은 모델 C 학습·검증·튜닝에 이미 사용한 마지막 월({max(months)}) 이후여야 합니다."
         )
-    evidence = model.get("period_evidence") or {}
     cutoff = datetime.combine(first_day, time(), KST) - timedelta(minutes=lead_minutes)
     available = _at(evidence["available_at"]) if evidence.get("available_at") else None
     if available and available > cutoff:
         raise PeriodConflict(f"{purpose} 시작 후에 사용 가능한 모델 C입니다.")
+    if available is None and evidence.get("artifact_available_at"):
+        completed = _at(evidence["artifact_available_at"])
+        # 지금 만든 모델의 완료 기록은 과거 재현에서의 가용성을 증명하지 않는다.
+        if completed <= cutoff:
+            available = completed
     missing = []
-    if not evidence.get("available_at"):
+    if available is None:
         missing.append("모델 사용 가능 시각")
+    groups = {
+        "training": (training, "학습"),
+        "validation": (validation, "검증"),
+        "optuna_training": (optuna_training, "Optuna 학습"),
+        "optuna_validation": (tuning, "Optuna 검증"),
+        "refit": (refit, "재학습"),
+        "feature_selection": (selection, "피처 선정"),
+    }
+    if generated and tuning and not optuna_training:
+        missing.append("120분 Optuna 학습 정답 경계")
     # 각 분할·정답 종류별 마지막 학습 표본과 가장 늦게 확인된 추정 근거를 검사한다.
     checked = set()
     for row in evidence.get("targets", []):
         at = _at(row["prediction_at"])
         boundary = _at(row["split_end"])
         month = at.strftime("%Y-%m")
+        partition = row.get("partition") if generated else None
+        if generated:
+            if partition not in groups or month not in groups[partition][0]:
+                raise PeriodConflict("모델 정답 월과 학습·선정 분할이 다릅니다.")
+            if _at(row["target_end"]) != at + timedelta(minutes=row["minutes"]):
+                raise ValueError("모델 정답 종료 시각과 예측 구간이 다릅니다.")
+            boundary = min(boundary, cutoff)
+        elif boundary > cutoff or month not in months:
+            raise PeriodConflict("모델 정답 기간이 기록된 사용 범위를 벗어났습니다.")
         end_of_month = (at.replace(day=1) + timedelta(days=32)).replace(
             day=1, hour=0, minute=0, second=0, microsecond=0
         )
-        if boundary > cutoff or month not in months:
-            raise PeriodConflict("모델 정답 기간이 기록된 사용 범위를 벗어났습니다.")
         # 마지막 사용 월 뒤의 임의로 넓은 split_end로 경계 침범을 숨기지 않는다.
-        if any(
-            group and month == max(group)
-            for group in (training, validation, tuning, refit, selection)
-        ):
+        role_months = (
+            (groups[partition][0],) if generated
+            else (training, validation, tuning, refit, selection)
+        )
+        if any(group and month == max(group) for group in role_months):
             boundary = min(boundary, end_of_month)
         if available:
             boundary = min(boundary, available)
@@ -172,7 +197,7 @@ def check_model_period(
             raise ValueError("잘못된 정답 종류입니다.")
         check_target(at, boundary, row["minutes"], inventory=row["kind"] == "inventory")
         if row["minutes"] == 120 and row["kind"] == "transactions":
-            checked.add(at.strftime("%Y-%m"))
+            checked.add((partition, month))
         if row.get("include_estimated_zeros") and not row.get("estimated_zero"):
             missing.append("추정 0건 근거")
         if row.get("estimated_zero"):
@@ -183,17 +208,18 @@ def check_model_period(
                 )
             except InsufficientInput as exc:
                 missing.append(str(exc))
-    for group, name in (
-        (training, "학습"),
-        (selected, "선정"),
-        (refit, "재학습"),
-        (selection, "피처 선정"),
-    ):
-        if group and max(group) not in checked:
+    required = groups if generated else {
+        "training": (training, "학습"),
+        "selection": (selected, "선정"),
+        "refit": (refit, "재학습"),
+        "feature_selection": (selection, "피처 선정"),
+    }
+    for partition, (group, name) in required.items():
+        if group and (partition if generated else None, max(group)) not in checked:
             missing.append(f"120분 {name} 정답 경계")
     if not selected:
         missing.append("모델 검증·튜닝 월")
-    return missing
+    return list(dict.fromkeys(missing))
 
 
 def feature_period(manifest, day, columns, *, lead_minutes=0):

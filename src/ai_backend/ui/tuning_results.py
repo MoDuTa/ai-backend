@@ -8,6 +8,7 @@ from nicegui import ui
 from ai_backend.features.regions import DAEJEON
 from ai_backend.training import daejeon_policy
 from ai_backend.training.model_c_metrics import SELECTION_METRICS
+from ai_backend.training.period_evidence import optuna_period_evidence
 from ai_backend.training.prediction_horizons import (
     PredictionHorizon,
 )
@@ -471,6 +472,8 @@ class TuningResults:
                 payload["region"] = self.report["region"]
             if self.report.get("local_only"):
                 payload["local_only"] = True
+            if evidence := optuna_period_evidence(self.report):
+                payload["optuna_period_evidence"] = evidence
             ui.clipboard.write(
                 json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
             )
