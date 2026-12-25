@@ -24,6 +24,7 @@ from .observations import (
 )
 
 DAY_STEPS = timedelta(days=1) // STEP
+DATE_SAMPLING = "shuffled-without-replacement-v1"
 
 
 def policy_spec(layout: SlotLayout, space: ActionSpace, state_width: int = 56) -> dict:
@@ -73,6 +74,8 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         if type(max_steps) is not int or not 1 <= max_steps <= DAY_STEPS:
             raise ValueError(f"실행 제한은 1~{DAY_STEPS}단계여야 합니다.")
         self.days = tuple(sorted(set(days)))
+        self._date_order: tuple[date, ...] = ()
+        self._date_position = 0
         self.layout = layout
         self.space = ActionSpace(space)
         self._make_engine = make_engine
@@ -161,20 +164,58 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             "total_blocked_actions": self._blocked,
         }
 
+    def date_schedule(self) -> dict:
+        """다음 날짜와 시민 시드를 재현하는 JSON 호환 상태."""
+        return {
+            "order": [day.isoformat() for day in self._date_order],
+            "position": self._date_position,
+            "rng": self.np_random.bit_generator.state,
+        }
+
+    def restore_date_schedule(self, state: object) -> None:
+        if not isinstance(state, dict) or state.keys() != {"order", "position", "rng"}:
+            raise ValueError("체크포인트의 날짜 순열이 잘못되었습니다.")
+        order = state["order"]
+        position = state["position"]
+        expected = sorted(day.isoformat() for day in self.days)
+        if (
+            not isinstance(order, list)
+            or not all(isinstance(day, str) for day in order)
+            or (order and sorted(order) != expected)
+            or type(position) is not int
+            or not 0 <= position <= len(order)
+        ):
+            raise ValueError("체크포인트의 날짜 순열 또는 읽기 위치가 잘못되었습니다.")
+        try:
+            self.np_random.bit_generator.state = state["rng"]
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("체크포인트의 날짜 난수 상태가 잘못되었습니다.") from exc
+        self._date_order = tuple(date.fromisoformat(day) for day in order)
+        self._date_position = position
+
     def reset(self, *, seed: int | None = None, options: dict | None = None):
         super().reset(seed=seed)
         self.close()
-        # 학습 중에는 날짜를 뽑기 직전 상태부터 복원해 같은 시민·운행 시드를 재현한다.
-        self.episode_rng = self.np_random.bit_generator.state
+        if seed is not None:
+            self._date_order = ()
+            self._date_position = 0
         options = options or {}
         if options.keys() - {"day"}:
             raise ValueError("reset 옵션은 day만 지원합니다.")
+        # 진행 중인 하루는 날짜 선택 직전 상태부터 복원한다.
+        self.episode_schedule = self.date_schedule()
         if "day" in options:
             day = options["day"]
             if day not in self.days:
                 raise ValueError("실행 목록에 없는 날짜입니다.")
         else:
-            day = self.days[int(self.np_random.integers(len(self.days)))]
+            if self._date_position == len(self._date_order):
+                self._date_order = tuple(
+                    self.days[i] for i in self.np_random.permutation(len(self.days))
+                )
+                self._date_position = 0
+            day = self._date_order[self._date_position]
+            self._date_position += 1
         episode_seed = int(self.np_random.integers(2**32))
         engine = self._make_engine(day, episode_seed)
         at = engine.snapshot.at

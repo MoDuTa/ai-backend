@@ -97,6 +97,43 @@ def test_gymnasium_checker_and_reproducible_reset(space):
     assert env.action_space.nvec.tolist() == [space.width] * 3
 
 
+def test_date_permutation_exhausts_dates_and_restores_before_reshuffle():
+    third = SECOND + timedelta(days=1)
+
+    def build_third(day, seed):
+        if day == third:
+            return SimulationEngine(
+                replace(DAYS[SECOND], at=AT + timedelta(days=2)), []
+            )
+        return build(day, seed)
+
+    days = [third, FIRST, SECOND, FIRST]
+    env = RebalancingEnv(days, LAYOUT, build_third)
+    _, first = env.reset(seed=17)
+    env.reset(options={"day": FIRST})
+    assert env.date_schedule()["position"] == 1
+    _, second = env.reset()
+    _, third_info = env.reset()
+    assert {info["day"] for info in (first, second, third_info)} == {
+        day.isoformat() for day in set(days)
+    }
+    state = json.loads(json.dumps(env.date_schedule()))
+    state["position"] = True
+    with pytest.raises(ValueError, match="읽기 위치"):
+        env.restore_date_schedule(state)
+    state["position"] = 3
+    other = RebalancingEnv(days, LAYOUT, build_third)
+    other.restore_date_schedule(state)
+    cycle = []
+    for _ in range(3):
+        obs, info = env.reset()
+        restored_obs, restored_info = other.reset()
+        np.testing.assert_array_equal(obs, restored_obs)
+        assert info == restored_info
+        cycle.append(info["day"])
+    assert set(cycle) == set(state["order"])
+
+
 @pytest.mark.parametrize(
     ("space", "action"), [(ActionSpace.MILEAGE, 1), (ActionSpace.JOINT, 3)]
 )

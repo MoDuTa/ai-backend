@@ -61,6 +61,7 @@ def environment(
     history=None,
     routed=False,
     predictor=None,
+    days=(DAY, DAY + timedelta(days=1)),
 ):
     def build(day, seed):
         at = datetime.combine(day, datetime.min.time(), timezone(timedelta(hours=9)))
@@ -129,7 +130,7 @@ def environment(
         )
 
     return RebalancingEnv(
-        [DAY, DAY + timedelta(days=1)],
+        days,
         SlotLayout(("A", "B", "absent"), ("C", "D")),
         build,
         space=space,
@@ -166,27 +167,80 @@ def test_waits_for_first_active_station_before_saving(run):
     "space,train",
     [(ActionSpace.MILEAGE, train_mileage), (ActionSpace.JOINT, train_joint)],
 )
-@pytest.mark.parametrize("limit", [3, 4])
-def test_resume_and_inference_match_uninterrupted(run, space, train, limit):
-    args = {"steps": 12, "settings": SETTINGS, "seed": 17}
-    expected, updates = train(environment(space, limit=limit), **args)
+@pytest.mark.parametrize(
+    "limit,rollout_steps,expected_rollouts",
+    [(3, 3, [3, 3, 3, 3, 2]), (4, 3, [3, 3, 3, 3, 2]), (144, 144, [144, 2])],
+)
+def test_resume_and_inference_match_uninterrupted(
+    run, space, train, limit, rollout_steps, expected_rollouts
+):
+    steps = sum(expected_rollouts)
+    settings = replace(SETTINGS, rollout_steps=rollout_steps, batch_size=rollout_steps)
+    args = {"steps": steps, "settings": settings, "seed": 17}
+    days = [DAY + timedelta(days=i) for i in range(3)]
+
+    def tracked(trace):
+        env = environment(space, limit=limit, days=days)
+        reset = env.reset
+
+        def record(**kwargs):
+            obs, info = reset(**kwargs)
+            if not kwargs.get("options"):
+                trace.append((info["day"], info["episode_seed"]))
+            return obs, info
+
+        env.reset = record
+        return env
+
+    expected_days = []
+    uninterrupted = replace(run, run_id="uninterrupted")
+    expected, updates = train(tracked(expected_days), checkpoint=uninterrupted, **args)
+    assert [r.steps for r in updates] == expected_rollouts
+    assert len({day for day, _ in expected_days[:3]}) == min(3, len(expected_days))
+    before = []
+    interrupted = tracked(before)
 
     def interrupt(_):
         raise InterruptedError
 
     with pytest.raises(InterruptedError):
-        train(
-            environment(space, limit=limit), checkpoint=run, on_update=interrupt, **args
-        )
+        train(interrupted, checkpoint=run, on_update=interrupt, **args)
     (ROOT / ".pending-crash").mkdir()
-    env = environment(space, limit=limit)
+    if limit == 4:
+        restored_env = environment(space, limit=limit, days=days)
+        restored_model, _ = train(
+            restored_env, checkpoint=run, resume=True, **{**args, "steps": 3}
+        )
+        saved_model = load_policy(uninterrupted.run_id, step=3)
+        with torch.no_grad():
+            expected_logs = saved_model.log_probs(
+                saved_model.active_rows(interrupted.current)
+            )
+            restored_logs = restored_model.log_probs(
+                restored_model.active_rows(restored_env.current)
+            )
+        assert torch.equal(expected_logs, restored_logs)
+        assert restored_env.date_schedule() == interrupted.date_schedule()
+    after = []
+    env = tracked(after)
     callbacks = []
     actual, reports = train(
         env, checkpoint=run, resume=True, on_update=callbacks.append, **args
     )
     assert reports == updates and callbacks == reports[1:]
-    assert len(list(ROOT.glob("step-*"))) == 4
-    assert load_policy(run.run_id, step=3).layout == env.layout
+    assert before + (after[1:] if limit == 4 else after) == expected_days
+    assert len(list(ROOT.glob("step-*"))) == len(expected_rollouts)
+    last = f"step-{steps:09d}"
+    saved = torch.load(ROOT / last / "resume.pt", weights_only=True)
+    reference = torch.load(
+        ROOT.with_name(uninterrupted.run_id) / last / "resume.pt", weights_only=True
+    )
+    assert torch.equal(saved["rng"], reference["rng"])
+    assert saved["optimizer"]["param_groups"] == reference["optimizer"]["param_groups"]
+    for key, entry in reference["optimizer"]["state"].items():
+        for name, value in entry.items():
+            assert torch.equal(saved["optimizer"]["state"][key][name], value)
+    assert load_policy(run.run_id, step=rollout_steps).layout == env.layout
     state = torch.random.get_rng_state()
     restored = load_policy(run.run_id, env=env)
     assert torch.equal(state, torch.random.get_rng_state())
@@ -195,12 +249,13 @@ def test_resume_and_inference_match_uninterrupted(run, space, train, limit):
         assert torch.equal(v, actual.state_dict()[k])
         assert torch.equal(v, restored.state_dict()[k])
     env.reset(seed=31)
-    for _ in range(limit):
+    for _ in range(min(limit, 4)):
         a = actual.predict(env.current)
         np.testing.assert_array_equal(a, restored.predict(env.current))
         assert a[-1] == 0
         assert env.step(a)[-1]["blocked_actions"] == 0
-    manifest = json.loads((ROOT / "step-000000012/manifest.json").read_bytes())
+    manifest = json.loads((ROOT / last / "manifest.json").read_bytes())
+    assert len(manifest["date_schedule"]["order"]) == len(days)
     assert manifest["local_only"] and manifest["spec"]["seed"] == 17
     assert manifest["normalization"]["mean"] == actual.mean.tolist()
     assert manifest["spec"]["inputs"]["days"][str(DAY)]["center_mapping_sha256"]

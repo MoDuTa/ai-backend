@@ -14,7 +14,7 @@ import torch
 
 from ai_backend.features.publish_directory import publish_directory
 
-from .gym_env import RebalancingEnv, policy_spec
+from .gym_env import DATE_SAMPLING, RebalancingEnv, policy_spec
 from .joint_policy import ActionSpace
 from .mileage_model import JointModel, MileageModel, StationPolicy
 from .observations import SlotLayout
@@ -195,6 +195,7 @@ class CheckpointRun:
             "torch": str(torch.__version__),
             "threads": torch.get_num_threads(),
             "seed": seed,
+            "date_sampling": DATE_SAMPLING,
             "ppo": asdict(settings),
             "policy": env.policy_spec(),
             "rewards": env.experiment.weights,
@@ -211,7 +212,7 @@ class CheckpointRun:
         root = get_region(self.region).run_path(self.run_id)
         root.mkdir(parents=True, exist_ok=True)
         steps = sum(r.steps for r in reports)
-        # 하루가 끝났으면 다음 날짜 추첨 직전, 아니면 진행 중인 날짜 추첨 직전으로 돌아간다.
+        # 하루 경계에서는 다음 날짜를 선택하고, 진행 중이면 기존 날짜와 행동을 재현한다.
         manifest = {
             "schema": CHECKPOINT_SCHEMA,
             "local_only": True,
@@ -222,9 +223,7 @@ class CheckpointRun:
             "device_label": device_label(model.mean.device.type),
             "normalization": _stats(model),
             "updates": [asdict(r) for r in reports],
-            "episode_rng": env.episode_rng
-            if prefix
-            else env.np_random.bit_generator.state,
+            "date_schedule": env.episode_schedule if prefix else env.date_schedule(),
             "observation_sha256": _observation(env) if prefix else None,
         }
         with TemporaryDirectory(dir=root, prefix=".pending-") as tmp:
@@ -277,7 +276,7 @@ class CheckpointRun:
         optimizer.load_state_dict(saved["optimizer"])
         rng.set_state(saved["rng"])
         prefix = list(saved["actions"].numpy())
-        env.np_random.bit_generator.state = manifest["episode_rng"]
+        env.restore_date_schedule(manifest.get("date_schedule"))
         if steps > manifest["steps"] or prefix:
             env.reset()
         if prefix:
