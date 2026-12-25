@@ -13,6 +13,7 @@ from ai_backend.features.publish_directory import publish_directory
 
 from .engine.mileage import experiment_limits
 from .evaluation.comparison import compare, summarize_case
+from .evaluation.condition_comparison import batch_case
 from .evaluation.input_versions import checked_predictions, freeze_inputs
 from .evaluation.periods import (
     PeriodConflict,
@@ -322,6 +323,11 @@ def run_batch(
         )
         if date_split is not None:
             summary["date_split"] = date_split
+        if region == SEOUL and all("matched" in row for row in rows):
+            summary["condition_cases"] = [
+                batch_case(row["date"], row["matched"]["F-D"]["counts"], row["totals"])
+                for row in rows
+            ]
         if _trial:
             summary["decision"]["recommendation"] = (
                 "고정 후보 최종 시험 결과 · 재선정 금지"

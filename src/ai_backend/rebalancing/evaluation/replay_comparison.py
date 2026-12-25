@@ -71,11 +71,8 @@ def _costs(report):
     }
 
 
-def compare_replays(left, right, region=SEOUL):
-    if left == right:
-        raise ValueError("서로 다른 두 기록을 선택하세요.")
-    a, b = read_replay(left, region), read_replay(right, region)
-    first, second = a[0], b[0]
+def check_replay_inputs(first, second, region=SEOUL, *, strict=False):
+    """일별 집계와 지도 비교가 같은 실행 조건 판정을 사용한다."""
     if first.get("schema") != second.get("schema") or first.get(
         "purpose"
     ) != second.get("purpose"):
@@ -122,7 +119,7 @@ def compare_replays(left, right, region=SEOUL):
         "limits",
         "ledger_sha256",
     )
-    if a[2] != b[2] or any(sig1[k] != sig2[k] for k in fields):
+    if any(sig1[k] != sig2[k] for k in fields):
         raise ValueError("대여소·초기 재고·수요 또는 지급 조건이 다릅니다.")
     if (
         first["minutes"]
@@ -138,6 +135,11 @@ def compare_replays(left, right, region=SEOUL):
         warnings.append("계산 코드 판본이 다름")
     if first["forecast"] != second["forecast"]:
         warnings.append("예측기가 다름")
+    if strict:
+        if warnings:
+            raise ValueError(" · ".join(warnings))
+        if first["minutes"] != second["minutes"]:
+            raise ValueError("배차 주기가 다릅니다.")
     if any(m["scenario"] != m["preset"] for m in (first, second)):
         warnings.append("사용자 설정 포함")
     if {first["preset"], second["preset"]} == {"E", "F"} and any(
@@ -145,6 +147,17 @@ def compare_replays(left, right, region=SEOUL):
         for k in ("training_days", "steps", "code_sha256")
     ):
         warnings.append("정책 학습 조건이 다름")
+    return warnings
+
+
+def compare_replays(left, right, region=SEOUL):
+    if left == right:
+        raise ValueError("서로 다른 두 기록을 선택하세요.")
+    a, b = read_replay(left, region), read_replay(right, region)
+    first, second = a[0], b[0]
+    warnings = check_replay_inputs(first, second, region)
+    if a[2] != b[2]:
+        raise ValueError("대여소·초기 재고·수요 또는 지급 조건이 다릅니다.")
     if any(r["steps"] != 144 or r["balance_error"] for _, r, _, _ in (a, b)):
         raise ValueError("완주 또는 자전거 수량 보존을 확인할 수 없습니다.")
     return {

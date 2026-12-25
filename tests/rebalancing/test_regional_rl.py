@@ -270,6 +270,14 @@ def test_daejeon_day_validation_accepts_an_earlier_registered_day(
     result = validation.validate_day(tmp_path, day, checkpoint=("example", 2, "p"))
     meta = recording.read_manifest(result, CITY)
     assert meta["policy"]["date_split"] == split.identity()
+    rule = validation.validate_day(
+        tmp_path, validation.Settings("C", DAY, "average", 10, region=CITY)
+    )
+    from ai_backend.rebalancing.evaluation.condition_comparison import replay_cases
+
+    cases, skipped = replay_cases([rule, result], CITY)
+    assert not skipped and cases[0]["date"] == DAY.isoformat()
+    assert cases[0]["baseline"]["rental"] == cases[0]["candidate"]["rental"]
     with pytest.raises(ValueError, match="겹칩니다"):
         validation.validate_day(
             tmp_path,
