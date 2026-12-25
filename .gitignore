@@ -24,6 +24,10 @@ drive-token*.json
 
 # Dataset
 data/
+!docs/data/
+docs/data/*
+!docs/data/seoul.md
+!docs/data/daejeon.md
 
 # Model artifacts
 artifacts/

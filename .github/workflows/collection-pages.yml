@@ -7,7 +7,7 @@ on:
   push:
     branches: [develop]
     paths:
-      - 'docs/**'
+      - 'website/**'
       - '.github/workflows/collection-pages.yml'
       - 'src/ai_backend/collection/**'
   workflow_dispatch:
@@ -80,11 +80,11 @@ jobs:
             git -C "$ARCHIVE" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'chore: 날짜별 수집 현황 갱신'
             git -C "$ARCHIVE" push origin HEAD:refs/heads/collection-status-data
           fi
-          mkdir -p docs/status
-          cp "$ARCHIVE"/status/????-??-??.json docs/status/
+          mkdir -p website/status
+          cp "$ARCHIVE"/status/????-??-??.json website/status/
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: docs
+          path: website
 
   deploy:
     needs: build
