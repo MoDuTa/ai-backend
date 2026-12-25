@@ -138,3 +138,5 @@ uv run --locked --env-file .env python -m ai_backend.rebalancing.date_split_shar
 검증일을 선택할 수 있고, 체크포인트의 실제 학습일과 하루라도 겹치면 중단한다.
 서울의 일괄 검증과 서울·대전의 하루 검증에 같은 규칙을 적용한다. 최종 시험은
 등록된 시험일에만 진행하며 실제 학습일과 검증일 모두보다 늦어야 한다.
+
+지역별 일정과 첫 학습부터 조건별 비교까지의 흐름은 [학습·평가 전략](training-strategy.md#8-실행-절차)에 둔다.
