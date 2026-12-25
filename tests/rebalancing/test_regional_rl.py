@@ -229,6 +229,55 @@ def test_supervised_model_and_month_must_match_region(city, tmp_path, monkeypatc
         model(DAY)
 
 
+def test_daejeon_day_validation_accepts_an_earlier_registered_day(
+    city, tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    from ai_backend.rebalancing import date_split_sharing, policy_checkpoints
+    from ai_backend.rebalancing.date_split import DateRole, DateSplit, SplitDay
+    from ai_backend.rebalancing.policies import NoMileage
+    from ai_backend.rebalancing.version import execution_version
+
+    monkeypatch.setitem(regions._REGIONS, CITY, replace(city, mileage_only=True))
+    later = DAY + timedelta(days=1)
+    split = DateSplit(
+        CITY,
+        "v001",
+        DAY,
+        later,
+        (SplitDay(DAY, DateRole.VALIDATION), SplitDay(later, DateRole.TRAIN)),
+    )
+    monkeypatch.setattr(date_split_sharing, "load_registered_split", lambda *_: split)
+    date_split_sharing.publish_date_split(tmp_path, split)
+    forecast = city.inputs().average_version
+    spec = {
+        "policy": {"policy": "E"},
+        "input_version": city.input_version,
+        "mapping_version": city.mapping_version,
+        "predictor_version": forecast,
+        "execution": execution_version(CITY, "development", forecast, "E"),
+        "code_sha256": "code",
+        "date_split": split.identity(),
+        "inputs": {"days": {str(later): {}}},
+    }
+    monkeypatch.setattr(
+        policy_checkpoints,
+        "load_recorded_policy",
+        lambda *args, **kw: (NoMileage(), {"spec": spec, "sha256": {"policy.pt": "p"}}),
+    )
+    day = validation.Settings("E", DAY, "average", 10, region=CITY)
+    result = validation.validate_day(tmp_path, day, checkpoint=("example", 2, "p"))
+    meta = recording.read_manifest(result, CITY)
+    assert meta["policy"]["date_split"] == split.identity()
+    with pytest.raises(ValueError, match="겹칩니다"):
+        validation.validate_day(
+            tmp_path,
+            validation.Settings("E", later, "average", 10, region=CITY),
+            checkpoint=("example", 2, "p"),
+        )
+
+
 def test_same_id_in_both_regions_does_not_mix_models(city, tmp_path, monkeypatch):
     pytest.importorskip("torch")
     pytest.importorskip("gymnasium")

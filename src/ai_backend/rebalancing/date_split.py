@@ -94,16 +94,25 @@ class DateSplit:
         return tuple(row.day for row in self.days if row.role == role)
 
     def require_training_days(self, days: Collection[date]) -> None:
+        self.require_days(days, DateRole.TRAIN)
+
+    def require_days(self, days: Collection[date], role: DateRole) -> None:
+        purpose = {
+            DateRole.TRAIN: "학습",
+            DateRole.VALIDATION: "검증",
+            DateRole.TEST: "최종 시험",
+            DateRole.EXCLUDED: "제외",
+        }[role]
         if not days or any(type(day) is not date for day in days):
-            raise ValueError("학습 날짜가 필요합니다.")
+            raise ValueError(f"{purpose} 날짜가 필요합니다.")
         if len(set(days)) != len(days):
-            raise ValueError("학습 날짜가 중복되었습니다.")
+            raise ValueError(f"{purpose} 날짜가 중복되었습니다.")
         roles = {row.day: row.role for row in self.days}
         for day in days:
-            role = roles.get(day)
-            if role != DateRole.TRAIN:
-                label = role.value if role is not None else "날짜표 범위 밖"
-                raise ValueError(f"{day}은 학습에 사용할 수 없습니다. ({label})")
+            actual = roles.get(day)
+            if actual != role:
+                label = actual.value if actual is not None else "날짜표 범위 밖"
+                raise ValueError(f"{day}은 {purpose}에 사용할 수 없습니다. ({label})")
 
     def records(self) -> list[dict]:
         return [

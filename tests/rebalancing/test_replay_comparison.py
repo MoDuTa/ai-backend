@@ -256,6 +256,15 @@ def test_reused_date_and_tuning_period_block_before_claim(candidate):
     assert not holdout._claims().exists()
 
 
+def test_final_trial_is_after_every_policy_training_day(candidate):
+    entry, save = candidate
+    # F의 학습일 한 날이 검증과 겹치지는 않지만 예약 시험일보다 늦다.
+    entry["policies"]["7"]["F"]["spec"]["inputs"]["days"][-1] = "2025-04-04"
+    with pytest.raises(ValueError, match="최종 시험일은 모든 학습일과 검증일 이후"):
+        holdout.Trial(save())
+    assert not holdout._claims().exists()
+
+
 @pytest.mark.parametrize("selection", [[], ["2025-03"], ["2025-06"]])
 def test_final_requires_selection_before_validation_and_trial(candidate, selection):
     entry, save = candidate

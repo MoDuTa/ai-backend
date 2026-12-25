@@ -14,7 +14,12 @@ from ai_backend.features.publish_directory import publish_directory
 from .engine.mileage import experiment_limits
 from .evaluation.comparison import compare, summarize_case
 from .evaluation.input_versions import checked_predictions, freeze_inputs
-from .evaluation.periods import PeriodConflict, check_model_period
+from .evaluation.periods import (
+    PeriodConflict,
+    check_model_period,
+    check_policy_dates,
+    check_policy_evaluation,
+)
 from .evaluation.preflight import Preflight
 from .evaluation.scenarios import run_cases
 from .evaluation.supervised import ModelCSource, digest
@@ -45,9 +50,9 @@ def _check_pair(e, f, days):
     ):
         if left[key] != right[key]:
             raise ValueError(f"E·F 학습 조건이 다릅니다. {key}")
-    training = tuple(date.fromisoformat(d) for d in left["inputs"]["days"])
-    if not training or max(training) >= min(days):
-        raise ValueError("정책 학습 마지막 날 이후의 검증일을 선택하세요.")
+    if left.get("date_split") != right.get("date_split"):
+        raise ValueError("E·F의 학습 날짜표 판본이 다릅니다.")
+    check_policy_dates(left["inputs"]["days"], days)
     if e["steps"] != f["steps"] or any(
         left["policy"][k] != right["policy"][k] for k in ("station_ids", "center_ids")
     ):
@@ -77,6 +82,7 @@ def _policies(ids_e, ids_f, days, *, region, purpose, frozen=None):
         identity = (
             spec.get("experiment", {}),
             spec["inputs"],
+            spec.get("date_split"),
             spec["holidays"],
             spec["code_sha256"],
             left["steps"],
@@ -126,8 +132,7 @@ def run_batch(
         or len(set(seeds)) != len(seeds)
     ):
         raise ValueError("중복 없는 검증일과 시민 시드가 필요합니다.")
-    if test_days and max(days) >= min(test_days):
-        raise ValueError("최종 시험일은 검증일 이후로 분리하세요.")
+    check_policy_dates((), days, test_days)
     area = get_region(region)
     if area.mileage_only:
         raise ValueError("대전은 A~G 일괄 실험 대신 마일리지 하루 검증을 사용하세요.")
@@ -145,10 +150,24 @@ def run_batch(
     if _trial:
         purpose = _trial.entry.get("purpose", DEVELOPMENT)
     check_purpose(purpose)
+    validation_days = (
+        tuple(date.fromisoformat(d) for d in _trial.entry["validation_dates"])
+        if _trial
+        else days
+    )
     pairs, records = _policies(
-        ids_e, ids_f, days, region=region, purpose=purpose, **pinned
+        ids_e, ids_f, validation_days, region=region, purpose=purpose, **pinned
     )
     spec = next(iter(records.values()))["E"]["spec"]
+    date_split = check_policy_evaluation(
+        drive,
+        region,
+        spec,
+        validation_days=validation_days,
+        test_days=days if _trial else test_days,
+    )
+    if _trial and _trial.entry.get("date_split") != date_split:
+        raise PeriodConflict("최종 시험의 날짜표가 검증 당시 판본과 다릅니다.")
     experiment = Experiment(**spec.get("experiment", {}))
     training = spec["inputs"]["days"]
     # 이전 일괄 기록은 학습 날짜 목록만 저장했고 시민 반응은 기본값이었다.
@@ -158,7 +177,7 @@ def run_batch(
         else -1.5
     )
     code_hash = _code_hash()
-    training_start = min(next(iter(records.values()))["E"]["spec"]["inputs"]["days"])
+    training_start = min(training)
     root = area.directory("experiments")
     root.mkdir(parents=True, exist_ok=True)
     output = root / (_trial.output if _trial else uuid4().hex)
@@ -176,7 +195,7 @@ def run_batch(
         ) as audit,
     ):
         stage = Path(tmp) / "result"
-        audit.policy(training, seeds)
+        audit.policy(training, seeds, validation_days=validation_days if _trial else ())
         audit.report["training_seeds"] = list(pairs)
         stage.mkdir()
         datasets = datasets or inputs.datasets(drive)
@@ -240,10 +259,7 @@ def run_batch(
                 test_days,
             )
         if _trial:
-            validation = [
-                date.fromisoformat(d) for d in _trial.entry["validation_dates"]
-            ]
-            versions = freeze_inputs(drive, datasets, source, [*validation, *days])
+            versions = freeze_inputs(drive, datasets, source, [*validation_days, *days])
             if versions != _trial.entry["input_versions"]:
                 raise ValueError(
                     "검증 때 고정한 입력 경로 또는 월별 피처·평소 이용량 판본이 다릅니다."
@@ -304,6 +320,8 @@ def run_batch(
             preflight=audit.report["months"],
             files=files,
         )
+        if date_split is not None:
+            summary["date_split"] = date_split
         if _trial:
             summary["decision"]["recommendation"] = (
                 "고정 후보 최종 시험 결과 · 재선정 금지"

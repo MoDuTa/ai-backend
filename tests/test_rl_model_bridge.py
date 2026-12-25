@@ -100,19 +100,25 @@ def test_real_boosters_to_mileage_policy(tmp_path, monkeypatch):
         "bridge",
         "E",
         date(2024, 3, 1),
-        date(2024, 3, 2),
+        date(2024, 3, 3),
         42,
         2,
         model_id=key,
         models_dir=models,
         experiment=experiment,
+        selected_days=(date(2024, 3, 1), date(2024, 3, 3)),
     )
+    day = date(2024, 3, 2)
     split = DateSplit(
         "seoul",
         "v001",
         request.first,
         request.last,
-        tuple(SplitDay(day, DateRole.TRAIN) for day in request.days),
+        (
+            SplitDay(request.first, DateRole.TRAIN),
+            SplitDay(day, DateRole.VALIDATION),
+            SplitDay(request.last, DateRole.TRAIN),
+        ),
     )
     monkeypatch.setattr(date_split_sharing, "load_registered_split", lambda *_: split)
     date_split_sharing.publish_date_split(drive, split)
@@ -127,7 +133,6 @@ def test_real_boosters_to_mileage_policy(tmp_path, monkeypatch):
     saved = run(saved.request(4, models_dir=models))
     assert saved.steps == 4
     checkpoint = (saved.run_id, 4, saved.checksum)
-    day = date(2024, 3, 3)
     with pytest.raises(ValueError, match="동일한 모델"):
         validate_day(drive, Settings("E", day, "average", 10), checkpoint=checkpoint)
     result = validate_day(

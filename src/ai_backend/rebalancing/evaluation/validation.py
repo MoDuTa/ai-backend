@@ -19,7 +19,7 @@ from .day import run_day
 from .diagnostics import PolicyDiagnostics
 from .dispatch import mock_network
 from .holdout import check_unused, record_usage
-from .periods import check_model_period
+from .periods import check_model_period, check_policy_evaluation
 from .preflight import Preflight
 from .recording import Recorder, publish, root
 from .request_samples import RequestIndex, RequestSample
@@ -74,7 +74,7 @@ class Settings:
         )
 
 
-def _policy(settings, checkpoint):
+def _policy(drive, settings, checkpoint):
     kind = settings.preset_config[1]
     if kind in ("none", "rule"):
         return (NoMileage() if kind == "none" else ForecastMileage()), {"kind": kind}
@@ -104,16 +104,17 @@ def _policy(settings, checkpoint):
         )
     ):
         raise ValueError("학습과 검증의 지역 입력 또는 예측기 판본이 다릅니다.")
-    days = spec["inputs"]["days"]
-    if max(days) >= settings.day.isoformat():
-        raise ValueError("정책 학습일 이후의 날짜를 선택하세요.")
+    date_split = check_policy_evaluation(
+        drive, settings.region, spec, validation_days=(settings.day,)
+    )
     return model, {
         "kind": kind,
         "execution": spec["execution"],
         "run_id": run_id,
         "steps": step,
         "sha256": checksum,
-        "training_days": days,
+        "training_days": spec["inputs"]["days"],
+        **({"date_split": date_split} if date_split is not None else {}),
         "predictor_version": spec["predictor_version"],
         "code_sha256": spec["code_sha256"],
     }
@@ -130,7 +131,7 @@ def validate_day(
     base.mkdir(parents=True, exist_ok=True)
     key = uuid4().hex
     progress("정책과 수요 예측 자료 확인")
-    policy, version = _policy(settings, checkpoint)
+    policy, version = _policy(drive, settings, checkpoint)
     trained = version.get("predictor_version", "")
     if (
         trained

@@ -284,11 +284,52 @@ def test_reserve_final_dates_and_require_matched_policies():
         experiments._check_pair(e, f, [AT.date()])
     f["spec"]["purpose"] = "development"
     experiments._check_pair(e, f, [AT.date()])
-    with pytest.raises(ValueError, match="학습 마지막"):
+    with pytest.raises(ValueError, match="학습일과 검증일이 겹칩니다"):
         experiments._check_pair(e, f, [date(2025, 2, 12)])
     f["spec"]["seed"] = 4
     with pytest.raises(ValueError, match="seed"):
         experiments._check_pair(e, f, [AT.date()])
+
+
+def test_batch_checked_dates_use_registered_weeks_before_loading_model(
+    tmp_path, monkeypatch
+):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+
+    split = load_registered_split("seoul")
+    publish_date_split(tmp_path, split)
+    monkeypatch.chdir(tmp_path)
+    early, *_, late = split.dates(DateRole.VALIDATION)
+    actual_training = split.dates(DateRole.TRAIN)
+    spec = {
+        "date_split": split.identity(),
+        "inputs": {"days": {str(day): {} for day in actual_training}},
+    }
+    records = {42: {"E": {"spec": spec}}}
+    monkeypatch.setattr(experiments, "_policies", lambda *args, **kwargs: ({}, records))
+
+    def stop_at_model(*args, **kwargs):
+        raise RuntimeError("수요 예측기 준비 단계 도달")
+
+    monkeypatch.setattr(experiments, "ModelCSource", stop_at_model)
+    with pytest.raises(RuntimeError, match="준비 단계 도달"):
+        experiments.run_batch(tmp_path, None, [early, late], [42], ["e"], ["f"], 0)
+    with pytest.raises(ValueError, match="학습일과 검증일이 겹칩니다"):
+        experiments.run_batch(
+            tmp_path, None, [actual_training[-1]], [42], ["e"], ["f"], 0
+        )
+    with pytest.raises(ValueError, match="최종 시험일은 모든 학습일과 검증일 이후"):
+        experiments.run_batch(
+            tmp_path,
+            None,
+            [early],
+            [42],
+            ["e"],
+            ["f"],
+            0,
+            test_days=[late],
+        )
 
 
 def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_inputs):
