@@ -26,7 +26,7 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 [로컬 화면](http://127.0.0.1:8080)을 엽니다. 다른 서비스가 8080을 사용 중이면 실행 명령 끝에 `--port 8081`을 붙입니다.
 
-경로를 저장하려면 기존 `.env`를 유지하고 파일이 없을 때만 [.env.example](../../.env.example)을 복사합니다. `MODUTA_DRIVE_ROOT`에 로컬 동기화 폴더를 지정한 다음 아래처럼 실행합니다. 인증 정보와 `.env`는 커밋하지 않습니다.
+경로를 저장하려면 기존 `.env`를 유지하고 파일이 없을 때만 [.env.example](../../.env.example)을 복사합니다. `MODUTA_DRIVE_ROOT`에 로컬 동기화 폴더를 지정하고 `MODUTA_OPERATOR_ID`와 `MODUTA_OPERATOR_NAME`에 본인의 실행자 ID와 이름을 입력합니다. 아래 명령으로 설정을 적용합니다. 인증 정보와 `.env`는 커밋하지 않습니다.
 
 ```powershell
 uv run --locked --env-file .env python -m ai_backend.ui.dashboard
@@ -45,8 +45,8 @@ uv run --locked --group rl python -m ai_backend.ui.dashboard
 | 목적 | 문서 |
 | --- | --- |
 | 원본 수집과 누락 복구 | [자동 수집](../operations/runbook.md#자동-수집과-누락-복구) · [정제 및 복구](#데이터-준비) |
-| 서울 자료 처리 | [서울 정제 명령](../data/seoul.md#정제-작업별-실행-명령) · [학습 재현](guide.md) |
-| 대전 자료 처리 | [대전 정제 명령](../data/daejeon.md#정제-작업별-실행-명령) · [학습 재현](guide.md) |
+| 서울 자료 처리 | [서울 정제 명령](../data/seoul.md#정제-작업별-실행-명령) · [학습 재현](#서울-따릉이-첫-실행) |
+| 대전 자료 처리 | [대전 정제 명령](../data/daejeon.md#정제-작업별-실행-명령) · [학습 재현](#대전-타슈-첫-실행) |
 | 학습부터 검증까지 | [월별 생성](#월별-생성과-입력-점검) · [학습과 재개](#일반-학습과-중단-후-재개) · [튜닝과 워크플로우](#튜닝과-자동-실행) · [평가](../experiments/plan.md#평가-지표와-표본-고정) |
 | 원격 학습과 연동 | [Drive와 Worker](../operations/runbook.md#drive-권한과-pc-worker) · [요청 서버와 추론 API](../inference/architecture.md) |
 | 시뮬레이션과 정책 비교 | [엔진과 실험 명령](../simulation/rebalancing.md) · [API 대조](../inference/architecture.md#fieldops-연동-시험과-실패-처리) |
@@ -547,7 +547,7 @@ uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.holdout -
 
 ### 웹에서 시작하는 세 단계
 
-1. [웹 실행 준비](../data/seoul.md)대로 팀 브랜치를 업데이트하고 `.env`에 본인의 Drive 경로와 실행자를 설정합니다. 이미 설정했다면 아래 명령으로 [로컬 학습 웹](http://127.0.0.1:8080)을 엽니다.
+1. 팀 브랜치를 업데이트한 뒤 [환경 준비와 실행](#환경-준비와-실행)에 따라 `.env`에 본인의 Drive 경로와 실행자를 설정합니다. 이미 설정했다면 아래 명령으로 [로컬 학습 웹](http://127.0.0.1:8080)을 엽니다.
 2. **서울 · 120분 · 모델 6개**를 고릅니다. **학습 → 학습셋 새로고침**에서 2025년 1월과 7월의 조합 C가 같은 정답 기준으로 보이면 바로 3번으로 갑니다. 없으면 [데이터 목록·생성](../data/seoul.md#지역별-월별-파일-점검)에서 빠진 월을 만듭니다.
 3. [학습 탭](#서울-따릉이-학습과-재개)에서 **학습 1월 · 검증 7월 · LightGBM · 사용자 정의 · 반복 5회**로 시작합니다. 모델 6개와 60분·120분 재고 평가 건수를 확인합니다.
 
@@ -680,7 +680,7 @@ uv run --locked --env-file .env python -m ai_backend.ui.dashboard
 
 ### 대전 · 웹에서 시작하는 세 단계
 
-1. [환경 준비](../data/daejeon.md)에서 대전 기능이 있는 코드와 `.env`를 확인합니다. 이전 실습의 기준 커밋은 [1bfd6b4](https://github.com/MoDuTa/ai-backend/commit/1bfd6b4205f0c460474eaab4e27628872127bd63)입니다. 이미 설정했다면 아래 명령으로 [학습 웹](http://127.0.0.1:8080)을 엽니다.
+1. 저장소 루트에서 `git log -1 --oneline`으로 실행할 코드의 버전을 확인하고 [환경 준비와 실행](#환경-준비와-실행)에 따라 `.env`를 설정합니다. 이전 실습의 기준 커밋은 [1bfd6b4](https://github.com/MoDuTa/ai-backend/commit/1bfd6b4205f0c460474eaab4e27628872127bd63)입니다. 이미 설정했다면 아래 명령으로 [학습 웹](http://127.0.0.1:8080)을 엽니다.
 2. **지역 → 대전**, **최대 예측 시간 → 120분 · 모델 6개**를 고릅니다. **학습 → 학습셋 새로고침**에서 6월과 7월이 모두 **M0 입력 43열 · 정답 C**인지 확인합니다. 빠진 달은 [월별 생성](../data/daejeon.md#지역별-월별-파일-점검)에서 만듭니다.
 3. **학습 6월 · 검증 시작과 종료 모두 7월 · LightGBM · 사용자 정의 · 반복 5회**로 [첫 학습](#대전-타슈-학습과-재개)을 실행합니다. 실행 제목은 `대전-실습-M0-정답C-120m-202506`으로 지정합니다. 완료 후 6개 모델 파일과 구간별 표본 수를 확인합니다.
 
@@ -690,7 +690,7 @@ uv run --locked --env-file .env python -m ai_backend.ui.dashboard
 
 **M0를 고르는 법** · 대전 선택 피처 16개 중 최근 이용량, SD, OD, DC만 빼고 12개를 체크합니다. M0는 이 문서에서 붙인 조합명입니다. **모델 C**는 예측 구조, **정답 C**는 추정 0건이 있는 구간에 학습 가중치 0.5를 주는 설정입니다.
 
-대전 월별 생성은 로컬에 저장합니다. 일반 학습과 워크플로우에서는 결과가 Drive에 공유될 수 있습니다. 공유 없이 검증하려면 [로컬 실행 부록](guide.md)을 사용하세요.
+대전 월별 생성은 로컬에 저장합니다. 일반 학습과 워크플로우에서는 결과가 Drive에 공유될 수 있습니다. 공유 없이 검증하려면 [Drive에 공유하지 않고 학습하기](#drive에-공유하지-않고-학습하기)을 사용하세요.
 
 ### 대전 · 결과를 보고 설정을 바꾸려면
 
@@ -734,7 +734,7 @@ uv run --locked --env-file .env python -m ai_backend.ui.dashboard
 
 ![LightGBM 사용자 정의 설정과 반복 5회](../images/daejeon/settings.png)
 
-실행 제목에 `대전-실습-M0-정답C-120m-202506`을 입력합니다. **실제 적용 설정**에서 손실함수·반복·실행자와 저장 위치를 확인한 뒤 **학습 시작**을 누릅니다. Drive 게시가 표시되면 결과가 공유될 수 있습니다. 로컬 전용 확인은 [CLI](guide.md)를 사용하세요.
+실행 제목에 `대전-실습-M0-정답C-120m-202506`을 입력합니다. **실제 적용 설정**에서 손실함수·반복·실행자와 저장 위치를 확인한 뒤 **학습 시작**을 누릅니다. Drive 게시가 표시되면 결과가 공유될 수 있습니다. 공유를 원하지 않으면 화면에서 학습을 시작하기 전에 [로컬 학습 CLI](#drive에-공유하지-않고-학습하기)를 사용하세요.
 
 ### 대전 · 4. 완료된 모델 찾기
 
@@ -829,6 +829,34 @@ uv run --locked python -m ai_backend.flows.training_pipeline --region daejeon --
 지역을 **대전**으로 바꾸고 **학습** 탭에서 로컬 또는 공유 Drive의 피처 조합과 학습·검증 월을 선택합니다. 네 알고리즘의 기본 설정, 사용자 정의 설정과 Optuna 자동 튜닝을 지원합니다. 대전도 최대 예측 시간에 따라 2·4·6개 모델을 학습합니다. 120분은 0~30분, 30~60분, 60~120분에 대여와 반납을 하나씩 학습합니다. 서울의 정각 재고 검증은 대전에 적용하지 않습니다.
 
 같은 탭을 새로고침하면 저장한 지역에서 여전히 사용 가능한 피처 조합과 학습·검증 월을 복원합니다. 사용자가 직접 지역을 전환하면 피처·월·설정과 제목·설명을 초기화합니다. 실행 중에는 시작한 지역의 모델 경로, 진행 표시와 실패 이력을 유지합니다.
+
+### Drive에 공유하지 않고 학습하기
+
+`train_model_c`는 `--drive-root`가 없어도 `MODUTA_DRIVE_ROOT`가 설정돼 있으면 공유 가능한 결과를 게시합니다. 로컬 학습셋으로만 확인하려면 동기화 폴더 밖의 저장소에서 아래 PowerShell 블록을 실행하세요. [.venv 준비](#환경-준비와-실행) 후 Python을 직접 실행해 `.env`를 다시 불러오지 않습니다.
+
+대전 120분 예시입니다. `$profile`에는 `data/training_sets/horizon-120m-v2/regions/daejeon/` 아래에 2025년 6·7월이 모두 준비된 피처 폴더명을 넣으세요. 공통 학습셋의 정답 정책을 직접 고르려면 `$train`에 `'--target-policy', 'C'`처럼 추가하세요.
+
+```powershell
+$py = (Resolve-Path -LiteralPath '.venv/Scripts/python.exe' -ErrorAction Stop).Path
+$profile = Read-Host '대전 120분 피처 폴더명'
+$train = @(
+    '--region', 'daejeon', '--max-minutes', '120',
+    '--dataset-dir', 'data/training_sets/horizon-120m-v2',
+    '--models-dir', 'data/models/model_c', '--profile', $profile,
+    '--train-months', '2025-06', '--validation-start', '2025-07',
+    '--validation-end', '2025-07', '--algorithm', 'lightgbm', '--rounds', '5'
+)
+$previousDrive = $env:MODUTA_DRIVE_ROOT
+try {
+    $env:MODUTA_DRIVE_ROOT = $null
+    & $py -m ai_backend.training.train_model_c @train
+    if ($LASTEXITCODE -ne 0) { throw '대전 모델 학습 실패' }
+} finally {
+    $env:MODUTA_DRIVE_ROOT = $previousDrive
+}
+```
+
+이 설정은 위 명령의 Drive 자동 게시만 막습니다. 이미 실행 중인 웹이나 워크플로우의 공유 설정은 그대로 유지됩니다.
 
 ### 대전 모델 C 학습 CLI
 

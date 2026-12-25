@@ -1040,7 +1040,7 @@ uv run --locked python -m ai_backend.rebalancing.benchmark `
 서울의 새 하루 입력은 거치대 수를 넘는 시민 반납을 허용합니다. 실제 수용 한계가 확인되지 않아 적용한 모의 규칙입니다. 공통 엔진의 기본값은 거치대 수의 100%입니다. 원래 거치대 수는 적정 재고와 트럭 하차 제약에 계속 사용합니다.
 
 ```powershell
-uv run --locked python -m ai_backend.rebalancing.benchmark --region seoul --drive-root "$drive" --date 2025-07-02 --compare-return-limits --output data/return-limits-20250702.json
+uv run --locked python -m ai_backend.rebalancing.benchmark --region seoul --date 2025-07-02 --compare-return-limits --output data/return-limits-20250702.json
 ```
 
 동일한 하루를 트럭·마일리지 없이 네 번 실행합니다. `scenarios`의 키는 `100%`, `150%`, `200%`, `unlimited`입니다. 유한 상한은 거치대 수에 비율을 곱한 뒤 소수점을 버립니다. 각 조건의 `return_capacity`에서 다음 지표를 확인합니다.
