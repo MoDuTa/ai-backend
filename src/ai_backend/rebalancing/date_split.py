@@ -12,6 +12,11 @@ from typing import ClassVar
 from .regions import get_region
 
 
+def check_split_version(version: str) -> None:
+    if not isinstance(version, str) or not re.fullmatch(r"v[0-9]{3,}", version):
+        raise ValueError("날짜 분할 판본은 v001 형식이어야 합니다.")
+
+
 class DateRole(StrEnum):
     TRAIN = "train"
     VALIDATION = "validation"
@@ -53,10 +58,7 @@ class DateSplit:
 
     def __post_init__(self) -> None:
         get_region(self.region)
-        if not isinstance(self.version, str) or not re.fullmatch(
-            r"v[0-9]{3,}", self.version
-        ):
-            raise ValueError("날짜 분할 판본은 v001 형식이어야 합니다.")
+        check_split_version(self.version)
         if (
             type(self.first) is not date
             or type(self.last) is not date

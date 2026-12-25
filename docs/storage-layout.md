@@ -104,3 +104,23 @@
 - 선택 자료의 기본 폴더가 없으면 빈 결과를 허용한다. 접근 권한이나 동기화 오류가 있으면 다른 자료를 표시하고 다음 조회에서 다시 탐색한다.
 
 현재 범위는 로컬 대시보드의 조회와 표시다. 대전 원격 학습 활성화, 보관 대상 이동, 기존 실행 기록 일괄 변환, 두 경로에 중복 저장된 파일의 내용 대조와 실제 파일 이전은 별도 작업이다.
+
+## 강화학습 날짜 분할 공유
+
+공유 경로는 `bike-ai/experiments/reinforcement/<지역>/<판본>/`이다. 각 폴더에
+`date_split.parquet`과 `manifest.json`을 함께 저장한다. 날짜별 지역·역할·제외 사유를
+기록하고, 명세에 기간·역할별 일수·Parquet SHA-256·내용 식별자 `split_id`를 남긴다.
+
+Drive for desktop에 연결한 PC에서 `MODUTA_DRIVE_ROOT`를 설정하거나 명령에
+`--drive-root`로 `bike-ai` 경로를 지정한다. `.env`에 경로가 있다면 다음처럼 실행한다.
+
+```powershell
+uv run --locked --env-file .env python -m ai_backend.rebalancing.date_split_sharing publish --region seoul --version v001
+uv run --locked --env-file .env python -m ai_backend.rebalancing.date_split_sharing publish --region daejeon --version v001
+uv run --locked --env-file .env python -m ai_backend.rebalancing.date_split_sharing verify --region seoul --version v001
+uv run --locked --env-file .env python -m ai_backend.rebalancing.date_split_sharing verify --region daejeon --version v001
+```
+
+- 게시 담당자는 `publish`를 사용한다. 기존 판본과 내용이 같으면 재사용하고 날짜나 역할이 다르면 중단한다.
+- 팀원은 두 파일이 동기화된 뒤 `verify`를 사용한다. 체크섬과 로컬 등록 날짜를 대조하고 지역·판본과 일수, `split_id`를 출력한다. 두 PC의 `split_id`를 비교한다.
+- `show`는 Drive에서 유효성을 확인한 날짜표의 행을 출력한다. 손상되거나 파일이 하나만 동기화된 경우에는 읽기를 중단한다.
