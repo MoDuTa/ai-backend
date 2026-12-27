@@ -638,12 +638,22 @@ def read_report(
     if isinstance(comparison := report.get("demand_comparison"), dict):
         try:
             if comparison["monthly"].keys() == result["monthly"].keys():
+                overall = demand_row(comparison["overall"], result["overall"])
+                monthly = {
+                    month: demand_row(comparison["monthly"][month], row)
+                    for month, row in result["monthly"].items()
+                }
+                # demand_row에서 세 방법의 공통·후보 표본 수가 같음을 확인했다.
+                for target in horizon.flow_metrics:
+                    total = overall[target]["methods"]["model"]
+                    for count in ("samples", "candidate_samples"):
+                        if total[count] != sum(
+                            row[target]["methods"]["model"][count] for row in monthly.values()
+                        ):
+                            raise ValueError("기준선의 월별·전체 표본 수가 다릅니다.")
                 result["demand_comparison"] = {
-                    "overall": demand_row(comparison["overall"], result["overall"]),
-                    "monthly": {
-                        month: demand_row(comparison["monthly"][month], row)
-                        for month, row in result["monthly"].items()
-                    },
+                    "overall": overall,
+                    "monthly": monthly,
                     "notes": {
                         month: note for month, note in comparison.get("notes", {}).items()
                         if month in result["monthly"] and isinstance(note, str) and note

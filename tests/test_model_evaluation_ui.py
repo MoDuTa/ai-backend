@@ -256,6 +256,55 @@ def test_saved_demand_report_requires_displayed_keys_even_without_common_rows(tm
     assert ("demand_comparison" in restored) is (missing is None)
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("total", [0, 1, 2])
+def test_only_demand_comparison_is_dropped_on_inconsistent_monthly_counts(
+    tmp_path, region, total
+):
+    recorded = report(1, 1)
+    recorded["region"] = region
+    flow = recorded["overall"]
+    for key in ("rental_0_60", "return_0_60"):
+        flow[key] = {"samples": 3, "mae": 1}
+    recorded["monthly"] = {
+        month: {key: {**score, "samples": n} for key, score in flow.items()}
+        for month, n in (("2024-03", 1), ("2024-04", 2))
+    }
+
+    def comparison(samples, candidates):
+        metric = {
+            "samples": samples,
+            "candidate_samples": candidates,
+            "mae": 1 if samples else None,
+            "rmse": 1 if samples else None,
+            "wape": None,
+        }
+        return {
+            key: {
+                "methods": dict.fromkeys(
+                    ("model", "zero_demand", "historical_mean"), metric
+                )
+            }
+            for key in flow
+        }
+
+    overall = comparison(1, 3)
+    overall["return_0_60"] = comparison(total, 3)["return_0_60"]
+    recorded["demand_comparison"] = {
+        "overall": overall,
+        "monthly": {"2024-03": comparison(1, 1), "2024-04": comparison(0, 2)},
+    }
+    path = tmp_path / "metrics.json"
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"region": region}), encoding="utf8"
+    )
+    path.write_text(json.dumps(recorded), encoding="utf8")
+    restored = read_report(path, "features-base", region=region)
+    assert restored["overall"]["return_0_60"]["mae"] == 1
+    assert restored["selection_score"] == 1
+    assert ("demand_comparison" in restored) is (total == 1)
+
+
 def test_changing_comparison_metric_updates_scores_units_and_rank():
     first, second = report(1, 5), report(2, 4)
 
