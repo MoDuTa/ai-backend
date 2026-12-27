@@ -16,6 +16,7 @@ from .evaluation.input_versions import (
     check_feature_periods,
     checked_predictions,
     freeze_inputs,
+    same_input_versions,
 )
 from .evaluation.periods import PeriodConflict, check_model_period
 from .evaluation.preflight import Preflight
@@ -213,7 +214,7 @@ def run_batch(
                 date.fromisoformat(d) for d in _trial.entry["validation_dates"]
             ]
             versions = freeze_inputs(drive, datasets, source, [*validation, *days])
-            if versions != _trial.entry["input_versions"]:
+            if not same_input_versions(_trial.entry["input_versions"], versions):
                 raise ValueError(
                     "검증 때 고정한 입력 경로 또는 월별 피처·평소 이용량 판본이 다릅니다."
                 )

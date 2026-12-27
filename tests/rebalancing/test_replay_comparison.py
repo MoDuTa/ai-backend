@@ -641,6 +641,9 @@ def test_reserved_periods_checked_before_claim(candidate, weather_source, confli
 @pytest.mark.parametrize(
     ("issue", "message"),
     [
+        ("append_validation", None),
+        ("append_reserved", None),
+        ("append_with_evidence_change", "판본"),
         ("missing_id", "2025-04 공통 피처 체크섬"),
         ("checksum", "2025-04 공통 피처 체크섬"),
         ("missing_key", "대여소·시각 키"),
@@ -649,7 +652,7 @@ def test_reserved_periods_checked_before_claim(candidate, weather_source, confli
         ("order", "피처 열 순서 또는 자료형"),
     ],
 )
-def test_unified_feature_mismatch_before_claim(candidate, monkeypatch, issue, message):
+def test_unified_feature_version_before_claim(candidate, monkeypatch, issue, message):
     from types import SimpleNamespace
 
     import pyarrow as pa
@@ -744,11 +747,39 @@ def test_unified_feature_mismatch_before_claim(candidate, monkeypatch, issue, me
                 pq.write_table(
                     table.set_column(0, "station_no", pa.array(["102"])), path
                 )
+        if issue.startswith("append"):
+            info["available_policies"] = ["T01"]
+            info["target_files"] = {
+                "targets_recorded.parquet": {
+                    "ready": True,
+                    "sha256": "recorded",
+                    "target_rows": 1,
+                    "rules": {},
+                    "sources": [],
+                },
+                "targets_estimated.parquet": {"ready": False, "reason": "pending"},
+            }
         raw = json.dumps(info).encode()
         (folder / "manifest.json").write_bytes(raw)
         # 구판은 처음부터 맞지 않는 명세와 파일도 각각 고정할 수 있었다.
         version["manifest_sha256"] = sha256(raw).hexdigest()
         version["features"]["sha256"] = sha256(path.read_bytes()).hexdigest()
+
+    if issue.startswith("append"):
+        entry["input_versions"] = freeze_inputs(
+            Path.cwd(), datasets, source, [date(2025, 3, 1), date(2025, 4, 1)]
+        )
+        month = "2025-03" if issue == "append_validation" else "2025-04"
+        path = source.source / month / "manifest.json"
+        info = json.loads(path.read_bytes())
+        info.update(available_policies=["T01", "T02"], quality_sha256="new")
+        info["target_files"]["targets_estimated.parquet"] = {
+            **info["target_files"]["targets_recorded.parquet"],
+            "sha256": "estimated",
+        }
+        if issue == "append_with_evidence_change":
+            info["period_evidence"] = {"2025-04-01": []}
+        path.write_bytes(json.dumps(info).encode())
 
     trial = holdout.Trial(save())
     monkeypatch.setattr(
@@ -759,6 +790,18 @@ def test_unified_feature_mismatch_before_claim(candidate, monkeypatch, issue, me
     monkeypatch.setattr(experiments, "ModelCSource", lambda *a, **kw: source)
     monkeypatch.setattr(trial, "claim", lambda *a: pytest.fail("시험일 개봉"))
     freeze_inputs(Path.cwd(), datasets, source, [date(2025, 3, 1)])
+    if message is None:
+        # 추정 정답만 보완했다면 새 검증 없이 개봉 직전까지 도달한다.
+        class ReachedClaim(Exception):
+            pass
+
+        def stop_at_claim(*args):
+            raise ReachedClaim
+
+        monkeypatch.setattr(trial, "claim", stop_at_claim)
+        with pytest.raises(ReachedClaim):
+            trial.run(Path.cwd(), None)
+        return
     with pytest.raises(ValueError, match=message):
         trial.run(Path.cwd(), None)
     assert not (holdout._claims() / trial.key).exists()

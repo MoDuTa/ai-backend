@@ -2,12 +2,16 @@
 
 import json
 from datetime import date
-from hashlib import sha256
 from pathlib import Path
 
 from ..adapters.seoul_average import profile_path
 from .periods import InsufficientInput, PeriodConflict, feature_period
-from .supervised import checked_feature_digest, digest
+from .supervised import (
+    checked_feature_digest,
+    digest,
+    manifest_version,
+    same_month_version,
+)
 
 
 def freeze_inputs(drive: Path, datasets: Path, source, days) -> dict:
@@ -22,7 +26,7 @@ def freeze_inputs(drive: Path, datasets: Path, source, days) -> dict:
         if manifest["month"] != month or manifest.get("max_minutes") != 120:
             raise ValueError(f"{month}의 120분 피처 명세를 확인하세요.")
         versions[month] = {
-            "manifest_sha256": sha256(raw).hexdigest(),
+            **manifest_version(source.source.name, manifest, raw),
             "features": {
                 "dataset_id": manifest["dataset_id"],
                 "sha256": checked_feature_digest(
@@ -38,6 +42,17 @@ def freeze_inputs(drive: Path, datasets: Path, source, days) -> dict:
         "datasets": str(datasets.resolve()),
         "months": versions,
     }
+
+
+def same_input_versions(old: dict, new: dict) -> bool:
+    """검증·예약 월이 모두 같아야 하며 입력 경로 변경도 허용하지 않는다."""
+    previous, current = old.copy(), new.copy()
+    before, after = previous.pop("months", {}), current.pop("months")
+    return (
+        previous == current
+        and before.keys() == after.keys()
+        and all(same_month_version(before[month], after[month]) for month in before)
+    )
 
 
 def check_feature_periods(source, days, purpose, *, label):

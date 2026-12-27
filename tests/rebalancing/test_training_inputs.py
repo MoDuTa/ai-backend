@@ -44,9 +44,9 @@ def test_model_c_pinned_before_policy_training(region, tmp_path, monkeypatch):
         columns = ()
         frozen_manifests = None
 
-        def __call__(self, day, *, require_current_manifest):
+        def __call__(self, day, *, usage):
             assert day == DAY
-            assert require_current_manifest
+            assert usage == "training"
             assert self.frozen_manifests == {month.name: raw}
             return "pinned"
 
@@ -57,8 +57,8 @@ def test_model_c_pinned_before_policy_training(region, tmp_path, monkeypatch):
     monkeypatch.setattr(
         rl_training,
         "_inputs",
-        lambda drive, days, report, region, inputs, store, audit: inputs.load_average(
-            drive, days[0]
+        lambda drive, days, report, region, inputs, store, audit, source: source(
+            days[0], usage="training"
         ),
     )
 
@@ -165,6 +165,130 @@ def test_feature_period_checked_before_day_usage(phase, future, tmp_path, monkey
     dates = report["dates"]["2025-08"]
     assert list(dates["excluded"]) == [str(last)]
     assert dates["pending"] == ([str(DAY)] if phase == "training" else [])
+
+
+@pytest.mark.parametrize("phase", ["validation", "training"])
+@pytest.mark.parametrize("change", ["append", "evidence", "checksum"])
+def test_feature_copy_before_usage(phase, change, tmp_path, monkeypatch, monthly_model):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from ai_backend.features import target_bundle, unified
+
+    monkeypatch.chdir(tmp_path)
+    area = regions.get_region("daejeon")
+    schema = {
+        "version": 2,
+        "region": area.id,
+        "identity": False,
+        "max_minutes": 120,
+        "groups": {"stations": ["station_no", "prediction_at_kst"]},
+        "fields": [["station_no", "VARCHAR"], ["prediction_at_kst", "TIMESTAMP"]],
+    }
+    model = replace(
+        monthly_model,
+        profile=unified.profile_name(schema, 1),
+        manifest={"region": area.id, "max_minutes": 120},
+    )
+    datasets = area.inputs().datasets(tmp_path)
+    folder = model.horizon.dataset_root(datasets) / model.profile / "2025-08"
+    folder.mkdir(parents=True)
+    features = folder / "features.parquet"
+    table = pa.table(
+        {
+            "station_no": ["ST0002"],
+            "prediction_at_kst": pa.array([0], type=pa.timestamp("us")),
+        }
+    )
+    pq.write_table(table, features)
+    ready = {
+        "ready": True,
+        "sha256": "recorded",
+        "target_rows": 1,
+        "rules": {},
+        "sources": [],
+    }
+    info = {
+        "month": folder.name,
+        "max_minutes": 120,
+        "region": area.id,
+        "revision": 1,
+        "schema_id": unified.digest(schema),
+        "unified_schema": schema,
+        "feature_groups": [],
+        "custom_features": {},
+        "missing_optional_groups": [],
+        "quality_sha256": "old",
+        "dataset_id": "test",
+        "feature_id": supervised.digest(features),
+        "available_policies": ["A"],
+        "target_files": {
+            target_bundle.RECORDED: ready,
+            target_bundle.ESTIMATED: {"ready": False, "reason": "pending"},
+        },
+    }
+    manifest = folder / "manifest.json"
+    manifest.write_bytes(json.dumps(info).encode())
+    monkeypatch.setattr(type(model), "identity", MODEL)
+    monkeypatch.setattr(supervised, "read_model_run", lambda *args: model)
+    monkeypatch.setattr(supervised, "snapshot_model", lambda *args: model)
+    monkeypatch.setattr(supervised, "restore_lightgbm", lambda *args: None)
+    monkeypatch.setattr(Preflight, "model", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        rl_training, "prediction_models", lambda *args: ({}, {model.identity: tmp_path})
+    )
+    original = supervised.copyfile
+
+    def publish_then_copy(src, dst):
+        info["target_files"][target_bundle.ESTIMATED] = {**ready, "sha256": "estimated"}
+        info.update(available_policies=["A", "B", "C"], quality_sha256="new")
+        if change == "evidence":
+            info["period_evidence"] = {str(DAY): []}
+        if change == "checksum":
+            pq.write_table(table.set_column(0, "station_no", pa.array(["ST0003"])), src)
+        manifest.write_bytes(json.dumps(info).encode())
+        return original(src, dst)
+
+    def first_read(*args, **kwargs):
+        assert holdout._usage(holdout._claims(area.id)) == {str(DAY): [phase]}
+        raise RuntimeError("첫 예측")
+
+    monkeypatch.setattr(supervised, "copyfile", publish_then_copy)
+    monkeypatch.setattr(supervised, "fixed_forecasts", first_read)
+    error = {"append": "첫 예측", "evidence": "명세가 변경", "checksum": "체크섬"}
+    with pytest.raises(
+        RuntimeError if change == "append" else ValueError, match=error[change]
+    ):
+        if phase == "validation":
+            settings = validation.Settings("C", DAY, "model-c", 10, region=area.id)
+            validation.validate_day(
+                tmp_path, settings, model=(tmp_path, model.identity)
+            )
+        else:
+            req = RunRequest(
+                "test", "E", DAY, DAY, 42, 10, region=area.id, model_id=model.identity
+            )
+            with Preflight(area, req.days, phase, req.purpose, req.run_id) as audit:
+                rl_training._prepare(
+                    tmp_path, req, lambda **kw: None, area, area.inputs(), None, audit
+                )
+    if change != "append":
+        assert holdout._usage(holdout._claims(area.id)) == {}
+
+
+def test_estimate_only_allows_first_publication():
+    legacy = {"manifest_sha256": "old", "average_sha256": "average"}
+    pending = {**legacy, "estimate_ready": False, "recorded_manifest_sha256": "same"}
+    ready = {**pending, "manifest_sha256": "new", "estimate_ready": True}
+    assert supervised.same_month_version(legacy, pending)
+    assert not supervised.same_month_version(legacy, ready)
+    assert not supervised.same_month_version(ready, pending)
+    assert not supervised.same_month_version(
+        ready, {**ready, "manifest_sha256": "replaced"}
+    )
+    assert not supervised.same_month_version(
+        pending, {**ready, "average_sha256": "other"}
+    )
 
 
 def test_day_cache_roundtrip_and_release():

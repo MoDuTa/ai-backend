@@ -74,6 +74,49 @@ def digest(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
+def manifest_version(profile: str, manifest: dict, raw: bytes) -> dict:
+    """원문 해시와 함께 공통 v2의 추정 정답 추가 전후에만 비교할 근거를 남긴다."""
+    version = {"manifest_sha256": sha256(raw).hexdigest()}
+    if not (
+        profile.startswith(target_bundle.PREFIX)
+        and target_bundle.is_bundle(manifest)
+        and "target_files" in manifest
+    ):
+        return version
+    ready = target_bundle.ESTIMATED in target_bundle.names(manifest)
+    policies = target_bundle.policies(manifest["region"])
+    if manifest.get("available_policies") != list(policies if ready else policies[:1]):
+        return version
+    # 게시자가 함께 갱신하는 세 항목만 제외한다. 시각 근거·기록 정답·공유 제한은 유지한다.
+    base = manifest.copy()
+    base.pop("quality_sha256", None)
+    base.pop("available_policies")
+    base["target_files"] = manifest["target_files"].copy()
+    del base["target_files"][target_bundle.ESTIMATED]
+    return {
+        **version,
+        "estimate_ready": ready,
+        "recorded_manifest_sha256": unified.digest(base),
+    }
+
+
+def same_month_version(old: dict, new: dict) -> bool:
+    """미생성 → 생성만 허용하며 피처·평균 등 함께 고정한 나머지 정보도 비교한다."""
+    if "estimate_ready" not in old:
+        # 구판에는 원문 해시만 있다. 추가 비교 근거 없이 달라진 명세를 허용하지 않는다.
+        current = new.copy()
+        current.pop("estimate_ready", None)
+        current.pop("recorded_manifest_sha256", None)
+        return old == current
+    return old == new or (
+        old["estimate_ready"] is False
+        and new.get("estimate_ready") is True
+        and bool(old.get("recorded_manifest_sha256"))
+        and {**old, "estimate_ready": True, "manifest_sha256": new["manifest_sha256"]}
+        == new
+    )
+
+
 def checked_feature_digest(path: Path, source: "ModelCSource", manifest: dict) -> str:
     """시험일 개봉 전과 실제 추론 사본에서 같은 체크섬·스키마 검사를 수행한다."""
     checksum = digest(path)
@@ -196,16 +239,15 @@ class ModelCSource:
         self.months = {}
         self.frozen_manifests: dict[str, bytes] | None = None
 
-    def __call__(self, day, *, allow_recovery=False, require_current_manifest=False):
+    def __call__(self, day, *, allow_recovery=False, usage=None):
         month = day.strftime("%Y-%m")
         if month != self.month:
             source = self.source / month
             metadata = source / "manifest.json"
             # 사전 검사에서 고정한 명세를 실제 추론에도 사용한다.
             frozen = self.frozen_manifests
-            manifest = json.loads(
-                frozen[month] if frozen is not None else metadata.read_bytes()
-            )
+            raw = frozen[month] if frozen is not None else metadata.read_bytes()
+            manifest = json.loads(raw)
             self.region.check(manifest)
             if manifest["month"] != month or manifest.get("max_minutes") != 120:
                 raise ValueError("120분 피처의 기준월 또는 예측 구간이 다릅니다.")
@@ -214,10 +256,13 @@ class ModelCSource:
             copyfile(source / "features.parquet", self.features)
             # 일괄 검증은 피처 파일 해시를 대조한다. 하루 검증과 학습은
             # 고정한 명세와 복사한 피처의 판본이 어긋나지 않도록 재확인한다.
-            if (frozen is None or require_current_manifest) and manifest != json.loads(
-                metadata.read_bytes()
-            ):
-                raise ValueError("복사 중 월별 피처의 명세가 변경되었습니다.")
+            if frozen is None or usage is not None:
+                current = metadata.read_bytes()
+                if raw != current and not same_month_version(
+                    manifest_version(self.source.name, manifest, raw),
+                    manifest_version(self.source.name, json.loads(current), current),
+                ):
+                    raise ValueError("복사 중 월별 피처의 명세가 변경되었습니다.")
             feature_hash = checked_feature_digest(self.features, self, manifest)
             identity = {"dataset_id": manifest["dataset_id"], "sha256": feature_hash}
             if self.months.setdefault(month, identity) != identity:
@@ -235,6 +280,11 @@ class ModelCSource:
                 scorer = restore_catboost(model, 2)
             else:
                 scorer = restore_xgboost(model, 2)
+            if usage is not None:
+                # 사본 검사가 끝난 뒤 첫 행을 읽기 직전에 시험일 잠금을 다시 확인한다.
+                from .holdout import record_usage
+
+                record_usage([day], usage, self.region.id)
             slots = fixed_forecasts(
                 db,
                 self.features,

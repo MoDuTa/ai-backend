@@ -110,7 +110,7 @@ class PolicyJob:
             self.report(stage="학습 완료", running=False)
 
 
-def _inputs(drive, days, report, region, inputs, store, audit):
+def _inputs(drive, days, report, region, inputs, store, audit, model_c=None):
     from ai_backend.rebalancing.evaluation.dispatch import mock_network
     from ai_backend.rebalancing.evaluation.holdout import record_usage
 
@@ -118,9 +118,12 @@ def _inputs(drive, days, report, region, inputs, store, audit):
     cache = region.directory("cache")
     for i, day in enumerate(days, 1):
         audit.begin(day)
-        record_usage([day], "training", region.id)
         report(stage=f"{region.label} 자료 준비 · {day} ({i}/{len(days)})")
-        forecast = inputs.load_average(drive, day)
+        if model_c is None:
+            record_usage([day], "training", region.id)
+            forecast = inputs.load_average(drive, day)
+        else:
+            forecast = model_c(day, usage="training")
         raw = inputs.load_day(drive, day, cache)
         audit.inspect(raw, selected=forecast)
         data = replace(
@@ -157,11 +160,9 @@ def _prepare(drive, request, report, region, inputs, store, audit):
             raise ValueError("선택 후 모델 C가 변경되었습니다.")
         audit.model(source.metadata, request.first, "정책 학습")
         check_feature_periods(source, request.days, request.purpose, label="학습일")
-        selected = replace(
-            inputs,
-            load_average=lambda _, day: source(day, require_current_manifest=True),
+        return _inputs(
+            drive, request.days, report, region, inputs, store, audit, source
         )
-        return _inputs(drive, request.days, report, region, selected, store, audit)
 
 
 def train_region(drive, request, report, stop):

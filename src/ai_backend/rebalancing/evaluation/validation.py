@@ -173,8 +173,7 @@ def validate_day(
                     "정책 학습",
                 )
             check_feature_periods(source, [day], settings.purpose, label="검증일")
-            record_usage([day], "validation", area.id)
-            predictor = source(day, require_current_manifest=True)
+            predictor = source(day, usage="validation")
             forecast = predictor.metadata
         progress(f"{area.label} 전체 재고와 운행 이력 준비")
         data = inputs.load_day(drive, day, area.directory("cache"))
