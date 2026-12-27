@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import groupby
+from time import perf_counter
 
 from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
@@ -173,6 +174,8 @@ def solve(
     at: datetime,
     full: bool,
     settings: RoutingSettings,
+    *,
+    stats: dict | None = None,
 ) -> dict[str, tuple[Visit, ...]]:
     """후보별 미배정 비용과 이동 비용을 최소화한다. 작업 시간은 시간 제약에만 쓴다."""
     visits = list(visits)
@@ -228,6 +231,11 @@ def solve(
             extra = next((v for v in visits[limit:] if can_start(v)), None)
             if extra is not None:
                 nodes.append(extra)
+    if stats is not None:
+        stats.update(
+            nodes=len(nodes),
+            excluded_units=sum(map(units, visits)) - sum(map(units, nodes)),
+        )
     starts = [len(nodes) + i for i in range(len(trucks))]
     points = (
         [locations[v.station_no] for v in nodes]
@@ -298,7 +306,16 @@ def solve(
                 model.VehicleVar(idx).RemoveValue(k)
     for k, visit in locked.items():
         model.NextVar(model.Start(k)).SetValue(manager.NodeToIndex(nodes.index(visit)))
-    solution = model.SolveWithParameters(search_parameters(settings, full=full))
+    params = search_parameters(settings, full=full)
+    before = perf_counter()
+    try:
+        solution = model.SolveWithParameters(params)
+    finally:
+        if stats is not None:
+            stats["search_ms"] = (perf_counter() - before) * 1000
+            stats["solver_status"] = routing_enums_pb2.RoutingSearchStatus.Value.Name(
+                model.status()
+            )
     if solution is None:
         raise RoutingFailure(
             "timeout"

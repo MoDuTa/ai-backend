@@ -104,6 +104,7 @@ class VehicleFleet:
         self.settings = settings or RoutingSettings()
         self.schedule = schedule
         self.capture = None
+        self.measure = None
         self._held: dict[str, tuple[Visit, ...]] = {}
         self.shift_counts = Counter()
         self.depots = dict(depots)
@@ -491,7 +492,12 @@ class VehicleFleet:
             )
             if self.capture is not None:
                 self.capture(case.dumps())
-            routes, status = case.plan(self.settings, solve)
+            stats = {} if self.measure is not None else None
+            routes, status = case.plan(self.settings, solve, stats=stats)
+            if self.measure is not None:
+                self.measure(
+                    case, routes, status, stats, (perf_counter() - begin) * 1000
+                )
         if history is not None and saved is None:
             # 타임아웃 시 채택한 기존 경로도 실제로 사용한 결정이다.
             history.record(at, center, full, status, routes)

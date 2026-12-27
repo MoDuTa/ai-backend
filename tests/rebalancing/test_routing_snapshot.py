@@ -44,3 +44,27 @@ def test_identical_previous_fallback():
 
     routes, status = case.plan(case.settings, fail)
     assert status == "timeout" and routes == case.previous and routes["T"]
+
+
+def test_live_and_replayed_quality_and_budget():
+    from ai_backend.rebalancing.evaluation.routing_metrics import (
+        distribution,
+        measure,
+        replay,
+        summarize,
+    )
+
+    engine, fleet, _ = setup(normal=3)
+    captured = []
+    live = []
+    fleet.capture = captured.append
+    fleet.measure = lambda *args: live.append(measure(*args))
+    engine.step()
+    row = replay(captured[0], fleet.settings)
+    assert row["normal_unassigned"] == live[0]["normal_unassigned"] == 5
+    assert row["visits"] == live[0]["visits"]
+    assert 0 <= row["search_ms"] <= row["elapsed_ms"]
+    assert row["capacity_violations"] == row["protection_violations"] == 0
+    assert summarize([row, dict(row, status="timeout")])["timeout_rate"] == 0.5
+    assert summarize([])["failure_rate"] is None
+    assert distribution(range(1, 21))["p95"] == 19

@@ -85,7 +85,7 @@ class DispatchInput:
             },
         )
 
-    def plan(self, settings: RoutingSettings, solver=solve):
+    def plan(self, settings: RoutingSettings, solver=solve, *, stats=None):
         if not self.trucks:
             return {}, "no_vehicle" if self.pending else "idle"
         valid = [v for v in self.pending if v.station_no in self.locations]
@@ -101,6 +101,7 @@ class DispatchInput:
                 self.at,
                 self.full,
                 settings,
+                **({"stats": stats} if stats is not None else {}),
             )
         except (RuntimeError, TimeoutError) as exc:
             status = (
