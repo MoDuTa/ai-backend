@@ -15,7 +15,6 @@ from .goals import Need, TruckGoal, policy_goals
 from .planning import StationWork, Visit, plan_work
 from .routing import (
     Point,
-    RoutingFailure,
     RoutingSettings,
     Truck,
     candidates,
@@ -26,6 +25,7 @@ from .routing import (
     within_shift,
 )
 from .shifts import Schedule
+from .snapshot import DispatchInput
 from .workload import DispatchCheck, reconcile
 
 
@@ -103,6 +103,7 @@ class VehicleFleet:
     ):
         self.settings = settings or RoutingSettings()
         self.schedule = schedule
+        self.capture = None
         self._held: dict[str, tuple[Visit, ...]] = {}
         self.shift_counts = Counter()
         self.depots = dict(depots)
@@ -458,50 +459,39 @@ class VehicleFleet:
         )
         history = self.dispatch_history
         saved = history.next_saved(at, center, full) if history is not None else None
-        status = "ok"
         if saved is not None:
             routes = _replay_routes(saved["routes"], available, previous, pending)
             status = saved["status"]
-        elif not available:
-            routes = {}
-            status = "no_vehicle" if required else "idle"
-        else:
-            urgent = {i.station_no for i in items if i.need.source == "emergency"}
-            valid = [v for v in pending if v.station_no in self.locations]
-            if len(valid) < len(pending):
-                status = "missing_coordinates"
-            try:
-                routes = solve(
-                    available,
-                    valid,
-                    previous,
-                    self.locations,
-                    self.depots[center],
-                    urgent,
-                    at,
-                    full,
-                    self.settings,
-                )
-            except (RuntimeError, TimeoutError) as exc:
-                if isinstance(exc, TimeoutError):
-                    status = "timeout"
-                else:
-                    status = (
-                        str(exc) if isinstance(exc, RoutingFailure) else "solver_error"
+            for truck in available:
+                route = routes[truck.truck_id]
+                if (
+                    within_shift(
+                        truck,
+                        route,
+                        at,
+                        self.locations,
+                        self.depots[center],
+                        self.settings,
                     )
-                routes = {
-                    t.truck_id: feasible_prefix(t, previous[t.truck_id])
-                    for t in available
-                }
-
-        for t in available:
-            key = t.truck_id
-            checked = within_shift(
-                t, routes[key], at, self.locations, self.depots[center], self.settings
+                    != route
+                ):
+                    raise ValueError("저장한 배차 경로가 복귀 시한을 초과합니다.")
+        else:
+            case = DispatchInput(
+                center,
+                at,
+                full,
+                self.depots[center],
+                available,
+                previous,
+                pending,
+                self.locations,
+                {i.station_no for i in items if i.need.source == "emergency"},
+                self.settings,
             )
-            if checked != routes[key] and saved is not None:
-                raise ValueError("저장한 배차 경로가 복귀 시한을 초과합니다.")
-            routes[key] = checked
+            if self.capture is not None:
+                self.capture(case.dumps())
+            routes, status = case.plan(self.settings, solve)
         if history is not None and saved is None:
             # 타임아웃 시 채택한 기존 경로도 실제로 사용한 결정이다.
             history.record(at, center, full, status, routes)
