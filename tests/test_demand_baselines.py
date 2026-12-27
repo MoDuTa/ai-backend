@@ -193,7 +193,7 @@ def test_history_window_includes_exact_start_and_exact_cutoff(tmp_path):
     ):
         scores = dict(
             db.execute("""
-            SELECT (weekday, slot), (rental_30, rental_120)
+            SELECT (weekday, slot), (rental_0_30, rental_0_120)
             FROM demand_history
         """).fetchall()
         )
@@ -202,3 +202,69 @@ def test_history_window_includes_exact_start_and_exact_cutoff(tmp_path):
     assert scores[6, 0] == (3, None)
     assert scores[5, 132] == (3, 12)
     assert scores[5, 133] == (3, None)
+
+
+def test_shifted_windows_filter_prediction_time_before_weekly_average(tmp_path):
+    # 2월 기준 56일 시작은 12/7 토요일 00:00. 직전 금요일 예측은
+    # 12/7 자정 실적을 쓸 수 없지만 다음 주 금요일 예측은 유효하다.
+    horizon = PredictionHorizon(120)
+    start = datetime(2024, 12, 7)
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1"] * 24,
+                "bucket_start_kst": [
+                    start + timedelta(weeks=week, minutes=10 * i)
+                    for week in (0, 1)
+                    for i in range(12)
+                ],
+                "rental_count": [1] * 12 + [3] * 12,
+                "return_count": [2] * 12 + [4] * 12,
+            }
+        ),
+        tmp_path / "2024-12.parquet",
+    )
+    month = "2025-02"
+    staged = tmp_path / "evaluation.parquet"
+    midnight = datetime(2025, 2, 8)
+    pq.write_table(
+        pa.table(
+            {
+                "station_no": ["1"] * 3,
+                "prediction_at_kst": [
+                    midnight - timedelta(minutes=offset) for offset in (60, 30, 0)
+                ],
+                "dummy": [0] * 3,
+                **{key: [0] * 3 for key in horizon.target_columns},
+                "target_rental_30_60": [0, 9, 6],
+                "target_return_30_60": [0, 12, 9],
+                "target_rental_60_120": [18, 18, 12],
+                "target_return_60_120": [24, 24, 18],
+            }
+        ),
+        staged,
+    )
+    scoring = ScoringFeatures(
+        "x.dummy", "", 1, lambda b: {k: np.zeros(b.num_rows) for k in horizon.targets}
+    )
+    with duckdb.connect() as db:
+        report = evaluate_months(
+            db,
+            {month: staged},
+            {month: staged},
+            (month,),
+            scoring,
+            None,
+            rental_dir=tmp_path,
+            include_inventory=False,
+            demand_region="seoul",
+            horizon=horizon,
+        )
+    overall = report["demand_comparison"]["overall"]
+    # 23:30 → 00:00은 두 번째 주만, 00:00 → 00:30은 두 주 모두 사용한다.
+    for direction in ("rental", "return"):
+        for interval, count in (("30_60", 2), ("60_120", 3)):
+            score = overall[f"{direction}_{interval}"]["methods"]["historical_mean"]
+            assert score["samples"] == count
+            assert score["mae"] == 0
+    assert overall["rental_0_30"]["methods"]["historical_mean"]["mae"] == 6

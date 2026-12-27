@@ -187,8 +187,8 @@ def score_flows(
                 AND h{offset}.weekday=isodow({ref})
                 AND h{offset}.slot=hour({ref})*6+minute({ref})//10 """
         for key in horizon.flow_metrics:
-            direction, start, end = key.split("_")
-            projection += f", h{start}.{direction}_{int(end)-int(start)}"
+            offset = key.split("_")[1]
+            projection += f", h{offset}.{key}"
     batches = db.sql(
         f"""SELECT {features.fields}, {labels}{projection}
              FROM read_parquet(?) x {features.joins} {joins}""",

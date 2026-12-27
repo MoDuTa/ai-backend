@@ -16,7 +16,7 @@ from ai_backend.training.inventory_benchmarks import HISTORY_DAYS
 from ai_backend.training.monthly_checkpoint import history_months
 
 METHODS = ("model", "zero_demand", "historical_mean")
-VERSION = "recorded_56d_v2"
+VERSION = "recorded_56d_v3"
 
 
 def matches_station_identity(features, digest):
@@ -115,7 +115,15 @@ def demand_history(db, files, month, horizon, *, identity_hash=None):
                           AND t + INTERVAL '{width} minutes' <= ?::DATE
                          THEN sum({direction}_count) OVER {window} END AS {key}"""
                 )
-                averages.append(f"avg({key}) AS {key}")
+        # t는 구간 시작이다. 같은 폭의 누적·후속 구간도 예측 기준 시각이 달라
+        # 요일·시간대 평균을 내기 전에 56일 하한을 각각 적용한다.
+        for target in horizon.flow_metrics:
+            direction, lower, upper = target.split("_")
+            width = int(upper) - int(lower)
+            averages.append(
+                f"avg({direction}_{width}) FILTER "
+                f"(WHERE t >= ?::DATE + INTERVAL '{lower} minutes') AS {target}"
+            )
         db.execute(
             f"""
             CREATE TEMP TABLE demand_history AS
@@ -134,7 +142,7 @@ def demand_history(db, files, month, horizon, *, identity_hash=None):
                    {", ".join(averages)}
             FROM windows GROUP BY 1, 2, 3
             """,
-            [paths, start, cutoff, *([cutoff] * len(windows))],
+            [paths, start, cutoff, *([cutoff] * len(windows)), *([start] * len(averages))],
         )
         yield True
     finally:
