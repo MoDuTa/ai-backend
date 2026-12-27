@@ -147,6 +147,88 @@ def test_copied_features_wait_for_months_and_restore_missing_groups(tmp_path):
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("missing_before_switch", [True, False])
+def test_copied_feature_edits_survive_algorithm_switch(tmp_path, missing_before_switch):
+    state = TrainingSettingsState()
+    model = SimpleNamespace(
+        version="original", algorithm=state.algorithm, validation_months=("2024-02",),
+        tuning_validation_months=(), profile="features-unified2",
+        manifest={"training_settings": state.resolved()}, training_features=("month",),
+    )
+    valid = Rate(1, 1, (), ())
+    empty = Rate(0, 1, (), ())
+
+    def page():
+        picker = TrainingFeaturePicker(lambda: picker.summarize(state))
+
+        def period(season):
+            report = PeriodReport({
+                "month": Coverage(valid, valid, {}),
+                "season": Coverage(season, valid, {}),
+            }, {})
+            picker.configure("seoul", tmp_path, model.profile, (), {}, coverage=report)
+            picker.summarize(state)
+
+        def switch(algorithm):
+            state.set_algorithm(algorithm)
+            picker.summarize(state)
+
+        period(valid)
+        state.load_model(model)
+        picker.summarize(state)
+        picker.groups.set_value(["season"])
+        if missing_before_switch:
+            period(empty)
+            assert not picker.allowed(state)
+        switch("xgboost")
+        if not missing_before_switch:
+            # 다른 알고리즘을 보는 동안에 바꾼 기간도 복귀 시 반영한다.
+            period(empty)
+        switch("lightgbm")
+        assert not picker.allowed(state)
+        assert picker.accept.visible
+        assert picker.groups.value == []
+        switch("xgboost")
+        # 같은 원본 이름과 피처라도 알고리즘별 편집값을 구분한다.
+        state.load_model(SimpleNamespace(**{
+            **vars(model), "algorithm": state.algorithm,
+            "manifest": {"training_settings": state.resolved()},
+        }))
+        picker.summarize(state)
+        picker.groups.set_value([])
+        period(valid)
+        switch("lightgbm")
+        assert picker.selected(state) == ("season",)
+        assert picker.allowed(state) and not picker.accept.visible
+
+        switch("xgboost")
+        assert picker.selected(state) == ()
+        switch("lightgbm")
+        assert picker.selected(state) == ("season",)
+
+        # 제외를 승인한 뒤에는 빈 선택(필수 입력만)도 그대로 보존한다.
+        period(empty)
+        picker.accept_available()
+        switch("xgboost")
+        period(valid)
+        switch("lightgbm")
+        assert picker.selected(state) == ()
+        assert picker.allowed(state) and not picker.accept.visible
+
+        # 같은 모델을 다시 복사하면 이전 초안을 재사용하지 않는다.
+        switch("xgboost")
+        state.load_model(model)
+        picker.summarize(state)
+        assert picker.selected(state) == ("month",)
+
+    async def exercise():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("원본 모델의 피처를 불러왔습니다")
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("original", [None, ("dc", "month"), ("season",)])
 def test_shared_copy_survives_drive_reconnect(tmp_path, monkeypatch, original):
     from test_target_bundle import seoul_plan
@@ -383,6 +465,11 @@ def test_manual_subset_and_saved_settings(monthly_page, tmp_path, monkeypatch):
             assert groups.value == ["season"]
             await user.should_see(marker="restore-model-features")
             await user.should_see("2개 · 기본 + 계절")
+            user.find(marker="algorithm-xgboost").click()
+            with user:
+                groups.set_value(["month"])
+            user.find(marker="algorithm-lightgbm").click()
+            assert groups.value == ["season"]
             assert estimates[-1] == (("season",),)
             user.find(marker="run-title").type("서울 피처 수정")
             user.find(kind=ui.button, content="학습 시작").click()

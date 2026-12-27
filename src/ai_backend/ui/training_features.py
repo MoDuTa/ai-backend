@@ -50,7 +50,7 @@ def render_coverage(report, labels):
 
 @dataclass(frozen=True)
 class CopiedFeatureDraft:
-    """같은 화면에서 Drive가 복구될 때만 원본과 편집값을 다시 연결한다."""
+    """같은 화면에서 알고리즘 전환이나 Drive 복구 후 원본과 편집값을 다시 연결한다."""
 
     source: CopiedSettings
     groups: tuple[str, ...] | None
@@ -62,6 +62,7 @@ class TrainingFeaturePicker:
     def __init__(self, on_change: Callable[[], None]):
         self._scope = None
         self._source: CopiedSettings | None = None
+        self._paused: dict[str, CopiedFeatureDraft] = {}
         self._missing: tuple[str, ...] = ()
         self.coverage = None
         self.error = ""
@@ -180,6 +181,7 @@ class TrainingFeaturePicker:
             restored = None
         changed = self._scope != scope or tuple(self.groups.options) != available
         if self._scope != scope:
+            self._paused.clear()
             self._source = None
             self._missing = ()
         if (
@@ -315,6 +317,10 @@ class TrainingFeaturePicker:
         source = settings.copied_model
         # 기본 설정·Optuna에서는 원본이 비활성화될 뿐, 같은 초안의 편집값은 유지한다.
         if self._source is not None and self._source is not settings.copied_draft:
+            if self._source.algorithm != settings.algorithm:
+                draft = self.recovery_draft()
+                if isinstance(draft, CopiedFeatureDraft):
+                    self._paused[self._source.algorithm] = draft
             self._source = None
             self._missing = ()
             self._updating = True
@@ -323,7 +329,12 @@ class TrainingFeaturePicker:
             finally:
                 self._updating = False
         if source is not None and self._source is None and not self.error:
-            self._apply_source(source)
+            draft = self._paused.pop(settings.algorithm, None)
+            # 같은 모델도 다시 복사하면 새 초안이다. 복귀 시에는 현재 기간으로 누락을 다시 판정한다.
+            if draft is not None and draft.source is source:
+                self._apply_draft(draft)
+            else:
+                self._apply_source(source)
         missing = self._missing if source and not self.error else ()
         edited = source is not None and (
             self.draft != source.training_features

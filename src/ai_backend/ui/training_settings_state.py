@@ -15,6 +15,7 @@ from ai_backend.training.tuning_space import TuningSpace, build_tuning_space
 
 
 class CopiedSettings(NamedTuple):
+    algorithm: str
     version: str
     validation_months: tuple[str, ...]
     local_only: bool
@@ -209,6 +210,7 @@ class TrainingSettingsState:
         )
         self.load_trial(item.algorithm, values)
         self._copied[item.algorithm] = CopiedSettings(
+            item.algorithm,
             item.version,
             months,
             run_local_only(item.manifest) or local_profile(item.profile),
