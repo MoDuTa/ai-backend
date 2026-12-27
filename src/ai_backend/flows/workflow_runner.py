@@ -12,6 +12,7 @@ from ai_backend.flows.workflow_queue import (
     RecoveredOutcome,
     WorkflowQueue,
     queue_error_message,
+    request_current_stop,
 )
 from ai_backend.flows.workflow_state import DEFAULT_WORKFLOWS_DIR
 from ai_backend.local_job import local_job
@@ -43,6 +44,7 @@ def run_queue(
     progress: Callable[[str], None] | None = None,
     defer_ack: bool = True,
     acknowledge: int | None = None,
+    on_group_error: Callable[[str], None] | None = None,
 ) -> QueueResult:
     """실행 결과를 전달한 뒤 호출자가 queue.acknowledge(result.pending)로 확인한다.
 
@@ -54,7 +56,7 @@ def run_queue(
             raise ValueError("확인할 대기열 결과 번호가 일치하지 않습니다.")
         queue.acknowledge((acknowledge,))
     with queue_staging(queue.planned_features):
-        result = _drain(queue, stop_on_error, progress)
+        result = _drain(queue, stop_on_error, progress, on_group_error)
     if not defer_ack:
         queue.acknowledge(result.pending)
     return result
@@ -64,16 +66,25 @@ def _drain(
     queue: WorkflowQueue,
     stop_on_error: bool,
     progress: Callable[[str], None] | None,
+    on_group_error: Callable[[str], None] | None,
 ) -> QueueResult:
     # PC 실행권을 먼저 얻어야 다른 학습이 실행 중일 때 첫 대기 건을 잃지 않는다.
     # execute_workflow는 동일한 local_job 안에서 재진입할 수 있다.
     completed = failed = 0
     pending = []
+    reported: set[str] = set()
+
+    def report_once(message: str) -> None:
+        if on_group_error and message not in reported:
+            on_group_error(message)
+            reported.add(message)
+
     while True:
         after = pending[-1] if pending else 0
         try:
             with queue.claim_next(
-                raise_on_invalid=True, after=after, stop_on_error=stop_on_error
+                raise_on_invalid=True, after=after, stop_on_error=stop_on_error,
+                on_group_error=report_once if on_group_error else None,
             ) as job:
                 if job is None:
                     return QueueResult(completed, failed, False, tuple(pending))
@@ -126,20 +137,21 @@ def main() -> None:
         parser.error("정지 요청과 결과 확인은 함께 사용할 수 없습니다.")
 
     try:
-        queue = WorkflowQueue(args.workflow_dir)
         if args.stop_current:
-            if not queue.request_stop():
+            if not request_current_stop(args.workflow_dir):
                 parser.exit(
                     1, "현재 안전 정지를 요청할 수 있는 대기열 실험이 없습니다.\n"
                 )
             print("안전 정지 요청 완료 · 현재 작업 경계에서 멈춥니다.")
             return
+        queue = WorkflowQueue(args.workflow_dir, recover_groups=False)
         result = run_queue(
             queue,
             stop_on_error=args.stop_on_error,
             progress=lambda message: print(message, flush=True),
             defer_ack=True,
             acknowledge=args.acknowledge,
+            on_group_error=lambda message: print(message, flush=True),
         )
         print(f"대기열 {result.summary} · 완료 {result.completed}건 · 실패 {result.failed}건", flush=True)
         # 프로세스는 자신의 종료 코드 전달을 확인할 수 없다. 중단한 항목만

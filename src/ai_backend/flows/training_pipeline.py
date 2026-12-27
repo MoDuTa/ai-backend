@@ -49,6 +49,7 @@ from ai_backend.flows.feature_experiments import (
 )
 from ai_backend.flows.monthly_pipeline import verified_dataset_id
 from ai_backend.flows.workflow_queue import (
+    StartRegistrationTimeout,
     WorkflowQueue,
     check_execution_order,
     queue_error_message,
@@ -1032,7 +1033,13 @@ def execute_workflow(job: WorkflowRecord) -> str | None:
 def execute_workflow_result(job: WorkflowRecord) -> WorkflowOutcome:
     with ExitStack() as stack:
         stack.enter_context(output_lock(job.root / ".workflow.lock"))
-        with registration_lock(job.root), job.state_lock():
+        with ExitStack() as startup:
+            # 상태 파일이나 학습 중 발생한 파일 오류와 등록 경합을 구분한다.
+            try:
+                startup.enter_context(registration_lock(job.root))
+            except FileExistsError as exc:
+                raise StartRegistrationTimeout(str(exc)) from exc
+            startup.enter_context(job.state_lock())
             data = job.read()
             entry_id = check_execution_order(job, data["request"].get("region", SEOUL))
             if data["status"] == "completed":
@@ -1253,7 +1260,7 @@ def main() -> None:
                     print(f"{plan.spec.title} · {keys or '기본 열만'}")
                 if args.enqueue:
                     entries = enqueue_feature_experiments(
-                        WorkflowQueue(args.workflow_dir), plans
+                        WorkflowQueue(args.workflow_dir, recover_groups=False), plans
                     )
                     print(f"대기열 등록 · 그룹 {entries[0].group_id}")
                     for entry in entries:
@@ -1266,7 +1273,8 @@ def main() -> None:
             job = create_workflow(args.workflow_dir, request, **metadata)
         print(f"워크플로우 ID · {job.id}", flush=True)
         if args.enqueue:
-            entry = WorkflowQueue(args.workflow_dir).enqueue(job)
+            queue = WorkflowQueue(args.workflow_dir, recover_groups=False)
+            entry = queue.enqueue(job)
             print(f"대기열 등록 · {entry.id} · {entry.title}")
             return
         output = execute_workflow(job)

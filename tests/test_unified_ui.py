@@ -86,6 +86,11 @@ def test_dashboard_common(city, monthly, tmp_path):
             assert pool.value == ["weather"]
             set_field("workflow-feature-mode", "all")
             assert "weather" not in pool.options and "month" in pool.options
+            set_field("workflow-tune", False)
+            set_field("workflow-feature-mode", "rolling")
+            set_field("workflow-folds", 2)
+            user.find(marker="workflow-preview").click()
+            await user.should_see("2회차 검증", retries=80)
 
     asyncio.run(exercise())
 

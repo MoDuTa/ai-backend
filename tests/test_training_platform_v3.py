@@ -1,6 +1,7 @@
 """서울·대전이 한 PC의 대기열과 Drive를 공유하는 V3 통합 시나리오."""
 
 import json
+from copy import deepcopy
 from pathlib import Path
 
 import duckdb
@@ -136,7 +137,13 @@ def test_two_regions_share_queue_but_not_models_or_rankings(monthly, tmp_path):
             shared = read_model_run(folder, "Drive")
             assert f"피처 {len(local.columns)}개" in summary
             assert shared.region == local.region == region
-            assert shared.manifest == local.manifest
+            # 공유본에서는 학습 PC의 디스크 여유만 제외하고 나머지 항목은 그대로 유지한다.
+            expected = deepcopy(local.manifest)
+            stages = expected["training_telemetry"]["stages"]
+            assert stages
+            for stage in stages:
+                del stage["min_free_bytes"]
+            assert shared.manifest == expected
             assert shared.manifest["workflow_experiment"] == plan.job.experiment_link
             assert set(shared.manifest["models"]) == set(HORIZON.targets)
             assert ("season" in shared.columns) == bool(i)
