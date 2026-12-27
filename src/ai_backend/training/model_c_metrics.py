@@ -741,7 +741,10 @@ def evaluate_months(
                 elif "identity" in demand_files and not demand_baselines.matches_rekey_release(
                     month, demand_files, demand_sources[month]
                 ):
-                    demand_notes[month] = "대전 식별표와 과거 10분 실적의 배포 판본을 확인할 수 없습니다."
+                    demand_notes[month] = (
+                        "대전 식별표와 과거 10분 실적의 배포 판본을 확인할 수 없습니다. "
+                        "명세에 등록된 월별 실적 파일의 누락 여부를 확인하세요."
+                    )
                 elif not demand_files:
                     demand_notes[month] = "기준선에 사용할 과거 이력 파일을 찾지 못했습니다."
             except DEMAND_INPUT_ERRORS:

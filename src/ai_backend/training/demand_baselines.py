@@ -45,9 +45,15 @@ def matches_rekey_release(month, files, versions):
     if not isinstance(release, dict) or release.get("identity_sha256") != versions["identity"]:
         return False
     trips = release.get("trip_checksums")
-    return isinstance(trips, dict) and all(
-        trips.get(key) == versions[key] for key in history_months(month) if key in files
-    )
+    if not isinstance(trips, dict):
+        return False
+    # 최초 평가에서도 명세에 등록된 월이 동기화되지 않으면 부분 평균을 쓰지 않는다.
+    for key in history_months(month):
+        if (key in trips) != (key in files):
+            return False
+        if key in files and trips[key] != versions[key]:
+            return False
+    return True
 
 
 def history_files(month, region, drive, rental_dir):

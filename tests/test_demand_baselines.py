@@ -24,6 +24,7 @@ from ai_backend.training.prediction_horizons import PredictionHorizon
         ("daejeon", True, "replaced_history"),
         ("daejeon", True, "wrong_identity"),
         ("daejeon", True, "missing_month"),
+        ("daejeon", True, "missing_history_file"),
         ("daejeon", True, "missing_release"),
         ("daejeon", True, "invalid_release"),
     ],
@@ -124,6 +125,9 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
         elif release_issue == "invalid_release":
             info["trip_checksums"] = None
         release.write_text(json.dumps(info), encoding="utf8")
+        if release_issue == "missing_history_file":
+            # 명세의 체크섬은 그대로 두고 첫 평가 전에 한 달만 동기화되지 않은 상황.
+            (rentals / "2024-12.parquet").unlink()
         if release_issue == "replaced_history":
             # 평가 전에만 실적을 바꿔도 평가 전후 파일 해시는 동일하다.
             write_history("2025-01", "2025-01-06", station, 8, 6)
@@ -177,6 +181,8 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
     assert report["overall"]["rental_0_30"]["mae"] == 47
     if not matches or release_issue:
         assert month in report["demand_comparison"]["notes"]
+        if release_issue == "missing_history_file":
+            assert "누락" in report["demand_comparison"]["notes"][month]
         assert baseline["rental_0_30"]["mae_improvement_pct"]["historical_mean"] is None
         assert baseline["rental_0_30"]["methods"]["model"]["samples"] == 0
         assert baseline["rental_0_30"]["methods"]["historical_mean"]["mae"] is None
