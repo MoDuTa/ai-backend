@@ -1,5 +1,20 @@
 # FieldOps 연동 결정표
 
+## 배차 비교 01 · 탐색 프리셋
+
+[배차 설정](../../src/ai_backend/rebalancing/fieldops/routing_settings.py)의 프리셋은 탐색 조건을 고른다. 정책 시나리오 A~G와 독립적이다. 아래 R 번호는 배차 설정 안에서만 사용한다.
+
+| 설정 | 초기 경로 | 지역 탐색 | 전체 / 부분 제한 | 해 개수 | 후보 노드 |
+| --- | --- | --- | --- | --- | --- |
+| R01 · FieldOps 초안 탐색 | PATH_CHEAPEST_ARC | GUIDED_LOCAL_SEARCH | 10,000 / 10,000ms | 기본 한도 | 전체 |
+| R02 · 기본 | PARALLEL_CHEAPEST_INSERTION | GREEDY_DESCENT | 100 / 50ms | 5 | 36 |
+| R03 · 시간 확대 | PARALLEL_CHEAPEST_INSERTION | GREEDY_DESCENT | 300 / 100ms | 5 | 36 |
+| R04 · 탐색 확대 | PARALLEL_CHEAPEST_INSERTION | GUIDED_LOCAL_SEARCH | 500 / 100ms | 기본 한도 | 36 |
+
+Python에서 `routed_engine(data, predictor, routing_preset="R03")` 또는 `routed_day(data, predictor, log, routing_preset="R03")`로 선택한다. 기본 호출과 학습 화면은 R02를 사용한다. 각 시간은 센터별 탐색 상한이다. 기본 한도는 OR-Tools의 해 개수 기본값이며, 후보 36개는 기존 방문과 첫 작업 가능성에 따라 늘어날 수 있다.
+
+모든 설정이 현재 거리 비용과 제약을 공유한다. R01의 후보·해 개수는 D-FOP-33에서 미정이므로 별도 제한을 두지 않았다. 이동시간 목적함수와 Java 결과 대조는 후속 범위다. 속도·상하차 시간은 실험 조건, 근무표와 긴급 기준은 지역 설정을 따른다. 서울 250%는 현행 모의값이며 합의한 400% 전환은 배차 비교 03에서 검증한다.
+
 ## 환경 개편 12
 
 [필요량 계산](../../src/ai_backend/rebalancing/fieldops/goals.py)과 [방문별 대조](../../src/ai_backend/rebalancing/fieldops/workload.py)를 모의 실행에 적용했다. 아래 FO 항목의 운영 합의와 별개로 다음 조건을 시험한다.

@@ -516,7 +516,7 @@ class VehicleFleet:
             assigned += sum(units(v) for v in route)
             preserved |= any(v.visit_id in kept_ids for v in route)
         elapsed = perf_counter() - begin
-        budget_ms = self.settings.full_ms if full else self.settings.partial_ms
+        budget_ms = self.settings.time_limit_ms(full)
         self.reports.append(
             CenterReport(
                 at,
