@@ -30,6 +30,7 @@ def routed_engine(
     *,
     experiment=DEFAULT_EXPERIMENT,
     routing_preset: str = DEFAULT_ROUTING_PRESET,
+    routing_override=None,
     **components,
 ):
     """하루 평가와 학습 환경의 초기 차량·차고지 조건을 동일하게 구성한다."""
@@ -54,7 +55,7 @@ def routed_engine(
         for i in range(1, count + 1)
     ]
     settings = replace(
-        routing_settings(routing_preset),
+        routing_override or routing_settings(routing_preset),
         speed_kmh=experiment.speed_kmh,
         service_seconds=experiment.service_seconds,
         emergency_percent=EMERGENCY_PERCENT[data.region],

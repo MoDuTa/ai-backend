@@ -34,7 +34,15 @@ def regional_presets(area):
 
 
 def scenario_engine(
-    data, predictor, policy, minutes, response, limits, experiment=DEFAULT_EXPERIMENT
+    data,
+    predictor,
+    policy,
+    minutes,
+    response,
+    limits,
+    experiment=DEFAULT_EXPERIMENT,
+    *,
+    routing_override=None,
 ):
     """모든 시나리오에 같은 합성 권역을 적용한다. A에서도 센터별 지표를 유지한다."""
     common = {
@@ -52,7 +60,12 @@ def scenario_engine(
             predictor=predictor, lead_minutes=experiment.lead_minutes, **common
         ), None
     return routed_engine(
-        data, predictor, midpoint_dispatch=minutes == 5, experiment=experiment, **common
+        data,
+        predictor,
+        midpoint_dispatch=minutes == 5,
+        experiment=experiment,
+        routing_override=routing_override,
+        **common,
     )
 
 

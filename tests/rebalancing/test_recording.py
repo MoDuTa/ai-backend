@@ -329,3 +329,22 @@ def test_presets_policy_and_model_guards(sample):
     with pytest.raises(ValueError, match="120분"):
         validation.validate_day(sample, Settings("D", DAY, "model-c", 10))
     assert not list(recording.root().iterdir())
+
+
+def test_routing_comparison_shares_guard_and_does_not_publish(sample):
+    from ai_backend.rebalancing.evaluation.routing_day import RoutingTrial, run_trial
+    from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
+
+    cfg = Settings("C", DAY, "average", 10)
+    a, b = (
+        run_trial(sample, cfg, RoutingTrial(routing_settings(k)))
+        for k in ("R02", "R03")
+    )
+    assert a["signature"] == b["signature"]
+    assert a["config"]["full_ms"] != b["config"]["full_ms"]
+    assert a["balance_error"] == 0 and a["requests"]["rental"]["original"] == 1
+    assert recording.saved_options("seoul")[0] == {}
+    with pytest.raises(ValueError, match="10분"):
+        run_trial(
+            sample, replace(cfg, minutes=0), RoutingTrial(routing_settings("R02"))
+        )
