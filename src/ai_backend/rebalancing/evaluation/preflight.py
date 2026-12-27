@@ -1,0 +1,226 @@
+"""P65~67. 정책을 적용하기 전, 이미 읽은 하루 입력만으로 지역별 검사 기록을 남긴다."""
+
+import json
+import logging
+from datetime import time
+from uuid import uuid4
+
+from ..predictors import HistoricalAveragePredictor
+from ..regions import DAEJEON
+from .periods import KST, InsufficientInput, PeriodConflict, check_model_period
+
+
+def _ratio(count, total):
+    return {"count": count, "total": total, "rate": count / total if total else None}
+
+
+def coverage(data, region):
+    stations = data.initial.stations
+    known = {s.station_no for s in stations if s.inventory is not None}
+    total = data.unmapped_local_trips
+    judged = 0
+    boundary = 0
+    day = data.initial.at.date()
+    # 어댑터는 한 운행을 한 건으로 변환한다. 출발·도착 양쪽 미확인도 한 번만 센다.
+    for trip in data.trips:
+        if (
+            trip.start.date() != day
+            or trip.origin in data.external
+            or trip.destination in data.external
+        ):
+            boundary += 1
+            continue
+        total += 1
+        if trip.origin in known and trip.destination in known:
+            judged += 1
+    available = {
+        "stations": _ratio(len(known), len(stations)),
+        "trips": _ratio(judged, total),
+    }
+    return {
+        "basis_month": data.basis_month,
+        "measured": None if region == DAEJEON else available,
+        "synthetic": available if region == DAEJEON else None,
+        "unjudgeable": _ratio(total - judged, total),
+        "unmapped": data.unmapped_local_trips,
+        "carry_in": len(data.carry_in),
+        "boundary": boundary,
+        "excluded_trips": data.excluded,
+        "missing_history_months": data.missing_history_months,
+        "previous_hour": _ratio(
+            sum(
+                s.recent_60m.rentals is not None and s.recent_60m.returns is not None
+                for s in stations
+            ),
+            len(stations),
+        ),
+    }
+
+
+def forecast_coverage(data, predictor):
+    ready = {
+        s.station_no
+        for s in data.initial.stations
+        if s.operating and s.inventory is not None and s.capacity > 0
+    }
+    if isinstance(predictor, HistoricalAveragePredictor):
+        short, full = predictor.covered_slots(ready)
+    else:
+        slots = getattr(predictor, "slots", None)
+        if slots is None:
+            # 고정 가상 수요는 매 회차 같은 예측을 반환한다.
+            slots = [predictor.predict(data.initial, full_plan=True)] * 144
+        short = sum(len(ready.intersection(slot)) for slot in slots)
+        full = sum(
+            slot[k].last_60m is not None
+            for slot in slots[::12]
+            for k in ready.intersection(slot)
+        )
+    return {
+        "through_60m": _ratio(short, len(ready) * 144),
+        "full_120m": _ratio(full, len(ready) * 12),
+        "sha256": getattr(predictor, "profiles_sha256", None),
+    }
+
+
+class Preflight:
+    """실패한 준비도 기록한다. 후보일을 자동 교체하거나 미검사일을 통과로 세지 않는다."""
+
+    def __init__(self, area, days, phase, purpose, run_id):
+        self.published = False
+        self.path = area.directory("preflight") / f"{uuid4().hex}.json"
+        self.report = {
+            "region": area.id,
+            "phase": phase,
+            "purpose": purpose,
+            "run_id": run_id,
+            "months": {},
+        }
+        self.current = None
+        for day in sorted(days):
+            key = day.isoformat()
+            bucket = self.report["months"].setdefault(key[:7], {})
+            bucket[key] = {"status": "pending"}
+
+    def __enter__(self):
+        return self
+
+    def policy(self, training_days, seeds):
+        """현재 PPO는 학습일 전체를 한 번씩 실행해 정규화 통계를 고정한다."""
+        self.report["normalization_days"] = sorted(training_days)
+        self.report["seeds"] = list(seeds)
+        if self.report["phase"] != "training" and training_days:
+            first_month = min(self.report["months"])
+            if max(training_days) >= min(self.report["months"][first_month]):
+                raise PeriodConflict("정책 학습·정규화 기간이 평가 기간에 걸립니다.")
+
+    def model(self, metadata, first_day, label, *, independent=False):
+        self.report["model_c"] = metadata
+        missing = check_model_period(
+            metadata, first_day, label, independent=independent
+        )
+        self.report["model_missing"] = missing
+        if missing and self.report["purpose"] == "main":
+            raise InsufficientInput("모델 C 근거 부족 · " + " · ".join(missing))
+
+    def begin(self, day):
+        key = day.isoformat()
+        self.current = self.report["months"][key[:7]][key]
+        self.current["status"] = "checking"
+        self.current["day"] = key
+
+    def inspect(self, data, **predictors):
+        row = self.current
+        at = data.initial.at.astimezone(KST)
+        if at.date().isoformat() != row["day"] or at.time() != time():
+            raise PeriodConflict("초기 재고의 자정 기준일이 다릅니다.")
+        row.update(coverage(data, self.report["region"]))
+        row["forecasts"] = {}
+        missing = []
+        for name, predictor in predictors.items():
+            if getattr(predictor, "day", at.date()) != at.date():
+                raise PeriodConflict("예측 자료의 기준일이 다릅니다.")
+            forecast = forecast_coverage(data, predictor)
+            row["forecasts"][name] = forecast
+            meta = getattr(predictor, "metadata", {})
+            if "feature_period" in meta:
+                forecast["period"] = meta["feature_period"]
+                forecast["dataset_id"] = meta["dataset_id"]
+                missing.extend(meta["feature_period"]["missing"])
+            if not forecast["full_120m"]["count"]:
+                missing.append(f"{name} 전체 계획 예측 없음")
+        samples = row["measured"] or row["synthetic"]
+        if not samples["trips"]["count"]:
+            missing.append("양 끝 재고가 확인되는 당일 운행 없음")
+        if not row["previous_hour"]["count"]:
+            row["history_warning"] = "직전 60분 양방향 실적 완전 지점 없음"
+        row["missing"] = missing
+        if missing and self.report["purpose"] == "main":
+            raise InsufficientInput(" · ".join(missing))
+        row["status"] = (
+            "warning"
+            if missing
+            or self.report.get("model_missing")
+            or row["missing_history_months"]
+            or row.get("history_warning")
+            else "ready"
+        )
+        self.current = None
+        return row
+
+    def __exit__(self, exc_type, exc, tb):
+        rows = [r for month in self.report["months"].values() for r in month.values()]
+        if exc is not None and any(
+            r["status"] in ("pending", "checking") for r in rows
+        ):
+            if isinstance(exc, PeriodConflict):
+                status = "conflict"
+            elif isinstance(exc, (InsufficientInput, FileNotFoundError)):
+                status = "insufficient"
+            else:
+                status = "error"
+            failure = {"status": status, "reason": str(exc)}
+            self.report["failure"] = failure
+            if self.current is not None:
+                self.current.update(failure)
+            if isinstance(exc, (PeriodConflict, InsufficientInput)):
+                for day in exc.days:
+                    key = day.isoformat()
+                    row = self.report["months"].get(key[:7], {}).get(key)
+                    if row is not None:
+                        row.update(failure)
+        self.report["dates"] = {}
+        for month, days in self.report["months"].items():
+            allowed = [
+                key
+                for key, row in days.items()
+                if row["status"] in ("ready", "warning")
+            ]
+            self.report["dates"][month] = {
+                "candidates": list(days),
+                "allowed": allowed,
+                "excluded": {
+                    key: row["reason"] for key, row in days.items() if "reason" in row
+                },
+                "pending": [
+                    key for key, row in days.items() if row["status"] == "pending"
+                ],
+            }
+        try:
+            self._write_report()
+        except (OSError, TypeError, ValueError):
+            if exc is None and not self.published:
+                raise
+            # 이미 게시한 결과를 실패로 뒤집거나 최초 검사 오류를 덮어쓰지 않는다.
+            logging.getLogger(__name__).warning(
+                "사전 검사 기록 저장 실패 · 실행 ID %s · 결과 게시 %s · %s",
+                self.report["run_id"],
+                self.published,
+                self.path,
+                exc_info=True,
+            )
+
+    def _write_report(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("x", encoding="utf8") as file:
+            json.dump(self.report, file, ensure_ascii=False, indent=2)

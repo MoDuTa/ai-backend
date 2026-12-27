@@ -15,6 +15,7 @@ from ai_backend.rebalancing.engine.mileage import (
 from ai_backend.rebalancing.experiment_settings import DEFAULT_EXPERIMENT, Experiment
 from ai_backend.rebalancing.regions import SEOUL, get_region
 from ai_backend.rebalancing.training_device import DEVICES
+from ai_backend.rebalancing.version import DEVELOPMENT, check_checkpoint, check_purpose
 
 
 @dataclass(frozen=True)
@@ -33,8 +34,10 @@ class RunRequest:
     intercept: float = -1.5
     experiment: Experiment = DEFAULT_EXPERIMENT
     device: str = "auto"
+    purpose: str = DEVELOPMENT
 
     def __post_init__(self):
+        check_purpose(self.purpose)
         if self.device not in DEVICES:
             raise ValueError("학습 장치를 확인하세요.")
         area = get_region(self.region)
@@ -133,6 +136,7 @@ class SavedRun:
             self.intercept,
             self.experiment,
             device=device,
+            purpose=self.spec["purpose"],
         )
         if (
             self.days != [d.isoformat() for d in request.days]
@@ -178,10 +182,9 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
     if sha256(data).hexdigest() != marker.read_text(encoding="ascii"):
         raise ValueError("명세 체크섬 불일치")
     record = json.loads(data)
-    get_region(region).check(record["spec"])
+    check_checkpoint(record, region)
     if (
-        record["schema"] != 1
-        or record["local_only"] is not True
+        record["local_only"] is not True
         or record["run_id"] != folder.name
         or record["steps"] != steps
         or sum(u["steps"] for u in record["updates"]) != steps

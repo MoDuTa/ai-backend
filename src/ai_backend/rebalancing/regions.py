@@ -78,7 +78,14 @@ class Region:
 
     def directory(self, kind: str) -> Path:
         """서울은 기존 로컬 위치를 보존하고 새 지역은 독립된 루트만 조회한다."""
-        if kind not in {"runs", "cache", "replays", "experiments", "trials"}:
+        if kind not in {
+            "runs",
+            "cache",
+            "replays",
+            "experiments",
+            "trials",
+            "preflight",
+        }:
             raise ValueError("지원하지 않는 재배치 저장 유형입니다.")
         root = Path.cwd() / "data"
         if self.id != SEOUL:

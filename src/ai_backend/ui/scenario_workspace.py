@@ -13,7 +13,12 @@ from ai_backend.rebalancing.evaluation.validation import Settings, validate_day
 from ai_backend.rebalancing.regions import get_region
 
 from . import rl_runs, rl_training
-from .experiment_settings import ExperimentPanel, describe, response_field
+from .experiment_settings import (
+    ExperimentPanel,
+    describe,
+    purpose_field,
+    response_field,
+)
 from .policy_diagnostics import show_diagnostics
 
 SLOTS = Lock()
@@ -71,6 +76,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
             int(budget.value),
             region=region,
             experiment=panel.read(),
+            purpose=purpose.value,
         )
 
     def apply_preset():
@@ -141,6 +147,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                         f"{r.run_id} · {r.steps:,}단계 · 학습 {r.budget_label} · {describe(r.experiment, r.intercept)}",
                         r.policy,
                         (r.run_id, r.steps, r.checksum),
+                        r.spec["purpose"],
                     )
                 update_policies()
                 status.set_text(
@@ -192,7 +199,11 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
 
     def update_policies():
         kind = presets[preset.value][1]
-        options = {key: label for key, (label, p, _) in policies.items() if p == kind}
+        options = {
+            key: label
+            for key, (label, p, _, use) in policies.items()
+            if p == kind and use == purpose.value
+        }
         policy.set_options(
             options, value=policy.value if policy.value in options else None
         )
@@ -236,6 +247,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
                 value="B" if area.mileage_only else "A",
                 label="기본 시나리오",
             ).classes("w-60")
+            purpose = purpose_field().classes("w-36")
             day = ui.input(
                 "검증일 (KST)",
                 value="2026-05-06" if area.mileage_only else "2025-07-02",
@@ -257,6 +269,7 @@ def scenario_workspace(get_drive, models_dir, open_saved, *, region):
         panel = ExperimentPanel()
         model = ui.select({}, label="120분 모델 C · 고정 피처").classes("w-full")
         policy = ui.select({}, label="저장 정책 · 로컬 체크포인트").classes("w-full")
+        purpose.on_value_change(update_policies)
         with ui.row().classes("w-full items-center"):
             start = ui.button(
                 "검증 실행 및 저장", icon="play_arrow", on_click=lambda: execute()
