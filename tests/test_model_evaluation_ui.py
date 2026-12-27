@@ -212,6 +212,8 @@ def test_web_shows_demand_baselines_and_can_switch_month(region):
         async with user_simulation(page) as user:
             await user.open("/")
             await user.should_see("대여·반납량 기준선 비교")
+            summary_note = "2024-03 · 일부 기준선 입력 확인 필요"
+            await user.should_see(summary_note)
             [table] = user.find(marker="demand-comparison").elements
             assert {row["method"] for row in table.rows} == {"모델 C", "0건", "56일 평균"}
             assert all(row["samples"] == "3 / 5" for row in table.rows)
@@ -223,6 +225,10 @@ def test_web_shows_demand_baselines_and_can_switch_month(region):
                 ("0~30분 반납", method) for method in ("모델 C", "0건", "56일 평균")
             }
             await user.should_see("일부 기준선 입력 확인 필요")
+            await user.should_not_see(summary_note)
+            with user:
+                period.set_value("전체")
+            await user.should_see(summary_note)
 
     asyncio.run(interact())
 
