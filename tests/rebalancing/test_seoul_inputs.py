@@ -189,6 +189,14 @@ def test_seoul_full_join_as_of_midnight_and_previous_month(drive):
     assert stations["2"].recent_30m == Usage()
     assert len(inputs.carry_in) == 1 and len(inputs.trips) == 2
     assert inputs.excluded == {"invalid_trip": 1, "unregistered": 1}
+    from ai_backend.rebalancing.evaluation.preflight import coverage
+
+    report = coverage(inputs, "seoul")
+    # 초과 거치와 0대 모두 실측이다. 이월과 오류는 빼고 매핑 누락만 분모에 포함한다.
+    assert report["measured"]["stations"] == {"count": 2, "total": 4, "rate": 0.5}
+    assert report["measured"]["trips"] == {"count": 1, "total": 3, "rate": 1 / 3}
+    assert report["previous_hour"]["count"] == report["unmapped"] == 1
+    assert report["unjudgeable"]["count"] == 2
     assert inputs.affected_trips == 1
     assert inputs.summary()["initialized"] == 2
     assert inputs.missing_history_months == ("2025-02",)

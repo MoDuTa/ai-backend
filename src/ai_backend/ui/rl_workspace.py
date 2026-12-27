@@ -9,7 +9,14 @@ from nicegui import run, ui
 from ai_backend.rebalancing.engine.mileage import DEFAULT_DAILY_BUDGET
 from ai_backend.rebalancing.regions import SEOUL, get_region, supported
 
-from .experiment_settings import LABELS, ExperimentPanel, describe, response_field
+from .experiment_settings import (
+    LABELS,
+    PURPOSE_LABELS,
+    ExperimentPanel,
+    describe,
+    purpose_field,
+    response_field,
+)
 from .rl_runs import RunRequest, SavedRun, list_runs, prediction_models
 from .rl_training import INSTALL, available
 from .training_job import JOB_BUSY_MESSAGE
@@ -74,9 +81,19 @@ def _details(saved: SavedRun):
     if spec.get("assumptions"):
         ui.label(spec["assumptions"]).classes("subtle")
     with ui.expansion("실행 ID와 판본 확인", icon="fingerprint").classes("w-full"):
+        execution = spec["execution"]
         for key, value in (
             ("실행", saved.run_id),
+            ("용도", PURPOSE_LABELS[spec["purpose"]]),
             ("입력", spec["input_version"]),
+            ("환경", execution["environment_version"]),
+            ("관측", execution["observation_schema_version"]),
+            ("행동", execution["action_schema_version"]),
+            ("행동 마스크", execution["mask_version"]),
+            ("보상", execution["reward_version"]),
+            ("정규화", execution["normalization_version"]),
+            ("예측기 SHA-256", execution["predictor_sha256"]),
+            ("행동 번호표 SHA-256", execution["action_table_sha256"]),
             ("코드 SHA-256", spec["code_sha256"]),
             ("정책 SHA-256", saved.checksum),
         ):
@@ -135,6 +152,8 @@ def rl_workspace(
                 saved = runs.get(picker.value)
                 if not saved or saved.spec.get("region", SEOUL) != region:
                     raise ValueError("저장한 모델을 선택하세요.")
+                if saved.spec["purpose"] != purpose.value:
+                    raise ValueError("저장 정책과 같은 실행 용도를 선택하세요.")
                 request = saved.request(
                     _integer(target.value), models_dir=models_dir, device=device.value
                 )
@@ -156,6 +175,7 @@ def rl_workspace(
                     intercept=response.value,
                     experiment=panel.read(),
                     device=device.value,
+                    purpose=purpose.value,
                 )
         except (ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
@@ -267,6 +287,7 @@ def rl_workspace(
                 region,
                 (
                     "E",
+                    "development",
                     day,
                     day,
                     42,
@@ -320,7 +341,7 @@ def rl_workspace(
         runs.clear()
         runs.update((s.run_id, s) for s in saved)
         options = {
-            s.run_id: f"{s.policy}  ·  {s.days[0]} ~ {s.days[-1]}  ·  {s.steps:,}단계  ·  {s.run_id}"
+            s.run_id: f"{PURPOSE_LABELS[s.spec['purpose']]} · {s.policy}  ·  {s.days[0]} ~ {s.days[-1]}  ·  {s.steps:,}단계  ·  {s.run_id}"
             for s in saved
         }
         status = local_status()
@@ -410,6 +431,7 @@ def rl_workspace(
                 )
                 policy_hint = ui.label().classes("subtle")
                 assumptions = ui.label().classes("text-amber-900 font-semibold")
+                purpose = purpose_field().classes("w-full")
                 with ui.element("div").classes("period-form"):
                     first = ui.input("학습 시작일", value="2025-02-12").props(
                         "type=date outlined dense"
@@ -447,6 +469,7 @@ def rl_workspace(
                 panel = ExperimentPanel()
                 fields = (
                     policy,
+                    purpose,
                     first,
                     last,
                     seed,

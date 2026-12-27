@@ -236,7 +236,8 @@ def test_offline_model_c_timing_and_duplicate_keys(tmp_path):
             fixed_forecasts(db, features, AT.date(), scorer, targets)
 
 
-def test_reserve_final_dates_and_require_matched_policies():
+def test_reserve_final_dates_and_require_matched_policies(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     with pytest.raises(ValueError, match="최종 시험"):
         experiments.run_batch(
             None, None, [AT.date()], [1], [], [], 0, test_days=[AT.date()]
@@ -259,6 +260,11 @@ def test_reserve_final_dates_and_require_matched_policies():
         }
 
     e, f = manifest("E"), manifest("F")
+    e["spec"]["purpose"] = "development"
+    f["spec"]["purpose"] = "main"
+    with pytest.raises(ValueError, match="용도"):
+        experiments._check_pair(e, f, [AT.date()])
+    f["spec"]["purpose"] = "development"
     experiments._check_pair(e, f, [AT.date()])
     with pytest.raises(ValueError, match="학습 마지막"):
         experiments._check_pair(e, f, [date(2025, 2, 12)])
@@ -267,9 +273,9 @@ def test_reserve_final_dates_and_require_matched_policies():
         experiments._check_pair(e, f, [AT.date()])
 
 
-def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_inputs):
-    pytest.importorskip("torch")
-    pytest.importorskip("gymnasium")
+def test_batch_publishes_only_complete_results(
+    tmp_path, monkeypatch, monthly_inputs, monthly_model
+):
     monkeypatch.chdir(tmp_path)
     data = city()
     versions = monthly_inputs(tmp_path, [AT.date()])
@@ -277,6 +283,9 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_in
 
     class Source:
         source = datasets / "features-test"
+        model = monthly_model
+        region = experiments.get_region("seoul")
+        columns = monthly_model.columns
 
         def __init__(self):
             self.metadata = {
@@ -302,7 +311,7 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_in
     monkeypatch.setattr(
         experiments,
         "_policies",
-        lambda *args, region: ({42: (Policy(), Policy())}, records),
+        lambda *args, region, purpose: ({42: (Policy(), Policy())}, records),
     )
     run = experiments.run_cases
 
@@ -318,9 +327,25 @@ def test_batch_publishes_only_complete_results(tmp_path, monkeypatch, monthly_in
     with pytest.raises(ValueError, match="튜닝"):
         experiments.run_batch(*args)
     fake.metadata["tuning_months"] = []
+    # 실제 입력 접근을 시작했다면 결과 게시에 실패해도 해당 이력은 유지한다.
+    from ai_backend.rebalancing.evaluation import holdout
+
+    def fail_read(*args):
+        raise OSError("입력 읽기 중단")
+
+    with monkeypatch.context() as patch:
+        # 개발 실행에서는 시각 근거 누락만으로 입력 접근을 막지 않는다.
+        patch.setattr(fake, "columns", ("temperature_c",))
+        patch.setattr("ai_backend.rebalancing.adapters.seoul.load_seoul_day", fail_read)
+        with pytest.raises(OSError, match="입력 읽기 중단"):
+            experiments.run_batch(*args, datasets=datasets)
+    assert holdout._usage(holdout._claims())[AT.date().isoformat()] == ["batch"]
     output, summary = experiments.run_batch(*args, datasets=datasets)
     saved = json.loads((output / "summary.json").read_bytes())
     assert saved["input_versions"] == versions
+    audit = saved["preflight"]["2025-07"]["2025-07-02"]
+    assert audit["status"] == "warning"
+    assert audit["forecasts"]["model_c"]["full_120m"]["count"] == 24
     assert saved["local_only"] and len(saved["files"]) == 2
     assert all(
         experiments.digest(output / name) == sha

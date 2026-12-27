@@ -5,6 +5,16 @@ from dataclasses import asdict
 from nicegui import ui
 
 from ai_backend.rebalancing.experiment_settings import Experiment
+from ai_backend.rebalancing.version import DEVELOPMENT
+
+PURPOSE_LABELS = {DEVELOPMENT: "개발", "main": "본 실험"}
+
+
+def purpose_field():
+    return ui.select(PURPOSE_LABELS, label="실행 용도", value=DEVELOPMENT).props(
+        "outlined dense"
+    )
+
 
 LABELS = {
     "trucks_per_center": "센터별 트럭 수",

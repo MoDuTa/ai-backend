@@ -637,6 +637,15 @@ F의 출력 폭은 15개로 유지하고 각 제약의 교집합에서 선택한
 
 `6d904ab6`의 [보상 집계](../../src/ai_backend/rebalancing/engine/rewards.py)는 최초 실패·권장 범위 이탈·승인 P·km·유료 우회를 사용하며 자정 미결 이동을 실패로 처리하는 경로가 있다. 새 설계에는 판정 불가와 실제 포기 구분, 재고 노출 분리, 작업분과 정산 원장이 필요하다. [환경](../../src/ai_backend/rebalancing/gym_env.py)과 [PPO](../../src/ai_backend/rebalancing/mileage_training.py)의 기존 정규화는 비용 간 교환비를 결정하지 않는다. 기존 점수·체크포인트에는 새 판본을 소급하지 않는다.
 
+## 실행 판본과 복원 조건
+
+- [실행 판본](../../src/ai_backend/rebalancing/version.py)은 체크포인트 형식 2의 `spec.execution`에 지역·용도·정책·예측기 및 관측·행동·마스크·보상·정규화·환경 판본을 기록한다. 모델 C는 예측 설정과 타깃별 파일을 포함하는 모델 ID의 해시를 쓴다. 과거 평균은 계산 판본을 해시하고 일자별 프로필 해시는 입력에 따로 남긴다.
+- [행동 번호표](../../src/ai_backend/rebalancing/joint_policy.py)는 실제 해독과 체크섬 계산에서 공유한다. 환경 개편 02의 구현은 E 3개·F 9개다. 후속 설계의 E 5개·F 15개와 행동 번호를 섞지 않는다. E의 차량 위임은 `null`, F의 미개입은 0%다. 열 순서, 번호 의미, 보상식이나 마스크 규칙을 바꿀 때는 해당 판본과 회귀 검사를 같이 갱신한다.
+- [복원](../../src/ai_backend/rebalancing/policy_checkpoints.py) 시 미확인 판본과 용도 불일치를 가중치 로딩 전에 거부한다. 학습 재개는 코드·날짜별 입력·훈련 설정과 저장한 도중 상태까지 대조한다. 추론은 훈련 날짜와 다른 날짜를 허용하고 복구용 옵티마이저와 난수 파일은 읽지 않는다. 로컬 서울 API의 기본 용도는 개발이다.
+- [하루 검증](../../src/ai_backend/rebalancing/evaluation/validation.py)은 학습에 쓴 예측기를 맞춘다. [재생](../../src/ai_backend/rebalancing/evaluation/recording.py) 형식 1은 기존 사건과 지급 결과만 복원한다. 구판 체크포인트로 새 행동을 생성하거나 개발·본 실험 결과를 혼합 비교하지 않는다. 기존 파일은 변환하지 않는다.
+
+[입력 사전 검사](../experiments/plan.md#강화학습-입력-사전-검사) · [재생 형식 2 도입 후 롤백](../operations/runbook.md#재생-형식-2-도입-후-롤백)
+
 ## PPO 학습과 정책 복원
 
 **[D-93](#설계-결정표) · 서울 F와 대전 F를 각자 초기화한다.** 기존 Gymnasium·PyTorch와 지점별 공유 Actor, 도시 가치 1개와 도시 GAE를 유지한다. E 선행·모방학습·별도 병렬 환경·대규모 탐색은 제외한다.

@@ -167,6 +167,7 @@ def _rides(
     trips, carry = [], []
     excluded = Counter()
     affected = 0
+    unmapped = 0
     for key, start, end, origin, destination in frame.itertuples(
         index=False, name=None
     ):
@@ -175,6 +176,12 @@ def _rides(
             excluded["invalid_trip"] += 1
         elif a not in known or b not in known:
             excluded["unregistered"] += 1
+            if (
+                seconds <= start < seconds + DAY
+                and a not in external
+                and b not in external
+            ):
+                unmapped += 1
         elif a in external and b in external:
             excluded["outside"] += 1
         elif start < seconds and b in external:
@@ -197,7 +204,14 @@ def _rides(
                 for number in (a, b)
             ):
                 affected += 1
-    return tuple(trips), tuple(carry), dict(excluded), affected, missing_months
+    return (
+        tuple(trips),
+        tuple(carry),
+        dict(excluded),
+        affected,
+        missing_months,
+        unmapped,
+    )
 
 
 def load_seoul_day(
@@ -264,7 +278,7 @@ def load_seoul_day(
     initial = NetworkSnapshot(
         start.replace(tzinfo=KST), tuple(stations), tuple(centers)
     )
-    trips, carry, excluded, affected, missing_months = _rides(
+    trips, carry, excluded, affected, missing_months, unmapped = _rides(
         drive, cache, initial, external
     )
     return SeoulDay(
@@ -281,4 +295,5 @@ def load_seoul_day(
         points["district"].dropna().to_dict() if "district" in points else {},
         # 서울의 자정 실측에도 거치대 수 초과 재고가 있다. 물리적 반납 상한은 미확인이다.
         return_limit=ReturnLimit.UNLIMITED,
+        unmapped_local_trips=unmapped,
     )

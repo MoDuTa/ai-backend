@@ -121,7 +121,9 @@ def _build_day(
     frame = daejeon.daily_trips(drive, day, cache, publication=publication)
     if frame.attrs.get("warning"):
         raise ValueError(frame.attrs["warning"])
-    trips, carry, excluded = _rides(frame, snapshot.linked_trips(frame), day)
+    linked = snapshot.linked_trips(frame)
+    trips, carry, excluded = _rides(frame, linked, day)
+    start = (day - EPOCH).days * DAY
     if not trips:
         raise ValueError("기준판과 연결되는 당일 타슈 운행이 없습니다.")
     return CityDay(
@@ -135,6 +137,11 @@ def _build_day(
         external=frozenset(),
         issues={},
         excluded={"unmapped": excluded},
+        unmapped_local_trips=int(
+            (
+                ~linked & frame["start"].between(start, start + DAY, inclusive="left")
+            ).sum()
+        ),
         affected_trips=sum(
             not initial.by_station[t.origin].operating
             or not initial.by_station[t.destination].operating
