@@ -124,6 +124,11 @@ def read_result(region, key):
     path = _local(_path(region, key), "report.json")
     data = json.loads(path.read_bytes())
     if (
+        not isinstance(data, dict)
+        or data.pop("sha256", None) != sha256(_json(data)).hexdigest()
+    ):
+        raise ValueError("배차 비교 결과 체크섬이 다릅니다.")
+    if (
         data["id"] != key
         or data["inputs"]["start"]["region"] != region
         or data["schema"] != 1
@@ -192,7 +197,10 @@ def compare(
             }
 
         def save():
-            _save(folder / "report.json", _json(report))
+            _save(
+                folder / "report.json",
+                _json({**report, "sha256": sha256(_json(report)).hexdigest()}),
+            )
 
         save()
         done = {(r["day"], r["strategy"], r["repeat"]) for r in report["rows"]}
@@ -257,7 +265,14 @@ def compare(
                             for item in raw:
                                 poll()
                                 samples.append(replay(item, cfg))
-                            result = {"samples": samples, "routing": summarize(samples)}
+                            source_cfg = RoutingSettings(
+                                **report["sources"][stamp]["config"]
+                            )
+                            result = {
+                                "samples": samples,
+                                "routing": summarize(samples),
+                                "config": asdict(cfg.with_operation(source_cfg)),
+                            }
                         else:
                             result = simulate(RoutingTrial(cfg, poll=poll))
                             source = json.loads(

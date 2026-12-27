@@ -81,6 +81,24 @@ class RoutingSettings:
         ):
             raise ValueError("속도와 거리 보정값을 확인하세요.")
 
+    def with_operation(self, source: "RoutingSettings") -> "RoutingSettings":
+        """동일 입력에서는 탐색만 교체하고 이미 분할·선별한 물리 조건을 유지한다."""
+        return replace(
+            self,
+            **{
+                key: getattr(source, key)
+                for key in (
+                    "distance_factor",
+                    "split",
+                    "protect_m",
+                    "cooldown_minutes",
+                    "speed_kmh",
+                    "service_seconds",
+                    "emergency_percent",
+                )
+            },
+        )
+
     def time_limit_ms(self, full: bool) -> int:
         return self.full_ms if full else self.partial_ms
 

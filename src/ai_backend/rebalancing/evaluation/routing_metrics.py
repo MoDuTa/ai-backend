@@ -80,6 +80,7 @@ def measure(case, routes, status, stats, elapsed_ms):
         "elapsed_ms": elapsed_ms,
         "other_ms": elapsed_ms - (search or 0),
         "search_ms": search,
+        "setup_ms": stats.get("setup_ms"),
         "over_limit": search is not None and search >= cfg.time_limit_ms(case.full),
         "workload_std_s": pstdev(durations) if durations else None,
         "max_duration_s": max(durations, default=0),
@@ -153,6 +154,7 @@ def summarize(rows):
             key: distribution(row[key] for row in rows)
             for key in (
                 "search_ms",
+                "setup_ms",
                 "elapsed_ms",
                 "other_ms",
                 "workload_std_s",

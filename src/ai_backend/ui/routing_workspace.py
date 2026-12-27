@@ -43,12 +43,23 @@ def results(report):
                     "case": f"{row['day']} · {row['strategy']} · {row['repeat']}",
                     "p95": "—" if p95 is None else round(p95, 2),
                     "failed": r["failures"],
+                    "attempts": r["attempts"],
+                    "setup": round(r["setup_ms"]["total"], 1),
+                    "timeout": _pct(r["timeout_rate"]),
                     "unassigned": r["urgent_unassigned"],
                     "normal": r["normal_unassigned"],
                     "km": round(row.get("distance_m", r["planned_m"]) / 1000, 2),
                     "completion": _pct(row.get("completion_rate")),
                     "rent": _pct(requests.get("rental", {}).get("failure_rate")),
                     "giveup": _pct(requests.get("abandonment_rate")),
+                    "returns": _pct(requests.get("return", {}).get("failure_rate")),
+                    "urgent": _pct(row.get("urgent_completion_rate")),
+                    "empty": round(row["empty_minutes"], 1)
+                    if "empty_minutes" in row
+                    else "—",
+                    "unit": round(row["meters_per_unit"], 1)
+                    if row.get("meters_per_unit") is not None
+                    else "—",
                     "violation": sum(
                         v for k, v in r.items() if k.endswith("_violations")
                     ),
@@ -68,13 +79,20 @@ def results(report):
         labels = {
             "case": "검증일 · 전략 · 반복",
             "p95": "탐색 P95(ms)",
+            "attempts": "탐색 횟수",
+            "setup": "모델 구성 합계(ms)",
             "failed": "탐색 실패",
+            "timeout": "시간 초과율",
             "unassigned": "긴급 미배정",
             "normal": "일반 미배정",
             "km": "계획 km" if report["inputs"]["samples"] else "실제 km",
             "completion": "완료율",
             "rent": "최초 대여 실패율",
             "giveup": "대여 포기율",
+            "returns": "최초 반납 실패율",
+            "urgent": "긴급 완료율",
+            "empty": "고갈 대여소·분",
+            "unit": "상하차당 m",
             "violation": "위반",
         }
         ui.table(
@@ -82,7 +100,7 @@ def results(report):
             rows=table,
             row_key="id",
             pagination=10,
-        ).classes("w-full")
+        ).classes("w-full max-w-full overflow-x-auto")
         ui.label(
             "미배정은 회차별 잔량 합계입니다. 동일 입력 시험에서는 시민·실제 운행 결과를 계산하지 않습니다."
         ).classes("subtle")

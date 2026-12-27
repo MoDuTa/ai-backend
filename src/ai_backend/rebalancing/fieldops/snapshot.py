@@ -68,22 +68,7 @@ class DispatchInput:
         )
 
     def strategy(self, settings):
-        # 모의 지역·차량 조건은 캡처 당시와 일치시킨다.
-        return replace(
-            settings,
-            **{
-                k: getattr(self.settings, k)
-                for k in (
-                    "distance_factor",
-                    "split",
-                    "protect_m",
-                    "cooldown_minutes",
-                    "speed_kmh",
-                    "service_seconds",
-                    "emergency_percent",
-                )
-            },
-        )
+        return settings.with_operation(self.settings)
 
     def plan(self, settings: RoutingSettings, solver=solve, *, stats=None):
         if not self.trucks:

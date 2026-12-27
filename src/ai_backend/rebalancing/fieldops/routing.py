@@ -96,11 +96,11 @@ def within_shift(
     settings: RoutingSettings,
 ) -> tuple[Visit, ...]:
     """부분 계획의 꼬리와 탐색 실패 시 이전 노선에도 센터 복귀 조건을 적용한다."""
-    if truck.duty_end is None:
-        return visits
     position = truck.position
     seconds = 0
-    left = (truck.duty_end - at).total_seconds()
+    left = 7200
+    if truck.duty_end is not None:
+        left = min(left, (truck.duty_end - at).total_seconds())
     for i, visit in enumerate(visits):
         destination = locations[visit.station_no]
         seconds += settings.travel(settings.distance(position, destination))
@@ -178,6 +178,7 @@ def solve(
     stats: dict | None = None,
 ) -> dict[str, tuple[Visit, ...]]:
     """후보별 미배정 비용과 이동 비용을 최소화한다. 작업 시간은 시간 제약에만 쓴다."""
+    setup_started = perf_counter() if stats is not None else None
     visits = list(visits)
     locked = {}
     tail = {}
@@ -313,6 +314,7 @@ def solve(
     finally:
         if stats is not None:
             stats["search_ms"] = (perf_counter() - before) * 1000
+            stats["setup_ms"] = (before - setup_started) * 1000
             stats["solver_status"] = routing_enums_pb2.RoutingSearchStatus.Value.Name(
                 model.status()
             )

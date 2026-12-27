@@ -68,3 +68,168 @@ def test_live_and_replayed_quality_and_budget():
     assert summarize([row, dict(row, status="timeout")])["timeout_rate"] == 0.5
     assert summarize([])["failure_rate"] is None
     assert distribution(range(1, 21))["p95"] == 19
+
+
+def test_fieldops_shared_contract():
+    import json
+    from datetime import datetime
+    from pathlib import Path
+
+    from ai_backend.rebalancing.contracts import InventoryRange, StationState
+    from ai_backend.rebalancing.evaluation.routing_metrics import replay
+    from ai_backend.rebalancing.fieldops.goals import Direction, TruckGoal, normal_need
+    from ai_backend.rebalancing.fieldops.shifts import EMERGENCY_PERCENT
+
+    data = json.loads(
+        (
+            Path(__file__).resolve().parents[2]
+            / "docs/reinforcement/fieldops-cases.json"
+        ).read_bytes()
+    )
+    at = datetime.fromisoformat(data["at"])
+    for item in data["cases"]:
+        station = StationState("101", "C", data["racks"], item["stock"], True)
+        need = normal_need(
+            station,
+            InventoryRange(**data["bounds"]),
+            TruckGoal(at, at, Direction[data["goal"]], None),
+            at,
+            pending_delivery=0,
+            pending_pickup=0,
+            emergency_percent=EMERGENCY_PERCENT[item["region"]],
+        )
+        assert (need.source, need.delivery, need.pickup) == (
+            item["source"],
+            item["delivery"],
+            item["pickup"],
+        )
+    cfg = data["routing"]
+    from test_vehicle_routing import A
+
+    engine, fleet, _ = setup(
+        (replace(A, inventory=10 + cfg["pickup"]),),
+        normal=cfg["normal"],
+        damaged=cfg["damaged"],
+        locations={"101": tuple(cfg["station"])},
+        ranges={"101": InventoryRange(5, 10, 12)},
+    )
+    fleet.depots["C01"] = tuple(cfg["origin"])
+    raw = []
+    fleet.capture = raw.append
+    engine.step()
+    for preset in ("R01", "R02", "R03", "R04"):
+        row = replay(
+            raw[0], replace(routing_settings(preset), full_ms=100, solution_limit=5)
+        )
+        expected = cfg["expected"]
+        assert row["normal_unassigned"] == expected["unassigned"]
+        assert (
+            row["normal_requested"] - row["normal_unassigned"] == expected["assigned"]
+        )
+        assert row["planned_m"] == expected["round_trip_m"]
+        assert row["max_duration_s"] == expected["duration_seconds"]
+
+
+def test_v10_replay_only():
+    from ai_backend.rebalancing.evaluation.recording import _event_version
+    from ai_backend.rebalancing.version import (
+        CHECKPOINT_SCHEMA,
+        check_checkpoint,
+        execution_version,
+    )
+
+    current = execution_version("seoul", "main", "average", "F")
+    previous = dict(current, environment_version="city-day-v10")
+    assert _event_version(current, previous) == previous
+    with pytest.raises(ValueError, match="실행 판본"):
+        check_checkpoint(
+            {
+                "schema": CHECKPOINT_SCHEMA,
+                "spec": {
+                    "region": "seoul",
+                    "purpose": "main",
+                    "policy": {"policy": "F"},
+                    "predictor_version": "average",
+                    "execution": previous,
+                },
+            },
+            "seoul",
+        )
+
+
+@pytest.mark.parametrize(
+    ("region", "day", "percent"),
+    [("seoul", "2025-07-11", 400), ("daejeon", "2026-07-13", 100)],
+)
+def test_real_solver_roundtrip_on_synthetic_city(
+    tmp_path, monkeypatch, region, day, percent
+):
+    from datetime import datetime
+
+    from ai_backend.rebalancing import regions
+    from ai_backend.rebalancing.adapters.base import CityDay
+    from ai_backend.rebalancing.contracts import (
+        Demand,
+        NetworkSnapshot,
+        StationForecast,
+        StationState,
+    )
+    from ai_backend.rebalancing.evaluation.routing_comparison import (
+        Comparison,
+        compare,
+        read_result,
+    )
+    from ai_backend.rebalancing.evaluation.validation import Settings
+    from ai_backend.rebalancing.predictors import FixedDemandPredictor
+
+    monkeypatch.chdir(tmp_path)
+    start = datetime.fromisoformat(day + "T00:00:00+09:00")
+    area = regions.get_region(region)
+    locations = {str(i): (37.5, 127 + i * 0.001) for i in range(area.centers + 1)}
+    stations = tuple(
+        StationState(k, None, 20, 80 if k == "0" else 0, True) for k in locations
+    )
+    data = CityDay(
+        day[:7],
+        NetworkSnapshot(start, stations),
+        locations,
+        (),
+        (),
+        frozenset(),
+        {},
+        {},
+        0,
+        (),
+        region=region,
+    )
+    forecast = FixedDemandPredictor(StationForecast(*[Demand(0, 0)] * 3))
+    forecast.profiles_sha256 = "example"
+    inputs = regions.RegionalInputs(lambda *_: data, lambda *_: forecast, "example")
+    monkeypatch.setitem(regions._REGIONS, region, replace(area, inputs=lambda: inputs))
+    cfg = Settings("C", start.date(), "average", 10, region=region)
+    plan = Comparison(
+        cfg, start.date(), {k: routing_settings(k) for k in ("R02", "R03")}
+    )
+    report = compare(tmp_path, plan, progress=lambda _: None)
+    assert report["sources"][day]["config"]["emergency_percent"] == percent
+    assert len(report["rows"]) == 2
+    assert all(r["routing"]["attempts"] for r in report["rows"])
+    assert read_result(region, report["id"])["count"] == 2
+    with pytest.raises(ValueError, match="변경"):
+        path = area.directory("routing") / report["id"] / (day + ".jsonl.gz")
+        path.write_bytes(b"invalid")
+        compare(tmp_path, plan, resume=report["id"])
+
+
+def test_cut_unreachable_tail_even_without_duty_limit():
+    from ai_backend.rebalancing.fieldops.planning import Visit
+    from ai_backend.rebalancing.fieldops.routing import within_shift
+
+    _, fleet, truck = setup(normal=3, service_seconds=3600)
+    route = tuple(Visit(str(i), "C01", "101", delivery=1) for i in range(3))
+    assert (
+        within_shift(
+            truck, route, AT, fleet.locations, fleet.depots["C01"], fleet.settings
+        )
+        == route[:2]
+    )

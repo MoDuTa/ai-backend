@@ -4,7 +4,7 @@
 
 10분 간격의 기준 시각마다 대여소별 수요를 예측합니다. 현재 재고를 알면 **30분·60분·120분 뒤**의 재고도 추정할 수 있습니다. 시뮬레이션에서는 같은 날의 이용 요청에 서로 다른 정책을 적용해 대여·반납 실패가 얼마나 줄고 마일리지와 차량 운행 비용이 얼마나 드는지 비교합니다.
 
-[빠른 시작](#빠른-시작) · [서울 학습](docs/seoul/QUICKSTART.md) · [대전 학습](docs/daejeon/QUICKSTART.md) · [재배치 실험](docs/rebalancing/dashboard.md) · [API 계약](docs/deployment.md#지자체-통합-api-계약)
+[빠른 시작](#빠른-시작) · [서울 학습](docs/seoul/QUICKSTART.md) · [대전 학습](docs/daejeon/QUICKSTART.md) · [재배치 실험](docs/rebalancing/dashboard.md) · [OR-Tools 배차 비교와 재개](docs/reinforcement/routing-comparison.md) · [API 계약](docs/deployment.md#지자체-통합-api-계약)
 
 ## 작동 방식
 
