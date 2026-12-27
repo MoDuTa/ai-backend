@@ -168,7 +168,7 @@ def city_day():
     )
 
 
-@pytest.mark.parametrize("region, threshold", [("seoul", 250), ("daejeon", 100)])
+@pytest.mark.parametrize("region, threshold", [("seoul", 400), ("daejeon", 100)])
 def test_routing_preset_preserves_regional_settings(city_day, region, threshold):
     data = replace(city_day, region=region)
     experiment = Experiment(speed_kmh=18, service_seconds=45)
@@ -372,7 +372,7 @@ def test_work_separates_policy_request_new_assignments_and_late_completion():
 
 
 def test_zero_intervention_still_counts_emergency_pickup():
-    engine, _, _ = setup((replace(A, inventory=63),), normal=14)
+    engine, _, _ = setup((replace(A, inventory=100),), normal=14)
     work = TruckWork.from_result(engine.step({"101": NONE}))
     assert work == TruckWork(assigned_pickup=1, completed_pickup=1)
 
@@ -412,16 +412,16 @@ def test_same_target_carries_visit_and_none_cancels_before_first_qr():
 
 
 def test_request_and_emergency_assignment_are_separate_from_completion():
-    engine, fleet, _ = setup((replace(A, inventory=63),), normal=14)
+    engine, fleet, _ = setup((replace(A, inventory=100),), normal=14)
     result = engine.step({"101": NONE})
     check = result.dispatch_checks[0].record()
     assert check["selected_action"] == 0 and check["truck_target"] is None
-    assert check["effective_target"] == 10 and check["inventory"] == 63
-    assert check["direction"] == "pickup" and check["requested_quantity"] == 53
-    assert check["assigned_quantity"] == 1 and check["unassigned_quantity"] == 52
+    assert check["effective_target"] == 10 and check["inventory"] == 100
+    assert check["direction"] == "pickup" and check["requested_quantity"] == 90
+    assert check["assigned_quantity"] == 1 and check["unassigned_quantity"] == 89
     assert check["override_reason"] == ("emergency", "unassigned")
     assert fleet.events[0].visit_id == check["after"][0]["visit_id"]
-    assert fleet.events[0].operation == "pickup" and result.balance.total == 77
+    assert fleet.events[0].operation == "pickup" and result.balance.total == 114
 
 
 @pytest.mark.parametrize(
@@ -506,7 +506,7 @@ def test_t04_empty_truck_cannot_deliver_or_use_damaged():
         assert t.normal == t.damaged == 0
 
 
-@pytest.mark.parametrize(("stock", "initial", "change"), [(63, 14, -1), (0, 8, 8)])
+@pytest.mark.parametrize(("stock", "initial", "change"), [(100, 14, -1), (0, 8, 8)])
 def test_t05_emergency_and_capacity(stock, initial, change):
     engine, _, t = setup((replace(A, inventory=stock),), normal=initial)
     engine.step({"101": NONE})
@@ -732,3 +732,23 @@ def test_r01_time_objective_and_input_isolation():
         )
         assert routes["T"] == ((previous,) if protected else (new,))
         assert pending == [new]
+
+
+def test_physical_stops_keep_tasks_and_nonconsecutive_visits():
+    from ai_backend.rebalancing.fieldops.routing import physical_stops
+
+    a, b, c, d = (
+        Visit(str(i), "C01", key, pickup=1)
+        for i, key in enumerate(("101", "101", "102", "101"))
+    )
+    assert physical_stops((a, b, c, d)) == ((a, b), (c,), (d,))
+
+
+def test_no_implicit_mid_route_unload_and_reassign_after_depot():
+    engine, _, truck = setup((B,), normal=8, damaged=7)
+    first = engine.step()
+    assert first.balance.depots == 7 and truck.normal == 8 and truck.space == 7
+    assert first.snapshot.by_station["102"].inventory == 20
+    second = engine.step()
+    assert second.snapshot.by_station["102"].inventory < 20
+    assert first.balance.total == second.balance.total

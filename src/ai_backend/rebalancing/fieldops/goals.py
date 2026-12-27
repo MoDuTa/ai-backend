@@ -7,6 +7,7 @@ from enum import StrEnum
 from ..contracts import InventoryRange, PolicyDecision, StationState, TruckIntervention
 from ..contracts.state import _count
 from ..engine.core import planning_period
+from .shifts import SEOUL_EMERGENCY_PERCENT
 
 
 class Direction(StrEnum):
@@ -101,7 +102,7 @@ def normal_need(
     *,
     pending_delivery: int,
     pending_pickup: int,
-    emergency_percent: int = 250,
+    emergency_percent: int = SEOUL_EMERGENCY_PERCENT,
 ) -> Need:
     stock = station.inventory
     if not station.operating or station.capacity == 0:

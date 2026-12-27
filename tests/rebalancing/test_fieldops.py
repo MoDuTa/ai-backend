@@ -142,13 +142,14 @@ def test_emergencies_override_none_and_allow_less_than_three():
     bounds = InventoryRange(1, 10, 19)
     assert work(decide(0, NONE, bounds=bounds)).add_delivery == 10
     assert work(decide(20, NONE, bounds=bounds)).add_pickup == 0
-    assert work(decide(49, NONE, bounds=bounds)).add_pickup == 0
-    assert work(decide(50, NONE, bounds=bounds)).add_pickup == 40
+    assert work(decide(79, NONE, bounds=bounds)).add_pickup == 0
+    assert work(decide(80, NONE, bounds=bounds)).add_pickup == 70
+    assert work(decide(81, NONE, bounds=bounds)).add_pickup == 71
     assert work(decide(0, HALF, bounds=bounds)).add_delivery == 5
     assert work(decide(50, HALF, bounds=bounds)).add_pickup == 31
 
 
-@pytest.mark.parametrize(("stock", "pickup"), [(17, 0), (18, 14)])
+@pytest.mark.parametrize(("stock", "pickup"), [(27, 0), (28, 24)])
 def test_emergency_uses_exact_rack_ratio(stock, pickup):
     result = work(decide(stock, NONE, capacity=7, bounds=InventoryRange(2, 4, 6)))
     assert result.add_pickup == pickup

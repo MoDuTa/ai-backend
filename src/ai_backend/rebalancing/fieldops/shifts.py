@@ -78,7 +78,8 @@ class Schedule:
 
 
 # 대전 근무표 미확인. None은 기존 24시간 모의 배차를 명시적으로 유지한다.
-EMERGENCY_PERCENT = {SEOUL: 250, DAEJEON: 100}
+SEOUL_EMERGENCY_PERCENT = 400
+EMERGENCY_PERCENT = {SEOUL: SEOUL_EMERGENCY_PERCENT, DAEJEON: 100}
 REGIONAL_SHIFTS = {
     SEOUL: Schedule("seoul-synthetic-v1", Shift(7, 16), Shift(13, 22)),
     DAEJEON: None,

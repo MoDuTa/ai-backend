@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import groupby
 
 from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
@@ -56,6 +57,13 @@ class Truck:
     @property
     def space(self):
         return CAPACITY - self.normal - self.damaged
+
+
+def physical_stops(route: tuple[Visit, ...]) -> tuple[tuple[Visit, ...], ...]:
+    """표시·측정에서만 같은 지점 연속 방문을 묶고 작업별 QR·승계 번호를 보존한다."""
+    return tuple(
+        tuple(group) for _, group in groupby(route, key=lambda v: v.station_no)
+    )
 
 
 def feasible_prefix(truck: Truck, visits: tuple[Visit, ...]) -> tuple[Visit, ...]:
