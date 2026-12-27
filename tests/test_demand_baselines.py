@@ -1,6 +1,7 @@
 import hashlib
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import duckdb
 import numpy as np
@@ -8,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from ai_backend.preprocessing.publication import PENDING
 from ai_backend.training.demand_baselines import demand_history
 from ai_backend.training.model_c_metrics import ScoringFeatures, evaluate_months
 from ai_backend.training.model_catalog import read_report
@@ -27,17 +29,26 @@ from ai_backend.training.prediction_horizons import PredictionHorizon
         ("daejeon", True, "missing_history_file"),
         ("daejeon", True, "missing_release"),
         ("daejeon", True, "invalid_release"),
+        ("daejeon", True, "pending"),
+        ("daejeon", True, "pending_during_scoring"),
+        ("daejeon", True, "wrong_region"),
+        ("daejeon", True, "outside"),
+        ("daejeon", True, "restricted"),
+        ("daejeon", True, "linked_folder"),
+        ("daejeon", True, "linked_pending"),
+        ("daejeon", True, "linked_ok"),
     ],
 )
 def test_common_demand_samples_use_full_past_windows_and_station_identity(
-    tmp_path, region, matches, release_issue
+    tmp_path, monkeypatch, region, matches, release_issue
 ):
     horizon = PredictionHorizon(120)
     month = "2025-02"
+    drive = tmp_path / "drive"
     bike = (
-        tmp_path / "regions/daejeon/processed/bike"
+        drive / "regions/daejeon/processed/bike"
         if region == "daejeon"
-        else tmp_path / "processed/bike/seoul"
+        else drive / "processed/bike/seoul"
     )
     rentals = bike / "rental_10min"
     rentals.mkdir(parents=True)
@@ -69,7 +80,7 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
                         "station_identity": {"version": "station_rekey_v1"},
                         "source_versions": [
                             {
-                                "path": identity.relative_to(tmp_path).as_posix(),
+                                "path": identity.relative_to(drive).as_posix(),
                                 "sha256": digest,
                             }
                         ],
@@ -112,6 +123,7 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
         release = bike / "station_rekey_v1" / "manifest.json"
         release.parent.mkdir()
         info = {
+            "region": "seoul" if release_issue == "wrong_region" else "daejeon",
             "identity_sha256": hashlib.sha256(identity.read_bytes()).hexdigest(),
             "trip_checksums": {
                 p.stem: hashlib.sha256(p.read_bytes()).hexdigest()
@@ -125,6 +137,29 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
         elif release_issue == "invalid_release":
             info["trip_checksums"] = None
         release.write_text(json.dumps(info), encoding="utf8")
+        if release_issue == "pending":
+            (release.parent / PENDING).touch()
+        if release_issue in {"outside", "restricted", "linked_folder", "linked_pending", "linked_ok"}:
+            # Windows에서도 링크 생성 권한 없이 실제 연결 대상 경로를 모사한다.
+            folder = "dem" if release_issue == "restricted" else "versions"
+            target = (tmp_path if release_issue == "outside" else drive) / folder / "rekey.json"
+            target.parent.mkdir()
+            target.write_bytes(release.read_bytes())
+            if release_issue == "linked_ok":
+                # 평가 기록에 실제 연결 대상의 해시가 남아야 한다.
+                release.write_text("{}", encoding="utf8")
+            if release_issue == "linked_pending":
+                (target.parent / PENDING).touch()
+            resolve = Path.resolve
+
+            def redirected(path, *args, **kwargs):
+                if path == release.parent and release_issue == "linked_folder":
+                    path = target.parent
+                elif path == release:
+                    path = target
+                return resolve(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "resolve", redirected)
         if release_issue == "missing_history_file":
             # 명세의 체크섬은 그대로 두고 첫 평가 전에 한 달만 동기화되지 않은 상황.
             (rentals / "2024-12.parquet").unlink()
@@ -145,12 +180,13 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
         ),
         staged,
     )
-    scoring = ScoringFeatures(
-        "x.dummy",
-        "",
-        1,
-        lambda batch: {key: np.full(batch.num_rows, 9) for key in horizon.targets},
-    )
+
+    def predict(batch):
+        if release_issue == "pending_during_scoring":
+            (release.parent / PENDING).touch()
+        return {key: np.full(batch.num_rows, 9) for key in horizon.targets}
+
+    scoring = ScoringFeatures("x.dummy", "", 1, predict)
     files = {month: staged}
     with duckdb.connect() as db:
         report = evaluate_months(
@@ -160,7 +196,7 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
             (month,),
             scoring,
             None,
-            drive_root=tmp_path,
+            drive_root=drive,
             include_inventory=False,
             demand_region=region,
             horizon=horizon,
@@ -179,7 +215,7 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
     baseline = restored["demand_comparison"]["overall"]
     assert report["overall"]["rental_0_30"]["samples"] == 2
     assert report["overall"]["rental_0_30"]["mae"] == 47
-    if not matches or release_issue:
+    if not matches or release_issue not in (None, "linked_ok"):
         assert month in report["demand_comparison"]["notes"]
         if release_issue == "missing_history_file":
             assert "누락" in report["demand_comparison"]["notes"][month]
@@ -188,8 +224,9 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
         assert baseline["rental_0_30"]["methods"]["historical_mean"]["mae"] is None
         return
     if region == "daejeon":
+        source = target if release_issue == "linked_ok" else release
         assert report["demand_comparison"]["inputs"][month]["rekey_manifest"] == (
-            hashlib.sha256(release.read_bytes()).hexdigest()
+            hashlib.sha256(source.read_bytes()).hexdigest()
         )
     assert baseline["rental_0_30"]["methods"]["model"]["samples"] == 1
     assert baseline["rental_0_30"]["methods"]["model"]["candidate_samples"] == 2

@@ -3,7 +3,6 @@
 import json
 from contextlib import contextmanager
 from datetime import date, timedelta
-from hashlib import sha256
 
 import numpy as np
 import pandas as pd
@@ -34,15 +33,9 @@ def matches_station_identity(features, digest):
         return False
 
 
-def matches_rekey_release(month, files, versions):
+def matches_rekey_release(month, files, versions, release):
     """대전 식별표와 실제로 읽을 과거 실적이 동일한 재정제 판본인지 확인한다."""
-    if "rekey_manifest" not in files:
-        return False
-    snapshot = files["rekey_manifest"].read_bytes()
-    if sha256(snapshot).hexdigest() != versions["rekey_manifest"]:
-        return False
-    release = json.loads(snapshot)
-    if not isinstance(release, dict) or release.get("identity_sha256") != versions["identity"]:
+    if release is None or release.get("identity_sha256") != versions["identity"]:
         return False
     trips = release.get("trip_checksums")
     if not isinstance(trips, dict):
@@ -79,14 +72,27 @@ def history_files(month, region, drive, rental_dir):
         tables.update(
             identity=identity, identity_manifest=identity.with_name("manifest.json")
         )
-        release = bike / "station_rekey_v1" / "manifest.json"
-        if release.is_file():
-            tables["rekey_manifest"] = release
+        tables["rekey_manifest"] = bike / "station_rekey_v1" / "manifest.json"
     return tables
 
 
-def history_versions(files):
-    return {key: checksum(path) for key, path in files.items()}
+def history_versions(files, drive):
+    """보정 명세는 경로와 게시 상태를 확인한 사본만 평가 전후 해시에 포함한다."""
+    versions = {
+        key: checksum(path) for key, path in files.items() if key != "rekey_manifest"
+    }
+    if "rekey_manifest" not in files:
+        return versions, None
+
+    from ai_backend.features.daejeon_monthly import rekey_snapshot
+
+    try:
+        _, release, digest = rekey_snapshot(drive, files["rekey_manifest"])
+    except (OSError, ValueError, TypeError):
+        # 재개 시 이미 확인한 월별 실적의 판본은 보존한다.
+        return versions, None
+    versions["rekey_manifest"] = digest
+    return versions, release
 
 
 @contextmanager

@@ -731,15 +731,19 @@ def evaluate_months(
                 demand_files = demand_baselines.history_files(
                     month, demand_region, drive_root, rental_dir
                 )
-                demand_sources[month] = demand_baselines.history_versions(demand_files)
+                demand_sources[month], release = demand_baselines.history_versions(
+                    demand_files, drive_root
+                )
                 if previous_demand.keys() - demand_files.keys():
                     demand_notes[month] = "재개에 필요한 이전 기준선 이력 파일이 누락됐습니다."
                 elif "identity" in demand_files and not demand_baselines.matches_station_identity(
                     inventory_features[month], demand_sources[month]["identity"]
                 ):
                     demand_notes[month] = "평가셋과 대전 대여소 식별표의 판본을 확인할 수 없습니다."
+                elif "identity" in demand_files and release is None:
+                    demand_notes[month] = "대전 보정 명세의 경로·지역·게시 상태를 확인하세요."
                 elif "identity" in demand_files and not demand_baselines.matches_rekey_release(
-                    month, demand_files, demand_sources[month]
+                    month, demand_files, demand_sources[month], release
                 ):
                     demand_notes[month] = (
                         "대전 식별표와 과거 10분 실적의 배포 판본을 확인할 수 없습니다. "
@@ -788,10 +792,11 @@ def evaluate_months(
                 raise MemoryError(f"{month} 평가 중 메모리 부족") from exc
             if demand_files and month not in demand_notes:
                 try:
-                    if demand_baselines.history_versions(demand_files) != demand_sources[month]:
+                    current, _ = demand_baselines.history_versions(demand_files, drive_root)
+                    if current != demand_sources[month]:
                         raise ValueError("changed")
                 except DEMAND_INPUT_ERRORS:
-                    demand_notes[month] = "평가 중 기준선 이력 파일이 변경되었거나 사라졌습니다."
+                    demand_notes[month] = "평가 중 기준선 이력 또는 보정 명세의 판본·게시 상태가 변경됐습니다."
                     blank = demand_baselines.score_keys(horizon)
                     for key in horizon.flow_metrics:
                         for method in demand_baselines.METHODS:
