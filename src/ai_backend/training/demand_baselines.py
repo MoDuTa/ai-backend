@@ -3,6 +3,7 @@
 import json
 from contextlib import contextmanager
 from datetime import date, timedelta
+from hashlib import sha256
 
 import numpy as np
 import pandas as pd
@@ -16,7 +17,7 @@ from ai_backend.training.inventory_benchmarks import HISTORY_DAYS
 from ai_backend.training.monthly_checkpoint import history_months
 
 METHODS = ("model", "zero_demand", "historical_mean")
-VERSION = "recorded_56d_v3"
+VERSION = "recorded_56d_v4"
 
 
 def matches_station_identity(features, digest):
@@ -31,6 +32,22 @@ def matches_station_identity(features, digest):
         return bool(manifest.get("station_identity")) and versions == {digest}
     except (OSError, KeyError, TypeError, ValueError, AttributeError):
         return False
+
+
+def matches_rekey_release(month, files, versions):
+    """대전 식별표와 실제로 읽을 과거 실적이 동일한 재정제 판본인지 확인한다."""
+    if "rekey_manifest" not in files:
+        return False
+    snapshot = files["rekey_manifest"].read_bytes()
+    if sha256(snapshot).hexdigest() != versions["rekey_manifest"]:
+        return False
+    release = json.loads(snapshot)
+    if not isinstance(release, dict) or release.get("identity_sha256") != versions["identity"]:
+        return False
+    trips = release.get("trip_checksums")
+    return isinstance(trips, dict) and all(
+        trips.get(key) == versions[key] for key in history_months(month) if key in files
+    )
 
 
 def history_files(month, region, drive, rental_dir):
@@ -56,6 +73,9 @@ def history_files(month, region, drive, rental_dir):
         tables.update(
             identity=identity, identity_manifest=identity.with_name("manifest.json")
         )
+        release = bike / "station_rekey_v1" / "manifest.json"
+        if release.is_file():
+            tables["rekey_manifest"] = release
     return tables
 
 

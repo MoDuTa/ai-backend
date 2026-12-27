@@ -15,16 +15,21 @@ from ai_backend.training.prediction_horizons import PredictionHorizon
 
 
 @pytest.mark.parametrize(
-    "region, matches",
+    "region, matches, release_issue",
     [
-        ("seoul", True),
-        ("daejeon", True),
-        ("daejeon", False),
-        ("daejeon", None),
+        ("seoul", True, None),
+        ("daejeon", True, None),
+        ("daejeon", False, None),
+        ("daejeon", None, None),
+        ("daejeon", True, "replaced_history"),
+        ("daejeon", True, "wrong_identity"),
+        ("daejeon", True, "missing_month"),
+        ("daejeon", True, "missing_release"),
+        ("daejeon", True, "invalid_release"),
     ],
 )
 def test_common_demand_samples_use_full_past_windows_and_station_identity(
-    tmp_path, region, matches
+    tmp_path, region, matches, release_issue
 ):
     horizon = PredictionHorizon(120)
     month = "2025-02"
@@ -102,6 +107,26 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
 
     write_history("2024-12", "2024-12-30", old, 1, 12)
     write_history("2025-01", "2025-01-06", station, 3, 6)
+    if region == "daejeon" and release_issue != "missing_release":
+        release = bike / "station_rekey_v1" / "manifest.json"
+        release.parent.mkdir()
+        info = {
+            "identity_sha256": hashlib.sha256(identity.read_bytes()).hexdigest(),
+            "trip_checksums": {
+                p.stem: hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in rentals.glob("*.parquet")
+            },
+        }
+        if release_issue == "wrong_identity":
+            info["identity_sha256"] = "0" * 64
+        elif release_issue == "missing_month":
+            del info["trip_checksums"]["2024-12"]
+        elif release_issue == "invalid_release":
+            info["trip_checksums"] = None
+        release.write_text(json.dumps(info), encoding="utf8")
+        if release_issue == "replaced_history":
+            # 평가 전에만 실적을 바꿔도 평가 전후 파일 해시는 동일하다.
+            write_history("2025-01", "2025-01-06", station, 8, 6)
     # 평가 월 실적은 과거 평균에 노출되지 않는다.
     write_history("2025-02", "2025-02-03", station, 120, 12)
     staged = tmp_path / "evaluation.parquet"
@@ -149,10 +174,17 @@ def test_common_demand_samples_use_full_past_windows_and_station_identity(
     )
     baseline = restored["demand_comparison"]["overall"]
     assert report["overall"]["rental_0_30"]["samples"] == 2
-    if not matches:
+    assert report["overall"]["rental_0_30"]["mae"] == 47
+    if not matches or release_issue:
+        assert month in report["demand_comparison"]["notes"]
+        assert baseline["rental_0_30"]["mae_improvement_pct"]["historical_mean"] is None
         assert baseline["rental_0_30"]["methods"]["model"]["samples"] == 0
         assert baseline["rental_0_30"]["methods"]["historical_mean"]["mae"] is None
         return
+    if region == "daejeon":
+        assert report["demand_comparison"]["inputs"][month]["rekey_manifest"] == (
+            hashlib.sha256(release.read_bytes()).hexdigest()
+        )
     assert baseline["rental_0_30"]["methods"]["model"]["samples"] == 1
     assert baseline["rental_0_30"]["methods"]["model"]["candidate_samples"] == 2
     assert baseline["rental_0_30"]["methods"]["historical_mean"]["mae"] == 6
