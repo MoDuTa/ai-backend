@@ -147,6 +147,113 @@ def test_copied_features_wait_for_months_and_restore_missing_groups(tmp_path):
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("original", [None, ("dc", "month"), ("season",)])
+def test_shared_copy_survives_drive_reconnect(tmp_path, monkeypatch, original):
+    from test_target_bundle import seoul_plan
+
+    from ai_backend.training.feature_coverage import period_report
+    from ai_backend.ui import data_workspace
+
+    plan = seoul_plan(tmp_path)
+    for month in ("2024-01", "2024-02"):
+        plan.generate(month)
+        shared = plan.publish(month, plan.verify(month)).parent
+    report = period_report(shared, ("2024-01",), ("2024-02",), "T01")
+    assert "month" in report.automatic and "dc" not in report.selectable
+    automatic = tuple(sorted(report.automatic))
+    settings = TrainingSettingsState()
+    settings.load_model(SimpleNamespace(
+        version="shared-model", algorithm=settings.algorithm,
+        validation_months=("2024-02",), tuning_validation_months=(),
+        profile=plan.profile, manifest={"training_settings": settings.resolved()},
+        training_features=original,
+    ))
+    monkeypatch.setattr(TrainingSettingsState, "from_tab", lambda _: settings)
+    state = TabState("local", {
+        "configured": str(plan.drive), "drive": str(plan.drive), "region": "seoul",
+        "max_minutes": 60, "location": str(shared.parent), "profile": plan.profile,
+        "checked": ["2024-01"], "start": "2024-02", "end": "2024-02",
+        "target_choice": "T01", "tab": "training",
+    })
+    scan = data_workspace.list_datasets
+    outage = False
+
+    def scan_drive(root, *args, **kwargs):
+        if root and outage:
+            raise OSError("공유 학습셋 조회 실패")
+        return scan(root, *args, **kwargs)
+
+    monkeypatch.setattr(data_workspace, "list_datasets", scan_drive)
+    estimates, submitted = [], []
+
+    def capture(root, models, selection, **options):
+        submitted.append((root, options["training_features"]))
+
+    monkeypatch.setattr(dashboard_ui, "train_model_c", capture)
+    monkeypatch.setattr(
+        dashboard_ui.ResourcePreview, "select",
+        lambda self, inputs: estimates.append(inputs.variants) if inputs else None,
+    )
+    job = dashboard_ui.TrainingJob()
+    monkeypatch.setattr(job, "start", lambda label, run, **kwargs: run(None))
+    page = partial(
+        dashboard_ui.dashboard, plan.drive, plan.datasets, tmp_path / "models",
+        tmp_path / "jobs", state=state, training_job=job,
+    )
+
+    async def exercise():
+        nonlocal outage
+        async with user_simulation(page) as user:
+            await user.open("/")
+            await user.should_see("Drive 연결됨", retries=100)
+            await user.should_see("피처 보유율 · 피처 행 기준", retries=100)
+            [mode] = user.find(marker="training-feature-mode").elements
+            if original is None:
+                assert mode.options[mode.value] == "원본 전체 피처"
+                assert estimates[-1] == (None,)
+                with user:
+                    mode.set_value("all")  # 공통 학습셋의 자동 선택
+                assert estimates[-1] == (automatic,)
+                user.find(marker="restore-model-features").click()
+                assert estimates[-1] == (None,)
+                with user:
+                    mode.set_value("all")
+                expected = automatic
+            elif "dc" in original:
+                user.find(marker="accept-available-features").click()
+                expected = ("month",)
+            else:
+                [groups] = user.find(marker="training-features").elements
+                with user:
+                    groups.set_value([])
+                expected = ()
+            assert estimates[-1] == (expected,)
+            user.find(kind=ui.tab, content="데이터 목록·생성").click()
+            refresh = user.find(kind=ui.button, content="목록 새로고침")
+            outage = True
+            refresh.click()
+            await user.should_see("공유 학습셋 조회 실패", retries=100)
+            outage = False
+            refresh.click()
+            await user.should_see("Drive 연결됨", retries=100)
+            user.find(kind=ui.tab, content="학습").click()
+            await user.should_see(marker="restore-model-features")
+            await user.should_not_see(marker="accept-available-features")
+            assert estimates[-1] == (expected,)
+            if original is None:
+                user.find(marker="restore-model-features").click()
+                assert mode.options[mode.value] == "원본 전체 피처"
+                expected = None
+            user.find(kind=ui.button, content="학습 시작").click()
+            for _ in range(100):
+                if submitted:
+                    break
+                await asyncio.sleep(0.05)
+            assert submitted == [(shared.parent, expected)]
+
+    asyncio.run(exercise())
+
+
 @pytest.fixture
 def monthly_page(dashboard_page, tmp_path):
     root = tmp_path / "sets"

@@ -1,6 +1,7 @@
 """월별 원본과 분리해 학습에 사용할 피처 묶음만 선택한다."""
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from nicegui import ui
@@ -45,6 +46,16 @@ def render_coverage(report, labels):
                             ui.label(f"{role} {kind} · {', '.join(days)}").classes(
                                 "subtle break-words"
                             )
+
+
+@dataclass(frozen=True)
+class CopiedFeatureDraft:
+    """같은 화면에서 Drive가 복구될 때만 원본과 편집값을 다시 연결한다."""
+
+    source: CopiedSettings
+    groups: tuple[str, ...] | None
+    missing: tuple[str, ...] = ()
+    automatic: bool = False
 
 
 class TrainingFeaturePicker:
@@ -164,6 +175,9 @@ class TrainingFeaturePicker:
         except ValueError:
             # 이전 형식의 알 수 없는 조합은 기존 전체 열 학습만 제공한다.
             available = ()
+        recovery = restored if isinstance(restored, CopiedFeatureDraft) else None
+        if recovery:
+            restored = None
         changed = self._scope != scope or tuple(self.groups.options) != available
         if self._scope != scope:
             self._source = None
@@ -184,10 +198,10 @@ class TrainingFeaturePicker:
         self._scope = scope
         self._updating = True
         try:
-            self.mode.set_options(
-                {"all": "자동 선택" if coverage else "전체 피처", "subset": "직접 선택"}
-            )
-            if changed or restored is not None:
+            self._set_modes()
+            if self.mode.value == "original" and self._source:
+                values = list(available)
+            elif changed or restored is not None:
                 try:
                     selected = training_groups(restored, region, available)
                 except ValueError:
@@ -210,6 +224,16 @@ class TrainingFeaturePicker:
             self.relabel(labels, available, values)
         finally:
             self._updating = False
+        if recovery and not error:
+            self._apply_draft(recovery)
+
+    def _set_modes(self):
+        modes = {"all": "자동 선택" if self.coverage else "전체 피처", "subset": "직접 선택"}
+        if self.coverage and self._source and self._source.training_features is None:
+            modes["original"] = "원본 전체 피처"
+        if self.mode.value not in modes:
+            self.mode.set_value("all")
+        self.mode.set_options(modes)
 
     def relabel(self, labels, available=None, values=None):
         self._labels = self._labels | labels
@@ -221,24 +245,42 @@ class TrainingFeaturePicker:
 
     @property
     def draft(self) -> tuple[str, ...] | None:
-        # 초안의 None은 기본 모드다. 공통 판본은 기간이 바뀔 때 자동 목록을 다시 계산한다.
-        if self.mode.value == "all":
+        # 페이지 저장에는 직접 고른 묶음만 남긴다. 복사 원본은 같은 화면에서만 유지한다.
+        if self.mode.value != "subset":
             return None
         return tuple(sorted(self.groups.value or []))
 
+    def recovery_draft(self) -> CopiedFeatureDraft | tuple[str, ...] | None:
+        if self._source is None:
+            return self.draft
+        return CopiedFeatureDraft(
+            self._source, self.draft, self._missing,
+            automatic=self.mode.value == "all",
+        )
+
     def _apply_source(self, source: CopiedSettings) -> None:
         # 월을 고르기 전에 모델을 불러올 수도 있다. 가용 목록이 완성된 뒤에만 복사한다.
-        self._source = source
-        groups = source.training_features
+        self._apply_draft(CopiedFeatureDraft(source, source.training_features))
+
+    def _apply_draft(self, draft: CopiedFeatureDraft) -> None:
+        self._source = draft.source
         options = self.groups.options
-        self._missing = tuple(k for k in groups or () if k not in options)
-        if groups is None:
-            values = list(self.coverage.automatic if self.coverage else options)
+        self._missing = ()
+        if draft.groups is None:
+            # 공통 학습셋에서 원본 전체 열(None)은 기간별 자동 선택과 다르다.
+            mode = "original" if self.coverage and not draft.automatic else "all"
+            values = list(
+                self.coverage.automatic if self.coverage and draft.automatic else options
+            )
         else:
-            values = [k for k in groups if k in options]
+            mode = "subset"
+            requested = draft.groups + draft.missing
+            self._missing = tuple(k for k in requested if k not in options)
+            values = [k for k in requested if k in options]
         self._updating = True
         try:
-            self.mode.set_value("all" if groups is None else "subset")
+            self._set_modes()
+            self.mode.set_value(mode)
             self.groups.set_value(values)
         finally:
             self._updating = False
@@ -275,10 +317,18 @@ class TrainingFeaturePicker:
         if self._source is not None and self._source is not settings.copied_draft:
             self._source = None
             self._missing = ()
+            self._updating = True
+            try:
+                self._set_modes()
+            finally:
+                self._updating = False
         if source is not None and self._source is None and not self.error:
             self._apply_source(source)
         missing = self._missing if source and not self.error else ()
-        edited = source is not None and self.draft != source.training_features
+        edited = source is not None and (
+            self.draft != source.training_features
+            or (self.coverage is not None and self.mode.value == "all")
+        )
         self.restore.set_visibility(edited and not missing and not self.error)
         self.accept.set_visibility(bool(missing))
         groups = self.selected(settings)
@@ -287,7 +337,7 @@ class TrainingFeaturePicker:
         )
         self.mode.set_visibility(not locked)
         self.groups.set_visibility(not locked and self.mode.value == "subset")
-        summary = None
+        summary = "원본 전체 피처" if self.mode.value == "original" and not locked else None
         if groups is not None:
             names = " + ".join(self._labels.get(key, key) for key in groups)
             summary = (
@@ -299,6 +349,8 @@ class TrainingFeaturePicker:
             hint = "피처를 변경했습니다. 새 학습에만 적용됩니다."
         elif source and groups is not None:
             hint = "원본 모델의 피처를 불러왔습니다. 새 학습에 사용할 피처를 변경할 수 있습니다."
+        elif self.mode.value == "original":
+            hint = "원본처럼 결측 열을 포함한 전체 피처를 사용합니다. 자동 선택은 기간별 보유율을 적용합니다."
         elif groups is None:
             hint = "선택한 월별 학습셋의 모든 입력을 사용합니다. 다시 생성하지 않고 일부만 선택할 수 있습니다."
         else:
