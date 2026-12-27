@@ -1,0 +1,2013 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "모두타 AI 추론 API",
+    "version": "1.0"
+  },
+  "paths": {
+    "/api/v1/tenants/{tenantId}/predict": {
+      "post": {
+        "summary": "Predict Tenant",
+        "operationId": "predictTenant",
+        "parameters": [
+          {
+            "name": "tenantId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Tenantid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/FullRequest"
+                  },
+                  {
+                    "$ref": "#/components/schemas/TargetsRequest"
+                  }
+                ],
+                "discriminator": {
+                  "propertyName": "planType",
+                  "mapping": {
+                    "FULL_PLAN": "#/components/schemas/FullRequest",
+                    "TRUCK_TARGETS": "#/components/schemas/TargetsRequest"
+                  }
+                },
+                "title": "Request"
+              },
+              "examples": {
+                "full": {
+                  "value": {
+                    "requestId": "001-20270109-0800",
+                    "tenantId": "001",
+                    "policySeq": 42,
+                    "baseTime": "2027-01-09T08:00:00+09:00",
+                    "planType": "FULL_PLAN",
+                    "stations": [
+                      {
+                        "stationId": "101",
+                        "centerId": "C01",
+                        "operating": true,
+                        "snapshotAt": "2027-01-09T08:00:00+09:00",
+                        "capacity": 20,
+                        "normalInventory": 2,
+                        "rentals": [
+                          5,
+                          9,
+                          14
+                        ],
+                        "returns": [
+                          1,
+                          3,
+                          8
+                        ]
+                      }
+                    ],
+                    "centers": [
+                      {
+                        "centerId": "C01",
+                        "operationsAvailable": true,
+                        "snapshotAt": "2027-01-09T07:59:50+09:00",
+                        "planVersion": 87,
+                        "activeTruckCount": 2,
+                        "normalLoad": 8,
+                        "damagedLoad": 2,
+                        "freeCapacity": 20,
+                        "stations": [
+                          {
+                            "stationId": "101",
+                            "pendingDeliveryQty": 0,
+                            "pendingPickupQty": 0,
+                            "inProgress": false,
+                            "arrivalProtected": false,
+                            "nextEta": null
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "targets": {
+                  "value": {
+                    "requestId": "001-20270109-0810",
+                    "tenantId": "001",
+                    "policySeq": 43,
+                    "baseTime": "2027-01-09T08:10:00+09:00",
+                    "planType": "TRUCK_TARGETS",
+                    "stations": [
+                      {
+                        "stationId": "101",
+                        "centerId": "C01",
+                        "operating": true,
+                        "snapshotAt": "2027-01-09T08:10:00+09:00",
+                        "capacity": 20,
+                        "normalInventory": 4,
+                        "rentals": [
+                          0,
+                          6,
+                          12
+                        ],
+                        "returns": [
+                          2,
+                          5,
+                          9
+                        ]
+                      }
+                    ],
+                    "centers": [
+                      {
+                        "centerId": "C01",
+                        "operationsAvailable": true,
+                        "snapshotAt": "2027-01-09T08:09:55+09:00",
+                        "planVersion": 88,
+                        "activeTruckCount": 2,
+                        "normalLoad": 8,
+                        "damagedLoad": 2,
+                        "freeCapacity": 20,
+                        "stations": [
+                          {
+                            "stationId": "101",
+                            "pendingDeliveryQty": 4,
+                            "pendingPickupQty": 0,
+                            "inProgress": false,
+                            "arrivalProtected": false,
+                            "nextEta": "2027-01-09T08:26:00+09:00"
+                          }
+                        ],
+                        "currentPlan": {
+                          "planId": "C01-20270109-0800",
+                          "validFrom": "2027-01-09T08:00:00+09:00",
+                          "validUntil": "2027-01-09T10:00:00+09:00",
+                          "stations": [
+                            {
+                              "stationId": "101",
+                              "minInventory": 5,
+                              "targetInventory": 10,
+                              "maxInventory": 15
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                },
+                "missing": {
+                  "value": {
+                    "requestId": "001-20270109-0800-missing",
+                    "tenantId": "001",
+                    "policySeq": 42,
+                    "baseTime": "2027-01-09T08:00:00+09:00",
+                    "planType": "FULL_PLAN",
+                    "stations": [
+                      {
+                        "stationId": "101",
+                        "centerId": "C01",
+                        "operating": true,
+                        "snapshotAt": "2027-01-09T08:00:00+09:00",
+                        "capacity": 20,
+                        "normalInventory": 2,
+                        "rentals": [
+                          5,
+                          9,
+                          14
+                        ],
+                        "returns": [
+                          1,
+                          3,
+                          8
+                        ]
+                      }
+                    ],
+                    "centers": [
+                      {
+                        "centerId": "C01",
+                        "operationsAvailable": false
+                      }
+                    ]
+                  }
+                },
+                "none": {
+                  "value": {
+                    "requestId": "001-20270109-0810-none",
+                    "tenantId": "001",
+                    "policySeq": 43,
+                    "baseTime": "2027-01-09T08:10:00+09:00",
+                    "planType": "TRUCK_TARGETS",
+                    "stations": [
+                      {
+                        "stationId": "101",
+                        "centerId": "C01",
+                        "operating": true,
+                        "snapshotAt": "2027-01-09T08:10:00+09:00",
+                        "capacity": 20,
+                        "normalInventory": 4,
+                        "rentals": [
+                          0,
+                          6,
+                          12
+                        ],
+                        "returns": [
+                          2,
+                          5,
+                          9
+                        ]
+                      }
+                    ],
+                    "centers": [
+                      {
+                        "centerId": "C01",
+                        "operationsAvailable": true,
+                        "snapshotAt": "2027-01-09T08:09:55+09:00",
+                        "planVersion": 88,
+                        "activeTruckCount": 2,
+                        "normalLoad": 8,
+                        "damagedLoad": 2,
+                        "freeCapacity": 20,
+                        "stations": [
+                          {
+                            "stationId": "101",
+                            "pendingDeliveryQty": 4,
+                            "pendingPickupQty": 0,
+                            "inProgress": false,
+                            "arrivalProtected": false,
+                            "nextEta": "2027-01-09T08:26:00+09:00"
+                          }
+                        ],
+                        "currentPlan": {
+                          "planId": "C01-20270109-0800",
+                          "validFrom": "2027-01-09T08:00:00+09:00",
+                          "validUntil": "2027-01-09T10:00:00+09:00",
+                          "stations": [
+                            {
+                              "stationId": "101",
+                              "minInventory": 5,
+                              "targetInventory": 10,
+                              "maxInventory": 15
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                },
+                "partial": {
+                  "value": {
+                    "requestId": "001-20270109-0810-partial",
+                    "tenantId": "001",
+                    "policySeq": 43,
+                    "baseTime": "2027-01-09T08:10:00+09:00",
+                    "planType": "TRUCK_TARGETS",
+                    "stations": [
+                      {
+                        "stationId": "101",
+                        "centerId": "C01",
+                        "operating": true,
+                        "snapshotAt": "2027-01-09T08:10:00+09:00",
+                        "capacity": 20,
+                        "normalInventory": 4,
+                        "rentals": [
+                          0,
+                          6,
+                          12
+                        ],
+                        "returns": [
+                          2,
+                          5,
+                          9
+                        ]
+                      },
+                      {
+                        "stationId": "102",
+                        "centerId": "C01",
+                        "operating": true,
+                        "snapshotAt": "2027-01-09T08:10:00+09:00",
+                        "capacity": 20,
+                        "normalInventory": 4,
+                        "rentals": [
+                          3,
+                          null,
+                          null
+                        ],
+                        "returns": [
+                          2,
+                          5,
+                          9
+                        ]
+                      }
+                    ],
+                    "centers": [
+                      {
+                        "centerId": "C01",
+                        "operationsAvailable": true,
+                        "snapshotAt": "2027-01-09T08:09:55+09:00",
+                        "planVersion": 88,
+                        "activeTruckCount": 2,
+                        "normalLoad": 8,
+                        "damagedLoad": 2,
+                        "freeCapacity": 20,
+                        "stations": [
+                          {
+                            "stationId": "101",
+                            "pendingDeliveryQty": 4,
+                            "pendingPickupQty": 0,
+                            "inProgress": false,
+                            "arrivalProtected": false,
+                            "nextEta": "2027-01-09T08:26:00+09:00"
+                          },
+                          {
+                            "stationId": "102",
+                            "pendingDeliveryQty": 0,
+                            "pendingPickupQty": 0,
+                            "inProgress": false,
+                            "arrivalProtected": false,
+                            "nextEta": null
+                          }
+                        ],
+                        "currentPlan": {
+                          "planId": "C01-20270109-0800",
+                          "validFrom": "2027-01-09T08:00:00+09:00",
+                          "validUntil": "2027-01-09T10:00:00+09:00",
+                          "stations": [
+                            {
+                              "stationId": "101",
+                              "minInventory": 5,
+                              "targetInventory": 10,
+                              "maxInventory": 15
+                            },
+                            {
+                              "stationId": "102",
+                              "minInventory": 5,
+                              "targetInventory": 10,
+                              "maxInventory": 15
+                            }
+                          ]
+                        }
+                      }
+                    ]
+                  }
+                },
+                "recovery": {
+                  "value": {
+                    "requestId": "001-20270109-0810-recover",
+                    "tenantId": "001",
+                    "policySeq": 43,
+                    "baseTime": "2027-01-09T08:10:00+09:00",
+                    "planType": "FULL_PLAN",
+                    "stations": [
+                      {
+                        "stationId": "101",
+                        "centerId": "C01",
+                        "operating": true,
+                        "snapshotAt": "2027-01-09T08:10:00+09:00",
+                        "capacity": 20,
+                        "normalInventory": 4,
+                        "rentals": [
+                          0,
+                          6,
+                          12
+                        ],
+                        "returns": [
+                          2,
+                          5,
+                          9
+                        ]
+                      }
+                    ],
+                    "centers": [
+                      {
+                        "centerId": "C01",
+                        "operationsAvailable": true,
+                        "snapshotAt": "2027-01-09T08:09:55+09:00",
+                        "planVersion": 88,
+                        "activeTruckCount": 2,
+                        "normalLoad": 8,
+                        "damagedLoad": 2,
+                        "freeCapacity": 20,
+                        "stations": [
+                          {
+                            "stationId": "101",
+                            "pendingDeliveryQty": 0,
+                            "pendingPickupQty": 0,
+                            "inProgress": false,
+                            "arrivalProtected": false,
+                            "nextEta": null
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/FullResponse"
+                    },
+                    {
+                      "$ref": "#/components/schemas/TargetsResponse"
+                    }
+                  ],
+                  "discriminator": {
+                    "propertyName": "planType",
+                    "mapping": {
+                      "FULL_PLAN": "#/components/schemas/FullResponse",
+                      "TRUCK_TARGETS": "#/components/schemas/TargetsResponse"
+                    }
+                  },
+                  "title": "Response Predicttenant"
+                },
+                "examples": {
+                  "full": {
+                    "value": {
+                      "requestId": "001-20270109-0800",
+                      "tenantId": "001",
+                      "policySeq": 42,
+                      "baseTime": "2027-01-09T08:00:00+09:00",
+                      "planType": "FULL_PLAN",
+                      "policyId": "P001-20270109-0800",
+                      "policyVersion": "rl-v1",
+                      "forecastVersion": "seoul-ml-v1",
+                      "policyUntil": "2027-01-09T08:10:00+09:00",
+                      "stations": [
+                        {
+                          "stationId": "101",
+                          "centerId": "C01",
+                          "predictionAvailable": true,
+                          "rlAvailable": true,
+                          "predictions": {
+                            "30": {
+                              "rental": 6,
+                              "return": 3,
+                              "inventory": -1
+                            },
+                            "60": {
+                              "rental": 9,
+                              "return": 8,
+                              "inventory": 1
+                            },
+                            "120": {
+                              "rental": 14,
+                              "return": 17,
+                              "inventory": 5
+                            }
+                          },
+                          "mileage": {
+                            "rentalMileageEnabled": false,
+                            "rentalMileage": 0,
+                            "returnMileageEnabled": true,
+                            "returnMileage": 100
+                          }
+                        }
+                      ],
+                      "centers": [
+                        {
+                          "centerId": "C01",
+                          "planId": "C01-20270109-0800",
+                          "validFrom": "2027-01-09T08:00:00+09:00",
+                          "validUntil": "2027-01-09T10:00:00+09:00",
+                          "stations": [
+                            {
+                              "stationId": "101",
+                              "minInventory": 5,
+                              "targetInventory": 10,
+                              "maxInventory": 15,
+                              "truckAction": "DELIVERY",
+                              "truckTargetInventory": 6,
+                              "recommendedQty": 4
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "targets": {
+                    "value": {
+                      "requestId": "001-20270109-0810",
+                      "tenantId": "001",
+                      "policySeq": 43,
+                      "baseTime": "2027-01-09T08:10:00+09:00",
+                      "planType": "TRUCK_TARGETS",
+                      "policyId": "P001-20270109-0810",
+                      "policyVersion": "rl-v1",
+                      "forecastVersion": "seoul-ml-v1",
+                      "policyUntil": "2027-01-09T08:20:00+09:00",
+                      "stations": [
+                        {
+                          "stationId": "101",
+                          "centerId": "C01",
+                          "predictionAvailable": true,
+                          "rlAvailable": true,
+                          "predictions": {
+                            "30": {
+                              "rental": 5,
+                              "return": 3,
+                              "inventory": 2
+                            },
+                            "60": {
+                              "rental": 9,
+                              "return": 8,
+                              "inventory": 3
+                            }
+                          },
+                          "mileage": {
+                            "rentalMileageEnabled": false,
+                            "rentalMileage": 0,
+                            "returnMileageEnabled": true,
+                            "returnMileage": 100
+                          }
+                        }
+                      ],
+                      "centers": [
+                        {
+                          "centerId": "C01",
+                          "planId": "C01-20270109-0800",
+                          "stations": [
+                            {
+                              "stationId": "101",
+                              "truckAction": "DELIVERY",
+                              "truckTargetInventory": 7
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "missing": {
+                    "value": {
+                      "requestId": "001-20270109-0800-missing",
+                      "tenantId": "001",
+                      "policySeq": 42,
+                      "baseTime": "2027-01-09T08:00:00+09:00",
+                      "planType": "FULL_PLAN",
+                      "policyId": "P001-20270109-0800-missing",
+                      "policyVersion": null,
+                      "forecastVersion": "seoul-ml-v1",
+                      "policyUntil": "2027-01-09T08:10:00+09:00",
+                      "stations": [
+                        {
+                          "stationId": "101",
+                          "centerId": "C01",
+                          "predictionAvailable": true,
+                          "rlAvailable": false,
+                          "predictions": {
+                            "30": {
+                              "rental": 6,
+                              "return": 3,
+                              "inventory": -1
+                            },
+                            "60": {
+                              "rental": 9,
+                              "return": 8,
+                              "inventory": 1
+                            },
+                            "120": {
+                              "rental": 14,
+                              "return": 17,
+                              "inventory": 5
+                            }
+                          },
+                          "mileage": null
+                        }
+                      ],
+                      "centers": [
+                        {
+                          "centerId": "C01",
+                          "planId": "C01-20270109-0800",
+                          "validFrom": "2027-01-09T08:00:00+09:00",
+                          "validUntil": "2027-01-09T10:00:00+09:00",
+                          "stations": [
+                            {
+                              "stationId": "101",
+                              "minInventory": 5,
+                              "targetInventory": 10,
+                              "maxInventory": 15
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "none": {
+                    "value": {
+                      "requestId": "001-20270109-0810-none",
+                      "tenantId": "001",
+                      "policySeq": 43,
+                      "baseTime": "2027-01-09T08:10:00+09:00",
+                      "planType": "TRUCK_TARGETS",
+                      "policyId": "P001-20270109-0810-none",
+                      "policyVersion": "rl-v1",
+                      "forecastVersion": "seoul-ml-v1",
+                      "policyUntil": "2027-01-09T08:20:00+09:00",
+                      "stations": [
+                        {
+                          "stationId": "101",
+                          "centerId": "C01",
+                          "predictionAvailable": true,
+                          "rlAvailable": true,
+                          "predictions": {
+                            "30": {
+                              "rental": 5,
+                              "return": 3,
+                              "inventory": 2
+                            },
+                            "60": {
+                              "rental": 9,
+                              "return": 8,
+                              "inventory": 3
+                            }
+                          },
+                          "mileage": {
+                            "rentalMileageEnabled": false,
+                            "rentalMileage": 0,
+                            "returnMileageEnabled": false,
+                            "returnMileage": 0
+                          }
+                        }
+                      ],
+                      "centers": [
+                        {
+                          "centerId": "C01",
+                          "planId": "C01-20270109-0800",
+                          "stations": [
+                            {
+                              "stationId": "101",
+                              "truckAction": "NONE",
+                              "truckTargetInventory": null
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "partial": {
+                    "value": {
+                      "requestId": "001-20270109-0810-partial",
+                      "tenantId": "001",
+                      "policySeq": 43,
+                      "baseTime": "2027-01-09T08:10:00+09:00",
+                      "planType": "TRUCK_TARGETS",
+                      "policyId": "P001-20270109-0810-partial",
+                      "policyVersion": "rl-v1",
+                      "forecastVersion": "seoul-ml-v1",
+                      "policyUntil": "2027-01-09T08:20:00+09:00",
+                      "stations": [
+                        {
+                          "stationId": "101",
+                          "centerId": "C01",
+                          "predictionAvailable": true,
+                          "rlAvailable": true,
+                          "predictions": {
+                            "30": {
+                              "rental": 5,
+                              "return": 3,
+                              "inventory": 2
+                            },
+                            "60": {
+                              "rental": 9,
+                              "return": 8,
+                              "inventory": 3
+                            }
+                          },
+                          "mileage": {
+                            "rentalMileageEnabled": false,
+                            "rentalMileage": 0,
+                            "returnMileageEnabled": true,
+                            "returnMileage": 100
+                          }
+                        },
+                        {
+                          "stationId": "102",
+                          "centerId": "C01",
+                          "predictionAvailable": false,
+                          "rlAvailable": false,
+                          "predictions": null,
+                          "mileage": null
+                        }
+                      ],
+                      "centers": [
+                        {
+                          "centerId": "C01",
+                          "planId": "C01-20270109-0800",
+                          "stations": [
+                            {
+                              "stationId": "101",
+                              "truckAction": "DELIVERY",
+                              "truckTargetInventory": 7
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "recovery": {
+                    "value": {
+                      "requestId": "001-20270109-0810-recover",
+                      "tenantId": "001",
+                      "policySeq": 43,
+                      "baseTime": "2027-01-09T08:10:00+09:00",
+                      "planType": "FULL_PLAN",
+                      "policyId": "P001-20270109-0810-recover",
+                      "policyVersion": "rl-v1",
+                      "forecastVersion": "seoul-ml-v1",
+                      "policyUntil": "2027-01-09T08:20:00+09:00",
+                      "stations": [
+                        {
+                          "stationId": "101",
+                          "centerId": "C01",
+                          "predictionAvailable": true,
+                          "rlAvailable": true,
+                          "predictions": {
+                            "30": {
+                              "rental": 5,
+                              "return": 3,
+                              "inventory": 2
+                            },
+                            "60": {
+                              "rental": 9,
+                              "return": 8,
+                              "inventory": 3
+                            },
+                            "120": {
+                              "rental": 13,
+                              "return": 14,
+                              "inventory": 5
+                            }
+                          },
+                          "mileage": {
+                            "rentalMileageEnabled": false,
+                            "rentalMileage": 0,
+                            "returnMileageEnabled": true,
+                            "returnMileage": 100
+                          }
+                        }
+                      ],
+                      "centers": [
+                        {
+                          "centerId": "C01",
+                          "planId": "C01-20270109-0810",
+                          "stations": [
+                            {
+                              "stationId": "101",
+                              "truckAction": "DELIVERY",
+                              "truckTargetInventory": 7,
+                              "minInventory": 4,
+                              "targetInventory": 10,
+                              "maxInventory": 17,
+                              "recommendedQty": 3
+                            }
+                          ],
+                          "validFrom": "2027-01-09T08:10:00+09:00",
+                          "validUntil": "2027-01-09T10:00:00+09:00"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "requestId": "001-20270109-0800",
+                  "code": "INVALID_REQUEST",
+                  "message": "경로와 본문의 지자체 ID가 다릅니다.",
+                  "field": "tenantId",
+                  "retryable": false
+                }
+              }
+            },
+            "description": "Unprocessable Content"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Band": {
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Stationid"
+          },
+          "minInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Mininventory"
+          },
+          "targetInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Targetinventory"
+          },
+          "maxInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Maxinventory"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stationId",
+          "minInventory",
+          "targetInventory",
+          "maxInventory"
+        ],
+        "title": "Band"
+      },
+      "CurrentPlan": {
+        "properties": {
+          "planId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Planid"
+          },
+          "validFrom": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Validfrom"
+          },
+          "validUntil": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Validuntil"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/Band"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Stations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "planId",
+          "validFrom",
+          "validUntil",
+          "stations"
+        ],
+        "title": "CurrentPlan"
+      },
+      "Error": {
+        "properties": {
+          "requestId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requestid"
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "INVALID_JSON",
+              "INVALID_REQUEST",
+              "INFERENCE_ERROR",
+              "SERVICE_UNAVAILABLE"
+            ],
+            "title": "Code"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "field": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Field"
+          },
+          "retryable": {
+            "type": "boolean",
+            "title": "Retryable"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "requestId",
+          "code",
+          "message",
+          "field",
+          "retryable"
+        ],
+        "title": "Error"
+      },
+      "Forecast": {
+        "properties": {
+          "rental": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Rental"
+          },
+          "return": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Return"
+          },
+          "inventory": {
+            "type": "number",
+            "title": "Inventory"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "rental",
+          "return",
+          "inventory"
+        ],
+        "title": "Forecast"
+      },
+      "FullAvailable": {
+        "properties": {
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "operationsAvailable": {
+            "type": "boolean",
+            "const": true,
+            "title": "Operationsavailable"
+          },
+          "snapshotAt": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Snapshotat"
+          },
+          "planVersion": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Planversion"
+          },
+          "activeTruckCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Activetruckcount"
+          },
+          "normalLoad": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Normalload"
+          },
+          "damagedLoad": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Damagedload"
+          },
+          "freeCapacity": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Freecapacity"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/PendingWork"
+            },
+            "type": "array",
+            "title": "Stations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "centerId",
+          "operationsAvailable",
+          "snapshotAt",
+          "planVersion",
+          "activeTruckCount",
+          "normalLoad",
+          "damagedLoad",
+          "freeCapacity",
+          "stations"
+        ],
+        "title": "FullAvailable"
+      },
+      "FullCenter": {
+        "properties": {
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "planId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Planid"
+          },
+          "validFrom": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Validfrom"
+          },
+          "validUntil": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Validuntil"
+          },
+          "stations": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/FullTask"
+                },
+                {
+                  "$ref": "#/components/schemas/Band"
+                }
+              ]
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Stations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "centerId",
+          "planId",
+          "validFrom",
+          "validUntil",
+          "stations"
+        ],
+        "title": "FullCenter"
+      },
+      "FullHorizons": {
+        "properties": {
+          "30": {
+            "$ref": "#/components/schemas/Forecast"
+          },
+          "60": {
+            "$ref": "#/components/schemas/Forecast"
+          },
+          "120": {
+            "$ref": "#/components/schemas/Forecast"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "30",
+          "60",
+          "120"
+        ],
+        "title": "FullHorizons"
+      },
+      "FullMissing": {
+        "properties": {
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "operationsAvailable": {
+            "type": "boolean",
+            "const": false,
+            "title": "Operationsavailable"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "centerId",
+          "operationsAvailable"
+        ],
+        "title": "FullMissing"
+      },
+      "FullRequest": {
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Requestid"
+          },
+          "tenantId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Tenantid"
+          },
+          "policySeq": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Policyseq"
+          },
+          "baseTime": {
+            "type": "string",
+            "pattern": "T[0-9]{2}:[0-5]0:00(\\.0+)?\\+09:00$",
+            "format": "date-time",
+            "title": "Basetime"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/StationInput"
+            },
+            "type": "array",
+            "title": "Stations"
+          },
+          "planType": {
+            "type": "string",
+            "const": "FULL_PLAN",
+            "title": "Plantype"
+          },
+          "centers": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/FullAvailable"
+                },
+                {
+                  "$ref": "#/components/schemas/FullMissing"
+                }
+              ]
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Centers"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "requestId",
+          "tenantId",
+          "policySeq",
+          "baseTime",
+          "stations",
+          "planType",
+          "centers"
+        ],
+        "title": "FullRequest"
+      },
+      "FullResponse": {
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Requestid"
+          },
+          "tenantId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Tenantid"
+          },
+          "policySeq": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Policyseq"
+          },
+          "baseTime": {
+            "type": "string",
+            "pattern": "T[0-9]{2}:[0-5]0:00(\\.0+)?\\+09:00$",
+            "format": "date-time",
+            "title": "Basetime"
+          },
+          "policyId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Policyid"
+          },
+          "policyVersion": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^\\S(?:.*\\S)?$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policyversion"
+          },
+          "forecastVersion": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^\\S(?:.*\\S)?$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Forecastversion"
+          },
+          "policyUntil": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Policyuntil"
+          },
+          "planType": {
+            "type": "string",
+            "const": "FULL_PLAN",
+            "title": "Plantype"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/FullStation"
+            },
+            "type": "array",
+            "title": "Stations"
+          },
+          "centers": {
+            "items": {
+              "$ref": "#/components/schemas/FullCenter"
+            },
+            "type": "array",
+            "title": "Centers"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "requestId",
+          "tenantId",
+          "policySeq",
+          "baseTime",
+          "policyId",
+          "policyVersion",
+          "forecastVersion",
+          "policyUntil",
+          "planType",
+          "stations",
+          "centers"
+        ],
+        "title": "FullResponse"
+      },
+      "FullStation": {
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Stationid"
+          },
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "predictionAvailable": {
+            "type": "boolean",
+            "title": "Predictionavailable"
+          },
+          "rlAvailable": {
+            "type": "boolean",
+            "title": "Rlavailable"
+          },
+          "mileage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Mileage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "predictions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FullHorizons"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stationId",
+          "centerId",
+          "predictionAvailable",
+          "rlAvailable",
+          "mileage",
+          "predictions"
+        ],
+        "title": "FullStation"
+      },
+      "FullTask": {
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Stationid"
+          },
+          "minInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Mininventory"
+          },
+          "targetInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Targetinventory"
+          },
+          "maxInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Maxinventory"
+          },
+          "truckAction": {
+            "type": "string",
+            "enum": [
+              "DELIVERY",
+              "PICKUP",
+              "NONE"
+            ],
+            "title": "Truckaction"
+          },
+          "truckTargetInventory": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trucktargetinventory"
+          },
+          "recommendedQty": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Recommendedqty"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stationId",
+          "minInventory",
+          "targetInventory",
+          "maxInventory",
+          "truckAction",
+          "truckTargetInventory",
+          "recommendedQty"
+        ],
+        "title": "FullTask"
+      },
+      "Mileage": {
+        "properties": {
+          "rentalMileageEnabled": {
+            "type": "boolean",
+            "title": "Rentalmileageenabled"
+          },
+          "rentalMileage": {
+            "type": "integer",
+            "maximum": 300.0,
+            "minimum": 0.0,
+            "title": "Rentalmileage"
+          },
+          "returnMileageEnabled": {
+            "type": "boolean",
+            "title": "Returnmileageenabled"
+          },
+          "returnMileage": {
+            "type": "integer",
+            "maximum": 300.0,
+            "minimum": 0.0,
+            "title": "Returnmileage"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "rentalMileageEnabled",
+          "rentalMileage",
+          "returnMileageEnabled",
+          "returnMileage"
+        ],
+        "title": "Mileage"
+      },
+      "PendingWork": {
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Stationid"
+          },
+          "pendingDeliveryQty": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Pendingdeliveryqty"
+          },
+          "pendingPickupQty": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Pendingpickupqty"
+          },
+          "inProgress": {
+            "type": "boolean",
+            "title": "Inprogress"
+          },
+          "arrivalProtected": {
+            "type": "boolean",
+            "title": "Arrivalprotected"
+          },
+          "nextEta": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "\\+09:00$",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Nexteta"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stationId",
+          "pendingDeliveryQty",
+          "pendingPickupQty",
+          "inProgress",
+          "arrivalProtected",
+          "nextEta"
+        ],
+        "title": "PendingWork"
+      },
+      "StationInput": {
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Stationid"
+          },
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "operating": {
+            "type": "boolean",
+            "title": "Operating"
+          },
+          "snapshotAt": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Snapshotat"
+          },
+          "capacity": {
+            "type": "integer",
+            "exclusiveMinimum": 0.0,
+            "title": "Capacity"
+          },
+          "normalInventory": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Normalinventory"
+          },
+          "rentals": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0.0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array",
+            "maxItems": 3,
+            "minItems": 3,
+            "title": "Rentals"
+          },
+          "returns": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "minimum": 0.0
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array",
+            "maxItems": 3,
+            "minItems": 3,
+            "title": "Returns"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stationId",
+          "centerId",
+          "operating",
+          "snapshotAt",
+          "capacity",
+          "normalInventory",
+          "rentals",
+          "returns"
+        ],
+        "title": "StationInput"
+      },
+      "TargetsAvailable": {
+        "properties": {
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "operationsAvailable": {
+            "type": "boolean",
+            "const": true,
+            "title": "Operationsavailable"
+          },
+          "snapshotAt": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Snapshotat"
+          },
+          "planVersion": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Planversion"
+          },
+          "activeTruckCount": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Activetruckcount"
+          },
+          "normalLoad": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Normalload"
+          },
+          "damagedLoad": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Damagedload"
+          },
+          "freeCapacity": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Freecapacity"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/PendingWork"
+            },
+            "type": "array",
+            "title": "Stations"
+          },
+          "currentPlan": {
+            "$ref": "#/components/schemas/CurrentPlan"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "centerId",
+          "operationsAvailable",
+          "snapshotAt",
+          "planVersion",
+          "activeTruckCount",
+          "normalLoad",
+          "damagedLoad",
+          "freeCapacity",
+          "stations",
+          "currentPlan"
+        ],
+        "title": "TargetsAvailable"
+      },
+      "TargetsCenter": {
+        "properties": {
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "planId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Planid"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/TargetsTask"
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Stations"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "centerId",
+          "planId",
+          "stations"
+        ],
+        "title": "TargetsCenter"
+      },
+      "TargetsHorizons": {
+        "properties": {
+          "30": {
+            "$ref": "#/components/schemas/Forecast"
+          },
+          "60": {
+            "$ref": "#/components/schemas/Forecast"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "30",
+          "60"
+        ],
+        "title": "TargetsHorizons"
+      },
+      "TargetsMissing": {
+        "properties": {
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "operationsAvailable": {
+            "type": "boolean",
+            "const": false,
+            "title": "Operationsavailable"
+          },
+          "currentPlan": {
+            "$ref": "#/components/schemas/CurrentPlan"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "centerId",
+          "operationsAvailable",
+          "currentPlan"
+        ],
+        "title": "TargetsMissing"
+      },
+      "TargetsRequest": {
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Requestid"
+          },
+          "tenantId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Tenantid"
+          },
+          "policySeq": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Policyseq"
+          },
+          "baseTime": {
+            "type": "string",
+            "pattern": "T[0-9]{2}:[0-5]0:00(\\.0+)?\\+09:00$",
+            "format": "date-time",
+            "title": "Basetime"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/StationInput"
+            },
+            "type": "array",
+            "title": "Stations"
+          },
+          "planType": {
+            "type": "string",
+            "const": "TRUCK_TARGETS",
+            "title": "Plantype"
+          },
+          "centers": {
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/TargetsAvailable"
+                },
+                {
+                  "$ref": "#/components/schemas/TargetsMissing"
+                }
+              ]
+            },
+            "type": "array",
+            "minItems": 1,
+            "title": "Centers"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "requestId",
+          "tenantId",
+          "policySeq",
+          "baseTime",
+          "stations",
+          "planType",
+          "centers"
+        ],
+        "title": "TargetsRequest"
+      },
+      "TargetsResponse": {
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Requestid"
+          },
+          "tenantId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Tenantid"
+          },
+          "policySeq": {
+            "type": "integer",
+            "minimum": 0.0,
+            "title": "Policyseq"
+          },
+          "baseTime": {
+            "type": "string",
+            "pattern": "T[0-9]{2}:[0-5]0:00(\\.0+)?\\+09:00$",
+            "format": "date-time",
+            "title": "Basetime"
+          },
+          "policyId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Policyid"
+          },
+          "policyVersion": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^\\S(?:.*\\S)?$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policyversion"
+          },
+          "forecastVersion": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^\\S(?:.*\\S)?$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Forecastversion"
+          },
+          "policyUntil": {
+            "type": "string",
+            "pattern": "\\+09:00$",
+            "format": "date-time",
+            "title": "Policyuntil"
+          },
+          "planType": {
+            "type": "string",
+            "const": "TRUCK_TARGETS",
+            "title": "Plantype"
+          },
+          "stations": {
+            "items": {
+              "$ref": "#/components/schemas/TargetsStation"
+            },
+            "type": "array",
+            "title": "Stations"
+          },
+          "centers": {
+            "items": {
+              "$ref": "#/components/schemas/TargetsCenter"
+            },
+            "type": "array",
+            "title": "Centers"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "requestId",
+          "tenantId",
+          "policySeq",
+          "baseTime",
+          "policyId",
+          "policyVersion",
+          "forecastVersion",
+          "policyUntil",
+          "planType",
+          "stations",
+          "centers"
+        ],
+        "title": "TargetsResponse"
+      },
+      "TargetsStation": {
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Stationid"
+          },
+          "centerId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Centerid"
+          },
+          "predictionAvailable": {
+            "type": "boolean",
+            "title": "Predictionavailable"
+          },
+          "rlAvailable": {
+            "type": "boolean",
+            "title": "Rlavailable"
+          },
+          "mileage": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Mileage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "predictions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetsHorizons"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stationId",
+          "centerId",
+          "predictionAvailable",
+          "rlAvailable",
+          "mileage",
+          "predictions"
+        ],
+        "title": "TargetsStation"
+      },
+      "TargetsTask": {
+        "properties": {
+          "stationId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^\\S(?:.*\\S)?$",
+            "title": "Stationid"
+          },
+          "truckAction": {
+            "type": "string",
+            "enum": [
+              "DELIVERY",
+              "PICKUP",
+              "NONE"
+            ],
+            "title": "Truckaction"
+          },
+          "truckTargetInventory": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trucktargetinventory"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "stationId",
+          "truckAction",
+          "truckTargetInventory"
+        ],
+        "title": "TargetsTask"
+      }
+    }
+  }
+}
