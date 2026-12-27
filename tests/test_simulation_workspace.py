@@ -220,6 +220,8 @@ def test_offline_validation_playback_and_preset(monkeypatch):
             [mode] = user.find(kind=ui.toggle).elements
             mode.set_value("A~G 검증")
             selects = {item.label: item for item in user.find(kind=ui.select).elements}
+            assert selects["배차 전략"].value == ["R01", "R02"]
+            selects["배차 전략"].set_value(["R02", "직접 설정"])
             selects["기본 시나리오"].set_value("F")
             assert selects["예측기"].value == "model-c"
             assert not selects["FieldOps 배차"].enabled

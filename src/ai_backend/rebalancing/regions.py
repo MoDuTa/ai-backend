@@ -84,6 +84,7 @@ class Region:
             "replays",
             "experiments",
             "trials",
+            "routing",
             "preflight",
         }:
             raise ValueError("지원하지 않는 재배치 저장 유형입니다.")

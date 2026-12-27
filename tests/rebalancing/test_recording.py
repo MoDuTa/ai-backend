@@ -348,3 +348,37 @@ def test_routing_comparison_shares_guard_and_does_not_publish(sample):
         run_trial(
             sample, replace(cfg, minutes=0), RoutingTrial(routing_settings("R02"))
         )
+
+
+def test_routing_job_resume_and_period_guard(sample):
+    from threading import Event
+
+    from ai_backend.rebalancing.evaluation.routing_comparison import (
+        Comparison,
+        compare,
+        read_result,
+        saved_runs,
+    )
+    from ai_backend.rebalancing.fieldops.routing_settings import routing_settings
+
+    cfg = Settings("C", DAY, "average", 10)
+    job = Comparison(
+        cfg, DAY, {key: routing_settings(key) for key in ("R02", "R03")}, samples=0
+    )
+    assert job.count == 2 and job.search_budget() > 0
+    with pytest.raises(ValueError, match="시험일"):
+        replace(job, end=DAY.replace(month=11))
+    stop = Event()
+
+    def cancel_second(msg):
+        if "R03" in msg:
+            stop.set()
+
+    result = compare(sample, job, stop=stop, progress=cancel_second)
+    key = result["id"]
+    assert key in saved_runs("seoul") and not saved_runs("daejeon")
+    assert len(result["rows"]) == 1
+    with pytest.raises(ValueError, match="조건"):
+        compare(sample, replace(job, repeats=2), resume=key)
+    compare(sample, job, resume=key)
+    assert [r["strategy"] for r in read_result("seoul", key)["rows"]] == ["R02", "R03"]
