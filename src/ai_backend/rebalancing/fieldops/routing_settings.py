@@ -33,6 +33,7 @@ class RoutingSettings:
     normal_penalty: int = 100_000
     previous_visit_penalty: int = 500
     leg_span_cost: int = 100
+    objective: str = "distance"
 
     def __post_init__(self):
         for n in (
@@ -60,6 +61,8 @@ class RoutingSettings:
             "GUIDED_LOCAL_SEARCH",
         ):
             raise ValueError("지원하지 않는 지역 탐색 전략입니다.")
+        if self.objective not in ("distance", "travel_seconds"):
+            raise ValueError("지원하지 않는 이동 비용 단위입니다.")
         for cost in (
             self.emergency_penalty,
             self.damaged_penalty,
@@ -97,6 +100,9 @@ class RoutingSettings:
         first = self.service_seconds if first_left is None else first_left
         return first + (units(visit) - 1) * self.service_seconds
 
+    def arc_cost(self, meters: int) -> int:
+        return self.travel(meters) if self.objective == "travel_seconds" else meters
+
     def travel(self, meters: int) -> int:
         return ceil(3.6 * meters / self.speed_kmh)
 
@@ -105,7 +111,7 @@ def units(v: Visit) -> int:
     return v.delivery + v.pickup + v.damaged
 
 
-# R01은 D-FOP-33의 탐색 조건만 적용한다. 명세에서 미정인 개수 제한은 두지 않는다.
+# R01은 D-FOP-33의 이동시간 기준. 미명시 벌점은 20km/h로 환산한 비교용 가정이다.
 _DEFAULT = RoutingSettings()
 ROUTING_PRESETS = MappingProxyType(
     {
@@ -117,6 +123,12 @@ ROUTING_PRESETS = MappingProxyType(
             partial_ms=10_000,
             solution_limit=None,
             candidate_limit=None,
+            objective="travel_seconds",
+            emergency_penalty=1_800_000,
+            damaged_penalty=180_000,
+            normal_penalty=18_000,
+            previous_visit_penalty=0,
+            leg_span_cost=0,
         ),
         DEFAULT_ROUTING_PRESET: _DEFAULT,
         "R03": replace(_DEFAULT, full_ms=300, partial_ms=100),

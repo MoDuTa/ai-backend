@@ -703,3 +703,32 @@ def test_centers_do_not_share_trucks():
     assert not steps["C01"] and steps["C02"]
     assert all(t.truck_id == "2" and t.station_no == "102" for t in steps["C02"])
     assert engine.step().balance.total == 30
+
+
+def test_r01_time_objective_and_input_isolation():
+    cfg = routing_settings("R01")
+    assert cfg.arc_cost(101) == 19
+    assert cfg.emergency_penalty > cfg.damaged_penalty > cfg.normal_penalty
+    assert cfg.previous_visit_penalty == cfg.leg_span_cost == 0
+    assert routing_settings("R02").arc_cost(101) == 101
+    with pytest.raises(ValueError):
+        replace(cfg, objective="unknown")
+    old = Visit("old", "C01", "101", pickup=1)
+    new = Visit("new", "C01", "102", pickup=1)
+    truck = Truck("T", "C01", BASE, route=(old,))
+    pending = [new]
+    for protected in (False, True):
+        previous = replace(old, imminent=protected)
+        routes = vehicles.solve(
+            [truck],
+            pending,
+            {"T": (previous,)},
+            {"101": BASE, "102": BASE},
+            BASE,
+            {"102"},
+            AT,
+            True,
+            replace(cfg, candidate_limit=1, solution_limit=1, full_ms=100),
+        )
+        assert routes["T"] == ((previous,) if protected else (new,))
+        assert pending == [new]

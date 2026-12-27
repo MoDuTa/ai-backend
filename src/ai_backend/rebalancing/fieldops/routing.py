@@ -166,7 +166,8 @@ def solve(
     full: bool,
     settings: RoutingSettings,
 ) -> dict[str, tuple[Visit, ...]]:
-    """후보별 미배정 비용과 거리(m)를 최소화한다. 기존 유효 방문은 먼저 검토한다."""
+    """후보별 미배정 비용과 이동 비용을 최소화한다. 작업 시간은 시간 제약에만 쓴다."""
+    visits = list(visits)
     locked = {}
     tail = {}
     previous_ids = set()
@@ -189,10 +190,12 @@ def solve(
     def priority(v):
         return 0 if v.station_no in urgent and not v.damaged else 1 if v.damaged else 2
 
+    protected = {v.visit_id for v in locked.values()}
     visits.sort(
         key=lambda v: (
-            v.visit_id not in previous_ids,
+            v.visit_id not in protected,
             priority(v),
+            v.visit_id not in previous_ids,
             nearest[v.station_no],
             v.station_no,
             v.visit_id,
@@ -201,11 +204,11 @@ def solve(
     limit = (
         len(visits)
         if settings.candidate_limit is None
-        else max(len(previous_ids), settings.candidate_limit)
+        else max(len(protected), settings.candidate_limit)
     )
     nodes = visits[:limit]
     # 빈 트럭 앞에 배치 후보만 남거나 만차 앞에 수거 후보만 남지 않게 한다.
-    # 기존 방문은 자르지 않고 처음 출발할 수 있는 가장 가까운 후보를 포함한다.
+    # 보호 방문은 자르지 않고 처음 출발할 수 있는 가장 가까운 후보를 포함한다.
     for truck in trucks:
 
         def can_start(v, t=truck):
@@ -228,7 +231,12 @@ def solve(
     )
     model = pywrapcp.RoutingModel(manager)
     distance = [[settings.distance(a, b) for b in points] for a in points]
-    model.SetArcCostEvaluatorOfAllVehicles(model.RegisterTransitMatrix(distance))
+    costs = (
+        distance
+        if settings.objective == "distance"
+        else [[settings.arc_cost(d) for d in row] for row in distance]
+    )
+    model.SetArcCostEvaluatorOfAllVehicles(model.RegisterTransitMatrix(costs))
     padding = [0] * (len(trucks) + 1)
     # 두 개의 누적 차원을 함께 제한해야 고장 자전거를 정상 재고로 배치하지 않는다.
     for name, demand, loads in (
