@@ -115,6 +115,12 @@ def test_copied_features_wait_for_months_and_restore_missing_groups(tmp_path):
         ui.button("전체 기간", on_click=lambda: choose_months(valid))
         ui.button("계절 결측 기간", on_click=lambda: choose_months(empty))
 
+        def copy_again():
+            state.load_model(model)
+            picker.summarize(state)
+
+        ui.button("다시 불러오기", on_click=copy_again)
+
     async def exercise():
         async with user_simulation(page) as user:
             await user.open("/")
@@ -132,6 +138,11 @@ def test_copied_features_wait_for_months_and_restore_missing_groups(tmp_path):
             assert groups.value == ["month"]
             user.find(marker="restore-model-features").click()
             assert groups.value == ["season"]
+            with user:
+                groups.set_value(["month"])
+            user.find(kind=ui.button, content="다시 불러오기").click()
+            assert groups.value == ["season"]
+            await user.should_not_see(marker="restore-model-features")
 
     asyncio.run(exercise())
 
@@ -259,6 +270,11 @@ def test_manual_subset_and_saved_settings(monthly_page, tmp_path, monkeypatch):
             with user:
                 groups.set_value(["season"])
             set_field(user, "rounds", 3)
+            user.find(marker="mode-default").click()
+            await user.should_not_see(marker="restore-model-features")
+            user.find(marker="mode-custom").click()
+            assert groups.value == ["season"]
+            await user.should_see(marker="restore-model-features")
             await user.should_see("2개 · 기본 + 계절")
             assert estimates[-1] == (("season",),)
             user.find(marker="run-title").type("서울 피처 수정")
@@ -356,6 +372,10 @@ def test_daejeon_reuses_generated_months(monthly, tmp_path):
             assert mode.visible and groups.visible and groups.value == ["season"]
             with user:
                 groups.set_value(["month", "season"])
+            user.find(marker="mode-optuna").click()
+            await user.should_not_see(marker="restore-model-features")
+            user.find(marker="mode-custom").click()
+            assert groups.value == ["month", "season"]
             await user.should_see("피처를 변경했습니다")
             assert list(folder.parent.glob("run-*")) == [folder]
 

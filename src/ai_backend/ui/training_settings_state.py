@@ -184,8 +184,13 @@ class TrainingSettingsState:
         )
 
     @property
+    def copied_draft(self) -> CopiedSettings | None:
+        """모드를 잠시 바꿔도 현재 알고리즘의 사용자 정의 초안은 유지한다."""
+        return self._copied.get(self.algorithm)
+
+    @property
     def copied_model(self) -> CopiedSettings | None:
-        return self._copied.get(self.algorithm) if self.mode == "custom" else None
+        return self.copied_draft if self.mode == "custom" else None
 
     @property
     def training_features(self) -> tuple[str, ...] | None:

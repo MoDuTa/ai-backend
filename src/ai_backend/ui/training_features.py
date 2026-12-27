@@ -271,10 +271,11 @@ class TrainingFeaturePicker:
     def summarize(self, settings: TrainingSettingsState) -> str | None:
         locked = bool(settings.recommendation)
         source = settings.copied_model
-        if source is None:
+        # 기본 설정·Optuna에서는 원본이 비활성화될 뿐, 같은 초안의 편집값은 유지한다.
+        if self._source is not None and self._source is not settings.copied_draft:
             self._source = None
             self._missing = ()
-        elif source is not self._source and not self.error:
+        if source is not None and self._source is None and not self.error:
             self._apply_source(source)
         missing = self._missing if source and not self.error else ()
         edited = source is not None and self.draft != source.training_features
