@@ -29,3 +29,52 @@ def test_catalog_matches_generator(region, labels):
     assert unsupported_columns(region, [*sources, *forbidden]) == forbidden
     assert ("bus_avg_boardings" in sources) == (region == "seoul")
     assert ("model_station_id" in sources) == (region == "daejeon")
+
+
+def test_custom_definition_roundtrip_and_cutoff(tmp_path):
+    import json
+    from dataclasses import replace
+    from datetime import date
+
+    import duckdb
+
+    from ai_backend.features.custom_features import CustomFeature, stage_custom_feature
+    from ai_backend.rebalancing.evaluation.feature_supply import validate_supply
+    from ai_backend.rebalancing.evaluation.periods import InsufficientInput
+
+    file = tmp_path / "sample.csv"
+    file.write_text("available,x\n2025-01-01 08:28,4\n2025-01-01 08:29,9\n")
+    old = CustomFeature(
+        "value", ("raw/sample.csv",), "common", (), "available", ("x",), 10
+    )
+    assert "rl_external" not in json.loads(old.content)
+    new = replace(old, rl_external=True)
+    assert new.key != old.key
+
+    def manifest(recipe):
+        return {
+            "custom_features": {
+                recipe.key: {
+                    **json.loads(recipe.content),
+                    "output_columns": list(recipe.output_columns),
+                }
+            }
+        }
+
+    assert not unsupported_columns("seoul", new.output_columns)
+    validate_supply(manifest(new), "seoul", new.output_columns)
+    validate_supply(manifest(old), "seoul", ["station_no"])
+    with pytest.raises(InsufficientInput, match="외부 자료"):
+        validate_supply(manifest(old), "seoul", old.output_columns)
+    with pytest.raises(ValueError, match="불일치"):
+        validate_supply(manifest(new), "daejeon", new.output_columns)
+    with pytest.raises(ValueError, match="불일치"):
+        validate_supply(manifest(new), "seoul", [new.key + "_1_other"])
+    with duckdb.connect() as db:
+        for recipe, expected in [(new, 4), (old, 9)]:
+            join, fields = stage_custom_feature(
+                db, recipe, (file,), date(2025, 1, 1), date(2025, 1, 2)
+            )
+            assert db.sql(
+                f"SELECT {fields[0]} FROM (SELECT timestamp '2025-01-01 08:30' prediction_at_kst) t {join}"
+            ).fetchall() == [(expected,)]

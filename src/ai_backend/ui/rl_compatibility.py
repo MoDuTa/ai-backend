@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import date, timedelta
 
+from ai_backend.features.custom_features import CUSTOM_KEY
 from ai_backend.features.registry import RL_SUPPLY
 from ai_backend.rebalancing.evaluation.feature_supply import unsupported_columns
 
@@ -33,7 +34,11 @@ class Compatibility:
 
 
 def incompatible(region, groups):
-    return tuple(key for key in groups if key not in RL_SUPPLY[region])
+    return tuple(
+        key
+        for key in groups
+        if key not in RL_SUPPLY[region] and not CUSTOM_KEY.fullmatch(key)
+    )
 
 
 def preview(region, minutes, groups, last_month, labels):

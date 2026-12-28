@@ -23,7 +23,7 @@ from ai_backend.training.model_catalog import read_model_run
 from ..contracts import Demand, StationForecast
 from ..regions import DAEJEON, SEOUL, get_region
 from .dynamic import DynamicForecast
-from .feature_supply import unsupported_columns
+from .feature_supply import unsupported_columns, validate_supply
 from .periods import InsufficientInput, PeriodConflict, feature_period
 
 # 실제 당일 이용량 등 정책에 따라 달라질 수 있는 입력은 고정 재생하지 않는다.
@@ -295,6 +295,8 @@ class ModelCSource:
             )
             self.manifest = manifest
             self.month = month
+        if self.dynamic:
+            validate_supply(self.manifest, self.region.id, self.columns)
         period = feature_period(
             self.manifest, day, self.columns, lead_minutes=self.lead_minutes
         )
