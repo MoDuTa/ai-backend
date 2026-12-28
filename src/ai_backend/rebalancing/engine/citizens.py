@@ -7,7 +7,7 @@ from hashlib import blake2b
 from math import exp, isfinite
 from types import MappingProxyType
 
-from ..contracts import StationAction
+from ..contracts import NetworkSnapshot, StationAction
 from .events import EventKind, Trip
 from .mileage import policy_points
 from .network import Interval, ReturnLimit
@@ -123,6 +123,43 @@ class CitizenChoice:
     @property
     def accepted(self) -> bool:
         return self.draw is None or self.draw < self.probability
+
+
+@dataclass(frozen=True, slots=True)
+class RentalWalk:
+    """보행 시간을 반영한 대여 예약. 자전거는 도착 후에만 인수한다."""
+
+    trip: Trip
+    choice: CitizenChoice
+    retry_context: tuple[str, bool] | None
+
+    def validate(self, snapshot: NetworkSnapshot, external: frozenset[str]) -> None:
+        trip, move, context = self.trip, self.choice, self.retry_context
+        if (
+            move.kind is not EventKind.RENTAL
+            or not move.accepted
+            or move.trip_id != trip.trip_id
+            or move.original not in snapshot.by_station
+            or trip.origin not in snapshot.by_station
+            or (
+                trip.destination not in snapshot.by_station
+                and trip.destination not in external
+            )
+            or trip.requested_at is None
+            or not trip.requested_at <= move.at < snapshot.at <= trip.start
+            or move.alternative.station_no != trip.origin
+            or move.at + move.alternative.delay != trip.start
+            or move.retry != (context is not None)
+            or (
+                context is not None
+                and (
+                    len(context) != 2
+                    or context[0] not in snapshot.by_station
+                    or type(context[1]) is not bool
+                )
+            )
+        ):
+            raise ValueError("이월 대여 예약과 보행 기록이 일치하지 않습니다.")
 
 
 # 사용자별 한도 등을 반영할 때는 표시 가능한 금액만 조회한다. 이 단계에서 차감하지 않는다.

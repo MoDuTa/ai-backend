@@ -6,7 +6,13 @@ from datetime import datetime
 from math import isfinite
 
 from ..contracts import NetworkSnapshot, StationAction
-from .citizens import CitizenChoice, CitizenResponse, Opportunity, ReturnOption
+from .citizens import (
+    CitizenChoice,
+    CitizenResponse,
+    Opportunity,
+    RentalWalk,
+    ReturnOption,
+)
 from .events import EventKind, EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .network import Interval
 
@@ -73,6 +79,7 @@ class Fleet:
         alternatives: Mapping[str, Iterable[ReturnOption]],
         response: CitizenResponse,
         offer_options: Mapping[str, Iterable[ReturnOption]] | None,
+        rentals: tuple[RentalWalk, ...] = (),
     ) -> None:
         self.queue = queue
         self.external = frozenset(external)
@@ -129,6 +136,18 @@ class Fleet:
                         "이월 운행과 반납지 변경 기록이 일치하지 않습니다."
                     )
             self._ride(trip)
+
+        for walk in rentals:
+            trip = walk.trip
+            if trip.trip_id in ids:
+                raise ValueError(f"이월 대여 예약 ID 중복: {trip.trip_id}")
+            ids.add(trip.trip_id)
+            if isinstance(trip, _RedirectedReturn):
+                raise TypeError("이월 대여 예약에 반납 운행이 있습니다.")
+            walk.validate(snapshot, self.external)
+            # 이미 수락한 대안이다. 다시 제안하거나 지연 시간을 두 번 더하지 않는다.
+            self.pending[trip.trip_id] = walk.choice
+            queue.schedule_rental(trip)
 
         # 외부 출발은 반납 시각에 처음 서울 재고에 들어온다. 서울 출발은 대여 시각에 이탈한다.
         departures = []

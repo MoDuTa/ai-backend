@@ -5,6 +5,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol
 
@@ -29,6 +30,7 @@ from .citizens import (
     CitizenResponse,
     OfferNetwork,
     Opportunity,
+    RentalWalk,
     ReturnOption,
 )
 from .cutoff import LEAD, CutoffWindow, Opening
@@ -244,11 +246,23 @@ class SimulationEngine:
         self._reward_state = RewardState(
             walks=walk_opening.restore(initial) if walk_opening is not None else []
         )
+        rentals = walk_opening.rentals if walk_opening else ()
+        if mileage_opening and any(
+            w.trip.trip_id in mileage_opening.pending
+            or w.trip.trip_id in mileage_opening.finished
+            for w in rentals
+        ):
+            raise ValueError("이미 거래된 운행에 이월 대여 예약이 있습니다.")
         self._region = response.region
         self._excess_percent = EXCESS_PERCENT[response.region]
         self._ledger = MileageLedger(
             initial.at,
-            (trip.trip_id for group in (self._queue.trips, carry_in) for trip in group),
+            (
+                trip.trip_id
+                for trip in chain(
+                    self._queue.trips, carry_in, (w.trip for w in rentals)
+                )
+            ),
             limits=mileage_limits,
             rider_ids=rider_ids,
             opening=mileage_opening,
@@ -273,7 +287,13 @@ class SimulationEngine:
             return_options or {},
             response,
             offer_options,
+            rentals,
         )
+        for walk in rentals:
+            if walk.retry_context is not None:
+                self._reward_state.retries[EventKind.RENTAL, walk.trip.trip_id] = (
+                    walk.retry_context
+                )
         for trip in carry_in:
             if isinstance(trip, _RedirectedReturn) and trip.retry_context is not None:
                 self._reward_state.retries[EventKind.RETURN, trip.trip_id] = (
@@ -383,7 +403,9 @@ class SimulationEngine:
             "network_sha256": digest((*snapshot.stations, *snapshot.centers)),
             "trips_sha256": digest(self._input_trips),
             "carry_in_sha256": digest(self.in_transit.values()),
-            "walks_sha256": digest(sorted(self._reward_state.walks)),
+            "walks_sha256": digest(
+                (*sorted(self._reward_state.walks), *self.walk_opening.rentals)
+            ),
             "external_sha256": digest(sorted(self._fleet.external)),
             "returns_sha256": digest(sorted(self._fleet.options.items())),
             "offers_sha256": digest(sorted(self._fleet.offer_options.items())),
@@ -418,7 +440,15 @@ class SimulationEngine:
     @property
     def walk_opening(self) -> WalkOpening:
         """다음 구간에 반영할 보행을 현재 엔진의 가변 목록과 분리한다."""
-        return WalkOpening(self.snapshot.at, tuple(self._reward_state.walks))
+        rentals = tuple(
+            RentalWalk(
+                trip,
+                self._fleet.pending[trip.trip_id],
+                self._reward_state.retries.get((EventKind.RENTAL, trip.trip_id)),
+            )
+            for trip in self._queue.pending_rentals()
+        )
+        return WalkOpening(self.snapshot.at, tuple(self._reward_state.walks), rentals)
 
     @property
     def mileage_state(self) -> MileageState:

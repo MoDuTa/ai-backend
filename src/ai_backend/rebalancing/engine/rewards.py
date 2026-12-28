@@ -8,7 +8,7 @@ from math import fsum
 from types import MappingProxyType
 
 from ..contracts import PolicyInput
-from .citizens import SECONDS_PER_METER, CitizenChoice
+from .citizens import SECONDS_PER_METER, CitizenChoice, RentalWalk
 from .events import EventKind, EventResult, Outcome
 from .mileage import Payment
 
@@ -93,10 +93,11 @@ class StepReward:
 
 @dataclass(frozen=True, slots=True)
 class WalkOpening:
-    """반납 완료 후 남은 보행만 인계한다. 이동 중인 운행과 재탐색 예약은 별도다."""
+    """자전거를 보유하지 않은 시민의 반납 후 잔여 보행과 대여 전 예약을 인계한다."""
 
     at: datetime
     walks: tuple[tuple[str, datetime, bool], ...]
+    rentals: tuple[RentalWalk, ...] = ()
 
     def restore(self, snapshot) -> list[tuple[str, datetime, bool]]:
         if snapshot.at != self.at:

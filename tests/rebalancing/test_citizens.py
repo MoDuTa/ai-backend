@@ -322,6 +322,8 @@ def test_midnight_unfinished_walk_has_no_completed_transaction():
     assert report["first_rental"]["outcomes"] == {}
     assert report["first_rental"]["pending"] == 1
     assert report["reward"]["seoul"]["score"] == pytest.approx(-5.77)
+    assert len(sim.settle_day().midnight.walk_opening.rentals) == 1
+    assert not sim.walk_opening.rentals  # 최종 정산에서는 새 대여를 시작하지 않는다.
 
 
 @pytest.mark.parametrize("offer", [False, True])
@@ -354,7 +356,20 @@ def test_midnight_counts_same_first_request_once_even_with_free_retry(offer):
     assert report["balance_error"] == 0
 
     # 첫 시도와 무상 재시도를 실제 도착한 날에 구분한다.
+    restored = SimulationEngine(
+        sim.snapshot,
+        [],
+        return_options=NEAR,
+        response=YES,
+        policy=Policy(),
+        carry_in=sim.in_transit.values(),
+        walk_opening=sim.walk_opening,
+        mileage_opening=sim.mileage_state,
+    )
     following = run_day(sim, mock=False)
+    resumed = run_day(restored, mock=False)
+    for key in ("first_rental", "rental_retry", "first_return", "citizens", "reward"):
+        assert resumed[key] == following[key]
     assert following["first_rental"]["attempts"] == int(offer)
     assert following["citizens"]["rental"]["completed"] == int(offer)
     assert following["citizens"]["rental"]["walk_seconds"] == 15
@@ -638,3 +653,82 @@ def test_post_return_walk_survives_midnight(region, retry):
                 walk_opening=replace(opening, walks=((origin, end, retry),)),
                 **config,
             )
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("compete", [False, True])
+def test_rental_walk_resumes_without_reserving_a_bike(region, retry, compete):
+    # 23:59에 시작한 100m 보행은 00:00:15에 끝난다. 그 전에도 다른 사람이 빌릴 수 있다.
+    initial = replace(city(A=int(not retry)), at=AT - 10 * M)
+    ride = replace(RIDE, start=AT - M, end=AT + 4 * M)
+    others = [Trip("other", AT, AT + M, "C", "B")] if compete else []
+    config = {"return_options": NEAR, "response": replace(YES, region=region)}
+    sim = SimulationEngine(initial, [ride, *others], **config)
+    sim.step({} if retry else {"C": RENT})
+    assert not sim.in_transit and sim.snapshot.by_station["C"].inventory == 1
+    restored = SimulationEngine(
+        sim.snapshot,
+        others,
+        carry_in=sim.in_transit.values(),
+        walk_opening=sim.walk_opening,
+        mileage_opening=MileageState.from_dict(sim.mileage_state.to_dict()),
+        **config,
+    )
+    assert restored.pending_choices == sim.pending_choices
+    expected = sim.step({"C": RENT})
+    actual = restored.step({"C": RENT})
+    assert actual.events == expected.events
+    assert actual.choices == expected.choices
+    assert actual.opportunities == expected.opportunities
+    assert actual.reward == expected.reward
+    assert actual.payments == expected.payments
+    assert restored.mileage_state == sim.mileage_state
+    assert restored.balance == sim.balance and restored.snapshot == sim.snapshot
+    assert not restored.walk_opening.rentals
+    results = [e for e in actual.events if e.event_id == "ride"]
+    assert results[0].retry == retry and results[0].diverted != retry
+    assert results[0].at == AT + timedelta(seconds=15)
+    assert results[0].outcome is (Outcome.EMPTY if compete else Outcome.APPLIED)
+    assert len(results) == (1 if compete else 2)
+    assert actual.reward.seoul.abandonments == int(compete)
+    if not compete:
+        assert results[1].at == ride.end + WALK
+    assert not restored.step().events
+
+
+def test_rental_walk_at_midnight_checks_identity_and_arrival_time():
+    ride = replace(RIDE, start=AT - WALK, end=AT + M)
+    sim = SimulationEngine(
+        replace(city(), at=AT - 10 * M), [ride], return_options=NEAR, response=YES
+    )
+    sim.step({"C": RENT})
+    opening = sim.walk_opening
+    (walk,) = opening.rentals
+    assert walk.trip.start == AT
+    with pytest.raises(ValueError, match="이월 대여 예약 ID 중복"):
+        SimulationEngine(sim.snapshot, [walk.trip], walk_opening=opening)
+    with pytest.raises(ValueError, match="이월 대여 예약 ID 중복"):
+        SimulationEngine(
+            sim.snapshot, [], walk_opening=replace(opening, rentals=(walk, walk))
+        )
+    with pytest.raises(ValueError, match="이미 거래된"):
+        SimulationEngine(
+            sim.snapshot,
+            [],
+            walk_opening=opening,
+            mileage_opening=replace(sim.mileage_state, finished=frozenset({"ride"})),
+        )
+    bad = replace(walk, trip=replace(walk.trip, start=AT + M))
+    with pytest.raises(ValueError, match="보행 기록"):
+        SimulationEngine(
+            sim.snapshot, [], walk_opening=replace(opening, rentals=(bad,))
+        )
+    restored = SimulationEngine(
+        sim.snapshot, [], walk_opening=opening, mileage_opening=sim.mileage_state
+    )
+    assert (
+        restored.input_signature()["walks_sha256"]
+        != SimulationEngine(sim.snapshot, []).input_signature()["walks_sha256"]
+    )
+    assert restored.step().events == sim.step().events
