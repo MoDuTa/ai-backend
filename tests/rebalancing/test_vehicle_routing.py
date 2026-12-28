@@ -168,7 +168,7 @@ def city_day():
     )
 
 
-@pytest.mark.parametrize("region, threshold", [("seoul", 400), ("daejeon", 100)])
+@pytest.mark.parametrize("region, threshold", [("seoul", 400), ("daejeon", 400)])
 def test_routing_preset_preserves_regional_settings(city_day, region, threshold):
     data = replace(city_day, region=region)
     experiment = Experiment(speed_kmh=18, service_seconds=45)

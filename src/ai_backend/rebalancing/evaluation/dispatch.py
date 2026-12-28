@@ -11,7 +11,7 @@ from ..contracts import (
 )
 from ..engine import SimulationEngine, TruckCompletion
 from ..fieldops import WorkPlan, plan_work
-from ..fieldops.shifts import SEOUL_EMERGENCY_PERCENT
+from ..fieldops.shifts import DEFAULT_EMERGENCY_PERCENT
 
 TRUCK_CAPACITY = 15
 VISIT_DELAY = timedelta(minutes=5)
@@ -51,7 +51,7 @@ class MockDispatcher:
         self,
         initial: NetworkSnapshot,
         *,
-        emergency_percent: int = SEOUL_EMERGENCY_PERCENT,
+        emergency_percent: int = DEFAULT_EMERGENCY_PERCENT,
     ):
         self.emergency_percent = emergency_percent
         if any(c.active_trucks != 1 for c in initial.centers):

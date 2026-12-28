@@ -6,7 +6,7 @@ from types import MappingProxyType
 
 from ..contracts.state import _count
 from .planning import Visit
-from .shifts import SEOUL_EMERGENCY_PERCENT
+from .shifts import DEFAULT_EMERGENCY_PERCENT
 
 type Point = tuple[float, float]
 CAPACITY = 15
@@ -25,7 +25,7 @@ class RoutingSettings:
     candidate_limit: int | None = 36
     full_ms: int = 100
     partial_ms: int = 50
-    emergency_percent: int = SEOUL_EMERGENCY_PERCENT
+    emergency_percent: int = DEFAULT_EMERGENCY_PERCENT
     first_solution_strategy: str = "PARALLEL_CHEAPEST_INSERTION"
     local_search_metaheuristic: str = "GREEDY_DESCENT"
     solution_limit: int | None = 5

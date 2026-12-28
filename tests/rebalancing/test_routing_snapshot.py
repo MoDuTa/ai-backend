@@ -130,7 +130,9 @@ def test_fieldops_shared_contract():
         assert row["max_duration_s"] == expected["duration_seconds"]
 
 
-def test_v10_replay_only():
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("version", ["city-day-v10", "city-day-v11"])
+def test_prior_emergency_thresholds_replay_only(region, version):
     from ai_backend.rebalancing.evaluation.recording import _event_version
     from ai_backend.rebalancing.version import (
         CHECKPOINT_SCHEMA,
@@ -138,28 +140,28 @@ def test_v10_replay_only():
         execution_version,
     )
 
-    current = execution_version("seoul", "main", "average", "F")
-    previous = dict(current, environment_version="city-day-v10")
+    current = execution_version(region, "main", "average", "F")
+    previous = dict(current, environment_version=version)
     assert _event_version(current, previous) == previous
     with pytest.raises(ValueError, match="실행 판본"):
         check_checkpoint(
             {
                 "schema": CHECKPOINT_SCHEMA,
                 "spec": {
-                    "region": "seoul",
+                    "region": region,
                     "purpose": "main",
                     "policy": {"policy": "F"},
                     "predictor_version": "average",
                     "execution": previous,
                 },
             },
-            "seoul",
+            region,
         )
 
 
 @pytest.mark.parametrize(
     ("region", "day", "percent"),
-    [("seoul", "2025-07-11", 400), ("daejeon", "2026-07-13", 100)],
+    [("seoul", "2025-07-11", 400), ("daejeon", "2026-07-13", 400)],
 )
 def test_real_solver_roundtrip_on_synthetic_city(
     tmp_path, monkeypatch, region, day, percent
