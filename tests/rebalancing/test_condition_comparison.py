@@ -19,11 +19,14 @@ def test_observed_conditions_and_weighted_denominators(tmp_path, region):
             {
                 "response": {
                     "body": {
+                        "totalCount": 1,
+                        "pageNo": 1,
+                        "numOfRows": 100,
                         "items": {
                             "item": [
                                 {"locdate": 20250104, "isHoliday": "Y"},
                             ]
-                        }
+                        },
                     }
                 }
             }
@@ -95,3 +98,49 @@ def test_batch_case_uses_common_request_denominator():
     assert case["baseline"]["rental"] == case["candidate"]["rental"] == 10
     assert case["baseline"]["rental_failed"] == 2
     assert case["candidate"]["rental_failed"] == 1
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {},
+        {"totalCount": 2, "pageNo": 1, "numOfRows": 1},
+        {"totalCount": 1, "pageNo": 2, "numOfRows": 1},
+    ],
+)
+def test_partial_holiday_response_preserves_only_confirmed_days(tmp_path, region, meta):
+    path = tmp_path / HOLIDAY_FILES.format(year=2025)
+    path.parent.mkdir(parents=True)
+    item = {"locdate": 20250101, "isHoliday": "Y"}
+    body = {**meta, "items": {"item": item}}
+    path.write_text(json.dumps({"response": {"body": body}}), encoding="utf8")
+    known, weekend, weekday = date(2025, 1, 1), date(2025, 1, 4), date(2025, 5, 5)
+    result = day_conditions(tmp_path, region, {known, weekend, weekday})
+    assert result[known][0] == "holiday"
+    assert result[weekend][0] == result[weekday][0] == "calendar_unknown"
+
+
+@pytest.mark.parametrize(
+    "source,column,wet",
+    [
+        ("precipitation", "precipitation_type", 3),
+        ("weather", "precipitation_1h_mm", 0.5),
+    ],
+)
+def test_seoul_single_source_confirms_wet_but_never_dry(tmp_path, source, column, wet):
+    pattern = CATALOG_SOURCES["seoul"][source].pattern
+    path = tmp_path / pattern.format(year=2025)
+    path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "observed_at_kst": pd.date_range("2025-01-01", periods=48, freq="h"),
+            "nx": 60,
+            "ny": 127,
+            column: [wet] + [0] * 47,
+        }
+    ).to_csv(path, index=False)
+    first, second = date(2025, 1, 1), date(2025, 1, 2)
+    result = day_conditions(tmp_path, "seoul", {first, second})
+    assert result[first][1] == "wet"
+    assert result[second][1] == "weather_unknown"
