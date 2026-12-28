@@ -403,7 +403,7 @@ Python으로 체크포인트를 만들거나 재개할 때도 대시보드처럼
 
 화면과 아래 Python 예제는 같은 로컬 폴더를 사용합니다. 화면에서는 하루 144단계, CPU 스레드 2개와 선택한 예측기를 사용합니다. 서울은 모의 센터 6곳, 대전은 1곳으로 시작합니다. 재개할 때는 생성 당시의 코드와 설정을 유지하세요.
 
-프로젝트 루트에서 [Gymnasium 환경](../models/reinforcement.md#gymnasium-환경)의 `days`, `layout`, `build`를 준비합니다. 다음 예시는 본 실험용 E를 288단계까지 학습하고 새 환경에서 총 1,440단계까지 이어갑니다. F는 새 실행 ID와 `ActionSpace.JOINT`, `train_joint`를 사용합니다. 입력·예측기·매핑 판본은 실험에 맞게 정하고 외부 함수나 원본이 바뀌면 갱신합니다.
+프로젝트 루트에서 [Gymnasium 환경](../models/reinforcement.md#gymnasium-환경)의 `days`, `layout`, `build`를 준비합니다. 다음 예시는 서울 과거 평균 예측기로 본 실험용 E를 288단계까지 학습하고 새 환경에서 총 1,440단계까지 이어갑니다. 검증 시 대조하는 입력·과거 평균 예측기·센터 매핑 판본은 [지역 등록부](../../src/ai_backend/rebalancing/regions.py)에서 읽습니다. F는 새 실행 ID와 `ActionSpace.JOINT`, `train_joint`를 사용합니다.
 
 ```python
 import os
@@ -412,11 +412,16 @@ from pathlib import Path
 import torch
 from ai_backend.rebalancing.mileage_training import train_mileage
 from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, load_policy
+from ai_backend.rebalancing.regions import SEOUL, get_region
 
 torch.set_num_threads(2)
+region = get_region(SEOUL)
 run = CheckpointRun(
-    run_id="seoul-e-001", input_version="seoul-20250212-v1",
-    predictor_version="past-avg-202502", mapping_version="mock-6-v1",
+    run_id="seoul-e-001",
+    region=region.id,
+    input_version=region.input_version,
+    predictor_version=region.inputs().average_version,
+    mapping_version=region.mapping_version,
     drive=Path(os.environ["MODUTA_DRIVE_ROOT"]),
     purpose="main",
 )
@@ -426,7 +431,7 @@ with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE, state_width=
 # 프로세스를 다시 시작했다면 위와 같은 입력, 환경 설정과 run을 준비하고 여기부터 실행합니다.
 with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE, state_width=77) as env:
     model, reports = train_mileage(env, steps=1440, seed=42, checkpoint=run, resume=True)
-    restored = load_policy(run.run_id, env=env, purpose=run.purpose)
+    restored = load_policy(run.run_id, env=env, region=run.region, purpose=run.purpose)
     env.reset(seed=42)
     np.testing.assert_array_equal(model.predict(env.current), restored.predict(env.current))
 ```
