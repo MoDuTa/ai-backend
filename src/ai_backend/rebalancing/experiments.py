@@ -246,7 +246,7 @@ def run_batch(
                     "experiment": asdict(experiment),
                     "budget": budget,
                     "intercept": intercept,
-                    "code_sha256": code_hash,
+                    "code_sha256": code_digest,
                     "model": source.metadata["model"],
                 },
                 test_days,
@@ -378,6 +378,11 @@ def main():
         parser.error(f"rl 선택 그룹을 설치하세요. {exc}")
     except (ValueError, OSError, KeyError) as exc:
         parser.error(str(exc))
+    print_summary(path, report)
+
+
+def print_summary(path: Path, report: dict) -> None:
+    """저장한 비교 결과를 P68 등록 여부와 관계없이 출력한다."""
     for name, metrics in report["metrics"].items():
         rates = [metrics[k + "_failure_rate"] for k in ("rental", "return")]
         print(

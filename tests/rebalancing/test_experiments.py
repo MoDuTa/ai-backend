@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from itertools import product
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from ai_backend.rebalancing.contracts import (
     StationState,
 )
 from ai_backend.rebalancing.engine import MileageLimits, Trip
+from ai_backend.rebalancing.evaluation import p68
 from ai_backend.rebalancing.evaluation.comparison import compare, summarize_case
 from ai_backend.rebalancing.evaluation.dispatch import mock_network
 from ai_backend.rebalancing.evaluation.fleet import routed_engine
@@ -292,8 +294,9 @@ def test_reserve_final_dates_and_require_matched_policies(tmp_path, monkeypatch)
         experiments._check_pair(e, f, [AT.date()])
 
 
+@pytest.mark.parametrize("registered", [False, True])
 def test_batch_publishes_only_complete_results(
-    tmp_path, monkeypatch, monthly_inputs, monthly_model
+    tmp_path, monkeypatch, monthly_inputs, monthly_model, registered, capsys
 ):
     monkeypatch.chdir(tmp_path)
     data = city()
@@ -361,7 +364,33 @@ def test_batch_publishes_only_complete_results(
         with pytest.raises(OSError, match="입력 읽기 중단"):
             experiments.run_batch(*args, datasets=datasets)
     assert holdout._usage(holdout._claims())[AT.date().isoformat()] == ["batch"]
-    output, summary = experiments.run_batch(*args, datasets=datasets)
+    config = None
+    if registered:
+        fake.metadata["model"] = "model-id"
+        conditions = {
+            "purpose": "development",
+            "experiment": asdict(experiments.Experiment()),
+            "budget": 0,
+            "intercept": -1.5,
+            "code_sha256": experiments.code_hash(),
+            "model": fake.metadata["model"],
+        }
+        monkeypatch.setattr(p68, "baseline", lambda ids: {"conditions": conditions})
+        config = tmp_path / "p68.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "baseline_ids": ["d1", "d2"],
+                    "criteria": asdict(p68.Criteria(1, 0.8, 0.8, 0.5, 10, 1, 1100, 2)),
+                    "checks": {
+                        "no_leakage": True,
+                        "legal_actions": True,
+                        "payment_integrity": True,
+                    },
+                }
+            )
+        )
+    output, summary = experiments.run_batch(*args, datasets=datasets, p68=config)
     saved = json.loads((output / "summary.json").read_bytes())
     assert saved["input_versions"] == versions
     audit = saved["preflight"]["2025-07"]["2025-07-02"]
@@ -369,7 +398,17 @@ def test_batch_publishes_only_complete_results(
     assert audit["forecasts"]["model_c"]["full_120m"]["count"] == 24
     assert saved["local_only"] and len(saved["files"]) == 2
     assert saved["matched"]["E-D"]["rental"]["count"] == 2
-    assert saved["p68_registration"] is None
+    assert saved["matched"]["G-D"]["rental"]["count"] == 2
+    assert set(saved["p68"]) == {"E-D", "F-D", "G-D"}
+    if registered:
+        assert (
+            saved["p68_registration"]["baseline"]["conditions"]["code_sha256"]
+            == saved["code_sha256"]
+        )
+    else:
+        assert saved["p68_registration"] is None
+    experiments.print_summary(output, saved)
+    assert "G-D 공통 대여·반납" in capsys.readouterr().out
     assert all(
         experiments.digest(output / name) == sha
         for name, sha in summary["files"].items()
