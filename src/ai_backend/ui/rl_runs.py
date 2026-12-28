@@ -124,6 +124,16 @@ class SavedRun:
         return limits.pop()
 
     @property
+    def has_date_split(self) -> bool:
+        split = self.spec.get("date_split")
+        return (
+            isinstance(split, dict)
+            and isinstance(split.get("version"), str)
+            and isinstance(split.get("split_id"), str)
+            and bool(re.fullmatch(r"[0-9a-f]{64}", split["split_id"]))
+        )
+
+    @property
     def budget_label(self) -> str:
         budget = self.budget
         return (
@@ -148,9 +158,9 @@ class SavedRun:
             raise ValueError(
                 "도시 예산 없이 학습한 이전 기록입니다. 새 학습을 시작하세요."
             )
-        split = self.spec.get("date_split")
-        if not isinstance(split, dict):
+        if not self.has_date_split:
             raise TypeError("날짜표 판본이 없는 이전 기록입니다. 새 학습을 시작하세요.")
+        split = self.spec["date_split"]
         if self.spec["inputs"]["max_steps"] != 144:
             raise ValueError(
                 "하루 144단계로 저장한 실행만 화면에서 재개할 수 있습니다."

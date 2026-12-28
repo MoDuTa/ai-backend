@@ -101,7 +101,8 @@ def _details(saved: SavedRun):
             ("정책 SHA-256", saved.checksum),
         ):
             ui.label(f"{key} · {value}").classes("text-xs break-all")
-        if split := spec.get("date_split"):
+        if saved.has_date_split:
+            split = spec["date_split"]
             ui.label(
                 f"날짜표 {split['version']} · 실제 학습일 {len(saved.days):,}일"
             ).classes("text-xs")
@@ -300,8 +301,12 @@ def rl_workspace(
         load_models.set_enabled(not running)
         dates.set_enabled(not running)
         start.set_enabled(enabled and dates.can_train)
+        saved = runs.get(picker.value)
         resume.set_enabled(
-            enabled and picker.value in runs and runs[picker.value].budget is not None
+            enabled
+            and saved is not None
+            and saved.budget is not None
+            and saved.has_date_split
         )
         if not ready:
             message = f"강화학습 환경으로 다시 실행하세요. {INSTALL}"
@@ -336,6 +341,10 @@ def rl_workspace(
                 goal = status.request.steps
             target.set_value(goal)
             with detail:
+                if not saved.has_date_split:
+                    ui.label(
+                        "날짜표 판본이 없어 이어서 학습할 수 없습니다. 새 학습을 시작하세요."
+                    ).classes("text-orange-900 text-sm")
                 _details(saved)
         controls()
 
