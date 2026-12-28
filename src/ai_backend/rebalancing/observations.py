@@ -3,59 +3,227 @@
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import cache
 from math import cos, sin, tau
 
 import numpy as np
 
 from .contracts import NetworkSnapshot, PolicyInput, StationState
 from .contracts.state import _identifier
+from .fieldops.shifts import EMERGENCY_PERCENT, REGIONAL_SHIFTS
+from .neighborhood import aggregate, valid_range
 
 RECENT_COLUMNS = tuple(
     f"recent_{direction}_{minutes}m"
     for minutes in (10, 30, 60)
     for direction in ("rentals", "returns")
 )
+# state.md의 연결 검증 순서. 최근 실적은 진단 배열로 보존하고 56열에는 합치지 않는다.
 STATION_COLUMNS = (
-    "operating",
+    "policy_supported",
+    "forecast_supported",
+    "inventory",
     "capacity",
     "inventory_ratio",
-    "minimum_ratio",
-    "target_ratio",
-    "maximum_ratio",
-    "rentals_30m_ratio",
-    "returns_30m_ratio",
-    "rentals_60m_ratio",
-    "returns_60m_ratio",
-    "inventory_30m_ratio",
-    "inventory_60m_ratio",
-    *RECENT_COLUMNS,
+    "is_operating",
+    "inventory_known",
+    "is_empty",
+    "is_emergency_overflow",
+    "min_inventory",
+    "target_inventory",
+    "max_inventory",
+    "min_gap",
+    "target_gap",
+    "max_gap",
+    "below_min",
+    "within_range",
+    "above_max",
+    "imbalance_flag",
+    "range_valid",
+    "predicted_rental_0_30",
+    "predicted_return_0_30",
+    "predicted_rental_30_60",
+    "predicted_return_30_60",
+    "predicted_rental_60_120",
+    "predicted_return_60_120",
+    "expected_inventory_30",
+    "expected_inventory_60",
+    "expected_inventory_120",
+    "future_shortage_risk",
+    "future_surplus_risk",
+    "forecast_valid_30",
+    "forecast_valid_60",
+    "forecast_valid_120",
+    "forecast_age_120",
+    "remaining_validity_120",
     "pending_delivery",
     "pending_pickup",
     "in_progress",
     "arrival_protected",
     "eta_minutes",
     "eta_known",
-    "neighbor_inventory_ratio",
-    "neighbor_inventory_30m_ratio",
-    *(f"{name}_valid" for name in RECENT_COLUMNS),
+    "has_pending_task",
 )
-RECENT_VALUES = slice(
-    STATION_COLUMNS.index(RECENT_COLUMNS[0]),
-    STATION_COLUMNS.index(RECENT_COLUMNS[-1]) + 1,
-)
-RECENT_VALID = slice(len(STATION_COLUMNS) - len(RECENT_COLUMNS), len(STATION_COLUMNS))
 CENTER_COLUMNS = (
-    "time_sin",
-    "time_cos",
-    "weekend",
-    "holiday",
-    "day_remaining",
-    "plan_elapsed",
     "active_trucks",
-    "normal_load",
-    "damaged_load",
-    "free_slots",
+    "normal_load_ratio",
+    "damaged_load_ratio",
+    "free_capacity_ratio",
+    "operations_available",
+    "operation_age",
+    "load_ratio_valid",
+    "hour_sin",
+    "hour_cos",
+    "weekday",
+    "is_weekend",
+    "is_holiday",
+    "time_to_full_plan",
 )
+COLUMNS = STATION_COLUMNS + CENTER_COLUMNS
+# Q는 log1p 후 표준화, Z는 그대로 표준화, 비트·주기는 원값 유지.
+LOG_COLUMNS = (
+    "inventory",
+    "capacity",
+    "min_inventory",
+    "target_inventory",
+    "max_inventory",
+    *STATION_COLUMNS[20:26],
+    "active_trucks",
+)
+RAW_COLUMNS = (
+    "policy_supported",
+    "forecast_supported",
+    "is_operating",
+    "inventory_known",
+    "is_empty",
+    "is_emergency_overflow",
+    "below_min",
+    "within_range",
+    "above_max",
+    "imbalance_flag",
+    "range_valid",
+    "forecast_valid_30",
+    "forecast_valid_60",
+    "forecast_valid_120",
+    "in_progress",
+    "arrival_protected",
+    "eta_known",
+    "has_pending_task",
+    "operations_available",
+    "load_ratio_valid",
+    "hour_sin",
+    "hour_cos",
+    "is_weekend",
+    "is_holiday",
+)
+# 첫 두 구간과 차량 현황은 활성화 필수 조건이다. 선택 열은 해당 비트로 따로 거른다.
+VALID_IF = {
+    "predicted_rental_60_120": "forecast_valid_120",
+    "predicted_return_60_120": "forecast_valid_120",
+    "expected_inventory_120": "forecast_valid_120",
+    "forecast_age_120": "forecast_valid_120",
+    "remaining_validity_120": "forecast_valid_120",
+    "eta_minutes": "eta_known",
+    "normal_load_ratio": "load_ratio_valid",
+    "damaged_load_ratio": "load_ratio_valid",
+    "free_capacity_ratio": "load_ratio_valid",
+}
+TRANSFORMS = tuple(
+    "log1p_z" if c in LOG_COLUMNS else "raw" if c in RAW_COLUMNS else "z"
+    for c in COLUMNS
+)
+VALIDITY = tuple(VALID_IF.get(c, "policy_supported") for c in COLUMNS)
+
+
+# state.md의 77열. 공통 열은 연결 검증과 같은 원값·변환을 사용한다.
+WINDOW_COLUMNS = (
+    "rental_10m",
+    "return_10m",
+    "rental_30m",
+    "return_30m",
+    "rental_60m",
+    "return_60m",
+    "recent_net_flow",
+    "recent_valid_10m",
+    "recent_valid_30m",
+    "recent_valid_60m",
+)
+NEIGHBOR_COLUMNS = (
+    "nearby_station_count",
+    "nearest_station_distance",
+    "nearby_rental_count",
+    "nearby_return_count",
+    "nearby_inventory_ratio",
+    "nearby_shortage",
+    "nearby_surplus",
+    "nearby_empty_count",
+    "nearby_predicted_rental",
+    "nearby_predicted_return",
+    "reverse_predicted_rental",
+    "reverse_predicted_return",
+    "nearby_known_count",
+    "nearby_range_count",
+    "nearby_forecast_count",
+    "reverse_forecast_count",
+    "nearby_distance_valid",
+)
+SUPPLY_COLUMNS = ("center_shortage", "center_surplus", "center_coverage")
+MAIN_COLUMNS = (
+    *STATION_COLUMNS[2:5],
+    *STATION_COLUMNS[7:15],
+    *STATION_COLUMNS[20:36],
+    *WINDOW_COLUMNS,
+    *NEIGHBOR_COLUMNS,
+    *STATION_COLUMNS[36:],
+    *CENTER_COLUMNS[:7],
+    *SUPPLY_COLUMNS,
+    *CENTER_COLUMNS[7:],
+)
+MAIN_LOG = (
+    *LOG_COLUMNS,
+    *WINDOW_COLUMNS[:6],
+    "nearby_station_count",
+    "nearby_shortage",
+    "nearby_surplus",
+    *NEIGHBOR_COLUMNS[8:12],
+    "reverse_forecast_count",
+    *SUPPLY_COLUMNS[:2],
+)
+MAIN_RAW = (*RAW_COLUMNS, *WINDOW_COLUMNS[-3:], "nearby_distance_valid")
+MAIN_VALID_IF = {
+    **VALID_IF,
+    **{name: WINDOW_COLUMNS[7 + i // 2] for i, name in enumerate(WINDOW_COLUMNS[:6])},
+    "recent_net_flow": "recent_valid_30m",
+    "nearest_station_distance": "nearby_distance_valid",
+    "nearby_inventory_ratio": "nearby_known_count",
+    "nearby_shortage": "nearby_range_count",
+    "nearby_surplus": "nearby_range_count",
+    "nearby_empty_count": "nearby_known_count",
+    "nearby_predicted_rental": "nearby_forecast_count",
+    "nearby_predicted_return": "nearby_forecast_count",
+    "reverse_predicted_rental": "reverse_forecast_count",
+    "reverse_predicted_return": "reverse_forecast_count",
+}
+
+
+@cache
+def state_schema(width: int):
+    if type(width) is not int:
+        raise ValueError("관측 열 수는 정수여야 합니다.")
+    if width == len(COLUMNS):
+        return COLUMNS, TRANSFORMS, VALIDITY
+    if width != len(MAIN_COLUMNS):
+        raise ValueError("관측은 연결용 56열 또는 본 학습용 77열이어야 합니다.")
+    transforms = tuple(
+        "log1p_z" if c in MAIN_LOG else "raw" if c in MAIN_RAW else "z"
+        for c in MAIN_COLUMNS
+    )
+    # 활성 행의 거치대 수는 항상 양수다. 첫 열인 재고가 0이어도 유효하다.
+    return (
+        MAIN_COLUMNS,
+        transforms,
+        tuple(MAIN_VALID_IF.get(c, "capacity") for c in MAIN_COLUMNS),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,11 +260,26 @@ class CityObservation:
     center_index: np.ndarray
     active: np.ndarray
     at_target: np.ndarray
+    truck_operating: bool
+    recent_counts: np.ndarray
+    recent_valid: np.ndarray
+    window_valid: np.ndarray
     # 고정 슬롯의 결측과 실제 0대를 구분한다. 비활성 행은 배차에도 전달하지 않는다.
     inactive_reason: tuple[str | None, ...]
 
+    city_stats: np.ndarray
+    training_rows: np.ndarray | None = None
+
+    @property
+    def width(self) -> int:
+        return (
+            len(COLUMNS) if self.training_rows is None else self.training_rows.shape[1]
+        )
+
     def joined(self) -> np.ndarray:
         """센터가 없는 -1 인덱스로 마지막 센터를 잘못 읽지 않는다."""
+        if self.training_rows is not None:
+            return self.training_rows.copy()
         rows = np.zeros(
             (len(self.stations), len(STATION_COLUMNS) + len(CENTER_COLUMNS)),
             dtype=np.float32,
@@ -108,68 +291,90 @@ class CityObservation:
         return rows
 
 
-def _neighbor_ratios(station: StationState, obs: PolicyInput) -> tuple[float, float]:
-    # 서울 입력 어댑터가 거리·ID 순으로 확정한 이웃이다. 센터나 추론 묶음으로 자르지 않는다.
-    now, future = [], []
-    for key in station.neighbor_ids:
-        other = obs.snapshot.by_station[key]
-        if not other.operating or not other.capacity or other.inventory is None:
-            continue
-        now.append(other.inventory / other.capacity)
-        if key in obs.projections:
-            future.append(obs.projections[key].after_30m / other.capacity)
-        if len(now) == 3:
-            break
-    assert station.inventory is not None
-    return (
-        sum(now) / len(now) if now else station.inventory / station.capacity,
-        sum(future) / len(future)
-        if future
-        else obs.projections[station.station_no].after_30m / station.capacity,
-    )
-
-
-def _station_row(station: StationState, obs: PolicyInput) -> tuple:
+def _station_row(
+    station: StationState, obs: PolicyInput, emergency_percent: int
+) -> tuple:
     key = station.station_no
-    k = station.capacity
+    k, stock = station.capacity, station.inventory
+    assert stock is not None
     bounds = obs.ranges[key]
+    plan = obs.range_plans.get(key)
+    lower, target, upper = bounds.minimum, bounds.target, bounds.maximum
     forecast = obs.forecasts[key]
-    first, second = forecast.first_30m, forecast.next_30m
+    first, second, last = forecast.first_30m, forecast.next_30m, forecast.last_60m
     projection = obs.projections[key]
+    # 전망은 현재 회차에 생성된 값만 쓴다. 이전 전체 계획의 잔여 시간과 구분한다.
+    future = (projection.after_30m, projection.after_60m)
+    valid120 = last is not None and projection.after_120m is not None
+    if valid120:
+        future += (projection.after_120m,)
     eta = station.next_eta
-    recent = station.recent_counts
-    assert station.inventory is not None
+    delivery, pickup = station.pending_delivery or 0, station.pending_pickup or 0
     return (
         1,
+        1,
+        stock,
         k,
-        station.inventory / k,
-        bounds.minimum / k,
-        bounds.target / k,
-        bounds.maximum / k,
-        first.rentals / k,
-        first.returns / k,
-        (first.rentals + second.rentals) / k,
-        (first.returns + second.returns) / k,
-        projection.after_30m / k,
-        projection.after_60m / k,
-        *(0 if value is None else value for value in recent),
-        station.pending_delivery or 0,
-        station.pending_pickup or 0,
+        stock / k,
+        1,
+        1,
+        stock == 0,
+        100 * stock >= emergency_percent * k,
+        lower,
+        target,
+        upper,
+        (stock - lower) / k,
+        (stock - target) / k,
+        (stock - upper) / k,
+        stock < lower,
+        lower <= stock <= upper,
+        stock > upper,
+        plan is not None and plan.conflict > 0,
+        1,
+        first.rentals,
+        first.returns,
+        second.rentals,
+        second.returns,
+        last.rentals if valid120 else 0,
+        last.returns if valid120 else 0,
+        future[0] / k,
+        future[1] / k,
+        future[2] / k if valid120 else 0,
+        max(0, obs.safety_stock - min(future)) / k,
+        max(0, max(future) - k) / k,
+        1,
+        1,
+        valid120,
+        0,
+        int(valid120),
+        delivery / k,
+        pickup / k,
         station.in_progress,
         station.arrival_protected,
-        max(0, (eta - obs.snapshot.at).total_seconds() / 60) if eta else 0,
+        max(0, (eta - obs.snapshot.at).total_seconds() / 7200) if eta else 0,
         eta is not None,
-        *_neighbor_ratios(station, obs),
-        *(value is not None for value in recent),
+        delivery + pickup > 0 or station.in_progress or station.arrival_protected,
     )
 
 
-def center_features(center):
+def center_features(center, snapshot: NetworkSnapshot):
+    at = center.operations_at or snapshot.observation_cutoff
+    seconds = (snapshot.at - at).total_seconds()
+    loads = center.bikes_on_trucks, center.damaged_on_trucks, center.free_slots
+    if (
+        center.active_trucks is None
+        or None in loads
+        or at > snapshot.observation_cutoff
+        or not 0 <= seconds < 600
+    ):
+        return None
+    total = sum(loads)
     return (
         center.active_trucks,
-        center.bikes_on_trucks,
-        center.damaged_on_trucks,
-        center.free_slots,
+        *(v / total if total else 0 for v in loads),
+        1,
+        seconds / 600,
+        total > 0,
     )
 
 
@@ -188,7 +393,7 @@ def inactive_reason(
         return "missing_center"
     if key not in obs.forecasts or key not in obs.projections:
         return "missing_forecast"
-    if key not in obs.ranges:
+    if not valid_range(obs, key):
         return "missing_range"
     if not obs.complete_routes and (
         station.pending_delivery is None or station.pending_pickup is None
@@ -197,14 +402,42 @@ def inactive_reason(
     return None
 
 
+def _training_rows(
+    nearby, supply, stations, centers, center_index, active, recent, windows
+):
+    counts = np.where(windows.repeat(2, axis=1), recent, 0)
+    net = (counts[:, 3] - counts[:, 2]) / np.maximum(stations[:, 3], 1)
+    center_rows = np.column_stack((centers[:, :7], supply, centers[:, 7:]))
+    rows = np.zeros((len(active), len(MAIN_COLUMNS)), dtype=np.float32)
+    rows[active, :61] = np.column_stack(
+        (
+            stations[:, 2:5],
+            stations[:, 7:15],
+            stations[:, 20:36],
+            counts,
+            net,
+            windows,
+            nearby,
+            stations[:, 36:],
+        )
+    )[active]
+    rows[active, 61:] = center_rows[center_index[active]]
+    if not np.isfinite(rows).all():
+        raise ValueError("본 학습 관측에 유한하지 않은 값이 있습니다.")
+    rows.setflags(write=False)
+    return rows
+
+
 def encode_observation(
     observation: PolicyInput,
     *,
     layout: SlotLayout | None = None,
     inference: bool = False,
+    state_width: int = 56,
     holidays: Collection[date] = (),
 ) -> CityObservation:
     """모든 지점은 한 스냅샷을 사용한다. 학습 묶음에서는 날짜 합집합을 layout으로 넘긴다."""
+    state_schema(state_width)
     snapshot = observation.snapshot
     at = snapshot.at
     layout = layout or SlotLayout.union([snapshot])
@@ -223,18 +456,18 @@ def encode_observation(
     time = (
         sin(angle),
         cos(angle),
+        at.weekday() / 6,
         at.weekday() >= 5,
         at.date() in holidays,
-        1 - minutes / 1440,
-        (minutes % 120) / 120,
+        (120 - minutes % 120) / 120,
     )
     centers = np.zeros((len(index), len(CENTER_COLUMNS)), dtype=np.float32)
     ready = set()
     for center in snapshot.centers:
-        trucks = center_features(center)
-        if None in trucks:
+        trucks = center_features(center, snapshot)
+        if trucks is None:
             continue
-        centers[index[center.center_id]] = (*time, *trucks)
+        centers[index[center.center_id]] = (*trucks, *time)
         ready.add(center.center_id)
 
     n = len(layout.station_ids)
@@ -242,23 +475,53 @@ def encode_observation(
     center_index = np.full(n, -1, dtype=np.int32)
     active = np.zeros(n, dtype=np.bool_)
     at_target = np.zeros(n, dtype=np.bool_)
+    recent = np.zeros((n, len(RECENT_COLUMNS)), dtype=np.float32)
+    valid = np.zeros_like(recent, dtype=np.bool_)
+    schedule = REGIONAL_SHIFTS[observation.region]
+    operating = observation.dispatch_open
+    if operating is None:
+        operating = schedule is None or schedule.operating(at)
+    emergency = EMERGENCY_PERCENT[observation.region]
     reasons = []
     for i, key in enumerate(layout.station_ids):
         station = snapshot.by_station.get(key)
         if station is None:
             reasons.append("absent")
             continue
+        for j, value in enumerate(station.recent_counts):
+            if value is not None:
+                recent[i, j] = value
+                valid[i, j] = True
         center_index[i] = index.get(station.center_id, -1)
         reason = inactive_reason(station, observation, ready)
         reasons.append(reason)
         if reason is None:
-            stations[i] = _station_row(station, observation)
+            stations[i] = _station_row(station, observation, emergency)
             active[i] = True
             at_target[i] = station.inventory == observation.ranges[key].target
     if not np.isfinite(stations).all() or not np.isfinite(centers).all():
         raise ValueError("관측에 유한하지 않은 값이 있습니다.")
-    for array in (stations, centers, center_index, active, at_target):
+    windows = valid.reshape(n, 3, 2).all(axis=2)
+    for array in (
+        stations,
+        centers,
+        center_index,
+        active,
+        at_target,
+        recent,
+        valid,
+        windows,
+    ):
         array.setflags(write=False)
+    stats, nearby, supply = aggregate(
+        observation,
+        layout.station_ids,
+        layout.center_ids,
+        active=active,
+        dispatch_open=operating,
+        reported_centers=ready,
+        include_neighbors=state_width == 77,
+    )
     return CityObservation(
         at,
         layout,
@@ -267,5 +530,22 @@ def encode_observation(
         center_index,
         active,
         at_target,
+        operating,
+        recent,
+        valid,
+        windows,
         tuple(reasons),
+        stats,
+        _training_rows(
+            nearby,
+            supply,
+            stations,
+            centers,
+            center_index,
+            active,
+            recent,
+            windows,
+        )
+        if state_width == 77
+        else None,
     )

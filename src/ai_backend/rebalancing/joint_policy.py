@@ -31,7 +31,9 @@ class ActionSpace(StrEnum):
         """대여소 순서로 이어 붙인 5N 또는 15N개의 bool. 비활성의 0은 자리표시다."""
         mask = np.repeat(city.active[:, None], self.width, axis=1)
         if self is ActionSpace.JOINT:
-            mask[city.at_target] &= np.arange(self.width) % len(INTERVENTIONS) == 0
+            # 근무 외에는 트럭 개입 0%만 허용한다. 지급 다섯 단계는 유지한다.
+            restricted = city.at_target if city.truck_operating else city.active
+            mask[restricted] &= np.arange(self.width) % len(INTERVENTIONS) == 0
         mask[:, 0] = True
         return mask.ravel()
 

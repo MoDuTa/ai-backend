@@ -8,12 +8,23 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from .city_value import CITY_COLUMNS, CITY_TRANSFORMS
 from .engine import RewardTerms
 from .fieldops.workload import TruckWork
 from .gym_env import RebalancingEnv
-from .mileage_model import WIDTH, ActiveRows, JointModel, MileageModel, StationPolicy
-from .observations import RECENT_VALID, RECENT_VALUES
+from .mileage_model import ActiveRows, JointModel, MileageModel, StationPolicy
+from .observations import SlotLayout
 from .policy_checkpoints import CheckpointRun
+from .ppo_objective import (
+    AdvantageStats,
+    PolicyEpoch,
+    check_support,
+    exact_kl,
+    normalize_advantages,
+    normalized_entropy,
+    summarize_kl,
+    surrogate,
+)
 from .training_device import resolve_device
 
 
@@ -26,6 +37,8 @@ class PPOSettings:
     gamma: float = 0.99
     gae_lambda: float = 0.95
     clip: float = 0.2
+    entropy_coef: float = 0.0
+    target_kl: float | None = None
 
     def __post_init__(self):
         for size in (self.rollout_steps, self.batch_size, self.epochs):
@@ -37,6 +50,12 @@ class PPOSettings:
             0 <= self.gamma <= 1 and 0 <= self.gae_lambda <= 1 and 0 < self.clip < 1
         ):
             raise ValueError("할인율·GAE 계수·확률비 제한 범위를 확인하세요.")
+        if not isfinite(self.entropy_coef) or self.entropy_coef < 0:
+            raise ValueError("엔트로피 계수는 0 이상의 유한한 값이어야 합니다.")
+        if self.target_kl is not None and (
+            not isfinite(self.target_kl) or self.target_kl <= 0
+        ):
+            raise ValueError("KL 제한은 유한한 양수여야 합니다.")
         if not isfinite(self.learning_rate) or self.learning_rate <= 0:
             raise ValueError("학습률은 유한한 양수여야 합니다.")
 
@@ -53,13 +72,27 @@ class Update:
     joint_log_ratio_min: float
     joint_log_ratio_max: float
     truck_work: TruckWork
+    forced_actions: int
+    effective_clip_fraction: float
+    entropy: float | None
+    advantages: AdvantageStats
+    policy_epochs: tuple[PolicyEpoch, ...]
+    terminated: int
+    truncated: int
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Step:
     rows: ActiveRows
     actions: Tensor
     old_log_probs: Tensor
+    old_distribution: Tensor  # 전체 로그 확률. 허용되지 않는 열만 -inf.
+    layout: SlotLayout
+    active_slots: np.ndarray
+    normalization: Tensor
+    truck_operating: bool
+    terminated: bool
+    truncated: bool
     value: float
     reward: float
     # None이면 같은 날이 이어진다. 종료 시 0, 조기 중단 시 마지막 관측의 가치다.
@@ -68,26 +101,48 @@ class _Step:
     truck_work: TruckWork
 
 
+def _normalization(model: StationPolicy) -> Tensor:
+    # 학습 중 고정해야 하는 변환 통계만 복사한다. 갱신되는 가중치는 포함하지 않는다.
+    return torch.cat(
+        [
+            b.reshape(-1).view(torch.uint8)
+            for b in model.normalization_buffers().values()
+        ]
+    )
+
+
 @torch.no_grad()
 def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
     """지급 없는 학습일만 한 번 돌며 통계를 고정한다. 비활성 슬롯과 평가일은 제외한다."""
-    sums = np.zeros(WIDTH, dtype=np.float64)
+    sums = np.zeros(model.width, dtype=np.float64)
     squares = np.zeros_like(sums)
-    count = np.zeros(WIDTH, dtype=np.int64)
+    count = np.zeros(model.width, dtype=np.int64)
     steps = 0
+    city_sums = np.zeros(len(CITY_COLUMNS), dtype=np.float64)
+    city_squares = np.zeros_like(city_sums)
+    city_count = np.zeros(len(CITY_COLUMNS), dtype=np.int64)
     reward_squares = 0.0
     zeros = np.zeros(len(env.layout.station_ids), dtype=np.int64)
     for i, day in enumerate(env.days):
         obs, _ = env.reset(seed=seed + i, options={"day": day})
         while True:
-            x = obs[env.current.active].astype(np.float64)
-            count += len(x)
-            # 결측 대체값은 합계에서 0이며, 해당 방향의 표본 수에서도 뺀다.
-            count[RECENT_VALUES] -= len(x) - x[:, RECENT_VALID].sum(
-                axis=0, dtype=np.int64
-            )
+            features = torch.from_numpy(obs[env.current.active]).to(model.mean.device)
+            values, valid = model.transform(features)
+            count += valid.sum(dim=0).cpu().numpy()
+            x = values.masked_fill(~valid, 0.0).cpu().numpy().astype(np.float64)
             sums += x.sum(axis=0)
             squares += np.square(x).sum(axis=0)
+            # 도시의 통계 표본 수는 대여소 수가 아니라 결정 시각 수다.
+            stats = env.current.city_stats
+            valid_city = (
+                model.city_valid(torch.tensor(stats, device=model.mean.device))
+                .cpu()
+                .numpy()
+            )
+            values_city = np.where(valid_city, stats, 0).astype(np.float64)
+            city_count += valid_city
+            city_sums += values_city
+            city_squares += np.square(values_city)
             obs, reward, done, truncated, _ = env.step(zeros)
             reward_squares += reward**2
             steps += 1
@@ -95,13 +150,38 @@ def _calibrate(env: RebalancingEnv, model: StationPolicy, seed: int) -> None:
                 break
     if not count[0]:
         raise ValueError("학습일에 정책을 적용할 수 있는 지점이 없습니다.")
-    denominator = np.maximum(count, 1)
-    mean = sums / denominator
-    std = np.sqrt(np.maximum(squares / denominator - mean**2, 0))
-    mean[RECENT_VALID] = 0
-    std[RECENT_VALID] = 1
-    model.mean.copy_(torch.from_numpy(mean))
-    model.scale.copy_(torch.from_numpy(np.where(std < 1e-6, 1, std)))
+
+    def freeze(
+        total, square, counts, transforms, mean_buffer, scale_buffer, count_buffer
+    ):
+        denominator = np.maximum(counts, 1)
+        mean = total / denominator
+        std = np.sqrt(np.maximum(square / denominator - mean**2, 0))
+        raw = np.array([t == "raw" for t in transforms])
+        mean[raw] = 0
+        std[raw] = 1
+        count_buffer.copy_(torch.from_numpy(counts))
+        mean_buffer.copy_(torch.from_numpy(mean))
+        scale_buffer.copy_(torch.from_numpy(np.where(std < 1e-6, 1, std)))
+
+    freeze(
+        sums,
+        squares,
+        count,
+        model.transforms,
+        model.mean,
+        model.scale,
+        model.valid_count,
+    )
+    freeze(
+        city_sums,
+        city_squares,
+        city_count,
+        CITY_TRANSFORMS,
+        model.city_mean,
+        model.city_scale,
+        model.city_count,
+    )
     model.reward_scale.fill_(max(1.0, sqrt(reward_squares / steps)))
 
 
@@ -113,10 +193,14 @@ def _collect(
     prefix: list[np.ndarray] | None = None,
 ) -> _Step:
     city = env.current
+    if city.layout != model.layout:
+        raise ValueError("수집 환경과 정책의 대여소·센터 배치가 다릅니다.")
     rows = model.active_rows(city)
+    slots = np.flatnonzero(city.active)
     vector = np.zeros(len(city.active), dtype=np.int64)
     if len(rows.features):
         logs = model.log_probs(rows)
+        check_support(logs, rows.allowed)
         # 환경과 추첨·셔플 난수는 CPU에서 유지해 장치 전환 후에도 같은 난수 상태를 복원한다.
         sampled = torch.multinomial(logs.exp().cpu(), 1, generator=rng).squeeze(1)
         vector[city.active] = sampled.numpy()
@@ -125,8 +209,9 @@ def _collect(
     else:
         actions = rows.centers.new_empty(0)
         chosen = rows.features.new_empty(0)
-    value = model.value(rows.features, rows.centers).item()
-    obs, reward, done, truncated, info = env.step(vector)
+        logs = rows.features.new_empty((0, model.space.width))
+    value = model.value(rows).item()
+    _, reward, done, truncated, info = env.step(vector)
     if info["blocked_actions"]:
         raise RuntimeError("모델이 허용되지 않은 행동을 선택했습니다.")
     if prefix is not None:
@@ -136,34 +221,42 @@ def _collect(
             prefix.append(vector.astype(np.uint8))
     boundary = 0.0 if done else None
     if truncated:
-        # 조기 중단 직후 환경은 초기화를 요구한다. 반환된 관측에서 운영 행만 읽는다.
-        active = obs[:, 0] == 1
-        # 같은 날짜 안에서는 담당 센터가 고정된다. 다음 관측의 활성 지점만 남긴다.
-        boundary = model.value(
-            torch.from_numpy(obs[active]).to(rows.features.device),
-            rows.centers.new_tensor(city.center_index[active]),
-        ).item()
+        # 다음 시각의 센터 연결과 도시 통계까지 함께 복원한다.
+        boundary = model.value(model.active_rows(env.truncated_city)).item()
     return _Step(
-        rows,
-        actions,
-        chosen,
-        value,
-        reward / model.reward_scale.item(),
-        boundary,
-        RewardTerms(**info["seoul"]),
-        TruckWork(**info["truck_work"]),
+        rows=rows,
+        actions=actions,
+        old_log_probs=chosen,
+        old_distribution=logs,
+        layout=city.layout,
+        active_slots=slots,
+        normalization=_normalization(model),
+        truck_operating=city.truck_operating,
+        terminated=done,
+        truncated=truncated,
+        value=value,
+        reward=reward / model.reward_scale.item(),
+        boundary_value=boundary,
+        terms=RewardTerms(**info["seoul"]),
+        truck_work=TruckWork(**info["truck_work"]),
     )
 
 
 def _advantages(
-    steps: list[_Step], next_value: float, settings: PPOSettings
-) -> tuple[Tensor, Tensor]:
+    steps: list[_Step], next_value: float, settings: PPOSettings, valid: Tensor
+) -> tuple[Tensor, Tensor, AdvantageStats]:
     """할인 보상에는 중단 시점의 잔여 가치를 반영하되 다음 날의 이점은 넘기지 않는다."""
     values = torch.tensor([s.value for s in steps], dtype=torch.float32)
     advantages = torch.empty_like(values)
     running = 0.0
     for i in reversed(range(len(steps))):
         step = steps[i]
+        if (
+            (step.terminated and step.truncated)
+            or (step.terminated and step.boundary_value != 0)
+            or (step.terminated or step.truncated) != (step.boundary_value is not None)
+        ):
+            raise ValueError("종료·중단 상태와 잔여 가치가 일치하지 않습니다.")
         if step.boundary_value is not None:
             running, next_value = 0.0, step.boundary_value
         delta = step.reward + settings.gamma * next_value - step.value
@@ -171,21 +264,57 @@ def _advantages(
         advantages[i] = running
         next_value = step.value
     targets = values + advantages
-    active = torch.tensor([bool(len(s.actions)) for s in steps])
-    valid = advantages[active]
-    if len(valid) > 1 and valid.std(unbiased=False) > 1e-8:
-        advantages = (advantages - valid.mean()) / valid.std(unbiased=False)
-    return advantages, targets
+    if not torch.isfinite(targets).all() or not torch.isfinite(advantages).all():
+        raise FloatingPointError("GAE 또는 도시 가치 목표가 유한하지 않습니다.")
+    normalized, stats = normalize_advantages(advantages, valid)
+    return normalized, targets, stats
 
 
-def _surrogate(log_ratio: Tensor, advantage: Tensor, clip: float) -> tuple[Tensor, int]:
-    # 서울 전역의 확률을 곱하지 않는다. 시각별로 활성 지점의 PPO 손실을 평균한다.
-    ratios = log_ratio.exp()
-    if not torch.isfinite(ratios).all():
-        raise FloatingPointError("지점별 행동 확률비가 유한하지 않습니다.")
-    bounded = ratios.clamp(1 - clip, 1 + clip)
-    loss = -torch.minimum(ratios * advantage, bounded * advantage).mean()
-    return loss, int((ratios != bounded).sum())
+def _selection_masks(model: StationPolicy, steps: list[_Step]) -> list[Tensor]:
+    """수집한 순서와 허용 분포를 확인한 뒤 Actor 계산 대상만 고른다."""
+    stats = _normalization(model)
+    masks = []
+    for step in steps:
+        rows, slots = step.rows, step.active_slots
+        if (
+            model.layout != step.layout
+            or len(slots) != len(rows.features)
+            or len(slots) != len(rows.centers)
+            or len(slots) != len(step.actions)
+            or (
+                len(slots)
+                and (slots[0] < 0 or slots[-1] >= len(model.layout.station_ids))
+            )
+            or (np.diff(slots) <= 0).any()
+            or rows.allowed.shape != (len(slots), model.space.width)
+        ):
+            raise ValueError("수집 시점의 활성 대여소 행과 행동이 일치하지 않습니다.")
+        if not torch.equal(stats, step.normalization):
+            raise ValueError("수집 후 정규화 통계가 변경되었습니다.")
+        check_support(step.old_distribution, rows.allowed)
+        chosen = step.old_distribution.gather(1, step.actions[:, None]).squeeze(1)
+        if not torch.isfinite(chosen).all() or not torch.equal(
+            chosen, step.old_log_probs
+        ):
+            raise ValueError("수집 행동과 이전 로그 확률이 일치하지 않습니다.")
+        masks.append(rows.allowed.sum(dim=1) > 1)
+    return masks
+
+
+@torch.no_grad()
+def _policy_epoch(
+    model: StationPolicy, steps: list[_Step], masks: list[Tensor], indices: list[int]
+) -> PolicyEpoch:
+    divergences, centers, operating = [], [], []
+    for i in indices:
+        step, mask = steps[i], masks[i]
+        logs = model.log_probs(step.rows)
+        divergences.append(
+            exact_kl(step.old_distribution, logs, step.rows.allowed)[mask]
+        )
+        centers.append(step.rows.centers[mask])
+        operating.append(step.truck_operating)
+    return summarize_kl(divergences, centers, operating, model.layout.center_ids)
 
 
 def _update(
@@ -196,61 +325,87 @@ def _update(
     settings: PPOSettings,
     rng: torch.Generator,
 ) -> Update:
-    advantages, targets = _advantages(steps, next_value, settings)
+    masks = _selection_masks(model, steps)
+    sizes = [int(mask.sum()) for mask in masks]
+    indices = [i for i, size in enumerate(sizes) if size]
+    advantages, targets, stats = _advantages(
+        steps, next_value, settings, torch.tensor(sizes) > 0
+    )
     advantages = advantages.to(model.mean.device)
     targets = targets.to(model.mean.device)
-    policy_losses, value_losses, joint = [], [], []
-    clipped = 0
+    policy_losses, value_losses, joint, entropies = [], [], [], []
+    epochs = []
+    update_actor = bool(indices)
+    clipped = limited = 0
     counts = torch.bincount(
         torch.cat([s.actions for s in steps]), minlength=model.space.width
     )
     for _ in range(settings.epochs):
         order = torch.randperm(len(steps), generator=rng).tolist()
         for start in range(0, len(order), settings.batch_size):
-            # 지점 대신 결정 시각을 섞어 각 센터의 동시 관측을 온전히 보존한다.
-            actor, critic = [], []
+            # 센터 문맥과 도시 가치는 강제 선택 행도 사용한다. 행동 비교 직전에만 거른다.
+            actor, critic, entropy = [], [], []
             for i in order[start : start + settings.batch_size]:
                 step = steps[i]
-                critic.append(
-                    (
-                        model.value(step.rows.features, step.rows.centers) - targets[i]
-                    ).square()
-                )
-                if not len(step.actions):
+                critic.append((model.value(step.rows) - targets[i]).square())
+                if not update_actor or not sizes[i]:
                     continue
                 logs = model.log_probs(step.rows)
+                mask = masks[i]
                 chosen = logs.gather(1, step.actions[:, None]).squeeze(1)
-                delta = chosen - step.old_log_probs
-                term, blocked = _surrogate(delta, advantages[i], settings.clip)
-                actor.append(term)
-                clipped += blocked
+                delta = (chosen - step.old_log_probs)[mask]
+                term = surrogate(delta, advantages[i], settings.clip)
+                actor.append(term.loss)
+                entropy.append(
+                    normalized_entropy(logs[mask], step.rows.allowed[mask]).mean()
+                )
+                clipped += term.outside
+                limited += term.limited
                 joint.append(delta.detach().double().sum().item())
-            value_loss = torch.stack(critic).mean()
-            policy_loss = (
-                torch.stack(actor).mean() if actor else value_loss.new_zeros(())
-            )
-            loss = policy_loss + 0.5 * value_loss
+            critic_values = torch.stack(critic)
+            value_loss = critic_values.mean()
+            loss = 0.5 * value_loss
+            if actor:
+                actor_values, entropy_values = torch.stack(actor), torch.stack(entropy)
+                policy_loss = actor_values.mean()
+                exploration = entropy_values.mean()
+                loss = loss + policy_loss - settings.entropy_coef * exploration
+                policy_losses.extend(actor_values.detach().tolist())
+                entropies.extend(entropy_values.detach().tolist())
+            value_losses.extend(critic_values.detach().tolist())
             if not torch.isfinite(loss):
                 raise FloatingPointError("모델 손실이 유한하지 않습니다.")
+            # Actor를 건너뛴 묶음에서 Adam의 이전 모멘텀도 적용되지 않게 한다.
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(
                 model.parameters(), 0.5, error_if_nonfinite=True
             )
             optimizer.step()
-            if actor:
-                policy_losses.append(policy_loss.item())
-            value_losses.append(value_loss.item())
+        if update_actor:
+            epoch = _policy_epoch(model, steps, masks, indices)
+            epochs.append(epoch)
+            if settings.target_kl is not None and epoch.mean > settings.target_kl:
+                update_actor = False
+
+    comparisons = max(1, sum(sizes) * len(epochs))
     return Update(
-        len(steps),
-        tuple(counts.tolist()),
-        RewardTerms.total(s.terms for s in steps),
-        float(np.mean(policy_losses)) if policy_losses else 0.0,
-        float(np.mean(value_losses)),
-        clipped / max(1, int(counts.sum()) * settings.epochs),
-        min(joint, default=0.0),
-        max(joint, default=0.0),
-        TruckWork.total(s.truck_work for s in steps),
+        steps=len(steps),
+        actions=tuple(counts.tolist()),
+        seoul=RewardTerms.total(s.terms for s in steps),
+        policy_loss=float(np.mean(policy_losses)) if policy_losses else 0.0,
+        value_loss=float(np.mean(value_losses)),
+        clip_fraction=clipped / comparisons,
+        joint_log_ratio_min=min(joint, default=0.0),
+        joint_log_ratio_max=max(joint, default=0.0),
+        truck_work=TruckWork.total(s.truck_work for s in steps),
+        forced_actions=int(counts.sum()) - sum(sizes),
+        effective_clip_fraction=limited / comparisons,
+        entropy=float(np.mean(entropies)) if entropies else None,
+        advantages=stats,
+        policy_epochs=tuple(epochs),
+        terminated=sum(s.terminated for s in steps),
+        truncated=sum(s.truncated for s in steps),
     )
 
 
@@ -309,7 +464,9 @@ def _train[T: StationPolicy](
     rng = torch.Generator().manual_seed(seed)
     with torch.random.fork_rng(devices=[]):
         torch.random.default_generator.manual_seed(seed)
-        model = model_type(env.layout, env.holidays).to(device)
+        model = model_type(env.layout, env.holidays, state_width=env.state_width).to(
+            device
+        )
     optimizer = torch.optim.Adam(model.parameters(), lr=settings.learning_rate)
     reports: list[Update] = []
     prefix = [] if checkpoint else None
@@ -326,11 +483,16 @@ def _train[T: StationPolicy](
                         "actions": tuple(row["actions"]),
                         "seoul": RewardTerms(**row["seoul"]),
                         "truck_work": TruckWork(**row["truck_work"]),
+                        "advantages": AdvantageStats(**row["advantages"]),
+                        "policy_epochs": tuple(
+                            PolicyEpoch(**e) for e in row["policy_epochs"]
+                        ),
                     }
                 )
             )
     else:
         _calibrate(env, model, seed)
+        model.check_training_coverage()
         env.reset(seed=seed)
     remaining = steps - sum(report.steps for report in reports)
     has_actions = any(sum(row.actions) for row in reports)
@@ -347,7 +509,7 @@ def _train[T: StationPolicy](
         if next_value is None:
             with torch.no_grad():
                 current = model.active_rows(env.current)
-                next_value = model.value(current.features, current.centers).item()
+                next_value = model.value(current).item()
         report = _update(model, optimizer, samples, next_value, settings, rng)
         reports.append(report)
         # 타슈의 자정 직후처럼 직전 실적이 부족하면 첫 행동이 나올 때까지 저장을 미룬다.

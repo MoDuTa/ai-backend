@@ -6,7 +6,13 @@ from datetime import datetime
 from math import isfinite
 
 from ..contracts import NetworkSnapshot, StationAction
-from .citizens import CitizenChoice, CitizenResponse, Opportunity, ReturnOption
+from .citizens import (
+    CitizenChoice,
+    CitizenResponse,
+    Opportunity,
+    RentalWalk,
+    ReturnOption,
+)
 from .events import EventKind, EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .network import Interval
 
@@ -59,6 +65,8 @@ class _RedirectedReturn(Trip):
 
     choice: CitizenChoice
     post_walk_m: float
+    # 재탐색 직전 실패한 원요청의 귀속 지점과 관측 여부도 자정을 넘어 보존한다.
+    retry_context: tuple[str, bool] | None
 
 
 class Fleet:
@@ -71,6 +79,7 @@ class Fleet:
         alternatives: Mapping[str, Iterable[ReturnOption]],
         response: CitizenResponse,
         offer_options: Mapping[str, Iterable[ReturnOption]] | None,
+        rentals: tuple[RentalWalk, ...] = (),
     ) -> None:
         self.queue = queue
         self.external = frozenset(external)
@@ -115,6 +124,11 @@ class Fleet:
                     or not trip.start <= move.at < snapshot.at
                     or move.alternative.station_no != trip.destination
                     or move.at + move.alternative.delay != trip.end
+                    or move.retry != (trip.retry_context is not None)
+                    or (
+                        trip.retry_context is not None
+                        and trip.retry_context[0] not in snapshot.by_station
+                    )
                     or not isfinite(trip.post_walk_m)
                     or trip.post_walk_m < 0
                 ):
@@ -122,6 +136,18 @@ class Fleet:
                         "이월 운행과 반납지 변경 기록이 일치하지 않습니다."
                     )
             self._ride(trip)
+
+        for walk in rentals:
+            trip = walk.trip
+            if trip.trip_id in ids:
+                raise ValueError(f"이월 대여 예약 ID 중복: {trip.trip_id}")
+            ids.add(trip.trip_id)
+            if isinstance(trip, _RedirectedReturn):
+                raise TypeError("이월 대여 예약에 반납 운행이 있습니다.")
+            walk.validate(snapshot, self.external)
+            # 이미 수락한 대안이다. 다시 제안하거나 지연 시간을 두 번 더하지 않는다.
+            self.pending[trip.trip_id] = walk.choice
+            queue.schedule_rental(trip)
 
         # 외부 출발은 반납 시각에 처음 서울 재고에 들어온다. 서울 출발은 대여 시각에 이탈한다.
         departures = []
@@ -197,7 +223,13 @@ class Fleet:
         # 직접 연결이 없으면 실제 두 이동 구간을 거꾸로 따라가는 거리로 근사한다.
         return retry.alternative.meters + offer.alternative.meters
 
-    def _redirect(self, trip: Trip, choice: CitizenChoice) -> None:
+    def _redirect(
+        self,
+        trip: Trip,
+        choice: CitizenChoice,
+        *,
+        retry_context: tuple[str, bool] | None = None,
+    ) -> None:
         """원래 사건은 소비하고 같은 ID로 도착 후의 사건만 한 번 예약한다."""
         option = choice.alternative
         if choice.kind is EventKind.RENTAL:
@@ -222,6 +254,7 @@ class Fleet:
                     destination=option.station_no,
                     requested_at=trip.requested_at,
                     choice=choice,
+                    retry_context=retry_context,
                     post_walk_m=self._walk_after_retry(trip.choice, choice)
                     if isinstance(trip, _RedirectedReturn)
                     else option.meters,
@@ -236,6 +269,8 @@ class Fleet:
         actions: Mapping[str, StationAction],
         choices: list[CitizenChoice],
         opportunities: list[Opportunity],
+        *,
+        closing: bool = False,
     ) -> EventResult | None:
         before = self._moving_net() + interval.truck_change
         arrival = None
@@ -249,7 +284,7 @@ class Fleet:
                 and arrival is None
             ):
                 self.incoming += 1
-            if arrival is None:
+            if arrival is None and not closing:
                 choice = self.response.choose(
                     event,
                     kind,
@@ -297,7 +332,17 @@ class Fleet:
                 )
                 if retry is not None:
                     choices.append(retry)
-                    self._redirect(event, retry)
+                    origin = (
+                        arrival.original if arrival is not None else result.station_no
+                    )
+                    self._redirect(
+                        event,
+                        retry,
+                        retry_context=(
+                            origin,
+                            result.outcome is not Outcome.UNKNOWN_INVENTORY,
+                        ),
+                    )
                 elif kind is EventKind.RETURN:
                     self.held[event.trip_id] = event
             elif kind is EventKind.RENTAL:

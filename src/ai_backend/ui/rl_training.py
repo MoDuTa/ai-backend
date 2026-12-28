@@ -192,6 +192,7 @@ def _train(drive, request, report, stop, store):
     )
     from ai_backend.rebalancing.policy_checkpoints import CheckpointRun, _code_hash
     from ai_backend.rebalancing.training_device import device_label, resolve_device
+    from ai_backend.rebalancing.version import state_width_for
 
     region = get_region(request.region)
     inputs = region.inputs()
@@ -318,6 +319,7 @@ def _train(drive, request, report, stop, store):
             layout,
             build,
             space=ActionSpace(request.policy),
+            state_width=state_width_for(request.purpose),
             experiment=request.experiment,
         ) as env:
             train(

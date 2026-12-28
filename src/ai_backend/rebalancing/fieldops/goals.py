@@ -101,6 +101,7 @@ def normal_need(
     *,
     pending_delivery: int,
     pending_pickup: int,
+    emergency_percent: int = 250,
 ) -> Need:
     stock = station.inventory
     if not station.operating or station.capacity == 0:
@@ -109,10 +110,20 @@ def normal_need(
         return Need("unknown_inventory")
     if bounds is None or bounds.maximum > station.capacity:
         return Need("missing_range")
-    if stock == 0 or emergency_pickup(station, percent=100):
-        # 고갈·포화는 명시적 0%도 무시하고 적정 재고까지 요청한다.
-        source = "emergency"
-    elif goal is not None and goal.valid_for(at, station.capacity):
+    urgent = stock == 0 or emergency_pickup(station, percent=emergency_percent)
+    valid = goal is not None and goal.valid_for(at, station.capacity)
+    if urgent:
+        # 긴급 우선순위와 작업량은 별개다. 유효한 같은 방향 목표만 우선한다.
+        expected = Direction.DELIVERY if stock == 0 else Direction.PICKUP
+        target = bounds.target
+        if valid and goal.direction is not Direction.NONE:
+            if goal.direction is not expected:
+                # 목표 발행 뒤 재고 반전. 기존 지시를 반대 방향 주문으로 바꾸지 않는다.
+                return Need("opposite_emergency")
+            assert goal.target is not None
+            target = goal.target
+        return Need("emergency", max(0, target - stock), max(0, stock - target))
+    if valid:
         if goal.direction is Direction.NONE:
             return Need("policy_none")
         assert goal.target is not None

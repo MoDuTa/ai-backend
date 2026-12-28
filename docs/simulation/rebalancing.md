@@ -695,7 +695,7 @@ CLI는 A~C를 실행합니다. [비교 함수](../../src/ai_backend/rebalancing/
 uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.p68 "검증ID1" "검증ID2"
 ```
 
-실패율·포기율·추가 시간·P·km의 범위와 표준편차를 검토한 뒤, 학습 정책 결과를 열기 전에 아래 형식의 로컬 JSON을 작성합니다. 숫자는 형식 예시입니다. 누수·금지 행동·지급 무결성은 별도 검증 근거가 있을 때만 해당 값을 true로 바꿉니다.
+실패율·포기율·추가 시간·P·km의 범위와 표준편차를 검토한 뒤, 학습 정책 결과를 열기 전에 아래 형식의 로컬 JSON을 작성합니다. 숫자는 형식 예시입니다. 기준선과 허용치는 한 번 등록하고 후보별 확인 결과는 별도 파일로 관리합니다.
 
 ```json
 {
@@ -707,12 +707,39 @@ uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.p68 "검�
     "max_points_per_day": 30000, "max_km_per_day": 200,
     "rental_reduction": 0.05, "tolerance_pp": 0.1,
     "cost_growth": 0.1, "cost_reduction": 0.1
-  },
-  "checks": {"no_leakage": false, "legal_actions": false, "payment_integrity": false}
+  }
 }
 ```
 
 기존 `ai_backend.rebalancing.experiments` 명령에 `--p68 data/p68.json`을 추가합니다. 비교 전에 D 보고서 체크섬·모델·코드·실험 조건·시험 경계를 확인합니다. `p68_registration`에 측정값과 기준을 남기고 해당 검증에서 이어지는 최종 시험은 같은 판정표를 사용합니다. 이전에 다른 실행 결과를 열어 봤는지는 자동으로 확인할 수 없습니다.
+
+**후보별 무결성 근거**는 아래 형식으로 작성합니다. 검증에서는 `--p68 data/p68.json --p68-checks data/checks-validation.json`을 사용합니다. 아래는 F 한 건의 형식 예시입니다. 실제 검사가 끝난 후보만 넣고, `reference`에는 팀에서 확인할 수 있는 검사 기록 ID를 적습니다. 프로그램은 입력 범위와 판본을 대조합니다. 외부 기록의 내용과 참·거짓 판단은 검증자가 확인합니다.
+
+```json
+{
+  "phase": "validation",
+  "validation_id": null,
+  "dates": ["2025-07-02"],
+  "citizen_seeds": [101, 202],
+  "purpose": "main",
+  "monthly_budget": 900000,
+  "model": "모델 C 식별자",
+  "code_sha256": "D 기준선의 코드 해시",
+  "candidates": {
+    "F": {
+      "reference": "검사기록-F-01",
+      "policies": {
+        "42": {"run_id": "F 실행 ID", "steps": 50400, "policy_sha256": "policy.pt의 SHA-256"}
+      },
+      "checks": {"no_leakage": true, "legal_actions": true, "payment_integrity": true}
+    }
+  }
+}
+```
+
+- 날짜와 시민 시드는 오름차순으로 전체를 적습니다. 모델과 코드 값은 D 기준선의 `conditions`를 따릅니다. `policies`에는 학습 시드별로 체크포인트의 `run_id`, `steps`, `sha256["policy.pt"]`를 넣습니다. G는 E 가중치를 사용하지만 5분 배차를 따로 검증해야 합니다.
+- 누수 없음·행동 허용·지급 무결성 중 하나라도 검사에 실패하면 해당 값을 `false`로 씁니다. 확인하지 못한 후보는 제외합니다. 후보나 근거 파일이 없으면 해당 판정은 보류합니다. 구판 등록 파일의 공통 `checks`는 통과 근거로 쓰지 않습니다. 판정 결과와 근거는 새 실행의 `summary.json`에서 `p68`과 `p68_checks`로 확인합니다.
+- 최종 시험은 `ai_backend.rebalancing.evaluation.holdout`에 `--p68-checks data/checks-final.json`을 추가합니다. `phase`는 `final`, `validation_id`는 `--validation`에 준 검증 실행 ID, `dates`는 예약한 시험일로 지정합니다. 최종 시험용 사전 검사 근거만 넣습니다. 검증용 확인 결과는 승계하지 않습니다. 입력 형식이나 실행 범위가 틀리면 시험 개봉 전에 중단합니다. 검증 이후 코드가 바뀌면 같은 코드로 기준선과 검증 기록부터 다시 준비합니다.
 
 - 기준 미등록, 공통 표본 수·비율, 센터 근거, 재고 확보율 또는 정책 적용률 부족 시 `p68` 판정을 보류합니다. 0인 기준값에서 상대 감소를 주장하지 않습니다.
 - 공통 조건은 사전 검사 통과, 예측 준비, 운행당 추가 시간 증가·센터 악화·일별 P와 km 제한 준수, 반납 실패율 악화 허용치 준수와 포기율 비증가입니다.
@@ -748,9 +775,7 @@ uv run --locked --group rl python -m ai_backend.rebalancing.evaluation.p68 "검�
 
 #### 정책 입력과 저장 판본
 
-환경 개편 10의 입력은 대여소 32열과 센터·시간 10열로 구성한다. 대여소 마지막 6열은 10분 대여·반납, 30분 대여·반납, 60분 대여·반납 순의 유효성이다. 해당 방향의 모든 칸이 있어야 1이다. 한 방향만 수신한 경우에도 그 값을 유지하도록 방향을 나눴다. 최근 실적이 전부 비어도 다른 조건이 충족되면 정책을 선택한다. 재고 미확인, 미운영, 필수 예측·기준·센터·작업 정보 부족은 계속 보류한다.
-
-E·F 모두 결측값은 유효한 학습 표본으로 계산한 표준화 후 0으로 두며 유효성은 0 또는 1 그대로 전달한다. 유효 표본이 전혀 없는 열의 평균과 척도는 0과 1이다. 관측·정규화 판본은 각각 `station-center-v3`와 `training-calibration-v3`다. 월 잔액을 노출하지 않으며 기존 38·44열 정책은 다시 학습해야 한다.
+개발 실행(`development`)은 56열, 본 실험(`main`)은 77열을 사용합니다. 56열에서는 최근 실적과 이웃 정보를 정책 입력에 합치지 않습니다. 77열에서는 10·30·60분 실적과 유효성, 이웃 및 센터 수급 정보를 포함합니다. 대여·반납 중 한 방향이라도 빠진 시간 구간은 양쪽 모두 결측으로 처리합니다. 관측과 정규화 판본이 다른 체크포인트는 이어 학습할 수 없습니다. [판본별 호환 조건](../operations/model-versions.md#본-학습용-77열과-양방향-이웃)을 확인하세요.
 
 ### 관측 마감과 정책 적용
 
@@ -974,7 +999,8 @@ from ai_backend.rebalancing.engine import MileageLimits, MileageState
 limits = MileageLimits(city_monthly=900_000)
 engine = day.engine(policy=Example(), response=CitizenResponse(seed=42),
                     mileage_limits=limits, mileage_seed=42)
-report = run_day(engine, mock=False)
+# 다음 날로 넘길 운행을 자정 이후 정산에서 미리 처리하지 않습니다.
+report = run_day(engine, mock=False, terminal=False)
 print(report["mileage"])
 
 # 개별 이용 이력은 로컬에만 보관합니다. 실행별로 새 경로를 사용합니다.
@@ -984,17 +1010,22 @@ with path.open("x", encoding="utf-8") as file:
 opening = MileageState.from_dict(json.loads(path.read_text(encoding="utf-8")))
 ```
 
-**자정 인계** · 다음 날의 입력을 만들 때 같은 실행에서 마감한 운행을 넘깁니다. 아래 예시는 다음 날 초기 재고와 차량 상태를 별도로 준비한 경우입니다.
+**자정 인계** · 다음 날의 입력을 만들 때 같은 실행에서 자정에 이동 중인 운행을 넘깁니다. 마지막 날에만 기본값 `terminal=True`로 정산합니다. 아래 예시는 다음 날 초기 재고와 차량 상태를 별도로 준비한 경우입니다.
 
 ```python
 from dataclasses import replace
 
 next_day = replace(next_day, carry_in=tuple(engine.in_transit.values()))
 resumed = next_day.engine(policy=Example(), response=CitizenResponse(seed=42),
-                          mileage_limits=limits, mileage_seed=42, mileage_opening=opening)
+                          mileage_limits=limits, mileage_seed=42, mileage_opening=opening,
+                          walk_opening=engine.walk_opening)
 ```
 
-우회·재탐색 중인 반납 예약에는 수락한 선택과 반납 후 보행 거리가 포함됩니다. 예약을 기본 운행 열로 다시 만들면 이 정보가 사라집니다. 이 예시는 같은 프로세스에서 넘기는 방법입니다. 원장 JSON만 저장한 경우에는 같은 입력과 시드로 전날을 다시 실행해 예약을 복구하세요.
+대여소로 걷는 시민의 우회·무료 재탐색 예약은 `engine.walk_opening`에 포함됩니다. 예를 들어 23:59에 우회를 수락해 75초 뒤 도착하면 다음 날 00:00:15에 재고를 확인합니다. 자전거는 미리 확보하지 않습니다. 원래 요청 시각과 주행 시간, 이미 수락한 선택과 재탐색 전 실패 정보를 복원하므로 같은 요청에 다시 제안하지 않습니다. 같은 이용 ID를 다음 날 대여 목록이나 `carry_in`에 중복해서 넣지 마세요. 이용자 매핑을 직접 지정했다면 이월 예약의 이용 ID도 포함하세요. 최종일 정산에서는 대여 전 이동을 미결로 집계하고 새 대여를 시작하지 않습니다.
+
+이미 반납한 뒤 걷는 시민은 이동 중 자전거 목록에서 빠집니다. `walk_opening`은 원요청 지점·보행 종료 시각·재탐색 여부를 인계해 다음 구간에 남은 시간만 반영합니다. 이월 시각은 다음 엔진의 시작 시각과 같아야 합니다. 최종일의 학습 진행 화면은 정산 이후 원장의 현재 월 잔액을 표시합니다. 월말에는 다음 달 잔액일 수 있습니다.
+
+우회·재탐색 중인 반납 예약에는 수락한 선택, 반납 후 보행 거리, 재탐색 전 원요청 지점과 관측 여부가 포함됩니다. 예약을 기본 운행 열로 다시 만들면 이 정보가 사라집니다. 이 예시는 같은 프로세스에서 넘기는 방법입니다. 원장 JSON만 저장한 경우에는 같은 입력과 시드로 전날을 다시 실행해 예약과 잔여 보행을 복구하세요.
 
 **원장 형식 전환** · 대여 시 즉시 지급하던 형식 1과 반납 후 심사하는 형식 2는 서로 변환하거나 이어서 읽을 수 없습니다. 전환 전 코드와 원장, 입력 및 시드를 별도로 보존하세요. 형식 2로 전환할 때는 월 누계와 이월 운행을 재현할 수 있는 시작점부터 다시 실행합니다. 이전 코드로 복귀할 때는 보관한 형식 1 원장에서 시작해 전환 이후 날짜를 다시 실행합니다. 버전 번호만 바꾸거나 두 형식의 누계를 합치지 마세요.
 

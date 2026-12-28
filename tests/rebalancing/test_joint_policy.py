@@ -88,61 +88,135 @@ def test_columns_ratios_and_center_mapping_are_by_id():
     assert obs.at == AT and obs.layout.station_ids == ("001", "002")
     assert obs.layout.center_ids == ("east", "west")
     assert obs.center_index.tolist() == [1, 0]
-    assert obs.stations.shape == (2, len(STATION_COLUMNS)) == (2, 32)
-    assert obs.centers.shape == (2, len(CENTER_COLUMNS)) == (2, 10)
-    assert obs.joined().shape == (2, 42) and obs.joined().dtype == np.float32
-    np.testing.assert_allclose(
-        obs.stations[0],
-        [
-            1,
-            20,
-            0.1,
-            0.25,
-            0.5,
-            0.75,
-            0.3,
-            0.05,
-            0.3,
-            0.15,
-            -0.15,
-            -0.05,
-            2,
-            1,
-            4,
-            3,
-            8,
-            5,
-            3,
-            0,
-            0,
-            1,
-            1.5,
-            1,
-            0.5,
-            0.25,
-            *([1] * 6),
-        ],
-    )
+    assert obs.stations.shape == (2, len(STATION_COLUMNS)) == (2, 43)
+    assert obs.centers.shape == (2, len(CENTER_COLUMNS)) == (2, 13)
+    assert obs.joined().shape == (2, 56) and obs.joined().dtype == np.float32
     angle = 2 * np.pi * 510 / 1440
     np.testing.assert_allclose(
-        obs.joined()[0, len(STATION_COLUMNS) :],
-        [np.sin(angle), np.cos(angle), 1, 1, 1 - 510 / 1440, 0.25, 1, 4, 1, 10],
+        obs.joined()[0],
+        [
+            1,
+            1,
+            2,
+            20,
+            0.1,
+            1,
+            1,
+            0,
+            0,
+            5,
+            10,
+            15,
+            -0.15,
+            -0.4,
+            -0.65,
+            1,
+            0,
+            0,
+            0,
+            1,
+            6,
+            1,
+            0,
+            2,
+            0,
+            0,
+            -0.15,
+            -0.05,
+            0,
+            0.25,
+            0,
+            1,
+            1,
+            0,
+            0,
+            0,
+            0.15,
+            0,
+            0,
+            1,
+            1.5 / 120,
+            1,
+            1,
+            1,
+            4 / 15,
+            1 / 15,
+            10 / 15,
+            1,
+            0,
+            1,
+            np.sin(angle),
+            np.cos(angle),
+            1,
+            1,
+            1,
+            0.75,
+        ],
     )
-    assert obs.joined()[1, len(STATION_COLUMNS) + 6] == 0
-    assert obs.stations[1, 22:24].tolist() == [0, 0]
-    assert obs.stations[1, 24:26].tolist() == [0.5, 0.25]
+    assert obs.joined()[1, 43:50].tolist() == [0, 0, 0, 0, 1, 0, 0]
+    assert obs.stations[1, 40:42].tolist() == [0, 0]
     with pytest.raises(ValueError):
         obs.stations[0, 0] = 8
 
 
-def test_neighbors_are_nearest_three_operating_in_distance_order():
+def test_neighbor_candidates_are_not_inputs_to_connection_version():
     rows = [
         replace(B, station_no=str(i), inventory=i, operating=i != 1)
         for i in (1, 2, 3, 4, 19)
     ]
     a = replace(A, neighbor_ids=tuple(s.station_no for s in rows))
     encoded = encode_observation(observe(replace(CITY, stations=(a, *reversed(rows)))))
-    np.testing.assert_allclose(encoded.stations[0, 24:26], [0.15, -0.1])
+    np.testing.assert_array_equal(
+        encoded.stations[0], encode_observation(observe()).stations[0]
+    )
+
+
+@pytest.mark.parametrize(
+    ("hour", "minute", "on"),
+    [(0, 0, False), (6, 50, False), (7, 0, True), (21, 50, True), (22, 0, False)],
+)
+def test_joint_truck_mask_follows_application_time_and_region(hour, minute, on):
+    raw = observe(replace(CITY, at=AT.replace(hour=hour, minute=minute)))
+    # 07시 회차는 06:58 상태를 보더라도 근무 시작으로 판정한다.
+    raw = replace(raw, snapshot=replace(raw.snapshot, lead_minutes=2))
+    city = encode_observation(raw)
+    assert city.centers[0, 5] == pytest.approx(0.2)
+    assert E.masks(city).all()
+    allowed = F.masks(city).reshape(2, 15)
+    assert np.flatnonzero(allowed[0]).tolist() == (
+        list(range(15)) if on else [0, 3, 6, 9, 12]
+    )
+    assert np.flatnonzero(allowed[1]).tolist() == [0, 3, 6, 9, 12]
+    daejeon = encode_observation(replace(raw, region="daejeon"))
+    assert F.masks(daejeon).reshape(2, 15)[0].all()
+
+
+def test_unavailable_operations_and_stale_ranges_are_not_zero_trucks():
+    from ai_backend.rebalancing.contracts.decision import RangePlan
+
+    for age in (10, -1):
+        raw = observe(
+            replace(CITY, centers=(replace(WEST, operations_at=AT - age * M), EAST))
+        )
+        city = encode_observation(raw)
+        assert city.inactive_reason == ("missing_center", None)
+        assert not city.joined()[0].any()
+        assert city.joined()[1, 47] == 1 and city.joined()[1, 49] == 0
+    expired = RangePlan(AT - 120 * M, AT, 120, 0)
+    assert encode_observation(
+        replace(observe(), range_plans={"001": expired})
+    ).inactive_reason == ("missing_range", None)
+
+
+def test_overflow_threshold_and_signed_forecast_are_not_clipped():
+    raw = observe(
+        replace(CITY, stations=(replace(A, inventory=50), replace(B, inventory=20)))
+    )
+    rows = encode_observation(raw).joined()
+    assert rows[:, 4].tolist() == [2.5, 1]
+    assert rows[:, 8].tolist() == [1, 0]
+    assert rows[0, 30] == pytest.approx(27 / 20)
+    assert encode_observation(replace(raw, region="daejeon")).joined()[1, 8] == 1
 
 
 def test_masks_and_decoding_separate_explicit_none_from_delegation():
@@ -281,7 +355,7 @@ def score(rows):
     # 재고율로 지점별 선호 행동을 다르게 하고 적정 재고일 때는 마스크로 10을 차단한다.
     scores = np.zeros((len(rows), F.width))
     scores[:, 10] = 10
-    scores[:, 4] = 11 * (rows[:, 2] > 0.5)
+    scores[:, 4] = 11 * (rows[:, 4] > 0.5)
     scores[:, 9] = 1
     return scores
 
@@ -357,7 +431,7 @@ def test_previous_route_eta_includes_work_remaining_and_damaged_stops():
     assert work["001"].in_progress and work["001"].arrival_protected
     assert work["001"].next_eta is None
     assert work["002"].delivery == 2 and work["002"].pickup == 0
-    assert work["002"].next_eta == AT + timedelta(seconds=105)
+    assert work["002"].next_eta == AT + timedelta(seconds=165)
 
 
 def test_omitted_counts_mean_zero_only_when_routes_are_confirmed():
@@ -369,7 +443,7 @@ def test_omitted_counts_mean_zero_only_when_routes_are_confirmed():
         city, [], vehicles=fleet, predictor=PREDICTOR, operating_ranges=ranges
     )
     encoded = encode_observation(sim.observe())
-    assert encoded.active[0] and not encoded.stations[0, 18:24].any()
+    assert encoded.active[0] and not encoded.stations[0, 36:43].any()
     assert sim.snapshot.by_station["001"].pending_delivery is None
 
 
@@ -399,14 +473,9 @@ def test_partial_completion_unassigned_and_pending_in_next_observation():
     assert len(result.events) == 1
     station = sim.snapshot.by_station["001"]
     assert station.inventory == 3 and station.pending_delivery == 1
-    assert encode_observation(sim.observe()).stations[0, 18:24].tolist() == [
-        1,
-        0,
-        1,
-        1,
-        0,
-        0,
-    ]
+    np.testing.assert_allclose(
+        encode_observation(sim.observe()).stations[0, 36:43], [1 / 20, 0, 0, 1, 0, 1, 1]
+    )
     sim.step({"001": StationAction(Mileage.NONE, TruckIntervention.NONE)})
     assert sim.snapshot.by_station["001"].pending_delivery == 0
     assert not sim.snapshot.by_station["001"].in_progress
@@ -436,7 +505,7 @@ def test_same_second_return_precedes_rental_and_repeated_message_is_idempotent()
 def test_inactive_only_skips_scorer_and_center_index_never_wraps():
     raw = observe(NetworkSnapshot(AT, (replace(A, center_id=None),)))
     city = encode_observation(raw)
-    assert city.centers.shape == (0, 10) and not city.joined().any()
+    assert city.centers.shape == (0, 13) and not city.joined().any()
     assert BatchedPolicy(lambda _: pytest.fail("비활성 입력")).decide(raw) == {}
 
 
@@ -449,4 +518,4 @@ def test_mileage_only_delegates_truck_and_time_features_reset_at_midnight():
     assert policy.decide(raw) == dict.fromkeys(
         ("001", "002"), StationAction(Mileage.RETURN_100)
     )
-    assert encode_observation(raw).centers[0, :6].tolist() == [0, 1, 1, 0, 1, 0]
+    assert encode_observation(raw).centers[0, -6:].tolist() == [0, 1, 1, 1, 0, 1]

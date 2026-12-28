@@ -186,7 +186,9 @@ class Interval:
             tuple(self._centers.values()),
         )
 
-    def finish(self, stop: datetime, *, previous=None, prefix=None) -> NetworkSnapshot:
+    def finish(
+        self, stop: datetime, *, previous=None, prefix=None, closing=False
+    ) -> NetworkSnapshot:
         def advance(station: StationState) -> StationState:
             number = station.station_no
             observed = station.operating and station.inventory is not None
@@ -209,6 +211,14 @@ class Interval:
                 "damaged": self._damaged[number],
                 "usage_history": (*history[-5:], usage),
             }
+            if closing:
+                # 정산 기간에는 새 수요가 없어 10분 실적을 만들 수 없다.
+                changes.update(
+                    usage_history=(),
+                    recent_10m=Usage(),
+                    recent_30m=Usage(),
+                    recent_60m=Usage(),
+                )
             if self.pending is None:
                 return replace(station, **changes)
             return with_work(station, self.pending.get(number, EMPTY_WORK), **changes)

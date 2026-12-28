@@ -16,6 +16,7 @@ from ..contracts import (
     StationForecast,
 )
 from ..contracts.state import _count
+from .citizens import OfferNetwork
 
 # 제공자는 해당 시각에 실제로 유효한 운영 기준만 반환한다.
 RangeProvider = Callable[[NetworkSnapshot], Mapping[str, InventoryRange]]
@@ -71,7 +72,21 @@ class InventoryPlanner:
         self._plans: dict[str, RangePlan] = {}
         self._refresh: dict[str, datetime] = {}
         self._period_end: datetime | None = None
+        self._supplied = False
         self.stats: Counter[str] = Counter()
+
+    def has_plan(self, at: datetime) -> bool:
+        """근무 시작 시 정규 계획 전체가 없거나 만료된 경우만 복구한다."""
+        return (
+            self._period_end is not None
+            and at < self._period_end
+            and (
+                self._supplied
+                or any(
+                    self._refresh.get(k, self._period_end) > at for k in self._ranges
+                )
+            )
+        )
 
     def needs_refresh(self, at: datetime) -> bool:
         return any(end <= at for end in self._refresh.values())
@@ -124,6 +139,9 @@ class InventoryPlanner:
         full_plan: bool,
         complete_routes: bool = False,
         internal_120m: bool = False,
+        region: str = "seoul",
+        dispatch_open: bool | None = None,
+        offer_network: OfferNetwork | None = None,
     ) -> PolicyInput:
         operating = (
             self.operating_ranges(snapshot) if self.operating_ranges is not None else {}
@@ -202,6 +220,7 @@ class InventoryPlanner:
                 if key in self._ranges:
                     ranges[key] = self._ranges[key]
                 status[key] = self._status.get(key, RangeStatus.WAITING_FOR_PLAN)
+        self._supplied = RangeStatus.OPERATING in status.values()
         return PolicyInput(
             snapshot,
             visible,
@@ -209,6 +228,9 @@ class InventoryPlanner:
             projections,
             status,
             complete_routes=complete_routes,
+            region=region,
+            dispatch_open=dispatch_open,
+            offer_network=offer_network,
             range_plans=plans,
             safety_stock=self.safety_stock,
             spare_capacity=self.spare_capacity,

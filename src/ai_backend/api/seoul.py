@@ -44,14 +44,16 @@ def _check_forecast_contract(spec, predictor_version, forecast):
             )
 
 
-def _load_joint(drive, day, run_id, validated, predictor_version, forecast):
+def _load_joint(drive, day, run_id, validated, predictor_version, forecast, purpose):
     import torch
 
     from ai_backend.rebalancing.adapters.seoul import _basis, return_options
+    from ai_backend.rebalancing.engine.citizens import OfferNetwork
+    from ai_backend.rebalancing.engine.network import ReturnLimit
     from ai_backend.rebalancing.policy_checkpoints import load_recorded_policy
 
     torch.set_num_threads(2)
-    model, record = load_recorded_policy(run_id)
+    model, record = load_recorded_policy(run_id, purpose=purpose)
     spec = record["spec"]
     if spec["policy"]["policy"] != "F":
         raise ValueError("마일리지와 트럭 행동을 모두 제공하는 모델 F가 필요합니다.")
@@ -85,13 +87,19 @@ def _load_joint(drive, day, run_id, validated, predictor_version, forecast):
         for key, row in points.iterrows()
         if key in validated and 0 < row.latitude <= 90 and 0 < row.longitude <= 180
     }
+    if purpose == "main" and validated.keys() - locations.keys():
+        raise ValueError("77열 정책의 검증 대여소 좌표가 기준판에 없습니다.")
     options = return_options(locations, 300)
     neighbors = {
         key: tuple(o.station_no for o in group) for key, group in options.items()
     }
     version = f"{run_id}/{record['steps']}/{record['sha256']['policy.pt']}/{month}"
     return JointPolicy(
-        model, version, {key: validated[key] for key in locations}, neighbors
+        model,
+        version,
+        {key: validated[key] for key in locations},
+        neighbors,
+        OfferNetwork(options, ReturnLimit.UNLIMITED),
     )
 
 
@@ -137,6 +145,7 @@ def seoul_app(
     predictor: str | None = None,
     model_c: Path | None = None,
     policy_f: str | None = None,
+    purpose: str = "development",
     validated_centers: dict[str, str] | None = None,
 ):
     """운영 모델을 자동 선택하지 않는다. 검증 지점 지정 없이 실행하면 예측과 기준만 제공한다."""
@@ -149,7 +158,13 @@ def seoul_app(
     )
     joint = (
         _load_joint(
-            drive, day, policy_f, validated_centers, predictor_version, forecast
+            drive,
+            day,
+            policy_f,
+            validated_centers,
+            predictor_version,
+            forecast,
+            purpose,
         )
         if policy_f is not None
         else None
@@ -179,6 +194,9 @@ def main():
     parser.add_argument("--tenant-id", required=True)
     parser.add_argument("--policy-f")
     parser.add_argument(
+        "--purpose", choices=("development", "main"), default="development"
+    )
+    parser.add_argument(
         "--validated-centers", type=Path, help="서울 대여소 ID → 센터 ID JSON"
     )
     parser.add_argument("--port", type=int, default=8000)
@@ -199,6 +217,7 @@ def main():
             model_c=args.model_c,
             tenant_id=args.tenant_id,
             policy_f=args.policy_f,
+            purpose=args.purpose,
             validated_centers=mapping,
         )
     except (ValueError, OSError, ImportError) as exc:

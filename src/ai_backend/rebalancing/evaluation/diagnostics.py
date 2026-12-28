@@ -25,7 +25,9 @@ class PolicyDiagnostics:
     def collect(self, step):
         obs = step.plan.decision.observation
         ready = {
-            c.center_id for c in obs.snapshot.centers if None not in center_features(c)
+            c.center_id
+            for c in obs.snapshot.centers
+            if center_features(c, obs.snapshot) is not None
         }
         counts = Counter()
         for station in obs.snapshot.stations:

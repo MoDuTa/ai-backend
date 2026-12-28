@@ -322,7 +322,7 @@ class Trial:
                 stage.rename(folder)
                 self._claimed = True
 
-    def run(self, drive, model_c, *, datasets=None):
+    def run(self, drive, model_c, *, datasets=None, p68_checks: Path | None = None):
         from ..experiments import run_batch
 
         frozen = self.entry["input_versions"]
@@ -345,6 +345,7 @@ class Trial:
                 self.entry["monthly_budget"],
                 datasets=expected,
                 _trial=self,
+                p68_checks=p68_checks,
                 region=self.region,
             )
         except BaseException as exc:
@@ -369,6 +370,9 @@ def main():
     parser.add_argument(
         "--exclude-dates", nargs="*", type=date.fromisoformat, default=[]
     )
+    parser.add_argument(
+        "--p68-checks", type=Path, help="최종 시험용 후보별 P68 무결성 확인 JSON"
+    )
     args = parser.parse_args()
     if not args.drive_root:
         parser.error("공유 Drive의 bike-ai 경로가 필요합니다.")
@@ -378,7 +382,10 @@ def main():
 
         torch.set_num_threads(2)
         path, result = candidate.run(
-            args.drive_root, args.model_c, datasets=args.datasets
+            args.drive_root,
+            args.model_c,
+            datasets=args.datasets,
+            p68_checks=args.p68_checks,
         )
     except (OSError, ValueError, KeyError, ImportError) as exc:
         parser.error(str(exc))
