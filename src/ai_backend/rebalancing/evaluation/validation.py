@@ -19,7 +19,11 @@ from .day import run_day
 from .diagnostics import PolicyDiagnostics
 from .dispatch import mock_network
 from .holdout import check_unused, record_usage
-from .periods import check_model_period, check_policy_evaluation
+from .periods import (
+    check_baseline_validation,
+    check_model_period,
+    check_policy_evaluation,
+)
 from .preflight import Preflight
 from .recording import Recorder, publish, root
 from .request_samples import RequestIndex, RequestSample
@@ -77,7 +81,13 @@ class Settings:
 def _policy(drive, settings, checkpoint):
     kind = settings.preset_config[1]
     if kind in ("none", "rule"):
-        return (NoMileage() if kind == "none" else ForecastMileage()), {"kind": kind}
+        date_split = check_baseline_validation(
+            drive, settings.region, settings.day, settings.purpose
+        )
+        return (NoMileage() if kind == "none" else ForecastMileage()), {
+            "kind": kind,
+            **({"date_split": date_split} if date_split is not None else {}),
+        }
     if not checkpoint:
         raise ValueError(f"저장된 정책 {kind}를 선택하세요.")
     from ..policy_checkpoints import load_recorded_policy
@@ -126,23 +136,9 @@ def validate_day(
     """model은 목록에서 확인한 (폴더, 모델 식별자), checkpoint는 (ID, 단계, 체크섬)이다."""
     area = get_region(settings.region)
     inputs = area.inputs()
-    check_unused([settings.day], area.id)
     base = root(area.id)
     base.mkdir(parents=True, exist_ok=True)
     key = uuid4().hex
-    progress("정책과 수요 예측 자료 확인")
-    policy, version = _policy(drive, settings, checkpoint)
-    trained = version.get("predictor_version", "")
-    if (
-        trained
-        and not trained.startswith("model-c:")
-        and settings.predictor != "average"
-    ):
-        raise ValueError("정책 학습에 사용한 동일한 과거 평균 예측기를 선택하세요.")
-    if trained.startswith("model-c:") and (
-        settings.predictor != "model-c" or not model or trained != f"model-c:{model[1]}"
-    ):
-        raise ValueError("정책 학습에 사용한 동일한 모델 C를 선택하세요.")
     day = settings.day
     with (
         TemporaryDirectory(dir=base, prefix=".pending-") as tmp,
@@ -156,6 +152,22 @@ def validate_day(
         ) as audit,
     ):
         audit.begin(day)
+        check_unused([day], area.id)
+        progress("정책과 수요 예측 자료 확인")
+        policy, version = _policy(drive, settings, checkpoint)
+        trained = version.get("predictor_version", "")
+        if (
+            trained
+            and not trained.startswith("model-c:")
+            and settings.predictor != "average"
+        ):
+            raise ValueError("정책 학습에 사용한 동일한 과거 평균 예측기를 선택하세요.")
+        if trained.startswith("model-c:") and (
+            settings.predictor != "model-c"
+            or not model
+            or trained != f"model-c:{model[1]}"
+        ):
+            raise ValueError("정책 학습에 사용한 동일한 모델 C를 선택하세요.")
         audit.policy(version.get("training_days", ()), [settings.seed])
         if settings.predictor == "average":
             record_usage([day], "validation", area.id)
@@ -167,6 +179,7 @@ def validate_day(
         else:
             if not model:
                 raise ValueError("120분 모델 C를 선택하세요.")
+            from .input_versions import check_feature_periods
             from .supervised import ModelCSource
 
             source = ModelCSource(
@@ -189,8 +202,8 @@ def validate_day(
                     "정책 학습",
                     lead_minutes=audit.lead_minutes,
                 )
-            record_usage([day], "validation", area.id)
-            predictor = source(day)
+            check_feature_periods(source, [day], settings.purpose, label="검증일")
+            predictor = source(day, usage="validation")
             forecast = predictor.metadata
         progress(f"{area.label} 전체 재고와 운행 이력 준비")
         data = audit.load_day(inputs, drive, day, area.directory("cache"))
@@ -279,4 +292,5 @@ def validate_day(
         ):
             raise RuntimeError("하루 자전거 수량 또는 차량 거리 불일치")
         publish(stage, meta, report)
+        audit.published = True
     return key

@@ -12,7 +12,7 @@ from .day import ratio
 RENT, RETURN = EventKind.RENTAL, EventKind.RETURN
 DIRECTIONS = {"rental": RENT, "return": RETURN}
 UNSEEN, PENDING, UNKNOWN, SUCCESS, FAILED = range(5)
-PAIRS = ("BA", "CB", "DC", "ED", "FD", "FE", "GE", "FG")
+PAIRS = ("BA", "CB", "DC", "ED", "FD", "GD", "FE", "GE", "FG")
 
 
 class RequestIndex:

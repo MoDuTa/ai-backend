@@ -15,6 +15,8 @@ from .events import EventKind, EventResult, Outcome, _check_time
 DEFAULT_MONTHLY_BUDGET = 900_000  # 실험용 고정 월액. 이전 30,000P × 30일
 MIN_POINTS = 10
 RETURN_STATUSES = ("normal", "late", "withdrawn", "admin", "theft")
+# 반납이 성사되지 않았고 도시 내 다음 반납 사건도 없다. 대여 조건은 미승인으로 보존한다.
+UNSCHEDULED_STATUSES = ("held", "outgoing")
 
 
 def policy_points(action: StationAction | None, kind: EventKind) -> int:
@@ -48,6 +50,10 @@ class MileageLimits:
             or type(self.show_available) is not bool
         ):
             raise ValueError("배정 대기와 개인 잔액 반영 여부를 확인하세요.")
+
+    def valid_saved_amount(self, amount: int) -> bool:
+        # 원장에는 최소 제안액을 검사한 뒤 방향별 상한을 적용한 결과가 저장된다.
+        return amount in (0, self.per_event) or MIN_POINTS <= amount <= self.per_event
 
     def safe(self, points: float | None) -> int:
         if points is None:
@@ -350,12 +356,15 @@ class MileageLedger:
                 key in self._finished
                 or self._riders.setdefault(key, c.rider) != c.rider
                 or c.rental.at > self.at
-                or c.status not in RETURN_STATUSES
-                or (c.returned is None and c.status != "normal")
+                or (
+                    c.returned is None
+                    and c.status not in ("normal", *UNSCHEDULED_STATUSES)
+                )
+                or (c.returned is not None and c.status not in RETURN_STATUSES)
                 or c.returned
                 and not c.rental.at <= c.returned.at <= self.at
                 or any(
-                    t and self.limits.safe(t.points) != t.points
+                    t and not self.limits.valid_saved_amount(t.points)
                     for t in (c.rental, c.returned)
                 )
             ):
@@ -455,6 +464,15 @@ class MileageLedger:
         budget = self.limits.city_monthly
         return budget is not None and budget - self._city < amount
 
+    def mark_unscheduled(self, key: str, reason: str) -> None:
+        """외부 유출 또는 재탐색까지 끝난 반납 보류만 예약 검사에서 구분한다."""
+        if reason not in UNSCHEDULED_STATUSES:
+            raise ValueError("반납 예약이 없는 사유를 확인하세요.")
+        claim = self._pending.get(key)
+        # 외부 유입처럼 이 원장에 대여 이력이 없는 경우에는 청구를 만들지 않는다.
+        if claim and claim.returned is None and claim.status == "normal":
+            self._pending[key] = replace(claim, status=reason)
+
     def settle(
         self,
         event: EventResult,
@@ -474,7 +492,11 @@ class MileageLedger:
         if (
             key in self._finished
             or claim
-            and (event.kind is EventKind.RENTAL or claim.returned)
+            and (
+                event.kind is EventKind.RENTAL
+                or claim.returned
+                or claim.status in UNSCHEDULED_STATUSES
+            )
         ):
             return ()
         if status not in RETURN_STATUSES:

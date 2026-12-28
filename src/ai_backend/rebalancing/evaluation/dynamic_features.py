@@ -118,7 +118,8 @@ def load_relations(db, drive, manifest, day, region, columns, index):
             if not rows:
                 raise InsufficientInput("SD 적용일 이전 기준판이 없습니다.")
             basis, published = rows[0]
-            available = max(available, published)
+            # SD만 쓰면 이전 달에 이미 공개된 기준판도 첫 회차에 쓸 수 있다.
+            available = published if len(methods) == 1 else max(available, published)
         key = CATALOG_SOURCES[region]["station_neighbors_" + method].pattern.format(
             month=basis
         )

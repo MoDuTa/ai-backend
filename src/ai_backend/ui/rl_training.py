@@ -110,7 +110,7 @@ class PolicyJob:
             self.report(stage="학습 완료", running=False)
 
 
-def _inputs(drive, days, report, region, inputs, store, audit):
+def _inputs(drive, days, report, region, inputs, store, audit, model_c=None):
     from ai_backend.rebalancing.evaluation.dispatch import mock_network
     from ai_backend.rebalancing.evaluation.holdout import record_usage
 
@@ -118,9 +118,12 @@ def _inputs(drive, days, report, region, inputs, store, audit):
     cache = region.directory("cache")
     for i, day in enumerate(days, 1):
         audit.begin(day)
-        record_usage([day], "training", region.id)
         report(stage=f"{region.label} 자료 준비 · {day} ({i}/{len(days)})")
-        forecast = inputs.load_average(drive, day)
+        if model_c is None:
+            record_usage([day], "training", region.id)
+            forecast = inputs.load_average(drive, day)
+        else:
+            forecast = model_c(day, usage="training")
         raw = audit.load_day(inputs, drive, day, cache)
         audit.inspect(raw, selected=forecast)
         data = replace(
@@ -138,6 +141,7 @@ def _prepare(drive, request, report, region, inputs, store, audit):
     audit.policy([day.isoformat() for day in request.days], [request.seed])
     if request.model_id is None:
         return _inputs(drive, request.days, report, region, inputs, store, audit)
+    from ai_backend.rebalancing.evaluation.input_versions import check_feature_periods
     from ai_backend.rebalancing.evaluation.supervised import ModelCSource
 
     report(stage="모델 C와 월별 피처 판본 확인")
@@ -158,8 +162,10 @@ def _prepare(drive, request, report, region, inputs, store, audit):
         if source.metadata["model"] != request.model_id:
             raise ValueError("선택 후 모델 C가 변경되었습니다.")
         audit.model(source.metadata, request.days[0], "정책 학습")
-        selected = replace(inputs, load_average=lambda _, day: source(day))
-        return _inputs(drive, request.days, report, region, selected, store, audit)
+        check_feature_periods(source, request.days, request.purpose, label="학습일")
+        return _inputs(
+            drive, request.days, report, region, inputs, store, audit, source
+        )
 
 
 def train_region(drive, request, report, stop):
@@ -235,6 +241,7 @@ def _train(drive, request, report, stop, store):
         region.id,
         purpose=request.purpose,
         date_split=split,
+        drive=drive,
     )
     with Preflight(
         region,

@@ -202,3 +202,168 @@ def test_registered_validation_can_precede_a_later_training_day(tmp_path, region
             {**spec, "date_split": {**split.identity(), "split_id": "other"}},
             validation_days=days,
         )
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_legacy_batch_rejects_only_registered_test_days(tmp_path, region):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
+
+    split = load_registered_split(region)
+    spec = {"inputs": {"days": [split.dates(DateRole.TRAIN)[0].isoformat()]}}
+    valid = split.dates(DateRole.VALIDATION)[0]
+    reserved = split.dates(DateRole.TEST)
+    first, last = reserved[0], reserved[-1]
+    with pytest.raises(PeriodConflict, match="최종 시험일") as error:
+        check_policy_evaluation(tmp_path, region, spec, validation_days=(valid, first, last))
+    assert error.value.days == (first, last)
+    assert check_policy_evaluation(tmp_path, region, spec, validation_days=(valid,)) is None
+
+
+def test_legacy_policy_can_validate_but_cannot_reserve_final_dates(tmp_path):
+    from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
+
+    spec = {"inputs": {"days": ["2025-02-01"]}}
+    days = (DAY - timedelta(days=1),)
+    assert (
+        check_policy_evaluation(tmp_path, "seoul", spec, validation_days=days) is None
+    )
+    with pytest.raises(PeriodConflict, match="등록된 날짜표"):
+        check_policy_evaluation(
+            tmp_path, "seoul", spec, validation_days=days, test_days=(DAY,)
+        )
+
+
+def evidence_model():
+    return {
+        "training_months": ["2025-01"],
+        "validation_months": ["2025-03"],
+        "tuning_months": ["2025-02"],
+        "period_evidence": {
+            "available_at": START.isoformat(),
+            "targets": [
+                {
+                    "kind": "transactions",
+                    "minutes": 120,
+                    "prediction_at": (end - timedelta(hours=2)).isoformat(),
+                    "split_end": end.isoformat(),
+                }
+                for end in (START.replace(month=2), START.replace(month=3), START)
+            ],
+        },
+    }
+
+
+@pytest.mark.parametrize("earlier", ["검증", "튜닝"])
+def test_each_selection_split_requires_its_own_boundary(earlier):
+    model = evidence_model()
+    if earlier == "검증":
+        model["validation_months"], model["tuning_months"] = (
+            model["tuning_months"],
+            model["validation_months"],
+        )
+    assert check_model_period(model, DAY, "정책") == []
+    model["period_evidence"]["targets"].pop(1)
+    dev = Preflight(get_region("seoul"), [DAY], "training", "development", "dev")
+    dev.model(model, DAY, "정책")
+    assert dev.report["model_missing"] == [f"120분 {earlier} 정답 경계"]
+    main = Preflight(get_region("seoul"), [DAY], "training", "main", "main")
+    with pytest.raises(InsufficientInput, match=earlier):
+        main.model(model, DAY, "정책")
+    model["validation_months"] = model["tuning_months"] = ["2025-03"]
+    main.model(model, DAY, "정책")
+    model["tuning_months"] = []
+    main.model(model, DAY, "정책")
+
+
+def test_partial_timestamps_never_hide_known_conflicts():
+    model = evidence_model()
+    evidence = model["period_evidence"]
+    evidence["available_at"] = "2025-04-01"
+    first, second, last = evidence["targets"]
+    first["prediction_at"] = "2025-01-31T22:00:00"
+    del second["split_end"]
+    missing = check_model_period(model, DAY, "정책")
+    assert {
+        "모델 사용 가능 시각",
+        "targets[0].prediction_at",
+        "targets[1].split_end",
+    } <= set(missing)
+    first["split_end"] = (START + timedelta(days=1)).isoformat()
+    with pytest.raises(PeriodConflict):
+        check_model_period(model, DAY, "정책")
+    first["split_end"] = None
+    last["prediction_at"] = (START - timedelta(minutes=10)).isoformat()
+    with pytest.raises(PeriodConflict):
+        check_model_period(model, DAY, "정책")
+
+
+def test_missing_event_does_not_hide_late_weather():
+    at = START + timedelta(hours=8, minutes=30)
+    row = {
+        "source": "weather",
+        "decision_at": at.isoformat(),
+        "available_at": (at + timedelta(hours=2)).isoformat(),
+    }
+    manifest = {"period_evidence": {str(DAY): [row]}}
+    with pytest.raises(PeriodConflict, match="확인 가능"):
+        feature_period(manifest, DAY, ["temperature_c"])
+    row["decision_at"] = "2025-04-01T08:30:00"
+    result = feature_period(manifest, DAY, ["temperature_c"])
+    assert "weather decision_at" in result["missing"]
+    assert result["checks"]["weather"] == 0
+    row["event_time"] = (START + timedelta(days=1)).isoformat()
+    with pytest.raises(PeriodConflict):
+        feature_period(manifest, DAY, ["temperature_c"])
+
+
+@pytest.mark.parametrize(
+    "column",
+    [
+        "avg_rental_0_30",
+        "avg_net_inflow_60_120",
+        "sample_count",
+        "estimated_zero_ratio_0_30",
+    ],
+)
+def test_daejeon_profile_columns_require_cutoff(column):
+    assert feature_period({}, DAY, [column])["missing"] == ["rental_profile"]
+    with pytest.raises(PeriodConflict):
+        feature_period(
+            {"rental_profile": {"end_exclusive": "2025-04-02"}}, DAY, [column]
+        )
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("issue", ["overlap", "reserved", "legacy"])
+def test_calendar_conflict_audits_only_invalid_days(
+    tmp_path, monkeypatch, region, issue
+):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
+
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split(region)
+    publish_date_split(tmp_path, split)
+    first, *_, last = split.dates(DateRole.VALIDATION)
+    training = next(d for d in split.dates(DateRole.TRAIN) if first < d < last)
+    spec = {"inputs": {"days": [str(training)]}}
+    if issue != "legacy":
+        spec["date_split"] = split.identity()
+    invalid = {
+        "overlap": training,
+        "reserved": split.dates(DateRole.TEST)[0],
+        "legacy": first,
+    }[issue]
+    days = (invalid, last)
+    audit = Preflight(get_region(region), days, "validation", "main", "calendar")
+    with pytest.raises(PeriodConflict), audit:
+        check_policy_evaluation(tmp_path, region, spec, validation_days=days)
+
+    report = json.loads(audit.path.read_bytes())
+    assert report["failure"]["status"] == "conflict"
+    assert {d for month in report["dates"].values() for d in month["excluded"]} == {
+        str(invalid)
+    }
+    assert report["dates"][last.strftime("%Y-%m")]["pending"] == [str(last)]

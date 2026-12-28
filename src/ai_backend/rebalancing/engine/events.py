@@ -136,6 +136,19 @@ class EventQueue:
         ]
         heapify(self._pending)
 
+    def pending_rentals(self) -> tuple[Trip, ...]:
+        """원본 대여 요청을 제외하고 우회·재탐색으로 예약된 대여만 조회한다."""
+        return tuple(
+            sorted(
+                (
+                    event
+                    for _, kind, _, event in self._pending
+                    if kind is EventKind.RENTAL and isinstance(event, Trip)
+                ),
+                key=lambda trip: trip.trip_id,
+            )
+        )
+
     def pending_trucks(self) -> tuple[TruckCompletion, ...]:
         return tuple(
             event

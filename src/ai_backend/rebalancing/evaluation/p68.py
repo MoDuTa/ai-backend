@@ -119,28 +119,91 @@ def baseline(ids):
     return {"conditions": conditions, "rows": rows, "spread": spread}
 
 
+CHECK_NAMES = {"no_leakage", "legal_actions", "payment_integrity"}
+
+
+def _validate_checks(checks):
+    if (
+        not isinstance(checks, dict)
+        or set(checks) != CHECK_NAMES
+        or any(type(v) is not bool for v in checks.values())
+    ):
+        raise ValueError("P68 사전 검증 결과를 확인하세요.")
+
+
+def read_checks(path: Path, registration, *, validation_id, days, seeds, records):
+    """시험 개봉 전 확인한다. G는 E 가중치를 쓰더라도 별도 배차 조건으로 검사한다."""
+    if not registration:
+        raise ValueError("P68 기준을 등록한 실행에만 검증 근거를 지정하세요.")
+    spec = json.loads(path.read_text(encoding="utf-8-sig"))
+    baseline_conditions = registration["baseline"]["conditions"]
+    scope = {
+        "phase": "final" if validation_id is not None else "validation",
+        "validation_id": validation_id,
+        "dates": sorted(day.isoformat() for day in days),
+        "citizen_seeds": sorted(seeds),
+        "purpose": baseline_conditions["purpose"],
+        "monthly_budget": baseline_conditions["budget"],
+        "model": baseline_conditions["model"],
+        "code_sha256": baseline_conditions["code_sha256"],
+    }
+    if not isinstance(spec, dict) or "candidates" not in spec:
+        raise ValueError("P68 검증 근거에 candidates 객체가 필요합니다.")
+    candidates = spec.pop("candidates", None)
+    # bool과 정수가 같은 값으로 비교되는 경우도 거부한다.
+    if (
+        spec != scope
+        or type(spec["monthly_budget"]) is not int
+        or any(type(s) is not int for s in spec["citizen_seeds"])
+    ):
+        raise ValueError(
+            "P68 검증 근거의 실행 범위가 다릅니다. 단계·검증 ID·날짜·시드·용도·예산·모델·코드를 확인하세요."
+        )
+    if not isinstance(candidates, dict) or not candidates.keys() <= {"E", "F", "G"}:
+        raise ValueError("P68 후보는 E, F, G 중에서 지정하세요.")
+    for name, evidence in candidates.items():
+        if not isinstance(evidence, dict) or set(evidence) != {
+            "policies",
+            "reference",
+            "checks",
+        }:
+            raise ValueError(f"P68 {name} 정책·근거·검사 결과를 확인하세요.")
+        if (
+            not isinstance(evidence["reference"], str)
+            or not evidence["reference"].strip()
+        ):
+            raise ValueError(f"P68 {name} 검증 근거 식별자가 필요합니다.")
+        key = "E" if name == "G" else name
+        expected = {
+            str(seed): {
+                "run_id": pair[key]["run_id"],
+                "steps": pair[key]["steps"],
+                "policy_sha256": pair[key]["sha256"]["policy.pt"],
+            }
+            for seed, pair in records.items()
+        }
+        if evidence["policies"] != expected or any(
+            type(row["steps"]) is not int for row in evidence["policies"].values()
+        ):
+            raise ValueError(f"P68 {name} 학습 시드 또는 정책 판본이 다릅니다.")
+        _validate_checks(evidence["checks"])
+    return {**scope, "candidates": candidates}
+
+
 def register(path: Path, conditions, reserved):
     spec = json.loads(path.read_text(encoding="utf-8-sig"))
-    if not isinstance(spec, dict) or set(spec) != {
-        "baseline_ids",
-        "criteria",
-        "checks",
-    }:
-        raise ValueError("P68 파일의 baseline_ids, criteria, checks를 확인하세요.")
+    required = {"baseline_ids", "criteria"}
+    if not isinstance(spec, dict) or set(spec) not in (required, required | {"checks"}):
+        raise ValueError("P68 파일의 baseline_ids, criteria를 확인하세요.")
     try:
         criteria = Criteria(**spec["criteria"])
     except TypeError as exc:
         raise ValueError(
             "P68 필수 기준이 누락되었거나 알 수 없는 항목이 있습니다."
         ) from exc
-    # 별도 사전 검증으로 확인할 항목이다. 미확인을 임의로 통과시키지 않는다.
-    checks = spec["checks"]
-    if (
-        not isinstance(checks, dict)
-        or set(checks) != {"no_leakage", "legal_actions", "payment_integrity"}
-        or any(type(v) is not bool for v in checks.values())
-    ):
-        raise ValueError("P68 사전 검증 결과를 확인하세요.")
+    # 구판 공통 checks는 적용 범위를 확인할 수 없으므로 판정에 쓰지 않는다.
+    if "checks" in spec:
+        _validate_checks(spec["checks"])
     reference = baseline(spec["baseline_ids"])
     if reference["conditions"] != conditions:
         raise ValueError("D 기준선과 일괄 평가의 입력 모델·실험 조건이 다릅니다.")
@@ -153,13 +216,18 @@ def register(path: Path, conditions, reserved):
         "registered_at": datetime.now(KST).isoformat(),
         "baseline": reference,
         "criteria": asdict(criteria),
-        "checks": checks,
         "aggregation": "paired-counts-v1",
     }
 
 
 def judge(report, rows, candidate, criteria, checks):
     """방향별 공통 표본으로 서비스를, 정산 포함 전체 실적으로 운영비를 판정한다."""
+    if checks is None:
+        return {
+            "verdict": "보류",
+            "reason": f"{candidate} 후보의 해당 실행 검증 근거 없음",
+        }
+    _validate_checks(checks)
     pair = report["matched"][candidate + "-D"]
     rental, returned, abandoned = pair["rental"], pair["return"], pair["abandonment"]
     metrics = report["metrics"]

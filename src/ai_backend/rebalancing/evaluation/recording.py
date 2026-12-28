@@ -4,6 +4,7 @@ import gzip
 import json
 import re
 from collections import defaultdict
+from datetime import date
 from hashlib import file_digest, sha256
 
 from ai_backend.features.publish_directory import publish_directory
@@ -128,7 +129,8 @@ def _event_version(current, recorded):
     return legacy
 
 
-def read_manifest(key, region=SEOUL):
+def _stored_manifest(key, region):
+    """저장 당시의 명세와 지역을 검사한다. 현행 정책으로 실행 가능한지는 따로 본다."""
     if not re.fullmatch("[a-f0-9]{32}", key):
         raise ValueError("저장된 실행 ID를 선택하세요.")
     folder = root(region) / key
@@ -149,6 +151,9 @@ def read_manifest(key, region=SEOUL):
         or set(meta["files"]) != set(FILES)
     ):
         raise ValueError("재생 형식 또는 실행 ID가 다릅니다.")
+    day = meta.get("day")
+    if not isinstance(day, str) or date.fromisoformat(day).isoformat() != day:
+        raise ValueError("재생 날짜를 확인하세요.")
     # v1은 이미 계산된 사건과 승인액만 읽는다. 행동 ID를 현행 정책으로 다시 해석하지 않는다.
     if meta["schema"] == 1:
         if (
@@ -157,6 +162,30 @@ def read_manifest(key, region=SEOUL):
             or "execution" in meta.get("policy", {})
         ):
             raise ValueError("구판과 현재 재생 명세가 섞였습니다.")
+        return meta
+    stored = meta.get("execution")
+    if (
+        meta.get("region") != region
+        or not isinstance(stored, dict)
+        or stored.get("region") != region
+        or stored.get("purpose") != meta.get("purpose")
+        or stored.get("policy") != meta["policy"]["kind"]
+        or (
+            stored["policy"] in ("E", "F") and meta["policy"].get("execution") != stored
+        )
+    ):
+        raise ValueError("재생 명세의 지역 또는 실행 판본이 일치하지 않습니다.")
+    return meta
+
+
+def read_replay_day(key, region=SEOUL):
+    """사용일 제외에는 현재 행동표나 정책 가중치가 필요하지 않다."""
+    return _stored_manifest(key, region)["day"]
+
+
+def read_manifest(key, region=SEOUL):
+    meta = _stored_manifest(key, region)
+    if meta["schema"] == 1:
         return meta
     forecast = meta["forecast"]
     kind = meta["policy"]["kind"]
@@ -167,11 +196,7 @@ def read_manifest(key, region=SEOUL):
         kind,
     )
     expected = _event_version(expected, meta.get("execution"))
-    if (
-        meta.get("region") != region
-        or meta.get("execution") != expected
-        or (kind in ("E", "F") and meta["policy"].get("execution") != expected)
-    ):
+    if meta["execution"] != expected:
         raise ValueError("확인되지 않은 재생 판본입니다.")
     return meta
 

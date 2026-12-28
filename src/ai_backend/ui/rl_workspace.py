@@ -101,7 +101,8 @@ def _details(saved: SavedRun):
             ("정책 SHA-256", saved.checksum),
         ):
             ui.label(f"{key} · {value}").classes("text-xs break-all")
-        if split := spec.get("date_split"):
+        if saved.has_date_split:
+            split = spec["date_split"]
             ui.label(
                 f"날짜표 {split['version']} · 실제 학습일 {len(saved.days):,}일"
             ).classes("text-xs")
@@ -131,8 +132,56 @@ def rl_workspace(
         status = job.status
         return status if status and status.request.region == get_region_id() else None
 
+    async def model_scope():
+        # 첫 타이머보다 먼저 누른 조회도 지역 초기화로 결과가 사라지지 않게 한다.
+        drive, region = get_drive(), get_region_id()
+        if displayed_region != region and supported(region):
+            await refresh()
+        return drive, region, revision
+
+    async def show_exclusions():
+        from .rl_compatibility import excluded_models
+
+        drive, region, current = await model_scope()
+        if not drive:
+            ui.notify("공유 Drive를 먼저 연결하세요.", type="warning")
+            return
+        if not inspect_exclusions.enabled:
+            return
+        inspect_exclusions.disable()
+        exclusions.clear()
+        try:
+            reasons, skipped = await run.io_bound(
+                excluded_models, models_dir, drive, region
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            ui.notify(str(exc), type="warning")
+            return
+        finally:
+            if not inspect_exclusions.is_deleted:
+                inspect_exclusions.enable()
+        if (
+            exclusions.is_deleted
+            or current != revision
+            or region != get_region_id()
+            or drive != get_drive()
+        ):
+            return
+        exclusions.clear()
+        with exclusions:
+            ui.label(f"제외된 모델 {len(reasons)}개 · 읽기 실패 {skipped}개").classes(
+                "font-medium"
+            )
+            if skipped:
+                ui.label("읽기 실패한 모델은 파일과 실행 명세를 확인하세요.").classes(
+                    "subtle"
+                )
+            for name, reason in reasons:
+                ui.label(name).classes("text-sm font-medium break-all")
+                ui.label(reason).classes("subtle break-all")
+
     async def load_predictors():
-        drive, region, current = get_drive(), get_region_id(), revision
+        drive, region, current = await model_scope()
         if not drive:
             ui.notify("공유 Drive를 먼저 연결하세요.", type="warning")
             return
@@ -140,12 +189,13 @@ def rl_workspace(
             labels, _ = await run.io_bound(prediction_models, models_dir, drive, region)
             if current != revision or region != get_region_id() or drive != get_drive():
                 return
+            exclusions.clear()
             old = predictor.value
             predictor.set_options(
                 {"average": "과거 평균", **labels},
                 value=old if old in labels or old == "average" else None,
             )
-            ui.notify(f"사용 가능한 120분 모델 C {len(labels)}개")
+            ui.notify(f"120분 모델 C 후보 {len(labels)}개")
         except (OSError, ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
 
@@ -251,8 +301,12 @@ def rl_workspace(
         load_models.set_enabled(not running)
         dates.set_enabled(not running)
         start.set_enabled(enabled and dates.can_train)
+        saved = runs.get(picker.value)
         resume.set_enabled(
-            enabled and picker.value in runs and runs[picker.value].budget is not None
+            enabled
+            and saved is not None
+            and saved.budget is not None
+            and saved.has_date_split
         )
         if not ready:
             message = f"강화학습 환경으로 다시 실행하세요. {INSTALL}"
@@ -287,6 +341,10 @@ def rl_workspace(
                 goal = status.request.steps
             target.set_value(goal)
             with detail:
+                if not saved.has_date_split:
+                    ui.label(
+                        "날짜표 판본이 없어 이어서 학습할 수 없습니다. 새 학습을 시작하세요."
+                    ).classes("text-orange-900 text-sm")
                 _details(saved)
         controls()
 
@@ -304,6 +362,7 @@ def rl_workspace(
             if displayed_region is not None:
                 drafts[displayed_region] = tuple(field.value for field in fields)
             displayed_region = region
+            exclusions.clear()
             predictor.set_options({"average": "과거 평균"}, value="average")
             values = drafts.get(
                 region,
@@ -510,8 +569,19 @@ def rl_workspace(
                     "120분 모델 C 불러오기", on_click=load_predictors
                 ).props("outline")
                 ui.label(
-                    "모델은 고정하고 최근 실적과 이웃 이용량은 모의 거래로 갱신합니다. 학습·검증·튜닝 마지막 달 이후부터 사용하세요."
+                    "월별 고정·외부 자료를 읽고 최근 실적과 이웃 이용량은 모의 거래로 갱신합니다. "
+                    "모델 선정 이후 날짜를 선택하세요. 시작 시 월별 자료와 관측 마감을 검사합니다."
                 ).classes("subtle")
+                inspect_exclusions = (
+                    ui.button(
+                        "제외 사유 확인", icon="info_outline", on_click=show_exclusions
+                    )
+                    .props("flat dense no-caps")
+                    .mark("rl-exclusions")
+                )
+                exclusions = ui.column().classes(
+                    "w-full gap-1 max-h-64 overflow-y-auto"
+                )
                 forecast_hint = ui.label().classes("subtle")
                 start = ui.button(
                     "새 정책 학습", icon="play_arrow", on_click=lambda: begin()

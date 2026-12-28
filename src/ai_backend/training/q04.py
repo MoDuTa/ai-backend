@@ -39,6 +39,20 @@ FLAGS = (
 STATION = Path("processed/bike/seoul/station/station_weather_grid_snapshots.csv")
 
 
+def check_period(train_start, start, end):
+    for month in (train_start, start, end):
+        try:
+            value = date.fromisoformat(f"{month}-01")
+        except ValueError:
+            raise ValueError("Q04 기간은 YYYY-MM 형식으로 입력하세요.") from None
+        if value.isoformat()[:7] != month or not 1900 <= value.year <= 9998:
+            raise ValueError("Q04 기간은 YYYY-MM 형식으로 입력하세요.")
+    if train_start >= start:
+        raise ValueError("이용량 집계 시작 월은 평가 시작 월보다 앞서야 합니다.")
+    if start > end:
+        raise ValueError("평가 월 순서를 확인하세요.")
+
+
 def months_between(start, end):
     first = date.fromisoformat(start + "-01")
     last = date.fromisoformat(end + "-01")
@@ -258,6 +272,7 @@ def build_q04(
     end="2025-12",
     progress=print,
 ):
+    check_period(train_start, start, end)
     months = months_between(start, end)
     before = date.fromisoformat(start + "-01")
     prior = months_between(train_start, (before - timedelta(days=1)).isoformat()[:7])
@@ -419,8 +434,19 @@ def verify(folder):
     return meta
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description="서울 Q04 고정 실측 표본 생성")
     parser.add_argument("drive", type=Path)
     parser.add_argument("--output", type=Path, default=ROOT)
-    print(build_q04(**vars(parser.parse_args())))
+    parser.add_argument("--train-start", default="2025-01", help="이용량 그룹 산정 시작 월")
+    parser.add_argument("--start", default="2025-07", help="평가 시작 월")
+    parser.add_argument("--end", default="2025-12", help="평가 종료 월 포함")
+    args = parser.parse_args(argv)
+    try:
+        print(build_q04(**vars(args)))
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

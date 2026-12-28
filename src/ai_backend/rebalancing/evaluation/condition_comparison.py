@@ -28,6 +28,8 @@ def replay_options(region: str) -> dict[str, str]:
             continue
         try:
             meta = read_manifest(folder.name, region)
+            if meta["schema"] == 1:
+                continue
             preset = meta["preset"]
             policy = meta["policy"]
             kind = policy["kind"]
@@ -65,8 +67,13 @@ def replay_cases(ids, region: str) -> tuple[list[dict], list[str]]:
     """같은 날짜와 시민 시드에 해당하는 저장 기록 한 쌍을 집계한다."""
     baseline, candidate = SCENARIOS[region]
     groups = defaultdict(dict)
+    skipped = []
     for key in dict.fromkeys(ids):
         meta, report = read_report(key, region)
+        # 이전 선택값으로 다시 요청해도 재생 전용 기록은 정상 쌍을 가리지 않는다.
+        if meta["schema"] == 1:
+            skipped.append(f"{meta['day']} · {key[:8]} · 구판 재생 전용 기록입니다.")
+            continue
         preset = meta["preset"]
         kind = meta["policy"]["kind"]
         if (preset, kind) not in ((baseline, "rule"), (candidate, candidate)):
@@ -77,7 +84,7 @@ def replay_cases(ids, region: str) -> tuple[list[dict], list[str]]:
                 f"{meta['day']} 시드 {meta['seed']}의 {preset} 기록을 하나만 선택하세요."
             )
         pair[preset] = (meta, report)
-    cases, skipped = [], []
+    cases = []
     checkpoint = None
     for (day, seed), pair in sorted(groups.items()):
         if pair.keys() != {baseline, candidate}:
@@ -97,6 +104,8 @@ def replay_cases(ids, region: str) -> tuple[list[dict], list[str]]:
             policy["run_id"],
             policy["steps"],
             policy["sha256"],
+            right["code_sha256"],
+            right["ortools"],
             tuple(
                 right[k]
                 for k in ("purpose", "minutes", "experiment", "intercept", "budget")
@@ -105,7 +114,7 @@ def replay_cases(ids, region: str) -> tuple[list[dict], list[str]]:
         )
         if checkpoint is not None and key != checkpoint:
             raise ValueError(
-                "하루 기록은 체크포인트·예측기·실험 조건을 맞춰 선택하세요."
+                "하루 기록은 체크포인트·예측기·실험 조건과 계산 코드·OR-Tools 판본을 맞춰 선택하세요."
             )
         checkpoint = key
         cases.append(

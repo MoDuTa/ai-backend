@@ -10,7 +10,7 @@ import pytest
 from test_prediction_horizons import EXPECTED, make_month
 
 from ai_backend.features.regions import DAEJEON, SEOUL
-from ai_backend.rebalancing.evaluation.periods import check_model_period
+from ai_backend.rebalancing.evaluation.periods import PeriodConflict, check_model_period
 from ai_backend.training import train_model_c as model_training
 from ai_backend.training.build_targets import (
     ESTIMATED_TARGET_BASIS,
@@ -132,6 +132,27 @@ def test_study_and_saved_model_record_actual_boundaries(tmp_path, monkeypatch, r
     rows["optuna_training"]["target_end"] = "2025-07-01T00:10:00+09:00"
     with pytest.raises(ValueError, match="정답 종료 시각"):
         check_model_period(record, future, "본 실험")
+
+
+def test_generated_boundaries_keep_partial_evidence_and_cutoff_checks():
+    row = {
+        "partition": "training",
+        "kind": "transactions",
+        "minutes": 120,
+        "prediction_at": "2025-06-30T22:00:00+09:00",
+        "split_end": "2025-07-01T00:00:00+09:00",
+    }
+    evidence = {
+        "schema_version": 1,
+        "artifact_available_at": "2025-07-01T00:00:00+09:00",
+        "targets": [row],
+    }
+    record = {"training_months": ["2025-06"], "period_evidence": evidence}
+    missing = check_model_period(record, date(2025, 7, 2), "검증")
+    assert {"targets[0].target_end", "120분 학습 정답 경계"} <= set(missing)
+    # 종료 시각 증빙이 누락돼도 예측 시각과 120분으로 마감 침범을 알 수 있다.
+    with pytest.raises(PeriodConflict, match="분할 경계"):
+        check_model_period(record, date(2025, 7, 1), "검증", lead_minutes=2)
 
 
 def test_seoul_attests_only_estimates_retained_after_masking(tmp_path):

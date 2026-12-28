@@ -116,3 +116,58 @@ def test_training_rejects_preview_from_a_different_split(tmp_path, monkeypatch):
     )
     with pytest.raises(ValueError, match="선택 후 공유 날짜표가 바뀌었습니다"):
         rl_training.train_region(tmp_path, request, lambda **kw: None, Event())
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("late_selection", [False, True])
+def test_sparse_training_checks_model_and_all_selected_features_before_usage(
+    tmp_path, monkeypatch, region, late_selection
+):
+    from ai_backend.rebalancing.evaluation import input_versions, supervised
+    from ai_backend.rebalancing.evaluation.periods import PeriodConflict
+    from ai_backend.rebalancing.evaluation.preflight import Preflight
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    area = get_region(region)
+    split = load_registered_split(region)
+    training = split.dates(DateRole.TRAIN)
+    first = next(day for day in training if day.month == 2)
+    last = training[-1]
+    request = RunRequest(
+        "sparse",
+        "E",
+        training[0],
+        last,
+        42,
+        2,
+        region=region,
+        model_id="model-" + "0" * 64,
+        selected_days=(last, first),
+    )
+    metadata = {
+        "model": request.model_id,
+        "training_months": [f"{first.year - 1}-12"],
+        "tuning_months": [f"{first.year}-02" if late_selection else f"{first.year}-01"],
+    }
+    source = SimpleNamespace(metadata=metadata)
+    monkeypatch.setattr(supervised, "ModelCSource", lambda *a, **kw: source)
+    monkeypatch.setattr(
+        rl_training, "prediction_models", lambda *a: ({}, {request.model_id: tmp_path})
+    )
+    monkeypatch.setattr(
+        rl_training, "_inputs", lambda *a: pytest.fail("학습 자료 사용")
+    )
+
+    def check_features(model, days, purpose, *, label):
+        assert not late_selection and model is source and days == (first, last)
+        raise PeriodConflict("피처 시각 충돌", days=[last])
+
+    monkeypatch.setattr(input_versions, "check_feature_periods", check_features)
+    inputs = SimpleNamespace(datasets=lambda drive: tmp_path)
+    audit = Preflight(area, request.days, "training", request.purpose, request.run_id)
+    expected = "마지막 월" if late_selection else "피처 시각 충돌"
+    with pytest.raises(PeriodConflict, match=expected), audit:
+        rl_training._prepare(
+            tmp_path, request, lambda **kw: None, area, inputs, None, audit
+        )

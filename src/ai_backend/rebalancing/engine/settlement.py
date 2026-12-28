@@ -8,7 +8,7 @@ from .balance import BikeBalance
 from .citizens import CitizenChoice
 from .events import EventKind, EventResult, Trip, TruckCompletion
 from .mileage import MileageState, Payment
-from .rewards import REWARD_WEIGHTS, StepReward
+from .rewards import REWARD_WEIGHTS, StepReward, WalkOpening
 
 # P46 실측 전 임시 비교 조건. 두 지역·모든 정책에 동일하게 적용한다.
 DEFAULT_SETTLEMENT_MINUTES = 120
@@ -24,6 +24,7 @@ class ClosingState:
     moves: tuple[CitizenChoice, ...]
     trucks: dict[str, dict]
     scheduled: tuple[TruckCompletion, ...]
+    walk_opening: WalkOpening
 
     def summary(self) -> dict:
         claims = self.ledger.pending.values()

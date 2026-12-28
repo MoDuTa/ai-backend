@@ -4,7 +4,7 @@
 
 10분 간격의 기준 시각마다 대여소별 수요를 예측합니다. 현재 재고를 알면 **30분·60분·120분 뒤**의 재고도 추정할 수 있습니다. 시뮬레이션에서는 같은 날의 이용 요청에 서로 다른 정책을 적용해 대여·반납 실패가 얼마나 줄고 마일리지와 차량 운행 비용이 얼마나 드는지 비교합니다.
 
-[빠른 시작](#빠른-시작) · [서울 학습](docs/seoul/QUICKSTART.md) · [대전 학습](docs/daejeon/QUICKSTART.md) · [재배치 실험](docs/rebalancing/dashboard.md) · [API 계약](docs/deployment.md#지자체-통합-api-계약)
+[기술 문서 목차](docs/README.md) · [빠른 시작](#빠른-시작) · [서울 학습](docs/platform/guide.md#서울-따릉이-첫-실행) · [대전 학습](docs/platform/guide.md#대전-타슈-첫-실행) · [재배치 실험](docs/simulation/rebalancing.md) · [API 계약](docs/inference/api.md)
 
 ## 작동 방식
 
@@ -31,7 +31,7 @@ flowchart LR
 <details>
 <summary>서울 120분 예측 모델 학습 화면 보기</summary>
 
-![서울 지역 학습 데이터와 모델 6개를 선택하는 학습 관리 화면](docs/seoul/images/training.png)
+![서울 지역 학습 데이터와 모델 6개를 선택하는 학습 관리 화면](docs/images/seoul/training.png)
 
 </details>
 
@@ -43,7 +43,7 @@ Python 3.13과 [uv](https://docs.astral.sh/uv/)를 준비하고 저장소 루트
 uv run --locked python -m ai_backend.ui.dashboard
 ```
 
-[로컬 대시보드](http://127.0.0.1:8080)에서 지역을 선택합니다. 실자료로 학습하려면 **데이터 목록·생성**에서 공유 Google Drive의 `bike-ai` 폴더를 지정하고 월별 입력 상태를 확인하세요. 강화학습에는 [추가 실행 환경](docs/cli.md#강화학습)이 필요합니다.
+[로컬 대시보드](http://127.0.0.1:8080)에서 지역을 선택합니다. 실자료로 학습하려면 **데이터 목록·생성**에서 공유 Google Drive의 `bike-ai` 폴더를 지정하고 월별 입력 상태를 확인하세요. 강화학습에는 [추가 실행 환경](docs/platform/guide.md#강화학습)이 필요합니다.
 
 ## 기술 스택
 
@@ -57,7 +57,6 @@ uv run --locked python -m ai_backend.ui.dashboard
 
 ## 더 알아보기
 
-- **데이터 준비** · [수집](docs/collection.md) · [정제](docs/preprocessing.md) · [공통 학습셋](docs/unified-training-dataset.md) · [Drive와 PC Worker](docs/storage.md)
-- **모델 실험** · [학습 및 평가](docs/training/README.md) · [강화학습 설계](docs/reinforcement/README.md) · [재배치 엔진](docs/rebalancing/README.md)
-- **개발과 운영** · [폴더 구조](docs/structure.md) · [실행 명령](docs/cli.md) · [서버와 API](docs/deployment.md) · [화면 설계](Design.md)
-- **팀 작업** · [작업 가이드](AGENTS.md) · [협업 규칙](https://github.com/MoDuTa/.github/blob/main/CONTRIBUTING.md)
+- [서울 데이터](docs/data/seoul.md) · [대전 데이터](docs/data/daejeon.md) · [실험 계획](docs/experiments/plan.md) · [평가 결과](docs/README.md#평가-결과)
+- [학습 플랫폼](docs/platform/architecture.md) · [지도학습](docs/models/supervised.md) · [강화학습](docs/models/reinforcement.md) · [추론 서버](docs/inference/architecture.md)
+- [AI 작업 규칙](AGENTS.md) · [협업 규칙](https://github.com/MoDuTa/.github/blob/main/CONTRIBUTING.md)

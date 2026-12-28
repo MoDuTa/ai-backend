@@ -155,6 +155,19 @@ def feature_columns(paths: list[Path]) -> tuple[str, ...]:
         fields = {field.name: field.type for field in schema}
         if not set(KEYS).issubset(fields):
             raise ValueError(f"대여소·시각 키를 찾을 수 없습니다. {path.parent.name}")
+        # 시각은 모델 입력에서 빠지지만 추론 시 시간 범위를 비교하는 데 필요하다.
+        time_type = fields["prediction_at_kst"]
+        if not pa.types.is_timestamp(time_type):
+            raise ValueError(
+                f"{path.parent.name} prediction_at_kst 자료형은 TIMESTAMP여야 합니다. "
+                f"현재 자료형은 {time_type}입니다."
+            )
+        # 월별 생성기의 KST 자정 경계가 DuckDB 세션 시간대에 따라 바뀌지 않게 한다.
+        if time_type.tz is not None:
+            raise ValueError(
+                f"{path.parent.name} prediction_at_kst를 KST로 변환한 뒤 "
+                "시간대 정보가 없는 TIMESTAMP로 저장하세요."
+            )
         features = {
             name: dtype
             for name, dtype in fields.items()

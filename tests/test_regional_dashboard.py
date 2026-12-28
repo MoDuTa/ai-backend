@@ -28,11 +28,16 @@ async def select_daejeon(user):
 
 @pytest.mark.parametrize("tab", ["rl", "simulation"])
 def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
+    from ai_backend.rebalancing.date_split import load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
     from ai_backend.ui.tab_state import TabState
 
     monkeypatch.chdir(tmp_path)
     drive = tmp_path / "drive"
     (drive / "regions/daejeon").mkdir(parents=True)
+    if tab == "rl":
+        for area in ("seoul", "daejeon"):
+            publish_date_split(drive, load_registered_split(area))
     state = TabState("test", {"configured": str(drive), "region": "daejeon", "tab": tab})
     page = partial(dashboard, drive, tmp_path / "datasets", tmp_path / "models", state=state)
 
@@ -59,10 +64,14 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
                 await user.should_see("모의 초기값")
                 [policy] = [t for t in user.find(kind=ui.toggle).elements if "E" in t.options]
                 assert set(policy.options) == {"E"}
-                [start] = user.find(kind=ui.input, content="학습 시작일").elements
-                assert start.value == "2026-05-04"
+                await user.should_see(marker="rl-date-2026-01-01", retries=100)
+                [start] = user.find(kind=ui.select, marker="rl-first-month").elements
+                [end] = user.find(kind=ui.select, marker="rl-last-month").elements
+                assert start.value == end.value == "2026-01"
                 with user:
-                    start.set_value("2026-05-03")
+                    start.set_value("2026-05")
+                    end.set_value("2026-06")
+                await user.should_see(marker="rl-date-2026-05-01", retries=100)
             with user:
                 region.set_value("seoul")
             await user.should_not_see("대전은 NASA", retries=100)
@@ -70,7 +79,8 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
             if tab == "rl":
                 await user.should_see("서울 전역", retries=100)
                 assert set(policy.options) == {"E", "F"}
-                assert start.value == "2025-02-12"
+                await user.should_see(marker="rl-date-2025-01-01", retries=100)
+                assert start.value == end.value == "2025-01"
             else:
                 await user.should_see(marker="map-seoul")
                 await user.should_see("서울 전체 보기")
@@ -96,7 +106,8 @@ def test_regional_policy_tabs(tmp_path, monkeypatch, tab):
                 await user.should_see("대전 전역", retries=100)
                 await user.should_see("모의 초기값")
                 assert set(policy.options) == {"E"}
-                assert start.value == "2026-05-03"
+                await user.should_see(marker="rl-date-2026-05-01", retries=100)
+                assert (start.value, end.value) == ("2026-05", "2026-06")
                 user.find(kind=ui.tab, content="시뮬레이션").click()
                 await user.should_see(marker="map-daejeon")
                 await user.should_not_see(marker="map-seoul")

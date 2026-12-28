@@ -234,6 +234,9 @@ def test_daejeon_day_validation_accepts_an_earlier_registered_day(
 ):
     from dataclasses import replace
 
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+
     from ai_backend.rebalancing import date_split_sharing, policy_checkpoints
     from ai_backend.rebalancing.date_split import DateRole, DateSplit, SplitDay
     from ai_backend.rebalancing.policies import NoMileage
