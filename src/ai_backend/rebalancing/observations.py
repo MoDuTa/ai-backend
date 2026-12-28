@@ -10,6 +10,11 @@ import numpy as np
 from .contracts import NetworkSnapshot, PolicyInput, StationState
 from .contracts.state import _identifier
 
+RECENT_COLUMNS = tuple(
+    f"recent_{direction}_{minutes}m"
+    for minutes in (10, 30, 60)
+    for direction in ("rentals", "returns")
+)
 STATION_COLUMNS = (
     "operating",
     "capacity",
@@ -23,12 +28,7 @@ STATION_COLUMNS = (
     "returns_60m_ratio",
     "inventory_30m_ratio",
     "inventory_60m_ratio",
-    "recent_rentals_10m",
-    "recent_returns_10m",
-    "recent_rentals_30m",
-    "recent_returns_30m",
-    "recent_rentals_60m",
-    "recent_returns_60m",
+    *RECENT_COLUMNS,
     "pending_delivery",
     "pending_pickup",
     "in_progress",
@@ -37,7 +37,13 @@ STATION_COLUMNS = (
     "eta_known",
     "neighbor_inventory_ratio",
     "neighbor_inventory_30m_ratio",
+    *(f"{name}_valid" for name in RECENT_COLUMNS),
 )
+RECENT_VALUES = slice(
+    STATION_COLUMNS.index(RECENT_COLUMNS[0]),
+    STATION_COLUMNS.index(RECENT_COLUMNS[-1]) + 1,
+)
+RECENT_VALID = slice(len(STATION_COLUMNS) - len(RECENT_COLUMNS), len(STATION_COLUMNS))
 CENTER_COLUMNS = (
     "time_sin",
     "time_cos",
@@ -49,8 +55,6 @@ CENTER_COLUMNS = (
     "normal_load",
     "damaged_load",
     "free_slots",
-    "budget_remaining",
-    "budget_known",
 )
 
 
@@ -90,7 +94,6 @@ class CityObservation:
     at_target: np.ndarray
     # 고정 슬롯의 결측과 실제 0대를 구분한다. 비활성 행은 배차에도 전달하지 않는다.
     inactive_reason: tuple[str | None, ...]
-    mileage_available: bool = True
 
     def joined(self) -> np.ndarray:
         """센터가 없는 -1 인덱스로 마지막 센터를 잘못 읽지 않는다."""
@@ -134,6 +137,7 @@ def _station_row(station: StationState, obs: PolicyInput) -> tuple:
     first, second = forecast.first_30m, forecast.next_30m
     projection = obs.projections[key]
     eta = station.next_eta
+    recent = station.recent_counts
     assert station.inventory is not None
     return (
         1,
@@ -148,12 +152,7 @@ def _station_row(station: StationState, obs: PolicyInput) -> tuple:
         (first.returns + second.returns) / k,
         projection.after_30m / k,
         projection.after_60m / k,
-        station.recent_10m.rentals,
-        station.recent_10m.returns,
-        station.recent_30m.rentals,
-        station.recent_30m.returns,
-        station.recent_60m.rentals,
-        station.recent_60m.returns,
+        *(0 if value is None else value for value in recent),
         station.pending_delivery or 0,
         station.pending_pickup or 0,
         station.in_progress,
@@ -161,6 +160,7 @@ def _station_row(station: StationState, obs: PolicyInput) -> tuple:
         max(0, (eta - obs.snapshot.at).total_seconds() / 60) if eta else 0,
         eta is not None,
         *_neighbor_ratios(station, obs),
+        *(value is not None for value in recent),
     )
 
 
@@ -194,11 +194,6 @@ def inactive_reason(
         station.pending_delivery is None or station.pending_pickup is None
     ):
         return "missing_work"
-    if any(
-        u.rentals is None or u.returns is None
-        for u in (station.recent_10m, station.recent_30m, station.recent_60m)
-    ):
-        return "missing_usage"
     return None
 
 
@@ -234,19 +229,12 @@ def encode_observation(
         (minutes % 120) / 120,
     )
     centers = np.zeros((len(index), len(CENTER_COLUMNS)), dtype=np.float32)
-    budget = observation.budget
     ready = set()
     for center in snapshot.centers:
         trucks = center_features(center)
         if None in trucks:
             continue
-        # 모든 센터가 같은 잔여율을 본다. 미제공(0, 0)과 소진(0, 1)을 구분한다.
-        centers[index[center.center_id]] = (
-            *time,
-            *trucks,
-            budget.fraction if budget else 0,
-            budget is not None,
-        )
+        centers[index[center.center_id]] = (*time, *trucks)
         ready.add(center.center_id)
 
     n = len(layout.station_ids)
@@ -280,5 +268,4 @@ def encode_observation(
         active,
         at_target,
         tuple(reasons),
-        mileage_available=budget is None or budget.can_offer,
     )

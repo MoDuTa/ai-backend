@@ -538,6 +538,7 @@ def train_workflow_model(
             rental_dir=input_path(drive, RENTAL_COUNTS)
             if request.region == SEOUL
             else None,
+            demand_drive=drive,
             rounds=request.rounds,
             settings=request.settings,
             algorithm=request.algorithm,

@@ -116,6 +116,9 @@ def summarize_case(case, training_seed):
         "return_limit": limits.pop(),
         "training_seed": training_seed,
         "citizen_seed": case["citizen_seed"],
+        "opening_remaining": (f["mileage"].get("budget") or {}).get(
+            "opening_remaining"
+        ),
         "totals": totals,
         "affected": len(case["worsened"]["station_attempts"]),
         "forecast_ready": all(
@@ -163,7 +166,7 @@ def compare(rows, *, budget):
     ):
         raise ValueError("비어 있거나 중복 또는 누락된 날짜·시드 조합입니다.")
     if type(budget) is not int or budget < 0:
-        raise ValueError("검증용 일 예산을 지정하세요.")
+        raise ValueError("검증용 월 예산을 지정하세요.")
     limits = {row.get("return_limit", "100%") for row in rows}
     if len(limits) != 1:
         raise ValueError("시민 반납 상한이 다른 실험은 합산할 수 없습니다.")
@@ -185,8 +188,15 @@ def compare(rows, *, budget):
             for k in ("rental_failure_rate", "return_failure_rate")
         },
         "distance_m": delta["distance_m"] <= 0,
-        "daily_budget": all(
-            r["totals"]["F"]["approved_points"] <= budget for r in rows
+        "monthly_budget": all(
+            r["totals"]["F"]["approved_points"]
+            <= min(
+                budget,
+                r["opening_remaining"]
+                if r.get("opening_remaining") is not None
+                else budget,
+            )
+            for r in rows
         ),
         "forecast_ready": all(r["forecast_ready"] for r in rows),
     }

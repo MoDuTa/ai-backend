@@ -78,6 +78,17 @@ def compare_replays(left, right, region=SEOUL):
         "purpose"
     ) != second.get("purpose"):
         raise ValueError("같은 재생 판본과 실행 용도의 기록만 비교할 수 있습니다.")
+    versions = {
+        meta["execution"]["observation_schema_version"]
+        for meta in (first, second)
+        if "observation_schema_version" in meta.get("execution", {})
+    }
+    if len(versions) > 1:
+        raise ValueError("정책의 관측 판본이 다릅니다.")
+    if first.get("execution", {}).get("environment_version") != second.get(
+        "execution", {}
+    ).get("environment_version"):
+        raise ValueError("정책의 환경·행동 판본이 다릅니다.")
     from ..experiment_settings import Experiment
 
     if Experiment(**first.get("experiment", {})) != Experiment(
@@ -92,6 +103,10 @@ def compare_replays(left, right, region=SEOUL):
     ):
         raise ValueError("타슈 초기 조건 또는 수요 예측 입력이 다릅니다.")
     sig1, sig2 = first["signature"], second["signature"]
+    if sig1.get("citizen_response") != sig2.get("citizen_response"):
+        raise ValueError("시민 반응 모형이 다른 재생 기록입니다.")
+    if sig1.get("opening_sha256") != sig2.get("opening_sha256"):
+        raise ValueError("첫 관측의 기준 재고 또는 전날 거래가 다릅니다.")
     # 반납 상한이 기록되지 않은 이전 실행은 거치대 100%에서 반납을 막았다.
     if sig1.get("return_limit", "100%") != sig2.get("return_limit", "100%"):
         raise ValueError("시민 반납 상한이 다른 기록은 정책 효과를 비교할 수 없습니다.")

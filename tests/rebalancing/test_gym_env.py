@@ -27,7 +27,6 @@ from ai_backend.rebalancing.engine import (
 from ai_backend.rebalancing.engine.mileage import experiment_limits
 from ai_backend.rebalancing.joint_policy import ActionSpace
 from ai_backend.rebalancing.observations import SlotLayout, encode_observation
-from ai_backend.rebalancing.policies import ForecastMileage
 from ai_backend.rebalancing.predictors import FixedDemandPredictor
 
 gym = pytest.importorskip("gymnasium", reason="uv run --locked --group rl pytest")
@@ -64,7 +63,7 @@ PREDICTOR = FixedDemandPredictor(StationForecast(ZERO, ZERO, ZERO))
 
 def build(day, seed, *, predictor=PREDICTOR, **kwargs):
     trips = (
-        [Trip("t", AT + timedelta(minutes=2), AT + timedelta(minutes=6), "A", "B")]
+        [Trip("t", AT + timedelta(minutes=2), AT + timedelta(minutes=7), "A", "B")]
         if day == FIRST
         else []
     )
@@ -94,47 +93,43 @@ def test_gymnasium_checker_and_reproducible_reset(space):
     again, other = env.reset(seed=12)
     np.testing.assert_array_equal(first, again)
     assert info == other
-    assert first.dtype == np.float32 and first.shape == (3, 38)
+    assert first.dtype == np.float32 and first.shape == (3, 42)
     assert env.action_space.nvec.tolist() == [space.width] * 3
 
 
 @pytest.mark.parametrize(
     ("space", "action"), [(ActionSpace.MILEAGE, 1), (ActionSpace.JOINT, 3)]
 )
-def test_shared_budget_observation_and_mileage_only_mask(space, action):
-    def limited(day, seed):
-        return build(
-            day,
-            seed,
-            mileage_limits=experiment_limits(150),
-            mileage_opening=MileageState(AT, {}),
-        )
+def test_monthly_budget_is_not_an_observation_or_mask(space, action):
+    def run(budget):
+        def limited(day, seed):
+            return build(
+                day,
+                seed,
+                mileage_limits=experiment_limits(budget),
+                mileage_opening=MileageState(AT, {}),
+            )
 
-    env = RebalancingEnv([FIRST], LAYOUT, limited, space=space)
-    obs, _ = env.reset(seed=7)
-    np.testing.assert_array_equal(obs[:2, -2:], [[1, 1], [1, 1]])
-    assert env.action_masks()[action]
-    obs, _, _, _, info = env.step([action, 0, 0])
-    assert info["budget_remaining"] == 50 and info["seoul"]["approved_points"] == 100
-    np.testing.assert_allclose(obs[:2, -2:], [[1 / 3, 1], [1 / 3, 1]])
-    allowed = env.action_masks().reshape(3, space.width)
-    assert allowed[:, 0].all() and not allowed[:, action:].any()
-    if space is ActionSpace.JOINT:
-        assert allowed[0, :3].all()
-    assert env.step([action, 0, 0])[-1]["blocked_actions"] == 1
-    assert env.reset(seed=7)[0][0, -2] == 1
+        env = RebalancingEnv([FIRST], LAYOUT, limited, space=space)
+        obs, _ = env.reset(seed=7)
+        mask = env.action_masks()
+        assert mask[action]
+        _, _, _, _, info = env.step([action, 0, 0])
+        assert "budget_remaining" not in info
+        return obs, mask, info, env.action_masks(), env.last_monthly_remaining
+
+    low, high = run(50), run(500)
+    for idx in (0, 1, 3):
+        np.testing.assert_array_equal(low[idx], high[idx])
+    assert low[2]["seoul"]["approved_points"] == 0
+    assert high[2]["seoul"]["approved_points"] == 100
+    assert high[4] == 400
 
 
-def test_zero_unknown_and_partial_budget():
+def test_budget_not_in_rule_input():
     base = build(FIRST, 7).observe()
-    unknown = encode_observation(base)
-    assert unknown.mileage_available and not unknown.centers[0, -2:].any()
-    empty = replace(base, budget=CityBudget(0, 0))
-    assert encode_observation(empty).centers[0, -2:].tolist() == [0, 1]
-    assert not encode_observation(empty).mileage_available
-    assert ForecastMileage().decide(empty)["A"].mileage.value == "none"
-    partial = replace(base, budget=CityBudget(150, 50, partial=True))
-    assert encode_observation(partial).mileage_available
+    assert not hasattr(base, "budget")
+    assert not hasattr(encode_observation(base), "mileage_available")
     with pytest.raises(ValueError):
         CityBudget(50, 100)
 
@@ -143,8 +138,8 @@ def test_dates_share_slots_holidays_and_masks_without_mutating_the_caller():
     env = environment()
     obs, info = env.reset(options={"day": FIRST})
     assert info["active"] == 2 and info["inactive"] == {"absent": 1}
-    assert not obs[2].any() and obs[0, 29] == 0
-    assert env.action_masks().reshape(3, 9).sum(axis=1).tolist() == [9, 3, 1]
+    assert not obs[2].any() and obs[0, -7] == 0
+    assert env.action_masks().reshape(3, 15).sum(axis=1).tolist() == [15, 5, 1]
     obs.fill(999)
     env.action_masks().fill(True)
     raw = np.array([0, 8, 1])
@@ -157,8 +152,8 @@ def test_dates_share_slots_holidays_and_masks_without_mutating_the_caller():
     # 새 날짜에는 첫날의 차량·거래·정책 상태가 남지 않는다.
     obs, info = env.reset(options={"day": SECOND})
     assert info["total_blocked_actions"] == 0 and info["bike_total"] == 3
-    assert not obs[:2].any() and obs[2, 29] == 1
-    assert env.action_masks().reshape(3, 9).sum(axis=1).tolist() == [1, 1, 9]
+    assert not obs[:2].any() and obs[2, -7] == 1
+    assert env.action_masks().reshape(3, 15).sum(axis=1).tolist() == [1, 1, 15]
 
 
 @pytest.mark.parametrize(
@@ -219,7 +214,7 @@ def test_invalid_actions_do_not_advance_and_engine_errors_propagate(monkeypatch)
     engine = build(FIRST, 1)
     env = RebalancingEnv([FIRST], LAYOUT, lambda *_: engine)
     env.reset()
-    for invalid in ([0, 0], [True, 0, 0], [0, 9, 0], [1.0, 0.0, 0.0], [-1, 0, 0]):
+    for invalid in ([0, 0], [True, 0, 0], [0, 15, 0], [1.0, 0.0, 0.0], [-1, 0, 0]):
         with pytest.raises(ValueError):
             env.step(invalid)
     assert engine.snapshot.at == AT

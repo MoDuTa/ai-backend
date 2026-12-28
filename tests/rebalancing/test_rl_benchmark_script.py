@@ -63,7 +63,7 @@ def test_meter_preserves_boundary_order_bikes_and_payments(bench):
             initial,
             [
                 Trip("out", at, boundary, "A", "B"),
-                Trip("back", boundary, boundary + timedelta(minutes=1), "B", "A"),
+                Trip("back", boundary, boundary + timedelta(minutes=5), "B", "A"),
             ],
         )
         engine.schedule_completion(
@@ -154,24 +154,28 @@ def test_regression_summary_keeps_repeats_separate_and_checks_counts(bench, tmp_
 
 
 @pytest.mark.parametrize(
-    "mode,active", [(m, True) for m in ("01", "02", "06", "07", "08")] + [("08", False)]
+    "mode,active,recent",
+    [(m, True, True) for m in ("01", "02", "06", "07", "08")]
+    + [("08", False, False), ("08", True, False)],
 )
-def test_steps_on_small_network(bench, tmp_path, mode, active):
+def test_steps_on_small_network(bench, tmp_path, mode, active, recent):
     if mode in ("07", "08"):
         pytest.importorskip("gymnasium")
     if mode == "08":
         pytest.importorskip("torch")
     at = datetime(2025, 7, 2, tzinfo=timezone(timedelta(hours=9)))
-    usage = Usage(0, 0) if active else Usage()
+    usage = Usage(0, 0) if recent else Usage()
     steps = 2 if active else 1
     stations = tuple(
-        StationState(str(i), None, 10, count, True, usage_history=(usage,) * 6)
+        StationState(str(i), None, 10, count, active, usage_history=(usage,) * 6)
         for i, count in enumerate([0, 6, 12], 1)
     )
     locations = {str(i): (37.5, 127 + i / 1000) for i in range(1, 4)}
     city = mock_network(NetworkSnapshot(at, stations), locations, 1)
     data = CityDay("2025-06", city, locations, (), (), frozenset(), {}, {}, 0, ())
-    args = Namespace(day=at.date(), steps=steps, seed=42, out=tmp_path, device="cpu")
+    args = Namespace(
+        day=at.date(), steps=steps, seed=42, out=tmp_path, device="cpu", lead_minutes=0
+    )
     predictor = FixedDemandPredictor(
         StationForecast(Demand(1, 1), Demand(1, 1), Demand(2, 2))
     )
@@ -188,6 +192,10 @@ def test_steps_on_small_network(bench, tmp_path, mode, active):
         assert [item["active"] for item in meter.coverage] == [
             3 if active else 0
         ] * steps
+        assert [item["complete_recent"] for item in meter.coverage] == [
+            3 if active and recent else 0
+        ] * steps
+        assert all(len(item["valid_recent"]) == 6 for item in meter.coverage)
         if mode == "08":
             assert meter.totals["trained_actions"] == (6 if active else 0)
             if not active:

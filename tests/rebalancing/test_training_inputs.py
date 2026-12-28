@@ -254,7 +254,7 @@ def test_feature_copy_before_usage(phase, change, tmp_path, monkeypatch, monthly
         raise RuntimeError("첫 예측")
 
     monkeypatch.setattr(supervised, "copyfile", publish_then_copy)
-    monkeypatch.setattr(supervised, "fixed_forecasts", first_read)
+    monkeypatch.setattr(supervised, "DynamicForecast", first_read)
     error = {"append": "첫 예측", "evidence": "명세가 변경", "checksum": "체크섬"}
     with pytest.raises(
         RuntimeError if change == "append" else ValueError, match=error[change]

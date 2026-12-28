@@ -153,7 +153,11 @@ def run_batch(
     with (
         TemporaryDirectory(dir=root, prefix=".pending-") as tmp,
         Preflight(
-            area, days, "test" if _trial else "batch", purpose, output.name
+            area,
+            days,
+            "test" if _trial else "batch",
+            purpose,
+            output.name,
         ) as audit,
     ):
         if test_days and max(days) >= min(test_days):
@@ -167,6 +171,7 @@ def run_batch(
         )
         spec = next(iter(records.values()))["E"]["spec"]
         experiment = Experiment(**spec.get("experiment", {}))
+        audit.set_lead(experiment.lead_minutes)
         training = spec["inputs"]["days"]
         # 이전 일괄 기록은 학습 날짜 목록만 저장했고 시민 반응은 기본값이었다.
         intercept = (
@@ -183,7 +188,16 @@ def run_batch(
         audit.report["training_seeds"] = list(pairs)
         stage.mkdir()
         datasets = datasets or inputs.datasets(drive)
-        source = ModelCSource(model_c, datasets, Path(tmp), days, region=area.id)
+        source = ModelCSource(
+            model_c,
+            datasets,
+            Path(tmp),
+            days,
+            region=area.id,
+            lead_minutes=experiment.lead_minutes,
+            dynamic=True,
+            drive=drive,
+        )
         for pair in records.values():
             trained = pair["E"]["spec"].get("predictor_version", "")
             if trained and trained != "model-c:" + source.metadata["model"]:
@@ -200,14 +214,21 @@ def run_batch(
         )
         if test_days:
             check_model_period(
-                source.metadata, min(test_days), "최종 시험", independent=True
+                source.metadata,
+                min(test_days),
+                "최종 시험",
+                independent=True,
+                lead_minutes=experiment.lead_minutes,
             )
         if any(
             pair["E"]["spec"].get("predictor_version", "").startswith("model-c:")
             for pair in records.values()
         ):
             check_model_period(
-                source.metadata, date.fromisoformat(training_start), "정책 학습"
+                source.metadata,
+                date.fromisoformat(training_start),
+                "정책 학습",
+                lead_minutes=experiment.lead_minutes,
             )
         if _trial:
             validation = [
@@ -234,7 +255,7 @@ def run_batch(
             record_usage(days, "batch", region)
         for day in sorted(days):
             audit.begin(day)
-            data = inputs.load_day(drive, day, area.directory("cache"))
+            data = audit.load_day(inputs, drive, day, area.directory("cache"))
             average, predictions = checked_predictions(
                 inputs, drive, day, source, versions
             )
@@ -277,7 +298,7 @@ def run_batch(
             code_sha256=code_digest,
             rewards=experiment.weights,
             citizen_intercept=intercept,
-            daily_budget=budget,
+            monthly_budget=budget,
             model_c=source.metadata,
             features=source.months,
             input_versions=versions,

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ai_backend.rebalancing.engine import CitizenResponse
 from ai_backend.rebalancing.engine.mileage import (
-    DEFAULT_DAILY_BUDGET,
+    DEFAULT_MONTHLY_BUDGET,
     experiment_limits,
 )
 from ai_backend.rebalancing.experiment_settings import DEFAULT_EXPERIMENT, Experiment
@@ -28,10 +28,10 @@ class RunRequest:
     steps: int
     completed: int = 0
     region: str = SEOUL
-    budget: int = DEFAULT_DAILY_BUDGET
+    budget: int = DEFAULT_MONTHLY_BUDGET
     model_id: str | None = None
     models_dir: Path = Path("data/models")
-    intercept: float = -1.5
+    intercept: float | None = -1.5
     experiment: Experiment = DEFAULT_EXPERIMENT
     device: str = "auto"
     purpose: str = DEVELOPMENT
@@ -90,18 +90,18 @@ class SavedRun:
         days = self.spec["inputs"]["days"]
         if not isinstance(days, dict):
             raise TypeError("날짜별 입력 명세가 없습니다.")
-        limits = {day["limits"]["city_daily"] for day in days.values()}
+        limits = {day["limits"].get("city_monthly") for day in days.values()}
         if len(limits) != 1:
-            raise ValueError("날짜별 도시 일 예산이 서로 다릅니다.")
+            raise ValueError("날짜별 도시 월 예산이 서로 다릅니다.")
         return limits.pop()
 
     @property
     def budget_label(self) -> str:
         budget = self.budget
         return (
-            f"일 예산 {budget:,}P"
+            f"월 예산 {budget:,}P"
             if budget is not None
-            else "일 예산 미설정 · 이전 학습"
+            else "월 예산 미설정 · 이전 학습"
         )
 
     @property
@@ -207,11 +207,11 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
 
 
 def prediction_models(models_dir, drive, region):
-    from ai_backend.rebalancing.evaluation.supervised import fixed_columns
+    from ai_backend.rebalancing.evaluation.supervised import supported_columns
     from ai_backend.training.model_catalog import list_model_runs, model_labels
 
     rows, _ = list_model_runs(models_dir, drive, region=region)
-    allowed = fixed_columns(region)
+    allowed = supported_columns(region)
     rows = [
         r for r in rows if r.horizon.max_minutes == 120 and not set(r.columns) - allowed
     ]

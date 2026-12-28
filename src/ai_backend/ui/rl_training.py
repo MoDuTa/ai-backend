@@ -124,7 +124,7 @@ def _inputs(drive, days, report, region, inputs, store, audit, model_c=None):
             forecast = inputs.load_average(drive, day)
         else:
             forecast = model_c(day, usage="training")
-        raw = inputs.load_day(drive, day, cache)
+        raw = audit.load_day(inputs, drive, day, cache)
         audit.inspect(raw, selected=forecast)
         data = replace(
             raw, initial=mock_network(raw.initial, raw.locations, region.centers)
@@ -155,6 +155,9 @@ def _prepare(drive, request, report, region, inputs, store, audit):
             Path(tmp),
             request.days,
             region=region.id,
+            lead_minutes=audit.lead_minutes,
+            dynamic=True,
+            drive=drive,
         )
         if source.metadata["model"] != request.model_id:
             raise ValueError("선택 후 모델 C가 변경되었습니다.")
@@ -222,7 +225,14 @@ def _train(drive, request, report, stop, store):
     report(stage="학습 장치 확인")
     device = resolve_device(request.device)
     report(device_label=device_label(device))
-    with Preflight(region, days, "training", request.purpose, request.run_id) as audit:
+    with Preflight(
+        region,
+        days,
+        "training",
+        request.purpose,
+        request.run_id,
+        lead_minutes=request.experiment.lead_minutes,
+    ) as audit:
         _prepare(drive, request, report, region, inputs, store, audit)
     layout = store.layout
     process = psutil.Process()
@@ -278,7 +288,7 @@ def _train(drive, request, report, stop, store):
                     bool(r and r.startswith("missing_")) for r in city.inactive_reason
                 ),
                 reward=result[1] if collected > saved_steps else None,
-                remaining=result[4]["budget_remaining"],
+                remaining=self.last_monthly_remaining,
                 rss_bytes=process.memory_info().rss,
                 steps_per_second=(collected - request.completed)
                 / max(1e-6, perf_counter() - started)

@@ -140,7 +140,7 @@ uv run --locked python -m ai_backend.api.benchmark --drive-root "$drive" --day 2
 
 첫 터미널에서 `docker compose -f compose.api.yaml down`으로 검증 컨테이너와 전용 네트워크를 정리한다. Docker 없이 [서울 앱](architecture.md#서울-full_plan-로컬-검증)을 직접 실행해도 같은 도구로 측정할 수 있다. 포트와 지자체, 날짜를 맞춘다. 호출 인증이 없어 공개 주소로 열지 않는다.
 
-정책 F를 지정하면 API 시작 시 학습 체크포인트의 `predictor_version`과 실제 예측기를 대조한다. 모델 C는 학습에 사용한 모델 ID, 과거 평균은 알고리즘 판본이 일치해야 한다. 불일치하거나 기록이 없으면 시작을 중단한다. 검증 날짜별 피처와 프로필 체크섬은 응답용 판본에만 포함한다.
+정책 F를 지정하면 API 시작 시 학습 체크포인트의 `predictor_version`과 실제 예측기를 대조한다. 모델 C는 학습에 사용한 모델 ID, 과거 평균은 알고리즘 판본이 일치해야 한다. 서울 로컬 API는 관측 선행 0분만 지원한다. 모델 C를 연결한 정책은 모든 학습일에 고정 예측(`DailyForecast`, `fixed-v1`)을 사용한 경우만 허용한다. 예측 방식이 따로 기록되지 않은 구판은 날짜별 예측기 클래스와 관측 마감으로 확인한다. 동적 예측(`dynamic-v1`)으로 학습한 정책 F는 모델 ID가 같아도 이 API에서 사용할 수 없다. 불일치하거나 확인할 수 없으면 시작을 중단한다. 검증 날짜별 피처와 프로필 체크섬은 응답용 판본에만 포함한다.
 
 모델 C를 검증할 때는 위 컨테이너를 종료하고 같은 Compose 파일에서 빌드 대상을 바꾼다. `MODUTA_API_INPUT`은 서울 학습셋과 선택한 모델 폴더 `selected-model/`를 담은 검증용 루트로 지정한다. 학습셋은 `training_sets/` 또는 `regions/seoul/training_sets/` 아래에 `horizon-120m-v2/<피처 조합>/<기준월>/` 구조로 둔다. 두 경로가 모두 있으면 `training_sets/`를 우선한다. 아래 명령은 Compose의 기본 실행 인자를 덮어쓰므로 포트 전달과 실행 인자를 명시한다.
 

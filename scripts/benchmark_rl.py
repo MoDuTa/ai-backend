@@ -20,20 +20,23 @@ from unittest.mock import patch
 import numpy as np
 
 from ai_backend.rebalancing.adapters import seoul
+from ai_backend.rebalancing.adapters.opening import with_opening
 from ai_backend.rebalancing.benchmark import _peak_bytes
 from ai_backend.rebalancing.contracts import Demand, StationForecast
 from ai_backend.rebalancing.engine import CitizenResponse, core
 from ai_backend.rebalancing.engine.balance import Fleet
 from ai_backend.rebalancing.engine.inventory import InventoryPlanner
 from ai_backend.rebalancing.engine.mileage import (
-    DEFAULT_DAILY_BUDGET,
+    DEFAULT_MONTHLY_BUDGET,
     MileageLedger,
     experiment_limits,
 )
 from ai_backend.rebalancing.evaluation.dispatch import mock_network
 from ai_backend.rebalancing.evaluation.holdout import record_usage
 from ai_backend.rebalancing.evaluation.scenarios import scenario_engine
+from ai_backend.rebalancing.experiment_settings import Experiment
 from ai_backend.rebalancing.fieldops import vehicles
+from ai_backend.rebalancing.observations import RECENT_COLUMNS, RECENT_VALID
 from ai_backend.rebalancing.policies import ForecastMileage, NoMileage
 from ai_backend.rebalancing.predictors import FixedDemandPredictor
 from ai_backend.rebalancing.regions import get_region
@@ -48,14 +51,20 @@ class Meter:
         self.stack = []
         self.totals = Counter()
         self.coverage = []
+        self.inference_ms = {"features": [], "models": [], "total": []}
 
     def decision(self, city):
         # step 이후의 info는 다음 관측이다. 행동을 고르기 직전의 행만 분모에 넣는다.
+        valid = city.stations[city.active, RECENT_VALID].astype(bool)
         self.coverage.append(
             {
                 "at": city.at.isoformat(),
                 "registered": len(city.active),
                 "active": int(city.active.sum()),
+                "complete_recent": int(valid.all(axis=1).sum()),
+                "valid_recent": dict(
+                    zip(RECENT_COLUMNS, valid.sum(axis=0).tolist(), strict=True)
+                ),
                 "inactive": dict(
                     Counter(reason for reason in city.inactive_reason if reason)
                 ),
@@ -70,6 +79,8 @@ class Meter:
             yield
         finally:
             elapsed = clock() - start
+            if key in self.inference_ms:
+                self.inference_ms[key].append(1000 * elapsed)
             self.times[key] += elapsed - self.stack.pop()
             self.calls[key] += 1
             if self.stack:
@@ -134,7 +145,11 @@ class Meter:
             (vehicles, "solve", lambda *a: "B12" if a[7] else "B13"),
         ]:
             self.wrap(stack, obj, name, key)
-        if predictor:
+        if getattr(predictor, "internal_120m", False):
+            self.wrap(stack, type(predictor), "predict", "total")
+            self.wrap(stack, type(predictor), "batch", "features")
+            self.wrap(stack, type(predictor), "score", "models")
+        elif predictor:
             self.wrap(stack, type(predictor), "predict", label)
 
 
@@ -165,6 +180,9 @@ def load(args):
             seoul, "daily_trips", read_cached if args.cache_id else original
         ):
             data = adapter.load_day(args.drive, day, args.cache)
+            data = with_opening(
+                data, args.drive, args.cache, "seoul", args.lead_minutes
+            )
         timings.append(clock() - start)
         if len(timings) == 1:
             summary = data.summary()
@@ -175,7 +193,7 @@ def load(args):
     return replace(data, initial=mock_network(data.initial, data.locations, 6)), timings
 
 
-def forecast(args, meta):
+def forecast(args, meta, *, dynamic=False):
     """저장 피처를 이용하는 기존 모델 C 경로. 실제 추론 비용과 하루 캐시 비용을 분리한다."""
     from ai_backend.rebalancing.evaluation import supervised
 
@@ -192,8 +210,18 @@ def forecast(args, meta):
 
     with TemporaryDirectory(dir=args.out) as tmp:
         source = supervised.ModelCSource(
-            args.model, args.datasets, Path(tmp), (args.day,)
+            args.model,
+            args.datasets,
+            Path(tmp),
+            (args.day,),
+            lead_minutes=args.lead_minutes,
+            dynamic=dynamic,
+            drive=args.drive,
         )
+        if dynamic:
+            day = source(args.day)
+            meta["inference"] = day.metadata
+            return day
         with patch.object(supervised, "nonnegative_estimates", measure):
             day = source(args.day)
         meta[f"batch{args.batch_rows}_s"] = probe
@@ -219,7 +247,8 @@ def run(args, data, mode, predictor, meter):
             NoMileage() if mode == "01" else ForecastMileage(),
             10 if routed else 0,
             CitizenResponse(seed=seed),
-            experiment_limits(DEFAULT_DAILY_BUDGET),
+            experiment_limits(DEFAULT_MONTHLY_BUDGET),
+            experiment=Experiment(lead_minutes=args.lead_minutes),
         )[0]
 
     with ExitStack() as stack:
@@ -255,12 +284,17 @@ def regression_summary(row):
     active = registered = 0
     inactive = Counter()
     checkpoints = {}
+    recent = Counter()
+    complete = 0
     for item in coverage:
         if item["active"] + sum(item["inactive"].values()) != item["registered"]:
             raise ValueError(f"{item['at']} 정책 적용·제외 건수 불일치")
         active += item["active"]
         registered += item["registered"]
         inactive.update(item["inactive"])
+        if "valid_recent" in item:
+            recent.update(item["valid_recent"])
+            complete += item["complete_recent"]
         slot = item["at"][11:16]
         if slot in {"00:00", "00:10", "00:30", "01:00"}:
             checkpoints[slot] = item
@@ -271,6 +305,15 @@ def regression_summary(row):
         "active_pct": 100 * active / registered if registered else None,
         "inactive": inactive,
         "checkpoints": checkpoints,
+        "recent": {
+            "complete": complete,
+            "valid": recent,
+            "valid_pct": {
+                name: 100 * n / active if active else None for name, n in recent.items()
+            },
+        }
+        if recent
+        else None,
         "routing_calls": sum(row["calls"].get(k, 0) for k in ("B12", "B13")),
         "totals": totals,
     }
@@ -327,6 +370,7 @@ def main():
     )
     parser.add_argument("--day", type=date.fromisoformat, default=date(2025, 7, 2))
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--lead-minutes", type=int, choices=(0, 2), default=0)
     parser.add_argument(
         "--device", choices=["cpu", "cuda"], default="cpu", help="08 PPO 장치"
     )
@@ -343,15 +387,15 @@ def main():
     parser.add_argument(
         "--modes",
         nargs="+",
-        choices=["01", "02", "03", "04", "06", "07", "08", "or"],
+        choices=["01", "02", "03", "04", "05", "06", "07", "08", "or"],
         default=["01", "02", "03"],
     )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     if args.cache_id and not re.fullmatch("[0-9a-f]{20}", args.cache_id):
         parser.error("cache-id는 trips-v2 파일명의 20자리 해시입니다.")
-    if "04" in args.modes and not args.model:
-        parser.error("04에는 --model이 필요합니다.")
+    if {"04", "05"}.intersection(args.modes) and not args.model:
+        parser.error("04·05에는 --model이 필요합니다.")
     if args.repeats < 1:
         parser.error("반복 횟수는 양수여야 합니다.")
     args.out.mkdir(parents=True, exist_ok=False)
@@ -361,6 +405,10 @@ def main():
 
     meta = {
         "day": str(args.day),
+        "lead_minutes": args.lead_minutes,
+        "observation_mode": "development_assumed_receipt"
+        if args.lead_minutes
+        else "development_zero_lead",
         "seed": args.seed,
         "steps": args.steps,
         "cache_id": args.cache_id,
@@ -378,8 +426,8 @@ def main():
         predictor = None
         if mode == "03":
             predictor = get_region("seoul").inputs().load_average(args.drive, args.day)
-        elif mode in ("04", "06", "07", "08") and args.model:
-            predictor = forecast(args, mode_meta)
+        elif mode in ("04", "05", "06", "07", "08") and args.model:
+            predictor = forecast(args, mode_meta, dynamic=mode == "05")
         elif mode != "01":
             predictor = FixedDemandPredictor(
                 StationForecast(Demand(1, 1), Demand(1, 1), Demand(2, 2))
@@ -411,6 +459,7 @@ def main():
                 calls=meter.calls,
                 totals=meter.totals,
                 decision_coverage=meter.coverage,
+                inference_ms=meter.inference_ms,
             )
             with (
                 meter.section("log_io"),

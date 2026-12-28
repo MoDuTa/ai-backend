@@ -4,6 +4,7 @@ from dataclasses import asdict
 
 from nicegui import ui
 
+from ai_backend.rebalancing.engine.citizens import PROFILES
 from ai_backend.rebalancing.experiment_settings import Experiment
 from ai_backend.rebalancing.version import DEVELOPMENT
 
@@ -17,6 +18,7 @@ def purpose_field():
 
 
 LABELS = {
+    "lead_minutes": "관측 마감",
     "trucks_per_center": "센터별 트럭 수",
     "speed_kmh": "운행 속도 (km/h)",
     "service_seconds": "대당 상하차 (초)",
@@ -28,18 +30,28 @@ LABELS = {
 }
 
 
+RESPONSE_INTERCEPT = {name: value for value, (name, _) in PROFILES.items()}
+
+
 def response_field():
     return ui.select(
-        {-2.5: "낮음 (−2.5)", -1.5: "기본 (−1.5)", -0.5: "높음 (−0.5)"},
-        value=-1.5,
-        label="시민 반응 강도",
-    ).classes("w-40")
+        {
+            "R0": "R0 · 인지 없음 (지급 유지)",
+            "R1": "R1 · 10% / −2.5",
+            "R2": "R2 기본 · 30% / −1.5",
+            "R3": "R3 · 50% / −0.5",
+        },
+        value="R2",
+        label="시민 반응 (인지율 / 절편)",
+    ).classes("w-56")
 
 
 def describe(experiment, intercept):
+    profile = PROFILES[intercept][0] if intercept in PROFILES else f"절편 {intercept:g}"
     return (
-        f"시민 반응 {intercept:g} · 센터별 트럭 {experiment.trucks_per_center}대 · "
+        f"시민 반응 {profile} · 센터별 트럭 {experiment.trucks_per_center}대 · "
         f"{experiment.speed_kmh:g}km/h · 대당 {experiment.service_seconds}초"
+        f" · 관측 {experiment.lead_minutes}분 전"
     )
 
 
@@ -48,12 +60,17 @@ class ExperimentPanel:
 
     def __init__(self):
         self.controls = {}
+        self.controls["lead_minutes"] = ui.select(
+            {0: "적용 직전 (개발용)", 2: "2분 전 (과거 수신 시각 가정)"},
+            label=LABELS["lead_minutes"],
+            value=0,
+        ).classes("w-full")
         with ui.expansion("트럭 조건과 보상 가중치", icon="tune").classes("w-full"):
             for title, keys in (
                 ("모의 트럭 · 적재 한도 15대", tuple(self.defaults)[:3]),
                 (
                     "단위당 감점 · 값이 클수록 해당 비용을 줄이는 데 집중합니다.",
-                    tuple(self.defaults)[3:],
+                    tuple(Experiment().weights),
                 ),
             ):
                 ui.label(title).classes("subtle")

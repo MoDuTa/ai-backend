@@ -36,12 +36,12 @@ class PolicyDiagnostics:
         self.intervals.append(
             {
                 "at": obs.snapshot.at.strftime("%H:%M"),
+                "observation_cutoff": obs.snapshot.observation_cutoff.isoformat(),
                 **_summary(counts),
                 "approved_points": step.approved_points,
                 "remaining": step.closing_budget.remaining
                 if step.closing_budget
                 else None,
-                "can_offer": obs.budget.can_offer if obs.budget else None,
             }
         )
 

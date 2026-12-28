@@ -594,6 +594,29 @@ def prepared_workflow(tmp_path, monkeypatch):
     return job, request, datasets
 
 
+def test_daejeon_workflow_passes_demand_drive_without_publishing_during_fit(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "drive").mkdir()
+    request = WorkflowRequest(
+        str(tmp_path / "drive"), str(tmp_path / "sets"), str(tmp_path / "models"),
+        str(tmp_path / "tracking"), ("2025-06",), "2025-07", "2025-07", (), False,
+        region="daejeon",
+    )
+    job = create_workflow(tmp_path / "jobs", request)
+    calls = []
+
+    def train(*args, **kwargs):
+        calls.append(kwargs)
+        return Path(request.models) / job.model_id
+
+    monkeypatch.setattr(training_pipeline, "train_model_c", train)
+    training_pipeline.train_workflow_model.fn(job, request, {})
+    assert len(calls) == 1
+    assert calls[0]["demand_drive"] == Path(request.drive)
+    assert calls[0].get("share_drive") is None
+
+
 def test_legacy_request_reuses_v2_after_final_progress_failure(
     prepared_workflow, monkeypatch
 ):

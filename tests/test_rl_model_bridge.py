@@ -110,6 +110,9 @@ def test_real_boosters_to_mileage_policy(tmp_path, monkeypatch):
         train_region(drive, req, lambda **row: None, Event())
         [record], errors = list_runs()
         assert not errors and record.spec["predictor_version"] == "model-c:" + key
+        for day in record.spec["inputs"]["days"].values():
+            assert day["forecast_inference"] == "dynamic-v1"
+            assert day["lead_minutes"] == experiment.lead_minutes
         return record
 
     saved = run(request)

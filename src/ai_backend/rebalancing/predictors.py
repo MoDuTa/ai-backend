@@ -26,6 +26,14 @@ class FixedDemandPredictor:
         self._default = default
         self._by_station = dict(by_station or {})
 
+    def covered_slots(self, ready):
+        """준비 검사에서는 센터 배정 전의 자정 재고를 예측기에 넘기지 않는다."""
+        forecasts = [self._by_station.get(key, self._default) for key in ready]
+        return (
+            SLOTS_PER_DAY * sum(f is not None for f in forecasts),
+            12 * sum(f is not None and f.last_60m is not None for f in forecasts),
+        )
+
     def predict(
         self, snapshot: NetworkSnapshot, *, full_plan: bool
     ) -> dict[str, StationForecast]:
@@ -79,17 +87,19 @@ class HistoricalAveragePredictor:
                 )
             profile[slot] = demand
 
-    def covered_slots(self, stations: set[str]) -> tuple[int, int]:
+    def covered_slots(self, stations: set[str], *, lead_minutes=0) -> tuple[int, int]:
         """실제 예측을 144번 반복하지 않고 연속된 6칸과 전체 계획의 12칸을 센다."""
+        # 월초 첫 마감만 전월에 걸친다. 이후 칸의 연속성은 그대로 유지한다.
+        skip_first = self.day.day == 1 and lead_minutes > 0
         short = full = 0
         for key in stations:
             consecutive = 0
             for end, value in enumerate(self._profiles.get(key, ()), 1):
                 consecutive = 0 if value is None else consecutive + 1
                 if consecutive >= 6 and end <= SLOTS_PER_DAY + 5:
-                    short += 1
+                    short += int(not skip_first or end != 6)
                 if consecutive >= 12 and end % 12 == 0:
-                    full += 1
+                    full += int(not skip_first or end != 12)
         return short, full
 
     @property
@@ -109,6 +119,9 @@ class HistoricalAveragePredictor:
             raise ValueError(
                 f"과거 평균 적용 날짜가 다릅니다: {self.day}, {snapshot.at.date()}"
             )
+        # 월초 자정에는 이번 달 평균의 전월 말 두 분이 아직 마감되지 않았다.
+        if snapshot.observation_cutoff.month != self.day.month:
+            return {}
         start = snapshot.at.hour * 6 + snapshot.at.minute // 10
         forecasts = {}
         for station in snapshot.stations:
