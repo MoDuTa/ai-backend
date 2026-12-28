@@ -13,14 +13,19 @@ from ai_backend.features.publish_directory import publish_directory
 
 from .engine.mileage import experiment_limits
 from .evaluation.comparison import compare, summarize_case
-from .evaluation.input_versions import checked_predictions, freeze_inputs
+from .evaluation.input_versions import (
+    check_feature_periods,
+    checked_predictions,
+    freeze_inputs,
+    same_input_versions,
+)
 from .evaluation.periods import PeriodConflict, check_model_period
 from .evaluation.preflight import Preflight
 from .evaluation.scenarios import run_cases
 from .evaluation.supervised import ModelCSource, digest
 from .experiment_settings import Experiment
 from .regions import SEOUL, get_region
-from .version import DEVELOPMENT, PURPOSES, check_purpose
+from .version import DEVELOPMENT, PURPOSES, check_purpose, code_hash
 
 
 def _check_pair(e, f, days):
@@ -47,7 +52,10 @@ def _check_pair(e, f, days):
             raise ValueError(f"E·F 학습 조건이 다릅니다. {key}")
     training = tuple(date.fromisoformat(d) for d in left["inputs"]["days"])
     if not training or max(training) >= min(days):
-        raise ValueError("정책 학습 마지막 날 이후의 검증일을 선택하세요.")
+        raise PeriodConflict(
+            "정책 학습 마지막 날 이후의 검증일을 선택하세요.",
+            days=[d for d in days if not training or d <= max(training)],
+        )
     if e["steps"] != f["steps"] or any(
         left["policy"][k] != right["policy"][k] for k in ("station_ids", "center_ids")
     ):
@@ -126,8 +134,6 @@ def run_batch(
         or len(set(seeds)) != len(seeds)
     ):
         raise ValueError("중복 없는 검증일과 시민 시드가 필요합니다.")
-    if test_days and max(days) >= min(test_days):
-        raise ValueError("최종 시험일은 검증일 이후로 분리하세요.")
     area = get_region(region)
     if area.mileage_only:
         raise ValueError("대전은 A~G 일괄 실험 대신 마일리지 하루 검증을 사용하세요.")
@@ -138,27 +144,11 @@ def run_batch(
         raise ValueError("최종 시험 후보 지역이 다릅니다.")
     limits = experiment_limits(budget)
     from .evaluation.holdout import check_unused, record_usage
-    from .policy_checkpoints import _code_hash
 
-    check_unused(days, region)
     pinned = {} if _trial is None else {"frozen": _trial.steps}
     if _trial:
         purpose = _trial.entry.get("purpose", DEVELOPMENT)
     check_purpose(purpose)
-    pairs, records = _policies(
-        ids_e, ids_f, days, region=region, purpose=purpose, **pinned
-    )
-    spec = next(iter(records.values()))["E"]["spec"]
-    experiment = Experiment(**spec.get("experiment", {}))
-    training = spec["inputs"]["days"]
-    # 이전 일괄 기록은 학습 날짜 목록만 저장했고 시민 반응은 기본값이었다.
-    intercept = (
-        next(iter(training.values())).get("citizen_intercept", -1.5)
-        if isinstance(training, dict)
-        else -1.5
-    )
-    code_hash = _code_hash()
-    training_start = min(next(iter(records.values()))["E"]["spec"]["inputs"]["days"])
     root = area.directory("experiments")
     root.mkdir(parents=True, exist_ok=True)
     output = root / (_trial.output if _trial else uuid4().hex)
@@ -172,9 +162,31 @@ def run_batch(
             "test" if _trial else "batch",
             purpose,
             output.name,
-            lead_minutes=experiment.lead_minutes,
         ) as audit,
     ):
+        if test_days and max(days) >= min(test_days):
+            raise PeriodConflict(
+                "최종 시험일은 검증일 이후로 분리하세요.",
+                days=[d for d in days if d >= min(test_days)],
+            )
+        check_unused(days, region)
+        pairs, records = _policies(
+            ids_e, ids_f, days, region=region, purpose=purpose, **pinned
+        )
+        spec = next(iter(records.values()))["E"]["spec"]
+        experiment = Experiment(**spec.get("experiment", {}))
+        audit.set_lead(experiment.lead_minutes)
+        training = spec["inputs"]["days"]
+        # 이전 일괄 기록은 학습 날짜 목록만 저장했고 시민 반응은 기본값이었다.
+        intercept = (
+            next(iter(training.values())).get("citizen_intercept", -1.5)
+            if isinstance(training, dict)
+            else -1.5
+        )
+        code_digest = code_hash()
+        training_start = min(
+            next(iter(records.values()))["E"]["spec"]["inputs"]["days"]
+        )
         stage = Path(tmp) / "result"
         audit.policy(training, seeds)
         audit.report["training_seeds"] = list(pairs)
@@ -244,14 +256,24 @@ def run_batch(
                 date.fromisoformat(d) for d in _trial.entry["validation_dates"]
             ]
             versions = freeze_inputs(drive, datasets, source, [*validation, *days])
-            if versions != _trial.entry["input_versions"]:
+            if not same_input_versions(_trial.entry["input_versions"], versions):
                 raise ValueError(
                     "검증 때 고정한 입력 경로 또는 월별 피처·평소 이용량 판본이 다릅니다."
                 )
-            _trial.claim(days, seeds, budget, records, source.metadata, code_hash)
+            audit.report["reserved_missing"] = check_feature_periods(
+                source, days, purpose, label="예약일"
+            )
+            _trial.claim(days, seeds, budget, records, source.metadata, code_digest)
         else:
-            record_usage(days, "batch", region)
             versions = freeze_inputs(drive, datasets, source, [*days, *test_days])
+            audit.report["reserved_missing"] = check_feature_periods(
+                source, test_days, purpose, label="예약일"
+            )
+            audit.report["validation_missing"] = check_feature_periods(
+                source, days, purpose, label="검증일"
+            )
+            # 검증일과 예약일 모두 통과한 뒤 첫 관측 직전에 잠금을 재확인한다.
+            record_usage(days, "batch", region)
         for day in sorted(days):
             audit.begin(day)
             data = audit.load_day(inputs, drive, day, area.directory("cache"))
@@ -294,7 +316,7 @@ def run_batch(
             reserved_test_dates=sorted(d.isoformat() for d in test_days),
             policies=records,
             average_version=inputs.average_version,
-            code_sha256=code_hash,
+            code_sha256=code_digest,
             rewards=experiment.weights,
             citizen_intercept=intercept,
             monthly_budget=budget,
@@ -311,6 +333,7 @@ def run_batch(
         checksum = _save(stage / "summary.json", summary)
         (stage / "COMPLETE").write_text(checksum, encoding="ascii")
         publish_directory(stage, output)
+        audit.published = True
     return output, summary
 
 

@@ -7,6 +7,7 @@ import pytest
 
 from ai_backend.rebalancing.adapters.seoul import SeoulDay
 from ai_backend.rebalancing.contracts import (
+    CenterState,
     Mileage,
     NetworkSnapshot,
     StationAction,
@@ -15,6 +16,7 @@ from ai_backend.rebalancing.contracts import (
 from ai_backend.rebalancing.engine import (
     CitizenResponse,
     EventKind,
+    MileageState,
     Outcome,
     ReturnLimit,
     ReturnOption,
@@ -502,3 +504,97 @@ def test_expected_points_can_be_fractional_and_utility_is_directional():
         engine(response=model).input_signature()["citizen_response"]
         != engine(response=utility).input_signature()["citizen_response"]
     )
+
+
+@pytest.mark.parametrize(
+    "target, direct, expected", [("B", False, 0), ("C", True, 80), ("C", False, 200)]
+)
+def test_detour_then_retry_walks_to_original_destination(target, direct, expected):
+    # B 대신 D로 이동하는 사이 다른 시민이 D의 마지막 자리를 쓴다.
+    other = Trip("other", AT + M, RIDE.end + timedelta(seconds=1), "C", "D")
+    options = {
+        "B": [ReturnOption.from_meters("D", 100)],
+        "D": [ReturnOption.from_meters(target, 100)],
+    }
+    if direct:
+        options[target] = [ReturnOption.from_meters("B", 80)]
+    result = engine(trips=(RIDE, other), options=options, D=2).step({"D": RETURN})
+    final = [e for e in result.events if e.event_id == "ride"][-1]
+    assert (
+        final.retry and final.station_no == target and final.outcome is Outcome.APPLIED
+    )
+    assert final.post_walk_m == expected
+
+
+@pytest.mark.parametrize("case", ["offer", "last_retry", "back_to_origin"])
+def test_midnight_return_resume_matches_continuous_run(case):
+    # 100m 이동은 24초. D가 나중에 차면 재탐색 도착은 더 늦어진다.
+    initial = replace(city(B=3 if case == "last_retry" else 0, D=2), at=AT - 10 * M)
+    # 유도된 D에서 다시 출발해도 재탐색 시간은 원래 목적지 B의 센터에 귀속한다.
+    initial = replace(
+        initial,
+        stations=tuple(replace(s, center_id=s.station_no) for s in initial.stations),
+        centers=tuple(CenterState(s.station_no) for s in initial.stations),
+    )
+    ride = replace(
+        RIDE,
+        start=AT - 9 * M,
+        end=AT - timedelta(seconds=35 if case == "back_to_origin" else 10),
+    )
+    trips = [ride]
+    if case != "offer":
+        trips.append(
+            Trip("fill", AT - 8 * M, ride.end + timedelta(seconds=5), "C", "D")
+        )
+    options = {
+        "B": [ReturnOption.from_meters("D", 100)],
+        "D": [ReturnOption.from_meters("C" if case == "last_retry" else "B", 100)],
+    }
+    config = {"return_options": options, "response": YES}
+    sim = SimulationEngine(initial, trips, **config)
+    sim.step({"A": RENT, **({} if case == "last_retry" else {"D": RETURN})})
+    assert sim.pending_choices["ride"].retry == (case != "offer")
+    restored = SimulationEngine(
+        sim.snapshot,
+        [],
+        carry_in=sim.in_transit.values(),
+        mileage_opening=MileageState.from_dict(sim.mileage_state.to_dict()),
+        **config,
+    )
+    actions = {"B": RETURN} if case == "offer" else {}
+    expected = sim.step(actions)
+    actual = restored.step(actions)
+    assert actual.events == expected.events
+    assert actual.choices == expected.choices == ()
+    assert actual.opportunities == expected.opportunities == ()
+    assert actual.payments == expected.payments
+    assert actual.reward == expected.reward
+    assert restored.mileage_state == sim.mileage_state
+    assert restored.held == sim.held
+    assert restored.balance == sim.balance
+    if case == "last_retry":
+        assert "ride" in restored.held and not actual.payments
+    elif case == "back_to_origin":
+        assert actual.events[0].post_walk_m == 0
+    else:
+        assert actual.events[0].diverted and actual.events[0].post_walk_m == 100
+
+
+def test_midnight_redirected_external_arrival_is_counted_once():
+    ride = Trip("incoming", AT - 8 * M, AT - timedelta(seconds=10), "X", "B")
+    config = {"external_stations": {"X"}, "return_options": NEAR, "response": YES}
+    before = SimulationEngine(replace(city(), at=AT - 10 * M), [ride], **config)
+    before.step({"D": RETURN})
+    assert before.balance.incoming == 1
+    carry = before.in_transit["incoming"]
+    with pytest.raises(ValueError, match="반납지 변경 기록"):
+        SimulationEngine(
+            before.snapshot, [], carry_in=[replace(carry, end=carry.end + M)], **config
+        )
+    with pytest.raises(TypeError, match="이월 운행"):
+        SimulationEngine(before.snapshot, [carry], **config)
+    resumed = SimulationEngine(before.snapshot, [], carry_in=[carry], **config)
+    assert resumed.pending_choices == before.pending_choices
+    assert resumed.step().events == before.step().events
+    assert resumed.balance.incoming == 0
+    assert resumed.balance.total == before.balance.total

@@ -407,7 +407,21 @@ class MonthlyCheckpoint:
                         "월별 검증 임시 파일 정리 실패: %s", path, exc_info=True
                     )
 
+    def demand_inputs(self, month):
+        """재고 파일을 먼저 기록하는 경우에도 기존 기준선에 필요한 입력을 보존한다."""
+        inputs = {}
+        for suffix in (".json", ".partial.json"):
+            record = self._read_payload(self.root / (month + suffix))
+            if record and record["identity"].get("model") == self.model:
+                inputs.update(record["identity"].get("demand_baseline", {}).get("inputs", {}))
+        return inputs
+
     def save(self, month, identity, flows, stocks, *, partial=False):
+        if (
+            partial and "demand_baseline" not in identity
+            and (inputs := self.demand_inputs(month))
+        ):
+            identity = {**identity, "demand_baseline": {"inputs": inputs}}
         payload = {
             "identity": identity,
             "status": "partial" if partial else "completed",

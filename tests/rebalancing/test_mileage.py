@@ -411,3 +411,155 @@ def test_invalid_limits_and_history_are_refused():
         MileageLedger(AT, ["ride"], rider_ids={})
     with pytest.raises(ValueError):
         MileageLedger(AT, ["ride"], opening=MileageState(AT - M, {}))
+
+
+def test_restore_capped_terms_below_minimum_and_reject_invalid_amount():
+    limits = MileageLimits(per_event=5)
+    sim = engine(limits=limits)
+    sim.step(ACTIONS)
+    state = MileageState.from_dict(json.loads(json.dumps(sim.mileage_state.to_dict())))
+    claim = state.pending["ride"]
+    assert claim.rental.points == 5
+
+    def resume(opening):
+        return SimulationEngine(
+            sim.snapshot,
+            [],
+            carry_in=[RIDE],
+            rider_ids={"ride": "r"},
+            mileage_opening=opening,
+            mileage_limits=limits,
+        )
+
+    restored = resume(state)
+    restored.step()
+    assert [p.approved for p in restored.step(ACTIONS).payments] == [5, 5]
+    for invalid in (4, 6):
+        bad = replace(claim, rental=replace(claim.rental, points=invalid))
+        with pytest.raises(ValueError, match="이월 중"):
+            resume(replace(state, pending={"ride": bad}))
+
+
+def test_midnight_pending_rental_needs_matching_simulated_return():
+    start = AT - 10 * M
+    ride = replace(RIDE, start=AT - 7 * M, end=AT - timedelta(seconds=5))
+    before = SimulationEngine(
+        city(start),
+        [ride],
+        rider_ids={"ride": "r"},
+        response=CitizenResponse(intercept=100, awareness=1),
+        return_options={"A": [ReturnOption.from_meters("C", 100)]},
+    )
+    before.step({"C": RENT})
+    opening = MileageState.from_dict(before.mileage_state.to_dict())
+    # 대여 자체가 자정 전에 끝나되 도착만 다음 날로 넘어가는 조건을 검증한다.
+    assert opening.pending["ride"].returned is None
+    for carry in ([], [replace(ride, end=AT + M)]):
+        with pytest.raises(ValueError, match="이월 반납 예약"):
+            SimulationEngine(
+                city(),
+                [],
+                carry_in=carry,
+                rider_ids={"ride": "r"},
+                mileage_opening=opening,
+            )
+    restored = SimulationEngine(
+        before.snapshot,
+        [],
+        carry_in=before.in_transit.values(),
+        rider_ids={"ride": "r"},
+        mileage_opening=opening,
+    )
+    restored.step()
+    assert not restored.mileage_state.pending
+
+
+@pytest.mark.parametrize("reason", ["held", "outgoing"])
+@pytest.mark.parametrize("points", [0, 100])
+def test_restore_after_day_without_scheduled_return(reason, points):
+    # 내부 반납 실패와 외부 유출은 모두 도시 안에서 더 이상 반납을 예약하지 않는다.
+    initial = city()
+    ride = RIDE
+    if reason == "held":
+        initial = replace(
+            initial,
+            stations=tuple(
+                replace(s, inventory=s.capacity) if s.station_no == "B" else s
+                for s in initial.stations
+            ),
+        )
+    else:
+        ride = replace(ride, destination="outside")
+    before = SimulationEngine(
+        initial,
+        [ride],
+        external_stations={"outside"},
+        rider_ids={"ride": "r"},
+        mileage_opening=MileageState(AT, {"r": 0}),
+    )
+    for _ in range(144):
+        assert not before.step({"A": RENT} if points else {}).payments
+    assert not before.in_transit
+    assert ("ride" in before.held) == (reason == "held")
+    assert before.balance.outgoing == int(reason == "outgoing")
+    state = MileageState.from_dict(
+        json.loads(json.dumps(before.mileage_state.to_dict()))
+    )
+    after = SimulationEngine(before.snapshot, [], mileage_opening=state, rider_ids={})
+    assert state.pending["ride"].status == reason
+    assert state.pending["ride"].rental.points == points
+    assert not after.step(ACTIONS).payments
+    assert after.mileage_state.pending == state.pending
+    assert not after.mileage_state.paid and after.mileage_state.city_spent == 0
+
+    # 같은 원장의 대여를 정상 이동 중으로 기록했다면 예약 검사를 생략하면 안 된다.
+    active = replace(state.pending["ride"], status="normal")
+    with pytest.raises(ValueError, match="이월 반납 예약"):
+        SimulationEngine(
+            before.snapshot,
+            [],
+            mileage_opening=replace(state, pending={"ride": active}),
+            rider_ids={},
+        )
+
+
+def test_midnight_retry_still_needs_booking_alongside_outgoing():
+    # 최초 반납은 만차로 실패했지만, 재탐색 후 도착이 다음 날로 예약된 상태다.
+    initial = city(AT - 10 * M)
+    initial = replace(
+        initial,
+        stations=tuple(
+            replace(s, inventory=s.capacity) if s.station_no == "B" else s
+            for s in initial.stations
+        ),
+    )
+    retry = replace(RIDE, start=AT - 8 * M, end=AT - timedelta(seconds=2))
+    outside = replace(retry, trip_id="outside", origin="C", destination="external")
+    before = SimulationEngine(
+        initial,
+        [retry, outside],
+        external_stations={"external"},
+        return_options={"B": [ReturnOption.from_meters("C", 100)]},
+    )
+    before.step({"A": RENT})
+    state = MileageState.from_dict(
+        json.loads(json.dumps(before.mileage_state.to_dict()))
+    )
+    assert state.pending["ride"].status == "normal"
+    assert state.pending["outside"].status == "outgoing"
+    with pytest.raises(ValueError, match="이월 반납 예약"):
+        SimulationEngine(before.snapshot, [], mileage_opening=state)
+    carry = before.in_transit["ride"]
+    with pytest.raises(ValueError, match="외부 유출"):
+        SimulationEngine(
+            before.snapshot,
+            [],
+            mileage_opening=state,
+            carry_in=[carry, replace(carry, trip_id="outside", origin="C")],
+        )
+    after = SimulationEngine(
+        before.snapshot, [], carry_in=[carry], mileage_opening=state
+    )
+    payments = after.step().payments
+    assert [(p.trip_id, p.approved) for p in payments] == [("ride", 100)]
+    assert set(after.mileage_state.pending) == {"outside"}

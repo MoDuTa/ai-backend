@@ -2,7 +2,7 @@
 
 ## 로컬 검증
 
-[API 검증 범위](../docs/rebalancing/api-check.md)를 유지한다. [Dockerfile.api](../Dockerfile.api)의 average와 models는 각각 따로 빌드하는 서울 로컬 검증용이다. 타깃마다 비루트 사용자, 8000번 포트, 루프백 기본 진입점과 네트워크를 끈 상태의 --help를 확인한다. 포트 공개, 모델·실제 입력·Drive 연결은 없다. 기존 Compose 격리 검사는 core에서 실행한다. AI팀이 운영 가능 여부와 키를 승인한 타깃만 요청한다. 마지막 빌드 결과를 자동으로 선택하지 않는다. 운영 연결 전 별도의 호출자 인증과 접근 범위 검토가 필요하다.
+[API 검증 범위](../docs/inference/architecture.md#fieldops-연동-시험과-실패-처리)를 유지한다. [Dockerfile.api](../Dockerfile.api)의 average와 models는 각각 따로 빌드하는 서울 로컬 검증용이다. 타깃마다 비루트 사용자, 8000번 포트, 루프백 기본 진입점과 네트워크를 끈 상태의 --help를 확인한다. 포트 공개, 모델·실제 입력·Drive 연결은 없다. 기존 Compose 격리 검사는 core에서 실행한다. AI팀이 운영 가능 여부와 키를 승인한 타깃만 요청한다. 마지막 빌드 결과를 자동으로 선택하지 않는다. 운영 연결 전 별도의 호출자 인증과 접근 범위 검토가 필요하다.
 
 ```bash
 uv sync --locked --python 3.13 --group rl

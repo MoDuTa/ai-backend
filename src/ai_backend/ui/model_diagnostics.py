@@ -129,7 +129,62 @@ def _chart(labels, values, unit, kind="bar"):
     ).classes("w-full h-[265px]")
 
 
+def telemetry_rows(item):
+    """기록이 없거나 읽을 수 없는 모델도 나머지 진단은 계속 보여 준다."""
+    from ai_backend.training.resource_estimate import size
+
+    record = item.manifest.get("training_telemetry")
+    if not isinstance(record, dict) or record.get("version") != 1:
+        return []
+    names = {
+        "prepare": "데이터 준비",
+        **item.horizon.model_labels,
+        "score": "검증·지표 계산",
+        "verify": "저장 전 확인",
+    }
+    stages = record.get("stages")
+    if not isinstance(stages, list) or len(stages) != len(names):
+        return []
+    restored = item.manifest.get("resumed_targets")
+    rows = []
+    for (key, label), stage in zip(names.items(), stages, strict=True):
+        if not isinstance(stage, dict) or stage.get("stage") != key:
+            return []
+        seconds = stage.get("seconds")
+        if not number(seconds) or not 0 <= seconds < 1e10:
+            return []
+        if isinstance(restored, list) and key in restored:
+            label += " (복원)"
+        row = {"단계": label, "시간(초)": f"{seconds:,.3f}"}
+        for field, name in (
+            ("peak_rss_bytes", "관측 최대 RSS"),
+            ("min_free_bytes", "임시 디스크 최소 여유"),
+        ):
+            value = stage.get(field)
+            row[name] = size(value) if type(value) is int and 0 <= value < 2**64 else "미측정"
+        rows.append(row)
+    return rows
+
+
+def telemetry_panel(item):
+    rows = telemetry_rows(item)
+    if not rows:
+        return
+    with ui.expansion("학습 시간과 자원 사용량", icon="speed").classes("w-full"):
+        ui.label(
+            "이번 실행에서 준비부터 저장 전 확인까지 약 1초마다, 단계 시작과 종료 때 측정합니다. "
+            "학습 프로세스와 하위 프로세스의 RSS 합계는 공유 메모리를 중복 계산하거나 "
+            "짧은 사용량 급증을 놓칠 수 있습니다. 디스크 여유에는 다른 작업도 영향을 줍니다. "
+            "복원 시간은 이전 학습 시간을 포함하지 않습니다."
+        ).classes("subtle")
+        ui.table(
+            columns=[{"name": k, "field": k, "label": k, "align": "left"} for k in rows[0]],
+            rows=rows, row_key="단계",
+        ).classes("w-full").props("flat dense")
+
+
 def training_panel(item, report: dict) -> None:
+    telemetry_panel(item)
     records = report.get("training_diagnostics")
     choices = {
         k: v

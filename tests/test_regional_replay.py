@@ -144,7 +144,7 @@ def test_tashu_forecast_dispatch_and_offline_diagnostics(
                 assert interval.value == (0 if key == "A" else 10)
                 assert not interval.enabled
             user.find(kind=ui.button, content="적용률·예산 진단").click()
-            await user.should_see("추가 지급 제안 중단 · 00:09:00")
+            await user.should_see("시민 표시 중단 · 00:09:00")
             await user.should_see("일 예산 100P · 마감 잔액 0P")
             if budget_only:
                 await user.should_see("이전 검증에는 적용률 기록이 없습니다.")

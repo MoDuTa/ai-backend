@@ -292,3 +292,104 @@ def test_model_and_saved_forecast_must_be_available_at_cutoff():
     saved = DailyForecast(T.date(), [{"a": ZERO}], {})
     with pytest.raises(PeriodConflict, match="관측 마감"):
         saved.predict(NetworkSnapshot(T, (A,), (C,), lead_minutes=2), full_plan=True)
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_absent_previous_month_is_unknown_but_damage_is_fatal(region, monkeypatch):
+    from ai_backend.rebalancing.adapters.base import CityDay
+    from ai_backend.rebalancing.adapters.opening import with_opening
+    from ai_backend.simulation import MissingTripMonth
+
+    raw = CityDay(
+        "2024-12",
+        NetworkSnapshot(T, (A,), (C,)),
+        {},
+        (),
+        (),
+        frozenset(),
+        {},
+        {},
+        0,
+        (),
+    )
+
+    def read(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(
+        "ai_backend.rebalancing.adapters.seoul.daily_trips"
+        if region == "seoul"
+        else "ai_backend.simulation.daejeon.daily_events",
+        read,
+    )
+    error = MissingTripMonth("2024-12")
+    result = with_opening(raw, None, None, region, 2)
+    assert result.opening == Opening(assumed_receipt=True)
+    assert result.missing_history_months == ("2024-12",)
+    error = ValueError("체크섬 불일치")
+    with pytest.raises(ValueError, match="체크섬"):
+        with_opening(raw, None, None, region, 2)
+
+
+@pytest.mark.parametrize("delay", [8, 12])
+def test_received_tail_preserves_simulated_usage(delay):
+    engine = SimulationEngine(
+        NetworkSnapshot(T, (A,), (C,)),
+        [Trip("today", T + M, T + 24 * M, "a", "a")],
+        opening=Opening(trades=(prior(-1, late=delay),)),
+        lead_minutes=2,
+    )
+    engine.step()
+    first = engine.observe().snapshot.stations[0]
+    engine.step()
+    assert engine.observe().snapshot.stations[0].usage_history[-2] == Usage(2, 0)
+    assert first.recent_10m == (Usage() if delay == 12 else Usage(2, 0))
+
+
+@pytest.mark.parametrize("lead, counts", [(0, (144, 12)), (2, (143, 11))])
+def test_month_start_average_coverage(lead, counts):
+    from types import SimpleNamespace
+
+    from ai_backend.rebalancing.evaluation.preflight import forecast_coverage
+    from ai_backend.rebalancing.predictors import HistoricalAveragePredictor
+
+    average = HistoricalAveragePredictor(
+        T.date(),
+        (
+            ("a", day, slot, Demand(1, 1))
+            for day in (T.isoweekday(), (T + 1440 * M).isoweekday())
+            for slot in range(144)
+        ),
+    )
+    data = SimpleNamespace(initial=NetworkSnapshot(T, (A,), (C,)))
+    report = forecast_coverage(data, average, lead_minutes=lead)
+    assert (report["through_60m"]["count"], report["full_120m"]["count"]) == counts
+
+
+@pytest.mark.parametrize(("offset", "decision"), [(-3, 0), (-1, 10), (-1, 20)])
+@pytest.mark.parametrize("before_cutoff", [False, True])
+def test_receipt_exactly_at_cutoff_waits_for_next_observation(
+    offset, decision, before_cutoff
+):
+    # 첫 마감(23:58), 자정이 걸친 칸(00:08), 이후 지연 수신(00:18)을 같은 기준으로 본다.
+    cutoff = T + (decision - 2) * M
+    received = cutoff - timedelta(microseconds=int(before_cutoff))
+    trade = replace(prior(offset), received_at=received)
+    engine = SimulationEngine(
+        NetworkSnapshot(T, (A,), (C,)),
+        [Trip("today", T + M, T + 40 * M, "a", "a")],
+        opening=Opening(trades=(trade,), covered=frozenset({"a"})),
+        lead_minutes=2,
+    )
+    for _ in range(decision // 10):
+        engine.step()
+    row = engine.observe().snapshot.stations[0]
+    # 23:59 거래는 00:01의 모의 대여와 같은 칸에 귀속한다.
+    slot = -2 if decision == 20 else -1
+    simulated = int(offset == -1)
+    assert row.usage_history[slot] == Usage(simulated + int(before_cutoff), 0)
+    for shift in (1, 2):
+        engine.step()
+        updated = engine.observe().snapshot.stations[0]
+        assert updated.usage_history[slot - shift] == Usage(simulated + 1, 0)
+    assert row.usage_history[slot] == Usage(simulated + int(before_cutoff), 0)

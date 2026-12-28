@@ -23,7 +23,7 @@ from ..contracts import (
     TruckTask,
 )
 from ..contracts.state import PendingWork, check_lead
-from .balance import BikeBalance, ConservationError, Fleet
+from .balance import BikeBalance, ConservationError, Fleet, _RedirectedReturn
 from .citizens import (
     CitizenChoice,
     CitizenResponse,
@@ -33,9 +33,16 @@ from .citizens import (
 )
 from .cutoff import LEAD, CutoffWindow, Opening
 from .dispatch_history import DispatchHistory
-from .events import EventQueue, EventResult, Outcome, Trip, TruckCompletion
+from .events import EventKind, EventQueue, EventResult, Outcome, Trip, TruckCompletion
 from .inventory import InventoryPlanner, RangeProvider, planning_period
-from .mileage import MileageLedger, MileageLimits, MileageState, Payment, policy_points
+from .mileage import (
+    UNSCHEDULED_STATUSES,
+    MileageLedger,
+    MileageLimits,
+    MileageState,
+    Payment,
+    policy_points,
+)
 from .network import EMPTY_WORK, Interval, ReturnLimit, with_work
 from .rewards import EXCESS_PERCENT, RewardState, StepReward, score_interval
 from .settlement import DEFAULT_SETTLEMENT_MINUTES, ClosingState, DaySettlement
@@ -203,6 +210,27 @@ class SimulationEngine:
         # Fleet은 외부 출발 건을 반납 큐로 옮긴다. 그 전에 정렬·중복 제거된 전체 입력을 고정한다.
         self._input_trips = tuple(self._queue.trips)
         carry_in = tuple(carry_in)
+        if mileage_opening and mileage_opening.pending:
+            # 반납까지 끝나 심사만 보류된 건에는 새 반납 예약이 필요 없다.
+            arrivals = {trip.trip_id: trip for trip in carry_in}
+            for key, claim in mileage_opening.pending.items():
+                if claim.returned is not None:
+                    continue
+                if claim.status in UNSCHEDULED_STATUSES:
+                    if key in arrivals:
+                        raise ValueError(
+                            "반납 보류·외부 유출 운행에 이월 반납 예약이 있습니다."
+                        )
+                    continue
+                trip = arrivals.get(key)
+                if (
+                    trip is None
+                    or trip.start != claim.rental.at
+                    or trip.origin != claim.rental.station_no
+                ):
+                    raise ValueError(
+                        "미결 대여와 일치하는 이월 반납 예약이 필요합니다."
+                    )
         if mileage_limits is None:
             mileage_limits = MileageLimits()
         response = response or CitizenResponse()
@@ -237,6 +265,11 @@ class SimulationEngine:
             response,
             offer_options,
         )
+        for trip in carry_in:
+            if isinstance(trip, _RedirectedReturn) and trip.retry_context is not None:
+                self._reward_state.retries[EventKind.RETURN, trip.trip_id] = (
+                    trip.retry_context
+                )
         self._offer_network = OfferNetwork(
             self._fleet.offer_options, self.return_limit, frozenset(missing_locations)
         )
@@ -345,6 +378,7 @@ class SimulationEngine:
             "returns_sha256": digest(sorted(self._fleet.options.items())),
             "offers_sha256": digest(sorted(self._fleet.offer_options.items())),
             "predictor": type(self._predictor).__qualname__,
+            "forecast_inference": getattr(self._predictor, "inference_mode", None),
             "forecast_model": getattr(self._predictor, "metadata", {}).get("model"),
             "profiles_sha256": getattr(self._predictor, "profiles_sha256", None),
             "initial_forecast_sha256": digest(sorted(observation.forecasts.items())),
@@ -605,6 +639,15 @@ class SimulationEngine:
                         origin=event.origin,
                     )
                 )
+                # Fleet이 재탐색 여부까지 결정한 후에만 미결 대여의 상태를 바꾼다.
+                if kind is EventKind.RETURN and event.trip_id in self._fleet.held:
+                    self._ledger.mark_unscheduled(event.trip_id, "held")
+                elif (
+                    kind is EventKind.RENTAL
+                    and result.outcome is Outcome.APPLIED
+                    and event.destination in self._fleet.external
+                ):
+                    self._ledger.mark_unscheduled(event.trip_id, "outgoing")
             else:
                 if result.outcome is Outcome.APPLIED:
                     completed.append(event.task)
