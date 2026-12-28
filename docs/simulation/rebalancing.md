@@ -984,10 +984,13 @@ from dataclasses import replace
 
 next_day = replace(next_day, carry_in=tuple(engine.in_transit.values()))
 resumed = next_day.engine(policy=Example(), response=CitizenResponse(seed=42),
-                          mileage_limits=limits, mileage_seed=42, mileage_opening=opening)
+                          mileage_limits=limits, mileage_seed=42, mileage_opening=opening,
+                          walk_opening=engine.walk_opening)
 ```
 
-우회·재탐색 중인 반납 예약에는 수락한 선택, 반납 후 보행 거리, 재탐색 전 원요청 지점과 관측 여부가 포함됩니다. 예약을 기본 운행 열로 다시 만들면 이 정보가 사라집니다. 이 예시는 같은 프로세스에서 넘기는 방법입니다. 원장 JSON만 저장한 경우에는 같은 입력과 시드로 전날을 다시 실행해 예약을 복구하세요.
+이미 반납한 뒤 걷는 시민은 이동 중 자전거 목록에서 빠집니다. `walk_opening`은 원요청 지점·보행 종료 시각·재탐색 여부를 인계해 다음 구간에 남은 시간만 반영합니다. 이월 시각은 다음 엔진의 시작 시각과 같아야 합니다. 최종일의 학습 진행 화면은 정산 이후 원장의 현재 월 잔액을 표시합니다. 월말에는 다음 달 잔액일 수 있습니다.
+
+우회·재탐색 중인 반납 예약에는 수락한 선택, 반납 후 보행 거리, 재탐색 전 원요청 지점과 관측 여부가 포함됩니다. 예약을 기본 운행 열로 다시 만들면 이 정보가 사라집니다. 이 예시는 같은 프로세스에서 넘기는 방법입니다. 원장 JSON만 저장한 경우에는 같은 입력과 시드로 전날을 다시 실행해 예약과 잔여 보행을 복구하세요.
 
 **원장 형식 전환** · 대여 시 즉시 지급하던 형식 1과 반납 후 심사하는 형식 2는 서로 변환하거나 이어서 읽을 수 없습니다. 전환 전 코드와 원장, 입력 및 시드를 별도로 보존하세요. 형식 2로 전환할 때는 월 누계와 이월 운행을 재현할 수 있는 시작점부터 다시 실행합니다. 이전 코드로 복귀할 때는 보관한 형식 1 원장에서 시작해 전환 이후 날짜를 다시 실행합니다. 버전 번호만 바꾸거나 두 형식의 누계를 합치지 마세요.
 

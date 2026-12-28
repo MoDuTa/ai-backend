@@ -91,6 +91,30 @@ class StepReward:
         return StepReward(RewardTerms.total(rows.values()), MappingProxyType(rows))
 
 
+@dataclass(frozen=True, slots=True)
+class WalkOpening:
+    """반납 완료 후 남은 보행만 인계한다. 이동 중인 운행과 재탐색 예약은 별도다."""
+
+    at: datetime
+    walks: tuple[tuple[str, datetime, bool], ...]
+
+    def restore(self, snapshot) -> list[tuple[str, datetime, bool]]:
+        if snapshot.at != self.at:
+            raise ValueError("보행 인계 시각이 초기 재고 시각과 다릅니다.")
+        for origin, end, retry in self.walks:
+            if (
+                origin not in snapshot.by_station
+                or not isinstance(end, datetime)
+                or end.utcoffset() is None
+                or end <= self.at
+                or type(retry) is not bool
+            ):
+                raise ValueError(
+                    "이월 보행의 원요청 지점·종료 시각·재탐색 여부를 확인하세요."
+                )
+        return list(self.walks)
+
+
 @dataclass(slots=True)
 class RewardState:
     """직전 구간에서 아직 결과가 나지 않은 재탐색과 반납 후 보행만 유지한다."""

@@ -598,3 +598,43 @@ def test_midnight_redirected_external_arrival_is_counted_once():
     assert resumed.step().events == before.step().events
     assert resumed.balance.incoming == 0
     assert resumed.balance.total == before.balance.total
+
+
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+@pytest.mark.parametrize("retry", [False, True])
+def test_post_return_walk_survives_midnight(region, retry):
+    # 23:59:59 반납 이후 75초 중 74초가 남는다. 이미 반납해 운행 목록은 비어 있다.
+    initial = replace(city(B=3 if retry else 0), at=AT - 10 * M)
+    ride = replace(RIDE, start=AT - 9 * M, end=AT - timedelta(seconds=25))
+    config = {"return_options": NEAR, "response": replace(YES, region=region)}
+    sim = SimulationEngine(initial, [ride], **config)
+    before = sim.step({} if retry else {"D": RETURN})
+    assert not sim.in_transit
+    field = "retry_minutes" if retry else "detour_minutes"
+    assert getattr(before.reward.seoul, field) * 60 == pytest.approx(25)
+    opening = sim.walk_opening
+    assert opening.walks == (("B", AT + timedelta(seconds=74), retry),)
+    resumed = SimulationEngine(
+        sim.snapshot,
+        [],
+        walk_opening=opening,
+        mileage_opening=sim.mileage_state,
+        **config,
+    )
+    expected = sim.step()
+    actual = resumed.step()
+    assert actual.reward == expected.reward
+    assert getattr(actual.reward.seoul, field) * 60 == pytest.approx(74)
+    assert resumed.mileage_state == sim.mileage_state and resumed.balance == sim.balance
+    assert not resumed.walk_opening.walks
+    assert getattr(resumed.step().reward.seoul, field) == 0
+    with pytest.raises(ValueError, match="보행 인계 시각"):
+        SimulationEngine(sim.snapshot, [], walk_opening=opening, **config)
+    for origin, end in [("missing", AT + M), ("B", AT)]:
+        with pytest.raises(ValueError, match="이월 보행"):
+            SimulationEngine(
+                replace(initial, at=AT),
+                [],
+                walk_opening=replace(opening, walks=((origin, end, retry),)),
+                **config,
+            )

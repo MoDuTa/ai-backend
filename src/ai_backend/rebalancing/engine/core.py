@@ -44,7 +44,13 @@ from .mileage import (
     policy_points,
 )
 from .network import EMPTY_WORK, Interval, ReturnLimit, with_work
-from .rewards import EXCESS_PERCENT, RewardState, StepReward, score_interval
+from .rewards import (
+    EXCESS_PERCENT,
+    RewardState,
+    StepReward,
+    WalkOpening,
+    score_interval,
+)
 from .settlement import DEFAULT_SETTLEMENT_MINUTES, ClosingState, DaySettlement
 
 STEP = timedelta(minutes=10)
@@ -149,6 +155,7 @@ class SimulationEngine:
         response: CitizenResponse | None = None,
         mileage_limits: MileageLimits | None = None,
         mileage_opening: MileageState | None = None,
+        walk_opening: WalkOpening | None = None,
         rider_ids: Mapping[str, str] | None = None,
         mileage_seed: int = 0,
         midpoint_dispatch: bool = False,
@@ -234,7 +241,9 @@ class SimulationEngine:
         if mileage_limits is None:
             mileage_limits = MileageLimits()
         response = response or CitizenResponse()
-        self._reward_state = RewardState()
+        self._reward_state = RewardState(
+            walks=walk_opening.restore(initial) if walk_opening is not None else []
+        )
         self._region = response.region
         self._excess_percent = EXCESS_PERCENT[response.region]
         self._ledger = MileageLedger(
@@ -374,6 +383,7 @@ class SimulationEngine:
             "network_sha256": digest((*snapshot.stations, *snapshot.centers)),
             "trips_sha256": digest(self._input_trips),
             "carry_in_sha256": digest(self.in_transit.values()),
+            "walks_sha256": digest(sorted(self._reward_state.walks)),
             "external_sha256": digest(sorted(self._fleet.external)),
             "returns_sha256": digest(sorted(self._fleet.options.items())),
             "offers_sha256": digest(sorted(self._fleet.offer_options.items())),
@@ -404,6 +414,11 @@ class SimulationEngine:
     def budget(self) -> CityBudget | None:
         """예측을 실행하거나 개인 원장을 복사하지 않고 현재 도시 잔액을 확인한다."""
         return self._ledger.budget
+
+    @property
+    def walk_opening(self) -> WalkOpening:
+        """다음 구간에 반영할 보행을 현재 엔진의 가변 목록과 분리한다."""
+        return WalkOpening(self.snapshot.at, tuple(self._reward_state.walks))
 
     @property
     def mileage_state(self) -> MileageState:
@@ -665,6 +680,7 @@ class SimulationEngine:
             tuple(self.pending_choices.values()),
             self._vehicles.closing_work() if self._vehicles is not None else {},
             self._queue.pending_trucks(),
+            self.walk_opening,
         )
 
     def settle_day(self) -> DaySettlement:
