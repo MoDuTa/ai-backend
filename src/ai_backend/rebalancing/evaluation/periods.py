@@ -82,7 +82,12 @@ def check_policy_evaluation(
         raise InsufficientInput("저장 정책에 학습일이 없습니다.")
     check_policy_dates(training_days, validation_days, test_days)
     if "date_split" not in spec:
-        # 날짜표 도입 전에 저장된 정책은 당시 순차 검증 규칙을 유지한다.
+        # 구판은 순차 검증만 허용한다. 시험일 확인 없이 예약·개봉하지 않는다.
+        if test_days:
+            raise PeriodConflict(
+                "최종 시험에는 등록된 날짜표로 학습한 정책이 필요합니다.",
+                days=test_days,
+            )
         last = date.fromisoformat(max(training_days))
         invalid = [day for day in validation_days if day <= last]
         if invalid:

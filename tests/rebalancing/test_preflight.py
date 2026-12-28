@@ -204,6 +204,20 @@ def test_registered_validation_can_precede_a_later_training_day(tmp_path, region
         )
 
 
+def test_legacy_policy_can_validate_but_cannot_reserve_final_dates(tmp_path):
+    from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
+
+    spec = {"inputs": {"days": ["2025-02-01"]}}
+    days = (DAY - timedelta(days=1),)
+    assert (
+        check_policy_evaluation(tmp_path, "seoul", spec, validation_days=days) is None
+    )
+    with pytest.raises(PeriodConflict, match="등록된 날짜표"):
+        check_policy_evaluation(
+            tmp_path, "seoul", spec, validation_days=days, test_days=(DAY,)
+        )
+
+
 def evidence_model():
     return {
         "training_months": ["2025-01"],

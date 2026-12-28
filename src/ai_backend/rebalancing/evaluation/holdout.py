@@ -147,6 +147,19 @@ def blockers(entry):
         for kind in "EF"
     ):
         reasons.append("본 실험용 E·F 정책과 본 실험 검증 기록 필요")
+    identity = entry.get("date_split")
+    if (
+        not isinstance(identity, dict)
+        or not identity.get("split_id")
+        or any(
+            pair[kind]["spec"].get("date_split") != identity
+            for pair in entry["policies"].values()
+            for kind in "EF"
+        )
+    ):
+        reasons.append(
+            "최종 시험에는 검증과 E·F 학습에 사용한 동일한 날짜표가 필요합니다."
+        )
     decision = entry["decision"]
     if "monthly_budget" not in entry:
         reasons.append("월 원장 적용 전 검증입니다. 새로 검증하세요.")
