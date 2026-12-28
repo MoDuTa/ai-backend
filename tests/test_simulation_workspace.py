@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -241,6 +242,39 @@ def test_drive_change_during_replay(tmp_path, monkeypatch, delay_at):
     monkeypatch.setattr(workspace.run, "io_bound", read_day)
     monkeypatch.setattr(ui.leaflet, "initialized", initialize)
     monkeypatch.setattr(workspace.ui, "run_javascript", javascript)
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(
+    ("region", "tab", "expected"),
+    [("seoul", "A~G 검증", "2025-07-11"), ("daejeon", "마일리지 검증", "2026-05-21")],
+)
+def test_default_day_is_a_registered_validation_day(tmp_path, monkeypatch, region, tab, expected):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation.periods import check_baseline_validation
+    from ai_backend.rebalancing.version import DEVELOPMENT
+
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split(region)
+    publish_date_split(tmp_path, split)
+
+    def page():
+        enter, _, _ = workspace.simulation_workspace(lambda: tmp_path)
+        enter(region)
+
+    async def check():
+        async with user_simulation(page) as user:
+            await user.open("/")
+            [mode] = user.find(kind=ui.toggle).elements
+            with user:
+                mode.set_value(tab)
+            [field] = user.find(kind=ui.input, content="검증일 (KST)").elements
+            assert field.value == expected
+            day = date.fromisoformat(field.value)
+            assert day in split.dates(DateRole.VALIDATION)
+            assert check_baseline_validation(tmp_path, region, day, DEVELOPMENT) == split.identity()
+
     asyncio.run(check())
 
 
