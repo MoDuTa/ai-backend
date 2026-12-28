@@ -69,6 +69,16 @@ def _check_role(split: DateSplit, days: Collection[date], role: DateRole) -> Non
         raise PeriodConflict(str(exc), days=sorted(invalid)) from exc
 
 
+def _exclude_registered_tests(split: DateSplit, days: Collection[date]) -> None:
+    """공유 날짜표 없이 순차 검증할 때도 지역별 독립 시험일은 남겨 둔다."""
+    reserved = sorted(set(days).intersection(split.dates(DateRole.TEST)))
+    if reserved:
+        raise PeriodConflict(
+            f"{reserved[0]}은 등록된 최종 시험일이므로 검증에 사용할 수 없습니다.",
+            days=reserved,
+        )
+
+
 def check_baseline_validation(
     drive: Path, region: str, day: date, purpose: str
 ) -> dict | None:
@@ -79,11 +89,7 @@ def check_baseline_validation(
     folder = drive / ROOT / region / registered.version
     if purpose == DEVELOPMENT and not folder.exists():
         # 날짜표를 게시하기 전의 자유 개발도 독립 시험일을 소모할 수 없다.
-        if day in registered.dates(DateRole.TEST):
-            raise PeriodConflict(
-                f"{day}은 등록된 최종 시험일이므로 검증에 사용할 수 없습니다.",
-                days=(day,),
-            )
+        _exclude_registered_tests(registered, (day,))
         return None
     split = verify_registered_split(drive, region, registered.version)
     _check_role(split, (day,), DateRole.VALIDATION)
@@ -110,6 +116,7 @@ def check_policy_evaluation(
                 "최종 시험에는 등록된 날짜표로 학습한 정책이 필요합니다.",
                 days=test_days,
             )
+        _exclude_registered_tests(load_registered_split(region), validation_days)
         last = date.fromisoformat(max(training_days))
         invalid = [day for day in validation_days if day <= last]
         if invalid:

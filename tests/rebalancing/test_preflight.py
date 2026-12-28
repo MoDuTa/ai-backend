@@ -204,6 +204,22 @@ def test_registered_validation_can_precede_a_later_training_day(tmp_path, region
         )
 
 
+@pytest.mark.parametrize("region", ["seoul", "daejeon"])
+def test_legacy_batch_rejects_only_registered_test_days(tmp_path, region):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
+
+    split = load_registered_split(region)
+    spec = {"inputs": {"days": [split.dates(DateRole.TRAIN)[0].isoformat()]}}
+    valid = split.dates(DateRole.VALIDATION)[0]
+    reserved = split.dates(DateRole.TEST)
+    first, last = reserved[0], reserved[-1]
+    with pytest.raises(PeriodConflict, match="최종 시험일") as error:
+        check_policy_evaluation(tmp_path, region, spec, validation_days=(valid, first, last))
+    assert error.value.days == (first, last)
+    assert check_policy_evaluation(tmp_path, region, spec, validation_days=(valid,)) is None
+
+
 def test_legacy_policy_can_validate_but_cannot_reserve_final_dates(tmp_path):
     from ai_backend.rebalancing.evaluation.periods import check_policy_evaluation
 

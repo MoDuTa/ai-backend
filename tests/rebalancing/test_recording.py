@@ -87,6 +87,52 @@ def test_baseline_rejects_test_days_before_usage(
     assert not list(recording.root(region).iterdir())
 
 
+@pytest.mark.parametrize(("region", "kind"), [("seoul", "F"), ("daejeon", "E")])
+@pytest.mark.parametrize("shared", [True, False])
+def test_legacy_policy_protects_test_days_before_usage(tmp_path, monkeypatch, region, kind, shared):
+    pytest.importorskip("torch")
+    pytest.importorskip("gymnasium")
+    from ai_backend.rebalancing import policy_checkpoints
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation import holdout
+    from ai_backend.rebalancing.evaluation.periods import PeriodConflict
+    from ai_backend.rebalancing.regions import get_region
+
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split(region)
+    if shared:
+        publish_date_split(tmp_path, split)
+    area = get_region(region)
+    settings = Settings(kind, split.dates(DateRole.TEST)[0], "average", 10, region=region)
+    checkpoint = ("legacy", 1, "checksum")
+    record = {
+        "sha256": {"policy.pt": checkpoint[2]},
+        "spec": {
+            "policy": {"policy": kind},
+            "inputs": {"days": [split.dates(DateRole.TRAIN)[0].isoformat()]},
+            "input_version": area.input_version,
+            "mapping_version": area.mapping_version,
+            "predictor_version": area.inputs().average_version,
+            "experiment": {"lead_minutes": settings.experiment.lead_minutes},
+            "execution": {},
+            "code_sha256": "legacy",
+        },
+    }
+    monkeypatch.setattr(
+        policy_checkpoints, "load_recorded_policy", lambda *a, **kw: (object(), record)
+    )
+    with pytest.raises(PeriodConflict, match=str(settings.day)) as error:
+        validation.validate_day(tmp_path, settings, checkpoint=checkpoint)
+    assert error.value.days == (settings.day,)
+    assert not holdout._usage(holdout._claims(region))
+    assert not list(recording.root(region).iterdir())
+
+    # 구판은 공유 날짜표 게시 후에도 마지막 학습일 이후의 일반 날짜를 허용한다.
+    later = replace(settings, day=split.dates(DateRole.TRAIN)[1])
+    assert "date_split" not in validation._policy(tmp_path, later, checkpoint)[1]
+
+
 def test_baseline_requires_registered_validation_days(tmp_path):
     from ai_backend.rebalancing.date_split import DateRole, load_registered_split
     from ai_backend.rebalancing.date_split_sharing import publish_date_split
