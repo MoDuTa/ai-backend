@@ -359,3 +359,32 @@ def test_month_start_average_coverage(lead, counts):
     data = SimpleNamespace(initial=NetworkSnapshot(T, (A,), (C,)))
     report = forecast_coverage(data, average, lead_minutes=lead)
     assert (report["through_60m"]["count"], report["full_120m"]["count"]) == counts
+
+
+@pytest.mark.parametrize(("offset", "decision"), [(-3, 0), (-1, 10), (-1, 20)])
+@pytest.mark.parametrize("before_cutoff", [False, True])
+def test_receipt_exactly_at_cutoff_waits_for_next_observation(
+    offset, decision, before_cutoff
+):
+    # 첫 마감(23:58), 자정이 걸친 칸(00:08), 이후 지연 수신(00:18)을 같은 기준으로 본다.
+    cutoff = T + (decision - 2) * M
+    received = cutoff - timedelta(microseconds=int(before_cutoff))
+    trade = replace(prior(offset), received_at=received)
+    engine = SimulationEngine(
+        NetworkSnapshot(T, (A,), (C,)),
+        [Trip("today", T + M, T + 40 * M, "a", "a")],
+        opening=Opening(trades=(trade,), covered=frozenset({"a"})),
+        lead_minutes=2,
+    )
+    for _ in range(decision // 10):
+        engine.step()
+    row = engine.observe().snapshot.stations[0]
+    # 23:59 거래는 00:01의 모의 대여와 같은 칸에 귀속한다.
+    slot = -2 if decision == 20 else -1
+    simulated = int(offset == -1)
+    assert row.usage_history[slot] == Usage(simulated + int(before_cutoff), 0)
+    for shift in (1, 2):
+        engine.step()
+        updated = engine.observe().snapshot.stations[0]
+        assert updated.usage_history[slot - shift] == Usage(simulated + 1, 0)
+    assert row.usage_history[slot] == Usage(simulated + int(before_cutoff), 0)

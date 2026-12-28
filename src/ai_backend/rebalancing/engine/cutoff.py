@@ -66,7 +66,8 @@ class CutoffWindow:
             if not start <= trade.at < initial.at:
                 continue
             index = (trade.at - start) // WINDOW
-            if trade.received_at <= (boundary if index < 6 else boundary + WINDOW):
+            # 발생 시각과 수신 시각 모두 마감 미만이어야 이번 관측에 포함한다.
+            if trade.received_at < (boundary if index < 6 else boundary + WINDOW):
                 counts[trade.station_no, index, trade.kind] += 1
             else:
                 self._late.append(trade)
@@ -133,7 +134,7 @@ class CutoffWindow:
         for trade in self._late:
             if trade.at < start or trade.station_no not in self.snapshot.by_station:
                 continue
-            if trade.received_at > cutoff:
+            if trade.received_at >= cutoff:
                 waiting.append(trade)
                 continue
             row = self.snapshot.by_station[trade.station_no]
