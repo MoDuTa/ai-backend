@@ -15,12 +15,14 @@ from ai_backend.rebalancing.contracts import (
 from ai_backend.rebalancing.engine import (
     CitizenResponse,
     EventKind,
+    MileageState,
     Outcome,
     ReturnLimit,
     ReturnOption,
     SimulationEngine,
     Trip,
 )
+from ai_backend.rebalancing.engine.citizens import M1
 from ai_backend.rebalancing.evaluation.day import run_day
 
 AT = datetime(2025, 2, 12, tzinfo=timezone(timedelta(hours=9)))
@@ -28,8 +30,8 @@ M = timedelta(minutes=1)
 WALK = timedelta(seconds=75)
 RENT = StationAction(Mileage.RENTAL_100)
 RETURN = StationAction(Mileage.RETURN_100)
-YES = CitizenResponse(intercept=100)
-NO = CitizenResponse(intercept=-100)
+YES = CitizenResponse(intercept=100, awareness=1)
+NO = CitizenResponse(intercept=-100, awareness=1)
 RIDE = Trip("ride", AT, AT + 5 * M, "A", "B")
 NEAR = {
     "A": [ReturnOption.from_meters("C", 100)],
@@ -72,6 +74,34 @@ def test_probability_and_common_random_numbers(a, expected):
     assert value != CitizenResponse(seed=43).draw(AT, "ride", EventKind.RENTAL)
 
 
+@pytest.mark.parametrize(
+    "kind,origin,neighbor,original,offer",
+    [
+        (EventKind.RENTAL, "A", "C", RENT, Mileage.RENTAL_200),
+        (EventKind.RETURN, "B", "D", RETURN, Mileage.RETURN_200),
+    ],
+)
+def test_directional_increase_is_visible_and_paid_once(
+    kind, origin, neighbor, original, offer
+):
+    # 유인액은 제안액 200P에서 원래 100P를 뺀 값이다. 추첨은 이 수치와 별도로 고정한다.
+    response = CitizenResponse(seed=42, intercept=3, awareness=1)
+    result = engine(response=response).step(
+        {origin: original, neighbor: StationAction(offer)}
+    )
+    (choice,) = result.choices
+    assert (
+        choice.accepted
+        and choice.original_points == 100
+        and choice.offered_points == 200
+    )
+    assert choice.probability == response.probability(100, 100)
+    (payment,) = result.payments
+    assert payment.kind == kind and payment.station_no == neighbor
+    assert payment.requested == payment.approved == result.approved_points == 200
+    assert result.reward.seoul.approved_points == 200
+
+
 def test_limit_applies_to_mileage_candidates_and_free_retry():
     sim = SimulationEngine(
         city(D=3),
@@ -94,7 +124,7 @@ def test_limit_applies_to_mileage_candidates_and_free_retry():
 def test_disabled_free_search_does_not_disable_offers_or_require_neighbor_observation():
     day = SeoulDay(
         "2024-12",
-        city(A=0),
+        city(),
         {"A": (37.5, 127), "C": (37.501, 127)},
         (RIDE,),
         (),
@@ -106,7 +136,7 @@ def test_disabled_free_search_does_not_disable_offers_or_require_neighbor_observ
     )
     sim = day.engine(radius_m=0, neighbor_radius_m=0, response=YES)
     assert sim.step({"C": RENT}).events[0].station_no == "C"
-    baseline = day.engine(radius_m=0).step()
+    baseline = replace(day, initial=city(A=0)).engine(radius_m=0).step({"C": RENT})
     assert not baseline.choices and baseline.events[0].outcome is Outcome.EMPTY
 
 
@@ -116,7 +146,7 @@ def test_paid_reroutes_replace_both_events_and_shift_trip_duration():
     assert [c.at for c in result.choices] == [AT, RIDE.end + WALK]
     assert [(e.at, e.station_no, e.diverted) for e in result.events] == [
         (AT + WALK, "C", True),
-        (RIDE.end + 2 * WALK, "D", True),
+        (RIDE.end + WALK + timedelta(seconds=24), "D", True),
     ]
     assert [s.inventory for s in sim.snapshot.stations] == [1, 0, 0, 1]
     assert result.snapshot.by_station["C"].recent_10m.rentals == 1
@@ -228,9 +258,9 @@ def test_free_retry_once_for_empty_origin_and_no_return_if_retry_fails():
 
 
 def test_external_return_in_flight_and_held_after_one_free_retry():
-    incoming = Trip("outside", AT - M, AT + 9 * M, "X", "B")
-    fill = Trip("fill", AT - M, AT + 9 * M + timedelta(seconds=5), "X", "D")
-    fill_b = Trip("fill_b", AT - M, AT + 11 * M, "X", "B")
+    incoming = Trip("outside", AT - M, AT + 10 * M - timedelta(seconds=10), "X", "B")
+    fill = Trip("fill", AT - M, incoming.end + timedelta(seconds=5), "X", "D")
+    fill_b = Trip("fill_b", AT - M, incoming.end + timedelta(seconds=30), "X", "B")
     options = {"B": NEAR["B"], "D": [ReturnOption.from_meters("B", 100)]}
     sim = SimulationEngine(
         city(B=2, D=2),
@@ -266,7 +296,10 @@ def test_daily_counts_do_not_mix_retry_and_paid_choice():
     assert report["citizens"]["rental"]["free_moves"] == 1
     assert report["citizens"]["rental"]["offers"] == 0
     assert report["citizens"]["return"]["completed"] == 1
-    assert report["citizens"]["return"]["detour_minutes"] == 1.25
+    returned = report["citizens"]["return"]
+    assert returned["detour_minutes"] == 1.65
+    assert returned["ride_seconds"] == 24 and returned["walk_seconds"] == 75
+    assert returned["ride_m"] == returned["walk_m"] == 100
 
 
 def test_midnight_unfinished_walk_has_no_completed_transaction():
@@ -298,7 +331,7 @@ def test_midnight_counts_same_first_request_once_even_with_free_retry(offer):
     midnight = AT + timedelta(days=1)
     ride = replace(RIDE, start=midnight - M, end=midnight)
     sim = SimulationEngine(
-        city(A=0), [ride], return_options=NEAR, response=YES, policy=Policy()
+        city(A=int(offer)), [ride], return_options=NEAR, response=YES, policy=Policy()
     )
     report = run_day(sim, mock=False, include_stations=True)
     first = report["first_rental"]
@@ -319,7 +352,9 @@ def test_midnight_counts_same_first_request_once_even_with_free_retry(offer):
     following = run_day(sim, mock=False)
     assert following["first_rental"]["attempts"] == 0
     assert following["citizens"]["rental"]["completed"] == int(offer)
-    assert following["mileage"]["approved_points"] == (100 if offer else 0)
+    assert following["citizens"]["rental"]["walk_seconds"] == 15
+    assert following["citizens"]["rental"]["opportunities"] == 0
+    assert following["mileage"]["approved_points"] == 0  # 실제 운행 1분으로 시간 미달
     assert following["rental_retry"]["attempts"] == int(not offer)
     assert following["first_return"]["attempts"] == 1
     assert following["reward"]["seoul"]["failures"] == 0
@@ -336,10 +371,219 @@ def test_carried_over_rental_failing_on_arrival_is_not_penalized_twice():
     # 자정에 다른 이용자가 마지막 한 대를 빌려 00:00:15 도착한 우회자는 대여할 수 없다.
     other = Trip("other", midnight, midnight + M, "C", "B")
     sim = SimulationEngine(
-        city(A=0), [walk, other], return_options=NEAR, response=YES, policy=Policy()
+        city(), [walk, other], return_options=NEAR, response=YES, policy=Policy()
     )
     assert run_day(sim, mock=False)["first_rental"]["failures"] == 1
     arrival = sim.step()
     assert arrival.events[1].carried_over
     assert arrival.events[1].outcome is Outcome.EMPTY
     assert arrival.reward.seoul.failures == 0
+
+
+@pytest.mark.parametrize(
+    "intercept, rate", [(None, 0), (-2.5, 0.1), (-1.5, 0.3), (-0.5, 0.5)]
+)
+def test_profiles_use_separate_draws_for_awareness_and_acceptance(intercept, rate):
+    response = CitizenResponse(42, intercept)
+    assert response.awareness_rate == rate
+    results = engine(response=response).step({"C": RENT})
+    first = results.opportunities[0]
+    assert first.candidate and first.aware == (first.awareness_draw < rate)
+    assert bool(results.choices) == first.aware
+    draw = response.draw(AT, "ride", EventKind.RENTAL)
+    assert draw != first.awareness_draw
+    assert draw != response.draw(AT, "ride", EventKind.RENTAL, attempt=1)
+    assert draw != replace(response, region="daejeon").draw(
+        AT, "ride", EventKind.RENTAL
+    )
+    if first.aware:
+        assert results.choices[0].draw == draw
+
+
+def test_r0_preserves_routes_but_not_payment_and_counts_unseen_opportunity():
+    class Policy:
+        def decide(self, observation):
+            return {"A": RENT, "C": StationAction(Mileage.RENTAL_200)}
+
+    sim = SimulationEngine(
+        city(),
+        [RIDE],
+        policy=Policy(),
+        response=CitizenResponse(42, None),
+        return_options=NEAR,
+    )
+    baseline = engine(response=CitizenResponse(42, None))
+    report = run_day(sim, mock=False)
+    original = run_day(baseline, mock=False)
+    assert sim.snapshot == baseline.snapshot
+    assert report["first_rental"] == original["first_rental"]
+    assert report["first_return"] == original["first_return"]
+    assert report["mileage"]["approved_points"] == 100
+    assert original["mileage"]["approved_points"] == 0
+    counts = report["citizens"]["rental"]
+    assert counts["opportunities"] == counts["candidates"] == 1
+    assert counts["aware"] == counts["offers"] == counts["accepted"] == 0
+    assert counts["original_paid"] == 100 and counts["acceptance_rate"] is None
+
+
+def test_unavailable_origin_uses_nearest_free_retry_even_with_larger_offer():
+    sim = engine(
+        A=0, E=1, options={"A": [*NEAR["A"], ReturnOption.from_meters("E", 50)]}
+    )
+    result = sim.step({"C": RENT})
+    (retry,) = result.choices
+    assert retry.retry and retry.alternative.station_no == "E"
+    assert result.events[0].outcome is Outcome.EMPTY
+    assert len(result.opportunities) == 2 and not result.opportunities[0].candidate
+    assert result.approved_points == 0
+
+
+def test_common_draws_survive_midnight_delay_and_an_unrelated_retry():
+    midnight = AT + timedelta(days=1)
+    ride = replace(RIDE, start=midnight - M, end=midnight - timedelta(seconds=30))
+    extra = Trip("extra", ride.start, midnight, "E", "F")
+    options = {**NEAR, "E": [ReturnOption.from_meters("F", 30)]}
+    before = engine(trips=(ride,), response=YES)
+    after = engine(trips=(ride, extra), options=options, E=0, F=1, response=YES)
+    for sim in (before, after):
+        for _ in range(143):
+            sim.step()
+    direct = before.step({"D": RETURN})
+    last = after.step({"C": RENT, "D": RETURN})
+    assert any(c.retry for c in last.choices)
+    shifted = after.step({"D": RETURN})
+    left, right = (
+        next(
+            c
+            for c in step.choices
+            if c.kind is EventKind.RETURN and c.trip_id == "ride"
+        )
+        for step in (direct, shifted)
+    )
+    assert left.at < midnight < right.at and left.draw == right.draw
+    first, second = (
+        next(
+            o
+            for o in step.opportunities
+            if o.kind is EventKind.RETURN and o.trip_id == "ride"
+        )
+        for step in (direct, shifted)
+    )
+    assert first.awareness_draw == second.awareness_draw and second.carry_in
+    assert shifted.balance.total == last.balance.total
+
+
+def test_expected_points_can_be_fractional_and_utility_is_directional():
+    model = replace(YES, return_sensitivity=M1)
+    assert model.probability(100, 50) == YES.probability(100, 50)
+    assert replace(model, intercept=0).probability(100, 50, EventKind.RETURN) == 0.5
+    options = {
+        "B": [ReturnOption.from_meters("C", 50), ReturnOption.from_meters("D", 100)]
+    }
+    actions = {"C": RETURN, "D": StationAction(Mileage.RETURN_200)}
+    # M1에서 50m·100P와 100m·200P의 효용은 모두 0이다. 이때는 가까운 순이다.
+    (tie,) = (
+        engine(response=replace(model, maximize_utility=True), options=options)
+        .step(actions)
+        .choices
+    )
+    assert tie.alternative.station_no == "C"
+    options["B"][1] = ReturnOption.from_meters("D", 75)
+    (nearest,) = engine(response=model, options=options).step(actions).choices
+    assert nearest.alternative.station_no == "C"
+    utility = replace(model, maximize_utility=True, quote=lambda *args: args[-1] - 0.5)
+    (best,) = engine(response=utility, options=options).step(actions).choices
+    assert best.alternative.station_no == "D" and best.offered_nominal == 200
+    assert best.incremental_points == 199.5 and best.draw == nearest.draw
+    assert (
+        engine(response=model).input_signature()["citizen_response"]
+        != engine(response=utility).input_signature()["citizen_response"]
+    )
+
+
+@pytest.mark.parametrize(
+    "target, direct, expected", [("B", False, 0), ("C", True, 80), ("C", False, 200)]
+)
+def test_detour_then_retry_walks_to_original_destination(target, direct, expected):
+    # B 대신 D로 이동하는 사이 다른 시민이 D의 마지막 자리를 쓴다.
+    other = Trip("other", AT + M, RIDE.end + timedelta(seconds=1), "C", "D")
+    options = {
+        "B": [ReturnOption.from_meters("D", 100)],
+        "D": [ReturnOption.from_meters(target, 100)],
+    }
+    if direct:
+        options[target] = [ReturnOption.from_meters("B", 80)]
+    result = engine(trips=(RIDE, other), options=options, D=2).step({"D": RETURN})
+    final = [e for e in result.events if e.event_id == "ride"][-1]
+    assert (
+        final.retry and final.station_no == target and final.outcome is Outcome.APPLIED
+    )
+    assert final.post_walk_m == expected
+
+
+@pytest.mark.parametrize("case", ["offer", "last_retry", "back_to_origin"])
+def test_midnight_return_resume_matches_continuous_run(case):
+    # 100m 이동은 24초. D가 나중에 차면 재탐색 도착은 더 늦어진다.
+    initial = replace(city(B=3 if case == "last_retry" else 0, D=2), at=AT - 10 * M)
+    ride = replace(
+        RIDE,
+        start=AT - 9 * M,
+        end=AT - timedelta(seconds=35 if case == "back_to_origin" else 10),
+    )
+    trips = [ride]
+    if case != "offer":
+        trips.append(
+            Trip("fill", AT - 8 * M, ride.end + timedelta(seconds=5), "C", "D")
+        )
+    options = {
+        "B": [ReturnOption.from_meters("D", 100)],
+        "D": [ReturnOption.from_meters("C" if case == "last_retry" else "B", 100)],
+    }
+    config = {"return_options": options, "response": YES}
+    sim = SimulationEngine(initial, trips, **config)
+    sim.step({"A": RENT, **({} if case == "last_retry" else {"D": RETURN})})
+    assert sim.pending_choices["ride"].retry == (case != "offer")
+    restored = SimulationEngine(
+        sim.snapshot,
+        [],
+        carry_in=sim.in_transit.values(),
+        mileage_opening=MileageState.from_dict(sim.mileage_state.to_dict()),
+        **config,
+    )
+    actions = {"B": RETURN} if case == "offer" else {}
+    expected = sim.step(actions)
+    actual = restored.step(actions)
+    assert actual.events == expected.events
+    assert actual.choices == expected.choices == ()
+    assert actual.opportunities == expected.opportunities == ()
+    assert actual.payments == expected.payments
+    assert actual.reward == expected.reward
+    assert restored.mileage_state == sim.mileage_state
+    assert restored.held == sim.held
+    assert restored.balance == sim.balance
+    if case == "last_retry":
+        assert "ride" in restored.held and not actual.payments
+    elif case == "back_to_origin":
+        assert actual.events[0].post_walk_m == 0
+    else:
+        assert actual.events[0].diverted and actual.events[0].post_walk_m == 100
+
+
+def test_midnight_redirected_external_arrival_is_counted_once():
+    ride = Trip("incoming", AT - 8 * M, AT - timedelta(seconds=10), "X", "B")
+    config = {"external_stations": {"X"}, "return_options": NEAR, "response": YES}
+    before = SimulationEngine(replace(city(), at=AT - 10 * M), [ride], **config)
+    before.step({"D": RETURN})
+    assert before.balance.incoming == 1
+    carry = before.in_transit["incoming"]
+    with pytest.raises(ValueError, match="반납지 변경 기록"):
+        SimulationEngine(
+            before.snapshot, [], carry_in=[replace(carry, end=carry.end + M)], **config
+        )
+    with pytest.raises(TypeError, match="이월 운행"):
+        SimulationEngine(before.snapshot, [carry], **config)
+    resumed = SimulationEngine(before.snapshot, [], carry_in=[carry], **config)
+    assert resumed.pending_choices == before.pending_choices
+    assert resumed.step().events == before.step().events
+    assert resumed.balance.incoming == 0
+    assert resumed.balance.total == before.balance.total

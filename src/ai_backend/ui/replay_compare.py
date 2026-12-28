@@ -17,7 +17,8 @@ CHECKS = {
     "rental_failure_rate": "대여 실패율 유지·감소",
     "return_failure_rate": "반납 실패율 유지·감소",
     "distance_m": "주행거리 유지·감소",
-    "daily_budget": "일 예산 준수",
+    "daily_budget": "일 예산 준수 (구판)",
+    "monthly_budget": "월 잔액 준수",
     "forecast_ready": "예측·재고 기준 확보",
 }
 DIRECTIONS = {"": "전체", "rental": "대여", "return": "반납"}

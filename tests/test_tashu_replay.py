@@ -454,6 +454,7 @@ def test_engine_requires_explicit_inventory_and_conserves_synthetic_fleet(drive)
     data = load(initial)
     assert data.excluded == {"unmapped": 1}
     engine = data.engine()
+    assert engine.input_signature()["citizen_response"]["region"] == "daejeon"
     assert engine.balance.riding == 2
     for _ in range(144):
         assert engine.step().balance.total == 12

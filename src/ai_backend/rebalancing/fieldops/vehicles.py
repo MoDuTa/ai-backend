@@ -11,7 +11,7 @@ from ..engine import EventResult, Outcome, TruckCompletion
 from ..engine.dispatch_history import DispatchHistory
 from ..engine.events import EventQueue
 from ..engine.network import Interval
-from .goals import TruckGoal
+from .goals import TruckGoal, policy_goals
 from .planning import StationWork, Visit, plan_work
 from .routing import (
     Point,
@@ -168,6 +168,12 @@ class VehicleFleet:
                 raise ValueError(
                     f"{center.center_id} 차량별 적재량과 센터 합계가 다릅니다."
                 )
+
+    def dispatch_at(self, decision, actual):
+        # 목표는 마감 시점에 고정한다. 배차 시에는 실제 차량 적재·잔량·재고로 실행 가능성을 확인한다.
+        goals = policy_goals(decision)
+        observation = replace(decision.observation, snapshot=actual)
+        return self.dispatch(PolicyDecision(observation, {}), goals=goals)
 
     def dispatch(
         self,

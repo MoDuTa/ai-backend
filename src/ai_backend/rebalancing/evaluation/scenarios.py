@@ -46,7 +46,9 @@ def scenario_engine(
             replace(c, active_trucks=0, free_slots=0) for c in data.initial.centers
         )
         baseline = replace(data, initial=replace(data.initial, centers=empty))
-        return baseline.engine(predictor=predictor, **common), None
+        return baseline.engine(
+            predictor=predictor, lead_minutes=experiment.lead_minutes, **common
+        ), None
     return routed_engine(
         data, predictor, midpoint_dispatch=minutes == 5, experiment=experiment, **common
     )
@@ -66,11 +68,11 @@ def run_cases(
     intercept=-1.5,
     log=print,
 ):
-    if limits.city_daily is None or any(
+    if limits.city_monthly is None or any(
         x is None for x in (average, supervised, mileage, joint)
     ):
         raise ValueError(
-            "A~G에는 두 예측기, E·F 정책과 지역 일 예산이 모두 필요합니다."
+            "A~G에는 두 예측기, E·F 정책과 지역 월 예산이 모두 필요합니다."
         )
     network = mock_network(data.initial, data.locations, centers)
     routed = replace(data, initial=network)

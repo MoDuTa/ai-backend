@@ -10,7 +10,7 @@ from pathlib import Path
 from time import perf_counter
 
 from .engine import ReturnLimit
-from .engine.mileage import DEFAULT_DAILY_BUDGET, experiment_limits
+from .engine.mileage import DEFAULT_MONTHLY_BUDGET, experiment_limits
 from .evaluation.day import STEPS, ratio, run_day, score_hourly
 from .evaluation.dispatch import (
     TRUCK_CAPACITY,
@@ -173,7 +173,7 @@ def main() -> None:
     parser.add_argument("--cache-dir", type=Path)
     parser.add_argument("--mock-centers", type=int)
     parser.add_argument(
-        "--budget", type=int, help="--compare-policies의 도시 일 예산(P), 기본 30000"
+        "--budget", type=int, help="--compare-policies의 도시 월 예산(P), 기본 900000"
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -221,7 +221,7 @@ def main() -> None:
             adapter.load_average(args.drive_root, args.date),
             centers=centers,
             limits=experiment_limits(
-                DEFAULT_DAILY_BUDGET if args.budget is None else args.budget
+                DEFAULT_MONTHLY_BUDGET if args.budget is None else args.budget
             ),
             log=_log,
         )

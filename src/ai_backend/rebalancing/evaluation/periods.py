@@ -4,6 +4,8 @@ from datetime import date, datetime, time, timedelta, timezone
 
 from ai_backend.features.registry import DAEJEON_PROFILE, GROUP_OUTPUT_COLUMNS
 
+from ..contracts.state import check_lead
+
 PROFILE_COLUMNS = frozenset(
     column for group in DAEJEON_PROFILE for column in GROUP_OUTPUT_COLUMNS[group]
 ) | {"avg_rental_10min", "avg_return_10min", "commute_net_inflow"}
@@ -79,7 +81,10 @@ def check_evidence(row, cutoff: datetime):
         raise InsufficientInput(" · ".join(missing))
 
 
-def check_model_period(model, first_day: date, purpose: str, *, independent=False):
+def check_model_period(
+    model, first_day: date, purpose: str, *, independent=False, lead_minutes=0
+):
+    check_lead(lead_minutes)
     training = model.get("training_months") or ()
     validation = set(model.get("validation_months") or ())
     tuning = set(model.get("tuning_months") or ())
@@ -99,7 +104,7 @@ def check_model_period(model, first_day: date, purpose: str, *, independent=Fals
             f"{purpose}은 모델 C 학습·검증·튜닝에 이미 사용한 마지막 월({max(months)}) 이후여야 합니다."
         )
     evidence = model.get("period_evidence") or {}
-    cutoff = datetime.combine(first_day, time(), KST)
+    cutoff = datetime.combine(first_day, time(), KST) - timedelta(minutes=lead_minutes)
     missing = []
     available = _at(evidence.get("available_at"), missing, "모델 사용 가능 시각")
     if available and available > cutoff:
@@ -160,8 +165,7 @@ def check_model_period(model, first_day: date, purpose: str, *, independent=Fals
 
 def feature_period(manifest, day, columns, *, lead_minutes=0):
     """실제 선택 열에 필요한 월별 기준판과 회차별 발표 근거를 검사한다."""
-    if lead_minutes not in (0, 2):
-        raise ValueError("관측 선행 시간은 0분 또는 2분이어야 합니다.")
+    check_lead(lead_minutes)
     start = datetime.combine(day, time(), KST)
     lead = timedelta(minutes=lead_minutes)
     missing = []

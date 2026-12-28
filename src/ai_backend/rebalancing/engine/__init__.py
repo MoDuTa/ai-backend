@@ -3,6 +3,7 @@
 from .balance import BikeBalance, ConservationError
 from .citizens import CitizenChoice, CitizenResponse, ReturnOption
 from .core import SimulationEngine, StepPlan, StepResult
+from .cutoff import Opening, PriorTrade
 from .events import EventKind, EventResult, Outcome, Trip, TruckCompletion
 from .mileage import MileageLedger, MileageLimits, MileageState, Payment
 from .network import ReturnLimit
@@ -18,8 +19,10 @@ __all__ = [
     "MileageLedger",
     "MileageLimits",
     "MileageState",
+    "Opening",
     "Outcome",
     "Payment",
+    "PriorTrade",
     "ReturnLimit",
     "ReturnOption",
     "RewardTerms",

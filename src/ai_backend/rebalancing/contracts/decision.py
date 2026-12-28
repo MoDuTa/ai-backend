@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum, StrEnum
 from math import isfinite
 from types import MappingProxyType
@@ -29,7 +30,9 @@ class Demand:
 class StationForecast:
     first_30m: Demand
     next_30m: Demand
-    last_60m: Demand | None = None  # 전체 계획에서만 사용하는 60~120분 구간
+    last_60m: Demand | None = (
+        None  # 60~120분. 동적 추론은 매 회차, 외부 응답은 전체 계획만
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.first_30m, Demand) or not isinstance(
@@ -65,6 +68,7 @@ class InventoryProjection:
 class RangeStatus(StrEnum):
     OPERATING = "operating"
     COMPUTED = "computed"
+    SHORTENED = "shortened"
     UNAVAILABLE = "unavailable"
     WAITING_FOR_PLAN = "waiting_for_plan"
     MISSING_FORECAST = "missing_forecast"
@@ -73,27 +77,31 @@ class RangeStatus(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class RangePlan:
+    """모의 기준의 유효 구간과 단축 전 120분 하한·상한의 충돌 크기(대)."""
+
+    calculated_at: datetime
+    expires_at: datetime | None
+    horizon_minutes: int | None
+    conflict: int
+
+
+@dataclass(frozen=True, slots=True)
 class CityBudget:
-    """결정 직전까지 승인한 금액만 차감한 도시 공통 잔액(P). 개인 원장은 노출하지 않는다."""
+    """지급 원장과 결과 보고에만 쓰는 지자체 월 예산(P)."""
 
     limit: int
     remaining: int
-    partial: bool = False
 
     def __post_init__(self):
         _count(self.limit)
         _count(self.remaining)
-        if self.remaining > self.limit or type(self.partial) is not bool:
-            raise ValueError("도시 일 예산의 잔액과 부분 승인 설정을 확인하세요.")
-
-    @property
-    def fraction(self) -> float:
-        return self.remaining / self.limit if self.limit else 0.0
+        if self.remaining > self.limit:
+            raise ValueError("월 예산보다 잔액이 많습니다.")
 
     @property
     def can_offer(self) -> bool:
-        # 현재 정책의 유일한 양수 행동은 100P다.
-        return self.remaining >= (1 if self.partial else 100)
+        return self.remaining >= 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,11 +115,13 @@ class PolicyInput:
     range_status: Mapping[str, RangeStatus] = field(default_factory=dict)
     # 전체 차량 경로를 확인했을 때에만 방문이 없는 지점의 미기재 잔량을 0으로 읽는다.
     complete_routes: bool = False
-    budget: CityBudget | None = None
+    range_plans: Mapping[str, RangePlan] = field(default_factory=dict)
+    safety_stock: int = 2
+    spare_capacity: int = 2
 
     def __post_init__(self) -> None:
-        if self.budget is not None and not isinstance(self.budget, CityBudget):
-            raise TypeError("도시 일 예산은 CityBudget으로 지정하세요.")
+        _count(self.safety_stock)
+        _count(self.spare_capacity)
         if type(self.complete_routes) is not bool:
             raise ValueError("차량 경로 확인 여부는 bool이어야 합니다.")
         for name, expected in (
@@ -119,6 +129,7 @@ class PolicyInput:
             ("ranges", InventoryRange),
             ("projections", InventoryProjection),
             ("range_status", RangeStatus),
+            ("range_plans", RangePlan),
         ):
             values = dict(getattr(self, name))
             for station_no, value in values.items():
@@ -134,9 +145,24 @@ class PolicyInput:
 
 
 class Mileage(Enum):
-    NONE = "none"
-    RENTAL_100 = "rental_100"
-    RETURN_100 = "return_100"
+    """행동표 순서대로 정의한다. 저장 문자열과 방향별 제안액을 함께 관리한다."""
+
+    NONE = "none", 0, 0
+    RENTAL_100 = "rental_100", 100, 0
+    RENTAL_200 = "rental_200", 200, 0
+    RETURN_100 = "return_100", 0, 100
+    RETURN_200 = "return_200", 0, 200
+
+    def __new__(cls, code: str, rental: int, returned: int):
+        member = object.__new__(cls)
+        member._value_ = code
+        member.rental_points = rental
+        member.return_points = returned
+        return member
+
+    @property
+    def points(self) -> int:
+        return self.rental_points + self.return_points
 
 
 class TruckIntervention(Enum):

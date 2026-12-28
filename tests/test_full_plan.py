@@ -59,6 +59,26 @@ def send(body, config):
     return response.json()
 
 
+@pytest.mark.parametrize(
+    "offer,rental,returned",
+    [
+        (Mileage.NONE, 0, 0),
+        (Mileage.RENTAL_100, 100, 0),
+        (Mileage.RENTAL_200, 200, 0),
+        (Mileage.RETURN_100, 0, 100),
+        (Mileage.RETURN_200, 0, 200),
+    ],
+)
+def test_full_plan_preserves_direction_and_amount(offer, rental, returned):
+    result = send(EXAMPLES["full"]["request"], models(Joint(mileage=offer)))
+    assert result["stations"][0]["mileage"] == {
+        "rentalMileageEnabled": rental > 0,
+        "rentalMileage": rental,
+        "returnMileageEnabled": returned > 0,
+        "returnMileage": returned,
+    }
+
+
 def test_full_plan_matches_design_quantities_and_replays():
     pair = EXAMPLES["full"]
     policy = Joint()
@@ -74,7 +94,7 @@ def test_full_plan_matches_design_quantities_and_replays():
     assert center["validUntil"] == "2027-01-09T10:00:00+09:00"
     assert len(policy.seen) == 1
     # 현 API 계약에서 잔액은 미확인 상태이며 제안과 실제 지급은 구분한다.
-    assert policy.seen[0].budget is None
+    assert not hasattr(policy.seen[0], "budget")
     assert result["stations"][0]["mileage"]["returnMileage"] == 100
     assert send(pair["request"], config) == result
     changed = send(pair["request"], models(policy, version="forecast-2"))
@@ -159,9 +179,11 @@ def test_mixed_center_and_usage_gaps_do_not_disable_other_stations():
     policy = Joint(mileage=Mileage.RENTAL_100)
     scope = {s["stationId"]: s["centerId"] for s in data["stations"]}
     result = send(data, models(policy, scope=scope))
-    assert list(policy.seen[0].ranges) == ["101"]
+    # 최근 대여량 일부만 누락된 103은 유효하다. 센터·작업 미수신은 계속 제외한다.
+    assert list(policy.seen[0].ranges) == ["101", "103"]
     assert result["stations"][0]["mileage"]["rentalMileage"] == 100
-    assert [s["rlAvailable"] for s in result["stations"]] == [True, False, False, False]
+    assert result["stations"][2]["mileage"]["rentalMileage"] == 100
+    assert [s["rlAvailable"] for s in result["stations"]] == [True, False, True, False]
     assert all(s["predictionAvailable"] for s in result["stations"])
     assert sum(len(c["stations"]) for c in result["centers"]) == 4
 
@@ -334,7 +356,9 @@ def test_seoul_app_matches_policy_to_loaded_predictor(
 
     # 같은 경로에 다른 모델이 있어도 로드한 실물의 식별자를 비교한다.
     forecast = SimpleNamespace(
-        metadata={"model": selected, "sha256": "features"}, profiles_sha256="profile"
+        metadata={"model": selected, "sha256": "features"},
+        profiles_sha256="profile",
+        inference_mode="fixed-v1",
     )
     monkeypatch.setattr(
         supervised, "ModelCSource", lambda *args: lambda *a, **kw: forecast
@@ -344,7 +368,19 @@ def test_seoul_app_matches_policy_to_loaded_predictor(
     model = SimpleNamespace(
         layout=SimpleNamespace(station_ids=["101"], center_ids=["C01"])
     )
-    spec = {"policy": {"policy": "F"}, "inputs": {"days": {"2025-01-01": {}}}}
+    spec = {
+        "policy": {"policy": "F"},
+        "inputs": {
+            "days": {
+                "2025-01-01": {
+                    "predictor": "DailyForecast"
+                    if selected != "average"
+                    else "HistoricalAveragePredictor",
+                    "lead_minutes": 0,
+                }
+            }
+        },
+    }
     if trained is not None:
         spec["predictor_version"] = trained
     record = {"spec": spec, "steps": 10, "sha256": {"policy.pt": "policy"}}
@@ -536,3 +572,47 @@ def test_recovered_plan_updates_until_boundary_then_requires_new_full_plan():
         new = response.json()["centers"][0]
         assert new["planId"] != current["planId"]
         assert new["validUntil"] == "2027-01-09T12:00:00+09:00"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"predictor": "DynamicForecast"},
+        {"forecast_inference": "dynamic-v1"},
+        {"predictor": None},
+        {"lead_minutes": 2},
+        {"lead_minutes": None},
+    ],
+)
+def test_matching_model_id_cannot_hide_incompatible_day(change):
+    from ai_backend.api.seoul import _check_forecast_contract
+    from ai_backend.rebalancing.evaluation.supervised import DailyForecast
+
+    fixed = DailyForecast(date(2025, 7, 2), [], {})
+    row = {
+        "predictor": "DailyForecast",
+        "lead_minutes": 0,
+        "forecast_inference": "fixed-v1",
+    }
+    spec = {"inputs": {"days": {"2025-01-01": row, "2025-01-02": dict(row)}}}
+    _check_forecast_contract(spec, "model-c:model-1", fixed)
+    spec["inputs"]["days"]["2025-01-02"].update(change)
+    with pytest.raises(ValueError, match="예측 방식|관측 마감"):
+        _check_forecast_contract(spec, "model-c:model-1", fixed)
+
+
+def test_api_rejects_two_minute_cutoff_on_either_side():
+    from ai_backend.api.seoul import _check_forecast_contract
+    from ai_backend.rebalancing.evaluation.supervised import DailyForecast
+
+    spec = {
+        "inputs": {
+            "days": {"2025-01-01": {"predictor": "DailyForecast", "lead_minutes": 0}}
+        }
+    }
+    fixed = DailyForecast(date(2025, 7, 2), [], {"feature_period": {"lead_minutes": 2}})
+    with pytest.raises(ValueError, match="관측 마감"):
+        _check_forecast_contract(spec, "model-c:model-1", fixed)
+    spec["experiment"] = {"lead_minutes": 2}
+    with pytest.raises(ValueError, match="관측 마감"):
+        _check_forecast_contract(spec, "past-avg-v2", None)

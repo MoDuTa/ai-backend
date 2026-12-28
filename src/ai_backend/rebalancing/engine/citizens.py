@@ -1,7 +1,7 @@
 """시민의 대여·반납 제안과 이동. 실제 지급은 거래가 성공한 시점에 따로 판단한다."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from hashlib import blake2b
 from math import exp, isfinite
@@ -14,6 +14,25 @@ from .network import Interval
 SECONDS_PER_METER = 0.75  # 100m에 1.25분
 RADIUS_M = 300
 MAX_OPTIONS = 3
+BIKE_SECONDS_PER_METER = 3.6 / 15
+# 화면과 저장 설정은 기존 절편 키를 유지한다. R0은 절편을 사용하지 않는다.
+PROFILES = {None: ("R0", 0.0), -2.5: ("R1", 0.1), -1.5: ("R2", 0.3), -0.5: ("R3", 0.5)}
+
+
+@dataclass(frozen=True, slots=True)
+class Sensitivity:
+    """조건부 수락 점수의 P당 이득과 m당 부담. M1의 거리는 지점 간 거리로 근사한다."""
+
+    per_point: float = 0.01
+    per_meter: float = 0.008
+
+    def __post_init__(self):
+        if any(not isfinite(v) or v < 0 for v in (self.per_point, self.per_meter)):
+            raise ValueError("보상·거리 민감도는 0 이상의 유한한 값이어야 합니다.")
+
+
+M0 = Sensitivity()
+M1 = Sensitivity(0.002, 0.004)  # 서울 반납 비교용, κ=1 가정
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +57,17 @@ class ReturnOption:
             return self.distance_m
         return self.delay.total_seconds() / SECONDS_PER_METER
 
+    def travel(self, kind: EventKind) -> "ReturnOption":
+        # 명시적으로 초만 준 경로는 입력 시간을 보존한다.
+        if kind is EventKind.RENTAL or self.distance_m is None:
+            return self
+        return replace(
+            self,
+            delay=timedelta(
+                seconds=max(1, round(self.meters * BIKE_SECONDS_PER_METER))
+            ),
+        )
+
     @classmethod
     def from_meters(cls, station_no: str, meters: float) -> "ReturnOption":
         return cls(
@@ -54,10 +84,16 @@ class CitizenChoice:
     kind: EventKind
     original: str
     alternative: ReturnOption
-    original_points: int
-    offered_points: int
+    original_points: float
+    offered_points: float
     probability: float
     draw: float | None
+    original_nominal: int = 0
+    offered_nominal: int = 0
+
+    @property
+    def incremental_points(self) -> float:
+        return self.offered_points - self.original_points
 
     @property
     def retry(self) -> bool:
@@ -70,28 +106,92 @@ class CitizenChoice:
 
 
 # 사용자별 한도 등을 반영할 때는 표시 가능한 금액만 조회한다. 이 단계에서 차감하지 않는다.
-type Quote = Callable[[str, EventKind, str, datetime, int], int]
+type Quote = Callable[[str, EventKind, str, datetime, int], float]
+
+
+@dataclass(frozen=True, slots=True)
+class Opportunity:
+    """재시도와 도착 사건을 제외한 최초 요청. 미인지자의 유효 후보도 따로 센다."""
+
+    trip_id: str
+    kind: EventKind
+    awareness_draw: float
+    aware: bool
+    candidate: bool
+    carry_in: bool
 
 
 @dataclass(frozen=True, slots=True)
 class CitizenResponse:
     seed: int = 0
-    intercept: float = -1.5
+    intercept: float | None = -1.5
     quote: Quote | None = None
+    awareness: float | None = None
+    region: str = "seoul"
+    rental_sensitivity: Sensitivity = M0
+    return_sensitivity: Sensitivity = M0
+    maximize_utility: bool = False
 
     def __post_init__(self):
-        if type(self.seed) is not int or not isfinite(self.intercept):
+        if type(self.seed) is not int or (
+            self.intercept is not None and not isfinite(self.intercept)
+        ):
             raise ValueError("시민 반응 시드와 절편을 확인하세요.")
+        if not 0 <= self.awareness_rate <= 1 or (
+            self.intercept is None and self.awareness_rate
+        ):
+            raise ValueError("인지율은 0~1이고 R0에서는 0이어야 합니다.")
+        if not self.region or "/" in self.region:
+            raise ValueError("시민 난수의 지역을 확인하세요.")
 
-    def probability(self, delta_points: int, distance_m: float) -> float:
-        if delta_points <= 0 or not 0 <= distance_m <= RADIUS_M:
+    @property
+    def awareness_rate(self) -> float:
+        if self.awareness is not None:
+            return self.awareness
+        return PROFILES.get(self.intercept, PROFILES[-1.5])[1]
+
+    def settings(self) -> dict:
+        return {
+            "region": self.region,
+            "awareness": self.awareness_rate,
+            "intercept": self.intercept,
+            "rental": asdict(self.rental_sensitivity),
+            "return": asdict(self.return_sensitivity),
+            "maximize_utility": self.maximize_utility,
+        }
+
+    def _utility(self, delta_points, distance_m, kind):
+        coefficients = (
+            self.rental_sensitivity
+            if kind is EventKind.RENTAL
+            else self.return_sensitivity
+        )
+        return (
+            coefficients.per_point * delta_points - coefficients.per_meter * distance_m
+        )
+
+    def probability(
+        self, delta_points: float, distance_m: float, kind: EventKind = EventKind.RENTAL
+    ) -> float:
+        if (
+            self.intercept is None
+            or delta_points <= 0
+            or not 0 <= distance_m <= RADIUS_M
+        ):
             return 0.0
-        z = self.intercept + delta_points / 100 - 0.8 * distance_m / 100
+        z = self.intercept + self._utility(delta_points, distance_m, kind)
         return 1 / (1 + exp(-z)) if z >= 0 else exp(z) / (1 + exp(z))
 
-    def draw(self, at: datetime, trip_id: str, kind: EventKind) -> float:
-        # 대여가 지연되어 반납 시각이 달라져도 같은 날 같은 요청의 방향별 난수는 같다.
-        key = f"{self.seed}/{at.date()}/{kind.name}/{trip_id}".encode()
+    def draw(
+        self,
+        at: datetime,
+        trip_id: str,
+        kind: EventKind,
+        decision: str = "accept",
+        attempt: int = 0,
+    ) -> float:
+        # 가변 길이 운행 ID는 맨 끝에 둔다. 정책·처리 순서·도착일은 키에 넣지 않는다.
+        key = f"{self.region}/{at.date()}/{self.seed}/{kind.name}/{decision}/{attempt}/{trip_id}".encode()
         bits = int.from_bytes(blake2b(key, digest_size=8).digest(), "big")
         return (bits >> 11) / (1 << 53)
 
@@ -102,7 +202,7 @@ class CitizenResponse:
         trip_id: str,
         at: datetime,
         kind: EventKind,
-    ) -> int:
+    ) -> float:
         nominal = policy_points(actions.get(station), kind)
         if not nominal:
             return 0
@@ -111,9 +211,39 @@ class CitizenResponse:
             if self.quote is None
             else self.quote(trip_id, kind, station, at, nominal)
         )
-        if type(points) is not int or not 0 <= points <= nominal:
-            raise ValueError("표시 가능액은 0~100의 정수여야 합니다.")
+        if type(points) not in (int, float) or not 0 <= points <= nominal:
+            raise ValueError(f"기대 적립액은 0~{nominal} 범위여야 합니다.")
         return points
+
+    def _candidate(self, trip_id, kind, at, original, interval, options, actions):
+        """인지와 무관한 기회 집계도 같은 후보 규칙을 쓴다. 추첨이나 예약은 하지 않는다."""
+        available = (
+            interval.can_rent if kind is EventKind.RENTAL else interval.can_return
+        )
+        if not actions or not available(original):
+            return None
+        base = self._points(actions, original, trip_id, at, kind)
+        best = None
+        best_score = -float("inf")
+        checked = 0
+        for option in options:
+            if checked >= MAX_OPTIONS or option.meters > RADIUS_M:
+                break
+            station = option.station_no
+            if not interval.operating(station):
+                continue
+            checked += 1
+            if not available(station):
+                continue
+            points = self._points(actions, station, trip_id, at, kind)
+            if points <= base:
+                continue
+            if not self.maximize_utility:
+                return option, base, points
+            score = self._utility(points - base, option.meters, kind)
+            if best is None or score > best_score:
+                best, best_score = (option, base, points), score
+        return best
 
     def choose(
         self,
@@ -124,42 +254,62 @@ class CitizenResponse:
         actions: Mapping[str, StationAction],
         *,
         retry: bool = False,
+        opportunities: list[Opportunity] | None = None,
     ) -> CitizenChoice | None:
         rental = kind is EventKind.RENTAL
         at, original = (
             (trip.start, trip.origin) if rental else (trip.end, trip.destination)
         )
-        available = interval.can_rent if rental else interval.can_return
-        if not retry and not actions:
+        nearby = options.get(original, ())
+        if retry:
+            # 실패 후 무상 재탐색은 지급액과 무관하며 새로운 선택 기회로 세지 않는다.
+            available = interval.can_rent if rental else interval.can_return
+            for option in nearby:
+                if interval.operating(option.station_no) and available(
+                    option.station_no
+                ):
+                    return CitizenChoice(
+                        at,
+                        trip.trip_id,
+                        kind,
+                        original,
+                        option.travel(kind),
+                        0,
+                        0,
+                        0,
+                        None,
+                    )
             return None
-        base = 0 if retry else self._points(actions, original, trip.trip_id, at, kind)
-        checked = 0
-        for option in options.get(original, ()):
-            station = option.station_no
-            if not interval.operating(station):
-                continue
-            # 무상 재탐색은 실패 지점 주변에서 가장 가까운 가용 지점을 딱 한 번 찾는다.
-            if not retry:
-                if checked >= MAX_OPTIONS or option.meters > RADIUS_M:
-                    break
-                checked += 1
-            if not available(station):
-                continue
-            if retry:
-                return CitizenChoice(
-                    at, trip.trip_id, kind, original, option, 0, 0, 0, None
-                )
-            points = self._points(actions, station, trip.trip_id, at, kind)
-            if points > base:
-                return CitizenChoice(
-                    at,
+        requested = trip.requested_at or trip.start
+        awareness_draw = self.draw(requested, trip.trip_id, kind, "aware")
+        aware = awareness_draw < self.awareness_rate
+        best = self._candidate(
+            trip.trip_id, kind, at, original, interval, nearby, actions
+        )
+        if opportunities is not None:
+            opportunities.append(
+                Opportunity(
                     trip.trip_id,
                     kind,
-                    original,
-                    option,
-                    base,
-                    points,
-                    self.probability(points - base, option.meters),
-                    self.draw(at, trip.trip_id, kind),
+                    awareness_draw,
+                    aware,
+                    best is not None,
+                    requested.date() < at.date(),
                 )
-        return None
+            )
+        if not aware or best is None:
+            return None
+        option, base, points = best
+        return CitizenChoice(
+            at,
+            trip.trip_id,
+            kind,
+            original,
+            option.travel(kind),
+            base,
+            points,
+            self.probability(points - base, option.meters, kind),
+            self.draw(requested, trip.trip_id, kind),
+            policy_points(actions.get(original), kind),
+            policy_points(actions.get(option.station_no), kind),
+        )

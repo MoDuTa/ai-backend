@@ -27,7 +27,7 @@ DAY_STEPS = timedelta(days=1) // STEP
 def policy_spec(layout: SlotLayout, space: ActionSpace) -> dict:
     """저장 시점과 추론 시점에 같은 입출력 계약을 사용한다."""
     return {
-        "version": 1,
+        "version": 2,
         "policy": space.value,
         "actions_per_station": space.width,
         "station_ids": list(layout.station_ids),
@@ -66,6 +66,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         self.experiment = experiment
         self._city: CityObservation | None = None
         self._engine: SimulationEngine | None = None
+        self.last_monthly_remaining: int | None = None
         n = len(layout.station_ids)
         width = len(STATION_COLUMNS) + len(CENTER_COLUMNS)
         # 재고 전망은 음수이거나 수용량을 초과할 수 있다. 관측기는 비유한 값을 거부한다.
@@ -103,7 +104,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
         return self._city
 
     def action_masks(self) -> np.ndarray:
-        """현재 관측과 같은 순서로 펼친 3N 또는 9N개의 허용 여부."""
+        """현재 관측과 같은 순서로 펼친 5N 또는 15N개의 허용 여부."""
         return self.space.masks(self.current)
 
     def _observe(self, engine: SimulationEngine) -> CityObservation:
@@ -118,6 +119,7 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             "episode_seed": self._episode_seed,
             "step": self._steps,
             "at": self._engine.snapshot.at.isoformat(),
+            "observation_cutoff": self._engine.observation_cutoff.isoformat(),
             "bike_total": self._engine.balance.total,
             "active": int(city.active.sum()) if city is not None else 0,
             "inactive": dict(Counter(r for r in city.inactive_reason if r))
@@ -172,7 +174,8 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
             else city.joined()
         )
         info = self._info(city, blocked)
-        info["budget_remaining"] = (
+        # 월 잔액은 진행 화면에서만 읽는다. 정책에 전달되는 info에도 싣지 않는다.
+        self.last_monthly_remaining = (
             result.closing_budget.remaining if result.closing_budget else None
         )
         info["decision_active"] = int(current.active.sum())
@@ -193,3 +196,4 @@ class RebalancingEnv(gym.Env[np.ndarray, np.ndarray]):
 
     def close(self) -> None:
         self._engine = self._city = None
+        self.last_monthly_remaining = None

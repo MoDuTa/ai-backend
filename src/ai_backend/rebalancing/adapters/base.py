@@ -7,8 +7,8 @@ import numpy as np
 from sklearn.neighbors import BallTree
 
 from ..contracts import NetworkSnapshot
-from ..engine import ReturnLimit, ReturnOption, SimulationEngine, Trip
-from ..engine.citizens import RADIUS_M
+from ..engine import Opening, ReturnLimit, ReturnOption, SimulationEngine, Trip
+from ..engine.citizens import RADIUS_M, CitizenResponse
 
 EARTH_RADIUS_M = 6_371_000
 
@@ -29,6 +29,9 @@ class CityDay:
     return_limit: ReturnLimit = ReturnLimit.RACKS
     # 제외 집계에는 이월·외부 운행도 들어가므로 당일 지역 내 매핑 누락을 따로 둔다.
     unmapped_local_trips: int = 0
+    recent_quality: dict = field(default_factory=dict)
+    opening: Opening | None = None
+    region: str = "seoul"
 
     def engine(
         self, *, radius_m: float = 300, neighbor_radius_m: float = 300, **components
@@ -56,14 +59,17 @@ class CityDay:
             )
             for station in self.initial.stations
         )
+        response = components.pop("response", None) or CitizenResponse()
         return SimulationEngine(
             replace(self.initial, stations=stations),
             self.trips,
+            opening=self.opening,
             carry_in=self.carry_in,
             external_stations=self.external,
             return_limit=self.return_limit,
             return_options=options,
             offer_options=offers,
+            response=replace(response, region=self.region),
             **components,
         )
 
@@ -83,6 +89,7 @@ class CityDay:
             "excluded": self.excluded,
             "affected_trips": self.affected_trips,
             "missing_history_months": self.missing_history_months,
+            "recent_quality": self.recent_quality,
             "issues": {name: len(ids) for name, ids in self.issues.items()},
         }
 

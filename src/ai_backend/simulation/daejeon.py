@@ -24,7 +24,7 @@ from ai_backend.preprocessing.publication import PENDING
 from ai_backend.preprocessing.station_transit_map import Snapshot
 from ai_backend.storage.filesystem import FileStore
 
-from . import DAY, EPOCH
+from . import DAY, EPOCH, MissingTripMonth
 
 IDENTITY = Path("processed/bike/station_identity_v1/station_identity.parquet")
 # 사건의 유효성·변환 규칙이나 Parquet 열이 바뀌면 올린다.
@@ -266,11 +266,11 @@ def daily_events(
         raise ValueError("타슈 내부 대여소 제외 기준 불일치")
     current = day.strftime("%Y-%m")
     records = report["sources"]
-    if current not in records:
-        raise ValueError(f"{current} 타슈 대여 이력이 없습니다.")
     first, last = report["range"]
     if set(records) != set(pd.period_range(first, last, freq="M").astype(str)):
         raise ValueError("타슈 대여 이력 명세에 누락된 월이 있습니다.")
+    if current not in records:
+        raise MissingTripMonth(f"{current} 타슈 대여 이력이 없습니다.")
     # 최신 공개본 선택은 정제할 때만 한다. 아직 게시되지 않은 정정 ZIP은 열지 않는다.
     raw = area.child("raw/bike/rental_history")
     archives = {path.name: path for path in raw.glob("*타슈*.zip")}

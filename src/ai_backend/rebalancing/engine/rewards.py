@@ -80,9 +80,11 @@ def score_interval(
     distance_m: Mapping[str, int],
     *,
     midnight_pending: Iterable[CitizenChoice] = (),
+    actual=None,
 ) -> StepReward:
     """자정 미완료는 최초 요청 센터에 실패 1건으로 귀속하고 이월 도착은 재평가하지 않는다."""
-    snapshot = observation.snapshot
+    # 보상은 관측 마감이 아닌 실제 적용 시점 재고에서 적분한다.
+    snapshot = actual if actual is not None else observation.snapshot
     stations = snapshot.by_station
     start = snapshot.at
     duration = (stop - start).total_seconds()

@@ -59,6 +59,7 @@ def environment(
     rider=None,
     history=None,
     routed=False,
+    predictor=None,
 ):
     def build(day, seed):
         at = datetime.combine(day, datetime.min.time(), timezone(timedelta(hours=9)))
@@ -104,7 +105,8 @@ def environment(
             vehicles=fleet,
             mileage_seed=seed,
             rider_ids={"t": rider} if rider is not None else None,
-            predictor=FixedDemandPredictor(StationForecast(zero, zero, zero)),
+            predictor=predictor
+            or FixedDemandPredictor(StationForecast(zero, zero, zero)),
             operating_ranges=lambda s: dict.fromkeys(
                 s.by_station, InventoryRange(5, 10, 15)
             ),
@@ -121,8 +123,16 @@ def environment(
 
 
 def test_waits_for_first_active_station_before_saving(run):
+    class DelayedForecast(FixedDemandPredictor):
+        def predict(self, snapshot, *, full_plan):
+            if snapshot.at.hour == 0:
+                return {}
+            return super().predict(snapshot, full_plan=full_plan)
+
     def sparse():
-        return environment(limit=10, history=(Usage(),) * 6)
+        # 최근 실적 공백은 더 이상 비활성 사유가 아니다. 필수 예측을 01시부터 제공한다.
+        delayed = DelayedForecast(StationForecast(*[Demand(0, 0)] * 3))
+        return environment(limit=10, history=(Usage(),) * 6, predictor=delayed)
 
     updates = []
     args = {"settings": SETTINGS, "checkpoint": run, "on_update": updates.append}
@@ -302,12 +312,18 @@ def test_same_width_reordered_actions_and_stale_versions_block_loading(
     saved = read_latest(ROOT.resolve())
     contract = saved.spec["execution"]
     assert contract["truck_intervention_options"] == [0, 50, 100]
-    assert contract["mileage_amount_options"] == ["none", "rental_100", "return_100"]
+    assert contract["mileage_amount_options"] == [
+        "none",
+        "rental_100",
+        "rental_200",
+        "return_100",
+        "return_200",
+    ]
     assert len(contract["predictor_sha256"]) == 64
     with monkeypatch.context() as patch:
         pay = joint_policy.MILEAGE
-        patch.setattr(joint_policy, "MILEAGE", (pay[0], pay[2], pay[1]))
-        assert ActionSpace.JOINT.width == 9
+        patch.setattr(joint_policy, "MILEAGE", (pay[0], pay[2], pay[1], *pay[3:]))
+        assert ActionSpace.JOINT.width == 15
         with pytest.raises(ValueError, match="번호표"):
             load_policy(run.run_id)
         with pytest.raises(ValueError, match="번호표"):
@@ -334,15 +350,23 @@ def test_same_width_reordered_actions_and_stale_versions_block_loading(
                 load_policy(run.run_id)
 
 
-def test_unversioned_checkpoint_is_rejected_before_tensor_load(run, monkeypatch):
+@pytest.mark.parametrize("legacy", ["unversioned", "three_offers"])
+def test_old_checkpoint_is_rejected_before_tensor_load(run, monkeypatch, legacy):
     from ai_backend.ui.rl_runs import read_latest
 
     train_mileage(environment(), checkpoint=run, steps=3, settings=SETTINGS)
     folder = ROOT / "step-000000003"
     record = json.loads((folder / "manifest.json").read_bytes())
     assert record["spec"]["execution"]["truck_intervention_options"] == [None]
-    record["schema"] = 1
-    del record["spec"]["execution"], record["spec"]["purpose"]
+    if legacy == "unversioned":
+        record["schema"] = 1
+        del record["spec"]["execution"], record["spec"]["purpose"]
+    else:
+        record["spec"]["execution"].update(
+            action_schema_version="mileage-100-v1",
+            mileage_amount_options=["none", "rental_100", "return_100"],
+        )
+        record["spec"]["policy"]["actions_per_station"] = 3
     raw = json.dumps(record).encode()
     (folder / "manifest.json").write_bytes(raw)
     (folder / "COMPLETE").write_text(sha256(raw).hexdigest(), encoding="ascii")

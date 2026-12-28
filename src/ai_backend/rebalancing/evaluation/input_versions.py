@@ -74,7 +74,12 @@ def check_feature_periods(source, days, purpose, *, label):
                 raise ValueError(f"{month}의 120분 피처 명세를 확인하세요.")
             manifests[month] = manifest
         try:
-            period = feature_period(manifests[month], day, source.columns)
+            period = feature_period(
+                manifests[month],
+                day,
+                source.columns,
+                lead_minutes=getattr(source, "lead_minutes", 0),
+            )
         except PeriodConflict as exc:
             raise PeriodConflict(f"{label} {day} · {exc}", days=[day]) from exc
         if period["missing"]:

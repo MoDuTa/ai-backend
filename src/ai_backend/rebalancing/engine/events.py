@@ -24,12 +24,18 @@ class Trip:
     end: datetime
     origin: str
     destination: str
+    # 대여 변경·재탐색으로 start가 다음 날로 밀려도 난수 기준일은 그대로 둔다.
+    requested_at: datetime | None = None
 
     def __post_init__(self) -> None:
         _identifier(self.trip_id)
         _identifier(self.origin)
         _identifier(self.destination)
         _check_time(self.start)
+        if self.requested_at is not None:
+            _check_time(self.requested_at)
+            if self.requested_at > self.start:
+                raise ValueError("원 요청 시각이 대여보다 늦습니다.")
         _check_time(self.end)
         if self.end < self.start:
             raise ValueError("반납 시각이 대여 시각보다 이릅니다.")
@@ -80,6 +86,7 @@ class EventResult:
     retry: bool = False
     diverted: bool = False  # 마일리지 제안을 수락하고 이동한 뒤의 첫 거래
     carried_over: bool = False  # 전날 미완료로 이미 평가한 최초 우회 요청의 실제 도착
+    post_walk_m: float = 0.0  # 반납 완료 후 보행은 재고와 운행시간에 더하지 않는다.
 
 
 class EventQueue:
