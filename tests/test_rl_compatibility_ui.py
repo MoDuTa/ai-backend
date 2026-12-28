@@ -8,8 +8,6 @@ import pytest
 from nicegui import ui
 from nicegui.testing.user_simulation import user_simulation
 
-from ai_backend.features.registry import GROUP_OUTPUT_COLUMNS
-from ai_backend.rebalancing.evaluation import supervised
 from ai_backend.training.model_catalog import read_model_run
 from ai_backend.training.prediction_horizons import PredictionHorizon
 from ai_backend.training.run_history import Operator
@@ -52,46 +50,43 @@ def model(root, name, columns, minutes=120):
 
 def test_catalog_shares_exclusions_and_date(tmp_path):
     valid = model(tmp_path, "valid", ["station_no", "season"])
-    model(tmp_path, "bus", ["station_no", "bus_avg_boardings"])
+    bus = model(tmp_path, "bus", ["station_no", "bus_avg_boardings"])
+    model(tmp_path, "unknown", ["station_no", "future_target"])
     model(tmp_path, "short", ["station_no"], 60)
     (tmp_path / "run-incomplete").mkdir()
     labels, paths = prediction_models(tmp_path, None, "seoul")
     excluded, skipped = excluded_models(tmp_path, None, "seoul")
     assert set(labels) == set(paths)
-    assert paths == {valid.identity: valid.folder}
+    assert paths == {valid.identity: valid.folder, bus.identity: bus.folder}
     assert skipped == 1
     assert len(excluded) == 2
-    assert any("bus_avg_boardings" in reason for _, reason in excluded)
+    assert any("future_target" in reason for _, reason in excluded)
     assert any("60분 선택" in reason for _, reason in excluded)
     assert model_period(valid) == "2025-01"
     assert saved_model(valid).compatible
     assert not prediction_models(tmp_path, None, "daejeon")[0]
 
 
-def test_group_checks_follow_predictor(monkeypatch):
+def test_group_checks_follow_predictor():
     assert "연계 불가" in preview("seoul", 120, ["bus", "unknown"], "2024-12", {})
     assert "연계 불가" in preview("daejeon", 30, [], "2024-12", {})
-    assert "피처 호환" in preview("daejeon", 120, ["profile_windows"], "2024-12", {})
-    assert "피처 호환" in preview("seoul", 120, ["usual_pf"], "2024-12", {})
-    assert "연계 불가" in preview("seoul", 120, ["usual_rentals"], "2024-12", {})
-    monkeypatch.setattr(
-        supervised,
-        "supported_columns",
-        lambda region: (
-            supervised.fixed_columns(region) | set(GROUP_OUTPUT_COLUMNS["recent_usage"])
-        ),
-        raising=False,
+    assert "월별 고정 1묶음" in preview(
+        "daejeon", 120, ["profile_windows"], "2024-12", {}
     )
-    assert "피처 호환" in preview("daejeon", 120, ["recent_usage"], "2024-12", {})
+    assert "월별 고정 2묶음" in preview(
+        "seoul", 120, ["usual_pf", "usual_rentals"], "2024-12", {}
+    )
+    assert "모의 실적 1묶음" in preview("daejeon", 120, ["recent_usage"], "2024-12", {})
+    assert "외부 자료 등록 확인" in preview(
+        "seoul", 120, ["custom_0123456789abcdef"], "2024-12", {}
+    )
 
 
 @pytest.mark.parametrize(
-    ("region", "key"), [("seoul", "bus"), ("daejeon", "recent_usage")]
+    ("region", "key", "role"),
+    [("seoul", "bus", "외부 자료"), ("daejeon", "recent_usage", "모의 실적")],
 )
-def test_picker_removes_only_unsupported(tmp_path, region, key, monkeypatch):
-    monkeypatch.setattr(
-        supervised, "supported_columns", supervised.fixed_columns, raising=False
-    )
+def test_picker_preserves_features(tmp_path, region, key, role):
     settings = TrainingSettingsState()
     selection = SimpleNamespace(max_minutes=120, validation_end="2024-12")
 
@@ -109,16 +104,13 @@ def test_picker_removes_only_unsupported(tmp_path, region, key, monkeypatch):
     async def exercise():
         async with user_simulation(page) as user:
             await user.open("/")
-            await user.should_see("강화학습 연계 불가")
-            user.find(marker="rl-fixed-only").click()
             await user.should_see("기간상 첫 후보 2025-01")
-            [groups] = user.find(marker="training-features").elements
-            assert groups.value == ["month", "season"]
+            await user.should_see(f"{role} 1묶음")
+            [mode] = user.find(marker="training-feature-mode").elements
             with user:
-                groups.set_value([key])
-            user.find(marker="rl-fixed-only").click()
-            assert groups.value == []
-            await user.should_see("필수 입력만")
+                mode.set_value("subset")
+            [groups] = user.find(marker="training-features").elements
+            assert groups.value == ["month", "season", key]
             await user.should_not_see(marker="rl-fixed-only")
 
     asyncio.run(exercise())
@@ -126,7 +118,7 @@ def test_picker_removes_only_unsupported(tmp_path, region, key, monkeypatch):
 
 def test_validation_filter(tmp_path):
     ok = model(tmp_path, "valid", ["station_no"])
-    bad = model(tmp_path, "bad", ["bus_avg_boardings"])
+    bad = model(tmp_path, "bad", ["future_target"])
 
     def page():
         model_validation.validation_workspace(
@@ -139,7 +131,7 @@ def test_validation_filter(tmp_path):
             user.find(kind=ui.button, content="모델 새로고침").click()
             await user.should_see(marker=f"select-{bad.identity}", retries=60)
             user.find(marker=f"select-{bad.identity}").click()
-            await user.should_see("미지원 입력 열 · bus_avg_boardings")
+            await user.should_see("미지원 입력 열 · future_target")
             user.find(marker="validation-rl-only").click()
             await user.should_not_see(marker=f"select-{bad.identity}")
             user.find(marker=f"select-{ok.identity}").click()
@@ -152,7 +144,7 @@ def test_rl_exclusions(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(rl_workspace, "available", lambda: True)
     valid = model(tmp_path, "good", ["station_no"])
-    model(tmp_path, "bad", ["bus_avg_boardings"])
+    model(tmp_path, "bad", ["future_target"])
 
     def page():
         rl_workspace.rl_workspace(
@@ -163,7 +155,7 @@ def test_rl_exclusions(tmp_path, monkeypatch):
         async with user_simulation(page) as user:
             await user.open("/")
             user.find(kind=ui.button, content="120분 모델 C 불러오기").click()
-            await user.should_see("사용 가능한 120분 모델 C 1개", retries=60)
+            await user.should_see("120분 모델 C 후보 1개", retries=60)
             user.find(marker="rl-exclusions").click()
             await user.should_see("제외된 모델 1개", retries=50)
             [predictor] = user.find(

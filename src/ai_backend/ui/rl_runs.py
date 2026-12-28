@@ -207,8 +207,9 @@ def read_latest(folder: Path, *, region: str = SEOUL) -> SavedRun | None:
 
 
 def prediction_models(models_dir, drive, region):
-    from .rl_compatibility import saved_model
     from ai_backend.training.model_catalog import list_model_runs, model_labels
+
+    from .rl_compatibility import saved_model
 
     rows, _ = list_model_runs(models_dir, drive, region=region)
     rows = [row for row in rows if saved_model(row).compatible]

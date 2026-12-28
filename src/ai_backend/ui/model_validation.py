@@ -143,7 +143,7 @@ def validation_workspace(
                 .classes("w-full")
             )
             compatible_only = (
-                ui.checkbox("강화학습 호환 모델만", value=False)
+                ui.checkbox("강화학습 후보만", value=False)
                 .mark("validation-rl-only")
             )
             model_list = ui.column().classes("w-full gap-0 catalog-list")

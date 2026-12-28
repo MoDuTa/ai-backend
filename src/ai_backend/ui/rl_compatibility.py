@@ -1,17 +1,35 @@
 """지도학습 화면과 강화학습 목록에서 같은 지역·예측 시간·입력 열을 대조한다."""
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, timedelta
 
 from ai_backend.features.custom_features import CUSTOM_KEY
 from ai_backend.features.registry import RL_SUPPLY
-from ai_backend.rebalancing.evaluation.feature_supply import unsupported_columns
+from ai_backend.rebalancing.evaluation.feature_supply import (
+    column_sources,
+    unsupported_columns,
+)
+
+
+def supply_summary(roles, unit):
+    counts = Counter(roles)
+    return " · ".join(
+        f"{label} {counts[key]}{unit}"
+        for key, label in (
+            ("static", "월별 고정"),
+            ("dynamic", "모의 실적"),
+            ("external", "외부 자료"),
+        )
+        if counts[key]
+    )
 
 
 @dataclass(frozen=True)
 class Compatibility:
     minutes: int
     unsupported: tuple[str, ...]
+    summary: str = ""
 
     @property
     def compatible(self):
@@ -19,17 +37,21 @@ class Compatibility:
 
     @property
     def label(self):
-        return "강화학습 호환" if self.compatible else "강화학습 미지원"
+        return "강화학습 후보" if self.compatible else "강화학습 미지원"
 
     def describe(self, *, groups=False):
+        if self.compatible:
+            return f"{self.label} · {self.summary or '월별 입력 확인 필요'}"
         reasons = []
         if self.minutes != 120:
             reasons.append(f"{self.minutes}분 선택 · 120분 필요")
         if self.unsupported:
             kind = "피처" if groups else "입력 열"
             reasons.append(f"미지원 {kind} · " + ", ".join(self.unsupported))
-        return ("강화학습 연계 불가" if groups and reasons else self.label) + (
-            " · " + " / ".join(reasons) if reasons else " · 120분 및 입력 피처 기준"
+        return (
+            ("강화학습 연계 불가" if groups else self.label)
+            + " · "
+            + " / ".join(reasons)
         )
 
 
@@ -50,13 +72,27 @@ def preview(region, minutes, groups, last_month, labels):
         return check.describe(groups=True)
     first = next_month([last_month])
     period = f"기간상 첫 후보 {first}" if first else "사용 월 확인 필요"
-    return f"강화학습 피처 호환 · {period} · 월별 입력과 운영 API 별도 확인"
+    summary = supply_summary(
+        (RL_SUPPLY[region].get(k, "external") for k in groups), "묶음"
+    )
+    note = (
+        " · 사용자 외부 자료 등록 확인 필요"
+        if any(CUSTOM_KEY.fullmatch(k) for k in groups)
+        else ""
+    )
+    return f"강화학습 후보 · {summary or '필수 입력만'} · {period} · 실행 전 월별 자료 확인{note}"
 
 
 def saved_model(item):
     # V3 학습셋에는 선택하지 않은 열도 남는다. 실제 학습에 사용한 열만 검사한다.
     unsupported = unsupported_columns(item.region, item.columns)
-    return Compatibility(item.horizon.max_minutes, tuple(sorted(unsupported)))
+    sources = column_sources(item.region)
+    summary = supply_summary(
+        (sources.get(col, "external") for col in item.columns), "열"
+    )
+    if any(col.startswith("custom_") for col in item.columns):
+        summary += " · 사용자 외부 자료 등록 확인 필요"
+    return Compatibility(item.horizon.max_minutes, tuple(sorted(unsupported)), summary)
 
 
 def next_month(months):

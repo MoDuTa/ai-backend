@@ -168,7 +168,7 @@ def rl_workspace(
                 {"average": "과거 평균", **labels},
                 value=old if old in labels or old == "average" else None,
             )
-            ui.notify(f"사용 가능한 120분 모델 C {len(labels)}개")
+            ui.notify(f"120분 모델 C 후보 {len(labels)}개")
         except (OSError, ValueError, TypeError) as exc:
             ui.notify(str(exc), type="warning")
 
@@ -529,7 +529,8 @@ def rl_workspace(
                     "120분 모델 C 불러오기", on_click=load_predictors
                 ).props("outline")
                 ui.label(
-                    "모델은 고정하고 최근 실적과 이웃 이용량은 모의 거래로 갱신합니다. 학습·검증·튜닝 마지막 달 이후부터 사용하세요."
+                    "월별 고정·외부 자료를 읽고 최근 실적과 이웃 이용량은 모의 거래로 갱신합니다. "
+                    "모델 선정 이후 날짜를 선택하세요. 시작 시 월별 자료와 관측 마감을 검사합니다."
                 ).classes("subtle")
                 inspect_exclusions = ui.button(
                     "제외 사유 확인", icon="info_outline", on_click=show_exclusions

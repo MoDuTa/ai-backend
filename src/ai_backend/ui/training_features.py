@@ -9,7 +9,7 @@ from nicegui import ui
 from ai_backend.features.regions import DAEJEON
 from ai_backend.features.registry import DAEJEON_LABELS, FEATURE_LABELS
 from ai_backend.training.feature_selection import training_groups
-from ai_backend.ui.rl_compatibility import incompatible, preview
+from ai_backend.ui.rl_compatibility import preview
 from ai_backend.ui.training_settings_state import CopiedSettings, TrainingSettingsState
 
 
@@ -81,7 +81,6 @@ class TrainingFeaturePicker:
         self.error = ""
         self._updating = False
         self._labels = {}
-        self._unsupported = set()
         with ui.element("section").classes("dashboard-card") as self.card:
             with ui.row().classes("panel-heading w-full items-center justify-between"):
                 ui.html("<h2>학습 피처</h2>")
@@ -108,10 +107,6 @@ class TrainingFeaturePicker:
 
         with self.card:
             self.rl_hint = ui.label().classes("subtle break-words").mark("rl-feature-hint")
-            self.rl_button = ui.button(
-                "강화학습 호환 피처만 선택", on_click=self.keep_fixed
-            ).props("outline no-caps").mark("rl-fixed-only")
-            self.rl_button.set_visibility(False)
             self.details = ui.column().classes("w-full gap-1 max-h-96 overflow-auto")
 
         def changed():
@@ -123,21 +118,8 @@ class TrainingFeaturePicker:
         self.groups.on_value_change(changed)
         self.card.set_visibility(False)
         self._on_change = on_change
-        self._fixed = ()
-
-    def keep_fixed(self):
-        if not self.rl_button.visible:
-            return
-        self._updating = True
-        try:
-            self.mode.set_value("subset")
-            self.groups.set_value(list(self._fixed))
-        finally:
-            self._updating = False
-        self._on_change()
 
     def show_compatibility(self, settings, selection, region, prior_months):
-        self.rl_button.set_visibility(False)
         self.rl_hint.set_text("")
         if not selection or not self.allowed(settings):
             return
@@ -150,12 +132,6 @@ class TrainingFeaturePicker:
             region, selection.max_minutes, groups,
             max((selection.validation_end, *prior_months)), self._labels,
         ))
-        if selection.max_minutes == 120 and groups and not (
-            settings.recommendation or settings.copied_model
-        ):
-            blocked = set(incompatible(region, groups))
-            self._fixed = tuple(k for k in groups if k not in blocked)
-            self.rl_button.set_visibility(bool(blocked))
 
     def configure(
         self,
@@ -194,7 +170,6 @@ class TrainingFeaturePicker:
         except ValueError:
             # 이전 형식의 알 수 없는 조합은 기존 전체 열 학습만 제공한다.
             available = ()
-        self._unsupported = set(incompatible(region, available))
         changed = self._scope != scope or tuple(self.groups.options) != available
         if self._scope != scope:
             self._paused.clear()
@@ -271,11 +246,7 @@ class TrainingFeaturePicker:
         self._labels = self._labels | labels
         keys = self.groups.options if available is None else available
         self.groups.set_options(
-            {
-                key: self._labels.get(key, key)
-                + (" · 강화학습 미지원" if key in self._unsupported else "")
-                for key in keys
-            },
+            {key: self._labels.get(key, key) for key in keys},
             value=self.groups.value if values is None else values,
         )
 
