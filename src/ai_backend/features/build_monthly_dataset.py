@@ -674,6 +674,8 @@ def build_monthly_dataset(
             if {"bus", "subway"}.intersection(selected)
             else None,
             "events_retrospective": "events" in selected,
+            **({"sdot_history_end_exclusive": sdot_metadata["history_end_exclusive"]}
+               if sdot else {}),
             "target_basis": basis,
             "include_estimated_zeros": include_estimated_zeros,
             "source_files": [source["path"] for source in sources],

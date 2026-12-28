@@ -210,6 +210,7 @@ class Preflight:
                 forecast.update(
                     inference=meta["inference"],
                     dynamic_columns=meta["dynamic_columns"],
+                    external_columns=meta.get("external_columns", []),
                     relation_versions=meta["relation_versions"],
                 )
             if "feature_period" in meta:

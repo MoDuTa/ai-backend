@@ -78,3 +78,55 @@ def test_custom_definition_roundtrip_and_cutoff(tmp_path):
             assert db.sql(
                 f"SELECT {fields[0]} FROM (SELECT timestamp '2025-01-01 08:30' prediction_at_kst) t {join}"
             ).fetchall() == [(expected,)]
+
+
+@pytest.mark.parametrize(
+    ("column", "source"),
+    [
+        ("bus_avg_boardings", "bus"),
+        ("subway_avg_alightings", "subway"),
+        ("sdot_avg_visitors", "population_sdot"),
+        ("nearby_scheduled_event_count", "events"),
+    ],
+)
+def test_external_cutoff_and_unused_columns(column, source):
+    from datetime import date
+    from ai_backend.rebalancing.evaluation.periods import feature_period, PeriodConflict
+
+    day = date(2025, 7, 2)
+    row = {
+        "source": source,
+        "event_time": "2025-06-30T12:00:00+09:00",
+        "available_at": "2025-07-01T23:58:00+09:00",
+    }
+    manifest = {"period_evidence": {str(day): [row]}}
+    assert not feature_period(manifest, day, [column], lead_minutes=2)["missing"]
+    row["available_at"] = "2025-07-01T23:58:01+09:00"
+    assert not feature_period(manifest, day, ["weekday"], lead_minutes=2)["missing"]
+    with pytest.raises(PeriodConflict):
+        feature_period(manifest, day, [column], lead_minutes=2)
+
+
+def test_month_boundary_and_absent_inputs():
+    from datetime import date
+    from ai_backend.rebalancing.evaluation.feature_supply import validate_supply
+    from ai_backend.rebalancing.evaluation.periods import (
+        feature_period,
+        PeriodConflict,
+        InsufficientInput,
+    )
+
+    day = date(2025, 7, 1)
+    data = {
+        "month": "2025-07",
+        "transit_history_days": 56,
+        "missing_optional_groups": ["bus", "rental10"],
+    }
+    validate_supply(data, "seoul", ["rental_last_10m"])
+    with pytest.raises(InsufficientInput, match="bus"):
+        validate_supply(data, "seoul", ["bus_avg_boardings"])
+    with pytest.raises(PeriodConflict, match="교통"):
+        feature_period(data, day, ["subway_avg_boardings"], lead_minutes=2)
+    data["sdot_history_end_exclusive"] = "2025-07-02"
+    with pytest.raises(PeriodConflict, match="유동인구"):
+        feature_period(data, day, ["sdot_avg_visitors"])

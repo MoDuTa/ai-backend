@@ -322,3 +322,36 @@ def test_neighbor_mapping_t4_direction_missing_and_versions(tmp_path):
         0,
         None,
     ]
+
+
+@pytest.mark.parametrize(
+    ("region", "column"), [("seoul", "bus_avg_boardings"), ("daejeon", "temperature_c")]
+)
+def test_mixed_inputs_use_simulated_history_and_frozen_external(
+    tmp_path, region, column
+):
+    from ai_backend.rebalancing.evaluation.periods import InsufficientInput
+
+    path = tmp_path / "features.parquet"
+    columns = ("rental_last_10m", column, "weekday")
+    key = "1" if region == "seoul" else "ST12"
+    data = {
+        "station_no": [key],
+        "prediction_at_kst": [AT.replace(tzinfo=None)],
+        "rental_last_10m": [999],
+        column: [3.5],
+        "weekday": [3],
+    }
+    with duckdb.connect() as db:
+        pq.write_table(pa.table(data), path)
+        forecast = predictor(db, path, columns, tmp_path, region=region)
+        assert forecast.metadata["external_columns"] == [column]
+        for count in (0, 4):
+            state = replace(A, station_no=key, usage_history=(Usage(count, 0),))
+            _, batch = forecast.batch(NetworkSnapshot(AT, (state,)))
+            assert tuple(batch.column_names) == columns
+            assert [batch.column(i)[0].as_py() for i in range(3)] == [count, 3.5, 3]
+        data[column] = [None]
+        pq.write_table(pa.table(data), path)
+        with pytest.raises(InsufficientInput, match=column):
+            predictor(db, path, columns, tmp_path, region=region)
