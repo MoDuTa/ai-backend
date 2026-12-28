@@ -9,6 +9,93 @@ from ai_backend.rebalancing.evaluation import condition_comparison
 from ai_backend.rebalancing.evaluation.day_conditions import day_conditions
 
 
+@pytest.fixture
+def replay_pairs(tmp_path, monkeypatch):
+    """두 날짜의 쌍을 준비하고 실제 비교 조건 판정과 집계를 실행한다."""
+    signature = dict.fromkeys(
+        [
+            "trips_sha256",
+            "carry_in_sha256",
+            "external_sha256",
+            "returns_sha256",
+            "offers_sha256",
+            "center_mapping_sha256",
+            "inventory",
+            "limits",
+            "ledger_sha256",
+            "network_sha256",
+            "routes",
+        ],
+        "same",
+    )
+    counts = {"attempts": 1, "failures": 0}
+    report = {
+        "steps": 144,
+        "balance_error": 0,
+        "first_rental": counts,
+        "first_return": counts,
+        "mileage": {"approved_points": 0},
+        "reward": {"seoul": {"distance_km": 0}},
+    }
+    records = {}
+    for day in ("2025-03-01", "2025-04-14"):
+        for preset, kind in (("D", "rule"), ("F", "F")):
+            key = day + preset
+            (tmp_path / key).mkdir()
+            records[key] = {
+                "schema": 2,
+                "purpose": "development",
+                "day": day,
+                "seed": 42,
+                "minutes": 10,
+                "budget": 100,
+                "intercept": -1.5,
+                "experiment": {},
+                "signature": signature,
+                "code_sha256": "code",
+                "ortools": "v1",
+                "forecast": {"version": "average"},
+                "scenario": preset,
+                "preset": preset,
+                "policy": {
+                    "kind": kind,
+                    "run_id": "run",
+                    "steps": 144,
+                    "sha256": "model",
+                },
+            }
+    monkeypatch.setattr(condition_comparison, "root", lambda region: tmp_path)
+    monkeypatch.setattr(condition_comparison, "read_manifest", lambda k, r: records[k])
+    monkeypatch.setattr(
+        condition_comparison, "read_report", lambda k, r: (records[k], report)
+    )
+    return records
+
+
+@pytest.mark.parametrize("field", ["code_sha256", "ortools"])
+def test_replay_rejects_different_versions_between_matched_days(replay_pairs, field):
+    cases, skipped = condition_comparison.replay_cases(replay_pairs, "seoul")
+    assert len(cases) == 2 and not skipped
+    for preset in ("D", "F"):
+        replay_pairs["2025-04-14" + preset][field] = "changed"
+    with pytest.raises(ValueError, match="계산 코드·OR-Tools"):
+        condition_comparison.replay_cases(replay_pairs, "seoul")
+
+
+def test_replay_only_records_do_not_block_current_pairs(replay_pairs):
+    for preset in ("D", "F"):
+        old = replay_pairs["2025-03-01" + preset]
+        old["schema"] = 1
+        del old["purpose"], old["experiment"]
+    assert set(condition_comparison.replay_options("seoul")) == {
+        "2025-04-14D",
+        "2025-04-14F",
+    }
+    cases, skipped = condition_comparison.replay_cases(replay_pairs, "seoul")
+    assert [case["date"] for case in cases] == ["2025-04-14"]
+    assert len(skipped) == 2 and all("재생 전용" in why for why in skipped)
+
+
 @pytest.mark.parametrize("region", ["seoul", "daejeon"])
 def test_observed_conditions_and_weighted_denominators(tmp_path, region):
     saturday, sunday, monday = (date(2025, 1, d) for d in (4, 5, 6))
