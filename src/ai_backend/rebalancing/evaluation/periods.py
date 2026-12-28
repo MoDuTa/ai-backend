@@ -12,7 +12,8 @@ from ai_backend.features.registry import (
 )
 
 from ..contracts.state import check_lead
-from ..date_split import DateRole, DateSplit
+from ..date_split import DateRole, DateSplit, load_registered_split
+from ..version import DEVELOPMENT
 
 PROFILE_COLUMNS = frozenset(
     column for group in DAEJEON_PROFILE for column in GROUP_OUTPUT_COLUMNS[group]
@@ -66,6 +67,27 @@ def _check_role(split: DateSplit, days: Collection[date], role: DateRole) -> Non
     except ValueError as exc:
         invalid = set(days).difference(split.dates(role))
         raise PeriodConflict(str(exc), days=sorted(invalid)) from exc
+
+
+def check_baseline_validation(
+    drive: Path, region: str, day: date, purpose: str
+) -> dict | None:
+    """규칙·미지급 정책에는 체크포인트가 없으므로 지역 기본 날짜표를 쓴다."""
+    from ..date_split_sharing import ROOT, verify_registered_split
+
+    registered = load_registered_split(region)
+    folder = drive / ROOT / region / registered.version
+    if purpose == DEVELOPMENT and not folder.exists():
+        # 날짜표를 게시하기 전의 자유 개발도 독립 시험일을 소모할 수 없다.
+        if day in registered.dates(DateRole.TEST):
+            raise PeriodConflict(
+                f"{day}은 등록된 최종 시험일이므로 검증에 사용할 수 없습니다.",
+                days=(day,),
+            )
+        return None
+    split = verify_registered_split(drive, region, registered.version)
+    _check_role(split, (day,), DateRole.VALIDATION)
+    return split.identity()
 
 
 def check_policy_evaluation(

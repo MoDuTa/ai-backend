@@ -61,6 +61,52 @@ def sample(tmp_path, monkeypatch):
     return tmp_path
 
 
+@pytest.mark.parametrize(
+    ("region", "preset", "predictor"),
+    [("seoul", "D", "model-c"), ("daejeon", "C", "average"), ("seoul", "B", "average")],
+)
+@pytest.mark.parametrize("shared", [True, False])
+def test_baseline_rejects_test_days_before_usage(
+    tmp_path, monkeypatch, region, preset, predictor, shared
+):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation import holdout
+    from ai_backend.rebalancing.evaluation.periods import PeriodConflict
+
+    monkeypatch.chdir(tmp_path)
+    split = load_registered_split(region)
+    day = split.dates(DateRole.TEST)[0]
+    if shared:
+        publish_date_split(tmp_path, split)
+    settings = Settings(preset, day, predictor, 10, region=region)
+    with pytest.raises(PeriodConflict, match=str(day)) as error:
+        validation.validate_day(tmp_path, settings)
+    assert error.value.days == (day,)
+    assert not holdout._usage(holdout._claims(region))
+    assert not list(recording.root(region).iterdir())
+
+
+def test_baseline_requires_registered_validation_days(tmp_path):
+    from ai_backend.rebalancing.date_split import DateRole, load_registered_split
+    from ai_backend.rebalancing.date_split_sharing import publish_date_split
+    from ai_backend.rebalancing.evaluation.periods import PeriodConflict
+
+    split = load_registered_split("seoul")
+    settings = Settings("D", split.dates(DateRole.TRAIN)[0], "average", 10)
+    assert "date_split" not in validation._policy(tmp_path, settings, None)[1]
+    with pytest.raises(FileNotFoundError):
+        validation._policy(tmp_path, replace(settings, purpose="main"), None)
+    folder = publish_date_split(tmp_path, split)
+    with pytest.raises(PeriodConflict):
+        validation._policy(tmp_path, settings, None)
+    valid = replace(settings, day=split.dates(DateRole.VALIDATION)[0])
+    assert validation._policy(tmp_path, valid, None)[1]["date_split"] == split.identity()
+    (folder / "manifest.json").unlink()
+    with pytest.raises(FileNotFoundError):
+        validation._policy(tmp_path, valid, None)
+
+
 def test_p68_reads_only_intact_d_validation_reports(sample, monkeypatch):
     from ai_backend.rebalancing import regions
     from ai_backend.rebalancing.evaluation import p68, supervised
@@ -222,12 +268,15 @@ def test_previous_policy_observation_is_replay_only(sample):
         )
 
 
-def test_versioned_replay_and_legacy_events_stay_separate(sample, monkeypatch):
+def test_versioned_replay_and_legacy_events_stay_separate(
+    sample, monkeypatch, validation_calendar
+):
     from ai_backend.rebalancing.engine import Opening
     from ai_backend.rebalancing.evaluation.replay_comparison import compare_replays
     from ai_backend.rebalancing.experiment_settings import Experiment
 
     settings = Settings("A", DAY, "average", 0)
+    validation_calendar("seoul", DAY)
     key = validation.validate_day(sample, settings)
     with pytest.raises(ValueError, match="개발 전용"):
         validation.validate_day(sample, replace(settings, purpose="main"))

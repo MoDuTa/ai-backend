@@ -19,7 +19,11 @@ from .day import run_day
 from .diagnostics import PolicyDiagnostics
 from .dispatch import mock_network
 from .holdout import check_unused, record_usage
-from .periods import check_model_period, check_policy_evaluation
+from .periods import (
+    check_baseline_validation,
+    check_model_period,
+    check_policy_evaluation,
+)
 from .preflight import Preflight
 from .recording import Recorder, publish, root
 from .request_samples import RequestIndex, RequestSample
@@ -77,7 +81,13 @@ class Settings:
 def _policy(drive, settings, checkpoint):
     kind = settings.preset_config[1]
     if kind in ("none", "rule"):
-        return (NoMileage() if kind == "none" else ForecastMileage()), {"kind": kind}
+        date_split = check_baseline_validation(
+            drive, settings.region, settings.day, settings.purpose
+        )
+        return (NoMileage() if kind == "none" else ForecastMileage()), {
+            "kind": kind,
+            **({"date_split": date_split} if date_split is not None else {}),
+        }
     if not checkpoint:
         raise ValueError(f"저장된 정책 {kind}를 선택하세요.")
     from ..policy_checkpoints import load_recorded_policy
