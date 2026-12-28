@@ -2,12 +2,12 @@
 
 from datetime import date, datetime, time, timedelta, timezone
 
+from ai_backend.features.regions import SEOUL
 from ai_backend.features.registry import (
     DAEJEON_PROFILE,
     GROUP_OUTPUT_COLUMNS,
     RL_SUPPLY,
 )
-from ai_backend.features.regions import SEOUL
 
 from ..contracts.state import check_lead
 

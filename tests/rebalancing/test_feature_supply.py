@@ -91,7 +91,8 @@ def test_custom_definition_roundtrip_and_cutoff(tmp_path):
 )
 def test_external_cutoff_and_unused_columns(column, source):
     from datetime import date
-    from ai_backend.rebalancing.evaluation.periods import feature_period, PeriodConflict
+
+    from ai_backend.rebalancing.evaluation.periods import PeriodConflict, feature_period
 
     day = date(2025, 7, 2)
     row = {
@@ -109,11 +110,12 @@ def test_external_cutoff_and_unused_columns(column, source):
 
 def test_month_boundary_and_absent_inputs():
     from datetime import date
+
     from ai_backend.rebalancing.evaluation.feature_supply import validate_supply
     from ai_backend.rebalancing.evaluation.periods import (
-        feature_period,
-        PeriodConflict,
         InsufficientInput,
+        PeriodConflict,
+        feature_period,
     )
 
     day = date(2025, 7, 1)
@@ -130,3 +132,40 @@ def test_month_boundary_and_absent_inputs():
     data["sdot_history_end_exclusive"] = "2025-07-02"
     with pytest.raises(PeriodConflict, match="유동인구"):
         feature_period(data, day, ["sdot_avg_visitors"])
+
+
+def test_retrospective_event_is_only_a_development_candidate(tmp_path):
+    import json
+    from datetime import date
+    from types import SimpleNamespace
+
+    from ai_backend.rebalancing.evaluation.input_versions import check_feature_periods
+    from ai_backend.rebalancing.evaluation.periods import InsufficientInput
+    from ai_backend.rebalancing.regions import get_region
+
+    month = tmp_path / "2025-07"
+    month.mkdir()
+    (month / "manifest.json").write_text(
+        json.dumps(
+            {
+                "month": month.name,
+                "max_minutes": 120,
+                "events_retrospective": True,
+            }
+        ),
+        encoding="utf8",
+    )
+    source = SimpleNamespace(
+        region=get_region("seoul"),
+        source=tmp_path,
+        dynamic=True,
+        columns=("nearby_scheduled_event_count",),
+        frozen_manifests=None,
+    )
+    days = (date(2025, 7, 3),)
+    warnings = check_feature_periods(source, days, "development", label="학습일")
+    assert "회고 자료" in warnings[0]
+    with pytest.raises(InsufficientInput, match="회고 자료"):
+        check_feature_periods(source, days, "main", label="학습일")
+    source.columns = ("weekday",)
+    assert check_feature_periods(source, days, "main", label="학습일") == []
