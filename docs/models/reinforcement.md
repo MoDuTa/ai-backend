@@ -32,7 +32,7 @@
 
 ### 기존 구현에서 바뀌는 부분
 
-현재 `99c6252e`에는 15행동·8항·정산·공통 표본·56/77열·도시 가치·PPO 검사 경로가 있다. [차이표](#코드와-대조한-차이)에 따른 변경과 양 지역 학습·연동은 아직 검증 전이다. 아래 표의 상세 링크에는 예전 측정과 확장안도 포함한다. 범위 충돌 시 [D-81~94](#설계-결정표)를 따른다.
+실험 브랜치 `99c6252e`에는 15행동·8항·정산·공통 표본·56/77열·도시 가치·PPO 검사 경로가 있다. [차이표](#코드와-대조한-차이)에 따른 변경과 양 지역 학습·연동은 아직 검증 전이다. 아래 표의 상세 링크에는 예전 측정과 확장안도 포함한다. 범위 충돌 시 [D-81~94](#설계-결정표)를 따른다.
 
 ## 현행 결정과 변경 이유
 
@@ -81,7 +81,7 @@
 
 ## 구현 범위와 미결 사항
 
-`feat/rl-environment-simulator`의 99c6252e에서 확인한 사항입니다. 실험 브랜치의 구현·합성 검증을 develop 반영이나 실서비스 적용으로 간주하지 않습니다.
+기존 환경 개편 기록은 `feat/rl-environment-simulator`의 `99c6252e` 기준이다. 아래 차이표에서 원격 `develop`(`3d561b5c`)과 미병합 기능 브랜치의 구현을 구분한다. 합성 검증과 실자료 검증·운영 승인은 별개다.
 
 2026-12-24 · `feat/rl-environment-simulator` / `99c6252e` · [D-81~94](#설계-결정표) · [작업 번호](../experiments/plan.md#커밋-순서) · [지역별 실험](../experiments/plan.md#실험-우선순위)
 
@@ -97,10 +97,10 @@
 | 15·23 평가 | [일괄 평가](../../src/ai_backend/rebalancing/experiments.py)는 E 명세를 읽고 `run_cases`는 E와 F를 모두 요구한다. P68 (`99c6252e`의 `src/ai_backend/rebalancing/evaluation/p68.py`)은 서울 기록과 D를 사용한다. 기존 전체 비교로는 E 없이 두 쌍을 등록하기 어렵다. | `evaluation/validation.py`의 일별 실행·기존 요청 대조를 재사용한다. F만 로드하고 기준·후보·요청 키·지역을 명시한다. `evaluation/replay_comparison.py`와 `ui/scenario_workspace.py`까지 확인한다. `test_request_samples.py`·`test_experiments.py`·`test_replay_comparison.py` |
 | 04~06 관측과 예측 | [선행 관측](../simulation/rebalancing.md)은 개발용 0분과 2분 경로가 있다. 과거 발생=수신 가정으로 본 실험을 통과할 수 없다. `ui/rl_training.py`는 모델 C 경로에서 `dynamic=True`를 전달한다. | 23:58 재고와 수신 근거가 없으면 준비 불가와 모의 결과를 구별한다. 정적 열만 캐시하고 실적 의존 모델은 동적 경로를 보존한다. `test_recent_history.py`·`test_cutoff.py`·`test_dynamic.py`·`test_preflight.py` |
 | 07 재고 | [기능 브랜치 #103](https://github.com/MoDuTa/ai-backend/pull/103)의 `engine/core.py`에서 `shorten_ranges=True`가 기본이다. 120분 충돌을 60·30분으로 복구하면 적용률이 달라진다. | 훈련·평가·재생 모두 자동 단축을 끄고 만료·충돌을 기록한다. 구판 단축과 운영 기준 경로를 유지한다. `test_inventory.py` |
-| 08~10 시민·원장 | `engine/citizens.py`의 M0·R2와 방향별 승인을 쓸 수 있다. 실험 브랜치 `99c6252e`의 `experiment_limits`는 지자체 월 예산과 개인 일·월 한도를 유지한다. [현재 원장](../../src/ai_backend/rebalancing/engine/mileage.py)은 지자체 일 예산을 쓴다. | [월 원장](../simulation/rebalancing.md#지역별-월-예산과-독립일-초기-잔액) 전환 후 정책별 기초값과 승인액을 대조한다. 대전의 개인 한도 재현 방식은 별도 협의한다. 일 30,000P 승계·운영 한도 변경 금지. `test_citizens.py`·`test_mileage.py` |
-| 11·12 자원 | 근무 설정 (`99c6252e`의 `src/ai_backend/rebalancing/fieldops/shifts.py`)은 서울 07~16·13~22시, 대전은 `None`(24시간 모의)이다. 구현 기준은 각각 250%·100%다. 서울은 D-36에 따라 400%로 변경해야 한다. `experiment_settings.py`는 센터당 차량 1대가 기본이다. | [대전 운영시간](../simulation/rebalancing.md#대전-운영시간과-배차-경계)을 반영하고 지역별 가용 대수·센터 보관·초기 적재를 고정한다. 기본값을 실측으로 인용하지 않는다. `test_shifts.py`·`test_vehicle_routing.py`·`test_fieldops_contract.py` |
-| 13·14 보상과 종료 | [8항](../../src/ai_backend/rebalancing/engine/rewards.py)과 `engine/settlement.py`의 기본 120분 마감이 있다. 6항으로 바꾸면 목적함수와 복원 판본이 달라진다. | 8항·공통 120분을 우선 재사용하고 기준선에서 원항목과 마지막 전이를 대조한다. `test_rewards.py`·`test_settlement.py`·`test_balance.py` |
-| 16~19 관측·행동 | [판본 선택](../../src/ai_backend/rebalancing/version.py)은 개발 56열, 본 실행 77열이다. 56열만 선택해도 요구한 양방향 이웃을 모두 얻는 것은 아니다. 현행 15행동·도시 가치·강제 행동 제외 계산은 재사용 대상이다. | [57열 후보](#공통-관측-후보)는 미구현이다. 서비스 대조 후 한 명세로 확정하고 열 순서·통계·가치망·저장 해시를 함께 검증한다. `test_training_state.py`·`test_joint_policy.py`·`test_mileage_training.py` |
+| 08~10 시민·원장 | 실험 브랜치의 M0·R2와 방향별 승인을 검토했다. [원장 비교](../simulation/rebalancing.md#지역별-월-예산과-독립일-초기-잔액)에서 지자체 예산의 일·월 단위를 구분한다. | [대전 04 협의안](../simulation/rebalancing.md#04-대전-개인별-마일리지-지급-한도) 채택 여부에 따라 개인 한도 조건을 명시하고 두 정책의 기초값과 승인액을 대조한다. 일 30,000P 승계·운영 한도 변경 금지. `test_citizens.py`·`test_mileage.py` |
+| 11·12 자원 | 근무 설정 (`99c6252e`의 `src/ai_backend/rebalancing/fieldops/shifts.py`)은 서울 07~16·13~22시, 대전은 `None`(24시간 모의)이다. 당시 긴급 수거는 각각 250%·100%이며 미병합 #103은 서울 400%를 반영했다. `experiment_settings.py`는 센터당 차량 1대가 기본이다. | [대전 운영시간](../simulation/rebalancing.md#대전-운영시간과-배차-경계)을 반영하고 지역별 가용 대수·센터 보관·초기 적재를 고정한다. 기본값을 실측으로 인용하지 않는다. `test_shifts.py`·`test_vehicle_routing.py`·`test_fieldops_contract.py` |
+| 13·14 보상과 종료 | [develop의 보상](../../src/ai_backend/rebalancing/engine/rewards.py)은 5항이다. 미병합 #103은 [8항 보상](https://github.com/MoDuTa/ai-backend/blob/3d9dca9fca7bac259be6e91b904ead0db17d72f5/src/ai_backend/rebalancing/engine/rewards.py)과 [기본 120분 마감](https://github.com/MoDuTa/ai-backend/blob/3d9dca9fca7bac259be6e91b904ead0db17d72f5/src/ai_backend/rebalancing/engine/settlement.py)을 구현했다. 6항으로 바꾸면 목적함수와 복원 판본이 달라진다. | 8항·공통 120분을 우선 재사용하고 기준선에서 원항목과 마지막 전이를 대조한다. `test_rewards.py`·`test_settlement.py`·`test_balance.py` |
+| 16~19 관측·행동 | develop은 38열·F 9행동이다. 미병합 [#103의 판본 선택](https://github.com/MoDuTa/ai-backend/blob/3d9dca9fca7bac259be6e91b904ead0db17d72f5/src/ai_backend/rebalancing/version.py)은 개발 56열, 본 실행 77열이다. 56열만 선택해도 요구한 양방향 이웃을 모두 얻는 것은 아니다. 기능 브랜치의 15행동·도시 가치·강제 행동 제외 계산은 재사용 대상이다. | [57열 후보](#공통-관측-후보)는 미구현이다. 서비스 대조 후 한 명세로 확정하고 열 순서·통계·가치망·저장 해시를 함께 검증한다. `test_training_state.py`·`test_joint_policy.py`·`test_mileage_training.py` |
 | 20·21 날짜와 부하 | [환경 reset](../../src/ai_backend/rebalancing/gym_env.py)은 날짜를 지정하지 않으면 매회 정수 인덱스를 뽑아 중복 가능하다. [학습 루프](../../src/ai_backend/rebalancing/mileage_training.py)는 마지막 부분 묶음도 갱신한다. | 날짜 순열·위치와 RNG까지 보존하고 144단계는 갱신 없는 별도 측정으로 구별한다. `test_gym_env.py`·`test_policy_checkpoints.py` |
 | 24~26 추론과 재생 | [TenantModels](../../src/ai_backend/api/full_plan.py)는 서울 외 공동 정책을 거절한다. 같은 파일의 `full_plan`과 `truck_targets`가 공통 추론을 쓴다. `api/seoul.py`에는 서울 로더·기준판이 연결돼 있다. | 대전 전용 로더·정책·허용 지점·센터·테넌트를 검증한다. 미등록·누락 시 서울 대체 금지. `tests/test_full_plan.py`·`tests/test_prediction_api.py`와 `test_recording.py` 이후 Java 대조를 별도로 수행한다. |
 
@@ -111,8 +111,8 @@
 | 잠금 시점과 담당 | 이번 문서에서 택한 기준 | 미확정 사항과 보류 조건 |
 |---|---|---|
 | 자료 선정 전 · 지역 담당 | [서울 기간 A](../experiments/plan.md#서울-따릉이-예측기와-정책의-기간-분리), [대전 조건부 기간](../experiments/plan.md#대전-타슈-예측기와-정책의-기간-분리) | 모델 실제 확정일·장비별 사용 이력·전날 관측 및 수신 증거. 없으면 해당 날짜 본 평가 보류 |
-| 기준선 전 · 파트장·파트원 | P11 A, 서울 6센터, 대전 1센터·DJ-B·개발용 CAP-01 | 서비스 심각도와 현재·미래 충돌 우선순위, 서울 과잉 200%의 적합성, 대전 CAP 판본·[근무조별 가용 인원](../simulation/rebalancing.md#06-3-대전-근무조별-인력-배정과-차량-인수인계)·[차량](../simulation/rebalancing.md#06-2-대전-재배치-트럭-보유-대수와-동시-가용-대수)·초기 적재·센터 재고를 근거와 함께 확정 |
-| 기준선 전 · AI와 Mileage | 24시간 판단·지역별 제안 제한·P19. 지역별 월 원장 적용. 개인 한도 충분 가정은 서울에 한함 | [대전 예산 적정성](../experiments/plan.md#대전-월-예산-검증)과 개인 한도 재현 방식은 별도 검토한다. 대전 전용 유예시간과 D-MIL-35 적용 범위를 Rental·Mileage와 대조한다. 운영 개인 한도 준수 주장은 별도 검사까지 보류 |
+| 기준선 전 · 파트장·파트원 | P11 A, 서울 6센터, 대전 1센터·DJ-B·개발용 CAP-01 | 서비스 심각도와 현재·미래 충돌 우선순위, 서울 과잉 200%의 적합성, 대전 [CAP 비교 결과](../experiments/plan.md#대전-모의-거치대-비교)에 따른 판본·[근무조별 가용 인원](../simulation/rebalancing.md#06-3-대전-근무조별-인력-배정과-차량-인수인계)·[차량](../simulation/rebalancing.md#06-2-대전-재배치-트럭-보유-대수와-동시-가용-대수)·[07 초기 적재·센터 보관량](../simulation/rebalancing.md#07-대전-차량-초기-적재량과-센터-보관량)을 근거와 함께 확정 |
+| 기준선 전 · AI와 Mileage | 24시간 판단·지역별 제안 제한·P19. 지역별 월 원장 적용. 서울 기본 실험은 개인 일·월 잔여 한도가 충분하다고 가정 | [대전 예산 적정성](../experiments/plan.md#대전-월-예산-검증)을 검증한다. 대전에도 [같은 가정을 적용하는 04 협의안](../simulation/rebalancing.md#04-대전-개인별-마일리지-지급-한도)은 미확정이다. 대전 전용 유예시간과 D-MIL-35 적용 범위를 Rental·Mileage와 대조한다. 운영 개인 한도 준수 주장은 별도 검사까지 보류 |
 | 모델 학습 전 · AI와 Prediction | 42~58열 중 하나, 후보 57. 8항 보상 우선 | T−2분 가용 열, ETA·보호·센터 현황·중간 120분 유효성, 관측별 결측 규칙과 기준선 8항 분포 확인. 대안 채택 시 새 판본 |
 | F 결과 열람 전 · 각 지역 | [P68 후보](../experiments/plan.md#성공-경로와-진행-판정) | 날짜·자연 변동·표본 하한·확보율·P와 km 상한·이동 및 권역 악화 한도 수치 잠금. 미정이면 운영 판단 보류 |
 | 운영 전 · Prediction·Mileage·FieldOps | 모의 실행과 지역 API 활성 분리 | FO-15 위임/NONE, FO-22·23의 200P, 서울 400%·대전 근무, 미수신·복구·취소·보호를 Java와 대조. 미합의는 가정, 미대조는 미검증 |
@@ -136,7 +136,7 @@
 
 ### 공통 관측 후보
 
-**[D-90](#설계-결정표) · 이번에는 42~58열 중 서비스에서도 재현할 수 있는 한 판본만 확정한다.** 아래 57열은 제안이다. 현행 `state_width_for`는 개발 56열과 본 실행 77열을 고른다. 어느 쪽도 이름만 바꿔 57열로 불러올 수 없다. 56열에서 필수 신호를 모두 확보할 수 있으면 그 경로부터 검토한다.
+**[D-90](#설계-결정표) · 이번에는 42~58열 중 서비스에서도 재현할 수 있는 한 판본만 확정한다.** 아래 57열은 제안이다. 미병합 #103의 `state_width_for`는 개발 56열과 본 실행 77열을 고른다. 어느 쪽도 이름만 바꿔 57열로 불러올 수 없다. 56열에서 필수 신호를 모두 확보할 수 있으면 그 경로부터 검토한다.
 
 | 순서 후보 | 묶음 | 열 수 | 포함할 값 |
 |---|---|---:|---|
@@ -159,7 +159,7 @@
 
 ### 환경 개편 16 구현 상태
 
-[연결 검증용 56열](#가변-대여소-관측과-공동-행동)을 적용했다. 이 문서의 기존 구현 설명은 설계 당시 기준이다. 현재 열 순서와 변환은 [관측 코드](../../src/ai_backend/rebalancing/observations.py)의 `COLUMNS`, `TRANSFORMS`, `VALIDITY`로 확인한다. 정책 보류 행은 0으로 채우고 원인을 따로 기록한다. 최근 실적의 두 방향과 창별 유효성은 별도로 진단한다.
+[연결 검증용 56열](#가변-대여소-관측과-공동-행동)을 적용했다. 이 문서의 기존 구현 설명은 설계 당시 기준이다. 기능 브랜치의 열 순서와 변환은 [#103 관측 코드](https://github.com/MoDuTa/ai-backend/blob/3d9dca9fca7bac259be6e91b904ead0db17d72f5/src/ai_backend/rebalancing/observations.py)의 `COLUMNS`, `TRANSFORMS`, `VALIDITY`로 확인한다. 정책 보류 행은 0으로 채우고 원인을 따로 기록한다. 최근 실적의 두 방향과 창별 유효성은 별도로 진단한다.
 
 ### 환경 개편 17 구현 상태
 
@@ -177,7 +177,7 @@
 
 ### 현재 구현과 연동 가능성
 
-> 아래 38열은 개편 16 이전 비교 자료다. 현재 56·77열 및 [57열 제안](#공통-관측-후보)과 구분한다.
+> 아래 38열은 개편 16 이전 비교 자료다. 미병합 판본의 56·77열 및 [57열 제안](#공통-관측-후보)과 구분한다.
 
 - [관측](../../src/ai_backend/rebalancing/observations.py)은 지점 26열과 센터·시간 12열을 합친 38열이다. 30·60분 누적량과 예상 재고를 쓰고, 현재·30분 이웃 평균은 유효 이웃이 없으면 자기 값을 쓴다. 최근 실적 하나만 빠져도 비활성화될 수 있다. ⑧의 예산 2열 제거안은 36열이다. 실제 적용 시 `mileage_available`을 통한 예산 누출도 함께 검사한다.
 - [Prediction 입력](../../src/ai_backend/api/prediction_input.py)은 `stationId`·`centerId`·`operating`·`snapshotAt`·`capacity`·`normalInventory`·`rentals/returns`와 센터별 현황을 받는다. 재고는 필수 정수다. 등록 기준판과 누락 행을 대조하거나 누락 사유를 추가해야 미확인과 폐쇄가 구별된다. `TRUCK_TARGETS`는 유효한 `currentPlan`을 요구하고 `maxInventory > capacity`를 거부한다.
@@ -537,7 +537,7 @@ F의 출력 폭은 15개로 유지하고 각 제약의 교집합에서 선택한
 
 ## 보상함수와 비용
 
-**[D-92](#설계-결정표) · 구현된 도시 8항을 우선 유지한다.** 기준선에서 각 원항목의 분포를 먼저 보고 한 판본을 고정한다. 아래 6항은 구현 부담이 큰 경우에만 검토할 대안이다.
+**[D-92](#설계-결정표) · 기능 브랜치의 도시 8항을 우선 유지한다.** 기준선에서 각 원항목의 분포를 먼저 보고 한 판본을 고정한다. 아래 6항은 구현 부담이 큰 경우에만 검토할 대안이다.
 
 - `손실6 = 최초 실패 건수 + 최종 포기 건수 + 0.002×고갈 대여소·분 + 0.0005×과잉 대여소·분 + 0.0002×승인 P + 0.04×실제 km`
 - `보상8 = −(손실6 + 0.005×상하차 분 + 0.01×시민 추가 이동 인·분)`. 6항은 `−손실6`이다. 둘을 섞어 순위를 매기지 않는다. 물리적 작업·이동 지연과 두 평가 지표는 모두 유지한다.
@@ -619,7 +619,7 @@ F의 출력 폭은 15개로 유지하고 각 제약의 교집합에서 선택한
 
 #### 대전의 자정 정산과 정상 운영
 
-대전 C와 F는 같은 운영시간·지급 자격·정산 기준을 쓴다. 개인 한도와 하루 평가를 달력일에 맞추고 서울의 종료 절차를 재사용한다. PPO 학습일은 KST 00:00부터 다음 날 00:00까지로 유지한다(10분마다 한 번, 하루 144 Step). [트럭 근무일](../simulation/rebalancing.md#대전-트럭-근무일과-실적)은 별도로 집계한다. 모든 시간 구간은 시작을 포함하고 끝을 제외한다.
+대전 C와 F는 같은 운영시간·지급 자격·정산 기준을 쓴다. 하루 평가는 달력일에 맞추고 서울의 종료 절차를 재사용한다. PPO 학습일은 KST 00:00부터 다음 날 00:00까지로 유지한다(10분마다 한 번, 하루 144 Step). [트럭 근무일](../simulation/rebalancing.md#대전-트럭-근무일과-실적)은 별도로 집계한다. 모든 시간 구간은 시작을 포함하고 끝을 제외한다.
 
 | 구분 | 전날 독립일의 추가 정산 | 다음 날 정상 운영 |
 |---|---|---|
@@ -629,7 +629,7 @@ F의 출력 폭은 15개로 유지하고 각 제약의 교집합에서 선택한
 
 **정산 기한과 보상** · 다음 날 00:00~02:00의 120분은 공통 모의 기본값이다. 타슈의 공식 운영시간과 구분한다. 대전에서는 추가 보상과 비용을 144번째 전이에 한 번만 합산한다. 당일 서비스 실패율과 재고 노출시간 집계는 자정에 닫는다. 02:00에 남은 미결 운행·미반납 자전거·미승인 마일리지·작업 잔량·복귀 상태를 보존한다. 기한 경과만으로 실패나 지급 완료로 바꾸지 않는다.
 
-**이월과 귀속** · 이동 중인 자전거를 다음 날 다시 차감하지 않는다. 00:00 정각 반납은 다음 날 첫 구간에 한 번만 반영한다. [대전 지급 자격](../simulation/rebalancing.md#대전-운행-이력의-지급-자격)을 두 경우에 동일하게 적용하고 초기 이월 건의 대여 조건이 없으면 소급 생성하지 않는다. 개인 일·월 한도는 실제 반납일, 지자체 월 예산은 [공통 원장](../simulation/rebalancing.md#반납-완료-후-적립-순서)의 처리 월에 귀속한다. 전날 정산과 다음 날 정상 실행은 같은 사건을 다르게 재생할 수 있으므로 지급액을 단순 합산하지 않는다. [자정 통제 사례](../experiments/plan.md#대전-이용시간과-자정-경계-검증)로 차이를 확인한다.
+**이월과 귀속** · 이동 중인 자전거를 다음 날 다시 차감하지 않는다. 00:00 정각 반납은 다음 날 첫 구간에 한 번만 반영한다. [대전 지급 자격](../simulation/rebalancing.md#대전-운행-이력의-지급-자격)을 두 경우에 동일하게 적용하고 초기 이월 건의 대여 조건이 없으면 소급 생성하지 않는다. 개인 일·월 한도를 재현할 때는 실제 반납일로 귀속한다. 지자체 월 예산은 [공통 원장](../simulation/rebalancing.md#반납-완료-후-적립-순서)의 처리 월에 귀속한다. 전날 정산과 다음 날 정상 실행은 같은 사건을 다르게 재생할 수 있으므로 지급액을 단순 합산하지 않는다. [자정 통제 사례](../experiments/plan.md#대전-이용시간과-자정-경계-검증)로 차이를 확인한다.
 
 ### 현행 코드와의 차이
 
@@ -656,7 +656,7 @@ F의 출력 폭은 15개로 유지하고 각 제약의 교집합에서 선택한
 
 ### 구현과 변경 범위
 
-> 다음 표는 초기 계획이다. 개편 18·19의 도시 가치·강제 제외·KL 검사는 [기존 측정](../experiments/reports/seoul-rl.md#기존-실측과-원안)에 남겼다. 혼합 보상과 대안 실험은 후속이다.
+> 다음 표는 초기 계획이다. 이번 대전 비교는 [규칙 C와 공동 정책 F](#지역별-정책과-비교)로 정했다. 개편 18·19의 도시 가치·강제 제외·KL 검사는 [기존 측정](../experiments/reports/seoul-rl.md#기존-실측과-원안)에 남겼다. 혼합 보상과 대안 실험은 후속이다.
 
 `6d904ab6` 기준 [정책망](../../src/ai_backend/rebalancing/mileage_model.py), [수집·갱신](../../src/ai_backend/rebalancing/mileage_training.py), [환경](../../src/ai_backend/rebalancing/gym_env.py), [저장](../../src/ai_backend/rebalancing/policy_checkpoints.py)을 대조했다.
 
