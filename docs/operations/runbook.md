@@ -399,9 +399,11 @@ uv run --no-sync python -c "from ai_backend.rebalancing.version import code_hash
 
 Python으로 체크포인트를 만들거나 재개할 때도 대시보드처럼 공유 Drive의 날짜표를 저장소 등록본과 대조합니다. `drive`에는 동기화된 `bike-ai` 루트를 지정합니다. 생략하면 환경변수 `MODUTA_DRIVE_ROOT`를 읽습니다. 기본 판본은 `v001`이며, `date_split`을 전달하면 해당 판본과 선택 당시 내용까지 확인합니다. 공유본이 없거나 다르면 학습을 중단합니다. 동기화와 판본을 확인한 뒤 다시 실행하세요.
 
-[강화학습 탭 사용법](../platform/guide.md#서울-강화학습-관리)에서 E·F를 실행할 수 있습니다. 아래 Python 예제도 같은 로컬 폴더를 사용합니다. 화면에서 생성한 실행은 연속된 날짜, 하루 144단계, CPU 스레드 2개와 선택한 예측기를 사용합니다. 서울은 모의 센터 6곳, 대전은 1곳으로 시작합니다. 다른 조건의 Python 실행은 생성 당시의 코드와 설정으로 재개하세요.
+[강화학습 탭](../platform/guide.md#서울-강화학습-관리)에서는 선택 범위에서 검증일·시험일·제외일을 뺀 **학습일만** 사용합니다. 화면에서 시작한 실행을 Python으로 재개할 때는 체크포인트 명세의 `spec.inputs.days`에 저장된 날짜 키를 `date.fromisoformat()`으로 변환해 환경에 전달하세요. 시작일부터 종료일까지 모든 날짜를 넣으면 날짜 검사에서 재개가 거부될 수 있습니다.
 
-프로젝트 루트에서 [Gymnasium 환경](../models/reinforcement.md#gymnasium-환경)의 `days`, `layout`, `build`를 준비합니다. 다음 예시는 E를 288단계까지 학습하고 새 환경에서 총 1,440단계까지 이어갑니다. F는 새 실행 ID와 `ActionSpace.JOINT`, `train_joint`를 사용합니다. 입력·예측기·매핑 판본은 실험에 맞게 정하고 외부 함수나 원본이 바뀌면 갱신합니다.
+화면과 아래 Python 예제는 같은 로컬 폴더를 사용합니다. 화면에서는 하루 144단계, CPU 스레드 2개와 선택한 예측기를 사용합니다. 서울은 모의 센터 6곳, 대전은 1곳으로 시작합니다. 재개할 때는 생성 당시의 코드와 설정을 유지하세요.
+
+프로젝트 루트에서 [Gymnasium 환경](../models/reinforcement.md#gymnasium-환경)의 `days`, `layout`, `build`를 준비합니다. 다음 예시는 본 실험용 E를 288단계까지 학습하고 새 환경에서 총 1,440단계까지 이어갑니다. F는 새 실행 ID와 `ActionSpace.JOINT`, `train_joint`를 사용합니다. 입력·예측기·매핑 판본은 실험에 맞게 정하고 외부 함수나 원본이 바뀌면 갱신합니다.
 
 ```python
 import os
@@ -416,14 +418,15 @@ run = CheckpointRun(
     run_id="seoul-e-001", input_version="seoul-20250212-v1",
     predictor_version="past-avg-202502", mapping_version="mock-6-v1",
     drive=Path(os.environ["MODUTA_DRIVE_ROOT"]),
+    purpose="main",
 )
-with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE) as env:
+with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE, state_width=77) as env:
     train_mileage(env, steps=288, seed=42, checkpoint=run)
 
 # 프로세스를 다시 시작했다면 위와 같은 입력, 환경 설정과 run을 준비하고 여기부터 실행합니다.
-with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE) as env:
+with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE, state_width=77) as env:
     model, reports = train_mileage(env, steps=1440, seed=42, checkpoint=run, resume=True)
-    restored = load_policy(run.run_id, env=env)
+    restored = load_policy(run.run_id, env=env, purpose=run.purpose)
     env.reset(seed=42)
     np.testing.assert_array_equal(model.predict(env.current), restored.predict(env.current))
 ```
@@ -431,7 +434,7 @@ with RebalancingEnv(days, layout, build, space=ActionSpace.MILEAGE) as env:
 - `steps`는 누적 목표입니다. 각 PPO 갱신을 저장한 다음 `on_update`를 호출합니다. 중간에 종료하면 마지막으로 저장된 갱신 이후의 수집부터 다시 합니다. 연속 실행과 비교할 때는 두 실행의 갱신 구간을 맞추세요. 예를 들어 기본 288단계 대신 100단계에서 한 번 학습을 끝내면 첫 갱신 크기가 달라집니다.
 - `data/rebalancing_runs/<run_id>/step-000000288/`에 정책과 표준화 통계(`policy.pt`), Adam·난수·당일 행동(`resume.pt`), 설정·입력 해시·학습 기록(`manifest.json`), 명세의 SHA-256(`COMPLETE`)을 둡니다. 임시 디렉터리를 완성한 뒤 한 번에 이름을 바꿉니다. 실행 ID마다 한 프로세스만 학습하고 모든 파일을 로컬에 보관합니다.
 - 재개할 때는 입력 판본, 학습 날짜별 운행·초기 상태와 센터 배정, 예측값과 예측기 판본, 학습 설정, 시드, 코드 해시, PyTorch 버전과 스레드 수를 대조합니다. 하루 도중에 저장했다면 같은 난수 상태에서 행동과 확정된 차량별 방문 순서를 재생합니다. 시간 초과로 대체 경로를 썼다면 그 결과도 복원합니다. 저장한 단계 다음부터 경로를 새로 계산합니다. 배차 기록이나 관측·센터 연결·행동 마스크가 일치하지 않으면 재개를 중단합니다.
-- 추론은 `load_policy(run.run_id, step=288, env=env)`처럼 단계를 지정할 수 있습니다. 생략하면 최신 단계를 읽습니다. 환경을 함께 넘길 때는 학습 슬롯과 관측 열, 행동 형식이 같아야 합니다. 검증용 날짜까지 필요한 공휴일을 미리 설정하세요. 재개 파일은 추론에 쓰지 않습니다.
+- 추론은 `load_policy(run.run_id, step=288, env=env, purpose=run.purpose)`처럼 학습 용도를 맞추고 단계를 지정합니다. `step`을 생략하면 최신 단계를 읽습니다. 환경을 함께 넘길 때는 학습 슬롯과 관측 열, 행동 형식이 같아야 합니다. 검증용 날짜까지 필요한 공휴일을 미리 설정하세요. 재개 파일은 추론에 쓰지 않습니다.
 - **시뮬레이션 검증일에 대여소가 추가된 경우**에도 전체 스냅샷과 평가 대상은 유지합니다. E·F는 학습 목록에 없는 대여소에 마일리지를 제안하지 않고 트럭 배차는 FieldOps 규칙에 맡깁니다. 학습 중 목록 밖의 지점과 추론 중 미등록 센터는 여전히 거부합니다. 서울 API에 입력하는 검증 매핑은 모델의 학습 범위 안에서 준비합니다.
 - 확인 명령은 `uv run --locked --group rl pytest -q tests/rebalancing/test_policy_checkpoints.py`입니다.
 
