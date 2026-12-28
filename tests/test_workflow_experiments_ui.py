@@ -265,6 +265,28 @@ def test_subset_single_and_input_invalidation(tmp_path, monkeypatch):
     asyncio.run(check())
 
 
+@pytest.mark.parametrize("region, other", [("seoul", "daejeon"), ("daejeon", "seoul")])
+def test_web_registration_isolates_other_region(tmp_path, monkeypatch, region, other):
+    page, _ = page_for(tmp_path, monkeypatch, region)
+    queue = WorkflowQueue(tmp_path / "jobs")
+    (queue.root / "regions" / "daejeon").mkdir(parents=True)
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES (?, '.group-broken', '{}')", (other,))
+
+    async def check():
+        async with user_simulation(page) as user:
+            await configure(user)
+            user.find(marker="workflow-preview").click()
+            await user.should_see(marker="workflow-enqueue", retries=60)
+            user.find(marker="workflow-enqueue").click()
+            await user.should_see("실험 4개 등록 완료", retries=100)
+            assert len(queue.entries(region=region)) == 4
+            with queue._transaction(write=False) as db:
+                assert db.execute("SELECT region FROM pending_groups").fetchone()[0] == other
+
+    asyncio.run(check())
+
+
 def test_single_subset_enqueues_only_the_reviewed_selection(tmp_path, monkeypatch):
     page, _ = page_for(tmp_path, monkeypatch)
 
@@ -317,5 +339,41 @@ def test_changed_period_discards_delayed_preview(tmp_path, monkeypatch):
             await user.should_not_see(marker="workflow-enqueue")
             assert not field(user, "preview").enabled
             assert not (tmp_path / "jobs").exists()
+
+    asyncio.run(check())
+
+
+def test_cancel_and_confirm_stop_with_damaged_group_in_other_region(tmp_path, monkeypatch):
+    from test_workflow_runner import make_job
+
+    page, _ = page_for(tmp_path, monkeypatch)
+    queue = WorkflowQueue(tmp_path / "jobs")
+    stopped, waiting = queue.enqueue_many([make_job(queue), make_job(queue)])
+    with pytest.raises(SystemExit), queue.claim_next() as job:
+        job.update(status="stopped", attempt=1)
+        raise SystemExit
+    make_job(queue, "daejeon")
+    with queue._transaction() as db:
+        db.execute("INSERT INTO pending_groups VALUES ('daejeon', '.group-broken', '{}')")
+
+    async def check():
+        async with user_simulation(page) as user:
+            user.javascript_rules[re.compile("return getHtmlElement")] = lambda _: True
+            await user.open("/")
+            await user.should_see("대전 실험 그룹 복구 보류", retries=60)
+            await user.should_see("대기 1개", retries=60)
+            user.find(marker=f"workflow-cancel-{waiting.id}").click()
+            await user.should_see(f"대기 {waiting.id}번 취소 완료", retries=60)
+            await user.should_see("대기 0개", retries=60)
+            assert queue.pending_outcome().entry_id == stopped.id
+            user.find(marker="workflow-run-queue").click()
+            await user.should_see("정지 완료 · 완료 0개", retries=60)
+            for _ in range(100):
+                if queue.pending_outcome() is None:
+                    break
+                await asyncio.sleep(0.02)
+            assert queue.pending_outcome() is None
+            assert [row.status for row in queue.entries()] == ["stopped", "cancelled"]
+            await user.should_see("대전 실험 그룹 복구 보류")
 
     asyncio.run(check())

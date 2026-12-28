@@ -2,12 +2,18 @@
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from threading import Barrier
 
 import pytest
 
-from ai_backend.flows.workflow_queue import RecoveredOutcome, WorkflowQueue
+from ai_backend.flows.workflow_queue import (
+    RecoveredOutcome,
+    WorkflowQueue,
+    check_execution_order,
+)
 from ai_backend.flows.workflow_state import WorkflowRequest, create_workflow
+from ai_backend.preprocessing.output_lock import output_lock
 
 
 @pytest.fixture
@@ -250,7 +256,7 @@ def test_unknown_database_version_remains_untouched(root, make_job):
         with pytest.raises(ValueError, match="버전"):
             WorkflowQueue(root)
         assert db.execute("PRAGMA user_version").fetchone()[0] == 42
-        assert db.execute("SELECT id FROM queue").fetchone()[0] == saved.id
+        assert db.execute("SELECT id FROM queue_entries").fetchone()[0] == saved.id
     finally:
         db.close()
 
@@ -299,3 +305,31 @@ def test_queue_reflects_workflow_stop_and_resume(root, make_job, monkeypatch):
         if status == "stopped":
             queue.acknowledge((entry.id,))
     assert job.read()["attempt"] == 2
+
+
+def test_upgrade_preserves_fifo_and_stop_records_and_rejects_old_clients(root, make_job):
+    queue = WorkflowQueue(root)
+    first, second = make_job(), make_job("daejeon")
+    saved = queue.enqueue_many([first, second])
+    with closing(sqlite3.connect(queue.path)) as db, db:
+        db.execute("ALTER TABLE queue_entries RENAME TO queue")
+        db.execute("PRAGMA user_version = 1")
+        db.execute("DROP TABLE pending_groups")
+        db.execute("INSERT INTO recovered_stops VALUES (?)", (saved[0].id,))
+
+    with pytest.raises(ValueError, match="대기열에 등록"):
+        check_execution_order(first, "seoul")
+    with output_lock(queue._lock), pytest.raises(BlockingIOError, match="기존 대기열"):
+        WorkflowQueue(root)
+    with closing(sqlite3.connect(queue.path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM queue").fetchone() == (2,)
+
+    upgraded = WorkflowQueue(root)
+    assert upgraded.entries() == saved
+    assert upgraded.pending_outcome().entry_id == saved[0].id
+    assert upgraded.enqueue(make_job()).id == saved[-1].id + 1
+    with closing(sqlite3.connect(queue.path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (2,)
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            db.execute("SELECT id, status FROM queue WHERE experiment_id=?", (first.experiment_id,))

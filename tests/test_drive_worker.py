@@ -151,6 +151,9 @@ def test_train_publish_and_confirm_after_restart(pc, monkeypatch, algorithm):
     assert model.algorithm == algorithm
     assert model.manifest["operator_id"] == "member-a"
     assert model.manifest["run_title"] == "소형 학습"
+    stages = model.manifest["training_telemetry"]["stages"]
+    assert stages and all("min_free_bytes" not in row for row in stages)
+    assert all("peak_rss_bytes" in row for row in stages)
     assert len(model.manifest["models"]) == 4
     assert (shared / "run.json").is_file()
     assert (

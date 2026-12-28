@@ -80,15 +80,61 @@ def digest(path):
         return file_digest(stream, "sha256").hexdigest()
 
 
-def monthly_identity(manifest, features):
-    # 월별 파일이 같아도 이웃 매핑 판본이나 시점 근거가 바뀌면 재사용할 수 없다.
+def manifest_version(profile: str, manifest: dict, raw: bytes) -> dict:
+    """원문 해시와 함께 공통 v2의 추정 정답 추가 전후에만 비교할 근거를 남긴다."""
+    version = {"manifest_sha256": sha256(raw).hexdigest()}
+    if not (
+        profile.startswith(target_bundle.PREFIX)
+        and target_bundle.is_bundle(manifest)
+        and "target_files" in manifest
+    ):
+        return version
+    ready = target_bundle.ESTIMATED in target_bundle.names(manifest)
+    policies = target_bundle.policies(manifest["region"])
+    if manifest.get("available_policies") != list(policies if ready else policies[:1]):
+        return version
+    # 게시자가 함께 갱신하는 세 항목만 제외한다. 시각 근거·기록 정답·공유 제한은 유지한다.
+    base = manifest.copy()
+    base.pop("quality_sha256", None)
+    base.pop("available_policies")
+    base["target_files"] = manifest["target_files"].copy()
+    del base["target_files"][target_bundle.ESTIMATED]
     return {
-        "dataset_id": manifest["dataset_id"],
-        "sha256": digest(features),
-        "manifest_sha256": sha256(
-            json.dumps(manifest, sort_keys=True).encode()
-        ).hexdigest(),
+        **version,
+        "estimate_ready": ready,
+        "recorded_manifest_sha256": unified.digest(base),
     }
+
+
+def same_month_version(old: dict, new: dict) -> bool:
+    """미생성 → 생성만 허용하며 피처·평균 등 함께 고정한 나머지 정보도 비교한다."""
+    if "estimate_ready" not in old:
+        # 구판에는 원문 해시만 있다. 추가 비교 근거 없이 달라진 명세를 허용하지 않는다.
+        current = new.copy()
+        current.pop("estimate_ready", None)
+        current.pop("recorded_manifest_sha256", None)
+        return old == current
+    return old == new or (
+        old["estimate_ready"] is False
+        and new.get("estimate_ready") is True
+        and bool(old.get("recorded_manifest_sha256"))
+        and {**old, "estimate_ready": True, "manifest_sha256": new["manifest_sha256"]}
+        == new
+    )
+
+
+def checked_feature_digest(path: Path, source: "ModelCSource", manifest: dict) -> str:
+    """시험일 개봉 전과 실제 추론 사본에서 같은 체크섬·스키마 검사를 수행한다."""
+    checksum = digest(path)
+    month = manifest["month"]
+    bundle = source.source.name.startswith(target_bundle.PREFIX)
+    if bundle and manifest.get("feature_id") != checksum:
+        raise ValueError(f"{month} 공통 피처 체크섬이 다릅니다.")
+    # 모든 프로필에서 정답·피처 행을 조회하지 않고 키와 모델 선택 열을 확인한다.
+    source.model.check_features(feature_columns([path]), month, manifest)
+    if bundle:
+        unified.validate_fields(path, manifest["unified_schema"])
+    return checksum
 
 
 class DailyForecast:
@@ -210,32 +256,41 @@ class ModelCSource:
             },
         }
         self.months = {}
+        self.frozen_manifests: dict[str, bytes] | None = None
 
-    def __call__(self, day, *, allow_recovery=False):
+    def __call__(self, day, *, allow_recovery=False, usage=None):
         month = day.strftime("%Y-%m")
         if month != self.month:
             source = self.source / month
             metadata = source / "manifest.json"
-            manifest = json.loads(metadata.read_bytes())
+            # 사전 검사에서 고정한 명세를 실제 추론에도 사용한다.
+            frozen = self.frozen_manifests
+            raw = frozen[month] if frozen is not None else metadata.read_bytes()
+            manifest = json.loads(raw)
             self.region.check(manifest)
             if manifest["month"] != month or manifest.get("max_minutes") != 120:
                 raise ValueError("120분 피처의 기준월 또는 예측 구간이 다릅니다.")
             # 교체 중 검사가 실패하면 이전 월도 다음 호출에서 다시 복사한다.
             self.month = None
             copyfile(source / "features.parquet", self.features)
-            if manifest != json.loads(metadata.read_bytes()):
-                raise ValueError("복사 중 월별 피처의 명세가 변경되었습니다.")
-            identity = monthly_identity(manifest, self.features)
-            if self.source.name.startswith(target_bundle.PREFIX):
-                # 추론에는 정답이 필요 없다. 공통 피처 사본과 모델이 선택한 열만 대조한다.
-                if manifest.get("feature_id") != identity["sha256"]:
-                    raise ValueError(f"{month} 공통 피처 체크섬이 다릅니다.")
-                self.model.check_features(
-                    feature_columns([self.features]), month, manifest
-                )
-                unified.validate_fields(self.features, manifest["unified_schema"])
+            # 일괄 검증은 피처 파일 해시를 대조한다. 하루 검증과 학습은
+            # 고정한 명세와 복사한 피처의 판본이 어긋나지 않도록 재확인한다.
+            if frozen is None or usage is not None:
+                current = metadata.read_bytes()
+                if raw != current and not same_month_version(
+                    manifest_version(self.source.name, manifest, raw),
+                    manifest_version(self.source.name, json.loads(current), current),
+                ):
+                    raise ValueError("복사 중 월별 피처의 명세가 변경되었습니다.")
+            feature_hash = checked_feature_digest(self.features, self, manifest)
+            identity = {"dataset_id": manifest["dataset_id"], "sha256": feature_hash}
             if self.months.setdefault(month, identity) != identity:
                 raise ValueError("실험 중 피처 판본이 교체됐습니다.")
+            version = manifest_version(self.source.name, manifest, raw)
+            # 추정 정답 최초 게시를 제외한 명세 변경은 동적 예측의 재개에도 반영한다.
+            self.manifest_id = version.get(
+                "recorded_manifest_sha256", version["manifest_sha256"]
+            )
             self.manifest = manifest
             self.month = month
         period = feature_period(
@@ -255,6 +310,11 @@ class ModelCSource:
                 scorer = restore_catboost(model, 2)
             else:
                 scorer = restore_xgboost(model, 2)
+            if usage is not None:
+                # 사본 검사가 끝난 뒤 첫 행을 읽기 직전에 시험일 잠금을 다시 확인한다.
+                from .holdout import record_usage
+
+                record_usage([day], usage, self.region.id)
             if self.dynamic:
                 self.scorer = scorer
                 return DynamicForecast(
@@ -264,7 +324,12 @@ class ModelCSource:
                     scorer,
                     model.horizon.targets,
                     self.columns,
-                    {**self.metadata, **self.months[month], "feature_period": period},
+                    {
+                        **self.metadata,
+                        **self.months[month],
+                        "manifest_sha256": self.manifest_id,
+                        "feature_period": period,
+                    },
                     self.drive,
                     self.manifest,
                 )

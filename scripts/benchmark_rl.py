@@ -1,4 +1,4 @@
-"""서울 하루 처리량 측정. 실행 예와 측정 경계는 docs/reinforcement/benchmark.md 참고."""
+"""서울 하루 처리량 측정. 실행 예와 측정 경계는 docs/experiments/reports/seoul-rl.md 참고."""
 
 import argparse
 import gc

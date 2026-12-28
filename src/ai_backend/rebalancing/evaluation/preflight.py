@@ -1,6 +1,7 @@
 """P65~67. 정책을 적용하기 전, 이미 읽은 하루 입력만으로 지역별 검사 기록을 남긴다."""
 
 import json
+import logging
 from datetime import time, timedelta
 from uuid import uuid4
 
@@ -92,22 +93,27 @@ class Preflight:
     """실패한 준비도 기록한다. 후보일을 자동 교체하거나 미검사일을 통과로 세지 않는다."""
 
     def __init__(self, area, days, phase, purpose, run_id, *, lead_minutes=0):
-        check_lead(lead_minutes)
-        self.lead_minutes = lead_minutes
+        self.published = False
         self.path = area.directory("preflight") / f"{uuid4().hex}.json"
         self.report = {
             "region": area.id,
             "phase": phase,
-            "lead_minutes": lead_minutes,
             "purpose": purpose,
             "run_id": run_id,
             "months": {},
         }
+        self.set_lead(lead_minutes)
         self.current = None
         for day in sorted(days):
             key = day.isoformat()
             bucket = self.report["months"].setdefault(key[:7], {})
             bucket[key] = {"status": "pending"}
+
+    def set_lead(self, minutes):
+        """일괄 실험은 정책 판본 확인 후에 관측 시차를 알 수 있다."""
+        check_lead(minutes)
+        self.lead_minutes = minutes
+        self.report["lead_minutes"] = minutes
 
     def __enter__(self):
         return self
@@ -245,6 +251,12 @@ class Preflight:
             self.report["failure"] = failure
             if self.current is not None:
                 self.current.update(failure)
+            if isinstance(exc, (PeriodConflict, InsufficientInput)):
+                for day in exc.days:
+                    key = day.isoformat()
+                    row = self.report["months"].get(key[:7], {}).get(key)
+                    if row is not None:
+                        row.update(failure)
         self.report["dates"] = {}
         for month, days in self.report["months"].items():
             allowed = [
@@ -262,6 +274,21 @@ class Preflight:
                     key for key, row in days.items() if row["status"] == "pending"
                 ],
             }
+        try:
+            self._write_report()
+        except (OSError, TypeError, ValueError):
+            if exc is None and not self.published:
+                raise
+            # 이미 게시한 결과를 실패로 뒤집거나 최초 검사 오류를 덮어쓰지 않는다.
+            logging.getLogger(__name__).warning(
+                "사전 검사 기록 저장 실패 · 실행 ID %s · 결과 게시 %s · %s",
+                self.report["run_id"],
+                self.published,
+                self.path,
+                exc_info=True,
+            )
+
+    def _write_report(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("x", encoding="utf8") as file:
             json.dump(self.report, file, ensure_ascii=False, indent=2)

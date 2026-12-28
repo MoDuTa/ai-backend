@@ -50,7 +50,7 @@ def test_raw_month_is_only_eligible_with_preparation(tmp_path):
         inspect_month(replace(period, estimated=True), "2024-05")
 
 
-def test_dataset_range_checks_both_periods_and_reuses_existing_month(tmp_path):
+def test_dataset_range_checks_both_periods_and_reuses_existing_month(tmp_path, monkeypatch):
     drive = tmp_path / "drive"
     write_workflow_inputs(drive)
     aggregate_rental_month(drive, "2024-05")
@@ -62,6 +62,21 @@ def test_dataset_range_checks_both_periods_and_reuses_existing_month(tmp_path):
         dataset_workspace(drive, output, region, finished.append, lambda *_: None)
 
     async def check():
+        from nicegui import run
+
+        from ai_backend.flows.monthly_pipeline import MonthlyPipeline
+
+        original = run.io_bound
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def hold_first_month(func, *args, **kwargs):
+            if getattr(func, "__func__", None) is MonthlyPipeline.generate:
+                entered.set()
+                await gate.wait()
+            return await original(func, *args, **kwargs)
+
+        monkeypatch.setattr(run, "io_bound", hold_first_month)
         async with user_simulation(page) as user:
             await user.open("/")
             await user.should_see("Drive 연결됨", retries=60)
@@ -92,11 +107,33 @@ def test_dataset_range_checks_both_periods_and_reuses_existing_month(tmp_path):
             ).elements
             assert not button.enabled and not finished
             set_value("validation-end", "2024-06")
-            for expected in (1, 2):
+            for expected in (2, 3):
                 user.find(marker="dataset-check").click()
                 await user.should_see(marker="dataset-feature-month", retries=100)
                 user.find(marker="dataset-feature-month").click()
                 user.find(kind=ui.button, content="선택 기간 데이터셋 생성").click()
+                if expected == 2:
+                    await asyncio.wait_for(entered.wait(), timeout=10)
+                    user.find(marker="dataset-pause").click()
+                    await user.should_see("중단 예약됨")
+                    gate.set()
+                    await user.should_see("중단 완료 · 다음 월 2024-06", retries=150)
+                    await user.should_see("전체 1/2개월")
+                    assert len(finished) == 1
+                    # 먼저 로컬 누락을 감지하고, 복원 후에는 사라진 공유본만 다시 게시한다.
+                    may = output / finished[0] / "2024-05"
+                    shared = drive / "training_sets" / finished[0] / "2024-05"
+                    shared.rename(tmp_path / "previous-share")
+                    quality = may / "quality.json"
+                    saved = quality.rename(tmp_path / "saved-quality")
+                    stamp = (may / "features.parquet").stat().st_mtime_ns
+                    user.find(marker="dataset-resume").click()
+                    await user.should_see("실패", retries=100)
+                    await user.should_see(marker="dataset-resume", retries=100)
+                    assert not (may.parent / "2024-06").exists()
+                    assert not shared.exists()
+                    saved.rename(quality)
+                    user.find(marker="dataset-resume").click()
                 for _ in range(200):
                     if len(finished) == expected:
                         break
@@ -112,7 +149,9 @@ def test_dataset_range_checks_both_periods_and_reuses_existing_month(tmp_path):
                     (drive / "training_sets" / p.relative_to(output)).exists()
                     for p in paths
                 )
-                if expected == 1:
+                if expected == 2:
+                    assert (may / "features.parquet").stat().st_mtime_ns == stamp
+                    await user.should_see("신규 1 · 재사용 1")
                     stamps = [p.stat().st_mtime_ns for p in paths]
                 else:
                     assert stamps == [p.stat().st_mtime_ns for p in paths]
